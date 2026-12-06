@@ -54,6 +54,12 @@ public sealed partial class RuleContext
 
     public FieldDef? Field(string key) => Schema.Field(key) ?? Current.Field(key);
 
+    /// <summary>A field as a problem of the rule names it: as the form's current version labels it, else (a field the form
+    /// no longer has) by its key, as the rule editor shows such a field — never as the record's own version labels it, so
+    /// the problem reads the same whichever record the run was for (runs of many records end in any order, and the rules
+    /// list keeps the last one's).</summary>
+    public string LabelOf(string key) => Current.Field(key) is { } f && !string.IsNullOrWhiteSpace(f.Label) ? f.Label : key;
+
     /// <summary>The definition that makes the field sensitive — of the record's version or of the current one (null: not sensitive).</summary>
     public FieldDef? SensitiveDef(string key) =>
         Schema.Field(key) is { Sensitive: true } f ? f : Current.Field(key) is { Sensitive: true } cf ? cf : null;
@@ -98,13 +104,16 @@ public sealed partial class RuleContext
         {
             case TriggerTypes.Status when t.StatusField != "$status":
                 return Field(t.StatusField) is { } f && Invisible(f)
-                    ? $"محرک قاعده روی فیلد «{f.Label}» است که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
+                    ? $"محرک قاعده روی فیلد «{LabelOf(t.StatusField)}» است که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
                     : null;
             case TriggerTypes.Updated when t.Fields.Count > 0:
             {
                 var keys = Changes?.Select(x => x.Key).Where(t.Fields.Contains).ToList() ?? [];
+                // named: the watched fields whose changes are hidden from the identity — not those this event changed, so
+                // the rule's problem does not depend on what one record's change touched (the rules list keeps the last
+                // run's, and the runs of many records end in any order)
                 return keys.Count > 0 && !keys.Any(ChangeVisible)
-                    ? $"محرک قاعده تغییر {string.Join("، ", keys.Select(k => $"«{Field(k)?.Label ?? k}»"))} را می‌پاید که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
+                    ? $"محرک قاعده تغییر {string.Join("، ", t.Fields.Where(k => !ChangeVisible(k)).Select(k => $"«{LabelOf(k)}»"))} را می‌پاید که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
                     : null;
             }
             default:
@@ -223,22 +232,25 @@ public sealed partial class RuleContext
         return Field(key) is { } f && Invisible(f) ? False.DeepClone() : o.DeepClone();
     }
 
-    /// <summary>The rule-level warning when the condition names fields the form (its current version) no longer has —
-    /// their leaves are false — or null.</summary>
-    public static string? MissingFieldsWarning(JsonNode? condition, ParsedSchema current, Func<string, string?> label)
+    /// <summary>The field keys the condition's leaves read, in their order.</summary>
+    private static IEnumerable<string> ConditionKeys(JsonNode? c)
     {
-        var missing = new List<string>();
-        void Walk(JsonNode? c)
-        {
-            if (c is not JsonObject o) return;
-            if (o["all"] is JsonArray all) { foreach (var x in all) Walk(x); return; }
-            if (o["any"] is JsonArray any) { foreach (var x in any) Walk(x); return; }
-            if (o.ContainsKey("not")) { Walk(o["not"]); return; }
-            if (LeafKey(Js.Str(o, "field") ?? "") is { } key && current.Field(key) is null && !missing.Contains(key)) missing.Add(key);
-        }
-        Walk(condition);
+        if (c is not JsonObject o) return [];
+        if (o["all"] is JsonArray all) return all.SelectMany(ConditionKeys);
+        if (o["any"] is JsonArray any) return any.SelectMany(ConditionKeys);
+        if (o.ContainsKey("not")) return ConditionKeys(o["not"]);
+        return LeafKey(Js.Str(o, "field") ?? "") is { } key ? [key] : [];
+    }
+
+    /// <summary>The rule-level warning when the condition names fields the form (its current version) no longer has —
+    /// their leaves are false — or null. Such a field is named by its key, as the rule editor shows it in the condition and
+    /// as every other «… در فرم نیست» names a field: the warning reads the same from a schedule of the rule and from the run
+    /// of any record, whichever version of the form the record has (the rules list keeps the last run's).</summary>
+    public static string? MissingFieldsWarning(JsonNode? condition, ParsedSchema current)
+    {
+        var missing = ConditionKeys(condition).Where(k => current.Field(k) is null).Distinct(StringComparer.Ordinal).ToList();
         return missing.Count == 0 ? null
-            : $"شرط قاعده از {string.Join("، ", missing.Select(k => $"«{label(k) ?? k}»"))} استفاده می‌کند که دیگر در فرم نیست؛ آن بخش از شرط هرگز برقرار نیست. شرط قاعده را اصلاح کنید.";
+            : $"شرط قاعده از {string.Join("، ", missing.Select(k => $"«{k}»"))} استفاده می‌کند که دیگر در فرم نیست؛ آن بخش از شرط هرگز برقرار نیست. شرط قاعده را اصلاح کنید.";
     }
 
     public bool Matches(JsonNode? condition) =>

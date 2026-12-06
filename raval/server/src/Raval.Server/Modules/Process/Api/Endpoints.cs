@@ -402,7 +402,7 @@ public static class KartableEndpoints
         g.MapPost("/drafts", async (DraftRequest input, UserContext who, Db db, ProcessDefinitions defs, CancellationToken ct) =>
         {
             var p = await defs.Visible(who, input.ProcessId, Perm.StartProcess, ct);
-            var id = Guid.CreateVersion7();
+            var id = Uuid7.New();
             await db.Exec("insert into bpm.drafts (id, process_id, user_id, title, data) values (@id, @pid, @me, @title, @data)",
                 new { id, pid = p.Id, me = who.Require().Id, title = input.Title, data = new Jsonb(input.Data ?? []) }, ct);
             return Results.Ok(new { id });

@@ -823,6 +823,116 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         finally { app.Clock.Reset(); }
     }
 
+    /// <summary>
+    /// A level tied to the goal or the deadline is due at the same moment as the goal's or the deadline's own job, and engine
+    /// workers take the jobs due at one moment at once (the case lock lets either in first): whichever job runs first, the
+    /// goal or the deadline is recorded before its level — once, with one notice — in the case history, its timeline and
+    /// the audit log.
+    /// </summary>
+    [DbFact]
+    public async Task TheGoalAndTheDeadlineComeBeforeTheirLevelsWhicheverJobRunsFirst()
+    {
+        var boss = await app.CreateUser(Uniq("gl_boss"));
+        var a = await app.CreateUser(Uniq("gl_a"), managerId: boss);
+        var init = await app.CreateUser(Uniq("gl_i"));
+        app.Clock.Frozen = new DateTime(2026, 11, 1, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s1", B.UserTask(a, new
+                {
+                    due = new { duration = "PT4H", goal = "PT2H", businessTime = false },
+                    escalations = new object[]
+                    {
+                        new { on = "goal", label = "هدف: مدیر", action = "notify" },
+                        new { on = "deadline", label = "مهلت: مدیر", action = "notify" },
+                    },
+                }))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}
+                """));
+            var r = await app.Start(p, init);
+            var t = await app.OneTask(r.InstanceId);
+            // the levels' jobs are taken before the goal's and the deadline's own
+            await app.Database.Db.Exec("update core.jobs set run_at = run_at - interval '1 second' where dedupe_key like @k and status = 'queued'",
+                new { k = $"bpm:sla:{t.Id}:esc%" });
+            await app.RunJobs(TimeSpan.FromHours(2));
+            Assert.Equal("at_risk", (await app.OneTask(r.InstanceId)).SlaStatus);
+            await app.RunJobs(TimeSpan.FromHours(2));
+            Assert.Equal("breached", (await app.OneTask(r.InstanceId)).SlaStatus);
+
+            var levels = (await app.Database.Db.Query<string>("""
+                select case when action = 'escalate' then concat_ws('/', data->>'label', data->>'round', data->>'action') else action end
+                from bpm.task_actions where task_id = @id and action in ('sla_goal', 'sla_deadline', 'escalate') order by id
+                """, new { id = t.Id })).ToList();
+            Assert.Equal(["sla_goal", "هدف: مدیر/1/notify", "sla_deadline", "مهلت: مدیر/1/notify"], levels);
+            // one run writes its entries at one time: the timeline keeps the actions of one moment in the order they were written
+            var timeline = (await Q(q => q.Timeline(r.InstanceId, default)))
+                .Where(x => x["type"]?.GetValue<string>() == "action" && x["action"]?.GetValue<string>() is "sla_goal" or "sla_deadline" or "escalate")
+                .Select(x => x["action"]!.GetValue<string>() == "escalate" ? x["data"]!["label"]!.GetValue<string>() : x["action"]!.GetValue<string>())
+                .ToList();
+            Assert.Equal(["sla_goal", "هدف: مدیر", "sla_deadline", "مهلت: مدیر"], timeline);
+            var audited = (await app.Database.Db.Query<string>("""
+                select action from core.audit_log where object_id = @id and action in ('process.task_goal_passed', 'process.task_deadline_passed', 'process.task_escalated') order by id
+                """, new { id = t.Id.ToString() })).ToList();
+            Assert.Equal(["process.task_goal_passed", "process.task_escalated", "process.task_deadline_passed", "process.task_escalated"], audited);
+            var notices = (await app.Database.Db.Query<string>("""
+                select kind from core.notifications where user_id = @a and link = @l and kind in ('task.at_risk', 'task.overdue') order by created_at, id
+                """, new { a, l = $"/tasks/{t.Id}" })).ToList();
+            Assert.Equal(["task.at_risk", "task.overdue"], notices);
+            Assert.Equal(2, await app.Database.Db.Scalar<long>(
+                "select count(*) from core.notifications where user_id = @boss and kind = 'task.escalated' and link = @l", new { boss, l = $"/tasks/{t.Id}" }));
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    /// <summary>
+    /// A goal as late as the deadline (a decision table may give one; it is never later) has its job due at the same moment
+    /// as the deadline's, for a step and for the case alike: whichever runs first, the goal passes before the deadline —
+    /// both recorded, in turn, each with its notice.
+    /// </summary>
+    [DbFact]
+    public async Task AGoalAsLateAsTheDeadlinePassesFirstWhicheverJobRunsFirst()
+    {
+        var a = await app.CreateUser(Uniq("gd_a"));
+        var init = await app.CreateUser(Uniq("gd_i"));
+        app.Clock.Frozen = new DateTime(2026, 11, 1, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            var due = new { duration = "PT4H", goal = "PT4H", businessTime = false };
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s1", B.UserTask(a, new { due }))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}
+                """), settings: new { due });
+            var r = await app.Start(p, init);
+            var t = await app.OneTask(r.InstanceId);
+            var inst = await app.Instance(r.InstanceId);
+            Assert.Equal(t.DueAt, t.WarnAt);
+            Assert.Equal(inst.DueAt, inst.WarnAt);
+            // the deadlines' jobs are taken before the goals'
+            Assert.Equal(2, await app.Database.Db.Exec("update core.jobs set run_at = run_at - interval '1 second' where dedupe_key in (@step, @whole) and status = 'queued'",
+                new { step = $"bpm:sla:{t.Id}:due", whole = $"bpm:isla:{r.InstanceId}:due" }));
+            await app.RunJobs(TimeSpan.FromHours(4));
+            Assert.Equal("breached", (await app.OneTask(r.InstanceId)).SlaStatus);
+            Assert.Equal("breached", (await app.Instance(r.InstanceId)).SlaStatus);
+
+            var passed = (await app.Database.Db.Query<(Guid? Task, string Action)>("""
+                select task_id, action from bpm.task_actions where instance_id = @id and action in ('sla_goal', 'sla_deadline') order by id
+                """, new { id = r.InstanceId })).ToList();
+            Assert.Equal(["sla_goal", "sla_deadline"], passed.Where(x => x.Task == t.Id).Select(x => x.Action));
+            Assert.Equal(["sla_goal", "sla_deadline"], passed.Where(x => x.Task is null).Select(x => x.Action));
+            var audited = (await app.Database.Db.Query<string>("""
+                select action from core.audit_log where object_id in (@task, @inst)
+                  and action in ('process.task_goal_passed', 'process.task_deadline_passed', 'process.instance_goal_passed', 'process.instance_deadline_passed')
+                order by id
+                """, new { task = t.Id.ToString(), inst = r.InstanceId.ToString() })).ToList();
+            Assert.Equal(["process.task_goal_passed", "process.task_deadline_passed"], audited.Where(x => x.StartsWith("process.task_")));
+            Assert.Equal(["process.instance_goal_passed", "process.instance_deadline_passed"], audited.Where(x => x.StartsWith("process.instance_")));
+            var notices = (await app.Database.Db.Query<string>("""
+                select kind from core.notifications where user_id = @a and link = @l and kind in ('task.at_risk', 'task.overdue') order by created_at, id
+                """, new { a, l = $"/tasks/{t.Id}" })).ToList();
+            Assert.Equal(["task.at_risk", "task.overdue"], notices);
+        }
+        finally { app.Clock.Reset(); }
+    }
+
     [DbFact]
     public async Task AnInformationPauseShiftsEscalationsInsteadOfRepeatingThem()
     {
@@ -967,5 +1077,162 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         var item = Assert.Single(current.Items);
         Assert.Equal(r.Number, item["number"]!.GetValue<string>());
         Assert.Equal(p.Name, item["processName"]!.GetValue<string>());
+    }
+
+    // ------------------------------------------------------------------------------------------ lists read page by page
+
+    /// <summary>The ids a list shows read whole, and read <paramref name="size"/> at a time (pages 1, 2, … as many as the
+    /// whole list fills): a list whose order is defined gives the same ids in the same order both ways.</summary>
+    private static async Task<(List<Guid> Whole, List<Guid> Paged)> PageByPage(Func<int, int, Task<Paged<JsonObject>>> read, string key = "id", int size = 3)
+    {
+        static List<Guid> Ids(Paged<JsonObject> page, string key) => [.. page.Items.Select(x => x[key]!.GetValue<Guid>())];
+        var whole = Ids(await read(1, 500), key);
+        var paged = new List<Guid>();
+        for (var n = 1; (n - 1) * size < whole.Count; n++) paged.AddRange(Ids(await read(n, size), key));
+        return (whole, paged);
+    }
+
+    private Task<Paged<JsonObject>> Folder(Guid who, string folder, int page, int size) =>
+        Q(async q => (Paged<JsonObject>)await q.Kartable(Ctx(who), new KartableQuery(folder, null, null, null, null, null, page, size), default));
+
+    private Task<List<Guid>> TaskIds(Guid instanceId) =>
+        app.Database.Db.Query<Guid>("select id from bpm.tasks where instance_id = @instanceId order by id", new { instanceId }).ContinueWith(t => t.Result.ToList());
+
+    /// <summary>
+    /// A parallel multi-instance step makes all its tasks in one engine run, so their priority, deadline and time are one.
+    /// Read page by page, a folder showed one of them twice and never showed others: PostgreSQL sorts an early page and a
+    /// late one differently, and nothing decided among equals. Every folder shows each task once, in its order also among
+    /// equals — the order they were made, newest first (the group queue oldest first); the copies («رونوشت»), drafts and
+    /// work done at one moment (the clock stands still here) alike.
+    /// </summary>
+    [DbFact]
+    public async Task EveryFolderReadPageByPageShowsEachTaskOnceInItsOrder()
+    {
+        var a = await app.CreateUser(Uniq("pg_a"));
+        var c = await app.CreateUser(Uniq("pg_c"));
+        var m = await app.CreateUser(Uniq("pg_m"));
+        var g = await app.CreateGroup(Uniq("pg_g"), m);
+        var init = await app.CreateUser(Uniq("pg_i"));
+        app.Clock.Frozen = new DateTime(2026, 11, 1, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            var own = await app.Start(await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s", B.UserTask(a), null, B.Mi(false, "20"))}}{{B.End()}}{{B.Flows("start", "s", "end")}}
+                """)), init);
+            var queued = await app.Start(await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("q", new { assignment = B.ToGroup(g) }, null, B.Mi(false, "20"))}}{{B.End()}}{{B.Flows("start", "q", "end")}}
+                """)), init);
+            var mine = await TaskIds(own.InstanceId);
+            var queue = await TaskIds(queued.InstanceId);
+            Assert.Equal(20, mine.Count);
+            Assert.Equal(20, queue.Count);
+            Assert.Equal(1, await app.Database.Db.Scalar<long>("select count(distinct created_at) from bpm.tasks where instance_id = @id", new { id = own.InstanceId }));
+            var newestFirst = Enumerable.Reverse(mine).ToList();
+
+            var (whole, paged) = await PageByPage((n, size) => Folder(a, "current", n, size));
+            Assert.Equal(newestFirst, whole);
+            Assert.Equal(newestFirst, paged);
+            (whole, paged) = await PageByPage((n, size) => Folder(m, "group", n, size));
+            Assert.Equal(queue, whole);
+            Assert.Equal(queue, paged);
+
+            // a copy of each task to c, and a draft of each
+            foreach (var t in mine)
+            {
+                await app.Engine(e => e.Cc(Ctx(a), t, new CcInput([c], null), default));
+                await app.Engine(e => e.SaveDraft(Ctx(a), t, new JsonObject { ["x"] = 1 }, default));
+            }
+            var copies = (await app.Database.Db.Query<Guid>("select id from bpm.task_cc where user_id = @c order by id desc", new { c })).ToList();
+            Assert.Equal(20, copies.Count);
+            (whole, paged) = await PageByPage((n, size) => Folder(c, "cc", n, size));
+            Assert.Equal(copies, whole);
+            Assert.Equal(copies, paged);
+            (whole, paged) = await PageByPage((n, size) => Folder(a, "drafts", n, size));
+            Assert.Equal(newestFirst, whole);
+            Assert.Equal(newestFirst, paged);
+
+            // all of them done at one moment
+            foreach (var t in mine) await app.Complete(a, t);
+            Assert.Equal(1, await app.Database.Db.Scalar<long>("select count(distinct completed_at) from bpm.tasks where instance_id = @id", new { id = own.InstanceId }));
+            (whole, paged) = await PageByPage((n, size) => Folder(a, "done", n, size));
+            Assert.Equal(newestFirst, whole);
+            Assert.Equal(newestFirst, paged);
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    /// <summary>
+    /// A multi-instance call activity starts all its cases in the engine run that reaches it — the case that calls them is
+    /// started in that run too — so their start time is one. Read page by page, the cases list showed one of them twice and
+    /// never showed others. The cases list and the follow-up folder show each case once, newest first by the order they
+    /// were made.
+    /// </summary>
+    [DbFact]
+    public async Task CaseListsReadPageByPageShowEachCaseOnceInTheirOrder()
+    {
+        var a = await app.CreateUser(Uniq("pc_a"));
+        var init = await app.CreateUser(Uniq("pc_i"));
+        var child = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("s", B.UserTask(a))}}{{B.End()}}{{B.Flows("start", "s", "end")}}"""));
+        var parent = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}<bpmn:callActivity id="call" calledElement="{{child.Key}}">{{B.Mi(false, "20")}}</bpmn:callActivity>{{B.End()}}{{B.Flows("start", "call", "end")}}
+            """));
+        var r = await app.Start(parent, init);
+        var cases = (await app.Database.Db.Query<Guid>("select id from bpm.instances where root_instance_id = @id order by id desc", new { id = r.InstanceId })).ToList();
+        Assert.Equal(21, cases.Count);
+        Assert.Equal(r.InstanceId, cases[^1]); // made first
+        Assert.Equal(1, await app.Database.Db.Scalar<long>("select count(distinct started_at) from bpm.instances where root_instance_id = @id", new { id = r.InstanceId }));
+        var called = cases.SkipLast(1).ToList();
+
+        Task<Paged<JsonObject>> List(Guid who, int page, int size) =>
+            Q(q => q.Instances(Ctx(who), new InstanceQuery(null, null, null, null, null, null, null, null, page, size), default));
+        // the person working in the called cases sees those; the initiator sees them and the case that called them
+        var (whole, paged) = await PageByPage((n, size) => List(a, n, size));
+        Assert.Equal(called, whole);
+        Assert.Equal(called, paged);
+        (whole, paged) = await PageByPage((n, size) => List(init, n, size));
+        Assert.Equal(cases, whole);
+        Assert.Equal(cases, paged);
+        (whole, paged) = await PageByPage((n, size) => Folder(init, "followup", n, size), "instanceId");
+        Assert.Equal(cases, whole);
+        Assert.Equal(cases, paged);
+    }
+
+    // ------------------------------------------------------------------------------------------ one moment in the case history
+
+    /// <summary>
+    /// One engine run writes its entries at one time, in the order they happen: what the person wrote, what they did, then
+    /// the steps it led to. The case history shows them in that order — they were grouped by kind instead (steps, then
+    /// actions, then comments), so a return showed the step it led to before the return, and the return before its reason;
+    /// an answer showed as answered before its text.
+    /// </summary>
+    [DbFact]
+    public async Task TheTimelineShowsOneMomentInTheOrderItHappened()
+    {
+        var a = await app.CreateUser(Uniq("om_a"));
+        var b = await app.CreateUser(Uniq("om_b"));
+        var init = await app.CreateUser(Uniq("om_i"));
+        var p = await app.Deploy(TwoSteps(a, b));
+        var r = await app.Start(p, init);
+        await app.Complete(a, (await app.OneTask(r.InstanceId, "s1")).Id);
+        var s2 = await app.OneTask(r.InstanceId, "s2");
+        await app.Engine(e => e.RequestInfo(Ctx(b), s2.Id, new InfoInput("initiator", "کدام شعبه؟"), default));
+        var info = (await app.OpenTasks(r.InstanceId)).Single(x => x.Kind == "info");
+        await app.Complete(init, info.Id, "answer", comment: "شعبهٔ مرکزی");
+        await app.Engine(e => e.Return(Ctx(b), s2.Id, new ReturnInput("previous", "مبلغ اشتباه است"), default));
+        var back = await app.OneTask(r.InstanceId, "s1");
+
+        var timeline = await Q(q => q.Timeline(r.InstanceId, default));
+        DateTime At(JsonObject x) => x["at"]!.GetValue<DateTime>();
+        string What(JsonObject x) => x["type"]!.GetValue<string>() switch
+        {
+            "comment" => "comment:" + x["note"]!.GetValue<string>(),
+            "action" => "action:" + x["action"]!.GetValue<string>(),
+            _ => "step:" + x["nodeId"]!.GetValue<string>(),
+        };
+        List<string> Moment(string action) =>
+            [.. timeline.Where(x => At(x) == At(timeline.Single(y => y["action"]?.GetValue<string>() == action))).Select(What)];
+        Assert.Equal(["comment:پاسخ درخواست اطلاعات: شعبهٔ مرکزی", "action:answer_info"], Moment("answer_info"));
+        Assert.Equal(["comment:برگشت: مبلغ اشتباه است", "action:return", "step:s1"], Moment("return"));
+        Assert.Equal(back.Id, timeline.Last()["taskId"]!.GetValue<Guid>());
     }
 }

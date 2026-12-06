@@ -71,8 +71,8 @@ public sealed class DeadLetterService(Db db, JobRegistry registry)
         var args = Args(filter);
         var groups = await db.Rows($"""
             select lane, kind, status, error, count(*)::int as count, min(finished_at) as first_at, max(finished_at) as last_at,
-                   (array_agg(last_error order by finished_at desc nulls last))[1] as sample_error
-            from (select j.lane, j.kind, j.status, j.finished_at, j.last_error, {Signature("j")} as error from core.jobs j where {Where}) d
+                   (array_agg(last_error order by finished_at desc nulls last, id desc))[1] as sample_error
+            from (select j.id, j.lane, j.kind, j.status, j.finished_at, j.last_error, {Signature("j")} as error from core.jobs j where {Where}) d
             where (@error::text is null or error = @error)
             group by lane, kind, status, error
             order by max(finished_at) desc nulls last, kind
@@ -120,7 +120,7 @@ public sealed class DeadLetterService(Db db, JobRegistry registry)
               from matched m
               where m.dedupe_key is null
                  or not exists (select 1 from core.jobs o where o.dedupe_key = m.dedupe_key and o.status in ('queued', 'running'))
-              order by coalesce(m.dedupe_key, m.id::text), m.finished_at desc nulls last
+              order by coalesce(m.dedupe_key, m.id::text), m.finished_at desc nulls last, m.id desc
             ), queued as (
               update core.jobs j set status = 'queued', run_at = now(), attempts = 0, last_error = null, finished_at = null,
                      locked_by = null, locked_until = null

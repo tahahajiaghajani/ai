@@ -90,7 +90,7 @@ public sealed partial class EngineRun
 
     public TokenRow NewToken(InstanceState inst, string nodeId, Guid? parent)
     {
-        var t = new TokenRow { Id = Guid.CreateVersion7(), InstanceId = inst.Row.Id, NodeId = nodeId, Status = "active", ParentId = parent, IsNew = true, CreatedAt = Now };
+        var t = new TokenRow { Id = Uuid7.New(), InstanceId = inst.Row.Id, NodeId = nodeId, Status = "active", ParentId = parent, IsNew = true, CreatedAt = Now };
         inst.Tokens[t.Id] = t;
         return t;
     }
@@ -915,7 +915,7 @@ public sealed partial class EngineRun
     public async Task<InstanceState> CreateInstance(ProcessRow p, Guid versionId, ProcessModel model, Guid? initiator, JsonObject vars, string? businessKey,
         InstanceState? parent, TokenRow? parentToken, Guid? recordId, Guid? startedBy, Guid? instanceId = null, bool unattended = false)
     {
-        var id = instanceId ?? Guid.CreateVersion7();
+        var id = instanceId ?? Uuid7.New();
         var number = await ProcessEngine.NextNumber(Tx, p, model, Now, Ct);
         Guid? unit = initiator is { } u ? await C.ExecuteScalarAsync<Guid?>(Tx.Cmd("select org_unit_id from iam.users where id = @u", new { u }, Ct)) : null;
         var row = new InstanceRow
@@ -964,7 +964,7 @@ public sealed partial class EngineRun
                 insert into bpm.incidents (id, instance_id, token_id, node_id, error, details, kind) values (@iid, @id, null, null, @error, @details, 'sla')
                 """, new
             {
-                iid = Guid.CreateVersion7(), id, error = $"{dueProblem} {fallback}",
+                iid = Uuid7.New(), id, error = $"{dueProblem} {fallback}",
                 details = new Jsonb(new JsonObject { ["phase"] = "start", ["dueAt"] = row.DueAt?.ToString("O") }),
             }, Ct));
             _e.Log.LogWarning("process {Process} case {Number} started by an event without its own deadline: {Error}", p.Key, number, dueProblem);
@@ -1082,7 +1082,7 @@ public sealed partial class EngineRun
         var def = node.Event?.Timer ?? throw new EngineFault($"زمان‌سنج «{node.DisplayName}» تعریف نشده است.");
         var (due, remaining) = await TimerDue(inst, t, def, cycleOverride);
         if (due is null) return;
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await C.ExecuteAsync(Tx.Cmd("""
             insert into bpm.timers (id, instance_id, token_id, node_id, kind, due_at, cycle) values (@id, @inst, @token, @node, @kind, @due, @cycle)
             """, new { id, inst = inst.Row.Id, token = t.Id, node = node.Id, kind, due, cycle = remaining }, Ct));
@@ -1133,7 +1133,7 @@ public sealed partial class EngineRun
         if (string.IsNullOrWhiteSpace(name)) throw new EngineFault("نام پیام یا سیگنال خالی است.");
         await C.ExecuteAsync(Tx.Cmd("""
             insert into bpm.subscriptions (id, instance_id, token_id, node_id, kind, name, correlation_key) values (@id, @inst, @token, @node, @kind, @name, @key)
-            """, new { id = Guid.CreateVersion7(), inst = inst.Row.Id, token = t.Id, node = nodeId, kind, name, key = correlationKey }, Ct));
+            """, new { id = Uuid7.New(), inst = inst.Row.Id, token = t.Id, node = nodeId, kind, name, key = correlationKey }, Ct));
         t.D["w"] = true;
         t.Dirty = true;
     }
@@ -1182,7 +1182,7 @@ public sealed partial class EngineRun
             insert into bpm.incidents (id, instance_id, token_id, node_id, error, details, kind) values (@id, @inst, @token, @node, @error, @details, @kind)
             """, new
         {
-            id = Guid.CreateVersion7(), inst = inst.Row.Id, token = t.Id, node = t.NodeId, error = ex.Message,
+            id = Uuid7.New(), inst = inst.Row.Id, token = t.Id, node = t.NodeId, error = ex.Message,
             details = new Jsonb(new JsonObject { ["phase"] = phase, ["type"] = ex.GetType().Name }), kind,
         }, Ct));
         _e.Log.LogWarning("process incident {Instance} at {Node}: {Error}", inst.Row.Number, t.NodeId, ex.Message);

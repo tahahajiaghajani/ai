@@ -62,7 +62,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
         var c = tx.Connection!;
         var aclId = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select acl_id from iam.securables where id = @parent", new { parent }, ct))
             ?? throw new InvalidOperationException($"parent securable {parent} not found");
-        var newId = id ?? Guid.CreateVersion7();
+        var newId = id ?? Uuid7.New();
         await c.ExecuteAsync(tx.Cmd("""
             insert into iam.securables (id, type, parent_id, acl_id, inherits, workspace_id, owner_id, title)
             values (@newId, @type, @parent, @aclId, true, @workspaceId, @ownerId, @title)
@@ -202,7 +202,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
             if (Condition.Validate(cond) is { Count: > 0 } errs) throw ApiException.BadRequest(string.Join(" ", errs));
         if (share) await GuardSelfShare(who, target, input, levelPerms, ct);
 
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await AclTx(who, securableId, share ? "permissions.shared" : "permissions.granted", async (c, tx) =>
         {
             var s = await c.QueryFirstOrDefaultAsync<SecurableRow>(tx.Cmd("select * from iam.securables where id = @securableId for update", new { securableId }, ct))
@@ -346,7 +346,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
             left join iam.org_units ou on ra.principal_type = 'org_unit' and ou.id = ra.principal_id
             left join iam.roles r on ra.principal_type = 'role' and r.id = ra.principal_id
             where ra.shared and ra.granted_by = @me
-            order by ra.granted_at desc
+            order by ra.granted_at desc, ra.id desc
             limit 500
             """, new { me = who.Id }, ct);
         var list = new List<ShareView>();

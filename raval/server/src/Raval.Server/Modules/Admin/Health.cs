@@ -140,7 +140,7 @@ public sealed class HealthService(
             new { st.Enabled, st.Queued, st.Running, capabilities = st.Capabilities.Select(c => new { capability = c.Capability.ToString().ToLowerInvariant(), c.Available, c.Model, c.State }) }));
 
         // backup age
-        var last = await db.One<(DateTime? At, string? Status)>("select finished_at, status from core.backups where status = 'ok' order by started_at desc limit 1", ct: ct);
+        var last = await db.One<(DateTime? At, string? Status)>("select finished_at, status from core.backups where status = 'ok' order by started_at desc, id desc limit 1", ct: ct);
         var lastFailed = await db.Scalar<DateTime?>("select max(started_at) from core.backups where status = 'failed'", ct: ct);
         if (!backup.Enabled) checks.Add(new("backup", "پشتیبان‌گیری", "warning", "پشتیبان‌گیری خودکار خاموش است."));
         else if (last.At is null) checks.Add(new("backup", "پشتیبان‌گیری", "warning", "هنوز پشتیبانی گرفته نشده است."));
@@ -167,7 +167,7 @@ public sealed class HealthService(
         var dir = await settings.Get<DirectorySettings>(ct);
         if (dir.Enabled && dir.SyncEnabled)
         {
-            var run = await db.One<(DateTime? At, string? Status, string? Error)>("select started_at, status, error from iam.directory_sync_runs order by started_at desc limit 1", ct: ct);
+            var run = await db.One<(DateTime? At, string? Status, string? Error)>("select started_at, status, error from iam.directory_sync_runs order by started_at desc, id desc limit 1", ct: ct);
             var hours = run.At is null ? (double?)null : (DateTime.UtcNow - run.At.Value).TotalHours;
             checks.Add(new("directory", "همگام‌سازی Active Directory",
                 run.Status == "failed" ? "warning" : hours is null || hours > Math.Max(24, dir.SyncIntervalMinutes / 60.0 * 3) ? "warning" : "ok",

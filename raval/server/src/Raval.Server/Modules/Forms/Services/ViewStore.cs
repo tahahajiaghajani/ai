@@ -61,7 +61,7 @@ public sealed class ViewStore(Db db, AccessService access, AuditService audit, F
     {
         await DemandFor(who, form, input.Shared, ct);
         var def = await Validate(form, input, ct);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             if (input.IsDefault)

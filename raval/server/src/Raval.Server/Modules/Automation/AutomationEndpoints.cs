@@ -173,7 +173,7 @@ public static class AutomationEndpoints
             {
                 await WorkspaceGuard.RequireWritable(tx, rule.WorkspaceId, ct);
                 var refr = new RuleRef(rule.Id, rule.WorkspaceId, rule.FormId, rule.OwnerId, rule.RateLimit, rule.EnabledAt, rule.Def);
-                created = await queue.Create(tx, new RunRequest(refr, form.Id, row.Id, "m:" + Guid.CreateVersion7(), TriggerTypes.Manual,
+                created = await queue.Create(tx, new RunRequest(refr, form.Id, row.Id, "m:" + Uuid7.New(), TriggerTypes.Manual,
                     new JsonObject { ["manual"] = true }, who.Id, 1), s, new RunQueue.Counter(), ct);
                 await audit.Write(who, "automation.rule_triggered", RuleStore.SecurableType, id.ToString(), new { record = row.Id, form = form.Key, row.Number }, rule.WorkspaceId, tx, ct);
             }, ct);

@@ -140,7 +140,7 @@ public sealed class RunLog(Db db, AccessService access, FormsBridge forms)
                    ru.actions, ru.depth, ru.created_at, ru.finished_at, ru.duration_ms, u.display_name as actor_name, (ru.record_id = @recordId) as about_record
             from auto.runs ru join auto.rules rl on rl.id = ru.rule_id left join iam.users u on u.id = ru.actor_id
             where ru.record_id = @recordId or ru.id in (select run_id from auto.produced where record_id = @recordId)
-            order by ru.created_at desc limit 100
+            order by ru.created_at desc, ru.id desc limit 100
             """, new { recordId }, ct);
         var logReaders = new Dictionary<Guid, bool>();
         foreach (var item in items)
@@ -231,7 +231,7 @@ public sealed class RunLog(Db db, AccessService access, FormsBridge forms)
             select ru.rule_id,
                    count(*) filter (where ru.status = 'failed' and ru.created_at > now() - interval '7 days') as failures,
                    count(*) filter (where ru.created_at > now() - interval '1 day' and ru.status <> 'skipped') as runs24h,
-                   (array_agg(ru.status order by ru.created_at desc))[1] as last_status,
+                   (array_agg(ru.status order by ru.created_at desc, ru.id desc))[1] as last_status,
                    max(ru.created_at) as last_at
             from auto.runs ru join forms.records r on r.id = ru.record_id {FormsBridge.SecurableJoin}
             where ru.rule_id = any(@rules) and ru.created_at > now() - interval '30 days' and {visible}

@@ -179,8 +179,8 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         // approval) needs every required column, a draft may lack them until it is published
         var metadata = ValidateMetadata(s, WithDefaults(s, o.Metadata), requireAll: status != DocStatus.Draft);
         var tags = CleanTags(o.Tags);
-        var id = Guid.CreateVersion7();
-        var vid = Guid.CreateVersion7();
+        var id = Uuid7.New();
+        var vid = Uuid7.New();
         try
         {
             await db.Tx(async (c, tx) =>
@@ -256,7 +256,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             var (M, m) = isMajor ? (cur.Major + 1, 0) : (cur.Major, cur.Minor + 1);
             var status = StatusFor(s, isMajor);
             if (status != DocStatus.Draft) RequireComplete(s, d.Metadata);
-            var vid = Guid.CreateVersion7();
+            var vid = Uuid7.New();
             await InsertVersion(tx, vid, documentId, M, m, blob, comment, status, who, restoredFrom, ct);
             var published = status == DocStatus.Published ? vid : d.PublishedVersionId;
             await c.ExecuteAsync(tx.Cmd("""
@@ -681,7 +681,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
                 update docs.documents set deleted_at = now(), deleted_by = @by, delete_batch = @batch, purged_at = null, purged_by = null,
                   checked_out_by = null, checked_out_at = null
                 where id = @documentId
-                """, new { documentId, by = who.User?.Id, batch = Guid.CreateVersion7() }, ct));
+                """, new { documentId, by = who.User?.Id, batch = Uuid7.New() }, ct));
             await audit.Write(who, "documents.deleted", "document", documentId.ToString(), new { d.Name, d.FolderId }, lib.WorkspaceId, tx, ct);
         }, ct);
     }

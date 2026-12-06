@@ -73,7 +73,7 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
         var where = $"i.process_id = {ps.Add(processId)} and i.started_at >= {ps.Add(period.From)} and i.started_at < {ps.Add(period.To)} and ({scope.Predicate})";
         await using var c = await db.OpenAsync(ct);
         var cases = (await c.QueryAsync<(Guid Id, DateTime StartedAt, DateTime? EndedAt, string Status, Guid VersionId, string? Number)>(new CommandDefinition(
-            $"select i.id, i.started_at, i.ended_at, i.status, i.version_id, i.number from bpm.instances i where {where} order by i.started_at limit 50000", ps.ToDapper(), cancellationToken: ct))).ToList();
+            $"select i.id, i.started_at, i.ended_at, i.status, i.version_id, i.number from bpm.instances i where {where} order by i.started_at, i.id limit 50000", ps.ToDapper(), cancellationToken: ct))).ToList();
         var events = (await c.QueryAsync<EventRow>(new CommandDefinition($"""
             select a.instance_id, a.node_id, a.node_type, coalesce(a.node_name, a.node_id) as name, a.started_at, a.ended_at, a.actor_id, u.org_unit_id as actor_unit, a.id
             from bpm.activity_log a join bpm.instances i on i.id = a.instance_id left join iam.users u on u.id = a.actor_id
@@ -311,7 +311,7 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
                 select created_at, completed_at from bpm.tasks
                 where process_id = @process and (@node::text is null or node_id = @node) and status = 'completed' and completed_at is not null
                   and completed_at > @since
-                order by completed_at desc limit 500
+                order by completed_at desc, id desc limit 500
                 """, new { process, node, since }, ct);
             h = rows.Select(r => cal.Span(r.CreatedAt, r.CompletedAt)).ToList();
             cache[(process, node)] = h;
@@ -344,7 +344,7 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
     }
 
     /// <param name="limit">most tasks read (the oldest first, or by <paramref name="orderBy"/>); null reads them all</param>
-    private async Task<List<OpenTask>> VisibleTasks(ScopeContext sc, string extraWhere, object? extraArgs, int? limit, CancellationToken ct, string orderBy = "t.created_at")
+    private async Task<List<OpenTask>> VisibleTasks(ScopeContext sc, string extraWhere, object? extraArgs, int? limit, CancellationToken ct, string orderBy = "t.created_at, t.id")
     {
         var scope = await Scope(sc, ct);
         var ps = new SqlParams("t");

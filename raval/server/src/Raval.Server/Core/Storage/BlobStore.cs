@@ -83,7 +83,7 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
             var final = Path.Combine(options.BlobsDir, rel);
             var info = new BlobInfo
             {
-                Id = Guid.CreateVersion7(), Sha256 = sha, Size = size, ContentType = Mime(ext),
+                Id = Uuid7.New(), Sha256 = sha, Size = size, ContentType = Mime(ext),
                 FileName = fileName, StoragePath = rel, ScanStatus = scan, CreatedBy = userId, CreatedAt = DateTime.UtcNow,
             };
             // the file is put in place and its row written under the content's lock, which Collect takes as well: a file

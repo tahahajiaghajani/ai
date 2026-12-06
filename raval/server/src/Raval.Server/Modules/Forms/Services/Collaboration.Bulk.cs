@@ -146,7 +146,7 @@ public sealed partial class Collaboration
                 join forms.watch_events e on e.record_id = i.record_id and e.history_id > i.history_id
                 join forms.record_history h on h.id = e.history_id and h.action in ('update', 'status')
                 where i.bulk_id = o.id and i.history_id is not null))))
-            order by o.finished_at limit @n
+            order by o.finished_at, o.id limit @n
             """, new { quiet = nowUtc - Debounce, stale = nowUtc - MaxWait, n = BulkPerPass + 1 }, ct)).ToList();
         var sent = 0;
         foreach (var bulkId in due.Take(BulkPerPass))

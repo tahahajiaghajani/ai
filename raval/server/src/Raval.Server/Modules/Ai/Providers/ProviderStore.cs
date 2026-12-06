@@ -211,7 +211,7 @@ internal sealed class ProviderStore(Db db, IServiceProvider services)
     public async Task<Guid> Create(ProviderInput input, Guid? by, CancellationToken ct = default)
     {
         Validate(input, null);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var options = OptionsFor(input);
         await db.Exec("""
             insert into ai.providers (id, name, kind, base_url, api_key, models, enabled, priority, max_concurrency, settings, created_by, updated_by)

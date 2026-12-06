@@ -281,7 +281,7 @@ public sealed class KeyEscrowService(Db db, RavalOptions options, AuditService a
             minPassphrase = MasterKeyEscrow.MinPassphrase,
             items = await db.Rows("""
                 select id, key_id, source, created_at, created_by_name, machine, note, verified_at, verified_by_name, coalesce(key_id = @keyId, false) as current
-                from core.key_escrows order by created_at desc limit 50
+                from core.key_escrows order by created_at desc, id desc limit 50
                 """, new { keyId }, ct),
         };
     }
@@ -299,7 +299,7 @@ public sealed class KeyEscrowService(Db db, RavalOptions options, AuditService a
         var note = string.IsNullOrWhiteSpace(input.Note) ? null : input.Note.Trim();
         if (note is { Length: > MasterKeyEscrow.MaxNote })
             throw ApiException.Validation(new Dictionary<string, string[]> { ["note"] = ["یادداشت بیش از ۲۰۰ نویسه است."] });
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var machine = Environment.MachineName;
         var file = await Task.Run(() => MasterKeyEscrow.Create(key, input.Passphrase!, id, "web", note, machine, DateTime.UtcNow), ct);
         var officers = await directory.GlobalHolders(Perm.ManageSecurity, 20, ct);

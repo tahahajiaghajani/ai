@@ -141,7 +141,7 @@ public sealed class JobQueue(Db db, Backlog backlog)
                 await backlog.Admit(c, null, lane, owner, options.Priority, ct);
             }
         }
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         const string sql = """
             insert into core.jobs (id, lane, kind, payload, priority, run_at, owner_id, dedupe_key, max_attempts)
             values (@id, @lane, @kind, @payload, @priority, coalesce(@runAt, now()), @owner, @dedupe, @max)

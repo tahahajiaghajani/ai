@@ -91,7 +91,7 @@ public sealed partial class EngineRun
         var kind = node.Type == NodeTypes.ManualTask ? "manual" : approval ? "approval" : "user";
         var task = new TaskRow
         {
-            Id = Guid.CreateVersion7(), InstanceId = inst.Row.Id, TokenId = t.Id, ProcessId = inst.Row.ProcessId, NodeId = node.Id, Name = name,
+            Id = Uuid7.New(), InstanceId = inst.Row.Id, TokenId = t.Id, ProcessId = inst.Row.ProcessId, NodeId = node.Id, Name = name,
             Description = description, Kind = kind, FormId = formId, FormVersion = formVersion, FormKey = formKey,
             RecordId = mode == "case" ? inst.Row.RecordId : null, AssigneeId = assignment.Assignee, CandidateUsers = assignment.Users,
             CandidateGroups = assignment.Groups, CandidateUnits = assignment.Units, CandidateRoles = assignment.Roles, CandidateRoleKeys = assignment.RoleKeys,
@@ -266,8 +266,8 @@ public sealed partial class EngineRun
         await C.ExecuteAsync(Tx.Cmd("update bpm.tasks set config = config - 'slaParked', updated_at = now() where id = @id", new { id = task.Id }, Ct));
         task.Config.Remove("slaParked");
         var cal = await _e.Calendar.Snapshot(Ct);
-        // the goal and the deadline before what escalates at the same moment (the jobs run in the order they are queued)
-        foreach (var j in parked.OfType<JsonObject>().OrderBy(j => j["payload"]?["kind"].S() is "warn" or "due" ? 0 : 1))
+        var jobs = new List<(JsonObject Payload, string Key, DateTime At, DateTime RunAt)>();
+        foreach (var j in parked.OfType<JsonObject>())
         {
             if (j["payload"] is not JsonObject payload || j["key"].S() is not { } key
                 || !DateTime.TryParse(j["runAt"].S(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var runAt)) continue;
@@ -279,8 +279,16 @@ public sealed partial class EngineRun
                 "escalate" when (payload["round"].I() ?? 1) == 1 && Escalation(task, index) is { } e && Linter.EscalationOn(e) != "start" => EscalationAt(task, e, index, cal),
                 var kind => pausedAt is { } p ? Shifted(cal, runAt.ToUniversalTime(), p, BusinessTime(task, kind == "remind" ? "reminders" : "escalations", index)) : runAt,
             };
-            if (at is { } when) await _e.Enqueue(Tx, "bpm.sla", payload.DeepClone(), when < Now ? Now : when, key, Ct);
+            if (at is { } when) jobs.Add((payload, key, when < Now ? Now : when, runAt.ToUniversalTime()));
         }
+        // queued in a defined order, as ScheduleSla queues them (jobs due at the same moment are taken in the order they are
+        // queued): the goal, the deadline, reminders and escalation levels at the same moment in turn, then as they were
+        // planned and by their place in the step's lists — a case suspended past several of them brings them all back for
+        // now (the parked list keeps no order: it comes from an UPDATE … RETURNING)
+        static int Turn(JsonObject payload) => payload["kind"].S() switch { "warn" => 0, "due" => 1, "remind" => 2, _ => 3 };
+        foreach (var (payload, key, at, _) in jobs.OrderBy(j => j.At).ThenBy(j => Turn(j.Payload)).ThenBy(j => j.RunAt)
+                     .ThenBy(j => j.Payload["index"].I() ?? 0).ThenBy(j => j.Key, StringComparer.Ordinal))
+            await _e.Enqueue(Tx, "bpm.sla", payload.DeepClone(), at, key, Ct);
     }
 
     /// <summary>A time planned before a pause, moved by the paused time (working time when the event counts working time).</summary>
@@ -357,14 +365,14 @@ public sealed partial class EngineRun
 
     public async Task AddComment(Guid instanceId, Guid? taskId, Guid author, string body) =>
         await C.ExecuteAsync(Tx.Cmd("insert into bpm.comments (id, instance_id, task_id, author_id, body, created_at) values (@id, @instanceId, @taskId, @author, @body, @now)",
-            new { id = Guid.CreateVersion7(), instanceId, taskId, author, body = body.Trim(), now = Now }, Ct));
+            new { id = Uuid7.New(), instanceId, taskId, author, body = body.Trim(), now = Now }, Ct));
 
     public async Task TaskAction(Guid instanceId, Guid? taskId, string action, Guid? actor, Guid? onBehalfOf, Guid? target, string? note, JsonObject? data = null)
     {
         await C.ExecuteAsync(Tx.Cmd("""
             insert into bpm.task_actions (id, task_id, instance_id, action, actor_id, on_behalf_of, target_user_id, note, data, created_at)
             values (@id, @taskId, @instanceId, @action, @actor, @onBehalfOf, @target, @note, @data, @now)
-            """, new { id = Guid.CreateVersion7(), taskId, instanceId, action, actor, onBehalfOf, target, note, data = new Jsonb(data), now = Now }, Ct));
+            """, new { id = Uuid7.New(), taskId, instanceId, action, actor, onBehalfOf, target, note, data = new Jsonb(data), now = Now }, Ct));
     }
 
     // ------------------------------------------------------------------------------------------ return («برگشت»)
@@ -372,7 +380,7 @@ public sealed partial class EngineRun
     public const string PreviousStepSql = """
         select node_id, coalesce(on_behalf_of, completed_by) from bpm.tasks
         where instance_id = @i and status = 'completed' and kind in ('user', 'approval', 'manual') and created_at <= @created and id <> @id
-        order by completed_at desc limit 1
+        order by completed_at desc, id desc limit 1
         """;
 
     /// <summary>Sends the case back to the step before this one (to the person who did it).</summary>
@@ -419,7 +427,7 @@ public sealed partial class EngineRun
         var (states, defaultState) = caseKey is null ? (null, null) : await InitiatorStates(inst, caseKey);
         var rework = new TaskRow
         {
-            Id = Guid.CreateVersion7(), InstanceId = inst.Row.Id, TokenId = token.Id, ProcessId = inst.Row.ProcessId, NodeId = node.Id,
+            Id = Uuid7.New(), InstanceId = inst.Row.Id, TokenId = token.Id, ProcessId = inst.Row.ProcessId, NodeId = node.Id,
             Name = $"اصلاح و ارسال دوباره: {inst.Process.Name}", Description = reason, Kind = "rework", FormId = formId, FormVersion = formVersion,
             FormKey = formKey, RecordId = inst.Row.RecordId, AssigneeId = initiator, CreatedAt = Now, Priority = task.Priority, FieldStates = states,
             Config = new JsonObject
@@ -527,7 +535,7 @@ public sealed partial class EngineRun
         await ParkSla(task);
         var info = new TaskRow
         {
-            Id = Guid.CreateVersion7(), InstanceId = inst.Row.Id, ProcessId = inst.Row.ProcessId, NodeId = task.NodeId, Name = $"درخواست اطلاعات: {task.Name}",
+            Id = Uuid7.New(), InstanceId = inst.Row.Id, ProcessId = inst.Row.ProcessId, NodeId = task.NodeId, Name = $"درخواست اطلاعات: {task.Name}",
             Description = question, Kind = "info", AssigneeId = from, CreatedAt = Now, Priority = task.Priority, ParentTaskId = task.Id,
             Config = new JsonObject
             {

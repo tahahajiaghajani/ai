@@ -290,7 +290,7 @@ public sealed partial class ProcessEngine
         {
             await run.C.ExecuteAsync(run.Tx.Cmd("""
                 insert into bpm.task_cc (id, task_id, instance_id, user_id, from_user, note, created_at) values (@id, @task, @inst, @u, @me, @note, @now)
-                """, new { id = Guid.CreateVersion7(), task = task.Id, inst = inst.Row.Id, u, me, note = input.Note?.Trim(), now = run.Now }, ct));
+                """, new { id = Uuid7.New(), task = task.Id, inst = inst.Row.Id, u, me, note = input.Note?.Trim(), now = run.Now }, ct));
             await run.Participant(inst.Row.Id, u, "cc");
             await run.Notify(u, "task.cc", $"رونوشت: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? ProcessText.Case(inst.Row.Number) : input.Note, $"/tasks/{task.Id}", inst.Row.Id, task.Id);
         }
@@ -373,7 +373,7 @@ public sealed partial class ProcessEngine
         if (inst.Row.Status == "suspended") throw ApiException.Conflict("این پرونده معلق است؛ پس از ازسرگیری می‌توانید ادامه دهید.", "suspended");
         if (inst.Row.Ended) throw ApiException.Conflict("این پرونده بسته شده است.", "closed");
         var acting = await Holder(run, who, task, inst, ct);
-        var info = await run.C.ExecuteScalarAsync<Guid?>(run.Tx.Cmd("select id from bpm.tasks where parent_task_id = @id and status = 'open' order by created_at desc limit 1", new { id = task.Id }, ct));
+        var info = await run.C.ExecuteScalarAsync<Guid?>(run.Tx.Cmd("select id from bpm.tasks where parent_task_id = @id and status = 'open' order by created_at desc, id desc limit 1", new { id = task.Id }, ct));
         if (info is { } i)
         {
             var infoAssignee = await run.C.ExecuteScalarAsync<Guid?>(run.Tx.Cmd("select assignee_id from bpm.tasks where id = @i", new { i }, ct));
@@ -452,7 +452,7 @@ public sealed partial class ProcessEngine
             foreach (var b in blobs)
                 await run.C.ExecuteAsync(run.Tx.Cmd("""
                     insert into bpm.attachments (id, instance_id, task_id, blob_id, name, uploaded_by, created_at) values (@id, @instanceId, @taskId, @blob, @name, @me, @now)
-                    """, new { id = Guid.CreateVersion7(), instanceId, taskId, blob = b.Id, name = b.FileName, me, now = run.Now }, ct));
+                    """, new { id = Uuid7.New(), instanceId, taskId, blob = b.Id, name = b.FileName, me, now = run.Now }, ct));
             await run.Participant(instanceId, me, "commenter");
             await AffectCase(run, instanceId, taskId, ct);
             return blobs.Count;

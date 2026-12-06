@@ -4,6 +4,7 @@ using Dapper;
 using Npgsql;
 using Raval.Core.Persian;
 using Raval.Modules.Admin;
+using Raval.Core.Data;
 
 namespace Raval.App.Install;
 
@@ -65,7 +66,7 @@ internal static class KeyCommand
     {
         Console.WriteLine($"master key: {keyId}");
         var (rows, error) = await Database(o, async c => (await c.QueryAsync<(DateTime CreatedAt, string Source, string? By, string? Machine, string? Note, DateTime? VerifiedAt)>("""
-            select created_at, source, created_by_name, machine, note, verified_at from core.key_escrows where key_id = @keyId order by created_at desc limit 10
+            select created_at, source, created_by_name, machine, note, verified_at from core.key_escrows where key_id = @keyId order by created_at desc, id desc limit 10
             """, new { keyId })).ToList());
         if (rows is null)
         {
@@ -106,7 +107,7 @@ internal static class KeyCommand
             Console.Error.WriteLine("error: " + e.Message);
             return 2;
         }
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var machine = Environment.MachineName;
         var escrow = MasterKeyEscrow.Create(o.Security.MasterKey!, passphrase, id, "cli", note, machine, DateTime.UtcNow);
         Directory.CreateDirectory(Path.GetDirectoryName(output)!);

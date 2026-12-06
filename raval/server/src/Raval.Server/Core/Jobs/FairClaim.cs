@@ -10,10 +10,11 @@ namespace Raval.Core.Jobs;
 /// before any of a lower one (negative priorities are bulk work and are left out unless bulk may run). Inside one
 /// priority the owners take turns: every owner with due jobs gets one job before any owner gets a second, the turns go
 /// round in owner order from where the last claim of that lane and priority stopped, and each owner's oldest due job
-/// goes first. Jobs without an owner (the system's) share one turn.
+/// goes first (jobs due at one moment in the order they were queued: by id, which grows in that order). Jobs without an
+/// owner (the system's) share one turn.
 /// <para>
 /// A claim costs the same whatever the backlog: the owners are found by a skip scan of <c>jobs_fair_idx</c> (lane,
-/// priority, owner, run_at; migration 0021), one index probe per owner, and at most as many owners and jobs per owner
+/// priority, owner, run_at, id; migrations 0021 and 0024), one index probe per owner, and at most as many owners and jobs per owner
 /// are read as the claim has workers to fill. Work that waits for later (a retry's back-off, a deferral, a timer) is
 /// passed over at the same cost: each probe reads an owner's oldest queued job, due or not, so an owner — or a priority
 /// — whose jobs all wait is one probe, never a read of those jobs (a condition on <c>run_at</c> in the skip scan itself
@@ -80,26 +81,26 @@ internal sealed class FairClaim
           (select f.k, f.run_at <= now(), (f.run_at <= now())::int from (
              select {{OwnerKey}} as k, run_at from core.jobs
               where lane = @lane and status = 'queued' and priority = @priority and {{OwnerKey}} > @cursor
-              order by {{OwnerKey}}, run_at limit 1) f)
+              order by {{OwnerKey}}, run_at, id limit 1) f)
           union all
           select x.k, x.run_at <= now(), a.depth + (x.run_at <= now())::int from after a cross join lateral (
              select {{OwnerKey}} as k, run_at from core.jobs
               where lane = @lane and status = 'queued' and priority = @priority and {{OwnerKey}} > a.k
-              order by {{OwnerKey}}, run_at limit 1) x
+              order by {{OwnerKey}}, run_at, id limit 1) x
           where a.depth < @n
         ),
         upto (k, due, depth) as (
           (select f.k, f.run_at <= now(), (f.run_at <= now())::int from (
              select {{OwnerKey}} as k, run_at from core.jobs
               where lane = @lane and status = 'queued' and priority = @priority and {{OwnerKey}} <= @cursor
-              order by {{OwnerKey}}, run_at limit 1) f
+              order by {{OwnerKey}}, run_at, id limit 1) f
             where (select count(*) from after where due) < @n)
           union all
           select x.k, x.run_at <= now(), u.depth + (x.run_at <= now())::int from upto u cross join lateral (
              select {{OwnerKey}} as k, run_at from core.jobs
               where lane = @lane and status = 'queued' and priority = @priority
                 and {{OwnerKey}} > u.k and {{OwnerKey}} <= @cursor
-              order by {{OwnerKey}}, run_at limit 1) x
+              order by {{OwnerKey}}, run_at, id limit 1) x
           where u.depth < @n
         ),
         -- an owner's depth counts the owners with due jobs up to it: theirs are the turns
@@ -110,9 +111,9 @@ internal sealed class FairClaim
         ),
         cand as (
           select x.id, o.turn, x.round from owners o cross join lateral (
-             select id, row_number() over (order by run_at) as round from core.jobs
+             select id, row_number() over (order by run_at, id) as round from core.jobs
               where lane = @lane and status = 'queued' and priority = @priority and run_at <= now() and {{OwnerKey}} = o.k
-              order by run_at limit @n) x
+              order by run_at, id limit @n) x
         ),
         pick as (
           -- the status is checked again here: under the row lock PostgreSQL re-evaluates only this query's own

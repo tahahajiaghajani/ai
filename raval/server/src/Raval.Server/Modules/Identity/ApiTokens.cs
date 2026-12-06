@@ -259,7 +259,7 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
         await DemandOwner(who, target, ct);
         var t = Check(input, await settings.Get<IdentitySettings>(ct));
         var token = "rv_" + Tokens.New();
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var mfa = CarriesMfa(who);
         await db.Tx(async (c, tx) =>
         {
@@ -289,7 +289,7 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
         var t = Check(new ApiTokenInput(old.Name, old.UserId, [.. old.Scopes ?? []], DateTime.UtcNow.AddDays(days), old.Description,
             [.. old.AllowedNetworks ?? []]), s);
         var token = "rv_" + Tokens.New();
-        var newId = Guid.CreateVersion7();
+        var newId = Uuid7.New();
         var mfa = CarriesMfa(who);
         await db.Tx(async (c, tx) =>
         {
@@ -324,7 +324,7 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
                case when t.revoked_at is not null then 'revoked' when t.expires_at <= now() then 'expired' else 'active' end as state
         from iam.api_tokens t join iam.users u on u.id = t.user_id left join iam.users cb on cb.id = t.created_by
         where (@userId::uuid is null or t.user_id = @userId)
-        order by t.revoked_at nulls first, t.created_at desc
+        order by t.revoked_at nulls first, t.created_at desc, t.id desc
         limit 1000
         """, new { userId }, ct);
 
@@ -457,7 +457,7 @@ public static class SessionAdmin
                 select s.id, s.user_id, u.display_name, u.username::text as username, s.created_at, s.last_seen_at, s.expires_at, s.ip, s.user_agent,
                        s.mfa_passed, (s.id = @sid) as current, u.is_system_admin
                 from iam.sessions s join iam.users u on u.id = s.user_id
-                {where} order by s.last_seen_at desc limit @SafeSize offset @Offset
+                {where} order by s.last_seen_at desc, s.created_at desc, s.id desc limit @SafeSize offset @Offset
                 """, args, ct);
             var total = await db.Scalar<long>($"select count(*) from iam.sessions s join iam.users u on u.id = s.user_id {where}", args, ct);
             return Results.Ok(new Paged<System.Text.Json.Nodes.JsonObject>(items, total, p.SafePage, p.SafeSize));

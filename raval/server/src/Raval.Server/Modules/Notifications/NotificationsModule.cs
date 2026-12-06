@@ -170,7 +170,7 @@ public sealed class NotificationsModule : IModule
                 select d.notification_id, d.channel, d.status, d.target, d.attempts, d.last_error, d.sent_at, d.updated_at,
                        n.kind, n.title, n.created_at, u.display_name as user_name
                 from core.notification_deliveries d join core.notifications n on n.id = d.notification_id left join iam.users u on u.id = n.user_id
-                {where} order by d.updated_at desc limit @SafeSize offset @Offset
+                {where} order by d.updated_at desc, d.notification_id desc, d.channel limit @SafeSize offset @Offset
                 """, args, ct);
             var total = await db.Scalar<long>($"select count(*) from core.notification_deliveries d {where}", args, ct);
             var stats = await db.Rows("""

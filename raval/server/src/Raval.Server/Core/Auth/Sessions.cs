@@ -125,7 +125,7 @@ public sealed class SessionStore(Db db, SettingsService settings, Raval.Core.Acc
             var ended = await c.QueryAsync<string>(tx.Cmd("""
                 update iam.sessions set revoked_at = now()
                 where id in (select id from iam.sessions where user_id = @userId and revoked_at is null
-                             order by last_seen_at desc offset @max)
+                             order by last_seen_at desc, created_at desc, id desc offset @max)
                 returning id
                 """, new { userId, max = Math.Max(1, s.MaxSessionsPerUser) }, ct));
             foreach (var e in ended) SessionChanged(e);

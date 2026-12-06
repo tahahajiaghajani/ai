@@ -68,7 +68,7 @@ public static class FormEndpoints
                        r.created_at, r.updated_at, r.submitted_at
                 from forms.records r join forms.forms f on f.id = r.form_id and f.deleted_at is null
                 where r.owner_id = @me and r.deleted_at is null
-                order by r.updated_at desc limit 200
+                order by r.updated_at desc, r.id desc limit 200
                 """, new { me = who.Id }, ct);
             // owning a record is not reading it: unique permissions, deny assignments or a revoked right may hide it now
             var readable = new HashSet<Guid>();

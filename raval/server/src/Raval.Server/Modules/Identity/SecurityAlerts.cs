@@ -19,7 +19,7 @@ public sealed class SecurityAlerts(Db db, PrincipalDirectory directory, IService
         people.ExceptWith(emergency);
         if (people.Count == 0)
             people = (await db.Query<Guid>("""
-                select id from iam.users where is_system_admin and not emergency and deleted_at is null and status = 'active' order by created_at limit 50
+                select id from iam.users where is_system_admin and not emergency and deleted_at is null and status = 'active' order by created_at, id limit 50
                 """, ct: ct)).ToHashSet();
         if (people.Count == 0) return;
         using var scope = scopes.CreateScope();

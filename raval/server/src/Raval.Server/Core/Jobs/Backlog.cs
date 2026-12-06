@@ -122,7 +122,7 @@ public sealed class Backlog(SettingsService settings, HardwareProfile profile)
         )
         """;
 
-    /// <summary>The owner's due jobs of the class, up to @cap: per priority on <c>jobs_fair_idx</c> (lane, priority, owner, run_at).</summary>
+    /// <summary>The owner's due jobs of the class, up to @cap: per priority on <c>jobs_fair_idx</c> (lane, priority, owner, run_at, id).</summary>
     private static readonly string OwnerCount = Priorities + $"""
         select count(*) from (
           select 1 from c cross join lateral (

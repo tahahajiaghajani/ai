@@ -97,7 +97,7 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
                 var prev = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("""
                     select coalesce(on_behalf_of, completed_by) from bpm.tasks
                     where instance_id = @i and status = 'completed' and node_id <> @n and kind in ('user', 'approval', 'manual')
-                    order by completed_at desc limit 1
+                    order by completed_at desc, id desc limit 1
                     """, new { i = inst.Id, n = node.Id }, ct));
                 prev ??= inst.InitiatorId;
                 if (prev is null) throw new EngineFault("مرحلهٔ پیشین انجام‌دهنده ندارد.", "assignment");
@@ -161,7 +161,7 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
                 var who = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("""
                     select coalesce(on_behalf_of, completed_by, assignee_id) from bpm.tasks
                     where instance_id = @i and node_id = @n and status = 'completed'
-                    order by completed_at desc limit 1
+                    order by completed_at desc, id desc limit 1
                     """, new { i = inst.Id, n = other }, ct));
                 var name = ctx.Model.Nodes.TryGetValue(other, out var on) ? on.DisplayName : other;
                 return who is { } w ? AssignmentResult.To(w) : throw new EngineFault($"مرحلهٔ «{name}» هنوز انجام نشده است.", "assignment");
@@ -628,7 +628,7 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
                   and u.status = 'active' and u.deleted_at is null
                   and (coalesce((d.scope->>'all')::boolean, false)
                        or jsonb_exists(coalesce(d.scope->'processes', '[]'::jsonb), @key) or jsonb_exists(coalesce(d.scope->'processes', '[]'::jsonb), @pid))
-                order by d.created_at desc limit 1
+                order by d.created_at desc, d.id desc limit 1
                 """, new { current, key = process.Key, pid = process.Id.ToString() }, ct));
             if (next is null || next == user) break;
             from ??= current;

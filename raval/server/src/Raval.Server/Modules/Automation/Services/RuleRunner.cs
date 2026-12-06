@@ -225,9 +225,9 @@ public sealed class RuleRunner(
                     return;
                 }
                 ctx = await Context(tx, rule, form, current, row, who, ev, ct);
-                // fields the form no longer has read as false (as in a schedule's SQL): the rules list says so
-                var c0 = ctx;
-                missing = RuleContext.MissingFieldsWarning(condition, current, k => c0.Field(k)?.Label);
+                // fields the form no longer has read as false (as in a schedule's SQL): the rules list says so, in the words a
+                // schedule of the rule uses, whichever record's run records it
+                missing = RuleContext.MissingFieldsWarning(condition, current);
                 // the event as the identity may know it: not a change of fields hidden from it
                 if (ctx.TriggerOnHiddenField(rule.Def) is { } problem) { skipped = new Outcome(Discarded, null, problem, []); return; }
                 if (ctx.OnlyHiddenChanges(rule.Def) is { } hidden) { skipped = Outcome.Skip(SkipCodes.NoAccess, hidden); return; }
@@ -298,7 +298,7 @@ public sealed class RuleRunner(
         {
             // internal comments trigger no rule (Dispatcher): the latest public one stands in for the event
             var cid = await db.Scalar<Guid?>("""
-                select id from forms.record_comments where record_id = @recordId and deleted_at is null and visibility = 'public' order by created_at desc limit 1
+                select id from forms.record_comments where record_id = @recordId and deleted_at is null and visibility = 'public' order by created_at desc, id desc limit 1
                 """, new { recordId }, ct);
             eventKey = cid is { } c0 ? "c:" + c0 : "m:dry";
             triggerMatched = cid is not null;
@@ -666,7 +666,7 @@ public sealed class RuleRunner(
             throw ApiException.Forbidden("نویسندهٔ قاعده اجازهٔ نوشتن نظر روی این رکورد را ندارد.");
         if (!x.Dry)
         {
-            var id = Guid.CreateVersion7();
+            var id = Uuid7.New();
             await tx.Connection!.ExecuteAsync(tx.Cmd("insert into forms.record_comments (id, record_id, author_id, body) values (@id, @record, @author, @body)",
                 new { id, record = ctx.Record.Id, author = ctx.Who.User?.Id ?? ctx.Rule.OwnerId, body }, ct));
             await tx.Connection!.ExecuteAsync(tx.Cmd("""

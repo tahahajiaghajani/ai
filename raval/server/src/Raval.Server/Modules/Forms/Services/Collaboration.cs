@@ -901,7 +901,7 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
         // a link is part of both records: neither may be in an archived workspace
         await forms.RequireWritable(form);
         await forms.RequireWritable(targetForm);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await WorkspaceGuard.RequireWritable(tx, [form.WorkspaceId, targetForm.WorkspaceId], ct);

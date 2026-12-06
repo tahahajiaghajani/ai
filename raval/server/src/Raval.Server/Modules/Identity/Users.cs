@@ -249,7 +249,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
             throw ApiException.Forbidden("فقط مدیر سامانه می‌تواند مدیر سامانهٔ دیگری تعیین کند.");
         await DemandProfileGrantable(who, null, p, input.ManagerId, input.OrgUnitId, MergeAttributes(input.Attributes, p), ct);
 
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await sod.Guard(who, "user.created", async (c, tx, check) =>
         {
             check.Include([id]);

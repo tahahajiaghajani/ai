@@ -86,8 +86,8 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
         var result = await retriever.Search(who, retrievalQuery, scope, Math.Clamp(s.RagContextChunks, 1, 20), forAi: true, AiPriority.Interactive, ct);
 
         // conversation and question are stored before the answer streams
-        var convId = conv?.Id ?? Guid.CreateVersion7();
-        var questionId = Guid.CreateVersion7();
+        var convId = conv?.Id ?? Uuid7.New();
+        var questionId = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             if (conv is null)
@@ -292,7 +292,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
     private async Task<Guid> Save(UserContext who, Guid convId, string text, string mode, List<JsonObject> citations, List<Source> sources,
         string? model, int? tokensIn, int? tokensOut, string question, bool toModel)
     {
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var passages = new JsonArray(sources.Select(x => (JsonNode)new JsonObject
         {
             ["n"] = x.N, ["chunkId"] = x.P.ChunkId, ["documentId"] = x.P.DocumentId, ["versionId"] = x.P.VersionId,
@@ -342,7 +342,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
                    (select count(*) from docs.messages m where m.conversation_id = c.id and m.role = 'user') as questions
             from docs.conversations c
             where c.user_id = @uid and c.deleted_at is null and (@doc::text is null or c.scope->>'documentId' = @doc)
-            order by c.updated_at desc limit 100
+            order by c.updated_at desc, c.id desc limit 100
             """, new { uid = who.Require().Id, doc = documentId?.ToString() }, ct);
 
     /// <summary>A conversation with its messages as the person may read them now (<see cref="TrimMessages"/>).</summary>

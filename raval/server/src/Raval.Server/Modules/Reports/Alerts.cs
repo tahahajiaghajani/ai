@@ -256,7 +256,7 @@ public sealed class AlertStore(Db db, ReportStore reports, ReportEngine engine, 
             select {Cols}, u.display_name as created_by_name, s.firing, s.last_value, s.last_fired_at
             from rpt.alerts a left join iam.users u on u.id = a.created_by left join rpt.alert_states s on s.alert_id = a.id and s.user_id = @me
             where a.report_id = @reportId and (@manage or a.created_by = @me)
-            order by a.created_at
+            order by a.created_at, a.id
             """, new { reportId, me, manage }, ct);
         return rows.Select(a => (object)new
         {
@@ -374,7 +374,7 @@ public sealed class AlertStore(Db db, ReportStore reports, ReportEngine engine, 
         var recipients = Recipients(who, r, p, input.Recipients);
         var title = Title(input.Title);
         var enabled = input.Enabled ?? true;
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         // the first check right away: a value already past the line is told now
         var next = enabled ? DateTime.UtcNow : (DateTime?)null;
         await db.Tx(async (c, tx) =>

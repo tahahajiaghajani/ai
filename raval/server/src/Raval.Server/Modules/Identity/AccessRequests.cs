@@ -100,7 +100,7 @@ public sealed class AccessRequestService(Db db, AccessService access, Securables
                      : await directory.UsersWith(s.Id, Perm.ManagePermissions, 50, ct))
             if (u != requesterId && await ContextOf(u, ct) is { } ctx && await CanDecide(ctx, s.Id, levelPermissions, ct)) approvers.Add(u);
         if (approvers.Count == 0)
-            approvers = (await db.Query<Guid>("select id from iam.users where is_system_admin and deleted_at is null and status = 'active' and id <> @requesterId order by created_at limit 20",
+            approvers = (await db.Query<Guid>("select id from iam.users where is_system_admin and deleted_at is null and status = 'active' and id <> @requesterId order by created_at, id limit 20",
                 new { requesterId }, ct)).ToList();
         return approvers;
     }
@@ -201,7 +201,7 @@ public sealed class AccessRequestService(Db db, AccessService access, Securables
         var approvers = manager is null ? await Approvers(s, level.Permissions, me.Id, ct) : [];
         var titleForManager = managerCtx is null ? null : await TitleFor(managerCtx, s, ct);
 
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
@@ -244,7 +244,7 @@ public sealed class AccessRequestService(Db db, AccessService access, Securables
 
     public async Task<List<JsonObject>> Mine(UserContext who, CancellationToken ct)
     {
-        var rows = await db.Rows(Select + " where r.requester_id = @u order by r.created_at desc limit 200", new { u = who.Id, days = await ExpiryDays(ct) }, ct);
+        var rows = await db.Rows(Select + " where r.requester_id = @u order by r.created_at desc, r.id desc limit 200", new { u = who.Id, days = await ExpiryDays(ct) }, ct);
         // security trimming: the title of something the person cannot browse stays hidden
         foreach (var r in rows)
         {
@@ -267,7 +267,7 @@ public sealed class AccessRequestService(Db db, AccessService access, Securables
     {
         var days = await ExpiryDays(ct);
         var result = new List<JsonObject>();
-        foreach (var r in await db.Rows(Select + $" where r.status = 'manager' and r.manager_id = @u and r.requester_id <> @u and {Fresh} order by r.created_at limit 500",
+        foreach (var r in await db.Rows(Select + $" where r.status = 'manager' and r.manager_id = @u and r.requester_id <> @u and {Fresh} order by r.created_at, r.id limit 500",
                      new { u = who.Id, days }, ct))
         {
             var s = await access.Securable(Guid.Parse(r["securableId"]!.GetValue<string>()), ct);
@@ -279,7 +279,7 @@ public sealed class AccessRequestService(Db db, AccessService access, Securables
             r["step"] = "manager";
             result.Add(r);
         }
-        var rows = await db.Rows(Select + $" where r.status = 'pending' and r.requester_id <> @u and {Fresh} order by r.created_at limit 500", new { u = who.Id, days }, ct);
+        var rows = await db.Rows(Select + $" where r.status = 'pending' and r.requester_id <> @u and {Fresh} order by r.created_at, r.id limit 500", new { u = who.Id, days }, ct);
         var levels = (await db.Query<(Guid Id, long Permissions)>("select id, permissions from iam.permission_levels", ct: ct)).ToDictionary(x => x.Id, x => x.Permissions);
         foreach (var r in rows)
             if (await CanDecide(who, Guid.Parse(r["securableId"]!.GetValue<string>()), levels.GetValueOrDefault(Guid.Parse(r["permissionLevelId"]!.GetValue<string>())), ct))
@@ -291,7 +291,7 @@ public sealed class AccessRequestService(Db db, AccessService access, Securables
     }
 
     public async Task<List<JsonObject>> All(string? status, CancellationToken ct) =>
-        await db.Rows(Select + " where (@status::text is null or r.status = @status) order by r.created_at desc limit 1000", new { status, days = await ExpiryDays(ct) }, ct);
+        await db.Rows(Select + " where (@status::text is null or r.status = @status) order by r.created_at desc, r.id desc limit 1000", new { status, days = await ExpiryDays(ct) }, ct);
 
     /// <summary>
     /// Approves a request: at the manager's step the requester's manager confirms it (it goes on to the item's managers,

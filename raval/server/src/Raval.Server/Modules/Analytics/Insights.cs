@@ -37,7 +37,7 @@ public sealed class InsightStore(Db db, AccessService access)
                     values (@id, @kind, @scope, @sec, @title, @body, @data, @severity, now() + @valid, @fp)
                     """, new
                 {
-                    id = Guid.CreateVersion7(), kind = d.Kind, scope = new Jsonb(d.Scope), sec = d.SecurableId, title = d.Title, body = d.Body,
+                    id = Uuid7.New(), kind = d.Kind, scope = new Jsonb(d.Scope), sec = d.SecurableId, title = d.Title, body = d.Body,
                     data = new Jsonb(d.Data), severity = d.Severity, valid = d.ValidFor, fp = d.Fingerprint,
                 }, ct));
             }
@@ -73,7 +73,7 @@ public sealed class InsightStore(Db db, AccessService access)
             select id, kind, scope, securable_id, title, body, data, severity, created_at, valid_until from rpt.insights
             where dismissed_at is null and (valid_until is null or valid_until > now())
               and (@kind::text is null or kind = @kind) and (@pid::text is null or scope->>'processId' = @pid)
-            order by case severity when 'critical' then 0 when 'warning' then 1 else 2 end, created_at desc limit 500
+            order by case severity when 'critical' then 0 when 'warning' then 1 else 2 end, created_at desc, id desc limit 500
             """, new { kind, pid = processId?.ToString() }, ct);
         var cache = new Dictionary<Guid, bool>();
         var result = new List<JsonObject>();

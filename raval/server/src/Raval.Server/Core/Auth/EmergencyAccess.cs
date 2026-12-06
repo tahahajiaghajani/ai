@@ -290,7 +290,7 @@ public sealed class BreakGlassAnnouncer(Db db, IServiceProvider sp, ILogger<Brea
         {
             var events = (await db.Query<EventRow>("""
                 update iam.break_glass_events set announced_at = now()
-                where id in (select id from iam.break_glass_events where announced_at is null order by at limit 100 for update skip locked)
+                where id in (select id from iam.break_glass_events where announced_at is null order by at, id limit 100 for update skip locked)
                 returning id, at, kind, username, machine, os_user, details
                 """, ct: ct)).OrderBy(e => e.At).ToList();
             foreach (var e in events)

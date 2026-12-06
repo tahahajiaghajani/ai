@@ -61,7 +61,7 @@ public sealed partial class CredentialMove(Db db, Securables securables, AuditSe
         var processes = (await db.Query<(Guid Id, string Key, Guid WorkspaceId, bool Deleted)>("""
             select p.id, p.key, p.workspace_id, p.deleted_at is not null from bpm.processes p
             where p.draft_xml ~* @re or exists(select 1 from bpm.process_versions v where v.process_id = p.id and v.bpmn_xml ~* @re)
-            order by p.created_at
+            order by p.created_at, p.id
             """, new { re = Candidates }, ct)).ToList();
         var protector = services.GetService<SecretProtector>();
         if (processes.Count > 0 && protector is null)
@@ -201,7 +201,7 @@ public sealed partial class CredentialMove(Db db, Securables securables, AuditSe
             var secrets = new JsonObject();
             if (user is not null) secrets["password"] = protector.Protect(password ?? "");
             if (values.Count > 0) secrets["values"] = new JsonObject(values.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)protector.Protect(kv.Value))));
-            var id = Guid.CreateVersion7();
+            var id = Uuid7.New();
             var title = $"{host} (منتقل‌شده از مدل‌ها)";
             var sid = await owner.Secure.Create(tx, "connection", WellKnown.SystemSecurable, title, null, null, ct: ct);
             await c.ExecuteAsync(tx.Cmd("update iam.securables set inherits = false, acl_id = @sid where id = @sid", new { sid }, ct));

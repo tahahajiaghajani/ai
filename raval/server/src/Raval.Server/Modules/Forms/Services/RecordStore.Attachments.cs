@@ -142,7 +142,7 @@ public sealed partial class RecordStore
             order by t.n
             on conflict do nothing
             returning blob_id
-            """, new { recordId, commentId, me, ids = files.Select(_ => Guid.CreateVersion7()).ToArray(), blobs = files.Select(f => f.Id).ToArray() }, ct))).ToHashSet();
+            """, new { recordId, commentId, me, ids = files.Select(_ => Uuid7.New()).ToArray(), blobs = files.Select(f => f.Id).ToArray() }, ct))).ToHashSet();
         if (commentId is not null && inserted.Count < files.Count)
         {
             var already = files.Where(f => !inserted.Contains(f.Id)).Select(f => $"«{f.FileName}»").ToList();

@@ -38,7 +38,7 @@ public sealed class BackupService(Db db, RavalOptions options, SettingsService s
         var s = await settings.Get<BackupSettings>(ct);
         var folder = Folder(s);
         Directory.CreateDirectory(folder);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var local = Jalali.ToTehran(DateTime.UtcNow);
         var (jy, jm, jd) = Jalali.Parts(DateTime.UtcNow);
         var name = $"raval-{jy:0000}{jm:00}{jd:00}-{local:HHmmss}.dump";
@@ -153,7 +153,7 @@ public sealed class BackupService(Db db, RavalOptions options, SettingsService s
     private async Task<int> Prune(BackupSettings s, string folder, CancellationToken ct)
     {
         if (s.KeepDays <= 0) return 0;
-        var newest = await db.Scalar<Guid?>("select id from core.backups where status = 'ok' order by started_at desc limit 1", ct: ct);
+        var newest = await db.Scalar<Guid?>("select id from core.backups where status = 'ok' order by started_at desc, id desc limit 1", ct: ct);
         var old = (await db.Query<(Guid Id, string? Directory, string? FileName)>("""
             select id, directory, file_name from core.backups
             where status = 'ok' and started_at < now() - make_interval(days => @days) and id is distinct from @newest
@@ -218,7 +218,7 @@ public sealed class BackupService(Db db, RavalOptions options, SettingsService s
             var items = await db.Rows("""
                 select b.id, b.kind, b.status, b.started_at, b.finished_at, b.file_name, b.directory, b.size_bytes, b.blobs_copied, b.blobs_bytes, b.duration_ms,
                        b.error, u.display_name as created_by_name
-                from core.backups b left join iam.users u on u.id = b.created_by order by b.started_at desc limit 200
+                from core.backups b left join iam.users u on u.id = b.created_by order by b.started_at desc, b.id desc limit 200
                 """, ct: ct);
             foreach (var i in items)
                 i["exists"] = i["fileName"] is { } f && i["directory"] is { } d && File.Exists(Path.Combine(d.GetValue<string>(), f.GetValue<string>()));

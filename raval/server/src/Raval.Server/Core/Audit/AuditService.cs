@@ -340,7 +340,7 @@ public sealed class AuditService(Db db, RavalOptions? options = null)
         await c.ExecuteAsync(tx.Cmd("""
             insert into core.audit_anchors (id, kind, seq, hash, checkpoint_seq, checkpoint_hash, at, key_id, signature, created_by_name)
             values (@id, 'switch', @Seq, @Hash, @CheckpointSeq, @CheckpointHash, @At, @KeyId, @Signature, @CreatedByName)
-            """, new { id = Guid.CreateVersion7(), sw.Seq, sw.Hash, sw.CheckpointSeq, sw.CheckpointHash, sw.At, sw.KeyId, sw.Signature, sw.CreatedByName }, ct));
+            """, new { id = Uuid7.New(), sw.Seq, sw.Hash, sw.CheckpointSeq, sw.CheckpointHash, sw.At, sw.KeyId, sw.Signature, sw.CreatedByName }, ct));
         await Write(UserContext.System(), "audit.keyed", null, null, new { switchSeq = sw.Seq, keyId = sw.KeyId }, tx: tx, ct: ct);
         return (sw, null);
     }
@@ -371,7 +371,7 @@ public sealed class AuditService(Db db, RavalOptions? options = null)
             await c.ExecuteAsync(tx.Cmd("""
                 insert into core.audit_anchors (id, kind, seq, hash, switch_seq, at, key_id, signature, created_by, created_by_name, file)
                 values (@id, 'head', @Seq, @Hash, @SwitchSeq, @At, @KeyId, @Signature, @by, @byName, @file)
-                """, new { id = Guid.CreateVersion7(), h.Seq, h.Hash, h.SwitchSeq, h.At, h.KeyId, h.Signature, by = who.User?.Id, byName = ActorName(who), file }, ct));
+                """, new { id = Uuid7.New(), h.Seq, h.Hash, h.SwitchSeq, h.At, h.KeyId, h.Signature, by = who.User?.Id, byName = ActorName(who), file }, ct));
             if (trigger != "nightly")
                 await Write(who, "audit.head_exported", null, null,
                     new { seq = h.Seq, hash = h.Hash is null ? null : Convert.ToHexStringLower(h.Hash), keyId = h.KeyId, trigger, file }, tx: tx, ct: ct);

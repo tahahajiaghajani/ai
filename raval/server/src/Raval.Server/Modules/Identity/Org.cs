@@ -196,7 +196,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         if (input.ParentId is null) errors["parentId"] = ["واحد والد را انتخاب کنید."];
         if (errors.Count > 0) throw ApiException.Validation(errors);
         var parent = await Unit(input.ParentId!.Value, ct);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await Placing(who, "org.unit_created", [name, code], async (c, tx, _) =>
         {
             await CheckUnitRefs(c, tx, null, code, input.ManagerId, ct);
@@ -308,7 +308,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
             select u.id, u.username::text as username, u.display_name, u.title, u.status, ou.name as org_unit_name, u.org_unit_id,
                    (ou.manager_id = u.id) as is_manager
             from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id
-            {where} order by (ou.manager_id = u.id) desc nulls last, u.display_name limit @SafeSize offset @Offset
+            {where} order by (ou.manager_id = u.id) desc nulls last, u.display_name, u.username limit @SafeSize offset @Offset
             """, args, ct);
         var total = await db.Scalar<long>($"select count(*) from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id {where}", args, ct);
         return new Paged<JsonObject>(items, total, p.SafePage, p.SafeSize);
@@ -338,7 +338,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         if (errors.Count > 0) throw ApiException.Validation(errors);
         if (await db.Scalar<bool>("select exists(select 1 from iam.roles where code = @code)", new { code }, ct))
             throw ApiException.Conflict($"سمتی با کد «{code}» وجود دارد.", "duplicate_code");
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("insert into iam.roles (id, code, name, description, category, updated_at) values (@id, @code, @name, @d, @cat, now())",
@@ -403,7 +403,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
         var validTo = Dates.Utc(input.ValidTo, endOfDay: true);
         if (validTo is { } v && v <= DateTime.UtcNow) throw ApiException.BadRequest("تاریخ پایان گذشته است.");
         await access.DemandGrantable(who, "role", input.RoleId, ct, self: input.UserId == who.User?.Id);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await sod.Guard(who, "org.role_assigned", async (c, tx, check) =>
         {
             // separation of duties: giving the role again in the same unit renews the holding, which counts as gaining it

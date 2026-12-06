@@ -97,7 +97,7 @@ public sealed class RunQueue(JobQueue queue, Backlog backlog, Db db, LiveEvents 
                 }
             }
         }
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var inserted = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("""
             insert into auto.runs (id, rule_id, workspace_id, form_id, record_id, event_key, trigger, event, actor_id, depth, status, skip_code, error,
                                    finished_at, duration_ms, run_at, rule_enabled_at)

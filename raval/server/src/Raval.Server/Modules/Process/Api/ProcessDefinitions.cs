@@ -108,7 +108,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         if (ws.Archived) throw WorkspaceGuard.Refusal(ws.Name);
         if (await db.Scalar<bool>("select exists(select 1 from bpm.processes where key = @Key and deleted_at is null)", input, ct))
             throw ApiException.Conflict("فرایندی با این کلید وجود دارد.", "duplicate");
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await WorkspaceGuard.RequireWritable(tx, ws.Id, ct);
@@ -239,7 +239,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
             await c.ExecuteAsync(tx.Cmd("select 1 from bpm.processes where id = @id for update", new { id }, ct));
             var before = await DecisionPins.Of(c, tx, id, await c.ExecuteScalarAsync<int?>(tx.Cmd("select current_version from bpm.processes where id = @id", new { id }, ct)), ct);
             version = await c.ExecuteScalarAsync<int>(tx.Cmd("select coalesce(max(version), 0) + 1 from bpm.process_versions where process_id = @id", new { id }, ct));
-            var versionId = Guid.CreateVersion7();
+            var versionId = Uuid7.New();
             await c.ExecuteAsync(tx.Cmd("""
                 insert into bpm.process_versions (id, process_id, version, bpmn_xml, model, published_by, note) values (@versionId, @id, @version, @xml, @model, @by, @note)
                 """, new { versionId, id, version, xml, model = new Jsonb(model.ToJson()), by = who.Id, note = input.Note }, ct));
@@ -290,7 +290,7 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         // keys are the workspace's own: the same key in another workspace is another table
         if (await db.Scalar<bool>("select exists(select 1 from bpm.decisions where workspace_id = @wsId and key = @Key and deleted_at is null)", new { wsId, input.Key }, ct))
             throw ApiException.Conflict("جدول تصمیمی با این کلید در این فضای کاری وجود دارد.", "duplicate");
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var def = DecisionDefinition.From(input.Definition).ToJson();
         await db.Tx(async (c, tx) =>
         {

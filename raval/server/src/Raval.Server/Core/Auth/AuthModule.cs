@@ -82,7 +82,7 @@ public sealed class AuthModule : IModule
                 select id, created_at, last_seen_at, ip, user_agent, (id = @sid) as current
                 from iam.sessions where user_id = @uid and revoked_at is null and expires_at > now()
                   and last_seen_at > now() - make_interval(mins => @idle)
-                order by last_seen_at desc
+                order by last_seen_at desc, created_at desc, id desc
                 """, new { uid = who.Id, sid = who.Require().SessionId, idle = (await settings.Get<SecuritySettings>(ct)).SessionIdleMinutes }, ct))).RequireAuthorization();
         g.MapDelete("/sessions/{id}", async (string id, UserContext who, Db db, SessionStore sessions) =>
         {
@@ -711,7 +711,7 @@ public sealed class AuthModule : IModule
         if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrWhiteSpace(req.DisplayName)) errors.Add("نام کاربری و نام نمایشی لازم است.");
         if (errors.Count > 0 || req.Username is null || req.DisplayName is null || req.Password is null)
             throw ApiException.Validation(new Dictionary<string, string[]> { ["password"] = [.. errors] });
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var hash = await PasswordHasher.HashAsync(req.Password, ct);
         await db.Tx(async (c, tx) =>
         {

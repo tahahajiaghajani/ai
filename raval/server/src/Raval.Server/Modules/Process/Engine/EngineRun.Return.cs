@@ -16,6 +16,8 @@ public sealed class ReturnTargetRow
     public Guid? By { get; set; }
     public string? ByName { get; set; }
     public DateTime CompletedAt { get; set; }
+    /// <summary>The task: of completions at one moment, the one made last is the latest.</summary>
+    public Guid Id { get; set; }
 }
 
 public sealed partial class EngineRun
@@ -25,10 +27,10 @@ public sealed partial class EngineRun
     /// creation, @id the task): user, approval and manual steps, with who did it (for the person they acted for).
     /// </summary>
     public const string ReturnTargetsSql = """
-        select distinct on (t.node_id) t.node_id, t.name, coalesce(t.on_behalf_of, t.completed_by) as by, u.display_name as by_name, t.completed_at
+        select distinct on (t.node_id) t.node_id, t.name, coalesce(t.on_behalf_of, t.completed_by) as by, u.display_name as by_name, t.completed_at, t.id
         from bpm.tasks t left join iam.users u on u.id = coalesce(t.on_behalf_of, t.completed_by)
         where t.instance_id = @i and t.status = 'completed' and t.kind in ('user', 'approval', 'manual') and t.created_at <= @created and t.id <> @id
-        order by t.node_id, t.completed_at desc
+        order by t.node_id, t.completed_at desc, t.id desc
         """;
 
     /// <summary>
@@ -44,7 +46,7 @@ public sealed partial class EngineRun
         return rows
             .Where(r => r.By is not null && r.NodeId != task.NodeId && model.Nodes.TryGetValue(r.NodeId, out var n)
                 && n.Scope == here.Scope && n.MultiInstance is null && model.IsReturnTarget(r.NodeId, task.NodeId))
-            .OrderByDescending(r => r.CompletedAt)
+            .OrderByDescending(r => r.CompletedAt).ThenByDescending(r => r.Id)
             .Select(r => new ReturnTarget(r.NodeId, r.Name, r.By!.Value, r.ByName, r.CompletedAt))
             .ToList();
     }

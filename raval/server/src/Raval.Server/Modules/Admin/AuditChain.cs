@@ -226,7 +226,7 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
                 keyed = audit.Key is not null,
                 keyId = audit.Key?.Id,
                 @switch = await db.Row("select seq, at from core.audit_anchors where kind = 'switch'", ct: ct),
-                heads = await db.Rows("select seq, at, created_by_name, file from core.audit_anchors where kind = 'head' order by at desc limit 10", ct: ct),
+                heads = await db.Rows("select seq, at, created_by_name, file from core.audit_anchors where kind = 'head' order by at desc, id desc limit 10", ct: ct),
                 blocked = sealer.Blocked,
             });
         });

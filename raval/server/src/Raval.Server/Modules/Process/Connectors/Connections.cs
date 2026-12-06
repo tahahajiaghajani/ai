@@ -140,7 +140,7 @@ public sealed partial class ConnectionStore(Db db, AccessService access, Securab
         Throw(errors);
         if (await db.Scalar<bool>("select exists(select 1 from bpm.connections where name = @name and deleted_at is null)", new { name }, ct))
             throw ApiException.Conflict("اتصالی با این نام وجود دارد.", "duplicate");
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             var sid = await securables.Create(tx, "connection", WellKnown.SystemSecurable, built.Title, who.Id, null, ct: ct);

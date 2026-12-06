@@ -194,7 +194,7 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
                 : "جانشین انتخاب‌شده کارهایش را مستقیم یا با واسطه به شما سپرده است؛ این جانشینی کارهای اصیل را به شما می‌رساند و باید خود اصیل آن را ثبت کند.");
         }
 
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         (Guid Recorder, Guid Delegator, string RecorderName, string DelegatorName)? chain = null;
         try
         {

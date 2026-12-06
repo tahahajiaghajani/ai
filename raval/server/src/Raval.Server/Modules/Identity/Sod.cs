@@ -412,7 +412,7 @@ public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
     public async Task<Guid> Create(UserContext who, SodRuleInput input, CancellationToken ct = default)
     {
         var r = await Validated(input, ct);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
@@ -497,7 +497,7 @@ public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
         else if (until > LatestExceptionEnd(DateTime.UtcNow)) errors["expiresAt"] = ["استثنا را حداکثر برای یک سال می‌توان پذیرفت."];
         if (errors.Count > 0) throw ApiException.Validation(errors);
         if (who.User?.Id == input.UserId) throw ApiException.Forbidden("استثنای تفکیک وظایف خودتان را باید کس دیگری بپذیرد.");
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             var rule = await c.QueryFirstOrDefaultAsync<SodRule>(tx.Cmd($"select {SodRule.Columns} from iam.sod_rules where id = @RuleId for update", input, ct))
@@ -535,7 +535,7 @@ public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
         left join iam.users cb on cb.id = e.created_by
         left join iam.users rb on rb.id = e.revoked_by
         where not @active or (e.revoked_at is null and e.expires_at > now())
-        order by e.created_at desc
+        order by e.created_at desc, e.id desc
         limit 500
         """, new { active }, ct);
 

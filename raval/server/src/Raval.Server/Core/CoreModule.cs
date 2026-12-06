@@ -130,7 +130,7 @@ public sealed class CoreModule : IModule
             var perms = LevelPerms(input.Permissions, input.Scope);
             // a global level can only be used on the system root: nobody defines one beyond their own rights there
             if (input.Scope == "global") await GuardLevelRights(who, access, perms, ct);
-            var id = Guid.CreateVersion7();
+            var id = Uuid7.New();
             await db.Exec("insert into iam.permission_levels (id, code, name, description, permissions, scope, sort) values (@id, @Code, @Name, @Description, @p, @Scope, 500)",
                 new { id, input.Code, input.Name, input.Description, p = (long)perms, input.Scope }, ct);
             await audit.Write(who, "permissions.level_created", "permission_level", id.ToString(), new { input.Code, input.Name, input.Scope, permissions = Perms.Codes(perms) }, ct: ct);
@@ -290,7 +290,7 @@ public sealed class CoreModule : IModule
             {
                 items = await db.Rows("""
                     select id, kind, title, body, link, data, created_at, read_at from core.notifications
-                    where user_id = @uid and (@unread is not true or read_at is null) order by created_at desc limit @n
+                    where user_id = @uid and (@unread is not true or read_at is null) order by created_at desc, id desc limit @n
                     """, new { uid = who.Id, unread, n = Math.Clamp(limit ?? 30, 1, 200) }, ct),
                 unread = await db.Scalar<long>("select count(*) from core.notifications where user_id = @uid and read_at is null", new { uid = who.Id }, ct),
             }));
@@ -435,7 +435,7 @@ public sealed class CoreModule : IModule
             var p = new PageQuery(page ?? 1, pageSize ?? 50);
             var where = "where (@lane::text is null or lane = @lane) and (@status::text is null or status = @status) and (@kind::text is null or kind = @kind)";
             var args = new { lane, status, kind, p.SafeSize, p.Offset };
-            var items = (await db.Query<JobRow>($"select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, run_started_at, finished_at, progress from core.jobs {where} order by created_at desc limit @SafeSize offset @Offset", args, ct)).ToList();
+            var items = (await db.Query<JobRow>($"select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, run_started_at, finished_at, progress from core.jobs {where} order by created_at desc, id desc limit @SafeSize offset @Offset", args, ct)).ToList();
             foreach (var j in items)
             {
                 j.Progress = registry.Shown(j.Kind, j.Progress);

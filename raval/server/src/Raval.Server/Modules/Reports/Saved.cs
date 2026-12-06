@@ -284,7 +284,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         var ws = await Workspace(who, input.WorkspaceId, ct);
         var spec = await CheckSpec(who, input.Spec, ct);
         var visual = Visuals.Clean(input.Visual);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             var sid = await securables.Create(tx, "report", ws.SecurableId, title, who.Id, ws.Id, ct: ct);
@@ -342,7 +342,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
             from rpt.reports r left join core.workspaces w on w.id = r.workspace_id left join iam.users u on u.id = r.created_by
             where r.deleted_at is null and (@ws::uuid is null or r.workspace_id = @ws)
               and (@q::text is null or core.fa_normalize(r.title || ' ' || coalesce(r.description, '')) like '%' || core.fa_normalize(@q) || '%')
-            order by r.updated_at desc limit 500
+            order by r.updated_at desc, r.id desc limit 500
             """, new { ws = workspaceId, q = string.IsNullOrWhiteSpace(q) ? null : q }, ct);
         var result = new List<object>();
         foreach (var r in rows)
@@ -411,7 +411,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         // its numbers come from its reports: what is typed on it holds none of its own
         Infographic.CheckTyped(kind == "infographic", title, input.Description, settings, layout);
         var ws = await Workspace(who, input.WorkspaceId, ct);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             var sid = await securables.Create(tx, "dashboard", ws.SecurableId, title, who.Id, ws.Id, ct: ct);
@@ -468,7 +468,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     public async Task<List<object>> ListDashboards(UserContext who, Guid? workspaceId, CancellationToken ct)
     {
         var rows = await db.Query<DashboardRow>($"""
-            select {DashboardCols} from rpt.dashboards where deleted_at is null and (@ws::uuid is null or workspace_id = @ws) order by updated_at desc limit 500
+            select {DashboardCols} from rpt.dashboards where deleted_at is null and (@ws::uuid is null or workspace_id = @ws) order by updated_at desc, id desc limit 500
             """, new { ws = workspaceId }, ct);
         var result = new List<object>();
         foreach (var d in rows)
@@ -555,7 +555,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     public async Task<List<ScheduleRow>> Schedules(Guid? reportId, Guid? dashboardId, CancellationToken ct) =>
         (await db.Query<ScheduleRow>("""
             select id, report_id, dashboard_id, schedule, recipients, format, attach, enabled, last_run_at, next_run_at, title, last_status, last_error, created_by, created_at
-            from rpt.schedules where (report_id = @r or dashboard_id = @d) order by created_at
+            from rpt.schedules where (report_id = @r or dashboard_id = @d) order by created_at, id
             """, new { r = reportId, d = dashboardId }, ct)).ToList();
 
     public Task<ScheduleRow?> Schedule(Guid id, CancellationToken ct) =>
@@ -588,7 +588,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         else ws = (await DashboardFor(who, dashboardId!.Value, Perm.ManageReports, ct)).Dashboard.WorkspaceId;
         var (schedule, recipients) = CheckSchedule(input);
         var format = ScheduleFormat(input.Format);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var next = ScheduleCalc.Next(schedule, DateTime.UtcNow);
         await db.Tx(async (c, tx) =>
         {
@@ -851,7 +851,7 @@ public sealed class ScheduleTickJob(Db db, ReportStore store, AlertStore alerts)
             select a.id, a.next_check_at from rpt.alerts a
             where a.enabled and a.next_check_at is not null and a.next_check_at < now() + interval '1 hour'
               and not exists (select 1 from core.jobs j where j.kind = 'reports.alert.check' and j.status in ('queued', 'running') and j.payload->>'alertId' = a.id::text)
-            order by a.next_check_at
+            order by a.next_check_at, a.id
             limit 200
             """, ct: ct);
         var m = 0;

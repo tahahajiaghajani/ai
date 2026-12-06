@@ -92,7 +92,7 @@ public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, Re
         var images = await Images(recordId, schema, data, masked, ct);
         var brand = await PdfBrand.Load(settings, blobs, ct);
 
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var printedAt = AuditSigned.Now();
         var hash = seal.Hash(row);
         var url = $"{siteUrl.TrimEnd('/')}/verify/{PrintSeal.Token(id, hash)}";
@@ -208,7 +208,7 @@ public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, Re
             select p.id, p.form_version, p.record_version, p.template_name, p.blob_id, p.shown, p.masked, p.printed_at, u.display_name as printed_by_name
             from forms.record_prints p left join iam.users u on u.id = p.printed_by
             where p.record_id = @recordId
-            order by p.printed_at desc
+            order by p.printed_at desc, p.id desc
             limit 200
             """, new { recordId }, ct);
         var states = new Dictionary<int, (ParsedSchema Schema, Dictionary<string, string> States)>();
@@ -320,7 +320,7 @@ public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, Re
         if (errors.Count > 0) throw ApiException.Validation(errors, BadTemplate);
         var name = PersianText.Clean(input.Name!.Trim());
         var body = Normalized(input.Body!);
-        var tid = id ?? Guid.CreateVersion7();
+        var tid = id ?? Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await forms.RequireWritable(form, tx, ct);

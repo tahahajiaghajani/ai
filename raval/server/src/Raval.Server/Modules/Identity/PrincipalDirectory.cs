@@ -168,7 +168,7 @@ public sealed class PrincipalDirectory(Db db, AccessService access, ILogger<Prin
     {
         var list = await UsersWith(WellKnown.SystemSecurable, perm, limit, ct);
         if (list.Count == 0)
-            list = (await db.Query<Guid>("select id from iam.users where is_system_admin and deleted_at is null and status = 'active' order by created_at limit @limit",
+            list = (await db.Query<Guid>("select id from iam.users where is_system_admin and deleted_at is null and status = 'active' order by created_at, id limit @limit",
                 new { limit }, ct)).ToList();
         return list;
     }

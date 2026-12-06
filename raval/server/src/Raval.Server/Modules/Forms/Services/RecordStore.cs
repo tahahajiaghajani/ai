@@ -318,7 +318,7 @@ public sealed partial class RecordStore(
         var search = ValueText.Search(schema, final, number, title, current);
 
         // ---- write
-        var id = existing?.Id ?? Guid.CreateVersion7();
+        var id = existing?.Id ?? Uuid7.New();
         var by = who.User?.Id;
         int newVersion;
         if (existing is null)
@@ -963,7 +963,7 @@ public sealed partial class RecordStore(
                              where a.comment_id = c.id and a.removed_at is null), '[]'::jsonb) as attachments
             from forms.record_comments c left join iam.users u on u.id = c.author_id
             where c.record_id = @recordId and c.deleted_at is null and (@staff or c.visibility = 'public')
-            order by c.created_at
+            order by c.created_at, c.id
             """, new { recordId, me = who.Id, staff, minutes }, ct);
     }
 
@@ -1013,7 +1013,7 @@ public sealed partial class RecordStore(
         var fileIds = FileIds(input.Attachments, "attachments", required: false);
         var body = CommentBody(input.Body, withFiles: fileIds.Count > 0);
         var files = await blobStore.Attachable(fileIds, me, ct);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var visibility = @internal ? "internal" : "public";
         await db.Tx(async (c, tx) =>
         {

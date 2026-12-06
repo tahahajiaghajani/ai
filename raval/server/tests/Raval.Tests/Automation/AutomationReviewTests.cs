@@ -433,6 +433,86 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.False(dry["wouldRun"]!.GetValue<bool>());
     }
 
+    /// <summary>
+    /// The rules list shows the problem the last run of a rule recorded, and the runs of a rule's records end in any order. A
+    /// trigger on fields hidden from the author since the rule was saved names them as the form labels them now — not as an
+    /// older version of one record's form did — and an update trigger names every watched field hidden from the author, not
+    /// only those one record's change touched: the rule reads the same whichever record's run ended last.
+    /// </summary>
+    [DbFact]
+    public async Task ATriggerOnFieldsHiddenSinceNamesThemAsTheFormLabelsThemNow()
+    {
+        var w = await World();
+        const string v1 = """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"risk","label":"ریسک","options":[{"value":"low","label":"کم"},{"value":"high","label":"زیاد"}]},
+              {"type":"text","key":"grade","label":"درجه"},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        var v2 = $$$"""
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"risk","label":"سطح ریسک","options":[{"value":"low","label":"کم"},{"value":"high","label":"زیاد"}],
+               "access":{"hiddenFor":[{"type":"user","id":"{{{w.DesignerId}}}"}]}},
+              {"type":"text","key":"grade","label":"درجهٔ اعتباری","access":{"hiddenFor":[{"type":"user","id":"{{{w.DesignerId}}}"}]}},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        var form = await FormsKit.Form(w.Admin, w.Workspace, "riskn_" + Guid.NewGuid().ToString("N")[..8], v1);
+        var onStatus = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "ریسک زیاد",
+            trigger = new { type = "record.status", field = "risk", to = new[] { "high" } },
+            actions = new object[] { new { type = "comment", body = "بررسی ویژه" } },
+        });
+        var onUpdate = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "پایش ریسک و درجه",
+            trigger = new { type = "record.updated", fields = new[] { "risk", "grade" } },
+            actions = new object[] { new { type = "comment", body = "تغییر کرد" } },
+        });
+        // a record of the first version; then the two fields are labelled anew and hidden from the author; a record of the second
+        var old = await AutomationWorld.Record(w.Clerk, form, new { customer = "پیش از پنهان شدن", risk = "low", grade = "ب" });
+        await app.Automate();
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        await w.Admin.PutJson($"/api/forms/{form}", new { schema = JsonNode.Parse(v2), rev = detail["draftRev"]!.GetValue<int>() });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { note = "ریسک و درجه پنهان شد" });
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "پس از پنهان شدن", risk = "low", grade = "ب" });
+        await app.Automate();
+
+        var problems = new List<(string Status, string Update)>();
+        // each order in turn: one record's risk becomes high (nothing else changes), then the other's — its runs end last
+        foreach (var (first, last) in new[] { (rec, old), (old, rec) })
+        {
+            await app.Database.Db.Exec("update auto.rules set last_error = null, last_error_at = null where id = any(@ids)", new { ids = new[] { onStatus, onUpdate } });
+            await AutomationWorld.Update(w.Clerk, form, first, new { risk = "high" });
+            await app.Automate();
+            await AutomationWorld.Update(w.Clerk, form, last, new { risk = "high" });
+            await app.Automate();
+            problems.Add((Str((await w.Designer.GetJson($"/api/automation/rules/{onStatus}"))["lastError"]),
+                Str((await w.Designer.GetJson($"/api/automation/rules/{onUpdate}"))["lastError"])));
+            await AutomationWorld.Update(w.Clerk, form, first, new { risk = "low" });
+            await AutomationWorld.Update(w.Clerk, form, last, new { risk = "low" });
+            await app.Automate();
+        }
+        Assert.Equal([1, 2], (await app.Database.Db.Query<int>("select form_version from forms.records where id = any(@ids) order by form_version",
+            new { ids = new[] { old, rec } })).ToList());
+        Assert.All(problems, p =>
+        {
+            Assert.Contains("محرک قاعده روی فیلد «سطح ریسک» است", p.Status);
+            Assert.Contains("محرک قاعده تغییر «سطح ریسک»، «درجهٔ اعتباری» را", p.Update);
+            Assert.DoesNotContain("«ریسک»", p.Status + p.Update);
+            Assert.DoesNotContain("«درجه»", p.Update);
+        });
+        Assert.Equal(problems[0], problems[1]);
+        // such runs are not kept (one would exist only for the records whose hidden value changed so)
+        Assert.Empty(await app.Runs(onStatus));
+        Assert.Empty(await app.Runs(onUpdate));
+        Assert.Equal(0, await app.Count("select count(*) from forms.record_comments where record_id = any(@ids)", new { ids = new[] { old, rec } }));
+    }
+
     // ------------------------------------------------------------------------------------------ condition as RQL text
 
     /// <summary>WORK.md §C: the condition is "Condition JSON or RQL text"; the builder offers a text box for the query
@@ -870,10 +950,73 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
                 $"same condition on the removed field «branch»: event rule [{string.Join(", ", eventRuns)}], schedule rule [{string.Join(", ", scheduleRuns)}]");
             Assert.False(eventActed); // a removed field is false, as in SQL
         }
-        // both rules say why in the rules list
-        Assert.Contains("«شعبه»", Str((await w.Designer.GetJson($"/api/automation/rules/{onEvent}"))["lastError"]));
-        Assert.Contains("«branch»", Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]));
-        Assert.Contains("دیگر در فرم نیست", Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]));
+        // both rules say why in the rules list, in the same words: the field the form no longer has by its key, as the rule
+        // editor shows it in the condition (and as every other «… در فرم نیست» names a field)
+        var eventError = Str((await w.Designer.GetJson($"/api/automation/rules/{onEvent}"))["lastError"]);
+        var scheduleError = Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]);
+        Assert.Contains("«branch»", scheduleError);
+        Assert.Contains("دیگر در فرم نیست", scheduleError);
+        Assert.Equal(scheduleError, eventError);
+    }
+
+    /// <summary>
+    /// The rules list shows the problem the last run of a rule recorded, and the runs of a rule's records end in any order
+    /// (queued together, taken by workers at once). A run of a record of the form's first version named the removed field
+    /// as that version labelled it, a run of a later one by its key: the rule's problem read either way, by which run ended
+    /// last. Every run names the field alike — by its key, as a schedule of the rule and the rule editor do.
+    /// </summary>
+    [DbFact]
+    public async Task ARemovedFieldIsNamedAlikeWhicheverRecordsRunEndsLast()
+    {
+        var w = await World();
+        const string v1 = """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"branch","label":"شعبه","options":[{"value":"A","label":"الف"},{"value":"B","label":"ب"}]},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        const string v2 = """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        var form = await FormsKit.Form(w.Admin, w.Workspace, "rn_" + Guid.NewGuid().ToString("N")[..8], v1);
+        var onEvent = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "رویداد", trigger = new { type = "record.updated" },
+            condition = J("""{"field":"branch","op":"ne","value":"B"}"""),
+            actions = new object[] { new { type = "comment", body = "رویداد" } },
+        });
+        var old = await AutomationWorld.Record(w.Clerk, form, new { customer = "پیش از حذف", branch = "A" });
+        await app.Automate();
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        await w.Admin.PutJson($"/api/forms/{form}", new { schema = JsonNode.Parse(v2), rev = detail["draftRev"]!.GetValue<int>() });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { note = "شعبه حذف شد" });
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "پس از حذف" });
+        await app.Automate();
+
+        // each order in turn: both records changed, their runs queued for one moment, one record's taken first
+        foreach (var (first, last) in new[] { (old, rec), (rec, old) })
+        {
+            await app.Database.Db.Exec("update auto.rules set last_error = null, last_error_at = null where id = @onEvent", new { onEvent });
+            var before = (await app.Runs(onEvent)).Select(r => r.Id).ToHashSet();
+            await AutomationWorld.Update(w.Clerk, form, last, new { note = "ویرایش " + Guid.NewGuid().ToString("N")[..4] });
+            await AutomationWorld.Update(w.Clerk, form, first, new { note = "ویرایش " + Guid.NewGuid().ToString("N")[..4] });
+            while ((await app.Dispatch()).More) { }
+            Assert.Equal(1, await app.Database.Db.Exec("""
+                update core.jobs set run_at = run_at - interval '1 second'
+                where kind = 'automation.run' and status = 'queued' and payload->>'runId' in (select id::text from auto.runs where rule_id = @onEvent and record_id = @first)
+                """, new { onEvent, first }));
+            await app.Automate();
+            var ended = (await app.Database.Db.Query<(Guid Id, Guid RecordId)>(
+                "select id, record_id from auto.runs where rule_id = @onEvent order by finished_at, id", new { onEvent })).Where(r => !before.Contains(r.Id)).Select(r => r.RecordId).ToList();
+            Assert.Equal([first, last], ended);
+            var error = Str((await w.Designer.GetJson($"/api/automation/rules/{onEvent}"))["lastError"]);
+            Assert.Contains("شرط قاعده از «branch» استفاده می‌کند که دیگر در فرم نیست", error);
+            Assert.DoesNotContain("«شعبه»", error);
+        }
     }
 
     // ------------------------------------------------------------------------------------------ fields older versions hide

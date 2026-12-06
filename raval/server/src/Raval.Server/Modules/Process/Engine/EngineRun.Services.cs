@@ -280,7 +280,7 @@ public sealed partial class EngineRun
                 with d as (
                   select id, version from bpm.decisions
                   where key = @key and deleted_at is null and (@anyWorkspace or workspace_id = @workspaceId)
-                  order by (workspace_id = @workspaceId) desc nulls last, updated_at desc
+                  order by (workspace_id = @workspaceId) desc nulls last, updated_at desc, id desc
                   limit 1 for share
                 )
                 insert into bpm.process_decisions (version_id, decision_key, decision_id, decision_version)

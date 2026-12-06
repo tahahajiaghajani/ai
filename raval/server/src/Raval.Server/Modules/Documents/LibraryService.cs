@@ -146,7 +146,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         if (AiGovernance.Chosen(settings)) await access.Demand(who, ws.SecurableId, Perm.ManagePermissions, ct, AiGovernance.NeedsManagePermissions);
         if (await db.Scalar<bool>("select exists(select 1 from docs.libraries where key = @key and deleted_at is null)", new { key = input.Key }, ct))
             throw ApiException.Validation(new Dictionary<string, string[]> { ["key"] = ["این کلید پیش‌تر استفاده شده است."] });
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await WorkspaceGuard.RequireWritable(tx, ws.Id, ct);
@@ -267,7 +267,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var name = CleanName(input.Name, "نام پوشه");
         FolderRow? parent = input.ParentId is { } pid ? await Folder(pid, libraryId, ct) : null;
         await access.Demand(who, await docAccess.FolderSecurable(parent?.Id, lib, ct), Perm.AddItems, ct, "برای ساخت پوشه در اینجا دسترسی «افزودن» لازم است.");
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await RequireWritable(tx, lib, ct);
@@ -507,7 +507,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             where @id = any(f.path) and d.deleted_at is null and d.checked_out_by is not null and d.checked_out_by <> @me limit 1
             """, new { id, me = who.User?.Id ?? Guid.Empty }, ct);
         if (locked is not null) throw ApiException.Conflict($"سندی در این پوشه در اختیار «{locked}» است.", "checked_out");
-        var batch = Guid.CreateVersion7();
+        var batch = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await RequireWritable(tx, lib, ct);
@@ -560,7 +560,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             where d.library_id = @lib and d.deleted_at is not null and (d.purged_at is not null) = @second and vis.vid is not null and {scope.AccessSql}
               and (d.deleted_by = @me or @all)
               and not exists (select 1 from docs.folders f where f.delete_batch = d.delete_batch)
-            order by d.deleted_at desc limit 500
+            order by d.deleted_at desc, d.id desc limit 500
             """, scope.Args(new { lib = lib.Id, me = who.User?.Id ?? Guid.Empty, all, second }), ct);
         var folders = await db.Rows($"""
             select 'folder' as type, f.id, f.name, f.parent_id, f.deleted_at, f.deleted_by, u.display_name as deleted_by_name,
@@ -570,7 +570,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             from docs.folders f left join iam.users u on u.id = f.deleted_by left join iam.users p on p.id = f.purged_by
             where f.library_id = @lib and f.deleted_at is not null and (f.purged_at is not null) = @second and (f.deleted_by = @me or @all)
               and not exists (select 1 from docs.folders pf where pf.id = f.parent_id and pf.delete_batch = f.delete_batch)
-            order by f.deleted_at desc limit 200
+            order by f.deleted_at desc, f.id desc limit 200
             """, scope.Args(new { lib = lib.Id, me = who.User?.Id ?? Guid.Empty, all, second }), ct);
         var reads = await FolderReader(who, lib, ct);
         var shown = new List<JsonObject>();
