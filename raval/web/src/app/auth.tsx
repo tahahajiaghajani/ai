@@ -1,7 +1,9 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { Alert, Button, Card, Form, Input, Result, Spin, Typography, message } from "antd";
+import { Alert, Button, Card, Form, Input, Result, Space, Spin, Typography, message } from "antd";
+import { CopyOutlined, DownloadOutlined } from "@ant-design/icons";
 import QRCode from "qrcode";
+import { faNum } from "@/lib/persian";
 import { api, ApiError, errorMessage } from "./api";
 
 export interface Me {
@@ -23,6 +25,8 @@ export interface Me {
   mfaPassed: boolean;
   /** the security policy demands two-step sign-in of this person (it cannot be switched off) */
   mfaRequired?: boolean;
+  /** within the policy's warning days: when the password of this (local) account expires */
+  passwordExpiresAt?: string | null;
   permissions: string[];
   org: { name: string };
   app: { name: string; nameEn: string; version: string };
@@ -63,7 +67,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try {
         return await api.get<Me>("/auth/me");
       } catch (e) {
-        if (e instanceof ApiError && e.status === 401) return null;
+        // no session, or one the network policy does not let work from here: the login page, where sign-in says why
+        if (e instanceof ApiError && (e.status === 401 || e.code === "network_not_allowed")) return null;
         throw e;
       }
     },
@@ -141,17 +146,55 @@ function CenterCard({ title, children, width = 380 }: { title: ReactNode; childr
   );
 }
 
+/** The field of a second factor: the six digits of the authenticator app or, once the person says they cannot reach
+ *  the app, one of their recovery codes (the server tells the two apart). */
+function SecondFactorItem({ name, recovery }: { name: string; recovery: boolean }) {
+  return recovery ? (
+    <Form.Item key="recovery" name={name} label="کد بازیابی" rules={[{ required: true, message: "کد بازیابی را وارد کنید" }]}>
+      <Input className="ltr" placeholder="XXXXX-XXXXX-XXXXX" maxLength={23} autoComplete="off" autoFocus />
+    </Form.Item>
+  ) : (
+    <Form.Item key="app" name={name} label="کد شش‌رقمی برنامهٔ احراز هویت" rules={[{ required: true, message: "کد را وارد کنید" }]}>
+      <Input className="ltr" inputMode="numeric" maxLength={6} autoComplete="one-time-code" autoFocus />
+    </Form.Item>
+  );
+}
+
+function RecoveryToggle({ recovery, onChange }: { recovery: boolean; onChange: (recovery: boolean) => void }) {
+  return (
+    <Button type="link" size="small" style={{ padding: 0, marginBottom: 12 }} onClick={() => onChange(!recovery)}>
+      {recovery ? "کد برنامهٔ احراز هویت را وارد می‌کنم" : "برنامهٔ احراز هویت در دسترس نیست (کد بازیابی)"}
+    </Button>
+  );
+}
+
+/** After a sign-in with a recovery code: how many are left, and what to do next. */
+function recoveryWarning(left?: number | null) {
+  if (left === undefined || left === null) return;
+  message.warning({
+    content: left > 0
+      ? `با کد بازیابی وارد شدید؛ ${faNum(left)} کد دیگر مانده است. اگر برنامهٔ احراز هویت را ندارید، در «حساب من» آن را جایگزین کنید.`
+      : "با آخرین کد بازیابی وارد شدید؛ در «حساب من» برنامهٔ احراز هویت را جایگزین کنید و کدهای تازه بسازید.",
+    duration: 12,
+  });
+}
+
 function LoginPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
+  const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const [needCode, setNeedCode] = useState(false);
+  const [recovery, setRecovery] = useState(false);
   const [error, setError] = useState<string>();
   const submit = async (v: { username: string; password: string; mfaCode?: string }) => {
     setLoading(true);
     setError(undefined);
     try {
-      const r = await api.post<{ status: string }>("/auth/login", v);
+      const r = await api.post<{ status: string; recoveryCodesLeft?: number | null }>("/auth/login", v);
       if (r.status === "mfa_code_required") setNeedCode(true);
-      else onDone();
+      else {
+        recoveryWarning(r.recoveryCodesLeft);
+        onDone();
+      }
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -171,7 +214,7 @@ function LoginPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
     >
       {meta.org.loginMessage && <Alert type="info" title={meta.org.loginMessage} style={{ marginBottom: 12 }} />}
       {error && <Alert type="error" title={error} style={{ marginBottom: 12 }} />}
-      <Form layout="vertical" onFinish={submit} disabled={loading}>
+      <Form form={form} layout="vertical" onFinish={submit} disabled={loading}>
         <Form.Item name="username" label="نام کاربری" rules={[{ required: true, message: "نام کاربری را وارد کنید" }]}>
           <Input autoFocus className="ltr" autoComplete="username" />
         </Form.Item>
@@ -179,9 +222,10 @@ function LoginPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
           <Input.Password className="ltr" autoComplete="current-password" />
         </Form.Item>
         {needCode && (
-          <Form.Item name="mfaCode" label="کد شش‌رقمی برنامهٔ احراز هویت" rules={[{ required: true }]}>
-            <Input className="ltr" inputMode="numeric" maxLength={6} autoFocus />
-          </Form.Item>
+          <>
+            <SecondFactorItem name="mfaCode" recovery={recovery} />
+            <RecoveryToggle recovery={recovery} onChange={(r) => { form.setFieldValue("mfaCode", undefined); setRecovery(r); }} />
+          </>
         )}
         <Button type="primary" htmlType="submit" block loading={loading}>
           ورود
@@ -246,14 +290,18 @@ function FirstRunPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
   );
 }
 
-/** A six-digit code, sent to <paramref name="path"/> ({code}). */
-function CodeForm({ path, onDone, submitText = "تأیید" }: { path: string; onDone: () => void; submitText?: string }) {
+/** A code, sent to <paramref name="path"/> ({code}): six digits of the app or, with <paramref name="allowRecovery"/>,
+ *  a recovery code. */
+function CodeForm<T = unknown>({ path, onDone, submitText = "تأیید", allowRecovery }: {
+  path: string; onDone: (result: T) => void; submitText?: string; allowRecovery?: boolean;
+}) {
+  const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
+  const [recovery, setRecovery] = useState(false);
   const submit = async (v: { code: string }) => {
     setLoading(true);
     try {
-      await api.post(path, v);
-      onDone();
+      onDone(await api.post<T>(path, v));
     } catch (e) {
       message.error(errorMessage(e));
     } finally {
@@ -261,10 +309,9 @@ function CodeForm({ path, onDone, submitText = "تأیید" }: { path: string; o
     }
   };
   return (
-    <Form layout="vertical" onFinish={submit} style={{ marginTop: 12 }}>
-      <Form.Item name="code" label="کد شش‌رقمی" rules={[{ required: true, message: "کد را وارد کنید" }]}>
-        <Input className="ltr" inputMode="numeric" maxLength={6} autoFocus />
-      </Form.Item>
+    <Form form={form} layout="vertical" onFinish={submit} style={{ marginTop: 12 }}>
+      <SecondFactorItem name="code" recovery={recovery} />
+      {allowRecovery && <RecoveryToggle recovery={recovery} onChange={(r) => { form.setFieldValue("code", undefined); setRecovery(r); }} />}
       <Button type="primary" htmlType="submit" block loading={loading}>
         {submitText}
       </Button>
@@ -272,30 +319,67 @@ function CodeForm({ path, onDone, submitText = "تأیید" }: { path: string; o
   );
 }
 
-/** Enrolment in two-step sign-in: a new secret as a QR code (and text), then a code of the app proves it. */
-export function MfaEnrolment({ onDone, intro }: { onDone: () => void; intro?: ReactNode }) {
-  const [setup, setSetup] = useState<{ secret: string; uri: string; qr: string }>();
+/** A new authenticator secret from <paramref name="path"/> (enrolment, or a replacement app), as a QR code and text. */
+export function AuthenticatorQr({ path }: { path: string }) {
+  const [setup, setSetup] = useState<{ secret: string; qr: string }>();
   useEffect(() => {
-    api.post<{ secret: string; uri: string }>("/auth/mfa/setup")
-      .then(async (r) => setSetup({ ...r, qr: await QRCode.toDataURL(r.uri, { margin: 1, width: 220 }) }))
+    api.post<{ secret: string; uri: string }>(path)
+      .then(async (r) => setSetup({ secret: r.secret, qr: await QRCode.toDataURL(r.uri, { margin: 1, width: 220 }) }))
       .catch((e) => message.error(errorMessage(e)));
-  }, []);
+  }, [path]);
+  return setup ? (
+    <div style={{ textAlign: "center" }}>
+      <img src={setup.qr} alt="QR" />
+      <div className="ltr muted" style={{ fontSize: 12, wordBreak: "break-all" }}>
+        {setup.secret}
+      </div>
+    </div>
+  ) : (
+    <div style={{ textAlign: "center" }}>
+      <Spin />
+    </div>
+  );
+}
+
+/** Recovery codes, shown this once: copied or saved to a file, then «کدها را نگه داشتم». */
+export function RecoveryCodesView({ codes, onDone }: { codes: string[]; onDone: () => void }) {
+  const text = codes.join("\n");
+  const save = () => {
+    const url = URL.createObjectURL(new Blob([`${text}\n`], { type: "text/plain" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "raval-recovery-codes.txt";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+  return (
+    <div>
+      <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="کدهای بازیابی را جای امنی نگه دارید؛ دیگر نشان داده نمی‌شوند."
+        description="اگر برنامهٔ احراز هویت در دسترس نباشد، هر کد یک بار به جای کد شش‌رقمی کار می‌کند." />
+      <div className="ltr" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 6, marginBottom: 12, textAlign: "center" }}>
+        {codes.map((c) => (
+          <Typography.Text key={c} code>{c}</Typography.Text>
+        ))}
+      </div>
+      <Space wrap>
+        <Button icon={<CopyOutlined />} onClick={() => navigator.clipboard?.writeText(text).then(() => message.success("رونوشت شد."))}>رونوشت</Button>
+        <Button icon={<DownloadOutlined />} onClick={save}>ذخیره در فایل</Button>
+        <Button type="primary" onClick={onDone}>کدها را نگه داشتم</Button>
+      </Space>
+    </div>
+  );
+}
+
+/** Enrolment in two-step sign-in: a new secret as a QR code (and text), then a code of the app proves it; the first
+ *  recovery codes are shown before it is done. */
+export function MfaEnrolment({ onDone, intro }: { onDone: () => void; intro?: ReactNode }) {
+  const [codes, setCodes] = useState<string[]>();
+  if (codes) return <RecoveryCodesView codes={codes} onDone={onDone} />;
   return (
     <>
       {intro}
-      {setup ? (
-        <div style={{ textAlign: "center" }}>
-          <img src={setup.qr} alt="QR" />
-          <div className="ltr muted" style={{ fontSize: 12, wordBreak: "break-all" }}>
-            {setup.secret}
-          </div>
-        </div>
-      ) : (
-        <div style={{ textAlign: "center" }}>
-          <Spin />
-        </div>
-      )}
-      <CodeForm path="/auth/mfa/enable" onDone={onDone} />
+      <AuthenticatorQr path="/auth/mfa/setup" />
+      <CodeForm<{ recoveryCodes?: string[] }> path="/auth/mfa/enable" onDone={(r) => (r?.recoveryCodes?.length ? setCodes(r.recoveryCodes) : onDone())} />
     </>
   );
 }
@@ -306,7 +390,8 @@ function MfaPage({ me, onDone }: { me: Me; onDone: () => void }) {
       {me.user.mfaEnabled ? (
         <>
           <Typography.Paragraph>کد شش‌رقمی برنامهٔ احراز هویت را وارد کنید.</Typography.Paragraph>
-          <CodeForm path="/auth/mfa/verify" onDone={onDone} />
+          <CodeForm<{ recoveryCodesLeft?: number | null }> path="/auth/mfa/verify" allowRecovery
+            onDone={(r) => { recoveryWarning(r?.recoveryCodesLeft); onDone(); }} />
         </>
       ) : (
         <MfaEnrolment

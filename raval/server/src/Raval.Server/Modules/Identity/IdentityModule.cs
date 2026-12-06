@@ -23,6 +23,7 @@ public sealed class IdentityModule : IModule
     public void ConfigureServices(IServiceCollection services, RavalOptions options)
     {
         services.AddSingleton<PrincipalDirectory>();
+        services.AddSingleton<ISecurityAlerts, SecurityAlerts>();
         services.AddSingleton<SodService>();
         services.AddSingleton<Core.Access.IAclChangeGuard>(sp => sp.GetRequiredService<SodService>());
         services.AddSingleton<Core.Access.ISharingPolicy, SharingPolicy>();
@@ -41,6 +42,7 @@ public sealed class IdentityModule : IModule
         services.AddTransient<IStartupFilter, ApiTokenScopeStartupFilter>();
 
         services.AddSingleton<ILdapGateway, LdapGateway>();
+        services.AddSingleton<LdapConnector>();
         services.AddSingleton<DirectoryService>();
         services.AddSingleton<IDirectoryAuthenticator>(sp => sp.GetRequiredService<DirectoryService>());
         services.AddScoped<Core.Security.ISettingsSaveGuard, DirectorySettingsGuard>();
@@ -53,6 +55,8 @@ public sealed class IdentityModule : IModule
 
         services.AddJobHandler<IdentityHousekeepingJob>();
         services.AddDailyJob(IdentityHousekeepingJob.KindName, Lanes.System, _ => Task.FromResult<string?>("04:10"));
+        services.AddJobHandler<ApiTokenExpiryJob>();
+        services.AddDailyJob(ApiTokenExpiryJob.KindName, Lanes.System, _ => Task.FromResult<string?>("06:45"));
     }
 
     public void MapEndpoints(IEndpointRouteBuilder api)

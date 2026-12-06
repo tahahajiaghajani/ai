@@ -15,7 +15,9 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
 - `iam.role_assignments`: principal (`user | group | org_unit | role | everyone`), permission level, `effect`
   allow/deny, `scope_unit_id` (roles only: the role's holders in that unit), `include_descendants` (org units:
   subtree; roles with a scope unit: also holders in units under it; ignored otherwise),
-  `condition` (ABAC over `user.*`/`env.*`, e.g. office hours or `user.attributes.grade >= 5`), `row_filter`
+  `condition` (ABAC over `user.*`/`env.*`, e.g. office hours, `user.attributes.grade >= 5` or
+  `{"field":"env.ip","op":"inCidr","value":["10.20.0.0/16"]}` — one network grammar, `Core/Security/Networks.cs`,
+  for this operator, SQL's `core.cond_inet` and the browser's `lib/conditions.ts`), `row_filter`
   (condition over item fields, e.g. `{"field":"branch","op":"eq","ref":"user.attributes.branch"}`),
   `valid_from/valid_to`, `granted_by`, `reason`.
 - Permission levels: named bit sets (`Perm`), built-in ones in `BuiltinLevels` (object: full control, design,

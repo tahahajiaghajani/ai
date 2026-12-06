@@ -32,6 +32,10 @@ const ACTIONS: Record<string, string> = {
   "sod.rule_deleted": "حذف قاعدهٔ تفکیک وظایف", "sod.exception_created": "پذیرش استثنای تفکیک وظایف", "sod.exception_revoked": "لغو استثنای تفکیک وظایف",
   "access_review.exported": "خروجی بازبینی دسترسی", "access_request.endorsed": "تأیید مدیرِ درخواست‌دهنده", "access_request.expired": "انقضای درخواست دسترسی",
   "directory.synced": "همگام‌سازی دامنه", "file.downloaded": "دریافت فایل",
+  "auth.emergency_login": "ورود با حساب اضطراری", "user.emergency_designated": "تعیین حساب اضطراری", "user.emergency_sealed": "مهر و موم حساب اضطراری",
+  "user.emergency_released": "آزاد کردن حساب اضطراری", "auth.password_reset_cli": "بازنشانی گذرواژه از خط فرمان", "settings.reset_cli": "بازگرداندن سیاست امنیتی از خط فرمان",
+  "auth.mfa_enabled": "فعال کردن ورود دومرحله‌ای", "auth.mfa_disabled": "خاموش کردن ورود دومرحله‌ای", "auth.mfa_replaced": "جایگزینی برنامهٔ احراز هویت",
+  "auth.mfa_recovery_code_used": "ورود با کد بازیابی", "auth.mfa_recovery_codes_created": "ساخت کدهای بازیابی",
 };
 
 /** What a chain check found, in one line (a check against a kept head names it). */

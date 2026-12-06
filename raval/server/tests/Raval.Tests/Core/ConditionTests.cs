@@ -167,14 +167,16 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
     }).ToArray();
 
     /// <summary>Which records a condition selects in SQL, each record under <paramref name="column"/>; an SQL error is an answer too.</summary>
-    private Task<string> SelectInSql(JsonNode condition, JsonObject[] records, Func<string, (string Sql, FieldKind Kind)?> resolve, string column) =>
-        SelectInSql(condition, resolve, $"from unnest(@rows::jsonb[]) with ordinality as t({column}, n)", records.Select(r => r.ToJsonString()).ToArray());
+    private Task<string> SelectInSql(JsonNode condition, JsonObject[] records, Func<string, (string Sql, FieldKind Kind)?> resolve, string column,
+        ConditionContext? ctx = null) =>
+        SelectInSql(condition, resolve, $"from unnest(@rows::jsonb[]) with ordinality as t({column}, n)", records.Select(r => r.ToJsonString()).ToArray(), ctx);
 
     /// <summary>Which rows of <paramref name="from"/> (numbered n from 1) a condition selects in SQL; an SQL error is an answer too.</summary>
-    private async Task<string> SelectInSql(JsonNode condition, Func<string, (string Sql, FieldKind Kind)?> resolve, string from, object rows)
+    private async Task<string> SelectInSql(JsonNode condition, Func<string, (string Sql, FieldKind Kind)?> resolve, string from, object rows,
+        ConditionContext? ctx = null)
     {
         var args = new DynamicParameters();
-        var where = new ConditionSql(resolve, Ctx, args).Compile(condition);
+        var where = new ConditionSql(resolve, ctx ?? Ctx, args).Compile(condition);
         args.Add("rows", rows);
         try
         {
@@ -265,6 +267,58 @@ public class ConditionTests(TestDb db) : IClassFixture<TestDb>
                 problems.Add($"{condition.ToJsonString(Readable)}: one case {oneCase}, case lists {caseLists}, a text field in memory {field}, in SQL {list}, expected {expected}");
         }
         Assert.True(problems.Count == 0, string.Join("\n", problems));
+    }
+
+    /// <summary>
+    /// «inCidr» (condition-cases.json "networks", which the browser runs too): a text holding an IP address in one of the
+    /// networks given, both read by one grammar — Security.Networks in memory, core.cond_inet in SQL — for a process's
+    /// variable (one case in memory, the case lists as its jsonb) and a form's text field (memory and SQL), with env.ip the
+    /// request's address and the person's attributes as networks given by reference. A value that is no address — a number,
+    /// a list, true, a network — is in no network, in memory as in SQL. Nothing fails in SQL.
+    /// </summary>
+    [DbFact]
+    public async Task NetworksAgreeInMemoryAndInSql()
+    {
+        var set = RowCases.Value["networks"]!;
+        var context = set["context"]!;
+        var ctx = new ConditionContext { UserId = Ctx.UserId, Ip = context["ip"]!.GetValue<string>(), Attributes = context["attributes"]!.DeepClone().AsObject() };
+        var records = set["records"]!.AsArray().Select(r => r!.DeepClone().AsObject()).ToArray();
+        string InMemory(JsonNode condition, Func<JsonObject, string, JsonNode?> field) =>
+            "[" + string.Join(",", records.Select((r, i) => (r, i)).Where(x => ConditionEvaluator.Evaluate(condition, n => field(x.r, n), ctx)).Select(x => x.i)) + "]";
+        // a text field holds text: its records are those holding a text or nothing
+        var texts = records.Select((r, i) => (r, i))
+            .Where(x => x.r["ip"] is null || x.r["ip"] is JsonValue v && v.GetValueKind() == JsonValueKind.String).Select(x => x.i).ToHashSet();
+        string Texts(string selected) => selected.StartsWith('[')
+            ? "[" + string.Join(",", JsonNode.Parse(selected)!.AsArray().Select(x => x!.GetValue<int>()).Where(texts.Contains)) + "]"
+            : selected;
+        var problems = new List<string>();
+        foreach (var c in set["cases"]!.AsArray())
+        {
+            var condition = c!["condition"]!;
+            var expected = "[" + string.Join(",", c["matches"]!.AsArray().Select(x => x!.GetValue<int>())) + "]";
+            var oneCase = InMemory(condition, (r, n) => ProcessEngine.InstanceField(new InstanceRow { Variables = r }, n));
+            var caseLists = await SelectInSql(condition, records, n => ProcessQueries.InstanceColumn("t", n), "variables", ctx);
+            var field = Texts(InMemory(condition, (r, n) => r[n]?.DeepClone()));
+            var list = Texts(await SelectInSql(condition, records, f => (ConditionSql.JsonField("t.data", f, FieldKind.Text), FieldKind.Text), "data", ctx));
+            if (oneCase != expected || caseLists != expected || field != Texts(expected) || list != Texts(expected))
+                problems.Add($"{condition.ToJsonString(Readable)}: one case {oneCase}, case lists {caseLists}, a text field in memory {field}, in SQL {list}, expected {expected}");
+        }
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
+    }
+
+    /// <summary>A network «inCidr» is given is checked where a condition is saved: none, or one that names no network, is
+    /// refused (a deny «outside these networks» would deny everyone); a reference is known only when evaluated.</summary>
+    [Fact]
+    public void NetworksGivenToInCidrAreChecked()
+    {
+        Assert.Empty(Condition.Validate(JsonNode.Parse("""{"field":"env.ip","op":"inCidr","value":["10.20.0.0/16","۱۰.۳۰.۰.۰/۱۶","2001:db8::/32"]}""")));
+        Assert.Empty(Condition.Validate(JsonNode.Parse("""{"field":"env.ip","op":"inCidr","value":"10.20.0.5"}""")));
+        Assert.Empty(Condition.Validate(JsonNode.Parse("""{"field":"env.ip","op":"inCidr","ref":"user.attributes.office"}""")));
+        Assert.Single(Condition.Validate(JsonNode.Parse("""{"field":"env.ip","op":"inCidr","value":[]}""")));
+        Assert.Single(Condition.Validate(JsonNode.Parse("""{"field":"env.ip","op":"inCidr"}""")));
+        var errors = Condition.Validate(JsonNode.Parse("""{"field":"env.ip","op":"inCidr","value":["10.20.0.0/16","branch",10]}"""));
+        Assert.Equal(2, errors.Count);
+        Assert.Contains("branch", errors[0]);
     }
 
     /// <summary>

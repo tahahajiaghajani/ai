@@ -530,10 +530,20 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   active sessions (list/revoke), "permissions of a user" report (all securables where a user/group has access)
   and an **oversharing report** (securables open to everyone/large groups, unique-ACL counts); these reports, the
   separation-of-duties violations and access review decisions export to Excel for auditors (see ACCESS.md).
-- **Directory (LDAP/Active Directory):** settings section (server, port, LDAPS/StartTLS, bind DN/password secret,
+- **Directory (LDAP/Active Directory):** settings section (server and fallback domain controllers asked in order by `LdapConnector`, port, LDAPS by default or StartTLS with the certificate checked — plain LDAP or an unchecked certificate only with the acknowledged test-lab opt-out `allowInsecureConnection`, bind DN/password secret,
   base DN, user/group filters, attribute map, default unit), test connection, `IDirectoryAuthenticator`
   implementation (bind as the user, create/refresh the user row, map groups), scheduled sync (users, groups,
   memberships, manager, department → org unit mapping), Windows SSO resolution (`DOMAIN\user`).
+- **Emergency access (break-glass, `Core/Auth/EmergencyAccess.cs`):** local accounts a system administrator designates,
+  seals (a server-made password shown once) and releases (`/api/admin/emergency`, tab «دسترسی اضطراری»); they sign in
+  past the network policy and closed local sign-in, for short sessions without API tokens, and every sign-in is
+  audited and alerted (`ISecurityAlerts`, implemented here by `SecurityAlerts`). `raval reset-admin` and
+  `raval reset-security` are announced the same way (`BreakGlassAnnouncer`).
+- **Two-step sign-in (`Core/Auth/AuthModule.cs`, `MfaPolicy`, `RecoveryCodes`):** TOTP enrolment, verification and
+  switch-off; the «admins» policy covers everyone `Administrators.Is` counts. Ten one-time recovery codes are shown at
+  enrolment and on request (`/api/auth/mfa/recovery-codes`, with a code) and kept only hashed; with one and the
+  password a person replaces a lost authenticator app (`/api/auth/mfa/replace/start`, `/api/auth/mfa/replace`) on the
+  account page, without a help-desk reset.
 - Notifications delivery: the `notify.deliver` job (email via MailKit from `NotificationSettings`, SMS via the
   HTTP template), per-user preferences (in-app / email / SMS per kind), templates with variables.
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +

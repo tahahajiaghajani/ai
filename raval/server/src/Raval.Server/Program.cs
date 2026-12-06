@@ -12,7 +12,8 @@ namespace Raval;
 ///   raval migrate                 apply database migrations and exit
 ///   raval hw [--json]             the hardware, laptop or not and why, and the tier and sizing chosen from it
 ///   raval dev-init                write a development raval.json (Linux/macOS, local PostgreSQL)
-///   raval reset-admin <username>  new random password for a local account (break-glass)
+///   raval reset-admin <username>  temporary password for a local account (break-glass; --make-local for a domain one)
+///   raval reset-security          the security policy back to its defaults (App/Cli.cs)
 ///   raval audit-head | audit-verify   sign the audit chain head into a file / check the database against it (Core/Audit)
 ///   raval version
 ///   raval db-service              internal: the Windows service RavalDB (PostgreSQL in a job object, App/Cli)

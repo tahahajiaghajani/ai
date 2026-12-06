@@ -28,46 +28,52 @@ public class ApiTokenTests(AdminApp app) : IClassFixture<AdminApp>
         var dev = await app.Login("t_dev");
         var plain = await app.Login("t_plain");
 
+        // no personal tokens: none for whoever lacks «integrations», and none for whoever holds it (a privileged right)
         Assert.Equal(403, await plain.Status(HttpMethod.Post, "/api/me/api-tokens", new { name = "x" }));
-        Assert.Equal(422, await dev.Status(HttpMethod.Post, "/api/me/api-tokens", new { name = "x", scopes = new[] { "everything" } }));
-        Assert.Equal(422, await dev.Status(HttpMethod.Post, "/api/me/api-tokens", new { name = "x", expiresAt = DateTime.UtcNow.AddYears(3) }));
+        var personal = await dev.Send(HttpMethod.Post, "/api/me/api-tokens", new { name = "x", scopes = new[] { "read" } });
+        Assert.Equal((403, "service_account_required"), (personal.Status, personal.Body.Str("code")));
+
+        // a service account's, made by someone who manages users
+        await app.User("t_admin", admin: true);
+        var admin = await app.Login("t_admin");
+        var svc = await admin.PostJson("/api/admin/users", new { username = "svc.hr", displayName = "سامانهٔ منابع انسانی", isService = true });
+        Assert.Null(svc["temporaryPassword"]);
+        var svcId = svc.Str("id");
+        Assert.Equal(422, await admin.Status(HttpMethod.Post, "/api/admin/api-tokens", new { name = "x", userId = svcId, scopes = new[] { "everything" } }));
+        Assert.Equal(422, await admin.Status(HttpMethod.Post, "/api/admin/api-tokens", new { name = "x", userId = svcId, expiresAt = DateTime.UtcNow.AddYears(3) }));
 
         // read-only token: shown once, only its hash is stored
-        var created = await dev.PostJson("/api/me/api-tokens", new { name = "گزارش‌گیر", scopes = new[] { "read" }, expiresAt = DateTime.UtcNow.AddDays(30) });
+        var created = await admin.PostJson("/api/admin/api-tokens", new { name = "گزارش‌گیر", userId = svcId, scopes = new[] { "read" }, expiresAt = DateTime.UtcNow.AddDays(30) });
         var token = created.Str("token");
         Assert.StartsWith("rv_", token);
         Assert.Equal(Tokens.Sha256(token), await app.Db.Scalar<string>("select token_hash from iam.api_tokens where id = @id::uuid", new { id = created.Str("id") }));
         Assert.Empty(await app.Db.Query<string>("select name from iam.api_tokens where token_hash = @token", new { token }));
         var reader = app.TokenClient(token);
         var me = await reader.GetJson("/api/auth/me");
-        Assert.Equal("t_dev", me["user"].Str("username"));
+        Assert.Equal("svc.hr", me["user"].Str("username"));
         Assert.Equal(200, await reader.Status(HttpMethod.Get, "/api/me/delegations"));
         var write = await reader.Send(HttpMethod.Post, "/api/me/delegations", new { toUserId = Guid.NewGuid(), validTo = DateTime.UtcNow.AddDays(1) });
         Assert.Equal(403, write.Status);
         Assert.Equal("token_scope", write.Body.Str("code"));
 
         // area scope: only the workspaces API
-        var ws = await dev.PostJson("/api/me/api-tokens", new { name = "فضاها", scopes = new[] { "workspaces" } });
+        var ws = await admin.PostJson("/api/admin/api-tokens", new { name = "فضاها", userId = svcId, scopes = new[] { "workspaces" } });
         var wsClient = app.TokenClient(ws.Str("token"));
         Assert.Equal(200, await wsClient.Status(HttpMethod.Get, "/api/workspaces"));
         Assert.Equal(403, await wsClient.Status(HttpMethod.Get, "/api/me/delegations"));
 
         // revocation and expiry take effect at once
-        await dev.DeleteJson($"/api/me/api-tokens/{created.Str("id")}");
+        await admin.DeleteJson($"/api/admin/api-tokens/{created.Str("id")}");
         Assert.Equal(401, await reader.Status(HttpMethod.Get, "/api/auth/me"));
         await app.Db.Exec("update iam.api_tokens set expires_at = now() - interval '1 minute' where id = @id::uuid", new { id = ws.Str("id") });
         Assert.Equal(401, await wsClient.Status(HttpMethod.Get, "/api/workspaces"));
         Assert.Equal(401, await app.TokenClient("rv_not-a-token").Status(HttpMethod.Get, "/api/auth/me"));
 
         // tokens for someone else: only service accounts, and only with "manage users"
-        await app.User("t_admin", admin: true);
-        var admin = await app.Login("t_admin");
-        var svc = await admin.PostJson("/api/admin/users", new { username = "svc.hr", displayName = "سامانهٔ منابع انسانی", isService = true });
-        Assert.Null(svc["temporaryPassword"]);
         var plainId = await app.Db.Scalar<Guid>("select id from iam.users where username = 't_plain'");
-        Assert.Equal(403, await admin.Status(HttpMethod.Post, "/api/admin/api-tokens", new { name = "x", userId = plainId }));
-        Assert.Equal(403, await dev.Status(HttpMethod.Post, "/api/admin/api-tokens", new { name = "x", userId = svc.Str("id") }));
-        var svcToken = await admin.PostJson("/api/admin/api-tokens", new { name = "همگام‌سازی", userId = svc.Str("id"), scopes = new[] { "identity" } });
+        Assert.Equal(403, await admin.Status(HttpMethod.Post, "/api/admin/api-tokens", new { name = "x", userId = plainId, scopes = new[] { "read" } }));
+        Assert.Equal(403, await dev.Status(HttpMethod.Post, "/api/admin/api-tokens", new { name = "x", userId = svcId, scopes = new[] { "read" } }));
+        var svcToken = await admin.PostJson("/api/admin/api-tokens", new { name = "همگام‌سازی", userId = svcId, scopes = new[] { "identity" } });
         var hr = app.TokenClient(svcToken.Str("token"));
         Assert.Equal("svc.hr", (await hr.GetJson("/api/auth/me"))["user"].Str("username"));
         // a service account never signs in interactively

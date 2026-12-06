@@ -5,7 +5,10 @@ using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
+using Raval.Core.Jobs;
 using Raval.Core.Modules;
+using Raval.Core.Persian;
+using Raval.Core.Realtime;
 using Raval.Core.Security;
 using Raval.Core.Settings;
 
@@ -14,10 +17,29 @@ namespace Raval.Modules.Identity;
 [SettingsSection("identity", Perm.ManageSecurity)]
 public sealed class IdentitySettings : IValidatedSettings
 {
+    /// <summary>The longest any API token lives (days): every token expires, and the security policy may only shorten it.</summary>
+    public const int TokenDaysLimit = 365;
+
+    /// <summary>A token lifetime of no day (or less), longer than the limit, or a default longer than the longest a token
+    /// may live are refused: every new token would be refused, live without end or be created already expired.</summary>
+    public Dictionary<string, string[]> Validate()
+    {
+        var errors = new Dictionary<string, string[]>();
+        SettingsRules.Range(errors, "apiTokenDefaultDays", ApiTokenDefaultDays, 1, TokenDaysLimit, "عمر پیش‌فرض توکن API", "روز");
+        SettingsRules.Range(errors, "apiTokenMaxDays", ApiTokenMaxDays, 1, TokenDaysLimit, "بیشترین عمر توکن API", "روز");
+        if (!errors.ContainsKey("apiTokenMaxDays") && !errors.ContainsKey("apiTokenDefaultDays") && ApiTokenDefaultDays > ApiTokenMaxDays)
+            SettingsRules.Add(errors, "apiTokenDefaultDays", "عمر پیش‌فرض توکن نمی‌تواند از بیشترین عمر توکن بیشتر باشد.");
+        SettingsRules.Range(errors, "apiTokenExpiryWarningDays", ApiTokenExpiryWarningDays, 0, 30, "هشدار پیش از پایان عمر توکن", "روز");
+        if (AccessRequestExpiryDays is < 0 or > 3650) errors["accessRequestExpiryDays"] = ["مهلت درخواست باید بین ۰ (بی‌پایان) و ۳۶۵۰ روز باشد."];
+        return errors;
+    }
+
     /// <summary>Lifetime of a new API token when none is given.</summary>
     public int ApiTokenDefaultDays { get; set; } = 90;
-    /// <summary>Longest lifetime an API token may have (0 = tokens without expiry are allowed).</summary>
+    /// <summary>Longest lifetime an API token may have (1 to <see cref="TokenDaysLimit"/>).</summary>
     public int ApiTokenMaxDays { get; set; } = 365;
+    /// <summary>Days before a token expires that whoever looks after it is told (0 = no notice).</summary>
+    public int ApiTokenExpiryWarningDays { get; set; } = 7;
     /// <summary>People may ask for access to items (SharePoint "request access").</summary>
     public bool AccessRequestsEnabled { get; set; } = true;
     /// <summary>
@@ -28,15 +50,17 @@ public sealed class IdentitySettings : IValidatedSettings
     /// <summary>An open request nobody decided expires this many days after it was made or the manager confirmed it (0 = never).</summary>
     public int AccessRequestExpiryDays { get; set; } = 30;
 
-    public Dictionary<string, string[]> Validate()
-    {
-        var errors = new Dictionary<string, string[]>();
-        if (AccessRequestExpiryDays is < 0 or > 3650) errors["accessRequestExpiryDays"] = ["مهلت درخواست باید بین ۰ (بی‌پایان) و ۳۶۵۰ روز باشد."];
-        return errors;
-    }
+    /// <summary>The cap in force: a value stored before tokens had to expire (0 meant none) or beyond the limit reads as
+    /// the limit.</summary>
+    public int MaxDaysInForce() => ApiTokenMaxDays is >= 1 and <= TokenDaysLimit ? ApiTokenMaxDays : TokenDaysLimit;
+
+    public int DefaultDaysInForce() => Math.Clamp(ApiTokenDefaultDays, 1, MaxDaysInForce());
 }
 
-public sealed record ApiTokenInput(string? Name, Guid? UserId, List<string>? Scopes, DateTime? ExpiresAt, string? Description);
+/// <param name="AllowedNetworks">Addresses or CIDR ranges the token may be used from (empty: wherever the security policy
+/// allows), on top of the policy's allow list.</param>
+public sealed record ApiTokenInput(string? Name, Guid? UserId, List<string>? Scopes, DateTime? ExpiresAt, string? Description,
+    List<string>? AllowedNetworks = null);
 
 /// <summary>Scopes narrow what an API token may call (on top of its owner's permissions).</summary>
 public static class ApiScopes
@@ -61,11 +85,12 @@ public static class ApiScopes
 
     public static bool Known(string code) => Catalog.Any(c => c.Code == code);
 
-    /// <summary>No scopes = everything the owner may do; "read" = safe methods only; area scopes = only those URL prefixes.</summary>
+    /// <summary>"read" = safe methods only; area scopes = only those URL prefixes; no scope = nothing but the token's own
+    /// state (tokens need explicit scopes: one made before they did is never read as everything its owner may do).</summary>
     public static bool Allows(IReadOnlyCollection<string> scopes, string method, PathString path)
     {
-        if (scopes.Count == 0) return true;
         if (Always.Any(a => path.StartsWithSegments(a))) return true;
+        if (scopes.Count == 0) return false;
         if (scopes.Contains("read") && !(HttpMethods.IsGet(method) || HttpMethods.IsHead(method) || HttpMethods.IsOptions(method))) return false;
         var areas = scopes.Where(s => s != "read").ToHashSet();
         if (areas.Count == 0) return true;
@@ -112,7 +137,13 @@ public sealed class ApiTokenScopeMiddleware(RequestDelegate next)
             {
                 ctx.Response.StatusCode = 403;
                 ctx.Response.ContentType = "application/problem+json";
-                await ctx.Response.WriteAsJsonAsync(new { status = 403, code = "token_scope", title = "دامنهٔ این توکن API اجازهٔ این درخواست را نمی‌دهد." });
+                await ctx.Response.WriteAsJsonAsync(new
+                {
+                    status = 403, code = "token_scope",
+                    title = scopes.Length == 0
+                        ? "این توکن API دامنه‌ای ندارد و جز وضعیت خودش به چیزی دسترسی ندارد؛ توکن تازه‌ای با دامنه‌های لازم بسازید."
+                        : "دامنهٔ این توکن API اجازهٔ این درخواست را نمی‌دهد.",
+                });
                 return;
             }
         }
@@ -130,52 +161,160 @@ internal sealed class ApiTokenScopeStartupFilter : IStartupFilter
 }
 
 /// <summary>
-/// API tokens for integrations ("Authorization: Bearer rv_…"): shown once, only the SHA-256 is stored, scoped,
-/// with an expiry, revocable. A token acts as its owner; tokens for someone else are only made for service accounts.
+/// API tokens for integrations ("Authorization: Bearer rv_…"): shown once, only the SHA-256 is stored, with explicit
+/// scopes, an expiry within the policy's cap, optionally the networks they may be used from, revocable and rotatable.
+/// A token acts as its owner: a service account (a personal token only for someone without any privileged right), and
+/// only a session makes it or gives it a new key — never another token. A token carries two-step sign-in only when the
+/// session that made it checked a second factor (<see cref="SessionStore.ValidateApiToken"/>).
 /// </summary>
 public sealed class ApiTokenService(Db db, AccessService access, AuditService audit, SettingsService settings, ApiTokenScopeCache cache)
 {
-    public async Task<(Guid Id, string Token)> Create(UserContext who, ApiTokenInput input, CancellationToken ct)
+    private const int MaxNetworks = 50;
+
+    private sealed record Checked(string Name, string[] Scopes, string[] Networks, DateTime Expires, string? Description);
+
+    /// <summary>What a new token would be, or 422: a name, at least one known scope, readable networks, and an expiry in
+    /// the future within the cap (no date: the default lifetime).</summary>
+    private static Checked Check(ApiTokenInput input, IdentitySettings s)
     {
-        var me = who.Require();
-        var target = input.UserId ?? me.Id;
         var errors = new Dictionary<string, string[]>();
         var name = IdentityText.Trim(input.Name);
         if (name is null) errors["name"] = ["نام توکن لازم است."];
-        var scopes = (input.Scopes ?? []).Select(s => s.Trim()).Where(s => s.Length > 0).Distinct().ToList();
-        if (scopes.FirstOrDefault(s => !ApiScopes.Known(s)) is { } bad) errors["scopes"] = [$"دامنهٔ «{bad}» شناخته نیست."];
-        var s = await settings.Get<IdentitySettings>(ct);
-        var expires = Dates.Utc(input.ExpiresAt, endOfDay: true) ?? (s.ApiTokenDefaultDays > 0 ? DateTime.UtcNow.AddDays(s.ApiTokenDefaultDays) : null);
-        if (expires is { } e && e <= DateTime.UtcNow) errors["expiresAt"] = ["تاریخ انقضا گذشته است."];
-        if (s.ApiTokenMaxDays > 0 && (expires is null || expires > DateTime.UtcNow.AddDays(s.ApiTokenMaxDays + 1)))
-            errors["expiresAt"] = [$"عمر توکن حداکثر {Core.Persian.PersianText.ToPersianDigits(s.ApiTokenMaxDays.ToString())} روز است."];
+        var scopes = (input.Scopes ?? []).Select(x => x?.Trim() ?? "").Where(x => x.Length > 0).Distinct().ToArray();
+        if (scopes.Length == 0) errors["scopes"] = ["دست‌کم یک دامنه برای توکن انتخاب کنید."];
+        else if (scopes.FirstOrDefault(x => !ApiScopes.Known(x)) is { } bad) errors["scopes"] = [$"دامنهٔ «{bad}» شناخته نیست."];
+        var networks = new List<string>();
+        var unreadable = new List<string>();
+        foreach (var entry in (input.AllowedNetworks ?? []).Select(x => x?.Trim() ?? "").Where(x => x.Length > 0).Distinct())
+            if (Networks.TryParse(entry, out var net)) networks.Add(net.ToString());
+            else unreadable.Add(entry);
+        if (unreadable.Count > 0) errors["allowedNetworks"] = [$"این نشانی‌ها IP یا CIDR خوانا نیستند: {string.Join("، ", unreadable)}"];
+        else if (networks.Distinct().Count() > MaxNetworks)
+            errors["allowedNetworks"] = [$"یک توکن حداکثر {PersianText.ToPersianDigits(MaxNetworks.ToString())} نشانی مجاز دارد."];
+        var now = DateTime.UtcNow;
+        var max = s.MaxDaysInForce();
+        var expires = Dates.Utc(input.ExpiresAt, endOfDay: true) ?? now.AddDays(s.DefaultDaysInForce());
+        if (expires <= now) errors["expiresAt"] = ["تاریخ انقضا گذشته است."];
+        // a date picked in the browser ends at the end of its (Tehran) day: one day more than the cap is still the cap
+        else if (expires > now.AddDays(max + 1)) errors["expiresAt"] = [$"عمر توکن حداکثر {PersianText.ToPersianDigits(max.ToString())} روز است."];
         if (errors.Count > 0) throw ApiException.Validation(errors);
-        var owner = await db.One<(Guid Id, bool IsService, string Status)>("select id, is_service, status from iam.users where id = @target and deleted_at is null", new { target }, ct);
+        return new Checked(name!, scopes, [.. networks.Distinct()], expires, IdentityText.Trim(input.Description));
+    }
+
+    /// <summary>
+    /// Whose token it may be: a service account's, for someone who manages users and holds at least the account's global
+    /// rights; the caller's own only while they hold — and may come to hold — no privileged right
+    /// (<see cref="Administrators.Is"/>). A person's token would be a credential of their rights for up to a year apart from
+    /// their sign-in, and making one takes «manage integrations», itself such a right: tokens are service accounts'.
+    /// </summary>
+    private async Task DemandOwner(UserContext who, Guid target, CancellationToken ct)
+    {
+        var owner = await db.One<(Guid Id, bool IsService, string Status, bool Emergency)>(
+            "select id, is_service, status, emergency from iam.users where id = @target and deleted_at is null", new { target }, ct);
         if (owner.Id == Guid.Empty) throw ApiException.BadRequest("کاربر پیدا نشد.");
         if (owner.Status != "active") throw ApiException.BadRequest("حساب غیرفعال است.");
-        if (target != me.Id)
+        // break-glass access is its short, alerted sessions only (EmergencyAccess): a token would outlive them
+        if (owner.Emergency) throw ApiException.BadRequest("حساب اضطراری توکن API ندارد؛ دسترسی اضطراری فقط با نشست کوتاه خود آن است.", "emergency_account");
+        if (target == who.Require().Id)
         {
-            if (!owner.IsService) throw ApiException.Forbidden("توکن برای دیگران فقط روی حساب‌های سرویس ساخته می‌شود.");
-            await access.DemandGlobal(who, Perm.ManageUsers, ct);
-            await access.DemandContains(who, target, ct);
+            if (await Administrators.Is(access, await access.Principals(target, ct), ct))
+                throw new ApiException(403, "service_account_required",
+                    "توکن API شخصی برای کسی که دسترسی مدیریتی دارد ساخته یا تازه نمی‌شود؛ برای یکپارچه‌سازی یک «حساب سرویس» با دسترسی‌های لازم بسازید و توکن را برای آن بگیرید.");
+            return;
         }
+        if (!owner.IsService) throw ApiException.Forbidden("توکن برای دیگران فقط روی حساب‌های سرویس ساخته می‌شود.");
+        await access.DemandGlobal(who, Perm.ManageUsers, ct);
+        await access.DemandContains(who, target, ct);
+    }
+
+    /// <summary>Tokens are made and given new keys in a session only: a token that could make or renew one — itself
+    /// included — would never expire.</summary>
+    private static SessionUser DemandSession(UserContext who)
+    {
+        var me = who.Require();
+        if (me.IsApiToken)
+            throw new ApiException(403, "session_required", "توکن API فقط در نشست ورود ساخته یا تازه می‌شود؛ هیچ توکنی توکن نمی‌سازد و خود را تازه نمی‌کند.");
+        return me;
+    }
+
+    /// <summary>Two-step sign-in a token made now carries: checked in the very session making it (another token never).</summary>
+    private static bool CarriesMfa(UserContext who) => who.User is { IsApiToken: false, MfaVerified: true };
+
+    private static Task Insert(Npgsql.NpgsqlConnection c, Npgsql.NpgsqlTransaction tx, Guid id, Guid target, Checked t, string token, bool mfa, Guid by, CancellationToken ct) =>
+        c.ExecuteAsync(tx.Cmd("""
+            insert into iam.api_tokens (id, user_id, name, token_hash, scopes, expires_at, created_by, description, allowed_networks, mfa_verified)
+            values (@id, @target, @Name, @hash, @Scopes, @Expires, @by, @Description, @Networks, @mfa)
+            """, new { id, target, t.Name, hash = Tokens.Sha256(token), t.Scopes, t.Expires, by, t.Description, t.Networks, mfa }, ct));
+
+    public async Task<(Guid Id, string Token)> Create(UserContext who, ApiTokenInput input, CancellationToken ct)
+    {
+        var me = DemandSession(who);
+        var target = input.UserId ?? me.Id;
+        await DemandOwner(who, target, ct);
+        var t = Check(input, await settings.Get<IdentitySettings>(ct));
         var token = "rv_" + Tokens.New();
         var id = Guid.CreateVersion7();
+        var mfa = CarriesMfa(who);
         await db.Tx(async (c, tx) =>
         {
-            await c.ExecuteAsync(tx.Cmd("""
-                insert into iam.api_tokens (id, user_id, name, token_hash, scopes, expires_at, created_by, description)
-                values (@id, @target, @name, @hash, @scopes, @expires, @by, @d)
-                """, new { id, target, name, hash = Tokens.Sha256(token), scopes = scopes.ToArray(), expires, by = me.Id, d = IdentityText.Trim(input.Description) }, ct));
-            await audit.Log(who, "api_token.created", "api_token", id.ToString(), new { name, user = target, scopes, expires }, tx: tx, ct: ct);
+            await Insert(c, tx, id, target, t, token, mfa, me.Id, ct);
+            await audit.Log(who, "api_token.created", "api_token", id.ToString(),
+                new { t.Name, user = target, t.Scopes, expires = t.Expires, networks = t.Networks, mfa }, tx: tx, ct: ct);
         }, ct);
         return (id, token);
     }
 
+    /// <summary>
+    /// A new secret for a token: a new token with the same owner, name, scopes and networks and the same lifetime again
+    /// (within today's cap) replaces it, and the old one stops working at once. Its two-step sign-in is the rotating
+    /// session's, as for a new token; a token without scopes cannot be rotated (it is made anew).
+    /// </summary>
+    public async Task<(Guid Id, string Token)> Rotate(UserContext who, Guid id, bool admin, CancellationToken ct)
+    {
+        var me = DemandSession(who);
+        var old = await db.One<OldToken>("""
+            select user_id, name, description, scopes, allowed_networks, created_at, expires_at, revoked_at from iam.api_tokens where id = @id
+            """, new { id }, ct) ?? throw ApiException.NotFound();
+        if (!admin && old.UserId != me.Id) throw ApiException.Forbidden();
+        await DemandOwner(who, old.UserId, ct);
+        if (old.RevokedAt is not null) throw ApiException.Conflict("این توکن باطل شده است؛ توکن تازه‌ای بسازید.", "token_revoked");
+        var s = await settings.Get<IdentitySettings>(ct);
+        var days = Math.Clamp((int)Math.Ceiling((old.ExpiresAt - old.CreatedAt).TotalDays), 1, s.MaxDaysInForce());
+        var t = Check(new ApiTokenInput(old.Name, old.UserId, [.. old.Scopes ?? []], DateTime.UtcNow.AddDays(days), old.Description,
+            [.. old.AllowedNetworks ?? []]), s);
+        var token = "rv_" + Tokens.New();
+        var newId = Guid.CreateVersion7();
+        var mfa = CarriesMfa(who);
+        await db.Tx(async (c, tx) =>
+        {
+            if (await c.ExecuteAsync(tx.Cmd("update iam.api_tokens set revoked_at = now(), replaced_by = @newId where id = @id and revoked_at is null",
+                    new { id, newId }, ct)) == 0)
+                throw ApiException.Conflict("این توکن باطل شده است؛ توکن تازه‌ای بسازید.", "token_revoked");
+            await Insert(c, tx, newId, old.UserId, t, token, mfa, me.Id, ct);
+            await audit.Log(who, "api_token.rotated", "api_token", newId.ToString(),
+                new { replaced = id, t.Name, user = old.UserId, t.Scopes, expires = t.Expires, networks = t.Networks, mfa }, tx: tx, ct: ct);
+        }, ct);
+        cache.Invalidate();
+        return (newId, token);
+    }
+
+    private sealed class OldToken
+    {
+        public Guid UserId { get; set; }
+        public string Name { get; set; } = "";
+        public string? Description { get; set; }
+        public string[]? Scopes { get; set; }
+        public string[]? AllowedNetworks { get; set; }
+        public DateTime CreatedAt { get; set; }
+        public DateTime ExpiresAt { get; set; }
+        public DateTime? RevokedAt { get; set; }
+    }
+
     public Task<List<System.Text.Json.Nodes.JsonObject>> List(Guid? userId, CancellationToken ct) => db.Rows("""
         select t.id, t.name, t.description, t.user_id, u.display_name as user_name, u.username::text as username, u.is_service, t.scopes,
-               t.expires_at, t.last_used_at, t.created_at, t.revoked_at, cb.display_name as created_by_name,
-               case when t.revoked_at is not null then 'revoked' when t.expires_at is not null and t.expires_at <= now() then 'expired' else 'active' end as state
+               t.allowed_networks, t.mfa_verified, t.expires_at, t.last_used_at, t.created_at, t.revoked_at, t.replaced_by,
+               cb.display_name as created_by_name,
+               case when t.revoked_at is not null then 'revoked' when t.expires_at <= now() then 'expired' else 'active' end as state
         from iam.api_tokens t join iam.users u on u.id = t.user_id left join iam.users cb on cb.id = t.created_by
         where (@userId::uuid is null or t.user_id = @userId)
         order by t.revoked_at nulls first, t.created_at desc
@@ -212,6 +351,12 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
             await svc.Revoke(who, id, admin: true, ct);
             return Results.Ok(new { ok = true });
         });
+        adm.MapPost("/{id:guid}/rotate", async (Guid id, UserContext who, AccessService access, ApiTokenService svc, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageIntegrations, ct);
+            var (newId, token) = await svc.Rotate(who, id, admin: true, ct);
+            return Results.Ok(new { id = newId, token });
+        });
 
         var me = api.Group("/me/api-tokens", "identity");
         me.MapGet("/", async (UserContext who, ApiTokenService svc, CancellationToken ct) => Results.Ok(await svc.List(who.Require().Id, ct)));
@@ -226,6 +371,59 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
             await svc.Revoke(who, id, admin: false, ct);
             return Results.Ok(new { ok = true });
         });
+        me.MapPost("/{id:guid}/rotate", async (Guid id, UserContext who, AccessService access, ApiTokenService svc, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageIntegrations, ct);
+            var (newId, token) = await svc.Rotate(who, id, admin: false, ct);
+            return Results.Ok(new { id = newId, token });
+        });
+    }
+}
+
+/// <summary>
+/// Every morning (Tehran time) whoever looks after a token that expires within the warning days
+/// (<see cref="IdentitySettings.ApiTokenExpiryWarningDays"/>) is told so once: for a service account's token the person who
+/// made it (or rotated it last), pointed at the page where it is rotated; for a personal token made before tokens became
+/// service accounts' (it is not renewed: <see cref="ApiTokenService"/>) its owner, told to move its systems to one.
+/// </summary>
+public sealed class ApiTokenExpiryJob(Db db, SettingsService settings, Notifier notifier) : IJobHandler
+{
+    public const string KindName = "identity.api_token_expiry";
+    public const string NoticeKind = "security.api_token_expiry";
+    public string Kind => KindName;
+    public string Lane => Lanes.System;
+
+    public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
+    {
+        var s = await settings.Get<IdentitySettings>(ct);
+        if (s.ApiTokenExpiryWarningDays <= 0) return JobOutcome.Done(new System.Text.Json.Nodes.JsonObject { ["skipped"] = "off" });
+        var told = 0;
+        await db.Tx(async (c, tx) =>
+        {
+            var due = (await c.QueryAsync<(string Name, DateTime ExpiresAt, bool IsService, string Owner, Guid? Recipient)>(tx.Cmd("""
+                update iam.api_tokens t set expiry_noticed_at = now()
+                from iam.users u
+                where u.id = t.user_id and u.status = 'active' and u.deleted_at is null
+                  and t.revoked_at is null and t.expiry_noticed_at is null
+                  and t.expires_at > now() and t.expires_at <= now() + make_interval(days => @warn)
+                returning t.name, t.expires_at, u.is_service, u.display_name,
+                          case when u.is_service then (select r.id from iam.users r where r.id = t.created_by and r.status = 'active' and r.deleted_at is null)
+                               else u.id end
+                """, new { warn = s.ApiTokenExpiryWarningDays }, ct))).ToList();
+            foreach (var t in due.Where(t => t.Recipient is not null))
+            {
+                var when = Jalali.Format(t.ExpiresAt, true, true);
+                var body = t.IsService
+                    ? $"توکن «{t.Name}» (حساب سرویس «{t.Owner}») {when} منقضی می‌شود؛ پیش از آن کلید تازه بگیرید تا سامانه‌هایی که از آن استفاده می‌کنند قطع نشوند."
+                    : $"توکن شخصی «{t.Name}» {when} منقضی می‌شود و توکن شخصی دیگر تازه نمی‌شود؛ پیش از آن برای سامانه‌هایی که از آن استفاده می‌کنند " +
+                      "توکنی روی یک حساب سرویس بگیرید (امنیت و ورود ← توکن‌های API) تا قطع نشوند.";
+                await notifier.Add(tx, new NotificationInput(t.Recipient!.Value, NoticeKind, $"توکن API «{t.Name}» به‌زودی منقضی می‌شود", body,
+                    t.IsService ? "/admin/security?tab=tokens" : "/my-access?tab=tokens"), ct);
+                told++;
+            }
+        }, ct);
+        await notifier.Flush();
+        return JobOutcome.Done(new System.Text.Json.Nodes.JsonObject { ["notified"] = told });
     }
 }
 

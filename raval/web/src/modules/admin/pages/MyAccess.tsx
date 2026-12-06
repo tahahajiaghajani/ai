@@ -9,7 +9,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { PrincipalCell } from "@/components/PermissionsPanel";
 import { DelegationForm, DelegationList, RequestsTable, ReviewDrawer, ReviewsTable } from "../components/Workflows";
 import { GroupMembers } from "./Groups";
-import { TokenForm, TokensTable } from "./Security";
+import { TokensTable } from "./Security";
 import { ErrorAlert, When, run, useRefresh } from "../shared";
 
 /** A person's own access: out-of-office delegations, access requests (mine and to decide), reviews, notification channels, API tokens, groups they own. */
@@ -172,12 +172,15 @@ function Preferences() {
   );
 }
 
+/** A person's own tokens, made before tokens became service accounts': they work until they expire and can be revoked,
+ * but are neither made nor renewed any more. */
 function MyTokens() {
   const q = useQuery({ queryKey: ["my-tokens"], queryFn: () => api.get<any[]>("/me/api-tokens") });
   const refresh = useRefresh();
   return (
     <>
-      <Card size="small" title="توکن تازه" style={{ marginBottom: 16 }}><TokenForm onCreated={() => refresh("my-tokens")} /></Card>
+      <Alert type="info" showIcon style={{ marginBottom: 16 }}
+        message="توکن API فقط برای حساب سرویس ساخته می‌شود (امنیت و ورود ← توکن‌های API)؛ توکن‌های شخصی پیشین تا پایان عمرشان کار می‌کنند و تازه نمی‌شوند." />
       <TokensTable rows={q.data ?? []} loading={q.isLoading} onRevoke={(id) => run(() => api.del(`/me/api-tokens/${id}`), "توکن باطل شد.", () => refresh("my-tokens"))} />
     </>
   );

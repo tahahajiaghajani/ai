@@ -17,6 +17,8 @@ export interface ConditionContext {
   groups?: string[];
   attributes?: Record<string, unknown>;
   now?: Date;
+  /** The request's network address (env.ip). */
+  ip?: string;
   /** Path (root … unit) of an org unit, so "inMyUnitTree" on a single unit value sees sub-units as the server does. */
   unitPath?: (unitId: string) => string[] | undefined;
 }
@@ -42,6 +44,7 @@ export const OPERATORS: { op: string; label: string; needsValue: boolean }[] = [
   { op: "inMyGroups", label: "گروه‌های من", needsValue: false },
   { op: "withinLastDays", label: "در n روز اخیر", needsValue: true },
   { op: "olderThanDays", label: "قدیمی‌تر از n روز", needsValue: true },
+  { op: "inCidr", label: "در شبکهٔ", needsValue: true },
 ];
 
 // ---------------------------------------------------------------- values
@@ -419,9 +422,109 @@ function ref(path: string, ctx: ConditionContext): unknown {
     case "user.orgUnitId": return ctx.orgUnitId;
     case "user.groups": return ctx.groups;
     case "env.now": return (ctx.now ?? new Date()).toISOString();
+    case "env.ip": return ctx.ip;
     default: return undefined;
   }
 }
+
+// ---------------------------------------------------------------- networks
+
+/** An IP address: four bytes for IPv4 (an IPv4-mapped IPv6 address is its IPv4 address), sixteen for IPv6. */
+export interface IpAddress {
+  v4: boolean;
+  bytes: number[];
+}
+
+/** A network: its address with the bits after the prefix cleared. */
+export interface IpNetwork extends IpAddress {
+  prefix: number;
+}
+
+const DEC = /^[0-9]{1,3}$/;
+const HEX = /^[0-9a-fA-F]{1,4}$/;
+
+function ipv4(s: string): number[] | null {
+  const parts = s.split(".");
+  if (parts.length !== 4 || !parts.every((p) => DEC.test(p) && Number(p) <= 255)) return null;
+  return parts.map(Number);
+}
+
+function ipv6(s: string): number[] | null {
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  // the groups of one side of "::" (or of the whole address); an IPv4 address only as the address's end
+  const groups = (part: string, endsTheAddress: boolean): number[] | null => {
+    if (part === "") return [];
+    const items = part.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const g = items[i];
+      if (endsTheAddress && i === items.length - 1 && g.includes(".")) {
+        const four = ipv4(g);
+        if (!four) return null;
+        out.push((four[0] << 8) | four[1], (four[2] << 8) | four[3]);
+      } else if (HEX.test(g)) out.push(parseInt(g, 16));
+      else return null;
+    }
+    return out;
+  };
+  const head = groups(halves[0], halves.length === 1);
+  const tail = halves.length === 2 ? groups(halves[1], true) : [];
+  if (!head || !tail) return null;
+  const count = head.length + tail.length;
+  // without "::" all eight groups; with it at least one zero group is left out
+  if (halves.length === 1 ? count !== 8 : count > 7) return null;
+  return [...head, ...Array<number>(8 - count).fill(0), ...tail].flatMap((g) => [g >> 8, g & 0xff]);
+}
+
+/** The address of exactly this text (Latin digits, no white space), IPv4-mapped ones as IPv4. */
+function exactAddress(s: string): IpAddress | null {
+  const bytes = s.includes(":") ? ipv6(s) : ipv4(s);
+  if (!bytes) return null;
+  if (bytes.length === 16 && bytes.slice(0, 10).every((b) => b === 0) && bytes[10] === 0xff && bytes[11] === 0xff)
+    return { v4: true, bytes: bytes.slice(12) };
+  return { v4: bytes.length === 4, bytes };
+}
+
+/**
+ * The IP address a text names, by the server's one grammar (Core/Security/Networks.cs, SQL core.cond_inet) for the allow
+ * list, the network rules, API tokens and inCidr: IPv4 as four decimal numbers 0–255 (leading zeros are decimal), IPv6 as
+ * eight groups of 1–4 hex digits with "::" once and an optional IPv4 end, no zone; ::ffff:a.b.c.d is a.b.c.d. Persian
+ * digits are digits and white space around it (.NET's) is none of it. Null for anything else.
+ */
+export function address(text: unknown): IpAddress | null {
+  return typeof text === "string" ? exactAddress(trim(enDigits(text))) : null;
+}
+
+/** The network an entry names — an address with an optional "/prefix" of 1–3 digits (≤ 32, ≤ 128), the bits after it
+ * cleared — or null (server: Networks.TryParse). */
+export function network(text: unknown): IpNetwork | null {
+  if (typeof text !== "string") return null;
+  const s = trim(enDigits(text));
+  const slash = s.indexOf("/");
+  const a = exactAddress(slash < 0 ? s : s.slice(0, slash));
+  if (!a) return null;
+  const bits = a.v4 ? 32 : 128;
+  let prefix = bits;
+  if (slash >= 0) {
+    const p = s.slice(slash + 1);
+    if (!DEC.test(p) || Number(p) > bits) return null;
+    prefix = Number(p);
+  }
+  return { v4: a.v4, prefix, bytes: a.bytes.map((b, i) => b & mask(prefix, i)) };
+}
+
+/** The bits of byte i a prefix keeps. */
+const mask = (prefix: number, i: number) => (0xff << (8 - Math.min(Math.max(prefix - i * 8, 0), 8))) & 0xff;
+
+/** Whether the address is in the network: the same family and the same first prefix bits. */
+export function inNetwork(a: IpAddress, n: IpNetwork): boolean {
+  return a.v4 === n.v4 && a.bytes.every((b, i) => (b & mask(n.prefix, i)) === n.bytes[i]);
+}
+
+/** The networks inCidr is given: a text, or each text of a list, that names one (server: ConditionEvaluator.Cidrs). */
+const cidrs = (right: unknown): IpNetwork[] =>
+  (Array.isArray(right) ? right : [right]).map(network).filter((n): n is IpNetwork => n !== null);
 
 export function evaluate(c: Condition | null | undefined, field: (name: string) => unknown, ctx: ConditionContext = {}): boolean {
   if (!c) return true;
@@ -462,6 +565,11 @@ export function evaluate(c: Condition | null | undefined, field: (name: string) 
     case "gte": return orderable(left, right) && cmp(left, right) >= 0;
     case "lt": return orderable(left, right) && cmp(left, right) < 0;
     case "lte": return orderable(left, right) && cmp(left, right) <= 0;
+    // a text holding an IP address in one of the networks given (no other value is an address)
+    case "inCidr": {
+      const at = typeof left === "string" ? address(left) : null;
+      return at !== null && cidrs(right).some((n) => inNetwork(at, n));
+    }
     default: return false;
   }
 }

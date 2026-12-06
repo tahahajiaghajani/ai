@@ -17,7 +17,9 @@ public class ApiTokenScopeCacheTests(AdminApp app) : IClassFixture<AdminApp>
     {
         await app.User("tc_owner", admin: true);
         var owner = await app.Login("tc_owner");
-        var created = await owner.PostJson("/api/me/api-tokens", new { name = "خواندنی", scopes = new[] { "read" } });
+        var svc = await app.User("tc.svc");
+        await app.Db.Exec("update iam.users set is_service = true, password_hash = null where id = @svc", new { svc });
+        var created = await owner.PostJson("/api/admin/api-tokens", new { name = "خواندنی", userId = svc, scopes = new[] { "read" } });
         var token = created.Str("token");
         var client = app.TokenClient(token);
         var cache = app.Get<ApiTokenScopeCache>();

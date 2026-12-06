@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Button, Card, Input, InputNumber, Select, Space } from "antd";
 import { DeleteOutlined, PlusOutlined } from "@ant-design/icons";
-import { OPERATORS, type Condition } from "@/lib/conditions";
+import { OPERATORS, network, type Condition } from "@/lib/conditions";
 import { enDigits } from "@/lib/persian";
 
 export interface FieldDef {
@@ -20,12 +20,12 @@ const USER_REFS = [
 
 type Leaf = { field: string; op: string; value?: any; ref?: string };
 
-const isList = (op: string) => op === "in" || op === "nin";
+const isList = (op: string) => op === "in" || op === "nin" || op === "inCidr";
 const filled = (x: unknown) => x !== undefined && x !== null && x !== "";
 
 /**
- * The value an operator takes, kept from the one it had where it fits: a [from, to] pair for «بین», a list for «یکی از»
- * and «هیچ‌کدام از», one value otherwise — the shapes the evaluators (lib/conditions.ts, the server's Condition.cs) read: a
+ * The value an operator takes, kept from the one it had where it fits: a [from, to] pair for «بین», a list for «یکی از»,
+ * «هیچ‌کدام از» and «در شبکهٔ» (its networks), one value otherwise — the shapes the evaluators (lib/conditions.ts, the server's Condition.cs) read: a
  * single number under «بین» or «یکی از» never matches, and under «هیچ‌کدام از» always does.
  */
 export function valueFor(op: string, value: unknown): unknown {
@@ -106,9 +106,10 @@ export function ConditionBuilder({ value, onChange, fields, allowUserRefs }: {
 
 /**
  * A list typed as text («۵۰۰، ۷۰۰»): the text stays as typed while it is edited — a separator just typed is not swallowed —
- * and the value is its list; a value changed from outside (another operator, a reset) is shown anew.
+ * and the value is its list; a value changed from outside (another operator, a reset) is shown anew. Networks (for «در
+ * شبکهٔ») are shown in red while one of them names no network, which would hold no address.
  */
-function ListInput({ value, numeric, onChange }: { value: unknown; numeric?: boolean; onChange: (v: unknown[]) => void }) {
+function ListInput({ value, numeric, networks, onChange }: { value: unknown; numeric?: boolean; networks?: boolean; onChange: (v: unknown[]) => void }) {
   const list = Array.isArray(value) ? value : [];
   const key = JSON.stringify(list);
   const [text, setText] = useState(() => list.join("، "));
@@ -117,8 +118,11 @@ function ListInput({ value, numeric, onChange }: { value: unknown; numeric?: boo
     setShown(key);
     if (JSON.stringify(typedList(text, numeric)) !== key) setText(list.join("، "));
   }
+  const unreadable = networks ? list.filter((x) => network(x) === null) : [];
   return (
-    <Input size="small" style={{ width: 200 }} value={text} placeholder={numeric ? "اعداد با ، جدا شوند" : "مقادیر با ، جدا شوند"}
+    <Input size="small" style={{ width: 200 }} value={text} className={networks ? "ltr" : undefined} status={unreadable.length ? "error" : undefined}
+      title={unreadable.length ? `شبکهٔ نامعتبر: ${unreadable.join("، ")}` : undefined}
+      placeholder={networks ? "10.20.0.0/16، 10.30.1.7" : numeric ? "اعداد با ، جدا شوند" : "مقادیر با ، جدا شوند"}
       onChange={(e) => { setText(e.target.value); onChange(typedList(e.target.value, numeric)); }} />
   );
 }
@@ -160,6 +164,8 @@ function LeafRow({ leaf, fields, allowUserRefs, onChange, onRemove }: {
             <Select size="small" style={{ minWidth: 150 }} value={leaf.ref} onChange={(ref) => onChange({ ...leaf, ref })}
               options={USER_REFS} showSearch
               dropdownRender={(menu) => <>{menu}<div style={{ padding: 6 }}><Input size="small" placeholder="user.attributes.branch" onPressEnter={(e) => onChange({ ...leaf, ref: (e.target as HTMLInputElement).value })} /></div></>} />
+          ) : leaf.op === "inCidr" ? (
+            <ListInput value={leaf.value} networks onChange={set} />
           ) : isList(leaf.op) && options ? (
             <Select size="small" style={{ minWidth: 150 }} mode="multiple" value={Array.isArray(leaf.value) ? leaf.value : []} options={options} onChange={set} />
           ) : isList(leaf.op) ? (

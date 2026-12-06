@@ -107,6 +107,15 @@ public class DirectorySettingsGuardTests(AdminApp app) : IClassFixture<AdminApp>
         form = await Form(sec);
         form["userFilter"] = "(objectClass=*)";
         Assert.Equal(403, await sec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        // a fallback controller is asked as the directory too, and so is a server reached without protection
+        form = await Form(sec);
+        form["fallbackHosts"] = new JsonArray("rogue.example.local");
+        Assert.Equal(403, await sec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
+        form = await Form(sec);
+        form["security"] = "none";
+        form["port"] = 389;
+        form["allowInsecureConnection"] = true;
+        Assert.Equal(403, await sec.Status(HttpMethod.Put, "/api/admin/settings/directory", form));
         Assert.Equal("dc1.bank.local", (await app.Get<SettingsService>().Get<DirectorySettings>()).Host);
         form = await Form(sys);
         form["host"] = "dc2.bank.local";

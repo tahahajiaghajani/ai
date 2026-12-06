@@ -51,6 +51,27 @@ describe("errors of failed answers", () => {
     await expect(api.text("/documents/d1/preview")).rejects.toMatchObject({ status: 500, message: "خطای ۵۰۰" });
   });
 
+  it("send the page to sign-in when the session ended or may not work from this address, not when a right is missing", async () => {
+    const signedOut = vi.fn();
+    window.addEventListener("raval:unauthorized", signedOut);
+    try {
+      answer(403, JSON.stringify({ status: 403, code: "network_not_allowed", title: "دسترسی از این نشانی شبکه مجاز نیست." }));
+      await expect(api.get("/workspaces")).rejects.toMatchObject({ status: 403, code: "network_not_allowed" });
+      expect(signedOut).toHaveBeenCalledTimes(1);
+      answer(401, JSON.stringify({ status: 401, code: "unauthorized", title: "ابتدا وارد شوید." }));
+      await expect(api.get("/workspaces")).rejects.toMatchObject({ status: 401 });
+      expect(signedOut).toHaveBeenCalledTimes(2);
+      answer(403, JSON.stringify({ status: 403, code: "forbidden", title: "دسترسی لازم برای این کار را ندارید." }));
+      await expect(api.get("/workspaces")).rejects.toMatchObject({ status: 403, code: "forbidden" });
+      // sign-in's own refusal is shown on the login page, which is where the person already is
+      answer(403, JSON.stringify({ status: 403, code: "network_not_allowed", title: "ورود از این نشانی شبکه مجاز نیست." }));
+      await expect(api.post("/auth/login", {})).rejects.toMatchObject({ code: "network_not_allowed" });
+      expect(signedOut).toHaveBeenCalledTimes(2);
+    } finally {
+      window.removeEventListener("raval:unauthorized", signedOut);
+    }
+  });
+
   it("of the reports' Excel download are Persian", async () => {
     answer(413, "<html>Request Entity Too Large</html>");
     await expect(downloadPost("/reports/query/export", {}, "report.xlsx")).rejects.toMatchObject({ status: 413, message: "خطای ۴۱۳" });

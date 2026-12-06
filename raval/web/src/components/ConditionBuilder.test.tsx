@@ -182,6 +182,23 @@ describe("ConditionBuilder", () => {
     expect(evaluate(last(), () => "شيراز")).toBe(true); // Arabic yeh: normalised
   });
 
+  it("«در شبکهٔ» takes a list of networks, marks one that names none, and matches the addresses in them", async () => {
+    // switching to «در شبکهٔ» makes the value a list (valueFor), which the box shows and edits
+    expect(valueFor("inCidr", "10.20.0.0/16")).toEqual(["10.20.0.0/16"]);
+    const ip: FieldDef[] = [{ key: "ip", label: "نشانی" }];
+    const { div, last } = await mount({ field: "ip", op: "inCidr", value: [] }, ip);
+    const box = div.querySelector<HTMLInputElement>("input.ant-input")!;
+    expect(box.className).not.toContain("status-error");
+    await typeKeys(box, "10.20.0.0/16، ۱۰.۳۰.۱.۷، branch");
+    expect(leafOf(last()).value).toEqual(["10.20.0.0/16", "۱۰.۳۰.۱.۷", "branch"]);
+    expect(box.className).toContain("status-error");
+    expect(evaluate(last(), () => "10.20.4.1")).toBe(true);
+    expect(evaluate(last(), () => "10.30.1.7")).toBe(true);
+    expect(evaluate(last(), () => "10.31.1.7")).toBe(false);
+    await fill(box, "10.20.0.0/16");
+    expect(box.className).not.toContain("status-error");
+  });
+
   it("«بین» on a text field (a date written in Jalali) takes two values", async () => {
     const { div, last } = await mount({ field: "city", op: "between", value: [null, null] }, city);
     const boxes = [...div.querySelectorAll<HTMLInputElement>("input.ant-input")];

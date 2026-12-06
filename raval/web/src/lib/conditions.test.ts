@@ -6,7 +6,7 @@
 import { describe, expect, it } from "vitest";
 // @ts-ignore -- a Node built-in; the web project carries no Node typings
 import { readFileSync } from "node:fs";
-import { evaluate, jalaliDate, type Condition, type ConditionContext } from "./conditions";
+import { address, evaluate, jalaliDate, network, type Condition, type ConditionContext, type IpAddress } from "./conditions";
 
 const region = "0190a0a0-0000-7000-8000-000000000001";
 const branch = "0190a0a0-0000-7000-8000-000000000002";
@@ -63,6 +63,12 @@ interface Shared {
   };
   /** text holding a timestamp (a text field, a variable), at a time */
   timestamps: { now: string; records: Record<string, unknown>[]; cases: { condition: Condition; matches: number[] }[] };
+  /** «inCidr»: values holding IP addresses, for a request from context.ip by a person with context.attributes */
+  networks: {
+    context: { ip: string; attributes: Record<string, unknown> };
+    records: Record<string, unknown>[];
+    cases: { condition: Condition; matches: number[] }[];
+  };
 }
 
 // the test file's own location when it is a file: URL, else the project folder vitest runs in (raval/web)
@@ -134,6 +140,42 @@ describe("text holding a timestamp, as the server reads it", () => {
     it(JSON.stringify(condition), () => {
       expect(records.map((r, i) => (evaluate(condition, (k) => r[k], { now: new Date(now) }) ? i : -1)).filter((i) => i >= 0)).toEqual(matches);
     });
+});
+
+// The server's ConditionTests.NetworksAgreeInMemoryAndInSql runs these in memory and in SQL (core.cond_inet): a text holding
+// an IP address in one of the networks given, both read by one grammar, for the request's address (env.ip) as for a field.
+describe("«inCidr»: an address in one of the networks, as the server reads both", () => {
+  const { context, records, cases } = shared.networks;
+  const person: ConditionContext = { ip: context.ip, attributes: context.attributes };
+  for (const { condition, matches } of cases)
+    it(JSON.stringify(condition), () => {
+      expect(records.map((r, i) => (evaluate(condition, (k) => r[k], person) ? i : -1)).filter((i) => i >= 0)).toEqual(matches);
+    });
+
+  // the server's IpAllowListTests (AddressesAreReadByOneGrammar, NetworksAreReadByOneGrammar)
+  const text = (a: IpAddress | null) =>
+    !a ? null : a.v4 ? a.bytes.join(".") : Array.from({ length: 8 }, (_, i) => ((a.bytes[2 * i] << 8) | a.bytes[2 * i + 1]).toString(16)).join(":");
+  it("reads addresses by the server's grammar", () => {
+    expect(text(address("10.1.2.3"))).toBe("10.1.2.3");
+    expect(text(address("۱۹۲.۱۶۸.۱.۲"))).toBe("192.168.1.2");
+    expect(text(address("::ffff:10.1.2.3"))).toBe("10.1.2.3");
+    expect(text(address("::FFFF:a01:203"))).toBe("10.1.2.3");
+    expect(text(address("2001:DB8::1"))).toBe("2001:db8:0:0:0:0:0:1");
+    expect(text(address("1:2:3:4:5:6:1.2.3.4"))).toBe("1:2:3:4:5:6:102:304");
+    expect(text(address("::"))).toBe("0:0:0:0:0:0:0:0");
+    for (const bad of ["10.1", "0x0a.1.2.3", "256.1.1.1", "1.2.3.4.5", "fe80::1%4", "1::2::3", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7::8",
+      "12345::1", "1.2.3.4::1", "10.1.2.3/8", "", ":::", ":1", "1:"])
+      expect(address(bad), bad).toBeNull();
+  });
+
+  it("reads networks by the server's grammar, clearing the bits after the prefix", () => {
+    expect(network("192.168.10.77/24")).toEqual({ v4: true, prefix: 24, bytes: [192, 168, 10, 0] });
+    expect(network("10.1.2.3")).toEqual({ v4: true, prefix: 32, bytes: [10, 1, 2, 3] });
+    expect(network("::ffff:10.0.0.0/8")).toEqual({ v4: true, prefix: 8, bytes: [10, 0, 0, 0] });
+    expect(network("2001:db8::1/32")?.bytes.slice(0, 6)).toEqual([0x20, 0x01, 0x0d, 0xb8, 0, 0]);
+    for (const bad of ["::ffff:10.0.0.0/104", "10.0.0.0/33", "10.0.0.0/", "10.0.0.0/ 8", "10.0.0.0/0008", "branch subnet"])
+      expect(network(bad), bad).toBeNull();
+  });
 });
 
 // The cases of the server's tests/Raval.Tests/Core/ConditionDateTests.cs (DayCases): Jalali dates typed in the condition

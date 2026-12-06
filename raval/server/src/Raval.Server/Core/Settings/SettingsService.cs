@@ -333,35 +333,117 @@ public sealed class GeneralSettings
 [SettingsSection("security", Perm.ManageSecurity)]
 public sealed class SecuritySettings : IValidatedSettings
 {
-    /// <summary>An unreadable allow-list entry would be skipped at sign-in and could shut out every remote administrator.</summary>
+    /// <summary>
+    /// What sign-in and sessions can use: a session that may idle no minute (or live no hour) ends as it starts, a
+    /// password of no characters, a lockout that never comes, a two-step requirement written in no known way (read as
+    /// «none»), an unreadable allow-list entry (it names no network, which could shut out every remote administrator) and
+    /// a network rule without a name, the people it names or a readable network are refused, within the limits of the
+    /// page (web/src/modules/admin/pages/Security.tsx). What would shut out the administrator who saves it, and a rule
+    /// naming a person, group, role or unit that does not exist, are <see cref="Security.SecuritySettingsGuard"/>'s to refuse.
+    /// </summary>
     public Dictionary<string, string[]> Validate()
     {
         var errors = new Dictionary<string, string[]>();
-        var bad = IpAllowList.Where(e => !Auth.PasswordPolicy.TryParseNetwork(e, out _))
-            .Select(e => $"«{e}» نشانی یا بازهٔ شبکهٔ معتبری نیست (مثل 10.1.2.3 یا 10.1.0.0/16).").ToArray();
+        SettingsRules.Range(errors, "passwordMinLength", PasswordMinLength, 8, 64, "کمترین طول گذرواژه", "نویسه");
+        SettingsRules.Range(errors, "passwordMaxAgeDays", PasswordMaxAgeDays, 0, 3650, "عمر گذرواژه", "روز");
+        SettingsRules.Range(errors, "passwordMinAgeDays", PasswordMinAgeDays, 0, 30, "کمترین عمر گذرواژه", "روز");
+        if (PasswordMaxAgeDays > 0 && PasswordMinAgeDays >= PasswordMaxAgeDays)
+            SettingsRules.Add(errors, "passwordMinAgeDays", "کمترین عمر گذرواژه باید از عمر گذرواژه کمتر باشد؛ وگرنه گذرواژه پیش از آنکه بتوان عوضش کرد منقضی می‌شود.");
+        SettingsRules.Range(errors, "passwordHistoryCount", PasswordHistoryCount, 0, 24, "گذرواژه‌های پیشین که دوباره پذیرفته نمی‌شوند");
+        SettingsRules.Range(errors, "passwordExpiryWarningDays", PasswordExpiryWarningDays, 0, 90, "هشدار پیش از پایان عمر گذرواژه", "روز");
+        if (PasswordBannedWords.Count > 500) SettingsRules.Add(errors, "passwordBannedWords", "واژه‌های ممنوع نباید بیش از ۵۰۰ باشد.");
+        foreach (var w in PasswordBannedWords.Where(w => (w ?? "").Trim().Length is < 3 or > 64))
+            SettingsRules.Add(errors, "passwordBannedWords", $"«{w}»: هر واژهٔ ممنوع باید ۳ تا ۶۴ نویسه باشد.");
+        SettingsRules.Range(errors, "lockoutThreshold", LockoutThreshold, 3, 20, "قفل پس از چند تلاش ناموفق");
+        SettingsRules.Range(errors, "lockoutMinutes", LockoutMinutes, 1, 1440, "مدت قفل", "دقیقه");
+        SettingsRules.Range(errors, "sessionIdleMinutes", SessionIdleMinutes, 5, 1440, "پایان نشست پس از بی‌کاری", "دقیقه");
+        SettingsRules.Range(errors, "sessionMaxHours", SessionMaxHours, 1, 168, "بیشترین عمر نشست", "ساعت");
+        SettingsRules.Range(errors, "maxSessionsPerUser", MaxSessionsPerUser, 1, 50, "نشست هم‌زمان هر نفر");
+        SettingsRules.Range(errors, "emergencySessionMinutes", EmergencySessionMinutes, 5, 240, "عمر نشست حساب اضطراری", "دقیقه");
+        SettingsRules.OneOf(errors, "mfaRequired", MfaRequired, "ورود دومرحله‌ای", "none", "admins", "all");
+        var bad = IpAllowList.Where(e => !Security.Networks.TryParse(e, out _)).Select(Unreadable).ToArray();
         if (bad.Length > 0) errors["ipAllowList"] = bad;
+        if (NetworkRules.Count > MaxRules) SettingsRules.Add(errors, "networkRules", $"قاعده‌های شبکه نباید بیش از {Fa(MaxRules)} باشد.");
+        for (var i = 0; i < NetworkRules.Count; i++)
+        {
+            var r = NetworkRules[i] ?? new NetworkRule();
+            var name = r.Name?.Trim() ?? "";
+            var label = name.Length > 0 ? $"«{name}»" : $"قاعدهٔ {Fa(i + 1)}";
+            if (name.Length is 0 or > 100) SettingsRules.Add(errors, "networkRules", $"{label}: نام قاعده لازم است (تا ۱۰۰ نویسه).");
+            if (!NetworkRule.Types.Contains(r.PrincipalType)) SettingsRules.Add(errors, "networkRules", $"{label}: معلوم نیست قاعده دربارهٔ چه کسانی است.");
+            else if (r.PrincipalType != "admins" && r.PrincipalId is null) SettingsRules.Add(errors, "networkRules", $"{label}: کاربر، گروه، سمت یا واحد قاعده را انتخاب کنید.");
+            if (r.Networks.Count == 0) SettingsRules.Add(errors, "networkRules", $"{label}: دست‌کم یک نشانی یا شبکه لازم است؛ قاعدهٔ بی‌شبکه کسی را راه نمی‌دهد.");
+            else if (r.Networks.Count > MaxNetworks) SettingsRules.Add(errors, "networkRules", $"{label}: بیش از {Fa(MaxNetworks)} شبکه دارد.");
+            foreach (var e in r.Networks.Where(e => !Security.Networks.TryParse(e, out _))) SettingsRules.Add(errors, "networkRules", $"{label}: {Unreadable(e)}");
+        }
         return errors;
     }
 
+    private const int MaxNetworks = 200, MaxRules = 50;
+    private static string Fa(int n) => Persian.PersianText.ToPersianDigits(n.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    private static string Unreadable(string? e) => $"«{e}» نشانی یا بازهٔ شبکهٔ معتبری نیست (مثل 10.1.2.3 یا 10.1.0.0/16).";
+
     public int PasswordMinLength { get; set; } = 10;
     public bool PasswordRequireUpper { get; set; } = false;
+    public bool PasswordRequireLower { get; set; } = false;
     public bool PasswordRequireDigit { get; set; } = true;
     public bool PasswordRequireSymbol { get; set; } = false;
+    /// <summary>Local accounts must change a password older than this (0 = passwords do not expire).</summary>
     public int PasswordMaxAgeDays { get; set; } = 0;
+    /// <summary>A person changes their own password again only this many days after the last change (0 = at once); a
+    /// password they must change (reset, expired) is never held back.</summary>
+    public int PasswordMinAgeDays { get; set; } = 0;
+    /// <summary>Earlier passwords of an account that a new one may not repeat (besides the current one).</summary>
+    public int PasswordHistoryCount { get; set; } = 5;
+    /// <summary>With a maximum age: people are told this many days before their password expires (0 = not told).</summary>
+    public int PasswordExpiryWarningDays { get; set; } = 14;
+    /// <summary>Words no password may contain, in any case or keyboard layout (the bank's name, its brands), besides the
+    /// built-in list of common passwords (<see cref="Auth.BannedPasswords"/>).</summary>
+    public List<string> PasswordBannedWords { get; set => field = value ?? []; } = [];
     public int LockoutThreshold { get; set; } = 5;
     public int LockoutMinutes { get; set; } = 15;
     public int SessionIdleMinutes { get; set; } = 60;
     public int SessionMaxHours { get; set; } = 12;
     public int MaxSessionsPerUser { get; set; } = 5;
+    /// <summary>How long a session of an emergency account lasts (<see cref="Auth.EmergencyAccess"/>), at most
+    /// <see cref="SessionMaxHours"/>: emergency access ends by itself.</summary>
+    public int EmergencySessionMinutes { get; set; } = 60;
     /// <summary>none | admins | all</summary>
     public string MfaRequired { get; set; } = "none";
+    /// <summary>An API token made in a session that checked a second factor counts as having passed two-step sign-in for
+    /// an owner the policy demands it of; off: such owners' tokens are refused. A token made without one never counts.</summary>
+    public bool ApiTokensCarryMfa { get; set; } = true;
     /// <summary>System administrators manage structure and security but read business data only where granted.</summary>
     public bool SeparationOfDuties { get; set; } = false;
-    /// <summary>CIDR or single addresses allowed to sign in (empty = any).</summary>
-    public List<string> IpAllowList { get; set; } = [];
+    /// <summary>CIDR or single addresses (<see cref="Security.Networks"/>) everyone signs in and works from — checked at
+    /// sign-in and on every request of a session or an API token (<see cref="Security.NetworkPolicy"/>); empty = any. A
+    /// JSON null (an API client) is the list left out: empty.</summary>
+    public List<string> IpAllowList { get; set => field = value ?? []; } = [];
+    /// <summary>Narrower networks for some people, on top of <see cref="IpAllowList"/> (<see cref="NetworkRule"/>).</summary>
+    public List<NetworkRule> NetworkRules { get; set => field = value ?? []; } = [];
     public bool AllowLocalLogin { get; set; } = true;
     /// <summary>Process tasks: the person who started a case may not approve it (maker-checker).</summary>
     public bool MakerChecker { get; set; } = true;
+}
+
+/// <summary>
+/// Networks the people a rule names sign in and work from, besides the security policy's allow list: a person, the
+/// members of a group (nested and dynamic ones too), the holders of a business role, the people of a unit and of the
+/// units below it, or every administrator (<see cref="Auth.Administrators"/>). Rules only narrow: someone several rules
+/// name works from where all of them allow (<see cref="Security.NetworkPolicy"/>).
+/// </summary>
+public sealed class NetworkRule
+{
+    public static readonly string[] Types = ["user", "group", "role", "org_unit", "admins"];
+
+    public string Name { get; set; } = "";
+    /// <summary>user | group | role | org_unit | admins</summary>
+    public string PrincipalType { get; set; } = "group";
+    /// <summary>The person, group, role or unit (none for «admins»).</summary>
+    public Guid? PrincipalId { get; set; }
+    /// <summary>Its name when the rule was saved, for the page; the id decides.</summary>
+    public string? PrincipalName { get; set; }
+    public List<string> Networks { get; set => field = value ?? []; } = [];
 }
 
 [SettingsSection("calendar", Perm.ManageSystem)]
@@ -404,8 +486,21 @@ public sealed class StorageSettings
 }
 
 [SettingsSection("backup", Perm.ManageBackups)]
-public sealed class BackupSettings
+public sealed class BackupSettings : IValidatedSettings
 {
+    /// <summary>A time the scheduler cannot read skips every nightly backup without a word (JobWorker), a folder that is
+    /// not a full path lands wherever the service happens to start (on Windows: System32), and keeping no day of dumps
+    /// is not a choice the page offers (web: Operations.tsx).</summary>
+    public Dictionary<string, string[]> Validate()
+    {
+        var errors = new Dictionary<string, string[]>();
+        if (!SettingsRules.IsClockTime(At)) SettingsRules.Add(errors, "at", "ساعت پشتیبان‌گیری را به شکل ۰۲:۰۰ (ساعت:دقیقه) بنویسید.");
+        SettingsRules.Range(errors, "keepDays", KeepDays, 1, 3650, "نگهداری پشتیبان‌ها", "روز");
+        if (!string.IsNullOrWhiteSpace(Path) && !System.IO.Path.IsPathFullyQualified(Path.Trim()))
+            SettingsRules.Add(errors, "path", @"پوشهٔ پشتیبان باید مسیر کامل باشد (مثل D:\RavalBackups یا \\nas\backups).");
+        return errors;
+    }
+
     public bool Enabled { get; set; } = true;
     public string At { get; set; } = "02:00";
     public int KeepDays { get; set; } = 14;
@@ -413,8 +508,20 @@ public sealed class BackupSettings
 }
 
 [SettingsSection("retention", Perm.ManageDataRetention)]
-public sealed class RetentionSettings
+public sealed class RetentionSettings : IValidatedSettings
 {
+    /// <summary>A negative number of days or years fails the nightly clean-up's SQL; 0 keeps everything of its kind.</summary>
+    public Dictionary<string, string[]> Validate()
+    {
+        var errors = new Dictionary<string, string[]>();
+        SettingsRules.Range(errors, "jobsDoneDays", JobsDoneDays, 0, 3650, "کارهای انجام‌شدهٔ صف", "روز");
+        SettingsRules.Range(errors, "jobsFailedDays", JobsFailedDays, 0, 3650, "کارهای ناموفق صف", "روز");
+        SettingsRules.Range(errors, "notificationsDays", NotificationsDays, 0, 3650, "اعلان‌ها", "روز");
+        SettingsRules.Range(errors, "aiUsageDays", AiUsageDays, 0, 3650, "سابقهٔ مصرف هوش مصنوعی", "روز");
+        SettingsRules.Range(errors, "auditYears", AuditYears, 0, 50, "رویدادنگار", "سال");
+        return errors;
+    }
+
     public int JobsDoneDays { get; set; } = 7;
     public int JobsFailedDays { get; set; } = 60;
     public int NotificationsDays { get; set; } = 180;

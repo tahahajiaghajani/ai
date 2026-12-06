@@ -28,7 +28,7 @@ namespace Raval.Tests.Admin;
 /// The whole server on a fresh database (like <see cref="TestApp"/>) with a fake LDAP directory, plus helpers for
 /// users with given global permission levels, signed-in clients, API-token clients and waiting for jobs.
 /// </summary>
-public sealed class AdminApp : IAsyncLifetime
+public class AdminApp : IAsyncLifetime
 {
     public TestDb Database { get; } = new();
     public WebApplication App { get; private set; } = null!;
@@ -53,15 +53,23 @@ public sealed class AdminApp : IAsyncLifetime
             Server = { HttpPort = 0, HttpsPort = 0 },
             Ai = { Runtime = "off" },
         };
+        Configure(Options);
         App = ServerHost.Build([], Options, s =>
         {
             s.RemoveAll<IAiGateway>();
             s.AddSingleton<IAiGateway>(Ai);
             s.RemoveAll<ILdapGateway>();
             s.AddSingleton<ILdapGateway>(Ldap);
+            ConfigureServices(s);
         }, b => b.WebHost.UseTestServer());
         await App.StartAsync();
     }
+
+    /// <summary>What a fixture changes in raval.json before the server is built (nothing here).</summary>
+    protected virtual void Configure(RavalOptions options) { }
+
+    /// <summary>Services a fixture adds or replaces (none here).</summary>
+    protected virtual void ConfigureServices(IServiceCollection services) { }
 
     public async Task DisposeAsync()
     {
@@ -101,28 +109,33 @@ public sealed class AdminApp : IAsyncLifetime
     public UserContext Ctx(Guid id, string username = "t", bool admin = false) =>
         UserContext.For(new SessionUser(id, username, username, null, admin, true, false, "test-" + id));
 
-    /// <summary>A client signed in with a session cookie.</summary>
-    public async Task<HttpClient> Login(string username, string password = "Test-Pass-12345")
+    /// <summary>A client signed in with a session cookie (from <paramref name="from"/>: the address the server sees).</summary>
+    public async Task<HttpClient> Login(string username, string password = "Test-Pass-12345", IPAddress? from = null)
     {
-        var c = CookieClient();
+        var c = CookieClient(from);
         var r = await c.PostAsJsonAsync("/api/auth/login", new { username, password });
         if (!r.IsSuccessStatusCode) throw new HttpRequestException($"login failed {(int)r.StatusCode}: {await r.Content.ReadAsStringAsync()}");
         return c;
     }
 
-    public HttpClient CookieClient()
+    /// <summary>A client that keeps cookies; its requests come from <paramref name="from"/> (none: the test server's
+    /// default, no address at all).</summary>
+    public HttpClient CookieClient(IPAddress? from = null)
     {
-        var handler = App.GetTestServer().CreateHandler();
+        var handler = from is null ? App.GetTestServer().CreateHandler() : App.GetTestServer().CreateHandler(ctx => ctx.Connection.RemoteIpAddress = from);
         var cookies = new CookieHandler { InnerHandler = handler };
         var c = new HttpClient(cookies) { BaseAddress = new Uri("http://localhost") };
         c.DefaultRequestHeaders.Add("X-Raval-Request", "1");
         return c;
     }
 
-    /// <summary>A client that calls the API with "Authorization: Bearer rv_…".</summary>
-    public HttpClient TokenClient(string token)
+    /// <summary>A client that calls the API with "Authorization: Bearer rv_…" (from <paramref name="from"/>: the address the
+    /// server sees).</summary>
+    public HttpClient TokenClient(string token, IPAddress? from = null)
     {
-        var c = App.GetTestClient();
+        var c = from is null
+            ? App.GetTestClient()
+            : new HttpClient(App.GetTestServer().CreateHandler(ctx => ctx.Connection.RemoteIpAddress = from)) { BaseAddress = new Uri("http://localhost") };
         c.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return c;
     }
@@ -257,10 +270,16 @@ public sealed class FakeLdap : ILdapGateway
         Entries[dn] = new LdapEntry(dn, attrs);
     }
 
-    public ILdapSession Bind(DirectorySettings settings, string user, string password)
+    /// <summary>Domain controllers (host names) that cannot be reached; <see cref="Down"/>: none can.</summary>
+    public ConcurrentDictionary<string, bool> DownHosts { get; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Every bind as "host:port", in order (failover tests).</summary>
+    public ConcurrentQueue<string> Attempts { get; } = new();
+
+    public ILdapSession Bind(DirectorySettings settings, LdapServer server, string user, string password)
     {
         Interlocked.Increment(ref Binds);
-        if (Down) throw new LdapUnavailableException("سرور دامنه در دسترس نیست (آزمایشی).");
+        Attempts.Enqueue(server.ToString());
+        if (Down || DownHosts.ContainsKey(server.Host)) throw new LdapUnavailableException($"سرور دامنه {server.Host} در دسترس نیست (آزمایشی).");
         if (string.IsNullOrEmpty(user)) return new Session(this);
         if (string.IsNullOrEmpty(password)) throw new LdapBindException("گذرواژه خالی است.");
         if (string.Equals(user, ServiceDn, StringComparison.OrdinalIgnoreCase))

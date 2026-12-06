@@ -131,6 +131,7 @@ internal static class HelpCommand
             "models" => ModelsCommand.Usage,
             "service" => ServiceCommand.Usage,
             "audit-head" or "audit-verify" => Raval.Core.Audit.AuditCommands.Usage,
+            "reset-security" => Cli.ResetSecurityUsage,
             _ => $"""
                 {AppInfo.NameEn} {AppInfo.Version} - raval.exe commands
                   raval [serve] [--data-dir DIR]   run the server (also as the Windows service {AppInfo.ServiceName})
@@ -145,6 +146,7 @@ internal static class HelpCommand
                   raval uninstall [--purge]        remove the services (data kept unless --purge)
                   raval audit-head [--out FILE]    sign the audit chain head into a file to keep elsewhere
                   raval audit-verify [--head FILE] check the audit log against its chain and kept heads
+                  raval reset-security             the security policy back to its defaults (locked out by it)
                   raval migrate | version | reset-admin <user> | dev-init
                 Details: raval help <command>. Guide: docs/INSTALL_FA.md
                 """,

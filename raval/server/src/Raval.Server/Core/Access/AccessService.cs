@@ -506,7 +506,9 @@ public sealed class AccessService(Db db, SettingsService settings, ILogger<Acces
         return [.. (await Acl(root.AclId, ct)).Where(a => a.Effect == "allow" && (a.ValidTo is not { } to || to > now))];
     }
 
-    private Task<List<(Guid Id, JsonNode Rule)>> DynamicGroups(CancellationToken ct) => db.Use(c => DynamicGroups(c, ct), ct);
+    // the cached rules without borrowing a connection: the network policy's «administrators» rule asks on every request
+    private Task<List<(Guid Id, JsonNode Rule)>> DynamicGroups(CancellationToken ct) =>
+        _dynamicGroups is { } hit && hit.Epoch == Interlocked.Read(ref _principalEpoch) ? Task.FromResult(hit.Groups) : db.Use(c => DynamicGroups(c, ct), ct);
 
     /// <summary>The rules of the dynamic groups (cached until the next <see cref="InvalidatePrincipals"/> of everyone).</summary>
     private async Task<List<(Guid Id, JsonNode Rule)>> DynamicGroups(Npgsql.NpgsqlConnection c, CancellationToken ct)
