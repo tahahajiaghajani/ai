@@ -326,8 +326,21 @@ public sealed class GeneralSettings
     public Guid? LogoBlobId { get; set; }
     public string? SupportContact { get; set; }
     public string? LoginMessage { get; set; }
-    /// <summary>Public base URL used in emails and notifications (https://raval.bank.local).</summary>
+    /// <summary>Public base URL used in emails, notifications and the verification QR of prints (https://raval.bank.local).</summary>
     public string? PublicUrl { get; set; }
+
+    /// <summary>The address people reach the server by, for the links it writes into what it makes (a record print's
+    /// verification QR): <see cref="PublicUrl"/>, else the name setup gave the server (<c>server.hostName</c> with its HTTPS port,
+    /// else its HTTP one; http://name when it listens on neither, as under tests) — never the Host header of a request, which
+    /// whoever sends it chooses. No trailing slash.</summary>
+    public string SiteUrl(Raval.App.ServerOptions server)
+    {
+        if (!string.IsNullOrWhiteSpace(PublicUrl)) return PublicUrl.Trim().TrimEnd('/');
+        var host = string.IsNullOrWhiteSpace(server.HostName) ? "localhost" : server.HostName;
+        return server.HttpsPort > 0 || server.HttpPort > 0
+            ? Raval.App.Install.SetupUrl.Base(host, server.HttpsPort, server.HttpPort).TrimEnd('/')
+            : Raval.App.Install.SetupUrl.Base(host, 0, 80).TrimEnd('/');
+    }
 }
 
 [SettingsSection("security", Perm.ManageSecurity)]

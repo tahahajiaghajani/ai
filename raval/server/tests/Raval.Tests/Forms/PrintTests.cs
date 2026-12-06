@@ -2,11 +2,13 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Dapper;
+using Microsoft.Extensions.DependencyInjection;
 using Raval.App;
 using Raval.Core.Access;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Security;
+using Raval.Core.Settings;
 using Raval.Modules.Forms.Print;
 using Raval.Modules.Forms.Services;
 using Raval.Modules.Workspaces;
@@ -584,6 +586,42 @@ public class PrintTests(TestApp app) : IClassFixture<TestApp>
         Assert.False(deleted["unchanged"]!.GetValue<bool>());
         // a deleted record is not printed
         Assert.Equal(404, await TryPrint(s.Admin, s.FormId, rid).Status());
+    }
+
+    [DbFact]
+    public async Task TheQrOpensTheServersOwnAddressWhateverHostTheRequestNames()
+    {
+        var s = await Init();
+        var rid = Guid.Parse((await FormsKit.Create(s.Admin, s.FormId, Loan("شرکت میزبان")))["id"]!.GetValue<string>());
+        async Task<string> PrintAt(string host)
+        {
+            var request = new HttpRequestMessage(HttpMethod.Post, $"/api/forms/{s.FormId}/records/{rid}/print")
+            {
+                Content = JsonContent.Create(new { templateId = (Guid?)null }),
+            };
+            request.Headers.Host = host;
+            var r = await s.Admin.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+            var bytes = await r.Content.ReadAsByteArrayAsync();
+            var url = QrUrl(bytes);
+            Has(PdfText.All(bytes), "صحت‌سنجی این سند: " + url);
+            return url;
+        }
+
+        // whoever sends the request names its Host: without the «عمومی» settings' address the QR opens the name setup gave
+        // the server (here localhost, which listens on no port of its own), never the one the request names
+        Assert.StartsWith("http://localhost/verify/", await PrintAt("evil.example"), StringComparison.Ordinal);
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var before = (await settings.Get<GeneralSettings>()).PublicUrl;
+        await settings.Update<GeneralSettings>(g => g.PublicUrl = "https://raval.bank.local/", null);
+        try
+        {
+            Assert.StartsWith("https://raval.bank.local/verify/", await PrintAt("evil.example"), StringComparison.Ordinal);
+        }
+        finally
+        {
+            await settings.Update<GeneralSettings>(g => g.PublicUrl = before, null);
+        }
     }
 
     // ------------------------------------------------------------------------------------------------ archived workspaces

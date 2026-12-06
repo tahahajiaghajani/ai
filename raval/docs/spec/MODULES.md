@@ -110,7 +110,8 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   data) under a key derived from `security.masterKey` (`PrintSeal`; without the key printing answers 503
   `no_master_key`), so whoever holds the paper learns, without signing in, whether this server printed it, of which
   form, record number and version, when, and whether the record changed or was deleted since — never a value. The QR
-  carries the «عمومی» settings' address (`PublicUrl`), else the one the print was asked at.
+  carries the «عمومی» settings' address (`PublicUrl`), else the name setup gave the server (`server.hostName` with its
+  HTTPS port, else its HTTP one: `GeneralSettings.SiteUrl`) — never the Host a request names, which its sender chooses.
 - **Indexes:** fields marked `indexed` get an expression index (`create index concurrently if not exists … on
   forms.records ((data->>'key')) where form_id = '…'`) created by a job on publish.
 - **API** (`/api/forms`): forms CRUD + publish + versions, `GET /api/forms/{id}/schema?version=`,

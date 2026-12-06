@@ -1,3 +1,4 @@
+using Raval.App;
 using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Http;
@@ -66,12 +67,13 @@ public static class PrintEndpoints
             return Results.File(await prints.Preview(who, form, input.Body, ct), RecordPdf.ContentType, RecordPdf.FileName(form.Title + " پیش‌نمایش", null));
         });
 
-        g.MapPost("/{id:guid}/records/{rid:guid}/print", async (Guid id, Guid rid, RecordPrintRequest? input, HttpRequest http, UserContext who, FormStore forms,
-            RecordPrints prints, SettingsService settings, CancellationToken ct) =>
+        g.MapPost("/{id:guid}/records/{rid:guid}/print", async (Guid id, Guid rid, RecordPrintRequest? input, UserContext who, FormStore forms,
+            RecordPrints prints, SettingsService settings, RavalOptions options, CancellationToken ct) =>
         {
             var form = await Visible(forms, who, id, ct);
-            // the QR opens the address people reach the server by (the «عمومی» settings' address, else the one this request came to)
-            var site = (await settings.Get<GeneralSettings>(ct)).PublicUrl is { Length: > 0 } publicUrl ? publicUrl : $"{http.Scheme}://{http.Host}{http.PathBase}";
+            // the QR opens the address people reach the server by: the «عمومی» settings' address, else the server's own name —
+            // never the Host this request names, which its sender chooses
+            var site = (await settings.Get<GeneralSettings>(ct)).SiteUrl(options.Server);
             var file = await prints.Print(who, form, rid, input?.TemplateId, site, ct);
             return Results.File(file.Bytes, RecordPdf.ContentType, file.FileName);
         });
