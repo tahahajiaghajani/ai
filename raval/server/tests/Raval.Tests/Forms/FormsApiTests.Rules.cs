@@ -165,6 +165,33 @@ public partial class FormsApiTests
     }
 
     [DbFact]
+    public async Task ACheckWithoutSavingGivesNoAnswerOnAValueThePersonMayNotRead()
+    {
+        var admin = await Admin();
+        var t = Tag();
+        var ws = await FormsKit.Workspace(admin, "chs" + t);
+        var people = await FormsKit.Form(admin, ws, "ppl-" + t, """{"components":[{"type":"text","key":"code","label":"کد"}]}""");
+        await FormsKit.Create(admin, people, new { code = "4411" });
+        var loans = await FormsKit.Form(admin, ws, "lon-" + t, $$"""
+            {"components":[{"type":"text","key":"amount","label":"مبلغ"},{"type":"text","key":"nationalCode","label":"کد ملی","sensitive":true}],
+             "settings":{"checks":[{"key":"known","label":"شخص ثبت‌شده","form":"ppl-{{t}}","match":[{"field":"code","value":"nationalCode"}],"min":1,
+               "message":"این کد ملی ثبت نشده است."}]} }
+            """);
+        var clerkName = "chs_clerk_" + t;
+        var clerkId = await app.CreateUser(clerkName);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, loans), clerkId, BuiltinLevels.ContributeLevel.Id);
+        var clerk = await app.Login(clerkName);
+
+        // someone who reads the code masked learns nothing about it from a check without saving; saving still keeps the rule
+        Assert.True((await clerk.PostJson($"/api/forms/{loans}/validate", new { data = new { amount = "1", nationalCode = "9999" } }))["valid"]!.GetValue<bool>());
+        Assert.Equal("این کد ملی ثبت نشده است.", First(await Refused(await FormsKit.TryCreate(clerk, loans, new { amount = "1", nationalCode = "9999" })), "_"));
+        await FormsKit.Create(clerk, loans, new { amount = "1", nationalCode = "4411" });
+        // whoever reads it gets the answer
+        var check = await admin.PostJson($"/api/forms/{loans}/validate", new { data = new { amount = "1", nationalCode = "9999" } });
+        Assert.Equal("این کد ملی ثبت نشده است.", First(check["errors"]!, "_"));
+    }
+
+    [DbFact]
     public async Task ChecksReadNoRestrictedFieldAndAskToReadTheCountedForm()
     {
         var admin = await Admin();
@@ -287,6 +314,21 @@ public partial class FormsApiTests
         Assert.Contains(audits, d => d.Contains("\"outcome\": \"refused\"") && d.Contains("\"mode\": \"validate\""));
         Assert.Contains(audits, d => d.Contains("\"inquiry\": \"registry\"") && d.Contains("\"outcome\": \"passed\"") && d.Contains("\"fields\": [\"nationalCode\"]"));
         Assert.All(audits, d => { Assert.DoesNotContain("XQ0", d); Assert.DoesNotContain("ZQ91", d); Assert.DoesNotContain("MOB-", d); });
+
+        // a field the answer is compared with (okIf) asks again when it changes, as a field the inquiry sends does
+        var named = await FormsKit.Form(admin, ws, "kyn-" + t, $$$"""
+            {"components":[{"type":"text","key":"nationalCode","label":"کد ملی"},{"type":"text","key":"fullName","label":"نام"},
+              {"type":"text","key":"note","label":"یادداشت"}],
+             "settings":{"inquiries":[{"key":"person","label":"ثبت احوال","connection":"{{{connection}}}","method":"POST","path":"registry",
+               "body":"{\"nationalCode\": {{nationalCode}} }","okIf":"response.body.alive == true && fullName != 'ممنوع'","message":"ناپذیرفته"}]}}
+            """);
+        calls.Clear();
+        var person = await FormsKit.Create(admin, named, new { nationalCode = "XQ05", fullName = "علی" });
+        var p2 = await admin.PutJson($"/api/forms/{named}/records/{Id(person)}", new { data = new { nationalCode = "XQ05", fullName = "علی", note = "x" }, version = 1 });
+        Assert.Equal(new[] { "registry XQ05" }, calls.ToArray());
+        await admin.PutJson($"/api/forms/{named}/records/{Id(person)}",
+            new { data = new { nationalCode = "XQ05", fullName = "رضا", note = "x" }, version = p2["version"]!.GetValue<int>() });
+        Assert.Equal(new[] { "registry XQ05", "registry XQ05" }, calls.ToArray());
 
         // a service that does not answer in time refuses saving, within the time limit
         var slow = await FormsKit.Form(admin, ws, "kys-" + t, $$$"""

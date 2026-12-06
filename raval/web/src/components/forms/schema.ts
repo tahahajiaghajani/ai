@@ -119,7 +119,7 @@ export interface FormSettings {
 }
 
 /**
- * A named check (server: RecordCheckDef): the number of live, submitted records of `form` (this form when empty, the record
+ * A named check (server: RecordCheckDef): the number of live records (not drafts) of `form` (this form when empty, the record
  * itself left out) that match `where` (RQL over that form's fields) and whose `match` fields hold this record's values must
  * stay within min..max (at most 0 when neither is given: «no open request for this customer»), or saving is refused with
  * `message` beside `field` (above the form without one).

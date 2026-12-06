@@ -27,11 +27,14 @@ internal sealed class InquiryRun(string mode)
     /// <summary>The stored version of the record the outcomes were made for (0 for a new record): a record changed
     /// meanwhile is asked about again.</summary>
     public int? Version { get; set; }
-    public Dictionary<string, InquiryAnswer> Outcomes { get; } = new(StringComparer.Ordinal);
+    /// <summary>Each inquiry's outcome with the values it was made with (<see cref="InquiryDue.Sent"/>): an outcome answers
+    /// for those values only.</summary>
+    public Dictionary<string, (string Sent, InquiryAnswer Answer)> Outcomes { get; } = new(StringComparer.Ordinal);
 }
 
-/// <summary>An inquiry a save needs and the record's values it is made with.</summary>
-internal sealed record InquiryDue(InquiryDef Def, IReadOnlyDictionary<string, JsonNode?> Values);
+/// <summary>An inquiry a save needs, the record's values it is made with and, as text, the values of the fields it reads
+/// (sends, or compares its answer with).</summary>
+internal sealed record InquiryDue(InquiryDef Def, IReadOnlyDictionary<string, JsonNode?> Values, string Sent);
 
 /// <summary>Thrown by <see cref="RecordStore.SaveCore"/> when inquiries are due (see <see cref="InquiryRun"/>).</summary>
 internal sealed class InquiriesDue(IReadOnlyList<InquiryDue> due, int version) : Exception("inquiries are due")
@@ -88,7 +91,7 @@ public sealed partial class RecordStore
 
     /// <summary>
     /// Uniqueness in the record's version: a field marked unique — with <see cref="FieldDef.UniqueWith"/>, the combination of
-    /// its value and theirs (an empty one is a value of the combination too) — repeats on no other live, submitted record of
+    /// its value and theirs (an empty one is a value of the combination too) — repeats on no other live record (not a draft) of
     /// the form; with <see cref="FieldDef.UniqueWhere"/> only among the records the condition holds for, and only when it holds
     /// for this one — decided by the same SQL over this record's values, so both sides read it alike. Each value (combination)
     /// is checked under an advisory lock: two saves of it at once run one after the other.
@@ -147,8 +150,8 @@ public sealed partial class RecordStore
     }
 
     /// <summary>
-    /// The named checks of the record's version (<see cref="FormSettingsDef.Checks"/>): an RQL count each over the live,
-    /// submitted records of another form (or of this one, the record itself left out) that match its condition and hold this
+    /// The named checks of the record's version (<see cref="FormSettingsDef.Checks"/>): an RQL count each over the live
+    /// records (not drafts) of another form (or of this one, the record itself left out) that match its condition and hold this
     /// record's values in its match fields. The count is the form's rule, as uniqueness is, so it reads every record — it is
     /// not a list of what the person may read; what it answers is only the check's message, never a count or a record, and
     /// it never reads a field that is sensitive (in any version) or hidden from anyone in the counted form (the linter
@@ -236,10 +239,11 @@ public sealed partial class RecordStore
 
     /// <summary>
     /// The inquiries of the record's version (<see cref="FormSettingsDef.Inquiries"/>) a save through the API makes: one is due
-    /// when the record is submitted for the first time or a field it sends changed, and every field it sends holds a value
-    /// (a check without saving does not make one that sends a value sensitive for the person). Due inquiries without an
-    /// outcome for this version of the record are asked for (<see cref="InquiriesDue"/>); the outcomes refuse the save with
-    /// the inquiry's message (a refusal), or when the service failed and the inquiry blocks on errors.
+    /// when the record is submitted for the first time or a field it reads (sends, or compares its answer with in OkIf)
+    /// changed, and every field it sends holds a value (a check without saving does not make one that reads a value
+    /// sensitive for the person). Due inquiries without an outcome for this version of the record and these values are asked
+    /// for (<see cref="InquiriesDue"/>); the outcomes refuse the save with the inquiry's message (a refusal), or when the
+    /// service failed and the inquiry blocks on errors.
     /// </summary>
     private static void ApplyInquiries(InquiryRun run, RecordRow? existing, ParsedSchema schema, ParsedSchema current, JsonObject stored, JsonObject data,
         Dictionary<string, string[]> errors, bool skipSensitive)
@@ -249,20 +253,23 @@ public sealed partial class RecordStore
         {
             var sends = def.Sends.Select(schema.Field).ToList();
             if (sends.Any(f => f is null || FormValidator.Empty(data[f.Key]))) continue;
-            var fresh = existing is null || existing.Status == "draft" || sends.Any(f => !JsonNode.DeepEquals(stored[f!.Key], data[f.Key]));
+            var compared = string.IsNullOrWhiteSpace(def.OkIf) ? Enumerable.Empty<FieldDef>() : ExprRunner.Compile(def.OkIf).Identifiers.Select(schema.Field).OfType<FieldDef>();
+            var reads = sends.OfType<FieldDef>().Concat(compared).Distinct().ToList();
+            var fresh = existing is null || existing.Status == "draft" || reads.Any(f => !JsonNode.DeepEquals(stored[f.Key], data[f.Key]));
             if (!fresh) continue;
-            if (skipSensitive && sends.Any(f => RecordSecurity.SensitiveDef(f, current.Field(f!.Key)) is not null)) continue;
+            if (skipSensitive && reads.Any(f => RecordSecurity.SensitiveDef(f, current.Field(f.Key)) is not null)) continue;
             var values = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
             foreach (var (k, v) in data) values[k] = v?.DeepClone();
-            due.Add(new InquiryDue(def, values));
+            due.Add(new InquiryDue(def, values, string.Join('\u001f', reads.Select(f => $"{f.Key}={data[f.Key]?.ToJsonString()}"))));
         }
         if (due.Count == 0) return;
         var version = existing?.Version ?? 0;
-        if (run.Version != version || due.Any(d => !run.Outcomes.ContainsKey(d.Def.Key))) throw new InquiriesDue(due, version);
+        bool Known(InquiryDue d) => run.Version == version && run.Outcomes.TryGetValue(d.Def.Key, out var o) && o.Sent == d.Sent;
+        if (due.Any(d => !Known(d))) throw new InquiriesDue(due.Where(d => !Known(d)).ToList(), version);
         foreach (var d in due)
         {
             var at = d.Def.Field is { } shown && schema.Field(shown) is not null ? shown : "_";
-            switch (run.Outcomes[d.Def.Key].Outcome)
+            switch (run.Outcomes[d.Def.Key].Answer.Outcome)
             {
                 case InquiryOutcome.Refused:
                     errors.TryAdd(at, [d.Def.Message]);
@@ -294,10 +301,10 @@ public sealed partial class RecordStore
     private async Task Inquire(UserContext who, FormRow form, Guid? recordId, InquiryRun run, InquiriesDue due, CancellationToken ct)
     {
         var service = inquiries.FirstOrDefault();
-        run.Outcomes.Clear();
+        if (run.Version != due.Version) run.Outcomes.Clear();
         run.Version = due.Version;
         var answers = await Task.WhenAll(due.Due.Select(d => Ask(service, who, form, recordId, d, run.Mode, ct)));
-        for (var i = 0; i < due.Due.Count; i++) run.Outcomes[due.Due[i].Def.Key] = answers[i];
+        for (var i = 0; i < due.Due.Count; i++) run.Outcomes[due.Due[i].Def.Key] = (due.Due[i].Sent, answers[i]);
     }
 
     private async Task<InquiryAnswer> Ask(IFormInquiries? service, UserContext who, FormRow form, Guid? recordId, InquiryDue d, string mode, CancellationToken ct)
