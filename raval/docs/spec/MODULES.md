@@ -408,7 +408,10 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   on its total, or on each row (`on: any`, the groups of a report by categories, «سایر» left out). Checked every 15
   minutes, hour, 4 hours or day (`reports.alert.check` jobs, chained, re-queued by the reports tick) **as each
   recipient**: someone who may not open the report is not checked, and each is told only their own number (their
-  row security and masks) by a `report.alert` notification (email/SMS as their preferences say) — at most once per
+  row security and masks) by a `report.alert` notification (email/SMS as their preferences say) — the numbers only to
+  whoever may take the report's data off the screen («خروجی و چاپ» on the report and its data, as below); the others
+  are told that the condition holds, without numbers or rows, in the body and the data alike (`AlertRule.Plain`,
+  `data.numbers: false`), and the alert's status names how many — at most once per
   cooldown (`rpt.alert_states`, one upsert per recipient, so concurrent checks tell once; a changed condition starts
   again). Whoever opens a report may set one for themself; recipients other than oneself (users, groups, units)
   need «مدیریت گزارش», as schedules do; an alert is changed by its creator or the report's managers, and the others
@@ -417,7 +420,7 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   the report's measures change, an alert follows its measure (`Visuals.Moves`) or stops with the reason; a deleted
   report's alerts stop.
 - **Exports, prints and images:** one rule for every way a report's data leaves the screen — Excel, scheduled
-  delivery, the browser's print/PDF and PNG: «خروجی و چاپ» (`ExportData`) on the saved report or dashboard and on
+  delivery, a data alert's numbers, the browser's print/PDF and PNG: «خروجی و چاپ» (`ExportData`) on the saved report or dashboard and on
   its data (a dataset's `Scope.CanExport`; a dashboard widget as a sheet of the dashboard's Excel file). Every
   output (`/query`, `/nl`, `/{id}/run`, each dashboard widget) carries `canExport`, and a dashboard run its own;
   the web offers no print, PDF, PNG or Excel without it and prints such a card as a notice only. A print or image

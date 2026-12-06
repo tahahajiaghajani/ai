@@ -92,9 +92,10 @@ function formValues(a: ReportAlert | null, measures: ResultColumn[]): FormValues
 /**
  * The alerts of a report: the person's own (all of them for whoever manages the report), each with what its last check found
  * for them. `measures` are the report's (from its result); `hasPeriod`: the report has a time range (a change needs one);
- * `byCategories`: grouped by categories, not by time («هر ردیف»).
+ * `byCategories`: grouped by categories, not by time («هر ردیف»); `canExport`: the person may take the report's data off the
+ * screen (its result's `canExport`) — else an alert tells them that it holds, without its numbers (the server's AlertRule.Plain).
  */
-export function AlertsDrawer({ open, onClose, reportId, measures, hasPeriod, byCategories, manage }: {
+export function AlertsDrawer({ open, onClose, reportId, measures, hasPeriod, byCategories, manage, canExport }: {
   open: boolean;
   onClose: () => void;
   reportId: string;
@@ -102,6 +103,7 @@ export function AlertsDrawer({ open, onClose, reportId, measures, hasPeriod, byC
   hasPeriod: boolean;
   byCategories: boolean;
   manage: boolean;
+  canExport: boolean;
 }) {
   const qc = useQueryClient();
   const key = ["report-alerts", reportId];
@@ -169,12 +171,17 @@ export function AlertsDrawer({ open, onClose, reportId, measures, hasPeriod, byC
             </Form.Item>
           </Space>
           {!hasPeriod && <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>هشدار تغییر برای گزارشی است که بازهٔ زمانی دارد.</Typography.Paragraph>}
+          {!canExport && (
+            <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
+              دسترسی «خروجی و چاپ» این گزارش را ندارید: هشدار بدون عدد به شما می‌رسد؛ عدد را در خود گزارش ببینید.
+            </Typography.Paragraph>
+          )}
           <Space wrap>
             <Form.Item name="everyMinutes" label="بررسی"><Select aria-label="بررسی" style={{ width: 150 }} options={EVERY} /></Form.Item>
             <Form.Item name="cooldownMinutes" label="هشدار دوباره به هر نفر، دست‌کم پس از"><Select aria-label="فاصله" style={{ width: 150 }} options={COOLDOWN} /></Form.Item>
           </Space>
           {manage && (
-            <Form.Item name="recipients" label="گیرندگان" extra="خالی: فقط خودتان. هر گیرنده فقط عددی را می‌بیند که خودش اجازهٔ دیدن داده‌هایش را دارد.">
+            <Form.Item name="recipients" label="گیرندگان" extra="خالی: فقط خودتان. هر گیرنده فقط عددی را می‌بیند که خودش اجازهٔ دیدن داده‌هایش را دارد، و بی دسترسی «خروجی و چاپ» هشدار را بدون عدد می‌گیرد.">
               <PrincipalPicker types={["user", "group", "org_unit"]} multiple />
             </Form.Item>
           )}

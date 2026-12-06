@@ -1,11 +1,16 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
+using MimeKit;
+using Raval.Core.Access;
 using Raval.Core.Http;
 using Raval.Core.Jobs;
+using Raval.Core.Settings;
 using Raval.Modules.Reports;
+using FakeSmtpServer = Raval.Tests.Admin.FakeSmtpServer;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Reports;
@@ -82,6 +87,10 @@ public class AlertRuleTests
         Assert.Equal("تعداد درخواست دست‌کم ۵٪ افزایش نسبت به سال قبل", AlertRule.Describe(When("rise", 0.05), m, "previous_year"));
         Assert.Equal("مبلغ بیشتر از ۱۲٫۵ میلیارد ریال", AlertRule.Describe(When("gt", 12.5e9), Measure("currency", "مبلغ")));
         Assert.Equal("درصد تأیید ۹۵٪ یا بیشتر", AlertRule.Describe(When("gte", 0.95), Measure("percent", "درصد تأیید")));
+        // to someone who may not take the report's data away: that it holds, without its numbers
+        Assert.Equal("شرط «تعداد درخواست بیشتر از ۲۰» برقرار شد؛ عدد را در گزارش ببینید.", AlertRule.Plain(When("gt", 20), m));
+        Assert.Equal("شرط «تعداد درخواست دست‌کم ۵٪ افزایش نسبت به سال قبل (در هر ردیف)» برقرار شد؛ عددها را در گزارش ببینید.",
+            AlertRule.Plain(When("rise", 0.05, "any"), m, "previous_year"));
 
         var fall = When("fall", 0.3);
         var down = Total(65, -0.35, compare: new PeriodInfo(DateTime.UtcNow.AddMonths(-1), DateTime.UtcNow, "ماه قبل"));
@@ -338,6 +347,103 @@ public class ReportAlertTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         // a deleted report's alerts stop
         Assert.Equal(HttpStatusCode.OK, (await analyst.DeleteAsync($"/api/reports/{report}")).StatusCode);
         Assert.False((await State(onSum)).Enabled);
+    }
+
+    /// <summary>A person with the report on screen only: «فقط مشاهده» on the workspace and the form, or (the second) «خواندن» on the
+    /// workspace and «فقط مشاهده» on the form, whose data then may not leave the screen.</summary>
+    private async Task<Guid> ViewOnly(string username, string email, bool exportOnTheReport)
+    {
+        var id = await fx.App.CreateUser(username, orgUnitId: S.UnitTehran, displayName: username);
+        await Db.Exec("""
+            insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id)
+            values (gen_random_uuid(), @ws, 'user', @u, @wsLevel), (gen_random_uuid(), @form, 'user', @u, @viewOnly)
+            """, new
+        {
+            ws = S.WorkspaceSec, form = S.FormSec, u = id, viewOnly = BuiltinLevels.ViewOnly.Id,
+            wsLevel = exportOnTheReport ? BuiltinLevels.ReadLevel.Id : BuiltinLevels.ViewOnly.Id,
+        });
+        await Db.Exec("update iam.users set email = @email where id = @id", new { id, email });
+        var access = fx.App.Services.GetRequiredService<AccessService>();
+        access.InvalidateSecurables();
+        access.InvalidatePrincipals();
+        return id;
+    }
+
+    /// <summary>
+    /// «خروجی و چاپ» is the one rule for every way a report's data leaves the screen: an alert tells its numbers only to whoever
+    /// may take the report's data away (export on the report and on its data, as its Excel file and a scheduled delivery). A
+    /// person who may only see it on screen is told that the condition holds — to read the numbers in the report —, in the
+    /// notification, its data and the email alike.
+    /// </summary>
+    [DbFact]
+    public async Task AlertsTellTheirNumbersOnlyToWhoeverMayTakeTheReportsDataAway()
+    {
+        var viewer = await ViewOnly("rpt_alert_viewonly", "viewonly@bank.local", exportOnTheReport: false);
+        var reader = await ViewOnly("rpt_alert_formview", "formview@bank.local", exportOnTheReport: true);
+        await using var smtp = new FakeSmtpServer();
+        var settings = fx.App.Services.GetRequiredService<SettingsService>();
+        await settings.Set(new NotificationSettings
+        {
+            EmailEnabled = true, SmtpHost = "127.0.0.1", SmtpPort = smtp.Port, SmtpSsl = false, FromAddress = "raval@bank.local",
+        }, null);
+        try
+        {
+            var analyst = await fx.Client("rpt_analyst");
+            var report = await Report(analyst, "درخواست‌ها به تفکیک شعبه برای هشدار", Count(dimensions: [new { field = "branch" }]));
+            var me = await fx.Client("rpt_alert_viewonly");
+            // they read the report on screen, but its data does not leave it
+            Assert.Equal(HttpStatusCode.OK, (await me.PostAsJsonAsync($"/api/reports/{report}/run", new { })).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await me.GetAsync($"/api/reports/{report}/export")).StatusCode);
+
+            // their alert for themself: «each branch, 1 or more»
+            var created = await me.PostAsJsonAsync($"/api/reports/{report}/alerts", new { measure = "m0", op = "gte", value = 1, on = "any", cooldownMinutes = 15 });
+            Assert.Equal(HttpStatusCode.OK, created.StatusCode);
+            var own = (await created.Content.ReadFromJsonAsync<JsonObject>())!["id"]!.ToString();
+            // and the analyst's, to the three of them
+            var shared = (await analyst.PostJson($"/api/reports/{report}/alerts", new
+            {
+                measure = "m0", op = "gte", value = 1, on = "any",
+                recipients = new object[] { new { type = "user", id = S.Analyst }, new { type = "user", id = viewer }, new { type = "user", id = reader } },
+            }))["id"]!.ToString();
+            await Check(own);
+            var check = await Check(shared);
+
+            const string plain = "شرط «تعداد درخواست وام ۱ یا بیشتر (در هر ردیف)» برقرار شد؛ عددها را در گزارش ببینید.";
+            var tehran = $"تهران: {Fmt.Value(S.Records.Count(x => !x.Shared && x.Branch == "tehran"), "integer", null)}";
+            foreach (var (user, alert) in new[] { (viewer, own), (viewer, shared), (reader, shared) })
+            {
+                var told = Assert.Single(await Told(user, alert));
+                Assert.Equal(plain, told.Body);
+                // nothing of the numbers in what the notification carries for the delivery's templates either
+                var data = JsonNode.Parse(told.Data)!.AsObject();
+                Assert.Null(data["value"]);
+                Assert.Null(data["matches"]);
+                Assert.False(data["numbers"]!.GetValue<bool>());
+            }
+            // whoever may take the data away is told the numbers
+            Assert.Contains(tehran, Assert.Single(await Told(S.Analyst, shared)).Body);
+            Assert.Equal(2, check["plain"]!.GetValue<int>());
+            Assert.Contains("بدون عدد", await Db.Scalar<string>("select last_error from rpt.alerts where id = @id::uuid", new { id = shared }));
+
+            // their emails say the same: that it holds, not the numbers
+            var mails = new List<MimeMessage>();
+            for (var i = 0; i < 300 && mails.Count < 3; i++)
+            {
+                while (smtp.Messages.TryDequeue(out var m))
+                    if (m.To.Any(t => t is "viewonly@bank.local" or "formview@bank.local")) mails.Add(MimeMessage.Load(new MemoryStream(Encoding.UTF8.GetBytes(m.Data))));
+                if (mails.Count < 3) await Task.Delay(100);
+            }
+            Assert.Equal(3, mails.Count);
+            foreach (var mail in mails)
+            {
+                Assert.Contains(plain, mail.TextBody);
+                Assert.DoesNotContain("تهران", mail.TextBody);
+            }
+        }
+        finally
+        {
+            await settings.Set(new NotificationSettings(), null);
+        }
     }
 
     [DbFact]

@@ -199,6 +199,11 @@ public static partial class AlertRule
         return $"{m.Label} — {shown}{more}{compare}{period}";
     }
 
+    /// <summary>What an alert tells someone who may not take the report's data off the screen (no «خروجی و چاپ» on the report or
+    /// its data): that its condition holds — neither its numbers nor the rows it holds for; they read those in the report.</summary>
+    public static string Plain(JsonObject condition, ResultColumn? measure, string? compare = null) =>
+        $"شرط «{Describe(condition, measure, compare)}» برقرار شد؛ {(condition.Str("on") == "any" ? "عددها" : "عدد")} را در گزارش ببینید.";
+
     /// <summary>How often it is checked, as people read it.</summary>
     public static string Every(int minutes) => minutes switch
     {
@@ -404,7 +409,9 @@ public sealed class AlertStore(Db db, ReportStore reports, ReportEngine engine, 
 /// <summary>
 /// Checks one data alert (lane reports): the report runs as each recipient — their own row security and masks — and whoever it
 /// holds for is told by a «report.alert» notification (by email or SMS too, as their preferences say) unless they were told
-/// within the alert's cooldown; someone who may not open the report is not checked at all. Every alert sent is audited, as the
+/// within the alert's cooldown; someone who may not open the report is not checked at all. The notification says the numbers
+/// only to whoever may take the report's data off the screen («خروجی و چاپ» on the report and its data, as its Excel file);
+/// the others are told that the condition holds (<see cref="AlertRule.Plain"/>). Every alert sent is audited, as the
 /// recipient's. A scheduled check queues the next; nothing is checked in an archived workspace.
 /// </summary>
 public sealed class AlertCheckJob(Db db, ReportStore reports, AlertStore alerts, ReportEngine engine, AccessService access, Notifier notifier,
@@ -435,7 +442,7 @@ public sealed class AlertCheckJob(Db db, ReportStore reports, AlertStore alerts,
         var title = a.Title ?? report.Title;
 
         var users = await ReportRecipients.Expand(db, a.Recipients, ct);
-        int told = 0, holding = 0, refused = 0, failed = 0;
+        int told = 0, holding = 0, refused = 0, failed = 0, plain = 0;
         string? lastProblem = null;
         foreach (var u in users)
         {
@@ -444,21 +451,32 @@ public sealed class AlertCheckJob(Db db, ReportStore reports, AlertStore alerts,
             {
                 var p = await access.Effective(who, report.SecurableId, ct);
                 if (!p.Has(Perm.ViewReports) && !p.Has(Perm.ManageReports)) { refused++; continue; }
-                var result = await engine.Run(engine.Context(who), spec, ct, chart: "table");
+                var sc = engine.Context(who);
+                // a notification leaves the screen (by email or SMS too): its numbers go only to whoever may take the report's data
+                // away — «خروجی و چاپ» on the report and on its data, the rule of its Excel file and of a scheduled delivery; the
+                // others are told that it holds, and read the numbers in the report
+                var (_, scope) = await engine.Resolve(sc, spec.Dataset, ct);
+                var numbers = ReportStore.MayExport(p, scope);
+                var result = await engine.Run(sc, spec, ct, chart: "table");
                 var outcome = AlertRule.Evaluate(a.Condition, result);
                 if (outcome.Problem is not null) { failed++; lastProblem = outcome.Problem; continue; }
                 if (outcome.Holds) holding++;
+                if (!numbers) plain++;
                 var sent = await db.Tx(async (c, tx) =>
                 {
                     if (!await Claim(c, tx, a, u.Id, outcome, ct)) return false;
                     var m = result.Measures.First(x => x.Key == a.Condition.Str("measure"));
-                    await notifier.Add(tx, new NotificationInput(u.Id, NotificationKind, $"هشدار گزارش: {title}",
-                        $"{AlertRule.Message(a.Condition, result, outcome)}. شرط: {AlertRule.Describe(a.Condition, m, spec.Compare)}",
-                        $"/reports/{report.Id}",
-                        new { reportId = report.Id, alertId = a.Id, measure = m.Key, value = outcome.Value, matches = outcome.Matches.Count }), ct);
-                    // the recipient was told the report's numbers: audited as theirs, like a delivered file
+                    var link = $"/reports/{report.Id}";
+                    await notifier.Add(tx, numbers
+                        ? new NotificationInput(u.Id, NotificationKind, $"هشدار گزارش: {title}",
+                            $"{AlertRule.Message(a.Condition, result, outcome)}. شرط: {AlertRule.Describe(a.Condition, m, spec.Compare)}", link,
+                            new { reportId = report.Id, alertId = a.Id, measure = m.Key, value = outcome.Value, matches = outcome.Matches.Count, numbers })
+                        // its data, too, are template variables of the email and the SMS: nothing of the numbers
+                        : new NotificationInput(u.Id, NotificationKind, $"هشدار گزارش: {title}", AlertRule.Plain(a.Condition, m, spec.Compare), link,
+                            new { reportId = report.Id, alertId = a.Id, measure = m.Key, numbers }), ct);
+                    // the recipient was told the report's numbers (or that it holds): audited as theirs, like a delivered file
                     await audit.Write(who, "report.alert_sent", "report", report.Id.ToString(),
-                        new { alert = a.Id, title, value = outcome.Value, matches = outcome.Matches.Count }, report.WorkspaceId, tx, ct);
+                        new { alert = a.Id, title, value = outcome.Value, matches = outcome.Matches.Count, numbers }, report.WorkspaceId, tx, ct);
                     return true;
                 }, ct);
                 if (sent) told++;
@@ -471,11 +489,16 @@ public sealed class AlertCheckJob(Db db, ReportStore reports, AlertStore alerts,
         }
         await notifier.Flush();
 
-        var counts = new JsonObject { ["told"] = told, ["holding"] = holding, ["refused"] = refused, ["failed"] = failed };
+        var counts = new JsonObject { ["told"] = told, ["holding"] = holding, ["refused"] = refused, ["failed"] = failed, ["plain"] = plain };
+        var notes = string.Join(" ", new[]
+        {
+            refused > 0 ? $"{Periods.Fa(refused)} گیرنده دسترسی دیدن این گزارش را نداشت." : null,
+            plain > 0 ? $"{Periods.Fa(plain)} گیرنده دسترسی «خروجی و چاپ» ندارد و هشدار را بدون عدد می‌گیرد." : null,
+        }.OfType<string>());
         var (status, error) = users.Count == 0 ? ("failed", "این هشدار گیرندهٔ فعالی ندارد.")
             : refused == users.Count ? ("failed", "هیچ گیرنده‌ای دسترسی دیدن این گزارش را نداشت.")
             : failed > 0 && told + holding == 0 ? ("failed", lastProblem)
-            : (told > 0 ? "fired" : "ok", refused > 0 ? $"{Periods.Fa(refused)} گیرنده دسترسی دیدن این گزارش را نداشت." : null);
+            : (told > 0 ? "fired" : "ok", notes.Length > 0 ? notes : null);
         return await Finish(a, status, error, scheduled, ct, counts);
     }
 

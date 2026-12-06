@@ -18,7 +18,7 @@ vi.mock("echarts-for-react", async () => {
 const count: ResultColumn = { key: "m0", label: "تعداد درخواست", role: "measure", type: "number", agg: "count", format: "integer", masked: false };
 const share: ResultColumn = { key: "m1", label: "درصد تأیید", role: "measure", type: "number", agg: "avg", format: "percent", masked: false };
 
-const output = (timeRange: object | null): ReportOutput => ({
+const output = (timeRange: object | null, canExport = false): ReportOutput => ({
   spec: { dataset: "form:loan", dimensions: [{ field: "branch" }], measures: [{ agg: "count" }, { agg: "avg", field: "approved" }], timeRange },
   understood: "تعداد درخواست به تفکیک شعبه",
   result: {
@@ -29,7 +29,7 @@ const output = (timeRange: object | null): ReportOutput => ({
   },
   chart: { type: "table", reason: "جدول", alternatives: [], stacked: false },
   narrative: { facts: [], text: "", polished: false },
-  canExport: false,
+  canExport,
 });
 
 const alert: ReportAlert = {
@@ -40,14 +40,15 @@ const alert: ReportAlert = {
 
 const theme = (el: React.ReactNode) => <ConfigProvider theme={{ token: { motion: false } }} wave={{ disabled: true }}>{el}</ConfigProvider>;
 
-/** The report page of someone with these rights on a report with that period; the alerts they have; returns the calls. */
-async function open(permissions: string[], timeRange: object | null, alerts: ReportAlert[] = []) {
+/** The report page of someone with these rights on a report with that period (its data theirs to take away or not); the alerts
+ * they have; returns the calls. */
+async function open(permissions: string[], timeRange: object | null, alerts: ReportAlert[] = [], canExport = false) {
   const calls = fakeApi({
     "GET /reports/r1": () => ({
       id: "r1", workspaceId: "w1", securableId: "s1", title: "درخواست‌های وام", source: "manual", visual: {},
       spec: output(timeRange).spec, createdAt: "2026-11-20T08:00:00Z", updatedAt: "2026-11-20T08:00:00Z", permissions,
     }),
-    "POST /reports/r1/run": () => output(timeRange),
+    "POST /reports/r1/run": () => output(timeRange, canExport),
     "GET /reports/catalog": () => ({ datasets: [], examples: [], aggregations: [], buckets: [], charts: [] }),
     "GET /reports/r1/alerts": () => alerts,
     "POST /reports/r1/alerts": () => ({ id: "a2" }),
@@ -112,6 +113,8 @@ describe("the alerts of a report", () => {
     await waitFor(() => !!drawer().querySelector('input[aria-label="مقدار"]'), "the form");
     // telling others is for whoever manages the report
     expect(drawer().textContent).not.toContain("گیرندگان");
+    // its data do not leave the screen for them: the alert says that it holds, without the numbers
+    expect(drawer().textContent).toContain("هشدار بدون عدد به شما می‌رسد");
     await click(await pick(selectOf("شرط"), "کاهش دست‌کم (٪)"));
     await act(async () => { typeInto(drawer().querySelector<HTMLInputElement>('input[aria-label="مقدار"]')!, "30"); });
     await click(button(drawer(), "ذخیره"));
@@ -122,10 +125,11 @@ describe("the alerts of a report", () => {
   });
 
   it("offers no change without the report's period, and recipients to whoever manages it", async () => {
-    const { page } = await open(["view_reports", "manage_reports"], null);
+    const { page } = await open(["view_reports", "manage_reports", "export"], null, [], true);
     await click(button(drawer(), "هشدار تازه"));
     await waitFor(() => !!drawer().querySelector('input[aria-label="مقدار"]'), "the form");
     expect(drawer().textContent).toContain("گیرندگان");
+    expect(drawer().textContent).not.toContain("هشدار بدون عدد به شما می‌رسد");
     expect(drawer().textContent).toContain("هشدار تغییر برای گزارشی است که بازهٔ زمانی دارد.");
     const fall = await pick(selectOf("شرط"), "کاهش دست‌کم (٪)");
     expect(fall.classList.contains("ant-select-item-option-disabled")).toBe(true);
