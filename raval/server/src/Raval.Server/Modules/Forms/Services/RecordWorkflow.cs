@@ -27,7 +27,8 @@ public sealed record WorkflowStep(WorkflowTransition? Transition, bool? Resolved
 /// <item>Entering a status of the «انجام‌شده» category sets $resolvedAt, leaving it clears it.</item>
 /// </list>
 /// Who and the condition are decided on the stored record (the values before this save): whoever saves cannot make
-/// themselves the reviewer and approve in the same save. The condition holds for the record as the save leaves it too
+/// themselves the reviewer and approve in the same save — nor in two: a who-field names its people only when someone
+/// else set it (<see cref="Evaluator.Prepare"/> reads who last changed it). The condition holds for the record as the save leaves it too
 /// (<see cref="Saved"/>): a value changed with the transition never passes a condition the saved record fails. They never
 /// read values the person may not: the linter keeps
 /// sensitive and hidden fields out of conditions and who-fields, and on the records of older versions a field that was
@@ -78,6 +79,7 @@ public static class RecordWorkflow
         if (wf.Find(from, to) is not { } t)
             return (null, Refuse($"گذار از «{wf.Label(from)}» به «{target.Label}» در گردش کار این فرم تعریف نشده است."));
         var eval = (await Evaluator.For(db, access, who, current, ct))!;
+        await eval.Prepare([existing], ct);
         if (eval.Refusal(t, existing, schema) is { } why) return (null, Refuse(why));
         // the condition holds for the record the transition moves as well: the values this save gives it (the status it
         // leaves stays), so a value changed in the same save — a PUT, a board's PATCH, a bulk change, a rule — never
@@ -139,6 +141,7 @@ public static class RecordWorkflow
     {
         if (current.Workflow is not { } wf) return null;
         var eval = canEdit ? await Evaluator.For(db, access, who, current, ct) : null;
+        if (eval is not null) await eval.Prepare([row], ct);
         var status = wf.Effective(J.Text(row.Data[wf.Field]));
         return new JsonObject
         {
@@ -155,16 +158,21 @@ public static class RecordWorkflow
     /// </summary>
     public sealed class Evaluator
     {
+        private readonly Db _db;
         private readonly UserContext _who;
         private readonly WorkflowDef _wf;
         private readonly ParsedSchema _current;
         private readonly PrincipalSet? _principals;
         private readonly ConditionContext _context;
         private readonly Dictionary<string, (JsonNode? Condition, string? Error)> _conditions;
+        /// <summary>Who last set the who-fields that name the person, per record (<see cref="Prepare"/>): null, the system.</summary>
+        private readonly Dictionary<(Guid Record, string Key), Guid?> _setBy = [];
+        private readonly HashSet<Guid> _prepared = [];
 
-        private Evaluator(UserContext who, WorkflowDef wf, ParsedSchema current, PrincipalSet? principals, ConditionContext context,
+        private Evaluator(Db db, UserContext who, WorkflowDef wf, ParsedSchema current, PrincipalSet? principals, ConditionContext context,
             Dictionary<string, (JsonNode?, string?)> conditions)
         {
+            _db = db;
             _who = who;
             _wf = wf;
             _current = current;
@@ -198,13 +206,56 @@ public static class RecordWorkflow
                 }
                 conditions[t.Id] = (condition, error);
             }
-            return new Evaluator(who, wf, current, principals, context, conditions);
+            return new Evaluator(db, who, wf, current, principals, context, conditions);
         }
+
+        /// <summary>The form fields among the who-fields of the workflow's transitions (user, users, group, org unit).</summary>
+        private IEnumerable<string> FieldKeys => _wf.Transitions.SelectMany(t => t.WhoFields).Where(k => !k.StartsWith('$')).Distinct();
+
+        /// <summary>
+        /// Reads who last set the who-fields that name the person on these records (the latest history row that changed
+        /// each one, a record's creation included), in one statement: <see cref="Refusal"/> and <see cref="Available"/>
+        /// need it for every record they decide on. A who-field names the people who may take a transition only when
+        /// someone else put it there — whoever names themselves the reviewer (on the submitting screen, or in any save
+        /// before) does not approve through it; one named by another person, a rule or the process engine does.
+        /// </summary>
+        public async Task Prepare(IEnumerable<RecordRow> rows, CancellationToken ct)
+        {
+            var keys = FieldKeys.ToList();
+            var ids = new List<Guid>();
+            var fields = new List<string>();
+            foreach (var row in rows)
+            {
+                if (!_prepared.Add(row.Id) || _principals is not { } p) continue;
+                foreach (var key in keys)
+                    if (Names(row, key, p)) { ids.Add(row.Id); fields.Add(key); }
+            }
+            if (ids.Count == 0) return;
+            foreach (var r in await _db.Query<(Guid RecordId, string Key, Guid? ChangedBy)>("""
+                select k.record_id, k.key, h.changed_by
+                from unnest(@ids::uuid[], @fields::text[]) as k(record_id, key)
+                join lateral (select x.changed_by from forms.record_history x where x.record_id = k.record_id and jsonb_exists(x.changes, k.key)
+                              order by x.id desc limit 1) h on true
+                """, new { ids = ids.ToArray(), fields = fields.ToArray() }, ct))
+                _setBy[(r.RecordId, r.Key)] = r.ChangedBy;
+        }
+
+        /// <summary>Whether a field of the record may name the person (their user, or a group or unit they are in) — whatever
+        /// the field's type in the record's version, which <see cref="Allowed"/> decides.</summary>
+        private static bool Names(RecordRow row, string key, PrincipalSet p)
+        {
+            var value = row.Data[key];
+            var ids = value is JsonArray list ? list.Select(Id) : [Id(value)];
+            return ids.OfType<Guid>().Any(id => PrincipalTypes.Any(type => RecordSecurity.Matches(new PrincipalRefDef(type, id, null), p)));
+        }
+
+        private static readonly string[] PrincipalTypes = ["user", "group", "org_unit"];
 
         /// <summary>Why the person may not take <paramref name="t"/> on the record as it is stored (null: they may).</summary>
         public string? Refusal(WorkflowTransition t, RecordRow row, ParsedSchema schema)
         {
-            if (t.Restricted && !_who.IsSystem && !Allowed(t, row, schema)) return $"انجام «{t.Label}» برای شما مجاز نیست.";
+            if (t.Restricted && !_who.IsSystem && Allowed(t, row, schema) is (false, var self))
+                return self is null ? $"انجام «{t.Label}» برای شما مجاز نیست." : $"انجام «{t.Label}» برای شما مجاز نیست؛ «{self.Label}» را خودتان تعیین کرده‌اید.";
             return ConditionRefusal(t, row, schema);
         }
 
@@ -243,25 +294,34 @@ public static class RecordWorkflow
             !(_conditions.TryGetValue(t.Id, out var c) && c.Error is not null)
             && (!t.Restricted || _who.IsSystem || t.WhoFields.Count > 0 || _principals is { } p && t.Who.Any(r => RecordSecurity.Matches(r, p)));
 
-        private bool Allowed(WorkflowTransition t, RecordRow row, ParsedSchema schema)
+        /// <summary>Whether the person may take <paramref name="t"/> on the stored record: one of its principals, or named by
+        /// a field of the record that someone else set (<see cref="Prepare"/>); <c>Self</c> the field that names them only
+        /// because they set it themselves. The owner and the creator ($owner, $createdBy) are no values a person fills in
+        /// (the owner changes with list design rights): they name their person as they stand.</summary>
+        private (bool Allowed, FieldDef? Self) Allowed(WorkflowTransition t, RecordRow row, ParsedSchema schema)
         {
-            if (_principals is not { } p) return false;
-            if (t.Who.Any(r => RecordSecurity.Matches(r, p))) return true;
+            if (_principals is not { } p) return (false, null);
+            if (t.Who.Any(r => RecordSecurity.Matches(r, p))) return (true, null);
+            FieldDef? self = null;
             foreach (var key in t.WhoFields)
             {
                 switch (key)
                 {
-                    case "$owner": if (row.OwnerId == p.UserId) return true; continue;
-                    case "$createdBy": if (row.CreatedBy == p.UserId) return true; continue;
+                    case "$owner": if (row.OwnerId == p.UserId) return (true, null); continue;
+                    case "$createdBy": if (row.CreatedBy == p.UserId) return (true, null); continue;
                 }
                 if (schema.Field(key) is not { } f || Closed(f, _current.Field(key))) continue;
                 var type = f.Type switch { "user" or "users" => "user", "group" => "group", "orgUnit" => "org_unit", _ => null };
                 if (type is null) continue;
                 var value = row.Data[key];
                 var ids = value is JsonArray list ? list.Select(Id) : [Id(value)];
-                if (ids.OfType<Guid>().Any(id => RecordSecurity.Matches(new PrincipalRefDef(type, id, null), p))) return true;
+                if (!ids.OfType<Guid>().Any(id => RecordSecurity.Matches(new PrincipalRefDef(type, id, null), p))) continue;
+                if (!_prepared.Contains(row.Id))
+                    throw new InvalidOperationException("RecordWorkflow.Evaluator.Prepare must read who set the record's who-fields before deciding on it.");
+                if (_setBy.TryGetValue((row.Id, key), out var by) && by is { } setter && setter == p.UserId) { self ??= f; continue; }
+                return (true, null);
             }
-            return false;
+            return (false, self);
         }
 
         private static Guid? Id(JsonNode? v) =>

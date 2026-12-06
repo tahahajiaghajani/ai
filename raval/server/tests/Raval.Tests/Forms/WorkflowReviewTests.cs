@@ -113,6 +113,69 @@ public class WorkflowReviewTests(AutomationTestApp app) : IClassFixture<Automati
         Assert.Equal(("approved", 500m), await Stored(quick));
     }
 
+    // ------------------------------------------------------------------------------------------ 2. who-fields people set themselves
+
+    private static async Task<List<string?>> Offered(HttpClient c, Guid form, Guid record) =>
+        (await c.GetJson($"/api/forms/{form}/records/{record}"))["workflow"]!["transitions"]!.AsArray().Select(t => Str(t!["id"])).ToList();
+
+    private static async Task<List<string?>> OnTheBoard(HttpClient c, Guid form, Guid record)
+    {
+        var board = await FormsKit.List(c, form, new { group = new { field = "state" } });
+        var card = board["groups"]!.AsArray().SelectMany(g => g!["records"]!.AsArray()).Single(x => Str(x!["id"]) == record.ToString())!;
+        return card["transitions"]!.AsArray().Select(t => Str(t!["id"])).ToList();
+    }
+
+    [DbFact]
+    public async Task APersonNamedByAWhoFieldTheySetThemselvesDoesNotTakeTheTransition()
+    {
+        var (w, form, _) = await Setup();
+        const string Self = "انجام «تأیید» برای شما مجاز نیست؛ «کارشناس» را خودتان تعیین کرده‌اید.";
+        // a second clerk: may edit the records, approves nothing of their own
+        var name = $"wf_c2_{Guid.NewGuid().ToString("N")[..6]}";
+        var clerk2Id = await app.CreateUser(name, displayName: "کارمند دوم");
+        await app.Grant(await FormsKit.SecurableOf(w.Admin, form), clerk2Id, Raval.Core.Access.BuiltinLevels.ContributeLevel.Id);
+        var clerk2 = await app.Login(name);
+
+        // the clerk names themselves the reviewer in one save and approves in the next: refused
+        var own = await AutomationWorld.Record(w.Clerk, form, new { title = "مجوز", amount = 500 });
+        await AutomationWorld.Update(w.Clerk, form, own, new { state = "review" });
+        await AutomationWorld.Update(w.Clerk, form, own, new { reviewer = new { type = "user", id = w.ClerkId } });
+        Assert.Equal(["reject", "reopen"], await Offered(w.Clerk, form, own));
+        Assert.Equal(["reject", "reopen"], await OnTheBoard(w.Clerk, form, own));
+        var (status, title, errors) = await Refusal(await Put(w.Clerk, form, own, new { state = "approved" }));
+        Assert.Equal(422, status);
+        Assert.Equal(Self, title);
+        Assert.Equal(Self, Str(errors!["state"]![0]));
+        (status, title, _) = await Refusal(await Patch(w.Clerk, form, own, new { state = "approved" }, 3));
+        Assert.Equal((422, Self), (status, title));
+        Assert.Equal("review", (await Stored(own)).State);
+
+        // naming themselves on the submitting screen («ارسال برای بررسی» asks for the reviewer) is the same
+        var submitted = await AutomationWorld.Record(w.Clerk, form, new { title = "مجوز دوم", amount = 500 });
+        await AutomationWorld.Update(w.Clerk, form, submitted, new { state = "review", reviewer = new { type = "user", id = w.ClerkId } });
+        (status, title, _) = await Refusal(await Put(w.Clerk, form, submitted, new { state = "approved" }));
+        Assert.Equal((422, Self), (status, title));
+        // and creating the record with themselves the reviewer
+        var created = await AutomationWorld.Record(w.Clerk, form, new { title = "مجوز سوم", amount = 500, reviewer = new { type = "user", id = w.ClerkId } });
+        await AutomationWorld.Update(w.Clerk, form, created, new { state = "review" });
+        (status, title, _) = await Refusal(await Put(w.Clerk, form, created, new { state = "approved" }));
+        Assert.Equal((422, Self), (status, title));
+
+        // named by someone else, the reviewer approves: the second clerk named on the clerk's submitting screen ...
+        var named = await AutomationWorld.Record(w.Clerk, form, new { title = "مجوز چهارم", amount = 500 });
+        await AutomationWorld.Update(w.Clerk, form, named, new { state = "review", reviewer = new { type = "user", id = clerk2Id } });
+        Assert.Equal(["approve", "reject", "reopen"], await Offered(clerk2, form, named));
+        Assert.Equal(["approve", "reject", "reopen"], await OnTheBoard(clerk2, form, named));
+        await AutomationWorld.Update(clerk2, form, named, new { state = "approved" });
+        Assert.Equal("approved", (await Stored(named)).State);
+        // ... and the clerk, once an approver names them in their own request's place
+        await AutomationWorld.Update(w.Designer, form, own, new { reviewer = new { type = "user", id = clerk2Id } });
+        await AutomationWorld.Update(w.Designer, form, own, new { reviewer = new { type = "user", id = w.ClerkId } });
+        Assert.Equal(["approve", "reject", "reopen"], await Offered(w.Clerk, form, own));
+        await AutomationWorld.Update(w.Clerk, form, own, new { state = "approved" });
+        Assert.Equal("approved", (await Stored(own)).State);
+    }
+
     [DbFact]
     public async Task AConditionNamingTheStatusFieldReadsTheStatusTheRecordLeaves()
     {

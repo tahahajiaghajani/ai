@@ -161,6 +161,7 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         if (current.Workflow is { } wf)
         {
             var flow = editable ? await RecordWorkflow.Evaluator.For(db, access, who, current, ct) : null;
+            if (flow is not null) await flow.Prepare([row], ct);
             var fieldAccess = await security.FieldAccess(who, schema, current, ct);
             item["transitions"] = new JsonArray((flow?.Available(row, schema, fieldAccess) ?? []).Select(t => (JsonNode?)wf.TransitionJson(t)).ToArray());
         }

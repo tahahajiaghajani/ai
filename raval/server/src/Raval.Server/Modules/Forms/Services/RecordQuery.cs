@@ -576,6 +576,8 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         var frozen = form.WorkspaceArchivedAt is not null;
         // the transitions of the form's workflow the person may take on each card now: the board offers only those moves
         flow ??= b.Schema.Workflow is null ? null : await RecordWorkflow.Evaluator.For(db, access, who, b.Schema, ct);
+        // who set the people fields that name the person on the cards they may move (one statement for the page)
+        if (flow is not null && !frozen) await flow.Prepare(ordered.Where(r => editable.Contains(r.Id)), ct);
         var versions = new Dictionary<int, (ParsedSchema Schema, Dictionary<string, string> Access)>();
         for (var i = 0; i < ordered.Count; i++)
         {

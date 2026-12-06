@@ -330,7 +330,12 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
   initial one), taken by someone it allows (no `who`/`whoFields`: anyone who may edit the record and change the field;
   the system identity passes), whose condition holds, and with its required fields filled in the record as saved.
   Who and the condition are decided on the **stored** record, so nobody names themselves the reviewer and approves in
-  the same save; the condition must hold for the record as the save leaves it as well (`RecordWorkflow.Saved`: the
+  the same save, nor in an earlier one: a who-field names its people only when someone else set it — the person whose
+  save last changed it (its latest history row, the record's creation included; `Evaluator.Prepare` reads them for a
+  record or a board's page in one statement) does not take the transition through it («انجام «…» برای شما مجاز نیست؛
+  «کارشناس» را خودتان تعیین کرده‌اید.»), while one named by another person, a rule or the process engine does
+  (`$owner` and `$createdBy` name their person as they stand: the owner changes with list design rights only); the
+  condition must hold for the record as the save leaves it as well (`RecordWorkflow.Saved`: the
   values it saves, the status it leaves in the status field), so a value changed with the transition — raising the
   amount in the approving save of «مبلغ < ۱٬۰۰۰٬۰۰۰» — is refused («شرط «…» با مقدارهای تازهٔ این رکورد برقرار نیست.»)
   as two saves would be. A refusal is a 422 whose title is the Persian reason and whose `errors` name the status field (a
