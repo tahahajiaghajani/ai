@@ -114,7 +114,8 @@ public sealed partial class RuleContext
             {
                 var keys = Changes?.Select(x => x.Key).Where(t.Fields.Contains).ToList() ?? [];
                 // named: the watched fields whose changes are hidden from the identity — not those this event changed, so
-                // the rule's problem reads the same whichever of its runs recorded it last
+                // the rule's problem does not depend on what one record's change touched (the rules list keeps the last
+                // run's, and the runs of many records end in any order)
                 return keys.Count > 0 && !keys.Any(ChangeVisible)
                     ? $"محرک قاعده تغییر {string.Join("، ", t.Fields.Where(k => !ChangeVisible(k)).Select(k => $"«{LabelOf(k)}»"))} را می‌پاید که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
                     : null;
