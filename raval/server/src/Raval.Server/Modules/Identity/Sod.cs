@@ -68,12 +68,20 @@ public sealed class SodCheck
     private readonly Dictionary<Guid, HashSet<SodSide>> _held = [];
     private readonly HashSet<Guid> _people = [];
     private List<SodRule>? _rules;
-    private bool _everyone, _shared;
+    private bool _everyone, _shared, _exclusive;
+    private int _personLocks;
 
     // pg_advisory_xact_lock keys: one person's holdings (key: hash of the id) and everyone's (key 0). A change about some
     // people takes everyone's lock shared and theirs exclusive (sorted), a change about everyone takes everyone's lock
     // exclusive: two changes cannot each give a person one side unseen by the other.
     private const int PersonLocks = 1309, EveryoneLock = 1310;
+
+    /// <summary>
+    /// Past this many people a change takes everyone's lock exclusive instead of one lock per person: a transaction's
+    /// locks take room in the server's shared lock table (max_locks_per_transaction for each connection, 128 as the
+    /// installer sets it), which the people of a large directory group would fill.
+    /// </summary>
+    internal const int MostPersonLocks = 500;
 
     internal SodCheck(SodService sod, Db db) => (_sod, _db) = (sod, db);
 
@@ -88,20 +96,32 @@ public sealed class SodCheck
         if (_rules.Count == 0 || users is { Count: 0 }) return;
         if (users is null)
         {
-            if (!_everyone) await _db.Exec("select pg_advisory_xact_lock(@space, 0)", new { space = EveryoneLock }, ct);
+            await LockEveryone(ct);
             _everyone = true;
         }
         else
         {
-            if (!_shared && !_everyone) await _db.Exec("select pg_advisory_xact_lock_shared(@space, 0)", new { space = EveryoneLock }, ct);
-            _shared = true;
             var ids = users.Where(u => !_people.Contains(u)).Distinct().ToArray();
-            if (!_everyone && ids.Length > 0)
-                await _db.Exec("select pg_advisory_xact_lock(@space, k) from (select distinct hashtext(u::text) as k from unnest(@ids) u order by 1) s",
-                    new { space = PersonLocks, ids }, ct);
+            if (_personLocks + ids.Length > MostPersonLocks) await LockEveryone(ct);
+            if (!_exclusive)
+            {
+                if (!_shared) await _db.Exec("select pg_advisory_xact_lock_shared(@space, 0)", new { space = EveryoneLock }, ct);
+                _shared = true;
+                if (ids.Length > 0)
+                    await _db.Exec("select pg_advisory_xact_lock(@space, k) from (select distinct hashtext(u::text) as k from unnest(@ids) u order by 1) s",
+                        new { space = PersonLocks, ids }, ct);
+                _personLocks += ids.Length;
+            }
             _people.UnionWith(users);
         }
         foreach (var (user, held) in await SodHoldings.Load(_db, _rules, users, without, ct)) _held.TryAdd(user, held);
+    }
+
+    private async Task LockEveryone(CancellationToken ct)
+    {
+        if (_exclusive) return;
+        await _db.Exec("select pg_advisory_xact_lock(@space, 0)", new { space = EveryoneLock }, ct);
+        _exclusive = true;
     }
 
     /// <summary>
@@ -181,10 +201,11 @@ public sealed class SodCheck
 /// (<see cref="IAclChangeGuard"/>), and what takes something away, since a deny it carried may have withheld a level and
 /// a dynamic group may read it (a membership or a holding removed or ended, a nested group taken out, a group or a role
 /// deleted, an access review's removals): a blocking rule refuses it, a warning rule lets it through audited, a documented
-/// exception in force (with an expiry) lets it through. A change that must not be refused can run through
-/// <see cref="Reporting"/> (warn and report). The directory's sync does not: nothing checks what it brings (memberships
-/// of directory and mapped groups, profiles, units) in its transaction, and the watch (<see cref="SodWatchJob"/>, every
-/// 15 minutes) reports it to the security officers with everything else made where nobody checks.
+/// exception in force (with an expiry) lets it through. A change that must not be refused runs through
+/// <see cref="Reporting"/> (warn and report): the directory's sync (<c>DirectoryService</c>: accounts, profiles and units,
+/// managers, memberships of directory and mapped groups, nesting, groups gone from the directory), at sign-in and in the
+/// scheduled run. The watch (<see cref="SodWatchJob"/>, every 15 minutes) tells the security officers what it reported
+/// and finds what is made where nobody checks.
 /// </summary>
 public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
 {
@@ -217,10 +238,9 @@ public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
         Run(who, change, report: false, body, ct);
 
     /// <summary>
-    /// <see cref="Guard"/> for changes that must not be refused (a sync from a system of record): each rule they break is
-    /// audited «sod.violation_found» in their transaction, naming the change, and the watch tells the security officers
-    /// (warn and report). The directory's sync (<c>DirectoryService</c>) does not call it yet: what it brings is found
-    /// only by the watch, up to 15 minutes later.
+    /// <see cref="Guard"/> for changes that must not be refused (a sync from a system of record, as the directory's): each
+    /// rule they break is audited «sod.violation_found» in their transaction, naming the change, and recorded as the
+    /// watch's finding, so that its next run tells the security officers (warn and report).
     /// </summary>
     public Task Reporting(UserContext who, string change, Func<NpgsqlConnection, NpgsqlTransaction, SodCheck, Task> body, CancellationToken ct) =>
         Run(who, change, report: true, body, ct);
@@ -263,16 +283,27 @@ public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
                 await audit.Log(who, "sod.excepted", "user", user.ToString(), new { rule = rule.Id, name = rule.Name, change, exception = e.Id, expiresAt = e.ExpiresAt }, tx: tx, ct: ct);
             else
                 await audit.Log(who, report ? "sod.violation_found" : "sod.warning", "user", user.ToString(), new { rule = rule.Id, name = rule.Name, rule.Enforcement, change }, tx: tx, ct: ct);
+        // what a change that must not be refused brings is the watch's finding from now on: its next run tells the
+        // security officers of those no exception covers, without finding (and auditing) them again
+        if (report)
+            await tx.Connection!.ExecuteAsync(tx.Cmd("""
+                insert into iam.sod_findings (rule_id, user_id)
+                select distinct rule_id, user_id from unnest(@rules, @users) as t(rule_id, user_id)
+                on conflict (rule_id, user_id) do update set found_at = now(), resolved_at = null, notified_at = null
+                where iam.sod_findings.resolved_at is not null
+                """, new { rules = gained.Select(g => g.Rule.Id).ToArray(), users = gained.Select(g => g.User).ToArray() }, ct));
     }
 
     /// <summary>
-    /// A change of an ACL (<see cref="Securables"/>): only the rules on levels held where that ACL is read can change, for
-    /// anyone; without such a rule the change runs unchecked.
+    /// A change of ACLs (<see cref="Securables"/>: a grant, a deny taken back, inheritance, securables put under another
+    /// parent): only the rules on levels held where those ACLs are read, or above those securables, can change, for anyone;
+    /// without such a rule the change runs unchecked.
     /// </summary>
-    Task IAclChangeGuard.Run(UserContext who, Guid securableId, string change, Func<NpgsqlConnection, NpgsqlTransaction, Task> write, CancellationToken ct) =>
+    Task IAclChangeGuard.Run(UserContext who, IReadOnlyCollection<Guid> securableIds, string change, Func<NpgsqlConnection, NpgsqlTransaction, Task> write,
+        CancellationToken ct) =>
         Guard(who, change, async (c, tx, check) =>
         {
-            await check.BeforeAcls([securableId], ct);
+            await check.BeforeAcls(securableIds, ct);
             await write(c, tx);
         }, ct);
 
@@ -623,9 +654,10 @@ public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
 }
 
 /// <summary>
-/// Every 15 minutes: the violations made where nobody checks (what the directory's sync brings, a permission level's
-/// rights edited, items moved under other permissions) and the exceptions that ended, told once to
-/// the holders of «مدیریت امنیت» (<see cref="SodService.Watch"/>; notification «sod.violation»).
+/// Every 15 minutes: the violations made where nobody checks (a permission level's rights edited, a date passing: a deny,
+/// a membership or a holding that ended), those a change that must not be refused reported (the directory's sync,
+/// <see cref="SodService.Reporting"/>) and the exceptions that ended, told once to the holders of «مدیریت امنیت»
+/// (<see cref="SodService.Watch"/>; notification «sod.violation»).
 /// </summary>
 public sealed class SodWatchJob(SodService sod, PrincipalDirectory directory, Notifier notifier) : IJobHandler
 {

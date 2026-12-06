@@ -13,8 +13,9 @@ namespace Raval.Tests.Admin;
 
 /// <summary>
 /// Static separation of duties on every path that gives a person something a rule names: dynamic groups (a profile
-/// change, a rule change, a move in the org chart), rules on permission levels held on one securable, edits of rules,
-/// documented exceptions with an expiry, and a watch that reports what was made where nobody checks (directory sync).
+/// change, a rule change, a move in the org chart), rules on permission levels held on one securable (documents and
+/// folders moved under it too), edits of rules, documented exceptions with an expiry, what the directory's sync reports
+/// and a watch that tells it and finds what was made where nobody checks.
 /// </summary>
 public class SodTests(AdminApp app) : IClassFixture<AdminApp>
 {
@@ -455,8 +456,8 @@ public class SodTests(AdminApp app) : IClassFixture<AdminApp>
 
     /// <summary>
     /// <see cref="SodService.Reporting"/>, for a change that must not be refused (a sync from a system of record): let
-    /// through, with each rule it breaks audited «sod.violation_found» in its transaction, naming the change. The
-    /// directory's sync does not run through it yet: the watch finds what it brings (<see cref="TheWatchReportsWhatNobodyChecked"/>).
+    /// through, with each rule it breaks audited «sod.violation_found» in its transaction, naming the change, and recorded
+    /// as the watch's finding (<see cref="TheDirectorysSyncReportsWhatItBreaksAndTheWatchTellsIt"/>).
     /// </summary>
     [DbFact]
     public async Task AChangeThatMustNotBeRefusedReportsWhatItBreaks()
@@ -476,10 +477,14 @@ public class SodTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from iam.group_members where group_id = @approve::uuid and user_id = @clerkId)", new { approve, clerkId }));
         Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from core.audit_log where action = 'sod.violation_found' and object_id = @id and details->>'change' = 'hr.sync')",
             new { id = clerkId.ToString() }));
+        Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from iam.sod_findings where user_id = @clerkId and resolved_at is null and notified_at is null)", new { clerkId }));
     }
 
+    private Task<int> Found(Guid user) =>
+        app.Db.Scalar<int>("select count(*)::int from core.audit_log where action = 'sod.violation_found' and object_id = @id", new { id = user.ToString() });
+
     [DbFact]
-    public async Task TheWatchReportsWhatNobodyChecked()
+    public async Task TheDirectorysSyncReportsWhatItBreaksAndTheWatchTellsIt()
     {
         await app.User("sw_admin", admin: true);
         var admin = await app.Login("sw_admin");
@@ -490,20 +495,21 @@ public class SodTests(AdminApp app) : IClassFixture<AdminApp>
         var rule = (await admin.PostJson("/api/admin/sod/rules", new { name = "ثبت و تأیید (دایرکتوری)", leftType = "group", leftId = enter, rightType = "group", rightId = approve })).Str("id");
         await admin.PostJson($"/api/admin/groups/{enter}/members", new { userIds = new[] { clerkId } });
 
-        // the directory's sync is not refused, and nothing checks it in its transaction: the clerk's directory group,
-        // mapped to the approvers' group, makes them a member as at sign-in and in the scheduled sync
+        // the directory's sync is never refused: the clerk's directory group, mapped to the approvers' group, makes them a
+        // member as at sign-in and in the scheduled sync, and the rule it breaks is reported in its transaction
         const string approvers = "CN=Payment Approvers,OU=Groups,DC=bank,DC=local";
         var directory = new DirectorySettings { GroupMappings = [new DirectoryGroupMapping { DirectoryGroup = approvers, GroupId = Guid.Parse(approve) }] };
         await app.Get<DirectoryService>().SyncUserGroups(clerkId, [approvers], directory, default);
         Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from iam.group_members where group_id = @approve::uuid and user_id = @clerkId and source = 'ldap')",
             new { approve, clerkId }));
+        Assert.Equal("directory.memberships_synced", (await LastAudit("sod.violation_found", clerkId.ToString())).Str("change"));
+        Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from iam.sod_findings where rule_id = @rule::uuid and user_id = @clerkId and resolved_at is null and notified_at is null)",
+            new { rule, clerkId }));
 
-        // the watch finds it: records and audits it, and tells the security officers once, and again when an exception
-        // for it ends
+        // the watch tells the security officers once, without finding it again, and again when an exception for it ends
         var before = await Notices(officerId);
         await Watch();
-        Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from iam.sod_findings where rule_id = @rule::uuid and user_id = @clerkId and resolved_at is null)", new { rule, clerkId }));
-        Assert.True(await Audited("sod.violation_found", clerkId));
+        Assert.Equal(1, await Found(clerkId));
         Assert.Equal(before + 1, await Notices(officerId));
         Assert.Equal("/admin/access?tab=sod", await app.Db.Scalar<string>("select link from core.notifications where user_id = @officerId and kind = 'sod.violation' order by created_at desc limit 1", new { officerId }));
         Assert.NotNull(Violation(await admin.GetJson("/api/admin/sod/violations"), "ثبت و تأیید (دایرکتوری)", clerkId)!["foundAt"]);
@@ -522,5 +528,90 @@ public class SodTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.True(await app.Db.Scalar<bool>("select resolved_at is not null from iam.sod_findings where rule_id = @rule::uuid and user_id = @clerkId", new { rule, clerkId }));
         Assert.True(await Audited("sod.violation_resolved", clerkId));
         Assert.Null(Violation(await admin.GetJson("/api/admin/sod/violations"), "ثبت و تأیید (دایرکتوری)", clerkId));
+
+        // what nobody checked (a membership written straight into the table) the watch finds itself: recorded, audited and told
+        var tellerId = await app.User("sw_teller", displayName: "تحویلدار شعبه");
+        await app.Db.Exec("insert into iam.group_members (group_id, user_id) values (@enter::uuid, @tellerId), (@approve::uuid, @tellerId)", new { enter, approve, tellerId });
+        var told = await Notices(officerId);
+        await Watch();
+        Assert.Equal("watch", (await LastAudit("sod.violation_found", tellerId.ToString())).Str("change"));
+        Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from iam.sod_findings where rule_id = @rule::uuid and user_id = @tellerId and resolved_at is null)", new { rule, tellerId }));
+        Assert.Equal(told + 1, await Notices(officerId));
+    }
+
+    /// <summary>
+    /// A change about many people (a directory group of thousands) takes everyone's lock instead of one per person: a
+    /// transaction's locks take room in the server's shared lock table, which one lock per person would fill.
+    /// </summary>
+    [DbFact]
+    public async Task AChangeAboutManyPeopleTakesEveryonesLockInsteadOfOneEach()
+    {
+        await app.User("sk_admin", admin: true);
+        var admin = await app.Login("sk_admin");
+        var a = (await admin.PostJson("/api/admin/groups", new { name = "الف (قفل‌ها)" })).Str("id");
+        var b = (await admin.PostJson("/api/admin/groups", new { name = "ب (قفل‌ها)" })).Str("id");
+        await admin.PostJson("/api/admin/sod/rules", new { name = "الف و ب (قفل‌ها)", leftType = "group", leftId = a, rightType = "group", rightId = b });
+        async Task<long> Locks(int people)
+        {
+            long held = 0;
+            await app.Get<SodService>().Reporting(app.Ctx(Guid.Empty, "sync"), "test.locks", async (c, tx, check) =>
+            {
+                await check.Before([.. Enumerable.Range(0, people).Select(_ => Guid.NewGuid())], default);
+                held = await c.ExecuteScalarAsync<long>("""
+                    select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid() and classid in (1309, 1310) and objsubid = 2
+                    """, transaction: tx);
+            }, default);
+            return held;
+        }
+        // everyone's shared and one for each person
+        Assert.Equal(11, await Locks(10));
+        Assert.Equal(SodCheck.MostPersonLocks + 1, await Locks(SodCheck.MostPersonLocks));
+        // past the limit, everyone's alone
+        Assert.Equal(1, await Locks(SodCheck.MostPersonLocks + 1));
+    }
+
+    /// <summary>
+    /// A document or folder with permissions of its own moved under another folder takes them along: what they give is
+    /// then held there, so a level rule on the folder it goes under refuses the move (audited after the rollback). An item
+    /// without permissions of its own only takes the folder's and moves.
+    /// </summary>
+    [DbFact]
+    public async Task MovingADocumentOrFolderUnderALevelRuleIsHeldToIt()
+    {
+        await app.User("sm_admin", admin: true);
+        var admin = await app.Login("sm_admin");
+        var clerkId = await app.User("sm_clerk", displayName: "کارمند بایگانی پرداخت");
+        var ws = await Raval.Tests.Documents.DocsApi.Workspace(admin, "sm-ws");
+        var lib = await Raval.Tests.Documents.DocsApi.Library(admin, ws, "sm-payments");
+        var approved = Guid.Parse((await admin.PostJson($"/api/libraries/{lib}/folders", new { name = "پرداخت‌های تأییدشده" })).Str("id"));
+        var drafts = Guid.Parse((await admin.PostJson($"/api/libraries/{lib}/folders", new { name = "پیش‌نویس‌های پرداخت" })).Str("id"));
+        var approveOnly = Guid.Parse((await admin.PostJson("/api/permission-levels", new { code = "sm_approve_only", name = "فقط تأیید (بایگانی)", scope = "object", permissions = new[] { "browse", "view", "approve" } })).Str("id"));
+        var contribute = BuiltinLevels.ContributeLevel.Id;
+        // the clerk approves in the approved folder (permissions of its own) and contributes to a draft of their own
+        var approvedSec = (await admin.PostJson($"/api/libraries/{lib}/folders/{approved}/securable", new { }))!["securableId"]!.GetValue<Guid>();
+        Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{approvedSec}/permissions", Grant("user", clerkId, approveOnly)));
+        var draft = await Raval.Tests.Documents.DocsApi.UploadId(admin, lib, "پیش‌نویس پرداخت ۱۲.txt", "پرداخت ۱۲ به حساب تأمین‌کننده", drafts);
+        var draftSec = (await admin.PostJson($"/api/documents/{draft}/securable", new { }))!["securableId"]!.GetValue<Guid>();
+        Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/securables/{draftSec}/permissions", Grant("user", clerkId, contribute)));
+        await admin.PostJson("/api/admin/sod/rules", new { name = "ثبت و تأیید در بایگانی پرداخت", leftType = "level", leftId = contribute, rightType = "level", rightId = approveOnly, securableId = approvedSec, enforcement = "block" });
+        var parentBefore = await app.Db.Scalar<Guid>("select parent_id from iam.securables where id = @draftSec", new { draftSec });
+
+        // the draft moved into the approved folder would make the clerk contribute there: refused, nothing moved
+        var moved = await admin.Send(HttpMethod.Post, $"/api/documents/{draft}/move", new { folderId = approved });
+        Assert.True(moved.Status == 409, $"{moved.Status} {moved.Body?.ToJsonString()}");
+        Assert.Equal("sod_conflict", moved.Body.Str("code"));
+        Assert.Equal(drafts, await app.Db.Scalar<Guid>("select folder_id from docs.documents where id = @draft", new { draft }));
+        Assert.Equal(parentBefore, await app.Db.Scalar<Guid>("select parent_id from iam.securables where id = @draftSec", new { draftSec }));
+        Assert.Equal("documents.moved", (await LastAudit("sod.blocked", clerkId.ToString())).Str("change"));
+
+        // so is the drafts folder, the draft in it, moved under the approved folder
+        Assert.Equal(409, await admin.Status(HttpMethod.Put, $"/api/libraries/{lib}/folders/{drafts}", new { parentId = approved }));
+        Assert.Null(await app.Db.Scalar<Guid?>("select parent_id from docs.folders where id = @drafts", new { drafts }));
+        Assert.Equal("documents.folder_moved", (await LastAudit("sod.blocked", clerkId.ToString())).Str("change"));
+
+        // a document without permissions of its own takes the folder's and moves
+        var plain = await Raval.Tests.Documents.DocsApi.UploadId(admin, lib, "یادداشت پرداخت.txt", "یادداشت", drafts);
+        Assert.Equal(200, await admin.Status(HttpMethod.Post, $"/api/documents/{plain}/move", new { folderId = approved }));
+        Assert.Equal(approved, await app.Db.Scalar<Guid>("select folder_id from docs.documents where id = @plain", new { plain }));
     }
 }

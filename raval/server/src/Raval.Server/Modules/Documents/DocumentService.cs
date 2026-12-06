@@ -642,7 +642,9 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         await access.Demand(who, target, Perm.AddItems, ct, "در پوشهٔ مقصد دسترسی «افزودن» ندارید.");
         try
         {
-            await db.Tx(async (c, tx) =>
+            // a document with permissions of its own goes under the folder's: what it gives is then held there, and while
+            // it inherits it reads that folder's ACL (separation of duties: Securables.Reparenting)
+            await securables.Reparenting(who, doc.SecurableId is { } own ? [own] : [], [target], "documents.moved", async (c, tx) =>
             {
                 await LibraryService.RequireWritable(tx, lib, ct);
                 if (folderId is { } into) await LibraryService.LockLiveFolder(tx, into, ct);

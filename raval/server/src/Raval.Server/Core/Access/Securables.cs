@@ -41,7 +41,19 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
 
     /// <summary>A change of the ACL <paramref name="securableId"/> reads, in one transaction, through the guard.</summary>
     private Task AclTx(UserContext who, Guid securableId, string change, Func<NpgsqlConnection, NpgsqlTransaction, Task> write, CancellationToken ct) =>
-        _guard is { } guard ? guard.Run(who, securableId, change, write, ct) : db.Tx(write, ct);
+        _guard is { } guard ? guard.Run(who, [securableId], change, write, ct) : db.Tx(write, ct);
+
+    /// <summary>
+    /// A change that puts securables under another parent (a document or folder moved, or restored where its folder no
+    /// longer is), in one transaction through the guard: each one that inherits, and what inherits under it, then reads
+    /// the new parent's ACL, and what has an ACL of its own is held under the new parent's ancestors. <paramref name="moved"/>
+    /// are the securables whose parent changes (and those under them), <paramref name="parents"/> the ones they go under;
+    /// <paramref name="write"/> makes the change. With nothing moved (an item without permissions of its own only takes
+    /// its new folder's scope) it is a plain transaction.
+    /// </summary>
+    public Task Reparenting(UserContext who, IReadOnlyCollection<Guid> moved, IReadOnlyCollection<Guid> parents, string change,
+        Func<NpgsqlConnection, NpgsqlTransaction, Task> write, CancellationToken ct) =>
+        _guard is { } guard && moved.Count > 0 ? guard.Run(who, [.. moved.Concat(parents).Distinct()], change, write, ct) : db.Tx(write, ct);
 
     /// <summary>Creates a securable inheriting from <paramref name="parentId"/> (default: the system root).</summary>
     public async Task<Guid> Create(NpgsqlTransaction tx, string type, Guid? parentId, string? title, Guid? ownerId, Guid? workspaceId, Guid? id = null, CancellationToken ct = default)

@@ -316,15 +316,18 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var name = input.Name is null ? folder.Name : CleanName(input.Name, "نام پوشه");
         var moving = input.MoveToRoot ? folder.ParentId is not null : input.ParentId is { } np && np != folder.ParentId;
         FolderRow? target = null;
+        var into = lib.SecurableId;
         if (moving && !input.MoveToRoot)
         {
             target = await Folder(input.ParentId!.Value, libraryId, ct);
             if (target.Path.Contains(folder.Id)) throw ApiException.BadRequest("پوشه را نمی‌توان به درون خودش منتقل کرد.");
-            await access.Demand(who, await docAccess.FolderSecurable(target.Id, lib, ct), Perm.AddItems, ct, "در پوشهٔ مقصد دسترسی «افزودن» ندارید.");
+            into = await docAccess.FolderSecurable(target.Id, lib, ct);
+            await access.Demand(who, into, Perm.AddItems, ct, "در پوشهٔ مقصد دسترسی «افزودن» ندارید.");
         }
         else if (moving) await access.Demand(who, lib.SecurableId, Perm.AddItems, ct, "در ریشهٔ کتابخانه دسترسی «افزودن» ندارید.");
         var parentId = moving ? target?.Id : folder.ParentId;
-        await db.Tx(async (c, tx) =>
+        // what has permissions of its own in the folder goes under the new parent's (separation of duties: Securables.Reparenting)
+        await securables.Reparenting(who, moving ? await SubtreeSecurables(folder.Id, ct) : [], [into], "documents.folder_moved", async (c, tx) =>
         {
             await RequireWritable(tx, lib, ct);
             if (target is not null) await LockLiveFolder(tx, target.Id, ct);
@@ -344,6 +347,14 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         }, ct);
         if (moving) access.InvalidateSecurables();
     }
+
+    /// <summary>The securables of a folder's subtree (its folders' and documents' with permissions of their own, deleted ones
+    /// too, as <see cref="Rebase"/> moves them).</summary>
+    private async Task<List<Guid>> SubtreeSecurables(Guid folderId, CancellationToken ct) => [.. await db.Query<Guid>("""
+        select securable_id from docs.folders where @folderId = any(path) and securable_id is not null
+        union
+        select d.securable_id from docs.documents d join docs.folders f on f.id = d.folder_id where @folderId = any(f.path) and d.securable_id is not null
+        """, new { folderId }, ct)];
 
     /// <summary>After a folder moved (or was restored elsewhere): paths of its subtree, the parents of securables in it
     /// (inheriting ones take their new parent's ACL) and the permission scope of its documents.</summary>
@@ -622,7 +633,8 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
     {
         var d = await BinDocument(who, lib, id, second: false, ct);
         if (!await MayRestore(who, lib, d.DeletedBy, DocAccess.EffectiveSecurable(d, lib), ct)) throw ApiException.Forbidden();
-        await db.Tx(async (c, tx) =>
+        // where its folder is gone it comes back at the library's root, under the root's permissions (Securables.Reparenting)
+        await securables.Reparenting(who, d.SecurableId is { } own ? [own] : [], [lib.SecurableId], "documents.restored", async (c, tx) =>
         {
             await RequireWritable(tx, lib, ct);
             var folderAlive = d.FolderId is { } f && await LiveFolder(tx, f, ct);
@@ -659,7 +671,8 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
     {
         var f = await BinFolder(who, lib, id, second: false, ct);
         if (!await MayRestore(who, lib, f.DeletedBy, await docAccess.FolderSecurable(f.Id, lib, ct), ct)) throw ApiException.Forbidden();
-        await db.Tx(async (c, tx) =>
+        // where its parent is gone it comes back at the library's root, under the root's permissions (Securables.Reparenting)
+        await securables.Reparenting(who, await SubtreeSecurables(f.Id, ct), [lib.SecurableId], "documents.folder_restored", async (c, tx) =>
         {
             await RequireWritable(tx, lib, ct);
             var parentAlive = f.ParentId is { } p && await LiveFolder(tx, p, ct);

@@ -105,15 +105,20 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   or renewed, a group nested in another, a dynamic group's rule, a profile change (unit, title, manager, attributes)
   and a new or imported user (dynamic groups, unit and role grants), a unit moved in the org chart, a role held or
   renewed, a grant, a revoke (taking back a deny), broken or restored inheritance on an ACL read on a level rule's
-  securable or under it (`IAclChangeGuard`, run by `Securables`), and what takes something away, since a deny it carried may have withheld a
+  securable or under it, a document or folder moved — or restored where its folder no longer is — with what has
+  permissions of its own in it, which then hangs under (and, while it inherits, reads) its new parent's ACL
+  (`IAclChangeGuard`, run by `Securables`; `Securables.Reparenting` for moves), and what takes something away, since a deny it carried may have withheld a
   level and a dynamic group may read it: a membership or a role holding removed or ended (also by a group's owner), a
   group taken out of another, a group or a role deleted, an access review's removals (completing it by hand is
   refused; a review that applies itself leaves the lines behind the conflict unapplied, noted, and applies the rest).
-  A change that must not be refused can report instead (`SodService.Reporting`: `sod.violation_found` in its
-  transaction, naming the change); the directory's sync does not yet — nothing checks what it brings (memberships of
-  directory and mapped groups, profiles, units) in its transaction —, and the `identity.sod_watch` job (every 15
-  minutes) finds what no check saw (the sync, a level's rights edited, items moved under other permissions, rows
-  written directly): it records findings (`iam.sod_findings`,
+  A change that must not be refused reports instead (`SodService.Reporting`: `sod.violation_found` in its
+  transaction, naming the change, and recorded as a finding of the watch): the directory's sync, at sign-in and in the
+  scheduled run — accounts it creates, profiles, units and managers it changes (`directory.user_synced`,
+  `directory.managers_synced`), memberships of directory and mapped groups (`directory.memberships_synced`,
+  `directory.group_members_synced`), nesting (`directory.group_nesting_synced`) and groups gone from the directory
+  (`directory.groups_removed`); a change about more than 500 people takes everyone's lock instead of one per person
+  (the server's lock table). The `identity.sod_watch` job (every 15 minutes) tells what was reported and finds what no
+  check saw (a level's rights edited, a date passing, rows written directly): it records findings (`iam.sod_findings`,
   `sod.violation_found` / `sod.violation_resolved`) and tells the security administrators once per new violation
   (notification `sod.violation`, again when an exception for it ends). Rules are edited in place (`PUT /rules/{id}`,
   `sod.rule_changed` with `[{field, before, after}]`); other sides make another rule, so its exceptions in force are

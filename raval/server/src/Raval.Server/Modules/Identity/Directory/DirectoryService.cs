@@ -20,7 +20,7 @@ namespace Raval.Modules.Identity.Directory;
 /// disabled accounts, managers, groups, memberships). Works entirely inside the bank network.
 /// </summary>
 public sealed class DirectoryService(Db db, SettingsService settings, LdapConnector ldap, AccessService access, AuditService audit, SessionStore sessions,
-    ILogger<DirectoryService> log)
+    SodService sod, ILogger<DirectoryService> log)
     : IDirectoryAuthenticator
 {
     private const string DisabledBySync = "در Active Directory غیرفعال است";
@@ -234,6 +234,7 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
         public string? EmployeeNo { get; set; }
         public string? NationalCode { get; set; }
         public Guid? OrgUnitId { get; set; }
+        public Guid? ManagerId { get; set; }
         public string? DirectoryDn { get; set; }
         public string Status { get; set; } = "";
         public string? StatusReason { get; set; }
@@ -288,26 +289,38 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
     private Task<Guid?> UnitFor(NpgsqlConnection c, NpgsqlTransaction tx, string? department, DirectorySettings s, CancellationToken ct) =>
         Placement(s, department, d => c.ExecuteScalarAsync<Guid?>(tx.Cmd(UnitNamedSql, new { department = d }, ct)));
 
-    /// <summary>Creates or refreshes the account of a directory entry (a local account with the same name is left alone).</summary>
+    /// <summary>
+    /// Creates or refreshes the account of a directory entry (a local account with the same name is left alone). What
+    /// the separation-of-duties rules read of a person — their name, title, employee number, unit, manager and attributes
+    /// (a dynamic group may take them in, a unit's grants reach them) — is held to the rules and never refused: what it
+    /// breaks is reported (<see cref="SodService.Reporting"/>).
+    /// </summary>
     public async Task<UpsertResult> Upsert(LdapEntry entry, DirectorySettings s, CancellationToken ct)
     {
         var m = MapEntry(entry, s);
         if (m is null) return new(null, UpsertKind.Skipped, $"نام کاربری «{entry.First(s.Attributes.Username)}» در {entry.Dn} معتبر نیست.");
-        return await db.Tx(async (c, tx) =>
+        var result = new UpsertResult(null, UpsertKind.Skipped);
+        await sod.Reporting(UserContext.System(), "directory.user_synced", async (c, tx, check) =>
         {
             var cur = (await c.QueryAsync<ExistingRow>(tx.Cmd("""
                 select id, username::text as username, source, external_id, display_name, email::text as email, mobile, title, employee_no, national_code,
-                       org_unit_id, directory_dn, status, status_reason, attributes
+                       org_unit_id, manager_id, directory_dn, status, status_reason, attributes
                 from iam.users where deleted_at is null and ((source = 'ldap' and external_id = @ext) or username = @u)
                 order by (external_id = @ext) desc nulls last limit 1
                 """, new { ext = m.ExternalId, u = m.Username }, ct))).FirstOrDefault();
             if (cur is not null && cur.Source != "ldap")
-                return new UpsertResult(null, UpsertKind.Skipped, $"حساب محلی «{m.Username}» با همین نام وجود دارد و با دامنه یکی نمی‌شود.");
+            {
+                result = new UpsertResult(null, UpsertKind.Skipped, $"حساب محلی «{m.Username}» با همین نام وجود دارد و با دامنه یکی نمی‌شود.");
+                return;
+            }
             // the name matched an account of another directory object (a former employee's sAMAccountName given to
             // someone new): its groups, roles, grants and tokens must not pass to them, and it is not re-enabled here
             if (cur is not null && cur.ExternalId is { } known && known != m.ExternalId && !IsDnId(known) && !IsDnId(m.ExternalId))
-                return new UpsertResult(null, UpsertKind.Skipped,
+            {
+                result = new UpsertResult(null, UpsertKind.Skipped,
                     $"نام کاربری «{m.Username}» پیش‌تر به حساب دامنهٔ دیگری (با شناسهٔ متفاوت) تعلق داشته است؛ مدیر باید دربارهٔ حساب قبلی تصمیم بگیرد (حذف یا تغییر نام) تا این حساب ساخته شود.");
+                return;
+            }
             // identifiers already used by someone else are not copied
             var emp = m.EmployeeNo is not null && await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from iam.users where employee_no = @e and deleted_at is null and id is distinct from @id)",
                 new { e = m.EmployeeNo, id = cur?.Id }, ct)) ? null : m.EmployeeNo;
@@ -325,6 +338,8 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
             if (cur is null)
             {
                 var id = Guid.CreateVersion7();
+                // someone new holds nothing before: what their unit, manager and attributes give them is gained
+                check.Include([id]);
                 await c.ExecuteAsync(tx.Cmd("""
                     insert into iam.users (id, username, display_name, email, mobile, national_code, employee_no, title, org_unit_id, manager_id, source,
                       external_id, directory_dn, status, status_reason, status_changed_at, attributes, last_synced_at)
@@ -336,12 +351,18 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
                     unit, manager, ext = m.ExternalId, dn = m.Dn, status, reason, attrs = new Jsonb(attrs),
                 }, ct));
                 await audit.Log(UserContext.System(), "user.created", "user", id.ToString(), new { profile.Username, source = "ldap", dn = m.Dn }, tx: tx, ct: ct);
-                return new UpsertResult(id, UpsertKind.Created);
+                result = new UpsertResult(id, UpsertKind.Created);
+                return;
             }
             var changed = cur.Username != profile.Username || cur.DisplayName != profile.DisplayName || cur.Email != profile.Email || cur.Mobile != profile.Mobile
                 || cur.Title != profile.Title || cur.EmployeeNo != profile.EmployeeNo || cur.NationalCode != profile.NationalCode || cur.OrgUnitId != unit
                 || !string.Equals(cur.DirectoryDn, m.Dn, StringComparison.OrdinalIgnoreCase) || cur.ExternalId != m.ExternalId || cur.Status != status
                 || !JsonNode.DeepEquals(cur.Attributes ?? new JsonObject(), attrs);
+            // what the rules read of a person (PrincipalSet.RuleContext); the status is not among it (a disabled account
+            // keeps what it holds, SodHoldings)
+            if (cur.Username != profile.Username || cur.Title != profile.Title || cur.EmployeeNo != profile.EmployeeNo || cur.OrgUnitId != unit
+                || (manager is { } boss && boss != cur.ManagerId) || !JsonNode.DeepEquals(cur.Attributes ?? new JsonObject(), attrs))
+                await check.Before([cur.Id], ct);
             await c.ExecuteAsync(tx.Cmd("""
                 update iam.users set username = @Username, display_name = @DisplayName, email = @Email, mobile = @Mobile, national_code = @NationalCode,
                   employee_no = @EmployeeNo, title = @Title, org_unit_id = @unit, manager_id = coalesce(@manager, manager_id), external_id = @ext,
@@ -359,16 +380,21 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
                 sessions.Forget(cur.Id);
             if (cur.Status != status)
                 await audit.Log(UserContext.System(), status == "active" ? "user.enabled" : "user.disabled", "user", cur.Id.ToString(), new { reason, source = "ldap" }, tx: tx, ct: ct);
-            return new UpsertResult(cur.Id, changed ? UpsertKind.Updated : UpsertKind.Unchanged);
+            result = new UpsertResult(cur.Id, changed ? UpsertKind.Updated : UpsertKind.Unchanged);
         }, ct);
+        return result;
     }
 
-    /// <summary>Directory-managed memberships of one person (imported directory groups and mapped local groups) follow memberOf.</summary>
+    /// <summary>
+    /// Directory-managed memberships of one person (imported directory groups and mapped local groups) follow memberOf,
+    /// held to the separation-of-duties rules and never refused: a membership gained, or one lost that a deny may have
+    /// come through, is reported (<see cref="SodService.Reporting"/>).
+    /// </summary>
     public async Task SyncUserGroups(Guid userId, IReadOnlyCollection<string> memberOf, DirectorySettings s, CancellationToken ct)
     {
         var dns = memberOf.Select(d => d.ToLowerInvariant()).ToHashSet();
         var cns = memberOf.Select(d => LdapText.CommonName(d)?.ToLowerInvariant()).Where(x => x is not null).ToHashSet();
-        await db.Tx(async (c, tx) =>
+        await sod.Reporting(UserContext.System(), "directory.memberships_synced", async (c, tx, check) =>
         {
             var managed = new HashSet<Guid>();
             var desired = new HashSet<Guid>();
@@ -384,15 +410,20 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
                 if (key.Contains('=') ? dns.Contains(key) : cns.Contains(key)) desired.Add(map.GroupId);
             }
             if (managed.Count == 0) return;
-            var current = (await c.QueryAsync<Guid>(tx.Cmd("select group_id from iam.group_members where user_id = @userId and source = 'ldap'", new { userId }, ct))).ToHashSet();
+            // one membership per group and person: one added by hand stays as it is
+            var memberships = (await c.QueryAsync<(Guid Group, string Source)>(tx.Cmd("select group_id, source from iam.group_members where user_id = @userId", new { userId }, ct))).ToList();
+            var current = memberships.Where(x => x.Source == "ldap").Select(x => x.Group).ToHashSet();
+            var add = desired.Except(memberships.Select(x => x.Group)).ToArray();
+            var stale = current.Where(g => managed.Contains(g) && !desired.Contains(g)).ToArray();
+            if (add.Length == 0 && stale.Length == 0) return;
+            await check.Before([userId], ct);
             // memberships can carry any grant (a mapped local group may hold system rights): audited like manual ones
-            foreach (var g in desired.Except(current))
+            foreach (var g in add)
                 if (await c.ExecuteAsync(tx.Cmd("""
                         insert into iam.group_members (group_id, user_id, source) select @g, @userId, 'ldap'
                         where exists(select 1 from iam.groups where id = @g and deleted_at is null) on conflict do nothing
                         """, new { g, userId }, ct)) > 0)
                     await audit.Log(UserContext.System(), "group.members_added", "group", g.ToString(), new { users = new[] { userId }, source = "ldap" }, tx: tx, ct: ct);
-            var stale = current.Where(g => managed.Contains(g) && !desired.Contains(g)).ToArray();
             if (stale.Length > 0)
             {
                 await c.ExecuteAsync(tx.Cmd("delete from iam.group_members where user_id = @userId and source = 'ldap' and group_id = any(@stale)", new { userId, stale }, ct));
@@ -471,15 +502,32 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
             }
             stats["disabled"] = disabled;
 
-            // managers (second pass: everyone exists now)
-            var managersSet = 0;
+            // managers (second pass: everyone exists now), in one change held to the separation-of-duties rules (a dynamic
+            // group may read a person's manager) and reported, never refused
+            var bosses = new List<(Guid User, Guid Manager)>();
             foreach (var (user, mdn) in managers)
             {
                 var mgr = dnToUser.TryGetValue(mdn, out var mid) ? mid
                     : await db.Scalar<Guid?>("select id from iam.users where lower(directory_dn) = lower(@mdn) and deleted_at is null limit 1", new { mdn }, ct) ?? Guid.Empty;
                 if (mgr == Guid.Empty || mgr == user) continue;
-                managersSet += await db.Exec("update iam.users set manager_id = @mgr where id = @user and manager_id is distinct from @mgr", new { user, mgr }, ct);
+                bosses.Add((user, mgr));
             }
+            var managersSet = 0;
+            if (bosses.Count > 0)
+                await sod.Reporting(UserContext.System(), "directory.managers_synced", async (c, tx, check) =>
+                {
+                    var users = bosses.Select(b => b.User).ToArray();
+                    var mgrs = bosses.Select(b => b.Manager).ToArray();
+                    var changing = (await c.QueryAsync<Guid>(tx.Cmd("""
+                        select u.id from iam.users u join unnest(@users, @mgrs) as t(id, mgr) on t.id = u.id where u.manager_id is distinct from t.mgr
+                        """, new { users, mgrs }, ct))).ToArray();
+                    if (changing.Length == 0) return;
+                    await check.Before(changing, ct);
+                    managersSet = await c.ExecuteAsync(tx.Cmd("""
+                        update iam.users u set manager_id = t.mgr from unnest(@users, @mgrs) as t(id, mgr)
+                        where u.id = t.id and u.manager_id is distinct from t.mgr
+                        """, new { users, mgrs }, ct));
+                }, ct);
             stats["managers"] = managersSet;
 
             stats["groups"] = await SyncGroups(session, s, dnToUser, problems, ct);
@@ -497,6 +545,13 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
         access.InvalidatePrincipals();
         return stats;
     }
+
+    /// <summary>The people of groups and of the groups nested in them, enabled or not (unexpired memberships).</summary>
+    private const string PeopleUnderSql = """
+        with recursive sub(id) as (select unnest(@groups::uuid[]) union select gg.child_id from iam.group_groups gg join sub on gg.parent_id = sub.id)
+        select distinct gm.user_id from iam.group_members gm join sub on sub.id = gm.group_id
+        where gm.expires_at is null or gm.expires_at > now()
+        """;
 
     private async Task<JsonObject> SyncGroups(ILdapSession session, DirectorySettings s, Dictionary<string, Guid> dnToUser, JsonArray problems, CancellationToken ct)
     {
@@ -519,8 +574,11 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
             var add = users.Except(current).ToArray();
             var remove = current.Except(users).ToArray();
             if (add.Length == 0 && remove.Length == 0) return (0, 0);
-            await db.Tx(async (c, tx) =>
+            await sod.Reporting(UserContext.System(), "directory.group_members_synced", async (c, tx, check) =>
             {
+                // separation of duties: who joins the group (and the groups above it), and who leaves it, since a deny it
+                // carried may have withheld a level
+                await check.Before([.. add, .. remove], ct);
                 if (add.Length > 0)
                 {
                     var added = (await c.QueryAsync<Guid>(tx.Cmd("""
@@ -537,6 +595,33 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
                 }
             }, ct);
             return (add.Length, remove.Length);
+        }
+
+        // the groups nested in a directory group follow the directory: the people of a child that joins it (or leaves it)
+        // join (or leave) it and the groups above it
+        async Task Nest(Guid gid, HashSet<Guid> children, string dn)
+        {
+            var current = (await db.Query<Guid>("select child_id from iam.group_groups where parent_id = @gid", new { gid }, ct)).ToHashSet();
+            var gone = current.Except(children).ToArray();
+            var fresh = children.Except(current).ToArray();
+            if (gone.Length == 0 && fresh.Length == 0) return;
+            await sod.Reporting(UserContext.System(), "directory.group_nesting_synced", async (c, tx, check) =>
+            {
+                // directory nesting can be cyclic; Raval's cannot (taking children out of this group makes no path back to it)
+                var nest = new List<Guid>();
+                foreach (var child in fresh)
+                    if (await c.ExecuteScalarAsync<bool>(tx.Cmd("""
+                            with recursive d(id) as (select @child::uuid union select gg.child_id from iam.group_groups gg join d on gg.parent_id = d.id)
+                            select exists(select 1 from d where id = @gid)
+                            """, new { child, gid }, ct)))
+                        problems.Add($"حلقه در عضویت گروه‌های دامنه نادیده گرفته شد: {dn}");
+                    else nest.Add(child);
+                if (gone.Length == 0 && nest.Count == 0) return;
+                await check.Before([.. await c.QueryAsync<Guid>(tx.Cmd(PeopleUnderSql, new { groups = gone.Concat(nest).ToArray() }, ct))], ct);
+                await c.ExecuteAsync(tx.Cmd("delete from iam.group_groups where parent_id = @gid and child_id = any(@gone)", new { gid, gone }, ct));
+                foreach (var child in nest)
+                    await c.ExecuteAsync(tx.Cmd("insert into iam.group_groups (parent_id, child_id) values (@gid, @child) on conflict do nothing", new { gid, child }, ct));
+            }, ct);
         }
 
         int added = 0, removed = 0;
@@ -578,30 +663,23 @@ public sealed class DirectoryService(Db db, SettingsService settings, LdapConnec
                 var (ad, rm) = await ReplaceMembers(gid, await UsersOf(members.Where(m => !dnToGroup.ContainsKey(m))));
                 added += ad; removed += rm;
                 var children = members.Where(dnToGroup.ContainsKey).Select(m => dnToGroup[m]).Where(c => c != gid).ToHashSet();
-                await db.Exec("delete from iam.group_groups where parent_id = @gid and child_id <> all(@children)", new { gid, children = children.ToArray() }, ct);
-                foreach (var child in children)
-                {
-                    // directory nesting can be cyclic; Raval's cannot
-                    var cycle = await db.Scalar<bool>("""
-                        with recursive d(id) as (select @child::uuid union select gg.child_id from iam.group_groups gg join d on gg.parent_id = d.id)
-                        select exists(select 1 from d where id = @gid)
-                        """, new { child, gid }, ct);
-                    if (cycle) { problems.Add($"حلقه در عضویت گروه‌های دامنه نادیده گرفته شد: {e.Dn}"); continue; }
-                    await db.Exec("insert into iam.group_groups (parent_id, child_id) values (@gid, @child) on conflict do nothing", new { gid, child }, ct);
-                }
+                await Nest(gid, children, e.Dn);
             }
             var gone = 0;
             if (entries.Count > 0)
             {
-                var ids = (await db.Query<Guid>("""
-                    update iam.groups set deleted_at = now() where kind = 'ldap' and deleted_at is null and id <> all(@keep) returning id
-                    """, new { keep = dnToGroup.Values.ToArray() }, ct)).ToArray();
-                gone = ids.Length;
-                if (gone > 0)
-                {
-                    await db.Exec("delete from iam.group_members where group_id = any(@ids)", new { ids }, ct);
-                    await db.Exec("delete from iam.group_groups where parent_id = any(@ids) or child_id = any(@ids)", new { ids }, ct);
-                }
+                var ids = (await db.Query<Guid>("select id from iam.groups where kind = 'ldap' and deleted_at is null and id <> all(@keep)",
+                    new { keep = dnToGroup.Values.ToArray() }, ct)).ToArray();
+                if (ids.Length > 0)
+                    await sod.Reporting(UserContext.System(), "directory.groups_removed", async (c, tx, check) =>
+                    {
+                        // separation of duties: their people (and those of the groups nested in them) leave them and the groups
+                        // above them, and what a deny on one withheld comes back
+                        await check.Before([.. await c.QueryAsync<Guid>(tx.Cmd(PeopleUnderSql, new { groups = ids }, ct))], ct);
+                        gone = await c.ExecuteAsync(tx.Cmd("update iam.groups set deleted_at = now() where id = any(@ids) and deleted_at is null", new { ids }, ct));
+                        await c.ExecuteAsync(tx.Cmd("delete from iam.group_members where group_id = any(@ids)", new { ids }, ct));
+                        await c.ExecuteAsync(tx.Cmd("delete from iam.group_groups where parent_id = any(@ids) or child_id = any(@ids)", new { ids }, ct));
+                    }, ct);
             }
             result["imported"] = new JsonObject { ["found"] = entries.Count, ["created"] = created, ["renamed"] = renamed, ["removed"] = gone };
         }

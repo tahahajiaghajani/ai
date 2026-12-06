@@ -49,7 +49,8 @@ public sealed class IdentityModule : IModule
         services.AddJobHandler<DirectorySyncJob>();
         services.AddRecurringJob(DirectorySyncJob.KindName, Lanes.System, TimeSpan.FromMinutes(15));
 
-        // separation of duties made where nobody checks (the directory's sync, a level's rights edited): as often as the sync
+        // separation of duties: what the directory's sync reported and what was made where nobody checks (a level's rights
+        // edited, a date passing): as often as the sync
         services.AddJobHandler<SodWatchJob>();
         services.AddRecurringJob(SodWatchJob.KindName, Lanes.System, TimeSpan.FromMinutes(15));
 
