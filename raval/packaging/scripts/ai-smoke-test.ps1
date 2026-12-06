@@ -277,8 +277,9 @@ try {
 
     # ----- 3. documents: embeddings, vector search and an answer from the document ------------------------------------
     Write-Step '3. a Persian document is indexed and embedded, found by vector search and asked about (RAG)'
+    # a new library keeps AI off until it is turned on (and its summaries need it)
     $ws = Invoke-Api POST '/api/workspaces' @{ key = 'aismoke'; name = 'آزمون هوش مصنوعی'; description = 'AI smoke test' }
-    $lib = Invoke-Api POST '/api/libraries' @{ workspaceId = (Get-Prop $ws 'id'); key = 'policies'; name = 'آیین‌نامه‌ها'; description = 'AI smoke test'; settings = @{ autoSummary = $true } }
+    $lib = Invoke-Api POST '/api/libraries' @{ workspaceId = (Get-Prop $ws 'id'); key = 'policies'; name = 'آیین‌نامه‌ها'; description = 'AI smoke test'; settings = @{ aiEnabled = $true; autoSummary = $true } }
     $libId = [string](Get-Prop $lib 'id')
     $text = @(
         'آیین‌نامهٔ تسهیلات رفاهی کارکنان بانک',
