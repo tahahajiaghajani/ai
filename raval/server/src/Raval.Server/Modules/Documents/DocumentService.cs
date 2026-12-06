@@ -158,8 +158,8 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         var major = !s.Minor || o.Publish == true;
         var (M, m) = major ? (1, 0) : (0, 1);
         var status = StatusFor(s, major);
-        var id = Guid.CreateVersion7();
-        var vid = Guid.CreateVersion7();
+        var id = Uuid7.New();
+        var vid = Uuid7.New();
         try
         {
             await db.Tx(async (c, tx) =>
@@ -234,7 +234,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             var isMajor = !s.Minor || major == true;
             var (M, m) = isMajor ? (cur.Major + 1, 0) : (cur.Major, cur.Minor + 1);
             var status = StatusFor(s, isMajor);
-            var vid = Guid.CreateVersion7();
+            var vid = Uuid7.New();
             await InsertVersion(tx, vid, documentId, M, m, blob, comment, status, who, restoredFrom, ct);
             var published = status == DocStatus.Published ? vid : d.PublishedVersionId;
             await c.ExecuteAsync(tx.Cmd("""
@@ -581,7 +581,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
             if (d.CheckedOutBy is { } holder && holder != who.User?.Id) await CheckOutRule(c, tx, d, lib.Parsed, who, ct);
             await c.ExecuteAsync(tx.Cmd("""
                 update docs.documents set deleted_at = now(), deleted_by = @by, delete_batch = @batch, checked_out_by = null, checked_out_at = null where id = @documentId
-                """, new { documentId, by = who.User?.Id, batch = Guid.CreateVersion7() }, ct));
+                """, new { documentId, by = who.User?.Id, batch = Uuid7.New() }, ct));
             await audit.Write(who, "documents.deleted", "document", documentId.ToString(), new { d.Name, d.FolderId }, lib.WorkspaceId, tx, ct);
         }, ct);
     }

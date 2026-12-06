@@ -823,6 +823,116 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         finally { app.Clock.Reset(); }
     }
 
+    /// <summary>
+    /// A level tied to the goal or the deadline is due at the same moment as the goal's or the deadline's own job, and engine
+    /// workers take the jobs due at one moment at once (the case lock lets either in first): whichever job runs first, the
+    /// goal or the deadline is recorded before its level — once, with one notice — in the case history, its timeline and
+    /// the audit log.
+    /// </summary>
+    [DbFact]
+    public async Task TheGoalAndTheDeadlineComeBeforeTheirLevelsWhicheverJobRunsFirst()
+    {
+        var boss = await app.CreateUser(Uniq("gl_boss"));
+        var a = await app.CreateUser(Uniq("gl_a"), managerId: boss);
+        var init = await app.CreateUser(Uniq("gl_i"));
+        app.Clock.Frozen = new DateTime(2026, 11, 1, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s1", B.UserTask(a, new
+                {
+                    due = new { duration = "PT4H", goal = "PT2H", businessTime = false },
+                    escalations = new object[]
+                    {
+                        new { on = "goal", label = "هدف: مدیر", action = "notify" },
+                        new { on = "deadline", label = "مهلت: مدیر", action = "notify" },
+                    },
+                }))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}
+                """));
+            var r = await app.Start(p, init);
+            var t = await app.OneTask(r.InstanceId);
+            // the levels' jobs are taken before the goal's and the deadline's own
+            await app.Database.Db.Exec("update core.jobs set run_at = run_at - interval '1 second' where dedupe_key like @k and status = 'queued'",
+                new { k = $"bpm:sla:{t.Id}:esc%" });
+            await app.RunJobs(TimeSpan.FromHours(2));
+            Assert.Equal("at_risk", (await app.OneTask(r.InstanceId)).SlaStatus);
+            await app.RunJobs(TimeSpan.FromHours(2));
+            Assert.Equal("breached", (await app.OneTask(r.InstanceId)).SlaStatus);
+
+            var levels = (await app.Database.Db.Query<string>("""
+                select case when action = 'escalate' then concat_ws('/', data->>'label', data->>'round', data->>'action') else action end
+                from bpm.task_actions where task_id = @id and action in ('sla_goal', 'sla_deadline', 'escalate') order by id
+                """, new { id = t.Id })).ToList();
+            Assert.Equal(["sla_goal", "هدف: مدیر/1/notify", "sla_deadline", "مهلت: مدیر/1/notify"], levels);
+            // one run writes its entries at one time: the timeline keeps them in the order they were written
+            var timeline = (await Q(q => q.Timeline(r.InstanceId, default)))
+                .Where(x => x["type"]?.GetValue<string>() == "action" && x["action"]?.GetValue<string>() is "sla_goal" or "sla_deadline" or "escalate")
+                .Select(x => x["action"]!.GetValue<string>() == "escalate" ? x["data"]!["label"]!.GetValue<string>() : x["action"]!.GetValue<string>())
+                .ToList();
+            Assert.Equal(["sla_goal", "هدف: مدیر", "sla_deadline", "مهلت: مدیر"], timeline);
+            var audited = (await app.Database.Db.Query<string>("""
+                select action from core.audit_log where object_id = @id and action in ('process.task_goal_passed', 'process.task_deadline_passed', 'process.task_escalated') order by id
+                """, new { id = t.Id.ToString() })).ToList();
+            Assert.Equal(["process.task_goal_passed", "process.task_escalated", "process.task_deadline_passed", "process.task_escalated"], audited);
+            var notices = (await app.Database.Db.Query<string>("""
+                select kind from core.notifications where user_id = @a and link = @l and kind in ('task.at_risk', 'task.overdue') order by created_at, id
+                """, new { a, l = $"/tasks/{t.Id}" })).ToList();
+            Assert.Equal(["task.at_risk", "task.overdue"], notices);
+            Assert.Equal(2, await app.Database.Db.Scalar<long>(
+                "select count(*) from core.notifications where user_id = @boss and kind = 'task.escalated' and link = @l", new { boss, l = $"/tasks/{t.Id}" }));
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    /// <summary>
+    /// A goal as late as the deadline (a decision table may give one; it is never later) has its job due at the same moment
+    /// as the deadline's, for a step and for the case alike: whichever runs first, the goal passes before the deadline —
+    /// both recorded, in turn, each with its notice.
+    /// </summary>
+    [DbFact]
+    public async Task AGoalAsLateAsTheDeadlinePassesFirstWhicheverJobRunsFirst()
+    {
+        var a = await app.CreateUser(Uniq("gd_a"));
+        var init = await app.CreateUser(Uniq("gd_i"));
+        app.Clock.Frozen = new DateTime(2026, 11, 1, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            var due = new { duration = "PT4H", goal = "PT4H", businessTime = false };
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s1", B.UserTask(a, new { due }))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}
+                """), settings: new { due });
+            var r = await app.Start(p, init);
+            var t = await app.OneTask(r.InstanceId);
+            var inst = await app.Instance(r.InstanceId);
+            Assert.Equal(t.DueAt, t.WarnAt);
+            Assert.Equal(inst.DueAt, inst.WarnAt);
+            // the deadlines' jobs are taken before the goals'
+            Assert.Equal(2, await app.Database.Db.Exec("update core.jobs set run_at = run_at - interval '1 second' where dedupe_key in (@step, @whole) and status = 'queued'",
+                new { step = $"bpm:sla:{t.Id}:due", whole = $"bpm:isla:{r.InstanceId}:due" }));
+            await app.RunJobs(TimeSpan.FromHours(4));
+            Assert.Equal("breached", (await app.OneTask(r.InstanceId)).SlaStatus);
+            Assert.Equal("breached", (await app.Instance(r.InstanceId)).SlaStatus);
+
+            var passed = (await app.Database.Db.Query<(Guid? Task, string Action)>("""
+                select task_id, action from bpm.task_actions where instance_id = @id and action in ('sla_goal', 'sla_deadline') order by id
+                """, new { id = r.InstanceId })).ToList();
+            Assert.Equal(["sla_goal", "sla_deadline"], passed.Where(x => x.Task == t.Id).Select(x => x.Action));
+            Assert.Equal(["sla_goal", "sla_deadline"], passed.Where(x => x.Task is null).Select(x => x.Action));
+            var audited = (await app.Database.Db.Query<string>("""
+                select action from core.audit_log where object_id in (@task, @inst)
+                  and action in ('process.task_goal_passed', 'process.task_deadline_passed', 'process.instance_goal_passed', 'process.instance_deadline_passed')
+                order by id
+                """, new { task = t.Id.ToString(), inst = r.InstanceId.ToString() })).ToList();
+            Assert.Equal(["process.task_goal_passed", "process.task_deadline_passed"], audited.Where(x => x.StartsWith("process.task_")));
+            Assert.Equal(["process.instance_goal_passed", "process.instance_deadline_passed"], audited.Where(x => x.StartsWith("process.instance_")));
+            var notices = (await app.Database.Db.Query<string>("""
+                select kind from core.notifications where user_id = @a and link = @l and kind in ('task.at_risk', 'task.overdue') order by created_at, id
+                """, new { a, l = $"/tasks/{t.Id}" })).ToList();
+            Assert.Equal(["task.at_risk", "task.overdue"], notices);
+        }
+        finally { app.Clock.Reset(); }
+    }
+
     [DbFact]
     public async Task AnInformationPauseShiftsEscalationsInsteadOfRepeatingThem()
     {

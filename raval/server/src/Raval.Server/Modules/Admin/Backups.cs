@@ -36,7 +36,7 @@ public sealed class BackupService(Db db, RavalOptions options, SettingsService s
         var s = await settings.Get<BackupSettings>(ct);
         var folder = Folder(s);
         Directory.CreateDirectory(folder);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var local = Jalali.ToTehran(DateTime.UtcNow);
         var (jy, jm, jd) = Jalali.Parts(DateTime.UtcNow);
         var name = $"raval-{jy:0000}{jm:00}{jd:00}-{local:HHmmss}.dump";

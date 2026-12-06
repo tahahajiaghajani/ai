@@ -202,6 +202,9 @@ public sealed class RuleRunner(
             return new Outcome("failed", null, conditionError, []);
         }
         var ev = await LoadEvent(run.EventKey, run.ActorId, ct);
+        // a problem this run records for the whole rule names its fields as the form labels them, never as the record's
+        // own version does: the runs of many records end in any order and the rules list keeps the last one's
+        var labels = await forms.Labels(form, current, RuleContext.FieldKeys(condition, rule.Def), ct);
         var x = new Exec { Dry = false, RunId = run.Id, Depth = run.Depth, Rule = rule };
         RuleContext? ctx = null;
         Outcome? skipped = null;
@@ -224,10 +227,9 @@ public sealed class RuleRunner(
                     skipped = Outcome.Skip(SkipCodes.NoAccess, "نویسندهٔ قاعده به این رکورد دسترسی ندارد؛ کاری انجام نشد.");
                     return;
                 }
-                ctx = await Context(tx, rule, form, current, row, who, ev, ct);
+                ctx = await Context(tx, rule, form, current, row, who, ev, ct, labels);
                 // fields the form no longer has read as false (as in a schedule's SQL): the rules list says so
-                var c0 = ctx;
-                missing = RuleContext.MissingFieldsWarning(condition, current, k => c0.Field(k)?.Label);
+                missing = RuleContext.MissingFieldsWarning(condition, current, k => labels.GetValueOrDefault(k));
                 // the event as the identity may know it: not a change of fields hidden from it
                 if (ctx.TriggerOnHiddenField(rule.Def) is { } problem) { skipped = new Outcome(Discarded, null, problem, []); return; }
                 if (ctx.OnlyHiddenChanges(rule.Def) is { } hidden) { skipped = Outcome.Skip(SkipCodes.NoAccess, hidden); return; }
@@ -298,7 +300,7 @@ public sealed class RuleRunner(
         {
             // internal comments trigger no rule (Dispatcher): the latest public one stands in for the event
             var cid = await db.Scalar<Guid?>("""
-                select id from forms.record_comments where record_id = @recordId and deleted_at is null and visibility = 'public' order by created_at desc limit 1
+                select id from forms.record_comments where record_id = @recordId and deleted_at is null and visibility = 'public' order by created_at desc, id desc limit 1
                 """, new { recordId }, ct);
             eventKey = cid is { } c0 ? "c:" + c0 : "m:dry";
             triggerMatched = cid is not null;
@@ -418,7 +420,7 @@ public sealed class RuleRunner(
     }
 
     private async Task<RuleContext> Context(NpgsqlTransaction tx, RuleRow rule, FormRow form, ParsedSchema current, RecordRow row, UserContext who, EventData ev,
-        CancellationToken ct)
+        CancellationToken ct, IReadOnlyDictionary<string, string>? labels = null)
     {
         var schema = await forms.Version(form.Id, row.FormVersion, ct, tx) ?? current;
         var canSensitive = who.IsSystem || (await forms.RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ViewSensitive);
@@ -438,6 +440,7 @@ public sealed class RuleRunner(
             Changes = ev.Changes, ActorId = ev.ActorId, CommentBody = ev.Comment,
             PublicUrl = (await settings.Get<GeneralSettings>(ct)).PublicUrl, Names = names,
             Status = row.Status, OwnerId = row.OwnerId, RecordVersion = row.Version,
+            Labels = labels ?? new Dictionary<string, string>(),
         };
     }
 
@@ -666,7 +669,7 @@ public sealed class RuleRunner(
             throw ApiException.Forbidden("نویسندهٔ قاعده اجازهٔ نوشتن نظر روی این رکورد را ندارد.");
         if (!x.Dry)
         {
-            var id = Guid.CreateVersion7();
+            var id = Uuid7.New();
             await tx.Connection!.ExecuteAsync(tx.Cmd("insert into forms.record_comments (id, record_id, author_id, body) values (@id, @record, @author, @body)",
                 new { id, record = ctx.Record.Id, author = ctx.Who.User?.Id ?? ctx.Rule.OwnerId, body }, ct));
             await tx.Connection!.ExecuteAsync(tx.Cmd("""

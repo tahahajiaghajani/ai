@@ -162,13 +162,14 @@ public sealed class JobWorker(
     private async Task<List<Claimed>> Claim(string lane, int n, bool bulk, CancellationToken ct)
     {
         await using var c = await db.OpenAsync(ct);
+        // jobs due at the same moment are taken in the order they were queued (ids grow in that order, Uuid7)
         return (await c.QueryAsync<Claimed>(new CommandDefinition("""
             with cand as (
               select id, priority, run_at,
-                     row_number() over (partition by owner_id order by priority desc, run_at) as rn
+                     row_number() over (partition by owner_id order by priority desc, run_at, id) as rn
               from core.jobs
               where lane = @lane and status = 'queued' and run_at <= now() and (@bulk or priority >= 0)
-              order by priority desc, run_at
+              order by priority desc, run_at, id
               limit 200
             ), pick as (
               -- the status is checked again here: under the row lock PostgreSQL re-evaluates only this query's own
@@ -176,7 +177,7 @@ public sealed class JobWorker(
               -- statement's snapshot is skipped instead of being set back to running
               select j.id from core.jobs j join cand on cand.id = j.id
               where j.status = 'queued' and j.run_at <= now()
-              order by cand.rn, cand.priority desc, cand.run_at
+              order by cand.rn, cand.priority desc, cand.run_at, cand.id
               limit @n
               for update of j skip locked
             )

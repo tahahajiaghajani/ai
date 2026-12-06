@@ -234,7 +234,7 @@ public sealed partial class ProcessEngine(
             ? model.Nodes.GetValueOrDefault(sid) ?? throw ApiException.BadRequest("رویداد شروع پیدا نشد.")
             : model.NoneStarts(null).FirstOrDefault() ?? throw ApiException.BadRequest("این فرایند با پیام یا زمان‌بندی آغاز می‌شود و شروع دستی ندارد.");
         var data = input.Data ?? [];
-        var instanceId = Guid.CreateVersion7();
+        var instanceId = Uuid7.New();
         var userId = who.User?.Id;
         // the start form is looked up before the transaction: from its save on, the form's numbering counter stays locked until commit
         var formKey = start.Obj("form")?["key"].S();
@@ -269,7 +269,7 @@ public sealed partial class ProcessEngine(
             return inst.Row.Number;
         }, ct);
         Guid? task = userId is { } uid
-            ? await db.Scalar<Guid?>("select id from bpm.tasks where instance_id = @instanceId and assignee_id = @uid and status = 'open' order by created_at limit 1", new { instanceId, uid }, ct)
+            ? await db.Scalar<Guid?>("select id from bpm.tasks where instance_id = @instanceId and assignee_id = @uid and status = 'open' order by created_at, id limit 1", new { instanceId, uid }, ct)
             : null;
         return new StartResult(instanceId, result, task);
     }
@@ -287,7 +287,7 @@ public sealed partial class ProcessEngine(
         var next = await db.Scalar<Guid?>("""
             select t.id from bpm.tasks t join bpm.instances i on i.id = t.instance_id
             where i.root_instance_id = (select root_instance_id from bpm.instances where id = @instanceId)
-              and t.status = 'open' and t.assignee_id = @me order by t.created_at desc limit 1
+              and t.status = 'open' and t.assignee_id = @me order by t.created_at desc, t.id desc limit 1
             """, new { instanceId, me }, ct);
         return new CompleteResult(instanceId, next);
 
@@ -466,7 +466,7 @@ public sealed partial class ProcessEngine(
             select s.id, s.instance_id, s.token_id, s.node_id, i.process_id, coalesce(i.securable_id, p.securable_id)
             from bpm.subscriptions s join bpm.instances i on i.id = s.instance_id join bpm.processes p on p.id = i.process_id
             where s.kind = 'message' and s.name = @name and s.correlation_key is not distinct from @correlationKey and i.status = 'active'
-            order by s.created_at limit 20
+            order by s.created_at, s.id limit 20
             """, new { name, correlationKey }, ct);
         foreach (var s in subs)
         {
@@ -513,7 +513,7 @@ public sealed partial class ProcessEngine(
         var subs = (await db.Query<(Guid Id, Guid InstanceId, Guid TokenId, string NodeId, Guid SecurableId)>("""
             select s.id, s.instance_id, s.token_id, s.node_id, coalesce(i.securable_id, p.securable_id)
             from bpm.subscriptions s join bpm.instances i on i.id = s.instance_id join bpm.processes p on p.id = i.process_id
-            where s.kind = 'signal' and s.name = @name and i.status = 'active' order by s.created_at limit 5000
+            where s.kind = 'signal' and s.name = @name and i.status = 'active' order by s.created_at, s.id limit 5000
             """, new { name }, ct)).ToList();
         var count = 0;
         foreach (var g in subs.GroupBy(s => s.InstanceId))
@@ -733,12 +733,15 @@ public sealed partial class ProcessEngine(
                 var status = kind == "idue" ? Sla.Breached : Sla.AtRisk;
                 if (Sla.Rank(status) > Sla.Rank(inst.Row.SlaStatus)) { inst.Row.SlaStatus = status; inst.Dirty = true; }
                 // the case passing its goal or deadline is a level of its own in the case history and the audit log, once
-                // (a resumed case plans the job again; a task's breach raises the case's status without being this level)
-                var level = kind == "idue" ? "deadline" : "goal";
-                if (!await run.C.ExecuteScalarAsync<bool>(run.Tx.Cmd("""
-                    select exists(select 1 from bpm.task_actions where instance_id = @instanceId and task_id is null and action = @action)
-                    """, new { instanceId, action = "sla_" + level }, ct)))
-                    await SlaLevel(run, inst, null, level, ct);
+                // (a resumed case plans the job again; a task's breach raises the case's status without being this level),
+                // and in turn: the goal is never later than the deadline, whose job records it first when the goal's own job,
+                // due at the same moment (both came due while the case was suspended), has not run yet — it may run after
+                string[] levels = kind != "idue" ? ["goal"] : inst.Row.WarnAt is null ? ["deadline"] : ["goal", "deadline"];
+                foreach (var level in levels)
+                    if (!await run.C.ExecuteScalarAsync<bool>(run.Tx.Cmd("""
+                        select exists(select 1 from bpm.task_actions where instance_id = @instanceId and task_id is null and action = @action)
+                        """, new { instanceId, action = "sla_" + level }, ct)))
+                        await SlaLevel(run, inst, null, level, ct);
                 return true;
             }, ct);
             return JobOutcome.Done();
@@ -758,19 +761,32 @@ public sealed partial class ProcessEngine(
             {
                 foreach (var u in await run.NoticeHolders(task)) await run.Notify(u, type, title, ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
             }
+            // the goal and the deadline pass once each and in turn, whichever job comes to them first: jobs due at one moment
+            // (a goal as late as the deadline, both come due while the task waited, a level tied to them) may run in any
+            // order — engine workers take them at once and the case lock lets either in first — so the deadline passes the
+            // goal first (it is never later) and a level tied to either passes it first (see "escalate")
+            async Task GoalPassed()
+            {
+                if (task.SlaStatus != Sla.OnTrack) return;
+                await SetTaskSla(run, inst, task, Sla.AtRisk, ct);
+                await Tell("task.at_risk", $"مهلت «{task.Name}» رو به پایان است");
+                await SlaLevel(run, inst, task, "goal", ct);
+            }
+            async Task DeadlinePassed()
+            {
+                if (task.SlaStatus == Sla.Breached) return;
+                if (task.WarnAt is not null) await GoalPassed();
+                await SetTaskSla(run, inst, task, Sla.Breached, ct);
+                await Tell("task.overdue", $"مهلت «{task.Name}» گذشت");
+                await SlaLevel(run, inst, task, "deadline", ct);
+            }
             switch (kind)
             {
                 case "warn":
-                    if (task.SlaStatus != Sla.OnTrack) break;
-                    await SetTaskSla(run, inst, task, Sla.AtRisk, ct);
-                    await Tell("task.at_risk", $"مهلت «{task.Name}» رو به پایان است");
-                    await SlaLevel(run, inst, task, "goal", ct);
+                    await GoalPassed();
                     break;
                 case "due":
-                    if (task.SlaStatus == Sla.Breached) break;
-                    await SetTaskSla(run, inst, task, Sla.Breached, ct);
-                    await Tell("task.overdue", $"مهلت «{task.Name}» گذشت");
-                    await SlaLevel(run, inst, task, "deadline", ct);
+                    await DeadlinePassed();
                     break;
                 case "remind":
                 {
@@ -787,8 +803,22 @@ public sealed partial class ProcessEngine(
                     break;
                 }
                 case "escalate":
-                    await Escalate(run, inst, task, payload["index"].I() ?? 0, Math.Max(1, payload["round"].I() ?? 1), ct);
+                {
+                    var index = payload["index"].I() ?? 0;
+                    // a level tied to the goal or the deadline comes after it, in the case history and the audit log: its
+                    // own job is due at the same moment (or before) but may run after this one, and then finds it done
+                    switch (EngineRun.Escalation(task, index) is { } level ? Linter.EscalationOn(level) : null)
+                    {
+                        case "goal" when task.WarnAt is not null:
+                            await GoalPassed();
+                            break;
+                        case "deadline" or "pastDeadline" when task.DueAt is not null:
+                            await DeadlinePassed();
+                            break;
+                    }
+                    await Escalate(run, inst, task, index, Math.Max(1, payload["round"].I() ?? 1), ct);
                     break;
+                }
             }
             return true;
         }, ct);

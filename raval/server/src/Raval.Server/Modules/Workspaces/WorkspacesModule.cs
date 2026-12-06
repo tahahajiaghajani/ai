@@ -62,7 +62,7 @@ public sealed class WorkspacesModule : IModule
         {
             await access.DemandGlobal(who, Perm.CreateWorkspaces, ct);
             Validate(input);
-            var id = Guid.CreateVersion7();
+            var id = Uuid7.New();
             await db.Tx(async (c, tx) =>
             {
                 var sid = await securables.Create(tx, "workspace", WellKnown.SystemSecurable, input.Name, who.Id, id, ct: ct);

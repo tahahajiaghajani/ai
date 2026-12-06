@@ -52,7 +52,7 @@ public sealed class RuleStore(Db db, AccessService access, Securables securables
     {
         var (v, errors) = await validator.Validate(who, input, null, ct);
         if (v is null) throw ApiException.Validation(errors, "قاعده کامل یا درست نیست.");
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await WorkspaceGuard.RequireWritable(tx, v.WorkspaceId, ct);

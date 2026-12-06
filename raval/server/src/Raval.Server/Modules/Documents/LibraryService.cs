@@ -108,7 +108,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var settings = ValidateSettings(input.Settings);
         if (await db.Scalar<bool>("select exists(select 1 from docs.libraries where key = @key and deleted_at is null)", new { key = input.Key }, ct))
             throw ApiException.Validation(new Dictionary<string, string[]> { ["key"] = ["این کلید پیش‌تر استفاده شده است."] });
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await WorkspaceGuard.RequireWritable(tx, ws.Id, ct);
@@ -198,7 +198,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var name = CleanName(input.Name, "نام پوشه");
         FolderRow? parent = input.ParentId is { } pid ? await Folder(pid, libraryId, ct) : null;
         await access.Demand(who, await docAccess.FolderSecurable(parent?.Id, lib, ct), Perm.AddItems, ct, "برای ساخت پوشه در اینجا دسترسی «افزودن» لازم است.");
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await RequireWritable(tx, lib, ct);
@@ -426,7 +426,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             where @id = any(f.path) and d.deleted_at is null and d.checked_out_by is not null and d.checked_out_by <> @me limit 1
             """, new { id, me = who.User?.Id ?? Guid.Empty }, ct);
         if (locked is not null) throw ApiException.Conflict($"سندی در این پوشه در اختیار «{locked}» است.", "checked_out");
-        var batch = Guid.CreateVersion7();
+        var batch = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await RequireWritable(tx, lib, ct);

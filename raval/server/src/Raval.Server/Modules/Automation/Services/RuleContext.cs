@@ -54,6 +54,16 @@ public sealed partial class RuleContext
 
     public FieldDef? Field(string key) => Schema.Field(key) ?? Current.Field(key);
 
+    /// <summary>The labels people know the rule's fields by — in the form's current version, else in the newest version
+    /// that had the field (<see cref="FormsBridge.Labels"/>) — so the problems a run records for the whole rule name its
+    /// fields alike whichever record the run was for: runs of many records end in any order, and the rules list keeps
+    /// the last one's.</summary>
+    public IReadOnlyDictionary<string, string> Labels { get; init; } = new Dictionary<string, string>();
+
+    /// <summary>A field as a problem of the rule names it (<see cref="Labels"/>; without them — a dry run, about its one
+    /// record — as the record's version or the current one labels it, else its key).</summary>
+    public string LabelOf(string key) => Labels.TryGetValue(key, out var l) ? l : Field(key)?.Label is { Length: > 0 } own ? own : key;
+
     /// <summary>The definition that makes the field sensitive — of the record's version or of the current one (null: not sensitive).</summary>
     public FieldDef? SensitiveDef(string key) =>
         Schema.Field(key) is { Sensitive: true } f ? f : Current.Field(key) is { Sensitive: true } cf ? cf : null;
@@ -98,13 +108,15 @@ public sealed partial class RuleContext
         {
             case TriggerTypes.Status when t.StatusField != "$status":
                 return Field(t.StatusField) is { } f && Invisible(f)
-                    ? $"محرک قاعده روی فیلد «{f.Label}» است که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
+                    ? $"محرک قاعده روی فیلد «{LabelOf(t.StatusField)}» است که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
                     : null;
             case TriggerTypes.Updated when t.Fields.Count > 0:
             {
                 var keys = Changes?.Select(x => x.Key).Where(t.Fields.Contains).ToList() ?? [];
+                // named: the watched fields whose changes are hidden from the identity — not those this event changed, so
+                // the rule's problem reads the same whichever of its runs recorded it last
                 return keys.Count > 0 && !keys.Any(ChangeVisible)
-                    ? $"محرک قاعده تغییر {string.Join("، ", keys.Select(k => $"«{Field(k)?.Label ?? k}»"))} را می‌پاید که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
+                    ? $"محرک قاعده تغییر {string.Join("، ", t.Fields.Where(k => !ChangeVisible(k)).Select(k => $"«{LabelOf(k)}»"))} را می‌پاید که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
                     : null;
             }
             default:
@@ -223,20 +235,32 @@ public sealed partial class RuleContext
         return Field(key) is { } f && Invisible(f) ? False.DeepClone() : o.DeepClone();
     }
 
+    /// <summary>The field keys the condition's leaves read, in their order.</summary>
+    private static IEnumerable<string> ConditionKeys(JsonNode? c)
+    {
+        if (c is not JsonObject o) return [];
+        if (o["all"] is JsonArray all) return all.SelectMany(ConditionKeys);
+        if (o["any"] is JsonArray any) return any.SelectMany(ConditionKeys);
+        if (o.ContainsKey("not")) return ConditionKeys(o["not"]);
+        return LeafKey(Js.Str(o, "field") ?? "") is { } key ? [key] : [];
+    }
+
+    /// <summary>The form fields a rule names: its condition's leaves and its trigger's fields.</summary>
+    public static HashSet<string> FieldKeys(JsonNode? condition, TriggerDef trigger)
+    {
+        var keys = new HashSet<string>(ConditionKeys(condition), StringComparer.Ordinal);
+        if (trigger.StatusField != "$status") keys.Add(trigger.StatusField);
+        keys.UnionWith(trigger.Fields);
+        return keys;
+    }
+
     /// <summary>The rule-level warning when the condition names fields the form (its current version) no longer has —
-    /// their leaves are false — or null.</summary>
+    /// their leaves are false — or null. <paramref name="label"/> names a field (null: by its key): a run passes the labels
+    /// the form's versions give (<see cref="Labels"/>), never the record's own version's, so every run of the rule warns
+    /// alike.</summary>
     public static string? MissingFieldsWarning(JsonNode? condition, ParsedSchema current, Func<string, string?> label)
     {
-        var missing = new List<string>();
-        void Walk(JsonNode? c)
-        {
-            if (c is not JsonObject o) return;
-            if (o["all"] is JsonArray all) { foreach (var x in all) Walk(x); return; }
-            if (o["any"] is JsonArray any) { foreach (var x in any) Walk(x); return; }
-            if (o.ContainsKey("not")) { Walk(o["not"]); return; }
-            if (LeafKey(Js.Str(o, "field") ?? "") is { } key && current.Field(key) is null && !missing.Contains(key)) missing.Add(key);
-        }
-        Walk(condition);
+        var missing = ConditionKeys(condition).Where(k => current.Field(k) is null).Distinct(StringComparer.Ordinal).ToList();
         return missing.Count == 0 ? null
             : $"شرط قاعده از {string.Join("، ", missing.Select(k => $"«{label(k) ?? k}»"))} استفاده می‌کند که دیگر در فرم نیست؛ آن بخش از شرط هرگز برقرار نیست. شرط قاعده را اصلاح کنید.";
     }

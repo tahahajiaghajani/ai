@@ -186,7 +186,7 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
             if (input.Query!.ViewId is { } viewId) selection["viewId"] = viewId.ToString();
         }
 
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             // one start at a time per person, counted inside the transaction that adds it: starts sent together (a double

@@ -34,6 +34,31 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security,
     public async Task<ParsedSchema?> Version(Guid formId, int version, CancellationToken ct, NpgsqlTransaction? tx = null) =>
         (await forms.Version(formId, version, ct, tx))?.Parsed;
 
+    /// <summary>The names people know these fields by: the label of the form's current version, else of the newest other
+    /// published version that has the field (one removed since), else the key — the same whichever record's version is at
+    /// hand. Older versions are read only for fields the current one lacks (versions never change: cached).</summary>
+    public async Task<Dictionary<string, string>> Labels(FormRow form, ParsedSchema current, IEnumerable<string> keys, CancellationToken ct)
+    {
+        var labels = new Dictionary<string, string>(StringComparer.Ordinal);
+        static string Name(FieldDef f, string key) => string.IsNullOrWhiteSpace(f.Label) ? key : f.Label;
+        foreach (var k in keys) labels[k] = current.Field(k) is { } f ? Name(f, k) : k;
+        var wanted = labels.Keys.Where(k => current.Field(k) is null).ToHashSet(StringComparer.Ordinal);
+        if (wanted.Count == 0) return labels;
+        var versions = await db.Query<int>("select version from forms.form_versions where form_id = @id order by version desc", new { id = form.Id }, ct);
+        foreach (var v in versions)
+        {
+            if (v == form.CurrentVersion || await forms.Version(form.Id, v, ct) is not { } version) continue;
+            foreach (var k in wanted.ToList())
+                if (version.Parsed.Field(k) is { } f)
+                {
+                    labels[k] = Name(f, k);
+                    wanted.Remove(k);
+                }
+            if (wanted.Count == 0) break;
+        }
+        return labels;
+    }
+
     public async Task<RecordRow?> Record(Guid id, NpgsqlTransaction? tx, bool lockRow, CancellationToken ct)
     {
         var sql = $"select {RecordStore.Cols} from forms.records r where r.id = @id{(lockRow ? " for update" : "")}";

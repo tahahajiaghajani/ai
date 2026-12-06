@@ -85,8 +85,8 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
         var result = await retriever.Search(who, retrievalQuery, scope, Math.Clamp(s.RagContextChunks, 1, 20), forAi: true, AiPriority.Interactive, ct);
 
         // conversation and question are stored before the answer streams
-        var convId = conv?.Id ?? Guid.CreateVersion7();
-        var questionId = Guid.CreateVersion7();
+        var convId = conv?.Id ?? Uuid7.New();
+        var questionId = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             if (conv is null)
@@ -287,7 +287,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
     private async Task<Guid> Save(UserContext who, Guid convId, string text, string mode, List<JsonObject> citations, List<Source> sources,
         string? model, int? tokensIn, int? tokensOut, string question)
     {
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var passages = new JsonArray(sources.Select(x => (JsonNode)new JsonObject
         {
             ["n"] = x.N, ["chunkId"] = x.P.ChunkId, ["documentId"] = x.P.DocumentId, ["versionId"] = x.P.VersionId,

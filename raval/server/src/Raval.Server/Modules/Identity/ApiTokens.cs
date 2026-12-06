@@ -160,7 +160,7 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
             await access.DemandContains(who, target, ct);
         }
         var token = "rv_" + Tokens.New();
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""

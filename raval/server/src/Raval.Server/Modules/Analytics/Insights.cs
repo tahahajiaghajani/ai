@@ -37,7 +37,7 @@ public sealed class InsightStore(Db db, AccessService access)
                     values (@id, @kind, @scope, @sec, @title, @body, @data, @severity, now() + @valid, @fp)
                     """, new
                 {
-                    id = Guid.CreateVersion7(), kind = d.Kind, scope = new Jsonb(d.Scope), sec = d.SecurableId, title = d.Title, body = d.Body,
+                    id = Uuid7.New(), kind = d.Kind, scope = new Jsonb(d.Scope), sec = d.SecurableId, title = d.Title, body = d.Body,
                     data = new Jsonb(d.Data), severity = d.Severity, valid = d.ValidFor, fp = d.Fingerprint,
                 }, ct));
             }

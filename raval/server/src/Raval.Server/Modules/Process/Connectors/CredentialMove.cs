@@ -201,7 +201,7 @@ public sealed partial class CredentialMove(Db db, Securables securables, AuditSe
             var secrets = new JsonObject();
             if (user is not null) secrets["password"] = protector.Protect(password ?? "");
             if (values.Count > 0) secrets["values"] = new JsonObject(values.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)protector.Protect(kv.Value))));
-            var id = Guid.CreateVersion7();
+            var id = Uuid7.New();
             var title = $"{host} (منتقل‌شده از مدل‌ها)";
             var sid = await owner.Secure.Create(tx, "connection", WellKnown.SystemSecurable, title, null, null, ct: ct);
             await c.ExecuteAsync(tx.Cmd("update iam.securables set inherits = false, acl_id = @sid where id = @sid", new { sid }, ct));

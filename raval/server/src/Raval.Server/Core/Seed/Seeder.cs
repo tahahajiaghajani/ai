@@ -36,7 +36,7 @@ public static class Seeder
                 insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, reason)
                 select @id, @root, 'everyone', null, @lvl, 'پیش‌فرض: جستجوی همکاران'
                 where not exists (select 1 from iam.role_assignments where securable_id = @root and principal_type = 'everyone' and permission_level_id = @lvl)
-                """, new { id = Guid.CreateVersion7(), root = WellKnown.SystemSecurable, lvl = BuiltinLevels.Member.Id }, ct));
+                """, new { id = Uuid7.New(), root = WellKnown.SystemSecurable, lvl = BuiltinLevels.Member.Id }, ct));
 
             await c.ExecuteAsync(tx.Cmd("""
                 insert into iam.org_units (id, parent_id, name, code, kind, path, sort)
@@ -60,7 +60,7 @@ public static class Seeder
                 await c.ExecuteAsync(tx.Cmd("""
                     insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, reason)
                     values (@id, @sid, 'everyone', null, @lvl, 'پیش‌فرض فضای عمومی')
-                    """, new { id = Guid.CreateVersion7(), sid = DefaultWorkspaceSecurable, lvl = BuiltinLevels.Submit.Id }, ct));
+                    """, new { id = Uuid7.New(), sid = DefaultWorkspaceSecurable, lvl = BuiltinLevels.Submit.Id }, ct));
             }
 
             // fixed solar holidays of this and next Jalali year (lunar ones are added each year by the administrator)

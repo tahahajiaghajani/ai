@@ -631,7 +631,7 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
                 var attrs = d.Attributes?.DeepClone().AsObject();
                 if (r.Action == "create")
                 {
-                    var id = Guid.CreateVersion7();
+                    var id = Uuid7.New();
                     string? hash = passwords.TryGetValue(r.Row, out var pw) ? pw.Hash : null;
                     await c.ExecuteAsync(tx.Cmd("""
                         insert into iam.users (id, username, display_name, email, mobile, national_code, employee_no, title, org_unit_id, source,

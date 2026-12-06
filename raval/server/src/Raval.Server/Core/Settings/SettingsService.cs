@@ -92,8 +92,8 @@ public sealed class SettingsService(Db db, IServiceProvider services)
                 insert into core.settings_history (id, key, value, changed_at)
                 select @id, @key, @value, coalesce((select updated_at from core.settings where key = @key), now())
                 where not exists (select 1 from core.settings_history where key = @key)
-                """, new { id = Guid.CreateVersion7(), key, value = new Jsonb(HistoryJson(t, before)) }, ct);
-            version = Guid.CreateVersion7();
+                """, new { id = Uuid7.New(), key, value = new Jsonb(HistoryJson(t, before)) }, ct);
+            version = Uuid7.New();
             await db.Exec("""
                 insert into core.settings_history (id, key, value, changed_at, changed_by, restored_from, changes)
                 values (@version, @key, @value, now(), @by, @restoredFrom, @changes)

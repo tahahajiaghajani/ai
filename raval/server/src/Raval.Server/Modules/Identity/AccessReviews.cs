@@ -166,7 +166,7 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
         }
         if (items.Count == 0) throw ApiException.BadRequest("چیزی برای بازبینی نیست.");
 
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
@@ -181,7 +181,7 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
                 await c.ExecuteAsync(tx.Cmd("""
                     insert into iam.access_review_items (id, review_id, assignment_id, snapshot, principal_type, principal_id)
                     values (@iid, @id, @a, @snap, @pt, @pid)
-                    """, new { iid = Guid.CreateVersion7(), id, a = i.AssignmentId, snap = new Jsonb(i.Snapshot), pt = i.PrincipalType, pid = i.PrincipalId }, ct));
+                    """, new { iid = Uuid7.New(), id, a = i.AssignmentId, snap = new Jsonb(i.Snapshot), pt = i.PrincipalType, pid = i.PrincipalId }, ct));
             await audit.Log(who, "access_review.created", "access_review", id.ToString(), new { name, kind, securableId, groupId, reviewer = reviewer.Id, due, items = items.Count }, tx: tx, ct: ct);
             await notifier.Add(tx, Notice.Of(reviewer.Id, "access.review", "بازبینی دسترسی به شما سپرده شد",
                 $"«{name}» با {PersianText.ToPersianDigits(items.Count.ToString())} مورد، مهلت {Jalali.Format(due, false, true)}.", $"/my-access?tab=reviews&review={id}", new { review = id }), ct);

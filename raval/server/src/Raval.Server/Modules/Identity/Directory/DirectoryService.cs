@@ -324,7 +324,7 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
 
             if (cur is null)
             {
-                var id = Guid.CreateVersion7();
+                var id = Uuid7.New();
                 await c.ExecuteAsync(tx.Cmd("""
                     insert into iam.users (id, username, display_name, email, mobile, national_code, employee_no, title, org_unit_id, manager_id, source,
                       external_id, directory_dn, status, status_reason, status_changed_at, attributes, last_synced_at)
@@ -407,7 +407,7 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
     {
         var s = await settings.Get<DirectorySettings>(ct);
         if (!s.Enabled || string.IsNullOrWhiteSpace(s.Host)) throw ApiException.BadRequest("اتصال به Active Directory فعال نیست.");
-        var runId = Guid.CreateVersion7();
+        var runId = Uuid7.New();
         await db.Exec("insert into iam.directory_sync_runs (id, trigger, triggered_by) values (@runId, @trigger, @by)", new { runId, trigger, by }, ct);
         var sw = Stopwatch.StartNew();
         var stats = new JsonObject();
@@ -555,7 +555,7 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
                     ? $"{name} (دامنه)" : name;
                 if (existing.Id == Guid.Empty)
                 {
-                    var id = Guid.CreateVersion7();
+                    var id = Uuid7.New();
                     await db.Exec("""
                         insert into iam.groups (id, name, description, kind, external_id, directory_dn, last_synced_at, updated_at)
                         values (@id, @finalName, @d, 'ldap', @ext, @dn, now(), now())

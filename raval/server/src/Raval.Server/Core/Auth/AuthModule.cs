@@ -452,7 +452,7 @@ public sealed class AuthModule : IModule
         if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrWhiteSpace(req.DisplayName)) errors.Add("نام کاربری و نام نمایشی لازم است.");
         if (errors.Count > 0 || req.Username is null || req.DisplayName is null || req.Password is null)
             throw ApiException.Validation(new Dictionary<string, string[]> { ["password"] = [.. errors] });
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var hash = await PasswordHasher.HashAsync(req.Password, ct);
         await db.Tx(async (c, tx) =>
         {

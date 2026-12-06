@@ -170,7 +170,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         var schema = input.Schema ?? new JsonObject { ["components"] = new JsonArray() };
         if (schema["components"] is not JsonArray) schema["components"] = new JsonArray();
         StaticHtml.CleanSchema(schema);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await WorkspaceGuard.RequireWritable(tx, ws.Id, ct);

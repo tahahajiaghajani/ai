@@ -78,7 +78,7 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
             }
             var info = new BlobInfo
             {
-                Id = Guid.CreateVersion7(), Sha256 = sha, Size = size, ContentType = Mime(ext),
+                Id = Uuid7.New(), Sha256 = sha, Size = size, ContentType = Mime(ext),
                 FileName = fileName, StoragePath = rel, ScanStatus = scan, CreatedBy = userId, CreatedAt = DateTime.UtcNow,
             };
             await db.Exec("""

@@ -201,7 +201,7 @@ public sealed class AccessRequestService(Db db, AccessService access, Securables
         var approvers = manager is null ? await Approvers(s, level.Permissions, me.Id, ct) : [];
         var titleForManager = managerCtx is null ? null : await TitleFor(managerCtx, s, ct);
 
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""

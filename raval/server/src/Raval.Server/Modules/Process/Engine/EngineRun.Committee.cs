@@ -141,7 +141,7 @@ public sealed partial class EngineRun
         var outcomes = node.Arr("outcomes") ?? DefaultOutcomes(node.Bool("approval"));
         string? Label(string? key) => key is null ? null : outcomes.OfType<JsonObject>().FirstOrDefault(o => o["key"].S() == key)?["label"].S() ?? key;
         var title = node.DisplayName;
-        var minutesId = Guid.CreateVersion7();
+        var minutesId = Uuid7.New();
 
         // names as they are today: the minutes are a record and do not change when someone is renamed or leaves
         var ids = members.Select(m => m.G()).Concat(votes.SelectMany(v => new[] { v["by"].G(), v["onBehalfOf"].G() })).OfType<Guid>().Distinct().ToArray();

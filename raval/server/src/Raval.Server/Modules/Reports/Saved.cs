@@ -240,7 +240,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         var ws = await Workspace(who, input.WorkspaceId, ct);
         var spec = await CheckSpec(who, input.Spec, ct);
         var visual = Visuals.Clean(input.Visual);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             var sid = await securables.Create(tx, "report", ws.SecurableId, title, who.Id, ws.Id, ct: ct);
@@ -357,7 +357,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     {
         var title = Title(input.Title);
         var ws = await Workspace(who, input.WorkspaceId, ct);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             var sid = await securables.Create(tx, "dashboard", ws.SecurableId, title, who.Id, ws.Id, ct: ct);
@@ -526,7 +526,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         if (reportId is { } rid) ws = (await ReportFor(who, rid, Perm.ManageReports, ct)).Report.WorkspaceId;
         else ws = (await DashboardFor(who, dashboardId!.Value, Perm.ManageReports, ct)).Dashboard.WorkspaceId;
         var (schedule, recipients) = CheckSchedule(input);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         var next = ScheduleCalc.Next(schedule, DateTime.UtcNow);
         await db.Tx(async (c, tx) =>
         {

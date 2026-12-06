@@ -230,7 +230,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
         if (errors.Count > 0) throw ApiException.Validation(errors);
         var name = PersianText.Clean(input.Name);
         await CheckName(name, null, ct);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""

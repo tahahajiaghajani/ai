@@ -126,7 +126,7 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         try
         {
             await db.Exec("insert into rpt.questions (id, user_id, question, dataset, spec, source) values (@id, @u, @q, @dataset, @spec, @source)",
-                new { id = Guid.CreateVersion7(), u = sc.UserId, q, dataset, spec = new Jsonb(spec?.ToJson()), source }, ct);
+                new { id = Uuid7.New(), u = sc.UserId, q, dataset, spec = new Jsonb(spec?.ToJson()), source }, ct);
         }
         catch (Exception e) when (e is not OperationCanceledException) { log.LogDebug(e, "question not recorded"); }
     }

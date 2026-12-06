@@ -134,7 +134,7 @@ public sealed class Notifier(Db db, LiveEvents live, JobQueue queue)
 
     public async Task Add(NpgsqlTransaction tx, NotificationInput n, CancellationToken ct = default)
     {
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await tx.Connection!.ExecuteAsync(tx.Cmd("""
             insert into core.notifications (id, user_id, kind, title, body, link, data) values (@id, @UserId, @Kind, @Title, @Body, @Link, @data)
             """, new { id, n.UserId, n.Kind, n.Title, n.Body, n.Link, data = new Jsonb(n.Data is null ? null : JsonSerializer.Serialize(n.Data, Json.Options)) }, ct));

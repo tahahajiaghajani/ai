@@ -105,7 +105,7 @@ public sealed class JobQueue(Db db)
     public async Task<Guid> Enqueue(string lane, string kind, object payload, EnqueueOptions? options = null, NpgsqlTransaction? tx = null, CancellationToken ct = default)
     {
         options ??= new();
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         const string sql = """
             insert into core.jobs (id, lane, kind, payload, priority, run_at, owner_id, dedupe_key, max_attempts)
             values (@id, @lane, @kind, @payload, @priority, coalesce(@runAt, now()), @owner, @dedupe, @max)

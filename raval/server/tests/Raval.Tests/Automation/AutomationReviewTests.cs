@@ -876,6 +876,66 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
         Assert.Contains("دیگر در فرم نیست", Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]));
     }
 
+    /// <summary>
+    /// The rules list shows the problem the last run of a rule recorded, and the runs of a rule's records end in any order
+    /// (queued together, taken by workers at once). A run of a record of the form's first version named the removed field
+    /// as that version labelled it, a run of a later one by its key: the rule's problem read either way, by which run ended
+    /// last. Every run names the field alike — by the label of the newest version that had it.
+    /// </summary>
+    [DbFact]
+    public async Task ARemovedFieldIsNamedAlikeWhicheverRecordsRunEndsLast()
+    {
+        var w = await World();
+        const string v1 = """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"select","key":"branch","label":"شعبه","options":[{"value":"A","label":"الف"},{"value":"B","label":"ب"}]},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        const string v2 = """
+            {"components":[
+              {"type":"text","key":"customer","label":"مشتری","required":true},
+              {"type":"textarea","key":"note","label":"یادداشت"}
+            ]}
+            """;
+        var form = await FormsKit.Form(w.Admin, w.Workspace, "rn_" + Guid.NewGuid().ToString("N")[..8], v1);
+        var onEvent = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "رویداد", trigger = new { type = "record.updated" },
+            condition = J("""{"field":"branch","op":"ne","value":"B"}"""),
+            actions = new object[] { new { type = "comment", body = "رویداد" } },
+        });
+        var old = await AutomationWorld.Record(w.Clerk, form, new { customer = "پیش از حذف", branch = "A" });
+        await app.Automate();
+        var detail = await w.Admin.GetJson($"/api/forms/{form}");
+        await w.Admin.PutJson($"/api/forms/{form}", new { schema = JsonNode.Parse(v2), rev = detail["draftRev"]!.GetValue<int>() });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { note = "شعبه حذف شد" });
+        var rec = await AutomationWorld.Record(w.Clerk, form, new { customer = "پس از حذف" });
+        await app.Automate();
+
+        // each order in turn: both records changed, their runs queued for one moment, one record's taken first
+        foreach (var (first, last) in new[] { (old, rec), (rec, old) })
+        {
+            await app.Database.Db.Exec("update auto.rules set last_error = null, last_error_at = null where id = @onEvent", new { onEvent });
+            var before = (await app.Runs(onEvent)).Select(r => r.Id).ToHashSet();
+            await AutomationWorld.Update(w.Clerk, form, last, new { note = "ویرایش " + Guid.NewGuid().ToString("N")[..4] });
+            await AutomationWorld.Update(w.Clerk, form, first, new { note = "ویرایش " + Guid.NewGuid().ToString("N")[..4] });
+            while ((await app.Dispatch()).More) { }
+            Assert.Equal(1, await app.Database.Db.Exec("""
+                update core.jobs set run_at = run_at - interval '1 second'
+                where kind = 'automation.run' and status = 'queued' and payload->>'runId' in (select id::text from auto.runs where rule_id = @onEvent and record_id = @first)
+                """, new { onEvent, first }));
+            await app.Automate();
+            var ended = (await app.Database.Db.Query<(Guid Id, Guid RecordId)>(
+                "select id, record_id from auto.runs where rule_id = @onEvent order by finished_at, id", new { onEvent })).Where(r => !before.Contains(r.Id)).Select(r => r.RecordId).ToList();
+            Assert.Equal([first, last], ended);
+            var error = Str((await w.Designer.GetJson($"/api/automation/rules/{onEvent}"))["lastError"]);
+            Assert.Contains("«شعبه»", error);
+            Assert.DoesNotContain("«branch»", error);
+        }
+    }
+
     // ------------------------------------------------------------------------------------------ fields older versions hide
 
     /// <summary>Version 1 of a form protects the salary from the designer (<paramref name="protect"/> gives the field's extra

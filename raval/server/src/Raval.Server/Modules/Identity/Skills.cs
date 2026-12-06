@@ -48,7 +48,7 @@ public sealed class SkillService(Db db, AuditService audit, AccessService access
     {
         var errors = Validate(input, out var code, out var name);
         if (errors.Count > 0) throw ApiException.Validation(errors);
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await db.Tx(async (c, tx) =>
         {
             if (await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from iam.skills where code = @code and deleted_at is null)", new { code }, ct)))
