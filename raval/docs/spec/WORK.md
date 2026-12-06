@@ -310,7 +310,8 @@ Server `Modules/Forms/Model/Workflow.cs` (the schema section), `Modules/Forms/Se
 it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after a transition in
 `Modules/Automation/Services/WorkflowRules.cs` (behind `Core/Forms/WorkflowContracts.cs`), migration
 `0710_forms_workflow.sql` (`forms.records.resolved_at`, `auto.rules.workflow_transition`); tests
-`tests/Raval.Tests/Forms/WorkflowTests.cs`.
+`tests/Raval.Tests/Forms/WorkflowTests.cs` and `WorkflowReviewTests.cs` (every write path: the record page, a board, bulk
+changes, imports, rules, a process's start form and case tasks).
 
 - **Definition** (`schema.workflow`, saved and published with the form): `field` — a `select`/`radio` field with fixed
   options, not sensitive nor hidden for anyone: its options are the statuses; `initial` (default: the field's default,

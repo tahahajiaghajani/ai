@@ -599,4 +599,66 @@ public class WorkflowReviewTests(AutomationTestApp app) : IClassFixture<Automati
         await AutomationWorld.Update(w.Designer, form, rid, new { state = "approved" });
         Assert.Equal("approved", (await Stored(rid)).State);
     }
+
+    // ------------------------------------------------------------------------------------------ 11. a process's saves
+
+    private Task<Guid?> OpenTask(Guid instance) => app.Database.Db.Scalar<Guid?>(
+        "select id from bpm.tasks where instance_id = @instance and status = 'open' order by created_at limit 1", new { instance });
+
+    private static Task<HttpResponseMessage> Complete(HttpClient c, Guid task, object data) =>
+        c.PostAsJsonAsync($"/api/tasks/{task}/complete", new { data });
+
+    [DbFact]
+    public async Task AProcessStartFormAndItsCaseTasksMoveTheStatusOnlyAlongTransitions()
+    {
+        var (w, form, _) = await Setup();
+        var key = await app.Database.Db.Scalar<string>("select key from forms.forms where id = @form", new { form });
+        var processKey = "wfsave" + Guid.NewGuid().ToString("N")[..6];
+        var processId = (await w.Admin.PostJson("/api/processes", new { workspaceId = w.Workspace, key = processKey, name = "وام از کارتابل" }))["id"]!.GetValue<Guid>();
+        await w.Admin.PutJson($"/api/processes/{processId}/draft", new
+        {
+            xml = B.Doc($$"""
+                {{B.Start("start", new { form = new { key } })}}
+                {{B.User("check", new { assignment = B.ToUser(w.ClerkId), form = new { key } }, "بررسی")}}
+                {{B.User("decide", new { assignment = B.ToUser(w.ClerkId), form = new { key } }, "تصمیم")}}
+                {{B.End()}}{{B.Flows("start", "check", "decide", "end")}}
+                """),
+        });
+        await w.Admin.PostJson($"/api/processes/{processId}/publish", new { note = "نسخهٔ نخست" });
+
+        // the start form saves the case's record through the same check: it starts in the initial status, nothing else
+        var (status, title, _) = await Refusal(await w.Admin.PostAsJsonAsync($"/api/processes/{processId}/start",
+            new { data = new { title = "پرونده", amount = 500, state = "approved" } }));
+        Assert.Equal((422, "رکورد تازه با وضعیت «ثبت‌شده» ثبت می‌شود؛ وضعیت را پس از آن گذارهای گردش کار تغییر می‌دهند."), (status, title));
+        Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from bpm.instances where process_id = @processId", new { processId }));
+        var instance = (await w.Admin.PostJson($"/api/processes/{processId}/start", new { data = new { title = "پرونده", amount = 500 } }))["instanceId"]!.GetValue<Guid>();
+        var caseRecord = await app.Database.Db.Scalar<Guid>("select id from forms.records where process_instance_id = @instance", new { instance });
+        Assert.Equal("registered", (await Stored(caseRecord)).State);
+
+        // a case task's form: a move the workflow does not define is refused and the task stays open
+        var check = (await OpenTask(instance))!.Value;
+        (status, title, _) = await Refusal(await Complete(w.Clerk, check, new { state = "approved" }));
+        Assert.Equal((422, "گذار از «ثبت‌شده» به «تأییدشده» در گردش کار این فرم تعریف نشده است."), (status, title));
+        Assert.Equal(check, await OpenTask(instance));
+        Assert.Equal("registered", (await Stored(caseRecord)).State);
+        // «ارسال برای بررسی» is the clerk's to take
+        var decide = (await (await Complete(w.Clerk, check, new { state = "review" })).Json())["nextTaskId"]!.GetValue<Guid>();
+        Assert.Equal("review", (await Stored(caseRecord)).State);
+
+        // «تأیید» is not: the completion is refused like a save on the record page, and audited once it rolled back
+        (status, title, _) = await Refusal(await Complete(w.Clerk, decide, new { state = "approved" }));
+        Assert.Equal((422, "انجام «تأیید» برای شما مجاز نیست."), (status, title));
+        var audited = await RefusalsAudited(caseRecord);
+        Assert.Equal(w.ClerkId, Assert.Single(audited).Actor);
+        Assert.Equal(("approve", "review", "approved"), (Str(audited[0].Details["transition"]), Str(audited[0].Details["from"]), Str(audited[0].Details["to"])));
+        Assert.Equal(decide, await OpenTask(instance));
+        // «رد» asks for its note there too (no refusal of the person, nothing audited), and then closes the case's record
+        (status, title, _) = await Refusal(await Complete(w.Clerk, decide, new { state = "rejected" }));
+        Assert.Equal((422, "برای «رد»، «یادداشت» را پر کنید."), (status, title));
+        (await Complete(w.Clerk, decide, new { state = "rejected", note = "مدارک کامل نیست" })).EnsureSuccessStatusCode();
+        Assert.Equal("rejected", (await Stored(caseRecord)).State);
+        Assert.NotNull(await ResolvedAt(caseRecord));
+        Assert.Null(await OpenTask(instance));
+        Assert.Single(await RefusalsAudited(caseRecord));
+    }
 }
