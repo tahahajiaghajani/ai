@@ -13,6 +13,11 @@ namespace Raval.Modules.Forms.Services;
 /// $resolvedAt (true: set now, false: cleared, null: kept as it is).</summary>
 public sealed record WorkflowStep(WorkflowTransition? Transition, bool? Resolved);
 
+/// <summary>A transition a person may take now on a record (<see cref="RecordWorkflow.Evaluator.Available"/>), with the
+/// fields of its screen and its required fields they may not fill in the state it leaves the record in (hidden or
+/// read-only there: their field access, the open step of the record's case, the form's rules) — the screens leave them out.</summary>
+public sealed record Offer(WorkflowTransition Transition, IReadOnlySet<string> Locked);
+
 /// <summary>
 /// A form's workflow (<see cref="WorkflowDef"/>, the current published version's) on its records — in one place, called by
 /// <see cref="RecordStore.SaveCore"/>, through which every write of a record goes: the records API (PUT), board, calendar
@@ -135,9 +140,10 @@ public static class RecordWorkflow
     }
 
     /// <summary>The workflow of a record for the record page: its statuses, the record's status and the transitions the
-    /// person may take now (none when they may not edit the record or change its status field). Null without a workflow.</summary>
+    /// person may take now (none when they may not edit the record or change its status field; <see cref="Evaluator.Available"/>,
+    /// with the open step of the record's case, <paramref name="step"/>). Null without a workflow.</summary>
     public static async Task<JsonObject?> Describe(Db db, AccessService access, UserContext who, ParsedSchema current, ParsedSchema schema, RecordRow row,
-        bool canEdit, IReadOnlyDictionary<string, string> fieldAccess, CancellationToken ct)
+        bool canEdit, IReadOnlyDictionary<string, string> fieldAccess, IReadOnlyDictionary<string, string>? step, FormValidator validator, CancellationToken ct)
     {
         if (current.Workflow is not { } wf) return null;
         var eval = canEdit ? await Evaluator.For(db, access, who, current, ct) : null;
@@ -148,7 +154,7 @@ public static class RecordWorkflow
             ["field"] = wf.Field,
             ["status"] = schema.Field(wf.Field) is null ? null : status,
             ["statuses"] = wf.StatusesJson(),
-            ["transitions"] = new JsonArray((eval?.Available(row, schema, fieldAccess) ?? []).Select(t => (JsonNode?)wf.TransitionJson(t)).ToArray()),
+            ["transitions"] = eval?.Offered(row, schema, fieldAccess, step, validator) ?? [],
         };
     }
 
@@ -269,14 +275,61 @@ public static class RecordWorkflow
             return saved ? $"شرط «{t.Label}» با مقدارهای تازهٔ این رکورد برقرار نیست." : $"شرط «{t.Label}» برای این رکورد برقرار نیست.";
         }
 
-        /// <summary>The transitions the person may take now on a record they may edit: none when the status field is hidden
-        /// or read-only for them (<paramref name="fieldAccess"/>) or the record's version has no such field.</summary>
-        public List<WorkflowTransition> Available(RecordRow row, ParsedSchema schema, IReadOnlyDictionary<string, string> fieldAccess)
+        /// <summary>
+        /// The transitions the person may take now on a record they may edit, decided as a move along one is
+        /// (<see cref="RecordPatch"/>), so that what the record page and the board offer can be taken: none when the record's
+        /// version has no status field or it is hidden or read-only for them — their field access
+        /// (<paramref name="fieldAccess"/>), the open step of the record's case (<paramref name="step"/>) — and of the
+        /// others those the person may take (<see cref="Refusal"/>) whose status field the form's own rules (its visibleIf
+        /// and readOnlyIf, its containers') leave editable in the state the transition leaves the record in: the stored data
+        /// with the target status. Each comes with the fields of its screen and its required fields that are locked for the
+        /// person in that state (<see cref="Offer.Locked"/>); one whose required field the record leaves empty and the person
+        /// may not fill there is not offered, as the save would refuse it.
+        /// </summary>
+        public List<Offer> Available(RecordRow row, ParsedSchema schema, IReadOnlyDictionary<string, string> fieldAccess,
+            IReadOnlyDictionary<string, string>? step, FormValidator validator)
         {
-            if (row.DeletedAt is not null || schema.Field(_wf.Field) is null || fieldAccess.GetValueOrDefault(_wf.Field) is "hidden" or "readonly") return [];
-            var from = _wf.Effective(J.Text(row.Data[_wf.Field]));
-            return _wf.Out(from).Where(t => Refusal(t, row, schema) is null).ToList();
+            var key = _wf.Field;
+            if (row.DeletedAt is not null || !schema.ByKey.TryGetValue(key, out var status) || Barred(key)) return [];
+            var states = RecordSecurity.MergeStates(step, fieldAccess);
+            var offers = new List<Offer>();
+            foreach (var t in _wf.Out(_wf.Effective(J.Text(row.Data[key]))))
+            {
+                if (Refusal(t, row, schema) is not null) continue;
+                // the record in the transition's target status, for the form's rules (read only when a field decided has some)
+                JsonObject? scope = null;
+                bool Locked(FieldEntry e)
+                {
+                    if (Barred(e.Field.Key)) return true;
+                    if (!RuleBound(e) && e.Field.Type != "hidden" && !FieldTypes.Computed.Contains(e.Field.Type)) return false;
+                    if (scope is null)
+                    {
+                        var asked = FormValidator.Clone(row.Data);
+                        asked[key] = ValueNormalizer.Normalize(status.Field, JsonValue.Create(t.To));
+                        scope = FormValidator.Scope(schema, validator.ApplyCalcs(schema, asked));
+                    }
+                    return !validator.Mode(e, scope, states).Editable;
+                }
+                if (Locked(status)) continue;
+                var locked = t.Screen.Concat(t.Require).Distinct()
+                    .Where(k => schema.ByKey.TryGetValue(k, out var e) && Locked(e)).ToHashSet(StringComparer.Ordinal);
+                if (t.Require.Any(r => locked.Contains(r) && FormValidator.Empty(row.Data[r]))) continue;
+                offers.Add(new Offer(t, locked));
+            }
+            return offers;
+
+            // hidden or read-only for the person: their field access, the open step of the record's case
+            bool Barred(string k) => fieldAccess.GetValueOrDefault(k) is "hidden" or "readonly" || step?.GetValueOrDefault(k) is "hidden" or "readonly";
         }
+
+        /// <summary><see cref="Available"/> as the web reads it (the record page's buttons, a card's moves).</summary>
+        public JsonArray Offered(RecordRow row, ParsedSchema schema, IReadOnlyDictionary<string, string> fieldAccess,
+            IReadOnlyDictionary<string, string>? step, FormValidator validator) =>
+            new(Available(row, schema, fieldAccess, step, validator).Select(o => (JsonNode?)_wf.TransitionJson(o.Transition, o.Locked)).ToArray());
+
+        /// <summary>Whether the form's rules may lock a field: its own visibleIf or readOnlyIf, or a condition of a container around it.</summary>
+        private static bool RuleBound(FieldEntry e) =>
+            !string.IsNullOrWhiteSpace(e.Field.VisibleIf) || !string.IsNullOrWhiteSpace(e.Field.ReadOnlyIf) || e.ContainerConditions.Count > 0;
 
         /// <summary>
         /// For the board's moves of a whole column (or of cards it has not loaded): the statuses records of each status may

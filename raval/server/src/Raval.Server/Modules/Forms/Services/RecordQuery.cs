@@ -6,9 +6,11 @@ using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Conditions;
 using Raval.Core.Data;
+using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Validation;
 
 namespace Raval.Modules.Forms.Services;
 
@@ -53,7 +55,8 @@ public sealed record LayoutSql(string? GroupField = null, string? GroupKey = nul
 /// without ViewSensitive (no probing by filter), and values come back masked; nor are fields hidden from the person — on
 /// the records of older versions too, where such a field reads as empty (<see cref="VersionGuard"/>).
 /// </summary>
-public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security, ViewStore views, AccessService access)
+public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security, ViewStore views, AccessService access, FormValidator validator,
+    IEnumerable<ICaseSteps> caseSteps)
 {
     public sealed record Built(string Where, DynamicParameters Args, string OrderBy, string? GroupExpr, FieldDef? GroupField, string? GroupSystem,
         ParsedSchema Schema, bool CanViewSensitive, ViewRow? View, JsonObject? Definition, LayoutSql? Layout = null);
@@ -578,11 +581,17 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         flow ??= b.Schema.Workflow is null ? null : await RecordWorkflow.Evaluator.For(db, access, who, b.Schema, ct);
         // who set the people fields that name the person on the cards they may move (one statement for the page)
         if (flow is not null && !frozen) await flow.Prepare(ordered.Where(r => editable.Contains(r.Id)), ct);
+        bool CanEdit(RecordRow row) => !frozen && editable.Contains(row.Id) && (row.ProcessInstanceId is null || manage);
+        // the open steps of the cases of the cards a designer may move: a move keeps to them (RecordPatch), so do the offers
+        var cases = flow is null ? [] : ordered.Where(r => r.ProcessInstanceId is not null && CanEdit(r)).Select(r => (r.ProcessInstanceId!.Value, form.Id)).ToList();
+        var steps = cases.Count > 0 && caseSteps.FirstOrDefault() is { } stepsOf
+            ? await stepsOf.OpenFieldStates(cases, ct)
+            : new Dictionary<(Guid Instance, Guid Form), IReadOnlyDictionary<string, string>>();
         var versions = new Dictionary<int, (ParsedSchema Schema, Dictionary<string, string> Access)>();
         for (var i = 0; i < ordered.Count; i++)
         {
             var row = ordered[i];
-            var canEdit = !frozen && editable.Contains(row.Id) && (row.ProcessInstanceId is null || manage);
+            var canEdit = CanEdit(row);
             items[i]["editable"] = canEdit;
             if (flow is null) continue;
             var moves = new JsonArray();
@@ -593,7 +602,8 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
                     var parsed = (await forms.Version(form.Id, row.FormVersion, ct))?.Parsed ?? b.Schema;
                     versions[row.FormVersion] = v = (parsed, await security.FieldAccess(who, parsed, b.Schema, ct));
                 }
-                foreach (var t in flow.Available(row, v.Schema, v.Access)) moves.Add(flow.Workflow.TransitionJson(t));
+                var step = row.ProcessInstanceId is { } instance ? steps.GetValueOrDefault((instance, form.Id)) : null;
+                moves = flow.Offered(row, v.Schema, v.Access, step, validator);
             }
             items[i]["transitions"] = moves;
         }

@@ -352,7 +352,12 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
   are its designers' only — the rules those actions become are not readable without ViewItems/ManageLists either.
 - **What the screens get:** the record (`GET …/records/{rid}`) gets `workflow: { field, status, statuses,
   transitions: [{ id, label, to, require, screen }] }` — the transitions the person may take now (none without edit rights,
-  when the status field is hidden or read-only for them, or a deleted record); the board query gets `workflow: { field,
+  when the status field is hidden or read-only for them, or a deleted record), decided as the move's PATCH decides
+  (`RecordWorkflow.Evaluator.Available`): the status field must not be hidden or read-only for them by their field
+  access, the open step of the record's case, or the form's own rules (visibleIf, readOnlyIf, a container's condition)
+  in the state the transition leaves the record in (the stored data with the target status); its `screen` and `require`
+  leave out the fields the person may not fill in that state, and a transition whose required field the record leaves
+  empty and the person may not fill there is not offered; the board query gets `workflow: { field,
   initial, statuses, moves }` and every card `transitions`; the PATCH answer's record its new `transitions`. `moves`
   (`RecordWorkflow.Evaluator.Targets`) maps each status to the statuses its records may go to for this person as a
   whole column: the targets of the transitions out of it they could take on some record (one that names only

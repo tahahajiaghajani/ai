@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Raval.Tests.Automation;
+using Raval.Tests.Bpm;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Forms;
@@ -258,5 +259,73 @@ public class WorkflowReviewTests(AutomationTestApp app) : IClassFixture<Automati
         var (status, title, _) = await Refusal(await Put(w.Clerk, form, working, new { stage = "closed" }));
         Assert.Equal(422, status);
         Assert.Equal("شرط «بستن» برای این رکورد برقرار نیست.", title);
+    }
+
+    // ------------------------------------------------------------------------------------------ 4. what a move can take
+
+    private static async Task<JsonObject> OfferedOne(HttpClient c, Guid form, Guid record, string id) =>
+        (await c.GetJson($"/api/forms/{form}/records/{record}"))["workflow"]!["transitions"]!.AsArray().Single(t => Str(t!["id"]) == id)!.AsObject();
+
+    private static List<string?> Keys(JsonNode? list) => list!.AsArray().Select(Str).ToList();
+
+    [DbFact]
+    public async Task TheTransitionsOfferedAreTheOnesAMoveCanTake()
+    {
+        // the form's rules: the status is read-only for amounts over a million, the memo for amounts under a hundred;
+        // «کنار گذاشتن» asks for the memo on its screen, «بستن» requires it
+        var (w, form, _) = await Setup(stateExtra: ""","readOnlyIf":"amount > 1000000" """,
+            extraFields: """,{"type":"textarea","key":"memo","label":"شرح","readOnlyIf":"amount < 100"}""",
+            extraTransitions: """
+                ,{"id":"drop","label":"کنار گذاشتن","from":["registered"],"to":"rejected","screen":["memo"]}
+                ,{"id":"close","label":"بستن","from":["registered"],"to":"approved","require":["memo"]}
+                """);
+        const string Locked = "«وضعیت» در این وضعیت رکورد قابل ویرایش نیست.";
+
+        // a large amount locks the status: nothing is offered, on the record page or the board, and a move is refused
+        var big = await AutomationWorld.Record(w.Clerk, form, new { title = "بزرگ", amount = 5_000_000 });
+        Assert.Empty(await Offered(w.Clerk, form, big));
+        Assert.Empty(await OnTheBoard(w.Clerk, form, big));
+        var (status, title, _) = await Refusal(await Patch(w.Clerk, form, big, new { state = "review" }, 1));
+        Assert.Equal((422, Locked), (status, title));
+
+        // a small amount locks the memo: «کنار گذاشتن» is offered without it on its screen, «بستن» (the memo empty) not at all
+        var small = await AutomationWorld.Record(w.Clerk, form, new { title = "کوچک", amount = 50 });
+        Assert.Equal(["submit", "drop"], await Offered(w.Clerk, form, small));
+        Assert.Equal(["submit", "drop"], await OnTheBoard(w.Clerk, form, small));
+        Assert.Empty(Keys((await OfferedOne(w.Clerk, form, small, "drop"))["screen"]));
+        (status, title, _) = await Refusal(await Patch(w.Clerk, form, small, new { state = "approved", memo = "بسته شد" }, 1));
+        Assert.Equal((422, "«شرح» در این وضعیت رکورد قابل ویرایش نیست."), (status, title));
+        var dropped = await (await Patch(w.Clerk, form, small, new { state = "rejected" }, 1)).Json();
+        Assert.Equal("rejected", Str(dropped["record"]!["data"]!["state"]));
+        // the next moves come back with the patch's answer, decided the same way
+        Assert.Equal(["reopen"], dropped["record"]!["transitions"]!.AsArray().Select(t => Str(t!["id"])).ToList());
+
+        // in between, everything is offered as defined, and the memo is filled with «بستن»
+        var mid = await AutomationWorld.Record(w.Clerk, form, new { title = "میانه", amount = 500 });
+        Assert.Equal(["submit", "drop", "close"], await Offered(w.Clerk, form, mid));
+        Assert.Equal(["memo"], Keys((await OfferedOne(w.Clerk, form, mid, "drop"))["screen"]));
+        Assert.Equal(["memo"], Keys((await OfferedOne(w.Clerk, form, mid, "close"))["require"]));
+        var closed = await (await Patch(w.Clerk, form, mid, new { state = "approved", memo = "بسته شد" }, 1)).Json();
+        Assert.Equal("approved", Str(closed["record"]!["data"]!["state"]));
+
+        // a record of a process case: the open step keeps the status read-only, so its designers are offered nothing either
+        var key = await app.Database.Db.Scalar<string>("select key from forms.forms where id = @form", new { form });
+        var processKey = "wfcase" + Guid.NewGuid().ToString("N")[..6];
+        var processId = (await w.Admin.PostJson("/api/processes", new { workspaceId = w.Workspace, key = processKey, name = "پروندهٔ وام" }))["id"]!.GetValue<Guid>();
+        await w.Admin.PutJson($"/api/processes/{processId}/draft", new
+        {
+            xml = B.Doc($$"""
+                {{B.Start("start", new { form = new { key } })}}
+                {{B.User("check", new { assignment = B.ToUser(w.ClerkId), form = new { key }, fieldStates = new { state = "readonly" } }, "بررسی")}}
+                {{B.End()}}{{B.Flows("start", "check", "end")}}
+                """),
+        });
+        await w.Admin.PostJson($"/api/processes/{processId}/publish", new { note = "نسخهٔ نخست" });
+        var instance = (await w.Admin.PostJson($"/api/processes/{processId}/start", new { data = new { title = "پرونده", amount = 500 } }))["instanceId"]!.GetValue<Guid>();
+        var caseRecord = await app.Database.Db.Scalar<Guid>("select id from forms.records where process_instance_id = @instance", new { instance });
+        Assert.Empty(await Offered(w.Admin, form, caseRecord));
+        Assert.Empty(await OnTheBoard(w.Admin, form, caseRecord));
+        (status, title, _) = await Refusal(await Patch(w.Admin, form, caseRecord, new { state = "review" }, 1));
+        Assert.Equal((403, "«وضعیت» در مرحلهٔ جاری پروندهٔ این رکورد قابل تغییر نیست."), (status, title));
     }
 }

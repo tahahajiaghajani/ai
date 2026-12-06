@@ -157,13 +157,19 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         var editable = form.WorkspaceArchivedAt is null && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct)
                        && (row.ProcessInstanceId is null || perms.Has(Perm.ManageLists));
         item["editable"] = editable;
-        // the workflow's transitions the person may take from the record's new status (the card's next moves)
-        if (current.Workflow is { } wf)
+        // the workflow's transitions the person may take from the record's new status (the card's next moves), decided as
+        // the next patch will be: with the open step of the record's case
+        if (current.Workflow is not null)
         {
             var flow = editable ? await RecordWorkflow.Evaluator.For(db, access, who, current, ct) : null;
-            if (flow is not null) await flow.Prepare([row], ct);
-            var fieldAccess = await security.FieldAccess(who, schema, current, ct);
-            item["transitions"] = new JsonArray((flow?.Available(row, schema, fieldAccess) ?? []).Select(t => (JsonNode?)wf.TransitionJson(t)).ToArray());
+            JsonArray moves = [];
+            if (flow is not null)
+            {
+                await flow.Prepare([row], ct);
+                var step = row.ProcessInstanceId is { } instance && caseSteps.FirstOrDefault() is { } steps ? await steps.OpenFieldStates(instance, form.Id, ct) : null;
+                moves = flow.Offered(row, schema, await security.FieldAccess(who, schema, current, ct), step, validator);
+            }
+            item["transitions"] = moves;
         }
         return new JsonObject { ["id"] = recordId, ["readable"] = true, ["version"] = row.Version, ["record"] = item };
     }

@@ -39,7 +39,8 @@ export const SYSTEM_WHO_FIELDS = [{ key: "$owner", label: "مالک رکورد" 
 /** A status as the record page and the board get it. */
 export interface StatusInfo { value: string; label: string; category: WorkflowCategory; color?: string | null }
 /** A transition the person may take now: the fields it requires are filled before it is taken, those of its screen are
- * shown when it is. */
+ * shown when it is. Both lists leave out the fields the person may not fill in the state the transition leaves the record
+ * in (their field access, the open step of its case, the form's own rules there; server: RecordWorkflow.Evaluator.Available). */
 export interface TransitionInfo { id: string; label: string; to: string; require: string[]; screen?: string[] }
 /** The record page's workflow (GET /forms/{id}/records/{rid}). */
 export interface RecordWorkflowInfo { field: string; status: string | null; statuses: StatusInfo[]; transitions: TransitionInfo[] }

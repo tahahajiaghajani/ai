@@ -175,13 +175,14 @@ public sealed class WorkflowDef
         ["value"] = s.Value, ["label"] = s.Label, ["category"] = s.Category, ["color"] = s.Color,
     }).ToArray());
 
-    /// <summary>A transition a person may take, as the web reads it.</summary>
-    public JsonObject TransitionJson(WorkflowTransition t) => new()
+    /// <summary>A transition a person may take, as the web reads it: its screen and required fields without those
+    /// <paramref name="locked"/> for the person on the record (they cannot fill them with it; RecordWorkflow.Offer).</summary>
+    public JsonObject TransitionJson(WorkflowTransition t, IReadOnlySet<string>? locked = null) => new()
     {
         ["id"] = t.Id,
         ["label"] = t.Label,
         ["to"] = t.To,
-        ["require"] = new JsonArray(t.Require.Select(r => (JsonNode?)JsonValue.Create(r)).ToArray()),
-        ["screen"] = new JsonArray(t.Screen.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray()),
+        ["require"] = new JsonArray(t.Require.Where(r => locked?.Contains(r) != true).Select(r => (JsonNode?)JsonValue.Create(r)).ToArray()),
+        ["screen"] = new JsonArray(t.Screen.Where(s => locked?.Contains(s) != true).Select(s => (JsonNode?)JsonValue.Create(s)).ToArray()),
     };
 }

@@ -73,7 +73,8 @@ public sealed partial class RecordStore(
     AuditService audit,
     Securables securables,
     SettingsService settings,
-    BlobStore blobStore) : IFormRecords
+    BlobStore blobStore,
+    IEnumerable<ICaseSteps> caseSteps) : IFormRecords
 {
     public const string Cols = """
         r.id, r.form_id, r.form_version, r.number, r.data, r.status, r.securable_id, r.owner_id, r.org_unit_id, r.process_instance_id,
@@ -823,6 +824,9 @@ public sealed partial class RecordStore(
         // Comment on this record (its row filters applied), or owning it
         var comment = !frozen && !deleted && await security.CanComment(who, form, current, row, ct: ct);
         var attach = !frozen && await MayAttach(who, form, current, row, ct);
+        // a transition is taken with the board's patch, which keeps to the open step of the record's case (RecordPatch)
+        var step = canEdit && current.Workflow is not null && row.ProcessInstanceId is { } instance && caseSteps.FirstOrDefault() is { } steps
+            ? await steps.OpenFieldStates(instance, form.Id, ct) : null;
         return new JsonObject
         {
             ["record"] = RecordJson(row, data),
@@ -836,7 +840,7 @@ public sealed partial class RecordStore(
             ["masked"] = new JsonArray(masked.Select(m => (JsonNode?)m).ToArray()),
             ["fieldAccess"] = StatesJson(fieldAccess),
             // the form's workflow: statuses, the record's status and the transitions this person may take now
-            ["workflow"] = await RecordWorkflow.Describe(db, access, who, current, schema, row, canEdit, fieldAccess, ct),
+            ["workflow"] = await RecordWorkflow.Describe(db, access, who, current, schema, row, canEdit, fieldAccess, step, validator, ct),
             ["permissions"] = new JsonObject
             {
                 ["edit"] = canEdit,

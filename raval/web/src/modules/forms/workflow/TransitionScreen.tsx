@@ -32,7 +32,8 @@ export function TransitionScreen({ open, title, fields, required, initial, field
     setErrors({});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
-  // each field alone: its conditions (shown if, read-only if) speak of the whole record, which is not here
+  // each field alone: its conditions (shown if, read-only if) speak of the whole record, which is not here — the server
+  // decided them on it, leaving out of the screen the fields they lock in the transition's state (TransitionInfo)
   const shown = fields.map((f) => ({ ...f, required: required.includes(f.key), visibleIf: undefined, readOnlyIf: undefined, requiredIf: undefined }));
 
   const ok = async () => {
