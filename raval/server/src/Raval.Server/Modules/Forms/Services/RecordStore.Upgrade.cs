@@ -43,9 +43,10 @@ internal sealed record MovedRecord(int From, int To, ParsedSchema FromSchema, Js
 /// <see cref="VersionKey"/> { from, to }. The record is then checked by the current version (submitted ones; drafts are
 /// not) like any save, through <see cref="SaveCore"/>: field access, read-only rules, unique values, references, the
 /// record's lock and optimistic version, history, audit and automation. A move never shows a value to more people than its
-/// version did: when the current version no longer marks a field sensitive or hidden from someone, only a person who
-/// designs the form (ManageLists) and reads the value moves such a record, and a sensitive value never goes into another
-/// field that is not sensitive. Records of a process case keep their version (the case's tasks name it).
+/// version did, nor more of it: when the current version no longer marks a field sensitive, masks it less (the last four
+/// characters of a value masked whole) or no longer hides it from someone, only a person who designs the form
+/// (ManageLists) and reads the value moves such a record, and a sensitive value never goes into another field that would
+/// show more of it. Records of a process case keep their version (the case's tasks name it).
 /// </summary>
 public sealed partial class RecordStore
 {
@@ -142,7 +143,7 @@ public sealed partial class RecordStore
             }
             // another kind of value: it stays in the history (Dropped below)
             if (Carry(was, f, value!) is not { } moved) continue;
-            if (Lifted(was, f, value!, mapped, mover) is { } lifted)
+            if (Lifted(was, f, value!, moved, mapped, mover) is { } lifted)
             {
                 plan.Refuse(mapped ? f.Key : was.Key, lifted);
                 continue;
@@ -192,29 +193,67 @@ public sealed partial class RecordStore
     }
 
     /// <summary>
-    /// Why this person may not carry a value of <paramref name="was"/> into <paramref name="f"/> (null: they may) — the current
-    /// version would show it to people the record's version hid it from: it is not sensitive there (or a cell of the table
-    /// is not), or no longer hidden from someone. Only a person who designs the form and reads the value decides that; a
-    /// sensitive value never goes into another field (<paramref name="mapped"/>) that is not sensitive.
+    /// Why this person may not carry a value of <paramref name="was"/> into <paramref name="f"/> as <paramref name="moved"/>
+    /// (null: they may) — the current version would show it, or more of it, to people the record's version hid it from: it is
+    /// not sensitive there or its mask shows more (the last four characters of a value masked whole), a cell of the table
+    /// likewise, or it is no longer hidden from someone. Only a person who designs the form and reads the value decides
+    /// that; a sensitive value never goes into another field (<paramref name="mapped"/>) that shows more of it.
     /// </summary>
-    internal static string? Lifted(FieldDef was, FieldDef f, JsonNode value, bool mapped, Mover mover)
+    internal static string? Lifted(FieldDef was, FieldDef f, JsonNode value, JsonNode moved, bool mapped, Mover mover)
     {
-        var unmasked = (was.Sensitive && !f.Sensitive) || UnmaskedCells(was, f, value);
+        var unmasked = RecordSecurity.Shows(f, moved) > RecordSecurity.Shows(was, value) || UnmaskedCells(was, f, value);
         var shown = (was.Access?.HiddenFor ?? []).Any(p => !(f.Access?.HiddenFor ?? []).Any(q => q.Type == p.Type && q.Id == p.Id));
         if (!unmasked && !shown) return null;
-        if (unmasked && mapped) return $"«{was.Label}» حساس است و مقدارش فقط به فیلدی حساس منتقل می‌شود.";
+        if (unmasked && mapped) return MasksLess(was);
         var reads = mover.FromAccess.GetValueOrDefault(was.Key) != "hidden"
                     && (mover.CanSensitive || (!was.Sensitive && !(was.Components ?? []).Any(c => c.Sensitive)));
         if (mover.CanManage && reads) return null;
         return $"نسخهٔ فعلی «{f.Label}» را به کسانی نشان می‌دهد که نسخهٔ این رکورد از آنان پنهان می‌کرد؛ این رکورد را طراح فرم منتقل می‌کند که مقدارش را می‌بیند.";
     }
 
+    /// <summary>Why a value of a sensitive field does not go into another field: that field would show more of it.</summary>
+    private static string MasksLess(FieldDef was) => $"«{was.Label}» حساس است و مقدارش فقط به فیلدی منتقل می‌شود که آن را دست‌کم به همان اندازه بپوشاند.";
+
+    /// <summary>Whether a filled sensitive cell of the table would show more of its value under <paramref name="f"/> than under
+    /// <paramref name="was"/>: a cell the move carries (both tables have it, with the same kind of value) that is not
+    /// sensitive there or is masked less.</summary>
     private static bool UnmaskedCells(FieldDef was, FieldDef f, JsonNode value)
     {
         if (was.Type != "grid" || f.Type != "grid" || value is not JsonArray rows) return false;
-        var open = (was.Components ?? []).Where(c => c.Sensitive && f.Components?.FirstOrDefault(x => x.Key == c.Key) is { Sensitive: false })
-            .Select(c => c.Key).ToList();
-        return open.Count > 0 && rows.OfType<JsonObject>().Any(r => open.Any(k => !FormValidator.Empty(r[k])));
+        var olds = (was.Components ?? []).Where(c => c.Sensitive).ToDictionary(c => c.Key, StringComparer.Ordinal);
+        if (olds.Count == 0) return false;
+        var cells = (f.Components ?? []).ToDictionary(c => c.Key, StringComparer.Ordinal);
+        foreach (var row in rows.OfType<JsonObject>())
+            foreach (var (k, v) in row)
+                if (!FormValidator.Empty(v) && olds.TryGetValue(k, out var w) && cells.TryGetValue(k, out var c) && Family(w.Type) == Family(c.Type)
+                    && RecordSecurity.Shows(c, w.Type == c.Type ? v : ValueNormalizer.Normalize(c, v)) > RecordSecurity.Shows(w, v))
+                    return true;
+        return false;
+    }
+
+    /// <summary>A field the dialogs mark sensitive: it is, or a column of the table is.</summary>
+    private static bool SensitiveIn(FieldDef f) => f.Sensitive || (f.Components ?? []).Any(c => c.Sensitive);
+
+    /// <summary>Whether a field masks whole what may be plain text (the mask «all»; a table: a column masked so): a value of it
+    /// goes only into a field that does too (<see cref="ShowsMore"/>; the dialogs' fields carry it as maskAll).</summary>
+    private static bool MasksWhole(FieldDef f)
+    {
+        static bool Whole(FieldDef c) => c.Sensitive && c.Mask == "all" && Family(c.Type) is "value" or "lookup";
+        return Whole(f) || (f.Type == "grid" && (f.Components ?? []).Any(Whole));
+    }
+
+    /// <summary>Whether <paramref name="f"/> may show people without ViewSensitive more of a value of <paramref name="was"/> than
+    /// <paramref name="was"/> does, whatever the value (a mapping checked before any record): it is not sensitive where
+    /// <paramref name="was"/> is, or masks less what may be plain text (the last four characters of a value masked whole);
+    /// for a table, each sensitive cell it carries.</summary>
+    internal static bool ShowsMore(FieldDef was, FieldDef f)
+    {
+        static bool Weaker(FieldDef w, FieldDef c) =>
+            w.Sensitive && (!c.Sensitive || (w.Mask == "all" && c.Mask != "all" && Family(w.Type) is "value" or "lookup"));
+        if (Weaker(was, f)) return true;
+        if (was.Type != "grid" || f.Type != "grid") return false;
+        var cells = (f.Components ?? []).ToDictionary(c => c.Key, StringComparer.Ordinal);
+        return (was.Components ?? []).Any(w => cells.TryGetValue(w.Key, out var c) && Family(w.Type) == Family(c.Type) && Weaker(w, c));
     }
 
     /// <summary>
@@ -316,8 +355,9 @@ public sealed partial class RecordStore
     /// <summary>
     /// A mapping checked against the form before any record is moved (a bulk move): each pair takes a field one of the older
     /// versions has and the current one does not, into a field of the current version of the same kind of value that the
-    /// person may change (not one the system fills); a field sensitive in a version goes only into a sensitive one.
-    /// What depends on each record (its version, its values, the read-only rules) is decided when it moves.
+    /// person may change (not one the system fills); a field sensitive in a version goes only into one that masks it at
+    /// least as much (<see cref="ShowsMore"/>). What depends on each record (its version, its values, the read-only rules)
+    /// is decided when it moves.
     /// </summary>
     public async Task<List<FieldMove>> CheckMapping(UserContext who, FormRow form, ParsedSchema current, List<FieldMove>? mapping, CancellationToken ct = default)
     {
@@ -332,8 +372,7 @@ public sealed partial class RecordStore
             if (!older.TryGetValue(m.From!, out var defs)) throw ApiException.BadRequest($"فیلد «{m.From}» در نسخه‌های پیشین فرم نیست.");
             var was = defs[^1];
             if (MappingProblem(was, f, new Mover(new Dictionary<string, string>(), access, true, true)) is { } problem) throw ApiException.BadRequest(problem);
-            if (defs.Any(d => d.Sensitive || (d.Components ?? []).Any(c => c.Sensitive)) && !f.Sensitive && !(f.Components ?? []).Any(c => c.Sensitive))
-                throw ApiException.BadRequest($"«{was.Label}» حساس است و مقدارش فقط به فیلدی حساس منتقل می‌شود.");
+            if (defs.Any(d => ShowsMore(d, f))) throw ApiException.BadRequest(MasksLess(was));
         }
         return list;
     }
@@ -391,7 +430,7 @@ public sealed partial class RecordStore
         var canEdit = form.WorkspaceArchivedAt is null && row.ProcessInstanceId is null && await security.CanEdit(who, form, current, row, ct: ct);
         JsonArray Fields(IEnumerable<FieldDef> fields) => new(fields.Where(f => !hidden.Contains(f.Key)).DistinctBy(f => f.Key)
             .Select(f => (JsonNode?)new JsonObject { ["key"] = f.Key, ["label"] = f.Label, ["type"] = f.Type, ["family"] = Family(f.Type),
-                ["sensitive"] = f.Sensitive || (f.Components ?? []).Any(c => c.Sensitive) }).ToArray());
+                ["sensitive"] = SensitiveIn(f), ["maskAll"] = MasksWhole(f) }).ToArray());
         return new JsonObject
         {
             ["from"] = row.FormVersion,
@@ -434,7 +473,7 @@ public sealed partial class RecordStore
         result["versions"] = new JsonArray(counts.Select(x => (JsonNode?)new JsonObject { ["version"] = x.Version, ["count"] = x.Count }).ToArray());
         if (counts.Count == 0) return result;
         var toAccess = await security.FieldAccess(who, current, ct);
-        var dropped = new Dictionary<string, (FieldDef Field, List<int> Versions)>(StringComparer.Ordinal);
+        var dropped = new Dictionary<string, (FieldDef Field, List<int> Versions, bool Sensitive, bool MaskAll)>(StringComparer.Ordinal);
         var added = new Dictionary<string, List<int>>(StringComparer.Ordinal);
         foreach (var (version, _) in counts)
         {
@@ -443,8 +482,11 @@ public sealed partial class RecordStore
             foreach (var f in older.Parsed.Fields)
             {
                 if (current.Field(f.Key) is not null || fromAccess.GetValueOrDefault(f.Key) == "hidden") continue;
-                // the latest version's definition, with every version that has the field
-                dropped[f.Key] = (f, dropped.TryGetValue(f.Key, out var d) ? [.. d.Versions, version] : [version]);
+                // the latest version's definition, with every version that has the field; sensitive or masked whole when any of
+                // them is, as CheckMapping decides
+                dropped[f.Key] = dropped.TryGetValue(f.Key, out var d)
+                    ? (f, [.. d.Versions, version], d.Sensitive || SensitiveIn(f), d.MaskAll || MasksWhole(f))
+                    : (f, [version], SensitiveIn(f), MasksWhole(f));
             }
             foreach (var f in current.Fields)
                 if (older.Parsed.Field(f.Key) is null)
@@ -457,14 +499,14 @@ public sealed partial class RecordStore
         result["dropped"] = new JsonArray(dropped.Values.Select(d => (JsonNode?)new JsonObject
         {
             ["key"] = d.Field.Key, ["label"] = d.Field.Label, ["type"] = d.Field.Type, ["family"] = Family(d.Field.Type),
-            ["sensitive"] = d.Field.Sensitive || (d.Field.Components ?? []).Any(c => c.Sensitive), ["versions"] = Versions(d.Versions),
+            ["sensitive"] = d.Sensitive, ["maskAll"] = d.MaskAll, ["versions"] = Versions(d.Versions),
         }).ToArray());
         result["added"] = new JsonArray(current.Fields
             .Where(f => added.ContainsKey(f.Key) && toAccess.GetValueOrDefault(f.Key) != "hidden" && f.Type != "hidden")
             .Select(f => (JsonNode?)new JsonObject
             {
                 ["key"] = f.Key, ["label"] = f.Label, ["type"] = f.Type, ["family"] = Family(f.Type),
-                ["sensitive"] = f.Sensitive || (f.Components ?? []).Any(c => c.Sensitive),
+                ["sensitive"] = SensitiveIn(f), ["maskAll"] = MasksWhole(f),
                 ["computed"] = FieldTypes.Computed.Contains(f.Type),
                 ["editable"] = !FieldTypes.Computed.Contains(f.Type) && toAccess.GetValueOrDefault(f.Key) != "readonly",
                 ["required"] = f.Required,
@@ -493,9 +535,9 @@ public sealed partial class RecordStore
     /// <summary>
     /// How data written under several versions of a form reads for a person — the rows of a record's history (its version,
     /// the current one and the versions it was moved from) or a record about to move: a key hidden for the person by any of
-    /// them is left out (<paramref name="access"/>, merged: hidden wins), and a value sensitive in any of them is masked
-    /// without ViewSensitive — the first sensitive definition gives the mask, as <see cref="RecordSecurity.ForReader"/> does
-    /// for two.
+    /// them is left out (<paramref name="access"/>, merged: hidden wins), and a value (or a table's cell) sensitive in any of
+    /// them is masked without ViewSensitive by the strongest mask of them (<see cref="RecordSecurity.StrongestMask"/>: a
+    /// version that masks less never shows more of a value an older one masked whole).
     /// </summary>
     internal sealed class VersionsReader(IReadOnlyList<ParsedSchema> schemas, IReadOnlyDictionary<string, string> access)
     {
@@ -511,7 +553,7 @@ public sealed partial class RecordStore
             foreach (var key in o.Select(x => x.Key).ToList())
             {
                 var defs = schemas.Select(s => s.Field(key)).OfType<FieldDef>().ToList();
-                if (defs.FirstOrDefault(f => f.Sensitive) is { } sensitive && !FormValidator.Empty(o[key]))
+                if (RecordSecurity.StrongestMask(defs) is { } sensitive && !FormValidator.Empty(o[key]))
                 {
                     o[key] = RecordSecurity.Mask(sensitive, o[key]);
                     masked.Add(key);
@@ -521,7 +563,7 @@ public sealed partial class RecordStore
                 var cells = new Dictionary<string, FieldDef>(StringComparer.Ordinal);
                 foreach (var grid in defs.Where(f => f.Type == "grid"))
                     foreach (var c in grid.Components ?? [])
-                        if (c.Sensitive) cells.TryAdd(c.Key, c);
+                        if (RecordSecurity.StrongestMask([cells.GetValueOrDefault(c.Key), c]) is { } strongest) cells[c.Key] = strongest;
                 if (cells.Count == 0) continue;
                 var any = false;
                 foreach (var row in rows.OfType<JsonObject>())

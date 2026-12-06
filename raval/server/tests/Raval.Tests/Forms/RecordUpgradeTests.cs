@@ -293,6 +293,99 @@ public class RecordUpgradeTests(TestApp app) : IClassFixture<TestApp>
         Assert.Contains("0499370899", (await admin.GetJson($"/api/forms/{formId}/records/{rid}/history")).ToJsonString());
     }
 
+    // version 1 masks the whole value; version 2 keeps the fields sensitive with the mask that shows their last four characters
+    private const string WholeMasked = """
+        {"components":[{"type":"text","key":"name","label":"نام"},{"type":"text","key":"account","label":"حساب","sensitive":true,"mask":"all"},
+          {"type":"text","key":"card","label":"کارت","sensitive":true,"mask":"all"},
+          {"type":"grid","key":"pins","label":"رمزها","components":[{"type":"text","key":"bank","label":"بانک"},
+            {"type":"text","key":"pin","label":"رمز","sensitive":true,"mask":"all"}]}]}
+        """;
+
+    private const string LastFour = """
+        {"components":[{"type":"text","key":"name","label":"نام"},{"type":"text","key":"account","label":"حساب","sensitive":true},
+          {"type":"text","key":"cardNo","label":"شمارهٔ کارت","sensitive":true,"mask":"last4"},
+          {"type":"grid","key":"pins","label":"رمزها","components":[{"type":"text","key":"bank","label":"بانک"},
+            {"type":"text","key":"pin","label":"رمز","sensitive":true}]}]}
+        """;
+
+    [DbFact]
+    public async Task AWeakerMaskShowsNoMoreOfAValueThanItsVersionDid()
+    {
+        var admin = await Admin();
+        var (clerk, clerkId) = await User("upg_wclerk");
+        var (reader, readerId) = await User("upg_wreader");
+        var ws = await FormsKit.Workspace(admin, "upg-weak");
+        var formId = await FormsKit.Form(admin, ws, "upg-weak", WholeMasked, kind: "form");
+        var sec = await FormsKit.SecurableOf(admin, formId);
+        await FormsKit.Grant(admin, sec, clerkId, BuiltinLevels.ContributeLevel.Id);
+        await FormsKit.Grant(admin, sec, readerId, BuiltinLevels.ReadLevel.Id);
+        var rid = await Create(admin, formId, new { name = "الف", account = "AB-123456" });
+        var grid = await Create(admin, formId, new { name = "ب", pins = new[] { new { bank = "ملی", pin = "98765" } } });
+        var card = await Create(admin, formId, new { name = "پ", card = "6037991234567890" });
+        await Publish(admin, formId, LastFour);
+
+        // the record as it would move shows no more of the value than its version did, a table's cells neither, and it does
+        // not move for them
+        foreach (var person in new[] { reader, clerk })
+        {
+            var preview = await person.GetJson($"/api/forms/{formId}/records/{rid}/upgrade");
+            Assert.DoesNotContain("3456", Text(preview));
+            Assert.NotNull(preview["refused"]!["account"]);
+            Assert.False(preview["canMove"]!.GetValue<bool>());
+            var cells = await person.GetJson($"/api/forms/{formId}/records/{grid}/upgrade");
+            Assert.DoesNotContain("8765", Text(cells));
+            Assert.NotNull(cells["refused"]!["pins"]);
+        }
+        // the clerk edits the record, but neither a move nor a check on the current version shows them more of it
+        Assert.NotNull((await Fails(Move(clerk, formId, rid, new { }), HttpStatusCode.UnprocessableEntity))["errors"]!["account"]);
+        Assert.NotNull((await Fails(Move(clerk, formId, grid, new { }), HttpStatusCode.UnprocessableEntity))["errors"]!["pins"]);
+        var check = Text(await clerk.PostJson($"/api/forms/{formId}/validate", new { data = new { name = "الف" }, recordId = rid, formVersion = 2 }));
+        Assert.DoesNotContain("3456", check);
+        Assert.Equal((1, 1), ((await Stored(rid)).FormVersion, (await Stored(grid)).FormVersion));
+        Assert.Equal("••••••", (await reader.GetJson($"/api/forms/{formId}/records/{rid}"))["record"]!["data"]!["account"]!.GetValue<string>());
+
+        // a value masked whole goes only into a field that masks it whole, even by the designer: one record or many
+        var mapped = await Fails(Move(admin, formId, card, new { mapping = new[] { new { from = "card", to = "cardNo" } } }), HttpStatusCode.UnprocessableEntity);
+        Assert.Contains("به همان اندازه بپوشاند", mapped["errors"]!["cardNo"]![0]!.GetValue<string>());
+        var bulk = await admin.PostAsJsonAsync($"/api/forms/{formId}/records/bulk",
+            new { action = "upgrade", records = new[] { new { id = card, version = 1 } }, mapping = new[] { new { from = "card", to = "cardNo" } } });
+        Assert.Equal(HttpStatusCode.BadRequest, bulk.StatusCode);
+        Assert.Contains("به همان اندازه بپوشاند", (await FormsKit.ErrorBody(bulk))["title"]!.GetValue<string>());
+        Assert.Equal(1, (await Stored(card)).FormVersion);
+
+        // the designer, who reads the values, decides; the rows written under version 1 keep its mask
+        Assert.Equal(HttpStatusCode.OK, (await Move(admin, formId, rid, new { })).StatusCode);
+        Assert.Equal("••••3456", (await reader.GetJson($"/api/forms/{formId}/records/{rid}"))["record"]!["data"]!["account"]!.GetValue<string>());
+        var created = (await reader.GetJson($"/api/forms/{formId}/records/{rid}/history")).AsArray().Single(h => h!["action"]!.GetValue<string>() == "create")!;
+        Assert.Equal("••••••", created["changes"]!["account"]!["to"]!.GetValue<string>());
+    }
+
+    [DbFact]
+    public async Task AnEditOfAListItemKeepsItsVersionWhenTheCurrentOneMasksLess()
+    {
+        var admin = await Admin();
+        var (clerk, clerkId) = await User("upg_lclerk");
+        var (reader, readerId) = await User("upg_lreader");
+        var ws = await FormsKit.Workspace(admin, "upg-weak-list");
+        var listId = await FormsKit.Form(admin, ws, "upg-weak-list", WholeMasked);
+        var sec = await FormsKit.SecurableOf(admin, listId);
+        await FormsKit.Grant(admin, sec, clerkId, BuiltinLevels.ContributeLevel.Id);
+        await FormsKit.Grant(admin, sec, readerId, BuiltinLevels.ReadLevel.Id);
+        var item = await Create(admin, listId, new { name = "ب", account = "CD-987654" });
+        await Publish(admin, listId, LastFour);
+
+        // lists move on an edit, but not this item for the clerk: their edit keeps its version, and it reads as it did
+        var seen = await clerk.GetJson($"/api/forms/{listId}/records/{item}");
+        Assert.False(seen["upgrade"]!["onEdit"]!.GetValue<bool>());
+        var account = seen["record"]!["data"]!["account"]!.GetValue<string>();
+        Assert.Equal("••••••", account);
+        Assert.Equal(HttpStatusCode.OK, (await Put(clerk, listId, item, new { data = new { name = "ب۲", account } })).StatusCode);
+        var (data, version, _) = await Stored(item);
+        Assert.Equal((1, "ب۲", "CD-987654"), (version, data["name"]!.GetValue<string>(), data["account"]!.GetValue<string>()));
+        Assert.Equal("••••••", (await reader.GetJson($"/api/forms/{listId}/records/{item}"))["record"]!["data"]!["account"]!.GetValue<string>());
+        Assert.DoesNotContain("7654", (await FormsKit.List(reader, listId)).ToJsonString());
+    }
+
     [DbFact]
     public async Task AMoveTakesTheRecordAsThePersonSawItAndNothingOfAnArchivedWorkspace()
     {

@@ -25,6 +25,9 @@ export interface VersionField {
   family: string;
   /** sensitive (or a table with a sensitive column): its value goes only into a sensitive field */
   sensitive?: boolean;
+  /** masked whole (the mask «all»; a table: a column masked so): its value goes only into a field masked whole, never into
+   *  one that shows its last four characters */
+  maskAll?: boolean;
 }
 
 /** GET /forms/{id}/records/{rid}/upgrade: the record as it would move, for the person. */
@@ -99,14 +102,15 @@ export const VERSION_CHANGED = "form_version_changed";
 /**
  * The fields of the current version a field the record's version had (and the current one dropped) may go into: of the
  * same kind of value, given by people (not computed, not read-only for them), not chosen already for another field, and a
- * sensitive value only into a sensitive field. The server decides again for each record.
+ * sensitive value only into a field that masks it at least as much (sensitive; masked whole when it was). The server
+ * decides again for each record.
  */
 export function targetsFor<T extends VersionField & { editable?: boolean; computed?: boolean }>(
   from: VersionField, added: readonly T[], choice: Readonly<Record<string, string | undefined>>,
 ): T[] {
   const taken = new Set(Object.entries(choice).filter(([k, v]) => k !== from.key && !!v).map(([, v]) => v));
   return added.filter((f) => f.family === from.family && f.family !== "hidden" && !taken.has(f.key)
-    && f.computed !== true && f.editable !== false && (!from.sensitive || f.sensitive === true));
+    && f.computed !== true && f.editable !== false && (!from.sensitive || f.sensitive === true) && (!from.maskAll || f.maskAll === true));
 }
 
 /** The mapping as the server takes it: the pairs chosen, in the order of the fields. */

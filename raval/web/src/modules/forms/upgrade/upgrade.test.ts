@@ -25,6 +25,13 @@ describe("targets of a mapping", () => {
     expect(targetsFor(f("nid", "value", { sensitive: true }), added, {}).map((x) => x.key)).toEqual(["secret"]);
   });
 
+  it("takes a value masked whole only into a field masked whole, never one showing its last four characters", () => {
+    const masks = [...added, f("hidden4", "value", { sensitive: true, maskAll: true })];
+    expect(targetsFor(f("pin", "value", { sensitive: true, maskAll: true }), masks, {}).map((x) => x.key)).toEqual(["hidden4"]);
+    // a value its version showed the last four characters of may go into either
+    expect(targetsFor(f("nid", "value", { sensitive: true }), masks, {}).map((x) => x.key)).toEqual(["secret", "hidden4"]);
+  });
+
   it("sends the pairs chosen and the values given to fields no pair fills", () => {
     const mapping = mappingOf({ note: "description", memo: undefined, tel: "phone" });
     expect(mapping).toEqual([{ from: "note", to: "description" }, { from: "tel", to: "phone" }]);

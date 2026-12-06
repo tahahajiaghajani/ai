@@ -92,14 +92,16 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   (default on for lists, off for forms) and `upgrade.drafts` (default on: a draft saved or submitted moves), a move the
   record then cannot make leaving it on its version. A move carries every value both versions hold (normalised to the
   current field, a table's cells by column), a value of a field the current version dropped into one it added when the
-  mapping says so (same kind of value; a sensitive value only into a sensitive field; never into a field read-only for
-  the record), the fixed defaults and the values given of fields it added; the dropped values stay in the record's
+  mapping says so (same kind of value; a sensitive value only into a field that masks it at least as much — sensitive,
+  and masked whole, `mask: "all"`, when it was; never into a field read-only for the record), the fixed defaults and the
+  values given of fields it added; the dropped values stay in the record's
   history. The record is then saved as an edit under the current version (its rules, unless a draft; access, row-level
   permissions, the version seen, archived workspace), with a history row `upgrade` (or `update` when the person changed
   values too) holding `$formVersion` `{ from, to }` and the audit `record.upgraded`. A move never shows a value to more
-  people than its version did: a value leaving a sensitive field or a column, or a field hidden for someone the current
-  version no longer hides it from, moves only for a person with list design rights who reads it; the record page shows
-  history rows masked and trimmed by every version they span. A record of a process case keeps its version (409
+  people than its version did, nor more of it: a value leaving a sensitive field or a column, one the current version
+  masks less (its last four characters where the record's version masked it whole), or a field hidden for someone the
+  current version no longer hides it from, moves only for a person with list design rights who reads it; the record page
+  shows history rows masked and trimmed by every version they span (the strongest mask of them). A record of a process case keeps its version (409
   `in_case`); PATCH, import, automation and process steps keep a record's version.
 - **AI:** "generate a form from a Persian description" (LLM → schema JSON constrained by a JSON schema, then
   validated and normalised server-side; suggest validators from field names, e.g. «کد ملی» → nationalCode),
