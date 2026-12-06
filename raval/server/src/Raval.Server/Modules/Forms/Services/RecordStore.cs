@@ -44,7 +44,9 @@ public sealed class RecordRow
     public bool UniquePermissions { get; set; }
 }
 
-public sealed record RecordInput(JsonObject? Data, string? Status, int? Version);
+/// <summary>A record as the API saves it. <paramref name="FormVersion"/>: the form version the page edited it on (an edit on
+/// the current version moves a record of an older one: RecordStore.EditMove); unset, the form's settings decide.</summary>
+public sealed record RecordInput(JsonObject? Data, string? Status, int? Version, int? FormVersion = null);
 
 /// <summary>A group or org unit the person picked from the suggestions for an @«name» of a comment (type group | org_unit).</summary>
 public sealed record MentionPick(string? Type, Guid Id);
@@ -201,7 +203,7 @@ public sealed partial class RecordStore(
     internal enum SaveMode { Write, DryRun, Check }
 
     internal async Task<RecordSaveResult> SaveCore(NpgsqlTransaction tx, UserContext who, Guid formId, int version, Guid? recordId, JsonObject data,
-        RecordSaveOptions options, SaveMode mode, CancellationToken ct = default)
+        RecordSaveOptions options, SaveMode mode, CancellationToken ct = default, RecordMove? move = null)
     {
         var c = tx.Connection!;
         var form = await forms.Get(formId, ct, tx) ?? throw ApiException.NotFound("فرم پیدا نشد.");
@@ -217,6 +219,9 @@ public sealed partial class RecordStore(
                 { Extra = new { version = existing.Version } };
             version = existing.FormVersion;
         }
+        // a move to the current version (RecordStore.Upgrade): the data as that version holds it, decided under the record's lock
+        var moving = move is not null && existing is not null ? await PrepareMove(tx, who, form, existing, move, options, ct) : null;
+        if (moving is not null) version = moving.To;
         var (raw, schema) = await forms.Version(formId, version, ct, tx) ?? throw ApiException.NotFound("نسخهٔ فرم پیدا نشد.");
         // only the system's own data (service tasks, scripts) writes hidden fields: SkipPermissionCheck says the engine
         // authorised a person to write this record, the data is still theirs. Files others uploaded may still be attached
@@ -252,17 +257,20 @@ public sealed partial class RecordStore(
         // ---- values: normalize what the person may change, keep the rest
         var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
         // a new record starts with the defaults decided for its creator (default expressions are evaluated once, here)
-        var baseData = existing is null ? validator.Defaults(schema, context) : FormValidator.Clone(existing.Data);
+        var baseData = existing is null ? validator.Defaults(schema, context) : moving?.Data ?? FormValidator.Clone(existing.Data);
         var candidate = FormValidator.Clone(baseData);
         var maskedKept = new HashSet<string>(StringComparer.Ordinal);
         foreach (var f in schema.Fields)
         {
             if (!data.TryGetPropertyValue(f.Key, out var incoming) || FieldTypes.Computed.Contains(f.Type)) continue;
             if (f.Type == "hidden" && !trusted) continue;
-            // sensitive in the record's version or made so by the current one: the person saw it masked (ForReader)
+            // sensitive in the record's version or made so by the current one: the person saw it masked (ForReader) — a record
+            // being moved, by the definition of the version it is moved from too
             if (!canViewSensitive && RecordSecurity.SensitiveDef(f, current.Field(f.Key)) is { } secret)
             {
-                if (existing is not null && RecordSecurity.IsMaskOf(secret, incoming, baseData[f.Key])) { maskedKept.Add(f.Key); continue; }
+                if (existing is not null && (RecordSecurity.IsMaskOf(secret, incoming, baseData[f.Key])
+                        || (moving?.FromSchema.Field(f.Key) is { Sensitive: true } was && RecordSecurity.IsMaskOf(was, incoming, baseData[f.Key]))))
+                { maskedKept.Add(f.Key); continue; }
                 // a mask that is not this record's (stale page, another record) is never stored as the value
                 if (RecordSecurity.LooksMasked(incoming)) { errors.TryAdd(f.Key, [$"«{f.Label}» را دوباره وارد کنید."]); continue; }
             }
@@ -270,7 +278,8 @@ public sealed partial class RecordStore(
             if (f.Type == "grid")
             {
                 // hidden cells and masked sensitive cells keep the stored values of their own rows
-                var (rows, gridError) = GridCells.Merge(f, value, baseData[f.Key], protectHidden: !trusted, protectSensitive: !canViewSensitive, current.Field(f.Key));
+                var (rows, gridError) = GridCells.Merge(f, value, baseData[f.Key], protectHidden: !trusted, protectSensitive: !canViewSensitive,
+                    (moving?.FromSchema ?? current).Field(f.Key));
                 if (gridError is not null) { errors.TryAdd(f.Key, [gridError]); continue; }
                 value = rows;
             }
@@ -341,10 +350,10 @@ public sealed partial class RecordStore(
             newVersion = await c.ExecuteScalarAsync<int>(tx.Cmd("""
                 update forms.records set data = @data, status = @status, number = coalesce(number, @number), title = @title,
                   search = core.fa_tsv(@search), updated_by = @by, updated_at = now(), version = version + 1,
-                  process_instance_id = coalesce(process_instance_id, @pid),
+                  process_instance_id = coalesce(process_instance_id, @pid), form_version = @formVersion,
                   submitted_at = coalesce(submitted_at, case when @status <> 'draft' then now() end)
                 where id = @id returning version
-                """, new { id, data = new Jsonb(final), status, number, title, search, by, pid = options.ProcessInstanceId }, ct));
+                """, new { id, data = new Jsonb(final), status, number, title, search, by, pid = options.ProcessInstanceId, formVersion = version }, ct));
         }
         if (mode == SaveMode.DryRun) return new RecordSaveResult(id, number, newVersion, final);
         await SyncFiles(tx, id, schema, final, ct);
@@ -352,13 +361,17 @@ public sealed partial class RecordStore(
         // ---- history and audit
         var changes = Diff(existing?.Data, final);
         if (existing is not null && existing.Status != status) changes["$status"] = new JsonObject { ["from"] = existing.Status, ["to"] = status };
+        if (moving is not null) changes[VersionKey] = new JsonObject { ["from"] = moving.From, ["to"] = moving.To };
         if (existing is null || changes.Count > 0)
         {
-            var action = existing is null ? "create" : changes.Count == 1 && changes.ContainsKey("$status") ? "status" : "update";
+            var action = existing is null ? "create"
+                : moving is not null && (!moving.Edit || !Edited(schema, baseData, final, existing.Status != status)) ? "upgrade"
+                : changes.Count == 1 && changes.ContainsKey("$status") ? "status" : "update";
             await c.ExecuteAsync(tx.Cmd("""
                 insert into forms.record_history (record_id, version, action, changes, changed_by) values (@id, @newVersion, @action, @changes, @by)
                 """, new { id, newVersion, action, changes = new Jsonb(changes), by }, ct));
-            await audit.Write(who, existing is null ? "record.created" : "record." + (action == "status" ? "status_changed" : "updated"), "record", id.ToString(),
+            await audit.Write(who, existing is null ? "record.created" : "record." + action switch { "status" => "status_changed", "upgrade" => "upgraded", _ => "updated" },
+                "record", id.ToString(),
                 new { form = form.Key, number, status, version = newVersion, fields = changes.Select(x => x.Key).ToArray(), process = options.ProcessInstanceId },
                 form.WorkspaceId, tx, ct);
         }
@@ -366,6 +379,12 @@ public sealed partial class RecordStore(
     }
 
     // ================================================================== save helpers
+
+    /// <summary>Whether a save changed what the person may change — a value of a field they fill, or the status — over
+    /// <paramref name="before"/> (a moved record's data: a move with no edit of its own is told as «upgrade»).</summary>
+    private static bool Edited(ParsedSchema schema, JsonObject before, JsonObject after, bool status) =>
+        status || schema.Fields.Any(f => !FieldTypes.Computed.Contains(f.Type) && !(FormValidator.Empty(before[f.Key]) && FormValidator.Empty(after[f.Key]))
+                                         && !JsonNode.DeepEquals(before[f.Key], after[f.Key]));
 
     private static void Restore(JsonObject target, JsonObject source, string key)
     {
@@ -696,20 +715,26 @@ public sealed partial class RecordStore(
         var row = await Find(form.Id, recordId.Value, ct: ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
         var next = input.Status ?? row.Status;
         if (next is not ("draft" or "submitted" or "archived")) throw ApiException.BadRequest("وضعیت درست نیست.");
-        return await db.Tx((c, tx) => Save(tx, who, form.Id, row.FormVersion, row.Id, data, new RecordSaveOptions(Status: next, ExpectedVersion: input.Version), ct), ct);
+        // a record of an older version is saved under the current one when the page edited it there, or the form's settings say so
+        var move = EditMove(form, row, input.FormVersion);
+        return await db.Tx((c, tx) => SaveCore(tx, who, form.Id, row.FormVersion, row.Id, data, new RecordSaveOptions(Status: next, ExpectedVersion: input.Version),
+            SaveMode.Write, ct, move), ct);
     }
 
     /// <summary>The server-side check of data without saving (/validate): the same pipeline as saving, nothing written,
     /// and the data returned as the person may read it (masked, hidden fields removed). Errors are per field.</summary>
     public async Task<(IDictionary<string, string[]> Errors, JsonObject? Data)> Check(UserContext who, FormRow form, Guid? recordId, JsonObject data,
-        string? status, CancellationToken ct = default)
+        string? status, CancellationToken ct = default, int? formVersion = null)
     {
         who.Require();
         int version;
+        RecordMove? move = null;
         if (recordId is { } rid)
         {
             var (row, _, _) = await Readable(who, form, rid, ct: ct);
             version = row.FormVersion;
+            // checked on the version the edit would be saved under (SaveFromApi)
+            move = EditMove(form, row, formVersion);
         }
         else version = form.CurrentVersion ?? throw ApiException.BadRequest("این فرم هنوز منتشر نشده است.");
         await using var c = await db.OpenAsync(ct);
@@ -717,7 +742,7 @@ public sealed partial class RecordStore(
         try
         {
             // what the check reads (permissions, settings) runs on this transaction's connection, not a second pooled one
-            var r = await db.Within(tx, () => SaveCore(tx, who, form.Id, version, recordId, data, new RecordSaveOptions(Status: status ?? "submitted"), SaveMode.Check, ct));
+            var r = await db.Within(tx, () => SaveCore(tx, who, form.Id, version, recordId, data, new RecordSaveOptions(Status: status ?? "submitted"), SaveMode.Check, ct, move));
             return (new Dictionary<string, string[]>(), r.Data);
         }
         catch (ApiException e) when (e.Errors is not null)
@@ -819,6 +844,8 @@ public sealed partial class RecordStore(
             ["schema"] = raw.DeepClone(),
             ["masked"] = new JsonArray(masked.Select(m => (JsonNode?)m).ToArray()),
             ["fieldAccess"] = StatesJson(fieldAccess),
+            // a record of an older version: its versions, and whether it moves (RecordStore.Upgrade) or moves on an edit
+            ["upgrade"] = await UpgradeInfo(who, form, row, schema, canEdit, ct),
             ["permissions"] = new JsonObject
             {
                 ["edit"] = canEdit,
@@ -885,6 +912,8 @@ public sealed partial class RecordStore(
             from forms.record_history h left join iam.users u on u.id = h.changed_by
             where h.record_id = @recordId order by h.id desc limit 500
             """, new { recordId }, ct);
+        // a record moved from older versions: their rows are read by those versions' rules too
+        var rules = await HistoryReader(who, form, row, schema, current, fieldAccess, items, ct);
         foreach (var h in items)
         {
             if (h["changes"] is not JsonObject changes) continue;
@@ -893,19 +922,20 @@ public sealed partial class RecordStore(
             foreach (var (k, v) in changes) { from[k] = v?["from"]?.DeepClone(); to[k] = v?["to"]?.DeepClone(); }
             var mf = new List<string>();
             var mt = new List<string>();
-            var safeFrom = RecordSecurity.ForReader(from, schema, current, canSensitive, fieldAccess, mf);
-            var safeTo = RecordSecurity.ForReader(to, schema, current, canSensitive, fieldAccess, mt);
+            var safeFrom = rules.ForReader(from, canSensitive, mf);
+            var safeTo = rules.ForReader(to, canSensitive, mt);
             var result = new JsonObject();
             foreach (var (k, _) in changes)
             {
-                if (fieldAccess.GetValueOrDefault(k) == "hidden") continue;
-                var f = schema.Field(k) ?? current.Field(k);
+                if (rules.Hidden(k)) continue;
+                var f = rules.Field(k);
                 result[k] = new JsonObject
                 {
                     ["label"] = k switch
                     {
                         "$status" => "وضعیت",
                         AttachmentsKey => AttachmentsLabel,
+                        VersionKey => VersionLabel,
                         _ => f?.Label ?? (SystemFields.ByKey.TryGetValue(k, out var sys) ? sys.Label : k),
                     },
                     // attaching and removing files: their names, as a file field's value reads
@@ -913,6 +943,7 @@ public sealed partial class RecordStore(
                     {
                         "$status" => "status",
                         AttachmentsKey => "files",
+                        VersionKey => "formVersion",
                         _ => f?.Type ?? (SystemFields.ByKey.TryGetValue(k, out var st) ? st.Type : null),
                     },
                     ["from"] = safeFrom[k]?.DeepClone(),

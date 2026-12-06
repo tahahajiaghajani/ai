@@ -63,8 +63,9 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   (section, columns, tabs), property panel per field (label, key, required, default, placeholder, help, options,
   validation incl. min/max/length/pattern/expression, `visibleIf`/`requiredIf`/`readOnlyIf`/`calc` with syntax
   check, sensitive + mask, field access by principal, unique, indexed, width), live preview, JSON view,
-  versions (draft → publish creates `forms.form_versions`; records keep their version), form settings
-  (numbering prefix + Jalali-year reset, title template, drafts, item-level read/edit = SharePoint's "own items").
+  versions (draft → publish creates `forms.form_versions`; records keep their version until they move, see «Record
+  versions»), form settings (numbering prefix + Jalali-year reset, title template, drafts, item-level read/edit =
+  SharePoint's "own items", what moves records of older versions).
   Static HTML («متن ثابت») keeps only an allowlist (a few formatting tags without attributes, links to http(s),
   mailto or the app's own paths that open in a new tab; scripts, styles and embedded content dropped with their
   content, any other tag unwrapped): the server cleans it when a schema is created, saved, restored and published
@@ -79,6 +80,27 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   gives the browser the same values for its preview (the person's own name, title, unit and role codes only). The
   designer offers ready picks («من»، «واحد من»، «امروز») and lint names unknown variables and helpers called without
   parentheses.
+- **Record versions** (`Services/RecordStore.Upgrade.cs`, `UpgradeEndpoints.cs`, web `modules/forms/upgrade/`): a record
+  keeps the form version it was saved with until it moves to the current one — on its own (`POST /api/forms/{id}/records/
+  {rid}/upgrade` `{ mapping?: [{ from, to }], values?, version?, formVersion? }`; `GET` the same path previews it for the
+  person: the current version's form, the record as it would move, masked and trimmed for them, the fields it drops and
+  adds, what the current version's rules find and why it may not move), in bulk (the bulk action `upgrade`, WORK.md §F;
+  `GET /api/forms/{id}/upgrade` counts, through the list's security predicate, the records of each older version and lists
+  the fields to map and to give), or by an edit: a full save (`PUT`, also `…/validate`) names the version the page edited
+  on (`formVersion`): the current one moves it, the record's own keeps it, any other is refused (409
+  `form_version_changed`: a version was published meanwhile); without one the form's settings decide — `upgrade.edits`
+  (default on for lists, off for forms) and `upgrade.drafts` (default on: a draft saved or submitted moves), a move the
+  record then cannot make leaving it on its version. A move carries every value both versions hold (normalised to the
+  current field, a table's cells by column), a value of a field the current version dropped into one it added when the
+  mapping says so (same kind of value; a sensitive value only into a sensitive field; never into a field read-only for
+  the record), the fixed defaults and the values given of fields it added; the dropped values stay in the record's
+  history. The record is then saved as an edit under the current version (its rules, unless a draft; access, row-level
+  permissions, the version seen, archived workspace), with a history row `upgrade` (or `update` when the person changed
+  values too) holding `$formVersion` `{ from, to }` and the audit `record.upgraded`. A move never shows a value to more
+  people than its version did: a value leaving a sensitive field or a column, or a field hidden for someone the current
+  version no longer hides it from, moves only for a person with list design rights who reads it; the record page shows
+  history rows masked and trimmed by every version they span. A record of a process case keeps its version (409
+  `in_case`); PATCH, import, automation and process steps keep a record's version.
 - **AI:** "generate a form from a Persian description" (LLM → schema JSON constrained by a JSON schema, then
   validated and normalised server-side; suggest validators from field names, e.g. «کد ملی» → nationalCode),
   "fill from document" (upload a PDF/DOCX/image text → LLM extracts values for the form's fields; sensitive
@@ -99,7 +121,8 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   forms.records ((data->>'key')) where form_id = '…'`) created by a job on publish.
 - **API** (`/api/forms`): forms CRUD + publish + versions, `GET /api/forms/{id}/schema?version=`,
   records `/api/forms/{id}/records` (list with `filter` condition JSON, `q`, `sort`, `page`), record CRUD,
-  history, comments, export, import, ai/generate, ai/extract.
+  history, comments, export, import, ai/generate, ai/extract, the context of expressions (`GET /api/forms/context`),
+  record versions (`GET /api/forms/{id}/upgrade`, `GET|POST /api/forms/{id}/records/{rid}/upgrade`).
 - **Web:** workspace tab «فرم‌ها و فهرست‌ها», designer page, form fill page (`/forms/:key/new`), records list page
   with views, record page (data, history, comments, permissions), nav item «فرم‌های من» (work).
 

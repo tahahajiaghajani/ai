@@ -6,6 +6,7 @@ import type { FieldDef } from "@/components/ConditionBuilder";
 import type { FieldStates, FormSchema } from "@/components/forms/schema";
 import type { FormErrors } from "@/components/forms/FormRenderer";
 import type { BoardOptions, CalendarOptions, LayoutKind, TimelineOptions } from "./views/types";
+import type { UpgradeInfo } from "./upgrade/upgrade";
 
 export interface FormSummary {
   id: string;
@@ -110,6 +111,8 @@ export interface RecordView {
     /** attaches files to the record (what a comment needs, or editing it) */
     attach?: boolean;
   };
+  /** the record's version is older than the form's current one: whether the person may move it, and whether an edit does */
+  upgrade?: UpgradeInfo | null;
 }
 
 export interface FieldInfo {

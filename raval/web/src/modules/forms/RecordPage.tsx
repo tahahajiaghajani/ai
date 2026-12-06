@@ -22,6 +22,8 @@ import { conditionFields, fieldErrors, useFormFields, type RecordView } from "./
 import { ExtractModal } from "./FillPage";
 import { ActivityStream, AttachmentsPanel, collabKeys, LinksPanel, WatchButton } from "./collab";
 import type { HistoryEntry } from "./collab/api";
+import { UpgradeNotice, useEditTarget } from "./upgrade/RecordUpgrade";
+import { conflictText } from "./upgrade/upgrade";
 
 /** A record: its data (edit, submit a draft), activity (comments, history, links, automation, case steps), links, history,
  * files (its file fields', those attached to it and its comments'), watchers and item-level permissions. */
@@ -46,13 +48,19 @@ export function RecordPage() {
   useEffect(() => {
     if (view.data) setData(view.data.record.data);
   }, [view.data]);
+  // the form the record is edited on: the current version's when the edit moves it there (./upgrade)
+  const target = useEditTarget(id, rid, view.data, editing);
+  useEffect(() => {
+    if (target?.data) setData(target.data);
+  }, [target?.data]);
   // the person and the day the record's conditions and rules read
-  const { context } = useFormContext(view.data?.schema);
+  const { context } = useFormContext(target?.schema ?? view.data?.schema);
 
   if (view.isLoading) return <div className="page"><Spin /></div>;
   if (view.error) return (view.error as any)?.status === 404 ? <NotFound />
     : <div className="page">{refusedSecurable(view.error) ? <AccessDenied error={view.error} /> : <Alert type="error" title={errorMessage(view.error)} />}</div>;
   const v = view.data!;
+  const t = target!;
   const r = v.record;
   const p = v.permissions;
   const isDraft = r.status === "draft";
@@ -64,6 +72,7 @@ export function RecordPage() {
     qc.invalidateQueries({ queryKey: ["forms-mine"] });
     qc.invalidateQueries({ queryKey: collabKeys.watchers(rid!) });
     qc.invalidateQueries({ queryKey: collabKeys.attachments(rid!) });
+    qc.invalidateQueries({ queryKey: ["record-upgrade", id, rid] });
   };
   // a comment's file opens its comment in the activity tab
   const openComment = (commentId: string) => {
@@ -77,7 +86,7 @@ export function RecordPage() {
 
   const save = async (status?: "submitted") => {
     if (status === "submitted") {
-      const errs = validateForm(v.schema, data, v.fieldAccess, { skip: v.masked, context });
+      const errs = validateForm(t.schema, data, t.fieldAccess, { skip: t.masked, context });
       setErrors(errs);
       if (Object.keys(errs).length) {
         message.error(`${faNum(Object.keys(errs).length)} مورد نیاز به اصلاح دارد.`);
@@ -86,7 +95,7 @@ export function RecordPage() {
     }
     setSaving(true);
     try {
-      const res = await api.put<{ number?: string; version: number }>(`/forms/${id}/records/${rid}`, { data, version: r.version, status });
+      const res = await api.put<{ number?: string; version: number }>(`/forms/${id}/records/${rid}`, { data, version: r.version, status, formVersion: t.formVersion });
       message.success(status === "submitted" ? (res.number ? <>ثبت شد؛ شماره <bdi dir="ltr">{res.number}</bdi></> : "ثبت شد.") : "ذخیره شد.");
       setEditing(false);
       setErrors({});
@@ -100,7 +109,7 @@ export function RecordPage() {
       } else if (e instanceof ApiError && e.status === 409) {
         Modal.confirm({
           title: "تغییر هم‌زمان",
-          content: "این رکورد را شخص دیگری در این فاصله تغییر داده است. نسخهٔ تازه بارگذاری شود؟ (تغییرهای شما از بین می‌رود)",
+          content: conflictText(e.code),
           okText: "بارگذاری نسخهٔ تازه",
           cancelText: "ماندن",
           onOk: () => { setEditing(false); refresh(); },
@@ -159,6 +168,7 @@ export function RecordPage() {
           )}
         </>}
       />
+      <UpgradeNotice formId={id!} view={v} editing={editing} target={t} onMoved={refresh} onEditCurrent={() => { t.editOnCurrent(); setEditing(true); }} />
       <Tabs
         activeKey={tab}
         onChange={setTab}
@@ -168,8 +178,10 @@ export function RecordPage() {
             label: "اطلاعات",
             children: (
               <Card>
-                <FormRenderer schema={v.schema} value={editing ? data : r.data} onChange={editing ? setData : undefined} readOnly={!editing}
-                  errors={errors} fieldStates={v.fieldAccess} masked={v.masked} formId={id} version={r.formVersion} />
+                {t.loading ? <Spin /> : (
+                  <FormRenderer schema={t.schema} value={editing ? data : r.data} onChange={editing ? setData : undefined} readOnly={!editing}
+                    errors={errors} fieldStates={t.fieldAccess} masked={t.masked} formId={id} version={t.formVersion} />
+                )}
                 <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>
                   ثبت: {r.createdByName ?? "—"} · {formatJalali(r.createdAt, true)}
                   {r.updatedAt !== r.createdAt && <> · آخرین تغییر: {r.updatedByName ?? "—"} · {formatJalali(r.updatedAt, true)}</>}
@@ -193,7 +205,7 @@ export function RecordPage() {
       {permOpen && (
         <PermissionsPanel securableId={permOpen} open onClose={() => { setPermOpen(null); refresh(); }} title={`دسترسی‌های «${isolateCode(title, r.number)}»`} rowFields={conditionFields(fields.data, false)} />
       )}
-      <ExtractModal open={extracting} onClose={() => setExtracting(false)} formId={id!} schema={v.schema}
+      <ExtractModal open={extracting} onClose={() => setExtracting(false)} formId={id!} schema={t.schema}
         onValues={(values) => { setData((cur) => ({ ...cur, ...values })); setExtracting(false); }} />
     </div>
   );
@@ -201,9 +213,10 @@ export function RecordPage() {
 
 const ACTION_LABEL: Record<string, string> = {
   create: "ثبت", update: "ویرایش", status: "تغییر وضعیت", delete: "حذف", restore: "بازگردانی", attach: "پیوست فایل", detach: "برداشتن پیوست",
+  upgrade: "انتقال به نسخهٔ تازهٔ فرم",
 };
 const ACTION_COLOR: Record<string, string> = {
-  create: "green", update: "blue", status: "purple", delete: "red", restore: "orange", attach: "cyan", detach: "gray",
+  create: "green", update: "blue", status: "purple", delete: "red", restore: "orange", attach: "cyan", detach: "gray", upgrade: "geekblue",
 };
 
 function History({ formId, recordId, schemaFields }: { formId: string; recordId: string; schemaFields: RecordView }) {

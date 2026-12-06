@@ -392,6 +392,17 @@ function SettingsDrawer({ open, onClose, formId, schema, onChange, form, onMeta 
           options={[{ value: "all", label: "همهٔ موارد" }, { value: "own", label: "فقط موارد خود فرد" }, { value: "none", label: "هیچ (فقط طراحان)" }]} />
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>طراحان فهرست همیشه همه را می‌بینند. این تنظیمات با انتشار اعمال می‌شود.</Typography.Text>
       </Space>
+      <Typography.Title level={5} style={{ marginTop: 24 }}>رکوردهای نسخه‌های پیشین</Typography.Title>
+      <Space orientation="vertical">
+        <Checkbox checked={st.upgrade?.drafts !== false}
+          onChange={(e) => set({ upgrade: { ...st.upgrade, drafts: e.target.checked ? undefined : false } })}>
+          پیش‌نویس با ذخیره یا ثبت به نسخهٔ فعلی منتقل شود
+        </Checkbox>
+        <Checkbox checked={st.upgrade?.edits ?? form.kind === "list"}
+          onChange={(e) => set({ upgrade: { ...st.upgrade, edits: e.target.checked === (form.kind === "list") ? undefined : e.target.checked } })}>
+          ویرایش رکورد آن را به نسخهٔ فعلی منتقل کند
+        </Checkbox>
+      </Space>
       {(indexes.data?.length ?? 0) > 0 && (
         <>
           <Typography.Title level={5} style={{ marginTop: 24 }}>نمایه‌ها</Typography.Title>

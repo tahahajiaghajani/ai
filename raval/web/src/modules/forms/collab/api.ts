@@ -174,8 +174,9 @@ export interface HistoryChange {
 export interface HistoryEntry {
   id: number;
   version: number;
-  /** attach / detach: files attached to the record or removed (the change «$attachments», of type files) */
-  action: "create" | "update" | "status" | "delete" | "restore" | "attach" | "detach";
+  /** attach / detach: files attached to the record or removed (the change «$attachments», of type files); upgrade: moved to
+   *  the current version of the form with no edit of its own (the change «$formVersion»: { from, to }) */
+  action: "create" | "update" | "status" | "delete" | "restore" | "attach" | "detach" | "upgrade";
   changes: Record<string, HistoryChange>;
   changedBy?: string | null;
   changedByName?: string | null;

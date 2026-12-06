@@ -104,6 +104,9 @@ export interface FormSettings {
   allowDraft?: boolean;
   /** SharePoint's item-level permissions of a list */
   itemLevel?: { read?: "all" | "own"; edit?: "all" | "own" | "none" };
+  /** records of older versions (server: FormSettingsDef): a draft moves to the current version when it is saved (drafts,
+   *  default on), a full edit saves a record under the current version (edits; default on for lists, off for forms) */
+  upgrade?: { drafts?: boolean; edits?: boolean };
 }
 
 export interface FormSchema {

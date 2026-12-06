@@ -6,7 +6,8 @@ import { faNum } from "@/lib/persian";
 import { downloadPost } from "@/modules/reports/api";
 import type { BaseQuery } from "../views/types";
 
-export type BulkAction = "set" | "comment" | "watch" | "unwatch" | "delete";
+/** upgrade: move to the current version of the form (../upgrade), with a mapping of fields and values for the new ones */
+export type BulkAction = "set" | "comment" | "watch" | "unwatch" | "delete" | "upgrade";
 export type BulkStatus = "queued" | "running" | "done" | "cancelled" | "failed";
 export type BulkItemStatus = "done" | "unchanged" | "failed" | "skipped" | "pending";
 
@@ -38,7 +39,8 @@ export interface BulkOp {
   skipped: number;
   cancelRequested: boolean;
   selection: "ids" | "query";
-  /** set: the fields and the values given, as the person reads them */
+  /** set: the fields and the values given, as the person reads them (upgrade: the version, «$formVersion», then the fields
+   *  the mapping and the values fill) */
   changes: { key: string; label: string; value: string }[];
   comment?: string | null;
   createdAt: string;
@@ -80,13 +82,23 @@ export const ITEM_COLOR: Record<BulkItemStatus, string> = { done: "success", unc
 
 export const selectionSize = (s: BulkSelection) => (s.kind === "ids" ? s.records.length : s.count);
 
+/** What an action takes besides the records: set the fields, comment the text, upgrade the mapping and the values. */
+export interface BulkExtra {
+  set?: Record<string, unknown>;
+  comment?: string;
+  mapping?: { from: string; to: string }[];
+  values?: Record<string, unknown>;
+}
+
 /** The body of POST /records/bulk. */
-export function bulkBody(selection: BulkSelection, action: BulkAction, extra: { set?: Record<string, unknown>; comment?: string } = {}) {
+export function bulkBody(selection: BulkSelection, action: BulkAction, extra: BulkExtra = {}) {
   return {
     action,
     ...(selection.kind === "ids" ? { records: selection.records } : { query: selection.query }),
     ...(extra.set ? { set: extra.set } : {}),
     ...(extra.comment !== undefined ? { comment: extra.comment } : {}),
+    ...(extra.mapping?.length ? { mapping: extra.mapping } : {}),
+    ...(extra.values && Object.keys(extra.values).length ? { values: extra.values } : {}),
   };
 }
 
@@ -121,6 +133,10 @@ export function actionText(op: Pick<BulkOp, "action" | "changes">): string {
     case "watch": return "دنبال کردن";
     case "unwatch": return "دنبال نکردن";
     case "delete": return "حذف";
+    case "upgrade": {
+      const to = op.changes.find((c) => c.key === "$formVersion")?.value;
+      return to ? `انتقال به نسخهٔ ${to} فرم` : "انتقال به نسخهٔ فعلی فرم";
+    }
   }
 }
 

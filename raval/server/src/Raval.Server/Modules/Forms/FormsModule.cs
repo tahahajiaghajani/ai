@@ -47,5 +47,6 @@ public sealed class FormsModule : IModule
         CollabEndpoints.Map(api);
         BulkEndpoints.Map(api);
         ContextEndpoints.Map(api);
+        UpgradeEndpoints.Map(api);
     }
 }

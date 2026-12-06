@@ -1161,6 +1161,8 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
                     "restore" => $"{actor} رکورد را بازگرداند.",
                     "attach" => $"{actor} {FileNames(FilesOf(h, "to").ConvertAll(f => f.Name))} را پیوست کرد.",
                     "detach" => $"{actor} پیوست {FileNames(FilesOf(h, "from").ConvertAll(f => f.Name))} را برداشت.",
+                    // a move to the current version: not its values (fields the version no longer has are gone from it)
+                    "upgrade" => $"{actor} رکورد را به نسخهٔ تازهٔ فرم منتقل کرد.",
                     _ => Changes(h.Changes, schema, current, reading.CanSensitive, reading.Access) is { Count: > 0 } parts ? $"{actor}: {string.Join("؛ ", parts)}" : null,
                 };
                 if (line is null) continue;
@@ -1195,7 +1197,8 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
               : only switch
               {
                   "create" => $"«{name}» ثبت شد", "delete" => $"«{name}» حذف شد", "restore" => $"«{name}» بازگردانده شد",
-                  "attach" => $"پیوست تازه در «{name}»", "detach" => $"پیوستی از «{name}» برداشته شد", _ => $"«{name}» تغییر کرد",
+                  "attach" => $"پیوست تازه در «{name}»", "detach" => $"پیوستی از «{name}» برداشته شد",
+                  "upgrade" => $"«{name}» به نسخهٔ تازهٔ فرم منتقل شد", _ => $"«{name}» تغییر کرد",
               }
             : changes == 0 ? (count == 1 ? $"نظر تازه روی «{name}»" : $"{Fa(count)} نظر تازه روی «{name}»")
             : $"{Fa(count)} رویداد تازه در «{name}»";
@@ -1228,8 +1231,10 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
             action = bin.Action;
             lines.Add(bin.Action == "restore" ? "رکورد بازگردانده شد." : "رکورد حذف شد.");
         }
+        // a move to the current version alone is told as such: it changed no value anyone gave
+        if (news.All(h => h.Action == "upgrade")) return (["رکورد به نسخهٔ تازهٔ فرم منتقل شد."], "upgrade");
         var before = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
-        foreach (var h in news.Where(h => h.Action is not ("attach" or "detach")))
+        foreach (var h in news.Where(h => h.Action is not ("attach" or "detach" or "upgrade")))
             foreach (var (key, change) in h.Changes)
                 before.TryAdd(key, change?["from"]);
         var changed = new JsonObject();

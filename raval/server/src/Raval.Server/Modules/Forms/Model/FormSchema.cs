@@ -174,6 +174,16 @@ public sealed class FormSettingsDef
     public string ItemRead { get; init; } = "all";
     /// <summary>all | own | none</summary>
     public string ItemEdit { get; init; } = "all";
+    /// <summary>A draft of an older version moves to the current version when it is submitted (settings.upgrade.drafts,
+    /// on unless turned off): it is checked and saved by the rules people fill the form by now.</summary>
+    public bool UpgradeDrafts { get; init; } = true;
+    /// <summary>A full edit of a record of an older version saves it under the current version (settings.upgrade.edits);
+    /// unset, lists do (their items follow the list's columns) and forms do not (a record keeps the version it was
+    /// submitted with until it is moved: RecordStore.Upgrade).</summary>
+    public bool? UpgradeEdits { get; init; }
+
+    /// <summary>Whether a full edit of a record of an older version of a form of <paramref name="kind"/> moves it.</summary>
+    public bool EditsMove(string kind) => UpgradeEdits ?? kind == "list";
 }
 
 /// <summary>
@@ -326,6 +336,7 @@ public sealed class ParsedSchema
         if (s is null) return new FormSettingsDef();
         var n = s["numbering"] as JsonObject;
         var item = s["itemLevel"] as JsonObject;
+        var upgrade = s["upgrade"] as JsonObject;
         return new FormSettingsDef
         {
             Numbering = n is null ? new NumberingDef() : new NumberingDef
@@ -340,6 +351,8 @@ public sealed class ParsedSchema
             AllowDraft = !s.ContainsKey("allowDraft") || J.Bool(s, "allowDraft"),
             ItemRead = J.Str(item ?? [], "read") is "own" ? "own" : "all",
             ItemEdit = J.Str(item ?? [], "edit") switch { "own" => "own", "none" => "none", _ => "all" },
+            UpgradeDrafts = upgrade is null || !upgrade.ContainsKey("drafts") || J.Bool(upgrade, "drafts"),
+            UpgradeEdits = upgrade?["edits"] is JsonValue ? J.Bool(upgrade, "edits") : null,
         };
     }
 }
