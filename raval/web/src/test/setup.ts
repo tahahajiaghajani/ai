@@ -4,7 +4,26 @@
 // with a timer (3 s) and a dialog with an animation that jsdom never ends (AntD finishes it with a deadline timer). When
 // such a timer fires after the test file's environment is gone, React fails with "window is not defined": an unhandled
 // error that fails the whole run although every test passed.
+import { createRequire } from "node:module";
 import { afterAll, afterEach, vi } from "vitest";
+
+// React runs a root's work in tasks of its scheduler (setImmediate in Node), and a task begins by reading window.event.
+// A task of a root still mounted when the environment is torn down — one of AntD's own roots (a static message or
+// dialog, the click wave) that a timer woke, which the hooks below cannot reach — would then fail the run. Such a task
+// does nothing once the environment is gone: no test can see it. react-dom takes the scheduler's functions when it
+// loads, after this file, and the scheduler is one module (the same instance for react-dom's require and this one).
+if (typeof window !== "undefined") {
+  type Task = (didTimeout: boolean) => unknown;
+  const scheduler = createRequire(import.meta.url)("scheduler") as { unstable_scheduleCallback: (priority: number, task: Task, options?: unknown) => unknown };
+  const schedule = scheduler.unstable_scheduleCallback;
+  // a task that yields returns its continuation, which the scheduler runs as it is: guarded too
+  const guard = (task: Task): Task => (didTimeout) => {
+    if (typeof window === "undefined") return null;
+    const next = task(didTimeout);
+    return typeof next === "function" ? guard(next as Task) : next;
+  };
+  scheduler.unstable_scheduleCallback = (priority, task, options) => schedule(priority, guard(task), options);
+}
 
 // Messages and notifications stay until closed, so their timers never outlive a test (no test reads them). The factory
 // runs only in files that load antd.
