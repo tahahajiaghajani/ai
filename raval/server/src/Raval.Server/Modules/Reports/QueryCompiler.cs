@@ -240,16 +240,18 @@ public static class QueryCompiler
 
     /// <summary>
     /// Whether values of a field sensitive on some rows (<see cref="Scope.Secret"/>) decide a spec's result — which rows
-    /// match (a filter, the time range), their groups (a dimension of an aggregated report, a time bucket), their order (a
-    /// sort, and with a limit which rows are listed) or a figure (an aggregate other than counting where it is filled) — as
-    /// the records list's rule reads it ("when sensitive values decide a filter, sort or group, only records whose sensitive
-    /// values the person may read take part"). Values a listing only shows are masked row by row instead.
+    /// match (a filter, the time range, an org unit opened: the rows of its tree), their groups (a dimension of an aggregated
+    /// report, a time bucket), their order (a sort, and with a limit which rows are listed) or a figure (an aggregate other than
+    /// counting where it is filled) — as the records list's rule reads it ("when sensitive values decide a filter, sort or
+    /// group, only records whose sensitive values the person may read take part"). Values a listing only shows are masked row
+    /// by row instead.
     /// </summary>
     public static bool BySensitive(DatasetDef ds, QuerySpec spec, Scope scope, FieldDef? timeField)
     {
         bool Secret(string? key) => ds.Field(key) is { } f && scope.Secret(f);
         var raw = spec.Measures.Count == 0;
-        return spec.Dimensions.Any(d => Secret(d.Field) && (!raw || d.Bucket is not null))
+        // a list's column only shows its values, unless they are bucketed or its unit is opened (a list keeps to the unit's tree)
+        return spec.Dimensions.Any(d => Secret(d.Field) && (!raw || d.Bucket is not null || d.Under is not null))
             || spec.Measures.Any(m => ds.Field(m.Field) is { } f && scope.Secret(f) && !(m.Agg == "count" && f.Type != FieldType.Bool))
             || FilterFields(spec.Filters).Any(Secret)
             // a measure's own condition decides which rows it counts

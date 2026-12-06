@@ -312,8 +312,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   Jalali labels, with the time when the field has one), ordered by its `sort` (else newest first by its first date
   column) and then by every column (a stable order: pages neither repeat nor skip a row), `limit` up to the row cap.
   It is compiled with the same scope, filters, RQL, period and masks as figures, so it lists what the records list
-  shows its reader: a masked field may be a column (shown masked) but no filter, and a sort on it leaves out the
-  rows whose value the viewer may not read. On screen a list is read a page at a time: `POST /query` and `POST
+  shows its reader: a masked field may be a column (shown masked) but no filter, and a sort on it — or its org unit
+  opened (`under`: the rows of the unit's tree) — leaves out the rows whose value the viewer may not read. On screen a
+  list is read a page at a time: `POST /query` and `POST
   /{id}/run` take `offset` and `pageSize` (50 by default, at most 500) and answer `total` (all pages' rows, no more
   than the limit), `offset` and `pageSize`; a dashboard widget shows its first 10 rows and links to the report; the
   Excel export and scheduled deliveries carry every row (a number as a number where its value is shown, everything

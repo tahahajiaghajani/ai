@@ -507,6 +507,60 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(("number", 50_000_000m), (balances.Columns[1].Type, N(balances.Rows.Single(r => r["d0"]!.ToString() == "AC-3")["d1"])));
     }
 
+    [DbFact]
+    public async Task AnOpenedSensitiveUnitKeepsToTheRecordsWhoseUnitItsReaderReads()
+    {
+        // an officer with «دیدن داده‌های حساس» on the form; the VIP customer's own permissions let them only read it. Opening the
+        // customer's (sensitive) unit chooses records by it, as a filter on it does: the VIP record takes no part — in a list, its
+        // total, its Excel file and its groups alike —, so no opened tree tells where its unit is
+        var officer = await fx.App.CreateUser("rpt_unit_officer");
+        var schema = JsonNode.Parse("""
+            {"components":[
+              {"type":"text","key":"name","label":"نام"},
+              {"type":"orgUnit","key":"branchUnit","label":"واحد مشتری","sensitive":true}
+            ]}
+            """)!.AsObject();
+        var (form, _) = await NewForm("rpt-unit-secret", schema, null, (officer, BuiltinLevels.FullControl.Id, null));
+        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "عادی", ["branchUnit"] = S.UnitIsfahan.ToString() }, "SU-1");
+        var vip = await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "ویژه", ["branchUnit"] = S.UnitTehran.ToString() }, "SU-2");
+        await OwnPermissions(form, vip, (officer, BuiltinLevels.ReadLevel.Id));
+        var dataset = FormDatasets.KeyOf("rpt-unit-secret");
+        var root = Raval.Core.Seed.Seeder.RootOrgUnit;
+
+        // the records list and a report's filter leave the VIP record out of what its unit decides
+        Assert.Equal(2, (await ListedRecords("rpt_unit_officer", form)).Count);
+        var inTehran = $$"""{"field":"branchUnit","op":"eq","value":"{{S.UnitTehran}}"}""";
+        Assert.Empty(await ListedRecords("rpt_unit_officer", form, inTehran));
+        Assert.Equal(0, await Count(officer, dataset, inTehran));
+
+        // a list opened at a unit: the records of its tree whose unit the officer reads, and its total as many
+        QuerySpec Opened(Guid unit) => new() { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "branchUnit", Under = unit.ToString() }] };
+        async Task<List<string>> Numbers(Guid unit)
+        {
+            Fresh();
+            var page = await fx.Run(officer, Opened(unit), page: new ListPage(0, 50));
+            Assert.Equal(page.Rows.Count, page.Total);
+            return [.. page.Rows.Select(r => r["d0"]!.ToString()).Order()];
+        }
+        Assert.Empty(await Numbers(S.UnitTehran));
+        Assert.Equal(["SU-1"], await Numbers(S.UnitIsfahan));
+        Assert.Equal(["SU-1"], await Numbers(root));
+        var client = await fx.Client("rpt_unit_officer");
+        var file = await client.PostAsJsonAsync("/api/reports/export", new { spec = Opened(S.UnitTehran).ToJson(), title = "مشتریان" });
+        Assert.Equal(HttpStatusCode.OK, file.StatusCode);
+        using (var wb = new XLWorkbook(await file.Content.ReadAsStreamAsync()))
+            Assert.DoesNotContain(wb.Worksheets.First().RowsUsed(), r => r.Cell(1).GetString() == "SU-2");
+        // grouped by the units under the root, the same records: a group's count is its list's rows
+        var groups = (await fx.Run(officer, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "branchUnit", Under = root.ToString() }], Measures = [new() { Agg = "count" }] }))
+            .Rows.ToDictionary(r => r["d0"]!.ToString(), r => N(r["m0"]));
+        Assert.Equal(new Dictionary<string, decimal> { [S.UnitIsfahan.ToString()] = 1 }, groups);
+
+        // not opened, the list shows the VIP record with its unit masked, as the records list does
+        var plain = (await fx.Run(officer, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "branchUnit" }] }))
+            .Rows.ToDictionary(r => r["d0"]!.ToString(), r => r["d1Label"]!.ToString());
+        Assert.Equal(("••••••", "شعبه اصفهان"), (plain["SU-2"], plain["SU-1"]));
+    }
+
     private static JsonObject CodeSchema(string mask) => JsonNode.Parse($$"""
         {"components":[
           {"type":"text","key":"name","label":"نام"},
