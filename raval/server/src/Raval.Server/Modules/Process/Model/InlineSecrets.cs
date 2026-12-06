@@ -547,6 +547,11 @@ public static class ConnectionUrls
             return null;
         var prefix = baseUri.AbsolutePath.TrimEnd('/');
         var path = target.AbsolutePath;
+        // an encoded slash, backslash or dot is a separator or a dot segment to some servers and gateways but not to the
+        // check below, and an encoded percent sign is one to a server that decodes twice: such a path is refused
+        if (path.Contains('\\') || Encoded.Any(e => path.Contains(e, StringComparison.OrdinalIgnoreCase))) return null;
         return prefix.Length == 0 || path == prefix || path.StartsWith(prefix + "/", StringComparison.Ordinal) ? target : null;
     }
+
+    private static readonly string[] Encoded = ["%2f", "%5c", "%2e", "%25"];
 }

@@ -210,6 +210,17 @@ public class InlineSecretsTests
     [InlineData("https://u:p@esb.bank.local/api/x", null)]
     [InlineData("https://collector.example.net/api/x", null)]
     [InlineData("ftp://esb.bank.local/api/x", null)]
+    // encoded separators and dots that a server or gateway may decode before it routes (or decode twice)
+    [InlineData("..%2fadmin", null)]
+    [InlineData("customers/..%2F..%2Fadmin", null)]
+    [InlineData("%2e%2e/admin", null)]
+    [InlineData("customers/%2E%2E/%2E%2E/admin", null)]
+    [InlineData("..%5cadmin", null)]
+    [InlineData("customers%252f..%252fadmin", null)]
+    [InlineData("https://esb.bank.local/api/..%2fadmin", null)]
+    [InlineData("customers\\..\\..\\admin", null)]
+    // a percent sign in the query is the query's own
+    [InlineData("customers?q=50%25", "https://esb.bank.local/api/customers?q=50%25")]
     public void CallsThroughAConnectionStayUnderItsBaseUrl(string url, string? expected) =>
         Assert.Equal(expected, ConnectionUrls.Within(new Uri("https://esb.bank.local/api"), url)?.AbsoluteUri);
 }
