@@ -580,7 +580,8 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   `ManageUsers`, never one's own unless a system administrator; audited `org.skill_*`, `org.user_work_changed`),
   delegations (out-of-office), access requests (from every refusal page and item menu, optionally
   confirmed first by the requester's manager, decided by the managers of the securable, expiring when nobody decides;
-  see ACCESS.md), access reviews (snapshot of a securable's assignments, keep/remove decisions applied), API tokens,
+  see ACCESS.md), access reviews (snapshot of a securable's assignments, keep/remove decisions applied), API tokens
+  (scopes by URL prefix; the live hub `/hubs/live` only with «live», and a live connection ends with its token or session),
   active sessions (list/revoke), "permissions of a user" report (all securables where a user/group has access)
   and an **oversharing report** (securables open to everyone/large groups, unique-ACL counts); these reports, the
   separation-of-duties violations and access review decisions export to Excel for auditors (see ACCESS.md).

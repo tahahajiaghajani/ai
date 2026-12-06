@@ -76,6 +76,8 @@ public static class ServerHost
         s.AddSingleton<BlobStore>();
         s.AddScoped<IBlobAccess, UploaderBlobAccess>();
         s.AddSingleton<LiveEvents>();
+        s.AddSingleton<LiveConnections>();
+        s.AddHostedService(sp => sp.GetRequiredService<LiveConnections>());
         s.AddScoped<Notifier>();
         s.AddSingleton<SessionStore>();
         s.AddScoped<UserContext>();
@@ -170,7 +172,7 @@ public static class ServerHost
 
         var api = app.MapGroup("/api");
         foreach (var m in modules) m.MapEndpoints(api);
-        app.MapHub<LiveHub>("/hubs/live");
+        app.MapHub<LiveHub>(LiveHub.Path);
         app.MapFallback(async ctx =>
         {
             if (ctx.Request.Path.StartsWithSegments("/api") || ctx.Request.Path.StartsWithSegments("/hubs"))

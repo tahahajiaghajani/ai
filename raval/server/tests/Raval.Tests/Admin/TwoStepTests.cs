@@ -80,7 +80,7 @@ public class TwoStepTests(AdminApp app) : IClassFixture<AdminApp>
         await app.Db.Exec("update iam.users set is_service = true, password_hash = null where id = @svc", new { svc });
         await app.User("ts_hub_sys", admin: true);
         var sys = await app.Login("ts_hub_sys");
-        var token = (await sys.PostJson("/api/admin/api-tokens", new { name = "ts-hub", userId = svc, scopes = new[] { "processes" } })).Str("token");
+        var token = (await sys.PostJson("/api/admin/api-tokens", new { name = "ts-hub", userId = svc, scopes = new[] { "processes", "live" } })).Str("token");
         Assert.Equal((200, ""), await Negotiate(app.TokenClient(token)));
 
         await app.User("ts_hub", password: "Hub-Pass-123");

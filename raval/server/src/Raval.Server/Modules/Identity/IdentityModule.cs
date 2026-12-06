@@ -39,6 +39,7 @@ public sealed class IdentityModule : IModule
         services.AddScoped<EntitlementExport>();
         services.AddScoped<ApiTokenService>();
         services.AddSingleton<ApiTokenScopeCache>();
+        services.AddScoped<Core.Realtime.ILiveCredentialCheck, LiveCredentialCheck>();
         services.AddTransient<IStartupFilter, ApiTokenScopeStartupFilter>();
 
         services.AddSingleton<ILdapGateway, LdapGateway>();

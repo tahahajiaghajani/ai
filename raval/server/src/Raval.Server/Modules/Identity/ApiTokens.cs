@@ -79,6 +79,7 @@ public static class ApiScopes
         new("workspaces", "فضاهای کاری و دسترسی‌ها", "فضاهای کاری و دسترسی موارد", ["/api/workspaces", "/api/securables", "/api/permission-levels"]),
         new("identity", "کاربران، گروه‌ها و چارت", "همگام‌سازی از سامانهٔ منابع انسانی", ["/api/admin/users", "/api/admin/groups", "/api/admin/org", "/api/directory"]),
         new("admin", "مدیریت سامانه", "همهٔ نشانی‌های مدیریتی", ["/api/admin"]),
+        new("live", "رویدادهای زنده", "خبر لحظه‌ای تغییرهای کارتابل، اعلان‌ها و اسناد صاحب توکن", [LiveHub.Path]),
     ];
 
     private static readonly string[] Always = ["/api/auth/me", "/api/meta", "/api/health"];
@@ -86,12 +87,14 @@ public static class ApiScopes
     public static bool Known(string code) => Catalog.Any(c => c.Code == code);
 
     /// <summary>"read" = safe methods only; area scopes = only those URL prefixes; no scope = nothing but the token's own
-    /// state (tokens need explicit scopes: one made before they did is never read as everything its owner may do).</summary>
+    /// state (tokens need explicit scopes: one made before they did is never read as everything its owner may do). The live
+    /// hub only pushes (a client calls nothing there): "read" lets its negotiation, a POST, through.</summary>
     public static bool Allows(IReadOnlyCollection<string> scopes, string method, PathString path)
     {
         if (Always.Any(a => path.StartsWithSegments(a))) return true;
         if (scopes.Count == 0) return false;
-        if (scopes.Contains("read") && !(HttpMethods.IsGet(method) || HttpMethods.IsHead(method) || HttpMethods.IsOptions(method))) return false;
+        if (scopes.Contains("read") && !path.StartsWithSegments(LiveHub.Path)
+            && !(HttpMethods.IsGet(method) || HttpMethods.IsHead(method) || HttpMethods.IsOptions(method))) return false;
         var areas = scopes.Where(s => s != "read").ToHashSet();
         if (areas.Count == 0) return true;
         return Catalog.Where(c => areas.Contains(c.Code)).Any(c => c.Prefixes.Any(p => path.StartsWithSegments(p)));
@@ -115,13 +118,15 @@ public sealed class ApiTokenScopeCache(Db db)
     public void Invalidate() => _cache.Clear();
 }
 
-/// <summary>Refuses API-token requests outside the token's scopes before anything else runs.</summary>
+/// <summary>Refuses API-token requests outside the token's scopes before anything else runs: the API's, and the live hub's
+/// (which pushes what the API would show).</summary>
 public sealed class ApiTokenScopeMiddleware(RequestDelegate next)
 {
     public async Task Invoke(HttpContext ctx, ApiTokenScopeCache cache)
     {
         var auth = ctx.Request.Headers.Authorization.ToString();
-        if (auth.StartsWith("Bearer rv_", StringComparison.Ordinal) && ctx.Request.Path.StartsWithSegments("/api"))
+        if (auth.StartsWith("Bearer rv_", StringComparison.Ordinal)
+            && (ctx.Request.Path.StartsWithSegments("/api") || ctx.Request.Path.StartsWithSegments("/hubs")))
         {
             string[]? scopes;
             try { scopes = await cache.Scopes(Tokens.Sha256(auth[7..]), ctx.RequestAborted); }
@@ -167,7 +172,8 @@ internal sealed class ApiTokenScopeStartupFilter : IStartupFilter
 /// only a session makes it or gives it a new key — never another token. A token carries two-step sign-in only when the
 /// session that made it checked a second factor (<see cref="SessionStore.ValidateApiToken"/>).
 /// </summary>
-public sealed class ApiTokenService(Db db, AccessService access, AuditService audit, SettingsService settings, ApiTokenScopeCache cache)
+public sealed class ApiTokenService(Db db, AccessService access, AuditService audit, SettingsService settings, ApiTokenScopeCache cache,
+    LiveConnections live)
 {
     private const int MaxNetworks = 50;
 
@@ -295,6 +301,7 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
                 new { replaced = id, t.Name, user = old.UserId, t.Scopes, expires = t.Expires, networks = t.Networks, mfa }, tx: tx, ct: ct);
         }, ct);
         cache.Invalidate();
+        live.TokenChanged(id);
         return (newId, token);
     }
 
@@ -327,6 +334,7 @@ public sealed class ApiTokenService(Db db, AccessService access, AuditService au
         if (!admin && owner != who.Id) throw ApiException.Forbidden();
         await db.Exec("update iam.api_tokens set revoked_at = now() where id = @id and revoked_at is null", new { id }, ct);
         cache.Invalidate();
+        live.TokenChanged(id);
         await audit.Log(who, "api_token.revoked", "api_token", id.ToString(), new { user = owner }, ct: ct);
     }
 

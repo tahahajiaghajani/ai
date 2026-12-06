@@ -6,18 +6,37 @@ using Npgsql;
 using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Jobs;
+using Raval.Core.Security;
 
 namespace Raval.Core.Realtime;
 
-/// <summary>One SignalR hub: each signed-in person joins the group "u:{id}"; the server pushes {type, data}.</summary>
+/// <summary>
+/// One SignalR hub: each signed-in person joins the group "u:{id}"; the server pushes {type, data}. A connection lasts only
+/// as long as the session or API token that opened it would still get in (<see cref="LiveConnections"/>), and a token
+/// reaches the hub only with the "live" scope (the API token scope middleware).
+/// </summary>
 [Authorize]
-public sealed class LiveHub : Hub
+public sealed class LiveHub(LiveConnections connections, ProxyWatch proxies) : Hub
 {
+    public const string Path = "/hubs/live";
+
     public override async Task OnConnectedAsync()
     {
-        var id = Context.User?.FindFirst("sub")?.Value;
-        if (id is not null) await Groups.AddToGroupAsync(Context.ConnectionId, "u:" + id);
+        if (Context.User?.FindFirst("sub")?.Value is not { } sub || !Guid.TryParse(sub, out var userId)
+            || Context.User.FindFirst("sid")?.Value is not { Length: > 0 } sid || Context.GetHttpContext() is not { } http)
+        {
+            Context.Abort();
+            return;
+        }
+        await Groups.AddToGroupAsync(Context.ConnectionId, "u:" + userId);
+        await connections.Opened(Context, new LiveCredential(sid, userId, ClientAddress.Of(http, proxies)));
         await base.OnConnectedAsync();
+    }
+
+    public override Task OnDisconnectedAsync(Exception? exception)
+    {
+        connections.Closed(Context.ConnectionId);
+        return base.OnDisconnectedAsync(exception);
     }
 }
 

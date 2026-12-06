@@ -16,6 +16,10 @@ namespace Raval.Core.Auth;
 /// <summary>Whom an API token signs in as, and the networks it may be used from (empty: wherever the policy allows).</summary>
 public sealed record ApiTokenUser(SessionUser User, string[] Networks);
 
+/// <summary>What <see cref="SessionStore.Changed"/> names: a session (its id), every session of a person, or (neither)
+/// every session.</summary>
+public readonly record struct SessionChange(string? SessionId, Guid? UserId);
+
 /// <summary>
 /// Server-side sessions:the cookie holds a random token, the database its SHA-256 (iam.sessions), so sessions
 /// can be listed and revoked. Idle and absolute timeouts come from the security settings. Validations are cached
@@ -50,10 +54,18 @@ public sealed class SessionStore(Db db, SettingsService settings, Raval.Core.Acc
     private static int Stripe(string sessionId, long[] gens) => (int)((uint)sessionId.GetHashCode() % (uint)gens.Length);
     private static int Stripe(Guid userId, long[] gens) => (int)((uint)userId.GetHashCode() % (uint)gens.Length);
 
+    /// <summary>
+    /// A session, every session of a person, or every session changed: raised as the cache forgets it — before and after the
+    /// change's write, again once the transaction it runs in commits, and for a change heard from another process
+    /// (<see cref="SessionListener"/>). The live hub checks the connections it names (<see cref="Realtime.LiveConnections"/>).
+    /// </summary>
+    public event Action<SessionChange>? Changed;
+
     private void BumpSession(string sessionId)
     {
         Interlocked.Increment(ref _sessionGens[Stripe(sessionId, _sessionGens)]);
         _cache.TryRemove(sessionId, out _);
+        Changed?.Invoke(new SessionChange(sessionId, null));
     }
 
     private void BumpUser(Guid userId)
@@ -61,6 +73,7 @@ public sealed class SessionStore(Db db, SettingsService settings, Raval.Core.Acc
         Interlocked.Increment(ref _userChanges);
         Interlocked.Increment(ref _userGens[Stripe(userId, _userGens)]);
         foreach (var k in _cache.Where(x => x.Value.User.Id == userId).Select(x => x.Key).ToList()) _cache.TryRemove(k, out _);
+        Changed?.Invoke(new SessionChange(null, userId));
     }
 
     /// <summary>What was read of the session before now is not served, nor what was read before the commit of the
@@ -196,6 +209,7 @@ public sealed class SessionStore(Db db, SettingsService settings, Raval.Core.Acc
     {
         Interlocked.Increment(ref _epoch);
         _cache.Clear();
+        Changed?.Invoke(new SessionChange(null, null));
     }
 
     /// <summary>
