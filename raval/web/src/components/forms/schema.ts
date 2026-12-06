@@ -78,6 +78,12 @@ export interface FieldComponent {
   access?: { hiddenFor?: Principal[]; readOnlyFor?: Principal[] };
   /** a unique value among the form's records */
   unique?: boolean;
+  /** unique: the combination with these fields' values is unique (an empty one is a value of it too) */
+  uniqueWith?: string[];
+  /** unique: only among the records this condition holds for, and only when it holds for this one */
+  uniqueWhere?: Condition;
+  /** unique: the message of a repeated value (a default one names the fields) */
+  uniqueMessage?: string;
   /** create a database index for fast filtering and reports */
   indexed?: boolean;
   /** user/users: the people in it are responsible for the record («مسئول») and watch it */
@@ -106,6 +112,50 @@ export interface FormSettings {
   allowDraft?: boolean;
   /** SharePoint's item-level permissions of a list */
   itemLevel?: { read?: "all" | "own"; edit?: "all" | "own" | "none" };
+  /** named checks over other records, run by the server when a record is saved or checked */
+  checks?: RecordCheck[];
+  /** external inquiries (Shahkar, civil registry … through the bank's ESB) made when people save or check a record */
+  inquiries?: Inquiry[];
+}
+
+/**
+ * A named check (server: RecordCheckDef): the number of live, submitted records of `form` (this form when empty, the record
+ * itself left out) that match `where` (RQL over that form's fields) and whose `match` fields hold this record's values must
+ * stay within min..max (at most 0 when neither is given: «no open request for this customer»), or saving is refused with
+ * `message` beside `field` (above the form without one).
+ */
+export interface RecordCheck {
+  key: string;
+  label?: string;
+  form?: string;
+  where?: string;
+  /** field: of the counted records (or a system field such as $status); value: a field of this form */
+  match?: { field: string; value: string }[];
+  min?: number;
+  max?: number;
+  message: string;
+  field?: string;
+}
+
+/**
+ * An external inquiry (server: InquiryDef): `method` to `path` under the base URL of the connection `connection` (a connection
+ * of the process module), with `body` (JSON) for a POST; {{field}} sends a field's value, {{secret.name}} a secret of the
+ * connection. The answer must satisfy `okIf` (an expression over `response` {status, headers, body} and the fields), or saving
+ * is refused with `message`; a service that fails or does not answer within `timeoutSeconds` refuses it too unless
+ * `onError` is "allow". Every call is audited.
+ */
+export interface Inquiry {
+  key: string;
+  label?: string;
+  connection: string;
+  method?: "GET" | "POST";
+  path?: string;
+  body?: string;
+  okIf: string;
+  message: string;
+  field?: string;
+  timeoutSeconds?: number;
+  onError?: "block" | "allow";
 }
 
 export interface FormSchema {

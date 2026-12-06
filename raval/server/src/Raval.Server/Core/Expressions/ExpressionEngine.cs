@@ -256,7 +256,7 @@ public sealed class ExpressionEngine
     /// none; for a list of records the list of theirs (web/src/lib/expr.ts: lookupValue).</summary>
     private static JsValue LookupValue(Engine e, JsValue? v, JsValue? col)
     {
-        if (Missing(v)) return JsValue.Null;
+        if (v is null || Missing(v)) return JsValue.Null;
         var key = Missing(col) ? "" : JsString(col);
         JsValue One(JsValue? x)
         {
@@ -266,7 +266,7 @@ public sealed class ExpressionEngine
             var o = fields.AsObject();
             return o.HasOwnProperty(key) && o.Get(key) is { } found && !found.IsUndefined() ? found : JsValue.Null;
         }
-        return v!.IsArray() ? new JsArray(e, v.AsArray().Select(One).ToArray()) : One(v);
+        return v.IsArray() ? new JsArray(e, v.AsArray().Select(One).ToArray()) : One(v);
     }
 
     /// <summary>

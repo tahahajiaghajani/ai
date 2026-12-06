@@ -71,7 +71,8 @@ public sealed partial class RecordStore(
     AuditService audit,
     Securables securables,
     SettingsService settings,
-    BlobStore blobStore) : IFormRecords
+    BlobStore blobStore,
+    IEnumerable<IFormInquiries> inquiries) : IFormRecords
 {
     public const string Cols = """
         r.id, r.form_id, r.form_version, r.number, r.data, r.status, r.securable_id, r.owner_id, r.org_unit_id, r.process_instance_id,
@@ -199,8 +200,11 @@ public sealed partial class RecordStore(
     /// trimmed for the person, like the record page.</summary>
     internal enum SaveMode { Write, DryRun, Check }
 
+    /// <param name="run">the inquiries of a save or check through the API (<see cref="InquiryRun"/>): without it — the
+    /// process engine, automation, imports, board moves — no external inquiry is made (they would hold their transaction
+    /// while a service answers; a process models an inquiry as a service task)</param>
     internal async Task<RecordSaveResult> SaveCore(NpgsqlTransaction tx, UserContext who, Guid formId, int version, Guid? recordId, JsonObject data,
-        RecordSaveOptions options, SaveMode mode, CancellationToken ct = default)
+        RecordSaveOptions options, SaveMode mode, CancellationToken ct = default, InquiryRun? run = null)
     {
         var c = tx.Connection!;
         var form = await forms.Get(formId, ct, tx) ?? throw ApiException.NotFound("فرم پیدا نشد.");
@@ -303,9 +307,15 @@ public sealed partial class RecordStore(
         await ResolveReferences(tx, who, engine, schema, final, existing?.Id, changedKeys, errors, ct, stored);
         if (status != "draft")
             foreach (var (k, v) in validator.Validate(schema, final, states, maskedKept)) errors.TryAdd(k, v);
-        // a check does not answer for sensitive values the person may not read (no silent oracle on them)
+        // rules over other records — uniqueness, the named checks, then the external inquiries — once the record itself is
+        // valid; a check does not answer for sensitive values the person may not read (no silent oracle on them)
+        var skipSensitive = mode == SaveMode.Check && !canViewSensitive;
         if (errors.Count == 0 && status != "draft")
-            await CheckUnique(tx, formId, existing?.Id, schema, final, errors, ct, skipSensitive: mode == SaveMode.Check && !canViewSensitive, current);
+            await CheckUnique(tx, who, formId, existing, schema, final, status, errors, ct, skipSensitive, current);
+        if (errors.Count == 0 && status != "draft")
+            await RunChecks(tx, who, form, existing, schema, current, final, mode, errors, ct, skipSensitive);
+        if (errors.Count == 0 && status != "draft" && run is not null)
+            ApplyInquiries(run, existing, schema, current, baseData, final, errors, skipSensitive);
         if (errors.Count > 0) throw ApiException.Validation(errors);
 
         // ---- number, title, search
@@ -423,26 +433,6 @@ public sealed partial class RecordStore(
     /// that names none reads as null.</summary>
     public static List<string?> KeyTexts(FieldDef f, JsonNode? v) =>
         FormValidator.Empty(v) ? [] : f.Multiple && v is JsonArray items ? items.Select(x => KeyText(f, x)).ToList() : [KeyText(f, v)];
-
-    /// <param name="skipSensitive">no answer for fields sensitive in the record's version or in <paramref name="current"/></param>
-    private static async Task CheckUnique(NpgsqlTransaction tx, Guid formId, Guid? recordId, ParsedSchema schema, JsonObject data,
-        Dictionary<string, string[]> errors, CancellationToken ct, bool skipSensitive = false, ParsedSchema? current = null)
-    {
-        foreach (var f in schema.Fields.Where(f => f.Unique && !f.IsList && !(skipSensitive && RecordSecurity.SensitiveDef(f, current?.Field(f.Key)) is not null)))
-        {
-            var text = KeyText(f, data[f.Key]);
-            if (string.IsNullOrWhiteSpace(text)) continue;
-            var norm = PersianText.Normalize(text);
-            var (sql, _) = RecordSecurity.FieldSql(f, "r.data");
-            var valueSql = f.Type is "user" or "group" or "orgUnit" or "lookup" ? sql : $"(r.data->>{RecordSecurity.Lit(f.Key)})";
-            await tx.Connection!.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtextextended(@k, 0))", new { k = $"{formId}:{f.Key}:{norm}" }, ct));
-            var dup = await tx.Connection!.ExecuteScalarAsync<bool>(tx.Cmd($"""
-                select exists(select 1 from forms.records r where r.form_id = @formId and r.id <> @id and r.deleted_at is null
-                  and r.status <> 'draft' and core.fa_normalize({valueSql}) = core.fa_normalize(@text))
-                """, new { formId, id = recordId ?? Guid.Empty, text }, ct));
-            if (dup) errors[f.Key] = [$"«{f.Label}» تکراری است؛ این مقدار پیش‌تر ثبت شده است."];
-        }
-    }
 
     private static IEnumerable<(FieldDef Field, JsonObject Holder, string ErrorKey, string Prefix)> Slots(ParsedSchema schema, JsonObject data)
     {
@@ -725,12 +715,17 @@ public sealed partial class RecordStore(
             var status = input.Status ?? "submitted";
             if (status == "draft" && !form.LiveSettings.AllowDraft) throw ApiException.BadRequest("ذخیرهٔ پیش‌نویس در این فرم مجاز نیست.");
             if (status is not ("draft" or "submitted")) throw ApiException.BadRequest("وضعیت باید پیش‌نویس یا ثبت باشد.");
-            return await db.Tx((c, tx) => Save(tx, who, form.Id, v, null, data, new RecordSaveOptions(Status: status), ct), ct);
+            var created = new InquiryRun("save");
+            return await WithInquiries(who, form, null, created, () =>
+                db.Tx((c, tx) => SaveCore(tx, who, form.Id, v, null, data, new RecordSaveOptions(Status: status), SaveMode.Write, ct, created), ct), ct);
         }
         var row = await Find(form.Id, recordId.Value, ct: ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
         var next = input.Status ?? row.Status;
         if (next is not ("draft" or "submitted" or "archived")) throw ApiException.BadRequest("وضعیت درست نیست.");
-        return await db.Tx((c, tx) => Save(tx, who, form.Id, row.FormVersion, row.Id, data, new RecordSaveOptions(Status: next, ExpectedVersion: input.Version), ct), ct);
+        var run = new InquiryRun("save");
+        return await WithInquiries(who, form, row.Id, run, () =>
+            db.Tx((c, tx) => SaveCore(tx, who, form.Id, row.FormVersion, row.Id, data,
+                new RecordSaveOptions(Status: next, ExpectedVersion: input.Version), SaveMode.Write, ct, run), ct), ct);
     }
 
     /// <summary>The server-side check of data without saving (/validate): the same pipeline as saving, nothing written,
@@ -746,22 +741,26 @@ public sealed partial class RecordStore(
             version = row.FormVersion;
         }
         else version = form.CurrentVersion ?? throw ApiException.BadRequest("این فرم هنوز منتشر نشده است.");
-        await using var c = await db.OpenAsync(ct);
-        await using var tx = await c.BeginTransactionAsync(ct);
-        try
+        var run = new InquiryRun("validate");
+        return await WithInquiries(who, form, recordId, run, async () =>
         {
-            // what the check reads (permissions, settings) runs on this transaction's connection, not a second pooled one
-            var r = await db.Within(tx, () => SaveCore(tx, who, form.Id, version, recordId, data, new RecordSaveOptions(Status: status ?? "submitted"), SaveMode.Check, ct));
-            return (new Dictionary<string, string[]>(), r.Data);
-        }
-        catch (ApiException e) when (e.Errors is not null)
-        {
-            return (e.Errors, null);
-        }
-        finally
-        {
-            await tx.RollbackAsync(CancellationToken.None);
-        }
+            await using var c = await db.OpenAsync(ct);
+            await using var tx = await c.BeginTransactionAsync(ct);
+            try
+            {
+                // what the check reads (permissions, settings) runs on this transaction's connection, not a second pooled one
+                var r = await db.Within(tx, () => SaveCore(tx, who, form.Id, version, recordId, data, new RecordSaveOptions(Status: status ?? "submitted"), SaveMode.Check, ct, run));
+                return ((IDictionary<string, string[]>)new Dictionary<string, string[]>(), (JsonObject?)r.Data);
+            }
+            catch (ApiException e) when (e.Errors is not null)
+            {
+                return (e.Errors, null);
+            }
+            finally
+            {
+                await tx.RollbackAsync(CancellationToken.None);
+            }
+        }, ct);
     }
 
     /// <summary>Moves a record to the recycle bin; returns its new version. With <paramref name="expectedVersion"/> (a bulk
@@ -805,12 +804,15 @@ public sealed partial class RecordStore(
         await db.Tx(async (c, tx) =>
         {
             await forms.RequireWritable(form, tx, ct);
-            // a unique value may have been taken while the record was in the recycle bin (deleted records are not compared)
+            // a unique value may have been taken while the record was in the recycle bin (deleted records are not compared),
+            // and the form's checks may no longer hold for it
             if (row.Status != "draft" && await forms.Version(form.Id, row.FormVersion, ct, tx) is { } version)
             {
                 var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
-                await CheckUnique(tx, form.Id, row.Id, version.Parsed, row.Data, errors, ct);
+                await CheckUnique(tx, who, form.Id, row, version.Parsed, row.Data, row.Status, errors, ct);
                 if (errors.Count > 0) throw ApiException.Validation(errors, "رکورد بازگردانده نشد: مقدار یکتای آن در این فاصله دوباره ثبت شده است.");
+                await RunChecks(tx, who, form, row, version.Parsed, current, row.Data, SaveMode.Write, errors, ct);
+                if (errors.Count > 0) throw ApiException.Validation(errors, "رکورد بازگردانده نشد: بررسی‌های فرم برای آن برقرار نیست.");
             }
             var v = await c.ExecuteScalarAsync<int>(tx.Cmd("update forms.records set deleted_at = null, updated_by = @by, updated_at = now(), version = version + 1 where id = @recordId returning version",
                 new { recordId, by = who.Id }, ct));

@@ -323,6 +323,32 @@ public sealed class RecordSecurity(Db db, AccessService access)
         };
     }
 
+    /// <summary>A record's value as a condition compares it — the projection <see cref="FieldSql"/> makes in SQL (people and
+    /// units by id, lookups by value, a lookup of several records and a list of people as the list of them, files by name,
+    /// a grid's rows as JSON text); dates stay "yyyy-mm-dd", which the evaluator and the SQL read as Tehran midnight.
+    /// (Automation's FormsBridge.ConditionValue makes the same projection.)</summary>
+    public static JsonNode? ConditionValue(FieldDef f, JsonNode? v)
+    {
+        switch (f.Type)
+        {
+            case "user" or "group" or "orgUnit":
+                return v is JsonObject o && J.Str(o, "id") is { } id ? JsonValue.Create(id) : null;
+            case "users":
+                return v is JsonArray ua ? new JsonArray(ua.OfType<JsonObject>().Select(x => J.Str(x, "id")).OfType<string>().Select(x => (JsonNode?)JsonValue.Create(x)).ToArray()) : null;
+            case "files":
+                return v is JsonArray fa ? new JsonArray(fa.OfType<JsonObject>().Select(x => J.Str(x, "name")).OfType<string>().Select(x => (JsonNode?)JsonValue.Create(x)).ToArray()) : null;
+            case "file" or "image" or "signature":
+                return v is JsonObject fo && J.Str(fo, "name") is { } name ? JsonValue.Create(name) : null;
+            case "lookup":
+                if (v is JsonArray refs) return new JsonArray(refs.Select(x => (JsonNode?)(x is JsonObject xo ? xo["value"]?.DeepClone() : x?.DeepClone())).ToArray());
+                return v is JsonObject lo ? lo["value"]?.DeepClone() : v?.DeepClone();
+            case "grid":
+                return v is JsonArray rows ? new JsonArray(rows.Select(r => (JsonNode?)JsonValue.Create(r?.ToJsonString())).ToArray()) : null;
+            default:
+                return v?.DeepClone();
+        }
+    }
+
     /// <summary>Expression an ORDER BY uses for a field (and the expression index of "indexed" fields).</summary>
     public static string SortSql(FieldDef f, string col = "r.data")
     {

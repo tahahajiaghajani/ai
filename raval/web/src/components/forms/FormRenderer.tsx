@@ -4,7 +4,7 @@
 // (Modules/Forms/Validation/FormValidator.cs): same rules, fallbacks and Persian messages — change both together.
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  AutoComplete, Badge, Button, Card, Checkbox, Col, Collapse, Divider, Form, Image, Input, InputNumber, Radio, Rate, Row, Select,
+  Alert, AutoComplete, Badge, Button, Card, Checkbox, Col, Collapse, Divider, Form, Image, Input, InputNumber, Radio, Rate, Row, Select,
   Slider, Space, Switch, Table, Tabs, Tag, Typography, Upload, message,
 } from "antd";
 import { DeleteOutlined, EditOutlined, PaperClipOutlined, PlusOutlined, UploadOutlined } from "@ant-design/icons";
@@ -381,6 +381,8 @@ export function FormRenderer({ schema, value, onChange, fieldStates, readOnly, e
   return (
     <RenderCtx.Provider value={ctx}>
       <Form layout="vertical" component="div">
+        {/* a form-level error of the server (a named check or an inquiry without a field of its own) */}
+        {errors?._ && <Alert type="error" showIcon title={errors._} style={{ marginBottom: 12 }} />}
         <Nodes list={schema.components} />
       </Form>
     </RenderCtx.Provider>

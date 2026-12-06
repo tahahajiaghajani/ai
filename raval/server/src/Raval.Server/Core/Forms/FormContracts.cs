@@ -109,3 +109,42 @@ public interface ICaseSteps
         return result;
     }
 }
+
+/// <summary>
+/// An external inquiry a form makes when a record is saved (settings.inquiries: Shahkar, the civil registry … through the
+/// bank's ESB): <see cref="Method"/> to <see cref="Path"/> under the base URL of the named <see cref="Connection"/> (its
+/// credentials stay there), with <see cref="Body"/> for a POST; {{field}} in them reads <see cref="Values"/> (the record's
+/// values), {{secret.name}} a secret value of the connection. The answer passes when <see cref="OkIf"/> — an expression over
+/// <c>response</c> {status, headers, body} and the values — holds for a 2xx response.
+/// </summary>
+public sealed record InquiryCall(string Key, string Label, string Connection, string Method, string Path, string? Body, string OkIf,
+    int TimeoutSeconds, IReadOnlyDictionary<string, JsonNode?> Values, Guid? UserId);
+
+/// <summary>How an inquiry ended: the service answered and the answer passed or did not (<see cref="Refused"/>), or the
+/// call failed — no answer within the time limit, an error status, a connection that cannot be used (<see cref="Failed"/>).</summary>
+public enum InquiryOutcome { Passed, Refused, Failed }
+
+/// <summary>An inquiry's outcome, the response's HTTP status when there was one and a short code of a failure (HTTP_503 …)
+/// — never the values sent or received.</summary>
+public sealed record InquiryAnswer(InquiryOutcome Outcome, int? Status = null, string? Code = null);
+
+/// <summary>
+/// External inquiries of forms, through the named connections of service tasks (implemented by the process module, which
+/// keeps the connections, their secrets, allowed hosts and response limits).
+/// </summary>
+public interface IFormInquiries
+{
+    /// <summary>Makes the call. Never throws for the service's sake: a failure is <see cref="InquiryOutcome.Failed"/>.</summary>
+    Task<InquiryAnswer> Run(InquiryCall call, CancellationToken ct = default);
+
+    /// <summary>Whether a connection of this name exists.</summary>
+    Task<bool> Exists(string connection, CancellationToken ct = default);
+
+    /// <summary>Null when <paramref name="who"/> may put the connection in a form — the right a process model needs on it,
+    /// «طراحی فرایند»; otherwise why not.</summary>
+    Task<InquiryRefusal?> Refusal(UserContext who, string connection, CancellationToken ct = default);
+}
+
+/// <summary>Why a connection may not be used, in Persian, and the connection's securable when it exists (a refusal that
+/// names it offers «درخواست دسترسی»).</summary>
+public sealed record InquiryRefusal(string Message, Guid? SecurableId);

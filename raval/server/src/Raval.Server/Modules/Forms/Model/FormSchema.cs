@@ -150,6 +150,13 @@ public sealed class FieldDef
     public string? Mask { get; init; }
     public FieldAccessDef? Access { get; init; }
     public bool Unique { get; init; }
+    /// <summary>unique: other fields of the record taken with this one — the combination is what must not repeat.</summary>
+    public IReadOnlyList<string>? UniqueWith { get; init; }
+    /// <summary>unique: a condition (<see cref="Condition"/>) of the records the uniqueness holds among; a record it does not
+    /// hold for is not checked («only among open requests»).</summary>
+    public JsonNode? UniqueWhere { get; init; }
+    /// <summary>unique: the message of a repeated value (Persian), instead of the default one.</summary>
+    public string? UniqueMessage { get; init; }
     public bool Indexed { get; init; }
     /// <summary>user/users: the people in it are responsible for the record («مسئول») and watch it (Collaboration).</summary>
     public bool Responsible { get; init; }
@@ -196,6 +203,93 @@ public sealed class FormSettingsDef
     public string ItemRead { get; init; } = "all";
     /// <summary>all | own | none</summary>
     public string ItemEdit { get; init; } = "all";
+    /// <summary>Named checks over other records (<c>settings.checks</c>), run when a record is saved or checked.</summary>
+    public IReadOnlyList<RecordCheckDef> Checks { get; init; } = [];
+    /// <summary>External inquiries (<c>settings.inquiries</c>), made when people save a record or check it.</summary>
+    public IReadOnlyList<InquiryDef> Inquiries { get; init; } = [];
+}
+
+/// <summary>A pair of a named check: <see cref="Field"/> of the counted records (or one of their system fields) holds the
+/// value <see cref="Value"/>, a field of the record being saved, holds.</summary>
+public sealed record CheckMatchDef(string Field, string Value);
+
+/// <summary>
+/// A named check (<c>settings.checks</c>): an RQL count over the records of another form — or of this one (<see cref="Form"/>
+/// empty), the record itself left out — that match <see cref="Where"/> and whose <see cref="Match"/> fields hold this record's
+/// values. The count must stay within <see cref="Min"/> and <see cref="Max"/> (at most 0 when neither is given: «no open
+/// request for this customer»), or the save is refused with <see cref="Message"/> at <see cref="Field"/> (the form's own
+/// message, «_», without one). Drafts are neither checked nor counted; a check whose match has no value yet does not run.
+/// </summary>
+public sealed class RecordCheckDef
+{
+    public string Key { get; init; } = "";
+    public string Label { get; init; } = "";
+    public string? Form { get; init; }
+    public string? Where { get; init; }
+    public IReadOnlyList<CheckMatchDef> Match { get; init; } = [];
+    public int? Min { get; init; }
+    public int? Max { get; init; }
+    public string Message { get; init; } = "";
+    public string? Field { get; init; }
+
+    /// <summary>The most records the count may find: <see cref="Max"/>, or 0 when no limit is given.</summary>
+    public int? Most => Max ?? (Min is null ? 0 : null);
+}
+
+/// <summary>
+/// An external inquiry (<c>settings.inquiries</c>: Shahkar, the civil registry … through the bank's ESB): a call through a
+/// named connection of the process module (<see cref="Raval.Core.Forms.IFormInquiries"/>) — <see cref="Method"/> to
+/// <see cref="Path"/> under the connection's base URL, with <see cref="Body"/> for a POST — whose answer must satisfy
+/// <see cref="OkIf"/> (an expression over <c>response</c> {status, headers, body} and the record's fields), or the save is
+/// refused with <see cref="Message"/>. {{field}} in the path and body sends a field's value (<see cref="Sends"/>);
+/// {{secret.name}} a secret value of the connection. A service that does not answer within <see cref="TimeoutSeconds"/>
+/// (or fails) refuses the save unless <see cref="BlockOnError"/> is off. Every call is audited («record.inquiry»).
+/// </summary>
+public sealed class InquiryDef
+{
+    public const int DefaultTimeoutSeconds = 10;
+    public const int MaxTimeoutSeconds = 30;
+
+    public string Key { get; init; } = "";
+    public string Label { get; init; } = "";
+    public string Connection { get; init; } = "";
+    /// <summary>GET | POST</summary>
+    public string Method { get; init; } = "GET";
+    public string Path { get; init; } = "";
+    public string? Body { get; init; }
+    public string OkIf { get; init; } = "";
+    public string Message { get; init; } = "";
+    public string? Field { get; init; }
+    public int TimeoutSeconds { get; init; } = DefaultTimeoutSeconds;
+    public bool BlockOnError { get; init; } = true;
+    /// <summary>The record's fields the request sends ({{field}} or {{field.part}} in its path and body), in order.</summary>
+    public IReadOnlyList<string> Sends { get; init; } = [];
+
+    /// <summary>{{…}} placeholders of a template (group 1: what is inside).</summary>
+    public static readonly Regex PlaceholderRe = new(@"\{\{\s*(.+?)\s*\}\}", RegexOptions.Singleline | RegexOptions.CultureInvariant);
+
+    /// <summary>A placeholder that reads a value: a field, or a part of it (customer.value), or a secret of the connection.</summary>
+    public static readonly Regex PathRe = new(@"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$", RegexOptions.CultureInvariant);
+
+    /// <summary>What the placeholders of the templates read: the first part of each path, in order (secret.x left out),
+    /// and the placeholders that are no path (the linter refuses them: the request sends field values only).</summary>
+    public static (List<string> Fields, List<string> Other) Placeholders(params string?[] templates)
+    {
+        var fields = new List<string>();
+        var other = new List<string>();
+        foreach (var t in templates)
+        {
+            if (string.IsNullOrEmpty(t)) continue;
+            foreach (Match m in PlaceholderRe.Matches(t))
+            {
+                var inner = m.Groups[1].Value.Trim();
+                if (!PathRe.IsMatch(inner)) { other.Add(inner); continue; }
+                var head = inner.Split('.')[0];
+                if (head != "secret" && !fields.Contains(head, StringComparer.Ordinal)) fields.Add(head);
+            }
+        }
+        return (fields, other);
+    }
 }
 
 /// <summary>
@@ -386,6 +480,11 @@ public sealed class ParsedSchema
                 ReadOnlyFor = Principals(a["readOnlyFor"]),
             } : null,
             Unique = J.Bool(c, "unique"),
+            UniqueWith = c["uniqueWith"] is JsonArray uw
+                ? uw.Select(J.Text).OfType<string>().Where(x => x.Length > 0).Distinct(StringComparer.Ordinal).ToList()
+                : null,
+            UniqueWhere = c["uniqueWhere"] is JsonObject uwc && !Condition.IsEmpty(uwc) ? uwc.DeepClone() : null,
+            UniqueMessage = J.Str(c, "uniqueMessage") is { } um && !string.IsNullOrWhiteSpace(um) ? um.Trim() : null,
             Indexed = J.Bool(c, "indexed"),
             Responsible = J.Bool(c, "responsible"),
             Content = J.Str(c, "content"),
@@ -423,6 +522,48 @@ public sealed class ParsedSchema
             AllowDraft = !s.ContainsKey("allowDraft") || J.Bool(s, "allowDraft"),
             ItemRead = J.Str(item ?? [], "read") is "own" ? "own" : "all",
             ItemEdit = J.Str(item ?? [], "edit") switch { "own" => "own", "none" => "none", _ => "all" },
+            Checks = s["checks"] is JsonArray checks ? checks.OfType<JsonObject>().Select(ParseCheck).ToList() : [],
+            Inquiries = s["inquiries"] is JsonArray inquiries ? inquiries.OfType<JsonObject>().Select(ParseInquiry).ToList() : [],
+        };
+    }
+
+    private static string? Given(JsonObject o, string key) => J.Str(o, key) is { } s && !string.IsNullOrWhiteSpace(s) ? s.Trim() : null;
+
+    private static RecordCheckDef ParseCheck(JsonObject c) => new()
+    {
+        Key = Given(c, "key") ?? "",
+        Label = Given(c, "label") ?? Given(c, "key") ?? "",
+        Form = Given(c, "form"),
+        Where = Given(c, "where"),
+        Match = c["match"] is JsonArray m
+            ? m.OfType<JsonObject>().Select(x => new CheckMatchDef(Given(x, "field") ?? "", Given(x, "value") ?? "")).ToList()
+            : [],
+        // whole records, as a count is compared with them: «at least 0.5» is at least one, «at most 2.5» at most two
+        Min = J.Whole(c, "min", Math.Ceiling),
+        Max = J.Whole(c, "max", Math.Floor),
+        Message = Given(c, "message") ?? "",
+        Field = Given(c, "field"),
+    };
+
+    private static InquiryDef ParseInquiry(JsonObject c)
+    {
+        var path = J.Str(c, "path") ?? "";
+        var method = (Given(c, "method") ?? "GET").ToUpperInvariant() is "POST" ? "POST" : "GET";
+        var body = method == "POST" ? Given(c, "body") : null;
+        return new InquiryDef
+        {
+            Key = Given(c, "key") ?? "",
+            Label = Given(c, "label") ?? Given(c, "key") ?? "",
+            Connection = Given(c, "connection") ?? "",
+            Method = method,
+            Path = path.Trim(),
+            Body = body,
+            OkIf = Given(c, "okIf") ?? "",
+            Message = Given(c, "message") ?? "",
+            Field = Given(c, "field"),
+            TimeoutSeconds = Math.Clamp(J.Int(c, "timeoutSeconds") ?? InquiryDef.DefaultTimeoutSeconds, 1, InquiryDef.MaxTimeoutSeconds),
+            BlockOnError = J.Str(c, "onError") != "allow",
+            Sends = InquiryDef.Placeholders(path, body).Fields,
         };
     }
 }

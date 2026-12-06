@@ -14,7 +14,8 @@ using Raval.Modules.Forms.Validation;
 
 namespace Raval.Modules.Forms;
 
-public sealed record LintRequest(JsonNode? Schema);
+/// <summary>A schema to lint; <paramref name="FormId"/> the form it is a draft of (its checks over itself).</summary>
+public sealed record LintRequest(JsonNode? Schema, Guid? FormId = null);
 public sealed record ValidateRequest(JsonObject? Data, string? Status, Guid? RecordId);
 public sealed record QueryRequest(JsonNode? Filter, string? Q, string? Sort, int? Page, int? PageSize, Guid? ViewId, string? Status, string? GroupBy, bool? Deleted, bool? Mine,
     string? Rql = null, GroupQuery? Group = null, WindowQuery? Window = null);
@@ -91,10 +92,12 @@ public static class FormEndpoints
         g.MapPost("/", async (FormInput input, UserContext who, FormStore forms, CancellationToken ct) =>
             Results.Ok(new { id = await forms.Create(who, input, ct) }));
 
-        g.MapPost("/lint", async (LintRequest req, UserContext who, FormStore forms, CancellationToken ct) =>
+        g.MapPost("/lint", async (LintRequest req, UserContext who, FormStore forms, AccessService access, CancellationToken ct) =>
         {
             who.Require();
-            return Results.Ok(new { issues = await forms.Lint(req.Schema, ct) });
+            // the form is read for its designer only (what its older versions made sensitive)
+            var self = req.FormId is { } fid && await forms.Get(fid, ct) is { } f && await access.Has(who, f.SecurableId, Perm.ManageLists, ct) ? f : null;
+            return Results.Ok(new { issues = await forms.Lint(req.Schema, ct, self) });
         });
 
         g.MapPost("/ai/generate", async (GenerateInput input, UserContext who, FormAi ai, CancellationToken ct) =>

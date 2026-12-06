@@ -7,7 +7,9 @@ import {
   NUMERIC_TYPES, RESERVED_KEYS, SCALAR_TYPES,
   type Component, type FieldComponent, type FieldType, type FormSchema, type Validation,
 } from "@/components/forms/schema";
+import { ConditionBuilder } from "@/components/ConditionBuilder";
 import { AccessEditor, ExpressionInput, FillEditor, OptionsEditor, SourceEditor } from "./editors";
+import { conditionFieldsOf } from "./RulesEditors";
 
 const Label = ({ children }: { children: React.ReactNode }) => <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>{children}</div>;
 
@@ -43,6 +45,22 @@ export function Properties({ schema, comp, onChange, onRename, onRemove, keys }:
       {isContainer(comp)
         ? <ContainerProps schema={schema} comp={comp} onChange={onChange} />
         : <FieldProps schema={schema} f={comp as FieldComponent} onChange={(f) => onChange(f)} />}
+    </div>
+  );
+}
+
+/** A unique field's combination with other fields, the records it is unique among and its message (server: RecordStore.CheckUnique). */
+function UniqueExtras({ schema, f, set }: { schema: FormSchema; f: FieldComponent; set: (patch: Partial<FieldComponent>) => void }) {
+  const partners = flattenFields(schema.components).filter((x) => x.key !== f.key && SCALAR_TYPES.includes(x.type) && !isListField(x));
+  return (
+    <div style={{ width: "100%" }}>
+      <Label>یکتا همراه با (ترکیب فیلدها)</Label>
+      <Select mode="multiple" size="small" style={{ width: "100%" }} value={f.uniqueWith ?? []} placeholder="فقط همین فیلد" optionFilterProp="label"
+        options={partners.map((x) => ({ value: x.key, label: x.label || x.key }))} onChange={(v: string[]) => set({ uniqueWith: v.length ? v : undefined })} />
+      <Label>فقط میان رکوردهایی که…</Label>
+      <ConditionBuilder fields={conditionFieldsOf(schema)} value={f.uniqueWhere ?? null} onChange={(c) => set({ uniqueWhere: c ?? undefined })} />
+      <Label>پیام تکرار</Label>
+      <Input size="small" value={f.uniqueMessage ?? ""} placeholder="این مقدار پیش‌تر ثبت شده است." onChange={(e) => set({ uniqueMessage: e.target.value || undefined })} />
     </div>
   );
 }
@@ -223,7 +241,9 @@ function FieldProps({ schema, f, onChange, inGrid }: { schema: FormSchema; f: Fi
         <>
           <SourceEditor value={f.optionsSource ?? { type: "form", formKey: "", valueField: "", labelField: "" }} schema={schema} selfKey={f.key} onChange={(optionsSource) => set({ optionsSource })} />
           <Checkbox style={{ marginTop: 12 }} checked={!!f.multiple}
-            onChange={(e) => set(e.target.checked ? { multiple: true, fill: undefined, unique: undefined, indexed: undefined } : { multiple: undefined })}>
+            onChange={(e) => set(e.target.checked
+              ? { multiple: true, fill: undefined, unique: undefined, uniqueWith: undefined, uniqueWhere: undefined, uniqueMessage: undefined, indexed: undefined }
+              : { multiple: undefined })}>
             چند رکوردی
           </Checkbox>
           {!f.multiple && (
@@ -265,7 +285,11 @@ function FieldProps({ schema, f, onChange, inGrid }: { schema: FormSchema; f: Fi
           <Input size="small" value={f.validation?.exprMessage ?? ""} onChange={(e) => setVal({ exprMessage: e.target.value })} />
           {!inGrid && SCALAR_TYPES.includes(f.type) && !isList && (
             <Space orientation="vertical" style={{ marginTop: 12 }}>
-              <Checkbox checked={!!f.unique} onChange={(e) => set({ unique: e.target.checked || undefined })}>یکتا (مقدار تکراری پذیرفته نشود)</Checkbox>
+              <Checkbox checked={!!f.unique}
+                onChange={(e) => set(e.target.checked ? { unique: true } : { unique: undefined, uniqueWith: undefined, uniqueWhere: undefined, uniqueMessage: undefined })}>
+                یکتا (مقدار تکراری پذیرفته نشود)
+              </Checkbox>
+              {f.unique && <UniqueExtras schema={schema} f={f} set={set} />}
               <Checkbox checked={!!f.indexed} onChange={(e) => set({ indexed: e.target.checked || undefined })}>نمایه برای جستجو و گزارش سریع</Checkbox>
             </Space>
           )}

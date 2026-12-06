@@ -2,7 +2,7 @@
 // patterns and expressions — syntax and the subset the browser's interpreter (lib/expr.ts) runs.
 import { HELPERS, parse } from "@/lib/expr";
 import {
-  CHOICE_TYPES, FIELD_TYPE_LABELS, fieldEntries, fillable, flattenFields, isContainer, KEY_PATTERN, lookupValueCalls, lookupValueLiteral,
+  CHOICE_TYPES, FIELD_TYPE_LABELS, fieldEntries, fillable, flattenFields, isContainer, isListField, KEY_PATTERN, lookupValueCalls, lookupValueLiteral,
   NUMERIC_TYPES, RESERVED_KEYS, SCALAR_TYPES,
   type Component, type FieldComponent, type FieldType, type FormSchema,
 } from "@/components/forms/schema";
@@ -122,7 +122,95 @@ export function quickLint(schema: FormSchema): LintIssue[] {
   walk(schema.components ?? []);
   if (fieldEntries(schema.components ?? []).length === 0) warn(undefined, "فرم هیچ فیلدی ندارد.");
   lookups(schema, err);
+  rules(schema, err, warn);
   return issues;
+}
+
+/** Placeholders of an inquiry's path and body: the fields they send (secret.x left out) and those that are no path. */
+export function inquiryPlaceholders(...templates: (string | undefined)[]): { fields: string[]; other: string[] } {
+  const fields: string[] = [];
+  const other: string[] = [];
+  for (const t of templates) {
+    for (const m of (t ?? "").matchAll(/\{\{\s*([\s\S]+?)\s*\}\}/g)) {
+      const inner = m[1].trim();
+      if (!/^[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)*$/.test(inner)) { other.push(inner); continue; }
+      const head = inner.split(".")[0];
+      if (head !== "secret" && !fields.includes(head)) fields.push(head);
+    }
+  }
+  return { fields, other };
+}
+
+/** Uniqueness over several fields, named checks and inquiries (server: FormLinter.LintUniques, LintChecks, LintInquiries;
+ *  the server also checks the counted forms' fields and the connections at publish). */
+function rules(schema: FormSchema, err: (key: string | undefined, message: string) => void, warn: (key: string | undefined, message: string) => void) {
+  const all = flattenFields(schema.components ?? []);
+  const byKey = new Map(all.map((f) => [f.key, f]));
+  const typeLabel = (t: string) => FIELD_TYPE_LABELS[t as FieldType] ?? t;
+  const notCompared = ["grid", "file", "files", "image", "signature"];
+  for (const f of all) {
+    if (!f.unique) {
+      if (f.uniqueWith?.length || f.uniqueWhere || f.uniqueMessage) warn(f.key, `«${f.label}» یکتا نیست؛ ترکیب، شرط و پیام یکتایی آن به کار نمی‌رود.`);
+      continue;
+    }
+    for (const p of f.uniqueWith ?? []) {
+      const pf = byKey.get(p);
+      if (!pf) err(f.key, `فیلد «${p}» که «${f.label}» با آن یکتا است در این فرم نیست.`);
+      else if (pf === f) err(f.key, `«${f.label}» با خودش ترکیب یکتا نمی‌سازد.`);
+      else if (isListField(pf) || !SCALAR_TYPES.includes(pf.type)) err(f.key, `«${pf.label}» از نوع «${typeLabel(pf.type)}» در ترکیب یکتای «${f.label}» جا نمی‌گیرد.`);
+    }
+  }
+  const settings = schema.settings ?? {};
+  const checkKeys = new Set<string>();
+  (settings.checks ?? []).forEach((c, i) => {
+    const name = c.label?.trim() || c.key?.trim() || String(i + 1);
+    const e = (m: string) => err(undefined, `بررسی «${name}»: ${m}`);
+    if (!KEY_PATTERN.test(c.key ?? "")) e("کلید آن باید با حرف کوچک لاتین شروع شود و فقط حرف و عدد لاتین داشته باشد.");
+    else if (checkKeys.has(c.key)) e(`کلید «${c.key}» تکراری است.`);
+    checkKeys.add(c.key);
+    if (!c.message?.trim()) e("پیامی که به ثبت‌کننده نشان داده می‌شود لازم است.");
+    if (c.field && !byKey.has(c.field)) e(`فیلد «${c.field}» که پیام کنار آن نشان داده می‌شود در این فرم نیست.`);
+    for (const [v, what] of [[c.min, "حداقل"], [c.max, "حداکثر"]] as const)
+      if (v != null && (v < 0 || !Number.isInteger(v))) e(`${what} تعداد باید عدد صحیح نامنفی باشد.`);
+    if (c.min != null && c.max != null && c.min > c.max) e("حداقل تعداد از حداکثر بیشتر است.");
+    if (c.min === 0 && c.max == null) e("حداقل صفر همیشه برقرار است؛ حداکثر یا حداقل بزرگ‌تری بدهید.");
+    for (const m of c.match ?? []) {
+      const own = byKey.get(m.value);
+      if (!m.field || !m.value) e("هر جفت مقایسه یک فیلد فرم شمرده‌شده و یک فیلد این فرم لازم دارد.");
+      else if (!own) e(`فیلد «${m.value}» در این فرم نیست.`);
+      else if (notCompared.includes(own.type)) e(`«${own.label}» از نوع «${typeLabel(own.type)}» با رکوردهای دیگر مقایسه نمی‌شود.`);
+    }
+  });
+  const inquiryKeys = new Set<string>();
+  (settings.inquiries ?? []).forEach((q, i) => {
+    const name = q.label?.trim() || q.key?.trim() || String(i + 1);
+    const e = (m: string) => err(undefined, `استعلام «${name}»: ${m}`);
+    if (!KEY_PATTERN.test(q.key ?? "")) e("کلید آن باید با حرف کوچک لاتین شروع شود و فقط حرف و عدد لاتین داشته باشد.");
+    else if (inquiryKeys.has(q.key)) e(`کلید «${q.key}» تکراری است.`);
+    inquiryKeys.add(q.key);
+    if (!q.connection?.trim()) e("اتصال آن مشخص نیست.");
+    const path = q.path ?? "";
+    if (path.includes("://") || path.startsWith("//") || path.startsWith("\\")) e("مسیر آن باید نسبت به نشانی پایهٔ اتصال باشد (مثل shahkar/match?code={{nationalCode}})، نه یک نشانی کامل.");
+    if (q.method !== "POST" && q.body?.trim()) warn(undefined, `استعلام «${name}»: بدنه فقط با روش POST فرستاده می‌شود.`);
+    const { fields, other } = inquiryPlaceholders(path, q.method === "POST" ? q.body : undefined);
+    for (const x of other) e(`«{{${x}}}» در مسیر یا بدنه فقط کلید یک فیلد (یا secret.نام) می‌پذیرد.`);
+    for (const k of fields) {
+      const f = byKey.get(k);
+      if (!f) e(`«{{${k}}}» فیلد این فرم نیست.`);
+      else if (notCompared.includes(f.type)) e(`«${f.label}» از نوع «${typeLabel(f.type)}» به سرویس فرستاده نمی‌شود.`);
+    }
+    if (!q.okIf?.trim()) e("شرط پذیرش پاسخ لازم است (مثل response.body.matched == true).");
+    else {
+      const what = `شرط پذیرش استعلام «${name}»`;
+      const r = checkExpression(q.okIf);
+      if (r.error) err(undefined, `${what}: ${r.error}`);
+      else for (const id of r.identifiers)
+        if (!byKey.has(id) && id !== "response" && !(id in HELPERS)) warn(undefined, `${what} به «${id}» اشاره می‌کند که فیلدی با این کلید نیست.`);
+    }
+    if (!q.message?.trim()) e("پیامی که با پاسخ ناپذیرفته نشان داده می‌شود لازم است.");
+    if (q.field && !byKey.has(q.field)) e(`فیلد «${q.field}» که پیام کنار آن نشان داده می‌شود در این فرم نیست.`);
+    if (q.timeoutSeconds != null && (q.timeoutSeconds < 1 || q.timeoutSeconds > 30 || !Number.isInteger(q.timeoutSeconds))) e("مهلت پاسخ باید عدد صحیحی از ۱ تا ۳۰ ثانیه باشد.");
+  });
 }
 
 /** The fields lookups fill and the lookups lookupValue reads (server: FormLinter.LintLookups, which also checks the source

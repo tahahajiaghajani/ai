@@ -79,7 +79,7 @@ export function FillPage() {
       const fe = fieldErrors(e);
       if (fe) {
         setErrors(fe);
-        message.error(Object.entries(fe).map(([k, m]) => (fieldByKey(d.schema, k) ? m : `${k}: ${m}`)).slice(0, 3).join(" "));
+        message.error(Object.entries(fe).map(([k, m]) => (k === "_" || fieldByKey(d.schema, k) ? m : `${k}: ${m}`)).slice(0, 3).join(" "));
       } else message.error(errorMessage(e));
     } finally {
       setSaving(null);
