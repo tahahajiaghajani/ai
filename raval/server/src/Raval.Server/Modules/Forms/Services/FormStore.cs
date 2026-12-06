@@ -169,8 +169,10 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
 
     /// <summary>
     /// What publishing named checks and inquiries asks of the person, for those new or changed since the published version:
-    /// to read the items of each other form a check counts (its answer tells whoever saves about those records), and the
-    /// right a process model needs on each connection an inquiry calls («طراحی فرایند»; a refusal is audited).
+    /// to read every record a check counts — of another form or of this one — without a row filter, «own records only» or a
+    /// record with unique permissions they may not read (<see cref="RecordSecurity.ReadsEvery"/>: its answer tells whoever
+    /// saves about all of them, so its designer answers for all of them), and the right a process model needs on each
+    /// connection an inquiry calls («طراحی فرایند»; a refusal is audited).
     /// </summary>
     private async Task DemandRuleRights(UserContext who, FormRow form, ParsedSchema next, ParsedSchema? previous, CancellationToken ct)
     {
@@ -179,11 +181,13 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
             (s?.Raw["settings"]?[list] as JsonArray)?.OfType<JsonObject>().FirstOrDefault(x => J.Str(x, "key")?.Trim() == key);
         bool Changed(string list, string key) => Entry(previous, list, key) is not { } before || !JsonNode.DeepEquals(before, Entry(next, list, key));
 
-        foreach (var check in next.Settings.Checks.Where(c => c.Form is not null && c.Form != form.Key && Changed("checks", c.Key)))
+        foreach (var check in next.Settings.Checks.Where(c => Changed("checks", c.Key)))
         {
-            if (await GetByKey(check.Form!, ct) is not { } target) continue; // the linter refused it
-            await access.Demand(who, target.SecurableId, Perm.ViewItems, ct,
-                $"بررسی «{check.Label}» رکوردهای فرم «{target.Title}» را می‌شمارد؛ برای انتشار آن باید موارد آن فرم را ببینید.");
+            var target = check.Form is null || check.Form == form.Key ? form : await GetByKey(check.Form, ct);
+            if (target is null) continue; // the linter refused it
+            if (await security.ReadsEvery(who, target, ct)) continue;
+            throw AccessService.Refusal(target.SecurableId,
+                $"بررسی «{check.Label}» همهٔ رکوردهای فرم «{target.Title}» را می‌شمارد؛ برای انتشار آن باید همهٔ موارد آن فرم را بی‌محدودیت ببینید.");
         }
         var service = inquiries.FirstOrDefault();
         foreach (var name in next.Settings.Inquiries.Where(q => Changed("inquiries", q.Key)).Select(q => q.Connection).Distinct(StringComparer.Ordinal))

@@ -204,6 +204,28 @@ public sealed class RecordSecurity(Db db, AccessService access)
         return parts.Count == 0 ? "false" : "(" + string.Join(" or ", parts) + ")";
     }
 
+    /// <summary>
+    /// Whether the person reads every live record of the form that is not a draft — what a rule that counts all of them (a
+    /// named check) answers about: ViewItems on the form without a row filter, not «own records only» (unless they design
+    /// the list), and ViewItems without a row filter on every record with unique permissions. <see cref="AccessService.Demand"/>
+    /// and <see cref="RecordPerms"/> cannot decide this: they hold whatever bits any matching assignment gives, row filter or not.
+    /// </summary>
+    public async Task<bool> ReadsEvery(UserContext who, FormRow form, CancellationToken ct = default)
+    {
+        if (who.IsSystem) return true;
+        if (who.User is null) return false;
+        if (!(await access.Rows(who, form.SecurableId, Perm.ViewItems, ct)).All) return false;
+        if (form.LiveSettings.ItemRead == "own" && !(await access.Effective(who, form.SecurableId, ct)).Has(Perm.ManageLists)) return false;
+        var acls = (await db.Query<Guid>("""
+            select distinct s.acl_id from forms.records r join iam.securables s on s.id = r.securable_id
+            where r.form_id = @formId and r.securable_id is not null and not s.inherits and r.deleted_at is null and r.status <> 'draft'
+            """, new { formId = form.Id }, ct)).ToList();
+        await access.Warm(acls, ct);
+        foreach (var acl in acls)
+            if (!(await access.Rows(who, acl, Perm.ViewItems, ct)).All) return false;
+        return true;
+    }
+
     /// <summary>Whether the person holds <paramref name="perm"/> on one record (same predicate as lists).</summary>
     public async Task<bool> Can(UserContext who, FormRow form, ParsedSchema schema, Guid recordId, Perm perm, NpgsqlTransaction? tx = null, CancellationToken ct = default)
     {

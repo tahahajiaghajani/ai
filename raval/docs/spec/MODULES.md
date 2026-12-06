@@ -112,7 +112,10 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
     the form's rule (it reads every record, like uniqueness) and answers only that message — never a count or a record —
     and it never reads a field sensitive in any version or hidden from anyone in the counted form: the linter refuses
     them, and a check that comes to need one (or whose form is gone) refuses saving with a message naming it. Publishing
-    a changed check over another form needs `ViewItems` on that form.
+    a new or changed check — over another form or this one — needs reading every record it counts
+    (`RecordSecurity.ReadsEvery`): `ViewItems` on that form without a row filter, not «own records only» (unless
+    ManageLists), and every record of it with unique permissions; the refusal names that form (its 403 offers «درخواست
+    دسترسی»). Checks published unchanged are not asked again.
   - *Inquiries* (`settings.inquiries[]`: `key, label, connection, method GET|POST, path, body?, okIf, message, field?,
     timeoutSeconds 1–30 (10), onError block|allow`): a request through a process connection (`Modules/Process/Connectors/
     FormInquiries.cs` behind `IFormInquiries`: its base URL, credentials, allowed hosts; `{{field}}` sends a value,

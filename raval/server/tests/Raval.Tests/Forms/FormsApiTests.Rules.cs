@@ -251,6 +251,80 @@ public partial class FormsApiTests
     }
 
     [DbFact]
+    public async Task ACheckIsPublishedOnlyByADesignerWhoReadsEveryRecordItCounts()
+    {
+        var admin = await Admin();
+        var t = Tag();
+        var ws = await FormsKit.Workspace(admin, "chr" + t);
+        var other = await FormsKit.Workspace(admin, "cro" + t);
+        var clients = await FormsKit.Form(admin, other, "crc-" + t, """
+            {"components":[{"type":"text","key":"code","label":"کد"},{"type":"text","key":"branch","label":"شعبه"}]}
+            """);
+        await FormsKit.Create(admin, clients, new { code = "111", branch = "thr" });
+        var shirazClient = Id(await FormsKit.Create(admin, clients, new { code = "222", branch = "shz" }));
+        const string fields = """[{"type":"text","key":"client","label":"مشتری"},{"type":"text","key":"branch","label":"شعبه"}]""";
+        var orders = await FormsKit.Form(admin, ws, "crd-" + t, $$"""{"components":{{fields}}}""");
+        var designerName = "chr_designer_" + t;
+        var designerId = await app.CreateUser(designerName);
+        var designer = await app.Login(designerName);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, orders), designerId, BuiltinLevels.Design.Id);
+        // the designer reads the Tehran clients only
+        var clientsSid = await FormsKit.SecurableOf(admin, clients);
+        await FormsKit.Grant(admin, clientsSid, designerId, BuiltinLevels.ReadLevel.Id, """{"field":"branch","op":"eq","value":"thr"}""");
+
+        async Task<HttpResponseMessage> Publish(HttpClient who, params string[] checks)
+        {
+            var detail = await who.GetJson($"/api/forms/{orders}");
+            await who.PutJson($"/api/forms/{orders}", new
+            {
+                schema = JsonNode.Parse("""{"components":""" + fields + ""","settings":{"checks":[""" + string.Join(",", checks) + "]}}"),
+                rev = detail["draftRev"]!.GetValue<int>(),
+            });
+            return await who.PostAsJsonAsync($"/api/forms/{orders}/publish", new { });
+        }
+        var shiraz = $$"""{"key":"shiraz","label":"مشتری شیراز","form":"crc-{{t}}","where":"branch = \"shz\"","match":[{"field":"code","value":"client"}],"message":"هست"}""";
+
+        // the check counts every record of its form: its answer would tell of the Shiraz clients the designer may not read
+        var refused = await Publish(designer, shiraz);
+        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+        Assert.Contains("مشتری شیراز", await refused.Content.ReadAsStringAsync());
+        // reading the form without a row filter, a record with unique permissions they may not read still keeps it from them
+        await FormsKit.Grant(admin, clientsSid, designerId, BuiltinLevels.ReadLevel.Id);
+        var sid = (await admin.PostJson($"/api/forms/{clients}/records/{shirazClient}/securable", new { }))["securableId"]!.GetValue<string>();
+        await admin.PostJson($"/api/securables/{sid}/inheritance", new { action = "break", copy = false });
+        Assert.Equal(HttpStatusCode.Forbidden, (await Publish(designer, shiraz)).StatusCode);
+        await FormsKit.Grant(admin, Guid.Parse(sid), designerId, BuiltinLevels.ReadLevel.Id);
+        Assert.True((await Publish(designer, shiraz)).IsSuccessStatusCode);
+        // a list that reads «own records only» keeps the others' records from whoever does not design it
+        var clientsDetail = await admin.GetJson($"/api/forms/{clients}");
+        await admin.PutJson($"/api/forms/{clients}", new
+        {
+            schema = JsonNode.Parse("""
+                {"components":[{"type":"text","key":"code","label":"کد"},{"type":"text","key":"branch","label":"شعبه"}],
+                 "settings":{"itemLevel":{"read":"own"}}}
+                """),
+            rev = clientsDetail["draftRev"]!.GetValue<int>(),
+        });
+        await admin.PostJson($"/api/forms/{clients}/publish", new { });
+        var own = await Publish(designer, shiraz.Replace("\"message\":\"هست\"", "\"message\":\"هنوز هست\""));
+        Assert.Equal(HttpStatusCode.Forbidden, own.StatusCode);
+        Assert.Contains("مشتری شیراز", await own.Content.ReadAsStringAsync());
+
+        // a check over the form itself counts its records too: a designer whose reading of them is filtered may not publish one
+        var limitedName = "chr_limited_" + t;
+        var limitedId = await app.CreateUser(limitedName);
+        var limited = await app.Login(limitedName);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, orders), limitedId, BuiltinLevels.Design.Id, """{"field":"branch","op":"eq","value":"thr"}""");
+        var twin = """{"key":"twin","label":"سفارش همتا","where":"branch = \"shz\"","match":[{"field":"client","value":"client"}],"message":"هست"}""";
+        var self = await Publish(limited, shiraz, twin);
+        Assert.Equal(HttpStatusCode.Forbidden, self.StatusCode);
+        Assert.Contains("سفارش همتا", await self.Content.ReadAsStringAsync());
+        // the checks published before are not theirs to answer for: unchanged, they publish
+        Assert.True((await Publish(limited, shiraz)).IsSuccessStatusCode);
+        Assert.True((await Publish(designer, shiraz, twin)).IsSuccessStatusCode);
+    }
+
+    [DbFact]
     public async Task InquiriesGoThroughAConnectionWithATimeLimitAndAnAuditRecord()
     {
         // the bank's ESB: Shahkar (GET) matches codes that end in 1, the civil registry (POST) knows one dead person
