@@ -12,6 +12,8 @@ import type { UpgradePlan, UpgradePreview } from "./upgrade";
 
 vi.mock("@/app/modules", () => ({ allRecordPanels: () => [] }));
 vi.mock("@/app/live", () => ({ useLiveEvent: () => {} }));
+// the record page's «چاپ» reads who is signed in (a record of their own prints without export rights)
+vi.mock("@/app/auth", () => ({ useAuth: () => ({ me: { user: { id: "u-reader" } }, can: () => true, canAny: () => true }) }));
 vi.mock("@/components/PermissionsPanel", () => ({ PermissionsPanel: () => null }));
 vi.mock("../FillPage", () => ({ ExtractModal: () => null }));
 vi.mock("../collab", () => ({

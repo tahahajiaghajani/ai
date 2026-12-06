@@ -99,7 +99,7 @@ public class RecordUpgradeTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal("normal", preview["data"]!["priority"]!.GetValue<string>());
         Assert.Equal(12, preview["data"]!["qty"]!.GetValue<int>());
         Assert.True(preview["canMove"]!.GetValue<bool>());
-        Assert.Equal(0, preview["refused"]!.AsObject().Count);
+        Assert.Empty(preview["refused"]!.AsObject());
 
         var moved = await (await Move(admin, formId, rid, new { mapping = new[] { new { from = "phone", to = "tel" } }, formVersion = 2 })).Json();
         Assert.True(moved["moved"]!.GetValue<bool>());

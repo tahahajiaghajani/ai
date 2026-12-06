@@ -191,7 +191,7 @@ public sealed class ExpressionEngine
     private static string Text(JsValue? v) => Missing(v) ? "" : JsString(v);
 
     /// <summary>The browser's isBlank: null, undefined, text of spaces only, an empty list.</summary>
-    private static bool Blank(JsValue? v) => Missing(v) || (v!.IsString() && v.AsString().Trim().Length == 0) || (v.IsArray() && v.AsArray().Length == 0);
+    private static bool Blank(JsValue? v) => v is null || Missing(v) || (v.IsString() && v.AsString().Trim().Length == 0) || (v.IsArray() && v.AsArray().Length == 0);
 
     /// <summary>A helper that takes any number of arguments, as the browser's (...a): sum(a, b, c) or sum(list). A delegate
     /// taking JsValue[] would not do: Jint converts the first argument to the array and drops the others (sum(1, 2) failed,

@@ -460,7 +460,9 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
               {"type":"textarea","key":"note","label":"یادداشت"}
             ]}
             """;
-        var form = await FormsKit.Form(w.Admin, w.Workspace, "riskn_" + Guid.NewGuid().ToString("N")[..8], v1);
+        // a form, not a list: an edit keeps a record on the version it was saved with (a list's item would move to the current
+        // version on its first edit — FormSettingsDef.EditsMove), so one record of each version is edited below
+        var form = await FormsKit.Form(w.Admin, w.Workspace, "riskn_" + Guid.NewGuid().ToString("N")[..8], v1, kind: "form");
         var onStatus = await Create(w.Designer, new
         {
             workspaceId = w.Workspace, formId = form, name = "ریسک زیاد",
