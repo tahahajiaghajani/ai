@@ -12,7 +12,7 @@ import {
   type ReportOutput, type Visual,
 } from "./api";
 import { catalogQuery, useCatalog } from "./catalog";
-import { drillChoices, drillDown, drillList, drillRows, drillTargetUrl, pointLabel, type DrillChoice, type DrillLevel, type DrillPoint } from "./drill";
+import { drillChoices, drillDown, drillList, drillRows, drillTargetUrl, pointLabel, rowsLabel, sameRows, type DrillChoice, type DrillLevel, type DrillPoint } from "./drill";
 import { CHART_NAMES, measures as measuresOf } from "./format";
 import { isList, listPaging } from "./list";
 import { combines, fittingTypes, type ChartSettings } from "./charts/options";
@@ -149,9 +149,9 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
       }
     });
   };
-  // a group's rows: the records or cases list that shows them, in a new tab (where the browser refuses one, here), else the
-  // report's own list of them as a level
-  const rows = (spec: QuerySpec, label: string, point: DrillPoint, from: QuerySpec) =>
+  // a group's rows (`by`: what they are called): the records or cases list that shows them, in a new tab (where the browser
+  // refuses one, here), else the report's own list of them as a level
+  const rows = (spec: QuerySpec, label: string, by: string, point: DrillPoint, from: QuerySpec) =>
     work(async (stillHere) => {
       const url = drillTargetUrl(await reportsApi.drillThrough(spec));
       if (url) {
@@ -162,7 +162,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
       if (!d) throw new Error(UNAVAILABLE);
       const list = drillList(spec, d);
       const o = await query(list);
-      if (stillHere()) add({ level: { spec: list, label, by: "ردیف‌ها", key: "rows" }, point, from, output: o, rows: true }, false);
+      if (stillHere()) add({ level: { spec: list, label, by, key: "rows" }, point, from, output: o, rows: true }, false);
     });
   const back = (n: number) => {
     setLevels((ls) => ls.slice(0, n));
@@ -186,6 +186,11 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
       if (c) go(c);
     },
   });
+  // «ردیف‌ها»: the rows of each figure; where the measures count different rows, those any of them counts, so named
+  const rowsButton = (spec: QuerySpec, go: () => void) => {
+    const b = <Button size="small" icon={<UnorderedListOutlined />} disabled={busy} onClick={go}>{rowsLabel(spec)}</Button>;
+    return sameRows(spec) ? b : <Tooltip title="ردیف‌هایی که دست‌کم یکی از سنجه‌ها می‌شمارد">{b}</Tooltip>;
+  };
   let bar: ReactNode = null;
   if (picked) {
     // a group without a next level (or one that failed): its choices and its rows
@@ -200,9 +205,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
             <Button size="small">جزئیات به تفکیک… <DownOutlined /></Button>
           </Dropdown>
         )}
-        {rowsSpec && (
-          <Button size="small" icon={<UnorderedListOutlined />} disabled={busy} onClick={() => rows(rowsSpec, pointLabel(picked), picked, current.spec)}>ردیف‌ها</Button>
-        )}
+        {rowsSpec && rowsButton(current.spec, () => rows(rowsSpec, pointLabel(picked), rowsLabel(current.spec), picked, current.spec))}
         <Button size="small" type="text" icon={<CloseOutlined />} aria-label="بستن" onClick={() => setPicked(null)} />
       </div>
     );
@@ -218,7 +221,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
         ) : (
           <Tag>به تفکیک {top.level.by}</Tag>
         )}
-        <Button size="small" icon={<UnorderedListOutlined />} disabled={busy} onClick={() => rows(top.level.spec, top.level.label, top.point, top.from)}>ردیف‌ها</Button>
+        {rowsButton(top.level.spec, () => rows(top.level.spec, top.level.label, rowsLabel(top.level.spec), top.point, top.from))}
       </div>
     );
   }

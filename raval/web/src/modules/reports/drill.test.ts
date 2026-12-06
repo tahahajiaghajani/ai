@@ -6,8 +6,8 @@ import { describe, expect, it } from "vitest";
 import type { DatasetInfo, FieldInfo, QueryResult, QuerySpec, ResultColumn, Row } from "./api";
 import { pivotModel } from "./charts/pivot";
 import {
-  bucketDays, drillChoices, drillDown, drillList, drillRows, drillTargetUrl, nextLevel, pivotPoint, pointLabel, pointOf, rowPoint, wholePoint,
-  type DrillPoint,
+  bucketDays, drillChoices, drillDown, drillList, drillRows, drillTargetUrl, measureRows, nextLevel, pivotPoint, pointLabel, pointOf, rowPoint,
+  sameRows, wholePoint, type DrillPoint,
 } from "./drill";
 
 const DATE_BUCKETS = ["day", "week", "jalali_month", "jalali_quarter", "jalali_year", "hour", "weekday", "month_of_year"];
@@ -327,5 +327,39 @@ describe("rows", () => {
     expect(rows).toMatchObject({ dimensions: [{ field: "branch" }], timeRange: { jalaliYear: 1405 }, filters: { field: "branch", op: "eq", value: "thr" } });
     // a list of them: the dataset's own columns and the grouping's
     expect(drillList(rows, ds).dimensions.map((d) => d.field)).toEqual(["branch", "loanType", "decision", "$unit", "tags", "$createdAt"]);
+  });
+
+  it("of a group of filtered measures are the rows they count: the condition they share, else any of theirs", () => {
+    const approved = { field: "decision", op: "eq", value: "approved" };
+    const rejected = { field: "decision", op: "eq", value: "rejected" };
+    const thr = { field: "branch", op: "eq", value: "thr" };
+    const one = result([dim(0, "branch", "شعبه"), count], [{ d0: "thr", d0Label: "تهران", m0: 12 }]);
+    const by = (measures: QuerySpec["measures"]) => spec({ dimensions: [{ field: "branch" }], measures });
+    const rowsOf = (measures: QuerySpec["measures"]) => drillRows(by(measures), ds, rowPoint(one, one.rows[0])!)!;
+    // «تعداد وام‌های تأییدشده»: the approved loans of Tehran, said by the filters (no measure keeps a condition of its own)
+    const single = rowsOf([{ agg: "count", filter: approved }]);
+    expect(single.filters).toEqual({ all: [thr, approved] });
+    expect(single.measures).toEqual([{ agg: "count" }]);
+    expect(measureRows(by([{ agg: "count", filter: approved }]))).toEqual(approved);
+    expect(sameRows(by([{ agg: "count", filter: approved }]))).toBe(true);
+    // a condition every measure shares, its keys in any order
+    const shared = [{ agg: "count", filter: approved }, { agg: "sum", field: "amount", filter: { value: "approved", op: "eq", field: "decision" } }];
+    expect(rowsOf(shared).filters).toEqual({ all: [thr, approved] });
+    expect(sameRows(by(shared))).toBe(true);
+    // conditions that differ: the rows any of them counts, which no one figure is
+    const differ = [{ agg: "count", filter: approved }, { agg: "count", filter: rejected }];
+    expect(rowsOf(differ).filters).toEqual({ all: [thr, { any: [approved, rejected] }] });
+    expect(sameRows(by(differ))).toBe(false);
+    // a rate (approved of all): its count of every row counts them all; a formula counts its measures' rows
+    const rate = [{ agg: "count", filter: approved }, { agg: "count" }, { agg: "formula", formula: "m0 / m1", format: "percent" }];
+    expect(rowsOf(rate).filters).toEqual(thr);
+    expect(measureRows(by(rate))).toBeNull();
+    expect(sameRows(by(rate))).toBe(false);
+    expect(sameRows(by([{ agg: "count" }, { agg: "sum", field: "amount" }]))).toBe(true);
+    // a level's rows listed by the report itself: its measures' rows among the list's conditions
+    const level = { ...by([{ agg: "count", filter: approved }]), dimensions: [{ field: "loanType" }], filters: thr };
+    expect(drillList(level, ds)).toMatchObject({ measures: [], filters: { all: [thr, approved] } });
+    expect(drillList(single, ds).filters).toEqual({ all: [thr, approved] });
+    expect(drillList({ ...level, measures: differ }, ds).filters).toEqual({ all: [thr, { any: [approved, rejected] }] });
   });
 });

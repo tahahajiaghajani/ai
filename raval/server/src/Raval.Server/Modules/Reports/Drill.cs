@@ -50,18 +50,37 @@ public sealed class DrillService(ReportEngine engine, FormStore forms, RecordQue
         return new DrillTarget(List, null, null);
     }
 
-    /// <summary>The rows of a spec as one condition on its dataset's fields: its filters and its period on its time field (from the
-    /// first instant, before the last — written back as Tehran days where they start one).</summary>
+    /// <summary>The rows of a spec as one condition on its dataset's fields: its filters, the rows its measures count
+    /// (<see cref="MeasureRows"/>) and its period on its time field (from the first instant, before the last — written back as
+    /// Tehran days where they start one).</summary>
     public static JsonNode? Condition(DatasetDef ds, QuerySpec spec, DateTime nowUtc)
     {
         var parts = new JsonArray();
         if (!Raval.Core.Conditions.Condition.IsEmpty(spec.Filters)) parts.Add(spec.Filters!.DeepClone());
+        if (MeasureRows(spec) is { } counted) parts.Add(counted);
         if (Periods.Resolve(spec.TimeRange, nowUtc) is { } period && (spec.TimeRange?.Field ?? ds.DefaultTime) is { } time)
         {
             parts.Add(new JsonObject { ["field"] = time, ["op"] = "gte", ["value"] = Instant(period.From) });
             parts.Add(new JsonObject { ["field"] = time, ["op"] = "lt", ["value"] = Instant(period.To) });
         }
         return parts.Count switch { 0 => null, 1 => parts[0]!.DeepClone(), _ => new JsonObject { ["all"] = parts } };
+    }
+
+    /// <summary>
+    /// The rows a spec's measures count beyond its filters, as a condition: a measure's own (<see cref="MeasureSpec.Filter"/>) — the
+    /// one every measure shares, else any of theirs (a row one of them counts) —, or null when a measure counts every row (one
+    /// without a condition; a formula works out its measures'). web <c>drill.ts</c> (<c>measureRows</c>) says them alike.
+    /// </summary>
+    public static JsonNode? MeasureRows(QuerySpec spec)
+    {
+        var own = new List<JsonNode>();
+        foreach (var m in spec.Measures)
+        {
+            if (m.IsFormula) continue;
+            if (Raval.Core.Conditions.Condition.IsEmpty(m.Filter)) return null;
+            if (!own.Any(c => JsonNode.DeepEquals(c, m.Filter))) own.Add(m.Filter!.DeepClone());
+        }
+        return own.Count switch { 0 => null, 1 => own[0], _ => new JsonObject { ["any"] = new JsonArray([.. own]) } };
     }
 
     private static string Instant(DateTime utc) => utc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);

@@ -84,6 +84,40 @@ public class ReportDrillTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
     }
 
     [DbFact]
+    public async Task TheRowsOfAGroupAreTheRowsItsMeasuresCount()
+    {
+        // «تعداد وام‌های تأییدشده به تفکیک شعبه»: Tehran's bar counts its approved loans only (the measure's own condition), and its
+        // rows in the records list are those — not every loan of Tehran
+        Fresh();
+        var analyst = await fx.Client("rpt_analyst");
+        var tehran = new { field = "branch", op = "eq", value = "tehran" };
+        JsonNode Decided(string value) => new JsonObject { ["field"] = "decision", ["op"] = "eq", ["value"] = value };
+        object Spec(params object[] measures) => new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures, filters = tehran };
+        async Task<(List<decimal> Figures, long Listed)> Rows(object spec)
+        {
+            var figures = (await analyst.PostJson("/api/reports/query", new { spec }))["result"]!["rows"]!.AsArray().Single()!.AsObject()
+                .Where(x => x.Key.StartsWith('m')).OrderBy(x => x.Key).Select(x => N(x.Value)).ToList();
+            var t = await analyst.PostJson("/api/reports/drill-through", new { spec });
+            Assert.Equal("records", t["target"]!.ToString());
+            var listed = await analyst.PostJson($"/api/forms/{S.Form}/records/query", new { rql = t["rql"]!.ToString(), status = "submitted", pageSize = 1 });
+            return (figures, listed["total"]!.GetValue<long>());
+        }
+        var all = (long)S.Records.Count(r => !r.Shared && r.Branch == "tehran");
+        var approved = await Rows(Spec(new { agg = "count", filter = Decided("approved") }));
+        Assert.True(approved.Figures[0] > 0 && approved.Figures[0] < all);
+        Assert.Equal((long)approved.Figures[0], approved.Listed);
+        // every measure of the same rows: those rows
+        Assert.Equal((long)approved.Figures[0], (await Rows(Spec(new { agg = "count", filter = Decided("approved") }, new { agg = "sum", field = "amount", filter = Decided("approved") }))).Listed);
+        // measures of different rows: the rows either counts (no pending loan)
+        var either = await Rows(Spec(new { agg = "count", filter = Decided("approved") }, new { agg = "count", filter = Decided("rejected") }));
+        Assert.Equal((long)(either.Figures[0] + either.Figures[1]), either.Listed);
+        Assert.True(either.Listed < all);
+        // a measure of every row beside it (a rate's denominator): every row of the group
+        var rate = await Rows(Spec(new { agg = "count", filter = Decided("approved") }, new { agg = "count" }, new { agg = "formula", formula = "m0 / m1", format = "percent" }));
+        Assert.Equal((all, all), ((long)rate.Figures[1], rate.Listed));
+    }
+
+    [DbFact]
     public async Task ADrillIntoCasesHandsTheCasesListTheSameRowsUnderItsOwnVisibility()
     {
         Fresh();

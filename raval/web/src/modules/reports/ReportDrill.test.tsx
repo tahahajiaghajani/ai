@@ -146,6 +146,45 @@ describe("a drill on a report", () => {
     await waitFor(() => crumbs()?.includes("تهران · نوع وام") ?? false, "the type level");
     await page.unmount();
   });
+
+  it("lists the rows a group's measures count: a filtered measure's own, else those any of them counts, so named", async () => {
+    const home = { field: "loanType", op: "eq", value: "home" };
+    const car = { field: "loanType", op: "eq", value: "car" };
+    const thr = { field: "branch", op: "eq", value: "thr" };
+    const branch: ResultColumn = { key: "d0", label: "شعبه", role: "dimension", type: "select", field: "branch", masked: false };
+    const filtered = (measures: ReportOutput["spec"]["measures"]) => output({ dataset: loans.key, dimensions: [{ field: "branch" }], measures },
+      result([branch, count, { ...count, key: "m1", label: "خودرو" }], [{ d0: "thr", d0Label: "تهران", m0: 8, m1: 3 }]));
+    const calls = fakeApi({
+      "GET /reports/catalog": () => catalog,
+      "POST /reports/query": (b) => output(b.spec, result([branch], [{ d0: "thr", d0Label: "تهران" }], { total: 1, offset: 0, pageSize: 50 })),
+      "POST /reports/drill-through": (b) => (b.spec.measures.length > 1 ? { target: "list" } : { target: "records", path: "/forms/f1/records", rql: "x" }),
+    });
+    const opened: string[] = [];
+    vi.stubGlobal("open", (url: string) => { opened.push(url); return {}; });
+    const through = () => calls.filter((c) => c.path === "/reports/drill-through");
+
+    // «تعداد وام‌های مسکن»: its rows are the home loans of Tehran
+    let page = await renderRoutes(view(filtered([{ agg: "count", filter: home }])), "/");
+    await click(marks()[0]);
+    await waitFor(() => !!document.querySelector(".rpt-drill-bar"), "the group's choices");
+    await click(button(page.div, "ردیف‌ها"));
+    await waitFor(() => opened.length === 1, "the records list");
+    expect(through()[0].body.spec.filters).toEqual({ all: [thr, home] });
+    expect(through()[0].body.spec.measures).toEqual([{ agg: "count" }]);
+    await page.unmount();
+
+    // home and car loans counted apart: the rows either counts, not «ردیف‌ها» of one figure
+    page = await renderRoutes(view(filtered([{ agg: "count", filter: home }, { agg: "count", filter: car }])), "/");
+    await click(marks()[0]);
+    await waitFor(() => !!document.querySelector(".rpt-drill-bar"), "the group's choices");
+    expect(() => button(page.div, "ردیف‌ها")).toThrow();
+    await click(button(page.div, "ردیف‌های همهٔ سنجه‌ها"));
+    await waitFor(() => queries(calls).length === 1, "the rows");
+    expect(through()[1].body.spec.filters).toEqual({ all: [thr, { any: [home, car] }] });
+    expect(queries(calls)[0].body.spec).toMatchObject({ measures: [], filters: { all: [thr, { any: [home, car] }] }, limit: null });
+    await waitFor(() => crumbs()?.includes("تهران · ردیف‌های همهٔ سنجه‌ها") ?? false, "the rows' level");
+    await page.unmount();
+  });
 });
 
 describe("a drill on a dashboard", () => {

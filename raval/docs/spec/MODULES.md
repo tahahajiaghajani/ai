@@ -353,7 +353,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   report's drill path (`QuerySpec.Drill`,
   «مسیر جزئیات», up to 8 groupable fields the viewer sees unmasked), else the report's next grouping; a group without one
   offers the fields to group by. «سایر», a masked grouping, an hour/weekday bucket and a list's row open nothing. Each
-  level sits under a breadcrumb back to «همه», offers its other groupings and its rows («ردیف‌ها»): `POST
+  level sits under a breadcrumb back to «همه», offers its other groupings and its rows («ردیف‌ها»: the rows its measures
+  count — the condition of their own they share ANDed to the filters; where they count different rows, the rows any of
+  them counts, «ردیف‌های همهٔ سنجه‌ها»; server `DrillService.MeasureRows` ↔ web `measureRows`): `POST
   /reports/drill-through {spec}` answers `{target, path, rql}` — `records` (`/forms/{id}/records?rql=`, the form's
   records list) or `cases` (`/cases?rql=`, every case the viewer may see of any status; `GET /api/instances?rql=` reads
   RQL on the cases report's fields, ANDed to the list's own visibility) with the same rows said in that list's RQL, so

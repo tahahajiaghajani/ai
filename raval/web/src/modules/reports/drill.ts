@@ -2,13 +2,14 @@
 // (pointOf, rowPoint, pivotPoint); drillDown turns it into the spec of that group's details — its values as conditions (a time
 // bucket as the period it is), grouped by the next level: a finer time bucket (سال ← فصل ← ماه ← روز، هفته ← روز), the units
 // under an org unit, the next field of the report's drill path («مسیر جزئیات»), else the report's next grouping. drillRows is
-// the spec of the group's rows themselves: the server says which list shows them (/reports/drill-through: the form's records or
-// the cases list, the same rows in that list's RQL and under that list's own row security), else they are the report's own list
-// (toList). Pure: the views and their tests share it.
+// the spec of the group's rows themselves — those its measures count —: the server says which list shows them
+// (/reports/drill-through: the form's records or the cases list, the same rows in that list's RQL and under that list's own row
+// security), else they are the report's own list (toList). Pure: the views and their tests share it.
 import { fromTehran, parseInstant, toGregorian, toJalaali } from "@/lib/jalali";
 import { faDigits } from "@/lib/persian";
 import type { DatasetInfo, DimensionSpec, DrillTarget, FieldInfo, Period, QueryResult, QuerySpec, ResultColumn, Row, TimeRange } from "./api";
 import { BUCKET_NAMES, cellLabel, dims as dimsOf, measures as measuresOf } from "./format";
+import { isFormula } from "./formula";
 import { defaultColumns, isList, MAX_COLUMNS, toList } from "./list";
 import type { PivotLine, PivotModel } from "./charts/pivot";
 
@@ -362,7 +363,8 @@ export function drillChoices(spec: QuerySpec, ds: DatasetInfo, p: DrillPoint): D
 
 /** The spec of a group's rows — the report's with the group's values as conditions; a unit of a grouping opened under another
  * as that grouping opened under it (its tree), the unit opened itself (its own rows) as a value equal to it, which no longer
- * keeps to a tree — whose list the server's drill-through finds (`drillTargetUrl`). */
+ * keeps to a tree; the rows its measures count among its conditions (`countedRows`) — whose list the server's drill-through
+ * finds (`drillTargetUrl`). */
 export function drillRows(spec: QuerySpec, ds: DatasetInfo, p: DrillPoint): QuerySpec | null {
   const dimensions = spec.dimensions.map((d) => ({ ...d }));
   const narrowed = narrow(spec, ds, p, (c) => {
@@ -377,14 +379,55 @@ export function drillRows(spec: QuerySpec, ds: DatasetInfo, p: DrillPoint): Quer
     if (unit) dimensions[c.index] = { ...dimensions[c.index], under: unit };
     return !!unit;
   });
-  return narrowed && { ...narrowed, dimensions };
+  return narrowed && countedRows({ ...narrowed, dimensions });
 }
 
-/** The rows of a drill as the report's own list (no records or cases list shows them): the dataset's own columns, then the
- * groupings by a field it lacks — a unit opened under another keeps to its tree, a column never dropped —, every row (a page at a
- * time; the report's limit was of its groups). */
+/** A condition as a key equal for equal conditions, whatever the order of their keys (the server's JsonNode.DeepEquals). */
+const conditionKey = (c: unknown) =>
+  JSON.stringify(c, (_, v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : v));
+
+/**
+ * The rows a spec's measures count beyond its filters, as a condition (the server's DrillService.MeasureRows): a measure's own
+ * (`filter`) — the one every measure shares, else any of theirs (a row one of them counts) —, or null when a measure counts every
+ * row (one without a condition; a formula works out its measures').
+ */
+export function measureRows(spec: QuerySpec): any {
+  const own = new Map<string, any>();
+  for (const m of spec.measures) {
+    if (isFormula(m)) continue;
+    if (emptyCondition(m.filter)) return null;
+    own.set(conditionKey(m.filter), m.filter);
+  }
+  const conditions = [...own.values()];
+  return conditions.length === 0 ? null : conditions.length === 1 ? conditions[0] : { any: conditions };
+}
+
+/** Whether each of a spec's measures counts the same rows (none has a condition of its own, or all the same one): its group's
+ * rows are those of each figure, not only rows one of them counts (`rowsLabel`). */
+export function sameRows(spec: QuerySpec): boolean {
+  return new Set(spec.measures.filter((m) => !isFormula(m)).map((m) => (emptyCondition(m.filter) ? "" : conditionKey(m.filter)))).size <= 1;
+}
+
+/** What a group's rows are called: «ردیف‌ها», or where its measures count different rows, the rows any of them counts. */
+export const rowsLabel = (spec: QuerySpec) => (sameRows(spec) ? "ردیف‌ها" : "ردیف‌های همهٔ سنجه‌ها");
+
+/** A spec whose filters say its rows: the rows its measures count (`measureRows`) ANDed to them, no measure keeping a condition
+ * of its own — a list has no measures to keep them, and the records or cases list reads conditions alone. */
+function countedRows(spec: QuerySpec): QuerySpec {
+  const counted = measureRows(spec);
+  const measures = spec.measures.map((m) => {
+    if (m.filter === undefined) return m;
+    const { filter: _filter, ...plain } = m;
+    return plain;
+  });
+  return { ...spec, measures, filters: counted ? and(spec.filters, [counted]) : spec.filters };
+}
+
+/** The rows of a drill as the report's own list (no records or cases list shows them): the rows its measures count among its
+ * conditions, the dataset's own columns, then the groupings by a field it lacks — a unit opened under another keeps to its tree,
+ * a column never dropped —, every row (a page at a time; the report's limit was of its groups). */
 export function drillList(spec: QuerySpec, ds: DatasetInfo): QuerySpec {
-  const list = toList(spec, ds);
+  const list = toList(countedRows(spec), ds);
   const columns: DimensionSpec[] = defaultColumns(ds).map((field) => ({ field }));
   for (const d of list.dimensions) {
     const at = columns.findIndex((c) => c.field === d.field);
