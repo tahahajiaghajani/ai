@@ -36,24 +36,43 @@ vi.mock("react-dom/client", async (importOriginal) => {
 });
 
 const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const STATIC = ".ant-modal-root, .ant-message, .ant-notification";
 let usedStatic = false;
+let lastChange = 0;
 
-// test.sequence.hooks = "list" runs this before the file's own afterEach, which often empties document.body.
+// Whether AntD's static message, notification or a dialog showed up at any time in the file, and when the page last
+// changed: seen as it happens, since a describe block's own afterEach runs before this file's hooks and often empties
+// document.body first.
+if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
+  new MutationObserver((records) => {
+    lastChange = Date.now();
+    if (usedStatic) return;
+    for (const r of records)
+      for (const n of r.addedNodes)
+        if (n instanceof Element && (n.matches(STATIC) || n.querySelector(STATIC) !== null)) usedStatic = true;
+  }).observe(document, { childList: true, subtree: true, attributes: true });
+}
+
 afterEach(async () => {
-  if (typeof document === "undefined") return;
-  if (document.querySelector(".ant-modal-root, .ant-message, .ant-notification")) usedStatic = true;
-  if (!document.querySelector(".ant-modal-confirm")) return;
+  if (typeof document === "undefined" || !document.querySelector(".ant-modal-confirm")) return;
   const { Modal } = await import("antd");
   Modal.destroyAll(); // a confirm dialog still open: close it and wait while the DOM still exists
   for (let waited = 0; waited < 5000 && document.querySelector(".ant-modal-confirm"); waited += 20) await tick(20);
 });
 
-// The roots still mounted, unmounted inside act so their last effects run now; then what AntD still finishes on its own
-// (closing animations, the click wave) runs within about half a second.
+// The roots still mounted are unmounted inside act, so their last effects run now. After AntD's static messages or
+// dialogs, the dialogs still open are closed and the file waits until the page has been quiet for 300 ms (at most 5 s):
+// their closing animations and the renders that end them are done while the DOM exists, however slow the machine.
 afterAll(async () => {
-  if (roots.size > 0 && typeof document !== "undefined") {
+  if (typeof document === "undefined") return;
+  if (roots.size > 0) {
     const { act } = await import("react");
     for (const root of [...roots]) await act(async () => root.unmount());
   }
-  if (usedStatic) await tick(1000);
+  if (!usedStatic) return;
+  const { Modal } = await import("antd");
+  Modal.destroyAll();
+  const start = Date.now();
+  do await tick(50);
+  while (Date.now() - start < 5000 && Date.now() - lastChange < 300);
 });
