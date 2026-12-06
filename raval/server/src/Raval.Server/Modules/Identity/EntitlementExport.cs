@@ -6,6 +6,7 @@ using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Modules;
+using Raval.Core.Resources;
 using Raval.Core.Settings;
 
 namespace Raval.Modules.Identity;
@@ -249,26 +250,26 @@ public sealed class EntitlementExport(AccessReportService reports, SodService so
             await Demand(who, access, ct);
             var (t, i) = AccessReportService.Subject(type, id);
             return File(await export.Principal(who, t, i, ct));
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
         g.MapGet("/access/oversharing/export", async (int? largeGroup, int? uniqueLimit, UserContext who, AccessService access, EntitlementExport export, CancellationToken ct) =>
         {
             await Demand(who, access, ct);
             return File(await export.Oversharing(who, largeGroup ?? 100, uniqueLimit ?? 50, ct));
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
         g.MapGet("/access/unique/export", async (Guid? workspaceId, UserContext who, AccessService access, EntitlementExport export, CancellationToken ct) =>
         {
             await Demand(who, access, ct);
             return File(await export.Unique(who, workspaceId, ct));
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
         g.MapGet("/sod/violations/export", async (UserContext who, AccessService access, EntitlementExport export, CancellationToken ct) =>
         {
             await Demand(who, access, ct);
             return File(await export.SodViolations(who, ct));
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
         g.MapGet("/access-reviews/export", async (Guid? id, string? status, UserContext who, AccessService access, EntitlementExport export, CancellationToken ct) =>
         {
             await Demand(who, access, ct);
             return File(await export.Reviews(who, id, status, ct));
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
     }
 }

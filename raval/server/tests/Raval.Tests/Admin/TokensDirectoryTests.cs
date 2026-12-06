@@ -61,6 +61,12 @@ public class ApiTokenTests(AdminApp app) : IClassFixture<AdminApp>
         var wsClient = app.TokenClient(ws.Str("token"));
         Assert.Equal(200, await wsClient.Status(HttpMethod.Get, "/api/workspaces"));
         Assert.Equal(403, await wsClient.Status(HttpMethod.Get, "/api/me/delegations"));
+        Assert.Equal(403, await wsClient.Status(HttpMethod.Get, "/api/kartable/counts"));
+        // the processes scope covers the kartable and the incidents list (their own checks still apply)
+        var proc = app.TokenClient((await admin.PostJson("/api/admin/api-tokens", new { name = "کارتابل", userId = svcId, scopes = new[] { "processes" } })).Str("token"));
+        Assert.Equal(200, await proc.Status(HttpMethod.Get, "/api/kartable/counts"));
+        Assert.NotEqual("token_scope", (await proc.Send(HttpMethod.Get, "/api/incidents")).Body.Str("code"));
+        Assert.Equal(403, await proc.Status(HttpMethod.Get, "/api/workspaces"));
 
         // revocation and expiry take effect at once
         await admin.DeleteJson($"/api/admin/api-tokens/{created.Str("id")}");
@@ -79,7 +85,7 @@ public class ApiTokenTests(AdminApp app) : IClassFixture<AdminApp>
         // a service account never signs in interactively
         Assert.Equal(401, (await app.CookieClient().Send(HttpMethod.Post, "/api/auth/login", new { username = "svc.hr", password = "anything-at-all" })).Status);
         var list = await admin.GetJson("/api/admin/api-tokens");
-        Assert.Equal(3, list.AsArray().Count);
+        Assert.Equal(4, list.AsArray().Count);
         Assert.Contains(list.AsArray(), t => t!.Str("state") == "revoked");
         Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from core.audit_log where action = 'api_token.created') and not exists(select 1 from core.audit_log where position('rv_' in coalesce(details::text, '')) > 0)"));
     }

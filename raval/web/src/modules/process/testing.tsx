@@ -1,11 +1,23 @@
 // Test helpers of the process module (imported by *.test.tsx only): a jsdom page with antd (RTL), TanStack Query and a
 // memory router, a fake /api behind fetch that records every call, and waiting for what the page does next.
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { App as AntApp, ConfigProvider } from "antd";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryRouter, RouterProvider, type RouteObject } from "react-router";
-import { vi } from "vitest";
+import { afterEach, vi } from "vitest";
+
+// Pages a test left mounted, unmounted after each test while its window still exists: React work they still have (a
+// query answering, an effect's timer, a drawer's animation) would otherwise run after the test file's environment is
+// gone and fail the whole run with "window is not defined", although every test passed.
+const mounted = new Set<{ root: Root; div: HTMLElement }>();
+afterEach(async () => {
+  for (const page of [...mounted]) {
+    mounted.delete(page);
+    await act(async () => page.root.unmount());
+    page.div.remove();
+  }
+});
 
 export function setupDom() {
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -56,6 +68,8 @@ export async function renderRoutes(routes: RouteObject[], path: string, client: 
   const div = document.createElement("div");
   document.body.appendChild(div);
   const root = createRoot(div);
+  const page = { root, div };
+  mounted.add(page);
   await act(async () => {
     root.render(
       <ConfigProvider direction="rtl">
@@ -70,6 +84,7 @@ export async function renderRoutes(routes: RouteObject[], path: string, client: 
   return {
     div, router, client,
     unmount: async () => {
+      if (!mounted.delete(page)) return;
       await act(async () => root.unmount());
       div.remove();
     },

@@ -214,7 +214,7 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
                 versions = chosen.Select(x => x.Version).ToArray(),
             }, ct));
             var job = await queue.Enqueue(Lanes.Engine, Kind, new JsonObject { ["bulkId"] = id.ToString() },
-                new EnqueueOptions(OwnerId: me, MaxAttempts: 10), tx, ct);
+                new EnqueueOptions(OwnerId: me, MaxAttempts: 10, Admit: true), tx, ct);
             await c.ExecuteAsync(tx.Cmd("update forms.bulk_ops set job_id = @job where id = @id", new { job, id }, ct));
             await audit.Write(who, "records.bulk_started", "form", form.Id.ToString(), new
             {

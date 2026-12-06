@@ -263,6 +263,14 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         (await w.Admin.DeleteAsync($"/api/documents/{binned}")).EnsureSuccessStatusCode();
         var blob = await FormsKit.Upload(w.Clerk, "late.txt", TestFiles.Utf8("دیر رسید"), "text/plain");
         var bin = new { items = new[] { new { type = "document", id = binned } } };
+        // the workspace's bin, the second stage: a document the library's bin emptied, and a deleted library
+        var emptied = await DocsApi.UploadId(w.Admin, lib, "older.txt", "کهنه‌تر");
+        (await w.Admin.DeleteAsync($"/api/documents/{emptied}")).EnsureSuccessStatusCode();
+        var emptiedItem = new { items = new[] { new { type = "document", id = emptied } } };
+        (await w.Admin.PostAsJsonAsync($"/api/libraries/{lib}/recycle-bin/purge", emptiedItem)).EnsureSuccessStatusCode();
+        var gone = await DocsApi.Library(w.Admin, s.Id, "gone-" + s.Tag);
+        (await w.Admin.DeleteAsync($"/api/libraries/{gone}?confirm=" + Uri.EscapeDataString("کتابخانهٔ gone-" + s.Tag))).EnsureSuccessStatusCode();
+        var goneItem = new { items = new[] { new { type = "library", id = gone } } };
 
         (await Archive(w.Admin, s.Id)).EnsureSuccessStatusCode();
 
@@ -298,7 +306,12 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         await Frozen(w.Admin.PostAsJsonAsync($"/api/libraries/{lib}/recycle-bin/restore", bin), s, "restore from the recycle bin");
         await Frozen(w.Admin.PostAsJsonAsync($"/api/libraries/{lib}/recycle-bin/purge", bin), s, "purge");
         await Frozen(w.Admin.PutAsJsonAsync($"/api/libraries/{lib}", new { name = "کتابخانهٔ دیگر" }), s, "library settings");
-        await Frozen(w.Admin.DeleteAsync($"/api/libraries/{lib}"), s, "library removal");
+        await Frozen(w.Admin.DeleteAsync($"/api/libraries/{lib}?confirm=" + Uri.EscapeDataString(libName)), s, "library removal");
+        await Frozen(w.Admin.DeleteAsync($"/api/libraries/{lib}"), s, "library removal without its name");
+        await Frozen(w.Admin.PostAsJsonAsync("/api/libraries/recycle-bin/restore", emptiedItem), s, "restore from the workspace's bin");
+        await Frozen(w.Admin.PostAsJsonAsync("/api/libraries/recycle-bin/purge", emptiedItem), s, "purge from the workspace's bin");
+        await Frozen(w.Admin.PostAsJsonAsync("/api/libraries/recycle-bin/restore", goneItem), s, "restore of a deleted library");
+        await Frozen(w.Admin.PostAsJsonAsync("/api/libraries/recycle-bin/purge", goneItem), s, "purge of a deleted library");
         await Frozen(w.Admin.PostAsJsonAsync("/api/libraries", new { workspaceId = s.Id, key = "late-" + s.Tag, name = "دیر" }), s, "new library");
         // … what is the reader's own, permissions, stays open
         (await w.Admin.PostAsync($"/api/documents/{doc}/securable", null)).EnsureSuccessStatusCode();
@@ -313,7 +326,10 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         Assert.Equal(0, await app.Count("select count(*) from docs.documents where library_id = @lib and name = 'late.txt'", new { lib }));
         Assert.Equal(1, await app.Count("select count(*) from docs.folders where library_id = @lib", new { lib }));
         Assert.Equal(1, await app.Count("select count(*) from docs.folders where id = @folder and name = 'قراردادها' and deleted_at is null", new { folder }));
-        Assert.Equal(1, await app.Count("select count(*) from docs.libraries where workspace_id = @ws", new { ws = s.Id }));
+        Assert.Equal(2, await app.Count("select count(*) from docs.libraries where workspace_id = @ws", new { ws = s.Id }));
+        Assert.Equal(1, await app.Count("select count(*) from docs.documents where id = @emptied and deleted_at is not null and purged_at is not null", new { emptied }));
+        Assert.Equal(1, await app.Count("select count(*) from docs.libraries where id = @gone and deleted_at is not null and purge_requested_at is null", new { gone }));
+        Assert.Equal(0, await app.Count("select count(*) from core.jobs where kind = 'docs.library_purge' and payload->>'libraryId' = @gone", new { gone = gone.ToString() }));
         Assert.Equal(1, await app.Count("select count(*) from docs.libraries where id = @lib and name = @libName and deleted_at is null", new { lib, libName }));
         Assert.Equal(0, await app.Count("select count(*) from core.jobs where kind = 'docs.summarize' and payload->>'documentId' = @doc", new { doc = doc.ToString() }));
 

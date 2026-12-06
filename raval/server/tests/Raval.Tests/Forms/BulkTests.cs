@@ -6,6 +6,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Jobs;
 using Raval.Core.Realtime;
+using Raval.Core.Resources;
+using Raval.Core.Settings;
 using Raval.Modules.Forms.Services;
 using Raval.Tests.Automation;
 using Raval.Tests.Infrastructure;
@@ -347,6 +349,41 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
         }
         Assert.Equal(0, await RunBulk());
         Assert.Equal(HttpStatusCode.OK, (await TryStart(busy, form, new { action = "watch", records = one })).StatusCode);
+        await RunBulk();
+    }
+
+    [DbFact]
+    public async Task AStartIsRefusedWhileThePersonsQueueIsFullAndNothingIsKept()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkfull");
+        var (who, client) = await Person("b_full", form, w, BuiltinLevels.ContributeLevel.Id);
+        var r = await Rec(client, form, new { customer = "یک", amount = 1 });
+        var watch = new { action = "watch", records = new[] { new { id = r.Id, version = 1 } } };
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        // the person's own work already waiting in the engine lane (paused in these tests: no worker takes it)
+        await app.Database.Db.Exec("""
+            insert into core.jobs (id, lane, kind, owner_id, run_at)
+            select gen_random_uuid(), 'engine', 'test.backlog', @who, now() from generate_series(1, 10)
+            """, new { who });
+        await settings.Update<QueueSettings>(q => q.MaxQueuedPerOwner = 10, null);
+        try
+        {
+            var refused = await TryStart(client, form, watch);
+            Assert.Equal(HttpStatusCode.TooManyRequests, refused.StatusCode);
+            Assert.Equal("queue_full", Str((await FormsKit.ErrorBody(refused))["code"]));
+            Assert.NotNull(refused.Headers.RetryAfter);
+            // refused whole: no operation, no items and no audit row are left behind
+            Assert.Equal(0, await app.Count("select count(*) from forms.bulk_ops where created_by = @who", new { who }));
+            Assert.Equal(0, await app.Count("select count(*) from core.audit_log where action = 'records.bulk_started' and object_id = @form", new { form = form.ToString() }));
+        }
+        finally
+        {
+            await settings.Update<QueueSettings>(q => q.MaxQueuedPerOwner = 0, null);
+            await app.Database.Db.Exec("delete from core.jobs where kind = 'test.backlog'");
+        }
+        // with room again the same start goes through
+        Assert.Equal(HttpStatusCode.OK, (await TryStart(client, form, watch)).StatusCode);
         await RunBulk();
     }
 

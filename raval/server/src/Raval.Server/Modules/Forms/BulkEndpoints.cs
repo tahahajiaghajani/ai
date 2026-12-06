@@ -1,4 +1,5 @@
 using Raval.Core.Access;
+using Raval.Core.Resources;
 using Raval.Core.Auth;
 using Raval.Core.Http;
 using Raval.Core.Jobs;
@@ -63,6 +64,6 @@ public static class BulkEndpoints
             if (input.Ids is { Count: 0 }) throw ApiException.BadRequest("هیچ رکوردی انتخاب نشده است.");
             var (bytes, name, type) = await excel.Export(who, form, (input.Query ?? new BulkQuery()).ToList(ids), input.Format, ct);
             return Results.File(bytes, type, name);
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
     }
 }

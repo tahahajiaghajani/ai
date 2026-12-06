@@ -71,7 +71,7 @@ public static class ApiScopes
     [
         new("read", "فقط خواندن", "فقط درخواست‌های خواندنی (GET)؛ با دامنه‌های دیگر ترکیب می‌شود", []),
         new("forms", "فرم‌ها و فهرست‌ها", "رکوردها، فرم‌ها و نماها", ["/api/forms"]),
-        new("processes", "فرایندها و کارتابل", "شروع فرایند، کارها، پرونده‌ها و جدول‌های تصمیم", ["/api/processes", "/api/tasks", "/api/instances", "/api/decisions"]),
+        new("processes", "فرایندها و کارتابل", "شروع فرایند، کارها، پرونده‌ها و جدول‌های تصمیم", ["/api/processes", "/api/tasks", "/api/instances", "/api/decisions", "/api/kartable", "/api/incidents"]),
         new("documents", "اسناد", "کتابخانه‌ها، اسناد و پرسش از اسناد", ["/api/libraries", "/api/documents", "/api/rag"]),
         new("reports", "گزارش‌ها", "گزارش، داشبورد و تحلیل", ["/api/reports", "/api/dashboards", "/api/analytics"]),
         new("ai", "هوش مصنوعی", "گفتگو با دستیار", ["/api/ai"]),

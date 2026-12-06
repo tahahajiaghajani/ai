@@ -203,6 +203,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
     {
         var lib = await Library(id, ct);
         await access.Demand(who, lib.SecurableId, Perm.ManageWorkspace, ct, "حذف کتابخانه دسترسی «مدیریت فضای کاری» لازم دارد.");
+        await RequireWritableNow(lib, ct); // an archived workspace's library is not deleted, whatever name is typed
         if (PersianText.Normalize((confirm ?? "").Trim()) != PersianText.Normalize(lib.Name.Trim()))
             throw ApiException.Validation(new Dictionary<string, string[]> { ["confirm"] = [$"برای حذف، نام کتابخانه («{lib.Name}») را بنویسید."] },
                 "نام کتابخانه درست نوشته نشده است.");
