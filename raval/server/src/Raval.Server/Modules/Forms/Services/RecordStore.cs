@@ -219,20 +219,12 @@ public sealed partial class RecordStore(
                 { Extra = new { version = existing.Version } };
             version = existing.FormVersion;
         }
-        // a move to the current version (RecordStore.Upgrade): the data as that version holds it, decided under the record's lock
-        var moving = move is not null && existing is not null ? await PrepareMove(tx, who, form, existing, move, options, ct) : null;
-        if (moving is not null) version = moving.To;
-        var (raw, schema) = await forms.Version(formId, version, ct, tx) ?? throw ApiException.NotFound("نسخهٔ فرم پیدا نشد.");
-        // only the system's own data (service tasks, scripts) writes hidden fields: SkipPermissionCheck says the engine
-        // authorised a person to write this record, the data is still theirs. Files others uploaded may still be attached
-        // in the engine's saves (a task form shows the case's files from the process variables).
-        var trusted = who.IsSystem;
-        var engine = who.IsSystem || options.SkipPermissionCheck;
-
         var status = options.Status is "draft" or "submitted" or "archived" ? options.Status : "submitted";
         if (existing is not null && existing.Status != "draft" && status == "draft")
             throw ApiException.BadRequest("رکورد ثبت‌شده به پیش‌نویس برنمی‌گردد.");
 
+        // whether the person may write the record is decided before anything of it is: a move (below) tells why the record
+        // would not move only to someone who may edit it
         var current = (await forms.Current(form, ct)).Parsed;
         Perm perms = Perms.All;
         if (!who.IsSystem) perms = await security.RecordPerms(who, form, existing?.SecurableId, ct);
@@ -247,6 +239,17 @@ public sealed partial class RecordStore(
                     throw ApiException.Forbidden("این رکورد به یک پرونده متصل است و از کارتابل ویرایش می‌شود.");
             }
         }
+
+        // a move to the current version (RecordStore.Upgrade): the data as that version holds it, decided under the record's lock
+        var moving = move is not null && existing is not null ? await PrepareMove(tx, who, form, existing, move, options, ct) : null;
+        if (moving is not null) version = moving.To;
+        var (raw, schema) = await forms.Version(formId, version, ct, tx) ?? throw ApiException.NotFound("نسخهٔ فرم پیدا نشد.");
+        // only the system's own data (service tasks, scripts) writes hidden fields: SkipPermissionCheck says the engine
+        // authorised a person to write this record, the data is still theirs. Files others uploaded may still be attached
+        // in the engine's saves (a task form shows the case's files from the process variables).
+        var trusted = who.IsSystem;
+        var engine = who.IsSystem || options.SkipPermissionCheck;
+
         var canViewSensitive = who.IsSystem || perms.Has(Perm.ViewSensitive);
         var fieldAccess = await security.FieldAccess(who, schema, current, ct);
         var states = RecordSecurity.MergeStates(options.FieldStates, fieldAccess);

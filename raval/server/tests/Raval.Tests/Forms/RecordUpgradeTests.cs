@@ -438,6 +438,42 @@ public class RecordUpgradeTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task OnlyAPersonWhoMayEditARecordLearnsWhyItWouldNotMove()
+    {
+        var admin = await Admin();
+        var (reader, readerId) = await User("upg_noedit");
+        var (clerk, clerkId) = await User("upg_noedit_clerk");
+        var ws = await FormsKit.Workspace(admin, "upg-noedit");
+        // version 2 masks the account less: its move is refused to everyone but the designer
+        var listId = await FormsKit.Form(admin, ws, "upg-noedit", """
+            {"components":[{"type":"text","key":"name","label":"نام"},{"type":"text","key":"account","label":"حساب","sensitive":true,"mask":"all"}]}
+            """);
+        var sec = await FormsKit.SecurableOf(admin, listId);
+        await FormsKit.Grant(admin, sec, readerId, BuiltinLevels.ReadLevel.Id);
+        await FormsKit.Grant(admin, sec, clerkId, BuiltinLevels.ContributeLevel.Id);
+        var rid = await Create(admin, listId, new { name = "الف", account = "AB-123456" });
+        var inCase = await Create(admin, listId, new { name = "ب" });
+        await app.Database.Db.Exec("update forms.records set process_instance_id = gen_random_uuid() where id = @id", new { id = inCase });
+        await Publish(admin, listId, """
+            {"components":[{"type":"text","key":"name","label":"نام"},{"type":"text","key":"account","label":"حساب","sensitive":true}]}
+            """);
+
+        // the reader may read the records, not change them: refused as an edit is, before anything of the move is decided
+        foreach (var record in new[] { rid, inCase })
+        {
+            Assert.Null((await Fails(Move(reader, listId, record, new { }), HttpStatusCode.Forbidden))["errors"]);
+            await Fails(reader.PostAsJsonAsync($"/api/forms/{listId}/validate", new { recordId = record, data = new { name = "ج" }, formVersion = 2 }),
+                HttpStatusCode.Forbidden);
+        }
+        // whoever may edit it is told why it does not move
+        Assert.NotNull((await Fails(Move(clerk, listId, rid, new { }), HttpStatusCode.UnprocessableEntity))["errors"]!["account"]);
+        var check = await clerk.PostAsJsonAsync($"/api/forms/{listId}/validate", new { recordId = rid, data = new { name = "ج" }, formVersion = 2 });
+        Assert.Equal(HttpStatusCode.OK, check.StatusCode);
+        Assert.False((await check.Content.ReadFromJsonAsync<JsonObject>())!["valid"]!.GetValue<bool>());
+        Assert.Equal(1, (await Stored(rid)).FormVersion);
+    }
+
+    [DbFact]
     public async Task AMoveTakesTheRecordAsThePersonSawItAndNothingOfAnArchivedWorkspace()
     {
         var admin = await Admin();

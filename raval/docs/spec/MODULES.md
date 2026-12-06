@@ -96,7 +96,9 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   and masked whole, `mask: "all"`, when it was; never into a field read-only for the record), the fixed defaults and the
   values given of fields it added; the dropped values stay in the record's
   history. The record is then saved as an edit under the current version (its rules, unless a draft; access, row-level
-  permissions, the version seen, archived workspace), with a history row `upgrade` (or `update` when the person changed
+  permissions, the version seen, archived workspace — the right to edit it first: a person without it is refused, 403,
+  before anything of the move is decided, so a move or its `/validate` tells why a record would not move only to someone
+  who may edit it), with a history row `upgrade` (or `update` when the person changed
   values too) holding `$formVersion` `{ from, to }` and the audit `record.upgraded`. A move never shows a value to more
   people than its version did, nor more of it: a value leaving a sensitive field or a column, one the current version
   masks less (its last four characters where the record's version masked it whole), or a field hidden for someone the

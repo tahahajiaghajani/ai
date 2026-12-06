@@ -276,7 +276,8 @@ public sealed partial class RecordStore
     /// The move <see cref="SaveCore"/> makes, with the record locked: the record's data as the current version holds it, or
     /// null when there is nothing to move (or an optional move may not be made for this person). The record must still have
     /// the version the move was decided for and the form the same current version (409 otherwise); a value carried into
-    /// another field takes that field's read-only rules on the record. Refused with 422 and the reasons per field.
+    /// another field takes that field's read-only rules on the record. Refused with 422 and the reasons per field — reached
+    /// only once <see cref="SaveCore"/> has found the person may edit the record (a 403 tells nothing of the move).
     /// </summary>
     internal async Task<MovedRecord?> PrepareMove(NpgsqlTransaction tx, UserContext who, FormRow form, RecordRow existing, RecordMove move,
         RecordSaveOptions options, CancellationToken ct)
@@ -324,8 +325,8 @@ public sealed partial class RecordStore
     // ================================================================== the API
 
     /// <summary>
-    /// Moves one record to the current version of its form, as the person (EditItems on the record, as an edit; a record of
-    /// an archived workspace is not changed). <see cref="UpgradeInput.Values"/> are taken only for fields the current version
+    /// Moves one record to the current version of its form, as the person (EditItems on the record, as an edit, decided
+    /// before the move is; a record of an archived workspace is not changed). <see cref="UpgradeInput.Values"/> are taken only for fields the current version
     /// added to the record's version and no pair of the mapping fills. Returns { moved, version, formVersion }: moved false
     /// when the record already has the current version.
     /// </summary>
