@@ -359,79 +359,37 @@ public sealed class ReportsModule : IModule
         });
         // the Excel file of a dashboard as the viewer sees it: the same run-time period and unit as /run (POST), or the stored
         // filters as the dashboard opens (GET)
-        async Task<IResult> ExportDashboard(Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit,
-            CancellationToken ct)
+        async Task<IResult> ExportDashboard(Guid id, RunInput? input, UserContext who, ReportStore store, AuditService audit, CancellationToken ct)
         {
             var dash = await store.DashboardForExport(who, id, ct);
-            var sc = engine.Context(who);
             var (time, filters) = Globals(dash, input);
-            var sheets = new List<ExportSheet>();
-            foreach (var w in dash.Layout.OfType<JsonObject>())
-            {
-                if (!Guid.TryParse(w.Str("reportId"), out var rid) || await store.Report(rid, ct) is not { } r) continue;
-                if (!(await access.Effective(who, r.SecurableId, ct)).Has(Perm.ViewReports)) continue;
-                try
-                {
-                    var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
-                    if (!scope.CanExport) continue;
-                    var spec = ReportStore.Apply(r.Query, ds, time, filters, []);
-                    var drawn = w.Str("chart") ?? r.Chart;
-                    var result = await engine.Run(sc, spec, ct, chart: drawn ?? "table");
-                    sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), drawn));
-                }
-                catch (ApiException) { /* widget not available to this person */ }
-            }
+            var (sheets, _) = await store.DashboardSheets(who, dash, input, pdf: false, ct);
             var bytes = ExcelExport.Workbook(sheets, who.DisplayName);
             await audit.Write(who, "dashboard.exported", "dashboard", id.ToString(), new { dash.Title, sheets = sheets.Count, timeRange = time, filters }, dash.WorkspaceId, ct: ct);
             return Results.File(bytes, ExcelExport.ContentType, FileName(dash.Title));
         }
-        d.MapGet("/{id:guid}/export", (Guid id, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit, CancellationToken ct) =>
-            ExportDashboard(id, null, who, store, engine, access, audit, ct));
-        d.MapPost("/{id:guid}/export", (Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit,
-            CancellationToken ct) => ExportDashboard(id, input, who, store, engine, access, audit, ct));
+        d.MapGet("/{id:guid}/export", (Guid id, UserContext who, ReportStore store, AuditService audit, CancellationToken ct) =>
+            ExportDashboard(id, null, who, store, audit, ct));
+        d.MapPost("/{id:guid}/export", (Guid id, RunInput? input, UserContext who, ReportStore store, AuditService audit, CancellationToken ct) =>
+            ExportDashboard(id, input, who, store, audit, ct));
 
         // the dashboard as PDF, as the viewer sees it: the same period and unit and the same widgets as its Excel file (each drawn
         // as on the screen), with its text blocks in their places
-        async Task<IResult> DashboardPdf(Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit,
-            SettingsService settings, BlobStore blobs, CancellationToken ct)
+        async Task<IResult> DashboardPdf(Guid id, RunInput? input, UserContext who, ReportStore store, AuditService audit, SettingsService settings, BlobStore blobs,
+            CancellationToken ct)
         {
             var dash = await store.DashboardForExport(who, id, ct);
-            var sc = engine.Context(who);
             var (time, filters) = Globals(dash, input);
-            var sheets = new List<ExportSheet>();
-            var reports = 0;
-            foreach (var w in dash.Layout.OfType<JsonObject>())
-            {
-                if (w.Str("type") == "text")
-                {
-                    if (!string.IsNullOrWhiteSpace(w.Str("text"))) sheets.Add(ReportPdf.TextSheet(w.Str("title"), w.Str("text")!));
-                    continue;
-                }
-                if (!Guid.TryParse(w.Str("reportId"), out var rid) || await store.Report(rid, ct) is not { } r) continue;
-                if (!(await access.Effective(who, r.SecurableId, ct)).Has(Perm.ViewReports)) continue;
-                try
-                {
-                    var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
-                    if (!scope.CanExport) continue;
-                    var spec = ReportStore.Apply(r.Query, ds, time, filters, []);
-                    // drawn as the widget draws it: its own chart, else its report's (a KPI widget as tiles)
-                    var wanted = w.Str("type") == "kpi" ? "kpi" : w.Str("chart") ?? r.Chart;
-                    var result = await engine.Run(sc, spec, ct, chart: wanted ?? "table");
-                    sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)),
-                        ChartAdvisor.Drawn(wanted, spec, result)));
-                    reports++;
-                }
-                catch (ApiException) { /* widget not available to this person */ }
-            }
+            var (sheets, reports) = await store.DashboardSheets(who, dash, input, pdf: true, ct);
             var bytes = ReportPdf.Document(new ReportPdfHeader(dash.Title, await PdfBrand.Load(settings, blobs, ct), who.DisplayName, dash.Description), sheets);
             await audit.Write(who, "dashboard.exported", "dashboard", id.ToString(), new { format = "pdf", dash.Title, sheets = reports, timeRange = time, filters },
                 dash.WorkspaceId, ct: ct);
             return Results.File(bytes, ReportPdf.ContentType, ReportPdf.FileName(dash.Title));
         }
-        d.MapGet("/{id:guid}/pdf", (Guid id, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit, SettingsService settings,
-            BlobStore blobs, CancellationToken ct) => DashboardPdf(id, null, who, store, engine, access, audit, settings, blobs, ct));
-        d.MapPost("/{id:guid}/pdf", (Guid id, RunInput? input, UserContext who, ReportStore store, ReportEngine engine, AccessService access, AuditService audit,
-            SettingsService settings, BlobStore blobs, CancellationToken ct) => DashboardPdf(id, input, who, store, engine, access, audit, settings, blobs, ct));
+        d.MapGet("/{id:guid}/pdf", (Guid id, UserContext who, ReportStore store, AuditService audit, SettingsService settings, BlobStore blobs, CancellationToken ct) =>
+            DashboardPdf(id, null, who, store, audit, settings, blobs, ct));
+        d.MapPost("/{id:guid}/pdf", (Guid id, RunInput? input, UserContext who, ReportStore store, AuditService audit, SettingsService settings, BlobStore blobs,
+            CancellationToken ct) => DashboardPdf(id, input, who, store, audit, settings, blobs, ct));
         d.MapPost("/{id:guid}/printed", async (Guid id, PrintRequest req, UserContext who, ReportStore store, ReportEngine engine, AuditService audit,
             CancellationToken ct) =>
         {

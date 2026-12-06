@@ -194,6 +194,44 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         return d;
     }
 
+    /// <summary>
+    /// What one person takes away of a dashboard (whose export they may make), the same whether they take it themselves or a
+    /// schedule sends it: each report widget whose report they read and whose data they may export, run with the dashboard's
+    /// period and filters (with the run's choice, <paramref name="input"/>) and described as its own export describes it.
+    /// For its PDF also the text blocks in their places, and each widget drawn as the dashboard draws it — its own chart,
+    /// else its report's, a KPI widget as tiles. <c>Reports</c> counts the widgets' sheets (a text block is none).
+    /// </summary>
+    public async Task<(List<ExportSheet> Sheets, int Reports)> DashboardSheets(UserContext who, DashboardRow dash, RunInput? input, bool pdf, CancellationToken ct)
+    {
+        var sc = engine.Context(who);
+        var (time, filters) = DashboardFilters(dash, input);
+        var sheets = new List<ExportSheet>();
+        var reports = 0;
+        foreach (var w in dash.Layout.OfType<JsonObject>())
+        {
+            if (w.Str("type") == "text")
+            {
+                if (pdf && !string.IsNullOrWhiteSpace(w.Str("text"))) sheets.Add(ReportPdf.TextSheet(w.Str("title"), w.Str("text")!));
+                continue;
+            }
+            if (!Guid.TryParse(w.Str("reportId"), out var rid) || await Report(rid, ct) is not { } r) continue;
+            if (!(await access.Effective(who, r.SecurableId, ct)).Has(Perm.ViewReports)) continue;
+            try
+            {
+                var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
+                if (!scope.CanExport) continue;
+                var spec = Apply(r.Query, ds, time, filters, []);
+                var wanted = pdf && w.Str("type") == "kpi" ? "kpi" : w.Str("chart") ?? r.Chart;
+                var result = await engine.Run(sc, spec, ct, chart: wanted ?? "table");
+                sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)),
+                    pdf ? ChartAdvisor.Drawn(wanted, spec, result) : wanted));
+                reports++;
+            }
+            catch (ApiException) { /* a widget not available to this person */ }
+        }
+        return (sheets, reports);
+    }
+
     /// <summary>One widget of a dashboard the person may export, taken out on its own (its image): it must be one of the
     /// dashboard's sheets in its Excel file — a report widget whose report the person reads and whose data they may export.</summary>
     public async Task ExportableWidget(UserContext who, ScopeContext sc, DashboardRow dash, string widgetId, CancellationToken ct)
@@ -627,7 +665,9 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         var title = s.Title;
         string link;
         Guid? workspaceId;
-        Func<UserContext, Task<(List<ExportSheet> Sheets, string Name)?>> build;
+        // the schedule's file: an Excel workbook, or the same sheets as a PDF — the file each recipient would take themselves
+        var pdf = s.Format == "pdf";
+        Func<UserContext, Task<Delivered?>> build;
         if (s.ReportId is { } rid)
         {
             var report = await store.Report(rid, ct);
@@ -644,7 +684,9 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                 var result = await engine.Run(sc, report.Query, ct, chart: report.Chart ?? "table");
                 var facts = Narrative.Facts(result, report.Query);
                 // described like the interactive export: what is measured, the period and the filters
-                return ([new ExportSheet(report.Title, result, NlService.Describe(ds, report.Query), Narrative.Text(facts), report.Chart)], report.Title);
+                var sheet = new ExportSheet(report.Title, result, NlService.Describe(ds, report.Query), Narrative.Text(facts),
+                    pdf ? ChartAdvisor.Drawn(report.Chart, report.Query, result) : report.Chart);
+                return new Delivered([sheet], report.Title, null, 1);
             };
         }
         else if (s.DashboardId is { } did)
@@ -654,29 +696,12 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
             title ??= dash.Title;
             link = $"/dashboards/{did}";
             workspaceId = dash.WorkspaceId;
-            var (time, filters) = ReportStore.DashboardFilters(dash, null);
             build = async who =>
             {
                 if (!MayExport(await access.Effective(who, dash.SecurableId, ct))) return null;
-                var sc = engine.Context(who);
-                var sheets = new List<ExportSheet>();
-                foreach (var w in dash.Layout.OfType<JsonObject>())
-                {
-                    if (!Guid.TryParse(w.Str("reportId"), out var wr) || await store.Report(wr, ct) is not { } rep) continue;
-                    if (!(await access.Effective(who, rep.SecurableId, ct)).Has(Perm.ViewReports)) continue;
-                    try
-                    {
-                        var (ds, scope) = await engine.Resolve(sc, rep.Query.Dataset, ct);
-                        if (!scope.CanExport) continue;
-                        // the dashboard's own filters, as its interactive export applies and describes them
-                        var spec = ReportStore.Apply(rep.Query, ds, time, filters, []);
-                        var drawn = w.Str("chart") ?? rep.Chart;
-                        var result = await engine.Run(sc, spec, ct, chart: drawn ?? "table");
-                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), drawn));
-                    }
-                    catch (ApiException e) { log.LogDebug(e, "dashboard widget {Report} skipped for a recipient", wr); }
-                }
-                return sheets.Count == 0 ? null : (sheets, dash.Title);
+                // as its own export or PDF makes it for them: the dashboard's filters, its text blocks and KPI tiles in a PDF
+                var (sheets, reports) = await store.DashboardSheets(who, dash, null, pdf, ct);
+                return sheets.Count == 0 ? null : new Delivered(sheets, dash.Title, dash.Description, reports);
             };
         }
         else return JobOutcome.Done();
@@ -692,16 +717,14 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
             {
                 var built = await build(who);
                 if (built is null) { skipped++; continue; }
-                // the schedule's file: an Excel workbook, or the same sheets as a PDF
-                var pdf = s.Format == "pdf";
                 var bytes = pdf
-                    ? ReportPdf.Document(new ReportPdfHeader(built.Value.Name, brand ??= await PdfBrand.Load(settings, blobs, ct), u.DisplayName), built.Value.Sheets)
-                    : ExcelExport.Workbook(built.Value.Sheets, u.DisplayName);
+                    ? ReportPdf.Document(new ReportPdfHeader(built.Name, brand ??= await PdfBrand.Load(settings, blobs, ct), u.DisplayName, built.Subtitle), built.Sheets)
+                    : ExcelExport.Workbook(built.Sheets, u.DisplayName);
                 var (jy, jm, jd) = Jalali.Parts(DateTime.UtcNow);
-                var fileName = $"{built.Value.Name} {jy:0000}-{jm:00}-{jd:00}.{(pdf ? "pdf" : "xlsx")}";
+                var fileName = $"{built.Name} {jy:0000}-{jm:00}-{jd:00}.{(pdf ? "pdf" : "xlsx")}";
                 await using var stream = new MemoryStream(bytes);
                 var blob = await blobs.Save(stream, fileName, pdf ? ReportPdf.ContentType : ExcelExport.ContentType, u.Id, ct);
-                var rows = built.Value.Sheets.Sum(x => x.Result.Rows.Count);
+                var rows = built.Sheets.Sum(x => x.Result.Rows.Count);
                 await db.Tx(async (_, tx) =>
                 {
                     await notifier.Add(tx, new NotificationInput(u.Id, "report.scheduled", $"گزارش زمان‌بندی‌شده: {title}",
@@ -710,7 +733,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                         new { blobId = blob.Id, fileName, reportId = s.ReportId, dashboardId = s.DashboardId, attachments = new[] { new { blobId = blob.Id, name = fileName } } }), ct);
                     // the recipient received the data as a file: the same audit as their own export
                     await audit.Write(who, s.ReportId is not null ? "report.exported" : "dashboard.exported", s.ReportId is not null ? "report" : "dashboard",
-                        (s.ReportId ?? s.DashboardId).ToString(), new { title, rows, sheets = built.Value.Sheets.Count, schedule = s.Id, file = blob.Id, format = pdf ? "pdf" : "xlsx" }, workspaceId, tx, ct);
+                        (s.ReportId ?? s.DashboardId).ToString(), new { title, rows, sheets = built.Reports, schedule = s.Id, file = blob.Id, format = pdf ? "pdf" : "xlsx" }, workspaceId, tx, ct);
                 }, ct);
                 sent++;
             }
@@ -738,6 +761,10 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         }, ct);
         return JobOutcome.Done(result ?? new JsonObject { ["status"] = status });
     }
+
+    /// <summary>One recipient's file: its sheets (a dashboard's text blocks among them in a PDF), its name and subtitle, and how
+    /// many reports it holds (what the audit counts, as the interactive export's).</summary>
+    private sealed record Delivered(List<ExportSheet> Sheets, string Name, string? Subtitle, int Reports);
 
     public sealed record Recipient(Guid Id, string Username, string DisplayName, Guid? OrgUnitId, bool IsSystemAdmin);
 

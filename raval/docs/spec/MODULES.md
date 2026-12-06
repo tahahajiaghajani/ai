@@ -420,9 +420,11 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   KPI tiles, gauge (its share as a bar); any other chart (treemap, map, …) as its table alone —, its rows with «جمع کل»
   (the database's totals; at most 1,000 rows, with a note that the Excel file has all; a page turned sideways for more
   than seven columns — a chart then takes at most what that page holds under its heading, a horizontal bar chart of many
-  groups with thinner bars) and its summary; a dashboard is its widgets in order with its text blocks. A **scheduled
-  delivery** sends an Excel file or a PDF of each recipient's own result (`format` xlsx|pdf on the schedule, xlsx by
-  default; «فایل ارسالی»), and its audit names the format.
+  groups with thinner bars) and its summary; a dashboard is its description, its widgets in order (a KPI widget as its
+  tiles) and its text blocks. A **scheduled delivery** sends an Excel file or a PDF of each recipient's own result
+  (`format` xlsx|pdf on the schedule, xlsx by default; «فایل ارسالی»): the very file that recipient takes from the
+  report or dashboard themselves (`ReportStore.DashboardSheets` makes both for a dashboard: its saved filters, its text
+  blocks and KPI tiles; a dashboard of text blocks alone is delivered too), and its audit names the format.
 - **Analytics (real data, no LLM needed):** process mining from `bpm.activity_log` (directly-follows graph with
   frequency/performance, variants, rework/loops, handovers between people/units, bottlenecks, conformance against
   the model's flows); forecasting (Holt-Winters/ETS with intervals) of case and task volumes; **SLA-breach risk**

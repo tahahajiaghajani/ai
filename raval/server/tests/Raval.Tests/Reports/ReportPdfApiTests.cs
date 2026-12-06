@@ -219,6 +219,70 @@ public class ReportPdfApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
         return outcome.Result!;
     }
 
+    /// <summary>The text of a PDF without the minute it was made at.</summary>
+    private static string Undated(byte[] pdf) =>
+        System.Text.RegularExpressions.Regex.Replace(PdfText.All(pdf), "تهیه‌شده در [۰-۹/: ]+", "تهیه‌شده در …");
+
+    [DbFact]
+    public async Task AScheduledDashboardPdfIsTheOneItsRecipientTakesFromTheDashboard()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var byBranch = await SavedReport(analyst, "وام‌ها به تفکیک شعبهٔ هفتگی", ByBranch());
+        var count = await SavedReport(analyst, "شمار وام‌های هفتگی", new { dataset = ReportSeed.Dataset, measures = new[] { new { agg = "count" } }, chart = "table" });
+        var d = (await analyst.PostJson("/api/dashboards", new
+        {
+            workspaceId = S.Workspace, title = "داشبورد هفتگی شعبه‌ها", description = "برای جلسهٔ هفتگی",
+            layout = new object[]
+            {
+                new { type = "kpi", reportId = count, span = 8 },
+                new { type = "text", title = "راهنما", text = "اعداد این داشبورد هر شب به‌روز می‌شود.", span = 8 },
+                new { type = "report", reportId = byBranch, span = 12 },
+            },
+        }))["id"]!.ToString();
+        var note = new { type = "text", title = "فقط یادداشت", text = "این داشبورد هنوز گزارشی ندارد.", span = 12 };
+        var textOnly = (await analyst.PostJson("/api/dashboards", new { workspaceId = S.Workspace, title = "داشبورد یادداشت", layout = new object[] { note } }))["id"]!.ToString();
+
+        foreach (var dashboard in new[] { d, textOnly })
+        {
+            var taken = await Pdf(await analyst.GetAsync($"/api/dashboards/{dashboard}/pdf"));
+            var sid = (await analyst.PostJson($"/api/dashboards/{dashboard}/schedules", new
+            {
+                schedule = new { every = "day", at = "07:30" }, recipients = new object[] { new { type = "user", id = S.Analyst } }, format = "pdf",
+            }))["id"]!.ToString();
+            Assert.Equal(1, (await RunSchedule(sid))["sent"]!.GetValue<int>());
+            var sent = (await analyst.GetJson("/api/notifications"))["items"]!.AsArray()
+                .First(n => n!["kind"]!.ToString() == "report.scheduled" && n["data"]!["dashboardId"]?.ToString() == dashboard)!;
+            var file = await analyst.GetAsync($"/api/files/{sent["data"]!["blobId"]}?download=true");
+            Assert.Equal(HttpStatusCode.OK, file.StatusCode);
+            // the same file: its description, text blocks in their places, the KPI widget as tiles, each report as its widget draws it
+            Assert.Equal(Undated(taken), Undated(await file.Content.ReadAsByteArrayAsync()));
+        }
+        var all = Undated(await Pdf(await analyst.GetAsync($"/api/dashboards/{d}/pdf")));
+        Assert.Contains("برای جلسهٔ هفتگی", all);
+        Assert.Contains("اعداد این داشبورد هر شب به‌روز می‌شود.", all);
+        // the delivery's audit counts the reports it carried, not the text blocks
+        Assert.Equal("2", await Db.Scalar<string>(
+            "select details->>'sheets' from core.audit_log where action = 'dashboard.exported' and object_id = @d and details->>'schedule' is not null", new { d }));
+
+        // a report's too: drawn as its page draws it — a saved chart that cannot draw the result gives way to its spec's, not to
+        // the advisor's choice
+        var report = (await analyst.PostJson("/api/reports", new
+        {
+            workspaceId = S.Workspace, title = "وام‌ها به تفکیک شعبهٔ روزانه", spec = ByBranch(), visual = new { type = "gauge" },
+        }))["id"]!.ToString();
+        var takenReport = await Pdf(await analyst.GetAsync($"/api/reports/{report}/pdf"));
+        var rs = (await analyst.PostJson($"/api/reports/{report}/schedules", new
+        {
+            schedule = new { every = "day", at = "07:30" }, recipients = new object[] { new { type = "user", id = S.Analyst } }, format = "pdf",
+        }))["id"]!.ToString();
+        Assert.Equal(1, (await RunSchedule(rs))["sent"]!.GetValue<int>());
+        var delivered = (await analyst.GetJson("/api/notifications"))["items"]!.AsArray()
+            .First(n => n!["kind"]!.ToString() == "report.scheduled" && n["data"]!["reportId"]?.ToString() == report)!;
+        var reportFile = await analyst.GetAsync($"/api/files/{delivered["data"]!["blobId"]}?download=true");
+        Assert.Equal(HttpStatusCode.OK, reportFile.StatusCode);
+        Assert.Equal(Undated(takenReport), Undated(await reportFile.Content.ReadAsByteArrayAsync()));
+    }
+
     [DbFact]
     public async Task SchedulesDeliverPdfFilesOfEachRecipientsRows()
     {
