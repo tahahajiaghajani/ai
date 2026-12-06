@@ -28,6 +28,9 @@ public sealed class AutomationModule : IModule
         services.AddSingleton<RuleConditions>();
         services.AddSingleton<RuleValidator>();
         services.AddSingleton<RuleStore>();
+        // the actions after the transitions of forms' workflows, kept as rules when a form is published
+        services.AddSingleton<WorkflowRules>();
+        services.AddSingleton<Raval.Core.Forms.IWorkflowActions>(sp => sp.GetRequiredService<WorkflowRules>());
         services.AddSingleton<RunQueue>();
         services.AddSingleton<RunLog>();
         services.AddSingleton<Dispatcher>();

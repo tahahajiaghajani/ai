@@ -183,6 +183,8 @@ public sealed class ParsedSchema
     public IReadOnlyList<FieldEntry> Entries { get; }
     public IReadOnlyDictionary<string, FieldEntry> ByKey { get; }
     public FormSettingsDef Settings { get; }
+    /// <summary>The workflow section (statuses and transitions of a status field), null when the form has none.</summary>
+    public WorkflowDef? Workflow { get; }
 
     private ParsedSchema(JsonObject raw, List<FieldEntry> entries, FormSettingsDef settings)
     {
@@ -192,6 +194,7 @@ public sealed class ParsedSchema
         foreach (var e in entries) map.TryAdd(e.Field.Key, e);
         ByKey = map;
         Settings = settings;
+        Workflow = WorkflowDef.Parse(raw["workflow"] as JsonObject, Field);
     }
 
     public IEnumerable<FieldDef> Fields => Entries.Select(e => e.Field);
@@ -397,6 +400,8 @@ public static class SystemFields
         new("$owner", "مالک", "r.owner_id", FieldKind.Uuid, "user"),
         new("$orgUnit", "واحد ثبت‌کننده", "r.org_unit_id", FieldKind.Uuid, "orgUnit"),
         new("$updatedBy", "آخرین ویرایشگر", "r.updated_by", FieldKind.Uuid, "user"),
+        // when the record's workflow status last entered the «انجام‌شده» category (none while it is outside it)
+        new("$resolvedAt", "تاریخ انجام", "r.resolved_at", FieldKind.Date, "datetime"),
     ];
 
     public static readonly IReadOnlyDictionary<string, Def> ByKey = All.ToDictionary(d => d.Key);

@@ -73,6 +73,7 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
                 case "$status": return SystemFields.StatusLabels.GetValueOrDefault(row.Status, row.Status);
                 case "$createdAt": return Jalali.Format(row.CreatedAt, withTime: true);
                 case "$updatedAt": return Jalali.Format(row.UpdatedAt, withTime: true);
+                case "$resolvedAt": return row.ResolvedAt is { } resolved ? Jalali.Format(resolved, withTime: true) : null;
                 case "$createdBy": return row.CreatedByName;
                 case "$updatedBy": return row.UpdatedByName;
                 case "$owner": return row.OwnerName;

@@ -35,7 +35,7 @@ public sealed record RecordPatchInput(JsonObject? Set, int? ExpectedVersion);
 /// the change took it out of the records they may read.
 /// </summary>
 public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, RecordSecurity security, FormValidator validator, AuditService audit,
-    IEnumerable<ICaseSteps> caseSteps)
+    IEnumerable<ICaseSteps> caseSteps, AccessService access)
 {
     private const string Conflict = "این رکورد را شخص دیگری در این فاصله تغییر داده است؛ صفحه را دوباره بارگذاری کنید.";
 
@@ -154,8 +154,16 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         var data = RecordSecurity.ForReader(row.Data, schema, current, canSensitive, await security.FieldAccess(who, schema, current, ct), masked);
         var item = RecordStore.RecordJson(row, data);
         item["masked"] = new JsonArray(masked.Select(m => (JsonNode?)m).ToArray());
-        item["editable"] = form.WorkspaceArchivedAt is null && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct)
-                           && (row.ProcessInstanceId is null || perms.Has(Perm.ManageLists));
+        var editable = form.WorkspaceArchivedAt is null && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct)
+                       && (row.ProcessInstanceId is null || perms.Has(Perm.ManageLists));
+        item["editable"] = editable;
+        // the workflow's transitions the person may take from the record's new status (the card's next moves)
+        if (current.Workflow is { } wf)
+        {
+            var flow = editable ? await RecordWorkflow.Evaluator.For(db, access, who, current, ct) : null;
+            var fieldAccess = await security.FieldAccess(who, schema, current, ct);
+            item["transitions"] = new JsonArray((flow?.Available(row, schema, fieldAccess) ?? []).Select(t => (JsonNode?)wf.TransitionJson(t)).ToArray());
+        }
         return new JsonObject { ["id"] = recordId, ["readable"] = true, ["version"] = row.Version, ["record"] = item };
     }
 

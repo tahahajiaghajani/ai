@@ -185,6 +185,7 @@ public sealed partial class RuleContext
             case "$status": return JsonValue.Create(Status);
             case "$createdAt": return JsonValue.Create(Iso(Record.CreatedAt));
             case "$updatedAt": return JsonValue.Create(Iso(Record.UpdatedAt));
+            case "$resolvedAt": return Record.ResolvedAt is { } resolved ? JsonValue.Create(Iso(resolved)) : null;
             case "$createdBy": return IdStr(Record.CreatedBy);
             case "$owner": return IdStr(OwnerId);
             case "$orgUnit": return IdStr(Record.OrgUnitId);

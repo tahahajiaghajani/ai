@@ -394,7 +394,8 @@ public sealed class RecordSecurity(Db db, AccessService access)
         return result;
     }
 
-    private static bool Matches(PrincipalRefDef r, PrincipalSet p) => r.Type switch
+    /// <summary>Whether a principal reference (field access, a workflow transition's «who») names this person.</summary>
+    internal static bool Matches(PrincipalRefDef r, PrincipalSet p) => r.Type switch
     {
         "everyone" => true,
         "user" => r.Id == p.UserId,

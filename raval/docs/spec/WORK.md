@@ -303,6 +303,50 @@ several cards of `views/BoardView.tsx`; tests `tests/Raval.Tests/Forms/BulkTests
   neither changed nor named; automation runs once per changed record; a watcher of many changed records gets one
   notification; a run changes at most one batch and a cancellation stops before the next record.
 
+## G. Workflow (statuses and transitions) — owner: forms
+Server `Modules/Forms/Model/Workflow.cs` (the schema section), `Modules/Forms/Services/RecordWorkflow.cs` (the one place
+it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after a transition in
+`Modules/Automation/Services/WorkflowRules.cs` (behind `Core/Forms/WorkflowContracts.cs`), migration
+`0710_forms_workflow.sql` (`forms.records.resolved_at`, `auto.rules.workflow_transition`); tests
+`tests/Raval.Tests/Forms/WorkflowTests.cs`.
+
+- **Definition** (`schema.workflow`, saved and published with the form): `field` — a `select`/`radio` field with fixed
+  options, not sensitive nor hidden for anyone: its options are the statuses; `initial` (default: the field's default,
+  else its first option; a default of the field must be it); `statuses: [{ value, category: todo|doing|done, color }]`
+  (category «انجام‌نشده/در جریان/انجام‌شده», an AntD tag colour); `transitions: [{ id, label, from: [values] | ["*"],
+  to, who?: [principals], whoFields?: [user/users/group/orgUnit fields, "$owner", "$createdBy"], condition?
+  (Condition JSON), conditionText? (RQL), require?: [fields], actions?: [automation actions] }]`. One transition per
+  pair of statuses; one from «هر وضعیت» (`*`) per target, which a transition naming the source explicitly overrides.
+  The linter refuses the rest in Persian (key `workflow`), and sensitive or hidden fields anywhere in conditions,
+  who-fields or required fields (a transition must not become an oracle on them). Publishing also resolves the names
+  in RQL conditions as the publisher may, and validates the actions as a rule the publisher writes.
+- **Enforced on every write** (`RecordWorkflow.Check`, called by `RecordStore.SaveCore`, through which the PUT of a
+  record, the board's/calendar's PATCH, bulk changes, Excel imports, automation rules and the process engine write): a
+  new record starts in the initial status (an empty field gets it; another value is refused); afterwards the status
+  field changes only along a transition from the record's status (a stored empty or unknown status reads as the
+  initial one), taken by someone it allows (no `who`/`whoFields`: anyone who may edit the record and change the field;
+  the system identity passes), whose condition holds, and with its required fields filled in the record as saved.
+  Who and the condition are decided on the **stored** record, so nobody names themselves the reviewer and approves in
+  the same save. A refusal is a 422 whose title is the Persian reason and whose `errors` name the status field (a
+  required field: that field) — the bulk report, the import's row errors and a rule run's error carry the same text.
+  The current published version's workflow applies to records of every version; a field closed (sensitive/hidden)
+  in the record's version reads as empty there.
+- **`$resolvedAt`** (`forms.records.resolved_at`, «تاریخ انجام»): set when the status enters a «انجام‌شده» status,
+  cleared when it leaves the category; a system field of lists, RQL, views, exports, conditions and automation.
+- **What the screens get:** the record (`GET …/records/{rid}`) gets `workflow: { field, status, statuses,
+  transitions: [{ id, label, to, require }] }` — the transitions the person may take now (none without edit rights,
+  when the status field is hidden or read-only for them, or a deleted record); the board query gets `workflow: { field,
+  statuses }` and every card `transitions`; the PATCH answer's record its new `transitions`.
+- **Actions after a transition** reuse the automation actions: on publish each transition with actions becomes a
+  rule of the form (`auto.rules.workflow_transition`, trigger «تغییر وضعیت» of the field from the statuses it leaves
+  to its target, run as the publisher, in the publishing transaction): one history row per transition, so the outbox
+  runs them once. The rules page shows them read-only (`workflowTransition`; changing, switching off or deleting one
+  is refused: they change in the designer and with the next publish); a transition that loses its actions loses its
+  rule. They follow the automation switch and the rules' own limits; a webhook's secret header is not kept in a form
+  schema (refused — a keyed webhook is an ordinary rule). A record saved before the workflow existed without a status
+  reads as the initial one but its history has no `from`, so its first transition does not fire actions that name a
+  source status.
+
 ---
 
 **Integration order:** B's parser is used by A (search box, saved views) and C (conditions). Each part works without

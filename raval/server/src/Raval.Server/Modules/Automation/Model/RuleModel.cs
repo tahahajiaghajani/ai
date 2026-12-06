@@ -106,11 +106,14 @@ public sealed class RuleRow
     public Guid? UpdatedBy { get; set; }
     public DateTime UpdatedAt { get; set; }
     public DateTime? DeletedAt { get; set; }
+    /// <summary>The transition of the form's workflow whose actions this rule runs (made and changed only by publishing the
+    /// form, <see cref="Services.WorkflowRules"/>); null for a rule people write.</summary>
+    public string? WorkflowTransition { get; set; }
 
     public const string Columns = """
         r.id, r.workspace_id, r.form_id, r.securable_id, r.name, r.description, r.enabled, r.enabled_at, r.trigger_type, r.trigger,
         r.condition, r.condition_text, r.actions, r.run_as, r.owner_id, r.rate_limit, r.next_run_at, r.last_error, r.last_error_at,
-        r.version, r.created_by, r.created_at, r.updated_by, r.updated_at, r.deleted_at
+        r.version, r.created_by, r.created_at, r.updated_by, r.updated_at, r.deleted_at, r.workflow_transition
         """;
 
     public TriggerDef Def => TriggerDef.Parse(Trigger);

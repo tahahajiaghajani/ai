@@ -34,6 +34,13 @@ public sealed class RuleStore(Db db, AccessService access, Securables securables
         return (rule, perms);
     }
 
+    /// <summary>A rule a form's workflow keeps changes only by publishing the form (<see cref="WorkflowRules"/>).</summary>
+    private static void RefuseWorkflowRule(RuleRow rule)
+    {
+        if (rule.WorkflowTransition is not null)
+            throw ApiException.BadRequest("این قاعده را گردش کار فرم ساخته است؛ اقدام‌های پس از گذار را در طراح فرم (گردش کار) تغییر دهید و فرم را منتشر کنید.");
+    }
+
     private static DateTime? NextRun(ValidatedRule v) =>
         v.TriggerType == TriggerTypes.Schedule && TriggerDef.Parse(v.Trigger).Schedule is { } s ? ScheduleCalc.Next(s, DateTime.UtcNow) : null;
 
@@ -76,6 +83,7 @@ public sealed class RuleStore(Db db, AccessService access, Securables securables
     public async Task<int> Update(UserContext who, Guid id, RuleInput input, CancellationToken ct)
     {
         var (rule, _) = await Visible(who, id, Perm.ManageLists, ct);
+        RefuseWorkflowRule(rule);
         var (v, errors) = await validator.Validate(who, input, rule, ct);
         if (v is null) throw ApiException.Validation(errors, "قاعده کامل یا درست نیست.");
         var version = 0;
@@ -110,6 +118,7 @@ public sealed class RuleStore(Db db, AccessService access, Securables securables
     public async Task SetEnabled(UserContext who, Guid id, bool enabled, CancellationToken ct)
     {
         var (rule, _) = await Visible(who, id, Perm.ManageLists, ct);
+        RefuseWorkflowRule(rule);
         if (rule.Enabled == enabled) return;
         var next = enabled && rule.Def.Schedule is { } s ? ScheduleCalc.Next(s, DateTime.UtcNow) : rule.NextRunAt;
         await db.Tx(async (c, tx) =>
@@ -127,6 +136,7 @@ public sealed class RuleStore(Db db, AccessService access, Securables securables
     public async Task Delete(UserContext who, Guid id, CancellationToken ct)
     {
         var (rule, _) = await Visible(who, id, Perm.ManageLists, ct);
+        RefuseWorkflowRule(rule);
         await db.Tx(async (c, tx) =>
         {
             await WorkspaceGuard.RequireWritable(tx, rule.WorkspaceId, ct);
@@ -166,6 +176,8 @@ public sealed class RuleStore(Db db, AccessService access, Securables securables
         ["lastError"] = r.LastError,
         ["lastErrorAt"] = r.LastErrorAt,
         ["version"] = r.Version,
+        // kept by the form's workflow: changed only from the form designer
+        ["workflowTransition"] = r.WorkflowTransition,
         ["createdAt"] = r.CreatedAt,
         ["updatedAt"] = r.UpdatedAt,
         ["permissions"] = new JsonObject { ["manage"] = perms.Has(Perm.ManageLists), ["viewRuns"] = perms.Has(Perm.ViewItems) },

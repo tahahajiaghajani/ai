@@ -279,6 +279,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         {
             case "$createdAt": return "core.tehran_time(r.created_at)::date";
             case "$updatedAt": return "core.tehran_time(r.updated_at)::date";
+            case "$resolvedAt": return "core.tehran_time(r.resolved_at)::date";
         }
         var f = schema.Field(field);
         if (f is null) return null;
@@ -376,6 +377,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             case "$orgUnit": return ("(select name from iam.org_units x where x.id = r.org_unit_id)", null, field);
             case "$createdAt": return ("core.jalali_month(r.created_at)", null, field);
             case "$updatedAt": return ("core.jalali_month(r.updated_at)", null, field);
+            case "$resolvedAt": return ("core.jalali_month(r.resolved_at)", null, field);
         }
         var f = schema.Field(field);
         if (f is null || (f.Sensitive && !canSensitive) || f.Type is "grid" or "files" or "users" or "file" or "image" or "signature") return (null, null, null);
@@ -511,6 +513,8 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             ["limit"] = perCell,
             ["cap"] = BoardCap,
             ["offset"] = offset,
+            // the form's workflow: its statuses in order, with their categories and colours (the board's columns)
+            ["workflow"] = b.Schema.Workflow is { } wf ? new JsonObject { ["field"] = wf.Field, ["statuses"] = wf.StatusesJson() } : null,
             ["view"] = b.View is null ? null : JsonSerializer.SerializeToNode(ViewStore.Json(b.View), Json.Options),
         };
     }
@@ -552,8 +556,27 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         var items = await Present(who, form, b, ordered, ct);
         // nothing moves in a list of an archived workspace (FormStore.RequireWritable)
         var frozen = form.WorkspaceArchivedAt is not null;
+        // the transitions of the form's workflow the person may take on each card now: the board offers only those moves
+        var flow = b.Schema.Workflow is null ? null : await RecordWorkflow.Evaluator.For(db, access, who, b.Schema, ct);
+        var versions = new Dictionary<int, (ParsedSchema Schema, Dictionary<string, string> Access)>();
         for (var i = 0; i < ordered.Count; i++)
-            items[i]["editable"] = !frozen && editable.Contains(ordered[i].Id) && (ordered[i].ProcessInstanceId is null || manage);
+        {
+            var row = ordered[i];
+            var canEdit = !frozen && editable.Contains(row.Id) && (row.ProcessInstanceId is null || manage);
+            items[i]["editable"] = canEdit;
+            if (flow is null) continue;
+            var moves = new JsonArray();
+            if (canEdit)
+            {
+                if (!versions.TryGetValue(row.FormVersion, out var v))
+                {
+                    var parsed = (await forms.Version(form.Id, row.FormVersion, ct))?.Parsed ?? b.Schema;
+                    versions[row.FormVersion] = v = (parsed, await security.FieldAccess(who, parsed, b.Schema, ct));
+                }
+                foreach (var t in flow.Available(row, v.Schema, v.Access)) moves.Add(flow.Workflow.TransitionJson(t));
+            }
+            items[i]["transitions"] = moves;
+        }
         return ordered.Select((r, i) => (r.Id, items[i])).ToList();
     }
 
@@ -572,7 +595,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         if (key is null) return "(خالی)";
         if (b.GroupSystem == "$status") return SystemFields.StatusLabels.GetValueOrDefault(key, key);
         // labels are Persian text: Persian digits in years and dates
-        if (b.GroupSystem is "$createdAt" or "$updatedAt" && key.Length == 7 && int.TryParse(key[5..], out var m) && m is >= 1 and <= 12)
+        if (b.GroupSystem is "$createdAt" or "$updatedAt" or "$resolvedAt" && key.Length == 7 && int.TryParse(key[5..], out var m) && m is >= 1 and <= 12)
             return Jalali.MonthNames[m - 1] + " " + PersianText.ToPersianDigits(key[..4]);
         if (b.GroupField is { } f)
         {

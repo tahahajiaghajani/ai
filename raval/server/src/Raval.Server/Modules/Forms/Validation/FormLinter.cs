@@ -48,6 +48,7 @@ public static partial class FormLinter
 
         CalcCycles(parsed, issues);
         LintSettings(schema["settings"] as JsonObject, parsed, issues);
+        WorkflowLinter.Lint(schema["workflow"], parsed, issues);
         return issues;
     }
 

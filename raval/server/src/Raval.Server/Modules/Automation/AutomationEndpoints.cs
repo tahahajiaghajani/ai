@@ -96,6 +96,8 @@ public static class AutomationEndpoints
                     schedule = def.Schedule is { } sc ? ScheduleCalc.Describe(sc) : null,
                     actions = r.Actions.OfType<JsonObject>().Select(a => Js.Str(a, "type")).ToArray(),
                     r.RunAs, ownerName = names.GetValueOrDefault(r.OwnerId), r.NextRunAt, r.LastError, r.LastErrorAt, r.UpdatedAt,
+                    // the actions after a transition of the form's workflow: changed from the form designer only
+                    r.WorkflowTransition,
                     stats = v.Perms.Has(Perm.ViewItems) ? stats.GetValueOrDefault(r.Id) ?? new JsonObject() : null,
                     permissions = new { manage = v.Perms.Has(Perm.ManageLists), viewRuns = v.Perms.Has(Perm.ViewItems) },
                 };
