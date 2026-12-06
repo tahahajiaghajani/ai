@@ -10,7 +10,8 @@ namespace Raval.Modules.Bpm.Dmn;
 
 /// <summary>
 /// The decision-table versions a process version decides with (bpm.process_decisions). Publishing a version pins, for
-/// each table key its business rule tasks and DMN connectors name, the table of that key in the process's workspace at
+/// each table key its business rule tasks and DMN connectors name and each table a due time comes from (a step's or the
+/// case's, <see cref="Keys"/>), the table of that key in the process's workspace at
 /// its published version then (an edit of a table is a draft until the table is published, 0252); the engine reads only
 /// the pinned version. A table edit therefore reaches the process versions published after the table was, never a
 /// running case, and the pinned table versions cannot be removed. What a publish changes is said, never silent
@@ -42,9 +43,21 @@ public static class DecisionPins
         return string.IsNullOrWhiteSpace(key) ? null : key;
     }
 
-    /// <summary>The table keys a model decides with, each once.</summary>
+    /// <summary>The table a due definition {decisionKey, …} takes its deadline from (null: none).</summary>
+    public static string? DueKeyOf(JsonObject? due) =>
+        due?["decisionKey"] is JsonValue k && k.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s : null;
+
+    /// <summary>The tables a node names: the one it decides with and the one its due time comes from.</summary>
+    public static IEnumerable<string> KeysOf(FlowNode n)
+    {
+        if (KeyOf(n) is { } key) yield return key;
+        if (DueKeyOf(n.Obj("due")) is { } due) yield return due;
+    }
+
+    /// <summary>The table keys a model decides with, each once: its steps' tables and due tables and the case's due table.</summary>
     public static List<string> Keys(ProcessModel model) =>
-        model.Nodes.Values.Select(KeyOf).OfType<string>().Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+        model.Nodes.Values.SelectMany(KeysOf).Append(DueKeyOf(model.Config["due"] as JsonObject)).OfType<string>()
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
 
     /// <summary>Pins the tables of a version being published (inside its transaction). Each table row is locked until the
     /// transaction ends: an edit or a delete running at the same time waits, then sees the pin.</summary>
@@ -100,7 +113,7 @@ public static class DecisionPins
         var issues = new List<LintIssue>();
         foreach (var t in now)
         {
-            var element = model.Nodes.Values.FirstOrDefault(n => KeyOf(n) == t.Key)?.Id;
+            var element = model.Nodes.Values.FirstOrDefault(n => KeysOf(n).Contains(t.Key, StringComparer.Ordinal))?.Id;
             if (before.TryGetValue(t.Key, out var was) && (was.DecisionId != t.DecisionId || was.Version != t.Version))
                 issues.Add(LintIssue.Warning("decision_changed", was.DecisionId == t.DecisionId
                     ? $"با این انتشار، جدول تصمیم «{t.Name}» از نسخهٔ {Fa(was.Version)} به نسخهٔ {Fa(t.Version)} می‌رود."

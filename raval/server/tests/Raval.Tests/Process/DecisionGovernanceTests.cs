@@ -401,4 +401,55 @@ public class DecisionGovernanceTests(ProcessTestApp app) : IClassFixture<Process
         Assert.Null((await c.GetJson($"/api/decisions/{id}"))["draft"]);
         Assert.Equal(2, (await c.GetJson($"/api/decisions/{id}"))["version"]!.GetValue<int>());
     }
+
+    /// <summary>
+    /// A due time from a table (a step's or the case's): the table of the model's own workspace, at the version the process
+    /// version was published with, as a business rule task's — another workspace's table of the same key never sets it, and
+    /// an edit of the table reaches the next publish, not the cases of a version published before it.
+    /// </summary>
+    [DbFact]
+    public async Task DueTablesAreThoseOfTheModelsWorkspaceAtTheVersionItWasPublishedWith()
+    {
+        var c = await Admin();
+        var u = await app.CreateUser(Uniq("dg_due"));
+        var key = Uniq("sla");
+        static JsonNode Sla(string deadline) => new DecisionDefinition
+        {
+            HitPolicy = "FIRST",
+            Inputs = [new() { Id = "product", Expression = "product", Type = "string" }],
+            Outputs = [new() { Id = "deadline", Name = "deadline" }],
+            Rules = [new() { Inputs = ["-"], Outputs = [$"\"{deadline}\""] }],
+        }.ToJson();
+        // the same key in another workspace, made first: a table found by its key alone would be this one
+        var credit = (await c.PostJson("/api/workspaces", new { name = "فضای مهلت " + key, key = Uniq("due") }))["id"]!.GetValue<Guid>();
+        await CreateTable(c, credit, key, Sla("P30D"));
+        var id = await CreateTable(c, Seeder.DefaultWorkspaceId, key, Sla("PT4H"));
+        var xml = B.Doc($$"""
+            {{B.Start()}}{{B.User("s1", B.UserTask(u, new { due = new { decisionKey = key, businessTime = false } }))}}{{B.End()}}{{B.Flows("start", "s1", "end")}}
+            """);
+        app.FreezeAt(new DateTime(2026, 11, 4, 10, 0, 0));
+        try
+        {
+            static DateTime T(int hour) => Raval.Core.Persian.Jalali.FromTehran(new DateTime(2026, 11, 4, hour, 0, 0));
+            async Task<DateTime?> Due(ProcessRow process) => (await app.OneTask((await app.Start(process, u, new { product = "خودرو" })).InstanceId)).DueAt;
+            var p = await app.Deploy(xml);
+            Assert.Equal(T(14), await Due(p));
+            // publishing pinned the table like a business rule task's
+            var usedBy = (await c.GetJson($"/api/decisions/{id}"))["usedBy"]!.AsArray();
+            Assert.Contains(usedBy, x => x!["processId"]!.GetValue<Guid>() == p.Id && x["decisionVersion"]!.GetValue<int>() == 1);
+
+            // the table is edited and published: the version published before keeps its deadline, the next publish takes the edit
+            await Edit(c, id, key, Sla("PT6H"));
+            Assert.Equal(T(14), await Due(p));
+            await Publish(p.Id, xml);
+            Assert.Equal(T(16), await Due(await Current(p.Id)));
+
+            // the case's deadline in the process settings: a table of another workspace is refused
+            var elsewhere = Uniq("sla");
+            await CreateTable(c, credit, elsewhere, Sla("P1D"));
+            var refused = await c.PutAsJsonAsync($"/api/processes/{p.Id}", new { key = p.Key, name = p.Name, settings = new { due = new { decisionKey = elsewhere } } });
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+        }
+        finally { app.Clock.Reset(); }
+    }
 }

@@ -100,11 +100,31 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
 - **Modeling:** bpmn-js modeler (keep the bpmn.io watermark — its licence requires it) with a moddle
   extension `raval` (namespace `http://raval.ir/bpmn`) and an own RTL properties panel (AntD) for: user task
   (form key + version binding, per-step **field-state matrix** hidden/readonly/editable/required, assignment
-  rule, candidate users/groups/units/roles, due duration in business time, reminders, escalation, allowed
+  rule, candidate users/groups/units/roles, deadline and goal, reminders, escalation levels, allowed
   actions), service tasks (connectors below), script task (Jint), business-rule task (decision table key),
   gateways conditions (expression or ConditionBuilder), timers (ISO 8601 durations/dates, Jalali cron),
   messages/signals, call activity (process key + version binding latest/fixed), multi-instance
-  (collection, element variable, completion condition, parallel/sequential). A **simple designer** too:
+  (collection, element variable, completion condition, parallel/sequential; the condition also reads `results` —
+  every vote so far as {index, item (the collection's item at the vote's place, with or without an element variable),
+  outcome, by, onBehalfOf, comment, at} — and `result`, the vote just cast), and
+  a **committee** on a user task (`committee` {members picked or a collection expression, chair = a member's id or an
+  expression, quorum = approvals needed (default more than half), chairMustApprove, vetoOutcome, approveOutcome
+  `approve`, rejectOutcome `reject`}; the panel writes the parallel multi-instance, element variable `member`, the
+  per-member assignment {rule variable} and `votes`). The vote ends as soon as it is decided (the chair's veto, enough
+  approvals with the chair's when required, or approval out of reach); the decision is the step's `outcome` (and
+  `tasks.<step>` {outcome, approved, reason, minutes}), the minutes («صورتجلسه», `bpm.committee_minutes`: the rule,
+  every member's vote, comment and time, who voted for whom, the members who did not vote) are kept with the case
+  and printed from the case page (`/instances/:id/minutes/:mid`), the history shows `committee_decision` and the audit
+  `process.committee_decided`. A committee whose chair is not a member, with no members, more approvals needed than
+  members or one person listed twice raises a `committee` incident; the linter checks the same where it can. **One
+  person, one vote:** the person of each member's place is kept with the vote (loop `people`); a member's vote is never
+  routed to someone who has another vote in the committee (another member, whoever holds another member's open vote or
+  cast one) — an out-of-office deputy who has one is passed over and the vote stays with the member, noted; any other
+  such route (the rule, maker-checker's manager) raises a `committee` incident on that vote. Casting a second vote, or a
+  member's vote as another member's deputy, is refused (403 `committee_vote`, audited outside the rolled-back
+  transaction as `process.committee_vote_refused`; the task page shows why and offers nothing), and so is claiming,
+  forwarding, delegating or reassigning a member's vote to such a person. The decision counts people, not tasks: of one
+  person's votes only the first counts (the minutes mark the others `counted: false`). A **simple designer** too:
   a linear approval chain (steps + approvers + conditions) that generates BPMN with auto layout.
   **Lint** before publish: dead ends, missing default flow, user task without assignment, service task without
   error path, timer-less long waits, unknown forms/decisions, maker-checker conflicts.
@@ -117,7 +137,9 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   (lane `engine`); incidents for failed service tasks with retry from the UI; every node logged in
   `bpm.activity_log` (process mining reads it). Process versions: publish parses + validates the XML into
   `process_versions.model`; running instances stay on their version; instance migration to a newer version
-  (node mapping, audited, needs `ManageInstances`).
+  (node mapping, audited, needs `ManageInstances`). A signal a process throws (job `bpm.signal`) starts each
+  process with a matching signal start once: each start is recorded in the job's payload (`started`) in its own
+  transaction, one that cannot start does not keep the others from starting, and the job's retries start only those.
 - **Connectors (service task):** HTTP/REST (method, URL template, headers, JSON body template, response
   mapping, timeout, retry), SOAP (envelope template + XPath mapping — banks' ESBs are SOAP), email,
   notification, create/update form record, AI task (prompt template over variables → variable, with JSON
@@ -237,12 +259,56 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   of those who monitor a case of them, the ones granted only some cases (a branch's monitor) first —, at most once every half hour per process
   (`bpm.incident_notices`), each incident once (`bpm.incidents.noticed_at`), with the count and the latest case and
   step — never the error text, which may go out by email or SMS.
-- **Assignment rules:** user, candidate group/unit/role, role in the initiator's unit / branch («رئیس شعبهٔ
-  آغازگر»), direct manager of initiator / of previous assignee, manager chain up N levels, expression, lane
-  default, round-robin, least-loaded, same as step X.
+- **Assignment rules** (`Engine/Assignment.cs`, editor `designer/editors.tsx`): user, candidates (users, groups,
+  units, roles in units — units and roles in units **with their sub-units** on request, written out on the task),
+  initiator, **role in a unit** (`roleInUnit` {roleId, unitFrom initiator | variable | fixed | expression,
+  unitVariable/unitId/unitExpression, unitKind = the nearest unit of that kind at or above, includeSubUnits,
+  pick queue | leastLoaded}; `initiatorRole` is the older spelling with the unit from the initiator) — «رئیس
+  شعبهٔ آغازگر» and «رئیس شعبه‌ای که در فرم انتخاب شده», the **head of a unit** (`unitManager` with the same
+  unit sources; {unitId} alone is a fixed unit, no climbing when the unit has no manager), direct manager of the
+  initiator / of the previous performer, manager chain up N levels, expression or variable naming **people,
+  groups, units or roles** (an id, a username, `group:نام`, `unit:کد`, `role:کد` or `role:کد@کد-واحد`, a picker's
+  {type, id}, or a list of them), lane default, round-robin, least-loaded, **skill** ({skills: [{skillId,
+  minLevel 1–5}], optional pool of principals, pick leastLoaded | queue}; skills in `iam.skills`/`iam.user_skills`,
+  kept on «مهارت‌ها و ظرفیت» `/admin/skills`), same as step X. Round-robin, least-loaded and the skill rule pick
+  among the people **available now**: not away (an active out-of-office delegation covering the process), on
+  duty (their own working days/hours from `iam.work_profiles`, else the business calendar; a start after the end
+  is a shift past midnight) and under their capacity (open tasks) — each filter only when it leaves someone.
+  Least-loaded weighs each open task by priority (−2…4 → ×½…×2), ½ while it waits for information, +1 when
+  overdue and +½ when due within a day; fewer tasks, then the stronger skill break ties. A rule that finds
+  nobody raises an assignment incident naming what is missing.
 - **Business calendar & SLA:** working days/hours (`CalendarSettings`) and holidays (`core.holidays`) for due
   dates in working time; SLA status on tasks/instances (on_track / at_risk / breached), reminders and
-  escalations through jobs, notifications.
+  escalations through jobs (`bpm.sla`), notifications: a task's at-risk, overdue and reminder notices go to its
+  assignee, else to its whole queue (its candidate users and the members of its groups, units and roles, at most
+  `LivePushLimit`, without the people maker-checker keeps from it). A step's `due` and the case's `settings.due`
+  (`EngineRun.DueAndWarn`, editor `designer/sla.tsx`) take the **deadline** from a decision table
+  (`decisionKey`; its `decisionOutput` column, else `deadline`/`due`, else a one-output table's value — the table of
+  the process's workspace at the version the process version pinned, as a business rule task's: a model's due tables
+  are pinned at publish, one the settings name at its first use, and never another workspace's), else an
+  `expression` over the variables (a plain path such as `promisedAt` reads the variable, missing = no value),
+  else the fixed `duration` (also the fallback when the table or the expression gives nothing). A value is an
+  ISO duration, a date or date-time (ISO = Tehran's wall clock, or Jalali `۱۴۰۵/۰۸/۲۰ ۱۲:۰۰`), a number of days
+  (rounded up, ≤ 0 = now) or {deadline, goal}; durations count working time unless `businessTime: false`. The
+  **goal** (at risk) is that value's `goal`, else `goal` after the start, else `warnBefore` before the deadline,
+  else 80% of the time, and never after the deadline. A value that is no deadline raises an incident on the step
+  (kind `sla`, `expression` or `decision`) and refuses a person's start of the case (422 `sla`); an event's start
+  (a timer, a signal, a message a process threw — `StartInput.Unattended`) has nobody to refuse, so the case starts on
+  the fixed `duration` (no deadline without one) with an incident of the case itself (kind `sla`, no token; retrying
+  it closes it) — a timer's cycle goes on and the message is not lost. The linter and saving the process settings
+  check the sources. **Escalation levels** (`escalations[]`; the older single `escalation` is
+  still read): {label, on goal | deadline | pastDeadline (`after` past the deadline, then every `repeat`, `times`
+  in all, 1–100) | start (`after` from the task's start; a row without `on` is start when it has `after`, else
+  deadline), action notify | reassign, to = an assignment rule (empty = the holder's manager, honouring their
+  delegation)}; a role, group or unit target notifies every holder and reassign hands the task to that queue
+  (only the first round reassigns). Whom a level only notifies becomes a participant of the case (role `escalation`),
+  so the notice's link opens the task (read-only) and its case. Passing the goal and the deadline is recorded once each as task action
+  `sla_goal`/`sla_deadline` (task id null for the case's own) with audits `process.task_goal_passed`,
+  `process.task_deadline_passed`, `process.instance_goal_passed`, `process.instance_deadline_passed`; each level
+  as action `escalate` {level, label, on, round, action, targetName, reached} with audit `process.task_escalated`,
+  shown with its label in the case's history; `escalation_level` keeps the highest level reached. «در انتظار
+  اطلاعات» parks the task's jobs and the answer moves the goal, the deadline, the reminders and the levels by the
+  paused time; a suspended case's jobs are parked too and what came due fires when it is resumed.
 - **Numbering:** case numbers with Jalali year (`core.counters`).
 - **AI:** generate a process from a Persian description (LLM → simplified JSON model → validated → BPMN XML
   with DI auto-layout, never auto-published), suggest the next assignee, summarise a case's history for the
@@ -251,7 +317,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   fields hold in each case, also after such a form is deleted, for summaries and AI service tasks alike.
 - **API** (`/api/processes`, `/api/tasks`, `/api/instances`, `/api/incidents`, `/api/decisions`): definitions CRUD, draft XML save,
   lint, publish, versions, start (with start form), instances list/detail (diagram highlight data, variables,
-  history, tasks, incidents), cancel/suspend/resume/migrate/retry, kartable folders, task detail (form schema +
+  history, tasks, incidents, committee minutes; `GET /api/instances/{id}/minutes/{minutesId}` for those who may see
+  the case), cancel/suspend/resume/migrate/retry, kartable folders, task detail (form schema +
   field states + data, the seal, how a signature is confirmed, the steps it may return to, the SLA risk), task actions
   (`/api/tasks/{id}/paraf|sign|recall`, `/api/tasks/bulk`), the case file (`/api/instances/{id}/print`),
   the incidents across cases with bulk retry and cancel (`/api/incidents`), decisions CRUD + test. The case page gives monitors the variables as the
@@ -453,7 +520,10 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
 - Users (CRUD, enable/disable, unlock, reset password, force change, attributes for ABAC, manager, org unit,
   import from Excel/CSV, export), groups (local, dynamic rule with ConditionBuilder over user fields, nested,
   owners, members with expiry), org chart (tree editor, unit kinds, managers, codes, move), business roles and
-  holders per unit, delegations (out-of-office), access requests (from every refusal page and item menu, optionally
+  holders per unit, **skills and work profiles** (`/api/admin/skills`: a catalogue of skills, each person's skills
+  at levels 1–5, own working days/hours and capacity — kept by `ManageOrgChart`, people's entries also by
+  `ManageUsers`, never one's own unless a system administrator; audited `org.skill_*`, `org.user_work_changed`),
+  delegations (out-of-office), access requests (from every refusal page and item menu, optionally
   confirmed first by the requester's manager, decided by the managers of the securable, expiring when nobody decides;
   see ACCESS.md), access reviews (snapshot of a securable's assignments, keep/remove decisions applied), API tokens,
   active sessions (list/revoke), "permissions of a user" report (all securables where a user/group has access)
@@ -468,7 +538,7 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
   blobs mirror, retention from `BackupSettings`), retention cleanup job (`RetentionSettings`), audit verify
   weekly, health checks endpoint for the admin page (db, disk, queue, AI, backup age, certificate expiry).
-- **Web (admin, group «مدیریت»):** users, groups, org chart, roles, permission levels editor (catalogue),
+- **Web (admin, group «مدیریت»):** users, groups, org chart, roles, skills and capacity («مهارت‌ها و ظرفیت»), permission levels editor (catalogue),
   system root permissions (global levels) via PermissionsPanel on the system securable
   (`00000000-0000-0000-0000-000000000001`), security policy, directory, notifications, calendar & holidays,
   storage, backup, retention, queue console (lanes, pause/resume, jobs, retry/cancel), resource monitor (live

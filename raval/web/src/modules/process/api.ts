@@ -345,6 +345,31 @@ export interface InstanceDetail {
   versions: number[];
   timeline: TimelineEntry[];
   attachments: Attachment[];
+  /** The minutes («صورتجلسه») of the case's committee steps. */
+  minutes?: { id: string; nodeId: string; title: string; approved: boolean; outcome: string; reason: string; decidedAt: string }[];
+}
+
+/** A committee's minutes: the rule, every member's vote and comment, and the decision (GET /instances/{id}/minutes/{mid}). */
+export interface CommitteeMinutes {
+  id: string;
+  nodeId: string;
+  title: string;
+  approved: boolean;
+  outcome: string;
+  reason: string;
+  startedAt?: string | null;
+  decidedAt: string;
+  rules: {
+    members: number; needed: number; quorum?: number | null; chair?: string | null; chairName?: string | null; chairMustApprove: boolean;
+    vetoOutcome?: string | null; vetoLabel?: string | null; approveLabel?: string | null; rejectLabel?: string | null;
+  };
+  votes: {
+    index: number; memberName: string; chair: boolean; outcome?: string | null; outcomeLabel?: string | null; comment?: string | null; at?: string | null;
+    byName?: string | null; onBehalfOfName?: string | null;
+    /** false: a second vote of the same person (one person, one vote), shown but not counted. */
+    counted?: boolean | null;
+  }[];
+  instance: { id: string; number?: string | null; title?: string | null; processName: string };
 }
 
 export interface KartableCounts {
@@ -404,7 +429,10 @@ export const processApi = {
   get: (id: string) => api.get<ProcessDetail>(`/processes/${id}`),
   /** The properties panel's pickers; a model's decision tables are those of its workspace. */
   reference: (workspaceId?: string) =>
-    api.get<{ roles: any[]; decisions: any[]; processes: any[]; unitKinds: { kind: string }[]; connections?: ConnectionRef[] }>("/processes/reference", { workspaceId }),
+    api.get<{
+      roles: any[]; decisions: any[]; processes: any[]; unitKinds: { kind: string }[]; connections?: ConnectionRef[];
+      skills?: { id: string; code: string; name: string; category?: string | null }[];
+    }>("/processes/reference", { workspaceId }),
   formFields: (key: string, version?: number) =>
     api.get<{ available: boolean; formId?: string; title?: string; version?: number; fields: { key: string; label: string; type: string; sensitive: boolean; options: { value: string; label: string }[] }[] }>(
       `/processes/forms/${encodeURIComponent(key)}/fields`, { version }),

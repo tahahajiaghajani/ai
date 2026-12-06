@@ -150,14 +150,18 @@ export function InstancePage() {
                   key: "incidents", label: `خطاها (${faNum(openIncidents.length)})`, children: (
                     <Table size="small" rowKey="id" dataSource={d.incidents} pagination={false} locale={{ emptyText: "خطایی ثبت نشده است" }}
                       columns={[
-                        { title: "مرحله", dataIndex: "nodeId", render: (n: string) => nodeNames[n] ?? n },
+                        // an incident of the case itself (a deadline an event's start could not read) has no step
+                        { title: "مرحله", dataIndex: "nodeId", render: (n?: string | null) => (n ? nodeNames[n] ?? n : "کل پرونده") },
                         { title: "خطا", dataIndex: "error", render: (e: string) => <span style={{ whiteSpace: "pre-wrap" }}>{e}</span> },
                         { title: "تلاش", dataIndex: "attempts", render: (n: number) => faNum(n) },
                         { title: "زمان", dataIndex: "createdAt", render: (v: string) => <DateText value={v} /> },
                         {
                           title: "", key: "x", render: (x: any) => x.resolvedAt
                             ? <span className="muted">رفع شد{x.resolvedByName ? ` (${x.resolvedByName})` : ""}</span>
-                            : d.rights.manage && <Button size="small" icon={<RedoOutlined />} onClick={() => run(() => api.post(`/instances/${id}/incidents/${x.id}/retry`), "دوباره تلاش شد.")}>تلاش دوباره</Button>,
+                            : d.rights.manage && (x.nodeId
+                              ? <Button size="small" icon={<RedoOutlined />} onClick={() => run(() => api.post(`/instances/${id}/incidents/${x.id}/retry`), "دوباره تلاش شد.")}>تلاش دوباره</Button>
+                              // nothing to run again: retrying it closes it
+                              : <Button size="small" onClick={() => run(() => api.post(`/instances/${id}/incidents/${x.id}/retry`), "بسته شد.")}>بستن</Button>),
                         },
                       ]} />
                   ),
@@ -196,6 +200,17 @@ export function InstancePage() {
               ...(d.parent ? [{ key: "parent", label: "پروندهٔ مادر", children: <a onClick={() => nav(`/instances/${d.parent!.id}`)}>{d.parent.processName} · <CaseNumber value={d.parent.number} /></a> }] : []),
             ]} />
           </Card>
+          {(d.minutes?.length ?? 0) > 0 && (
+            <Card size="small" title="صورتجلسه‌ها" style={{ marginTop: 12 }}>
+              {d.minutes!.map((m) => (
+                <div key={m.id} style={{ marginBottom: 6 }}>
+                  <a onClick={() => nav(`/instances/${i.id}/minutes/${m.id}`)}>{m.title}</a>{" "}
+                  <Tag color={m.approved ? "green" : "red"}>{m.approved ? "تصویب" : "رد"}</Tag>
+                  <span className="muted" style={{ fontSize: 12 }}><DateText value={m.decidedAt} /></span>
+                </div>
+              ))}
+            </Card>
+          )}
           {d.children.length > 0 && (
             <Card size="small" title="پرونده‌های فرعی" style={{ marginTop: 12 }}>
               {d.children.map((c) => (

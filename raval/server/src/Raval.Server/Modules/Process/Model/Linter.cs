@@ -1,6 +1,8 @@
 using System.Text.Json.Nodes;
 using Raval.Core.Expressions;
+using Raval.Core.Persian;
 using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Bpm.Engine;
 
 namespace Raval.Modules.Bpm.Model;
 
@@ -31,9 +33,12 @@ public static class Linter
 {
     public static readonly string[] AssignmentRules =
     [
-        "user", "candidates", "initiator", "initiatorRole", "initiatorManager", "previousAssigneeManager", "managerChain",
-        "unitManager", "expression", "variable", "lane", "roundRobin", "leastLoaded", "sameAs",
+        "user", "candidates", "initiator", "initiatorRole", "roleInUnit", "initiatorManager", "previousAssigneeManager", "managerChain",
+        "unitManager", "expression", "variable", "lane", "roundRobin", "leastLoaded", "skill", "sameAs",
     ];
+
+    /// <summary>Where a role-in-unit or unit-manager rule finds its unit.</summary>
+    public static readonly string[] UnitSources = ["initiator", "fixed", "variable", "expression"];
 
     public static readonly string[] ConnectorTypes = ["http", "soap", "email", "notification", "formRecord", "ai", "setVariables", "dmn"];
 
@@ -52,6 +57,7 @@ public static class Linter
                 issues.Add(LintIssue.Error("subprocess_start", $"زیرفرایند «{sp.DisplayName}» باید دقیقاً یک رویداد شروع ساده داشته باشد.", sp.Id));
         }
 
+        CheckDue(m.Config["due"] as JsonObject, "مهلت پرونده", null, expr, issues);
         foreach (var n in m.Nodes.Values) CheckNode(m, n, expr, issues);
         foreach (var f in m.Flows.Values) CheckFlow(m, f, expr, issues);
         CheckReachability(m, issues);
@@ -127,16 +133,17 @@ public static class Linter
             case NodeTypes.UserTask:
                 CheckAssignment(m, n, n.Obj("assignment"), expr, issues, required: true);
                 if (n.Obj("due") is null && !HasTimerBoundary(m, n)) Warn("no_due", $"برای «{name}» مهلت انجام یا زمان‌سنج تعیین نشده است.");
-                CheckDuration(n, n.Obj("due"), "duration", issues);
-                CheckDuration(n, n.Obj("due"), "warnBefore", issues);
+                CheckDue(n.Obj("due"), $"مهلت «{name}»", n.Id, expr, issues);
                 foreach (var r in n.Arr("reminders") ?? [])
                 {
                     CheckDuration(n, r as JsonObject, "after", issues);
                     CheckDuration(n, r as JsonObject, "repeat", issues);
                 }
+                var level = 0;
                 foreach (var e in Escalations(n))
                 {
-                    CheckDuration(n, e, "after", issues);
+                    level++;
+                    CheckEscalation(n, e, level, n.Obj("due") is not null, issues);
                     if (e["to"] is JsonObject to) CheckAssignment(m, n, to, expr, issues, required: false);
                 }
                 if (n.Arr("outcomes") is { } outcomes)
@@ -191,6 +198,7 @@ public static class Linter
                 if (!string.IsNullOrWhiteSpace(e) && expr.SyntaxError(e) is { } se) Err("mi_expr", $"{label} چندنمونه‌ای «{name}»: {se}");
             if (mi.ElementVariable is { } ev && !JsonVars.IsIdentifier(ev)) Err("mi_var", $"نام متغیر عضو در «{name}» باید شناسهٔ لاتین باشد.");
         }
+        if (n.Obj("committee") is { } committee) CheckCommittee(n, committee, expr, issues);
 
         // ---------------------------------------------------------------- gateways
         if (NodeTypes.IsGateway(n.Type))
@@ -232,12 +240,114 @@ public static class Linter
         foreach (var e in n.Arr("escalations") ?? []) if (e is JsonObject o) yield return o;
     }
 
+    /// <summary>When an escalation level fires: a time after the task's start, at its goal, at its deadline, or a time past
+    /// the deadline (then optionally again every «repeat», «times» rounds in all).</summary>
+    public static readonly string[] EscalationLevels = ["start", "goal", "deadline", "pastDeadline"];
+
+    /// <summary>The level an escalation fires at; older rows without «on»: after their time from the start, else at the deadline.</summary>
+    public static string EscalationOn(JsonObject e) =>
+        e["on"] is JsonValue v && v.TryGetValue<string>(out var on) && EscalationLevels.Contains(on) ? on
+        : e["after"] is JsonValue a && a.TryGetValue<string>(out var after) && !string.IsNullOrWhiteSpace(after) ? "start" : "deadline";
+
     private static bool HasTimerBoundary(ProcessModel m, FlowNode n) => m.BoundariesOf(n.Id).Any(b => b.Event?.Kind == EventKinds.Timer);
 
-    private static void CheckDuration(FlowNode n, JsonObject? cfg, string key, List<LintIssue> issues)
+    private static void CheckDuration(FlowNode n, JsonObject? cfg, string key, List<LintIssue> issues) => CheckDuration(n.DisplayName, n.Id, cfg, key, issues);
+
+    private static void CheckDuration(string name, string? id, JsonObject? cfg, string key, List<LintIssue> issues)
     {
         if (cfg?[key] is not JsonValue v || !v.TryGetValue<string>(out var s) || string.IsNullOrWhiteSpace(s)) return;
-        if (!IsoDuration.TryParse(s, out _)) issues.Add(LintIssue.Error("duration", $"مدت «{s}» در «{n.DisplayName}» درست نیست (نمونه: P2D یا PT4H).", n.Id));
+        if (!IsoDuration.TryParse(s, out _)) issues.Add(LintIssue.Error("duration", $"مدت «{s}» در «{name}» درست نیست (نمونه: P2D یا PT4H).", id));
+    }
+
+    private static string? Text(JsonObject? o, string key) => o?[key] is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s.Trim() : null;
+
+    /// <summary>
+    /// A committee rule (<see cref="CommitteeRule"/>): a user task whose members come from a multi-instance collection, a
+    /// chair when the chair must approve or may veto, a positive quorum, and outcomes the step offers; a list of members
+    /// written out in the collection (as the designer writes it) is checked against the quorum and the chair.
+    /// </summary>
+    private static void CheckCommittee(FlowNode n, JsonObject cfg, ExpressionEngine expr, List<LintIssue> issues)
+    {
+        var name = n.DisplayName;
+        void Err(string message) => issues.Add(LintIssue.Error("committee", message, n.Id));
+        static string Fa(int x) => PersianText.ToPersianDigits(x.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (n.Type != NodeTypes.UserTask)
+        {
+            Err($"«{name}»: رأی‌گیری کمیته فقط روی کار کاربر ممکن است.");
+            return;
+        }
+        if (n.MultiInstance is not { } mi || string.IsNullOrWhiteSpace(mi.Collection))
+        {
+            Err($"اعضای کمیتهٔ «{name}» مشخص نیست: کمیته چندنمونه‌ای با مجموعهٔ اعضا لازم دارد.");
+            return;
+        }
+        var rule = CommitteeRule.Of(cfg)!;
+        if (cfg["quorum"] is { } quorum && quorum.I() is not > 0) Err($"شمار رأی موافق لازم در کمیتهٔ «{name}» باید عددی مثبت باشد.");
+        if ((rule.ChairMustApprove || rule.VetoOutcome is not null) && rule.Chair is null)
+            Err($"رئیس کمیتهٔ «{name}» تعیین نشده است؛ «موافقت رئیس لازم است» و «حق وتو» رئیس می‌خواهند.");
+        if (rule.Chair is { } chair && !Guid.TryParse(chair, out _) && expr.SyntaxError(chair) is { } se) Err($"رئیس کمیتهٔ «{name}»: {se}");
+        var keys = (n.Arr("outcomes") ?? EngineRun.DefaultOutcomes(n.Bool("approval"))).Select(o => o?["key"].S()).ToHashSet();
+        foreach (var (label, key) in new[] { ("موافقت", rule.ApproveOutcome), ("رد", rule.RejectOutcome), ("وتو", rule.VetoOutcome) })
+            if (key is not null && !keys.Contains(key)) Err($"نتیجهٔ «{key}» ({label}) در کمیتهٔ «{name}» از نتیجه‌های این کار نیست.");
+        if (rule.VetoOutcome is not null && rule.VetoOutcome == rule.ApproveOutcome) Err($"در کمیتهٔ «{name}» نتیجهٔ وتو همان نتیجهٔ موافقت است.");
+        if (FixedMembers(mi.Collection) is { } members)
+        {
+            if (members.Count == 0) Err($"کمیتهٔ «{name}» عضوی ندارد.");
+            else if (rule.Needed(members.Count) > members.Count) Err($"کمیتهٔ «{name}» {Fa(rule.Needed(members.Count))} رأی موافق لازم دارد اما {Fa(members.Count)} عضو دارد.");
+            if (rule.Chair is { } c && Guid.TryParse(c, out var chairId) && !members.Any(x => Guid.TryParse(x, out var g) && g == chairId))
+                Err($"رئیس کمیتهٔ «{name}» در فهرست اعضای آن نیست.");
+            // one person, one vote: the engine stops a committee that lists someone twice
+            if (members.GroupBy(x => Guid.TryParse(x, out var g) ? g.ToString() : x.Trim().ToLowerInvariant()).Any(g => g.Count() > 1))
+                Err($"در فهرست اعضای کمیتهٔ «{name}» یک نفر دو بار آمده است؛ هر عضو یک رأی دارد.");
+        }
+    }
+
+    /// <summary>The members when a collection is a list written out (["id", …], as the designer's committee writes it); null for any other expression.</summary>
+    public static List<string>? FixedMembers(string? collection)
+    {
+        if (string.IsNullOrWhiteSpace(collection) || !collection.TrimStart().StartsWith('[')) return null;
+        try { return JsonNode.Parse(collection) is JsonArray a ? [.. a.Select(x => x.S() ?? x?.ToJsonString() ?? "")] : null; }
+        catch (System.Text.Json.JsonException) { return null; }
+    }
+
+    /// <summary>
+    /// A due definition (a task's, or the case's with <paramref name="id"/> null): its durations, the syntax of its
+    /// expression, and that it gives a deadline at all — a fixed duration, an expression or a decision table.
+    /// </summary>
+    public static void CheckDue(JsonObject? due, string what, string? id, ExpressionEngine expr, List<LintIssue> issues)
+    {
+        if (due is null) return;
+        foreach (var key in new[] { "duration", "goal", "warnBefore" }) CheckDuration(what, id, due, key, issues);
+        var expression = Text(due, "expression");
+        var decision = Text(due, "decisionKey");
+        if (expression is not null && !expression.Split('.').All(JsonVars.IsIdentifier) && expr.SyntaxError(expression) is { } se)
+            issues.Add(LintIssue.Error("due_expression", $"{what}: عبارت مهلت: {se}", id));
+        if (Text(due, "duration") is null && expression is null && decision is null)
+            issues.Add(LintIssue.Warning("due_empty", $"{what} مدت، عبارت یا جدول تصمیم ندارد؛ مهلتی گذاشته نمی‌شود.", id));
+        if (expression is not null && decision is not null)
+            issues.Add(LintIssue.Warning("due_sources", $"{what} هم عبارت دارد هم جدول تصمیم؛ جدول تصمیم به کار می‌رود.", id));
+        if (decision is null && expression is null && IsoDuration.TryParse(Text(due, "duration"), out var d) && IsoDuration.TryParse(Text(due, "goal"), out var g)
+            && g.Approximate >= d.Approximate)
+            issues.Add(LintIssue.Warning("due_goal", $"{what}: زمان هدف دیرتر از مهلت نیست؛ هدف همان مهلت می‌شود.", id));
+    }
+
+    /// <summary>An escalation level: when it fires, its times and its action (its target is an assignment rule, checked as one).</summary>
+    private static void CheckEscalation(FlowNode n, JsonObject e, int level, bool hasDue, List<LintIssue> issues)
+    {
+        var name = n.DisplayName;
+        var label = Text(e, "label") ?? $"سطح {Raval.Core.Persian.PersianText.ToPersianDigits(level.ToString())}";
+        void Err(string msg) => issues.Add(LintIssue.Error("escalation", $"تشدید «{label}» در «{name}»: {msg}", n.Id));
+        CheckDuration(n, e, "after", issues);
+        CheckDuration(n, e, "repeat", issues);
+        if (e["on"] is not null && (Text(e, "on") is not { } on || !EscalationLevels.Contains(on))) Err("زمان آن (شروع، هدف، مهلت یا پس از مهلت) شناخته نیست.");
+        var at = EscalationOn(e);
+        if (at is "start" or "pastDeadline" && Text(e, "after") is null) Err("مدتِ «پس از» تعیین نشده است.");
+        if (at is not "start" && !hasDue)
+            issues.Add(LintIssue.Warning("escalation_no_due", $"تشدید «{label}» در «{name}» به هدف یا مهلت کار بسته است اما این کار مهلت ندارد؛ اجرا نمی‌شود.", n.Id));
+        if (Text(e, "action") is { } action && action is not ("notify" or "reassign")) Err($"کنش «{action}» شناخته نیست (اعلان یا واگذاری).");
+        if (e["times"] is { } tn && (tn is not JsonValue tv || !tv.TryGetValue<int>(out var times) || times is < 1 or > 100)) Err("تعداد دفعه‌ها باید از ۱ تا ۱۰۰ باشد.");
+        else if (e["times"] is JsonValue t2 && t2.TryGetValue<int>(out var n2) && n2 > 1 && Text(e, "repeat") is null)
+            issues.Add(LintIssue.Warning("escalation_repeat", $"تشدید «{label}» در «{name}» چند بار است اما فاصلهٔ تکرار ندارد؛ یک بار اجرا می‌شود.", n.Id));
     }
 
     private static void CheckAssignment(ProcessModel m, FlowNode n, JsonObject? a, ExpressionEngine expr, List<LintIssue> issues, bool required)
@@ -257,12 +367,24 @@ public static class Linter
         }
         var principals = a["principals"] as JsonArray;
         bool Missing(string key) => a[key] is null || a[key] is JsonValue v && v.TryGetValue<string>(out var s) && string.IsNullOrWhiteSpace(s);
+        string? Text(string key) => a[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+        // a role in a unit and a unit's manager: {unitId} alone (older models) is a fixed unit, nothing is the initiator's
+        var unitFrom = Text("unitFrom") ?? (rule == "unitManager" && !Missing("unitId") ? "fixed" : "initiator");
+        var skills = (a["skills"] as JsonArray ?? []).OfType<JsonObject>().ToList();
         string? problem = rule switch
         {
             "user" or "candidates" or "roundRobin" or "leastLoaded" when principals is not { Count: > 0 } => "هیچ کاربر یا گروهی انتخاب نشده است",
             "user" when principals!.Any(p => p?["type"]?.GetValue<string>() != "user") => "در قاعدهٔ «کاربر» فقط کاربر انتخاب کنید",
-            "initiatorRole" when Missing("roleId") => "سمت انتخاب نشده است",
-            "unitManager" when Missing("unitId") => "واحد انتخاب نشده است",
+            "initiatorRole" or "roleInUnit" when Missing("roleId") => "سمت انتخاب نشده است",
+            "roleInUnit" or "unitManager" when !UnitSources.Contains(unitFrom) => $"منبع واحد «{unitFrom}» شناخته نیست",
+            "roleInUnit" or "unitManager" when unitFrom == "fixed" && Missing("unitId") => "واحد انتخاب نشده است",
+            "roleInUnit" or "unitManager" when unitFrom == "variable" && Missing("unitVariable") => "متغیری که واحد را نام می‌برد مشخص نیست",
+            "roleInUnit" or "unitManager" when unitFrom == "expression" && Missing("unitExpression") => "عبارت واحد خالی است",
+            "roleInUnit" or "unitManager" when unitFrom == "expression" && expr.SyntaxError(Text("unitExpression") ?? "") is { } ue => "عبارت واحد: " + ue,
+            "roleInUnit" or "initiatorRole" when Text("pick") is { } pick && pick is not ("queue" or "leastLoaded") => $"شیوهٔ انتخاب «{pick}» شناخته نیست",
+            "skill" when skills.Count == 0 || skills.Any(x => x["skillId"] is null) => "مهارتی انتخاب نشده است",
+            "skill" when skills.Any(x => x["minLevel"] is JsonValue lv && (!lv.TryGetValue<int>(out var l) || l is < 1 or > 5)) => "سطح مهارت باید از ۱ تا ۵ باشد",
+            "skill" when Text("pick") is { } pick && pick is not ("queue" or "leastLoaded") => $"شیوهٔ انتخاب «{pick}» شناخته نیست",
             "expression" when Missing("expression") => "عبارت خالی است",
             "expression" when expr.SyntaxError(a["expression"]!.GetValue<string>()) is { } se => "عبارت: " + se,
             "variable" when Missing("variable") => "نام متغیر خالی است",
@@ -403,6 +525,8 @@ public static class Linter
     public static async Task<List<LintIssue>> CheckReferences(ProcessModel m, IReferenceChecker refs, CancellationToken ct = default)
     {
         var issues = new List<LintIssue>();
+        if (Text(m.Config["due"] as JsonObject, "decisionKey") is { } caseTable && !await refs.DecisionExists(caseTable, ct))
+            issues.Add(LintIssue.Error("unknown_decision", $"جدول تصمیم مهلت پرونده «{caseTable}» در فضای کاری این فرایند پیدا نشد."));
         foreach (var n in m.Nodes.Values)
         {
             var forms = new List<JsonObject>();
@@ -441,6 +565,8 @@ public static class Linter
             // a model's table keys are those of its own workspace (the checker of a process knows it)
             if (Dmn.DecisionPins.KeyOf(n) is { } decision && !await refs.DecisionExists(decision, ct))
                 issues.Add(LintIssue.Error("unknown_decision", $"جدول تصمیم «{decision}» («{n.DisplayName}») در فضای کاری این فرایند پیدا نشد.", n.Id));
+            if (Text(n.Obj("due"), "decisionKey") is { } dueTable && !await refs.DecisionExists(dueTable, ct))
+                issues.Add(LintIssue.Error("unknown_decision", $"جدول تصمیم مهلت «{dueTable}» («{n.DisplayName}») در فضای کاری این فرایند پیدا نشد.", n.Id));
             if (n.Type == NodeTypes.CallActivity && !string.IsNullOrWhiteSpace(n.CalledElement))
             {
                 var versions = await refs.ProcessVersions(n.CalledElement, ct);

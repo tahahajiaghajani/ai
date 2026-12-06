@@ -68,11 +68,7 @@ public sealed class SignalJob(ProcessEngine engine) : IJobHandler
 {
     public string Kind => "bpm.signal";
     public string Lane => Lanes.Engine;
-    public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
-    {
-        var n = await engine.BroadcastSignal(UserContext.System(), job.Payload["name"].S() ?? "", job.Payload["variables"] as JsonObject, ct);
-        return JobOutcome.Done(new JsonObject { ["delivered"] = n });
-    }
+    public Task<JobOutcome> Handle(JobContext job, CancellationToken ct) => engine.SignalJob(job.Id, job.Payload, ct);
 }
 
 /// <summary>SLA warnings and breaches, reminders and escalations of tasks and cases.</summary>

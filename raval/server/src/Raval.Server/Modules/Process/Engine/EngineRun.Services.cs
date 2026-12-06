@@ -222,31 +222,7 @@ public sealed partial class EngineRun
     private async Task<JsonObject> Decide(InstanceState inst, TokenRow t, string? key, string? resultVariable, bool spread)
     {
         if (string.IsNullOrWhiteSpace(key)) throw new EngineFault("جدول تصمیم مشخص نیست.", "decision");
-        var versionId = inst.Row.VersionId;
-        Task<(Guid Id, string Name, int Version, string Definition)> Pinned() => C.QueryFirstOrDefaultAsync<(Guid Id, string Name, int Version, string Definition)>(Tx.Cmd("""
-            select d.id, d.name, v.version, v.definition::text
-            from bpm.process_decisions pd
-            join bpm.decision_versions v on v.decision_id = pd.decision_id and v.version = pd.decision_version
-            join bpm.decisions d on d.id = pd.decision_id
-            where pd.version_id = @versionId and pd.decision_key = @key
-            """, new { versionId, key }, Ct));
-        var table = await Pinned();
-        if (table.Id == Guid.Empty)
-        {
-            // the table row is share-locked until the run commits: an edit or a delete at the same time waits, then sees the pin
-            await C.ExecuteAsync(Tx.Cmd("""
-                with d as (
-                  select id, version from bpm.decisions
-                  where key = @key and deleted_at is null
-                  order by (workspace_id = @workspaceId) desc nulls last, updated_at desc
-                  limit 1 for share
-                )
-                insert into bpm.process_decisions (version_id, decision_key, decision_id, decision_version)
-                select @versionId, @key, id, version from d
-                on conflict do nothing
-                """, new { versionId, key, workspaceId = inst.Process.WorkspaceId }, Ct));
-            table = await Pinned();
-        }
+        var table = await PinnedDecision(inst, key, anyWorkspace: true);
         if (table.Id == Guid.Empty) throw new EngineFault($"جدول تصمیم «{key}» برای این نسخهٔ فرایند ثبت نشده است.", "decision");
         var def = DecisionDefinition.From(JsonNode.Parse(table.Definition));
         var result = DecisionEngine.Evaluate(def, VarsFor(inst, t), _e.Expressions);
@@ -278,6 +254,42 @@ public sealed partial class EngineRun
                 foreach (var (k, v) in named) if (JsonVars.IsIdentifier(k)) vars[k] = v?.DeepClone();
         }
         return vars;
+    }
+
+    /// <summary>
+    /// The table the case's process version decides with under <paramref name="key"/>, at its pinned version (see
+    /// <see cref="Decide"/>; <c>Id</c> empty: none). A key the version has no pin for is pinned at its first use to the
+    /// table the process's workspace has then — another workspace's only for a step's table (<paramref name="anyWorkspace"/>,
+    /// as the upgrade that brought pins did): a case's due table set in the process settings is never another workspace's.
+    /// </summary>
+    internal async Task<(Guid Id, string Name, int Version, string Definition)> PinnedDecision(InstanceState inst, string key, bool anyWorkspace)
+    {
+        var versionId = inst.Row.VersionId;
+        Task<(Guid Id, string Name, int Version, string Definition)> Pinned() => C.QueryFirstOrDefaultAsync<(Guid Id, string Name, int Version, string Definition)>(Tx.Cmd("""
+            select d.id, d.name, v.version, v.definition::text
+            from bpm.process_decisions pd
+            join bpm.decision_versions v on v.decision_id = pd.decision_id and v.version = pd.decision_version
+            join bpm.decisions d on d.id = pd.decision_id
+            where pd.version_id = @versionId and pd.decision_key = @key
+            """, new { versionId, key }, Ct));
+        var table = await Pinned();
+        if (table.Id == Guid.Empty)
+        {
+            // the table row is share-locked until the run commits: an edit or a delete at the same time waits, then sees the pin
+            await C.ExecuteAsync(Tx.Cmd("""
+                with d as (
+                  select id, version from bpm.decisions
+                  where key = @key and deleted_at is null and (@anyWorkspace or workspace_id = @workspaceId)
+                  order by (workspace_id = @workspaceId) desc nulls last, updated_at desc
+                  limit 1 for share
+                )
+                insert into bpm.process_decisions (version_id, decision_key, decision_id, decision_version)
+                select @versionId, @key, id, version from d
+                on conflict do nothing
+                """, new { versionId, key, workspaceId = inst.Process.WorkspaceId, anyWorkspace }, Ct));
+            table = await Pinned();
+        }
+        return table;
     }
 
     // ------------------------------------------------------------------------------------------ messages & signals

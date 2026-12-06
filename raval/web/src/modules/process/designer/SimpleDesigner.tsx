@@ -117,7 +117,7 @@ export function SimpleDesigner() {
                 <Form.Item label="عنوان مرحله"><Input value={s.name} onChange={(e) => setStep(i, { name: e.target.value })} /></Form.Item>
                 <Form.Item label="تأییدکننده">
                   <AssignmentEditor value={s.assignment} onChange={(assignment) => setStep(i, { assignment })} roles={ref.data?.roles ?? []}
-                    unitKinds={(ref.data?.unitKinds ?? []).map((u: any) => u.kind)} userTasks={userTasks.filter((_, j) => j < i)} />
+                    unitKinds={(ref.data?.unitKinds ?? []).map((u: any) => u.kind)} skills={ref.data?.skills ?? []} userTasks={userTasks.filter((_, j) => j < i)} />
                 </Form.Item>
                 <Row gutter={8}>
                   <Col span={12}><Form.Item label="مهلت"><DurationInput value={s.due} onChange={(d) => setStep(i, { due: d })} /></Form.Item></Col>

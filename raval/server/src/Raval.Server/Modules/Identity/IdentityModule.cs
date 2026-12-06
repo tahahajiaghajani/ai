@@ -30,6 +30,7 @@ public sealed class IdentityModule : IModule
         services.AddScoped<UserImportService>();
         services.AddScoped<GroupService>();
         services.AddScoped<OrgService>();
+        services.AddScoped<SkillService>();
         services.AddScoped<DelegationService>();
         services.AddScoped<AccessRequestService>();
         services.AddScoped<AccessReviewService>();
@@ -60,6 +61,7 @@ public sealed class IdentityModule : IModule
         UserImportService.Map(api);
         GroupService.Map(api);
         OrgService.Map(api);
+        SkillService.Map(api);
         DelegationService.Map(api);
         AccessRequestService.Map(api);
         AccessReviewService.Map(api);

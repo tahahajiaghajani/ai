@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Auth;
+using Raval.Modules.Bpm.Api;
 using Raval.Modules.Bpm.Engine;
 using Raval.Tests.Infrastructure;
 
@@ -298,6 +299,100 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Equal(1, await Queued()); // nor a second chain of occurrences
     }
 
+    // a case deadline whose expression cannot be read for the case (no «loan» when a timer or an event starts it)
+    private static readonly object UnreadableCaseDeadline = new { due = new { expression = "loan.amount > 5000000000 ? 'P2D' : 'P5D'", duration = "P5D", businessTime = false } };
+
+    private Task<List<InstanceRow>> CasesOf(ProcessRow p) =>
+        app.Database.Db.Query<InstanceRow>($"select {InstanceRow.Columns} from bpm.instances where process_id = @id order by started_at", new { id = p.Id }).ContinueWith(t => t.Result.ToList());
+
+    /// <summary>The case's own open incident (one no token raised): its error and kind.</summary>
+    private async Task<(string Error, string? Kind)> CaseIncident(Guid instanceId) => Assert.Single(await app.Database.Db.Query<(string, string?)>(
+        "select error, kind from bpm.incidents where instance_id = @instanceId and token_id is null and resolved_at is null", new { instanceId }));
+
+    [DbFact]
+    public async Task AnEventStartWhoseCaseDeadlineCannotBeReadStillStartsItsCase()
+    {
+        // nobody is there to be refused when a timer or a message starts a case: an unreadable case deadline (a person's start
+        // is refused with it) starts the case on the fixed duration with an incident — the timer's cycle goes on and the
+        // message is not lost
+        var u = await User("evd");
+        var timer = await app.Deploy(B.Doc($$"""
+            <bpmn:startEvent id="start"><bpmn:timerEventDefinition><bpmn:timeCycle>R3/PT1H</bpmn:timeCycle></bpmn:timerEventDefinition></bpmn:startEvent>
+            {{B.User("report", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "report", "end")}}
+            """), settings: UnreadableCaseDeadline);
+        await app.RunJobs(TimeSpan.FromMinutes(61));
+        var first = Assert.Single(await CasesOf(timer));
+        Assert.Equal(first.StartedAt.AddDays(5), first.DueAt); // the fixed duration
+        var (error, kind) = await CaseIncident(first.Id);
+        Assert.Equal("sla", kind);
+        Assert.Contains("مهلت پرونده", error);
+        Assert.Contains("مهلت ثابت", error);
+        Assert.Single(await app.OpenTasks(first.Id)); // the case runs on
+        await app.RunJobs(TimeSpan.FromMinutes(61));
+        Assert.Equal(2, (await CasesOf(timer)).Count); // and the cycle too
+        // an operator who has read the incident closes it (there is nothing to retry)
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        Assert.Equal(0, await app.Engine(e => e.RetryIncidents(admin, first.Id, null, default)));
+        Assert.Empty(await app.Incidents(first.Id));
+
+        // a message a process throws starts a case of a process whose deadline cannot be read for it
+        var name = "evd-msg-" + Guid.NewGuid().ToString("N")[..6];
+        var receiver = await app.Deploy(B.Doc($$"""
+            <bpmn:startEvent id="start"><bpmn:messageEventDefinition messageRef="m_x"/></bpmn:startEvent>{{B.User("intake", B.UserTask(u))}}{{B.End()}}
+            {{B.Flows("start", "intake", "end")}}
+            """, defs: B.Message("m_x", name)), settings: UnreadableCaseDeadline);
+        var sender = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.MessageThrow("send", "m_x")}}{{B.End()}}{{B.Flows("start", "send", "end")}}
+            """, defs: B.Message("m_x", name)));
+        await app.Start(sender, u);
+        await app.RunJobs();
+        var received = Assert.Single(await CasesOf(receiver));
+        Assert.Equal("sla", (await CaseIncident(received.Id)).Kind);
+        Assert.Equal("done", await app.Database.Db.Scalar<string>("select status from core.jobs where kind = 'bpm.message' and payload->>'name' = @name", new { name }));
+    }
+
+    [DbFact]
+    public async Task ASignalStartsEachOfItsProcessesOnceWhenAnotherCannotStart()
+    {
+        var u = await User("evs");
+        var name = "evs-signal-" + Guid.NewGuid().ToString("N")[..6];
+        string Receiver(string config = "") => B.Doc($$"""
+            <bpmn:startEvent id="start">{{config}}<bpmn:signalEventDefinition signalRef="s_x"/></bpmn:startEvent>{{B.User("work", B.UserTask(u))}}{{B.End()}}
+            {{B.Flows("start", "work", "end")}}
+            """, defs: B.Signal("s_x", name));
+        var plain = await app.Deploy(Receiver());
+        var unreadable = await app.Deploy(Receiver(), settings: UnreadableCaseDeadline);
+        // a start form the signal cannot fill (a required field it does not carry): this process cannot start at all
+        var form = app.Forms.AddForm("evs_" + Guid.NewGuid().ToString("N")[..6], ("amount", "مبلغ", "number", true, false));
+        var refusing = await app.Deploy(Receiver(B.Ext(new { form = new { key = form.Key } })));
+        var thrower = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}<bpmn:intermediateThrowEvent id="send"><bpmn:signalEventDefinition signalRef="s_x"/></bpmn:intermediateThrowEvent>{{B.End()}}
+            {{B.Flows("start", "send", "end")}}
+            """, defs: B.Signal("s_x", name)));
+        await app.Start(thrower, u);
+        Task<(string Status, int Attempts, string Payload)> Job() => app.Database.Db.One<(string, int, string)>(
+            "select status, attempts, payload::text from core.jobs where kind = 'bpm.signal' and payload->>'name' = @name", new { name });
+
+        // the first run starts the two that can start (the unreadable deadline on its fixed duration, with an incident)
+        await app.RunJobs();
+        Assert.Single(await CasesOf(plain));
+        var withIncident = Assert.Single(await CasesOf(unreadable));
+        Assert.Equal("sla", (await CaseIncident(withIncident.Id)).Kind);
+        Assert.Empty(await CasesOf(refusing));
+        var job = await Job();
+        Assert.Equal(("queued", 1), (job.Status, job.Attempts)); // retried for the one that could not start
+        var started = JsonNode.Parse(job.Payload)!["started"]!.AsArray().Select(x => x!.GetValue<string>()).Order().ToList();
+        Assert.Equal(new[] { plain.Id.ToString(), unreadable.Id.ToString() }.Order().ToList(), started);
+
+        // its retries start none of the others again, and give up on the one that cannot start
+        await app.RunJobs(TimeSpan.FromSeconds(11));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => app.RunJobs(TimeSpan.FromSeconds(11)));
+        Assert.Equal(("dead", 3), ((await Job()).Status, (await Job()).Attempts));
+        Assert.Single(await CasesOf(plain));
+        Assert.Single(await CasesOf(unreadable));
+        Assert.Empty(await CasesOf(refusing));
+    }
+
     [DbFact]
     public async Task RetryingACancelledCallStartsTheCalledProcessAgain()
     {
@@ -398,6 +493,320 @@ public class EngineTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         var inst = await app.Instance(r.InstanceId);
         Assert.Equal("completed", inst.Status);
         Assert.Equal(3, inst.Variables["votes"]!.AsArray().Select(v => v!["index"]!.GetValue<int>()).Distinct().Count());
+    }
+
+    // ------------------------------------------------------------------------------------------ committees
+    private static object CommitteeStep(Guid[] members, object committee) => new
+    {
+        assignment = new { rule = "variable", variable = "member" }, approval = true,
+        multiInstance = new { collection = System.Text.Json.JsonSerializer.Serialize(members.Select(m => m.ToString())), elementVariable = "member", outputCollection = "votes" },
+        committee,
+    };
+
+    private static string CommitteeProcess(object step) => B.Doc($$"""
+        {{B.Start()}}
+        {{B.User("committee", step, "کمیتهٔ اعتباری", B.Mi(false))}}
+        {{B.Xor("decided", "f_rejected")}}
+        {{B.End("approved")}}{{B.End("rejected")}}
+        {{B.Flows("start", "committee", "decided")}}
+        {{B.Flow("decided", "approved", "outcome == 'approve'")}}
+        {{B.Flow("decided", "rejected", id: "f_rejected")}}
+        """);
+
+    /// <summary>The case's one set of minutes, read as a person who may see the case reads it.</summary>
+    private Task<JsonObject> Minutes(Guid who, Guid instanceId) => app.WithScope(async sp =>
+    {
+        var queries = sp.GetRequiredService<ProcessQueries>();
+        var detail = KartableTests.J(await queries.InstanceDetail(ProcessTestApp.Ctx(who), instanceId, default));
+        var id = Guid.Parse(Assert.Single(detail["minutes"]!.AsArray())!["id"]!.GetValue<string>());
+        return await queries.Minutes(ProcessTestApp.Ctx(who), instanceId, id, default);
+    });
+
+    [DbFact]
+    public async Task ACommitteeOfThreeApprovesWithTwoVotesOnlyWhenTheChairIsAmongThem()
+    {
+        var a = await User("cm_a");
+        var b = await User("cm_b");
+        var chair = await User("cm_chair");
+        var init = await User("cm_init");
+        var p = await app.Deploy(CommitteeProcess(CommitteeStep([a, b, chair], new { chair = chair.ToString(), quorum = 2, chairMustApprove = true })));
+
+        // two members approve: nothing is decided while the chair has not voted
+        var r = await app.Start(p, init);
+        var tasks = await app.OpenTasks(r.InstanceId);
+        Assert.Equal(3, tasks.Count);
+        Guid TaskOf(Guid u) => tasks.Single(t => t.AssigneeId == u).Id;
+        await app.Complete(a, TaskOf(a), "approve", comment: "سابقهٔ بازپرداخت مشتری خوب است");
+        await app.Complete(b, TaskOf(b), "approve");
+        Assert.Equal(chair, Assert.Single(await app.OpenTasks(r.InstanceId)).AssigneeId);
+        await app.Complete(chair, TaskOf(chair), "approve", comment: "با وثیقهٔ ملکی");
+        var inst = await app.Instance(r.InstanceId);
+        Assert.Equal("completed", inst.Status);
+        Assert.Contains("approved", await app.Trail(r.InstanceId));
+        Assert.Equal("approve", inst.Variables["outcome"]!.GetValue<string>());
+        Assert.True(inst.Variables["tasks"]!["committee"]!["approved"]!.GetValue<bool>());
+
+        // the minutes: every member with their vote and comment, the chair marked, the rule and the decision
+        var minutes = await Minutes(init, r.InstanceId);
+        Assert.True(minutes["approved"]!.GetValue<bool>());
+        Assert.Equal("کمیتهٔ اعتباری", minutes["title"]!.GetValue<string>());
+        Assert.Contains("با موافقت رئیس کمیته", minutes["reason"]!.GetValue<string>());
+        Assert.Equal(2, minutes["rules"]!["needed"]!.GetValue<int>());
+        var votes = minutes["votes"]!.AsArray().Select(v => v!.AsObject()).ToList();
+        Assert.Equal([false, false, true], votes.Select(v => v["chair"]!.GetValue<bool>()));
+        Assert.All(votes, v => Assert.Equal("تأیید", v["outcomeLabel"]!.GetValue<string>()));
+        Assert.Equal(["سابقهٔ بازپرداخت مشتری خوب است", null, "با وثیقهٔ ملکی"], votes.Select(v => v["comment"]?.GetValue<string>()));
+        Assert.StartsWith("cm_chair", votes[2]["memberName"]!.GetValue<string>());
+        Assert.Equal(votes[2]["memberName"]!.GetValue<string>(), minutes["rules"]!["chairName"]!.GetValue<string>());
+        Assert.Equal(minutes["instance"]!["number"]!.GetValue<string>(), inst.Number);
+        // they are the case's: someone who may not see the case cannot read them either
+        var outsider = await User("cm_out");
+        var refused = await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => app.WithScope(sp => sp.GetRequiredService<ProcessQueries>()
+            .Minutes(ProcessTestApp.Ctx(outsider), r.InstanceId, Guid.Parse(minutes["id"]!.GetValue<string>()), default)));
+        Assert.Equal(404, refused.Status);
+
+        // the chair and one member approve: decided at once, the other member's vote is withdrawn and left blank
+        var r2 = await app.Start(p, init);
+        tasks = await app.OpenTasks(r2.InstanceId);
+        await app.Complete(chair, TaskOf(chair), "approve");
+        Assert.Equal(2, (await app.OpenTasks(r2.InstanceId)).Count);
+        await app.Complete(b, TaskOf(b), "approve");
+        Assert.Empty(await app.OpenTasks(r2.InstanceId));
+        Assert.Equal("cancelled", await app.Database.Db.Scalar<string>("select status from bpm.tasks where id = @id", new { id = TaskOf(a) }));
+        Assert.Contains("approved", await app.Trail(r2.InstanceId));
+        Assert.Equal([null, "approve", "approve"], (await Minutes(init, r2.InstanceId))["votes"]!.AsArray().Select(v => v!["outcome"]?.GetValue<string>()));
+
+        // two approvals, then the chair says no: rejected
+        var r3 = await app.Start(p, init);
+        tasks = await app.OpenTasks(r3.InstanceId);
+        await app.Complete(a, TaskOf(a), "approve");
+        await app.Complete(b, TaskOf(b), "approve");
+        await app.Complete(chair, TaskOf(chair), "reject", comment: "وثیقه کافی نیست");
+        Assert.Contains("rejected", await app.Trail(r3.InstanceId));
+        Assert.Equal("reject", (await app.Instance(r3.InstanceId)).Variables["outcome"]!.GetValue<string>());
+        var lost = await Minutes(init, r3.InstanceId);
+        Assert.False(lost["approved"]!.GetValue<bool>());
+        Assert.Equal("رئیس کمیته موافقت نکرد.", lost["reason"]!.GetValue<string>());
+    }
+
+    [DbFact]
+    public async Task TheChairsVetoRejectsAtOnceWhileAMembersRejectionIsOneVote()
+    {
+        var a = await User("veto_a");
+        var b = await User("veto_b");
+        var chair = await User("veto_chair");
+        var init = await User("veto_init");
+        var p = await app.Deploy(CommitteeProcess(CommitteeStep([a, b, chair], new { chair = chair.ToString(), quorum = 2, vetoOutcome = "reject" })));
+
+        // the chair rejects first: the vote ends with a rejection and the members' tasks are withdrawn
+        var r = await app.Start(p, init);
+        var tasks = await app.OpenTasks(r.InstanceId);
+        Guid TaskOf(Guid u) => tasks.Single(t => t.AssigneeId == u).Id;
+        await app.Complete(chair, TaskOf(chair), "reject", comment: "خارج از سیاست اعتباری بانک");
+        Assert.Empty(await app.OpenTasks(r.InstanceId));
+        Assert.Contains("rejected", await app.Trail(r.InstanceId));
+        Assert.Equal("reject", (await app.Instance(r.InstanceId)).Variables["outcome"]!.GetValue<string>());
+        var minutes = await Minutes(init, r.InstanceId);
+        Assert.False(minutes["approved"]!.GetValue<bool>());
+        Assert.Equal("رئیس کمیته وتو کرد.", minutes["reason"]!.GetValue<string>());
+        Assert.Equal([null, null, "reject"], minutes["votes"]!.AsArray().Select(v => v!["outcome"]?.GetValue<string>()));
+        Assert.Equal("خارج از سیاست اعتباری بانک", minutes["votes"]![2]!["comment"]!.GetValue<string>());
+        Assert.Equal("رد", minutes["rules"]!["vetoLabel"]!.GetValue<string>());
+        // recorded in the case's history and in the audit
+        var action = await app.Database.Db.One<(string Note, string Label, string Minutes)>(
+            "select note, data->>'outcomeLabel', data->>'minutesId' from bpm.task_actions where instance_id = @id and action = 'committee_decision'", new { id = r.InstanceId });
+        Assert.Equal(("رئیس کمیته وتو کرد.", "رد", minutes["id"]!.GetValue<string>()), action);
+        var audit = await app.Database.Db.Scalar<string>(
+            "select details::text from core.audit_log where action = 'process.committee_decided' and object_id = @id", new { id = r.InstanceId.ToString() });
+        var details = JsonNode.Parse(audit!)!;
+        Assert.False(details["approved"]!.GetValue<bool>());
+        Assert.Equal(1, details["votes"]!.GetValue<int>());
+
+        // a member's rejection is one vote among the others: two approvals still carry it
+        var r2 = await app.Start(p, init);
+        tasks = await app.OpenTasks(r2.InstanceId);
+        await app.Complete(a, TaskOf(a), "reject", comment: "نسبت بدهی به درآمد بالاست");
+        Assert.Equal(2, (await app.OpenTasks(r2.InstanceId)).Count);
+        await app.Complete(b, TaskOf(b), "approve");
+        await app.Complete(chair, TaskOf(chair), "approve");
+        Assert.Contains("approved", await app.Trail(r2.InstanceId));
+        Assert.True((await Minutes(init, r2.InstanceId))["approved"]!.GetValue<bool>());
+    }
+
+    [DbFact]
+    public async Task ACommitteeWhoseMembersAreAssignedByTheirPlaceRecognisesItsChair()
+    {
+        // no element variable: each member's task is assigned by its place in the list (committee[loopCounter]); a vote's
+        // member is still the list's item at that place, so the chair's approval is the chair's
+        var a = await User("cpl_a");
+        var b = await User("cpl_b");
+        var chair = await User("cpl_chair");
+        var init = await User("cpl_init");
+        var p = await app.Deploy(CommitteeProcess(new
+        {
+            assignment = new { rule = "expression", expression = "committee[loopCounter]" }, approval = true,
+            multiInstance = new { collection = "committee", outputCollection = "votes" },
+            committee = new { chair = "chairId", chairMustApprove = true, quorum = 2 },
+        }));
+        var r = await app.Start(p, init, new { committee = new[] { a.ToString(), b.ToString(), chair.ToString() }, chairId = chair.ToString() });
+        var tasks = await app.OpenTasks(r.InstanceId);
+        Assert.Equal(new[] { a, b, chair }.OrderBy(x => x), tasks.Select(t => t.AssigneeId!.Value).OrderBy(x => x));
+        await app.Complete(a, tasks.Single(t => t.AssigneeId == a).Id, "approve");
+        await app.Complete(chair, tasks.Single(t => t.AssigneeId == chair).Id, "approve");
+        // two approvals with the chair's: decided, the third member's vote withdrawn
+        Assert.Empty(await app.OpenTasks(r.InstanceId));
+        Assert.Contains("approved", await app.Trail(r.InstanceId));
+        var minutes = await Minutes(init, r.InstanceId);
+        Assert.True(minutes["approved"]!.GetValue<bool>(), minutes["reason"]?.GetValue<string>());
+        Assert.Contains("با موافقت رئیس کمیته", minutes["reason"]!.GetValue<string>());
+        // the votes the step hands on name their members
+        Assert.Equal([a.ToString(), chair.ToString()], (await app.Instance(r.InstanceId)).Variables["votes"]!.AsArray().Select(v => v!["item"]?.GetValue<string>()));
+
+        // all three approve, the chair last: carried, not «the vote ended before the chair's vote»
+        var r2 = await app.Start(p, init, new { committee = new[] { a.ToString(), b.ToString(), chair.ToString() }, chairId = chair.ToString() });
+        tasks = await app.OpenTasks(r2.InstanceId);
+        await app.Complete(a, tasks.Single(t => t.AssigneeId == a).Id, "approve");
+        await app.Complete(b, tasks.Single(t => t.AssigneeId == b).Id, "approve");
+        Assert.Single(await app.OpenTasks(r2.InstanceId)); // two approvals without the chair's decide nothing
+        await app.Complete(chair, tasks.Single(t => t.AssigneeId == chair).Id, "approve");
+        var all = await Minutes(init, r2.InstanceId);
+        Assert.True(all["approved"]!.GetValue<bool>(), all["reason"]?.GetValue<string>());
+        Assert.Equal([false, false, true], all["votes"]!.AsArray().Select(v => v!["chair"]!.GetValue<bool>()));
+    }
+
+    [DbFact]
+    public async Task OnePersonHasOneVoteInACommitteeEvenAsAnAbsentMembersDeputy()
+    {
+        // the chair is away and their out-of-office deputy sits on the committee: «two of three with the chair» must not be
+        // decided by two people, one of them voting twice
+        var a = await User("one_a");
+        var b = await User("one_b");
+        var chair = await User("one_chair");
+        var init = await User("one_init");
+        await app.Delegate(chair, a);
+        var p = await app.Deploy(CommitteeProcess(CommitteeStep([a, b, chair], new { chair = chair.ToString(), quorum = 2, chairMustApprove = true })));
+        var r = await app.Start(p, init);
+        var tasks = await app.OpenTasks(r.InstanceId);
+        // the chair's vote is not routed to the deputy, who has a vote of their own: it stays with the chair, noted
+        Assert.Equal(new[] { a, b, chair }.OrderBy(x => x), tasks.Select(t => t.AssigneeId!.Value).OrderBy(x => x));
+        var chairs = tasks.Single(t => t.AssigneeId == chair);
+        Assert.Null(chairs.DelegatedFrom);
+        Assert.Contains("خود در این کمیته رأی دارد", chairs.Config!["note"]!.GetValue<string>());
+        Guid TaskOf(Guid u) => tasks.Single(t => t.AssigneeId == u).Id;
+
+        // the deputy still acts for the chair, but the task page offers them nothing and the vote is refused — and audited
+        var page = KartableTests.J(await app.WithScope(sp => sp.GetRequiredService<ProcessQueries>().TaskDetail(ProcessTestApp.Ctx(a), chairs.Id, default)));
+        Assert.False(page["canAct"]!.GetValue<bool>());
+        Assert.Contains("هر نفر یک رأی", page["makerChecker"]!.GetValue<string>());
+        var refused = await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => app.Complete(a, chairs.Id, "approve"));
+        Assert.Equal((403, ProcessEngine.CommitteeVoteRefused), (refused.Status, refused.Code));
+        Assert.Equal(1, await app.Database.Db.Scalar<long>(
+            "select count(*) from core.audit_log where action = 'process.committee_vote_refused' and object_id = @id", new { id = chairs.Id.ToString() }));
+        Assert.Equal(3, (await app.OpenTasks(r.InstanceId)).Count);
+        // nor is a member's vote handed to another member
+        var handed = await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => app.Engine(e => e.Forward(ProcessTestApp.Ctx(b), TaskOf(b), new ForwardInput(a, "user", null), default)));
+        Assert.Equal(ProcessEngine.CommitteeVoteRefused, handed.Code);
+
+        // the two members approve: the chair's approval is still needed, and the deputy, having voted, cannot give it
+        await app.Complete(a, TaskOf(a), "approve");
+        await app.Complete(b, TaskOf(b), "approve");
+        Assert.Equal(chairs.Id, Assert.Single(await app.OpenTasks(r.InstanceId)).Id);
+        var again = await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => app.Complete(a, chairs.Id, "approve"));
+        Assert.Equal(ProcessEngine.CommitteeVoteRefused, again.Code);
+        await app.Complete(chair, chairs.Id, "approve");
+        Assert.Contains("approved", await app.Trail(r.InstanceId));
+        var votes = (await Minutes(init, r.InstanceId))["votes"]!.AsArray();
+        Assert.All(votes, v => Assert.True(v!["counted"]!.GetValue<bool>()));
+        Assert.All(votes, v => Assert.Null(v!["byName"]));
+    }
+
+    [DbFact]
+    public async Task ACommitteeThatWouldGiveOnePersonTwoVotesStops()
+    {
+        var a = await User("twice_a");
+        var b = await User("twice_b");
+        var init = await User("twice_init");
+        var p = await app.Deploy(CommitteeProcess(new
+        {
+            assignment = new { rule = "variable", variable = "member" }, approval = true,
+            multiInstance = new { collection = "committee", elementVariable = "member", outputCollection = "votes" },
+            committee = new { quorum = 2 },
+        }));
+        // a member listed twice: the step stops with an incident naming them, before any vote goes out
+        var r = await app.Start(p, init, new { committee = new[] { a.ToString(), b.ToString(), a.ToString() } });
+        Assert.Empty(await app.OpenTasks(r.InstanceId));
+        var (node, error) = Assert.Single(await app.Incidents(r.InstanceId));
+        Assert.Equal("committee", node);
+        Assert.Contains("دو بار", error);
+
+        // the initiator sits on the committee: maker-checker sends their vote to their manager, who sits on it too — that
+        // vote stops instead of becoming the manager's second
+        var manager = await User("twice_mgr");
+        var maker = await app.CreateUser("twice_maker_" + Guid.NewGuid().ToString("N")[..6], managerId: manager);
+        var r2 = await app.Start(p, maker, new { committee = new[] { maker.ToString(), manager.ToString(), b.ToString() } });
+        Assert.Equal(new[] { manager, b }.OrderBy(x => x), (await app.OpenTasks(r2.InstanceId)).Select(t => t.AssigneeId!.Value).OrderBy(x => x));
+        var stopped = Assert.Single(await app.Incidents(r2.InstanceId));
+        Assert.Contains("رأی دیگری دارد", stopped.Error);
+    }
+
+    [Fact]
+    public void ACommitteeCountsPeopleNotTasks()
+    {
+        var rule = CommitteeRule.Of(new JsonObject { ["quorum"] = 2 })!;
+        var one = Guid.NewGuid();
+        JsonObject Vote(int i, Guid by, string outcome = "approve") => new() { ["index"] = i, ["item"] = $"m{i}", ["outcome"] = outcome, ["by"] = by.ToString() };
+        // one person's two approvals are one: undecided while the third member may still vote, lost when the vote ended
+        Assert.False(Committee.Decide(rule, 3, [Vote(0, one), Vote(1, one)], null, final: false).Decided);
+        var lost = Committee.Decide(rule, 3, [Vote(0, one), Vote(1, one), Vote(2, Guid.NewGuid(), "reject")], null, final: true);
+        Assert.Equal((true, false), (lost.Decided, lost.Approved));
+        Assert.Equal(2, Committee.Counted([Vote(0, one), Vote(1, one), Vote(2, Guid.NewGuid())]).Count);
+        // two people: carried
+        Assert.True(Committee.Decide(rule, 3, [Vote(0, one), Vote(1, Guid.NewGuid())], null, final: false).Approved);
+        // a refusal: a second vote, or another member's place
+        var loop = new JsonObject { ["results"] = new JsonArray(Vote(0, one)) };
+        Guid?[] people = [one, Guid.NewGuid(), Guid.NewGuid()];
+        Assert.NotNull(Committee.Refusal(loop, 1, one, people));
+        Assert.NotNull(Committee.Refusal(new JsonObject(), 2, people[1]!.Value, people));
+        Assert.Null(Committee.Refusal(loop, 2, people[2]!.Value, people));
+        Assert.Null(Committee.Refusal(loop, 2, Guid.NewGuid(), people));
+    }
+
+    [DbFact]
+    public async Task TheCompletionConditionSeesWhoVotedWhat()
+    {
+        var a = await User("ccw_a");
+        var b = await User("ccw_b");
+        var chair = await User("ccw_chair");
+        var init = await User("ccw_init");
+        // «۲ از ۳ و موافقت رئیس», and the chair's no ends the vote, written as the condition itself
+        const string condition = "(result.item == chairId && result.outcome == 'reject') || "
+            + "(results.filter(r => r.outcome == 'approve').length >= 2 && results.some(r => r.item == chairId && r.outcome == 'approve'))";
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("vote", new { assignment = new { rule = "variable", variable = "member" }, approval = true,
+                multiInstance = new { collection = "committee", elementVariable = "member", outputCollection = "votes" } }, "رأی", B.Mi(false, null, condition))}}
+            {{B.End()}}{{B.Flows("start", "vote", "end")}}
+            """);
+        var p = await app.Deploy(xml);
+        object Data() => new { committee = new[] { a.ToString(), b.ToString(), chair.ToString() }, chairId = chair.ToString() };
+
+        var r = await app.Start(p, init, Data());
+        var tasks = await app.OpenTasks(r.InstanceId);
+        Guid TaskOf(Guid u) => tasks.Single(t => t.AssigneeId == u).Id;
+        await app.Complete(a, TaskOf(a), "approve");
+        await app.Complete(b, TaskOf(b), "approve");
+        Assert.Equal(chair, Assert.Single(await app.OpenTasks(r.InstanceId)).AssigneeId); // two approvals, but not the chair's
+        await app.Complete(chair, TaskOf(chair), "approve");
+        var inst = await app.Instance(r.InstanceId);
+        Assert.Equal("completed", inst.Status);
+        Assert.Equal(new[] { a, b, chair }.Select(x => x.ToString()), inst.Variables["votes"]!.AsArray().Select(v => v!["by"]!.GetValue<string>()));
+
+        // the chair says no first: the condition reads this vote and ends the vote
+        var r2 = await app.Start(p, init, Data());
+        tasks = await app.OpenTasks(r2.InstanceId);
+        await app.Complete(chair, TaskOf(chair), "reject", comment: "خارج از سیاست اعتباری");
+        Assert.Empty(await app.OpenTasks(r2.InstanceId));
+        Assert.Equal("completed", (await app.Instance(r2.InstanceId)).Status);
     }
 
     [DbFact]

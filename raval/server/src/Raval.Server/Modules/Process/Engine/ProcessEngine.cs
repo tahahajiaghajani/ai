@@ -20,7 +20,10 @@ using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Bpm.Engine;
 
-public sealed record StartInput(JsonObject? Data, string? BusinessKey = null, Guid? DraftId = null, string? StartNodeId = null);
+/// <param name="Unattended">An event's start (a timer, a signal, a message a process threw): nobody would see a refusal, so
+/// a case deadline that cannot be read starts the case with its fixed duration (or none) and a case incident instead of
+/// refusing it (<see cref="EngineRun.CreateInstance"/>).</param>
+public sealed record StartInput(JsonObject? Data, string? BusinessKey = null, Guid? DraftId = null, string? StartNodeId = null, bool Unattended = false);
 public sealed record StartResult(Guid InstanceId, string? Number, Guid? TaskId);
 public sealed record CompleteInput(string? Outcome, JsonObject? Data, string? Comment);
 public sealed record CompleteResult(Guid InstanceId, Guid? NextTaskId);
@@ -73,6 +76,7 @@ public sealed partial class ProcessEngine(
     internal AssignmentResolver Assignment => assignment;
     internal ProcessClock Clock => clock;
     internal ILogger Log => log;
+    internal AuditService Audit => audit;
 
     /// <summary>The forms module (optional: without it task forms are kept as task data only).</summary>
     public IFormRecords? Forms => services.GetService<IFormRecords>();
@@ -255,7 +259,7 @@ public sealed partial class ProcessEngine(
             }
             else foreach (var (k, v) in formKey is null ? data : Filter(data, start.Obj("fieldStates"), start.Str("defaultFieldState"), out _)) vars[k] = v?.DeepClone();
             var inst = await run.CreateInstance(p, versionId, model, userId, vars, string.IsNullOrWhiteSpace(input.BusinessKey) ? null : input.BusinessKey.Trim(),
-                null, null, recordId, userId, instanceId);
+                null, null, recordId, userId, instanceId, input.Unattended);
             inst.Row.CaseFormKey = formKey;
             run.Enter(inst, run.NewToken(inst, start.Id, null));
             if (input.DraftId is { } draft && userId is { } me)
@@ -271,14 +275,27 @@ public sealed partial class ProcessEngine(
     }
 
     // ====================================================================================== complete
+    /// <summary>The code of the refusal of a second committee vote by one person (403).</summary>
+    public const string CommitteeVoteRefused = "committee_vote";
+
     public async Task<CompleteResult> Complete(UserContext who, Guid taskId, CompleteInput input, CancellationToken ct)
     {
         var me = who.Require().Id;
         var instanceId = await InstanceOfTask(taskId, ct);
-        await InRun(who, instanceId, async run =>
+        Guid? workspace = null;
+        await CommitteeAudited(who, taskId, () => workspace, () => InRun(who, instanceId, Work, ct), ct);
+        var next = await db.Scalar<Guid?>("""
+            select t.id from bpm.tasks t join bpm.instances i on i.id = t.instance_id
+            where i.root_instance_id = (select root_instance_id from bpm.instances where id = @instanceId)
+              and t.status = 'open' and t.assignee_id = @me order by t.created_at desc limit 1
+            """, new { instanceId, me }, ct);
+        return new CompleteResult(instanceId, next);
+
+        async Task<bool> Work(EngineRun run)
         {
             var task = await LoadTask(run.Tx, taskId, ct);
             var inst = await run.Load(task.InstanceId);
+            workspace = inst.Process.WorkspaceId;
             EnsureWorkable(inst, task);
             var acting = await ActingFor(who, task, inst.Process, ct) ?? throw ApiException.Forbidden("این کار در کارتابل شما نیست.");
             var outcomes = task.Outcomes;
@@ -294,6 +311,8 @@ public sealed partial class ProcessEngine(
                 if (task.ParentTaskId is { } parentId) await run.ResumeAfterInfo(inst, await LoadTask(run.Tx, parentId, ct), acting.UserId, input.Comment, null);
                 return true;
             }
+            // one person, one vote: not a second vote in a committee, nor a member's vote cast by another member
+            await DemandCommitteeSeat(run, inst, task, acting.UserId, null, handoff: false);
             var (data, recordId) = outcome == "withdraw" && task.Kind == "rework"
                 ? ([], null)
                 : await SaveTaskForm(run, inst, task, input.Data ?? [], who, ct);
@@ -302,13 +321,7 @@ public sealed partial class ProcessEngine(
             await audit.Write(who, "process.task_completed", "task", taskId.ToString(),
                 new { outcome, onBehalfOf = acting.OnBehalfOf, instance = inst.Row.Number, step = task.Name }, inst.Process.WorkspaceId, run.Tx, ct);
             return true;
-        }, ct);
-        var next = await db.Scalar<Guid?>("""
-            select t.id from bpm.tasks t join bpm.instances i on i.id = t.instance_id
-            where i.root_instance_id = (select root_instance_id from bpm.instances where id = @instanceId)
-              and t.status = 'open' and t.assignee_id = @me order by t.created_at desc limit 1
-            """, new { instanceId, me }, ct);
-        return new CompleteResult(instanceId, next);
+        }
     }
 
     internal static void EnsureWorkable(InstanceState inst, TaskRow task)
@@ -471,14 +484,31 @@ public sealed partial class ProcessEngine(
         foreach (var (p, nodeId) in await EventStarts("message", name, ct))
         {
             if (!who.IsSystem && !await access.Has(who, p.SecurableId, Perm.StartProcess, ct)) continue;
-            var r = await Start(who, p, new StartInput(vars, businessKey ?? correlationKey, null, nodeId), ct);
+            // a message a process threw has nobody to refuse: an unreadable case deadline does not lose it
+            var r = await Start(who, p, new StartInput(vars, businessKey ?? correlationKey, null, nodeId, Unattended: who.IsSystem), ct);
             return new MessageResult("started", r.InstanceId);
         }
         return new MessageResult("none", null);
     }
 
     /// <summary>Broadcasts a signal to every waiting subscription and starts processes with a matching signal start event.</summary>
-    public async Task<int> BroadcastSignal(UserContext who, string name, JsonObject? vars, CancellationToken ct)
+    public async Task<int> BroadcastSignal(UserContext who, string name, JsonObject? vars, CancellationToken ct) => (await Signal(who, name, vars, null, ct)).Count;
+
+    /// <summary>
+    /// The job of a signal a process threw: each process with a matching signal start starts on its own — its start is
+    /// recorded in the job's payload («started») in the start's own transaction, one that cannot start does not keep the
+    /// others from starting, and the job's retry (for those that could not) starts no process twice; a delivered
+    /// subscription is gone, so no catch event hears the signal twice either.
+    /// </summary>
+    public async Task<JobOutcome> SignalJob(Guid jobId, JsonObject payload, CancellationToken ct)
+    {
+        var (n, failed) = await Signal(UserContext.System(), payload["name"].S() ?? "", payload["variables"] as JsonObject, (jobId, payload), ct);
+        return failed.Count == 0
+            ? JobOutcome.Done(new JsonObject { ["delivered"] = n })
+            : JobOutcome.Retry($"این فرایندها با سیگنال آغاز نشدند: {string.Join("؛ ", failed)}");
+    }
+
+    private async Task<(int Count, List<string> Failed)> Signal(UserContext who, string name, JsonObject? vars, (Guid Id, JsonObject Payload)? job, CancellationToken ct)
     {
         var subs = (await db.Query<(Guid Id, Guid InstanceId, Guid TokenId, string NodeId, Guid SecurableId)>("""
             select s.id, s.instance_id, s.token_id, s.node_id, coalesce(i.securable_id, p.securable_id)
@@ -503,13 +533,28 @@ public sealed partial class ProcessEngine(
                 return n;
             }, ct);
         }
+        var started = (job?.Payload["started"] as JsonArray ?? []).Select(x => x.G()).OfType<Guid>().ToHashSet();
+        var failed = new List<string>();
         foreach (var (p, nodeId) in await EventStarts("signal", name, ct))
         {
             if (!who.IsSystem && !await access.Has(who, p.SecurableId, Perm.StartProcess, ct)) continue;
-            await Start(who, p, new StartInput(vars, null, null, nodeId), ct);
-            count++;
+            if (started.Contains(p.Id)) continue; // an earlier run of the job started it
+            Func<EngineRun, Guid, Task>? mark = job is not { } j ? null : (run, _) => run.C.ExecuteAsync(run.Tx.Cmd("""
+                update core.jobs set payload = jsonb_set(payload, '{started}', coalesce(payload->'started', '[]'::jsonb) || to_jsonb(@process::text)) where id = @id
+                """, new { id = j.Id, process = p.Id.ToString() }, ct));
+            // a signal's start is an event's: nobody is there to be refused (StartInput.Unattended)
+            try
+            {
+                await Start(who, p, new StartInput(vars, null, null, nodeId, Unattended: true), ct, mark);
+                count++;
+            }
+            catch (Exception e) when (job is not null && e is not OperationCanceledException)
+            {
+                log.LogWarning(e, "signal {Name} did not start process {Process}", name, p.Key);
+                failed.Add($"«{p.Name}»: {e.Message}");
+            }
         }
-        return count;
+        return (count, failed);
     }
 
     /// <summary>Published processes whose current version starts with a message/signal of that name (none of an archived
@@ -687,6 +732,13 @@ public sealed partial class ProcessEngine(
                 if (inst.Row.Status != "active") return false;
                 var status = kind == "idue" ? Sla.Breached : Sla.AtRisk;
                 if (Sla.Rank(status) > Sla.Rank(inst.Row.SlaStatus)) { inst.Row.SlaStatus = status; inst.Dirty = true; }
+                // the case passing its goal or deadline is a level of its own in the case history and the audit log, once
+                // (a resumed case plans the job again; a task's breach raises the case's status without being this level)
+                var level = kind == "idue" ? "deadline" : "goal";
+                if (!await run.C.ExecuteScalarAsync<bool>(run.Tx.Cmd("""
+                    select exists(select 1 from bpm.task_actions where instance_id = @instanceId and task_id is null and action = @action)
+                    """, new { instanceId, action = "sla_" + level }, ct)))
+                    await SlaLevel(run, inst, null, level, ct);
                 return true;
             }, ct);
             return JobOutcome.Done();
@@ -700,20 +752,29 @@ public sealed partial class ProcessEngine(
             var inst = await run.Load(task.InstanceId);
             if (task.Status != "open" || inst.Row.Status != "active") return false;
             var link = $"/tasks/{task.Id}";
-            var people = task.AssigneeId is { } a ? [a] : task.CandidateUsers.ToList();
+            // the assignee, else the task's whole queue (its groups', units' and roles' members too): a queued task's
+            // notices reach the people who may pick it up, not only its candidate users
+            async Task Tell(string type, string title)
+            {
+                foreach (var u in await run.NoticeHolders(task)) await run.Notify(u, type, title, ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
+            }
             switch (kind)
             {
                 case "warn":
-                    if (task.SlaStatus == Sla.OnTrack) await SetTaskSla(run, inst, task, Sla.AtRisk, ct);
-                    foreach (var u in people) await run.Notify(u, "task.at_risk", $"مهلت «{task.Name}» رو به پایان است", ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
+                    if (task.SlaStatus != Sla.OnTrack) break;
+                    await SetTaskSla(run, inst, task, Sla.AtRisk, ct);
+                    await Tell("task.at_risk", $"مهلت «{task.Name}» رو به پایان است");
+                    await SlaLevel(run, inst, task, "goal", ct);
                     break;
                 case "due":
+                    if (task.SlaStatus == Sla.Breached) break;
                     await SetTaskSla(run, inst, task, Sla.Breached, ct);
-                    foreach (var u in people) await run.Notify(u, "task.overdue", $"مهلت «{task.Name}» گذشت", ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
+                    await Tell("task.overdue", $"مهلت «{task.Name}» گذشت");
+                    await SlaLevel(run, inst, task, "deadline", ct);
                     break;
                 case "remind":
                 {
-                    foreach (var u in people) await run.Notify(u, "task.reminder", $"یادآوری: {task.Name}", ProcessText.Case(inst.Row.Number), link, inst.Row.Id, task.Id);
+                    await Tell("task.reminder", $"یادآوری: {task.Name}");
                     var index = payload["index"].I() ?? 0;
                     var left = payload["left"].I() ?? 0;
                     if (left > 0 && task.Config?["reminders"] is JsonArray rs && index < rs.Count && rs[index] is JsonObject r && IsoDuration.TryParse(r["repeat"].S(), out var repeat))
@@ -726,7 +787,7 @@ public sealed partial class ProcessEngine(
                     break;
                 }
                 case "escalate":
-                    await Escalate(run, inst, task, payload["index"].I() ?? 0, ct);
+                    await Escalate(run, inst, task, payload["index"].I() ?? 0, Math.Max(1, payload["round"].I() ?? 1), ct);
                     break;
             }
             return true;
@@ -741,52 +802,155 @@ public sealed partial class ProcessEngine(
         if (Sla.Rank(status) > Sla.Rank(inst.Row.SlaStatus)) { inst.Row.SlaStatus = status; inst.Dirty = true; }
     }
 
-    /// <summary>Escalation: notify (default: the assignee's manager) or reassign the task to the escalation target.</summary>
-    private async Task Escalate(EngineRun run, InstanceState inst, TaskRow task, int index, CancellationToken ct)
+    /// <summary>A task (or, without one, the case) passed its goal or its deadline: recorded in the case history and the audit log.</summary>
+    private async Task SlaLevel(EngineRun run, InstanceState inst, TaskRow? task, string level, CancellationToken ct)
     {
-        if (task.Config?["escalations"] is not JsonArray list || index >= list.Count || list[index] is not JsonObject e) return;
-        var targets = new List<Guid>();
+        var dueAt = task is null ? inst.Row.DueAt : task.DueAt;
+        await run.TaskAction(inst.Row.Id, task?.Id, "sla_" + level, null, null, null, null,
+            new JsonObject { ["level"] = level, ["dueAt"] = dueAt?.ToString("O"), ["goalAt"] = (task is null ? inst.Row.WarnAt : task.WarnAt)?.ToString("O") });
+        await audit.Write(UserContext.System(), task is null ? $"process.instance_{level}_passed" : $"process.task_{level}_passed",
+            task is null ? "instance" : "task", (task?.Id ?? inst.Row.Id).ToString(),
+            new { instance = inst.Row.Number, step = task?.Name, dueAt }, inst.Process.WorkspaceId, run.Tx, ct);
+    }
+
+    /// <summary>
+    /// An escalation level fires: it notifies its target, or hands the task to it — the target is an assignment rule like a
+    /// task's (a person, a role in a unit, a unit's head, a group, an expression …; by default the manager of whoever holds
+    /// the task, or of the initiator). A person away is replaced by their deputy; a queue target (several holders of a role,
+    /// a group, a unit) is notified as its members (at most ProcessSettings.LivePushLimit) and takes the task as its shared
+    /// queue. Each firing is recorded under the level's label in the case history and the audit log, with whom it reached
+    /// or why it reached nobody; a level with «repeat» plans its next round (a later round of a reassignment only notifies).
+    /// </summary>
+    private async Task Escalate(EngineRun run, InstanceState inst, TaskRow task, int index, int round, CancellationToken ct)
+    {
+        if (EngineRun.Escalation(task, index) is not { } e) return;
+        var level = index + 1;
+        var label = e["label"].S() is { } l && !string.IsNullOrWhiteSpace(l) ? l.Trim() : $"سطح {PersianText.ToPersianDigits(level.ToString())}";
+        var on = Linter.EscalationOn(e);
+        var action = e["action"].S() == "reassign" ? "reassign" : "notify";
+        string? problem = null;
+        AssignmentResult? target = null;
         var to = e["to"] as JsonObject;
-        var rule = to?["rule"].S() ?? "assigneeManager";
-        if (rule == "assigneeManager")
+        if (to?["rule"].S() is null or "assigneeManager")
         {
             var holder = task.AssigneeId ?? inst.Row.InitiatorId;
-            if (holder is { } h && await AssignmentResolver.ManagerOf(run.Tx, h, ct) is { } m) targets.Add(m);
+            if (holder is { } h && await AssignmentResolver.ManagerOf(run.Tx, h, ct) is { } m)
+            {
+                var (deputy, away) = await AssignmentResolver.Delegate(run.Tx, m, inst.Process, ct);
+                target = AssignmentResult.To(deputy) with { DelegatedFrom = deputy != m ? away : null };
+            }
+            else problem = "برای انجام‌دهندهٔ این کار مدیری تعریف نشده است.";
         }
         else
         {
             try
             {
-                var r = await assignment.Resolve(new AssignmentContext
+                target = await assignment.Resolve(new AssignmentContext
                 {
                     Tx = run.Tx, Instance = inst.Row, Process = inst.Process, Model = inst.Model, Node = inst.Model.Node(task.NodeId), Vars = run.VarsFor(inst, null),
+                    Now = run.Now,
                 }, to, ct);
-                if (r.Assignee is { } a) targets.Add(a);
-                else targets.AddRange(r.Users);
             }
-            catch (EngineFault f) { log.LogWarning("escalation target of task {Task}: {Error}", task.Id, f.Message); }
-        }
-        await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set escalation_level = escalation_level + 1, updated_at = now() where id = @id", new { id = task.Id }, ct));
-        var action = e["action"].S() ?? "notify";
-        if (action == "reassign" && targets.Count > 0)
-        {
-            var target = targets[0];
-            if (await MakerCheckerBlocks(run, inst, task, target, ct)) action = "notify";
-            else
+            catch (EngineFault f)
             {
-                await run.C.ExecuteAsync(run.Tx.Cmd("""
-                    update bpm.tasks set assignee_id = @target, claimed_at = @now, delegated_from = null, updated_at = now() where id = @id
-                    """, new { id = task.Id, target, now = run.Now }, ct));
-                await run.Participant(inst.Row.Id, target, "assignee");
-                if (task.AssigneeId is { } old) run.Affect(old, inst.Row.Id, task.Id);
-                await run.Notify(target, "task.escalated", $"کار تشدیدشده: {task.Name}", $"{ProcessText.Case(inst.Row.Number)} به دلیل گذشت مهلت به شما سپرده شد.", $"/tasks/{task.Id}", inst.Row.Id, task.Id);
+                problem = f.Message;
+                log.LogWarning("escalation target of task {Task}: {Error}", task.Id, f.Message);
             }
         }
-        if (action != "reassign")
-            foreach (var t in targets)
-                await run.Notify(t, "task.escalated", $"تشدید: {task.Name}", $"{ProcessText.Case(inst.Row.Number)} از مهلت گذشته است.", $"/tasks/{task.Id}", inst.Row.Id, task.Id);
-        await run.TaskAction(inst.Row.Id, task.Id, "escalate", null, null, targets.Count > 0 ? targets[0] : null, null,
-            new JsonObject { ["action"] = action, ["level"] = index + 1 });
+        var targetName = target is null ? null : await Describe(run, target, ct);
+        var people = new List<Guid>();
+        if (target?.Assignee is { } one) people.Add(one);
+        else if (target is { Empty: false } queue)
+            people.AddRange(await AssignmentResolver.ExpandUsers(run.Tx, queue.Users, queue.Groups, queue.Units,
+                queue.Roles.Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList(), (await settings.Get<ProcessSettings>(ct)).LivePushLimit, ct));
+        await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set escalation_level = greatest(escalation_level, @level), updated_at = now() where id = @id",
+            new { id = task.Id, level }, ct));
+
+        var caseText = ProcessText.Case(inst.Row.Number);
+        var link = $"/tasks/{task.Id}";
+        var handed = false;
+        if (action == "reassign" && target is { Empty: false } && round == 1)
+        {
+            if (target.Assignee is { } person)
+            {
+                if (await MakerCheckerBlocks(run, inst, task, person, ct)) problem = $"طبق اصل چهار چشم «{targetName}» نمی‌تواند این مرحله را انجام دهد؛ فقط اعلان شد.";
+                // one person, one vote: a committee member's vote is not handed to someone who has another one
+                else if (person != task.AssigneeId && await run.CommitteeRefusal(inst, task, person, holding: true) is not null)
+                    problem = $"«{targetName}» در این کمیته رأی دیگری دارد؛ رأی این عضو به او سپرده نشد و فقط اعلان شد.";
+                else if (person != task.AssigneeId)
+                {
+                    await run.C.ExecuteAsync(run.Tx.Cmd("""
+                        update bpm.tasks set assignee_id = @person, claimed_at = @now, delegated_from = @from, updated_at = now() where id = @id
+                        """, new { id = task.Id, person, from = target.DelegatedFrom, now = run.Now }, ct));
+                    await run.Participant(inst.Row.Id, person, "assignee");
+                    await run.Notify(person, "task.escalated", $"کار تشدیدشده: {task.Name}", $"{caseText} — {label}: این کار به شما سپرده شد.", link, inst.Row.Id, task.Id);
+                    handed = true;
+                }
+            }
+            else if (!SameQueue(task, target))
+            {
+                // the queue takes the task from whoever held it: anyone in it may pick it up
+                await run.C.ExecuteAsync(run.Tx.Cmd("""
+                    update bpm.tasks set assignee_id = null, claimed_at = null, delegated_from = null, candidate_users = @Users, candidate_groups = @Groups,
+                      candidate_units = @Units, candidate_roles = @roles, candidate_role_keys = @RoleKeys, updated_at = now()
+                    where id = @id
+                    """, new { id = task.Id, target.Users, target.Groups, target.Units, roles = new Jsonb(target.Roles), target.RoleKeys }, ct));
+                foreach (var u in people)
+                    await run.Notify(u, "task.escalated", $"کار تشدیدشده در صف: {task.Name}", $"{caseText} — {label}: این کار به صف شما آمد.", link, inst.Row.Id, task.Id);
+                await run.AffectHolders(await LoadTask(run.Tx, task.Id, ct));
+                handed = true;
+            }
+            if (handed && task.AssigneeId is { } old && old != target.Assignee) run.Affect(old, inst.Row.Id, task.Id);
+        }
+        if (!handed)
+        {
+            // a notice links to the task: whoever an escalation tells may open it and its case (they become participants, as
+            // the people a CC reaches do) — a notice never points at something its reader cannot see
+            await run.Participants(inst.Row.Id, people, "escalation");
+            var why = on == "goal" ? "از زمان هدف گذشته است" : on is "deadline" or "pastDeadline" ? "از مهلت گذشته است" : "هنوز انجام نشده است";
+            foreach (var u in people)
+                await run.Notify(u, "task.escalated", $"تشدید: {task.Name}", $"{caseText} — {label}: {why}.", link, inst.Row.Id, task.Id);
+        }
+        var effective = handed ? "reassign" : "notify";
+        await run.TaskAction(inst.Row.Id, task.Id, "escalate", null, null, target?.Assignee, problem, new JsonObject
+        {
+            ["level"] = level, ["label"] = label, ["on"] = on, ["round"] = round, ["action"] = effective, ["targetName"] = targetName, ["reached"] = people.Count,
+        });
+        await audit.Write(UserContext.System(), "process.task_escalated", "task", task.Id.ToString(),
+            new { instance = inst.Row.Number, step = task.Name, level, label, on, round, action = effective, to = targetName, reached = people.Count, problem },
+            inst.Process.WorkspaceId, run.Tx, ct);
+
+        // a repeating level (every day past the deadline …) plans its next round
+        var times = Math.Clamp(e["times"].I() ?? 1, 1, 100);
+        if (round < times && IsoDuration.TryParse(e["repeat"].S(), out var repeat) && !repeat.IsZero)
+        {
+            var cal = await calendar.Snapshot(ct);
+            await Enqueue(run.Tx, "bpm.sla", new { taskId = task.Id, kind = "escalate", index, round = round + 1 },
+                cal.Add(run.Now, repeat, EngineRun.BusinessTime(task, "escalations", index)), $"bpm:sla:{task.Id}:esc{index}r{round + 1}", ct);
+        }
+    }
+
+    /// <summary>Whether the task already sits in exactly this queue (nobody holds it and its candidates are the target's).</summary>
+    private static bool SameQueue(TaskRow task, AssignmentResult target) =>
+        task.AssigneeId is null && task.CandidateUsers.ToHashSet().SetEquals(target.Users) && task.CandidateGroups.ToHashSet().SetEquals(target.Groups)
+        && task.CandidateUnits.ToHashSet().SetEquals(target.Units) && task.CandidateRoleKeys.ToHashSet().SetEquals(target.RoleKeys);
+
+    /// <summary>Whom an escalation reached, as people read it: a person's name, or the queue's groups, units and roles.</summary>
+    private static async Task<string?> Describe(EngineRun run, AssignmentResult target, CancellationToken ct)
+    {
+        if (target.Assignee is { } a)
+            return await run.C.ExecuteScalarAsync<string?>(run.Tx.Cmd("select display_name from iam.users where id = @a", new { a }, ct));
+        var names = (await run.C.QueryAsync<string>(run.Tx.Cmd("""
+            select display_name from iam.users where id = any(@users)
+            union all select name from iam.groups where id = any(@groups)
+            union all select name from iam.org_units where id = any(@units)
+            """, new { users = target.Users, groups = target.Groups, units = target.Units }, ct))).ToList();
+        foreach (var r in target.Roles.OfType<JsonObject>())
+            if (r["roleId"].G() is { } role && await run.C.ExecuteScalarAsync<string?>(run.Tx.Cmd("""
+                select ro.name || coalesce(' (' || u.name || ')', '') from iam.roles ro left join iam.org_units u on u.id = @unit where ro.id = @role
+                """, new { role, unit = r["unitId"].G() }, ct)) is { } n)
+                names.Add(n);
+        return names.Count == 0 ? null : string.Join("، ", names.Take(8)) + (names.Count > 8 ? "، …" : "");
     }
 
     // ------------------------------------------------------------------------------------------ timer start events
@@ -842,7 +1006,7 @@ public sealed partial class ProcessEngine(
         if (await SkippedWhileArchived(jobId, p, versionId, nodeId, cycle, ct)) return JobOutcome.Done(new JsonObject { ["result"] = "workspace archived" });
         try
         {
-            var r = await Start(UserContext.System(), p, new StartInput([], null, null, nodeId), ct, async (run, instanceId) =>
+            var r = await Start(UserContext.System(), p, new StartInput([], null, null, nodeId, Unattended: true), ct, async (run, instanceId) =>
             {
                 var marked = await run.C.ExecuteAsync(run.Tx.Cmd("""
                     update core.jobs set payload = payload || jsonb_build_object('instanceId', @instanceId::text)

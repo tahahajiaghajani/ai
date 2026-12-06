@@ -143,6 +143,114 @@ public class ModelTests
     }
 
     [Fact]
+    public async Task LintChecksTheRoutingRules()
+    {
+        object Step(string id, object assignment) => new { assignment, due = new { duration = "P1D" } };
+        var role = Guid.NewGuid();
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("noUnitVar", Step("noUnitVar", new { rule = "roleInUnit", roleId = role, unitFrom = "variable" }))}}
+            {{B.User("badSource", Step("badSource", new { rule = "unitManager", unitFrom = "elsewhere" }))}}
+            {{B.User("badUnitExpr", Step("badUnitExpr", new { rule = "roleInUnit", roleId = role, unitFrom = "expression", unitExpression = "branch +" }))}}
+            {{B.User("noSkill", Step("noSkill", new { rule = "skill", skills = Array.Empty<object>() }))}}
+            {{B.User("badLevel", Step("badLevel", new { rule = "skill", skills = new[] { new { skillId = Guid.NewGuid(), minLevel = 9 } } }))}}
+            {{B.User("ok1", Step("ok1", new { rule = "roleInUnit", roleId = role, unitFrom = "variable", unitVariable = "branch", unitKind = "branch", includeSubUnits = true, pick = "leastLoaded" }))}}
+            {{B.User("ok2", Step("ok2", new { rule = "unitManager", unitFrom = "initiator", unitKind = "branch" }))}}
+            {{B.User("ok3", Step("ok3", new { rule = "skill", skills = new[] { new { skillId = Guid.NewGuid(), minLevel = 3 } }, pick = "queue" }))}}
+            {{B.User("ok4", Step("ok4", new { rule = "unitManager", unitId = Guid.NewGuid() }))}}
+            {{B.End()}}
+            {{B.Flows("start", "noUnitVar", "badSource", "badUnitExpr", "noSkill", "badLevel", "ok1", "ok2", "ok3", "ok4", "end")}}
+            """);
+        var r = await Linter.Run(xml, Expr, new Refs());
+        var flagged = r.Issues.Where(i => i.Code == "assignment").Select(i => i.ElementId).ToHashSet();
+        Assert.Equal(new HashSet<string?> { "noUnitVar", "badSource", "badUnitExpr", "noSkill", "badLevel" }, flagged);
+        Assert.Contains(r.Issues, i => i.ElementId == "badLevel" && i.Message.Contains("۱ تا ۵"));
+    }
+
+    [Fact]
+    public async Task LintChecksDueSourcesAndEscalationLevels()
+    {
+        object Step(object due, params object[] escalations) => new { assignment = B.ToUser(U), due, escalations };
+        var boss = new { rule = "unitManager", unitFrom = "initiator", unitKind = "branch" };
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("badExpr", Step(new { expression = "amount >" }))}}
+            {{B.User("noTable", Step(new { decisionKey = "missing" }))}}
+            {{B.User("empty", Step(new { businessTime = true }))}}
+            {{B.User("lateGoal", Step(new { duration = "P1D", goal = "P2D" }))}}
+            {{B.User("noAfter", Step(new { duration = "P1D" }, new { on = "pastDeadline", action = "notify" }))}}
+            {{B.User("badOn", Step(new { duration = "P1D" }, new { on = "tomorrow" }))}}
+            {{B.User("badTimes", Step(new { duration = "P1D" }, new { on = "deadline", times = 500 }))}}
+            {{B.User("ok", Step(new { expression = "promisedAt", duration = "P2D", goal = "P1D" },
+                new { on = "goal", label = "سطح ۱", action = "notify" },
+                new { on = "deadline", action = "notify", to = boss },
+                new { on = "pastDeadline", after = "P1D", repeat = "P1D", times = 3, action = "reassign", to = boss }))}}
+            {{B.User("table", Step(new { decisionKey = "authority", decisionOutput = "deadline" }))}}
+            {{B.End()}}
+            {{B.Flows("start", "badExpr", "noTable", "empty", "lateGoal", "noAfter", "badOn", "badTimes", "ok", "table", "end")}}
+            """);
+        var r = await Linter.Run(xml, Expr, new Refs());
+        string[] Codes(string id) => [.. r.Issues.Where(i => i.ElementId == id).Select(i => i.Code).Order()];
+        Assert.Contains("due_expression", Codes("badExpr"));
+        Assert.Contains("unknown_decision", Codes("noTable"));
+        Assert.Contains("due_empty", Codes("empty"));
+        Assert.Contains("due_goal", Codes("lateGoal"));
+        Assert.Contains(r.Issues, i => i.ElementId == "noAfter" && i.Code == "escalation" && i.Message.Contains("پس از"));
+        Assert.Contains("escalation", Codes("badOn"));
+        Assert.Contains(r.Issues, i => i.ElementId == "badTimes" && i.Message.Contains("۱ تا ۱۰۰"));
+        Assert.Empty(Codes("ok"));
+        Assert.Empty(Codes("table"));
+        // the case's own deadline is checked too
+        var caseLevel = await Linter.Run(B.Doc($$"""{{B.Start()}}{{B.User("s", Step(new { duration = "P1D" }))}}{{B.End()}}{{B.Flows("start", "s", "end")}}""",
+            new { due = new { decisionKey = "missing", expression = "amount >" } }), Expr, new Refs());
+        Assert.Contains(caseLevel.Issues, i => i.ElementId is null && i.Code == "due_expression");
+        Assert.Contains(caseLevel.Issues, i => i.ElementId is null && i.Code == "unknown_decision" && i.Message.Contains("missing"));
+        Assert.Contains(caseLevel.Issues, i => i.ElementId is null && i.Code == "due_sources");
+    }
+
+    [Fact]
+    public async Task LintChecksACommitteesMembersChairQuorumAndOutcomes()
+    {
+        var (a, b, c) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var members = System.Text.Json.JsonSerializer.Serialize(new[] { a, b, c }.Select(x => x.ToString()));
+        object Step(object committee, string? collection = null, bool approval = true) => new
+        {
+            assignment = new { rule = "variable", variable = "member" }, approval,
+            multiInstance = new { collection = collection ?? members, elementVariable = "member" }, committee,
+        };
+        var mi = B.Mi(false);
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("ok", Step(new { chair = c.ToString(), quorum = 2, chairMustApprove = true, vetoOutcome = "reject" }), null, mi)}}
+            {{B.User("fromForm", Step(new { chair = "form.chair", chairMustApprove = true }, "form.members"), null, mi)}}
+            {{B.User("noMi", new { assignment = B.ToUser(U), approval = true, committee = new { quorum = 2 } })}}
+            {{B.User("noChair", Step(new { vetoOutcome = "reject" }), null, mi)}}
+            {{B.User("tooMany", Step(new { quorum = 4 }), null, mi)}}
+            {{B.User("outsider", Step(new { chair = Guid.NewGuid().ToString(), chairMustApprove = true }), null, mi)}}
+            {{B.User("badOutcome", Step(new { chair = c.ToString(), vetoOutcome = "block" }), null, mi)}}
+            {{B.User("notApproval", Step(new { quorum = 2 }, approval: false), null, mi)}}
+            {{B.User("badChair", Step(new { chair = "form.chair ==" }, "form.members"), null, mi)}}
+            {{B.User("twice", Step(new { quorum = 2 }, System.Text.Json.JsonSerializer.Serialize(new[] { a.ToString(), b.ToString(), a.ToString().ToUpperInvariant() })), null, mi)}}
+            {{B.End()}}
+            {{B.Flows("start", "ok", "fromForm", "noMi", "noChair", "tooMany", "outsider", "badOutcome", "notApproval", "badChair", "twice", "end")}}
+            """);
+        var r = await Linter.Run(xml, Expr, new Refs());
+        List<string> Committee(string id) => [.. r.Issues.Where(i => i.ElementId == id && i.Code == "committee").Select(i => i.Message)];
+        Assert.Empty(Committee("ok"));
+        Assert.Empty(Committee("fromForm"));
+        Assert.Contains(Committee("noMi"), m => m.Contains("چندنمونه‌ای"));
+        Assert.Contains(Committee("noChair"), m => m.Contains("رئیس کمیته"));
+        Assert.Contains(Committee("tooMany"), m => m.Contains("۴ رأی موافق") && m.Contains("۳ عضو"));
+        Assert.Contains(Committee("outsider"), m => m.Contains("در فهرست اعضای"));
+        Assert.Contains(Committee("badOutcome"), m => m.Contains("block"));
+        Assert.Contains(Committee("notApproval"), m => m.Contains("approve"));
+        Assert.Single(Committee("badChair"));
+        // one person, one vote: a member listed twice (however the id is written) is refused before publishing
+        Assert.Contains(Committee("twice"), m => m.Contains("دو بار"));
+        Assert.DoesNotContain(Committee("ok"), m => m.Contains("دو بار"));
+    }
+
+    [Fact]
     public async Task ValidModelPublishesAndFieldStatesAreChecked()
     {
         var xml = B.Doc($$"""

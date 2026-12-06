@@ -236,7 +236,9 @@ public static class ProcessEndpoints
                 name = c["name"]!.GetValue<string>(), title = c["title"]!.GetValue<string>(), baseUrl = c["baseUrl"]!.GetValue<string>(),
                 values = c["values"]!.AsArray().Select(v => v!["name"]!.GetValue<string>()),
             });
-            return Results.Ok(new { roles, decisions, processes, unitKinds, connections });
+            // the skills catalogue for skill-based assignment (names only: who holds them is the administrators' to see)
+            var skills = await db.Rows("select id, code, name, category from iam.skills where deleted_at is null order by category nulls last, name", ct: ct);
+            return Results.Ok(new { roles, decisions, processes, unitKinds, connections, skills });
         });
     }
 }
@@ -260,6 +262,9 @@ public static class InstanceEndpoints
 
         g.MapGet("/{id:guid}", async (Guid id, UserContext who, ProcessQueries queries, CancellationToken ct) =>
             Results.Ok(await queries.InstanceDetail(who, id, ct)));
+
+        g.MapGet("/{id:guid}/minutes/{minutesId:guid}", async (Guid id, Guid minutesId, UserContext who, ProcessQueries queries, CancellationToken ct) =>
+            Results.Ok(await queries.Minutes(who, id, minutesId, ct)));
 
         g.MapPost("/{id:guid}/cancel", async (Guid id, ReasonRequest input, UserContext who, ProcessQueries queries, ProcessEngine engine, CancellationToken ct) =>
         {

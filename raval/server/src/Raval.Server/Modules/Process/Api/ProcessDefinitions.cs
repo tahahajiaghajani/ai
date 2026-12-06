@@ -134,8 +134,18 @@ public sealed partial class ProcessDefinitions(Db db, AccessService access, Secu
         if (string.IsNullOrWhiteSpace(input.Name)) throw ApiException.Validation(new Dictionary<string, string[]> { ["name"] = ["نام فرایند لازم است."] });
         if (input.Settings is { } s)
         {
-            if (s["due"] is JsonObject due && due["duration"].S() is { } d && !Calendar.IsoDuration.TryParse(d, out _))
-                throw ApiException.Validation(new Dictionary<string, string[]> { ["settings.due"] = ["مدت مهلت پرونده درست نیست (نمونه: P10D)."] });
+            if (s["due"] is JsonObject due)
+            {
+                // the case's deadline: a duration, an expression over the start form's fields or a decision table (Linter.CheckDue)
+                var problems = new List<LintIssue>();
+                Linter.CheckDue(due, "مهلت پرونده", null, expressions, problems);
+                if (due["decisionKey"].S() is { Length: > 0 } table
+                    && !await db.Scalar<bool>("select exists(select 1 from bpm.decisions where key = @table and workspace_id = @ws and deleted_at is null)",
+                        new { table, ws = p.WorkspaceId }, ct))
+                    problems.Add(LintIssue.Error("unknown_decision", $"جدول تصمیم مهلت پرونده «{table}» در فضای کاری این فرایند پیدا نشد."));
+                if (problems.Where(x => x.IsError).Select(x => x.Message).ToArray() is { Length: > 0 } errors)
+                    throw ApiException.Validation(new Dictionary<string, string[]> { ["settings.due"] = errors });
+            }
             if (s["titleTemplate"].S() is { } tt && Connectors.Templates.HasPlaceholders(tt))
                 foreach (Match m in Regex.Matches(tt, @"\{\{\s*(.+?)\s*\}\}"))
                     if (expressions.SyntaxError(m.Groups[1].Value) is { } err)

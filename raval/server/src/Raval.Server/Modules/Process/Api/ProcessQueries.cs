@@ -611,10 +611,14 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         var task = await db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @taskId", new { taskId }, ct) ?? throw ApiException.NotFound("کار پیدا نشد.");
         var (inst, p, rights) = await Instance(who, task.InstanceId, ct);
         var acting = task.Open ? await engine.ActingFor(who, task, p, ct) : null;
-        // maker-checker: the initiator and exclusive performers (or people acting for them) see the step but hold nothing
-        var blocked = acting is not null && await engine.MakerCheckerBlocked(task, inst, acting, ct);
-        var holder = acting is not null && task.Open && !blocked;
         var model = await models.Get(inst.VersionId, ct: ct);
+        var node = model.Nodes.GetValueOrDefault(task.NodeId);
+        // maker-checker: the initiator and exclusive performers (or people acting for them) see the step but hold nothing;
+        // so does, in a committee, whoever has another vote in it (one person, one vote)
+        var blocked = acting is not null && await engine.MakerCheckerBlocked(task, inst, acting, ct);
+        var committeeRefusal = acting is not null && !blocked ? await engine.CommitteeRefusal(task, node, acting.UserId, ct) : null;
+        blocked = blocked || committeeRefusal is not null;
+        var holder = acting is not null && task.Open && !blocked;
         var contribute = rights.View;
 
         // the page shows the case: a forward of this task (or of another of the case) to the reader can no longer be recalled
@@ -674,7 +678,6 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             sign = attest && signWith is not null,
             recall = task.Status == "open" && inst.Status == "active" && await engine.CanRecall(me, task.Id, ct),
         };
-        var node = model.Nodes.GetValueOrDefault(task.NodeId);
         var names = await db.Rows("""
             select (select display_name from iam.users where id = @a) as assignee, (select display_name from iam.users where id = @d) as delegated_from,
                    (select display_name from iam.users where id = @c) as completed_by, (select display_name from iam.users where id = @o) as on_behalf_of,
@@ -712,7 +715,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             },
             form,
             actions,
-            makerChecker = blocked ? ProcessEngine.MakerCheckerMessage : null,
+            makerChecker = committeeRefusal ?? (blocked ? ProcessEngine.MakerCheckerMessage : null),
             canAct = holder,
             risk = await RiskOf(who, task, ct),
             seal,
@@ -850,6 +853,21 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             versions,
             timeline = await Timeline(id, ct),
             attachments = await Attachments(id, ct),
+            minutes = await db.Rows("""
+                select id, node_id, title, approved, outcome, reason, decided_at from bpm.committee_minutes where instance_id = @id order by decided_at, id
+                """, new { id }, ct),
         };
+    }
+
+    /// <summary>A committee's minutes («صورتجلسه») for the people who may see the case: its votes, comments and decision.</summary>
+    public async Task<JsonObject> Minutes(UserContext who, Guid instanceId, Guid minutesId, CancellationToken ct)
+    {
+        var (inst, p, _) = await Instance(who, instanceId, ct);
+        var row = await db.Row("""
+            select id, node_id, title, approved, outcome, reason, rules, votes, started_at, decided_at
+            from bpm.committee_minutes where id = @minutesId and instance_id = @instanceId
+            """, new { minutesId, instanceId }, ct) ?? throw ApiException.NotFound("صورتجلسه پیدا نشد.");
+        row["instance"] = new JsonObject { ["id"] = inst.Id.ToString(), ["number"] = inst.Number, ["title"] = inst.Title, ["processName"] = p.Name };
+        return row;
     }
 }

@@ -1,6 +1,6 @@
 // Labels, tags and small pieces shared by the pages of the process module.
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { useBlocker, type BlockerFunction } from "react-router";
+import { Link, useBlocker, type BlockerFunction } from "react-router";
 import { App, Button, Empty, Input, List, Modal, Tag, Timeline, Tooltip, Typography, Upload, message } from "antd";
 import { PaperClipOutlined, UploadOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
@@ -38,7 +38,7 @@ export const SLA: Record<string, { label: string; color: string }> = {
 export const ACTION_LABEL: Record<string, string> = {
   claim: "برداشت کار", unclaim: "رها کردن کار", forward: "ارجاع", delegate: "تفویض", cc: "رونوشت", return: "برگشت",
   request_info: "درخواست اطلاعات", answer_info: "پاسخ درخواست اطلاعات", resume: "ادامهٔ کار", reassign: "واگذاری دوباره",
-  escalate: "تشدید", remind: "یادآوری", paraf: "پاراف", sign: "امضا", recall: "بازپس‌گیری ارجاع",
+  escalate: "تشدید", remind: "یادآوری", paraf: "پاراف", sign: "امضا", recall: "بازپس‌گیری ارجاع", sla_goal: "گذشت زمان هدف", sla_deadline: "گذشت مهلت", committee_decision: "تصمیم کمیته",
 };
 
 /** How a signature was confirmed. */
@@ -195,10 +195,19 @@ export function CaseTimeline({ items }: { items: TimelineEntry[] }) {
           );
         } else if (e.type === "action") {
           const sealed = e.action === "paraf" || e.action === "sign";
-          color = e.action === "return" ? "orange" : e.action === "escalate" ? "red" : sealed ? "green" : "purple";
+          color = e.action === "committee_decision" ? (e.data?.approved ? "green" : "red")
+            : e.action === "return" || e.action === "sla_goal" ? "orange" : e.action === "escalate" || e.action === "sla_deadline" ? "red" : sealed ? "green" : "purple";
           title = (
             <span>
               <b>{ACTION_LABEL[e.action ?? ""] ?? e.action}</b>
+              {e.action === "escalate" && e.data?.label && <> — {e.data.label}{e.data.round > 1 && ` (بار ${faNum(e.data.round)})`}</>}
+              {e.action === "committee_decision" && e.data && (
+                <>
+                  {" "}— {e.data.title}: {e.data.outcomeLabel ?? e.data.outcome}
+                  {e.data.minutesId && e.data.instanceId && <> · <Link to={`/instances/${e.data.instanceId}/minutes/${e.data.minutesId}`}>صورتجلسه</Link></>}
+                </>
+              )}
+              {(e.action === "sla_goal" || e.action === "sla_deadline") && !e.taskId && " پرونده"}
               {e.action === "return" && e.data?.step ? (
                 <> به «{e.data.step}»{e.data.targetName && <> ({e.data.targetName})</>}</>
               ) : (

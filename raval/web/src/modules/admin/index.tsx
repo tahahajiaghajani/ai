@@ -2,7 +2,7 @@ import { lazy, Suspense, type ComponentType, type LazyExoticComponent } from "re
 import { Spin } from "antd";
 import {
   ApartmentOutlined, ApiOutlined, AuditOutlined, BellOutlined, CalendarOutlined, CloudServerOutlined, DashboardOutlined, LockOutlined,
-  QuestionCircleOutlined, SafetyCertificateOutlined, TeamOutlined, ThunderboltOutlined, UnorderedListOutlined, UserOutlined, UserSwitchOutlined,
+  QuestionCircleOutlined, SafetyCertificateOutlined, StarOutlined, TeamOutlined, ThunderboltOutlined, UnorderedListOutlined, UserOutlined, UserSwitchOutlined,
 } from "@ant-design/icons";
 import type { RavalModule } from "@/app/modules";
 import { ADMIN_CODES, Guard } from "./shared";
@@ -12,6 +12,7 @@ const pages = {
   users: lazy(() => import("./pages/Users")),
   groups: lazy(() => import("./pages/Groups")),
   org: lazy(() => import("./pages/OrgChart")),
+  skills: lazy(() => import("./pages/Skills")),
   access: lazy(() => import("./pages/Access")),
   security: lazy(() => import("./pages/Security")),
   notifications: lazy(() => import("./pages/Notifications")),
@@ -39,6 +40,7 @@ const P = {
   users: ["manage_users", "reset_passwords"],
   groups: ["manage_groups"],
   org: ["manage_org"],
+  skills: ["manage_org", "manage_users"],
   access: ["manage_security", "audit_log"],
   security: ["manage_security", "manage_users", "integrations"],
   notifications: ["manage_system"],
@@ -58,6 +60,7 @@ export default {
     { key: "admin-users", label: "کاربران", path: "/admin/users", group: "admin", icon: <UserOutlined />, order: 10, anyPermission: P.users },
     { key: "admin-groups", label: "گروه‌ها", path: "/admin/groups", group: "admin", icon: <TeamOutlined />, order: 11, anyPermission: P.groups },
     { key: "admin-org", label: "چارت سازمانی و سمت‌ها", path: "/admin/org", group: "admin", icon: <ApartmentOutlined />, order: 12, anyPermission: P.org },
+    { key: "admin-skills", label: "مهارت‌ها و ظرفیت", path: "/admin/skills", group: "admin", icon: <StarOutlined />, order: 12.5, anyPermission: P.skills },
     { key: "admin-access", label: "دسترسی‌ها", path: "/admin/access", group: "admin", icon: <SafetyCertificateOutlined />, order: 13, anyPermission: P.access },
     { key: "admin-security", label: "امنیت و ورود", path: "/admin/security", group: "admin", icon: <LockOutlined />, order: 14, anyPermission: P.security },
     { key: "admin-notifications", label: "اعلان‌ها", path: "/admin/notifications", group: "admin", icon: <BellOutlined />, order: 20, anyPermission: P.notifications },
@@ -75,6 +78,7 @@ export default {
     { path: "admin/users", element: page(pages.users, P.users) },
     { path: "admin/groups", element: page(pages.groups, P.groups) },
     { path: "admin/org", element: page(pages.org, P.org) },
+    { path: "admin/skills", element: page(pages.skills, P.skills) },
     { path: "admin/access", element: page(pages.access, P.access) },
     { path: "admin/security", element: page(pages.security, P.security) },
     { path: "admin/notifications", element: page(pages.notifications, P.notifications) },

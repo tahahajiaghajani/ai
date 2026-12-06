@@ -7,6 +7,7 @@ import { CasesPage } from "./CasesPage";
 import { IncidentsPage } from "./IncidentsPage";
 import { InstancePage } from "./InstancePage";
 import { CasePrintPage } from "./CasePrintPage";
+import { MinutesPage } from "./MinutesPage";
 import { ProcessList, ProcessPage } from "./ProcessesPage";
 import { StartPage } from "./StartPage";
 import { DesignerPage } from "./designer/DesignerPage";
@@ -31,6 +32,7 @@ export default {
     { path: "cases/incidents", element: <IncidentsPage /> },
     { path: "instances/:id", element: <InstancePage /> },
     { path: "instances/:id/print", element: <CasePrintPage /> },
+    { path: "instances/:id/minutes/:mid", element: <MinutesPage /> },
     { path: "processes", element: <ProcessList /> },
     { path: "processes/:id", element: <ProcessPage /> },
     { path: "processes/:id/design", element: <DesignerPage /> },

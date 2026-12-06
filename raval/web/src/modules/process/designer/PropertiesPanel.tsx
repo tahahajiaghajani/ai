@@ -12,6 +12,8 @@ import { elementType, formalExpression, readConfig, writeConfig, type BpmnElemen
 import { processApi, useReference } from "../api";
 import { AssignmentEditor, ConnectorEditor, DurationInput, Field, LazyInput, ListEditor } from "./editors";
 import { FIELD_STATE_COLORS, fieldStateLabel } from "./fieldStates";
+import { DueEditor, EscalationsEditor } from "./sla";
+import { CommitteeEditor } from "./committee";
 
 const ACTIONS = [
   { value: "forward", label: "ارجاع" },
@@ -76,6 +78,7 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix, workspaceId }:
   const userTasks = registry.filter((e: any) => e.type === "bpmn:UserTask" || e.type === "bpmn:ManualTask").map((e: any) => ({ id: e.id, name: e.businessObject.name || e.id }));
   const roles = ref.data?.roles ?? [];
   const unitKinds = (ref.data?.unitKinds ?? []).map((u: any) => u.kind);
+  const skills = ref.data?.skills ?? [];
   const decisions = ref.data?.decisions ?? [];
   const isActivity = /Task$|^subProcess$|^callActivity$|^task$/.test(type);
   const eventDef = bo.eventDefinitions?.[0];
@@ -95,15 +98,15 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix, workspaceId }:
         </Field>
       )}
 
-      {type === "process" && <ProcessSection cfg={cfg} setCfg={setCfg} bo={bo} update={update} onOpenMatrix={onOpenMatrix} />}
+      {type === "process" && <ProcessSection cfg={cfg} setCfg={setCfg} bo={bo} update={update} onOpenMatrix={onOpenMatrix} decisions={decisions} />}
 
       {type === "startEvent" && !eventDef && (
         <FormSection cfg={cfg} setCfg={setCfg} formOptions={formOptions} onOpenMatrix={onOpenMatrix} start />
       )}
 
       {(type === "userTask" || type === "manualTask") && (
-        <TaskSection cfg={cfg} setCfg={setCfg} type={type} roles={roles} unitKinds={unitKinds} userTasks={userTasks.filter((t: any) => t.id !== target.id)}
-          formOptions={formOptions} onOpenMatrix={onOpenMatrix} />
+        <TaskSection cfg={cfg} setCfg={setCfg} type={type} roles={roles} unitKinds={unitKinds} skills={skills} userTasks={userTasks.filter((t: any) => t.id !== target.id)}
+          formOptions={formOptions} onOpenMatrix={onOpenMatrix} decisions={decisions} />
       )}
 
       {(type === "serviceTask" || type === "sendTask") && (
@@ -164,11 +167,11 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix, workspaceId }:
 
       {type === "lane" && (
         <Field label="قاعدهٔ تخصیص پیش‌فرض این خط">
-          <AssignmentEditor value={cfg.assignment} onChange={(assignment) => setCfg({ assignment })} roles={roles} unitKinds={unitKinds} userTasks={userTasks} allowNone />
+          <AssignmentEditor value={cfg.assignment} onChange={(assignment) => setCfg({ assignment })} roles={roles} unitKinds={unitKinds} skills={skills} userTasks={userTasks} allowNone />
         </Field>
       )}
 
-      {isActivity && type !== "subProcess" && <MultiInstanceSection modeler={modeler} target={target} bo={bo} cfg={cfg} setCfg={setCfg} />}
+      {isActivity && type !== "subProcess" && <MultiInstanceSection modeler={modeler} target={target} bo={bo} cfg={cfg} setCfg={setCfg} userTask={type === "userTask"} />}
       {isActivity && (
         <Field label="اجرای ناهمگام پیش از شروع" help="پاسخ کاربر منتظر این مرحله نمی‌ماند">
           <Switch checked={!!cfg.asyncBefore} onChange={(asyncBefore) => setCfg({ asyncBefore })} />
@@ -179,7 +182,9 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix, workspaceId }:
 }
 
 // ------------------------------------------------------------------------------------------ sections
-function ProcessSection({ cfg, setCfg, onOpenMatrix }: { cfg: any; setCfg: (p: any) => void; bo: any; update: (p: any) => void; onOpenMatrix: (k?: string) => void }) {
+function ProcessSection({ cfg, setCfg, onOpenMatrix, decisions }: {
+  cfg: any; setCfg: (p: any) => void; bo: any; update: (p: any) => void; onOpenMatrix: (k?: string) => void; decisions: { key: string; name: string }[];
+}) {
   return (
     <>
       <Divider plain>شماره و عنوان پرونده</Divider>
@@ -189,26 +194,11 @@ function ProcessSection({ cfg, setCfg, onOpenMatrix }: { cfg: any; setCfg: (p: a
       </Row>
       <Field label="قالب عنوان" help="مثل: وام {{fullName}} — {{amount}}"><LazyInput value={cfg.titleTemplate} onCommit={(titleTemplate) => setCfg({ titleTemplate })} /></Field>
       <Divider plain>مهلت پرونده (SLA)</Divider>
-      <DueEditor value={cfg.due} onChange={(due) => setCfg({ due })} />
+      <DueEditor value={cfg.due} onChange={(due) => setCfg({ due })} decisions={decisions} />
       <Field label="متغیرهای حساس" help="هرگز به هوش مصنوعی فرستاده نمی‌شوند (فیلدهای حساس فرم‌ها خودکار حساب می‌شوند)">
         <Select mode="tags" value={cfg.sensitiveVariables ?? []} onChange={(sensitiveVariables) => setCfg({ sensitiveVariables })} tokenSeparators={[",", "،"]} />
       </Field>
       <Button icon={<TableOutlined />} block onClick={() => onOpenMatrix()}>ماتریس وضعیت فیلدها در مراحل</Button>
-    </>
-  );
-}
-
-function DueEditor({ value, onChange }: { value?: any; onChange: (v: any) => void }) {
-  const v = value ?? {};
-  return (
-    <>
-      <Field label="مهلت انجام"><DurationInput value={v.duration} onChange={(duration) => onChange(duration ? { ...v, duration } : undefined)} /></Field>
-      {v.duration && (
-        <Row gutter={8}>
-          <Col span={12}><Field label="هشدار پیش از مهلت"><DurationInput value={v.warnBefore} onChange={(warnBefore) => onChange({ ...v, warnBefore })} /></Field></Col>
-          <Col span={12}><Field label="زمان کاری" help="روزها و ساعت‌های کاری و تعطیلات تقویم سازمان"><Switch checked={v.businessTime !== false} onChange={(businessTime) => onChange({ ...v, businessTime })} /></Field></Col>
-        </Row>
-      )}
     </>
   );
 }
@@ -258,15 +248,15 @@ function FormSection({ cfg, setCfg, formOptions, onOpenMatrix, start }: { cfg: a
   );
 }
 
-function TaskSection({ cfg, setCfg, type, roles, unitKinds, userTasks, formOptions, onOpenMatrix }: {
-  cfg: any; setCfg: (p: any) => void; type: string; roles: any[]; unitKinds: string[]; userTasks: { id: string; name: string }[];
-  formOptions: { value: string; label: string }[]; onOpenMatrix: (k?: string) => void;
+function TaskSection({ cfg, setCfg, type, roles, unitKinds, skills, userTasks, formOptions, onOpenMatrix, decisions }: {
+  cfg: any; setCfg: (p: any) => void; type: string; roles: any[]; unitKinds: string[]; skills: any[]; userTasks: { id: string; name: string }[];
+  formOptions: { value: string; label: string }[]; onOpenMatrix: (k?: string) => void; decisions: { key: string; name: string }[];
 }) {
   const outcomes = cfg.outcomes as any[] | undefined;
   return (
     <>
       <Divider plain>انجام‌دهنده</Divider>
-      <AssignmentEditor value={cfg.assignment} onChange={(assignment) => setCfg({ assignment })} roles={roles} unitKinds={unitKinds} userTasks={userTasks} allowNone={type === "manualTask"} />
+      <AssignmentEditor value={cfg.assignment} onChange={(assignment) => setCfg({ assignment })} roles={roles} unitKinds={unitKinds} skills={skills} userTasks={userTasks} allowNone={type === "manualTask"} />
       <Row gutter={8} style={{ marginTop: 8 }}>
         <Col span={12}><Field label="مرحلهٔ تأیید" help="اصل چهار چشم: آغازگر و انجام‌دهندهٔ مراحل انحصاری نمی‌توانند تأیید کنند"><Switch checked={!!cfg.approval} onChange={(approval) => setCfg({ approval })} /></Field></Col>
         <Col span={12}><Field label="مرحلهٔ انحصاری" help="انجام‌دهندهٔ این مرحله نمی‌تواند مراحل تأیید بعدی را انجام دهد"><Switch checked={!!cfg.exclusive} onChange={(exclusive) => setCfg({ exclusive })} /></Field></Col>
@@ -293,7 +283,7 @@ function TaskSection({ cfg, setCfg, type, roles, unitKinds, userTasks, formOptio
           {
             key: "sla", label: "مهلت، یادآوری و تشدید", children: (
               <>
-                <DueEditor value={cfg.due} onChange={(due) => setCfg({ due })} />
+                <DueEditor value={cfg.due} onChange={(due) => setCfg({ due })} decisions={decisions} />
                 <Field label="یادآوری‌ها">
                   <ListEditor value={cfg.reminders} empty={{ after: "PT4H", repeat: "", times: 1 }} onChange={(reminders) => setCfg({ reminders })}
                     columns={[
@@ -302,12 +292,11 @@ function TaskSection({ cfg, setCfg, type, roles, unitKinds, userTasks, formOptio
                       { key: "times", placeholder: "بار", width: 60, render: (v, set) => <InputNumber size="small" min={1} value={v} onChange={set} style={{ width: "100%" }} /> },
                     ]} />
                 </Field>
-                <Field label="تشدید" help="پس از مدت (یا در مهلت)، اعلان به مدیر انجام‌دهنده یا سپردن کار به او">
-                  <ListEditor value={cfg.escalations} empty={{ after: "P1D", action: "notify" }} onChange={(escalations) => setCfg({ escalations })}
-                    columns={[
-                      { key: "after", placeholder: "پس از (خالی = در مهلت)", ltr: true },
-                      { key: "action", placeholder: "", width: 110, render: (v, set) => <Select size="small" value={v ?? "notify"} onChange={set} options={[{ value: "notify", label: "اعلان" }, { value: "reassign", label: "واگذاری" }]} /> },
-                    ]} />
+                <Field label="سطح‌های تشدید" help="در زمان هدف، در مهلت یا پس از آن: اعلان یا سپردن کار به یک شخص، سمت، رئیس واحد یا صف">
+                  <EscalationsEditor
+                    value={[...(cfg.escalation ? [cfg.escalation] : []), ...(cfg.escalations ?? [])]}
+                    onChange={(rows) => setCfg({ escalations: rows.length ? rows : undefined, escalation: undefined })}
+                    roles={roles} unitKinds={unitKinds} userTasks={userTasks} skills={skills} hasDue={!!cfg.due} />
                 </Field>
               </>
             ),
@@ -481,15 +470,18 @@ function EventSection({ modeler, target, type, kind, def, cfg, setCfg }: { model
   return null;
 }
 
-function MultiInstanceSection({ modeler, target, bo, cfg, setCfg }: { modeler: any; target: any; bo: any; cfg: any; setCfg: (p: any) => void }) {
+const APPROVAL_OUTCOMES = [{ key: "approve", label: "تأیید" }, { key: "reject", label: "رد" }];
+
+function MultiInstanceSection({ modeler, target, bo, cfg, setCfg, userTask }: { modeler: any; target: any; bo: any; cfg: any; setCfg: (p: any) => void; userTask: boolean }) {
   const lc = bo.loopCharacteristics;
   const mode = !lc || lc.$type !== "bpmn:MultiInstanceLoopCharacteristics" ? "none" : lc.isSequential ? "sequential" : "parallel";
   const mi = cfg.multiInstance ?? {};
+  const committee = userTask && !!cfg.committee;
   const write = (m: string, cardinality?: string, completion?: string) => {
     const modeling = modeler.get("modeling");
     if (m === "none") {
       modeling.updateProperties(target, { loopCharacteristics: undefined });
-      setCfg({ multiInstance: undefined });
+      setCfg({ multiInstance: undefined, committee: undefined });
       return;
     }
     const moddle = modeler.get("moddle");
@@ -509,14 +501,26 @@ function MultiInstanceSection({ modeler, target, bo, cfg, setCfg }: { modeler: a
         <Radio value="parallel">موازی</Radio>
         <Radio value="sequential">ترتیبی</Radio>
       </Radio.Group>
+      {userTask && (
+        <CommitteeEditor cfg={cfg} outcomes={cfg.outcomes ?? APPROVAL_OUTCOMES}
+          onChange={(patch) => {
+            // a committee votes in parallel: turning it on makes the step multi-instance first
+            if (patch.committee && mode === "none") write("parallel");
+            setCfg(patch);
+          }} />
+      )}
       {mode !== "none" && (
         <>
-          <Row gutter={8}>
-            <Col span={12}><Field label="مجموعه" help="عبارتی که آرایه برمی‌گرداند، مثل committee"><LazyInput ltr value={mi.collection} onCommit={(collection) => setCfg({ multiInstance: { ...mi, collection } })} /></Field></Col>
-            <Col span={12}><Field label="متغیر عضو"><LazyInput ltr value={mi.elementVariable} onCommit={(elementVariable) => setCfg({ multiInstance: { ...mi, elementVariable } })} /></Field></Col>
-          </Row>
-          <Field label="یا تعداد"><LazyInput ltr value={lc?.loopCardinality?.body} onCommit={(c) => write(mode, c)} /></Field>
-          <Field label="شرط پایان" help="مثل outcomes.approve >= 2 (nrOfCompletedInstances، nrOfInstances هم هست)">
+          {!committee && (
+            <>
+              <Row gutter={8}>
+                <Col span={12}><Field label="مجموعه" help="عبارتی که آرایه برمی‌گرداند، مثل committee"><LazyInput ltr value={mi.collection} onCommit={(collection) => setCfg({ multiInstance: { ...mi, collection } })} /></Field></Col>
+                <Col span={12}><Field label="متغیر عضو"><LazyInput ltr value={mi.elementVariable} onCommit={(elementVariable) => setCfg({ multiInstance: { ...mi, elementVariable } })} /></Field></Col>
+              </Row>
+              <Field label="یا تعداد"><LazyInput ltr value={lc?.loopCardinality?.body} onCommit={(c) => write(mode, c)} /></Field>
+            </>
+          )}
+          <Field label="شرط پایان" help="مثل outcomes.approve >= 2؛ results (هر رأی با by، item و outcome) و result (همین رأی) هم هست">
             <LazyInput ltr value={lc?.completionCondition?.body} onCommit={(c) => write(mode, undefined, c)} />
           </Field>
           <Field label="متغیر نتیجه‌ها"><LazyInput ltr value={mi.outputCollection} onCommit={(outputCollection) => setCfg({ multiInstance: { ...mi, outputCollection } })} /></Field>
