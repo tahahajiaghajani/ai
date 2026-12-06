@@ -482,6 +482,25 @@ public class JobDataTests
         Assert.Null(JobData.Show(null, null));
         Assert.Equal("\"••••••\"", Text(JobData.Show(JsonValue.Create("text"), null)));
     }
+
+    /// <summary>A job's error keeps what tells the failure and loses the values it quotes.</summary>
+    [Theory]
+    [InlineData("HTTP 401", "HTTP 401")]
+    [InlineData("SMTP 451 4.7.1 try again later", "SMTP 451 4.7.1 try again later")]
+    [InlineData("no instance waits for message loan-decision", "no instance waits for message loan-decision")]
+    [InlineData("connection refused 10.20.30.40:5432", "connection refused 10.20.30.40:5432")]
+    [InlineData("کد ملی 0012345678 معتبر نیست", "کد ملی •••••• معتبر نیست")]
+    [InlineData("کد ملی ۰۰۱۲۳۴۵۶۷۸ معتبر نیست", "کد ملی •••••• معتبر نیست")]
+    [InlineData("مبلغ 12,500,000 از سقف بیشتر است", "مبلغ •••••• از سقف بیشتر است")]
+    [InlineData("کارت 6037991234567890 مسدود است", "کارت •••••• مسدود است")]
+    [InlineData("mail to ali.rezaei@bank.ir bounced", "mail to •••••• bounced")]
+    [InlineData("duplicate key value violates unique constraint \"u_code\" DETAIL: Key (national_code)=(0012345678) already exists.",
+        "duplicate key value violates unique constraint \"u_code\" DETAIL: Key (national_code)=(••••••) already exists.")]
+    [InlineData("null value in column \"amount\" DETAIL: Failing row contains (12, علی رضایی, null).",
+        "null value in column \"amount\" DETAIL: Failing row contains (••••••).")]
+    [InlineData("record 0198a0b1-0000-7000-8000-000000000001 not found", "record 0198a0b1-0000-7000-8000-000000000001 not found")]
+    public void AnErrorKeepsWhatTellsTheFailureAndLosesTheValuesItQuotes(string error, string shown) =>
+        Assert.Equal(shown, JobData.Error(error));
 }
 
 /// <summary>Which names and texts hold a secret (pure).</summary>

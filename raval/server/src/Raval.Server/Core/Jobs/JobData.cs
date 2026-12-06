@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace Raval.Core.Jobs;
 
@@ -28,6 +29,26 @@ public static class JobData
     }
 
     private static readonly IReadOnlySet<string> Empty = new HashSet<string>();
+
+    /// <summary>
+    /// A job's error as the queue page shows it: what tells the failure stays — the error, the field or service it names, a
+    /// status code, a port, an id — and the values it may quote do not: numbers of six digits or more (a national code, an
+    /// account, card or phone number, an amount; thousands separators included), e-mail addresses, and the values a
+    /// database names in a key or a failing row. The error stored is not changed (the dead-letter groups read it).
+    /// </summary>
+    public static string? Error(string? error) => error is null ? null : Values.Replace(error, m =>
+        m.Groups["guid"].Success ? m.Value
+        : m.Groups["key"].Success ? m.Groups["key"].Value + "=(" + SecretMask.Hidden + ")"
+        : m.Groups["row"].Success ? m.Groups["row"].Value + "(" + SecretMask.Hidden + ")"
+        : SecretMask.Hidden);
+
+    private static readonly Regex Values = new("""
+        (?<guid>\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b)
+        | (?<key>Key\s\([^)]*\))=\([^)]*\)
+        | (?<row>Failing\srow\scontains\s)\([^)]*\)
+        | [\w.+-]+@[\w-]+(?:\.[\w-]+)+
+        | (?<!\w)[0-9۰-۹٠-٩](?:[,٬]?[0-9۰-۹٠-٩]){5,}(?!\w)
+        """, RegexOptions.IgnorePatternWhitespace | RegexOptions.CultureInvariant);
 
     private static JsonNode? Walk(JsonNode? node, string path, IReadOnlySet<string> shown)
     {

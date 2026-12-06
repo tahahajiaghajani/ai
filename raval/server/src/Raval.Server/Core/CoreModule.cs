@@ -432,7 +432,11 @@ public sealed class CoreModule : IModule
             var where = "where (@lane::text is null or lane = @lane) and (@status::text is null or status = @status) and (@kind::text is null or kind = @kind)";
             var args = new { lane, status, kind, p.SafeSize, p.Offset };
             var items = (await db.Query<JobRow>($"select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, run_started_at, finished_at, progress from core.jobs {where} order by created_at desc limit @SafeSize offset @Offset", args, ct)).ToList();
-            foreach (var j in items) j.Progress = registry.Shown(j.Kind, j.Progress);
+            foreach (var j in items)
+            {
+                j.Progress = registry.Shown(j.Kind, j.Progress);
+                j.LastError = JobData.Error(j.LastError);
+            }
             var total = await db.Scalar<long>($"select count(*) from core.jobs {where}", args, ct);
             return Results.Ok(new Paged<JobRow>(items, total, p.SafePage, p.SafeSize));
         });

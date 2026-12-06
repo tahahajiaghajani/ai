@@ -82,6 +82,8 @@ public sealed class DeadLetterService(Db db, JobRegistry registry)
             select count(*) filter (where j.status = 'failed')::int as failed, count(*) filter (where j.status = 'dead')::int as dead
             from core.jobs j where {Matching}
             """, args, ct);
+        foreach (var g in groups)
+            if (g["sampleError"] is JsonValue sample) g["sampleError"] = JobData.Error(sample.GetValue<string>());
         return new JsonObject
         {
             ["failed"] = totals?["failed"]?.DeepClone() ?? 0,
@@ -97,7 +99,11 @@ public sealed class DeadLetterService(Db db, JobRegistry registry)
         args.Add("size", page.SafeSize);
         args.Add("offset", page.Offset);
         var items = (await db.Query<JobRow>($"select {JobColumns} from core.jobs j where {Matching} order by finished_at desc nulls last, id limit @size offset @offset", args, ct)).ToList();
-        foreach (var j in items) j.Progress = registry.Shown(j.Kind, j.Progress);
+        foreach (var j in items)
+        {
+            j.Progress = registry.Shown(j.Kind, j.Progress);
+            j.LastError = JobData.Error(j.LastError);
+        }
         var total = await db.Scalar<long>($"select count(*) from core.jobs j where {Matching}", args, ct);
         return new Paged<JobRow>(items, total, page.SafePage, page.SafeSize);
     }
@@ -184,6 +190,7 @@ public sealed class DeadLetterService(Db db, JobRegistry registry)
             job.Payload = registry.Shown(job.Kind, job.Payload);
             job.Result = registry.Shown(job.Kind, job.Result);
             job.Progress = registry.Shown(job.Kind, job.Progress);
+            job.LastError = JobData.Error(job.LastError);
             await audit.Write(who, "queue.job_viewed", "job", id.ToString(), new { job.Kind, job.Status }, ct: ct);
             return Results.Ok(job);
         });
