@@ -337,7 +337,7 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
 - **`$resolvedAt`** (`forms.records.resolved_at`, «تاریخ انجام»): set when the status enters a «انجام‌شده» status,
   cleared when it leaves the category; a system field of lists, RQL, views, exports, conditions and automation.
 - **What the screens get:** the record (`GET …/records/{rid}`) gets `workflow: { field, status, statuses,
-  transitions: [{ id, label, to, require }] }` — the transitions the person may take now (none without edit rights,
+  transitions: [{ id, label, to, require, screen }] }` — the transitions the person may take now (none without edit rights,
   when the status field is hidden or read-only for them, or a deleted record); the board query gets `workflow: { field,
   initial, statuses, moves }` and every card `transitions`; the PATCH answer's record its new `transitions`. `moves`
   (`RecordWorkflow.Evaluator.Targets`) maps each status to the statuses its records may go to for this person as a
