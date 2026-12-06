@@ -342,6 +342,13 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
   amount in the approving save of «مبلغ < ۱٬۰۰۰٬۰۰۰» — is refused («شرط «…» با مقدارهای تازهٔ این رکورد برقرار نیست.»)
   as two saves would be. A refusal is a 422 whose title is the Persian reason and whose `errors` name the status field (a
   required field: that field) — the bulk report, the import's row errors and a rule run's error carry the same text.
+  A transition refused to the person taking it (`who`/`whoFields`, `Evaluator.WhoRefusal`) is security-relevant: the
+  save throws `TransitionRefused` (`Core/Forms/WorkflowContracts.cs`, the same 422), and the code that runs its
+  transaction audits it once that rolled back, outside it — `record.transition_refused` with the form, the record's
+  number, the transition (id, label), the statuses and the reason — the record's PUT (`RecordStore.SaveFromApi`), the
+  board's PATCH and bulk changes (`RecordPatch.Apply`) and a process task's form (`ProcessEngine` around the task's
+  run). A check of the values (`…/validate`) and a refusal of the values (a condition, a required field) audit nothing;
+  a rule's run keeps its error in the rule's runs.
   The current published version's workflow applies to records of every version; a field closed (sensitive/hidden)
   in the record's version reads as empty there, and a status a later version added is no option of the status field of
   an earlier one: its records are not offered transitions to it, and a save asking for it is refused («وضعیت «…» در

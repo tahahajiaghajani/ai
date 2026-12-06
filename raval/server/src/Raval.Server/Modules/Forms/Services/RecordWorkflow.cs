@@ -16,6 +16,11 @@ namespace Raval.Modules.Forms.Services;
 /// for a record whose stored value is none of the statuses: <see cref="WorkflowDef.Effective"/>).</summary>
 public sealed record WorkflowStep(WorkflowTransition? Transition, bool? Resolved, string? From = null);
 
+/// <summary>A transition refused to the person taking it (<see cref="RecordWorkflow.Evaluator.WhoRefusal"/>), from the status
+/// the record is in to the one asked for: the save throws <see cref="Raval.Core.Forms.TransitionRefused"/> for it, which the
+/// code running its transaction audits once that rolled back.</summary>
+public sealed record WorkflowDenial(WorkflowTransition Transition, string From, string To);
+
 /// <summary>A transition a person may take now on a record (<see cref="RecordWorkflow.Evaluator.Available"/>), with the
 /// fields of its screen and its required fields they may not fill in the state it leaves the record in (hidden or
 /// read-only there: their field access, the open step of the record's case, the form's rules) — the screens leave them out.</summary>
@@ -53,17 +58,19 @@ public static class RecordWorkflow
     }
 
     /// <summary>Checks a save against the workflow: adds the reasons to <paramref name="errors"/> and returns the first
-    /// (the refusal's message), or what the save does (null: nothing to do — no workflow, or the status unchanged). For a
-    /// new record an empty status field is given the initial status in <paramref name="final"/>.</summary>
-    public static async Task<(WorkflowStep? Step, string? Refusal)> Check(Db db, AccessService access, UserContext who, ParsedSchema current,
-        ParsedSchema schema, RecordRow? existing, JsonObject final, Dictionary<string, string[]> errors, CancellationToken ct, string? recordStatus = null)
+    /// (the refusal's message) — with the transition when it is refused to the person taking it (<see cref="WorkflowDenial"/>)
+    /// — or what the save does (null: nothing to do — no workflow, or the status unchanged). For a new record an empty
+    /// status field is given the initial status in <paramref name="final"/>.</summary>
+    public static async Task<(WorkflowStep? Step, string? Refusal, WorkflowDenial? Denied)> Check(Db db, AccessService access, UserContext who,
+        ParsedSchema current, ParsedSchema schema, RecordRow? existing, JsonObject final, Dictionary<string, string[]> errors, CancellationToken ct,
+        string? recordStatus = null)
     {
-        if (current.Workflow is not { } wf || schema.Field(wf.Field) is null) return (null, null);
+        if (current.Workflow is not { } wf || schema.Field(wf.Field) is null) return (null, null, null);
         var key = wf.Field;
-        string Refuse(string message)
+        (WorkflowStep?, string?, WorkflowDenial?) Refuse(string message, WorkflowDenial? denied = null)
         {
             errors.TryAdd(key, [message]);
-            return message;
+            return (null, message, denied);
         }
         var to = J.Text(final[key]);
         if (existing is null)
@@ -74,28 +81,30 @@ public static class RecordWorkflow
                 to = wf.Initial;
             }
             else if (to != wf.Initial)
-                return (null, Refuse($"رکورد تازه با وضعیت «{wf.Label(wf.Initial)}» ثبت می‌شود؛ وضعیت را پس از آن گذارهای گردش کار تغییر می‌دهند."));
-            return (new WorkflowStep(null, wf.Status(to)?.Category == "done" ? true : null), null);
+                return Refuse($"رکورد تازه با وضعیت «{wf.Label(wf.Initial)}» ثبت می‌شود؛ وضعیت را پس از آن گذارهای گردش کار تغییر می‌دهند.");
+            return (new WorkflowStep(null, wf.Status(to)?.Category == "done" ? true : null), null, null);
         }
         var before = J.Text(existing.Data[key]);
-        if (to == before) return (null, null);
-        if (string.IsNullOrEmpty(to)) return (null, Refuse($"«{wf.StatusField.Label}» در گردش کار خالی نمی‌ماند."));
-        if (wf.Status(to) is not { } target) return (null, Refuse($"«{to}» از وضعیت‌های گردش کار «{wf.StatusField.Label}» نیست."));
+        if (to == before) return (null, null, null);
+        if (string.IsNullOrEmpty(to)) return Refuse($"«{wf.StatusField.Label}» در گردش کار خالی نمی‌ماند.");
+        if (wf.Status(to) is not { } target) return Refuse($"«{to}» از وضعیت‌های گردش کار «{wf.StatusField.Label}» نیست.");
         var from = wf.Effective(before);
         // a record saved without a status (or with one the field no longer has) reads as the initial status: given it, nothing moves
-        if (from == to) return (null, null);
+        if (from == to) return (null, null, null);
         if (wf.Find(from, to) is not { } t)
-            return (null, Refuse($"گذار از «{wf.Label(from)}» به «{target.Label}» در گردش کار این فرم تعریف نشده است."));
+            return Refuse($"گذار از «{wf.Label(from)}» به «{target.Label}» در گردش کار این فرم تعریف نشده است.");
         // the record keeps its version's fields: a status a later version added is no option of its status field there
         if (!Holds(schema.Field(key)!, to))
-            return (null, Refuse($"وضعیت «{target.Label}» در نسخه‌ای از فرم که این رکورد با آن ثبت شده است وجود ندارد."));
+            return Refuse($"وضعیت «{target.Label}» در نسخه‌ای از فرم که این رکورد با آن ثبت شده است وجود ندارد.");
         var eval = (await Evaluator.For(db, access, who, current, ct))!;
         await eval.Prepare([existing], ct);
-        if (eval.Refusal(t, existing, schema) is { } why) return (null, Refuse(why));
+        // the person is refused (audited by the code that runs the save's transaction, once it rolled back), before the values
+        if (eval.WhoRefusal(t, existing, schema) is { } denied) return Refuse(denied, new WorkflowDenial(t, from, to));
+        if (eval.ConditionRefusal(t, existing, schema) is { } why) return Refuse(why);
         // the condition holds for the record the transition moves as well: the values this save gives it (the status it
         // leaves stays), so a value changed in the same save — a PUT, a board's PATCH, a bulk change, a rule — never
         // passes a condition the record it saves fails («مبلغ < ۱٬۰۰۰٬۰۰۰» with the amount raised in the approving save)
-        if (eval.ConditionRefusal(t, Saved(existing, final, key, recordStatus), schema, saved: true) is { } after) return (null, Refuse(after));
+        if (eval.ConditionRefusal(t, Saved(existing, final, key, recordStatus), schema, saved: true) is { } after) return Refuse(after);
         string? first = null;
         foreach (var r in t.Require)
         {
@@ -104,10 +113,10 @@ public static class RecordWorkflow
             errors.TryAdd(r, [message]);
             first ??= message;
         }
-        if (first is not null) return (null, first);
+        if (first is not null) return (null, first, null);
         var wasDone = wf.Status(from)?.Category == "done";
         var isDone = target.Category == "done";
-        return (new WorkflowStep(t, wasDone == isDone ? null : isDone, from), null);
+        return (new WorkflowStep(t, wasDone == isDone ? null : isDone, from), null, null);
     }
 
     /// <summary>Whether the status field of a record's version can hold a status: one of its options there (a status a
@@ -297,12 +306,15 @@ public static class RecordWorkflow
         private static readonly string[] PrincipalTypes = ["user", "group", "org_unit"];
 
         /// <summary>Why the person may not take <paramref name="t"/> on the record as it is stored (null: they may).</summary>
-        public string? Refusal(WorkflowTransition t, RecordRow row, ParsedSchema schema)
-        {
-            if (t.Restricted && !_who.IsSystem && Allowed(t, row, schema) is (false, var self))
-                return self is null ? $"انجام «{t.Label}» برای شما مجاز نیست." : $"انجام «{t.Label}» برای شما مجاز نیست؛ «{self.Label}» را خودتان تعیین کرده‌اید.";
-            return ConditionRefusal(t, row, schema);
-        }
+        public string? Refusal(WorkflowTransition t, RecordRow row, ParsedSchema schema) =>
+            WhoRefusal(t, row, schema) ?? ConditionRefusal(t, row, schema);
+
+        /// <summary>Why the person may not take the transition on the record (none of the people it allows, or named only by a
+        /// who-field they set themselves), or null when they may.</summary>
+        public string? WhoRefusal(WorkflowTransition t, RecordRow row, ParsedSchema schema) =>
+            t.Restricted && !_who.IsSystem && Allowed(t, row, schema) is (false, var self)
+                ? self is null ? $"انجام «{t.Label}» برای شما مجاز نیست." : $"انجام «{t.Label}» برای شما مجاز نیست؛ «{self.Label}» را خودتان تعیین کرده‌اید."
+                : null;
 
         /// <summary>Why the condition of <paramref name="t"/> does not hold on <paramref name="row"/> (null: it holds, or
         /// there is none). <paramref name="saved"/>: the row is the record as a save would leave it (<see cref="Saved"/>).</summary>

@@ -111,16 +111,25 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         // that changes nothing keeps the version)
         if (blind.Count == 0 && nextStatus == row.Status && fields.All(f => Same(f, asked[f.Key], row.Data[f.Key])))
             return await Answer(who, form, recordId, current, ct);     // nothing changes: no new version, no history
-        await db.Tx(async (c, tx) =>
+        try
         {
-            var saved = await records.Save(tx, who, form.Id, row.FormVersion, row.Id, data,
-                new RecordSaveOptions(FieldStates: step, Status: nextStatus, ExpectedVersion: expected), ct);
-            // the save decides with the same rules and states, so it keeps nothing asked for; should it still keep a value the
-            // person reads, the move is refused rather than half done (values they may not read are never compared). A
-            // table's rows are merged by the save — cells hidden from the person or masked keep their stored values, row
-            // calculations are recomputed — so they are not compared: whether it may change was decided above
-            RefuseLocked(fields.Where(f => !blind.Contains(f.Key) && f.Type != "grid" && !Same(f, asked[f.Key], saved.Data[f.Key])).ToList());
-        }, ct);
+            await db.Tx(async (c, tx) =>
+            {
+                var saved = await records.Save(tx, who, form.Id, row.FormVersion, row.Id, data,
+                    new RecordSaveOptions(FieldStates: step, Status: nextStatus, ExpectedVersion: expected), ct);
+                // the save decides with the same rules and states, so it keeps nothing asked for; should it still keep a value the
+                // person reads, the move is refused rather than half done (values they may not read are never compared). A
+                // table's rows are merged by the save — cells hidden from the person or masked keep their stored values, row
+                // calculations are recomputed — so they are not compared: whether it may change was decided above
+                RefuseLocked(fields.Where(f => !blind.Contains(f.Key) && f.Type != "grid" && !Same(f, asked[f.Key], saved.Data[f.Key])).ToList());
+            }, ct);
+        }
+        catch (TransitionRefused e)
+        {
+            // a workflow transition refused to the person (a board's move, a bulk change): audited once the transaction rolled back
+            await e.Audit(audit, who, ct);
+            throw;
+        }
         return await Answer(who, form, recordId, current, ct);
     }
 

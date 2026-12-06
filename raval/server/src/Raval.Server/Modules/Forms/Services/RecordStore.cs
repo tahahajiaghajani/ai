@@ -300,7 +300,7 @@ public sealed partial class RecordStore(
         foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) Restore(final, baseData, f.Key);
         if (existing is null) foreach (var key in final.Select(x => x.Key).ToList()) if (schema.Field(key) is null) final.Remove(key);
         // the form's workflow (its current version's): the status field moves only along a transition the person may take
-        var (flow, refusal) = await RecordWorkflow.Check(db, access, who, current, schema, existing, final, errors, ct, status);
+        var (flow, refusal, denied) = await RecordWorkflow.Check(db, access, who, current, schema, existing, final, errors, ct, status);
 
         var changedKeys = final.Select(x => x.Key).Concat(baseData.Select(x => x.Key)).Distinct()
             .Where(k => existing is null || !JsonNode.DeepEquals(baseData[k], final[k])).ToHashSet(StringComparer.Ordinal);
@@ -310,6 +310,12 @@ public sealed partial class RecordStore(
         // a check does not answer for sensitive values the person may not read (no silent oracle on them)
         if (errors.Count == 0 && status != "draft")
             await CheckUnique(tx, formId, existing?.Id, schema, final, errors, ct, skipSensitive: mode == SaveMode.Check && !canViewSensitive, current);
+        // a transition refused to the person: the code running this transaction audits it once it rolled back
+        if (errors.Count > 0 && denied is { } d && existing is not null)
+            throw new TransitionRefused(errors, refusal!, existing.Id, form.WorkspaceId, new
+            {
+                form = form.Key, number = existing.Number, transition = d.Transition.Id, label = d.Transition.Label, from = d.From, to = d.To, reason = refusal,
+            });
         if (errors.Count > 0) throw refusal is null ? ApiException.Validation(errors) : ApiException.Validation(errors, refusal);
 
         // ---- number, title, search
@@ -718,7 +724,16 @@ public sealed partial class RecordStore(
         var row = await Find(form.Id, recordId.Value, ct: ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
         var next = input.Status ?? row.Status;
         if (next is not ("draft" or "submitted" or "archived")) throw ApiException.BadRequest("وضعیت درست نیست.");
-        return await db.Tx((c, tx) => Save(tx, who, form.Id, row.FormVersion, row.Id, data, new RecordSaveOptions(Status: next, ExpectedVersion: input.Version), ct), ct);
+        try
+        {
+            return await db.Tx((c, tx) => Save(tx, who, form.Id, row.FormVersion, row.Id, data, new RecordSaveOptions(Status: next, ExpectedVersion: input.Version), ct), ct);
+        }
+        catch (TransitionRefused e)
+        {
+            // audited once the transaction rolled back (written in it, the row would go with the change it refuses)
+            await e.Audit(audit, who, ct);
+            throw;
+        }
     }
 
     /// <summary>The server-side check of data without saving (/validate): the same pipeline as saving, nothing written,

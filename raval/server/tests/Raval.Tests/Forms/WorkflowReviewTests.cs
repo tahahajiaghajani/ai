@@ -559,4 +559,44 @@ public class WorkflowReviewTests(AutomationTestApp app) : IClassFixture<Automati
         // the category is a value of the status: empty for the manager on the records of the version that hid it from them
         Assert.Equal(new Dictionary<string, decimal> { [""] = 2, ["todo"] = 1, ["doing"] = 1, ["done"] = 2 }, await ByCategory(w.Manager));
     }
+
+    // ------------------------------------------------------------------------------------------ 10. a refusal for who is audited
+
+    private async Task<List<(Guid? Actor, JsonNode Details)>> RefusalsAudited(Guid record) =>
+        (await app.Database.Db.Query<(Guid? Actor, string Details)>("""
+            select actor_id, details::text from core.audit_log where action = 'record.transition_refused' and object_id = @record order by id
+            """, new { record = record.ToString() })).Select(r => (r.Actor, JsonNode.Parse(r.Details)!)).ToList();
+
+    [DbFact]
+    public async Task ATransitionRefusedToThePersonIsAudited()
+    {
+        var (w, form, _) = await Setup();
+        const string NotYours = "انجام «تأیید» برای شما مجاز نیست.";
+        var rid = await AutomationWorld.Record(w.Clerk, form, new { title = "مجوز", amount = 500 });
+        await AutomationWorld.Update(w.Clerk, form, rid, new { state = "review" });
+
+        // the clerk is no approver: «تأیید» is refused on the record page (PUT) and on the board (PATCH, bulk changes too),
+        // each attempt audited once the transaction it rolled back ended
+        var (status, title, _) = await Refusal(await Put(w.Clerk, form, rid, new { state = "approved" }));
+        Assert.Equal((422, NotYours), (status, title));
+        (status, title, _) = await Refusal(await Patch(w.Clerk, form, rid, new { state = "approved" }, 2));
+        Assert.Equal((422, NotYours), (status, title));
+        var audited = await RefusalsAudited(rid);
+        Assert.Equal(2, audited.Count);
+        Assert.All(audited, a => Assert.Equal(w.ClerkId, a.Actor));
+        var details = audited[0].Details;
+        Assert.Equal(("approve", "تأیید", "review", "approved", NotYours),
+            (Str(details["transition"]), Str(details["label"]), Str(details["from"]), Str(details["to"]), Str(details["reason"])));
+        Assert.Equal("review", (await Stored(rid)).State);
+
+        // a check of the values (the page's validation), or a transition refused for its values (a required field left
+        // empty), is no refusal of the person: nothing more is audited
+        var check = await w.Clerk.PostJson($"/api/forms/{form}/validate", new { recordId = rid, data = new { state = "approved" } });
+        Assert.False(check["valid"]!.GetValue<bool>());
+        Assert.Equal(422, (await Refusal(await Put(w.Clerk, form, rid, new { state = "rejected" }))).Status);
+        Assert.Equal(2, (await RefusalsAudited(rid)).Count);
+        // the approver takes it
+        await AutomationWorld.Update(w.Designer, form, rid, new { state = "approved" });
+        Assert.Equal("approved", (await Stored(rid)).State);
+    }
 }
