@@ -519,8 +519,17 @@ public class MetricsTests(TestApp app) : IClassFixture<TestApp>
         }
         Assert.Contains("raval_jobs_due", families);
 
-        // a monitoring tool reads them with an API token (read-only, administration area)
-        var created = await admin.PostJson("/api/me/api-tokens", new { name = "Prometheus", scopes = new[] { "read", "admin" } });
+        // a monitoring tool reads them with a service account's API token (read-only, administration area): the account holds
+        // «سلامت سامانه» and nothing else, and no administrator holds a token of their own
+        var svc = await admin.PostJson("/api/admin/users", new { username = "svc.prometheus", displayName = "پایش", isService = true });
+        var svcId = Guid.Parse(svc["id"]!.GetValue<string>());
+        var level = Guid.CreateVersion7();
+        await app.Database.Db.Exec("insert into iam.permission_levels (id, code, name, permissions, scope, sort) values (@level, 'metrics_reader', 'خوانندهٔ سنجه‌ها', @p, 'global', 910)",
+            new { level, p = (long)Perm.ViewSystemHealth });
+        await app.Database.Db.Exec("insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values (gen_random_uuid(), @root, 'user', @svcId, @level)",
+            new { root = WellKnown.SystemSecurable, svcId, level });
+        app.App.Services.GetRequiredService<AccessService>().InvalidateSecurables();
+        var created = await admin.PostJson("/api/admin/api-tokens", new { name = "Prometheus", userId = svcId, scopes = new[] { "read", "admin" } });
         var tool = app.App.GetTestClient();
         tool.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", created["token"]!.GetValue<string>());
         var scraped = await tool.GetAsync("/api/admin/metrics");

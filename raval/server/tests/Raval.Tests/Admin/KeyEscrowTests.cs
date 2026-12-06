@@ -207,12 +207,18 @@ public class KeyEscrowApiTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(HttpStatusCode.Forbidden, (await plain.PostAsJsonAsync("/api/admin/key-escrow/export", new { passphrase = Passphrase })).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await plain.PostAsJsonAsync("/api/admin/key-escrow/verify", new { file = "{}", passphrase = Passphrase })).StatusCode);
 
-        // a system administrator's API token may read the status but not carry the key away
+        // a system administrator's API token (a service account's: no one else holds a token) may read the status but not
+        // carry the key away
         var tokenAdmin = await app.CreateUser("ke_token_admin", admin: true);
         var token = "rv_" + Tokens.New();
         await using (var c = await app.Database.Db.OpenAsync())
-            await c.ExecuteAsync("insert into iam.api_tokens (id, user_id, name, token_hash) values (gen_random_uuid(), @tokenAdmin, 'integration', @hash)",
-                new { tokenAdmin, hash = Tokens.Sha256(token) });
+        {
+            await c.ExecuteAsync("update iam.users set is_service = true where id = @tokenAdmin", new { tokenAdmin });
+            await c.ExecuteAsync("""
+                insert into iam.api_tokens (id, user_id, name, token_hash, scopes, expires_at)
+                values (gen_random_uuid(), @tokenAdmin, 'integration', @hash, '{admin}', now() + interval '30 days')
+                """, new { tokenAdmin, hash = Tokens.Sha256(token) });
+        }
         var api = app.Client();
         api.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         var status = await api.GetJson("/api/admin/key-escrow");

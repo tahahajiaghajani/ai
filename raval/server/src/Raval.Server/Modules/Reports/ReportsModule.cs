@@ -144,7 +144,7 @@ public sealed class ReportsModule : IModule
                 return Results.Ok(new NarrativeResult(facts, Narrative.Text(facts), false, "گزارش فیلد محرمانه دارد؛ متن با هوش مصنوعی بازنویسی نشد."));
             // rows a model may not be given (documents of a library whose AI is not open to the person): the facts go to the
             // model only when the rows a model may read give the same facts, so nothing of those rows reaches it
-            if (ds.AiScoped && !Narrative.Facts(await engine.Run(engine.AiContext(sc), spec, ct), spec).SequenceEqual(facts))
+            if (ds.AiScoped && !Narrative.Same(Narrative.Facts(await engine.Run(engine.AiContext(sc), spec, ct, chart: "table"), spec), facts))
                 return Results.Ok(new NarrativeResult(facts, Narrative.Text(facts), false,
                     "گزارش اسنادی از کتابخانه‌هایی دارد که هوش مصنوعی آن‌ها برای شما باز نیست؛ متن با هوش مصنوعی بازنویسی نشد."));
             return Results.Ok(await Narrative.Polish(ai, new AiCaller(who.User?.Id, "reports.narrative", AiPriority.Standard), req.Title ?? NlService.Describe(ds, spec), facts, ct));

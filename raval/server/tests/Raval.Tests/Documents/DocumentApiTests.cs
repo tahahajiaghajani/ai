@@ -2,6 +2,7 @@ using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Data;
 using Raval.Tests.Infrastructure;
 using static Raval.Tests.Documents.DocsApi;
 
@@ -433,9 +434,14 @@ public class DocumentApiTests(TestApp app) : IClassFixture<TestApp>
         await WaitJobs(app);
         await viewer.GetAsync($"/api/documents/{doc}/content");
         Assert.Equal(2, await Audited("documents.viewed", doc, viewerId));
-        // and so is the same read ten minutes later
-        await using (var c = await app.Database.Db.OpenAsync())
-            await c.ExecuteAsync("update core.audit_log set at = at - interval '11 minutes' where action = 'documents.viewed' and actor_id = @viewerId", new { viewerId });
+        // and so is the same read ten minutes later (the audit log is append-only: the earlier reads are set back with its
+        // guard off, as only the database's owner could)
+        await app.Database.Db.Tx(async (c, tx) =>
+        {
+            await c.ExecuteAsync(tx.Cmd("alter table core.audit_log disable trigger audit_log_guard"));
+            await c.ExecuteAsync(tx.Cmd("update core.audit_log set at = at - interval '11 minutes' where action = 'documents.viewed' and actor_id = @viewerId", new { viewerId }));
+            await c.ExecuteAsync(tx.Cmd("alter table core.audit_log enable trigger audit_log_guard"));
+        });
         await viewer.GetAsync($"/api/documents/{doc}/content");
         Assert.Equal(3, await Audited("documents.viewed", doc, viewerId));
 

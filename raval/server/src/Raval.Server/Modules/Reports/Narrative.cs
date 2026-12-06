@@ -406,6 +406,11 @@ public static class Narrative
 
     public static string Text(IEnumerable<Fact> facts) => string.Join(" ", facts.Select(f => f.Text));
 
+    /// <summary>Whether two lists state the same facts — the same statements in the same order, which is all a model is given
+    /// of them (a fact's own lists would compare by reference under the record's equality).</summary>
+    public static bool Same(IReadOnlyList<Fact> a, IReadOnlyList<Fact> b) =>
+        a.Select(f => (f.Kind, f.Text)).SequenceEqual(b.Select(f => (f.Kind, f.Text)));
+
     // ------------------------------------------------------------------------------------------ verified polishing
     /// <summary>True when <paramref name="text"/> keeps to the facts: their numbers only, each with the label, measure and
     /// direction it has there (<see cref="FactCheck"/>; <paramref name="advice"/> for recommendations).</summary>
