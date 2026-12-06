@@ -10,7 +10,8 @@ namespace Raval.Modules.Bpm.Engine;
 
 public sealed record ForwardInput(Guid TargetId, string? TargetType, string? Note);
 public sealed record CcInput(Guid[] UserIds, string? Note);
-public sealed record ReturnInput(string? To, string? Reason);
+/// <param name="To">"previous" (default), "initiator", or "step" — an earlier completed step of the case's path, <paramref name="NodeId"/>.</param>
+public sealed record ReturnInput(string? To, string? Reason, string? NodeId = null);
 public sealed record InfoInput(string? From, string? Question);
 public sealed record ReassignInput(Guid? UserId, Guid[]? Groups, Guid[]? Units, string? Note);
 
@@ -30,19 +31,26 @@ public sealed partial class ProcessEngine
         }, ct);
     }
 
-    /// <summary>The person holding the task (maker-checker applied: the excluded people of an approval step hold nothing).</summary>
+    /// <summary>The person holding the task (maker-checker applied: the excluded people of an approval step hold nothing). Acting
+    /// on it, they have it open (<see cref="Opened"/>): a forward to them can no longer be recalled.</summary>
     private async Task<Acting> Holder(EngineRun run, UserContext who, TaskRow task, InstanceState inst, CancellationToken ct)
     {
         var acting = await ActingFor(who, task, inst.Process, ct) ?? throw ApiException.Forbidden("این کار در کارتابل شما نیست.");
         await DemandMakerChecker(run, inst, task, acting, ct);
+        await Opened(run, acting, task, ct);
         return acting;
     }
 
-    /// <summary>Actions a case manager may take too (forward, CC): the holder (maker-checker applied), else a manager of the case (null).</summary>
+    /// <summary>Actions a case manager may take too (forward, CC): the holder (maker-checker applied; they have it open, as in
+    /// <see cref="Holder"/>), else a manager of the case (null).</summary>
     private async Task<Acting?> HolderOrManager(EngineRun run, UserContext who, TaskRow task, InstanceState inst, CancellationToken ct)
     {
         var acting = await ActingFor(who, task, inst.Process, ct);
-        if (acting is not null && !await MakerCheckerExcludes(run, inst, task, acting, ct)) return acting;
+        if (acting is not null && !await MakerCheckerExcludes(run, inst, task, acting, ct))
+        {
+            await Opened(run, acting, task, ct);
+            return acting;
+        }
         if (await CanManage(who, inst.Row, inst.Process, ct)) return null;
         if (acting is not null) throw MakerCheckerError();
         throw ApiException.Forbidden("این کار در کارتابل شما نیست.");
@@ -58,7 +66,13 @@ public sealed partial class ProcessEngine
         if (who.IsSystem) return true;
         if (who.User is null) return false;
         if (i.SecurableId is { } sid) return await access.Has(who, sid, perm, ct);
-        var rows = await access.Rows(who, p.SecurableId, perm, ct);
+        return Reaches(who, await access.Rows(who, p.SecurableId, perm, ct), i);
+    }
+
+    /// <summary>Whether a person's row access on the process (<see cref="AccessService.Rows"/>) reaches one of its cases that
+    /// has no permissions of its own: <see cref="RowGrant"/> without reading the access again, for many cases at once.</summary>
+    public static bool Reaches(UserContext who, RowAccess rows, InstanceRow i)
+    {
         if (!rows.Allowed) return false;
         if (rows.All) return true;
         var ctx = rows.Principals!.Context(who.Ip);
@@ -130,8 +144,12 @@ public sealed partial class ProcessEngine
         if (task.AssigneeId == me) return;
         if (task.AssigneeId is not null) throw ApiException.Conflict("این کار را همکار دیگری برداشته است.", "claimed");
         var acting = await Holder(run, who, task, inst, ct);
-        await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set assignee_id = @me, claimed_at = @now, delegated_from = @behalf, updated_at = now() where id = @id",
-            new { id = task.Id, me, now = run.Now, behalf = acting.OnBehalfOf }, ct));
+        // the claimer has the task open: a forward to their queue can no longer be recalled
+        await run.C.ExecuteAsync(run.Tx.Cmd("""
+            update bpm.tasks set assignee_id = @me, claimed_at = @now, delegated_from = @behalf, opened_at = coalesce(opened_at, now()), opened_by = coalesce(opened_by, @me),
+              updated_at = now()
+            where id = @id
+            """, new { id = task.Id, me, now = run.Now, behalf = acting.OnBehalfOf }, ct));
         await run.Participant(inst.Row.Id, me, "assignee");
         await run.TaskAction(inst.Row.Id, task.Id, "claim", me, acting.OnBehalfOf, null, null);
         await AffectCandidates(run, task, ct);
@@ -143,7 +161,9 @@ public sealed partial class ProcessEngine
         var me = who.Require().Id;
         if (task.AssigneeId != me) throw ApiException.Conflict("این کار در دست شما نیست.");
         if (!task.HasCandidates) throw ApiException.BadRequest("این کار صف گروهی ندارد؛ برای واگذاری آن را ارجاع دهید.");
-        await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set assignee_id = null, claimed_at = null, delegated_from = null, updated_at = now() where id = @id", new { id = task.Id }, ct));
+        await run.C.ExecuteAsync(run.Tx.Cmd("""
+            update bpm.tasks set assignee_id = null, claimed_at = null, delegated_from = null, opened_at = null, opened_by = null, updated_at = now() where id = @id
+            """, new { id = task.Id }, ct));
         await run.TaskAction(inst.Row.Id, task.Id, "unclaim", me, null, null, null);
         await AffectCandidates(run, task, ct);
         run.Affect(me, inst.Row.Id, task.Id);
@@ -159,6 +179,8 @@ public sealed partial class ProcessEngine
         if (task.Kind is "info" or "rework") throw ApiException.BadRequest("این کار قابل ارجاع نیست.");
         var type = input.TargetType ?? "user";
         string targetName;
+        // what the forward replaced is kept with it: the forwarder may recall it until the receiver opens the task (Recall)
+        var before = HolderState(task);
         switch (type)
         {
             case "user":
@@ -168,9 +190,11 @@ public sealed partial class ProcessEngine
                 if (await MakerCheckerBlocks(run, inst, task, input.TargetId, ct))
                     throw new ApiException(403, "maker_checker", $"طبق اصل چهار چشم «{targetName}» نمی‌تواند این مرحله را انجام دهد.");
                 await run.C.ExecuteAsync(run.Tx.Cmd("""
-                    update bpm.tasks set assignee_id = @target, claimed_at = @now, delegated_from = null, updated_at = now() where id = @id
+                    update bpm.tasks set assignee_id = @target, claimed_at = @now, delegated_from = null, opened_at = null, opened_by = null, updated_at = now()
+                    where id = @id
                     """, new { id = task.Id, target = input.TargetId, now = run.Now }, ct));
-                await run.Participant(inst.Row.Id, input.TargetId, "assignee");
+                // a receiver the forward brings into the case leaves it again when it is recalled
+                if (await run.Participant(inst.Row.Id, input.TargetId, "assignee")) before["receiverJoined"] = true;
                 await run.Notify(input.TargetId, "task.forwarded", $"ارجاع: {task.Name}", string.IsNullOrWhiteSpace(input.Note) ? ProcessText.Case(inst.Row.Number) : input.Note, $"/tasks/{task.Id}", inst.Row.Id, task.Id);
                 break;
             }
@@ -182,7 +206,8 @@ public sealed partial class ProcessEngine
                     ?? throw ApiException.BadRequest("گیرندهٔ ارجاع پیدا نشد.");
                 await run.C.ExecuteAsync(run.Tx.Cmd("""
                     update bpm.tasks set assignee_id = null, claimed_at = null, delegated_from = null, candidate_users = '{}',
-                      candidate_groups = @groups, candidate_units = @units, candidate_roles = null, candidate_role_keys = '{}', updated_at = now()
+                      candidate_groups = @groups, candidate_units = @units, candidate_roles = null, candidate_role_keys = '{}',
+                      opened_at = null, opened_by = null, updated_at = now()
                     where id = @id
                     """, new
                 {
@@ -199,7 +224,7 @@ public sealed partial class ProcessEngine
         }
         await run.Participant(inst.Row.Id, me, "forwarder");
         await run.TaskAction(inst.Row.Id, task.Id, "forward", me, acting?.OnBehalfOf, type == "user" ? input.TargetId : null, input.Note?.Trim(),
-            new JsonObject { ["targetType"] = type, ["targetId"] = input.TargetId.ToString(), ["targetName"] = targetName });
+            new JsonObject { ["targetType"] = type, ["targetId"] = input.TargetId.ToString(), ["targetName"] = targetName, ["before"] = before });
         await AffectCandidates(run, task, ct);
         run.Affect(me, inst.Row.Id, task.Id);
         await audit.Write(who, "process.task_forwarded", "task", task.Id.ToString(), new { to = targetName, type, instance = inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);
@@ -242,7 +267,7 @@ public sealed partial class ProcessEngine
             throw new ApiException(403, "maker_checker", $"طبق اصل چهار چشم «{name}» نمی‌تواند این مرحله را انجام دهد.");
         var owner = task.DelegatedFrom ?? acting.OnBehalfOf ?? me;
         await run.C.ExecuteAsync(run.Tx.Cmd("""
-            update bpm.tasks set assignee_id = @target, claimed_at = @now, delegated_from = @owner, updated_at = now() where id = @id
+            update bpm.tasks set assignee_id = @target, claimed_at = @now, delegated_from = @owner, opened_at = null, opened_by = null, updated_at = now() where id = @id
             """, new { id = task.Id, target = input.TargetId, owner, now = run.Now }, ct));
         await run.Participant(inst.Row.Id, input.TargetId, "assignee");
         await run.Participant(inst.Row.Id, me, "delegator");
@@ -261,9 +286,21 @@ public sealed partial class ProcessEngine
         if (task.Kind is "info" or "rework") throw ApiException.BadRequest("این کار قابل برگشت نیست.");
         var reason = input.Reason?.Trim();
         if (string.IsNullOrWhiteSpace(reason)) throw ApiException.Validation(new Dictionary<string, string[]> { ["reason"] = ["علت برگشت را بنویسید."] });
-        if (input.To == "initiator") await run.ReturnToInitiator(inst, task, acting.UserId, reason);
-        else await run.ReturnToPrevious(inst, task, acting.UserId, reason);
-        await audit.Write(who, "process.task_returned", "task", task.Id.ToString(), new { to = input.To ?? "previous", reason, instance = inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);
+        switch (input.To)
+        {
+            case "initiator":
+                await run.ReturnToInitiator(inst, task, acting.UserId, reason);
+                break;
+            case "step":
+                if (string.IsNullOrWhiteSpace(input.NodeId)) throw ApiException.Validation(new Dictionary<string, string[]> { ["nodeId"] = ["مرحلهٔ مقصد برگشت را انتخاب کنید."] });
+                await run.ReturnToStep(inst, task, acting.UserId, reason, input.NodeId);
+                break;
+            default:
+                await run.ReturnToPrevious(inst, task, acting.UserId, reason);
+                break;
+        }
+        await audit.Write(who, "process.task_returned", "task", task.Id.ToString(),
+            new { to = input.To ?? "previous", node = input.To == "step" ? input.NodeId : null, reason, instance = inst.Row.Number }, inst.Process.WorkspaceId, run.Tx, ct);
     }, ct);
 
     // ------------------------------------------------------------------------------------------ awaiting information («در انتظار اطلاعات»)
@@ -332,6 +369,7 @@ public sealed partial class ProcessEngine
             await WorkspaceGuard.RequireWritable(run.Tx, inst.Process.WorkspaceId, ct);
             if (taskId is { } tid && !await run.C.ExecuteScalarAsync<bool>(run.Tx.Cmd("select exists(select 1 from bpm.tasks where id = @tid and instance_id = @instanceId)", new { tid, instanceId }, ct)))
                 throw ApiException.NotFound("کار پیدا نشد.");
+            await MarkCaseOpened(who, inst.Row, inst.Process, ct, run);
             await run.AddComment(instanceId, taskId, me, body);
             await run.Participant(instanceId, me, "commenter");
             await AffectCase(run, instanceId, taskId, ct);
@@ -365,6 +403,7 @@ public sealed partial class ProcessEngine
             var blobs =(await run.C.QueryAsync<(Guid Id, string FileName)>(run.Tx.Cmd(
                 "select id, file_name from core.blobs where id = any(@blobIds) and created_by = @me and scan_status <> 'infected'", new { blobIds, me }, ct))).ToList();
             if (blobs.Count == 0) throw ApiException.BadRequest("فایل‌ها پیدا نشدند؛ دوباره بارگذاری کنید.");
+            await MarkCaseOpened(who, inst.Row, inst.Process, ct, run);
             foreach (var b in blobs)
                 await run.C.ExecuteAsync(run.Tx.Cmd("""
                     insert into bpm.attachments (id, instance_id, task_id, blob_id, name, uploaded_by, created_at) values (@id, @instanceId, @taskId, @blob, @name, @me, @now)
@@ -385,8 +424,9 @@ public sealed partial class ProcessEngine
         {
             var name = await UserName(run, u, ct);
             if (await MakerCheckerBlocks(run, inst, task, u, ct)) throw new ApiException(403, "maker_checker", $"طبق اصل چهار چشم «{name}» نمی‌تواند این مرحله را انجام دهد.");
-            await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set assignee_id = @u, claimed_at = @now, delegated_from = null, updated_at = now() where id = @id",
-                new { id = task.Id, u, now = run.Now }, ct));
+            await run.C.ExecuteAsync(run.Tx.Cmd("""
+                update bpm.tasks set assignee_id = @u, claimed_at = @now, delegated_from = null, opened_at = null, opened_by = null, updated_at = now() where id = @id
+                """, new { id = task.Id, u, now = run.Now }, ct));
             await run.Participant(inst.Row.Id, u, "assignee");
             await run.Notify(u, "task.assigned", $"کار جدید: {task.Name}", input.Note ?? ProcessText.Case(inst.Row.Number), $"/tasks/{task.Id}", inst.Row.Id, task.Id);
         }
@@ -397,7 +437,7 @@ public sealed partial class ProcessEngine
             if (groups.Length == 0 && units.Length == 0) throw ApiException.BadRequest("انجام‌دهندهٔ جدید را انتخاب کنید.");
             await run.C.ExecuteAsync(run.Tx.Cmd("""
                 update bpm.tasks set assignee_id = null, claimed_at = null, delegated_from = null, candidate_users = '{}', candidate_groups = @groups,
-                  candidate_units = @units, candidate_roles = null, candidate_role_keys = '{}', updated_at = now()
+                  candidate_units = @units, candidate_roles = null, candidate_role_keys = '{}', opened_at = null, opened_by = null, updated_at = now()
                 where id = @id
                 """, new { id = task.Id, groups, units }, ct));
             await AffectCandidates(run, await LoadTask(run.Tx, task.Id, ct), ct);

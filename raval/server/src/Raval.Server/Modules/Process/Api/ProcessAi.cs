@@ -168,10 +168,12 @@ public sealed partial class ProcessAi(IAiGateway ai, Db db, SettingsService sett
 
     // ------------------------------------------------------------------------------------------ case summary
     /// <summary>A summary of the case for the person asking: its history and the case data they may read
-    /// (<see cref="Readable"/>) go to the model, and the summary comes back to them.</summary>
+    /// (<see cref="Readable"/>) go to the model, and the summary comes back to them (who has then read the case: a forward to
+    /// them can no longer be recalled, <see cref="ProcessEngine.MarkCaseOpened"/>).</summary>
     public async Task<object> Summarize(UserContext who, Guid instanceId, CancellationToken ct)
     {
         var (inst, p, rights) = await queries.Instance(who, instanceId, ct);
+        await engine.MarkCaseOpened(who, inst, p, ct);
         var timeline = await queries.Timeline(instanceId, ct);
         var initiator = inst.InitiatorId is { } ini ? await db.Scalar<string?>("select display_name from iam.users where id = @ini", new { ini }, ct) : null;
         var open = await db.Query<string>("select name from bpm.tasks where instance_id = @instanceId and status in ('open', 'waiting')", new { instanceId }, ct);

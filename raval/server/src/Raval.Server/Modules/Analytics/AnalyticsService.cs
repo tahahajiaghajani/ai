@@ -22,8 +22,10 @@ public sealed class ProcessRow
 
 public sealed record SeriesPoint(DateTime Start, string Key, string Label, double Value);
 
+/// <summary>The SLA-breach risk of one open task, with its case (number) and holder (null for a task waiting in a queue).</summary>
 public sealed record TaskRisk(Guid TaskId, string Level, string LevelLabel, double? Risk, double ElapsedHours, double? BudgetHours, double? ExpectedRemainingHours,
-    DateTime? ExpectedFinish, DateTime? DueAt, string Basis, int? Samples, string? ProcessName, string? Step, Guid? AssigneeId);
+    DateTime? ExpectedFinish, DateTime? DueAt, string Basis, int? Samples, string? ProcessName, string? Step, Guid? AssigneeId,
+    Guid InstanceId, string? Number, string? HolderName);
 
 /// <summary>
 /// Analytics on the engine's real data, always under the person's process row security: event log and mining,
@@ -211,6 +213,9 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
         public DateTime CreatedAt { get; set; }
         public DateTime? DueAt { get; set; }
         public Guid? AssigneeId { get; set; }
+        public Guid InstanceId { get; set; }
+        public string? Number { get; set; }
+        public string? AssigneeName { get; set; }
     }
 
     public static string LevelLabel(string level) => level switch
@@ -333,13 +338,13 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
             result.Add(new TaskRisk(t.Id, level, LevelLabel(level), risk is null ? null : Math.Round(risk.Value, 3), Math.Round(elapsed.Hours, 2),
                 budget is null ? null : Math.Round(budget.Value.Hours, 2), expected is null ? null : Math.Round((expected.Value.Working - elapsed.Working).TotalHours, 2),
                 expected is null ? null : cal.At(now, elapsed, expected.Value), t.DueAt, basis, monitor ? history.Count : null,
-                t.ProcessName, t.Name, t.AssigneeId));
+                t.ProcessName, t.Name, t.AssigneeId, t.InstanceId, t.Number, t.AssigneeName));
         }
         return result;
     }
 
-    /// <param name="limit">most tasks read (the oldest first); null reads them all</param>
-    private async Task<List<OpenTask>> VisibleTasks(ScopeContext sc, string extraWhere, object? extraArgs, int? limit, CancellationToken ct)
+    /// <param name="limit">most tasks read (the oldest first, or by <paramref name="orderBy"/>); null reads them all</param>
+    private async Task<List<OpenTask>> VisibleTasks(ScopeContext sc, string extraWhere, object? extraArgs, int? limit, CancellationToken ct, string orderBy = "t.created_at")
     {
         var scope = await Scope(sc, ct);
         var ps = new SqlParams("t");
@@ -348,10 +353,12 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
         if (extraArgs is not null) dp.AddDynamicParams(extraArgs);
         await using var c = await db.OpenAsync(ct);
         return (await c.QueryAsync<OpenTask>(new CommandDefinition($"""
-            select t.id, t.process_id, t.node_id, t.name, p.name as process_name, p.securable_id as process_securable, t.created_at, t.due_at, t.assignee_id
+            select t.id, t.process_id, t.node_id, t.name, p.name as process_name, p.securable_id as process_securable, t.created_at, t.due_at, t.assignee_id,
+                   t.instance_id, i.number, au.display_name as assignee_name
             from bpm.tasks t join bpm.instances i on i.id = t.instance_id join bpm.processes p on p.id = t.process_id
+            left join iam.users au on au.id = t.assignee_id
             where t.status = 'open' and ({scope.Predicate}) and {extraWhere}
-            order by t.created_at{(limit is { } n ? $" limit {n}" : "")}
+            order by {orderBy}{(limit is { } n ? $" limit {n}" : "")}
             """, dp, cancellationToken: ct))).ToList();
     }
 
@@ -379,14 +386,27 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
         return ((int)open, (int)breached, high);
     }
 
-    /// <summary>Risk of the given open tasks; tasks the person cannot see (or that are not open) are left out.</summary>
-    public async Task<List<TaskRisk>> SlaRisk(ScopeContext sc, IReadOnlyList<Guid> taskIds, CancellationToken ct)
+    /// <summary>Risk of the given open tasks (at most <paramref name="max"/> of them); tasks the person cannot see (or that are
+    /// not open) are left out.</summary>
+    public async Task<List<TaskRisk>> SlaRisk(ScopeContext sc, IReadOnlyList<Guid> taskIds, CancellationToken ct, int max = 500)
     {
         if (taskIds.Count == 0) return [];
-        var tasks = await VisibleTasks(sc, "t.id = any(@ids)", new { ids = taskIds.Distinct().Take(500).ToArray() }, 500, ct);
+        var tasks = await VisibleTasks(sc, "t.id = any(@ids)", new { ids = taskIds.Distinct().Take(max).ToArray() }, max, ct);
         var risks = await Risks(sc, tasks, clock.UtcNow, ct);
         var order = taskIds.Select((id, i) => (id, i)).GroupBy(x => x.id).ToDictionary(g => g.Key, g => g.First().i);
         return risks.OrderBy(r => order.GetValueOrDefault(r.TaskId, int.MaxValue)).ToList();
+    }
+
+    /// <summary>
+    /// Open tasks with a holder that are at high risk of missing their due time (still ahead) and whose holder has not been
+    /// told yet (<c>bpm.task_risk_alerts</c>), at most <paramref name="limit"/> read, the soonest due first.
+    /// </summary>
+    public async Task<List<TaskRisk>> NewHighRisks(ScopeContext sc, int limit, CancellationToken ct)
+    {
+        var now = clock.UtcNow;
+        var tasks = await VisibleTasks(sc, "t.assignee_id is not null and t.due_at > @hrNow and not exists (select 1 from bpm.task_risk_alerts ra where ra.task_id = t.id)",
+            new { hrNow = now }, limit, ct, "t.due_at, t.id");
+        return (await Risks(sc, tasks, now, ct)).Where(r => r.Level == "high").ToList();
     }
 
     /// <summary>Open tasks (optionally of one process) ordered by risk.</summary>

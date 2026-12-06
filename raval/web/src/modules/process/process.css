@@ -22,3 +22,16 @@
 .raval-task-row-unseen td:first-child { font-weight: 600; }
 .raval-rule-hit td { background: #f6ffed !important; }
 .raval-dmn-output { background: #fcfffa; }
+
+.raval-seal { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; word-break: break-all; }
+.raval-bulk-bar { margin-bottom: 8px; padding: 6px 10px; background: #e6f4ff; border-radius: 6px; width: 100%; }
+
+/* the printable case file */
+.raval-print { max-width: 960px; margin: 0 auto; background: #fff; }
+.raval-print-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 2px solid #1f4e8c; padding-bottom: 8px; margin-bottom: 16px; }
+.raval-print h4 { margin: 18px 0 8px; }
+.raval-print-table { width: 100%; border-collapse: collapse; margin-bottom: 8px; font-size: 13px; }
+.raval-print-table th, .raval-print-table td { border: 1px solid #d9d9d9; padding: 4px 8px; vertical-align: top; text-align: start; }
+.raval-print-table th { background: #fafafa; font-weight: 600; }
+.raval-print-foot { margin-top: 24px; font-size: 12px; color: #666; border-top: 1px solid #ddd; padding-top: 8px; }
+@media print { .raval-print { max-width: none; } .raval-print-table tr { break-inside: avoid; } }

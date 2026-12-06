@@ -4,7 +4,9 @@ import type { RavalModule } from "@/app/modules";
 import { KartablePage } from "./KartablePage";
 import { TaskPage } from "./TaskPage";
 import { CasesPage } from "./CasesPage";
+import { IncidentsPage } from "./IncidentsPage";
 import { InstancePage } from "./InstancePage";
+import { CasePrintPage } from "./CasePrintPage";
 import { ProcessList, ProcessPage } from "./ProcessesPage";
 import { StartPage } from "./StartPage";
 import { DesignerPage } from "./designer/DesignerPage";
@@ -26,7 +28,9 @@ export default {
     { path: "kartable", element: <KartablePage /> },
     { path: "tasks/:id", element: <TaskPage /> },
     { path: "cases", element: <CasesPage /> },
+    { path: "cases/incidents", element: <IncidentsPage /> },
     { path: "instances/:id", element: <InstancePage /> },
+    { path: "instances/:id/print", element: <CasePrintPage /> },
     { path: "processes", element: <ProcessList /> },
     { path: "processes/:id", element: <ProcessPage /> },
     { path: "processes/:id/design", element: <DesignerPage /> },

@@ -186,10 +186,57 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
 - **Kartable (Persian inbox):** folders current (assigned or claimable by me/my groups/units/roles), follow-up
   (cases I started or forwarded), done, drafts, group queues; actions on a task: complete with outcome
   (approve/reject/custom), claim/unclaim, **forward/refer** with a margin note kept in history, CC
-  (informational copy), **return** to previous step or initiator with reason, «در انتظار اطلاعات» that pauses
-  the SLA, add comment/attachments, delegate. Delegation (`iam.delegations`) honoured in candidate resolution;
-  audit "done by X on behalf of Y". **Maker-checker:** the initiator (and anyone who did an earlier step marked
-  exclusive) cannot complete an approval step when `SecuritySettings.MakerChecker` is on.
+  (informational copy), **return** with reason to the previous step, the initiator, or any earlier completed step
+  of the case's path (same scope, not a multi-instance step, before this step on the process's way forward — not a
+  side path's step such as a timer's reminder, not a later step a rework loop's earlier round did
+  (`ProcessModel.Precedes`) — and not into a parallel branch that has joined since; to the person who did it
+  there; the previous step is refused, not skipped, when it is not such a step; neither goes back while another
+  branch runs beside the task or waits for it at the join (`EngineRun.CanGoBack`), and one instance of a
+  multi-instance step returns nowhere — the task page offers only the returns the engine takes), «در انتظار اطلاعات» that pauses
+  the SLA, add comment/attachments, delegate.
+  Delegation (`iam.delegations`) honoured in candidate resolution; audit "done by X on behalf of Y".
+  **Maker-checker:** the initiator (and anyone who did an earlier step marked exclusive) cannot complete an
+  approval step when `SecuritySettings.MakerChecker` is on.
+- **Banking acts:** **initial («پاراف») and signature («امضا»)** of the task's holder, recorded in the task's
+  actions with the person, the time, the step and the seal of the case data they read (the saved form data as
+  they may read it, without their unsent draft, and the case's files): an HMAC-SHA-256 under a key derived from the
+  installation's master key, so the seal shown in the history and on the printout to people who read a value
+  masked gives nothing of it away (nobody can recompute it off the server); refused when the case changed
+  after the page was read (`seal_changed`) or the same act over the same seal exists (`already_sealed`). A
+  signature re-checks the person: the one-time code of their two-step sign-in, else their password (failures
+  count toward the account's lockout). **Bulk** complete (one outcome the selected steps share), forward (one
+  receiver and margin note) and initial over up to 100 selected tasks, each through the same engine call and
+  checks as the single action, with a result per task (`process.tasks_bulk` audits the whole). **Recall** of a
+  forward while its receiver (or a member of the queue it went to) has not opened, acted on (a bulk initial too)
+  or claimed it, nor read the case (its page, printout or summary) or written in it (`bpm.tasks.opened_at`,
+  `ProcessEngine.MarkCaseOpened`), back to the holder it replaced; a receiver the forward brought into the case
+  leaves it (unless another step of it is or was theirs) and is told with a link to their kartable. **Printable case file**: letterhead, Jalali dates, the
+  step's form, the steps, initials and signatures with their seals, the history and the files; every opening
+  is audited (`process.case_printed`).
+- **SLA risk where the work is done:** each open task of the current and group folders, and the task page, carries
+  the analytics module's prediction (`ITaskRisks`, under the person's process scope): the level, the probability of
+  missing the due time, the probable finish and its basis (the step's or the process's history, else the share of
+  the working budget spent). `risk=high` keeps the tasks predicted to miss their due time (high risk or past it),
+  `sort=risk` puts the riskiest first (past due, then the likeliest; at most 2000 tasks of a folder are read for
+  either, else 503 `risk_unavailable` without the analytics module). The first time a held task turns high-risk
+  (its due time still ahead) a job every 15 minutes (`analytics.sla-risk.alerts`, lane `reports`) tells its holder
+  and the holder's manager (`task.sla_risk`, once per task: `bpm.task_risk_alerts`); the manager only when they
+  may read the case. A task waiting in a queue is told to whoever takes it, if it is still at high risk then.
+- **Incidents across cases («خطاها»):** `GET /api/incidents` lists the incidents of the cases a person monitors
+  (`MonitorInstances` on the process with its row filters, or on a case with unique permissions), filtered by process,
+  step (of the chosen process), kind, age (`olderThanHours`), status (open, resolved, all) and a search over the case's
+  number and title and the error; the filters offer the processes of the incidents the person monitors and the steps and
+  kinds of the chosen process, each with its count. `POST /api/incidents/retry` and
+  `/api/incidents/cancel` (a reason required; each case cancelled once, and only for an incident still unresolved, checked
+  in the cancel's transaction: a stale selection never cancels a case that went on) take up to 100 selected incidents, each through
+  the engine call of the case page (`ManageInstances` on its case), with a result per incident; `process.incidents_bulk`
+  audits the whole. `incidents=true` on `/api/instances` keeps the cases with an unresolved incident. A raised incident
+  queues its process's notice (`bpm.incident-notice`, lane `engine`, one per process; `bpm.incident-notice-sweep` every
+  half hour queues what that missed): the people granted `MonitorInstances` on the process hear of the new incidents of
+  the cases they monitor (`process.incident`) — every monitor is weighed (up to 1000) before the notice is limited to 50
+  of those who monitor a case of them, the ones granted only some cases (a branch's monitor) first —, at most once every half hour per process
+  (`bpm.incident_notices`), each incident once (`bpm.incidents.noticed_at`), with the count and the latest case and
+  step — never the error text, which may go out by email or SMS.
 - **Assignment rules:** user, candidate group/unit/role, role in the initiator's unit / branch («رئیس شعبهٔ
   آغازگر»), direct manager of initiator / of previous assignee, manager chain up N levels, expression, lane
   default, round-robin, least-loaded, same as step X.
@@ -202,15 +249,19 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   task page (only the case data the requester may read, never a sensitive field). A case's data is read through the
   forms of every case of its call tree (a call activity hands the variables both ways): their sensitive and hidden
   fields hold in each case, also after such a form is deleted, for summaries and AI service tasks alike.
-- **API** (`/api/processes`, `/api/tasks`, `/api/instances`, `/api/decisions`): definitions CRUD, draft XML save,
+- **API** (`/api/processes`, `/api/tasks`, `/api/instances`, `/api/incidents`, `/api/decisions`): definitions CRUD, draft XML save,
   lint, publish, versions, start (with start form), instances list/detail (diagram highlight data, variables,
   history, tasks, incidents), cancel/suspend/resume/migrate/retry, kartable folders, task detail (form schema +
-  field states + data), task actions, decisions CRUD + test. The case page gives monitors the variables as the
+  field states + data, the seal, how a signature is confirmed, the steps it may return to, the SLA risk), task actions
+  (`/api/tasks/{id}/paraf|sign|recall`, `/api/tasks/bulk`), the case file (`/api/instances/{id}/print`),
+  the incidents across cases with bulk retry and cancel (`/api/incidents`), decisions CRUD + test. The case page gives monitors the variables as the
   case's forms let them read them (hidden fields left out, sensitive ones masked: `maskedVariables`), and a manager
   sets or removes only variables they read.
 - **Web:** workspace tab «فرایندها», designer (bpmn-js + properties), simple designer, start page, kartable
-  (nav «کارتابل», group work, with counts), task page, instance page (BPMN viewer with active/completed node
-  highlight, timeline), monitoring list, decision table editor, a home widget «کارهای من».
+  (nav «کارتابل», group work, with counts, bulk actions on selected tasks, recall from the follow-up folder, the risk
+  tag, «فقط پرریسک» and the sort «بیشترین ریسک مهلت»), task page (with «ریسک مهلت»), instance page (BPMN viewer with active/completed node highlight, timeline), the printable case file
+  (`/instances/:id/print`), monitoring list (with «فقط دارای خطا») and its «خطاها» (`/cases/incidents`), decision table
+  editor, a home widget «کارهای من».
 - Permissions: `StartProcess` to start, `DesignProcess` to model/publish, `MonitorInstances` to see all
   instances, `ManageInstances` for admin actions; participants (initiator, assignees, candidates, CC) see their
   cases; process securable per definition (child of the workspace); instances may have unique permissions.
@@ -379,7 +430,8 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   frequency/performance, variants, rework/loops, handovers between people/units, bottlenecks, conformance against
   the model's flows); forecasting (Holt-Winters/ETS with intervals) of case and task volumes; **SLA-breach risk**
   per open task (empirical remaining-time distribution per process+node, by business time) shown in the kartable
-  via an API the process module can call; workload per person/unit and assignment suggestion (least loaded,
+  and on the task page (`ITaskRisks`), with the notice to a task's holder and their manager the first time it turns
+  high-risk (`SlaRiskAlertJob`, every 15 minutes, once per task); workload per person/unit and assignment suggestion (least loaded,
   fastest historical handler); anomaly detection (robust z-score/MAD against the same weekday, and a Poisson tail)
   on daily metrics by the business calendar (`core.holidays`, working weekdays): an official holiday is neither an
   unusual day nor a day to compare with, the first working day after a holiday on a working weekday (the work it
@@ -391,7 +443,8 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
 - **API** `/api/reports` (catalogue, query, nl, CRUD, export, printed), `/api/dashboards`, `/api/analytics/*`.
 - **Web:** nav «گزارش‌ساز هوشمند» (insights): question box + generated chart + editable spec (manual builder:
   dataset, dimensions, measures, filters, chart type), save; dashboards and infographic pages; «تحلیل فرایند»
-  page (DFG/sankey, variants, bottlenecks, forecast, SLA risk, workload, insights).
+  page (DFG/sankey, variants, bottlenecks, forecast, SLA risk with the case, the holder and a link to the task,
+  workload, insights).
 
 ## 6. Identity, administration & notifications — owner: admin
 Server `Modules/Identity/**`, `Modules/Admin/**`, `Modules/Notifications/**`, web `web/src/modules/admin/**`,

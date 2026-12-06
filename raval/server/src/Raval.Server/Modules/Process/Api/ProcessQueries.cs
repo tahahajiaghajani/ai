@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Dapper;
 using Raval.Core.Access;
+using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Conditions;
 using Raval.Core.Data;
@@ -12,14 +13,31 @@ using Raval.Modules.Bpm.Model;
 
 namespace Raval.Modules.Bpm.Api;
 
-public sealed record KartableQuery(string? Folder, string? Queue, string? Q, Guid? ProcessId, bool? Overdue, string? State, int Page = 1, int PageSize = 30);
-/// <summary>A case list query; <c>From</c>/<c>To</c> without a zone (the days CasesPage sends) are Tehran's wall clock.</summary>
-public sealed record InstanceQuery(Guid? ProcessId, string? Status, string? Q, string? Sla, DateTime? From, DateTime? To, Guid? Initiator, bool? Mine, int Page = 1, int PageSize = 30);
+/// <summary>
+/// A kartable folder query. <c>Risk</c> = "high" keeps the tasks predicted to miss their due time (high risk or already
+/// past it); <c>Sort</c> = "risk" puts the riskiest first (both read the SLA-breach prediction, <see cref="ITaskRisks"/>).
+/// </summary>
+public sealed record KartableQuery(string? Folder, string? Queue, string? Q, Guid? ProcessId, bool? Overdue, string? State, int Page = 1, int PageSize = 30,
+    string? Risk = null, string? Sort = null);
+/// <summary>A case list query; <c>From</c>/<c>To</c> without a zone (the days CasesPage sends) are Tehran's wall clock;
+/// <c>Incidents</c> keeps the cases with an unresolved incident.</summary>
+public sealed record InstanceQuery(Guid? ProcessId, string? Status, string? Q, string? Sla, DateTime? From, DateTime? To, Guid? Initiator, bool? Mine, int Page = 1, int PageSize = 30,
+    bool? Incidents = null);
+
+/// <summary>
+/// The incidents list: <c>Status</c> open (default), resolved or all; <c>Kind</c> the engine's kind of failure (service,
+/// connector, expression …); <c>OlderThanHours</c> keeps those raised at least that long ago; <c>Q</c> searches the case
+/// number and title and the error.
+/// </summary>
+public sealed record IncidentQuery(Guid? ProcessId, string? NodeId, string? Kind, int? OlderThanHours, string? Status, string? Q, int Page = 1, int PageSize = 30);
 
 /// <summary>Read models of the module: kartable folders, case lists (security-trimmed), task and case details, timelines.</summary>
 public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine engine, ModelCache models, IServiceProvider services)
 {
     private IFormRecords? Forms => services.GetService<IFormRecords>();
+
+    /// <summary>Most tasks of a folder a filter or sort by risk reads (in the folder's own order).</summary>
+    public const int RiskScanLimit = 2000;
 
     // ====================================================================================== who am I (for SQL)
     public sealed record ActorScope(Guid UserId, Guid[] Groups, Guid[] Units, string[] RoleKeys, string[] GlobalRoles, Guid[]? Processes);
@@ -92,6 +110,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                {{OutcomeLabelSql("t", "t.outcome")}} as outcome_label,
                t.assignee_id, t.delegated_from, t.on_behalf_of, t.instance_id, t.process_id, t.node_id, t.escalation_level,
                jsonb_exists(coalesce(t.return_info, '{}'::jsonb), 'reason') as returned, t.draft_by is not null as has_draft, (t.assignee_id is null) as claimable,
+               case when jsonb_typeof(t.config->'outcomes') = 'array' then t.config->'outcomes' end as outcomes,
                i.number, i.title, i.status as instance_status, i.initiator_id, p.name as process_name, p.key as process_key,
                au.display_name as assignee_name, df.display_name as delegated_from_name, iu.display_name as initiator_name,
                case when t.assignee_id is not null and t.assignee_id <> @me then au.display_name end as acting_for
@@ -153,11 +172,76 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         }
         if (q.ProcessId is { } pid) { args.Add("pid", pid); where += " and t.process_id = @pid"; }
         if (q.Overdue == true) where += " and t.sla_status = 'breached'";
+        var open = folder is "current" or "group";
+        if (open && (q.Risk == "high" || q.Sort == "risk")) return await ByRisk(who, q, page, where, order, args, ct);
         args.Add("size", page.SafeSize);
         args.Add("offset", page.Offset);
         var items = await db.Rows($"{TaskSelect} where {where} order by {order} limit @size offset @offset", args, ct);
         var total = await db.Scalar<long>($"select count(*) from bpm.tasks t join bpm.instances i on i.id = t.instance_id join bpm.processes p on p.id = t.process_id where {where}", args, ct);
+        if (open) await AttachRisks(who, items, ct);
         return new Paged<JsonObject>(items, total, page.SafePage, page.SafeSize);
+    }
+
+    /// <summary>
+    /// A folder filtered to the tasks predicted to miss their due time and/or ordered by that risk (past due first, then the
+    /// likeliest; the folder's own order among equals): the risk of every matching task is read (at most
+    /// <see cref="RiskScanLimit"/> of them, in the folder's order), then the page is cut.
+    /// </summary>
+    private async Task<object> ByRisk(UserContext who, KartableQuery q, PageQuery page, string where, string order, DynamicParameters args, CancellationToken ct)
+    {
+        var risks = services.GetService<ITaskRisks>() ?? throw new ApiException(503, "risk_unavailable", "پیش‌بینی ریسک مهلت در دسترس نیست.");
+        var ids = (await db.Query<Guid>(
+            $"select t.id from bpm.tasks t join bpm.instances i on i.id = t.instance_id join bpm.processes p on p.id = t.process_id where {where} order by {order} limit {RiskScanLimit}",
+            args, ct)).ToList();
+        var tags = await risks.Of(who, ids, ct);
+        IEnumerable<Guid> chosen = ids;
+        if (q.Risk == "high") chosen = chosen.Where(id => tags.TryGetValue(id, out var r) && r.Level is "high" or "breached");
+        if (q.Sort == "risk") chosen = chosen.OrderByDescending(id => tags.TryGetValue(id, out var r) ? RiskRank(r) : -2); // a stable sort
+        var all = chosen.ToList();
+        var pageIds = all.Skip(page.Offset).Take(page.SafeSize).ToArray();
+        args.Add("pageIds", pageIds);
+        var rows = pageIds.Length == 0 ? [] : await db.Rows($"{TaskSelect} where t.id = any(@pageIds)", args, ct);
+        var at = pageIds.Select((id, n) => (id, n)).ToDictionary(x => x.id, x => x.n);
+        var items = rows.OrderBy(r => at[r["id"]!.GetValue<Guid>()]).ToList();
+        Attach(items, tags);
+        return new Paged<JsonObject>(items, all.Count, page.SafePage, page.SafeSize);
+    }
+
+    /// <summary>Past due first, then by the probability of missing the due time; a task without a prediction last.</summary>
+    public static double RiskRank(TaskRiskTag r) => r.Level == "breached" ? 2 : r.Risk ?? -1;
+
+    /// <summary>
+    /// The SLA-breach prediction on the open tasks of a kartable page. It is extra: when it cannot be read the page is shown
+    /// without it.
+    /// </summary>
+    private async Task AttachRisks(UserContext who, List<JsonObject> items, CancellationToken ct)
+    {
+        if (services.GetService<ITaskRisks>() is not { } risks) return;
+        var open = items.Where(x => x["status"]?.GetValue<string>() == "open").Select(x => x["id"]!.GetValue<Guid>()).ToList();
+        if (open.Count == 0) return;
+        try { Attach(items, await risks.Of(who, open, ct)); }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            services.GetService<ILogger<ProcessQueries>>()?.LogWarning(e, "the SLA-breach risk of kartable tasks could not be read");
+        }
+    }
+
+    private static void Attach(List<JsonObject> items, IReadOnlyDictionary<Guid, TaskRiskTag> tags)
+    {
+        foreach (var x in items)
+            if (tags.TryGetValue(x["id"]!.GetValue<Guid>(), out var r)) x["risk"] = System.Text.Json.JsonSerializer.SerializeToNode(r, Json.Options);
+    }
+
+    /// <summary>The prediction for one open task (the task page), or null.</summary>
+    private async Task<TaskRiskTag?> RiskOf(UserContext who, TaskRow task, CancellationToken ct)
+    {
+        if (task.Status != "open" || services.GetService<ITaskRisks>() is not { } risks) return null;
+        try { return (await risks.Of(who, [task.Id], ct)).GetValueOrDefault(task.Id); }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            services.GetService<ILogger<ProcessQueries>>()?.LogWarning(e, "the SLA-breach risk of task {Task} could not be read", task.Id);
+            return null;
+        }
     }
 
     private async Task<object> FollowUp(Guid me, KartableQuery q, PageQuery page, CancellationToken ct)
@@ -183,7 +267,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                    (select string_agg(distinct t.name, '، ') from bpm.tasks t where t.instance_id = i.id and t.status in ('open', 'waiting')) as current_steps,
                    (select string_agg(distinct u.display_name, '، ') from bpm.tasks t join iam.users u on u.id = t.assignee_id
                      where t.instance_id = i.id and t.status in ('open', 'waiting')) as current_assignees,
-                   array(select distinct pp.role from bpm.participants pp where pp.instance_id = i.id and pp.user_id = @me) as my_roles
+                   array(select distinct pp.role from bpm.participants pp where pp.instance_id = i.id and pp.user_id = @me) as my_roles,
+                   case when i.status = 'active' then (select t.id from bpm.tasks t where t.instance_id = i.id and {ProcessEngine.RecallableSql("t", "me")} limit 1) end as recall_task_id
             from bpm.instances i join bpm.processes p on p.id = i.process_id
             where {where} order by i.started_at desc limit @size offset @offset
             """, args, ct);
@@ -282,37 +367,56 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             $"exists (select 1 from bpm.participants pp where pp.instance_id = {i}.id and pp.user_id = @vme)",
             $"exists (select 1 from bpm.tasks vt where vt.instance_id = {i}.id and vt.status in ('open', 'waiting') and {ActorSql(await Actors(who, ct), args, "vt", prefix: "v")})",
         };
+        parts.AddRange(await GrantedInstances(who, args, i, processId, Perm.MonitorInstances, "v", ct));
+        return "(" + string.Join(" or ", parts) + ")";
+    }
+
+    /// <summary>
+    /// The cases a person holds <paramref name="perm"/> on (MonitorInstances, ManageInstances): through the process (all its
+    /// cases, or those its row filters let through) or the case's own ACL (unique permissions). SQL over the instance alias
+    /// <paramref name="i"/>; "true" for the system, "false" for no case. <paramref name="prefix"/> names its parameters.
+    /// </summary>
+    public async Task<string> GrantedInstancesSql(UserContext who, DynamicParameters args, string i, Guid? processId, Perm perm, string prefix, CancellationToken ct)
+    {
+        if (who.IsSystem) return "true";
+        var parts = await GrantedInstances(who, args, i, processId, perm, prefix, ct);
+        return parts.Count == 0 ? "false" : "(" + string.Join(" or ", parts) + ")";
+    }
+
+    private async Task<List<string>> GrantedInstances(UserContext who, DynamicParameters args, string i, Guid? processId, Perm perm, string prefix, CancellationToken ct)
+    {
+        var parts = new List<string>();
         var processes = await db.Query<(Guid Id, Guid SecurableId)>("select id, securable_id from bpm.processes where (@processId::uuid is null or id = @processId)", new { processId }, ct);
         var all = new List<Guid>();
         var n = 0;
         foreach (var p in processes)
         {
-            var rows = await access.Rows(who, p.SecurableId, Perm.MonitorInstances, ct);
+            var rows = await access.Rows(who, p.SecurableId, perm, ct);
             if (!rows.Allowed) continue;
             if (rows.All) { all.Add(p.Id); continue; }
             var ctx = rows.Principals!.Context(who.Ip);
             var filters = new List<string>();
             foreach (var f in rows.Filters)
             {
-                var compiler = new ConditionSql(name => InstanceColumn(i, name), ctx, args, $"rf{n++}_");
+                var compiler = new ConditionSql(name => InstanceColumn(i, name), ctx, args, $"{prefix}rf{n++}_");
                 filters.Add(compiler.Compile(f));
             }
-            args.Add($"vp{n}", p.Id);
-            parts.Add($"({i}.process_id = @vp{n} and {i}.securable_id is null and ({string.Join(" or ", filters)}))");
+            args.Add($"{prefix}p{n}", p.Id);
+            parts.Add($"({i}.process_id = @{prefix}p{n} and {i}.securable_id is null and ({string.Join(" or ", filters)}))");
             n++;
         }
         if (all.Count > 0)
         {
-            args.Add("vall", all.ToArray());
-            parts.Add($"({i}.process_id = any(@vall) and {i}.securable_id is null)");
+            args.Add($"{prefix}all", all.ToArray());
+            parts.Add($"({i}.process_id = any(@{prefix}all) and {i}.securable_id is null)");
         }
-        var acls = await access.AclIdsWith(who, Perm.MonitorInstances, ct);
+        var acls = await access.AclIdsWith(who, perm, ct);
         if (acls.Count > 0)
         {
-            args.Add("vacls", acls.ToArray());
-            parts.Add($"({i}.securable_id is not null and exists (select 1 from iam.securables s where s.id = {i}.securable_id and s.acl_id = any(@vacls)))");
+            args.Add($"{prefix}acls", acls.ToArray());
+            parts.Add($"({i}.securable_id is not null and exists (select 1 from iam.securables s where s.id = {i}.securable_id and s.acl_id = any(@{prefix}acls)))");
         }
-        return "(" + string.Join(" or ", parts) + ")";
+        return parts;
     }
 
     /// <summary>Instance fields for row filters: columns by name, anything else a variable — its jsonb (Json kind), so the
@@ -348,6 +452,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         if (q.To is { } to) { args.Add("to", TehranClock.Instant(to)); where.Add("i.started_at < @to"); }
         if (q.Initiator is { } init) { args.Add("init", init); where.Add("i.initiator_id = @init"); }
         if (q.Mine == true && who.User is { } u) { args.Add("mine", u.Id); where.Add("exists (select 1 from bpm.participants mp where mp.instance_id = i.id and mp.user_id = @mine)"); }
+        if (q.Incidents == true) where.Add("exists (select 1 from bpm.incidents ix where ix.instance_id = i.id and ix.resolved_at is null)");
         if (!string.IsNullOrWhiteSpace(q.Q))
         {
             args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(ProcessText.StripBidi(q.Q).Trim()) + "%");
@@ -368,6 +473,68 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             """, args, ct);
         var total = await db.Scalar<long>($"select count(*) from bpm.instances i where {sql}", args, ct);
         return new Paged<JsonObject>(items, total, page.SafePage, page.SafeSize);
+    }
+
+    // ====================================================================================== incidents across cases
+    /// <summary>
+    /// The incidents of the cases the person monitors (MonitorInstances on the process, its row filters, or on the case's own
+    /// ACL — taking part in a case is not monitoring it), newest first, with whether they may manage each case (retry,
+    /// cancel), and what the filters offer: the processes of the incidents they monitor, and the steps and kinds of the
+    /// chosen process's (all of them, so a chosen one stays on offer), each with its count under the status filter.
+    /// </summary>
+    public async Task<object> Incidents(UserContext who, IncidentQuery q, CancellationToken ct)
+    {
+        var page = new PageQuery(q.Page, q.PageSize);
+        var args = new DynamicParameters();
+        var monitored = await GrantedInstancesSql(who, args, "i", q.ProcessId, Perm.MonitorInstances, "m", ct);
+        var status = (q.Status ?? "open") switch
+        {
+            "open" => "x.resolved_at is null",
+            "resolved" => "x.resolved_at is not null",
+            "all" => "true",
+            _ => throw ApiException.BadRequest("وضعیت خطا شناخته نیست."),
+        };
+        var where = new List<string> { monitored, status };
+        if (q.ProcessId is { } pid) { args.Add("pid", pid); where.Add("i.process_id = @pid"); }
+        if (!string.IsNullOrWhiteSpace(q.NodeId)) { args.Add("node", q.NodeId.Trim()); where.Add("x.node_id = @node"); }
+        if (!string.IsNullOrWhiteSpace(q.Kind)) { args.Add("kind", q.Kind.Trim()); where.Add("coalesce(x.kind, 'node') = @kind"); }
+        // the database's clock, as the incident's own time is (bpm.incidents.created_at)
+        if (q.OlderThanHours is > 0 and var hours) { args.Add("olderThan", hours); where.Add("x.created_at <= now() - make_interval(hours => @olderThan)"); }
+        if (!string.IsNullOrWhiteSpace(q.Q))
+        {
+            args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(ProcessText.StripBidi(q.Q).Trim()) + "%");
+            where.Add("core.fa_normalize(coalesce(i.number, '') || ' ' || coalesce(i.title, '') || ' ' || x.error) like @q");
+        }
+        var manage = await GrantedInstancesSql(who, args, "i", q.ProcessId, Perm.ManageInstances, "g", ct);
+        args.Add("size", page.SafeSize);
+        args.Add("offset", page.Offset);
+        var sql = string.Join(" and ", where);
+        const string From = "bpm.incidents x join bpm.instances i on i.id = x.instance_id join bpm.processes p on p.id = i.process_id";
+        var items = await db.Rows($"""
+            select x.id, x.instance_id, x.node_id, coalesce(x.kind, 'node') as kind, x.error, x.attempts, x.created_at, x.resolved_at,
+                   ru.display_name as resolved_by_name, i.number, i.title, i.status as instance_status, p.id as process_id, p.name as process_name,
+                   (select a.node_name from bpm.activity_log a where a.instance_id = x.instance_id and a.node_id = x.node_id order by a.id desc limit 1) as node_name,
+                   {manage} as can_manage
+            from {From} left join iam.users ru on ru.id = x.resolved_by
+            where {sql} order by x.created_at desc, x.id desc limit @size offset @offset
+            """, args, ct);
+        var total = await db.Scalar<long>($"select count(*) from {From} where {sql}", args, ct);
+        // what the filters offer: the processes across all the person monitors (not only the chosen one), the steps and
+        // kinds of the chosen process; of any status, counted under the status filter
+        var everywhere = q.ProcessId is null ? monitored : await GrantedInstancesSql(who, args, "i", null, Perm.MonitorInstances, "f", ct);
+        var processes = await db.Rows($"""
+            select p.id, p.name, count(*) filter (where {status}) as count from {From} where {everywhere} group by p.id, p.name order by p.name
+            """, args, ct);
+        var chosen = q.ProcessId is null ? monitored : $"{monitored} and i.process_id = @pid";
+        var nodes = q.ProcessId is null ? [] : await db.Rows($"""
+            select x.node_id, max((select a.node_name from bpm.activity_log a where a.instance_id = x.instance_id and a.node_id = x.node_id order by a.id desc limit 1)) as node_name,
+                   count(*) filter (where {status}) as count
+            from {From} where {chosen} group by x.node_id order by 2, 1
+            """, args, ct);
+        var kinds = await db.Rows($"""
+            select coalesce(x.kind, 'node') as kind, count(*) filter (where {status}) as count from {From} where {chosen} group by 1 order by 1
+            """, args, ct);
+        return new { items, total, page = page.SafePage, pageSize = page.SafeSize, facets = new { processes, nodes, kinds } };
     }
 
     // ====================================================================================== single case rights
@@ -407,7 +574,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             order by a.id
             """, new { instanceId }, ct);
         var actions = await db.Rows("""
-            select 'action' as type, a.id::text as key, a.action, a.note, a.data, a.created_at as at, a.task_id, t.name as task_name,
+            select 'action' as type, a.id::text as key, a.action, a.note, a.data - 'before' as data, a.created_at as at, a.task_id, t.name as task_name,
                    u.display_name as actor_name, tu.display_name as target_name, ob.display_name as on_behalf_of_name
             from bpm.task_actions a
             left join bpm.tasks t on t.id = a.task_id
@@ -450,51 +617,42 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         var model = await models.Get(inst.VersionId, ct: ct);
         var contribute = rights.View;
 
-        // form: schema + field states + data
+        // the page shows the case: a forward of this task (or of another of the case) to the reader can no longer be recalled
+        await engine.MarkCaseOpened(who, inst, p, ct);
+
+        // form: schema + field states + data. Every viewer of the case reaches this page (CC, candidates, monitors): the data
+        // is read the way the record page reads it (sensitive values masked without ViewSensitive, fields hidden for the
+        // person removed), and fields this step hides are not sent at all — hiding them is not left to the browser
         object? form = null;
-        if (task.FormKey is not null)
-        {
-            var mode = task.Config?["formMode"].S() ?? "case";
-            var recordId = mode == "case" ? inst.RecordId : task.RecordId;
-            JsonObject? schema = null;
-            Dictionary<string, string>? states = null;
-            JsonObject data;
-            IReadOnlyList<FormField>? fields = null;
-            if (Forms is { } forms && task.FormId is { } fid && await forms.GetForm(fid, task.FormVersion, ct) is { } def)
-            {
-                schema = def.Schema;
-                fields = forms.Fields(def.Schema);
-                states = ProcessEngine.EffectiveStates(task.FieldStates, task.Config?["defaultFieldState"].S(), fields);
-            }
-            else states = ProcessEngine.EffectiveStates(task.FieldStates, null, null);
-            var ownDraft = task.DraftBy == me && task.Data is not null;
-            if (ownDraft) data = task.Data!;
-            else if (recordId is { } rid && Forms is { } f2 && await f2.GetRecordData(rid, ct) is { } rec) data = rec;
-            else if (task.Status is "completed" && task.Data is { } done) data = done;
-            else
-            {
-                data = [];
-                foreach (var (k, v) in inst.Variables)
-                    if (k is not ("tasks" or "outcome") && (fields is null || fields.Any(x => x.Key == k))) data[k] = v?.DeepClone();
-            }
-            // every viewer of the case reaches this page (CC, candidates, monitors): the data is read the way the record page
-            // reads it (sensitive values masked without ViewSensitive, fields hidden for the person removed), and fields
-            // this step hides are not sent at all — hiding them is not left to the browser
-            if (!ownDraft && Forms is { } f3 && task.FormId is { } formId) data = await f3.ForReader(who, formId, task.FormVersion, recordId, data, ct);
-            if (states is not null)
-                foreach (var (k, st) in states)
-                    if (st == "hidden") data.Remove(k);
+        var reading = await engine.ReadTask(who, task, inst, withDraft: true, ct);
+        if (reading is { } r)
             form = new
             {
-                formId = task.FormId, formKey = task.FormKey, version = task.FormVersion, mode, schema, fieldStates = ProcessEngine.StatesJson(states), data, recordId,
-                readOnly = !holder || task.Status != "open", available = schema is not null || Forms is null,
+                formId = task.FormId, formKey = task.FormKey, version = task.FormVersion, r.Mode, r.Schema, fieldStates = ProcessEngine.StatesJson(r.States), r.Data, r.RecordId,
+                readOnly = !holder || task.Status != "open", available = r.Schema is not null || Forms is null,
             };
-        }
-        // the same previous step the engine would return to, offered only when returning there cannot strand the case
+        // the seal of what the holder reads here (their unsent draft aside): initials and signatures are given over it (keyed
+        // by the installation's master key: without one nothing is sealed)
+        var attest = holder && task.Status == "open" && inst.Status == "active" && engine.CanSeal;
+        var seal = attest ? await engine.SealOf(who, task, inst, ct, reading is { OwnDraft: false } ? reading : null) : null;
+        var signWith = attest ? await AuthModule.ReauthenticateWith(me, services, ct) : null;
+        // the same previous step the engine would return to, offered only when it comes before this step on the way forward and
+        // returning there cannot strand the case (ProcessModel.IsReturnTarget, as the engine checks it)
         var previous = holder ? await db.One<(string? NodeId, Guid? By)>(EngineRun.PreviousStepSql, new { i = inst.Id, created = task.CreatedAt, id = task.Id }, ct) : default;
         var hasPrevious = previous.NodeId is { } prevId && previous.By is not null && model.Nodes.TryGetValue(prevId, out var prevNode)
-            && model.Nodes.TryGetValue(task.NodeId, out var here) && prevNode.Scope == here.Scope && model.CanReturn(prevId, task.NodeId);
+            && model.Nodes.TryGetValue(task.NodeId, out var here) && prevNode.Scope == here.Scope && model.IsReturnTarget(prevId, task.NodeId);
         var regular = task.Kind is not ("info" or "rework");
+        // the returns the engine takes from here: none from one instance of a multi-instance step, and to an earlier step only
+        // while no parallel branch or side path runs beside this one (EngineRun.CanGoBack)
+        var mayReturn = holder && task.Status == "open" && regular && task.ActionAllowed("return");
+        var live = mayReturn
+            ? (await db.Query<TokenRow>($"select {TokenRow.Columns} from bpm.tokens where instance_id = @i and status in ('active', 'waiting')", new { i = inst.Id }, ct)).ToList()
+            : [];
+        var token = live.FirstOrDefault(x => x.Id == task.TokenId);
+        var goBack = token is not null && EngineRun.CanGoBack(token, live);
+        var returnSteps = goBack
+            ? EngineRun.ReturnTargets(model, task, await db.Query<ReturnTargetRow>(EngineRun.ReturnTargetsSql, new { i = inst.Id, created = task.CreatedAt, id = task.Id }, ct))
+            : [];
         var actions = new
         {
             complete = holder && task.Status == "open" && inst.Status == "active",
@@ -503,14 +661,18 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             forward = task.Status == "open" && regular && (holder && task.ActionAllowed("forward") || rights.Manage),
             cc = task.Open && (holder && task.ActionAllowed("cc") || rights.Manage),
             @delegate = task.Status == "open" && regular && holder && task.ActionAllowed("delegate"),
-            returnPrevious = task.Status == "open" && regular && holder && task.ActionAllowed("return") && hasPrevious,
-            returnInitiator = task.Status == "open" && regular && holder && task.ActionAllowed("return") && inst.InitiatorId is not null,
+            returnPrevious = goBack && hasPrevious,
+            returnInitiator = token is { IsMiChild: false } && inst.InitiatorId is not null,
+            returnStep = returnSteps.Count > 0,
             requestInfo = task.Status == "open" && regular && holder && task.ActionAllowed("requestInfo"),
             cancelInfo = task.Status == "waiting" && holder,
             saveDraft = task.Status == "open" && holder && task.FormKey is not null,
             comment = contribute,
             attach = contribute,
             reassign = task.Open && rights.Manage,
+            paraf = attest,
+            sign = attest && signWith is not null,
+            recall = task.Status == "open" && inst.Status == "active" && await engine.CanRecall(me, task.Id, ct),
         };
         var node = model.Nodes.GetValueOrDefault(task.NodeId);
         var names = await db.Rows("""
@@ -552,9 +714,65 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             actions,
             makerChecker = blocked ? ProcessEngine.MakerCheckerMessage : null,
             canAct = holder,
+            risk = await RiskOf(who, task, ct),
+            seal,
+            signWith,
+            returnSteps = returnSteps.Select(x => new { x.NodeId, x.Name, x.ByName, x.CompletedAt }),
             infoRequests = info,
             history = await Timeline(inst.Id, ct),
             attachments = await Attachments(inst.Id, ct),
+        };
+    }
+
+    // ====================================================================================== printable case file
+    /// <summary>
+    /// The case file to print («نسخهٔ چاپی پرونده»), for anyone who may see the case: its header, the form data as the person
+    /// reads it on the given step's page (else on the latest step with a form; monitors without one get the case data as the
+    /// case page shows it to them), the steps, the history, every initial and signature (person, time, step, seal) and the
+    /// files. Printing is audited; a forward to the reader can no longer be recalled (<see cref="ProcessEngine.MarkCaseOpened"/>).
+    /// </summary>
+    public async Task<object> CaseFile(UserContext who, Guid id, Guid? taskId, AuditService audit, CancellationToken ct)
+    {
+        var (inst, p, rights) = await Instance(who, id, ct);
+        await engine.MarkCaseOpened(who, inst, p, ct);
+        var formTask = taskId is { } tid
+            ? await db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where id = @tid and instance_id = @id", new { tid, id }, ct) ?? throw ApiException.NotFound("کار پیدا نشد.")
+            : await db.One<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where instance_id = @id and form_key is not null and kind <> 'info' order by created_at desc, id desc limit 1", new { id }, ct);
+        var reading = formTask is null ? null : await engine.ReadTask(who, formTask, inst, withDraft: false, ct);
+        var caseData = reading is null && rights.Monitor ? await engine.ReadCase(who, inst, inst.Variables, ct) : null;
+        var tasks = await db.Rows($"""
+            select t.id, t.name, t.kind, t.status, t.node_id, t.created_at, t.completed_at, t.due_at, t.sla_status, t.outcome, {OutcomeLabelSql("t", "t.outcome")} as outcome_label,
+                   t.comment, au.display_name as assignee_name, cu.display_name as completed_by_name, ob.display_name as on_behalf_of_name
+            from bpm.tasks t left join iam.users au on au.id = t.assignee_id left join iam.users cu on cu.id = t.completed_by left join iam.users ob on ob.id = t.on_behalf_of
+            where t.instance_id = @id and t.kind <> 'info' order by t.created_at, t.id
+            """, new { id }, ct);
+        var signatures = await db.Rows("""
+            select a.id, a.action, a.created_at as at, a.note, a.data->>'seal' as seal, a.data->>'method' as method, coalesce((a.data->>'bulk')::boolean, false) as bulk,
+                   coalesce(a.data->>'step', t.name) as step, u.display_name as actor_name, ob.display_name as on_behalf_of_name
+            from bpm.task_actions a left join bpm.tasks t on t.id = a.task_id left join iam.users u on u.id = a.actor_id left join iam.users ob on ob.id = a.on_behalf_of
+            where a.instance_id = @id and a.action in ('paraf', 'sign') order by a.created_at, a.id
+            """, new { id }, ct);
+        var initiator = inst.InitiatorId is { } ini ? await db.Scalar<string?>("select display_name from iam.users where id = @ini", new { ini }, ct) : null;
+        await audit.Write(who, "process.case_printed", "instance", id.ToString(), new { inst.Number, task = formTask?.Id }, p.WorkspaceId, ct: ct);
+        return new
+        {
+            instance = new
+            {
+                inst.Id, inst.Number, inst.Title, inst.Status, inst.BusinessKey, inst.StartedAt, inst.EndedAt, inst.EndReason, inst.DueAt, inst.SlaStatus,
+                initiatorName = initiator, process = new { p.Id, p.Key, p.Name },
+            },
+            form = reading is null ? null : new
+            {
+                taskId = formTask!.Id, taskName = formTask.Name, formId = formTask.FormId, version = formTask.FormVersion, reading.Schema,
+                fieldStates = ProcessEngine.StatesJson(reading.States), reading.Data,
+            },
+            variables = caseData?.Data,
+            tasks,
+            history = await Timeline(id, ct),
+            signatures,
+            attachments = await Attachments(id, ct),
+            printedBy = who.DisplayName,
+            printedAt = DateTime.UtcNow,
         };
     }
 
@@ -577,6 +795,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
     public async Task<object> InstanceDetail(UserContext who, Guid id, CancellationToken ct)
     {
         var (inst, p, rights) = await Instance(who, id, ct);
+        // the reader sees the whole case: a forward of a task of it to them can no longer be recalled
+        await engine.MarkCaseOpened(who, inst, p, ct);
         var version = await db.One<(int Version, string Xml)>("select version, bpmn_xml from bpm.process_versions where id = @v", new { v = inst.VersionId }, ct);
         version.Xml = await XmlFor(who, access, p, inst.VersionId, version.Xml, ct);
         var activity = (await db.Query<(string NodeId, bool Ended, string? Outcome)>("""

@@ -12,7 +12,7 @@ namespace Raval.Modules.Bpm;
 /// <summary>
 /// Process engine & Kartable: BPMN 2.0 models (bpmn-js + the raval extension), the token engine, decision tables,
 /// business calendar and SLA, connectors, the Persian kartable and the AI helpers of processes.
-/// Endpoints: /api/processes, /api/instances, /api/tasks, /api/kartable, /api/decisions.
+/// Endpoints: /api/processes, /api/instances, /api/tasks, /api/kartable, /api/incidents, /api/decisions.
 /// </summary>
 public sealed class ProcessModule : IModule
 {
@@ -50,6 +50,9 @@ public sealed class ProcessModule : IModule
         services.AddJobHandler<SignalJob>();
         services.AddJobHandler<SlaJob>();
         services.AddJobHandler<TimerStartJob>();
+        services.AddJobHandler<IncidentNoticeJob>();
+        services.AddJobHandler<IncidentNoticeSweepJob>();
+        services.AddRecurringJob(IncidentNoticeSweepJob.KindName, Lanes.System, IncidentNoticeJob.Every);
     }
 
     public void MapEndpoints(IEndpointRouteBuilder api)
@@ -58,6 +61,8 @@ public sealed class ProcessModule : IModule
         InstanceEndpoints.Map(api);
         TaskEndpoints.Map(api);
         KartableEndpoints.Map(api);
+        KartableActions.Map(api);
+        IncidentEndpoints.Map(api);
         DecisionEndpoints.Map(api);
         ConnectionEndpoints.Map(api);
     }

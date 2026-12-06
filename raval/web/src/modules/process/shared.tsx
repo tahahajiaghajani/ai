@@ -1,12 +1,12 @@
 // Labels, tags and small pieces shared by the pages of the process module.
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useBlocker, type BlockerFunction } from "react-router";
-import { App, Button, Empty, Input, List, Modal, Tag, Timeline, Typography, Upload, message } from "antd";
+import { App, Button, Empty, Input, List, Modal, Tag, Timeline, Tooltip, Typography, Upload, message } from "antd";
 import { PaperClipOutlined, UploadOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
-import type { Attachment, DecisionRecord, TimelineEntry } from "./api";
+import type { Attachment, DecisionRecord, TaskRiskTag, TimelineEntry } from "./api";
 import "./process.css";
 
 export const INSTANCE_STATUS: Record<string, { label: string; color: string }> = {
@@ -38,8 +38,20 @@ export const SLA: Record<string, { label: string; color: string }> = {
 export const ACTION_LABEL: Record<string, string> = {
   claim: "برداشت کار", unclaim: "رها کردن کار", forward: "ارجاع", delegate: "تفویض", cc: "رونوشت", return: "برگشت",
   request_info: "درخواست اطلاعات", answer_info: "پاسخ درخواست اطلاعات", resume: "ادامهٔ کار", reassign: "واگذاری دوباره",
-  escalate: "تشدید", remind: "یادآوری",
+  escalate: "تشدید", remind: "یادآوری", paraf: "پاراف", sign: "امضا", recall: "بازپس‌گیری ارجاع",
 };
+
+/** How a signature was confirmed. */
+export const SIGN_METHOD: Record<string, string> = { password: "با گذرواژه", code: "با کد یک‌بارمصرف" };
+
+/** The seal (HMAC-SHA-256 keyed by the server) of the case data an initial or a signature was given over: its start, the whole of it on hover. */
+export function SealText({ seal, full }: { seal: string; full?: boolean }) {
+  return (
+    <bdi dir="ltr" className="raval-seal" title={seal}>
+      {full ? seal : `${seal.slice(0, 16)}…`}
+    </bdi>
+  );
+}
 
 export const NODE_LABEL: Record<string, string> = {
   startEvent: "شروع", endEvent: "پایان", userTask: "کار کاربر", manualTask: "کار دستی", serviceTask: "کار سرویس", scriptTask: "اسکریپت",
@@ -99,6 +111,40 @@ export function SlaTag({ status, dueAt }: { status?: string; dueAt?: string | nu
   );
 }
 
+/** What an SLA-breach prediction rests on. */
+export const RISK_BASIS: Record<string, string> = {
+  step: "سابقهٔ همین مرحله",
+  process: "سابقهٔ همین فرایند",
+  heuristic: "زمان کاری سپری‌شده از مهلت",
+  overdue: "گذشته از مهلت",
+  none: "بی‌مهلت",
+};
+const RISK_COLOR: Record<string, string> = { low: "green", medium: "gold", high: "volcano", breached: "red" };
+
+/** «احتمال گذشتن از مهلت ۷۲٪ · پایان محتمل … · مبنا: سابقهٔ همین مرحله (۴۰ کار پیشین)» */
+export function riskDetails(r: TaskRiskTag): string {
+  const parts: string[] = [];
+  if (r.risk != null && r.level !== "breached") parts.push(`احتمال گذشتن از مهلت ${faNum(Math.round(r.risk * 100))}٪`);
+  if (r.expectedFinish) parts.push(`پایان محتمل ${formatJalali(r.expectedFinish, true)}`);
+  parts.push(`مبنا: ${RISK_BASIS[r.basis] ?? r.basis}${r.samples != null ? ` (${faNum(r.samples)} کار پیشین)` : ""}`);
+  return parts.join(" · ");
+}
+
+/**
+ * The predicted SLA-breach risk of an open task (low, medium or high, with its probability); the probable finish and the
+ * basis on hover. Nothing for a task without a due time or past it (the SLA tag says so).
+ */
+export function SlaRiskTag({ risk }: { risk?: TaskRiskTag | null }) {
+  if (!risk || risk.level === "none" || risk.level === "breached") return null;
+  return (
+    <Tooltip title={riskDetails(risk)}>
+      <Tag color={RISK_COLOR[risk.level]} data-risk={risk.level}>
+        {risk.levelLabel}{risk.risk != null ? ` · ${faNum(Math.round(risk.risk * 100))}٪` : ""}
+      </Tag>
+    </Tooltip>
+  );
+}
+
 export function DateText({ value, withTime = true }: { value?: string | null; withTime?: boolean }) {
   if (!value) return <span className="muted">—</span>;
   return <span title={formatJalali(value, true)}>{formatJalali(value, withTime)}</span>;
@@ -148,18 +194,32 @@ export function CaseTimeline({ items }: { items: TimelineEntry[] }) {
             </>
           );
         } else if (e.type === "action") {
-          color = e.action === "return" ? "orange" : e.action === "escalate" ? "red" : "purple";
+          const sealed = e.action === "paraf" || e.action === "sign";
+          color = e.action === "return" ? "orange" : e.action === "escalate" ? "red" : sealed ? "green" : "purple";
           title = (
             <span>
               <b>{ACTION_LABEL[e.action ?? ""] ?? e.action}</b>
-              {e.targetName && <> به {e.targetName}</>}
-              {e.data?.targetName && !e.targetName && <> به {e.data.targetName}</>}
+              {e.action === "return" && e.data?.step ? (
+                <> به «{e.data.step}»{e.data.targetName && <> ({e.data.targetName})</>}</>
+              ) : (
+                <>
+                  {e.targetName && <> به {e.targetName}</>}
+                  {e.data?.targetName && !e.targetName && <> به {e.data.targetName}</>}
+                </>
+              )}
               {e.taskName && <span className="muted"> — {e.taskName}</span>}
             </span>
           );
           content = (
             <>
               {e.actorName && <div className="muted">{e.actorName}{e.onBehalfOfName && ` به جانشینی از ${e.onBehalfOfName}`}</div>}
+              {sealed && typeof e.data?.seal === "string" && (
+                <div className="muted" style={{ fontSize: 12 }}>
+                  اثر داده: <SealText seal={e.data.seal} />
+                  {e.action === "sign" && e.data.method && <> · {SIGN_METHOD[e.data.method] ?? e.data.method}</>}
+                  {e.data.bulk && <> · گروهی</>}
+                </div>
+              )}
               {e.note && <div className="raval-margin-note">{e.note}</div>}
             </>
           );
@@ -237,8 +297,8 @@ export function AttachmentList({ items, onAttach, canAttach }: { items: Attachme
   );
 }
 
-/** A small modal asking for one text (reason, note, question). */
-export function TextPrompt({ open, title, label, required, onCancel, onOk, okText, extra }: {
+/** A small modal asking for one text (reason, note, question); okDisabled holds it while the extra part is incomplete. */
+export function TextPrompt({ open, title, label, required, onCancel, onOk, okText, extra, okDisabled }: {
   open: boolean;
   title: string;
   label: string;
@@ -247,6 +307,7 @@ export function TextPrompt({ open, title, label, required, onCancel, onOk, okTex
   onOk: (text: string) => Promise<void>;
   okText?: string;
   extra?: ReactNode;
+  okDisabled?: boolean;
 }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -257,7 +318,7 @@ export function TextPrompt({ open, title, label, required, onCancel, onOk, okTex
       okText={okText ?? "ثبت"}
       cancelText="انصراف"
       confirmLoading={busy}
-      okButtonProps={{ disabled: required && !text.trim() }}
+      okButtonProps={{ disabled: (required && !text.trim()) || okDisabled }}
       onCancel={() => { setText(""); onCancel(); }}
       onOk={async () => {
         setBusy(true);

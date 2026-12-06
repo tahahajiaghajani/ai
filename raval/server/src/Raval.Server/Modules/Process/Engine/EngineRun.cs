@@ -927,9 +927,10 @@ public sealed partial class EngineRun
         return state;
     }
 
-    public async Task Participant(Guid instanceId, Guid userId, string role) =>
+    /// <summary>Makes a person a participant of the case in a role; true when they were not one in that role yet.</summary>
+    public async Task<bool> Participant(Guid instanceId, Guid userId, string role) =>
         await C.ExecuteAsync(Tx.Cmd("insert into bpm.participants (instance_id, user_id, role) values (@instanceId, @userId, @role) on conflict do nothing",
-            new { instanceId, userId, role }, Ct));
+            new { instanceId, userId, role }, Ct)) > 0;
 
     /// <summary>Due date and warning time of a {duration, businessTime, warnBefore} definition.</summary>
     public async Task<(DateTime? Due, DateTime? Warn)> DueAndWarn(JsonObject due, DateTime from)
@@ -1037,6 +1038,11 @@ public sealed partial class EngineRun
     }
 
     // ====================================================================================== incidents
+    /// <summary>The job that tells a process's monitors of its new incidents (Api.IncidentNoticeJob): one queued per process.</summary>
+    public const string IncidentNoticeKind = "bpm.incident-notice";
+    /// <summary>Its dedupe key: one notice job of a process queued or running at a time.</summary>
+    public static string IncidentNoticeKey(Guid processId) => $"bpm:incident-notice:{processId}";
+
     private async Task Incident(InstanceState inst, TokenRow t, Exception ex, string phase)
     {
         var kind = ex switch
@@ -1059,6 +1065,8 @@ public sealed partial class EngineRun
             details = new Jsonb(new JsonObject { ["phase"] = phase, ["type"] = ex.GetType().Name }), kind,
         }, Ct));
         _e.Log.LogWarning("process incident {Instance} at {Node}: {Error}", inst.Row.Number, t.NodeId, ex.Message);
+        // the process's monitors hear of it: one notice job queued per process (it waits out the half hour since the last notice)
+        await _e.Enqueue(Tx, IncidentNoticeKind, new { processId = inst.Row.ProcessId }, Now, IncidentNoticeKey(inst.Row.ProcessId), Ct, maxAttempts: 3);
     }
 
     /// <summary>Raises an incident on a token from outside the agenda: a service task out of retries (phase service: a retry

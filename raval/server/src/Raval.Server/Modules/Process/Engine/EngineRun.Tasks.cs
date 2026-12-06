@@ -341,11 +341,14 @@ public sealed partial class EngineRun
     {
         var token = task.TokenId is { } tid && inst.Tokens.TryGetValue(tid, out var tk) && tk.Live ? tk : throw ApiException.Conflict("این کار دیگر فعال نیست.");
         var node = inst.Model.Node(task.NodeId);
-        if (token.IsMiChild || inst.LiveIn(token.ParentId).Any(x => x.Id != token.Id))
+        if (!CanGoBack(token, inst.Tokens.Values))
             throw ApiException.Conflict("در مسیرهای موازی یا چندنمونه‌ای برگشت به مرحلهٔ قبل ممکن نیست؛ به آغازگر برگردانید یا ارجاع دهید.");
         var p = await C.QueryFirstOrDefaultAsync<(string NodeId, Guid? By)>(Tx.Cmd(PreviousStepSql, new { i = inst.Row.Id, created = task.CreatedAt, id = task.Id }, Ct));
         if (p.NodeId is null || p.By is null || !inst.Model.Nodes.TryGetValue(p.NodeId, out var prevNode) || prevNode.Scope != node.Scope)
             throw ApiException.BadRequest("مرحلهٔ قبلی برای برگشت پیدا نشد؛ پرونده را به آغازگر برگردانید.");
+        // the step done last is not always the one before this: a side path's step, or a later step of a loop's earlier round
+        if (!inst.Model.Precedes(p.NodeId, node.Id))
+            throw ApiException.Conflict($"«{prevNode.DisplayName}» پیش از این مرحله در مسیر پرونده نیست و برگشت به آن، پرونده را از این مرحله رد می‌کند؛ مرحلهٔ مقصد را از فهرست برگشت انتخاب کنید یا پرونده را به آغازگر برگردانید.");
         if (!inst.Model.CanReturn(p.NodeId, node.Id))
             throw ApiException.Conflict($"«{prevNode.DisplayName}» در شاخه‌ای موازی است که پیش‌تر به هم پیوسته است و برگشت به آن پرونده را متوقف می‌کند؛ پرونده را به آغازگر برگردانید یا ارجاع دهید.");
         await CloseReturned(inst, task, actor, reason, "previous");
@@ -439,7 +442,8 @@ public sealed partial class EngineRun
         Enter(inst, token);
     }
 
-    private async Task CloseReturned(InstanceState inst, TaskRow task, Guid actor, string reason, string to)
+    /// <param name="target">more of where it went, for the case history (the step of a return to an earlier step)</param>
+    private async Task CloseReturned(InstanceState inst, TaskRow task, Guid actor, string reason, string to, JsonObject? target = null)
     {
         await C.ExecuteAsync(Tx.Cmd("""
             update bpm.tasks set status = 'returned', completed_at = @now, completed_by = @actor, comment = @reason, updated_at = now(),
@@ -449,7 +453,9 @@ public sealed partial class EngineRun
         await ProcessEngine.CancelJobs(Tx, $"bpm:sla:{task.Id}:%", Ct);
         await C.ExecuteAsync(Tx.Cmd("update bpm.tasks set status = 'cancelled', completed_at = @now where parent_task_id = @id and status in ('open', 'waiting')", new { id = task.Id, now = Now }, Ct));
         await AddComment(inst.Row.Id, task.Id, actor, "برگشت: " + reason);
-        await TaskAction(inst.Row.Id, task.Id, "return", actor, null, null, reason, new JsonObject { ["to"] = to });
+        var data = target ?? [];
+        data["to"] = to;
+        await TaskAction(inst.Row.Id, task.Id, "return", actor, null, null, reason, data);
         Affect(actor, inst.Row.Id, task.Id);
     }
 
