@@ -589,4 +589,49 @@ public partial class FormsApiTests
         Assert.Equal("XQ21", await Stored(record.ToString(), "nationalCode"));
         Assert.Empty(esb.Take());
     }
+
+    [DbFact]
+    public async Task AnImportMakesTheInquiriesOfItsRowsAndKeepsOutWhatTheyRefuse()
+    {
+        await using var esb = await Esb.Start();
+        var admin = await Admin();
+        var t = Tag();
+        var ws = await FormsKit.Workspace(admin, "ini" + t);
+        var formKey = "kyi-" + t;
+        var formId = await KycForm(admin, esb, ws, formKey);
+        var clerkName = "inq_importer_" + t;
+        var clerkId = await app.CreateUser(clerkName);
+        await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, formId), clerkId, BuiltinLevels.ContributeLevel.Id);
+        var clerk = await app.Login(clerkName);
+        var blob = await FormsKit.Upload(clerk, "kyc.csv",
+            System.Text.Encoding.UTF8.GetBytes("کد ملی,همراه,یادداشت\nXQ01,MOB-A,یک\nXQ02,MOB-A,دو\nXQ21,MOB-C,سه\n"), "text/csv");
+        string[] calls = ["shahkar XQ01 MOB-A", "shahkar XQ02 MOB-A", "shahkar XQ21 MOB-C"];
+
+        // the check asks each row's inquiry (outside the import's transaction) and fails the row it refuses with its message
+        var check = await clerk.PostJson($"/api/forms/{formId}/import", new { blobId = blob, commit = false, skipInvalid = true });
+        Assert.Equal(2, check["valid"]!.GetValue<int>());
+        var error = Assert.Single(check["errors"]!.AsArray())!;
+        Assert.Equal(3, error["row"]!.GetValue<int>());
+        Assert.Equal(Mismatch, error["errors"]!["mobile"]!.GetValue<string>());
+        Assert.Equal(calls, esb.Take().Order());
+
+        // the import asks them again and imports only the rows they accept
+        var done = await clerk.PostJson($"/api/forms/{formId}/import", new { blobId = blob, commit = true, skipInvalid = true });
+        Assert.Equal(2, done["imported"]!.GetValue<int>());
+        Assert.Equal(Mismatch, Assert.Single(done["errors"]!.AsArray())!["errors"]!["mobile"]!.GetValue<string>());
+        Assert.Equal(calls, esb.Take().Order());
+        Assert.Equal(["XQ01", "XQ21"], await app.Database.Db.Query<string>(
+            "select data->>'nationalCode' from forms.records where form_id = @formId and deleted_at is null order by 1", new { formId }));
+        Assert.Equal(["import-check", "import-check", "import-check", "import", "import", "import"], await InquiryModes(formKey));
+
+        // an import whose time for inquiries is over asks nothing more: its rows that need one fail, naming it
+        var excel = app.Services.GetRequiredService<Raval.Modules.Forms.Services.ExcelIo>();
+        var form = (await app.Services.GetRequiredService<Raval.Modules.Forms.Services.FormStore>().Get(formId))!;
+        var who = UserContext.For(new SessionUser(clerkId, clerkName, clerkName, null, false, true, false, "test"));
+        var late = await excel.Import(who, form, new Raval.Modules.Forms.Services.ImportInput(blob, null, true, true), TimeSpan.Zero);
+        Assert.Equal(0, late["imported"]!.GetValue<int>());
+        Assert.All(late["errors"]!.AsArray(), e => Assert.Equal(Raval.Modules.Forms.Services.ExcelIo.InquiryLate("شاهکار"), e!["errors"]!["mobile"]!.GetValue<string>()));
+        Assert.Equal(3, late["errors"]!.AsArray().Count);
+        Assert.Empty(esb.Take());
+    }
 }

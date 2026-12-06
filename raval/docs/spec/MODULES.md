@@ -114,17 +114,19 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
     FormInquiries.cs` behind `IFormInquiries`: its base URL, credentials, allowed hosts; `{{field}}` sends a value,
     `{{secret.x}}` a secret of the connection) whose answer must satisfy `okIf` (an expression over `response`
     {status, headers, body} and the fields). Made by every save of a person — through the API (a full edit, a PATCH:
-    inline edits, board, calendar and timeline moves, bulk changes), /validate, a process's start and task forms —
-    outside any database transaction (`FormInquiryRun` in `RecordSaveOptions.Inquiries`: the save throws
-    `FormInquiriesDue` for the due ones, the caller's transaction rolls back, `FormInquiryRun.Attempts` makes them at
-    once, each within its time limit, and runs the transaction again with the outcomes), when the record is submitted for
-    the first time or a field it sends or compares its answer with changed (an outcome answers for those values only). A
-    person's save on a path that cannot make one (an import, automation run as its author: their transactions hold the
-    records) is refused with «این تغییر استعلام «…» لازم دارد؛ از صفحهٔ رکورد ثبت کنید» on the inquiry's field — nothing
+    inline edits, board, calendar and timeline moves, bulk changes), /validate, an import and its check, a process's
+    start and task forms — outside any database transaction (`FormInquiryRun` in `RecordSaveOptions.Inquiries`: the save
+    throws `FormInquiriesDue` for the due ones, the caller's transaction rolls back, `FormInquiryRun.Attempts` makes them
+    at once, each within its time limit, and runs the transaction again with the outcomes; an import passes over its rows,
+    makes the inquiries of the rows that need them — 4 rows at once, for at most 2 minutes, a row not reached failing with
+    «استعلام «…» در این بار ورود انجام نشد؛ این ردیف را دوباره وارد کنید» — and passes again), when the record is
+    submitted for the first time or a field it sends or compares its answer with changed (an outcome answers for those
+    values only). A person's save on a path that cannot make one (automation run as its author: its transaction holds the
+    record) is refused with «این تغییر استعلام «…» لازم دارد؛ از صفحهٔ رکورد ثبت کنید» on the inquiry's field — nothing
     is stored that an inquiry was not asked about; the system's own saves (service tasks, automation run as the system)
-    make none. Every call is audited `record.inquiry` (inquiry, connection, mode save|validate|process, outcome, status,
-    code, ms and the fields sent by name — never the values). Publishing a changed inquiry needs `DesignProcess` on its
-    connection (a refusal is audited `form.connection_refused`).
+    make none. Every call is audited `record.inquiry` (inquiry, connection, mode save|validate|import|import-check|process,
+    outcome, status, code, ms and the fields sent by name — never the values). Publishing a changed inquiry needs
+    `DesignProcess` on its connection (a refusal is audited `form.connection_refused`).
   - A check without saving (/validate) gives no answer that reads a value sensitive for the person (no oracle on it).
 - **Views:** saved list views (columns, ConditionBuilder filter, sort, group by, page size; personal/shared),
   full-text search (`search` tsvector via `core.fa_tsv`), Excel export (ClosedXML, respects permissions and

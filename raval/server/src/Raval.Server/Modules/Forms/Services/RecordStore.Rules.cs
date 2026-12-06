@@ -24,7 +24,7 @@ public sealed partial class RecordStore
     public static string InquiryFailed(string label) => $"استعلام «{label}» انجام نشد؛ کمی بعد دوباره تلاش کنید.";
 
     /// <summary>The message of a person's save that needs an inquiry on a path that cannot make one (automation run as its
-    /// author: its transaction holds the record while it runs).</summary>
+    /// author: its transaction holds the record while it runs, and so would hold it while the service answers).</summary>
     public static string InquiryNeeded(string label) => $"این تغییر استعلام «{label}» لازم دارد؛ از صفحهٔ رکورد ثبت کنید.";
 
     private async Task<ConditionContext> ConditionContextOf(UserContext who, CancellationToken ct) =>
@@ -225,7 +225,9 @@ public sealed partial class RecordStore
     /// this version of the record and these values are asked for (<see cref="FormInquiriesDue"/>: the caller makes them
     /// outside its transaction and saves again); the outcomes refuse the save with the inquiry's message (a refusal), or when
     /// the service failed and the inquiry blocks on errors. A save without a run (a path that cannot make them) is refused
-    /// when one is due, so nothing is stored that an inquiry was not asked about; the system's own saves make none.
+    /// when one is due (<see cref="InquiryNeeded"/>; a run's <see cref="FormInquiryRun.Refusal"/> gives the message of a
+    /// caller that can no longer make them), so nothing is stored that an inquiry was not asked about; the system's own saves
+    /// make none.
     /// </summary>
     private void ApplyInquiries(UserContext who, FormRow form, FormInquiryRun? run, RecordRow? existing, ParsedSchema schema, ParsedSchema current,
         JsonObject stored, JsonObject data, Dictionary<string, string[]> errors, bool skipSensitive)
@@ -247,22 +249,23 @@ public sealed partial class RecordStore
         }
         if (due.Count == 0) return;
         static string At(InquiryDef def, ParsedSchema schema) => def.Field is { } shown && schema.Field(shown) is not null ? shown : "_";
-        if (run is null)
-        {
-            foreach (var d in due) errors.TryAdd(At(d.Def, schema), [InquiryNeeded(d.Def.Label)]);
-            return;
-        }
         var version = existing?.Version ?? 0;
-        bool Known(InquiryDue d) => run.Version == version && run.Outcomes.TryGetValue(d.Def.Key, out var o) && o.Sent == d.Sent;
+        bool Known(InquiryDue d) => run is not null && run.Version == version && run.Outcomes.TryGetValue(d.Def.Key, out var o) && o.Sent == d.Sent;
         var unknown = due.Where(d => !Known(d)).ToList();
-        if (unknown.Count > 0)
+        if (unknown.Count > 0 && run is { Refusal: null })
         {
             var recordId = existing?.Id;
             throw new FormInquiriesDue([.. unknown.Select(d => d.Def.Label)], ct => Inquire(who, form, recordId, run, unknown, version, ct));
         }
         foreach (var d in due)
         {
-            switch (run.Outcomes[d.Def.Key].Answer.Outcome)
+            // not asked for: a path that cannot make it (no run), or a caller whose time for them ran out
+            if (!Known(d))
+            {
+                errors.TryAdd(At(d.Def, schema), [(run?.Refusal ?? InquiryNeeded)(d.Def.Label)]);
+                continue;
+            }
+            switch (run!.Outcomes[d.Def.Key].Answer.Outcome)
             {
                 case InquiryOutcome.Refused:
                     errors.TryAdd(At(d.Def, schema), [d.Def.Message]);

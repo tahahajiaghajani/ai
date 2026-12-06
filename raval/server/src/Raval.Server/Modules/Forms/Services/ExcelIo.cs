@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -25,7 +26,8 @@ public sealed record ImportInput(Guid BlobId, Dictionary<string, string?>? Mappi
 /// Excel (ClosedXML) and CSV: export of the records a person may read (masked as on screen, audited, ExportData),
 /// an import template, and import with a column-mapping step — every row goes through the same save pipeline as the
 /// form (validation, unique checks, numbering) inside one transaction with a savepoint per row, so a dry run reports
-/// per-row errors and a commit imports all rows or only the valid ones.
+/// per-row errors and a commit imports all rows or only the valid ones; the external inquiries rows need are made
+/// outside that transaction, between passes over the rows (<see cref="Import(UserContext, FormRow, ImportInput, TimeSpan, CancellationToken)"/>).
 /// </summary>
 public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordStore records, RecordSecurity security, AccessService access,
     AuditService audit, BlobStore blobs)
@@ -281,7 +283,28 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         return o;
     }
 
-    public async Task<JsonObject> Import(UserContext who, FormRow form, ImportInput input, CancellationToken ct = default)
+    /// <summary>Rows of an import whose external inquiries are made at once (each row's own inquiries at once, each within its
+    /// time limit).</summary>
+    public const int ImportInquiriesAtOnce = 4;
+
+    /// <summary>How long an import starts the inquiries of its rows: the rows it has not reached by then fail
+    /// (<see cref="InquiryLate"/>) and are imported again in another file.</summary>
+    public static readonly TimeSpan ImportInquiryTime = TimeSpan.FromMinutes(2);
+
+    /// <summary>The message of a row whose inquiry an import did not make (its time for them ran out).</summary>
+    public static string InquiryLate(string label) => $"استعلام «{label}» در این بار ورود انجام نشد؛ این ردیف را دوباره وارد کنید.";
+
+    public Task<JsonObject> Import(UserContext who, FormRow form, ImportInput input, CancellationToken ct = default) =>
+        Import(who, form, input, ImportInquiryTime, ct);
+
+    /// <summary>
+    /// The import (or its check, without <see cref="ImportInput.Commit"/>): every row through the save pipeline in one
+    /// transaction, a savepoint per row. The external inquiries rows need (settings.inquiries) are never made inside it: a
+    /// pass that finds rows with inquiries due rolls back, they are made outside it (<see cref="ImportInquiriesAtOnce"/> rows
+    /// at once, while <paramref name="inquiryTime"/> lasts; audited with mode import, or import-check for a check) and the
+    /// rows are saved again with the outcomes — a refusal fails its row with the inquiry's message, as on the record page.
+    /// </summary>
+    internal async Task<JsonObject> Import(UserContext who, FormRow form, ImportInput input, TimeSpan inquiryTime, CancellationToken ct = default)
     {
         await security.DemandCreate(who, form, ct);
         await forms.RequireWritable(form);
@@ -303,76 +326,139 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
         if (columns.Count == 0) throw ApiException.BadRequest("هیچ ستونی به فیلدهای فرم وصل نشده است.");
         var refs = await ReferenceMaps(columns.Select(c => c.Field).ToList(), ct);
 
-        var errors = new JsonArray();
-        var valid = 0;
-        // what the saved rows defer to the commit (caches of what they read): run once the import committed
-        var afterCommit = new AfterCommitWork();
-        await using var c = await db.OpenAsync(ct);
-        await using var tx = await c.BeginTransactionAsync(ct);
-        // the whole import (dry run or not) as one write: an archive of the workspace waits for it
-        await forms.RequireWritable(form, tx, ct);
-        for (var i = 0; i < rows.Count; i++)
+        // each row's inquiries, kept from pass to pass: an outcome answers for the values it was made with
+        var runs = rows.Select(_ => new FormInquiryRun(input.Commit ? "import" : "import-check")).ToArray();
+        var clock = Stopwatch.StartNew();
+        for (var round = 0; ; round++)
         {
-            var data = new JsonObject();
-            // a person, group or unit the cell names ambiguously (or not at all) fails the row with its own message
-            var refErrors = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var (index, f) in columns)
-                if (index < rows[i].Count && rows[i][index] is { } cell)
+            var due = new List<(int Row, FormInquiriesDue Due)>();
+            var errors = new JsonArray();
+            var valid = 0;
+            // what the saved rows defer to the commit (caches of what they read): run once the import committed
+            var afterCommit = new AfterCommitWork();
+            await using (var c = await db.OpenAsync(ct))
+            await using (var tx = await c.BeginTransactionAsync(ct))
+            {
+                // the whole import (dry run or not) as one write: an archive of the workspace waits for it
+                await forms.RequireWritable(form, tx, ct);
+                for (var i = 0; i < rows.Count; i++)
                 {
-                    var (value, error) = ImportValue(f, cell, refs);
-                    data[f.Key] = value;
-                    if (error is not null) refErrors[f.Key] = error;
+                    var data = new JsonObject();
+                    // a person, group or unit the cell names ambiguously (or not at all) fails the row with its own message
+                    var refErrors = new Dictionary<string, string>(StringComparer.Ordinal);
+                    foreach (var (index, f) in columns)
+                        if (index < rows[i].Count && rows[i][index] is { } cell)
+                        {
+                            var (value, error) = ImportValue(f, cell, refs);
+                            data[f.Key] = value;
+                            if (error is not null) refErrors[f.Key] = error;
+                        }
+                    await tx.SaveAsync("row", ct);
+                    JsonObject? rowErrors = null;
+                    var asking = false;
+                    try
+                    {
+                        // a dry run takes no numbers: the form's numbering counter is not locked while it runs (submissions go on);
+                        // what the save reads (permissions, settings) runs on this transaction's connection, not a second pooled one
+                        var row = i;
+                        await db.Within(tx, () => records.SaveCore(tx, who, form.Id, version, null, data,
+                            new RecordSaveOptions(Status: "submitted", Inquiries: runs[row]),
+                            input.Commit ? RecordStore.SaveMode.Write : RecordStore.SaveMode.DryRun, ct), afterCommit);
+                    }
+                    catch (FormInquiriesDue d)
+                    {
+                        // everything else about the row is valid (inquiries come last); a row that fails on a name it gives
+                        // fails anyway, and nothing is asked for it
+                        if (refErrors.Count == 0)
+                        {
+                            due.Add((i, d));
+                            asking = true;
+                        }
+                    }
+                    catch (Exception e) when (e is ApiException or PostgresException)
+                    {
+                        rowErrors = [];
+                        if (e is ApiException { Errors: { } errs })
+                            foreach (var (k, msgs) in errs) rowErrors[k] = string.Join(" ", msgs);
+                        else rowErrors["_"] = e is ApiException a ? a.Message : "خطای پایگاه داده.";
+                    }
+                    foreach (var (k, message) in refErrors) (rowErrors ??= [])[k] = message;
+                    if (asking) await tx.RollbackAsync("row", ct);
+                    else if (rowErrors is null)
+                    {
+                        await tx.ReleaseAsync("row", ct);
+                        valid++;
+                    }
+                    else
+                    {
+                        await tx.RollbackAsync("row", ct);
+                        if (errors.Count < 500) errors.Add(new JsonObject { ["row"] = i + 2, ["errors"] = rowErrors });
+                    }
                 }
-            await tx.SaveAsync("row", ct);
-            JsonObject? rowErrors = null;
-            try
-            {
-                // a dry run takes no numbers: the form's numbering counter is not locked while it runs (submissions go on);
-                // what the save reads (permissions, settings) runs on this transaction's connection, not a second pooled one
-                await db.Within(tx, () => records.SaveCore(tx, who, form.Id, version, null, data, new RecordSaveOptions(Status: "submitted"),
-                    input.Commit ? RecordStore.SaveMode.Write : RecordStore.SaveMode.DryRun, ct), afterCommit);
+                if (due.Count == 0)
+                {
+                    var failed = rows.Count - valid;
+                    var commit = input.Commit && valid > 0 && (failed == 0 || input.SkipInvalid);
+                    if (commit)
+                    {
+                        await audit.Write(who, "forms.imported", "form", form.Id.ToString(), new { form = form.Key, rows = rows.Count, imported = valid, failed, blob = input.BlobId }, form.WorkspaceId, tx, ct);
+                        await tx.CommitAsync(ct);
+                        afterCommit.Run();
+                    }
+                    else
+                    {
+                        await tx.RollbackAsync(ct);
+                        afterCommit.Drop();
+                    }
+                    return new JsonObject
+                    {
+                        ["total"] = rows.Count,
+                        ["valid"] = valid,
+                        ["failed"] = failed,
+                        ["imported"] = commit ? valid : 0,
+                        ["committed"] = commit,
+                        ["errors"] = errors,
+                    };
+                }
+                // no service is called while the transaction is open: it rolls back, and the rows are saved again after
+                await tx.RollbackAsync(ct);
+                afterCommit.Drop();
             }
-            catch (Exception e) when (e is ApiException or PostgresException)
-            {
-                rowErrors = [];
-                if (e is ApiException { Errors: { } errs })
-                    foreach (var (k, msgs) in errs) rowErrors[k] = string.Join(" ", msgs);
-                else rowErrors["_"] = e is ApiException a ? a.Message : "خطای پایگاه داده.";
-            }
-            foreach (var (k, message) in refErrors) (rowErrors ??= [])[k] = message;
-            if (rowErrors is null)
-            {
-                await tx.ReleaseAsync("row", ct);
-                valid++;
-            }
-            else
-            {
-                await tx.RollbackAsync("row", ct);
-                if (errors.Count < 500) errors.Add(new JsonObject { ["row"] = i + 2, ["errors"] = rowErrors });
-            }
+            await MakeInquiries(due, round, runs, clock, inquiryTime, ct);
         }
-        var failed = rows.Count - valid;
-        var commit = input.Commit && valid > 0 && (failed == 0 || input.SkipInvalid);
-        if (commit)
+    }
+
+    /// <summary>
+    /// The inquiries of the rows that need them, outside any transaction: <see cref="ImportInquiriesAtOnce"/> rows at once
+    /// while <paramref name="time"/> lasts. A row not reached by then — or due again after two rounds, its values changing
+    /// with the rows before it — is not asked about: its save is refused with <see cref="InquiryLate"/>.
+    /// </summary>
+    private static async Task MakeInquiries(List<(int Row, FormInquiriesDue Due)> due, int round, FormInquiryRun[] runs, Stopwatch clock, TimeSpan time,
+        CancellationToken ct)
+    {
+        using var gate = new SemaphoreSlim(ImportInquiriesAtOnce);
+        var made = new List<Task>();
+        foreach (var (row, d) in due)
         {
-            await audit.Write(who, "forms.imported", "form", form.Id.ToString(), new { form = form.Key, rows = rows.Count, imported = valid, failed, blob = input.BlobId }, form.WorkspaceId, tx, ct);
-            await tx.CommitAsync(ct);
-            afterCommit.Run();
+            if (round < 2 && clock.Elapsed < time)
+            {
+                await gate.WaitAsync(ct);
+                if (clock.Elapsed < time)
+                {
+                    made.Add(Make(d));
+                    continue;
+                }
+                gate.Release();
+            }
+            runs[row].Refusal = InquiryLate;
         }
-        else
+        await Task.WhenAll(made);
+
+        async Task Make(FormInquiriesDue d)
         {
-            await tx.RollbackAsync(ct);
-            afterCommit.Drop();
+            try { await d.Make(ct); }
+            finally { gate.Release(); }
         }
-        return new JsonObject
-        {
-            ["total"] = rows.Count,
-            ["valid"] = valid,
-            ["failed"] = failed,
-            ["imported"] = commit ? valid : 0,
-            ["committed"] = commit,
-            ["errors"] = errors,
-        };
     }
 
     private async Task<ParsedSchema> Published(FormRow form, CancellationToken ct) =>

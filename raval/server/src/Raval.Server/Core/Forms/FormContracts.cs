@@ -39,7 +39,7 @@ public sealed record RecordSaveOptions(
 /// </summary>
 public sealed class FormInquiryRun(string mode)
 {
-    /// <summary>save | validate | import | process — the audit record of each inquiry says which.</summary>
+    /// <summary>save | validate | import | import-check | process — the audit record of each inquiry says which.</summary>
     public string Mode { get; } = mode;
 
     /// <summary>The stored version of the record the outcomes were made for (0 for a new record): a record changed
@@ -49,6 +49,10 @@ public sealed class FormInquiryRun(string mode)
     /// <summary>Each inquiry's outcome (by its key) with the values it was made with, as text: an outcome answers for those
     /// values only.</summary>
     public Dictionary<string, (string Sent, InquiryAnswer Answer)> Outcomes { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>Set when the caller can no longer make inquiries for this record (an import whose time for them ran out): a
+    /// due inquiry without an outcome then refuses the save with this message for its label instead of being asked for.</summary>
+    public Func<string, string>? Refusal { get; set; }
 
     /// <summary>Runs <paramref name="transaction"/> — the caller's own transaction, which saves the record with this run — and
     /// when inquiries are due makes them outside it and runs it again; a record changed meanwhile is asked about again, twice
