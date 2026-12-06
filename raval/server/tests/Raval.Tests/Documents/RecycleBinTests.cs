@@ -88,7 +88,11 @@ public class RecycleBinTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(404, (int)(await admin.PostAsJsonAsync($"/api/libraries/{lib}/recycle-bin/purge", Items("folder", secret))).StatusCode);
         Assert.Equal(404, (int)(await admin.PostAsJsonAsync($"/api/libraries/{lib}/recycle-bin/restore", Items("folder", secret))).StatusCode);
         Assert.True(await Exists(inside));
+        // emptied from the library's bin, the tree waits in the workspace's bin; deleting it there for good needs the same
         await admin.PostJson($"/api/libraries/{lib}/recycle-bin/purge", Items("folder", office));
+        Assert.True(await Exists(inside));
+        Assert.Equal(403, (int)(await user.PostAsJsonAsync("/api/libraries/recycle-bin/purge", Items("folder", office))).StatusCode);
+        await admin.PostJson("/api/libraries/recycle-bin/purge", Items("folder", office));
         Assert.False(await Exists(inside));
 
         // a row filter on «حذف» keeps the other documents out of a folder delete
@@ -142,6 +146,47 @@ public class RecycleBinTests(TestApp app) : IClassFixture<TestApp>
         await admin.PostJson($"/api/libraries/{lib}/recycle-bin/restore", Items("document", notice));
         Assert.Null((await admin.GetJson($"/api/documents/{notice}"))["folderId"]);
         Assert.Equal(200, (int)(await staff.GetAsync($"/api/documents/{notice}")).StatusCode);
+    }
+
+    /// <summary>
+    /// A document deleted with its folder is restored and emptied with the folder, in both stages of the bin, never by
+    /// its own id (it is no entry of its own): so it never comes back live marked as emptied, and deleted again after
+    /// its folder came back it is in the library's bin, where its people restore it.
+    /// </summary>
+    [DbFact]
+    public async Task ADocumentDeletedWithItsFolderGoesWhereItsFolderGoes()
+    {
+        var (admin, ws) = await Setup("batch");
+        var lib = await Library(admin, ws, "letters");
+        var folder = (await admin.PostJson($"/api/libraries/{lib}/folders", new { name = "مکاتبات" }))["id"].G();
+        var doc = await UploadId(admin, lib, "نامه.txt", "متن نامهٔ اداری ۷۷۸۸", folder);
+        (await admin.DeleteAsync($"/api/libraries/{lib}/folders/{folder}")).EnsureSuccessStatusCode();
+        async Task<int> Status(string url, object body) => (int)(await admin.PostAsJsonAsync(url, body)).StatusCode;
+        async Task<string> State()
+        {
+            await using var c = await app.Database.Db.OpenAsync();
+            return await c.ExecuteScalarAsync<string>("""
+                select concat_ws(',', case when deleted_at is null then 'live' else 'deleted' end, case when purged_at is not null then 'emptied' end)
+                from docs.documents where id = @doc
+                """, new { doc }) ?? "";
+        }
+
+        Assert.Equal(404, await Status($"/api/libraries/{lib}/recycle-bin/purge", Items("document", doc)));
+        Assert.Equal(404, await Status($"/api/libraries/{lib}/recycle-bin/restore", Items("document", doc)));
+        Assert.Equal("deleted", await State());
+        await admin.PostJson($"/api/libraries/{lib}/recycle-bin/purge", Items("folder", folder));
+        Assert.Equal("deleted,emptied", await State());
+        Assert.Equal(404, await Status("/api/libraries/recycle-bin/restore", Items("document", doc)));
+        Assert.Equal(404, await Status("/api/libraries/recycle-bin/purge", Items("document", doc)));
+        Assert.Equal("deleted,emptied", await State());
+        await admin.PostJson("/api/libraries/recycle-bin/restore", Items("folder", folder));
+        await admin.PostJson($"/api/libraries/{lib}/recycle-bin/restore", Items("folder", folder));
+        Assert.Equal("live", await State());
+
+        (await admin.DeleteAsync($"/api/documents/{doc}")).EnsureSuccessStatusCode();
+        Assert.Contains((await admin.GetJson($"/api/libraries/{lib}/recycle-bin")).AsArray(), e => e!["id"].G() == doc);
+        await admin.PostJson($"/api/libraries/{lib}/recycle-bin/restore", Items("document", doc));
+        Assert.Equal(folder, (await admin.GetJson($"/api/documents/{doc}"))["folderId"].G());
     }
 
     private async Task<Guid> UserIdOf(string username)

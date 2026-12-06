@@ -7,7 +7,7 @@ import { ConfigProvider, message } from "antd";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appConfig } from "@/app/theme";
 import { faNum } from "@/lib/persian";
-import { button, click, fakeApi, renderRoutes, waitFor } from "@/modules/process/testing";
+import { button, click, fakeApi, renderRoutes, typeInto, waitFor } from "@/modules/process/testing";
 import { LibraryPage } from "./LibraryPage";
 import type { Library } from "./types";
 
@@ -17,7 +17,7 @@ vi.mock("@/app/auth", () => ({ useAuth: () => ({ me: { id: "u1", name: "مریم
 const library: Library = {
   id: "l1", workspaceId: "w1", securableId: "s1", key: "letters", name: "نامه‌ها", createdAt: "2026-01-01T00:00:00Z",
   permissions: ["view", "add", "edit"],
-  settings: { versioning: "none", maxVersions: 0, requireCheckout: false, contentApproval: false, aiEnabled: false, autoSummary: false, columns: [], allowedExtensions: [] },
+  settings: { versioning: "none", maxVersions: 0, requireCheckout: false, contentApproval: false, aiEnabled: false, autoSummary: false, sensitivity: "internal", columns: [], allowedExtensions: [] },
 };
 
 interface Sent { method: string; url: string; headers: Record<string, string>; body: FormData }
@@ -58,9 +58,9 @@ function xhrAnswering(status: number, body: string) {
 }
 
 /** The library page inside the app's AntD configuration, its upload box open. */
-async function openLibrary() {
+async function openLibrary(lib: Library = library) {
   const calls = fakeApi({
-    "GET /libraries/l1": () => library,
+    "GET /libraries/l1": () => lib,
     "GET /libraries/l1/folders": () => [],
     "GET /documents": () => ({ items: [], total: 0, page: 1, pageSize: 50 }),
   });
@@ -139,6 +139,32 @@ describe("library upload", () => {
     const shown = await failure(page.div);
     expect(shown.tooltip).toBe("ارتباط با سرور برقرار نشد؛ شبکه را بررسی کنید.");
     expect(shown.message).toBe("نامه.docx: ارتباط با سرور برقرار نشد؛ شبکه را بررسی کنید.");
+    await page.unmount();
+  });
+
+  it("asks for the library's columns (their defaults filled in) and sends them with each file", async () => {
+    const sent = xhrAnswering(200, JSON.stringify([{ name: "نامه.docx", outcome: "created", documentId: "d1", version: "1.0", status: "published" }]));
+    const page = await openLibrary({
+      ...library,
+      settings: {
+        ...library.settings,
+        columns: [
+          { key: "number", label: "شمارهٔ نامه", type: "text", required: true, help: "شماره را همان‌طور که روی نامه آمده بنویسید." },
+          { key: "kind", label: "نوع", type: "select", options: [{ value: "c", label: "بخشنامه" }, { value: "d", label: "دستورالعمل" }], default: "c" },
+        ],
+      },
+    });
+    expect(page.div.textContent).toContain("شماره را همان‌طور که روی نامه آمده بنویسید.");
+    expect(page.div.textContent).toContain("بخشنامه");
+    // published at once (no drafts in this library): the required column comes first, as the server refuses without it
+    expect(page.div.textContent).toContain("برای انتشار این مشخصات را پر کنید: «شمارهٔ نامه»");
+    expect(page.div.querySelector(".ant-upload-drag")!.className).toContain("disabled");
+    const number = [...page.div.querySelectorAll<HTMLInputElement>(".ant-form-item input")].find((i) => i.type === "text" && !i.closest(".ant-select"))!;
+    await act(async () => typeInto(number, "۱۲۳/الف"));
+    await waitFor(() => !page.div.querySelector(".ant-upload-drag")!.className.includes("disabled"), "the upload box enabled");
+    await choose(page.div, "نامه.docx");
+    await waitFor(() => sent.length === 1, "the upload");
+    expect(JSON.parse(sent[0].body.get("metadata") as string)).toEqual({ kind: "c", number: "۱۲۳/الف" });
     await page.unmount();
   });
 

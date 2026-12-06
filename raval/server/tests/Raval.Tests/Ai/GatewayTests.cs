@@ -367,7 +367,7 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
         var person = await app.CreateUser(name, admin: true);
         var c = await app.Login(name);
         var ws = await Raval.Tests.Documents.DocsApi.Workspace(c, "sq" + Guid.NewGuid().ToString("N")[..6]);
-        var lib = await Raval.Tests.Documents.DocsApi.Library(c, ws, "l" + Guid.NewGuid().ToString("N")[..6]);
+        var lib = await Raval.Tests.Documents.DocsApi.Library(c, ws, "l" + Guid.NewGuid().ToString("N")[..6], new { aiEnabled = true });
         var doc = await Raval.Tests.Documents.DocsApi.UploadId(c, lib, "متن.txt", "مادهٔ ۱ - سقف وام مسکن کارکنان دو میلیارد ریال است و بازپرداخت آن شصت ماه است.");
         // the documents jobs that may run now have run (one waiting for later does not count)
         async Task Settled()

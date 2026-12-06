@@ -26,7 +26,8 @@ public sealed record ConversationUpdate(string Title);
 /// model; without a chat model the ranked passages are the answer (search mode). Conversations keep the question,
 /// answer, citations, retrieved chunks (AI audit) and the person's feedback.
 /// </summary>
-public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAccess docAccess, AuditService audit, SettingsService settings, ILogger<RagService> log)
+public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAccess docAccess, AuditService audit, SettingsService settings, DocumentActivity activity,
+    ILogger<RagService> log)
 {
     public const string SystemPrompt =
         "تو دستیار پاسخ‌گویی به پرسش‌ها از روی اسناد رسمی سازمان (بانک) هستی. قواعد:\n" +
@@ -69,11 +70,11 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
             : ScopeFrom(conv.Scope);
         if (scope.DocumentId is { } docId)
         {
-            // «پرسش از همین سند»: the document must be visible and its library's AI switch on (404 hides existence)
+            // «پرسش از همین سند»: the document must be visible and its library's AI open to the person (404 hides existence)
             var lib = await db.One<LibraryRow>("select l.* from docs.libraries l join docs.documents d on d.library_id = l.id where d.id = @docId and l.deleted_at is null", new { docId }, ct)
                       ?? throw ApiException.NotFound("سند پیدا نشد.");
             if (await docAccess.VisibleVersion(who, docId, lib, ct: ct) is null) throw ApiException.NotFound("سند پیدا نشد.");
-            if (!lib.Parsed.AiEnabled) throw ApiException.BadRequest("پرسش از اسناد این کتابخانه خاموش است.", "ai_disabled");
+            if (await docAccess.AiRefusal(who, lib, ct) is { } why) throw ApiException.BadRequest(why, "ai_disabled");
         }
 
         var history = conv is null ? [] : await History(who, conv.Id, ct);
@@ -113,6 +114,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
         string mode;
         string? model = null;
         int? tokensIn = null, tokensOut = null;
+        var toModel = false; // the passages went to a model (an AI use of their documents)
         try
         {
             if (!result.Found || sources.Count == 0)
@@ -131,6 +133,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
             {
                 mode = "ai";
                 var request = new ChatRequest { Messages = Prompt(history, sources, question), MaxTokens = 900, Temperature = 0.1 };
+                toModel = true;
                 try
                 {
                     await foreach (var d in ai.ChatStream(request, new AiCaller(user.Id, "docs.ask", AiPriority.Interactive), ct))
@@ -147,6 +150,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
                 catch (AiUnavailableException) when (answer.Length == 0)
                 {
                     // the model went away: the passages are still an answer
+                    toModel = false;
                     mode = "search";
                     answer.Append(SearchAnswer(sources));
                     await Send(new { type = "delta", text = answer.ToString() });
@@ -155,7 +159,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            await SafeSave(who, convId, answer.ToString(), "cancelled", [], sources, model, tokensIn, tokensOut, question);
+            await SafeSave(who, convId, answer.ToString(), "cancelled", [], sources, model, tokensIn, tokensOut, question, toModel);
             return;
         }
         catch (Exception e)
@@ -163,7 +167,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
             // the stream has started: problems (a model timeout included) are reported as an event, never as a broken response
             var title = e is ApiException api ? api.Message : e is OperationCanceledException ? "پاسخ مدل بیش از حد طول کشید؛ دوباره تلاش کنید." : "پاسخ تولید نشد؛ کمی بعد دوباره تلاش کنید.";
             if (e is not ApiException) log.LogWarning(e, "document answer failed");
-            var mid = await SafeSave(who, convId, answer.ToString(), "error", [], sources, model, tokensIn, tokensOut, question);
+            var mid = await SafeSave(who, convId, answer.ToString(), "error", [], sources, model, tokensIn, tokensOut, question, toModel);
             await TrySend(Send, new { type = "error", title, conversationId = convId, messageId = mid });
             return;
         }
@@ -187,7 +191,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
         else if (mode == "search") citations = sources.Select(Citation).ToList();
         else citations = [];
 
-        var messageId = await SafeSave(who, convId, text, mode, citations, sources, model, tokensIn, tokensOut, question);
+        var messageId = await SafeSave(who, convId, text, mode, citations, sources, model, tokensIn, tokensOut, question, toModel);
         if (messageId is null)
         {
             await TrySend(Send, new { type = "error", title = "پاسخ ذخیره نشد؛ کمی بعد دوباره تلاش کنید.", conversationId = convId });
@@ -202,9 +206,9 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
 
     /// <summary>Saving after the stream started must not throw (the response can no longer carry an error status).</summary>
     private async Task<Guid?> SafeSave(UserContext who, Guid convId, string text, string mode, List<JsonObject> citations, List<Source> sources,
-        string? model, int? tokensIn, int? tokensOut, string question)
+        string? model, int? tokensIn, int? tokensOut, string question, bool toModel)
     {
-        try { return await Save(who, convId, text, mode, citations, sources, model, tokensIn, tokensOut, question); }
+        try { return await Save(who, convId, text, mode, citations, sources, model, tokensIn, tokensOut, question, toModel); }
         catch (Exception e)
         {
             log.LogError(e, "could not store the answer of conversation {Conversation}", convId);
@@ -284,8 +288,9 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
         ["snippet"] = src.P.Snippet,
     };
 
+    /// <param name="toModel">the passages went to a model: their documents' activity shows the AI use</param>
     private async Task<Guid> Save(UserContext who, Guid convId, string text, string mode, List<JsonObject> citations, List<Source> sources,
-        string? model, int? tokensIn, int? tokensOut, string question)
+        string? model, int? tokensIn, int? tokensOut, string question, bool toModel)
     {
         var id = Guid.CreateVersion7();
         var passages = new JsonArray(sources.Select(x => (JsonNode)new JsonObject
@@ -309,6 +314,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
                 message = id, mode, model, question = DocText.Truncate(question, 300),
                 chunks = sources.Select(x => x.P.ChunkId).ToArray(), cited = citations.Select(x => x["n"]?.GetValue<int>()).ToArray(),
             }, null, tx, CancellationToken.None);
+            if (toModel) await activity.UsedByAi(tx, who, sources.Select(x => x.P), convId, id, CancellationToken.None);
         }, CancellationToken.None);
         return id;
     }

@@ -166,7 +166,7 @@ public class DisclosureTests(TestApp app) : IClassFixture<TestApp>
     public async Task SearchDoesNotReadTheSummaryOfADraftTheReaderNeverSaw()
     {
         var (admin, ws) = await Setup("vsum");
-        var lib = await Library(admin, ws, "vsum-plans", new { versioning = "major_minor", autoSummary = true });
+        var lib = await Library(admin, ws, "vsum-plans", new { versioning = "major_minor", aiEnabled = true, autoSummary = true });
         var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
         var (readerId, reader) = await Person("vsum_reader");
         await Grant(admin, libSec, readerId, Read);
@@ -207,7 +207,7 @@ public class DisclosureTests(TestApp app) : IClassFixture<TestApp>
     public async Task SearchFindsTheDocumentsOwnWordsWhateverVersionTheSummaryIsOf()
     {
         var (admin, ws) = await Setup("vown");
-        var lib = await Library(admin, ws, "vown-contracts", new { versioning = "major_minor" });
+        var lib = await Library(admin, ws, "vown-contracts", new { versioning = "major_minor", aiEnabled = true });
         var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
         var (readerId, reader) = await Person("vown_reader");
         await Grant(admin, libSec, readerId, Read);
@@ -309,7 +309,7 @@ public class DisclosureTests(TestApp app) : IClassFixture<TestApp>
     public async Task StoredAnswersDropWhatThePersonCanNoLongerRead()
     {
         var (admin, ws) = await Setup("conv");
-        var lib = await Library(admin, ws, "circulars");
+        var lib = await Library(admin, ws, "circulars", new { aiEnabled = true });
         var libSec = (await admin.GetJson($"/api/libraries/{lib}"))["securableId"].G();
         var (readerId, reader) = await Person("conv_reader");
         await Grant(admin, libSec, readerId, Read);

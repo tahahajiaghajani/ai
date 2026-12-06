@@ -48,7 +48,8 @@ public sealed class ReadScope
     /// <summary>Unique ACLs whose drafts the person sees through row-filtered edit or approve rights: (ACL root, SQL over
     /// the document itself).</summary>
     public List<(Guid Acl, string Sql)> FilteredDraftAcls { get; init; } = [];
-    /// <summary>Answers only: libraries whose AI switch is on (null = no restriction).</summary>
+    /// <summary>Answers only: libraries whose AI is open to the person — the switch on, neither confidential nor secret,
+    /// not off for them (null = no restriction).</summary>
     public Guid[]? AiLibs { get; init; }
     public DynamicParameters FilterArgs { get; init; } = new();
 
@@ -141,14 +142,33 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
             order by name
             """, new { ws = workspaceId, ids = ids?.ToArray() }, ct)).ToList();
 
+    /// <summary>Why a library's documents may not reach a model for this person (null: they may): it is confidential or
+    /// secret, its AI switch is off, or its AI is off for them (<see cref="LibrarySettings.AiExcluded"/>).</summary>
+    public async Task<string?> AiRefusal(UserContext who, LibraryRow lib, CancellationToken ct = default)
+    {
+        var s = lib.Parsed;
+        if (s.Closed) return "اسناد کتابخانه‌های محرمانه و سری به هوش مصنوعی داده نمی‌شوند.";
+        if (!s.AiEnabled) return "هوش مصنوعی این کتابخانه خاموش است.";
+        if (s.AiExcluded.Count > 0 && who.User is { } u && s.AiExcludes(await access.Principals(u.Id, ct))) return "هوش مصنوعی این کتابخانه برای شما خاموش است.";
+        return null;
+    }
+
     /// <summary>The read scope of a person over <paramref name="libraries"/>. Documents under unique permissions are
     /// decided by their ACL wherever they are; callers restrict the libraries in their own WHERE clause. With
-    /// <paramref name="forAi"/> only libraries with the AI switch on and the «استفاده از هوش مصنوعی» right count.</summary>
+    /// <paramref name="forAi"/> only libraries whose AI is open to the person (<see cref="AiRefusal"/>) and the
+    /// «استفاده از هوش مصنوعی» right count — for system administrators too.</summary>
     public async Task<ReadScope> Scope(UserContext who, IReadOnlyList<LibraryRow> libraries, bool forAi = false, CancellationToken ct = default)
     {
         var uid = who.User?.Id ?? Guid.Empty;
         var bypass = await Bypass(who, ct);
-        Guid[]? aiLibs = forAi ? libraries.Where(l => l.Parsed.AiEnabled).Select(l => l.Id).ToArray() : null;
+        Guid[]? aiLibs = null;
+        if (forAi)
+        {
+            var open = new List<Guid>();
+            foreach (var l in libraries)
+                if (await AiRefusal(who, l, ct) is null) open.Add(l.Id);
+            aiLibs = [.. open];
+        }
         if (bypass) return new ReadScope { UserId = uid, Bypass = true, AiLibs = aiLibs };
         if (who.User is null) return new ReadScope { UserId = uid, Bypass = false, AiLibs = aiLibs ?? [] };
 
@@ -173,7 +193,7 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
         }
         foreach (var lib in libraries)
         {
-            if (forAi && !lib.Parsed.AiEnabled) continue;
+            if (aiLibs is not null && !aiLibs.Contains(lib.Id)) continue;
             var rows = await access.Rows(who, lib.SecurableId, Perm.ViewItems, ct);
             if (forAi && rows.Allowed && !await access.Has(who, lib.SecurableId, Perm.UseAi, ct)) rows = RowAccess.None;
             if (rows.Allowed)

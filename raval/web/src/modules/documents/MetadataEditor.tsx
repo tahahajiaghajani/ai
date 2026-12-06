@@ -11,6 +11,35 @@ import type { ColumnDef } from "./types";
 
 const LTR = ["email", "mobile", "phone", "nationalCode", "legalId", "sheba", "card", "postalCode"];
 
+/** Whether a value counts as empty, as the server's ConditionEvaluator.IsBlank decides it (required columns, defaults). */
+export function isBlankValue(v: unknown): boolean {
+  if (v === null || v === undefined) return true;
+  if (typeof v === "string") return v.trim() === "";
+  if (Array.isArray(v)) return v.length === 0;
+  if (typeof v === "object") return Object.keys(v as object).length === 0;
+  return false;
+}
+
+/** The labels of the required columns these values leave empty (the server refuses to publish without them). */
+export function missingRequired(columns: ColumnDef[], value: Record<string, unknown>): string[] {
+  return columns.filter((c) => c.required && isBlankValue(value[c.key])).map((c) => c.label);
+}
+
+/** Each column's default value: what a new document gets for a column its upload leaves empty. */
+export function columnDefaults(columns: ColumnDef[]): Record<string, unknown> {
+  return Object.fromEntries(columns.filter((c) => !isBlankValue(c.default)).map((c) => [c.key, c.default]));
+}
+
+/** Only the filled values (an empty editor sends nothing for its column). */
+export function filledValues(value: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => !isBlankValue(v)));
+}
+
+/** The editor of one column's value (also the column's default in the library settings). */
+export function ColumnInput({ col, value, onChange }: { col: ColumnDef; value: any; onChange: (v: any) => void }) {
+  return <Field col={col} value={value} onChange={onChange} />;
+}
+
 function Field({ col, value, onChange }: { col: ColumnDef; value: any; onChange: (v: any) => void }) {
   const options = (col.options ?? []).map((o) => ({ value: o.value, label: o.label }));
   switch (col.type) {

@@ -35,7 +35,9 @@ internal static class LibraryEndpoints
             {
                 var p = await access.Effective(who, l.SecurableId, ct);
                 if (!p.Has(Perm.BrowseStructure) && !p.Has(Perm.ViewItems)) continue;
-                list.Add(LibraryJson(l, p));
+                var json = LibraryJson(l, p);
+                json["aiOff"] = await docAccess.AiRefusal(who, l, ct);
+                list.Add(json);
             }
             if (list.Count > 0)
             {
@@ -55,12 +57,14 @@ internal static class LibraryEndpoints
         g.MapPost("/", async (LibraryInput input, UserContext who, LibraryService libraries, CancellationToken ct) =>
             Results.Ok(new { id = await libraries.CreateLibrary(who, input, ct) }));
 
-        g.MapGet("/{id:guid}", async (Guid id, UserContext who, LibraryService libraries, DocumentService documents, AccessService access, Db db, CancellationToken ct) =>
+        g.MapGet("/{id:guid}", async (Guid id, UserContext who, LibraryService libraries, DocumentService documents, DocAccess docAccess, AccessService access, Db db,
+            CancellationToken ct) =>
         {
             var l = await libraries.Library(id, ct);
             var p = await access.Effective(who, l.SecurableId, ct);
             if (!p.Has(Perm.BrowseStructure) && !p.Has(Perm.ViewItems)) throw ApiException.NotFound("کتابخانه پیدا نشد.");
             var json = LibraryJson(l, p);
+            json["aiOff"] = await docAccess.AiRefusal(who, l, ct);
             json["workspace"] = (await Workspaces(who, access, db, [l.WorkspaceId], ct)).GetValueOrDefault(l.WorkspaceId);
             json["uniquePermissions"] = await access.Securable(l.SecurableId, ct) is { Inherits: false };
             json["stats"] = await documents.Stats(who, l, ct);
@@ -73,14 +77,35 @@ internal static class LibraryEndpoints
             return Results.Ok(new { ok = true });
         });
 
-        g.MapDelete("/{id:guid}", async (Guid id, UserContext who, LibraryService libraries, CancellationToken ct) =>
+        // only the workspace's administrators, who type the library's name («confirm»): it waits in the workspace's bin
+        g.MapDelete("/{id:guid}", async (Guid id, string? confirm, UserContext who, LibraryService libraries, CancellationToken ct) =>
         {
-            await libraries.DeleteLibrary(who, id, ct);
+            await libraries.DeleteLibrary(who, id, confirm, ct);
+            return Results.Ok(new { ok = true });
+        });
+
+        // the workspace's recycle bin (its administrators): deleted libraries and what the libraries' bins emptied
+        g.MapGet("/recycle-bin", async (Guid workspaceId, UserContext who, LibraryService libraries, CancellationToken ct) =>
+            Results.Ok(await libraries.WorkspaceBin(who, workspaceId, ct)));
+
+        g.MapPost("/recycle-bin/restore", async (RecycleRequest req, UserContext who, LibraryService libraries, CancellationToken ct) =>
+        {
+            await libraries.WorkspaceRestore(who, req, ct);
+            return Results.Ok(new { ok = true });
+        });
+
+        g.MapPost("/recycle-bin/purge", async (RecycleRequest req, UserContext who, LibraryService libraries, CancellationToken ct) =>
+        {
+            await libraries.WorkspacePurge(who, req, ct);
             return Results.Ok(new { ok = true });
         });
 
         g.MapPost("/{id:guid}/reindex", async (Guid id, UserContext who, LibraryService libraries, CancellationToken ct) =>
             Results.Ok(new { queued = await libraries.Reindex(who, id, ct) }));
+
+        // what turning the library's AI on would open up (shown before it is turned on; «مدیریت دسترسی»)
+        g.MapGet("/{id:guid}/ai-review", async (Guid id, UserContext who, LibraryService libraries, CancellationToken ct) =>
+            Results.Ok(await libraries.AiReview(who, id, ct)));
 
         g.MapGet("/{id:guid}/folders", async (Guid id, UserContext who, LibraryService libraries, CancellationToken ct) =>
             Results.Ok(await libraries.FolderTree(who, await libraries.Library(id, ct), ct)));
@@ -112,6 +137,7 @@ internal static class LibraryEndpoints
             return Results.Ok(new { ok = true });
         });
 
+        // emptied from the library's bin: to the workspace's bin (the second stage)
         g.MapPost("/{id:guid}/recycle-bin/purge", async (Guid id, RecycleRequest req, UserContext who, LibraryService libraries, CancellationToken ct) =>
         {
             await libraries.Purge(who, id, req, ct);
@@ -141,10 +167,19 @@ internal static class LibraryEndpoints
         ["key"] = l.Key,
         ["name"] = l.Name,
         ["description"] = l.Description,
-        ["settings"] = l.Parsed.ToJson(),
+        ["settings"] = SettingsJson(l, p.Has(Perm.ManagePermissions)),
         ["createdAt"] = l.CreatedAt,
         ["permissions"] = new JsonArray(Perms.Codes(p).Select(c => (JsonNode?)c).ToArray()),
     };
+
+    /// <summary>A library's settings as people see them: whom its AI is off for only for those who manage its
+    /// permissions (others leave it out of their changes, which keeps it).</summary>
+    internal static JsonObject SettingsJson(LibraryRow l, bool managesPermissions)
+    {
+        var json = l.Parsed.ToJson();
+        if (!managesPermissions) json.Remove("aiExcluded");
+        return json;
+    }
 }
 
 internal static class DocumentEndpoints
@@ -192,6 +227,10 @@ internal static class DocumentEndpoints
             var o = new UploadOptions(input.Comment, input.Publish, input.Replace, input.Metadata, input.Tags);
             return Results.Ok(await documents.Upload(who, input.LibraryId, input.FolderId, blobs.Select(b => (b, (string?)null)).ToList(), o, ct));
         });
+
+        // the same columns and tags on many documents: a result per document (saved, or refused with its status and reason)
+        g.MapPatch("/bulk", async (BulkUpdate input, UserContext who, DocumentService documents, CancellationToken ct) =>
+            Results.Ok(await documents.BulkUpdate(who, input, ct)));
 
         g.MapGet("/{id:guid}", async (Guid id, UserContext who, DocumentService documents, DocAccess docAccess, AccessService access, Db db, CancellationToken ct) =>
             Results.Ok(await Detail(id, who, documents, docAccess, access, db, ct)));
@@ -294,9 +333,11 @@ internal static class DocumentEndpoints
 
         // inline view in the browser: PDF, images and text (other types: GET content for the extracted text). The browser
         // can save and print an original file it shows, so PDF and images need «خروجی و چاپ» like a download (text is
-        // what «content» shows anyway); every view of a file is audited (once, not per range request of the PDF viewer).
+        // what «content» shows anyway). Every request is a read, whatever range it asks for (a range after the first byte
+        // is the rest of the file; several ranges are served whole), recorded once per person, version and ten minutes:
+        // the PDF viewer's range requests and the page's reloads are one row, not a row each.
         g.MapGet("/{id:guid}/preview", async (Guid id, Guid? versionId, HttpContext http, UserContext who, DocumentService documents, DocAccess docAccess,
-            BlobStore blobs, AuditService audit, CancellationToken ct) =>
+            BlobStore blobs, DocumentActivity activity, CancellationToken ct) =>
         {
             var (d, lib, v) = await documents.OpenVersion(who, id, versionId, ct);
             var blob = await blobs.Get(v.BlobId, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
@@ -307,9 +348,7 @@ internal static class DocumentEndpoints
                 throw new ApiException(415, "no_preview", "پیش‌نمایش این نوع فایل در مرورگر ممکن نیست؛ متن استخراج‌شده را ببینید یا فایل را دریافت کنید.");
             if (kind is "pdf" or "image")
                 await docAccess.Demand(who, d, lib, Perm.ExportData, ct, "نمایش فایل اصلی دسترسی «خروجی و چاپ» می‌خواهد؛ متن استخراج‌شده را ببینید.");
-            var range = http.Request.Headers.Range.ToString();
-            if (range.Length == 0 || range.StartsWith("bytes=0-", StringComparison.OrdinalIgnoreCase))
-                await audit.Write(who, "documents.previewed", "document", id.ToString(), new { d.Name, version = v.Label, blob = blob.Id }, lib.WorkspaceId, ct: ct);
+            await activity.Read(who, DocumentActivity.Previewed, d, lib, v, new JsonObject { ["blob"] = blob.Id.ToString() }, ct);
             var h = http.Response.Headers;
             h.XFrameOptions = "SAMEORIGIN";
             h.CacheControl = "private, no-store";
@@ -341,12 +380,23 @@ internal static class DocumentEndpoints
             return Results.File(blobs.Open(blob), BlobStore.Mime(Path.GetExtension(v.FileName ?? blob.FileName).ToLowerInvariant()), d.Name, enableRangeProcessing: true);
         });
 
-        // extracted text by chunk (headings and pages) for formats the browser cannot show
-        g.MapGet("/{id:guid}/content", async (Guid id, Guid? versionId, UserContext who, DocumentService documents, Db db, CancellationToken ct) =>
+        // extracted text by chunk (headings and pages) for formats the browser cannot show, and for readers without
+        // «خروجی و چاپ»: the whole document's text, so a read is audited like a view of its file (once per person,
+        // version and ten minutes)
+        g.MapGet("/{id:guid}/content", async (Guid id, Guid? versionId, UserContext who, DocumentService documents, DocumentActivity activity, Db db, CancellationToken ct) =>
         {
-            var (_, _, v) = await documents.OpenVersion(who, id, versionId, ct);
+            var (d, lib, v) = await documents.OpenVersion(who, id, versionId, ct);
             var chunks = await db.Rows("select ord, heading, page, page_end, content from docs.chunks where version_id = @vid order by ord limit 2000", new { vid = v.Id }, ct);
+            if (chunks.Count > 0) await activity.Read(who, DocumentActivity.Viewed, d, lib, v, ct: ct);
             return Results.Ok(new { versionId = v.Id, v.Label, v.IndexStatus, v.IndexError, v.Pages, chunks });
+        });
+
+        // who read the document, took its file, changed it or its permissions, had the AI answer from it: for holders of
+        // «مشاهدهٔ ممیزی مورد» on it and of «مشاهدهٔ رویدادنگار» (a document they cannot see is not found)
+        g.MapGet("/{id:guid}/activity", async (Guid id, int? page, int? pageSize, UserContext who, DocumentService documents, DocumentActivity activity, CancellationToken ct) =>
+        {
+            var (d, lib, _) = await documents.LoadVisible(who, id, ct);
+            return Results.Ok(await activity.List(who, d, lib, new PageQuery(page ?? 1, pageSize ?? 50), ct));
         });
 
         g.MapPost("/{id:guid}/securable", async (Guid id, UserContext who, DocumentService documents, CancellationToken ct) =>
@@ -427,9 +477,17 @@ internal static class DocumentEndpoints
             json.Remove("currentVersionId");
         }
         if (d.SummaryVersionId != visible) { json["summary"] = null; json["summaryAt"] = null; }
+        // a summary being made (queued or running): how many of the parts of the document it has read so far
+        json["summarizing"] = await db.Row("""
+            select status, (progress->>'done')::int as done, (progress->>'total')::int as total from core.jobs
+            where dedupe_key = @key and status in ('queued','running') limit 1
+            """, new { key = SummaryJob.KindName + ":" + id }, ct);
         json["library"] = new JsonObject
         {
-            ["id"] = lib.Id, ["name"] = lib.Name, ["workspaceId"] = lib.WorkspaceId, ["securableId"] = lib.SecurableId, ["settings"] = lib.Parsed.ToJson(),
+            ["id"] = lib.Id, ["name"] = lib.Name, ["workspaceId"] = lib.WorkspaceId, ["securableId"] = lib.SecurableId,
+            ["settings"] = LibraryEndpoints.SettingsJson(lib, false),
+            // why answers and summaries are not offered for this document to this person (null: they are)
+            ["aiOff"] = await docAccess.AiRefusal(who, lib, ct),
         };
         json["folderPath"] = d.FolderId is { } fid
             ? new JsonArray((await db.Rows("""

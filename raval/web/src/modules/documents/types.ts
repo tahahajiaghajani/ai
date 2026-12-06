@@ -11,7 +11,19 @@ export interface ColumnDef {
   required?: boolean;
   options?: { value: string; label: string }[] | null;
   help?: string | null;
+  /** the value a new document gets when its upload leaves the column empty (typed like a value of the column) */
+  default?: unknown;
   showInList?: boolean;
+}
+
+/** A library's classification: confidential and secret libraries never reach a model. */
+export type Sensitivity = "public" | "internal" | "confidential" | "secret";
+
+/** Whom a library's AI is off for (a user, a group, a unit with its sub-units, a role). */
+export interface AiExclusion {
+  type: "user" | "group" | "org_unit" | "role";
+  id: string;
+  name?: string | null;
 }
 
 export interface LibrarySettings {
@@ -19,10 +31,40 @@ export interface LibrarySettings {
   maxVersions: number;
   requireCheckout: boolean;
   contentApproval: boolean;
+  /** answers and summaries from the library's documents (off for a new library; «مدیریت دسترسی» turns it on) */
   aiEnabled: boolean;
   autoSummary: boolean;
+  sensitivity: Sensitivity;
+  /** sent only to those who manage the library's permissions (left out of a change, it is kept) */
+  aiExcluded?: AiExclusion[];
   columns: ColumnDef[];
   allowedExtensions: string[];
+}
+
+/** A read grant of the review shown before a library's AI is turned on (GET /libraries/{id}/ai-review). */
+export interface AiReviewGrant {
+  principalType: "user" | "group" | "org_unit" | "role" | "everyone";
+  principalId?: string | null;
+  name: string;
+  level: string;
+  people: number;
+  /** the level includes «استفاده از هوش مصنوعی» */
+  ai: boolean;
+  /** a condition or a row filter limits it */
+  conditional: boolean;
+  /** everyone, or a group, unit or role of many people */
+  large: boolean;
+}
+
+export interface AiReview {
+  sensitivity: Sensitivity;
+  aiEnabled: boolean;
+  activeUsers: number;
+  readers: number;
+  grants: AiReviewGrant[];
+  uniqueFolders: number;
+  uniqueDocuments: number;
+  warnings: string[];
 }
 
 export interface Library {
@@ -35,6 +77,8 @@ export interface Library {
   settings: LibrarySettings;
   createdAt: string;
   permissions: string[];
+  /** why the library's AI is not open to this person (off, confidential or secret, off for them); null when it is */
+  aiOff?: string | null;
   documents?: number;
   workspace?: { id: string; name: string; key: string };
   uniquePermissions?: boolean;
@@ -113,13 +157,28 @@ export interface DocDetail extends DocItem {
   indexError?: string | null;
   summary?: string | null;
   summaryAt?: string | null;
-  library: { id: string; name: string; workspaceId: string; securableId: string; settings: LibrarySettings };
+  /** A summary being made: queued or running, and how many of the document's parts it has read (a long document's;
+   * null before its first step). */
+  summarizing?: { status: "queued" | "running"; done: number | null; total: number | null } | null;
+  library: { id: string; name: string; workspaceId: string; securableId: string; settings: LibrarySettings; aiOff?: string | null };
   folderPath: { id: string; name: string }[];
   permissions: string[];
   effectiveSecurableId: string;
   preview: "pdf" | "image" | "text" | "content";
   /** the original file (PDF, image) is shown only with «خروجی و چاپ»: the extracted text instead */
   previewRestricted?: boolean;
+}
+
+/** A row of a document's activity (GET /documents/{id}/activity): the parts a change touched, never their values. */
+export interface ActivityRow {
+  id: number;
+  at: string;
+  actorId?: string | null;
+  actorName?: string | null;
+  action: string;
+  version?: string | null;
+  comment?: string | null;
+  changed?: string[] | null;
 }
 
 export interface VersionRow extends VersionInfo {
@@ -136,6 +195,14 @@ export interface UploadItem {
   documentId?: string | null;
   version?: string | null;
   status?: DocStatus | null;
+  error?: string | null;
+}
+
+/** One document of a bulk change (PATCH /documents/bulk): saved, or refused with its status and reason. */
+export interface BulkResult {
+  id: string;
+  ok: boolean;
+  status?: number | null;
   error?: string | null;
 }
 

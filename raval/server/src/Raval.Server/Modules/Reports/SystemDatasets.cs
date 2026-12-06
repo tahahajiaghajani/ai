@@ -167,7 +167,7 @@ public static partial class SystemDatasets
             // scope securable, vis.vid the version the person reads) and vv, that version
             From = "docs.documents d",
             DefaultTime = "createdAt", MeField = "createdBy", DefaultMeasureField = "sizeMb",
-            ScopeOf = (sc, _, ct) => DocumentScope(sc, ct),
+            ScopeOf = (sc, _, ct) => DocumentScope(sc, ct), AiScoped = true,
             Fields =
             [
                 Ref(FieldType.Library, "library", "کتابخانه", "d.library_id", ["مخزن", "کتابخانه اسناد"]),
@@ -374,12 +374,13 @@ public static partial class SystemDatasets
     /// the granting assignments), documents under unique permissions (their own or a folder's) by that ACL and its row
     /// filters; and only when the person reads a version of it — the published one, or the current draft for those who edit
     /// or approve there and for its author. The scope brings its joins (<c>l</c> the library, <c>ls</c> its securable,
-    /// <c>ds</c> the document's scope securable, <c>vis</c> the version read) and <c>vv</c>, that version.
+    /// <c>ds</c> the document's scope securable, <c>vis</c> the version read) and <c>vv</c>, that version. Rows that go to a
+    /// model (<see cref="ScopeContext.ForAi"/>) come only from libraries whose AI is open to the person (DocAccess.AiRefusal).
     /// </summary>
     public static async Task<Scope> DocumentScope(ScopeContext sc, CancellationToken ct)
     {
         if (!sc.IsSystem && await sc.Principals(ct) is not { Active: true }) return Scope.Hidden;
-        var read = await sc.Documents.Scope(sc.Who, await sc.Documents.Libraries(ct: ct), ct: ct);
+        var read = await sc.Documents.Scope(sc.Who, await sc.Documents.Libraries(ct: ct), sc.ForAi, ct);
         var ps = new SqlParams("sd");
         ps.Merge(read.Args());
         return new Scope { Joins = read.Joins + VisibleVersion, Predicate = read.Where, Args = ps.Values };

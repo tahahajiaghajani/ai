@@ -1,5 +1,6 @@
 using Raval.App;
 using Raval.Core.Jobs;
+using Raval.Core.Persian;
 using Raval.Core.Modules;
 
 namespace Raval.Modules.Documents;
@@ -22,6 +23,8 @@ public sealed class DocumentsModule : IModule
         services.AddSingleton<LibraryService>();
         services.AddScoped<DocumentService>();
         services.AddSingleton<RagService>();
+        services.AddSingleton<DocumentActivity>();
+        services.AddSingleton<AiGovernance>();
         // no IBlobAccess: /api/files/{id} shows a file inline with the type its uploader gave and skips the documents'
         // audit, so document files are served only by /api/documents/{id}/preview (safe types, sandbox, «خروجی و چاپ»)
         // and /download (attachment, audited)
@@ -31,6 +34,8 @@ public sealed class DocumentsModule : IModule
         services.AddJobHandler<SummaryJob>();
         services.AddJobHandler<RecyclePurgeJob>();
         services.AddJobHandler<LibraryReindexJob>();
+        services.AddJobHandler<LibraryPurgeJob>();
+        services.AddScoped<ISearchRebuild, DocsSearchRebuild>();
         services.AddRecurringJob(EmbedSweepJob.KindName, Lanes.Ingest, TimeSpan.FromMinutes(10));
         services.AddDailyJob(RecyclePurgeJob.KindName, Lanes.System, _ => Task.FromResult<string?>("03:20"));
     }

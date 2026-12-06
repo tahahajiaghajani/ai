@@ -113,6 +113,7 @@ public static class DocsApi
     public static readonly Guid Read = BuiltinLevels.ReadLevel.Id;
     public static readonly Guid ViewOnly = BuiltinLevels.ViewOnly.Id;
     public static readonly Guid Contribute = BuiltinLevels.ContributeLevel.Id;
+    public static readonly Guid Edit = BuiltinLevels.Edit.Id;
     public static readonly Guid Approve = BuiltinLevels.Approve.Id;
     public static readonly Guid Full = BuiltinLevels.FullControl.Id;
 

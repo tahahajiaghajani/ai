@@ -21,7 +21,7 @@ const pending = (makerChecker: string | null) => ({
   version: { id: "v1", label: "1.0", status: "pending_approval", size: 10, createdAt: "2026-12-01T08:00:00Z", indexStatus: "indexed" },
   library: {
     id: "l1", name: "بخشنامه‌ها", workspaceId: "w1", securableId: "s1",
-    settings: { versioning: "major", maxVersions: 0, requireCheckout: false, contentApproval: true, aiEnabled: false, autoSummary: false, columns: [], allowedExtensions: [] },
+    settings: { versioning: "major", maxVersions: 0, requireCheckout: false, contentApproval: true, aiEnabled: false, autoSummary: false, sensitivity: "internal", columns: [], allowedExtensions: [] },
   },
   folderPath: [], permissions: ["view", "approve"], effectiveSecurableId: "s1", preview: "text", makerChecker,
 }) as DocDetail;

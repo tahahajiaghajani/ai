@@ -192,7 +192,8 @@ public class PoolSearchTests(SmallPoolApp app) : IClassFixture<SmallPoolApp>
     {
         var admin = await app.Admin();
         var ws = await Raval.Tests.Documents.DocsApi.Workspace(admin, "poolsearch");
-        var lib = await Raval.Tests.Documents.DocsApi.Library(admin, ws, "regs");
+        // its AI on: only such a library is embedded and searched semantically
+        var lib = await Raval.Tests.Documents.DocsApi.Library(admin, ws, "regs", new { aiEnabled = true });
         foreach (var (name, text) in new[]
         {
             ("loan.md", "شرایط وام مسکن: سقف وام مسکن برای خرید آپارتمان و ضمانت‌نامهٔ بانکی و نرخ سود تسهیلات."),

@@ -1,8 +1,8 @@
 // A library: folder tree, document list with metadata columns, drag & drop / zip upload, check-out, approval,
 // move, recycle bin and permissions (library, folder or document).
 import { useCallback, useMemo, useState } from "react";
-import { Alert, Button, Card, Checkbox, Col, Divider, Drawer, Dropdown, Empty, Input, Modal, Popconfirm, Row, Select, Space, Spin, Switch, Table, Tag, Tooltip, Tree,
-  TreeSelect, Typography, Upload, message } from "antd";
+import { Alert, Button, Card, Checkbox, Col, Divider, Drawer, Dropdown, Empty, Form, Input, Modal, Popconfirm, Row, Select, Space, Spin, Switch, Table, Tag, Tooltip,
+  Tree, TreeSelect, Typography, Upload, message } from "antd";
 import type { MenuProps, UploadProps } from "antd";
 import { DeleteOutlined, EditOutlined, FileZipOutlined, FolderAddOutlined, InboxOutlined, LockOutlined, MoreOutlined, ReloadOutlined, RestOutlined, SettingOutlined,
   TeamOutlined, UploadOutlined } from "@ant-design/icons";
@@ -19,7 +19,8 @@ import { faDigits, faNum } from "@/lib/persian";
 import { CheckoutTag, documentFields, FileIcon, folderTree, IndexTag, metaText, ROOT, STATUS_LABEL, StatusTag } from "./bits";
 import { commentAction } from "./commentAction";
 import { LibrarySettingsDrawer } from "./Libraries";
-import { can, fileSize, type DocItem, type Folder, type Library, type UploadItem } from "./types";
+import { columnDefaults, filledValues, MetadataEditor, missingRequired } from "./MetadataEditor";
+import { can, fileSize, type BulkResult, type DocItem, type Folder, type Library, type UploadItem } from "./types";
 
 export const label = (v?: string | null) => (v ? faDigits(v).replace(".", "٫") : "");
 
@@ -166,6 +167,45 @@ function MoveDialog({ doc, libraryId, onClose, onDone }: { doc: DocItem; library
   );
 }
 
+/** «ویرایش گروهی»: the columns filled in and tags added or removed on every selected document; the server checks each
+ * document on its own and reports the ones it does not change. */
+export function BulkEditDialog({ library, docs, onClose, onDone }: { library: Library; docs: DocItem[]; onClose: () => void; onDone: (allSaved: boolean) => void }) {
+  const [values, setValues] = useState<Record<string, unknown>>({});
+  const [addTags, setAddTags] = useState<string[]>([]);
+  const [removeTags, setRemoveTags] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  // a column left empty is not changed, so none is required here
+  const columns = library.settings.columns.map((c) => ({ ...c, required: false, default: undefined }));
+  const save = async () => {
+    const metadata = filledValues(values);
+    if (Object.keys(metadata).length === 0 && addTags.length === 0 && removeTags.length === 0) return message.warning("تغییری وارد نشده است");
+    setBusy(true);
+    try {
+      const results = await api.patch<BulkResult[]>("/documents/bulk", { ids: docs.map((d) => d.id), metadata, addTags, removeTags });
+      const failed = results.filter((r) => !r.ok);
+      const saved = results.length - failed.length;
+      if (saved > 0) message.success(`مشخصات ${faNum(saved)} سند ذخیره شد`);
+      failed.forEach((f) => message.error(`${docs.find((d) => d.id === f.id)?.name ?? ""}: ${f.error}`, 6));
+      onDone(failed.length === 0);
+      if (failed.length === 0) onClose();
+    } catch (e) {
+      message.error(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={`ویرایش گروهی ${faNum(docs.length)} سند`} open onCancel={onClose} onOk={save} okText="ذخیره" confirmLoading={busy} destroyOnHidden>
+      <Typography.Paragraph type="secondary">فقط ستون‌هایی که پر کنید در همهٔ اسناد انتخاب‌شده تغییر می‌کنند.</Typography.Paragraph>
+      <MetadataEditor columns={columns} value={values} onChange={setValues} />
+      <Form layout="vertical" component="div">
+        <Form.Item label="افزودن برچسب"><Select mode="tags" value={addTags} onChange={setAddTags} open={false} /></Form.Item>
+        <Form.Item label="برداشتن برچسب"><Select mode="tags" value={removeTags} onChange={setRemoveTags} open={false} /></Form.Item>
+      </Form>
+    </Modal>
+  );
+}
+
 function RecycleBin({ library, open, onClose, onChanged }: { library: Library; open: boolean; onClose: () => void; onChanged: () => void }) {
   const bin = useQuery({ queryKey: ["library-bin", library.id], queryFn: () => api.get<any[]>(`/libraries/${library.id}/recycle-bin`), enabled: open });
   const [selected, setSelected] = useState<React.Key[]>([]);
@@ -173,7 +213,7 @@ function RecycleBin({ library, open, onClose, onChanged }: { library: Library; o
   const act = async (what: "restore" | "purge") => {
     try {
       await api.post(`/libraries/${library.id}/recycle-bin/${what}`, { items: items() });
-      message.success(what === "restore" ? "بازگردانده شد" : "برای همیشه حذف شد");
+      message.success(what === "restore" ? "بازگردانده شد" : "از سطل حذف شد");
       setSelected([]);
       await bin.refetch();
       onChanged();
@@ -186,8 +226,9 @@ function RecycleBin({ library, open, onClose, onChanged }: { library: Library; o
       extra={
         <Space>
           <Button disabled={selected.length === 0} onClick={() => act("restore")}>بازگرداندن</Button>
-          <Popconfirm title="موارد انتخاب‌شده برای همیشه حذف شوند؟" okButtonProps={{ danger: true }} onConfirm={() => act("purge")}>
-            <Button danger disabled={selected.length === 0}>حذف همیشگی</Button>
+          <Popconfirm title="موارد انتخاب‌شده از سطل حذف شوند؟" description="تا پایان مهلت نگهداری، مدیران فضای کاری می‌توانند آن‌ها را بازگردانند."
+            okButtonProps={{ danger: true }} onConfirm={() => act("purge")}>
+            <Button danger disabled={selected.length === 0}>حذف از سطل</Button>
           </Popconfirm>
         </Space>
       }>
@@ -214,6 +255,9 @@ export function LibraryPage() {
   const [recursive, setRecursive] = useState(false);
   const [page, setPage] = useState(1);
   const [showUpload, setShowUpload] = useState(false);
+  const [uploadMeta, setUploadMeta] = useState<Record<string, unknown>>({});
+  const [selected, setSelected] = useState<React.Key[]>([]);
+  const [bulkOpen, setBulkOpen] = useState(false);
   const [replace, setReplace] = useState(false);
   const [publish, setPublish] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -244,6 +288,10 @@ export function LibraryPage() {
   const p = l.permissions;
   const columns = l.settings.columns.filter((c) => c.showInList !== false);
 
+  // the metadata of this upload's new documents (the columns' defaults to start with); a version readers would see at
+  // once (no drafts here, or «انتشار») needs the required ones, as the server checks
+  const publishes = l.settings.versioning !== "major_minor" || publish;
+  const missing = publishes && !replace ? missingRequired(l.settings.columns, uploadMeta) : [];
   const uploadProps = (zip: boolean): UploadProps => ({
     name: "file",
     multiple: !zip,
@@ -252,6 +300,8 @@ export function LibraryPage() {
     headers: { "X-Raval-Request": "1" },
     withCredentials: true,
     showUploadList: { showRemoveIcon: false },
+    data: l.settings.columns.length > 0 ? { metadata: JSON.stringify(filledValues(uploadMeta)) } : undefined,
+    disabled: missing.length > 0,
     onChange: (info) => {
       if (info.file.status === "done") {
         reportUpload(info.file.response as UploadItem[]);
@@ -270,6 +320,7 @@ export function LibraryPage() {
     else next.set("folder", key);
     setSp(next);
     setPage(1);
+    setSelected([]);
   };
 
   const folderPermissions = async () => {
@@ -315,7 +366,10 @@ export function LibraryPage() {
         }
         actions={
           <>
-            {can(p, "add") && <Button type="primary" icon={<UploadOutlined />} onClick={() => setShowUpload(!showUpload)}>بارگذاری</Button>}
+            {can(p, "add") && <Button type="primary" icon={<UploadOutlined />} onClick={() => {
+              if (!showUpload) setUploadMeta(columnDefaults(l.settings.columns));
+              setShowUpload(!showUpload);
+            }}>بارگذاری</Button>}
             {can(p, "add") && <Button icon={<FolderAddOutlined />} onClick={() => setFolderDialog({ mode: "new", name: "" })}>پوشهٔ جدید</Button>}
             <Dropdown menu={{ items: more }}><Button icon={<MoreOutlined />} /></Dropdown>
           </>
@@ -323,6 +377,15 @@ export function LibraryPage() {
       />
       {showUpload && (
         <Card size="small" style={{ marginBottom: 12 }}>
+          {l.settings.columns.length > 0 && (
+            <>
+              <Typography.Text strong>مشخصات اسناد این بارگذاری</Typography.Text>
+              <MetadataEditor columns={l.settings.columns} value={uploadMeta} onChange={setUploadMeta} />
+              {missing.length > 0 && (
+                <Alert type="warning" showIcon style={{ marginBottom: 8 }} title={`برای انتشار این مشخصات را پر کنید: ${missing.map((m) => `«${m}»`).join("، ")}`} />
+              )}
+            </>
+          )}
           <Upload.Dragger {...uploadProps(false)}>
             <p className="ant-upload-drag-icon"><InboxOutlined /></p>
             <p>فایل‌ها را اینجا رها کنید یا برای انتخاب کلیک کنید</p>
@@ -373,20 +436,26 @@ export function LibraryPage() {
         <Col xs={24} md={17} lg={18}>
           <Card size="small">
             <Space wrap style={{ marginBottom: 12 }}>
-              <Input.Search allowClear placeholder="جست‌وجو در نام، مشخصات و متن اسناد" style={{ width: 320 }} onSearch={(v) => { setQ(v); setPage(1); }} />
+              <Input.Search allowClear placeholder="جست‌وجو در نام، مشخصات و متن اسناد" style={{ width: 320 }} onSearch={(v) => { setQ(v); setPage(1); setSelected([]); }} />
               <Select allowClear placeholder="وضعیت" style={{ width: 160 }} value={status} onChange={(v) => { setStatus(v); setPage(1); }}
                 options={Object.entries(STATUS_LABEL).map(([value, label]) => ({ value, label }))} />
               <Space size={4}><Switch size="small" checked={recursive} onChange={(v) => { setRecursive(v); setPage(1); }} /><span>با زیرپوشه‌ها</span></Space>
               <Tooltip title="تازه‌سازی"><Button icon={<ReloadOutlined />} onClick={refresh} /></Tooltip>
+              {selected.length > 0 && <Button icon={<EditOutlined />} onClick={() => setBulkOpen(true)}>ویرایش گروهی {faNum(selected.length)} سند</Button>}
             </Space>
             <Table
               size="small"
               rowKey="id"
+              rowSelection={can(p, "edit") ? {
+                selectedRowKeys: selected,
+                onChange: setSelected,
+                getCheckboxProps: (d: DocItem) => ({ disabled: !can(d.permissions ?? [], "edit") }),
+              } : undefined}
               loading={docs.isLoading}
               dataSource={docs.data?.items ?? []}
               scroll={{ x: true }}
               locale={{ emptyText: <Empty description={q ? "سندی پیدا نشد" : "این پوشه خالی است"} /> }}
-              pagination={{ current: page, pageSize: 50, total: docs.data?.total ?? 0, onChange: setPage, showSizeChanger: false, showTotal: (t) => `${faNum(t)} سند` }}
+              pagination={{ current: page, pageSize: 50, total: docs.data?.total ?? 0, onChange: (n) => { setPage(n); setSelected([]); }, showSizeChanger: false, showTotal: (t) => `${faNum(t)} سند` }}
               columns={[
                 {
                   title: "نام",
@@ -423,6 +492,10 @@ export function LibraryPage() {
         </Col>
       </Row>
       {actions.dialogs}
+      {bulkOpen && (
+        <BulkEditDialog library={l} docs={(docs.data?.items ?? []).filter((d) => selected.includes(d.id))} onClose={() => setBulkOpen(false)}
+          onDone={(allSaved) => { if (allSaved) setSelected([]); refresh(); }} />
+      )}
       <Modal title={folderDialog?.mode === "rename" ? "تغییر نام پوشه" : "پوشهٔ جدید"} open={!!folderDialog} onCancel={() => setFolderDialog(null)} onOk={saveFolder} okText="ذخیره" destroyOnHidden>
         <Input autoFocus value={folderDialog?.name} onChange={(e) => setFolderDialog((f) => (f ? { ...f, name: e.target.value } : f))} onPressEnter={saveFolder} placeholder="نام پوشه" />
         {folderDialog?.mode === "new" && <div className="muted" style={{ marginTop: 6 }}>{currentFolder ? `درون «${currentFolder.name}»` : "در ریشهٔ کتابخانه"}</div>}

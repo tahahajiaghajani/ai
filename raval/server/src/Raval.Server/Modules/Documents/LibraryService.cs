@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Dapper;
@@ -5,10 +6,13 @@ using Npgsql;
 using Raval.Core.Access;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
+using Raval.Core.Conditions;
 using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Jobs;
 using Raval.Modules.Workspaces;
+using Raval.Core.Persian;
+using Raval.Core.Storage;
 
 namespace Raval.Modules.Documents;
 
@@ -16,12 +20,15 @@ public sealed record LibraryInput(Guid WorkspaceId, string Key, string Name, str
 public sealed record LibraryUpdate(string? Name, string? Description, JsonObject? Settings);
 public sealed record FolderInput(Guid? ParentId, string Name);
 public sealed record FolderUpdate(string? Name, Guid? ParentId, bool MoveToRoot = false);
+/// <summary>A recycle-bin entry: «document», «folder» (a deleted tree) or, in the workspace's bin, «library».</summary>
 public sealed record RecycleItem(string Type, Guid Id);
 public sealed record RecycleRequest(List<RecycleItem> Items);
 
 /// <summary>Libraries (securable under the workspace), folders (tree with materialised paths, optional unique
-/// permissions), securables on demand for folders and documents, and the recycle bin.</summary>
-public sealed partial class LibraryService(Db db, AccessService access, Securables securables, DocAccess docAccess, AuditService audit, JobQueue queue)
+/// permissions), securables on demand for folders and documents, and the recycle bin in two stages: a library's own
+/// bin, and the workspace's bin for its administrators with what the libraries' bins emptied and the deleted libraries.</summary>
+public sealed partial class LibraryService(Db db, AccessService access, Securables securables, DocAccess docAccess, AuditService audit,
+    BlobStore blobs, JobQueue queue, AiGovernance governance)
 {
     public static readonly string[] AllowedColumnTypes =
     [
@@ -62,7 +69,18 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
 
     public static LibrarySettings ValidateSettings(JsonObject? json, LibrarySettings? current = null)
     {
-        var s = json is null ? current ?? new LibrarySettings() : LibrarySettings.From(json);
+        LibrarySettings s;
+        if (json is null) s = current ?? new LibrarySettings();
+        else
+        {
+            // a value of the wrong type is refused (it never resets the library's settings to the defaults)
+            try { s = json.Deserialize<LibrarySettings>(Json.Options) ?? new LibrarySettings(); }
+            catch (JsonException e)
+            {
+                var field = (e.Path ?? "").TrimStart('$', '.');
+                throw ApiException.Validation(new Dictionary<string, string[]> { [field.Length > 0 ? field : "settings"] = ["تنظیمات کتابخانه معتبر نیست."] });
+            }
+        }
         var errors = new Dictionary<string, string[]>();
         if (s.Versioning is not ("none" or "major" or "major_minor")) errors["versioning"] = ["نسخه‌بندی باید «بدون نسخه»، «اصلی» یا «اصلی و فرعی» باشد."];
         if (s.MaxVersions is < 0 or > 1000) errors["maxVersions"] = ["تعداد نسخه‌های نگه‌داشته باید بین ۰ تا ۱۰۰۰ باشد."];
@@ -76,7 +94,10 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             if (!ColumnKeyRegex().IsMatch(c.Key) || ReservedKeys.Contains(c.Key)) errors[field + ".key"] = [$"کلید ستون «{c.Key}» معتبر نیست (حرف لاتین، عدد و _؛ نام‌های رزروشده مجاز نیست)."];
             else if (!keys.Add(c.Key)) errors[field + ".key"] = [$"کلید ستون «{c.Key}» تکراری است."];
             if (c.Label.Length == 0) errors[field + ".label"] = ["عنوان ستون لازم است."];
-            if (!AllowedColumnTypes.Contains(c.Type)) errors[field + ".type"] = [$"نوع «{c.Type}» برای ستون کتابخانه مجاز نیست."];
+            c.Help = string.IsNullOrWhiteSpace(c.Help) ? null : c.Help.Trim();
+            if (c.Help is { Length: > 500 }) errors[field + ".help"] = ["راهنمای ستون حداکثر ۵۰۰ نویسه است."];
+            var typed = AllowedColumnTypes.Contains(c.Type);
+            if (!typed) errors[field + ".type"] = [$"نوع «{c.Type}» برای ستون کتابخانه مجاز نیست."];
             if (c.Type is "select" or "multiselect" or "radio" or "checkboxes")
             {
                 c.Options = (c.Options ?? []).Where(o => !string.IsNullOrWhiteSpace(o.Value)).ToList();
@@ -84,9 +105,23 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
                 if (c.Options.Count == 0) errors[field + ".options"] = ["گزینه‌های ستون را وارد کنید."];
             }
             else c.Options = null;
+            // a default is kept as a value of the column (what an upload would store), so it is checked like one
+            if (ConditionEvaluator.IsBlank(c.Default)) c.Default = null;
+            else if (typed && !errors.ContainsKey(field + ".options"))
+            {
+                var (value, error) = DocumentService.Coerce(c, c.Default!);
+                if (error is not null) errors[field + ".default"] = [$"مقدار پیش‌فرض «{c.Label}»: {error}"];
+                else c.Default = value;
+            }
         }
         s.AllowedExtensions = s.AllowedExtensions.Select(e => e.Trim().ToLowerInvariant()).Where(e => e.Length > 0)
             .Select(e => e.StartsWith('.') ? e : "." + e).Distinct().ToList();
+        // AI governance: confidential and secret libraries never reach a model; summaries are AI
+        s.Sensitivity = (s.Sensitivity ?? "").Trim();
+        s.AiExcluded ??= [];
+        if (!AiGovernance.Sensitivities.Contains(s.Sensitivity)) errors["sensitivity"] = ["طبقه‌بندی باید «عمومی»، «داخلی»، «محرمانه» یا «سری» باشد."];
+        else if (s.Closed && s.AiEnabled) errors["aiEnabled"] = ["هوش مصنوعی برای کتابخانهٔ محرمانه یا سری روشن نمی‌شود."];
+        if (s.AutoSummary && !s.AiOpen && !errors.ContainsKey("aiEnabled")) errors["autoSummary"] = ["خلاصهٔ خودکار به روشن بودن هوش مصنوعی کتابخانه نیاز دارد."];
         if (errors.Count > 0) throw ApiException.Validation(errors);
         return s;
     }
@@ -106,6 +141,9 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         await access.Demand(who, ws.SecurableId, Perm.ManageLists, ct, "برای ساخت کتابخانه دسترسی «طراحی فرم و فهرست» در این فضای کاری لازم است.");
         ValidateName(input.Name, input.Key);
         var settings = ValidateSettings(input.Settings);
+        await governance.Resolve(settings, null, ct);
+        // the AI on, a classification or exclusions from the start: decided by those who manage the workspace's permissions
+        if (AiGovernance.Chosen(settings)) await access.Demand(who, ws.SecurableId, Perm.ManagePermissions, ct, AiGovernance.NeedsManagePermissions);
         if (await db.Scalar<bool>("select exists(select 1 from docs.libraries where key = @key and deleted_at is null)", new { key = input.Key }, ct))
             throw ApiException.Validation(new Dictionary<string, string[]> { ["key"] = ["این کلید پیش‌تر استفاده شده است."] });
         var id = Guid.CreateVersion7();
@@ -118,6 +156,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
                 values (@id, @ws, @sid, @key, @name, @description, @settings, @by)
                 """, new { id, ws = ws.Id, sid, key = input.Key, name = input.Name.Trim(), description = input.Description?.Trim(), settings = new Jsonb(settings.ToJson()), by = who.User?.Id }, ct));
             await audit.Write(who, "documents.library_created", "library", id.ToString(), new { input.Key, input.Name, settings = settings.ToJson() }, ws.Id, tx, ct);
+            await governance.Record(who, audit, new LibraryRow { Id = id, WorkspaceId = ws.Id, SecurableId = sid, Name = input.Name.Trim() }, null, settings, tx, ct);
         }, ct);
         access.InvalidateSecurables();
         return id;
@@ -128,7 +167,9 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         var lib = await Library(id, ct);
         await access.Demand(who, lib.SecurableId, Perm.ManageLists, ct);
         if (input.Name is not null) ValidateName(input.Name, null);
-        var settings = ValidateSettings(input.Settings, lib.Parsed);
+        var settings = ValidateSettings(AiGovernance.KeepUnsent(input.Settings, lib.Parsed), lib.Parsed);
+        await governance.Resolve(settings, lib.Parsed, ct);
+        if (AiGovernance.Changed(lib.Parsed, settings)) await access.Demand(who, lib.SecurableId, Perm.ManagePermissions, ct, AiGovernance.NeedsManagePermissions);
         await db.Tx(async (c, tx) =>
         {
             await RequireWritable(tx, lib, ct);
@@ -136,6 +177,12 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
                 new { id, name = input.Name?.Trim(), description = input.Description, settings = new Jsonb(settings.ToJson()) }, ct));
             if (input.Name is not null) await securables.Rename(tx, lib.SecurableId, input.Name.Trim(), ct);
             await audit.Write(who, "documents.library_updated", "library", id.ToString(), new { input.Name, settings = settings.ToJson() }, lib.WorkspaceId, tx, ct);
+            await governance.Record(who, audit, lib, lib.Parsed, settings, tx, ct);
+            // the AI just turned on: what is already there is embedded for semantic search (the sweep queues what has no
+            // vectors, now rather than at its next run)
+            if (settings.AiOpen && !lib.Parsed.AiOpen)
+                await queue.Enqueue(Lanes.Ingest, EmbedSweepJob.KindName, new { libraryId = id },
+                    new EnqueueOptions(0, OwnerId: who.User?.Id, DedupeKey: EmbedSweepJob.KindName + ":opened"), tx, ct);
             // summaries just switched on: summarise what is already there (in the background)
             if (settings.AutoSummary && !lib.Parsed.AutoSummary)
                 await c.ExecuteAsync(tx.Cmd("""
@@ -147,16 +194,38 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         }, ct);
     }
 
-    public async Task DeleteLibrary(UserContext who, Guid id, CancellationToken ct = default)
+    /// <summary>
+    /// Deletes a library: only its workspace's administrators («مدیریت فضای کاری»; «ویرایش» designs its columns but never
+    /// deletes it), who type its name to confirm. It waits in the workspace's recycle bin (<see cref="WorkspaceBin"/>)
+    /// until they restore it or delete it for good, or the retention period ends.
+    /// </summary>
+    public async Task DeleteLibrary(UserContext who, Guid id, string? confirm, CancellationToken ct = default)
     {
         var lib = await Library(id, ct);
-        await access.Demand(who, lib.SecurableId, Perm.ManageLists, ct);
+        await access.Demand(who, lib.SecurableId, Perm.ManageWorkspace, ct, "حذف کتابخانه دسترسی «مدیریت فضای کاری» لازم دارد.");
+        if (PersianText.Normalize((confirm ?? "").Trim()) != PersianText.Normalize(lib.Name.Trim()))
+            throw ApiException.Validation(new Dictionary<string, string[]> { ["confirm"] = [$"برای حذف، نام کتابخانه («{lib.Name}») را بنویسید."] },
+                "نام کتابخانه درست نوشته نشده است.");
         await db.Tx(async (c, tx) =>
         {
             await RequireWritable(tx, lib, ct);
-            await c.ExecuteAsync(tx.Cmd("update docs.libraries set deleted_at = now() where id = @id", new { id }, ct));
+            if (await c.ExecuteAsync(tx.Cmd("update docs.libraries set deleted_at = now(), deleted_by = @by where id = @id and deleted_at is null", new { id, by = who.User?.Id }, ct)) == 0)
+                throw ApiException.NotFound("کتابخانه پیدا نشد.");
             await audit.Write(who, "documents.library_deleted", "library", id.ToString(), new { lib.Key, lib.Name }, lib.WorkspaceId, tx, ct);
         }, ct);
+    }
+
+    /// <summary>The access review shown before a library's AI is turned on (holders of «مدیریت دسترسی» on it).</summary>
+    public async Task<AiReview> AiReview(UserContext who, Guid id, CancellationToken ct = default)
+    {
+        who.Require();
+        var lib = await Library(id, ct);
+        var p = await access.Effective(who, lib.SecurableId, ct);
+        if (!p.Has(Perm.ManagePermissions))
+            throw p.Has(Perm.BrowseStructure) || p.Has(Perm.ViewItems)
+                ? ApiException.Forbidden("بازبینی دسترسی‌ها پیش از روشن کردن هوش مصنوعی دسترسی «مدیریت دسترسی» می‌خواهد.")
+                : ApiException.NotFound("کتابخانه پیدا نشد.");
+        return await governance.Review(lib, ct);
     }
 
     /// <summary>
@@ -340,6 +409,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             var current = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("select securable_id from docs.folders where id = @id for update", new { id }, ct));
             if (current is { } already) return already;
             var s = await securables.Create(tx, "folder", parentSec, folder.Name, who.User?.Id, lib.WorkspaceId, ct: ct);
+            await AiGovernance.Label(tx, s, lib, ct);
             await c.ExecuteAsync(tx.Cmd("update docs.folders set securable_id = @s where id = @id", new { s, id }, ct));
             // securables below the folder now hang under it (same ACL while everything inherits)
             await c.ExecuteAsync(tx.Cmd("""
@@ -432,10 +502,13 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         await db.Tx(async (c, tx) =>
         {
             await RequireWritable(tx, lib, ct);
-            await c.ExecuteAsync(tx.Cmd("update docs.folders set deleted_at = now(), deleted_by = @by, delete_batch = @batch where @id = any(path) and deleted_at is null",
-                new { id, by = who.User?.Id, batch }, ct));
+            // a deleted item starts in the library's bin (the first stage)
             await c.ExecuteAsync(tx.Cmd("""
-                update docs.documents set deleted_at = now(), deleted_by = @by, delete_batch = @batch
+                update docs.folders set deleted_at = now(), deleted_by = @by, delete_batch = @batch, purged_at = null, purged_by = null
+                where @id = any(path) and deleted_at is null
+                """, new { id, by = who.User?.Id, batch }, ct));
+            await c.ExecuteAsync(tx.Cmd("""
+                update docs.documents set deleted_at = now(), deleted_by = @by, delete_batch = @batch, purged_at = null, purged_by = null
                 where deleted_at is null and folder_id in (select f.id from docs.folders f where @id = any(f.path))
                 """, new { id, by = who.User?.Id, batch }, ct));
             await audit.Write(who, "documents.folder_deleted", "folder", id.ToString(), new { folder.Name, batch }, lib.WorkspaceId, tx, ct);
@@ -460,30 +533,36 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
 
     /// <summary>Recycle-bin entries of a library: deleted documents (not inside a deleted folder) and deleted folder
     /// trees, those the person deleted or may delete — trimmed like the live library: a folder only when its scope
-    /// may be seen (as in the folder tree), with the count of the documents inside that the person may read.</summary>
-    public async Task<List<JsonObject>> RecycleBin(UserContext who, LibraryRow lib, CancellationToken ct = default)
+    /// may be seen (as in the folder tree), with the count of the documents inside that the person may read. What the
+    /// bin emptied is in the workspace's bin (<see cref="WorkspaceBin"/>).</summary>
+    public Task<List<JsonObject>> RecycleBin(UserContext who, LibraryRow lib, CancellationToken ct = default) => Bin(who, lib, second: false, ct);
+
+    /// <summary>The entries of one stage of a library's recycle bin; the second stage (what its bin emptied) lists every
+    /// entry, for the workspace's administrators, trimmed to what the person may read as the first stage is.</summary>
+    private async Task<List<JsonObject>> Bin(UserContext who, LibraryRow lib, bool second, CancellationToken ct)
     {
         var scope = await docAccess.Scope(who, [lib], ct: ct);
-        var all = await access.Has(who, lib.SecurableId, Perm.DeleteItems, ct) || scope.Bypass;
+        var all = second || scope.Bypass || await access.Has(who, lib.SecurableId, Perm.DeleteItems, ct);
         // the size of the version the person read (a reader of the published version is not told a newer draft's)
         var docs = await db.Rows($"""
             select 'document' as type, d.id, d.name, d.folder_id as parent_id, d.deleted_at, d.deleted_by, u.display_name as deleted_by_name,
-                   {DocAccess.ReadField("size", lib.Parsed)!.Value.Sql} as size
-            from docs.documents d {scope.Joins} left join iam.users u on u.id = d.deleted_by
-            where d.library_id = @lib and d.deleted_at is not null and l.deleted_at is null and vis.vid is not null and {scope.AccessSql}
+                   d.purged_at, p.display_name as purged_by_name, {DocAccess.ReadField("size", lib.Parsed)!.Value.Sql} as size
+            from docs.documents d {scope.Joins} left join iam.users u on u.id = d.deleted_by left join iam.users p on p.id = d.purged_by
+            where d.library_id = @lib and d.deleted_at is not null and (d.purged_at is not null) = @second and vis.vid is not null and {scope.AccessSql}
               and (d.deleted_by = @me or @all)
               and not exists (select 1 from docs.folders f where f.delete_batch = d.delete_batch)
             order by d.deleted_at desc limit 500
-            """, scope.Args(new { lib = lib.Id, me = who.User?.Id ?? Guid.Empty, all }), ct);
+            """, scope.Args(new { lib = lib.Id, me = who.User?.Id ?? Guid.Empty, all, second }), ct);
         var folders = await db.Rows($"""
-            select 'folder' as type, f.id, f.name, f.parent_id, f.deleted_at, f.deleted_by, u.display_name as deleted_by_name, docs.folder_scope(f.id) as scope_securable_id,
+            select 'folder' as type, f.id, f.name, f.parent_id, f.deleted_at, f.deleted_by, u.display_name as deleted_by_name,
+                   f.purged_at, p.display_name as purged_by_name, docs.folder_scope(f.id) as scope_securable_id,
                    (select count(*) from docs.documents d {scope.Joins}
-                    where d.delete_batch = f.delete_batch and l.deleted_at is null and vis.vid is not null and {scope.AccessSql}) as documents
-            from docs.folders f left join iam.users u on u.id = f.deleted_by
-            where f.library_id = @lib and f.deleted_at is not null and (f.deleted_by = @me or @all)
-              and not exists (select 1 from docs.folders p where p.id = f.parent_id and p.delete_batch = f.delete_batch)
+                    where d.delete_batch = f.delete_batch and vis.vid is not null and {scope.AccessSql}) as documents
+            from docs.folders f left join iam.users u on u.id = f.deleted_by left join iam.users p on p.id = f.purged_by
+            where f.library_id = @lib and f.deleted_at is not null and (f.purged_at is not null) = @second and (f.deleted_by = @me or @all)
+              and not exists (select 1 from docs.folders pf where pf.id = f.parent_id and pf.delete_batch = f.delete_batch)
             order by f.deleted_at desc limit 200
-            """, scope.Args(new { lib = lib.Id, me = who.User?.Id ?? Guid.Empty, all }), ct);
+            """, scope.Args(new { lib = lib.Id, me = who.User?.Id ?? Guid.Empty, all, second }), ct);
         var reads = await FolderReader(who, lib, ct);
         var shown = new List<JsonObject>();
         foreach (var f in folders)
@@ -524,11 +603,23 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         await access.Demand(who, lib.SecurableId, Perm.AddItems, ct, "پوشهٔ این مورد حذف شده است و در ریشهٔ کتابخانه دسترسی «افزودن» ندارید؛ ابتدا پوشه را بازگردانید.");
     }
 
+    /// <summary>A deleted document that is an entry of one stage of the library's recycle bin and that the person may read
+    /// (404 otherwise): not one deleted with its folder, which is restored and emptied with that folder's entry, never by
+    /// its own id (as the bin lists it).</summary>
+    private async Task<DocumentRow> BinDocument(UserContext who, LibraryRow lib, Guid id, bool second, CancellationToken ct)
+    {
+        var d = await db.One<DocumentRow>("""
+            select d.* from docs.documents d
+            where d.id = @id and d.library_id = @lib and d.deleted_at is not null and (d.purged_at is not null) = @second
+              and not exists (select 1 from docs.folders f where f.delete_batch = d.delete_batch)
+            """, new { id, lib = lib.Id, second }, ct);
+        if (d is null || await docAccess.VisibleVersion(who, d.Id, lib, includeDeleted: true, ct) is null) throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
+        return d;
+    }
+
     private async Task RestoreDocument(UserContext who, LibraryRow lib, Guid id, CancellationToken ct)
     {
-        var d = await db.One<DocumentRow>("select * from docs.documents where id = @id and library_id = @lib and deleted_at is not null", new { id, lib = lib.Id }, ct)
-                ?? throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
-        if (await docAccess.VisibleVersion(who, d.Id, lib, includeDeleted: true, ct) is null) throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
+        var d = await BinDocument(who, lib, id, second: false, ct);
         if (!await MayRestore(who, lib, d.DeletedBy, DocAccess.EffectiveSecurable(d, lib), ct)) throw ApiException.Forbidden();
         await db.Tx(async (c, tx) =>
         {
@@ -538,8 +629,8 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             var folder = folderAlive ? d.FolderId : null;
             var name = await FreeName(tx, lib.Id, folder, d.Name, d.Id, ct);
             await c.ExecuteAsync(tx.Cmd("""
-                update docs.documents set deleted_at = null, deleted_by = null, delete_batch = null, folder_id = @folder, name = @name,
-                  scope_securable_id = case when securable_id is not null then securable_id else docs.folder_scope(@folder) end
+                update docs.documents set deleted_at = null, deleted_by = null, delete_batch = null, purged_at = null, purged_by = null,
+                  folder_id = @folder, name = @name, scope_securable_id = case when securable_id is not null then securable_id else docs.folder_scope(@folder) end
                 where id = @id
                 """, new { id, folder, name }, ct));
             if (d.SecurableId is { } s && folder != d.FolderId)
@@ -548,15 +639,15 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         }, ct);
     }
 
-    /// <summary>A deleted folder the person may see that is a recycle-bin entry: the top of its delete batch (the
-    /// folders below it are restored and purged with it, never by their own id).</summary>
-    private async Task<FolderRow> BinFolder(UserContext who, LibraryRow lib, Guid id, CancellationToken ct)
+    /// <summary>A deleted folder the person may see that is an entry of one stage of the recycle bin: the top of its
+    /// delete batch (the folders below it are restored and purged with it, never by their own id).</summary>
+    private async Task<FolderRow> BinFolder(UserContext who, LibraryRow lib, Guid id, bool second, CancellationToken ct)
     {
         var f = await db.One<FolderRow>("""
             select f.* from docs.folders f
-            where f.id = @id and f.library_id = @lib and f.deleted_at is not null
+            where f.id = @id and f.library_id = @lib and f.deleted_at is not null and (f.purged_at is not null) = @second
               and not exists (select 1 from docs.folders p where p.id = f.parent_id and p.delete_batch = f.delete_batch)
-            """, new { id, lib = lib.Id }, ct);
+            """, new { id, lib = lib.Id, second }, ct);
         if (f is null) throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
         var scope = await db.Scalar<Guid?>("select docs.folder_scope(@id)", new { id = f.Id }, ct);
         if (!await (await FolderReader(who, lib, ct))(scope)) throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
@@ -565,7 +656,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
 
     private async Task RestoreFolder(UserContext who, LibraryRow lib, Guid id, CancellationToken ct)
     {
-        var f = await BinFolder(who, lib, id, ct);
+        var f = await BinFolder(who, lib, id, second: false, ct);
         if (!await MayRestore(who, lib, f.DeletedBy, await docAccess.FolderSecurable(f.Id, lib, ct), ct)) throw ApiException.Forbidden();
         await db.Tx(async (c, tx) =>
         {
@@ -579,8 +670,13 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
                      select exists(select 1 from docs.folders where library_id = @lib and parent_id is not distinct from @parent and lower(name) = lower(@name) and deleted_at is null)
                      """, new { lib = lib.Id, parent = parent?.Id, name }, ct)); i++)
                 name = $"{f.Name} ({DocText.Fa(i)})";
-            await c.ExecuteAsync(tx.Cmd("update docs.folders set deleted_at = null, deleted_by = null, delete_batch = null where delete_batch = @b", new { b = f.DeleteBatch }, ct));
-            await c.ExecuteAsync(tx.Cmd("update docs.documents set deleted_at = null, deleted_by = null, delete_batch = null where delete_batch = @b", new { b = f.DeleteBatch }, ct));
+            // what comes back is in no stage of the bin
+            await c.ExecuteAsync(tx.Cmd("""
+                update docs.folders set deleted_at = null, deleted_by = null, delete_batch = null, purged_at = null, purged_by = null where delete_batch = @b
+                """, new { b = f.DeleteBatch }, ct));
+            await c.ExecuteAsync(tx.Cmd("""
+                update docs.documents set deleted_at = null, deleted_by = null, delete_batch = null, purged_at = null, purged_by = null where delete_batch = @b
+                """, new { b = f.DeleteBatch }, ct));
             await c.ExecuteAsync(tx.Cmd("update docs.folders set name = @name, parent_id = @parent where id = @id", new { id, name, parent = parent?.Id }, ct));
             if (parent?.Id != f.ParentId) await Rebase(tx, lib, id, parent?.Path ?? [], ct);
             await audit.Write(who, "documents.folder_restored", "folder", id.ToString(), new { f.Name, parent = parent?.Id }, lib.WorkspaceId, tx, ct);
@@ -601,8 +697,12 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         return candidate;
     }
 
-    /// <summary>Deletes recycle-bin entries for good (rows, versions, chunks, unique securables; files stay in the content
-    /// store). A folder entry takes its whole deleted tree, so it needs «حذف» over everything in it, as deleting it did.</summary>
+    /// <summary>
+    /// Empties entries from a library's recycle bin: they move to the second stage, the workspace's bin
+    /// (<see cref="WorkspaceBin"/>), where its administrators restore them or delete them for good. A folder entry takes
+    /// its whole deleted tree, so it needs «حذف» over everything in it, as deleting it did, and a tree that still holds
+    /// something live stays where it is (409, as deleting it for good would).
+    /// </summary>
     public async Task Purge(UserContext who, Guid libraryId, RecycleRequest req, CancellationToken ct = default)
     {
         var lib = await Library(libraryId, ct);
@@ -610,33 +710,245 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         {
             if (item.Type == "folder")
             {
-                var f = await BinFolder(who, lib, item.Id, ct);
-                var batch = f.DeleteBatch!.Value;
-                var (folders, docs) = await BatchContent(batch, ct);
-                await DemandDeleteTree(who, lib, f, folders.Where(x => x.SecurableId is not null).Select(x => x.SecurableId!.Value).ToList(), docs, ct);
+                var f = await BinFolder(who, lib, item.Id, second: false, ct);
+                await DemandPurgeTree(who, lib, f, ct);
                 await db.Tx(async (c, tx) =>
                 {
                     await RequireWritable(tx, lib, ct);
-                    await PurgeBatch(tx, batch, ct);
-                    await audit.Write(who, "documents.folder_purged", "folder", f.Id.ToString(), new { f.Name }, lib.WorkspaceId, tx, ct);
+                    await StageBatch(tx, f.DeleteBatch!.Value, who.User?.Id, toSecond: true, ct);
+                    await audit.Write(who, "documents.folder_emptied", "folder", f.Id.ToString(), new { f.Name }, lib.WorkspaceId, tx, ct);
                 }, ct);
             }
             else
             {
-                var d = await db.One<DocumentRow>("select * from docs.documents where id = @id and library_id = @lib and deleted_at is not null", new { id = item.Id, lib = lib.Id }, ct)
-                        ?? throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
-                if (await docAccess.VisibleVersion(who, d.Id, lib, includeDeleted: true, ct) is null) throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
+                var d = await BinDocument(who, lib, item.Id, second: false, ct);
                 if (!await docAccess.Allows(who, d, lib, Perm.DeleteItems, ct)) throw ApiException.Forbidden();
                 await db.Tx(async (c, tx) =>
                 {
                     await RequireWritable(tx, lib, ct);
-                    await PurgeDocuments(tx, [d.Id], ct);
-                    await audit.Write(who, "documents.purged", "document", d.Id.ToString(), new { d.Name }, lib.WorkspaceId, tx, ct);
+                    await c.ExecuteAsync(tx.Cmd("update docs.documents set purged_at = now(), purged_by = @by where id = @id and deleted_at is not null and purged_at is null",
+                        new { id = d.Id, by = who.User?.Id }, ct));
+                    await audit.Write(who, "documents.emptied", "document", d.Id.ToString(), new { d.Name }, lib.WorkspaceId, tx, ct);
                 }, ct);
             }
         }
+    }
+
+    /// <summary>Purging (or emptying) a deleted folder tree needs «حذف» over everything in it, as deleting it did.</summary>
+    private async Task DemandPurgeTree(UserContext who, LibraryRow lib, FolderRow f, CancellationToken ct)
+    {
+        var (folders, docs) = await BatchContent(f.DeleteBatch!.Value, ct);
+        await DemandDeleteTree(who, lib, f, folders.Where(x => x.SecurableId is not null).Select(x => x.SecurableId!.Value).ToList(), docs, ct);
+    }
+
+    /// <summary>
+    /// Moves a deleted folder tree between the recycle bin's stages: everything deleted under it, as deleting it for good
+    /// takes it. A tree that still holds something live (left by an upload that raced the delete) is not emptied.
+    /// </summary>
+    private static async Task StageBatch(NpgsqlTransaction tx, Guid batch, Guid? by, bool toSecond, CancellationToken ct)
+    {
+        var c = tx.Connection!;
+        var roots = (await c.QueryAsync<Guid>(tx.Cmd("select id from docs.folders where delete_batch = @batch for update", new { batch }, ct))).ToArray();
+        if (roots.Length == 0) return;
+        if (toSecond) await RefuseLiveInside(tx, roots, ct);
+        var folders = (await c.QueryAsync<Guid>(tx.Cmd("select id from docs.folders where path && @roots and deleted_at is not null", new { roots }, ct))).ToArray();
+        var args = new { folders, batch, toSecond, by };
+        await c.ExecuteAsync(tx.Cmd("""
+            update docs.folders set purged_at = case when @toSecond then now() end, purged_by = case when @toSecond then @by end where id = any(@folders)
+            """, args, ct));
+        await c.ExecuteAsync(tx.Cmd("""
+            update docs.documents set purged_at = case when @toSecond then now() end, purged_by = case when @toSecond then @by end
+            where (folder_id = any(@folders) or delete_batch = @batch) and deleted_at is not null
+            """, args, ct));
+    }
+
+    // ------------------------------------------------------------------------------------------ the workspace's recycle bin
+
+    /// <summary>
+    /// The workspace's recycle bin, for its administrators («مدیریت فضای کاری» on a library): the deleted libraries, and
+    /// what the libraries' own bins emptied (the second stage) — trimmed as a library's bin is, so a folder whose scope
+    /// they may not see or a document they may not read is not listed.
+    /// </summary>
+    public async Task<List<JsonObject>> WorkspaceBin(UserContext who, Guid workspaceId, CancellationToken ct = default)
+    {
+        who.Require();
+        var libs = await db.Query<LibraryRow>("""
+            select l.* from docs.libraries l
+            where l.workspace_id = @workspaceId and (l.deleted_at is not null
+              or exists (select 1 from docs.documents d where d.library_id = l.id and d.purged_at is not null)
+              or exists (select 1 from docs.folders f where f.library_id = l.id and f.purged_at is not null))
+            order by l.name
+            """, new { workspaceId }, ct);
+        var result = new List<JsonObject>();
+        foreach (var l in libs)
+        {
+            if (!await access.Has(who, l.SecurableId, Perm.ManageWorkspace, ct)) continue;
+            if (l.DeletedAt is not null)
+            {
+                result.Add((await db.Row("""
+                    select 'library' as type, l.id, l.name, l.key, l.deleted_at, l.deleted_by, u.display_name as deleted_by_name,
+                           (l.purge_requested_at is not null) as purging,
+                           (select count(*) from docs.documents d where d.library_id = l.id) as documents,
+                           (select coalesce(sum(d.size), 0) from docs.documents d where d.library_id = l.id) as size
+                    from docs.libraries l left join iam.users u on u.id = l.deleted_by where l.id = @id
+                    """, new { id = l.Id }, ct))!);
+                continue;
+            }
+            foreach (var e in await Bin(who, l, second: true, ct))
+            {
+                e["library"] = new JsonObject { ["id"] = l.Id, ["name"] = l.Name };
+                result.Add(e);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>Restores entries of the workspace's bin: a deleted library comes back (under a free key when its own was
+    /// taken meanwhile); what a library's bin emptied goes back to that bin, where its people restore it as before.</summary>
+    public async Task WorkspaceRestore(UserContext who, RecycleRequest req, CancellationToken ct = default)
+    {
+        foreach (var item in req.Items)
+        {
+            if (item.Type == "library")
+            {
+                await RestoreLibrary(who, item.Id, ct);
+                continue;
+            }
+            var lib = await AdministeredLibrary(who, item, ct);
+            if (item.Type == "folder")
+            {
+                var f = await BinFolder(who, lib, item.Id, second: true, ct);
+                await db.Tx(async (_, tx) =>
+                {
+                    await RequireWritable(tx, lib, ct);
+                    await StageBatch(tx, f.DeleteBatch!.Value, null, toSecond: false, ct);
+                    await audit.Write(who, "documents.folder_unemptied", "folder", f.Id.ToString(), new { f.Name }, lib.WorkspaceId, tx, ct);
+                }, ct);
+            }
+            else
+            {
+                var d = await BinDocument(who, lib, item.Id, second: true, ct);
+                await db.Tx(async (c, tx) =>
+                {
+                    await RequireWritable(tx, lib, ct);
+                    await c.ExecuteAsync(tx.Cmd("update docs.documents set purged_at = null, purged_by = null where id = @id", new { id = d.Id }, ct));
+                    await audit.Write(who, "documents.unemptied", "document", d.Id.ToString(), new { d.Name }, lib.WorkspaceId, tx, ct);
+                }, ct);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Deletes entries of the workspace's bin for good: documents and folder trees with their versions, chunks, unique
+    /// securables and the files nothing else uses (a folder entry needs «حذف» over everything in it, as deleting it
+    /// did); a deleted library is handed to its purge job (<see cref="LibraryPurgeJob"/>) and can no longer be restored.
+    /// </summary>
+    public async Task WorkspacePurge(UserContext who, RecycleRequest req, CancellationToken ct = default)
+    {
+        foreach (var item in req.Items)
+        {
+            if (item.Type == "library")
+            {
+                await RequestLibraryPurge(who, item.Id, ct);
+                continue;
+            }
+            var lib = await AdministeredLibrary(who, item, ct);
+            Guid[] files;
+            if (item.Type == "folder")
+            {
+                var f = await BinFolder(who, lib, item.Id, second: true, ct);
+                await DemandPurgeTree(who, lib, f, ct);
+                files = await db.Tx(async (_, tx) =>
+                {
+                    await RequireWritable(tx, lib, ct);
+                    var used = await PurgeBatch(tx, f.DeleteBatch!.Value, ct);
+                    await audit.Write(who, "documents.folder_purged", "folder", f.Id.ToString(), new { f.Name }, lib.WorkspaceId, tx, ct);
+                    return used;
+                }, ct);
+            }
+            else
+            {
+                var d = await BinDocument(who, lib, item.Id, second: true, ct);
+                if (!await docAccess.Allows(who, d, lib, Perm.DeleteItems, ct)) throw ApiException.Forbidden();
+                files = await db.Tx(async (_, tx) =>
+                {
+                    await RequireWritable(tx, lib, ct);
+                    var used = await PurgeDocuments(tx, [d.Id], ct);
+                    await audit.Write(who, "documents.purged", "document", d.Id.ToString(), new { d.Name }, lib.WorkspaceId, tx, ct);
+                    return used;
+                }, ct);
+            }
+            await blobs.Collect(files, ct);
+            access.InvalidateSecurables();
+        }
+    }
+
+    /// <summary>The live library of an emptied item that the person administers (its second stage is theirs).</summary>
+    private async Task<LibraryRow> AdministeredLibrary(UserContext who, RecycleItem item, CancellationToken ct)
+    {
+        var libraryId = await db.Scalar<Guid?>(item.Type == "folder"
+            ? "select library_id from docs.folders where id = @id and purged_at is not null"
+            : "select library_id from docs.documents where id = @id and purged_at is not null", new { id = item.Id }, ct);
+        var lib = libraryId is { } l ? await db.One<LibraryRow>("select * from docs.libraries where id = @l and deleted_at is null", new { l }, ct) : null;
+        if (lib is null) throw ApiException.NotFound("مورد در سطل بازیافت پیدا نشد.");
+        await access.Demand(who, lib.SecurableId, Perm.ManageWorkspace, ct, "سطل بازیافت فضای کاری دسترسی «مدیریت فضای کاری» لازم دارد.");
+        return lib;
+    }
+
+    /// <summary>A deleted library the person may restore or delete for good («مدیریت فضای کاری» on it), not yet being purged.</summary>
+    private async Task<LibraryRow> DeletedLibrary(UserContext who, Guid id, CancellationToken ct)
+    {
+        var lib = await db.One<LibraryRow>("select * from docs.libraries where id = @id and deleted_at is not null", new { id }, ct)
+                  ?? throw ApiException.NotFound("کتابخانه در سطل بازیافت پیدا نشد.");
+        await access.Demand(who, lib.SecurableId, Perm.ManageWorkspace, ct, "بازگرداندن یا حذف همیشگی کتابخانه دسترسی «مدیریت فضای کاری» لازم دارد.");
+        if (lib.PurgeRequestedAt is not null) throw ApiException.Conflict("این کتابخانه در حال حذف همیشگی است.", "purging");
+        return lib;
+    }
+
+    private async Task RestoreLibrary(UserContext who, Guid id, CancellationToken ct)
+    {
+        var lib = await DeletedLibrary(who, id, ct);
+        try
+        {
+            await db.Tx(async (c, tx) =>
+            {
+                await RequireWritable(tx, lib, ct);
+                var still = await c.ExecuteScalarAsync<bool>(tx.Cmd("""
+                    select exists(select 1 from docs.libraries where id = @id and deleted_at is not null and purge_requested_at is null for update)
+                    """, new { id }, ct));
+                if (!still) throw ApiException.Conflict("این کتابخانه در حال حذف همیشگی است.", "purging");
+                // its key was given to a library made meanwhile: it comes back under the next free one
+                var key = lib.Key;
+                for (var i = 2; await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from docs.libraries where key = @key and deleted_at is null)", new { key }, ct)); i++)
+                    key = $"{lib.Key}-{i}";
+                await c.ExecuteAsync(tx.Cmd("update docs.libraries set deleted_at = null, deleted_by = null, key = @key where id = @id", new { id, key }, ct));
+                await audit.Write(who, "documents.library_restored", "library", id.ToString(), new { lib.Name, key, previousKey = lib.Key }, lib.WorkspaceId, tx, ct);
+            }, ct);
+        }
+        catch (PostgresException e) when (e.SqlState == "23505")
+        {
+            throw ApiException.Conflict("کلید این کتابخانه هم‌زمان به کتابخانهٔ دیگری داده شد؛ دوباره تلاش کنید.", "exists");
+        }
         access.InvalidateSecurables();
     }
+
+    private async Task RequestLibraryPurge(UserContext who, Guid id, CancellationToken ct)
+    {
+        var lib = await DeletedLibrary(who, id, ct);
+        await db.Tx(async (c, tx) =>
+        {
+            await RequireWritable(tx, lib, ct);
+            if (await c.ExecuteAsync(tx.Cmd("update docs.libraries set purge_requested_at = now() where id = @id and deleted_at is not null and purge_requested_at is null",
+                    new { id }, ct)) == 0)
+                throw ApiException.Conflict("این کتابخانه در حال حذف همیشگی است.", "purging");
+            await QueueLibraryPurge(queue, tx, id, who.User?.Id, ct);
+            await audit.Write(who, "documents.library_purge_requested", "library", id.ToString(), new { lib.Key, lib.Name }, lib.WorkspaceId, tx, ct);
+        }, ct);
+    }
+
+    /// <summary>Queues the purge of a deleted library (its row marked purge_requested_at in the same transaction).</summary>
+    internal static Task QueueLibraryPurge(JobQueue queue, NpgsqlTransaction tx, Guid libraryId, Guid? by, CancellationToken ct) =>
+        queue.Enqueue(Lanes.System, LibraryPurgeJob.KindName, new { libraryId }, new EnqueueOptions(OwnerId: by, DedupeKey: "docs.library_purge:" + libraryId), tx, ct);
 
     /// <summary>What purging a delete batch removes: the deleted folders of its tree and the deleted documents in them
     /// (or deleted with it).</summary>
@@ -651,13 +963,21 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         return (folders, docs);
     }
 
-    /// <summary>Deletes deleted documents for good (a document restored meanwhile stays).</summary>
-    internal static async Task PurgeDocuments(NpgsqlTransaction tx, Guid[] ids, CancellationToken ct)
+    /// <summary>Deletes deleted documents for good (a document restored meanwhile stays; <paramref name="anyState"/>: the
+    /// documents of a deleted library, whatever their own state) with their versions, chunks and unique securables.
+    /// Returns the files their versions used, for <see cref="BlobStore.Collect"/> once the transaction committed.</summary>
+    internal static async Task<Guid[]> PurgeDocuments(NpgsqlTransaction tx, Guid[] ids, CancellationToken ct, bool anyState = false)
     {
         var c = tx.Connection!;
-        var secs = (await c.QueryAsync<Guid?>(tx.Cmd("delete from docs.documents where id = any(@ids) and deleted_at is not null returning securable_id", new { ids }, ct)))
+        var files = (await c.QueryAsync<Guid>(tx.Cmd("""
+            select distinct v.blob_id from docs.document_versions v join docs.documents d on d.id = v.document_id
+            where d.id = any(@ids) and (@anyState or d.deleted_at is not null)
+            """, new { ids, anyState }, ct))).ToArray();
+        var secs = (await c.QueryAsync<Guid?>(tx.Cmd("delete from docs.documents where id = any(@ids) and (@anyState or deleted_at is not null) returning securable_id",
+                new { ids, anyState }, ct)))
             .Where(s => s is not null).Select(s => s!.Value).ToArray();
         if (secs.Length > 0) await c.ExecuteAsync(tx.Cmd("delete from iam.securables where id = any(@secs)", new { secs }, ct));
+        return files;
     }
 
     /// <summary>
@@ -665,12 +985,27 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
     /// they belong to), then the unique securables. Something live inside (left by an upload that raced the delete
     /// before uploads locked their folder) is never purged with it: the purge stops with a message instead.
     /// </summary>
-    internal static async Task PurgeBatch(NpgsqlTransaction tx, Guid batch, CancellationToken ct)
+    internal static async Task<Guid[]> PurgeBatch(NpgsqlTransaction tx, Guid batch, CancellationToken ct)
     {
         var c = tx.Connection!;
         var roots = (await c.QueryAsync<Guid>(tx.Cmd("select id from docs.folders where delete_batch = @batch for update", new { batch }, ct))).ToArray();
-        if (roots.Length == 0) return;
-        var live = await c.ExecuteScalarAsync<string?>(tx.Cmd("""
+        if (roots.Length == 0) return [];
+        await RefuseLiveInside(tx, roots, ct);
+        var folders = (await c.QueryAsync<Guid>(tx.Cmd("select id from docs.folders where path && @roots and deleted_at is not null", new { roots }, ct))).ToArray();
+        var docs = (await c.QueryAsync<Guid>(tx.Cmd("""
+            select id from docs.documents where (folder_id = any(@folders) or delete_batch = @batch) and deleted_at is not null
+            """, new { folders, batch }, ct))).ToArray();
+        var files = await PurgeDocuments(tx, docs, ct);
+        var secs = (await c.QueryAsync<Guid>(tx.Cmd("select securable_id from docs.folders where id = any(@folders) and securable_id is not null", new { folders }, ct))).ToArray();
+        await c.ExecuteAsync(tx.Cmd("delete from docs.folders where id = any(@folders)", new { folders }, ct));
+        if (secs.Length > 0) await c.ExecuteAsync(tx.Cmd("delete from iam.securables where id = any(@secs)", new { secs }, ct));
+        return files;
+    }
+
+    /// <summary>A deleted tree that still holds something live is neither emptied nor purged: 409 naming it.</summary>
+    private static async Task RefuseLiveInside(NpgsqlTransaction tx, Guid[] roots, CancellationToken ct)
+    {
+        var live = await tx.Connection!.ExecuteScalarAsync<string?>(tx.Cmd("""
             select name from (
               select f.name from docs.folders f where f.path && @roots and f.deleted_at is null
               union all
@@ -679,13 +1014,5 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             """, new { roots }, ct));
         if (live is not null)
             throw ApiException.Conflict($"«{live}» درون این پوشهٔ حذف‌شده هنوز حذف نشده است؛ آن را به پوشهٔ دیگری منتقل یا حذف کنید.", "live_items");
-        var folders = (await c.QueryAsync<Guid>(tx.Cmd("select id from docs.folders where path && @roots and deleted_at is not null", new { roots }, ct))).ToArray();
-        var docs = (await c.QueryAsync<Guid>(tx.Cmd("""
-            select id from docs.documents where (folder_id = any(@folders) or delete_batch = @batch) and deleted_at is not null
-            """, new { folders, batch }, ct))).ToArray();
-        await PurgeDocuments(tx, docs, ct);
-        var secs = (await c.QueryAsync<Guid>(tx.Cmd("select securable_id from docs.folders where id = any(@folders) and securable_id is not null", new { folders }, ct))).ToArray();
-        await c.ExecuteAsync(tx.Cmd("delete from docs.folders where id = any(@folders)", new { folders }, ct));
-        if (secs.Length > 0) await c.ExecuteAsync(tx.Cmd("delete from iam.securables where id = any(@secs)", new { secs }, ct));
     }
 }

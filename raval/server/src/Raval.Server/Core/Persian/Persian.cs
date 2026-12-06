@@ -28,33 +28,67 @@ public static partial class PersianText
         return sb.ToString();
     }
 
-    /// <summary>Same rules as SQL core.fa_normalize: Arabic yeh/kaf → Persian, diacritics and tatweel removed,
-    /// digits to Latin, ZWNJ to space, alef variants to alef, lower case.</summary>
+    /// <summary>
+    /// The search form of text, the same in SQL (core.fa_normalize) and the browser (web/src/lib/persian.ts normalize),
+    /// which tests/Raval.Tests/Core/normalize-cases.json holds all three to: a hamza
+    /// carrier folds into its letter, so «مسئول/مسؤول/مسوول», «رئیس/رییس», «مسائل/مسایل» and «پائیز/پاییز» find each
+    /// other — «ئ» is «و» before a «و» (after any dropped marks) and «ی» elsewhere, «ؤ» is «و», «أ إ آ ٱ ٲ ٳ» are «ا», and
+    /// a hamza on the line («ء») is dropped; Arabic yeh and kaf are Persian ones, «ۀ ة ۂ» are «ه», a ZWNJ is a space,
+    /// vowel marks and the other Arabic combining marks (U+064B–U+065F, U+0670) and tatweel are dropped, Persian and
+    /// Arabic digits are Latin, and letters are lower case. Invisible direction marks stay (the documents' search drops
+    /// them too: DocText.IndexNormalize, docs.index_text). Stored and displayed text keeps its letters. Values stored or
+    /// indexed with an earlier form are rebuilt by <see cref="SearchRebuildJob"/>.
+    /// </summary>
     public static string Normalize(string? s)
     {
         if (string.IsNullOrEmpty(s)) return "";
         var sb = new StringBuilder(s.Length);
-        foreach (var ch in s)
-        {
-            switch (ch)
-            {
-                case 'ي' or 'ى': sb.Append('ی'); break;
-                case 'ك': sb.Append('ک'); break;
-                case 'ۀ' or 'ة': sb.Append('ه'); break;
-                case 'أ' or 'إ' or 'آ': sb.Append('ا'); break;
-                case '‌': sb.Append(' '); break;
-                case 'ـ': break;
-                case >= 'ً' and <= 'ْ': break;
-                case 'ٰ': break;
-                default:
-                    var fi = FaDigits.IndexOf(ch);
-                    if (fi < 0) fi = ArDigits.IndexOf(ch);
-                    sb.Append(fi >= 0 ? (char)('0' + fi) : char.ToLowerInvariant(ch));
-                    break;
-            }
-        }
+        for (var i = 0; i < s.Length; i++)
+            if (NormalizeAt(s, i) is { } c) sb.Append(c);
         return sb.ToString();
     }
+
+    /// <summary>The search form (<see cref="Normalize"/>) of the character at <paramref name="i"/>: null when it is
+    /// dropped. One character gives at most one, so a snippet maps every normalised character back to its original.</summary>
+    public static char? NormalizeAt(string s, int i)
+    {
+        var ch = s[i];
+        switch (ch)
+        {
+            case '\u0626': return WawFollows(s, i) ? '\u0648' : '\u06CC';                  // ئ
+            case '\u064A' or '\u0649': return '\u06CC';                                   // ي ى → ی
+            case '\u0643': return '\u06A9';                                                // ك → ک
+            case '\u06C0' or '\u0629' or '\u06C2': return '\u0647';                        // ۀ ة ۂ → ه
+            case '\u0623' or '\u0625' or '\u0622' or '\u0671' or '\u0672' or '\u0673': return '\u0627'; // أ إ آ ٱ ٲ ٳ → ا
+            case '\u0624': return '\u0648';                                                // ؤ → و
+            case '\u200C': return ' ';                                                    // ZWNJ
+        }
+        if (Dropped(ch)) return null;
+        var fi = FaDigits.IndexOf(ch);
+        if (fi < 0) fi = ArDigits.IndexOf(ch);
+        return fi >= 0 ? (char)('0' + fi) : char.ToLowerInvariant(ch);
+    }
+
+    /// <summary>Characters the search form leaves out: «ء», tatweel and the Arabic combining marks.</summary>
+    private static bool Dropped(char ch) => ch is '\u0621' or '\u0640' or (>= '\u064B' and <= '\u065F') or '\u0670';
+
+    /// <summary>Whether the next character that is not dropped is «و».</summary>
+    private static bool WawFollows(string s, int i)
+    {
+        for (var j = i + 1; j < s.Length; j++)
+        {
+            if (s[j] == '\u0648') return true;
+            if (!Dropped(s[j])) return false;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The characters whose search form changed with the hamza folding (a regular expression for .NET and PostgreSQL):
+    /// text holding none of them normalises as before, so <see cref="SearchRebuildJob"/> recomputes only values that
+    /// hold one.
+    /// </summary>
+    public const string ChangedCharacters = @"[\u0621\u0624\u0626\u0671-\u0673\u06C2\u0653-\u065F]";
 
     /// <summary>Display cleanup for stored text: Arabic letters to Persian, trimmed, single spaces.</summary>
     public static string Clean(string? s)

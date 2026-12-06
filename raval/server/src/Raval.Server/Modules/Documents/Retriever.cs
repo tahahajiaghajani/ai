@@ -47,7 +47,10 @@ public sealed record SearchResult(List<Passage> Passages, IReadOnlyList<QueryTer
 /// installed pgvector has it) — each leg with the person's read scope inside its WHERE clause, so security trimming
 /// happens before ranking, never after a top-k. Legs are fused with reciprocal-rank fusion (k = 60), optionally
 /// re-ranked by the reranker model, and every candidate gets a relevance (term coverage, vector similarity or the
-/// reranker's score) that decides «پاسخ در اسناد پیدا نشد».
+/// reranker's score) that decides «پاسخ در اسناد پیدا نشد». A library whose AI is not open to the person — its switch
+/// off (a new library), confidential or secret, or off for them (<see cref="DocAccess.AiRefusal"/>) — is searched by full
+/// text and trigrams only: no vectors (only libraries whose AI is on are embedded; vectors kept from before it was
+/// turned off or classified are not used) and never the reranker; answers never retrieve it.
 /// </summary>
 public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorIndexes vectors, SettingsService settings, ILogger<Retriever> log)
 {
@@ -69,12 +72,17 @@ public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorI
         if (libs.Count == 0) return SearchResult.None;
         var read = await docAccess.Scope(who, libs, forAi, ct);
         if (read.Empty) return new SearchResult([], terms, false, false, false, 0);
+        // libraries whose AI is not open to the person (off, confidential or secret, off for them): no vectors, no reranker
+        var closedList = new List<Guid>();
+        foreach (var l in libs)
+            if (await docAccess.AiRefusal(who, l, ct) is not null) closedList.Add(l.Id);
+        var closed = closedList.ToArray();
 
-        // the question's embedding (search without it when the model is busy or missing)
+        // the question's embedding (search without it when the model is busy or missing, or no library has vectors to use)
         float[]? qv = null;
         var model = ai.EmbeddingModel;
         var dims = ai.EmbeddingDimensions;
-        if (ai.IsAvailable(AiCapability.Embed) && model is { Length: > 0 } && dims > 0 && await vectors.Exists(model, dims, ct))
+        if (closed.Length < libs.Count && ai.IsAvailable(AiCapability.Embed) && model is { Length: > 0 } && dims > 0 && await vectors.Exists(model, dims, ct))
         {
             try
             {
@@ -145,10 +153,10 @@ public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorI
                     await c.ExecuteAsync(new CommandDefinition("select set_config('hnsw.iterative_scan', 'relaxed_order', true)", transaction: tx, cancellationToken: ct));
                 legs["vector"] = (await c.QueryAsync<long>(new CommandDefinition($"""
                     select c.id {from}
-                    where c.embed_model = {lit} and {where}
+                    where c.embed_model = {lit} and {where} and not (d.library_id = any(@s_closed))
                     order by {expr} <=> {qcast}
                     limit @n
-                    """, Args(new { qv, n }), tx, cancellationToken: ct))).ToList();
+                    """, Args(new { qv, n, s_closed = closed }), tx, cancellationToken: ct))).ToList();
             }
             await tx.CommitAsync(ct);
         }
@@ -166,13 +174,13 @@ public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorI
         var candidates = fused.OrderByDescending(x => x.Value.Score).Take(Math.Min(60, Math.Max(limit * 3, 20))).Select(x => x.Key).ToArray();
 
         // details (the read scope applies again)
-        var vsim = qv is null ? "null::float8" : $"case when c.embed_model = {lit} then 1 - ({expr} <=> {qcast}) end";
+        var vsim = qv is null ? "null::float8" : $"case when c.embed_model = {lit} and not (d.library_id = any(@s_closed)) then 1 - ({expr} <=> {qcast}) end";
         var rows = (await c.QueryAsync<Passage>(new CommandDefinition($"""
             select c.id as chunk_id, c.document_id, c.version_id, d.library_id, l.name as library_name, d.name as document_name, d.title,
                    vv.label as version_label, c.heading, c.page, c.page_end, c.content, {vsim} as vsim
             {from} left join docs.document_versions vv on vv.id = c.version_id
             where c.id = any(@ids) and {where}
-            """, Args(new { ids = candidates, qv }), cancellationToken: ct))).ToList();
+            """, Args(new { ids = candidates, qv, s_closed = closed }), cancellationToken: ct))).ToList();
         // the connection goes back to the pool before the reranker is asked (it may wait in the AI queue)
         await c.DisposeAsync();
 
@@ -187,18 +195,21 @@ public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorI
         }
 
         var reranked = false;
-        if (rows.Count > 1 && ai.IsAvailable(AiCapability.Rerank))
+        // only passages a model may read for the person go to the reranker
+        var modelMayRead = libs.Where(l => !closed.Contains(l.Id)).Select(l => l.Id).ToHashSet();
+        var open = rows.Where(r => modelMayRead.Contains(r.LibraryId)).ToList();
+        if (open.Count > 1 && ai.IsAvailable(AiCapability.Rerank))
         {
             try
             {
-                var top = rows.OrderByDescending(r => r.Fused).Take(20).ToList();
+                var top = open.OrderByDescending(r => r.Fused).Take(20).ToList();
                 var scores = await ai.Rerank(query, top.Select(r => Chunker.EmbeddingInput(r.Heading, r.Content.Length > 1500 ? r.Content[..1500] : r.Content)).ToList(),
                     new AiCaller(who.User?.Id, "docs.rerank", priority), ct);
                 if (scores.Length == top.Count)
                 {
                     var squash = scores.Any(x => x is < 0 or > 1);
                     for (var i = 0; i < top.Count; i++) top[i].Rerank = squash ? 1 / (1 + Math.Exp(-scores[i])) : scores[i];
-                    rows = top;
+                    rows = [.. top, .. rows.Where(r => !modelMayRead.Contains(r.LibraryId)).OrderByDescending(r => r.Fused).Take(20)];
                     reranked = true;
                 }
             }

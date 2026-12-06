@@ -1,46 +1,30 @@
 using System.Globalization;
 using System.Text;
+using Raval.Core.Persian;
 
 namespace Raval.Modules.Documents;
 
 /// <summary>
 /// Text helpers of the documents module. <see cref="IndexNormalize"/> is the search-only normalisation (mirrors SQL
-/// docs.index_text = core.fa_normalize + hamza marks and invisible direction/joiner characters removed); stored and
-/// displayed text keeps its original letters.
+/// docs.index_text): the core one (<see cref="PersianText.Normalize"/> = core.fa_normalize: hamza carriers, Arabic
+/// letters, vowel marks, digits and half spaces folded) without zero-width joiners and direction marks, which extracted
+/// text carries; stored and displayed text keeps its original letters.
 /// </summary>
 public static class DocText
 {
     private const string FaDigits = "۰۱۲۳۴۵۶۷۸۹";
     private const string ArDigits = "٠١٢٣٤٥٦٧٨٩";
 
-    /// <summary>Search normalisation of one character: null = dropped, otherwise the (lower-case) replacement.</summary>
-    private static char? NormChar(char ch)
-    {
-        switch (ch)
-        {
-            case 'ي' or 'ى': return 'ی';
-            case 'ك': return 'ک';
-            case 'ۀ' or 'ة': return 'ه';
-            case 'أ' or 'إ' or 'آ': return 'ا';
-            case '‌': return ' ';
-            case 'ـ': return null;
-            case >= 'ً' and <= 'ْ': return null;
-            case 'ٰ': return null;
-            case 'ٔ' or 'ٕ': return null;
-            case '‍' or '‎' or '‏': return null;
-            case >= '‪' and <= '‮': return null;
-        }
-        var fi = FaDigits.IndexOf(ch);
-        if (fi < 0) fi = ArDigits.IndexOf(ch);
-        return fi >= 0 ? (char)('0' + fi) : char.ToLowerInvariant(ch);
-    }
+    /// <summary>The search form of the character at <paramref name="i"/> (null: dropped).</summary>
+    private static char? IndexAt(string s, int i) =>
+        PersianText.NormalizeAt(s, i) is { } c && !(c is '\u200D' or '\u200E' or '\u200F' or (>= '\u202A' and <= '\u202E')) ? c : null;
 
     public static string IndexNormalize(string? s)
     {
         if (string.IsNullOrEmpty(s)) return "";
         var sb = new StringBuilder(s.Length);
-        foreach (var ch in s)
-            if (NormChar(ch) is { } c) sb.Append(c);
+        for (var i = 0; i < s.Length; i++)
+            if (IndexAt(s, i) is { } c) sb.Append(c);
         return sb.ToString();
     }
 
@@ -50,7 +34,7 @@ public static class DocText
         var sb = new StringBuilder(s.Length);
         var map = new List<int>(s.Length);
         for (var i = 0; i < s.Length; i++)
-            if (NormChar(s[i]) is { } c) { sb.Append(c); map.Add(i); }
+            if (IndexAt(s, i) is { } c) { sb.Append(c); map.Add(i); }
         return (sb.ToString(), map.ToArray());
     }
 

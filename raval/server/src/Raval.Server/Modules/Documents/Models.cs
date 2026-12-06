@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using Raval.Core.Access;
 using Raval.Core.Http;
 using Raval.Core.Settings;
@@ -17,16 +18,45 @@ public sealed class LibrarySettings
     public bool RequireCheckout { get; set; }
     /// <summary>Major versions wait for someone with «تأیید محتوا» before readers see them.</summary>
     public bool ContentApproval { get; set; }
-    /// <summary>Per-library AI switch: documents of this library are used in answers («پرسش از اسناد»).</summary>
-    public bool AiEnabled { get; set; } = true;
-    /// <summary>Summaries are generated in the background after indexing.</summary>
+    /// <summary>Per-library AI switch, off for a new library: its documents reach a model only while it is on — answers
+    /// («پرسش از اسناد», «پرسش از همین سند»), summaries, embeddings and the reranker (plain search finds them by full text
+    /// and trigrams while it is off). Holders of «مدیریت دسترسی» turn it on, after an access review
+    /// (<see cref="AiGovernance"/>).</summary>
+    public bool AiEnabled { get; set; }
+    /// <summary>Summaries are generated in the background after indexing (needs <see cref="AiEnabled"/>).</summary>
     public bool AutoSummary { get; set; }
+    /// <summary>Classification: public | internal | confidential | secret (also the sensitivity of the library's securables).
+    /// Confidential and secret libraries never reach a model: no answers, summaries, embeddings or reranking.</summary>
+    public string Sensitivity { get; set; } = "internal";
+    /// <summary>People, groups, units (with their sub-units) and roles for whom the library's AI is off while it is on.</summary>
+    public List<AiExclusion> AiExcluded { get; set; } = [];
     /// <summary>Typed metadata columns (field types of the form schema).</summary>
     public List<ColumnDef> Columns { get; set; } = [];
     /// <summary>Allowed extensions (".pdf"); empty = every type the storage settings allow.</summary>
     public List<string> AllowedExtensions { get; set; } = [];
 
     public bool Minor => Versioning == "major_minor";
+    /// <summary>Confidential or secret: never given to a model.</summary>
+    [JsonIgnore] public bool Closed => Sensitivity is "confidential" or "secret";
+    /// <summary>Its documents may reach a model (the switch on, neither confidential nor secret): answers, summaries,
+    /// embeddings and the reranker — for the people it is not off for (<see cref="AiExcluded"/>, DocAccess.AiRefusal).</summary>
+    [JsonIgnore] public bool AiOpen => AiEnabled && !Closed;
+
+    /// <summary><see cref="Closed"/> over the docs.libraries row <paramref name="alias"/> in SQL (jobs that see only rows).</summary>
+    public static string ClosedSql(string alias) => $"coalesce({alias}.settings->>'sensitivity', 'internal') in ('confidential', 'secret')";
+
+    /// <summary><see cref="AiOpen"/> over the docs.libraries row <paramref name="alias"/> in SQL (jobs that see only rows).</summary>
+    public static string AiOpenSql(string alias) => $"(coalesce({alias}.settings->>'aiEnabled', 'false') = 'true' and not {ClosedSql(alias)})";
+
+    /// <summary>The person is one of <see cref="AiExcluded"/>: the library's AI is off for them.</summary>
+    public bool AiExcludes(PrincipalSet p) => AiExcluded.Any(x => x.Id is { } id && x.Type switch
+    {
+        "user" => id == p.UserId,
+        "group" => p.Groups.Contains(id),
+        "org_unit" => p.OrgUnitId == id || p.OrgUnitPath.Contains(id),
+        "role" => p.Roles.Any(r => r.RoleId == id),
+        _ => false,
+    });
 
     public static LibrarySettings From(JsonNode? node)
     {
@@ -38,6 +68,15 @@ public sealed class LibrarySettings
     public JsonObject ToJson() => JsonSerializer.SerializeToNode(this, Json.Options)!.AsObject();
 }
 
+/// <summary>Whom a library's AI is off for: a user, a group, an org unit (and its sub-units) or a role.</summary>
+public sealed class AiExclusion
+{
+    public string Type { get; set; } = "";
+    public Guid? Id { get; set; }
+    /// <summary>Its name when it was chosen (written by the server).</summary>
+    public string? Name { get; set; }
+}
+
 public sealed class ColumnDef
 {
     public string Key { get; set; } = "";
@@ -45,7 +84,11 @@ public sealed class ColumnDef
     public string Type { get; set; } = "text";
     public bool Required { get; set; }
     public List<ColumnOption>? Options { get; set; }
+    /// <summary>A line under the field telling people what to enter.</summary>
     public string? Help { get; set; }
+    /// <summary>The value a new document gets when its upload leaves the column empty (typed like a value of the column;
+    /// it also fills a required column).</summary>
+    public JsonNode? Default { get; set; }
     /// <summary>Shown as a column of the library's document list.</summary>
     public bool ShowInList { get; set; } = true;
 }
@@ -93,6 +136,9 @@ public sealed class LibraryRow
     public Guid? CreatedBy { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime? DeletedAt { get; set; }
+    public Guid? DeletedBy { get; set; }
+    /// <summary>Set when its purge job was queued: the deleted library is no longer restored.</summary>
+    public DateTime? PurgeRequestedAt { get; set; }
 
     private LibrarySettings? _parsed;
     public LibrarySettings Parsed => _parsed ??= LibrarySettings.From(Settings);
@@ -111,6 +157,9 @@ public sealed class FolderRow
     public DateTime? DeletedAt { get; set; }
     public Guid? DeletedBy { get; set; }
     public Guid? DeleteBatch { get; set; }
+    /// <summary>Emptied from the library's recycle bin: waits in the workspace's bin (the second stage).</summary>
+    public DateTime? PurgedAt { get; set; }
+    public Guid? PurgedBy { get; set; }
 }
 
 public sealed class DocumentRow
@@ -144,6 +193,9 @@ public sealed class DocumentRow
     public DateTime? DeletedAt { get; set; }
     public Guid? DeletedBy { get; set; }
     public Guid? DeleteBatch { get; set; }
+    /// <summary>Emptied from the library's recycle bin: waits in the workspace's bin (the second stage).</summary>
+    public DateTime? PurgedAt { get; set; }
+    public Guid? PurgedBy { get; set; }
 }
 
 public sealed class VersionRow

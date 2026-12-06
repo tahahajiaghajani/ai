@@ -31,7 +31,7 @@ public class CitationMatchTests(TestApp app) : IClassFixture<TestApp>
         await app.CreateUser("cm_admin", admin: true);
         var admin = await app.Login("cm_admin");
         var ws = await Workspace(admin, "cm");
-        var lib = await Library(admin, ws, "cm-docs");
+        var lib = await Library(admin, ws, "cm-docs", new { aiEnabled = true });
         var loan = await UploadId(admin, lib, "وام ازدواج.txt", Passages[0]);
         await UploadId(admin, lib, "ضمانت‌نامه.txt", Passages[1]);
         await WaitJobs(app);

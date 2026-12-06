@@ -376,13 +376,38 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
 
 - **Libraries** (securable per library, child of workspace), folders (optional unique permissions), documents
   (unique permissions possible), versions major/minor with comments, check-out/check-in, content approval
-  (draft → pending → published, `ApproveItems`), metadata columns per library (typed, using the form field types),
-  tags, recycle bin (soft delete + restore), upload (single/multi/zip), preview (PDF in browser, text, images),
+  (draft → pending → published, `ApproveItems`), metadata columns per library (typed, using the form field types;
+  help text and a default value that fills new documents; a **required** column holds whenever readers could see
+  the document — an upload published at once, a new major version, a submit or an approval is refused (422 per
+  column) without it, only a draft never published may lack it), metadata entered on upload (the `metadata` field,
+  applied to every new document of that upload), bulk edit of columns and tags (`PATCH /api/documents/bulk`, each
+  document checked and saved on its own, the refused ones reported with status and reason),
+  tags, recycle bin in two stages (SharePoint style): a deleted document or folder waits in its library's bin, where
+  its people restore it; emptying it there moves it to the **workspace's bin**, which only the holders of «مدیریت
+  فضای کاری» (`ManageWorkspace`) see, restore (back to the library's bin) or delete for good. A folder's entry takes
+  what was deleted with it (restored, emptied and deleted for good with it, never by its own id). A library is deleted
+  only by them, who type its name (`DELETE /api/libraries/{id}?confirm=<name>`, compared like search text), and
+  waits in the workspace's bin (`GET /api/libraries/recycle-bin?workspaceId=`, `POST …/recycle-bin/restore|purge`);
+  a library restored after its key was reused comes back under a free one. Deleting for good removes the rows,
+  securables, chunks and the files on disk nothing else uses (`BlobStore.Collect`: a blob another row still points
+  at stays, the file goes with the last blob of its content); a library is deleted for good in batches by the
+  `docs.library_purge` job, and the daily `docs.purge` job empties both stages after the retention period. Old
+  versions removed by the library's version limit or by hand take their files too.
+  Upload (single/multi/zip), preview (PDF in browser, text, images),
   download (audited; `ExportData`). Document files are served only by the documents endpoints (`/preview`,
   `/download`, which apply the document's own access and audit), never through `/api/files`.
+  Every access is audited: a download each time; a read — the file shown (`/preview`, `documents.previewed`, each
+  request whatever range it asks for), the
+  extracted text (`/content`, `documents.viewed`), a model given its passages for an answer (`documents.ai_used`) —
+  once per person, version and ten minutes (`DocumentActivity`); changes and permission changes with the change. The
+  document's **activity** («فعالیت», `GET /api/documents/{id}/activity`, newest first, paged) lists them for holders of
+  «مشاهدهٔ ممیزی مورد» (`ViewAudit`) on the document and of «مشاهدهٔ رویدادنگار» who see it: who, when, what, which
+  version, the comment given and the names of the columns a change touched — never their values, addresses or browsers.
 - **Ingestion (lane `ingest`, job per document version):** text extraction — PDF (PdfPig; Persian RTL word order
   fixed per line), DOCX/XLSX/PPTX (OpenXml), TXT/MD/CSV/HTML, images (OCR is a later step, mark `skipped`);
-  Persian normalisation for indexing only (display keeps the original); structure-aware chunking (headings,
+  Persian normalisation for indexing only (display keeps the original; `DocText.IndexNormalize` ↔ `docs.index_text`:
+  the core search form, in which a word written with or without its hamza carrier — «رئیس/رییس», «مسئول/مسؤول/مسوول»,
+  «مسائل/مسایل» — is the same word, without zero-width joiners and direction marks); structure-aware chunking (headings,
   Persian legal structure «ماده/تبصره/بند», ~500–800 tokens, overlap), `tsv = core.fa_tsv(content)`, embeddings
   in batches (`AiPriority.Background`, re-index = Bulk), store `embedding` + `embed_model`; HNSW index created at
   run time for the active model's dimension: `create index if not exists chunks_hnsw_<model> on docs.chunks using
@@ -394,11 +419,38 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
   `securable_id`/`acl_id` via `AccessService.AclIdsWith`), never filter after top-k; answer generation with
   numbered citations validated against retrieved chunks, "در اسناد پیدا نشد" below a score threshold, streaming
   (SSE, same event shape as `/api/ai/chat`), conversations (`docs.conversations/messages`) with feedback,
-  per-library AI switch, summaries of documents (Background), "ask this document".
+  summaries of documents (Background), "ask this document".
   Without embeddings (no model): full-text + trigram only, still with citations.
+- **Summaries (`SummaryJob`, `docs.summarize`):** of the whole version readers see, kept with it
+  (`summary_version_id`); automatic per library («خلاصهٔ خودکار») or asked for («ساخت خلاصه»). A document longer
+  than one call (`SummaryJob.BatchChars`, 6,000 characters ≈ 2,400 tokens: within the smallest context the gateway
+  uses by default, 3,000 tokens under memory pressure and a laptop's 4,096 per slot, so the gateway never cuts it) is
+  summarised by map-reduce with one model call per run of the job: batches of consecutive chunks that end where a
+  chapter begins (a chunk too long for a call is cut into parts at spaces; every character is read once), their
+  partial summaries merged a few at a time as they pile up (`SummaryJob.Fanout`), then the summary of the whole from
+  the partial summaries of all its parts — never from its beginning only. The state lives in the job's payload: a
+  restart or a busy model resumes where it stopped, a new version or a re-index starts again. The document's
+  `summarizing` (`{status, done, total}` of a queued or running summary) lets the summary tab say how far it has got.
+- **AI governance (`AiGovernance`):** a library's AI switch (`settings.aiEnabled`) is **off for a new library**;
+  its documents reach a model only while it is on — answers («پرسش از اسناد», "ask this document"), summaries
+  (automatic or asked for), embeddings and the reranker: while it is off they are not embedded (turned on, the
+  `docs.embed-sweep` job embeds what is there; turned off, the vectors made meanwhile are kept but not used) and plain
+  search finds them by full text and trigrams only. Its **classification** (`settings.sensitivity`: public | internal | confidential | secret, also
+  written to `iam.securables.sensitivity` of the library and of its folders and documents with their own
+  permissions, which the access reports show): confidential and secret libraries never reach a model — no answers,
+  summaries, embeddings or reranking — and their AI cannot be turned on; plain search still finds their documents
+  for their readers (full-text and trigram). `settings.aiExcluded` names users, groups, units (with their sub-units)
+  and roles for whom the AI of the library is off (their searches of it use neither vectors nor the reranker). Changing the switch, the classification or the exclusions needs
+  «مدیریت دسترسی» (`ManagePermissions`) on the library (on the workspace for a library created with them) and is
+  audited (`documents.library_ai_enabled` with the review's findings, `documents.library_ai_disabled`,
+  `documents.library_classified`); only those holders get the exclusions in the library's settings, and a change
+  that leaves the three keys out keeps them. Before the switch is turned on the settings show the **access review**
+  (`GET /api/libraries/{id}/ai-review`): the read grants on the library's ACL with the people behind each, grants to
+  everyone or to large groups (≥ 100 people or half of the active users) and the number of folders and documents with
+  their own permissions. Libraries and documents carry `aiOff`, the Persian reason the AI is not open to the person.
 - **API** `/api/libraries`, `/api/documents`, `/api/rag` (search, ask SSE, conversations).
-- **Web:** workspace tab «اسناد», library page (folders, list, upload, metadata, versions, check-out,
-  permissions), document page (preview, versions, metadata, summary, ask), nav «پرسش از اسناد» (insights) chat
+- **Web:** workspace tab «اسناد» (with the workspace's recycle bin for its administrators), library page (folders,
+  list, upload, metadata, versions, check-out, permissions, the library's recycle bin), document page (preview, versions, metadata, summary, ask), nav «پرسش از اسناد» (insights) chat
   page with citations that open the document.
 
 ## 5. Reports, dashboards & analytics — owner: reports
@@ -434,7 +486,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   trend, a share is no change, and «بالا/پایین» may not turn a level a fact calls unusual. The report's period may be
   named freely — its numbers with their own unit only («۳۰ روز», not «۳۰ درخواست»), a year only as a date. The
   insights' AI recommendations pass the same check as advice (a change word no insight gives a direction to is a goal
-  there) and are dropped otherwise.
+  there) and are dropped otherwise. Never polished when the report uses a
+  sensitive field, nor when its rows hold documents a model may not be given (a library whose AI is not open to the
+  person: the facts of the rows a model may read must be the same).
 - **Visuals (ECharts):** KPI card, table, pivot, bar/column (grouped/stacked), line/area, pie/donut, scatter, bubble,
   heatmap (calendar too), funnel, gauge, treemap, sankey, radar, map-less geo none; Persian digits and labels,
   RTL legends. A **bubble** chart («حبابی») takes at most one grouping and three numeric measures — the first two on

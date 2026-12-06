@@ -1,5 +1,5 @@
-// A document: preview (PDF/image/text in the browser, extracted text otherwise), metadata, versions, summary and
-// «پرسش از این سند», with check-out, approval and permissions.
+// A document: preview (PDF/image/text in the browser, extracted text otherwise), metadata, versions, summary,
+// «پرسش از این سند» and its activity, with check-out, approval and permissions.
 import { useEffect, useState } from "react";
 import { Alert, Button, Card, Descriptions, Divider, Dropdown, Empty, Form, Input, Popconfirm, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
 import type { MenuProps } from "antd";
@@ -14,6 +14,7 @@ import { AccessDenied, refusedSecurable, requestAccessItem } from "@/components/
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
+import { ActivityTab } from "./Activity";
 import { CheckoutTag, IndexTag, StatusTag } from "./bits";
 import { DocChat, useRagStatus } from "./DocChat";
 import { MetadataEditor } from "./MetadataEditor";
@@ -169,15 +170,30 @@ function VersionsTab({ doc, onChanged, onPreview }: { doc: DocDetail; onChanged:
   );
 }
 
+/** How far a summary being made has got: a long document is summarised part by part, then as a whole. */
+function summaryProgress(p: NonNullable<DocDetail["summarizing"]>): string {
+  if (p.done != null && p.total != null && p.total > 1)
+    return p.done < p.total
+      ? `در حال ساخت خلاصه: ${faNum(p.done)} بخش از ${faNum(p.total)} بخش سند خوانده شده است.`
+      : `هر ${faNum(p.total)} بخش سند خوانده شده است؛ خلاصهٔ کل سند در حال ساخت است.`;
+  return p.status === "running" ? "خلاصه در حال ساخت است." : "خلاصه در صف ساخت است.";
+}
+
 function SummaryTab({ doc, onChanged }: { doc: DocDetail; onChanged: () => void }) {
   const status = useRagStatus();
   const [waiting, setWaiting] = useState(false);
-  useEffect(() => {
-    if (!waiting) return;
-    const t = setInterval(onChanged, 5000);
-    return () => clearInterval(t);
-  }, [waiting, onChanged]);
+  const making = !doc.library.aiOff && !!doc.summarizing;
+  // asked for: from here the server says how far it is (summarizing), until the summary is written
+  useEffect(() => { if (making) setWaiting(false); }, [making]);
   useEffect(() => { if (doc.summary) setWaiting(false); }, [doc.summary]);
+  const busy = waiting || making;
+  // often while it is being made, seldom while it only waits in the queue (a library's backlog may wait for the night)
+  const queued = !waiting && doc.summarizing?.status === "queued" && doc.summarizing.done == null;
+  useEffect(() => {
+    if (!busy) return;
+    const t = setInterval(onChanged, queued ? 30000 : 5000);
+    return () => clearInterval(t);
+  }, [busy, queued, onChanged]);
   const make = async () => {
     try {
       await api.post(`/documents/${doc.id}/summarize`);
@@ -188,13 +204,14 @@ function SummaryTab({ doc, onChanged }: { doc: DocDetail; onChanged: () => void 
     }
   };
   return (
-    <Card size="small" extra={can(doc.permissions, "edit") && status.data?.chat && <Button loading={waiting} onClick={make}>{doc.summary ? "ساخت دوباره" : "ساخت خلاصه"}</Button>}>
+    <Card size="small" extra={can(doc.permissions, "edit") && status.data?.chat && !doc.library.aiOff && <Button loading={busy} onClick={make}>{doc.summary ? "ساخت دوباره" : "ساخت خلاصه"}</Button>}>
+      {making && <Alert type="info" showIcon title={summaryProgress(doc.summarizing!)} style={{ marginBottom: 12 }} />}
       {doc.summary ? (
         <>
           <Typography.Paragraph style={{ whiteSpace: "pre-wrap", lineHeight: 2 }}>{doc.summary}</Typography.Paragraph>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>خلاصهٔ ماشینی نسخهٔ {label(doc.version?.label)}، {doc.summaryAt ? relativeTime(doc.summaryAt) : ""}؛ برای تصمیم‌گیری به متن سند مراجعه کنید.</Typography.Text>
         </>
-      ) : <Empty description={status.data?.chat ? "خلاصه‌ای ساخته نشده است" : "مدل هوش مصنوعی در دسترس نیست"} />}
+      ) : !making && <Empty description={doc.library.aiOff ?? (status.data?.chat ? "خلاصه‌ای ساخته نشده است" : "مدل هوش مصنوعی در دسترس نیست")} />}
     </Card>
   );
 }
@@ -202,7 +219,7 @@ function SummaryTab({ doc, onChanged }: { doc: DocDetail; onChanged: () => void 
 function AskTab({ doc }: { doc: DocDetail }) {
   const convs = useQuery({ queryKey: ["rag-conversations", doc.id], queryFn: () => api.get<Conversation[]>("/rag/conversations", { documentId: doc.id }) });
   const [conversationId, setConversationId] = useState<string | null>(null);
-  if (!doc.library.settings.aiEnabled) return <Alert type="info" showIcon title="پرسش از اسناد این کتابخانه خاموش است." />;
+  if (doc.library.aiOff) return <Alert type="info" showIcon title={doc.library.aiOff} />;
   if (!can(doc.permissions, "ai")) return <Alert type="info" showIcon title="دسترسی «استفاده از هوش مصنوعی» برای این سند را ندارید." />;
   return (
     <Card size="small" extra={
@@ -225,7 +242,7 @@ export function DocumentPage() {
   const [sp] = useSearchParams();
   const nav = useNavigate();
   const qc = useQueryClient();
-  const { me } = useAuth();
+  const { me, can: canGlobal } = useAuth();
   const [tab, setTab] = useState("preview");
   const [previewVersion, setPreviewVersion] = useState<string | undefined>();
   const [dialog, setDialog] = useState<"version" | "checkin" | null>(null);
@@ -331,6 +348,7 @@ export function DocumentPage() {
         ...(can(p, "versions") ? [{ key: "versions", label: "نسخه‌ها", children: <VersionsTab doc={d} onChanged={refresh} onPreview={(v: string) => { setPreviewVersion(v); setTab("preview"); }} /> }] : []),
         { key: "summary", label: "خلاصه", children: <SummaryTab doc={d} onChanged={refresh} /> },
         { key: "ask", label: "پرسش از این سند", children: <AskTab doc={d} /> },
+        ...(can(p, "audit") || canGlobal("audit_log") ? [{ key: "activity", label: "فعالیت", children: <ActivityTab documentId={d.id} /> }] : []),
       ]} />
       {dialog && <VersionDialog doc={d} mode={dialog} minor={settings.versioning === "major_minor"} open onClose={() => setDialog(null)} onDone={refresh} />}
       {perm && <PermissionsPanel securableId={perm} open onClose={() => { setPerm(null); refresh(); }} title={`دسترسی‌های «${d.title || d.name}»`} />}
