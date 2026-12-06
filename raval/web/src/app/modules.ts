@@ -70,6 +70,8 @@ export interface RavalModule {
   nav?: NavItem[];
   /** routes inside the signed-in shell (paths relative to "/") */
   routes?: RouteObject[];
+  /** pages for anyone, signed in or not, outside the shell (absolute paths): a printed record's verification */
+  publicRoutes?: RouteObject[];
   workspaceTabs?: WorkspaceTab[];
   homeWidgets?: HomeWidget[];
   recordPanels?: RecordPanel[];
@@ -83,6 +85,7 @@ export const modules: RavalModule[] = Object.values(found)
 
 export const allNav = (): NavItem[] => modules.flatMap((m) => m.nav ?? []).sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
 export const allRoutes = (): RouteObject[] => modules.flatMap((m) => m.routes ?? []);
+export const allPublicRoutes = (): RouteObject[] => modules.flatMap((m) => m.publicRoutes ?? []);
 export const allWorkspaceTabs = (): WorkspaceTab[] =>
   modules.flatMap((m) => m.workspaceTabs ?? []).sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
 export const allHomeWidgets = (): HomeWidget[] =>

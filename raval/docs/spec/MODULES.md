@@ -81,17 +81,40 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   unique checks, read-only/hidden fields dropped from input, calc recomputed on the server.
 - **Views:** saved list views (columns, ConditionBuilder filter, sort, group by, page size; personal/shared),
   full-text search (`search` tsvector via `core.fa_tsv`), Excel export (ClosedXML, respects permissions and
-  masking, audited) and Excel/CSV import with a column-mapping step and per-row errors, print view. The import
+  masking, audited) and Excel/CSV import with a column-mapping step and per-row errors. The import
   names people by id, username, employee number or a name no one else has; units by id, code, path («منطقه/واحد»
   or the whole path) or a unique name; groups by id or name: a name that fits several (or none) fails its row with
   a message on that field, never picks one of them.
+- **Prints** (`Modules/Forms/Print`): «چاپ» on a record is a PDF the server draws (`Core/Pdf`: Vazirmatn embedded,
+  Jalali dates, Persian digits, values as the screen shows them) by one of the form's **print templates**
+  (`forms.print_templates`, the designer's «قالب‌های چاپ», designed with «طراحی فرم و فهرست», audited
+  `form.print_template_created|updated|deleted`, at most one default; without one, the record's title and every field
+  the reader sees): headings and text with `{{key}}` placeholders (fields and the values of `PrintLayout.SystemKeys` ↔
+  the web's `PRINT_SYSTEM`: `$number`, `$title`, `$status`, `$createdAt`, `$today`, `$printedBy` …), fields (some, or all
+  the reader sees: sections as headings, grids as tables, images drawn), a block repeated over a grid's rows (a table of
+  its columns, or a paragraph per row with `{{column}}` and `{{$index}}`), rules and up to four signature boxes. A saved
+  template is checked block by block (422 keyed `name`, `blocks[2].text` …); its preview draws labels in place of
+  values (no record, nothing kept). A print shows what the person printing may read — fields hidden for them left out,
+  sensitive values masked without «دیدن داده‌های حساس» — and needs «خروجی و چاپ» on the record or owning it; an
+  archived workspace takes none (409). Every print is kept with the record (`forms.record_prints`: the file, the record
+  version, the fields shown and those masked) and audited `record.printed`; its file goes later only to those who may
+  print the record and see everything it shows (`PrintBlobAccess`). Its **QR** and footer link open `/verify/{token}`:
+  the print's id and the start of an HMAC of the record version (form, record, version, form version, number, status,
+  data) under a key derived from `security.masterKey` (`PrintSeal`; without the key printing answers 503
+  `no_master_key`), so whoever holds the paper learns, without signing in, whether this server printed it, of which
+  form, record number and version, when, and whether the record changed or was deleted since — never a value. The QR
+  carries the «عمومی» settings' address (`PublicUrl`), else the one the print was asked at.
 - **Indexes:** fields marked `indexed` get an expression index (`create index concurrently if not exists … on
   forms.records ((data->>'key')) where form_id = '…'`) created by a job on publish.
 - **API** (`/api/forms`): forms CRUD + publish + versions, `GET /api/forms/{id}/schema?version=`,
   records `/api/forms/{id}/records` (list with `filter` condition JSON, `q`, `sort`, `page`), record CRUD,
-  history, comments, export, import, ai/generate, ai/extract.
-- **Web:** workspace tab «فرم‌ها و فهرست‌ها», designer page, form fill page (`/forms/:key/new`), records list page
-  with views, record page (data, history, comments, permissions), nav item «فرم‌های من» (work).
+  history, comments, export, import, ai/generate, ai/extract; prints `POST …/records/{rid}/print` (`{templateId?}` →
+  the PDF) and `GET …/records/{rid}/prints`, templates `/api/forms/{id}/print-templates` (CRUD, `POST …/preview`), and
+  `GET /api/verify/{token}` without sign-in.
+- **Web:** workspace tab «فرم‌ها و فهرست‌ها», designer page (tab «قالب‌های چاپ»), form fill page (`/forms/:key/new`),
+  records list page with views, record page (data, history, comments, permissions, «چاپ» with the templates and
+  «چاپ‌های پیشین»), nav item «فرم‌های من» (work), and `/verify/:token` outside the sign-in and the shell (a module's
+  `publicRoutes`).
 
 ## 2. Process engine & Kartable — owner: process
 Server `Modules/Process/**`, web `web/src/modules/process/**`, tests `tests/Raval.Tests/Process/`.

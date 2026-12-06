@@ -958,12 +958,4 @@ public sealed class RecordStore(
         access.InvalidateSecurables();
         return sid;
     }
-
-    public async Task Printed(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
-    {
-        var (row, _, _) = await Readable(who, form, recordId, ct: ct);
-        var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
-        if (!perms.Has(Perm.ExportData) && row.OwnerId != who.User?.Id) throw ApiException.Forbidden("اجازهٔ چاپ این رکورد را ندارید.");
-        await audit.Write(who, "record.printed", "record", recordId.ToString(), new { form = form.Key, row.Number }, form.WorkspaceId, ct: ct);
-    }
 }

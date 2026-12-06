@@ -98,7 +98,8 @@ export interface RecordList {
 
 export interface RecordView {
   record: RecordItem;
-  form: { id: string; key: string; title: string; kind: string; securableId: string; currentVersion?: number };
+  /** archived: the record's workspace is archived, read-only until it is restored */
+  form: { id: string; key: string; title: string; kind: string; securableId: string; currentVersion?: number; archived?: boolean };
   schema: FormSchema;
   masked: string[];
   fieldAccess: FieldStates;
