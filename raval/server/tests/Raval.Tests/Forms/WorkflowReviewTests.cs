@@ -1,5 +1,6 @@
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
 using Raval.Tests.Automation;
 using Raval.Tests.Bpm;
 using Raval.Tests.Infrastructure;
@@ -509,5 +510,53 @@ public class WorkflowReviewTests(AutomationTestApp app) : IClassFixture<Automati
         Assert.Equal(approvedAt, await ResolvedAt(done));
         Assert.Equal(await StatusSetAt(open), await ResolvedAt(open));
         Assert.Null(await ResolvedAt(rejected));
+    }
+
+    // ------------------------------------------------------------------------------------------ 9. reports
+
+    [DbFact]
+    public async Task TheFormsReportsReadTheStatusCategoryAndTheResolvedDate()
+    {
+        var w = await World();
+        var approvers = await app.CreateGroup("تأییدکنندگان " + Guid.NewGuid().ToString("N")[..6], w.DesignerId);
+        var workflow = JsonNode.Parse(Schema(approvers))!;
+        // version 1: no workflow, and the status hidden from the branch manager
+        var none = workflow.DeepClone().AsObject();
+        none.Remove("workflow");
+        none["components"]!.AsArray().Single(c => Str(c!["key"]) == "state")!["access"] =
+            JsonNode.Parse($$"""{"hiddenFor":[{"type":"user","id":"{{w.ManagerId}}"}]}""");
+        var form = await FormsKit.Form(w.Admin, w.Workspace, $"wfq_{Guid.NewGuid().ToString("N")[..8]}", none.ToJsonString());
+        // a record saved then without a status is «ثبت‌شده» for the workflow, so «انجام‌نشده» for reports too
+        await AutomationWorld.Record(w.Clerk, form, new { title = "بی‌وضعیت", amount = 10 });
+        await AutomationWorld.Record(w.Clerk, form, new { title = "تأییدشده", amount = 10, state = "approved" });
+        await Republish(w.Admin, form, workflow);
+        await AutomationWorld.Record(w.Clerk, form, new { title = "تازه", amount = 10 });
+        var reviewed = await AutomationWorld.Record(w.Clerk, form, new { title = "در بررسی", amount = 10 });
+        await AutomationWorld.Update(w.Clerk, form, reviewed, new { state = "review" });
+        foreach (var title in new[] { "رد نخست", "رد دوم" })
+        {
+            var rid = await AutomationWorld.Record(w.Clerk, form, new { title, amount = 10 });
+            await AutomationWorld.Update(w.Clerk, form, rid, new { state = "review" });
+            await AutomationWorld.Update(w.Clerk, form, rid, new { state = "rejected", note = "نه" });
+        }
+        var dataset = "form:" + await app.Database.Db.Scalar<string>("select key from forms.forms where id = @form", new { form });
+        app.App.Services.GetRequiredService<Raval.Modules.Reports.Catalog>().Invalidate();
+
+        // the form's dataset has the date its records were resolved and the category of their status ...
+        var described = (await w.Admin.GetJson("/api/reports/catalog"))["datasets"]!.AsArray().Single(d => Str(d!["key"]) == dataset)!;
+        var fields = described["fields"]!.AsArray().ToDictionary(f => Str(f!["key"])!, f => f!);
+        Assert.Equal(("تاریخ انجام", "date"), (Str(fields["resolvedAt"]["label"]), Str(fields["resolvedAt"]["type"])));
+        Assert.Equal(("دستهٔ وضعیت", "select"), (Str(fields["statusCategory"]["label"]), Str(fields["statusCategory"]["type"])));
+        Assert.Equal(["انجام‌نشده", "در جریان", "انجام‌شده"], fields["statusCategory"]["options"]!.AsArray().Select(o => Str(o!["label"])).ToList());
+        // ... which group a report, and filter it in RQL as in the records list
+        async Task<Dictionary<string, decimal>> ByCategory(HttpClient c) => (await c.PostJson("/api/reports/query", new
+        {
+            spec = new { dataset, dimensions = new[] { new { field = "statusCategory" } }, measures = new[] { new { agg = "count" } } },
+        }))["result"]!["rows"]!.AsArray().ToDictionary(r => Str(r!["d0"]) ?? "", r => r!["m0"]!.GetValue<decimal>());
+        Assert.Equal(new Dictionary<string, decimal> { ["todo"] = 2, ["doing"] = 1, ["done"] = 3 }, await ByCategory(w.Admin));
+        var resolved = await w.Admin.PostJson("/api/reports/query", new { spec = new { dataset, measures = new[] { new { agg = "count" } } }, rql = "$resolvedAt is not empty" });
+        Assert.Equal(3m, resolved["result"]!["totals"]!["m0"]!.GetValue<decimal>());
+        // the category is a value of the status: empty for the manager on the records of the version that hid it from them
+        Assert.Equal(new Dictionary<string, decimal> { [""] = 2, ["todo"] = 1, ["doing"] = 1, ["done"] = 2 }, await ByCategory(w.Manager));
     }
 }

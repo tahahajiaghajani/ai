@@ -408,7 +408,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
 - **Semantic layer:** datasets with Persian labels — system datasets (process instances, tasks, activity log,
   documents, users, audit (admins only), AI usage (admins only)) and one dataset per published form (fields from
   the form schema via `IFormRecords.Fields` or by reading `forms.form_versions` directly: types → dimension/
-  measure, select options → labels). Every dataset defines its **row security** (forms: `AccessService.Rows` +
+  measure, select options → labels; a form with a workflow also has `resolvedAt` «تاریخ انجام» (`$resolvedAt`) and
+  `statusCategory` «دستهٔ وضعیت» todo/doing/done of its status, read like the status field — `docs/spec/WORK.md` §G).
+  Every dataset defines its **row security** (forms: `AccessService.Rows` +
   row filters + item ACLs; processes: monitor permission or participation) and masks sensitive fields.
 - **Query spec** (JSON): `{dataset, dimensions:[{field, bucket?: day|week|jalali_month|jalali_quarter|jalali_year|hour}],
   measures:[{field?, agg: count|count_distinct|sum|avg|min|max|median|p90}], filters: Condition,

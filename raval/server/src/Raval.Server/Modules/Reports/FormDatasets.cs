@@ -6,6 +6,7 @@ using Raval.Core.Forms;
 using static Raval.Modules.Reports.SystemDatasets;
 using FormsFormRow = Raval.Modules.Forms.Services.FormRow;
 using FormsSchema = Raval.Modules.Forms.Model.ParsedSchema;
+using Workflow = Raval.Modules.Forms.Model.WorkflowDef;
 using RecordSecurity = Raval.Modules.Forms.Services.RecordSecurity;
 using VersionGuard = Raval.Modules.Forms.Services.VersionGuard;
 
@@ -194,6 +195,22 @@ public static class FormDatasets
             Ref(FieldType.User, Column("updatedBy"), "آخرین ویرایشگر", "r.updated_by"),
             Bool(Sys("inProcess"), "مرتبط با فرایند", "(r.process_instance_id is not null)"),
         ]);
+        // row filters resolve against the forms module's own reading of the schema
+        var parsed = FormsSchema.Parse(form.Schema ?? new JsonObject());
+        // the form's workflow (docs/spec/WORK.md §G): when a record's status last entered the «انجام‌شده» category
+        // ($resolvedAt, a record column as in the records list) and the category of its status — a stored empty or unknown
+        // status reads as the initial one (WorkflowDef.Effective). The category is a value of the status field: it is hidden
+        // and closed on the records of a version wherever that field is (derived → the field it reads)
+        var derived = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (parsed.Workflow is { } wf && fields.FirstOrDefault(f => f.Key == wf.Field) is { Sensitive: false })
+        {
+            fields.Add(Date(Column("resolvedAt"), "تاریخ انجام", "r.resolved_at", ["زمان انجام"]));
+            var category = Sys("statusCategory");
+            var cases = string.Concat(wf.Statuses.Select(s => $" when {Lit(s.Value)} then {Lit(s.Category)}"));
+            fields.Add(Select(category, "دستهٔ وضعیت", $"(case {Raw(wf.Field)}{cases} else {Lit(wf.Status(wf.Initial)?.Category ?? "todo")} end)",
+                [.. Workflow.Categories.Select(c => new OptionDef(c, Workflow.CategoryLabels[c]))], ["دسته وضعیت"]));
+            derived[category] = wf.Field;
+        }
 
         var title = PersianTitle(form);
         var synonyms = new List<string> { form.Title, form.Key };
@@ -204,8 +221,6 @@ public static class FormDatasets
         if (words.Length >= 2 && GenericLead.Contains(words[0])) synonyms.Add(string.Join(' ', words[1..]));
         if (NlParser.Tokens(bare) is { Length: >= 2 } stems && RecordNouns.Contains(stems[0])) synonyms.Add(stems[0]);
         var measure = fields.FirstOrDefault(f => f.Format == "currency") ?? fields.FirstOrDefault(f => f.Measure && !f.Key.StartsWith('_'));
-        // row filters resolve against the forms module's own reading of the schema
-        var parsed = FormsSchema.Parse(form.Schema ?? new JsonObject());
         return new DatasetDef
         {
             Key = KeyOf(form.Key), Label = title, Noun = bare, Group = "form",
@@ -214,7 +229,7 @@ public static class FormDatasets
             From = "forms.records r",
             Fields = fields, DefaultTime = createdAt, MeField = createdBy, UnitField = orgUnit, DefaultMeasureField = measure?.Key,
             SecurableId = form.SecurableId, WorkspaceId = form.WorkspaceId, FormId = form.Id, FormVersion = form.CurrentVersion, RqlNames = rqlNames,
-            ScopeOf = (sc, ds, ct) => RecordScope(sc, form, parsed, masks, ct),
+            ScopeOf = (sc, ds, ct) => RecordScope(sc, form, parsed, masks, derived, ct),
         };
     }
 
@@ -256,15 +271,18 @@ public static class FormDatasets
     /// own permissions decide whether its sensitive values are read (<see cref="SensitiveRows"/>), and a masked value is
     /// masked as its record's version masks it (<see cref="VersionMasks"/>) — as the records list.
     /// </summary>
-    private static async Task<Scope> RecordScope(ScopeContext sc, FormRow form, FormsSchema schema, VersionMasks masks, CancellationToken ct)
+    private static async Task<Scope> RecordScope(ScopeContext sc, FormRow form, FormsSchema schema, VersionMasks masks,
+        IReadOnlyDictionary<string, string> derived, CancellationToken ct)
     {
         var ps = new SqlParams("sf");
         var basePredicate = $"r.form_id = {ps.Add(form.Id)} and r.deleted_at is null and r.status <> 'draft'";
         var hidden = (await sc.Records.FieldAccess(sc.Who, schema, ct))
             .Where(x => x.Value == "hidden").Select(x => x.Key).ToHashSet(StringComparer.Ordinal);
+        foreach (var (key, source) in derived)
+            if (hidden.Contains(source)) hidden.Add(key);
         if (await sc.SeesEverything(ct))
         {
-            var (everyRead, everySecret) = await Versions(sc, form, schema, canSensitive: true, ct);
+            var (everyRead, everySecret) = await Versions(sc, form, schema, canSensitive: true, derived, ct);
             return new Scope
             {
                 Predicate = sc.ContainerOnly ? $"{basePredicate} and {RecordInherits}" : basePredicate, Args = ps.Values, ViewSensitive = true, HiddenFields = hidden,
@@ -295,7 +313,7 @@ public static class FormDatasets
         ps.Merge(dp);
         if (parts.Count == 0) return Scope.Hidden;
         var canSensitive = eff.Has(Perm.ViewSensitive);
-        var (reading, secret) = await Versions(sc, form, schema, canSensitive, ct);
+        var (reading, secret) = await Versions(sc, form, schema, canSensitive, derived, ct);
         var sensitiveRows = await SensitiveRows(sc, readAcls, canSensitive, ps, ct);
         return new Scope
         {
@@ -317,10 +335,11 @@ public static class FormDatasets
     /// (RecordSecurity.Guard, as the records list filters, sorts and groups): a field hidden from them in a record's version,
     /// or sensitive there while they read without «دیدن داده‌های حساس», reads as empty on that record — in filters, measures,
     /// groups, time ranges and listed rows alike. A column masked for them anyway (sensitive in the current version) stays
-    /// masked there rather than empty. Also the fields sensitive in some version (for <see cref="SensitiveRows"/>).
+    /// masked there rather than empty. Also the fields sensitive in some version (for <see cref="SensitiveRows"/>). A dataset
+    /// field read from a schema field (<paramref name="derived"/>: the status category from the status field) follows it.
     /// </summary>
     private static async Task<(Func<FieldDef, FieldDef>? Read, IReadOnlySet<string> Secret)> Versions(ScopeContext sc, FormRow form, FormsSchema schema,
-        bool canSensitive, CancellationToken ct)
+        bool canSensitive, IReadOnlyDictionary<string, string> derived, CancellationToken ct)
     {
         var row = new FormsFormRow
         {
@@ -330,18 +349,21 @@ public static class FormDatasets
         var guard = await sc.Records.Guard(sc.Who, row, schema, canSensitive, ct);
         var hiddenOnly = canSensitive ? guard : await sc.Records.Guard(sc.Who, row, schema, canSensitive: true, ct);
         var secret = schema.Fields.Where(f => guard.Sensitive(f.Key)).Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
+        foreach (var (key, source) in derived)
+            if (secret.Contains(source)) secret.Add(key);
         if (!schema.Fields.Any(f => guard.Closed(f.Key))) return (null, secret);
-        return (f => Guarded(f, f.Sensitive && !canSensitive ? hiddenOnly : guard), secret);
+        return (f => Guarded(f, f.Sensitive && !canSensitive ? hiddenOnly : guard, derived.GetValueOrDefault(f.Key) ?? f.Key), secret);
     }
 
-    /// <summary>A field read through a version guard: empty on the records of the versions that do not show it (VersionGuard.Wrap).</summary>
-    private static FieldDef Guarded(FieldDef f, VersionGuard guard)
+    /// <summary>A field read through a version guard: empty on the records of the versions that do not show it — or do not
+    /// show the schema field it is read from, <paramref name="source"/> (VersionGuard.Wrap).</summary>
+    private static FieldDef Guarded(FieldDef f, VersionGuard guard, string source)
     {
-        if (!guard.Closed(f.Key)) return f;
+        if (!guard.Closed(source)) return f;
         var array = f.ArraySql is null ? null
-            : f.ArrayIsJsonb ? $"(select g.v from {f.ArraySql} g where {guard.Wrap(f.Key, "true")})"
-            : guard.Wrap(f.Key, f.ArraySql);
-        return f.ReadAs(guard.Wrap(f.Key, f.Sql), array);
+            : f.ArrayIsJsonb ? $"(select g.v from {f.ArraySql} g where {guard.Wrap(source, "true")})"
+            : guard.Wrap(source, f.ArraySql);
+        return f.ReadAs(guard.Wrap(source, f.Sql), array);
     }
 
     /// <summary>

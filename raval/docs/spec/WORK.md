@@ -354,6 +354,10 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
   without a date gets the time its status field last changed (its latest history row), one outside the category loses
   its date — every record, for a version without a workflow (with the workflow back, the dates come back from the
   history) — and one in line keeps it; the `form.published` audit event counts them (`resolvedAtRealigned`).
+- **Reports:** the form's report dataset (`Modules/Reports/FormDatasets.cs`) has `resolvedAt` («تاریخ انجام», RQL
+  `$resolvedAt`) and `statusCategory` («دستهٔ وضعیت»: todo/doing/done of the record's status, a stored empty or
+  unknown status read as the initial one) to group, filter and bucket by; the category is a value of the status
+  field, hidden and empty on the records of a version wherever that field is for the person.
 - **Who reads the definition:** the schema served to people who do not design the form (without ManageLists: the
   fill page `GET /api/forms/by-key/{key}`, `GET /api/forms/{id}` and `…/schema`, the record page, and the definitions
   `IFormRecords.GetForm/GetFormByKey` give other modules — a process's start and task forms) goes through
