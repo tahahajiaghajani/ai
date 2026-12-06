@@ -14,6 +14,7 @@ using Raval.Core.Persian;
 using Raval.Core.Realtime;
 using Raval.Core.Settings;
 using Raval.Core.Storage;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Documents;
 
@@ -956,11 +957,12 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         var reads = readIds.Length == 0 ? [] : (await db.Query<(Guid Id, string? Status, long? Size, string? ContentType, DateTime? CreatedAt, Guid? CreatedBy)>("""
             select id, status, size, content_type, created_at, created_by from docs.document_versions where id = any(@readIds)
             """, new { readIds }, ct)).ToDictionary(x => x.Id, x => new DocAccess.ReadVersion(x.Id, x.Status, x.Size, x.ContentType, x.CreatedAt, x.CreatedBy));
+        var archived = items.Count > 0 && await WorkspaceGuard.ArchivedName(db, lib.WorkspaceId, ct) is not null;
         foreach (var it in items)
         {
             var d = docs[Guid.Parse(it["id"]!.ToString())];
             var read = it["visibleVersionId"]?.ToString() is { } vid ? reads.GetValueOrDefault(Guid.Parse(vid)) : null;
-            var codes = await docAccess.Codes(who, d, lib, () => Task.FromResult(DocAccess.VersionReadOf(d, read)), ct);
+            var codes = DocAccess.Offered(await docAccess.Codes(who, d, lib, () => Task.FromResult(DocAccess.VersionReadOf(d, read)), ct), archived);
             it["permissions"] = new JsonArray(codes.Select(c => (JsonNode?)c).ToArray());
             it["makerChecker"] = codes.Contains("approve") && it["seesCurrent"]?.GetValue<bool>() == true
                 ? await MakerChecker(who, d.Status, read?.CreatedBy, ct) : null;

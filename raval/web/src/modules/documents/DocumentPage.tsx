@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Card, Descriptions, Divider, Dropdown, Empty, Form, Input, Popconfirm, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
 import type { MenuProps } from "antd";
-import { DownloadOutlined, EditOutlined, LockOutlined, MoreOutlined, TeamOutlined } from "@ant-design/icons";
+import { DownloadOutlined, EditOutlined, InboxOutlined, LockOutlined, MoreOutlined, TeamOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { api, errorMessage } from "@/app/api";
@@ -316,6 +316,7 @@ export function DocumentPage() {
             </span>
             <span>نسخهٔ {label(d.versionLabel)}</span>
             <StatusTag status={d.status} />
+            {d.library.workspaceArchived && <Tag icon={<InboxOutlined />}>بایگانی‌شده</Tag>}
             <CheckoutTag name={d.checkedOutByName} />
             {d.tags.map((t) => <Tag key={t}>{t}</Tag>)}
           </Space>

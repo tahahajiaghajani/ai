@@ -459,6 +459,17 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
     public static bool ItemRight(Perm perm) =>
         perm is Perm.ViewItems or Perm.EditItems or Perm.DeleteItems or Perm.ApproveItems or Perm.ExportData or Perm.ViewVersions or Perm.DeleteVersions;
 
+    /// <summary>The rights that change a library's content or settings: while its workspace is archived none of them is
+    /// offered (<see cref="LibraryService.RequireWritable"/> refuses them all); permissions and sharing stay, so who may
+    /// read what is archived can still be changed.</summary>
+    public static readonly IReadOnlySet<string> WriteCodes = new HashSet<string>(StringComparer.Ordinal)
+        { "add", "edit", "delete", "delete_versions", "approve", "comment", "manage_lists", "manage_workspace" };
+
+    /// <summary>The codes a page offers: all of <paramref name="codes"/>, or only those that change nothing while the
+    /// library's workspace is <paramref name="archived"/>.</summary>
+    public static List<string> Offered(IEnumerable<string> codes, bool archived) =>
+        archived ? codes.Where(c => !WriteCodes.Contains(c)).ToList() : codes.ToList();
+
     /// <summary>
     /// Permission codes on a document for the UI, each decided as the server decides the actions it offers: the item
     /// rights (<see cref="ItemRight"/>) with their row filters, as <see cref="Demand"/> does; «طراحی فرم و فهرست» is the

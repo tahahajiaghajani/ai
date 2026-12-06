@@ -298,7 +298,8 @@ export function LibrariesTab({ ws }: { ws: Workspace }) {
   const [form] = Form.useForm();
   const [settings, setSettings] = useState<LibrarySettings>(DEFAULT_SETTINGS);
   const [binOpen, setBinOpen] = useState(false);
-  const canCreate = ws.permissions.includes("manage_lists");
+  // nothing new in an archived workspace (each library's own actions follow the rights the server offers on it)
+  const canCreate = !ws.archivedAt && ws.permissions.includes("manage_lists");
   const administers = ws.permissions.includes("manage_workspace");
 
   const create = async () => {

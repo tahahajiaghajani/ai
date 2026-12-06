@@ -11,6 +11,7 @@ using Raval.Core.Http;
 using Raval.Core.Settings;
 using Raval.Core.Storage;
 using Raval.Modules.Documents.Extraction;
+using Raval.Modules.Workspaces;
 
 namespace Raval.Modules.Documents;
 
@@ -25,17 +26,15 @@ internal static class LibraryEndpoints
         {
             var libs = await docAccess.Libraries(workspaceId, ct: ct);
             // the global list leaves archived workspaces out; the list of one workspace shows its libraries (read-only)
-            if (workspaceId is null)
-            {
-                var archived = (await db.Query<Guid>("select id from core.workspaces where archived_at is not null", ct: ct)).ToHashSet();
-                if (archived.Count > 0) libs = libs.Where(l => !archived.Contains(l.WorkspaceId)).ToList();
-            }
+            var archived = libs.Count == 0 ? [] : (await db.Query<Guid>("select id from core.workspaces where archived_at is not null and id = any(@ids)",
+                new { ids = libs.Select(l => l.WorkspaceId).Distinct().ToArray() }, ct)).ToHashSet();
+            if (workspaceId is null && archived.Count > 0) libs = libs.Where(l => !archived.Contains(l.WorkspaceId)).ToList();
             var list = new List<JsonObject>();
             foreach (var l in libs)
             {
                 var p = await access.Effective(who, l.SecurableId, ct);
                 if (!p.Has(Perm.BrowseStructure) && !p.Has(Perm.ViewItems)) continue;
-                var json = LibraryJson(l, p);
+                var json = LibraryJson(l, p, archived.Contains(l.WorkspaceId));
                 json["aiOff"] = await docAccess.AiRefusal(who, l, ct);
                 list.Add(json);
             }
@@ -63,7 +62,7 @@ internal static class LibraryEndpoints
             var l = await libraries.Library(id, ct);
             var p = await access.Effective(who, l.SecurableId, ct);
             if (!p.Has(Perm.BrowseStructure) && !p.Has(Perm.ViewItems)) throw ApiException.NotFound("کتابخانه پیدا نشد.");
-            var json = LibraryJson(l, p);
+            var json = LibraryJson(l, p, await WorkspaceGuard.ArchivedName(db, l.WorkspaceId, ct) is not null);
             json["aiOff"] = await docAccess.AiRefusal(who, l, ct);
             json["workspace"] = (await Workspaces(who, access, db, [l.WorkspaceId], ct)).GetValueOrDefault(l.WorkspaceId);
             json["uniquePermissions"] = await access.Securable(l.SecurableId, ct) is { Inherits: false };
@@ -159,7 +158,8 @@ internal static class LibraryEndpoints
         return result;
     }
 
-    private static JsonObject LibraryJson(LibraryRow l, Perm p) => new()
+    /// <param name="archived">its workspace is archived: the library is read-only (<see cref="DocAccess.Offered"/>)</param>
+    private static JsonObject LibraryJson(LibraryRow l, Perm p, bool archived) => new()
     {
         ["id"] = l.Id,
         ["workspaceId"] = l.WorkspaceId,
@@ -169,7 +169,8 @@ internal static class LibraryEndpoints
         ["description"] = l.Description,
         ["settings"] = SettingsJson(l, p.Has(Perm.ManagePermissions)),
         ["createdAt"] = l.CreatedAt,
-        ["permissions"] = new JsonArray(Perms.Codes(p).Select(c => (JsonNode?)c).ToArray()),
+        ["permissions"] = new JsonArray(DocAccess.Offered(Perms.Codes(p), archived).Select(c => (JsonNode?)c).ToArray()),
+        ["workspaceArchived"] = archived,
     };
 
     /// <summary>A library's settings as people see them: whom its AI is off for only for those who manage its
@@ -494,7 +495,10 @@ internal static class DocumentEndpoints
                 select f2.id, f2.name from docs.folders f join docs.folders f2 on f2.id = any(f.path) where f.id = @fid order by array_length(f2.path, 1)
                 """, new { fid }, ct)).Select(x => (JsonNode)x).ToArray())
             : new JsonArray();
-        var codes = await docAccess.Codes(who, d, lib, ct);
+        // a document of an archived workspace is read-only until the workspace is restored
+        var archived = await WorkspaceGuard.ArchivedName(db, lib.WorkspaceId, ct) is not null;
+        json["library"]!["workspaceArchived"] = archived;
+        var codes = DocAccess.Offered(await docAccess.Codes(who, d, lib, ct), archived);
         json["permissions"] = new JsonArray(codes.Select(c => (JsonNode?)c).ToArray());
         // the author of the pending version may hold «تأیید محتوا» and still not decide on it (DocumentService.MakerChecker)
         json["makerChecker"] = codes.Contains("approve") && seesCurrent

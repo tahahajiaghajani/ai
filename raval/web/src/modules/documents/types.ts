@@ -83,6 +83,8 @@ export interface Library {
   workspace?: { id: string; name: string; key: string };
   uniquePermissions?: boolean;
   stats?: { documents: number; pending: number; indexing: number; failed: number; size: number };
+  /** Its workspace is archived: read-only until it is restored (the server offers no rights that change anything). */
+  workspaceArchived?: boolean;
 }
 
 export interface Folder {
@@ -160,7 +162,7 @@ export interface DocDetail extends DocItem {
   /** A summary being made: queued or running, and how many of the document's parts it has read (a long document's;
    * null before its first step). */
   summarizing?: { status: "queued" | "running"; done: number | null; total: number | null } | null;
-  library: { id: string; name: string; workspaceId: string; securableId: string; settings: LibrarySettings; aiOff?: string | null };
+  library: { id: string; name: string; workspaceId: string; securableId: string; settings: LibrarySettings; aiOff?: string | null; workspaceArchived?: boolean };
   folderPath: { id: string; name: string }[];
   permissions: string[];
   effectiveSecurableId: string;

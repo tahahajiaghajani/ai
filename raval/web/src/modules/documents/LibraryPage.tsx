@@ -362,6 +362,7 @@ export function LibraryPage() {
             {l.stats && <span>{faNum(l.stats.documents)} سند، {fileSize(l.stats.size)}</span>}
             {l.stats && l.stats.pending > 0 && <Tag color="gold">{faNum(l.stats.pending)} در انتظار تأیید</Tag>}
             {l.uniquePermissions && <Tag icon={<LockOutlined />}>دسترسی اختصاصی</Tag>}
+            {l.workspaceArchived && <Tag icon={<InboxOutlined />}>بایگانی‌شده</Tag>}
           </Space>
         }
         actions={

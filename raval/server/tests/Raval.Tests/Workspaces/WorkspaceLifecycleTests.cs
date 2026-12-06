@@ -281,6 +281,21 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         Assert.Contains(doc.ToString(), Ids((await w.Clerk.GetJson($"/api/documents?libraryId={lib}&recursive=true"))["items"]));
         (await w.Admin.GetAsync($"/api/documents/{doc}/download")).EnsureSuccessStatusCode();
         Assert.Single((await w.Admin.GetJson($"/api/libraries/{lib}/recycle-bin")).AsArray());
+        // … and their pages offer nothing that would change them: the rights that write are left out, permissions stay
+        static List<string> Rights(JsonNode? n) => n!.AsArray().Select(x => x!.GetValue<string>()).ToList();
+        static bool Writes(string code) => Raval.Modules.Documents.DocAccess.WriteCodes.Contains(code);
+        var libJson = await w.Admin.GetJson($"/api/libraries/{lib}");
+        Assert.True(libJson["workspaceArchived"]!.GetValue<bool>());
+        Assert.Contains("manage_permissions", Rights(libJson["permissions"]));
+        Assert.DoesNotContain(Rights(libJson["permissions"]), Writes);
+        var listed = (await w.Admin.GetJson($"/api/libraries?workspaceId={s.Id}")).AsArray().Single(x => x!["id"]!.GetValue<Guid>() == lib)!;
+        Assert.DoesNotContain(Rights(listed["permissions"]), Writes);
+        var docJson = await w.Clerk.GetJson($"/api/documents/{doc}");
+        Assert.True(docJson["library"]!["workspaceArchived"]!.GetValue<bool>());
+        Assert.Contains("view", Rights(docJson["permissions"]));
+        Assert.DoesNotContain(Rights(docJson["permissions"]), Writes);
+        var row = (await w.Clerk.GetJson($"/api/documents?libraryId={lib}&recursive=true"))["items"]!.AsArray().Single(x => x!["id"]!.GetValue<Guid>() == doc)!;
+        Assert.DoesNotContain(Rights(row["permissions"]), Writes);
 
         // every write is refused
         await Frozen(DocsApi.UploadRaw(w.Clerk, lib, "late.txt", TestFiles.Utf8("دیر رسید"), folder), s, "upload");
@@ -336,6 +351,8 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         // restored, they take writes again
         (await Archive(w.Admin, s.Id, restore: true)).EnsureSuccessStatusCode();
         Assert.Contains(lib.ToString(), Ids(await w.Clerk.GetJson("/api/libraries")));
+        Assert.Contains("add", Rights((await w.Admin.GetJson($"/api/libraries/{lib}"))["permissions"]));
+        Assert.Contains("edit", Rights((await w.Clerk.GetJson($"/api/documents/{doc}"))["permissions"]));
         await DocsApi.UploadId(w.Clerk, lib, "late.txt", "دیر رسید", folder);
         (await w.Clerk.PutAsJsonAsync($"/api/documents/{doc}", new { name = "renamed" })).EnsureSuccessStatusCode();
         (await w.Clerk.PostAsJsonAsync($"/api/documents/{locked}/checkin", new { comment = "تمام" })).EnsureSuccessStatusCode();
