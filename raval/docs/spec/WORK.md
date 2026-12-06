@@ -344,6 +344,12 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
   in the record's version reads as empty there.
 - **`$resolvedAt`** (`forms.records.resolved_at`, «تاریخ انجام»): set when the status enters a «انجام‌شده» status,
   cleared when it leaves the category; a system field of lists, RQL, views, exports, conditions and automation.
+- **Who reads the definition:** the schema served to people who do not design the form (without ManageLists: the
+  fill page `GET /api/forms/by-key/{key}`, `GET /api/forms/{id}` and `…/schema`, the record page, and the definitions
+  `IFormRecords.GetForm/GetFormByKey` give other modules — a process's start and task forms) goes through
+  `WorkflowDef.ForReaders`: the workflow keeps `field`, `initial`, `statuses` and, of each transition, `id`, `label`,
+  `from`, `to`, `require` and `screen`; who takes it, its conditions and its actions (a webhook's address and headers)
+  are its designers' only — the rules those actions become are not readable without ViewItems/ManageLists either.
 - **What the screens get:** the record (`GET …/records/{rid}`) gets `workflow: { field, status, statuses,
   transitions: [{ id, label, to, require, screen }] }` — the transitions the person may take now (none without edit rights,
   when the status field is hidden or read-only for them, or a deleted record); the board query gets `workflow: { field,

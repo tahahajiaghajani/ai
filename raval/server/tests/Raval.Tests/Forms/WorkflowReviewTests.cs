@@ -176,6 +176,64 @@ public class WorkflowReviewTests(AutomationTestApp app) : IClassFixture<Automati
         Assert.Equal("approved", (await Stored(own)).State);
     }
 
+    // ------------------------------------------------------------------------------------------ 3. the schema people read
+
+    [DbFact]
+    public async Task OnlyTheFormsDesignersReadWhoTakesATransitionItsConditionAndItsActions()
+    {
+        await app.AllowHosts("hooks.bank.local");
+        var (w, form, approvers) = await Setup(approveActions: """
+            ,"actions":[{"type":"webhook","url":"https://hooks.bank.local/approve","headers":{"X-Api-Key":"k-123"}}]
+            """);
+        var ruleId = Str(Assert.Single((await w.Admin.GetJson($"/api/automation/rules?formId={form}")).AsArray())!["id"]);
+        var name = $"wf_sub_{Guid.NewGuid().ToString("N")[..6]}";
+        var submitterId = await app.CreateUser(name, displayName: "فقط ثبت");
+        await app.Grant(await FormsKit.SecurableOf(w.Admin, form), submitterId, Raval.Core.Access.BuiltinLevels.Submit.Id);
+        var submitter = await app.Login(name);
+        // the rule the actions became is not theirs to read ...
+        Assert.Equal(404, (int)(await submitter.GetAsync($"/api/automation/rules/{ruleId}")).StatusCode);
+        var key = await app.Database.Db.Scalar<string>("select key from forms.forms where id = @form", new { form });
+        var record = await AutomationWorld.Record(w.Clerk, form, new { title = "دیده‌شده", amount = 10 });
+
+        // ... nor the schema's: the fill page, the form, its versions' schema and the record page serve the workflow's
+        // statuses and transitions without who takes them, their conditions and actions
+        void Trimmed(JsonNode? schema)
+        {
+            var text = schema!.ToJsonString();
+            foreach (var secret in new[] { "hooks.bank.local", "k-123", approvers.ToString(), "1000000", "\"who\"", "whoFields", "conditionText", "actions" })
+                Assert.DoesNotContain(secret, text);
+            var wf = schema["workflow"]!;
+            Assert.Equal("state", Str(wf["field"]));
+            Assert.Equal("registered", Str(wf["initial"]));
+            Assert.Equal(4, wf["statuses"]!.AsArray().Count);
+            var approve = wf["transitions"]!.AsArray().Single(t => Str(t!["id"]) == "approve")!;
+            Assert.Equal(["id", "label", "from", "to"], approve.AsObject().Select(p => p.Key).ToList());
+            Assert.Equal(["reviewer"], wf["transitions"]![0]!["screen"]!.AsArray().Select(Str).ToList());
+        }
+        Trimmed((await submitter.GetJson($"/api/forms/by-key/{key}"))["schema"]);
+        Trimmed((await submitter.GetJson($"/api/forms/{form}"))["schema"]);
+        Trimmed((await submitter.GetJson($"/api/forms/{form}/schema"))["schema"]);
+        Trimmed((await w.Clerk.GetJson($"/api/forms/{form}/records/{record}"))["schema"]);
+        Trimmed((await w.Clerk.GetJson($"/api/forms/by-key/{key}"))["schema"]);
+        // a process's start and task forms come from the definitions the forms module gives other modules
+        var forms = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<Raval.Core.Forms.IFormRecords>(app.Services);
+        Trimmed((await forms.GetForm(form))!.Schema);
+        Trimmed((await forms.GetFormByKey(key!))!.Schema);
+
+        // the form's designers read it whole
+        foreach (var schema in new[]
+                 {
+                     (await w.Designer.GetJson($"/api/forms/by-key/{key}"))["schema"], (await w.Designer.GetJson($"/api/forms/{form}"))["schema"],
+                     (await w.Designer.GetJson($"/api/forms/{form}/schema"))["schema"], (await w.Designer.GetJson($"/api/forms/{form}/records/{record}"))["schema"],
+                 })
+        {
+            var approve = schema!["workflow"]!["transitions"]!.AsArray().Single(t => Str(t!["id"]) == "approve")!;
+            Assert.Equal("amount < 1000000", Str(approve["conditionText"]));
+            Assert.Equal(approvers.ToString(), Str(approve["who"]![0]!["id"]));
+            Assert.Equal("k-123", Str(approve["actions"]![0]!["headers"]!["X-Api-Key"]));
+        }
+    }
+
     [DbFact]
     public async Task AConditionNamingTheStatusFieldReadsTheStatusTheRecordLeaves()
     {

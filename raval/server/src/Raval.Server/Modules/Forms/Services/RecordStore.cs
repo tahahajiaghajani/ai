@@ -104,7 +104,9 @@ public sealed partial class RecordStore(
     {
         var v = version ?? f.CurrentVersion;
         if (v is null || await forms.Version(f.Id, v.Value, ct) is not { } s) return null;
-        return new FormDefinition(f.Id, f.Key, f.Title, v.Value, (JsonObject)s.Raw.DeepClone(), f.WorkspaceId, f.SecurableId, f.Kind);
+        // other modules serve it to the people of a process (start and task forms), not to the form's designers: its
+        // workflow without who, conditions and actions (WorkflowDef.ForReaders)
+        return new FormDefinition(f.Id, f.Key, f.Title, v.Value, (JsonObject)WorkflowDef.ForReaders(s.Raw).DeepClone(), f.WorkspaceId, f.SecurableId, f.Kind);
     }
 
     public Task<JsonObject?> GetRecordData(Guid recordId, CancellationToken ct = default) =>
@@ -829,7 +831,8 @@ public sealed partial class RecordStore(
                 ["id"] = form.Id, ["key"] = form.Key, ["title"] = form.Title, ["kind"] = form.Kind, ["securableId"] = form.SecurableId,
                 ["currentVersion"] = form.CurrentVersion, ["archived"] = frozen,
             },
-            ["schema"] = raw.DeepClone(),
+            // the workflow's who, conditions and actions are its designers' (WorkflowDef.ForReaders)
+            ["schema"] = manage ? raw.DeepClone() : WorkflowDef.ForReaders(raw).DeepClone(),
             ["masked"] = new JsonArray(masked.Select(m => (JsonNode?)m).ToArray()),
             ["fieldAccess"] = StatesJson(fieldAccess),
             // the form's workflow: statuses, the record's status and the transitions this person may take now

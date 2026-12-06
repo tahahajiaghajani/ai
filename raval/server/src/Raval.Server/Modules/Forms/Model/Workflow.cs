@@ -145,6 +145,30 @@ public sealed class WorkflowDef
             ? arr.OfType<JsonObject>().Select(p => new PrincipalRefDef(J.Str(p, "type") ?? "", Guid.TryParse(J.Str(p, "id"), out var g) ? g : null, J.Str(p, "name"))).ToList()
             : [];
 
+    private static readonly string[] ReaderKeys = ["field", "initial", "statuses", "transitions"];
+    private static readonly string[] ReaderTransitionKeys = ["id", "label", "from", "to", "require", "screen"];
+
+    /// <summary>
+    /// A schema as it is served to people who do not design the form (without ManageLists: the fill page, the record page,
+    /// a process's start and task forms): its workflow keeps what screens read — the status field, the initial status, the
+    /// statuses, and of each transition its id, title, sources, target, required fields and screen — and loses who may take
+    /// it, its conditions and the actions after it (a webhook's address and headers among them; the rules those actions
+    /// become are not theirs to read either, <c>RuleStore.Visible</c>). Anything else in the section is left out too. The
+    /// schema itself when it has no workflow; otherwise a copy (cached schemas are shared).
+    /// </summary>
+    public static JsonObject ForReaders(JsonObject schema)
+    {
+        if (!schema.ContainsKey("workflow")) return schema;
+        var copy = (JsonObject)schema.DeepClone();
+        if (copy["workflow"] is not JsonObject wf) { copy.Remove("workflow"); return copy; }
+        foreach (var key in wf.Select(p => p.Key).Where(k => !ReaderKeys.Contains(k)).ToList()) wf.Remove(key);
+        if (wf["transitions"] is JsonArray list)
+            wf["transitions"] = new JsonArray(list.OfType<JsonObject>().Select(t => (JsonNode?)new JsonObject(
+                ReaderTransitionKeys.Where(t.ContainsKey).Select(k => KeyValuePair.Create(k, t[k]?.DeepClone())))).ToArray());
+        else wf.Remove("transitions");
+        return copy;
+    }
+
     /// <summary>The statuses as the web reads them (record page, board).</summary>
     public JsonArray StatusesJson() => new(Statuses.Select(s => (JsonNode?)new JsonObject
     {
