@@ -94,11 +94,17 @@ public static class AuditCommands
         var audit = new AuditService(db, options);
         var watch = Stopwatch.StartNew();
         AuditService.VerifyResult r;
-        await using (var c = await db.OpenAsync()) r = await audit.Verify(c, heads, default);
+        DateTime at;
+        await using (var c = await db.OpenAsync())
+        {
+            // dated when it began, as the service dates its checks (AuditChainService.Record)
+            at = await c.ExecuteScalarAsync<DateTime>("select clock_timestamp()");
+            r = await audit.Verify(c, heads, default);
+        }
         await db.Exec("""
-            insert into core.audit_verifications (ok, checked, from_seq, broken_at_seq, message, trigger, duration_ms)
-            values (@Ok, @Checked, @FromSeq, @BrokenAtSeq, @Message, 'cli', @ms)
-            """, new { r.Ok, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, ms = (int)watch.ElapsedMilliseconds });
+            insert into core.audit_verifications (at, ok, checked, from_seq, broken_at_seq, message, trigger, duration_ms)
+            values (@at, @Ok, @Checked, @FromSeq, @BrokenAtSeq, @Message, 'cli', @ms)
+            """, new { at, r.Ok, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, ms = (int)watch.ElapsedMilliseconds });
         await audit.Write(UserContext.System(), "audit.verified", null, null,
             new { r.Ok, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, trigger = "cli", r.Keyed, r.HeadsChecked, heads = heads.Select(h => h.Head.Seq) });
         if (r.Ok)

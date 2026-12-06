@@ -462,7 +462,12 @@ public sealed class AuditService(Db db, RavalOptions? options = null)
 /// </summary>
 public sealed class AuditSealer(Db db, AuditService audit, ILogger<AuditSealer> log) : BackgroundService
 {
-    private const long LockKey = 0x52_41_56_41_4C_02;
+    /// <summary>The transaction-level advisory lock a sealer holds while it seals. Whoever rewrites the chain (a
+    /// migration, a DBA, a test that rewinds it) holds it too, in the transaction that rewrites it: no sealer reads the
+    /// chain's end or seals events in between.</summary>
+    public const long LockKey = 0x52_41_56_41_4C_02;
+
+    private const int Batch = 2000;
     private AuditService.Anchor? _switch;
     private DateTime _reported;
 
@@ -473,14 +478,34 @@ public sealed class AuditSealer(Db db, AuditService audit, ILogger<AuditSealer> 
     {
         while (!stop.IsCancellationRequested)
         {
-            try { await SealOnce(stop); }
+            // a sealer at work (SealOnce, another process's) is not waited for: the next second comes soon enough
+            try { await Seal(wait: false, stop); }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
             catch (Exception e) { log.LogWarning(e, "audit sealing failed; retrying"); }
             await Task.Delay(Blocked is null ? TimeSpan.FromSeconds(1) : TimeSpan.FromMinutes(1), stop).ContinueWith(_ => { });
         }
     }
 
+    /// <summary>
+    /// Seals now every event committed before the call, and returns how many it sealed. A sealer already at work — the
+    /// run of every second, or another process's — is waited for, not skipped: it may have read the unsealed events
+    /// before the newest of them committed, and would leave them for its next run. Nothing committed before the call is
+    /// left unsealed, unless the keyed chain cannot start (<see cref="Blocked"/>).
+    /// </summary>
     public async Task<int> SealOnce(CancellationToken ct = default)
+    {
+        var total = 0;
+        while (true)
+        {
+            var sealedNow = await Seal(wait: true, ct);
+            total += sealedNow;
+            if (sealedNow < Batch) return total;
+        }
+    }
+
+    /// <summary>One batch under the lock: with <paramref name="wait"/> after a sealer at work has finished, else nothing
+    /// (0) while one is.</summary>
+    private async Task<int> Seal(bool wait, CancellationToken ct)
     {
         AuditService.Anchor? started = null;
         int count;
@@ -488,7 +513,8 @@ public sealed class AuditSealer(Db db, AuditService audit, ILogger<AuditSealer> 
         await using (var c = await db.OpenAsync(ct))
         await using (var tx = await c.BeginTransactionAsync(ct))
         {
-            if (!await c.ExecuteScalarAsync<bool>(tx.Cmd("select pg_try_advisory_xact_lock(@k)", new { k = LockKey }, ct))) return 0;
+            if (wait) await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(@k)", new { k = LockKey }, ct));
+            else if (!await c.ExecuteScalarAsync<bool>(tx.Cmd("select pg_try_advisory_xact_lock(@k)", new { k = LockKey }, ct))) return 0;
             var version = AuditService.UnkeyedHashVersion;
             if (key is not null)
             {
@@ -517,7 +543,7 @@ public sealed class AuditSealer(Db db, AuditService audit, ILogger<AuditSealer> 
             long seq = tail?.Seq ?? await c.ExecuteScalarAsync<long?>(tx.Cmd("select max(seq) from core.audit_checkpoints", null, ct)) ?? 0;
             var prev = tail?.Hash ?? await c.ExecuteScalarAsync<byte[]?>(tx.Cmd("select hash from core.audit_checkpoints where seq = @seq", new { seq }, ct));
             var rows = (await c.QueryAsync<AuditService.AuditRow>(tx.Cmd(
-                $"select {AuditService.ChainColumns} from core.audit_log where seq is null order by id limit 2000 for update",
+                $"select {AuditService.ChainColumns} from core.audit_log where seq is null order by id limit {Batch} for update",
                 null, ct))).ToList();
             foreach (var r in rows)
             {

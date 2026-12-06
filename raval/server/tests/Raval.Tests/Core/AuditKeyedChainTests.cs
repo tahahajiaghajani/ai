@@ -178,6 +178,42 @@ public class AuditKeyedChainTests
         Assert.True(r.Ok, r.Message);
     }
 
+    /// <summary>
+    /// Sealing now (<see cref="AuditSealer.SealOnce"/>) seals every event committed before it: a sealer at work — the
+    /// server's run of every second, another process's — is waited for, not skipped, since it may have read the unsealed
+    /// events before the newest of them committed and would leave them for its next run.
+    /// </summary>
+    [DbFact]
+    public async Task SealingNowWaitsForASealerAtWork()
+    {
+        await using var s = await Server.Start();
+        await Payments(s.Audit, 1, 2);
+        await s.Sealer.SealOnce();
+        await using var other = await s.Db.OpenAsync(); // another sealer in the middle of its run holds the sealers' lock
+        await using var run = await other.BeginTransactionAsync();
+        await other.ExecuteAsync("select pg_advisory_xact_lock(@k)", new { k = AuditSealer.LockKey }, run);
+        await Payments(s.Audit, 3, 3);
+
+        // until it either waits for the lock or returns (the time limit only keeps a broken build from hanging)
+        var sealing = s.Sealer.SealOnce();
+        var waits = false;
+        for (var stop = DateTime.UtcNow.AddMinutes(2); !sealing.IsCompleted && !waits && DateTime.UtcNow < stop;)
+        {
+            waits = await s.Db.Scalar<bool>("""
+                select exists(select 1 from pg_locks where locktype = 'advisory' and not granted
+                    and database = (select oid from pg_database where datname = current_database()) and (classid::bigint << 32) + objid::bigint = @k)
+                """, new { k = AuditSealer.LockKey });
+            if (!waits) await Task.Delay(20);
+        }
+        Assert.False(sealing.IsCompleted, "sealing now returned while another sealer was at work");
+        Assert.True(waits);
+        await run.CommitAsync();
+        Assert.Equal(1, await sealing);
+        Assert.NotNull(await s.Db.Scalar<long?>("select seq from core.audit_log where object_type = 'payment' and object_id = '3'"));
+        var r = await s.Audit.Verify();
+        Assert.True(r.Ok, r.Message);
+    }
+
     [DbFact]
     public async Task EventsSealedBeforeTheKeyStillVerifyAndStayPinned()
     {

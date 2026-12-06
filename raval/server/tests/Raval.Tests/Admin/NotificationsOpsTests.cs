@@ -124,13 +124,16 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
     });
 
     /// <summary>Dates every audit event three years back and unseals it, to be sealed again from the start — as a DBA
-    /// rewriting history would have to, the chain heads given out so far go too (they would show the rewrite).</summary>
+    /// rewriting history would have to, the chain heads given out so far go too (they would show the rewrite), and the
+    /// sealer is kept out meanwhile (its lock): the server's sealer runs every second, and one that read the chain's end
+    /// before the rewrite would seal the newest events after a chain that is no longer there.</summary>
     private async Task RewindAuditLog()
     {
         for (var i = 0; i < 100 && await app.Db.Scalar<bool>("select exists(select 1 from core.jobs where kind = 'admin.audit_head' and status in ('queued', 'running'))"); i++)
             await Task.Delay(100);
         await app.Db.Tx(async (c, tx) =>
         {
+            await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(@k)", new { k = AuditSealer.LockKey }));
             await c.ExecuteAsync(tx.Cmd("alter table core.audit_log disable trigger audit_log_guard"));
             await c.ExecuteAsync(tx.Cmd("alter table core.audit_anchors disable trigger audit_anchors_append_only"));
             await c.ExecuteAsync(tx.Cmd("update core.audit_log set at = now() - interval '3 years', seq = null, prev_hash = null, hash = null"));
@@ -289,21 +292,27 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
 
         var id = await app.Db.Scalar<long>("select id from core.audit_log where action = 'test.tamper'");
         var original = await app.Db.Scalar<string>("select details::text from core.audit_log where id = @id", new { id });
+        // sealed before it is changed: SealOnce waits for a run of the server's sealer at work instead of leaving the event to it
+        Assert.NotNull(await app.Db.Scalar<long?>("select seq from core.audit_log where id = @id", new { id }));
         await AsOwner("update core.audit_log set details = '{\"amount\": 1}'::jsonb where id = @id", new { id });
         try
         {
+            Raval.Core.Jobs.JobOutcome outcome;
             using (var scope = app.Services.CreateScope())
             {
                 var job = scope.ServiceProvider.GetRequiredService<Raval.Modules.Admin.AuditVerifyJob>();
-                await job.Handle(new Raval.Core.Jobs.JobContext
+                outcome = await job.Handle(new Raval.Core.Jobs.JobContext
                 {
                     Id = Guid.NewGuid(), Kind = "admin.audit_verify", Lane = "system", Payload = new JsonObject(), Attempt = 1, MaxAttempts = 1, Services = scope.ServiceProvider,
                 }, default);
             }
-            var last = await app.Db.One<(bool Ok, string Message)>("select ok, message from core.audit_verifications order by id desc limit 1");
-            Assert.False(last.Ok);
-            Assert.Contains("تغییر", last.Message);
+            // the job's own check, read by its id: the server's checks (the weekly one also runs at its first start) record beside it
+            var check = outcome.Result!["id"]!.GetValue<long>();
+            var result = await app.Db.One<(bool Ok, string Message)>("select ok, message from core.audit_verifications where id = @check", new { check });
+            Assert.False(result.Ok);
+            Assert.Contains("تغییر", result.Message);
             Assert.True(await app.Db.Scalar<bool>("select exists(select 1 from core.notifications where user_id = @auditorId and kind = 'audit.chain_broken')", new { auditorId }));
+            // and it is the newest check: it began after the change, whichever check recorded last
             var history = await admin.GetJson("/api/admin/audit/chain/history");
             Assert.False(history["verifications"]![0]!["ok"]!.GetValue<bool>());
         }
@@ -321,6 +330,51 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
         // RFC 4180 line ends whichever system the server runs on
         Assert.EndsWith("\r\n", csv);
         Assert.DoesNotMatch("(?<!\r)\n", csv);
+    }
+
+    /// <summary>
+    /// Checks overlap — the weekly one, an auditor's, <c>raval audit-verify</c> — and the newest is the one that began last,
+    /// whichever recorded last: a check that read the chain before it was changed and records after one that found the
+    /// change never shows the chain intact above it, in the history, on the health page or in the overview.
+    /// </summary>
+    [DbFact]
+    public async Task OverlappingChecksKeepTheOrderTheyBeganIn()
+    {
+        await app.User("ov_admin", admin: true);
+        var admin = await app.Login("ov_admin");
+        var chain = app.Get<Raval.Modules.Admin.AuditChainService>();
+        var system = Raval.Core.Auth.UserContext.System();
+        await app.Get<AuditService>().Write(system, "test.overlap", "x", "1", new { amount = 100 });
+        await app.Get<AuditSealer>().SealOnce();
+        var id = await app.Db.Scalar<long>("select id from core.audit_log where action = 'test.overlap'");
+        var original = await app.Db.Scalar<string>("select details::text from core.audit_log where id = @id", new { id });
+        async Task<string> HealthOfTheChain() =>
+            (await admin.GetJson("/api/admin/health"))["checks"]!.AsArray().First(c => c!.Str("key") == "audit")!.Str("status");
+
+        var early = await chain.Verify(default); // a check reads the chain ...
+        Assert.True(early.Ok);
+        await AsOwner("update core.audit_log set details = '{\"amount\": 1}'::jsonb where id = @id", new { id });
+        try
+        {
+            var after = await chain.VerifyAndRecord(system, "manual", default); // ... one that began after the change finds it ...
+            Assert.False(after.Ok);
+            early = await chain.Record(system, "scheduled", early, default); // ... and the first records last
+            Assert.True(early.Id > after.Id);
+            Assert.True(early.At < after.At);
+
+            var history = (await admin.GetJson("/api/admin/audit/chain/history"))["verifications"]!.AsArray();
+            var ids = history.Select(v => v!["id"]!.GetValue<long>()).ToList();
+            Assert.True(ids.IndexOf(after.Id!.Value) < ids.IndexOf(early.Id!.Value), string.Join(", ", ids));
+            Assert.False(history[0]!["ok"]!.GetValue<bool>());
+            Assert.Equal("critical", await HealthOfTheChain());
+            Assert.False((await admin.GetJson("/api/admin/overview"))["lastAuditCheck"]!["ok"]!.GetValue<bool>());
+        }
+        finally
+        {
+            await AsOwner("update core.audit_log set details = @original::jsonb where id = @id", new { id, original });
+        }
+        Assert.True((await chain.VerifyAndRecord(system, "manual", default)).Ok);
+        Assert.NotEqual("critical", await HealthOfTheChain());
     }
 
     [DbFact]

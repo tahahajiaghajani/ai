@@ -30,7 +30,14 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
 {
     /// <summary><paramref name="Keyed"/>: the chain runs under the server's key; <paramref name="HeadsChecked"/>: kept
     /// chain heads the database matched.</summary>
-    public sealed record ChainResult(bool Ok, long Checked, long FromSeq, long? BrokenAtSeq, string? Message, long DurationMs, bool Keyed = false, int HeadsChecked = 0);
+    public sealed record ChainResult(bool Ok, long Checked, long FromSeq, long? BrokenAtSeq, string? Message, long DurationMs, bool Keyed = false, int HeadsChecked = 0)
+    {
+        /// <summary>When the check began, on the database's clock: it read the chain as committed by then, or later.</summary>
+        public DateTime? At { get; init; }
+
+        /// <summary>The check's row in <c>core.audit_verifications</c>, once <see cref="Record"/> wrote it.</summary>
+        public long? Id { get; init; }
+    }
 
     /// <summary>The chain (<see cref="AuditService.Verify(Npgsql.NpgsqlConnection, IReadOnlyList{AuditService.KeptHead}, CancellationToken)"/>,
     /// with <paramref name="heads"/> besides those the server kept) and events left unsealed too long, on one connection.</summary>
@@ -38,25 +45,36 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
     {
         var sw = Stopwatch.StartNew();
         await using var c = await db.OpenAsync(ct);
+        var at = await c.ExecuteScalarAsync<DateTime>(new CommandDefinition("select clock_timestamp()", cancellationToken: ct));
         var r = await audit.Verify(c, heads, ct);
-        if (!r.Ok) return new(false, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, sw.ElapsedMilliseconds, r.Keyed, r.HeadsChecked);
+        if (!r.Ok) return new(false, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, sw.ElapsedMilliseconds, r.Keyed, r.HeadsChecked) { At = at };
         // rows that should have been sealed long ago point at a stopped sealer (counted on the connection this method
         // already holds, not on a second one from the pool)
         var stale = await c.ExecuteScalarAsync<long>(new CommandDefinition(
             "select count(*) from core.audit_log where seq is null and at < now() - interval '10 minutes'", cancellationToken: ct));
         if (stale > 0)
-            return new(false, r.Checked, r.FromSeq, null, $"{PersianText.ToPersianDigits(stale.ToString())} رویداد هنوز در زنجیره ثبت نشده است.", sw.ElapsedMilliseconds, r.Keyed, r.HeadsChecked);
-        return new(true, r.Checked, r.FromSeq, null, null, sw.ElapsedMilliseconds, r.Keyed, r.HeadsChecked);
+            return new(false, r.Checked, r.FromSeq, null, $"{PersianText.ToPersianDigits(stale.ToString())} رویداد هنوز در زنجیره ثبت نشده است.", sw.ElapsedMilliseconds, r.Keyed, r.HeadsChecked) { At = at };
+        return new(true, r.Checked, r.FromSeq, null, null, sw.ElapsedMilliseconds, r.Keyed, r.HeadsChecked) { At = at };
     }
 
-    /// <summary>Verifies (against <paramref name="heads"/> too), records the result and alerts the auditors when the chain is broken.</summary>
-    public async Task<ChainResult> VerifyAndRecord(UserContext who, string trigger, CancellationToken ct, IReadOnlyList<AuditService.KeptHead>? heads = null)
+    /// <summary>Verifies (against <paramref name="heads"/> too) and records the check (<see cref="Record"/>).</summary>
+    public async Task<ChainResult> VerifyAndRecord(UserContext who, string trigger, CancellationToken ct, IReadOnlyList<AuditService.KeptHead>? heads = null) =>
+        await Record(who, trigger, await Verify(ct, heads), ct);
+
+    /// <summary>
+    /// Records a check, dated when it began (<see cref="ChainResult.At"/>), and alerts the auditors when it found the chain
+    /// broken. Checks that overlap — the weekly one and an auditor's, the service's and <c>raval audit-verify</c> — keep the
+    /// order they began in, whichever ended first: the newest check (the history, the health page, the overview) is the
+    /// one that began last, so one that read the chain before it was changed never shows above one that read it after.
+    /// </summary>
+    public async Task<ChainResult> Record(UserContext who, string trigger, ChainResult r, CancellationToken ct)
     {
-        var r = await Verify(ct, heads);
-        await db.Exec("""
-            insert into core.audit_verifications (ok, checked, from_seq, broken_at_seq, message, trigger, actor_id, duration_ms)
-            values (@Ok, @Checked, @FromSeq, @BrokenAtSeq, @Message, @trigger, @actor, @ms)
-            """, new { r.Ok, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, trigger, actor = who.User?.Id, ms = (int)r.DurationMs }, ct);
+        var id = await db.Scalar<long>("""
+            insert into core.audit_verifications (at, ok, checked, from_seq, broken_at_seq, message, trigger, actor_id, duration_ms)
+            values (coalesce(@At, now()), @Ok, @Checked, @FromSeq, @BrokenAtSeq, @Message, @trigger, @actor, @ms)
+            returning id
+            """, new { r.At, r.Ok, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, trigger, actor = who.User?.Id, ms = (int)r.DurationMs }, ct);
+        r = r with { Id = id };
         await audit.Log(who, "audit.verified", null, null, new { r.Ok, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, trigger, r.Keyed, r.HeadsChecked }, ct: ct);
         if (!r.Ok)
         {
@@ -197,7 +215,7 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
             {
                 verifications = await db.Rows("""
                     select v.id, v.at, v.ok, v.checked, v.from_seq, v.broken_at_seq, v.message, v.trigger, v.duration_ms, u.display_name as actor_name
-                    from core.audit_verifications v left join iam.users u on u.id = v.actor_id order by v.at desc limit 50
+                    from core.audit_verifications v left join iam.users u on u.id = v.actor_id order by v.at desc, v.id desc limit 50
                     """, ct: ct),
                 checkpoints = await db.Rows("select seq, rows_removed, archive_file, created_at, signature is not null as signed from core.audit_checkpoints order by seq desc", ct: ct),
                 total = await db.Scalar<long>("select count(*) from core.audit_log", ct: ct),
@@ -223,7 +241,7 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
             await access.DemandGlobal(who, Perm.ViewAuditLog, ct);
             var head = ChainHead.Parse(body, out var error) ?? throw ApiException.BadRequest($"این فایل سرآیند زنجیرهٔ رویدادنگار نیست: {error}");
             var r = await chain.VerifyAndRecord(who, "head", ct, [new(head, $"سرآیند ردیف {PersianText.ToPersianDigits(head.Seq.ToString())} ({Jalali.Format(head.At, true, true)})")]);
-            return Results.Ok(new { r.Ok, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, r.DurationMs, r.Keyed, r.HeadsChecked, head = new { head.Seq, head.At } });
+            return Results.Ok(new { r.Id, r.At, r.Ok, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, r.DurationMs, r.Keyed, r.HeadsChecked, head = new { head.Seq, head.At } });
         });
         g.MapGet("/export", async (string? format, string? action, Guid? actorId, string? objectType, string? objectId, DateTime? from, DateTime? to, string? q,
             UserContext who, AccessService access, AuditChainService chain, AuditService audit, CancellationToken ct) =>
