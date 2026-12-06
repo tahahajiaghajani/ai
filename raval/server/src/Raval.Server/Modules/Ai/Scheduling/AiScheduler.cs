@@ -778,7 +778,11 @@ internal sealed class AiScheduler : IDisposable
         _items.Remove(item.Id);
         item.Deadline?.Dispose();
         item.CancelRegistration.Unregister();
-        if (error is not null) item.SetFailed(error);
+        // counted in the step that ends the call, inside the lock (its ai.usage row, the person's quota): whoever sees it
+        // ended — its slot or its place in the queue free, its answer or error at the caller — sees it counted
+        try { item.OnFinished?.Invoke(item); } catch (Exception e) { _log.LogWarning(e, "AI usage callback failed"); }
+        if (outcome == WorkOutcome.Ok) item.Deliver();
+        else if (error is not null) item.SetFailed(error);
         finished.Add(item);
     }
 
@@ -830,12 +834,13 @@ internal sealed class AiScheduler : IDisposable
         return true;
     }
 
+    /// <summary>After the lock, for calls that ended (counted and answered when they ended): the live metrics, and letting
+    /// go of the caller's token — disposing waits for a cancellation callback running now, which takes the lock.</summary>
     private void Notify(List<WorkItem> finished)
     {
         foreach (var item in finished)
         {
             _metrics.Finished(item);
-            try { item.OnFinished?.Invoke(item); } catch (Exception e) { _log.LogWarning(e, "AI usage callback failed"); }
             item.RunCts.Dispose();
         }
     }

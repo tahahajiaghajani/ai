@@ -98,6 +98,8 @@ internal abstract class WorkItem
     /// <summary>Queue position/ETA changes. Called under the scheduler's lock: must not block or call the scheduler.</summary>
     public Action<WorkItem, AiQueueStatus>? OnStatus { get; init; }
     internal AiQueueStatus? LastStatus { get; set; }
+    /// <summary>The call ended (ai.usage, quota). Called under the scheduler's lock in the step that ends the call, before
+    /// its slot or queue place is free and before its caller gets the answer or the error: must not block or call the scheduler.</summary>
     public Action<WorkItem>? OnFinished { get; init; }
 
     public bool IsFinished => State == WorkState.Finished;
@@ -106,8 +108,10 @@ internal abstract class WorkItem
 
     /// <summary>Delivers a failure to the waiting caller.</summary>
     internal abstract void SetFailed(Exception error);
-    /// <summary>True once the executor delivered a result.</summary>
+    /// <summary>True once the executor stored a result (its <c>SetResult</c>); the scheduler delivers it when it ends the call.</summary>
     internal abstract bool HasResult { get; }
+    /// <summary>Hands the stored result to the waiting caller (the scheduler, once the call is counted).</summary>
+    internal abstract void Deliver();
 
     internal void Push(AiQueueStatus status)
     {
@@ -135,9 +139,9 @@ internal sealed class ChatWork : WorkItem
     public bool EmittedText { get; private set; }
     public bool Brownout { get; set; }
     public Channel<AiDelta> Channel { get; } = System.Threading.Channels.Channel.CreateUnbounded<AiDelta>(new UnboundedChannelOptions { SingleReader = true });
-    private volatile bool _done;
+    private volatile ChatResult? _result;
 
-    internal override bool HasResult => _done;
+    internal override bool HasResult => _result is not null;
 
     public void EmitText(string text)
     {
@@ -146,9 +150,12 @@ internal sealed class ChatWork : WorkItem
         Channel.Writer.TryWrite(new AiDelta(Text: text));
     }
 
-    public void Complete(ChatResult result)
+    /// <summary>The executor's final result: the caller gets it once the scheduler ended and counted the call.</summary>
+    public void SetResult(ChatResult result) => _result = result;
+
+    internal override void Deliver()
     {
-        _done = true;
+        if (_result is not { } result) return;
         Channel.Writer.TryWrite(new AiDelta(Final: result));
         Channel.Writer.TryComplete();
     }
@@ -161,8 +168,16 @@ internal sealed class EmbedWork(IReadOnlyList<string> texts, AiCaller caller, lo
 {
     public override WorkKind Kind => WorkKind.Embed;
     public IReadOnlyList<string> Texts { get; } = texts;
+    /// <summary>What the caller awaits: the vectors once the call is counted, or its failure.</summary>
     public TaskCompletionSource<float[][]> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal override bool HasResult => Result.Task.IsCompletedSuccessfully;
+    private volatile float[][]? _vectors;
+    /// <summary>The executor's vectors for this call (delivered when the scheduler ends the call).</summary>
+    public void SetResult(float[][] vectors) => _vectors = vectors;
+    internal override bool HasResult => _vectors is not null;
+    internal override void Deliver()
+    {
+        if (_vectors is { } vectors) Result.TrySetResult(vectors);
+    }
     internal override void SetFailed(Exception error) => Result.TrySetException(error);
 }
 
@@ -172,8 +187,16 @@ internal sealed class RerankWork(string query, IReadOnlyList<string> documents, 
     public override WorkKind Kind => WorkKind.Rerank;
     public string Query { get; } = query;
     public IReadOnlyList<string> Documents { get; } = documents;
+    /// <summary>What the caller awaits: the scores once the call is counted, or its failure.</summary>
     public TaskCompletionSource<double[]> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal override bool HasResult => Result.Task.IsCompletedSuccessfully;
+    private volatile double[]? _scores;
+    /// <summary>The executor's scores (delivered when the scheduler ends the call).</summary>
+    public void SetResult(double[] scores) => _scores = scores;
+    internal override bool HasResult => _scores is not null;
+    internal override void Deliver()
+    {
+        if (_scores is { } scores) Result.TrySetResult(scores);
+    }
     internal override void SetFailed(Exception error) => Result.TrySetException(error);
 }
 

@@ -14,14 +14,19 @@ internal sealed record UsageRow(
 /// <summary>
 /// Writes ai.usage rows in batches off the request path (one insert transaction per second at most); rows still
 /// queued at shutdown are flushed. The channel is bounded: under a storm the oldest rows are dropped, never a call.
+/// Flushes take turns — the background writer's and <see cref="Flush"/> called by others (shutdown, tests) — so
+/// rows one flush has taken from the queue are in the database before the next flush starts.
 /// </summary>
 internal sealed class AiUsageRecorder(Db db, ILogger<AiUsageRecorder> log) : BackgroundService
 {
     private readonly Channel<UsageRow> _rows = Channel.CreateBounded<UsageRow>(new BoundedChannelOptions(20_000)
     {
         FullMode = BoundedChannelFullMode.DropOldest,
-        SingleReader = true,
     });
+
+    /// <summary>One flush at a time: a flush that found the queue empty because another one had just taken the rows
+    /// would otherwise return while those rows were still being written.</summary>
+    private readonly SemaphoreSlim _flushing = new(1, 1);
 
     public void Record(UsageRow row) => _rows.Writer.TryWrite(row);
 
@@ -41,10 +46,17 @@ internal sealed class AiUsageRecorder(Db db, ILogger<AiUsageRecorder> log) : Bac
         await Flush(batch);
     }
 
-    /// <summary>Writes everything queued now (also used by tests before reading ai.usage).</summary>
+    /// <summary>Writes every row recorded before the call (also used by tests before reading ai.usage), the rows a
+    /// flush running now has already taken from the queue too: that flush finishes first.</summary>
     public async Task Flush(List<UsageRow>? buffer = null)
     {
-        var batch = buffer ?? [];
+        await _flushing.WaitAsync();
+        try { await Write(buffer ?? []); }
+        finally { _flushing.Release(); }
+    }
+
+    private async Task Write(List<UsageRow> batch)
+    {
         while (true)
         {
             batch.Clear();

@@ -349,7 +349,8 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
         var user = Guid.CreateVersion7();
         await app.Ai.Chat(Ask("یک دو سه چهار"), new AiCaller(user, "assistant"));
         var quota = app.Services.GetRequiredService<AiQuota>();
-        await Wait.Until(() => quota.Used(user).Result >= 15, what: "tokens counted");
+        // the answer reaches the caller only once its tokens are charged: the very next call is refused
+        Assert.True(await quota.Used(user) >= 15);
         var e = await Assert.ThrowsAsync<AiBusyException>(() => app.Ai.Chat(Ask("باز هم"), new AiCaller(user, "assistant")));
         Assert.True(e.RetryAfterSeconds >= 60);
         Assert.Contains("quota", System.Text.Json.JsonSerializer.Serialize(e.Extra));
@@ -590,8 +591,7 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
         var user = Guid.CreateVersion7();
         await app.Ai.Chat(Ask("حساب"), new AiCaller(user, "assistant"));
         await app.Ai.Embed(["متن"], new AiCaller(user, "docs.embed", AiPriority.Background));
-        await app.FlushUsage();
-        await Wait.Until(() => app.Database.Db.Scalar<long>("select count(*) from ai.usage where user_id = @user", new { user }).Result >= 2);
+        // a call is counted before its answer reaches the caller, and a flush writes every row recorded before it
         await app.FlushUsage();
         var rows = (await app.Database.Db.Query<(string Feature, string Status, string Capability, string Priority, string Provider, int? TokensIn, int? TokensOut, int? QueueMs, int? DurationMs)>(
             "select feature, status, capability, priority, provider, tokens_in, tokens_out, queue_ms, duration_ms from ai.usage where user_id = @user order by id", new { user })).ToList();
@@ -600,5 +600,28 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
         Assert.True(chat.DurationMs >= 0 && chat.QueueMs >= 0);
         var embed = rows.Single(r => r.Capability == "embed");
         Assert.Equal(("docs.embed", "ok", "background"), (embed.Feature, embed.Status, embed.Priority));
+    }
+
+    [DbFact]
+    public async Task AFlushWaitsForTheRowsTheBackgroundWriterIsWriting()
+    {
+        await app.FlushUsage(); // nothing of earlier calls on its way
+        var user = Guid.CreateVersion7();
+        var recorder = app.Services.GetRequiredService<AiUsageRecorder>();
+        await using var c = await app.Database.Db.OpenAsync();
+        await using var hold = await c.BeginTransactionAsync();
+        await c.ExecuteAsync("lock table ai.usage in share mode", transaction: hold); // inserts into ai.usage wait
+        recorder.Record(new UsageRow(DateTime.UtcNow, user, "assistant", "llm-flush", "chat-model", "interactive", "chat", 0, 5, 12, 4, 5, "ok", null));
+        // the background writer took the row from the queue and waits to insert it
+        await Wait.Until(() => app.Database.Db.Scalar<bool>("""
+            select exists (select 1 from pg_locks where database = (select oid from pg_database where datname = current_database())
+                                                    and relation = 'ai.usage'::regclass and not granted)
+            """).Result, what: "the background insert waits");
+        // the queue is empty, but the row is not written yet: a flush asked now returns only once it is
+        var flush = app.FlushUsage();
+        Assert.False(flush.IsCompleted);
+        await hold.RollbackAsync();
+        await flush;
+        Assert.Equal(1, await app.Database.Db.Scalar<long>("select count(*) from ai.usage where user_id = @user", new { user }));
     }
 }

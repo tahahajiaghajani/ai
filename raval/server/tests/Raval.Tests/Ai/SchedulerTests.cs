@@ -33,13 +33,14 @@ internal sealed class GateExecutor : IWorkExecutor
         return tcs.Task;
     }
 
+    /// <summary>The executor's answer (the scheduler hands it to the caller when it ends the call).</summary>
     public static void Deliver(WorkItem i)
     {
         switch (i)
         {
-            case ChatWork c: c.Complete(new ChatResult("ok", 1, 1, "m", "p", TimeSpan.Zero, TimeSpan.Zero)); break;
-            case EmbedWork e: e.Result.TrySetResult(e.Texts.Select(_ => new float[] { 1 }).ToArray()); break;
-            case RerankWork r: r.Result.TrySetResult(r.Documents.Select(_ => 1.0).ToArray()); break;
+            case ChatWork c: c.SetResult(new ChatResult("ok", 1, 1, "m", "p", TimeSpan.Zero, TimeSpan.Zero)); break;
+            case EmbedWork e: e.SetResult(e.Texts.Select(_ => new float[] { 1 }).ToArray()); break;
+            case RerankWork r: r.SetResult(r.Documents.Select(_ => 1.0).ToArray()); break;
         }
     }
 
@@ -1034,6 +1035,72 @@ public class SchedulerTests
         Assert.Equal(12, batch.Sum(b => ((EmbedWork)b).Texts.Count));
         _exec.Finish(batch[0]);
         foreach (var w in waiting) Assert.Equal(w.Texts.Count, (await w.Result.Task).Length);
+    }
+
+    /// <summary>A call that ends is counted (its ai.usage row and quota: the gateway's OnFinished) before its caller
+    /// hears how it ended: an answer, or the error of a caller who left the queue.</summary>
+    [Fact]
+    public async Task ACallerHearsHowItsCallEndedOnlyOnceItIsCounted()
+    {
+        Targets(Target("e1", capacity: 1, kind: WorkKind.Embed));
+        var heardWhenCounted = new ConcurrentDictionary<long, bool>();
+        EmbedWork Call(int user, CancellationToken ct = default) =>
+            new(["متن " + user], new AiCaller(Users[user], "docs.embed", AiPriority.Background), 10, TimeSpan.FromMinutes(5), ct)
+            {
+                Candidates = [new Candidate("e1", 0)],
+                OnFinished = w => heardWhenCounted[w.Id] = ((EmbedWork)w).Result.Task.IsCompleted,
+            };
+        var answered = Call(1);
+        using var cts = new CancellationTokenSource();
+        var leaving = Call(2, cts.Token);
+        _s.Enqueue(answered);
+        _s.Enqueue(leaving);
+        await Wait.Until(() => _exec.IsRunning(answered), what: "first call running");
+        Assert.Equal(1, _s.Waiting);
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaving.Result.Task);
+        Assert.False(heardWhenCounted[leaving.Id]);
+        await Release(answered);
+        Assert.Single(await answered.Result.Task);
+        Assert.False(heardWhenCounted[answered.Id]);
+        Assert.Equal(WorkOutcome.Ok, answered.Outcome);
+        Assert.Equal(WorkOutcome.Cancelled, leaving.Outcome);
+    }
+
+    /// <summary>Nobody sees the slot of a call that ended free before the call is counted: the counting is part of the
+    /// step that ends it (a test that waits for the slot and then reads ai.usage finds the call's row).</summary>
+    [Fact]
+    public async Task AFreedSlotIsSeenOnlyOnceTheCallIsCounted()
+    {
+        Targets(Target("e1", capacity: 1, kind: WorkKind.Embed));
+        var counting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var counted = new ManualResetEventSlim();
+        var call = new EmbedWork(["متن"], new AiCaller(Users[1], "docs.embed", AiPriority.Background), 10, TimeSpan.FromMinutes(5), default)
+        {
+            Candidates = [new Candidate("e1", 0)],
+            // the gateway writes the call's ai.usage row and charges the quota here; held until the test has looked (the
+            // finally below lets it go whatever happens)
+            OnFinished = _ =>
+            {
+                counting.TrySetResult();
+                counted.Wait();
+            },
+        };
+        Task<int> running;
+        try
+        {
+            _s.Enqueue(call);
+            await Release(call);
+            await Wait.Until(() => counting.Task.IsCompleted, what: "the call is being counted");
+            // whoever asks the scheduler now waits for the counting: 200 ms in which an answer would come if it did not
+            running = Task.Run(() => _s.Running);
+            await Task.Delay(200);
+            Assert.False(running.IsCompleted);
+            Assert.False(call.Result.Task.IsCompleted);
+        }
+        finally { counted.Set(); }
+        Assert.Equal(0, await running);
+        Assert.Single(await call.Result.Task);
     }
 
     [Fact]
