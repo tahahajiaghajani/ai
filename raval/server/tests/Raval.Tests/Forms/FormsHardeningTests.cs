@@ -66,9 +66,9 @@ public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
         await FormsKit.Grant(admin, await FormsKit.SecurableOf(admin, formId), tellerId, BuiltinLevels.ContributeLevel.Id);
         var rid = (await FormsKit.Create(admin, formId, new { name = "علی", nationalCode = "0499370899", note = "محرمانه" }))["id"]!.GetValue<string>();
         await using var c = await app.Database.Db.OpenAsync();
-        // what the teller's calls audit: the server audits its own work meanwhile (the weekly chain check also runs at its first start)
-        const string tellersAudits = "select count(*) from core.audit_log where actor_id = @tellerId";
-        var audits = await c.ExecuteScalarAsync<long>(tellersAudits, new { tellerId });
+        // every audit event, whoever writes it, but those of the server's own work meanwhile (ServerOwnWork: the weekly
+        // chain check also runs at its first start): validating audits nothing, as the caller or as anyone else
+        var audits = await app.Database.Db.AuditEventsButTheServersOwn();
 
         // an editor without ViewSensitive gets the record back masked and trimmed, as on the record page
         var check = await teller.PostJson($"/api/forms/{formId}/validate", new { recordId = rid, data = new { } });
@@ -86,7 +86,7 @@ public class FormsHardeningTests(TestApp app) : IClassFixture<TestApp>
         Assert.False(invalid["valid"]!.GetValue<bool>());
         Assert.Equal("«نام» لازم است.", invalid["errors"]!["name"]![0]!.GetValue<string>());
         Assert.Equal(1, await c.ExecuteScalarAsync<long>("select count(*) from forms.records where form_id = @formId", new { formId }));
-        Assert.Equal(audits, await c.ExecuteScalarAsync<long>(tellersAudits, new { tellerId }));
+        Assert.Equal(audits, await app.Database.Db.AuditEventsButTheServersOwn());
 
         // a record the person cannot read is not found (no edit-permission message that reveals it)
         var (submitter, submitterId) = await User("val_submitter");
