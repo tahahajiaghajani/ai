@@ -103,7 +103,8 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   sensitive values masked without «دیدن داده‌های حساس» — and needs «خروجی و چاپ» on the record or owning it; an
   archived workspace takes none (409). Every print is kept with the record (`forms.record_prints`: the file, the record
   version, the fields shown and those masked) and audited `record.printed`; its file goes later only to those who may
-  print the record and see everything it shows (`PrintBlobAccess`), a print of an earlier version of the record only to
+  print the record and see everything it shows (`PrintBlobAccess`; every read of it, shown in the browser or saved, audited
+  `record.print_downloaded` on the record by `PrintReadAudit`), a print of an earlier version of the record only to
   those who may read its history («مشاهدهٔ نسخه‌ها», or owning it, as on the record page). Its **QR** and footer link
   open `/verify/{token}`: the print's id and the start of an HMAC of the record version (form, record, version, form version, number, status,
   data) under a key derived from `security.masterKey` (`PrintSeal`; without the key printing answers 503

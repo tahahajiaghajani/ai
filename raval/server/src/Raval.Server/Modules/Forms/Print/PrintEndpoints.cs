@@ -20,6 +20,7 @@ public static class PrintEndpoints
         services.AddSingleton<PrintSeal>();
         services.AddScoped<RecordPrints>();
         services.AddScoped<IBlobAccess, PrintBlobAccess>();
+        services.AddScoped<IBlobReadAudit, PrintReadAudit>();
     }
 
     private static async Task<FormRow> Visible(FormStore forms, UserContext who, Guid id, CancellationToken ct, Perm need = Perm.BrowseStructure)

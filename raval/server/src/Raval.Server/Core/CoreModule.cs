@@ -261,7 +261,8 @@ public sealed class CoreModule : IModule
             return Results.Ok(list);
         }).DisableAntiforgery();
 
-        g.MapGet("/{id:guid}", async (Guid id, bool? download, HttpContext http, UserContext who, BlobStore blobs, IEnumerable<IBlobAccess> checks, AuditService audit, CancellationToken ct) =>
+        g.MapGet("/{id:guid}", async (Guid id, bool? download, HttpContext http, UserContext who, BlobStore blobs, IEnumerable<IBlobAccess> checks,
+            IEnumerable<IBlobReadAudit> exports, AuditService audit, CancellationToken ct) =>
         {
             var b = await blobs.Get(id, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
             var ok = false;
@@ -272,7 +273,10 @@ public sealed class CoreModule : IModule
             var (type, inlineType) = BlobStore.Serving(b.FileName);
             var inline = inlineType && download != true;
             if (type != "application/pdf") http.Response.Headers.ContentSecurityPolicy = BlobStore.SandboxPolicy;
-            if (!inline) await audit.Write(who, "file.downloaded", "blob", id.ToString(), new { b.FileName }, ct: ct);
+            // an export (a record's print) is audited as what it is, shown or saved; any other file when it is saved
+            var audited = false;
+            foreach (var e in exports) if (await e.Audit(who, id, inline, ct)) { audited = true; break; }
+            if (!inline && !audited) await audit.Write(who, "file.downloaded", "blob", id.ToString(), new { b.FileName }, ct: ct);
             return Results.File(blobs.Open(b), type, inline ? null : b.FileName, enableRangeProcessing: true);
         });
     }

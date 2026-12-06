@@ -282,6 +282,34 @@ public class PrintTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task TakingAPrintsFileIsAuditedWhetherTheBrowserShowsOrSavesIt()
+    {
+        var s = await Init();
+        // the reader's print (masked as they read it) is the administrator's to take
+        var (_, print) = await Print(s.Reader, s.FormId, s.R1);
+        Assert.Equal(200, await s.Admin.GetAsync($"/api/files/{print.BlobId}").Status());                 // shown in the browser
+        Assert.Equal(200, await s.Admin.GetAsync($"/api/files/{print.BlobId}?download=true").Status());   // saved
+        // a refused read takes nothing and leaves nothing
+        Assert.Equal(403, await s.Viewer.GetAsync($"/api/files/{print.BlobId}").Status());
+
+        // each read is one row naming the record and the print it took, in the record's workspace, never a bare file
+        List<(string Actor, string Details, Guid? Workspace)> rows;
+        await using (var c = await app.Database.Db.OpenAsync())
+            rows = (await c.QueryAsync<(string, string, Guid?)>("""
+                select a.actor_name, a.details::text, a.workspace_id from core.audit_log a
+                where a.action = 'record.print_downloaded' and a.object_type = 'record' and a.object_id = @rid and a.details->>'print' = @print
+                order by a.id
+                """, new { rid = s.R1.ToString(), print = print.Id.ToString() })).ToList();
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, r => Assert.Equal("مدیر سامانه", r.Actor));
+        Assert.Equal([true, false], rows.Select(r => JsonNode.Parse(r.Details)!["inline"]!.GetValue<bool>()));
+        Assert.All(rows, r => Assert.Equal(1, JsonNode.Parse(r.Details)!["recordVersion"]!.GetValue<int>()));
+        Assert.All(rows, r => Assert.NotNull(r.Workspace));
+        Assert.Equal(0, await Count("select count(*) from core.audit_log where action = 'file.downloaded' and object_id = @blob",
+            new { blob = print.BlobId.ToString() }));
+    }
+
+    [DbFact]
     public async Task PrintingNeedsExportOrOwningTheRecord()
     {
         var s = await Init();

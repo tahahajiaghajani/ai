@@ -39,7 +39,8 @@ public sealed class PrintTemplateRow
 /// owning it, as before; every print is kept with the record (<c>forms.record_prints</c>, its file in core.blobs) and audited
 /// <c>record.printed</c>; a frozen workspace takes none. The file goes later only to those who may print the record and see
 /// everything it shows (<see cref="Downloadable"/>, <see cref="PrintBlobAccess"/>) — of an earlier version of the record,
-/// only to those who may read its history (<see cref="VersionReadable"/>). Templates are designed with «طراحی فرم و
+/// only to those who may read its history (<see cref="VersionReadable"/>) —, and every read of it is audited
+/// <c>record.print_downloaded</c> (<see cref="PrintReadAudit"/>). Templates are designed with «طراحی فرم و
 /// فهرست» and audited <c>form.print_template_*</c>; their preview shows labels, never a record.
 /// </summary>
 public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, RecordSecurity security, FormValidator validator, BlobStore blobs,

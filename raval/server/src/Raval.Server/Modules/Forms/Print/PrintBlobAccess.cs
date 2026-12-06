@@ -1,4 +1,5 @@
 using Raval.Core.Access;
+using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Storage;
@@ -50,5 +51,35 @@ public sealed class PrintBlobAccess(Db db, FormStore forms, RecordSecurity secur
             if (RecordPrints.Downloadable(who, perms, p.Shown, p.Masked, schema, current, states)) return true;
         }
         return false;
+    }
+}
+
+/// <summary>A print is an export of its record: every read of its file is audited <c>record.print_downloaded</c> on the record
+/// (the print, the version it shows, whether the browser showed it or saved it), whoever takes it and however — not only a
+/// download asked for with <c>?download=true</c>.</summary>
+public sealed class PrintReadAudit(Db db, AuditService audit) : IBlobReadAudit
+{
+    private sealed class Taken
+    {
+        public Guid Id { get; set; }
+        public Guid RecordId { get; set; }
+        public int RecordVersion { get; set; }
+        public string FormKey { get; set; } = "";
+        public Guid WorkspaceId { get; set; }
+        public string? Number { get; set; }
+    }
+
+    public async Task<bool> Audit(UserContext who, Guid blobId, bool inline, CancellationToken ct)
+    {
+        var p = await db.One<Taken>("""
+            select p.id, p.record_id, p.record_version, f.key as form_key, f.workspace_id, r.number
+            from forms.record_prints p join forms.records r on r.id = p.record_id join forms.forms f on f.id = p.form_id
+            where p.blob_id = @blobId
+            limit 1
+            """, new { blobId }, ct);
+        if (p is null) return false;
+        await audit.Write(who, "record.print_downloaded", "record", p.RecordId.ToString(),
+            new { form = p.FormKey, p.Number, print = p.Id, recordVersion = p.RecordVersion, inline }, p.WorkspaceId, ct: ct);
+        return true;
     }
 }
