@@ -48,6 +48,8 @@ export interface BoardFilters {
   q?: string;
   from?: string;
   to?: string;
+  /** a report's drill into its cases (CasesPage) */
+  rql?: string;
   mine?: boolean;
 }
 

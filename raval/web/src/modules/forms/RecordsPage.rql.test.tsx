@@ -134,4 +134,17 @@ describe("records list: advanced search toggle", () => {
     expect(lastQuery()).toMatchObject({ viewId: "v2", rql: "$createdAt >= startOfMonth() ORDER BY amount DESC" });
     await unmount();
   }, 30_000);
+
+  it("opens with a report's drill (?rql=): that text, not the default view", async () => {
+    calls.length = 0;
+    views = [{ id: "v3", name: "پیش‌فرض", shared: true, isDefault: true, createdAt: "",
+      definition: { layout: "table", columns: [], filter: { field: "amount", op: "lt", value: 1 }, rql: null, sort: [], groupBy: null, pageSize: 50 } }];
+    const rql = "amount > 5 AND $createdAt >= \"1405-07-01\"";
+    const { div, unmount } = await mount(`/forms/f1/records?rql=${encodeURIComponent(rql)}`);
+    expect((div.querySelector("textarea") as HTMLTextAreaElement).value).toBe(rql);
+    const asked = calls.filter((c) => c.path === "/forms/f1/records/query").map((c) => c.body);
+    expect(asked.length).toBeGreaterThan(0);
+    for (const q of asked) expect(q).toMatchObject({ viewId: undefined, rql });
+    await unmount();
+  }, 30_000);
 });

@@ -32,6 +32,8 @@ export interface DatasetInfo {
   defaultMeasureField?: string | null;
   workspaceId?: string | null;
   canExport: boolean;
+  /** the columns a list («فهرست») of it starts with */
+  listFields?: string[];
   fields: FieldInfo[];
 }
 
@@ -55,10 +57,25 @@ export interface TimeRange {
   jalaliQuarter?: number | null;
 }
 
+/** A measure: an aggregation of a field (or of the rows), of the rows its own `filter` keeps too, shown as it is or as its share of
+ * the total (`window: "percent_of_total"`) or its running total along time (`"cumulative"`); or (`agg: "formula"`) arithmetic over
+ * the report's other measures (`formula`: m0, m1 …, numbers, + - * / and parentheses; never SQL text), read as `format`. */
+export interface MeasureSpec {
+  field?: string | null;
+  agg: string;
+  label?: string | null;
+  /** a condition (the shared condition language) on the rows it aggregates */
+  filter?: any;
+  formula?: string | null;
+  window?: "percent_of_total" | "cumulative" | null;
+  /** a formula's: integer | decimal | percent (a ratio, 0..1) | currency */
+  format?: string | null;
+}
+
 export interface QuerySpec {
   dataset: string;
-  dimensions: { field: string; bucket?: string | null; label?: string | null }[];
-  measures: { field?: string | null; agg: string; label?: string | null }[];
+  dimensions: DimensionSpec[];
+  measures: MeasureSpec[];
   filters?: any;
   timeRange?: TimeRange | null;
   sort?: { by: string; dir: "asc" | "desc" }[];
@@ -67,6 +84,30 @@ export interface QuerySpec {
   others?: boolean;
   chart?: string | null;
   /** RQL text kept with the report: parsed on every run for whoever runs it and AND-ed to the filters */
+  rql?: string | null;
+  /** a condition on the measures' values (its fields the measure keys m0, m1 …): the groups the report lists — totals, shares
+   * and running totals stay those of every group */
+  having?: any;
+  /** «مسیر جزئیات»: the fields a click on a group drills into, in order (a time grouping into its finer bucket first, an org unit
+   * into the units under it); it changes no result */
+  drill?: string[] | null;
+}
+
+/** A grouping (of a list: a column): a field, a time field by a bucket. */
+export interface DimensionSpec {
+  field: string;
+  bucket?: string | null;
+  label?: string | null;
+  /** of an org-unit field: the unit (its id) whose tree it opens — each row by the unit directly under it its own unit is in (the
+   * unit itself for its own rows), rows outside the tree left out; a list's column keeps each row's own unit */
+  under?: string | null;
+}
+
+/** Where the rows behind a report (a drilled group's) are listed: the form's records list or the cases list at `path` with
+ * the rows said in that list's RQL (its own row security), else the report's own list («list»). */
+export interface DrillTarget {
+  target: "records" | "cases" | "list";
+  path?: string | null;
   rql?: string | null;
 }
 
@@ -81,6 +122,13 @@ export interface ResultColumn {
   format?: string | null;
   unit?: string | null;
   masked: boolean;
+  /** a column the reader reads on some rows only (a form's case columns where the case is not theirs to see): those rows show the
+   * mask, the others its values, which filter and drill like any other */
+  withheld?: boolean;
+  /** a list's column of a list field: each row's values in one cell (an array; its label holds them all) */
+  multi?: boolean;
+  /** a measure shown as its share of the total or its running total */
+  window?: string | null;
 }
 
 export type Row = Record<string, any>;
@@ -110,6 +158,17 @@ export interface QueryResult {
   /** the subtotals of two or three groupings with measures drawn as a pivot (none for a result drawn otherwise: drawn as one on
    * screen only, it is run again with `chart: "pivot"`) */
   pivot?: PivotTotals | null;
+  /** a list's rows in all — of every page, no more than its limit — (none for a report of figures) */
+  total?: number | null;
+  /** the page of a list read a page at a time: its first row (from 0) and its size */
+  offset?: number | null;
+  pageSize?: number | null;
+}
+
+/** A page of a list (a spec without measures): its first row (from 0) and how many rows. */
+export interface ListPage {
+  offset: number;
+  pageSize: number;
 }
 
 /** A pivot's subtotals, computed by the server over every row the result reads (exact for any aggregate, and for a cut
@@ -323,7 +382,10 @@ export interface Schedule {
 
 export const reportsApi = {
   catalog: () => api.get<Catalog>("/reports/catalog"),
-  query: (spec: QuerySpec) => api.post<ReportOutput>("/reports/query", { spec }),
+  /** `page`: the page of a list to read (the first fifty rows without one) */
+  query: (spec: QuerySpec, page?: ListPage) => api.post<ReportOutput>("/reports/query", { spec, ...page }),
+  /** where the rows of a spec (a drilled group's) are listed */
+  drillThrough: (spec: QuerySpec) => api.post<DrillTarget>("/reports/drill-through", { spec }),
   nl: (question: string, dataset?: string | null, ai = true) => api.post<NlAnswer>("/reports/nl", { question, dataset, ai }),
   narrative: (spec: QuerySpec, title?: string) => api.post<NarrativeResult>("/reports/narrative", { spec, title }),
   questions: () => api.get<{ question: string; dataset?: string; createdAt: string }[]>("/reports/questions"),
@@ -334,8 +396,10 @@ export const reportsApi = {
     api.post<{ id: string }>("/reports", body),
   update: (id: string, body: { title: string; description?: string; spec?: QuerySpec; visual?: Visual }) => api.put(`/reports/${id}`, body),
   remove: (id: string) => api.del(`/reports/${id}`),
-  /** `chart`: as it is drawn on screen when that is not as saved (a pivot's subtotals come with a result drawn as one) */
-  run: (id: string, input?: { timeRange?: TimeRange | null; filters?: any; chart?: string }) => api.post<ReportOutput>(`/reports/${id}/run`, input ?? {}),
+  /** `chart`: as it is drawn on screen when that is not as saved (a pivot's subtotals come with a result drawn as one); `offset`
+   * and `pageSize`: the page of a list */
+  run: (id: string, input?: { timeRange?: TimeRange | null; filters?: any; chart?: string } & Partial<ListPage>) =>
+    api.post<ReportOutput>(`/reports/${id}/run`, input ?? {}),
   schedules: (id: string) => api.get<Schedule[]>(`/reports/${id}/schedules`),
   addSchedule: (id: string, body: any) => api.post<{ id: string }>(`/reports/${id}/schedules`, body),
   dashboardSchedules: (id: string) => api.get<Schedule[]>(`/dashboards/${id}/schedules`),

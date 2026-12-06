@@ -50,7 +50,7 @@ public static class RqlFilter
     }
 
     /// <summary>A parsed condition with RQL names ($createdBy) back to the dataset's field keys.</summary>
-    private static JsonNode ToDatasetKeys(JsonNode node, IReadOnlyDictionary<string, string> keys)
+    public static JsonNode ToDatasetKeys(JsonNode node, IReadOnlyDictionary<string, string> keys)
     {
         if (keys.Count == 0) return node;
         switch (node)

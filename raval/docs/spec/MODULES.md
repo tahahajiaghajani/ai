@@ -468,11 +468,79 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   the form schema via `IFormRecords.Fields` or by reading `forms.form_versions` directly: types → dimension/
   measure, select options → labels). Every dataset defines its **row security** (forms: `AccessService.Rows` +
   row filters + item ACLs; processes: monitor permission or participation) and masks sensitive fields.
+- **A form's case columns:** each form dataset reads the case its record was saved in (`left join bpm.instances i on
+  i.id = r.process_instance_id`, left out of a query that reads none of them): «شمارهٔ پرونده», «وضعیت پرونده»,
+  «مرحلهٔ جاری پرونده» (its open or waiting tasks, a list field), «شروع/پایان پرونده», «مدت پرونده» (hours), «تأخیر
+  پرونده», «وضعیت موعد پرونده», «پایان به‌موقع پرونده» (0/1, averaged as a share) — keys `caseNumber` … `caseSlaMet`
+  (`_case…` when a schema field has the name). They follow the process module's rule, not the record's: on a record whose
+  case the viewer may not see (`ProcessScope`: monitoring, the case's own ACL, taking part) they read as empty in
+  filters, measures, time ranges and sorts and show «••••••» in groupings, lists and exports (`Scope.Withheld`;
+  result columns say `withheld`, only their real values drill, and a filter's value list leaves the mask out). Their
+  words never choose the form in a question (`FieldDef.Related`): «درخواست‌های در جریان» stays about cases,
+  «درخواست‌های وام در جریان» is the form's records whose case is active.
 - **Query spec** (JSON): `{dataset, dimensions:[{field, bucket?: day|week|jalali_month|jalali_quarter|jalali_year|hour}],
-  measures:[{field?, agg: count|count_distinct|sum|avg|min|max|median|p90}], filters: Condition,
+  measures:[{field?, agg: count|count_distinct|sum|avg|min|max|median|p90|formula, filter?, window?, formula?,
+  format?}], filters: Condition, having?: Condition on m0…,
   timeRange?: {field, last?: n days | jalaliYear | thisMonth…}, sort, limit, compare?: previous_period}` compiled
   to parameterised SQL (never string-concatenated values; identifiers only from the catalogue), with statement
   timeout and row cap; results cached briefly per (spec, ACL set).
+- **Lists («فهرست»):** a spec without measures reads the rows themselves (`QuerySpec.IsList`): its dimensions are
+  the columns (up to 20, any field the viewer sees; a list field's values one cell, its labels joined «، »; dates as
+  Jalali labels, with the time when the field has one), ordered by its `sort` (else newest first by its first date
+  column) and then by every column (a stable order: pages neither repeat nor skip a row), `limit` up to the row cap.
+  It is compiled with the same scope, filters, RQL, period and masks as figures, so it lists what the records list
+  shows its reader: a masked field may be a column (shown masked) but no filter, and a sort on it — or its org unit
+  opened (`under`: the rows of the unit's tree) — leaves out the rows whose value the viewer may not read. On screen a
+  list is read a page at a time: `POST /query` and `POST
+  /{id}/run` take `offset` and `pageSize` (50 by default, at most 500) and answer `total` (all pages' rows, no more
+  than the limit), `offset` and `pageSize`; a dashboard widget shows its first 10 rows and links to the report; the
+  Excel export and scheduled deliveries carry every row (a number as a number where its value is shown, everything
+  else as text). The catalogue gives each dataset its `listFields`, the columns a list starts with. NL:
+  «فهرست/لیست/ریز/جزئیات/اسامی» ask for a list unless the question asks for figures («تعداد/مجموع/…», «به تفکیک …»,
+  «۵ شعبه برتر» is a ranking); «۱۰ وام …» keeps ten rows.
+- **Calculated measures:** a measure may count or aggregate only the rows its own `filter` keeps (a condition in the
+  shared language: `agg(…) filter (where …)`, under the report's rules — no masked or unfilterable field, the row scope
+  as always), be shown as its group's share of every group's total (`window: percent_of_total`) or as a running total
+  along the report's continuous time grouping, apart for each value of the other groupings (`window: cumulative`),
+  both of a count or a sum; or be a **formula** (`agg: formula`, `formula: "m1 / m0"`, `format: integer|decimal|
+  percent|currency`) over the report's other measures — `m0`, `m1` …, numbers, + - * / (× ÷), parentheses —, parsed
+  into a tree (`Formula.cs`, mirrored by web `formula.ts`) and never spliced as SQL text: each measure is its own
+  aggregate expression, each number a parameter, a division by zero no value. A formula reads no share or running
+  total and no date, and no measure reaches itself; a masked field is still only counted. `having` is a condition on
+  the measures' values (fields `m0` …, comparisons, «بین» and empty only): it chooses the groups listed as a limit
+  does — totals, subtotals, shares and running totals stay those of every group the spec reads. Filled-in gaps,
+  «سایر», comparisons and subtotals keep to them (a running total carries over an empty month, a formula is
+  worked out over the filled row, «سایر» only for measures whose groups add up). A value too long for a decimal (a
+  formula's) answers 422. NL: «نرخ/درصد X» (X a condition the question names: the rate of approvals, of overdue
+  cases) is a percent formula of two counts, the first counting what X keeps (a yes/no field: its average);
+  «سهم/درصد هر …» with nothing to rate is each group's share of the total; «تجمعی» a running total along time (by
+  month unless a bucket is named); «انباشته» (not «تجمعی») is a stacked chart. Builder: each measure's key, «شرط»
+  (its own condition), «نمایش» (مقدار/سهم از کل/تجمعی), «فرمول» with its format, «شرط روی سنجه‌ها» (a percentage
+  entered in percent); a measure a formula reads cannot be removed, one before it renumbers the formula, sort and
+  conditions. A saved report's goals and series follow its measures (`Visuals.Moves`): a measure by what it
+  aggregates, its condition and display; a formula by what it works out.
+- **Drill («جزئیات»):** a click on a group — a chart's mark, a table's row, a pivot's line, cell or total, a tile, a
+  gauge — opens its details (web `drill.ts`, `ReportView`): the viewer's own report with the group's values as
+  conditions (a list field's value as «شامل», no value as «خالی»), its time bucket as the period (the bucket's Jalali
+  year, quarter or month, a week's or day's days; at the edges of the report's period only the part inside it; a bucket
+  of another date field as a condition on its days), grouped by the next level: the finer bucket (سال ← فصل ← ماه ←
+  روز، هفته ← روز), the units under an org unit (`DimensionSpec.Under`: grouped by the unit directly under it, each a
+  subtree total, rows outside its tree left out; the unit's own rows — at it, not under it — are a group of their own, a
+  value equal to the unit with no units under it to open, whose rows a module's list reads), the field after it on the
+  report's drill path (`QuerySpec.Drill`,
+  «مسیر جزئیات», up to 8 groupable fields the viewer sees unmasked), else the report's next grouping; a group without one
+  offers the fields to group by. «سایر», a masked grouping, an hour/weekday bucket and a list's row open nothing. Each
+  level sits under a breadcrumb back to «همه», offers its other groupings and its rows («ردیف‌ها»: the rows its measures
+  count — the condition of their own they share ANDed to the filters; where they count different rows, the rows any of
+  them counts, «ردیف‌های همهٔ سنجه‌ها»; server `DrillService.MeasureRows` ↔ web `measureRows`): `POST
+  /reports/drill-through {spec}` answers `{target, path, rql}` — `records` (`/forms/{id}/records?rql=`, the form's
+  records list) or `cases` (`/cases?rql=`, every case the viewer may see of any status; `GET /api/instances?rql=` reads
+  RQL on the cases report's fields, ANDed to the list's own visibility) with the same rows said in that list's RQL, so
+  that list's own row security applies; `list` (another dataset, a field that list does not know, an org unit opened:
+  no condition says a tree) and the report lists the rows itself (`under` in a list only keeps to the tree). A drilled
+  level is an ad-hoc query of the viewer (exported only where the report it came from may be). A dashboard's widget opens
+  its group in a drawer. Process analysis names the cases behind its figures: a path's latest cases and a step's
+  slowest (ten each), an open task's case, as links to the case page (which checks access itself).
 - **NL → report:** Persian question → spec via LLM constrained by a JSON schema built from the catalogue
   (dataset/field enums), validated, executed; **rule-based Persian fallback** without AI (dataset/field
   names, «تعداد/مجموع/میانگین/بیشترین/کمترین», «ماهانه/فصلی/سالانه/روزانه», «امسال/ماه گذشته/۳۰ روز اخیر»,
@@ -570,11 +638,13 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   (lane `reports`, daily) writing `rpt.insights` with Persian titles; LLM recommendations from those numbers
   (Background priority), each kept only when it keeps to the insights' numbers, names and directions (`FactCheck`, as
   for narratives).
-- **API** `/api/reports` (catalogue, query, nl, CRUD, export, printed), `/api/dashboards`, `/api/analytics/*`.
+- **API** `/api/reports` (catalogue, query, drill-through, nl, CRUD, export, printed), `/api/dashboards`, `/api/analytics/*`.
 - **Web:** nav «گزارش‌ساز هوشمند» (insights): question box + generated chart + editable spec (manual builder:
-  dataset, dimensions, measures, filters, chart type), save; dashboards and infographic pages; «تحلیل فرایند»
-  page (DFG/sankey, variants, bottlenecks, forecast, SLA risk with the case, the holder and a link to the task,
-  workload, insights).
+  dataset, figures or a list of rows — «فهرست ردیف‌ها»: columns, their order, sorts and how many rows —, dimensions,
+  the drill path «مسیر جزئیات», measures with their own conditions, shares, running totals and formulas, a condition
+  on measures, filters, chart type), save; a click on a group drills into it; dashboards (a widget's group in a
+  drawer) and infographic pages; «تحلیل فرایند» page (DFG/sankey, variants and bottlenecks with their cases,
+  forecast, SLA risk with the case, the holder and a link to the task, workload, insights).
 
 ## 6. Identity, administration & notifications — owner: admin
 Server `Modules/Identity/**`, `Modules/Admin/**`, `Modules/Notifications/**`, web `web/src/modules/admin/**`,

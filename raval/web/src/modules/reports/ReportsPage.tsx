@@ -13,10 +13,9 @@ import { Builder, datasetOptions } from "./Builder";
 import { CHART_NAMES, faPagination } from "./format";
 import { ReportView } from "./ReportView";
 import { realignVisual } from "./visual";
+import { useCatalog } from "./catalog";
 
-export function useCatalog() {
-  return useQuery({ queryKey: ["reports-catalog"], queryFn: reportsApi.catalog, staleTime: 60_000 });
-}
+export { useCatalog };
 
 export function useReportWorkspaces() {
   const ws = useQuery({ queryKey: ["workspaces"], queryFn: () => api.get<Workspace[]>("/workspaces") });

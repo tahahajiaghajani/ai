@@ -7,16 +7,20 @@ namespace Raval.Modules.Analytics;
 public sealed record LogEvent(Guid CaseId, string NodeId, string NodeType, string Name, DateTime Start, DateTime? End, Guid? Actor, Guid? ActorUnit, long Seq);
 
 /// <summary>A case (process instance) of the event log.</summary>
-public sealed record CaseInfo(Guid Id, DateTime Started, DateTime? Ended, string Status);
+public sealed record CaseInfo(Guid Id, DateTime Started, DateTime? Ended, string Status, string? Number = null);
+/// <summary>A case an analysis row stands for (its page: /instances/{id}): the cases a variant or a step's slowest are.</summary>
+public sealed record CaseRef(Guid Id, string? Number);
 
 public sealed record MiningSummary(int Cases, int Completed, int Active, int Events, double? MeanHours, double? MedianHours, double? P90Hours, DateTime? From, DateTime? To);
 public sealed record NodeStat(string Id, string Name, string Type, int Count, int Cases, double? MeanHours, double? MedianHours, double? P90Hours, double? MeanWaitHours, int ReworkCases);
 public sealed record EdgeStat(string Source, string Target, int Count, int Cases, double? MeanHours, double? MedianHours);
-public sealed record VariantStat(int Rank, string[] Activities, string[] Labels, int Cases, double Share, double? MeanHours, double? MedianHours);
+public sealed record VariantStat(int Rank, string[] Activities, string[] Labels, int Cases, double Share, double? MeanHours, double? MedianHours,
+    IReadOnlyList<CaseRef>? Examples = null);
 public sealed record ReworkActivity(string Id, string Name, int Cases, int Extra);
 public sealed record ReworkStat(int Cases, double Share, List<ReworkActivity> Activities, List<EdgeStat> SelfLoops);
 public sealed record Handover(Guid From, Guid To, int Count);
-public sealed record Bottleneck(string Id, string Name, int Cases, double? MeanWaitHours, double? MeanProcessingHours, double? P90Hours, double TimeShare, string Reason);
+public sealed record Bottleneck(string Id, string Name, int Cases, double? MeanWaitHours, double? MeanProcessingHours, double? P90Hours, double TimeShare, string Reason,
+    IReadOnlyList<CaseRef>? Slowest = null);
 public sealed record SlowUnit(string Activity, string ActivityName, Guid Unit, int Count, double MeanHours, double Ratio);
 public sealed record Deviation(string Source, string Target, int Count, int Cases);
 public sealed record ConformanceResult(bool Available, double Fitness, int ConformingCases, int Cases, List<Deviation> Deviations, List<string> NotInModel, List<string> NeverExecuted);
@@ -63,6 +67,9 @@ public static class ProcessMining
         events.Where(e => IsActivity(e.NodeType)).GroupBy(e => e.CaseId)
             .ToDictionary(g => g.Key, g => g.OrderBy(e => e.Start).ThenBy(e => e.Seq).ToList());
 
+    /// <summary>The most cases a variant or a step lists (links to their pages).</summary>
+    public const int MaxExamples = 10;
+
     public static MiningResult Mine(IReadOnlyList<CaseInfo> cases, IReadOnlyList<LogEvent> events, ProcessModelInfo? model = null)
     {
         var traces = Traces(events);
@@ -83,6 +90,8 @@ public static class ProcessMining
         var units = new Dictionary<(Guid, Guid), int>();
         var unitDur = new Dictionary<(string, Guid), List<double>>();
         var throughput = new Dictionary<Guid, double>();
+        // the time each case spent at each step (waiting before it and in it): a step's slowest cases
+        var caseTime = new Dictionary<string, Dictionary<Guid, double>>();
         var casesWithRework = 0;
 
         void Edge(string a, string b, Guid c, double? hours)
@@ -117,6 +126,8 @@ public static class ProcessMining
                 var prevEnd = i == 0 ? c.Started : trace[i - 1].End ?? trace[i - 1].Start;
                 var wait = Hours(e.Start - prevEnd);
                 (nodeWait.TryGetValue(e.NodeId, out var nw) ? nw : nodeWait[e.NodeId] = []).Add(wait);
+                var spent = caseTime.TryGetValue(e.NodeId, out var perCase) ? perCase : caseTime[e.NodeId] = [];
+                spent[c.Id] = spent.GetValueOrDefault(c.Id) + Math.Max(0, wait) + (e.End is { } fin ? Math.Max(0, Hours(fin - e.Start)) : 0);
                 Edge(i == 0 ? Start : trace[i - 1].NodeId, e.NodeId, c.Id, wait);
                 if (i > 0)
                 {
@@ -147,12 +158,18 @@ public static class ProcessMining
                 Mean(edgeDur.GetValueOrDefault(kv.Key) ?? []), Med(edgeDur.GetValueOrDefault(kv.Key) ?? [])))
             .OrderByDescending(e => e.Count).ToList();
         var traced = variants.Values.Sum(v => v.Cases.Count);
+        var numbers = new Dictionary<Guid, string?>();
+        var started = new Dictionary<Guid, DateTime>();
+        foreach (var c in cases) { numbers[c.Id] = c.Number; started[c.Id] = c.Started; }
+        List<CaseRef> Refs(IEnumerable<Guid> ids) => [.. ids.Take(MaxExamples).Select(id => new CaseRef(id, numbers.GetValueOrDefault(id)))];
         var variantList = variants.Values.OrderByDescending(v => v.Cases.Count).ThenBy(v => v.Ids.Length).Take(25)
             .Select((v, i) =>
             {
                 var tp = v.Cases.Where(throughput.ContainsKey).Select(c => throughput[c]).ToList();
+                // the latest cases of the path first
+                var latest = v.Cases.OrderByDescending(c => started.GetValueOrDefault(c));
                 return new VariantStat(i + 1, v.Ids, v.Ids.Select(id => names.TryGetValue(id, out var n) ? n.Name : id).ToArray(), v.Cases.Count,
-                    traced == 0 ? 0 : Math.Round((double)v.Cases.Count / traced, 4), Mean(tp), Med(tp));
+                    traced == 0 ? 0 : Math.Round((double)v.Cases.Count / traced, 4), Mean(tp), Med(tp), Refs(latest));
             }).ToList();
 
         // where the time goes: waiting before + working in each activity
@@ -169,7 +186,9 @@ public static class ProcessMining
                     ? $"بیشتر زمان، انتظار پیش از این گام است (میانگین {Fmt.Value(wait, "hours", null)})."
                     : $"انجام این گام زمان‌بر است (میانگین {Fmt.Value(proc, "hours", null)}).";
                 var all = (nodeWait.GetValueOrDefault(n.Id) ?? []).Zip(nodeDur.GetValueOrDefault(n.Id) ?? [], (a, b) => a + b).ToList();
-                return new Bottleneck(n.Id, n.Name, n.Cases, n.MeanWaitHours, n.MeanHours, P90(all.Count > 0 ? all : nodeWait.GetValueOrDefault(n.Id) ?? []), Math.Round(share, 4), reason);
+                var slowest = (caseTime.GetValueOrDefault(n.Id) ?? []).OrderByDescending(x => x.Value).Select(x => x.Key);
+                return new Bottleneck(n.Id, n.Name, n.Cases, n.MeanWaitHours, n.MeanHours, P90(all.Count > 0 ? all : nodeWait.GetValueOrDefault(n.Id) ?? []), Math.Round(share, 4), reason,
+                    Refs(slowest));
             })
             .OrderByDescending(b => b.TimeShare).Take(5).ToList();
 

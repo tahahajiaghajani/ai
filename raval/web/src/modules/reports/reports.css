@@ -23,6 +23,10 @@
 .rpt-series-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .rpt-series-label { width: 140px; }
 .rpt-example { cursor: pointer; }
+/* drill («جزئیات»): a group that opens its details, the levels opened, and what a level offers */
+.rpt-clickable { cursor: pointer; }
+.rpt-drill-crumbs { margin-bottom: 8px; }
+.rpt-drill-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
 
 /* dashboards */
 .rpt-widget .ant-card-head { min-height: 44px; }

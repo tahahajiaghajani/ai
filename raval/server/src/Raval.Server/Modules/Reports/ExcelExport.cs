@@ -65,7 +65,9 @@ public static class ExcelExport
             cell.Value = Jalali.Format(utc, withTime: false);
             return;
         }
+        // text stays text (as TableExport keeps it): a national code, an account or a record number keeps its leading zeros
         cell.Value = v.ToString();
+        cell.Style.NumberFormat.Format = "@";
     }
 
     private static void Head(IXLRange range) =>
@@ -126,7 +128,15 @@ public static class ExcelExport
         var compare = r.ComparePeriod is not null;
         // header layout: dimension labels, measures, then previous value + change per measure when compared
         var headers = new List<(string Label, Func<JsonObject, JsonNode?> Value, ResultColumn Col)>();
-        foreach (var d in dims) headers.Add((d.Label, row => row[d.Key + "Label"] ?? row[d.Key], new ResultColumn { Key = d.Key, Role = "dimension", Type = "text" }));
+        var list = measures.Count == 0;
+        foreach (var d in dims)
+        {
+            // a list's number is a number (formatted as its field is) where its value is shown; any other value is its label, as text
+            if (list && d.Type == "number")
+                headers.Add((d.Label, row => ReportEngine.Num(row[d.Key]) is not null ? row[d.Key] : row[d.Key + "Label"] ?? row[d.Key],
+                    new ResultColumn { Key = d.Key, Role = "measure", Type = "number", Format = d.Format ?? "decimal", Unit = d.Unit }));
+            else headers.Add((d.Label, row => row[d.Key + "Label"] ?? row[d.Key], new ResultColumn { Key = d.Key, Role = "dimension", Type = "text" }));
+        }
         foreach (var m in measures)
         {
             headers.Add((m.Label, row => row[m.Key], m));

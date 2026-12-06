@@ -75,8 +75,8 @@ public sealed record ScheduleInput(JsonNode? Schedule, JsonNode? Recipients, str
 /// <summary>Run-time overrides (dashboard global filters): a time range and extra conditions. On a dashboard, a missing time
 /// range means the stored one and preset <c>all</c> means none (each widget's own report's range).
 /// <c>Chart</c>: the chart a saved report is drawn as on screen when it is not its own (a pivot's subtotals come with a result
-/// drawn as one).</summary>
-public sealed record RunInput(TimeRangeSpec? TimeRange, JsonNode? Filters, bool? Narrative, string? Chart = null);
+/// drawn as one). <c>Offset</c> and <c>PageSize</c>: the page of a list report the screen reads (<see cref="ListPage"/>).</summary>
+public sealed record RunInput(TimeRangeSpec? TimeRange, JsonNode? Filters, bool? Narrative, string? Chart = null, int? Offset = null, int? PageSize = null);
 
 /// <summary>
 /// Schedules «هر روز ساعت ۷:۳۰», «هر هفته شنبه ساعت ۸», «هر ماه روز ۱ ساعت ۹» (Jalali day of month, clamped to

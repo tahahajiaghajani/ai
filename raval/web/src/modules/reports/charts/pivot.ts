@@ -14,14 +14,16 @@ export interface PivotLine {
   /** an outer grouping's value: its inner lines under it */
   group?: boolean;
   children?: PivotLine[];
+  /** a row of the result with the line's values (a click on the line drills into them) */
+  row?: Row;
 }
 
 export interface PivotModel {
   down: ResultColumn[];
   across: ResultColumn;
   measures: ResultColumn[];
-  /** the values across, as the rows list them (a time bucket's in time order) */
-  columns: { key: string; label: string }[];
+  /** the values across, as the rows list them (a time bucket's in time order), each with a row of it */
+  columns: { key: string; label: string; row?: Row }[];
   lines: PivotLine[];
   /** per value across over every line */
   columnTotals: Record<string, Row | undefined>;
@@ -55,7 +57,7 @@ export function pivotModel(result: QueryResult): PivotModel | null {
   const down = ds.slice(0, -1);
   const rows = result.rows.filter((r) => !r.isOther);
 
-  const columns = distinct(rows, across.key).map((r) => ({ key: keyOf(r[across.key]), label: cellLabel(r, across.key), value: r[across.key] }));
+  const columns = distinct(rows, across.key).map((r) => ({ key: keyOf(r[across.key]), label: cellLabel(r, across.key), value: r[across.key], row: r }));
   if (across.bucket)
     columns.sort((a, b) => (typeof a.value === "number" && typeof b.value === "number" ? a.value - b.value : a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 
@@ -70,20 +72,20 @@ export function pivotModel(result: QueryResult): PivotModel | null {
   const [outer, inner] = down;
   const lines: PivotLine[] = distinct(rows, outer.key).map((o) => {
     const ok = keyOf(o[outer.key]);
-    if (!inner) return { key: ok, label: cellLabel(o, outer.key), cells: cellsOf([ok]), total: total([outer.key], [ok]) };
+    if (!inner) return { key: ok, label: cellLabel(o, outer.key), cells: cellsOf([ok]), total: total([outer.key], [ok]), row: o };
     const children = distinct(rows.filter((r) => keyOf(r[outer.key]) === ok), inner.key).map((x) => {
       const ik = keyOf(x[inner.key]);
-      return { key: `${ok}\u001f${ik}`, label: cellLabel(x, inner.key), cells: cellsOf([ok, ik]), total: total([outer.key, inner.key], [ok, ik]) };
+      return { key: `${ok}\u001f${ik}`, label: cellLabel(x, inner.key), cells: cellsOf([ok, ik]), total: total([outer.key, inner.key], [ok, ik]), row: x };
     });
     return {
-      key: ok, label: cellLabel(o, outer.key), group: true, children,
+      key: ok, label: cellLabel(o, outer.key), group: true, children, row: o,
       cells: Object.fromEntries(columns.map((c) => [c.key, total([outer.key, across.key], [ok, c.key])])),
       total: total([outer.key], [ok]),
     };
   });
   return {
     down, across, measures, lines,
-    columns: columns.map(({ key, label }) => ({ key, label })),
+    columns: columns.map(({ key, label, row }) => ({ key, label, row })),
     columnTotals: Object.fromEntries(columns.map((c) => [c.key, total([across.key], [c.key])])),
     grandTotal: result.totals ?? undefined,
     exact: !!result.pivot?.complete,

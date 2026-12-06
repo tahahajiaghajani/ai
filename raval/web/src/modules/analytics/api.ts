@@ -5,8 +5,12 @@ export interface ProcessItem { id: string; key: string; name: string; currentVer
 
 export interface MiningNode { id: string; name: string; type: string; count: number; cases: number; meanHours?: number; medianHours?: number; p90Hours?: number; meanWaitHours?: number; reworkCases: number }
 export interface MiningEdge { source: string; target: string; count: number; cases: number; meanHours?: number; medianHours?: number }
-export interface Variant { rank: number; activities: string[]; labels: string[]; cases: number; share: number; meanHours?: number; medianHours?: number }
-export interface Bottleneck { id: string; name: string; cases: number; meanWaitHours?: number; meanProcessingHours?: number; p90Hours?: number; timeShare: number; reason: string }
+/** A case a path or a step stands for (its page: /instances/{id}). */
+export interface CaseRef { id: string; number?: string | null }
+/** A path; `examples`: its latest cases (at most ten). */
+export interface Variant { rank: number; activities: string[]; labels: string[]; cases: number; share: number; meanHours?: number; medianHours?: number; examples?: CaseRef[] }
+/** A step that holds cases up; `slowest`: the cases it held longest (at most ten). */
+export interface Bottleneck { id: string; name: string; cases: number; meanWaitHours?: number; meanProcessingHours?: number; p90Hours?: number; timeShare: number; reason: string; slowest?: CaseRef[] }
 export interface Handover { from: string; to: string; fromName: string; toName: string; count: number }
 
 export interface Mining {

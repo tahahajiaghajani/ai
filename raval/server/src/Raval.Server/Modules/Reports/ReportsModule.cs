@@ -16,11 +16,14 @@ using Raval.Core.Storage;
 
 namespace Raval.Modules.Reports;
 
-/// <summary>A spec to run; <c>Rql</c> optionally narrows it (AND-ed with the filters, its ORDER BY becomes the sort).</summary>
-public sealed record QueryRequest(JsonNode? Spec, string? Rql = null);
+/// <summary>A spec to run; <c>Rql</c> optionally narrows it (AND-ed with the filters, its ORDER BY becomes the sort). A list is read a
+/// page at a time: from row <c>Offset</c>, <c>PageSize</c> rows (<see cref="ListPage"/>).</summary>
+public sealed record QueryRequest(JsonNode? Spec, string? Rql = null, int? Offset = null, int? PageSize = null);
 public sealed record NlRequest(string? Question, string? Dataset, bool? Ai);
 public sealed record NarrativeRequest(JsonNode? Spec, string? Title, bool? Polish);
 public sealed record ExportRequest(JsonNode? Spec, string? Title);
+/// <summary>The rows behind a report (a drilled group's): the spec whose filters, RQL and period they meet.</summary>
+public sealed record DrillRequest(JsonNode? Spec);
 /// <summary>A print (the browser's print or PDF) or an image (PNG) of what the person sees: an ad-hoc result (<c>Spec</c>), a saved
 /// report, a dashboard or one of its widgets (<c>WidgetId</c>).</summary>
 public sealed record PrintRequest(string? Format, JsonNode? Spec = null, string? Title = null, string? WidgetId = null);
@@ -40,6 +43,7 @@ public sealed class ReportsModule : IModule
         services.AddSingleton<ReportCache>();
         services.AddSingleton<ReportEngine>();
         services.AddScoped<NlService>();
+        services.AddScoped<DrillService>();
         services.AddScoped<ReportStore>();
         services.AddScoped<IBlobAccess, ReportBlobAccess>();
         services.AddJobHandler<ScheduleRunJob>();
@@ -64,12 +68,13 @@ public sealed class ReportsModule : IModule
         format is "print" or "png" ? format : throw ApiException.BadRequest("نوع خروجی (چاپ یا تصویر) شناخته نیست.", "bad_format");
 
     /// <summary>Whether a spec reads a field that is sensitive on some rows — its own flag, or (forms) an older version's, whose
-    /// records keep it sensitive (<see cref="Scope.Secret"/>) — in a dimension, a measure, a filter or its time range (a
-    /// filter on its field): nothing of such a report goes to a model.</summary>
+    /// records keep it sensitive (<see cref="Scope.Secret"/>) — in a dimension, a measure, a condition choosing rows (a filter, a
+    /// measure's own, <see cref="QueryCompiler.ConditionFields"/>) or its time range (a filter on its field): nothing of such a
+    /// report goes to a model.</summary>
     private static bool UsesSensitive(DatasetDef ds, QuerySpec spec, Scope scope)
     {
         bool Secret(string? key) => ds.Field(key) is { } f && scope.Secret(f);
-        return spec.Dimensions.Any(d => Secret(d.Field)) || spec.Measures.Any(m => Secret(m.Field)) || QueryCompiler.FilterFields(spec.Filters).Any(Secret)
+        return spec.Dimensions.Any(d => Secret(d.Field)) || spec.Measures.Any(m => Secret(m.Field)) || QueryCompiler.ConditionFields(spec).Any(Secret)
             || spec.TimeRange is { } range && Secret(range.Field ?? ds.DefaultTime);
     }
 
@@ -80,6 +85,12 @@ public sealed class ReportsModule : IModule
     }
 
     private static string FileName(string title) => BlobStore.SafeName($"{title} {Jalali.Format(DateTime.UtcNow).Replace('/', '-')}.xlsx");
+
+    /// <summary>Rows of a list a dashboard widget shows (its report's page lists the rest).</summary>
+    public const int WidgetRows = 10;
+
+    /// <summary>The page of a list a screen reads (none for any other result).</summary>
+    private static ListPage? Page(QuerySpec spec, int? offset, int? size) => spec.IsList ? ListPage.Of(offset, size) : null;
 
     public void MapEndpoints(IEndpointRouteBuilder api)
     {
@@ -110,7 +121,9 @@ public sealed class ReportsModule : IModule
                 return Results.Ok(f.Options.Where(o => term.Length == 0 || PersianText.Normalize(o.Label).Contains(term)).Select(o => new { o.Value, o.Label }));
             var spec = new QuerySpec { Dataset = ds.Key, Dimensions = [new DimensionSpec { Field = f.Key }], Measures = [new MeasureSpec { Agg = "count" }], Limit = 300 };
             var r = await engine.Run(sc, spec, ct);
-            return Results.Ok(r.Rows.Where(x => x["d0"] is not null)
+            // a field withheld from some rows (a form's case columns) shows them its mask: no value to pick
+            var withheld = r.Columns.Count > 0 && r.Columns[0].Withheld;
+            return Results.Ok(r.Rows.Where(x => x["d0"] is not null && !(withheld && ReportEngine.IsMask(x["d0"]!.ToString())))
                 .Select(x => new { value = x["d0"]!.ToString(), label = x["d0Label"]?.ToString(), count = x["m0"]?.GetValue<long>() })
                 .Where(x => term.Length == 0 || PersianText.Normalize(x.label).Contains(term)).Take(100));
         });
@@ -121,9 +134,14 @@ public sealed class ReportsModule : IModule
             var sc = engine.Context(who);
             var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
             if (!string.IsNullOrWhiteSpace(req.Rql)) spec = await RqlFilter.Apply(spec, ds, scope, req.Rql, sc, ct);
-            var result = await engine.Run(sc, spec, ct);
+            var result = await engine.Run(sc, spec, ct, page: Page(spec, req.Offset, req.PageSize));
             return Results.Ok(Present(ds, spec, result, scope.CanExport));
         }).RequireRateLimiting(HeavyWork.Reports);
+
+        // where a report's rows (a clicked group's) are listed: the form's records list or the cases list with the same rows said in
+        // its RQL — that list's own row security —, else the report's own list
+        g.MapPost("/drill-through", async (DrillRequest req, UserContext who, DrillService drill, CancellationToken ct) =>
+            Results.Ok(await drill.Through(who, Spec(req.Spec), ct)));
 
         g.MapPost("/nl", async (NlRequest req, UserContext who, ReportEngine engine, NlService nl, CancellationToken ct) =>
             Results.Ok(await nl.Ask(engine.Context(who), req.Question, req.Dataset, req.Ai ?? true, ct))).RequireRateLimiting(HeavyWork.Reports);
@@ -133,8 +151,8 @@ public sealed class ReportsModule : IModule
             var spec = Spec(req.Spec);
             var sc = engine.Context(who);
             var (ds, scope) = await engine.Resolve(sc, spec.Dataset, ct);
-            // facts only: drawn as nothing (no pivot's subtotals)
-            var result = await engine.Run(sc, spec, ct, chart: "table");
+            // facts only: drawn as nothing (no pivot's subtotals); of a list, how many rows it has
+            var result = await engine.Run(sc, spec, ct, chart: "table", page: spec.IsList ? new ListPage(0, 1) : null);
             var facts = Narrative.Facts(result, spec);
             var s = await settings.Get<ReportSettings>(ct);
             if (req.Polish == false || !s.AiNarrative || !ai.IsAvailable(AiCapability.Chat))
@@ -223,8 +241,8 @@ public sealed class ReportsModule : IModule
             var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
             var warnings = new List<string>();
             var spec = ReportStore.Apply(r.Query, ds, input?.TimeRange, input?.Filters, warnings);
-            // drawn as saved, or as the screen draws it (`chart`: a pivot's subtotals for a report switched to one)
-            var result = await engine.Run(sc, spec, ct, chart: input?.Chart ?? r.Chart);
+            // drawn as saved, or as the screen draws it (`chart`: a pivot's subtotals for a report switched to one); a list's page
+            var result = await engine.Run(sc, spec, ct, chart: input?.Chart ?? r.Chart, page: Page(spec, input?.Offset, input?.PageSize));
             result.Warnings.AddRange(warnings);
             return Results.Ok(Present(ds, spec, result, ReportStore.MayExport(p, scope), extra: new { r.Id, r.Title, r.Visual }));
         }).RequireRateLimiting(HeavyWork.Reports);
@@ -323,8 +341,9 @@ public sealed class ReportsModule : IModule
                     var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
                     var warnings = new List<string>();
                     var spec = ReportStore.Apply(r.Query, ds, time, filters, warnings);
-                    // drawn as the widget draws it: its own chart, else its report's (a KPI widget as tiles)
-                    var result = await engine.Run(sc, spec, ct, chart: w.Str("type") == "kpi" ? "kpi" : w.Str("chart") ?? r.Chart);
+                    // drawn as the widget draws it: its own chart, else its report's (a KPI widget as tiles); a list's first rows
+                    var result = await engine.Run(sc, spec, ct, chart: w.Str("type") == "kpi" ? "kpi" : w.Str("chart") ?? r.Chart,
+                        page: spec.IsList ? new ListPage(0, WidgetRows) : null);
                     result.Warnings.AddRange(warnings);
                     // exactly when the dashboard's Excel file holds this widget's sheet
                     var output = Present(ds, spec, result, ReportStore.MayExport(dp, scope));

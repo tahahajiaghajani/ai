@@ -72,8 +72,8 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
         ps.Merge(scope.Args);
         var where = $"i.process_id = {ps.Add(processId)} and i.started_at >= {ps.Add(period.From)} and i.started_at < {ps.Add(period.To)} and ({scope.Predicate})";
         await using var c = await db.OpenAsync(ct);
-        var cases = (await c.QueryAsync<(Guid Id, DateTime StartedAt, DateTime? EndedAt, string Status, Guid VersionId)>(new CommandDefinition(
-            $"select i.id, i.started_at, i.ended_at, i.status, i.version_id from bpm.instances i where {where} order by i.started_at limit 50000", ps.ToDapper(), cancellationToken: ct))).ToList();
+        var cases = (await c.QueryAsync<(Guid Id, DateTime StartedAt, DateTime? EndedAt, string Status, Guid VersionId, string? Number)>(new CommandDefinition(
+            $"select i.id, i.started_at, i.ended_at, i.status, i.version_id, i.number from bpm.instances i where {where} order by i.started_at limit 50000", ps.ToDapper(), cancellationToken: ct))).ToList();
         var events = (await c.QueryAsync<EventRow>(new CommandDefinition($"""
             select a.instance_id, a.node_id, a.node_type, coalesce(a.node_name, a.node_id) as name, a.started_at, a.ended_at, a.actor_id, u.org_unit_id as actor_unit, a.id
             from bpm.activity_log a join bpm.instances i on i.id = a.instance_id left join iam.users u on u.id = a.actor_id
@@ -81,7 +81,7 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
             order by a.instance_id, a.started_at, a.id limit {maxEvents + 1}
             """, ps.ToDapper(), cancellationToken: ct))).ToList();
         var truncated = events.Count > maxEvents;
-        return (cases.Select(x => new CaseInfo(x.Id, x.StartedAt, x.EndedAt, x.Status)).ToList(),
+        return (cases.Select(x => new CaseInfo(x.Id, x.StartedAt, x.EndedAt, x.Status, x.Number)).ToList(),
             events.Take(maxEvents).Select(e => new LogEvent(e.InstanceId, e.NodeId, e.NodeType, e.Name, e.StartedAt, e.EndedAt, e.ActorId, e.ActorUnit, e.Id)).ToList(),
             cases.ToDictionary(x => x.Id, x => x.VersionId), truncated);
     }

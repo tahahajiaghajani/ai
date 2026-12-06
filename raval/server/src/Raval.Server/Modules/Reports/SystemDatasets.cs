@@ -83,6 +83,7 @@ public static partial class SystemDatasets
             Synonyms = ["پرونده", "پرونده فرایند", "نمونه فرایند", "نمونه", "درخواست", "کیس", "فرایند", "فرآیند"],
             From = "bpm.instances i join bpm.processes p on p.id = i.process_id and p.deleted_at is null",
             DefaultTime = "startedAt", MeField = "initiator", UnitField = "orgUnit", DefaultMeasureField = "durationHours",
+            ListFields = ["number", "title", "process", "status", "initiator", "startedAt", "dueAt", "overdue"],
             ScopeOf = (sc, _, ct) => sc.Memo("process-scope", () => ProcessScope(sc, ct)),
             Fields =
             [
@@ -111,6 +112,7 @@ public static partial class SystemDatasets
             Synonyms = ["کار", "کارها", "وظیفه", "تسک", "کارتابل", "ارجاع", "مرحله کاری"],
             From = "bpm.tasks t join bpm.instances i on i.id = t.instance_id join bpm.processes p on p.id = t.process_id and p.deleted_at is null left join iam.users au on au.id = t.assignee_id",
             DefaultTime = "createdAt", MeField = "assignee", UnitField = "assigneeUnit", DefaultMeasureField = "durationHours",
+            ListFields = ["step", "process", "assignee", "status", "createdAt", "dueAt", "overdue"],
             ScopeOf = (sc, _, ct) => sc.Memo("process-scope", () => ProcessScope(sc, ct)),
             Fields =
             [
@@ -144,6 +146,7 @@ public static partial class SystemDatasets
             Synonyms = ["رویداد فرایند", "رویداد", "فعالیت", "گام", "لاگ فرایند", "تاریخچه پرونده"],
             From = "bpm.activity_log a join bpm.instances i on i.id = a.instance_id join bpm.processes p on p.id = a.process_id and p.deleted_at is null left join iam.users au on au.id = a.actor_id",
             DefaultTime = "startedAt", MeField = "actor", UnitField = "actorUnit", DefaultMeasureField = "durationHours",
+            ListFields = ["node", "process", "actor", "startedAt", "endedAt", "outcome"],
             ScopeOf = (sc, _, ct) => sc.Memo("process-scope", () => ProcessScope(sc, ct)),
             Fields =
             [
@@ -167,6 +170,7 @@ public static partial class SystemDatasets
             // scope securable, vis.vid the version the person reads) and vv, that version
             From = "docs.documents d",
             DefaultTime = "createdAt", MeField = "createdBy", DefaultMeasureField = "sizeMb",
+            ListFields = ["name", "library", "status", "fileKind", "createdBy", "createdAt", "sizeMb"],
             ScopeOf = (sc, _, ct) => DocumentScope(sc, ct), AiScoped = true,
             Fields =
             [
@@ -194,6 +198,7 @@ public static partial class SystemDatasets
             Synonyms = ["کاربر", "کارمند", "کارکنان", "پرسنل", "همکاران", "کاربران سامانه"],
             From = "iam.users u",
             DefaultTime = "createdAt", UnitField = "orgUnit",
+            ListFields = ["displayName", "title", "orgUnit", "manager", "status", "lastLoginAt"],
             ScopeOf = (sc, _, ct) => GlobalScope(sc, "u.deleted_at is null", g => g.Has(Perm.ViewDirectory), g => g.Has(Perm.ManageUsers), ct),
             Fields =
             [
@@ -217,6 +222,7 @@ public static partial class SystemDatasets
             Synonyms = ["ممیزی", "رویدادنگار", "لاگ", "رویداد امنیتی", "گزارش ممیزی"],
             From = "core.audit_log g",
             DefaultTime = "at", MeField = "actor",
+            ListFields = ["at", "actor", "action", "objectType", "workspace", "ip"],
             ScopeOf = (sc, _, ct) => GlobalScope(sc, "true", g => g.Has(Perm.ViewAuditLog), g => g.Has(Perm.ViewAuditLog), ct),
             Fields =
             [
@@ -236,6 +242,7 @@ public static partial class SystemDatasets
             Synonyms = ["هوش مصنوعی", "مصرف مدل", "مصرف توکن", "توکن", "ai"],
             From = "ai.usage x",
             DefaultTime = "at", MeField = "user", DefaultMeasureField = "tokens",
+            ListFields = ["at", "user", "feature", "model", "status", "tokens", "durationSeconds"],
             ScopeOf = (sc, _, ct) => GlobalScope(sc, "true", g => g.Has(Perm.ManageAi) || g.Has(Perm.ViewSystemHealth), g => g.Has(Perm.ManageAi), ct),
             Fields =
             [

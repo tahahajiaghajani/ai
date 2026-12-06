@@ -89,7 +89,9 @@ public static class ChartAdvisor
             if (measures.Count == 1 && measures[0].Format == "percent") return new ChartChoice("gauge", "یک نسبت درصدی", Alt("gauge"));
             return new ChartChoice("kpi", "یک عدد خلاصه", Alt("kpi"));
         }
-        var additive = measures.All(m => Aggregations.Additive(m.Agg ?? ""));
+        var additive = measures.All(Aggregations.Additive);
+        // a formula's values (a rate, a ratio) do not add up: none is stacked on another
+        var formula = measures.Any(m => m.Agg == Aggregations.Formula);
         if (n <= 1) return new ChartChoice("kpi", "فقط یک گروه دارد", Alt("kpi"));
         if (dims.Count == 1)
         {
@@ -103,9 +105,12 @@ public static class ChartAdvisor
             }
             if (Cyclic.Contains(d.Bucket)) return new ChartChoice("bar", "الگوی تکرارشونده در زمان", Alt("bar"));
             var numeric = measures.Count(m => m.Type != "date");
-            if (numeric >= 3 && n is >= 3 and <= 12) return new ChartChoice("radar", "مقایسهٔ چند سنجه", Alt("radar"));
-            if (measures.Count == 2 && numeric == 2 && n >= 8) return new ChartChoice("scatter", "رابطهٔ دو سنجه", Alt("scatter"));
-            if (measures.Count == 3 && numeric == 3 && n > 12) return new ChartChoice("bubble", "رابطهٔ سه سنجه", Alt("bubble"));
+            // measures of their own: a formula is worked out of the others and a share or a running total is its measure again, so
+            // they are no axes of a radar or a scatter (a rate and its counts are bars)
+            var apart = measures.All(m => m.Agg != Aggregations.Formula && m.Window is null);
+            if (apart && numeric >= 3 && n is >= 3 and <= 12) return new ChartChoice("radar", "مقایسهٔ چند سنجه", Alt("radar"));
+            if (apart && measures.Count == 2 && numeric == 2 && n >= 8) return new ChartChoice("scatter", "رابطهٔ دو سنجه", Alt("scatter"));
+            if (apart && measures.Count == 3 && numeric == 3 && n > 12) return new ChartChoice("bubble", "رابطهٔ سه سنجه", Alt("bubble"));
             var negative = rows.Any(x => (ReportEngine.Num(x[measures[0].Key]) ?? 0) < 0);
             // shares need the whole: the top groups of a ranking without a «سایر» row are not it
             var whole = !r.Truncated || r.Rows.Count > rows.Count;
@@ -126,12 +131,12 @@ public static class ChartAdvisor
             {
                 var series = distinct[1 - timeIdx];
                 if (series <= 8)
-                    return dims[timeIdx].Bucket is "day" or "week"
+                    return dims[timeIdx].Bucket is "day" or "week" || formula
                         ? new ChartChoice("line", "روند هر گروه در زمان", Alt("line"))
                         : new ChartChoice("stacked", "سهم گروه‌ها در هر دوره", Alt("stacked"), true);
                 return new ChartChoice("heatmap", "گروه‌های زیاد در طول زمان", Alt("heatmap"));
             }
-            if (distinct[1] <= 6 && distinct[0] <= 15) return new ChartChoice("stacked", "مقایسهٔ گروه‌ها با تفکیک دوم", Alt("stacked"), true);
+            if (distinct[1] <= 6 && distinct[0] <= 15 && !formula) return new ChartChoice("stacked", "مقایسهٔ گروه‌ها با تفکیک دوم", Alt("stacked"), true);
             if (distinct[0] <= 30 && distinct[1] <= 30) return new ChartChoice("heatmap", "ترکیب دو بُعد", Alt("heatmap"));
             return new ChartChoice("pivot", "جدول دو بُعدی", Alt("pivot"));
         }

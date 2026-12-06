@@ -665,4 +665,97 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         var row = await fx.App.Database.Db.Row("select last_status, next_run_at from rpt.schedules where id = @sid::uuid", new { sid });
         Assert.Equal("ok", row!["lastStatus"]!.ToString());
     }
+
+    private static IEnumerable<string> Numbers(JsonNode? result) => result!["rows"]!.AsArray().Select(r => r!["d0"]!.ToString());
+
+    [DbFact]
+    public async Task ASavedListIsReadAPageAtATimeAndExportedAndDeliveredWhole()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var spec = new
+        {
+            dataset = ReportSeed.Dataset, sort = new[] { new { by = "number", dir = "asc" } },
+            dimensions = new[] { new { field = "number" }, new { field = "branch" }, new { field = "amount" }, new { field = "requestDate" } },
+        };
+        var id = (await analyst.PostJson("/api/reports", new { workspaceId = S.Workspace, title = "فهرست وام‌ها", spec, visual = new { type = "table" } }))["id"]!.ToString();
+        var numbered = S.Records.Select((r, i) => (Record: r, Number: $"L-{i:D4}")).ToList();
+        var analysts = numbered.Where(x => !x.Record.Shared).Select(x => x.Number).ToList();
+        var tehran = numbered.Where(x => !x.Record.Shared && x.Record.Branch == "tehran").Select(x => x.Number).ToList();
+
+        // on screen: a page (the first fifty rows unless it asks otherwise) and how many rows the list has
+        var first = (await analyst.PostJson($"/api/reports/{id}/run", new { }))["result"]!;
+        Assert.Equal((179L, 0, ListPage.DefaultSize), (first["total"]!.GetValue<long>(), first["offset"]!.GetValue<int>(), first["pageSize"]!.GetValue<int>()));
+        Assert.Equal(analysts.Take(50), Numbers(first));
+        Assert.Equal(analysts.Skip(150), Numbers((await analyst.PostJson($"/api/reports/{id}/run", new { offset = 150, pageSize = 50 }))["result"]));
+        // a dashboard's run-time filter narrows it; the reader of the Tehran rows lists only theirs
+        var filtered = (await analyst.PostJson($"/api/reports/{id}/run", new { filters = new[] { new { field = "branch", op = "eq", value = "tehran" } }, pageSize = 10 }))["result"]!;
+        Assert.Equal(tehran.Count, filtered["total"]!.GetValue<long>());
+        Assert.Equal(tehran.Take(10), Numbers(filtered));
+        var reader = await fx.Client("rpt_tehran");
+        var theirs = (await reader.PostJson($"/api/reports/{id}/run", new { offset = 80, pageSize = 50 }))["result"]!;
+        Assert.Equal(tehran.Count, theirs["total"]!.GetValue<long>());
+        Assert.Equal(tehran.Skip(80), Numbers(theirs));
+
+        // its Excel file has every row: amounts as numbers, dates as Jalali text
+        using (var wb = new XLWorkbook(await (await analyst.GetAsync($"/api/reports/{id}/export")).Content.ReadAsStreamAsync()))
+        {
+            var rows = wb.Worksheets.First().RowsUsed().Where(r => r.Cell(1).GetString().StartsWith("L-", StringComparison.Ordinal)).ToList();
+            Assert.Equal(analysts, rows.Select(r => r.Cell(1).GetString()));
+            Assert.Equal((XLDataType.Number, (double)S.Records[0].Amount), (rows[0].Cell(3).DataType, rows[0].Cell(3).GetDouble()));
+            Assert.Equal(XLDataType.Text, rows[0].Cell(4).DataType);
+            Assert.Matches("^[۰-۹]{4}/[۰-۹]{2}/[۰-۹]{2}$", rows[0].Cell(4).GetString());
+        }
+        // a delivery too, each recipient's own rows
+        var sid = (await analyst.PostJson($"/api/reports/{id}/schedules", new
+        {
+            schedule = new { every = "day", at = "07:00" }, recipients = new object[] { new { type = "user", id = S.TehranReader } },
+        }))["id"]!.ToString();
+        Assert.Equal(1, (await RunSchedule(sid))["sent"]!.GetValue<int>());
+        var note = (await reader.GetJson("/api/notifications"))["items"]!.AsArray()
+            .First(n => n!["kind"]!.ToString() == "report.scheduled" && n["data"]!["reportId"]?.ToString() == id)!;
+        using (var wb = new XLWorkbook(await (await reader.GetAsync($"/api/files/{note["data"]!["blobId"]}?download=true")).Content.ReadAsStreamAsync()))
+            Assert.Equal(tehran, wb.Worksheets.First().RowsUsed().Select(r => r.Cell(1).GetString()).Where(n => n.StartsWith("L-", StringComparison.Ordinal)));
+
+        // a dashboard's widget shows its first rows and how many there are
+        var d = (await analyst.PostJson("/api/dashboards", new
+        {
+            workspaceId = S.Workspace, title = "فهرست وام‌ها", layout = new object[] { new { type = "report", reportId = id, span = 12 } },
+        }))["id"]!.ToString();
+        var widget = (await analyst.PostJson($"/api/dashboards/{d}/run", new { }))["widgets"]![0]!["output"]!["result"]!;
+        Assert.Equal(179, widget["total"]!.GetValue<long>());
+        Assert.Equal(analysts.Take(ReportsModule.WidgetRows), Numbers(widget));
+    }
+
+    [DbFact]
+    public async Task TheModelsListIsTheRowsWithItsColumns()
+    {
+        var c = await fx.Client("rpt_analyst");
+        ChatRequest? seen = null;
+        fx.App.Ai.Responder = req =>
+        {
+            seen = req;
+            return req.JsonSchema is null ? "" : """
+                {"dataset":"form:loan","list":true,"columns":["number","branch","amount","nationalCode"],"measures":[],"dimensions":[],
+                 "filters":[{"field":"loanType","op":"eq","value":"مسکن"}],"timePreset":"none","sort":"desc","sortField":"amount","limit":0,"chart":"auto","compare":"none"}
+                """;
+        };
+        try
+        {
+            var a = await c.PostJson("/api/reports/nl", new { question = "ریز وام‌های مسکن به ترتیب مبلغ" });
+            Assert.Equal("ai", a["source"]!.ToString());
+            Assert.Contains("list", seen!.JsonSchema!["properties"]!.AsObject().Select(p => p.Key));
+            // no measure; the columns it named that the person may use (the confidential national code is no column of it)
+            Assert.Empty(a["spec"]!["measures"]!.AsArray());
+            Assert.Equal(["number", "branch", "amount"], a["spec"]!["dimensions"]!.AsArray().Select(x => x!["field"]!.ToString()));
+            Assert.Equal(("amount", "desc"), (a["spec"]!["sort"]![0]!["by"]!.ToString(), a["spec"]!["sort"]![0]!["dir"]!.ToString()));
+            var homes = S.Records.Where(x => !x.Shared && x.LoanType == "home").ToList();
+            Assert.Equal((long)homes.Count, a["result"]!["total"]!.GetValue<long>());
+            Assert.Equal(ListPage.DefaultSize, a["result"]!["rows"]!.AsArray().Count);
+            Assert.Equal(homes.Max(x => x.Amount), N(a["result"]!["rows"]![0]!["d2"]));
+            // the narrative counts the rows of every page, not those of the first
+            Assert.StartsWith(Raval.Core.Persian.PersianText.ToPersianDigits(homes.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)) + " ردیف",
+                a["narrative"]!["text"]!.ToString());
+        }
+        finally { fx.App.Ai.Responder = null; }
+    }
 }

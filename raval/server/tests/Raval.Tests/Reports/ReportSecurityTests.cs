@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
+using ClosedXML.Excel;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
@@ -285,6 +286,75 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(2, (await fx.Run(S.Manager, listing)).Rows.Count);
     }
 
+    [DbFact]
+    public async Task CalculatedMeasuresAreOfTheRowsAndFieldsTheirReaderHas()
+    {
+        // the Tehran reader reads Tehran's loans but the one shared item-level: every rate, share and running total is of those —
+        // and a measure's own condition narrows its rows, never widens them past the reader's
+        var spec = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "loanType" }],
+            Measures =
+            [
+                new() { Agg = "count", Filter = JsonNode.Parse("""{"field":"decision","op":"eq","value":"approved"}""") },
+                new() { Agg = "count" },
+                new() { Agg = Aggregations.Formula, Formula = "m0 / m1", Format = "percent" },
+                new() { Agg = "count", Window = "percent_of_total" },
+                new() { Agg = "count", Filter = JsonNode.Parse("""{"any":[{"field":"branch","op":"eq","value":"isfahan"},{"field":"branch","op":"ne","value":"tehran"}]}""") },
+            ],
+        };
+        Fresh();
+        var r = await fx.Run(S.TehranReader, spec);
+        var seen = S.Records.Where(x => x.Branch == "tehran" && !x.Shared).ToList();
+        Assert.Equal(seen.Select(x => x.LoanType).Distinct().Count(), r.Rows.Count);
+        foreach (var g in seen.GroupBy(x => x.LoanType))
+        {
+            var row = r.Rows.Single(x => x["d0"]!.ToString() == g.Key);
+            decimal approved = g.Count(x => x.Status == "approved"), all = g.Count();
+            Assert.Equal((approved, all, Math.Round(approved / all, 6), Math.Round(all / seen.Count, 6), 0m),
+                (N(row["m0"]), N(row["m1"]), N(row["m2"]), N(row["m3"]), N(row["m4"])));
+        }
+        Assert.Equal((seen.Count, 1m), (N(r.Totals!["m1"]), N(r.Totals["m3"])));
+        // a running total of theirs, month by month
+        var running = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new() { Field = "createdAt", Bucket = "jalali_month" }], Measures = [new() { Agg = "count", Window = "cumulative" }],
+        };
+        var months = await fx.Run(S.TehranReader, running);
+        Assert.Equal(seen.Count, N(months.Rows.Where(x => x["d0"] is not null).Last()["m0"]));
+
+        // a field hidden from a person is in no measure's condition or formula of theirs; others use it as usual
+        var schema = JsonNode.Parse($$$"""
+            {"components":[
+              {"type":"select","key":"branch","label":"شعبه","options":[{"value":"tehran","label":"تهران"},{"value":"isfahan","label":"اصفهان"}]},
+              {"type":"currency","key":"bonus","label":"پاداش","access":{"hiddenFor":[{"type":"user","id":"{{{S.Clerk1}}}"}]}}
+            ]}
+            """)!.AsObject();
+        var read = BuiltinLevels.ReadLevel.Id;
+        var (form, _) = await NewForm("rpt-bonus", schema, null, (S.Clerk1, read, null), (S.Clerk2, read, null));
+        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["branch"] = "tehran", ["bonus"] = 30_000_000 }, "P-1");
+        await Record(form, S.Manager, S.UnitIsfahan, new JsonObject { ["branch"] = "isfahan", ["bonus"] = 10_000_000 }, "P-2");
+        await Record(form, S.Manager, S.UnitIsfahan, new JsonObject { ["branch"] = "isfahan" }, "P-3");
+        var dataset = FormDatasets.KeyOf("rpt-bonus");
+        Fresh();
+        var byBonus = new QuerySpec
+        {
+            Dataset = dataset, Dimensions = [new() { Field = "branch" }],
+            Measures = [new() { Agg = "count", Filter = JsonNode.Parse("""{"field":"bonus","op":"gt","value":20000000}""") }, new() { Agg = "count" }, new() { Agg = Aggregations.Formula, Formula = "m0 / m1" }],
+        };
+        var ofBonus = new QuerySpec
+        {
+            Dataset = dataset, Dimensions = [new() { Field = "branch" }],
+            Measures = [new() { Agg = "sum", Field = "bonus" }, new() { Agg = "count" }, new() { Agg = Aggregations.Formula, Formula = "m0 / m1" }],
+        };
+        foreach (var hidden in new[] { byBonus, ofBonus })
+            Assert.Equal(422, (await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => fx.Run(S.Clerk1, hidden))).Status);
+        var clerk2 = await fx.Run(S.Clerk2, byBonus);
+        Assert.Equal((1m, 1m), (N(clerk2.Rows.Single(x => x["d0"]!.ToString() == "tehran")["m2"]), N(clerk2.Totals!["m0"])));
+        Assert.Equal(0m, N(clerk2.Rows.Single(x => x["d0"]!.ToString() == "isfahan")["m2"]));
+        Assert.Equal(Math.Round(40_000_000m / 3, 6), N((await fx.Run(S.Clerk2, ofBonus)).Totals!["m2"]));
+    }
+
     private static string Grades(string protect) => $$"""
         {"components":[
           {"type":"text","key":"fullName","label":"نام"},
@@ -435,6 +505,60 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal("••••••", amounts["AC-1"]);
         // the value they read is a number, as anywhere else
         Assert.Equal(("number", 50_000_000m), (balances.Columns[1].Type, N(balances.Rows.Single(r => r["d0"]!.ToString() == "AC-3")["d1"])));
+    }
+
+    [DbFact]
+    public async Task AnOpenedSensitiveUnitKeepsToTheRecordsWhoseUnitItsReaderReads()
+    {
+        // an officer with «دیدن داده‌های حساس» on the form; the VIP customer's own permissions let them only read it. Opening the
+        // customer's (sensitive) unit chooses records by it, as a filter on it does: the VIP record takes no part — in a list, its
+        // total, its Excel file and its groups alike —, so no opened tree tells where its unit is
+        var officer = await fx.App.CreateUser("rpt_unit_officer");
+        var schema = JsonNode.Parse("""
+            {"components":[
+              {"type":"text","key":"name","label":"نام"},
+              {"type":"orgUnit","key":"branchUnit","label":"واحد مشتری","sensitive":true}
+            ]}
+            """)!.AsObject();
+        var (form, _) = await NewForm("rpt-unit-secret", schema, null, (officer, BuiltinLevels.FullControl.Id, null));
+        await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "عادی", ["branchUnit"] = S.UnitIsfahan.ToString() }, "SU-1");
+        var vip = await Record(form, S.Manager, S.UnitTehran, new JsonObject { ["name"] = "ویژه", ["branchUnit"] = S.UnitTehran.ToString() }, "SU-2");
+        await OwnPermissions(form, vip, (officer, BuiltinLevels.ReadLevel.Id));
+        var dataset = FormDatasets.KeyOf("rpt-unit-secret");
+        var root = Raval.Core.Seed.Seeder.RootOrgUnit;
+
+        // the records list and a report's filter leave the VIP record out of what its unit decides
+        Assert.Equal(2, (await ListedRecords("rpt_unit_officer", form)).Count);
+        var inTehran = $$"""{"field":"branchUnit","op":"eq","value":"{{S.UnitTehran}}"}""";
+        Assert.Empty(await ListedRecords("rpt_unit_officer", form, inTehran));
+        Assert.Equal(0, await Count(officer, dataset, inTehran));
+
+        // a list opened at a unit: the records of its tree whose unit the officer reads, and its total as many
+        QuerySpec Opened(Guid unit) => new() { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "branchUnit", Under = unit.ToString() }] };
+        async Task<List<string>> Numbers(Guid unit)
+        {
+            Fresh();
+            var page = await fx.Run(officer, Opened(unit), page: new ListPage(0, 50));
+            Assert.Equal(page.Rows.Count, page.Total);
+            return [.. page.Rows.Select(r => r["d0"]!.ToString()).Order()];
+        }
+        Assert.Empty(await Numbers(S.UnitTehran));
+        Assert.Equal(["SU-1"], await Numbers(S.UnitIsfahan));
+        Assert.Equal(["SU-1"], await Numbers(root));
+        var client = await fx.Client("rpt_unit_officer");
+        var file = await client.PostAsJsonAsync("/api/reports/export", new { spec = Opened(S.UnitTehran).ToJson(), title = "مشتریان" });
+        Assert.Equal(HttpStatusCode.OK, file.StatusCode);
+        using (var wb = new XLWorkbook(await file.Content.ReadAsStreamAsync()))
+            Assert.DoesNotContain(wb.Worksheets.First().RowsUsed(), r => r.Cell(1).GetString() == "SU-2");
+        // grouped by the units under the root, the same records: a group's count is its list's rows
+        var groups = (await fx.Run(officer, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "branchUnit", Under = root.ToString() }], Measures = [new() { Agg = "count" }] }))
+            .Rows.ToDictionary(r => r["d0"]!.ToString(), r => N(r["m0"]));
+        Assert.Equal(new Dictionary<string, decimal> { [S.UnitIsfahan.ToString()] = 1 }, groups);
+
+        // not opened, the list shows the VIP record with its unit masked, as the records list does
+        var plain = (await fx.Run(officer, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "number" }, new() { Field = "branchUnit" }] }))
+            .Rows.ToDictionary(r => r["d0"]!.ToString(), r => r["d1Label"]!.ToString());
+        Assert.Equal(("••••••", "شعبه اصفهان"), (plain["SU-2"], plain["SU-1"]));
     }
 
     private static JsonObject CodeSchema(string mask) => JsonNode.Parse($$"""
@@ -596,6 +720,152 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         var groups = (await fx.Run(S.Clerk1, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = "tags" }], Measures = [new() { Agg = "count" }] }))
             .Rows.ToDictionary(r => r["d0Label"]!.ToString(), r => N(r["m0"]));
         Assert.Equal(new Dictionary<string, decimal> { ["••••••"] = 2, [ReportEngine.Empty] = 1 }, groups);
+    }
+
+    /// <summary>A list's rows read a page at a time until a page is not full: each page says how many rows the list has.</summary>
+    private async Task<List<JsonObject>> Paged(Guid who, QuerySpec spec, int size, long total)
+    {
+        Fresh();
+        var rows = new List<JsonObject>();
+        for (var offset = 0; ; offset += size)
+        {
+            var page = await fx.Run(who, spec, page: new ListPage(offset, size));
+            Assert.Equal(total, page.Total);
+            rows.AddRange(page.Rows);
+            if (page.Rows.Count < size) return rows;
+        }
+    }
+
+    [DbFact]
+    public async Task AListIsTheRecordsListOfItsReaderPageByPage()
+    {
+        // Clerk1 reads the retail accounts (a row filter) without «دیدن داده‌های حساس»; the manager is an officer with it on the
+        // form, but one account's own permissions let them only read it. A list («فهرست») shows each the records the records
+        // list shows them, a page at a time, masked as there
+        var officer = S.Manager;
+        var (form, _) = await NewForm("rpt-list-accounts", AccountSchema, null,
+            (S.Clerk1, BuiltinLevels.ReadLevel.Id, """{"field":"segment","op":"eq","value":"retail"}"""), (officer, BuiltinLevels.FullControl.Id, null));
+        var ids = new Dictionary<string, Guid>();
+        foreach (var (number, data) in new[]
+                 {
+                     ("LA-1", Account("الف", "0499370899", 100_000_000, "retail")), ("LA-2", Account("ب", "0012345679", 900_000_000, "vip")),
+                     ("LA-3", Account("ج", "0076543210", 50_000_000, "retail")), ("LA-4", Account("د", "0011111111", 70_000_000, "retail")),
+                     ("LA-5", Account("ه", "0022222222", 300_000_000, "retail")), ("LA-6", Account("و", "0033333333", 20_000_000, "vip")),
+                     ("LA-7", Account("ز", "0044444444", 60_000_000, "retail")),
+                 })
+            ids[number] = await Record(form, S.Submitter, S.UnitTehran, data, number);
+        await OwnPermissions(form, ids["LA-5"], (officer, BuiltinLevels.ReadLevel.Id), (S.Clerk1, BuiltinLevels.ReadLevel.Id));
+        var dataset = FormDatasets.KeyOf("rpt-list-accounts");
+        var list = new QuerySpec
+        {
+            Dataset = dataset, Sort = [new() { By = "number", Dir = "asc" }],
+            Dimensions = [new() { Field = "number" }, new() { Field = "name" }, new() { Field = "nationalCode" }, new() { Field = "balance" }, new() { Field = "segment" }],
+        };
+
+        // Clerk1: the retail accounts, with the masks of the records list
+        var listed = await ListedRecords("rpt_clerk1", form);
+        Assert.Equal(["LA-1", "LA-3", "LA-4", "LA-5", "LA-7"], listed.Keys.Order());
+        var rows = await Paged(S.Clerk1, list, 2, listed.Count);
+        Assert.Equal(listed.Keys.Order(), rows.Select(r => r["d0"]!.ToString()));
+        foreach (var r in rows)
+        {
+            var record = listed[r["d0"]!.ToString()];
+            Assert.Equal((record["nationalCode"]!.ToString(), "••••••"), (r["d2Label"]!.ToString(), r["d3Label"]!.ToString()));
+            Assert.StartsWith("••••", r["d2Label"]!.ToString());
+        }
+        var json = System.Text.Json.JsonSerializer.Serialize(rows);
+        foreach (var secret in new[] { "0499370899", "0076543210", "0022222222", "100000000", "300000000" }) Assert.DoesNotContain(secret, json);
+        // filtering by a masked value is refused, in a list as in any report
+        var byCode = list.Clone();
+        byCode.Filters = JsonNode.Parse("""{"field":"nationalCode","op":"eq","value":"0499370899"}""");
+        Assert.Equal(422, (await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => fx.Run(S.Clerk1, byCode, page: new ListPage(0, 10)))).Status);
+
+        // the officer: every account, the one whose own permissions withhold the right masked as the records list masks it
+        var forOfficer = (await Paged(officer, list, 3, 7)).ToDictionary(r => r["d0"]!.ToString());
+        var officerListed = await ListedRecords("rpt_manager", form);
+        Assert.Equal(officerListed.Keys.Order(), forOfficer.Keys.Order());
+        Assert.Equal((officerListed["LA-5"]["nationalCode"]!.ToString(), "••••••"), (forOfficer["LA-5"]["d2Label"]!.ToString(), forOfficer["LA-5"]["d3Label"]!.ToString()));
+        Assert.Equal(("0012345679", 900_000_000m), (forOfficer["LA-2"]["d2Label"]!.ToString(), N(forOfficer["LA-2"]["d3"])));
+        // ordered by the balance, it leaves that account out as the records list does, on every page and in its total
+        var byBalance = list.Clone();
+        byBalance.Sort = [new() { By = "balance", Dir = "desc" }];
+        var manager = await fx.Client("rpt_manager");
+        var sorted = (await manager.PostJson($"/api/forms/{form}/records/query", new { status = "submitted", sort = "balance:desc", pageSize = 100 }))["items"]!.AsArray()
+            .Select(i => i!["number"]!.ToString()).ToList();
+        Assert.Equal(["LA-2", "LA-1", "LA-4", "LA-7", "LA-3", "LA-6"], sorted);
+        Assert.Equal(sorted, (await Paged(officer, byBalance, 4, sorted.Count)).Select(r => r["d0"]!.ToString()));
+
+        // the API: a page of the list and how many rows it has in all
+        var clerk1 = await fx.Client("rpt_clerk1");
+        var spec = new { dataset, dimensions = new[] { new { field = "number" }, new { field = "balance" } }, sort = new[] { new { by = "number", dir = "asc" } } };
+        var second = (await clerk1.PostJson("/api/reports/query", new { spec, offset = 2, pageSize = 2 }))["result"]!;
+        Assert.Equal((5L, 2, 2), (second["total"]!.GetValue<long>(), second["offset"]!.GetValue<int>(), second["pageSize"]!.GetValue<int>()));
+        Assert.Equal(["LA-4", "LA-5"], second["rows"]!.AsArray().Select(r => r!["d0"]!.ToString()));
+
+        // its Excel file: every row; numbers as numbers where they are shown, codes and masks as text (leading zeros kept)
+        static Dictionary<string, IXLRow> Sheet(XLWorkbook wb) =>
+            wb.Worksheets.First().RowsUsed().Where(r => r.Cell(1).GetString().StartsWith("LA-", StringComparison.Ordinal)).ToDictionary(r => r.Cell(1).GetString());
+        var exportSpec = new
+        {
+            dataset, sort = new[] { new { by = "number", dir = "asc" } },
+            dimensions = new[] { new { field = "number" }, new { field = "name" }, new { field = "nationalCode" }, new { field = "balance" }, new { field = "segment" } },
+        };
+        var clerkFile = await clerk1.PostAsJsonAsync("/api/reports/export", new { spec = exportSpec, title = "حساب‌ها" });
+        Assert.Equal(HttpStatusCode.OK, clerkFile.StatusCode);
+        using (var wb = new XLWorkbook(await clerkFile.Content.ReadAsStreamAsync()))
+        {
+            var sheet = Sheet(wb);
+            Assert.Equal(listed.Keys.Order(), sheet.Keys.Order());
+            Assert.Equal((listed["LA-1"]["nationalCode"]!.ToString(), "••••••"), (sheet["LA-1"].Cell(3).GetString(), sheet["LA-1"].Cell(4).GetString()));
+            Assert.Equal(XLDataType.Text, sheet["LA-1"].Cell(4).DataType);
+            Assert.DoesNotContain(sheet.Values, r => r.Cell(4).GetString().Contains("00000"));
+        }
+        using (var wb = new XLWorkbook(await (await manager.PostAsJsonAsync("/api/reports/export", new { spec = exportSpec, title = "حساب‌ها" })).Content.ReadAsStreamAsync()))
+        {
+            var sheet = Sheet(wb);
+            Assert.Equal(7, sheet.Count);
+            Assert.Equal((XLDataType.Number, 900_000_000d), (sheet["LA-2"].Cell(4).DataType, sheet["LA-2"].Cell(4).GetDouble()));
+            Assert.Equal((XLDataType.Text, "0012345679", "@"), (sheet["LA-2"].Cell(3).DataType, sheet["LA-2"].Cell(3).GetString(), sheet["LA-2"].Cell(3).Style.NumberFormat.Format));
+            Assert.Equal(("••••••", XLDataType.Text), (sheet["LA-5"].Cell(4).GetString(), sheet["LA-5"].Cell(4).DataType));
+            Assert.Equal("ویژه", sheet["LA-2"].Cell(5).GetString());
+        }
+    }
+
+    [DbFact]
+    public async Task AListShowsEachRecordOnceWithItsListsValuesTogether()
+    {
+        var schema = JsonNode.Parse("""
+            {"components":[
+              {"type":"text","key":"name","label":"نام"},
+              {"type":"multiselect","key":"tags","label":"برچسب","options":[{"value":"x","label":"ایکس"},{"value":"y","label":"وای"}]},
+              {"type":"users","key":"reviewers","label":"بررسی‌کنندگان"}
+            ]}
+            """)!.AsObject();
+        var (form, _) = await NewForm("rpt-list-tags", schema, null, (S.Clerk1, BuiltinLevels.ReadLevel.Id, null));
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject
+        {
+            ["name"] = "الف", ["tags"] = new JsonArray("x", "y"),
+            ["reviewers"] = new JsonArray(new JsonObject { ["id"] = S.Clerk1.ToString() }, new JsonObject { ["id"] = S.Clerk2.ToString() }),
+        }, "LT-1");
+        await Record(form, S.Submitter, S.UnitTehran, new JsonObject { ["name"] = "ب", ["tags"] = new JsonArray(), ["reviewers"] = new JsonArray() }, "LT-2");
+        Fresh();
+        var list = new QuerySpec
+        {
+            Dataset = FormDatasets.KeyOf("rpt-list-tags"),
+            Dimensions = [new() { Field = "number" }, new() { Field = "tags" }, new() { Field = "reviewers" }, new() { Field = "name" }],
+        };
+        var r = await fx.Run(S.Clerk1, list, page: new ListPage(0, 10));
+        Assert.Equal((2, (long?)2), (r.Rows.Count, r.Total));
+        Assert.True(r.Columns[1].Multi && r.Columns[2].Multi);
+        var rows = r.Rows.ToDictionary(x => x["d0"]!.ToString());
+        Assert.Equal(["x", "y"], rows["LT-1"]["d1"]!.AsArray().Select(v => v!.ToString()));
+        Assert.Equal(("ایکس، وای", "علی رضایی، مریم احمدی"), (rows["LT-1"]["d1Label"]!.ToString(), rows["LT-1"]["d2Label"]!.ToString()));
+        Assert.Equal((ReportEngine.Empty, ReportEngine.Empty), (rows["LT-2"]["d1Label"]!.ToString(), rows["LT-2"]["d2Label"]!.ToString()));
+        // a list's rows may hold several list fields; a report's group is one value of one of them
+        Assert.Equal(422, (await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => fx.Run(S.Clerk1, new QuerySpec
+        {
+            Dataset = list.Dataset, Dimensions = [new() { Field = "tags" }, new() { Field = "reviewers" }], Measures = [new() { Agg = "count" }],
+        }))).Status);
     }
 
     private static readonly JsonObject GradeSchema = JsonNode.Parse("""
@@ -787,6 +1057,137 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(await Listed("rpt_clerk2", S.Process), await Count(S.Clerk2, "instances", OfProcess(S.Process)));
     }
 
+    [DbFact]
+    public async Task AFormsCaseColumnsAreMaskedWhereItsReaderMayNotSeeTheCase()
+    {
+        // a process that follows the workspace's permissions: the analyst monitors its cases (design on the workspace), the Tehran
+        // reader does not; the submitter takes part in the case they started
+        var (process, _, version) = await InheritingProcess("rpt-case-columns");
+        var theirs = await Case(process, version, S.Submitter, "CC-1");
+        await Step(theirs, process, "open", S.Clerk2);
+        var other = await Case(process, version, S.Clerk1, "CC-2");
+        await Db.Exec("""
+            update bpm.instances set status = 'completed', ended_at = started_at + interval '30 hours', due_at = started_at + interval '24 hours' where id = @other
+            """, new { other });
+        // a form the three of them read (the submitter their own records): a record saved in each case, and one without a case
+        var (form, _) = await NewForm("rpt-case-columns", BranchSchema, null,
+            (S.Analyst, BuiltinLevels.ReadLevel.Id, null), (S.TehranReader, BuiltinLevels.ReadLevel.Id, null), (S.Submitter, BuiltinLevels.Submit.Id, null));
+        var first = await Record(form, S.Submitter, S.UnitTehran, Data("tehran", 10), "CR-1");
+        var second = await Record(form, S.Submitter, S.UnitTehran, Data("tehran", 20), "CR-2");
+        await Record(form, S.Submitter, S.UnitTehran, Data("isfahan", 30), "CR-3");
+        await Db.Exec("update forms.records set process_instance_id = case when id = @first then @theirs else @other end where id in (@first, @second)",
+            new { first, second, theirs, other });
+        Fresh();
+        // as the forms and process modules decide: each reads the three records; the analyst sees both cases, the submitter theirs, the
+        // Tehran reader neither
+        foreach (var name in new[] { "rpt_analyst", "rpt_tehran", "rpt_submitter" }) Assert.Equal(3, await Records(name, form));
+        Assert.Equal((2L, 1L, 0L), (await Listed("rpt_analyst", process), await Listed("rpt_submitter", process), await Listed("rpt_tehran", process)));
+
+        var dataset = FormDatasets.KeyOf("rpt-case-columns");
+        string Status(string value) => SystemDatasets.InstanceStatus.First(o => o.Value == value).Label;
+        const string mask = "••••••";
+        var empty = ReportEngine.Empty;
+        string[] columns = ["number", "caseNumber", "caseStatus", "caseStep", "caseOverdue", "caseStartedAt", "caseDurationHours", "caseSlaMet"];
+        var listing = new QuerySpec { Dataset = dataset, Dimensions = [.. columns.Select(c => new DimensionSpec { Field = c })] };
+        // record number → the labels of its case's number, status, steps and delay, and the values of its start, duration and timeliness
+        async Task<Dictionary<string, (string[] Labels, string?[] Values)>> Listing(Guid who)
+        {
+            var result = await fx.Run(who, listing);
+            Assert.True(result.Columns.Skip(1).All(c => !c.Masked));
+            return result.Rows.ToDictionary(r => r["d0"]!.ToString(),
+                r => (Enumerable.Range(1, 4).Select(i => r[$"d{i}Label"]!.ToString()).ToArray(), Enumerable.Range(5, 3).Select(i => r[$"d{i}"]?.ToString()).ToArray()));
+        }
+        var seen = await Listing(S.Analyst);
+        Assert.Equal(["CC-1", Status("active"), "بررسی کارشناس", "خیر"], seen["CR-1"].Labels);
+        Assert.Equal(["CC-2", Status("completed"), empty, "بله"], seen["CR-2"].Labels);
+        Assert.Equal([30m, 0m], seen["CR-2"].Values.Skip(1).Select(v => decimal.Parse(v!, CultureInfo.InvariantCulture)));
+        Assert.Equal(new string?[] { null, null }, seen["CR-1"].Values.Skip(1));
+        Assert.All(seen["CR-3"].Labels, l => Assert.Equal(empty, l));
+        Assert.All(seen["CR-3"].Values, v => Assert.Null(v));
+
+        // the Tehran reader reads both records, not their cases: every case column is the mask there, nothing of it shows
+        var reader = await fx.Run(S.TehranReader, listing);
+        var masked = await Listing(S.TehranReader);
+        foreach (var number in new[] { "CR-1", "CR-2" })
+        {
+            Assert.All(masked[number].Labels, l => Assert.Equal(mask, l));
+            Assert.All(masked[number].Values, v => Assert.Equal(mask, v));
+        }
+        Assert.All(masked["CR-3"].Labels, l => Assert.Equal(empty, l)); // a record without a case has nothing to hide
+        var json = System.Text.Json.JsonSerializer.Serialize(reader.Rows);
+        foreach (var leak in new[] { "CC-1", "CC-2", "active", "completed", "بررسی کارشناس", Status("active"), Status("completed"), "\"30" })
+            Assert.DoesNotContain(leak, json);
+        Assert.True(reader.Columns.Skip(1).All(c => c.Withheld));
+        // the submitter sees their case's columns and the mask on the other's
+        var theirsOnly = await Listing(S.Submitter);
+        Assert.Equal(seen["CR-1"].Labels, theirsOnly["CR-1"].Labels);
+        Assert.All(theirsOnly["CR-2"].Labels, l => Assert.Equal(mask, l));
+        // a system administrator sees every case: no column is withheld
+        var all = await fx.Run(S.Admin, listing);
+        Assert.True(all.Columns.All(c => !c.Withheld && !c.Masked));
+        Assert.Equal("CC-2", all.Rows.Single(r => r["d0"]!.ToString() == "CR-2")["d1"]!.ToString());
+
+        // grouped, counted, summed, filtered or bounded by a case column, a case no one may see counts as masked or as nothing
+        async Task<Dictionary<string, decimal>> Groups(Guid who, string field, string? bucket = null) =>
+            (await fx.Run(who, new QuerySpec { Dataset = dataset, Dimensions = [new() { Field = field, Bucket = bucket }], Measures = [new() { Agg = "count" }] }))
+            .Rows.ToDictionary(r => r["d0Label"]!.ToString(), r => N(r["m0"]));
+        Assert.Equal(new Dictionary<string, decimal> { [Status("active")] = 1, [Status("completed")] = 1, [empty] = 1 }, await Groups(S.Analyst, "caseStatus"));
+        Assert.Equal(new Dictionary<string, decimal> { [mask] = 2, [empty] = 1 }, await Groups(S.TehranReader, "caseStatus"));
+        Assert.Equal(new Dictionary<string, decimal> { [Status("active")] = 1, [mask] = 1, [empty] = 1 }, await Groups(S.Submitter, "caseStatus"));
+        Assert.Equal(new Dictionary<string, decimal> { ["بررسی کارشناس"] = 1, [mask] = 1, [empty] = 1 }, await Groups(S.Submitter, "caseStep"));
+        // a day of the case's start is part of its value: the reader's days are masks
+        Assert.Equal(new Dictionary<string, decimal> { [mask] = 2, [empty] = 1 }, await Groups(S.TehranReader, "caseStartedAt", "day"));
+        Assert.Equal([2m, 1m], (await Groups(S.Analyst, "caseStartedAt", "day")).Values);
+        Assert.Equal([1m, 1m, 1m], (await Groups(S.Submitter, "caseStartedAt", "day")).Values);
+        async Task<(decimal Overdue, decimal? Hours, decimal Completed, decimal Started)> Figures(Guid who)
+        {
+            Fresh();
+            var row = (await fx.Run(who, new QuerySpec
+            {
+                Dataset = dataset,
+                Measures =
+                [
+                    new() { Agg = "count", Field = "caseOverdue" }, new() { Agg = "avg", Field = "caseDurationHours" },
+                    new() { Agg = "count", Filter = JsonNode.Parse("""{"field":"caseStatus","op":"eq","value":"completed"}""") },
+                ],
+            })).Rows[0];
+            var started = await fx.Run(who, new QuerySpec
+            {
+                Dataset = dataset, Measures = [new() { Agg = "count" }], TimeRange = new TimeRangeSpec { Field = "caseStartedAt", Preset = "last_n", Last = 30, Unit = "day" },
+            });
+            return (N(row["m0"]), ReportEngine.Num(row["m1"]), N(row["m2"]), N(started.Rows[0]["m0"]));
+        }
+        Assert.Equal((1m, (decimal?)30m, 1m, 2m), await Figures(S.Analyst));
+        Assert.Equal((0m, (decimal?)null, 0m, 0m), await Figures(S.TehranReader));
+        Assert.Equal((0m, (decimal?)null, 0m, 1m), await Figures(S.Submitter));
+        Assert.Equal(0, await Count(S.TehranReader, dataset, """{"field":"caseStatus","op":"eq","value":"completed"}"""));
+        Assert.Equal(1, await Count(S.Submitter, dataset, """{"field":"caseStatus","op":"in","value":["active","completed"]}"""));
+
+        // the rows behind a group of a case column are the report's own list (the records list knows no case column), and an Excel
+        // file of the reader's listing is as masked as their screen
+        var client = await fx.Client("rpt_tehran");
+        // the catalogue offers them as the form's fields, in Persian
+        var offered = (await client.GetJson("/api/reports/catalog"))["datasets"]!.AsArray().Single(d => d!["key"]!.ToString() == dataset)!["fields"]!.AsArray();
+        Assert.Equal(["شمارهٔ پرونده", "وضعیت پرونده", "مرحلهٔ جاری پرونده", "شروع پرونده", "پایان پرونده", "مدت پرونده", "تأخیر پرونده", "وضعیت موعد پرونده",
+            "پایان به‌موقع پرونده"], offered.Where(f => f!["key"]!.ToString().StartsWith("case", StringComparison.Ordinal)).Select(f => f!["label"]!.ToString()));
+        var drill = await client.PostJson("/api/reports/drill-through", new
+        {
+            spec = new { dataset, measures = new[] { new { agg = "count" } }, filters = new { field = "caseStatus", op = "eq", value = "active" } },
+        });
+        Assert.Equal(DrillService.List, drill["target"]!.ToString());
+        // a filter offers the values the viewer reads, never the mask
+        var steps = $"/api/reports/values?dataset={Uri.EscapeDataString(dataset)}&field=caseStep";
+        Assert.Empty((await client.GetJson(steps)).AsArray());
+        Assert.Equal(["بررسی کارشناس"], (await (await fx.Client("rpt_submitter")).GetJson(steps)).AsArray().Select(v => v!["value"]!.ToString()));
+        var xlsx = await client.PostAsJsonAsync("/api/reports/export", new { spec = listing.ToJson(), title = "پرونده‌های درخواست‌ها" });
+        Assert.Equal(HttpStatusCode.OK, xlsx.StatusCode);
+        using var wb = new XLWorkbook(await xlsx.Content.ReadAsStreamAsync());
+        var cells = wb.Worksheets.First().CellsUsed().Select(c => c.GetString()).ToList();
+        Assert.Contains(mask, cells);
+        foreach (var leak in new[] { "CC-1", "CC-2", "بررسی کارشناس", Status("active"), Status("completed") })
+            Assert.DoesNotContain(cells, c => c.Contains(leak, StringComparison.Ordinal));
+    }
+
     private static readonly JsonObject CustomerSchema = JsonNode.Parse("""
         {"components":[
           {"type":"text","key":"name","label":"نام مشتری"},
@@ -866,6 +1267,35 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
 
         // a range on the time of registration is no sensitive value: the narrative is polished as usual
         await admin.PostJson("/api/reports/narrative", new { spec = new { dataset, dimensions = dims, measures, timeRange = new { preset = "last_12_months" } } });
+        Assert.Equal(modelCalls + 1, fx.App.Ai.Requests.Count);
+    }
+
+    [DbFact]
+    public async Task AMeasuresConditionOnASensitiveFieldKeepsTheNarrativeFromTheModel()
+    {
+        // a measure's own condition decides which records it counts, as a filter does: on a sensitive field (also deep in the
+        // condition, or of the second measure only), no fact or title of the report goes to a model
+        var dataset = await Customers("rpt-birth-measure-narrative");
+        var admin = await fx.Client("rpt_admin");
+        var dims = new[] { new { field = "segment" } };
+        var born1986 = JsonNode.Parse("""{"field":"birthDate","op":"between","value":["1986-01-01","1986-12-31"]}""");
+        var retail = JsonNode.Parse("""{"field":"segment","op":"eq","value":"retail"}""");
+        var modelCalls = fx.App.Ai.Requests.Count;
+        foreach (var measures in new[]
+                 {
+                     new object[] { new { agg = "count", filter = born1986 } },
+                     [new { agg = "count" }, new { agg = "count", filter = JsonNode.Parse($$"""{"any":[{{retail!.ToJsonString()}},{"not":{{born1986!.ToJsonString()}}}]}""") }],
+                 })
+        {
+            var narrative = await admin.PostJson("/api/reports/narrative", new { spec = new { dataset, dimensions = dims, measures } });
+            Assert.NotEmpty(narrative["facts"]!.AsArray());
+            Assert.False(narrative["polished"]!.GetValue<bool>());
+            Assert.Contains("محرمانه", narrative["note"]!.ToString());
+        }
+        Assert.Equal(modelCalls, fx.App.Ai.Requests.Count);
+
+        // a measure's condition on a field that is no secret: polished as usual
+        await admin.PostJson("/api/reports/narrative", new { spec = new { dataset, dimensions = dims, measures = new[] { new { agg = "count", filter = retail } } } });
         Assert.Equal(modelCalls + 1, fx.App.Ai.Requests.Count);
     }
 
