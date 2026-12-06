@@ -1,0 +1,66 @@
+{
+  "$comment": "Curated data for the third-party notices scripts/third-party-notices.mjs writes at build time (licenses\\server-packages.txt for the NuGet packages compiled into raval.exe, licenses\\web-packages.txt for wwwroot). 'copyright' is a package's copyright line where its metadata has none, or a less precise one than its own licence file, copied from that licence file at the release the package ships ('source'). 'notice' names a file in this folder with the notices of components inside the package that its licence file adds. The bundled licence texts are the <SPDX id>.txt files of this folder, printed under each package's copyright line. A package without a licence text, or without the copyright line its licence asks to reproduce, fails the build (and the Packaging tests) until it gets one here. 'embedded' lists the files of others compiled into raval.exe as resources (keyed by their path in the server project: the fonts of its PDF files) with their source, licence, copyright line and licence text (a file of this folder); a font in Resources/Fonts without an entry fails the build.",
+  "embedded": {
+    "Resources/Fonts/Vazirmatn-Regular.ttf": {
+      "name": "Vazirmatn Regular, the font of the PDF files raval.exe makes (embedded in each file as a subset)",
+      "version": "33.0.3",
+      "licence": "OFL-1.1",
+      "copyright": "Copyright 2015 The Vazirmatn Project Authors (https://github.com/rastikerdar/vazirmatn)",
+      "source": "fonts/ttf of the npm package vazirmatn 33.0.3, the same files as the web app's (https://github.com/rastikerdar/vazirmatn)",
+      "text": "Vazirmatn-OFL.txt"
+    },
+    "Resources/Fonts/Vazirmatn-Bold.ttf": {
+      "name": "Vazirmatn Bold, the font of the PDF files raval.exe makes (embedded in each file as a subset)",
+      "version": "33.0.3",
+      "licence": "OFL-1.1",
+      "copyright": "Copyright 2015 The Vazirmatn Project Authors (https://github.com/rastikerdar/vazirmatn)",
+      "source": "fonts/ttf of the npm package vazirmatn 33.0.3, the same files as the web app's (https://github.com/rastikerdar/vazirmatn)",
+      "text": "Vazirmatn-OFL.txt"
+    }
+  },
+  "nuget": {
+    "Acornima": {
+      "copyright": "Copyright (c) Adam Simon. All rights reserved.",
+      "source": "https://github.com/adams85/acornima/blob/6261d94091f18d6ab31eebc149916b6ba070d427/LICENSE"
+    },
+    "ClosedXML": {
+      "copyright": "Copyright (c) 2016 ClosedXML",
+      "source": "https://github.com/ClosedXML/ClosedXML/blob/b4ebe47bd3ecebf8480dea7422188d16b35b9d9a/LICENSE"
+    },
+    "ClosedXML.Parser": {
+      "copyright": "Copyright (c) 2023, Jan Havlíček",
+      "source": "https://github.com/ClosedXML/ClosedXML.Parser/blob/658973aeedc2fe289e0ccba2bb9959f67692ded5/LICENSE.txt"
+    },
+    "ExcelNumberFormat": {
+      "copyright": "Copyright (c) 2017 andersnm",
+      "source": "https://github.com/andersnm/ExcelNumberFormat/blob/v1.1.0/LICENSE"
+    },
+    "Jint": {
+      "copyright": "Copyright (c) 2013, Sebastien Ros. All rights reserved.",
+      "source": "https://github.com/sebastienros/jint/blob/3670c1bdad156f150bee7f1b397c6e02a1927e70/LICENSE.txt"
+    },
+    "PdfPig": {
+      "notice": "nuget/PdfPig-NOTICE.txt",
+      "source": "https://github.com/UglyToad/PdfPig/blob/a7bb35662bbbf405efddad50aedc9bcdcf515afc/LICENSE"
+    },
+    "QRCoder": {
+      "copyright": "Copyright (c) 2013-2018 Raffael Herrmann",
+      "source": "https://github.com/codebude/QRCoder/blob/v1.6.0/LICENSE.txt"
+    }
+  },
+  "npm": {
+    "@ant-design/icons-svg": {
+      "copyright": "Copyright (c) 2018-present Ant UED, https://xtech.antfin.com/",
+      "source": "https://github.com/ant-design/ant-design-icons/blob/master/LICENSE"
+    }
+  },
+  "data": {
+    "public/maps/iran-provinces.json": {
+      "name": "Natural Earth 1:10m Cultural Vectors, Admin 1 - States, Provinces: Iran's 31 provinces, simplified, with Greater and Lesser Tunb, which it leaves out, traced from NASA's SRTM 1 arc-second elevations (web/scripts/iran-map.py)",
+      "version": "natural-earth-vector 5.2.0-pre; SRTMGL1 v003, tile N26E055",
+      "licence": "Public domain",
+      "source": "https://github.com/nvkelso/natural-earth-vector/blob/master/geojson/ne_10m_admin_1_states_provinces.geojson; https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003",
+      "text": "iran-provinces-map.txt"
+    }
+  }
+}

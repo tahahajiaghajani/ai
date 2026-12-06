@@ -1,0 +1,111 @@
+/* Reports, dashboards and infographics (module reports). Text uses text inks, never series colours. */
+.rpt-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.rpt-kpi { background: #fff; border: 1px solid #eef0f3; border-top: 3px solid #257de0; border-radius: 8px; padding: 12px 14px; min-width: 0; }
+.rpt-kpi-label { color: rgba(0, 0, 0, 0.55); font-size: 13px; }
+.rpt-kpi-value { font-size: 26px; font-weight: 600; color: #1f2937; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rpt-kpi-delta { font-size: 12px; color: #374151; }
+.rpt-kpi-goal { font-size: 12px; color: #374151; }
+/* where a value stands against its goal (text stays dark on the light status colours) */
+.rpt-kpi-good { background: #f1fbf3; }
+.rpt-kpi-warning { background: #fffaeb; }
+.rpt-kpi-critical { background: #fdf2f2; }
+.ant-table-wrapper .ant-table-tbody > tr > td.rpt-cell-good { background: #d4f2d9; }
+.ant-table-wrapper .ant-table-tbody > tr > td.rpt-cell-warning { background: #fdebb3; }
+.ant-table-wrapper .ant-table-tbody > tr > td.rpt-cell-critical { background: #f8cfcf; }
+
+.rpt-narrative { background: #f8fafc; border: 1px solid #eef0f3; border-radius: 8px; padding: 10px 14px; line-height: 2; }
+.rpt-narrative ul { margin: 0; padding-inline-start: 18px; }
+.rpt-understood { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.rpt-ask textarea { font-size: 15px; }
+.rpt-chart-card .ant-card-body { padding: 12px 16px; }
+.rpt-map-note { display: block; font-size: 12px; margin-top: 4px; }
+/* «سری‌ها»: a measure per row, its mark and its axis */
+.rpt-series { display: flex; flex-direction: column; gap: 8px; }
+.rpt-series-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rpt-series-label { width: 140px; }
+.rpt-example { cursor: pointer; }
+/* drill («جزئیات»): a group that opens its details, the levels opened, and what a level offers */
+.rpt-clickable { cursor: pointer; }
+.rpt-drill-crumbs { margin-bottom: 8px; }
+.rpt-drill-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+
+/* dashboards */
+.rpt-widget .ant-card-head { min-height: 44px; }
+.rpt-widget-text { white-space: pre-wrap; line-height: 2; }
+
+/* infographic: a printed page — accent band, big tiles, charts with their sentences */
+.rpt-infographic { --rpt-accent: #257de0; --rpt-soft: #eef5fd; background: #fff; border-radius: 12px; padding: 0 0 20px; border: 1px solid #eef0f3; }
+.rpt-infographic.theme-green { --rpt-accent: #008a17; --rpt-soft: #ecf7ee; }
+.rpt-infographic.theme-violet { --rpt-accent: #6a4ce2; --rpt-soft: #f1eefc; }
+.rpt-infographic.theme-orange { --rpt-accent: #e76624; --rpt-soft: #fdf1ea; }
+.rpt-infographic.theme-gray { --rpt-accent: #475569; --rpt-soft: #f1f5f9; }
+.rpt-infographic-head { background: var(--rpt-accent); color: #fff; padding: 22px 24px; border-radius: 12px 12px 0 0; margin-bottom: 16px; }
+.rpt-infographic-head h2 { color: #fff; margin: 0; font-size: 24px; }
+.rpt-infographic-head .sub { opacity: 0.9; margin-top: 4px; }
+.rpt-infographic .rpt-kpi { border-top-color: var(--rpt-accent); background: var(--rpt-soft); border-color: transparent; }
+.rpt-infographic .rpt-kpi-value { font-size: 32px; }
+.rpt-infographic .rpt-body { padding: 0 20px; }
+.rpt-infographic .rpt-widget { border-color: transparent; background: transparent; }
+.rpt-infographic .rpt-widget .ant-card-head { border-bottom: 2px solid var(--rpt-soft); }
+.rpt-infographic .rpt-narrative { background: var(--rpt-soft); border-color: transparent; }
+.rpt-infographic-foot { font-size: 12px; padding: 12px 20px 0; margin: 0 !important; }
+/* on a fixed canvas (A4 either way, 16:9): the page itself — what does not fit is cut, as on paper (the editor warns) */
+.rpt-canvas-scroll { overflow-x: auto; }
+.rpt-infographic.rpt-canvas { display: flex; flex-direction: column; overflow: hidden; box-sizing: border-box; margin-inline: auto; padding-bottom: 12px; }
+.rpt-canvas .rpt-body { flex: 1; min-height: 0; overflow: hidden; }
+.rpt-canvas .rpt-infographic-head { padding: 18px 22px; }
+
+/* an infographic's numbers (Infographic.tsx): a number with its icon, a pictogram, a pair, a sentence with numbers */
+.rpt-figure { height: 100%; }
+.rpt-figure-title { font-weight: 600; color: #1f2937; margin-bottom: 8px; }
+.rpt-figure-preview { background: #f8fafc; border: 1px dashed #d1d5db; border-radius: 8px; padding: 12px; margin-bottom: 16px; }
+.rpt-stat { display: flex; align-items: center; gap: 14px; padding: 14px 16px; border-radius: 10px; background: var(--rpt-soft, #eef5fd); min-width: 0; }
+.rpt-stat-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 52px; height: 52px; border-radius: 50%; background: var(--rpt-accent, #257de0); color: #fff; font-size: 26px; }
+.rpt-stat-body { min-width: 0; }
+.rpt-stat-value { font-size: 30px; font-weight: 700; color: #1f2937; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rpt-stat-label { color: #374151; font-size: 13px; }
+.rpt-stat-delta { color: #374151; font-size: 12px; }
+.rpt-pictogram-icons { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; max-width: 300px; font-size: 22px; line-height: 1; }
+.rpt-pictogram-icons.rpt-pictogram-50, .rpt-pictogram-icons.rpt-pictogram-100 { font-size: 16px; max-width: 240px; }
+.rpt-pictogram-icons .on { color: var(--rpt-accent, #257de0); }
+.rpt-pictogram-icons .off { color: #d1d5db; }
+.rpt-pictogram-caption { margin-top: 10px; color: #374151; }
+.rpt-pictogram-caption b { font-size: 20px; color: #1f2937; }
+.rpt-compare { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; text-align: center; }
+.rpt-compare-side { padding: 10px 8px; border-radius: 10px; background: var(--rpt-soft, #eef5fd); min-width: 0; }
+.rpt-compare-value { font-size: 26px; font-weight: 700; color: #1f2937; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rpt-compare-label { font-size: 13px; color: #374151; }
+.rpt-compare-vs { font-size: 12px; color: rgba(0, 0, 0, 0.55); }
+.rpt-compare-sentence { margin-top: 8px; text-align: center; color: #374151; }
+.rpt-callout { border-inline-start: 4px solid var(--rpt-accent, #257de0); background: var(--rpt-soft, #eef5fd); border-radius: 8px; padding: 12px 16px; }
+.rpt-callout p { margin: 0; font-size: 15px; line-height: 2; color: #1f2937; }
+.rpt-callout p b { font-size: 1.15em; }
+.rpt-placeholders .ltr { margin-inline-start: 4px; opacity: 0.7; }
+
+/* process analysis */
+.rpt-variant-step { display: inline-flex; align-items: center; gap: 4px; }
+.rpt-risk-breached { color: #dc3c3d; }
+
+/* a report or widget whose data may not leave the screen («خروجی و چاپ») prints as this notice only */
+.rpt-print-refused { display: none; margin: 12px 0; padding: 16px; border: 1px dashed #9ca3af; border-radius: 8px; color: #374151; text-align: center; }
+/* a dashboard's title and period on paper and in its image (on screen its page header shows them) */
+.rpt-print-title { display: none; margin-bottom: 12px; }
+.rpt-print-title h2 { margin: 0 0 4px; font-size: 20px; }
+
+/* the image of a card or a dashboard (charts/snapshot.ts) shows what its print shows */
+.rpt-snapshot .no-print, .rpt-snapshot .rpt-no-export, .rpt-snapshot .ant-tabs-nav, .rpt-snapshot .ant-pagination { display: none !important; }
+.rpt-snapshot .rpt-print-refused, .rpt-snapshot .rpt-print-title { display: block; }
+
+@media print {
+  .rpt-no-export { display: none !important; }
+  .rpt-print-refused, .rpt-print-title { display: block; }
+  .rpt-infographic { border: 0; }
+  .rpt-canvas-scroll { overflow: visible; }
+  .rpt-infographic.rpt-canvas { border-radius: 0; margin: 0; }
+  .rpt-canvas .rpt-infographic-head { border-radius: 0; }
+  .rpt-infographic .rpt-stat, .rpt-infographic .rpt-callout, .rpt-infographic .rpt-compare-side, .rpt-infographic-head { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .rpt-widget { break-inside: avoid; page-break-inside: avoid; }
+  .ant-card { break-inside: avoid; }
+  .ant-tabs-nav, .ant-pagination { display: none !important; }
+  body { background: #fff !important; }
+}

@@ -1,0 +1,282 @@
+using System.Diagnostics;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Dapper;
+using Raval.App;
+using Raval.Core.Access;
+using Raval.Core.Audit;
+using Raval.Core.Auth;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Jobs;
+using Raval.Core.Modules;
+using Raval.Core.Persian;
+using Raval.Core.Realtime;
+using Raval.Core.Settings;
+using Raval.Modules.Identity;
+
+namespace Raval.Modules.Admin;
+
+/// <summary>
+/// Backups: a custom-format dump of the database (pg_dump -Fc from raval.json db.pgBinDir, else pg_dump on PATH,
+/// password through PGPASSWORD) plus an add-only mirror of the content-addressed file store, a manifest per dump,
+/// retention of old dumps (BackupSettings.KeepDays, the newest good one always stays) and a status row per run.
+/// Restore is the installer's `raval restore &lt;file&gt;` (it stops the service). A dump holds the stored secrets
+/// encrypted and never the master key: the manifest and the row name the key (<see cref="MasterKeyEscrow.KeyIdOf"/>),
+/// and on other hardware the restore needs that key's escrow (<see cref="KeyEscrowService"/>).
+/// </summary>
+public sealed class BackupService(Db db, RavalOptions options, SettingsService settings, AuditService audit, PrincipalDirectory directory,
+    IServiceScopeFactory scopes, ILogger<BackupService> log)
+{
+    public string Folder(BackupSettings s) => string.IsNullOrWhiteSpace(s.Path) ? options.BackupsDir : s.Path!.Trim();
+
+    public static string PgDumpPath(RavalOptions o) =>
+        string.IsNullOrWhiteSpace(o.Db.PgBinDir) ? "pg_dump" : Path.Combine(o.Db.PgBinDir!, OperatingSystem.IsWindows() ? "pg_dump.exe" : "pg_dump");
+
+    public async Task<JsonObject> Run(string kind, Guid? by, Guid? jobId, CancellationToken ct)
+    {
+        var s = await settings.Get<BackupSettings>(ct);
+        var folder = Folder(s);
+        Directory.CreateDirectory(folder);
+        var id = Uuid7.New();
+        var local = Jalali.ToTehran(DateTime.UtcNow);
+        var (jy, jm, jd) = Jalali.Parts(DateTime.UtcNow);
+        var name = $"raval-{jy:0000}{jm:00}{jd:00}-{local:HHmmss}.dump";
+        var path = Path.Combine(folder, name);
+        var partial = path + ".partial";
+        var keyId = MasterKeyEscrow.KeyIdOf(options.Security.MasterKey);
+        await db.Exec("""
+            insert into core.backups (id, kind, status, file_name, directory, created_by, job_id, key_id)
+            values (@id, @kind, 'running', @name, @folder, @by, @jobId, @keyId)
+            """, new { id, kind, name, folder, by, jobId, keyId }, ct);
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            await Dump(partial, ct);
+            File.Move(partial, path, overwrite: true);
+            var size = new FileInfo(path).Length;
+            var (copied, bytes, total) = MirrorBlobs(Path.Combine(folder, "blobs"), ct);
+            var manifest = new JsonObject
+            {
+                ["app"] = AppInfo.NameEn, ["version"] = AppInfo.Version, ["database"] = options.Db.Database, ["file"] = name, ["size"] = size,
+                ["createdAt"] = DateTime.UtcNow.ToString("O"), ["jalali"] = Jalali.Format(DateTime.UtcNow, true), ["blobs"] = total, ["kind"] = kind,
+                // the master key its stored secrets need: `raval restore` compares it with the server's and with an escrow's
+                ["keyId"] = keyId,
+                ["restore"] = $"raval restore \"{path}\"",
+            };
+            await File.WriteAllTextAsync(Path.ChangeExtension(path, ".json"), manifest.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), ct);
+            await db.Exec("""
+                update core.backups set status = 'ok', finished_at = now(), size_bytes = @size, blobs_copied = @copied, blobs_bytes = @bytes, duration_ms = @ms where id = @id
+                """, new { id, size, copied, bytes, ms = (int)sw.ElapsedMilliseconds }, ct);
+            var removed = await Prune(s, folder, ct);
+            await audit.Log(UserContext.System(), "backup.completed", "backup", id.ToString(), new { name, size, copied, kind, by, removed }, ct: ct);
+            return new JsonObject { ["id"] = id.ToString(), ["file"] = name, ["size"] = size, ["blobsCopied"] = copied, ["removed"] = removed, ["ms"] = sw.ElapsedMilliseconds };
+        }
+        catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            try { if (File.Exists(partial)) File.Delete(partial); } catch { }
+            var error = e.Message.Length > 2000 ? e.Message[^2000..] : e.Message;
+            await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = @error, duration_ms = @ms where id = @id",
+                new { id, error, ms = (int)sw.ElapsedMilliseconds }, CancellationToken.None);
+            await audit.Log(UserContext.System(), "backup.failed", "backup", id.ToString(), new { error, kind }, ct: CancellationToken.None);
+            await Alert(error, CancellationToken.None);
+            throw new BackupFailedException(error, e);
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (File.Exists(partial)) File.Delete(partial); } catch { }
+            await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = 'لغو شد.' where id = @id", new { id }, CancellationToken.None);
+            throw;
+        }
+    }
+
+    private async Task Dump(string file, CancellationToken ct)
+    {
+        var o = options.Db;
+        var psi = new ProcessStartInfo(PgDumpPath(options))
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
+        };
+        foreach (var a in new[] { "--format=custom", "--compress=6", "--no-password", "--host", o.Host, "--port", o.Port.ToString(), "--username", o.Username,
+                     "--dbname", o.Database, "--file", file })
+            psi.ArgumentList.Add(a);
+        psi.Environment["PGPASSWORD"] = o.Password ?? "";
+        psi.Environment["PGCONNECT_TIMEOUT"] = "15";
+        psi.Environment["PGAPPNAME"] = "raval-backup";
+        Process process;
+        try { process = Process.Start(psi) ?? throw new InvalidOperationException("pg_dump اجرا نشد."); }
+        catch (System.ComponentModel.Win32Exception e)
+        {
+            throw new InvalidOperationException($"pg_dump پیدا نشد ({psi.FileName}); مسیر db.pgBinDir را در raval.json تنظیم کنید.", e);
+        }
+        using (process)
+        {
+            var stderr = process.StandardError.ReadToEndAsync(ct);
+            _ = process.StandardOutput.ReadToEndAsync(ct);
+            try { await process.WaitForExitAsync(ct); }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(entireProcessTree: true); } catch { }
+                throw;
+            }
+            var err = (await stderr).Trim();
+            if (process.ExitCode != 0) throw new InvalidOperationException($"pg_dump با کد {process.ExitCode} پایان یافت: {err}");
+            if (!File.Exists(file) || new FileInfo(file).Length == 0) throw new InvalidOperationException("فایل پشتیبان ساخته نشد.");
+        }
+    }
+
+    /// <summary>Copies files the mirror does not have yet (content-addressed: a file never changes once written).</summary>
+    private (int Copied, long Bytes, int Total) MirrorBlobs(string target, CancellationToken ct)
+    {
+        var source = options.BlobsDir;
+        if (!Directory.Exists(source)) return (0, 0, 0);
+        int copied = 0, total = 0;
+        long bytes = 0;
+        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+        {
+            ct.ThrowIfCancellationRequested();
+            total++;
+            var rel = Path.GetRelativePath(source, file);
+            var dest = Path.Combine(target, rel);
+            var info = new FileInfo(file);
+            if (File.Exists(dest) && new FileInfo(dest).Length == info.Length) continue;
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            File.Copy(file, dest + ".partial", overwrite: true);
+            File.Move(dest + ".partial", dest, overwrite: true);
+            copied++;
+            bytes += info.Length;
+        }
+        return (copied, bytes, total);
+    }
+
+    /// <summary>Removes dumps older than KeepDays; the newest successful dump always stays.</summary>
+    private async Task<int> Prune(BackupSettings s, string folder, CancellationToken ct)
+    {
+        if (s.KeepDays <= 0) return 0;
+        var newest = await db.Scalar<Guid?>("select id from core.backups where status = 'ok' order by started_at desc, id desc limit 1", ct: ct);
+        var old = (await db.Query<(Guid Id, string? Directory, string? FileName)>("""
+            select id, directory, file_name from core.backups
+            where status = 'ok' and started_at < now() - make_interval(days => @days) and id is distinct from @newest
+            """, new { days = s.KeepDays, newest }, ct)).ToList();
+        var removed = 0;
+        foreach (var b in old)
+        {
+            try
+            {
+                var file = Path.Combine(b.Directory ?? folder, b.FileName ?? "");
+                if (File.Exists(file)) File.Delete(file);
+                var manifest = Path.ChangeExtension(file, ".json");
+                if (File.Exists(manifest)) File.Delete(manifest);
+                await db.Exec("update core.backups set status = 'deleted' where id = @id", new { id = b.Id }, ct);
+                removed++;
+            }
+            catch (Exception e) { log.LogWarning(e, "could not remove old backup {File}", b.FileName); }
+        }
+        // stray dumps left by a crash
+        foreach (var partial in Directory.EnumerateFiles(folder, "*.partial"))
+            try { if (File.GetLastWriteTimeUtc(partial) < DateTime.UtcNow.AddDays(-1)) File.Delete(partial); } catch { }
+        return removed;
+    }
+
+    private async Task Alert(string error, CancellationToken ct)
+    {
+        try
+        {
+            using var scope = scopes.CreateScope();
+            var notifier = scope.ServiceProvider.GetRequiredService<Notifier>();
+            var people = await directory.GlobalHolders(Perm.ManageBackups, 20, ct);
+            await db.Tx(async (c, tx) =>
+            {
+                foreach (var u in people)
+                    await notifier.Add(tx, Notice.Of(u, "backup.failed", "پشتیبان‌گیری ناموفق بود", error.Length > 300 ? error[..300] : error, "/admin/ops?tab=backup"), ct);
+            }, ct);
+            await notifier.Flush();
+        }
+        catch (Exception e) { log.LogWarning(e, "backup alert failed"); }
+    }
+
+    public async Task Delete(UserContext who, Guid id, CancellationToken ct)
+    {
+        var b = await db.One<(Guid Id, string? Directory, string? FileName, string Status)>("select id, directory, file_name, status from core.backups where id = @id", new { id }, ct);
+        if (b.Id == Guid.Empty) throw ApiException.NotFound();
+        if (b.Status == "running") throw ApiException.Conflict("این پشتیبان در حال ساخت است.");
+        var file = Path.Combine(b.Directory ?? "", b.FileName ?? "");
+        if (b.FileName is not null && File.Exists(file)) File.Delete(file);
+        if (b.FileName is not null && File.Exists(Path.ChangeExtension(file, ".json"))) File.Delete(Path.ChangeExtension(file, ".json"));
+        await db.Exec("update core.backups set status = 'deleted' where id = @id", new { id }, ct);
+        await audit.Log(who, "backup.deleted", "backup", id.ToString(), new { b.FileName }, ct: ct);
+    }
+
+    public static void Map(IEndpointRouteBuilder api)
+    {
+        var g = api.Group("/admin/backups", "admin");
+        g.MapGet("/", async (UserContext who, AccessService access, Db db, SettingsService settings, BackupService backups, RavalOptions options, CancellationToken ct) =>
+        {
+            await access.DemandAny(who, ct, Perm.ManageBackups, Perm.ViewSystemHealth);
+            var s = await settings.Get<BackupSettings>(ct);
+            var folder = backups.Folder(s);
+            var items = await db.Rows("""
+                select b.id, b.kind, b.status, b.started_at, b.finished_at, b.file_name, b.directory, b.size_bytes, b.blobs_copied, b.blobs_bytes, b.duration_ms,
+                       b.error, u.display_name as created_by_name
+                from core.backups b left join iam.users u on u.id = b.created_by order by b.started_at desc, b.id desc limit 200
+                """, ct: ct);
+            foreach (var i in items)
+                i["exists"] = i["fileName"] is { } f && i["directory"] is { } d && File.Exists(Path.Combine(d.GetValue<string>(), f.GetValue<string>()));
+            long? free = null;
+            try { Directory.CreateDirectory(folder); free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace; } catch { }
+            // the key the backups need on other hardware, and whether it has an escrow
+            var keyId = MasterKeyEscrow.KeyIdOf(options.Security.MasterKey);
+            var keyEscrowed = keyId is not null && await db.Scalar<bool>("select exists(select 1 from core.key_escrows where key_id = @keyId)", new { keyId }, ct);
+            return Results.Ok(new { folder, freeBytes = free, pgDump = PgDumpPath(options), keyId, keyEscrowed, items });
+        });
+        g.MapPost("/run", async (UserContext who, AccessService access, JobQueue queue, AuditService audit, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageBackups, ct);
+            var job = await queue.Enqueue(Lanes.System, BackupJob.KindName, new { manual = true, by = who.Id },
+                new EnqueueOptions(Priority: 10, OwnerId: who.Id, DedupeKey: "backup-manual", MaxAttempts: 1), ct: ct);
+            await audit.Log(who, "backup.requested", "backup", job.ToString(), ct: ct);
+            return Results.Ok(new { jobId = job });
+        });
+        g.MapDelete("/{id:guid}", async (Guid id, UserContext who, AccessService access, BackupService backups, CancellationToken ct) =>
+        {
+            await access.DemandGlobal(who, Perm.ManageBackups, ct);
+            await backups.Delete(who, id, ct);
+            return Results.Ok(new { ok = true });
+        });
+    }
+}
+
+public sealed class BackupFailedException(string message, Exception inner) : Exception(message, inner);
+
+/// <summary>Nightly at BackupSettings.At (Tehran time) and on demand ("back up now").</summary>
+public sealed class BackupJob(BackupService backups, SettingsService settings, Db db) : IJobHandler
+{
+    public const string KindName = "admin.backup";
+    public string Kind => KindName;
+    public string Lane => Lanes.System;
+    /// <summary>A large database and the first copy of the files to a network share take hours.</summary>
+    public TimeSpan? TimeLimit => TimeSpan.FromHours(12);
+    /// <summary>Who asked and what was written: the operator's own data.</summary>
+    public IReadOnlyCollection<string> ShownFields => [JobData.All];
+
+    public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
+    {
+        var manual = job.Get("manual", false);
+        if (!manual)
+        {
+            var s = await settings.Get<BackupSettings>(ct);
+            if (!s.Enabled) return JobOutcome.Done(new JsonObject { ["skipped"] = "disabled" });
+            // a fresh installation (no accounts yet) has nothing to protect; the next night backs it up
+            if (!await db.Scalar<bool>("select exists(select 1 from iam.users where deleted_at is null)", ct: ct))
+                return JobOutcome.Done(new JsonObject { ["skipped"] = "empty" });
+            // the scheduler catches up a missed night; a recent good backup is enough
+            if (await db.Scalar<bool>("select exists(select 1 from core.backups where status = 'ok' and started_at > now() - interval '20 hours')", ct: ct))
+                return JobOutcome.Done(new JsonObject { ["skipped"] = "recent" });
+        }
+        try
+        {
+            return JobOutcome.Done(await backups.Run(manual ? "manual" : "scheduled", job.Get<Guid?>("by", null), job.Id, ct));
+        }
+        catch (BackupFailedException e) { return manual ? JobOutcome.Fail(e.Message) : JobOutcome.Retry(e.Message, TimeSpan.FromMinutes(15)); }
+    }
+}

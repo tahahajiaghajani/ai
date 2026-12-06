@@ -1,0 +1,67 @@
+/* Board, calendar and timeline layouts of the records page (modules/forms/views). Logical properties: the page is RTL. */
+.rv-loading { padding: 40px; text-align: center; }
+.rv-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.rv-dragging { opacity: 0.45; }
+.rv-card:focus-visible, .rv-event:focus-visible, .rv-bar:focus-visible { outline: 2px solid #1f4e8c; outline-offset: 2px; }
+
+/* board */
+.rv-board-scroll { overflow-x: auto; padding-bottom: 8px; }
+.rv-board { display: grid; gap: 8px; align-items: start; }
+.rv-col-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 10px; background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; }
+.rv-col-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* a status of the form's workflow: its colour on top */
+.rv-col-head.rv-col-status { border-block-start-width: 3px; }
+.rv-lane-head { padding: 6px 10px; margin-top: 6px; font-weight: 600; background: #eef2f7; border-radius: 6px; }
+.rv-cell { min-height: 72px; padding: 6px; background: #eceff3; border: 1px dashed transparent; border-radius: 8px; display: flex; flex-direction: column; gap: 6px; }
+.rv-cell.rv-drop { border-color: #1f4e8c; background: #e6f0ff; }
+.rv-cell.rv-nodrop { opacity: 0.7; }
+.rv-col-head.rv-wip-over { border-color: #ff4d4f; background: #fff1f0; color: #a8071a; }
+.rv-cell.rv-wip-over { background: #fff1f0; border-color: #ffa39e; border-style: solid; }
+.rv-card { position: relative; background: #fff; border: 1px solid #e5e7eb; border-inline-start: 4px solid #d9d9d9; border-radius: 6px; padding: 8px 10px; cursor: pointer; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04); }
+.rv-card.rv-movable { cursor: grab; }
+.rv-card-title { font-weight: 600; padding-inline-end: 24px; word-break: break-word; }
+.rv-card-number { display: block; font-size: 12px; color: rgba(0, 0, 0, 0.45); text-align: end; }
+.rv-card-field { font-size: 12px; margin-top: 2px; word-break: break-word; }
+.rv-card-menu { position: absolute; top: 4px; inset-inline-end: 4px; }
+.rv-col-tools { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+/* several cards chosen for a bulk change: the checkbox shows on hover and focus, on every card while some are chosen */
+.rv-card.rv-selectable { padding-inline-start: 32px; }
+.rv-card-check { position: absolute; top: 7px; inset-inline-start: 9px; opacity: 0; transition: opacity 0.1s; }
+.rv-card:hover .rv-card-check, .rv-card:focus-within .rv-card-check, .rv-card:focus .rv-card-check, .rv-choosing .rv-card-check, .rv-card.rv-chosen .rv-card-check { opacity: 1; }
+.rv-card.rv-chosen { background: #e6f0ff; border-color: #1f4e8c; }
+
+/* calendar */
+.rv-cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border-top: 1px solid #e5e7eb; border-inline-start: 1px solid #e5e7eb; background: #fff; }
+.rv-cal-head { padding: 6px; text-align: center; font-weight: 600; background: #fafafa; border-bottom: 1px solid #e5e7eb; border-inline-end: 1px solid #e5e7eb; }
+.rv-day { min-height: 110px; padding: 4px; border-bottom: 1px solid #e5e7eb; border-inline-end: 1px solid #e5e7eb; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.rv-day-week { min-height: 360px; }
+.rv-day.rv-out { background: #fafafa; color: rgba(0, 0, 0, 0.35); }
+.rv-day.rv-drop { background: #e6f0ff; }
+.rv-day-num { align-self: flex-start; font-size: 12px; padding: 0 4px; }
+.rv-day.rv-today .rv-day-num { background: #1f4e8c; color: #fff; border-radius: 10px; padding: 0 6px; }
+.rv-friday { color: #cf1322; }
+.rv-event { font-size: 12px; padding: 2px 6px; background: #f0f5ff; border-inline-start: 3px solid #1f4e8c; border-radius: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; color: rgba(0, 0, 0, 0.88); }
+.rv-event.rv-movable { cursor: grab; }
+.rv-day-more { display: flex; flex-direction: column; gap: 3px; max-width: 260px; }
+.rv-more { padding: 0; height: auto; font-size: 12px; align-self: flex-start; }
+
+/* timeline */
+.rv-tl-scroll { overflow-x: auto; background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; }
+.rv-tl { display: inline-block; min-width: 100%; }
+.rv-tl-row { display: flex; min-height: 34px; border-bottom: 1px solid #f0f0f0; }
+.rv-tl-label { position: sticky; inset-inline-start: 0; z-index: 3; flex: none; width: 220px; padding: 6px 10px; background: #fff; border-inline-end: 1px solid #e5e7eb; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rv-tl-name { cursor: pointer; }
+.rv-tl-name:hover { color: #1f4e8c; }
+.rv-tl-scale, .rv-tl-scale .rv-tl-label { background: #fafafa; min-height: 28px; }
+.rv-tl-corner { font-weight: 600; }
+.rv-tl-strip { position: relative; flex: none; }
+.rv-tl-days { background-image: linear-gradient(to left, #f0f0f0 1px, transparent 1px); background-position: right top; }
+.rv-tl-seg { position: absolute; top: 0; bottom: 0; padding: 5px 4px; font-size: 12px; border-inline-start: 1px solid #e5e7eb; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.rv-tl-section, .rv-tl-section .rv-tl-label { background: #f5f7fa; font-weight: 600; }
+.rv-tl-today { position: absolute; top: 0; bottom: 0; width: 2px; background: #ff4d4f; z-index: 2; pointer-events: none; }
+.rv-bar { position: absolute; top: 6px; height: 22px; border-radius: 4px; background: #4a7bbf; color: #fff; font-size: 12px; display: flex; align-items: center; z-index: 1; cursor: pointer; user-select: none; touch-action: none; }
+.rv-bar.rv-movable { cursor: grab; }
+.rv-bar.rv-dragging { opacity: 0.85; cursor: grabbing; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25); }
+.rv-bar-text { flex: 1; min-width: 0; padding: 0 6px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.rv-bar-handle { flex: none; width: 6px; align-self: stretch; cursor: ew-resize; background: rgba(255, 255, 255, 0.35); }
+.rv-tl-empty { padding: 24px 0; }
