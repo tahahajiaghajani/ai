@@ -341,7 +341,9 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
   as two saves would be. A refusal is a 422 whose title is the Persian reason and whose `errors` name the status field (a
   required field: that field) — the bulk report, the import's row errors and a rule run's error carry the same text.
   The current published version's workflow applies to records of every version; a field closed (sensitive/hidden)
-  in the record's version reads as empty there.
+  in the record's version reads as empty there, and a status a later version added is no option of the status field of
+  an earlier one: its records are not offered transitions to it, and a save asking for it is refused («وضعیت «…» در
+  نسخه‌ای از فرم که این رکورد با آن ثبت شده است وجود ندارد.»).
 - **`$resolvedAt`** (`forms.records.resolved_at`, «تاریخ انجام»): set when the status enters a «انجام‌شده» status,
   cleared when it leaves the category; a system field of lists, RQL, views, exports, conditions and automation.
 - **Who reads the definition:** the schema served to people who do not design the form (without ManageLists: the

@@ -328,4 +328,40 @@ public class WorkflowReviewTests(AutomationTestApp app) : IClassFixture<Automati
         (status, title, _) = await Refusal(await Patch(w.Admin, form, caseRecord, new { state = "review" }, 1));
         Assert.Equal((403, "«وضعیت» در مرحلهٔ جاری پروندهٔ این رکورد قابل تغییر نیست."), (status, title));
     }
+
+    // ------------------------------------------------------------------------------------------ 5. statuses of later versions
+
+    private static async Task Republish(HttpClient admin, Guid form, JsonNode schema)
+    {
+        var detail = await admin.GetJson($"/api/forms/{form}");
+        await admin.PutJson($"/api/forms/{form}", new { schema, rev = detail["draftRev"]!.GetValue<int>() });
+        await admin.PostJson($"/api/forms/{form}/publish", new { note = "نسخهٔ تازه" });
+    }
+
+    [DbFact]
+    public async Task ARecordOfAnEarlierVersionIsOfferedOnlyTheStatusesItsVersionHas()
+    {
+        var (w, form, approvers) = await Setup();
+        var old = await AutomationWorld.Record(w.Clerk, form, new { title = "قدیمی", amount = 10 });
+        // version 2: a status «ارجاع‌شده» and a transition to it
+        var v2 = JsonNode.Parse(Schema(approvers, extraTransitions: """,{"id":"escalate","label":"ارجاع","from":["registered"],"to":"escalated"}"""))!;
+        v2["components"]!.AsArray().Single(c => Str(c!["key"]) == "state")!["options"]!.AsArray()
+            .Add(JsonNode.Parse("""{"value":"escalated","label":"ارجاع‌شده"}"""));
+        await Republish(w.Admin, form, v2);
+        var fresh = await AutomationWorld.Record(w.Clerk, form, new { title = "تازه", amount = 10 });
+
+        // the record of version 1 keeps its version's statuses: the new one is not offered, and asked for the reason is told
+        Assert.Equal(["submit"], await Offered(w.Clerk, form, old));
+        Assert.Equal(["submit"], await OnTheBoard(w.Clerk, form, old));
+        var (status, title, errors) = await Refusal(await Patch(w.Clerk, form, old, new { state = "escalated" }, 1));
+        Assert.Equal(422, status);
+        Assert.Equal("وضعیت «ارجاع‌شده» در نسخه‌ای از فرم که این رکورد با آن ثبت شده است وجود ندارد.", title);
+        Assert.Equal(title, Str(errors!["state"]![0]));
+        Assert.Equal("registered", (await Stored(old)).State);
+        // a record of version 2 takes it
+        Assert.Equal(["submit", "escalate"], await Offered(w.Clerk, form, fresh));
+        Assert.Equal(["submit", "escalate"], await OnTheBoard(w.Clerk, form, fresh));
+        await AutomationWorld.Update(w.Clerk, form, fresh, new { state = "escalated" });
+        Assert.Equal("escalated", (await Stored(fresh)).State);
+    }
 }

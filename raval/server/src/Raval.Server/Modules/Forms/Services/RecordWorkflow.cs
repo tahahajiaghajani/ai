@@ -83,6 +83,9 @@ public static class RecordWorkflow
         if (from == to) return (null, null);
         if (wf.Find(from, to) is not { } t)
             return (null, Refuse($"گذار از «{wf.Label(from)}» به «{target.Label}» در گردش کار این فرم تعریف نشده است."));
+        // the record keeps its version's fields: a status a later version added is no option of its status field there
+        if (!Holds(schema.Field(key)!, to))
+            return (null, Refuse($"وضعیت «{target.Label}» در نسخه‌ای از فرم که این رکورد با آن ثبت شده است وجود ندارد."));
         var eval = (await Evaluator.For(db, access, who, current, ct))!;
         await eval.Prepare([existing], ct);
         if (eval.Refusal(t, existing, schema) is { } why) return (null, Refuse(why));
@@ -103,6 +106,11 @@ public static class RecordWorkflow
         var isDone = target.Category == "done";
         return (new WorkflowStep(t, wasDone == isDone ? null : isDone), null);
     }
+
+    /// <summary>Whether the status field of a record's version can hold a status: one of its options there (a status a
+    /// later version added is none of them), as the save checks the value.</summary>
+    private static bool Holds(FieldDef field, string status) =>
+        ValueNormalizer.Normalize(field, JsonValue.Create(status)) is { } value && FormValidator.CheckType(field, value) is null;
 
     /// <summary>The record as a save leaves it, for a transition's condition: the values it saves, its record status, and
     /// in the status field the status it leaves (the transition changes that one itself; a condition naming it reads the
@@ -280,7 +288,8 @@ public static class RecordWorkflow
         /// (<see cref="RecordPatch"/>), so that what the record page and the board offer can be taken: none when the record's
         /// version has no status field or it is hidden or read-only for them — their field access
         /// (<paramref name="fieldAccess"/>), the open step of the record's case (<paramref name="step"/>) — and of the
-        /// others those the person may take (<see cref="Refusal"/>) whose status field the form's own rules (its visibleIf
+        /// others those to a status the record's version has (a status a later version added is not offered on the records
+        /// of earlier ones) the person may take (<see cref="Refusal"/>) whose status field the form's own rules (its visibleIf
         /// and readOnlyIf, its containers') leave editable in the state the transition leaves the record in: the stored data
         /// with the target status. Each comes with the fields of its screen and its required fields that are locked for the
         /// person in that state (<see cref="Offer.Locked"/>); one whose required field the record leaves empty and the person
@@ -295,7 +304,8 @@ public static class RecordWorkflow
             var offers = new List<Offer>();
             foreach (var t in _wf.Out(_wf.Effective(J.Text(row.Data[key]))))
             {
-                if (Refusal(t, row, schema) is not null) continue;
+                // the record's version must hold the target (a status a later version added is not an option there)
+                if (!Holds(status.Field, t.To) || Refusal(t, row, schema) is not null) continue;
                 // the record in the transition's target status, for the form's rules (read only when a field decided has some)
                 JsonObject? scope = null;
                 bool Locked(FieldEntry e)
