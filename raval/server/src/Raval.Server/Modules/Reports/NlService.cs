@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json.Nodes;
+using Raval.Core.Access;
 using Raval.Core.Ai;
 using Raval.Core.Conditions;
 using Raval.Core.Data;
@@ -144,7 +145,7 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         if (Pick(FieldType.Process, "process") is { } proc)
             map[proc.Key] = await Dir("processes", "select id::text as value, name as label from bpm.processes where deleted_at is null order by name limit 2000", ct);
         if (Pick(FieldType.Library, "library") is { } lib)
-            map[lib.Key] = await Dir("libraries", "select id::text as value, name as label from docs.libraries where deleted_at is null order by name limit 2000", ct);
+            map[lib.Key] = await Libraries(sc, ct);
         if (Pick(FieldType.User, ds.MeField) is { } person)
             map[person.Key] = await Dir("users", "select id::text as value, display_name as label from iam.users where deleted_at is null and status = 'active' order by display_name limit 5000", ct);
         var texts = ds.Fields.Where(f => f.Type == FieldType.Text && f.Dimension && !f.HighCardinality && !f.Sensitive && f.Filterable).Take(6).ToList();
@@ -170,7 +171,30 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         return items;
     }
 
-    public static void ForgetDirectory() => Directory.Clear();
+    private sealed record LibraryNames(DateTime At, List<(string Value, string Label, Guid SecurableId)> Items);
+    private static LibraryNames? _libraries;
+
+    /// <summary>The libraries the person's library list shows (browse or view on the library): the name of another is not
+    /// recognised in a question, so asking cannot tell whether it exists.</summary>
+    private async Task<List<OptionDef>> Libraries(ScopeContext sc, CancellationToken ct)
+    {
+        if (_libraries is not { } hit || DateTime.UtcNow - hit.At >= DirectoryTtl)
+            _libraries = hit = new LibraryNames(DateTime.UtcNow, (await db.Query<(string Value, string Label, Guid SecurableId)>(
+                "select id::text as value, name as label, securable_id from docs.libraries where deleted_at is null order by name limit 2000", ct: ct)).ToList());
+        var list = new List<OptionDef>();
+        foreach (var (value, label, securable) in hit.Items)
+        {
+            if (!sc.IsSystem && (await sc.Access.Effective(sc.Who, securable, ct)) is var p && !p.Has(Perm.BrowseStructure) && !p.Has(Perm.ViewItems)) continue;
+            list.Add(new OptionDef(value, label));
+        }
+        return list;
+    }
+
+    public static void ForgetDirectory()
+    {
+        Directory.Clear();
+        _libraries = null;
+    }
 
     // ------------------------------------------------------------------------------------------ model
     /// <param name="guesses">the rule-based choice and the datasets that fit as well (the model chooses among them); all visible ones when empty</param>

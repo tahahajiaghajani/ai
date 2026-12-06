@@ -1203,6 +1203,38 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         Assert.Equal(1, await Count(S.Admin, "documents", OfLibrary(lib2)));
     }
 
+    /// <summary>A question names a library only when the person's library list shows it: the name of one they may not open
+    /// is not recognised (asking cannot tell whether it exists), their own library filters the report.</summary>
+    [DbFact]
+    public async Task AQuestionRecognisesOnlyTheLibrariesThePersonSees()
+    {
+        var readerId = await fx.App.CreateUser("rpt_nlreader");
+        var admin = await fx.Client("rpt_admin");
+        var ws = await DocsApi.Workspace(admin, "rptnl");
+        async Task<Guid> Library(string key, string name) =>
+            (await admin.PostJson("/api/libraries", new { workspaceId = ws, key, name }))["id"]!.GetValue<Guid>();
+        var open = await Library("rpt-nl-contracts", "قراردادهای جاری");
+        var closed = await Library("rpt-nl-inspections", "پرونده‌های بازرسی");
+        var openSec = (await admin.GetJson($"/api/libraries/{open}"))["securableId"]!.GetValue<Guid>();
+        await DocsApi.Grant(admin, openSec, readerId, DocsApi.Read);
+        await DocsApi.UploadId(admin, open, "قرارداد.txt", "متن", query: "&publish=true");
+        await DocsApi.UploadId(admin, closed, "گزارش بازرسی.txt", "متن", query: "&publish=true");
+        NlService.ForgetDirectory();
+        static List<string?> Libraries(JsonNode answer) => answer["spec"]?["filters"]?["all"] is JsonArray filters
+            ? filters.Where(f => f?["field"]?.GetValue<string>() == "library").Select(f => f!["value"]?.ToString()).ToList() : [];
+
+        var reader = await fx.Client("rpt_nlreader");
+        var mine = await reader.PostJson("/api/reports/nl", new { question = "تعداد اسناد قراردادهای جاری", dataset = "documents", ai = false });
+        Assert.True(mine["ok"]!.GetValue<bool>(), mine.ToJsonString());
+        Assert.Equal([open.ToString()], Libraries(mine));
+        var theirs = await reader.PostJson("/api/reports/nl", new { question = "تعداد اسناد پرونده‌های بازرسی", dataset = "documents", ai = false });
+        Assert.Empty(Libraries(theirs));
+        Assert.DoesNotContain(closed.ToString(), theirs.ToJsonString());
+        // the administrator, who sees the library, is answered about it
+        var all = await admin.PostJson("/api/reports/nl", new { question = "تعداد اسناد پرونده‌های بازرسی", dataset = "documents", ai = false });
+        Assert.Equal([closed.ToString()], Libraries(all));
+    }
+
     [DbFact]
     public async Task RowFiltersCopiedToADocumentsOwnPermissionsApplyInReports()
     {

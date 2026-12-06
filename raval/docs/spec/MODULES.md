@@ -470,7 +470,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
 - **NL → report:** Persian question → spec via LLM constrained by a JSON schema built from the catalogue
   (dataset/field enums), validated, executed; **rule-based Persian fallback** without AI (dataset/field
   names, «تعداد/مجموع/میانگین/بیشترین/کمترین», «ماهانه/فصلی/سالانه/روزانه», «امسال/ماه گذشته/۳۰ روز اخیر»,
-  «به تفکیک …», chart words «دایره‌ای/میله‌ای/خطی/…»). Chart recommendation heuristics; narrative insights
+  «به تفکیک …», chart words «دایره‌ای/میله‌ای/خطی/…»; it recognises the names of units, people, processes and of
+  the libraries the person's own library list shows — another library's name is not recognised, so a question cannot
+  tell whether it exists). Chart recommendation heuristics; narrative insights
   computed deterministically (max/min/share/trend/change %) and optionally polished by the LLM using only those
   numbers. The polished text is kept only when it keeps to the facts (`FactCheck`), else the rule-based text is shown:
   every number — in digits or in words («چهارصد و پنجاه»), with its magnitude («میلیون»، «هزار میلیارد») and unit
