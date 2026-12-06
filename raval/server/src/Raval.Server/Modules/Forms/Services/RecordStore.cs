@@ -278,8 +278,25 @@ public sealed partial class RecordStore(
         // Records a lookup newly points to, read as the person reads them (ReadSource): they fill fields of this form and give
         // lookupValue its columns. Values derive from the data as calculations do (Derive), whichever pass decides the modes.
         var stored = existing is null ? null : baseData;
-        var picks = await ReadPicks(tx, who, schema, candidate, stored, ct);
+        var picks = new Dictionary<(string Field, string Value), LookupPick>();
+        var read = "";
         JsonObject Derive(JsonObject d) => validator.ApplyCalcs(schema, ApplyPicks(schema, d, stored, picks));
+        // The records are read with the values the record will hold (PickQueries on the derived data) — the field a lookup
+        // depends on as it is filled or calculated, and once more after a pass restores fields the person may not change —
+        // until reading again would read nothing else (a lookup may depend on a field another one fills): what a lookup fills
+        // and gives lookupValue always comes from the record ResolveReferences then resolves it to.
+        var reading = schema.Fields.Count(schema.ReadsSource);
+        async Task Pick()
+        {
+            for (var round = 0; reading > 0 && round <= reading; round++)
+            {
+                var query = PickQueries(schema, Derive(candidate), stored);
+                if (query.Key == read) return;
+                picks = await ReadPicks(tx, who, schema, query, ct);
+                read = query.Key;
+            }
+        }
+        await Pick();
         // Modes (visible, read-only) are decided on data in which the fields the person may not change hold their stored
         // values: a changed field that is not editable is restored and the modes decided again, until nothing changes, so
         // the person's value of a locked field never unlocks or shows another field.
@@ -297,6 +314,8 @@ public sealed partial class RecordStore(
                 restored = true;
             }
             if (!restored) break;
+            // a restored field may be one a lookup depends on, or the lookup itself
+            await Pick();
         }
         var final = Derive(candidate);
         foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) Restore(final, baseData, f.Key);
@@ -544,6 +563,17 @@ public sealed partial class RecordStore(
                 if (ask.Any(x => !byValue.ContainsKey(x!))) { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» در فهرست مرجع پیدا نشد."); continue; }
             }
             if (!lookup) continue;
+            // a lookup that takes values from its record (fill, the columns lookupValue reads) took them from the record the
+            // save read with the values the record holds (PickQueries): a value that resolves to another record now (one
+            // changed meanwhile) is refused, never stored with what another record filled
+            static string? Points(JsonNode? x) => x is JsonObject o ? J.Str(o, "recordId") : null;
+            if (ReferenceEquals(s.Holder, data) && schema.ReadsSource(s.Field)
+                && (s.Field.Multiple ? ((JsonArray)v!).ToList() : [v]).Any(x => KeyText(s.Field, x) is { } k && !kept.ContainsKey(k)
+                    && Points(x) != byValue[k].RecordId.ToString()))
+            {
+                Error(s.ErrorKey, $"رکوردی که «{s.Field.Label}» به آن اشاره می‌کند در این فاصله تغییر کرد؛ «{s.Field.Label}» را دوباره انتخاب کنید.");
+                continue;
+            }
             JsonObject Ref(JsonNode? sent, string value)
             {
                 if (kept.TryGetValue(value, out var old)) return (JsonObject)old.DeepClone();

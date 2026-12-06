@@ -126,20 +126,34 @@ public sealed partial class RecordStore
         return text.Length == 0 ? null : JsonValue.Create(text);
     }
 
-    /// <summary>The records the lookups of <paramref name="data"/> newly point to (not those <paramref name="stored"/>
-    /// holds), for the lookups that fill fields or whose columns expressions read.</summary>
-    private async Task<Dictionary<(string Field, string Value), LookupPick>> ReadPicks(NpgsqlTransaction tx, UserContext who, ParsedSchema schema,
-        JsonObject data, JsonObject? stored, CancellationToken ct)
+    /// <summary>What <see cref="ReadPicks"/> reads for <paramref name="data"/> — the data as the record will hold it, so that
+    /// the value of the field a lookup depends on is the one stored (restored when the person may not change it, filled or
+    /// calculated when it is derived), as <see cref="ResolveReferences"/> resolves the lookup with it: per lookup that fills
+    /// fields or whose columns expressions read, the values it newly points to (not those <paramref name="stored"/> holds)
+    /// and that dependsOn value. <see cref="PickQuery.Key"/> tells whether reading again would read anything else.</summary>
+    private static PickQuery PickQueries(ParsedSchema schema, JsonObject data, JsonObject? stored)
     {
-        var picks = new Dictionary<(string, string), LookupPick>();
+        var lookups = new List<(FieldDef Field, List<string> Values, string? Depends)>();
         foreach (var f in schema.Fields.Where(schema.ReadsSource))
         {
             var before = stored is null ? [] : KeyTexts(f, stored[f.Key]).OfType<string>().ToHashSet(StringComparer.Ordinal);
             var wanted = KeyTexts(f, data[f.Key]).OfType<string>().Where(v => v.Length > 0 && !before.Contains(v)).Distinct().ToList();
             if (wanted.Count == 0) continue;
             var depends = f.OptionsSource!.DependsOnField is { Length: > 0 } df ? KeyText(schema.Field(df) ?? new FieldDef { Key = df }, data[df]) : null;
-            foreach (var p in await ReadSource(tx, who, f, schema, wanted, depends, ct)) picks[(f.Key, p.Value)] = p;
+            lookups.Add((f, wanted, depends));
         }
+        return new PickQuery(lookups, string.Join('\u001e', lookups.Select(l => $"{l.Field.Key}\u001f{l.Depends ?? "\u0000"}\u001f{string.Join('\u001f', l.Values)}")));
+    }
+
+    private sealed record PickQuery(IReadOnlyList<(FieldDef Field, List<string> Values, string? Depends)> Lookups, string Key);
+
+    /// <summary>The records the lookups of a <see cref="PickQueries"/> newly point to, read as the person reads them.</summary>
+    private async Task<Dictionary<(string Field, string Value), LookupPick>> ReadPicks(NpgsqlTransaction tx, UserContext who, ParsedSchema schema,
+        PickQuery query, CancellationToken ct)
+    {
+        var picks = new Dictionary<(string, string), LookupPick>();
+        foreach (var (f, wanted, depends) in query.Lookups)
+            foreach (var p in await ReadSource(tx, who, f, schema, wanted, depends, ct)) picks[(f.Key, p.Value)] = p;
         return picks;
     }
 

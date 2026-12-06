@@ -326,4 +326,63 @@ public class LookupRelationsTests(TestApp app) : IClassFixture<TestApp>
             new { form = loans, id = Text(c1["id"]) }, tx));
         Assert.Contains("records_lookup_refs_idx", plan);
     }
+
+    /// <summary>A lookup that depends on a field the person may not change: what it fills and gives lookupValue comes from
+    /// the record it stores — read with the value the record keeps for that field, never the one the request sent.</summary>
+    [DbFact]
+    public async Task ALookupThatDependsOnALockedFieldFillsFromTheRecordItStores()
+    {
+        var admin = await Admin();
+        var ws = await FormsKit.Workspace(admin, "lookup-depends");
+        var products = await FormsKit.Form(admin, ws, "prod-dep", """
+            {"components":[{"type":"text","key":"code","label":"کد کالا"},{"type":"text","key":"branch","label":"شعبه"},
+              {"type":"number","key":"price","label":"قیمت"}]}
+            """);
+        var inA = await FormsKit.Create(admin, products, new { code = "P1", branch = "A", price = 100 });
+        var inB = await FormsKit.Create(admin, products, new { code = "P1", branch = "B", price = 1 });
+        var orders = await FormsKit.Form(admin, ws, "ord-dep", """
+            {"components":[
+              {"type":"text","key":"branch","label":"شعبه","default":"A","readOnlyIf":"true"},
+              {"type":"lookup","key":"product","label":"کالا","optionsSource":{"formKey":"prod-dep","valueField":"code","labelField":"code",
+                "dependsOn":{"field":"branch","targetField":"branch"}},"fill":{"price":"price"}},
+              {"type":"number","key":"price","label":"قیمت"},
+              {"type":"calc","key":"unit","label":"قیمت واحد","calc":"lookupValue(product, 'price')"}]}
+            """);
+
+        // the branch is locked to A; the request names branch B, whose P1 costs 1
+        var created = await FormsKit.Create(admin, orders, new { branch = "B", product = "P1" });
+        var stored = await Data(admin, orders, created);
+        Assert.Equal("A", Text(stored["branch"]));
+        Assert.Equal(Text(inA["id"]), Text(stored["product"]!["recordId"]));
+        Assert.Equal(100m, stored["price"]!.GetValue<decimal>());
+        Assert.Equal(100m, stored["product"]!["fields"]!["price"]!.GetValue<decimal>());
+        Assert.Equal(100m, stored["unit"]!.GetValue<decimal>());
+
+        // an edit of the same kind keeps the record to the branch it holds
+        await admin.PutJson($"/api/forms/{orders}/records/{created["id"]}", new { data = new { branch = "B", product = "P1", price = 5 } });
+        var edited = await Data(admin, orders, created);
+        Assert.Equal("A", Text(edited["branch"]));
+        Assert.Equal(Text(inA["id"]), Text(edited["product"]!["recordId"]));
+        Assert.Equal(100m, edited["price"]!.GetValue<decimal>());
+        Assert.NotEqual(Text(inB["id"]), Text(edited["product"]!["recordId"]));
+
+        // the same when the field it depends on is filled by another lookup: the store's branch, not the one sent
+        var stores = await FormsKit.Form(admin, ws, "store-dep", """
+            {"components":[{"type":"text","key":"code","label":"کد فروشگاه"},{"type":"text","key":"branch","label":"شعبه"}]}
+            """);
+        await FormsKit.Create(admin, stores, new { code = "S1", branch = "A" });
+        var sales = await FormsKit.Form(admin, ws, "sale-dep", """
+            {"components":[
+              {"type":"lookup","key":"store","label":"فروشگاه","optionsSource":{"formKey":"store-dep","valueField":"code","labelField":"code"},
+                "fill":{"branch":"branch"}},
+              {"type":"text","key":"branch","label":"شعبه"},
+              {"type":"lookup","key":"product","label":"کالا","optionsSource":{"formKey":"prod-dep","valueField":"code","labelField":"code",
+                "dependsOn":{"field":"branch","targetField":"branch"}},"fill":{"price":"price"}},
+              {"type":"number","key":"price","label":"قیمت"}]}
+            """);
+        var sale = await Data(admin, sales, await FormsKit.Create(admin, sales, new { store = "S1", branch = "B", product = "P1" }));
+        Assert.Equal("A", Text(sale["branch"]));
+        Assert.Equal(Text(inA["id"]), Text(sale["product"]!["recordId"]));
+        Assert.Equal(100m, sale["price"]!.GetValue<decimal>());
+    }
 }

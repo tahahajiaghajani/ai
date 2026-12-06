@@ -89,7 +89,11 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   the mask; a sensitive source fills only a sensitive field; a field hidden from anyone is never copied — the linter
   refuses these at publish), and `lookupValue(field, 'column')` (both evaluators) reads a column the server took with
   the choice (`fields` in the value: never a sensitive or hidden one; the column is written as text, so the server
-  knows it). Records chosen before keep what was taken then; only new choices are read. `GET /api/forms/{id}/pick/{field}?value=&depends=&version=`
+  knows it). Records chosen before keep what was taken then; only new choices are read — with the values the record
+  will hold (`PickQueries` on the derived data): the field a lookup `dependsOn` as filled or calculated, and as kept
+  when the person may not change it (read again after the save restores it), so the record a lookup fills from is the
+  one it stores; a value that resolves to another record by the time the save checks it (one changed meanwhile) is
+  refused. `GET /api/forms/{id}/pick/{field}?value=&depends=&version=`
   answers what the save will take (the form shows it before saving). The record page's «رکوردهای مرتبط»
   (`GET /api/forms/{id}/records/{rid}/related?form=&field=&page=&pageSize=`) lists, per form and lookup field, the
   records that point to a record through `RecordQuery` (`ListQuery.Refers`: the records list's own trimming — row
