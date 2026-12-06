@@ -39,6 +39,11 @@ const input = (root: ParentNode, id: string) => {
 
 const tabs = (root: ParentNode) => [...root.querySelectorAll(".ant-tabs-tab-btn")].map((t) => t.textContent?.trim());
 
+// AntD renders its static toasts through a React root of its own, outside the test's act: closing them schedules a render
+// that, left pending after the last test, ran once the file's environment was gone ("window is not defined", an unhandled
+// error that failed the run). Inside act React does that work before the hook ends, while the document exists.
+const closeMessages = () => act(async () => { message.destroy(); });
+
 describe("operations settings tabs", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -100,8 +105,8 @@ describe("operations settings tabs", () => {
 });
 
 describe("database limits", () => {
-  afterEach(() => {
-    message.destroy();
+  afterEach(async () => {
+    await closeMessages();
     vi.unstubAllGlobals();
     document.body.innerHTML = "";
     auth.codes.clear();
@@ -266,9 +271,8 @@ describe("master key escrow", () => {
 });
 
 describe("health alerts and monitoring", () => {
-  afterEach(() => {
-    // the saved toast's close timer would fire after the test environment is gone
-    message.destroy();
+  afterEach(async () => {
+    await closeMessages();
     vi.unstubAllGlobals();
     document.body.innerHTML = "";
     auth.codes.clear();
@@ -331,8 +335,8 @@ describe("health alerts and monitoring", () => {
 });
 
 describe("hardware tier", () => {
-  afterEach(() => {
-    message.destroy();
+  afterEach(async () => {
+    await closeMessages();
     vi.unstubAllGlobals();
     document.body.innerHTML = "";
     auth.codes.clear();
@@ -389,6 +393,8 @@ describe("hardware tier", () => {
     await click(button(page.div, "ثبت"));
     await waitFor(() => calls.some((c) => c.method === "PUT"), "the change");
     expect(calls.find((c) => c.method === "PUT")!.body).toEqual({ profile: "server", restart: true });
+    // the page finishes the change before the test ends: its notice shown (closed after the test), the tier read again
+    await waitFor(() => calls.filter((c) => c.method === "GET" && c.path === "/admin/hardware").length > 1, "the tier read again");
     await page.unmount();
   });
 

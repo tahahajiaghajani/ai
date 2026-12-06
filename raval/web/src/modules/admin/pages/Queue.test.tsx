@@ -16,9 +16,10 @@ function tab(label: string): HTMLElement {
 }
 
 describe("queue console", () => {
-  afterEach(() => {
-    // the toast of a save would otherwise outlive the test's document
-    message.destroy();
+  afterEach(async () => {
+    // AntD's static toasts have a React root of their own, outside the test's act: closed inside act, React renders that
+    // now, while the document exists (left for after the file's last test it ran without a window, an unhandled error)
+    await act(async () => { message.destroy(); });
     vi.unstubAllGlobals();
     document.body.innerHTML = "";
   });
