@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Npgsql;
 using Raval.Core.Auth;
+using Raval.Core.Http;
 
 namespace Raval.Core.Forms;
 
@@ -23,7 +24,60 @@ public sealed record RecordSaveOptions(
     // the engine already decided the person may write this record (task assignee)
     bool SkipPermissionCheck = false,
     // optimistic concurrency: the version the person edited
-    int? ExpectedVersion = null);
+    int? ExpectedVersion = null,
+    // the external inquiries of a person's save (FormInquiryRun): without it a save that needs one is refused
+    FormInquiryRun? Inquiries = null);
+
+/// <summary>
+/// The external inquiries (settings.inquiries: Shahkar, the civil registry … through <see cref="IFormInquiries"/>) of one
+/// record a person saves through <see cref="IFormRecords.Save"/> (<see cref="RecordSaveOptions.Inquiries"/>). No service is
+/// called while a transaction is open: a save that needs inquiries without an outcome for its values throws
+/// <see cref="FormInquiriesDue"/>, the caller's transaction rolls back, they are made outside it (<see cref="FormInquiriesDue.Make"/>,
+/// each within its time limit and audited) and the transaction runs again with this same run — <see cref="Attempts{T}"/>
+/// does all of it. A person's save without a run is refused when an inquiry is due, whatever the path (nothing is stored
+/// that an inquiry was not asked about); the system's own saves (service tasks, automation run as the system) make none.
+/// </summary>
+public sealed class FormInquiryRun(string mode)
+{
+    /// <summary>save | validate | import | process — the audit record of each inquiry says which.</summary>
+    public string Mode { get; } = mode;
+
+    /// <summary>The stored version of the record the outcomes were made for (0 for a new record): a record changed
+    /// meanwhile is asked about again.</summary>
+    public int? Version { get; set; }
+
+    /// <summary>Each inquiry's outcome (by its key) with the values it was made with, as text: an outcome answers for those
+    /// values only.</summary>
+    public Dictionary<string, (string Sent, InquiryAnswer Answer)> Outcomes { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>Runs <paramref name="transaction"/> — the caller's own transaction, which saves the record with this run — and
+    /// when inquiries are due makes them outside it and runs it again; a record changed meanwhile is asked about again, twice
+    /// at most (then 409).</summary>
+    public static async Task<T> Attempts<T>(Func<Task<T>> transaction, CancellationToken ct = default)
+    {
+        for (var round = 0; ; round++)
+        {
+            try { return await transaction(); }
+            catch (FormInquiriesDue due)
+            {
+                if (round >= 2) throw ApiException.Conflict("این رکورد در این فاصله تغییر کرد؛ صفحه را دوباره بارگذاری کنید و دوباره ثبت کنید.", "version_conflict");
+                await due.Make(ct);
+            }
+        }
+    }
+}
+
+/// <summary>Thrown by <see cref="IFormRecords.Save"/> when inquiries a person's save needs have no outcome for its values in
+/// its <see cref="FormInquiryRun"/>: the transaction it was thrown in rolls back before they are made (<see cref="Make"/>).</summary>
+public sealed class FormInquiriesDue(IReadOnlyList<string> labels, Func<CancellationToken, Task> make) : Exception("inquiries are due")
+{
+    /// <summary>The labels of the inquiries to make.</summary>
+    public IReadOnlyList<string> Labels { get; } = labels;
+
+    /// <summary>Makes them at once — outside any transaction, each within its own time limit, each call audited — and keeps
+    /// their outcomes in the run.</summary>
+    public Task Make(CancellationToken ct = default) => make(ct);
+}
 
 public sealed record RecordSaveResult(Guid RecordId, string? Number, int Version, JsonObject Data);
 
@@ -52,7 +106,10 @@ public interface IFormRecords
     Task<FormDefinition?> GetFormByKey(string key, int? version = null, CancellationToken ct = default);
 
     /// <summary>Validates (server rules, field states, permissions unless skipped), computes calculated fields,
-    /// numbers new records, writes history; throws ApiException.Validation with per-field Persian messages.</summary>
+    /// numbers new records, writes history; throws ApiException.Validation with per-field Persian messages. A person's save
+    /// of a form with external inquiries passes <see cref="RecordSaveOptions.Inquiries"/> and runs its transaction through
+    /// <see cref="FormInquiryRun.Attempts{T}"/> (the save throws <see cref="FormInquiriesDue"/> until they are made);
+    /// without one, a save that needs an inquiry is refused.</summary>
     Task<RecordSaveResult> Save(NpgsqlTransaction tx, UserContext who, Guid formId, int version, Guid? recordId, JsonObject data,
         RecordSaveOptions options, CancellationToken ct = default);
 

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -10,6 +11,12 @@ using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
+using Raval.Core.Auth;
+using Raval.Core.Data;
+using Raval.Core.Forms;
+using Raval.Core.Http;
+using Raval.Core.Jobs;
+using Raval.Tests.Bpm;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Forms;
@@ -380,5 +387,206 @@ public partial class FormsApiTests
         Assert.Equal(2, (await designer.PostJson($"/api/forms/{plain}/publish", new { }))["version"]!.GetValue<int>());
 
         await server.StopAsync();
+    }
+
+    /// <summary>The bank's ESB for the tests of inquiries: Shahkar (GET) matches codes that end in 1; every call is kept.</summary>
+    private sealed class Esb : IAsyncDisposable
+    {
+        private readonly ConcurrentQueue<string> _calls = new();
+        private WebApplication? _server;
+        public int Port { get; private set; }
+
+        public static async Task<Esb> Start()
+        {
+            var esb = new Esb();
+            var builder = WebApplication.CreateSlimBuilder();
+            builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
+            esb._server = builder.Build();
+            esb._server.MapGet("/esb/shahkar", (HttpContext ctx) =>
+            {
+                var code = ctx.Request.Query["code"].ToString();
+                esb._calls.Enqueue($"shahkar {code} {ctx.Request.Query["mobile"]}");
+                return Results.Json(new { matched = code.EndsWith('1') });
+            });
+            await esb._server.StartAsync();
+            esb.Port = new Uri(esb._server.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First()).Port;
+            return esb;
+        }
+
+        /// <summary>The calls made since they were last taken, in order.</summary>
+        public string[] Take()
+        {
+            var taken = new List<string>();
+            while (_calls.TryDequeue(out var call)) taken.Add(call);
+            return [.. taken];
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (_server is null) return;
+            await _server.StopAsync();
+            await _server.DisposeAsync();
+        }
+    }
+
+    private const string Mismatch = "کد ملی با شمارهٔ همراه هم‌خوان نیست.";
+
+    /// <summary>A connection to <paramref name="esb"/> and a form whose Shahkar inquiry sends the national code and the mobile
+    /// (its refusal shown beside the mobile).</summary>
+    private static async Task<Guid> KycForm(HttpClient admin, Esb esb, Guid ws, string key)
+    {
+        var connection = "esb-" + key;
+        await admin.PostJson("/api/process-connections", new { name = connection, title = "گذرگاه آزمایشی", baseUrl = $"http://127.0.0.1:{esb.Port}/esb", authType = "none" });
+        return await FormsKit.Form(admin, ws, key, $$$"""
+            {"components":[{"type":"text","key":"nationalCode","label":"کد ملی"},{"type":"text","key":"mobile","label":"همراه"},
+              {"type":"text","key":"note","label":"یادداشت"}],
+             "settings":{"inquiries":[
+               {"key":"shahkar","label":"شاهکار","connection":"{{{connection}}}","path":"shahkar?code={{nationalCode}}&mobile={{mobile}}",
+                "okIf":"response.body.matched == true","message":"کد ملی با شمارهٔ همراه هم‌خوان نیست.","field":"mobile","timeoutSeconds":5}]}}
+            """);
+    }
+
+    private Task<string?> Stored(string recordId, string field) =>
+        app.Database.Db.Scalar<string?>("select data->>@field from forms.records where id = @id", new { id = Guid.Parse(recordId), field });
+
+    /// <summary>The modes of the audited inquiries of a form, in order.</summary>
+    private async Task<string[]> InquiryModes(string formKey) =>
+        [.. await app.Database.Db.Query<string>(
+            "select details->>'mode' from core.audit_log where action = 'record.inquiry' and details->>'form' = @formKey order by id", new { formKey })];
+
+    [DbFact]
+    public async Task AnInlineEditABoardMoveAndABulkChangeMakeTheInquiriesTheyNeed()
+    {
+        await using var esb = await Esb.Start();
+        var admin = await Admin();
+        var t = Tag();
+        var ws = await FormsKit.Workspace(admin, "inp" + t);
+        var formId = await KycForm(admin, esb, ws, "kyp-" + t);
+        var record = Id(await FormsKit.Create(admin, formId, new { nationalCode = "XQ01", mobile = "MOB-A" }));
+        esb.Take();
+
+        // a PATCH (an inline edit; a board, calendar or timeline move is the same request) of a field the inquiry sends asks it
+        // first, outside the save's transaction: its refusal keeps the record as it was, with the inquiry's message beside its field
+        var refused = await admin.PatchAsJsonAsync($"/api/forms/{formId}/records/{record}", new { set = new { nationalCode = "XQ02" }, expectedVersion = 1 });
+        Assert.Equal(Mismatch, First(await Refused(refused), "mobile"));
+        Assert.Equal(["shahkar XQ02 MOB-A"], esb.Take());
+        Assert.Equal("XQ01", await Stored(record, "nationalCode"));
+
+        // one it accepts is saved; a change of a field no inquiry reads asks nothing
+        var moved = await (await admin.PatchAsJsonAsync($"/api/forms/{formId}/records/{record}", new { set = new { mobile = "MOB-B" }, expectedVersion = 1 })).Json();
+        Assert.Equal(2, moved["version"]!.GetValue<int>());
+        Assert.Equal(["shahkar XQ01 MOB-B"], esb.Take());
+        var noted = await (await admin.PatchAsJsonAsync($"/api/forms/{formId}/records/{record}", new { set = new { note = "یادداشت" }, expectedVersion = 2 })).Json();
+        Assert.Equal(3, noted["version"]!.GetValue<int>());
+        Assert.Empty(esb.Take());
+
+        // a bulk change takes each record's own path: the inquiry refuses it there too, its message the record's reason
+        var bulk = (await admin.PostJson($"/api/forms/{formId}/records/bulk", new
+        {
+            action = "set",
+            records = new[] { new { id = Guid.Parse(record), version = 3 } },
+            set = new { nationalCode = "XQ02" },
+        }))["id"]!.GetValue<string>();
+        var until = DateTime.UtcNow.AddSeconds(30);
+        JsonNode summary;
+        do
+        {
+            app.Services.GetRequiredService<JobWorker>().Wake(Lanes.Engine);
+            await Task.Delay(100);
+            summary = await admin.GetJson($"/api/forms/{formId}/records/bulk/{bulk}");
+        } while (summary["status"]!.GetValue<string>() is "queued" or "running" && DateTime.UtcNow < until);
+        Assert.Equal(1, summary["failed"]!.GetValue<int>());
+        var item = (await admin.GetJson($"/api/forms/{formId}/records/bulk/{bulk}/items"))["items"]![0]!;
+        Assert.Equal("failed", item["status"]!.GetValue<string>());
+        Assert.Equal(Mismatch, item["message"]!.GetValue<string>());
+        Assert.Equal(["shahkar XQ02 MOB-B"], esb.Take());
+        Assert.Equal("XQ01", await Stored(record, "nationalCode"));
+
+        // every call is audited as made by a save
+        Assert.Equal(["save", "save", "save", "save"], await InquiryModes("kyp-" + t));
+    }
+
+    [DbFact]
+    public async Task AProcessStartFormAndTaskFormMakeTheirInquiries()
+    {
+        await using var esb = await Esb.Start();
+        var admin = await Admin();
+        var t = Tag();
+        var ws = await FormsKit.Workspace(admin, "inf" + t);
+        var formKey = "kyf-" + t;
+        await KycForm(admin, esb, ws, formKey);
+        var officerName = "inq_officer_" + t;
+        var officerId = await app.CreateUser(officerName);
+        var processId = (await admin.PostJson("/api/processes", new { workspaceId = ws, key = "kyc" + t, name = "احراز هویت" }))["id"]!.GetValue<Guid>();
+        await admin.PutJson($"/api/processes/{processId}/draft", new
+        {
+            xml = B.Doc($$"""
+                {{B.Start("start", new { form = new { key = formKey } })}}{{B.User("review", new { assignment = B.ToUser(officerId), form = new { key = formKey } }, "بررسی")}}{{B.End()}}{{B.Flows("start", "review", "end")}}
+                """),
+        });
+        await admin.PostJson($"/api/processes/{processId}/publish", new { note = "نسخهٔ نخست" });
+        esb.Take();
+
+        // the start form asks the inquiry before the case starts: refused, no case starts
+        var refused = await admin.PostAsJsonAsync($"/api/processes/{processId}/start", new { data = new { nationalCode = "XQ02", mobile = "MOB-A" } });
+        Assert.Equal(Mismatch, First(await Refused(refused), "mobile"));
+        Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from bpm.instances where process_id = @processId", new { processId }));
+        var caseId = (await admin.PostJson($"/api/processes/{processId}/start", new { data = new { nationalCode = "XQ01", mobile = "MOB-A" } }))["instanceId"]!.GetValue<Guid>();
+        Assert.Equal(["shahkar XQ02 MOB-A", "shahkar XQ01 MOB-A"], esb.Take());
+
+        // the step's form changes the case's record: a code the inquiry refuses keeps the task open and the record as it was
+        var officer = await app.Login(officerName);
+        var task = await app.Database.Db.Scalar<Guid>("select id from bpm.tasks where instance_id = @caseId and node_id = 'review'", new { caseId });
+        var record = (await app.Database.Db.Scalar<Guid>("select record_id from bpm.instances where id = @caseId", new { caseId })).ToString();
+        var wrong = await officer.PostAsJsonAsync($"/api/tasks/{task}/complete", new { data = new { nationalCode = "XQ02", mobile = "MOB-A" } });
+        Assert.Equal(Mismatch, First(await Refused(wrong), "mobile"));
+        Assert.Equal("open", await app.Database.Db.Scalar<string>("select status from bpm.tasks where id = @task", new { task }));
+        Assert.Equal("XQ01", await Stored(record, "nationalCode"));
+        await officer.PostJson($"/api/tasks/{task}/complete", new { data = new { nationalCode = "XQ01", mobile = "MOB-C" } });
+        Assert.Equal(["shahkar XQ02 MOB-A", "shahkar XQ01 MOB-C"], esb.Take());
+        Assert.Equal("MOB-C", await Stored(record, "mobile"));
+        Assert.Equal(["process", "process", "process", "process"], await InquiryModes(formKey));
+    }
+
+    [DbFact]
+    public async Task APersonsSaveThatCannotMakeTheInquiryItNeedsIsRefused()
+    {
+        await using var esb = await Esb.Start();
+        var admin = await Admin();
+        var t = Tag();
+        var ws = await FormsKit.Workspace(admin, "inr" + t);
+        var formId = await KycForm(admin, esb, ws, "kyr-" + t);
+        var record = Guid.Parse(Id(await FormsKit.Create(admin, formId, new { nationalCode = "XQ01", mobile = "MOB-A" })));
+        var clerkName = "inq_clerk_" + t;
+        var clerkId = await app.CreateUser(clerkName);
+        esb.Take();
+
+        // a person's save inside a transaction of its own, without the run of its inquiries (automation run as its author):
+        // nothing is stored that the inquiry was not asked about, whatever the value
+        var forms = app.Services.GetRequiredService<IFormRecords>();
+        var db = app.Services.GetRequiredService<Db>();
+        var who = UserContext.For(new SessionUser(clerkId, clerkName, clerkName, null, false, true, false, "test"));
+        foreach (var (id, data) in new (Guid?, object)[]
+                 {
+                     (record, new { nationalCode = "XQ02", mobile = "MOB-A" }), (record, new { nationalCode = "XQ11", mobile = "MOB-A" }),
+                     (null, new { nationalCode = "XQ01", mobile = "MOB-A" }),
+                 })
+        {
+            var e = await Assert.ThrowsAsync<ApiException>(() => db.Tx((c, tx) =>
+                forms.Save(tx, who, formId, 1, id, JsonSerializer.SerializeToNode(data)!.AsObject(), new RecordSaveOptions(SkipPermissionCheck: true))));
+            Assert.Equal(422, e.Status);
+            Assert.Equal("این تغییر استعلام «شاهکار» لازم دارد؛ از صفحهٔ رکورد ثبت کنید.", e.Errors!["mobile"][0]);
+        }
+        Assert.Empty(esb.Take());
+        Assert.Equal("XQ01", await Stored(record.ToString(), "nationalCode"));
+
+        // a change of a field no inquiry reads is saved; the system's own saves (service tasks, automation run as the system)
+        // make none
+        await db.Tx((c, tx) => forms.Save(tx, who, formId, 1, record, new JsonObject { ["nationalCode"] = "XQ01", ["mobile"] = "MOB-A", ["note"] = "x" },
+            new RecordSaveOptions(SkipPermissionCheck: true)));
+        await db.Tx((c, tx) => forms.Save(tx, UserContext.System(), formId, 1, record, new JsonObject { ["nationalCode"] = "XQ21", ["mobile"] = "MOB-A" },
+            new RecordSaveOptions()));
+        Assert.Equal("XQ21", await Stored(record.ToString(), "nationalCode"));
+        Assert.Empty(esb.Take());
     }
 }

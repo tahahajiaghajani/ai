@@ -200,11 +200,11 @@ public sealed partial class RecordStore(
     /// trimmed for the person, like the record page.</summary>
     internal enum SaveMode { Write, DryRun, Check }
 
-    /// <param name="run">the inquiries of a save or check through the API (<see cref="InquiryRun"/>): without it — the
-    /// process engine, automation, imports, board moves — no external inquiry is made (they would hold their transaction
-    /// while a service answers; a process models an inquiry as a service task)</param>
+    /// <remarks>A person's save makes the external inquiries it needs through <see cref="RecordSaveOptions.Inquiries"/>
+    /// (<see cref="FormInquiryRun"/>: throws <see cref="FormInquiriesDue"/> until they are made outside the transaction);
+    /// without a run a save that needs one is refused (<see cref="ApplyInquiries"/>).</remarks>
     internal async Task<RecordSaveResult> SaveCore(NpgsqlTransaction tx, UserContext who, Guid formId, int version, Guid? recordId, JsonObject data,
-        RecordSaveOptions options, SaveMode mode, CancellationToken ct = default, InquiryRun? run = null)
+        RecordSaveOptions options, SaveMode mode, CancellationToken ct = default)
     {
         var c = tx.Connection!;
         var form = await forms.Get(formId, ct, tx) ?? throw ApiException.NotFound("فرم پیدا نشد.");
@@ -314,8 +314,8 @@ public sealed partial class RecordStore(
             await CheckUnique(tx, who, formId, existing, schema, final, status, errors, ct, skipSensitive, current);
         if (errors.Count == 0 && status != "draft")
             await RunChecks(tx, who, form, existing, schema, current, final, mode, errors, ct, skipSensitive);
-        if (errors.Count == 0 && status != "draft" && run is not null)
-            ApplyInquiries(run, existing, schema, current, baseData, final, errors, skipSensitive);
+        if (errors.Count == 0 && status != "draft")
+            ApplyInquiries(who, form, options.Inquiries, existing, schema, current, baseData, final, errors, skipSensitive);
         if (errors.Count > 0) throw ApiException.Validation(errors);
 
         // ---- number, title, search
@@ -715,17 +715,17 @@ public sealed partial class RecordStore(
             var status = input.Status ?? "submitted";
             if (status == "draft" && !form.LiveSettings.AllowDraft) throw ApiException.BadRequest("ذخیرهٔ پیش‌نویس در این فرم مجاز نیست.");
             if (status is not ("draft" or "submitted")) throw ApiException.BadRequest("وضعیت باید پیش‌نویس یا ثبت باشد.");
-            var created = new InquiryRun("save");
-            return await WithInquiries(who, form, null, created, () =>
-                db.Tx((c, tx) => SaveCore(tx, who, form.Id, v, null, data, new RecordSaveOptions(Status: status), SaveMode.Write, ct, created), ct), ct);
+            var created = new FormInquiryRun("save");
+            return await FormInquiryRun.Attempts(() =>
+                db.Tx((c, tx) => SaveCore(tx, who, form.Id, v, null, data, new RecordSaveOptions(Status: status, Inquiries: created), SaveMode.Write, ct), ct), ct);
         }
         var row = await Find(form.Id, recordId.Value, ct: ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
         var next = input.Status ?? row.Status;
         if (next is not ("draft" or "submitted" or "archived")) throw ApiException.BadRequest("وضعیت درست نیست.");
-        var run = new InquiryRun("save");
-        return await WithInquiries(who, form, row.Id, run, () =>
+        var run = new FormInquiryRun("save");
+        return await FormInquiryRun.Attempts(() =>
             db.Tx((c, tx) => SaveCore(tx, who, form.Id, row.FormVersion, row.Id, data,
-                new RecordSaveOptions(Status: next, ExpectedVersion: input.Version), SaveMode.Write, ct, run), ct), ct);
+                new RecordSaveOptions(Status: next, ExpectedVersion: input.Version, Inquiries: run), SaveMode.Write, ct), ct), ct);
     }
 
     /// <summary>The server-side check of data without saving (/validate): the same pipeline as saving, nothing written,
@@ -741,15 +741,16 @@ public sealed partial class RecordStore(
             version = row.FormVersion;
         }
         else version = form.CurrentVersion ?? throw ApiException.BadRequest("این فرم هنوز منتشر نشده است.");
-        var run = new InquiryRun("validate");
-        return await WithInquiries(who, form, recordId, run, async () =>
+        var run = new FormInquiryRun("validate");
+        return await FormInquiryRun.Attempts(async () =>
         {
             await using var c = await db.OpenAsync(ct);
             await using var tx = await c.BeginTransactionAsync(ct);
             try
             {
                 // what the check reads (permissions, settings) runs on this transaction's connection, not a second pooled one
-                var r = await db.Within(tx, () => SaveCore(tx, who, form.Id, version, recordId, data, new RecordSaveOptions(Status: status ?? "submitted"), SaveMode.Check, ct, run));
+                var r = await db.Within(tx, () => SaveCore(tx, who, form.Id, version, recordId, data,
+                    new RecordSaveOptions(Status: status ?? "submitted", Inquiries: run), SaveMode.Check, ct));
                 return ((IDictionary<string, string[]>)new Dictionary<string, string[]>(), (JsonObject?)r.Data);
             }
             catch (ApiException e) when (e.Errors is not null)

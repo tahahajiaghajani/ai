@@ -242,7 +242,9 @@ public sealed partial class ProcessEngine(
             ? await lookup.GetFormByKey(formKey, start.Obj("form")!["version"].I(), ct)
               ?? throw ApiException.BadRequest($"فرم شروع «{formKey}» پیدا نشد یا منتشر نشده است.")
             : null;
-        var result = await InRun(who, null, async run =>
+        // the external inquiries the start form needs are made outside the engine's transaction, which then runs again
+        var inquiries = new FormInquiryRun("process");
+        var result = await FormInquiryRun.Attempts(() => InRun(who, null, async run =>
         {
             // an archived workspace's processes start no case (WorkspaceGuard): by hand, by message, by timer or by automation
             await WorkspaceGuard.RequireWritable(run.Tx, p.WorkspaceId, ct);
@@ -253,7 +255,7 @@ public sealed partial class ProcessEngine(
                 var fields = forms.Fields(def.Schema);
                 var states = EffectiveStates(start.Obj("fieldStates"), start.Str("defaultFieldState"), fields);
                 var saved = await forms.Save(run.Tx, who, def.Id, def.Version, null, Writable(data, fields, states),
-                    new RecordSaveOptions(states, "submitted", instanceId, SkipPermissionCheck: true), ct);
+                    new RecordSaveOptions(states, "submitted", instanceId, SkipPermissionCheck: true, Inquiries: inquiries), ct);
                 recordId = saved.RecordId;
                 foreach (var (k, v) in saved.Data) vars[k] = v?.DeepClone();
             }
@@ -267,7 +269,7 @@ public sealed partial class ProcessEngine(
             if (alongside is not null) await alongside(run, instanceId);
             await audit.Write(who, "process.started", "instance", instanceId.ToString(), new { process = p.Key, number = inst.Row.Number }, p.WorkspaceId, run.Tx, ct);
             return inst.Row.Number;
-        }, ct);
+        }, ct), ct);
         Guid? task = userId is { } uid
             ? await db.Scalar<Guid?>("select id from bpm.tasks where instance_id = @instanceId and assignee_id = @uid and status = 'open' order by created_at limit 1", new { instanceId, uid }, ct)
             : null;
@@ -283,7 +285,9 @@ public sealed partial class ProcessEngine(
         var me = who.Require().Id;
         var instanceId = await InstanceOfTask(taskId, ct);
         Guid? workspace = null;
-        await CommitteeAudited(who, taskId, () => workspace, () => InRun(who, instanceId, Work, ct), ct);
+        // the external inquiries the task form needs are made outside the engine's transaction, which then runs again
+        var inquiries = new FormInquiryRun("process");
+        await CommitteeAudited(who, taskId, () => workspace, () => FormInquiryRun.Attempts(() => InRun(who, instanceId, Work, ct), ct), ct);
         var next = await db.Scalar<Guid?>("""
             select t.id from bpm.tasks t join bpm.instances i on i.id = t.instance_id
             where i.root_instance_id = (select root_instance_id from bpm.instances where id = @instanceId)
@@ -315,7 +319,7 @@ public sealed partial class ProcessEngine(
             await DemandCommitteeSeat(run, inst, task, acting.UserId, null, handoff: false);
             var (data, recordId) = outcome == "withdraw" && task.Kind == "rework"
                 ? ([], null)
-                : await SaveTaskForm(run, inst, task, input.Data ?? [], who, ct);
+                : await SaveTaskForm(run, inst, task, input.Data ?? [], who, inquiries, ct);
             await run.CompleteTask(inst, task, acting.UserId, acting.OnBehalfOf, outcome, data, input.Comment, recordId);
             if (task.Kind == "rework") await run.FinishRework(inst, task, outcome);
             await audit.Write(who, "process.task_completed", "task", taskId.ToString(),
@@ -428,7 +432,8 @@ public sealed partial class ProcessEngine(
         return result;
     }
 
-    private async Task<(JsonObject Data, Guid? RecordId)> SaveTaskForm(EngineRun run, InstanceState inst, TaskRow task, JsonObject data, UserContext who, CancellationToken ct)
+    private async Task<(JsonObject Data, Guid? RecordId)> SaveTaskForm(EngineRun run, InstanceState inst, TaskRow task, JsonObject data, UserContext who,
+        FormInquiryRun inquiries, CancellationToken ct)
     {
         if (task.FormKey is null) return ([], null);
         var mode = task.Config?["formMode"].S() ?? "case";
@@ -441,7 +446,7 @@ public sealed partial class ProcessEngine(
             var target = mode == "case" ? inst.Row.RecordId : task.RecordId;
             data = await Unmasked(forms, who, def, target, inst, fields, data, ct);
             var saved = await forms.Save(run.Tx, who, formId, def.Version, target, Writable(data, fields, states),
-                new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true), ct);
+                new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true, Inquiries: inquiries), ct);
             if (mode == "case" && inst.Row.RecordId is null)
             {
                 inst.Row.RecordId = saved.RecordId;

@@ -14,39 +14,18 @@ using Raval.Modules.Forms.Validation;
 
 namespace Raval.Modules.Forms.Services;
 
-/// <summary>
-/// The inquiries of one save or check of a record through the API: <see cref="RecordStore.SaveCore"/> asks for those that are
-/// due and have no outcome yet (<see cref="InquiriesDue"/>, its transaction rolls back), the caller makes them outside any
-/// transaction (<see cref="RecordStore"/>.Inquire: no connection is held while a service answers, and each call is audited
-/// whatever the save does next) and tries again with their outcomes.
-/// </summary>
-internal sealed class InquiryRun(string mode)
-{
-    /// <summary>save | validate (the audit record says which)</summary>
-    public string Mode { get; } = mode;
-    /// <summary>The stored version of the record the outcomes were made for (0 for a new record): a record changed
-    /// meanwhile is asked about again.</summary>
-    public int? Version { get; set; }
-    /// <summary>Each inquiry's outcome with the values it was made with (<see cref="InquiryDue.Sent"/>): an outcome answers
-    /// for those values only.</summary>
-    public Dictionary<string, (string Sent, InquiryAnswer Answer)> Outcomes { get; } = new(StringComparer.Ordinal);
-}
-
 /// <summary>An inquiry a save needs, the record's values it is made with and, as text, the values of the fields it reads
-/// (sends, or compares its answer with).</summary>
+/// (sends, or compares its answer with): what its outcome answers for (<see cref="FormInquiryRun.Outcomes"/>).</summary>
 internal sealed record InquiryDue(InquiryDef Def, IReadOnlyDictionary<string, JsonNode?> Values, string Sent);
-
-/// <summary>Thrown by <see cref="RecordStore.SaveCore"/> when inquiries are due (see <see cref="InquiryRun"/>).</summary>
-internal sealed class InquiriesDue(IReadOnlyList<InquiryDue> due, int version) : Exception("inquiries are due")
-{
-    public IReadOnlyList<InquiryDue> Due { get; } = due;
-    public int Version { get; } = version;
-}
 
 public sealed partial class RecordStore
 {
     /// <summary>The message of a failed inquiry that blocks saving.</summary>
     public static string InquiryFailed(string label) => $"استعلام «{label}» انجام نشد؛ کمی بعد دوباره تلاش کنید.";
+
+    /// <summary>The message of a person's save that needs an inquiry on a path that cannot make one (automation run as its
+    /// author: its transaction holds the record while it runs).</summary>
+    public static string InquiryNeeded(string label) => $"این تغییر استعلام «{label}» لازم دارد؛ از صفحهٔ رکورد ثبت کنید.";
 
     private async Task<ConditionContext> ConditionContextOf(UserContext who, CancellationToken ct) =>
         who.User is { } u ? (await access.Principals(u.Id, ct)).Context(who.Ip) : new ConditionContext();
@@ -238,16 +217,20 @@ public sealed partial class RecordStore
     }
 
     /// <summary>
-    /// The inquiries of the record's version (<see cref="FormSettingsDef.Inquiries"/>) a save through the API makes: one is due
-    /// when the record is submitted for the first time or a field it reads (sends, or compares its answer with in OkIf)
-    /// changed, and every field it sends holds a value (a check without saving does not make one that reads a value
-    /// sensitive for the person). Due inquiries without an outcome for this version of the record and these values are asked
-    /// for (<see cref="InquiriesDue"/>); the outcomes refuse the save with the inquiry's message (a refusal), or when the
-    /// service failed and the inquiry blocks on errors.
+    /// The inquiries of the record's version (<see cref="FormSettingsDef.Inquiries"/>) a person's save makes — through the API
+    /// (a full edit, a PATCH: inline edits, board, calendar and timeline moves, bulk changes), /validate, an import, a
+    /// process's start and task forms: one is due when the record is submitted for the first time or a field it reads (sends,
+    /// or compares its answer with in OkIf) changed, and every field it sends holds a value (a check without saving does not
+    /// make one that reads a value sensitive for the person). Due inquiries without an outcome in <paramref name="run"/> for
+    /// this version of the record and these values are asked for (<see cref="FormInquiriesDue"/>: the caller makes them
+    /// outside its transaction and saves again); the outcomes refuse the save with the inquiry's message (a refusal), or when
+    /// the service failed and the inquiry blocks on errors. A save without a run (a path that cannot make them) is refused
+    /// when one is due, so nothing is stored that an inquiry was not asked about; the system's own saves make none.
     /// </summary>
-    private static void ApplyInquiries(InquiryRun run, RecordRow? existing, ParsedSchema schema, ParsedSchema current, JsonObject stored, JsonObject data,
-        Dictionary<string, string[]> errors, bool skipSensitive)
+    private void ApplyInquiries(UserContext who, FormRow form, FormInquiryRun? run, RecordRow? existing, ParsedSchema schema, ParsedSchema current,
+        JsonObject stored, JsonObject data, Dictionary<string, string[]> errors, bool skipSensitive)
     {
+        if (who.IsSystem) return;
         var due = new List<InquiryDue>();
         foreach (var def in schema.Settings.Inquiries)
         {
@@ -263,48 +246,44 @@ public sealed partial class RecordStore
             due.Add(new InquiryDue(def, values, string.Join('\u001f', reads.Select(f => $"{f.Key}={data[f.Key]?.ToJsonString()}"))));
         }
         if (due.Count == 0) return;
+        static string At(InquiryDef def, ParsedSchema schema) => def.Field is { } shown && schema.Field(shown) is not null ? shown : "_";
+        if (run is null)
+        {
+            foreach (var d in due) errors.TryAdd(At(d.Def, schema), [InquiryNeeded(d.Def.Label)]);
+            return;
+        }
         var version = existing?.Version ?? 0;
         bool Known(InquiryDue d) => run.Version == version && run.Outcomes.TryGetValue(d.Def.Key, out var o) && o.Sent == d.Sent;
-        if (due.Any(d => !Known(d))) throw new InquiriesDue(due.Where(d => !Known(d)).ToList(), version);
+        var unknown = due.Where(d => !Known(d)).ToList();
+        if (unknown.Count > 0)
+        {
+            var recordId = existing?.Id;
+            throw new FormInquiriesDue([.. unknown.Select(d => d.Def.Label)], ct => Inquire(who, form, recordId, run, unknown, version, ct));
+        }
         foreach (var d in due)
         {
-            var at = d.Def.Field is { } shown && schema.Field(shown) is not null ? shown : "_";
             switch (run.Outcomes[d.Def.Key].Answer.Outcome)
             {
                 case InquiryOutcome.Refused:
-                    errors.TryAdd(at, [d.Def.Message]);
+                    errors.TryAdd(At(d.Def, schema), [d.Def.Message]);
                     break;
                 case InquiryOutcome.Failed when d.Def.BlockOnError:
-                    errors.TryAdd(at, [InquiryFailed(d.Def.Label)]);
+                    errors.TryAdd(At(d.Def, schema), [InquiryFailed(d.Def.Label)]);
                     break;
             }
         }
     }
 
-    /// <summary>Runs <paramref name="attempt"/> (a save or check in a transaction of its own), and when inquiries are due makes
-    /// them outside it and tries again — a record changed meanwhile is asked about again, twice at most.</summary>
-    private async Task<T> WithInquiries<T>(UserContext who, FormRow form, Guid? recordId, InquiryRun run, Func<Task<T>> attempt, CancellationToken ct)
-    {
-        for (var round = 0; ; round++)
-        {
-            try { return await attempt(); }
-            catch (InquiriesDue due)
-            {
-                if (round >= 2) throw ApiException.Conflict("این رکورد در این فاصله تغییر کرد؛ صفحه را دوباره بارگذاری کنید و دوباره ثبت کنید.", "version_conflict");
-                await Inquire(who, form, recordId, run, due, ct);
-            }
-        }
-    }
-
-    /// <summary>Makes the due inquiries (at once, each within its own time limit) and audits each call — who asked, which
-    /// inquiry of which form or record, how it ended and in how long; never the values sent or received.</summary>
-    private async Task Inquire(UserContext who, FormRow form, Guid? recordId, InquiryRun run, InquiriesDue due, CancellationToken ct)
+    /// <summary>Makes the due inquiries (at once, each within its own time limit) — outside any transaction: no connection is
+    /// held while a service answers — keeps their outcomes in the run, and audits each call whatever the save does next: who
+    /// asked, which inquiry of which form or record, how it ended and in how long; never the values sent or received.</summary>
+    private async Task Inquire(UserContext who, FormRow form, Guid? recordId, FormInquiryRun run, IReadOnlyList<InquiryDue> due, int version, CancellationToken ct)
     {
         var service = inquiries.FirstOrDefault();
-        if (run.Version != due.Version) run.Outcomes.Clear();
-        run.Version = due.Version;
-        var answers = await Task.WhenAll(due.Due.Select(d => Ask(service, who, form, recordId, d, run.Mode, ct)));
-        for (var i = 0; i < due.Due.Count; i++) run.Outcomes[due.Due[i].Def.Key] = (due.Due[i].Sent, answers[i]);
+        if (run.Version != version) run.Outcomes.Clear();
+        run.Version = version;
+        var answers = await Task.WhenAll(due.Select(d => Ask(service, who, form, recordId, d, run.Mode, ct)));
+        for (var i = 0; i < due.Count; i++) run.Outcomes[due[i].Def.Key] = (due[i].Sent, answers[i]);
     }
 
     private async Task<InquiryAnswer> Ask(IFormInquiries? service, UserContext who, FormRow form, Guid? recordId, InquiryDue d, string mode, CancellationToken ct)
