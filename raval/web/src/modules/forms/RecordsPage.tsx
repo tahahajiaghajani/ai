@@ -224,7 +224,8 @@ export function RecordsPage() {
           options={(views.data ?? []).map((v) => ({ value: v.id, label: <span>{v.name}{v.shared ? "" : " (شخصی)"}{v.isDefault ? " ★" : ""}</span> }))}
         />
         <Button icon={<SaveOutlined />} onClick={() => setSaveView(true)}>ذخیرهٔ نما</Button>
-        <LayoutBar layout={layout} onLayout={layouts.setLayout} options={layouts.options} onOptions={layouts.setOptions} fields={schemaFields} disabled={deleted} />
+        <LayoutBar layout={layout} onLayout={layouts.setLayout} options={layouts.options} onOptions={layouts.setOptions} fields={schemaFields}
+          workflowField={schema?.workflow?.field} disabled={deleted} />
         {advanced
           ? <RqlInput style={{ width: 460 }} value={rql} onChange={setRql} source={{ formId: id }}
               onSubmit={(text, r) => { setRqlRun(text.trim() ? { text, condition: r.condition } : null); setPage(1); }} />
@@ -252,7 +253,8 @@ export function RecordsPage() {
         </>}
       </Space>
       {list.error && <Alert type="error" showIcon style={{ marginBottom: 12 }} title={errorMessage(list.error)} />}
-      {layout !== "table" && <LayoutBody layout={layout} options={layouts.options} formId={id!} query={base} fields={schemaFields} onOpen={(r) => nav(`/forms/${id}/records/${r.id}`)}
+      {layout !== "table" && <LayoutBody layout={layout} options={layouts.options} formId={id!} query={base} fields={schemaFields} workflowField={schema?.workflow?.field}
+        onOpen={(r) => nav(`/forms/${id}/records/${r.id}`)}
         bulk={{ form, onStarted: onBulkStarted }} />}
       {selection && (
         <Alert type="info" style={{ marginBottom: 8 }}
@@ -336,7 +338,7 @@ export function RecordsPage() {
       </Drawer>
 
       <SaveViewModal open={saveView} onClose={() => setSaveView(false)} formId={id!} canShare={can(form, "manage_lists")} current={view}
-        definition={{ ...layoutDefinition(layout, layouts.options, schemaFields), columns: shown, filter: activeFilter ?? view?.definition.filter ?? null,
+        definition={{ ...layoutDefinition(layout, layouts.options, schemaFields, schema?.workflow?.field), columns: shown, filter: activeFilter ?? view?.definition.filter ?? null,
           rql: advanced ? rqlRun?.text || null : view?.definition.rql ?? null, sort: sort ? [{ field: sort.split(":")[0], dir: sort.endsWith(":asc") ? "asc" : "desc" }] : view?.definition.sort ?? [], groupBy: effectiveGroup ?? null, pageSize: list.data?.pageSize ?? 50 }}
         onSaved={async (vid) => { await qc.invalidateQueries({ queryKey: ["form-views", id] }); setViewId(vid); setFilter(null); }}
         onDeleted={() => { setViewId(undefined); setParams({}); }} />

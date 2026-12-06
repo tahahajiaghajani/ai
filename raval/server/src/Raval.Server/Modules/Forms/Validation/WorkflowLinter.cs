@@ -22,6 +22,7 @@ public static partial class WorkflowLinter
     public const string Key = "workflow";
     public const int MaxTransitions = 100;
     public const int MaxActions = 20;
+    public const int MaxScreen = 20;
     public const int MaxLabel = 60;
 
     [GeneratedRegex("^[A-Za-z0-9_-]{1,40}$")] private static partial Regex IdRe();
@@ -165,6 +166,17 @@ public static partial class WorkflowLinter
                 if (parsed.Field(k) is not { } rf) Error($"فیلد «{k}» که گذار {name} لازم می‌داند در فرم نیست.");
                 else if (FieldTypes.Computed.Contains(rf.Type) || rf.Type == "hidden") Error($"«{rf.Label}» خودکار پر می‌شود و گذار {name} آن را لازم نمی‌داند.");
                 else if (restricted.Contains(rf.Key)) Error($"گذار {name} «{rf.Label}» را لازم می‌داند که حساس است یا برای کسانی پنهان است.");
+            }
+
+            // the fields its screen shows when it is taken (filled or changed with it)
+            var screen = Strings(t["screen"]).ToList();
+            if (screen.Count > MaxScreen) Error($"صفحهٔ گذار {name} حداکثر ۲۰ فیلد دارد.");
+            foreach (var k in screen)
+            {
+                if (parsed.Field(k) is not { } sf) Error($"فیلد «{k}» در صفحهٔ گذار {name} در فرم نیست.");
+                else if (k == fieldKey) Error($"وضعیت را خود گذار {name} تعیین می‌کند؛ «{sf.Label}» در صفحهٔ آن نمی‌آید.");
+                else if (FieldTypes.Computed.Contains(sf.Type) || sf.Type == "hidden") Error($"«{sf.Label}» خودکار پر می‌شود و در صفحهٔ گذار {name} نمی‌آید.");
+                else if (restricted.Contains(sf.Key)) Error($"صفحهٔ گذار {name} «{sf.Label}» را نشان می‌دهد که حساس است یا برای کسانی پنهان است.");
             }
 
             // what follows it (automation actions; their secrets are never kept in the schema)

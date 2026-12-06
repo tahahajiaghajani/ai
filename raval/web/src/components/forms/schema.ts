@@ -122,6 +122,8 @@ export interface WorkflowTransitionDef {
   conditionText?: string | null;
   /** fields that must be filled (validators) */
   require?: string[];
+  /** fields its screen shows when it is taken, to fill or change with it (the required ones left empty are asked too) */
+  screen?: string[];
   /** automation actions after it (modules/automation RuleAction) */
   actions?: Record<string, unknown>[];
 }

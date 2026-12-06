@@ -1,9 +1,10 @@
 // The board's columns, lanes, WIP limits, moves and colours. Run: npx vitest run src/modules/forms/views
 import { describe, expect, it } from "vitest";
 import type { FieldComponent } from "@/components/forms/schema";
+import type { BoardWorkflowInfo, TransitionInfo } from "../workflow/model";
 import {
-  appendCards, boardColumns, boardLanes, canMove, cellGroup, colorOf, fromServer, keyOf, moveCard, moveSet, neighbour, nextOffset, NO_VALUE, NO_VALUE_LABEL,
-  PALETTE, STATUS_COLORS,
+  appendCards, boardColumns, boardLanes, canMove, cellGroup, chosenMoves, colorOf, columnTargets, fromServer, keyOf, moveCard, moveSet, moveTransition,
+  neighbour, nextOffset, NO_VALUE, NO_VALUE_LABEL, PALETTE, STATUS_COLORS,
 } from "./board";
 import type { GroupData, LayoutRecord } from "./types";
 
@@ -135,5 +136,92 @@ describe("colours", () => {
     expect(colorOf("status", status, card("a", { status: "••••" }, { masked: ["status"] }))).toBeUndefined();
     expect(colorOf("status", status, card("a", {}))).toBeUndefined();
     expect(colorOf(null, status, card("a", { status: "new" }))).toBeUndefined();
+  });
+});
+
+// ------------------------------------------------------------------------------------------ a workflow's statuses
+
+describe("a workflow's statuses", () => {
+  // registered → review → approved | rejected; back to registered from anywhere (server: WorkflowTests.Schema)
+  const flow: BoardWorkflowInfo = {
+    field: "state", initial: "registered",
+    statuses: [
+      { value: "registered", label: "ثبت‌شده", category: "todo", color: "blue" }, { value: "review", label: "در بررسی", category: "doing", color: "orange" },
+      { value: "approved", label: "تأییدشده", category: "done", color: "green" }, { value: "rejected", label: "ردشده", category: "done", color: "red" },
+    ],
+    moves: { registered: ["review"], review: ["approved", "rejected", "registered"], approved: ["registered"], rejected: ["registered"] },
+  };
+  const state: FieldComponent = { type: "select", key: "state", label: "وضعیت", options: flow.statuses.map((s) => ({ value: s.value, label: s.label })) };
+  const t = (to: string, label: string, require: string[] = []): TransitionInfo => ({ id: to, label, to, require });
+  // a card in review that the person may approve or send back, not reject
+  const inReview = card("a", { state: "review" }, { transitions: [t("approved", "تأیید"), t("registered", "بازگشایی")] });
+  const review = { column: "review", lane: NO_VALUE };
+  const to = (column: string, lane = NO_VALUE) => ({ column, lane });
+
+  it("are the columns, with their colours; «بدون مقدار» only while records saved before the workflow are in it", () => {
+    const cols = boardColumns({ field: "state", fieldDef: state, groups: [g("review", 2)], statuses: flow.statuses });
+    expect(cols.map((c) => [c.label, c.status?.category, c.status?.color])).toEqual([
+      ["ثبت‌شده", "todo", "blue"], ["در بررسی", "doing", "orange"], ["تأییدشده", "done", "green"], ["ردشده", "done", "red"],
+    ]);
+    const legacy = boardColumns({ field: "state", fieldDef: state, groups: [g(null, 1)], statuses: flow.statuses });
+    expect(legacy.map((c) => c.key)).toEqual(["registered", "review", "approved", "rejected", NO_VALUE]);
+    expect(legacy[4].status).toBeUndefined();
+  });
+
+  it("let a card go only where a transition it offers leads, never to an empty status", () => {
+    const axes = { field: "state", flow };
+    expect(moveTransition(inReview, axes, review, to("approved"))).toEqual(t("approved", "تأیید"));
+    expect(moveTransition(inReview, axes, review, to("rejected"))).toBeNull();
+    expect(canMove({ field: "state", from: review, to: to("approved"), laneMovable: false, card: inReview, flow })).toBe(true);
+    expect(canMove({ field: "state", from: review, to: to("rejected"), laneMovable: false, card: inReview, flow })).toBe(false);
+    expect(canMove({ field: "state", from: review, to: to(NO_VALUE), laneMovable: false, card: inReview, flow })).toBe(false);
+    // a card that offers nothing (the person may not edit it, or a move of it awaits the server's answer) stays
+    expect(canMove({ field: "state", from: review, to: to("approved"), laneMovable: false, card: { ...inReview, transitions: [] }, flow })).toBe(false);
+    // a record saved before the workflow reads as the initial status: given it, it takes no transition
+    const legacy = card("b", {}, { transitions: [t("review", "ارسال")] });
+    expect(moveTransition(legacy, axes, to(NO_VALUE), to("registered"))).toBeUndefined();
+    expect(moveTransition(legacy, axes, to(NO_VALUE), to("review"))).toEqual(t("review", "ارسال"));
+    expect(moveTransition(legacy, axes, to(NO_VALUE), to("approved"))).toBeNull();
+    // a value that is no status (a column for a removed option) takes no card
+    expect(moveTransition(inReview, axes, review, to("lost"))).toBeNull();
+  });
+
+  it("apply to lanes of the status field, and to nothing when the board is of another field", () => {
+    const lanes = { field: "branch", laneField: "state", flow };
+    expect(moveTransition(inReview, lanes, { column: "A", lane: "review" }, { column: "A", lane: "approved" })).toEqual(t("approved", "تأیید"));
+    expect(canMove({ field: "branch", from: { column: "A", lane: "review" }, to: { column: "A", lane: "rejected" }, laneMovable: true, card: inReview, laneField: "state", flow })).toBe(false);
+    // across columns of the other field the status stays: any column
+    expect(canMove({ field: "branch", from: { column: "A", lane: "review" }, to: { column: "B", lane: "review" }, laneMovable: true, card: inReview, laneField: "state", flow })).toBe(true);
+    expect(moveTransition(inReview, { field: "branch", flow }, to("A"), to("B"))).toBeUndefined();
+    expect(moveTransition(inReview, { field: "state", flow: null }, review, to("rejected"))).toBeUndefined();
+  });
+
+  it("take the keyboard past the columns a card may not go to", () => {
+    const cols = boardColumns({ field: "state", fieldDef: state, groups: [], statuses: flow.statuses });
+    const ok = (c: { key: string }) => canMove({ field: "state", from: review, to: to(c.key), laneMovable: false, card: inReview, flow });
+    // right to left: the next column is the left one; «تأییدشده» is next, «ردشده» beyond it is not offered
+    expect(neighbour(cols, "review", 1, ok)?.key).toBe("approved");
+    expect(neighbour(cols, "review", -1, ok)?.key).toBe("registered");
+    const onlyBack = { ...inReview, transitions: [t("registered", "بازگشایی")] };
+    expect(neighbour(cols, "review", 1, (c) => canMove({ field: "state", from: review, to: to(c.key), laneMovable: false, card: onlyBack, flow }))).toBeUndefined();
+    const fromNew = card("c", { state: "registered" }, { transitions: [t("approved", "تأیید سریع")] });
+    expect(neighbour(cols, "registered", 1, (c) => canMove({ field: "state", from: to("registered"), to: to(c.key), laneMovable: false, card: fromNew, flow }))?.key).toBe("approved");
+  });
+
+  it("move chosen cards each along its own transitions, and whole columns to the statuses the server lists", () => {
+    const other = card("b", { state: "review" }, { transitions: [t("rejected", "رد", ["note"]), t("registered", "بازگشایی")] });
+    const chosen = [{ card: inReview, cell: review }, { card: other, cell: review }];
+    expect(chosenMoves(chosen, "state", "approved", flow).map((c) => c.id)).toEqual(["a"]);
+    expect(chosenMoves(chosen, "state", "rejected", flow).map((c) => c.id)).toEqual(["b"]);
+    expect(chosenMoves(chosen, "state", "registered", flow).map((c) => c.id)).toEqual(["a", "b"]);
+    const cols = boardColumns({ field: "state", fieldDef: state, groups: [g(null, 1)], statuses: flow.statuses });
+    expect(columnTargets(cols, "state", "review", flow).map((c) => c.key)).toEqual(["registered", "approved", "rejected"]);
+    expect(columnTargets(cols, "state", "approved", flow).map((c) => c.key)).toEqual(["registered"]);
+    // records without a status move as the initial status does
+    expect(columnTargets(cols, "state", NO_VALUE, flow).map((c) => c.key)).toEqual(["review"]);
+    // someone who may change no status: nothing
+    expect(columnTargets(cols, "state", "review", { ...flow, moves: { review: [] } })).toEqual([]);
+    // a board of another field: every other column
+    expect(columnTargets(cols, "branch", "review", flow).map((c) => c.key)).toEqual(["registered", "approved", "rejected", NO_VALUE]);
   });
 });

@@ -21,13 +21,15 @@ const CARD_TYPES = ["text", "number", "currency", "percent", "date", "datetime",
 
 type Options = { board: BoardOptions; calendar: CalendarOptions; timeline: TimelineOptions };
 
-/** First options of a layout for a form: a status-like choice for the board; its date fields for the calendar and timeline. */
-export function defaultOptions<K extends keyof Options>(layout: K, fields: FieldComponent[]): Options[K] {
+/** First options of a layout for a form: the board's columns are the statuses of the form's workflow (its status field),
+ * else a status-like choice; its date fields for the calendar and timeline. */
+export function defaultOptions<K extends keyof Options>(layout: K, fields: FieldComponent[], workflowField?: string | null): Options[K] {
   const plain = fields.filter((f) => !f.sensitive);
   const dates = [...plain.filter((f) => isDateField(f.key, f)).map((f) => f.key), ...SYSTEM_DATES];
   if (layout === "board") {
     const choices = plain.filter((f) => ["select", "radio"].includes(f.type) && f.options?.length);
-    const field = choices.find((f) => STATUS_LIKE.test(f.key) || STATUS_LIKE.test(f.label))?.key
+    const field = choices.find((f) => f.key === workflowField)?.key
+      ?? choices.find((f) => STATUS_LIKE.test(f.key) || STATUS_LIKE.test(f.label))?.key
       ?? choices[0]?.key ?? plain.find((f) => isBoardField(f.key, f))?.key ?? "$status";
     const cardFields = plain.filter((f) => f.key !== field && CARD_TYPES.includes(f.type)).slice(0, 2).map((f) => f.key);
     return { field, cardFields, columns: null, hideEmpty: false, swimlane: null, colorField: null } as Options[K];
@@ -37,17 +39,17 @@ export function defaultOptions<K extends keyof Options>(layout: K, fields: Field
 }
 
 /** The options a layout runs with: the person's or the view's, else the form's defaults. */
-export function layoutOptions(options: LayoutOptions, fields: FieldComponent[]): Options {
+export function layoutOptions(options: LayoutOptions, fields: FieldComponent[], workflowField?: string | null): Options {
   return {
-    board: options.board ?? defaultOptions("board", fields),
+    board: options.board ?? defaultOptions("board", fields, workflowField),
     calendar: options.calendar ?? defaultOptions("calendar", fields),
     timeline: options.timeline ?? defaultOptions("timeline", fields),
   };
 }
 
 /** What a saved view keeps of the layouts: the chosen one (with its options) and the options of the others set so far. */
-export function layoutDefinition(layout: LayoutKind, options: LayoutOptions, fields: FieldComponent[]) {
-  const all = layoutOptions(options, fields);
+export function layoutDefinition(layout: LayoutKind, options: LayoutOptions, fields: FieldComponent[], workflowField?: string | null) {
+  const all = layoutOptions(options, fields, workflowField);
   return {
     layout,
     board: layout === "board" ? all.board : options.board ?? null,
@@ -88,12 +90,14 @@ const LAYOUT_ICONS: Record<LayoutKind, ReactNode> = {
 };
 
 /** The layout picker and the settings of the chosen layout. */
-export function LayoutBar({ layout, onLayout, options, onOptions, fields, disabled }: {
+export function LayoutBar({ layout, onLayout, options, onOptions, fields, workflowField, disabled }: {
   layout: LayoutKind;
   onLayout: (l: LayoutKind) => void;
   options: LayoutOptions;
   onOptions: (o: LayoutOptions) => void;
   fields: FieldComponent[];
+  /** the status field of the form's workflow (the board's default columns) */
+  workflowField?: string | null;
   disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -108,7 +112,7 @@ export function LayoutBar({ layout, onLayout, options, onOptions, fields, disabl
       )}
       {layout !== "table" && (
         <Drawer title={`تنظیم ${LAYOUT_LABELS[layout]}`} open={open} onClose={() => setOpen(false)} size="large">
-          <LayoutSettings layout={layout} options={layoutOptions(options, fields)} onChange={onOptions} fields={fields} />
+          <LayoutSettings layout={layout} options={layoutOptions(options, fields, workflowField)} onChange={onOptions} fields={fields} />
           <Typography.Paragraph type="secondary" style={{ marginTop: 12 }}>
             برای نگه داشتن این تنظیمات، نما را ذخیره کنید.
           </Typography.Paragraph>
@@ -119,17 +123,19 @@ export function LayoutBar({ layout, onLayout, options, onOptions, fields, disabl
 }
 
 /** The chosen layout over the page's query (view, filter, search or RQL); the table stays on the page itself. */
-export function LayoutBody({ layout, options, formId, query, fields, onOpen, bulk }: {
+export function LayoutBody({ layout, options, formId, query, fields, workflowField, onOpen, bulk }: {
   layout: LayoutKind;
   options: LayoutOptions;
   formId: string;
   query: BaseQuery;
   fields: FieldComponent[];
+  /** the status field of the form's workflow (the board's default columns) */
+  workflowField?: string | null;
   onOpen: (r: LayoutRecord) => void;
   /** bulk changes of several cards (the board) */
   bulk?: BoardBulk;
 }) {
-  const o = layoutOptions(options, fields);
+  const o = layoutOptions(options, fields, workflowField);
   if (layout === "board") return <BoardView formId={formId} query={query} options={o.board} fields={fields} onOpen={onOpen} bulk={bulk} />;
   if (layout === "calendar") return <CalendarView formId={formId} query={query} options={o.calendar} fields={fields} onOpen={onOpen} />;
   if (layout === "timeline") return <TimelineView formId={formId} query={query} options={o.timeline} fields={fields} onOpen={onOpen} />;

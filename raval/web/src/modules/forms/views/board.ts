@@ -1,5 +1,7 @@
-// The board's columns, lanes, colours and moves (pure; the server groups and counts: RecordQuery.Grouped).
+// The board's columns, lanes, colours and moves (pure; the server groups and counts: RecordQuery.Grouped). On a form with
+// a workflow, a move that changes the status field is a transition the card offers (docs/spec/WORK.md §G).
 import { STATUS_LABELS, type FieldComponent } from "@/components/forms/schema";
+import type { BoardWorkflowInfo, StatusInfo, TransitionInfo } from "../workflow/model";
 import type { BoardColumnDef, GroupData, LayoutRecord } from "./types";
 
 /** Key of the «بدون مقدار» column and lane (option values never hold a NUL). */
@@ -35,6 +37,8 @@ export interface BoardColumn {
   over: boolean;
   /** a value the records hold that is not among the field's options (a removed option, say) */
   extra: boolean;
+  /** the workflow's status the column is (a board of the workflow's status field): its category and colour */
+  status?: StatusInfo;
 }
 
 export interface BoardLane {
@@ -50,7 +54,8 @@ const byLabel = (a: { label: string }, b: { label: string }) => a.label.localeCo
  * The columns of a board: the view's own columns (in its order, with its labels and WIP limits); else the field's
  * options plus «بدون مقدار»; else (people, units, owners) the values the readable records hold, by name. Counts come
  * from the server's groups summed over lanes. Values the records hold outside the default columns get columns of their
- * own at the end; a view that lists its columns shows only those.
+ * own at the end; a view that lists its columns shows only those. The columns of a workflow's status field are its
+ * statuses: «بدون مقدار» only while records saved before the workflow are in it (a status is never emptied).
  */
 export function boardColumns(opts: {
   field: string;
@@ -58,6 +63,8 @@ export function boardColumns(opts: {
   configured?: BoardColumnDef[] | null;
   groups: GroupData[];
   hideEmpty?: boolean;
+  /** the workflow's statuses, when the field is its status field */
+  statuses?: StatusInfo[] | null;
 }): BoardColumn[] {
   const { field, fieldDef, configured, groups } = opts;
   const counts = new Map<string, number>();
@@ -86,12 +93,14 @@ export function boardColumns(opts: {
     const key = keyOf(b.value);
     const count = counts.get(key) ?? 0;
     const wip = typeof b.wip === "number" && b.wip > 0 ? b.wip : null;
-    return { key, value: b.value, label: b.label, wip, count, over: wip !== null && count > wip, extra };
+    const status = opts.statuses?.find((s) => s.value === b.value);
+    return { key, value: b.value, label: b.label, wip, count, over: wip !== null && count > wip, extra, ...(status ? { status } : {}) };
   };
-  const columns = base.map((b) => column(b, false));
+  let columns = base.map((b) => column(b, false));
   if (!configured?.length)
     for (const [k, n] of counts)
       if (n > 0 && !columns.some((c) => c.key === k)) columns.push(column({ value: valueOfKey(k), label: labels.get(k) ?? k }, true));
+  if (opts.statuses) columns = columns.filter((c) => c.key !== NO_VALUE || c.count > 0);
   return opts.hideEmpty ? columns.filter((c) => c.count > 0) : columns;
 }
 
@@ -118,14 +127,41 @@ export const groupCell = (g: GroupData): Cell => ({ column: keyOf(g.value), lane
 /** The cards of a cell (server order), or [] for an empty one. */
 export const cellGroup = (groups: GroupData[], cell: Cell) => groups.find((g) => sameCell(groupCell(g), cell));
 
+/** The board's columns and lanes: their fields, and the form's workflow (null without one). */
+export interface BoardAxes {
+  field: string;
+  laneField?: string | null;
+  flow?: BoardWorkflowInfo | null;
+}
+
+/**
+ * The transition a move of a card takes, when its column (or lane) is the workflow's status field: one the card offers
+ * to the target status (the server's list for the person; the server decides again — RecordWorkflow.Check). null: the
+ * move changes the status along no transition the card offers (or empties it, or to a value that is no status) — the
+ * board refuses it. undefined: the move leaves the status as it is, or gives a record saved without a status (one that
+ * reads as the initial status) the initial status, which takes no transition.
+ */
+export function moveTransition(card: LayoutRecord, axes: BoardAxes, from: Cell, to: Cell): TransitionInfo | null | undefined {
+  const flow = axes.flow;
+  if (!flow) return undefined;
+  const [a, b] = flow.field === axes.field ? [from.column, to.column] : flow.field === axes.laneField ? [from.lane, to.lane] : [];
+  if (a === undefined || b === undefined || a === b) return undefined;
+  const known = (k: string) => k !== NO_VALUE && flow.statuses.some((s) => s.value === k);
+  if (!known(b)) return null;
+  if (!known(a) && b === flow.initial) return undefined;
+  return card.transitions?.find((t) => t.to === b) ?? null;
+}
+
 /** Whether a card may be dropped there: not where it is, across lanes only when the lane field can be set, never on a
- * missing owner, and a submitted record never back to draft (the server refuses the same moves). */
-export function canMove(opts: { field: string; from: Cell; to: Cell; laneMovable: boolean }): boolean {
+ * missing owner, a submitted record never back to draft, and with a workflow a status only along a transition the card
+ * offers (the server refuses the same moves). Without the card only the moves of every card are decided. */
+export function canMove(opts: { field: string; from: Cell; to: Cell; laneMovable: boolean; card?: LayoutRecord; laneField?: string | null; flow?: BoardWorkflowInfo | null }): boolean {
   const { field, from, to } = opts;
   if (sameCell(from, to)) return false;
   if (from.lane !== to.lane && !opts.laneMovable) return false;
   if (field === "$owner" && to.column === NO_VALUE) return false;
   if (field === "$status" && to.column === "draft" && from.column !== "draft") return false;
+  if (opts.card && moveTransition(opts.card, opts, from, to) === null) return false;
   return true;
 }
 
@@ -140,10 +176,13 @@ export function moveSet(field: string, from: Cell, to: Cell, laneField?: string 
   return set;
 }
 
-/** The column next to a card's (keyboard moves). In a right-to-left page «next» is the column to the left. */
-export function neighbour(columns: BoardColumn[], key: string, step: 1 | -1): BoardColumn | undefined {
+/** The nearest column a card may go to on that side of its own (keyboard moves; columns it may not go to are passed
+ * over). In a right-to-left page «next» is the column to the left. */
+export function neighbour(columns: BoardColumn[], key: string, step: 1 | -1, ok: (c: BoardColumn) => boolean = () => true): BoardColumn | undefined {
   const i = columns.findIndex((c) => c.key === key);
-  return i < 0 ? undefined : columns[i + step];
+  if (i < 0) return undefined;
+  for (let j = i + step; j >= 0 && j < columns.length; j += step) if (ok(columns[j])) return columns[j];
+  return undefined;
 }
 
 /** The board after a move, before the server answers: the card leaves its cell and goes on top of the target's, counts follow
@@ -210,17 +249,23 @@ export function keepChosen(ids: ReadonlySet<string>, groups: GroupData[]): Map<s
 }
 
 /** The chosen cards a move to a column changes, each in its own lane: not those already there, nor those the column does
- * not take (a submitted record back to draft, a record without an owner). */
-export function chosenMoves(chosen: Iterable<Chosen>, field: string, column: string): LayoutRecord[] {
+ * not take (a submitted record back to draft, a record without an owner, a status no transition of the card leads to). */
+export function chosenMoves(chosen: Iterable<Chosen>, field: string, column: string, flow?: BoardWorkflowInfo | null): LayoutRecord[] {
   const out: LayoutRecord[] = [];
   for (const { card, cell } of chosen)
-    if (canMove({ field, from: cell, to: { column, lane: cell.lane }, laneMovable: false })) out.push(card);
+    if (canMove({ field, from: cell, to: { column, lane: cell.lane }, laneMovable: false, card, flow })) out.push(card);
   return out;
 }
 
-/** The columns a whole column's cards may move to (in every lane). */
-export const columnTargets = (columns: BoardColumn[], field: string, from: string) =>
-  columns.filter((c) => canMove({ field, from: { column: from, lane: NO_VALUE }, to: { column: c.key, lane: NO_VALUE }, laneMovable: false }));
+/** The columns a whole column's cards may move to (in every lane). The cards of a workflow's status go to the statuses
+ * the server lists for the person (moves; a column without a status is the initial one's); each record is decided again. */
+export function columnTargets(columns: BoardColumn[], field: string, from: string, flow?: BoardWorkflowInfo | null): BoardColumn[] {
+  const all = columns.filter((c) => canMove({ field, from: { column: from, lane: NO_VALUE }, to: { column: c.key, lane: NO_VALUE }, laneMovable: false }));
+  if (!flow || flow.field !== field) return all;
+  const status = flow.statuses.some((s) => s.value === from) ? from : flow.initial ?? "";
+  const reach = flow.moves?.[status] ?? [];
+  return all.filter((c) => reach.includes(c.key));
+}
 
 // ------------------------------------------------------------------------------------------ colours
 

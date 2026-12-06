@@ -25,6 +25,9 @@ public sealed class WorkflowTransition
     public string? ConditionText { get; init; }
     /// <summary>Fields that must hold a value once the transition is taken (its validators).</summary>
     public IReadOnlyList<string> Require { get; init; } = [];
+    /// <summary>Fields shown when the transition is taken (its screen), to fill or change with it; the screens also ask
+    /// for the required fields the record leaves empty. The values go with the status in one save, checked as any.</summary>
+    public IReadOnlyList<string> Screen { get; init; } = [];
     /// <summary>Automation actions run once after the transition (kept as rules of the form by the automation module).</summary>
     public JsonArray Actions { get; init; } = [];
 
@@ -127,6 +130,7 @@ public sealed class WorkflowDef
                     Condition = t["condition"] is JsonObject c ? c.DeepClone() : null,
                     ConditionText = J.Str(t, "conditionText") is { } text && !string.IsNullOrWhiteSpace(text) ? text.Trim() : null,
                     Require = Strings(t["require"]).Distinct().ToList(),
+                    Screen = Strings(t["screen"]).Where(s => s != key).Distinct().ToList(),
                     Actions = t["actions"] is JsonArray a ? (JsonArray)a.DeepClone() : [],
                 });
             }
@@ -154,5 +158,6 @@ public sealed class WorkflowDef
         ["label"] = t.Label,
         ["to"] = t.To,
         ["require"] = new JsonArray(t.Require.Select(r => (JsonNode?)JsonValue.Create(r)).ToArray()),
+        ["screen"] = new JsonArray(t.Screen.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray()),
     };
 }

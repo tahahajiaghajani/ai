@@ -156,6 +156,21 @@ describe("record page: transition buttons", () => {
     await unmount();
   }, 20_000);
 
+  it("shows a transition's screen though nothing is required, and sends what was filled or changed there", async () => {
+    answers.patch = () => ({ id: "r1", readable: true, version: 8 });
+    const { onDone, unmount, div } = await mount([{ id: "approve", label: "تأیید", to: "approved", require: [], screen: ["title", "note"] }]);
+    await click(button(div, "تأیید"));
+    await waitFor(() => !!document.querySelector(".ant-modal textarea"), "the transition's screen");
+    expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
+    // the record's values as they are; nothing on it is required
+    expect(document.querySelector<HTMLInputElement>(".ant-modal input")!.value).toBe("وام");
+    await type(document.querySelector(".ant-modal textarea") as HTMLTextAreaElement, "با سقف کمتر");
+    await click([...document.querySelectorAll(".ant-modal-footer button")].find((b) => b.textContent?.includes("تأیید")));
+    await waitFor(() => onDone.mock.calls.length === 1, "the transition");
+    expect(calls.filter((c) => c.method === "PATCH").map((c) => c.body)).toEqual([{ set: { note: "با سقف کمتر", state: "approved" }, expectedVersion: 7 }]);
+    await unmount();
+  }, 20_000);
+
   it("shows the server's Persian refusal once, and reloads a record changed meanwhile", async () => {
     const { ApiError } = await import("@/app/api");
     const refusal = "انجام «تأیید» برای شما مجاز نیست.";

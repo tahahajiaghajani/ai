@@ -41,7 +41,7 @@ public class WorkflowTests(AutomationTestApp app) : IClassFixture<AutomationTest
             {"value":"registered","category":"todo","color":"blue"},{"value":"review","category":"doing","color":"orange"},
             {"value":"approved","category":"done","color":"green"},{"value":"rejected","category":"done","color":"red"}],
           "transitions":[
-            {"id":"submit","label":"ارسال برای بررسی","from":["registered"],"to":"review"},
+            {"id":"submit","label":"ارسال برای بررسی","from":["registered"],"to":"review","screen":["reviewer"]},
             {"id":"approve","label":"تأیید","from":["review"],"to":"approved",
              "who":[{"type":"group","id":"{{{approvers}}}"}],"whoFields":["reviewer"],"conditionText":"amount < 1000000"{{{approveActions}}}},
             {"id":"reject","label":"رد","from":["review"],"to":"rejected","require":["note"]},
@@ -85,6 +85,10 @@ public class WorkflowTests(AutomationTestApp app) : IClassFixture<AutomationTest
         var (w, form, _) = await Setup();
         var rid = await AutomationWorld.Record(w.Clerk, form, new { title = "درخواست ۱", amount = 500 });
         Assert.Equal("registered", await State(rid));
+        // the record page offers sending it for review, with the transition's screen (the reviewer is chosen with it)
+        var offered = (await w.Clerk.GetJson($"/api/forms/{form}/records/{rid}"))["workflow"]!["transitions"]!.AsArray();
+        Assert.Equal("submit", Str(Assert.Single(offered)!["id"]));
+        Assert.Equal(["reviewer"], offered[0]!["screen"]!.AsArray().Select(Str).ToList());
 
         // a new record does not start in another status
         var (status, title, errors) = await Refusal(await FormsKit.TryCreate(w.Clerk, form, new { title = "درخواست ۲", state = "approved" }));
@@ -375,6 +379,54 @@ public class WorkflowTests(AutomationTestApp app) : IClassFixture<AutomationTest
         Assert.Equal(["rejected", "registered"], clerk[small]);               // not an approver
         var manager = await Moves(w.Manager);                                 // reads only: nothing moves
         Assert.All(manager.Values, Assert.Empty);
+
+        // the moves of whole columns: the targets of the transitions out of each status (approving names a field of the
+        // record too, so the clerk may approve some records); none for someone who may not edit the records
+        var expected = new Dictionary<string, List<string?>>
+        {
+            ["registered"] = ["review"], ["review"] = ["approved", "rejected", "registered"], ["approved"] = ["registered"], ["rejected"] = ["registered"],
+        };
+        Assert.Equal(expected, await ColumnMoves(w.Designer, form));
+        Assert.Equal(expected, await ColumnMoves(w.Clerk, form));
+        Assert.All((await ColumnMoves(w.Manager, form)).Values, Assert.Empty);
+        Assert.Equal("registered", Str((await FormsKit.List(w.Clerk, form, new { group = new { field = "state" } }))["workflow"]!["initial"]));
+    }
+
+    private static async Task<Dictionary<string, List<string?>>> ColumnMoves(HttpClient c, Guid form, string field = "state")
+    {
+        var moves = (await FormsKit.List(c, form, new { group = new { field } }))["workflow"]!["moves"]!.AsObject();
+        return moves.ToDictionary(m => m.Key, m => m.Value!.AsArray().Select(Str).ToList());
+    }
+
+    [DbFact]
+    public async Task AColumnMovesOnlyToStatusesTheTransitionsLetThePersonReach()
+    {
+        var w = await World();
+        var signers = await app.CreateGroup("امضاکنندگان " + Guid.NewGuid().ToString("N")[..6], w.DesignerId);
+        string StageSchema(string stageAccess) => $$$"""
+            {"components":[
+              {"type":"text","key":"title","label":"عنوان"},
+              {"type":"select","key":"stage","label":"مرحله","options":[
+                {"value":"open","label":"باز"},{"value":"signed","label":"امضاشده"},{"value":"closed","label":"بسته"}]{{{stageAccess}}}},
+              {"type":"user","key":"signer","label":"امضاکننده"}
+            ],
+            "workflow":{"field":"stage","transitions":[
+              {"id":"sign","label":"امضا","from":["open"],"to":"signed","who":[{"type":"group","id":"{{{signers}}}"}]},
+              {"id":"close","label":"بستن","from":["signed"],"to":"closed","whoFields":["signer"]},
+              {"id":"drop","label":"کنار گذاشتن","from":["open"],"to":"closed"}
+            ]}}
+            """;
+        var form = await FormsKit.Form(w.Admin, w.Workspace, $"wfc_{Guid.NewGuid().ToString("N")[..8]}", StageSchema(""));
+        // signing names a group only: the clerk, not in it, never signs; closing names a field of the record
+        Assert.Equal(new Dictionary<string, List<string?>> { ["open"] = ["signed", "closed"], ["signed"] = ["closed"], ["closed"] = [] },
+            await ColumnMoves(w.Designer, form, "stage"));
+        Assert.Equal(new Dictionary<string, List<string?>> { ["open"] = ["closed"], ["signed"] = ["closed"], ["closed"] = [] },
+            await ColumnMoves(w.Clerk, form, "stage"));
+        // the status field read-only for the clerk: none of the clerk's columns moves
+        var locked = await FormsKit.Form(w.Admin, w.Workspace, $"wfl_{Guid.NewGuid().ToString("N")[..8]}",
+            StageSchema($$""","access":{"readOnlyFor":[{"type":"user","id":"{{w.ClerkId}}","name":"clerk"}]}"""));
+        Assert.All((await ColumnMoves(w.Clerk, locked, "stage")).Values, Assert.Empty);
+        Assert.Equal(["signed", "closed"], (await ColumnMoves(w.Designer, locked, "stage"))["open"]);
     }
 
     // ------------------------------------------------------------------------------------------ actions after a transition
@@ -465,6 +517,14 @@ public class WorkflowTests(AutomationTestApp app) : IClassFixture<AutomationTest
             m => m.StartsWith("شرط گذار «برو»:", StringComparison.Ordinal));
         Assert.Contains("گذار «برو» «کد ملی» را لازم می‌داند که حساس است یا برای کسانی پنهان است.",
             Lint("""{"field":"state","transitions":[{"id":"go","label":"برو","from":["a"],"to":"b","require":["nationalCode"]}]}"""));
+        // a transition's screen: fields people fill with it, none closed to anyone, never the status itself
+        Assert.Empty(Lint("""{"field":"state","transitions":[{"id":"go","label":"برو","from":["a"],"to":"b","screen":["reviewer","title"]}]}"""));
+        Assert.Equal([
+                "صفحهٔ گذار «برو» «محرمانه» را نشان می‌دهد که حساس است یا برای کسانی پنهان است.",
+                "وضعیت را خود گذار «برو» تعیین می‌کند؛ «وضعیت» در صفحهٔ آن نمی‌آید.",
+                "فیلد «gone» در صفحهٔ گذار «برو» در فرم نیست.",
+            ],
+            Lint("""{"field":"state","transitions":[{"id":"go","label":"برو","from":["a"],"to":"b","screen":["secret","state","gone"]}]}"""));
         Assert.Contains("«مبلغ» در گذار «برو» فیلد کاربر، گروه یا واحد سازمانی نیست.",
             Lint("""{"field":"state","transitions":[{"id":"go","label":"برو","from":["a"],"to":"b","whoFields":["amount"]}]}"""));
         Assert.Contains("مقدار پیش‌فرض «وضعیت» باید وضعیت آغازین گردش کار («ب») باشد.", Lint("""{"field":"state","initial":"b"}"""));

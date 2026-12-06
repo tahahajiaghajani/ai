@@ -4,8 +4,8 @@ import { describe, expect, it } from "vitest";
 import type { FieldComponent, FormSchema, WorkflowDef } from "@/components/forms/schema";
 import {
   actionFields, changeField, checkWorkflow, conditionFieldsOf, findTransition, initialOf, layoutDiagram, newTransition, newWorkflow, outgoing,
-  renameField, requireChoices, rqlFields, sequentialTransitions, setInitial, sourcesOf, statusesOf, statusFieldChoices, syncWorkflow, whoFieldChoices,
-  withoutStatus, workflowView, NODE_W,
+  renameField, requireChoices, rqlFields, screenChoices, screenOf, sequentialTransitions, setInitial, sourcesOf, statusesOf, statusFieldChoices,
+  syncWorkflow, whoFieldChoices, withoutStatus, workflowView, NODE_W,
 } from "./model";
 
 const state: FieldComponent = {
@@ -112,6 +112,8 @@ describe("workflow: statuses and transitions", () => {
     expect(renamed.transitions![1].whoFields).toEqual(["approver"]);
     expect(renameField(workflow, "note", "reason")!.transitions![2].require).toEqual(["reason"]);
     expect(renameField(workflow, "state", "phase")!.field).toBe("phase");
+    const withScreen: WorkflowDef = { ...workflow, transitions: [{ id: "submit", label: "ارسال", from: ["registered"], to: "review", screen: ["reviewer", "note"] }] };
+    expect(renameField(withScreen, "reviewer", "approver")!.transitions![0].screen).toEqual(["approver", "note"]);
     expect(renameField(null, "a", "b")).toBeNull();
   });
 
@@ -137,6 +139,8 @@ describe("workflow: what the editor offers", () => {
     expect(statusFieldChoices(s).map((f) => f.key)).toEqual(["state"]);
     expect(whoFieldChoices(s).map((f) => f.key)).toEqual(["reviewer", "$owner", "$createdBy"]);
     expect(requireChoices(s).map((f) => f.key)).toEqual(["title", "amount", "state", "reviewer", "note"]);
+    // a transition's screen: not the status, which the transition sets
+    expect(screenChoices(s).map((f) => f.key)).toEqual(["title", "amount", "reviewer", "note"]);
     expect(rqlFields(s).map((f) => f.key)).not.toContain("nationalCode");
     expect(rqlFields(s).map((f) => f.key)).toContain("$resolvedAt");
     expect(conditionFieldsOf(s).map((f) => f.key)).not.toContain("secretBoss");
@@ -191,6 +195,25 @@ describe("workflow: the designer's checks", () => {
     ]);
   });
 
+  it("names required and screen fields that are gone or closed to someone, and the status on a screen", () => {
+    const wf: WorkflowDef = {
+      ...workflow,
+      transitions: [
+        { id: "submit", label: "ارسال", from: ["registered"], to: "review", require: ["gone", "nationalCode"], screen: ["reviewer", "state", "secretBoss", "lost"] },
+        { id: "back", label: "بازگشت", from: ["*"], to: "registered" },
+        { id: "approve", label: "تأیید", from: ["review"], to: "approved" },
+        { id: "reject", label: "رد", from: ["review"], to: "rejected" },
+      ],
+    };
+    expect(messages(wf)).toEqual([
+      "error: فیلد «gone» که گذار «ارسال» لازم می‌داند در فرم نیست.",
+      "error: گذار «ارسال» «کد ملی» را لازم می‌داند که حساس است یا برای کسانی پنهان است.",
+      "error: وضعیت را خود گذار «ارسال» تعیین می‌کند؛ «وضعیت درخواست» در صفحهٔ آن نمی‌آید.",
+      "error: صفحهٔ گذار «ارسال» «مدیر پنهان» را نشان می‌دهد که حساس است یا برای کسانی پنهان است.",
+      "error: فیلد «lost» در صفحهٔ گذار «ارسال» در فرم نیست.",
+    ]);
+  });
+
   it("warns of a workflow that moves nothing and of statuses no transition reaches", () => {
     expect(messages({ field: "state" })).toEqual(["warning: گردش کار هیچ گذاری ندارد؛ وضعیت رکوردها پس از ثبت تغییر نمی‌کند."]);
     expect(messages({ field: "state", transitions: [{ id: "t1", label: "بررسی", from: ["registered"], to: "review" }] })).toEqual([
@@ -218,6 +241,16 @@ describe("workflow: the forms", () => {
     // no workflow: as it was
     const plain = schema(null);
     expect(workflowView(plain, undefined, true)).toEqual({ schema: plain, states: undefined });
+  });
+
+  it("shows a transition's screen, then the required fields the record leaves empty, before it is taken", () => {
+    const field = (k: string) => fields.find((f) => f.key === k);
+    const t = { id: "reject", label: "رد", to: "rejected", require: ["note", "title"], screen: ["reviewer"] };
+    expect(screenOf(t, { title: "وام" }, field).map((f) => f.key)).toEqual(["reviewer", "note"]);
+    expect(screenOf({ ...t, screen: ["note", "reviewer"] }, { title: "وام", note: "دارد" }, field).map((f) => f.key)).toEqual(["note", "reviewer"]);
+    // nothing to show: taken at once
+    expect(screenOf({ ...t, screen: [] }, { title: "وام", note: "دارد" }, field)).toEqual([]);
+    expect(screenOf({ id: "x", label: "x", to: "review", require: [] }, {}, field)).toEqual([]);
   });
 
   it("leaves the status out of values filled from a document", () => {

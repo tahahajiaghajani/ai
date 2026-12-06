@@ -1,6 +1,7 @@
 // Layouts of a records list (server: Modules/Forms/Services/ViewStore.cs, RecordQuery.cs, RecordPatch.cs; docs/spec/WORK.md §A).
 import type { Condition } from "@/lib/conditions";
 import type { RecordItem } from "../api";
+import type { BoardWorkflowInfo, TransitionInfo } from "../workflow/model";
 
 export type LayoutKind = "table" | "board" | "calendar" | "timeline";
 
@@ -57,8 +58,9 @@ export interface BaseQuery {
   sort?: string;
 }
 
-/** A record of a board, calendar or timeline: may the person move it (the server decides again). */
-export type LayoutRecord = RecordItem & { editable?: boolean };
+/** A record of a board, calendar or timeline: may the person move it (the server decides again) and, on a form with a
+ * workflow, the transitions they may take on it now (a move that changes its status must be one of them). */
+export type LayoutRecord = RecordItem & { editable?: boolean; transitions?: TransitionInfo[] };
 
 export interface GroupData {
   value: string | null;
@@ -81,6 +83,8 @@ export interface GroupedList {
   /** cards one answer holds at most (the rest of a cell loads with its own request) */
   cap?: number;
   offset: number;
+  /** the form's workflow (null without one): a column or lane of its status field moves cards by transitions */
+  workflow?: BoardWorkflowInfo | null;
 }
 
 export interface WindowList {

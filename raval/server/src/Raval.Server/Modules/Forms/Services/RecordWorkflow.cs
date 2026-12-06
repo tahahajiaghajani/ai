@@ -199,6 +199,22 @@ public static class RecordWorkflow
             return _wf.Out(from).Where(t => Refusal(t, row, schema) is null).ToList();
         }
 
+        /// <summary>
+        /// For the board's moves of a whole column (or of cards it has not loaded): the statuses records of each status may
+        /// go to, for this person — the targets of the transitions out of it they could take on some record. A transition
+        /// that names people, groups or units they are not among (and no field of the record) is left out, as is one whose
+        /// condition no longer compiles; the record's own people fields, its condition and the fields it requires are
+        /// decided on each record when the change arrives (<see cref="Check"/>). Empty lists when the person cannot change
+        /// the status field (<paramref name="closed"/>: they may not edit the form's records, its workspace is archived, or
+        /// the field is hidden or read-only for them).
+        /// </summary>
+        public JsonObject Targets(bool closed) => new(_wf.Statuses.Select(s => KeyValuePair.Create(s.Value,
+            (JsonNode?)new JsonArray(closed ? [] : _wf.Out(s.Value).Where(Possible).Select(t => (JsonNode?)JsonValue.Create(t.To)).ToArray()))));
+
+        private bool Possible(WorkflowTransition t) =>
+            !(_conditions.TryGetValue(t.Id, out var c) && c.Error is not null)
+            && (!t.Restricted || _who.IsSystem || t.WhoFields.Count > 0 || _principals is { } p && t.Who.Any(r => RecordSecurity.Matches(r, p)));
+
         private bool Allowed(WorkflowTransition t, RecordRow row, ParsedSchema schema)
         {
             if (_principals is not { } p) return false;

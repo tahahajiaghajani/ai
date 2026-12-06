@@ -30,7 +30,8 @@ switch in `web/src/modules/forms/RecordsPage.tsx`; process boards in `web/src/mo
   → the record is validated whole with the new values (server rules, `requiredIf`, unique, calc recomputed),
   field access (`readOnlyFor`/`hiddenFor`, process field states when the record belongs to an open case: refuse
   with a Persian message), edit permission, optimistic concurrency (409 with the current version). History and
-  audit as for any update. `$status` moves use the existing status transitions.
+  audit as for any update. `$status` moves use the existing status transitions; on a form with a workflow (§G) a move
+  of its status field is a transition.
 - **Process boards:** the cases page of a process gets a board layout: columns = the open step (current
   user-task names) plus «پایان‌یافته»; cards = cases the person may see; read-only (cases move by completing tasks).
 - **Acceptance:** a loan form with a `status` select shows as a board; dragging a card changes the field (and its
@@ -315,10 +316,12 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
   else its first option; a default of the field must be it); `statuses: [{ value, category: todo|doing|done, color }]`
   (category «انجام‌نشده/در جریان/انجام‌شده», an AntD tag colour); `transitions: [{ id, label, from: [values] | ["*"],
   to, who?: [principals], whoFields?: [user/users/group/orgUnit fields, "$owner", "$createdBy"], condition?
-  (Condition JSON), conditionText? (RQL), require?: [fields], actions?: [automation actions] }]`. One transition per
-  pair of statuses; one from «هر وضعیت» (`*`) per target, which a transition naming the source explicitly overrides.
-  The linter refuses the rest in Persian (key `workflow`), and sensitive or hidden fields anywhere in conditions,
-  who-fields or required fields (a transition must not become an oracle on them). Publishing also resolves the names
+  (Condition JSON), conditionText? (RQL), require?: [fields], screen?: [fields], actions?: [automation actions] }]`.
+  `require` are its validators; `screen` the fields its screen shows when it is taken (filled or changed with it in the
+  same save, checked as any value; never the status field). One transition per pair of statuses; one from «هر وضعیت»
+  (`*`) per target, which a transition naming the source explicitly overrides. The linter refuses the rest in Persian
+  (key `workflow`), and sensitive or hidden fields anywhere in conditions, who-fields, required fields or screens (a
+  transition must not become an oracle on them). Publishing also resolves the names
   in RQL conditions as the publisher may, and validates the actions as a rule the publisher writes.
 - **Enforced on every write** (`RecordWorkflow.Check`, called by `RecordStore.SaveCore`, through which the PUT of a
   record, the board's/calendar's PATCH, bulk changes, Excel imports, automation rules and the process engine write): a
@@ -336,7 +339,12 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
 - **What the screens get:** the record (`GET …/records/{rid}`) gets `workflow: { field, status, statuses,
   transitions: [{ id, label, to, require }] }` — the transitions the person may take now (none without edit rights,
   when the status field is hidden or read-only for them, or a deleted record); the board query gets `workflow: { field,
-  statuses }` and every card `transitions`; the PATCH answer's record its new `transitions`.
+  initial, statuses, moves }` and every card `transitions`; the PATCH answer's record its new `transitions`. `moves`
+  (`RecordWorkflow.Evaluator.Targets`) maps each status to the statuses its records may go to for this person as a
+  whole column: the targets of the transitions out of it they could take on some record (one that names only
+  principals they are not among is left out; the record's people fields, conditions and required fields are decided on
+  each record); all empty when they may not edit the form's records, its workspace is archived, or the status field is
+  hidden or read-only for them.
 - **Actions after a transition** reuse the automation actions: on publish each transition with actions becomes a
   rule of the form (`auto.rules.workflow_transition`, trigger «تغییر وضعیت» of the field from the statuses it leaves
   to its target, run as the publisher, in the publishing transaction): one history row per transition, so the outbox
@@ -351,15 +359,27 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
   each status's category and colour, lists the transitions (order = order of the buttons) and draws the state diagram
   (`layoutDiagram`: a column per category from right to left, a curved arrow per source, a transition from any status as
   an arrow from above; a transition's name opens it). A transition's drawer edits its title, id, sources, target, who
-  (principals and people fields), condition (ConditionBuilder and RQL text), required fields and actions (the
-  automation action editor, without a secret header). The designer's checks (`checkWorkflow`, key `workflow`) mirror
+  (principals and people fields), condition (ConditionBuilder and RQL text), required fields, the fields of its screen
+  («صفحهٔ گذار») and actions (the automation action editor, without a secret header). The designer's checks (`checkWorkflow`, key `workflow`) mirror
   the server's linter; a renamed field stays referenced (`renameField`) and saving drops the statuses of options the
   field no longer has (`syncWorkflow`). The record page shows the status as a coloured tag and a button per transition
   the person may take (`TransitionButtons`: the first three, the rest under «گذارهای دیگر»): one PATCH with the status
-  and the required fields at the version shown — empty required fields are asked first (`RequiredFieldsModal`), a
-  refusal shows the server's Persian reason, a record changed meanwhile loads again. The status field is read-only in
+  and what its screen filled or changed, at the version shown — the transition's screen and the required fields the
+  record leaves empty are shown first (`screenOf`, `TransitionScreen`; the required ones checked), a refusal shows the
+  server's Persian reason, a record changed meanwhile loads again. The status field is read-only in
   the record's edit form and in a new record's form, which shows the initial status (`workflowView`); values filled
   from a document leave it out.
+- **The board as the workflow** (web `views/board.ts` `moveTransition`/`canMove`, `BoardView`): a new board of a form
+  with a workflow opens on its status field (`defaultOptions`); its columns are the statuses with their colours
+  («بدون مقدار» only while records saved before the workflow are in it). A move that changes the status — a column of
+  the status field, or a lane of it — is a transition: a card goes only where a transition it offers leads (other
+  cells refuse the drop and are dimmed, the card's «انتقال به» names each move by its transition, Alt+←/→ passes over
+  the statuses it cannot reach), never to an empty status; a record without a status moves as the initial status and
+  may be given it. A transition with a screen, or whose required fields the card leaves empty, shows them first (the
+  record page's `TransitionScreen`) and what is filled there goes with the move's PATCH. A moved card offers its next transitions once the server's
+  answer brings them. Chosen cards move each along its own transitions (the menu lists the statuses some chosen card
+  may reach); a whole column moves to the statuses `moves` lists, every record decided again by the bulk change (the
+  refusals in its report, in Persian). The server refuses the same moves on every path.
 
 ---
 

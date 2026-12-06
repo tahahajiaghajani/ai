@@ -17,7 +17,7 @@ import type { LintIssue } from "../api";
 import { WorkflowDiagram } from "./WorkflowDiagram";
 import {
   ANY, CATEGORIES, CATEGORY_LABELS, COLORS, COLOR_HEX, COLOR_LABELS, actionFields, changeField, checkWorkflow, conditionFieldsOf, initialOf,
-  newTransition, newWorkflow, requireChoices, rqlFields, sequentialTransitions, setInitial, setStatus, statusFieldChoices, statusesOf,
+  newTransition, newWorkflow, requireChoices, rqlFields, screenChoices, sequentialTransitions, setInitial, setStatus, statusFieldChoices, statusesOf,
   whoFieldChoices, type StatusInfo, type WorkflowIssue,
 } from "./model";
 
@@ -206,20 +206,22 @@ function StatusTable({ statuses, initial, onChange }: {
   );
 }
 
-/** A transition's rules in short: who, condition, required fields, actions. */
+/** A transition's rules in short: who, condition, required fields, its screen, actions. */
 function Rules({ t, schema }: { t: WorkflowTransitionDef; schema: FormSchema }) {
   const fields = flattenFields(schema.components);
   const whoFields = whoFieldChoices(schema);
   const who = [...(t.who ?? []).map((p) => p.name || p.type), ...(t.whoFields ?? []).map((k) => whoFields.find((f) => f.key === k)?.label ?? k)];
   const require = (t.require ?? []).map((k) => fields.find((f) => f.key === k)?.label ?? k);
+  const screen = (t.screen ?? []).map((k) => fields.find((f) => f.key === k)?.label ?? k);
   const conditional = !!t.condition || !!t.conditionText?.trim();
   const actions = t.actions?.length ?? 0;
-  if (!who.length && !conditional && !require.length && !actions) return <span className="muted">همه</span>;
+  if (!who.length && !conditional && !require.length && !screen.length && !actions) return <span className="muted">همه</span>;
   return (
     <Space size={[4, 4]} wrap>
       {who.length > 0 && <Tooltip title={who.join("، ")}><Tag>فقط {who.length === 1 ? who[0] : `${faNum(who.length)} گیرنده`}</Tag></Tooltip>}
       {conditional && <Tag>شرط</Tag>}
       {require.length > 0 && <Tooltip title={require.join("، ")}><Tag>{faNum(require.length)} فیلد لازم</Tag></Tooltip>}
+      {screen.length > 0 && <Tooltip title={screen.join("، ")}><Tag>صفحهٔ گذار</Tag></Tooltip>}
       {actions > 0 && <Tag color="purple">{faNum(actions)} اقدام</Tag>}
     </Space>
   );
@@ -314,6 +316,10 @@ function TransitionDrawer({ editing, schema, wf, statuses, formId, workspaceId, 
         <Form.Item label="فیلدهای لازم" extra="اگر خالی باشند، هنگام گذار پرسیده می‌شوند.">
           <Select mode="multiple" value={t.require ?? []} onChange={(require: string[]) => set({ require })}
             options={requireChoices(schema).map((f) => ({ value: f.key, label: f.label }))} />
+        </Form.Item>
+        <Form.Item label="صفحهٔ گذار" extra="فیلدهایی که هنگام گذار نشان داده می‌شوند تا همراه آن پر یا اصلاح شوند.">
+          <Select mode="multiple" value={t.screen ?? []} onChange={(screen: string[]) => set({ screen })}
+            options={screenChoices(schema).map((f) => ({ value: f.key, label: f.label }))} />
         </Form.Item>
         <Card size="small" title="اقدام‌های پس از گذار"
           extra={

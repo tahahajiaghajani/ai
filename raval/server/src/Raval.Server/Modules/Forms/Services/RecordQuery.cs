@@ -490,8 +490,24 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
                 limit @gcap
                 """, b.Args, ct)).ToList();
         }
-        var items = (await Items(who, form, b, page.Select(p => p.Id).ToList(), ct)).ToDictionary(i => i.Id, i => i.Item);
+        // the form's workflow for this person: each card's transitions (Items) and the moves of whole columns
+        var flow = b.Schema.Workflow is null ? null : await RecordWorkflow.Evaluator.For(db, access, who, b.Schema, ct);
+        var items = (await Items(who, form, b, page.Select(p => p.Id).ToList(), ct, flow)).ToDictionary(i => i.Id, i => i.Item);
         var total = groups.Sum(g => g.Count);
+        JsonObject? workflow = null;
+        if (flow is { Workflow: var wf })
+        {
+            var closed = form.WorkspaceArchivedAt is not null
+                || !who.IsSystem && !(await access.Effective(who, form.SecurableId, ct)).Has(Perm.EditItems)
+                || (await security.FieldAccess(who, b.Schema, ct)).GetValueOrDefault(wf.Field) is "hidden" or "readonly";
+            workflow = new JsonObject
+            {
+                ["field"] = wf.Field,
+                ["initial"] = wf.Initial,
+                ["statuses"] = wf.StatusesJson(),
+                ["moves"] = flow.Targets(closed),
+            };
+        }
         var field = b.Schema.Field(L.GroupField!);
         var laneField = L.LaneField is { } lf ? b.Schema.Field(lf) : null;
         return new JsonObject
@@ -513,8 +529,9 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             ["limit"] = perCell,
             ["cap"] = BoardCap,
             ["offset"] = offset,
-            // the form's workflow: its statuses in order, with their categories and colours (the board's columns)
-            ["workflow"] = b.Schema.Workflow is { } wf ? new JsonObject { ["field"] = wf.Field, ["statuses"] = wf.StatusesJson() } : null,
+            // the form's workflow: its statuses in order, with their categories and colours (the board's columns), the initial
+            // status (records without one read as it) and the statuses each column's cards may move to (moves)
+            ["workflow"] = workflow,
             ["view"] = b.View is null ? null : JsonSerializer.SerializeToNode(ViewStore.Json(b.View), Json.Options),
         };
     }
@@ -541,7 +558,8 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
 
     /// <summary>Records by id in the given order, presented for the person, each with whether they may edit it (move it on a
     /// board, drag it in a calendar) — the records page's own rule; the server decides again when the move arrives.</summary>
-    private async Task<List<(Guid Id, JsonObject Item)>> Items(UserContext who, FormRow form, Built b, IReadOnlyList<Guid> ids, CancellationToken ct)
+    private async Task<List<(Guid Id, JsonObject Item)>> Items(UserContext who, FormRow form, Built b, IReadOnlyList<Guid> ids, CancellationToken ct,
+        RecordWorkflow.Evaluator? flow = null)
     {
         if (ids.Count == 0) return [];
         var rows = (await db.Query<RecordRow>($"select {RecordStore.NamedCols} from forms.records r {RecordStore.NamedJoins} where r.id = any(@ids)",
@@ -557,7 +575,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         // nothing moves in a list of an archived workspace (FormStore.RequireWritable)
         var frozen = form.WorkspaceArchivedAt is not null;
         // the transitions of the form's workflow the person may take on each card now: the board offers only those moves
-        var flow = b.Schema.Workflow is null ? null : await RecordWorkflow.Evaluator.For(db, access, who, b.Schema, ct);
+        flow ??= b.Schema.Workflow is null ? null : await RecordWorkflow.Evaluator.For(db, access, who, b.Schema, ct);
         var versions = new Dictionary<int, (ParsedSchema Schema, Dictionary<string, string> Access)>();
         for (var i = 0; i < ordered.Count; i++)
         {

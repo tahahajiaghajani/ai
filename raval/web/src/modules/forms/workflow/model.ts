@@ -38,12 +38,15 @@ export const SYSTEM_WHO_FIELDS = [{ key: "$owner", label: "مالک رکورد" 
 
 /** A status as the record page and the board get it. */
 export interface StatusInfo { value: string; label: string; category: WorkflowCategory; color?: string | null }
-/** A transition the person may take now: the fields it requires are filled before it is taken. */
-export interface TransitionInfo { id: string; label: string; to: string; require: string[] }
+/** A transition the person may take now: the fields it requires are filled before it is taken, those of its screen are
+ * shown when it is. */
+export interface TransitionInfo { id: string; label: string; to: string; require: string[]; screen?: string[] }
 /** The record page's workflow (GET /forms/{id}/records/{rid}). */
 export interface RecordWorkflowInfo { field: string; status: string | null; statuses: StatusInfo[]; transitions: TransitionInfo[] }
-/** The board's workflow (the grouped query): its statuses in order. */
-export interface BoardWorkflowInfo { field: string; statuses: StatusInfo[] }
+/** The board's workflow (the grouped query): its statuses in order, the initial status (records without one read as it)
+ * and, for this person, the statuses each status's records may move to as a whole (a column's menu; server:
+ * RecordWorkflow.Evaluator.Targets). Each card brings the transitions the person may take on it now. */
+export interface BoardWorkflowInfo { field: string; initial?: string | null; statuses: StatusInfo[]; moves?: Record<string, string[]> }
 
 // ------------------------------------------------------------------------------------------ the definition
 
@@ -192,14 +195,14 @@ export function syncWorkflow(schema: FormSchema): FormSchema {
   return { ...schema, workflow: { ...wf, statuses, initial } };
 }
 
-/** References to a field renamed in the designer follow it (status field, who-fields, required fields). */
+/** References to a field renamed in the designer follow it (status field, who-fields, required and screen fields). */
 export function renameField(wf: WorkflowDef | null | undefined, from: string, to: string): WorkflowDef | null | undefined {
   if (!wf || from === to) return wf;
   const swap = (list?: string[]) => list?.map((k) => (k === from ? to : k));
   return {
     ...wf,
     field: wf.field === from ? to : wf.field,
-    transitions: transitionsOf(wf).map((t) => ({ ...t, whoFields: swap(t.whoFields), require: swap(t.require) })),
+    transitions: transitionsOf(wf).map((t) => ({ ...t, whoFields: swap(t.whoFields), require: swap(t.require), screen: swap(t.screen) })),
   };
 }
 
@@ -211,9 +214,11 @@ export const whoFieldChoices = (schema: FormSchema) => [
   ...SYSTEM_WHO_FIELDS,
 ];
 
-/** Fields a transition may require: anything a person fills, open to everyone. */
+/** Fields a transition may require or show on its screen: anything a person fills, open to everyone (the screen: not the
+ * status field, which the transition sets). */
 export const requireChoices = (schema: FormSchema) =>
   flattenFields(schema.components).filter((f) => !COMPUTED_TYPES.includes(f.type) && f.type !== "hidden" && !restricted(f));
+export const screenChoices = (schema: FormSchema) => requireChoices(schema).filter((f) => f.key !== schema.workflow?.field);
 
 /** What an RQL condition of a transition may name: the draft's fields open to everyone and the record's system columns. */
 export function rqlFields(schema: FormSchema): RqlField[] {
@@ -291,6 +296,19 @@ export function checkWorkflow(schema: FormSchema): WorkflowIssue[] {
     if (from.length === 0) error(`گذار ${name} وضعیت مبدأ ندارد؛ وضعیت‌هایی را که از آن‌ها انجام می‌شود انتخاب کنید.`, t.id);
     const any = from.includes(ANY);
     if (any && from.length > 1) error(`گذار ${name} از «هر وضعیت» است؛ وضعیت دیگری کنار آن نمی‌آید.`, t.id);
+    // required and screen fields that are gone, or closed to someone since (the server's linter says the same)
+    const fieldOf = (k: string) => flattenFields(schema.components).find((x) => x.key === k);
+    for (const k of t.require ?? []) {
+      const rf = fieldOf(k);
+      if (!rf) error(`فیلد «${k}» که گذار ${name} لازم می‌داند در فرم نیست.`, t.id);
+      else if (restricted(rf)) error(`گذار ${name} «${rf.label}» را لازم می‌داند که حساس است یا برای کسانی پنهان است.`, t.id);
+    }
+    for (const k of t.screen ?? []) {
+      const sf = fieldOf(k);
+      if (!sf) error(`فیلد «${k}» در صفحهٔ گذار ${name} در فرم نیست.`, t.id);
+      else if (k === wf.field) error(`وضعیت را خود گذار ${name} تعیین می‌کند؛ «${sf.label}» در صفحهٔ آن نمی‌آید.`, t.id);
+      else if (restricted(sf)) error(`صفحهٔ گذار ${name} «${sf.label}» را نشان می‌دهد که حساس است یا برای کسانی پنهان است.`, t.id);
+    }
     if (isStatus(t.to)) {
       if (from.includes(t.to)) error(`گذار ${name} از «${label(t.to)}» به خودش است.`, t.id);
       for (const x of from.filter(isStatus)) {
@@ -334,6 +352,14 @@ export function withoutStatus(schema: FormSchema, values: Record<string, unknown
 /** Whether a value fills a field (a transition's required fields; same notion as the server's FormValidator.Empty). */
 export const isEmptyValue = (v: unknown) =>
   v === null || v === undefined || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0);
+
+/** What taking a transition shows first (its screen: the record page's button, a card moved on the board): the fields of
+ * its screen, then the required fields the record leaves empty. None: it is taken at once. */
+export function screenOf(t: TransitionInfo, data: Record<string, unknown> | undefined, field: (key: string) => FieldComponent | undefined): FieldComponent[] {
+  const screen = t.screen ?? [];
+  const keys = [...screen, ...t.require.filter((k) => !screen.includes(k) && isEmptyValue(data?.[k]))];
+  return keys.map(field).filter((f): f is FieldComponent => !!f);
+}
 
 // ------------------------------------------------------------------------------------------ the diagram
 

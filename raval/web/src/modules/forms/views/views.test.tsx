@@ -389,6 +389,175 @@ describe("several cards of the board", () => {
   });
 });
 
+// ------------------------------------------------------------------------------------------ a workflow's board
+
+describe("a board of a workflow's statuses", () => {
+  const wfFields: FieldComponent[] = [
+    { type: "select", key: "state", label: "وضعیت درخواست", options: [
+      { value: "registered", label: "ثبت‌شده" }, { value: "review", label: "در بررسی" }, { value: "approved", label: "تأییدشده" }, { value: "rejected", label: "ردشده" },
+    ] },
+    { type: "textarea", key: "note", label: "یادداشت" },
+  ];
+  const t = (id: string, label: string, to: string, require: string[] = []) => ({ id, label, to, require });
+  const workflow = {
+    field: "state", initial: "registered",
+    statuses: [
+      { value: "registered", label: "ثبت‌شده", category: "todo" as const, color: "blue" }, { value: "review", label: "در بررسی", category: "doing" as const, color: "orange" },
+      { value: "approved", label: "تأییدشده", category: "done" as const, color: "green" }, { value: "rejected", label: "ردشده", category: "done" as const, color: "red" },
+    ],
+    // for this person: whole columns move to these (server: RecordWorkflow.Evaluator.Targets)
+    moves: { registered: ["review"], review: ["approved", "rejected", "registered"], approved: ["registered"], rejected: ["registered"] },
+  };
+  // «وام n» may be sent for review; «وام r» (in review) may be rejected — with a note — or reopened, not approved
+  const groups = (): GroupData[] => [
+    { value: "registered", label: "ثبت‌شده", lane: null, laneLabel: null, count: 1,
+      records: [record("n", { state: "registered" }, { transitions: [t("submit", "ارسال برای بررسی", "review")] })] },
+    { value: "review", label: "در بررسی", lane: null, laneLabel: null, count: 1,
+      records: [record("r", { state: "review" }, { transitions: [t("reject", "رد", "rejected", ["note"]), t("reopen", "بازگشایی", "registered")] })] },
+  ];
+  const query = () => ({ data: { groups: groups(), total: 2, field: "state", limit: 20, offset: 0, workflow } });
+  /** The server's answer to a move: the record in its new status with the transitions it offers from there. */
+  const answer = (id: string, transitions: ReturnType<typeof t>[]) => (body: any) =>
+    ({ data: { id, readable: true, version: 3, record: record(id, { ...body.set }, { version: 3, transitions }) } });
+  const options = { field: "state" };
+  const cells = (div: HTMLElement) => [...div.querySelectorAll<HTMLElement>(".rv-cell")];
+  const cardOf = (div: HTMLElement, name: string) => [...div.querySelectorAll<HTMLElement>(".rv-card")].find((x) => x.textContent!.includes(name));
+  const patches = (calls: Call[]) => calls.filter((c) => c.method === "PATCH");
+  const openMenu = async (el: Element) => { await act(async () => { el.querySelector<HTMLButtonElement>("button")!.click(); }); };
+  /** The items of the open dropdown menu (a closed one stays in the page, hidden). */
+  const menuItems = () => [...document.querySelectorAll<HTMLElement>(".ant-dropdown:not(.ant-dropdown-hidden) .ant-dropdown-menu-item")];
+  const dragEvent = async (el: Element, type: string) => {
+    const e = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(e, "dataTransfer", { value: { setData() {}, getData: () => "", effectAllowed: "all", dropEffect: "none" } });
+    await act(async () => { el.dispatchEvent(e); });
+  };
+
+  it("takes a card only where a transition it offers leads: other cells refuse the drop, nothing is sent", async () => {
+    const calls = fakeApi({ "POST /forms/f1/records/query": query, "PATCH /forms/f1/records/n": answer("n", [t("reopen", "بازگشایی", "registered")]) });
+    const page = await render(<BoardView formId="f1" query={{}} options={options} fields={wfFields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 2, "the cards");
+    // the columns are the statuses, each with its colour (no «بدون مقدار»: a status is never emptied)
+    const heads = [...page.div.querySelectorAll<HTMLElement>(".rv-col-head")];
+    expect(heads.map((h) => h.querySelector(".rv-col-title")!.textContent)).toEqual(["ثبت‌شده", "در بررسی", "تأییدشده", "ردشده"]);
+    expect(heads.every((h) => h.classList.contains("rv-col-status"))).toBe(true);
+
+    // while «وام n» is dragged only «در بررسی» takes it
+    await dragEvent(cardOf(page.div, "وام n")!, "dragstart");
+    expect(cells(page.div).map((c) => c.classList.contains("rv-nodrop"))).toEqual([true, false, true, true]);
+    await dragEvent(cells(page.div)[2], "dragover");
+    await dragEvent(cells(page.div)[2], "drop");
+    await dragEvent(cardOf(page.div, "وام n")!, "dragend");
+    await settle();
+    expect(patches(calls)).toHaveLength(0);
+    expect(cells(page.div)[0].textContent).toContain("وام n");
+
+    await dragTo(cardOf(page.div, "وام n")!, cells(page.div)[1]);
+    await waitFor(() => patches(calls).length === 1, "the move");
+    expect(patches(calls)[0]).toMatchObject({ path: "/forms/f1/records/n", body: { set: { state: "review" }, expectedVersion: 2 } });
+    await waitFor(() => cells(page.div)[1].textContent!.includes("وام n"), "the card in review");
+    await page.unmount();
+  });
+
+  it("names the moves of a card's menu by their transitions, and asks for the fields one requires before it is sent", async () => {
+    const calls = fakeApi({ "POST /forms/f1/records/query": query, "PATCH /forms/f1/records/r": answer("r", [t("reopen", "بازگشایی", "registered")]) });
+    const page = await render(<BoardView formId="f1" query={{}} options={options} fields={wfFields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 2, "the cards");
+    await openMenu(cardOf(page.div, "وام r")!.querySelector(".rv-card-menu")!);
+    expect(menuItems().map((i) => i.textContent)).toEqual(["ثبت‌شده («بازگشایی»)", "ردشده («رد»)"]);
+    await act(async () => { menuItems()[1].click(); });
+    await waitFor(() => !!document.querySelector(".ant-modal textarea"), "the dialog");
+    expect(document.querySelector(".ant-modal-title")!.textContent).toBe("«رد»");
+    expect(patches(calls)).toHaveLength(0);
+    const ok = () => [...document.querySelectorAll<HTMLElement>(".ant-modal-footer button")].find((b) => b.textContent!.includes("رد"))!;
+    await act(async () => { ok().click(); });
+    await waitFor(() => document.body.textContent!.includes("برای «رد»، «یادداشت» را پر کنید."), "the missing note");
+    expect(patches(calls)).toHaveLength(0);
+
+    const note = document.querySelector<HTMLTextAreaElement>(".ant-modal textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(note, "مدارک ناقص است");
+      note.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { ok().click(); });
+    await waitFor(() => patches(calls).length === 1, "the move");
+    expect(patches(calls)[0].body).toEqual({ set: { note: "مدارک ناقص است", state: "rejected" }, expectedVersion: 2 });
+    await waitFor(() => cells(page.div)[3].textContent!.includes("وام r"), "the card in «ردشده»");
+    await page.unmount();
+  });
+
+  it("moves from the keyboard past the statuses a card may not reach, and offers its next moves once the server has answered", async () => {
+    let answered = false;
+    const quick = (): GroupData[] => [{ value: "registered", label: "ثبت‌شده", lane: null, laneLabel: null, count: 1,
+      records: [record("q", { state: "registered" }, { transitions: [t("fast", "تأیید سریع", "approved")] })] }];
+    const calls = fakeApi({
+      "POST /forms/f1/records/query": () => ({ data: { groups: quick(), total: 1, field: "state", limit: 20, offset: 0, workflow } }),
+      "PATCH /forms/f1/records/q": async (body) => {
+        await new Promise((r) => setTimeout(r, 150));
+        answered = true;
+        return answer("q", [t("reopen", "بازگشایی", "registered")])(body);
+      },
+    });
+    const page = await render(<BoardView formId="f1" query={{}} options={options} fields={wfFields} onOpen={() => {}} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 1, "the card");
+    await key(cardOf(page.div, "وام q")!, "ArrowLeft");
+    // «در بررسی» is passed over: no transition of the card leads there
+    await waitFor(() => cells(page.div)[2].textContent!.includes("وام q"), "the card in «تأییدشده»");
+    expect(patches(calls)[0].body).toEqual({ set: { state: "approved" }, expectedVersion: 2 });
+    // until the answer the card offers no further move
+    expect(answered).toBe(false);
+    expect(cardOf(page.div, "وام q")!.querySelector(".rv-card-menu")).toBeNull();
+    await key(cardOf(page.div, "وام q")!, "ArrowLeft");
+    await waitFor(() => answered, "the answer");
+    await waitFor(() => !!cardOf(page.div, "وام q")!.querySelector(".rv-card-menu"), "the card's next moves");
+    expect(patches(calls)).toHaveLength(1);
+    await openMenu(cardOf(page.div, "وام q")!.querySelector(".rv-card-menu")!);
+    expect(menuItems().map((i) => i.textContent)).toEqual(["ثبت‌شده («بازگشایی»)"]);
+    await page.unmount();
+  });
+
+  it("moves whole columns to the statuses the server lists, and chosen cards along their own transitions", async () => {
+    const form = {
+      id: "f1", key: "loan", title: "وام", kind: "list" as const, status: "published" as const, currentVersion: 1, workspaceId: "w1", securableId: "s1",
+      createdAt: "", updatedAt: "", permissions: ["view", "edit"],
+    };
+    const op = { id: "b1", formId: "f1", action: "set", status: "queued", total: 1, processed: 0, succeeded: 0, unchanged: 0, failed: 0, skipped: 0,
+      cancelRequested: false, selection: "ids", changes: [], createdAt: "" };
+    const calls = fakeApi({ "POST /forms/f1/records/query": query, "POST /forms/f1/records/bulk": () => ({ data: op }) });
+    const page = await render(<BoardView formId="f1" query={{}} options={options} fields={wfFields} onOpen={() => {}} bulk={{ form, onStarted: () => {} }} />);
+    await waitFor(() => page.div.querySelectorAll(".rv-card").length === 2, "the cards");
+    const starts = () => calls.filter((c) => c.method === "POST" && c.path === "/forms/f1/records/bulk").map((c) => c.body);
+
+    // a column's menu: the statuses its records may go to
+    const heads = [...page.div.querySelectorAll<HTMLElement>(".rv-col-head")];
+    await openMenu(heads[1]);
+    expect(menuItems().map((i) => i.textContent)).toEqual(["ثبت‌شده", "تأییدشده", "ردشده"]);
+    await act(async () => { menuItems()[1].click(); });
+    await waitFor(() => !!document.querySelector(".ant-modal-confirm"), "the confirmation");
+    expect(document.querySelector(".ant-modal-confirm")!.textContent).toContain("گذارهای گردش کار");
+    await act(async () => { document.querySelector<HTMLButtonElement>(".ant-modal-confirm-btns .ant-btn-primary")!.click(); });
+    await waitFor(() => starts().length === 1, "the column's operation");
+    expect(starts()[0]).toEqual({ action: "set", query: { group: { field: "state", values: ["review"] } }, set: { state: "approved" } });
+
+    // both cards chosen: the statuses a transition of either leads to, each card only along its own
+    for (const name of ["وام n", "وام r"])
+      await act(async () => { cardOf(page.div, name)!.querySelector<HTMLInputElement>(".rv-card-check input")!.click(); });
+    await act(async () => { [...page.div.querySelectorAll("button")].find((x) => x.textContent!.includes("عملیات گروهی"))!.click(); });
+    const moveTo = () => menuItems().filter((i) => i.querySelector(".anticon-swap"));
+    expect(moveTo().map((i) => i.textContent)).toEqual(["ثبت‌شده", "در بررسی", "ردشده"]);
+    await act(async () => { moveTo()[2].click(); });
+    await waitFor(() => starts().length === 2, "the chosen cards' operation");
+    expect(starts()[1]).toEqual({ action: "set", records: [{ id: "r", version: 2 }], set: { state: "rejected" } });
+    await page.unmount();
+  });
+
+  it("opens a new board of a form with a workflow on its statuses", async () => {
+    const { defaultOptions } = await import("./LayoutSwitch");
+    const fields: FieldComponent[] = [{ type: "select", key: "status", label: "وضعیت", options: [{ value: "a", label: "الف" }] }, ...wfFields];
+    expect(defaultOptions("board", fields).field).toBe("status");
+    expect(defaultOptions("board", fields, "state").field).toBe("state");
+  });
+});
+
 // ------------------------------------------------------------------------------------------ timeline
 
 describe("the timeline", () => {

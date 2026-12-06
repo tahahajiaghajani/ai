@@ -6,8 +6,8 @@ import { api, ApiError } from "@/app/api";
 import { fieldByKey, type FieldComponent, type FieldStates, type FormSchema } from "@/components/forms/schema";
 import type { FormErrors } from "@/components/forms/FormRenderer";
 import { fieldErrors, type RecordItem } from "../api";
-import { RequiredFieldsModal } from "./RequiredFieldsModal";
-import { isEmptyValue, type RecordWorkflowInfo, type StatusInfo, type TransitionInfo } from "./model";
+import { screenOf, type RecordWorkflowInfo, type StatusInfo, type TransitionInfo } from "./model";
+import { TransitionScreen } from "./TransitionScreen";
 
 /** Buttons shown before the others go into «گذارهای دیگر». */
 const SHOWN = 3;
@@ -24,15 +24,10 @@ export function StatusTag({ workflow }: { workflow: { status: string | null; sta
   return s ? <Tag color={s.color ?? undefined}>{s.label}</Tag> : null;
 }
 
-/** The fields of a transition that the record leaves empty (the dialog asks for them). */
-export function missingFields(t: TransitionInfo, data: Record<string, unknown> | undefined, field: (key: string) => FieldComponent | undefined): FieldComponent[] {
-  return t.require.filter((k) => isEmptyValue(data?.[k])).map(field).filter((f): f is FieldComponent => !!f);
-}
-
 /**
- * One button per transition the person may take (the first ones; the rest in a menu). A transition whose required fields
- * are empty asks for them first; it is taken with the board's PATCH (the status and those fields, at the version the page
- * shows): a refusal shows the server's Persian reason, a record changed meanwhile loads again.
+ * One button per transition the person may take (the first ones; the rest in a menu). A transition with a screen, or
+ * whose required fields are empty, shows them first; it is taken with the board's PATCH (the status and those fields, at
+ * the version the page shows): a refusal shows the server's Persian reason, a record changed meanwhile loads again.
  */
 export function TransitionButtons({ formId, record, schema, workflow, fieldStates, onDone }: {
   formId: string;
@@ -72,7 +67,7 @@ export function TransitionButtons({ formId, record, schema, workflow, fieldState
   };
 
   const start = (t: TransitionInfo) => {
-    const fields = missingFields(t, record.data, (k) => fieldByKey(schema, k));
+    const fields = screenOf(t, record.data, (k) => fieldByKey(schema, k));
     if (fields.length) setAsking({ t, fields });
     else void take(t);
   };
@@ -90,8 +85,9 @@ export function TransitionButtons({ formId, record, schema, workflow, fieldState
           <Button icon={<DownOutlined />} iconPlacement="end">گذارهای دیگر</Button>
         </Dropdown>
       )}
-      <RequiredFieldsModal open={!!asking} title={asking?.t.label ?? ""} fields={asking?.fields ?? []} initial={record.data ?? {}} fieldStates={fieldStates}
-        formId={formId} version={record.formVersion} onCancel={() => setAsking(null)} onSubmit={(values) => take(asking!.t, values)} />
+      <TransitionScreen open={!!asking} title={asking?.t.label ?? ""} fields={asking?.fields ?? []} required={asking?.t.require ?? []}
+        initial={record.data ?? {}} fieldStates={fieldStates} formId={formId} version={record.formVersion}
+        onCancel={() => setAsking(null)} onSubmit={(values) => take(asking!.t, values)} />
     </>
   );
 }

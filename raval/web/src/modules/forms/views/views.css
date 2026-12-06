@@ -9,6 +9,8 @@
 .rv-board { display: grid; gap: 8px; align-items: start; }
 .rv-col-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 10px; background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; }
 .rv-col-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* a status of the form's workflow: its colour on top */
+.rv-col-head.rv-col-status { border-block-start-width: 3px; }
 .rv-lane-head { padding: 6px 10px; margin-top: 6px; font-weight: 600; background: #eef2f7; border-radius: 6px; }
 .rv-cell { min-height: 72px; padding: 6px; background: #eceff3; border: 1px dashed transparent; border-radius: 8px; display: flex; flex-direction: column; gap: 6px; }
 .rv-cell.rv-drop { border-color: #1f4e8c; background: #e6f0ff; }
