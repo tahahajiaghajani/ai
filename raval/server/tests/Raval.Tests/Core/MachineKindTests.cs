@@ -48,7 +48,7 @@ public class MachineKindTests
         Assert.Equal(default(Smbios), Smbios.Parse([]));
     }
 
-    [Fact]
+    [Raval.Tests.Ai.UnixFact("the sysfs tree it builds names PCI devices with «:», which a Windows path cannot hold")]
     public void LinuxReadsTheChassisTheMachinesOwnBatteryAndTheProcessorFromSysfs()
     {
         var root = Path.Combine(Path.GetTempPath(), "raval-sys-" + Guid.NewGuid().ToString("N"));

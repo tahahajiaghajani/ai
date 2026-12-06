@@ -1,6 +1,6 @@
 import { Fragment, useMemo, type ReactNode } from "react";
 import { theme } from "antd";
-import { parseMarkdown, type MdInline } from "./markdown";
+import { parseMarkdown, type MdInline } from "./markdownSyntax";
 
 /**
  * A comment's text with its markdown (markdown.ts): React elements only — the text is never inserted as HTML, links

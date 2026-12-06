@@ -775,8 +775,8 @@ public class LlamaRuntimeTests : IAsyncLifetime
     }
 }
 
-/// <summary>A fact that needs a Unix stand-in program: on Windows it is reported as skipped, with the reason, rather than
-/// passing without running.</summary>
+/// <summary>A fact that can only run on Unix (a Unix stand-in program, a Linux file tree): on Windows it is reported as
+/// skipped, with the reason, rather than passing without running.</summary>
 public sealed class UnixFactAttribute : FactAttribute
 {
     public UnixFactAttribute(string windows)

@@ -2,7 +2,7 @@
 // (an HTML tag, a javascript: address, a word with underscores). The server's Collaboration.Plain takes the same marks
 // away for notifications (DiscussionTests). Run: npx vitest run src/modules/forms/collab
 import { describe, expect, it } from "vitest";
-import { parseInline, parseMarkdown, safeHref } from "./markdown";
+import { parseInline, parseMarkdown, safeHref } from "./markdownSyntax";
 
 const text = (t: string) => ({ type: "text", text: t });
 
