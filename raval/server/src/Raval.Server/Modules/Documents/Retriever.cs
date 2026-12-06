@@ -66,9 +66,12 @@ public sealed class Retriever(Db db, DocAccess docAccess, IAiGateway ai, VectorI
         var terms = QueryText.Terms(query);
         if (terms.Count == 0) return SearchResult.None; // only stop words («آیا چیست؟»): nothing to look for
 
+        // a question of every library leaves archived workspaces out; one that names a workspace, library, folder or document
+        // reads it there still
         var libs = scope.DocumentId is { } docId
             ? await docAccess.Libraries(ids: (await db.Query<Guid>("select library_id from docs.documents where id = @docId", new { docId }, ct)).ToList(), ct: ct)
-            : await docAccess.Libraries(scope.WorkspaceId, scope.LibraryIds, ct);
+            : await docAccess.Libraries(scope.WorkspaceId, scope.LibraryIds,
+                skipArchived: scope is { WorkspaceId: null, LibraryIds: null, FolderId: null }, ct: ct);
         if (libs.Count == 0) return SearchResult.None;
         var read = await docAccess.Scope(who, libs, forAi, ct);
         if (read.Empty) return new SearchResult([], terms, false, false, false, 0);

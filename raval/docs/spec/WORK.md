@@ -225,7 +225,8 @@ Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyW
   latest change first, of the records of every published form the person may browse that are theirs, with a tab and a
   count for each reason — `owned` (they own it), `assigned` (named in a «مسئول» user/users field of the record's
   version or the current one — the flag written `true` or `"true"`, as the record's page reads it), `watching` (as the record's watchers list counts: their own choice or a comment, having
-  created or owning it, being in a «مسئول» field — minus an «unwatch»), `mentioned` (named in a comment not deleted).
+  created or owning it, being in a «مسئول» field — minus an «unwatch»), `mentioned` (named in a comment not deleted that they read: an internal one only while they read the record through
+  its permissions, `RecordSecurity.InternalAcrossForms`).
   Each form's row-level security is in the one WHERE clause (`RecordSecurity.AcrossForms`), so a record the person can
   no longer read — row filter, unique permissions, deny, a form they may not browse — leaves the list and the counts at
   once. Being named in a field hidden from the person, or a sensitive one without ViewSensitive on the record, is not

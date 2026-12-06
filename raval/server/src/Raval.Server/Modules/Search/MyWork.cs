@@ -18,7 +18,8 @@ public sealed record AssignToMeInput(Guid FormId, Guid RecordId, int? ExpectedVe
 /// «کارهای من» (docs/spec/WORK.md §E): one paged list, latest first, of the records of every published form the person
 /// may browse that are theirs — they own the record, are named in one of its «مسئول» user fields, watch it (as the
 /// record's watchers list counts: their own choice, having created or owning it, being in a «مسئول» field — minus an
-/// «unwatch»), or were named in one of its comments — with a tab and a count for each reason. Each form's row-level
+/// «unwatch»), or were named in one of its comments they read (an internal one only by those who read the record through
+/// its permissions, as internal comments are) — with a tab and a count for each reason. Each form's row-level
 /// security is in the one WHERE clause (<see cref="RecordSecurity.AcrossForms"/>), so a record the person can no longer
 /// read leaves the list and its counts at once; being named in a field whose value is hidden or masked for the person
 /// is not told (it would tell the value), as the watchers list does not tell it. The statements do not grow with the
@@ -87,8 +88,10 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
         {
             var perms = visible.ToDictionary(v => v.Form.Id, v => v.Perms);
             var named = await NamedIn(who, me, current, perms, args, ct);
+            // a mention in an internal comment counts for those who read its internal comments only (as the comment does)
+            var internalReadable = await security.InternalAcrossForms(who, current, args, ct);
             counts = await db.One<CountsRow>($"""
-                {Work(readable, named, null)}
+                {Work(readable, internalReadable, named, null)}
                 select count(*) filter (where owned or assigned or watching or mentioned) as all_count,
                        count(*) filter (where owned) as owned, count(*) filter (where assigned) as assigned,
                        count(*) filter (where watching) as watching, count(*) filter (where mentioned) as mentioned
@@ -102,7 +105,7 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
                 args.Add("limit", size);
                 args.Add("offset", offset);
                 var rows = (await db.Query<WorkRow>($"""
-                    {Work(readable, named, editable)}
+                    {Work(readable, internalReadable, named, editable)}
                     select * from work where {TabSql(tab)}
                     order by updated_at desc, id
                     limit @limit offset @offset
@@ -172,9 +175,10 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
     /// The person's records with the reasons they are theirs, as SQL (<c>work</c>): the candidates — owned, created,
     /// watched, mentioned, named in a «مسئول» field (forms.records_owner_recent_idx, records_created_by_idx,
     /// record_watchers_user_idx, comment_mentions_user_idx, records_data_idx) — then each form's own rules, then the
-    /// reasons on each record's own version.
+    /// reasons on each record's own version. A mention counts in a comment the person reads: an internal one only where
+    /// <paramref name="internalReadable"/> holds (<see cref="RecordSecurity.InternalAcrossForms"/>).
     /// </summary>
-    private static string Work(string readable, Named named, string? editable) => $"""
+    private static string Work(string readable, string internalReadable, Named named, string? editable) => $"""
         with mine as (
             select r.id from forms.records r where r.owner_id = @me and r.deleted_at is null
             union select r.id from forms.records r where r.created_by = @me and r.deleted_at is null
@@ -187,7 +191,8 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
                    coalesce({named.Assigned}, false) as assigned,
                    coalesce(w.watching, coalesce(r.created_by = @me, false) or coalesce(r.owner_id = @me, false) or coalesce({named.Any}, false)) as watching,
                    exists(select 1 from forms.comment_mentions m join forms.record_comments c on c.id = m.comment_id
-                          where c.record_id = r.id and m.user_id = @me and c.deleted_at is null) as mentioned,
+                          where c.record_id = r.id and m.user_id = @me and c.deleted_at is null
+                            and (c.visibility <> 'internal' or {internalReadable})) as mentioned,
                    coalesce({editable ?? "false"}, false) as editable
             from mine join forms.records r on r.id = mine.id {RecordSecurity.Join}
             left join forms.record_watchers w on w.record_id = r.id and w.user_id = @me

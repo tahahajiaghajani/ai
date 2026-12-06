@@ -22,7 +22,8 @@ public sealed record DelegationInput(Guid? FromUserId, Guid ToUserId, DateTime? 
 /// someone else's work to themselves: a delegation whose delegate is the acting administrator, or passes the work on
 /// to them, is made by the delegator — unless the administrator could already do all of that work. That holds
 /// whichever link of the chain comes last (<see cref="ChainToRecorder"/>). Overlapping delegations of the
-/// same scope are refused so the delegate is unambiguous. The kartable's «جانشین من» records through here too.
+/// same scope are refused so the delegate is unambiguous. The kartable's «جانشین من» records through here too. A person's
+/// own delegations are written in their session only, never with an API token (<see cref="Acting"/>).
 /// </summary>
 public sealed class DelegationService(Db db, AuditService audit, Notifier notifier, AccessService access, SettingsService settings)
 {
@@ -146,9 +147,21 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
         return null;
     }
 
-    public async Task<Guid> Create(UserContext who, DelegationInput input, bool admin, CancellationToken ct)
+    /// <summary>A person names or recalls their own delegate only in their own session: an API token — made for an
+    /// integration and scoped to processes or the kartable — neither hands its owner's work to someone else nor takes it
+    /// back. The administrators' path (<paramref name="admin"/>) is an administrative change, which a token whose scopes
+    /// and owner's permissions allow it may make.</summary>
+    private static SessionUser Acting(UserContext who, bool admin)
     {
         var me = who.Require();
+        if (!admin && me.IsApiToken)
+            throw new ApiException(403, "session_required", "جانشین را فقط خود شخص، در نشست خودش، تعیین یا لغو می‌کند؛ توکن API این کار را نمی‌کند.");
+        return me;
+    }
+
+    public async Task<Guid> Create(UserContext who, DelegationInput input, bool admin, CancellationToken ct)
+    {
+        var me = Acting(who, admin);
         var from = admin ? input.FromUserId ?? me.Id : me.Id;
         var validFrom = Dates.Utc(input.ValidFrom) ?? DateTime.UtcNow;
         var validTo = Dates.Utc(input.ValidTo, endOfDay: true);
@@ -256,7 +269,7 @@ public sealed class DelegationService(Db db, AuditService audit, Notifier notifi
 
     public async Task Revoke(UserContext who, Guid id, bool admin, CancellationToken ct)
     {
-        var me = who.Require();
+        var me = Acting(who, admin);
         await db.Tx(async (c, tx) =>
         {
             var d = await c.QueryFirstOrDefaultAsync<(Guid FromUser, Guid ToUser, DateTime? RevokedAt)>(tx.Cmd(

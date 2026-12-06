@@ -165,7 +165,7 @@ export interface CaseSignature {
   at: string;
   note?: string | null;
   seal: string;
-  method?: "password" | "code" | null;
+  method?: "password" | "code" | "recovery_code" | null;
   bulk: boolean;
   step?: string | null;
   actorName?: string | null;

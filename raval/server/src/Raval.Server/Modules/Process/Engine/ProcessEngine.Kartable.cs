@@ -162,9 +162,10 @@ public sealed partial class ProcessEngine
         Attest(who, taskId, "paraf", input.Seal, input.Note, null, bulk, ct);
 
     /// <summary>
-    /// A signature («امضا»): as an initial, after the person proves again it is them — their password, or the authenticator's
-    /// code when they enrolled two-step sign-in (<see cref="AuthModule.Reauthenticate"/>; wrong answers count toward the
-    /// lockout). The step must be theirs first, so the endpoint checks nobody's password for work they do not hold.
+    /// A signature («امضا»): as an initial, after the person proves again it is them, in their own session (never with an API
+    /// token) — their password, or their second factor when they enrolled two-step sign-in: the authenticator's code or one
+    /// of their recovery codes (<see cref="AuthModule.Reauthenticate"/>; wrong answers count toward the lockout). The step
+    /// must be theirs first, so the endpoint checks nobody's password for work they do not hold.
     /// </summary>
     public async Task<SealResult> Sign(UserContext who, Guid taskId, SignInput input, CancellationToken ct)
     {

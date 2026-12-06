@@ -273,6 +273,31 @@ describe("the task page's kartable dialogs", () => {
     await page.unmount();
   }, 30_000);
 
+  it("a person whose authenticator is out of reach signs with one of their recovery codes", async () => {
+    const calls = fakeApi({
+      "GET /tasks/t1": () => detail({}, { signWith: "code" }),
+      "POST /tasks/t1/sign": () => ({ seal: SEAL, at: "2026-12-01T09:00:00Z" }),
+    });
+    const page = await renderRoutes(taskRoutes, "/tasks/t1");
+    await waitFor(() => page.div.textContent!.includes("تأیید مدیر شعبه"), "the task");
+    await action(page.div, "امضا");
+    const m = await openDialog("امضا");
+    typeInto(m.querySelector<HTMLInputElement>("input[inputmode=numeric]")!, "123");
+    await click(button(m, "برنامهٔ احراز هویت در دسترس نیست (کد بازیابی)"));
+    const recovery = () => m.querySelector<HTMLInputElement>("input[placeholder='XXXXX-XXXXX-XXXXX']");
+    await waitFor(() => recovery() !== null, "the recovery code field");
+    // what was typed for the app is not sent as a recovery code
+    expect(recovery()!.value).toBe("");
+    expect(m.querySelector("input[inputmode=numeric]")).toBeNull();
+    expect(okButton(m).disabled).toBe(true);
+    typeInto(recovery()!, " abcde-fghij-klmno ");
+    await waitFor(() => !okButton(m).disabled, "the code typed");
+    await click(okButton(m));
+    await waitFor(() => posted(calls, "/tasks/t1/sign").length === 1, "the signature");
+    expect(posted(calls, "/tasks/t1/sign")[0].body).toEqual({ seal: SEAL, code: "abcde-fghij-klmno" });
+    await page.unmount();
+  }, 30_000);
+
   it("the actions follow the server: no initial or signature for a viewer, a recall for the one who forwarded", async () => {
     const calls = fakeApi({
       "GET /tasks/t1": () => detail({ complete: false, forward: false, returnPrevious: false, returnInitiator: false, returnStep: false, requestInfo: false, paraf: false, sign: false, recall: true }, { canAct: false, seal: null, signWith: null }),

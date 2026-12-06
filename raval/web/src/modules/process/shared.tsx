@@ -42,7 +42,7 @@ export const ACTION_LABEL: Record<string, string> = {
 };
 
 /** How a signature was confirmed. */
-export const SIGN_METHOD: Record<string, string> = { password: "با گذرواژه", code: "با کد یک‌بارمصرف" };
+export const SIGN_METHOD: Record<string, string> = { password: "با گذرواژه", code: "با کد یک‌بارمصرف", recovery_code: "با کد بازیابی" };
 
 /** The seal (HMAC-SHA-256 keyed by the server) of the case data an initial or a signature was given over: its start, the whole of it on hover. */
 export function SealText({ seal, full }: { seal: string; full?: boolean }) {

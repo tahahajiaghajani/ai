@@ -81,8 +81,18 @@ public sealed class RecordSecurity(Db db, AccessService access)
     /// all, and none with unique ones, share one <c>r.form_id = any(…)</c>, and forms of which they read nothing are left
     /// out. The unique ACLs of all the forms are read in one query, so the statements do not grow with the forms.
     /// </summary>
-    public async Task<string> AcrossForms(UserContext who, IReadOnlyList<(FormRow Form, ParsedSchema Schema)> forms, Perm perm, DynamicParameters args,
-        CancellationToken ct = default)
+    public Task<string> AcrossForms(UserContext who, IReadOnlyList<(FormRow Form, ParsedSchema Schema)> forms, Perm perm, DynamicParameters args,
+        CancellationToken ct = default) =>
+        Across(who, forms, perm, args, throughPermissions: false, ct);
+
+    /// <summary><see cref="InternalPredicate"/> over the records of several forms at once, as <see cref="AcrossForms"/>: the
+    /// records whose internal comments the person reads («کارهای من» counts a mention in one only for them).</summary>
+    public Task<string> InternalAcrossForms(UserContext who, IReadOnlyList<(FormRow Form, ParsedSchema Schema)> forms, DynamicParameters args,
+        CancellationToken ct = default) =>
+        Across(who, forms, Perm.ViewItems, args, throughPermissions: true, ct);
+
+    private async Task<string> Across(UserContext who, IReadOnlyList<(FormRow Form, ParsedSchema Schema)> forms, Perm perm, DynamicParameters args,
+        bool throughPermissions, CancellationToken ct)
     {
         if (forms.Count == 0 || (who.User is null && !who.IsSystem)) return "false";
         var p = Prefix(args, 'm');
@@ -103,7 +113,7 @@ public sealed class RecordSecurity(Db db, AccessService access)
         {
             // each form's names under this predicate's own: "m3_0_me", "m3_1_c0", …
             var x = await Parts(who, form, schema, perm, args, string.Create(CultureInfo.InvariantCulture, $"{p}{k++}_"),
-                unique.GetValueOrDefault(form.Id) ?? [], Granting, throughPermissions: false, ct);
+                unique.GetValueOrDefault(form.Id) ?? [], Granting, throughPermissions, ct);
             if (x.None) continue;
             if (x.Every) { every.Add(form.Id); continue; }
             var name = $"{p}f{i++}";

@@ -639,7 +639,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         // by the installation's master key: without one nothing is sealed)
         var attest = holder && task.Status == "open" && inst.Status == "active" && engine.CanSeal;
         var seal = attest ? await engine.SealOf(who, task, inst, ct, reading is { OwnDraft: false } ? reading : null) : null;
-        var signWith = attest ? await AuthModule.ReauthenticateWith(me, services, ct) : null;
+        // a signature is given in the person's own session (never with an API token: AuthModule.Reauthenticate)
+        var signWith = attest && who.User is { IsApiToken: false } ? await AuthModule.ReauthenticateWith(me, services, ct) : null;
         // the same previous step the engine would return to, offered only when it comes before this step on the way forward and
         // returning there cannot strand the case (ProcessModel.IsReturnTarget, as the engine checks it)
         var previous = holder ? await db.One<(string? NodeId, Guid? By)>(EngineRun.PreviousStepSql, new { i = inst.Id, created = task.CreatedAt, id = task.Id }, ct) : default;

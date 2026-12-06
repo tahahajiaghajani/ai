@@ -294,6 +294,33 @@ public class MyWorkTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(0, Count(list, "mentioned"));
     }
 
+    /// <summary>A mention in an internal comment is the person's while they read the record's internal comments — through its
+    /// permissions, not merely as the one who submitted it — as the comment itself is (docs/spec/WORK.md §D).</summary>
+    [DbFact]
+    public async Task AMentionInAnInternalCommentIsThePersonsOnlyWhileTheyReadIt()
+    {
+        var s = await Init();
+        var (me, _) = await Person(s, "mw_t16", "کارشناس شانزدهم", BuiltinLevels.ContributeLevel.Id, """{"field":"branch","op":"eq","value":"B"}""");
+        var rid = Id(await FormsKit.Create(me, s.Cases, new { customer = "شرکت یادداشت داخلی", branch = "B" }));
+        await s.Admin.PostJson(Url(s.Cases, rid, "/comments"), new { body = "@mw_t16 سابقهٔ این مشتری را بررسی کنید.", visibility = "internal" });
+        var list = await Work(me, "mentioned");
+        Assert.Equal([rid], Ids(list));
+        Assert.Equal(["owned", "watching", "mentioned"], Reasons(list, rid));
+
+        // moved out of their row filter: theirs still as its submitter, who reads no internal comment of it
+        (await Patch(s.Admin, s.Cases, rid, new() { ["branch"] = "A" }, await VersionOf(rid))).EnsureSuccessStatusCode();
+        list = await Work(me);
+        Assert.Equal(["owned", "watching"], Reasons(list, rid));
+        Assert.Equal(0, Count(list, "mentioned"));
+        var mentions = await Work(me, "mentioned");
+        Assert.Empty(Ids(mentions));
+        Assert.Equal(0, mentions["total"]!.GetValue<long>());
+
+        // a public comment that names them is theirs
+        await s.Admin.PostJson(Url(s.Cases, rid, "/comments"), new { body = "@mw_t16 مدارک را کامل کنید." });
+        Assert.Equal(["owned", "watching", "mentioned"], Reasons(await Work(me, "mentioned"), rid));
+    }
+
     [DbFact]
     public async Task PagedLatestFirstWithBoundedPagesAndKnownTabs()
     {

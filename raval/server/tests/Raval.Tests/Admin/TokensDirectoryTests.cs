@@ -67,6 +67,16 @@ public class ApiTokenTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.Equal(200, await proc.Status(HttpMethod.Get, "/api/kartable/counts"));
         Assert.NotEqual("token_scope", (await proc.Send(HttpMethod.Get, "/api/incidents")).Body.Str("code"));
         Assert.Equal(403, await proc.Status(HttpMethod.Get, "/api/workspaces"));
+        // … but not its owner's delegate: named and recalled in the person's own session only, never by an integration
+        Assert.Equal(200, await proc.Status(HttpMethod.Get, "/api/kartable/delegations"));
+        var standIn = await app.User("t_standin");
+        var named = await proc.Send(HttpMethod.Post, "/api/kartable/delegations", new { toUserId = standIn, validTo = DateTime.UtcNow.AddDays(3) });
+        Assert.Equal((403, "session_required"), (named.Status, named.Body.Str("code")));
+        Assert.Equal(0, await app.Db.Scalar<int>("select count(*)::int from iam.delegations where from_user = @svcId::uuid", new { svcId }));
+        var byAdmin = await admin.PostJson("/api/admin/delegations", new { fromUserId = svcId, toUserId = standIn, validTo = DateTime.UtcNow.AddDays(3) });
+        var recalled = await proc.Send(HttpMethod.Delete, $"/api/kartable/delegations/{byAdmin.Str("id")}");
+        Assert.Equal((403, "session_required"), (recalled.Status, recalled.Body.Str("code")));
+        Assert.Null(await app.Db.Scalar<DateTime?>("select revoked_at from iam.delegations where id = @id::uuid", new { id = byAdmin.Str("id") }));
 
         // revocation and expiry take effect at once
         await admin.DeleteJson($"/api/admin/api-tokens/{created.Str("id")}");

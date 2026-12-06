@@ -389,14 +389,17 @@ public sealed class AuthModule : IModule
 
     /// <summary>
     /// Proves again, inside a session, that the account's owner is at the keyboard — for an act bound to the person, as a
-    /// signature on a kartable step: the current code of the authenticator app when they enrolled two-step sign-in (taken
-    /// once, as at sign-in), else the password (a local account's here, a directory account's through the directory).
-    /// Wrong answers count toward the lockout as every check inside a session does (<see cref="FailedCheck"/>); call it
-    /// outside a business transaction, or the count would roll back with it. Returns how it was proved: "code" or "password".
+    /// signature on a kartable step: their second factor when they enrolled two-step sign-in, as at sign-in (the current
+    /// code of the authenticator app, taken once, or one of their recovery codes, used up and the person told of it), else
+    /// the password (a local account's here, a directory account's through the directory). Never with an API token: it is
+    /// not the person at the keyboard, and its wrong answers would lock them out. Wrong answers count toward the lockout as
+    /// every check inside a session does (<see cref="FailedCheck"/>); call it outside a business transaction, or the count
+    /// would roll back with it. Returns how it was proved: "code", "recovery_code" or "password".
     /// </summary>
     internal static async Task<string> Reauthenticate(UserContext who, string? password, string? code, IServiceProvider sp, CancellationToken ct)
     {
         var u = who.Require();
+        if (u.IsApiToken) throw new ApiException(403, "session_required", "امضا فقط در نشست خود شخص انجام می‌شود؛ توکن API امضا نمی‌کند.");
         var db = sp.GetRequiredService<Db>();
         var settings = sp.GetRequiredService<SettingsService>();
         var sessions = sp.GetRequiredService<SessionStore>();
@@ -409,13 +412,15 @@ public sealed class AuthModule : IModule
         string method;
         if (row.Enabled && row.Secret is not null)
         {
-            if (string.IsNullOrWhiteSpace(code)) throw ApiException.BadRequest("کد شش‌رقمی برنامهٔ احراز هویت را وارد کنید.", "code_required");
-            if (!await AcceptCode(db, sp.GetRequiredService<SecretProtector>(), u.Id, row.Secret, code, ct))
+            if (string.IsNullOrWhiteSpace(code)) throw ApiException.BadRequest("کد شش‌رقمی برنامهٔ احراز هویت یا یک کد بازیابی را وارد کنید.", "code_required");
+            var proof = await ProveSecondFactor(db, sp.GetRequiredService<SecretProtector>(), u.Id, row.Secret, code, who.Ip, ct);
+            if (proof is null)
             {
-                await FailedCheck(who, "bad_mfa_code", db, settings, sessions, audit, ct);
+                await FailedCheck(who, WrongCodeReason(code), db, settings, sessions, audit, ct);
                 throw ApiException.BadRequest("کد درست نیست.", "bad_code");
             }
-            method = "code";
+            if (proof.Recovery) await RecoveryCodeUsed(sp, who, u.Id, proof.Remaining, "sign", ct);
+            method = proof.Recovery ? "recovery_code" : "code";
         }
         else
         {

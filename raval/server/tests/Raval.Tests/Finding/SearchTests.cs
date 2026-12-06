@@ -307,6 +307,37 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
         Assert.Empty(Ids(await Search(s.Clerk, "دوم"), "documents"));
     }
 
+    /// <summary>
+    /// What reaches across workspaces — the header search, a question of every library — leaves an archived workspace's
+    /// documents out; they are read at their own address, and found where a question names their workspace or library,
+    /// still, and everywhere again once it is restored (docs/spec/MODULES.md).
+    /// </summary>
+    [DbFact]
+    public async Task AnArchivedWorkspacesDocumentsAreFoundOnlyWhereTheyAreNamedUntilItIsRestored()
+    {
+        var s = await Init();
+        var ws = await FormsKit.Workspace(s.Admin, "bayegani");
+        var lib = await DocsApi.Library(s.Admin, ws, "bayegani_lib");
+        var doc = (await DocsApi.UploadId(s.Admin, lib, "فیروزه-نهایی.txt", "مصوبه لاجوردی هیئت مدیره")).ToString();
+        await DocsApi.WaitJobs(app);
+        async Task<List<string>> Asked(string scope = "") =>
+            (await s.Admin.GetJson("/api/rag/search?q=" + Uri.EscapeDataString("لاجوردی") + scope))["results"]!.AsArray()
+                .Select(r => r!["documentId"]!.GetValue<string>()).Distinct().ToList();
+        Assert.Equal([doc], Ids(await Search(s.Admin, "فیروزه"), "documents"));
+        Assert.Equal([doc], await Asked());
+
+        (await s.Admin.PostAsync($"/api/workspaces/{ws}/archive", null)).EnsureSuccessStatusCode();
+        Assert.Empty(Ids(await Search(s.Admin, "فیروزه"), "documents"));
+        Assert.Empty(await Asked());
+        Assert.Equal([doc], await Asked($"&workspaceId={ws}"));
+        Assert.Equal([doc], await Asked($"&libraryIds={lib}"));
+        Assert.Equal(200, await s.Admin.GetAsync($"/api/documents/{doc}").Status());
+
+        (await s.Admin.PostAsync($"/api/workspaces/{ws}/archive?restore=true", null)).EnsureSuccessStatusCode();
+        Assert.Equal([doc], Ids(await Search(s.Admin, "فیروزه"), "documents"));
+        Assert.Equal([doc], await Asked());
+    }
+
     [DbFact]
     public async Task FormsAndWorkspacesThePersonMayBrowse()
     {

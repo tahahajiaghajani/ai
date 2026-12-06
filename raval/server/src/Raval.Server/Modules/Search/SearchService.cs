@@ -231,7 +231,8 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
 
     private async Task<Group> Documents(UserContext who, string text, int size, CancellationToken ct)
     {
-        var libraries = await documents.Libraries(ct: ct);
+        // across workspaces: an archived one's libraries are read at their own address only
+        var libraries = await documents.Libraries(skipArchived: true, ct: ct);
         if (libraries.Count == 0) return Group.Empty;
         var scope = await documents.Scope(who, libraries, ct: ct);
         if (scope.Empty) return Group.Empty;

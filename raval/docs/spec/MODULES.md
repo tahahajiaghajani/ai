@@ -36,7 +36,10 @@ Server `Modules/Workspaces/**`, web `web/src/modules/workspaces/**`, tests `test
   in flight). Its content stays readable at its address and in lists scoped to it (`?workspaceId=`; the record page
   answers `form.archived` and no edit, delete or comment rights, list items `editable: false`, form summaries
   `workspaceArchived`, decision tables `canEdit: false`); global lists — workspaces, `/api/forms`, `/api/forms/mine`,
-  `/api/processes`, startable processes, `/api/decisions`, `/api/libraries` — leave it out.
+  `/api/processes`, startable processes, `/api/decisions`, `/api/libraries` — and what searches across workspaces —
+  the header search's documents, a question asked of every library (`/api/rag/search`, `/api/rag/ask` without a
+  workspace, library, folder or document: `DocAccess.Libraries(skipArchived)`) — leave it out; a question that names
+  it, its libraries, folders or documents reads them.
 - Archiving is refused (409 `in_use`) while cases of its processes are active or suspended, and while cases of other
   workspaces' processes that work with its forms are (a form key is unique across workspaces: their version shows one
   at a start or a step or saves records in one, their case record is in one, or an open step shows one). While it is archived a
@@ -44,8 +47,7 @@ Server `Modules/Workspaces/**`, web `web/src/modules/workspaces/**`, tests `test
   restored), a call activity of another workspace's process into one of its processes stops as an incident (retried
   after the restore), automation runs are skipped with `workspace_archived` and a schedule's occurrence passes with
   the reason on the rule (`last_error`); its rules are not created, changed, switched or deleted.
-- Not covered yet: the documents pages still offer their write actions in an archived workspace (the server refuses
-  them; the permission codes they read are not trimmed), new reports in an
+- Not covered yet: new reports in an
   archived workspace are refused as «not found» (`Reports/Saved.cs`), and a case another workspace's process starts
   after the archive still reaches the archived workspace's forms (the step is refused with `workspace_archived`, a record
   task stops as an incident) until it is restored.
@@ -226,8 +228,10 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   installation's master key, so the seal shown in the history and on the printout to people who read a value
   masked gives nothing of it away (nobody can recompute it off the server); refused when the case changed
   after the page was read (`seal_changed`) or the same act over the same seal exists (`already_sealed`). A
-  signature re-checks the person: the one-time code of their two-step sign-in, else their password (failures
-  count toward the account's lockout). **Bulk** complete (one outcome the selected steps share), forward (one
+  signature is given in the person's own session (an API token is offered none and refused one, `session_required`)
+  and re-checks the person: their second factor when they enrolled two-step sign-in — the app's one-time code or one
+  of their recovery codes (used up, audited with the step `sign` and told to them; the action's `method` reads
+  `recovery_code`) — else their password (failures count toward the account's lockout). **Bulk** complete (one outcome the selected steps share), forward (one
   receiver and margin note) and initial over up to 100 selected tasks, each through the same engine call and
   checks as the single action, with a result per task (`process.tasks_bulk` audits the whole). **Recall** of a
   forward while its receiver (or a member of the queue it went to) has not opened, acted on (a bulk initial too)

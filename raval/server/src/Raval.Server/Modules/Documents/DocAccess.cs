@@ -135,12 +135,17 @@ public sealed class DocAccess(Db db, AccessService access, SettingsService setti
         return p.Active && p.IsSystemAdmin && !(await settings.Get<SecuritySettings>(ct)).SeparationOfDuties;
     }
 
-    public async Task<List<LibraryRow>> Libraries(Guid? workspaceId = null, IReadOnlyCollection<Guid>? ids = null, CancellationToken ct = default) =>
+    /// <summary>The libraries — of one workspace, or those named, or all. <paramref name="skipArchived"/>: none of an archived
+    /// workspace, for what reaches across workspaces (the header search, a question asked of every library); a workspace's
+    /// own pages and a scope that names its libraries, folders or documents read them still (docs/spec/MODULES.md).</summary>
+    public async Task<List<LibraryRow>> Libraries(Guid? workspaceId = null, IReadOnlyCollection<Guid>? ids = null, bool skipArchived = false,
+        CancellationToken ct = default) =>
         (await db.Query<LibraryRow>("""
-            select * from docs.libraries
-            where deleted_at is null and (@ws::uuid is null or workspace_id = @ws) and (@ids::uuid[] is null or id = any(@ids))
-            order by name
-            """, new { ws = workspaceId, ids = ids?.ToArray() }, ct)).ToList();
+            select * from docs.libraries l
+            where l.deleted_at is null and (@ws::uuid is null or l.workspace_id = @ws) and (@ids::uuid[] is null or l.id = any(@ids))
+              and not (@skipArchived and exists(select 1 from core.workspaces w where w.id = l.workspace_id and w.archived_at is not null))
+            order by l.name
+            """, new { ws = workspaceId, ids = ids?.ToArray(), skipArchived }, ct)).ToList();
 
     /// <summary>Why a library's documents may not reach a model for this person (null: they may): it is confidential or
     /// secret, its AI switch is off, or its AI is off for them (<see cref="LibrarySettings.AiExcluded"/>).</summary>

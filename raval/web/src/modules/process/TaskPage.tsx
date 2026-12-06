@@ -334,7 +334,9 @@ function SignDialog({ open, seal, signWith, onCancel, onOk }: {
   const [secret, setSecret] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
-  const clear = () => { setSecret(""); setNote(""); };
+  // the authenticator out of reach: one of the person's recovery codes instead (used up by the signature, as at sign-in)
+  const [recovery, setRecovery] = useState(false);
+  const clear = () => { setSecret(""); setNote(""); setRecovery(false); };
   useEffect(() => { if (!open) clear(); }, [open]);
   return (
     <Modal title="امضا" open={open} okText="امضا" cancelText="انصراف" confirmLoading={busy} okButtonProps={{ disabled: !secret.trim() }} destroyOnHidden
@@ -353,8 +355,22 @@ function SignDialog({ open, seal, signWith, onCancel, onOk }: {
       <SealLine seal={seal} />
       {signWith === "code" ? (
         <>
-          <div style={{ marginBottom: 6 }}>کد یک‌بارمصرف ورود دومرحله‌ای</div>
-          <Input className="ltr" inputMode="numeric" autoComplete="one-time-code" maxLength={8} value={secret} onChange={(e) => setSecret(e.target.value)} autoFocus />
+          {recovery ? (
+            <>
+              <div style={{ marginBottom: 6 }}>کد بازیابی</div>
+              <Input key="recovery" className="ltr" placeholder="XXXXX-XXXXX-XXXXX" maxLength={23} autoComplete="off" value={secret}
+                onChange={(e) => setSecret(e.target.value)} autoFocus />
+            </>
+          ) : (
+            <>
+              <div style={{ marginBottom: 6 }}>کد یک‌بارمصرف ورود دومرحله‌ای</div>
+              <Input key="app" className="ltr" inputMode="numeric" autoComplete="one-time-code" maxLength={8} value={secret}
+                onChange={(e) => setSecret(e.target.value)} autoFocus />
+            </>
+          )}
+          <Button type="link" size="small" style={{ padding: 0, marginTop: 4 }} onClick={() => { setSecret(""); setRecovery(!recovery); }}>
+            {recovery ? "کد برنامهٔ احراز هویت را وارد می‌کنم" : "برنامهٔ احراز هویت در دسترس نیست (کد بازیابی)"}
+          </Button>
         </>
       ) : (
         <>

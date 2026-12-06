@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Auth;
 using Raval.Core.Http;
@@ -149,6 +150,79 @@ public class KartableActsTests(ProcessTestApp app) : IClassFixture<ProcessTestAp
         await app.CreateUser(outsiderName);
         var outsider = await app.Login(outsiderName);
         Assert.Equal(HttpStatusCode.NotFound, (await outsider.GetAsync($"/api/instances/{r.InstanceId}/print")).StatusCode);
+    }
+
+    /// <summary>
+    /// A signature is the person's own, given in their session: an API token of theirs — an integration scoped to the
+    /// kartable — is offered none and refused one before any password is checked (its wrong guesses would lock the person
+    /// out, its right ones sign for them). A person whose authenticator is out of reach signs with one of their recovery
+    /// codes, as they sign in with it: used up, audited with the step, and told to them.
+    /// </summary>
+    [DbFact]
+    public async Task ASignatureIsGivenInThePersonsSessionWithTheirAppOrOneOfTheirRecoveryCodes()
+    {
+        var clerkName = Uniq("pr_clerk");
+        var clerk = await app.CreateUser(clerkName);
+        var init = await app.CreateUser(Uniq("pr_init"));
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("check", B.UserTask(clerk), "بررسی")}}
+            {{B.End()}}{{B.Flows("start", "check", "end")}}
+            """));
+        var r = await app.Start(p, init);
+        var t = await app.OneTask(r.InstanceId, "check");
+        var seal = (await Detail(clerk, t.Id))["seal"]!.GetValue<string>();
+        var session = await app.Login(clerkName);
+        async Task<int> Failed() => await app.Database.Db.Scalar<int>("select failed_logins from iam.users where id = @clerk", new { clerk });
+        async Task<int> Signed() => await app.Database.Db.Scalar<int>("select count(*)::int from bpm.task_actions where task_id = @id and action = 'sign'", new { id = t.Id });
+
+        var token = "rv_" + Tokens.New();
+        await app.Database.Db.Exec("""
+            insert into iam.api_tokens (id, user_id, name, token_hash, scopes, expires_at, created_by)
+            values (@id, @clerk, 'kartable', @hash, '{processes}', now() + interval '1 day', @clerk)
+            """, new { id = Guid.CreateVersion7(), clerk, hash = Tokens.Sha256(token) });
+        var integration = app.App.GetTestClient();
+        integration.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+        var offered = JsonNode.Parse(await integration.GetStringAsync($"/api/tasks/{t.Id}"))!;
+        Assert.True(offered["actions"]!["paraf"]!.GetValue<bool>());
+        Assert.False(offered["actions"]!["sign"]!.GetValue<bool>());
+        Assert.Null(offered["signWith"]);
+        foreach (var password in new[] { "not-the-password", "Test-Pass-12345" })
+        {
+            var (status, body) = await Post(integration, $"/api/tasks/{t.Id}/sign", new { seal, password });
+            Assert.Equal((403, "session_required"), (status, body!["code"]!.GetValue<string>()));
+        }
+        Assert.Equal(0, await Failed());
+        Assert.Equal(0, await Signed());
+        Assert.Equal(HttpStatusCode.OK, (await session.GetAsync("/api/auth/me")).StatusCode);
+
+        // two-step sign-in, the authenticator out of reach: a recovery code signs once
+        var secret = Totp.NewSecret();
+        await app.Database.Db.Exec("update iam.users set mfa_enabled = true, mfa_secret = @s, mfa_last_step = null where id = @clerk",
+            new { clerk, s = app.Services.GetRequiredService<SecretProtector>().Protect(secret) });
+        var codes = await app.Database.Db.Tx((c, tx) => RecoveryCodes.Replace(c, tx, clerk, default));
+        var wrong = await Post(session, $"/api/tasks/{t.Id}/sign", new { seal, code = "AAAAA-BBBBB-CCCCC" });
+        Assert.Equal((400, "bad_code"), (wrong.Status, wrong.Body!["code"]!.GetValue<string>()));
+        Assert.Equal(1, await Failed());
+        Assert.True(await app.Database.Db.Scalar<bool>("""
+            select exists(select 1 from core.audit_log where action = 'auth.check_failed' and object_id = @id and details->>'reason' = 'bad_recovery_code')
+            """, new { id = clerk.ToString() }));
+        // typed as people type it: lower case, spaces for dashes
+        var (signedStatus, _) = await Post(session, $"/api/tasks/{t.Id}/sign", new { seal, code = codes[0].ToLowerInvariant().Replace('-', ' '), note = "با کد بازیابی" });
+        Assert.Equal(200, signedStatus);
+        Assert.Equal("recovery_code", await app.Database.Db.Scalar<string>(
+            "select data->>'method' from bpm.task_actions where task_id = @id and action = 'sign' and note = 'با کد بازیابی'", new { id = t.Id }));
+        Assert.Equal(0, await Failed());
+        Assert.Equal(9, await app.Database.Db.Scalar<int>("select count(*)::int from iam.mfa_recovery_codes where user_id = @clerk and used_at is null", new { clerk }));
+        Assert.True(await app.Database.Db.Scalar<bool>("""
+            select exists(select 1 from core.audit_log where action = 'auth.mfa_recovery_code_used' and object_id = @id and details->>'step' = 'sign')
+            """, new { id = clerk.ToString() }));
+        Assert.True(await app.Database.Db.Scalar<bool>(
+            "select exists(select 1 from core.notifications where user_id = @clerk and kind = @kind)", new { clerk, kind = RecoveryCodes.NoticeKind }));
+        // used up: the same code again proves nothing (and signs nothing)
+        var again = await Post(session, $"/api/tasks/{t.Id}/sign", new { seal, code = codes[0] });
+        Assert.Equal((400, "bad_code"), (again.Status, again.Body!["code"]!.GetValue<string>()));
+        Assert.Equal(1, await Signed());
     }
 
     /// <summary>
