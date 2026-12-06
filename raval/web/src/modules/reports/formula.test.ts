@@ -49,6 +49,24 @@ describe("formula measures", () => {
     expect(removeMeasure(next, 2)).toMatchObject({ measures: next.measures.slice(0, 2), sort: [], having: null });
   });
 
+  it("keep their numbers as the server's decimals write them, when a measure before them goes too: no exponent, no digit lost", () => {
+    const error = (text: string | null | undefined) => { try { parseFormula(text); return null; } catch (e) { return (e as Error).message; } };
+    expect(formulaText(parseFormula("m0 * 0.0000001"))).toBe("m0 * 0.0000001");
+    expect(formulaText(parseFormula("m0 / 1000000000000000000000"))).toBe("m0 / 1000000000000000000000");
+    expect(formulaText(parseFormula("m0 + 12345678901234567891"))).toBe("m0 + 12345678901234567891");
+    // as Formula.Text writes them: no leading zeros, a fraction's own zeros kept, a point with no fraction none
+    expect(formulaText(parseFormula("m0 * 0012.50 + .5 - 7. + ۰٫۰۰"))).toBe("m0 * 12.50 + 0.5 - 7 + 0.00");
+    const s = spec({ agg: "count" }, { agg: "sum", field: "amount" },
+      { agg: "formula", formula: "m1 * 0.0000001" }, { agg: "formula", formula: "m1 / 1000000000000000000000" }, { agg: "formula", formula: "m1 + 12345678901234567891" });
+    const left = removeMeasure(s, 0).measures.slice(1).map((m) => m.formula);
+    expect(left).toEqual(["m0 * 0.0000001", "m0 / 1000000000000000000000", "m0 + 12345678901234567891"]);
+    for (const f of left) expect(error(f)).toBeNull();
+    // past the decimal's range the server refuses a number: so does the browser
+    expect(error("m0 * 79228162514264337593543950335")).toBeNull();
+    expect(error("m0 * 79,228,162,514,264,337,593,543,950,336")).toBe("عدد «79,228,162,514,264,337,593,543,950,336» در فرمول درست نیست.");
+    expect(error("m0 * 100000000000000000000000000000")).toBe("عدد «100000000000000000000000000000» در فرمول درست نیست.");
+  });
+
   it("are followed by a report's visual: measures by what they are (condition and display too), formulas by what they work out", () => {
     const from = spec({ agg: "count", filter: approved }, { agg: "count" }, { agg: "formula", formula: "m0 / m1", format: "percent" }, { agg: "count", window: "percent_of_total" });
     // reordered: the formula reads the same measures at their new places

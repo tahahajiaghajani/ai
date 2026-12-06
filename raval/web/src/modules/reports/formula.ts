@@ -5,7 +5,8 @@ import { faDigits } from "@/lib/persian";
 import type { MeasureSpec, QuerySpec } from "./api";
 
 export type FormulaNode =
-  | { kind: "number"; value: number }
+  /** a number as the server's decimal writes it (`decimalText`) */
+  | { kind: "number"; text: string }
   | { kind: "ref"; index: number }
   | { kind: "neg"; operand: FormulaNode }
   | { kind: "binary"; op: "+" | "-" | "*" | "/"; left: FormulaNode; right: FormulaNode };
@@ -25,7 +26,7 @@ export const FORMULA_FORMATS: { value: string; label: string }[] = [
 
 export class FormulaError extends Error {}
 
-type Token = { kind: "number"; text: string; value: number } | { kind: "ref"; text: string; index: number } | { kind: "op"; text: string; op: "+" | "-" | "*" | "/" } | { kind: "open" | "close"; text: string };
+type Token = { kind: "number"; text: string; decimal: string } | { kind: "ref"; text: string; index: number } | { kind: "op"; text: string; op: "+" | "-" | "*" | "/" } | { kind: "open" | "close"; text: string };
 
 const digit = (c: string): string => {
   const code = c.charCodeAt(0);
@@ -34,6 +35,19 @@ const digit = (c: string): string => {
   return c;
 };
 const isDigit = (c: string | undefined) => c !== undefined && /^[0-9]$/.test(digit(c));
+
+/** The largest number a formula holds: the server parses its numbers as decimals and refuses one past decimal.MaxValue. */
+const MAX_DECIMAL = "79228162514264337593543950335";
+
+/** A number's digits ("0012.50", ".5", "7.") as the server's decimal writes them (Formula.Text, decimal.ToString): no leading
+ * zeros, the fraction as it was typed (its own zeros too, a point without one none) — never an exponent, no digit lost; null past
+ * the decimal's range. */
+function decimalText(digits: string): string | null {
+  const [whole, fraction = ""] = digits.split(".");
+  const int = whole.replace(/^0+(?=\d)/, "") || "0";
+  if (int.length > MAX_DECIMAL.length || (int.length === MAX_DECIMAL.length && int > MAX_DECIMAL)) return null;
+  return fraction ? `${int}.${fraction}` : int;
+}
 const isLetter = (c: string | undefined) => c !== undefined && /\p{L}/u.test(c);
 
 function tokens(s: string): Token[] {
@@ -52,9 +66,9 @@ function tokens(s: string): Token[] {
         else if (s[i] !== "," && s[i] !== "٬") break;
         i++;
       }
-      const value = Number(text);
-      if (!/^(\d+\.?\d*|\.\d+)$/.test(text) || !isFinite(value)) throw new FormulaError(`عدد «${s.slice(start, i)}» در فرمول درست نیست.`);
-      out.push({ kind: "number", text: s.slice(start, i), value });
+      const decimal = /^(\d+\.?\d*|\.\d+)$/.test(text) ? decimalText(text) : null;
+      if (decimal === null) throw new FormulaError(`عدد «${s.slice(start, i)}» در فرمول درست نیست.`);
+      out.push({ kind: "number", text: s.slice(start, i), decimal });
       continue;
     }
     if (c === "m" || c === "M") {
@@ -114,7 +128,7 @@ export function parseFormula(text: string | null | undefined): FormulaNode {
     const t = peek();
     if (!t) throw new FormulaError("فرمول ناتمام است.");
     at++;
-    if (t.kind === "number") return { kind: "number", value: t.value };
+    if (t.kind === "number") return { kind: "number", text: t.decimal };
     if (t.kind === "ref") return { kind: "ref", index: t.index };
     if (t.kind === "open") {
       const inner = expr(depth + 1);
@@ -159,7 +173,7 @@ export function formulaText(n: FormulaNode): string {
   const wrap = (x: FormulaNode, paren: boolean) => (paren ? `(${go(x)})` : go(x));
   const go = (x: FormulaNode): string => {
     switch (x.kind) {
-      case "number": return String(x.value);
+      case "number": return x.text;
       case "ref": return `m${x.index}`;
       case "neg": return "-" + wrap(x.operand, rank(x.operand) < 3);
       case "binary":

@@ -923,6 +923,13 @@ public class ReportPureTests
         Assert.Equal("m0 - (m1 - m2)", Formula.Text(Formula.Parse("m0 - (m1 - m2)")));
         Assert.Equal("m0 - m1 - m2", Formula.Text(Formula.Parse("(m0 - m1) - m2")));
         Assert.Equal("m1 / m2", Formula.Text(Formula.Renumber(Formula.Parse("m0 / m1"), i => i + 1)));
+        // numbers are decimals: written with every digit and never an exponent, as web formula.ts writes them (formula.test.ts)
+        Assert.Equal("m0 * 0.0000001 + 1000000000000000000000 - 12345678901234567891",
+            Formula.Text(Formula.Parse("m0 * 0.0000001 + 1000000000000000000000 - 12345678901234567891")));
+        Assert.Equal("m0 * 12.50 + 0.5 - 7 + 0.00", Formula.Text(Formula.Parse("m0 * 0012.50 + .5 - 7. + ۰٫۰۰")));
+        Assert.Equal("m0 * 79228162514264337593543950335", Formula.Text(Formula.Parse("m0 * 79228162514264337593543950335")));
+        Assert.Equal("عدد «79,228,162,514,264,337,593,543,950,336» در فرمول درست نیست.",
+            Assert.Throws<FormulaException>(() => Formula.Parse("m0 * 79,228,162,514,264,337,593,543,950,336")).Message);
 
         // what is not arithmetic over measures is refused with a Persian message — nothing of it reaches SQL
         foreach (var text in new[] { "", "   ", "m0 +", "m0 m1", "(m0", "m0)", "m0); drop table forms.records; --", "sum(m0)", "m0 % 2", "m0 ^ 2", "'m0'",
