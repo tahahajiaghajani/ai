@@ -121,11 +121,29 @@ public sealed class AuditService(Db db, RavalOptions? options = null)
     /// <summary>A chain head to check the database against, and where it comes from (named when it does not match).</summary>
     public sealed record KeptHead(ChainHead Head, string Source);
 
-    /// <summary>Recomputes the chain on a connection of its own (see the overload).</summary>
+    /// <summary>Recomputes the chain as it stands now (<see cref="VerifyNow"/>) on a connection of its own.</summary>
     public async Task<VerifyResult> Verify(CancellationToken ct = default)
     {
         await using var c = await db.OpenAsync(ct);
-        return await Verify(c, null, ct);
+        return (await VerifyNow(c, null, ct)).Result;
+    }
+
+    /// <summary>
+    /// A check of the chain as it stands now (<see cref="Verify(NpgsqlConnection, IReadOnlyList{KeptHead}, CancellationToken)"/>)
+    /// in one snapshot of the database — a repeatable-read transaction of its own on <paramref name="c"/> — and its date,
+    /// the database's clock as the snapshot is taken. However long it takes, the check reads the chain as it stood at its
+    /// date: a change committed later is not in it. Of checks that overlap — the weekly one and an auditor's, the
+    /// service's and <c>raval audit-verify</c> — the one dated later has seen all the earlier one saw, whichever ends or is
+    /// recorded first, so the newest check by date is the one that saw the chain last.
+    /// </summary>
+    public async Task<(DateTime At, VerifyResult Result)> VerifyNow(NpgsqlConnection c, IReadOnlyList<KeptHead>? heads, CancellationToken ct)
+    {
+        await using var tx = await c.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
+        // the transaction's first statement takes its snapshot, and the date with it
+        var at = await c.ExecuteScalarAsync<DateTime>(new CommandDefinition("select clock_timestamp()", transaction: tx, cancellationToken: ct));
+        var r = await Verify(c, heads, ct);
+        await tx.CommitAsync(ct);
+        return (at, r);
     }
 
     /// <summary>
@@ -467,7 +485,8 @@ public sealed class AuditSealer(Db db, AuditService audit, ILogger<AuditSealer> 
     /// chain's end or seals events in between.</summary>
     public const long LockKey = 0x52_41_56_41_4C_02;
 
-    private const int Batch = 2000;
+    /// <summary>Events sealed in one transaction (<see cref="SealOnce"/> goes on batch after batch).</summary>
+    internal const int Batch = 2000;
     private AuditService.Anchor? _switch;
     private DateTime _reported;
 

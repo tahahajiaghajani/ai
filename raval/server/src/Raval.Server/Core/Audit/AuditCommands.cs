@@ -95,12 +95,8 @@ public static class AuditCommands
         var watch = Stopwatch.StartNew();
         AuditService.VerifyResult r;
         DateTime at;
-        await using (var c = await db.OpenAsync())
-        {
-            // dated when it began, as the service dates its checks (AuditChainService.Record)
-            at = await c.ExecuteScalarAsync<DateTime>("select clock_timestamp()");
-            r = await audit.Verify(c, heads, default);
-        }
+        // the chain as it stands now, dated when the check began, as the service checks it (AuditChainService.Record)
+        await using (var c = await db.OpenAsync()) (at, r) = await audit.VerifyNow(c, heads, default);
         await db.Exec("""
             insert into core.audit_verifications (at, ok, checked, from_seq, broken_at_seq, message, trigger, duration_ms)
             values (@at, @Ok, @Checked, @FromSeq, @BrokenAtSeq, @Message, 'cli', @ms)

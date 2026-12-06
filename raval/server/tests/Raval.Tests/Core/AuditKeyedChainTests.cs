@@ -214,6 +214,25 @@ public class AuditKeyedChainTests
         Assert.True(r.Ok, r.Message);
     }
 
+    /// <summary>Sealing now seals every event waiting, however many: batch after batch (<see cref="AuditSealer.Batch"/> in
+    /// one transaction), not the first batch only.</summary>
+    [DbFact]
+    public async Task SealingNowSealsEveryEventWaitingBatchAfterBatch()
+    {
+        await using var s = await Server.Start();
+        await Payments(s.Audit, 1, 1);
+        await s.Sealer.SealOnce(); // the keyed chain starts
+        await s.Db.Exec("""
+            insert into core.audit_log (actor_name, action, object_type, object_id, details)
+            select 'test', 'payment.approved', 'payment', i::text, jsonb_build_object('amount', i * 100) from generate_series(2, @last) i
+            """, new { last = AuditSealer.Batch + 2 });
+        Assert.Equal(AuditSealer.Batch + 1, await s.Sealer.SealOnce());
+        Assert.Equal(0, await s.Db.Scalar<long>("select count(*) from core.audit_log where seq is null"));
+        var r = await s.Audit.Verify();
+        Assert.True(r.Ok, r.Message);
+        Assert.Equal(await s.Db.Scalar<long>("select count(*) from core.audit_log"), r.Checked);
+    }
+
     [DbFact]
     public async Task EventsSealedBeforeTheKeyStillVerifyAndStayPinned()
     {
@@ -424,5 +443,68 @@ public class AuditKeyedChainTests
 
         await File.WriteAllTextAsync(file, "{}");
         Assert.Equal(2, await AuditCommands.Verify(["--data-dir", dir, "--head", file]));
+    }
+
+    /// <summary>
+    /// <c>raval audit-verify</c> checks the chain as it stood when the check began — in one snapshot, however long it takes
+    /// — and records the check dated then, as the server's checks are: a change committed while it runs is not in it, and
+    /// of two checks that overlap, the one begun after the change (which finds it) is the newer, whichever records last.
+    /// </summary>
+    [DbFact]
+    public async Task TheCommandLineChecksTheChainAsItStoodWhenItBegan()
+    {
+        await using var s = await Server.Start();
+        RavalConfig.Save(s.Options);
+        await Payments(s.Audit, 1, 3);
+        await s.Sealer.SealOnce();
+        string[] verify = ["--data-dir", s.Options.DataDir];
+        var second = await SeqOf(s, "2");
+
+        // until the check waits for the checkpoints' table, or ends (the time limit only keeps a broken build from hanging)
+        async Task WaitsForTheTable(Task<int> check, int waiting)
+        {
+            var n = 0;
+            for (var stop = DateTime.UtcNow.AddMinutes(2); !check.IsCompleted && n < waiting && DateTime.UtcNow < stop;)
+            {
+                n = await s.Db.Scalar<int>("""
+                    select count(*)::int from pg_locks where locktype = 'relation' and not granted
+                        and database = (select oid from pg_database where datname = current_database()) and relation = 'core.audit_checkpoints'::regclass
+                    """);
+                if (n < waiting) await Task.Delay(20);
+            }
+            Assert.False(check.IsCompleted, "the check ended while the checkpoints' table was held");
+            Assert.Equal(waiting, n);
+        }
+
+        // someone holds the checkpoints' table (a DBA at work): a check reads it after it has taken its snapshot and its date
+        await using var holder = await s.Db.OpenAsync();
+        await using var hold = await holder.BeginTransactionAsync();
+        await holder.ExecuteAsync("lock table core.audit_checkpoints in access exclusive mode", transaction: hold);
+        var early = Task.Run(() => AuditCommands.Verify(verify));
+        await WaitsForTheTable(early, 1);
+        // the second payment changes meanwhile, and another check begins after the change
+        await s.Db.Tx(async (c, tx) =>
+        {
+            await c.ExecuteAsync(tx.Cmd("alter table core.audit_log disable trigger audit_log_guard"));
+            await c.ExecuteAsync(tx.Cmd("update core.audit_log set details = '{\"amount\": 1}'::jsonb where seq = @second", new { second }));
+            await c.ExecuteAsync(tx.Cmd("alter table core.audit_log enable trigger audit_log_guard"));
+        });
+        var changed = await s.Db.Scalar<DateTime>("select clock_timestamp()");
+        var later = Task.Run(() => AuditCommands.Verify(verify));
+        await WaitsForTheTable(later, 2);
+        await hold.RollbackAsync();
+
+        // the first finds the chain as it stood when it began, the later one the change; whichever recorded last, the
+        // first is dated before the change, the later one after it, and the newest check is the later one
+        Assert.Equal(0, await early);
+        Assert.Equal(1, await later);
+        var checks = (await s.Db.Query<(DateTime At, bool Ok, long? BrokenAtSeq)>(
+            "select at, ok, broken_at_seq from core.audit_verifications where trigger = 'cli' order by at desc, id desc")).ToList();
+        Assert.Equal(2, checks.Count);
+        Assert.False(checks[0].Ok);
+        Assert.Equal(second, checks[0].BrokenAtSeq);
+        Assert.True(changed < checks[0].At, $"{changed:O} < {checks[0].At:O}");
+        Assert.True(checks[1].Ok);
+        Assert.True(checks[1].At < changed, $"{checks[1].At:O} < {changed:O}");
     }
 }

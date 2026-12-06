@@ -32,21 +32,21 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
     /// chain heads the database matched.</summary>
     public sealed record ChainResult(bool Ok, long Checked, long FromSeq, long? BrokenAtSeq, string? Message, long DurationMs, bool Keyed = false, int HeadsChecked = 0)
     {
-        /// <summary>When the check began, on the database's clock: it read the chain as committed by then, or later.</summary>
+        /// <summary>When the check began, on the database's clock: it read the chain as it stood then, in one snapshot
+        /// however long it took (<see cref="AuditService.VerifyNow"/>).</summary>
         public DateTime? At { get; init; }
 
         /// <summary>The check's row in <c>core.audit_verifications</c>, once <see cref="Record"/> wrote it.</summary>
         public long? Id { get; init; }
     }
 
-    /// <summary>The chain (<see cref="AuditService.Verify(Npgsql.NpgsqlConnection, IReadOnlyList{AuditService.KeptHead}, CancellationToken)"/>,
-    /// with <paramref name="heads"/> besides those the server kept) and events left unsealed too long, on one connection.</summary>
+    /// <summary>The chain as it stands now (<see cref="AuditService.VerifyNow"/>, with <paramref name="heads"/> besides those
+    /// the server kept) and events left unsealed too long, on one connection.</summary>
     public async Task<ChainResult> Verify(CancellationToken ct, IReadOnlyList<AuditService.KeptHead>? heads = null)
     {
         var sw = Stopwatch.StartNew();
         await using var c = await db.OpenAsync(ct);
-        var at = await c.ExecuteScalarAsync<DateTime>(new CommandDefinition("select clock_timestamp()", cancellationToken: ct));
-        var r = await audit.Verify(c, heads, ct);
+        var (at, r) = await audit.VerifyNow(c, heads, ct);
         if (!r.Ok) return new(false, r.Checked, r.FromSeq, r.BrokenAtSeq, r.Message, sw.ElapsedMilliseconds, r.Keyed, r.HeadsChecked) { At = at };
         // rows that should have been sealed long ago point at a stopped sealer (counted on the connection this method
         // already holds, not on a second one from the pool)
@@ -65,7 +65,8 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
     /// Records a check, dated when it began (<see cref="ChainResult.At"/>), and alerts the auditors when it found the chain
     /// broken. Checks that overlap — the weekly one and an auditor's, the service's and <c>raval audit-verify</c> — keep the
     /// order they began in, whichever ended first: the newest check (the history, the health page, the overview) is the
-    /// one that began last, so one that read the chain before it was changed never shows above one that read it after.
+    /// one that began last, and it read the chain as it stood then (<see cref="AuditService.VerifyNow"/>), so one that read
+    /// the chain before it was changed never shows above one that read it after.
     /// </summary>
     public async Task<ChainResult> Record(UserContext who, string trigger, ChainResult r, CancellationToken ct)
     {

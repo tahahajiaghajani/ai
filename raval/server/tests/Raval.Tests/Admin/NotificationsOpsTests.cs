@@ -333,9 +333,43 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
     }
 
     /// <summary>
+    /// Kept heads that are none, where a check stops when it comes to them — it has taken its snapshot of the database
+    /// and its date, it has not read the events yet — until <see cref="Go"/>: a check held up halfway, as a long one is.
+    /// </summary>
+    private sealed class HeldUp : IReadOnlyList<AuditService.KeptHead>
+    {
+        private readonly TaskCompletionSource reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim go = new();
+
+        /// <summary>The check has come to the heads and waits.</summary>
+        public Task Reached => reached.Task;
+
+        public void Go() => go.Set();
+
+        private void Stop()
+        {
+            reached.TrySetResult();
+            go.Wait();
+        }
+
+        public int Count { get { Stop(); return 0; } }
+
+        public AuditService.KeptHead this[int index] { get { Stop(); throw new ArgumentOutOfRangeException(nameof(index)); } }
+
+        public IEnumerator<AuditService.KeptHead> GetEnumerator()
+        {
+            Stop();
+            yield break;
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    /// <summary>
     /// Checks overlap — the weekly one, an auditor's, <c>raval audit-verify</c> — and the newest is the one that began last,
-    /// whichever recorded last: a check that read the chain before it was changed and records after one that found the
-    /// change never shows the chain intact above it, in the history, on the health page or in the overview.
+    /// whichever recorded last: a check that began first, read the chain before it was changed (in one snapshot, however
+    /// long it took) and ends after a check that began after the change and found it never shows the chain intact above
+    /// that one, in the history, on the health page or in the overview.
     /// </summary>
     [DbFact]
     public async Task OverlappingChecksKeepTheOrderTheyBeganIn()
@@ -351,27 +385,42 @@ public class OperationsTests(AdminApp app) : IClassFixture<AdminApp>
         async Task<string> HealthOfTheChain() =>
             (await admin.GetJson("/api/admin/health"))["checks"]!.AsArray().First(c => c!.Str("key") == "audit")!.Str("status");
 
-        var early = await chain.Verify(default); // a check reads the chain ...
-        Assert.True(early.Ok);
-        await AsOwner("update core.audit_log set details = '{\"amount\": 1}'::jsonb where id = @id", new { id });
+        // the weekly check begins and is held up halfway: its snapshot and its date taken, the events not read yet ...
+        var held = new HeldUp();
+        var weekly = Task.Run(() => chain.VerifyAndRecord(system, "scheduled", default, held));
         try
         {
-            var after = await chain.VerifyAndRecord(system, "manual", default); // ... one that began after the change finds it ...
-            Assert.False(after.Ok);
-            early = await chain.Record(system, "scheduled", early, default); // ... and the first records last
-            Assert.True(early.Id > after.Id);
-            Assert.True(early.At < after.At);
+            await held.Reached.WaitAsync(TimeSpan.FromMinutes(2)); // (the time limit only keeps a broken build from hanging)
+            await AsOwner("update core.audit_log set details = '{\"amount\": 1}'::jsonb where id = @id", new { id });
+            try
+            {
+                var changed = await app.Db.Scalar<DateTime>("select clock_timestamp()");
+                var after = await chain.VerifyAndRecord(system, "manual", default); // ... an auditor's check, begun after the change, finds it ...
+                Assert.False(after.Ok);
+                held.Go();
+                var early = await weekly; // ... and the weekly one ends after it, with the chain as it read it: intact
+                Assert.True(early.Ok, early.Message);
+                Assert.True(early.Id > after.Id);
+                Assert.True(early.At < after.At);
+                Assert.True(early.At < changed && changed < after.At, $"{early.At:O} < {changed:O} < {after.At:O}");
 
-            var history = (await admin.GetJson("/api/admin/audit/chain/history"))["verifications"]!.AsArray();
-            var ids = history.Select(v => v!["id"]!.GetValue<long>()).ToList();
-            Assert.True(ids.IndexOf(after.Id!.Value) < ids.IndexOf(early.Id!.Value), string.Join(", ", ids));
-            Assert.False(history[0]!["ok"]!.GetValue<bool>());
-            Assert.Equal("critical", await HealthOfTheChain());
-            Assert.False((await admin.GetJson("/api/admin/overview"))["lastAuditCheck"]!["ok"]!.GetValue<bool>());
+                var history = (await admin.GetJson("/api/admin/audit/chain/history"))["verifications"]!.AsArray();
+                var ids = history.Select(v => v!["id"]!.GetValue<long>()).ToList();
+                Assert.Contains(after.Id!.Value, ids);
+                Assert.Contains(early.Id!.Value, ids);
+                Assert.True(ids.IndexOf(after.Id!.Value) < ids.IndexOf(early.Id!.Value), string.Join(", ", ids));
+                Assert.False(history[0]!["ok"]!.GetValue<bool>());
+                Assert.Equal("critical", await HealthOfTheChain());
+                Assert.False((await admin.GetJson("/api/admin/overview"))["lastAuditCheck"]!["ok"]!.GetValue<bool>());
+            }
+            finally
+            {
+                await AsOwner("update core.audit_log set details = @original::jsonb where id = @id", new { id, original });
+            }
         }
         finally
         {
-            await AsOwner("update core.audit_log set details = @original::jsonb where id = @id", new { id, original });
+            held.Go();
         }
         Assert.True((await chain.VerifyAndRecord(system, "manual", default)).Ok);
         Assert.NotEqual("critical", await HealthOfTheChain());
