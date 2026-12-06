@@ -305,7 +305,7 @@ public static class ViewLayouts
         || schema.Field(key) is { Multiple: false, Type: "select" or "radio" or "checkbox" or "switch" or "user" or "group" or "orgUnit" or "lookup" };
 
     public static bool IsDateField(ParsedSchema schema, string key) =>
-        key is "$createdAt" or "$updatedAt" || schema.Field(key)?.Type is "date" or "datetime";
+        key is "$createdAt" or "$updatedAt" or "$resolvedAt" || schema.Field(key)?.Type is "date" or "datetime";
 
     public static bool IsColorField(ParsedSchema schema, string key) =>
         key is "$status" || schema.Field(key)?.Type is "select" or "radio";

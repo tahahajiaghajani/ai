@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { Alert, Button, Card, Input, Modal, Result, Space, Spin, Tabs, Tag, Typography, Upload, message } from "antd";
 import { FileSearchOutlined, InboxOutlined, SaveOutlined, SendOutlined } from "@ant-design/icons";
@@ -13,6 +13,7 @@ import { fieldByKey, type FieldStates, type FormSchema } from "@/components/form
 import { formatValue } from "@/components/forms/format";
 import { faNum } from "@/lib/persian";
 import { fieldErrors, type FormSummary } from "./api";
+import { withoutStatus, workflowView } from "./workflow/model";
 
 interface ByKey {
   form: FormSummary;
@@ -36,10 +37,12 @@ export function FillPage() {
   const [extracting, setExtracting] = useState(false);
   // the person and the day the form's expressions read (as the server reads them when it saves)
   const { context } = useFormContext(def.data?.schema);
+  // a form with a workflow: a new record starts in its initial status (shown, not chosen)
+  const shown = useMemo(() => (def.data ? workflowView(def.data.schema, def.data.fieldAccess, true) : null), [def.data]);
 
   if (def.isLoading) return <div className="page"><Spin /></div>;
-  if (def.error || !def.data) return (def.error as any)?.status === 404 ? <NotFound /> : <div className="page"><Alert type="error" title={errorMessage(def.error)} /></div>;
-  const d = def.data;
+  if (def.error || !def.data || !shown) return (def.error as any)?.status === 404 ? <NotFound /> : <div className="page"><Alert type="error" title={errorMessage(def.error)} /></div>;
+  const d = { ...def.data, schema: shown.schema, fieldAccess: shown.states ?? def.data.fieldAccess };
   const settings = d.schema.settings ?? {};
 
   if (!d.canSubmit)
@@ -105,7 +108,7 @@ export function FillPage() {
         </Space>
       </Card>
       <ExtractModal open={extracting} onClose={() => setExtracting(false)} formId={d.form.id} schema={d.schema}
-        onValues={(values) => { setData((cur) => ({ ...cur, ...values })); setExtracting(false); }} />
+        onValues={(values) => { setData((cur) => ({ ...cur, ...withoutStatus(d.schema, values) })); setExtracting(false); }} />
     </div>
   );
 }

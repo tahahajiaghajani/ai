@@ -35,7 +35,9 @@ function Builder({ initial }: { initial: Rule }) {
   const [errors, setErrors] = useState<Record<string, string[]>>();
   const [saving, setSaving] = useState(false);
   const isNew = !initial.id;
-  const canManage = isNew || initial.permissions?.manage !== false;
+  // the actions after a transition of a form's workflow change in the form designer, not here
+  const fromWorkflow = !!initial.workflowTransition;
+  const canManage = !fromWorkflow && (isNew || initial.permissions?.manage !== false);
 
   // the allowed webhook hosts are shown to people who manage rules of the workspace or of the rule's form
   const meta = useQuery({ queryKey: ["automation-meta", rule.workspaceId, rule.formId ?? ""], queryFn: () => automationApi.meta(rule.workspaceId, rule.formId) });
@@ -119,7 +121,11 @@ function Builder({ initial }: { initial: Rule }) {
           </>
         )}
       />
-      {!canManage && <Alert style={{ marginBottom: 12 }} type="info" showIcon message="شما فقط می‌توانید این قاعده را ببینید." />}
+      {fromWorkflow ? (
+        <Alert style={{ marginBottom: 12 }} type="info" showIcon
+          message="این قاعده اقدام‌های پس از گذاری از گردش کار فرم است؛ آن را در طراح فرم («گردش کار») تغییر دهید و فرم را منتشر کنید."
+          action={initial.formId && initial.permissions?.manage !== false ? <Button size="small" onClick={() => nav(`/forms/${initial.formId}/design`)}>طراح فرم</Button> : undefined} />
+      ) : !canManage && <Alert style={{ marginBottom: 12 }} type="info" showIcon message="شما فقط می‌توانید این قاعده را ببینید." />}
       {meta.data && !meta.data.enabled && <Alert style={{ marginBottom: 12 }} type="warning" showIcon message="اتوماسیون در تنظیمات سامانه خاموش است؛ قاعده‌ها اجرا نمی‌شوند." />}
       {quick.length > 0 && <Alert style={{ marginBottom: 12 }} type="info" showIcon message="برای ذخیره:" description={<ul style={{ margin: 0 }}>{quick.map((q) => <li key={q}>{q}</li>)}</ul>} />}
       {general.length > 0 && <Alert style={{ marginBottom: 12 }} type="error" showIcon message={<ul style={{ margin: 0 }}>{general.map((g) => <li key={g}>{g}</li>)}</ul>} />}

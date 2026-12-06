@@ -597,7 +597,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
 - **Semantic layer:** datasets with Persian labels — system datasets (process instances, tasks, activity log,
   documents, users, audit (admins only), AI usage (admins only)) and one dataset per published form (fields from
   the form schema via `IFormRecords.Fields` or by reading `forms.form_versions` directly: types → dimension/
-  measure, select options → labels). Every dataset defines its **row security** (forms: `AccessService.Rows` +
+  measure, select options → labels; a form with a workflow also has `resolvedAt` «تاریخ انجام» (`$resolvedAt`) and
+  `statusCategory` «دستهٔ وضعیت» todo/doing/done of its status, read like the status field — `docs/spec/WORK.md` §G).
+  Every dataset defines its **row security** (forms: `AccessService.Rows` +
   row filters + item ACLs; processes: monitor permission or participation) and masks sensitive fields.
 - **A form's case columns:** each form dataset reads the case its record was saved in (`left join bpm.instances i on
   i.id = r.process_instance_id`, left out of a query that reads none of them): «شمارهٔ پرونده», «وضعیت پرونده»,

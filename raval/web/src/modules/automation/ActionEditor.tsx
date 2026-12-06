@@ -14,6 +14,8 @@ export interface ActionContext {
   forms: FormBrief[];
   processes: ProcessBrief[];
   allowedHosts: string[];
+  /** the actions are kept where no secret may be (a form workflow's transitions): no secret header */
+  noSecrets?: boolean;
 }
 
 const toPrincipals = (list: PrincipalValue[] | undefined, type: Principal["type"]): Principal[] =>
@@ -208,14 +210,16 @@ function WebhookEditor({ action, set, ctx }: { action: RuleAction; set: (p: Part
           <Button size="small" icon={<PlusOutlined />} onClick={() => setHeaders([...headers, [`X-Header-${headers.length + 1}`, ""]])}>سرآیند</Button>
         </Space>
       </Form.Item>
-      <Form.Item label="سرآیند محرمانه" style={{ marginBottom: 0 }} extra="مانند Authorization؛ رمزنگاری‌شده نگه داشته می‌شود و دوباره نمایش داده نمی‌شود">
-        <Space>
-          <Input className="ltr" style={{ width: 160 }} value={action.secretHeader?.name ?? ""} placeholder="Authorization"
-            onChange={(e) => set({ secretHeader: e.target.value ? { name: e.target.value, value: action.secretHeader?.value ?? "" } : null })} />
-          <Input.Password className="ltr" style={{ width: 220 }} value={action.secretHeader?.value ?? ""} disabled={!action.secretHeader?.name}
-            onChange={(e) => set({ secretHeader: { name: action.secretHeader?.name ?? "", value: e.target.value } })} />
-        </Space>
-      </Form.Item>
+      {!ctx.noSecrets && (
+        <Form.Item label="سرآیند محرمانه" style={{ marginBottom: 0 }} extra="مانند Authorization؛ رمزنگاری‌شده نگه داشته می‌شود و دوباره نمایش داده نمی‌شود">
+          <Space>
+            <Input className="ltr" style={{ width: 160 }} value={action.secretHeader?.name ?? ""} placeholder="Authorization"
+              onChange={(e) => set({ secretHeader: e.target.value ? { name: e.target.value, value: action.secretHeader?.value ?? "" } : null })} />
+            <Input.Password className="ltr" style={{ width: 220 }} value={action.secretHeader?.value ?? ""} disabled={!action.secretHeader?.name}
+              onChange={(e) => set({ secretHeader: { name: action.secretHeader?.name ?? "", value: e.target.value } })} />
+          </Space>
+        </Form.Item>
+      )}
     </Space>
   );
 }

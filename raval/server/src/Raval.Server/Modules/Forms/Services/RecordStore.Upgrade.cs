@@ -462,7 +462,8 @@ public sealed partial class RecordStore
         {
             ["from"] = row.FormVersion,
             ["to"] = to,
-            ["schema"] = raw.DeepClone(),
+            // the workflow's who, conditions and actions are its designers' (WorkflowDef.ForReaders), as on the record page
+            ["schema"] = mover.CanManage ? raw.DeepClone() : WorkflowDef.ForReaders(raw).DeepClone(),
             ["data"] = shown,
             ["masked"] = new JsonArray(masked.Select(m => (JsonNode?)m).ToArray()),
             ["fieldAccess"] = StatesJson(access),

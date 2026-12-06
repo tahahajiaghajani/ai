@@ -72,6 +72,7 @@ public static partial class FormLinter
         LintSettings(schema["settings"] as JsonObject, parsed, issues);
         LintChecks(schema["settings"] as JsonObject, parsed, issues, env);
         LintInquiries(schema["settings"] as JsonObject, parsed, issues, known, env);
+        WorkflowLinter.Lint(schema["workflow"], parsed, issues);
         return issues;
     }
 

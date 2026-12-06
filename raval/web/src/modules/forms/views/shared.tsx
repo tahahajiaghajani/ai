@@ -112,7 +112,7 @@ export function CardBody({ record, titleField, cardFields, fields }: { record: L
 
 const SYSTEM_LABELS: Record<string, string> = {
   $number: "شماره", $title: "عنوان", $status: "وضعیت", $createdAt: "تاریخ ثبت", $updatedAt: "آخرین تغییر", $createdBy: "ثبت‌کننده",
-  $owner: "مالک", $orgUnit: "واحد ثبت‌کننده", $updatedBy: "آخرین ویرایشگر",
+  $owner: "مالک", $orgUnit: "واحد ثبت‌کننده", $updatedBy: "آخرین ویرایشگر", $resolvedAt: "تاریخ انجام",
 };
 
 /** Labels of fields and system fields. */

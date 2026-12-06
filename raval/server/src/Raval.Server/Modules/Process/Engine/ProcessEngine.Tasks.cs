@@ -3,6 +3,7 @@ using Dapper;
 using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Modules.Bpm.Model;
 using Raval.Modules.Workspaces;
@@ -35,13 +36,19 @@ public sealed partial class ProcessEngine
     }
 
     /// <summary>Runs a task action; a second committee vote it refused (<see cref="CommitteeVoteRefused"/>, inside the
-    /// transaction it rolled back) is audited after that transaction, outside it.</summary>
+    /// transaction it rolled back) is audited after that transaction, outside it — and so is a form workflow's transition
+    /// the task's form asked for and the person may not take (<see cref="TransitionRefused"/>, refused by the record's save).</summary>
     private async Task CommitteeAudited(UserContext who, Guid taskId, Func<Guid?> workspace, Func<Task> action, CancellationToken ct)
     {
         try { await action(); }
         catch (ApiException e) when (e.Code == CommitteeVoteRefused)
         {
             await audit.Write(who, "process.committee_vote_refused", "task", taskId.ToString(), new { reason = e.Message }, workspace(), null, ct);
+            throw;
+        }
+        catch (TransitionRefused e)
+        {
+            await e.Audit(audit, who, ct);
             throw;
         }
     }

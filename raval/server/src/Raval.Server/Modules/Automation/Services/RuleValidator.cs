@@ -113,8 +113,11 @@ public sealed partial class RuleValidator(
         return (wsId, form, parent);
     }
 
-    /// <summary>Validates <paramref name="input"/> as written by <paramref name="author"/>; errors keyed by builder part.</summary>
-    public async Task<(ValidatedRule? Rule, Dictionary<string, string[]> Errors)> Validate(UserContext author, RuleInput input, RuleRow? existing, CancellationToken ct)
+    /// <summary>Validates <paramref name="input"/> as written by <paramref name="author"/>; errors keyed by builder part.
+    /// <paramref name="schemaOverride"/>: the schema the rule is checked against instead of the form's current one (the
+    /// actions of a form's workflow, checked against the version being published).</summary>
+    public async Task<(ValidatedRule? Rule, Dictionary<string, string[]> Errors)> Validate(UserContext author, RuleInput input, RuleRow? existing, CancellationToken ct,
+        ParsedSchema? schemaOverride = null)
     {
         var e = new Errors();
         if (existing is not null)
@@ -125,7 +128,7 @@ public sealed partial class RuleValidator(
             if (e.Map.Count > 0) return (null, e.ToDictionary());
         }
         var (workspaceId, form, parent) = await Place(author, existing?.WorkspaceId ?? input.WorkspaceId, existing is not null ? existing.FormId : input.FormId, ct);
-        if (form is not null && form.CurrentVersion is null) e.Add("formId", "این فرم هنوز منتشر نشده است؛ قاعده برای فرم منتشرشده ساخته می‌شود.");
+        if (form is not null && form.CurrentVersion is null && schemaOverride is null) e.Add("formId", "این فرم هنوز منتشر نشده است؛ قاعده برای فرم منتشرشده ساخته می‌شود.");
         var s = await settings.Get<AutomationSettings>(ct);
 
         var name = input.Name?.Trim();
@@ -147,7 +150,7 @@ public sealed partial class RuleValidator(
         var rate = input.RateLimit ?? s.DefaultRateLimit;
         if (rate is < 1 or > 1000) e.Add("rateLimit", "سقف اجرا برای هر رکورد باید بین ۱ و ۱۰۰۰ بار در ساعت باشد.");
 
-        var schema = form?.CurrentVersion is null ? null : await forms.Current(form, ct);
+        var schema = form is not null && schemaOverride is not null ? schemaOverride : form?.CurrentVersion is null ? null : await forms.Current(form, ct);
         var canSensitive = system || author.IsSystem || form is null || (await access.Effective(author, form.SecurableId, ct)).Has(Perm.ViewSensitive);
         var fieldAccess = system || schema is null ? new Dictionary<string, string>() : await forms.FieldAccess(author, schema, ct);
 
@@ -246,7 +249,7 @@ public sealed partial class RuleValidator(
     // ================================================================================== condition
 
     private static readonly HashSet<string> SystemConditionFields =
-        ["$number", "$title", "$status", "$createdAt", "$updatedAt", "$createdBy", "$owner", "$orgUnit", "$updatedBy"];
+        ["$number", "$title", "$status", "$createdAt", "$updatedAt", "$resolvedAt", "$createdBy", "$owner", "$orgUnit", "$updatedBy"];
 
     private static JsonNode? ValidateCondition(JsonNode? condition, Scope c, string part = "condition")
     {

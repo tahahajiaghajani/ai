@@ -6,9 +6,11 @@ using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Conditions;
 using Raval.Core.Data;
+using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Validation;
 
 namespace Raval.Modules.Forms.Services;
 
@@ -58,7 +60,8 @@ public sealed record LayoutSql(string? GroupField = null, string? GroupKey = nul
 /// without ViewSensitive (no probing by filter), and values come back masked; nor are fields hidden from the person — on
 /// the records of older versions too, where such a field reads as empty (<see cref="VersionGuard"/>).
 /// </summary>
-public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security, ViewStore views, AccessService access)
+public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security, ViewStore views, AccessService access, FormValidator validator,
+    IEnumerable<ICaseSteps> caseSteps)
 {
     public sealed record Built(string Where, DynamicParameters Args, string OrderBy, string? GroupExpr, FieldDef? GroupField, string? GroupSystem,
         ParsedSchema Schema, bool CanViewSensitive, ViewRow? View, JsonObject? Definition, LayoutSql? Layout = null);
@@ -301,6 +304,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         {
             case "$createdAt": return "core.tehran_time(r.created_at)::date";
             case "$updatedAt": return "core.tehran_time(r.updated_at)::date";
+            case "$resolvedAt": return "core.tehran_time(r.resolved_at)::date";
         }
         var f = schema.Field(field);
         if (f is null) return null;
@@ -399,6 +403,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             case "$orgUnit": return ("(select name from iam.org_units x where x.id = r.org_unit_id)", null, field);
             case "$createdAt": return ("core.jalali_month(r.created_at)", null, field);
             case "$updatedAt": return ("core.jalali_month(r.updated_at)", null, field);
+            case "$resolvedAt": return ("core.jalali_month(r.resolved_at)", null, field);
         }
         var f = schema.Field(field);
         if (f is null || (f.Sensitive && !canSensitive) || f.Multiple || f.Type is "grid" or "files" or "users" or "file" or "image" or "signature") return (null, null, null);
@@ -511,8 +516,24 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
                 limit @gcap
                 """, b.Args, ct)).ToList();
         }
-        var items = (await Items(who, form, b, page.Select(p => p.Id).ToList(), ct)).ToDictionary(i => i.Id, i => i.Item);
+        // the form's workflow for this person: each card's transitions (Items) and the moves of whole columns
+        var flow = b.Schema.Workflow is null ? null : await RecordWorkflow.Evaluator.For(db, access, who, b.Schema, ct);
+        var items = (await Items(who, form, b, page.Select(p => p.Id).ToList(), ct, flow)).ToDictionary(i => i.Id, i => i.Item);
         var total = groups.Sum(g => g.Count);
+        JsonObject? workflow = null;
+        if (flow is { Workflow: var wf })
+        {
+            var closed = form.WorkspaceArchivedAt is not null
+                || !who.IsSystem && !(await access.Effective(who, form.SecurableId, ct)).Has(Perm.EditItems)
+                || (await security.FieldAccess(who, b.Schema, ct)).GetValueOrDefault(wf.Field) is "hidden" or "readonly";
+            workflow = new JsonObject
+            {
+                ["field"] = wf.Field,
+                ["initial"] = wf.Initial,
+                ["statuses"] = wf.StatusesJson(),
+                ["moves"] = flow.Targets(closed),
+            };
+        }
         var field = b.Schema.Field(L.GroupField!);
         var laneField = L.LaneField is { } lf ? b.Schema.Field(lf) : null;
         return new JsonObject
@@ -534,6 +555,9 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             ["limit"] = perCell,
             ["cap"] = BoardCap,
             ["offset"] = offset,
+            // the form's workflow: its statuses in order, with their categories and colours (the board's columns), the initial
+            // status (records without one read as it) and the statuses each column's cards may move to (moves)
+            ["workflow"] = workflow,
             ["view"] = b.View is null ? null : JsonSerializer.SerializeToNode(ViewStore.Json(b.View), Json.Options),
         };
     }
@@ -560,7 +584,8 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
 
     /// <summary>Records by id in the given order, presented for the person, each with whether they may edit it (move it on a
     /// board, drag it in a calendar) — the records page's own rule; the server decides again when the move arrives.</summary>
-    private async Task<List<(Guid Id, JsonObject Item)>> Items(UserContext who, FormRow form, Built b, IReadOnlyList<Guid> ids, CancellationToken ct)
+    private async Task<List<(Guid Id, JsonObject Item)>> Items(UserContext who, FormRow form, Built b, IReadOnlyList<Guid> ids, CancellationToken ct,
+        RecordWorkflow.Evaluator? flow = null)
     {
         if (ids.Count == 0) return [];
         var rows = (await db.Query<RecordRow>($"select {RecordStore.NamedCols} from forms.records r {RecordStore.NamedJoins} where r.id = any(@ids)",
@@ -575,8 +600,36 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         var items = await Present(who, form, b, ordered, ct);
         // nothing moves in a list of an archived workspace (FormStore.RequireWritable)
         var frozen = form.WorkspaceArchivedAt is not null;
+        // the transitions of the form's workflow the person may take on each card now: the board offers only those moves
+        flow ??= b.Schema.Workflow is null ? null : await RecordWorkflow.Evaluator.For(db, access, who, b.Schema, ct);
+        // who set the people fields that name the person on the cards they may move (one statement for the page)
+        if (flow is not null && !frozen) await flow.Prepare(ordered.Where(r => editable.Contains(r.Id)), ct);
+        bool CanEdit(RecordRow row) => !frozen && editable.Contains(row.Id) && (row.ProcessInstanceId is null || manage);
+        // the open steps of the cases of the cards a designer may move: a move keeps to them (RecordPatch), so do the offers
+        var cases = flow is null ? [] : ordered.Where(r => r.ProcessInstanceId is not null && CanEdit(r)).Select(r => (r.ProcessInstanceId!.Value, form.Id)).ToList();
+        var steps = cases.Count > 0 && caseSteps.FirstOrDefault() is { } stepsOf
+            ? await stepsOf.OpenFieldStates(cases, ct)
+            : new Dictionary<(Guid Instance, Guid Form), IReadOnlyDictionary<string, string>>();
+        var versions = new Dictionary<int, (ParsedSchema Schema, Dictionary<string, string> Access)>();
         for (var i = 0; i < ordered.Count; i++)
-            items[i]["editable"] = !frozen && editable.Contains(ordered[i].Id) && (ordered[i].ProcessInstanceId is null || manage);
+        {
+            var row = ordered[i];
+            var canEdit = CanEdit(row);
+            items[i]["editable"] = canEdit;
+            if (flow is null) continue;
+            var moves = new JsonArray();
+            if (canEdit)
+            {
+                if (!versions.TryGetValue(row.FormVersion, out var v))
+                {
+                    var parsed = (await forms.Version(form.Id, row.FormVersion, ct))?.Parsed ?? b.Schema;
+                    versions[row.FormVersion] = v = (parsed, await security.FieldAccess(who, parsed, b.Schema, ct));
+                }
+                var step = row.ProcessInstanceId is { } instance ? steps.GetValueOrDefault((instance, form.Id)) : null;
+                moves = flow.Offered(row, v.Schema, v.Access, step, validator);
+            }
+            items[i]["transitions"] = moves;
+        }
         return ordered.Select((r, i) => (r.Id, items[i])).ToList();
     }
 
@@ -595,7 +648,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         if (key is null) return "(خالی)";
         if (b.GroupSystem == "$status") return SystemFields.StatusLabels.GetValueOrDefault(key, key);
         // labels are Persian text: Persian digits in years and dates
-        if (b.GroupSystem is "$createdAt" or "$updatedAt" && key.Length == 7 && int.TryParse(key[5..], out var m) && m is >= 1 and <= 12)
+        if (b.GroupSystem is "$createdAt" or "$updatedAt" or "$resolvedAt" && key.Length == 7 && int.TryParse(key[5..], out var m) && m is >= 1 and <= 12)
             return Jalali.MonthNames[m - 1] + " " + PersianText.ToPersianDigits(key[..4]);
         if (b.GroupField is { } f)
         {

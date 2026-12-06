@@ -118,7 +118,8 @@ public static class FormEndpoints
             {
                 form = FormStore.Summary(form, p),
                 version = v,
-                schema = s.Raw,
+                // the workflow's who, conditions and actions are its designers' (WorkflowDef.ForReaders)
+                schema = p.Has(Perm.ManageLists) ? s.Raw : WorkflowDef.ForReaders(s.Raw),
                 fieldAccess = await security.FieldAccess(who, s.Parsed, ct),
                 canSubmit,
                 allowDraft = form.LiveSettings.AllowDraft,
@@ -132,6 +133,7 @@ public static class FormEndpoints
             var design = p.Has(Perm.ManageLists);
             var versions = await db.Scalar<int>("select count(*) from forms.form_versions where form_id = @id", new { id }, ct);
             var published = form.CurrentVersion is { } v ? (await forms.Version(id, v, ct))?.Raw : null;
+            if (published is not null && !design) published = WorkflowDef.ForReaders(published);
             return Results.Ok(new
             {
                 form = FormStore.Summary(form, p),
@@ -184,6 +186,7 @@ public static class FormEndpoints
                 v = int.TryParse(version, out var n) ? n : form.CurrentVersion ?? throw ApiException.NotFound("این فرم هنوز منتشر نشده است.");
                 var s = await forms.Version(id, v.Value, ct) ?? throw ApiException.NotFound("نسخه پیدا نشد.");
                 (raw, parsed) = (s.Raw, s.Parsed);
+                if (!(await forms.Perms(who, form, ct)).Has(Perm.ManageLists)) raw = WorkflowDef.ForReaders(raw);
             }
             return Results.Ok(new { formId = id, form.Key, form.Title, version = v, schema = raw, fieldAccess = await security.FieldAccess(who, parsed, ct) });
         });

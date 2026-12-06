@@ -30,7 +30,9 @@ switch in `web/src/modules/forms/RecordsPage.tsx`; process boards in `web/src/mo
   → the record is validated whole with the new values (server rules, `requiredIf`, unique, calc recomputed),
   field access (`readOnlyFor`/`hiddenFor`, process field states when the record belongs to an open case: refuse
   with a Persian message), edit permission, optimistic concurrency (409 with the current version). History and
-  audit as for any update. `$status` moves use the existing status transitions.
+  audit as for any update. `$status` moves use the existing status transitions; on a form with a workflow (§G) a move
+  of its status field is a transition, and the values its screen filled — files and tables included, taken as a full
+  edit takes them — go with it (bulk changes still refuse files and tables).
 - **Process boards:** the cases page of a process gets a board layout: columns = the open step (current
   user-task names) plus «پایان‌یافته»; cards = cases the person may see; read-only (cases move by completing tasks).
 - **Acceptance:** a loan form with a `status` select shows as a board; dragging a card changes the field (and its
@@ -309,6 +311,124 @@ several cards of `views/BoardView.tsx`; tests `tests/Raval.Tests/Forms/BulkTests
 - **Acceptance:** a change to 200 records reports each failure in Persian; records the person cannot read or change are
   neither changed nor named; automation runs once per changed record; a watcher of many changed records gets one
   notification; a run changes at most one batch and a cancellation stops before the next record.
+
+## G. Workflow (statuses and transitions) — owner: forms
+Server `Modules/Forms/Model/Workflow.cs` (the schema section), `Modules/Forms/Services/RecordWorkflow.cs` (the one place
+it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after a transition in
+`Modules/Automation/Services/WorkflowRules.cs` (behind `Core/Forms/WorkflowContracts.cs`), migration
+`0710_forms_workflow.sql` (`forms.records.resolved_at`, `auto.rules.workflow_transition`); tests
+`tests/Raval.Tests/Forms/WorkflowTests.cs` and `WorkflowReviewTests.cs` (every write path: the record page, a board, bulk
+changes, imports, rules, a process's start form and case tasks).
+
+- **Definition** (`schema.workflow`, saved and published with the form): `field` — a `select`/`radio` field with fixed
+  options, not sensitive nor hidden for anyone: its options are the statuses; `initial` (default: the field's default,
+  else its first option; a default of the field must be it); `statuses: [{ value, category: todo|doing|done, color }]`
+  (category «انجام‌نشده/در جریان/انجام‌شده», an AntD tag colour); `transitions: [{ id, label, from: [values] | ["*"],
+  to, who?: [principals], whoFields?: [user/users/group/orgUnit fields, "$owner", "$createdBy"], condition?
+  (Condition JSON), conditionText? (RQL), require?: [fields], screen?: [fields], actions?: [automation actions] }]`.
+  `require` are its validators; `screen` the fields its screen shows when it is taken (filled or changed with it in the
+  same save, checked as any value; never the status field) — files (those the person uploaded: a signed contract, a
+  signature) and tables included, which the move's PATCH takes as a full edit does. One transition per pair of statuses; one from «هر وضعیت»
+  (`*`) per target, which a transition naming the source explicitly overrides. The linter refuses the rest in Persian
+  (key `workflow`), and sensitive or hidden fields anywhere in conditions, who-fields, required fields or screens (a
+  transition must not become an oracle on them). Publishing also resolves the names
+  in RQL conditions as the publisher may, and validates the actions as a rule the publisher writes.
+- **Enforced on every write** (`RecordWorkflow.Check`, called by `RecordStore.SaveCore`, through which the PUT of a
+  record, the board's/calendar's PATCH, bulk changes, Excel imports, automation rules and the process engine write): a
+  new record starts in the initial status (an empty field gets it; another value is refused); afterwards the status
+  field changes only along a transition from the record's status (a stored empty or unknown status reads as the
+  initial one), taken by someone it allows (no `who`/`whoFields`: anyone who may edit the record and change the field;
+  the system identity passes), whose condition holds, and with its required fields filled in the record as saved.
+  Who and the condition are decided on the **stored** record, so nobody names themselves the reviewer and approves in
+  the same save, nor in an earlier one: a who-field names its people only when someone else set it — the person whose
+  save last changed it (its latest history row, the record's creation included; `Evaluator.Prepare` reads them for a
+  record or a board's page in one statement) does not take the transition through it («انجام «…» برای شما مجاز نیست؛
+  «کارشناس» را خودتان تعیین کرده‌اید.»), while one named by another person, a rule or the process engine does
+  (`$owner` and `$createdBy` name their person as they stand: the owner changes with list design rights only); the
+  condition must hold for the record as the save leaves it as well (`RecordWorkflow.Saved`: the
+  values it saves, the status it leaves in the status field), so a value changed with the transition — raising the
+  amount in the approving save of «مبلغ < ۱٬۰۰۰٬۰۰۰» — is refused («شرط «…» با مقدارهای تازهٔ این رکورد برقرار نیست.»)
+  as two saves would be. A refusal is a 422 whose title is the Persian reason and whose `errors` name the status field (a
+  required field: that field) — the bulk report, the import's row errors and a rule run's error carry the same text.
+  A transition refused to the person taking it (`who`/`whoFields`, `Evaluator.WhoRefusal`) is security-relevant: the
+  save throws `TransitionRefused` (`Core/Forms/WorkflowContracts.cs`, the same 422), and the code that runs its
+  transaction audits it once that rolled back, outside it — `record.transition_refused` with the form, the record's
+  number, the transition (id, label), the statuses and the reason — the record's PUT (`RecordStore.SaveFromApi`), the
+  board's PATCH and bulk changes (`RecordPatch.Apply`) and a process task's form (`ProcessEngine` around the task's
+  run). A check of the values (`…/validate`) and a refusal of the values (a condition, a required field) audit nothing;
+  a rule's run keeps its error in the rule's runs.
+  The current published version's workflow applies to records of every version; a field closed (sensitive/hidden)
+  in the record's version reads as empty there, and a status a later version added is no option of the status field of
+  an earlier one: its records are not offered transitions to it, and a save asking for it is refused («وضعیت «…» در
+  نسخه‌ای از فرم که این رکورد با آن ثبت شده است وجود ندارد.»).
+- **`$resolvedAt`** (`forms.records.resolved_at`, «تاریخ انجام»): set when the status enters a «انجام‌شده» status,
+  cleared when it leaves the category; a system field of lists, RQL, views, exports, conditions and automation.
+  Publishing a version that changes what decides it (the status field, its statuses and their categories, the initial
+  status; the workflow added or removed) brings the form's records in line in the publishing transaction
+  (`RecordWorkflow.Realign`): a record in a «انجام‌شده» status (a stored empty or unknown status read as the initial one)
+  without a date gets the time its status field last changed (its latest history row), one outside the category loses
+  its date — every record, for a version without a workflow (with the workflow back, the dates come back from the
+  history) — and one in line keeps it; the `form.published` audit event counts them (`resolvedAtRealigned`).
+- **Reports:** the form's report dataset (`Modules/Reports/FormDatasets.cs`) has `resolvedAt` («تاریخ انجام», RQL
+  `$resolvedAt`) and `statusCategory` («دستهٔ وضعیت»: todo/doing/done of the record's status, a stored empty or
+  unknown status read as the initial one) to group, filter and bucket by; the category is a value of the status
+  field, hidden and empty on the records of a version wherever that field is for the person.
+- **Who reads the definition:** the schema served to people who do not design the form (without ManageLists: the
+  fill page `GET /api/forms/by-key/{key}`, `GET /api/forms/{id}` and `…/schema`, the record page, and the definitions
+  `IFormRecords.GetForm/GetFormByKey` give other modules — a process's start and task forms) goes through
+  `WorkflowDef.ForReaders`: the workflow keeps `field`, `initial`, `statuses` and, of each transition, `id`, `label`,
+  `from`, `to`, `require` and `screen`; who takes it, its conditions and its actions (a webhook's address and headers)
+  are its designers' only — the rules those actions become are not readable without ViewItems/ManageLists either.
+- **What the screens get:** the record (`GET …/records/{rid}`) gets `workflow: { field, status, statuses,
+  transitions: [{ id, label, to, require, screen }] }` — the transitions the person may take now (none without edit rights,
+  when the status field is hidden or read-only for them, or a deleted record), decided as the move's PATCH decides
+  (`RecordWorkflow.Evaluator.Available`): the status field must not be hidden or read-only for them by their field
+  access, the open step of the record's case, or the form's own rules (visibleIf, readOnlyIf, a container's condition)
+  in the state the transition leaves the record in (the stored data with the target status); its `screen` and `require`
+  leave out the fields the person may not fill in that state, and a transition whose required field the record leaves
+  empty and the person may not fill there is not offered; the board query gets `workflow: { field,
+  initial, statuses, moves }` and every card `transitions`; the PATCH answer's record its new `transitions`. `moves`
+  (`RecordWorkflow.Evaluator.Targets`) maps each status to the statuses its records may go to for this person as a
+  whole column: the targets of the transitions out of it they could take on some record (one that names only
+  principals they are not among is left out; the record's people fields, conditions and required fields are decided on
+  each record); all empty when they may not edit the form's records, its workspace is archived, or the status field is
+  hidden or read-only for them.
+- **Actions after a transition** reuse the automation actions: on publish each transition with actions becomes a
+  rule of the form (`auto.rules.workflow_transition`, trigger «تغییر وضعیت» of the field from the statuses it leaves
+  to its target, run as the publisher, in the publishing transaction): one history row per transition, so the outbox
+  runs them once. The rules page shows them read-only (`workflowTransition`; changing, switching off or deleting one
+  is refused: they change in the designer and with the next publish); a transition that loses its actions loses its
+  rule. They follow the automation switch and the rules' own limits; a webhook's secret header is not kept in a form
+  schema (refused — a keyed webhook is an ordinary rule). A record saved before the workflow existed — without a
+  status, or with an option the field no longer has — reads as the initial one: the history row of its first
+  transition keeps the stored `from` and names the status it left beside it (`fromStatus`), which status triggers
+  read (`TriggerMatch`), so the actions after the transition run for it as for any record.
+- **Screens** (web `modules/forms/workflow`, pure logic in `model.ts` with its tests): the designer's «گردش کار» tab
+  (`WorkflowEditor`, full width) chooses the status field and the initial status (the field's default follows it), sets
+  each status's category and colour, lists the transitions (order = order of the buttons) and draws the state diagram
+  (`layoutDiagram`: a column per category from right to left, a curved arrow per source, a transition from any status as
+  an arrow from above; a transition's name opens it). A transition's drawer edits its title, id, sources, target, who
+  (principals and people fields), condition (ConditionBuilder and RQL text), required fields, the fields of its screen
+  («صفحهٔ گذار») and actions (the automation action editor, without a secret header). The designer's checks (`checkWorkflow`, key `workflow`) mirror
+  the server's linter; a renamed field stays referenced (`renameField`) and saving drops the statuses of options the
+  field no longer has (`syncWorkflow`). The record page shows the status as a coloured tag and a button per transition
+  the person may take (`TransitionButtons`: the first three, the rest under «گذارهای دیگر»): one PATCH with the status
+  and what its screen filled or changed, at the version shown — the transition's screen and the required fields the
+  record leaves empty are shown first (`screenOf`, `TransitionScreen`; the required ones checked), a refusal shows the
+  server's Persian reason, a record changed meanwhile loads again. The status field is read-only in
+  the record's edit form and in a new record's form, which shows the initial status (`workflowView`); values filled
+  from a document leave it out.
+- **The board as the workflow** (web `views/board.ts` `moveTransition`/`canMove`, `BoardView`): a new board of a form
+  with a workflow opens on its status field (`defaultOptions`); its columns are the statuses with their colours
+  («بدون مقدار» only while records saved before the workflow are in it). A move that changes the status — a column of
+  the status field, or a lane of it — is a transition: a card goes only where a transition it offers leads (other
+  cells refuse the drop and are dimmed, the card's «انتقال به» names each move by its transition, Alt+←/→ passes over
+  the statuses it cannot reach), never to an empty status; a record without a status moves as the initial status and
+  may be given it. A transition with a screen, or whose required fields the card leaves empty, shows them first (the
+  record page's `TransitionScreen`) and what is filled there goes with the move's PATCH. A moved card offers its next transitions once the server's
+  answer brings them. Chosen cards move each along its own transitions (the menu lists the statuses some chosen card
+  may reach); a whole column moves to the statuses `moves` lists, every record decided again by the bulk change (the
+  refusals in its report, in Persian). The server refuses the same moves on every path.
 
 ---
 

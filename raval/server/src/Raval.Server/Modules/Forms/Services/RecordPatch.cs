@@ -28,6 +28,8 @@ public sealed record RecordPatchInput(JsonObject? Set, int? ExpectedVersion);
 /// hidden in the record's new state. Edit permission is the records page's own rule, case records included. The open
 /// step's states also take part in the save, as the kartable's saves: a field it requires cannot be emptied.</item>
 /// <item>The owner ($owner, on its own) changes with list design rights on the record, as automation's setOwner.</item>
+/// <item>The values a workflow transition's screen filled go with its status (docs/spec/WORK.md §G): files — those the
+/// person uploaded — and tables too, which the save takes as a full edit does.</item>
 /// </list>
 /// Nothing in the answer depends on whether a value the person may not read (sensitive, without ViewSensitive) equals the
 /// stored one: such a write always makes a new version, and whether a field is locked is decided by the form's rules on the
@@ -36,7 +38,7 @@ public sealed record RecordPatchInput(JsonObject? Set, int? ExpectedVersion);
 /// the change took it out of the records they may read.
 /// </summary>
 public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, RecordSecurity security, FormValidator validator, AuditService audit,
-    IEnumerable<ICaseSteps> caseSteps)
+    IEnumerable<ICaseSteps> caseSteps, AccessService access)
 {
     private const string Conflict = "این رکورد را شخص دیگری در این فاصله تغییر داده است؛ صفحه را دوباره بارگذاری کنید.";
 
@@ -80,7 +82,8 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
             if (SystemFields.ByKey.TryGetValue(key, out var system)) throw ApiException.BadRequest($"«{system.Label}» را سامانه پر می‌کند و تغییر نمی‌کند.");
             var f = schema.Field(key) ?? throw ApiException.BadRequest($"فیلد «{key}» در این فرم نیست.");
             if (FieldTypes.Computed.Contains(f.Type) || f.Type == "hidden") throw ApiException.BadRequest($"«{f.Label}» خودکار پر می‌شود و تغییر نمی‌کند.");
-            if (f.Type == "grid" || FieldTypes.Files.Contains(f.Type)) throw ApiException.BadRequest($"«{f.Label}» از این راه تغییر نمی‌کند؛ رکورد را باز کنید و ویرایش کنید.");
+            // files and tables come from a workflow transition's screen: the save takes them as a full edit does (files the
+            // person uploaded, a table's hidden and masked cells kept)
             if (fieldAccess.GetValueOrDefault(key) is "hidden" or "readonly") throw ApiException.Forbidden($"«{f.Label}» برای شما قابل ویرایش نیست.");
             if (step?.GetValueOrDefault(key) is "hidden" or "readonly") throw ApiException.Forbidden($"«{f.Label}» در مرحلهٔ جاری پروندهٔ این رکورد قابل تغییر نیست.");
             if (RecordSecurity.LooksMasked(value)) throw Invalid(key, $"«{f.Label}» را دوباره وارد کنید.");
@@ -114,15 +117,26 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         // the external inquiries the change needs (a field one sends changed) are made outside the transaction, as a full
         // edit makes them, and refuse it with the inquiry's message
         var inquiries = new FormInquiryRun("save");
-        await FormInquiryRun.Attempts(() => db.Tx(async (c, tx) =>
+        try
         {
-            var saved = await records.Save(tx, who, form.Id, row.FormVersion, row.Id, data,
-                new RecordSaveOptions(FieldStates: step, Status: nextStatus, ExpectedVersion: expected, Inquiries: inquiries), ct);
-            // the save decides with the same rules and states, so it keeps nothing asked for; should it still keep a value the
-            // person reads, the move is refused rather than half done (values they may not read are never compared)
-            RefuseLocked(fields.Where(f => !blind.Contains(f.Key) && !Same(f, asked[f.Key], saved.Data[f.Key])).ToList());
-            return true;
-        }, ct), ct);
+            await FormInquiryRun.Attempts(() => db.Tx(async (c, tx) =>
+            {
+                var saved = await records.Save(tx, who, form.Id, row.FormVersion, row.Id, data,
+                    new RecordSaveOptions(FieldStates: step, Status: nextStatus, ExpectedVersion: expected, Inquiries: inquiries), ct);
+                // the save decides with the same rules and states, so it keeps nothing asked for; should it still keep a value the
+                // person reads, the move is refused rather than half done (values they may not read are never compared). A
+                // table's rows are merged by the save — cells hidden from the person or masked keep their stored values, row
+                // calculations are recomputed — so they are not compared: whether it may change was decided above
+                RefuseLocked(fields.Where(f => !blind.Contains(f.Key) && f.Type != "grid" && !Same(f, asked[f.Key], saved.Data[f.Key])).ToList());
+                return true;
+            }, ct), ct);
+        }
+        catch (TransitionRefused e)
+        {
+            // a workflow transition refused to the person (a board's move, a bulk change): audited once the transaction rolled back
+            await e.Audit(audit, who, ct);
+            throw;
+        }
         return await Answer(who, form, recordId, current, ct);
     }
 
@@ -136,7 +150,8 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
     private static ApiException Invalid(string key, string message) =>
         ApiException.Validation(new Dictionary<string, string[]> { [key] = [message] }, message);
 
-    /// <summary>Whether a stored value is the value that was asked for (people, groups, units and lookups by id; numbers by value).</summary>
+    /// <summary>Whether a stored value is the value that was asked for (people, groups, units, lookups and files by id;
+    /// numbers by value).</summary>
     public static bool Same(FieldDef f, JsonNode? asked, JsonNode? stored)
     {
         if (FormValidator.Empty(asked) && FormValidator.Empty(stored)) return true;
@@ -145,6 +160,9 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         if (f.Type is "user" or "group" or "orgUnit" or "lookup") return RecordStore.KeyText(f, asked) == RecordStore.KeyText(f, stored);
         static string? Id(JsonNode? x) => x is JsonObject o ? J.Str(o, "id") : J.Text(x);
         if (f.Type == "users" && asked is JsonArray a && stored is JsonArray s) return a.Select(Id).SequenceEqual(s.Select(Id));
+        // the save gives a file its name, size and type
+        if (f.Type is "file" or "image" or "signature") return Id(asked) == Id(stored);
+        if (f.Type == "files" && asked is JsonArray fa && stored is JsonArray fs) return fa.Select(Id).SequenceEqual(fs.Select(Id));
         if (FieldTypes.Numeric.Contains(f.Type)) return J.Num(asked) is { } x && J.Num(stored) is { } y && x == y;
         return JsonNode.DeepEquals(asked, stored);
     }
@@ -162,8 +180,23 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         var data = RecordSecurity.ForReader(row.Data, schema, current, canSensitive, await security.FieldAccess(who, schema, current, ct), masked);
         var item = RecordStore.RecordJson(row, data);
         item["masked"] = new JsonArray(masked.Select(m => (JsonNode?)m).ToArray());
-        item["editable"] = form.WorkspaceArchivedAt is null && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct)
-                           && (row.ProcessInstanceId is null || perms.Has(Perm.ManageLists));
+        var editable = form.WorkspaceArchivedAt is null && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct)
+                       && (row.ProcessInstanceId is null || perms.Has(Perm.ManageLists));
+        item["editable"] = editable;
+        // the workflow's transitions the person may take from the record's new status (the card's next moves), decided as
+        // the next patch will be: with the open step of the record's case
+        if (current.Workflow is not null)
+        {
+            var flow = editable ? await RecordWorkflow.Evaluator.For(db, access, who, current, ct) : null;
+            JsonArray moves = [];
+            if (flow is not null)
+            {
+                await flow.Prepare([row], ct);
+                var step = row.ProcessInstanceId is { } instance && caseSteps.FirstOrDefault() is { } steps ? await steps.OpenFieldStates(instance, form.Id, ct) : null;
+                moves = flow.Offered(row, schema, await security.FieldAccess(who, schema, current, ct), step, validator);
+            }
+            item["transitions"] = moves;
+        }
         return new JsonObject { ["id"] = recordId, ["readable"] = true, ["version"] = row.Version, ["record"] = item };
     }
 

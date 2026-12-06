@@ -38,6 +38,8 @@ public sealed class RecordRow
     public DateTime? DeletedAt { get; set; }
     public string? Title { get; set; }
     public DateTime? SubmittedAt { get; set; }
+    /// <summary>When the workflow status last entered the «انجام‌شده» category ($resolvedAt).</summary>
+    public DateTime? ResolvedAt { get; set; }
     public string? CreatedByName { get; set; }
     public string? UpdatedByName { get; set; }
     public string? OwnerName { get; set; }
@@ -75,11 +77,12 @@ public sealed partial class RecordStore(
     Securables securables,
     SettingsService settings,
     BlobStore blobStore,
-    IEnumerable<IFormInquiries> inquiries) : IFormRecords
+    IEnumerable<IFormInquiries> inquiries,
+    IEnumerable<ICaseSteps> caseSteps) : IFormRecords
 {
     public const string Cols = """
         r.id, r.form_id, r.form_version, r.number, r.data, r.status, r.securable_id, r.owner_id, r.org_unit_id, r.process_instance_id,
-        r.created_by, r.created_at, r.updated_by, r.updated_at, r.version, r.deleted_at, r.title, r.submitted_at
+        r.created_by, r.created_at, r.updated_by, r.updated_at, r.version, r.deleted_at, r.title, r.submitted_at, r.resolved_at
         """;
 
     public const string NamedCols = Cols + """
@@ -106,7 +109,9 @@ public sealed partial class RecordStore(
     {
         var v = version ?? f.CurrentVersion;
         if (v is null || await forms.Version(f.Id, v.Value, ct) is not { } s) return null;
-        return new FormDefinition(f.Id, f.Key, f.Title, v.Value, (JsonObject)s.Raw.DeepClone(), f.WorkspaceId, f.SecurableId, f.Kind);
+        // other modules serve it to the people of a process (start and task forms), not to the form's designers: its
+        // workflow without who, conditions and actions (WorkflowDef.ForReaders)
+        return new FormDefinition(f.Id, f.Key, f.Title, v.Value, (JsonObject)WorkflowDef.ForReaders(s.Raw).DeepClone(), f.WorkspaceId, f.SecurableId, f.Kind);
     }
 
     public Task<JsonObject?> GetRecordData(Guid recordId, CancellationToken ct = default) =>
@@ -265,6 +270,8 @@ public sealed partial class RecordStore(
         var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
         // a new record starts with the defaults decided for its creator (default expressions are evaluated once, here)
         var baseData = existing is null ? validator.Defaults(schema, context) : moving?.Data ?? FormValidator.Clone(existing.Data);
+        // a new record starts in the workflow's initial status, as a default does (RecordWorkflow)
+        if (existing is null) RecordWorkflow.Seed(current, schema, baseData);
         var candidate = FormValidator.Clone(baseData);
         var maskedKept = new HashSet<string>(StringComparer.Ordinal);
         foreach (var f in schema.Fields)
@@ -337,6 +344,8 @@ public sealed partial class RecordStore(
         var final = Derive(candidate);
         foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) Restore(final, baseData, f.Key);
         if (existing is null) foreach (var key in final.Select(x => x.Key).ToList()) if (schema.Field(key) is null) final.Remove(key);
+        // the form's workflow (its current version's): the status field moves only along a transition the person may take
+        var (flow, refusal, denied) = await RecordWorkflow.Check(db, access, who, current, schema, existing, final, errors, ct, status);
 
         var changedKeys = final.Select(x => x.Key).Concat(baseData.Select(x => x.Key)).Distinct()
             .Where(k => existing is null || !JsonNode.DeepEquals(baseData[k], final[k])).ToHashSet(StringComparer.Ordinal);
@@ -352,7 +361,13 @@ public sealed partial class RecordStore(
             await RunChecks(tx, who, form, existing, schema, current, final, mode, errors, ct, skipSensitive);
         if (errors.Count == 0 && status != "draft")
             ApplyInquiries(who, form, options.Inquiries, existing, schema, current, baseData, final, errors, skipSensitive);
-        if (errors.Count > 0) throw ApiException.Validation(errors);
+        // a transition refused to the person: the code running this transaction audits it once it rolled back
+        if (errors.Count > 0 && denied is { } d && existing is not null)
+            throw new TransitionRefused(errors, refusal!, existing.Id, form.WorkspaceId, new
+            {
+                form = form.Key, number = existing.Number, transition = d.Transition.Id, label = d.Transition.Label, from = d.From, to = d.To, reason = refusal,
+            });
+        if (errors.Count > 0) throw refusal is null ? ApiException.Validation(errors) : ApiException.Validation(errors, refusal);
 
         // ---- number, title, search
         string? number = existing?.Number;
@@ -376,10 +391,11 @@ public sealed partial class RecordStore(
         {
             await c.ExecuteAsync(tx.Cmd("""
                 insert into forms.records (id, form_id, form_version, number, data, status, owner_id, org_unit_id, process_instance_id,
-                  created_by, updated_by, title, search, submitted_at)
+                  created_by, updated_by, title, search, submitted_at, resolved_at)
                 values (@id, @formId, @version, @number, @data, @status, @by, @unit, @pid, @by, @by, @title, core.fa_tsv(@search),
-                  case when @status <> 'draft' then now() end)
-                """, new { id, formId, version, number, data = new Jsonb(final), status, by, unit = who.User?.OrgUnitId, pid = options.ProcessInstanceId, title, search }, ct));
+                  case when @status <> 'draft' then now() end, case when @resolved then now() end)
+                """, new { id, formId, version, number, data = new Jsonb(final), status, by, unit = who.User?.OrgUnitId, pid = options.ProcessInstanceId, title, search,
+                    resolved = flow?.Resolved == true }, ct));
             newVersion = 1;
         }
         else
@@ -388,9 +404,11 @@ public sealed partial class RecordStore(
                 update forms.records set data = @data, status = @status, number = coalesce(number, @number), title = @title,
                   search = core.fa_tsv(@search), updated_by = @by, updated_at = now(), version = version + 1,
                   process_instance_id = coalesce(process_instance_id, @pid), form_version = @formVersion,
-                  submitted_at = coalesce(submitted_at, case when @status <> 'draft' then now() end)
+                  submitted_at = coalesce(submitted_at, case when @status <> 'draft' then now() end),
+                  resolved_at = case @resolve when 'set' then coalesce(resolved_at, now()) when 'clear' then null else resolved_at end
                 where id = @id returning version
-                """, new { id, data = new Jsonb(final), status, number, title, search, by, pid = options.ProcessInstanceId, formVersion = version }, ct));
+                """, new { id, data = new Jsonb(final), status, number, title, search, by, pid = options.ProcessInstanceId, formVersion = version,
+                    resolve = flow?.Resolved switch { true => "set", false => "clear", _ => "keep" } }, ct));
         }
         if (mode == SaveMode.DryRun) return new RecordSaveResult(id, number, newVersion, final);
         await SyncFiles(tx, id, schema, final, ct);
@@ -399,6 +417,12 @@ public sealed partial class RecordStore(
         var changes = Diff(existing?.Data, final);
         if (existing is not null && existing.Status != status) changes["$status"] = new JsonObject { ["from"] = existing.Status, ["to"] = status };
         if (moving is not null) changes[VersionKey] = new JsonObject { ["from"] = moving.From, ["to"] = moving.To };
+        // a transition from a stored value that is none of the workflow's statuses (a record saved before it, or with an
+        // option the field no longer has) leaves the initial status: the history row says so beside the stored value, so
+        // the actions after the transition (status rules, TriggerMatch) run for it as for any record
+        if (flow is { Transition: not null, From: { } left } && current.Workflow is { } workflow && changes[workflow.Field] is JsonObject moved
+            && J.Text(moved["from"]) != left)
+            moved["fromStatus"] = left;
         if (existing is null || changes.Count > 0)
         {
             var action = existing is null ? "create"
@@ -409,7 +433,8 @@ public sealed partial class RecordStore(
                 """, new { id, newVersion, action, changes = new Jsonb(changes), by }, ct));
             await audit.Write(who, existing is null ? "record.created" : "record." + action switch { "status" => "status_changed", "upgrade" => "upgraded", _ => "updated" },
                 "record", id.ToString(),
-                new { form = form.Key, number, status, version = newVersion, fields = changes.Select(x => x.Key).ToArray(), process = options.ProcessInstanceId },
+                new { form = form.Key, number, status, version = newVersion, fields = changes.Select(x => x.Key).ToArray(), process = options.ProcessInstanceId,
+                    transition = flow?.Transition?.Id },
                 form.WorkspaceId, tx, ct);
         }
         return new RecordSaveResult(id, number, newVersion, final);
@@ -776,9 +801,18 @@ public sealed partial class RecordStore(
         // a record of an older version is saved under the current one when the page edited it there, or the form's settings say so
         var move = EditMove(form, row, input.FormVersion);
         var run = new FormInquiryRun("save");
-        return await FormInquiryRun.Attempts(() =>
-            db.Tx((c, tx) => SaveCore(tx, who, form.Id, row.FormVersion, row.Id, data,
-                new RecordSaveOptions(Status: next, ExpectedVersion: input.Version, Inquiries: run), SaveMode.Write, ct, move), ct), ct);
+        try
+        {
+            return await FormInquiryRun.Attempts(() =>
+                db.Tx((c, tx) => SaveCore(tx, who, form.Id, row.FormVersion, row.Id, data,
+                    new RecordSaveOptions(Status: next, ExpectedVersion: input.Version, Inquiries: run), SaveMode.Write, ct, move), ct), ct);
+        }
+        catch (TransitionRefused e)
+        {
+            // audited once the transaction rolled back (written in it, the row would go with the change it refuses)
+            await e.Audit(audit, who, ct);
+            throw;
+        }
     }
 
     /// <summary>The server-side check of data without saving (/validate): the same pipeline as saving, nothing written,
@@ -901,6 +935,9 @@ public sealed partial class RecordStore(
         // Comment on this record (its row filters applied), or owning it
         var comment = !frozen && !deleted && await security.CanComment(who, form, current, row, ct: ct);
         var attach = !frozen && await MayAttach(who, form, current, row, ct);
+        // a transition is taken with the board's patch, which keeps to the open step of the record's case (RecordPatch)
+        var step = canEdit && current.Workflow is not null && row.ProcessInstanceId is { } instance && caseSteps.FirstOrDefault() is { } steps
+            ? await steps.OpenFieldStates(instance, form.Id, ct) : null;
         return new JsonObject
         {
             ["record"] = RecordJson(row, data),
@@ -909,11 +946,14 @@ public sealed partial class RecordStore(
                 ["id"] = form.Id, ["key"] = form.Key, ["title"] = form.Title, ["kind"] = form.Kind, ["securableId"] = form.SecurableId,
                 ["currentVersion"] = form.CurrentVersion, ["archived"] = frozen,
             },
-            ["schema"] = raw.DeepClone(),
+            // the workflow's who, conditions and actions are its designers' (WorkflowDef.ForReaders)
+            ["schema"] = manage ? raw.DeepClone() : WorkflowDef.ForReaders(raw).DeepClone(),
             ["masked"] = new JsonArray(masked.Select(m => (JsonNode?)m).ToArray()),
             ["fieldAccess"] = StatesJson(fieldAccess),
             // a record of an older version: its versions, and whether it moves (RecordStore.Upgrade) or moves on an edit
             ["upgrade"] = await UpgradeInfo(who, form, row, schema, canEdit, ct),
+            // the form's workflow: statuses, the record's status and the transitions this person may take now
+            ["workflow"] = await RecordWorkflow.Describe(db, access, who, current, schema, row, canEdit, fieldAccess, step, validator, ct),
             ["permissions"] = new JsonObject
             {
                 ["edit"] = canEdit,
@@ -960,6 +1000,7 @@ public sealed partial class RecordStore(
         ["updatedByName"] = r.UpdatedByName,
         ["updatedAt"] = r.UpdatedAt,
         ["submittedAt"] = r.SubmittedAt,
+        ["resolvedAt"] = r.ResolvedAt,
         ["deletedAt"] = r.DeletedAt,
         ["processInstanceId"] = r.ProcessInstanceId,
         ["securableId"] = r.SecurableId,

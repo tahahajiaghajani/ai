@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Dapper;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Raval.Core.Access;
 using Raval.Core.Audit;
@@ -48,7 +49,7 @@ public sealed record PublishInput(string? Note);
 
 /// <summary>Forms and lists: definitions, the designer's draft, publishing (immutable versions) and schema lookups.</summary>
 public sealed partial class FormStore(Db db, AccessService access, Securables securables, AuditService audit, JobQueue queue, SchemaCache cache,
-    RecordSecurity security, IEnumerable<IFormInquiries> inquiries)
+    RecordSecurity security, IEnumerable<IFormInquiries> inquiries, IServiceProvider services)
 {
     public const string Columns = """
         f.id, f.workspace_id, f.securable_id, f.key, f.title, f.description, f.icon, f.kind, f.status, f.current_version,
@@ -314,7 +315,16 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         var previous = form.CurrentVersion is { } pv ? (await Version(id, pv, ct))?.Parsed : null;
         await DemandRuleRights(who, form, parsed, previous, ct);
         var restricts = previous is not null && RetitleJob.Restricted(parsed).Except(RetitleJob.Restricted(previous)).Any();
+        // the workflow: the names its conditions use resolve, and its actions are rules the publisher may make — kept as
+        // rules of the form by the automation module (IWorkflowActions), in the publishing transaction below
+        var workflowActions = services.GetServices<IWorkflowActions>().ToList();
+        var flow = await RecordWorkflow.PublishErrors(db, access, who, parsed, ct);
+        foreach (var hook in workflowActions)
+            foreach (var (_, messages) in await hook.Check(who, id, schema, ct)) flow.AddRange(messages);
+        if (flow.Count > 0)
+            throw new ApiException(422, "lint", "طرح فرم خطا دارد و منتشر نمی‌شود.") { Errors = new Dictionary<string, string[]> { [WorkflowLinter.Key] = [.. flow.Distinct()] } };
         var version = 0;
+        var realigned = 0;
         await db.Tx(async (c, tx) =>
         {
             await RequireWritable(form, tx, ct);
@@ -325,12 +335,16 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
             await c.ExecuteAsync(tx.Cmd("""
                 update forms.forms set status = 'published', current_version = @version, settings = @settings, updated_at = now() where id = @id
                 """, new { id, version, settings = new Jsonb(settings) }, ct));
+            foreach (var hook in workflowActions) await hook.Sync(tx, who, id, schema, ct);
+            // $resolvedAt of the records follows the statuses and categories this version gives them
+            realigned = await RecordWorkflow.Realign(tx, id, previous?.Workflow, parsed.Workflow, ct);
             var hadIndexes = await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from forms.field_indexes where form_id = @id)", new { id }, ct));
             if (hadIndexes || parsed.Fields.Any(f => f.Indexed))
                 await queue.Enqueue(Lanes.System, IndexJob.KindName, new { formId = id }, new EnqueueOptions(DedupeKey: $"forms.index:{id}", MaxAttempts: 3), tx, ct);
             if (restricts)
                 await queue.Enqueue(Lanes.System, RetitleJob.KindName, new { formId = id }, new EnqueueOptions(DedupeKey: $"forms.retitle:{id}:{version}", MaxAttempts: 3), tx, ct);
-            await audit.Write(who, "form.published", "form", id.ToString(), new { key = form.Key, version, note }, form.WorkspaceId, tx, ct);
+            await audit.Write(who, "form.published", "form", id.ToString(), new { key = form.Key, version, note, resolvedAtRealigned = realigned },
+                form.WorkspaceId, tx, ct);
         }, ct);
         return version;
     }

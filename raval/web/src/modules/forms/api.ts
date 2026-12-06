@@ -7,6 +7,7 @@ import type { FieldStates, FormSchema } from "@/components/forms/schema";
 import type { FormErrors } from "@/components/forms/FormRenderer";
 import type { BoardOptions, CalendarOptions, LayoutKind, TimelineOptions } from "./views/types";
 import type { UpgradeInfo } from "./upgrade/upgrade";
+import type { RecordWorkflowInfo } from "./workflow/model";
 
 export interface FormSummary {
   id: string;
@@ -55,6 +56,8 @@ export interface RecordItem {
   updatedByName?: string;
   updatedAt: string;
   submittedAt?: string | null;
+  /** when the workflow status last entered the «انجام‌شده» category ($resolvedAt) */
+  resolvedAt?: string | null;
   deletedAt?: string | null;
   processInstanceId?: string | null;
   securableId?: string | null;
@@ -114,6 +117,8 @@ export interface RecordView {
   };
   /** the record's version is older than the form's current one: whether the person may move it, and whether an edit does */
   upgrade?: UpgradeInfo | null;
+  /** the form's workflow: the record's status and the transitions the person may take now (null: the form has none) */
+  workflow?: RecordWorkflowInfo | null;
 }
 
 export interface FieldInfo {

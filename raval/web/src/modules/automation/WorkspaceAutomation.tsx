@@ -78,7 +78,12 @@ function RuleList({ ws, rules, loading, error, onLog }: { ws: Workspace; rules: 
             title: "قاعده",
             render: (_, r) => (
               <Space direction="vertical" size={0}>
-                <a onClick={() => nav(`/automation/rules/${r.id}`)}>{r.name}</a>
+                <Space size={4} wrap>
+                  <a onClick={() => nav(`/automation/rules/${r.id}`)}>{r.name}</a>
+                  {r.workflowTransition && (
+                    <Tooltip title="اقدام‌های پس از گذاری از گردش کار فرم؛ در طراح فرم تغییر می‌کند."><Tag color="purple">گردش کار</Tag></Tooltip>
+                  )}
+                </Space>
                 <span className="muted" style={{ fontSize: 12 }}>{r.formTitle ?? "همهٔ فرم‌ها"}{r.description ? ` — ${r.description}` : ""}</span>
               </Space>
             ),
@@ -121,16 +126,16 @@ function RuleList({ ws, rules, loading, error, onLog }: { ws: Workspace; rules: 
           {
             title: "فعال",
             width: 70,
-            render: (_, r) => <Switch size="small" checked={r.enabled} disabled={!r.permissions.manage} loading={busy === r.id} onChange={(v) => toggle(r, v)} />,
+            render: (_, r) => <Switch size="small" checked={r.enabled} disabled={!r.permissions.manage || !!r.workflowTransition} loading={busy === r.id} onChange={(v) => toggle(r, v)} />,
           },
           {
             title: "",
             width: 120,
             render: (_, r) => (
               <Space size={0}>
-                <Tooltip title={r.permissions.manage ? "ویرایش" : "مشاهده"}><Button type="text" size="small" icon={<EditOutlined />} onClick={() => nav(`/automation/rules/${r.id}`)} /></Tooltip>
+                <Tooltip title={r.permissions.manage && !r.workflowTransition ? "ویرایش" : "مشاهده"}><Button type="text" size="small" icon={<EditOutlined />} onClick={() => nav(`/automation/rules/${r.id}`)} /></Tooltip>
                 {r.permissions.viewRuns && <Tooltip title="گزارش اجرا"><Button type="text" size="small" icon={<HistoryOutlined />} onClick={() => onLog(r.id)} /></Tooltip>}
-                {r.permissions.manage && (
+                {r.permissions.manage && !r.workflowTransition && (
                   <Popconfirm title="این قاعده حذف شود؟" okText="حذف" cancelText="انصراف" onConfirm={() => remove(r)}>
                     <Button type="text" size="small" danger icon={<DeleteOutlined />} />
                   </Popconfirm>
