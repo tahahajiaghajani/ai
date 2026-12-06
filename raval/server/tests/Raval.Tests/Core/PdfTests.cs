@@ -144,6 +144,30 @@ public class PdfTests
         Assert.Null(PdfImage.TryRead(Png(3, 2, rgba: true)[..40]));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_table_row_is_never_taller_than_a_page(bool landscape)
+    {
+        // a page headed by 100 points, a table repeating its heading, a cell of 80 lines a style would let through whole
+        const float bottom = 50;
+        var doc = new PdfDocument();
+        var flow = new PdfFlow(doc, 36, f => f.Y += 100, bottomMargin: bottom, landscape: landscape);
+        flow.Paragraph("پیش از جدول", PdfFont.Regular, 10, PdfColor.Black);
+        var tall = string.Join("\n", Enumerable.Range(1, 80).Select(i => "سطر " + i));
+        PdfTable.Draw(flow, [new PdfColumn("عنوان", 1), new PdfColumn("شرح", 3)], [["یکم", tall], ["دوم", "کوتاه"]], new PdfTableStyle { MaxLines = 200 },
+            footer: ["جمع", tall]);
+        using var pdf = Read(doc.ToArray());
+        var baselines = pdf.GetPages().SelectMany(p => p.Letters.Where(l => l.Value.Trim().Length > 0).Select(l => l.StartBaseLine.Y)).ToList();
+        Assert.True(baselines.All(y => y >= bottom), $"lowest baseline {baselines.Min():0.0}, the content box ends at {bottom}");
+        // the rows are cut to what a page holds below the heading, and say so; the next row follows
+        var text = string.Join("\n", pdf.GetPages().Select(p => p.Text));
+        Assert.Contains("…", text);
+        Assert.Contains("سطر 20", text);
+        Assert.DoesNotContain("سطر 80", text);
+        Assert.Contains("کوتاه", text);
+    }
+
     [Fact]
     public void A_qr_code_drawn_on_a_page_decodes_to_its_text()
     {

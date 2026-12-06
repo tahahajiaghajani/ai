@@ -31,7 +31,8 @@ public static class RecordPdf
     private const float Margin = 36;
     /// <summary>The verification QR's side (and the height of the page head).</summary>
     private const float QrSize = 64;
-    /// <summary>A value longer than this many lines leaves the table for paragraphs under its label (a row never outgrows a page).</summary>
+    /// <summary>A value longer than this many lines — or than a row holds on a page of the print (<see cref="PdfTable.RowLines"/>:
+    /// fewer on a landscape page) — leaves the table for paragraphs under its label, whole.</summary>
     private const int TableLines = 40;
     private const float ValueSize = 9.5f;
 
@@ -242,11 +243,13 @@ public static class RecordPdf
         return groups;
     }
 
-    /// <summary>Fields as label–value rows; a grid as its own table, a long text as paragraphs under its label.</summary>
+    /// <summary>Fields as label–value rows; a grid as its own table, a long text as paragraphs under its label (a row is never
+    /// taller than a page: the table cuts a label a page cannot hold).</summary>
     private static void FieldRows(PdfFlow flow, IReadOnlyList<FieldEntry> entries, IPrintValues values)
     {
         var columns = new[] { new PdfColumn("", 32), new PdfColumn("", 68) };
         var valueWidth = flow.Width * 68 / 100 - 2 * Pairs.Padding;
+        var rowLines = Math.Min(TableLines, PdfTable.RowLines(flow, Pairs));
         var pending = new List<IReadOnlyList<PdfCell>>();
         void Flush()
         {
@@ -274,7 +277,7 @@ public static class RecordPdf
             }
             var text = values.Text(f);
             var direction = PrintText.LeftToRight.Contains(f.Type) ? TextDirection.Ltr : TextDirection.Auto;
-            if (TextLayout.Lines(text, Regular, ValueSize, valueWidth, direction).Count > TableLines)
+            if (TextLayout.Lines(text, Regular, ValueSize, valueWidth, direction).Count > rowLines)
             {
                 Flush();
                 Caption(flow, f.Label);

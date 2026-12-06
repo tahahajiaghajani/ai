@@ -36,6 +36,9 @@ public sealed class PdfFlow
     /// <summary>The cursor is where the page's content starts: nothing was drawn below its header yet.</summary>
     public bool AtTop { get; private set; }
     private float _contentTop;
+    /// <summary>The height of the page's content box, below its header: the most that a block drawn whole on one page (a table's
+    /// row) may take. A landscape page holds less than a portrait one.</summary>
+    public float ContentHeight => Bottom - _contentTop;
 
     public void NewPage()
     {
@@ -113,10 +116,20 @@ public sealed record PdfTableStyle
 
 /// <summary>
 /// A table drawn right to left (its first column at the right edge), the heading repeated at the top of every page it runs
-/// onto; cells wrap their text and a row grows to its tallest cell.
+/// onto; cells wrap their text and a row grows to its tallest cell. A row is never split across pages, so it is never taller
+/// than a page: a cell's text is cut («…») at the lines a page holds below the heading (<see cref="RowLines"/>) — whoever
+/// must show a long text whole gives it its own paragraphs instead.
 /// </summary>
 public static class PdfTable
 {
+    /// <summary>The most lines of a cell's text (in the style's size) that a row holds and still fits a page of the flow below
+    /// <paramref name="above"/> points (the heading repeated over it): fewer on a landscape page than on a portrait one.</summary>
+    public static int RowLines(PdfFlow flow, PdfTableStyle style, float above = 0)
+    {
+        var lh = Math.Max(PdfFlow.LineHeight(PdfFont.Regular, style.FontSize), PdfFlow.LineHeight(PdfFont.Bold, style.FontSize));
+        return Math.Max(1, (int)((flow.ContentHeight - above - 2 * style.Padding) / lh));
+    }
+
     public static void Draw(PdfFlow flow, IReadOnlyList<PdfColumn> columns, IEnumerable<IReadOnlyList<PdfCell>> rows, PdfTableStyle? style = null,
         bool heading = true, IReadOnlyList<PdfCell>? footer = null)
     {
@@ -125,6 +138,9 @@ public static class PdfTable
         var total = columns.Sum(c => Math.Max(0.01f, c.Weight));
         var widths = columns.Select(c => flow.Width * Math.Max(0.01f, c.Weight) / total).ToArray();
         var headingRow = columns.Select(c => new PdfCell(c.Title, style.HeaderFill, true)).ToList();
+        // a row fits a page under the heading repeated over it
+        var above = heading ? Measure(headingRow, columns, widths, style).Height : 0;
+        style = style with { MaxLines = Math.Min(style.MaxLines, RowLines(flow, style, above)) };
 
         float Height(IReadOnlyList<PdfCell> row) => Measure(row, columns, widths, style).Height;
         void Heading()

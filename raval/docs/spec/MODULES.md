@@ -91,7 +91,8 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   `form.print_template_created|updated|deleted`, at most one default; without one, the record's title and every field
   the reader sees): headings and text with `{{key}}` placeholders (fields and the values of `PrintLayout.SystemKeys` ↔
   the web's `PRINT_SYSTEM`: `$number`, `$title`, `$status`, `$createdAt`, `$today`, `$printedBy` …), fields (some, or all
-  the reader sees: sections as headings, grids as tables, images drawn), a block repeated over a grid's rows (a table of
+  the reader sees: sections as headings, grids as tables, images drawn, a value longer than a table's row holds on a page
+  — fewer lines on a landscape one — whole as paragraphs under its label), a block repeated over a grid's rows (a table of
   its columns, or a paragraph per row with `{{column}}` and `{{$index}}`), rules and up to four signature boxes. The
   pictures of image and signature fields are the record's own JPEG or PNG files of at most 8 MB, at most 24 of them
   within 48 million decoded pixels and 48 MB of picture data per print (`RecordPrints.MaxImagesPixels`/`MaxImagesData`;
