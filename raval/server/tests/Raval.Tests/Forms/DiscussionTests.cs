@@ -411,11 +411,12 @@ public class DiscussionTests(TestApp app) : IClassFixture<TestApp>
         await FormsKit.Grant(s.Admin, sid, so, BuiltinLevels.ReadLevel.Id);
         var rid = await Request(s, "درخواست نام‌بردن واحد");
 
-        // suggestions: groups and units by name (a unit with the unit it belongs to), for people who may comment
+        // suggestions: groups and units by name (a unit with the unit it belongs to), for people who may comment; units of
+        // one name in the order of the units they belong to, whichever was made first
         var found = (await s.Clerk.GetJson(Url(s, rid, "/mention-groups?q=" + Uri.EscapeDataString("دفتر وام گفتگو")))).AsArray();
-        Assert.Equal([northOffice.ToString(), southOffice.ToString()], found.Select(x => x!["id"]!.GetValue<string>()).ToArray());
+        Assert.Equal([southOffice.ToString(), northOffice.ToString()], found.Select(x => x!["id"]!.GetValue<string>()).ToArray());
         Assert.All(found, x => Assert.Equal("org_unit", x!["type"]!.GetValue<string>()));
-        Assert.Equal(["شعبهٔ شمال گفتگو", "شعبهٔ جنوب گفتگو"], found.Select(x => x!["detail"]!.GetValue<string>()).ToArray());
+        Assert.Equal(["شعبهٔ جنوب گفتگو", "شعبهٔ شمال گفتگو"], found.Select(x => x!["detail"]!.GetValue<string>()).ToArray());
         Assert.Equal(404, await s.Outsider.GetAsync(Url(s, rid, "/mention-groups?q=x")).Status());
         Assert.Equal(403, await s.Viewer.GetAsync(Url(s, rid, "/mention-groups?q=x")).Status());
 
