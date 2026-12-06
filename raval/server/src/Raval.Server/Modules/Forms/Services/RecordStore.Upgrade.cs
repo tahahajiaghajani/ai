@@ -110,7 +110,10 @@ public sealed partial class RecordStore
     /// The data of a record saved under <paramref name="from"/> as <paramref name="to"/> (the current version) holds it, for
     /// <paramref name="mover"/>: values of fields both versions have; values the <paramref name="mapping"/> carries from a field
     /// of the record's version the current one no longer has into one it added (pairs that do not fit this record's version
-    /// are passed over); fixed defaults of fields the current version added. Pure: the caller decides with the record locked.
+    /// are passed over); fixed defaults of fields the current version added. A field hidden for the mover is decided without
+    /// its value — a pair taking it, or a version that would show it to someone its version hid it from, refuses the move
+    /// whether it holds anything or not — so neither the refusals nor a move tell them whether it is empty. Pure: the caller
+    /// decides with the record locked.
     /// </summary>
     internal static MovePlan Plan(JsonObject data, ParsedSchema from, ParsedSchema to, IReadOnlyList<FieldMove> mapping, Mover mover)
     {
@@ -132,6 +135,12 @@ public sealed partial class RecordStore
                 // a field the current version added: its fixed default (a default expression is decided once, on create)
                 if (!FieldTypes.Computed.Contains(f.Type) && f.Default is not null && ValueNormalizer.Normalize(f, f.Default) is { } d && !FormValidator.Empty(d))
                     plan.Data[f.Key] = d;
+                continue;
+            }
+            if (mover.FromAccess.GetValueOrDefault(was.Key) == "hidden"
+                && (mapped ? MappingProblem(was, f, mover) : (ShowsMore(was, f) || Unhides(was, f) ? LiftedFor(f) : null)) is { } blind)
+            {
+                plan.Refuse(mapped ? f.Key : was.Key, blind);
                 continue;
             }
             var value = data[was.Key];
@@ -202,14 +211,21 @@ public sealed partial class RecordStore
     internal static string? Lifted(FieldDef was, FieldDef f, JsonNode value, JsonNode moved, bool mapped, Mover mover)
     {
         var unmasked = RecordSecurity.Shows(f, moved) > RecordSecurity.Shows(was, value) || UnmaskedCells(was, f, value);
-        var shown = (was.Access?.HiddenFor ?? []).Any(p => !(f.Access?.HiddenFor ?? []).Any(q => q.Type == p.Type && q.Id == p.Id));
+        var shown = Unhides(was, f);
         if (!unmasked && !shown) return null;
         if (unmasked && mapped) return MasksLess(was);
         var reads = mover.FromAccess.GetValueOrDefault(was.Key) != "hidden"
                     && (mover.CanSensitive || (!was.Sensitive && !(was.Components ?? []).Any(c => c.Sensitive)));
         if (mover.CanManage && reads) return null;
-        return $"نسخهٔ فعلی «{f.Label}» را به کسانی نشان می‌دهد که نسخهٔ این رکورد از آنان پنهان می‌کرد؛ این رکورد را طراح فرم منتقل می‌کند که مقدارش را می‌بیند.";
+        return LiftedFor(f);
     }
+
+    private static string LiftedFor(FieldDef f) =>
+        $"نسخهٔ فعلی «{f.Label}» را به کسانی نشان می‌دهد که نسخهٔ این رکورد از آنان پنهان می‌کرد؛ این رکورد را طراح فرم منتقل می‌کند که مقدارش را می‌بیند.";
+
+    /// <summary>Whether <paramref name="f"/> no longer hides the field from someone <paramref name="was"/> hid it from.</summary>
+    private static bool Unhides(FieldDef was, FieldDef f) =>
+        (was.Access?.HiddenFor ?? []).Any(p => !(f.Access?.HiddenFor ?? []).Any(q => q.Type == p.Type && q.Id == p.Id));
 
     /// <summary>Why a value of a sensitive field does not go into another field: that field would show more of it.</summary>
     private static string MasksLess(FieldDef was) => $"«{was.Label}» حساس است و مقدارش فقط به فیلدی منتقل می‌شود که آن را دست‌کم به همان اندازه بپوشاند.";
@@ -400,7 +416,8 @@ public sealed partial class RecordStore
     /// One record as the current version would hold it, for its page: the current version's schema, the data moved and as
     /// the person may read it (masked and trimmed by the rules of both versions), the fields whose values it would no longer
     /// hold and those the current version added (fields hidden for the person left out), why it would not move for them,
-    /// and what the current version asks of it (a submitted record; to fill in when editing it there).
+    /// and what the current version asks of it (a submitted record; to fill in when editing it there) — but nothing its rules
+    /// find in a field that reads a value hidden or masked for the person (<see cref="ReadingUnread"/>).
     /// </summary>
     public async Task<JsonObject> UpgradePreview(UserContext who, FormRow form, Guid recordId, CancellationToken ct = default)
     {
@@ -422,11 +439,20 @@ public sealed partial class RecordStore
         {
             var context = FormValidator.NeedsPerson(current) ? await db.Use(c => ExprContext.Load(c, null, who, ct), ct) : ExprContext.Anonymous();
             var states = RecordSecurity.MergeStates(null, mover.ToAccess);
+            // what the rules find in a field that reads a value the person does not read (hidden for them, or masked) would
+            // tell them something of that value: such fields are left out, as the hidden ones are
+            var blind = ReadingUnread(current, hidden.Concat(masked));
             foreach (var (k, v) in validator.Validate(current, validator.ApplyCalcs(current, plan.Data, context), states, masked.ToHashSet(StringComparer.Ordinal), context))
-                if (!hidden.Contains(k.Split('.', 2)[0])) errors[k] = new JsonArray(v.Select(x => (JsonNode?)x).ToArray());
+                if (!blind.Contains(k.Split('.', 2)[0])) errors[k] = new JsonArray(v.Select(x => (JsonNode?)x).ToArray());
         }
         var refused = new JsonObject();
-        foreach (var (k, v) in plan.Refusals) refused[hidden.Contains(k) ? "$hidden" : k] = new JsonArray(v.Select(x => (JsonNode?)x).ToArray());
+        foreach (var (k, v) in plan.Refusals)
+        {
+            // the reasons about fields hidden for the person, together under "$hidden"
+            var key = hidden.Contains(k) ? "$hidden" : k;
+            var list = refused[key] as JsonArray ?? (JsonArray)(refused[key] = new JsonArray());
+            foreach (var x in v) list.Add((JsonNode?)x);
+        }
         var canEdit = form.WorkspaceArchivedAt is null && row.ProcessInstanceId is null && await security.CanEdit(who, form, current, row, ct: ct);
         JsonArray Fields(IEnumerable<FieldDef> fields) => new(fields.Where(f => !hidden.Contains(f.Key)).DistinctBy(f => f.Key)
             .Select(f => (JsonNode?)new JsonObject { ["key"] = f.Key, ["label"] = f.Label, ["type"] = f.Type, ["family"] = Family(f.Type),
@@ -446,6 +472,28 @@ public sealed partial class RecordStore
             ["canMove"] = canEdit && plan.Refusals.Count == 0,
             ["inCase"] = row.ProcessInstanceId is not null,
         };
+    }
+
+    /// <summary>
+    /// The fields of <paramref name="schema"/> whose rules read a value the person does not read (<paramref name="unread"/>:
+    /// hidden for them, or masked) — a condition, calculation or validation of the field or of a column of it, a condition of
+    /// a container around it, through other such fields' calculations too — with those values' fields themselves: what the
+    /// rules find in them tells something of a value the person does not see.
+    /// </summary>
+    internal static HashSet<string> ReadingUnread(ParsedSchema schema, IEnumerable<string> unread)
+    {
+        var found = new HashSet<string>(unread, StringComparer.Ordinal);
+        static IEnumerable<string?> Rules(FieldDef f) =>
+            new[] { f.VisibleIf, f.RequiredIf, f.ReadOnlyIf, f.Calc, f.Validation?.Expr }.Concat((f.Components ?? []).SelectMany(Rules));
+        bool Reads(string? source) => !string.IsNullOrWhiteSpace(source) && ExprRunner.Compile(source).Identifiers.Any(found.Contains);
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var e in schema.Entries)
+                if (!found.Contains(e.Field.Key) && (Rules(e.Field).Any(Reads) || e.ContainerConditions.Any(Reads)))
+                    changed = found.Add(e.Field.Key);
+        }
+        return found;
     }
 
     /// <summary>

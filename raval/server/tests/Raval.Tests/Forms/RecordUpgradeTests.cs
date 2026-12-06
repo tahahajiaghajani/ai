@@ -387,6 +387,57 @@ public class RecordUpgradeTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [DbFact]
+    public async Task AMoveTellsNobodyAnythingOfAValueHiddenFromThem()
+    {
+        var admin = await Admin();
+        var (reader, readerId) = await User("upg_hreader");
+        var (clerk, clerkId) = await User("upg_hclerk");
+        var ws = await FormsKit.Workspace(admin, "upg-hid");
+        var hidden = $$"""{"hiddenFor":[{"type":"user","id":"{{readerId}}","name":"r"},{"type":"user","id":"{{clerkId}}","name":"c"}]}""";
+        // version 1 hides a memo and the salary from both and masks the bonus; version 2 shows the memo to everyone, keeps
+        // the salary hidden and the bonus masked, and asks for a band when the salary is high and a grade when the bonus is
+        var listId = await FormsKit.Form(admin, ws, "upg-hid", $$"""
+            {"components":[{"type":"text","key":"name","label":"نام"},{"type":"textarea","key":"memo","label":"یادداشت انضباطی","access":{{hidden}}},
+              {"type":"number","key":"salary","label":"حقوق","access":{{hidden}}},{"type":"number","key":"bonus","label":"پاداش","sensitive":true,"mask":"all"}]}
+            """);
+        var sec = await FormsKit.SecurableOf(admin, listId);
+        await FormsKit.Grant(admin, sec, readerId, BuiltinLevels.ReadLevel.Id);
+        await FormsKit.Grant(admin, sec, clerkId, BuiltinLevels.ContributeLevel.Id);
+        var filled = await Create(admin, listId, new { name = "الف", memo = "اخطار کتبی", salary = 5000, bonus = 900 });
+        var empty = await Create(admin, listId, new { name = "الف", salary = 500, bonus = 90 });
+        await Publish(admin, listId, $$"""
+            {"components":[{"type":"text","key":"name","label":"نام"},{"type":"textarea","key":"memo","label":"یادداشت انضباطی"},
+              {"type":"number","key":"salary","label":"حقوق","access":{{hidden}}},{"type":"number","key":"bonus","label":"پاداش","sensitive":true,"mask":"all"},
+              {"type":"text","key":"band","label":"رده","requiredIf":"salary >= 1000"},{"type":"text","key":"grade","label":"درجه","requiredIf":"bonus > 100"}]}
+            """);
+
+        // the two records read alike for them, and so do their previews and their pages' notes
+        foreach (var person in new[] { reader, clerk })
+        {
+            Assert.Equal(Text((await person.GetJson($"/api/forms/{listId}/records/{empty}"))["record"]!["data"]!),
+                Text((await person.GetJson($"/api/forms/{listId}/records/{filled}"))["record"]!["data"]!));
+            var a = await person.GetJson($"/api/forms/{listId}/records/{filled}/upgrade");
+            var b = await person.GetJson($"/api/forms/{listId}/records/{empty}/upgrade");
+            foreach (var part in new[] { "data", "refused", "errors", "canMove" }) Assert.Equal(Text(b[part]!), Text(a[part]!));
+            Assert.NotNull(a["refused"]!["$hidden"]);
+            Assert.Equal(Text((await person.GetJson($"/api/forms/{listId}/records/{empty}"))["upgrade"]!),
+                Text((await person.GetJson($"/api/forms/{listId}/records/{filled}"))["upgrade"]!));
+        }
+        // nor does the clerk's move or edit of them: neither moves, whatever the memo holds
+        Assert.NotNull((await Fails(Move(clerk, listId, empty, new { }), HttpStatusCode.UnprocessableEntity))["errors"]!["memo"]);
+        Assert.NotNull((await Fails(Move(clerk, listId, filled, new { }), HttpStatusCode.UnprocessableEntity))["errors"]!["memo"]);
+        Assert.Equal(HttpStatusCode.OK, (await Put(clerk, listId, empty, new { data = new { name = "ب" } })).StatusCode);
+        Assert.Equal(1, (await Stored(empty)).FormVersion);
+
+        // the designer reads both: their preview tells what the current version asks of each, and they move them
+        var asked = (await admin.GetJson($"/api/forms/{listId}/records/{filled}/upgrade"))["errors"]!;
+        Assert.NotNull(asked["band"]);
+        Assert.NotNull(asked["grade"]);
+        Assert.Equal(HttpStatusCode.OK, (await Move(admin, listId, empty, new { })).StatusCode);
+        Assert.Equal(2, (await Stored(empty)).FormVersion);
+    }
+
+    [DbFact]
     public async Task AMoveTakesTheRecordAsThePersonSawItAndNothingOfAnArchivedWorkspace()
     {
         var admin = await Admin();

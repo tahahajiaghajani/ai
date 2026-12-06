@@ -101,7 +101,11 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   people than its version did, nor more of it: a value leaving a sensitive field or a column, one the current version
   masks less (its last four characters where the record's version masked it whole), or a field hidden for someone the
   current version no longer hides it from, moves only for a person with list design rights who reads it; the record page
-  shows history rows masked and trimmed by every version they span (the strongest mask of them). A record of a process case keeps its version (409
+  shows history rows masked and trimmed by every version they span (the strongest mask of them). Nothing about a move tells
+  a person anything of a value hidden from them: such a field is decided without its value (a pair taking it, or a version
+  that would show it or more of it, refuses the move whether it holds anything or not; its reasons come under
+  `refused.$hidden`), and the preview leaves out what the rules find in a field that reads a value hidden or masked for
+  them (a condition, calculation or validation, a container's condition too, through calculations: `ReadingUnread`). A record of a process case keeps its version (409
   `in_case`); PATCH, import, automation and process steps keep a record's version.
 - **AI:** "generate a form from a Persian description" (LLM → schema JSON constrained by a JSON schema, then
   validated and normalised server-side; suggest validators from field names, e.g. «کد ملی» → nationalCode),
