@@ -276,6 +276,40 @@ describe("org units", () => {
     expect(list.limit).toBeNull();
     expect(list.dimensions.find((d) => d.field === "$unit")).toEqual({ field: "$unit", under: "u2" });
   });
+
+  // the report opened under u1: the units under it (each its tree) and u1 itself — the rows at u1, not under it
+  const amount = { field: "amount", op: "gt", value: 100 };
+  const s = spec({ dimensions: [{ field: "$unit", under: "u1" }], filters: amount });
+  const opened = result([dim(0, "$unit", "واحد", { type: "unit" }), count], [
+    { d0: "u1", d0Label: "سرپرستی تهران", m0: 2 },
+    { d0: "u2", d0Label: "شعبهٔ ونک", m0: 5 },
+  ]);
+  const own = rowPoint(opened, opened.rows[0])!;
+  const atU1 = { all: [amount, { field: "$unit", op: "eq", value: "u1" }] };
+
+  const of = (q: QuerySpec | undefined | null) => q && { dimensions: q.dimensions, filters: q.filters };
+
+  it("the unit opened itself is its own rows: no units under them to open, the fields to group them by instead", () => {
+    expect(nextLevel(s, ds, own)).toBeNull();
+    expect(drillDown(s, ds, own)).toBeNull();
+    expect(drillDown(s, ds, own, { field: "$unit", under: "u1" })).toBeNull();
+    const choices = drillChoices(s, ds, own);
+    expect(choices.map((c) => c.label)).toEqual(["تاریخ ثبت (ماه)", "تاریخ تصمیم (ماه)", "شعبه", "نوع وام", "نتیجه", "برچسب‌ها"]);
+    expect(of(choices.find((c) => c.key === "branch||")!.level.spec)).toEqual({ dimensions: [{ field: "branch" }], filters: atU1 });
+    // along the drill path, or the report's next grouping, as any group
+    expect(of(drillDown({ ...s, drill: ["$unit", "loanType"] }, ds, own)?.spec)).toEqual({ dimensions: [{ field: "loanType" }], filters: atU1 });
+    const byDecision = { ...s, dimensions: [{ field: "$unit", under: "u1" }, { field: "decision" }] };
+    expect(of(drillDown(byDecision, ds, own)?.spec)).toEqual({ dimensions: [{ field: "decision" }], filters: atU1 });
+    // a unit under it still opens its own tree
+    expect(of(drillDown(s, ds, rowPoint(opened, opened.rows[1])!)?.spec)).toEqual({ dimensions: [{ field: "$unit", under: "u2" }], filters: amount });
+  });
+
+  it("the rows of the unit's own group are the rows at the unit, which a module's list reads; a unit under it keeps to its tree", () => {
+    const rows = drillRows(s, ds, own)!;
+    expect(of(rows)).toEqual({ dimensions: [{ field: "$unit" }], filters: atU1 });
+    expect(drillList(rows, ds).dimensions.find((d) => d.field === "$unit")).toEqual({ field: "$unit" });
+    expect(of(drillRows(s, ds, rowPoint(opened, opened.rows[1])!))).toEqual({ dimensions: [{ field: "$unit", under: "u2" }], filters: amount });
+  });
 });
 
 describe("rows", () => {

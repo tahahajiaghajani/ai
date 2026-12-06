@@ -236,14 +236,25 @@ function unitOf(c: DrillCell, f: FieldInfo | undefined): string | null {
   return f?.type === "unit" && !c.bucket && c.values.length === 1 && typeof c.values[0] === "string" ? c.values[0] : null;
 }
 
+/** Whether a cell is the unit its grouping is opened under (`under`): the group of the rows at that unit itself, not under it —
+ * its own rows, a value equal to it with no units under them to open (the server groups them by the unit itself). */
+function ownRows(spec: QuerySpec, c: DrillCell, f: FieldInfo | undefined): boolean {
+  const under = spec.dimensions[c.index]?.under;
+  return !!under && unitOf(c, f) === under;
+}
+
+/** The unit a cell opens: one of a unit grouping, not the unit's own rows (which open no units under them). */
+const opens = (spec: QuerySpec, c: DrillCell, f: FieldInfo | undefined) => (ownRows(spec, c, f) ? null : unitOf(c, f));
+
 /** What a point stands for in words: its values («مهر ۱۴۰۵ · تهران»), «همه» for the whole. */
 export const pointLabel = (p: DrillPoint) => p.cells.map((c) => c.label).join(" · ") || "همه";
 
 /**
  * The level a click opens by default (null: none). Of the last grouping it fixes that has one: the finer bucket of a time
  * grouping; the units under a unit of a grouping opened under another; the field after it on the report's drill path; the units
- * under an org unit. Else the report's next grouping the click left; else, when none of its groupings is on the drill path, the
- * path's first field it left (a path past its end opens nothing). A click on the whole: the drill path's first field.
+ * under an org unit (not under the rows of the unit opened itself: those are its own). Else the report's next grouping the click
+ * left; else, when none of its groupings is on the drill path, the path's first field it left (a path past its end opens
+ * nothing). A click on the whole: the drill path's first field.
  */
 export function nextLevel(spec: QuerySpec, ds: DatasetInfo, p: DrillPoint): DrillTo | null {
   const path = (spec.drill ?? []).map((k) => fieldOf(ds, k)).filter((f): f is FieldInfo => !!f && !f.masked);
@@ -255,7 +266,7 @@ export function nextLevel(spec: QuerySpec, ds: DatasetInfo, p: DrillPoint): Dril
     if (!f || f.masked) continue;
     const finer = c.bucket ? FINER[c.bucket] : undefined;
     if (finer && f.buckets.includes(finer)) return { field: f.key, bucket: finer };
-    const unit = unitOf(c, f);
+    const unit = opens(spec, c, f);
     if (unit && spec.dimensions[c.index]?.under) return { field: f.key, under: unit };
     const at = path.findIndex((x) => x.key === f.key);
     const after = at < 0 ? undefined : path.slice(at + 1).find((x) => !fixed.has(x.key));
@@ -291,8 +302,10 @@ export function drillDown(spec: QuerySpec, ds: DatasetInfo, p: DrillPoint, to: D
   if (!to || isList(spec)) return null;
   const f = fieldOf(ds, to.field);
   if (!f || f.masked || (to.under && f.type !== "unit")) return null;
+  // the rows of the unit a grouping is opened under (its own group) have no units under them: opening it again is the same level
+  if (to.under && p.cells.some((c) => c.field === to.field && ownRows(spec, c, f) && unitOf(c, f) === to.under)) return null;
   // a unit opened is the new grouping's own tree (`under`), no condition
-  const narrowed = narrow(spec, ds, p, (c) => !!to.under && c.field === to.field && unitOf(c, f) === to.under);
+  const narrowed = narrow(spec, ds, p, (c) => !!to.under && c.field === to.field && opens(spec, c, f) === to.under);
   if (!narrowed) return null;
   const next: DimensionSpec = { field: to.field, ...(to.bucket ? { bucket: to.bucket } : {}), ...(to.under ? { under: to.under } : {}) };
   const same = (d: DimensionSpec) => d.field === next.field && (d.bucket ?? null) === (next.bucket ?? null) && (d.under ?? null) === (next.under ?? null);
@@ -340,7 +353,7 @@ export function drillChoices(spec: QuerySpec, ds: DatasetInfo, p: DrillPoint): D
   };
   add(nextLevel(spec, ds, p));
   for (const c of p.cells) {
-    const unit = unitOf(c, fieldOf(ds, c.field));
+    const unit = opens(spec, c, fieldOf(ds, c.field));
     if (unit) add({ field: c.field, under: unit });
   }
   for (const f of drillFields(ds)) if (!p.cells.some((c) => c.field === f.key)) add(toField(f));
@@ -348,11 +361,19 @@ export function drillChoices(spec: QuerySpec, ds: DatasetInfo, p: DrillPoint): D
 }
 
 /** The spec of a group's rows — the report's with the group's values as conditions; a unit of a grouping opened under another
- * as that grouping opened under it (its tree) — whose list the server's drill-through finds (`drillTargetUrl`). */
+ * as that grouping opened under it (its tree), the unit opened itself (its own rows) as a value equal to it, which no longer
+ * keeps to a tree — whose list the server's drill-through finds (`drillTargetUrl`). */
 export function drillRows(spec: QuerySpec, ds: DatasetInfo, p: DrillPoint): QuerySpec | null {
   const dimensions = spec.dimensions.map((d) => ({ ...d }));
   const narrowed = narrow(spec, ds, p, (c) => {
-    const unit = spec.dimensions[c.index]?.under ? unitOf(c, fieldOf(ds, c.field)) : null;
+    const f = fieldOf(ds, c.field);
+    if (ownRows(spec, c, f)) {
+      // a condition (narrow) a records or cases list can read
+      const { under: _under, ...plain } = dimensions[c.index];
+      dimensions[c.index] = plain;
+      return false;
+    }
+    const unit = spec.dimensions[c.index]?.under ? unitOf(c, f) : null;
     if (unit) dimensions[c.index] = { ...dimensions[c.index], under: unit };
     return !!unit;
   });
@@ -394,7 +415,8 @@ export function drillTargetUrl(t: DrillTarget): string | null {
  * The spec's rows of a point: its values as conditions ANDed to the filters — a time bucket of the report's time field as the
  * time range (the bucket's Jalali year, quarter, month or days; within the period the point was picked from where the bucket runs
  * past it), of another date field as a condition on its days. `own` takes a cell its caller says otherwise (a unit opened); a value
- * of a unit grouping opened under another is the unit's tree, which no condition says: null.
+ * of a unit grouping opened under another is the unit's tree, which no condition says: null — but the unit opened itself is its
+ * own rows, equal to it.
  */
 function narrow(spec: QuerySpec, ds: DatasetInfo, p: DrillPoint, own: (c: DrillCell) => boolean): QuerySpec | null {
   const conditions: any[] = [];
@@ -403,7 +425,7 @@ function narrow(spec: QuerySpec, ds: DatasetInfo, p: DrillPoint, own: (c: DrillC
     const f = fieldOf(ds, c.field);
     if (!f || f.masked) return null;
     if (own(c)) continue;
-    if (spec.dimensions[c.index]?.under) return null;
+    if (spec.dimensions[c.index]?.under && !ownRows(spec, c, f)) return null;
     if (c.bucket) {
       const days = c.values.length === 1 ? bucketDays(c.bucket, String(c.values[0])) : null;
       if (!days) return null;

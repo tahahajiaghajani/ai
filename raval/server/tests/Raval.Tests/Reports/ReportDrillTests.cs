@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
+using Raval.Core.Data;
 using Raval.Core.Persian;
 using Raval.Modules.Reports;
 using Raval.Tests.Infrastructure;
@@ -145,6 +146,79 @@ public class ReportDrillTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         }
         Assert.Contains("زیرواحدها فقط برای گروه‌بندی بر اساس واحد سازمانی است", await Refused(Spec(ReportSeed.Dataset, null, null, new { field = "branch", under = root })));
         Assert.Contains("واحد سازمانی برای گشودن زیرواحدها درست نیست", await Refused(Spec(ReportSeed.Dataset, null, null, new { field = "orgUnit", under = "x" })));
+    }
+
+    /// <summary>A published form of the seed workspace (its own ACL: <paramref name="reader"/> reads it) with a unit field, and records
+    /// at units (number, unit, its name).</summary>
+    private async Task<Guid> UnitForm(string key, Guid reader, params (string Number, Guid Unit, string Name)[] records)
+    {
+        var db = fx.App.Database.Db;
+        var form = Guid.CreateVersion7();
+        var schema = JsonNode.Parse("""
+            {"components":[{"type":"text","key":"name","label":"نام"},{"type":"orgUnit","key":"servUnit","label":"واحد خدمت"}]}
+            """)!.AsObject();
+        await db.Tx(async (c, tx) =>
+        {
+            var sec = await fx.App.Services.GetRequiredService<Securables>().Create(tx, "form", S.WorkspaceSec, key, S.Admin, S.Workspace);
+            await c.ExecuteAsync(tx.Cmd("""
+                update iam.securables set inherits = false, acl_id = id where id = @sec;
+                insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values (gen_random_uuid(), @sec, 'user', @reader, @level);
+                insert into forms.forms (id, workspace_id, securable_id, key, title, kind, status, current_version, draft_schema, settings)
+                values (@form, @ws, @sec, @key, @key, 'form', 'published', 1, @schema, '{}'::jsonb);
+                insert into forms.form_versions (form_id, version, schema) values (@form, 1, @schema);
+                """, new { sec, reader, level = BuiltinLevels.ReadLevel.Id, form, ws = S.Workspace, key, schema = new Jsonb(schema) }));
+            foreach (var (number, unit, name) in records)
+                await c.ExecuteAsync(tx.Cmd("""
+                    insert into forms.records (id, form_id, form_version, number, data, status, owner_id, org_unit_id, created_by, created_at, updated_at)
+                    values (gen_random_uuid(), @form, 1, @number, @data, 'submitted', @owner, @unit, @owner, now() - interval '3 days', now() - interval '3 days')
+                    """, new
+                {
+                    form, number, owner = S.Manager, unit = S.UnitTehran,
+                    data = new Jsonb(new JsonObject { ["name"] = number, ["servUnit"] = new JsonObject { ["id"] = unit.ToString(), ["name"] = name } }),
+                }));
+        });
+        Fresh();
+        return form;
+    }
+
+    [DbFact]
+    public async Task TheOwnRowsOfAnOpenedUnitAreTheRowsAtTheUnitItself()
+    {
+        // a region with a branch under it, and records at both: opened at the region, the report has the branch's group (its tree) and
+        // the region's own rows (at it, not under it). drill.ts says the own rows as a value equal to the region — no tree —, which the
+        // records list reads: it shows as many rows as the group counts, not the region's whole tree
+        var db = fx.App.Database.Db;
+        var root = Raval.Core.Seed.Seeder.RootOrgUnit;
+        Guid region = Guid.CreateVersion7(), branch = Guid.CreateVersion7();
+        await db.Exec("""
+            insert into iam.org_units (id, parent_id, name, code, kind, path) values
+              (@region, @root, 'سرپرستی شمال', 'R-NORTH', 'region', array[@root, @region]::uuid[]),
+              (@branch, @region, 'شعبه رشت', 'B-RASHT', 'branch', array[@root, @region, @branch]::uuid[])
+            """, new { region, branch, root });
+        var form = await UnitForm("rpt-own-rows", S.Analyst,
+            ("OR-1", region, "سرپرستی شمال"), ("OR-2", region, "سرپرستی شمال"), ("OR-3", branch, "شعبه رشت"), ("OR-4", branch, "شعبه رشت"), ("OR-5", branch, "شعبه رشت"));
+        var dataset = FormDatasets.KeyOf("rpt-own-rows");
+        var analyst = await fx.Client("rpt_analyst");
+        var opened = await analyst.PostJson("/api/reports/query", new { spec = Spec(dataset, null, null, new { field = "servUnit", under = region }) });
+        Assert.Equal(new Dictionary<string, decimal> { [region.ToString()] = 2, [branch.ToString()] = 3 },
+            opened["result"]!["rows"]!.AsArray().ToDictionary(r => r!["d0"]!.ToString(), r => N(r!["m0"])));
+
+        // the own rows' details and rows: equal to the region
+        var atRegion = new { field = "servUnit", op = "eq", value = region.ToString() };
+        Assert.Equal(2, Total(await analyst.PostJson("/api/reports/query", new { spec = Spec(dataset, atRegion, null, new { field = "name" }) })));
+        var through = await analyst.PostJson("/api/reports/drill-through", new { spec = Spec(dataset, atRegion, null, new { field = "servUnit" }) });
+        Assert.Equal(("records", $"/forms/{form}/records"), (through["target"]!.ToString(), through["path"]!.ToString()));
+        var listed = await analyst.PostJson($"/api/forms/{form}/records/query", new { rql = through["rql"]!.ToString(), status = "submitted", pageSize = 100 });
+        Assert.Equal(["OR-1", "OR-2"], listed["items"]!.AsArray().Select(i => i!["number"]!.ToString()).Order());
+
+        // the branch's group is its tree: the report lists it
+        var tree = await analyst.PostJson("/api/reports/drill-through", new { spec = Spec(dataset, null, null, new { field = "servUnit", under = branch }) });
+        Assert.Equal("list", tree["target"]!.ToString());
+        var list = await analyst.PostJson("/api/reports/query", new
+        {
+            spec = new { dataset, dimensions = new object[] { new { field = "number" }, new { field = "servUnit", under = branch } }, measures = Array.Empty<object>() },
+        });
+        Assert.Equal(["OR-3", "OR-4", "OR-5"], list["result"]!["rows"]!.AsArray().Select(r => r!["d0"]!.ToString()).Order());
     }
 
     [DbFact]

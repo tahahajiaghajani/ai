@@ -348,7 +348,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   year, quarter or month, a week's or day's days; at the edges of the report's period only the part inside it; a bucket
   of another date field as a condition on its days), grouped by the next level: the finer bucket (سال ← فصل ← ماه ←
   روز، هفته ← روز), the units under an org unit (`DimensionSpec.Under`: grouped by the unit directly under it, each a
-  subtree total, rows outside its tree left out), the field after it on the report's drill path (`QuerySpec.Drill`,
+  subtree total, rows outside its tree left out; the unit's own rows — at it, not under it — are a group of their own, a
+  value equal to the unit with no units under it to open, whose rows a module's list reads), the field after it on the
+  report's drill path (`QuerySpec.Drill`,
   «مسیر جزئیات», up to 8 groupable fields the viewer sees unmasked), else the report's next grouping; a group without one
   offers the fields to group by. «سایر», a masked grouping, an hour/weekday bucket and a list's row open nothing. Each
   level sits under a breadcrumb back to «همه», offers its other groupings and its rows («ردیف‌ها»): `POST
