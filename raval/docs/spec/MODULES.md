@@ -99,7 +99,10 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   permissions, the version seen, archived workspace — the right to edit it first: a person without it is refused, 403,
   before anything of the move is decided, so a move or its `/validate` tells why a record would not move only to someone
   who may edit it), with a history row `upgrade` (or `update` when the person changed
-  values too) holding `$formVersion` `{ from, to }` and the audit `record.upgraded`. A move never shows a value to more
+  values too) holding `$formVersion` `{ from, to }` and the audit `record.upgraded`; automation (WORK.md §C) reads either
+  row as a change of the fields the move gave values (mapped, defaulted, given, normalised), never of the version itself
+  nor of a value it only dropped (`TriggerMatch.ChangedFields`): `record.updated` and `record.status` fire once for it,
+  a bulk move's records each once. A move never shows a value to more
   people than its version did, nor more of it: a value leaving a sensitive field or a column, one the current version
   masks less (its last four characters where the record's version masked it whole), or a field hidden for someone the
   current version no longer hides it from, moves only for a person with list design rights who reads it; the record page

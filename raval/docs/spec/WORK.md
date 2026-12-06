@@ -87,7 +87,9 @@ module's public `ProcessEngine.Start(who, process, StartInput)` and the connecto
 - **Triggers:** `record.created`, `record.updated` (optional: only when one of `fields` changed; `changed(field)`
   and `previous.field` available to conditions and templates), `record.status` (from → to), `record.commented`,
   `schedule` (daily/weekly at a Tehran time, over the records matching the condition — e.g. due date passed),
-  `manual` (a button on the record page, for people with edit permission).
+  `manual` (a button on the record page, for people with edit permission). A record's move to the current version
+  of its form (MODULES.md §1, one or in bulk) is an update of the fields it gave values — never of the version itself
+  nor of a value the current version dropped — and fires `record.updated` and `record.status` as an edit does.
 - **Actions:** `setField` (value, `{{template}}` or expression via `ExpressionEngine`), `notify` (users, groups,
   user fields of the record, the record's watchers; title/body templates with `{{field}}`, `{{$number}}`, link),
   `comment`, `startProcess` (process key, field → variable mapping), `createRecord` (another form, mapping),

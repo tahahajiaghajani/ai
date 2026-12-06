@@ -435,7 +435,7 @@ public sealed class RuleRunner(
             Rule = rule, Form = form, Schema = schema, Current = current, Record = row,
             Data = (JsonObject)row.Data.DeepClone(), Original = (JsonObject)row.Data.DeepClone(),
             Who = who, CanViewSensitive = canSensitive, FieldAccess = fieldAccess, Principal = principal,
-            Changes = ev.Changes, ActorId = ev.ActorId, CommentBody = ev.Comment,
+            Changes = ev.Changes, Action = ev.HistoryAction, ActorId = ev.ActorId, CommentBody = ev.Comment,
             PublicUrl = (await settings.Get<GeneralSettings>(ct)).PublicUrl, Names = names,
             Status = row.Status, OwnerId = row.OwnerId, RecordVersion = row.Version,
         };

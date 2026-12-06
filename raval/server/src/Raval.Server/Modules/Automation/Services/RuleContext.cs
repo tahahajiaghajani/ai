@@ -38,6 +38,8 @@ public sealed partial class RuleContext
     public required ConditionContext Principal { get; init; }
     /// <summary>The history event's changes {field: {from, to}} (record.created/updated/status).</summary>
     public JsonObject? Changes { get; init; }
+    /// <summary>The history event's action (create, update, status, upgrade …; null for other events).</summary>
+    public string? Action { get; init; }
     public Guid? ActorId { get; init; }
     public string? CommentBody { get; init; }
     public string? PublicUrl { get; init; }
@@ -102,7 +104,7 @@ public sealed partial class RuleContext
                     : null;
             case TriggerTypes.Updated when t.Fields.Count > 0:
             {
-                var keys = Changes?.Select(x => x.Key).Where(t.Fields.Contains).ToList() ?? [];
+                var keys = TriggerMatch.ChangedFields(Action ?? "", Changes).Where(t.Fields.Contains).ToList();
                 return keys.Count > 0 && !keys.Any(ChangeVisible)
                     ? $"محرک قاعده تغییر {string.Join("، ", keys.Select(k => $"«{Field(k)?.Label ?? k}»"))} را می‌پاید که نویسندهٔ قاعده اجازهٔ دیدن آن را ندارد؛ قاعده اجرا نمی‌شود. محرک قاعده را اصلاح کنید."
                     : null;
@@ -117,7 +119,7 @@ public sealed partial class RuleContext
     public string? OnlyHiddenChanges(TriggerDef t)
     {
         if (t.Type != TriggerTypes.Updated || t.Fields.Count > 0) return null;
-        var keys = Changes?.Select(x => x.Key).Where(k => k != "$status").ToList() ?? [];
+        var keys = TriggerMatch.ChangedFields(Action ?? "", Changes);
         return keys.Count > 0 && !keys.Any(ChangeVisible)
             ? "رکورد فقط در فیلدهایی تغییر کرد که نویسندهٔ قاعده اجازهٔ دیدن آن‌ها را ندارد؛ کاری انجام نشد."
             : null;
@@ -368,8 +370,11 @@ public sealed partial class RuleContext
             "$today" => Jalali.Format(DateTime.UtcNow, persianDigits: true),
             "$now" => Jalali.Format(DateTime.UtcNow, withTime: true, persianDigits: true),
             "$comment" => CommentBody is { Length: > 500 } c ? c[..500] + "…" : CommentBody ?? "",
-            // a text people read: fields hidden from anyone are left out, as their values are
-            "$changed" => string.Join("، ", ChangedKeys.Where(k => k == "$status" || !HiddenForSome(k)).Select(k => k == "$status" ? "وضعیت" : Field(k)?.Label ?? k)),
+            // a text people read: fields hidden from anyone are left out, as their values are, and so are values a move
+            // dropped (no field of the record's version or the current one: their labels and rules are not these versions')
+            "$changed" => string.Join("، ", ChangedKeys
+                .Where(k => k is "$status" or RecordStore.VersionKey || (Field(k) is not null && !HiddenForSome(k)))
+                .Select(k => k switch { "$status" => "وضعیت", RecordStore.VersionKey => RecordStore.VersionLabel, _ => Field(k)!.Label })),
             _ => Display(p, Data[p], reading),
         };
     }
