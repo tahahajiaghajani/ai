@@ -950,17 +950,20 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
                 $"same condition on the removed field «branch»: event rule [{string.Join(", ", eventRuns)}], schedule rule [{string.Join(", ", scheduleRuns)}]");
             Assert.False(eventActed); // a removed field is false, as in SQL
         }
-        // both rules say why in the rules list
-        Assert.Contains("«شعبه»", Str((await w.Designer.GetJson($"/api/automation/rules/{onEvent}"))["lastError"]));
-        Assert.Contains("«branch»", Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]));
-        Assert.Contains("دیگر در فرم نیست", Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]));
+        // both rules say why in the rules list, in the same words: the field the form no longer has by its key, as the rule
+        // editor shows it in the condition (and as every other «… در فرم نیست» names a field)
+        var eventError = Str((await w.Designer.GetJson($"/api/automation/rules/{onEvent}"))["lastError"]);
+        var scheduleError = Str((await w.Designer.GetJson($"/api/automation/rules/{onSchedule}"))["lastError"]);
+        Assert.Contains("«branch»", scheduleError);
+        Assert.Contains("دیگر در فرم نیست", scheduleError);
+        Assert.Equal(scheduleError, eventError);
     }
 
     /// <summary>
     /// The rules list shows the problem the last run of a rule recorded, and the runs of a rule's records end in any order
     /// (queued together, taken by workers at once). A run of a record of the form's first version named the removed field
     /// as that version labelled it, a run of a later one by its key: the rule's problem read either way, by which run ended
-    /// last. Every run names the field alike — by the label of the newest version that had it.
+    /// last. Every run names the field alike — by its key, as a schedule of the rule and the rule editor do.
     /// </summary>
     [DbFact]
     public async Task ARemovedFieldIsNamedAlikeWhicheverRecordsRunEndsLast()
@@ -1011,8 +1014,8 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
                 "select id, record_id from auto.runs where rule_id = @onEvent order by finished_at, id", new { onEvent })).Where(r => !before.Contains(r.Id)).Select(r => r.RecordId).ToList();
             Assert.Equal([first, last], ended);
             var error = Str((await w.Designer.GetJson($"/api/automation/rules/{onEvent}"))["lastError"]);
-            Assert.Contains("«شعبه»", error);
-            Assert.DoesNotContain("«branch»", error);
+            Assert.Contains("شرط قاعده از «branch» استفاده می‌کند که دیگر در فرم نیست", error);
+            Assert.DoesNotContain("«شعبه»", error);
         }
     }
 

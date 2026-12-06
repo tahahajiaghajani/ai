@@ -197,7 +197,7 @@ public sealed class Scheduler(Db db, RunQueue runs, SettingsService settings, Fo
         if (records.Count < Math.Clamp(s.ScheduleBatch, 1, 5000))
         {
             // fields the form no longer has are false in the SQL above (as in a run): the rules list says so
-            var warning = RuleContext.MissingFieldsWarning(effective, current, _ => null);
+            var warning = RuleContext.MissingFieldsWarning(effective, current);
             await c.ExecuteAsync(tx.Cmd("""
                 update auto.rules set next_run_at = @next, last_error = @warning, last_error_at = case when @warning::text is null then null else now() end
                 where id = @id

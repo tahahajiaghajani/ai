@@ -54,15 +54,11 @@ public sealed partial class RuleContext
 
     public FieldDef? Field(string key) => Schema.Field(key) ?? Current.Field(key);
 
-    /// <summary>The labels people know the rule's fields by — in the form's current version, else in the newest version
-    /// that had the field (<see cref="FormsBridge.Labels"/>) — so the problems a run records for the whole rule name its
-    /// fields alike whichever record the run was for: runs of many records end in any order, and the rules list keeps
-    /// the last one's.</summary>
-    public IReadOnlyDictionary<string, string> Labels { get; init; } = new Dictionary<string, string>();
-
-    /// <summary>A field as a problem of the rule names it (<see cref="Labels"/>; without them — a dry run, about its one
-    /// record — as the record's version or the current one labels it, else its key).</summary>
-    public string LabelOf(string key) => Labels.TryGetValue(key, out var l) ? l : Field(key)?.Label is { Length: > 0 } own ? own : key;
+    /// <summary>A field as a problem of the rule names it: as the form's current version labels it, else (a field the form
+    /// no longer has) by its key, as the rule editor shows such a field — never as the record's own version labels it, so
+    /// the problem reads the same whichever record the run was for (runs of many records end in any order, and the rules
+    /// list keeps the last one's).</summary>
+    public string LabelOf(string key) => Current.Field(key) is { } f && !string.IsNullOrWhiteSpace(f.Label) ? f.Label : key;
 
     /// <summary>The definition that makes the field sensitive — of the record's version or of the current one (null: not sensitive).</summary>
     public FieldDef? SensitiveDef(string key) =>
@@ -246,24 +242,15 @@ public sealed partial class RuleContext
         return LeafKey(Js.Str(o, "field") ?? "") is { } key ? [key] : [];
     }
 
-    /// <summary>The form fields a rule names: its condition's leaves and its trigger's fields.</summary>
-    public static HashSet<string> FieldKeys(JsonNode? condition, TriggerDef trigger)
-    {
-        var keys = new HashSet<string>(ConditionKeys(condition), StringComparer.Ordinal);
-        if (trigger.StatusField != "$status") keys.Add(trigger.StatusField);
-        keys.UnionWith(trigger.Fields);
-        return keys;
-    }
-
     /// <summary>The rule-level warning when the condition names fields the form (its current version) no longer has —
-    /// their leaves are false — or null. <paramref name="label"/> names a field (null: by its key): a run passes the labels
-    /// the form's versions give (<see cref="Labels"/>), never the record's own version's, so every run of the rule warns
-    /// alike.</summary>
-    public static string? MissingFieldsWarning(JsonNode? condition, ParsedSchema current, Func<string, string?> label)
+    /// their leaves are false — or null. Such a field is named by its key, as the rule editor shows it in the condition and
+    /// as every other «… در فرم نیست» names a field: the warning reads the same from a schedule of the rule and from the run
+    /// of any record, whichever version of the form the record has (the rules list keeps the last run's).</summary>
+    public static string? MissingFieldsWarning(JsonNode? condition, ParsedSchema current)
     {
         var missing = ConditionKeys(condition).Where(k => current.Field(k) is null).Distinct(StringComparer.Ordinal).ToList();
         return missing.Count == 0 ? null
-            : $"شرط قاعده از {string.Join("، ", missing.Select(k => $"«{label(k) ?? k}»"))} استفاده می‌کند که دیگر در فرم نیست؛ آن بخش از شرط هرگز برقرار نیست. شرط قاعده را اصلاح کنید.";
+            : $"شرط قاعده از {string.Join("، ", missing.Select(k => $"«{k}»"))} استفاده می‌کند که دیگر در فرم نیست؛ آن بخش از شرط هرگز برقرار نیست. شرط قاعده را اصلاح کنید.";
     }
 
     public bool Matches(JsonNode? condition) =>
