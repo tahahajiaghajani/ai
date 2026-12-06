@@ -46,6 +46,12 @@ public sealed class QueryResult
     /// <summary>The subtotals of a result with two or three groupings and measures drawn as a pivot (<see cref="PivotTotals"/>);
     /// null for any other.</summary>
     public PivotTotals? Pivot { get; set; }
+    /// <summary>Of a result by categories compared with another period and read whole: the groups that period had and this one
+    /// has not. They are no rows of the report (it lists the groups it has), but a data alert on each row reads them: each with
+    /// its measures as of no records (<see cref="ReportEngine.Nothing"/>: 0 for a count or a sum, else none), its previous values
+    /// and changes (a count's or a sum's fall of 100%). Not sent with the result.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public List<JsonObject> Gone { get; set; } = [];
 
     public IEnumerable<ResultColumn> Dimensions => Columns.Where(c => c.Role == "dimension");
     public IEnumerable<ResultColumn> Measures => Columns.Where(c => c.Role == "measure");
@@ -182,7 +188,20 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
             var prevRows = ToRows(pq, (await Execute(pq, s, ct)).Rows.Take(pq.Limit));
             var prev = new QueryResult { Columns = pq.Columns, Rows = prevRows };
             GapFill(prev, spec, prevPeriod, sc.NowUtc);
-            MergePrevious(result, prev, spec, period, prevPeriod);
+            var gone = MergePrevious(result, prev, spec, period, prevPeriod);
+            // groups the compared period had and this one has not (of a result read whole, by categories): for its data alerts
+            if (!truncated && gone.Count > 0 && result.Dimensions.Any() && !result.Dimensions.Any(d => Buckets.IsContinuous(d.Bucket)))
+            {
+                foreach (var p in gone)
+                {
+                    var row = new JsonObject();
+                    foreach (var d in result.Dimensions) row[d.Key] = p[d.Key]?.DeepClone();
+                    foreach (var m in result.Measures) row[m.Key] = Nothing(m);
+                    Change(row, p, result.Measures);
+                    result.Gone.Add(row);
+                }
+                await Label(result.Columns, result.Gone, ct);
+            }
             if (spec.Dimensions.Count > 0)
             {
                 var ptq = QueryCompiler.Compile(ds, spec, scope, ctx, prevPeriod, s.MaxRows, grandTotal: true);
@@ -522,7 +541,7 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
     }
 
     /// <summary>A measure of no records: zero for a count or a sum, else none.</summary>
-    private static JsonNode? Nothing(ResultColumn m) => m.Agg is "count" or "count_distinct" or "sum" ? JsonValue.Create(0) : null;
+    public static JsonNode? Nothing(ResultColumn m) => m.Agg is "count" or "count_distinct" or "sum" ? JsonValue.Create(0) : null;
 
     /// <summary>The subtotals of the time buckets a pivot's rows were filled with (<see cref="GapFill"/>: buckets without records,
     /// which no total of the database's is by): what their zero cells add up to, as the buckets with records have theirs.</summary>
@@ -578,8 +597,9 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         }
     }
 
-    /// <summary>Previous-period values next to current ones (m0Prev, m0Change); time buckets are aligned by position.</summary>
-    private static void MergePrevious(QueryResult cur, QueryResult prev, QuerySpec spec, Period period, Period prevPeriod)
+    /// <summary>Previous-period values next to current ones (m0Prev, m0Change); time buckets are aligned by position. Returns the
+    /// previous period's rows no current row matched.</summary>
+    private static List<JsonObject> MergePrevious(QueryResult cur, QueryResult prev, QuerySpec spec, Period period, Period prevPeriod)
     {
         var dims = cur.Dimensions.ToList();
         var ti = dims.FindIndex(c => Buckets.IsContinuous(c.Bucket));
@@ -595,11 +615,14 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         }
         var byKey = new Dictionary<string, JsonObject>();
         foreach (var r in prev.Rows) byKey.TryAdd(RowKey(r, dims, translate), r);
+        var matched = new HashSet<string>();
         foreach (var r in cur.Rows)
         {
             if (r["isOther"] is not null) continue;
-            if (byKey.TryGetValue(RowKey(r, dims), out var p)) Change(r, p, cur.Measures);
+            var key = RowKey(r, dims);
+            if (byKey.TryGetValue(key, out var p)) { Change(r, p, cur.Measures); matched.Add(key); }
             else foreach (var m in cur.Measures) { r[m.Key + "Prev"] = null; r[m.Key + "Change"] = null; }
         }
+        return [.. byKey.Where(x => !matched.Contains(x.Key)).Select(x => x.Value)];
     }
 }

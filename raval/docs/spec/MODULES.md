@@ -405,7 +405,12 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   (`condition.measure` m0…) crossing a value (`op` gt|gte|lt|lte, in the measure's own unit, a percentage as its
   ratio) or changing by at least a share against the previous period (`rise`|`fall`, the change as a ratio; the
   report needs a time range, and is compared with the previous period unless it compares with the previous year) —
-  on its total, or on each row (`on: any`, the groups of a report by categories, «سایر» left out). Checked every 15
+  on its total, or on each row (`on: any`, the groups of a report by categories, «سایر» left out; of a report compared
+  with another period, also the groups that period had and this one has not — `QueryResult.Gone`, not sent with a
+  result — so a branch that stops recording is a fall of 100%; without a comparison a group with no records in the
+  period is no row and is not checked). A count or a sum of no records is 0 for an alert (the database's sum of
+  nothing is no number), so it falls by 100% and is below any positive line; an average, minimum or maximum of
+  nothing is no number: nothing holds, and the alert's status says that the measure had no value. Checked every 15
   minutes, hour, 4 hours or day (`reports.alert.check` jobs, chained, re-queued by the reports tick) **as each
   recipient**: someone who may not open the report is not checked, and each is told only their own number (their
   row security and masks) by a `report.alert` notification (email/SMS as their preferences say) — the numbers only to

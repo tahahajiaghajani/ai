@@ -64,6 +64,66 @@ public class AlertRuleTests
         Assert.False(AlertRule.Evaluate(When("fall", 0.01), Total(5)).Holds);
     }
 
+    /// <summary>A result of one measure of that aggregation whose total is <paramref name="value"/> (null: the database's sum or
+    /// average of no records) against <paramref name="previous"/>, as the engine leaves it.</summary>
+    private static QueryResult Of(string agg, double? value, double? previous)
+    {
+        var m = new ResultColumn { Key = "m0", Label = agg == "sum" ? "مجموع مبلغ" : "میانگین مبلغ", Role = "measure", Type = "number", Agg = agg, Format = "currency" };
+        var row = new JsonObject
+        {
+            ["m0"] = value, ["m0Prev"] = previous,
+            ["m0Change"] = value is { } v && previous is { } p && p != 0 ? Math.Round((v - p) / Math.Abs(p), 4) : null,
+        };
+        return new QueryResult { Columns = [m], Rows = [row], Totals = (JsonObject)row.DeepClone() };
+    }
+
+    [Fact]
+    public void ACountOrASumOfNothingIsZero()
+    {
+        // the database's sum of no records is NULL, not 0: for an alert it is 0, as a count is — a fall to nothing is −100%
+        var none = Of("sum", null, 1_750_000_000);
+        var fall = AlertRule.Evaluate(When("fall", 0.3), none);
+        Assert.True(fall.Holds);
+        Assert.Equal(0, fall.Value);
+        var told = Assert.Single(fall.Matches);
+        Assert.Equal((0d, 1_750_000_000d, -1d), (told.Value, told.Previous!.Value, told.Change!.Value));
+        Assert.True(AlertRule.Evaluate(When("lt", 1), none).Holds);
+        Assert.True(AlertRule.Evaluate(When("lte", 0), none).Holds);
+        Assert.False(AlertRule.Evaluate(When("gt", 0), none).Holds);
+        Assert.False(AlertRule.Evaluate(When("rise", 0.1), none).Holds);
+        Assert.Null(AlertRule.Evaluate(When("lt", 1), none).Problem);
+        // nothing before nor now: no change to cross, and zero is below one
+        Assert.False(AlertRule.Evaluate(When("fall", 0.3), Of("sum", null, null)).Holds);
+        Assert.True(AlertRule.Evaluate(When("lt", 1), Of("sum", null, null)).Holds);
+        // an average of no records is no number at all: nothing holds, and the outcome says there was nothing to weigh
+        var blank = AlertRule.Evaluate(When("lt", 1), Of("avg", null, 2_000_000));
+        Assert.False(blank.Holds);
+        Assert.True(blank.Blank);
+        Assert.Null(blank.Value);
+        Assert.False(AlertRule.Evaluate(When("fall", 0.3), Of("avg", null, 2_000_000)).Holds);
+        Assert.False(AlertRule.Evaluate(When("lt", 1), none).Blank);
+    }
+
+    [Fact]
+    public void EachRowIsAlsoAGroupThatHadRecordsBeforeAndHasNoneNow()
+    {
+        // the report lists the groups it has; the compared period had Mashhad too, which has nothing now
+        var r = ByBranch(("tehran", "تهران", 23, false), ("isfahan", "اصفهان", 25, false));
+        r.Rows[0]["m0Prev"] = 20;
+        r.Rows[0]["m0Change"] = 0.15;
+        r.Rows[1]["m0Prev"] = 50;
+        r.Rows[1]["m0Change"] = -0.5;
+        r.Gone.Add(new JsonObject { ["d0"] = "mashhad", ["d0Label"] = "مشهد", ["m0"] = 0, ["m0Prev"] = 30, ["m0Change"] = -1 });
+        var fall = When("fall", 0.3, "any");
+        var outcome = AlertRule.Evaluate(fall, r);
+        Assert.Equal(["اصفهان", "مشهد"], outcome.Matches.Select(m => m.Label));
+        Assert.Equal("تعداد درخواست — اصفهان: ۲۵ (۵۰٪ کاهش)، مشهد: ۰ (۱۰۰٪ کاهش)", AlertRule.Message(fall, r, outcome));
+        // below a value, too: nothing is below one
+        Assert.Equal(["مشهد"], AlertRule.Evaluate(When("lt", 1, "any"), r).Matches.Select(m => m.Label));
+        // the total is the report's own
+        Assert.Equal(48, outcome.Value);
+    }
+
     [Fact]
     public void EachRowIsEveryGroupButTheRest()
     {
@@ -270,6 +330,60 @@ public class ReportAlertTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         var each = Assert.Single(await Told(S.Analyst, rows));
         Assert.Contains($"تهران: {Fmt.Value(tehran, "integer", null)}", each.Body);
         Assert.DoesNotContain("مشهد", each.Body);
+    }
+
+    /// <summary>
+    /// A count or a sum that falls to nothing falls by 100%, and nothing is below any positive line: a sum's alerts fire as a
+    /// count's do — on each row too, for the groups the compared period had and this one has not (no rows of the report). An
+    /// average of nothing is no number: its alert tells nobody, and says why instead of staying silent.
+    /// </summary>
+    [DbFact]
+    public async Task AMeasureThatFallsToNothingIsAlerted()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        // a period with no records yet; the period before it has some
+        var from = DateTime.UtcNow.AddDays(1);
+        var timeRange = new { from = from.ToString("o"), to = from.AddDays(30).ToString("o") };
+        Task<string> Make(string title, object measure, object[]? dimensions = null) =>
+            Report(analyst, title, new { dataset = ReportSeed.Dataset, dimensions = dimensions ?? [], measures = new[] { measure }, timeRange });
+        var count = await Make("تعداد درخواست دورهٔ آینده", new { agg = "count" });
+        var sum = await Make("مبلغ درخواست دورهٔ آینده", new { agg = "sum", field = "amount" });
+        var avg = await Make("میانگین مبلغ دورهٔ آینده", new { agg = "avg", field = "amount" });
+        var byBranch = await Make("مبلغ شعبه‌ها در دورهٔ آینده", new { agg = "sum", field = "amount" }, [new { field = "branch" }]);
+        async Task<string> Alert(string report, string op, double value, string on = "total") => (await analyst.PostJson($"/api/reports/{report}/alerts",
+            new { measure = "m0", op, value, on, recipients = new[] { new { type = "user", id = S.Analyst } } }))["id"]!.ToString();
+        var countFall = await Alert(count, "fall", 0.3);
+        var sumFall = await Alert(sum, "fall", 0.3);
+        var sumBelow = await Alert(sum, "lt", 1);
+        var eachFall = await Alert(byBranch, "fall", 0.3, "any");
+        var avgBelow = await Alert(avg, "lt", 1);
+        foreach (var id in new[] { countFall, sumFall, sumBelow, eachFall })
+            Assert.Equal(1, (await Check(id))["holding"]!.GetValue<int>());
+
+        var zero = Fmt.Value(0, "currency", null);
+        Assert.Contains("(۱۰۰٪ کاهش)", Assert.Single(await Told(S.Analyst, countFall)).Body);
+        Assert.Contains($"مجموع مبلغ وام: {zero} (۱۰۰٪ کاهش)", Assert.Single(await Told(S.Analyst, sumFall)).Body);
+        Assert.Contains($"مجموع مبلغ وام: {zero}", Assert.Single(await Told(S.Analyst, sumBelow)).Body);
+        // each branch had loans in the period before and has none now
+        var each = Assert.Single(await Told(S.Analyst, eachFall)).Body;
+        foreach (var branch in new[] { "تهران", "اصفهان", "مشهد" }) Assert.Contains($"{branch}: {zero} (۱۰۰٪ کاهش)", each);
+        // (no rows of the report itself: it lists the groups it has)
+        var spec = new QuerySpec
+        {
+            Dataset = ReportSeed.Dataset, Dimensions = [new DimensionSpec { Field = "branch" }], Measures = [new MeasureSpec { Agg = "sum", Field = "amount" }],
+            Compare = "previous_period", TimeRange = new TimeRangeSpec { From = timeRange.from, To = timeRange.to },
+        };
+        var result = await fx.Run(S.Analyst, spec);
+        Assert.Empty(result.Rows);
+        Assert.Equal(["اصفهان", "تهران", "مشهد"], result.Gone.Select(g => g["d0Label"]!.ToString()).Order());
+        Assert.All(result.Gone, g => Assert.Equal(-1, ReportEngine.Num(g["m0Change"])));
+
+        // an average of nothing is no number to weigh: nobody is told, and the alert says why
+        var blank = await Check(avgBelow);
+        Assert.Equal(0, blank["holding"]!.GetValue<int>());
+        Assert.Equal(1, blank["blank"]!.GetValue<int>());
+        Assert.Empty(await Told(S.Analyst, avgBelow));
+        Assert.Contains("مقداری نداشت", await Db.Scalar<string>("select last_error from rpt.alerts where id = @id::uuid", new { id = avgBelow }));
     }
 
     [DbFact]

@@ -50,8 +50,9 @@ public sealed record AlertInput(string? Title, string? Measure, string? Op, doub
 public sealed record AlertMatch(string? Label, double Value, double? Previous, double? Change);
 
 /// <summary>An alert on one result: whether it holds, what it holds for, the measure's total (kept as what the person last saw)
-/// and what keeps it from being checked.</summary>
-public sealed record AlertOutcome(bool Holds, IReadOnlyList<AlertMatch> Matches, double? Value, string? Problem = null);
+/// and what keeps it from being checked. <paramref name="Blank"/>: the measure had no value to weigh (an average of no records:
+/// the total, or every row, without one), so nothing could hold.</summary>
+public sealed record AlertOutcome(bool Holds, IReadOnlyList<AlertMatch> Matches, double? Value, string? Problem = null, bool Blank = false);
 
 /// <summary>
 /// The rule of a data alert (pure: shared by the store, the check and the tests): a measure of a saved report crossing a value
@@ -137,7 +138,10 @@ public static partial class AlertRule
     };
 
     /// <summary>The alert on a result as one person sees it: the measure's total (or the one row of a report without
-    /// groupings), or each row but «سایر» with its groups' labels; a change is the result's own against its comparison period.</summary>
+    /// groupings), or each row but «سایر» with its groups' labels — and the groups the compared period had and this one has not
+    /// (<see cref="QueryResult.Gone"/>); a change is the result's own against its comparison period. A count or a sum of no
+    /// records is 0 (the database's sum of nothing is no number), so falling to nothing is a fall of 100%; an average, a
+    /// minimum or a maximum of nothing is no number, and nothing holds for it.</summary>
     public static AlertOutcome Evaluate(JsonObject condition, QueryResult result)
     {
         var key = condition.Str("measure") ?? "";
@@ -146,23 +150,30 @@ public static partial class AlertRule
         if (m is null) return new(false, [], null, "سنجهٔ این هشدار در نتیجهٔ گزارش نیست.");
         if (m.Type == "date") return new(false, [], null, "سنجهٔ تاریخ برای هشدار مناسب نیست.");
         if (Num(condition["value"]) is not { } threshold) return new(false, [], null, "مقدار شرط هشدار درست نیست.");
+        var nothing = Num(ReportEngine.Nothing(m));
+        double? Value(JsonObject? row) => row is null ? null : Num(row[key]) ?? nothing;
+        var weighed = false;
         AlertMatch? Match(JsonObject? row, string? label)
         {
-            if (row is null || Num(row[key]) is not { } v) return null;
+            if (Value(row) is not { } v) return null;
+            weighed = true;
+            var previous = Num(row![key + "Prev"]);
             var change = Num(row[key + "Change"]);
-            return Holds(op, threshold, IsChange(op) ? change : v) ? new AlertMatch(label, v, Num(row[key + "Prev"]), change) : null;
+            // a sum of no records against one of some: the engine has no change of a value it read as none
+            if (change is null && Num(row[key]) is null && previous is { } b && b != 0) change = Math.Round((v - b) / Math.Abs(b), 4);
+            return Holds(op, threshold, IsChange(op) ? change : v) ? new AlertMatch(label, v, previous, change) : null;
         }
         var total = result.Totals ?? (result.Dimensions.Any() ? null : result.Rows.FirstOrDefault());
         if (condition.Str("on") == "any")
         {
             var dims = result.Dimensions.ToList();
-            var matches = result.Rows.Where(r => r["isOther"] is null)
+            var matches = result.Rows.Where(r => r["isOther"] is null).Concat(result.Gone)
                 .Select(r => Match(r, string.Join(" · ", dims.Select(d => (r[d.Key + "Label"] ?? r[d.Key])?.ToString() ?? ReportEngine.Empty))))
                 .OfType<AlertMatch>().ToList();
-            return new(matches.Count > 0, matches, Num(total?[key]));
+            return new(matches.Count > 0, matches, Value(total), Blank: !weighed);
         }
         var hit = Match(total, null);
-        return new(hit is not null, hit is null ? [] : [hit], Num(total?[key]));
+        return new(hit is not null, hit is null ? [] : [hit], Value(total), Blank: !weighed);
     }
 
     /// <summary>The condition as people read it: «تعداد درخواست بیشتر از ۲۰», «مجموع مبلغ دست‌کم ۳۰٪ کاهش نسبت به دورهٔ قبل».</summary>
@@ -442,7 +453,7 @@ public sealed class AlertCheckJob(Db db, ReportStore reports, AlertStore alerts,
         var title = a.Title ?? report.Title;
 
         var users = await ReportRecipients.Expand(db, a.Recipients, ct);
-        int told = 0, holding = 0, refused = 0, failed = 0, plain = 0;
+        int told = 0, holding = 0, refused = 0, failed = 0, plain = 0, blank = 0;
         string? lastProblem = null;
         foreach (var u in users)
         {
@@ -461,6 +472,7 @@ public sealed class AlertCheckJob(Db db, ReportStore reports, AlertStore alerts,
                 var outcome = AlertRule.Evaluate(a.Condition, result);
                 if (outcome.Problem is not null) { failed++; lastProblem = outcome.Problem; continue; }
                 if (outcome.Holds) holding++;
+                if (outcome.Blank) blank++;
                 if (!numbers) plain++;
                 var sent = await db.Tx(async (c, tx) =>
                 {
@@ -489,11 +501,16 @@ public sealed class AlertCheckJob(Db db, ReportStore reports, AlertStore alerts,
         }
         await notifier.Flush();
 
-        var counts = new JsonObject { ["told"] = told, ["holding"] = holding, ["refused"] = refused, ["failed"] = failed, ["plain"] = plain };
+        var counts = new JsonObject
+        {
+            ["told"] = told, ["holding"] = holding, ["refused"] = refused, ["failed"] = failed, ["plain"] = plain, ["blank"] = blank,
+        };
         var notes = string.Join(" ", new[]
         {
             refused > 0 ? $"{Periods.Fa(refused)} گیرنده دسترسی دیدن این گزارش را نداشت." : null,
             plain > 0 ? $"{Periods.Fa(plain)} گیرنده دسترسی «خروجی و چاپ» ندارد و هشدار را بدون عدد می‌گیرد." : null,
+            // an average (a minimum, a maximum) of no records: nothing to weigh, which is no «ok»
+            blank > 0 ? $"سنجه برای {Periods.Fa(blank)} گیرنده در این دوره مقداری نداشت و شرط سنجیده نشد." : null,
         }.OfType<string>());
         var (status, error) = users.Count == 0 ? ("failed", "این هشدار گیرندهٔ فعالی ندارد.")
             : refused == users.Count ? ("failed", "هیچ گیرنده‌ای دسترسی دیدن این گزارش را نداشت.")
