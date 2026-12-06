@@ -31,6 +31,24 @@ public class SetupUrlTests
     }
 }
 
+/// <summary>The address the server writes into what it makes (a print's verification QR): the «عمومی» settings' address,
+/// else the name setup gave it — whatever Host a request names.</summary>
+public class SiteUrlTests
+{
+    [Theory]
+    [InlineData("https://raval.bank.ir/", "raval.bank.local", 443, 80, "https://raval.bank.ir")]
+    [InlineData(" https://raval.bank.ir/raval/ ", "raval.bank.local", 443, 80, "https://raval.bank.ir/raval")]
+    [InlineData(null, "Raval.Bank.Local", 443, 80, "https://raval.bank.local")]
+    [InlineData("", "raval.bank.local", 8443, 8080, "https://raval.bank.local:8443")]
+    [InlineData(" ", "raval.bank.local", 0, 5080, "http://raval.bank.local:5080")]
+    [InlineData(null, "fe80::1", 9443, 0, "https://[fe80::1]:9443")]
+    [InlineData(null, "localhost", 0, 0, "http://localhost")]
+    [InlineData(null, "", 0, 0, "http://localhost")]
+    public void The_public_address_else_the_servers_own_name(string? publicUrl, string host, int https, int http, string expected) =>
+        Assert.Equal(expected, new Raval.Core.Settings.GeneralSettings { PublicUrl = publicUrl }
+            .SiteUrl(new Raval.App.ServerOptions { HostName = host, HttpsPort = https, HttpPort = http }));
+}
+
 public class ServiceSidTests
 {
     // the SIDs Windows documents for these services' virtual accounts ("sc showsid")

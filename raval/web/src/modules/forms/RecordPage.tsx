@@ -7,6 +7,7 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, errorMessage } from "@/app/api";
 import { allRecordPanels } from "@/app/modules";
+import { PrintMenu } from "./print/PrintMenu";
 import { PageHeader } from "@/components/PageHeader";
 import { AccessDenied, RequestAccessButton, refusedSecurable } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
@@ -141,7 +142,11 @@ export function RecordPage() {
             <>
               {!deleted && <WatchButton formId={id!} recordId={rid!} />}
               {p.edit && <Button type="primary" icon={<EditOutlined />} onClick={() => setEditing(true)}>ویرایش</Button>}
-              {!deleted && <Button icon={<PrinterOutlined />} onClick={() => window.open(`/forms/${id}/records/${rid}/print`, "_blank")}>چاپ</Button>}
+              {!deleted && (
+                <PrintMenu formId={id!} recordId={rid!} ownerId={r.ownerId} canExport={p.export}>
+                  <Button icon={<PrinterOutlined />}>چاپ</Button>
+                </PrintMenu>
+              )}
               {(p.share || p.managePermissions) && !deleted && <Button icon={<LockOutlined />} onClick={openPermissions}>دسترسی‌ها</Button>}
               {!p.managePermissions && !deleted && <RequestAccessButton securableId={r.securableId ?? v.form.securableId} compact />}
               {p.delete && (

@@ -32,6 +32,15 @@ public interface IBlobAccess
     Task<bool> CanRead(UserContext who, Guid blobId, CancellationToken ct);
 }
 
+/// <summary>Files that are exports of what a module keeps (a record's print): every read of one, whether the browser shows
+/// it or saves it, is audited as what it is (an inline read of any other file is not, a download is <c>file.downloaded</c>).
+/// Asked after an <see cref="IBlobAccess"/> allowed the read.</summary>
+public interface IBlobReadAudit
+{
+    /// <summary>Audits the read when the blob is one of the module's files and returns true; false for any other file.</summary>
+    Task<bool> Audit(UserContext who, Guid blobId, bool inline, CancellationToken ct);
+}
+
 /// <summary>
 /// Content-addressed files on disk (data\blobs\ab\cd\abcd…): identical content is stored once. Uploads stream to a
 /// temp file while hashing, are checked against the size limit and blocked extensions, optionally scanned by the

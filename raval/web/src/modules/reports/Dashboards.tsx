@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Alert, AutoComplete, Button, Card, Col, Drawer, Empty, Form, Input, Modal, Popconfirm, Row, Segmented, Select, Space, Spin, Tag, Typography, message } from "antd";
 import {
-  ArrowDownOutlined, ArrowUpOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, FileExcelOutlined, FileImageOutlined, LockOutlined,
+  ArrowDownOutlined, ArrowUpOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, FileExcelOutlined, FileImageOutlined, FilePdfOutlined, LockOutlined,
   PlusOutlined, PrinterOutlined, SaveOutlined, SettingOutlined,
 } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -267,6 +267,18 @@ export function DashboardPage() {
       setExporting(false);
     }
   };
+  // the PDF made on the server: the period and unit chosen here, every widget drawn as on the screen
+  const [pdfing, setPdfing] = useState(false);
+  const exportPdf = async () => {
+    setPdfing(true);
+    try {
+      await reportsApi.dashboardPdf(id!, input);
+    } catch (e) {
+      message.error(errorMessage(e));
+    } finally {
+      setPdfing(false);
+    }
+  };
   const reports = useQuery({ queryKey: ["reports", d?.workspaceId ?? "all", ""], queryFn: () => reportsApi.list(d?.workspaceId), enabled: editing && !!d });
 
   if (dash.isLoading) return <div className="page"><Spin /></div>;
@@ -357,7 +369,8 @@ export function DashboardPage() {
               {manage && !editing && <Button icon={<EditOutlined />} onClick={() => { setDraft(structuredClone(dash.data!)); setEditing(true); }}>ویرایش</Button>}
               {editing && <Button onClick={stopEditing}>انصراف</Button>}
               {canExport && <Button icon={<FileImageOutlined />} loading={imaging} disabled={run.isFetching} onClick={() => image(d.title)}>تصویر</Button>}
-              {canExport && <Button icon={<PrinterOutlined />} onClick={print}>چاپ / PDF</Button>}
+              {canExport && <Button icon={<FilePdfOutlined />} loading={pdfing} disabled={run.isFetching} onClick={exportPdf}>PDF</Button>}
+              {canExport && <Button icon={<PrinterOutlined />} onClick={print}>چاپ</Button>}
               {canExport && <Button icon={<FileExcelOutlined />} loading={exporting} onClick={exportExcel}>اکسل</Button>}
               {manage && !editing && <Button icon={<ClockCircleOutlined />} onClick={() => setSchedules(true)} />}
               {d.permissions.includes("manage_permissions") && !editing && <Button icon={<LockOutlined />} onClick={() => setPerm(true)} />}

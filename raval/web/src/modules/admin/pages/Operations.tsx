@@ -569,7 +569,7 @@ function General() {
     <SettingsForm section="general" title="سازمان">
       <Form.Item name="orgName" label="نام سازمان" rules={[{ required: true }]}><Input /></Form.Item>
       <Form.Item name="orgNameEn" label="نام لاتین (در برنامهٔ احراز هویت)"><Input className="ltr" /></Form.Item>
-      <Form.Item name="publicUrl" label="نشانی عمومی سامانه (در ایمیل‌ها)" rules={[{ type: "url", message: "نشانی کامل مانند https://raval.bank.local" }]}><Input className="ltr" placeholder="https://raval.bank.local" /></Form.Item>
+      <Form.Item name="publicUrl" label="نشانی عمومی سامانه (در ایمیل‌ها و QR چاپ‌ها)" rules={[{ type: "url", message: "نشانی کامل مانند https://raval.bank.local" }]}><Input className="ltr" placeholder="https://raval.bank.local" /></Form.Item>
       <Form.Item name="supportContact" label="تماس پشتیبانی"><Input /></Form.Item>
       <Form.Item name="loginMessage" label="پیام صفحهٔ ورود"><Input.TextArea rows={2} /></Form.Item>
     </SettingsForm>

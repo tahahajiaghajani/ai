@@ -105,12 +105,14 @@ public static class DbLimits
     }
 
     /// <summary>The path of a request: an export or an import when a segment of its URL says so
-    /// (<c>/api/forms/{id}/export</c>, <c>/api/admin/users/import/file</c>).</summary>
+    /// (<c>/api/forms/{id}/export</c>, <c>/api/admin/users/import/file</c>) — a PDF or a record's print reads what its Excel
+    /// file would (<c>/api/reports/{id}/pdf</c>, <c>/api/forms/{id}/records/{rid}/print</c>).</summary>
     public static DbPath PathOf(PathString path)
     {
         if (!path.StartsWithSegments("/api") || path.Value is not { } value) return DbPath.Request;
         foreach (var segment in value.Split('/', StringSplitOptions.RemoveEmptyEntries))
-            if (segment.Equals("export", StringComparison.OrdinalIgnoreCase) || segment.Equals("import", StringComparison.OrdinalIgnoreCase))
+            if (segment.Equals("export", StringComparison.OrdinalIgnoreCase) || segment.Equals("import", StringComparison.OrdinalIgnoreCase)
+                || segment.Equals("pdf", StringComparison.OrdinalIgnoreCase) || segment.Equals("print", StringComparison.OrdinalIgnoreCase))
                 return DbPath.Export;
         return DbPath.Request;
     }

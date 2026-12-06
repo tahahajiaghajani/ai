@@ -36,6 +36,7 @@ public sealed class FormsModule : IModule
         services.AddSingleton<ExcelIo>();
         services.AddSingleton<FormAi>();
         services.AddScoped<IBlobAccess, FormBlobAccess>();
+        Print.PrintEndpoints.Register(services);
         services.AddJobHandler<IndexJob>();
         services.AddJobHandler<RetitleJob>();
         services.AddScoped<ISearchRebuild, RecordSearchRebuild>();
@@ -45,6 +46,7 @@ public sealed class FormsModule : IModule
 
     public void MapEndpoints(IEndpointRouteBuilder api)
     {
+        Print.PrintEndpoints.Map(api);
         FormEndpoints.Map(api);
         CollabEndpoints.Map(api);
         BulkEndpoints.Map(api);

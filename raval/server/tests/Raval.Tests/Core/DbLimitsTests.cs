@@ -179,9 +179,11 @@ public class DbLimitsTests(TestApp app) : IClassFixture<TestApp>
     public void ExportsAndImportsAreKnownByTheirUrl()
     {
         foreach (var url in new[] { "/api/forms/1/export", "/api/forms/1/import/preview", "/api/admin/users/import/file", "/api/admin/audit/export",
-                     "/api/reports/1/export", "/api/admin/holidays/import" })
+                     "/api/reports/1/export", "/api/admin/holidays/import", "/api/reports/pdf", "/api/reports/1/pdf", "/api/dashboards/1/pdf",
+                     "/api/forms/1/records/2/print" })
             Assert.Equal(DbPath.Export, DbLimits.PathOf(new PathString(url)));
-        foreach (var url in new[] { "/api/forms/1/records", "/api/forms/exports-list", "/api/admin/audit", "/export", "/assets/import.js" })
+        foreach (var url in new[] { "/api/forms/1/records", "/api/forms/exports-list", "/api/admin/audit", "/export", "/assets/import.js",
+                     "/api/forms/1/print-templates", "/api/forms/1/records/2/prints", "/api/reports/1/printed", "/api/verify/x" })
             Assert.Equal(DbPath.Request, DbLimits.PathOf(new PathString(url)));
     }
 

@@ -385,13 +385,6 @@ public static class FormEndpoints
             var form = await Visible(forms, who, id, ct);
             return Results.Ok(new { securableId = await records.EnsureSecurable(who, form, rid, ct) });
         });
-
-        g.MapPost("/{id:guid}/records/{rid:guid}/printed", async (Guid id, Guid rid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
-        {
-            var form = await Visible(forms, who, id, ct);
-            await records.Printed(who, form, rid, ct);
-            return Results.Ok(new { ok = true });
-        });
     }
 
     // ================================================================== views

@@ -22,14 +22,15 @@ Server `Modules/Workspaces/**`, web `web/src/modules/workspaces/**`, tests `test
 - **An archived workspace is frozen until it is restored** (`WorkspaceGuard`): writes into its forms, records,
   processes and document libraries are refused with 409 `workspace_archived` and a Persian message naming it — records (save, PATCH, delete,
   restore, owner, Excel/CSV import and its preview), record comments (written, edited, deleted), the files attached to a
-  record (added or removed), links (from either end), form design and
+  record (added or removed), links (from either end), form design (its print templates too) and
   publishing, process design, publishing and archiving, decision tables, case comments and files, case starts by
   hand, by message or signal (the archived workspace's processes are not candidates), by timer and by automation, and
   in its libraries uploads (refused before the file is read; a file sent through `POST /api/documents` names the
   refusal on its line), new versions, check-out and check-in, publishing and approval, metadata, moves, summaries,
   deletes, version restore and removal, folders, the recycle bin (restore, purge), library settings and removal, and
   new libraries (`LibraryService.RequireWritable`).
-  What is the reader's own stays open: saved views, watching a record, permissions (`PermissionsPanel`); re-indexing
+  What is the reader's own stays open: saved views, watching a record, exporting and printing records (a print kept in
+  `forms.record_prints` is the log of a read, as its audit is), permissions (`PermissionsPanel`); re-indexing
   a library or a document and the recycle bin's retention purge (`docs.purge`) keep running.
   Each write asks inside its own transaction (`FormStore.RequireWritable(form, tx)`, `WorkspaceGuard.RequireWritable(tx, ids)`:
   the workspace row key-share locked until it commits; archiving takes it for update, so an archive waits for the writes
@@ -84,17 +85,49 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   unique checks, read-only/hidden fields dropped from input, calc recomputed on the server.
 - **Views:** saved list views (columns, ConditionBuilder filter, sort, group by, page size; personal/shared),
   full-text search (`search` tsvector via `core.fa_tsv`), Excel export (ClosedXML, respects permissions and
-  masking, audited) and Excel/CSV import with a column-mapping step and per-row errors, print view. The import
+  masking, audited) and Excel/CSV import with a column-mapping step and per-row errors. The import
   names people by id, username, employee number or a name no one else has; units by id, code, path («منطقه/واحد»
   or the whole path) or a unique name; groups by id or name: a name that fits several (or none) fails its row with
   a message on that field, never picks one of them.
+- **Prints** (`Modules/Forms/Print`): «چاپ» on a record is a PDF the server draws (`Core/Pdf`: Vazirmatn embedded,
+  Jalali dates, Persian digits, values as the screen shows them) by one of the form's **print templates**
+  (`forms.print_templates`, the designer's «قالب‌های چاپ», designed with «طراحی فرم و فهرست», audited
+  `form.print_template_created|updated|deleted`, at most one default; without one, the record's title and every field
+  the reader sees): headings and text with `{{key}}` placeholders (fields and the values of `PrintLayout.SystemKeys` ↔
+  the web's `PRINT_SYSTEM`: `$number`, `$title`, `$status`, `$createdAt`, `$today`, `$printedBy` …), fields (some, or all
+  the reader sees: sections as headings, grids as tables, images drawn, a value longer than a table's row holds on a page
+  — fewer lines on a landscape one — whole as paragraphs under its label), a block repeated over a grid's rows (a table of
+  its columns, or a paragraph per row with `{{column}}` and `{{$index}}`), rules and up to four signature boxes. The
+  pictures of image and signature fields are the record's own JPEG or PNG files of at most 8 MB, at most 24 of them
+  within 48 million decoded pixels and 48 MB of picture data per print (`RecordPrints.MaxImagesPixels`/`MaxImagesData`;
+  past either a picture is named by its file): `PdfImage` inflates a PNG only as far as the picture it declares needs and
+  decodes it a row at a time, so a small file cannot make the server inflate gigabytes. A saved
+  template is checked block by block (422 keyed `name`, `blocks[2].text` …); its preview draws labels in place of
+  values (no record, nothing kept). A print shows what the person printing may read — fields hidden for them left out,
+  sensitive values masked without «دیدن داده‌های حساس» — and needs «خروجی و چاپ» on the record or owning it; a record of
+  an archived workspace prints too (a print is a read: it changes nothing there), its templates are frozen with its forms
+  (409 `workspace_archived`). Every print is kept with the record (`forms.record_prints`: the file, the record
+  version, the fields shown and those masked) and audited `record.printed`; its file goes later only to those who may
+  print the record and see everything it shows (`PrintBlobAccess`; every read of it, shown in the browser or saved, audited
+  `record.print_downloaded` on the record by `PrintReadAudit`), a print of an earlier version of the record only to
+  those who may read its history («مشاهدهٔ نسخه‌ها», or owning it, as on the record page). Its **QR** and footer link
+  open `/verify/{token}`: the print's id and the start of an HMAC of the record version (form, record, version, form version, number, status,
+  data) under a key derived from `security.masterKey` (`PrintSeal`; without the key printing answers 503
+  `no_master_key`), so whoever holds the paper learns, without signing in, whether this server printed it, of which
+  form, record number and version, when, and whether the record changed or was deleted since — never a value. The QR
+  carries the «عمومی» settings' address (`PublicUrl`), else the name setup gave the server (`server.hostName` with its
+  HTTPS port, else its HTTP one: `GeneralSettings.SiteUrl`) — never the Host a request names, which its sender chooses.
 - **Indexes:** fields marked `indexed` get an expression index (`create index concurrently if not exists … on
   forms.records ((data->>'key')) where form_id = '…'`) created by a job on publish.
 - **API** (`/api/forms`): forms CRUD + publish + versions, `GET /api/forms/{id}/schema?version=`,
   records `/api/forms/{id}/records` (list with `filter` condition JSON, `q`, `sort`, `page`), record CRUD,
-  history, comments, export, import, ai/generate, ai/extract.
-- **Web:** workspace tab «فرم‌ها و فهرست‌ها», designer page, form fill page (`/forms/:key/new`), records list page
-  with views, record page (data, history, comments, permissions), nav item «فرم‌های من» (work).
+  history, comments, export, import, ai/generate, ai/extract; prints `POST …/records/{rid}/print` (`{templateId?}` →
+  the PDF) and `GET …/records/{rid}/prints`, templates `/api/forms/{id}/print-templates` (CRUD, `POST …/preview`), and
+  `GET /api/verify/{token}` without sign-in.
+- **Web:** workspace tab «فرم‌ها و فهرست‌ها», designer page (tab «قالب‌های چاپ»), form fill page (`/forms/:key/new`),
+  records list page with views, record page (data, history, comments, permissions, «چاپ» with the templates and
+  «چاپ‌های پیشین»), nav item «فرم‌های من» (work), and `/verify/:token` outside the sign-in and the shell (a module's
+  `publicRoutes`).
 
 ## 2. Process engine & Kartable — owner: process
 Server `Modules/Process/**`, web `web/src/modules/process/**`, tests `tests/Raval.Tests/Process/`.
@@ -694,7 +727,7 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   change against «سال قبل» on a report compared with the previous year, an amount of a million or more in millions or
   billions), both sides checked against `tests/Reports/alert-cases.json`.
 - **Exports, prints and images:** one rule for every way a report's data leaves the screen — Excel, scheduled
-  delivery, a data alert's numbers, the browser's print/PDF and PNG: «خروجی و چاپ» (`ExportData`) on the saved report or dashboard and on
+  delivery, a data alert's numbers, the server's PDF, the browser's print and PNG: «خروجی و چاپ» (`ExportData`) on the saved report or dashboard and on
   its data (a dataset's `Scope.CanExport`; a dashboard widget as a sheet of the dashboard's Excel file). Every
   output (`/query`, `/nl`, `/{id}/run`, each dashboard widget) carries `canExport`, and a dashboard run its own;
   the web offers no print, PDF, PNG or Excel without it and prints such a card as a notice only. A print or image
@@ -708,6 +741,25 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   on a canvas at twice its size. It shows what the print shows (`.rpt-snapshot` in `reports.css`): no controls, no
   pager, and a widget whose data may not leave the screen as its notice. A dashboard's print and image carry its
   title, period, unit and date (`.rpt-print-title`).
+  A **PDF** («PDF» beside «چاپ» and «اکسل») is drawn by the server (`ReportPdf` on `Core/Pdf`: no browser, Office or
+  library of others draws it; HarfBuzz shapes the Persian text, the bundled Vazirmatn is embedded, and the text reads
+  back — copied, searched, PdfPig — in its logical order): `POST /api/reports/pdf` (`{spec, title?}`, drawn as
+  `spec.chart`), `GET /api/reports/{id}/pdf?chart=` (the chart on screen, else the saved one) and
+  `GET|POST /api/dashboards/{id}/pdf` (POST with the run's body: the period and unit the viewer chose; GET the saved
+  ones), each by its Excel file's rule (403 «خروجی و چاپ», 404 for a report one may not open) and audited as it is
+  (`report.exported` / `dashboard.exported` with `format: pdf`). It is what the reader may see — their rows, masks and
+  totals, never anyone else's. Every page is headed with the organisation's name and logo («عمومی» settings), the
+  title, «دوره:» and «تهیه‌شده در» with the Tehran time in Jalali, and ends with «تهیه‌شده برای» the reader and «صفحهٔ n
+  از N»; numbers read as on screen (the web's formats, Persian digits). A report is its chart as the web draws it —
+  bar/column (grouped or stacked), horizontal bar, line, area, pie and donut (eight slices, the rest «سایر»), funnel,
+  KPI tiles, gauge (its share as a bar); any other chart (treemap, map, …) as its table alone —, its rows with «جمع کل»
+  (the database's totals; at most 1,000 rows, with a note that the Excel file has all; a page turned sideways for more
+  than seven columns — a chart then takes at most what that page holds under its heading, a horizontal bar chart of many
+  groups with thinner bars) and its summary; a dashboard is its description, its widgets in order (a KPI widget as its
+  tiles) and its text blocks. A **scheduled delivery** sends an Excel file or a PDF of each recipient's own result
+  (`format` xlsx|pdf on the schedule, xlsx by default; «فایل ارسالی»): the very file that recipient takes from the
+  report or dashboard themselves (`ReportStore.DashboardSheets` makes both for a dashboard: its saved filters, its text
+  blocks and KPI tiles; a dashboard of text blocks alone is delivered too), and its audit names the format.
 - **Analytics (real data, no LLM needed):** process mining from `bpm.activity_log` (directly-follows graph with
   frequency/performance, variants, rework/loops, handovers between people/units, bottlenecks, conformance against
   the model's flows); forecasting (Holt-Winters/ETS with intervals) of case and task volumes; **SLA-breach risk**

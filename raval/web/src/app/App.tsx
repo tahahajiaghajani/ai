@@ -4,7 +4,7 @@ import { App as AntApp, ConfigProvider } from "antd";
 import { createBrowserRouter, RouterProvider } from "react-router";
 import { AuthProvider } from "./auth";
 import { AppShell } from "./AppShell";
-import { allRoutes } from "./modules";
+import { allPublicRoutes, allRoutes } from "./modules";
 import { NotFound } from "@/components/NotFound";
 import { persianPagerDigits } from "./pager";
 import { appConfig } from "./theme";
@@ -16,9 +16,11 @@ const queryClient = new QueryClient({
 });
 
 const router = createBrowserRouter([
+  // pages for anyone, signed in or not (a printed record's verification): no sign-in, no shell
+  ...allPublicRoutes(),
   {
     path: "/",
-    element: <AppShell />,
+    element: <AuthProvider><AppShell /></AuthProvider>,
     children: [...allRoutes(), { path: "*", element: <NotFound /> }],
   },
 ]);
@@ -30,9 +32,7 @@ export function App() {
     <ConfigProvider {...appConfig}>
       <AntApp>
         <QueryClientProvider client={queryClient}>
-          <AuthProvider>
-            <RouterProvider router={router} />
-          </AuthProvider>
+          <RouterProvider router={router} />
         </QueryClientProvider>
       </AntApp>
     </ConfigProvider>

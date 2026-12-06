@@ -23,6 +23,7 @@ import { ReportChart, ResultTable, type OnPoint } from "./charts/ReportChart";
 import { GoalEditor } from "./GoalEditor";
 import { SeriesEditor } from "./SeriesEditor";
 import { measuresKey } from "./visual";
+import { FilePdfOutlined } from "@ant-design/icons";
 
 /** The measure choice of a chart that draws every measure (on two axes for two units). */
 const ALL = "*";
@@ -261,8 +262,8 @@ const UNAVAILABLE = "جزئیات این گزارش در دسترس نیست.";
 
 /**
  * A report result: chart (any fitting type), narrative, data table, and exports — a PNG of the whole card as its print
- * shows it (charts/snapshot.ts), PDF through the browser's print, Excel from the server (the saved report's own export,
- * or the ad-hoc spec). Exports are offered only when the output may leave the screen (`canExport`); a print or image is
+ * shows it (charts/snapshot.ts), the browser's print, a PDF and an Excel file from the server (the saved report's own, or
+ * the ad-hoc spec's; the PDF drawn as on the screen). Exports are offered only when the output may leave the screen (`canExport`); a print or image is
  * allowed and audited by the server first, and without the right the card prints as a notice only. The measures' goals
  * (`visual.goals`) colour the tiles, the gauge and the table's cells; whoever may change the visual sets them («هدف»). A
  * bar, line or area chart of one grouping draws every measure — two units on two value axes — each as bars or a line
@@ -369,6 +370,15 @@ function OutputView({ output, title, visual, onVisualChange, reportId, height, t
       message.error(errorMessage(e));
     }
   };
+  // made on the server, as drawn here (its chart, rows, totals and summary)
+  const exportPdf = async () => {
+    try {
+      if (reportId) await reportsApi.reportPdf(reportId, type);
+      else await reportsApi.pdf({ ...output.spec, chart: type }, title);
+    } catch (e) {
+      message.error(errorMessage(e));
+    }
+  };
   const exportExcel = async () => {
     try {
       // as drawn: a pivot's file keeps its layout
@@ -421,7 +431,8 @@ function OutputView({ output, title, visual, onVisualChange, reportId, height, t
                 menu={{
                   items: [
                     { key: "png", icon: <FileImageOutlined />, label: "تصویر (PNG)", onClick: exportPng },
-                    { key: "pdf", icon: <PrinterOutlined />, label: "چاپ / PDF", onClick: print },
+                    { key: "pdf", icon: <FilePdfOutlined />, label: "PDF", onClick: exportPdf },
+                    { key: "print", icon: <PrinterOutlined />, label: "چاپ", onClick: print },
                     { key: "xlsx", icon: <FileExcelOutlined />, label: "اکسل", onClick: exportExcel },
                   ],
                 }}

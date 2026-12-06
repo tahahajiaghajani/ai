@@ -87,7 +87,7 @@ describe("a scheduled delivery's email", () => {
     expect(drawer().querySelector(".ant-list-item")!.textContent).not.toContain("پیوست ایمیل");
     const body = await toggleAttach(calls);
     expect(body).toEqual({
-      title: null, enabled: true, attach: true, schedule: { every: "day", at: "07:00" },
+      title: null, format: "xlsx", enabled: true, attach: true, schedule: { every: "day", at: "07:00" },
       recipients: [{ type: "user", id: "u1", name: "خواننده" }],
     });
     await page.unmount();

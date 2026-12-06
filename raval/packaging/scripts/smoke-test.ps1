@@ -4,8 +4,8 @@
 # reachable). Then:
 #   1. silent install -> services RavalDB and Raval running as their virtual accounts -> /api/health over HTTP and HTTPS
 #      (the certificate names the host) -> HTTP redirects to HTTPS -> /api/meta firstRun -> the first administrator with
-#      the token of setup-url.txt -> sign-in -> a workspace -> raval status / backup / models list -> the administrator
-#      moves HTTP to another port with `raval setup`
+#      the token of setup-url.txt -> sign-in -> a workspace -> a report as PDF -> raval status / backup / models list ->
+#      the administrator moves HTTP to another port with `raval setup`
 #   2. RavalDB is first turned into what older versions registered (pg_ctl runservice), then the same installer again:
 #      an upgrade in place keeps ports (also the one `raval setup` changed), secrets and data and makes RavalDB
 #      raval.exe db-service again; then PostgreSQL's server process is killed: alone, alone while one of its children is
@@ -624,6 +624,21 @@ try {
     if (-not ($list | Where-Object { $_.key -eq 'smoke' })) { Fail 'the new workspace is not listed' }
     Write-Log "workspace $($ws.id) created"
     if ((Get-Config).security.PSObject.Properties['setupToken']) { Fail 'raval.json still holds the setup token after the first administrator' }
+
+    Write-Step 'a report as PDF, drawn by raval.exe (libHarfBuzzSharp.dll and the embedded Vazirmatn: no browser, no Office)'
+    $pdfFile = Join-Path $Logs 'report.pdf'
+    $pdfBody = @{ spec = @{ dataset = 'users'; measures = @(@{ agg = 'count' }) }; title = 'کاربران سامانه' } | ConvertTo-Json -Depth 5 -Compress
+    try {
+        Invoke-WebRequest -Uri "$($script:base)/api/reports/pdf" -Method POST -SkipCertificateCheck -WebSession $s -Headers @{ 'X-Raval-Request' = '1' } `
+            -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($pdfBody)) -TimeoutSec 60 -OutFile $pdfFile | Out-Null
+    } catch {
+        $details = if ($_.ErrorDetails) { $_.ErrorDetails.Message } else { '' }
+        Show-Logs
+        Fail "POST /api/reports/pdf failed: $($_.Exception.Message) $details"
+    }
+    $pdfBytes = [IO.File]::ReadAllBytes($pdfFile)
+    if ($pdfBytes.Length -lt 1000 -or [Text.Encoding]::ASCII.GetString($pdfBytes, 0, 5) -ne '%PDF-') { Fail "POST /api/reports/pdf answered no PDF ($($pdfBytes.Length) bytes)" }
+    Write-Log "report PDF: $([math]::Round($pdfBytes.Length / 1KB)) KB"
 
     Write-Step 'raval status, backup, models'
     Invoke-Raval @('status') | Out-Null

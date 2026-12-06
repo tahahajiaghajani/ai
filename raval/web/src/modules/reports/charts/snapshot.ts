@@ -16,7 +16,7 @@ const XHTML_NS = "http://www.w3.org/1999/xhtml";
 export const SNAPSHOT_CLASS = "rpt-snapshot";
 
 /** What a browser that cannot draw the copy says (an old one, or one that will not read the canvas back). */
-export const NOT_DRAWN = "این مرورگر تصویر را نساخت؛ از «چاپ / PDF» استفاده کنید.";
+export const NOT_DRAWN = "این مرورگر تصویر را نساخت؛ از «PDF» استفاده کنید.";
 
 export interface SnapshotOptions {
   /** Image pixels per CSS pixel: 2 keeps text sharp on paper and on a 100% office screen. */

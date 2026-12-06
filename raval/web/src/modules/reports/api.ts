@@ -375,6 +375,9 @@ export interface DashboardRun {
 /** A print (the browser's print or PDF) or an image (PNG). */
 export type PrintFormat = "print" | "png";
 
+/** The file a scheduled delivery sends. */
+export type ScheduleFormat = "xlsx" | "pdf";
+
 export interface Schedule {
   id: string;
   reportId?: string;
@@ -384,6 +387,8 @@ export interface Schedule {
   /** the file goes with the email (as the administrator's policy allows); else the email links to it */
   attach?: boolean;
   enabled: boolean;
+  /** the file each recipient gets: an Excel workbook (the default) or a PDF */
+  format?: ScheduleFormat;
   lastRunAt?: string;
   nextRunAt?: string;
   title?: string;
@@ -492,6 +497,14 @@ export const reportsApi = {
   printed: (spec: QuerySpec, title: string | undefined, format: PrintFormat) => api.post("/reports/printed", { spec, title, format }),
   reportPrinted: (id: string, format: PrintFormat) => api.post(`/reports/${id}/printed`, { format }),
   dashboardPrinted: (id: string, format: PrintFormat, widgetId?: string) => api.post(`/dashboards/${id}/printed`, { format, widgetId }),
+  // PDF files made on the server (charts, rows, totals and summary), with the Excel file's right and audit
+  /** an ad-hoc result as drawn on the screen */
+  pdf: (spec: QuerySpec, title?: string) => downloadPost("/reports/pdf", { spec, title }, "report.pdf"),
+  /** a saved report, drawn as on the screen (`chart`), else as saved */
+  reportPdf: (id: string, chart?: string) =>
+    download("GET", `/reports/${id}/pdf${chart ? `?chart=${encodeURIComponent(chart)}` : ""}`, undefined, "report.pdf"),
+  /** a dashboard with the run-time period and filters the viewer sees, its text blocks in their places */
+  dashboardPdf: (id: string, input?: DashboardInput) => downloadPost(`/dashboards/${id}/pdf`, input ?? {}, "dashboard.pdf"),
 };
 
 /** Run-time choices of a dashboard's viewer (its period and global filters), for its run and its Excel file alike. */

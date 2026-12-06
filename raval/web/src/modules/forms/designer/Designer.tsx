@@ -19,6 +19,7 @@ import { flattenFields, type Component, type ContainerType, type FieldType, type
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { can, conditionFields, useFormDetail, useFormFields, type LintIssue } from "../api";
+import { PrintTemplates } from "../print/PrintTemplates";
 import { CanvasList, Palette, typeLabel } from "./Canvas";
 import { quickLint } from "./lint";
 import { Properties } from "./Properties";
@@ -235,6 +236,7 @@ export function DesignerPage() {
                 },
                 { key: "preview", label: <span><EyeOutlined /> پیش‌نمایش</span>, children: <Preview schema={s} formId={id!} /> },
                 { key: "json", label: "JSON", children: <JsonView schema={s} onApply={(next) => { change(next); setSelected(null); }} /> },
+                { key: "print", label: "قالب‌های چاپ", children: <PrintTemplates formId={id!} schema={s} /> },
               ]} />
             </Card>
           </Col>

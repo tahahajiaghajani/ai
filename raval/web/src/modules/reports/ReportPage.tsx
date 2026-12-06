@@ -20,11 +20,11 @@ import { realignVisual } from "./visual";
 const WEEKDAYS = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه"];
 const STATUS: Record<string, { label: string; color: string }> = { ok: { label: "ارسال شد", color: "green" }, failed: { label: "ناموفق", color: "red" }, skipped: { label: "رد شد", color: "default" } };
 
-/** The Excel file a scheduled delivery sent the person (the notification links to the report or dashboard with ?file=). */
+/** The file (Excel or PDF) a scheduled delivery sent the person (the notification links to the report or dashboard with ?file=). */
 export function DeliveredFile({ file }: { file: string | null }) {
   if (!file) return null;
   return (
-    <Alert className="no-print" type="success" showIcon style={{ marginBottom: 12 }} title="فایل اکسل ارسال‌شده برای شما آماده است."
+    <Alert className="no-print" type="success" showIcon style={{ marginBottom: 12 }} title="فایل ارسال‌شده برای شما آماده است."
       action={<a href={api.fileUrl(file, true)}><Button size="small" type="primary">دریافت</Button></a>} />
   );
 }
@@ -46,6 +46,7 @@ export function SchedulesDrawer({ open, onClose, reportId, dashboardId }: { open
   const save = async (v: any) => {
     const body = {
       title: v.title || null,
+      format: v.format ?? "xlsx",
       enabled: v.enabled,
       attach: !!v.attach,
       schedule: { every: v.every, at: v.at, weekday: v.weekday, jalaliDay: v.jalaliDay },
@@ -66,14 +67,18 @@ export function SchedulesDrawer({ open, onClose, reportId, dashboardId }: { open
   const startEdit = (s: Schedule | "new") => {
     setEditing(s);
     form.setFieldsValue(s === "new"
-      ? { every: "week", at: "08:00", weekday: 0, jalaliDay: 1, enabled: true, attach: false, recipients: [], title: "" }
-      : { ...s.schedule, enabled: s.enabled, attach: !!s.attach, title: s.title, recipients: s.recipients.map((r) => ({ type: r.type, id: r.id, name: r.name ?? r.id })) });
+      ? { every: "week", at: "08:00", weekday: 0, jalaliDay: 1, format: "xlsx", enabled: true, attach: false, recipients: [], title: "" }
+      : { ...s.schedule, format: s.format ?? "xlsx", enabled: s.enabled, attach: !!s.attach, title: s.title,
+          recipients: s.recipients.map((r) => ({ type: r.type, id: r.id, name: r.name ?? r.id })) });
   };
   return (
     <Drawer title="ارسال زمان‌بندی‌شده" open={open} onClose={onClose} size="large" destroyOnHidden>
       {editing ? (
         <Form form={form} layout="vertical" onFinish={save}>
           <Form.Item name="title" label="عنوان (اختیاری)"><Input /></Form.Item>
+          <Form.Item name="format" label="فایل ارسالی">
+            <Select style={{ width: 120 }} options={[{ value: "xlsx", label: "اکسل" }, { value: "pdf", label: "PDF" }]} />
+          </Form.Item>
           <Space wrap>
             <Form.Item name="every" label="هر" rules={[{ required: true }]}>
               <Select style={{ width: 120 }} options={[{ value: "day", label: "روز" }, { value: "week", label: "هفته" }, { value: "month", label: "ماه" }]} />
@@ -125,7 +130,7 @@ export function SchedulesDrawer({ open, onClose, reportId, dashboardId }: { open
                   title={<Space>{s.title ?? s.when}{!s.enabled && <Tag>غیرفعال</Tag>}{s.attach && <Tag>پیوست ایمیل</Tag>}{s.lastStatus && <Tag color={STATUS[s.lastStatus]?.color}>{STATUS[s.lastStatus]?.label ?? s.lastStatus}</Tag>}</Space>}
                   description={
                     <>
-                      <div>{s.when} · {s.recipients.map((r) => r.name ?? r.id).join("، ")}</div>
+                      <div>{s.when} · {s.format === "pdf" ? "PDF" : "اکسل"} · {s.recipients.map((r) => r.name ?? r.id).join("، ")}</div>
                       {s.nextRunAt && <div className="muted">ارسال بعدی: {formatJalali(s.nextRunAt, true)}</div>}
                       {s.lastError && <Typography.Text type="danger" style={{ fontSize: 12 }}>{s.lastError}</Typography.Text>}
                     </>

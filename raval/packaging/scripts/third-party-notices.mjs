@@ -3,7 +3,8 @@
 //
 //   node third-party-notices.mjs server --assets <server\src\Raval.Server\obj\project.assets.json> --out <licenses> [--runtime]
 //     The NuGet packages compiled into raval.exe (the assets file after `dotnet publish -r win-x64`): server-packages.txt
-//     with each package's version, licence, copyright line, licence text and the notices it carries; with --runtime
+//     with each package's version, licence, copyright line, licence text and the notices it carries, and the files of
+//     others built into raval.exe as resources (notices.json 'embedded': the fonts of its PDF files); with --runtime
 //     also the licence and third-party notices of the .NET runtime packs inside the self-contained raval.exe (dotnet\).
 //   node third-party-notices.mjs web --lock <web\package-lock.json> --out <licenses>
 //     The npm packages of the web app (production dependencies of the lockfile) with the licence and NOTICE files they
@@ -248,6 +249,7 @@ function server(opts, problems) {
     }
     if (packages.length === 0) problems.push(`${opts.assets} (${target}) lists no package that is published`);
     packages.sort((a, b) => a.name.localeCompare(b.name, 'en'));
+    const embedded = embeddedFiles(assets, problems);
 
     const lines = [
         `${opts.product} - the NuGet packages compiled into raval.exe and their licences`,
@@ -257,14 +259,44 @@ function server(opts, problems) {
         ...packages.map((p) => pad(p.name, 45) + pad(p.version, 12) + pad(p.licence || '?', 16) + (p.copyright ? copyrightLine(p.copyright) : (p.authors ? `authors: ${p.authors}` : ''))),
         '',
     ];
+    if (embedded.length > 0) lines.push('Files of others built into raval.exe:', ...embedded.map((e) => `  ${e.file}: ${e.name}, ${e.licence}`), '');
     if (runtime.length > 0) {
         lines.push(`The .NET runtime inside raval.exe (self-contained) and its third-party notices:`);
         for (const r of runtime) lines.push(`  ${r.name} ${r.version}: ${r.licence}, ${r.notices}`);
         lines.push('');
     }
     for (const p of packages) renderPackage(lines, p);
+    for (const e of embedded)
+        lines.push(RULE, `${e.file} - ${e.name}`, `Version: ${e.version}`, `Licence: ${e.licence}`, `Source: ${e.source}`, '', copyrightLine(e.copyright), '', e.text, '');
     renderShared(lines, packages);
     return { files: [{ file: 'server-packages.txt', lines }, ...outputs.map((o) => ({ file: o.file, text: o.text }))], count: packages.length, runtime: runtime.length };
+}
+
+/**
+ * The files of others compiled into raval.exe as resources (notices.json 'embedded', keyed by their path in the server project
+ * the assets file was restored for), each with its source, licence, copyright line and licence text. A listed file that is
+ * missing, one without its text, and a font in Resources/Fonts that is not listed are problems. An assets file of no project
+ * (a test's) has none.
+ */
+function embeddedFiles(assets, problems) {
+    const projectPath = assets.project?.restore?.projectPath;
+    if (!projectPath) return [];
+    const projectDir = path.dirname(projectPath);
+    const listed = curated.embedded || {};
+    const files = [];
+    for (const [file, e] of Object.entries(listed)) {
+        if (!fs.existsSync(path.join(projectDir, ...file.split('/')))) problems.push(`${file}: listed in notices.json 'embedded' but not in ${projectDir}`);
+        for (const key of ['name', 'version', 'licence', 'copyright', 'source', 'text'])
+            if (!e[key]) problems.push(`${file}: notices.json gives it no '${key}'`);
+        const text = e.text && fs.existsSync(path.join(dataDir, e.text)) ? read(path.join(dataDir, e.text)).trim() : null;
+        if (e.text && text === null) problems.push(`${file}: its licence text packaging/licenses/${e.text} is missing`);
+        files.push({ ...e, file, copyright: e.copyright || '', text: text ?? '' });
+    }
+    const fonts = path.join(projectDir, 'Resources', 'Fonts');
+    if (fs.existsSync(fonts))
+        for (const f of filesIn(fonts))
+            if (!listed[`Resources/Fonts/${f}`]) problems.push(`Resources/Fonts/${f}: a font without its source and licence in notices.json 'embedded'`);
+    return files;
 }
 
 // ----- npm packages of the web app ------------------------------------------------------------------------------------
