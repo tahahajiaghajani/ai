@@ -348,6 +348,12 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
   نسخه‌ای از فرم که این رکورد با آن ثبت شده است وجود ندارد.»).
 - **`$resolvedAt`** (`forms.records.resolved_at`, «تاریخ انجام»): set when the status enters a «انجام‌شده» status,
   cleared when it leaves the category; a system field of lists, RQL, views, exports, conditions and automation.
+  Publishing a version that changes what decides it (the status field, its statuses and their categories, the initial
+  status; the workflow added or removed) brings the form's records in line in the publishing transaction
+  (`RecordWorkflow.Realign`): a record in a «انجام‌شده» status (a stored empty or unknown status read as the initial one)
+  without a date gets the time its status field last changed (its latest history row), one outside the category loses
+  its date — every record, for a version without a workflow (with the workflow back, the dates come back from the
+  history) — and one in line keeps it; the `form.published` audit event counts them (`resolvedAtRealigned`).
 - **Who reads the definition:** the schema served to people who do not design the form (without ManageLists: the
   fill page `GET /api/forms/by-key/{key}`, `GET /api/forms/{id}` and `…/schema`, the record page, and the definitions
   `IFormRecords.GetForm/GetFormByKey` give other modules — a process's start and task forms) goes through

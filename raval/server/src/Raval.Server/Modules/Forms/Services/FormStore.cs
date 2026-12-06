@@ -262,6 +262,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         if (flow.Count > 0)
             throw new ApiException(422, "lint", "طرح فرم خطا دارد و منتشر نمی‌شود.") { Errors = new Dictionary<string, string[]> { [WorkflowLinter.Key] = [.. flow.Distinct()] } };
         var version = 0;
+        var realigned = 0;
         await db.Tx(async (c, tx) =>
         {
             await RequireWritable(form, tx, ct);
@@ -273,12 +274,15 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
                 update forms.forms set status = 'published', current_version = @version, settings = @settings, updated_at = now() where id = @id
                 """, new { id, version, settings = new Jsonb(settings) }, ct));
             foreach (var hook in workflowActions) await hook.Sync(tx, who, id, schema, ct);
+            // $resolvedAt of the records follows the statuses and categories this version gives them
+            realigned = await RecordWorkflow.Realign(tx, id, previous?.Workflow, parsed.Workflow, ct);
             var hadIndexes = await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from forms.field_indexes where form_id = @id)", new { id }, ct));
             if (hadIndexes || parsed.Fields.Any(f => f.Indexed))
                 await queue.Enqueue(Lanes.System, IndexJob.KindName, new { formId = id }, new EnqueueOptions(DedupeKey: $"forms.index:{id}", MaxAttempts: 3), tx, ct);
             if (restricts)
                 await queue.Enqueue(Lanes.System, RetitleJob.KindName, new { formId = id }, new EnqueueOptions(DedupeKey: $"forms.retitle:{id}:{version}", MaxAttempts: 3), tx, ct);
-            await audit.Write(who, "form.published", "form", id.ToString(), new { key = form.Key, version, note }, form.WorkspaceId, tx, ct);
+            await audit.Write(who, "form.published", "form", id.ToString(), new { key = form.Key, version, note, resolvedAtRealigned = realigned },
+                form.WorkspaceId, tx, ct);
         }, ct);
         return version;
     }

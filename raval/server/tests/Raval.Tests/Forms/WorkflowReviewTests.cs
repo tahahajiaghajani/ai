@@ -445,4 +445,69 @@ public class WorkflowReviewTests(AutomationTestApp app) : IClassFixture<Automati
         Assert.Equal(("pending", "registered"), (Str((await Change(pending))["from"]), Str((await Change(pending))["fromStatus"])));
         Assert.Null((await Change(fresh))["fromStatus"]);
     }
+
+    // ------------------------------------------------------------------------------------------ 8. $resolvedAt at publish
+
+    private async Task<DateTime?> ResolvedAt(Guid record) =>
+        await app.Database.Db.Scalar<DateTime?>("select resolved_at from forms.records where id = @record", new { record });
+
+    /// <summary>When the record's status field last changed (its latest history row naming it).</summary>
+    private async Task<DateTime> StatusSetAt(Guid record) => await app.Database.Db.Scalar<DateTime>(
+        "select max(changed_at) from forms.record_history where record_id = @record and jsonb_exists(changes, 'state')", new { record });
+
+    [DbFact]
+    public async Task PublishingBringsTheResolvedDatesInLineWithTheWorkflow()
+    {
+        var w = await World();
+        var approvers = await app.CreateGroup("تأییدکنندگان " + Guid.NewGuid().ToString("N")[..6], w.DesignerId);
+        var workflow = JsonNode.Parse(Schema(approvers))!;
+        var none = workflow.DeepClone().AsObject();
+        none.Remove("workflow");
+        // version 1 without a workflow: a record already «تأییدشده» (its note changed afterwards) and one «در بررسی»
+        var form = await FormsKit.Form(w.Admin, w.Workspace, $"wfa_{Guid.NewGuid().ToString("N")[..8]}", none.ToJsonString());
+        var done = await AutomationWorld.Record(w.Clerk, form, new { title = "تأییدشده پیش از گردش کار", amount = 10, state = "approved" });
+        await AutomationWorld.Update(w.Clerk, form, done, new { note = "بعدتر" });
+        var open = await AutomationWorld.Record(w.Clerk, form, new { title = "در بررسی", amount = 10, state = "review" });
+        var approvedAt = await StatusSetAt(done);
+        Assert.True(approvedAt < await app.Database.Db.Scalar<DateTime>("select updated_at from forms.records where id = @done", new { done }));
+
+        // version 2 adds the workflow: the approved record is resolved since its status was set, the one under review is not
+        await Republish(w.Admin, form, workflow);
+        Assert.Equal(approvedAt, await ResolvedAt(done));
+        Assert.Null(await ResolvedAt(open));
+        var unresolved = (await FormsKit.List(w.Clerk, form, new { rql = "$resolvedAt is empty" }))["items"]!.AsArray().Select(i => Str(i!["id"])).ToList();
+        Assert.Equal([open.ToString()], unresolved);
+        var rejected = await AutomationWorld.Record(w.Clerk, form, new { title = "ردشده", amount = 10 });
+        await AutomationWorld.Update(w.Clerk, form, rejected, new { state = "review" });
+        await AutomationWorld.Update(w.Clerk, form, rejected, new { state = "rejected", note = "نه" });
+        Assert.NotNull(await ResolvedAt(rejected));
+
+        // version 3: «ردشده» is no longer done, «در بررسی» is — the records follow, the publish's audit event counts them
+        var v3 = workflow.DeepClone();
+        foreach (var s in v3["workflow"]!["statuses"]!.AsArray())
+        {
+            if (Str(s!["value"]) == "rejected") s["category"] = "doing";
+            if (Str(s["value"]) == "review") s["category"] = "done";
+        }
+        await Republish(w.Admin, form, v3);
+        Assert.Null(await ResolvedAt(rejected));
+        var reviewedAt = await StatusSetAt(open);
+        Assert.Equal(reviewedAt, await ResolvedAt(open));
+        Assert.Equal(approvedAt, await ResolvedAt(done));
+        Assert.Equal(2, await app.Database.Db.Scalar<int>("""
+            select (details ->> 'resolvedAtRealigned')::int from core.audit_log
+            where action = 'form.published' and object_id = @form order by id desc limit 1
+            """, new { form = form.ToString() }));
+        // approving it moves it within the category: it keeps the date it entered it with
+        await AutomationWorld.Update(w.Designer, form, open, new { state = "approved" });
+        Assert.Equal(reviewedAt, await ResolvedAt(open));
+
+        // a version without the workflow leaves no record resolved; with it again, the dates come back from the history
+        await Republish(w.Admin, form, none);
+        Assert.Equal(new DateTime?[] { null, null, null }, [await ResolvedAt(done), await ResolvedAt(open), await ResolvedAt(rejected)]);
+        await Republish(w.Admin, form, v3);
+        Assert.Equal(approvedAt, await ResolvedAt(done));
+        Assert.Equal(await StatusSetAt(open), await ResolvedAt(open));
+        Assert.Null(await ResolvedAt(rejected));
+    }
 }

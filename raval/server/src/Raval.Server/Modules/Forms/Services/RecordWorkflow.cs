@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using Dapper;
+using Npgsql;
 using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Conditions;
@@ -129,6 +131,34 @@ public static class RecordWorkflow
             UpdatedAt = existing.UpdatedAt, Version = existing.Version, DeletedAt = existing.DeletedAt, Title = existing.Title,
             SubmittedAt = existing.SubmittedAt, ResolvedAt = existing.ResolvedAt,
         };
+    }
+
+    /// <summary>Brings $resolvedAt of a form's records in line with the workflow of the version it publishes (in the
+    /// publishing transaction), when what decides it differs from the version before — the status field, its statuses and
+    /// their categories, the initial status, a workflow added or removed: a record in a «انجام‌شده» status (its stored
+    /// value read as <see cref="WorkflowDef.Effective"/>) without a date gets the time its status field last changed (its
+    /// latest history row; else its last change), one outside the category loses its date — every record, for a version
+    /// without a workflow — and one in line keeps it (the time it entered the category). Saves keep them in line
+    /// afterwards. Returns how many records it changed.</summary>
+    public static async Task<int> Realign(NpgsqlTransaction tx, Guid formId, WorkflowDef? previous, WorkflowDef? published, CancellationToken ct)
+    {
+        static string Decides(WorkflowDef? wf) => wf is null ? ""
+            : string.Join('\n', [wf.Field, wf.Initial, .. wf.Statuses.Select(s => $"{s.Value}\t{s.Category == "done"}")]);
+        if (Decides(previous) == Decides(published)) return 0;
+        var c = tx.Connection!;
+        if (published is not { } wf)
+            return await c.ExecuteAsync(tx.Cmd("update forms.records set resolved_at = null where form_id = @formId and resolved_at is not null",
+                new { formId }, ct));
+        const string Done = "(case when r.data ->> @field = any(@statuses) then r.data ->> @field else @initial end) = any(@done)";
+        return await c.ExecuteAsync(tx.Cmd($"""
+            update forms.records r set resolved_at = case when {Done} then coalesce(
+                (select max(h.changed_at) from forms.record_history h where h.record_id = r.id and jsonb_exists(h.changes, @field)), r.updated_at) end
+            where r.form_id = @formId and ({Done}) = (r.resolved_at is null)
+            """, new
+            {
+                formId, field = wf.Field, initial = wf.Initial, statuses = wf.Statuses.Select(s => s.Value).ToArray(),
+                done = wf.Statuses.Where(s => s.Category == "done").Select(s => s.Value).ToArray(),
+            }, ct));
     }
 
     /// <summary>What publishing a schema finds wrong in its workflow beyond the linter: the people, groups and units its RQL
