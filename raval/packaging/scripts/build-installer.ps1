@@ -62,7 +62,8 @@ if (-not $SkipWeb) {
 
 # ----- 3. everything the installation needs is there ---------------------------------------------------------------------
 Write-Step 'checking the program folder'
-foreach ($p in @('raval.exe', 'wwwroot\index.html', 'pgsql\bin\postgres.exe', 'pgsql\bin\pg_ctl.exe', 'pgsql\bin\initdb.exe', 'pgsql\bin\pg_dump.exe',
+# libHarfBuzzSharp.dll: the native library raval.exe shapes the Persian text of its PDF files with (not bundled into the single file)
+foreach ($p in @('raval.exe', 'libHarfBuzzSharp.dll', 'wwwroot\index.html', 'pgsql\bin\postgres.exe', 'pgsql\bin\pg_ctl.exe', 'pgsql\bin\initdb.exe', 'pgsql\bin\pg_dump.exe',
                  'pgsql\bin\pg_restore.exe', 'pgsql\bin\vcruntime140.dll', 'pgsql\lib\vector.dll', 'pgsql\lib\pg_stat_statements.dll',
                  'pgsql\share\extension\vector.control', 'licenses\postgresql\COPYRIGHT.txt', 'licenses\pgvector\LICENSE.txt', 'licenses\llama.cpp\LICENSE.txt')) {
     if (-not (Test-Path (Join-Path $core $p))) { Fail "$p is missing from $core (run fetch-deps.ps1 and build-pgvector.ps1 first)" }
@@ -102,7 +103,7 @@ $notice = New-Object System.Text.StringBuilder
 [void]$notice.AppendLine("  llama.cpp $($deps.llamacpp.build)                          MIT                        licenses\llama.cpp")
 [void]$notice.AppendLine('  LLVM OpenMP runtime (libomp.dll of llama.cpp)  Apache-2.0 WITH LLVM-exception')
 [void]$notice.AppendLine('  Microsoft .NET runtime (inside raval.exe)  MIT                        licenses\dotnet')
-[void]$notice.AppendLine('  .NET packages inside raval.exe (Npgsql, Jint, Dapper, Serilog, MailKit, PdfPig ...)  licenses\server-packages.txt')
+[void]$notice.AppendLine('  .NET packages inside raval.exe (Npgsql, Jint, Dapper, Serilog, MailKit, PdfPig, HarfBuzzSharp, QRCoder ...) and the Vazirmatn font of its PDF files  licenses\server-packages.txt')
 [void]$notice.AppendLine('  Microsoft Visual C++ runtime (app-local)   Visual Studio redistributable licence terms')
 [void]$notice.AppendLine('  Web application packages (React, Ant Design, ECharts, bpmn-js ...)     licenses\web-packages.txt')
 [void]$notice.AppendLine('')

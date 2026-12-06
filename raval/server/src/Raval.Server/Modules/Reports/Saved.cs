@@ -9,6 +9,7 @@ using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Jobs;
+using Raval.Core.Pdf;
 using Raval.Core.Persian;
 using Raval.Core.Realtime;
 using Raval.Core.Settings;
@@ -520,23 +521,32 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         return (schedule, recipients);
     }
 
+    /// <summary>The file a delivery sends: an Excel workbook (the default) or a PDF (ReportPdf).</summary>
+    public static string ScheduleFormat(string? format) => format switch
+    {
+        null or "" or "xlsx" => "xlsx",
+        "pdf" => "pdf",
+        _ => throw ApiException.Validation(new Dictionary<string, string[]> { ["format"] = ["قالب فایل ارسالی اکسل یا PDF است."] }),
+    };
+
     public async Task<Guid> CreateSchedule(UserContext who, Guid? reportId, Guid? dashboardId, ScheduleInput input, CancellationToken ct)
     {
         Guid? ws;
         if (reportId is { } rid) ws = (await ReportFor(who, rid, Perm.ManageReports, ct)).Report.WorkspaceId;
         else ws = (await DashboardFor(who, dashboardId!.Value, Perm.ManageReports, ct)).Dashboard.WorkspaceId;
         var (schedule, recipients) = CheckSchedule(input);
+        var format = ScheduleFormat(input.Format);
         var id = Guid.CreateVersion7();
         var next = ScheduleCalc.Next(schedule, DateTime.UtcNow);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
                 insert into rpt.schedules (id, report_id, dashboard_id, schedule, recipients, format, enabled, next_run_at, title, created_by)
-                values (@id, @rid, @did, @schedule, @recipients, 'xlsx', @enabled, @next, @title, @by)
-                """, new { id, rid = reportId, did = dashboardId, schedule = new Jsonb(schedule), recipients = new Jsonb(recipients), enabled = input.Enabled ?? true, next, title = input.Title, by = who.Id }, ct));
+                values (@id, @rid, @did, @schedule, @recipients, @format, @enabled, @next, @title, @by)
+                """, new { id, rid = reportId, did = dashboardId, schedule = new Jsonb(schedule), recipients = new Jsonb(recipients), format, enabled = input.Enabled ?? true, next, title = input.Title, by = who.Id }, ct));
             if (input.Enabled ?? true) await EnqueueRun(id, next, tx, ct);
             await audit.Write(who, "report.schedule_created", reportId is null ? "dashboard" : "report", (reportId ?? dashboardId).ToString(),
-                new { schedule = id, when = ScheduleCalc.Describe(schedule), recipients = recipients.Count }, ws, tx, ct);
+                new { schedule = id, when = ScheduleCalc.Describe(schedule), recipients = recipients.Count, format }, ws, tx, ct);
         }, ct);
         return id;
     }
@@ -553,14 +563,15 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     {
         await ScheduleFor(who, id, ct);
         var (schedule, recipients) = CheckSchedule(input);
+        var format = ScheduleFormat(input.Format);
         var next = ScheduleCalc.Next(schedule, DateTime.UtcNow);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
-                update rpt.schedules set schedule = @schedule, recipients = @recipients, enabled = @enabled, next_run_at = @next, title = @title where id = @id
-                """, new { id, schedule = new Jsonb(schedule), recipients = new Jsonb(recipients), enabled = input.Enabled ?? true, next, title = input.Title }, ct));
+                update rpt.schedules set schedule = @schedule, recipients = @recipients, format = @format, enabled = @enabled, next_run_at = @next, title = @title where id = @id
+                """, new { id, schedule = new Jsonb(schedule), recipients = new Jsonb(recipients), format, enabled = input.Enabled ?? true, next, title = input.Title }, ct));
             if (input.Enabled ?? true) await EnqueueRun(id, next, tx, ct);
-            await audit.Write(who, "report.schedule_updated", "schedule", id.ToString(), new { when = ScheduleCalc.Describe(schedule), enabled = input.Enabled ?? true }, null, tx, ct);
+            await audit.Write(who, "report.schedule_updated", "schedule", id.ToString(), new { when = ScheduleCalc.Describe(schedule), enabled = input.Enabled ?? true, format }, null, tx, ct);
         }, ct);
     }
 
@@ -596,7 +607,7 @@ public sealed class ReportBlobAccess(Db db) : IBlobAccess
 /// data), and every delivery is audited as one. Then the next run is queued.
 /// </summary>
 public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine, AccessService access, BlobStore blobs,
-    Notifier notifier, AuditService audit, ILogger<ScheduleRunJob> log) : IJobHandler
+    Notifier notifier, AuditService audit, SettingsService settings, ILogger<ScheduleRunJob> log) : IJobHandler
 {
     public const string KindName = "reports.schedule.run";
     public string Kind => KindName;
@@ -673,6 +684,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         var users = await Recipients(s.Recipients, ct);
         var sent = 0;
         var skipped = 0;
+        PdfBrand? brand = null;
         foreach (var u in users)
         {
             var who = UserContext.For(new SessionUser(u.Id, u.Username, u.DisplayName, u.OrgUnitId, u.IsSystemAdmin, true, false, "schedule"));
@@ -680,11 +692,15 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
             {
                 var built = await build(who);
                 if (built is null) { skipped++; continue; }
-                var bytes = ExcelExport.Workbook(built.Value.Sheets, u.DisplayName);
+                // the schedule's file: an Excel workbook, or the same sheets as a PDF
+                var pdf = s.Format == "pdf";
+                var bytes = pdf
+                    ? ReportPdf.Document(new ReportPdfHeader(built.Value.Name, brand ??= await PdfBrand.Load(settings, blobs, ct), u.DisplayName), built.Value.Sheets)
+                    : ExcelExport.Workbook(built.Value.Sheets, u.DisplayName);
                 var (jy, jm, jd) = Jalali.Parts(DateTime.UtcNow);
-                var fileName = $"{built.Value.Name} {jy:0000}-{jm:00}-{jd:00}.xlsx";
+                var fileName = $"{built.Value.Name} {jy:0000}-{jm:00}-{jd:00}.{(pdf ? "pdf" : "xlsx")}";
                 await using var stream = new MemoryStream(bytes);
-                var blob = await blobs.Save(stream, fileName, ExcelExport.ContentType, u.Id, ct);
+                var blob = await blobs.Save(stream, fileName, pdf ? ReportPdf.ContentType : ExcelExport.ContentType, u.Id, ct);
                 var rows = built.Value.Sheets.Sum(x => x.Result.Rows.Count);
                 await db.Tx(async (_, tx) =>
                 {
@@ -694,7 +710,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                         new { blobId = blob.Id, fileName, reportId = s.ReportId, dashboardId = s.DashboardId, attachments = new[] { new { blobId = blob.Id, name = fileName } } }), ct);
                     // the recipient received the data as a file: the same audit as their own export
                     await audit.Write(who, s.ReportId is not null ? "report.exported" : "dashboard.exported", s.ReportId is not null ? "report" : "dashboard",
-                        (s.ReportId ?? s.DashboardId).ToString(), new { title, rows, sheets = built.Value.Sheets.Count, schedule = s.Id, file = blob.Id }, workspaceId, tx, ct);
+                        (s.ReportId ?? s.DashboardId).ToString(), new { title, rows, sheets = built.Value.Sheets.Count, schedule = s.Id, file = blob.Id, format = pdf ? "pdf" : "xlsx" }, workspaceId, tx, ct);
                 }, ct);
                 sent++;
             }

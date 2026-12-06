@@ -103,13 +103,13 @@ describe("a dashboard's period", () => {
 });
 
 describe("a scheduled delivery's link", () => {
-  it("offers the delivered Excel file on the dashboard, as on a report", async () => {
+  it("offers the delivered file (Excel or PDF) on the dashboard, as on a report", async () => {
     fakeApi({
       "GET /dashboards/d1": () => dashboard(),
       "POST /dashboards/d1/run": () => ({ id: "d1", widgets: [] }),
     });
     const page = await renderRoutes(routes, "/dashboards/d1?file=b1");
-    await waitFor(() => page.div.textContent!.includes("فایل اکسل ارسال‌شده برای شما آماده است."), "the delivered file");
+    await waitFor(() => page.div.textContent!.includes("فایل ارسال‌شده برای شما آماده است."), "the delivered file");
     const link = page.div.querySelector<HTMLAnchorElement>('a[href="/api/files/b1?download=true"]');
     expect(link?.textContent).toBe("دریافت");
     await page.unmount();

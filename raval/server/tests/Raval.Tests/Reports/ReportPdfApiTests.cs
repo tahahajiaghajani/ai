@@ -1,0 +1,295 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Access;
+using Raval.Core.Data;
+using Raval.Core.Jobs;
+using Raval.Core.Persian;
+using Raval.Core.Settings;
+using Raval.Core.Storage;
+using Raval.Modules.Reports;
+using Raval.Tests.Infrastructure;
+using PdfReader = UglyToad.PdfPig.PdfDocument;
+
+namespace Raval.Tests.Reports;
+
+/// <summary>
+/// Reports and dashboards as PDF through the API: the rows each person may see (their row security and masks), the period
+/// and unit they chose, the right of «خروجی و چاپ» as for Excel, an audited export each time, and scheduled deliveries as PDF.
+/// </summary>
+public class ReportPdfApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
+{
+    private ReportSeed S => fx.Seed;
+    private Db Db => fx.App.Database.Db;
+
+    private static string Fa(int n) => PersianText.FormatNumber(n);
+
+    /// <summary>Fresh decisions: access caches and the short result cache emptied after direct SQL changes.</summary>
+    private void Fresh()
+    {
+        var access = fx.App.Services.GetRequiredService<AccessService>();
+        access.InvalidateSecurables();
+        access.InvalidatePrincipals();
+        fx.App.Services.GetRequiredService<ReportCache>().Clear();
+        fx.App.Services.GetRequiredService<Catalog>().Invalidate();
+    }
+
+    /// <summary>Someone who views the loans and their reports but may not take their data away («مشاهده بدون دریافت»).</summary>
+    private async Task<HttpClient> ViewOnly(string username)
+    {
+        var id = await fx.App.CreateUser(username, orgUnitId: S.UnitTehran);
+        await Db.Exec("""
+            insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values
+              (gen_random_uuid(), @ws, 'user', @id, @vo), (gen_random_uuid(), @form, 'user', @id, @vo)
+            """, new { ws = S.WorkspaceSec, form = S.FormSec, id, vo = BuiltinLevels.ViewOnly.Id });
+        Fresh();
+        return await fx.Client(username);
+    }
+
+    /// <summary>The file of a PDF response.</summary>
+    private static async Task<byte[]> Pdf(HttpResponseMessage response)
+    {
+        Assert.True(response.StatusCode == HttpStatusCode.OK, $"{(int)response.StatusCode}: {await response.Content.ReadAsStringAsync()}");
+        Assert.Equal(ReportPdf.ContentType, response.Content.Headers.ContentType!.MediaType);
+        var name = response.Content.Headers.ContentDisposition!.FileNameStar ?? response.Content.Headers.ContentDisposition.FileName!;
+        Assert.EndsWith(".pdf", name.Trim('"'), StringComparison.Ordinal);
+        var bytes = await response.Content.ReadAsByteArrayAsync();
+        PdfText.IsPdf(bytes);
+        return bytes;
+    }
+
+    private async Task<string> SavedReport(HttpClient c, string title, object spec) =>
+        (await c.PostJson("/api/reports", new { workspaceId = S.Workspace, title, spec }))["id"]!.ToString();
+
+    private static object ByBranch(string agg = "count", string? chart = "bar") =>
+        new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg } }, chart };
+
+    [DbFact]
+    public async Task SavedReportPdfHasEachReadersRowsAndTotalsAndIsAnAuditedExport()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var id = await SavedReport(analyst, "وام‌ها بر اساس شعبه", ByBranch());
+        var visible = S.Records.Where(x => !x.Shared).ToList();
+        var tehran = visible.Count(x => x.Branch == "tehran");
+
+        var before = DateTime.UtcNow;
+        var bytes = await Pdf(await analyst.GetAsync($"/api/reports/{id}/pdf"));
+        var after = DateTime.UtcNow;
+        using (var pdf = PdfReader.Open(bytes))
+        {
+            var page = pdf.GetPage(1);
+            Assert.Contains("وام‌ها بر اساس شعبه", page.Text);
+            Assert.Contains("جمع کل" + Fa(visible.Count), PdfText.Lines(page, "جمع کل"));
+            Assert.Contains("تهران" + Fa(tehran), PdfText.Lines(page, "تهران"));
+            Assert.Contains("اصفهان" + Fa(visible.Count(x => x.Branch == "isfahan")), PdfText.Lines(page, "اصفهان"));
+            // made today (Jalali, Persian digits), for this person; drawn as its bar chart, a bar per branch
+            Assert.True(page.Text.Contains(Jalali.Format(before, persianDigits: true)) || page.Text.Contains(Jalali.Format(after, persianDigits: true)), page.Text);
+            Assert.Contains("تهیه‌شده برای تحلیلگر", page.Text);
+            Assert.Contains("صفحهٔ ۱ از ۱", page.Text);
+            Assert.Equal(3, PdfText.Filled(page, "#257de0").Count);
+        }
+        // another chart, as the screen may show it
+        Assert.Contains("تهران: " + Fa(tehran), PdfText.All(await Pdf(await analyst.GetAsync($"/api/reports/{id}/pdf?chart=donut"))));
+
+        // the Tehran reader: their own rows only
+        var reader = await fx.Client("rpt_tehran");
+        var theirs = await Pdf(await reader.GetAsync($"/api/reports/{id}/pdf"));
+        var text = PdfText.All(theirs);
+        Assert.DoesNotContain("اصفهان", text);
+        using (var pdf = PdfReader.Open(theirs))
+            Assert.Contains("جمع کل" + Fa(tehran), PdfText.Lines(pdf.GetPage(1), "جمع کل"));
+        Assert.Contains("تهیه‌شده برای خواننده تهران", text);
+
+        // the right of «خروجی و چاپ», as for Excel; nobody does not even see the report
+        var vo = await ViewOnly("rpt_pdf_viewonly");
+        var refused = await vo.GetAsync($"/api/reports/{id}/pdf");
+        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+        Assert.Contains("خروجی و چاپ", await refused.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.NotFound, (await (await fx.Client("rpt_nobody")).GetAsync($"/api/reports/{id}/pdf")).StatusCode);
+
+        // every file an audited export, in its format
+        var audited = (await Db.Query<(Guid Actor, string Format)>(
+            "select actor_id, details->>'format' from core.audit_log where action = 'report.exported' and object_type = 'report' and object_id = @id order by id",
+            new { id })).ToList();
+        Assert.Equal([(S.Analyst, "pdf"), (S.Analyst, "pdf"), (S.TehranReader, "pdf")], audited);
+    }
+
+    [DbFact]
+    public async Task QuestionPdfIsWhatTheViewerSeesMaskedAndAudited()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "sum", field = "amount" } }, chart = "bar" };
+        // no title: the question as the server understood it
+        var text = PdfText.All(await Pdf(await analyst.PostAsJsonAsync("/api/reports/pdf", new { spec })));
+        Assert.Contains("مجموع مبلغ وام", text);
+        Assert.Contains(PersianText.FormatNumber(S.Records.Where(x => !x.Shared).Sum(x => x.Amount)) + " ریال", text);
+        Assert.Contains("پرسش من", PdfText.All(await Pdf(await analyst.PostAsJsonAsync("/api/reports/pdf", new { spec, title = "پرسش من" }))));
+
+        // a sensitive field reads masked, as on the screen
+        var masked = PdfText.All(await Pdf(await analyst.PostAsJsonAsync("/api/reports/pdf", new
+        {
+            spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "number" }, new { field = "nationalCode" } }, limit = 20 },
+            title = "کدهای ملی",
+        })));
+        Assert.Contains("••••", masked);
+        foreach (var code in S.Records.Select(x => x.NationalCode))
+        {
+            Assert.DoesNotContain(code, masked);
+            Assert.DoesNotContain(PersianText.ToPersianDigits(code), masked);
+        }
+
+        // no file for someone who may not take the data away
+        var vo = await ViewOnly("rpt_pdf_viewonly2");
+        Assert.Equal(HttpStatusCode.Forbidden, (await vo.PostAsJsonAsync("/api/reports/pdf", new { spec })).StatusCode);
+        Assert.Equal(422, (int)(await analyst.PostAsJsonAsync("/api/reports/pdf", new { spec = new { dataset = ReportSeed.Dataset, measures = new[] { new { agg = "sum", field = "branch" } } } })).StatusCode);
+
+        var audited = (await Db.Query<string>("""
+            select details->>'title' from core.audit_log
+            where action = 'report.exported' and object_type = 'dataset' and object_id = @ds and actor_id = @a and details->>'format' = 'pdf' order by id
+            """, new { ds = ReportSeed.Dataset, a = S.Analyst })).ToList();
+        Assert.Equal(3, audited.Count);
+        Assert.Equal(["پرسش من", "کدهای ملی"], audited[1..]);
+    }
+
+    [DbFact]
+    public async Task DashboardPdfHasThePeriodAndUnitTheViewerChoseAndItsTextBlocks()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var byBranch = await SavedReport(analyst, "وام‌ها به تفکیک شعبه", ByBranch());
+        var count = await SavedReport(analyst, "شمار وام‌ها", new { dataset = ReportSeed.Dataset, measures = new[] { new { agg = "count" } } });
+        var d = (await analyst.PostJson("/api/dashboards", new
+        {
+            workspaceId = S.Workspace, title = "داشبورد شعبه‌ها", description = "نمای ماهانهٔ وام‌ها",
+            layout = new object[]
+            {
+                new { type = "kpi", reportId = count, span = 8 },
+                new { type = "text", title = "یادداشت", text = "این داشبورد هر هفته بازبینی می‌شود.", span = 8 },
+                new { type = "report", reportId = byBranch, span = 12 },
+            },
+            filters = new object[] { new { type = "time", value = new { preset = "last_n", last = 30, unit = "day" } }, new { field = "@unit", op = "eq", label = "واحد" } },
+        }))["id"]!.ToString();
+        var thirty = Periods.Resolve(new TimeRangeSpec { Preset = "last_n", Last = 30, Unit = "day" }, DateTime.UtcNow)!;
+        var stored = S.Records.Count(x => !x.Shared && x.CreatedAt >= thirty.From && x.CreatedAt < thirty.To);
+        var isfahanAllTime = S.Records.Count(x => !x.Shared && x.Branch != "tehran");
+
+        // the viewer picks «همهٔ زمان‌ها» and the Isfahan unit: the file holds what the dashboard shows
+        var chosen = new { timeRange = new { preset = "all" }, filters = new[] { new { field = "@unit", op = "eq", value = S.UnitIsfahan.ToString() } } };
+        using (var pdf = PdfReader.Open(await Pdf(await analyst.PostAsJsonAsync($"/api/dashboards/{d}/pdf", chosen))))
+        {
+            var pages = pdf.GetPages().ToList();
+            var all = string.Join("\n", pages.Select(p => p.Text));
+            Assert.Contains("داشبورد شعبه‌ها", all);
+            Assert.Contains("نمای ماهانهٔ وام‌ها", all);
+            Assert.Contains("یادداشت", all);
+            Assert.Contains("این داشبورد هر هفته بازبینی می‌شود.", all);
+            Assert.Contains("شمار وام‌ها", all);
+            Assert.Contains("وام‌ها به تفکیک شعبه", all);
+            Assert.Contains("جمع کل" + Fa(isfahanAllTime), pages.SelectMany(p => PdfText.Lines(p, "جمع کل")));
+            Assert.DoesNotContain("تهران" + Fa(S.Records.Count(x => !x.Shared && x.Branch == "tehran")), all);
+        }
+        // nothing chosen: the stored 30 days, as the dashboard opens
+        using (var pdf = PdfReader.Open(await Pdf(await analyst.GetAsync($"/api/dashboards/{d}/pdf"))))
+        {
+            var pages = pdf.GetPages().ToList();
+            Assert.Contains("۳۰ روز", pages[0].Text);
+            Assert.Contains("جمع کل" + Fa(stored), pages.SelectMany(p => PdfText.Lines(p, "جمع کل")));
+        }
+
+        var vo = await ViewOnly("rpt_pdf_viewonly3");
+        Assert.Equal(HttpStatusCode.Forbidden, (await vo.GetAsync($"/api/dashboards/{d}/pdf")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await (await fx.Client("rpt_nobody")).GetAsync($"/api/dashboards/{d}/pdf")).StatusCode);
+
+        var audited = (await Db.Query<string>(
+            "select details::text from core.audit_log where action = 'dashboard.exported' and object_id = @d and details->>'format' = 'pdf' order by id", new { d })).ToList();
+        Assert.Equal(2, audited.Count);
+        Assert.DoesNotContain("last_n", audited[0]);
+        Assert.Contains("last_n", audited[1]);
+    }
+
+    private async Task<JsonNode> RunSchedule(string sid)
+    {
+        using var scope = fx.App.Services.CreateScope();
+        var job = scope.ServiceProvider.GetRequiredService<ScheduleRunJob>();
+        var outcome = await job.Handle(new JobContext
+        {
+            Id = Guid.NewGuid(), Kind = ScheduleRunJob.KindName, Lane = Lanes.Reports, Payload = new JsonObject { ["scheduleId"] = sid },
+            Attempt = 1, MaxAttempts = 3, Services = scope.ServiceProvider,
+        }, CancellationToken.None);
+        return outcome.Result!;
+    }
+
+    [DbFact]
+    public async Task SchedulesDeliverPdfFilesOfEachRecipientsRows()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var id = await SavedReport(analyst, "گزارش هفتگی وام", ByBranch());
+        var when = new { every = "day", at = "07:30" };
+        var recipients = new object[] { new { type = "user", id = S.TehranReader } };
+        // a file is an Excel workbook or a PDF
+        Assert.Equal(422, (int)(await analyst.PostAsJsonAsync($"/api/reports/{id}/schedules", new { schedule = when, recipients, format = "docx" })).StatusCode);
+        var sid = (await analyst.PostJson($"/api/reports/{id}/schedules", new { schedule = when, recipients, format = "pdf" }))["id"]!.ToString();
+        async Task<string> Format() => (await analyst.GetJson($"/api/reports/{id}/schedules")).AsArray().Single(s => s!["id"]!.ToString() == sid)!["format"]!.ToString();
+        Assert.Equal("pdf", await Format());
+
+        Assert.Equal(1, (await RunSchedule(sid))["sent"]!.GetValue<int>());
+        var reader = await fx.Client("rpt_tehran");
+        var note = (await reader.GetJson("/api/notifications"))["items"]!.AsArray()
+            .First(n => n!["kind"]!.ToString() == "report.scheduled" && n["data"]!["reportId"]?.ToString() == id)!;
+        Assert.EndsWith(".pdf", note["data"]!["fileName"]!.ToString(), StringComparison.Ordinal);
+        var file = await reader.GetAsync($"/api/files/{note["data"]!["blobId"]}?download=true");
+        Assert.Equal(HttpStatusCode.OK, file.StatusCode);
+        Assert.Equal(ReportPdf.ContentType, file.Content.Headers.ContentType!.MediaType);
+        var bytes = await file.Content.ReadAsByteArrayAsync();
+        PdfText.IsPdf(bytes);
+        using (var pdf = PdfReader.Open(bytes))
+        {
+            var page = pdf.GetPage(1);
+            Assert.Contains("گزارش هفتگی وام", page.Text);
+            Assert.Contains("تهیه‌شده برای خواننده تهران", page.Text);
+            // run as the recipient: their own rows
+            Assert.Contains("جمع کل" + Fa(S.Records.Count(x => x.Branch == "tehran" && !x.Shared)), PdfText.Lines(page, "جمع کل"));
+            Assert.DoesNotContain("اصفهان", page.Text);
+        }
+        Assert.Equal(1, await Db.Scalar<long>(
+            "select count(*) from core.audit_log where action = 'report.exported' and object_id = @id and actor_id = @u and details->>'format' = 'pdf'", new { id, u = S.TehranReader }));
+        Assert.Equal(1, await Db.Scalar<long>(
+            "select count(*) from core.audit_log where action = 'report.schedule_created' and object_id = @id and details->>'format' = 'pdf'", new { id }));
+
+        // back to Excel
+        await analyst.PutJson($"/api/reports/schedules/{sid}", new { schedule = when, recipients, format = "xlsx" });
+        Assert.Equal("xlsx", await Format());
+        Assert.Equal(1, (await RunSchedule(sid))["sent"]!.GetValue<int>());
+        Assert.Equal(1, await Db.Scalar<long>(
+            "select count(*) from core.audit_log where action = 'report.exported' and object_id = @id and actor_id = @u and details->>'format' = 'xlsx'", new { id, u = S.TehranReader }));
+    }
+
+    [DbFact]
+    public async Task TheOrganisationsNameAndLogoHeadTheFile()
+    {
+        var settings = fx.App.Services.GetRequiredService<SettingsService>();
+        var blobs = fx.App.Services.GetRequiredService<BlobStore>();
+        var before = await settings.Get<GeneralSettings>();
+        var (name, logo) = (before.OrgName, before.LogoBlobId);
+        await using var png = new MemoryStream(Raval.Tests.Core.PdfTests.Png(40, 20, rgba: true));
+        var saved = await blobs.Save(png, "logo.png", "image/png", S.Admin);
+        await settings.Update<GeneralSettings>(g => { g.OrgName = "بانک آزمایشی"; g.LogoBlobId = saved.Id; }, null);
+        try
+        {
+            var analyst = await fx.Client("rpt_analyst");
+            var bytes = await Pdf(await analyst.PostAsJsonAsync("/api/reports/pdf", new { spec = new { dataset = ReportSeed.Dataset, measures = new[] { new { agg = "count" } } }, title = "شمار وام‌ها" }));
+            using var pdf = PdfReader.Open(bytes);
+            var page = pdf.GetPage(1);
+            Assert.Contains("بانک آزمایشی", page.Text);
+            Assert.Equal("بانک آزمایشی", pdf.Information.Author);
+            Assert.Single(page.GetImages());
+            // a single number: its tile, no table
+            Assert.Contains(Fa(S.Records.Count(x => !x.Shared)), page.Text);
+            Assert.DoesNotContain("جمع کل", page.Text);
+        }
+        finally
+        {
+            await settings.Update<GeneralSettings>(g => { g.OrgName = name; g.LogoBlobId = logo; }, null);
+        }
+    }
+}

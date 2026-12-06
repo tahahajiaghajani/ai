@@ -1,5 +1,23 @@
 {
-  "$comment": "Curated data for the third-party notices scripts/third-party-notices.mjs writes at build time (licenses\\server-packages.txt for the NuGet packages compiled into raval.exe, licenses\\web-packages.txt for wwwroot). 'copyright' is a package's copyright line where its metadata has none, or a less precise one than its own licence file, copied from that licence file at the release the package ships ('source'). 'notice' names a file in this folder with the notices of components inside the package that its licence file adds. The bundled licence texts are the <SPDX id>.txt files of this folder, printed under each package's copyright line. A package without a licence text, or without the copyright line its licence asks to reproduce, fails the build (and the Packaging tests) until it gets one here.",
+  "$comment": "Curated data for the third-party notices scripts/third-party-notices.mjs writes at build time (licenses\\server-packages.txt for the NuGet packages compiled into raval.exe, licenses\\web-packages.txt for wwwroot). 'copyright' is a package's copyright line where its metadata has none, or a less precise one than its own licence file, copied from that licence file at the release the package ships ('source'). 'notice' names a file in this folder with the notices of components inside the package that its licence file adds. The bundled licence texts are the <SPDX id>.txt files of this folder, printed under each package's copyright line. A package without a licence text, or without the copyright line its licence asks to reproduce, fails the build (and the Packaging tests) until it gets one here. 'embedded' lists the files of others compiled into raval.exe as resources (keyed by their path in the server project: the fonts of its PDF files) with their source, licence, copyright line and licence text (a file of this folder); a font in Resources/Fonts without an entry fails the build.",
+  "embedded": {
+    "Resources/Fonts/Vazirmatn-Regular.ttf": {
+      "name": "Vazirmatn Regular, the font of the PDF files raval.exe makes (embedded in each file as a subset)",
+      "version": "33.0.3",
+      "licence": "OFL-1.1",
+      "copyright": "Copyright 2015 The Vazirmatn Project Authors (https://github.com/rastikerdar/vazirmatn)",
+      "source": "fonts/ttf of the npm package vazirmatn 33.0.3, the same files as the web app's (https://github.com/rastikerdar/vazirmatn)",
+      "text": "Vazirmatn-OFL.txt"
+    },
+    "Resources/Fonts/Vazirmatn-Bold.ttf": {
+      "name": "Vazirmatn Bold, the font of the PDF files raval.exe makes (embedded in each file as a subset)",
+      "version": "33.0.3",
+      "licence": "OFL-1.1",
+      "copyright": "Copyright 2015 The Vazirmatn Project Authors (https://github.com/rastikerdar/vazirmatn)",
+      "source": "fonts/ttf of the npm package vazirmatn 33.0.3, the same files as the web app's (https://github.com/rastikerdar/vazirmatn)",
+      "text": "Vazirmatn-OFL.txt"
+    }
+  },
   "nuget": {
     "Acornima": {
       "copyright": "Copyright (c) Adam Simon. All rights reserved.",
@@ -24,6 +42,10 @@
     "PdfPig": {
       "notice": "nuget/PdfPig-NOTICE.txt",
       "source": "https://github.com/UglyToad/PdfPig/blob/a7bb35662bbbf405efddad50aedc9bcdcf515afc/LICENSE"
+    },
+    "QRCoder": {
+      "copyright": "Copyright (c) 2013-2018 Raffael Herrmann",
+      "source": "https://github.com/codebude/QRCoder/blob/v1.6.0/LICENSE.txt"
     }
   },
   "npm": {

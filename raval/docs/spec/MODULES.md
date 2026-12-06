@@ -361,7 +361,7 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   Excel (server, ClosedXML). Dashboards (grid layout, global filters), saved reports (securables),
   scheduled reports (Jalali schedule, email Excel through `notify` lane).
 - **Exports, prints and images:** one rule for every way a report's data leaves the screen — Excel, scheduled
-  delivery, the browser's print/PDF and PNG: «خروجی و چاپ» (`ExportData`) on the saved report or dashboard and on
+  delivery, the server's PDF, the browser's print and PNG: «خروجی و چاپ» (`ExportData`) on the saved report or dashboard and on
   its data (a dataset's `Scope.CanExport`; a dashboard widget as a sheet of the dashboard's Excel file). Every
   output (`/query`, `/nl`, `/{id}/run`, each dashboard widget) carries `canExport`, and a dashboard run its own;
   the web offers no print, PDF, PNG or Excel without it and prints such a card as a notice only. A print or image
@@ -375,6 +375,22 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   on a canvas at twice its size. It shows what the print shows (`.rpt-snapshot` in `reports.css`): no controls, no
   pager, and a widget whose data may not leave the screen as its notice. A dashboard's print and image carry its
   title, period, unit and date (`.rpt-print-title`).
+  A **PDF** («PDF» beside «چاپ» and «اکسل») is drawn by the server (`ReportPdf` on `Core/Pdf`: no browser, Office or
+  library of others draws it; HarfBuzz shapes the Persian text, the bundled Vazirmatn is embedded, and the text reads
+  back — copied, searched, PdfPig — in its logical order): `POST /api/reports/pdf` (`{spec, title?}`, drawn as
+  `spec.chart`), `GET /api/reports/{id}/pdf?chart=` (the chart on screen, else the saved one) and
+  `GET|POST /api/dashboards/{id}/pdf` (POST with the run's body: the period and unit the viewer chose; GET the saved
+  ones), each by its Excel file's rule (403 «خروجی و چاپ», 404 for a report one may not open) and audited as it is
+  (`report.exported` / `dashboard.exported` with `format: pdf`). It is what the reader may see — their rows, masks and
+  totals, never anyone else's. Every page is headed with the organisation's name and logo («عمومی» settings), the
+  title, «دوره:» and «تهیه‌شده در» with the Tehran time in Jalali, and ends with «تهیه‌شده برای» the reader and «صفحهٔ n
+  از N»; numbers read as on screen (the web's formats, Persian digits). A report is its chart as the web draws it —
+  bar/column (grouped or stacked), horizontal bar, line, area, pie and donut (eight slices, the rest «سایر»), funnel,
+  KPI tiles, gauge (its share as a bar); any other chart (treemap, map, …) as its table alone —, its rows with «جمع کل»
+  (the database's totals; at most 1,000 rows, with a note that the Excel file has all; a page turned sideways for more
+  than seven columns) and its summary; a dashboard is its widgets in order with its text blocks. A **scheduled
+  delivery** sends an Excel file or a PDF of each recipient's own result (`format` xlsx|pdf on the schedule, xlsx by
+  default; «فایل ارسالی»), and its audit names the format.
 - **Analytics (real data, no LLM needed):** process mining from `bpm.activity_log` (directly-follows graph with
   frequency/performance, variants, rework/loops, handovers between people/units, bottlenecks, conformance against
   the model's flows); forecasting (Holt-Winters/ETS with intervals) of case and task volumes; **SLA-breach risk**

@@ -1,6 +1,8 @@
 // Prints, PDFs, images and Excel files of reports and dashboards follow «خروجی و چاپ», as the Excel file does: offered only
 // with it, allowed and audited by the server before the browser makes them, and without it a print shows a notice only.
-// An image is of a whole report card, a widget's card (chart, table or pivot) or the whole dashboard.
+// An image is of a whole report card, a widget's card (chart, table or pivot) or the whole dashboard. A PDF is made by the
+// server, as the screen draws the report (or with the dashboard's chosen period and unit); a scheduled delivery sends an
+// Excel file or a PDF.
 // Run: npx vitest run src/modules/reports
 import { act } from "react";
 import { ConfigProvider, message } from "antd";
@@ -8,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { button, click, fakeApi, renderRoutes, waitFor } from "@/modules/process/testing";
 import type { ReportOutput } from "./api";
 import { DashboardPage } from "./Dashboards";
+import { SchedulesDrawer } from "./ReportPage";
 import { NOT_PRINTED, ReportView } from "./ReportView";
 
 /** What happened, in order: the server's logs, the prints, the images made and the files saved. */
@@ -128,7 +131,7 @@ describe("a report's exports", () => {
     await click(page.div.querySelector<HTMLElement>(".rpt-chart-card .ant-collapse-header")!);
     await waitFor(() => !table().classList.contains("no-print"), "the open table");
 
-    await exportItem(page.div, "چاپ / PDF");
+    await exportItem(page.div, "چاپ");
     await waitFor(() => order.includes("print"), "the print");
     // logged before it printed, and once: the print the page started is not logged again by its «beforeprint»
     expect(order).toEqual(["log print", "print"]);
@@ -159,7 +162,7 @@ describe("a report's exports", () => {
     // an ad-hoc result: the right is its data's
     const page = await renderRoutes([{ path: "/", element: theme(<ReportView output={output(true)} title="پرسش من" />) }], "/");
     await waitFor(() => !!page.div.querySelector(".rpt-chart-card"), "the report");
-    await exportItem(page.div, "چاپ / PDF");
+    await exportItem(page.div, "چاپ");
     await waitFor(() => vi.mocked(message.error).mock.calls.length === 1, "the refusal");
     await exportItem(page.div, "تصویر (PNG)");
     await waitFor(() => vi.mocked(message.error).mock.calls.length === 2, "the second refusal");
@@ -170,6 +173,64 @@ describe("a report's exports", () => {
       { spec: output(true).spec, title: "پرسش من", format: "print" },
       { spec: output(true).spec, title: "پرسش من", format: "png" },
     ]);
+    await page.unmount();
+  });
+});
+
+/** The files the page downloads from paths ending in /pdf (their method, path, query and body), answered with a PDF named `name`. */
+function pdfFiles(name: string, refuse = false) {
+  const files: { method: string; path: string; query: string; body?: any }[] = [];
+  const inner = globalThis.fetch;
+  vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+    const url = new URL(input, "http://raval.test");
+    if (!url.pathname.endsWith("/pdf")) return inner(input, init);
+    files.push({
+      method: init?.method ?? "GET", path: url.pathname.replace(/^\/api/, ""), query: url.search,
+      body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+    });
+    if (refuse) {
+      const body = { status: 403, code: "forbidden", title: "دسترسی «خروجی و چاپ» برای این داده‌ها لازم است." };
+      return { ok: false, status: 403, json: async () => body, text: async () => JSON.stringify(body) };
+    }
+    return {
+      ok: true, status: 200, blob: async () => new Blob(["%PDF-1.7"], { type: "application/pdf" }),
+      headers: new Headers({ "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(name)}` }),
+    };
+  });
+  return files;
+}
+
+describe("a report's PDF", () => {
+  it("is made by the server as the screen draws it: the saved report's, or the question's", async () => {
+    fakeApi({});
+    const files = pdfFiles("وام‌ها.pdf");
+    const saved = await renderRoutes([{ path: "/", element: theme(<ReportView output={output(true)} title="وام‌ها" reportId="r1" />) }], "/");
+    await waitFor(() => !!saved.div.querySelector(".rpt-chart-card"), "the report");
+    await exportItem(saved.div, "PDF");
+    await waitFor(() => files.length === 1, "the saved report's PDF");
+    expect(files[0]).toEqual({ method: "GET", path: "/reports/r1/pdf", query: "?chart=bar", body: undefined });
+    // saved under the server's name; the browser prints nothing and logs nothing (the server audits the file it makes)
+    expect(order).toEqual(["save وام‌ها.pdf"]);
+    await saved.unmount();
+
+    const asked = await renderRoutes([{ path: "/", element: theme(<ReportView output={output(true)} title="پرسش من" />) }], "/");
+    await waitFor(() => !!asked.div.querySelector(".rpt-chart-card"), "the question");
+    await exportItem(asked.div, "PDF");
+    await waitFor(() => files.length === 2, "the question's PDF");
+    expect(files[1]).toEqual({ method: "POST", path: "/reports/pdf", query: "", body: { spec: { ...output(true).spec, chart: "bar" }, title: "پرسش من" } });
+    await asked.unmount();
+  });
+
+  it("refused, is a message and nothing is saved", async () => {
+    fakeApi({});
+    const files = pdfFiles("وام‌ها.pdf", true);
+    const page = await renderRoutes([{ path: "/", element: theme(<ReportView output={output(true)} title="وام‌ها" reportId="r1" />) }], "/");
+    await waitFor(() => !!page.div.querySelector(".rpt-chart-card"), "the report");
+    await exportItem(page.div, "PDF");
+    await waitFor(() => vi.mocked(message.error).mock.calls.length === 1, "the refusal");
+    expect(vi.mocked(message.error).mock.calls[0][0]).toBe("دسترسی «خروجی و چاپ» برای این داده‌ها لازم است.");
+    expect(files).toHaveLength(1);
+    expect(order).toEqual([]);
     await page.unmount();
   });
 });
@@ -208,7 +269,7 @@ describe("a dashboard's exports", () => {
     });
     const page = await renderRoutes(routes, "/dashboards/d1");
     await waitFor(() => !!page.div.querySelector(".fake-chart") && has(page.div, "اکسل"), "the dashboard");
-    expect(has(page.div, "چاپ / PDF")).toBe(true);
+    expect(has(page.div, "چاپ")).toBe(true);
     // «وام‌ها» may leave the screen, as a chart or a table; «حقوق» (its data without the right) is neither offered as an
     // image nor printed
     expect(imageButton(card(page.div, "وام‌ها"))).not.toBeNull();
@@ -227,12 +288,29 @@ describe("a dashboard's exports", () => {
     expect(made[1].querySelector(".rpt-print-title h2")?.textContent).toBe("داشبورد تسهیلات");
     expect(made[1].querySelectorAll(".rpt-widget")).toHaveLength(4);
     expect(made[1].querySelectorAll(".rpt-print-refused")).toHaveLength(2);
-    await click(button(page.div, "چاپ / PDF"));
+    await click(button(page.div, "چاپ"));
     await waitFor(() => order.includes("print"), "the print");
     expect(order).toEqual([
       "log png w4", "make", "save جدول وام‌ها.png", "log png", "make", "save داشبورد تسهیلات.png", "log print", "print",
     ]);
     expect(printed(calls, "/dashboards/d1/printed").map((c) => c.body)).toEqual([{ format: "png", widgetId: "w4" }, { format: "png" }, { format: "print" }]);
+    await page.unmount();
+  });
+
+  it("its PDF is made by the server for the period and unit the viewer sees", async () => {
+    const calls = fakeApi({
+      "GET /dashboards/d1": () => dashboard(),
+      "POST /dashboards/d1/run": () => run(true, [true, false]),
+    });
+    const files = pdfFiles("داشبورد تسهیلات.pdf");
+    const page = await renderRoutes(routes, "/dashboards/d1");
+    await waitFor(() => !!page.div.querySelector(".fake-chart") && has(page.div, "PDF"), "the dashboard");
+    await click(button(page.div, "PDF"));
+    await waitFor(() => files.length === 1, "the PDF");
+    const runs = calls.filter((c) => c.method === "POST" && c.path === "/dashboards/d1/run");
+    expect(files[0]).toEqual({ method: "POST", path: "/dashboards/d1/pdf", query: "", body: runs.at(-1)!.body });
+    expect(order).toEqual(["save داشبورد تسهیلات.pdf"]);
+    expect(printed(calls, "/dashboards/d1/printed")).toEqual([]);
     await page.unmount();
   });
 
@@ -259,7 +337,8 @@ describe("a dashboard's exports", () => {
     });
     const page = await renderRoutes(routes, "/dashboards/d1");
     await waitFor(() => !!page.div.querySelector(".fake-chart"), "the dashboard");
-    expect(has(page.div, "چاپ / PDF")).toBe(false);
+    expect(has(page.div, "چاپ")).toBe(false);
+    expect(has(page.div, "PDF")).toBe(false);
     expect(has(page.div, "اکسل")).toBe(false);
     expect(has(page.div, "تصویر")).toBe(false);
     expect(imageButton(card(page.div, "وام‌ها"))).toBeNull();
@@ -267,6 +346,47 @@ describe("a dashboard's exports", () => {
     expect(page.div.textContent).toContain("این داشبورد بدون دسترسی «خروجی و چاپ» چاپ نمی‌شود.");
     await act(async () => { window.dispatchEvent(new Event("beforeprint")); });
     expect(printed(calls, "/dashboards/d1/printed")).toEqual([]);
+    await page.unmount();
+  });
+});
+
+describe("a scheduled delivery's file", () => {
+  /** Opens an AntD select (mousedown on its root, as a pointer does) and clicks the option with that label. */
+  async function pick(select: Element, label: string) {
+    await act(async () => { select.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
+    const option = () => [...document.querySelectorAll<HTMLElement>(".ant-select-item-option")].find((o) => o.title === label);
+    await waitFor(() => !!option(), `the option «${label}»`);
+    await click(option()!);
+  }
+  const formatSelect = () => [...document.querySelectorAll(".ant-form-item")]
+    .find((item) => item.querySelector("label")?.textContent === "فایل ارسالی")!.querySelector(".ant-select")!;
+
+  it("is an Excel file or a PDF, as the schedule chose", async () => {
+    const schedule = {
+      id: "s1", reportId: "r1", schedule: { every: "day", at: "07:30" }, recipients: [{ type: "user", id: "u1", name: "خواننده تهران" }],
+      enabled: true, format: "pdf", when: "هر روز ساعت ۰۷:۳۰",
+    };
+    const calls = fakeApi({
+      "GET /reports/r1/schedules": () => [schedule],
+      "PUT /reports/schedules/s1": () => ({ ok: true }),
+      "GET /directory/search": () => [],
+    });
+    const page = await renderRoutes([{ path: "/", element: theme(<SchedulesDrawer open onClose={() => {}} reportId="r1" />) }], "/");
+    await waitFor(() => document.body.textContent!.includes("هر روز ساعت ۰۷:۳۰ · PDF · خواننده تهران"), "the schedule");
+    await click(document.querySelector<HTMLElement>(".ant-list-item-action button")!);
+    await waitFor(() => !!document.querySelector(".ant-drawer form"), "the form");
+    expect(formatSelect().textContent).toBe("PDF");
+    await pick(formatSelect(), "اکسل");
+    await click(button(document.body, "ذخیره"));
+    const put = () => calls.find((c) => c.method === "PUT" && c.path === "/reports/schedules/s1");
+    await waitFor(() => !!put(), "the saved schedule");
+    expect(put()!.body).toMatchObject({ format: "xlsx", schedule: { every: "day", at: "07:30" }, recipients: [{ type: "user", id: "u1" }] });
+
+    // a new schedule sends an Excel file unless PDF is chosen
+    await waitFor(() => !!document.querySelector(".ant-list"), "the list");
+    await click(button(document.body, "زمان‌بندی تازه"));
+    await waitFor(() => !!document.querySelector(".ant-drawer form"), "the new form");
+    expect(formatSelect().textContent).toBe("اکسل");
     await page.unmount();
   });
 });

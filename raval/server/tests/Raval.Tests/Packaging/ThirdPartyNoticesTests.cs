@@ -37,9 +37,59 @@ public class ThirdPartyNoticesTests
             Assert.Contains("Permission is hereby granted, free of charge", text);
             Assert.Contains("TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION", text); // Apache-2.0, once
             Assert.Contains("Contributions made to the original PDFBox and FontBox projects", text); // inside PdfPig
+            Assert.Contains("Copyright (c) 2013-2018 Raffael Herrmann", text); // QRCoder, MIT
+            Assert.Contains("HarfBuzzSharp.NativeAssets.Win32 8.3.1.5\r\nLicence: MIT", text); // libHarfBuzzSharp.dll beside raval.exe
+            // the font of the PDF files raval.exe makes, compiled into it: its licence and copyright line
+            Assert.Contains("Files of others built into raval.exe:\r\n  Resources/Fonts/Vazirmatn-Regular.ttf: Vazirmatn Regular", text);
+            Assert.Contains("Resources/Fonts/Vazirmatn-Bold.ttf - Vazirmatn Bold", text);
+            Assert.Contains("Licence: OFL-1.1\r\nSource: fonts/ttf of the npm package vazirmatn 33.0.3", text);
+            Assert.Contains("Copyright 2015 The Vazirmatn Project Authors", text);
+            Assert.Contains("SIL OPEN FONT LICENSE Version 1.1", text);
             Assert.DoesNotContain("\r\nLicence: ?", text);
         }
         finally { try { Directory.Delete(outDir, true); } catch { } }
+    }
+
+    [Fact]
+    public void A_font_built_into_raval_exe_without_its_source_and_licence_fails_the_notices()
+    {
+        if (Node() is not { } node) return;
+        var dir = Path.Combine(Path.GetTempPath(), "raval-notices-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            // a server project with one package and the two fonts of its PDF files (listed in notices.json)
+            var tiny = Path.Combine(dir, "packages", "tiny", "1.0.0");
+            Directory.CreateDirectory(Path.Combine(tiny, "lib", "net10.0"));
+            File.WriteAllText(Path.Combine(tiny, "tiny.nuspec"),
+                "<?xml version=\"1.0\"?><package><metadata><id>Tiny</id><version>1.0.0</version><authors>someone</authors>" +
+                "<copyright>Copyright (c) 2026 Someone</copyright><license type=\"expression\">MIT</license></metadata></package>");
+            var project = Path.Combine(dir, "Server");
+            var fonts = Path.Combine(project, "Resources", "Fonts");
+            Directory.CreateDirectory(fonts);
+            foreach (var font in new[] { "Vazirmatn-Regular.ttf", "Vazirmatn-Bold.ttf" }) File.WriteAllBytes(Path.Combine(fonts, font), [0, 1, 0, 0]);
+            var assets = new JsonObject
+            {
+                ["targets"] = new JsonObject { ["net10.0"] = new JsonObject { ["Tiny/1.0.0"] = new JsonObject { ["type"] = "package", ["runtime"] = new JsonObject { ["lib/net10.0/Tiny.dll"] = new JsonObject() } } } },
+                ["packageFolders"] = new JsonObject { [Path.Combine(dir, "packages") + Path.DirectorySeparatorChar] = new JsonObject() },
+                ["project"] = new JsonObject { ["restore"] = new JsonObject { ["projectPath"] = Path.Combine(project, "Server.csproj") } },
+            };
+            var file = Path.Combine(dir, "project.assets.json");
+            File.WriteAllText(file, assets.ToJsonString());
+            var (code, output) = Run(node, [Script, "server", "--assets", file, "--check"]);
+            Assert.True(code == 0, output);
+            // another font, of no known source
+            File.WriteAllBytes(Path.Combine(fonts, "Other.ttf"), [0, 1, 0, 0]);
+            (code, output) = Run(node, [Script, "server", "--assets", file, "--check"]);
+            Assert.Equal(1, code);
+            Assert.Contains("Resources/Fonts/Other.ttf: a font without its source and licence in notices.json 'embedded'", output);
+            // nor may a listed one go missing
+            File.Delete(Path.Combine(fonts, "Other.ttf"));
+            File.Delete(Path.Combine(fonts, "Vazirmatn-Bold.ttf"));
+            (code, output) = Run(node, [Script, "server", "--assets", file, "--check"]);
+            Assert.Equal(1, code);
+            Assert.Contains("Resources/Fonts/Vazirmatn-Bold.ttf: listed in notices.json 'embedded' but not in", output);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
     }
 
     [Fact]
