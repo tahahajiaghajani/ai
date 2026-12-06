@@ -34,7 +34,7 @@ internal sealed record RecordMove(int From, int To, IReadOnlyList<FieldMove> Map
 internal sealed record MovedRecord(int From, int To, ParsedSchema FromSchema, JsonObject Data, bool Edit);
 
 /// <summary>
-/// Moving records to the current version of their form (docs/spec/MODULES.md §1 «نسخه‌های فرم»). A record keeps the
+/// Moving records to the current version of their form (docs/spec/MODULES.md §1, «Record versions»). A record keeps the
 /// version it was saved under; a move gives it the current one, so the fields, rules and calculations people fill the
 /// form by now apply to it: values of fields both versions have are kept (normalized when the type changed within the same
 /// kind of value; a table keeps the cells it still has), a mapping carries values of fields the current version no longer
