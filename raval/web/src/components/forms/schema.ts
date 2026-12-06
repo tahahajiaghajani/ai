@@ -103,9 +103,34 @@ export interface FormSettings {
   itemLevel?: { read?: "all" | "own"; edit?: "all" | "own" | "none" };
 }
 
+/** A form's workflow (server: Modules/Forms/Model/Workflow.cs, docs/spec/WORK.md §G): the options of a select/radio field are
+ * its statuses; afterwards the field changes only along a transition (modules/forms/workflow). */
+export type WorkflowCategory = "todo" | "doing" | "done";
+export interface WorkflowStatusDef { value: string; category?: WorkflowCategory; color?: string }
+export interface WorkflowTransitionDef {
+  id: string;
+  label: string;
+  /** statuses it is taken from; ["*"] = any status */
+  from: string[];
+  to: string;
+  /** who may take it (none: anyone who may edit the record) — with whoFields, either suffices */
+  who?: Principal[];
+  /** user/users/group/orgUnit fields of the record, "$owner", "$createdBy" */
+  whoFields?: string[];
+  condition?: Condition | null;
+  /** RQL text, evaluated with condition on the record as stored */
+  conditionText?: string | null;
+  /** fields that must be filled (validators) */
+  require?: string[];
+  /** automation actions after it (modules/automation RuleAction) */
+  actions?: Record<string, unknown>[];
+}
+export interface WorkflowDef { field: string; initial?: string; statuses?: WorkflowStatusDef[]; transitions?: WorkflowTransitionDef[] }
+
 export interface FormSchema {
   components: Component[];
   settings?: FormSettings;
+  workflow?: WorkflowDef | null;
 }
 
 /** Per process step: a field's state overrides the schema (hidden / readonly / editable / required). */
@@ -193,6 +218,7 @@ export const SYSTEM_FIELDS: { key: string; label: string; type: string }[] = [
   { key: "$owner", label: "مالک", type: "user" },
   { key: "$orgUnit", label: "واحد ثبت‌کننده", type: "orgUnit" },
   { key: "$updatedBy", label: "آخرین ویرایشگر", type: "user" },
+  { key: "$resolvedAt", label: "تاریخ انجام", type: "datetime" },
 ];
 
 export const STATUS_LABELS: Record<string, string> = { draft: "پیش‌نویس", submitted: "ثبت‌شده", archived: "بایگانی" };

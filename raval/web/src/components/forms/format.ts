@@ -38,6 +38,7 @@ export function formatSystem(key: string, record: Record<string, any>): string {
     case "$status": return STATUS_LABELS[record.status] ?? record.status ?? "";
     case "$createdAt": return formatJalali(record.createdAt, true);
     case "$updatedAt": return formatJalali(record.updatedAt, true);
+    case "$resolvedAt": return record.resolvedAt ? formatJalali(record.resolvedAt, true) : "";
     case "$createdBy": return record.createdByName ?? "";
     case "$updatedBy": return record.updatedByName ?? "";
     case "$owner": return record.ownerName ?? "";

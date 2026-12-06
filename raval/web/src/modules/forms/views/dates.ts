@@ -133,10 +133,11 @@ export function weekTitle(days: GridDay[]): string {
 
 export type DateKind = "date" | "datetime";
 
-/** Date fields of a form and the record's own dates ($createdAt, $updatedAt: instants the system sets). */
-export const SYSTEM_DATES: Record<string, { label: string; prop: "createdAt" | "updatedAt" }> = {
+/** Date fields of a form and the record's own dates ($createdAt, $updatedAt, $resolvedAt: instants the system sets). */
+export const SYSTEM_DATES: Record<string, { label: string; prop: "createdAt" | "updatedAt" | "resolvedAt" }> = {
   $createdAt: { label: "تاریخ ثبت", prop: "createdAt" },
   $updatedAt: { label: "آخرین تغییر", prop: "updatedAt" },
+  $resolvedAt: { label: "تاریخ انجام", prop: "resolvedAt" },
 };
 
 /** The Tehran day a stored value falls on: a date-only value is its own day; an instant, its day in Tehran (one written

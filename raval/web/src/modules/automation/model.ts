@@ -91,6 +91,7 @@ export const SYSTEM_RQL_FIELDS: RqlField[] = [
   { key: "$owner", label: "مالک", type: "user" },
   { key: "$orgUnit", label: "واحد ثبت‌کننده", type: "orgUnit" },
   { key: "$updatedBy", label: "آخرین ویرایشگر", type: "user" },
+  { key: "$resolvedAt", label: "تاریخ انجام", type: "datetime" },
 ];
 
 /** Triggers whose event is a row of the record's history (previous values and changed fields exist). */

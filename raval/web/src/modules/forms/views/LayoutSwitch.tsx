@@ -14,7 +14,7 @@ import {
   type TimelineOptions,
 } from "./types";
 
-const SYSTEM_DATES = ["$createdAt", "$updatedAt"];
+const SYSTEM_DATES = ["$createdAt", "$updatedAt", "$resolvedAt"];
 const isDateField = (key: string, f?: FieldComponent) => SYSTEM_DATES.includes(key) || f?.type === "date" || f?.type === "datetime";
 const STATUS_LIKE = /status|state|stage|وضعیت|مرحله/i;
 const CARD_TYPES = ["text", "number", "currency", "percent", "date", "datetime", "select", "radio", "user", "orgUnit", "group", "lookup", "email", "mobile", "phone"];
@@ -139,7 +139,7 @@ export function LayoutBody({ layout, options, formId, query, fields, onOpen, bul
 // ------------------------------------------------------------------------------------------ settings
 
 const SYSTEM_CHOICES: Record<string, string> = {
-  $status: "وضعیت", $owner: "مالک", $createdBy: "ثبت‌کننده", $orgUnit: "واحد ثبت‌کننده", $createdAt: "تاریخ ثبت", $updatedAt: "آخرین تغییر", $title: "عنوان", $number: "شماره",
+  $status: "وضعیت", $owner: "مالک", $createdBy: "ثبت‌کننده", $orgUnit: "واحد ثبت‌کننده", $createdAt: "تاریخ ثبت", $updatedAt: "آخرین تغییر", $resolvedAt: "تاریخ انجام", $title: "عنوان", $number: "شماره",
 };
 
 function choices(fields: FieldComponent[], fits: (key: string, f?: FieldComponent) => boolean, system: string[] = []) {

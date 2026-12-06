@@ -99,6 +99,8 @@ export interface Rule {
   lastError?: string | null;
   lastErrorAt?: string | null;
   permissions?: { manage: boolean; viewRuns: boolean };
+  /** the actions after this transition of the form's workflow: changed in the form designer only (read-only here) */
+  workflowTransition?: string | null;
 }
 
 export interface RuleStats {
@@ -127,6 +129,8 @@ export interface RuleSummary {
   updatedAt: string;
   stats: RuleStats | null;
   permissions: { manage: boolean; viewRuns: boolean };
+  /** kept by the form's workflow (the actions after this transition): read-only, changed in the form designer */
+  workflowTransition?: string | null;
 }
 
 export interface ActionLog {

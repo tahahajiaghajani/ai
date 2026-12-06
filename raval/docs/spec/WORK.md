@@ -346,6 +346,20 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
   schema (refused — a keyed webhook is an ordinary rule). A record saved before the workflow existed without a status
   reads as the initial one but its history has no `from`, so its first transition does not fire actions that name a
   source status.
+- **Screens** (web `modules/forms/workflow`, pure logic in `model.ts` with its tests): the designer's «گردش کار» tab
+  (`WorkflowEditor`, full width) chooses the status field and the initial status (the field's default follows it), sets
+  each status's category and colour, lists the transitions (order = order of the buttons) and draws the state diagram
+  (`layoutDiagram`: a column per category from right to left, a curved arrow per source, a transition from any status as
+  an arrow from above; a transition's name opens it). A transition's drawer edits its title, id, sources, target, who
+  (principals and people fields), condition (ConditionBuilder and RQL text), required fields and actions (the
+  automation action editor, without a secret header). The designer's checks (`checkWorkflow`, key `workflow`) mirror
+  the server's linter; a renamed field stays referenced (`renameField`) and saving drops the statuses of options the
+  field no longer has (`syncWorkflow`). The record page shows the status as a coloured tag and a button per transition
+  the person may take (`TransitionButtons`: the first three, the rest under «گذارهای دیگر»): one PATCH with the status
+  and the required fields at the version shown — empty required fields are asked first (`RequiredFieldsModal`), a
+  refusal shows the server's Persian reason, a record changed meanwhile loads again. The status field is read-only in
+  the record's edit form and in a new record's form, which shows the initial status (`workflowView`); values filled
+  from a document leave it out.
 
 ---
 

@@ -8,7 +8,8 @@ import {
   Alert, Badge, Button, Card, Checkbox, Col, Drawer, Dropdown, Empty, Input, InputNumber, List, Modal, Radio, Row, Space, Spin, Table, Tabs, Tag, Typography, message,
 } from "antd";
 import {
-  CloudUploadOutlined, EyeOutlined, HistoryOutlined, LockOutlined, MoreOutlined, RobotOutlined, SaveOutlined, SettingOutlined, TableOutlined, WarningOutlined,
+  BranchesOutlined, CloudUploadOutlined, EyeOutlined, HistoryOutlined, LockOutlined, MoreOutlined, RobotOutlined, SaveOutlined, SettingOutlined, TableOutlined,
+  WarningOutlined,
 } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, errorMessage } from "@/app/api";
@@ -19,6 +20,8 @@ import { flattenFields, type Component, type ContainerType, type FieldType, type
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { can, conditionFields, useFormDetail, useFormFields, type LintIssue } from "../api";
+import { checkWorkflow, renameField, syncWorkflow } from "../workflow/model";
+import { WorkflowEditor } from "../workflow/WorkflowEditor";
 import { CanvasList, Palette, typeLabel } from "./Canvas";
 import { quickLint } from "./lint";
 import { Properties } from "./Properties";
@@ -66,10 +69,13 @@ export function DesignerPage() {
     if (!schema) return false;
     setSaving(true);
     try {
-      const r = await api.put<{ rev: number }>(`/forms/${id}`, { schema, rev });
+      // statuses of options the status field no longer has are not kept
+      const saved = syncWorkflow(schema);
+      if (saved !== schema) setSchema(saved);
+      const r = await api.put<{ rev: number }>(`/forms/${id}`, { schema: saved, rev });
       setRev(r.rev);
       setDirty(false);
-      const lint = await api.post<{ issues: LintIssue[] }>("/forms/lint", { schema });
+      const lint = await api.post<{ issues: LintIssue[] }>("/forms/lint", { schema: saved });
       setServerIssues(lint.issues);
       if (!quiet) message.success("پیش‌نویس ذخیره شد.");
       qc.invalidateQueries({ queryKey: ["form", id] });
@@ -95,7 +101,11 @@ export function DesignerPage() {
     return () => window.removeEventListener("keydown", h);
   }, [save]);
 
-  const issues = useMemo(() => (schema ? quickLint(schema) : []), [schema]);
+  // the workflow's checks join the designer's (key "workflow": picked, they open its tab)
+  const issues = useMemo<LintIssue[]>(
+    () => (schema ? [...quickLint(schema), ...checkWorkflow(schema).map((i) => ({ severity: i.severity, key: "workflow", message: i.message }))] : []),
+    [schema],
+  );
   const issuesByKey = useMemo(() => {
     const m = new Map<string, "error" | "warning">();
     for (const i of [...issues, ...(serverIssues ?? [])]) if (i.key && m.get(i.key) !== "error") m.set(i.key, i.severity);
@@ -175,6 +185,8 @@ export function DesignerPage() {
   const allIssues = [...issues, ...(serverIssues ?? []).filter((i) => !issues.some((x) => x.message === i.message))];
   const errorCount = allIssues.filter((i) => i.severity === "error").length;
   const warningCount = allIssues.filter((i) => i.severity === "warning").length;
+  // the workflow's tab takes the whole width (no palette, no properties)
+  const wide = tab === "workflow";
 
   return (
     <div className="page">
@@ -206,12 +218,14 @@ export function DesignerPage() {
       />
       <DndContext sensors={sensors} collisionDetection={collision} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={() => setDragging(null)}>
         <Row gutter={12}>
-          <Col xs={24} lg={5} xxl={4}>
-            <Card size="small" title="اجزا" styles={{ body: { maxHeight: "calc(100vh - 220px)", overflow: "auto" } }}>
-              <Palette onAdd={addByClick} />
-            </Card>
-          </Col>
-          <Col xs={24} lg={10} xxl={11}>
+          {!wide && (
+            <Col xs={24} lg={5} xxl={4}>
+              <Card size="small" title="اجزا" styles={{ body: { maxHeight: "calc(100vh - 220px)", overflow: "auto" } }}>
+                <Palette onAdd={addByClick} />
+              </Card>
+            </Col>
+          )}
+          <Col xs={24} lg={wide ? 24 : 10} xxl={wide ? 24 : 11}>
             <Card size="small" styles={{ body: { padding: 8 } }}>
               <Tabs activeKey={tab} onChange={setTab} size="small" items={[
                 {
@@ -234,22 +248,34 @@ export function DesignerPage() {
                   ),
                 },
                 { key: "preview", label: <span><EyeOutlined /> پیش‌نمایش</span>, children: <Preview schema={s} formId={id!} /> },
+                {
+                  key: "workflow",
+                  label: <span><BranchesOutlined /> گردش کار</span>,
+                  children: (
+                    <div style={{ maxHeight: "calc(100vh - 240px)", overflow: "auto", padding: 4 }}>
+                      <WorkflowEditor schema={s} onChange={change} formId={id!} workspaceId={form.workspaceId} serverIssues={serverIssues ?? []} />
+                    </div>
+                  ),
+                },
                 { key: "json", label: "JSON", children: <JsonView schema={s} onApply={(next) => { change(next); setSelected(null); }} /> },
               ]} />
             </Card>
           </Col>
-          <Col xs={24} lg={9}>
-            <Card size="small" title="ویژگی‌ها" styles={{ body: { maxHeight: "calc(100vh - 220px)", overflow: "auto" } }}>
-              <Properties
-                schema={s}
-                comp={comp}
-                keys={allKeys(s)}
-                onChange={(c) => comp && change(update(s, comp.key, c))}
-                onRename={(old, c) => { change(update(s, old, c)); setSelected(c.key); }}
-                onRemove={() => { if (comp) { change(remove(s, comp.key)); setSelected(null); } }}
-              />
-            </Card>
-          </Col>
+          {!wide && (
+            <Col xs={24} lg={9}>
+              <Card size="small" title="ویژگی‌ها" styles={{ body: { maxHeight: "calc(100vh - 220px)", overflow: "auto" } }}>
+                {/* the workflow names fields by key: a renamed field stays its status field, who-field or required field */}
+                <Properties
+                  schema={s}
+                  comp={comp}
+                  keys={allKeys(s)}
+                  onChange={(c) => comp && change(update(s, comp.key, c))}
+                  onRename={(old, c) => { change({ ...update(s, old, c), workflow: renameField(s.workflow, old, c.key) }); setSelected(c.key); }}
+                  onRemove={() => { if (comp) { change(remove(s, comp.key)); setSelected(null); } }}
+                />
+              </Card>
+            </Col>
+          )}
         </Row>
         <DragOverlay dropAnimation={null}>
           {dragging ? <div style={{ padding: "6px 10px", background: "#fff", border: "1px solid #1f4e8c", borderRadius: 6, boxShadow: "0 4px 12px rgba(0,0,0,.15)", width: 200 }}>{dragging}</div> : null}
@@ -257,7 +283,7 @@ export function DesignerPage() {
       </DndContext>
 
       <IssuesDrawer open={drawer === "issues"} onClose={() => setDrawer(null)} issues={allIssues}
-        onPick={(k) => { setSelected(k); setTab("design"); setDrawer(null); }} />
+        onPick={(k) => { if (k === "workflow") setTab("workflow"); else { setSelected(k); setTab("design"); } setDrawer(null); }} />
       <SettingsDrawer open={drawer === "settings"} onClose={() => setDrawer(null)} formId={id!} schema={s} onChange={change} form={form}
         onMeta={() => qc.invalidateQueries({ queryKey: ["form", id] })} />
       <VersionsDrawer open={drawer === "versions"} onClose={() => setDrawer(null)} formId={id!}

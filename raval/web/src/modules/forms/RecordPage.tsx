@@ -21,6 +21,8 @@ import { conditionFields, fieldErrors, useFormFields, type RecordView } from "./
 import { ExtractModal } from "./FillPage";
 import { ActivityStream, AttachmentsPanel, collabKeys, LinksPanel, WatchButton } from "./collab";
 import type { HistoryEntry } from "./collab/api";
+import { withoutStatus, workflowView } from "./workflow/model";
+import { StatusTag, TransitionButtons } from "./workflow/TransitionButtons";
 
 /** A record: its data (edit, submit a draft), activity (comments, history, links, automation, case steps), links, history,
  * files (its file fields', those attached to it and its comments'), watchers and item-level permissions. */
@@ -54,6 +56,8 @@ export function RecordPage() {
   const p = v.permissions;
   const isDraft = r.status === "draft";
   const deleted = !!r.deletedAt;
+  // with a workflow, the status field changes only by its transitions (the buttons), never in the edit form
+  const shown = workflowView(v.schema, v.fieldAccess, false);
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["record", rid] });
     qc.invalidateQueries({ queryKey: ["records", id] });
@@ -74,7 +78,7 @@ export function RecordPage() {
 
   const save = async (status?: "submitted") => {
     if (status === "submitted") {
-      const errs = validateForm(v.schema, data, v.fieldAccess, { skip: v.masked });
+      const errs = validateForm(v.schema, data, shown.states, { skip: v.masked });
       setErrors(errs);
       if (Object.keys(errs).length) {
         message.error(`${faNum(Object.keys(errs).length)} مورد نیاز به اصلاح دارد.`);
@@ -125,6 +129,7 @@ export function RecordPage() {
         subtitle={<Space size={4} wrap>
           <a onClick={() => nav(`/forms/${id}/records`)}>{v.form.title}</a>
           <Tag color={isDraft ? "default" : "blue"}>{STATUS_LABELS[r.status]}</Tag>
+          {v.workflow && <StatusTag workflow={v.workflow} />}
           {deleted && <Tag color="red">حذف‌شده</Tag>}
           {r.uniquePermissions && <Tag icon={<LockOutlined />}>دسترسی اختصاصی</Tag>}
           {r.processInstanceId && <Tag color="purple">متصل به پرونده</Tag>}
@@ -139,6 +144,9 @@ export function RecordPage() {
             </>
           ) : (
             <>
+              {v.workflow && !deleted && (
+                <TransitionButtons formId={id!} record={r} schema={v.schema} workflow={v.workflow} fieldStates={v.fieldAccess} onDone={refresh} />
+              )}
               {!deleted && <WatchButton formId={id!} recordId={rid!} />}
               {p.edit && <Button type="primary" icon={<EditOutlined />} onClick={() => setEditing(true)}>ویرایش</Button>}
               {!deleted && <Button icon={<PrinterOutlined />} onClick={() => window.open(`/forms/${id}/records/${rid}/print`, "_blank")}>چاپ</Button>}
@@ -166,7 +174,7 @@ export function RecordPage() {
             children: (
               <Card>
                 <FormRenderer schema={v.schema} value={editing ? data : r.data} onChange={editing ? setData : undefined} readOnly={!editing}
-                  errors={errors} fieldStates={v.fieldAccess} masked={v.masked} formId={id} version={r.formVersion} />
+                  errors={errors} fieldStates={shown.states} masked={v.masked} formId={id} version={r.formVersion} />
                 <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>
                   ثبت: {r.createdByName ?? "—"} · {formatJalali(r.createdAt, true)}
                   {r.updatedAt !== r.createdAt && <> · آخرین تغییر: {r.updatedByName ?? "—"} · {formatJalali(r.updatedAt, true)}</>}
@@ -191,7 +199,7 @@ export function RecordPage() {
         <PermissionsPanel securableId={permOpen} open onClose={() => { setPermOpen(null); refresh(); }} title={`دسترسی‌های «${isolateCode(title, r.number)}»`} rowFields={conditionFields(fields.data, false)} />
       )}
       <ExtractModal open={extracting} onClose={() => setExtracting(false)} formId={id!} schema={v.schema}
-        onValues={(values) => { setData((cur) => ({ ...cur, ...values })); setExtracting(false); }} />
+        onValues={(values) => { setData((cur) => ({ ...cur, ...withoutStatus(v.schema, values) })); setExtracting(false); }} />
     </div>
   );
 }
