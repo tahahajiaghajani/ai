@@ -52,6 +52,7 @@ async function open(permissions: string[], timeRange: object | null, alerts: Rep
     "GET /reports/catalog": () => ({ datasets: [], examples: [], aggregations: [], buckets: [], charts: [] }),
     "GET /reports/r1/alerts": () => alerts,
     "POST /reports/r1/alerts": () => ({ id: "a2" }),
+    "PUT /reports/alerts/a1": () => ({}),
   });
   const page = await renderRoutes([{ path: "/reports/:id", element: theme(<ReportPage />) }], "/reports/r1");
   await waitFor(() => [...page.div.querySelectorAll("button")].some((b) => b.textContent?.trim() === "هشدار"), "the alerts button");
@@ -94,8 +95,11 @@ describe("an alert's condition", () => {
     expect(alertInput({ ...base, measure: "m0", op: "rise", value: 30 }, [count, share]).value).toBe(0.3);
     expect(alertInput({ ...base, measure: "m0", op: "gt", value: 20 }, [count, share])).toEqual(
       { title: null, measure: "m0", op: "gt", value: 20, on: "total", everyMinutes: 60, cooldownMinutes: 1440, enabled: true });
-    expect(alertInput({ ...base, op: "gt", value: 1, recipients: [{ type: "group", id: "g1", name: "شعب" }] }, [count, share]).recipients)
+    // recipients from whoever may name them (an empty list: oneself); from anyone else none, and a changed alert keeps whom it goes to
+    expect(alertInput({ ...base, op: "gt", value: 1, recipients: [{ type: "group", id: "g1", name: "شعب" }] }, [count, share], true).recipients)
       .toEqual([{ type: "group", id: "g1", name: "شعب" }]);
+    expect(alertInput({ ...base, op: "gt", value: 1, recipients: [] }, [count, share], true).recipients).toEqual([]);
+    expect(alertInput({ ...base, op: "gt", value: 1, recipients: [{ type: "group", id: "g1", name: "شعب" }] }, [count, share])).not.toHaveProperty("recipients");
 
     expect(hasPeriod({ timeRange: { preset: "this_month" } })).toBe(true);
     expect(hasPeriod({ timeRange: { preset: "all" } })).toBe(false);
@@ -145,6 +149,24 @@ describe("the alerts of a report", () => {
     expect(item.textContent).toContain("برقرار برای شما");
     expect(item.textContent).toContain("آخرین مقدار برای شما: ۲۳");
     expect(item.textContent).toContain("هر ساعت");
+    // it goes to them alone: no recipients to tell
+    expect(item.textContent).not.toContain("گیرندگان");
+    await page.unmount();
+  });
+
+  it("shows a reader whom a manager added to their alert, and their change keeps them", async () => {
+    const shared: ReportAlert = { ...alert, recipients: [...alert.recipients, { type: "group", id: "g1", name: "مدیران شعب" }] };
+    const { page, calls } = await open(["view_reports"], null, [shared]);
+    await waitFor(() => !!drawer().querySelector(".rpt-alert"), "the alert");
+    expect(drawer().querySelector(".rpt-alert")!.textContent).toContain("گیرندگان: خواننده، مدیران شعب");
+    await click(drawer().querySelector<HTMLElement>('button[aria-label="ویرایش"]')!);
+    await waitFor(() => !!drawer().querySelector('input[aria-label="مقدار"]'), "the form");
+    expect(drawer().textContent).toContain("گیرندگان: خواننده، مدیران شعب (مدیر گزارش تعیین می‌کند)");
+    await click(button(drawer(), "ذخیره"));
+    await waitFor(() => calls.some((c) => c.method === "PUT" && c.path === "/reports/alerts/a1"), "the save");
+    // no recipients sent: the server keeps whom it goes to
+    expect(calls.find((c) => c.method === "PUT")!.body).toEqual(
+      { title: null, measure: "m0", op: "gt", value: 20, on: "total", everyMinutes: 60, cooldownMinutes: 1440, enabled: true });
     await page.unmount();
   });
 });

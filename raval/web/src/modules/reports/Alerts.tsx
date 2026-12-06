@@ -69,15 +69,23 @@ interface FormValues {
   recipients?: Principal[];
 }
 
-/** What the form sends: the value in the measure's own unit (a percentage or a change as its ratio); no recipients = oneself. */
-export function alertInput(v: FormValues, measures: ResultColumn[]): AlertInput {
+/**
+ * What the form sends: the value in the measure's own unit (a percentage or a change as its ratio). Recipients only from whoever
+ * may name them (`named`: the form shows them; an empty list = oneself); without them a new alert goes to oneself and a changed
+ * one keeps whom it goes to, so those a manager added stay (the server's AlertStore.Update).
+ */
+export function alertInput(v: FormValues, measures: ResultColumn[], named = false): AlertInput {
   const m = measures.find((x) => x.key === v.measure);
   const recipients = (v.recipients ?? []).flatMap((p) => (p.id ? [{ type: p.type, id: p.id, name: p.name }] : []));
   return {
     title: v.title?.trim() || null, measure: v.measure, op: v.op, on: v.on, value: times(v.value ?? 0, 1 / alertFactor(v.op, m)),
-    everyMinutes: v.everyMinutes, cooldownMinutes: v.cooldownMinutes, enabled: v.enabled, ...(recipients.length ? { recipients } : {}),
+    everyMinutes: v.everyMinutes, cooldownMinutes: v.cooldownMinutes, enabled: v.enabled, ...(named ? { recipients } : {}),
   };
 }
+
+/** Whom an alert goes to besides the person who set it (a manager may add people to anyone's alert). */
+const others = (a: ReportAlert) => a.recipients.filter((r) => !(r.type === "user" && r.id === a.createdBy));
+const names = (a: ReportAlert) => a.recipients.map((r) => r.name ?? r.id).join("، ");
 
 function formValues(a: ReportAlert | null, measures: ResultColumn[]): FormValues {
   if (!a) return { measure: measures[0]?.key ?? "m0", on: "total", op: "gt", value: null, everyMinutes: 60, cooldownMinutes: 1440, enabled: true, recipients: [] };
@@ -123,7 +131,7 @@ export function AlertsDrawer({ open, onClose, reportId, measures, hasPeriod, byC
   };
   const save = async (v: FormValues) => {
     try {
-      const body = alertInput(v, numeric);
+      const body = alertInput(v, numeric, manage);
       if (editing === "new") await reportsApi.addAlert(reportId, body);
       else if (editing) await reportsApi.updateAlert(editing.id, body);
       message.success("هشدار ذخیره شد.");
@@ -180,10 +188,12 @@ export function AlertsDrawer({ open, onClose, reportId, measures, hasPeriod, byC
             <Form.Item name="everyMinutes" label="بررسی"><Select aria-label="بررسی" style={{ width: 150 }} options={EVERY} /></Form.Item>
             <Form.Item name="cooldownMinutes" label="هشدار دوباره به هر نفر، دست‌کم پس از"><Select aria-label="فاصله" style={{ width: 150 }} options={COOLDOWN} /></Form.Item>
           </Space>
-          {manage && (
+          {manage ? (
             <Form.Item name="recipients" label="گیرندگان" extra="خالی: فقط خودتان. هر گیرنده فقط عددی را می‌بیند که خودش اجازهٔ دیدن داده‌هایش را دارد، و بی دسترسی «خروجی و چاپ» هشدار را بدون عدد می‌گیرد.">
               <PrincipalPicker types={["user", "group", "org_unit"]} multiple />
             </Form.Item>
+          ) : editing !== "new" && others(editing).length > 0 && (
+            <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>گیرندگان: {names(editing)} (مدیر گزارش تعیین می‌کند)</Typography.Paragraph>
           )}
           <Form.Item name="enabled" label="فعال" valuePropName="checked"><Switch /></Form.Item>
           <Space>
@@ -225,7 +235,9 @@ export function AlertsDrawer({ open, onClose, reportId, measures, hasPeriod, byC
                     description={
                       <>
                         <div>{a.title ? `${describeAlert(a.condition, m)} · ` : ""}{a.every}</div>
-                        {manage && <div className="muted">گیرندگان: {a.recipients.map((r) => r.name ?? r.id).join("، ")}{a.createdByName ? ` · گذاشتهٔ ${a.createdByName}` : ""}</div>}
+                        {(manage || others(a).length > 0) && (
+                          <div className="muted">گیرندگان: {names(a)}{manage && a.createdByName ? ` · گذاشتهٔ ${a.createdByName}` : ""}</div>
+                        )}
                         {a.lastValue !== null && a.lastValue !== undefined && m && <div className="muted">آخرین مقدار برای شما: {fmt(a.lastValue, m.format, m.unit)}</div>}
                         {a.lastCheckedAt && <div className="muted">آخرین بررسی: {formatJalali(a.lastCheckedAt, true)}</div>}
                         {a.lastError && <Typography.Text type="danger" style={{ fontSize: 12 }}>{a.lastError}</Typography.Text>}

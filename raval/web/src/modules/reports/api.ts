@@ -377,7 +377,8 @@ export interface AlertInput {
   op: AlertOp;
   value: number;
   on: "total" | "any";
-  /** none: the person themself (others need «مدیریت گزارش» on the report) */
+  /** none: a new alert goes to the person themself and a changed one keeps whom it goes to; an empty list: the person themself
+   * (others need «مدیریت گزارش» on the report, except to keep those a changed alert already goes to) */
   recipients?: { type: string; id: string; name?: string | null }[];
   everyMinutes: number;
   cooldownMinutes: number;

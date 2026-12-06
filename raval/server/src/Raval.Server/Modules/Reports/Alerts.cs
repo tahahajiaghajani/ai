@@ -302,16 +302,29 @@ public sealed class AlertStore(Db db, ReportStore reports, ReportEngine engine, 
         return (condition, every, cooldown);
     }
 
-    /// <summary>Who an alert goes to: the person themself when nobody is named; anyone else needs «مدیریت گزارش» on the report.</summary>
-    private static JsonArray Recipients(UserContext who, ReportRow r, Perm p, JsonNode? input)
+    /// <summary>
+    /// Who an alert goes to: the person themself when nobody is named; anyone else needs «مدیریت گزارش» on the report — except
+    /// whom an alert being changed already goes to (<paramref name="stored"/>, perhaps added by a manager): whoever may not name
+    /// others keeps them, as they were named, or leaves them out, but adds nobody. (A change that names nobody at all keeps
+    /// whom the alert goes to: <see cref="Update"/>.)
+    /// </summary>
+    private static JsonArray Recipients(UserContext who, ReportRow r, Perm p, JsonNode? input, JsonArray? stored = null)
     {
         var me = who.Require();
         var list = ReportRecipients.Check(input);
         if (list.Count == 0) list.Add(new JsonObject { ["type"] = "user", ["id"] = me.Id.ToString(), ["name"] = me.DisplayName });
-        var others = list.OfType<JsonObject>().Any(x => x.Str("type") != "user" || x.Str("id") != me.Id.ToString());
-        if (others && !p.Has(Perm.ManageReports))
-            throw AccessService.Refusal(r.SecurableId, "برای فرستادن هشدار به دیگران دسترسی «مدیریت گزارش» لازم است؛ هشدار برای خودتان بدون آن هم ممکن است.");
-        return list;
+        if (p.Has(Perm.ManageReports)) return list;
+        static string Key(JsonObject x) => $"{x.Str("type")}:{x.Str("id")}";
+        var kept = new Dictionary<string, JsonObject>();
+        foreach (var x in (stored ?? []).OfType<JsonObject>()) kept.TryAdd(Key(x), x);
+        var mine = new JsonArray();
+        foreach (var x in list.OfType<JsonObject>())
+        {
+            if (x.Str("type") == "user" && x.Str("id") == me.Id.ToString()) mine.Add(x.DeepClone());
+            else if (kept.TryGetValue(Key(x), out var was)) mine.Add(was.DeepClone());
+            else throw AccessService.Refusal(r.SecurableId, "برای فرستادن هشدار به دیگران دسترسی «مدیریت گزارش» لازم است؛ هشدار برای خودتان بدون آن هم ممکن است.");
+        }
+        return mine;
     }
 
     /// <summary>
@@ -383,7 +396,8 @@ public sealed class AlertStore(Db db, ReportStore reports, ReportEngine engine, 
     {
         var (a, r, p) = await For(who, id, ct);
         var (condition, every, cooldown) = await Check(who, r, input, ct);
-        var recipients = Recipients(who, r, p, input.Recipients);
+        // naming nobody (the page of someone who may not name others shows no recipients) keeps whom it goes to
+        var recipients = input.Recipients is null ? a.Recipients : Recipients(who, r, p, input.Recipients, a.Recipients);
         var title = Title(input.Title);
         var enabled = input.Enabled ?? true;
         var next = enabled ? DateTime.UtcNow : (DateTime?)null;

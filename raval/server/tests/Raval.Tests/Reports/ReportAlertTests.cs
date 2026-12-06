@@ -504,6 +504,47 @@ public class ReportAlertTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         }
     }
 
+    /// <summary>
+    /// A manager may add people to anyone's alert on the report, and its creator, who may not name others, still changes it: an
+    /// edit that names nobody (the page shows them no recipients) keeps whom the alert goes to; they may keep those the manager
+    /// added (as the manager named them) or leave them out, but add nobody.
+    /// </summary>
+    [DbFact]
+    public async Task AReadersEditKeepsWhomAManagerAddedToTheirAlert()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var reader = await fx.Client("rpt_tehran");
+        var report = await Report(analyst, "هشدار خواننده با گیرندهٔ مدیر", Count());
+        var id = (await reader.PostJson($"/api/reports/{report}/alerts", new { measure = "m0", op = "gt", value = 1 }))["id"]!.ToString();
+        var self = new { type = "user", id = S.TehranReader.ToString(), name = "خواننده تهران" };
+        var manager = new { type = "user", id = S.Analyst.ToString(), name = "تحلیل‌گر گزارش" };
+        async Task<string> Stored() => string.Join(" | ", JsonNode.Parse(await Db.Scalar<string>("select recipients::text from rpt.alerts where id = @id::uuid", new { id }) ?? "[]")!
+            .AsArray().Select(x => $"{x!["id"]} {x["name"]}"));
+        await analyst.PutJson($"/api/reports/alerts/{id}", new { measure = "m0", op = "gt", value = 1, recipients = new[] { self, manager } });
+        var both = $"{S.TehranReader} خواننده تهران | {S.Analyst} تحلیل‌گر گزارش";
+        Assert.Equal(both, await Stored());
+
+        // the reader's own page sends no recipients: their change keeps whom it goes to
+        await reader.PutJson($"/api/reports/alerts/{id}", new { measure = "m0", op = "gt", value = 2, everyMinutes = 60, cooldownMinutes = 1440, enabled = false });
+        Assert.Equal(both, await Stored());
+        Assert.Equal(2, await Db.Scalar<double>("select (condition->>'value')::float8 from rpt.alerts where id = @id::uuid", new { id }));
+        // naming those it goes to is no naming of others (the manager's entries stay as the manager named them) ...
+        var renamed = new { type = "user", id = S.Analyst.ToString(), name = "کس دیگر" };
+        Assert.Equal(HttpStatusCode.OK, (await reader.PutAsJsonAsync($"/api/reports/alerts/{id}", new { measure = "m0", op = "gt", value = 3, recipients = new[] { self, renamed } })).StatusCode);
+        Assert.Equal(both, await Stored());
+        // ... adding someone is, and needs «مدیریت گزارش»
+        var more = await reader.PutAsJsonAsync($"/api/reports/alerts/{id}", new
+        {
+            measure = "m0", op = "gt", value = 3, recipients = new object[] { self, manager, new { type = "group", id = Guid.NewGuid().ToString(), name = "گروه" } },
+        });
+        Assert.Equal(HttpStatusCode.Forbidden, more.StatusCode);
+        Assert.Contains("securableId", await more.Content.ReadAsStringAsync());
+        Assert.Equal(both, await Stored());
+        // leaving one out is theirs to do, as deleting the alert is
+        Assert.Equal(HttpStatusCode.OK, (await reader.PutAsJsonAsync($"/api/reports/alerts/{id}", new { measure = "m0", op = "gt", value = 3, recipients = new[] { self } })).StatusCode);
+        Assert.Equal($"{S.TehranReader} خواننده تهران", await Stored());
+    }
+
     [DbFact]
     public async Task AlertsFollowTheirMeasuresWhenTheReportChanges()
     {

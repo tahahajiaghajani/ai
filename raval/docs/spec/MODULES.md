@@ -420,7 +420,10 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   cooldown (`rpt.alert_states`, one upsert per recipient, so concurrent checks tell once; a changed condition starts
   again). Whoever opens a report may set one for themself; recipients other than oneself (users, groups, units)
   need «مدیریت گزارش», as schedules do; an alert is changed by its creator or the report's managers, and the others
-  do not see it. Nobody's alerts take another's room: a person keeps at most 20 alerts on a report, on or off
+  do not see it. A change that names no recipients (`recipients` left out; an empty list is oneself) keeps whom the
+  alert goes to, so a reader's edit keeps the people a manager added to their alert: whoever may not name others
+  keeps those (as they were named) or leaves them out, and adds nobody; the page shows them whom it goes to and
+  sends recipients only from whoever manages the report. Nobody's alerts take another's room: a person keeps at most 20 alerts on a report, on or off
   (`AlertRule.MaxPerPerson`), and what is checked is bounded — 100 alerts on of one person on every report together
   (`MaxOnPerPerson`, counted as the creator's whoever turns one on) and 1000 of one report, everyone's
   (`MaxOnPerReport`); an alert that is off takes no room in those, and turning one on is counted as setting it. Each
