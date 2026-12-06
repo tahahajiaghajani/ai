@@ -43,7 +43,8 @@ export interface PrintTemplateInput {
   isDefault: boolean;
 }
 
-/** A print kept with a record; its file only for whoever may see all it shows. */
+/** A print kept with a record; its file only for whoever may see all it shows (of an earlier version: who may read the
+ * record's history). */
 export interface RecordPrint {
   id: string;
   templateName?: string | null;

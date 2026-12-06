@@ -306,6 +306,63 @@ public class PrintTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(403, await s.Reader.GetAsync($"/api/files/{row.BlobId}").Status());
     }
 
+    [DbFact]
+    public async Task PrintOfAnEarlierVersionGoesOnlyToThoseWhoMayReadTheRecordsHistory()
+    {
+        var s = await Init();
+        // «ناظر» prints (ExportData) but may not read a record's earlier versions (no «مشاهدهٔ نسخه‌ها»)
+        var monitorId = await app.CreateUser("prt_monitor", displayName: "ناظر");
+        var ownerId = await app.CreateUser("prt_history_owner", displayName: "متقاضی دوم");
+        var ws = await FormsKit.Workspace(s.Admin, "prints_history");
+        var formId = await NewForm(s.Admin, ws, "history_loans",
+            """{"components":[{"type":"text","key":"customer","label":"نام مشتری"},{"type":"currency","key":"amount","label":"مبلغ"}]}""");
+        var securable = await FormsKit.SecurableOf(s.Admin, formId);
+        await FormsKit.Grant(s.Admin, securable, monitorId, BuiltinLevels.Monitor.Id);
+        await FormsKit.Grant(s.Admin, securable, s.ReaderId, BuiltinLevels.ReadLevel.Id);    // «خواندن» reads the history
+        await FormsKit.Grant(s.Admin, securable, ownerId, BuiltinLevels.Submit.Id);
+        var monitor = await app.Login("prt_monitor");
+        var owner = await app.Login("prt_history_owner");
+        var rid = Guid.Parse((await FormsKit.Create(owner, formId, new { customer = "شرکت نخستین", amount = 1000 }))["id"]!.GetValue<string>());
+
+        // the record as it is: the monitor takes the administrator's print of it
+        var (_, first) = await Print(s.Admin, formId, rid);
+        var listed = (await monitor.GetJson($"/api/forms/{formId}/records/{rid}/prints")).AsArray().Single()!;
+        Assert.True(listed["current"]!.GetValue<bool>());
+        Assert.True(listed["canDownload"]!.GetValue<bool>());
+        Assert.Equal(200, await monitor.GetAsync($"/api/files/{first.BlobId}?download=true").Status());
+
+        // corrected since: that print shows a value the record no longer has — its history, which the monitor may not read
+        var view = await s.Admin.GetJson($"/api/forms/{formId}/records/{rid}");
+        await s.Admin.PutJson($"/api/forms/{formId}/records/{rid}", new { data = new { customer = "شرکت اصلاح‌شده" }, version = view["record"]!["version"]!.GetValue<int>() });
+        Assert.Equal(403, await monitor.GetAsync($"/api/forms/{formId}/records/{rid}/history").Status());
+        var old = (await monitor.GetJson($"/api/forms/{formId}/records/{rid}/prints")).AsArray().Single()!;
+        Assert.Equal(1, old["recordVersion"]!.GetValue<int>());
+        Assert.False(old["current"]!.GetValue<bool>());
+        Assert.False(old["canDownload"]!.GetValue<bool>());
+        Assert.Null(old["blobId"]);
+        Assert.Equal(403, await monitor.GetAsync($"/api/files/{first.BlobId}?download=true").Status());
+        Assert.Equal(403, await monitor.GetAsync($"/api/files/{first.BlobId}").Status());
+
+        // those who may read the history take it: «مشاهدهٔ نسخه‌ها», or owning the record (as on its page)
+        foreach (var reader in new[] { s.Reader, owner })
+        {
+            Assert.Equal(200, await reader.GetAsync($"/api/forms/{formId}/records/{rid}/history").Status());
+            var theirs = (await reader.GetJson($"/api/forms/{formId}/records/{rid}/prints")).AsArray().Single()!;
+            Assert.True(theirs["canDownload"]!.GetValue<bool>());
+            Assert.Equal(first.BlobId.ToString(), theirs["blobId"]!.GetValue<string>());
+            var file = await reader.GetAsync($"/api/files/{first.BlobId}?download=true");
+            Assert.Equal(HttpStatusCode.OK, file.StatusCode);
+            Has(PdfText.All(await file.Content.ReadAsByteArrayAsync()), "شرکت نخستین");
+        }
+
+        // printed again, the record as it is now reaches the monitor again
+        var (_, second) = await Print(s.Admin, formId, rid);
+        var now = (await monitor.GetJson($"/api/forms/{formId}/records/{rid}/prints")).AsArray();
+        Assert.True(now.Single(p => p!["id"]!.GetValue<string>() == second.Id.ToString())!["canDownload"]!.GetValue<bool>());
+        Assert.False(now.Single(p => p!["id"]!.GetValue<string>() == first.Id.ToString())!["canDownload"]!.GetValue<bool>());
+        Assert.Equal(200, await monitor.GetAsync($"/api/files/{second.BlobId}?download=true").Status());
+    }
+
     // ------------------------------------------------------------------------------------------------ templates
 
     [DbFact]

@@ -38,7 +38,8 @@ public sealed class PrintTemplateRow
 /// carrying the keyed hash of the record version (<see cref="PrintSeal"/>). Printing needs «خروجی و چاپ» on the record, or
 /// owning it, as before; every print is kept with the record (<c>forms.record_prints</c>, its file in core.blobs) and audited
 /// <c>record.printed</c>; a frozen workspace takes none. The file goes later only to those who may print the record and see
-/// everything it shows (<see cref="Downloadable"/>, <see cref="PrintBlobAccess"/>). Templates are designed with «طراحی فرم و
+/// everything it shows (<see cref="Downloadable"/>, <see cref="PrintBlobAccess"/>) — of an earlier version of the record,
+/// only to those who may read its history (<see cref="VersionReadable"/>). Templates are designed with «طراحی فرم و
 /// فهرست» and audited <c>form.print_template_*</c>; their preview shows labels, never a record.
 /// </summary>
 public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, RecordSecurity security, FormValidator validator, BlobStore blobs,
@@ -55,6 +56,14 @@ public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, Re
     /// <summary>«خروجی و چاپ» on the record, or owning it (the rule of the record page's print since the start).</summary>
     public static bool CanPrint(UserContext who, Guid? ownerId, Perm perms) =>
         who.IsSystem || perms.Has(Perm.ExportData) || (who.User is { } u && ownerId == u.Id);
+
+    /// <summary>
+    /// Whether the version of the record a print shows is one the reader may read: the record as it is now, or — for a print
+    /// of an earlier version, whose values may have been corrected since — the record's history, as on its page
+    /// (<see cref="RecordStore.History"/>: «مشاهدهٔ نسخه‌ها», or owning the record).
+    /// </summary>
+    public static bool VersionReadable(UserContext who, Guid? ownerId, Perm perms, int printVersion, int recordVersion) =>
+        printVersion == recordVersion || who.IsSystem || perms.Has(Perm.ViewVersions) || (who.User is { } u && ownerId == u.Id);
 
     // ------------------------------------------------------------------------------------------------ printing
 
@@ -176,7 +185,7 @@ public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, Re
     }
 
     /// <summary>The prints of a record, newest first, for those who may print it: when, by whom, by which template, of which
-    /// version, and the file for those who may take it (<see cref="Downloadable"/>).</summary>
+    /// version, and the file for those who may take it (<see cref="VersionReadable"/>, <see cref="Downloadable"/>).</summary>
     public async Task<List<JsonObject>> List(UserContext who, FormRow form, Guid recordId, CancellationToken ct)
     {
         who.Require();
@@ -200,7 +209,8 @@ public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, Re
                 var schema = (await forms.Version(form.Id, p.FormVersion, ct))?.Parsed ?? current;
                 states[p.FormVersion] = version = (schema, await security.FieldAccess(who, schema, current, ct));
             }
-            var download = Downloadable(who, perms, p.Shown, p.Masked, version.Schema, current, version.States);
+            var download = VersionReadable(who, row.OwnerId, perms, p.RecordVersion, row.Version)
+                           && Downloadable(who, perms, p.Shown, p.Masked, version.Schema, current, version.States);
             list.Add(new JsonObject
             {
                 ["id"] = p.Id, ["templateName"] = p.TemplateName, ["recordVersion"] = p.RecordVersion, ["current"] = p.RecordVersion == row.Version,
