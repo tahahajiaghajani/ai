@@ -30,7 +30,12 @@ public sealed record ListQuery(
     GroupQuery? Group = null,
     WindowQuery? Window = null,
     // only these records (a selection of the records page: export of the chosen rows), still within all of the above
-    Guid[]? Ids = null);
+    Guid[]? Ids = null,
+    // only the records whose lookup field points to this record (the related records of a record's page)
+    RefersTo? Refers = null);
+
+/// <summary>The records whose lookup <paramref name="Field"/> (of one record or several) points to <paramref name="RecordId"/>.</summary>
+public sealed record RefersTo(string Field, Guid RecordId);
 
 /// <summary>Board columns: every group of <paramref name="Field"/> (and of the swimlane field <paramref name="Lane"/>) with
 /// its count and its first <paramref name="Limit"/> records after <paramref name="Offset"/> (fewer when the groups are many:
@@ -128,6 +133,23 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         {
             args.Add("chosenIds", chosen);
             where.Add("r.id = any(@chosenIds)");
+        }
+        if (q.Refers is { } refers)
+        {
+            // as a filter on the lookup would: never by a field hidden from the person, or sensitive for them, nor on the
+            // records of older versions that hide or mask it from them
+            var lf = schema.Field(refers.Field);
+            if (lf is not { Type: "lookup" } || hidden.Contains(lf.Key) || (lf.Sensitive && !canSensitive)) where.Add("false");
+            else
+            {
+                args.Add("refersTo", refers.RecordId.ToString());
+                var k = RecordSecurity.Lit(lf.Key);
+                // forms.lookup_refs (migration 0160) is indexed: it narrows to the records pointing to it from any lookup
+                where.Add("forms.lookup_refs(r.data) @> array[@refersTo::text]");
+                var held = $"(r.data->{k}->>'recordId' = @refersTo or (jsonb_typeof(r.data->{k}) = 'array' and r.data->{k} @> jsonb_build_array(jsonb_build_object('recordId', @refersTo::text))))";
+                where.Add(guard.Shown(lf.Key) is { } shown ? $"({shown} and {held})" : held);
+                if (Secret(lf.Key)) bySensitive = true;
+            }
         }
         if (!string.IsNullOrWhiteSpace(q.Q))
         {
@@ -315,7 +337,8 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
 
     public static List<RqlField> RqlFields(ParsedSchema schema, bool canSensitive, IReadOnlySet<string> hidden)
     {
-        var list = schema.Fields.Where(f => !FieldTypes.NonValue.Contains(f.Type)).Select(f => new RqlField(f.Key, f.Label, f.Type,
+        // a lookup of several records is a list of values, as a multi-select is (= asks whether it holds one)
+        var list = schema.Fields.Where(f => !FieldTypes.NonValue.Contains(f.Type)).Select(f => new RqlField(f.Key, f.Label, f.Type == "lookup" && f.Multiple ? "multiselect" : f.Type,
             f.HasStaticOptions ? f.Options!.Select(o => new RqlOption(o.Value, o.Label)).ToList() : null,
             (!f.Sensitive || canSensitive) && !hidden.Contains(f.Key), f.Sensitive)).ToList();
         list.AddRange(SystemFields.All.Select(s => new RqlField(s.Key, s.Label, s.Type,
@@ -334,7 +357,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         {
             if (J.Str(leaf, "op") != "eq" || leaf.ContainsKey("ref") || leaf["value"] is not JsonValue v || J.Text(v) is not { Length: > 0 } text) continue;
             if (schema.Field(J.Str(leaf, "field") ?? "") is not { Indexed: true } f || (f.Sensitive && !canSensitive) || guard.Closed(f.Key)) continue;
-            var kind = FieldTypes.Kind(f.Type);
+            var kind = FieldTypes.Kind(f);
             var name = prefix + i++;
             if (kind == FieldKind.Number && ConditionEvaluator.Number(v) is { } n)
             {
@@ -361,7 +384,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
                 _ => s.Sql,
             };
         var f = schema.Field(field);
-        if (f is null || (f.Sensitive && !canSensitive) || f.Type is "grid" or "files" or "users" or "multiselect" or "checkboxes") return null;
+        if (f is null || (f.Sensitive && !canSensitive) || f.IsList) return null;
         return guard.Wrap(f.Key, RecordSecurity.SortSql(f));
     }
 
@@ -378,7 +401,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             case "$updatedAt": return ("core.jalali_month(r.updated_at)", null, field);
         }
         var f = schema.Field(field);
-        if (f is null || (f.Sensitive && !canSensitive) || f.Type is "grid" or "files" or "users" or "file" or "image" or "signature") return (null, null, null);
+        if (f is null || (f.Sensitive && !canSensitive) || f.Multiple || f.Type is "grid" or "files" or "users" or "file" or "image" or "signature") return (null, null, null);
         var k = RecordSecurity.Lit(f.Key);
         var expr = f.Type switch
         {

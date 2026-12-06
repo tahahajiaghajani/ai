@@ -314,10 +314,12 @@ public sealed class RecordSecurity(Db db, AccessService access)
             "files" => (Arr("x->>'name'"), FieldKind.TextArray),
             "grid" => (Arr("x::text"), FieldKind.TextArray),
             "file" or "image" or "signature" => ($"({col}->{k}->>'name')", FieldKind.Text),
+            // several records: the list of their values (FieldTypes.Kind)
+            "lookup" when f.Multiple => (Arr("(case when jsonb_typeof(x) = 'object' then x->>'value' else x #>> '{}' end)"), FieldKind.TextArray),
             "lookup" => ($"(case when jsonb_typeof({col}->{k}) = 'object' then {col}->{k}->>'value' else {col}->>{k} end)", FieldKind.Text),
             // date-only values are Tehran midnight (core.try_timestamptz), as ConditionEvaluator.StoredDate reads "yyyy-mm-dd"
             "date" => ($"core.try_timestamptz({col}->>{k})", FieldKind.Date),
-            _ => (ConditionSql.JsonField(col, f.Key, FieldTypes.Kind(f.Type)), FieldTypes.Kind(f.Type)),
+            _ => (ConditionSql.JsonField(col, f.Key, FieldTypes.Kind(f)), FieldTypes.Kind(f)),
         };
     }
 

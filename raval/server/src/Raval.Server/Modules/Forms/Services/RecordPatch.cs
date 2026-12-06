@@ -134,6 +134,7 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
     {
         if (FormValidator.Empty(asked) && FormValidator.Empty(stored)) return true;
         if (FormValidator.Empty(asked) || FormValidator.Empty(stored)) return false;
+        if (f.Type == "lookup" && f.Multiple) return RecordStore.KeyTexts(f, asked).SequenceEqual(RecordStore.KeyTexts(f, stored));
         if (f.Type is "user" or "group" or "orgUnit" or "lookup") return RecordStore.KeyText(f, asked) == RecordStore.KeyText(f, stored);
         static string? Id(JsonNode? x) => x is JsonObject o ? J.Str(o, "id") : J.Text(x);
         if (f.Type == "users" && asked is JsonArray a && stored is JsonArray s) return a.Select(Id).SequenceEqual(s.Select(Id));

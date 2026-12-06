@@ -80,6 +80,20 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   row-level security from `AccessService.Rows` + item-level setting, sensitive-field masking without the
   `ViewSensitive` permission, server validation identical to `validateForm` plus validators of Iranian types,
   unique checks, read-only/hidden fields dropped from input, calc recomputed on the server.
+- **Lookups as relations** (`Services/RecordStore.Lookups.cs`): a lookup holds `{value, label, recordId}` of a
+  record of its source form, or with `multiple` a list of them (filtered by RQL as a multi-select; neither unique,
+  indexed, a board column nor a group). The server reads the chosen record **as the person saving may read it** —
+  the options they may choose (`SourceOptions`), that record's version, permissions and field access
+  (`RecordSecurity.ForReader`): `fill` {target: sourceField} of a lookup of one record copies its values into fields
+  of this form (read-only there, as a calculation; a value the person reads masked is withheld and left empty, never
+  the mask; a sensitive source fills only a sensitive field; a field hidden from anyone is never copied — the linter
+  refuses these at publish), and `lookupValue(field, 'column')` (both evaluators) reads a column the server took with
+  the choice (`fields` in the value: never a sensitive or hidden one; the column is written as text, so the server
+  knows it). Records chosen before keep what was taken then; only new choices are read. `GET /api/forms/{id}/pick/{field}?value=&depends=&version=`
+  answers what the save will take (the form shows it before saving). The record page's «رکوردهای مرتبط»
+  (`GET /api/forms/{id}/records/{rid}/related?form=&field=&page=&pageSize=`) lists, per form and lookup field, the
+  records that point to a record through `RecordQuery` (`ListQuery.Refers`: the records list's own trimming — row
+  filters, hidden and sensitive fields, versions) on the GIN index `forms.lookup_refs(data)` (migration 0160).
 - **Views:** saved list views (columns, ConditionBuilder filter, sort, group by, page size; personal/shared),
   full-text search (`search` tsvector via `core.fa_tsv`), Excel export (ClosedXML, respects permissions and
   masking, audited) and Excel/CSV import with a column-mapping step and per-row errors, print view. The import

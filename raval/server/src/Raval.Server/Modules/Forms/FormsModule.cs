@@ -32,6 +32,7 @@ public sealed class FormsModule : IModule
         services.AddSingleton<ViewStore>();
         services.AddSingleton<RecordPatch>();
         services.AddSingleton<RecordQuery>();
+        services.AddSingleton<RelatedRecords>();
         services.AddSingleton<ExcelIo>();
         services.AddSingleton<FormAi>();
         services.AddScoped<IBlobAccess, FormBlobAccess>();

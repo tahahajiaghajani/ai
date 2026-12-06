@@ -47,9 +47,58 @@ public static partial class FormLinter
         });
 
         CalcCycles(parsed, issues);
+        LintLookups(parsed, components, issues, sourceForm);
         LintSettings(schema["settings"] as JsonObject, parsed, issues);
         return issues;
     }
+
+    /// <summary>A field of another form hidden from some people (field access): its values are not copied into this form,
+    /// whose readers its rules do not reach.</summary>
+    private static bool HiddenFromSome(FieldDef f) => f.Access is { HiddenFor.Count: > 0 };
+
+    /// <summary>Lookups of several records, the fields lookups fill and the columns lookupValue reads.</summary>
+    private static void LintLookups(ParsedSchema parsed, JsonArray components, List<LintIssue> issues, Func<string, ParsedSchema?>? sourceForm)
+    {
+        ParsedSchema? Source(FieldDef f) => f.OptionsSource is { } src && sourceForm is not null ? sourceForm(src.FormKey) : null;
+        var fillers = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var f in parsed.Fields.Where(f => f.Type == "lookup"))
+        {
+            var k = f.Key;
+            if (f.Multiple && (f.Unique || f.Indexed)) issues.Add(LintIssue.Error(k, $"ارجاع چندرکوردی «{f.Label}» نمی‌تواند یکتا یا نمایه‌دار باشد."));
+            if (f.Fill is not { Count: > 0 } fill) continue;
+            if (f.Multiple) { issues.Add(LintIssue.Error(k, $"«{f.Label}» چند رکورد می‌گیرد؛ پر کردن فیلدها فقط از ارجاع تک‌رکوردی ممکن است.")); continue; }
+            var source = Source(f);
+            foreach (var (target, column) in fill)
+            {
+                var t = parsed.Field(target);
+                if (t is null) { issues.Add(LintIssue.Error(k, $"فیلد «{target}» که «{f.Label}» پر می‌کند در این فرم نیست.")); continue; }
+                if (t == f || !FieldTypes.Fillable(t.Type)) { issues.Add(LintIssue.Error(k, $"«{t.Label}» از نوع «{Label(t.Type)}» از ارجاع پر نمی‌شود.")); continue; }
+                if (!fillers.TryAdd(t.Key, k)) { issues.Add(LintIssue.Error(k, $"«{t.Label}» را ارجاع دیگری («{fillers[t.Key]}») پر می‌کند.")); continue; }
+                if (!string.IsNullOrWhiteSpace(t.Calc)) issues.Add(LintIssue.Error(k, $"«{t.Label}» فرمول دارد و از ارجاع پر نمی‌شود."));
+                if (source is null) continue; // a missing source form is reported with the lookup's source
+                var s = source.Field(column);
+                if (s is null) issues.Add(LintIssue.Error(k, $"فیلد «{column}» در فرم مرجع «{f.OptionsSource!.FormKey}» نیست."));
+                else if (!FieldTypes.FillsInto(s, t)) issues.Add(LintIssue.Error(k, $"«{s.Label}» از فرم مرجع در «{t.Label}» از نوع «{Label(t.Type)}» جا نمی‌گیرد."));
+                else if (s.Sensitive && !t.Sensitive) issues.Add(LintIssue.Error(k, $"«{s.Label}» در فرم مرجع حساس است؛ «{t.Label}» هم باید حساس باشد تا مقدارش ماسک بماند."));
+                else if (HiddenFromSome(s)) issues.Add(LintIssue.Error(k, $"«{s.Label}» در فرم مرجع از برخی پنهان است و به فرم دیگری کپی نمی‌شود."));
+            }
+        }
+        foreach (var (key, columns) in ParsedSchema.LookupValueCalls(components))
+        {
+            var f = parsed.Field(key);
+            if (f?.Type != "lookup") { issues.Add(LintIssue.Error(key, $"lookupValue فقط فیلد ارجاع را می‌خواند؛ «{key}» ارجاع به فرم دیگر نیست.")); continue; }
+            if (Source(f) is not { } source) continue;
+            foreach (var column in columns)
+            {
+                var s = source.Field(column);
+                if (s is null) issues.Add(LintIssue.Error(key, $"lookupValue: فیلد «{column}» در فرم مرجع «{f.OptionsSource!.FormKey}» نیست."));
+                else if (s.Sensitive) issues.Add(LintIssue.Error(key, $"lookupValue: «{s.Label}» در فرم مرجع حساس است و در عبارت‌ها خوانده نمی‌شود."));
+                else if (HiddenFromSome(s)) issues.Add(LintIssue.Error(key, $"lookupValue: «{s.Label}» در فرم مرجع از برخی پنهان است و در عبارت‌ها خوانده نمی‌شود."));
+            }
+        }
+    }
+
+    [GeneratedRegex(@"\blookupValue\s*\(")] private static partial Regex LookupValueCallRe();
 
     private static void WalkStructure(JsonArray list, List<LintIssue> issues, HashSet<string> keys, List<(FieldDef, JsonObject)> fields, int depth)
     {
@@ -248,6 +297,9 @@ public static partial class FormLinter
             issues.Add(LintIssue.Error(key, $"{what}{(key is null ? "" : $" «{key}»")}: {c.SyntaxError ?? c.SubsetError}"));
             return;
         }
+        // the server takes the columns lookupValue reads with the lookup's value: it has to know them from the text
+        if (LookupValueCallRe().Matches(source).Count > ParsedSchema.LookupValueRe.Matches(source).Count)
+            issues.Add(LintIssue.Error(key, $"{what}{(key is null ? "" : $" «{key}»")}: lookupValue یک فیلد ارجاع و نام ستون به‌صورت متن ثابت می‌گیرد، مثل lookupValue(customer, 'creditLimit')."));
         var allowed = new HashSet<string>(known, StringComparer.Ordinal);
         if (extra is not null) foreach (var e in extra) allowed.Add(e);
         foreach (var id in c.Identifiers)

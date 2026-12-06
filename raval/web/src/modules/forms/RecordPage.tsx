@@ -20,10 +20,12 @@ import { faNum } from "@/lib/persian";
 import { conditionFields, fieldErrors, useFormFields, type RecordView } from "./api";
 import { ExtractModal } from "./FillPage";
 import { ActivityStream, AttachmentsPanel, collabKeys, LinksPanel, WatchButton } from "./collab";
+import { RelatedRecords, relatedKey } from "./RelatedRecords";
 import type { HistoryEntry } from "./collab/api";
 
-/** A record: its data (edit, submit a draft), activity (comments, history, links, automation, case steps), links, history,
- * files (its file fields', those attached to it and its comments'), watchers and item-level permissions. */
+/** A record: its data (edit, submit a draft), activity (comments, history, links, automation, case steps), links, the
+ * records that point to it through lookups, history, files (its file fields', those attached to it and its comments'),
+ * watchers and item-level permissions. */
 export function RecordPage() {
   const { id, rid } = useParams();
   const nav = useNavigate();
@@ -61,6 +63,7 @@ export function RecordPage() {
     qc.invalidateQueries({ queryKey: ["forms-mine"] });
     qc.invalidateQueries({ queryKey: collabKeys.watchers(rid!) });
     qc.invalidateQueries({ queryKey: collabKeys.attachments(rid!) });
+    qc.invalidateQueries({ queryKey: relatedKey(rid!) });
   };
   // a comment's file opens its comment in the activity tab
   const openComment = (commentId: string) => {
@@ -177,6 +180,7 @@ export function RecordPage() {
           },
           { key: "activity", label: "فعالیت‌ها و نظرها", children: <ActivityStream formId={id!} recordId={rid!} view={v} /> },
           { key: "links", label: "پیوندها", children: <LinksPanel formId={id!} recordId={rid!} /> },
+          { key: "related", label: "رکوردهای مرتبط", children: <RelatedRecords formId={id!} recordId={rid!} active={tab === "related"} /> },
           ...(p.history ? [{ key: "history", label: "تاریخچه", children: <History formId={id!} recordId={rid!} schemaFields={v} /> }] : []),
           {
             key: "files",

@@ -3,11 +3,11 @@ import { Alert, Button, Checkbox, Divider, Drawer, Empty, Input, InputNumber, Ra
 import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, EditOutlined, PlusOutlined } from "@ant-design/icons";
 import { FieldInput } from "@/components/forms/FormRenderer";
 import {
-  CHOICE_TYPES, COMPUTED_TYPES, CONTAINER_LABELS, FIELD_TYPE_LABELS, FILE_TYPES, flattenFields, isContainer, KEY_PATTERN, NUMERIC_TYPES,
-  RESERVED_KEYS, SCALAR_TYPES,
+  CHOICE_TYPES, COMPUTED_TYPES, CONTAINER_LABELS, FIELD_TYPE_LABELS, FILE_TYPES, filledBy, flattenFields, isContainer, isListField, KEY_PATTERN,
+  NUMERIC_TYPES, RESERVED_KEYS, SCALAR_TYPES,
   type Component, type FieldComponent, type FieldType, type FormSchema, type Validation,
 } from "@/components/forms/schema";
-import { AccessEditor, ExpressionInput, OptionsEditor, SourceEditor } from "./editors";
+import { AccessEditor, ExpressionInput, FillEditor, OptionsEditor, SourceEditor } from "./editors";
 
 const Label = ({ children }: { children: React.ReactNode }) => <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>{children}</div>;
 
@@ -124,8 +124,9 @@ function FieldProps({ schema, f, onChange, inGrid }: { schema: FormSchema; f: Fi
   const choice = CHOICE_TYPES.includes(f.type);
   const numeric = NUMERIC_TYPES.includes(f.type);
   const textual = ["text", "textarea", "richtext", "email", "phone"].includes(f.type);
-  const isList = ["multiselect", "checkboxes", "users", "files", "grid"].includes(f.type);
+  const isList = isListField(f);
   const extraVars = inGrid ? ["row"] : [];
+  const filler = inGrid ? undefined : filledBy(schema).get(f.key);
   const items = [
     {
       key: "general",
@@ -144,7 +145,15 @@ function FieldProps({ schema, f, onChange, inGrid }: { schema: FormSchema; f: Fi
               <Label>نوع</Label>
               <Select size="small" style={{ width: "100%" }} value={f.type} showSearch optionFilterProp="label"
                 options={(Object.keys(FIELD_TYPE_LABELS) as FieldType[]).filter((t) => !inGrid || !["grid", "html", "divider", "autonumber", "lookup"].includes(t)).map((t) => ({ value: t, label: FIELD_TYPE_LABELS[t] }))}
-                onChange={(type: FieldType) => set({ type, options: CHOICE_TYPES.includes(type) ? f.options ?? [{ value: "o1", label: "گزینهٔ ۱" }] : undefined, default: undefined })} />
+                onChange={(type: FieldType) => set({
+                  type, options: CHOICE_TYPES.includes(type) ? f.options ?? [{ value: "o1", label: "گزینهٔ ۱" }] : undefined, default: undefined,
+                  multiple: type === "lookup" ? f.multiple : undefined, fill: type === "lookup" ? f.fill : undefined,
+                })} />
+              {filler && (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  از رکوردی که «{flattenFields(schema.components).find((x) => x.key === filler)?.label ?? filler}» انتخاب می‌کند پر می‌شود (فقط‌خواندنی).
+                </Typography.Text>
+              )}
               <Label>راهنما (زیر فیلد)</Label>
               <Input size="small" value={f.help ?? ""} onChange={(e) => set({ help: e.target.value })} />
               {!COMPUTED_TYPES.includes(f.type) && f.type !== "hidden" && (
@@ -210,7 +219,21 @@ function FieldProps({ schema, f, onChange, inGrid }: { schema: FormSchema; f: Fi
     ...(f.type === "lookup" ? [{
       key: "source",
       label: "منبع",
-      children: <SourceEditor value={f.optionsSource ?? { type: "form", formKey: "", valueField: "", labelField: "" }} schema={schema} selfKey={f.key} onChange={(optionsSource) => set({ optionsSource })} />,
+      children: (
+        <>
+          <SourceEditor value={f.optionsSource ?? { type: "form", formKey: "", valueField: "", labelField: "" }} schema={schema} selfKey={f.key} onChange={(optionsSource) => set({ optionsSource })} />
+          <Checkbox style={{ marginTop: 12 }} checked={!!f.multiple}
+            onChange={(e) => set(e.target.checked ? { multiple: true, fill: undefined, unique: undefined, indexed: undefined } : { multiple: undefined })}>
+            چند رکوردی
+          </Checkbox>
+          {!f.multiple && (
+            <>
+              <Label>فیلدهایی که رکورد انتخاب‌شده پر می‌کند</Label>
+              <FillEditor lookup={f} schema={schema} value={f.fill} onChange={(fill) => set({ fill })} />
+            </>
+          )}
+        </>
+      ),
     }] : []),
     ...(f.type === "grid" ? [{ key: "columns", label: "ستون‌ها", children: <GridColumns schema={schema} f={f} onChange={onChange} /> }] : []),
     ...(!["html", "divider", "hidden", "autonumber"].includes(f.type) ? [{
@@ -240,7 +263,7 @@ function FieldProps({ schema, f, onChange, inGrid }: { schema: FormSchema; f: Fi
           <ExpressionInput value={f.validation?.expr} fields={fields} extra={["value", ...extraVars]} placeholder="value <= amount * 0.7" onChange={(expr) => setVal({ expr })} />
           <Label>پیام خطای قاعده</Label>
           <Input size="small" value={f.validation?.exprMessage ?? ""} onChange={(e) => setVal({ exprMessage: e.target.value })} />
-          {!inGrid && SCALAR_TYPES.includes(f.type) && (
+          {!inGrid && SCALAR_TYPES.includes(f.type) && !isList && (
             <Space orientation="vertical" style={{ marginTop: 12 }}>
               <Checkbox checked={!!f.unique} onChange={(e) => set({ unique: e.target.checked || undefined })}>یکتا (مقدار تکراری پذیرفته نشود)</Checkbox>
               <Checkbox checked={!!f.indexed} onChange={(e) => set({ indexed: e.target.checked || undefined })}>نمایه برای جستجو و گزارش سریع</Checkbox>

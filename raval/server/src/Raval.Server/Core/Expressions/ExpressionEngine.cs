@@ -17,7 +17,7 @@ namespace Raval.Core.Expressions;
 /// the browser and on the server, which always re-checks.
 /// Helpers: sum avg min max count sumOf avgOf minOf maxOf round abs len upper lower trim contains startsWith isEmpty coalesce iif
 /// today now addDays diffDays jalali toNumber toText faDigits enDigits
-/// validNationalCode validLegalId validSheba validCard validMobile validPostalCode.
+/// validNationalCode validLegalId validSheba validCard validMobile validPostalCode lookupValue.
 /// </summary>
 public sealed class ExpressionEngine
 {
@@ -247,6 +247,26 @@ public sealed class ExpressionEngine
         e.SetValue("validCard", new Func<JsValue, bool>(v => IranValidators.CardNumber(Text(v))));
         e.SetValue("validMobile", new Func<JsValue, bool>(v => IranValidators.Mobile(Text(v))));
         e.SetValue("validPostalCode", new Func<JsValue, bool>(v => IranValidators.PostalCode(Text(v))));
+        // lookupValue(customer, 'creditLimit'): a column of the record a form's lookup points to — the server keeps the
+        // columns expressions read in the lookup's value ({…, fields: {…}}); a lookup of several records gives a list
+        e.SetValue("lookupValue", new Func<JsValue, JsValue, JsValue>((v, col) => LookupValue(e, v, col)));
+    }
+
+    /// <summary>The column <paramref name="col"/> of a lookup's record (its own <c>fields</c> member only), null when it has
+    /// none; for a list of records the list of theirs (web/src/lib/expr.ts: lookupValue).</summary>
+    private static JsValue LookupValue(Engine e, JsValue? v, JsValue? col)
+    {
+        if (Missing(v)) return JsValue.Null;
+        var key = Missing(col) ? "" : JsString(col);
+        JsValue One(JsValue? x)
+        {
+            if (x is null || !x.IsObject() || x.IsArray()) return JsValue.Null;
+            var fields = x.AsObject().Get("fields");
+            if (!fields.IsObject() || fields.IsArray()) return JsValue.Null;
+            var o = fields.AsObject();
+            return o.HasOwnProperty(key) && o.Get(key) is { } found && !found.IsUndefined() ? found : JsValue.Null;
+        }
+        return v!.IsArray() ? new JsArray(e, v.AsArray().Select(One).ToArray()) : One(v);
     }
 
     /// <summary>

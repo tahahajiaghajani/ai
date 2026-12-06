@@ -271,17 +271,22 @@ public sealed partial class RecordStore(
             }
             candidate[f.Key] = value;
         }
+        // Records a lookup newly points to, read as the person reads them (ReadSource): they fill fields of this form and give
+        // lookupValue its columns. Values derive from the data as calculations do (Derive), whichever pass decides the modes.
+        var stored = existing is null ? null : baseData;
+        var picks = await ReadPicks(tx, who, schema, candidate, stored, ct);
+        JsonObject Derive(JsonObject d) => validator.ApplyCalcs(schema, ApplyPicks(schema, d, stored, picks));
         // Modes (visible, read-only) are decided on data in which the fields the person may not change hold their stored
         // values: a changed field that is not editable is restored and the modes decided again, until nothing changes, so
         // the person's value of a locked field never unlocks or shows another field.
         for (var pass = 0; pass <= schema.Entries.Count; pass++)
         {
-            var scope = FormValidator.Scope(schema, validator.ApplyCalcs(schema, candidate));
+            var scope = FormValidator.Scope(schema, Derive(candidate));
             var restored = false;
             foreach (var e in schema.Entries)
             {
                 var f = e.Field;
-                if (FieldTypes.Computed.Contains(f.Type) || f.Type == "hidden") continue;
+                if (FieldTypes.Computed.Contains(f.Type) || f.Type == "hidden" || f.FilledBy is not null) continue;
                 if (JsonNode.DeepEquals(candidate[f.Key], baseData[f.Key])) continue;
                 if (validator.Mode(e, scope, states).Editable) continue;
                 Restore(candidate, baseData, f.Key);
@@ -289,13 +294,13 @@ public sealed partial class RecordStore(
             }
             if (!restored) break;
         }
-        var final = validator.ApplyCalcs(schema, candidate);
+        var final = Derive(candidate);
         foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) Restore(final, baseData, f.Key);
         if (existing is null) foreach (var key in final.Select(x => x.Key).ToList()) if (schema.Field(key) is null) final.Remove(key);
 
         var changedKeys = final.Select(x => x.Key).Concat(baseData.Select(x => x.Key)).Distinct()
             .Where(k => existing is null || !JsonNode.DeepEquals(baseData[k], final[k])).ToHashSet(StringComparer.Ordinal);
-        await ResolveReferences(tx, who, engine, schema, final, existing?.Id, changedKeys, errors, ct);
+        await ResolveReferences(tx, who, engine, schema, final, existing?.Id, changedKeys, errors, ct, stored);
         if (status != "draft")
             foreach (var (k, v) in validator.Validate(schema, final, states, maskedKept)) errors.TryAdd(k, v);
         // a check does not answer for sensitive values the person may not read (no silent oracle on them)
@@ -414,11 +419,16 @@ public sealed partial class RecordStore(
         _ => J.Text(v),
     };
 
+    /// <summary>The <see cref="KeyText"/> of each record of a lookup (one for a lookup of one record), in order; a value
+    /// that names none reads as null.</summary>
+    public static List<string?> KeyTexts(FieldDef f, JsonNode? v) =>
+        FormValidator.Empty(v) ? [] : f.Multiple && v is JsonArray items ? items.Select(x => KeyText(f, x)).ToList() : [KeyText(f, v)];
+
     /// <param name="skipSensitive">no answer for fields sensitive in the record's version or in <paramref name="current"/></param>
     private static async Task CheckUnique(NpgsqlTransaction tx, Guid formId, Guid? recordId, ParsedSchema schema, JsonObject data,
         Dictionary<string, string[]> errors, CancellationToken ct, bool skipSensitive = false, ParsedSchema? current = null)
     {
-        foreach (var f in schema.Fields.Where(f => f.Unique && !(skipSensitive && RecordSecurity.SensitiveDef(f, current?.Field(f.Key)) is not null)))
+        foreach (var f in schema.Fields.Where(f => f.Unique && !f.IsList && !(skipSensitive && RecordSecurity.SensitiveDef(f, current?.Field(f.Key)) is not null)))
         {
             var text = KeyText(f, data[f.Key]);
             if (string.IsNullOrWhiteSpace(text)) continue;
@@ -449,7 +459,7 @@ public sealed partial class RecordStore(
     /// <summary>People, groups, units, files and lookups refer to rows of the database: check they exist (and that files
     /// belong to the person), and take names and labels from the database rather than from the browser.</summary>
     private async Task ResolveReferences(NpgsqlTransaction tx, UserContext who, bool trusted, ParsedSchema schema, JsonObject data, Guid? recordId,
-        IReadOnlySet<string> changed, Dictionary<string, string[]> errors, CancellationToken ct)
+        IReadOnlySet<string> changed, Dictionary<string, string[]> errors, CancellationToken ct, JsonObject? stored = null)
     {
         var c = tx.Connection!;
         // values the person did not change are kept as stored (a since-deleted user does not block editing other fields)
@@ -524,19 +534,40 @@ public sealed partial class RecordStore(
             var v = s.Holder[s.Field.Key];
             if (FormValidator.Empty(v)) continue;
             var src = s.Field.OptionsSource!;
-            var values = s.Field.Type == "lookup" ? [KeyText(s.Field, v)]
-                : v is JsonArray arr ? arr.Select(J.Text).ToList() : [J.Text(v)];
-            if (values.Any(x => x is null)) { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست."); continue; }
-            var depends = src.DependsOnField is { Length: > 0 } df ? KeyText(schema.Field(df) ?? new FieldDef { Key = df }, s.Holder[df] ?? data[df]) : null;
-            var found = await SourceOptions(c, tx, who, src, values!, depends, null, 0, ct);
-            if (found is null) { Error(s.ErrorKey, $"{s.Prefix}فهرست مرجع «{src.FormKey}» در دسترس نیست."); continue; }
-            var byValue = found.GroupBy(o => o.Value).ToDictionary(g => g.Key, g => g.First());
-            if (values.Any(x => !byValue.ContainsKey(x!))) { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» در فهرست مرجع پیدا نشد."); continue; }
-            if (s.Field.Type == "lookup")
+            var lookup = s.Field.Type == "lookup";
+            List<string?> values = lookup ? KeyTexts(s.Field, v) : v is JsonArray arr ? arr.Select(J.Text).ToList() : [J.Text(v)];
+            if (values.Any(x => x is null) || (lookup && s.Field.Multiple && v is not JsonArray))
+            { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست."); continue; }
+            // the records a lookup of several held before stay as stored: a person adds one without reading those others chose
+            var kept = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
+            if (lookup && s.Field.Multiple && stored?[s.Field.Key] is JsonArray before)
+                foreach (var o in before.OfType<JsonObject>())
+                    if (KeyText(s.Field, o) is { } k) kept.TryAdd(k, o);
+            var ask = values.Where(x => !kept.ContainsKey(x!)).Distinct().ToList();
+            var byValue = new Dictionary<string, SourceOption>(StringComparer.Ordinal);
+            if (ask.Count > 0)
             {
-                var hit = byValue[values[0]!];
-                s.Holder[s.Field.Key] = new JsonObject { ["value"] = hit.Value, ["label"] = hit.Label, ["recordId"] = hit.RecordId.ToString() };
+                var depends = src.DependsOnField is { Length: > 0 } df ? KeyText(schema.Field(df) ?? new FieldDef { Key = df }, s.Holder[df] ?? data[df]) : null;
+                var found = await SourceOptions(c, tx, who, src, ask!, depends, null, 0, ct);
+                if (found is null) { Error(s.ErrorKey, $"{s.Prefix}فهرست مرجع «{src.FormKey}» در دسترس نیست."); continue; }
+                foreach (var o in found) byValue.TryAdd(o.Value, o);
+                if (ask.Any(x => !byValue.ContainsKey(x!))) { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» در فهرست مرجع پیدا نشد."); continue; }
             }
+            if (!lookup) continue;
+            JsonObject Ref(JsonNode? sent, string value)
+            {
+                if (kept.TryGetValue(value, out var old)) return (JsonObject)old.DeepClone();
+                var hit = byValue[value];
+                var o = new JsonObject { ["value"] = hit.Value, ["label"] = hit.Label, ["recordId"] = hit.RecordId.ToString() };
+                // the chosen record's columns expressions read (lookupValue): taken by ApplyPicks from the source as the
+                // person reads it — the normalizer never keeps what a browser sends there
+                if (sent is JsonObject so && so["fields"] is JsonObject fields && J.Str(so, "recordId") == o["recordId"]!.GetValue<string>())
+                    o["fields"] = fields.DeepClone();
+                return o;
+            }
+            s.Holder[s.Field.Key] = s.Field.Multiple
+                ? new JsonArray(((JsonArray)v!).Select(x => (JsonNode?)Ref(x, KeyText(s.Field, x)!)).ToArray())
+                : Ref(v, values[0]!);
         }
     }
 

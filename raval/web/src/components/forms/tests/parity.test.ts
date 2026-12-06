@@ -2,7 +2,7 @@
 // Run: npx vitest run --dir src/components/forms
 import { describe, expect, it } from "vitest";
 import { applyCalcs, exprScope, fieldMode, validateForm } from "@/components/forms/FormRenderer";
-import type { FieldComponent, FormSchema } from "@/components/forms/schema";
+import { filledBy, type FieldComponent, type FormSchema } from "@/components/forms/schema";
 
 const S = (json: string) => JSON.parse(json) as FormSchema;
 
@@ -169,5 +169,26 @@ describe("parity with the server's FormValidator", () => {
     expect(validateForm(s, {})).toEqual({ g: "دست‌کم ۱ ردیف لازم است.", h: "دست‌کم ۲ ردیف لازم است." });
     expect(validateForm(s, { g: [{ n: "a" }], h: [{ n: "a" }] })).toEqual({ h: "دست‌کم ۲ ردیف لازم است." });
     expect(validateForm(s, { g: [{ n: "a" }, { n: "b" }, { n: "c" }], h: [{ n: "a" }, { n: "b" }] })).toEqual({ g: "حداکثر ۲ ردیف مجاز است." });
+  });
+
+  it("lookups of several records and the fields lookups fill", () => {
+    const s = S(`{"components":[
+      {"type":"lookup","key":"customer","label":"مشتری","optionsSource":{"type":"form","formKey":"c","valueField":"code","labelField":"name"},"fill":{"customerName":"name"}},
+      {"type":"text","key":"customerName","label":"نام مشتری","required":true},
+      {"type":"lookup","key":"items","label":"کالاها","multiple":true,"validation":{"min":1,"max":2},"optionsSource":{"type":"form","formKey":"p","valueField":"code","labelField":"name"}},
+      {"type":"calc","key":"n","label":"تعداد","calc":"len(items)"}]}`);
+    const scope = exprScope(s, {});
+    const field = (key: string) => s.components.find((c) => c.key === key) as FieldComponent;
+    expect(filledBy(s)).toEqual(new Map([["customerName", "customer"]]));
+    expect(fieldMode(field("customerName"), scope, undefined, false, true, filledBy(s).has("customerName"))).toEqual({ visible: true, required: false, readOnly: true });
+    expect(fieldMode(field("customer"), scope)).toEqual({ visible: true, required: false, readOnly: false });
+    expect(scope.items).toEqual([]);
+    expect(scope.customer).toBeNull();
+    expect(validateForm(s, {})).toEqual({ items: "دست‌کم ۱ مورد انتخاب کنید." });
+    expect(validateForm(s, { items: [{ value: "a" }, { value: "b" }, { value: "c" }] }).items).toBe("حداکثر ۲ مورد مجاز است.");
+    expect(validateForm(s, { items: [["a"]] }).items).toBe("مقدار درست نیست.");
+    expect(validateForm(s, { items: [{ value: "a" }], customer: [{ value: "x" }] }).customer).toBe("مقدار درست نیست.");
+    expect(validateForm(s, { items: [{ value: "a" }, { value: "b" }], customer: { value: "x" } })).toEqual({});
+    expect(applyCalcs(s, { items: [{ value: "a" }, { value: "b" }] }).n).toBe(2);
   });
 });

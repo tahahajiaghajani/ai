@@ -459,6 +459,7 @@ public sealed class RuleRunner(
         if (FormsBridge.Empty(a) && FormsBridge.Empty(b)) return true;
         if (FormsBridge.IsPrincipal(f)) return Js.Ids(a).SequenceEqual(Js.Ids(b));
         if (FieldTypes.Numeric.Contains(f.Type)) return ConditionEvaluator.Num(a) == ConditionEvaluator.Num(b);
+        if (f.Type == "lookup" && (a is JsonArray || b is JsonArray)) return JsonNode.DeepEquals(FormsBridge.ConditionValue(f, a), FormsBridge.ConditionValue(f, b));
         if (f.Type == "lookup") return Js.Text(a is JsonObject la ? la["value"] : a) == Js.Text(b is JsonObject lb ? lb["value"] : b);
         return JsonNode.DeepEquals(a, b);
     }

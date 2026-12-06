@@ -21,7 +21,10 @@ export function formatValue(f: FieldComponent | undefined, v: unknown): string {
     case "user": case "group": case "orgUnit": case "file": case "image": case "signature":
       return typeof v === "object" && !Array.isArray(v) ? String((v as any).name ?? (v as any).label ?? "") : String(v);
     case "users": case "files": return Array.isArray(v) ? v.map((x: any) => x?.name ?? "").join("، ") : String(v);
-    case "lookup": return typeof v === "object" ? String((v as any).label ?? (v as any).value ?? "") : String(v);
+    case "lookup": {
+      const one = (x: unknown) => (x && typeof x === "object" ? String((x as any).label ?? (x as any).value ?? "") : String(x ?? ""));
+      return Array.isArray(v) ? v.map(one).join("، ") : one(v);
+    }
     case "grid": return Array.isArray(v) ? `${faNum(v.length)} ردیف` : "";
     default:
       if (typeof v === "number") return faNum(v);

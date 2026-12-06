@@ -17,7 +17,7 @@ import { parseInstant } from "@/lib/jalali";
 import { enDigits, faNum, numberToWords } from "@/lib/persian";
 import { cardBank, validCard, validLegalId, validMobile, validNationalCode, validPostalCode, validSheba } from "@/lib/validators";
 import {
-  ARRAY_TYPES, COMPUTED_TYPES, fieldEntries, flattenFields, isContainer, missingValue, NON_VALUE_TYPES,
+  COMPUTED_TYPES, fieldEntries, filledBy, flattenFields, isContainer, isListField, missingValueOf, NON_VALUE_TYPES, readsSource,
   type Component, type FieldComponent, type FieldStates, type FormSchema,
 } from "./schema";
 
@@ -28,13 +28,13 @@ export type FormErrors = Record<string, string>;
 /** The data with every field present: missing or null values read as "" (text-like), [] (lists) or null. */
 export function exprScope(schema: FormSchema, data: Record<string, any>): Record<string, any> {
   const scope: Record<string, any> = { ...data };
-  for (const f of flattenFields(schema.components)) if (scope[f.key] === undefined || scope[f.key] === null) scope[f.key] = missingValue(f.type);
+  for (const f of flattenFields(schema.components)) if (scope[f.key] === undefined || scope[f.key] === null) scope[f.key] = missingValueOf(f);
   return scope;
 }
 
 function rowScope(grid: FieldComponent, row: unknown): Record<string, any> {
   const scope: Record<string, any> = row && typeof row === "object" && !Array.isArray(row) ? { ...(row as any) } : {};
-  for (const c of grid.components ?? []) if (scope[c.key] === undefined || scope[c.key] === null) scope[c.key] = missingValue(c.type);
+  for (const c of grid.components ?? []) if (scope[c.key] === undefined || scope[c.key] === null) scope[c.key] = missingValueOf(c);
   return scope;
 }
 
@@ -76,12 +76,13 @@ export function applyCalcs(schema: FormSchema, data: Record<string, any>): Recor
   return next;
 }
 
-/** Visibility, required and read-only of a field; `data` should be exprScope(schema, data). */
-export function fieldMode(f: FieldComponent, data: Record<string, any>, states?: FieldStates, readOnly?: boolean, parentVisible = true): { visible: boolean; required: boolean; readOnly: boolean } {
+/** Visibility, required and read-only of a field; `data` should be exprScope(schema, data). `filled`: a lookup fills the
+ *  field (filledBy(schema)), which makes it derived, as a calculation is. */
+export function fieldMode(f: FieldComponent, data: Record<string, any>, states?: FieldStates, readOnly?: boolean, parentVisible = true, filled = false): { visible: boolean; required: boolean; readOnly: boolean } {
   const s = states?.[f.key];
   const visible = !parentVisible ? false : s === "hidden" ? false : f.type === "hidden" ? false : !blank(f.visibleIf) ? !!tryEval(f.visibleIf, data, true) : true;
   const forcedEditable = s === "editable" || s === "required";
-  const computed = COMPUTED_TYPES.includes(f.type);
+  const computed = COMPUTED_TYPES.includes(f.type) || filled;
   const ro = !!readOnly || computed || s === "readonly" || (!forcedEditable && (!blank(f.readOnlyIf) ? !!tryEval(f.readOnlyIf, data, false) : false));
   const required = !ro && visible && (s === "required" || !!f.required || (!blank(f.requiredIf) ? !!tryEval(f.requiredIf, data, false) : false));
   return { visible, required, readOnly: ro };
@@ -94,9 +95,10 @@ const requiredMessage = (f: FieldComponent) => `«${f.label}» لازم است.`
 export function validateForm(schema: FormSchema, data: Record<string, any>, states?: FieldStates, opts?: { skip?: string[] }): FormErrors {
   const errors: FormErrors = {};
   const scope = exprScope(schema, data);
+  const filled = filledBy(schema);
   for (const { field: f, conditions } of fieldEntries(schema.components)) {
     const parentVisible = conditions.every((c) => !!tryEval(c, scope, true));
-    const m = fieldMode(f, scope, states, false, parentVisible);
+    const m = fieldMode(f, scope, states, false, parentVisible, filled.has(f.key));
     if (!m.visible || m.readOnly) continue;
     if (opts?.skip?.includes(f.key)) continue;
     const v = data[f.key];
@@ -112,11 +114,12 @@ export function validateForm(schema: FormSchema, data: Record<string, any>, stat
   return errors;
 }
 
-/** A list-valued field (grid, multiselect, checkboxes, users, files) with a minimum number of rows or items: the minimum
- *  holds when the value is empty too, whether or not the field is required (server: FormValidator.HasMinItems). */
+/** A list-valued field (grid, multiselect, checkboxes, users, files, a lookup of several records) with a minimum number of
+ *  rows or items: the minimum holds when the value is empty too, whether or not the field is required (server:
+ *  FormValidator.HasMinItems). */
 export function hasMinItems(f: FieldComponent): boolean {
   const positive = (x: unknown) => x !== undefined && x !== null && x !== "" && Number(x) > 0;
-  return ARRAY_TYPES.includes(f.type) && ((f.type === "grid" && (wholeRows(f.minRows, Math.ceil) ?? 0) > 0) || positive(f.validation?.min));
+  return isListField(f) && ((f.type === "grid" && (wholeRows(f.minRows, Math.ceil) ?? 0) > 0) || positive(f.validation?.min));
 }
 
 /** String(v) of JavaScript. */
@@ -211,6 +214,11 @@ export function checkType(f: FieldComponent, v: unknown): string | null {
       break;
     case "grid":
       if (!Array.isArray(v)) return "مقدار جدول درست نیست.";
+      break;
+    // a record is an object {value, label, recordId} (a value alone is read as one), several records a list of them: the
+    // server reads the value so before its check (ValueNormalizer), so only a list where one record belongs fails
+    case "lookup":
+      if (f.multiple ? Array.isArray(v) && v.some((x) => Array.isArray(x)) : Array.isArray(v)) return VALUE_ERROR;
       break;
   }
   return null;
@@ -320,6 +328,10 @@ interface Ctx {
   data: Record<string, any>;
   scope: Record<string, any>;
   set: (key: string, v: unknown) => void;
+  /** several fields at once (a lookup and the fields it fills), dependents of each cleared */
+  setMany: (values: Record<string, unknown>) => void;
+  /** a change computed from the latest data when an answer arrives (/pick); null changes nothing */
+  update: (change: (latest: Record<string, any>) => Record<string, unknown> | null) => void;
   states?: FieldStates;
   readOnly?: boolean;
   errors?: FormErrors;
@@ -329,13 +341,26 @@ interface Ctx {
 }
 
 const RenderCtx = createContext<Ctx | null>(null);
-const DEFAULT_CTX: Ctx = { schema: { components: [] }, data: {}, scope: {}, set: () => {} };
+const DEFAULT_CTX: Ctx = { schema: { components: [] }, data: {}, scope: {}, set: () => {}, setMany: () => {}, update: () => {} };
 /** FieldInput also works on its own (e.g. a designer's default value): then there is no form around it. */
 const useCtx = () => useContext(RenderCtx) ?? DEFAULT_CTX;
 
 export function FormRenderer({ schema, value, onChange, fieldStates, readOnly, errors, formId, version, masked }: Props) {
   const data = value ?? {};
-  const set = (key: string, v: unknown) => onChange?.(applyCalcs(schema, clearDependents(schema, key, { ...data, [key]: v })));
+  // the data an answer that arrives later builds on: this render's, or what a change made since
+  const latest = useRef(data);
+  latest.current = data;
+  const commit = (next: Record<string, any>) => {
+    latest.current = next;
+    onChange?.(next);
+  };
+  const set = (key: string, v: unknown) => commit(applyCalcs(schema, clearDependents(schema, key, { ...data, [key]: v })));
+  const setMany = (values: Record<string, unknown>) =>
+    commit(applyCalcs(schema, Object.keys(values).reduce((d, k) => clearDependents(schema, k, d), { ...data, ...values })));
+  const update = (change: (now: Record<string, any>) => Record<string, unknown> | null) => {
+    const values = change(latest.current);
+    if (values) commit(applyCalcs(schema, { ...latest.current, ...values }));
+  };
   useEffect(() => {
     // defaults and calculations on first render
     if (readOnly) return;
@@ -348,11 +373,11 @@ export function FormRenderer({ schema, value, onChange, fieldStates, readOnly, e
       }
     }
     const calc = applyCalcs(schema, withDefaults);
-    if (changed || JSON.stringify(calc) !== JSON.stringify(data)) onChange?.(calc);
+    if (changed || JSON.stringify(calc) !== JSON.stringify(data)) commit(calc);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [schema]);
   const scope = useMemo(() => exprScope(schema, data), [schema, data]);
-  const ctx: Ctx = { schema, data, scope, set, states: fieldStates, readOnly, errors, formId, version, masked };
+  const ctx: Ctx = { schema, data, scope, set, setMany, update, states: fieldStates, readOnly, errors, formId, version, masked };
   return (
     <RenderCtx.Provider value={ctx}>
       <Form layout="vertical" component="div">
@@ -416,10 +441,10 @@ function Nodes({ list }: { list: Component[] }) {
 }
 
 function Field({ f }: { f: FieldComponent }) {
-  const { scope, data, set, states, readOnly, errors, masked } = useCtx();
+  const { schema, scope, data, set, states, readOnly, errors, masked } = useCtx();
   if (f.type === "divider") return <Divider>{f.label}</Divider>;
   if (f.type === "html") return <Html content={f.content ?? f.label} />;
-  const mode = fieldMode(f, scope, states, readOnly);
+  const mode = fieldMode(f, scope, states, readOnly, true, filledBy(schema).has(f.key));
   if (!mode.visible) return null;
   const v = data[f.key];
   const err = errors?.[f.key];
@@ -584,28 +609,91 @@ function RemoteChoice({ f, v, onChange, disabled, path, row }: { f: FieldCompone
   );
 }
 
-/** A record of another form: value {value, label, recordId}; labels come from the server. */
+/** What choosing a record gives the form (GET /forms/{id}/pick/{field}, server: RecordStore.Pick): the record as the person
+ *  may read it — the columns expressions read, the values it fills (a value they read masked is withheld: left empty). */
+export interface LookupPick {
+  value: string;
+  label: string;
+  recordId: string;
+  fields: Record<string, unknown>;
+  fill: Record<string, unknown>;
+  withheld: string[];
+}
+
+/** A lookup's value as the save stores it (server: LookupPick.Ref). */
+export const pickRef = (p: LookupPick): Record<string, unknown> =>
+  ({ value: p.value, label: p.label, recordId: p.recordId, ...(p.fields && Object.keys(p.fields).length > 0 ? { fields: p.fields } : {}) });
+
+const lookupRef = (x: unknown): RemoteOption | null =>
+  x && typeof x === "object" && !Array.isArray(x) ? (x as RemoteOption) : x !== null && x !== undefined && x !== "" ? { value: String(x), label: String(x) } : null;
+
+/** A record of another form: value {value, label, recordId}, a lookup of several records a list of them; labels come from
+ *  the server. A lookup that fills fields or whose columns expressions read (readsSource) asks /pick for the chosen record:
+ *  the form shows what the save will take, which the server takes again as the person saving may read that record. */
 function LookupInput({ f, v, onChange, disabled, path, row }: { f: FieldComponent; v: any; onChange: (v: unknown) => void; disabled: boolean; path: string; row?: Record<string, any> }) {
+  const { schema, formId, version, scope, setMany, update } = useCtx();
   const [q, setQ] = useState("");
+  const [picking, setPicking] = useState(0);
   const { data, isFetching, waiting } = useRemoteOptions(f, path, q, row);
-  const current = v && typeof v === "object" ? (v as RemoteOption) : v ? { value: String(v), label: String(v) } : null;
-  const options = [...(current && !(data ?? []).some((o) => o.value === current.value) ? [current] : []), ...(data ?? [])];
-  if (disabled) return <Input value={current?.label ?? current?.value ?? ""} disabled />;
+  const multiple = !!f.multiple;
+  const current = (multiple ? (Array.isArray(v) ? v : v ? [v] : []) : [v]).map(lookupRef).filter((x): x is RemoteOption => !!x);
+  const options = [...current.filter((c) => !(data ?? []).some((o) => o.value === c.value)), ...(data ?? [])];
+  // the form's own lookups only (not a value edited on its own, as a designer's default)
+  const reads = !!formId && path === f.key && readsSource(schema, f);
+  const dep = f.optionsSource?.dependsOn?.field;
+  const depends = dep ? keyValue(row?.[dep] ?? scope[dep]) : undefined;
+  if (disabled) {
+    if (!multiple) return <Input value={current[0]?.label ?? current[0]?.value ?? ""} disabled />;
+    return current.length > 0
+      ? <Space wrap>{current.map((c) => <Tag key={c.value}>{c.label || c.value}</Tag>)}</Space>
+      : <Typography.Text type="secondary">—</Typography.Text>;
+  }
+  const pick = (value: string) => {
+    setPicking((n) => n + 1);
+    return api.get<LookupPick>(`/forms/${formId}/pick/${f.key}`, { value, depends, version: version === undefined ? undefined : String(version) })
+      .catch((e) => { message.error(errorMessage(e)); return null; })
+      .finally(() => setPicking((n) => n - 1));
+  };
+  const chooseOne = (val: string | undefined) => {
+    const o = val === undefined ? undefined : options.find((x) => x.value === val);
+    const ref = o ? { value: o.value, label: o.label, recordId: o.recordId ?? null } : null;
+    if (!reads) { onChange(ref); return; }
+    // the fields it fills are empty until the record's answer (and stay so for a value this person reads masked)
+    const targets = [...filledBy(schema)].filter(([, by]) => by === f.key).map(([t]) => [t, null]);
+    setMany({ [f.key]: ref, ...Object.fromEntries(targets) });
+    if (!o) return;
+    void pick(o.value).then((p) => p && update((now) => (keyValue(now[f.key]) === p.value ? { [f.key]: pickRef(p), ...p.fill } : null)));
+  };
+  const chooseMany = (vals: string[]) => {
+    const kept = new Map(current.map((c) => [c.value, c]));
+    onChange(vals.map((val) => {
+      const o = kept.get(val) ?? options.find((x) => x.value === val);
+      return kept.has(val) ? o : { value: val, label: o?.label ?? val, recordId: o?.recordId ?? null };
+    }));
+    const added = vals.filter((val) => !kept.has(val));
+    if (!reads || added.length === 0) return;
+    void Promise.all(added.map(pick)).then((picks) => {
+      const got = new Map(picks.filter((p): p is LookupPick => !!p).map((p) => [p.value, p]));
+      update((now) => {
+        const items = now[f.key];
+        if (!Array.isArray(items) || !items.some((x) => got.has(keyValue(x) ?? ""))) return null;
+        return { [f.key]: items.map((x) => { const p = got.get(keyValue(x) ?? ""); return p ? pickRef(p) : x; }) };
+      });
+    });
+  };
   return (
     <Select
+      mode={multiple ? "multiple" : undefined}
       showSearch
       filterOption={false}
       onSearch={setQ}
-      loading={isFetching}
+      loading={isFetching || picking > 0}
       allowClear
       disabled={waiting}
       placeholder={waiting ? "ابتدا فیلد وابسته را پر کنید" : f.placeholder ?? "جستجو…"}
-      value={current?.value}
+      value={multiple ? current.map((c) => c.value) : current[0]?.value}
       options={options.map((o) => ({ value: o.value, label: o.label }))}
-      onChange={(val) => {
-        const o = options.find((x) => x.value === val);
-        onChange(o ? { value: o.value, label: o.label, recordId: o.recordId ?? null } : null);
-      }}
+      onChange={(val: string | string[] | undefined) => (multiple ? chooseMany(Array.isArray(val) ? val : []) : chooseOne(typeof val === "string" ? val : undefined))}
       style={{ width: "100%" }}
     />
   );

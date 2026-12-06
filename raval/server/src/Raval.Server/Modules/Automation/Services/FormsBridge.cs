@@ -148,6 +148,8 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security,
             case "file" or "image" or "signature":
                 return v is JsonObject fo && Js.Str(fo, "name") is { } name ? JsonValue.Create(name) : null;
             case "lookup":
+                // a lookup of several records: the list of their values (RecordSecurity.FieldSql reads it so)
+                if (v is JsonArray refs) return new JsonArray(refs.Select(x => (JsonNode?)(x is JsonObject xo ? xo["value"]?.DeepClone() : x?.DeepClone())).ToArray());
                 return v is JsonObject lo ? lo["value"]?.DeepClone() : v?.DeepClone();
             case "grid":
                 return v is JsonArray rows ? new JsonArray(rows.Select(r => (JsonNode?)JsonValue.Create(r?.ToJsonString())).ToArray()) : null;

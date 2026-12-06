@@ -2,8 +2,9 @@
 // patterns and expressions — syntax and the subset the browser's interpreter (lib/expr.ts) runs.
 import { HELPERS, parse } from "@/lib/expr";
 import {
-  CHOICE_TYPES, fieldEntries, flattenFields, isContainer, KEY_PATTERN, NUMERIC_TYPES, RESERVED_KEYS, SCALAR_TYPES,
-  type Component, type FieldComponent, type FormSchema,
+  CHOICE_TYPES, FIELD_TYPE_LABELS, fieldEntries, fillable, flattenFields, isContainer, KEY_PATTERN, lookupValueCalls, lookupValueLiteral,
+  NUMERIC_TYPES, RESERVED_KEYS, SCALAR_TYPES,
+  type Component, type FieldComponent, type FieldType, type FormSchema,
 } from "@/components/forms/schema";
 import type { LintIssue } from "../api";
 
@@ -52,6 +53,7 @@ export function quickLint(schema: FormSchema): LintIssue[] {
     if (!src || !src.trim()) return;
     const r = checkExpression(src);
     if (r.error) return err(key, `${what} «${key}»: ${r.error}`);
+    if (!lookupValueLiteral(src)) err(key, `${what} «${key}»: lookupValue یک فیلد ارجاع و نام ستون به‌صورت متن ثابت می‌گیرد، مثل lookupValue(customer, 'creditLimit').`);
     for (const id of r.identifiers) if (!known.has(id) && !extra.includes(id) && !(id in HELPERS)) warn(key, `${what} «${key}» به «${id}» اشاره می‌کند که فیلدی با این کلید نیست.`);
   };
 
@@ -83,6 +85,7 @@ export function quickLint(schema: FormSchema): LintIssue[] {
     const v = f.validation;
     if (v && v.min !== undefined && v.max !== undefined && v.min > v.max) err(f.key, `در «${f.label}» حداقل از حداکثر بزرگ‌تر است.`);
     if ((f.unique || f.indexed) && !SCALAR_TYPES.includes(f.type)) err(f.key, `«${f.label}» نمی‌تواند یکتا یا نمایه‌دار باشد.`);
+    if (f.type === "lookup" && f.multiple && (f.unique || f.indexed)) err(f.key, `ارجاع چندرکوردی «${f.label}» نمی‌تواند یکتا یا نمایه‌دار باشد.`);
     if (f.type === "grid") {
       if (inGrid) return err(f.key, "جدول درون جدول مجاز نیست.");
       if (!f.components?.length) err(f.key, `جدول «${f.label}» ستون ندارد.`);
@@ -118,5 +121,30 @@ export function quickLint(schema: FormSchema): LintIssue[] {
   };
   walk(schema.components ?? []);
   if (fieldEntries(schema.components ?? []).length === 0) warn(undefined, "فرم هیچ فیلدی ندارد.");
+  lookups(schema, err);
   return issues;
+}
+
+/** The fields lookups fill and the lookups lookupValue reads (server: FormLinter.LintLookups, which also checks the source
+ *  form's columns at publish). */
+function lookups(schema: FormSchema, err: (key: string | undefined, message: string) => void) {
+  const all = flattenFields(schema.components ?? []);
+  const byKey = new Map(all.map((f) => [f.key, f]));
+  const typeLabel = (t: string) => FIELD_TYPE_LABELS[t as FieldType] ?? t;
+  const fillers = new Map<string, string>();
+  for (const f of all) {
+    if (f.type !== "lookup" || !f.fill || Object.keys(f.fill).length === 0) continue;
+    if (f.multiple) { err(f.key, `«${f.label}» چند رکورد می‌گیرد؛ پر کردن فیلدها فقط از ارجاع تک‌رکوردی ممکن است.`); continue; }
+    for (const [target, column] of Object.entries(f.fill)) {
+      const t = byKey.get(target);
+      if (!t) { err(f.key, `فیلد «${target}» که «${f.label}» پر می‌کند در این فرم نیست.`); continue; }
+      if (t === f || !fillable(t.type)) { err(f.key, `«${t.label}» از نوع «${typeLabel(t.type)}» از ارجاع پر نمی‌شود.`); continue; }
+      if (fillers.has(t.key)) { err(f.key, `«${t.label}» را ارجاع دیگری («${fillers.get(t.key)}») پر می‌کند.`); continue; }
+      fillers.set(t.key, f.key);
+      if (t.calc?.trim()) err(f.key, `«${t.label}» فرمول دارد و از ارجاع پر نمی‌شود.`);
+      if (!column?.trim()) err(f.key, `ستونی که «${t.label}» را پر می‌کند مشخص نیست.`);
+    }
+  }
+  for (const key of lookupValueCalls(schema.components ?? []).keys())
+    if (byKey.get(key)?.type !== "lookup") err(key, `lookupValue فقط فیلد ارجاع را می‌خواند؛ «${key}» ارجاع به فرم دیگر نیست.`);
 }

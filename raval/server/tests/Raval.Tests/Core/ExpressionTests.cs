@@ -107,6 +107,27 @@ public class ExpressionTests
         Assert.Equal(0, _e.Evaluate("diffDays('2026-12-01')", none)!.GetValue<long>());
     }
 
+    /// <summary>lookupValue reads a column the server took with a lookup's choice (the value's own <c>fields</c> member), null
+    /// when there is none; a lookup of several records gives the list of theirs. The same cases in web/src/lib/expr.parity.test.ts.</summary>
+    [Fact]
+    public void LookupValue_reads_the_columns_taken_with_the_choice()
+    {
+        var vars = new Dictionary<string, JsonNode?>
+        {
+            ["customer"] = JsonNode.Parse("""{"value":"C1","label":"علی","recordId":"r1","fields":{"creditLimit":100,"zero":0,"none":null}}"""),
+            ["items"] = JsonNode.Parse("""[{"value":"P1","fields":{"price":100}},{"value":"P2","fields":{"price":250}},{"value":"P3"}]"""),
+            ["plain"] = "C1", ["empty"] = null, ["odd"] = JsonNode.Parse("""{"fields":[1,2]}"""),
+        };
+        Assert.Equal(200, _e.Evaluate("lookupValue(customer, 'creditLimit') * 2", vars)!.GetValue<long>());
+        Assert.Equal(0, _e.Evaluate("lookupValue(customer, 'zero')", vars)!.GetValue<long>());
+        Assert.True(_e.EvaluateBool("lookupValue(customer, 'none') === null && lookupValue(customer, 'missing') === null", vars));
+        Assert.True(_e.EvaluateBool("lookupValue(customer, 'toString') === null && lookupValue(customer) === null", vars));
+        Assert.True(_e.EvaluateBool("lookupValue(plain, 'creditLimit') === null && lookupValue(empty, 'creditLimit') === null && lookupValue(odd, '0') === null", vars));
+        Assert.Equal(350, _e.Evaluate("sum(lookupValue(items, 'price'))", vars)!.GetValue<long>());
+        Assert.Equal(2, _e.Evaluate("count(lookupValue(items, 'price'))", vars)!.GetValue<long>());
+        Assert.True(_e.EvaluateBool("lookupValue(items, 'price')[2] === null && len(lookupValue(items, 'price')) === 3", vars));
+    }
+
     [Fact]
     public void GridColumnAggregates()
     {

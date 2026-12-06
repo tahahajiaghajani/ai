@@ -298,6 +298,42 @@ public class FormValidatorTests
         Assert.Empty(_v.Validate(s, D("""{"name":"123","nc":"0499370899","phone":"02188776655","city":"thr","vip":true,"n":1,"day":"2026-12-01"}"""), null));
     }
 
+    /// <summary>A lookup of several records is a list (missing: [], its fewest and most items, each item one record) and a
+    /// field a lookup fills is derived — read-only and never required, as a calculation; same cases as parity.test.ts.</summary>
+    [Fact]
+    public void LookupsOfSeveralRecordsAndFilledFields()
+    {
+        var s = S("""
+            {"components":[
+              {"type":"lookup","key":"customer","label":"مشتری","optionsSource":{"formKey":"c","valueField":"code","labelField":"name"},"fill":{"customerName":"name"}},
+              {"type":"text","key":"customerName","label":"نام مشتری","required":true},
+              {"type":"lookup","key":"items","label":"کالاها","multiple":true,"validation":{"min":1,"max":2},"optionsSource":{"formKey":"p","valueField":"code","labelField":"name"}},
+              {"type":"calc","key":"n","label":"تعداد","calc":"len(items)"}
+            ]}
+            """);
+        var scope = FormValidator.Scope(s, D("{}"));
+        Assert.Equal(new FieldMode(true, false, true), _v.Mode(s.Field("customerName")!, scope, null));
+        Assert.Equal(new FieldMode(true, false, false), _v.Mode(s.Field("customer")!, scope, null));
+        Assert.True(JsonNode.DeepEquals(new JsonArray(), scope["items"]));
+        Assert.Null(scope["customer"]);
+        var empty = _v.Validate(s, D("{}"), null);
+        Assert.Equal(["items"], empty.Keys.ToArray());
+        Assert.Equal("دست‌کم ۱ مورد انتخاب کنید.", empty["items"][0]);
+        Assert.Equal("حداکثر ۲ مورد مجاز است.", _v.Validate(s, D("""{"items":[{"value":"a"},{"value":"b"},{"value":"c"}]}"""), null)["items"][0]);
+        Assert.Equal("مقدار درست نیست.", _v.Validate(s, D("""{"items":[["a"]]}"""), null)["items"][0]);
+        Assert.Equal("مقدار درست نیست.", _v.Validate(s, D("""{"items":[{"value":"a"}],"customer":[{"value":"x"}]}"""), null)["customer"][0]);
+        Assert.Empty(_v.Validate(s, D("""{"items":[{"value":"a"},{"value":"b"}],"customer":{"value":"x"}}"""), null));
+        Assert.Equal(2, _v.ApplyCalcs(s, D("""{"items":[{"value":"a"},{"value":"b"}]}"""))["n"]!.GetValue<long>());
+
+        // the value as stored: a record once, blanks dropped, and nothing the browser sends besides value, label and id
+        var items = s.Field("items")!;
+        void Same(string expected, JsonNode? actual) => Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expected), actual), actual?.ToJsonString());
+        Same("""[{"value":"a","label":null,"recordId":null},{"value":"b","label":"ب","recordId":null}]""",
+            ValueNormalizer.Normalize(items, JsonNode.Parse("""["a", {"value":"b","label":"ب","fields":{"price":1}}, "a", "", null]""")));
+        Same("""[{"value":"a","label":null,"recordId":null}]""", ValueNormalizer.Normalize(items, "a"));
+        Same("""{"value":"x","label":null,"recordId":null}""", ValueNormalizer.Normalize(s.Field("customer")!, JsonNode.Parse("""{"value":"x","fields":{"y":1}}""")));
+    }
+
     [Fact]
     public void RedactionFindsIdentifiersAsPeoplePrintThem()
     {

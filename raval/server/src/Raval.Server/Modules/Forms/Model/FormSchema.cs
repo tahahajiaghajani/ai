@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Raval.Core.Conditions;
 
 namespace Raval.Modules.Forms.Model;
@@ -62,6 +63,20 @@ public static class FieldTypes
         ["files"] = "چند فایل", ["image"] = "تصویر", ["signature"] = "امضا", ["lookup"] = "ارجاع به فرم دیگر", ["grid"] = "جدول تکرارشونده",
         ["calc"] = "محاسباتی", ["html"] = "متن ثابت", ["divider"] = "جداکننده", ["hidden"] = "پنهان", ["autonumber"] = "شمارهٔ خودکار",
     };
+
+    /// <summary>How SQL reads a field (a lookup of several records is a list of their values).</summary>
+    public static FieldKind Kind(FieldDef f) => f.Type == "lookup" && f.Multiple ? FieldKind.TextArray : Kind(f.Type);
+
+    /// <summary>Fields a lookup may fill (<see cref="FieldDef.Fill"/>): one stored value of the record's own, not a
+    /// calculation, a list of rows, files (they belong to one record) or another lookup.</summary>
+    public static bool Fillable(string type) =>
+        Known(type) && !Computed.Contains(type) && !NonValue.Contains(type) && !Files.Contains(type) && type is not ("grid" or "lookup");
+
+    /// <summary>Whether a field of the source form can fill a field of this type: the same type, numbers into numbers, or
+    /// anything but rows and files as its text into a text field.</summary>
+    public static bool FillsInto(FieldDef source, FieldDef target) =>
+        !Files.Contains(source.Type) && source.Type != "grid" && !NonValue.Contains(source.Type) &&
+        (source.Type == target.Type || (Numeric.Contains(source.Type) && Numeric.Contains(target.Type)) || target.Type is "text" or "textarea");
 
     /// <summary>How SQL reads a field of this type (conditions, sorting, indexes).</summary>
     public static FieldKind Kind(string type) => type switch
@@ -142,9 +157,19 @@ public sealed class FieldDef
     public int? Width { get; init; }
     public string? Accept { get; init; }
     public double? MaxSizeMb { get; init; }
+    /// <summary>lookup: several records of the source form (the value is a list of {value, label, recordId}).</summary>
+    public bool Multiple { get; init; }
+    /// <summary>lookup (of one record): fields of this form filled from the chosen record — target key → the source form's
+    /// field — on the server, as the person saving may read that record (RecordStore.ReadSource).</summary>
+    public IReadOnlyDictionary<string, string>? Fill { get; init; }
+    /// <summary>The lookup that fills this field (<see cref="Fill"/>): its value is derived, read-only as a calculation is.</summary>
+    public string? FilledBy { get; internal set; }
 
     public bool HasStaticOptions => Options is { Count: > 0 } && OptionsSource is null;
-    public bool IsMultiple => FieldTypes.Multiple.Contains(Type);
+    public bool IsMultiple => FieldTypes.Multiple.Contains(Type) || (Type == "lookup" && Multiple);
+    /// <summary>A list value (grid, multi-select, check boxes, people, files, a lookup of several records): a missing one
+    /// reads as [] in expressions and an empty one is missing.</summary>
+    public bool IsList => FieldTypes.Arrays.Contains(Type) || (Type == "lookup" && Multiple);
 
     public string? OptionLabel(string? value) =>
         value is null ? null : Options?.FirstOrDefault(o => o.Value == value)?.Label ?? value;
@@ -197,6 +222,57 @@ public sealed class ParsedSchema
     public IEnumerable<FieldDef> Fields => Entries.Select(e => e.Field);
     public FieldDef? Field(string key) => ByKey.TryGetValue(key, out var e) ? e.Field : null;
 
+    /// <summary>The columns of the chosen record that expressions read with lookupValue(field, 'column'), per lookup field:
+    /// the server takes them with the lookup's value (as the person saving reads that record), the browser from /pick.</summary>
+    public IReadOnlyDictionary<string, IReadOnlySet<string>> LookupColumns { get; private set; } = new Dictionary<string, IReadOnlySet<string>>();
+
+    /// <summary>Whether saving reads the record a lookup points to: it fills fields or expressions read its columns.</summary>
+    public bool ReadsSource(FieldDef f) =>
+        f.Type == "lookup" && f.OptionsSource is not null && ((f.Fill is { Count: > 0 } && !f.Multiple) || LookupColumns.ContainsKey(f.Key));
+
+    /// <summary>The fields a lookup fills (those whose <see cref="FieldDef.FilledBy"/> it is).</summary>
+    public IEnumerable<FieldDef> FilledBy(FieldDef lookup) => Fields.Where(t => t.FilledBy == lookup.Key);
+
+    /// <summary>lookupValue(field, 'column') with a literal column, as written in an expression.</summary>
+    public static readonly Regex LookupValueRe = new(@"\blookupValue\s*\(\s*([A-Za-z_$][\w$]*)\s*,\s*(?:'([^'\\]*)'|""([^""\\]*)"")\s*\)", RegexOptions.CultureInvariant);
+
+    /// <summary>The properties of a component that hold expressions (their lookupValue calls are read).</summary>
+    private static bool IsExpressionKey(string key) =>
+        key is "calc" or "expr" or "default" || key.EndsWith("If", StringComparison.Ordinal) || key.EndsWith("Expr", StringComparison.Ordinal);
+
+    /// <summary>Every lookupValue(field, 'column') of the expressions of these components: field → columns.</summary>
+    public static Dictionary<string, HashSet<string>> LookupValueCalls(JsonNode? components)
+    {
+        var calls = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        LookupCalls(components, calls, 0);
+        return calls;
+    }
+
+    private static void LookupCalls(JsonNode? n, Dictionary<string, HashSet<string>> into, int depth)
+    {
+        if (depth > 40) return;
+        switch (n)
+        {
+            case JsonObject o:
+                foreach (var (k, v) in o)
+                {
+                    if (IsExpressionKey(k) && v is JsonValue jv && jv.GetValueKind() == JsonValueKind.String)
+                        foreach (Match m in LookupValueRe.Matches(jv.GetValue<string>()))
+                        {
+                            var column = m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value;
+                            if (column.Length == 0) continue;
+                            if (!into.TryGetValue(m.Groups[1].Value, out var set)) into[m.Groups[1].Value] = set = new HashSet<string>(StringComparer.Ordinal);
+                            set.Add(column);
+                        }
+                    else LookupCalls(v, into, depth + 1);
+                }
+                break;
+            case JsonArray a:
+                foreach (var v in a) LookupCalls(v, into, depth + 1);
+                break;
+        }
+    }
+
     private static readonly ConditionalWeakTable<JsonObject, ParsedSchema> Cache = new();
 
     /// <summary>Parses (cached per JsonObject instance — callers must not mutate a schema after parsing it).</summary>
@@ -206,6 +282,13 @@ public sealed class ParsedSchema
         var entries = new List<FieldEntry>();
         Walk(schema["components"] as JsonArray, [], entries, 0);
         var parsed = new ParsedSchema(schema, entries, ParseSettings(schema["settings"] as JsonObject));
+        // a field one lookup fills is derived (the first lookup naming it; the linter refuses a second)
+        foreach (var lookup in parsed.Fields.Where(f => f.Type == "lookup" && !f.Multiple && f.Fill is { Count: > 0 }))
+            foreach (var target in lookup.Fill!.Keys)
+                if (parsed.Field(target) is { FilledBy: null } t && t != lookup && FieldTypes.Fillable(t.Type)) t.FilledBy = lookup.Key;
+        var calls = LookupValueCalls(schema["components"]);
+        parsed.LookupColumns = calls.Where(x => parsed.Field(x.Key)?.Type == "lookup")
+            .ToDictionary(x => x.Key, x => (IReadOnlySet<string>)x.Value, StringComparer.Ordinal);
         Cache.AddOrUpdate(schema, parsed);
         return parsed;
     }
@@ -309,6 +392,10 @@ public sealed class ParsedSchema
             Width = J.Int(c, "width"),
             Accept = J.Str(c, "accept"),
             MaxSizeMb = J.Num(c, "maxSizeMb"),
+            Multiple = type == "lookup" && J.Bool(c, "multiple"),
+            Fill = type == "lookup" && c["fill"] is JsonObject fill
+                ? fill.Where(x => J.Text(x.Value) is { Length: > 0 }).ToDictionary(x => x.Key, x => J.Text(x.Value)!, StringComparer.Ordinal)
+                : null,
         };
     }
 
