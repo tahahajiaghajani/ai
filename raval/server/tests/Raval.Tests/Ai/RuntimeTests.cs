@@ -543,7 +543,7 @@ public class LlamaRuntimeTests : IAsyncLifetime
         GgufFiles.Write(Path.Combine(options.ModelsDir, "chat-a.gguf"), "qwen3", layers: 4, ctx: 8192, padding: 1024);
         var profile = _profile = HardwareProfile.From(new HardwareInfo("test", "h", 8, 4, true, false, 16_384, 12_000, 100_000, []), new RavalOptions { Resources = { Profile = "small" } });
         _registry = new ModelRegistry(options, null, profile.ModelTier);
-        _settings = new AiSettingsCache(null!);
+        _settings = new AiSettingsCache(_ => Task.FromResult(new AiSettings())); // never refreshed: the test sets them
         _settings.Set(new AiSettings { PreloadChat = false, IdleUnloadMinutes = 5, UnloadIdleOnlyUnderPressure = true });
         _host = new FakeProcessHost(_net) { LoadingChecks = 1 };
         _runtime = new LlamaRuntime(options, profile, _registry, _settings, _res, _host, _net.Factory(), _time, NullLogger<LlamaRuntime>.Instance);

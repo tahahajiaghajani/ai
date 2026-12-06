@@ -82,13 +82,15 @@ public sealed class AiModule : IModule
         services.AddHostedService<AiBackground>();
     }
 
-    /// <summary>Router targets and settings flow into the scheduler as they change.</summary>
+    /// <summary>Router targets and settings flow into the scheduler as they change. The scheduler reads each change under
+    /// its lock as it applies it, so of changes handed over at the same time the newest stays; listening starts before
+    /// the first hand-over, so a change made meanwhile is not missed.</summary>
     internal static void Wire(AiScheduler scheduler, ProviderRouter router, AiSettingsCache settings)
     {
-        scheduler.Policy = SchedulerPolicy.From(settings.Current);
-        settings.Changed += () => scheduler.Policy = SchedulerPolicy.From(settings.Current);
-        router.Changed += () => scheduler.SetTargets(router.Specs);
-        scheduler.SetTargets(router.Specs);
+        settings.Changed += () => scheduler.SetPolicy(() => SchedulerPolicy.From(settings.Current));
+        router.Changed += () => scheduler.SetTargets(() => router.Specs);
+        scheduler.SetPolicy(() => SchedulerPolicy.From(settings.Current));
+        scheduler.SetTargets(() => router.Specs);
     }
 
     public void MapEndpoints(IEndpointRouteBuilder api)

@@ -1103,6 +1103,49 @@ public class SchedulerTests
         Assert.Single(await call.Result.Task);
     }
 
+    /// <summary>A call running on a target that is removed (its provider deleted or disabled, its model gone) runs on and
+    /// counts as running until it ends: whoever waits for the scheduler to have nothing running sees it counted, and a
+    /// target that comes back meanwhile still has the slot it takes (the server is not sent more calls than it allows).</summary>
+    [Fact]
+    public async Task ACallOnARemovedTargetCountsAsRunningUntilItEnds()
+    {
+        Targets(Target("t1", capacity: 1));
+        var first = Chat(1);
+        _s.Enqueue(first);
+        await Wait.Until(() => _exec.IsRunning(first), what: "the first call runs");
+        Targets(); // the provider is deleted while its call runs
+        Assert.Equal(1, _s.Running);
+        var snapshot = _s.Snapshot();
+        Assert.Equal(1, snapshot.Running);
+        Assert.Equal(1, snapshot.RunningByClass[(int)AiPriority.Interactive]);
+        Assert.Empty(snapshot.Targets);
+        _exec.Finish(first);
+        await Wait.Until(() => first.IsFinished, what: "the first call ended");
+        Assert.Equal(WorkOutcome.Ok, first.Outcome);
+        Assert.Equal(0, _s.Running);
+        Assert.Equal(0, _s.Snapshot().Running);
+
+        // removed while its call runs, back before the call ends: the call still takes the target's one slot
+        Targets(Target("t1", capacity: 1));
+        var second = Chat(2);
+        _s.Enqueue(second);
+        await Wait.Until(() => _exec.IsRunning(second), what: "the second call runs");
+        Targets();
+        Targets(Target("t1", capacity: 1));
+        var third = Chat(3);
+        _s.Enqueue(third);
+        Assert.Equal(WorkState.Waiting, third.State);
+        Assert.Equal(1, _s.Running);
+        _exec.Finish(second);
+        await Wait.Until(() => _exec.IsRunning(third), what: "the third call takes the slot the second left");
+        Assert.Equal(WorkOutcome.Ok, second.Outcome);
+        Assert.Equal(1, _s.Running);
+        _exec.Finish(third);
+        await Wait.Until(() => third.IsFinished, what: "the third call ended");
+        Assert.Equal(0, _s.Running);
+        _s.Dispose();
+    }
+
     [Fact]
     public async Task CallLeavingAMergedBatchEndsAtOnce()
     {

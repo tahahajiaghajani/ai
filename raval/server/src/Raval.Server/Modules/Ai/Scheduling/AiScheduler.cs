@@ -95,6 +95,9 @@ internal sealed class AiScheduler : IDisposable
     private readonly object _gate = new();
     private readonly List<SchedTarget> _targets = [];
     private readonly Dictionary<string, SchedTarget> _byId = new(StringComparer.Ordinal);
+    /// <summary>Targets removed (provider deleted or disabled, model gone) while calls still ran on them: those calls run
+    /// and count until they end, and a target that comes back meanwhile is the same one, its slots still taken by them.</summary>
+    private readonly Dictionary<string, SchedTarget> _retired = new(StringComparer.Ordinal);
     /// <summary>Running calls of each flow (person or system feature), per priority class.</summary>
     private readonly Dictionary<string, int[]> _runningByFlow = new(StringComparer.Ordinal);
     /// <summary>Waiting calls a person asked for (<see cref="WorkItem.Personal"/>): their queue limit.</summary>
@@ -126,8 +129,18 @@ internal sealed class AiScheduler : IDisposable
         set { lock (_gate) _policy = value; }
     }
 
+    /// <summary>Applies the policy <paramref name="latest"/> computes, under the scheduler's lock: of changes handed over at
+    /// the same time the newest one stays (one computed before another was applied never replaces it).</summary>
+    public void SetPolicy(Func<SchedulerPolicy> latest)
+    {
+        lock (_gate) _policy = latest();
+    }
+
     public int Waiting { get { lock (_gate) return _waiting; } }
-    public int Running { get { lock (_gate) return _targets.Sum(t => t.Running); } }
+    /// <summary>Calls running (one per batch), also on targets removed while they ran: a call counts until it ends.</summary>
+    public int Running { get { lock (_gate) return RunningNow(); } }
+
+    private int RunningNow() => _targets.Sum(t => t.Running) + _retired.Values.Sum(t => t.Running);
 
     /// <summary>Calls of a person running right now, and the calls they asked for waiting (system work under their name is not counted).</summary>
     public (int Running, int Waiting) FlowCounts(string flow)
@@ -148,19 +161,28 @@ internal sealed class AiScheduler : IDisposable
     // ------------------------------------------------------------------------------------------------ targets
 
     /// <summary>Adds, updates and removes targets; calls waiting on a removed target move to their next candidate.</summary>
-    public void SetTargets(IEnumerable<TargetSpec> specs)
+    public void SetTargets(IEnumerable<TargetSpec> specs) => SetTargets(() => specs);
+
+    /// <summary>
+    /// Adds, updates and removes targets to match the list <paramref name="latest"/> gives, read under the scheduler's lock:
+    /// of changes handed over at the same time the newest list stays (one read before another was applied never replaces
+    /// it). Calls waiting on a removed target move to their next candidate; calls running on it run on and count as running
+    /// until they end, and if the target comes back meanwhile it is the same target, its slots still taken by them.
+    /// </summary>
+    public void SetTargets(Func<IEnumerable<TargetSpec>> latest)
     {
         var finished = new List<WorkItem>();
         lock (_gate)
         {
             var now = _time.GetUtcNow();
-            var wanted = specs.GroupBy(s => s.Id).Select(g => g.Last()).ToDictionary(s => s.Id, StringComparer.Ordinal);
+            var wanted = latest().GroupBy(s => s.Id).Select(g => g.Last()).ToDictionary(s => s.Id, StringComparer.Ordinal);
             foreach (var spec in wanted.Values)
             {
                 if (_byId.TryGetValue(spec.Id, out var t)) t.Update(spec);
                 else
                 {
-                    t = new SchedTarget(spec);
+                    if (_retired.Remove(spec.Id, out t)) t.Update(spec);
+                    else t = new SchedTarget(spec);
                     _byId[spec.Id] = t;
                     _targets.Add(t);
                 }
@@ -170,6 +192,7 @@ internal sealed class AiScheduler : IDisposable
                 t.Removed = true;
                 _targets.Remove(t);
                 _byId.Remove(t.Id);
+                if (t.Running > 0) _retired[t.Id] = t;
                 Drain(t, now, finished, "سرویس مدل حذف یا غیرفعال شد.");
             }
             _targets.Sort((a, b) => a.Spec.Group != b.Spec.Group ? a.Spec.Group.CompareTo(b.Spec.Group) : string.CompareOrdinal(a.Id, b.Id));
@@ -652,6 +675,8 @@ internal sealed class AiScheduler : IDisposable
             t.Running = Math.Max(0, t.Running - 1);
             t.RunningByClass[batch[0].Class] = Math.Max(0, t.RunningByClass[batch[0].Class] - 1);
             ProviderStarted(t.Spec, batch[0].Class, -1);
+            // the last call of a removed target ended (it is counted below, in this same step)
+            if (t.Removed && t.Running == 0 && _retired.TryGetValue(t.Id, out var retired) && ReferenceEquals(retired, t)) _retired.Remove(t.Id);
             // calls that left a merged batch early (cancelled, timed out) were settled then: the late result is dropped
             foreach (var item in batch) if (!item.IsFinished) FlowEnded(item);
             switch (r.Status)
@@ -1069,11 +1094,14 @@ internal sealed class AiScheduler : IDisposable
                             Math.Round((now - item.EnqueuedAt).TotalSeconds, 1), null, s.Position, s.EstimatedWaitSeconds, s.State, item.Attempts));
                     }
             }
+            // calls still running on removed targets count until they end (their targets are no longer listed)
+            foreach (var t in _retired.Values)
+                for (var c = 0; c < 4; c++) runningByClass[c] += t.RunningByClass[c];
             foreach (var item in _items.Values.Where(i => i.State == WorkState.Running))
                 items.Add(new ItemSnapshot(item.Id, item.Target?.Id ?? "", "running", item.Priority, item.Caller.Feature, item.Caller.UserId, item.Kind,
                     Math.Round(item.QueueTime.TotalSeconds, 1), Math.Round((now - (item.StartedAt ?? now)).TotalSeconds, 1), 0, 0, "running", item.Attempts));
             var bulkAllowed = pressure == Pressure.Normal && (bulk || now < _bulkLatchUntil);
-            return new SchedulerSnapshot(pressure, bulkAllowed, _waiting, _targets.Sum(t => t.Running), waitingByClass, runningByClass,
+            return new SchedulerSnapshot(pressure, bulkAllowed, _waiting, RunningNow(), waitingByClass, runningByClass,
                 targets, items.OrderBy(i => i.State == "running" ? 0 : 1).ThenBy(i => i.Position).ThenBy(i => i.Id).ToList());
         }
     }

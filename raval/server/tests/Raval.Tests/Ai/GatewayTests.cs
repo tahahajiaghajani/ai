@@ -1,11 +1,15 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Raval.Core.Ai;
 using Raval.Core.Resources;
 using Raval.Modules.Ai;
 using Raval.Modules.Ai.Providers;
+using Raval.Modules.Ai.Runtime;
+using Raval.Modules.Ai.Scheduling;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Ai;
@@ -623,5 +627,120 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
         await hold.RollbackAsync();
         await flush;
         Assert.Equal(1, await app.Database.Db.Scalar<long>("select count(*) from ai.usage where user_id = @user", new { user }));
+    }
+
+    /// <summary>A provider deleted while it answers: its call runs on and counts as running until it ends (the scheduler's
+    /// totals still hold it), so whoever waits for nothing to be running finds the call's ai.usage row.</summary>
+    [DbFact]
+    public async Task ACallWhoseProviderIsDeletedCountsAsRunningUntilItEnds()
+    {
+        await Reset();
+        var (id, slow) = await app.Provider("llm-deleted");
+        slow.ChunkDelay = TimeSpan.FromMilliseconds(100);
+        slow.Reply = _ => string.Join(' ', Enumerable.Range(1, 200).Select(i => "واژه" + i));
+        var router = app.Services.GetRequiredService<ProviderRouter>();
+        var scheduler = app.Services.GetRequiredService<AiScheduler>();
+        var user = Guid.CreateVersion7();
+        using var cts = new CancellationTokenSource();
+        var stream = app.Ai.ChatStream(Ask("طولانی"), new AiCaller(user, "assistant"), cts.Token).GetAsyncEnumerator();
+        try
+        {
+            var texts = 0;
+            while (texts < 2)
+            {
+                Assert.True(await stream.MoveNextAsync(), "the answer ended early");
+                if (stream.Current.Text is not null) texts++;
+            }
+
+            // the administrator deletes the provider while its answer streams
+            await app.Services.GetRequiredService<ProviderStore>().Delete(id);
+            await router.Reload();
+            Assert.DoesNotContain(scheduler.Targets(), t => t.Spec.ProviderName == "llm-deleted");
+            Assert.Equal(0, Volatile.Read(ref slow.Aborted)); // the model still answers
+            var snapshot = scheduler.Snapshot();
+            Assert.Equal("running", Assert.Single(snapshot.Items, i => i.UserId == user).State);
+            // every interactive call running is counted (a chat call is one request), this one too
+            Assert.Equal(snapshot.Items.Count(i => i.State == "running" && i.Priority == AiPriority.Interactive),
+                snapshot.RunningByClass[(int)AiPriority.Interactive]);
+            Assert.True(scheduler.Running >= 1, $"running: {scheduler.Running}");
+
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => { while (await stream.MoveNextAsync()) { } });
+        }
+        finally { await stream.DisposeAsync(); }
+        await Wait.Until(() => Volatile.Read(ref slow.Aborted) == 1, what: "model request aborted");
+        await Wait.Until(() => scheduler.Running == 0, what: "slot released");
+        await app.FlushUsage();
+        Assert.Equal("cancelled", await app.Database.Db.Scalar<string>("select status from ai.usage where user_id = @user", new { user }));
+    }
+
+    /// <summary>Provider reloads run side by side (the periodic one every ten seconds, one after an administrator's change)
+    /// and may end in any order: a list read before a change never replaces one read after it, in the router or in the
+    /// scheduler's targets (a provider just disabled is not used again, one just added not hidden).</summary>
+    [DbFact]
+    public async Task AReloadThatReadBeforeAChangeDoesNotUndoIt()
+    {
+        var reads = new ConcurrentQueue<TaskCompletionSource<List<ProviderConfig>>>();
+        Task<List<ProviderConfig>> Read(CancellationToken _)
+        {
+            var read = new TaskCompletionSource<List<ProviderConfig>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            reads.Enqueue(read);
+            return read.Task;
+        }
+        TaskCompletionSource<List<ProviderConfig>> NextRead()
+        {
+            Assert.True(reads.TryDequeue(out var read));
+            return read;
+        }
+        static ProviderConfig Server(Guid id, string name, bool enabled, DateTime updated) =>
+            new(id, name, ProviderStore.OpenAi, $"http://{name}/v1", null, new ProviderModels(Chat: "chat-model"), enabled, 10, 2, new ProviderOptions(), updated, updated);
+
+        // a router of its own whose reads the test ends (the bundled runtime is off here; this one is never started)
+        var settings = new AiSettingsCache(_ => Task.FromResult(new AiSettings()));
+        var http = app.Services.GetRequiredService<IHttpClientFactory>();
+        var runtime = new LlamaRuntime(app.Options, app.Services.GetRequiredService<HardwareProfile>(), app.Services.GetRequiredService<ModelRegistry>(),
+            settings, app.Resources, app.Processes, http, TimeProvider.System, NullLogger<LlamaRuntime>.Instance);
+        var router = new ProviderRouter(Read, runtime, settings, http, app.Database.Db, TimeProvider.System, NullLogger<ProviderRouter>.Instance);
+        using var scheduler = new AiScheduler(new GateExecutor(), new FakeResources(), new AiMetrics(TimeProvider.System), TimeProvider.System,
+            NullLogger<AiScheduler>.Instance);
+        AiModule.Wire(scheduler, router, settings);
+        string[] Used() => [.. router.Specs.Select(t => t.ProviderName)];
+        string[] Scheduled() => [.. scheduler.Targets().Select(t => t.Spec.ProviderName)];
+
+        var (oldId, newId, at) = (Guid.CreateVersion7(), Guid.CreateVersion7(), DateTime.UtcNow);
+        List<ProviderConfig> beforeChange = [Server(oldId, "llm-old", enabled: true, at)];
+        List<ProviderConfig> afterChange = [Server(oldId, "llm-old", enabled: false, at.AddSeconds(1)), Server(newId, "llm-new", enabled: true, at.AddSeconds(1))];
+        // later still: the first one enabled again, the second deleted
+        List<ProviderConfig> laterChange = [Server(oldId, "llm-old", enabled: true, at.AddSeconds(2))];
+
+        // the periodic reload reads the providers; then an administrator disables one, adds another and reloads
+        var periodic = router.Reload();
+        var periodicRead = NextRead();
+        var change = router.Reload();
+        NextRead().SetResult(afterChange);
+        await change;
+        Assert.Equal(["llm-new"], Used());
+        Assert.Equal(["llm-new"], Scheduled());
+
+        // the periodic reload ends last, with what it read before the change: not used, here or in the scheduler
+        periodicRead.SetResult(beforeChange);
+        await periodic;
+        Assert.Equal(["llm-new"], Used());
+        Assert.Equal(["llm-new"], Scheduled());
+        Assert.Same(afterChange, router.Providers);
+
+        // reloads that end in the order they were asked for: each is used, the later one last
+        var first = router.Reload();
+        var firstRead = NextRead();
+        var second = router.Reload();
+        var secondRead = NextRead();
+        firstRead.SetResult(afterChange);
+        await first;
+        Assert.Equal(["llm-new"], Scheduled());
+        secondRead.SetResult(laterChange);
+        await second;
+        Assert.Same(laterChange, router.Providers);
+        Assert.Equal(["llm-old"], Used());
+        Assert.Equal(["llm-old"], Scheduled());
     }
 }
