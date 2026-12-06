@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Button, Dropdown, Input, Modal, Select, Space, Table, Typography } from "antd";
+import { Button, Dropdown, Input, Modal, Popconfirm, Select, Space, Table, Typography } from "antd";
 import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
@@ -7,6 +7,7 @@ import { ConditionBuilder } from "@/components/ConditionBuilder";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { flattenFields, SYSTEM_FIELDS, type FieldComponent, type FormSchema, type Option, type OptionsSource } from "@/components/forms/schema";
 import { HELPERS } from "@/lib/expr";
+import { PROVINCE_OPTIONS } from "@/lib/provinces";
 import type { FormSummary } from "../api";
 import { checkExpression } from "./lint";
 
@@ -87,6 +88,11 @@ export function OptionsEditor({ value, onChange }: { value: Option[]; onChange: 
       <Space style={{ marginTop: 6 }}>
         <Button size="small" icon={<PlusOutlined />} onClick={() => onChange([...value, { value: `o${value.length + 1}`, label: `گزینهٔ ${value.length + 1}` }])}>گزینه</Button>
         <Button size="small" onClick={() => setBulk(value.map((o) => `${o.value}|${o.label}`).join("\n"))}>ویرایش گروهی</Button>
+        {/* Iran's 31 provinces by their codes (lib/provinces): the reports draw a field of them on the map */}
+        <Popconfirm title="گزینه‌ها با ۳۱ استان ایران جایگزین شود؟" okText="جایگزین شود" cancelText="انصراف" disabled={value.length === 0}
+          onConfirm={() => onChange(PROVINCE_OPTIONS.map((o) => ({ ...o })))}>
+          <Button size="small" onClick={() => value.length === 0 && onChange(PROVINCE_OPTIONS.map((o) => ({ ...o })))}>استان‌های ایران</Button>
+        </Popconfirm>
       </Space>
       <Modal title="ویرایش گروهی گزینه‌ها" open={bulk !== null} onCancel={() => setBulk(null)} destroyOnHidden
         onOk={() => {

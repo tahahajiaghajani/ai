@@ -148,8 +148,46 @@ public class ThirdPartyNoticesTests
             Assert.NotEmpty(packages);
             foreach (var (key, value) in packages)
                 Assert.Contains($"{key[(key.LastIndexOf("node_modules/", StringComparison.Ordinal) + 13)..]} {value!["version"]}\r\nLicence: ", text);
+            // the map of Iran the reports draw (public/maps): Natural Earth's, public domain, with its terms
+            Assert.Contains("Data files built into wwwroot:\r\n  maps/iran-provinces.json: Natural Earth", text);
+            Assert.Contains("Licence: Public domain\r\nSource: https://github.com/nvkelso/natural-earth-vector", text);
+            Assert.Contains("Everything here is public domain.", text);
         }
         finally { try { Directory.Delete(outDir, true); } catch { } }
+    }
+
+    [Fact]
+    public void A_map_the_web_app_bundles_without_its_source_and_licence_fails_the_notices()
+    {
+        if (Node() is not { } node) return;
+        var dir = Path.Combine(Path.GetTempPath(), "raval-notices-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            // a web folder with one package and the map of Iran (listed in notices.json)
+            var tiny = Path.Combine(dir, "node_modules", "tiny");
+            Directory.CreateDirectory(tiny);
+            File.WriteAllText(Path.Combine(tiny, "package.json"), """{"name":"tiny","version":"1.0.0","license":"MIT"}""");
+            File.WriteAllText(Path.Combine(tiny, "LICENSE"), "MIT License\n\nCopyright (c) 2026 Someone\n\nPermission is hereby granted, free of charge");
+            var lockFile = Path.Combine(dir, "package-lock.json");
+            File.WriteAllText(lockFile, """{"lockfileVersion":3,"packages":{"":{"name":"web"},"node_modules/tiny":{"version":"1.0.0","license":"MIT"}}}""");
+            var maps = Path.Combine(dir, "public", "maps");
+            Directory.CreateDirectory(maps);
+            File.WriteAllText(Path.Combine(maps, "iran-provinces.json"), "{}");
+            var (code, output) = Run(node, [Script, "web", "--lock", lockFile, "--check"]);
+            Assert.True(code == 0, output);
+            // another map, of no known source
+            File.WriteAllText(Path.Combine(maps, "world.json"), "{}");
+            (code, output) = Run(node, [Script, "web", "--lock", lockFile, "--check"]);
+            Assert.Equal(1, code);
+            Assert.Contains("public/maps/world.json: a map without its source and licence in notices.json 'data'", output);
+            // nor may a listed one go missing
+            File.Delete(Path.Combine(maps, "world.json"));
+            File.Delete(Path.Combine(maps, "iran-provinces.json"));
+            (code, output) = Run(node, [Script, "web", "--lock", lockFile, "--check"]);
+            Assert.Equal(1, code);
+            Assert.Contains("public/maps/iran-provinces.json: listed in notices.json but not in", output);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
     }
 
     /// <summary>The packages of the assets file's runtime target whose files are published (not build-only ones).</summary>

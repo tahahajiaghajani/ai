@@ -1,0 +1,164 @@
+{
+ "_": "How a data alert's condition reads, the same in the alert the server sends (Modules/Reports/Alerts.cs AlertRule.Describe, its values by Narrative.cs Fmt.Value; tests/Reports/ReportAlertTests.cs) and on the report's page (web/src/modules/reports/Alerts.tsx describeAlert, its values by infographic.ts figureText; Alerts.test.tsx): both read this file. A change is against the previous period unless the report compares with the previous year (its spec's compare); an amount of money of a million or more is said in millions, billions or thousands of billions. The expected texts are typed, not computed.",
+ "measures": {
+  "count": {
+   "key": "m0",
+   "label": "تعداد درخواست",
+   "agg": "count",
+   "format": "integer"
+  },
+  "amount": {
+   "key": "m0",
+   "label": "مبلغ",
+   "agg": "sum",
+   "format": "currency"
+  },
+  "share": {
+   "key": "m0",
+   "label": "درصد تأیید",
+   "agg": "avg",
+   "format": "percent"
+  },
+  "wait": {
+   "key": "m0",
+   "label": "زمان انتظار",
+   "agg": "avg",
+   "format": "hours"
+  },
+  "score": {
+   "key": "m0",
+   "label": "امتیاز",
+   "agg": "avg",
+   "format": "number",
+   "unit": "از ۲۰"
+  }
+ },
+ "describe": [
+  {
+   "measure": "count",
+   "op": "gt",
+   "value": 20,
+   "text": "تعداد درخواست بیشتر از ۲۰"
+  },
+  {
+   "measure": "count",
+   "op": "gte",
+   "value": 20,
+   "text": "تعداد درخواست ۲۰ یا بیشتر"
+  },
+  {
+   "measure": "count",
+   "op": "lt",
+   "value": 5,
+   "text": "تعداد درخواست کمتر از ۵"
+  },
+  {
+   "measure": "count",
+   "op": "lte",
+   "value": 20,
+   "on": "any",
+   "text": "تعداد درخواست ۲۰ یا کمتر (در هر ردیف)"
+  },
+  {
+   "measure": "count",
+   "op": "gt",
+   "value": 1500,
+   "text": "تعداد درخواست بیشتر از ۱٬۵۰۰"
+  },
+  {
+   "measure": "count",
+   "op": "fall",
+   "value": 0.3,
+   "text": "تعداد درخواست دست‌کم ۳۰٪ کاهش نسبت به دورهٔ قبل"
+  },
+  {
+   "measure": "count",
+   "op": "rise",
+   "value": 0.05,
+   "compare": "previous_period",
+   "text": "تعداد درخواست دست‌کم ۵٪ افزایش نسبت به دورهٔ قبل"
+  },
+  {
+   "measure": "count",
+   "op": "rise",
+   "value": 0.05,
+   "compare": "previous_year",
+   "text": "تعداد درخواست دست‌کم ۵٪ افزایش نسبت به سال قبل"
+  },
+  {
+   "measure": "count",
+   "op": "fall",
+   "value": 0.3,
+   "on": "any",
+   "compare": "previous_year",
+   "text": "تعداد درخواست دست‌کم ۳۰٪ کاهش نسبت به سال قبل (در هر ردیف)"
+  },
+  {
+   "measure": "count",
+   "op": "rise",
+   "value": 1.5,
+   "text": "تعداد درخواست دست‌کم ۱۵۰٪ افزایش نسبت به دورهٔ قبل"
+  },
+  {
+   "measure": "count",
+   "op": "gt",
+   "value": 20,
+   "compare": "previous_year",
+   "text": "تعداد درخواست بیشتر از ۲۰"
+  },
+  {
+   "measure": "amount",
+   "op": "gt",
+   "value": 12500000000,
+   "text": "مبلغ بیشتر از ۱۲٫۵ میلیارد ریال"
+  },
+  {
+   "measure": "amount",
+   "op": "gte",
+   "value": 3200000000000,
+   "text": "مبلغ ۳٫۲ هزار میلیارد ریال یا بیشتر"
+  },
+  {
+   "measure": "amount",
+   "op": "gt",
+   "value": 2500000,
+   "text": "مبلغ بیشتر از ۲٫۵ میلیون ریال"
+  },
+  {
+   "measure": "amount",
+   "op": "lt",
+   "value": 750000,
+   "text": "مبلغ کمتر از ۷۵۰٬۰۰۰ ریال"
+  },
+  {
+   "measure": "share",
+   "op": "gte",
+   "value": 0.95,
+   "text": "درصد تأیید ۹۵٪ یا بیشتر"
+  },
+  {
+   "measure": "share",
+   "op": "lt",
+   "value": 0.125,
+   "text": "درصد تأیید کمتر از ۱۲٫۵٪"
+  },
+  {
+   "measure": "wait",
+   "op": "gt",
+   "value": 50,
+   "text": "زمان انتظار بیشتر از ۲٫۱ روز"
+  },
+  {
+   "measure": "wait",
+   "op": "lt",
+   "value": 5.5,
+   "text": "زمان انتظار کمتر از ۵٫۵ ساعت"
+  },
+  {
+   "measure": "score",
+   "op": "gt",
+   "value": 17.25,
+   "text": "امتیاز بیشتر از ۱۷٫۲۵ از ۲۰"
+  }
+ ]
+}

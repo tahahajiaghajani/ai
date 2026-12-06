@@ -566,8 +566,24 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   sensitive field, nor when its rows hold documents a model may not be given (a library whose AI is not open to the
   person: the facts of the rows a model may read must be the same).
 - **Visuals (ECharts):** KPI card, table, pivot, bar/column (grouped/stacked), line/area, pie/donut, scatter, bubble,
-  heatmap (calendar too), funnel, gauge, treemap, sankey, radar, map-less geo none; Persian digits and labels,
-  RTL legends. A **bubble** chart («حبابی») takes at most one grouping and three numeric measures — the first two on
+  heatmap (calendar too), funnel, gauge, treemap, sankey, radar, the map of Iran; Persian digits and labels,
+  RTL legends. The **map of Iran** («نقشهٔ ایران», chart `map`) colours one measure by a single grouping whose groups
+  name provinces — by their Persian or English names or ISO 3166-2:IR codes, however written (Arabic yeh and kaf, alef,
+  «استان», spaces and half-spaces: `Provinces.Match` ↔ web `lib/provinces`, both reading
+  `tests/Reports/province-cases.json`) —, at least three of them and 80% of the groups («سایر» and empty ones aside);
+  the advisor picks it for one numeric measure by provinces and names the groups that match none in its reason, and the
+  web says under the map which groups it does not draw (those, and a second group of a province for a measure that does
+  not add up; a count or a sum adds them). The map is bundled (`web/public/maps/iran-provinces.json`: Natural Earth
+  admin-1, public domain, simplified by `web/scripts/iran-map.py`, which adds to Hormozgan Greater and Lesser Tunb —
+  Natural Earth leaves them out — traced from NASA's SRTM 1″ elevations, public domain too; in the third-party notices;
+  the Gulf's islands in `province-cases.json` — the Tunbs, Abu Musa, Kish, Qeshm, Kharg … — each lie in their province
+  and no other: the script checks it before it writes the map, the server and web tests on the map), fetched from the server
+  and registered (`echarts.registerMap('iran')`) the first time a map is drawn, on a sequential scale whose legend
+  reads in Persian digits. Iran's 31 provinces are an option set (`Provinces.Options`: the code as the value, the
+  Persian name as the label): «استان‌های ایران» fills a choice field's options with it in the form designer, and an org
+  unit's «استان» (`attributes.province`, set on the organisation chart) groups a form's records by «استان واحد ثبت»
+  (`orgUnitProvince`). The question words «نقشه», «روی نقشه», «نقشه ایران» ask for it («نقشه حرارتی/درختی» keep
+  theirs). A **bubble** chart («حبابی») takes at most one grouping and three numeric measures — the first two on
   the axes, the third as the bubble's area (its diameter by the square root, 6–48 px) —, colours each group (the
   seven largest of more than eight, the rest grey as «سایر») and names the size measure under the chart; the advisor
   picks it for exactly three measures over more than twelve groups (radar for fewer). Points (scatter, bubble) and
@@ -606,11 +622,79 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   pivot says, on screen as in Excel, that it lists its first rows and its totals count every record. Excel draws the same layout (header rows, bold group lines
   with their inner lines outlined under them) when the report is drawn as a pivot: the saved visual's type, or
   the chart on screen (`GET /api/reports/{id}/export?chart=`; the ad hoc export's `spec.chart`).
-  **Infographic** mode: KPI tiles + charts + narrative blocks; export PNG/PDF (client) and
+  **Infographic** mode: KPI tiles + charts + narrative blocks, and numbers of its own — `stat` «عدد با نماد» (a big
+  number with one of 34 bundled icons, and its change against the compared period), `pictogram` «نمادنگار» (10, 20, 50
+  or 100 icons, a group's share of a count's or sum's total — or a percentage's own — coloured), `compare` «مقایسهٔ
+  دوتایی» (two groups, or this period and the compared one, with how the first stands to the second) and `callout`
+  «متن با عدد» (a sentence whose numbers are placeholders: `{value}`, `{total}`, `{share}`, `{prev}`, `{change}`,
+  `{period}`, `{prevPeriod}`, `{count}`, `{top}`/`{bottom}` and their `.value`; `{value:تهران}` and share, prev, change
+  of another group). Each reads one measure (`measure`, else the report's first) of its saved report at one group
+  (`row`, by its label however typed; else the total) from the result as the one who sees it gets it — the dashboard's
+  run for its viewer (`chart: kpi`), each recipient's own run for a scheduled delivery — so their scope and masks: a
+  group their result has not is «—», never a number. No number is typed: the server refuses a callout's text with digits
+  outside its placeholders, or a placeholder it does not know (422, with the reason the editor shows too); and so that
+  the foot «اعداد از داده‌های سامانه» holds for everything on the page, every other text typed on it types no number but
+  a year (`Infographic.TypedProblem`: four digits from 1300 to 1499 or 1900 to 2099 standing alone; a fraction, a
+  percentage, a grouped number, a date or a time is refused) — a number widget's title (a stat's label, which its
+  sentence repeats) on any page, and on an infographic every widget's title, a text widget and its own title, subtitle
+  and description (`Infographic.CheckTyped` on create and update, also when a dashboard becomes an infographic with its
+  widgets kept; 422 on `layout`, `title`, `settings` or `description`, the editor refusing the same as it is typed). The rules
+  are `Infographic` (`Modules/Reports`) ↔ web `modules/reports/infographic.ts`, both reading
+  `tests/Reports/infographic-cases.json`; the dashboard's Excel file and the email of a scheduled delivery say each
+  number widget's sentence (`Infographic.Sentence`) with the numbers of the one who gets it. The editor picks the
+  measure and groups from the report's own result as the editor sees it and shows the widget before it is added. An
+  infographic may lie on a fixed **canvas** (`settings.canvas`: `a4-portrait`, `a4-landscape`, `wide` 16:9; none: as
+  wide as the screen): the page is drawn at that size (96 CSS pixels an inch, what does not fit is cut and the editor
+  warns), printed on a page of that size without margins (`@page`, so «چاپ / PDF» saves a PDF of the page) and its image
+  is that page at three times its size. A server-drawn PDF takes the page from `Infographic.CanvasOf` (millimetres) and
+  the numbers from `Infographic.StatOf`/`PictogramOf`/`CompareOf`/`Fill`. Export PNG/PDF (client) and
   Excel (server, ClosedXML). Dashboards (grid layout, global filters), saved reports (securables),
   scheduled reports (Jalali schedule, email Excel through `notify` lane).
+- **Scheduled delivery by email** (`ScheduleRunJob` → `report.scheduled` notification → `notify.deliver`): each
+  recipient's email carries the totals of each measure they may see (with its change against the comparison period)
+  and the deterministic narrative of **their own** result (`Narrative.Summary` → `data.summary`, laid out by
+  `TemplateText.Summary`, escaped), and a link to their file. A schedule may choose «پیوست فایل به ایمیل»
+  (`rpt.schedules.attach`, migration 0421, off by default): the file then goes with the email when the administrator's
+  policy allows (`notify_delivery`: `emailAttachments`, default on; `emailAttachmentMaxMb`, 1–50, default 10 — files
+  over it together stay behind the link), else the email says why. Only a file stored for that recipient and readable
+  by them (`IBlobAccess`, as its download) is attached (`data.attachments`, at most 5), audited as theirs
+  (`file.emailed`). Whatever file a delivery stores for the recipient goes the same way: `data.attachments`.
+- **Data alerts** (`rpt.alerts`, `Alerts.cs`, «هشدار» on the report page): a measure column of a saved report
+  (`condition.measure` m0…) crossing a value (`op` gt|gte|lt|lte, in the measure's own unit, a percentage as its
+  ratio) or changing by at least a share against the previous period (`rise`|`fall`, the change as a ratio; the
+  report needs a time range, and is compared with the previous period unless it compares with the previous year) —
+  on its total, or on each row (`on: any`, the groups of a report by categories, «سایر» left out; of a report compared
+  with another period, also the groups that period had and this one has not — `QueryResult.Gone`, not sent with a
+  result — so a branch that stops recording is a fall of 100%; without a comparison a group with no records in the
+  period is no row and is not checked). A count or a sum of no records is 0 for an alert (the database's sum of
+  nothing is no number), so it falls by 100% and is below any positive line; an average, minimum or maximum of
+  nothing is no number: nothing holds, and the alert's status says that the measure had no value. Checked every 15
+  minutes, hour, 4 hours or day (`reports.alert.check` jobs, chained, re-queued by the reports tick) **as each
+  recipient**: someone who may not open the report is not checked, and each is told only their own number (their
+  row security and masks) by a `report.alert` notification (email/SMS as their preferences say) — the numbers only to
+  whoever may take the report's data off the screen («خروجی و چاپ» on the report and its data, as below); the others
+  are told that the condition holds, without numbers or rows, in the body and the data alike (`AlertRule.Plain`,
+  `data.numbers: false`), and the alert's status names how many — at most once per
+  cooldown (`rpt.alert_states`, one upsert per recipient, so concurrent checks tell once; a changed condition starts
+  again). Whoever opens a report may set one for themself; recipients other than oneself (users, groups, units)
+  need «مدیریت گزارش», as schedules do; an alert is changed by its creator or the report's managers, and the others
+  do not see it. A change that names no recipients (`recipients` left out; an empty list is oneself) keeps whom the
+  alert goes to, so a reader's edit keeps the people a manager added to their alert: whoever may not name others
+  keeps those (as they were named) or leaves them out, and adds nobody; the page shows them whom it goes to and
+  sends recipients only from whoever manages the report. Nobody's alerts take another's room: a person keeps at most 20 alerts on a report, on or off
+  (`AlertRule.MaxPerPerson`), and what is checked is bounded — 100 alerts on of one person on every report together
+  (`MaxOnPerPerson`, counted as the creator's whoever turns one on) and 1000 of one report, everyone's
+  (`MaxOnPerReport`); an alert that is off takes no room in those, and turning one on is counted as setting it. Each
+  refusal (409 `too_many_alerts` | `too_many_enabled_alerts` | `report_alerts_full`) names the limit it hit; advisory
+  locks on the report and the creator keep two saves at once from both taking the last place. Changes are audited
+  (`report.alert_created|updated|deleted|checked`), each alert sent as the recipient's `report.alert_sent`; an
+  archived workspace refuses changes (409) and its alerts are not checked. When the report's measures change, an alert
+  follows its measure (`Visuals.Moves`) or stops with the reason; a deleted report's alerts stop. The page says a
+  condition as the alert does (`describeAlert` with the report's `compare`, values by `figureText`, as `Fmt.Value` writes them: a
+  change against «سال قبل» on a report compared with the previous year, an amount of a million or more in millions or
+  billions), both sides checked against `tests/Reports/alert-cases.json`.
 - **Exports, prints and images:** one rule for every way a report's data leaves the screen — Excel, scheduled
-  delivery, the browser's print/PDF and PNG: «خروجی و چاپ» (`ExportData`) on the saved report or dashboard and on
+  delivery, a data alert's numbers, the browser's print/PDF and PNG: «خروجی و چاپ» (`ExportData`) on the saved report or dashboard and on
   its data (a dataset's `Scope.CanExport`; a dashboard widget as a sheet of the dashboard's Excel file). Every
   output (`/query`, `/nl`, `/{id}/run`, each dashboard widget) carries `canExport`, and a dashboard run its own;
   the web offers no print, PDF, PNG or Excel without it and prints such a card as a notice only. A print or image
@@ -678,7 +762,9 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   password a person replaces a lost authenticator app (`/api/auth/mfa/replace/start`, `/api/auth/mfa/replace`) on the
   account page, without a help-desk reset.
 - Notifications delivery: the `notify.deliver` job (email via MailKit from `NotificationSettings`, SMS via the
-  HTTP template), per-user preferences (in-app / email / SMS per kind), templates with variables.
+  HTTP template), per-user preferences (in-app / email / SMS per kind), templates with variables. A notification's
+  `data.summary` is laid out under the email's text and the files it asks to send (`data.attachToEmail`,
+  `data.attachments`) are attached as the `notify_delivery` policy allows (see «Scheduled delivery by email», §5).
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
   blobs mirror, retention from `BackupSettings`; its manifest and `core.backups.key_id` name the master key the dump's
   stored secrets need, never the key), the master key's escrow (`KeyEscrowService`, migration `0601`: the key

@@ -10,6 +10,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { DateInput as JalaliDateInput } from "../components/DateInput";
 import { faNum, normalize } from "@/lib/persian";
+import { matchProvince, PROVINCE_OPTIONS } from "@/lib/provinces";
 import { AccessReport } from "../components/AccessReport";
 import { orgDropMove } from "../orgDrop";
 import { ErrorAlert, OrgUnitSelect, UNIT_KINDS, UNIT_KIND_COLORS, When, run, treeOf, useRefresh, useRoles } from "../shared";
@@ -125,6 +126,7 @@ function UnitPanel({ unit, units, onEdit, onAddChild, onDeleted }: { unit: any; 
         { key: "code", label: "کد", children: unit.code ? <span className="ltr">{unit.code}</span> : "—" },
         { key: "parent", label: "واحد بالادست", children: parent?.name ?? "—" },
         { key: "manager", label: "مدیر واحد", children: unit.managerName ?? "—" },
+        ...(unit.attributes?.province ? [{ key: "province", label: "استان", children: matchProvince(unit.attributes.province)?.name ?? String(unit.attributes.province) }] : []),
         { key: "users", label: "کارکنان", children: faNum(unit.users) },
         { key: "holders", label: "دارندگان سمت", children: faNum(unit.roleHolders) },
         { key: "grants", label: "دسترسی‌های داده‌شده", children: faNum(unit.grants) },
@@ -172,11 +174,22 @@ function UnitEditor({ value, onClose, onSaved }: { value: { parentId?: string; u
   useEffect(() => {
     if (!value) return;
     form.resetFields();
-    if (editing) form.setFieldsValue({ ...editing, manager: editing.managerId ? { type: "user", id: editing.managerId, name: editing.managerName } : null });
+    if (editing)
+      form.setFieldsValue({
+        ...editing,
+        manager: editing.managerId ? { type: "user", id: editing.managerId, name: editing.managerName } : null,
+        province: matchProvince(editing.attributes?.province)?.code ?? editing.attributes?.province ?? null,
+      });
     else form.setFieldsValue({ kind: "department", sort: 0 });
   }, [value]);
   const save = async (v: any) => {
-    const body = { parentId: editing ? editing.parentId : value?.parentId, name: v.name, code: v.code, kind: v.kind, managerId: v.manager?.id ?? null, sort: v.sort, description: v.description };
+    // «استان» is one of the unit's attributes (the reports group records by it, on the map of Iran): the others stay as they are
+    const { province: _, ...others } = editing?.attributes ?? {};
+    const attributes = v.province ? { ...others, province: v.province } : others;
+    const body = {
+      parentId: editing ? editing.parentId : value?.parentId, name: v.name, code: v.code, kind: v.kind, managerId: v.manager?.id ?? null, sort: v.sort,
+      description: v.description, attributes,
+    };
     const r = editing
       ? await run(() => api.put(`/admin/org/units/${editing.id}`, body), "ذخیره شد.")
       : await run(() => api.post<{ id: string }>("/admin/org/units", body), "واحد ساخته شد.");
@@ -190,6 +203,9 @@ function UnitEditor({ value, onClose, onSaved }: { value: { parentId?: string; u
         <Form.Item name="kind" label="نوع"><Select options={Object.entries(UNIT_KINDS).map(([v, l]) => ({ value: v, label: l }))} /></Form.Item>
         <Form.Item name="code" label="کد (یکتا، لاتین)" rules={[{ pattern: /^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/, message: "حرف و عدد لاتین و . _ -" }]}><Input className="ltr" /></Form.Item>
         <Form.Item name="manager" label="مدیر واحد"><PrincipalPicker types={["user"]} /></Form.Item>
+        <Form.Item name="province" label="استان">
+          <Select allowClear showSearch optionFilterProp="label" placeholder="استان واحد" options={PROVINCE_OPTIONS} />
+        </Form.Item>
         <Form.Item name="sort" label="ترتیب نمایش"><InputNumber min={0} /></Form.Item>
         <Form.Item name="description" label="توضیح"><Input.TextArea rows={2} /></Form.Item>
       </Form>

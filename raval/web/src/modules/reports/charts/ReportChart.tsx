@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef } from "react";
 import ReactECharts from "echarts-for-react";
-import { Empty, Table, Typography } from "antd";
+import { Empty, Spin, Table, Typography } from "antd";
 import { faNum } from "@/lib/persian";
 import type { Goal, ListPage, QueryResult, ResultColumn, Row } from "../api";
 import { cellLabel, dims as dimsOf, faPagination, fmt, fmtChange, fmtCompact, measures as measuresOf, num } from "../format";
 import { listPaging, pageOf } from "../list";
 import { pivotPoint, pointOf, rowPoint, wholePoint, type ChartClick, type DrillPoint } from "../drill";
 import { cellStatus, goalStatus } from "./goals";
-import { buildOption, CALENDAR_HEIGHT, FONT, MUTED, SERIES, STATUS, SURFACE, TEXT2, type ChartSettings } from "./options";
+import { useIranMap } from "./map";
+import { buildOption, CALENDAR_HEIGHT, FONT, MUTED, provinceValues, SERIES, STATUS, SURFACE, TEXT2, type ChartSettings } from "./options";
 import { pivotModel, type PivotLine } from "./pivot";
 
 /** Where a click on a group goes (drill.ts): the group it picked. */
@@ -26,7 +27,12 @@ export function ReportChart({ result, type, settings, height = 340, onPage, onPo
   onPage?: (page: ListPage) => void;
   onPoint?: OnPoint;
 }) {
-  const option = useMemo(() => (type === "kpi" || type === "table" || type === "pivot" ? null : buildOption(result, type, settings)), [result, type, settings]);
+  // the map of Iran is fetched the first time one is drawn
+  const map = useIranMap(type === "map");
+  const option = useMemo(
+    () => (type === "kpi" || type === "table" || type === "pivot" || (type === "map" && !map.ready) ? null : buildOption(result, type, settings)),
+    [result, type, settings, map.ready],
+  );
   // the chart binds its handlers once (other handlers would draw it anew): the click reads what is drawn now
   const latest = useRef({ result, type, onPoint });
   useEffect(() => { latest.current = { result, type, onPoint }; });
@@ -42,8 +48,10 @@ export function ReportChart({ result, type, settings, height = 340, onPage, onPo
   if (type === "table") return <ResultTable result={result} goals={settings?.goals} onPage={onPage} onPoint={onPoint} />;
   if (type === "pivot") return <PivotTable result={result} goals={settings?.goals} onPoint={onPoint} />;
   if (!result.rows.length) return <Empty description="داده‌ای برای نمایش نیست" />;
+  if (type === "map" && !map.ready)
+    return map.error ? <Empty description={map.error} /> : <div style={{ height, display: "grid", placeItems: "center" }}><Spin /></div>;
   if (!option) return <Empty description="این نمودار برای این داده مناسب نیست؛ نوع دیگری را انتخاب کنید." />;
-  return (
+  const chart = (
     <ReactECharts
       option={option}
       notMerge
@@ -52,6 +60,20 @@ export function ReportChart({ result, type, settings, height = 340, onPage, onPo
       opts={{ renderer: "canvas" }}
       onEvents={events}
     />
+  );
+  return type === "map" ? <>{chart}<NotOnTheMap result={result} settings={settings} /></> : chart;
+}
+
+/** Under a map, the groups it does not draw — named no province, or one drawn already —, so that a province without them
+ * is not read as all there is. */
+function NotOnTheMap({ result, settings }: { result: QueryResult; settings?: ChartSettings }) {
+  const notDrawn = useMemo(() => provinceValues(result, settings)?.notDrawn ?? [], [result, settings]);
+  if (!notDrawn.length) return null;
+  const named = notDrawn.slice(0, 5).map((x) => `«${x}»`).join("، ");
+  return (
+    <Typography.Text type="warning" className="rpt-map-note" role="note">
+      {faNum(notDrawn.length)} گروه روی نقشه نیامد: {named}{notDrawn.length > 5 ? " و …" : ""}
+    </Typography.Text>
   );
 }
 

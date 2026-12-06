@@ -10,6 +10,7 @@ using Raval.Core.Jobs;
 using Raval.Core.Modules;
 using Raval.Core.Realtime;
 using Raval.Core.Settings;
+using Raval.Core.Storage;
 using Raval.Modules.Identity;
 
 namespace Raval.Modules.Notifications;
@@ -47,6 +48,8 @@ public sealed class NotificationsModule : IModule
         ["security.emergency_access"] = "دسترسی اضطراری و فرمان‌های اضطراری سرور",
         ["audit.chain_broken"] = "هشدار زنجیرهٔ رویدادنگار",
         ["backup.failed"] = "خطای پشتیبان‌گیری",
+        ["report.scheduled"] = "گزارش زمان‌بندی‌شده",
+        ["report.alert"] = "هشدار دادهٔ گزارش",
         ["system.test"] = "اعلان آزمایشی",
     };
 
@@ -225,7 +228,8 @@ public sealed class NotificationsModule : IModule
 /// and the person's preferences. Each channel is recorded in core.notification_deliveries so a retry never sends a
 /// channel twice; SMS waits for the end of the quiet hours (mandatory kinds excepted).
 /// </summary>
-public sealed class NotificationDeliverJob(Db db, SettingsService settings, IEmailSender email, ISmsSender sms, ILogger<NotificationDeliverJob> log) : IJobHandler
+public sealed class NotificationDeliverJob(Db db, SettingsService settings, IEmailSender email, ISmsSender sms, BlobStore blobs,
+    IEnumerable<IBlobAccess> readers, AuditService audit, ILogger<NotificationDeliverJob> log) : IJobHandler
 {
     public string Kind => "notify.deliver";
     public string Lane => Lanes.Notify;
@@ -245,6 +249,8 @@ public sealed class NotificationDeliverJob(Db db, SettingsService settings, IEma
         public string? Mobile { get; set; }
         public string? Status { get; set; }
         public DateTime? DeletedAt { get; set; }
+        public Guid? OrgUnitId { get; set; }
+        public bool IsSystemAdmin { get; set; }
     }
 
     private sealed class TemplateRow
@@ -263,7 +269,7 @@ public sealed class NotificationDeliverJob(Db db, SettingsService settings, IEma
         var id = job.Get<Guid>("notificationId");
         var n = await db.One<Row>("""
             select n.id, n.user_id, n.kind, n.title, n.body, n.link, n.data, u.display_name, u.username::text as username, u.email::text as email,
-                   u.mobile, u.status, u.deleted_at
+                   u.mobile, u.status, u.deleted_at, u.org_unit_id, coalesce(u.is_system_admin, false) as is_system_admin
             from core.notifications n left join iam.users u on u.id = n.user_id where n.id = @id
             """, new { id }, ct);
         if (n is null) return JobOutcome.Done(new JsonObject { ["skipped"] = "missing" });
@@ -305,11 +311,25 @@ public sealed class NotificationDeliverJob(Db db, SettingsService settings, IEma
             var subject = TemplateText.Render(t.EmailSubject ?? fallback?.EmailSubject ?? "{{title}}", vars);
             var text = TemplateText.Render(t.EmailBody ?? fallback?.EmailBody ?? "{{body}}", vars).Trim();
             if (string.IsNullOrWhiteSpace(subject)) subject = n.Title;
+            // what the notification carries for this person: a summary (a scheduled report's totals and narrative, computed
+            // as them) and the files it asks to send with the email, as far as the policy allows
+            var (summaryText, summaryHtml) = TemplateText.Summary(n.Data?["summary"]);
+            var (files, note) = await Attachments(n, ds, ct);
+            if (note is not null) text += "\n\n" + note;
             try
             {
-                await email.Send(ns, ds, new EmailMessage(n.Email!, n.DisplayName, subject, text, TemplateText.Html(text, vars["link"], ds.EmailFooter, general.OrgName)), ct);
+                await email.Send(ns, ds, new EmailMessage(n.Email!, n.DisplayName, subject, text + summaryText,
+                    TemplateText.Html(text, vars["link"], ds.EmailFooter, general.OrgName, summaryHtml), files.Count == 0 ? null : [.. files.Select(f => f.File)]), ct);
                 await Record("email", "sent", n.Email, null);
                 result["email"] = "sent";
+                if (files.Count > 0)
+                {
+                    result["attached"] = files.Count;
+                    // the file left by email: audited as the person it went to, like their download
+                    var who = Recipient(n);
+                    foreach (var f in files)
+                        await audit.Write(who, "file.emailed", "blob", f.BlobId.ToString(), new { f.File.Name, size = f.File.Content.Length, notification = n.Id }, ct: ct);
+                }
             }
             catch (DeliveryException e)
             {
@@ -354,5 +374,46 @@ public sealed class NotificationDeliverJob(Db db, SettingsService settings, IEma
         if (retryError is not null) return JobOutcome.Retry(retryError);
         if (wait is { } w) return JobOutcome.Continue(w < TimeSpan.Zero ? TimeSpan.Zero : w);
         return JobOutcome.Done(result);
+    }
+
+    /// <summary>The person a notification goes to, as the checks of their access see them.</summary>
+    private static UserContext Recipient(Row n) =>
+        UserContext.For(new SessionUser(n.UserId, n.Username ?? "", n.DisplayName ?? "", n.OrgUnitId, n.IsSystemAdmin, true, false, "email"));
+
+    /// <summary>The files a notification asks to send with its email (<c>data.attachToEmail</c> and <c>data.attachments</c>:
+    /// a scheduled report's file, which its schedule chose to attach) that go: each stored for this person and still theirs
+    /// to read (the checks a download of it passes), all together within the policy (<see cref="EmailFiles.Decide"/>).
+    /// None asked for: no line; else the line the email says of them (attached, or why not).</summary>
+    private async Task<(List<(Guid BlobId, EmailAttachment File)> Files, string? Note)> Attachments(Row n, NotificationDeliverySettings ds, CancellationToken ct)
+    {
+        if (n.Data is not JsonObject data || data["attachToEmail"] is not JsonValue flag || !flag.TryGetValue<bool>(out var asked) || !asked) return ([], null);
+        var listed = (data["attachments"] as JsonArray ?? []).OfType<JsonObject>()
+            .Select(a => a["blobId"] is JsonValue v && v.TryGetValue<string>(out var s) && Guid.TryParse(s, out var g) ? g : Guid.Empty)
+            .Where(g => g != Guid.Empty).Distinct().Take(EmailFiles.MaxFiles).ToList();
+        if (listed.Count == 0) return ([], null);
+        var who = Recipient(n);
+        var found = new List<BlobInfo>();
+        foreach (var blobId in listed)
+        {
+            if (await blobs.Get(blobId, ct) is not { } b || b.CreatedBy != n.UserId) continue;
+            foreach (var r in readers)
+                if (await r.CanRead(who, blobId, ct)) { found.Add(b); break; }
+        }
+        if (found.Count == 0) return ([], null);
+        var (attach, note) = EmailFiles.Decide(ds, [.. found.Select(b => (b.FileName, b.Size))]);
+        if (!attach) return ([], note);
+        var files = new List<(Guid BlobId, EmailAttachment File)>();
+        foreach (var b in found)
+        {
+            byte[] content;
+            try { content = await File.ReadAllBytesAsync(blobs.PathOf(b), ct); }
+            catch (IOException e)
+            {
+                log.LogWarning(e, "file {Blob} of notification {Notification} could not be read for its email", b.Id, n.Id);
+                return ([], "فایل خوانده نشد؛ آن را از پیوند دریافت کنید.");
+            }
+            files.Add((b.Id, new EmailAttachment(b.FileName, b.ContentType, content)));
+        }
+        return (files, note);
     }
 }

@@ -45,8 +45,10 @@ public sealed class ReportsModule : IModule
         services.AddScoped<NlService>();
         services.AddScoped<DrillService>();
         services.AddScoped<ReportStore>();
+        services.AddScoped<AlertStore>();
         services.AddScoped<IBlobAccess, ReportBlobAccess>();
         services.AddJobHandler<ScheduleRunJob>();
+        services.AddJobHandler<AlertCheckJob>();
         services.AddJobHandler<ScheduleTickJob>();
         services.AddRecurringJob(ScheduleTickJob.KindName, Lanes.Reports, TimeSpan.FromMinutes(15));
     }
@@ -292,6 +294,27 @@ public sealed class ReportsModule : IModule
             return Results.Ok(new { ok = true });
         });
 
+        // ---- data alerts: a measure crossing a value or changing sharply, checked as each recipient
+        g.MapGet("/{id:guid}/alerts", async (Guid id, UserContext who, AlertStore alerts, CancellationToken ct) =>
+            Results.Ok(await alerts.List(who, id, ct)));
+        g.MapPost("/{id:guid}/alerts", async (Guid id, AlertInput input, UserContext who, AlertStore alerts, CancellationToken ct) =>
+            Results.Ok(new { id = await alerts.Create(who, id, input, ct) }));
+        g.MapPut("/alerts/{aid:guid}", async (Guid aid, AlertInput input, UserContext who, AlertStore alerts, CancellationToken ct) =>
+        {
+            await alerts.Update(who, aid, input, ct);
+            return Results.Ok(new { ok = true });
+        });
+        g.MapDelete("/alerts/{aid:guid}", async (Guid aid, UserContext who, AlertStore alerts, CancellationToken ct) =>
+        {
+            await alerts.Delete(who, aid, ct);
+            return Results.Ok(new { ok = true });
+        });
+        g.MapPost("/alerts/{aid:guid}/check", async (Guid aid, UserContext who, AlertStore alerts, CancellationToken ct) =>
+        {
+            await alerts.CheckNow(who, aid, ct);
+            return Results.Ok(new { ok = true });
+        });
+
         // ---- dashboards
         var d = api.Group("/dashboards", "dashboards");
         d.MapGet("/", async (Guid? workspaceId, UserContext who, ReportStore store, CancellationToken ct) =>
@@ -341,8 +364,9 @@ public sealed class ReportsModule : IModule
                     var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
                     var warnings = new List<string>();
                     var spec = ReportStore.Apply(r.Query, ds, time, filters, warnings);
-                    // drawn as the widget draws it: its own chart, else its report's (a KPI widget as tiles); a list's first rows
-                    var result = await engine.Run(sc, spec, ct, chart: w.Str("type") == "kpi" ? "kpi" : w.Str("chart") ?? r.Chart,
+                    // drawn as the widget draws it: its own chart, else its report's (a KPI widget as tiles, an infographic's
+                    // numbers as theirs: its groups and their total); a list's first rows
+                    var result = await engine.Run(sc, spec, ct, chart: w.Str("type") == "kpi" || Infographic.Is(w.Str("type")) ? "kpi" : w.Str("chart") ?? r.Chart,
                         page: spec.IsList ? new ListPage(0, WidgetRows) : null);
                     result.Warnings.AddRange(warnings);
                     // exactly when the dashboard's Excel file holds this widget's sheet
@@ -373,7 +397,9 @@ public sealed class ReportsModule : IModule
                     var spec = ReportStore.Apply(r.Query, ds, time, filters, []);
                     var drawn = w.Str("chart") ?? r.Chart;
                     var result = await engine.Run(sc, spec, ct, chart: drawn ?? "table");
-                    sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), drawn));
+                    // an infographic's number says its sentence, with the numbers of the one who exports it
+                    sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec),
+                        Infographic.Sentence(w, result) ?? Narrative.Text(Narrative.Facts(result, spec)), drawn));
                 }
                 catch (ApiException) { /* widget not available to this person */ }
             }
@@ -408,7 +434,7 @@ public sealed class ReportsModule : IModule
     {
         string when;
         try { when = ScheduleCalc.Describe(s.Schedule); } catch (ApiException) { when = "نامعتبر"; }
-        return new { s.Id, s.ReportId, s.DashboardId, s.Schedule, s.Recipients, s.Format, s.Enabled, s.LastRunAt, s.NextRunAt, s.Title, s.LastStatus, s.LastError, when };
+        return new { s.Id, s.ReportId, s.DashboardId, s.Schedule, s.Recipients, s.Format, s.Attach, s.Enabled, s.LastRunAt, s.NextRunAt, s.Title, s.LastStatus, s.LastError, when };
     }
 
     private static (TimeRangeSpec? Time, JsonArray Filters) Globals(DashboardRow dash, RunInput? input) => ReportStore.DashboardFilters(dash, input);

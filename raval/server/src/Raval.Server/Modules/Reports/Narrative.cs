@@ -418,6 +418,31 @@ public static class Narrative
     public static bool Same(IReadOnlyList<Fact> a, IReadOnlyList<Fact> b) =>
         a.Select(f => (f.Kind, f.Text)).SequenceEqual(b.Select(f => (f.Kind, f.Text)));
 
+    /// <summary>What the email of a scheduled delivery says of its sheets (<c>data.summary</c> of the notification, which
+    /// <c>TemplateText.Summary</c> lays out): each sheet's title and period, the total of each measure with its change against
+    /// the comparison period, and its deterministic narrative — all from the result as the recipient got it (their rows and
+    /// masks), no number typed or written by a model. At most 10 sheets, 8 totals each and 1000 characters of narrative.</summary>
+    public static JsonArray Summary(IEnumerable<ExportSheet> sheets)
+    {
+        var summary = new JsonArray();
+        foreach (var sheet in sheets.Take(10))
+        {
+            var r = sheet.Result;
+            var total = r.Totals ?? (r.Dimensions.Any() ? null : r.Rows.FirstOrDefault());
+            var items = new JsonArray();
+            foreach (var m in r.Measures.Where(m => !m.Masked && m.Format != "date" && m.Type != "date").Take(8))
+            {
+                if (D(total?[m.Key]) is not { } v) continue;
+                var change = D(total![m.Key + "Change"]) is { } c ? $" ({Fmt.Change(c)})" : "";
+                items.Add(new JsonObject { ["label"] = m.Label, ["value"] = Fmt.Value(v, m.Format, m.Unit) + change });
+            }
+            var period = r.Period?.Label is { } p ? p + (r.ComparePeriod?.Label is { } cp ? $" (در مقایسه با {cp})" : "") : null;
+            var text = sheet.Narrative is { Length: > 1000 } n ? n[..1000] + "…" : sheet.Narrative;
+            summary.Add(new JsonObject { ["title"] = sheet.Title, ["period"] = period, ["items"] = items, ["text"] = string.IsNullOrWhiteSpace(text) ? null : text });
+        }
+        return summary;
+    }
+
     // ------------------------------------------------------------------------------------------ verified polishing
     /// <summary>True when <paramref name="text"/> keeps to the facts: their numbers only, each with the label, measure and
     /// direction it has there (<see cref="FactCheck"/>; <paramref name="advice"/> for recommendations).</summary>

@@ -62,6 +62,13 @@ function Delivery() {
             <Form.Item name="smsQuietEnd" label="تا" rules={[{ ...timeRule, required: false }]}><TimeInput /></Form.Item>
           </Space>
           <Form.Item name="emailFooter" label="پانوشت ایمیل"><Input /></Form.Item>
+          <Space wrap>
+            <Form.Item name="emailAttachments" valuePropName="checked" label="فایل گزارش‌های زمان‌بندی‌شده"
+              tooltip="در ارسال‌هایی که پیوست را خواسته‌اند؛ خاموش: ایمیل فقط پیوند فایل را دارد.">
+              <Checkbox>پیوست به ایمیل</Checkbox>
+            </Form.Item>
+            <Form.Item name="emailAttachmentMaxMb" label="سقف پیوست (مگابایت)"><InputNumber min={1} max={50} /></Form.Item>
+          </Space>
           <Form.Item name="timeoutSeconds" label="مهلت ارسال (ثانیه)"><InputNumber min={5} max={120} /></Form.Item>
         </SettingsForm>
       </Col>

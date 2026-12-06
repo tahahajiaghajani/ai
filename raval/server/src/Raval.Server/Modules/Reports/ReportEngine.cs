@@ -52,6 +52,12 @@ public sealed class QueryResult
     /// <summary>The page of a list read a page at a time (<see cref="ListPage"/>): its first row (0-based) and its size.</summary>
     public int? Offset { get; init; }
     public int? PageSize { get; init; }
+    /// <summary>Of a result by categories compared with another period and read whole: the groups that period had and this one
+    /// has not. They are no rows of the report (it lists the groups it has), but a data alert on each row reads them: each with
+    /// its measures as of no records (<see cref="ReportEngine.Nothing"/>: 0 for a count or a sum, else none), its previous values
+    /// and changes (a count's or a sum's fall of 100%). Not sent with the result.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public List<JsonObject> Gone { get; set; } = [];
 
     public IEnumerable<ResultColumn> Dimensions => Columns.Where(c => c.Role == "dimension");
     public IEnumerable<ResultColumn> Measures => Columns.Where(c => c.Role == "measure");
@@ -200,7 +206,24 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
             var prevRows = ToRows(pq, (await Execute(pq, s, ct)).Rows.Take(pq.Limit));
             var prev = new QueryResult { Columns = pq.Columns, Rows = prevRows };
             GapFill(prev, prevSpec, prevPeriod, sc.NowUtc);
-            MergePrevious(result, prev, spec, period, prevPeriod);
+            var gone = MergePrevious(result, prev, spec, period, prevPeriod);
+            // groups the compared period had and this one has not (of a result read whole, by categories, without a condition on
+            // its measures — a group that fails one now still has records): for its data alerts
+            if (!truncated && Raval.Core.Conditions.Condition.IsEmpty(spec.Having) && gone.Count > 0 && result.Dimensions.Any()
+                && !result.Dimensions.Any(d => Buckets.IsContinuous(d.Bucket)))
+            {
+                var goneMeasures = result.Measures.ToList();
+                var goneFormulas = QueryCompiler.Formulas(spec);
+                foreach (var p in gone)
+                {
+                    var row = new JsonObject();
+                    foreach (var d in result.Dimensions) row[d.Key] = p[d.Key]?.DeepClone();
+                    Unrecorded(row, goneMeasures, goneFormulas, null);
+                    Change(row, p, result.Measures);
+                    result.Gone.Add(row);
+                }
+                await Label(result.Columns, result.Gone, ct);
+            }
             if (spec.Dimensions.Count > 0)
             {
                 var ptq = QueryCompiler.Compile(ds, prevSpec, scope, ctx, prevPeriod, s.MaxRows, grandTotal: true);
@@ -612,7 +635,7 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
     }
 
     /// <summary>A measure of no records: zero for a count or a sum (and its share of the total), else none.</summary>
-    private static JsonNode? Nothing(ResultColumn m) => m.Agg is "count" or "count_distinct" or "sum" ? JsonValue.Create(0) : null;
+    public static JsonNode? Nothing(ResultColumn m) => m.Agg is "count" or "count_distinct" or "sum" ? JsonValue.Create(0) : null;
 
     /// <summary>The measures of a group without records: <see cref="Nothing"/>, a running total where the group before it left it
     /// (<paramref name="running"/>, by measure key; zero before the first), formulas over those as the database computes them.</summary>
@@ -698,8 +721,9 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         }
     }
 
-    /// <summary>Previous-period values next to current ones (m0Prev, m0Change); time buckets are aligned by position.</summary>
-    private static void MergePrevious(QueryResult cur, QueryResult prev, QuerySpec spec, Period period, Period prevPeriod)
+    /// <summary>Previous-period values next to current ones (m0Prev, m0Change); time buckets are aligned by position. Returns the
+    /// previous period's rows no current row matched.</summary>
+    private static List<JsonObject> MergePrevious(QueryResult cur, QueryResult prev, QuerySpec spec, Period period, Period prevPeriod)
     {
         var dims = cur.Dimensions.ToList();
         var ti = dims.FindIndex(c => Buckets.IsContinuous(c.Bucket));
@@ -715,11 +739,14 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         }
         var byKey = new Dictionary<string, JsonObject>();
         foreach (var r in prev.Rows) byKey.TryAdd(RowKey(r, dims, translate), r);
+        var matched = new HashSet<string>();
         foreach (var r in cur.Rows)
         {
             if (r["isOther"] is not null) continue;
-            if (byKey.TryGetValue(RowKey(r, dims), out var p)) Change(r, p, cur.Measures);
+            var key = RowKey(r, dims);
+            if (byKey.TryGetValue(key, out var p)) { Change(r, p, cur.Measures); matched.Add(key); }
             else foreach (var m in cur.Measures) { r[m.Key + "Prev"] = null; r[m.Key + "Change"] = null; }
         }
+        return [.. byKey.Where(x => !matched.Contains(x.Key)).Select(x => x.Value)];
     }
 }

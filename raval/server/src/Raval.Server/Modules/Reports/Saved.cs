@@ -59,6 +59,8 @@ public sealed class ScheduleRow
     public JsonObject Schedule { get; set; } = new();
     public JsonArray Recipients { get; set; } = [];
     public string Format { get; set; } = "xlsx";
+    /// <summary>The file goes with the email (as the administrator's policy allows); else the email links to it.</summary>
+    public bool Attach { get; set; }
     public bool Enabled { get; set; }
     public DateTime? LastRunAt { get; set; }
     public DateTime? NextRunAt { get; set; }
@@ -71,7 +73,8 @@ public sealed class ScheduleRow
 
 public sealed record ReportInput(Guid? WorkspaceId, string? Title, string? Description, JsonNode? Spec, JsonNode? Visual, string? Source, string? Prompt);
 public sealed record DashboardInput(Guid? WorkspaceId, string? Title, string? Description, string? Kind, JsonNode? Layout, JsonNode? Filters, JsonNode? Settings);
-public sealed record ScheduleInput(JsonNode? Schedule, JsonNode? Recipients, string? Format, bool? Enabled, string? Title);
+/// <param name="Attach">the file goes with the email (as the administrator's policy allows); missing = off</param>
+public sealed record ScheduleInput(JsonNode? Schedule, JsonNode? Recipients, string? Format, bool? Enabled, string? Title, bool? Attach = null);
 /// <summary>Run-time overrides (dashboard global filters): a time range and extra conditions. On a dashboard, a missing time
 /// range means the stored one and preset <c>all</c> means none (each widget's own report's range).
 /// <c>Chart</c>: the chart a saved report is drawn as on screen when it is not its own (a pivot's subtotals come with a result
@@ -271,6 +274,8 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 update rpt.reports set title = @title, description = @desc, spec = @spec, visual = @visual, updated_at = now() where id = @id
                 """, new { id, title, desc = input.Description, spec = new Jsonb(spec.ToJson()), visual = new Jsonb(visual) }, ct));
             if (title != r.Title) await securables.Rename(tx, r.SecurableId, title, ct);
+            // its data alerts follow their measures (or stop, with the reason, when the new spec cannot check them)
+            if (input.Spec is not null) await AlertStore.Realign(c, tx, id, r.Query, spec, ct);
             await audit.Write(who, "report.updated", "report", id.ToString(), new { title, dataset = spec.Dataset }, r.WorkspaceId, tx, ct);
         }, ct);
     }
@@ -282,6 +287,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         {
             await c.ExecuteAsync(tx.Cmd("update rpt.reports set deleted_at = now() where id = @id", new { id }, ct));
             await c.ExecuteAsync(tx.Cmd("update rpt.schedules set enabled = false where report_id = @id", new { id }, ct));
+            await c.ExecuteAsync(tx.Cmd("update rpt.alerts set enabled = false, next_check_at = null where report_id = @id", new { id }, ct));
             await audit.Write(who, "report.deleted", "report", id.ToString(), new { r.Title }, r.WorkspaceId, tx, ct);
         }, ct);
     }
@@ -330,7 +336,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         foreach (var w in src.OfType<JsonObject>().Take(60))
         {
             var type = w.Str("type") ?? "report";
-            if (type is not ("report" or "text" or "kpi" or "narrative")) continue;
+            if (type is not ("report" or "text" or "kpi" or "narrative") && !Infographic.Is(type)) continue;
             var span = w["span"] is JsonValue sv && sv.TryGetValue<int>(out var s) ? Math.Clamp(s, 3, 24) : 12;
             var o = new JsonObject
             {
@@ -339,12 +345,14 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 ["height"] = w["height"] is JsonValue hv && hv.TryGetValue<int>(out var h) ? Math.Clamp(h, 120, 900) : null,
                 ["chart"] = w.Str("chart"),
             };
-            if (type is "report" or "kpi" or "narrative")
+            if (type is "report" or "kpi" or "narrative" || Infographic.Is(type))
             {
                 if (!Guid.TryParse(w.Str("reportId"), out var rid)) continue;
                 o["reportId"] = rid.ToString();
             }
             if (type == "text") o["text"] = (w.Str("text") ?? "") is var text && text.Length > 4000 ? text[..4000] : w.Str("text");
+            // an infographic's numbers: what of its report each reads (a callout whose text types a number is refused)
+            if (Infographic.Is(type)) Infographic.Clean(w, o, type);
             list.Add(o);
         }
         return list;
@@ -356,6 +364,11 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     public async Task<Guid> CreateDashboard(UserContext who, DashboardInput input, CancellationToken ct)
     {
         var title = Title(input.Title);
+        var kind = input.Kind == "infographic" ? "infographic" : "dashboard";
+        var layout = Widgets(input.Layout);
+        var settings = Infographic.Settings(input.Settings as JsonObject);
+        // its numbers come from its reports: what is typed on it holds none of its own
+        Infographic.CheckTyped(kind == "infographic", title, input.Description, settings, layout);
         var ws = await Workspace(who, input.WorkspaceId, ct);
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
@@ -366,8 +379,8 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 values (@id, @ws, @sid, @title, @desc, @kind, @layout, @filters, @settings, @by)
                 """, new
             {
-                id, ws = ws.Id, sid, title, desc = input.Description, kind = input.Kind == "infographic" ? "infographic" : "dashboard",
-                layout = new Jsonb(Widgets(input.Layout)), filters = new Jsonb(GlobalFilters(input.Filters)), settings = new Jsonb(input.Settings as JsonObject ?? new JsonObject()), by = who.Id,
+                id, ws = ws.Id, sid, title, desc = input.Description, kind,
+                layout = new Jsonb(layout), filters = new Jsonb(GlobalFilters(input.Filters)), settings = new Jsonb(settings), by = who.Id,
             }, ct));
             await audit.Write(who, "dashboard.created", "dashboard", id.ToString(), new { title }, ws.Id, tx, ct);
         }, ct);
@@ -379,6 +392,11 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     {
         var (d, _) = await DashboardFor(who, id, Perm.ManageReports, ct);
         var title = Title(input.Title);
+        var kind = input.Kind == "infographic" ? "infographic" : input.Kind == "dashboard" ? "dashboard" : d.Kind;
+        var layout = input.Layout is null ? d.Layout : Widgets(input.Layout);
+        var settings = input.Settings is JsonObject sent ? Infographic.Settings(sent) : d.Settings;
+        // as it will be (a page turned into an infographic: what it already has too)
+        Infographic.CheckTyped(kind == "infographic", title, input.Description, settings, layout);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
@@ -386,9 +404,9 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 where id = @id
                 """, new
             {
-                id, title, desc = input.Description, kind = input.Kind == "infographic" ? "infographic" : input.Kind == "dashboard" ? "dashboard" : d.Kind,
-                layout = new Jsonb(input.Layout is null ? d.Layout : Widgets(input.Layout)), filters = new Jsonb(input.Filters is null ? d.Filters : GlobalFilters(input.Filters)),
-                settings = new Jsonb(input.Settings as JsonObject ?? d.Settings),
+                id, title, desc = input.Description, kind,
+                layout = new Jsonb(layout), filters = new Jsonb(input.Filters is null ? d.Filters : GlobalFilters(input.Filters)),
+                settings = new Jsonb(settings),
             }, ct));
             if (title != d.Title) await securables.Rename(tx, d.SecurableId, title, ct);
             await audit.Write(who, "dashboard.updated", "dashboard", id.ToString(), new { title }, d.WorkspaceId, tx, ct);
@@ -495,13 +513,13 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     // ------------------------------------------------------------------------------------------ schedules
     public async Task<List<ScheduleRow>> Schedules(Guid? reportId, Guid? dashboardId, CancellationToken ct) =>
         (await db.Query<ScheduleRow>("""
-            select id, report_id, dashboard_id, schedule, recipients, format, enabled, last_run_at, next_run_at, title, last_status, last_error, created_by, created_at
+            select id, report_id, dashboard_id, schedule, recipients, format, attach, enabled, last_run_at, next_run_at, title, last_status, last_error, created_by, created_at
             from rpt.schedules where (report_id = @r or dashboard_id = @d) order by created_at
             """, new { r = reportId, d = dashboardId }, ct)).ToList();
 
     public Task<ScheduleRow?> Schedule(Guid id, CancellationToken ct) =>
         db.One<ScheduleRow>("""
-            select id, report_id, dashboard_id, schedule, recipients, format, enabled, last_run_at, next_run_at, title, last_status, last_error, created_by, created_at
+            select id, report_id, dashboard_id, schedule, recipients, format, attach, enabled, last_run_at, next_run_at, title, last_status, last_error, created_by, created_at
             from rpt.schedules where id = @id
             """, new { id }, ct);
 
@@ -509,13 +527,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     {
         var schedule = input.Schedule as JsonObject ?? throw ApiException.BadRequest("زمان‌بندی لازم است.");
         ScheduleCalc.Read(schedule);
-        var recipients = new JsonArray();
-        foreach (var r in (input.Recipients as JsonArray ?? []).OfType<JsonObject>().Take(200))
-        {
-            var type = r.Str("type");
-            if (type is not ("user" or "group" or "org_unit") || !Guid.TryParse(r.Str("id"), out var rid)) continue;
-            recipients.Add(new JsonObject { ["type"] = type, ["id"] = rid.ToString(), ["name"] = r.Str("name") });
-        }
+        var recipients = ReportRecipients.Check(input.Recipients);
         if (recipients.Count == 0) throw ApiException.Validation(new Dictionary<string, string[]> { ["recipients"] = ["دست‌کم یک گیرنده لازم است."] });
         return (schedule, recipients);
     }
@@ -531,12 +543,12 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
-                insert into rpt.schedules (id, report_id, dashboard_id, schedule, recipients, format, enabled, next_run_at, title, created_by)
-                values (@id, @rid, @did, @schedule, @recipients, 'xlsx', @enabled, @next, @title, @by)
-                """, new { id, rid = reportId, did = dashboardId, schedule = new Jsonb(schedule), recipients = new Jsonb(recipients), enabled = input.Enabled ?? true, next, title = input.Title, by = who.Id }, ct));
+                insert into rpt.schedules (id, report_id, dashboard_id, schedule, recipients, format, enabled, next_run_at, title, created_by, attach)
+                values (@id, @rid, @did, @schedule, @recipients, 'xlsx', @enabled, @next, @title, @by, @attach)
+                """, new { id, rid = reportId, did = dashboardId, schedule = new Jsonb(schedule), recipients = new Jsonb(recipients), enabled = input.Enabled ?? true, next, title = input.Title, by = who.Id, attach = input.Attach ?? false }, ct));
             if (input.Enabled ?? true) await EnqueueRun(id, next, tx, ct);
             await audit.Write(who, "report.schedule_created", reportId is null ? "dashboard" : "report", (reportId ?? dashboardId).ToString(),
-                new { schedule = id, when = ScheduleCalc.Describe(schedule), recipients = recipients.Count }, ws, tx, ct);
+                new { schedule = id, when = ScheduleCalc.Describe(schedule), recipients = recipients.Count, attach = input.Attach ?? false }, ws, tx, ct);
         }, ct);
         return id;
     }
@@ -557,10 +569,10 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
-                update rpt.schedules set schedule = @schedule, recipients = @recipients, enabled = @enabled, next_run_at = @next, title = @title where id = @id
-                """, new { id, schedule = new Jsonb(schedule), recipients = new Jsonb(recipients), enabled = input.Enabled ?? true, next, title = input.Title }, ct));
+                update rpt.schedules set schedule = @schedule, recipients = @recipients, enabled = @enabled, next_run_at = @next, title = @title, attach = @attach where id = @id
+                """, new { id, schedule = new Jsonb(schedule), recipients = new Jsonb(recipients), enabled = input.Enabled ?? true, next, title = input.Title, attach = input.Attach ?? false }, ct));
             if (input.Enabled ?? true) await EnqueueRun(id, next, tx, ct);
-            await audit.Write(who, "report.schedule_updated", "schedule", id.ToString(), new { when = ScheduleCalc.Describe(schedule), enabled = input.Enabled ?? true }, null, tx, ct);
+            await audit.Write(who, "report.schedule_updated", "schedule", id.ToString(), new { when = ScheduleCalc.Describe(schedule), enabled = input.Enabled ?? true, attach = input.Attach ?? false }, null, tx, ct);
         }, ct);
     }
 
@@ -591,9 +603,11 @@ public sealed class ReportBlobAccess(Db db) : IBlobAccess
 /// <summary>
 /// Runs one scheduled delivery (lane reports): for every recipient (users, members of groups and units) the report
 /// or dashboard runs <b>as that person</b> — their own row security —, becomes an Excel file and arrives as a
-/// notification (in-app, and by email through the notify lane with the file as attachment). A delivered file is an
-/// export: recipients need the same rights as for «خروجی اکسل» (export on the report or dashboard and on each sheet's
-/// data), and every delivery is audited as one. Then the next run is queued.
+/// notification: in-app, and by email through the notify lane (<c>NotificationDeliverJob</c>) with the totals and the
+/// deterministic narrative of their own result (<see cref="Narrative.Summary"/>), a link to the file and — when the schedule
+/// chose it and the administrator's policy allows (link only, or attachments up to a size) — the file attached. A delivered
+/// file is an export: recipients need the same rights as for «خروجی اکسل» (export on the report or dashboard and on each
+/// sheet's data), and every delivery is audited as one. Then the next run is queued.
 /// </summary>
 public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine, AccessService access, BlobStore blobs,
     Notifier notifier, AuditService audit, ILogger<ScheduleRunJob> log) : IJobHandler
@@ -661,7 +675,9 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                         var spec = ReportStore.Apply(rep.Query, ds, time, filters, []);
                         var drawn = w.Str("chart") ?? rep.Chart;
                         var result = await engine.Run(sc, spec, ct, chart: drawn ?? "table");
-                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), drawn));
+                        // an infographic's number says its sentence, with the recipient's numbers
+                        sheets.Add(new ExportSheet(w.Str("title") ?? rep.Title, result, NlService.Describe(ds, spec),
+                            Infographic.Sentence(w, result) ?? Narrative.Text(Narrative.Facts(result, spec)), drawn));
                     }
                     catch (ApiException e) { log.LogDebug(e, "dashboard widget {Report} skipped for a recipient", wr); }
                 }
@@ -670,7 +686,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         }
         else return JobOutcome.Done();
 
-        var users = await Recipients(s.Recipients, ct);
+        var users = await ReportRecipients.Expand(db, s.Recipients, ct);
         var sent = 0;
         var skipped = 0;
         foreach (var u in users)
@@ -691,7 +707,11 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                     await notifier.Add(tx, new NotificationInput(u.Id, "report.scheduled", $"گزارش زمان‌بندی‌شده: {title}",
                         $"{PersianText.ToPersianDigits(rows.ToString(CultureInfo.InvariantCulture))} ردیف · {ScheduleCalc.Describe(s.Schedule)}",
                         $"{link}?file={blob.Id}",
-                        new { blobId = blob.Id, fileName, reportId = s.ReportId, dashboardId = s.DashboardId, attachments = new[] { new { blobId = blob.Id, name = fileName } } }), ct);
+                        new
+                        {
+                            blobId = blob.Id, fileName, reportId = s.ReportId, dashboardId = s.DashboardId, attachments = new[] { new { blobId = blob.Id, name = fileName } },
+                            attachToEmail = s.Attach, summary = Narrative.Summary(built.Value.Sheets),
+                        }), ct);
                     // the recipient received the data as a file: the same audit as their own export
                     await audit.Write(who, s.ReportId is not null ? "report.exported" : "dashboard.exported", s.ReportId is not null ? "report" : "dashboard",
                         (s.ReportId ?? s.DashboardId).ToString(), new { title, rows, sheets = built.Value.Sheets.Count, schedule = s.Id, file = blob.Id }, workspaceId, tx, ct);
@@ -723,9 +743,32 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
         return JobOutcome.Done(result ?? new JsonObject { ["status"] = status });
     }
 
+}
+
+/// <summary>Whom a scheduled delivery or a data alert goes to: people, the members of groups (and of the groups nested in them)
+/// and of units — active accounts only.</summary>
+public static class ReportRecipients
+{
+    public const int MaxEntries = 200;
+    public const int MaxPeople = 500;
+
     public sealed record Recipient(Guid Id, string Username, string DisplayName, Guid? OrgUnitId, bool IsSystemAdmin);
 
-    private async Task<List<Recipient>> Recipients(JsonArray recipients, CancellationToken ct)
+    /// <summary>The recipients as entered: users, groups and units by id (with the name shown), at most 200; anything else is dropped.</summary>
+    public static JsonArray Check(JsonNode? input)
+    {
+        var recipients = new JsonArray();
+        foreach (var r in (input as JsonArray ?? []).OfType<JsonObject>().Take(MaxEntries))
+        {
+            var type = r.Str("type");
+            if (type is not ("user" or "group" or "org_unit") || !Guid.TryParse(r.Str("id"), out var rid)) continue;
+            recipients.Add(new JsonObject { ["type"] = type, ["id"] = rid.ToString(), ["name"] = r.Str("name") });
+        }
+        return recipients;
+    }
+
+    /// <summary>The people they name, at most 500.</summary>
+    public static async Task<List<Recipient>> Expand(Db db, JsonArray recipients, CancellationToken ct)
     {
         Guid[] Ids(string type) => recipients.OfType<JsonObject>().Where(r => r.Str("type") == type)
             .Select(r => Guid.TryParse(r.Str("id"), out var g) ? g : Guid.Empty).Where(g => g != Guid.Empty).ToArray();
@@ -735,13 +778,14 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
             where u.deleted_at is null and u.status = 'active'
               and (u.id = any(@users) or u.org_unit_id = any(@units)
                    or u.id in (select gm.user_id from iam.group_members gm where gm.group_id in (select id from g) and (gm.expires_at is null or gm.expires_at > now())))
-            limit 500
-            """, new { users = Ids("user"), groups = Ids("group"), units = Ids("org_unit") }, ct)).ToList();
+            order by u.id
+            limit @max
+            """, new { users = Ids("user"), groups = Ids("group"), units = Ids("org_unit"), max = MaxPeople }, ct)).ToList();
     }
 }
 
-/// <summary>Safety net (every 15 minutes): due schedules whose run job went missing are queued again.</summary>
-public sealed class ScheduleTickJob(Db db, ReportStore store) : IJobHandler
+/// <summary>Safety net (every 15 minutes): due schedules and data alerts whose job went missing are queued again.</summary>
+public sealed class ScheduleTickJob(Db db, ReportStore store, AlertStore alerts) : IJobHandler
 {
     public const string KindName = "reports.schedules.tick";
     public string Kind => KindName;
@@ -757,6 +801,15 @@ public sealed class ScheduleTickJob(Db db, ReportStore store) : IJobHandler
             """, ct: ct);
         var n = 0;
         foreach (var (id, next) in due) { await store.EnqueueRun(id, next, null, ct); n++; }
-        return JobOutcome.Done(new JsonObject { ["queued"] = n });
+        var checks = await db.Query<(Guid Id, DateTime NextCheckAt)>("""
+            select a.id, a.next_check_at from rpt.alerts a
+            where a.enabled and a.next_check_at is not null and a.next_check_at < now() + interval '1 hour'
+              and not exists (select 1 from core.jobs j where j.kind = 'reports.alert.check' and j.status in ('queued', 'running') and j.payload->>'alertId' = a.id::text)
+            order by a.next_check_at
+            limit 200
+            """, ct: ct);
+        var m = 0;
+        foreach (var (id, next) in checks) { await alerts.Enqueue(id, next, null, ct); m++; }
+        return JobOutcome.Done(new JsonObject { ["queued"] = n, ["alerts"] = m });
     }
 }

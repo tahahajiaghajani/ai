@@ -301,13 +301,22 @@ export interface SavedReport {
 
 export interface Widget {
   id: string;
-  type: "report" | "kpi" | "text" | "narrative";
+  /** an infographic's numbers (infographic.ts): stat «عدد با نماد», pictogram «نمادنگار», compare «مقایسهٔ دوتایی», callout «متن با عدد» */
+  type: "report" | "kpi" | "text" | "narrative" | "stat" | "pictogram" | "compare" | "callout";
   reportId?: string;
   span: number;
   title?: string | null;
   height?: number | null;
+  /** a text's, or a callout's with its placeholders */
   text?: string | null;
   chart?: string | null;
+  /** of a number: its measure (the key; else the report's first), the group it reads (else the total), a pair's second
+   * group (else the compared period), a stat's or pictogram's icon, a pictogram's count of icons */
+  measure?: string | null;
+  row?: string | null;
+  other?: string | null;
+  icon?: string | null;
+  icons?: number | null;
 }
 
 export interface DashboardFilter {
@@ -327,7 +336,8 @@ export interface Dashboard {
   kind: "dashboard" | "infographic";
   layout: Widget[];
   filters: DashboardFilter[];
-  settings: { theme?: string; subtitle?: string };
+  /** an infographic's colours, subtitle and page (`canvas`: infographic.ts CANVASES; none: as wide as the screen) */
+  settings: { theme?: string; subtitle?: string; canvas?: string | null };
   updatedAt: string;
   reports: { id: string; title: string; visual: Visual; dataset: string }[];
   permissions: string[];
@@ -371,6 +381,8 @@ export interface Schedule {
   dashboardId?: string;
   schedule: { every: "day" | "week" | "month"; at: string; weekday?: number; jalaliDay?: number };
   recipients: { type: string; id: string; name?: string }[];
+  /** the file goes with the email (as the administrator's policy allows); else the email links to it */
+  attach?: boolean;
   enabled: boolean;
   lastRunAt?: string;
   nextRunAt?: string;
@@ -378,6 +390,58 @@ export interface Schedule {
   lastStatus?: string;
   lastError?: string;
   when: string;
+}
+
+/** gt, gte, lt, lte: the value against `value`; rise, fall: its change against the previous period, at least `value` (a ratio). */
+export type AlertOp = "gt" | "gte" | "lt" | "lte" | "rise" | "fall";
+
+/** A data alert's condition: a measure column (m0 …) of the report, on its total or on each row (the groups of a report by categories). */
+export interface AlertCondition {
+  measure: string;
+  op: AlertOp;
+  /** in the measure's own unit (a percentage as its ratio); for rise and fall the change as a ratio (0.3 = ۳۰٪) */
+  value: number;
+  on: "total" | "any";
+}
+
+export interface ReportAlert {
+  id: string;
+  reportId: string;
+  title?: string | null;
+  condition: AlertCondition;
+  recipients: { type: string; id: string; name?: string | null }[];
+  everyMinutes: number;
+  cooldownMinutes: number;
+  enabled: boolean;
+  nextCheckAt?: string | null;
+  lastCheckedAt?: string | null;
+  /** ok | fired | failed | skipped */
+  lastStatus?: string | null;
+  lastError?: string | null;
+  createdBy?: string | null;
+  createdByName?: string | null;
+  /** set by the person (they may change it); else by whoever manages the report */
+  mine: boolean;
+  /** how often it is checked, in words */
+  every: string;
+  /** the last check for the person: whether it held, the total they saw and when they were last told */
+  firing?: boolean | null;
+  lastValue?: number | null;
+  lastFiredAt?: string | null;
+}
+
+export interface AlertInput {
+  title?: string | null;
+  measure: string;
+  op: AlertOp;
+  value: number;
+  on: "total" | "any";
+  /** none: a new alert goes to the person themself and a changed one keeps whom it goes to; an empty list: the person themself
+   * (others need «مدیریت گزارش» on the report, except to keep those a changed alert already goes to) */
+  recipients?: { type: string; id: string; name?: string | null }[];
+  everyMinutes: number;
+  cooldownMinutes: number;
+  enabled: boolean;
 }
 
 export const reportsApi = {
@@ -407,6 +471,11 @@ export const reportsApi = {
   updateSchedule: (sid: string, body: any) => api.put(`/reports/schedules/${sid}`, body),
   removeSchedule: (sid: string) => api.del(`/reports/schedules/${sid}`),
   runSchedule: (sid: string) => api.post(`/reports/schedules/${sid}/run`),
+  alerts: (id: string) => api.get<ReportAlert[]>(`/reports/${id}/alerts`),
+  addAlert: (id: string, body: AlertInput) => api.post<{ id: string }>(`/reports/${id}/alerts`, body),
+  updateAlert: (aid: string, body: AlertInput) => api.put(`/reports/alerts/${aid}`, body),
+  removeAlert: (aid: string) => api.del(`/reports/alerts/${aid}`),
+  checkAlert: (aid: string) => api.post(`/reports/alerts/${aid}/check`),
   dashboards: (workspaceId?: string) => api.get<DashboardItem[]>("/dashboards", { workspaceId }),
   dashboard: (id: string) => api.get<Dashboard>(`/dashboards/${id}`),
   createDashboard: (body: any) => api.post<{ id: string }>("/dashboards", body),

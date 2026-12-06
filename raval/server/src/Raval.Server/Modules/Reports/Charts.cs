@@ -9,19 +9,19 @@ public sealed record ChartChoice(string Type, string Reason, string[] Alternativ
 /// Chart recommendation from the shape of the spec and its result: KPI/gauge for single values, line/area for time,
 /// calendar heatmap for long daily series, donut for a few shares, bars for rankings, heatmaps and stacked bars for
 /// two dimensions, radar for several measures, scatter for two measures and bubbles for three (the third as the bubble's
-/// size), tables when nothing else reads well.
+/// size), the map of Iran for a measure by provinces (<see cref="Provinces.Grouping"/>), tables when nothing else reads well.
 /// </summary>
 public static class ChartAdvisor
 {
     public static readonly string[] Types =
-        ["kpi", "gauge", "table", "pivot", "bar", "hbar", "stacked", "line", "area", "pie", "donut", "scatter", "bubble", "heatmap", "calendar", "funnel", "treemap", "sankey", "radar"];
+        ["kpi", "gauge", "table", "pivot", "bar", "hbar", "stacked", "line", "area", "pie", "donut", "scatter", "bubble", "heatmap", "calendar", "funnel", "treemap", "sankey", "radar", "map"];
 
     public static string Name(string type) => type switch
     {
         "kpi" => "کارت عدد", "gauge" => "عقربه‌ای", "table" => "جدول", "pivot" => "جدول محوری", "bar" => "ستونی", "hbar" => "میله‌ای افقی",
         "stacked" => "ستونی انباشته", "line" => "خطی", "area" => "سطحی", "pie" => "دایره‌ای", "donut" => "حلقه‌ای", "scatter" => "پراکندگی", "bubble" => "حبابی",
         "heatmap" => "نقشهٔ حرارتی", "calendar" => "تقویم حرارتی", "funnel" => "قیفی", "treemap" => "درختی", "sankey" => "جریان (سنکی)",
-        "radar" => "راداری", _ => type,
+        "radar" => "راداری", "map" => "نقشهٔ ایران", _ => type,
     };
 
     private static readonly string[] Cyclic = ["hour", "weekday", "month_of_year"];
@@ -54,6 +54,8 @@ public static class ChartAdvisor
             "calendar" => nd == 1 && nm >= 1 && first?.Bucket == "day",
             "sankey" => nd == 2 && nm >= 1,
             "radar" => numeric >= 1 && ((nd == 1 && numeric >= 3) || nd == 2),
+            // one grouping by provinces (by their names or codes, however written)
+            "map" => nd == 1 && numeric >= 1 && Provinces.Grouping(r) is not null,
             _ => false,
         };
     }
@@ -105,6 +107,9 @@ public static class ChartAdvisor
             }
             if (Cyclic.Contains(d.Bucket)) return new ChartChoice("bar", "الگوی تکرارشونده در زمان", Alt("bar"));
             var numeric = measures.Count(m => m.Type != "date");
+            // a measure by provinces: on the map, saying which groups named none
+            if (measures.Count == 1 && numeric == 1 && Provinces.Grouping(r) is { } provinces)
+                return new ChartChoice("map", "پراکندگی در استان‌ها" + (provinces.Unmatched.Count > 0 ? "؛ " + Provinces.NotMatched(provinces.Unmatched) : ""), Alt("map"));
             // measures of their own: a formula is worked out of the others and a share or a running total is its measure again, so
             // they are no axes of a radar or a scatter (a rate and its counts are bars)
             var apart = measures.All(m => m.Agg != Aggregations.Formula && m.Window is null);
