@@ -1271,6 +1271,35 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
     }
 
     [DbFact]
+    public async Task AMeasuresConditionOnASensitiveFieldKeepsTheNarrativeFromTheModel()
+    {
+        // a measure's own condition decides which records it counts, as a filter does: on a sensitive field (also deep in the
+        // condition, or of the second measure only), no fact or title of the report goes to a model
+        var dataset = await Customers("rpt-birth-measure-narrative");
+        var admin = await fx.Client("rpt_admin");
+        var dims = new[] { new { field = "segment" } };
+        var born1986 = JsonNode.Parse("""{"field":"birthDate","op":"between","value":["1986-01-01","1986-12-31"]}""");
+        var retail = JsonNode.Parse("""{"field":"segment","op":"eq","value":"retail"}""");
+        var modelCalls = fx.App.Ai.Requests.Count;
+        foreach (var measures in new[]
+                 {
+                     new object[] { new { agg = "count", filter = born1986 } },
+                     [new { agg = "count" }, new { agg = "count", filter = JsonNode.Parse($$"""{"any":[{{retail!.ToJsonString()}},{"not":{{born1986!.ToJsonString()}}}]}""") }],
+                 })
+        {
+            var narrative = await admin.PostJson("/api/reports/narrative", new { spec = new { dataset, dimensions = dims, measures } });
+            Assert.NotEmpty(narrative["facts"]!.AsArray());
+            Assert.False(narrative["polished"]!.GetValue<bool>());
+            Assert.Contains("محرمانه", narrative["note"]!.ToString());
+        }
+        Assert.Equal(modelCalls, fx.App.Ai.Requests.Count);
+
+        // a measure's condition on a field that is no secret: polished as usual
+        await admin.PostJson("/api/reports/narrative", new { spec = new { dataset, dimensions = dims, measures = new[] { new { agg = "count", filter = retail } } } });
+        Assert.Equal(modelCalls + 1, fx.App.Ai.Requests.Count);
+    }
+
+    [DbFact]
     public async Task CountingAMaskedYesNoFieldRevealsOnlyWhetherItIsFilled()
     {
         var dataset = await Customers("rpt-cheque");

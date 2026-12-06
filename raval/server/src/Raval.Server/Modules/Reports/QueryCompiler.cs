@@ -253,9 +253,7 @@ public static class QueryCompiler
         // a list's column only shows its values, unless they are bucketed or its unit is opened (a list keeps to the unit's tree)
         return spec.Dimensions.Any(d => Secret(d.Field) && (!raw || d.Bucket is not null || d.Under is not null))
             || spec.Measures.Any(m => ds.Field(m.Field) is { } f && scope.Secret(f) && !(m.Agg == "count" && f.Type != FieldType.Bool))
-            || FilterFields(spec.Filters).Any(Secret)
-            // a measure's own condition decides which rows it counts
-            || spec.Measures.Any(m => FilterFields(m.Filter).Any(Secret))
+            || ConditionFields(spec).Any(Secret)
             || timeField is not null && scope.Secret(timeField)
             || spec.Sort.Any(s => SortPosition(spec, s.By) is int p && p <= spec.Dimensions.Count && Secret(spec.Dimensions[p - 1].Field));
     }
@@ -463,6 +461,11 @@ public static class QueryCompiler
 
     /// <summary>Every field name a condition refers to.</summary>
     public static IEnumerable<string> FilterFields(JsonNode? c) => FilterLeaves(c).Select(l => l.Str("field")!);
+
+    /// <summary>Every field name the conditions choosing a spec's rows refer to: its filters' (its RQL's too, once merged into them)
+    /// and each measure's own condition's (which rows that measure aggregates).</summary>
+    public static IEnumerable<string> ConditionFields(QuerySpec spec) =>
+        FilterFields(spec.Filters).Concat(spec.Measures.SelectMany(m => FilterFields(m.Filter)));
 
     /// <summary>Every rule of a condition that names a row field (not user.* or env.*).</summary>
     public static IEnumerable<JsonObject> FilterLeaves(JsonNode? c)
