@@ -1,10 +1,8 @@
 import { Fragment, useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
+import { Alert, Button, Card, Modal, Popconfirm, Space, Spin, Table, Tabs, Tag, Timeline, Tooltip, Typography, message } from "antd";
 import {
-  Alert, Button, Card, Empty, List, Modal, Popconfirm, Space, Spin, Table, Tabs, Tag, Timeline, Tooltip, Typography, message,
-} from "antd";
-import {
-  DeleteOutlined, EditOutlined, FileSearchOutlined, LockOutlined, PaperClipOutlined, PrinterOutlined, RollbackOutlined, SaveOutlined, SendOutlined,
+  DeleteOutlined, EditOutlined, FileSearchOutlined, LockOutlined, PrinterOutlined, RollbackOutlined, SaveOutlined, SendOutlined,
 } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, errorMessage } from "@/app/api";
@@ -19,12 +17,13 @@ import { isolateCode, WithCode } from "@/components/forms/Bidi";
 import { fieldByKey, STATUS_LABELS, type FieldComponent } from "@/components/forms/schema";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
-import { conditionFields, fieldErrors, recordFiles, useFormFields, type RecordView } from "./api";
+import { conditionFields, fieldErrors, useFormFields, type RecordView } from "./api";
 import { ExtractModal } from "./FillPage";
-import { ActivityStream, collabKeys, LinksPanel, WatchButton } from "./collab";
+import { ActivityStream, AttachmentsPanel, collabKeys, LinksPanel, WatchButton } from "./collab";
+import type { HistoryEntry } from "./collab/api";
 
 /** A record: its data (edit, submit a draft), activity (comments, history, links, automation, case steps), links, history,
- * files, watchers and item-level permissions. */
+ * files (its file fields', those attached to it and its comments'), watchers and item-level permissions. */
 export function RecordPage() {
   const { id, rid } = useParams();
   const nav = useNavigate();
@@ -61,6 +60,16 @@ export function RecordPage() {
     qc.invalidateQueries({ queryKey: ["record-history", rid] });
     qc.invalidateQueries({ queryKey: ["forms-mine"] });
     qc.invalidateQueries({ queryKey: collabKeys.watchers(rid!) });
+    qc.invalidateQueries({ queryKey: collabKeys.attachments(rid!) });
+  };
+  // a comment's file opens its comment in the activity tab
+  const openComment = (commentId: string) => {
+    setTab("activity");
+    setParams((cur) => {
+      const next = new URLSearchParams(cur);
+      next.set("comment", commentId);
+      return next;
+    });
   };
 
   const save = async (status?: "submitted") => {
@@ -169,7 +178,11 @@ export function RecordPage() {
           { key: "activity", label: "فعالیت‌ها و نظرها", children: <ActivityStream formId={id!} recordId={rid!} view={v} /> },
           { key: "links", label: "پیوندها", children: <LinksPanel formId={id!} recordId={rid!} /> },
           ...(p.history ? [{ key: "history", label: "تاریخچه", children: <History formId={id!} recordId={rid!} schemaFields={v} /> }] : []),
-          { key: "files", label: "پیوست‌ها", children: <Files view={v} /> },
+          {
+            key: "files",
+            label: "پیوست‌ها",
+            children: <AttachmentsPanel formId={id!} recordId={rid!} view={v} active={tab === "files"} onComment={openComment} />,
+          },
         ]}
       />
       {/* panels of other modules (automation: buttons and runs), each empty when it has nothing to show */}
@@ -183,18 +196,12 @@ export function RecordPage() {
   );
 }
 
-interface HistoryEntry {
-  id: number;
-  version: number;
-  action: "create" | "update" | "status" | "delete" | "restore";
-  changes: Record<string, { label: string; type?: string | null; from: unknown; to: unknown; masked: boolean }>;
-  changedBy?: string;
-  changedByName?: string;
-  changedAt: string;
-}
-
-const ACTION_LABEL: Record<string, string> = { create: "ثبت", update: "ویرایش", status: "تغییر وضعیت", delete: "حذف", restore: "بازگردانی" };
-const ACTION_COLOR: Record<string, string> = { create: "green", update: "blue", status: "purple", delete: "red", restore: "orange" };
+const ACTION_LABEL: Record<string, string> = {
+  create: "ثبت", update: "ویرایش", status: "تغییر وضعیت", delete: "حذف", restore: "بازگردانی", attach: "پیوست فایل", detach: "برداشتن پیوست",
+};
+const ACTION_COLOR: Record<string, string> = {
+  create: "green", update: "blue", status: "purple", delete: "red", restore: "orange", attach: "cyan", detach: "gray",
+};
 
 function History({ formId, recordId, schemaFields }: { formId: string; recordId: string; schemaFields: RecordView }) {
   const h = useQuery({ queryKey: ["record-history", recordId], queryFn: () => api.get<HistoryEntry[]>(`/forms/${formId}/records/${recordId}/history`) });
@@ -230,24 +237,6 @@ function History({ formId, recordId, schemaFields }: { formId: string; recordId:
             </div>
           ),
         }))}
-      />
-    </Card>
-  );
-}
-
-function Files({ view }: { view: RecordView }) {
-  const files = recordFiles(view.schema, view.record.data);
-  if (files.length === 0) return <Card><Empty description="پیوستی ندارد" /></Card>;
-  return (
-    <Card>
-      <List
-        dataSource={files}
-        renderItem={(f) => (
-          <List.Item actions={[<a key="d" href={api.fileUrl(f.id, true)}>دریافت</a>]}>
-            <List.Item.Meta avatar={<PaperClipOutlined />} title={<a href={api.fileUrl(f.id)} target="_blank" rel="noreferrer">{f.name}</a>}
-              description={<span className="muted">{f.field}{f.size ? ` · ${faNum(Math.ceil(f.size / 1024))} کیلوبایت` : ""}</span>} />
-          </List.Item>
-        )}
       />
     </Card>
   );

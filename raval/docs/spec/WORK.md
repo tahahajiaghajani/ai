@@ -118,6 +118,63 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
   updates, status changes and comments — only while they can still read the record; masked values stay masked.
 - **Mentions:** `@username` in comments (autocomplete of people who can read the record) → a notification with the
   comment's link; mentioning someone who cannot read the record is refused with a Persian message (no leak).
+  `@«name»` names a group or an org unit (with its sub-units; a unit also by its code): autocomplete for people who
+  may browse colleagues (ViewDirectory), the one picked kept with the comment (`mentions: [{type, id}]`) when two share
+  a name; only its members who can read the comment are notified, and a group none of whose members can — or of more
+  than 500 people — is refused. At most 20 people and 5 groups per comment; one person hears of one comment once
+  (named and through a group, or again after an edit). Shared parsing cases: `tests/Raval.Tests/Forms/mention-cases.json`.
+- **Comments** (migration `0140_comment_discussion.sql`):
+  - *Internal or public* (`visibility`, chosen when writing, never changed): an internal comment is read and written
+    only by people who read the record **through its permissions** (`RecordSecurity.InternalPredicate`/`CanReadInternal`:
+    the form's or the record's ACL with ViewItems, or ManageLists; not someone who reads it only as its owner/submitter
+    — a Submit-level owner, or anyone on a form whose «read» is «own» without ManageLists). Every read path applies it:
+    the comments list, a comment's edit history, edit and delete («not found»), the people suggested and allowed in an
+    internal comment's mentions, the watchers' digest (the internal lines only to watchers who may read them), the
+    watchers list («commenter» said only of public comments to the others), and automation (no rule reacts to an
+    internal comment, nor does a dry run read one). A future read path (search, «my work», an export or an AI summary
+    of comments) filters with `c.visibility = 'public' or <InternalPredicate>`.
+  - *Edits:* the author changes a comment within `FormsSettings.CommentEditMinutes` (settings section `forms`,
+    default 60, 0 = closed, at most a week; Administration → عملیات و پشتیبان → «فرم‌ها»); each replaced text is kept
+    in `forms.comment_edits` and readable by the comment's readers («ویرایش‌شده»); audited (`record.comment_edited`);
+    only people newly named are notified. What the comment named before stays named as it was written and is not
+    checked again: a group or unit by the name it had then (`forms.comment_group_mentions.name`), though renamed or
+    removed since, a person whose account was disabled since; naming them anew (in another comment) is checked as usual.
+  - *Markdown subset* (web `collab/markdown.ts` → `Markdown.tsx`, rendered as React elements, never as HTML): bold,
+    italics, inline and fenced code, lists, links to http/https only (new tab, `noopener noreferrer`). Notifications
+    and e-mails carry the text without the marks (`Collaboration.Plain`).
+- **Attachments** (migration `0141_record_attachments.sql`, `forms.record_attachments`; `RecordStore.Attachments.cs`;
+  web `collab/AttachmentsPanel.tsx`): any file is attached to a record without a file field — dropped or chosen in its
+  «پیوست‌ها» tab, or a screenshot pasted while the tab is open — or to a new comment (paperclip, paste into the box,
+  drop on it; a comment may be files alone). A paste into the box that carries text pastes the text: Excel (cells),
+  Word or Outlook copy a picture of the text along with it, which browsers present as a screenshot («image.png»), and
+  it is not attached (`collab/files.ts` `filesPastedInText`; files copied in the file manager, named, still are). Files
+  are uploaded first (`POST /api/files`, one request each, so one
+  refused file does not stop the others) and attached by id: `POST …/records/{rid}/attachments {blobIds}`, or
+  `attachments` in a new comment. Rules:
+  - *Who:* attaching needs what a comment needs or editing the record as its page allows (`permissions.attach`;
+    `RecordSecurity.CanEdit`, `permissions.edit`: EditItems, and on a process case's record ManageLists as well — such
+    a record is edited from the kartable), and never on a deleted record;
+    a comment needs owning the record or Comment on it through the records' predicate (`RecordSecurity.CanComment`):
+    the row filters of the assignments that grant Comment apply, so Comment granted for a branch's records is none on
+    the others a person merely views — for writing and editing comments (with files, internal ones), attaching, the
+    mention suggestions, `permissions.comment` and the automation `comment` action alike. A record's file is removed
+    (`DELETE …/attachments/{aid}`) by whoever attached it while they may still attach, or by someone who may edit the
+    record (`CanEdit` again: on a process case's record EditItems alone removes no one else's file); a comment's files
+    go only with the comment.
+  - *Checks:* only the person's own uploads, each passing `BlobStore.Attachable` again under today's storage settings
+    (blocked extensions in any case/with or without the dot, of the name as Windows saves it — trailing dots and spaces
+    dropped, so «setup.exe.» is an .exe; `SafeName` stores names so —, the size limit, an infected scan) — all or none; at most
+    20 files per request or comment and 500 live files per record (its comments' included); a file already attached
+    stays once — attaching it to the record again changes nothing, and a new comment carrying it (a resent one, say)
+    is refused (422 `attachments`, naming it), never stored without it.
+  - *Reading:* `GET …/attachments` lists the record's files and those of the comments the person reads (none of a
+    deleted comment, an internal comment's only through the record's permissions); `FormBlobAccess` serves a file on
+    the same terms, and a removed file is no longer served (its row stays: `removed_at`, `removed_by`).
+  - *History, audit, watchers:* attaching and removing a record's file are rows of the record's history (actions
+    `attach`/`detach`, the change `$attachments` {from: files removed, to: files attached}, each as a file field's
+    value), audited (`record.attachment_added`/`record.attachment_removed`; a comment's files in `record.commented` and
+    `record.comment_deleted`) and told to watchers in the digest («پیوست تازه»/«پیوستی برداشته شد», the comment line
+    with «(n پیوست)»); automation rules do not react to them (no create/update/status event, and a dry run skips them).
 - **Links** (`forms.record_links`): relates to / blocks / is blocked by / duplicates / parent–child between records
   of any forms; the other end is shown only when readable (otherwise «رکورد محرمانه» without title or number).
 - **Activity stream** on the record page: history, comments, links, automation runs and process steps of the

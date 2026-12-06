@@ -656,6 +656,24 @@ public class CollaborationTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(expected, Collaboration.ParseMentions(c["text"]!.GetValue<string>()));
     }
 
+    private static readonly Lazy<JsonArray> GroupCases = new(() => JsonNode.Parse(File.ReadAllText(CasesFile()))!["groupCases"]!.AsArray());
+
+    public static TheoryData<string> GroupMentionCases()
+    {
+        var data = new TheoryData<string>();
+        foreach (var c in GroupCases.Value) data.Add(c!["name"]!.GetValue<string>());
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(GroupMentionCases))]
+    public void ParsesGroupMentionsLikeTheWeb(string name)
+    {
+        var c = GroupCases.Value.Single(x => x!["name"]!.GetValue<string>() == name)!;
+        var expected = c["groups"]!.AsArray().Select(m => new GroupMentionToken(m!["name"]!.GetValue<string>(), m["start"]!.GetValue<int>(), m["end"]!.GetValue<int>()));
+        Assert.Equal(expected, Collaboration.ParseGroupMentions(c["text"]!.GetValue<string>()));
+    }
+
     [Fact]
     public void LinkKindsReadBackFromBothEnds()
     {

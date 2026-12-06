@@ -16,10 +16,11 @@ export default function OperationsPage() {
     ...(can("health") ? [{ key: "health", label: "سلامت سامانه", children: <Health /> }] : []),
     ...(canAny(["backups", "health"]) ? [{ key: "backup", label: "پشتیبان‌گیری", children: <Backups /> }] : []),
     ...(canAny(["retention", "health"]) ? [{ key: "retention", label: "نگهداشت داده", children: <Retention /> }] : []),
-    // the settings sections «storage», «general», «documents» and «reports» (server: Perm.ManageSystem)
+    // the settings sections «storage», «general», «forms», «documents» and «reports» (server: Perm.ManageSystem)
     ...(can("manage_system") ? [
       { key: "storage", label: "فایل‌ها", children: <Storage /> },
       { key: "general", label: "تنظیمات عمومی", children: <General /> },
+      { key: "forms", label: "فرم‌ها", children: <FormsSettings /> },
       { key: "documents", label: "اسناد", children: <DocumentsSettings /> },
       { key: "reports", label: "گزارش‌ها", children: <ReportsSettings /> },
     ] : []),
@@ -206,6 +207,17 @@ function NumberItem({ name, label, min, max, step, precision = 0 }: { name: stri
     <Form.Item name={name} label={label} rules={required}>
       <InputNumber min={min} max={max} step={step} precision={precision} style={{ width: 160 }} />
     </Form.Item>
+  );
+}
+
+/** Settings section «forms» (FormsSettings): how long after writing a comment on a record its author may change it. */
+function FormsSettings() {
+  return (
+    <SettingsForm section="forms" title="فرم‌ها و رکوردها">
+      <Card size="small" type="inner" title="نظرهای رکوردها" style={{ marginBottom: 16 }}>
+        <NumberItem name="commentEditMinutes" label="مهلت ویرایش نظر پس از نوشتن آن (دقیقه؛ ۰ = ویرایش بسته است)" min={0} max={10_080} />
+      </Card>
+    </SettingsForm>
   );
 }
 

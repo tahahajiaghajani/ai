@@ -21,7 +21,8 @@ Server `Modules/Workspaces/**`, web `web/src/modules/workspaces/**`, tests `test
   `workspace.archived` / `workspace.restored`). The list has a «بایگانی‌شده» filter (`GET /api/workspaces?archived=true`).
 - **An archived workspace is frozen until it is restored** (`WorkspaceGuard`): writes into its forms, records,
   processes and document libraries are refused with 409 `workspace_archived` and a Persian message naming it — records (save, PATCH, delete,
-  restore, owner, Excel/CSV import and its preview), record comments, links (from either end), form design and
+  restore, owner, Excel/CSV import and its preview), record comments (written, edited, deleted), the files attached to a
+  record (added or removed), links (from either end), form design and
   publishing, process design, publishing and archiving, decision tables, case comments and files, case starts by
   hand, by message or signal (the archived workspace's processes are not candidates), by timer and by automation, and
   in its libraries uploads (refused before the file is read; a file sent through `POST /api/documents` names the

@@ -1,10 +1,12 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
 using Dapper;
 using Raval.App;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
+using Raval.Core.Persian;
 using Raval.Core.Settings;
 
 namespace Raval.Core.Storage;
@@ -42,8 +44,8 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
     {
         var s = await settings.Get<StorageSettings>(ct);
         fileName = SafeName(fileName);
-        var ext = Path.GetExtension(fileName).ToLowerInvariant();
-        if (s.BlockedExtensions.Contains(ext)) throw ApiException.BadRequest($"بارگذاری فایل‌های «{ext}» مجاز نیست.", "blocked_type");
+        var ext = Extension(fileName);
+        if (Blocked(s, ext)) throw ApiException.BadRequest($"بارگذاری فایل‌های «{ext}» مجاز نیست.", "blocked_type");
         Directory.CreateDirectory(options.TempDir);
         var tmp = Path.Combine(options.TempDir, Guid.NewGuid().ToString("N") + ".upload");
         var max = (long)s.MaxUploadMb * 1024 * 1024;
@@ -89,6 +91,43 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
         {
             try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
         }
+    }
+
+    /// <summary>Whether the settings block an extension (lower case, with the dot): the list as an administrator wrote it,
+    /// in any case, with or without the dot.</summary>
+    private static bool Blocked(StorageSettings s, string ext) =>
+        ext.Length > 0 && s.BlockedExtensions.Any(b => string.Equals("." + b.Trim().TrimStart('.'), ext, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>A file's type as Windows sees it when the file is saved (lower case, with the dot): the extension of its
+    /// name without trailing dots and spaces, which Windows drops — «setup.exe.» and «setup.exe » are saved as setup.exe.
+    /// Names are stored so (<see cref="SafeName"/>); a name stored with them before is read the same way.</summary>
+    public static string Extension(string fileName) => Path.GetExtension(fileName.TrimEnd('.', ' ')).ToLowerInvariant();
+
+    /// <summary>
+    /// The files a person uploaded (<see cref="Save"/>) that they now attach somewhere (a record, a comment): each one must
+    /// be theirs and still pass the checks of an upload under today's settings — a type blocked or a size limit lowered
+    /// since it was uploaded, or a file the antivirus has since found infected, is refused. All or none: the first file
+    /// refused throws (400, naming it), so nothing is attached with it.
+    /// </summary>
+    public async Task<List<BlobInfo>> Attachable(IReadOnlyCollection<Guid> ids, Guid userId, CancellationToken ct = default)
+    {
+        if (ids.Count == 0) return [];
+        var s = await settings.Get<StorageSettings>(ct);
+        var mine = (await db.Query<BlobInfo>("select * from core.blobs where id = any(@ids) and created_by = @userId", new { ids = ids.ToArray(), userId }, ct))
+            .ToDictionary(b => b.Id);
+        var max = (long)s.MaxUploadMb * 1024 * 1024;
+        var list = new List<BlobInfo>();
+        foreach (var id in ids.Distinct())
+        {
+            if (!mine.TryGetValue(id, out var b)) throw ApiException.BadRequest("فایل پیدا نشد؛ دوباره بارگذاری کنید.", "file_missing");
+            var ext = Extension(b.FileName);
+            if (Blocked(s, ext)) throw ApiException.BadRequest($"پیوست فایل‌های «{ext}» مجاز نیست: «{b.FileName}».", "blocked_type");
+            if (b.Size > max)
+                throw ApiException.BadRequest($"حجم «{b.FileName}» بیش از {PersianText.ToPersianDigits(s.MaxUploadMb.ToString(CultureInfo.InvariantCulture))} مگابایت است.", "too_large");
+            if (b.ScanStatus == "infected") throw ApiException.BadRequest($"ضدویروس «{b.FileName}» را آلوده تشخیص داده است.", "infected");
+            list.Add(b);
+        }
+        return list;
     }
 
     public Task<BlobInfo?> Get(Guid id, CancellationToken ct = default) =>
@@ -158,14 +197,17 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
     }
 
     /// <summary>The name a file is stored and downloaded under: its last path segment, without the characters no Windows
-    /// file name may hold. Fixed rather than the OS's: Path.GetInvalidFileNameChars is only '/' and NUL on Linux, and
-    /// Path.GetFileName drops a leading "x:" on Windows; the people downloading are on Windows either way.</summary>
+    /// file name may hold, nor the trailing dots and spaces Windows drops when it saves the file (so the type checked is
+    /// the type saved: «setup.exe.» is setup.exe). Fixed rather than the OS's: Path.GetInvalidFileNameChars is only '/'
+    /// and NUL on Linux, and Path.GetFileName drops a leading "x:" on Windows; the people downloading are on Windows
+    /// either way.</summary>
     public static string SafeName(string name)
     {
         name = name.Replace('\\', '/');
         name = name[(name.LastIndexOf('/') + 1)..];
         foreach (var c in NotInFileNames) name = name.Replace(c, '_');
-        if (name.Length > 200) name = name[..150] + Path.GetExtension(name);
+        name = name.TrimEnd('.', ' ');
+        if (name.Length > 200) name = name[..150].TrimEnd('.', ' ') + Path.GetExtension(name);
         return string.IsNullOrWhiteSpace(name) ? "file" : name;
     }
 

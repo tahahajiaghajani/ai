@@ -329,15 +329,53 @@ public static class FormEndpoints
             Notifier notifier, Collaboration collab, CancellationToken ct) =>
         {
             var form = await Visible(forms, who, id, ct);
-            // @mentions (refused unless each person can read the record) and watchers: CollabEndpoints / Collaboration
-            return Results.Ok(new { id = await records.AddComment(who, form, rid, input.Body, notifier, ct,
-                (tx, row, cid, body) => collab.Commented(tx, who, form, row, cid, body, notifier, ct)) });
+            // @mentions of people, groups and units (refused unless they can read the comment) and watchers: Collaboration
+            return Results.Ok(new { id = await records.AddComment(who, form, rid, input, ct, (tx, w) => collab.Commented(tx, who, form, w, notifier, ct)) });
+        });
+
+        // the author changes the text of a comment within the edit window (FormsSettings.CommentEditMinutes)
+        g.MapPut("/{id:guid}/records/{rid:guid}/comments/{cid:guid}", async (Guid id, Guid rid, Guid cid, CommentEditInput input, UserContext who, FormStore forms,
+            RecordStore records, Notifier notifier, Collaboration collab, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            await records.EditComment(who, form, rid, cid, input, ct, (tx, w) => collab.Commented(tx, who, form, w, notifier, ct));
+            return Results.Ok(new { ok = true });
+        });
+
+        // the texts the edits of a comment replaced, newest first
+        g.MapGet("/{id:guid}/records/{rid:guid}/comments/{cid:guid}/edits", async (Guid id, Guid rid, Guid cid, UserContext who, FormStore forms, RecordStore records,
+            CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await records.CommentEdits(who, form, rid, cid, ct));
         });
 
         g.MapDelete("/{id:guid}/records/{rid:guid}/comments/{cid:guid}", async (Guid id, Guid rid, Guid cid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
         {
             var form = await Visible(forms, who, id, ct);
             await records.DeleteComment(who, form, rid, cid, ct);
+            return Results.Ok(new { ok = true });
+        });
+
+        // ---- files attached without a file field (the «پیوست‌ها» tab) and the files of comments: uploaded through /api/files
+        g.MapGet("/{id:guid}/records/{rid:guid}/attachments", async (Guid id, Guid rid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await records.Attachments(who, form, rid, ct));
+        });
+
+        g.MapPost("/{id:guid}/records/{rid:guid}/attachments", async (Guid id, Guid rid, AttachInput input, UserContext who, FormStore forms, RecordStore records,
+            CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(new { attached = await records.Attach(who, form, rid, input, ct) });
+        });
+
+        g.MapDelete("/{id:guid}/records/{rid:guid}/attachments/{aid:guid}", async (Guid id, Guid rid, Guid aid, UserContext who, FormStore forms, RecordStore records,
+            CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            await records.Detach(who, form, rid, aid, ct);
             return Results.Ok(new { ok = true });
         });
 

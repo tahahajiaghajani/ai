@@ -24,6 +24,22 @@
     { "name": "an @ alone", "text": "@ و @ .", "mentions": [] },
     { "name": "empty text", "text": "", "mentions": [] },
     { "name": "a trailing @ is punctuation", "text": "@ali@ ببین", "mentions": [{ "username": "ali", "start": 0, "end": 4 }] },
-    { "name": "after a hyphen it is part of a word", "text": "x-@ali", "mentions": [] }
+    { "name": "after a hyphen it is part of a word", "text": "x-@ali", "mentions": [] },
+    { "name": "a group's name is no person", "text": "@«علی @ali» و @reza", "mentions": [{ "username": "reza", "start": 14, "end": 19 }] },
+    { "name": "a person after a group", "text": "@«کمیتهٔ اعتبار» و @ali", "mentions": [{ "username": "ali", "start": 19, "end": 23 }] }
+  ],
+  "aboutGroups": "@«name» of a group or org unit (Collaboration.ParseGroupMentions, web parseGroupMentions): «@» where a person's mention may start, then «, 1 to 100 characters (trimmed) without « » or a line break, then ».",
+  "groupCases": [
+    { "name": "at the start", "text": "@«کمیتهٔ اعتبار» لطفاً ببینید", "groups": [{ "name": "کمیتهٔ اعتبار", "start": 0, "end": 16 }] },
+    { "name": "spaces around the name are trimmed", "text": "سلام @« واحد اعتبارات » خوبید؟", "groups": [{ "name": "واحد اعتبارات", "start": 5, "end": 23 }] },
+    { "name": "two of them", "text": "@«الف» و @«ب»", "groups": [{ "name": "الف", "start": 0, "end": 6 }, { "name": "ب", "start": 9, "end": 13 }] },
+    { "name": "a person's mention inside the name is part of it", "text": "@«علی @ali» و @reza", "groups": [{ "name": "علی @ali", "start": 0, "end": 11 }] },
+    { "name": "not across a line break", "text": "@«کمیتهٔ\nاعتبار»", "groups": [] },
+    { "name": "an empty name", "text": "@«» و @«  »", "groups": [] },
+    { "name": "after a username character it is no mention", "text": "ali@«کمیته»", "groups": [] },
+    { "name": "a second « ends nothing", "text": "@«الف «ب»", "groups": [] },
+    { "name": "not closed", "text": "@«کمیتهٔ اعتبار", "groups": [] },
+    { "name": "100 characters at most", "text": "@«xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx» @«yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy»",
+      "groups": [{ "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "start": 0, "end": 103 }] }
   ]
 }

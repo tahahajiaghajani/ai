@@ -147,6 +147,9 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         var there = await AutomationWorld.Record(w.Clerk, outside, new { customer = "شرکت بتا" });
         var comment = Guid.Parse((await w.Clerk.PostJson($"/api/forms/{form}/records/{record}/comments", new { body = "پیش از بایگانی" }))["id"]!.GetValue<string>());
         var link = Guid.Parse((await w.Clerk.PostJson($"/api/forms/{form}/records/{record}/links", new { kind = "relates", targetId = there }))["id"]!.GetValue<string>());
+        var scan = await FormsKit.Upload(w.Clerk, "scan.pdf", Encoding.UTF8.GetBytes("%PDF-1.4 نمونه"), "application/pdf");
+        await w.Clerk.PostJson($"/api/forms/{form}/records/{record}/attachments", new { blobIds = new[] { scan } });
+        var attachment = (await w.Clerk.GetJson($"/api/forms/{form}/records/{record}/attachments")).AsArray().Single()!["id"]!.GetValue<string>();
         var process = await Process(w, s.Id, "frozenp_" + s.Tag, Review(w));
         var decisionKey = "frozend_" + s.Tag;
         var decision = Guid.Parse((await w.Designer.PostJson("/api/decisions", new
@@ -179,7 +182,7 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         var page = await w.Clerk.GetJson($"/api/forms/{form}/records/{record}");
         Assert.Equal("شرکت آلفا", page["record"]!["data"]!["customer"]!.GetValue<string>());
         Assert.True(page["form"]!["archived"]!.GetValue<bool>());
-        foreach (var action in new[] { "edit", "delete", "comment" }) Assert.False(page["permissions"]![action]!.GetValue<bool>(), action);
+        foreach (var action in new[] { "edit", "delete", "comment", "attach" }) Assert.False(page["permissions"]![action]!.GetValue<bool>(), action);
         Assert.False((await w.Clerk.GetJson($"/api/forms/{form}/records/{record}/links"))["canEdit"]!.GetValue<bool>());
         Assert.Single((await w.Clerk.GetJson($"/api/forms/{form}/records/{record}/comments")).AsArray());
 
@@ -190,6 +193,10 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         await Frozen(w.Clerk.DeleteAsync($"/api/forms/{form}/records/{record}"), s, "delete");
         await Frozen(w.Clerk.PostAsJsonAsync($"/api/forms/{form}/records/{record}/comments", new { body = "پس از بایگانی" }), s, "comment");
         await Frozen(w.Clerk.DeleteAsync($"/api/forms/{form}/records/{record}/comments/{comment}"), s, "comment removal");
+        await Frozen(w.Clerk.PutAsJsonAsync($"/api/forms/{form}/records/{record}/comments/{comment}", new { body = "ویرایش پس از بایگانی" }), s, "comment edit");
+        var late = await FormsKit.Upload(w.Clerk, "late.pdf", Encoding.UTF8.GetBytes("%PDF-1.4 دیر"), "application/pdf");
+        await Frozen(w.Clerk.PostAsJsonAsync($"/api/forms/{form}/records/{record}/attachments", new { blobIds = new[] { late } }), s, "attachment");
+        await Frozen(w.Clerk.DeleteAsync($"/api/forms/{form}/records/{record}/attachments/{attachment}"), s, "attachment removal");
         await Frozen(w.Clerk.PostAsJsonAsync($"/api/forms/{outside}/records/{there}/links", new { kind = "blocks", targetId = record }), s, "link from outside");
         await Frozen(w.Clerk.DeleteAsync($"/api/forms/{outside}/records/{there}/links/{link}"), s, "link removal from outside");
         var csv = await FormsKit.Upload(w.Clerk, "loans.csv", Encoding.UTF8.GetBytes("مشتری,مبلغ\nشرکت دلتا,5000\n"), "text/csv");
@@ -210,6 +217,8 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         Assert.Equal(1, await app.Count("select count(*) from forms.records where form_id = @form", new { form }));
         Assert.Equal(version, (await app.RecordMeta(record)).Version);
         Assert.Equal(1, await app.Count("select count(*) from forms.record_comments where record_id = @record and deleted_at is null", new { record }));
+        Assert.Equal(0, await app.Count("select count(*) from forms.comment_edits where comment_id = @comment", new { comment }));
+        Assert.Equal(1, await app.Count("select count(*) from forms.record_attachments where record_id = @record and removed_at is null", new { record }));
         Assert.Equal(1, await app.Count("select count(*) from forms.record_links where id = @link and removed_at is null", new { link }));
         Assert.Equal(0, await Cases(process));
         Assert.Equal(1, await app.Count("select count(*) from bpm.process_versions where process_id = @process", new { process }));

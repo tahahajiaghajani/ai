@@ -1,7 +1,7 @@
 // Types and calls of a record's collaboration (server: Modules/Forms/CollabEndpoints.cs + Services/Collaboration.cs) and of
 // its comments and history as the activity stream reads them (Modules/Forms/FormEndpoints.cs).
-import { api } from "@/app/api";
-import type { MentionPerson } from "./mentions";
+import { api, errorMessage, type UploadedFile } from "@/app/api";
+import type { MentionGroup, MentionPerson } from "./mentions";
 
 /** former: was in a «مسئول» field and has since been taken out of it (told only to people who may read the history) */
 export type WatchReason = "manual" | "commenter" | "responsible" | "former" | "creator" | "owner";
@@ -89,11 +89,79 @@ export interface CommentItem {
   id: string;
   authorId: string;
   authorName?: string | null;
+  /** markdown (markdown.ts) */
   body: string;
   createdAt: string;
   mine: boolean;
+  /** internal: read only by people who read the record through its permissions, never by someone who only submitted it */
+  visibility?: "public" | "internal";
+  /** when its author last changed the text */
+  editedAt?: string | null;
+  /** earlier texts kept (commentEdits) */
+  edits?: number;
+  /** to its author only: until when the text may still be changed (the settings' edit window) */
+  editableUntil?: string | null;
   mentions?: MentionPerson[];
+  groupMentions?: MentionGroup[];
+  /** the files it carries (they go with it) */
+  attachments?: CommentFile[];
 }
+
+/** A file of a comment: the file itself is at api.fileUrl(blobId). */
+export interface CommentFile {
+  id: string;
+  blobId: string;
+  name: string;
+  size: number;
+  contentType: string;
+}
+
+/** A file attached to the record without a file field, or to one of the comments the person reads. */
+export interface AttachmentItem extends CommentFile {
+  /** the comment it belongs to (removed only with it) */
+  commentId?: string | null;
+  /** of an internal comment */
+  internal: boolean;
+  addedBy?: string | null;
+  addedByName?: string | null;
+  addedAt: string;
+  mine: boolean;
+  /** a file of the record: its attacher (while they may attach) or someone who may edit the record */
+  canRemove: boolean;
+}
+
+/** A text an edit replaced: it read so from writtenAt until replacedAt. */
+export interface CommentEdit {
+  id: number;
+  body: string;
+  writtenAt: string;
+  replacedAt: string;
+  replacedByName?: string | null;
+}
+
+/** A group or org unit to name with @«name» (detail: the unit a unit belongs to). */
+export interface GroupSuggestion {
+  type: "group" | "org_unit";
+  id: string;
+  name: string;
+  detail?: string | null;
+}
+
+/** What the comment box sends: the text, whether it is internal (a new comment only), the groups and units picked from
+ * the suggestions for its @«name»s, and the files it carries (uploaded ids; a new comment only). */
+export interface CommentDraft {
+  body: string;
+  internal?: boolean;
+  mentions?: { type: GroupSuggestion["type"]; id: string }[];
+  attachments?: string[];
+}
+
+const commentBody = (d: CommentDraft) => ({
+  body: d.body,
+  ...(d.internal ? { visibility: "internal" } : {}),
+  ...(d.mentions?.length ? { mentions: d.mentions } : {}),
+  ...(d.attachments?.length ? { attachments: d.attachments } : {}),
+});
 
 export interface HistoryChange {
   label: string;
@@ -106,7 +174,8 @@ export interface HistoryChange {
 export interface HistoryEntry {
   id: number;
   version: number;
-  action: "create" | "update" | "status" | "delete" | "restore";
+  /** attach / detach: files attached to the record or removed (the change «$attachments», of type files) */
+  action: "create" | "update" | "status" | "delete" | "restore" | "attach" | "detach";
   changes: Record<string, HistoryChange>;
   changedBy?: string | null;
   changedByName?: string | null;
@@ -119,17 +188,44 @@ export const collabApi = {
   watchers: (formId: string, recordId: string) => api.get<Watchers>(`${base(formId, recordId)}/watchers`),
   watch: (formId: string, recordId: string) => api.post(`${base(formId, recordId)}/watch`),
   unwatch: (formId: string, recordId: string) => api.del(`${base(formId, recordId)}/watch`),
-  mentions: (formId: string, recordId: string, q: string) => api.get<MentionSuggestion[]>(`${base(formId, recordId)}/mentions`, { q }),
+  /** people who can read the record — with `internal`, its internal comments */
+  mentions: (formId: string, recordId: string, q: string, internal = false) =>
+    api.get<MentionSuggestion[]>(`${base(formId, recordId)}/mentions`, { q, internal: internal || undefined }),
+  mentionGroups: (formId: string, recordId: string, q: string) => api.get<GroupSuggestion[]>(`${base(formId, recordId)}/mention-groups`, { q }),
   /** every link, the removed ones too (the activity stream shows both events; the links panel only the current ones) */
   links: (formId: string, recordId: string) => api.get<Links>(`${base(formId, recordId)}/links`, { removed: true }),
   addLink: (formId: string, recordId: string, kind: LinkKind, targetId: string) =>
     api.post<{ id: string }>(`${base(formId, recordId)}/links`, { kind, targetId }),
   removeLink: (formId: string, recordId: string, linkId: string) => api.del(`${base(formId, recordId)}/links/${linkId}`),
   comments: (formId: string, recordId: string) => api.get<CommentItem[]>(`${base(formId, recordId)}/comments`),
-  addComment: (formId: string, recordId: string, body: string) => api.post<{ id: string }>(`${base(formId, recordId)}/comments`, { body }),
+  addComment: (formId: string, recordId: string, draft: CommentDraft) => api.post<{ id: string }>(`${base(formId, recordId)}/comments`, commentBody(draft)),
+  /** its author, within the edit window; the visibility of a comment never changes */
+  editComment: (formId: string, recordId: string, commentId: string, draft: Omit<CommentDraft, "internal">) =>
+    api.put(`${base(formId, recordId)}/comments/${commentId}`, commentBody(draft)),
+  commentEdits: (formId: string, recordId: string, commentId: string) => api.get<CommentEdit[]>(`${base(formId, recordId)}/comments/${commentId}/edits`),
   removeComment: (formId: string, recordId: string, commentId: string) => api.del(`${base(formId, recordId)}/comments/${commentId}`),
   history: (formId: string, recordId: string) => api.get<HistoryEntry[]>(`${base(formId, recordId)}/history`),
+  /** the record's files without a file field and those of the comments the person reads */
+  attachments: (formId: string, recordId: string) => api.get<AttachmentItem[]>(`${base(formId, recordId)}/attachments`),
+  /** files uploaded through api.upload, attached to the record */
+  attach: (formId: string, recordId: string, blobIds: string[]) => api.post<{ attached: number }>(`${base(formId, recordId)}/attachments`, { blobIds }),
+  detach: (formId: string, recordId: string, attachmentId: string) => api.del(`${base(formId, recordId)}/attachments/${attachmentId}`),
 };
+
+/**
+ * Uploads files one per request, so a file the server refuses (a blocked type, too large, infected) does not take the
+ * others with it: the files uploaded, and for each one refused its name and the server's reason.
+ */
+export async function uploadFiles(files: File[]): Promise<{ uploaded: UploadedFile[]; refused: { name: string; reason: string }[] }> {
+  const results = await Promise.allSettled(files.map((f) => api.upload([f])));
+  const uploaded: UploadedFile[] = [];
+  const refused: { name: string; reason: string }[] = [];
+  results.forEach((r, i) => {
+    if (r.status === "fulfilled") uploaded.push(...r.value);
+    else refused.push({ name: files[i].name, reason: errorMessage(r.reason) });
+  });
+  return { uploaded, refused };
+}
 
 /**
  * Query keys. The record page's own keys start with "record" and end with the record id (the automation panel refreshes
@@ -140,6 +236,7 @@ export const collabKeys = {
   links: (recordId: string) => ["record-links", recordId] as const,
   comments: (recordId: string) => ["record-comments", recordId] as const,
   history: (recordId: string) => ["record-history", recordId] as const,
+  attachments: (recordId: string) => ["record-attachments", recordId] as const,
   runs: (recordId: string) => ["automation-record-runs", recordId] as const,
   manual: (recordId: string) => ["automation-manual", recordId] as const,
   instance: (instanceId: string) => ["instance", instanceId] as const,

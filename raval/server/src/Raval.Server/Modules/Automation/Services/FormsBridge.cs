@@ -47,12 +47,16 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security,
         security.Can(who, form, current, recordId, perm, tx, ct);
 
     /// <summary>Whether the person may edit the record, as the record page decides it (permissions.edit): EditItems on it,
-    /// and for a record attached to a process case also ManageLists (such records are edited from the kartable).</summary>
-    public async Task<bool> CanEdit(UserContext who, FormRow form, ParsedSchema current, RecordRow row, NpgsqlTransaction? tx, CancellationToken ct)
-    {
-        if (row.DeletedAt is not null || !await security.Can(who, form, current, row.Id, Perm.EditItems, tx, ct)) return false;
-        return row.ProcessInstanceId is null || who.IsSystem || (await security.RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ManageLists);
-    }
+    /// and for a record attached to a process case also ManageLists (such records are edited from the kartable) —
+    /// <see cref="RecordSecurity.CanEdit"/>.</summary>
+    public Task<bool> CanEdit(UserContext who, FormRow form, ParsedSchema current, RecordRow row, NpgsqlTransaction? tx, CancellationToken ct) =>
+        security.CanEdit(who, form, current, row, tx, ct);
+
+    /// <summary>Whether the person may comment on the record, as the record page decides it (permissions.comment): owning it
+    /// (<paramref name="ownerId"/>: the owner as the run left it), or Comment on it with the row filters of the assignments
+    /// that grant it (inside <paramref name="tx"/>, on the record as the run left it).</summary>
+    public Task<bool> CanComment(UserContext who, FormRow form, ParsedSchema current, Guid recordId, Guid? ownerId, NpgsqlTransaction? tx, CancellationToken ct) =>
+        security.CanComment(who, form, current, recordId, ownerId, tx, ct);
 
     /// <summary>A record is readable: ViewItems while it exists, DeleteItems once it is in the recycle bin (as the records page).</summary>
     public Task<bool> CanRead(UserContext who, FormRow form, ParsedSchema current, RecordRow row, NpgsqlTransaction? tx, CancellationToken ct) =>

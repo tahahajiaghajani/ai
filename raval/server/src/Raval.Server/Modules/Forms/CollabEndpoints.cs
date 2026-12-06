@@ -50,9 +50,15 @@ public static class CollabEndpoints
             return Results.Ok(new { watching = false });
         });
 
-        // ---- @mentions: people who can read the record (for people who may comment on it)
-        g.MapGet("/{id:guid}/records/{rid:guid}/mentions", async (Guid id, Guid rid, string? q, UserContext who, FormStore forms, Collaboration collab, CancellationToken ct) =>
-            Results.Ok(await collab.MentionSuggestions(who, await Visible(forms, who, id, ct), rid, q, ct)));
+        // ---- @mentions: people who can read the record — with internal=true its internal comments — (for people who may
+        // comment on it), and groups and org units (@«name»)
+        g.MapGet("/{id:guid}/records/{rid:guid}/mentions", async (Guid id, Guid rid, string? q, bool? @internal, UserContext who, FormStore forms, Collaboration collab,
+            CancellationToken ct) =>
+            Results.Ok(await collab.MentionSuggestions(who, await Visible(forms, who, id, ct), rid, q, @internal == true, ct)));
+
+        g.MapGet("/{id:guid}/records/{rid:guid}/mention-groups", async (Guid id, Guid rid, string? q, UserContext who, FormStore forms, Collaboration collab,
+            CancellationToken ct) =>
+            Results.Ok(await collab.GroupSuggestions(who, await Visible(forms, who, id, ct), rid, q, ct)));
 
         // ---- links
         g.MapGet("/{id:guid}/records/{rid:guid}/links", async (Guid id, Guid rid, bool? removed, UserContext who, FormStore forms, Collaboration collab, CancellationToken ct) =>
