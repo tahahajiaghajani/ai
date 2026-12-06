@@ -159,7 +159,7 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         item.TokensOut += answerTokens;
         item.FirstToken = first ?? total;
         var queue = (item.StartedAt ?? time.GetUtcNow()) - item.EnqueuedAt;
-        item.Complete(new ChatResult(content, promptTokens, answerTokens, conn.Model, conn.ProviderName, queue, total));
+        item.SetResult(new ChatResult(content, promptTokens, answerTokens, conn.Model, conn.ProviderName, queue, total));
         return ExecResult.Ok(new ExecSample(item.FirstToken.Value, total, promptTokens, answerTokens));
     }
 
@@ -197,7 +197,7 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
             item.Model = conn.Model;
             item.TokensIn = (int)Math.Ceiling(item.Texts.Sum(TokenEstimator.Estimate) * perToken);
             item.FirstToken = total;
-            item.Result.TrySetResult(item.Texts.Select(t => vectors[index[t]]).ToArray());
+            item.SetResult(item.Texts.Select(t => vectors[index[t]]).ToArray());
         }
         return ExecResult.Ok(new ExecSample(total, total, Math.Max(tokens, 1), 0));
     }
@@ -230,7 +230,7 @@ internal sealed class AiExecutor(ProviderRouter router, LlamaRuntime runtime, Ai
         item.Model = conn.Model;
         item.TokensIn = TokenEstimator.Estimate(query) * docs.Count + docs.Sum(TokenEstimator.Estimate);
         item.FirstToken = total;
-        item.Result.TrySetResult(scores);
+        item.SetResult(scores);
         return ExecResult.Ok(new ExecSample(total, total, item.TokensIn, 0));
     }
 }

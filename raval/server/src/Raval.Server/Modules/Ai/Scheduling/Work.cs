@@ -16,7 +16,8 @@ public enum WorkOutcome { None, Ok, Error, Rejected, Cancelled, Timeout }
 
 /// <summary>
 /// One AI call in the scheduler. The gateway creates it, the scheduler queues and dispatches it to a target
-/// (one provider's model with its own slots), the executor runs it and delivers the result.
+/// (one provider's model with its own slots), the executor runs it and stores the result, and the scheduler ends it:
+/// counts it, then hands the caller the result or the error (nothing else can end what the caller waits for).
 /// </summary>
 internal abstract class WorkItem
 {
@@ -98,6 +99,8 @@ internal abstract class WorkItem
     /// <summary>Queue position/ETA changes. Called under the scheduler's lock: must not block or call the scheduler.</summary>
     public Action<WorkItem, AiQueueStatus>? OnStatus { get; init; }
     internal AiQueueStatus? LastStatus { get; set; }
+    /// <summary>The call ended (ai.usage, quota). Called under the scheduler's lock in the step that ends the call, before
+    /// its slot or queue place is free and before its caller gets the answer or the error: must not block or call the scheduler.</summary>
     public Action<WorkItem>? OnFinished { get; init; }
 
     public bool IsFinished => State == WorkState.Finished;
@@ -106,8 +109,10 @@ internal abstract class WorkItem
 
     /// <summary>Delivers a failure to the waiting caller.</summary>
     internal abstract void SetFailed(Exception error);
-    /// <summary>True once the executor delivered a result.</summary>
+    /// <summary>True once the executor stored a result (its <c>SetResult</c>); the scheduler delivers it when it ends the call.</summary>
     internal abstract bool HasResult { get; }
+    /// <summary>Hands the stored result to the waiting caller (the scheduler, once the call is counted).</summary>
+    internal abstract void Deliver();
 
     internal void Push(AiQueueStatus status)
     {
@@ -134,26 +139,36 @@ internal sealed class ChatWork : WorkItem
     public bool Visible { get; }
     public bool EmittedText { get; private set; }
     public bool Brownout { get; set; }
-    public Channel<AiDelta> Channel { get; } = System.Threading.Channels.Channel.CreateUnbounded<AiDelta>(new UnboundedChannelOptions { SingleReader = true });
-    private volatile bool _done;
+    private readonly Channel<AiDelta> _channel = System.Threading.Channels.Channel.CreateUnbounded<AiDelta>(new UnboundedChannelOptions { SingleReader = true });
+    private volatile ChatResult? _result;
 
-    internal override bool HasResult => _done;
+    /// <summary>What the caller reads: queue positions and text as they come, then the final result or the error. Only the
+    /// scheduler ends it, once it ended and counted the call (an executor emits text and stores its result).</summary>
+    public ChannelReader<AiDelta> Reader => _channel.Reader;
+
+    internal override bool HasResult => _result is not null;
 
     public void EmitText(string text)
     {
         if (text.Length == 0) return;
         EmittedText = true;
-        Channel.Writer.TryWrite(new AiDelta(Text: text));
+        _channel.Writer.TryWrite(new AiDelta(Text: text));
     }
 
-    public void Complete(ChatResult result)
+    /// <summary>Tells the caller where the call stands in the queue (the gateway's <see cref="WorkItem.OnStatus"/>).</summary>
+    public void EmitQueue(AiQueueStatus status) => _channel.Writer.TryWrite(new AiDelta(Queue: status));
+
+    /// <summary>The executor's final result: the caller gets it once the scheduler ended and counted the call.</summary>
+    public void SetResult(ChatResult result) => _result = result;
+
+    internal override void Deliver()
     {
-        _done = true;
-        Channel.Writer.TryWrite(new AiDelta(Final: result));
-        Channel.Writer.TryComplete();
+        if (_result is not { } result) return;
+        _channel.Writer.TryWrite(new AiDelta(Final: result));
+        _channel.Writer.TryComplete();
     }
 
-    internal override void SetFailed(Exception error) => Channel.Writer.TryComplete(error);
+    internal override void SetFailed(Exception error) => _channel.Writer.TryComplete(error);
 }
 
 internal sealed class EmbedWork(IReadOnlyList<string> texts, AiCaller caller, long cost, TimeSpan timeout, CancellationToken ct)
@@ -161,9 +176,19 @@ internal sealed class EmbedWork(IReadOnlyList<string> texts, AiCaller caller, lo
 {
     public override WorkKind Kind => WorkKind.Embed;
     public IReadOnlyList<string> Texts { get; } = texts;
-    public TaskCompletionSource<float[][]> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal override bool HasResult => Result.Task.IsCompletedSuccessfully;
-    internal override void SetFailed(Exception error) => Result.TrySetException(error);
+    private readonly TaskCompletionSource<float[][]> _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>What the caller awaits: the vectors once the call is counted, or its failure. Only the scheduler completes
+    /// it, when it ends the call (an executor stores the vectors with <see cref="SetResult"/>).</summary>
+    public Task<float[][]> Result => _result.Task;
+    private volatile float[][]? _vectors;
+    /// <summary>The executor's vectors for this call (delivered when the scheduler ends the call).</summary>
+    public void SetResult(float[][] vectors) => _vectors = vectors;
+    internal override bool HasResult => _vectors is not null;
+    internal override void Deliver()
+    {
+        if (_vectors is { } vectors) _result.TrySetResult(vectors);
+    }
+    internal override void SetFailed(Exception error) => _result.TrySetException(error);
 }
 
 internal sealed class RerankWork(string query, IReadOnlyList<string> documents, AiCaller caller, long cost, TimeSpan timeout, CancellationToken ct)
@@ -172,9 +197,19 @@ internal sealed class RerankWork(string query, IReadOnlyList<string> documents, 
     public override WorkKind Kind => WorkKind.Rerank;
     public string Query { get; } = query;
     public IReadOnlyList<string> Documents { get; } = documents;
-    public TaskCompletionSource<double[]> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal override bool HasResult => Result.Task.IsCompletedSuccessfully;
-    internal override void SetFailed(Exception error) => Result.TrySetException(error);
+    private readonly TaskCompletionSource<double[]> _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>What the caller awaits: the scores once the call is counted, or its failure. Only the scheduler completes
+    /// it, when it ends the call (an executor stores the scores with <see cref="SetResult"/>).</summary>
+    public Task<double[]> Result => _result.Task;
+    private volatile double[]? _scores;
+    /// <summary>The executor's scores (delivered when the scheduler ends the call).</summary>
+    public void SetResult(double[] scores) => _scores = scores;
+    internal override bool HasResult => _scores is not null;
+    internal override void Deliver()
+    {
+        if (_scores is { } scores) _result.TrySetResult(scores);
+    }
+    internal override void SetFailed(Exception error) => _result.TrySetException(error);
 }
 
 public enum TargetState { Ready, Loading, Unloaded, Unavailable }

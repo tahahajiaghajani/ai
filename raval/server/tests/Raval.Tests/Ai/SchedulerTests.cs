@@ -33,13 +33,14 @@ internal sealed class GateExecutor : IWorkExecutor
         return tcs.Task;
     }
 
+    /// <summary>The executor's answer (the scheduler hands it to the caller when it ends the call).</summary>
     public static void Deliver(WorkItem i)
     {
         switch (i)
         {
-            case ChatWork c: c.Complete(new ChatResult("ok", 1, 1, "m", "p", TimeSpan.Zero, TimeSpan.Zero)); break;
-            case EmbedWork e: e.Result.TrySetResult(e.Texts.Select(_ => new float[] { 1 }).ToArray()); break;
-            case RerankWork r: r.Result.TrySetResult(r.Documents.Select(_ => 1.0).ToArray()); break;
+            case ChatWork c: c.SetResult(new ChatResult("ok", 1, 1, "m", "p", TimeSpan.Zero, TimeSpan.Zero)); break;
+            case EmbedWork e: e.SetResult(e.Texts.Select(_ => new float[] { 1 }).ToArray()); break;
+            case RerankWork r: r.SetResult(r.Documents.Select(_ => 1.0).ToArray()); break;
         }
     }
 
@@ -322,7 +323,7 @@ public class SchedulerTests
     }
 
     private static async Task<AiBusyException> Refusal(ChatWork w) =>
-        await Assert.ThrowsAsync<AiBusyException>(async () => { await foreach (var _ in w.Channel.Reader.ReadAllAsync()) { } });
+        await Assert.ThrowsAsync<AiBusyException>(async () => { await foreach (var _ in w.Reader.ReadAllAsync()) { } });
 
     [Fact]
     public async Task AFullQueueMakesRoomForSomeoneWithNothingWaitingByDroppingFromTheLongestFlow()
@@ -587,7 +588,7 @@ public class SchedulerTests
         await Wait.Until(() => waiting.IsFinished, what: "waiting call finished");
         Assert.Equal(0, _s.Waiting);
         Assert.Equal(WorkOutcome.Cancelled, waiting.Outcome);
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => { await foreach (var _ in waiting.Channel.Reader.ReadAllAsync()) { } });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => { await foreach (var _ in waiting.Reader.ReadAllAsync()) { } });
         await Release(blocker);
         await Task.Delay(50);
         Assert.Single(_exec.Started); // never dispatched
@@ -927,7 +928,7 @@ public class SchedulerTests
         _s.Enqueue(lone);
         await Wait.Until(() => lone.IsFinished);
         Assert.Equal(WorkOutcome.Error, lone.Outcome);
-        await Assert.ThrowsAsync<AiUnavailableException>(async () => { await foreach (var _ in lone.Channel.Reader.ReadAllAsync()) { } });
+        await Assert.ThrowsAsync<AiUnavailableException>(async () => { await foreach (var _ in lone.Reader.ReadAllAsync()) { } });
     }
 
     [Fact]
@@ -972,7 +973,7 @@ public class SchedulerTests
         _s.Enqueue(w);
         await Wait.Until(() => w.IsFinished, what: "ended at once, not at its deadline");
         Assert.Equal(WorkOutcome.Error, w.Outcome);
-        var e = await Assert.ThrowsAsync<AiBusyException>(async () => { await foreach (var _ in w.Channel.Reader.ReadAllAsync()) { } });
+        var e = await Assert.ThrowsAsync<AiBusyException>(async () => { await foreach (var _ in w.Reader.ReadAllAsync()) { } });
         Assert.Equal(600, e.RetryAfterSeconds);
         Assert.Single(_exec.Started);
     }
@@ -1033,7 +1034,116 @@ public class SchedulerTests
         Assert.Equal(3, batch.Count);
         Assert.Equal(12, batch.Sum(b => ((EmbedWork)b).Texts.Count));
         _exec.Finish(batch[0]);
-        foreach (var w in waiting) Assert.Equal(w.Texts.Count, (await w.Result.Task).Length);
+        foreach (var w in waiting) Assert.Equal(w.Texts.Count, (await w.Result).Length);
+    }
+
+    /// <summary>A call that ends is counted (its ai.usage row and quota: the gateway's OnFinished) before its caller
+    /// hears how it ended: an answer, or the error of a caller who left the queue.</summary>
+    [Fact]
+    public async Task ACallerHearsHowItsCallEndedOnlyOnceItIsCounted()
+    {
+        Targets(Target("e1", capacity: 1, kind: WorkKind.Embed));
+        var heardWhenCounted = new ConcurrentDictionary<long, bool>();
+        EmbedWork Call(int user, CancellationToken ct = default) =>
+            new(["متن " + user], new AiCaller(Users[user], "docs.embed", AiPriority.Background), 10, TimeSpan.FromMinutes(5), ct)
+            {
+                Candidates = [new Candidate("e1", 0)],
+                OnFinished = w => heardWhenCounted[w.Id] = ((EmbedWork)w).Result.IsCompleted,
+            };
+        var answered = Call(1);
+        using var cts = new CancellationTokenSource();
+        var leaving = Call(2, cts.Token);
+        _s.Enqueue(answered);
+        _s.Enqueue(leaving);
+        await Wait.Until(() => _exec.IsRunning(answered), what: "first call running");
+        Assert.Equal(1, _s.Waiting);
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaving.Result);
+        Assert.False(heardWhenCounted[leaving.Id]);
+        await Release(answered);
+        Assert.Single(await answered.Result);
+        Assert.False(heardWhenCounted[answered.Id]);
+        Assert.Equal(WorkOutcome.Ok, answered.Outcome);
+        Assert.Equal(WorkOutcome.Cancelled, leaving.Outcome);
+    }
+
+    /// <summary>Nobody sees the slot of a call that ended free before the call is counted: the counting is part of the
+    /// step that ends it (a test that waits for the slot and then reads ai.usage finds the call's row).</summary>
+    [Fact]
+    public async Task AFreedSlotIsSeenOnlyOnceTheCallIsCounted()
+    {
+        Targets(Target("e1", capacity: 1, kind: WorkKind.Embed));
+        var counting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var counted = new ManualResetEventSlim();
+        var call = new EmbedWork(["متن"], new AiCaller(Users[1], "docs.embed", AiPriority.Background), 10, TimeSpan.FromMinutes(5), default)
+        {
+            Candidates = [new Candidate("e1", 0)],
+            // the gateway writes the call's ai.usage row and charges the quota here; held until the test has looked (the
+            // finally below lets it go whatever happens)
+            OnFinished = _ =>
+            {
+                counting.TrySetResult();
+                counted.Wait();
+            },
+        };
+        Task<int> running;
+        try
+        {
+            _s.Enqueue(call);
+            await Release(call);
+            await Wait.Until(() => counting.Task.IsCompleted, what: "the call is being counted");
+            // whoever asks the scheduler now waits for the counting: 200 ms in which an answer would come if it did not
+            running = Task.Run(() => _s.Running);
+            await Task.Delay(200);
+            Assert.False(running.IsCompleted);
+            Assert.False(call.Result.IsCompleted);
+        }
+        finally { counted.Set(); }
+        Assert.Equal(0, await running);
+        Assert.Single(await call.Result);
+    }
+
+    /// <summary>A call running on a target that is removed (its provider deleted or disabled, its model gone) runs on and
+    /// counts as running until it ends: whoever waits for the scheduler to have nothing running sees it counted, and a
+    /// target that comes back meanwhile still has the slot it takes (the server is not sent more calls than it allows).</summary>
+    [Fact]
+    public async Task ACallOnARemovedTargetCountsAsRunningUntilItEnds()
+    {
+        Targets(Target("t1", capacity: 1));
+        var first = Chat(1);
+        _s.Enqueue(first);
+        await Wait.Until(() => _exec.IsRunning(first), what: "the first call runs");
+        Targets(); // the provider is deleted while its call runs
+        Assert.Equal(1, _s.Running);
+        var snapshot = _s.Snapshot();
+        Assert.Equal(1, snapshot.Running);
+        Assert.Equal(1, snapshot.RunningByClass[(int)AiPriority.Interactive]);
+        Assert.Empty(snapshot.Targets);
+        _exec.Finish(first);
+        await Wait.Until(() => first.IsFinished, what: "the first call ended");
+        Assert.Equal(WorkOutcome.Ok, first.Outcome);
+        Assert.Equal(0, _s.Running);
+        Assert.Equal(0, _s.Snapshot().Running);
+
+        // removed while its call runs, back before the call ends: the call still takes the target's one slot
+        Targets(Target("t1", capacity: 1));
+        var second = Chat(2);
+        _s.Enqueue(second);
+        await Wait.Until(() => _exec.IsRunning(second), what: "the second call runs");
+        Targets();
+        Targets(Target("t1", capacity: 1));
+        var third = Chat(3);
+        _s.Enqueue(third);
+        Assert.Equal(WorkState.Waiting, third.State);
+        Assert.Equal(1, _s.Running);
+        _exec.Finish(second);
+        await Wait.Until(() => _exec.IsRunning(third), what: "the third call takes the slot the second left");
+        Assert.Equal(WorkOutcome.Ok, second.Outcome);
+        Assert.Equal(1, _s.Running);
+        _exec.Finish(third);
+        await Wait.Until(() => third.IsFinished, what: "the third call ended");
+        Assert.Equal(0, _s.Running);
+        _s.Dispose();
     }
 
     [Fact]
@@ -1056,16 +1166,16 @@ public class SchedulerTests
         cts.Cancel();
         await Wait.Until(() => leaving.IsFinished, what: "the caller who left is let go at once");
         Assert.Equal(WorkOutcome.Cancelled, leaving.Outcome);
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaving.Result.Task);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaving.Result);
         Assert.Equal((0, 0), _s.FlowCounts("u:" + Users[2].ToString("N")));
         await Wait.Until(() => late.IsFinished, what: "the deadline ends the call");
         Assert.Equal(WorkOutcome.Timeout, late.Outcome);
-        await Assert.ThrowsAsync<AiBusyException>(() => late.Result.Task);
+        await Assert.ThrowsAsync<AiBusyException>(() => late.Result);
         // the provider call goes on for the call still waiting for it
         Assert.False(staying.IsFinished);
         Assert.Empty(_exec.Cancelled);
         _exec.Finish(staying);
-        Assert.Equal(4, (await staying.Result.Task).Length);
+        Assert.Equal(4, (await staying.Result).Length);
         Assert.Equal(WorkOutcome.Cancelled, leaving.Outcome);
         await Wait.Until(() => _s.Running == 0, what: "slot released");
     }
@@ -1079,7 +1189,7 @@ public class SchedulerTests
         _s.Enqueue(late);
         await Wait.Until(() => late.IsFinished, what: "timed out");
         Assert.Equal(WorkOutcome.Timeout, late.Outcome);
-        await Assert.ThrowsAsync<AiBusyException>(async () => { await foreach (var _ in late.Channel.Reader.ReadAllAsync()) { } });
+        await Assert.ThrowsAsync<AiBusyException>(async () => { await foreach (var _ in late.Reader.ReadAllAsync()) { } });
         Assert.Equal(0, _s.Waiting);
         _s.Dispose();
     }

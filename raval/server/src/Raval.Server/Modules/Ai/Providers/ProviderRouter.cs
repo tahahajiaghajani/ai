@@ -24,7 +24,7 @@ internal sealed class ProviderRouter
         public static readonly State Empty = new([], new Dictionary<string, TargetSpec>(), null);
     }
 
-    private readonly ProviderStore _store;
+    private readonly Func<CancellationToken, Task<List<ProviderConfig>>> _read;
     private readonly LlamaRuntime _runtime;
     private readonly AiSettingsCache _settings;
     private readonly Db _db;
@@ -42,10 +42,19 @@ internal sealed class ProviderRouter
     private readonly object _rebuild = new();
     private volatile IReadOnlyList<ProviderConfig> _providers = [];
     private volatile State _state = State.Empty;
+    /// <summary>Reloads asked for so far (each takes the next number before it reads), and the number of the reload whose
+    /// providers the router uses (under <see cref="_rebuild"/>).</summary>
+    private long _reloads;
+    private long _reloaded;
 
     public ProviderRouter(ProviderStore store, LlamaRuntime runtime, AiSettingsCache settings, IHttpClientFactory http, Db db, TimeProvider time, ILogger<ProviderRouter> log)
+        : this(store.List, runtime, settings, http, db, time, log) { }
+
+    /// <summary>A router that reads the providers with <paramref name="read"/> (tests decide when a read returns).</summary>
+    internal ProviderRouter(Func<CancellationToken, Task<List<ProviderConfig>>> read, LlamaRuntime runtime, AiSettingsCache settings, IHttpClientFactory http,
+        Db db, TimeProvider time, ILogger<ProviderRouter> log)
     {
-        _store = store;
+        _read = read;
         _runtime = runtime;
         _settings = settings;
         _db = db;
@@ -61,22 +70,37 @@ internal sealed class ProviderRouter
     public IReadOnlyList<ProviderConfig> Providers => _providers;
     public IReadOnlyList<TargetSpec> Specs => _state.Specs;
 
-    /// <summary>Reads the providers and learned embedding sizes from the database, then rebuilds the targets.</summary>
+    /// <summary>
+    /// Reads the providers and learned embedding sizes from the database, then rebuilds the targets. Reloads run side by
+    /// side (the periodic one every ten seconds, an administrator's change, tests) and may end in any order: what a reload
+    /// read is used only if no reload asked for after it was applied first, so a list read before a change never replaces
+    /// one read after it (a provider just deleted or disabled is not used again, one just added not hidden). When a reload
+    /// returns, the router and the scheduler use what it read, or a list read after it.
+    /// </summary>
     public async Task Reload(CancellationToken ct = default)
     {
-        _providers = await _store.List(ct);
-        // an edited provider (another server, another model, another JSON setting) learns its capabilities afresh
-        foreach (var p in _providers)
-        {
-            if (_capsOf.TryGetValue(p.Id, out var seen) && seen != p.UpdatedAt) _caps.TryRemove(p.Id, out _);
-            _capsOf[p.Id] = p.UpdatedAt;
-        }
-        try
-        {
-            foreach (var (model, dims) in await _db.Query<(string, int)>("select model, dims from ai.model_dims", ct: ct))
-                _dims[model] = dims;
-        }
+        var reload = Interlocked.Increment(ref _reloads);
+        var providers = await _read(ct);
+        var dims = new List<(string Model, int Dims)>();
+        try { dims.AddRange(await _db.Query<(string, int)>("select model, dims from ai.model_dims", ct: ct)); }
         catch (Exception e) { _log.LogDebug(e, "ai.model_dims not readable"); }
+        lock (_rebuild)
+        {
+            // a reload asked for later was applied first: what this one read is older and stays unused (the rebuild below
+            // still runs, so the newer list is in use when this reload returns)
+            if (reload > _reloaded)
+            {
+                _reloaded = reload;
+                // an edited provider (another server, another model, another JSON setting) learns its capabilities afresh
+                foreach (var p in providers)
+                {
+                    if (_capsOf.TryGetValue(p.Id, out var seen) && seen != p.UpdatedAt) _caps.TryRemove(p.Id, out _);
+                    _capsOf[p.Id] = p.UpdatedAt;
+                }
+                foreach (var (model, size) in dims) _dims[model] = size;
+                _providers = providers;
+            }
+        }
         Rebuild();
     }
 

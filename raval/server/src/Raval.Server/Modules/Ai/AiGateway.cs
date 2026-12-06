@@ -82,7 +82,7 @@ internal sealed class AiGateway(
         try
         {
             ChatResult? final = null;
-            await foreach (var d in item.Channel.Reader.ReadAllAsync(ct))
+            await foreach (var d in item.Reader.ReadAllAsync(ct))
                 if (d.Final is { } f) final = f;
             return final ?? throw new AiUnavailableException("پاسخ مدل ناقص بود.");
         }
@@ -94,7 +94,7 @@ internal sealed class AiGateway(
         var item = await Submit(request, caller, visible: true, ct);
         try
         {
-            await foreach (var d in item.Channel.Reader.ReadAllAsync(ct)) yield return d;
+            await foreach (var d in item.Reader.ReadAllAsync(ct)) yield return d;
         }
         finally { if (!item.IsFinished) Abandon(item); }
     }
@@ -150,7 +150,7 @@ internal sealed class AiGateway(
         var cost = TokenEstimator.Estimate(request.Messages) + Math.Min(request.MaxTokens, 32_768);
         var item = new ChatWork(request, capability, caller, cost, request.Timeout ?? s.TimeoutFor(caller.Priority), visible, ct)
         {
-            OnStatus = static (w, st) => ((ChatWork)w).Channel.Writer.TryWrite(new AiDelta(Queue: st)),
+            OnStatus = static (w, st) => ((ChatWork)w).EmitQueue(st),
             OnFinished = Finished,
             Candidates = candidates,
             Brownout = brownout,
@@ -205,7 +205,7 @@ internal sealed class AiGateway(
                 Enqueue(w);
                 items.Add(w);
             }
-            var results = await Task.WhenAll(items.Select(w => w.Result.Task));
+            var results = await Task.WhenAll(items.Select(w => w.Result));
             return results.SelectMany(r => r).ToArray();
         }
         finally
@@ -225,7 +225,7 @@ internal sealed class AiGateway(
         var cost = TokenEstimator.Estimate(query) * documents.Count + documents.Sum(TokenEstimator.Estimate);
         var w = new RerankWork(query, documents, caller, cost, s.TimeoutFor(caller.Priority), ct) { OnFinished = Finished, Candidates = candidates };
         Enqueue(w);
-        try { return await w.Result.Task; }
+        try { return await w.Result; }
         finally { if (!w.IsFinished) Abandon(w); }
     }
 
@@ -234,8 +234,9 @@ internal sealed class AiGateway(
     private void Finished(WorkItem item)
     {
         // whatever the outcome: a stopped or timed-out answer used the model too (the executor counts what it consumed);
-        // system work under a person's name (Background, Bulk) is recorded with their id but not charged to them
-        if (AiQuota.Counts(item.Caller) && item.Caller.UserId is { } user) quota.Add(user, item.TokensIn + item.TokensOut);
+        // system work under a person's name (Background, Bulk) is recorded with their id but not charged to them.
+        // The scheduler calls this in the step that ends the call, before anyone sees it ended; the row goes first, so
+        // whoever sees the tokens charged finds the row queued for ai.usage too
         usage.Record(new UsageRow(
             (item.FinishedAt ?? time.GetUtcNow()).UtcDateTime, item.Caller.UserId, item.Caller.Feature, item.Provider, item.Model,
             Priority(item.Priority), Capability(item),
@@ -252,6 +253,7 @@ internal sealed class AiGateway(
                 _ => "error",
             },
             Trim(item.Error)));
+        if (AiQuota.Counts(item.Caller) && item.Caller.UserId is { } user) quota.Add(user, item.TokensIn + item.TokensOut);
     }
 
     private static string Priority(AiPriority p) => p.ToString().ToLowerInvariant();
