@@ -29,7 +29,8 @@ public sealed record Canvas(string Name, string Label, double Width, double Heig
 /// عدد»: a sentence whose numbers are placeholders). Each reads its report's result as the one who sees it gets it — the
 /// dashboard's run for its viewer, a scheduled delivery for each recipient, so their scope and masks — and never shows a
 /// number typed by hand: a callout's text holds no digits outside its placeholders (<see cref="Problem"/>), which are filled
-/// from the result (<see cref="Fill"/>; a group the result has not, a period it does not compare: «—»).
+/// from the result (<see cref="Fill"/>; a group the result has not, a period it does not compare: «—»), and every other text
+/// typed on an infographic holds none but a year (<see cref="TypedProblem"/>, <see cref="CheckTyped"/>).
 /// <para>The web (modules/reports/infographic.ts) draws them by the same rules, and both read
 /// tests/Reports/infographic-cases.json. A server-drawn page (PDF) takes its size from <see cref="CanvasOf"/> and its numbers
 /// from <see cref="StatOf"/>, <see cref="PictogramOf"/>, <see cref="CompareOf"/> and <see cref="Fill"/>.</para>
@@ -139,6 +140,46 @@ public static partial class Infographic
     }
 
     private static string? GroupOf(Match t) => t.Groups[2].Success && t.Groups[2].Value.Trim() is { Length: > 0 } g ? g : null;
+
+    // ------------------------------------------------------------------------------------------ what is typed on it
+    /// <summary>What is wrong with a text typed on an infographic (a widget's title, a stat's label, a text widget, the page's
+    /// own title, subtitle and description), null when nothing: its numbers come from the reports, so it types none — but a
+    /// year (۱۴۰۵, 2026: four digits from 1300 to 1499 or 1900 to 2099, standing alone; a fraction, a percentage, a grouped
+    /// number or a date is no year). <paramref name="where"/> names the field in the refusal.</summary>
+    public static string? TypedProblem(string? text, string where)
+    {
+        foreach (Match n in TypedNumber().Matches(text ?? ""))
+            if (!Year().IsMatch(PersianText.ToLatinDigits(n.Value)))
+                return $"عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «{n.Value}» را از {where} بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.";
+        return null;
+    }
+
+    /// <summary>
+    /// A page as it is saved (its widgets already cleaned), refused with the first number it types (<see cref="TypedProblem"/>):
+    /// a number widget's title — a stat's label, which its sentence in the Excel file and the email repeats — on any page; on an
+    /// infographic, whose foot says «اعداد از داده‌های سامانه», also every other widget's title, a text widget and the page's own
+    /// title, subtitle and description (its head).
+    /// </summary>
+    public static void CheckTyped(bool infographic, string title, string? description, JsonObject? settings, JsonArray layout)
+    {
+        static void Refuse(string field, string? problem)
+        {
+            if (problem is not null) throw ApiException.Validation(new Dictionary<string, string[]> { [field] = [problem] });
+        }
+        if (infographic)
+        {
+            Refuse("title", TypedProblem(title, "عنوان اینفوگرافیک"));
+            Refuse("settings", TypedProblem(settings.Str("subtitle"), "زیرعنوان"));
+            Refuse("description", TypedProblem(description, "توضیح"));
+        }
+        foreach (var w in layout.OfType<JsonObject>())
+        {
+            var type = w.Str("type");
+            if (!infographic && !Is(type)) continue;
+            Refuse("layout", TypedProblem(w.Str("title"), type == "stat" ? "برچسب" : "عنوان"));
+            if (type == "text") Refuse("layout", TypedProblem(w.Str("text"), "متن"));
+        }
+    }
 
     /// <summary>The text with its placeholders filled from the result: <c>{value}</c> the widget's number (of its group, else
     /// the total), <c>{total}</c>, <c>{share}</c> of the total (a count or a sum), <c>{prev}</c> and <c>{change}</c> against the
@@ -308,6 +349,9 @@ public static partial class Infographic
 
     [GeneratedRegex(@"\{([^{}:]*)(?::([^{}]*))?\}")] private static partial Regex Token();
     [GeneratedRegex(@"[0-9٠-٩۰-۹]+")] private static partial Regex Digits();
+    /// <summary>A number as it is typed: digits, with what joins them (a fraction, a grouping, a date, a time) and a percent sign.</summary>
+    [GeneratedRegex(@"[0-9٠-٩۰-۹]+(?:[.,٫٬/:][0-9٠-٩۰-۹]+)*[%٪]?")] private static partial Regex TypedNumber();
+    [GeneratedRegex(@"^(1[34][0-9]{2}|19[0-9]{2}|20[0-9]{2})$")] private static partial Regex Year();
     [GeneratedRegex(@"\s+")] private static partial Regex Spaces();
     [GeneratedRegex(@"^m[0-9]{1,2}$")] private static partial Regex MeasureKey();
 }

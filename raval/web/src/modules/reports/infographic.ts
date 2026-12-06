@@ -5,8 +5,9 @@
 // icons, a group's share of them coloured), «مقایسهٔ دوتایی» (compare: two groups, or this period and the compared one) and
 // «متن با عدد» (callout: a sentence whose numbers are placeholders). Each reads its report's result as the viewer gets it
 // (the dashboard's run: their scope and masks) and never shows a number typed by hand: a callout's text holds no digits
-// outside its placeholders (`textProblem`), which are filled from the result (`fill`; a group the result has not: «—»).
-import { faDigits, faNum, normalize } from "@/lib/persian";
+// outside its placeholders (`textProblem`), which are filled from the result (`fill`; a group the result has not: «—»), and
+// every other text typed on an infographic holds none but a year (`typedProblem`, `pageTypedProblem`).
+import { enDigits, faDigits, faNum, normalize } from "@/lib/persian";
 import type { QueryResult, ResultColumn, Row } from "./api";
 
 export const FIGURE_TYPES = ["stat", "pictogram", "compare", "callout"] as const;
@@ -172,6 +173,43 @@ export function textProblem(input: string | null | undefined): string | null {
   outside += t.slice(at);
   const typed = DIGITS.exec(outside);
   return typed ? `عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: به‌جای «${typed[0]}» جای‌نگهداری مانند {value} بگذارید.` : null;
+}
+
+// ------------------------------------------------------------------------------------------------ what is typed on it
+/** A number as it is typed: digits, with what joins them (a fraction, a grouping, a date, a time) and a percent sign. */
+const TYPED_NUMBER = /[0-9٠-٩۰-۹]+(?:[.,٫٬/:][0-9٠-٩۰-۹]+)*[%٪]?/g;
+const YEAR = /^(1[34][0-9]{2}|19[0-9]{2}|20[0-9]{2})$/;
+
+/** What is wrong with a text typed on an infographic (a widget's title, a stat's label, a text widget, the page's own title,
+ * subtitle and description), null when nothing: it types no number — but a year (۱۴۰۵, 2026: four digits from 1300 to 1499
+ * or 1900 to 2099, standing alone). `where` names the field (the server refuses the same, with the same words). */
+export function typedProblem(text: string | null | undefined, where: string): string | null {
+  for (const n of (text ?? "").matchAll(TYPED_NUMBER))
+    if (!YEAR.test(enDigits(n[0])))
+      return `عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «${n[0]}» را از ${where} بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.`;
+  return null;
+}
+
+/** Where a widget's title is typed: a stat's is its label. */
+export const titleField = (type: string) => (type === "stat" ? "برچسب" : "عنوان");
+
+/** The first number a page types (the server's Infographic.CheckTyped, in its order): a number widget's title on any page; on
+ * an infographic also every widget's title, a text widget and the page's own title, subtitle and description. */
+export function pageTypedProblem(page: {
+  kind: string; title: string; description?: string | null; settings?: { subtitle?: string | null } | null;
+  layout: { type: string; title?: string | null; text?: string | null }[];
+}): string | null {
+  const infographic = page.kind === "infographic";
+  if (infographic) {
+    const head = typedProblem(page.title, "عنوان اینفوگرافیک") ?? typedProblem(page.settings?.subtitle, "زیرعنوان") ?? typedProblem(page.description, "توضیح");
+    if (head) return head;
+  }
+  for (const w of page.layout) {
+    if (!infographic && !isFigure(w.type)) continue;
+    const problem = typedProblem(w.title, titleField(w.type)) ?? (w.type === "text" ? typedProblem(w.text, "متن") : null);
+    if (problem) return problem;
+  }
+  return null;
 }
 
 function placeholder(r: QueryResult, m: ResultColumn | null, row: string | null | undefined, name: string, group: string | null): string | null {

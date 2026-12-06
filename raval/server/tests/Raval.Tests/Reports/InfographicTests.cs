@@ -83,6 +83,14 @@ public class InfographicTests
     }
 
     [Fact]
+    public void ATextTypedOnItHoldsNoNumberButAYear()
+    {
+        foreach (var c in C["typed"]!.AsArray().OfType<JsonNode>())
+            Assert.True(Infographic.TypedProblem(S(c, "text"), S(c, "where")!) == S(c, "expected"),
+                $"«{S(c, "text")}»: «{Infographic.TypedProblem(S(c, "text"), S(c, "where")!)}» ({S(c, "note")})");
+    }
+
+    [Fact]
     public void AStatAPictogramAndAPairReadTheirGroups()
     {
         foreach (var c in C["stats"]!.AsArray().OfType<JsonNode>())
@@ -199,6 +207,60 @@ public class InfographicApiTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         await Refused("{amount} وام");
         await Refused("");
         Assert.Equal(4, (await analyst.GetJson($"/api/dashboards/{d}"))["layout"]!.AsArray().Count);
+    }
+
+    /// <summary>
+    /// «اعداد از داده‌های سامانه», the foot of an infographic, holds for what is typed on it too: a number widget's title (a
+    /// stat's label, which its sentence in the Excel file and the email repeats) on any page, and on an infographic every
+    /// widget's title, a text widget and the page's own title, subtitle and description, type no number — a year aside.
+    /// </summary>
+    [DbFact]
+    public async Task NothingTypedOnAnInfographicHoldsANumberButAYear()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var report = await ByBranch(analyst);
+        async Task<HttpResponseMessage> Save(string? id, string kind, object[]? layout, string title = "اینفوگرافیک رضایت", object? settings = null, string? description = null)
+        {
+            var body = new { workspaceId = S.Workspace, title, description, kind, layout, settings };
+            return id is null ? await analyst.PostAsJsonAsync("/api/dashboards", body) : await analyst.PutAsJsonAsync($"/api/dashboards/{id}", body);
+        }
+        async Task Refused(HttpResponseMessage r, string field, string text, string where)
+        {
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, r.StatusCode);
+            var errors = JsonNode.Parse(await r.Content.ReadAsStringAsync())!["errors"]![field]!.AsArray();
+            Assert.Equal(Infographic.TypedProblem(text, where), Assert.Single(errors)!.ToString());
+        }
+        object Callout(string? title) => new { id = "t1", type = "callout", reportId = report, span = 24, text = "{value} وام", title };
+        object Stat(string? title) => new { id = "s1", type = "stat", reportId = report, span = 6, title };
+        object Text(string text) => new { id = "x1", type = "text", span = 24, text };
+        object Chart(string title) => new { id = "c1", type = "report", reportId = report, span = 12, title };
+
+        // the sentence of a callout as its title, a stat's label, a text widget: each refused with the number it types
+        await Refused(await Save(null, "infographic", [Callout("۹۸٪ مشتریان راضی‌اند")]), "layout", "۹۸٪ مشتریان راضی‌اند", "عنوان");
+        await Refused(await Save(null, "infographic", [Stat("رضایت ۹۹٪")]), "layout", "رضایت ۹۹٪", "برچسب");
+        var claim = "۹۸٪ مشتریان از وام‌های ما راضی‌اند و ۱۲۰۰ وام در ماه پرداخت می‌شود.";
+        await Refused(await Save(null, "infographic", [Text(claim)]), "layout", claim, "متن");
+        await Refused(await Save(null, "infographic", [Chart("۱۰ شعبهٔ برتر")]), "layout", "۱۰ شعبهٔ برتر", "عنوان");
+        // and the page's own head
+        await Refused(await Save(null, "infographic", [], settings: new { subtitle = "رضایت ۹۸٪" }), "settings", "رضایت ۹۸٪", "زیرعنوان");
+        await Refused(await Save(null, "infographic", [], title: "۹۸٪ رضایت"), "title", "۹۸٪ رضایت", "عنوان اینفوگرافیک");
+        await Refused(await Save(null, "infographic", [], description: "۹۸٪ رضایت"), "description", "۹۸٪ رضایت", "توضیح");
+
+        // a year is no claim of the data
+        var ok = await Save(null, "infographic", [Stat("وام‌های ۱۴۰۵"), Callout("عملکرد 2026"), Text("گزارش سال ۱۴۰۵ شعب تهران")], title: "اینفوگرافیک ۱۴۰۵",
+            settings: new { subtitle = "سال ۱۴۰۵" });
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+        var infographic = (await ok.Content.ReadFromJsonAsync<JsonObject>())!["id"]!.ToString();
+        Assert.Equal("وام‌های ۱۴۰۵", (await analyst.GetJson($"/api/dashboards/{infographic}"))["layout"]![0]!["title"]!.ToString());
+
+        // a dashboard's text and titles are its own; a number widget's title is not, on any page
+        var plain = await Save(null, "dashboard", [Text("پاسخ هر درخواست تا ۴۸ ساعت"), Chart("۱۰ شعبهٔ برتر")], title: "داشبورد ۲ شعبه");
+        Assert.Equal(HttpStatusCode.OK, plain.StatusCode);
+        var dashboard = (await plain.Content.ReadFromJsonAsync<JsonObject>())!["id"]!.ToString();
+        await Refused(await Save(dashboard, "dashboard", [Stat("رضایت ۹۹٪")], title: "داشبورد ۲ شعبه"), "layout", "رضایت ۹۹٪", "برچسب");
+        // turned into an infographic, what it already has is checked too (its layout kept)
+        await Refused(await Save(dashboard, "infographic", null, title: "داشبورد شعبه"), "layout", "پاسخ هر درخواست تا ۴۸ ساعت", "متن");
+        Assert.Equal("dashboard", (await analyst.GetJson($"/api/dashboards/{dashboard}"))["kind"]!.ToString());
     }
 
     [DbFact]

@@ -239,6 +239,40 @@ describe("the editor of an infographic's numbers", () => {
     await page.unmount();
   });
 
+  it("refuses a number typed in a stat's label or the page's subtitle, but a year", async () => {
+    fakeApi({
+      "GET /dashboards/d1": () => infographic({ theme: "blue" }, []),
+      "POST /dashboards/d1/run": () => ({ id: "d1", canExport: true, widgets: [] }),
+      "GET /reports": () => [{ id: "r1", title: "وام‌ها به تفکیک شعبه", securableId: "x1", source: "manual", updatedAt: "2026-11-20T08:00:00Z", permissions: [] }],
+      "POST /reports/r1/run": () => output(byBranch()),
+    });
+    const page = await renderRoutes(routes, "/dashboards/d1?edit=1");
+    await waitFor(() => page.div.textContent!.includes("افزودن بخش"), "the editor");
+    await click(button(page.div, "افزودن بخش"));
+    await waitFor(() => !!dialog(), "the dialog");
+    await pick(item(dialog()!, "نوع")!.querySelector(".ant-select")!, "عدد با نماد");
+    await pick(item(dialog()!, "گزارش")!.querySelector(".ant-select")!, "وام‌ها به تفکیک شعبه");
+    const label = item(dialog()!, "برچسب (اختیاری)")!.querySelector("input")!;
+    await act(async () => typeInto(label, "رضایت ۹۹٪"));
+    await waitFor(() => item(dialog()!, "برچسب (اختیاری)")!.textContent!.includes("نه تایپ‌شده"), "the refusal");
+    expect(text(item(dialog()!, "برچسب (اختیاری)")!.querySelector(".ant-form-item-explain")))
+      .toBe("عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۹۹٪» را از برچسب بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.");
+    await click(button(dialog()!, "افزودن"));
+    expect(dialog()).toBeTruthy(); // not added
+    // a year is no claim of the data
+    await act(async () => typeInto(label, "وام‌های ۱۴۰۵"));
+    await click(button(dialog()!, "افزودن"));
+    await waitFor(() => !dialog(), "the dialog closing");
+
+    // the page's own head: shown at once, before the server refuses it
+    const subtitle = page.div.querySelector<HTMLInputElement>('input[placeholder="زیرعنوان اینفوگرافیک"]')!;
+    await act(async () => typeInto(subtitle, "رضایت ۹۸٪"));
+    await waitFor(() => text(page.div.querySelector(".ant-alert-error")).includes("«۹۸٪» را از زیرعنوان بردارید"), "the page's refusal");
+    await act(async () => typeInto(subtitle, "سال ۱۴۰۵"));
+    await waitFor(() => !page.div.querySelector(".ant-alert-error"), "no refusal");
+    await page.unmount();
+  });
+
   it("changes a stat's group and icon in place", async () => {
     const calls = fakeApi({
       "GET /dashboards/d1": () => infographic({}, [LAYOUT[0]]),

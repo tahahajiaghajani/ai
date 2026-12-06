@@ -364,6 +364,11 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     public async Task<Guid> CreateDashboard(UserContext who, DashboardInput input, CancellationToken ct)
     {
         var title = Title(input.Title);
+        var kind = input.Kind == "infographic" ? "infographic" : "dashboard";
+        var layout = Widgets(input.Layout);
+        var settings = Infographic.Settings(input.Settings as JsonObject);
+        // its numbers come from its reports: what is typed on it holds none of its own
+        Infographic.CheckTyped(kind == "infographic", title, input.Description, settings, layout);
         var ws = await Workspace(who, input.WorkspaceId, ct);
         var id = Guid.CreateVersion7();
         await db.Tx(async (c, tx) =>
@@ -374,8 +379,8 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 values (@id, @ws, @sid, @title, @desc, @kind, @layout, @filters, @settings, @by)
                 """, new
             {
-                id, ws = ws.Id, sid, title, desc = input.Description, kind = input.Kind == "infographic" ? "infographic" : "dashboard",
-                layout = new Jsonb(Widgets(input.Layout)), filters = new Jsonb(GlobalFilters(input.Filters)), settings = new Jsonb(Infographic.Settings(input.Settings as JsonObject)), by = who.Id,
+                id, ws = ws.Id, sid, title, desc = input.Description, kind,
+                layout = new Jsonb(layout), filters = new Jsonb(GlobalFilters(input.Filters)), settings = new Jsonb(settings), by = who.Id,
             }, ct));
             await audit.Write(who, "dashboard.created", "dashboard", id.ToString(), new { title }, ws.Id, tx, ct);
         }, ct);
@@ -387,6 +392,11 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     {
         var (d, _) = await DashboardFor(who, id, Perm.ManageReports, ct);
         var title = Title(input.Title);
+        var kind = input.Kind == "infographic" ? "infographic" : input.Kind == "dashboard" ? "dashboard" : d.Kind;
+        var layout = input.Layout is null ? d.Layout : Widgets(input.Layout);
+        var settings = input.Settings is JsonObject sent ? Infographic.Settings(sent) : d.Settings;
+        // as it will be (a page turned into an infographic: what it already has too)
+        Infographic.CheckTyped(kind == "infographic", title, input.Description, settings, layout);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
@@ -394,9 +404,9 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 where id = @id
                 """, new
             {
-                id, title, desc = input.Description, kind = input.Kind == "infographic" ? "infographic" : input.Kind == "dashboard" ? "dashboard" : d.Kind,
-                layout = new Jsonb(input.Layout is null ? d.Layout : Widgets(input.Layout)), filters = new Jsonb(input.Filters is null ? d.Filters : GlobalFilters(input.Filters)),
-                settings = new Jsonb(input.Settings is JsonObject sent ? Infographic.Settings(sent) : d.Settings),
+                id, title, desc = input.Description, kind,
+                layout = new Jsonb(layout), filters = new Jsonb(input.Filters is null ? d.Filters : GlobalFilters(input.Filters)),
+                settings = new Jsonb(settings),
             }, ct));
             if (title != d.Title) await securables.Rename(tx, d.SecurableId, title, ct);
             await audit.Write(who, "dashboard.updated", "dashboard", id.ToString(), new { title }, d.WorkspaceId, tx, ct);

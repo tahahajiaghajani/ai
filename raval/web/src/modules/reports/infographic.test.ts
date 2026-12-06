@@ -1,11 +1,11 @@
 // An infographic's number widgets against infographic-cases.json, which the server (tests/Reports/InfographicTests.cs) reads
-// too: the same numbers, placeholders, shares, pairs and refusals on both sides.
+// too: the same numbers, placeholders, shares, pairs and refusals on both sides, and no number typed on it but a year.
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { QueryResult } from "./api";
 import {
-  CANVASES, changeText, compareOf, figureText, fill, fillParts, ICON_COUNTS, ICONS, iconOf, MAX_TEXT, pictogramOf, PLACEHOLDERS,
-  px, statOf, textProblem,
+  CANVASES, changeText, compareOf, figureText, fill, fillParts, ICON_COUNTS, ICONS, iconOf, MAX_TEXT, pageTypedProblem, pictogramOf,
+  PLACEHOLDERS, px, statOf, textProblem, typedProblem,
 } from "./infographic";
 
 interface Case { result: string; measure?: string; row?: string; other?: string; icons?: number; title?: string; text?: string; note?: string; expected: any }
@@ -20,6 +20,7 @@ interface Cases {
   changes: [number, string][];
   fills: Case[];
   problems: { text: string; expected: string | null }[];
+  typed: { text: string | null; where: string; expected: string | null; note?: string }[];
   stats: Case[];
   pictograms: Case[];
   compares: Case[];
@@ -59,6 +60,28 @@ describe("an infographic's widgets", () => {
 
   it("refuse a callout's text that types a number of its own, as the server does", () => {
     for (const c of cases.problems) expect(textProblem(c.text), c.text).toBe(c.expected);
+  });
+
+  it("refuse any other text typed on it that holds a number but a year, as the server does", () => {
+    for (const c of cases.typed) expect(typedProblem(c.text, c.where), `${c.text} (${c.note ?? ""})`).toBe(c.expected);
+  });
+
+  it("find the first number a page types, in the server's order", () => {
+    const year = { kind: "infographic", title: "اینفوگرافیک ۱۴۰۵", settings: { subtitle: "سال ۱۴۰۵" } };
+    const fine = [{ type: "stat", title: "وام‌های ۱۴۰۵" }, { type: "text", text: "گزارش سال ۱۴۰۵ شعب تهران" }, { type: "report", title: null }];
+    expect(pageTypedProblem({ ...year, layout: fine })).toBeNull();
+    // a stat's label on any page; a chart's title and a text widget only on an infographic
+    const label = { type: "stat", title: "رضایت ۹۹٪" };
+    const chart = { type: "report", title: "۱۰ شعبهٔ برتر" };
+    const note = { type: "text", text: "پاسخ هر درخواست تا ۴۸ ساعت" };
+    expect(pageTypedProblem({ kind: "dashboard", title: "داشبورد ۲ شعبه", layout: [chart, note] })).toBeNull();
+    expect(pageTypedProblem({ kind: "dashboard", title: "داشبورد ۲ شعبه", layout: [chart, label] })).toBe(typedProblem("رضایت ۹۹٪", "برچسب"));
+    expect(pageTypedProblem({ ...year, layout: [...fine, note, chart] })).toBe(typedProblem(note.text, "متن"));
+    expect(pageTypedProblem({ ...year, layout: [chart] })).toBe(typedProblem(chart.title, "عنوان"));
+    // the page's head first
+    expect(pageTypedProblem({ ...year, settings: { subtitle: "رضایت ۹۸٪" }, layout: [label] })).toBe(typedProblem("رضایت ۹۸٪", "زیرعنوان"));
+    expect(pageTypedProblem({ ...year, title: "۹۸٪ رضایت", layout: [] })).toBe(typedProblem("۹۸٪ رضایت", "عنوان اینفوگرافیک"));
+    expect(pageTypedProblem({ ...year, settings: {}, description: "۹۸٪ رضایت", layout: [] })).toBe(typedProblem("۹۸٪ رضایت", "توضیح"));
   });
 
   it("read a stat, a pictogram and a pair from their groups", () => {

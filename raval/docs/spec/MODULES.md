@@ -380,7 +380,13 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   (`row`, by its label however typed; else the total) from the result as the one who sees it gets it — the dashboard's
   run for its viewer (`chart: kpi`), each recipient's own run for a scheduled delivery — so their scope and masks: a
   group their result has not is «—», never a number. No number is typed: the server refuses a callout's text with digits
-  outside its placeholders, or a placeholder it does not know (422, with the reason the editor shows too). The rules
+  outside its placeholders, or a placeholder it does not know (422, with the reason the editor shows too); and so that
+  the foot «اعداد از داده‌های سامانه» holds for everything on the page, every other text typed on it types no number but
+  a year (`Infographic.TypedProblem`: four digits from 1300 to 1499 or 1900 to 2099 standing alone; a fraction, a
+  percentage, a grouped number, a date or a time is refused) — a number widget's title (a stat's label, which its
+  sentence repeats) on any page, and on an infographic every widget's title, a text widget and its own title, subtitle
+  and description (`Infographic.CheckTyped` on create and update, also when a dashboard becomes an infographic with its
+  widgets kept; 422 on `layout`, `title`, `settings` or `description`, the editor refusing the same as it is typed). The rules
   are `Infographic` (`Modules/Reports`) ↔ web `modules/reports/infographic.ts`, both reading
   `tests/Reports/infographic-cases.json`; the dashboard's Excel file and the email of a scheduled delivery say each
   number widget's sentence (`Infographic.Sentence`) with the numbers of the one who gets it. The editor picks the

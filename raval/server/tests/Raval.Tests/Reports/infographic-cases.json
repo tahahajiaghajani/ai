@@ -1,5 +1,5 @@
 {
- "_": "The rules of an infographic's number widgets, read by the server (tests/Reports/InfographicTests.cs) and the web (src/modules/reports/infographic.test.ts). Made by a script; the expected texts are typed, not computed.",
+ "_": "The rules of an infographic's number widgets and of the texts typed on it (typed: no number but a year), read by the server (tests/Reports/InfographicTests.cs) and the web (src/modules/reports/infographic.test.ts). Made by a script; the expected texts are typed, not computed.",
  "icons": [
   "user",
   "team",
@@ -682,6 +682,124 @@
    "text": "{amount} و ۲۴",
    "expected": "جای‌نگهدار «{amount}» شناخته نیست؛ این‌ها هستند: {value}، {total}، {share}، {prev}، {change}، {period}، {prevPeriod}، {count}، {top}، {top.value}، {bottom}، {bottom.value}.",
    "note": "the first problem"
+  }
+ ],
+ "typed": [
+  {
+   "text": "وام‌های ۱۴۰۵",
+   "where": "برچسب",
+   "expected": null,
+   "note": "a year stays"
+  },
+  {
+   "text": "عملکرد 2026 و ۱۴۰۴-۱۴۰۵",
+   "where": "عنوان",
+   "expected": null,
+   "note": "years, Latin or Persian, and a range of them"
+  },
+  {
+   "text": "سال ١٤٠٥",
+   "where": "عنوان",
+   "expected": null,
+   "note": "Arabic-Indic digits"
+  },
+  {
+   "text": "۱۳۹۹ تا ۲۰۹۹",
+   "where": "عنوان",
+   "expected": null
+  },
+  {
+   "text": "شعب برتر تهران",
+   "where": "عنوان",
+   "expected": null
+  },
+  {
+   "text": "",
+   "where": "عنوان",
+   "expected": null
+  },
+  {
+   "text": null,
+   "where": "عنوان",
+   "expected": null
+  },
+  {
+   "text": "رضایت ۹۹٪",
+   "where": "برچسب",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۹۹٪» را از برچسب بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "a stat's label above its real number"
+  },
+  {
+   "text": "۹۸٪ مشتریان راضی‌اند",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۹۸٪» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید."
+  },
+  {
+   "text": "۹۸٪ مشتریان از وام‌های ما راضی‌اند و ۱۲۰۰ وام در ماه پرداخت می‌شود.",
+   "where": "متن",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۹۸٪» را از متن بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "the first number typed"
+  },
+  {
+   "text": "۱۲۰۰ وام در ماه",
+   "where": "متن",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۱۲۰۰» را از متن بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "four digits, but no year"
+  },
+  {
+   "text": "سال ۱۴۰۵٫۵",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۱۴۰۵٫۵» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "a fraction is no year"
+  },
+  {
+   "text": "۱۴۰۰٪ رشد",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۱۴۰۰٪» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "a percentage is no year"
+  },
+  {
+   "text": "۱٬۴۰۰ وام",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۱٬۴۰۰» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "a grouped number is no year"
+  },
+  {
+   "text": "1,400 loans",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «1,400» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید."
+  },
+  {
+   "text": "آذر ۱۴۰۵/۰۹",
+   "where": "زیرعنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۱۴۰۵/۰۹» را از زیرعنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "a date: the month in words"
+  },
+  {
+   "text": "ساعت ۸:۳۰",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۸:۳۰» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید."
+  },
+  {
+   "text": "COVID-19",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «19» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید."
+  },
+  {
+   "text": "هدف ۲۱۰۰",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۲۱۰۰» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید."
+  },
+  {
+   "text": "1299",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «1299» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید."
+  },
+  {
+   "text": "۱۰ شعبهٔ برتر",
+   "where": "عنوان",
+   "expected": "عددها از نتیجهٔ گزارش می‌آیند، نه تایپ‌شده: «۱۰» را از عنوان بردارید (سالی مانند ۱۴۰۵ می‌ماند)؛ عدد گزارش را با «متن با عدد» بیاورید.",
+   "note": "in words: «ده شعبهٔ برتر»"
   }
  ],
  "stats": [

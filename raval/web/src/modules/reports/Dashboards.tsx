@@ -23,7 +23,9 @@ import { imageAfter, printAfter, usePrintLog } from "./print";
 import { DeliveredFile, SchedulesDrawer } from "./ReportPage";
 import { useReportWorkspaces } from "./ReportsPage";
 import { FIGURE_ICONS, FigureView, ICON_COUNT_OPTIONS, ICON_OPTIONS, PLACEHOLDER_NAMES } from "./Infographic";
-import { CANVASES, canvasOf, defaultIcon, groupKey, groupLabels, isFigure, MAX_TEXT, px, textProblem, type Canvas } from "./infographic";
+import {
+  CANVASES, canvasOf, defaultIcon, groupKey, groupLabels, isFigure, MAX_TEXT, pageTypedProblem, px, textProblem, titleField, typedProblem, type Canvas,
+} from "./infographic";
 
 const THEMES = [
   { value: "blue", label: "آبی" },
@@ -259,6 +261,8 @@ export function DashboardPage() {
   if (!d) return <div className="page">{refusedSecurable(dash.error) ? <AccessDenied error={dash.error} /> : <Alert type="error" title={errorMessage(dash.error)} />}</div>;
   const manage = d.permissions.includes("manage_reports");
   const infographic = d.kind === "infographic";
+  // what the page types that its numbers should come from (the server refuses to save it)
+  const typedOnPage = editing ? pageTypedProblem(d) : null;
   const runs = new Map((run.data?.widgets ?? []).map((w) => [w.id, w]));
   const stored = new Map((dash.data?.layout ?? []).map((w) => [w.id, w]));
   /** What a widget shows: the editor's run of its report, else the dashboard's run when the widget reads the same report so. */
@@ -379,6 +383,7 @@ export function DashboardPage() {
         {editing && d.kind === "infographic" && (
           <Input style={{ marginBottom: 16 }} placeholder="زیرعنوان اینفوگرافیک" value={d.settings?.subtitle ?? ""} onChange={(e) => setD({ settings: { ...d.settings, subtitle: e.target.value } })} />
         )}
+        {typedOnPage && <Alert style={{ marginBottom: 16 }} type="error" showIcon title={typedOnPage} />}
         {editing && canvas && overflowing && (
           <Alert style={{ marginBottom: 16 }} type="warning" showIcon
             title={`بخش‌ها از صفحهٔ «${canvas.label}» بیرون زده‌اند و در چاپ و تصویر نمی‌آیند؛ بخشی را کوتاه‌تر یا باریک‌تر کنید یا بردارید.`} />
@@ -420,7 +425,7 @@ export function DashboardPage() {
       <Modal title={dialog?.widget ? "ویرایش بخش" : "افزودن بخش"} open={!!dialog} onCancel={() => setDialog(null)} footer={null} destroyOnHidden width={620}>
         {/* the form lives as long as the dialog is open: the previous widget's title and report never carry over */}
         {dialog && (
-          <WidgetForm widget={dialog.widget} reports={(reports.data ?? []).map((r) => ({ value: r.id, label: r.title }))}
+          <WidgetForm widget={dialog.widget} reports={(reports.data ?? []).map((r) => ({ value: r.id, label: r.title }))} infographic={infographic}
             input={{ timeRange: effectiveTime ?? undefined, filters: input.filters }} onSave={saveWidget} />
         )}
       </Modal>
@@ -455,9 +460,11 @@ export function widgetFrom(v: any, widget?: Widget): Widget {
 }
 
 /** The widget dialog's form: its type and report, and for an infographic's number what of the report it reads — chosen from
- * the report's own result as the editor sees it, which the dialog shows the widget with before it is added. */
-function WidgetForm({ widget, reports, input, onSave }: {
-  widget?: Widget; reports: { value: string; label: string }[]; input: { timeRange?: TimeRange; filters?: any }; onSave: (w: Widget, preview?: WidgetRun) => void;
+ * the report's own result as the editor sees it, which the dialog shows the widget with before it is added. A number's title,
+ * and on an infographic every title and text, types no number but a year (its numbers come from its reports). */
+function WidgetForm({ widget, reports, input, infographic, onSave }: {
+  widget?: Widget; reports: { value: string; label: string }[]; input: { timeRange?: TimeRange; filters?: any }; infographic: boolean;
+  onSave: (w: Widget, preview?: WidgetRun) => void;
 }) {
   const [form] = Form.useForm();
   const values = Form.useWatch((all) => all, form) ?? {};
@@ -473,6 +480,12 @@ function WidgetForm({ widget, reports, input, onSave }: {
   const measures = (result?.columns ?? []).filter((c) => c.role === "measure" && c.format !== "date" && c.type !== "date");
   const groupOptions = result ? groupLabels(result).map((g) => ({ value: g })) : [];
   const findGroup = (typed: string, option?: { value: string }) => groupKey(option?.value).includes(groupKey(typed));
+  const typed = (where: string) => ({
+    validator: async (_: unknown, v: string | undefined) => {
+      const problem = typedProblem(v, where);
+      if (problem) throw new Error(problem);
+    },
+  });
   const insert = (token: string) => {
     form.setFieldValue("text", `${form.getFieldValue("text") ?? ""}${token}`);
     form.validateFields(["text"]).catch(() => {});
@@ -528,8 +541,12 @@ function WidgetForm({ widget, reports, input, onSave }: {
           )}
         </>
       )}
-      {type === "text" && <Form.Item name="text" label="متن" rules={[{ required: true }]}><Input.TextArea rows={4} /></Form.Item>}
-      <Form.Item name="title" label={type === "stat" ? "برچسب (اختیاری)" : "عنوان (اختیاری)"}><Input /></Form.Item>
+      {type === "text" && (
+        <Form.Item name="text" label="متن" rules={[{ required: true }, ...(infographic ? [typed("متن")] : [])]}><Input.TextArea rows={4} /></Form.Item>
+      )}
+      <Form.Item name="title" label={type === "stat" ? "برچسب (اختیاری)" : "عنوان (اختیاری)"} rules={figure || infographic ? [typed(titleField(type))] : []}>
+        <Input />
+      </Form.Item>
       <Form.Item name="span" label="پهنا"><Select options={SPANS} /></Form.Item>
       {figure && reportId && (
         <div className="rpt-figure-preview" aria-label="پیش‌نمایش">
