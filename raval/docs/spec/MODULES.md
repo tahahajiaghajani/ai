@@ -428,10 +428,13 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   (`MaxOnPerPerson`, counted as the creator's whoever turns one on) and 1000 of one report, everyone's
   (`MaxOnPerReport`); an alert that is off takes no room in those, and turning one on is counted as setting it. Each
   refusal (409 `too_many_alerts` | `too_many_enabled_alerts` | `report_alerts_full`) names the limit it hit; advisory
-  locks on the report and the creator keep two saves at once from both taking the last place. Changes are audited (`report.alert_created|updated|deleted|checked`), each alert sent as the
-  recipient's `report.alert_sent`; an archived workspace refuses changes (409) and its alerts are not checked. When
-  the report's measures change, an alert follows its measure (`Visuals.Moves`) or stops with the reason; a deleted
-  report's alerts stop.
+  locks on the report and the creator keep two saves at once from both taking the last place. Changes are audited
+  (`report.alert_created|updated|deleted|checked`), each alert sent as the recipient's `report.alert_sent`; an
+  archived workspace refuses changes (409) and its alerts are not checked. When the report's measures change, an alert
+  follows its measure (`Visuals.Moves`) or stops with the reason; a deleted report's alerts stop. The page says a
+  condition as the alert does (`describeAlert` with the report's `compare`, values by `figureText`, as `Fmt.Value` writes them: a
+  change against «سال قبل» on a report compared with the previous year, an amount of a million or more in millions or
+  billions), both sides checked against `tests/Reports/alert-cases.json`.
 - **Exports, prints and images:** one rule for every way a report's data leaves the screen — Excel, scheduled
   delivery, a data alert's numbers, the browser's print/PDF and PNG: «خروجی و چاپ» (`ExportData`) on the saved report or dashboard and on
   its data (a dataset's `Scope.CanExport`; a dashboard widget as a sheet of the dashboard's Excel file). Every

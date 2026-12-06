@@ -242,7 +242,7 @@ export function ReportPage() {
         // of the report as saved (an alert is checked on the saved report, not on a preview)
         <AlertsDrawer open={alerts} onClose={() => setAlerts(false)} reportId={r.id} manage={manage} canExport={run.data.canExport}
           measures={run.data.result.columns.filter((c) => c.role === "measure")}
-          hasPeriod={hasPeriod(r.spec)} byCategories={byCategories(r.spec)} />
+          hasPeriod={hasPeriod(r.spec)} byCategories={byCategories(r.spec)} compare={r.spec.compare} />
       )}
     </div>
   );

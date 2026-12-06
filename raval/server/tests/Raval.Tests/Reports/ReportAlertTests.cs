@@ -159,6 +159,28 @@ public class AlertRuleTests
         Assert.Equal("هر ۴ ساعت", AlertRule.Every(240));
     }
 
+    /// <summary>alert-cases.json: a condition reads the same in the alert sent and on the report's page (web Alerts.test.tsx),
+    /// a change against the previous year on a report compared with it.</summary>
+    [Fact]
+    public void ConditionsReadAsThePageSaysThem()
+    {
+        var cases = Cases();
+        foreach (var c in cases["describe"]!.AsArray().Select(x => x!.AsObject()))
+        {
+            var m = cases["measures"]![c["measure"]!.ToString()]!;
+            var column = new ResultColumn
+            {
+                Key = m["key"]!.ToString(), Label = m["label"]!.ToString(), Role = "measure", Type = "number", Agg = m["agg"]!.ToString(), Format = m["format"]!.ToString(),
+                Unit = m["unit"]?.ToString(),
+            };
+            var condition = new JsonObject { ["measure"] = column.Key, ["op"] = c["op"]!.ToString(), ["value"] = c["value"]!.GetValue<double>(), ["on"] = c["on"]?.ToString() ?? "total" };
+            Assert.Equal((c["text"]!.ToString(), c), (AlertRule.Describe(condition, column, c["compare"]?.ToString()), c));
+        }
+    }
+
+    private static JsonObject Cases([System.Runtime.CompilerServices.CallerFilePath] string here = "") =>
+        JsonNode.Parse(File.ReadAllText(Path.Combine(Path.GetDirectoryName(here)!, "alert-cases.json")))!.AsObject();
+
     [Fact]
     public void ReportsThatCannotBeCheckedAreRefused()
     {

@@ -10,6 +10,7 @@ import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { formatJalali } from "@/lib/jalali";
 import { reportsApi, type AlertCondition, type AlertInput, type AlertOp, type ReportAlert, type ResultColumn } from "./api";
 import { fmt } from "./format";
+import { figureText, percent } from "./infographic";
 
 /** Grouped by time (a trend), not by categories: «هر ردیف» is not offered (the server's Buckets.Continuous). */
 const TIME_BUCKETS = ["day", "week", "jalali_month", "jalali_quarter", "jalali_year"];
@@ -41,18 +42,24 @@ const isChange = (op: AlertOp) => op === "rise" || op === "fall";
 export const alertFactor = (op: AlertOp, m?: ResultColumn) => (isChange(op) || m?.format === "percent" ? 100 : 1);
 const times = (v: number, k: number) => Math.round(v * k * 1e9) / 1e9;
 
-/** The condition as people read it (the server's AlertRule.Describe): «تعداد بیشتر از ۲۰», «مبلغ دست‌کم ۳۰٪ کاهش نسبت به دورهٔ قبل». */
-export function describeAlert(c: AlertCondition, m?: ResultColumn): string {
+/**
+ * The condition as people read it, as the alert the server sends says it (AlertRule.Describe, its values as Fmt.Value writes
+ * them: `figureText`; both checked against server/tests/Raval.Tests/Reports/alert-cases.json): «تعداد بیشتر از ۲۰»,
+ * «مبلغ دست‌کم ۳۰٪ کاهش نسبت به دورهٔ قبل» — a change against the year before on a report compared with it (`compare`, the
+ * report's: previous_year).
+ */
+export function describeAlert(c: AlertCondition, m?: ResultColumn, compare?: string | null): string {
   const label = m?.label ?? "سنجه";
-  const value = fmt(c.value, m?.format, m?.unit);
-  const pct = fmt(c.value, "percent");
+  const value = figureText(c.value, m?.format, m?.unit);
+  const pct = percent(c.value);
+  const against = compare === "previous_year" ? "سال قبل" : "دورهٔ قبل";
   const text = {
     gt: `${label} بیشتر از ${value}`,
     gte: `${label} ${value} یا بیشتر`,
     lt: `${label} کمتر از ${value}`,
     lte: `${label} ${value} یا کمتر`,
-    rise: `${label} دست‌کم ${pct} افزایش نسبت به دورهٔ قبل`,
-    fall: `${label} دست‌کم ${pct} کاهش نسبت به دورهٔ قبل`,
+    rise: `${label} دست‌کم ${pct} افزایش نسبت به ${against}`,
+    fall: `${label} دست‌کم ${pct} کاهش نسبت به ${against}`,
   }[c.op] ?? label;
   return c.on === "any" ? `${text} (در هر ردیف)` : text;
 }
@@ -101,9 +108,10 @@ function formValues(a: ReportAlert | null, measures: ResultColumn[]): FormValues
  * The alerts of a report: the person's own (all of them for whoever manages the report), each with what its last check found
  * for them. `measures` are the report's (from its result); `hasPeriod`: the report has a time range (a change needs one);
  * `byCategories`: grouped by categories, not by time («هر ردیف»); `canExport`: the person may take the report's data off the
- * screen (its result's `canExport`) — else an alert tells them that it holds, without its numbers (the server's AlertRule.Plain).
+ * screen (its result's `canExport`) — else an alert tells them that it holds, without its numbers (the server's AlertRule.Plain);
+ * `compare`: the period the saved report compares with (its spec's), which a change is against.
  */
-export function AlertsDrawer({ open, onClose, reportId, measures, hasPeriod, byCategories, manage, canExport }: {
+export function AlertsDrawer({ open, onClose, reportId, measures, hasPeriod, byCategories, manage, canExport, compare }: {
   open: boolean;
   onClose: () => void;
   reportId: string;
@@ -112,6 +120,7 @@ export function AlertsDrawer({ open, onClose, reportId, measures, hasPeriod, byC
   byCategories: boolean;
   manage: boolean;
   canExport: boolean;
+  compare?: string | null;
 }) {
   const qc = useQueryClient();
   const key = ["report-alerts", reportId];
@@ -226,7 +235,7 @@ export function AlertsDrawer({ open, onClose, reportId, measures, hasPeriod, byC
                   <List.Item.Meta
                     title={
                       <Space wrap>
-                        {a.title ?? describeAlert(a.condition, m)}
+                        {a.title ?? describeAlert(a.condition, m, compare)}
                         {!a.enabled && <Tag>غیرفعال</Tag>}
                         {status && <Tag color={status.color}>{status.label}</Tag>}
                         {a.firing && <Tag color="red">برقرار برای شما</Tag>}
@@ -234,7 +243,7 @@ export function AlertsDrawer({ open, onClose, reportId, measures, hasPeriod, byC
                     }
                     description={
                       <>
-                        <div>{a.title ? `${describeAlert(a.condition, m)} · ` : ""}{a.every}</div>
+                        <div>{a.title ? `${describeAlert(a.condition, m, compare)} · ` : ""}{a.every}</div>
                         {(manage || others(a).length > 0) && (
                           <div className="muted">گیرندگان: {names(a)}{manage && a.createdByName ? ` · گذاشتهٔ ${a.createdByName}` : ""}</div>
                         )}
