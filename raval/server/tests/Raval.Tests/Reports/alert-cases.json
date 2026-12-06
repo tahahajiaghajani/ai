@@ -1,5 +1,5 @@
 {
- "_": "How a data alert's condition reads, the same in the alert the server sends (Modules/Reports/Alerts.cs AlertRule.Describe, its values by Narrative.cs Fmt.Value; tests/Reports/ReportAlertTests.cs) and on the report's page (web/src/modules/reports/Alerts.tsx describeAlert, its values by infographic.ts figureText; Alerts.test.tsx): both read this file. A change is against the previous period unless the report compares with the previous year (its spec's compare); an amount of money of a million or more is said in millions, billions or thousands of billions. The expected texts are typed, not computed.",
+ "_": "How a data alert's condition reads, the same in the alert the server sends (Modules/Reports/Alerts.cs AlertRule.Describe, its values by Narrative.cs Fmt.Value; tests/Reports/ReportAlertTests.cs) and on the report's page (web/src/modules/reports/Alerts.tsx describeAlert, its values by figures.ts figureText; Alerts.test.tsx): both read this file. A change is against the previous period unless the report compares with the previous year (its spec's compare); an amount of money of a million or more is said in millions, billions or thousands of billions. The expected texts are typed, not computed.",
  "measures": {
   "count": {
    "key": "m0",

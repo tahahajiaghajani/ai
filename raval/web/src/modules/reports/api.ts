@@ -301,7 +301,7 @@ export interface SavedReport {
 
 export interface Widget {
   id: string;
-  /** an infographic's numbers (infographic.ts): stat «عدد با نماد», pictogram «نمادنگار», compare «مقایسهٔ دوتایی», callout «متن با عدد» */
+  /** an infographic's numbers (figures.ts): stat «عدد با نماد», pictogram «نمادنگار», compare «مقایسهٔ دوتایی», callout «متن با عدد» */
   type: "report" | "kpi" | "text" | "narrative" | "stat" | "pictogram" | "compare" | "callout";
   reportId?: string;
   span: number;
@@ -336,7 +336,7 @@ export interface Dashboard {
   kind: "dashboard" | "infographic";
   layout: Widget[];
   filters: DashboardFilter[];
-  /** an infographic's colours, subtitle and page (`canvas`: infographic.ts CANVASES; none: as wide as the screen) */
+  /** an infographic's colours, subtitle and page (`canvas`: figures.ts CANVASES; none: as wide as the screen) */
   settings: { theme?: string; subtitle?: string; canvas?: string | null };
   updatedAt: string;
   reports: { id: string; title: string; visual: Visual; dataset: string }[];

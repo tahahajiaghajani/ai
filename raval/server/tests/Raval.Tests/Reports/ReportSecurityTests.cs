@@ -1645,6 +1645,7 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
             (await admin.PostJson("/api/libraries", new { workspaceId = ws, key, name }))["id"]!.GetValue<Guid>();
         var open = await Library("rpt-nl-contracts", "قراردادهای جاری");
         var closed = await Library("rpt-nl-inspections", "پرونده‌های بازرسی");
+        var purged = await Library("rpt-nl-purged", "بایگانی پاک‌شده");
         var openSec = (await admin.GetJson($"/api/libraries/{open}"))["securableId"]!.GetValue<Guid>();
         await DocsApi.Grant(admin, openSec, readerId, DocsApi.Read);
         await DocsApi.UploadId(admin, open, "قرارداد.txt", "متن", query: "&publish=true");
@@ -1663,6 +1664,19 @@ public class ReportSecurityTests(ReportsFixture fx) : IClassFixture<ReportsFixtu
         // the administrator, who sees the library, is answered about it
         var all = await admin.PostJson("/api/reports/nl", new { question = "تعداد اسناد پرونده‌های بازرسی", dataset = "documents", ai = false });
         Assert.Equal([closed.ToString()], Libraries(all));
+
+        // a library purged after the names were read (as the purge job does: the library, then its securable) is passed over:
+        // the questions are still answered
+        var purgedSec = (await admin.GetJson($"/api/libraries/{purged}"))["securableId"]!.GetValue<Guid>();
+        await fx.App.Database.Db.Exec("delete from docs.libraries where id = @purged", new { purged });
+        await fx.App.Database.Db.Exec("delete from iam.securables where id = @purgedSec", new { purgedSec });
+        fx.App.Services.GetRequiredService<Raval.Core.Access.AccessService>().InvalidateSecurables();
+        foreach (var asker in new[] { reader, admin })
+        {
+            var again = await asker.PostJson("/api/reports/nl", new { question = "تعداد اسناد قراردادهای جاری", dataset = "documents", ai = false });
+            Assert.True(again["ok"]!.GetValue<bool>(), again.ToJsonString());
+            Assert.Equal([open.ToString()], Libraries(again));
+        }
     }
 
     [DbFact]

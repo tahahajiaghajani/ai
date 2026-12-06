@@ -26,7 +26,7 @@ import { useReportWorkspaces } from "./ReportsPage";
 import { FIGURE_ICONS, FigureView, ICON_COUNT_OPTIONS, ICON_OPTIONS, PLACEHOLDER_NAMES } from "./Infographic";
 import {
   CANVASES, canvasOf, defaultIcon, groupKey, groupLabels, isFigure, MAX_TEXT, pageTypedProblem, px, textProblem, titleField, typedProblem, type Canvas,
-} from "./infographic";
+} from "./figures";
 
 const THEMES = [
   { value: "blue", label: "آبی" },

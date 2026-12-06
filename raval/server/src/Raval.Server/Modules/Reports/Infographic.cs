@@ -31,7 +31,7 @@ public sealed record Canvas(string Name, string Label, double Width, double Heig
 /// number typed by hand: a callout's text holds no digits outside its placeholders (<see cref="Problem"/>), which are filled
 /// from the result (<see cref="Fill"/>; a group the result has not, a period it does not compare: «—»), and every other text
 /// typed on an infographic holds none but a year (<see cref="TypedProblem"/>, <see cref="CheckTyped"/>).
-/// <para>The web (modules/reports/infographic.ts) draws them by the same rules, and both read
+/// <para>The web (modules/reports/figures.ts) draws them by the same rules, and both read
 /// tests/Reports/infographic-cases.json. A server-drawn page (PDF) takes its size from <see cref="CanvasOf"/> and its numbers
 /// from <see cref="StatOf"/>, <see cref="PictogramOf"/>, <see cref="CompareOf"/> and <see cref="Fill"/>.</para>
 /// </summary>

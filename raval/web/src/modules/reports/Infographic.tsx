@@ -1,5 +1,5 @@
 // An infographic's number widgets on the screen, in its print and in its image: «عدد با نماد», «نمادنگار», «مقایسهٔ دوتایی»
-// and «متن با عدد». Every number is read from the widget's report result as the viewer got it (infographic.ts), never typed.
+// and «متن با عدد». Every number is read from the widget's report result as the viewer got it (figures.ts), never typed.
 import type { ComponentType } from "react";
 import { Alert, Space } from "antd";
 import {
@@ -11,7 +11,7 @@ import {
 } from "@ant-design/icons";
 import { faNum } from "@/lib/persian";
 import type { QueryResult, Widget } from "./api";
-import { compareOf, fillParts, ICON_COUNTS, iconOf, type IconName, ICONS, pictogramOf, statOf, type FigureSpec } from "./infographic";
+import { compareOf, fillParts, ICON_COUNTS, iconOf, type IconName, ICONS, pictogramOf, statOf, type FigureSpec } from "./figures";
 
 /** Each icon a stat or a pictogram may take, bundled with the app (nothing is fetched), and its name for the picker. */
 export const FIGURE_ICONS: Record<IconName, { icon: ComponentType<{ className?: string }>; label: string }> = {

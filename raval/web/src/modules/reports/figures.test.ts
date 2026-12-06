@@ -6,7 +6,7 @@ import type { QueryResult } from "./api";
 import {
   CANVASES, changeText, compareOf, figureText, fill, fillParts, ICON_COUNTS, ICONS, iconOf, MAX_TEXT, pageTypedProblem, pictogramOf,
   PLACEHOLDERS, px, statOf, textProblem, typedProblem,
-} from "./infographic";
+} from "./figures";
 
 interface Case { result: string; measure?: string; row?: string; other?: string; icons?: number; title?: string; text?: string; note?: string; expected: any }
 interface Cases {

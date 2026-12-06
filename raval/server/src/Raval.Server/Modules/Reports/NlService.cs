@@ -185,7 +185,14 @@ public sealed class NlService(ReportEngine engine, Catalog catalog, IAiGateway a
         var list = new List<OptionDef>();
         foreach (var (value, label, securable) in hit.Items)
         {
-            if (!sc.IsSystem && (await sc.Access.Effective(sc.Who, securable, ct)) is var p && !p.Has(Perm.BrowseStructure) && !p.Has(Perm.ViewItems)) continue;
+            if (!sc.IsSystem)
+            {
+                Perm p;
+                // a library purged since the names were read (its securable gone) is no name to recognise, not a question's failure
+                try { p = await sc.Access.Effective(sc.Who, securable, ct); }
+                catch (ApiException e) when (e.Status == 404) { continue; }
+                if (!p.Has(Perm.BrowseStructure) && !p.Has(Perm.ViewItems)) continue;
+            }
             list.Add(new OptionDef(value, label));
         }
         return list;

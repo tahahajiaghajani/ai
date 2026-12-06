@@ -1,5 +1,5 @@
 {
- "_": "The rules of an infographic's number widgets and of the texts typed on it (typed: no number but a year), read by the server (tests/Reports/InfographicTests.cs) and the web (src/modules/reports/infographic.test.ts). Made by a script; the expected texts are typed, not computed.",
+ "_": "The rules of an infographic's number widgets and of the texts typed on it (typed: no number but a year), read by the server (tests/Reports/InfographicTests.cs) and the web (src/modules/reports/figures.test.ts). Made by a script; the expected texts are typed, not computed.",
  "icons": [
   "user",
   "team",

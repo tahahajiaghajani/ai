@@ -10,7 +10,7 @@ import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { formatJalali } from "@/lib/jalali";
 import { reportsApi, type AlertCondition, type AlertInput, type AlertOp, type ReportAlert, type ResultColumn } from "./api";
 import { fmt } from "./format";
-import { figureText, percent } from "./infographic";
+import { figureText, percent } from "./figures";
 
 /** Grouped by time (a trend), not by categories: «هر ردیف» is not offered (the server's Buckets.Continuous). */
 const TIME_BUCKETS = ["day", "week", "jalali_month", "jalali_quarter", "jalali_year"];

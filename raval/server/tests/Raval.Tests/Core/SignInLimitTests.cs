@@ -110,7 +110,9 @@ public class SignInStormTests(ProxiedApp app, Xunit.Abstractions.ITestOutputHelp
         Assert.All(await all, r => Assert.Equal(HttpStatusCode.OK, r.StatusCode));
         output.WriteLine($"{probes} probes during the storm, slowest {slowest.TotalMilliseconds:0} ms");
         Assert.True(probes >= 3, $"only {probes} probes");
-        Assert.True(slowest < TimeSpan.FromMilliseconds(200), $"/api/health took up to {slowest.TotalMilliseconds:0} ms during the storm");
+        // requests stalled behind the hashes would wait seconds (a hundred of them, 130 ms each, over the machine's cores); a
+        // shared CI machine running the rest of the suite beside the storm answers a probe in up to about 200 ms now and then
+        Assert.True(slowest < TimeSpan.FromMilliseconds(500), $"/api/health took up to {slowest.TotalMilliseconds:0} ms during the storm");
     }
 
     [Fact]

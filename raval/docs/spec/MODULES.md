@@ -639,7 +639,7 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   sentence repeats) on any page, and on an infographic every widget's title, a text widget and its own title, subtitle
   and description (`Infographic.CheckTyped` on create and update, also when a dashboard becomes an infographic with its
   widgets kept; 422 on `layout`, `title`, `settings` or `description`, the editor refusing the same as it is typed). The rules
-  are `Infographic` (`Modules/Reports`) ↔ web `modules/reports/infographic.ts`, both reading
+  are `Infographic` (`Modules/Reports`) ↔ web `modules/reports/figures.ts`, both reading
   `tests/Reports/infographic-cases.json`; the dashboard's Excel file and the email of a scheduled delivery say each
   number widget's sentence (`Infographic.Sentence`) with the numbers of the one who gets it. The editor picks the
   measure and groups from the report's own result as the editor sees it and shows the widget before it is added. An

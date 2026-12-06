@@ -10,7 +10,7 @@ using Raval.Tests.Infrastructure;
 namespace Raval.Tests.Reports;
 
 /// <summary>
-/// An infographic's number widgets against infographic-cases.json, which the web (src/modules/reports/infographic.test.ts)
+/// An infographic's number widgets against infographic-cases.json, which the web (src/modules/reports/figures.test.ts)
 /// reads too: the same numbers, placeholders, shares, pairs and refusals on both sides.
 /// </summary>
 public class InfographicTests
