@@ -439,7 +439,7 @@ public class WorkflowReviewTests(AutomationTestApp app) : IClassFixture<Automati
         Assert.Contains(fresh, runs);
         // the history keeps the stored value and names the status the record left beside it
         async Task<JsonNode> Change(Guid record) => JsonNode.Parse(await app.Database.Db.Scalar<string>(
-            "select changes::text from forms.record_history where record_id = @record order by id desc limit 1", new { record }))!["state"]!;
+            "select changes::text from forms.record_history where record_id = @record order by id desc limit 1", new { record }) ?? "{}")!["state"]!;
         var change = await Change(empty);
         Assert.Null(change["from"]);
         Assert.Equal("registered", Str(change["fromStatus"]));
