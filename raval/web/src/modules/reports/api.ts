@@ -74,7 +74,7 @@ export interface MeasureSpec {
 
 export interface QuerySpec {
   dataset: string;
-  dimensions: { field: string; bucket?: string | null; label?: string | null }[];
+  dimensions: DimensionSpec[];
   measures: MeasureSpec[];
   filters?: any;
   timeRange?: TimeRange | null;
@@ -88,6 +88,27 @@ export interface QuerySpec {
   /** a condition on the measures' values (its fields the measure keys m0, m1 …): the groups the report lists — totals, shares
    * and running totals stay those of every group */
   having?: any;
+  /** «مسیر جزئیات»: the fields a click on a group drills into, in order (a time grouping into its finer bucket first, an org unit
+   * into the units under it); it changes no result */
+  drill?: string[] | null;
+}
+
+/** A grouping (of a list: a column): a field, a time field by a bucket. */
+export interface DimensionSpec {
+  field: string;
+  bucket?: string | null;
+  label?: string | null;
+  /** of an org-unit field: the unit (its id) whose tree it opens — each row by the unit directly under it its own unit is in (the
+   * unit itself for its own rows), rows outside the tree left out; a list's column keeps each row's own unit */
+  under?: string | null;
+}
+
+/** Where the rows behind a report (a drilled group's) are listed: the form's records list or the cases list at `path` with
+ * the rows said in that list's RQL (its own row security), else the report's own list («list»). */
+export interface DrillTarget {
+  target: "records" | "cases" | "list";
+  path?: string | null;
+  rql?: string | null;
 }
 
 export interface ResultColumn {
@@ -360,6 +381,8 @@ export const reportsApi = {
   catalog: () => api.get<Catalog>("/reports/catalog"),
   /** `page`: the page of a list to read (the first fifty rows without one) */
   query: (spec: QuerySpec, page?: ListPage) => api.post<ReportOutput>("/reports/query", { spec, ...page }),
+  /** where the rows of a spec (a drilled group's) are listed */
+  drillThrough: (spec: QuerySpec) => api.post<DrillTarget>("/reports/drill-through", { spec }),
   nl: (question: string, dataset?: string | null, ai = true) => api.post<NlAnswer>("/reports/nl", { question, dataset, ai }),
   narrative: (spec: QuerySpec, title?: string) => api.post<NarrativeResult>("/reports/narrative", { spec, title }),
   questions: () => api.get<{ question: string; dataset?: string; createdAt: string }[]>("/reports/questions"),

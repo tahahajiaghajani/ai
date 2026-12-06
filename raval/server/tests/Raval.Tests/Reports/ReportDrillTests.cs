@@ -1,0 +1,206 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json.Nodes;
+using Dapper;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Access;
+using Raval.Core.Persian;
+using Raval.Modules.Reports;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Reports;
+
+/// <summary>
+/// Drilling into a report («جزئیات»; Reports/Drill.cs, web drill.ts): a clicked group's details are the viewer's own report with the
+/// group's values as conditions — the viewer's scope, row filters and masks as on any report of theirs —; the group's rows are
+/// handed to the records or cases list in that list's own RQL, which shows them under its own row security; an org unit opens the
+/// units under it (subtree totals) and keeps to its tree; analytics figures name the cases behind them.
+/// </summary>
+public class ReportDrillTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
+{
+    private ReportSeed S => fx.Seed;
+    private static decimal N(JsonNode? n) => ReportEngine.Num(n) ?? 0;
+
+    private void Fresh()
+    {
+        fx.App.Services.GetRequiredService<AccessService>().InvalidateSecurables();
+        fx.App.Services.GetRequiredService<ReportCache>().Clear();
+        fx.App.Services.GetRequiredService<Catalog>().Invalidate();
+    }
+
+    /// <summary>Last month in Tehran's Jalali calendar: a whole month of the seed's records behind it.</summary>
+    private static object LastMonth()
+    {
+        var (y, m, _) = Jalali.Parts(DateTime.UtcNow);
+        if (--m == 0) (y, m) = (y - 1, 12);
+        return new { jalaliYear = y, jalaliMonth = m };
+    }
+
+    private static object Spec(string dataset, object? filters, object? timeRange, params object[] dimensions) =>
+        new { dataset, dimensions, measures = new[] { new { agg = "count" } }, filters, timeRange };
+
+    private static decimal Total(JsonNode output) => output["result"]!["rows"]!.AsArray().Sum(r => N(r!["m0"]));
+
+    [DbFact]
+    public async Task ADrillIntoAGroupIsTheViewersOwnRowsOfItAndTheRecordsListShowsTheSame()
+    {
+        Fresh();
+        var reader = await fx.Client("rpt_tehran");
+        var analyst = await fx.Client("rpt_analyst");
+        var month = LastMonth();
+        var tehran = new { field = "branch", op = "eq", value = "tehran" };
+        var isfahan = new { field = "branch", op = "eq", value = "isfahan" };
+        // the details of a branch's month by loan type: the reader (Tehran's rows only, by a row filter) and the analyst alike
+        var readersTehran = await reader.PostJson("/api/reports/query", new { spec = Spec(ReportSeed.Dataset, tehran, month, new { field = "loanType" }) });
+        var analystsTehran = await analyst.PostJson("/api/reports/query", new { spec = Spec(ReportSeed.Dataset, tehran, month, new { field = "loanType" }) });
+        Assert.True(Total(readersTehran) > 0);
+        Assert.Equal(Total(analystsTehran), Total(readersTehran));
+        // a group the reader may not see (a drill sent by hand, or a link of someone else's) has nothing of theirs
+        var readersIsfahan = await reader.PostJson("/api/reports/query", new { spec = Spec(ReportSeed.Dataset, isfahan, month, new { field = "loanType" }) });
+        var analystsIsfahan = await analyst.PostJson("/api/reports/query", new { spec = Spec(ReportSeed.Dataset, isfahan, month, new { field = "loanType" }) });
+        Assert.Equal(0, Total(readersIsfahan));
+        Assert.True(Total(analystsIsfahan) > 0);
+
+        // its rows: the form's records list with the same rows in RQL, under the forms module's own rule
+        async Task<(string Path, string Rql)> Through(HttpClient c, object filters)
+        {
+            var t = await c.PostJson("/api/reports/drill-through", new { spec = Spec(ReportSeed.Dataset, filters, month, new { field = "branch" }) });
+            Assert.Equal("records", t["target"]!.ToString());
+            return (t["path"]!.ToString(), t["rql"]!.ToString());
+        }
+        async Task<long> Listed(HttpClient c, string rql) =>
+            (await c.PostJson($"/api/forms/{S.Form}/records/query", new { rql, status = "submitted", pageSize = 100 }))["total"]!.GetValue<long>();
+
+        var (path, readersRql) = await Through(reader, tehran);
+        Assert.Equal($"/forms/{S.Form}/records", path);
+        Assert.Contains("branch", readersRql);
+        Assert.Contains("$createdAt", readersRql);
+        Assert.Equal((long)Total(readersTehran), await Listed(reader, readersRql));
+        var (_, analystsRql) = await Through(analyst, isfahan);
+        Assert.Equal((long)Total(analystsIsfahan), await Listed(analyst, analystsRql));
+        // the analyst's RQL in the reader's hands: the records list's own row security
+        Assert.Equal(0, await Listed(reader, analystsRql));
+    }
+
+    [DbFact]
+    public async Task ADrillIntoCasesHandsTheCasesListTheSameRowsUnderItsOwnVisibility()
+    {
+        Fresh();
+        var monitor = await fx.Client("rpt_monitor");
+        var reader = await fx.Client("rpt_tehran");
+        var spec = Spec("instances", new { all = new object[] { new { field = "process", op = "eq", value = S.Process }, new { field = "status", op = "eq", value = "completed" } } },
+            new { preset = "last_12_months" }, new { field = "status" });
+        var counted = Total(await monitor.PostJson("/api/reports/query", new { spec }));
+        Assert.Equal(S.Instances.Count(i => i.Status == "completed"), counted);
+
+        var t = await monitor.PostJson("/api/reports/drill-through", new { spec });
+        Assert.Equal(("cases", "/cases"), (t["target"]!.ToString(), t["path"]!.ToString()));
+        var rql = t["rql"]!.ToString();
+        var listed = await monitor.GetJson($"/api/instances?rql={Uri.EscapeDataString(rql)}&pageSize=100");
+        Assert.Equal((long)counted, listed["total"]!.GetValue<long>());
+        Assert.All(listed["items"]!.AsArray(), i => Assert.Equal("completed", i!["status"]!.ToString()));
+        // the cases list's own visibility: the reader neither monitors the process nor took part in its cases
+        Assert.Equal(0, (await reader.GetJson($"/api/instances?rql={Uri.EscapeDataString(rql)}&pageSize=100"))["total"]!.GetValue<long>());
+        // what the RQL may say is what the cases report may: a field it does not have is refused, not ignored
+        var bad = await monitor.GetAsync($"/api/instances?rql={Uri.EscapeDataString("nope = 1")}");
+        Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+    }
+
+    [DbFact]
+    public async Task AnOrgUnitOpensTheUnitsUnderItAndKeepsToItsTree()
+    {
+        Fresh();
+        var analyst = await fx.Client("rpt_analyst");
+        var root = Raval.Core.Seed.Seeder.RootOrgUnit;
+        var visible = S.Records.Where(r => !r.Shared).ToList();
+        // the units directly under the root, each with its tree's rows
+        var top = await analyst.PostJson("/api/reports/query", new { spec = Spec(ReportSeed.Dataset, null, null, new { field = "orgUnit", under = root }) });
+        var byUnit = top["result"]!["rows"]!.AsArray().ToDictionary(r => r!["d0"]!.ToString(), r => N(r!["m0"]));
+        Assert.Equal(new Dictionary<string, decimal>
+        {
+            [S.UnitTehran.ToString()] = visible.Count(r => r.Branch == "tehran"),
+            [S.UnitIsfahan.ToString()] = visible.Count(r => r.Branch != "tehran"),
+        }, byUnit);
+        // opened at a unit: only its tree (a unit without units under it is itself)
+        var tehran = await analyst.PostJson("/api/reports/query", new { spec = Spec(ReportSeed.Dataset, null, null, new { field = "orgUnit", under = S.UnitTehran }) });
+        Assert.Equal([S.UnitTehran.ToString()], tehran["result"]!["rows"]!.AsArray().Select(r => r!["d0"]!.ToString()));
+        Assert.Equal(visible.Count(r => r.Branch == "tehran"), Total(tehran));
+        // a list keeps to the tree, each row with its own unit
+        var list = await analyst.PostJson("/api/reports/query", new
+        {
+            spec = new { dataset = ReportSeed.Dataset, dimensions = new object[] { new { field = "orgUnit", under = S.UnitTehran }, new { field = "branch" } }, measures = Array.Empty<object>() },
+            pageSize = 500,
+        });
+        Assert.Equal(visible.Count(r => r.Branch == "tehran"), list["result"]!["total"]!.GetValue<long>());
+        Assert.All(list["result"]!["rows"]!.AsArray(), r => Assert.Equal("tehran", r!["d1"]!.ToString()));
+        // its rows are no condition a module's list reads: the report lists them itself
+        var through = await analyst.PostJson("/api/reports/drill-through", new { spec = Spec(ReportSeed.Dataset, null, null, new { field = "orgUnit", under = S.UnitTehran }) });
+        Assert.Equal("list", through["target"]!.ToString());
+
+        async Task<string> Refused(object spec)
+        {
+            var r = await analyst.PostAsJsonAsync("/api/reports/query", new { spec });
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, r.StatusCode);
+            return await r.Content.ReadAsStringAsync();
+        }
+        Assert.Contains("زیرواحدها فقط برای گروه‌بندی بر اساس واحد سازمانی است", await Refused(Spec(ReportSeed.Dataset, null, null, new { field = "branch", under = root })));
+        Assert.Contains("واحد سازمانی برای گشودن زیرواحدها درست نیست", await Refused(Spec(ReportSeed.Dataset, null, null, new { field = "orgUnit", under = "x" })));
+    }
+
+    [DbFact]
+    public async Task ADrillPathIsOfFieldsTheViewerMayGroupBy()
+    {
+        Fresh();
+        var analyst = await fx.Client("rpt_analyst");
+        async Task<HttpStatusCode> Run(string[] drill) =>
+            (await analyst.PostAsJsonAsync("/api/reports/query", new
+            {
+                spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "count" } }, drill },
+            })).StatusCode;
+        Assert.Equal(HttpStatusCode.OK, await Run(["loanType", "decision", "createdAt"]));
+        // a field the analyst sees masked, one the dataset does not have, a path too long
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, await Run(["nationalCode"]));
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, await Run(["nope"]));
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, await Run(Enumerable.Repeat("loanType", QueryCompiler.MaxDrill + 1).ToArray()));
+
+        // a saved report keeps its path: its run hands it back to the screen
+        var saved = await analyst.PostJson("/api/reports", new
+        {
+            workspaceId = S.Workspace, title = "وام‌ها با مسیر جزئیات",
+            spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new[] { new { agg = "count" } }, drill = new[] { "loanType" } },
+        });
+        var run = await analyst.PostJson($"/api/reports/{saved["id"]}/run", new { });
+        Assert.Equal(["loanType"], run["spec"]!["drill"]!.AsArray().Select(x => x!.ToString()));
+    }
+
+    [DbFact]
+    public async Task AnalyticsFiguresNameTheCasesBehindThem()
+    {
+        var monitor = await fx.Client("rpt_monitor");
+        var m = await monitor.GetJson($"/api/analytics/processes/{S.Process}/mining?preset=last_12_months");
+        var numbers = (await fx.App.Database.Db.Query<(Guid Id, string Number)>("select id, number from bpm.instances where process_id = @p", new { p = S.Process }))
+            .ToDictionary(x => x.Id.ToString(), x => x.Number);
+        // a path's latest cases (at most ten), with their numbers
+        var top = m["variants"]![0]!;
+        var approved = S.Instances.Where(i => i.Variant == "approve").OrderByDescending(i => i.Started).ToList();
+        var examples = top["examples"]!.AsArray();
+        Assert.Equal(approved.Take(10).Select(i => i.Id.ToString()), examples.Select(e => e!["id"]!.ToString()));
+        Assert.All(examples, e => Assert.Equal(numbers[e!["id"]!.ToString()], e["number"]!.ToString()));
+        // a step's slowest cases: cases that went through it
+        var slowest = m["bottlenecks"]![0]!["slowest"]!.AsArray();
+        Assert.InRange(slowest.Count, 1, 10);
+        var throughApprove = S.Instances.Where(i => i.Variant is "approve" or "rework").Select(i => i.Id.ToString()).ToHashSet();
+        Assert.All(slowest, s => Assert.Contains(s!["id"]!.ToString(), throughApprove));
+
+        // an open task at risk names its case
+        var open = S.Instances.First(i => i.Variant == "open").Id;
+        var task = Guid.CreateVersion7();
+        await fx.App.Database.Db.Exec("""
+            insert into bpm.tasks (id, instance_id, process_id, node_id, name, assignee_id, status, created_at, due_at)
+            values (@task, @open, @p, 'review', 'بررسی کارشناس', @clerk, 'open', now() - interval '1 hour', now() + interval '3 days')
+            """, new { task, open, p = S.Process, clerk = S.Clerk2 });
+        var risks = await monitor.GetJson($"/api/analytics/sla-risk/open?processId={S.Process}");
+        var risk = risks.AsArray().First(r => r!["taskId"]!.ToString() == task.ToString())!;
+        Assert.Equal((open.ToString(), numbers[open.ToString()]), (risk["instanceId"]!.ToString(), risk["instanceNumber"]!.ToString()));
+    }
+}

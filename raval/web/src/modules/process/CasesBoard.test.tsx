@@ -66,3 +66,30 @@ describe("the cases page as a board", () => {
     await page.unmount();
   }, 30_000);
 });
+
+describe("the cases page from a report's drill", () => {
+  it("asks for the cases of the report's RQL (list and board), and a tag drops it", async () => {
+    const calls = fakeApi({
+      "GET /instances": () => ({ items: [kase("1", ["بررسی کارشناس"])], total: 1, page: 1, pageSize: 30 }),
+      "GET /processes": () => [],
+      "GET /processes/startable": () => [],
+    });
+    const rql = "slaStatus = \"breached\"";
+    const page = await renderRoutes([{ path: "/cases", element: <CasesPage /> }], `/cases?scope=all&status=all&rql=${encodeURIComponent(rql)}`);
+    await waitFor(() => calls.some((c) => c.path === "/instances"), "the list");
+    const first = calls.find((c) => c.path === "/instances")!.query;
+    expect(first.get("rql")).toBe(rql);
+    // every case the person may see, of any status
+    expect(first.get("status")).toBeNull();
+    expect(first.get("mine")).toBeNull();
+    const toggle = [...page.div.querySelectorAll<HTMLElement>(".ant-segmented-item")].find((x) => x.textContent === "بورد")!;
+    await click(toggle);
+    await waitFor(() => calls.filter((c) => c.path === "/instances" && c.query.get("pageSize") !== "30").length >= 2, "the board");
+    expect(calls.filter((c) => c.path === "/instances").every((c) => c.query.get("rql") === rql)).toBe(true);
+    // the tag drops the report's condition
+    const tag = [...page.div.querySelectorAll<HTMLElement>(".ant-tag")].find((t) => t.textContent === "شرط گزارش")!;
+    await click(tag.querySelector<HTMLElement>(".ant-tag-close-icon")!);
+    await waitFor(() => !page.router.state.location.search.includes("rql="), "the address without it");
+    await page.unmount();
+  }, 30_000);
+});

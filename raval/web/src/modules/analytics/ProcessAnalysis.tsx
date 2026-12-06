@@ -3,7 +3,7 @@ import ReactECharts from "echarts-for-react";
 import { Alert, Button, Card, Col, Empty, List, Progress, Row, Segmented, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
 import { CheckCircleOutlined, CloseCircleOutlined, ExclamationCircleOutlined, MinusCircleOutlined, ThunderboltOutlined, WarningOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
-import { useSearchParams } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { errorMessage } from "@/app/api";
 import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
@@ -13,7 +13,7 @@ import type { QueryResult, ResultColumn, Row as DataRow } from "@/modules/report
 import { faPagination, fmt, fmtWorkHours } from "@/modules/reports/format";
 import { buildOption, STATUS } from "@/modules/reports/charts/options";
 import { KpiTiles, ResultTable } from "@/modules/reports/charts/ReportChart";
-import { analyticsApi, type Mining, type TaskRisk } from "./api";
+import { analyticsApi, type CaseRef, type Mining, type TaskRisk } from "./api";
 import { dfgOption, forecastOption } from "./charts";
 import { InsightsList } from "./Insights";
 
@@ -45,6 +45,22 @@ const RISK: Record<TaskRisk["level"], { color: string; icon: React.ReactNode }> 
 export function RiskTag({ r }: { r: TaskRisk }) {
   const s = RISK[r.level];
   return <Tag icon={s.icon} color={s.color} style={r.level === "medium" ? { color: "#5c3d00" } : undefined}>{r.levelLabel}</Tag>;
+}
+
+/** A case's link to its page: its number, else the start of its id. */
+const CaseLink = ({ c }: { c: CaseRef }) => <Link to={`/instances/${c.id}`} className="ltr">{c.number ?? c.id.slice(0, 8)}</Link>;
+
+/** The cases behind a figure (a path's latest, a step's slowest) as links to their pages, and how many more there are. */
+export function CaseLinks({ title, cases, total }: { title: string; cases: CaseRef[]; total: number }) {
+  if (!cases.length) return null;
+  const more = total - cases.length;
+  return (
+    <Space size={6} wrap>
+      <Typography.Text type="secondary">{title}:</Typography.Text>
+      {cases.map((c) => <CaseLink key={c.id} c={c} />)}
+      {more > 0 && <Typography.Text type="secondary">و {faNum(more)} پروندهٔ دیگر</Typography.Text>}
+    </Space>
+  );
 }
 
 function Summary({ m }: { m: Mining }) {
@@ -85,6 +101,11 @@ function VariantsTab({ m }: { m: Mining }) {
       rowKey="rank"
       dataSource={m.variants}
       pagination={false}
+      // a path's cases: its latest, each to its page
+      expandable={{
+        rowExpandable: (v) => !!v.examples?.length,
+        expandedRowRender: (v) => <CaseLinks title="آخرین پرونده‌های این مسیر" cases={v.examples ?? []} total={v.cases} />,
+      }}
       columns={[
         { key: "rank", title: "#", width: 50, render: (_, v) => faNum(v.rank) },
         { key: "path", title: "مسیر", render: (_, v) => <Space size={2} wrap>{v.labels.map((l, i) => <span key={i} className="rpt-variant-step">{i > 0 && <span className="muted">←</span>}<Tag>{l}</Tag></span>)}</Space> },
@@ -112,6 +133,7 @@ function BottlenecksTab({ m }: { m: Mining }) {
                     <Progress percent={Math.round(b.timeShare * 100)} showInfo={false} size="small" />
                     <div>انتظار پیش از گام: {fmt(b.meanWaitHours, "hours")} · انجام: {fmt(b.meanProcessingHours, "hours")} · صدک ۹۰: {fmt(b.p90Hours, "hours")}</div>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>{b.reason}</Typography.Text>
+                    {!!b.slowest?.length && <div><CaseLinks title="کندترین پرونده‌ها در این گام" cases={b.slowest} total={b.slowest.length} /></div>}
                   </>}
                 />
               </List.Item>
@@ -221,6 +243,7 @@ function RiskTab({ processId }: { processId: string }) {
         locale={{ emptyText: <Empty description="کار باز ندارد" /> }}
         pagination={faPagination(20)}
         columns={[
+          { key: "case", title: "پرونده", render: (_, r) => (r.instanceId ? <CaseLink c={{ id: r.instanceId, number: r.instanceNumber }} /> : "—") },
           { key: "step", title: "مرحله", render: (_, r) => r.step },
           { key: "level", title: "وضعیت", render: (_, r) => <RiskTag r={r} /> },
           { key: "risk", title: "احتمال نقض", render: (_, r) => (r.risk == null ? "—" : `${faNum(Math.round(r.risk * 100))}٪`) },

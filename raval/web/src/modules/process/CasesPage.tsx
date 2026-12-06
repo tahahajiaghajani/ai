@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useQuery } from "@tanstack/react-query";
-import { Badge, Col, Input, Row, Segmented, Select, Table, Tag } from "antd";
+import { Badge, Col, Input, Row, Segmented, Select, Table, Tag, Tooltip } from "antd";
 import { api, type Paged } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { JalaliDateInput } from "@/components/JalaliDateInput";
@@ -56,6 +56,9 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
   const scope = embedded ? "all" : params.get("scope") ?? "mine";
   // «بورد»: open cases by their current step, and the finished ones (CasesBoard; read-only)
   const board = params.get("layout") === "board";
+  // ?rql=: a report's drill into its cases — the group's cases said in RQL on the cases report's fields, within what this list
+  // shows anyway (a tag drops it)
+  const rql = params.get("rql") ?? undefined;
   const filters = {
     processId: fixedProcess ?? params.get("process") ?? undefined,
     status: statusFilter(params.get("status"), embedded),
@@ -63,6 +66,7 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
     q: params.get("q") ?? undefined,
     from: params.get("from") ?? undefined,
     to: nextDay(params.get("to")), // the chosen day is included
+    rql,
     mine: scope === "mine" ? true : undefined,
     page: Number(params.get("page") ?? 1),
     pageSize: 30,
@@ -113,8 +117,15 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
         </Col>
         <Col flex="150px"><JalaliDateInput placeholder="آغاز از" value={filters.from} onChange={(v) => set("from", v)} /></Col>
         <Col flex="150px"><JalaliDateInput placeholder="تا" value={params.get("to")} onChange={(v) => set("to", v)} /></Col>
+        {rql && (
+          <Col>
+            <Tooltip title={<span className="ltr">{rql}</span>}>
+              <Tag color="blue" closable onClose={() => set("rql", null)} style={{ marginTop: 4 }}>شرط گزارش</Tag>
+            </Tooltip>
+          </Col>
+        )}
       </Row>
-      {board && <CasesBoard filters={{ processId: filters.processId, sla: filters.sla, q: filters.q, from: filters.from, to: filters.to, mine: filters.mine }} showProcess={!fixedProcess} />}
+      {board && <CasesBoard filters={{ processId: filters.processId, sla: filters.sla, q: filters.q, from: filters.from, to: filters.to, rql, mine: filters.mine }} showProcess={!fixedProcess} />}
       {!board && <Table<InstanceListItem>
         size="small"
         rowKey="id"

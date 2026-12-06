@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Button, Card, Col, Empty, Form, Input, Modal, Popconfirm, Row, Segmented, Select, Space, Spin, Tag, Typography, message } from "antd";
+import { Alert, Button, Card, Col, Drawer, Empty, Form, Input, Modal, Popconfirm, Row, Segmented, Select, Space, Spin, Tag, Typography, message } from "antd";
 import {
   ArrowDownOutlined, ArrowUpOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, FileExcelOutlined, FileImageOutlined, LockOutlined,
   PlusOutlined, PrinterOutlined, SaveOutlined,
@@ -18,7 +18,8 @@ import { CHART_NAMES, PRESETS } from "./format";
 import { KpiTiles, ReportChart } from "./charts/ReportChart";
 import { fittingTypes } from "./charts/options";
 import { snapshotPng } from "./charts/snapshot";
-import { NarrativeBox, NOT_PRINTED } from "./ReportView";
+import { NarrativeBox, NOT_PRINTED, ReportView } from "./ReportView";
+import type { DrillPoint } from "./drill";
 import { imageAfter, printAfter, usePrintLog } from "./print";
 import { DeliveredFile, SchedulesDrawer } from "./ReportPage";
 import { useReportWorkspaces } from "./ReportsPage";
@@ -95,6 +96,8 @@ function WidgetView({ w, run, infographic, height, logImage }: {
   w: Widget; run?: WidgetRun; infographic: boolean; height: number; logImage: (widgetId: string) => Promise<unknown>;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  // a group clicked: its details in a drawer, drilled from the widget's own result (ReportView)
+  const [drill, setDrill] = useState<DrillPoint | null>(null);
   if (w.type === "text") return <Card className="rpt-widget" size="small" title={w.title || undefined}><div className="rpt-widget-text">{w.text}</div></Card>;
   if (!run) return <Card className="rpt-widget" size="small" title={w.title}><Spin /></Card>;
   if (!run.ok || !run.output) return <Card className="rpt-widget" size="small" title={w.title}><Alert type="warning" showIcon title={run.error ?? "این بخش در دسترس نیست."} /></Card>;
@@ -102,10 +105,15 @@ function WidgetView({ w, run, infographic, height, logImage }: {
   const title = w.title || run.report?.title;
   const refused = !out.canExport && <div className="rpt-print-refused">{title ? `«${title}»: ` : ""}{NOT_PRINTED}</div>;
   const cls = out.canExport ? "rpt-widget" : "rpt-widget rpt-no-export";
-  if (w.type === "kpi") return <>{refused}<div className={cls}><KpiTiles result={out.result} goals={run.report?.visual?.goals} /></div></>;
   const fitting = fittingTypes(out.result);
-  const wanted = w.chart ?? run.report?.visual?.type ?? out.spec.chart ?? out.chart.type;
+  const wanted = w.type === "kpi" ? "kpi" : w.chart ?? run.report?.visual?.type ?? out.spec.chart ?? out.chart.type;
   const type = fitting.includes(wanted) ? wanted : out.chart.type;
+  const details = (
+    <Drawer open={!!drill} size={980} destroyOnHidden title={title} onClose={() => setDrill(null)}>
+      {drill && <ReportView output={out} title={title} visual={{ ...run.report?.visual, type }} start={drill} />}
+    </Drawer>
+  );
+  if (w.type === "kpi") return <>{refused}<div className={cls}><KpiTiles result={out.result} goals={run.report?.visual?.goals} onPoint={setDrill} /></div>{details}</>;
   const image = async () => {
     const card = ref.current;
     if (!card) return;
@@ -123,13 +131,14 @@ function WidgetView({ w, run, infographic, height, logImage }: {
           <Button className="no-print" size="small" type="text" icon={<FileImageOutlined />} aria-label="تصویر این بخش" title="تصویر (PNG)" onClick={image} />
         )}>
         {out.result.warnings.map((x, i) => <Typography.Text key={i} type="secondary" style={{ fontSize: 12, display: "block" }}>{x}</Typography.Text>)}
-        <ReportChart result={out.result} type={type} height={height}
+        <ReportChart result={out.result} type={type} height={height} onPoint={setDrill}
           settings={{ measure: run.report?.visual?.measure, stacked: run.report?.visual?.stacked, goals: run.report?.visual?.goals, series: run.report?.visual?.series }} />
         {out.result.total != null && out.result.total > out.result.rows.length && run.report && (
           <Link className="no-print" to={`/reports/${run.report.id}`}>همهٔ ردیف‌ها</Link>
         )}
         {(w.type === "narrative" || infographic) && <div style={{ marginTop: 8 }}><NarrativeBox narrative={out.narrative} /></div>}
       </Card>
+      {details}
     </>
   );
 }

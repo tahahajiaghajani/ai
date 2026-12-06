@@ -10,6 +10,7 @@ import { AGG_NAMES, BUCKET_NAMES, CHART_NAMES, PRESETS } from "./format";
 import { FORMULA, FORMULA_FORMATS, formulaRefs, isFormula, parseFormula, readersOf, removeMeasure } from "./formula";
 import { HavingEditor } from "./HavingEditor";
 import { isList, MAX_COLUMNS, moveColumn, toAggregate, toList, withColumns } from "./list";
+import { drillFields, MAX_DRILL } from "./drill";
 
 const GROUPS: Record<string, string> = { form: "فرم‌ها و فهرست‌ها", process: "فرایندها", document: "اسناد", directory: "سازمان", admin: "مدیریت سامانه" };
 const LOOKUP_TYPES = ["user", "unit", "group", "process", "library", "workspace"];
@@ -178,6 +179,13 @@ export function Builder({ catalog, spec, onRun, running }: { catalog: Catalog; s
                 set({ dimensions: [...s.dimensions, { field: f.key, bucket: f.buckets.length ? "jalali_month" : null }] });
               }}>بُعد</Button>
           )}
+          {/* what a click on a group opens, in order (drill.ts); none: a finer time, the units under a unit, the next grouping */}
+          <div style={{ marginTop: 8 }}>
+            <Typography.Text type="secondary">مسیر جزئیات</Typography.Text>
+            <Select mode="multiple" style={{ width: "100%" }} allowClear placeholder="پیش‌فرض" aria-label="مسیر جزئیات" maxCount={MAX_DRILL}
+              optionFilterProp="label" value={s.drill ?? []} options={(ds ? drillFields(ds) : []).map((f) => ({ value: f.key, label: f.label }))}
+              onChange={(v: string[]) => set({ drill: v.length ? v : null })} />
+          </div>
 
           <Divider titlePlacement="start" plain>سنجه‌ها</Divider>
           {s.measures.map((m, i) => {

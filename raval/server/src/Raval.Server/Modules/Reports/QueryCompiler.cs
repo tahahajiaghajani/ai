@@ -38,6 +38,10 @@ public sealed class QuerySpec
     /// groups the report lists («شعبه‌هایی با بیش از ۱۰ درخواست»). It chooses rows as a limit does — grand totals, subtotals,
     /// shares and running totals stay those of every group the spec reads.</summary>
     public JsonNode? Having { get; set; }
+    /// <summary>The fields a click on a group drills into, in order («مسیر جزئیات»: شعبه ← نوع وام ← نتیجه): the next one after the
+    /// clicked grouping's field becomes the grouping, the clicked value a filter (a time grouping drills into its finer bucket first,
+    /// an org unit into the units under it). Checked like dimensions; it changes no result.</summary>
+    public List<string>? Drill { get; set; }
 
     /// <summary>A list («فهرست»): no measures, a row per record or case the dataset reads under the same row scope, masks and
     /// hidden fields as any report, its dimensions the columns (up to <see cref="QueryCompiler.MaxColumns"/>, a list field's values
@@ -65,6 +69,10 @@ public sealed class DimensionSpec
     public string Field { get; set; } = "";
     public string? Bucket { get; set; }
     public string? Label { get; set; }
+    /// <summary>Of an org-unit field: the unit (its id) whose tree the grouping opens — each row grouped by the unit directly under
+    /// it that its own unit is in (the unit itself for its own rows), rows outside its tree left out (a drill into a unit). A list's
+    /// column keeps each row's own unit: its rows are those of the unit's tree.</summary>
+    public string? Under { get; set; }
 }
 
 /// <summary>
@@ -217,6 +225,8 @@ public static class QueryCompiler
     public const int MaxDimensions = 3;
     public const int MaxMeasures = 8;
     /// <summary>Columns of a list (<see cref="QuerySpec.IsList"/>).</summary>
+    /// <summary>The most fields a drill order («مسیر جزئیات») has.</summary>
+    public const int MaxDrill = 8;
     public const int MaxColumns = 20;
     public static readonly string[] CompareModes = ["previous_period", "previous_year"];
 
@@ -285,7 +295,20 @@ public static class QueryCompiler
                 else if (!Buckets.All.Contains(d.Bucket)) e.Add($"تفکیک زمانی «{d.Bucket}» شناخته نیست.");
             }
             else if (!raw && !f.Dimension && !f.IsTime) e.Add($"«{f.Label}» برای گروه‌بندی مناسب نیست؛ آن را سنجه کنید.");
+            if (d.Under is not null)
+            {
+                // the units under one are (part of) the value of a masked unit; a list keeps each row's own unit in its column, its
+                // rows those of the unit's tree
+                if (f.Type != FieldType.Unit) e.Add($"زیرواحدها فقط برای گروه‌بندی بر اساس واحد سازمانی است («{f.Label}»).");
+                else if (Masked(f, scope)) e.Add($"«{f.Label}» محرمانه است؛ زیرواحدهای آن را نمی‌توان گشود.");
+                else if (!Guid.TryParse(d.Under, out _)) e.Add("واحد سازمانی برای گشودن زیرواحدها درست نیست.");
+            }
         }
+        foreach (var key in spec.Drill ?? [])
+            if (ds.Field(key) is not { } f) e.Add($"فیلد «{key}» در مسیر جزئیات در «{ds.Label}» وجود ندارد.");
+            else if (!f.Dimension && !f.IsTime) e.Add($"«{f.Label}» برای گروه‌بندی مناسب نیست و در مسیر جزئیات نمی‌آید.");
+            else if (Masked(f, scope)) e.Add($"«{f.Label}» محرمانه است و در مسیر جزئیات نمی‌آید.");
+        if (spec.Drill is { Count: > MaxDrill }) e.Add($"مسیر جزئیات حداکثر {Periods.Fa(MaxDrill)} فیلد دارد.");
         // a list's row holds a list field's values in one cell; a group is one value of it
         if (!raw && multi > 1) e.Add("فقط یک فیلد چندمقداری را می‌توان بُعد کرد.");
         var formulas = new Dictionary<int, FormulaNode>();
@@ -638,6 +661,13 @@ public static class QueryCompiler
             {
                 expr = f.Sql;
                 mask = $"rpt.mask(({expr})::text, {scope.MaskStyle(f)})";
+                // the unit directly under the one opened (the unit itself for its own rows), along the unit's path from the root (a
+                // list shows each row's own)
+                if (!raw && d.Under is not null && Guid.TryParse(d.Under, out var under) && f.Type == FieldType.Unit && shown is null)
+                {
+                    var u = ps.Add(under);
+                    expr = $"(select coalesce(ou.path[array_position(ou.path, {u}::uuid) + 1], {u}::uuid) from iam.org_units ou where ou.id::text = ({f.Sql})::text)";
+                }
             }
             // masking wins over a time bucket: a bucket of a masked date would be its value
             var bucket = shown is null ? d.Bucket : null;
@@ -856,6 +886,10 @@ public static class QueryCompiler
         }
         if (period is not null && timeField is not null)
             where.Add($"({timeField.Sql}) >= {ps.Add(period.From)} and ({timeField.Sql}) < {ps.Add(period.To)}");
+        // an org unit opened (DimensionSpec.Under): the rows of its tree only
+        foreach (var d in spec.Dimensions)
+            if (d.Under is not null && Guid.TryParse(d.Under, out var root) && ds.Field(d.Field) is { Type: FieldType.Unit } uf && !Masked(uf, scope))
+                where.Add($"exists (select 1 from iam.org_units ou where ou.id::text = ({uf.Sql})::text and {ps.Add(root)}::uuid = any(ou.path))");
         if (readableOnly) where.Add($"({scope.SensitiveRows})");
         return (where, timeField, readableOnly);
     }

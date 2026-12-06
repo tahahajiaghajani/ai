@@ -13,8 +13,11 @@ using Raval.Modules.Bpm.Model;
 namespace Raval.Modules.Bpm.Api;
 
 public sealed record KartableQuery(string? Folder, string? Queue, string? Q, Guid? ProcessId, bool? Overdue, string? State, int Page = 1, int PageSize = 30);
-/// <summary>A case list query; <c>From</c>/<c>To</c> without a zone (the days CasesPage sends) are Tehran's wall clock.</summary>
-public sealed record InstanceQuery(Guid? ProcessId, string? Status, string? Q, string? Sla, DateTime? From, DateTime? To, Guid? Initiator, bool? Mine, int Page = 1, int PageSize = 30);
+/// <summary>A case list query; <c>From</c>/<c>To</c> without a zone (the days CasesPage sends) are Tehran's wall clock. <c>Rql</c>: an RQL
+/// text on the fields of the cases report dataset («پرونده‌های فرایند») — how a report's drill into its cases arrives (Reports/Drill.cs) —,
+/// ANDed to the list's own visibility.</summary>
+public sealed record InstanceQuery(Guid? ProcessId, string? Status, string? Q, string? Sla, DateTime? From, DateTime? To, Guid? Initiator, bool? Mine, int Page = 1, int PageSize = 30,
+    string? Rql = null);
 
 /// <summary>Read models of the module: kartable folders, case lists (security-trimmed), task and case details, timelines.</summary>
 public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine engine, ModelCache models, IServiceProvider services)
@@ -353,6 +356,9 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             args.Add("q", "%" + Raval.Core.Persian.PersianText.Normalize(ProcessText.StripBidi(q.Q).Trim()) + "%");
             where.Add("core.fa_normalize(coalesce(i.number, '') || ' ' || coalesce(i.title, '') || ' ' || coalesce(i.business_key, '')) like @q");
         }
+        // the cases a report's group holds, said in RQL on the cases dataset's fields (they read the case row i only)
+        if (!string.IsNullOrWhiteSpace(q.Rql) && services.GetService<Raval.Modules.Reports.ReportEngine>() is { } reports)
+            where.Add(await Raval.Modules.Reports.DrillService.RqlCondition(reports, who, "instances", q.Rql, args, "rq", ct));
         args.Add("size", page.SafeSize);
         args.Add("offset", page.Offset);
         var sql = string.Join(" and ", where);

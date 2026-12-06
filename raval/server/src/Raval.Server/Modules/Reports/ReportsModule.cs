@@ -21,6 +21,8 @@ public sealed record QueryRequest(JsonNode? Spec, string? Rql = null, int? Offse
 public sealed record NlRequest(string? Question, string? Dataset, bool? Ai);
 public sealed record NarrativeRequest(JsonNode? Spec, string? Title, bool? Polish);
 public sealed record ExportRequest(JsonNode? Spec, string? Title);
+/// <summary>The rows behind a report (a drilled group's): the spec whose filters, RQL and period they meet.</summary>
+public sealed record DrillRequest(JsonNode? Spec);
 /// <summary>A print (the browser's print or PDF) or an image (PNG) of what the person sees: an ad-hoc result (<c>Spec</c>), a saved
 /// report, a dashboard or one of its widgets (<c>WidgetId</c>).</summary>
 public sealed record PrintRequest(string? Format, JsonNode? Spec = null, string? Title = null, string? WidgetId = null);
@@ -40,6 +42,7 @@ public sealed class ReportsModule : IModule
         services.AddSingleton<ReportCache>();
         services.AddSingleton<ReportEngine>();
         services.AddScoped<NlService>();
+        services.AddScoped<DrillService>();
         services.AddScoped<ReportStore>();
         services.AddScoped<IBlobAccess, ReportBlobAccess>();
         services.AddJobHandler<ScheduleRunJob>();
@@ -130,6 +133,11 @@ public sealed class ReportsModule : IModule
             var result = await engine.Run(sc, spec, ct, page: Page(spec, req.Offset, req.PageSize));
             return Results.Ok(Present(ds, spec, result, scope.CanExport));
         });
+
+        // where a report's rows (a clicked group's) are listed: the form's records list or the cases list with the same rows said in
+        // its RQL — that list's own row security —, else the report's own list
+        g.MapPost("/drill-through", async (DrillRequest req, UserContext who, DrillService drill, CancellationToken ct) =>
+            Results.Ok(await drill.Through(who, Spec(req.Spec), ct)));
 
         g.MapPost("/nl", async (NlRequest req, UserContext who, ReportEngine engine, NlService nl, CancellationToken ct) =>
             Results.Ok(await nl.Ask(engine.Context(who), req.Question, req.Dataset, req.Ai ?? true, ct)));

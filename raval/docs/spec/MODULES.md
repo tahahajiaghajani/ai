@@ -331,6 +331,24 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   entered in percent); a measure a formula reads cannot be removed, one before it renumbers the formula, sort and
   conditions. A saved report's goals and series follow its measures (`Visuals.Moves`): a measure by what it
   aggregates, its condition and display; a formula by what it works out.
+- **Drill («جزئیات»):** a click on a group — a chart's mark, a table's row, a pivot's line, cell or total, a tile, a
+  gauge — opens its details (web `drill.ts`, `ReportView`): the viewer's own report with the group's values as
+  conditions (a list field's value as «شامل», no value as «خالی»), its time bucket as the period (the bucket's Jalali
+  year, quarter or month, a week's or day's days; at the edges of the report's period only the part inside it; a bucket
+  of another date field as a condition on its days), grouped by the next level: the finer bucket (سال ← فصل ← ماه ←
+  روز، هفته ← روز), the units under an org unit (`DimensionSpec.Under`: grouped by the unit directly under it, each a
+  subtree total, rows outside its tree left out), the field after it on the report's drill path (`QuerySpec.Drill`,
+  «مسیر جزئیات», up to 8 groupable fields the viewer sees unmasked), else the report's next grouping; a group without one
+  offers the fields to group by. «سایر», a masked grouping, an hour/weekday bucket and a list's row open nothing. Each
+  level sits under a breadcrumb back to «همه», offers its other groupings and its rows («ردیف‌ها»): `POST
+  /reports/drill-through {spec}` answers `{target, path, rql}` — `records` (`/forms/{id}/records?rql=`, the form's
+  records list) or `cases` (`/cases?rql=`, every case the viewer may see of any status; `GET /api/instances?rql=` reads
+  RQL on the cases report's fields, ANDed to the list's own visibility) with the same rows said in that list's RQL, so
+  that list's own row security applies; `list` (another dataset, a field that list does not know, an org unit opened:
+  no condition says a tree) and the report lists the rows itself (`under` in a list only keeps to the tree). A drilled
+  level is an ad-hoc query of the viewer (exported only where the report it came from may be). A dashboard's widget opens
+  its group in a drawer. Process analysis names the cases behind its figures: a path's latest cases and a step's
+  slowest (ten each), an open task's case, as links to the case page (which checks access itself).
 - **NL → report:** Persian question → spec via LLM constrained by a JSON schema built from the catalogue
   (dataset/field enums), validated, executed; **rule-based Persian fallback** without AI (dataset/field
   names, «تعداد/مجموع/میانگین/بیشترین/کمترین», «ماهانه/فصلی/سالانه/روزانه», «امسال/ماه گذشته/۳۰ روز اخیر»,
@@ -423,12 +441,13 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   (lane `reports`, daily) writing `rpt.insights` with Persian titles; LLM recommendations from those numbers
   (Background priority), each kept only when it keeps to the insights' numbers, names and directions (`FactCheck`, as
   for narratives).
-- **API** `/api/reports` (catalogue, query, nl, CRUD, export, printed), `/api/dashboards`, `/api/analytics/*`.
+- **API** `/api/reports` (catalogue, query, drill-through, nl, CRUD, export, printed), `/api/dashboards`, `/api/analytics/*`.
 - **Web:** nav «گزارش‌ساز هوشمند» (insights): question box + generated chart + editable spec (manual builder:
   dataset, figures or a list of rows — «فهرست ردیف‌ها»: columns, their order, sorts and how many rows —, dimensions,
-  measures with their own conditions, shares, running totals and formulas, a condition on measures, filters, chart
-  type), save; dashboards and infographic pages; «تحلیل فرایند»
-  page (DFG/sankey, variants, bottlenecks, forecast, SLA risk, workload, insights).
+  the drill path «مسیر جزئیات», measures with their own conditions, shares, running totals and formulas, a condition
+  on measures, filters, chart type), save; a click on a group drills into it; dashboards (a widget's group in a
+  drawer) and infographic pages; «تحلیل فرایند» page (DFG/sankey, variants and bottlenecks with their cases,
+  forecast, SLA risk with each task's case, workload, insights).
 
 ## 6. Identity, administration & notifications — owner: admin
 Server `Modules/Identity/**`, `Modules/Admin/**`, `Modules/Notifications/**`, web `web/src/modules/admin/**`,

@@ -23,7 +23,8 @@ public sealed class ProcessRow
 public sealed record SeriesPoint(DateTime Start, string Key, string Label, double Value);
 
 public sealed record TaskRisk(Guid TaskId, string Level, string LevelLabel, double? Risk, double ElapsedHours, double? BudgetHours, double? ExpectedRemainingHours,
-    DateTime? ExpectedFinish, DateTime? DueAt, string Basis, int? Samples, string? ProcessName, string? Step, Guid? AssigneeId);
+    DateTime? ExpectedFinish, DateTime? DueAt, string Basis, int? Samples, string? ProcessName, string? Step, Guid? AssigneeId,
+    Guid? InstanceId = null, string? InstanceNumber = null);
 
 /// <summary>
 /// Analytics on the engine's real data, always under the person's process row security: event log and mining,
@@ -70,8 +71,8 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
         ps.Merge(scope.Args);
         var where = $"i.process_id = {ps.Add(processId)} and i.started_at >= {ps.Add(period.From)} and i.started_at < {ps.Add(period.To)} and ({scope.Predicate})";
         await using var c = await db.OpenAsync(ct);
-        var cases = (await c.QueryAsync<(Guid Id, DateTime StartedAt, DateTime? EndedAt, string Status, Guid VersionId)>(new CommandDefinition(
-            $"select i.id, i.started_at, i.ended_at, i.status, i.version_id from bpm.instances i where {where} order by i.started_at limit 50000", ps.ToDapper(), cancellationToken: ct))).ToList();
+        var cases = (await c.QueryAsync<(Guid Id, DateTime StartedAt, DateTime? EndedAt, string Status, Guid VersionId, string? Number)>(new CommandDefinition(
+            $"select i.id, i.started_at, i.ended_at, i.status, i.version_id, i.number from bpm.instances i where {where} order by i.started_at limit 50000", ps.ToDapper(), cancellationToken: ct))).ToList();
         var events = (await c.QueryAsync<EventRow>(new CommandDefinition($"""
             select a.instance_id, a.node_id, a.node_type, coalesce(a.node_name, a.node_id) as name, a.started_at, a.ended_at, a.actor_id, u.org_unit_id as actor_unit, a.id
             from bpm.activity_log a join bpm.instances i on i.id = a.instance_id left join iam.users u on u.id = a.actor_id
@@ -79,7 +80,7 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
             order by a.instance_id, a.started_at, a.id limit {maxEvents + 1}
             """, ps.ToDapper(), cancellationToken: ct))).ToList();
         var truncated = events.Count > maxEvents;
-        return (cases.Select(x => new CaseInfo(x.Id, x.StartedAt, x.EndedAt, x.Status)).ToList(),
+        return (cases.Select(x => new CaseInfo(x.Id, x.StartedAt, x.EndedAt, x.Status, x.Number)).ToList(),
             events.Take(maxEvents).Select(e => new LogEvent(e.InstanceId, e.NodeId, e.NodeType, e.Name, e.StartedAt, e.EndedAt, e.ActorId, e.ActorUnit, e.Id)).ToList(),
             cases.ToDictionary(x => x.Id, x => x.VersionId), truncated);
     }
@@ -211,6 +212,8 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
         public DateTime CreatedAt { get; set; }
         public DateTime? DueAt { get; set; }
         public Guid? AssigneeId { get; set; }
+        public Guid InstanceId { get; set; }
+        public string? InstanceNumber { get; set; }
     }
 
     public static string LevelLabel(string level) => level switch
@@ -333,7 +336,7 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
             result.Add(new TaskRisk(t.Id, level, LevelLabel(level), risk is null ? null : Math.Round(risk.Value, 3), Math.Round(elapsed.Hours, 2),
                 budget is null ? null : Math.Round(budget.Value.Hours, 2), expected is null ? null : Math.Round((expected.Value.Working - elapsed.Working).TotalHours, 2),
                 expected is null ? null : cal.At(now, elapsed, expected.Value), t.DueAt, basis, monitor ? history.Count : null,
-                t.ProcessName, t.Name, t.AssigneeId));
+                t.ProcessName, t.Name, t.AssigneeId, t.InstanceId, t.InstanceNumber));
         }
         return result;
     }
@@ -348,7 +351,8 @@ public sealed class AnalyticsService(Db db, SettingsService settings, ProcessClo
         if (extraArgs is not null) dp.AddDynamicParams(extraArgs);
         await using var c = await db.OpenAsync(ct);
         return (await c.QueryAsync<OpenTask>(new CommandDefinition($"""
-            select t.id, t.process_id, t.node_id, t.name, p.name as process_name, p.securable_id as process_securable, t.created_at, t.due_at, t.assignee_id
+            select t.id, t.process_id, t.node_id, t.name, p.name as process_name, p.securable_id as process_securable, t.created_at, t.due_at, t.assignee_id,
+                   t.instance_id, i.number as instance_number
             from bpm.tasks t join bpm.instances i on i.id = t.instance_id join bpm.processes p on p.id = t.process_id
             where t.status = 'open' and ({scope.Predicate}) and {extraWhere}
             order by t.created_at{(limit is { } n ? $" limit {n}" : "")}

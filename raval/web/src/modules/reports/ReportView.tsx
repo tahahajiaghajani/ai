@@ -1,16 +1,25 @@
-import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Card, Collapse, Dropdown, Select, Space, Spin, Tag, Tooltip, Typography, message } from "antd";
-import { AimOutlined, BulbOutlined, DownloadOutlined, FileExcelOutlined, FileImageOutlined, PrinterOutlined } from "@ant-design/icons";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Alert, Breadcrumb, Button, Card, Collapse, Dropdown, Select, Space, Spin, Tag, Tooltip, Typography, message } from "antd";
+import {
+  AimOutlined, BulbOutlined, CloseOutlined, DownloadOutlined, DownOutlined, FileExcelOutlined, FileImageOutlined, PrinterOutlined, UnorderedListOutlined,
+} from "@ant-design/icons";
+import { useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router";
 import { errorMessage } from "@/app/api";
 import { faNum } from "@/lib/persian";
-import { downloadPost, reportsApi, saveBlob, type ListPage, type NarrativeResult, type PrintFormat, type QueryResult, type ReportOutput, type Visual } from "./api";
+import {
+  downloadPost, reportsApi, saveBlob, type DatasetInfo, type ListPage, type NarrativeResult, type PrintFormat, type QueryResult, type QuerySpec,
+  type ReportOutput, type Visual,
+} from "./api";
+import { catalogQuery, useCatalog } from "./catalog";
+import { drillChoices, drillDown, drillList, drillRows, drillTargetUrl, pointLabel, type DrillChoice, type DrillLevel, type DrillPoint } from "./drill";
 import { CHART_NAMES, measures as measuresOf } from "./format";
-import { listPaging } from "./list";
+import { isList, listPaging } from "./list";
 import { combines, fittingTypes, type ChartSettings } from "./charts/options";
 import { pivotModel } from "./charts/pivot";
 import { snapshotPng } from "./charts/snapshot";
 import { imageAfter, printAfter, usePrintLog } from "./print";
-import { ReportChart, ResultTable } from "./charts/ReportChart";
+import { ReportChart, ResultTable, type OnPoint } from "./charts/ReportChart";
 import { GoalEditor } from "./GoalEditor";
 import { SeriesEditor } from "./SeriesEditor";
 import { measuresKey } from "./visual";
@@ -40,6 +49,213 @@ export function NarrativeBox({ narrative, onPolish, polishing }: { narrative: Na
   );
 }
 
+/** A level a drill opened: its spec and words, the group it is of, the spec it was opened from and its result; `rows`: the
+ * group's rows (the report's own list of them). */
+interface Opened {
+  level: DrillLevel;
+  point: DrillPoint;
+  from: QuerySpec;
+  output: ReportOutput;
+  rows?: boolean;
+}
+
+/**
+ * A report result (`OutputView`) that drills («جزئیات», drill.ts): a click on a group — a chart's mark, a table's row, a pivot's
+ * line or cell, a tile — opens its details grouped by the next level (a finer time bucket, the units under an org unit, the
+ * report's drill path, its next grouping), each level under a breadcrumb back to the whole; a group without a next level offers
+ * its choices. Each level offers its other groupings («به تفکیک …») and its rows («ردیف‌ها»): the form's records or the cases
+ * list with the same rows in its RQL — that list's own row security — in a new tab, else the report's own list of them. A
+ * drilled level is the viewer's own query (exported only where the report may be); `start`: a group to open at once (a
+ * dashboard's widget clicked). Another result starts the drill over.
+ */
+export function ReportView({ output, title, visual, onVisualChange, reportId, height, start }: {
+  output: ReportOutput;
+  title?: string;
+  visual?: Visual;
+  onVisualChange?: (v: Visual) => void;
+  reportId?: string;
+  height?: number;
+  start?: DrillPoint | null;
+}) {
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const [levels, setLevels] = useState<Opened[]>([]);
+  const [picked, setPicked] = useState<DrillPoint | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [root, setRoot] = useState(output);
+  if (root !== output) {
+    setRoot(output);
+    setLevels([]);
+    setPicked(null);
+  }
+  // a level's result that comes back after the report changed is of no level
+  const live = useRef(output);
+  useEffect(() => { live.current = output; }, [output]);
+  const working = useRef(false);
+  const catalog = useCatalog(picked !== null || levels.length > 0 || !!start);
+  const top = levels.length ? levels[levels.length - 1] : undefined;
+  const current = top?.output ?? output;
+  const ds = catalog.data?.datasets.find((d) => d.key === current.spec.dataset);
+
+  const datasetOf = async (key: string): Promise<DatasetInfo | undefined> => {
+    try {
+      return (await qc.fetchQuery(catalogQuery)).datasets.find((d) => d.key === key);
+    } catch {
+      return undefined;
+    }
+  };
+  // one drill at a time; a level is added (or put in place of the current one) only while its report is still the one shown
+  const work = async (job: (stillHere: () => boolean) => Promise<void>) => {
+    if (working.current) return;
+    working.current = true;
+    const at = live.current;
+    setBusy(true);
+    try {
+      await job(() => live.current === at);
+    } catch (e) {
+      message.error(errorMessage(e));
+    } finally {
+      working.current = false;
+      setBusy(false);
+    }
+  };
+  const query = async (spec: QuerySpec): Promise<ReportOutput> => {
+    const o = await reportsApi.query(spec);
+    return { ...o, canExport: output.canExport && o.canExport };
+  };
+  const add = (opened: Opened, replace: boolean) => {
+    setLevels((ls) => (replace ? [...ls.slice(0, -1), opened] : [...ls, opened]));
+    setPicked(null);
+  };
+  const open = (level: DrillLevel, point: DrillPoint, from: QuerySpec, replace = false) =>
+    work(async (stillHere) => {
+      const o = await query(level.spec);
+      if (stillHere()) add({ level, point, from, output: o }, replace);
+    });
+  // a click: the group's next level, else (none, or it failed) its choices
+  const pick = (p: DrillPoint) => {
+    const spec = current.spec;
+    return work(async (stillHere) => {
+      const d = await datasetOf(spec.dataset);
+      const level = d ? drillDown(spec, d, p) : null;
+      if (!stillHere()) return;
+      if (!level) return setPicked(p);
+      try {
+        const o = await query(level.spec);
+        if (stillHere()) add({ level, point: p, from: spec, output: o }, false);
+      } catch (e) {
+        if (stillHere()) setPicked(p);
+        throw e;
+      }
+    });
+  };
+  // a group's rows: the records or cases list that shows them, in a new tab (where the browser refuses one, here), else the
+  // report's own list of them as a level
+  const rows = (spec: QuerySpec, label: string, point: DrillPoint, from: QuerySpec) =>
+    work(async (stillHere) => {
+      const url = drillTargetUrl(await reportsApi.drillThrough(spec));
+      if (url) {
+        if (!window.open(url, "_blank")) navigate(url);
+        return;
+      }
+      const d = await datasetOf(spec.dataset);
+      if (!d) throw new Error(UNAVAILABLE);
+      const list = drillList(spec, d);
+      const o = await query(list);
+      if (stillHere()) add({ level: { spec: list, label, by: "ردیف‌ها", key: "rows" }, point, from, output: o, rows: true }, false);
+    });
+  const back = (n: number) => {
+    setLevels((ls) => ls.slice(0, n));
+    setPicked(null);
+  };
+
+  // a dashboard's widget clicked: its group at once
+  const started = useRef(false);
+  useEffect(() => {
+    if (!start || started.current) return;
+    started.current = true;
+    void pick(start);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [start]);
+
+  const unavailable = catalog.isError || (!!catalog.data && !ds);
+  const menu = (choices: DrillChoice[], go: (c: DrillChoice) => void) => ({
+    items: choices.map((c) => ({ key: c.key, label: c.label })),
+    onClick: ({ key }: { key: string }) => {
+      const c = choices.find((x) => x.key === key);
+      if (c) go(c);
+    },
+  });
+  let bar: ReactNode = null;
+  if (picked) {
+    // a group without a next level (or one that failed): its choices and its rows
+    const choices = ds ? drillChoices(current.spec, ds, picked) : [];
+    const rowsSpec = ds ? drillRows(current.spec, ds, picked) : null;
+    bar = (
+      <div className="rpt-drill-bar no-print">
+        <Tag color="blue">{pointLabel(picked)}</Tag>
+        {unavailable && <Typography.Text type="secondary">{UNAVAILABLE}</Typography.Text>}
+        {choices.length > 0 && (
+          <Dropdown trigger={["click"]} disabled={busy} menu={menu(choices, (c) => open(c.level, picked, current.spec))}>
+            <Button size="small">جزئیات به تفکیک… <DownOutlined /></Button>
+          </Dropdown>
+        )}
+        {rowsSpec && (
+          <Button size="small" icon={<UnorderedListOutlined />} disabled={busy} onClick={() => rows(rowsSpec, pointLabel(picked), picked, current.spec)}>ردیف‌ها</Button>
+        )}
+        <Button size="small" type="text" icon={<CloseOutlined />} aria-label="بستن" onClick={() => setPicked(null)} />
+      </div>
+    );
+  } else if (top && !top.rows) {
+    // a level: its other groupings and its rows
+    const choices = ds ? drillChoices(top.from, ds, top.point).filter((c) => c.key !== top.level.key) : [];
+    bar = (
+      <div className="rpt-drill-bar no-print">
+        {choices.length > 0 ? (
+          <Dropdown trigger={["click"]} disabled={busy} menu={menu(choices, (c) => open(c.level, top.point, top.from, true))}>
+            <Button size="small">به تفکیک {top.level.by} <DownOutlined /></Button>
+          </Dropdown>
+        ) : (
+          <Tag>به تفکیک {top.level.by}</Tag>
+        )}
+        <Button size="small" icon={<UnorderedListOutlined />} disabled={busy} onClick={() => rows(top.level.spec, top.level.label, top.point, top.from)}>ردیف‌ها</Button>
+      </div>
+    );
+  }
+  const crumbs = levels.length > 0 && (
+    <Breadcrumb
+      className="rpt-drill-crumbs"
+      items={[
+        { key: "all", title: <a onClick={() => back(0)}>همه</a> },
+        ...levels.map((l, i) => {
+          const text = l.level.label ? `${l.level.label} · ${l.level.by}` : l.level.by;
+          return { key: String(i), title: i < levels.length - 1 ? <a onClick={() => back(i + 1)}>{text}</a> : text };
+        }),
+      ]}
+    />
+  );
+  // a list (a level of rows among them) has no groups to drill into
+  const drills = !isList(current.spec);
+  return (
+    <OutputView
+      // each level is drawn anew (its own chart type, pages and narrative)
+      key={levels.length}
+      output={current}
+      title={title}
+      visual={top ? { ...visual, type: undefined } : visual}
+      onVisualChange={top ? undefined : onVisualChange}
+      reportId={top ? undefined : reportId}
+      height={height}
+      top={crumbs || bar ? <>{crumbs}{bar}</> : null}
+      onPoint={drills ? (p) => void pick(p) : undefined}
+      loading={busy}
+    />
+  );
+}
+
+/** What a drill says when the report's dataset is not in the person's catalog (or the catalog could not be read). */
+const UNAVAILABLE = "جزئیات این گزارش در دسترس نیست.";
+
 /**
  * A report result: chart (any fitting type), narrative, data table, and exports — a PNG of the whole card as its print
  * shows it (charts/snapshot.ts), PDF through the browser's print, Excel from the server (the saved report's own export,
@@ -48,15 +264,19 @@ export function NarrativeBox({ narrative, onPolish, polishing }: { narrative: Na
  * (`visual.goals`) colour the tiles, the gauge and the table's cells; whoever may change the visual sets them («هدف»). A
  * bar, line or area chart of one grouping draws every measure — two units on two value axes — each as bars or a line
  * («سری‌ها», `visual.series`), unless one measure is chosen. A list («فهرست») is read a page at a time: its table's pager
- * reads the page asked for again (the saved report's run, else the spec's query), and its Excel file has every row.
+ * reads the page asked for again (the saved report's run, else the spec's query), and its Excel file has every row. `top`
+ * opens the card (a drill's breadcrumb and actions), a click on a group goes to `onPoint`, `loading` dims the chart.
  */
-export function ReportView({ output, title, visual, onVisualChange, reportId, height }: {
+function OutputView({ output, title, visual, onVisualChange, reportId, height, top, onPoint, loading }: {
   output: ReportOutput;
   title?: string;
   visual?: Visual;
   onVisualChange?: (v: Visual) => void;
   reportId?: string;
   height?: number;
+  top?: ReactNode;
+  onPoint?: OnPoint;
+  loading?: boolean;
 }) {
   const cardRef = useRef<HTMLDivElement>(null);
   const preferred = visual?.type ?? output.spec.chart ?? output.chart.type;
@@ -209,9 +429,10 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
           </Space>
         }
       >
+        {top}
         {r.warnings?.map((w, i) => <Alert key={i} type="warning" showIcon title={w} style={{ marginBottom: 8 }} />)}
-        <Spin spinning={(needsTotals && !asked) || turning}>
-          <ReportChart result={r} type={type} settings={settings} height={height} onPage={listPaging(r) ? turn : undefined} />
+        <Spin spinning={(needsTotals && !asked) || turning || !!loading}>
+          <ReportChart result={r} type={type} settings={settings} height={height} onPage={listPaging(r) ? turn : undefined} onPoint={onPoint} />
         </Spin>
         <Space size={4} wrap style={{ margin: "8px 0", fontSize: 12 }}>
           {r.period && <Tag>{r.period.label}</Tag>}
@@ -231,7 +452,7 @@ export function ReportView({ output, title, visual, onVisualChange, reportId, he
             style={{ marginTop: 8 }}
             activeKey={tableOpen ? ["t"] : []}
             onChange={(keys) => setTableOpen(keys.includes("t"))}
-            items={[{ key: "t", label: "جدول داده‌ها", children: <ResultTable result={r} goals={visual?.goals} /> }]}
+            items={[{ key: "t", label: "جدول داده‌ها", children: <ResultTable result={r} goals={visual?.goals} onPoint={onPoint} /> }]}
           />
         )}
       </Card>

@@ -69,13 +69,16 @@ export function RecordsPage() {
   const [saveView, setSaveView] = useState(false);
   const [importing, setImporting] = useState(false);
   const [perm, setPerm] = useState(false);
-  // «پیشرفته»: RQL text instead of the search box (the text that ran and its parsed condition, for saved views)
-  const [advanced, setAdvanced] = useState(false);
-  const [rql, setRql] = useState("");
-  const [rqlRun, setRqlRun] = useState<{ text: string; condition: Condition | null } | null>(null);
+  // «پیشرفته»: RQL text instead of the search box (the text that ran and its parsed condition, for saved views); ?rql= opens
+  // with it (a report's drill into its records: the group's rows, under this list's own row security)
+  const linked = params.get("rql");
+  const [advanced, setAdvanced] = useState(!!linked);
+  const [rql, setRql] = useState(linked ?? "");
+  const [rqlRun, setRqlRun] = useState<{ text: string; condition: Condition | null } | null>(linked ? { text: linked, condition: null } : null);
 
-  // the default view when nothing was chosen; a view that no longer exists (deleted here or elsewhere, or a stale
-  // ?view= link) is dropped — the server answers 404 for it and the list would stay empty
+  // the default view when nothing was chosen (nor a ?rql= text: a default view's filter would narrow its rows); a view that
+  // no longer exists (deleted here or elsewhere, or a stale ?view= link) is dropped — the server answers 404 for it and the
+  // list would stay empty
   useEffect(() => {
     if (!views.data) return;
     if (viewId !== undefined && !views.data.some((v) => v.id === viewId)) {
@@ -83,7 +86,7 @@ export function RecordsPage() {
       if (params.has("view")) setParams({});
       return;
     }
-    if (viewId === undefined && !params.has("view")) {
+    if (viewId === undefined && !params.has("view") && !params.has("rql")) {
       const def = views.data.find((v) => v.isDefault);
       if (def) setViewId(def.id);
     }
