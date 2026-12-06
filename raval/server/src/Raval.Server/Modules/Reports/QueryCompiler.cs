@@ -177,6 +177,9 @@ public sealed class ResultColumn
     public string? Format { get; init; }
     public string? Unit { get; init; }
     public bool Masked { get; init; }
+    /// <summary>A column whose field the person reads on some rows only (<see cref="Scope.Withheld"/>: a form's case columns where the
+    /// case is not theirs to see): those rows show its mask, the others its values, which filter and drill like any other.</summary>
+    public bool Withheld { get; init; }
     /// <summary>A list's column of a list field: each row's values in one cell (an array, labelled together).</summary>
     public bool Multi { get; init; }
     /// <summary>A measure shown as its share of the total or its running total (<see cref="MeasureSpec.Window"/>).</summary>
@@ -230,7 +233,10 @@ public static class QueryCompiler
     public const int MaxColumns = 20;
     public static readonly string[] CompareModes = ["previous_period", "previous_year"];
 
-    public static bool Masked(FieldDef f, Scope s) => f.Sensitive && !s.ViewSensitive;
+    /// <summary>Whether a field is masked for the person on every row — sensitive without «دیدن داده‌های حساس», or withheld from every
+    /// row (<see cref="Scope.Withheld"/>: a form's case columns for someone who may see no case) —, so counted only: never filtered,
+    /// bucketed, summed or a time range.</summary>
+    public static bool Masked(FieldDef f, Scope s) => f.Sensitive && !s.ViewSensitive || s.Withheld.TryGetValue(f.Key, out var w) && w.Rows == "false";
 
     /// <summary>
     /// Whether values of a field sensitive on some rows (<see cref="Scope.Secret"/>) decide a spec's result — which rows
@@ -637,7 +643,11 @@ public static class QueryCompiler
         {
             var d = spec.Dimensions[i];
             var f = ds.Field(d.Field)!;
-            var shown = Shown(f, scope, readableOnly);
+            // a field withheld from some rows (a form's case columns, Scope.Withheld) reads as empty on them already (Scope.Read): its
+            // value needs no guard of its own (nor loses its bucket), only its mask is selected apart
+            var withheld = scope.Withheld.GetValueOrDefault(f.Key);
+            var shown = withheld?.Rows ?? Shown(f, scope, readableOnly);
+            var guarded = withheld is null || shown == "false" ? shown : null;
             // a list's row is its record: a list field's values are one cell of it (labelled together), not a row each
             var cell = raw && f.Type == FieldType.Multi;
             string expr, mask;
@@ -645,50 +655,50 @@ public static class QueryCompiler
             {
                 // a row per value shown; a masked list is one mask, however many values it holds (the records list masks a list
                 // whole, RecordSecurity.Mask): only the lists of the rows that show them are unnested
-                if (shown is null)
+                if (guarded is null)
                     joins.Add(f.ArrayIsJsonb ? $"left join lateral {f.ArraySql} mv{i} on true" : $"left join lateral unnest({f.ArraySql}) as mv{i}(v) on true");
-                else if (shown != "false")
-                    joins.Add($"left join lateral (select x.v from {(f.ArrayIsJsonb ? $"{f.ArraySql} x" : $"unnest({f.ArraySql}) as x(v)")} where {shown}) mv{i} on true");
+                else if (guarded != "false")
+                    joins.Add($"left join lateral (select x.v from {(f.ArrayIsJsonb ? $"{f.ArraySql} x" : $"unnest({f.ArraySql}) as x(v)")} where {guarded}) mv{i} on true");
                 expr = $"mv{i}.v";
-                mask = $"(case when cardinality({f.Sql}) > 0 then '{RecordSecurity.MaskAll}' end)";
+                mask = withheld?.Mask ?? $"(case when cardinality({f.Sql}) > 0 then '{RecordSecurity.MaskAll}' end)";
             }
             else if (cell)
             {
                 expr = f.Sql;
-                mask = $"(case when cardinality({f.Sql}) > 0 then '{RecordSecurity.MaskAll}' end)";
+                mask = withheld?.Mask ?? $"(case when cardinality({f.Sql}) > 0 then '{RecordSecurity.MaskAll}' end)";
             }
             else
             {
                 expr = f.Sql;
-                mask = $"rpt.mask(({expr})::text, {scope.MaskStyle(f)})";
+                mask = withheld?.Mask ?? $"rpt.mask(({expr})::text, {scope.MaskStyle(f)})";
                 // the unit directly under the one opened (the unit itself for its own rows), along the unit's path from the root (a
                 // list shows each row's own)
-                if (!raw && d.Under is not null && Guid.TryParse(d.Under, out var under) && f.Type == FieldType.Unit && shown is null)
+                if (!raw && d.Under is not null && Guid.TryParse(d.Under, out var under) && f.Type == FieldType.Unit && guarded is null)
                 {
                     var u = ps.Add(under);
                     expr = $"(select coalesce(ou.path[array_position(ou.path, {u}::uuid) + 1], {u}::uuid) from iam.org_units ou where ou.id::text = ({f.Sql})::text)";
                 }
             }
             // masking wins over a time bucket: a bucket of a masked date would be its value
-            var bucket = shown is null ? d.Bucket : null;
+            var bucket = guarded is null ? d.Bucket : null;
             if (Buckets.IsContinuous(bucket)) alongTime.Add(i);
+            if (bucket is { } b) expr = Buckets.Sql(b, expr);
             if (shown == "false") expr = mask;
             else if (shown is not null)
             {
                 // the rows that show the value keep it as it is (its type, order and labels); the others show the mask, selected
                 // apart and put in its place (ReportEngine) — a masked list has no value joined to it
                 masks.Add(($"(case when {shown} then null else {mask} end)", $"d{i}", i));
-                if (f.Type != FieldType.Multi || cell) expr = $"(case when {shown} then {expr} end)";
+                if (guarded is not null && (f.Type != FieldType.Multi || cell)) expr = $"(case when {shown} then {expr} end)";
             }
-            else if (bucket is { } b) expr = Buckets.Sql(b, expr);
             exprs.Add(expr);
             select.Add($"{expr} as d{i}");
             var type = bucket is not null ? "bucket" : Catalog.TypeName(f.Type == FieldType.Multi ? f.ElementType : f.Type);
             cols.Add(new ResultColumn
             {
                 Key = $"d{i}", Label = DimensionLabel(f, d), Role = "dimension", Type = shown == "false" ? "text" : type, Field = f.Key, Bucket = bucket,
-                Format = bucket is null && f.Type == FieldType.Number ? f.Format : null, Unit = bucket is null ? f.Unit : null, Masked = shown is not null, Def = f,
-                Multi = cell,
+                Format = bucket is null && f.Type == FieldType.Number ? f.Format : null, Unit = bucket is null ? f.Unit : null, Masked = guarded is not null, Def = f,
+                Withheld = withheld is not null && shown != "false", Multi = cell,
             });
         }
         // each measure's aggregate — of the rows its own condition keeps (a filtered aggregate) —, a formula's over theirs

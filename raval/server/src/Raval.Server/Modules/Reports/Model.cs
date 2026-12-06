@@ -71,16 +71,25 @@ public sealed class FieldDef
     /// <summary>Stages a grouping by this field goes through (a funnel draws them in this order): SQL of a number per row whose
     /// average orders the groups — a process step by how long after its case starts it comes. A select's stages are its options.</summary>
     public string? StageSql { get; init; }
+    /// <summary>A column of a row related to the dataset's own (a form's case columns): its name and options read in a question about
+    /// the dataset, but never choose the dataset («درخواست‌های در جریان» stays about process cases).</summary>
+    public bool Related { get; init; }
 
     public bool IsTime => Type == FieldType.Date;
     public bool IsNumeric => Type == FieldType.Number;
 
     /// <summary>The same field read with other SQL (how one person reads it, <see cref="Scope.Read"/>).</summary>
-    public FieldDef ReadAs(string sql, string? arraySql) => new()
+    public FieldDef ReadAs(string sql, string? arraySql) => Copy(sql, arraySql, Related);
+
+    /// <summary>The same field as a column of a related row (<see cref="Related"/>).</summary>
+    public FieldDef OfRelated() => Copy(Sql, ArraySql, related: true);
+
+    private FieldDef Copy(string sql, string? arraySql, bool related) => new()
     {
         Key = Key, Label = Label, Synonyms = Synonyms, Type = Type, Sql = sql, Kind = Kind, Dimension = Dimension, Measure = Measure,
         Filterable = Filterable, Options = Options, Sensitive = Sensitive, Mask = Mask, Format = Format, Unit = Unit, ArraySql = arraySql,
         ArrayIsJsonb = ArrayIsJsonb, ElementType = ElementType, HighCardinality = HighCardinality, Description = Description, StageSql = StageSql,
+        Related = related,
     };
 
     public string? OptionLabel(string? value)
@@ -190,6 +199,14 @@ public sealed class Scope
     /// records of an older version are masked as that version masks them, as in the records list): field key → SQL of the
     /// style ('all' or 'last4') of each row.</summary>
     public IReadOnlyDictionary<string, string> MaskStyles { get; init; } = NoStyles;
+    /// <summary>
+    /// Fields the person reads on some rows only, for a rule of their own rather than sensitivity (a form's case columns: on the
+    /// records whose case they may see, the process module's rule): field key → those rows and the mask the others show. The fields
+    /// read as empty on the other rows (<see cref="Read"/>), so no filter, measure, time range or sort reads them there; a grouping
+    /// or a list shows those rows the mask. Withheld on every row (<see cref="Withholding.Rows"/> "false"), a field is masked
+    /// (<see cref="QueryCompiler.Masked"/>: counted only).
+    /// </summary>
+    public IReadOnlyDictionary<string, Withholding> Withheld { get; init; } = NoWithheld;
 
     /// <summary>Whether the field's values are sensitive on some rows (its own flag, or an older form version's).</summary>
     public bool Secret(FieldDef f) => f.Sensitive || SensitiveKeys.Contains(f.Key);
@@ -199,7 +216,12 @@ public sealed class Scope
 
     public static readonly IReadOnlySet<string> NoFields = new HashSet<string>();
     public static readonly IReadOnlyDictionary<string, string> NoStyles = new Dictionary<string, string>();
+    public static readonly IReadOnlyDictionary<string, Withholding> NoWithheld = new Dictionary<string, Withholding>();
 }
+
+/// <summary>A field read on some rows only (<see cref="Scope.Withheld"/>): SQL of the rows that show its value ("false" for none) and of
+/// what the others show in its place (the mask, null where there is nothing to hide).</summary>
+public sealed record Withholding(string Rows, string Mask);
 
 /// <summary>
 /// Per-request access facts (principals, effective permissions, ACL sets) shared by the scopes of every dataset

@@ -447,7 +447,7 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
 
     // ------------------------------------------------------------------------------------------ labels
     /// <summary>A value of a masked column that is the mask (rpt.mask: no real value starts with its dots).</summary>
-    private static bool IsMask(string s) => s.StartsWith("••••", StringComparison.Ordinal);
+    public static bool IsMask(string s) => s.StartsWith("••••", StringComparison.Ordinal);
 
     /// <summary>Adds dN + "Label" to every row: option labels, people/unit/process names, Jalali bucket names and dates, «بله/خیر»; a
     /// list's cell of a list field, its values' labels together. A masked column keeps the mask; the values it shows on rows the
@@ -464,9 +464,11 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
         {
             var f = c.Def;
             var type = f is null ? FieldType.Text : f.Type == FieldType.Multi ? f.ElementType : f.Type;
+            // a column masked on some rows: those rows show the mask as it is
+            var masks = c.Masked || c.Withheld;
             Dictionary<string, string>? names = null;
             if (c.Bucket is null && type is FieldType.User or FieldType.Unit or FieldType.Group or FieldType.Process or FieldType.Library or FieldType.Workspace)
-                names = await Names(type, rows.SelectMany(r => Values(r[c.Key])).Where(x => !(c.Masked && IsMask(x))), ct);
+                names = await Names(type, rows.SelectMany(r => Values(r[c.Key])).Where(x => !(masks && IsMask(x))), ct);
             string One(string s) =>
                 type == FieldType.Bool ? (s == "true" ? "بله" : s == "false" ? "خیر" : s)
                 : names is not null ? names.GetValueOrDefault(s.ToLowerInvariant()) ?? s
@@ -478,11 +480,11 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
                 string label;
                 if (v is null) label = Empty;
                 else if (v is JsonArray values) label = values.Count == 0 ? Empty : string.Join("، ", values.Select(x => x is null ? Empty : One(ConditionStr(x))));
-                else if (c.Bucket is { } b) label = Buckets.KeyLabel(b, ScalarOf(v));
+                else if (c.Bucket is { } b) label = masks && v is JsonValue mv && IsMask(ConditionStr(mv)) ? ConditionStr(mv) : Buckets.KeyLabel(b, ScalarOf(v));
                 else
                 {
                     var s = ConditionStr(v);
-                    label = c.Masked && (IsMask(s) || s.Length == 0) ? s : One(s);
+                    label = masks && (IsMask(s) || s.Length == 0) ? s : One(s);
                 }
                 r[c.Key + "Label"] = label;
             }

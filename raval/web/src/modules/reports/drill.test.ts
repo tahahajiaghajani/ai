@@ -184,6 +184,22 @@ describe("a click on a group", () => {
     expect(pointOf(two, "bar", { componentType: "legend", name: "مسکن" })).toBeNull();
   });
 
+  it("of a column withheld on some rows (a form's case columns) is its values', never its mask's", () => {
+    const withCases: DatasetInfo = { ...ds, fields: [...ds.fields, field("caseStatus", "وضعیت پرونده", "select")] };
+    const status = dim(0, "caseStatus", "وضعیت پرونده", { withheld: true });
+    const cases = result([status, count], [
+      { d0: "active", d0Label: "در جریان", m0: 2 },
+      { d0: "••••••", d0Label: "••••••", m0: 3 }, // the cases this reader may not see
+      { d0: null, d0Label: "(خالی)", m0: 1 }, // records without a case
+    ]);
+    const s = spec({ dimensions: [{ field: "caseStatus" }] });
+    const p = rowPoint(cases, cases.rows[0])!;
+    expect(drillChoices(s, withCases, p)[0].level.spec.filters).toEqual({ field: "caseStatus", op: "eq", value: "active" });
+    expect(rowPoint(cases, cases.rows[1])).toBeNull();
+    expect(pointOf(cases, "pie", { componentType: "series", dataIndex: 1, name: "••••••" })).toBeNull();
+    expect(drillChoices(s, withCases, rowPoint(cases, cases.rows[2])!)[0].level.spec.filters).toEqual({ field: "caseStatus", op: "empty" });
+  });
+
   it("past a chart's seventh series or slice is «سایر»: the category only, or nothing", () => {
     const many = result([dim(0, "branch", "شعبه"), dim(1, "loanType", "نوع وام"), count],
       Array.from({ length: 9 }, (_, i) => ({ d0: "thr", d0Label: "تهران", d1: `t${i}`, d1Label: `نوع ${i}`, m0: 9 - i })));

@@ -65,10 +65,15 @@ function distinct(values: unknown[]): unknown[] {
   return [...seen.values()];
 }
 
-/** A grouping's cell for the rows a mark stands for; none for «سایر», a masked grouping or a bucket that is no period. */
+/** A mask in a value's place (the server's rpt.mask and RecordSecurity.MaskAll): no real value starts with its dots. */
+const isMask = (value: unknown) => typeof value === "string" && value.startsWith("••••");
+
+/** A grouping's cell for the rows a mark stands for; none for «سایر», a masked grouping or value, or a bucket that is no period. */
 function cellOf(column: ResultColumn | undefined, rows: Row[]): DrillCell | null {
   const own = rows.filter((r) => !r.isOther);
   if (!column || !own.length || column.masked || !column.field || !/^d\d+$/.test(column.key)) return null;
+  // a column withheld on some rows (a form's case columns): its values drill, its mask is no value
+  if (column.withheld && own.some((r) => isMask(r[column.key]))) return null;
   if (column.bucket && !PERIODS.includes(column.bucket)) return null;
   return {
     index: Number(column.key.slice(1)), field: column.field, bucket: column.bucket ?? null,

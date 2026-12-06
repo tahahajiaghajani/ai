@@ -389,7 +389,9 @@ public static partial class NlParser
     /// <summary>Words that name records in general («درخواست»): as a dataset's name they are weak unless they are its own noun.</summary>
     private static readonly HashSet<string> GenericNouns = ["درخواست", "پرسشنامه", "فرم", "فهرست", "لیست", "گزارش", "اطلاعات", "سامانه", "ثبت"];
 
-    private static IEnumerable<Phrase> DatasetVocab(DatasetDef ds, bool viewSensitive)
+    /// <param name="choosing">for choosing the dataset: without the columns of related rows (a form's case columns), whose words are not
+    /// the dataset's own</param>
+    private static IEnumerable<Phrase> DatasetVocab(DatasetDef ds, bool viewSensitive, bool choosing = false)
     {
         var noun = Tokens(ds.Noun).FirstOrDefault();
         foreach (var s in ds.Synonyms.Append(ds.Label).Append(ds.Noun).Distinct())
@@ -397,6 +399,7 @@ public static partial class NlParser
                 yield return ph with { Payload = new DatasetName(ds, ph.Stems.Length == 1 && GenericNouns.Contains(ph.Stems[0]) && ph.Stems[0] != noun) };
         foreach (var f in ds.Fields)
         {
+            if (choosing && f.Related) continue;
             if (f.Sensitive && !viewSensitive)
             {
                 // known by name only, so that the answer can say it is confidential (its words are not read as anything else)
@@ -440,7 +443,7 @@ public static partial class NlParser
         {
             // time, grouping, comparison and chart words are no field names («به تفکیک ماه»), unless a longer name holds them
             // («در جریان» of process cases, not the chart word «جریان»): longest first, as the parser reads the question
-            var hits = Select(Find(toks, Generic.Where(p => p.Kind is K.Time or K.Bucket or K.Compare or K.Chart).Concat(DatasetVocab(ds, scope.ViewSensitive))),
+            var hits = Select(Find(toks, Generic.Where(p => p.Kind is K.Time or K.Bucket or K.Compare or K.Chart).Concat(DatasetVocab(ds, scope.ViewSensitive, choosing: true))),
                 new bool[toks.Count]);
             var name = hits.Where(x => x.Kind == K.Dataset).Select(x => x.Len * (((DatasetName)x.Payload!).Weak ? 2.0 : 3.0)).DefaultIfEmpty(0).Max();
             var evidence = hits.Where(x => x.Kind is K.Field or K.Option or K.Restricted).Sum(x => x.Len);

@@ -122,6 +122,9 @@ export interface ResultColumn {
   format?: string | null;
   unit?: string | null;
   masked: boolean;
+  /** a column the reader reads on some rows only (a form's case columns where the case is not theirs to see): those rows show the
+   * mask, the others its values, which filter and drill like any other */
+  withheld?: boolean;
   /** a list's column of a list field: each row's values in one cell (an array; its label holds them all) */
   multi?: boolean;
   /** a measure shown as its share of the total or its running total */

@@ -35,7 +35,8 @@ public sealed record SchemaField(string Key, string Label, string Type, bool Sen
 /// form's row access (all rows or the row filters of the assignments granting "view"), the "own items" setting,
 /// the submitter's own records, and records with unique permissions by their own ACL and its row filters. Fields
 /// read as the records list shows them: the current version's field access and sensitivity, the older versions'
-/// on their own records (RecordSecurity.Guard), and a record's own ACL for its sensitive values.
+/// on their own records (RecordSecurity.Guard), and a record's own ACL for its sensitive values. The columns of a record's case
+/// (<see cref="CaseFields"/>) follow the process module's rule instead: masked where the case is not the reader's to see.
 /// </summary>
 public static class FormDatasets
 {
@@ -206,6 +207,13 @@ public static class FormDatasets
         if (words.Length >= 2 && GenericLead.Contains(words[0])) synonyms.Add(string.Join(' ', words[1..]));
         if (NlParser.Tokens(bare) is { Length: >= 2 } stems && RecordNouns.Contains(stems[0])) synonyms.Add(stems[0]);
         var measure = fields.FirstOrDefault(f => f.Format == "currency") ?? fields.FirstOrDefault(f => f.Measure && !f.Key.StartsWith('_'));
+        var caseKeys = new HashSet<string>(StringComparer.Ordinal);
+        fields.AddRange(CaseFields(name =>
+        {
+            var key = Sys(name);
+            caseKeys.Add(key);
+            return key;
+        }));
         // row filters resolve against the forms module's own reading of the schema
         var parsed = FormsSchema.Parse(form.Schema ?? new JsonObject());
         return new DatasetDef
@@ -213,12 +221,71 @@ public static class FormDatasets
             Key = KeyOf(form.Key), Label = title, Noun = bare, Group = "form",
             Description = $"رکوردهای فرم «{form.Title}» (نسخهٔ {form.CurrentVersion}).",
             Synonyms = [.. synonyms.Distinct()],
-            From = "forms.records r",
+            From = WithCase,
             Fields = fields, DefaultTime = createdAt, MeField = createdBy, UnitField = orgUnit, DefaultMeasureField = measure?.Key, ListFields = listFields,
             SecurableId = form.SecurableId, WorkspaceId = form.WorkspaceId, FormId = form.Id, FormVersion = form.CurrentVersion, RqlNames = rqlNames,
-            ScopeOf = (sc, ds, ct) => RecordScope(sc, form, parsed, masks, ct),
+            ScopeOf = (sc, ds, ct) => RecordScope(sc, form, parsed, masks, caseKeys, ct),
         };
     }
+
+    /// <summary>The records with their case (<c>process_instance_id</c>: the case the record was saved in) as <c>i</c>, the alias the
+    /// process module's rule reads (<see cref="ProcessScope"/>). One case at most per record: a report that reads no case column leaves
+    /// the join out (PostgreSQL removes an outer join to a unique key nothing reads).</summary>
+    private const string WithCase = "forms.records r left join bpm.instances i on i.id = r.process_instance_id";
+
+    /// <summary>
+    /// The columns of a record's case, as the cases dataset reads them (empty on a record without one): its number, status, current
+    /// steps (its open or waiting tasks, a case in parallel steps in each), start and end, duration, whether it is overdue, its due
+    /// state and whether it ended on time. <paramref name="key"/> names each (a schema field of the same key keeps it). Who may not
+    /// see a case reads them masked on its record (<see cref="CaseReading"/>). They are the case's (<see cref="FieldDef.Related"/>): a
+    /// question does not choose the form by them.
+    /// </summary>
+    private static IEnumerable<FieldDef> CaseFields(Func<string, string> key) => new List<FieldDef>
+    {
+        Text(key("caseNumber"), "شمارهٔ پرونده", "i.number", ["شماره پرونده"], hc: true),
+        Select(key("caseStatus"), "وضعیت پرونده", "i.status", InstanceStatus, ["وضعیت فرایند"]),
+        new FieldDef
+        {
+            Key = key("caseStep"), Label = "مرحلهٔ جاری پرونده", Type = FieldType.Multi, ElementType = FieldType.Text, Kind = FieldKind.TextArray,
+            Sql = "array(select distinct t.name from bpm.tasks t where t.instance_id = i.id and t.status in ('open', 'waiting') order by 1)",
+            ArraySql = "(select distinct t.name as v from bpm.tasks t where t.instance_id = i.id and t.status in ('open', 'waiting'))",
+            Synonyms = ["مرحله پرونده", "مرحله جاری", "گام جاری پرونده"],
+        },
+        Date(key("caseStartedAt"), "شروع پرونده", "i.started_at", ["تاریخ شروع پرونده"]),
+        Date(key("caseEndedAt"), "پایان پرونده", "i.ended_at", ["تاریخ پایان پرونده"]),
+        Num(key("caseDurationHours"), "مدت پرونده", "case when i.ended_at is not null then extract(epoch from (i.ended_at - i.started_at)) / 3600.0 end", "hours", "ساعت",
+            ["مدت رسیدگی پرونده", "زمان رسیدگی پرونده"]),
+        Bool(key("caseOverdue"), "تأخیر پرونده", "(case when i.id is not null then i.due_at is not null and coalesce(i.ended_at, now()) > i.due_at end)",
+            ["پرونده معوق", "پرونده دارای تاخیر"]),
+        Select(key("caseSlaStatus"), "وضعیت موعد پرونده", "i.sla_status", SlaStatus),
+        Num(key("caseSlaMet"), "پایان به‌موقع پرونده", "case when i.due_at is null or i.ended_at is null then null when i.ended_at <= i.due_at then 1 else 0 end", "percent",
+            syn: ["رعایت موعد پرونده"]),
+    }.Select(f => f.OfRelated());
+
+    /// <summary>What the person reads of a record's case columns in place of their values where the case is not theirs to see.</summary>
+    private const string CaseMask = $"(case when i.id is not null then '{RecordSecurity.MaskAll}' end)";
+
+    /// <summary>
+    /// How the person reads a record's case columns: on the records whose case they may see — the process module's rule, as the cases
+    /// dataset reads it (<see cref="ProcessScope"/>: monitoring the process, the case's own permissions, taking part in it) —, masked on
+    /// the others, whatever they may read of the record (<see cref="Scope.Withheld"/>). Null when they see every case.
+    /// </summary>
+    private static async Task<(Func<FieldDef, FieldDef> Read, IReadOnlyDictionary<string, Withholding> Withheld)?> CaseReading(ScopeContext sc,
+        IReadOnlySet<string> keys, SqlParams ps, CancellationToken ct)
+    {
+        var cases = await sc.Memo("process-scope", () => ProcessScope(sc, ct));
+        if (cases.Visible && cases.Predicate == "true") return null;
+        ps.Merge(cases.Args);
+        var seen = cases.Visible ? $"(i.id is not null and ({cases.Predicate}))" : "false";
+        var withheld = new Withholding(seen, CaseMask);
+        FieldDef Read(FieldDef f) => !keys.Contains(f.Key) ? f
+            : f.ReadAs($"(case when {seen} then {f.Sql} end)", f.ArraySql is null ? null : $"(select w.v from {f.ArraySql} w where {seen})");
+        return (Read, keys.ToDictionary(k => k, _ => withheld, StringComparer.Ordinal));
+    }
+
+    /// <summary>Both readings of a field, either when the other is none.</summary>
+    private static Func<FieldDef, FieldDef>? Both(Func<FieldDef, FieldDef>? first, Func<FieldDef, FieldDef>? then) =>
+        first is null ? then : then is null ? first : f => then(first(f));
 
     private static readonly HashSet<string> GenericLead = ["درخواست", "فرم", "ثبت", "فهرست", "لیست", "پرونده", "گزارش", "اطلاعات", "سامانه", "پرسشنامه"];
 
@@ -258,7 +325,8 @@ public static class FormDatasets
     /// own permissions decide whether its sensitive values are read (<see cref="SensitiveRows"/>), and a masked value is
     /// masked as its record's version masks it (<see cref="VersionMasks"/>) — as the records list.
     /// </summary>
-    private static async Task<Scope> RecordScope(ScopeContext sc, FormRow form, FormsSchema schema, VersionMasks masks, CancellationToken ct)
+    private static async Task<Scope> RecordScope(ScopeContext sc, FormRow form, FormsSchema schema, VersionMasks masks, IReadOnlySet<string> caseKeys,
+        CancellationToken ct)
     {
         var ps = new SqlParams("sf");
         var basePredicate = $"r.form_id = {ps.Add(form.Id)} and r.deleted_at is null and r.status <> 'draft'";
@@ -267,10 +335,12 @@ public static class FormDatasets
         if (await sc.SeesEverything(ct))
         {
             var (everyRead, everySecret) = await Versions(sc, form, schema, canSensitive: true, ct);
+            // insights for every reader of the form count no case with permissions of its own (ProcessScope)
+            var everyCase = await CaseReading(sc, caseKeys, ps, ct);
             return new Scope
             {
                 Predicate = sc.ContainerOnly ? $"{basePredicate} and {RecordInherits}" : basePredicate, Args = ps.Values, ViewSensitive = true, HiddenFields = hidden,
-                Read = everyRead, SensitiveKeys = everySecret,
+                Read = Both(everyRead, everyCase?.Read), SensitiveKeys = everySecret, Withheld = everyCase?.Withheld ?? Scope.NoWithheld,
             };
         }
         var p = await sc.Principals(ct);
@@ -299,6 +369,7 @@ public static class FormDatasets
         var canSensitive = eff.Has(Perm.ViewSensitive);
         var (reading, secret) = await Versions(sc, form, schema, canSensitive, ct);
         var sensitiveRows = await SensitiveRows(sc, readAcls, canSensitive, ps, ct);
+        var cases = await CaseReading(sc, caseKeys, ps, ct);
         return new Scope
         {
             Predicate = $"{basePredicate} and ({string.Join(" or ", parts)})",
@@ -306,7 +377,8 @@ public static class FormDatasets
             ViewSensitive = canSensitive,
             CanExport = eff.Has(Perm.ExportData),
             HiddenFields = hidden,
-            Read = reading,
+            Read = Both(reading, cases?.Read),
+            Withheld = cases?.Withheld ?? Scope.NoWithheld,
             SensitiveRows = sensitiveRows,
             SensitiveKeys = secret,
             // values are masked for them on some rows

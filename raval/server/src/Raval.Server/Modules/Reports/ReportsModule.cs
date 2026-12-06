@@ -119,7 +119,9 @@ public sealed class ReportsModule : IModule
                 return Results.Ok(f.Options.Where(o => term.Length == 0 || PersianText.Normalize(o.Label).Contains(term)).Select(o => new { o.Value, o.Label }));
             var spec = new QuerySpec { Dataset = ds.Key, Dimensions = [new DimensionSpec { Field = f.Key }], Measures = [new MeasureSpec { Agg = "count" }], Limit = 300 };
             var r = await engine.Run(sc, spec, ct);
-            return Results.Ok(r.Rows.Where(x => x["d0"] is not null)
+            // a field withheld from some rows (a form's case columns) shows them its mask: no value to pick
+            var withheld = r.Columns.Count > 0 && r.Columns[0].Withheld;
+            return Results.Ok(r.Rows.Where(x => x["d0"] is not null && !(withheld && ReportEngine.IsMask(x["d0"]!.ToString())))
                 .Select(x => new { value = x["d0"]!.ToString(), label = x["d0Label"]?.ToString(), count = x["m0"]?.GetValue<long>() })
                 .Where(x => term.Length == 0 || PersianText.Normalize(x.label).Contains(term)).Take(100));
         });

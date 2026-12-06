@@ -95,7 +95,7 @@ public sealed class Catalog(Db db, IServiceScopeFactory scopes, ILogger<Catalog>
 
     public static object DescribeField(FieldDef f, Scope scope)
     {
-        var masked = f.Sensitive && !scope.ViewSensitive;
+        var masked = QueryCompiler.Masked(f, scope);
         return new
         {
             f.Key, f.Label, type = TypeName(f.Type), elementType = f.Type == FieldType.Multi ? TypeName(f.ElementType) : null,

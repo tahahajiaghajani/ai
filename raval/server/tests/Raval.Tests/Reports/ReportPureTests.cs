@@ -268,6 +268,19 @@ public class ReportPureTests
         Assert.Equal("instances", NlParser.ChooseDataset(q, [.. SystemDatasets.All.Select(d => (d, Full))])!.Value.Dataset.Key);
     }
 
+    [Fact]
+    public void ANamedFormReadsItsCasesWordsThatNeverChooseIt()
+    {
+        // «در جریان» and «مرحلهٔ جاری پرونده» are words of the loan request's case: once the form is named they are its case columns
+        // (above, the same words without its name still choose the cases)
+        var p = Parse("تعداد درخواست‌های وام در جریان به تفکیک مرحله جاری پرونده");
+        Assert.Equal(ReportSeed.Dataset, p.Spec!.Dataset);
+        Assert.Equal("active", Filter(p.Spec, "caseStatus")?["value"]?.ToString());
+        Assert.Equal("caseStep", p.Spec.Dimensions.Single().Field);
+        Assert.True(Loan.Fields.Where(f => f.Key.StartsWith("case", StringComparison.Ordinal)).All(f => f.Related));
+        Assert.DoesNotContain(Loan.Fields, f => f.Related && !f.Key.StartsWith("case", StringComparison.Ordinal));
+    }
+
     private static readonly DatasetDef LoanWithIncome = FormDatasets.Build(new FormRow
     {
         Id = Guid.NewGuid(), Key = "loan2", Title = "درخواست وام", Status = "published", WorkspaceId = Guid.NewGuid(), SecurableId = Guid.NewGuid(),

@@ -291,6 +291,16 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   the form schema via `IFormRecords.Fields` or by reading `forms.form_versions` directly: types → dimension/
   measure, select options → labels). Every dataset defines its **row security** (forms: `AccessService.Rows` +
   row filters + item ACLs; processes: monitor permission or participation) and masks sensitive fields.
+- **A form's case columns:** each form dataset reads the case its record was saved in (`left join bpm.instances i on
+  i.id = r.process_instance_id`, left out of a query that reads none of them): «شمارهٔ پرونده», «وضعیت پرونده»,
+  «مرحلهٔ جاری پرونده» (its open or waiting tasks, a list field), «شروع/پایان پرونده», «مدت پرونده» (hours), «تأخیر
+  پرونده», «وضعیت موعد پرونده», «پایان به‌موقع پرونده» (0/1, averaged as a share) — keys `caseNumber` … `caseSlaMet`
+  (`_case…` when a schema field has the name). They follow the process module's rule, not the record's: on a record whose
+  case the viewer may not see (`ProcessScope`: monitoring, the case's own ACL, taking part) they read as empty in
+  filters, measures, time ranges and sorts and show «••••••» in groupings, lists and exports (`Scope.Withheld`;
+  result columns say `withheld`, only their real values drill, and a filter's value list leaves the mask out). Their
+  words never choose the form in a question (`FieldDef.Related`): «درخواست‌های در جریان» stays about cases,
+  «درخواست‌های وام در جریان» is the form's records whose case is active.
 - **Query spec** (JSON): `{dataset, dimensions:[{field, bucket?: day|week|jalali_month|jalali_quarter|jalali_year|hour}],
   measures:[{field?, agg: count|count_distinct|sum|avg|min|max|median|p90|formula, filter?, window?, formula?,
   format?}], filters: Condition, having?: Condition on m0…,
