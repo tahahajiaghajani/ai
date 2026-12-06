@@ -15,6 +15,7 @@ import { api, ApiError, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
+import { useFormContext } from "@/components/forms/context";
 import { flattenFields, type Component, type ContainerType, type FieldType, type FormSchema, type FormSettings } from "@/components/forms/schema";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
@@ -282,12 +283,14 @@ function DesignerPermissions({ formId, securableId, title, onClose }: { formId: 
 function Preview({ schema, formId }: { schema: FormSchema; formId: string }) {
   const [data, setData] = useState<Record<string, any>>({});
   const [errors, setErrors] = useState<FormErrors>({});
+  const [round, setRound] = useState(0);
+  const { context } = useFormContext(schema);
   return (
     <div style={{ maxHeight: "calc(100vh - 240px)", overflow: "auto", padding: 4 }}>
-      <FormRenderer schema={schema} value={data} onChange={setData} errors={errors} formId={formId} version="draft" />
+      <FormRenderer key={round} schema={schema} value={data} onChange={setData} errors={errors} formId={formId} version="draft" newRecord />
       <Space>
-        <Button type="primary" onClick={() => { const e = validateForm(schema, data); setErrors(e); if (!Object.keys(e).length) message.success("داده‌ها معتبرند."); }}>بررسی اعتبار</Button>
-        <Button onClick={() => { setData({}); setErrors({}); }}>پاک کردن</Button>
+        <Button type="primary" onClick={() => { const e = validateForm(schema, data, undefined, { context }); setErrors(e); if (!Object.keys(e).length) message.success("داده‌ها معتبرند."); }}>بررسی اعتبار</Button>
+        <Button onClick={() => { setData({}); setErrors({}); setRound((n) => n + 1); }}>پاک کردن</Button>
       </Space>
       {Object.keys(data).length > 0 && <pre className="ltr" style={{ fontSize: 11, background: "#fafafa", padding: 8, marginTop: 12, maxHeight: 200, overflow: "auto" }}>{JSON.stringify(data, null, 2)}</pre>}
     </div>
@@ -397,6 +400,17 @@ function SettingsDrawer({ open, onClose, formId, schema, onChange, form, onMeta 
       <ChecksEditor schema={schema} formKey={form.key} value={st.checks ?? []} onChange={(checks) => set({ checks })} />
       <Typography.Title level={5} style={{ marginTop: 24 }}>استعلام از سامانه‌های دیگر</Typography.Title>
       <InquiriesEditor schema={schema} value={st.inquiries ?? []} onChange={(inquiries) => set({ inquiries })} />
+      <Typography.Title level={5} style={{ marginTop: 24 }}>رکوردهای نسخه‌های پیشین</Typography.Title>
+      <Space orientation="vertical">
+        <Checkbox checked={st.upgrade?.drafts !== false}
+          onChange={(e) => set({ upgrade: { ...st.upgrade, drafts: e.target.checked ? undefined : false } })}>
+          پیش‌نویس با ذخیره یا ثبت به نسخهٔ فعلی منتقل شود
+        </Checkbox>
+        <Checkbox checked={st.upgrade?.edits ?? form.kind === "list"}
+          onChange={(e) => set({ upgrade: { ...st.upgrade, edits: e.target.checked === (form.kind === "list") ? undefined : e.target.checked } })}>
+          ویرایش رکورد آن را به نسخهٔ فعلی منتقل کند
+        </Checkbox>
+      </Space>
       {(indexes.data?.length ?? 0) > 0 && (
         <>
           <Typography.Title level={5} style={{ marginTop: 24 }}>نمایه‌ها</Typography.Title>

@@ -154,9 +154,10 @@ export function ActivityStream({ formId, recordId, view }: { formId: string; rec
 
 const HISTORY_LABEL: Record<string, string> = {
   create: "ثبت", update: "ویرایش", status: "تغییر وضعیت", delete: "حذف", restore: "بازگردانی", attach: "پیوست فایل", detach: "برداشتن پیوست",
+  upgrade: "انتقال به نسخهٔ تازهٔ فرم",
 };
 const HISTORY_COLOR: Record<string, string> = {
-  create: "green", update: "blue", status: "purple", delete: "red", restore: "orange", attach: "cyan", detach: "gray",
+  create: "green", update: "blue", status: "purple", delete: "red", restore: "orange", attach: "cyan", detach: "gray", upgrade: "geekblue",
 };
 
 function colorOf(i: ActivityItem): string {

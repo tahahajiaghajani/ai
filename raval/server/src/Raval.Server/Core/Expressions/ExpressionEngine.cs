@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using Jint;
 using Jint.Native;
 using Jint.Runtime;
+using Jint.Runtime.Interop;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 
@@ -17,7 +18,8 @@ namespace Raval.Core.Expressions;
 /// the browser and on the server, which always re-checks.
 /// Helpers: sum avg min max count sumOf avgOf minOf maxOf round abs len upper lower trim contains startsWith isEmpty coalesce iif
 /// today now addDays diffDays jalali toNumber toText faDigits enDigits
-/// validNationalCode validLegalId validSheba validCard validMobile validPostalCode lookupValue.
+/// validNationalCode validLegalId validSheba validCard validMobile validPostalCode lookupValue;
+/// and the context's (<see cref="ExprContext"/>): currentUser currentUnit hasRole age (today reads it too).
 /// </summary>
 public sealed class ExpressionEngine
 {
@@ -150,6 +152,7 @@ public sealed class ExpressionEngine
         // the calendar of the server, SQL and the browser.
         engine.Global.Delete("Intl");
         Helpers(engine);
+        ContextHelpers(engine);
         return engine;
     }
 
@@ -187,6 +190,15 @@ public sealed class ExpressionEngine
     /// empty field that is not text-like, a member of a missing object — are no text, not the words "null" and "undefined".</summary>
     private static string Text(JsValue? v) => Missing(v) ? "" : JsString(v);
 
+    /// <summary>The browser's isBlank: null, undefined, text of spaces only, an empty list.</summary>
+    private static bool Blank(JsValue? v) => Missing(v) || (v!.IsString() && v.AsString().Trim().Length == 0) || (v.IsArray() && v.AsArray().Length == 0);
+
+    /// <summary>A helper that takes any number of arguments, as the browser's (...a): sum(a, b, c) or sum(list). A delegate
+    /// taking JsValue[] would not do: Jint converts the first argument to the array and drops the others (sum(1, 2) failed,
+    /// coalesce(null, x) and sum() threw).</summary>
+    private static void Variadic(Engine e, string name, Func<JsValue[], JsValue> helper) =>
+        e.SetValue(name, new ClrFunction(e, name, (_, args) => helper(args)));
+
     private static void Helpers(Engine e)
     {
         static double Num(JsValue? v) => v is null ? 0 : v.IsNumber() ? v.AsNumber()
@@ -194,11 +206,11 @@ public sealed class ExpressionEngine
             : v.IsBoolean() ? (v.AsBoolean() ? 1 : 0) : 0;
         static IEnumerable<JsValue> Items(JsValue[] args) => args.Length == 1 && args[0] is { } a && a.IsArray() ? a.AsArray() : args.Where(x => x is not null);
 
-        e.SetValue("sum", new Func<JsValue[], double>(a => Items(a).Sum(Num)));
-        e.SetValue("avg", new Func<JsValue[], double>(a => Items(a).Select(Num).DefaultIfEmpty(0).Average()));
-        e.SetValue("min", new Func<JsValue[], double>(a => Items(a).Select(Num).DefaultIfEmpty(0).Min()));
-        e.SetValue("max", new Func<JsValue[], double>(a => Items(a).Select(Num).DefaultIfEmpty(0).Max()));
-        e.SetValue("count", new Func<JsValue[], double>(a => Items(a).Count(x => !x.IsNull() && !x.IsUndefined() && !(x.IsString() && x.AsString() == ""))));
+        Variadic(e, "sum", a => Items(a).Sum(Num));
+        Variadic(e, "avg", a => Items(a).Select(Num).DefaultIfEmpty(0).Average());
+        Variadic(e, "min", a => Items(a).Select(Num).DefaultIfEmpty(0).Min());
+        Variadic(e, "max", a => Items(a).Select(Num).DefaultIfEmpty(0).Max());
+        Variadic(e, "count", a => Items(a).Count(x => !Blank(x)));
         // grid columns: sumOf(items, 'amount') over an array of row objects
         static IEnumerable<double> Column(JsValue? rows, JsValue? key)
         {
@@ -225,10 +237,9 @@ public sealed class ExpressionEngine
             : PersianText.Normalize(Text(h)).Contains(PersianText.Normalize(Text(n)), StringComparison.Ordinal)));
         e.SetValue("startsWith", new Func<JsValue, JsValue, bool>((h, n) => PersianText.Normalize(Text(h)).StartsWith(PersianText.Normalize(Text(n)), StringComparison.Ordinal)));
         e.SetValue("isEmpty", new Func<JsValue, bool>(v => Missing(v) || (v.IsString() && v.AsString().Trim() == "") || (v.IsArray() && v.AsArray().Length == 0)));
-        e.SetValue("coalesce", new Func<JsValue[], JsValue>(a => a.FirstOrDefault(x => !x.IsNull() && !x.IsUndefined() && !(x.IsString() && x.AsString() == "")) ?? JsValue.Null));
+        Variadic(e, "coalesce", a => a.FirstOrDefault(x => !Blank(x)) ?? JsValue.Null);
         e.SetValue("iif", new Func<JsValue, JsValue, JsValue, JsValue>((c, a, b) => !Missing(c) && TypeConverter.ToBoolean(c) ? a ?? JsValue.Undefined : b ?? JsValue.Undefined));
-        // invariant: a fa-IR culture would write the days with .NET's PersianCalendar
-        e.SetValue("today", new Func<string>(() => Jalali.ToTehran(DateTime.UtcNow).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)));
+        // today: ContextHelpers (the context's day)
         e.SetValue("now", new Func<string>(() => DateTime.UtcNow.ToString("O")));
         // dates on Tehran's wall clock (DateValue), as web/src/lib/expr.ts reads them: a date stays a date, a time moves by
         // Tehran days and keeps its Tehran time of day, and is written back as the instant it then is (UTC, milliseconds)
@@ -270,6 +281,38 @@ public sealed class ExpressionEngine
     }
 
     /// <summary>
+    /// The helpers that read the context a form expression runs in (<see cref="ExprContext"/>: the variables $me, $myUnit,
+    /// $myRoles and $today the caller passes; web/src/lib/expr.ts reads its copy of them the same way): currentUser() and
+    /// currentUnit() are the person and their unit (null without them), hasRole(code…) whether the person holds any of the
+    /// roles (codes, or one list of them), today() the context's day — Tehran's today without one, written with invariant
+    /// digits (a fa-IR culture would write the days with .NET's PersianCalendar) — and age(date[, at]) the whole Jalali years
+    /// from date to at (default today()): a birthday counts on its Jalali day; null when either is no date.
+    /// </summary>
+    private static void ContextHelpers(Engine e)
+    {
+        JsValue Var(string name) => e.GetValue(name);
+        string Today() => Text(Var(ExprContext.TodayVar)) is { Length: > 0 } day ? day : ExprContext.TodayText(DateTime.UtcNow);
+        e.SetValue("currentUser", new Func<JsValue>(() => Var(ExprContext.MeVar) is var me && !Missing(me) ? me : JsValue.Null));
+        e.SetValue("currentUnit", new Func<JsValue>(() => Var(ExprContext.UnitVar) is var unit && !Missing(unit) ? unit : JsValue.Null));
+        Variadic(e, "hasRole", codes =>
+        {
+            var roles = Var(ExprContext.RolesVar);
+            if (Missing(roles) || !roles.IsArray()) return false;
+            var held = roles.AsArray().Select(JsString).ToHashSet(StringComparer.Ordinal);
+            IEnumerable<JsValue> asked = codes.Length == 1 && codes[0] is { } list && list.IsArray() ? list.AsArray() : codes;
+            return asked.Any(c => !Missing(c) && held.Contains(JsString(c)));
+        });
+        e.SetValue("today", new Func<string>(Today));
+        e.SetValue("age", new Func<JsValue, JsValue, JsValue>((date, at) =>
+        {
+            if (DateValue(date) is not { } born || DateValue(Missing(at) ? new JsString(Today()) : at) is not { } on) return JsValue.Null;
+            var (by, bm, bd) = Jalali.ToJalali(born.Wall);
+            var (oy, om, od) = Jalali.ToJalali(on.Wall);
+            return JsValue.FromObject(e, oy - by - (om < bm || (om == bm && od < bd) ? 1 : 0));
+        }));
+    }
+
+    /// <summary>
     /// A value as the date helpers (addDays, diffDays, jalali) read it, on Tehran's wall clock — never the operating system's
     /// zone: a Jalali date (1405/01/01, ۱۴۰۵/۰۱/۰۱) is its day and a Jalali time (1405/01/01 08:30) that time in Tehran; a
     /// date (2026-03-21, or other text of ten characters or fewer) is its own day; a time is the instant it names
@@ -298,6 +341,17 @@ public sealed class ExpressionEngine
     private static void SetJson(Engine engine, string name, JsonNode? value)
     {
         if (value is null) { engine.SetValue(name, JsValue.Null); return; }
+        // a scalar directly (most variables are: no script to parse for it), an object or a list as JSON
+        if (value is JsonValue scalar)
+            switch (scalar.GetValueKind())
+            {
+                case JsonValueKind.String when scalar.TryGetValue<string>(out var s): engine.SetValue(name, s); return;
+                case JsonValueKind.True: engine.SetValue(name, true); return;
+                case JsonValueKind.False: engine.SetValue(name, false); return;
+                case JsonValueKind.Null: engine.SetValue(name, JsValue.Null); return;
+                case JsonValueKind.Number when double.TryParse(scalar.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d):
+                    engine.SetValue(name, d); return;
+            }
         var parsed = engine.Evaluate("(" + value.ToJsonString() + ")");
         engine.SetValue(name, parsed);
     }

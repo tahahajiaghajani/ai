@@ -589,6 +589,22 @@ public sealed class RecordSecurity(Db db, AccessService access)
         return cells;
     }
 
+    /// <summary>How much of value <paramref name="v"/> field <paramref name="f"/> shows a person without ViewSensitive: all of
+    /// it (2: not sensitive), its last four characters (1: the default mask, «last4», on plain text) or nothing (0: the mask
+    /// «all», or a value that is not plain text, which <see cref="Mask"/> hides whole).</summary>
+    public static int Shows(FieldDef? f, JsonNode? v) => f?.Sensitive != true ? 2 : f.Mask == "all" || v is not JsonValue ? 0 : 1;
+
+    /// <summary>Of the definitions a value was written or is read under, the sensitive one whose mask shows least of it (the
+    /// mask «all» before the default one); null when none is sensitive. Data read across versions keeps the strongest mask
+    /// of the versions it spans.</summary>
+    public static FieldDef? StrongestMask(IEnumerable<FieldDef?> defs)
+    {
+        FieldDef? found = null;
+        foreach (var f in defs)
+            if (f?.Sensitive == true && (found is null || (f.Mask == "all" && found.Mask != "all"))) found = f;
+        return found;
+    }
+
     /// <summary>
     /// Data as this reader may see it: fields hidden for the person removed, sensitive fields and grid cells (of the
     /// record's version or of the current one) masked without ViewSensitive. Returns the masked keys.

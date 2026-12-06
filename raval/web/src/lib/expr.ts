@@ -1,6 +1,9 @@
 // Safe evaluator of form expressions (no eval/new Function): jsep parses a JavaScript expression and this file
 // interprets it with the same helper functions as the server's ExpressionEngine (Jint). Statements, assignment,
 // `this`, `new` and member calls on unknown objects are not supported — expressions only.
+// Form expressions also read the context they run in (ExprContext: $me, $myUnit, $myRoles, $today — the server's
+// Core/Expressions/ExprContext.cs, GET /api/forms/context), its helpers (currentUser, currentUnit, hasRole, today, age) and
+// the Persian names of helpers (ALIASES): server/tests/Raval.Tests/Forms/expr-context-cases.json holds the cases of both.
 import jsep from "jsep";
 import { enDigits, faDigits, normalize } from "./persian";
 import { validCard, validLegalId, validMobile, validNationalCode, validPostalCode, validSheba } from "./validators";
@@ -51,6 +54,10 @@ const column = (rows: unknown, key: unknown): number[] =>
   Array.isArray(rows) ? rows.filter((r) => r && typeof r === "object").map((r: any) => toNum(r[String(key)])) : [];
 const items = (args: unknown[]) => (args.length === 1 && Array.isArray(args[0]) ? (args[0] as unknown[]) : args);
 const isBlank = (v: unknown) => v === null || v === undefined || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0);
+const own = (o: object, key: string) => Object.prototype.hasOwnProperty.call(o, key);
+const missing = (v: unknown) => v === null || v === undefined;
+/** JavaScript's String(v), as the server's JsString (a list joined with commas). */
+const jsText = (v: unknown): string => (Array.isArray(v) ? v.map((x) => (missing(x) ? "" : jsText(x))).join(",") : String(v));
 
 export const HELPERS: Record<string, (...a: any[]) => unknown> = {
   sum: (...a) => items(a).reduce((s: number, x) => s + toNum(x), 0),
@@ -103,6 +110,114 @@ function lookupColumn(v: unknown, col: unknown): unknown {
   if (!fields || typeof fields !== "object" || Array.isArray(fields)) return null;
   const key = col === null || col === undefined ? "" : String(col);
   return Object.prototype.hasOwnProperty.call(fields, key) ? ((fields as Record<string, unknown>)[key] ?? null) : null;
+}
+
+// ============================================================================ context (server: ExprContext)
+
+/** The person and the day a form expression runs for: the person, their unit, the codes of the roles they hold and the
+ *  day (yyyy-mm-dd, Tehran). The server fills it for whoever saves and decides with it; the browser previews with its copy
+ *  (GET /api/forms/context, components/forms/context.ts). */
+export interface ExprContext {
+  $me: { type: "user"; id: string; name: string; username?: string; title?: string | null } | null;
+  $myUnit: { type: "org_unit"; id: string; name: string; code?: string | null } | null;
+  $myRoles: string[];
+  $today: string;
+}
+
+/** The context's variables, in the order the designer offers them. */
+export const CONTEXT_VARS = ["$me", "$myUnit", "$myRoles", "$today"] as const;
+
+/** The context's variables for an expression's scope (server: ExprContext.AddTo): no person, no unit and no roles without
+ *  one, and the day Tehran's today. */
+export function contextVars(c?: ExprContext | null): Record<string, unknown> {
+  return { $me: c?.$me ?? null, $myUnit: c?.$myUnit ?? null, $myRoles: c?.$myRoles ?? [], $today: c?.$today || tehranDay(Date.now()) };
+}
+
+/** The context's day as an expression reads it: $today, Tehran's today without it. */
+const dayOf = (vars: Record<string, unknown>): string => {
+  const d = own(vars, "$today") && !missing(vars.$today) ? jsText(vars.$today) : "";
+  return d || tehranDay(Date.now());
+};
+
+/** Jalali year, month and day of a wall-clock instant. */
+const jalaliParts = (wall: number) => {
+  const t = new Date(wall);
+  return toJalaali(t.getUTCFullYear(), t.getUTCMonth() + 1, t.getUTCDate());
+};
+
+/**
+ * Helpers that read the context of the expression (its variables), as the server's ExpressionEngine.ContextHelpers:
+ * currentUser() and currentUnit() are the person and their unit (null without them), hasRole(code…) whether the person
+ * holds any of the roles (codes, or one list of them), today() the context's day and age(date[, at]) the whole Jalali years
+ * from date to at (default today()): a birthday counts on its Jalali day; null when either is no date.
+ */
+const CONTEXT_HELPERS: Record<string, (vars: Record<string, unknown>, ...a: any[]) => unknown> = {
+  currentUser: (vars) => (own(vars, "$me") && !missing(vars.$me) ? vars.$me : null),
+  currentUnit: (vars) => (own(vars, "$myUnit") && !missing(vars.$myUnit) ? vars.$myUnit : null),
+  hasRole: (vars, ...codes) => {
+    const roles = own(vars, "$myRoles") ? vars.$myRoles : undefined;
+    if (!Array.isArray(roles)) return false;
+    const held = new Set(roles.map((r) => (missing(r) ? "" : jsText(r))));
+    return items(codes).some((c) => !missing(c) && held.has(jsText(c)));
+  },
+  today: (vars) => dayOf(vars),
+  age: (vars, date, at) => {
+    const born = dateValue(date);
+    const on = dateValue(missing(at) ? dayOf(vars) : at);
+    if (!born || !on) return null;
+    const b = jalaliParts(born.wall);
+    const o = jalaliParts(on.wall);
+    return o.jy - b.jy - (o.jm < b.jm || (o.jm === b.jm && o.jd < b.jd) ? 1 : 0);
+  },
+};
+
+/** Every helper a form expression may call, by its own name (the designer lists them). */
+export const HELPER_NAMES: string[] = [...Object.keys(HELPERS), ...Object.keys(CONTEXT_HELPERS).filter((h) => !own(HELPERS, h))];
+
+/** Helpers that came after field keys did: a field may bear their name — then the name alone is that field's value and a
+ *  call is still the helper (server: ExprRunner.ContextHelpers). */
+export const CONTEXT_HELPER_NAMES = ["currentUser", "currentUnit", "hasRole", "age"];
+
+/** Persian names of helpers (server: ExprAliases.Names; the same list is in expr-context-cases.json). */
+export const ALIASES: Record<string, string> = {
+  "امروز": "today", "اکنون": "now", "الان": "now",
+  "من": "currentUser", "واحد_من": "currentUnit", "نقش_دارد": "hasRole", "سن": "age",
+  "جمع": "sum", "میانگین": "avg", "کمینه": "min", "بیشینه": "max", "تعداد": "count", "گرد": "round",
+  "خالی": "isEmpty", "شامل": "contains", "اگر": "iif",
+  "شمسی": "jalali", "افزودن_روز": "addDays", "فاصله_روز": "diffDays",
+};
+
+/** A name as the aliases are written: Arabic yeh and kaf as Persian, a zero-width non-joiner as «_», no tatweel
+ *  (server: ExprAliases.Spelling). */
+export const spelling = (name: string) => name.replace(/[يى]/g, "ی").replace(/ك/g, "ک").replace(/\u200c/g, "_").replace(/\u0640/g, "");
+
+/** The helper a call names — its own name or a Persian one — or null (server: ExprRunner.HelperName). */
+export function helperName(name: string): string | null {
+  if (own(HELPERS, name) || own(CONTEXT_HELPERS, name)) return name;
+  const alias = spelling(name);
+  return own(ALIASES, alias) ? ALIASES[alias] : null;
+}
+
+/** Whether an expression reads the person (server: FormValidator.NeedsPerson): $me, $myUnit or $myRoles, or a helper that
+ *  reads them. Only then is the person's context fetched. */
+export function readsPerson(src: string | undefined | null): boolean {
+  if (!src || !src.trim()) return false;
+  let ast: jsep.Expression;
+  try {
+    ast = parse(src);
+  } catch {
+    return false;
+  }
+  const walk = (n: any): boolean => {
+    if (!n || typeof n !== "object") return false;
+    if (n.type === "Identifier") return n.name === "$me" || n.name === "$myUnit" || n.name === "$myRoles";
+    if (n.type === "CallExpression" && n.callee?.type === "Identifier" && ["currentUser", "currentUnit", "hasRole"].includes(helperName(n.callee.name) ?? "")) return true;
+    if (n.type === "MemberExpression") return walk(n.object) || (n.computed && walk(n.property));
+    for (const k of ["argument", "left", "right", "test", "consequent", "alternate"]) if (walk(n[k])) return true;
+    for (const k of ["arguments", "elements"]) if (Array.isArray(n[k]) && n[k].some(walk)) return true;
+    return false;
+  };
+  return walk(ast);
 }
 
 const cache = new Map<string, jsep.Expression>();
@@ -190,9 +305,11 @@ function run(n: any, vars: Record<string, unknown>, depth: number): any {
     case "ConditionalExpression":
       return run(n.test, vars, depth + 1) ? run(n.consequent, vars, depth + 1) : run(n.alternate, vars, depth + 1);
     case "CallExpression": {
-      if (n.callee.type !== "Identifier" || !(n.callee.name in HELPERS)) throw new Error(`تابع ${n.callee.name ?? ""} شناخته نیست`);
+      // a helper by its own name or a Persian one; one that reads the context reads it from the variables
+      const name = n.callee.type === "Identifier" ? helperName(n.callee.name) : null;
+      if (!name) throw new Error(`تابع ${n.callee.name ?? ""} شناخته نیست`);
       const args = n.arguments.map((a: any) => run(a, vars, depth + 1));
-      return HELPERS[n.callee.name](...args);
+      return own(CONTEXT_HELPERS, name) ? CONTEXT_HELPERS[name](vars, ...args) : HELPERS[name](...args);
     }
     case "Compound": throw new Error("فقط یک عبارت مجاز است");
     default: throw new Error(`ساختار ${n.type} پشتیبانی نمی‌شود`);

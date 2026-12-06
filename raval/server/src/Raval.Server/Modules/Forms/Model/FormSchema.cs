@@ -132,6 +132,9 @@ public sealed class FieldDef
     public string? Help { get; init; }
     public bool Required { get; init; }
     public JsonNode? Default { get; init; }
+    /// <summary>An expression giving the value a new record starts with (evaluated once, by the server, for the person who
+    /// creates it: <see cref="Validation.FormValidator.Defaults"/>); <see cref="Default"/> when it gives nothing.</summary>
+    public string? DefaultExpr { get; init; }
     public ValidationDef? Validation { get; init; }
     public string? VisibleIf { get; init; }
     public string? RequiredIf { get; init; }
@@ -207,6 +210,16 @@ public sealed class FormSettingsDef
     public IReadOnlyList<RecordCheckDef> Checks { get; init; } = [];
     /// <summary>External inquiries (<c>settings.inquiries</c>), made when people save a record or check it.</summary>
     public IReadOnlyList<InquiryDef> Inquiries { get; init; } = [];
+    /// <summary>A draft of an older version moves to the current version when it is submitted (settings.upgrade.drafts,
+    /// on unless turned off): it is checked and saved by the rules people fill the form by now.</summary>
+    public bool UpgradeDrafts { get; init; } = true;
+    /// <summary>A full edit of a record of an older version saves it under the current version (settings.upgrade.edits);
+    /// unset, lists do (their items follow the list's columns) and forms do not (a record keeps the version it was
+    /// submitted with until it is moved: RecordStore.Upgrade).</summary>
+    public bool? UpgradeEdits { get; init; }
+
+    /// <summary>Whether a full edit of a record of an older version of a form of <paramref name="kind"/> moves it.</summary>
+    public bool EditsMove(string kind) => UpgradeEdits ?? kind == "list";
 }
 
 /// <summary>A pair of a named check: <see cref="Field"/> of the counted records (or one of their system fields) holds the
@@ -438,6 +451,7 @@ public sealed class ParsedSchema
             Help = J.Str(c, "help"),
             Required = J.Bool(c, "required"),
             Default = c["default"]?.DeepClone(),
+            DefaultExpr = J.Str(c, "defaultExpr"),
             Validation = c["validation"] is JsonObject v ? new ValidationDef
             {
                 Min = J.Num(v, "min"),
@@ -508,6 +522,7 @@ public sealed class ParsedSchema
         if (s is null) return new FormSettingsDef();
         var n = s["numbering"] as JsonObject;
         var item = s["itemLevel"] as JsonObject;
+        var upgrade = s["upgrade"] as JsonObject;
         return new FormSettingsDef
         {
             Numbering = n is null ? new NumberingDef() : new NumberingDef
@@ -524,6 +539,8 @@ public sealed class ParsedSchema
             ItemEdit = J.Str(item ?? [], "edit") switch { "own" => "own", "none" => "none", _ => "all" },
             Checks = s["checks"] is JsonArray checks ? checks.OfType<JsonObject>().Select(ParseCheck).ToList() : [],
             Inquiries = s["inquiries"] is JsonArray inquiries ? inquiries.OfType<JsonObject>().Select(ParseInquiry).ToList() : [],
+            UpgradeDrafts = upgrade is null || !upgrade.ContainsKey("drafts") || J.Bool(upgrade, "drafts"),
+            UpgradeEdits = upgrade?["edits"] is JsonValue ? J.Bool(upgrade, "edits") : null,
         };
     }
 

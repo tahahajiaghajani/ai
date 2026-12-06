@@ -87,7 +87,9 @@ module's public `ProcessEngine.Start(who, process, StartInput)` and the connecto
 - **Triggers:** `record.created`, `record.updated` (optional: only when one of `fields` changed; `changed(field)`
   and `previous.field` available to conditions and templates), `record.status` (from → to), `record.commented`,
   `schedule` (daily/weekly at a Tehran time, over the records matching the condition — e.g. due date passed),
-  `manual` (a button on the record page, for people with edit permission).
+  `manual` (a button on the record page, for people with edit permission). A record's move to the current version
+  of its form (MODULES.md §1, one or in bulk) is an update of the fields it gave values — never of the version itself
+  nor of a value the current version dropped — and fires `record.updated` and `record.status` as an edit does.
 - **Actions:** `setField` (value, `{{template}}` or expression via `ExpressionEngine`), `notify` (users, groups,
   user fields of the record, the record's watchers; title/body templates with `{{field}}`, `{{$number}}`, link),
   `comment`, `startProcess` (process key, field → variable mapping), `createRecord` (another form, mapping),
@@ -257,8 +259,12 @@ watchers' notifications), endpoints in `Modules/Forms/BulkEndpoints.cs`, migrati
 (`forms.bulk_ops`, `forms.bulk_items`) and `0151_forms_bulk_notice.sql` (`forms.bulk_follow_ups`); web `web/src/modules/forms/bulk/**`, the selection of `RecordsPage.tsx` and the
 several cards of `views/BoardView.tsx`; tests `tests/Raval.Tests/Forms/BulkTests.cs`.
 
-- **What:** `POST /api/forms/{id}/records/bulk` `{ action, records | query, set?, comment? }` — `set` (fields, `$status`, or
-  `$owner` alone, as the PATCH of one record takes them), `comment`, `watch`, `unwatch`, `delete` — on records chosen one by
+- **What:** `POST /api/forms/{id}/records/bulk` `{ action, records | query, set?, comment?, mapping?, values? }` — `set`
+  (fields, `$status`, or `$owner` alone, as the PATCH of one record takes them), `comment`, `watch`, `unwatch`, `delete`,
+  `upgrade` (to the form's current version as `POST …/records/{rid}/upgrade` moves one, MODULES.md §1: one `mapping` of
+  dropped fields into added ones and `values` for the fields the current version added; a record already on it is
+  reported unchanged, one of a process case fails with the reason, and a version published after the operation started
+  stops the records left with «نسخهٔ تازه‌تری…») — on records chosen one by
   one (`records: [{ id, version }]`, the version the person saw) or on every record a query of the records page matches
   (`query`: view, filter, search, RQL, sort, a board's column `group: { field, values, lane?, lanes? }`), resolved when the
   operation starts through the list's own security predicate, so it holds only records the person can read. At most

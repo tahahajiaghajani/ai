@@ -305,6 +305,9 @@ public sealed partial class Collaboration
                 case "comment":
                     lines.Add($"نظر {actorName}: «{Clip(change.Comment ?? "", 160)}»");
                     break;
+                case "upgrade":
+                    lines.Add(history ? $"{actorName} این رکوردها را به نسخهٔ تازهٔ فرم منتقل کرد." : "این رکوردها به نسخهٔ تازهٔ فرم منتقل شدند.");
+                    break;
             }
         var said = lines.Count;
         // what followed on these records, by who made it (to readers of every record's history) — the fields only
@@ -324,6 +327,7 @@ public sealed partial class Collaboration
         {
             "delete" => n == 1 ? $"«{first}» حذف شد" : $"{Fa(n)} رکورد «{form.Title}» حذف شد",
             "comment" => n == 1 ? $"نظر تازه روی «{first}»" : $"نظر تازه روی {Fa(n)} رکورد «{form.Title}»",
+            "upgrade" => n == 1 ? $"«{first}» به نسخهٔ تازهٔ فرم منتقل شد" : $"{Fa(n)} رکورد «{form.Title}» به نسخهٔ تازهٔ فرم منتقل شد",
             _ => n == 1 ? $"«{first}» تغییر کرد" : $"{Fa(n)} رکورد «{form.Title}» تغییر کرد",
         };
         var names = string.Join("، ", rows.Take(BulkNamed).Select(r => $"«{Name(r, form)}»"));

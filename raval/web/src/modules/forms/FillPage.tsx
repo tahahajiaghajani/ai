@@ -8,6 +8,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { AccessDenied } from "@/components/AccessDenied";
 import { NotFound } from "@/components/NotFound";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
+import { useFormContext } from "@/components/forms/context";
 import { fieldByKey, type FieldStates, type FormSchema } from "@/components/forms/schema";
 import { formatValue } from "@/components/forms/format";
 import { faNum } from "@/lib/persian";
@@ -33,6 +34,8 @@ export function FillPage() {
   const [saving, setSaving] = useState<"draft" | "submitted" | null>(null);
   const [done, setDone] = useState<{ id: string; number?: string } | null>(null);
   const [extracting, setExtracting] = useState(false);
+  // the person and the day the form's expressions read (as the server reads them when it saves)
+  const { context } = useFormContext(def.data?.schema);
 
   if (def.isLoading) return <div className="page"><Spin /></div>;
   if (def.error || !def.data) return (def.error as any)?.status === 404 ? <NotFound /> : <div className="page"><Alert type="error" title={errorMessage(def.error)} /></div>;
@@ -60,7 +63,7 @@ export function FillPage() {
 
   const save = async (status: "draft" | "submitted") => {
     if (status === "submitted") {
-      const errs = validateForm(d.schema, data, d.fieldAccess);
+      const errs = validateForm(d.schema, data, d.fieldAccess, { context });
       setErrors(errs);
       if (Object.keys(errs).length > 0) {
         message.error(`${faNum(Object.keys(errs).length)} مورد نیاز به اصلاح دارد.`);
@@ -94,8 +97,8 @@ export function FillPage() {
         actions={<Button icon={<FileSearchOutlined />} onClick={() => setExtracting(true)}>پر کردن از سند</Button>}
       />
       <Card>
-        <FormRenderer schema={d.schema} value={data} onChange={(v) => { setData(v); if (Object.keys(errors).length) setErrors(validateForm(d.schema, v, d.fieldAccess)); }}
-          errors={errors} fieldStates={d.fieldAccess} formId={d.form.id} version={d.version} />
+        <FormRenderer schema={d.schema} value={data} onChange={(v) => { setData(v); if (Object.keys(errors).length) setErrors(validateForm(d.schema, v, d.fieldAccess, { context })); }}
+          errors={errors} fieldStates={d.fieldAccess} formId={d.form.id} version={d.version} newRecord />
         <Space style={{ marginTop: 8 }}>
           <Button type="primary" icon={<SendOutlined />} loading={saving === "submitted"} onClick={() => save("submitted")}>{settings.submitLabel || "ثبت"}</Button>
           {d.allowDraft && <Button icon={<SaveOutlined />} loading={saving === "draft"} onClick={() => save("draft")}>ذخیرهٔ پیش‌نویس</Button>}

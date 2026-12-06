@@ -4,7 +4,7 @@ import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, EditOutlined, PlusO
 import { FieldInput } from "@/components/forms/FormRenderer";
 import {
   CHOICE_TYPES, COMPUTED_TYPES, CONTAINER_LABELS, FIELD_TYPE_LABELS, FILE_TYPES, filledBy, flattenFields, isContainer, isListField, KEY_PATTERN,
-  NUMERIC_TYPES, RESERVED_KEYS, SCALAR_TYPES,
+  NUMERIC_TYPES, RESERVED_KEYS, SCALAR_TYPES, takesDefaultExpr,
   type Component, type FieldComponent, type FieldType, type FormSchema, type Validation,
 } from "@/components/forms/schema";
 import { ConditionBuilder } from "@/components/ConditionBuilder";
@@ -22,6 +22,17 @@ function tidy<T extends object>(o: T): T {
     out[k] = v;
   }
   return out;
+}
+
+/** Ready default expressions of a field type: the person, their unit, today (the server evaluates them for whoever creates
+ *  the record). */
+function defaultPicks(type: FieldType): { label: string; expr: string }[] {
+  const text = ["text", "textarea", "hidden"].includes(type);
+  return [
+    ...(type === "user" ? [{ label: "من", expr: "currentUser()" }] : type === "users" ? [{ label: "من", expr: "[currentUser()]" }] : text ? [{ label: "نام من", expr: "currentUser().name" }] : []),
+    ...(type === "orgUnit" ? [{ label: "واحد من", expr: "currentUnit()" }] : text ? [{ label: "نام واحد من", expr: "currentUnit().name" }] : []),
+    ...(type === "date" ? [{ label: "امروز", expr: "today()" }] : type === "datetime" ? [{ label: "اکنون", expr: "now()" }] : []),
+  ];
 }
 
 const DEFAULT_TYPES: FieldType[] = ["text", "textarea", "number", "currency", "percent", "email", "mobile", "phone", "date", "datetime", "time", "select", "radio", "multiselect", "checkboxes", "checkbox", "switch", "rating", "slider", "hidden"];
@@ -188,6 +199,19 @@ function FieldProps({ schema, f, onChange, inGrid }: { schema: FormSchema; f: Fi
                   <Label>مقدار پیش‌فرض</Label>
                   <FieldInput f={{ ...f, required: false, optionsSource: undefined }} v={f.default} disabled={false} path={f.key}
                     onChange={(v) => set({ default: v === "" || v === null || (Array.isArray(v) && v.length === 0) ? undefined : v })} />
+                </>
+              )}
+              {!inGrid && takesDefaultExpr(f.type) && (
+                <>
+                  <Label>پیش‌فرض با عبارت (برای ثبت‌کننده، هنگام ثبت)</Label>
+                  {defaultPicks(f.type).length > 0 && (
+                    <Space size={4} wrap style={{ marginBottom: 4 }}>
+                      {defaultPicks(f.type).map((q) => (
+                        <Button key={q.expr} size="small" type={f.defaultExpr === q.expr ? "primary" : "default"} onClick={() => set({ defaultExpr: q.expr })}>{q.label}</Button>
+                      ))}
+                    </Space>
+                  )}
+                  <ExpressionInput value={f.defaultExpr} fields={fields} placeholder="currentUser()" onChange={(defaultExpr) => set({ defaultExpr })} />
                 </>
               )}
               {!inGrid && (

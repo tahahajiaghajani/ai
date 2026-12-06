@@ -907,11 +907,12 @@ public class AutomationReviewTests(AutomationTestApp app) : IClassFixture<Automa
               {"type":"textarea","key":"note","label":"یادداشت"}
             ]}
             """;
+        // (an edit keeps an item's version: the record of version 1 keeps the removed field's value when it is edited)
         const string v2 = """
             {"components":[
               {"type":"text","key":"customer","label":"مشتری","required":true},
               {"type":"textarea","key":"note","label":"یادداشت"}
-            ]}
+            ],"settings":{"upgrade":{"edits":false}}}
             """;
         var form = await FormsKit.Form(w.Admin, w.Workspace, "rm_" + Guid.NewGuid().ToString("N")[..8], v1);
         var condition = J("""{"field":"branch","op":"ne","value":"B"}""");

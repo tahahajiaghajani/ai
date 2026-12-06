@@ -5,7 +5,7 @@ import { useMemo, useState } from "react";
 import { Alert, Button, Dropdown, Form, Input, Modal, Select, Typography, message, type MenuProps } from "antd";
 import {
   CheckSquareOutlined, CommentOutlined, DeleteOutlined, DownloadOutlined, DownOutlined, EditOutlined, EyeInvisibleOutlined, EyeOutlined,
-  UserSwitchOutlined,
+  SyncOutlined, UserSwitchOutlined,
 } from "@ant-design/icons";
 import { errorMessage } from "@/app/api";
 import { checkType, FormRenderer } from "@/components/forms/FormRenderer";
@@ -13,7 +13,10 @@ import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { COMPUTED_TYPES, FILE_TYPES, NON_VALUE_TYPES, STATUS_LABELS, type FieldComponent } from "@/components/forms/schema";
 import { faNum } from "@/lib/persian";
 import { can, type FormSummary } from "../api";
-import { bulkBody, exportSelection, selectionSize, startBulk, type BulkAction, type BulkOp, type BulkQuery, type BulkSelection } from "./bulk";
+import { BulkUpgradeDialog } from "../upgrade/BulkUpgradeDialog";
+import {
+  bulkBody, exportSelection, selectionSize, startBulk, type BulkAction, type BulkExtra, type BulkOp, type BulkQuery, type BulkSelection,
+} from "./bulk";
 
 /** Fields a bulk change may set (the server refuses the others: BulkOps.CheckSet). */
 export const settableFields = (fields: FieldComponent[]) =>
@@ -34,11 +37,11 @@ export function BulkMenu({ form, fields, selection, query, onStarted, extra }: {
   /** items of the caller at the top of the menu (the board's «انتقال به») */
   extra?: MenuProps["items"];
 }) {
-  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [dialog, setDialog] = useState<Dialog | "upgrade" | null>(null);
   const [busy, setBusy] = useState(false);
   const n = selectionSize(selection);
 
-  const run = async (action: BulkAction, values: { set?: Record<string, unknown>; comment?: string } = {}) => {
+  const run = async (action: BulkAction, values: BulkExtra = {}) => {
     setBusy(true);
     try {
       const op = await startBulk(form.id, bulkBody(selection, action, values));
@@ -63,6 +66,8 @@ export function BulkMenu({ form, fields, selection, query, onStarted, extra }: {
     ...(extra?.length ? [{ type: "divider" as const }] : []),
     can(form, "edit") && settableFields(fields).length > 0 && { key: "field", icon: <EditOutlined />, label: "تغییر فیلد…", onClick: () => setDialog("field") },
     can(form, "edit") && { key: "status", icon: <CheckSquareOutlined />, label: "تغییر وضعیت…", onClick: () => setDialog("status") },
+    can(form, "edit") && (form.currentVersion ?? 0) > 1
+      && { key: "upgrade", icon: <SyncOutlined />, label: "انتقال به نسخهٔ فعلی فرم…", onClick: () => setDialog("upgrade") },
     can(form, "manage_lists") && { key: "owner", icon: <UserSwitchOutlined />, label: "تغییر مالک…", onClick: () => setDialog("owner") },
     can(form, "comment") && { key: "comment", icon: <CommentOutlined />, label: "افزودن نظر…", onClick: () => setDialog("comment") },
     { key: "watch", icon: <EyeOutlined />, label: "دنبال کردن", onClick: () => void run("watch") },
@@ -78,7 +83,10 @@ export function BulkMenu({ form, fields, selection, query, onStarted, extra }: {
       <Dropdown menu={{ items }} trigger={["click"]} disabled={busy}>
         <Button loading={busy}>عملیات گروهی <DownOutlined /></Button>
       </Dropdown>
-      {dialog && (
+      {dialog === "upgrade" && (
+        <BulkUpgradeDialog form={form} fields={fields} count={n} busy={busy} onCancel={() => setDialog(null)} onRun={(values) => run("upgrade", values)} />
+      )}
+      {dialog && dialog !== "upgrade" && (
         <BulkDialog kind={dialog} count={n} form={form} fields={fields} busy={busy} onCancel={() => setDialog(null)}
           onRun={(action, values) => run(action, values)} />
       )}

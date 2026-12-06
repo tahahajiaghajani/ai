@@ -1,14 +1,24 @@
 // Quick checks while designing (the server's FormLinter is authoritative at publish): keys, options, grids,
 // patterns and expressions — syntax and the subset the browser's interpreter (lib/expr.ts) runs.
-import { HELPERS, parse } from "@/lib/expr";
+import { CONTEXT_HELPER_NAMES, CONTEXT_VARS, helperName, HELPERS, parse } from "@/lib/expr";
 import {
   CHOICE_TYPES, FIELD_TYPE_LABELS, fieldEntries, fillable, flattenFields, isContainer, isListField, KEY_PATTERN, lookupValueCalls, lookupValueLiteral,
-  NUMERIC_TYPES, RESERVED_KEYS, SCALAR_TYPES,
+  NUMERIC_TYPES, RESERVED_KEYS, SCALAR_TYPES, takesDefaultExpr,
   type Component, type FieldComponent, type FieldType, type FormSchema,
 } from "@/components/forms/schema";
 import type { LintIssue } from "../api";
 
 const BINARY = new Set(["+", "-", "*", "/", "%", "==", "!=", "===", "!==", "<", "<=", ">", ">=", "&&", "||", "??"]);
+
+/** Whether a name an expression reads needs no field: a context variable or a helper's own name (server: FormLinter). */
+export const knownName = (id: string) => (CONTEXT_VARS as readonly string[]).includes(id) || Object.prototype.hasOwnProperty.call(HELPERS, id);
+
+/** What an unknown name is not (server: FormLinter.UnknownName): a $-name is no variable, a helper's name is called. */
+export function unknownName(id: string): string {
+  if (id.startsWith("$")) return `متغیر شناخته‌شده‌ای نیست؛ متغیرها: ${CONTEXT_VARS.join("، ")}.`;
+  const helper = helperName(id);
+  return helper ? `فیلدی با این کلید نیست؛ تابع ${helper}() با پرانتز صدا زده می‌شود.` : "فیلدی با این کلید نیست.";
+}
 
 /** Syntax and subset of an expression, and the variables it reads. */
 export function checkExpression(src: string): { error?: string; identifiers: string[] } {
@@ -31,7 +41,7 @@ export function checkExpression(src: string): { error?: string; identifiers: str
       case "ConditionalExpression": return walk(n.test) ?? walk(n.consequent) ?? walk(n.alternate);
       case "CallExpression":
         if (n.callee?.type !== "Identifier") return "فقط تابع‌های تعریف‌شده (مثل sum یا round) را می‌توان صدا زد.";
-        if (!(n.callee.name in HELPERS)) return `تابع «${n.callee.name}» شناخته نیست.`;
+        if (!helperName(n.callee.name)) return `تابع «${n.callee.name}» شناخته نیست.`;
         for (const a of n.arguments ?? []) { const err = walk(a); if (err) return err; }
         return undefined;
       case "Compound": return "فقط یک عبارت مجاز است.";
@@ -54,7 +64,7 @@ export function quickLint(schema: FormSchema): LintIssue[] {
     const r = checkExpression(src);
     if (r.error) return err(key, `${what} «${key}»: ${r.error}`);
     if (!lookupValueLiteral(src)) err(key, `${what} «${key}»: lookupValue یک فیلد ارجاع و نام ستون به‌صورت متن ثابت می‌گیرد، مثل lookupValue(customer, 'creditLimit').`);
-    for (const id of r.identifiers) if (!known.has(id) && !extra.includes(id) && !(id in HELPERS)) warn(key, `${what} «${key}» به «${id}» اشاره می‌کند که فیلدی با این کلید نیست.`);
+    for (const id of r.identifiers) if (!known.has(id) && !extra.includes(id) && !knownName(id)) warn(key, `${what} «${key}» به «${id}» اشاره می‌کند که ${unknownName(id)}`);
   };
 
   const field = (f: FieldComponent, inGrid: boolean, siblings: string[] = []) => {
@@ -79,6 +89,11 @@ export function quickLint(schema: FormSchema): LintIssue[] {
     expr(f.readOnlyIf, f.key, "شرط فقط‌خواندنی", rowVars);
     expr(f.calc, f.key, "فرمول", rowVars);
     expr(f.validation?.expr, f.key, "قاعدهٔ اعتبارسنجی", ["value", ...rowVars]);
+    if (f.defaultExpr?.trim()) {
+      if (inGrid || !takesDefaultExpr(f.type))
+        warn(f.key, `عبارت پیش‌فرض «${f.label}» نادیده گرفته می‌شود (${inGrid ? "ستون جدول" : FIELD_TYPE_LABELS[f.type] ?? f.type} با عبارت پر نمی‌شود).`);
+      else expr(f.defaultExpr, f.key, "مقدار پیش‌فرض");
+    }
     if (f.validation?.pattern) {
       try { new RegExp(f.validation.pattern); } catch { err(f.key, `الگوی «${f.label}» عبارت منظم درستی نیست.`); }
     }
@@ -109,6 +124,8 @@ export function quickLint(schema: FormSchema): LintIssue[] {
       if (!c.key) { err(undefined, "یک جزء کلید ندارد."); continue; }
       if (!KEY_PATTERN.test(c.key)) err(c.key, `کلید «${c.key}» باید با حرف کوچک لاتین شروع شود و فقط حرف و عدد لاتین داشته باشد (مثل loanAmount).`);
       else if (RESERVED_KEYS.has(c.key)) err(c.key, `کلید «${c.key}» رزرو شده است؛ نام دیگری انتخاب کنید.`);
+      else if (CONTEXT_HELPER_NAMES.includes(c.key))
+        warn(c.key, `کلید «${c.key}» هم‌نام تابع ${c.key}() است؛ در عبارت‌ها «${c.key}» مقدار این فیلد است و ${c.key}(…) همان تابع.`);
       if (seen.has(c.key)) err(c.key, `کلید «${c.key}» تکراری است.`);
       seen.add(c.key);
       if (isContainer(c)) {

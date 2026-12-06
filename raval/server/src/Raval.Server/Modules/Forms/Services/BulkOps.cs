@@ -27,26 +27,29 @@ public sealed record BulkQuery(Guid? ViewId = null, JsonNode? Filter = null, str
 }
 
 /// <summary>
-/// <c>POST /api/forms/{id}/records/bulk</c>: <paramref name="Action"/> (set | comment | watch | unwatch | delete) on the
-/// records chosen one by one (<paramref name="Records"/>) or on every record a query matches (<paramref name="Query"/>) —
+/// <c>POST /api/forms/{id}/records/bulk</c>: <paramref name="Action"/> (set | comment | watch | unwatch | delete | upgrade) on
+/// the records chosen one by one (<paramref name="Records"/>) or on every record a query matches (<paramref name="Query"/>) —
 /// one or the other. set: <paramref name="Set"/> as the PATCH of one record takes it ({ field: value, …, $status }, or
-/// { $owner } alone); comment: <paramref name="Comment"/>.
+/// { $owner } alone); comment: <paramref name="Comment"/>; upgrade (move to the current version of the form, as
+/// RecordStore.Upgrade moves one): <paramref name="Mapping"/> and <paramref name="Values"/> for fields the current version added.
 /// </summary>
-public sealed record BulkInput(string? Action, List<BulkRecordRef>? Records = null, BulkQuery? Query = null, JsonObject? Set = null, string? Comment = null);
+public sealed record BulkInput(string? Action, List<BulkRecordRef>? Records = null, BulkQuery? Query = null, JsonObject? Set = null, string? Comment = null,
+    List<FieldMove>? Mapping = null, JsonObject? Values = null);
 
 /// <summary><c>POST /api/forms/{id}/records/export</c>: the records of a query of the records page, or only the chosen ones
 /// among them (<paramref name="Ids"/>).</summary>
 public sealed record BulkExportInput(string? Format, BulkQuery? Query = null, List<Guid>? Ids = null);
 
 /// <summary>
-/// Bulk changes to records (docs/spec/WORK.md §F): set fields, the status or the owner, add a comment, watch, unwatch or
-/// delete — on records chosen one by one or on all records matching a query (resolved when the operation starts, through
+/// Bulk changes to records (docs/spec/WORK.md §F): set fields, the status or the owner, add a comment, watch, unwatch,
+/// delete or move to the current version of the form — on records chosen one by one or on all records matching a query (resolved when the operation starts, through
 /// the list's own security predicate, so it holds only records the person can read). The operation is a row of
 /// forms.bulk_ops with one row per record (forms.bulk_items); the <see cref="BulkJob"/> applies the change to the records
 /// one after another, as the person who started it (with the address they started it from), through the paths a single
 /// change takes — <see cref="RecordPatch"/> (validation of the whole record, field access, process steps, the form's
 /// rules, row-level permissions, optimistic concurrency on the version the person saw, history, audit and automation once
-/// per record), <see cref="RecordStore.Delete"/>, <see cref="RecordStore.AddComment"/> and <see cref="Collaboration.Watch"/>
+/// per record), <see cref="RecordStore.Delete"/>, <see cref="RecordStore.AddComment"/>, <see cref="Collaboration.Watch"/> and
+/// <see cref="RecordStore.Upgrade"/> (a record already on the current version is reported unchanged)
 /// — and stores the result of each record, with a Persian reason when it failed. A record the person may not read fails
 /// with the same reason as one that does not exist, and the report names only the records they can read now. Watchers
 /// hear of the operation once, with what followed it on its records (Collaboration.Bulk, sent by the watchers' digest
@@ -70,7 +73,7 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
     public const int KeepDays = 30;
     public const int MaxComment = 4000;
 
-    public static readonly string[] Actions = ["set", "comment", "watch", "unwatch", "delete"];
+    public static readonly string[] Actions = ["set", "comment", "watch", "unwatch", "delete", "upgrade"];
 
     public const string NotReadable = "رکورد پیدا نشد یا به آن دسترسی ندارید.";
     public const string Changed = "این رکورد پس از انتخاب شما تغییر کرده است؛ تغییر گروهی روی آن انجام نشد.";
@@ -81,6 +84,7 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
     public const string FormGone = "فرم حذف شده است؛ بقیهٔ رکوردها تغییر نکردند.";
     public const string Stalled = "کار گروهی متوقف شد؛ رکوردهای باقی‌مانده تغییر نکردند.";
     public const string StalledItem = "کار گروهی پیش از رسیدن به این رکورد متوقف شد؛ این رکورد تغییر نکرد.";
+    public const string NewerVersion = "پس از آغاز این عملیات نسخهٔ تازه‌تری از فرم منتشر شد؛ این رکورد منتقل نشد.";
 
     private static string Fa(long n) => PersianText.ToPersianDigits(n.ToString("#,0", System.Globalization.CultureInfo.InvariantCulture)).Replace(",", "٬");
 
@@ -158,6 +162,18 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
         var parameters = new JsonObject();
         if (action == "set") parameters["set"] = await CheckSet(who, current, input.Set, ct);
         if (action == "comment") parameters["body"] = CheckComment(input.Comment);
+        if (action == "upgrade")
+        {
+            // the version the records move to, decided now: a version published meanwhile stops the rest (NewerVersion)
+            parameters["to"] = form.CurrentVersion ?? throw ApiException.BadRequest("این فرم هنوز منتشر نشده است.");
+            parameters["mapping"] = new JsonArray((await records.CheckMapping(who, form, current, input.Mapping, ct))
+                .Select(m => (JsonNode?)new JsonObject { ["from"] = m.From, ["to"] = m.To }).ToArray());
+            if (input.Values is { Count: > 0 } values)
+            {
+                if (values.Any(v => v.Key.StartsWith('$'))) throw ApiException.BadRequest("وضعیت و مالک با انتقال به نسخهٔ تازه تغییر نمی‌کنند.");
+                parameters["values"] = await CheckSet(who, current, values, ct);
+            }
+        }
 
         var byId = input.Records is { Count: > 0 };
         if (byId == (input.Query is not null))
@@ -230,8 +246,15 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
     private static ApiException Invalid(string key, string message) =>
         ApiException.Validation(new Dictionary<string, string[]> { [key] = [message] }, message);
 
-    /// <summary>The keys a set changes, in its order.</summary>
-    private static string[] Keys(JsonObject parameters) => parameters["set"] is JsonObject set ? set.Select(x => x.Key).ToArray() : [];
+    /// <summary>The keys a set changes, in its order (an upgrade: the fields its mapping and values fill).</summary>
+    private static string[] Keys(JsonObject parameters) =>
+        parameters["set"] is JsonObject set ? set.Select(x => x.Key).ToArray()
+        : parameters["to"] is not null ? [.. Mapping(parameters).Select(m => m.To!), .. (parameters["values"] as JsonObject ?? []).Select(x => x.Key)]
+        : [];
+
+    /// <summary>An upgrade's mapping, as stored with the operation.</summary>
+    private static List<FieldMove> Mapping(JsonObject parameters) =>
+        (parameters["mapping"] as JsonArray ?? []).OfType<JsonObject>().Select(m => new FieldMove(J.Str(m, "from"), J.Str(m, "to"))).ToList();
 
     /// <summary>
     /// What a set may change, decided before any record is touched — the rules of <see cref="RecordPatch"/> that hold for
@@ -368,10 +391,12 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
         };
     }
 
-    /// <summary>What a set changes, as the person who started it reads it: field labels and the values they gave.</summary>
+    /// <summary>What a set changes, as the person who started it reads it: field labels and the values they gave (an upgrade:
+    /// the version, the fields its mapping fills and from which, and the values given).</summary>
     private async Task<JsonArray> Describe(BulkRow o, ParsedSchema current, CancellationToken ct)
     {
         var list = new JsonArray();
+        if (o.Action == "upgrade") return await DescribeUpgrade(o, current, ct);
         if (o.Action != "set" || o.Params["set"] is not JsonObject set) return list;
         foreach (var (key, value) in set)
         {
@@ -394,6 +419,27 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
                     break;
             }
             list.Add(new JsonObject { ["key"] = key, ["label"] = label, ["value"] = text.Length == 0 ? "خالی" : text });
+        }
+        return list;
+    }
+
+    private async Task<JsonArray> DescribeUpgrade(BulkRow o, ParsedSchema current, CancellationToken ct)
+    {
+        var list = new JsonArray { new JsonObject { ["key"] = RecordStore.VersionKey, ["label"] = RecordStore.VersionLabel, ["value"] = Fa(J.Int(o.Params, "to") ?? 0) } };
+        var form = await forms.Get(o.FormId, ct);
+        foreach (var m in Mapping(o.Params))
+        {
+            // the label of the field in the latest older version that has it
+            string? from = null;
+            for (var v = (form?.CurrentVersion ?? 1) - 1; v >= 1 && from is null && form is not null; v--)
+                from = (await forms.Version(form.Id, v, ct))?.Parsed.Field(m.From!)?.Label;
+            list.Add(new JsonObject { ["key"] = m.To, ["label"] = current.Field(m.To!)?.Label ?? m.To, ["value"] = $"از «{from ?? m.From}»" });
+        }
+        foreach (var (key, value) in o.Params["values"] as JsonObject ?? [])
+        {
+            var f = current.Field(key);
+            var text = f is null ? J.Text(value) ?? "" : ValueText.Shown(f, ValueNormalizer.Normalize(f, value));
+            list.Add(new JsonObject { ["key"] = key, ["label"] = f?.Label ?? key, ["value"] = text.Length == 0 ? "خالی" : text });
         }
         return list;
     }
@@ -622,6 +668,16 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
                 case "watch" or "unwatch":
                     await collab.Watch(who, form, rid, op.Action == "watch", ct);
                     break;
+                case "upgrade":
+                {
+                    // the record as it is now, whatever changed since it was chosen: a move keeps its values
+                    var answer = await records.Upgrade(who, form, rid,
+                        new UpgradeInput(Mapping(op.Params), op.Params["values"]?.DeepClone() as JsonObject, null, J.Int(op.Params, "to")), ct);
+                    if (!J.Bool(answer, "moved")) return new Outcome("unchanged", null, J.Int(answer, "version"));
+                    version = J.Int(answer, "version");
+                    history = version is { } v ? await HistoryId(rid, v, who.Id, ct) : null;
+                    break;
+                }
                 default:
                     return new Outcome("failed", "عملیات گروهی شناخته نیست.");
             }
@@ -651,6 +707,8 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
     public static string Reason(ApiException e) => e.Status switch
     {
         404 => NotReadable,
+        409 when e.Code == "form_version_changed" => NewerVersion,
+        409 when e.Code == "in_case" => e.Message,
         409 => Changed,
         422 when e.Errors is { Count: > 0 } errors => string.Join(" ", errors.Values.SelectMany(v => v).Distinct().Take(3)) is { Length: > 0 } text
             ? text.Length > 500 ? text[..499] + "…" : text : e.Message,

@@ -49,6 +49,9 @@ export interface FieldComponent {
   help?: string;
   required?: boolean;
   default?: unknown;
+  /** an expression evaluated once, for the person who creates the record (currentUser(), currentUnit(), today() …): its
+   *  value when it fits the field, otherwise `default`. The server decides it on create; the browser previews it. */
+  defaultExpr?: string;
   validation?: Validation;
   /** expressions over the form values (helpers of lib/expr.ts) */
   visibleIf?: string;
@@ -116,6 +119,9 @@ export interface FormSettings {
   checks?: RecordCheck[];
   /** external inquiries (Shahkar, civil registry … through the bank's ESB) made when people save or check a record */
   inquiries?: Inquiry[];
+  /** records of older versions (server: FormSettingsDef): a draft moves to the current version when it is saved (drafts,
+   *  default on), a full edit saves a record under the current version (edits; default on for lists, off for forms) */
+  upgrade?: { drafts?: boolean; edits?: boolean };
 }
 
 /**
@@ -215,6 +221,9 @@ export const SCALAR_TYPES: FieldType[] = [
   "number", "currency", "percent", "rating", "slider", "date", "datetime", "time", "select", "radio", "checkbox", "switch",
   "calc", "hidden", "autonumber", "lookup", "user", "group", "orgUnit",
 ];
+
+/** Types a default expression fills (server: FormValidator.TakesDefaultExpr): not computed, file, grid or lookup fields. */
+export const takesDefaultExpr = (type: FieldType) => !COMPUTED_TYPES.includes(type) && !FILE_TYPES.includes(type) && type !== "grid" && type !== "lookup";
 
 /** Value of a missing field in expressions (server: FormValidator.MissingValue). */
 export function missingValue(type: FieldType): unknown {

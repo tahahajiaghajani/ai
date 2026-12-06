@@ -172,6 +172,71 @@ public class AutomationEngineTests(AutomationTestApp app) : IClassFixture<Automa
     }
 
     [DbFact]
+    public async Task AMoveToTheCurrentVersionIsAnUpdateOfTheFieldsItGivesValues()
+    {
+        var w = await World();
+        var form = await FormsKit.Form(w.Admin, w.Workspace, $"move_{Guid.NewGuid().ToString("N")[..8]}", """
+            {"components":[{"type":"text","key":"customer","label":"مشتری"},{"type":"text","key":"phone","label":"تلفن"},
+              {"type":"text","key":"memo","label":"یادداشت"}]}
+            """);
+        var mapped = await AutomationWorld.Record(w.Clerk, form, new { customer = "الف", phone = "02188776655" });
+        var dropped = await AutomationWorld.Record(w.Clerk, form, new { customer = "ب", memo = "فقط در نسخهٔ ۱" });
+        var given = await AutomationWorld.Record(w.Clerk, form, new { customer = "ج" });
+        var secret = await AutomationWorld.Record(w.Clerk, form, new { customer = "د" });
+        // version 2 renames the phone and drops the memo, and adds a stage and a risk the rules' author does not see
+        var rev = (await w.Admin.GetJson($"/api/forms/{form}"))["draftRev"]!.GetValue<int>();
+        await w.Admin.PutJson($"/api/forms/{form}", new
+        {
+            schema = J($$$"""
+                {"components":[{"type":"text","key":"customer","label":"مشتری"},{"type":"text","key":"tel","label":"شمارهٔ تماس"},
+                  {"type":"select","key":"stage","label":"مرحله","options":[{"value":"new","label":"تازه"},{"value":"done","label":"انجام‌شده"}]},
+                  {"type":"text","key":"risk","label":"ریسک","access":{"hiddenFor":[{"type":"user","id":"{{{w.DesignerId}}}"}]}}]}
+                """),
+            rev,
+        });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { });
+        var any = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "هر تغییر", trigger = new { type = "record.updated" },
+            actions = new object[] { new { type = "comment", body = "تغییر: {{$changed}}" } },
+        });
+        var onTel = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "شمارهٔ تازه", trigger = new { type = "record.updated", fields = new[] { "tel" } },
+            actions = new object[] { new { type = "comment", body = "شماره: {{tel}}" } },
+        });
+        var onStage = await Create(w.Designer, new
+        {
+            workspaceId = w.Workspace, formId = form, name = "مرحلهٔ تازه", trigger = new { type = "record.status", field = "stage", to = new[] { "new" } },
+            actions = new object[] { new { type = "comment", body = "مرحله: {{stage}}" } },
+        });
+        await app.Automate();
+
+        foreach (var (record, body) in new (Guid, object)[]
+                 {
+                     (mapped, new { mapping = new[] { new { from = "phone", to = "tel" } } }), (dropped, new { }), (given, new { values = new { stage = "new" } }),
+                     (secret, new { values = new { risk = "زیاد" } }),
+                 })
+        {
+            var moved = await w.Clerk.PostAsJsonAsync($"/api/forms/{form}/records/{record}/upgrade", body);
+            Assert.True(moved.IsSuccessStatusCode, await moved.Content.ReadAsStringAsync());
+        }
+        await app.Automate();
+
+        // each move is told to the rules once, as a change of the fields it gave values (a value it only dropped is no field
+        // of the current version: the record's history keeps it); one that changed only a field hidden from the author is,
+        // as they may know the record, no change at all
+        var runs = await app.Runs(any);
+        Assert.Equal(new[] { mapped, given }.Order(), runs.Where(r => r.Status == "ok").Select(r => r.RecordId).Order());
+        Assert.Equal(SkipCodes.NoAccess, Assert.Single(runs, r => r.Status != "ok").SkipCode);
+        Assert.Equal(secret, Assert.Single(runs, r => r.Status != "ok").RecordId);
+        Assert.Equal(mapped, Assert.Single(await app.Runs(onTel)).RecordId);
+        Assert.Equal(given, Assert.Single(await app.Runs(onStage)).RecordId);
+        Assert.Equal("تغییر: شمارهٔ تماس، نسخهٔ فرم", await app.Database.Db.Scalar<string>(
+            "select body from forms.record_comments where record_id = @mapped and body like 'تغییر:%'", new { mapped }));
+    }
+
+    [DbFact]
     public async Task CommentTriggerReactsToPeopleNotToItsOwnComments()
     {
         var w = await World();

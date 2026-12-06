@@ -813,6 +813,78 @@ public class BulkTests(AutomationTestApp app) : IClassFixture<AutomationTestApp>
         Assert.Equal("مورد انتخاب‌شده در «کارشناس» پیدا نشد.", Str((await FormsKit.ErrorBody(nobody))["title"]));
     }
 
+    // ------------------------------------------------------------------------------------------ the current version
+
+    [DbFact]
+    public async Task UpgradeMovesEachRecordToTheCurrentVersionWithTheMappingAndValuesGiven()
+    {
+        var w = await World();
+        var form = await w.Loan("bulkupg");
+        var r1 = await Rec(w.Clerk, form, new { customer = "یکم", amount = 100, note = "یادداشت یکم" });
+        var r2 = await Rec(w.Clerk, form, new { customer = "دوم", amount = 200 });
+        // version 2: «یادداشت» is now «شرح» and a channel is required
+        var v2 = AutomationWorld.LoanSchema
+            .Replace("""{"type":"textarea","key":"note","label":"یادداشت"},""", """{"type":"textarea","key":"description","label":"شرح"},""", StringComparison.Ordinal)
+            .Replace("""{"type":"number","key":"counter","label":"شمارنده"}""", """
+                {"type":"number","key":"counter","label":"شمارنده"},
+                {"type":"select","key":"channel","label":"کانال","required":true,"options":[{"value":"branch","label":"حضوری"},{"value":"web","label":"اینترنتی"}]}
+                """, StringComparison.Ordinal);
+        var rev = Int((await w.Admin.GetJson($"/api/forms/{form}"))["draftRev"]);
+        await w.Admin.PutJson($"/api/forms/{form}", new { schema = JsonNode.Parse(v2), rev });
+        await w.Admin.PostJson($"/api/forms/{form}/publish", new { });
+        var r3 = await Rec(w.Clerk, form, new { customer = "سوم", channel = "web" });
+        foreach (var r in new[] { r1.Id, r2.Id }) (await w.Designer.PostAsync($"/api/forms/{form}/records/{r}/watch", null)).EnsureSuccessStatusCode();
+        await app.Database.Db.Exec("delete from forms.watch_events where record_id = any(@ids)", new { ids = new[] { r1.Id, r2.Id, r3.Id } });
+        var all = new[] { new { id = r1.Id, version = 1 }, new { id = r2.Id, version = 1 }, new { id = r3.Id, version = 1 } };
+        var mapping = new[] { new { from = "note", to = "description" } };
+
+        // a mapping that does not hold for the form is refused before any record is touched
+        var kept = await TryStart(w.Clerk, form, new { action = "upgrade", records = all, mapping = new[] { new { from = "customer", to = "description" } } });
+        Assert.Equal(HttpStatusCode.BadRequest, kept.StatusCode);
+        Assert.Contains("«مشتری»", Str((await FormsKit.ErrorBody(kept))["title"]));
+
+        // without a channel the records of version 1 do not hold under version 2: each is reported, none moves
+        var missing = Id(await Start(w.Clerk, form, new { action = "upgrade", records = all, mapping }));
+        await RunBulk();
+        var report = await Items(w.Clerk, form, missing);
+        Assert.Equal(new[] { "failed", "failed", "unchanged" }, report.Select(i => Str(i["status"])).ToArray());
+        Assert.Contains("کانال", Str(report[0]["message"]));
+        Assert.Equal(1, await app.Database.Db.Scalar<int>("select form_version from forms.records where id = @id", new { id = r1.Id }));
+
+        var started = await Start(w.Clerk, form, new { action = "upgrade", records = all, mapping, values = Set(("channel", "branch")) });
+        Assert.Equal("upgrade", Str(started["action"]));
+        var changes = started["changes"]!.AsArray();
+        Assert.Equal(("نسخهٔ فرم", "۲"), (Str(changes[0]!["label"]), Str(changes[0]!["value"])));
+        Assert.Equal(("شرح", "از «یادداشت»"), (Str(changes[1]!["label"]), Str(changes[1]!["value"])));
+        Assert.Equal(("کانال", "حضوری"), (Str(changes[2]!["label"]), Str(changes[2]!["value"])));
+        var bulk = Id(started);
+        await RunBulk();
+
+        var done = await Summary(w.Clerk, form, bulk);
+        Assert.Equal((3, 2, 1, 0), (Int(done["processed"]), Int(done["succeeded"]), Int(done["unchanged"]), Int(done["failed"])));
+        var moved = await Data(r1.Id);
+        Assert.Equal(("یادداشت یکم", "branch", "یکم"), (Str(moved["description"]), Str(moved["channel"]), Str(moved["customer"])));
+        Assert.False(moved.ContainsKey("note"));
+        Assert.Equal(new[] { 2, 2, 2 }, (await app.Database.Db.Query<int>("select form_version from forms.records where id = any(@ids) order by id",
+            new { ids = new[] { r1.Id, r2.Id, r3.Id } })).ToArray());
+        Assert.Equal("web", Str((await Data(r3.Id))["channel"]));       // already on version 2: as it was
+        // each move as the clerk: its history keeps the note and names the versions, audited once per record
+        var history = await app.Database.Db.Query<(string Action, Guid? By, JsonObject Changes)>(
+            "select action, changed_by, changes from forms.record_history where record_id = @id order by id", new { id = r1.Id });
+        Assert.Equal(("upgrade", (Guid?)w.ClerkId), (history.Last().Action, history.Last().By));
+        Assert.Equal("یادداشت یکم", Str(history.Last().Changes["note"]!["from"]));
+        Assert.Equal((1, 2), (Int(history.Last().Changes["$formVersion"]!["from"]), Int(history.Last().Changes["$formVersion"]!["to"])));
+        Assert.Equal(2, await app.Count("select count(*) from core.audit_log where action = 'record.upgraded' and object_id = any(@ids)",
+            new { ids = new[] { r1.Id.ToString(), r2.Id.ToString() } }));
+        var items = await Items(w.Clerk, form, bulk);
+        Assert.Equal(new[] { "done", "done", "unchanged" }, items.Select(i => Str(i["status"])).ToArray());
+
+        // the watchers hear of it once, as a move: not as the values it changed
+        await Digest();
+        var note = Assert.Single(await WatchNotes(w.DesignerId, form));
+        Assert.Contains("به نسخهٔ تازهٔ فرم منتقل", note.Title);
+    }
+
     // ------------------------------------------------------------------------------------------ the other actions
 
     [DbFact]

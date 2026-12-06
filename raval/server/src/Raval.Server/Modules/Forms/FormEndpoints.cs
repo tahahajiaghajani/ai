@@ -17,7 +17,8 @@ namespace Raval.Modules.Forms;
 
 /// <summary>A schema to lint; <paramref name="FormId"/> the form it is a draft of (its checks over itself).</summary>
 public sealed record LintRequest(JsonNode? Schema, Guid? FormId = null);
-public sealed record ValidateRequest(JsonObject? Data, string? Status, Guid? RecordId);
+/// <summary>/validate: <paramref name="FormVersion"/> is the form version the page edits the record on (RecordInput.FormVersion).</summary>
+public sealed record ValidateRequest(JsonObject? Data, string? Status, Guid? RecordId, int? FormVersion = null);
 public sealed record QueryRequest(JsonNode? Filter, string? Q, string? Sort, int? Page, int? PageSize, Guid? ViewId, string? Status, string? GroupBy, bool? Deleted, bool? Mine,
     string? Rql = null, GroupQuery? Group = null, WindowQuery? Window = null);
 
@@ -259,7 +260,7 @@ public static class FormEndpoints
         g.MapPost("/{id:guid}/validate", async (Guid id, ValidateRequest req, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
         {
             var form = await Visible(forms, who, id, ct);
-            var (errors, data) = await records.Check(who, form, req.RecordId, req.Data ?? new JsonObject(), req.Status, ct);
+            var (errors, data) = await records.Check(who, form, req.RecordId, req.Data ?? new JsonObject(), req.Status, ct, req.FormVersion);
             return Results.Ok(new { valid = errors.Count == 0, errors, data });
         });
     }
