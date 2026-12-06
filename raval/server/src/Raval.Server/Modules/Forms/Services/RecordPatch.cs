@@ -4,6 +4,7 @@ using Raval.Core.Access;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Expressions;
 using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Modules.Forms.Model;
@@ -97,7 +98,9 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         // may not read a sensitive value whether their value equals it (a locked field keeps it either way)
         var asked = FormValidator.Clone(row.Data);
         foreach (var f in fields) asked[f.Key] = ValueNormalizer.Normalize(f, data[f.Key]);
-        var scope = FormValidator.Scope(schema, validator.ApplyCalcs(schema, asked));
+        // the rules read the person and the day as the save reads them (ExprContext)
+        var context = FormValidator.NeedsPerson(schema) ? await db.Use(c => ExprContext.Load(c, null, who, ct), ct) : ExprContext.Anonymous();
+        var scope = FormValidator.Scope(schema, validator.ApplyCalcs(schema, asked, context), context);
         RefuseLocked(fields.Where(f => !validator.Mode(schema.ByKey[f.Key], scope, states).Editable).ToList());
 
         // the values asked for that the person may not read (sensitive, without ViewSensitive on the record)

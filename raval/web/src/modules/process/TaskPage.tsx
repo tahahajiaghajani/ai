@@ -13,6 +13,7 @@ import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
+import { useFormContext } from "@/components/forms/context";
 import type { FormSchema } from "@/components/forms/schema";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
@@ -42,6 +43,7 @@ export function TaskPage() {
   const [comment, setComment] = useState("");
   const [dialog, setDialog] = useState<Dialog>(null);
   const [busy, setBusy] = useState(false);
+  const { context } = useFormContext(schema);
   useEffect(() => { if (d?.form) setData(d.form.data ?? {}); }, [d?.task.id, d?.form?.recordId]);
 
   const refresh = () => {
@@ -67,7 +69,7 @@ export function TaskPage() {
     const finalComment = (text ?? comment).trim();
     if (o.requireComment && !finalComment) { setDialog({ outcome: o }); return; }
     if (schema && d?.form && !d.form.readOnly && o.type !== "negative") {
-      const errs = validateForm(schema, data, d.form.fieldStates ?? undefined);
+      const errs = validateForm(schema, data, d.form.fieldStates ?? undefined, { context });
       setErrors(errs);
       if (Object.keys(errs).length > 0) return message.error("فیلدهای فرم را کامل کنید.");
     }
@@ -184,7 +186,8 @@ export function TaskPage() {
               {!d.form.available ? <Alert type="warning" title="ماژول فرم‌ها در دسترس نیست." /> : !schema ? (
                 fallbackSchema.isLoading ? <Spin /> : <Alert type="warning" title="فرم این مرحله پیدا نشد." />
               ) : (
-                <FormRenderer schema={schema} value={data} onChange={setData} fieldStates={d.form.fieldStates ?? undefined} readOnly={d.form.readOnly} errors={errors} />
+                <FormRenderer schema={schema} value={data} onChange={setData} fieldStates={d.form.fieldStates ?? undefined} readOnly={d.form.readOnly} errors={errors}
+                  newRecord={!d.form.recordId} />
               )}
             </Card>
           ) : (

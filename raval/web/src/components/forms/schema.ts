@@ -49,6 +49,9 @@ export interface FieldComponent {
   help?: string;
   required?: boolean;
   default?: unknown;
+  /** an expression evaluated once, for the person who creates the record (currentUser(), currentUnit(), today() …): its
+   *  value when it fits the field, otherwise `default`. The server decides it on create; the browser previews it. */
+  defaultExpr?: string;
   validation?: Validation;
   /** expressions over the form values (helpers of lib/expr.ts) */
   visibleIf?: string;
@@ -160,6 +163,9 @@ export const SCALAR_TYPES: FieldType[] = [
   "number", "currency", "percent", "rating", "slider", "date", "datetime", "time", "select", "radio", "checkbox", "switch",
   "calc", "hidden", "autonumber", "lookup", "user", "group", "orgUnit",
 ];
+
+/** Types a default expression fills (server: FormValidator.TakesDefaultExpr): not computed, file, grid or lookup fields. */
+export const takesDefaultExpr = (type: FieldType) => !COMPUTED_TYPES.includes(type) && !FILE_TYPES.includes(type) && type !== "grid" && type !== "lookup";
 
 /** Value of a missing field in expressions (server: FormValidator.MissingValue). */
 export function missingValue(type: FieldType): unknown {

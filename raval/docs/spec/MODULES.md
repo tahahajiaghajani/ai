@@ -70,6 +70,15 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   content, any other tag unwrapped): the server cleans it when a schema is created, saved, restored and published
   and serves older versions cleaned (`Model/StaticHtml.cs`); the browser cleans it again before it shows it
   (`sanitizeHtml` in `FormRenderer.tsx`, the same lists).
+- **Context and defaults:** expressions (conditions, calculations, rules, defaults) read who fills the form and when:
+  `$me`, `$myUnit`, `$myRoles`, `$today`, `currentUser()`, `currentUnit()`, `hasRole('code')`, `today()`, `age(date)`
+  (whole Jalali years), and helpers by Persian names (`امروز()`, `من()`, `واحد_من()`, `نقش_دارد()`, `سن()`, `جمع()` …).
+  A field's default expression (`defaultExpr`: applicant = `currentUser()`, branch = `currentUnit()`, date = `today()`)
+  is decided by the server once, when the record is created, for the person creating it; a value that does not fit the
+  field gives way to its fixed default, and a read-only one cannot be sent from the browser. `GET /api/forms/context`
+  gives the browser the same values for its preview (the person's own name, title, unit and role codes only). The
+  designer offers ready picks («من»، «واحد من»، «امروز») and lint names unknown variables and helpers called without
+  parentheses.
 - **AI:** "generate a form from a Persian description" (LLM → schema JSON constrained by a JSON schema, then
   validated and normalised server-side; suggest validators from field names, e.g. «کد ملی» → nationalCode),
   "fill from document" (upload a PDF/DOCX/image text → LLM extracts values for the form's fields; sensitive

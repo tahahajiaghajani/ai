@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using System.Runtime.CompilerServices;
+using Raval.Core.Expressions;
 using Raval.Core.Persian;
 using Raval.Modules.Forms.Model;
 
@@ -25,14 +27,71 @@ public sealed class FormValidator(ExprRunner expr)
     public static JsonNode? MissingValue(string type) =>
         FieldTypes.TextLike.Contains(type) ? JsonValue.Create("") : FieldTypes.Arrays.Contains(type) ? new JsonArray() : null;
 
-    /// <summary>The data with every field present (missing or null values replaced by <see cref="MissingValue"/>).</summary>
-    public static JsonObject Scope(ParsedSchema schema, JsonObject data)
+    /// <summary>The data with every field present (missing or null values replaced by <see cref="MissingValue"/>), and the
+    /// variables of the context (<see cref="ExprContext"/>: the person and the day; none given, no person).</summary>
+    public static JsonObject Scope(ParsedSchema schema, JsonObject data, ExprContext? context = null)
     {
         var scope = new JsonObject();
         foreach (var (k, v) in data) scope[k] = v?.DeepClone();
         foreach (var f in schema.Fields)
             if (!scope.TryGetPropertyValue(f.Key, out var v) || v is null) scope[f.Key] = MissingValue(f.Type);
+        (context ?? ExprContext.Anonymous()).AddTo(scope);
         return scope;
+    }
+
+    private static readonly ConditionalWeakTable<ParsedSchema, StrongBox<bool>> PersonUse = new();
+
+    /// <summary>Whether an expression of the form reads the person (<see cref="ExprContext.PersonVariables"/> or a helper that
+    /// reads them): only then is their context loaded (<see cref="ExprContext.Load"/>); the day needs no database.</summary>
+    public static bool NeedsPerson(ParsedSchema schema) => PersonUse.GetValue(schema, s =>
+    {
+        static bool Reads(string? source) => !string.IsNullOrWhiteSpace(source) && ExprRunner.Compile(source) is var c
+            && (c.Identifiers.Any(ExprContext.PersonVariables.Contains)
+                || c.Calls.Any(h => ExprContext.Reads.TryGetValue(h, out var v) && ExprContext.PersonVariables.Contains(v)));
+        static bool Field(FieldDef f) => Reads(f.VisibleIf) || Reads(f.RequiredIf) || Reads(f.ReadOnlyIf) || Reads(f.Calc)
+            || Reads(f.Validation?.Expr) || Reads(f.DefaultExpr) || (f.Components ?? []).Any(Field);
+        return new StrongBox<bool>(s.Entries.Any(e => Field(e.Field) || e.ContainerConditions.Any(Reads)));
+    }).Value;
+
+    /// <summary>Types a default expression fills (not computed ones, files, tables or lookups); web: takesDefaultExpr.</summary>
+    public static bool TakesDefaultExpr(string type) =>
+        !FieldTypes.Computed.Contains(type) && !FieldTypes.Files.Contains(type) && type is not ("grid" or "lookup");
+
+    /// <summary>
+    /// The values a new record starts with (web: formDefaults): a field's default expression, evaluated once for the person
+    /// who creates it (<paramref name="context"/>) in the order of the form — each reads the defaults before it — when it gives
+    /// a value of the field's type, otherwise its fixed default. The server decides them on create: the browser's were a
+    /// preview, and a field the person may not change keeps what is decided here.
+    /// </summary>
+    public JsonObject Defaults(ParsedSchema schema, ExprContext? context = null)
+    {
+        var o = new JsonObject();
+        foreach (var f in schema.Fields)
+        {
+            if (FieldTypes.Computed.Contains(f.Type)) continue;
+            JsonNode? computed = null;
+            if (!string.IsNullOrWhiteSpace(f.DefaultExpr) && TakesDefaultExpr(f.Type)
+                && DefaultValue(f, expr.TryEval(f.DefaultExpr, ExprRunner.From(Scope(schema, o, context)), null)) is { } v
+                && !Empty(v) && CheckType(f, v) is null)
+                computed = v;
+            if (computed is not null) o[f.Key] = computed;
+            else if (f.Default is not null) o[f.Key] = ValueNormalizer.Normalize(f, f.Default);
+        }
+        return o;
+    }
+
+    /// <summary>A default expression's value as its field takes it (web: defaultValue in FormRenderer.tsx): a person, group or
+    /// unit only from a value of its kind — currentUser() fills a person field, currentUnit() a unit field, never the other —
+    /// or an id; a list of people keeps the people in it ([currentUser()] without a person is empty); others normalized.</summary>
+    private static JsonNode? DefaultValue(FieldDef f, JsonNode? v)
+    {
+        if (!FieldTypes.Principals.Contains(f.Type)) return ValueNormalizer.Normalize(f, v);
+        var kind = f.Type switch { "group" => "group", "orgUnit" => "org_unit", _ => "user" };
+        bool Fits(JsonNode? x) => x is JsonObject o ? (J.Str(o, "type") ?? kind) == kind : x is JsonValue;
+        if (f.Type != "users") return Fits(v) && ValueNormalizer.Normalize(f, v) is JsonObject one ? one : null;
+        var people = v is JsonArray a ? a.Where(Fits) : Fits(v) ? [v] : [];
+        var normalized = ValueNormalizer.Normalize(f, new JsonArray(people.Select(x => x?.DeepClone()).ToArray())) as JsonArray ?? [];
+        return new JsonArray(normalized.OfType<JsonObject>().Select(x => (JsonNode?)x.DeepClone()).ToArray());
     }
 
     public static JsonObject RowScope(FieldDef grid, JsonNode? row)
@@ -73,13 +132,13 @@ public sealed class FormValidator(ExprRunner expr)
     // ------------------------------------------------------------------ calculations
 
     /// <summary>Grid row calculations, then the form's calc fields until values settle (at most three passes).</summary>
-    public JsonObject ApplyCalcs(ParsedSchema schema, JsonObject data)
+    public JsonObject ApplyCalcs(ParsedSchema schema, JsonObject data, ExprContext? context = null)
     {
         var next = Clone(data);
         foreach (var g in schema.Fields.Where(f => f.Type == "grid" && f.Components?.Any(c => !string.IsNullOrWhiteSpace(c.Calc)) == true))
         {
             if (next[g.Key] is not JsonArray rows) continue;
-            var scope = Scope(schema, next);
+            var scope = Scope(schema, next, context);
             var updated = new JsonArray();
             foreach (var row in rows)
             {
@@ -103,7 +162,7 @@ public sealed class FormValidator(ExprRunner expr)
             var changed = false;
             foreach (var f in calcs)
             {
-                var v = expr.TryEval(f.Calc, ExprRunner.From(Scope(schema, next)), null);
+                var v = expr.TryEval(f.Calc, ExprRunner.From(Scope(schema, next, context)), null);
                 if (!JsonNode.DeepEquals(v, next[f.Key]))
                 {
                     next[f.Key] = v;
@@ -131,10 +190,11 @@ public sealed class FormValidator(ExprRunner expr)
     public static string Required(FieldDef f) => $"«{f.Label}» لازم است.";
 
     /// <summary>Same rules as the web's validateForm. <paramref name="skip"/>: keys not checked (masked values the person did not change).</summary>
-    public Dictionary<string, string[]> Validate(ParsedSchema schema, JsonObject data, IReadOnlyDictionary<string, string>? states, IReadOnlySet<string>? skip = null)
+    public Dictionary<string, string[]> Validate(ParsedSchema schema, JsonObject data, IReadOnlyDictionary<string, string>? states, IReadOnlySet<string>? skip = null,
+        ExprContext? context = null)
     {
         var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
-        var scope = Scope(schema, data);
+        var scope = Scope(schema, data, context);
         foreach (var e in schema.Entries)
         {
             var f = e.Field;

@@ -6,6 +6,7 @@ using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Conditions;
 using Raval.Core.Data;
+using Raval.Core.Expressions;
 using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Persian;
@@ -244,10 +245,14 @@ public sealed partial class RecordStore(
         var canViewSensitive = who.IsSystem || perms.Has(Perm.ViewSensitive);
         var fieldAccess = await security.FieldAccess(who, schema, current, ct);
         var states = RecordSecurity.MergeStates(options.FieldStates, fieldAccess);
+        // the person and the day the form's expressions read: defaults, conditions, calculations and rules are decided here
+        // for the person saving (the browser only previewed them); the directory is read only when an expression reads the person
+        var context = FormValidator.NeedsPerson(schema) ? await ExprContext.Load(c, tx, who, ct) : ExprContext.Anonymous();
 
         // ---- values: normalize what the person may change, keep the rest
         var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
-        var baseData = existing is null ? Defaults(schema) : FormValidator.Clone(existing.Data);
+        // a new record starts with the defaults decided for its creator (default expressions are evaluated once, here)
+        var baseData = existing is null ? validator.Defaults(schema, context) : FormValidator.Clone(existing.Data);
         var candidate = FormValidator.Clone(baseData);
         var maskedKept = new HashSet<string>(StringComparer.Ordinal);
         foreach (var f in schema.Fields)
@@ -276,7 +281,7 @@ public sealed partial class RecordStore(
         // the person's value of a locked field never unlocks or shows another field.
         for (var pass = 0; pass <= schema.Entries.Count; pass++)
         {
-            var scope = FormValidator.Scope(schema, validator.ApplyCalcs(schema, candidate));
+            var scope = FormValidator.Scope(schema, validator.ApplyCalcs(schema, candidate, context), context);
             var restored = false;
             foreach (var e in schema.Entries)
             {
@@ -289,7 +294,7 @@ public sealed partial class RecordStore(
             }
             if (!restored) break;
         }
-        var final = validator.ApplyCalcs(schema, candidate);
+        var final = validator.ApplyCalcs(schema, candidate, context);
         foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) Restore(final, baseData, f.Key);
         if (existing is null) foreach (var key in final.Select(x => x.Key).ToList()) if (schema.Field(key) is null) final.Remove(key);
 
@@ -297,7 +302,7 @@ public sealed partial class RecordStore(
             .Where(k => existing is null || !JsonNode.DeepEquals(baseData[k], final[k])).ToHashSet(StringComparer.Ordinal);
         await ResolveReferences(tx, who, engine, schema, final, existing?.Id, changedKeys, errors, ct);
         if (status != "draft")
-            foreach (var (k, v) in validator.Validate(schema, final, states, maskedKept)) errors.TryAdd(k, v);
+            foreach (var (k, v) in validator.Validate(schema, final, states, maskedKept, context)) errors.TryAdd(k, v);
         // a check does not answer for sensitive values the person may not read (no silent oracle on them)
         if (errors.Count == 0 && status != "draft")
             await CheckUnique(tx, formId, existing?.Id, schema, final, errors, ct, skipSensitive: mode == SaveMode.Check && !canViewSensitive, current);
@@ -361,14 +366,6 @@ public sealed partial class RecordStore(
     }
 
     // ================================================================== save helpers
-
-    private static JsonObject Defaults(ParsedSchema schema)
-    {
-        var o = new JsonObject();
-        foreach (var f in schema.Fields)
-            if (f.Default is not null && !FieldTypes.Computed.Contains(f.Type)) o[f.Key] = ValueNormalizer.Normalize(f, f.Default);
-        return o;
-    }
 
     private static void Restore(JsonObject target, JsonObject source, string key)
     {

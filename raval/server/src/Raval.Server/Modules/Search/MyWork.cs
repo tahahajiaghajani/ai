@@ -3,6 +3,7 @@ using Dapper;
 using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Expressions;
 using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Modules.Forms.Model;
@@ -296,9 +297,10 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
 
     /// <summary>What «به من بسپار» is decided on, as the record patch path decides a change: the record's version and the
     /// form's current one, the record's data, the person's field access and their right to sensitive values on the record,
-    /// and the field states of the open step of the record's case (null when no open case holds it).</summary>
+    /// and the field states of the open step of the record's case (null when no open case holds it), and the person and day
+    /// the rules read (ExprContext: the person's when they read the person, as the patch reads them).</summary>
     private sealed record Facts(ParsedSchema Schema, ParsedSchema Current, JsonObject Data, IReadOnlyDictionary<string, string> FieldAccess,
-        IReadOnlyDictionary<string, string>? Step, bool CanSensitive);
+        IReadOnlyDictionary<string, string>? Step, bool CanSensitive, ExprContext Context);
 
     /// <summary>The «مسئول» user fields of the record's version (<see cref="Collaboration.ResponsibleFields"/>, the record's
     /// definition first).</summary>
@@ -349,7 +351,7 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
             {
                 var asked = FormValidator.Clone(x.Data);
                 asked[f.Key] = ValueNormalizer.Normalize(f, With(f, x.Data, user));
-                var scope = FormValidator.Scope(x.Schema, validator.ApplyCalcs(x.Schema, asked));
+                var scope = FormValidator.Scope(x.Schema, validator.ApplyCalcs(x.Schema, asked, x.Context), x.Context);
                 if (!validator.Mode(x.Schema.ByKey[f.Key], scope, states).Editable) continue;
             }
             return new Target(f, false);
@@ -390,11 +392,16 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
         IReadOnlyDictionary<(Guid Instance, Guid Form), IReadOnlyDictionary<string, string>> steps = cases.Count > 0 && caseSteps.FirstOrDefault() is { } stepsOf
             ? await stepsOf.OpenFieldStates(cases, ct)
             : new Dictionary<(Guid Instance, Guid Form), IReadOnlyDictionary<string, string>>();
+        // the person's context, read once: for the first form whose rules read the person
+        ExprContext? person = null;
+        async Task<ExprContext> ContextOf(ParsedSchema s) =>
+            FormValidator.NeedsPerson(s) ? person ??= await db.Use(c => ExprContext.Load(c, null, who, ct), ct) : ExprContext.Anonymous();
         foreach (var (row, form, schema, current, perms) in decide)
         {
             if (!data.TryGetValue(row.Id, out var recordData)) continue;
             var step = row.ProcessInstanceId is { } instance ? steps.GetValueOrDefault((instance, form.Id)) : null;
-            var facts = new Facts(schema, current, recordData, await security.FieldAccess(who, schema, current, ct), step, perms.Has(Perm.ViewSensitive));
+            var facts = new Facts(schema, current, recordData, await security.FieldAccess(who, schema, current, ct), step, perms.Has(Perm.ViewSensitive),
+                await ContextOf(schema));
             if (TargetOf(facts, user).Field is { } f) hints[row.Id] = new JsonObject { ["field"] = f.Key, ["label"] = f.Label };
         }
         return hints;
@@ -418,7 +425,9 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         // the open step of the record's case, as the patch reads it
         var step = row.ProcessInstanceId is { } instance && caseSteps.FirstOrDefault() is { } steps ? await steps.OpenFieldStates(instance, form.Id, ct) : null;
-        var target = TargetOf(new Facts(schema, current, row.Data, await security.FieldAccess(who, schema, current, ct), step, perms.Has(Perm.ViewSensitive)), user);
+        var context = FormValidator.NeedsPerson(schema) ? await db.Use(c => ExprContext.Load(c, null, who, ct), ct) : ExprContext.Anonymous();
+        var target = TargetOf(new Facts(schema, current, row.Data, await security.FieldAccess(who, schema, current, ct), step, perms.Has(Perm.ViewSensitive),
+            context), user);
         var set = new JsonObject();
         string field, label;
         if (target.Field is { } f)

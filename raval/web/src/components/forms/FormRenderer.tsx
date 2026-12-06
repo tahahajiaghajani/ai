@@ -12,24 +12,27 @@ import { useQuery } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
 import { JalaliInput } from "./JalaliInput";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
-import { tryEval } from "@/lib/expr";
-import { parseInstant } from "@/lib/jalali";
+import { contextVars, tryEval, type ExprContext } from "@/lib/expr";
+import { jalaliDate } from "@/lib/conditions";
+import { parseInstant, tehranDay } from "@/lib/jalali";
 import { enDigits, faNum, numberToWords } from "@/lib/persian";
 import { cardBank, validCard, validLegalId, validMobile, validNationalCode, validPostalCode, validSheba } from "@/lib/validators";
 import {
-  ARRAY_TYPES, COMPUTED_TYPES, fieldEntries, flattenFields, isContainer, missingValue, NON_VALUE_TYPES,
+  ARRAY_TYPES, COMPUTED_TYPES, fieldEntries, flattenFields, isContainer, missingValue, NON_VALUE_TYPES, NUMERIC_TYPES, PRINCIPAL_TYPES, takesDefaultExpr,
   type Component, type FieldComponent, type FieldStates, type FormSchema,
 } from "./schema";
+import { useFormContext } from "./context";
 
 export type FormErrors = Record<string, string>;
 
 // ============================================================================ logic (server twin: FormValidator)
 
-/** The data with every field present: missing or null values read as "" (text-like), [] (lists) or null. */
-export function exprScope(schema: FormSchema, data: Record<string, any>): Record<string, any> {
+/** The data with every field present: missing or null values read as "" (text-like), [] (lists) or null; and the context's
+ *  variables ($me, $myUnit, $myRoles, $today: no person and Tehran's today without a context). */
+export function exprScope(schema: FormSchema, data: Record<string, any>, context?: ExprContext | null): Record<string, any> {
   const scope: Record<string, any> = { ...data };
   for (const f of flattenFields(schema.components)) if (scope[f.key] === undefined || scope[f.key] === null) scope[f.key] = missingValue(f.type);
-  return scope;
+  return Object.assign(scope, contextVars(context));
 }
 
 function rowScope(grid: FieldComponent, row: unknown): Record<string, any> {
@@ -44,12 +47,12 @@ const stored = (v: unknown) => (v === undefined || (typeof v === "number" && !is
 const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
 /** Grid row calculations, then calc fields until values settle (at most three passes). */
-export function applyCalcs(schema: FormSchema, data: Record<string, any>): Record<string, any> {
+export function applyCalcs(schema: FormSchema, data: Record<string, any>, context?: ExprContext | null): Record<string, any> {
   const fields = flattenFields(schema.components);
   let next = { ...data };
   for (const g of fields) {
     if (g.type !== "grid" || !(g.components ?? []).some((c) => !blank(c.calc)) || !Array.isArray(next[g.key])) continue;
-    const scope = exprScope(schema, next);
+    const scope = exprScope(schema, next, context);
     const rows = (next[g.key] as unknown[]).map((row) => {
       let r: Record<string, any> = row && typeof row === "object" && !Array.isArray(row) ? { ...(row as any) } : {};
       for (const c of g.components!.filter((c) => !blank(c.calc))) {
@@ -65,7 +68,7 @@ export function applyCalcs(schema: FormSchema, data: Record<string, any>): Recor
   for (let pass = 0; pass < 3; pass++) {
     let changed = false;
     for (const f of calcs) {
-      const v = stored(tryEval(f.calc, exprScope(schema, next), null));
+      const v = stored(tryEval(f.calc, exprScope(schema, next, context), null));
       if (!same(v, next[f.key])) {
         next = { ...next, [f.key]: v };
         changed = true;
@@ -90,10 +93,12 @@ export function fieldMode(f: FieldComponent, data: Record<string, any>, states?:
 const empty = (v: unknown) => v === null || v === undefined || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0);
 const requiredMessage = (f: FieldComponent) => `«${f.label}» لازم است.`;
 
-/** Client-side validation; the server validates again with the same rules. `skip`: masked values left unchanged. */
-export function validateForm(schema: FormSchema, data: Record<string, any>, states?: FieldStates, opts?: { skip?: string[] }): FormErrors {
+/** Client-side validation; the server validates again with the same rules. `skip`: masked values left unchanged;
+ *  `context`: the person's (useFormContext), as the conditions and rules read it. */
+export function validateForm(schema: FormSchema, data: Record<string, any>, states?: FieldStates,
+  opts?: { skip?: string[]; context?: ExprContext | null }): FormErrors {
   const errors: FormErrors = {};
-  const scope = exprScope(schema, data);
+  const scope = exprScope(schema, data, opts?.context);
   for (const { field: f, conditions } of fieldEntries(schema.components)) {
     const parentVisible = conditions.every((c) => !!tryEval(c, scope, true));
     const m = fieldMode(f, scope, states, false, parentVisible);
@@ -110,6 +115,66 @@ export function validateForm(schema: FormSchema, data: Record<string, any>, stat
     if (err) errors[f.key] = err;
   }
   return errors;
+}
+
+/**
+ * The values a new record starts with (server: FormValidator.Defaults): a field's default expression, evaluated once for the
+ * person who creates it (`context`) in the order of the form — each reads the defaults before it — when it gives a value of
+ * the field's type, otherwise its fixed default. The server decides them again on create; this is the browser's preview.
+ */
+export function formDefaults(schema: FormSchema, context?: ExprContext | null): Record<string, any> {
+  const o: Record<string, any> = {};
+  for (const f of flattenFields(schema.components)) {
+    if (COMPUTED_TYPES.includes(f.type)) continue;
+    let computed: unknown = null;
+    if (!blank(f.defaultExpr) && takesDefaultExpr(f.type)) {
+      const v = defaultValue(f, tryEval(f.defaultExpr, exprScope(schema, o, context), null));
+      if (!empty(v) && checkType(f, v) === null) computed = v;
+    }
+    if (computed !== null) o[f.key] = computed;
+    else if (f.default !== undefined && f.default !== null) o[f.key] = f.default;
+  }
+  return o;
+}
+
+/** A default expression's value as its field takes it (server: FormValidator.DefaultValue and ValueNormalizer): a person,
+ *  group or unit only from a value of its kind — currentUser() fills a person field, currentUnit() a unit field — or an id;
+ *  a list of people keeps the people in it; numbers from text; a Jalali date or a time as the date field stores it. */
+function defaultValue(f: FieldComponent, v: unknown): unknown {
+  if (v === undefined || v === null || (typeof v === "string" && !v.trim())) return null;
+  if (PRINCIPAL_TYPES.includes(f.type)) {
+    const kind = f.type === "group" ? "group" : f.type === "orgUnit" ? "org_unit" : "user";
+    const fits = (x: unknown) => (x !== null && typeof x === "object" ? !Array.isArray(x) && ((x as any).type ?? kind) === kind : typeof x === "string");
+    const principal = (x: unknown) => {
+      const id = x !== null && typeof x === "object" ? (x as any).id : x;
+      return typeof id === "string" && GUID.test(id) ? { type: kind, id: id.toLowerCase(), name: x !== null && typeof x === "object" ? ((x as any).name ?? null) : null } : null;
+    };
+    if (f.type !== "users") return fits(v) ? principal(v) : null;
+    return (Array.isArray(v) ? v : [v]).filter(fits).map(principal).filter((x) => x !== null);
+  }
+  if (NUMERIC_TYPES.includes(f.type) && typeof v === "string") {
+    const n = Number(enDigits(v).replace(/[,٬\s]/g, "").replace("٫", "."));
+    return isFinite(n) ? n : v;
+  }
+  if ((f.type === "date" || f.type === "datetime") && typeof v === "string") return dateDefault(f.type, v);
+  return v;
+}
+
+const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A date or time text as a date or time field stores it (server: ValueNormalizer): a Jalali date or time is converted, a
+ *  time is its Tehran day in a date field, a date its Tehran midnight in a time field; other text stays (and fails the type). */
+function dateDefault(type: "date" | "datetime", v: string): string {
+  const s = enDigits(v).trim();
+  const j = jalaliDate(s);
+  if (type === "date") {
+    if (j) return tehranDay(j.start);
+    if (isIsoDate(s)) return s;
+    return isIsoDateTime(s) ? tehranDay(parseInstant(s)) : s;
+  }
+  if (j) return new Date(j.start).toISOString();
+  const at = isIsoDate(s) || isIsoDateTime(s) ? parseInstant(s) : NaN;
+  return Number.isNaN(at) ? s : new Date(at).toISOString();
 }
 
 /** A list-valued field (grid, multiselect, checkboxes, users, files) with a minimum number of rows or items: the minimum
@@ -313,6 +378,8 @@ interface Props {
   version?: number | "draft";
   /** keys whose values are masked (sensitive fields the person may not see) */
   masked?: string[];
+  /** the data is a new record's: default expressions are evaluated for the person (the server decides them again on create) */
+  newRecord?: boolean;
 }
 
 interface Ctx {
@@ -333,25 +400,31 @@ const DEFAULT_CTX: Ctx = { schema: { components: [] }, data: {}, scope: {}, set:
 /** FieldInput also works on its own (e.g. a designer's default value): then there is no form around it. */
 const useCtx = () => useContext(RenderCtx) ?? DEFAULT_CTX;
 
-export function FormRenderer({ schema, value, onChange, fieldStates, readOnly, errors, formId, version, masked }: Props) {
+export function FormRenderer({ schema, value, onChange, fieldStates, readOnly, errors, formId, version, masked, newRecord }: Props) {
   const data = value ?? {};
-  const set = (key: string, v: unknown) => onChange?.(applyCalcs(schema, clearDependents(schema, key, { ...data, [key]: v })));
+  // the person and the day the expressions read (fetched only when they read the person)
+  const { context, ready } = useFormContext(schema);
+  const set = (key: string, v: unknown) => onChange?.(applyCalcs(schema, clearDependents(schema, key, { ...data, [key]: v }), context));
   useEffect(() => {
-    // defaults and calculations on first render
-    if (readOnly) return;
+    // defaults and calculations on first render — a new record's default expressions once the person's context is known
+    if (readOnly || !ready) return;
     const withDefaults = { ...data };
     let changed = false;
-    for (const f of flattenFields(schema.components)) {
-      if (withDefaults[f.key] === undefined && f.default !== undefined && f.default !== null && !COMPUTED_TYPES.includes(f.type)) {
-        withDefaults[f.key] = f.default;
+    const defaults: Record<string, any> = newRecord ? formDefaults(schema, context) : {};
+    if (!newRecord)
+      for (const f of flattenFields(schema.components))
+        if (f.default !== undefined && f.default !== null && !COMPUTED_TYPES.includes(f.type)) defaults[f.key] = f.default;
+    for (const [k, v] of Object.entries(defaults)) {
+      if (withDefaults[k] === undefined) {
+        withDefaults[k] = v;
         changed = true;
       }
     }
-    const calc = applyCalcs(schema, withDefaults);
+    const calc = applyCalcs(schema, withDefaults, context);
     if (changed || JSON.stringify(calc) !== JSON.stringify(data)) onChange?.(calc);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [schema]);
-  const scope = useMemo(() => exprScope(schema, data), [schema, data]);
+  }, [schema, ready]);
+  const scope = useMemo(() => exprScope(schema, data, context), [schema, data, context]);
   const ctx: Ctx = { schema, data, scope, set, states: fieldStates, readOnly, errors, formId, version, masked };
   return (
     <RenderCtx.Provider value={ctx}>

@@ -12,6 +12,7 @@ import { AccessDenied, RequestAccessButton, refusedSecurable } from "@/component
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { NotFound } from "@/components/NotFound";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
+import { useFormContext } from "@/components/forms/context";
 import { formatValue } from "@/components/forms/format";
 import { isolateCode, WithCode } from "@/components/forms/Bidi";
 import { fieldByKey, STATUS_LABELS, type FieldComponent } from "@/components/forms/schema";
@@ -45,6 +46,8 @@ export function RecordPage() {
   useEffect(() => {
     if (view.data) setData(view.data.record.data);
   }, [view.data]);
+  // the person and the day the record's conditions and rules read
+  const { context } = useFormContext(view.data?.schema);
 
   if (view.isLoading) return <div className="page"><Spin /></div>;
   if (view.error) return (view.error as any)?.status === 404 ? <NotFound />
@@ -74,7 +77,7 @@ export function RecordPage() {
 
   const save = async (status?: "submitted") => {
     if (status === "submitted") {
-      const errs = validateForm(v.schema, data, v.fieldAccess, { skip: v.masked });
+      const errs = validateForm(v.schema, data, v.fieldAccess, { skip: v.masked, context });
       setErrors(errs);
       if (Object.keys(errs).length) {
         message.error(`${faNum(Object.keys(errs).length)} مورد نیاز به اصلاح دارد.`);

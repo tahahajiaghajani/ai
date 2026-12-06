@@ -8,6 +8,7 @@ import { api, ApiError, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { AccessDenied, refusedSecurable } from "@/components/AccessDenied";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
+import { useFormContext } from "@/components/forms/context";
 import { flattenFields, type FieldStates, type FormSchema } from "@/components/forms/schema";
 import { CaseNumber } from "./shared";
 
@@ -67,6 +68,7 @@ export function StartPage() {
   const [businessKey, setBusinessKey] = useState("");
   const [errors, setErrors] = useState<FormErrors>({});
   const [busy, setBusy] = useState<string | null>(null);
+  const { context } = useFormContext(schema);
   useEffect(() => {
     if (draft.data) {
       const { __businessKey, ...rest } = draft.data.data ?? {};
@@ -101,7 +103,7 @@ export function StartPage() {
 
   const start = async () => {
     if (schema) {
-      const errs = validateForm(schema, data, f?.fieldStates ?? undefined);
+      const errs = validateForm(schema, data, f?.fieldStates ?? undefined, { context });
       setErrors(errs);
       if (Object.keys(errs).length > 0) return message.error("فیلدهای فرم را کامل کنید.");
     }
@@ -147,7 +149,7 @@ export function StartPage() {
           </Form>
         )}
         {schema ? (
-          <FormRenderer schema={schema} value={data} onChange={setData} fieldStates={f?.fieldStates ?? undefined} errors={errors} />
+          <FormRenderer schema={schema} value={data} onChange={setData} fieldStates={f?.fieldStates ?? undefined} errors={errors} newRecord />
         ) : f?.formId && fallback.isLoading ? <Spin /> : (
           !formMissing && <div className="muted">این فرایند فرم شروع ندارد؛ با «ارسال» پرونده آغاز می‌شود.</div>
         )}

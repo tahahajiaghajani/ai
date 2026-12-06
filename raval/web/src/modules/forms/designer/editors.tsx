@@ -6,9 +6,9 @@ import { api } from "@/app/api";
 import { ConditionBuilder } from "@/components/ConditionBuilder";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { flattenFields, SYSTEM_FIELDS, type FieldComponent, type FormSchema, type Option, type OptionsSource } from "@/components/forms/schema";
-import { HELPERS } from "@/lib/expr";
+import { ALIASES, CONTEXT_VARS, HELPER_NAMES } from "@/lib/expr";
 import type { FormSummary } from "../api";
-import { checkExpression } from "./lint";
+import { checkExpression, knownName, unknownName } from "./lint";
 
 const HELPER_DOCS: Record<string, string> = {
   sum: "جمع: sum(a, b) یا sum(list)", avg: "میانگین", min: "کمینه", max: "بیشینه", count: "تعداد مقدارهای پر",
@@ -19,7 +19,18 @@ const HELPER_DOCS: Record<string, string> = {
   today: "امروز (yyyy-mm-dd)", now: "اکنون", addDays: "افزودن روز: addDays(date, 3)", diffDays: "فاصلهٔ روزها: diffDays(a, b)", jalali: "تاریخ شمسی",
   faDigits: "رقم فارسی", enDigits: "رقم لاتین", validNationalCode: "کد ملی معتبر", validLegalId: "شناسهٔ ملی معتبر", validSheba: "شبای معتبر",
   validCard: "کارت معتبر", validMobile: "همراه معتبر", validPostalCode: "کد پستی معتبر",
+  currentUser: "من: شخصی که فرم را پر می‌کند", currentUnit: "واحد سازمانی من", hasRole: "سمت دارم: hasRole('code')",
+  age: "سن به سال شمسی: age(birthDate)",
 };
+
+/** The variables of the context (lib/expr ExprContext): the person, their unit and roles, the day. */
+const CONTEXT_DOCS: Record<string, string> = {
+  $me: "من ($me.name، $me.title)", $myUnit: "واحد من ($myUnit.name، $myUnit.code)", $myRoles: "کد سمت‌های من", $today: "امروز",
+};
+
+/** Persian names of each helper («امروز» for today). */
+const PERSIAN_NAMES: Record<string, string[]> = {};
+for (const [alias, helper] of Object.entries(ALIASES)) (PERSIAN_NAMES[helper] ??= []).push(alias);
 
 /** A JavaScript expression of the form language with syntax/subset check and helpers to insert fields and functions. */
 export function ExpressionInput({ value, onChange, fields, extra, placeholder }: {
@@ -27,21 +38,22 @@ export function ExpressionInput({ value, onChange, fields, extra, placeholder }:
 }) {
   const check = useMemo(() => (value && value.trim() ? checkExpression(value) : null), [value]);
   const known = new Set([...fields.map((f) => f.key), ...(extra ?? [])]);
-  const unknown = check && !check.error ? check.identifiers.filter((i) => !known.has(i) && !(i in HELPERS)) : [];
+  const unknown = check && !check.error ? check.identifiers.filter((i) => !known.has(i) && !knownName(i)) : [];
   const insert = (text: string) => onChange(((value ?? "") + (value && !value.endsWith(" ") ? " " : "") + text).trimStart());
   return (
     <Space orientation="vertical" style={{ width: "100%" }} size={4}>
       <Input.TextArea className="ltr" autoSize={{ minRows: 1, maxRows: 5 }} value={value ?? ""} placeholder={placeholder}
         style={{ fontFamily: "Consolas, monospace", fontSize: 13 }} onChange={(e) => onChange(e.target.value.trim() ? e.target.value : undefined)} />
       <Space size={4} wrap>
-        <Dropdown menu={{ items: [...(extra ?? []).map((k) => ({ key: k, label: <span className="ltr">{k}</span> })), ...fields.map((f) => ({ key: f.key, label: <span>{f.label} <span className="muted ltr">{f.key}</span></span> }))], onClick: (e) => insert(e.key) }}>
+        <Dropdown menu={{ items: [...(extra ?? []).map((k) => ({ key: k, label: <span className="ltr">{k}</span> })), ...fields.map((f) => ({ key: f.key, label: <span>{f.label} <span className="muted ltr">{f.key}</span></span> })),
+          { type: "divider" as const }, ...CONTEXT_VARS.map((k) => ({ key: k, label: <span>{CONTEXT_DOCS[k]} <span className="muted ltr">{k}</span></span> }))], onClick: (e) => insert(e.key) }}>
           <Button size="small">درج فیلد</Button>
         </Dropdown>
-        <Dropdown menu={{ items: Object.keys(HELPERS).map((h) => ({ key: h, label: <span><span className="ltr">{h}()</span> <span className="muted">{HELPER_DOCS[h]}</span></span> })), onClick: (e) => insert(e.key + "()") }}>
+        <Dropdown menu={{ items: HELPER_NAMES.map((h) => ({ key: h, label: <span><span className="ltr">{h}()</span> {PERSIAN_NAMES[h] ? <span>{PERSIAN_NAMES[h].map((a) => `${a}()`).join("، ")} </span> : null}<span className="muted">{HELPER_DOCS[h]}</span></span> })), onClick: (e) => insert(e.key + "()") }}>
           <Button size="small">تابع‌ها</Button>
         </Dropdown>
         {check?.error ? <Typography.Text type="danger" style={{ fontSize: 12 }}>{check.error}</Typography.Text>
-          : unknown.length > 0 ? <Typography.Text type="warning" style={{ fontSize: 12 }}>نام ناشناخته: <span className="ltr">{unknown.join(", ")}</span></Typography.Text>
+          : unknown.length > 0 ? <Typography.Text type="warning" style={{ fontSize: 12 }}>نام ناشناخته: <span className="ltr">{unknown.join(", ")}</span> — {unknownName(unknown[0])}</Typography.Text>
           : check ? <Typography.Text type="success" style={{ fontSize: 12 }}>درست است</Typography.Text> : null}
       </Space>
     </Space>

@@ -25,6 +25,15 @@ public sealed class ExprRunner(ExpressionEngine engine)
         "validNationalCode", "validLegalId", "validSheba", "validCard", "validMobile", "validPostalCode",
     ];
 
+    /// <summary>Helpers that read the person and the day an expression runs for (<see cref="ExprContext"/>), and age(). They
+    /// came after field keys did, so a field may bear their name: then the name alone is that field's value and a call is
+    /// still the helper, in both evaluators (here the variable is renamed: <see cref="Names"/>).</summary>
+    public static readonly HashSet<string> ContextHelpers = ["currentUser", "currentUnit", "hasRole", "age"];
+
+    /// <summary>The helper a call names — its own name or a Persian one (<see cref="ExprAliases"/>) — or null.</summary>
+    public static string? HelperName(string name) =>
+        Helpers.Contains(name) || ContextHelpers.Contains(name) ? name : ExprAliases.Of(name);
+
     /// <summary>Names a field key may not use (helpers, expression variables, JavaScript words).</summary>
     public static readonly HashSet<string> Reserved =
     [
@@ -36,7 +45,13 @@ public sealed class ExprRunner(ExpressionEngine engine)
         "Promise", "Map", "Set", "globalThis", "constructor", "prototype", "__proto__",
     ];
 
-    public sealed record Compiled(string Source, string Runnable, IReadOnlySet<string> Identifiers, string? SyntaxError, string? SubsetError);
+    /// <param name="Calls">the helpers it calls, by their own names</param>
+    /// <param name="Renamed">variables named like a context helper and the name the runnable text gives them</param>
+    public sealed record Compiled(string Source, string Runnable, IReadOnlySet<string> Identifiers, string? SyntaxError, string? SubsetError,
+        IReadOnlySet<string> Calls, IReadOnlyDictionary<string, string> Renamed);
+
+    private static readonly IReadOnlySet<string> NoNames = new HashSet<string>();
+    private static readonly IReadOnlyDictionary<string, string> NoRenames = new Dictionary<string, string>();
 
     private static readonly ConcurrentDictionary<string, Compiled> Cache = new();
 
@@ -50,6 +65,9 @@ public sealed class ExprRunner(ExpressionEngine engine)
             var ids = new HashSet<string>(StringComparer.Ordinal);
             var edits = new List<(int Pos, int Len, string Text)>();
             var subset = Walk(expr, source, ids, edits);
+            var calls = new HashSet<string>(StringComparer.Ordinal);
+            var renamed = new Dictionary<string, string>(StringComparer.Ordinal);
+            Names(expr, calls, renamed, edits);
             var runnable = source;
             if (edits.Count > 0)
             {
@@ -58,11 +76,11 @@ public sealed class ExprRunner(ExpressionEngine engine)
                 runnable = sb.ToString();
                 try { new Parser().ParseExpression(runnable); } catch (ParseErrorException) { runnable = source; }
             }
-            result = new Compiled(source, runnable, ids, null, subset);
+            result = new Compiled(source, runnable, ids, null, subset, calls, renamed);
         }
         catch (ParseErrorException e)
         {
-            result = new Compiled(source, source, new HashSet<string>(), "خطای نگارشی: " + e.Description, null);
+            result = new Compiled(source, source, new HashSet<string>(), "خطای نگارشی: " + e.Description, null, NoNames, NoRenames);
         }
         if (Cache.Count > 5000) Cache.Clear();
         Cache[source] = result;
@@ -131,7 +149,7 @@ public sealed class ExprRunner(ExpressionEngine engine)
             case CallExpression call:
             {
                 if (call.Callee is not Identifier fn) return "فقط تابع‌های تعریف‌شده (مثل sum یا round) را می‌توان صدا زد.";
-                if (!Helpers.Contains(fn.Name)) return $"تابع «{fn.Name}» شناخته نیست.";
+                if (HelperName(fn.Name) is null) return $"تابع «{fn.Name}» شناخته نیست.";
                 string? err = null;
                 foreach (var a in call.Arguments)
                 {
@@ -157,6 +175,35 @@ public sealed class ExprRunner(ExpressionEngine engine)
             default:
                 return $"ساختار «{n.Type}» در عبارت پشتیبانی نمی‌شود.";
         }
+    }
+
+    /// <summary>
+    /// The helpers an expression calls, each by its own name (a call by a Persian name is rewritten to it), and its variables
+    /// named like a context helper — <c>age</c>, a field, beside <c>age(birthDate)</c> — renamed (<c>__age</c>), so the
+    /// field's value does not hide the helper: in the browser a call never reads a variable.
+    /// </summary>
+    private static void Names(Node expr, HashSet<string> calls, Dictionary<string, string> renamed, List<(int, int, string)> edits)
+    {
+        var nodes = expr.DescendantNodesAndSelf().ToList();
+        var callees = new HashSet<Node>(ReferenceEqualityComparer.Instance);
+        var properties = new HashSet<Node>(ReferenceEqualityComparer.Instance);
+        foreach (var n in nodes)
+        {
+            if (n is CallExpression { Callee: Identifier fn })
+            {
+                callees.Add(fn);
+                if (HelperName(fn.Name) is not { } name) continue;
+                calls.Add(name);
+                if (name != fn.Name) edits.Add((fn.Start, fn.End - fn.Start, name));
+            }
+            else if (n is MemberExpression { Computed: false } m) properties.Add(m.Property);
+        }
+        foreach (var n in nodes)
+            if (n is Identifier id && ContextHelpers.Contains(id.Name) && !callees.Contains(id) && !properties.Contains(id))
+            {
+                renamed[id.Name] = "__" + id.Name;
+                edits.Add((id.Start, id.End - id.Start, "__" + id.Name));
+            }
     }
 
     private static readonly HashSet<Operator> AllowedBinary =
@@ -186,8 +233,12 @@ public sealed class ExprRunner(ExpressionEngine engine)
         {
             if (id is "undefined" or "NaN" or "Infinity" || Helpers.Contains(id)) continue;
             var (found, value) = resolve(id);
-            if (found) vars[id] = value;
+            if (found) vars[c.Renamed.TryGetValue(id, out var runnable) ? runnable : id] = value;
         }
+        // the context variable each helper it calls reads (today() and age() the day, currentUser() the person …)
+        foreach (var call in c.Calls)
+            if (ExprContext.Reads.TryGetValue(call, out var name) && !vars.ContainsKey(name) && resolve(name) is (true, var value))
+                vars[name] = value;
         return engine.Evaluate(c.Runnable, vars);
     }
 

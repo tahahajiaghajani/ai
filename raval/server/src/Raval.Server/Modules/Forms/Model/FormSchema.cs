@@ -117,6 +117,9 @@ public sealed class FieldDef
     public string? Help { get; init; }
     public bool Required { get; init; }
     public JsonNode? Default { get; init; }
+    /// <summary>An expression giving the value a new record starts with (evaluated once, by the server, for the person who
+    /// creates it: <see cref="Validation.FormValidator.Defaults"/>); <see cref="Default"/> when it gives nothing.</summary>
+    public string? DefaultExpr { get; init; }
     public ValidationDef? Validation { get; init; }
     public string? VisibleIf { get; init; }
     public string? RequiredIf { get; init; }
@@ -261,6 +264,7 @@ public sealed class ParsedSchema
             Help = J.Str(c, "help"),
             Required = J.Bool(c, "required"),
             Default = c["default"]?.DeepClone(),
+            DefaultExpr = J.Str(c, "defaultExpr"),
             Validation = c["validation"] is JsonObject v ? new ValidationDef
             {
                 Min = J.Num(v, "min"),

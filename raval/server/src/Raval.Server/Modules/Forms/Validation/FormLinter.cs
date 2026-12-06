@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Raval.Core.Conditions;
+using Raval.Core.Expressions;
 using Raval.Modules.Forms.Model;
 
 namespace Raval.Modules.Forms.Validation;
@@ -64,6 +65,8 @@ public static partial class FormLinter
             if (string.IsNullOrWhiteSpace(key)) { issues.Add(LintIssue.Error(null, $"یک جزء از نوع «{Label(type)}» کلید ندارد.")); continue; }
             if (!KeyRe().IsMatch(key)) issues.Add(LintIssue.Error(key, $"کلید «{key}» باید با حرف کوچک لاتین شروع شود و فقط حرف و عدد لاتین داشته باشد (مثل loanAmount)."));
             else if (ExprRunner.Reserved.Contains(key)) issues.Add(LintIssue.Error(key, $"کلید «{key}» رزرو شده است؛ نام دیگری انتخاب کنید."));
+            else if (ExprRunner.ContextHelpers.Contains(key))
+                issues.Add(LintIssue.Warning(key, $"کلید «{key}» هم‌نام تابع {key}() است؛ در عبارت‌ها «{key}» مقدار این فیلد است و {key}(…) همان تابع."));
             if (!keys.Add(key)) issues.Add(LintIssue.Error(key, $"کلید «{key}» تکراری است."));
 
             switch (type)
@@ -164,6 +167,12 @@ public static partial class FormLinter
             foreach (var p in acc.HiddenFor.Concat(acc.ReadOnlyFor))
                 if (p.Type is not ("user" or "group" or "org_unit" or "role" or "everyone") || (p.Type != "everyone" && p.Id is null))
                     issues.Add(LintIssue.Error(k, $"دسترسی فیلد «{f.Label}» گیرندهٔ نامعتبر دارد."));
+        if (!string.IsNullOrWhiteSpace(f.DefaultExpr))
+        {
+            if (inGrid || !FormValidator.TakesDefaultExpr(f.Type))
+                issues.Add(LintIssue.Warning(k, $"عبارت پیش‌فرض «{f.Label}» نادیده گرفته می‌شود ({(inGrid ? "ستون جدول" : Label(f.Type))} با عبارت پر نمی‌شود)."));
+            else Expression(f.DefaultExpr, k, "مقدار پیش‌فرض", issues, known, null);
+        }
         if (f.Default is not null && FieldTypes.Computed.Contains(f.Type)) issues.Add(LintIssue.Warning(k, $"مقدار پیش‌فرض «{f.Label}» نادیده گرفته می‌شود."));
         else if (f.Default is JsonValue def && !FormValidator.Empty(def))
         {
@@ -250,10 +259,17 @@ public static partial class FormLinter
         }
         var allowed = new HashSet<string>(known, StringComparer.Ordinal);
         if (extra is not null) foreach (var e in extra) allowed.Add(e);
+        foreach (var v in ExprContext.Variables) allowed.Add(v);
         foreach (var id in c.Identifiers)
             if (!allowed.Contains(id) && !ExprRunner.Helpers.Contains(id) && id is not ("undefined" or "NaN" or "Infinity"))
-                issues.Add(LintIssue.Warning(key, $"{what}{(key is null ? "" : $" «{key}»")} به «{id}» اشاره می‌کند که فیلدی با این کلید نیست."));
+                issues.Add(LintIssue.Warning(key, $"{what}{(key is null ? "" : $" «{key}»")} به «{id}» اشاره می‌کند که {UnknownName(id)}"));
     }
+
+    /// <summary>What an unknown name is not (web: unknownName in designer/lint.ts).</summary>
+    public static string UnknownName(string id) =>
+        id.StartsWith('$') ? $"متغیر شناخته‌شده‌ای نیست؛ متغیرها: {string.Join("، ", ExprContext.Variables)}."
+        : ExprRunner.HelperName(id) is { } helper ? $"فیلدی با این کلید نیست؛ تابع {helper}() با پرانتز صدا زده می‌شود."
+        : "فیلدی با این کلید نیست.";
 
     private static void CalcCycles(ParsedSchema schema, List<LintIssue> issues)
     {
