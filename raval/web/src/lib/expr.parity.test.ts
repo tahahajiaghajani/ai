@@ -52,4 +52,20 @@ describe("parity with the server's ExpressionEngine", () => {
     expect(evaluateExpr("startsWith('متن')", {})).toBe(true);
     expect(evaluateExpr("diffDays('2026-12-01')", {})).toBe(0);
   });
+
+  it("lookupValue reads the columns taken with a lookup's choice", () => {
+    const vars = {
+      customer: { value: "C1", label: "علی", recordId: "r1", fields: { creditLimit: 100, zero: 0, none: null } },
+      items: [{ value: "P1", fields: { price: 100 } }, { value: "P2", fields: { price: 250 } }, { value: "P3" }],
+      plain: "C1", empty: null, odd: { fields: [1, 2] },
+    };
+    expect(evaluateExpr("lookupValue(customer, 'creditLimit') * 2", vars)).toBe(200);
+    expect(evaluateExpr("lookupValue(customer, 'zero')", vars)).toBe(0);
+    expect(evaluateExpr("lookupValue(customer, 'none') === null && lookupValue(customer, 'missing') === null", vars)).toBe(true);
+    expect(evaluateExpr("lookupValue(customer, 'toString') === null && lookupValue(customer) === null", vars)).toBe(true);
+    expect(evaluateExpr("lookupValue(plain, 'creditLimit') === null && lookupValue(empty, 'creditLimit') === null && lookupValue(odd, '0') === null", vars)).toBe(true);
+    expect(evaluateExpr("sum(lookupValue(items, 'price'))", vars)).toBe(350);
+    expect(evaluateExpr("count(lookupValue(items, 'price'))", vars)).toBe(2);
+    expect(evaluateExpr("lookupValue(items, 'price')[2] === null && len(lookupValue(items, 'price')) === 3", vars)).toBe(true);
+  });
 });

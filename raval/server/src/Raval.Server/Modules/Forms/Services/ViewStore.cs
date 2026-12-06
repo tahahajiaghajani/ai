@@ -302,7 +302,7 @@ public static class ViewLayouts
     /// <summary>Swimlanes and timeline rows: one comparable value per record.</summary>
     public static bool IsLaneField(ParsedSchema schema, string key) =>
         key is "$status" or "$owner" or "$createdBy" or "$orgUnit"
-        || schema.Field(key)?.Type is "select" or "radio" or "checkbox" or "switch" or "user" or "group" or "orgUnit" or "lookup";
+        || schema.Field(key) is { Multiple: false, Type: "select" or "radio" or "checkbox" or "switch" or "user" or "group" or "orgUnit" or "lookup" };
 
     public static bool IsDateField(ParsedSchema schema, string key) =>
         key is "$createdAt" or "$updatedAt" || schema.Field(key)?.Type is "date" or "datetime";

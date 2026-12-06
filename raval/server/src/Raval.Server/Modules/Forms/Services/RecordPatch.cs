@@ -108,14 +108,18 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         // that changes nothing keeps the version)
         if (blind.Count == 0 && nextStatus == row.Status && fields.All(f => Same(f, asked[f.Key], row.Data[f.Key])))
             return await Answer(who, form, recordId, current, ct);     // nothing changes: no new version, no history
-        await db.Tx(async (c, tx) =>
+        // the external inquiries the change needs (a field one sends changed) are made outside the transaction, as a full
+        // edit makes them, and refuse it with the inquiry's message
+        var inquiries = new FormInquiryRun("save");
+        await FormInquiryRun.Attempts(() => db.Tx(async (c, tx) =>
         {
             var saved = await records.Save(tx, who, form.Id, row.FormVersion, row.Id, data,
-                new RecordSaveOptions(FieldStates: step, Status: nextStatus, ExpectedVersion: expected), ct);
+                new RecordSaveOptions(FieldStates: step, Status: nextStatus, ExpectedVersion: expected, Inquiries: inquiries), ct);
             // the save decides with the same rules and states, so it keeps nothing asked for; should it still keep a value the
             // person reads, the move is refused rather than half done (values they may not read are never compared)
             RefuseLocked(fields.Where(f => !blind.Contains(f.Key) && !Same(f, asked[f.Key], saved.Data[f.Key])).ToList());
-        }, ct);
+            return true;
+        }, ct), ct);
         return await Answer(who, form, recordId, current, ct);
     }
 
@@ -134,6 +138,7 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
     {
         if (FormValidator.Empty(asked) && FormValidator.Empty(stored)) return true;
         if (FormValidator.Empty(asked) || FormValidator.Empty(stored)) return false;
+        if (f.Type == "lookup" && f.Multiple) return RecordStore.KeyTexts(f, asked).SequenceEqual(RecordStore.KeyTexts(f, stored));
         if (f.Type is "user" or "group" or "orgUnit" or "lookup") return RecordStore.KeyText(f, asked) == RecordStore.KeyText(f, stored);
         static string? Id(JsonNode? x) => x is JsonObject o ? J.Str(o, "id") : J.Text(x);
         if (f.Type == "users" && asked is JsonArray a && stored is JsonArray s) return a.Select(Id).SequenceEqual(s.Select(Id));

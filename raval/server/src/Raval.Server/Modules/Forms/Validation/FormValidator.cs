@@ -25,13 +25,16 @@ public sealed class FormValidator(ExprRunner expr)
     public static JsonNode? MissingValue(string type) =>
         FieldTypes.TextLike.Contains(type) ? JsonValue.Create("") : FieldTypes.Arrays.Contains(type) ? new JsonArray() : null;
 
+    /// <summary><see cref="MissingValue(string)"/> of a field (a lookup of several records is a list).</summary>
+    public static JsonNode? MissingValue(FieldDef f) => f.IsList ? new JsonArray() : MissingValue(f.Type);
+
     /// <summary>The data with every field present (missing or null values replaced by <see cref="MissingValue"/>).</summary>
     public static JsonObject Scope(ParsedSchema schema, JsonObject data)
     {
         var scope = new JsonObject();
         foreach (var (k, v) in data) scope[k] = v?.DeepClone();
         foreach (var f in schema.Fields)
-            if (!scope.TryGetPropertyValue(f.Key, out var v) || v is null) scope[f.Key] = MissingValue(f.Type);
+            if (!scope.TryGetPropertyValue(f.Key, out var v) || v is null) scope[f.Key] = MissingValue(f);
         return scope;
     }
 
@@ -40,7 +43,7 @@ public sealed class FormValidator(ExprRunner expr)
         var scope = new JsonObject();
         if (row is JsonObject o) foreach (var (k, v) in o) scope[k] = v?.DeepClone();
         foreach (var c in grid.Components ?? [])
-            if (!scope.TryGetPropertyValue(c.Key, out var v) || v is null) scope[c.Key] = MissingValue(c.Type);
+            if (!scope.TryGetPropertyValue(c.Key, out var v) || v is null) scope[c.Key] = MissingValue(c);
         return scope;
     }
 
@@ -59,7 +62,8 @@ public sealed class FormValidator(ExprRunner expr)
             : f.Type == "hidden" ? false
             : string.IsNullOrWhiteSpace(f.VisibleIf) || expr.TryTruthy(f.VisibleIf, vars, true);
         var forcedEditable = s is "editable" or "required";
-        var computed = FieldTypes.Computed.Contains(f.Type);
+        // a field a lookup fills is derived from the chosen record, as a calculation is from the form
+        var computed = FieldTypes.Computed.Contains(f.Type) || f.FilledBy is not null;
         var ro = readOnly || computed || s == "readonly" ||
                  (!forcedEditable && !string.IsNullOrWhiteSpace(f.ReadOnlyIf) && expr.TryTruthy(f.ReadOnlyIf, vars, false));
         var required = !ro && visible && (s == "required" || f.Required ||
@@ -158,7 +162,7 @@ public sealed class FormValidator(ExprRunner expr)
     /// <summary>A list-valued field (grid, multiselect, checkboxes, users, files) with a minimum number of rows or items:
     /// the minimum holds when the value is empty too, whether or not the field is required (web: minItems).</summary>
     public static bool HasMinItems(FieldDef f) =>
-        FieldTypes.Arrays.Contains(f.Type) && ((f.Type == "grid" && f.MinRows > 0) || f.Validation?.Min > 0);
+        f.IsList && ((f.Type == "grid" && f.MinRows > 0) || f.Validation?.Min > 0);
 
     public string? CheckValue(FieldDef f, JsonNode v, JsonObject scope) =>
         CheckType(f, v) ?? (f.Type == "grid" ? CheckGrid(f, (JsonArray)v, scope) : CheckRules(f, v, scope));
@@ -274,6 +278,10 @@ public sealed class FormValidator(ExprRunner expr)
                 break;
             case "grid":
                 if (v is not JsonArray) return "مقدار جدول درست نیست.";
+                break;
+            // a record is an object {value, label, recordId}; several records a list of them
+            case "lookup":
+                if (f.Multiple ? v is not JsonArray refs || refs.Any(x => x is not JsonObject) : v is not JsonObject) return ValueError;
                 break;
         }
         return null;
@@ -465,9 +473,15 @@ public static class ValueNormalizer
                 if (v is JsonArray fs) return new JsonArray(fs.Select(x => (JsonNode?)(FileRef(x) ?? x?.DeepClone())).ToArray());
                 return FileRef(v) is { } fr ? new JsonArray(fr) : v.DeepClone();
             case "lookup":
-                if (v is JsonObject lo) return new JsonObject { ["value"] = J.Text(lo["value"]) ?? J.Text(lo["id"]), ["label"] = J.Str(lo, "label"), ["recordId"] = J.Str(lo, "recordId") };
-                if (v is JsonValue) return new JsonObject { ["value"] = J.Text(v), ["label"] = null, ["recordId"] = null };
-                return v.DeepClone();
+                if (f.Multiple)
+                {
+                    // each chosen record once; nulls and blanks are no record
+                    if (v is JsonArray refs)
+                        return new JsonArray(refs.Where(x => !FormValidator.Empty(x)).Select(x => LookupRef(x) ?? x!.DeepClone())
+                            .GroupBy(x => x is JsonObject o ? J.Text(o["value"]) ?? "" : x.ToJsonString()).Select(g => (JsonNode?)g.First()).ToArray());
+                    return LookupRef(v) is { } single ? new JsonArray(single) : v.DeepClone();
+                }
+                return LookupRef(v) ?? v.DeepClone();
             case "grid":
             {
                 if (v is not JsonArray rows) return v.DeepClone();
@@ -529,6 +543,15 @@ public static class ValueNormalizer
         if (v is JsonValue && Guid.TryParse(J.Text(v), out var id2)) return new JsonObject { ["type"] = type, ["id"] = id2.ToString(), ["name"] = null };
         return null;
     }
+
+    /// <summary>A lookup's record as stored: its value, label and id (the server takes the label and id, and the columns
+    /// expressions read, from the source; what the browser sends besides the value is not kept).</summary>
+    private static JsonObject? LookupRef(JsonNode? v) => v switch
+    {
+        JsonObject lo => new JsonObject { ["value"] = J.Text(lo["value"]) ?? J.Text(lo["id"]), ["label"] = J.Str(lo, "label"), ["recordId"] = J.Str(lo, "recordId") },
+        JsonValue => new JsonObject { ["value"] = J.Text(v), ["label"] = null, ["recordId"] = null },
+        _ => null,
+    };
 
     private static JsonObject? FileRef(JsonNode? v)
     {

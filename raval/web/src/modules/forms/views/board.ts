@@ -16,7 +16,8 @@ export const isBoardField = (key: string, f?: FieldComponent) =>
 
 /** Swimlanes and timeline rows: one comparable value per record (server: ViewLayouts.IsLaneField). */
 export const isLaneField = (key: string, f?: FieldComponent) =>
-  ["$status", "$owner", "$createdBy", "$orgUnit"].includes(key) || ["select", "radio", "checkbox", "switch", "user", "group", "orgUnit", "lookup"].includes(f?.type ?? "");
+  ["$status", "$owner", "$createdBy", "$orgUnit"].includes(key) ||
+  (["select", "radio", "checkbox", "switch", "user", "group", "orgUnit", "lookup"].includes(f?.type ?? "") && !f?.multiple);
 
 export const isColorField = (key: string, f?: FieldComponent) => key === "$status" || ["select", "radio"].includes(f?.type ?? "");
 

@@ -32,6 +32,7 @@ public static class ValueText
             case "users" or "files":
                 return v is JsonArray arr ? string.Join("، ", arr.Select(x => x is JsonObject xo ? J.Str(xo, "name") ?? "" : J.Text(x) ?? "")) : "";
             case "lookup":
+                if (v is JsonArray refs) return string.Join("، ", refs.Select(x => x is JsonObject xo ? J.Str(xo, "label") ?? J.Text(xo["value"]) ?? "" : J.Text(x) ?? ""));
                 return v is JsonObject lo ? J.Str(lo, "label") ?? J.Text(lo["value"]) ?? "" : J.Text(v) ?? "";
             case "grid":
                 return v is JsonArray rows ? $"{rows.Count} ردیف" : "";

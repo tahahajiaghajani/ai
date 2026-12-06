@@ -28,6 +28,8 @@ public sealed class ProcessModule : IModule
         services.AddSingleton<ConnectionResolver>();
         services.AddSingleton<ConnectionClients>();
         services.AddSingleton<ExternalConnectors>();
+        // forms make their external inquiries through the same connections
+        services.AddSingleton<Raval.Core.Forms.IFormInquiries, FormInquiries>();
         services.AddScoped<ConnectionStore>();
         services.AddSingleton<CredentialMove>();
         // after the core's start-up tasks (hosted services start in order): the schema is migrated by then

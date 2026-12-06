@@ -5,7 +5,9 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
 import { ConditionBuilder } from "@/components/ConditionBuilder";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
-import { flattenFields, SYSTEM_FIELDS, type FieldComponent, type FormSchema, type Option, type OptionsSource } from "@/components/forms/schema";
+import {
+  FILE_TYPES, filledBy, fillable, fillsInto, flattenFields, SYSTEM_FIELDS, type FieldComponent, type FormSchema, type Option, type OptionsSource,
+} from "@/components/forms/schema";
 import { HELPERS } from "@/lib/expr";
 import { PROVINCE_OPTIONS } from "@/lib/provinces";
 import type { FormSummary } from "../api";
@@ -20,6 +22,7 @@ const HELPER_DOCS: Record<string, string> = {
   today: "امروز (yyyy-mm-dd)", now: "اکنون", addDays: "افزودن روز: addDays(date, 3)", diffDays: "فاصلهٔ روزها: diffDays(a, b)", jalali: "تاریخ شمسی",
   faDigits: "رقم فارسی", enDigits: "رقم لاتین", validNationalCode: "کد ملی معتبر", validLegalId: "شناسهٔ ملی معتبر", validSheba: "شبای معتبر",
   validCard: "کارت معتبر", validMobile: "همراه معتبر", validPostalCode: "کد پستی معتبر",
+  lookupValue: "ستونی از رکورد ارجاع: lookupValue(customer, 'creditLimit')",
 };
 
 /** A JavaScript expression of the form language with syntax/subset check and helpers to insert fields and functions. */
@@ -163,6 +166,53 @@ export function SourceEditor({ value, onChange, schema, selfKey }: { value: Opti
             options={fieldOptions} onChange={(targetField) => onChange({ ...value, dependsOn: value.dependsOn ? { ...value.dependsOn, targetField: targetField ?? "" } : undefined })} />
         </Space>
       </div>
+    </Space>
+  );
+}
+
+/** The source form's fields a lookup's fill or lookupValue may read: not sensitive into a field that is not, and not one
+ *  hidden from anyone (server: FormLinter.LintLookups). */
+const readableColumn = (s: FieldComponent) => !(s.access?.hiddenFor?.length) && !["grid", "html", "divider", ...FILE_TYPES].includes(s.type);
+
+/** The fields a lookup of one record fills from the chosen record (fill: target key → source column). */
+export function FillEditor({ lookup, value, onChange, schema }: {
+  lookup: FieldComponent; value?: Record<string, string>; onChange: (v: Record<string, string> | undefined) => void; schema: FormSchema;
+}) {
+  const formKey = lookup.optionsSource?.formKey;
+  const source = useQuery({
+    queryKey: ["form-by-key", formKey],
+    queryFn: () => api.get<{ schema: FormSchema }>(`/forms/by-key/${formKey}`),
+    enabled: !!formKey,
+  });
+  const columns = source.data ? flattenFields(source.data.schema.components).filter(readableColumn) : [];
+  const rows = Object.entries(value ?? {});
+  const filled = filledBy(schema);
+  // fields of this form it may fill: their own value, not filled by another lookup, not calculated
+  const targets = flattenFields(schema.components).filter((t) =>
+    t.key !== lookup.key && fillable(t.type) && !t.calc && (!filled.has(t.key) || filled.get(t.key) === lookup.key));
+  const save = (next: [string, string][]) => onChange(next.length > 0 ? Object.fromEntries(next) : undefined);
+  const free = targets.filter((t) => !(value && t.key in value));
+  if (!formKey) return <Typography.Text type="secondary">ابتدا فرم مرجع را انتخاب کنید.</Typography.Text>;
+  return (
+    <Space orientation="vertical" style={{ width: "100%" }} size={4}>
+      {rows.map(([target, column], i) => {
+        const t = targets.find((x) => x.key === target) ?? flattenFields(schema.components).find((x) => x.key === target);
+        const fits = columns.filter((c) => !!t && fillsInto(c.type, t.type) && (!c.sensitive || !!t.sensitive));
+        return (
+          <Space key={target} wrap>
+            <Select style={{ width: 170 }} value={target} options={[...(t ? [t] : []), ...free].map((x) => ({ value: x.key, label: x.label }))}
+              onChange={(next) => save(rows.map((r, j) => (j === i ? [next, r[1]] : r)))} />
+            <span>←</span>
+            <Select style={{ width: 170 }} value={column || undefined} placeholder="ستون فرم مرجع" loading={source.isLoading}
+              options={fits.map((c) => ({ value: c.key, label: `${c.label}${c.sensitive ? " (حساس)" : ""}` }))}
+              onChange={(next) => save(rows.map((r, j) => (j === i ? [r[0], next] : r)))} />
+            <Button size="small" type="text" danger icon={<DeleteOutlined />} aria-label="حذف" onClick={() => save(rows.filter((_, j) => j !== i))} />
+          </Space>
+        );
+      })}
+      <Button size="small" icon={<PlusOutlined />} disabled={free.length === 0} onClick={() => save([...rows, [free[0].key, ""]])}>
+        فیلدی که پر می‌کند
+      </Button>
     </Space>
   );
 }

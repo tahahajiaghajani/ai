@@ -22,7 +22,7 @@ public sealed class ExprRunner(ExpressionEngine engine)
     [
         "sum", "avg", "min", "max", "count", "sumOf", "avgOf", "minOf", "maxOf", "round", "abs", "toNumber", "toText", "len", "upper", "lower", "trim", "contains",
         "startsWith", "isEmpty", "coalesce", "iif", "today", "now", "addDays", "diffDays", "jalali", "faDigits", "enDigits",
-        "validNationalCode", "validLegalId", "validSheba", "validCard", "validMobile", "validPostalCode",
+        "validNationalCode", "validLegalId", "validSheba", "validCard", "validMobile", "validPostalCode", "lookupValue",
     ];
 
     /// <summary>Names a field key may not use (helpers, expression variables, JavaScript words).</summary>

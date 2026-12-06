@@ -15,7 +15,8 @@ using Raval.Modules.Forms.Validation;
 
 namespace Raval.Modules.Forms;
 
-public sealed record LintRequest(JsonNode? Schema);
+/// <summary>A schema to lint; <paramref name="FormId"/> the form it is a draft of (its checks over itself).</summary>
+public sealed record LintRequest(JsonNode? Schema, Guid? FormId = null);
 public sealed record ValidateRequest(JsonObject? Data, string? Status, Guid? RecordId);
 public sealed record QueryRequest(JsonNode? Filter, string? Q, string? Sort, int? Page, int? PageSize, Guid? ViewId, string? Status, string? GroupBy, bool? Deleted, bool? Mine,
     string? Rql = null, GroupQuery? Group = null, WindowQuery? Window = null);
@@ -92,10 +93,12 @@ public static class FormEndpoints
         g.MapPost("/", async (FormInput input, UserContext who, FormStore forms, CancellationToken ct) =>
             Results.Ok(new { id = await forms.Create(who, input, ct) }));
 
-        g.MapPost("/lint", async (LintRequest req, UserContext who, FormStore forms, CancellationToken ct) =>
+        g.MapPost("/lint", async (LintRequest req, UserContext who, FormStore forms, AccessService access, CancellationToken ct) =>
         {
             who.Require();
-            return Results.Ok(new { issues = await forms.Lint(req.Schema, ct) });
+            // the form is read for its designer only (what its older versions made sensitive)
+            var self = req.FormId is { } fid && await forms.Get(fid, ct) is { } f && await access.Has(who, f.SecurableId, Perm.ManageLists, ct) ? f : null;
+            return Results.Ok(new { issues = await forms.Lint(req.Schema, ct, self) });
         });
 
         g.MapPost("/ai/generate", async (GenerateInput input, UserContext who, FormAi ai, CancellationToken ct) =>
@@ -237,6 +240,15 @@ public static class FormEndpoints
             return Results.Ok(list.Select(o => new { value = o.Value, label = o.Label, recordId = o.RecordId }));
         });
 
+        // what choosing a record in a lookup gives the form — the fields it fills and the columns lookupValue reads — as the
+        // person may read that record (the save takes the same values on the server)
+        g.MapGet("/{id:guid}/pick/{field}", async (Guid id, string field, string? value, string? depends, string? version,
+            UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>
+        {
+            var form = await Visible(forms, who, id, ct);
+            return Results.Ok(await records.Pick(who, form, field, value ?? "", depends, version, ct));
+        });
+
         g.MapGet("/{id:guid}/suggest", async (Guid id, string field, string? q, string? scope, int? limit, UserContext who, FormStore forms, RecordQuery query, CancellationToken ct) =>
         {
             var form = await Visible(forms, who, id, ct);
@@ -318,6 +330,15 @@ public static class FormEndpoints
         {
             var form = await Visible(forms, who, id, ct);
             return Results.Ok(await records.History(who, form, rid, ct));
+        });
+
+        // records of other forms (or of this one) whose lookups point to this record, per form and field; ?form=&field= one
+        // group, a page of it
+        g.MapGet("/{id:guid}/records/{rid:guid}/related", async (Guid id, Guid rid, Guid? form, string? field, int? page, int? pageSize,
+            UserContext who, FormStore forms, RelatedRecords related, CancellationToken ct) =>
+        {
+            var f = await Visible(forms, who, id, ct);
+            return Results.Ok(await related.List(who, f, rid, form, string.IsNullOrWhiteSpace(field) ? null : field, page ?? 1, pageSize, ct));
         });
 
         g.MapGet("/{id:guid}/records/{rid:guid}/comments", async (Guid id, Guid rid, UserContext who, FormStore forms, RecordStore records, CancellationToken ct) =>

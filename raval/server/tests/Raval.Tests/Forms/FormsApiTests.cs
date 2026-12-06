@@ -13,7 +13,7 @@ using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Forms;
 
-public class FormsApiTests(TestApp app) : IClassFixture<TestApp>
+public partial class FormsApiTests(TestApp app) : IClassFixture<TestApp>
 {
     private static readonly int Year = Jalali.Parts(DateTime.UtcNow).Year;
 

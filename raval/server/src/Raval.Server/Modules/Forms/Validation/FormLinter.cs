@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Raval.Core.Conditions;
 using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Services;
 
 namespace Raval.Modules.Forms.Validation;
 
@@ -10,6 +11,19 @@ public sealed record LintIssue(string Severity, string? Key, string Message)
 {
     public static LintIssue Error(string? key, string message) => new("error", key, message);
     public static LintIssue Warning(string? key, string message) => new("warning", key, message);
+}
+
+/// <summary>What linting reads besides the schema; what is not given is not checked.</summary>
+public sealed class LintEnv
+{
+    /// <summary>A form's published schema by key (the sources of lookups, the forms checks count).</summary>
+    public Func<string, ParsedSchema?>? SourceForm { get; init; }
+    /// <summary>The fields of a form (by key; null: the form being linted) sensitive in any of its published versions.</summary>
+    public Func<string?, IReadOnlySet<string>>? SensitiveEver { get; init; }
+    /// <summary>Whether a connection of the process module exists (inquiries).</summary>
+    public Func<string, bool>? ConnectionExists { get; init; }
+    /// <summary>The key of the form being linted: a check that counts it reads the schema being linted.</summary>
+    public string? SelfKey { get; init; }
 }
 
 /// <summary>
@@ -24,8 +38,13 @@ public static partial class FormLinter
     [GeneratedRegex(@"\{\{\s*([A-Za-z][A-Za-z0-9_]*)\s*\}\}")] public static partial Regex TemplateRe();
 
     /// <summary>Lints; <paramref name="sourceForm"/> resolves a form key to its published schema (lookups).</summary>
-    public static List<LintIssue> Lint(JsonNode? schemaNode, Func<string, ParsedSchema?>? sourceForm = null)
+    public static List<LintIssue> Lint(JsonNode? schemaNode, Func<string, ParsedSchema?>? sourceForm = null) =>
+        Lint(schemaNode, new LintEnv { SourceForm = sourceForm });
+
+    /// <summary>Lints with what <paramref name="env"/> reads besides the schema.</summary>
+    public static List<LintIssue> Lint(JsonNode? schemaNode, LintEnv env)
     {
+        var sourceForm = env.SourceForm;
         var issues = new List<LintIssue>();
         if (schemaNode is not JsonObject schema) { issues.Add(LintIssue.Error(null, "طرح فرم باید یک شیء JSON باشد.")); return issues; }
         if (schema["components"] is not JsonArray components) { issues.Add(LintIssue.Error(null, "فهرست اجزای فرم (components) وجود ندارد.")); return issues; }
@@ -47,9 +66,207 @@ public static partial class FormLinter
         });
 
         CalcCycles(parsed, issues);
+        LintLookups(parsed, components, issues, sourceForm);
+        LintUniques(parsed, issues);
         LintSettings(schema["settings"] as JsonObject, parsed, issues);
+        LintChecks(schema["settings"] as JsonObject, parsed, issues, env);
+        LintInquiries(schema["settings"] as JsonObject, parsed, issues, known, env);
         return issues;
     }
+
+    /// <summary>The most named checks and inquiries a form has (each runs when its records are saved).</summary>
+    public const int MaxChecks = 20, MaxInquiries = 10;
+
+    /// <summary>Uniqueness over several fields (uniqueWith) and among some records (uniqueWhere).</summary>
+    private static void LintUniques(ParsedSchema parsed, List<LintIssue> issues)
+    {
+        foreach (var f in parsed.Fields)
+        {
+            var k = f.Key;
+            if (!f.Unique)
+            {
+                if (f.UniqueWith is { Count: > 0 } || f.UniqueWhere is not null || f.UniqueMessage is not null)
+                    issues.Add(LintIssue.Warning(k, $"«{f.Label}» یکتا نیست؛ ترکیب، شرط و پیام یکتایی آن به کار نمی‌رود."));
+                continue;
+            }
+            foreach (var p in f.UniqueWith ?? [])
+            {
+                var pf = parsed.Field(p);
+                if (pf is null) issues.Add(LintIssue.Error(k, $"فیلد «{p}» که «{f.Label}» با آن یکتا است در این فرم نیست."));
+                else if (pf == f) issues.Add(LintIssue.Error(k, $"«{f.Label}» با خودش ترکیب یکتا نمی‌سازد."));
+                else if (pf.IsList || !FieldTypes.Scalar.Contains(pf.Type))
+                    issues.Add(LintIssue.Error(k, $"«{pf.Label}» از نوع «{Label(pf.Type)}» در ترکیب یکتای «{f.Label}» جا نمی‌گیرد."));
+            }
+            if (f.UniqueWhere is { } where && Condition.Validate(where, name => parsed.Field(name) is not null || SystemFields.ByKey.ContainsKey(name)) is { Count: > 0 } ce)
+                issues.Add(LintIssue.Error(k, $"شرط یکتایی «{f.Label}»: {string.Join(" ", ce)}"));
+        }
+    }
+
+    /// <summary>
+    /// Named checks (settings.checks): a key, a message, the counted form (published), a condition in RQL over its fields and
+    /// the pairs of its field and this form's field. A check never reads a field of the counted form that is sensitive (in any
+    /// version) or hidden from anyone: whoever saves would learn from its answer what they may not read.
+    /// </summary>
+    private static void LintChecks(JsonObject? s, ParsedSchema parsed, List<LintIssue> issues, LintEnv env)
+    {
+        if (s?["checks"] is not { } node) return;
+        if (node is not JsonArray list) { issues.Add(LintIssue.Error(null, "بررسی‌های فرم (checks) باید فهرست باشد.")); return; }
+        if (list.Count > MaxChecks) issues.Add(LintIssue.Error(null, $"یک فرم حداکثر {MaxChecks} بررسی دارد."));
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        var checks = parsed.Settings.Checks;
+        var raws = list.OfType<JsonObject>().ToList();
+        if (raws.Count != list.Count) issues.Add(LintIssue.Error(null, "هر بررسی فرم باید یک شیء JSON باشد."));
+        for (var i = 0; i < checks.Count && i < raws.Count; i++)
+        {
+            var c = checks[i];
+            var raw = raws[i];
+            var name = c.Label.Length > 0 ? c.Label : $"{i + 1}";
+            void Error(string message) => issues.Add(LintIssue.Error(null, $"بررسی «{name}»: {message}"));
+
+            if (!KeyRe().IsMatch(c.Key)) Error("کلید آن باید با حرف کوچک لاتین شروع شود و فقط حرف و عدد لاتین داشته باشد.");
+            else if (!keys.Add(c.Key)) Error($"کلید «{c.Key}» تکراری است.");
+            if (c.Message.Length == 0) Error("پیامی که به ثبت‌کننده نشان داده می‌شود لازم است.");
+            if (c.Field is { } at && parsed.Field(at) is null) Error($"فیلد «{at}» که پیام کنار آن نشان داده می‌شود در این فرم نیست.");
+            foreach (var (limit, what) in new[] { ("min", "حداقل"), ("max", "حداکثر") })
+                if (J.Num(raw, limit) is { } n && (double.IsNaN(n) || n < 0 || n != Math.Floor(n))) Error($"{what} تعداد باید عدد صحیح نامنفی باشد.");
+            if (c.Min is { } mn && c.Max is { } mx && mn > mx) Error("حداقل تعداد از حداکثر بیشتر است.");
+            if (c.Min is 0 && c.Max is null) Error("حداقل صفر همیشه برقرار است؛ حداکثر یا حداقل بزرگ‌تری بدهید.");
+
+            foreach (var pair in c.Match)
+            {
+                var own = parsed.Field(pair.Value);
+                if (pair.Field.Length == 0 || pair.Value.Length == 0) Error("هر جفت مقایسه یک فیلد فرم شمرده‌شده و یک فیلد این فرم لازم دارد.");
+                else if (own is null) Error($"فیلد «{pair.Value}» در این فرم نیست.");
+                else if (own.Type is "grid" or "file" or "files" or "image" or "signature")
+                    Error($"«{own.Label}» از نوع «{Label(own.Type)}» با رکوردهای دیگر مقایسه نمی‌شود.");
+            }
+
+            // the counted form: this one (its draft), or another one's published version
+            ParsedSchema? target;
+            IReadOnlySet<string> ever;
+            var self = c.Form is null || c.Form == env.SelfKey;
+            if (self)
+            {
+                target = parsed;
+                ever = env.SensitiveEver?.Invoke(null) ?? new HashSet<string>();
+            }
+            else
+            {
+                if (env.SourceForm is null) continue;
+                target = env.SourceForm(c.Form!);
+                if (target is null) { Error($"فرم «{c.Form}» پیدا نشد یا منتشر نشده است."); continue; }
+                ever = env.SensitiveEver?.Invoke(c.Form) ?? new HashSet<string>();
+            }
+            var closed = new HashSet<string>(ever, StringComparer.Ordinal);
+            closed.UnionWith(target.Fields.Where(HiddenFromSome).Select(f => f.Key));
+            var fields = RecordQuery.RqlFields(target, canSensitive: false, closed);
+            var formName = self ? "این فرم" : $"فرم «{c.Form}»";
+            foreach (var pair in c.Match.Where(p => p.Field.Length > 0))
+            {
+                var tf = fields.FirstOrDefault(f => f.Key == pair.Field);
+                if (tf is null) Error($"فیلد «{pair.Field}» در {formName} نیست.");
+                else if (!tf.Filterable) Error($"«{tf.Label}» در {formName} حساس یا از برخی پنهان است و بررسی آن را نمی‌خواند.");
+            }
+            if (c.Where is { } where && Rql.Parse(where, fields) is { Ok: false } parsedWhere)
+                Error($"شرط آن: {string.Join(" ", parsedWhere.Errors.Select(e => e.Message))}");
+        }
+    }
+
+    /// <summary>
+    /// External inquiries (settings.inquiries): a key, an existing connection, a path under its base URL, a body only with
+    /// POST, placeholders that are fields of this form or secrets of the connection, the condition the answer must satisfy,
+    /// a message, the time limit and what a failed call does.
+    /// </summary>
+    private static void LintInquiries(JsonObject? s, ParsedSchema parsed, List<LintIssue> issues, HashSet<string> known, LintEnv env)
+    {
+        if (s?["inquiries"] is not { } node) return;
+        if (node is not JsonArray list) { issues.Add(LintIssue.Error(null, "استعلام‌های فرم (inquiries) باید فهرست باشد.")); return; }
+        if (list.Count > MaxInquiries) issues.Add(LintIssue.Error(null, $"یک فرم حداکثر {MaxInquiries} استعلام دارد."));
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        var inquiries = parsed.Settings.Inquiries;
+        var raws = list.OfType<JsonObject>().ToList();
+        if (raws.Count != list.Count) issues.Add(LintIssue.Error(null, "هر استعلام فرم باید یک شیء JSON باشد."));
+        for (var i = 0; i < inquiries.Count && i < raws.Count; i++)
+        {
+            var q = inquiries[i];
+            var raw = raws[i];
+            var name = q.Label.Length > 0 ? q.Label : $"{i + 1}";
+            void Error(string message) => issues.Add(LintIssue.Error(null, $"استعلام «{name}»: {message}"));
+
+            if (!KeyRe().IsMatch(q.Key)) Error("کلید آن باید با حرف کوچک لاتین شروع شود و فقط حرف و عدد لاتین داشته باشد.");
+            else if (!keys.Add(q.Key)) Error($"کلید «{q.Key}» تکراری است.");
+            if (q.Connection.Length == 0) Error("اتصال آن مشخص نیست.");
+            else if (env.ConnectionExists is { } exists && !exists(q.Connection)) Error($"اتصال «{q.Connection}» پیدا نشد؛ مدیر یکپارچه‌سازی باید آن را بسازد.");
+            if (J.Str(raw, "method") is { } method && method.Trim().ToUpperInvariant() is not ("GET" or "POST")) Error("روش آن باید GET یا POST باشد.");
+            if (q.Path.Contains("://", StringComparison.Ordinal) || q.Path.StartsWith("//", StringComparison.Ordinal) || q.Path.StartsWith('\\'))
+                Error("مسیر آن باید نسبت به نشانی پایهٔ اتصال باشد (مثل shahkar/match?code={{nationalCode}})، نه یک نشانی کامل.");
+            if (q.Method == "GET" && !string.IsNullOrWhiteSpace(J.Str(raw, "body")))
+                issues.Add(LintIssue.Warning(null, $"استعلام «{name}»: بدنه فقط با روش POST فرستاده می‌شود."));
+            var (sends, other) = InquiryDef.Placeholders(q.Path, q.Body);
+            foreach (var x in other) Error($"«{{{{{x}}}}}» در مسیر یا بدنه فقط کلید یک فیلد (یا secret.نام) می‌پذیرد.");
+            foreach (var key in sends)
+            {
+                var f = parsed.Field(key);
+                if (f is null) Error($"«{{{{{key}}}}}» فیلد این فرم نیست.");
+                else if (f.Type is "grid" or "file" or "files" or "image" or "signature") Error($"«{f.Label}» از نوع «{Label(f.Type)}» به سرویس فرستاده نمی‌شود.");
+            }
+            if (q.OkIf.Length == 0) Error("شرط پذیرش پاسخ لازم است (مثل response.body.matched == true).");
+            else Expression(q.OkIf, null, $"شرط پذیرش استعلام «{name}»", issues, known, ["response"]);
+            if (q.Message.Length == 0) Error("پیامی که با پاسخ ناپذیرفته نشان داده می‌شود لازم است.");
+            if (q.Field is { } at && parsed.Field(at) is null) Error($"فیلد «{at}» که پیام کنار آن نشان داده می‌شود در این فرم نیست.");
+            if (J.Num(raw, "timeoutSeconds") is { } t && (double.IsNaN(t) || t < 1 || t > InquiryDef.MaxTimeoutSeconds || t != Math.Floor(t)))
+                Error($"مهلت پاسخ باید عدد صحیحی از ۱ تا {InquiryDef.MaxTimeoutSeconds} ثانیه باشد.");
+            if (J.Str(raw, "onError") is { } onError && onError is not ("block" or "allow")) Error("رفتار هنگام خطای سرویس باید block یا allow باشد.");
+        }
+    }
+
+    /// <summary>A field of another form hidden from some people (field access): its values are not copied into this form,
+    /// whose readers its rules do not reach.</summary>
+    private static bool HiddenFromSome(FieldDef f) => f.Access is { HiddenFor.Count: > 0 };
+
+    /// <summary>Lookups of several records, the fields lookups fill and the columns lookupValue reads.</summary>
+    private static void LintLookups(ParsedSchema parsed, JsonArray components, List<LintIssue> issues, Func<string, ParsedSchema?>? sourceForm)
+    {
+        ParsedSchema? Source(FieldDef f) => f.OptionsSource is { } src && sourceForm is not null ? sourceForm(src.FormKey) : null;
+        var fillers = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var f in parsed.Fields.Where(f => f.Type == "lookup"))
+        {
+            var k = f.Key;
+            if (f.Multiple && (f.Unique || f.Indexed)) issues.Add(LintIssue.Error(k, $"ارجاع چندرکوردی «{f.Label}» نمی‌تواند یکتا یا نمایه‌دار باشد."));
+            if (f.Fill is not { Count: > 0 } fill) continue;
+            if (f.Multiple) { issues.Add(LintIssue.Error(k, $"«{f.Label}» چند رکورد می‌گیرد؛ پر کردن فیلدها فقط از ارجاع تک‌رکوردی ممکن است.")); continue; }
+            var source = Source(f);
+            foreach (var (target, column) in fill)
+            {
+                var t = parsed.Field(target);
+                if (t is null) { issues.Add(LintIssue.Error(k, $"فیلد «{target}» که «{f.Label}» پر می‌کند در این فرم نیست.")); continue; }
+                if (t == f || !FieldTypes.Fillable(t.Type)) { issues.Add(LintIssue.Error(k, $"«{t.Label}» از نوع «{Label(t.Type)}» از ارجاع پر نمی‌شود.")); continue; }
+                if (!fillers.TryAdd(t.Key, k)) { issues.Add(LintIssue.Error(k, $"«{t.Label}» را ارجاع دیگری («{fillers[t.Key]}») پر می‌کند.")); continue; }
+                if (!string.IsNullOrWhiteSpace(t.Calc)) issues.Add(LintIssue.Error(k, $"«{t.Label}» فرمول دارد و از ارجاع پر نمی‌شود."));
+                if (source is null) continue; // a missing source form is reported with the lookup's source
+                var s = source.Field(column);
+                if (s is null) issues.Add(LintIssue.Error(k, $"فیلد «{column}» در فرم مرجع «{f.OptionsSource!.FormKey}» نیست."));
+                else if (!FieldTypes.FillsInto(s, t)) issues.Add(LintIssue.Error(k, $"«{s.Label}» از فرم مرجع در «{t.Label}» از نوع «{Label(t.Type)}» جا نمی‌گیرد."));
+                else if (s.Sensitive && !t.Sensitive) issues.Add(LintIssue.Error(k, $"«{s.Label}» در فرم مرجع حساس است؛ «{t.Label}» هم باید حساس باشد تا مقدارش ماسک بماند."));
+                else if (HiddenFromSome(s)) issues.Add(LintIssue.Error(k, $"«{s.Label}» در فرم مرجع از برخی پنهان است و به فرم دیگری کپی نمی‌شود."));
+            }
+        }
+        foreach (var (key, columns) in ParsedSchema.LookupValueCalls(components))
+        {
+            var f = parsed.Field(key);
+            if (f?.Type != "lookup") { issues.Add(LintIssue.Error(key, $"lookupValue فقط فیلد ارجاع را می‌خواند؛ «{key}» ارجاع به فرم دیگر نیست.")); continue; }
+            if (Source(f) is not { } source) continue;
+            foreach (var column in columns)
+            {
+                var s = source.Field(column);
+                if (s is null) issues.Add(LintIssue.Error(key, $"lookupValue: فیلد «{column}» در فرم مرجع «{f.OptionsSource!.FormKey}» نیست."));
+                else if (s.Sensitive) issues.Add(LintIssue.Error(key, $"lookupValue: «{s.Label}» در فرم مرجع حساس است و در عبارت‌ها خوانده نمی‌شود."));
+                else if (HiddenFromSome(s)) issues.Add(LintIssue.Error(key, $"lookupValue: «{s.Label}» در فرم مرجع از برخی پنهان است و در عبارت‌ها خوانده نمی‌شود."));
+            }
+        }
+    }
+
+    [GeneratedRegex(@"\blookupValue\s*\(")] private static partial Regex LookupValueCallRe();
 
     private static void WalkStructure(JsonArray list, List<LintIssue> issues, HashSet<string> keys, List<(FieldDef, JsonObject)> fields, int depth)
     {
@@ -248,6 +465,9 @@ public static partial class FormLinter
             issues.Add(LintIssue.Error(key, $"{what}{(key is null ? "" : $" «{key}»")}: {c.SyntaxError ?? c.SubsetError}"));
             return;
         }
+        // the server takes the columns lookupValue reads with the lookup's value: it has to know them from the text
+        if (LookupValueCallRe().Matches(source).Count > ParsedSchema.LookupValueRe.Matches(source).Count)
+            issues.Add(LintIssue.Error(key, $"{what}{(key is null ? "" : $" «{key}»")}: lookupValue یک فیلد ارجاع و نام ستون به‌صورت متن ثابت می‌گیرد، مثل lookupValue(customer, 'creditLimit')."));
         var allowed = new HashSet<string>(known, StringComparer.Ordinal);
         if (extra is not null) foreach (var e in extra) allowed.Add(e);
         foreach (var id in c.Identifiers)

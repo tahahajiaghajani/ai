@@ -214,6 +214,28 @@ public sealed class RecordSecurity(Db db, AccessService access)
         return parts.Count == 0 ? "false" : "(" + string.Join(" or ", parts) + ")";
     }
 
+    /// <summary>
+    /// Whether the person reads every live record of the form that is not a draft — what a rule that counts all of them (a
+    /// named check) answers about: ViewItems on the form without a row filter, not «own records only» (unless they design
+    /// the list), and ViewItems without a row filter on every record with unique permissions. <see cref="AccessService.Demand"/>
+    /// and <see cref="RecordPerms"/> cannot decide this: they hold whatever bits any matching assignment gives, row filter or not.
+    /// </summary>
+    public async Task<bool> ReadsEvery(UserContext who, FormRow form, CancellationToken ct = default)
+    {
+        if (who.IsSystem) return true;
+        if (who.User is null) return false;
+        if (!(await access.Rows(who, form.SecurableId, Perm.ViewItems, ct)).All) return false;
+        if (form.LiveSettings.ItemRead == "own" && !(await access.Effective(who, form.SecurableId, ct)).Has(Perm.ManageLists)) return false;
+        var acls = (await db.Query<Guid>("""
+            select distinct s.acl_id from forms.records r join iam.securables s on s.id = r.securable_id
+            where r.form_id = @formId and r.securable_id is not null and not s.inherits and r.deleted_at is null and r.status <> 'draft'
+            """, new { formId = form.Id }, ct)).ToList();
+        await access.Warm(acls, ct);
+        foreach (var acl in acls)
+            if (!(await access.Rows(who, acl, Perm.ViewItems, ct)).All) return false;
+        return true;
+    }
+
     /// <summary>Whether the person holds <paramref name="perm"/> on one record (same predicate as lists).</summary>
     public async Task<bool> Can(UserContext who, FormRow form, ParsedSchema schema, Guid recordId, Perm perm, NpgsqlTransaction? tx = null, CancellationToken ct = default)
     {
@@ -324,11 +346,39 @@ public sealed class RecordSecurity(Db db, AccessService access)
             "files" => (Arr("x->>'name'"), FieldKind.TextArray),
             "grid" => (Arr("x::text"), FieldKind.TextArray),
             "file" or "image" or "signature" => ($"({col}->{k}->>'name')", FieldKind.Text),
+            // several records: the list of their values (FieldTypes.Kind)
+            "lookup" when f.Multiple => (Arr("(case when jsonb_typeof(x) = 'object' then x->>'value' else x #>> '{}' end)"), FieldKind.TextArray),
             "lookup" => ($"(case when jsonb_typeof({col}->{k}) = 'object' then {col}->{k}->>'value' else {col}->>{k} end)", FieldKind.Text),
             // date-only values are Tehran midnight (core.try_timestamptz), as ConditionEvaluator.StoredDate reads "yyyy-mm-dd"
             "date" => ($"core.try_timestamptz({col}->>{k})", FieldKind.Date),
-            _ => (ConditionSql.JsonField(col, f.Key, FieldTypes.Kind(f.Type)), FieldTypes.Kind(f.Type)),
+            _ => (ConditionSql.JsonField(col, f.Key, FieldTypes.Kind(f)), FieldTypes.Kind(f)),
         };
+    }
+
+    /// <summary>A record's value as a condition compares it — the projection <see cref="FieldSql"/> makes in SQL (people and
+    /// units by id, lookups by value, a lookup of several records and a list of people as the list of them, files by name,
+    /// a grid's rows as JSON text); dates stay "yyyy-mm-dd", which the evaluator and the SQL read as Tehran midnight.
+    /// (Automation's FormsBridge.ConditionValue makes the same projection.)</summary>
+    public static JsonNode? ConditionValue(FieldDef f, JsonNode? v)
+    {
+        switch (f.Type)
+        {
+            case "user" or "group" or "orgUnit":
+                return v is JsonObject o && J.Str(o, "id") is { } id ? JsonValue.Create(id) : null;
+            case "users":
+                return v is JsonArray ua ? new JsonArray(ua.OfType<JsonObject>().Select(x => J.Str(x, "id")).OfType<string>().Select(x => (JsonNode?)JsonValue.Create(x)).ToArray()) : null;
+            case "files":
+                return v is JsonArray fa ? new JsonArray(fa.OfType<JsonObject>().Select(x => J.Str(x, "name")).OfType<string>().Select(x => (JsonNode?)JsonValue.Create(x)).ToArray()) : null;
+            case "file" or "image" or "signature":
+                return v is JsonObject fo && J.Str(fo, "name") is { } name ? JsonValue.Create(name) : null;
+            case "lookup":
+                if (v is JsonArray refs) return new JsonArray(refs.Select(x => (JsonNode?)(x is JsonObject xo ? xo["value"]?.DeepClone() : x?.DeepClone())).ToArray());
+                return v is JsonObject lo ? lo["value"]?.DeepClone() : v?.DeepClone();
+            case "grid":
+                return v is JsonArray rows ? new JsonArray(rows.Select(r => (JsonNode?)JsonValue.Create(r?.ToJsonString())).ToArray()) : null;
+            default:
+                return v?.DeepClone();
+        }
     }
 
     /// <summary>Expression an ORDER BY uses for a field (and the expression index of "indexed" fields).</summary>

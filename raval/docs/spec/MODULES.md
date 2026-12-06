@@ -83,6 +83,61 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   row-level security from `AccessService.Rows` + item-level setting, sensitive-field masking without the
   `ViewSensitive` permission, server validation identical to `validateForm` plus validators of Iranian types,
   unique checks, read-only/hidden fields dropped from input, calc recomputed on the server.
+- **Lookups as relations** (`Services/RecordStore.Lookups.cs`): a lookup holds `{value, label, recordId}` of a
+  record of its source form, or with `multiple` a list of them (filtered by RQL as a multi-select; neither unique,
+  indexed, a board column nor a group). The server reads the chosen record **as the person saving may read it** —
+  the options they may choose (`SourceOptions`), that record's version, permissions and field access
+  (`RecordSecurity.ForReader`): `fill` {target: sourceField} of a lookup of one record copies its values into fields
+  of this form (read-only there, as a calculation; a value the person reads masked is withheld and left empty, never
+  the mask; a sensitive source fills only a sensitive field; a field hidden from anyone is never copied — the linter
+  refuses these at publish), and `lookupValue(field, 'column')` (both evaluators) reads a column the server took with
+  the choice (`fields` in the value: never a sensitive or hidden one; the column is written as text, so the server
+  knows it). Records chosen before keep what was taken then; only new choices are read — with the values the record
+  will hold (`PickQueries` on the derived data): the field a lookup `dependsOn` as filled or calculated, and as kept
+  when the person may not change it (read again after the save restores it), so the record a lookup fills from is the
+  one it stores; a value that resolves to another record by the time the save checks it (one changed meanwhile) is
+  refused. `GET /api/forms/{id}/pick/{field}?value=&depends=&version=`
+  answers what the save will take (the form shows it before saving). The record page's «رکوردهای مرتبط»
+  (`GET /api/forms/{id}/records/{rid}/related?form=&field=&page=&pageSize=`) lists, per form and lookup field, the
+  records that point to a record through `RecordQuery` (`ListQuery.Refers`: the records list's own trimming — row
+  filters, hidden and sensitive fields, versions) on the GIN index `forms.lookup_refs(data)` (migration 0160).
+- **Rules over other records and systems** (`Services/RecordStore.Rules.cs`), run when a record is saved other than as a
+  draft (`SaveCore`: API, imports, process engine, automation, board moves, restore from the recycle bin) and by
+  `POST /api/forms/{id}/validate`, once the record itself is valid; drafts are neither checked nor counted. An error
+  without a field of its own is keyed `_` (the form shows it above its fields).
+  - *Uniqueness:* a `unique` field may add `uniqueWith: [keys]` (the combination is unique; an empty partner is a value of
+    it too), `uniqueWhere` (a condition: unique only among the records it holds for, and only when it holds for this one —
+    the same SQL decides both) and `uniqueMessage`; a value (combination) is checked under an advisory lock.
+  - *Named checks* (`settings.checks[]`: `key, label, form?, where (RQL), match [{field, value}], min?, max?, message,
+    field?`): an RQL count of the live records of `form` (this form when empty, the record itself left out) that are not
+    drafts, match `where` and hold this record's values in their `match` fields; outside `min..max` (at most 0 when neither is
+    given — «no open request for this customer») the save is refused with the check's own Persian message. The count is
+    the form's rule (it reads every record, like uniqueness) and answers only that message — never a count or a record —
+    and it never reads a field sensitive in any version or hidden from anyone in the counted form: the linter refuses
+    them, and a check that comes to need one (or whose form is gone) refuses saving with a message naming it. Publishing
+    a new or changed check — over another form or this one — needs reading every record it counts
+    (`RecordSecurity.ReadsEvery`): `ViewItems` on that form without a row filter, not «own records only» (unless
+    ManageLists), and every record of it with unique permissions; the refusal names that form (its 403 offers «درخواست
+    دسترسی»). Checks published unchanged are not asked again.
+  - *Inquiries* (`settings.inquiries[]`: `key, label, connection, method GET|POST, path, body?, okIf, message, field?,
+    timeoutSeconds 1–30 (10), onError block|allow`): a request through a process connection (`Modules/Process/Connectors/
+    FormInquiries.cs` behind `IFormInquiries`: its base URL, credentials, allowed hosts; `{{field}}` sends a value,
+    `{{secret.x}}` a secret of the connection) whose answer must satisfy `okIf` (an expression over `response`
+    {status, headers, body} and the fields). Made by every save of a person — through the API (a full edit, a PATCH:
+    inline edits, board, calendar and timeline moves, bulk changes), /validate, an import and its check, a process's
+    start and task forms — outside any database transaction (`FormInquiryRun` in `RecordSaveOptions.Inquiries`: the save
+    throws `FormInquiriesDue` for the due ones, the caller's transaction rolls back, `FormInquiryRun.Attempts` makes them
+    at once, each within its time limit, and runs the transaction again with the outcomes; an import passes over its rows,
+    makes the inquiries of the rows that need them — 4 rows at once, for at most 2 minutes, a row not reached failing with
+    «استعلام «…» در این بار ورود انجام نشد؛ این ردیف را دوباره وارد کنید» — and passes again), when the record is
+    submitted for the first time or a field it sends or compares its answer with changed (an outcome answers for those
+    values only). A person's save on a path that cannot make one (automation run as its author: its transaction holds the
+    record) is refused with «این تغییر استعلام «…» لازم دارد؛ از صفحهٔ رکورد ثبت کنید» on the inquiry's field — nothing
+    is stored that an inquiry was not asked about; the system's own saves (service tasks, automation run as the system)
+    make none. Every call is audited `record.inquiry` (inquiry, connection, mode save|validate|import|import-check|process,
+    outcome, status, code, ms and the fields sent by name — never the values). Publishing a changed inquiry needs
+    `DesignProcess` on its connection (a refusal is audited `form.connection_refused`).
+  - A check without saving (/validate) gives no answer that reads a value sensitive for the person (no oracle on it).
 - **Views:** saved list views (columns, ConditionBuilder filter, sort, group by, page size; personal/shared),
   full-text search (`search` tsvector via `core.fa_tsv`), Excel export (ClosedXML, respects permissions and
   masking, audited) and Excel/CSV import with a column-mapping step and per-row errors. The import

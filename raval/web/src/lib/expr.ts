@@ -91,7 +91,19 @@ export const HELPERS: Record<string, (...a: any[]) => unknown> = {
   faDigits: (v) => faDigits(v),
   enDigits: (v) => enDigits(v),
   validNationalCode, validLegalId, validSheba, validCard, validMobile, validPostalCode,
+  // lookupValue(customer, "creditLimit"): a column of the record a lookup points to — its value keeps the columns
+  // expressions read ({…, fields: {…}}, taken by the server); a lookup of several records gives the list of theirs
+  lookupValue: (v, col) => (Array.isArray(v) ? v.map((x) => lookupColumn(x, col)) : lookupColumn(v, col)),
 };
+
+/** A column of one lookup's record (its own `fields` member only), null when it has none (server: ExpressionEngine.LookupValue). */
+function lookupColumn(v: unknown, col: unknown): unknown {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const fields = (v as { fields?: unknown }).fields;
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) return null;
+  const key = col === null || col === undefined ? "" : String(col);
+  return Object.prototype.hasOwnProperty.call(fields, key) ? ((fields as Record<string, unknown>)[key] ?? null) : null;
+}
 
 const cache = new Map<string, jsep.Expression>();
 

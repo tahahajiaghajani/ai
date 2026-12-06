@@ -23,6 +23,7 @@ import { PrintTemplates } from "../print/PrintTemplates";
 import { CanvasList, Palette, typeLabel } from "./Canvas";
 import { quickLint } from "./lint";
 import { Properties } from "./Properties";
+import { ChecksEditor, InquiriesEditor } from "./RulesEditors";
 import { allKeys, appendAll, duplicate, findComponent, getList, innerLists, insert, isInside, locate, move, newComponent, remove, update } from "./tree";
 
 /** The form designer: palette → canvas (drag & drop) → properties, live preview, JSON, settings, versions, publish. */
@@ -70,7 +71,7 @@ export function DesignerPage() {
       const r = await api.put<{ rev: number }>(`/forms/${id}`, { schema, rev });
       setRev(r.rev);
       setDirty(false);
-      const lint = await api.post<{ issues: LintIssue[] }>("/forms/lint", { schema });
+      const lint = await api.post<{ issues: LintIssue[] }>("/forms/lint", { schema, formId: id });
       setServerIssues(lint.issues);
       if (!quiet) message.success("پیش‌نویس ذخیره شد.");
       qc.invalidateQueries({ queryKey: ["form", id] });
@@ -338,7 +339,8 @@ function IssuesDrawer({ open, onClose, issues, onPick }: { open: boolean; onClos
 }
 
 function SettingsDrawer({ open, onClose, formId, schema, onChange, form, onMeta }: {
-  open: boolean; onClose: () => void; formId: string; schema: FormSchema; onChange: (s: FormSchema) => void; form: { title: string; description?: string; kind: string }; onMeta: () => void;
+  open: boolean; onClose: () => void; formId: string; schema: FormSchema; onChange: (s: FormSchema) => void;
+  form: { key: string; title: string; description?: string; kind: string }; onMeta: () => void;
 }) {
   const st: FormSettings = schema.settings ?? {};
   const set = (patch: Partial<FormSettings>) => onChange({ ...schema, settings: { ...st, ...patch } });
@@ -391,6 +393,10 @@ function SettingsDrawer({ open, onClose, formId, schema, onChange, form, onMeta 
           options={[{ value: "all", label: "همهٔ موارد" }, { value: "own", label: "فقط موارد خود فرد" }, { value: "none", label: "هیچ (فقط طراحان)" }]} />
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>طراحان فهرست همیشه همه را می‌بینند. این تنظیمات با انتشار اعمال می‌شود.</Typography.Text>
       </Space>
+      <Typography.Title level={5} style={{ marginTop: 24 }}>بررسی روی رکوردهای دیگر</Typography.Title>
+      <ChecksEditor schema={schema} formKey={form.key} value={st.checks ?? []} onChange={(checks) => set({ checks })} />
+      <Typography.Title level={5} style={{ marginTop: 24 }}>استعلام از سامانه‌های دیگر</Typography.Title>
+      <InquiriesEditor schema={schema} value={st.inquiries ?? []} onChange={(inquiries) => set({ inquiries })} />
       {(indexes.data?.length ?? 0) > 0 && (
         <>
           <Typography.Title level={5} style={{ marginTop: 24 }}>نمایه‌ها</Typography.Title>

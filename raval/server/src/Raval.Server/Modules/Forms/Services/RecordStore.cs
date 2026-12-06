@@ -71,7 +71,8 @@ public sealed partial class RecordStore(
     AuditService audit,
     Securables securables,
     SettingsService settings,
-    BlobStore blobStore) : IFormRecords
+    BlobStore blobStore,
+    IEnumerable<IFormInquiries> inquiries) : IFormRecords
 {
     public const string Cols = """
         r.id, r.form_id, r.form_version, r.number, r.data, r.status, r.securable_id, r.owner_id, r.org_unit_id, r.process_instance_id,
@@ -199,6 +200,9 @@ public sealed partial class RecordStore(
     /// trimmed for the person, like the record page.</summary>
     internal enum SaveMode { Write, DryRun, Check }
 
+    /// <remarks>A person's save makes the external inquiries it needs through <see cref="RecordSaveOptions.Inquiries"/>
+    /// (<see cref="FormInquiryRun"/>: throws <see cref="FormInquiriesDue"/> until they are made outside the transaction);
+    /// without a run a save that needs one is refused (<see cref="ApplyInquiries"/>).</remarks>
     internal async Task<RecordSaveResult> SaveCore(NpgsqlTransaction tx, UserContext who, Guid formId, int version, Guid? recordId, JsonObject data,
         RecordSaveOptions options, SaveMode mode, CancellationToken ct = default)
     {
@@ -271,36 +275,66 @@ public sealed partial class RecordStore(
             }
             candidate[f.Key] = value;
         }
+        // Records a lookup newly points to, read as the person reads them (ReadSource): they fill fields of this form and give
+        // lookupValue its columns. Values derive from the data as calculations do (Derive), whichever pass decides the modes.
+        var stored = existing is null ? null : baseData;
+        var picks = new Dictionary<(string Field, string Value), LookupPick>();
+        var read = "";
+        JsonObject Derive(JsonObject d) => validator.ApplyCalcs(schema, ApplyPicks(schema, d, stored, picks));
+        // The records are read with the values the record will hold (PickQueries on the derived data) — the field a lookup
+        // depends on as it is filled or calculated, and once more after a pass restores fields the person may not change —
+        // until reading again would read nothing else (a lookup may depend on a field another one fills): what a lookup fills
+        // and gives lookupValue always comes from the record ResolveReferences then resolves it to.
+        var reading = schema.Fields.Count(schema.ReadsSource);
+        async Task Pick()
+        {
+            for (var round = 0; reading > 0 && round <= reading; round++)
+            {
+                var query = PickQueries(schema, Derive(candidate), stored);
+                if (query.Key == read) return;
+                picks = await ReadPicks(tx, who, schema, query, ct);
+                read = query.Key;
+            }
+        }
+        await Pick();
         // Modes (visible, read-only) are decided on data in which the fields the person may not change hold their stored
         // values: a changed field that is not editable is restored and the modes decided again, until nothing changes, so
         // the person's value of a locked field never unlocks or shows another field.
         for (var pass = 0; pass <= schema.Entries.Count; pass++)
         {
-            var scope = FormValidator.Scope(schema, validator.ApplyCalcs(schema, candidate));
+            var scope = FormValidator.Scope(schema, Derive(candidate));
             var restored = false;
             foreach (var e in schema.Entries)
             {
                 var f = e.Field;
-                if (FieldTypes.Computed.Contains(f.Type) || f.Type == "hidden") continue;
+                if (FieldTypes.Computed.Contains(f.Type) || f.Type == "hidden" || f.FilledBy is not null) continue;
                 if (JsonNode.DeepEquals(candidate[f.Key], baseData[f.Key])) continue;
                 if (validator.Mode(e, scope, states).Editable) continue;
                 Restore(candidate, baseData, f.Key);
                 restored = true;
             }
             if (!restored) break;
+            // a restored field may be one a lookup depends on, or the lookup itself
+            await Pick();
         }
-        var final = validator.ApplyCalcs(schema, candidate);
+        var final = Derive(candidate);
         foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) Restore(final, baseData, f.Key);
         if (existing is null) foreach (var key in final.Select(x => x.Key).ToList()) if (schema.Field(key) is null) final.Remove(key);
 
         var changedKeys = final.Select(x => x.Key).Concat(baseData.Select(x => x.Key)).Distinct()
             .Where(k => existing is null || !JsonNode.DeepEquals(baseData[k], final[k])).ToHashSet(StringComparer.Ordinal);
-        await ResolveReferences(tx, who, engine, schema, final, existing?.Id, changedKeys, errors, ct);
+        await ResolveReferences(tx, who, engine, schema, final, existing?.Id, changedKeys, errors, ct, stored);
         if (status != "draft")
             foreach (var (k, v) in validator.Validate(schema, final, states, maskedKept)) errors.TryAdd(k, v);
-        // a check does not answer for sensitive values the person may not read (no silent oracle on them)
+        // rules over other records — uniqueness, the named checks, then the external inquiries — once the record itself is
+        // valid; a check does not answer for sensitive values the person may not read (no silent oracle on them)
+        var skipSensitive = mode == SaveMode.Check && !canViewSensitive;
         if (errors.Count == 0 && status != "draft")
-            await CheckUnique(tx, formId, existing?.Id, schema, final, errors, ct, skipSensitive: mode == SaveMode.Check && !canViewSensitive, current);
+            await CheckUnique(tx, who, formId, existing, schema, final, status, errors, ct, skipSensitive, current);
+        if (errors.Count == 0 && status != "draft")
+            await RunChecks(tx, who, form, existing, schema, current, final, mode, errors, ct, skipSensitive);
+        if (errors.Count == 0 && status != "draft")
+            ApplyInquiries(who, form, options.Inquiries, existing, schema, current, baseData, final, errors, skipSensitive);
         if (errors.Count > 0) throw ApiException.Validation(errors);
 
         // ---- number, title, search
@@ -414,25 +448,10 @@ public sealed partial class RecordStore(
         _ => J.Text(v),
     };
 
-    /// <param name="skipSensitive">no answer for fields sensitive in the record's version or in <paramref name="current"/></param>
-    private static async Task CheckUnique(NpgsqlTransaction tx, Guid formId, Guid? recordId, ParsedSchema schema, JsonObject data,
-        Dictionary<string, string[]> errors, CancellationToken ct, bool skipSensitive = false, ParsedSchema? current = null)
-    {
-        foreach (var f in schema.Fields.Where(f => f.Unique && !(skipSensitive && RecordSecurity.SensitiveDef(f, current?.Field(f.Key)) is not null)))
-        {
-            var text = KeyText(f, data[f.Key]);
-            if (string.IsNullOrWhiteSpace(text)) continue;
-            var norm = PersianText.Normalize(text);
-            var (sql, _) = RecordSecurity.FieldSql(f, "r.data");
-            var valueSql = f.Type is "user" or "group" or "orgUnit" or "lookup" ? sql : $"(r.data->>{RecordSecurity.Lit(f.Key)})";
-            await tx.Connection!.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtextextended(@k, 0))", new { k = $"{formId}:{f.Key}:{norm}" }, ct));
-            var dup = await tx.Connection!.ExecuteScalarAsync<bool>(tx.Cmd($"""
-                select exists(select 1 from forms.records r where r.form_id = @formId and r.id <> @id and r.deleted_at is null
-                  and r.status <> 'draft' and core.fa_normalize({valueSql}) = core.fa_normalize(@text))
-                """, new { formId, id = recordId ?? Guid.Empty, text }, ct));
-            if (dup) errors[f.Key] = [$"«{f.Label}» تکراری است؛ این مقدار پیش‌تر ثبت شده است."];
-        }
-    }
+    /// <summary>The <see cref="KeyText"/> of each record of a lookup (one for a lookup of one record), in order; a value
+    /// that names none reads as null.</summary>
+    public static List<string?> KeyTexts(FieldDef f, JsonNode? v) =>
+        FormValidator.Empty(v) ? [] : f.Multiple && v is JsonArray items ? items.Select(x => KeyText(f, x)).ToList() : [KeyText(f, v)];
 
     private static IEnumerable<(FieldDef Field, JsonObject Holder, string ErrorKey, string Prefix)> Slots(ParsedSchema schema, JsonObject data)
     {
@@ -449,7 +468,7 @@ public sealed partial class RecordStore(
     /// <summary>People, groups, units, files and lookups refer to rows of the database: check they exist (and that files
     /// belong to the person), and take names and labels from the database rather than from the browser.</summary>
     private async Task ResolveReferences(NpgsqlTransaction tx, UserContext who, bool trusted, ParsedSchema schema, JsonObject data, Guid? recordId,
-        IReadOnlySet<string> changed, Dictionary<string, string[]> errors, CancellationToken ct)
+        IReadOnlySet<string> changed, Dictionary<string, string[]> errors, CancellationToken ct, JsonObject? stored = null)
     {
         var c = tx.Connection!;
         // values the person did not change are kept as stored (a since-deleted user does not block editing other fields)
@@ -524,19 +543,51 @@ public sealed partial class RecordStore(
             var v = s.Holder[s.Field.Key];
             if (FormValidator.Empty(v)) continue;
             var src = s.Field.OptionsSource!;
-            var values = s.Field.Type == "lookup" ? [KeyText(s.Field, v)]
-                : v is JsonArray arr ? arr.Select(J.Text).ToList() : [J.Text(v)];
-            if (values.Any(x => x is null)) { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست."); continue; }
-            var depends = src.DependsOnField is { Length: > 0 } df ? KeyText(schema.Field(df) ?? new FieldDef { Key = df }, s.Holder[df] ?? data[df]) : null;
-            var found = await SourceOptions(c, tx, who, src, values!, depends, null, 0, ct);
-            if (found is null) { Error(s.ErrorKey, $"{s.Prefix}فهرست مرجع «{src.FormKey}» در دسترس نیست."); continue; }
-            var byValue = found.GroupBy(o => o.Value).ToDictionary(g => g.Key, g => g.First());
-            if (values.Any(x => !byValue.ContainsKey(x!))) { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» در فهرست مرجع پیدا نشد."); continue; }
-            if (s.Field.Type == "lookup")
+            var lookup = s.Field.Type == "lookup";
+            List<string?> values = lookup ? KeyTexts(s.Field, v) : v is JsonArray arr ? arr.Select(J.Text).ToList() : [J.Text(v)];
+            if (values.Any(x => x is null) || (lookup && s.Field.Multiple && v is not JsonArray))
+            { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» درست نیست."); continue; }
+            // the records a lookup of several held before stay as stored: a person adds one without reading those others chose
+            var kept = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
+            if (lookup && s.Field.Multiple && stored?[s.Field.Key] is JsonArray before)
+                foreach (var o in before.OfType<JsonObject>())
+                    if (KeyText(s.Field, o) is { } k) kept.TryAdd(k, o);
+            var ask = values.Where(x => !kept.ContainsKey(x!)).Distinct().ToList();
+            var byValue = new Dictionary<string, SourceOption>(StringComparer.Ordinal);
+            if (ask.Count > 0)
             {
-                var hit = byValue[values[0]!];
-                s.Holder[s.Field.Key] = new JsonObject { ["value"] = hit.Value, ["label"] = hit.Label, ["recordId"] = hit.RecordId.ToString() };
+                var depends = src.DependsOnField is { Length: > 0 } df ? KeyText(schema.Field(df) ?? new FieldDef { Key = df }, s.Holder[df] ?? data[df]) : null;
+                var found = await SourceOptions(c, tx, who, src, ask!, depends, null, 0, ct);
+                if (found is null) { Error(s.ErrorKey, $"{s.Prefix}فهرست مرجع «{src.FormKey}» در دسترس نیست."); continue; }
+                foreach (var o in found) byValue.TryAdd(o.Value, o);
+                if (ask.Any(x => !byValue.ContainsKey(x!))) { Error(s.ErrorKey, $"{s.Prefix}مقدار «{s.Field.Label}» در فهرست مرجع پیدا نشد."); continue; }
             }
+            if (!lookup) continue;
+            // a lookup that takes values from its record (fill, the columns lookupValue reads) took them from the record the
+            // save read with the values the record holds (PickQueries): a value that resolves to another record now (one
+            // changed meanwhile) is refused, never stored with what another record filled
+            static string? Points(JsonNode? x) => x is JsonObject o ? J.Str(o, "recordId") : null;
+            if (ReferenceEquals(s.Holder, data) && schema.ReadsSource(s.Field)
+                && (s.Field.Multiple ? ((JsonArray)v!).ToList() : [v]).Any(x => KeyText(s.Field, x) is { } k && !kept.ContainsKey(k)
+                    && Points(x) != byValue[k].RecordId.ToString()))
+            {
+                Error(s.ErrorKey, $"رکوردی که «{s.Field.Label}» به آن اشاره می‌کند در این فاصله تغییر کرد؛ «{s.Field.Label}» را دوباره انتخاب کنید.");
+                continue;
+            }
+            JsonObject Ref(JsonNode? sent, string value)
+            {
+                if (kept.TryGetValue(value, out var old)) return (JsonObject)old.DeepClone();
+                var hit = byValue[value];
+                var o = new JsonObject { ["value"] = hit.Value, ["label"] = hit.Label, ["recordId"] = hit.RecordId.ToString() };
+                // the chosen record's columns expressions read (lookupValue): taken by ApplyPicks from the source as the
+                // person reads it — the normalizer never keeps what a browser sends there
+                if (sent is JsonObject so && so["fields"] is JsonObject fields && J.Str(so, "recordId") == o["recordId"]!.GetValue<string>())
+                    o["fields"] = fields.DeepClone();
+                return o;
+            }
+            s.Holder[s.Field.Key] = s.Field.Multiple
+                ? new JsonArray(((JsonArray)v!).Select(x => (JsonNode?)Ref(x, KeyText(s.Field, x)!)).ToArray())
+                : Ref(v, values[0]!);
         }
     }
 
@@ -635,10 +686,12 @@ public sealed partial class RecordStore(
         // a person only sees options (and labels of given values) of records they may read; saving checks existence only
         if (reader is not null)
             where.Add(await security.Predicate(reader, form, schema, Perm.ViewItems, args, ct));
+        // r.id breaks ties: of records sharing a value (and label) the same one is the first every time, so the record a save
+        // reads a lookup's fill from (ReadSource) is the record ResolveReferences stores
         var sql = $"""
             select r.id as record_id, {valueSql} as value, {labelSql} as label from forms.records r {RecordSecurity.Join}
             where {string.Join(" and ", where)}
-            order by {labelSql} {AsText} nulls last
+            order by {labelSql} {AsText} nulls last, r.id
             {(limit > 0 ? "limit " + limit : "")}
             """;
         IEnumerable<(Guid RecordId, string Value, JsonNode? Label)> rows = tx is not null
@@ -694,12 +747,17 @@ public sealed partial class RecordStore(
             var status = input.Status ?? "submitted";
             if (status == "draft" && !form.LiveSettings.AllowDraft) throw ApiException.BadRequest("ذخیرهٔ پیش‌نویس در این فرم مجاز نیست.");
             if (status is not ("draft" or "submitted")) throw ApiException.BadRequest("وضعیت باید پیش‌نویس یا ثبت باشد.");
-            return await db.Tx((c, tx) => Save(tx, who, form.Id, v, null, data, new RecordSaveOptions(Status: status), ct), ct);
+            var created = new FormInquiryRun("save");
+            return await FormInquiryRun.Attempts(() =>
+                db.Tx((c, tx) => SaveCore(tx, who, form.Id, v, null, data, new RecordSaveOptions(Status: status, Inquiries: created), SaveMode.Write, ct), ct), ct);
         }
         var row = await Find(form.Id, recordId.Value, ct: ct) ?? throw ApiException.NotFound("رکورد پیدا نشد.");
         var next = input.Status ?? row.Status;
         if (next is not ("draft" or "submitted" or "archived")) throw ApiException.BadRequest("وضعیت درست نیست.");
-        return await db.Tx((c, tx) => Save(tx, who, form.Id, row.FormVersion, row.Id, data, new RecordSaveOptions(Status: next, ExpectedVersion: input.Version), ct), ct);
+        var run = new FormInquiryRun("save");
+        return await FormInquiryRun.Attempts(() =>
+            db.Tx((c, tx) => SaveCore(tx, who, form.Id, row.FormVersion, row.Id, data,
+                new RecordSaveOptions(Status: next, ExpectedVersion: input.Version, Inquiries: run), SaveMode.Write, ct), ct), ct);
     }
 
     /// <summary>The server-side check of data without saving (/validate): the same pipeline as saving, nothing written,
@@ -715,22 +773,27 @@ public sealed partial class RecordStore(
             version = row.FormVersion;
         }
         else version = form.CurrentVersion ?? throw ApiException.BadRequest("این فرم هنوز منتشر نشده است.");
-        await using var c = await db.OpenAsync(ct);
-        await using var tx = await c.BeginTransactionAsync(ct);
-        try
+        var run = new FormInquiryRun("validate");
+        return await FormInquiryRun.Attempts(async () =>
         {
-            // what the check reads (permissions, settings) runs on this transaction's connection, not a second pooled one
-            var r = await db.Within(tx, () => SaveCore(tx, who, form.Id, version, recordId, data, new RecordSaveOptions(Status: status ?? "submitted"), SaveMode.Check, ct));
-            return (new Dictionary<string, string[]>(), r.Data);
-        }
-        catch (ApiException e) when (e.Errors is not null)
-        {
-            return (e.Errors, null);
-        }
-        finally
-        {
-            await tx.RollbackAsync(CancellationToken.None);
-        }
+            await using var c = await db.OpenAsync(ct);
+            await using var tx = await c.BeginTransactionAsync(ct);
+            try
+            {
+                // what the check reads (permissions, settings) runs on this transaction's connection, not a second pooled one
+                var r = await db.Within(tx, () => SaveCore(tx, who, form.Id, version, recordId, data,
+                    new RecordSaveOptions(Status: status ?? "submitted", Inquiries: run), SaveMode.Check, ct));
+                return ((IDictionary<string, string[]>)new Dictionary<string, string[]>(), (JsonObject?)r.Data);
+            }
+            catch (ApiException e) when (e.Errors is not null)
+            {
+                return (e.Errors, null);
+            }
+            finally
+            {
+                await tx.RollbackAsync(CancellationToken.None);
+            }
+        }, ct);
     }
 
     /// <summary>Moves a record to the recycle bin; returns its new version. With <paramref name="expectedVersion"/> (a bulk
@@ -774,12 +837,15 @@ public sealed partial class RecordStore(
         await db.Tx(async (c, tx) =>
         {
             await forms.RequireWritable(form, tx, ct);
-            // a unique value may have been taken while the record was in the recycle bin (deleted records are not compared)
+            // a unique value may have been taken while the record was in the recycle bin (deleted records are not compared),
+            // and the form's checks may no longer hold for it
             if (row.Status != "draft" && await forms.Version(form.Id, row.FormVersion, ct, tx) is { } version)
             {
                 var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
-                await CheckUnique(tx, form.Id, row.Id, version.Parsed, row.Data, errors, ct);
+                await CheckUnique(tx, who, form.Id, row, version.Parsed, row.Data, row.Status, errors, ct);
                 if (errors.Count > 0) throw ApiException.Validation(errors, "رکورد بازگردانده نشد: مقدار یکتای آن در این فاصله دوباره ثبت شده است.");
+                await RunChecks(tx, who, form, row, version.Parsed, current, row.Data, SaveMode.Write, errors, ct);
+                if (errors.Count > 0) throw ApiException.Validation(errors, "رکورد بازگردانده نشد: بررسی‌های فرم برای آن برقرار نیست.");
             }
             var v = await c.ExecuteScalarAsync<int>(tx.Cmd("update forms.records set deleted_at = null, updated_by = @by, updated_at = now(), version = version + 1 where id = @recordId returning version",
                 new { recordId, by = who.Id }, ct));

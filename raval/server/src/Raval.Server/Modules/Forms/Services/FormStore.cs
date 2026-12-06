@@ -6,6 +6,7 @@ using Raval.Core.Access;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Jobs;
 using Raval.Modules.Forms.Model;
@@ -46,7 +47,8 @@ public sealed record FormUpdate(string? Key, string? Title, string? Description,
 public sealed record PublishInput(string? Note);
 
 /// <summary>Forms and lists: definitions, the designer's draft, publishing (immutable versions) and schema lookups.</summary>
-public sealed partial class FormStore(Db db, AccessService access, Securables securables, AuditService audit, JobQueue queue, SchemaCache cache)
+public sealed partial class FormStore(Db db, AccessService access, Securables securables, AuditService audit, JobQueue queue, SchemaCache cache,
+    RecordSecurity security, IEnumerable<IFormInquiries> inquiries)
 {
     public const string Columns = """
         f.id, f.workspace_id, f.securable_id, f.key, f.title, f.description, f.icon, f.kind, f.status, f.current_version,
@@ -126,14 +128,75 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
 
     // ------------------------------------------------------------------ lint
 
-    /// <summary>Lints a schema, resolving the source forms of lookups (published versions).</summary>
-    public async Task<List<LintIssue>> Lint(JsonNode? schema, CancellationToken ct = default)
+    /// <summary>Lints a schema, resolving the source forms of lookups and the forms named checks count (published versions,
+    /// with the fields sensitive in any of their versions) and whether the connections of inquiries exist.
+    /// <paramref name="self"/>: the form the schema is a draft of (a check that counts it reads the draft and the fields
+    /// sensitive in its published versions).</summary>
+    public async Task<List<LintIssue>> Lint(JsonNode? schema, CancellationToken ct = default, FormRow? self = null)
     {
         var sources = new Dictionary<string, ParsedSchema?>(StringComparer.Ordinal);
+        var ever = new Dictionary<string, IReadOnlySet<string>>(StringComparer.Ordinal);
+        var connections = new Dictionary<string, bool>(StringComparer.Ordinal);
+        IReadOnlySet<string> selfEver = new HashSet<string>();
         if (schema is JsonObject o)
+        {
             foreach (var key in SourceKeys(o))
                 if (!sources.ContainsKey(key)) sources[key] = await PublishedByKey(key, ct);
-        return FormLinter.Lint(schema, k => sources.GetValueOrDefault(k));
+            var settings = o["settings"] as JsonObject;
+            foreach (var check in (settings?["checks"] as JsonArray ?? []).OfType<JsonObject>())
+            {
+                if (J.Str(check, "form")?.Trim() is not { Length: > 0 } key || key == self?.Key || ever.ContainsKey(key)) continue;
+                var target = await GetByKey(key, ct);
+                if (target?.CurrentVersion is not { } v || await Version(target.Id, v, ct) is not { } published) { sources[key] = null; continue; }
+                sources[key] = published.Parsed;
+                ever[key] = await security.SensitiveInAnyVersion(target, published.Parsed, ct);
+            }
+            if (self?.CurrentVersion is { } sv && await Version(self.Id, sv, ct) is { } own)
+                selfEver = await security.SensitiveInAnyVersion(self, own.Parsed, ct);
+            var service = inquiries.FirstOrDefault();
+            foreach (var inquiry in (settings?["inquiries"] as JsonArray ?? []).OfType<JsonObject>())
+                if (J.Str(inquiry, "connection")?.Trim() is { Length: > 0 } name && !connections.ContainsKey(name))
+                    connections[name] = service is not null && await service.Exists(name, ct);
+        }
+        return FormLinter.Lint(schema, new LintEnv
+        {
+            SourceForm = k => sources.GetValueOrDefault(k),
+            SensitiveEver = k => k is null ? selfEver : ever.GetValueOrDefault(k) ?? new HashSet<string>(),
+            ConnectionExists = name => connections.GetValueOrDefault(name),
+            SelfKey = self?.Key,
+        });
+    }
+
+    /// <summary>
+    /// What publishing named checks and inquiries asks of the person, for those new or changed since the published version:
+    /// to read every record a check counts — of another form or of this one — without a row filter, «own records only» or a
+    /// record with unique permissions they may not read (<see cref="RecordSecurity.ReadsEvery"/>: its answer tells whoever
+    /// saves about all of them, so its designer answers for all of them), and the right a process model needs on each
+    /// connection an inquiry calls («طراحی فرایند»; a refusal is audited).
+    /// </summary>
+    private async Task DemandRuleRights(UserContext who, FormRow form, ParsedSchema next, ParsedSchema? previous, CancellationToken ct)
+    {
+        if (who.IsSystem) return;
+        static JsonObject? Entry(ParsedSchema? s, string list, string key) =>
+            (s?.Raw["settings"]?[list] as JsonArray)?.OfType<JsonObject>().FirstOrDefault(x => J.Str(x, "key")?.Trim() == key);
+        bool Changed(string list, string key) => Entry(previous, list, key) is not { } before || !JsonNode.DeepEquals(before, Entry(next, list, key));
+
+        foreach (var check in next.Settings.Checks.Where(c => Changed("checks", c.Key)))
+        {
+            var target = check.Form is null || check.Form == form.Key ? form : await GetByKey(check.Form, ct);
+            if (target is null) continue; // the linter refused it
+            if (await security.ReadsEvery(who, target, ct)) continue;
+            throw AccessService.Refusal(target.SecurableId,
+                $"بررسی «{check.Label}» همهٔ رکوردهای فرم «{target.Title}» را می‌شمارد؛ برای انتشار آن باید همهٔ موارد آن فرم را بی‌محدودیت ببینید.");
+        }
+        var service = inquiries.FirstOrDefault();
+        foreach (var name in next.Settings.Inquiries.Where(q => Changed("inquiries", q.Key)).Select(q => q.Connection).Distinct(StringComparer.Ordinal))
+        {
+            var refusal = service is null ? new InquiryRefusal("استعلام بیرونی در این نصب در دسترس نیست.", null) : await service.Refusal(who, name, ct);
+            if (refusal is null) continue;
+            await audit.Write(who, "form.connection_refused", "form", form.Id.ToString(), new { key = form.Key, connection = name }, form.WorkspaceId, ct: ct);
+            throw refusal.SecurableId is { } sid ? AccessService.Refusal(sid, refusal.Message) : ApiException.Forbidden(refusal.Message);
+        }
     }
 
     private static IEnumerable<string> SourceKeys(JsonNode? n)
@@ -236,7 +299,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         var form = await Require(id, ct);
         await access.Demand(who, form.SecurableId, Perm.ManageLists, ct, "برای انتشار این فرم دسترسی طراحی لازم است.");
         await RequireWritable(form);
-        var issues = await Lint(form.DraftSchema, ct);
+        var issues = await Lint(form.DraftSchema, ct, form);
         if (FormLinter.HasErrors(issues))
             throw new ApiException(422, "lint", "طرح فرم خطا دارد و منتشر نمی‌شود.")
             {
@@ -249,6 +312,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         var parsed = ParsedSchema.Parse((JsonObject)schema.DeepClone());
         // fields newly made sensitive or hidden: titles and search text of older records still hold their values
         var previous = form.CurrentVersion is { } pv ? (await Version(id, pv, ct))?.Parsed : null;
+        await DemandRuleRights(who, form, parsed, previous, ct);
         var restricts = previous is not null && RetitleJob.Restricted(parsed).Except(RetitleJob.Restricted(previous)).Any();
         var version = 0;
         await db.Tx(async (c, tx) =>

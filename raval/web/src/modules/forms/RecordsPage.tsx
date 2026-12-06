@@ -249,7 +249,8 @@ export function RecordsPage() {
           onChange={(v) => { setGroupBy(v ?? ""); setPage(1); }}
           options={[
             ...SYSTEM_FIELDS.filter((s) => ["$status", "$createdBy", "$owner", "$orgUnit", "$createdAt"].includes(s.key)).map((s) => ({ value: s.key, label: s.label })),
-            ...schemaFields.filter((f) => ["select", "radio", "checkbox", "switch", "user", "group", "orgUnit", "lookup", "date", "text"].includes(f.type) && !f.sensitive).map((f) => ({ value: f.key, label: f.label })),
+            ...schemaFields.filter((f) => ["select", "radio", "checkbox", "switch", "user", "group", "orgUnit", "lookup", "date", "text"].includes(f.type) && !f.sensitive && !f.multiple)
+              .map((f) => ({ value: f.key, label: f.label })),
           ]}
         />
         </>}
