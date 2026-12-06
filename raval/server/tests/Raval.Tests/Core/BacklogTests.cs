@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Routing;
@@ -169,6 +170,84 @@ public class BacklogTests(TestApp app) : IClassFixture<TestApp>
             Assert.Equal(2, await Bulk());
         });
         await app.Database.Db.Exec("update core.jobs set status = 'cancelled', finished_at = now() where lane = 'ingest' and status = 'queued'");
+    }
+
+    /// <summary>Summaries switched on for a library that already holds documents: one feeder, which queues their summaries
+    /// no faster than the AI lane's bulk backlog has room for, keeps no one's own request out, and stops once they are
+    /// switched off again.</summary>
+    [DbFact]
+    public async Task SwitchingSummariesOnFeedsTheLibrarysDocumentsWithinTheBulkCaps()
+    {
+        await app.CreateUser("bk_sum_admin", admin: true);
+        var admin = await app.Login("bk_sum_admin");
+        var lib = await Library(admin, await Workspace(admin, "bks"), "bks-lib", new { aiEnabled = true });
+        var docs = new List<Guid>();
+        for (var i = 0; i < 12; i++) docs.Add(await UploadId(admin, lib, $"s{i}.txt", $"متن شمارهٔ {i} برای خلاصه"));
+        await WaitJobs(app);
+        var ids = docs.Select(d => d.ToString()).ToArray();
+        async Task<long> Summaries() => await app.Database.Db.Scalar<long>(
+            "select count(*) from core.jobs where kind = 'docs.summarize' and status = 'queued' and priority < 0 and payload->>'documentId' = any(@ids)", new { ids });
+        async Task Switch(bool on)
+        {
+            var settings = (await admin.GetJson($"/api/libraries/{lib}"))["settings"]!.AsObject();
+            settings["autoSummary"] = on;
+            (await admin.PutAsJsonAsync($"/api/libraries/{lib}", new { settings })).EnsureSuccessStatusCode();
+        }
+
+        async Task<JobOutcome> Run(JobRow feeder, System.Text.Json.Nodes.JsonObject payload)
+        {
+            await using var scope = app.Services.CreateAsyncScope();
+            return await scope.ServiceProvider.GetRequiredService<Raval.Modules.Documents.LibrarySummaryJob>().Handle(new JobContext
+            {
+                Id = feeder.Id, Kind = feeder.Kind, Lane = Lanes.Ai, Payload = payload, Attempt = 1, MaxAttempts = 5,
+                OwnerId = feeder.OwnerId, Services = scope.ServiceProvider,
+            }, CancellationToken.None);
+        }
+
+        await Task.Delay(5500);
+        await Caps(Lanes.Ai, 10, 10, async () =>
+        {
+            // the setting queues one feeder, not a job for every document
+            await Switch(true);
+            Assert.Equal(0, await Summaries());
+            var feeder = await app.Database.Db.One<JobRow>("select id, kind, owner_id, payload, status from core.jobs where kind = 'docs.summarize-library' and status = 'queued'");
+            Assert.NotNull(feeder);
+
+            // its runs (the lane is paused: run here) queue the summaries no faster than the bulk backlog has room for
+            var payload = (System.Text.Json.Nodes.JsonObject)feeder!.Payload!;
+            var outcomes = new List<JobOutcome>();
+            for (var run = 0; run < 3; run++)
+            {
+                var outcome = await Run(feeder, payload);
+                outcomes.Add(outcome);
+                if (outcome.Payload is { } next) payload = next;
+            }
+            Assert.Equal(10, await Summaries());
+            Assert.Equal(JobOutcomeKind.Continue, outcomes[0].Kind);
+            Assert.All(outcomes.Skip(1), o => Assert.True(o.Kind == JobOutcomeKind.Continue && o.GivesBackAttempt));
+            // a summary the owner asks for of a document the feeder has not reached is not kept out by the bulk work
+            var waiting = await app.Database.Db.Scalar<Guid>("""
+                select d.id from docs.documents d where d.library_id = @lib and d.deleted_at is null
+                  and not exists (select 1 from core.jobs j where j.dedupe_key = 'docs.summarize:' || d.id) order by d.id limit 1
+                """, new { lib });
+            Assert.Equal(HttpStatusCode.OK, (await admin.PostAsJsonAsync($"/api/documents/{waiting}/summarize", new { })).StatusCode);
+            await app.Database.Db.Exec("update core.jobs set status = 'cancelled', finished_at = now() where dedupe_key = 'docs.summarize:' || @waiting", new { waiting = waiting.ToString() });
+
+            // room again: the rest of the library is queued and the feeding ends
+            await app.Database.Db.Exec("update core.jobs set status = 'done', finished_at = now() where kind = 'docs.summarize' and status = 'queued' and priority < 0");
+            await Task.Delay(5500);
+            var last = await Run(feeder, payload);
+            Assert.Equal((JobOutcomeKind.Done, 12L), (last.Kind, last.Result!["queued"]!.GetValue<long>()));
+            Assert.Equal(2, await Summaries());
+
+            // switched off again before the last of it was queued: the feeder stops
+            await Switch(false);
+            var stopped = await Run(feeder, (System.Text.Json.Nodes.JsonObject)feeder.Payload!);
+            Assert.Equal(JobOutcomeKind.Done, stopped.Kind);
+            Assert.True(stopped.Result!["stopped"]!.GetValue<bool>());
+            Assert.Equal(2, await Summaries());
+        });
+        await app.Database.Db.Exec("update core.jobs set status = 'cancelled', finished_at = now() where lane = 'ai' and status = 'queued'");
     }
 
     [DbFact]

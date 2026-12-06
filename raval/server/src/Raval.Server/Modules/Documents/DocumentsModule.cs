@@ -34,6 +34,7 @@ public sealed class DocumentsModule : IModule
         services.AddJobHandler<SummaryJob>();
         services.AddJobHandler<RecyclePurgeJob>();
         services.AddJobHandler<LibraryReindexJob>();
+        services.AddJobHandler<LibrarySummaryJob>();
         services.AddJobHandler<LibraryPurgeJob>();
         services.AddScoped<ISearchRebuild, DocsSearchRebuild>();
         services.AddRecurringJob(EmbedSweepJob.KindName, Lanes.Ingest, TimeSpan.FromMinutes(10));

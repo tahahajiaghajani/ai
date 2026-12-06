@@ -422,7 +422,9 @@ Migrations `030x`. Uses `IAiGateway` (tests: `FakeAiGateway` embeddings).
   summaries of documents (Background), "ask this document".
   Without embeddings (no model): full-text + trigram only, still with citations.
 - **Summaries (`SummaryJob`, `docs.summarize`):** of the whole version readers see, kept with it
-  (`summary_version_id`); automatic per library («خلاصهٔ خودکار») or asked for («ساخت خلاصه»). A document longer
+  (`summary_version_id`); automatic per library («خلاصهٔ خودکار»: switched on, the documents already there are
+  summarised as bulk work, fed by one `docs.summarize-library` job within the AI lane's bulk caps) or asked for
+  («ساخت خلاصه»). A document longer
   than one call (`SummaryJob.BatchChars`, 6,000 characters ≈ 2,400 tokens: within the smallest context the gateway
   uses by default, 3,000 tokens under memory pressure and a laptop's 4,096 per slot, so the gateway never cuts it) is
   summarised by map-reduce with one model call per run of the job: batches of consecutive chunks that end where a

@@ -183,14 +183,11 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             if (settings.AiOpen && !lib.Parsed.AiOpen)
                 await queue.Enqueue(Lanes.Ingest, EmbedSweepJob.KindName, new { libraryId = id },
                     new EnqueueOptions(0, OwnerId: who.User?.Id, DedupeKey: EmbedSweepJob.KindName + ":opened"), tx, ct);
-            // summaries just switched on: summarise what is already there (in the background)
+            // summaries just switched on: what is already there is summarised in the background, fed within the bulk caps
+            // (LibrarySummaryJob). The setting itself is never refused for a full queue: the feeder waits for room.
             if (settings.AutoSummary && !lib.Parsed.AutoSummary)
-                await c.ExecuteAsync(tx.Cmd("""
-                    insert into core.jobs (id, lane, kind, payload, priority, owner_id, dedupe_key)
-                    select gen_random_uuid(), 'ai', 'docs.summarize', jsonb_build_object('documentId', d.id), -5, @by, 'docs.summarize:' || d.id
-                    from docs.documents d where d.library_id = @id and d.deleted_at is null and d.summary is null
-                    on conflict (dedupe_key) where dedupe_key is not null and status in ('queued','running') do nothing
-                    """, new { id, by = who.User?.Id }, ct));
+                await queue.Enqueue(Lanes.Ai, LibrarySummaryJob.KindName, new JsonObject { ["libraryId"] = id.ToString() },
+                    new EnqueueOptions(OwnerId: who.User?.Id, DedupeKey: LibrarySummaryJob.KindName + ":" + id), tx, ct);
         }, ct);
     }
 
