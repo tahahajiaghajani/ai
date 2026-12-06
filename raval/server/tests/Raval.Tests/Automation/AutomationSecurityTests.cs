@@ -344,8 +344,13 @@ public class AutomationSecurityTests(AutomationTestApp app) : IClassFixture<Auto
             await app.Count("select count(*) from forms.record_history"),
             await app.Count("select count(*) from forms.record_comments"),
             await app.Count("select count(*) from forms.records"),
-            await app.Count("select count(*) from core.notifications"),
-            await app.Count("select count(*) from core.jobs where kind in ('automation.run', 'notify.deliver')"),
+            // every notification and delivery but those of the server's own work meanwhile (ServerOwnWork: a scheduled
+            // backup that fails alerts the administrators): the dry run notifies no one
+            await app.Count("select count(*) from core.notifications where kind <> all(@own)", new { own = ServerOwnWork.NotificationKinds }),
+            await app.Count("""
+                select count(*) from core.jobs j where j.kind = 'automation.run' or (j.kind = 'notify.deliver'
+                    and not exists(select 1 from core.notifications n where n.id = (j.payload->>'notificationId')::uuid and n.kind = any(@own)))
+                """, new { own = ServerOwnWork.NotificationKinds }),
             await app.Count("select count(*) from core.audit_log where action like 'record.%' or action like 'automation.%'"),
             await app.Count("select count(*) from auto.runs"),
             await app.Count("select count(*) from auto.produced"),

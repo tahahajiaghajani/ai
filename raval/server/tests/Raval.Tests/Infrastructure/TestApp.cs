@@ -108,6 +108,29 @@ public sealed class TestApp : IAsyncLifetime
     }
 }
 
+/// <summary>
+/// The work a test server does on its own while the tests run, besides what they ask of it: at its first start the
+/// sealer starts the keyed audit chain, and the scheduled jobs every server runs then — the weekly chain check, the
+/// night's retention and backup once the time of day has passed theirs — audit what they did, as the system, whenever
+/// they get to it, and alert people when they fail. A test that proves a call audits or notifies nothing counts every
+/// other event or notification, whoever wrote it and for whatever (<see cref="AuditEventsButTheServersOwn"/>,
+/// <see cref="NotificationKinds"/>), not only those of its own people.
+/// </summary>
+public static class ServerOwnWork
+{
+    /// <summary>The audit events of the server's own work (written as the system, no person's id).</summary>
+    public static readonly string[] AuditActions = ["audit.keyed", "audit.verified", "retention.completed", "backup.completed", "backup.failed"];
+
+    /// <summary>The notifications of the server's own work, each with its <c>notify.deliver</c> job: a scheduled backup
+    /// that failed (on a machine whose pg_dump cannot dump the test database, once the test has made accounts) alerts
+    /// those who manage backups, a chain check that found the chain broken alerts the auditors.</summary>
+    public static readonly string[] NotificationKinds = ["backup.failed", "audit.chain_broken"];
+
+    /// <summary>Every audit event but those of the server's own work (<see cref="AuditActions"/> written as the system).</summary>
+    public static Task<long> AuditEventsButTheServersOwn(this Raval.Core.Data.Db db) =>
+        db.Scalar<long>("select count(*) from core.audit_log where not (actor_id is null and action = any(@own))", new { own = AuditActions });
+}
+
 public static class HttpJson
 {
     public static async Task<JsonNode> Json(this HttpResponseMessage r)

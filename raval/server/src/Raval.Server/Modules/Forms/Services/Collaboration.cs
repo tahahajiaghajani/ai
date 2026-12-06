@@ -544,7 +544,8 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
         if (!(await access.Global(who, ct)).Has(Perm.ViewDirectory)) throw ApiException.Forbidden("جستجوی گروه‌ها و واحدها برای شما باز نیست.");
         var text = (q ?? "").Trim().TrimStart('@').Trim('«', '»', ' ');
         var term = text.Length == 0 ? null : "%" + PersianText.Normalize(text) + "%";
-        // detail: the unit a unit belongs to (two units may share a name)
+        // detail: the unit a unit belongs to (two units may share a name); units of one name come in the order of what
+        // tells them apart, not of their ids (two made within a millisecond have ids in no particular order)
         return await db.Rows("""
             select x.type, x.id, x.name, x.detail from (
               select 'group' as type, g.id, g.name, null::text as detail from iam.groups g
@@ -553,7 +554,7 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
               select 'org_unit', ou.id, ou.name, p.name from iam.org_units ou left join iam.org_units p on p.id = ou.parent_id
               where ou.deleted_at is null and (@term::text is null or core.fa_normalize(ou.name || ' ' || coalesce(ou.code, '')) like @term)
             ) x
-            order by x.name, x.type, x.id
+            order by x.name, x.type, x.detail, x.id
             limit @n
             """, new { term, n = MaxSuggestions }, ct);
     }

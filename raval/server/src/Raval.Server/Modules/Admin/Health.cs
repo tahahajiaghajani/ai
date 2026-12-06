@@ -156,7 +156,7 @@ public sealed class HealthService(
         checks.Add(await escrows.Check(ct));
 
         // audit chain
-        var v = await db.One<(DateTime? At, bool Ok, string? Message)>("select at, ok, message from core.audit_verifications order by at desc limit 1", ct: ct);
+        var v = await db.One<(DateTime? At, bool Ok, string? Message)>("select at, ok, message from core.audit_verifications order by at desc, id desc limit 1", ct: ct);
         var unsealed = await db.Scalar<long>("select count(*) from core.audit_log where seq is null and at < now() - interval '5 minutes'", ct: ct);
         checks.Add(new("audit", "زنجیرهٔ رویدادنگار",
             unsealed > 0 || (v.At is not null && !v.Ok) ? "critical" : v.At is null || v.At < DateTime.UtcNow.AddDays(-8) ? "warning" : "ok",
