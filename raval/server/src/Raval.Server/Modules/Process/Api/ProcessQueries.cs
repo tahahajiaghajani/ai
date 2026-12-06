@@ -604,9 +604,11 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             where t.instance_id = @instanceId and t.kind = 'rework'
             order by at, t.id
             """, new { instanceId }, ct);
-        // what happened at one moment (one engine run writes its entries at one time) stays in the order it was written:
-        // each list is read in that order (ids grow in it, Uuid7) and the sort below keeps it among equal times
-        return [.. reworks.Concat(activities).Concat(actions).Concat(comments).OrderBy(x => x["at"]?.GetValue<DateTime>() ?? DateTime.MinValue)];
+        // one moment of a case is one engine run (its rows share run.Now), and a run writes in this order: the correction the
+        // initiator sends again, what the person wrote (comments), what they did (actions), then the steps it led to. Each
+        // list is read in the order it was written (ids grow in it) and the stable sort below keeps the lists in that order
+        // among equal times. Entries of different runs that share a moment (a clock stood still) come list by list.
+        return [.. reworks.Concat(comments).Concat(actions).Concat(activities).OrderBy(x => x["at"]?.GetValue<DateTime>() ?? DateTime.MinValue)];
     }
 
     // ====================================================================================== task detail

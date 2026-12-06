@@ -864,7 +864,7 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
                 from bpm.task_actions where task_id = @id and action in ('sla_goal', 'sla_deadline', 'escalate') order by id
                 """, new { id = t.Id })).ToList();
             Assert.Equal(["sla_goal", "هدف: مدیر/1/notify", "sla_deadline", "مهلت: مدیر/1/notify"], levels);
-            // one run writes its entries at one time: the timeline keeps them in the order they were written
+            // one run writes its entries at one time: the timeline keeps the actions of one moment in the order they were written
             var timeline = (await Q(q => q.Timeline(r.InstanceId, default)))
                 .Where(x => x["type"]?.GetValue<string>() == "action" && x["action"]?.GetValue<string>() is "sla_goal" or "sla_deadline" or "escalate")
                 .Select(x => x["action"]!.GetValue<string>() == "escalate" ? x["data"]!["label"]!.GetValue<string>() : x["action"]!.GetValue<string>())
@@ -1195,5 +1195,44 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         (whole, paged) = await PageByPage((n, size) => Folder(init, "followup", n, size), "instanceId");
         Assert.Equal(cases, whole);
         Assert.Equal(cases, paged);
+    }
+
+    // ------------------------------------------------------------------------------------------ one moment in the case history
+
+    /// <summary>
+    /// One engine run writes its entries at one time, in the order they happen: what the person wrote, what they did, then
+    /// the steps it led to. The case history shows them in that order — they were grouped by kind instead (steps, then
+    /// actions, then comments), so a return showed the step it led to before the return, and the return before its reason;
+    /// an answer showed as answered before its text.
+    /// </summary>
+    [DbFact]
+    public async Task TheTimelineShowsOneMomentInTheOrderItHappened()
+    {
+        var a = await app.CreateUser(Uniq("om_a"));
+        var b = await app.CreateUser(Uniq("om_b"));
+        var init = await app.CreateUser(Uniq("om_i"));
+        var p = await app.Deploy(TwoSteps(a, b));
+        var r = await app.Start(p, init);
+        await app.Complete(a, (await app.OneTask(r.InstanceId, "s1")).Id);
+        var s2 = await app.OneTask(r.InstanceId, "s2");
+        await app.Engine(e => e.RequestInfo(Ctx(b), s2.Id, new InfoInput("initiator", "کدام شعبه؟"), default));
+        var info = (await app.OpenTasks(r.InstanceId)).Single(x => x.Kind == "info");
+        await app.Complete(init, info.Id, "answer", comment: "شعبهٔ مرکزی");
+        await app.Engine(e => e.Return(Ctx(b), s2.Id, new ReturnInput("previous", "مبلغ اشتباه است"), default));
+        var back = await app.OneTask(r.InstanceId, "s1");
+
+        var timeline = await Q(q => q.Timeline(r.InstanceId, default));
+        DateTime At(JsonObject x) => x["at"]!.GetValue<DateTime>();
+        string What(JsonObject x) => x["type"]!.GetValue<string>() switch
+        {
+            "comment" => "comment:" + x["note"]!.GetValue<string>(),
+            "action" => "action:" + x["action"]!.GetValue<string>(),
+            _ => "step:" + x["nodeId"]!.GetValue<string>(),
+        };
+        List<string> Moment(string action) =>
+            [.. timeline.Where(x => At(x) == At(timeline.Single(y => y["action"]?.GetValue<string>() == action))).Select(What)];
+        Assert.Equal(["comment:پاسخ درخواست اطلاعات: شعبهٔ مرکزی", "action:answer_info"], Moment("answer_info"));
+        Assert.Equal(["comment:برگشت: مبلغ اشتباه است", "action:return", "step:s1"], Moment("return"));
+        Assert.Equal(back.Id, timeline.Last()["taskId"]!.GetValue<Guid>());
     }
 }
