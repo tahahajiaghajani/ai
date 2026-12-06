@@ -27,7 +27,7 @@ public sealed record RunRequest(RuleRef Rule, Guid FormId, Guid RecordId, string
 /// queues behind the ones already waiting (a busy form never loses the records that came after the cap, a loop through
 /// processes slows down to the cap), a raised cap counts at once, and the rule's owner is told once an hour.
 /// </summary>
-public sealed class RunQueue(JobQueue queue, Db db, LiveEvents live, ILogger<RunQueue> log)
+public sealed class RunQueue(JobQueue queue, Backlog backlog, Db db, LiveEvents live, ILogger<RunQueue> log)
 {
     public const string JobKind = "automation.run";
 
@@ -89,6 +89,12 @@ public sealed class RunQueue(JobQueue queue, Db db, LiveEvents live, ILogger<Run
                 // over the rule's hourly cap, or runs of it already waiting: this one waits behind them, it is never dropped
                 wait = line.Waiting > 0 || line.Recent >= cap;
                 if (wait) error = Waiting(cap);
+                // the owner's (or the engine lane's) backlog is full: it waits in line the same way (Core/Jobs/Backlog.cs)
+                else if ((await backlog.Room(c, tx, Lanes.Engine, r.Rule.OwnerId, 1, ct)).Full is { } full)
+                {
+                    wait = true;
+                    error = WaitingForQueue(full);
+                }
             }
         }
         var id = Guid.CreateVersion7();
@@ -168,6 +174,17 @@ public sealed class RunQueue(JobQueue queue, Db db, LiveEvents live, ILogger<Run
         {
             var room = (int)Math.Min(cap - recent, ReleaseBatch - released);
             if (room <= 0) continue;
+            // no further than the owner's backlog has room for: the rest go on waiting, and say why
+            var (fits, full) = await backlog.Room(c, tx, Lanes.Engine, owner, room, ct);
+            if (fits <= 0)
+            {
+                var why = WaitingForQueue(full!);
+                await c.ExecuteAsync(tx.Cmd("""
+                    update auto.runs set error = @why where rule_id = @rule and status = 'queued' and run_at is null and error is distinct from @why
+                    """, new { rule, why }, ct));
+                continue;
+            }
+            room = (int)fits;
             var through = await c.QueryAsync<(Guid Id, string EventKey, Guid RecordId)>(tx.Cmd("""
                 update auto.runs set run_at = now(), error = null
                 where id in (select id from auto.runs where rule_id = @rule and status = 'queued' and run_at is null order by line_seq limit @room)
@@ -186,6 +203,11 @@ public sealed class RunQueue(JobQueue queue, Db db, LiveEvents live, ILogger<Run
     /// <summary>A waiting run's reason (the run log shows it until the run is let through).</summary>
     private static string Waiting(int cap) =>
         $"این قاعده به سقف اجرای ساعتی خود ({Fa(cap)} اجرا در ساعت) رسیده است؛ این اجرا حذف نمی‌شود و به نوبت، پس از اجراهای در نوبتِ پیش از خود، انجام می‌شود (سقف اجرای ساعتی قاعده).";
+
+    /// <summary>A run waiting because its owner's backlog of queued jobs (or the engine lane's) is full.</summary>
+    internal static string WaitingForQueue(BacklogFull full) => full.Reason == "owner"
+        ? $"{Fa(full.Cap)} کار مالک این قاعده در صف «{Lanes.Persian(full.Lane)}» در انتظار است؛ این اجرا حذف نمی‌شود و وقتی جا باز شود به نوبت انجام می‌شود."
+        : $"صف «{Lanes.Persian(full.Lane)}» پر است؛ این اجرا حذف نمی‌شود و وقتی جا باز شود به نوبت انجام می‌شود.";
 
     /// <summary>Why a run queued before its rule was switched off and on again is not run.</summary>
     public const string SwitchedOnAgain = "قاعده پس از این رویداد خاموش و دوباره روشن شده است؛ قاعده به رویدادهای پیش از روشن شدن دوباره‌اش واکنش نشان نمی‌دهد.";

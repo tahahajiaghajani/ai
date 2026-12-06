@@ -49,6 +49,9 @@ public static class Migrator
     {
         var applied = new List<string>();
         await using var c = await ds.OpenConnectionAsync(ct);
+        // a migration (an index on a large table) and the wait for another server's migration take as long as they take:
+        // not the limits a server's connections start with (the session is reset when the connection returns to the pool)
+        await c.ExecuteAsync("set statement_timeout = 0; set lock_timeout = 0");
         await c.ExecuteAsync("select pg_advisory_lock(@k)", new { k = LockKey });
         try
         {

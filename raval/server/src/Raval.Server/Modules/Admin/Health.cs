@@ -3,6 +3,8 @@ using System.Security.Cryptography.X509Certificates;
 using Raval.App;
 using Raval.Core.Ai;
 using Raval.Core.Data;
+using Raval.Core.Hosting;
+using Raval.Core.Jobs;
 using Raval.Core.Persian;
 using Raval.Core.Resources;
 using Raval.Core.Security;
@@ -15,11 +17,51 @@ public sealed record HealthCheck(string Key, string Name, string Status, string 
 
 /// <summary>
 /// Health of the installation for administrators: database latency and size, free disk on the data and backup
-/// folders, queue backlog and failures, AI availability, resource pressure, backup age, audit chain, directory
-/// sync and the HTTPS certificate's expiry. Each check is ok / warning / critical with a Persian message.
+/// folders, queue backlog and failures, AI availability, resource pressure, backup age, the master key's escrow, audit
+/// chain, directory sync and the HTTPS certificate's expiry. Each check is ok / warning / critical with a Persian message; disks, the
+/// queue's wait and the certificate use the thresholds of the monitoring settings (<see cref="HealthRules"/>), which
+/// the alerts share.
 /// </summary>
-public sealed class HealthService(Db db, RavalOptions options, SettingsService settings, IAiGateway ai, ResourceGovernor governor, IServiceProvider services)
+public sealed class HealthService(
+    Db db, RavalOptions options, SettingsService settings, IAiGateway ai, ResourceGovernor governor, JobWorker worker, JobRegistry registry,
+    KeyEscrowService escrows, IServiceProvider services)
 {
+    /// <summary>
+    /// Runs past their time limit (<see cref="JobLimits"/>): those the database still shows running beyond the limit and
+    /// its grace (whichever server runs them: a worker that cannot finish them), and this server's handlers that were
+    /// given up but have not returned (they hold what they hold until the service restarts).
+    /// </summary>
+    public async Task<HealthCheck> JobLimitsCheck(CancellationToken ct)
+    {
+        var q = await settings.Get<QueueSettings>(ct);
+        var own = registry.Limits.ToDictionary(x => x.Kind, x => x.TimeLimit);
+        var running = await db.Query<(Guid Id, string Kind, string Lane, DateTime Started, string? LockedBy)>("""
+            select id, kind, lane, coalesce(run_started_at, started_at, now()), locked_by from core.jobs where status = 'running'
+            """, ct: ct);
+        var now = DateTime.UtcNow;
+        var over = running
+            .Select(r => (Run: r, Limit: JobLimits.For(r.Kind, r.Lane, own.GetValueOrDefault(r.Kind), q).Limit))
+            .Where(x => now - x.Run.Started > x.Limit + JobLimits.Grace(x.Limit))
+            .OrderBy(x => x.Run.Started).ToList();
+        var abandoned = worker.Abandoned();
+        if (over.Count == 0 && abandoned.Count == 0)
+            return new("job_limits", "مهلت اجرای کارها", HealthRules.Ok, "هیچ کاری از مهلت اجرای خود نگذشته است.");
+        string Fa(int n) => PersianText.ToPersianDigits(n.ToString());
+        string Minutes(DateTime from) => Fa((int)(now - from).TotalMinutes);
+        var parts = new List<string>();
+        if (over.Count > 0)
+            parts.Add($"{Fa(over.Count)} کار بیش از مهلت خود در حال اجراست: "
+                + string.Join("، ", over.Take(5).Select(x => $"{x.Run.Kind} ({Minutes(x.Run.Started)} دقیقه، مهلت {JobLimits.Describe(x.Limit)})")));
+        if (abandoned.Count > 0)
+            parts.Add($"{Fa(abandoned.Count)} کار روی {Environment.MachineName} پس از مهلت خود به توقف پاسخ نداد و هنوز اجرا می‌شود ("
+                + string.Join("، ", abandoned.Take(5).Select(a => a.Kind)) + ")؛ برای پایان دادن به آن، سرویس را دوباره راه‌اندازی کنید.");
+        return new("job_limits", "مهلت اجرای کارها", HealthRules.Warning, string.Join(" ", parts), new
+        {
+            overrun = over.Select(x => new { x.Run.Id, x.Run.Kind, x.Run.Lane, startedAt = x.Run.Started, x.Run.LockedBy, limitMinutes = x.Limit.TotalMinutes }),
+            abandoned,
+        });
+    }
+
     private static readonly DateTime Started = DateTime.UtcNow;
 
     public async Task<object> Check(CancellationToken ct)
@@ -45,6 +87,8 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
             return new { status = "critical", checks, version = AppInfo.Version, uptimeSeconds = (long)(DateTime.UtcNow - Started).TotalSeconds };
         }
 
+        var monitoring = await settings.Get<MonitoringSettings>(ct);
+
         // disks
         void Disk(string key, string name, string folder)
         {
@@ -54,7 +98,7 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
                 var d = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!);
                 var freeGb = d.AvailableFreeSpace / 1073741824.0;
                 var pct = d.TotalSize > 0 ? 100.0 * d.AvailableFreeSpace / d.TotalSize : 100;
-                var status = freeGb < 2 || pct < 5 ? "critical" : freeGb < 10 || pct < 10 ? "warning" : "ok";
+                var status = HealthRules.Disk(d.AvailableFreeSpace, d.TotalSize, monitoring);
                 checks.Add(new(key, name, status, $"{Fa(freeGb, 1)} گیگابایت آزاد ({Fa(pct)}٪)", new { folder, freeBytes = d.AvailableFreeSpace, totalBytes = d.TotalSize }));
             }
             catch (Exception e) { checks.Add(new(key, name, "warning", "فضای دیسک خوانده نشد: " + e.Message, new { folder })); }
@@ -63,11 +107,11 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
         var backup = await settings.Get<BackupSettings>(ct);
         Disk("disk_backup", "دیسک پشتیبان", string.IsNullOrWhiteSpace(backup.Path) ? options.BackupsDir : backup.Path!);
 
-        // queue
+        // queue (the wait of bulk work, which waits for off-peak hours on purpose, aside)
         var queue = await db.Query<(string Lane, int Due, double? OldestSeconds, int Failed)>("""
             select lane,
                    count(*) filter (where status = 'queued' and run_at <= now())::int,
-                   extract(epoch from now() - min(run_at) filter (where status = 'queued' and run_at <= now()))::float8,
+                   extract(epoch from now() - min(run_at) filter (where status = 'queued' and run_at <= now() and priority >= 0))::float8,
                    count(*) filter (where status in ('failed', 'dead') and finished_at > now() - interval '1 day')::int
             from core.jobs where status in ('queued', 'failed', 'dead') group by lane
             """, ct: ct);
@@ -75,9 +119,11 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
         var oldest = q.Max(x => x.OldestSeconds) ?? 0;
         var failed = q.Sum(x => x.Failed);
         var due = q.Sum(x => x.Due);
-        checks.Add(new("queue", "صف کارها", oldest > 3600 ? "critical" : oldest > 600 || failed > 20 ? "warning" : "ok",
+        checks.Add(new("queue", "صف کارها", HealthRules.Worst([HealthRules.QueueWait(oldest, monitoring), failed > 20 ? HealthRules.Warning : HealthRules.Ok]),
             $"{Fa(due)} کار در انتظار، قدیمی‌ترین {Fa(oldest / 60)} دقیقه؛ {Fa(failed)} کار ناموفق در ۲۴ ساعت",
             new { due, oldestSeconds = Math.Round(oldest), failedLastDay = failed, lanes = q.Select(x => new { x.Lane, x.Due, x.OldestSeconds, x.Failed }) }));
+
+        checks.Add(await JobLimitsCheck(ct));
 
         // resources
         var snap = governor.Current;
@@ -105,6 +151,9 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
                 new { lastAt = last.At, ageHours = Math.Round(hours, 1), lastFailedAt = lastFailed }));
         }
 
+        // the master key's escrow: without it a backup restored on other hardware does not open its stored secrets
+        checks.Add(await escrows.Check(ct));
+
         // audit chain
         var v = await db.One<(DateTime? At, bool Ok, string? Message)>("select at, ok, message from core.audit_verifications order by at desc limit 1", ct: ct);
         var unsealed = await db.Scalar<long>("select count(*) from core.audit_log where seq is null and at < now() - interval '5 minutes'", ct: ct);
@@ -126,7 +175,7 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
         }
 
         // HTTPS certificate
-        checks.Add(Certificate());
+        checks.Add(Certificate(monitoring));
 
         var worst = checks.Any(c => c.Status == "critical") ? "critical" : checks.Any(c => c.Status == "warning") ? "warning" : "ok";
         return new
@@ -140,7 +189,7 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
         };
     }
 
-    private HealthCheck Certificate()
+    private HealthCheck Certificate(MonitoringSettings monitoring)
     {
         var path = options.Server.CertificatePath ?? Path.Combine(options.DataDir, "tls", "raval.pfx");
         if (options.Server.HttpsPort <= 0 && !File.Exists(path))
@@ -152,7 +201,7 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
             if (password is not null && password.StartsWith("v1:", StringComparison.Ordinal) && services.GetService<SecretProtector>() is { } p) password = p.Unprotect(password);
             using var cert = X509CertificateLoader.LoadPkcs12FromFile(path, password);
             var days = (cert.NotAfter.ToUniversalTime() - DateTime.UtcNow).TotalDays;
-            var status = days < 7 ? "critical" : days < 30 ? "warning" : "ok";
+            var status = HealthRules.Certificate(days, monitoring);
             var message = days < 0 ? "گواهی منقضی شده است." : $"اعتبار تا {Jalali.Format(cert.NotAfter.ToUniversalTime(), false, true)} ({PersianText.ToPersianDigits(((int)days).ToString())} روز دیگر)";
             return new("tls", "گواهی HTTPS", status, message, new { notAfter = cert.NotAfter.ToUniversalTime(), subject = cert.Subject, issuer = cert.Issuer, daysLeft = (int)days, selfSigned = cert.Subject == cert.Issuer });
         }

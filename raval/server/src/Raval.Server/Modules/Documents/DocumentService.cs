@@ -90,18 +90,32 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         if (folderId is { } f) await libraries.Folder(f, libraryId, ct);
         var results = new List<UploadItem>();
         var folders = new Dictionary<string, Guid?>(StringComparer.OrdinalIgnoreCase);
+        QueueFullException? full = null;
         foreach (var (blob, dir) in files)
         {
+            // past the person's backlog cap (Core/Jobs/Backlog.cs) the rest of the batch is not taken either
+            if (full is not null)
+            {
+                results.Add(new UploadItem(blob.FileName, "error", Error: full.Message));
+                continue;
+            }
             try
             {
                 var target = string.IsNullOrEmpty(dir) ? folderId : await EnsurePath(who, lib, folderId, dir, folders, ct);
                 results.Add(await CreateOrVersion(who, lib, target, blob, options, ct));
+            }
+            catch (QueueFullException e)
+            {
+                full = e;
+                results.Add(new UploadItem(blob.FileName, "error", Error: e.Message));
             }
             catch (ApiException e)
             {
                 results.Add(new UploadItem(blob.FileName, "error", Error: e.Message));
             }
         }
+        // nothing of it was taken for a full queue: the request itself is refused (429 with Retry-After)
+        if (full is not null && results.All(r => r.Outcome == "error")) throw full;
         return results;
     }
 
@@ -207,7 +221,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         }, ct));
 
     private Task Enqueue(NpgsqlTransaction tx, Guid versionId, UserContext who, bool bulk, CancellationToken ct) =>
-        queue.Enqueue(Lanes.Ingest, IngestKind, new { versionId, bulk }, new EnqueueOptions(bulk ? -10 : 0, OwnerId: who.User?.Id, DedupeKey: "docs.ingest:" + versionId), tx, ct);
+        queue.Enqueue(Lanes.Ingest, IngestKind, new { versionId, bulk }, new EnqueueOptions(bulk ? -10 : 0, OwnerId: who.User?.Id, DedupeKey: "docs.ingest:" + versionId, Admit: true), tx, ct);
 
     private static string? Trim(string? s, int max) => string.IsNullOrWhiteSpace(s) ? null : s.Trim().Length > max ? s.Trim()[..max] : s.Trim();
 
@@ -624,7 +638,7 @@ public sealed class DocumentService(Db db, AccessService access, Securables secu
         var (doc, lib, _) = await LoadVisible(who, documentId, ct);
         await docAccess.Demand(who, doc, lib, Perm.EditItems, ct, "برای ساخت خلاصه دسترسی «ویرایش» لازم است.");
         await libraries.RequireWritableNow(lib, ct);
-        await queue.Enqueue(Lanes.Ai, SummaryJob.KindName, new { documentId, force = true }, new EnqueueOptions(OwnerId: who.User?.Id, DedupeKey: "docs.summarize:" + documentId), ct: ct);
+        await queue.Enqueue(Lanes.Ai, SummaryJob.KindName, new { documentId, force = true }, new EnqueueOptions(OwnerId: who.User?.Id, DedupeKey: "docs.summarize:" + documentId, Admit: true), ct: ct);
     }
 
     // ------------------------------------------------------------------------------------------ metadata validation

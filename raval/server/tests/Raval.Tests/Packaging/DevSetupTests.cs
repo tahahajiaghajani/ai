@@ -4,13 +4,16 @@ using Dapper;
 using Npgsql;
 using Raval.App;
 using Raval.App.Install;
+using Raval.Core.Security;
+using Raval.Modules.Admin;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Packaging;
 
 /// <summary>`raval setup --dev` end to end against the test PostgreSQL: role, database and extensions created as the
 /// superuser, migrations and seed, first-run link; a second run changes nothing; status and (when this machine's
-/// pg_dump fits the server) backup and restore.</summary>
+/// pg_dump fits the server) backup without the master key, its escrow (`raval key`) and restore on the same server
+/// and on a fresh installation (new hardware).</summary>
 public class DevSetupTests
 {
     private static readonly string Server = TestDb.ServerConnection;
@@ -22,6 +25,10 @@ public class DevSetupTests
         var dbName = "raval_t_setup_" + id;
         var role = "raval_t_app_" + id;
         var dataDir = Path.Combine(Path.GetTempPath(), "raval-setup-" + id);
+        var newDataDir = Path.Combine(Path.GetTempPath(), "raval-setup-new-" + id);
+        var escrowFile = Path.Combine(Path.GetTempPath(), $"raval-key-{id}.json");
+        var passphraseFile = Path.Combine(Path.GetTempPath(), $"raval-key-{id}.pass");
+        var wrongPassphraseFile = Path.Combine(Path.GetTempPath(), $"raval-key-{id}.wrong");
         var su = new NpgsqlConnectionStringBuilder(Server);
         try
         {
@@ -75,25 +82,92 @@ public class DevSetupTests
             Assert.True(fits || TestDb.PgBinGiven is null, $"pg_dump of RAVAL_TEST_PG_BIN ({TestDb.PgBinGiven}) does not answer or is older than the test server");
             if (fits)
             {
+                var database = new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString;
+                async Task<long> Count(string sql)
+                {
+                    await using var c = new NpgsqlConnection(database);
+                    return await c.ExecuteScalarAsync<long>(sql);
+                }
                 Directory.CreateDirectory(Path.Combine(dataDir, "blobs", "ab"));
                 File.WriteAllText(Path.Combine(dataDir, "blobs", "ab", "abc"), "attachment");
+                // a secret stored in the database, encrypted with this installation's master key (as a mail password is)
+                await using (var c = new NpgsqlConnection(database))
+                    await c.ExecuteAsync("insert into core.settings (key, value) values ('test_secret', jsonb_build_object('password', @secret::text))",
+                        new { secret = new SecretProtector(config).Protect("smtp-s3cret") });
                 Assert.Equal(0, await Cli.Run("backup", ["--data-dir", dataDir, .. pgBin]));
                 var backup = Directory.GetDirectories(Path.Combine(dataDir, "backups"), "raval-backup-*").Single();
                 Assert.True(File.Exists(Path.Combine(backup, "raval.dump")));
                 Assert.True(File.Exists(Path.Combine(backup, "blobs", "ab", "abc")));
-                Assert.Equal(config.Security.MasterKey, RavalConfig.Load(backup).Security.MasterKey);
+                // the backup holds none of raval.json's secrets (the master key's escrow is kept apart), and names the key
+                var copy = RavalConfig.Load(backup);
+                Assert.Null(copy.Security.MasterKey);
+                Assert.Null(copy.Db.Password);
+                Assert.Null(copy.Db.AdminPassword);
+                Assert.Equal(dbName, copy.Db.Database);
+                foreach (var file in Directory.GetFiles(backup, "*", SearchOption.AllDirectories).Where(f => !f.EndsWith(".dump", StringComparison.Ordinal)))
+                {
+                    Assert.DoesNotContain(config.Security.MasterKey!, File.ReadAllText(file));
+                    Assert.DoesNotContain(config.Db.Password!, File.ReadAllText(file));
+                }
+                var keyId = MasterKeyEscrow.KeyIdOf(config.Security.MasterKey)!;
+                Assert.Equal(keyId, JsonNode.Parse(File.ReadAllText(Path.Combine(backup, "manifest.json")))!["keyId"]!.GetValue<string>());
 
-                await using (var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString))
+                // the escrow, taken on the command line and recorded in the database
+                File.WriteAllText(passphraseFile, "a long passphrase 1403\n");
+                File.WriteAllText(wrongPassphraseFile, "a long passphrase 1404\n");
+                Assert.Equal(0, await Cli.Run("key", ["export", "--out", escrowFile, "--passphrase-file", passphraseFile, "--note", "vault 2", "--data-dir", dataDir]));
+                Assert.Equal(config.Security.MasterKey, MasterKeyEscrow.Open(File.ReadAllText(escrowFile), "a long passphrase 1403").MasterKey);
+                Assert.Equal(1, await Count($"select count(*) from core.key_escrows where key_id = '{keyId}' and source = 'cli' and note = 'vault 2'"));
+                Assert.Equal(1, await Count($"select count(*) from core.audit_log where action = 'system.key_exported' and object_id = '{keyId}'"));
+                Assert.NotEqual(0, await Cli.Run("key", ["export", "--out", escrowFile, "--passphrase-file", passphraseFile, "--data-dir", dataDir])); // never overwritten
+                Assert.Equal(0, await Cli.Run("key", ["verify", escrowFile, "--passphrase-file", passphraseFile, "--data-dir", dataDir]));
+                Assert.Equal(1, await Count($"select count(*) from core.key_escrows where key_id = '{keyId}' and verified_at is not null"));
+                Assert.Equal(1, await Cli.Run("key", ["verify", escrowFile, "--passphrase-file", wrongPassphraseFile, "--data-dir", dataDir]));
+
+                // the same server: its own key, no key file needed
+                await using (var c = new NpgsqlConnection(database))
                     await c.ExecuteAsync("insert into core.settings (key, value) values ('after_backup', '{}'::jsonb)");
                 File.Delete(Path.Combine(dataDir, "blobs", "ab", "abc"));
                 Assert.Equal(0, await Cli.Run("restore", [backup, "--yes", "--data-dir", dataDir, .. pgBin]));
                 NpgsqlConnection.ClearAllPools();
-                await using (var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString))
-                {
-                    Assert.Equal(0, await c.ExecuteScalarAsync<long>("select count(*) from core.settings where key = 'after_backup'"));
+                Assert.Equal(0, await Count("select count(*) from core.settings where key = 'after_backup'"));
+                await using (var c = new NpgsqlConnection(database))
                     Assert.Equal(role, await c.ExecuteScalarAsync<string>("select tableowner from pg_tables where schemaname = 'core' and tablename = 'jobs'"));
-                }
                 Assert.True(File.Exists(Path.Combine(dataDir, "blobs", "ab", "abc")));
+                Assert.Equal(config.Security.MasterKey, RavalConfig.Load(dataDir).Security.MasterKey);
+                Assert.Contains($"stored secrets open with the master key {keyId}", File.ReadAllText(Path.Combine(dataDir, "logs", "restore.log")));
+
+                // new hardware: a fresh installation has a master key of its own and restores the backup only with the escrow
+                string[] newArgs = [.. args];
+                newArgs[Array.IndexOf(newArgs, dataDir)] = newDataDir;
+                Assert.Equal(0, await Cli.Run("setup", newArgs));
+                var fresh = RavalConfig.Load(newDataDir);
+                Assert.NotEqual(config.Security.MasterKey, fresh.Security.MasterKey);
+                await using (var c = new NpgsqlConnection(database))
+                    await c.ExecuteAsync("insert into core.settings (key, value) values ('before_restore', '{}'::jsonb)");
+                Assert.Equal(2, await Cli.Run("restore", [backup, "--yes", "--data-dir", newDataDir, .. pgBin]));
+                Assert.Equal(1, await Count("select count(*) from core.settings where key = 'before_restore'")); // refused before anything was replaced
+                Assert.Equal(2, await Cli.Run("restore", [backup, "--yes", "--key-file", escrowFile, "--passphrase-file", wrongPassphraseFile, "--data-dir", newDataDir, .. pgBin]));
+                Assert.Equal(1, await Count("select count(*) from core.settings where key = 'before_restore'"));
+
+                // --keep-key restores anyway; the stored secrets then stay unreadable, and the restore says so
+                Assert.Equal(0, await Cli.Run("restore", [backup, "--yes", "--keep-key", "--data-dir", newDataDir, .. pgBin]));
+                NpgsqlConnection.ClearAllPools();
+                Assert.Equal(fresh.Security.MasterKey, RavalConfig.Load(newDataDir).Security.MasterKey);
+                Assert.Contains("stored secrets do not open with the master key", File.ReadAllText(Path.Combine(newDataDir, "logs", "restore.log")));
+
+                Assert.Equal(0, await Cli.Run("restore", [backup, "--yes", "--key-file", escrowFile, "--passphrase-file", passphraseFile, "--data-dir", newDataDir, .. pgBin]));
+                NpgsqlConnection.ClearAllPools();
+                var adopted = RavalConfig.Load(newDataDir);
+                Assert.Equal(config.Security.MasterKey, adopted.Security.MasterKey);
+                Assert.True(File.Exists(Path.Combine(newDataDir, "raval.json.before-restore")));
+                Assert.Equal(su.Password, ConfigMerge.Reveal(adopted, adopted.Db.AdminPassword)); // re-encrypted with the adopted key
+                await using (var c = new NpgsqlConnection(database))
+                    Assert.Equal("smtp-s3cret", new SecretProtector(adopted).Unprotect(
+                        (await c.ExecuteScalarAsync<string>("select value->>'password' from core.settings where key = 'test_secret'"))!));
+                Assert.Equal(0, await Count("select count(*) from core.settings where key = 'before_restore'"));
+                // the escrow the restore opened is recorded as tested (the restored database knew nothing of it)
+                Assert.Equal(1, await Count($"select count(*) from core.key_escrows where key_id = '{keyId}' and verified_at is not null"));
             }
         }
         finally
@@ -103,7 +177,10 @@ public class DevSetupTests
             await c.OpenAsync();
             await c.ExecuteAsync($"drop database if exists {dbName} with (force)");
             await c.ExecuteAsync($"drop role if exists {role}");
-            try { Directory.Delete(dataDir, true); } catch { }
+            foreach (var dir in new[] { dataDir, newDataDir })
+                try { Directory.Delete(dir, true); } catch { }
+            foreach (var file in new[] { escrowFile, passphraseFile, wrongPassphraseFile })
+                try { File.Delete(file); } catch { }
         }
     }
 

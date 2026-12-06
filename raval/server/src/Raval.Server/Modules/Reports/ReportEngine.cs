@@ -298,7 +298,10 @@ public sealed class ReportEngine(Db db, Catalog catalog, AccessService access, S
             transaction: tx, cancellationToken: ct));
         try
         {
-            await using var reader = (DbDataReader)await c.ExecuteReaderAsync(new CommandDefinition(q.Sql, q.Params.ToDapper(), tx, cancellationToken: ct));
+            // the client waits past the report's own limit, so the server's limit is the one that stops it (a report may
+            // take longer than the connection's default command timeout)
+            await using var reader = (DbDataReader)await c.ExecuteReaderAsync(new CommandDefinition(q.Sql, q.Params.ToDapper(), tx,
+                commandTimeout: Math.Max(timeout / 1000 + 15, Db.DefaultCommandTimeout), cancellationToken: ct));
             while (await reader.ReadAsync(ct))
             {
                 var values = new object?[reader.FieldCount];

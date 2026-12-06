@@ -124,6 +124,8 @@ internal static class HelpCommand
             "setup" => SetupOptions.Usage,
             "backup" => BackupCommand.Usage,
             "restore" => RestoreCommand.Usage,
+            "key" => KeyCommand.Usage,
+            "hw" => HwCommand.Usage,
             "status" => StatusCommand.Usage,
             "uninstall" => UninstallCommand.Usage,
             "models" => ModelsCommand.Usage,
@@ -134,14 +136,16 @@ internal static class HelpCommand
                   raval [serve] [--data-dir DIR]   run the server (also as the Windows service {AppInfo.ServiceName})
                   raval setup                      install or upgrade on this machine (raval help setup)
                   raval status                     services, ports, database, health, certificate, disk
-                  raval backup [--out DIR]         database dump + attachments + raval.json
-                  raval restore <backup>           replace the database from a backup
+                  raval backup [--out DIR]         database dump + attachments + raval.json (without its secrets)
+                  raval restore <backup>           replace the database from a backup (--key-file on new hardware)
+                  raval key status|export|verify   the master key's escrow, kept apart from the backups
                   raval models list|import         local AI models (GGUF)
+                  raval hw [--json]                the hardware, laptop or not, and the tier and sizing it gets
                   raval service start|stop|restart the services in the right order
                   raval uninstall [--purge]        remove the services (data kept unless --purge)
                   raval audit-head [--out FILE]    sign the audit chain head into a file to keep elsewhere
                   raval audit-verify [--head FILE] check the audit log against its chain and kept heads
-                  raval migrate | hw | version | reset-admin <user> | dev-init
+                  raval migrate | version | reset-admin <user> | dev-init
                 Details: raval help <command>. Guide: docs/INSTALL_FA.md
                 """,
         };

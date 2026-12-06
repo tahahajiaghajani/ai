@@ -7,6 +7,7 @@ using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
+using Raval.Core.Resources;
 using Raval.Core.Modules;
 using Raval.Core.Persian;
 using Raval.Core.Security;
@@ -823,20 +824,20 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
         {
             await access.DemandGlobal(who, Perm.ManageUsers, ct);
             return Results.Ok(await svc.Preview(who, await UploadedRows(req, ct), mode == "upsert" ? "upsert" : "create", ct));
-        }).DisableAntiforgery().WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(MaxUploadBytes));
+        }).DisableAntiforgery().WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(MaxUploadBytes)).RequireRateLimiting(HeavyWork.Files);
         // the page's commit: the file the preview read, read again within the same bounds (its rows as JSON can be far larger)
         g.MapPost("/import/file", async (HttpRequest req, string? mode, string? source, bool? generatePasswords, UserContext who, AccessService access,
             UserImportService svc, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageUsers, ct);
             return Results.Ok(await svc.Commit(who, new ImportCommitInput(await UploadedRows(req, ct), mode, generatePasswords == true, source), ct));
-        }).DisableAntiforgery().WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(MaxUploadBytes));
+        }).DisableAntiforgery().WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(MaxUploadBytes)).RequireRateLimiting(HeavyWork.Files);
         // the rows as JSON (API clients)
         g.MapPost("/import", async (ImportCommitInput input, UserContext who, AccessService access, UserImportService svc, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageUsers, ct);
             return Results.Ok(await svc.Commit(who, input, ct));
-        }).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(MaxCommitBytes));
+        }).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(MaxCommitBytes)).RequireRateLimiting(HeavyWork.Files);
         g.MapGet("/import/template", async (UserContext who, AccessService access, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageUsers, ct);
@@ -849,6 +850,6 @@ public sealed class UserImportService(Db db, AccessService access, AuditService 
             var (content, type, name) = await svc.Export(format == "csv" ? "csv" : "xlsx", q, status, orgUnitId, subtree == true, ct);
             await audit.Log(who, "user.exported", "user", null, new { format, q, status, orgUnitId }, ct: ct);
             return Results.File(content, type, name);
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
     }
 }

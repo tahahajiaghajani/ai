@@ -21,7 +21,7 @@ public sealed record RecycleRequest(List<RecycleItem> Items);
 
 /// <summary>Libraries (securable under the workspace), folders (tree with materialised paths, optional unique
 /// permissions), securables on demand for folders and documents, and the recycle bin.</summary>
-public sealed partial class LibraryService(Db db, AccessService access, Securables securables, DocAccess docAccess, AuditService audit)
+public sealed partial class LibraryService(Db db, AccessService access, Securables securables, DocAccess docAccess, AuditService audit, JobQueue queue)
 {
     public static readonly string[] AllowedColumnTypes =
     [
@@ -159,25 +159,27 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
         }, ct);
     }
 
-    /// <summary>Queues re-indexing of every visible version of the library (bulk priority: off-peak or idle).</summary>
+    /// <summary>
+    /// Re-indexes every visible version of the library as bulk work (off-peak or idle): one job, a person's request refused
+    /// past their backlog like an upload, feeds the versions into the ingest lane as its bulk backlog has room
+    /// (<see cref="LibraryReindexJob"/>) — the same library's reindex under way is the one. Returns how many versions it covers.
+    /// </summary>
     public async Task<int> Reindex(UserContext who, Guid id, CancellationToken ct = default)
     {
         var lib = await Library(id, ct);
         await access.Demand(who, lib.SecurableId, Perm.ManageLists, ct);
-        var n = await db.Tx(async (c, tx) =>
+        return await db.Tx(async (c, tx) =>
         {
-            var count = await c.ExecuteAsync(tx.Cmd("""
-                insert into core.jobs (id, lane, kind, payload, priority, owner_id, dedupe_key, max_attempts)
-                select gen_random_uuid(), 'ingest', 'docs.ingest', jsonb_build_object('versionId', v.id, 'bulk', true), -10, @by, 'docs.ingest:' || v.id, 3
+            var count = await c.ExecuteScalarAsync<int>(tx.Cmd("""
+                select count(*)::int
                 from docs.documents d join docs.document_versions v on v.id in (d.current_version_id, d.published_version_id)
                 where d.library_id = @id and d.deleted_at is null
-                on conflict (dedupe_key) where dedupe_key is not null and status in ('queued','running') do nothing
-                """, new { id, by = who.User?.Id }, ct));
-            await c.ExecuteAsync(tx.Cmd("select pg_notify(@ch, 'ingest')", new { ch = JobQueue.Channel }, ct));
+                """, new { id }, ct));
+            await queue.Enqueue(Lanes.Ingest, LibraryReindexJob.KindName, new JsonObject { ["libraryId"] = id.ToString() },
+                new EnqueueOptions(OwnerId: who.User?.Id, DedupeKey: LibraryReindexJob.KindName + ":" + id, Admit: true), tx, ct);
             await audit.Write(who, "documents.library_reindexed", "library", id.ToString(), new { count }, lib.WorkspaceId, tx, ct);
             return count;
         }, ct);
-        return n;
     }
 
     // ------------------------------------------------------------------------------------------ folders

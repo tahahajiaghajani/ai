@@ -87,6 +87,10 @@ public sealed class RetentionJob(RetentionService retention) : IJobHandler
     public const string KindName = "admin.retention";
     public string Kind => KindName;
     public string Lane => Lanes.System;
+    /// <summary>Archiving years of audit log before the cleanup takes a while.</summary>
+    public TimeSpan? TimeLimit => TimeSpan.FromHours(4);
+    /// <summary>Who asked and how many rows went: the operator's own data.</summary>
+    public IReadOnlyCollection<string> ShownFields => [JobData.All];
 
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct) => JobOutcome.Done(await retention.Run(ct));
 }

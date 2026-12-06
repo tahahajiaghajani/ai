@@ -90,9 +90,8 @@ internal sealed class SetupOptions
             AdminUser = V("--admin-user"),
             AdminPassword = Cli.Option(args, "--admin-password"),
         };
-        if (o.Profile is "server") o.Profile = "auto";
-        if (o.Profile is not null && o.Profile != "auto" && !HardwareProfile.Tiers.Contains(o.Profile))
-            throw new UsageException($"--profile must be auto, {string.Join(", ", HardwareProfile.Tiers)}");
+        if (o.Profile is not null && !HardwareProfile.Choices.Contains(o.Profile))
+            throw new UsageException($"--profile must be {string.Join(", ", HardwareProfile.Choices)}");
         if (o.Ai is not null && o.Ai is not ("auto" or "off"))
             throw new UsageException("--ai must be auto or off");
         if (o.Host is not null && !TlsCertificates.IsDnsName(o.Host) && !System.Net.IPAddress.TryParse(o.Host, out _))
@@ -107,7 +106,7 @@ internal sealed class SetupOptions
 
         Windows (an elevated prompt; the installer runs it for you):
           raval setup [--data-dir DIR] [--install-dir DIR] [--host NAME] [--https-port N|auto|0] [--http-port N|auto|0]
-                      [--pg-port N|auto] [--cert FILE.pfx --cert-password PW] [--profile auto|laptop|small|medium|large|xlarge]
+                      [--pg-port N|auto] [--cert FILE.pfx --cert-password PW] [--profile auto|server|laptop|small|medium|large|xlarge]
                       [--ai auto|off] [--models-from DIR] [--no-service] [--no-firewall] [--no-backup] [--no-start] [--silent]
 
           --data-dir      data folder (default C:\ProgramData\Raval; kept on upgrades)
@@ -118,7 +117,8 @@ internal sealed class SetupOptions
           --pg-port       PostgreSQL on 127.0.0.1 (default auto: 5432, 5433 …)
           --cert          the bank's certificate (PFX with its private key) instead of a generated self-signed one;
                           the password may also come from the RAVAL_SETUP_CERT_PASSWORD environment variable
-          --profile       hardware profile (default auto: from memory and processors)
+          --profile       hardware profile: auto (default) from the hardware, a laptop getting the laptop tier;
+                          server from memory and processors only; or a tier (`raval hw` shows the decision)
           --ai            auto: the local AI runtime starts with the configured models; off: no local AI
           --models-from   copy *.gguf (and models.json) from this folder into <data>\models
           --no-service    no Windows services: PostgreSQL is started with pg_ctl, run `raval serve` yourself

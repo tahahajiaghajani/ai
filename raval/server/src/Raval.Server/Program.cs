@@ -10,13 +10,13 @@ namespace Raval;
 /// raval.exe — one executable for the server and its administration:
 ///   raval [serve]                 run the server (also as the Windows service "Raval")
 ///   raval migrate                 apply database migrations and exit
-///   raval hw                      hardware report and the profile chosen from it
+///   raval hw [--json]             the hardware, laptop or not and why, and the tier and sizing chosen from it
 ///   raval dev-init                write a development raval.json (Linux/macOS, local PostgreSQL)
 ///   raval reset-admin <username>  new random password for a local account (break-glass)
 ///   raval audit-head | audit-verify   sign the audit chain head into a file / check the database against it (Core/Audit)
 ///   raval version
 ///   raval db-service              internal: the Windows service RavalDB (PostgreSQL in a job object, App/Cli)
-/// Installation commands (setup, uninstall, backup, restore, status, models) live in App/Cli.
+/// Installation commands (setup, uninstall, backup, restore, key, status, models, hw) live in App/Cli.
 /// </summary>
 public static class Program
 {
@@ -40,15 +40,6 @@ public static class Program
                 case "version":
                     Console.WriteLine($"{AppInfo.NameEn} {AppInfo.Version}");
                     return 0;
-                case "hw":
-                {
-                    var options = RavalConfig.Load(Cli.Option(rest, "--data-dir"));
-                    var hw = HardwareInfo.Detect(options.DataDir);
-                    var profile = HardwareProfile.From(hw, options);
-                    Console.WriteLine(JsonSerializer.Serialize(new { hardware = hw, profile = new { profile.Tier, profile.DbPoolSize, profile.LaneConcurrency, profile.AiSlots, profile.AiContext, profile.AiThreads, profile.ModelTier } },
-                        new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
-                    return 0;
-                }
                 case "migrate":
                 {
                     var options = RavalConfig.Load(Cli.Option(rest, "--data-dir"));

@@ -8,6 +8,7 @@ using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Modules;
 using Raval.Core.Realtime;
+using Raval.Core.Resources;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Services;
 using Raval.Modules.Forms.Validation;
@@ -431,7 +432,7 @@ public static class FormEndpoints
             var form = await Visible(forms, who, id, ct);
             var (bytes, name, type) = await excel.Export(who, form, new ListQuery(ParseFilter(filter), q, sort, 1, null, viewId, status, null, false, mine == true, rql), format, ct);
             return Results.File(bytes, type, name);
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
 
         g.MapGet("/{id:guid}/import/template", async (Guid id, UserContext who, FormStore forms, ExcelIo excel, CancellationToken ct) =>
         {
@@ -444,13 +445,13 @@ public static class FormEndpoints
         {
             var form = await Visible(forms, who, id, ct);
             return Results.Ok(await excel.Preview(who, form, input, ct));
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
 
         g.MapPost("/{id:guid}/import", async (Guid id, ImportInput input, UserContext who, FormStore forms, ExcelIo excel, CancellationToken ct) =>
         {
             var form = await Visible(forms, who, id, ct);
             return Results.Ok(await excel.Import(who, form, input, ct));
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
 
         g.MapPost("/{id:guid}/ai/extract", async (Guid id, ExtractInput input, UserContext who, FormStore forms, FormAi ai, CancellationToken ct) =>
         {

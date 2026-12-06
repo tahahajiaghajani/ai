@@ -10,6 +10,7 @@ using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
+using Raval.Core.Resources;
 using Raval.Core.Jobs;
 using Raval.Core.Modules;
 using Raval.Core.Persian;
@@ -233,7 +234,7 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
                 string.IsNullOrWhiteSpace(objectType) ? null : objectType, string.IsNullOrWhiteSpace(objectId) ? null : objectId, from, to, q, ct);
             await audit.Log(who, "audit.exported", null, null, new { format, action, actorId, objectType, objectId, from, to, q, rows }, ct: ct);
             return Results.File(content, type, name);
-        });
+        }).RequireRateLimiting(HeavyWork.Files);
     }
 }
 
@@ -263,6 +264,10 @@ public sealed class AuditVerifyJob(AuditChainService chain) : IJobHandler
     public const string KindName = "admin.audit_verify";
     public string Kind => KindName;
     public string Lane => Lanes.System;
+    /// <summary>The whole chain is read again: millions of rows on an old installation.</summary>
+    public TimeSpan? TimeLimit => TimeSpan.FromHours(4);
+    /// <summary>What the check found (counts, the first broken row's id): the operator's own data.</summary>
+    public IReadOnlyCollection<string> ShownFields => [JobData.All];
 
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {
