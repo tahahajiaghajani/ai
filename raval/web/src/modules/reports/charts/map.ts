@@ -1,7 +1,8 @@
 // The map of Iran the reports draw a measure by provinces on (chart "map", options.ts): the provinces bundled with the app
-// (public/maps/iran-provinces.json — Natural Earth, public domain; scripts/iran-map.py makes it), fetched from the server
-// with the app's other files (no CDN: the servers are air-gapped) the first time a map is drawn and registered with ECharts
-// as "iran" for every chart after it, the PNG copies of charts/png.ts too.
+// (public/maps/iran-provinces.json — Natural Earth, and NASA's SRTM for the Tunb islands it leaves out, both public domain;
+// scripts/iran-map.py makes it), fetched from the server with the app's other files (no CDN: the servers are air-gapped)
+// the first time a map is drawn and registered with ECharts as "iran" for every chart after it, the PNG copies of
+// charts/png.ts too.
 import { useEffect, useState } from "react";
 import * as echarts from "echarts";
 import { IRAN_MAP } from "./options";

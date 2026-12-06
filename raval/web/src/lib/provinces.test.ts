@@ -1,5 +1,6 @@
 // Iran's provinces against province-cases.json, the data set the server (tests/Reports/ProvinceTests.cs) and the bundled map
-// (public/maps/iran-provinces.json, scripts/iran-map.py) read too: the same table, and names written any way match alike.
+// (public/maps/iran-provinces.json, scripts/iran-map.py) read too: the same table, names written any way match alike, and
+// the map draws the Gulf's islands in their provinces.
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { matchProvince, PROVINCE_OPTIONS, PROVINCES, provinceGrouping, provinceKey } from "./provinces";
@@ -8,6 +9,7 @@ interface Cases {
   provinces: { code: string; name: string; en: string; aliases: string[] }[];
   matches: { text: string; code: string | null; note?: string }[];
   groupings: { labels: string[]; province: boolean; unmatched: string[]; note?: string }[];
+  islands: { name: string; en: string; code: string; at: [number, number] }[];
 }
 
 const CASES = "server/tests/Raval.Tests/Reports/province-cases.json";
@@ -72,5 +74,25 @@ describe("provinces", () => {
   it("are the regions of the bundled map, by their Persian names", () => {
     const map = JSON.parse(readFileSync(mapAt, "utf8"));
     expect(map.features.map((f: any) => [f.properties.code, f.properties.name])).toEqual(PROVINCES.map((p) => [p.code, p.name]));
+  });
+
+  it("hold the islands of the Persian Gulf on the bundled map, each in its own province alone", () => {
+    const map = JSON.parse(readFileSync(mapAt, "utf8"));
+    const inside = (ring: number[][], [x, y]: number[]) => {
+      let hit = false;
+      for (let i = 0; i + 1 < ring.length; i++) {
+        const [[x1, y1], [x2, y2]] = [ring[i], ring[i + 1]];
+        if (y1 > y !== y2 > y && x < ((x2 - x1) * (y - y1)) / (y2 - y1) + x1) hit = !hit;
+      }
+      return hit;
+    };
+    const holds = (polygon: number[][][], at: number[]) => inside(polygon[0], at) && !polygon.slice(1).some((hole) => inside(hole, at));
+    const polygons = (g: { type: string; coordinates: any }): number[][][][] => (g.type === "Polygon" ? [g.coordinates] : g.coordinates);
+    // the Tunbs (which Natural Earth's provinces leave out), Abu Musa, Kish and Qeshm of Hormozgan, Kharg of Bushehr at least
+    expect(cases.islands.map((i) => i.en)).toEqual(expect.arrayContaining(["Greater Tunb", "Lesser Tunb", "Abu Musa", "Kish", "Qeshm", "Kharg"]));
+    for (const island of cases.islands) {
+      const holders = map.features.filter((f: any) => polygons(f.geometry).some((p) => holds(p, island.at))).map((f: any) => f.properties.code);
+      expect([island.en, holders]).toEqual([island.en, [island.code]]);
+    }
   });
 });

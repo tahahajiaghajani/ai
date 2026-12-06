@@ -34,11 +34,11 @@
   },
   "data": {
     "public/maps/iran-provinces.json": {
-      "name": "Natural Earth 1:10m Cultural Vectors, Admin 1 - States, Provinces: Iran's 31 provinces, simplified (web/scripts/iran-map.py)",
-      "version": "natural-earth-vector 5.2.0-pre",
+      "name": "Natural Earth 1:10m Cultural Vectors, Admin 1 - States, Provinces: Iran's 31 provinces, simplified, with Greater and Lesser Tunb, which it leaves out, traced from NASA's SRTM 1 arc-second elevations (web/scripts/iran-map.py)",
+      "version": "natural-earth-vector 5.2.0-pre; SRTMGL1 v003, tile N26E055",
       "licence": "Public domain",
-      "source": "https://github.com/nvkelso/natural-earth-vector/blob/master/geojson/ne_10m_admin_1_states_provinces.geojson",
-      "text": "NaturalEarth-public-domain.txt"
+      "source": "https://github.com/nvkelso/natural-earth-vector/blob/master/geojson/ne_10m_admin_1_states_provinces.geojson; https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003",
+      "text": "iran-provinces-map.txt"
     }
   }
 }

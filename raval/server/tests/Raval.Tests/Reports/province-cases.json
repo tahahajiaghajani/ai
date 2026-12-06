@@ -1,5 +1,5 @@
 {
- "$comment": "Iran's 31 provinces (ISO 3166-2:IR, the Statistical Centre of Iran's numbers) and how names match them: the server (Modules/Reports/Provinces.cs, tests/Reports/ProvinceTests.cs), the web (lib/provinces.ts and its test) and the bundled map (web/public/maps/iran-provinces.json, web/scripts/iran-map.py) all read this file.",
+ "$comment": "Iran's 31 provinces (ISO 3166-2:IR, the Statistical Centre of Iran's numbers), how names match them, and islands of the Persian Gulf with a point on each, which the map must draw inside their provinces: the server (Modules/Reports/Provinces.cs, tests/Reports/ProvinceTests.cs), the web (lib/provinces.ts and its test) and the bundled map (web/public/maps/iran-provinces.json, web/scripts/iran-map.py, which adds the islands Natural Earth leaves out) all read this file.",
  "provinces": [
   {
    "code": "IR-00",
@@ -478,6 +478,98 @@
     "مسکن",
     "خودرو",
     "شخصی"
+   ]
+  }
+ ],
+ "islands": [
+  {
+   "name": "تنب بزرگ",
+   "en": "Greater Tunb",
+   "code": "IR-22",
+   "at": [
+    55.305,
+    26.265
+   ]
+  },
+  {
+   "name": "تنب کوچک",
+   "en": "Lesser Tunb",
+   "code": "IR-22",
+   "at": [
+    55.147,
+    26.242
+   ]
+  },
+  {
+   "name": "ابوموسی",
+   "en": "Abu Musa",
+   "code": "IR-22",
+   "at": [
+    55.033,
+    25.874
+   ]
+  },
+  {
+   "name": "سیری",
+   "en": "Siri",
+   "code": "IR-22",
+   "at": [
+    54.546,
+    25.905
+   ]
+  },
+  {
+   "name": "فارور بزرگ",
+   "en": "Greater Farur",
+   "code": "IR-22",
+   "at": [
+    54.53,
+    26.29
+   ]
+  },
+  {
+   "name": "کیش",
+   "en": "Kish",
+   "code": "IR-22",
+   "at": [
+    53.98,
+    26.53
+   ]
+  },
+  {
+   "name": "لاوان",
+   "en": "Lavan",
+   "code": "IR-22",
+   "at": [
+    53.36,
+    26.81
+   ]
+  },
+  {
+   "name": "قشم",
+   "en": "Qeshm",
+   "code": "IR-22",
+   "at": [
+    55.9,
+    26.8
+   ]
+  },
+  {
+   "name": "هرمز",
+   "en": "Hormuz",
+   "code": "IR-22",
+   "at": [
+    56.46,
+    27.06
+   ]
+  },
+  {
+   "name": "خارک",
+   "en": "Kharg",
+   "code": "IR-18",
+   "at": [
+    50.325,
+    29.255
    ]
   }
  ]

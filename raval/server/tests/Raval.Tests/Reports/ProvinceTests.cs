@@ -8,9 +8,10 @@ using Raval.Modules.Reports;
 namespace Raval.Tests.Reports;
 
 /// <summary>
-/// province-cases.json: Iran's 31 provinces and how names match them, which the server (<see cref="Provinces"/>), the web
-/// (web/src/lib/provinces.test.ts) and the bundled map (web/public/maps/iran-provinces.json, web/scripts/iran-map.py) all
-/// read; and the map of Iran the reports draw a measure by provinces on.
+/// province-cases.json: Iran's 31 provinces, how names match them and the Gulf's islands each province draws, which the
+/// server (<see cref="Provinces"/>), the web (web/src/lib/provinces.test.ts) and the bundled map
+/// (web/public/maps/iran-provinces.json, web/scripts/iran-map.py) all read; and the map of Iran the reports draw a measure
+/// by provinces on.
 /// </summary>
 public class ProvinceTests
 {
@@ -184,24 +185,59 @@ public class ProvinceTests
         var features = map["features"]!.AsArray().Select(f => f!.AsObject()).ToList();
         Assert.Equal(Provinces.All.Select(p => (p.Code, p.Name)), features.Select(f => (f["properties"].Str("code")!, f["properties"].Str("name")!)));
         foreach (var f in features)
-        {
-            var g = f["geometry"]!.AsObject();
-            List<JsonArray> polygons = g.Str("type") switch
+            foreach (var points in Polygons(f["geometry"]).SelectMany(p => p))
             {
-                "Polygon" => [g["coordinates"]!.AsArray()],
-                "MultiPolygon" => g["coordinates"]!.AsArray().Select(x => x!.AsArray()).ToList(),
-                var t => throw new Xunit.Sdk.XunitException($"{f["properties"].Str("code")}: {t}"),
-            };
-            foreach (var ring in polygons.SelectMany(p => p).Select(r => r!.AsArray()))
-            {
-                var points = ring.Select(pt => (X: pt![0]!.GetValue<double>(), Y: pt[1]!.GetValue<double>())).ToList();
                 Assert.True(points.Count >= 4 && points[0] == points[^1], $"{f["properties"].Str("code")}: a ring that is not closed");
                 // inside Iran's box (longitude 44–64, latitude 25–40)
                 Assert.All(points, pt => Assert.True(pt.X is > 43.5 and < 63.5 && pt.Y is > 24.5 and < 40, $"{pt}"));
             }
-        }
         // small enough to load on the first map drawn
         Assert.InRange(new FileInfo(file).Length, 20_000, 300_000);
+    }
+
+    /// <summary>Iran's islands in the Persian Gulf are drawn, each inside its province and no other: the Tunbs, which
+    /// Natural Earth's provinces leave out (web/scripts/iran-map.py traces them from NASA's SRTM), Abu Musa, Kish, Qeshm and
+    /// the others of Hormozgan, and Kharg of Bushehr — a point on each, from province-cases.json.</summary>
+    [Fact]
+    public void TheBundledMapDrawsTheGulfIslandsInTheirProvinces()
+    {
+        var map = JsonNode.Parse(File.ReadAllText(MapFile()))!.AsObject();
+        var provinces = map["features"]!.AsArray().Select(f => (Code: f!["properties"].Str("code")!, Polygons: Polygons(f["geometry"]))).ToList();
+        var islands = Each("islands").ToList();
+        Assert.Superset(new HashSet<string> { "Greater Tunb", "Lesser Tunb", "Abu Musa", "Kish", "Qeshm", "Kharg" }, islands.Select(i => i.Str("en")!).ToHashSet());
+        foreach (var island in islands)
+        {
+            var at = (X: island["at"]![0]!.GetValue<double>(), Y: island["at"]![1]!.GetValue<double>());
+            var holders = provinces.Where(p => p.Polygons.Any(polygon => Holds(polygon, at))).Select(p => p.Code).ToList();
+            Assert.True(holders.SequenceEqual([island.Str("code")!]),
+                $"{island.Str("en")} ({island.Str("name")}) at {at}: drawn in [{string.Join(", ", holders)}], not in {island.Str("code")}");
+        }
+    }
+
+    /// <summary>A map feature's polygons, each its rings of (longitude, latitude) points: the outer one, then its holes.</summary>
+    private static List<List<List<(double X, double Y)>>> Polygons(JsonNode? geometry) => geometry.Str("type") switch
+    {
+        "Polygon" => [Rings(geometry!["coordinates"])],
+        "MultiPolygon" => [.. geometry!["coordinates"]!.AsArray().Select(Rings)],
+        var t => throw new Xunit.Sdk.XunitException($"a {t} on the map"),
+    };
+
+    private static List<List<(double X, double Y)>> Rings(JsonNode? polygon) =>
+        [.. polygon!.AsArray().Select(r => r!.AsArray().Select(pt => (pt![0]!.GetValue<double>(), pt[1]!.GetValue<double>())).ToList())];
+
+    /// <summary>Whether a point lies in a polygon: inside its outer ring and outside its holes (even–odd).</summary>
+    private static bool Holds(List<List<(double X, double Y)>> polygon, (double X, double Y) at) =>
+        Inside(polygon[0], at) && !polygon.Skip(1).Any(hole => Inside(hole, at));
+
+    private static bool Inside(List<(double X, double Y)> ring, (double X, double Y) at)
+    {
+        var inside = false;
+        for (var i = 0; i + 1 < ring.Count; i++)
+        {
+            var (a, b) = (ring[i], ring[i + 1]);
+            if ((a.Y > at.Y) != (b.Y > at.Y) && at.X < (b.X - a.X) * (at.Y - a.Y) / (b.Y - a.Y) + a.X) inside = !inside;
+        }
+        return inside;
     }
 }
 

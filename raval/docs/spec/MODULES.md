@@ -325,7 +325,10 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   the advisor picks it for one numeric measure by provinces and names the groups that match none in its reason, and the
   web says under the map which groups it does not draw (those, and a second group of a province for a measure that does
   not add up; a count or a sum adds them). The map is bundled (`web/public/maps/iran-provinces.json`: Natural Earth
-  admin-1, public domain, simplified by `web/scripts/iran-map.py`; in the third-party notices), fetched from the server
+  admin-1, public domain, simplified by `web/scripts/iran-map.py`, which adds to Hormozgan Greater and Lesser Tunb —
+  Natural Earth leaves them out — traced from NASA's SRTM 1″ elevations, public domain too; in the third-party notices;
+  the Gulf's islands in `province-cases.json` — the Tunbs, Abu Musa, Kish, Qeshm, Kharg … — each lie in their province
+  and no other: the script checks it before it writes the map, the server and web tests on the map), fetched from the server
   and registered (`echarts.registerMap('iran')`) the first time a map is drawn, on a sequential scale whose legend
   reads in Persian digits. Iran's 31 provinces are an option set (`Provinces.Options`: the code as the value, the
   Persian name as the label): «استان‌های ایران» fills a choice field's options with it in the form designer, and an org
