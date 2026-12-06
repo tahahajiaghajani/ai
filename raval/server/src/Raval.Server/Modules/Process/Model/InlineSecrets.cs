@@ -531,8 +531,14 @@ public static class ConnectionUrls
     /// The URL a call through the connection goes to: a relative one under the base URL, an absolute one only when it stays
     /// at the base's scheme, host, port and path (dot segments resolved first). Null when it leaves them.
     /// </summary>
-    public static Uri? Within(Uri baseUri, string rendered)
+    public static Uri? Within(Uri baseUri, string rendered) => Within(baseUri, rendered, out _);
+
+    /// <summary>As <see cref="Within(Uri, string)"/>; <paramref name="encoded"/> tells a URL refused for what its path holds
+    /// (an encoded slash, backslash, dot or percent sign, or a backslash: a case's value with a slash rendered into the
+    /// path) from one that leaves the base.</summary>
+    public static Uri? Within(Uri baseUri, string rendered, out bool encoded)
     {
+        encoded = false;
         Uri? target;
         if (Uri.TryCreate(rendered, UriKind.Absolute, out var abs) && abs.Scheme is "http" or "https") target = abs;
         else if (rendered.Contains("://", StringComparison.Ordinal)) return null;
@@ -549,7 +555,8 @@ public static class ConnectionUrls
         var path = target.AbsolutePath;
         // an encoded slash, backslash or dot is a separator or a dot segment to some servers and gateways but not to the
         // check below, and an encoded percent sign is one to a server that decodes twice: such a path is refused
-        if (path.Contains('\\') || Encoded.Any(e => path.Contains(e, StringComparison.OrdinalIgnoreCase))) return null;
+        encoded = path.Contains('\\') || Encoded.Any(e => path.Contains(e, StringComparison.OrdinalIgnoreCase));
+        if (encoded) return null;
         return prefix.Length == 0 || path == prefix || path.StartsWith(prefix + "/", StringComparison.Ordinal) ? target : null;
     }
 

@@ -190,9 +190,11 @@ public sealed class ExternalConnectors(ExpressionEngine expressions, SettingsSer
         var conn = await connections.Resolve(name, ct) ?? throw new ConnectorRefused($"اتصال «{name}» پیدا نشد؛ مدیر یکپارچه‌سازی باید آن را بسازد یا مدل را اصلاح کنید.");
         var vars = WithSecrets(call.Vars, conn.Values);
         var shown = Templates.Render(template, WithSecrets(call.Vars, conn.Values.ToDictionary(kv => kv.Key, _ => "••••")), expressions, TemplateMode.Url);
-        if (ConnectionUrls.Within(conn.Base, Templates.Render(template, vars, expressions, TemplateMode.Url)) is not { } url)
-            return new CallTarget("", vars, conn,
-                $"نشانی «{shown}» بیرون از نشانی پایهٔ اتصال «{name}» ({conn.Base}) است؛ اعتبارنامه‌های اتصال فقط به نشانی پایهٔ آن فرستاده می‌شوند.");
+        if (ConnectionUrls.Within(conn.Base, Templates.Render(template, vars, expressions, TemplateMode.Url), out var encoded) is not { } url)
+            return new CallTarget("", vars, conn, encoded
+                // a case's value with a slash, rendered escaped into the path: some servers and gateways read it as a separator
+                ? $"مسیر نشانی «{shown}» «/»، «\\»، «.» یا «%» کدشده دارد (مثلاً مقداری از پرونده با «/» در مسیر)؛ برخی سرورها آن را جداکننده می‌خوانند و اعتبارنامه‌های اتصال «{name}» به مسیر دیگری می‌رسند. چنین مقداری را در پرس‌وجوی نشانی (?نام=مقدار) بفرستید."
+                : $"نشانی «{shown}» بیرون از نشانی پایهٔ اتصال «{name}» ({conn.Base}) است؛ اعتبارنامه‌های اتصال فقط به نشانی پایهٔ آن فرستاده می‌شوند.");
         // the allow-list's refusal names the URL with the secrets masked
         var refused = CheckUrl(url.AbsoluteUri, s) is null ? null : CheckUrl(ConnectionUrls.Within(conn.Base, shown)?.ToString() ?? shown, s) ?? CheckUrl(url.AbsoluteUri, s);
         return new CallTarget(url.AbsoluteUri, vars, conn, refused);

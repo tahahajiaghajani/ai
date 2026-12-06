@@ -154,15 +154,18 @@ public class ConnectionTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         await app.RunJobs();
         Assert.Equal(Basic("esbuser", "N3w-Pass"), Assert.Single(Sent("https://esb.bank.local/api/customers/0099999999")).Headers["Authorization"]);
 
-        // a case's values cannot lead a call out of the connection's base URL (they are escaped in the URL) …
+        // a case's values cannot lead a call out of the connection's base URL: escaped in the URL, a slash of theirs is an
+        // encoded separator in the path, which some servers and gateways decode before they route, so the call is refused …
         var escape = await app.Deploy(B.Doc($$"""
             {{B.Start()}}
             {{B.Service("lookup", new { connector = new { type = "http", connection = name, url = "https://esb.bank.local/api/{{path}}", retries = 1 } })}}
             {{B.User("next", B.UserTask(u))}}{{B.End()}}{{B.Flows("start", "lookup", "next", "end")}}
             """));
-        await app.Start(escape, u, new { path = "../../admin?x=1" });
+        var r3 = await app.Start(escape, u, new { path = "../../admin?x=1" });
         await app.RunJobs();
-        Assert.Equal("https://esb.bank.local/api/..%2F..%2Fadmin%3Fx%3D1", Assert.Single(Sent("https://esb.bank.local/api/..")).Url);
+        Assert.Empty(Sent("https://esb.bank.local/api/.."));
+        Assert.Empty(Sent("https://esb.bank.local/admin"));
+        Assert.Contains("کدشده دارد", Assert.Single(await app.Incidents(r3.InstanceId)).Error);
         // … and when the connection moves to another address, a published URL left at the old one is refused, not sent
         // the connection's credentials
         await app.WithScope(async sp =>
