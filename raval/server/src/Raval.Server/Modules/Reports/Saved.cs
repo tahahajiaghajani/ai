@@ -295,7 +295,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
             from rpt.reports r left join core.workspaces w on w.id = r.workspace_id left join iam.users u on u.id = r.created_by
             where r.deleted_at is null and (@ws::uuid is null or r.workspace_id = @ws)
               and (@q::text is null or core.fa_normalize(r.title || ' ' || coalesce(r.description, '')) like '%' || core.fa_normalize(@q) || '%')
-            order by r.updated_at desc limit 500
+            order by r.updated_at desc, r.id desc limit 500
             """, new { ws = workspaceId, q = string.IsNullOrWhiteSpace(q) ? null : q }, ct);
         var result = new List<object>();
         foreach (var r in rows)
@@ -409,7 +409,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     public async Task<List<object>> ListDashboards(UserContext who, Guid? workspaceId, CancellationToken ct)
     {
         var rows = await db.Query<DashboardRow>($"""
-            select {DashboardCols} from rpt.dashboards where deleted_at is null and (@ws::uuid is null or workspace_id = @ws) order by updated_at desc limit 500
+            select {DashboardCols} from rpt.dashboards where deleted_at is null and (@ws::uuid is null or workspace_id = @ws) order by updated_at desc, id desc limit 500
             """, new { ws = workspaceId }, ct);
         var result = new List<object>();
         foreach (var d in rows)
@@ -496,7 +496,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     public async Task<List<ScheduleRow>> Schedules(Guid? reportId, Guid? dashboardId, CancellationToken ct) =>
         (await db.Query<ScheduleRow>("""
             select id, report_id, dashboard_id, schedule, recipients, format, enabled, last_run_at, next_run_at, title, last_status, last_error, created_by, created_at
-            from rpt.schedules where (report_id = @r or dashboard_id = @d) order by created_at
+            from rpt.schedules where (report_id = @r or dashboard_id = @d) order by created_at, id
             """, new { r = reportId, d = dashboardId }, ct)).ToList();
 
     public Task<ScheduleRow?> Schedule(Guid id, CancellationToken ct) =>

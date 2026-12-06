@@ -336,7 +336,7 @@ public sealed class RagService(Db db, Retriever retriever, IAiGateway ai, DocAcc
                    (select count(*) from docs.messages m where m.conversation_id = c.id and m.role = 'user') as questions
             from docs.conversations c
             where c.user_id = @uid and c.deleted_at is null and (@doc::text is null or c.scope->>'documentId' = @doc)
-            order by c.updated_at desc limit 100
+            order by c.updated_at desc, c.id desc limit 100
             """, new { uid = who.Require().Id, doc = documentId?.ToString() }, ct);
 
     /// <summary>A conversation with its messages as the person may read them now (<see cref="TrimMessages"/>).</summary>

@@ -504,7 +504,7 @@ public sealed class SodService(Db db, AuditService audit) : IAclChangeGuard
         left join iam.users cb on cb.id = e.created_by
         left join iam.users rb on rb.id = e.revoked_by
         where not @active or (e.revoked_at is null and e.expires_at > now())
-        order by e.created_at desc
+        order by e.created_at desc, e.id desc
         limit 500
         """, new { active }, ct);
 

@@ -643,7 +643,7 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
             args.Add("prefix", PersianText.Normalize(prefix.Trim()) + "%");
             where.Add($"core.fa_normalize(r.data->>{k}) like @prefix");
         }
-        var order = scope == "mine" ? "max(r.updated_at) desc" : "count(*) desc, max(r.updated_at) desc";
+        var order = scope == "mine" ? "max(r.updated_at) desc, 1" : "count(*) desc, max(r.updated_at) desc, 1";
         var rows = await db.Query<(string Value, long Count)>($"""
             select r.data->>{k} as value, count(*) as count from forms.records r {RecordSecurity.Join}
             where {string.Join(" and ", where)} group by 1 order by {order} limit @limit

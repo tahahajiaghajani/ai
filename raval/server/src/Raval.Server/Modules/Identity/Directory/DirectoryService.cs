@@ -725,7 +725,7 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
                 users = await db.Scalar<long>("select count(*) from iam.users where source = 'ldap' and deleted_at is null", ct: ct),
                 activeUsers = await db.Scalar<long>("select count(*) from iam.users where source = 'ldap' and deleted_at is null and status = 'active'", ct: ct),
                 groups = await db.Scalar<long>("select count(*) from iam.groups where kind = 'ldap' and deleted_at is null", ct: ct),
-                lastRun = await db.Row("select id, started_at, finished_at, status, trigger, stats, error from iam.directory_sync_runs order by started_at desc limit 1", ct: ct),
+                lastRun = await db.Row("select id, started_at, finished_at, status, trigger, stats, error from iam.directory_sync_runs order by started_at desc, id desc limit 1", ct: ct),
             });
         });
         g.MapGet("/runs", async (UserContext who, AccessService access, Db db, CancellationToken ct) =>
@@ -733,7 +733,7 @@ public sealed class DirectoryService(Db db, SettingsService settings, ILdapGatew
             await access.DemandGlobal(who, Perm.ManageSecurity, ct);
             return Results.Ok(await db.Rows("""
                 select r.id, r.started_at, r.finished_at, r.status, r.trigger, r.stats, r.error, u.display_name as triggered_by_name
-                from iam.directory_sync_runs r left join iam.users u on u.id = r.triggered_by order by r.started_at desc limit 50
+                from iam.directory_sync_runs r left join iam.users u on u.id = r.triggered_by order by r.started_at desc, r.id desc limit 50
                 """, ct: ct));
         });
         // tests the settings in the form (not yet saved); a masked secret means "the stored one"

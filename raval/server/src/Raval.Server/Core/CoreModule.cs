@@ -407,7 +407,7 @@ public sealed class CoreModule : IModule
             var p = new PageQuery(page ?? 1, pageSize ?? 50);
             var where = "where (@lane::text is null or lane = @lane) and (@status::text is null or status = @status) and (@kind::text is null or kind = @kind)";
             var args = new { lane, status, kind, p.SafeSize, p.Offset };
-            var items = (await db.Query<JobRow>($"select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, finished_at, progress from core.jobs {where} order by created_at desc limit @SafeSize offset @Offset", args, ct)).ToList();
+            var items = (await db.Query<JobRow>($"select id, lane, kind, status, priority, run_at, attempts, max_attempts, owner_id, dedupe_key, last_error, created_at, started_at, finished_at, progress from core.jobs {where} order by created_at desc, id desc limit @SafeSize offset @Offset", args, ct)).ToList();
             var total = await db.Scalar<long>($"select count(*) from core.jobs {where}", args, ct);
             return Results.Ok(new Paged<JobRow>(items, total, p.SafePage, p.SafeSize));
         });

@@ -93,7 +93,7 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
             new { st.Enabled, st.Queued, st.Running, capabilities = st.Capabilities.Select(c => new { capability = c.Capability.ToString().ToLowerInvariant(), c.Available, c.Model, c.State }) }));
 
         // backup age
-        var last = await db.One<(DateTime? At, string? Status)>("select finished_at, status from core.backups where status = 'ok' order by started_at desc limit 1", ct: ct);
+        var last = await db.One<(DateTime? At, string? Status)>("select finished_at, status from core.backups where status = 'ok' order by started_at desc, id desc limit 1", ct: ct);
         var lastFailed = await db.Scalar<DateTime?>("select max(started_at) from core.backups where status = 'failed'", ct: ct);
         if (!backup.Enabled) checks.Add(new("backup", "پشتیبان‌گیری", "warning", "پشتیبان‌گیری خودکار خاموش است."));
         else if (last.At is null) checks.Add(new("backup", "پشتیبان‌گیری", "warning", "هنوز پشتیبانی گرفته نشده است."));
@@ -106,7 +106,7 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
         }
 
         // audit chain
-        var v = await db.One<(DateTime? At, bool Ok, string? Message)>("select at, ok, message from core.audit_verifications order by at desc limit 1", ct: ct);
+        var v = await db.One<(DateTime? At, bool Ok, string? Message)>("select at, ok, message from core.audit_verifications order by at desc, id desc limit 1", ct: ct);
         var unsealed = await db.Scalar<long>("select count(*) from core.audit_log where seq is null and at < now() - interval '5 minutes'", ct: ct);
         checks.Add(new("audit", "زنجیرهٔ رویدادنگار",
             unsealed > 0 || (v.At is not null && !v.Ok) ? "critical" : v.At is null || v.At < DateTime.UtcNow.AddDays(-8) ? "warning" : "ok",
@@ -117,7 +117,7 @@ public sealed class HealthService(Db db, RavalOptions options, SettingsService s
         var dir = await settings.Get<DirectorySettings>(ct);
         if (dir.Enabled && dir.SyncEnabled)
         {
-            var run = await db.One<(DateTime? At, string? Status, string? Error)>("select started_at, status, error from iam.directory_sync_runs order by started_at desc limit 1", ct: ct);
+            var run = await db.One<(DateTime? At, string? Status, string? Error)>("select started_at, status, error from iam.directory_sync_runs order by started_at desc, id desc limit 1", ct: ct);
             var hours = run.At is null ? (double?)null : (DateTime.UtcNow - run.At.Value).TotalHours;
             checks.Add(new("directory", "همگام‌سازی Active Directory",
                 run.Status == "failed" ? "warning" : hours is null || hours > Math.Max(24, dir.SyncIntervalMinutes / 60.0 * 3) ? "warning" : "ok",

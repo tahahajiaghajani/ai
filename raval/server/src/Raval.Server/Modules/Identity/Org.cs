@@ -308,7 +308,7 @@ public sealed class OrgService(Db db, AccessService access, AuditService audit, 
             select u.id, u.username::text as username, u.display_name, u.title, u.status, ou.name as org_unit_name, u.org_unit_id,
                    (ou.manager_id = u.id) as is_manager
             from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id
-            {where} order by (ou.manager_id = u.id) desc nulls last, u.display_name limit @SafeSize offset @Offset
+            {where} order by (ou.manager_id = u.id) desc nulls last, u.display_name, u.username limit @SafeSize offset @Offset
             """, args, ct);
         var total = await db.Scalar<long>($"select count(*) from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id {where}", args, ct);
         return new Paged<JsonObject>(items, total, p.SafePage, p.SafeSize);

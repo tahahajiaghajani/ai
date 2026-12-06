@@ -1078,4 +1078,122 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Equal(r.Number, item["number"]!.GetValue<string>());
         Assert.Equal(p.Name, item["processName"]!.GetValue<string>());
     }
+
+    // ------------------------------------------------------------------------------------------ lists read page by page
+
+    /// <summary>The ids a list shows read whole, and read <paramref name="size"/> at a time (pages 1, 2, … as many as the
+    /// whole list fills): a list whose order is defined gives the same ids in the same order both ways.</summary>
+    private static async Task<(List<Guid> Whole, List<Guid> Paged)> PageByPage(Func<int, int, Task<Paged<JsonObject>>> read, string key = "id", int size = 3)
+    {
+        static List<Guid> Ids(Paged<JsonObject> page, string key) => [.. page.Items.Select(x => x[key]!.GetValue<Guid>())];
+        var whole = Ids(await read(1, 500), key);
+        var paged = new List<Guid>();
+        for (var n = 1; (n - 1) * size < whole.Count; n++) paged.AddRange(Ids(await read(n, size), key));
+        return (whole, paged);
+    }
+
+    private Task<Paged<JsonObject>> Folder(Guid who, string folder, int page, int size) =>
+        Q(async q => (Paged<JsonObject>)await q.Kartable(Ctx(who), new KartableQuery(folder, null, null, null, null, null, page, size), default));
+
+    private Task<List<Guid>> TaskIds(Guid instanceId) =>
+        app.Database.Db.Query<Guid>("select id from bpm.tasks where instance_id = @instanceId order by id", new { instanceId }).ContinueWith(t => t.Result.ToList());
+
+    /// <summary>
+    /// A parallel multi-instance step makes all its tasks in one engine run, so their priority, deadline and time are one.
+    /// Read page by page, a folder showed one of them twice and never showed others: PostgreSQL sorts an early page and a
+    /// late one differently, and nothing decided among equals. Every folder shows each task once, in its order also among
+    /// equals — the order they were made, newest first (the group queue oldest first); the copies («رونوشت»), drafts and
+    /// work done at one moment (the clock stands still here) alike.
+    /// </summary>
+    [DbFact]
+    public async Task EveryFolderReadPageByPageShowsEachTaskOnceInItsOrder()
+    {
+        var a = await app.CreateUser(Uniq("pg_a"));
+        var c = await app.CreateUser(Uniq("pg_c"));
+        var m = await app.CreateUser(Uniq("pg_m"));
+        var g = await app.CreateGroup(Uniq("pg_g"), m);
+        var init = await app.CreateUser(Uniq("pg_i"));
+        app.Clock.Frozen = new DateTime(2026, 11, 1, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            var own = await app.Start(await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s", B.UserTask(a), null, B.Mi(false, "20"))}}{{B.End()}}{{B.Flows("start", "s", "end")}}
+                """)), init);
+            var queued = await app.Start(await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("q", new { assignment = B.ToGroup(g) }, null, B.Mi(false, "20"))}}{{B.End()}}{{B.Flows("start", "q", "end")}}
+                """)), init);
+            var mine = await TaskIds(own.InstanceId);
+            var queue = await TaskIds(queued.InstanceId);
+            Assert.Equal(20, mine.Count);
+            Assert.Equal(20, queue.Count);
+            Assert.Equal(1, await app.Database.Db.Scalar<long>("select count(distinct created_at) from bpm.tasks where instance_id = @id", new { id = own.InstanceId }));
+            var newestFirst = Enumerable.Reverse(mine).ToList();
+
+            var (whole, paged) = await PageByPage((n, size) => Folder(a, "current", n, size));
+            Assert.Equal(newestFirst, whole);
+            Assert.Equal(newestFirst, paged);
+            (whole, paged) = await PageByPage((n, size) => Folder(m, "group", n, size));
+            Assert.Equal(queue, whole);
+            Assert.Equal(queue, paged);
+
+            // a copy of each task to c, and a draft of each
+            foreach (var t in mine)
+            {
+                await app.Engine(e => e.Cc(Ctx(a), t, new CcInput([c], null), default));
+                await app.Engine(e => e.SaveDraft(Ctx(a), t, new JsonObject { ["x"] = 1 }, default));
+            }
+            var copies = (await app.Database.Db.Query<Guid>("select id from bpm.task_cc where user_id = @c order by id desc", new { c })).ToList();
+            Assert.Equal(20, copies.Count);
+            (whole, paged) = await PageByPage((n, size) => Folder(c, "cc", n, size));
+            Assert.Equal(copies, whole);
+            Assert.Equal(copies, paged);
+            (whole, paged) = await PageByPage((n, size) => Folder(a, "drafts", n, size));
+            Assert.Equal(newestFirst, whole);
+            Assert.Equal(newestFirst, paged);
+
+            // all of them done at one moment
+            foreach (var t in mine) await app.Complete(a, t);
+            Assert.Equal(1, await app.Database.Db.Scalar<long>("select count(distinct completed_at) from bpm.tasks where instance_id = @id", new { id = own.InstanceId }));
+            (whole, paged) = await PageByPage((n, size) => Folder(a, "done", n, size));
+            Assert.Equal(newestFirst, whole);
+            Assert.Equal(newestFirst, paged);
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    /// <summary>
+    /// A multi-instance call activity starts all its cases in the engine run that reaches it — the case that calls them is
+    /// started in that run too — so their start time is one. Read page by page, the cases list showed one of them twice and
+    /// never showed others. The cases list and the follow-up folder show each case once, newest first by the order they
+    /// were made.
+    /// </summary>
+    [DbFact]
+    public async Task CaseListsReadPageByPageShowEachCaseOnceInTheirOrder()
+    {
+        var a = await app.CreateUser(Uniq("pc_a"));
+        var init = await app.CreateUser(Uniq("pc_i"));
+        var child = await app.Deploy(B.Doc($$"""{{B.Start()}}{{B.User("s", B.UserTask(a))}}{{B.End()}}{{B.Flows("start", "s", "end")}}"""));
+        var parent = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}<bpmn:callActivity id="call" calledElement="{{child.Key}}">{{B.Mi(false, "20")}}</bpmn:callActivity>{{B.End()}}{{B.Flows("start", "call", "end")}}
+            """));
+        var r = await app.Start(parent, init);
+        var cases = (await app.Database.Db.Query<Guid>("select id from bpm.instances where root_instance_id = @id order by id desc", new { id = r.InstanceId })).ToList();
+        Assert.Equal(21, cases.Count);
+        Assert.Equal(r.InstanceId, cases[^1]); // made first
+        Assert.Equal(1, await app.Database.Db.Scalar<long>("select count(distinct started_at) from bpm.instances where root_instance_id = @id", new { id = r.InstanceId }));
+        var called = cases.SkipLast(1).ToList();
+
+        Task<Paged<JsonObject>> List(Guid who, int page, int size) =>
+            Q(q => q.Instances(Ctx(who), new InstanceQuery(null, null, null, null, null, null, null, null, page, size), default));
+        // the person working in the called cases sees those; the initiator sees them and the case that called them
+        var (whole, paged) = await PageByPage((n, size) => List(a, n, size));
+        Assert.Equal(called, whole);
+        Assert.Equal(called, paged);
+        (whole, paged) = await PageByPage((n, size) => List(init, n, size));
+        Assert.Equal(cases, whole);
+        Assert.Equal(cases, paged);
+        (whole, paged) = await PageByPage((n, size) => Folder(init, "followup", n, size), "instanceId");
+        Assert.Equal(cases, whole);
+        Assert.Equal(cases, paged);
+    }
 }

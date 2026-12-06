@@ -92,8 +92,8 @@ public sealed class AdminModule : IModule
                     where ra.principal_type = 'everyone' and ra.effect = 'allow' and ra.securable_id <> @root and (pl.permissions & @exposure) <> 0
                     """, new { root = WellKnown.SystemSecurable, exposure = (long)Identity.AccessReportService.Exposure }, ct),
                 failedJobs = await db.Scalar<long>("select count(*) from core.jobs where status in ('failed', 'dead') and finished_at > now() - interval '1 day'", ct: ct),
-                lastBackup = await db.Row("select started_at, finished_at, status from core.backups where status in ('ok', 'failed') order by started_at desc limit 1", ct: ct),
-                lastAuditCheck = await db.Row("select at, ok, message from core.audit_verifications order by at desc limit 1", ct: ct),
+                lastBackup = await db.Row("select started_at, finished_at, status from core.backups where status in ('ok', 'failed') order by started_at desc, id desc limit 1", ct: ct),
+                lastAuditCheck = await db.Row("select at, ok, message from core.audit_verifications order by at desc, id desc limit 1", ct: ct),
             });
         });
 

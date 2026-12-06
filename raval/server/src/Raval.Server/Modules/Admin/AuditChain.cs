@@ -197,7 +197,7 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
             {
                 verifications = await db.Rows("""
                     select v.id, v.at, v.ok, v.checked, v.from_seq, v.broken_at_seq, v.message, v.trigger, v.duration_ms, u.display_name as actor_name
-                    from core.audit_verifications v left join iam.users u on u.id = v.actor_id order by v.at desc limit 50
+                    from core.audit_verifications v left join iam.users u on u.id = v.actor_id order by v.at desc, v.id desc limit 50
                     """, ct: ct),
                 checkpoints = await db.Rows("select seq, rows_removed, archive_file, created_at, signature is not null as signed from core.audit_checkpoints order by seq desc", ct: ct),
                 total = await db.Scalar<long>("select count(*) from core.audit_log", ct: ct),
@@ -206,7 +206,7 @@ public sealed class AuditChainService(Db db, RavalOptions options, AuditService 
                 keyed = audit.Key is not null,
                 keyId = audit.Key?.Id,
                 @switch = await db.Row("select seq, at from core.audit_anchors where kind = 'switch'", ct: ct),
-                heads = await db.Rows("select seq, at, created_by_name, file from core.audit_anchors where kind = 'head' order by at desc limit 10", ct: ct),
+                heads = await db.Rows("select seq, at, created_by_name, file from core.audit_anchors where kind = 'head' order by at desc, id desc limit 10", ct: ct),
                 blocked = sealer.Blocked,
             });
         });

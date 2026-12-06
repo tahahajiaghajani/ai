@@ -67,7 +67,7 @@ public sealed class RetentionService(Db db, SettingsService settings, AuditChain
             await access.DemandAny(who, ct, Perm.ManageDataRetention, Perm.ViewSystemHealth);
             return Results.Ok(new
             {
-                lastRun = await db.Row("select id, status, finished_at, result, last_error from core.jobs where kind = @k order by created_at desc limit 1",
+                lastRun = await db.Row("select id, status, finished_at, result, last_error from core.jobs where kind = @k order by created_at desc, id desc limit 1",
                     new { k = RetentionJob.KindName }, ct),
                 sizes = await db.Rows("""
                     select 'core.jobs' as "table", count(*)::bigint as rows from core.jobs

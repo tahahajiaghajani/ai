@@ -174,7 +174,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
                        gm.expires_at, gm.source, gm.added_at, (gm.user_id is not null) as direct
                 from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id
                 left join iam.group_members gm on gm.group_id = @id and gm.user_id = u.id
-                {where} order by u.display_name limit @SafeSize offset @Offset
+                {where} order by u.display_name, u.username limit @SafeSize offset @Offset
                 """, args, ct);
             var total = await db.Scalar<long>($"select count(*) from iam.users u {where}", args, ct);
             return new Paged<JsonObject>(items, total, p.SafePage, p.SafeSize);
@@ -186,7 +186,7 @@ public sealed class GroupService(Db db, AccessService access, AuditService audit
                    gm.expires_at, coalesce(gm.expires_at <= now(), false) as expired, gm.source, gm.added_at, ab.display_name as added_by_name, true as direct
             from iam.group_members gm join iam.users u on u.id = gm.user_id
             left join iam.org_units ou on ou.id = u.org_unit_id left join iam.users ab on ab.id = gm.added_by
-            {w} order by u.display_name limit @SafeSize offset @Offset
+            {w} order by u.display_name, u.username limit @SafeSize offset @Offset
             """, a, ct);
         var count = await db.Scalar<long>($"select count(*) from iam.group_members gm join iam.users u on u.id = gm.user_id {w}", a, ct);
         return new Paged<JsonObject>(list, count, p.SafePage, p.SafeSize);

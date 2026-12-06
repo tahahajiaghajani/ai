@@ -58,7 +58,7 @@ public sealed class Scheduler(Db db, RunQueue runs, SettingsService settings, Fo
         if (!s.Enabled) return 0;
         var due = await db.Query<Guid>("""
             select id from auto.rules where deleted_at is null and enabled and trigger_type = 'schedule' and next_run_at <= now()
-            order by next_run_at limit 50
+            order by next_run_at, id limit 50
             """, ct: ct);
         var created = 0;
         foreach (var id in due)

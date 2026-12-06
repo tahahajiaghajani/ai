@@ -202,7 +202,7 @@ public sealed class AccessReviewService(Db db, AccessService access, Securables 
         left join iam.groups g on g.id = r.group_id
         left join iam.users cb on cb.id = r.created_by
         where (@reviewerId::uuid is null or r.reviewer_id = @reviewerId) and (@status::text is null or r.status = @status) and (@id::uuid is null or r.id = @id)
-        order by (r.status = 'open') desc, r.due_at nulls last, r.created_at desc
+        order by (r.status = 'open') desc, r.due_at nulls last, r.created_at desc, r.id desc
         limit 500
         """, new { reviewerId, status, id }, ct);
 

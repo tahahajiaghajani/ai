@@ -333,7 +333,7 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
     /// <summary>The person's latest operations on the form.</summary>
     public async Task<List<JsonObject>> Mine(UserContext who, FormRow form, CancellationToken ct = default)
     {
-        var rows = await db.Query<BulkRow>($"select {OpCols} where o.form_id = @formId and o.created_by = @me order by o.created_at desc limit 20",
+        var rows = await db.Query<BulkRow>($"select {OpCols} where o.form_id = @formId and o.created_by = @me order by o.created_at desc, o.id desc limit 20",
             new { formId = form.Id, me = who.Require().Id }, ct);
         var list = new List<JsonObject>();
         foreach (var o in rows) list.Add(await Json(o, form, ct));
@@ -716,7 +716,7 @@ public sealed class BulkOps(Db db, FormStore forms, RecordStore records, RecordP
     {
         var stopped = (await db.Query<BulkRow>($"""
             select {OpCols} where o.status in ('queued', 'running') and (j.id is null or j.status not in ('queued', 'running'))
-            order by o.created_at limit 100
+            order by o.created_at, o.id limit 100
             """, ct: ct)).ToList();
         var n = 0;
         foreach (var op in stopped)

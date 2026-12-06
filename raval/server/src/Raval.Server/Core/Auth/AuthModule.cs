@@ -53,7 +53,7 @@ public sealed class AuthModule : IModule
                 select id, created_at, last_seen_at, ip, user_agent, (id = @sid) as current
                 from iam.sessions where user_id = @uid and revoked_at is null and expires_at > now()
                   and last_seen_at > now() - make_interval(mins => @idle)
-                order by last_seen_at desc
+                order by last_seen_at desc, created_at desc, id desc
                 """, new { uid = who.Id, sid = who.Require().SessionId, idle = (await settings.Get<SecuritySettings>(ct)).SessionIdleMinutes }, ct))).RequireAuthorization();
         g.MapDelete("/sessions/{id}", async (string id, UserContext who, Db db, SessionStore sessions) =>
         {

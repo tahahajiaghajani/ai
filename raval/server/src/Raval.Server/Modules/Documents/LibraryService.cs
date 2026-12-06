@@ -471,7 +471,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             where d.library_id = @lib and d.deleted_at is not null and l.deleted_at is null and vis.vid is not null and {scope.AccessSql}
               and (d.deleted_by = @me or @all)
               and not exists (select 1 from docs.folders f where f.delete_batch = d.delete_batch)
-            order by d.deleted_at desc limit 500
+            order by d.deleted_at desc, d.id desc limit 500
             """, scope.Args(new { lib = lib.Id, me = who.User?.Id ?? Guid.Empty, all }), ct);
         var folders = await db.Rows($"""
             select 'folder' as type, f.id, f.name, f.parent_id, f.deleted_at, f.deleted_by, u.display_name as deleted_by_name, docs.folder_scope(f.id) as scope_securable_id,
@@ -480,7 +480,7 @@ public sealed partial class LibraryService(Db db, AccessService access, Securabl
             from docs.folders f left join iam.users u on u.id = f.deleted_by
             where f.library_id = @lib and f.deleted_at is not null and (f.deleted_by = @me or @all)
               and not exists (select 1 from docs.folders p where p.id = f.parent_id and p.delete_batch = f.delete_batch)
-            order by f.deleted_at desc limit 200
+            order by f.deleted_at desc, f.id desc limit 200
             """, scope.Args(new { lib = lib.Id, me = who.User?.Id ?? Guid.Empty, all }), ct);
         var reads = await FolderReader(who, lib, ct);
         var shown = new List<JsonObject>();

@@ -142,7 +142,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         {
             case "current":
                 where = $"t.status in ('open', 'waiting') and i.status in ('active', 'suspended') and {ActorSql(actors, args)}";
-                order = "t.priority desc, (t.sla_status = 'breached') desc, coalesce(t.due_at, 'infinity'::timestamptz), t.created_at desc";
+                order = "t.priority desc, (t.sla_status = 'breached') desc, coalesce(t.due_at, 'infinity'::timestamptz), t.created_at desc, t.id desc";
                 break;
             case "group":
                 where = $"t.status = 'open' and i.status in ('active', 'suspended') and {ActorSql(actors.Take(1).ToList(), args, claimableOnly: true)}";
@@ -156,11 +156,11 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                         _ => " and @queueId = any(t.candidate_role_keys)",
                     };
                 }
-                order = "t.priority desc, coalesce(t.due_at, 'infinity'::timestamptz), t.created_at";
+                order = "t.priority desc, coalesce(t.due_at, 'infinity'::timestamptz), t.created_at, t.id";
                 break;
             case "done":
                 where = "(t.completed_by = @me or t.on_behalf_of = @me) and t.status in ('completed', 'returned')";
-                order = "t.completed_at desc";
+                order = "t.completed_at desc, t.id desc";
                 break;
             default:
                 throw ApiException.BadRequest("پوشهٔ کارتابل شناخته نیست.");
@@ -270,7 +270,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                    array(select distinct pp.role from bpm.participants pp where pp.instance_id = i.id and pp.user_id = @me) as my_roles,
                    case when i.status = 'active' then (select t.id from bpm.tasks t where t.instance_id = i.id and {ProcessEngine.RecallableSql("t", "me")} limit 1) end as recall_task_id
             from bpm.instances i join bpm.processes p on p.id = i.process_id
-            where {where} order by i.started_at desc limit @size offset @offset
+            where {where} order by i.started_at desc, i.id desc limit @size offset @offset
             """, args, ct);
         var total = await db.Scalar<long>($"select count(*) from bpm.instances i join bpm.processes p on p.id = i.process_id where {where}", args, ct);
         return new Paged<JsonObject>(items, total, page.SafePage, page.SafeSize);
@@ -286,7 +286,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
               select 'task', t.id, t.name, t.draft_saved_at, p.id, p.name, t.id, i.number
               from bpm.tasks t join bpm.processes p on p.id = t.process_id join bpm.instances i on i.id = t.instance_id
               where t.draft_by = @me and t.status = 'open'
-            ) x order by updated_at desc limit @size offset @offset
+            ) x order by updated_at desc, id desc limit @size offset @offset
             """, new { me, size = page.SafeSize, offset = page.Offset }, ct);
         var total = await db.Scalar<long>("""
             select (select count(*) from bpm.drafts d join bpm.processes p on p.id = d.process_id where d.user_id = @me and p.deleted_at is null)
@@ -303,7 +303,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             from bpm.task_cc c
             join bpm.instances i on i.id = c.instance_id join bpm.processes p on p.id = i.process_id
             left join bpm.tasks t on t.id = c.task_id left join iam.users fu on fu.id = c.from_user
-            where c.user_id = @me order by (c.read_at is null) desc, c.created_at desc limit @size offset @offset
+            where c.user_id = @me order by (c.read_at is null) desc, c.created_at desc, c.id desc limit @size offset @offset
             """, new { me, size = page.SafeSize, offset = page.Offset }, ct);
         var total = await db.Scalar<long>("select count(*) from bpm.task_cc where user_id = @me", new { me }, ct);
         return new Paged<JsonObject>(items, total, page.SafePage, page.SafeSize);
@@ -469,7 +469,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                    array(select distinct t.name from bpm.tasks t where t.instance_id = i.id and t.status in ('open', 'waiting') order by 1) as current_step_names
             from bpm.instances i join bpm.processes p on p.id = i.process_id join bpm.process_versions v on v.id = i.version_id
             left join iam.users u on u.id = i.initiator_id
-            where {sql} order by i.started_at desc limit @size offset @offset
+            where {sql} order by i.started_at desc, i.id desc limit @size offset @offset
             """, args, ct);
         var total = await db.Scalar<long>($"select count(*) from bpm.instances i where {sql}", args, ct);
         return new Paged<JsonObject>(items, total, page.SafePage, page.SafeSize);
@@ -821,7 +821,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             from bpm.tasks t left join iam.users au on au.id = t.assignee_id left join iam.users cu on cu.id = t.completed_by left join iam.users ob on ob.id = t.on_behalf_of
             where t.instance_id = @id order by t.created_at, t.id
             """, new { id }, ct);
-        var timers = await db.Rows("select id, node_id, kind, due_at, status from bpm.timers where instance_id = @id and status = 'waiting' order by due_at", new { id }, ct);
+        var timers = await db.Rows("select id, node_id, kind, due_at, status from bpm.timers where instance_id = @id and status = 'waiting' order by due_at, id", new { id }, ct);
         var children = await db.Rows("""
             select i.id, i.number, i.status, i.started_at, p.name as process_name from bpm.instances i join bpm.processes p on p.id = i.process_id
             where i.parent_instance_id = @id order by i.started_at, i.id

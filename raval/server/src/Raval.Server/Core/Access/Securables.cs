@@ -334,7 +334,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
             left join iam.org_units ou on ra.principal_type = 'org_unit' and ou.id = ra.principal_id
             left join iam.roles r on ra.principal_type = 'role' and r.id = ra.principal_id
             where ra.shared and ra.granted_by = @me
-            order by ra.granted_at desc
+            order by ra.granted_at desc, ra.id desc
             limit 500
             """, new { me = who.Id }, ct);
         var list = new List<ShareView>();

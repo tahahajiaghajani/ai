@@ -61,7 +61,7 @@ public sealed partial class CredentialMove(Db db, Securables securables, AuditSe
         var processes = (await db.Query<(Guid Id, string Key, Guid WorkspaceId, bool Deleted)>("""
             select p.id, p.key, p.workspace_id, p.deleted_at is not null from bpm.processes p
             where p.draft_xml ~* @re or exists(select 1 from bpm.process_versions v where v.process_id = p.id and v.bpmn_xml ~* @re)
-            order by p.created_at
+            order by p.created_at, p.id
             """, new { re = Candidates }, ct)).ToList();
         var protector = services.GetService<SecretProtector>();
         if (processes.Count > 0 && protector is null)

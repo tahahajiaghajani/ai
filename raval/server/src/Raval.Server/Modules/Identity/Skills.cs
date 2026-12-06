@@ -113,7 +113,7 @@ public sealed class SkillService(Db db, AuditService audit, AccessService access
             from iam.users u
             left join iam.org_units ou on ou.id = u.org_unit_id
             left join iam.work_profiles wp on wp.user_id = u.id
-            {where} order by u.display_name limit @SafeSize offset @Offset
+            {where} order by u.display_name, u.username limit @SafeSize offset @Offset
             """, args, ct);
         var total = await db.Scalar<long>($"select count(*) from iam.users u {where}", args, ct);
         return new Paged<JsonObject>(items, total, p.SafePage, p.SafeSize);
