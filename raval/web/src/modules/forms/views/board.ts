@@ -193,6 +193,35 @@ export function appendCards(groups: GroupData[], cell: Cell, cards: LayoutRecord
   });
 }
 
+// ------------------------------------------------------------------------------------------ several cards (bulk changes)
+
+/** A card chosen on the board, and the cell it is in. */
+export interface Chosen {
+  card: LayoutRecord;
+  cell: Cell;
+}
+
+/** The chosen cards (by id) as the board shows them now — their versions and cells; cards it does not show are left out. */
+export function keepChosen(ids: ReadonlySet<string>, groups: GroupData[]): Map<string, Chosen> {
+  const next = new Map<string, Chosen>();
+  if (ids.size === 0) return next;
+  for (const g of groups) for (const r of g.records) if (ids.has(r.id) && !next.has(r.id)) next.set(r.id, { card: r, cell: groupCell(g) });
+  return next;
+}
+
+/** The chosen cards a move to a column changes, each in its own lane: not those already there, nor those the column does
+ * not take (a submitted record back to draft, a record without an owner). */
+export function chosenMoves(chosen: Iterable<Chosen>, field: string, column: string): LayoutRecord[] {
+  const out: LayoutRecord[] = [];
+  for (const { card, cell } of chosen)
+    if (canMove({ field, from: cell, to: { column, lane: cell.lane }, laneMovable: false })) out.push(card);
+  return out;
+}
+
+/** The columns a whole column's cards may move to (in every lane). */
+export const columnTargets = (columns: BoardColumn[], field: string, from: string) =>
+  columns.filter((c) => canMove({ field, from: { column: from, lane: NO_VALUE }, to: { column: c.key, lane: NO_VALUE }, laneMovable: false }));
+
 // ------------------------------------------------------------------------------------------ colours
 
 export const PALETTE = ["#1677ff", "#52c41a", "#fa8c16", "#eb2f96", "#722ed1", "#13c2c2", "#faad14", "#2f54eb", "#a0d911", "#f5222d"];

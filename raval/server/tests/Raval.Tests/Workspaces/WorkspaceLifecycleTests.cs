@@ -191,6 +191,9 @@ public class WorkspaceLifecycleTests(AutomationTestApp app) : IClassFixture<Auto
         await Frozen(w.Clerk.PutAsJsonAsync($"/api/forms/{form}/records/{record}", new { data = new { customer = "تغییر" }, version }), s, "save");
         await Frozen(w.Clerk.PatchAsJsonAsync($"/api/forms/{form}/records/{record}", new { set = new { amount = 2_000_000 }, expectedVersion = version }), s, "board move");
         await Frozen(w.Clerk.DeleteAsync($"/api/forms/{form}/records/{record}"), s, "delete");
+        await Frozen(w.Clerk.PostAsJsonAsync($"/api/forms/{form}/records/bulk", new { action = "delete", records = new[] { new { id = record, version } } }), s,
+            "bulk change");
+        Assert.Equal(0, await app.Count("select count(*) from forms.bulk_ops where form_id = @form", new { form }));
         await Frozen(w.Clerk.PostAsJsonAsync($"/api/forms/{form}/records/{record}/comments", new { body = "پس از بایگانی" }), s, "comment");
         await Frozen(w.Clerk.DeleteAsync($"/api/forms/{form}/records/{record}/comments/{comment}"), s, "comment removal");
         await Frozen(w.Clerk.PutAsJsonAsync($"/api/forms/{form}/records/{record}/comments/{comment}", new { body = "ویرایش پس از بایگانی" }), s, "comment edit");

@@ -50,7 +50,7 @@ public sealed record DigestResult(int Records, int Notifications, bool More);
 /// read permission on the other one; the other end is described only to people who can read it.</item>
 /// </list>
 /// </summary>
-public sealed class Collaboration(Db db, FormStore forms, RecordSecurity security, RecordStore records, AccessService access, AuditService audit,
+public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity security, RecordStore records, AccessService access, AuditService audit,
     PrincipalDirectory directory, ILogger<Collaboration> log)
 {
     /// <summary>A record's watchers hear of it once it has been quiet this long (three quick edits, one notification).</summary>
@@ -1010,7 +1010,9 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
                 log.LogWarning(e, "watchers of record {Record}: notification failed", recordId);
             }
         }
-        return new DigestResult(done, sent, due.Count > maxRecords && done > 0);
+        // bulk changes whose records are quiet now: after the records' own digests, which keep later changes for them
+        var bulk = await SendBulkNotices(notifier, now, ct);
+        return new DigestResult(done, sent + bulk.Sent, (due.Count > maxRecords && done > 0) || bulk.More);
     }
 
     /// <summary>One record: its unsent events (removed in the same transaction), then one notification per watcher.</summary>
@@ -1048,6 +1050,8 @@ public sealed class Collaboration(Db db, FormStore forms, RecordSecurity securit
         await KeepAssignees(tx, row, schema, current, history, ct);
         // every watcher who can read the record is told, however many cannot (they are passed over, never counted)
         var watchers = await EffectiveWatchers(tx, row, schema, current, ct);
+        // field changes that follow a bulk change of the record are told in that operation's one notification (Collaboration.Bulk)
+        if (await HoldForBulk(tx, row, history, watchers, ct) && history.Count == 0 && comments.Count == 0) return 0;
         if (watchers.Count == 0) return 0;
         var possible = await PossibleReaders(tx, form, row, watchers.Select(w => w.Id).ToList(), ct);
         var mentioned = comments.Count == 0 ? [] : (await c.QueryAsync<(Guid CommentId, Guid UserId)>(tx.Cmd(

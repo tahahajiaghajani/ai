@@ -28,7 +28,9 @@ public sealed record ListQuery(
     string? Rql = null,
     // board columns (records per group with counts) or a calendar/timeline date window instead of a page
     GroupQuery? Group = null,
-    WindowQuery? Window = null);
+    WindowQuery? Window = null,
+    // only these records (a selection of the records page: export of the chosen rows), still within all of the above
+    Guid[]? Ids = null);
 
 /// <summary>Board columns: every group of <paramref name="Field"/> (and of the swimlane field <paramref name="Lane"/>) with
 /// its count and its first <paramref name="Limit"/> records after <paramref name="Offset"/> (fewer when the groups are many:
@@ -121,6 +123,11 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         {
             args.Add("mine", me.Id);
             where.Add("r.owner_id = @mine");
+        }
+        if (q.Ids is { } chosen)
+        {
+            args.Add("chosenIds", chosen);
+            where.Add("r.id = any(@chosenIds)");
         }
         if (!string.IsNullOrWhiteSpace(q.Q))
         {

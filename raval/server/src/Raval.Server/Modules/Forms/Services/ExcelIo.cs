@@ -141,7 +141,8 @@ public sealed class ExcelIo(Db db, FormStore forms, RecordQuery query, RecordSto
             type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
         }
         await audit.Write(who, "forms.exported", "form", form.Id.ToString(),
-            new { form = form.Key, format = format == "csv" ? "csv" : "xlsx", count = items.Count, filter = q.Filter?.ToJsonString(), q.Q, view = q.ViewId }, form.WorkspaceId, ct: ct);
+            new { form = form.Key, format = format == "csv" ? "csv" : "xlsx", count = items.Count, filter = q.Filter?.ToJsonString(), q.Q, view = q.ViewId, q.Rql,
+                selected = q.Ids?.Length }, form.WorkspaceId, ct: ct);
         return (bytes, name, type);
     }
 
