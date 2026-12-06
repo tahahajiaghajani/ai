@@ -743,4 +743,79 @@ public class GatewayTests(AiTestApp app) : IClassFixture<AiTestApp>
         Assert.Equal(["llm-old"], Used());
         Assert.Equal(["llm-old"], Scheduled());
     }
+
+    /// <summary>Embedding calls merged into one provider request each end answered: every one is recorded 'ok' in ai.usage,
+    /// none as abandoned (a caller gets its vectors only once the scheduler ended and counted its call).</summary>
+    [DbFact]
+    public async Task EmbeddingCallsMergedIntoOneRequestAreEachRecordedAsAnswered()
+    {
+        await Reset();
+        var (_, server) = await app.Provider("llm-merged", chat: null, embed: "merged-model", maxConcurrency: 1);
+        // the router asks a new embedding model for its vector size first (one request, outside the queue)
+        await Wait.Until(() => app.Ai.EmbeddingDimensions == 8, what: "embedding size known");
+        var scheduler = app.Services.GetRequiredService<AiScheduler>();
+        var users = Enumerable.Range(0, 4).Select(_ => Guid.CreateVersion7()).ToArray();
+        var before = server.EmbedRequests.Count;
+        server.EmbedGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var first = app.Ai.Embed(["الف"], new AiCaller(users[0], "docs.embed", AiPriority.Background));
+            await Wait.Until(() => server.EmbedRequests.Count == before + 1, what: "first request sent");
+            var merged = users[1..].Select((u, i) => app.Ai.Embed(["متن " + i], new AiCaller(u, "docs.embed", AiPriority.Background))).ToArray();
+            await Wait.Until(() => scheduler.Snapshot().Items.Count(i => i.State == "waiting" && i.UserId is { } u && users.Contains(u)) == 3,
+                what: "three calls waiting for the slot");
+            server.EmbedGate.SetResult();
+            Assert.Equal(8, Assert.Single(await first).Length);
+            Assert.All(await Task.WhenAll(merged), r => Assert.Equal(8, Assert.Single(r).Length));
+            Assert.Single(server.EmbedRequests.Skip(before + 1)); // the three went in one request
+        }
+        finally
+        {
+            server.EmbedGate.TrySetResult();
+            server.EmbedGate = null;
+        }
+        await app.FlushUsage();
+        var statuses = await app.Database.Db.Query<string>("select status from ai.usage where user_id = any(@users)", new { users });
+        Assert.Equal(["ok", "ok", "ok", "ok"], statuses);
+    }
+
+    /// <summary>The executor runs a call and stores its result; only the scheduler hands the result to the caller, when it
+    /// ends and counts the call. Once the executor is done, the caller of a chat, of each call of a merged embedding batch
+    /// and of a rerank still waits (a chat's text streams as it comes).</summary>
+    [DbFact]
+    public async Task TheExecutorStoresResultsOnlyTheSchedulerHandsThemOver()
+    {
+        await Reset();
+        var (id, _) = await app.Provider("llm-contract", embed: "contract-embed", rerank: "contract-rerank");
+        var router = app.Services.GetRequiredService<ProviderRouter>();
+        var executor = app.Services.GetRequiredService<AiExecutor>();
+        SchedTarget Target(string role) => new(router.Spec($"{id:N}:{role}") ?? throw new InvalidOperationException("no target " + role));
+        var timeout = TimeSpan.FromMinutes(1);
+
+        var chat = new ChatWork(Ask("سلام"), AiCapability.Chat, new AiCaller(Guid.CreateVersion7(), "assistant"), 100, timeout, visible: true, default);
+        Assert.Equal(ExecStatus.Ok, (await executor.Execute(Target("chat"), [chat], default)).Status);
+        Assert.True(chat.HasResult);
+        var streamed = new List<AiDelta>();
+        while (chat.Reader.TryRead(out var d)) streamed.Add(d);
+        Assert.Contains(streamed, d => d.Text is not null);
+        Assert.DoesNotContain(streamed, d => d.Final is not null);
+        Assert.False(chat.Reader.Completion.IsCompleted);
+        chat.Deliver();
+        Assert.True(chat.Reader.TryRead(out var final));
+        Assert.Equal("پاسخ llm-contract: سلام", final.Final?.Content);
+        await chat.Reader.Completion;
+
+        var indexing = new AiCaller(null, "docs.embed", AiPriority.Background);
+        EmbedWork[] batch = [new(["الف"], indexing, 10, timeout, default), new(["ب", "پ"], indexing, 20, timeout, default)];
+        Assert.Equal(ExecStatus.Ok, (await executor.Execute(Target("embed"), batch, default)).Status);
+        Assert.All(batch, w => Assert.True(w.HasResult && !w.Result.IsCompleted));
+        foreach (var w in batch) w.Deliver();
+        Assert.Equal([1, 2], (await Task.WhenAll(batch.Select(w => w.Result))).Select(r => r.Length));
+
+        var rerank = new RerankWork("وام مسکن", ["ساعت کاری شعبه", "شرایط وام مسکن"], new AiCaller(Person, "docs.ask"), 10, timeout, default);
+        Assert.Equal(ExecStatus.Ok, (await executor.Execute(Target("rerank"), [rerank], default)).Status);
+        Assert.True(rerank.HasResult && !rerank.Result.IsCompleted);
+        rerank.Deliver();
+        Assert.Equal(2, (await rerank.Result).Length);
+    }
 }

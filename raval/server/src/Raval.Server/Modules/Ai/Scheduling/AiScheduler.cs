@@ -3,7 +3,9 @@ using Raval.Core.Resources;
 
 namespace Raval.Modules.Ai.Scheduling;
 
-/// <summary>Runs a dispatched batch on a target (one call for chat/rerank, one or more merged calls for embeddings).</summary>
+/// <summary>Runs a dispatched batch on a target (one call for chat/rerank, one or more merged calls for embeddings). It
+/// streams text and stores each call's result (<c>SetResult</c>); it never ends what a caller waits for: the scheduler
+/// does, once it ended and counted the call.</summary>
 internal interface IWorkExecutor
 {
     Task<ExecResult> Execute(SchedTarget target, IReadOnlyList<WorkItem> batch, CancellationToken ct);
@@ -11,8 +13,9 @@ internal interface IWorkExecutor
 
 internal enum ExecStatus { Ok, Fallback, Retry, Failed, Cancelled }
 
-/// <summary>Ok: results delivered. Fallback: the provider failed — try the next one. Retry: the provider is overloaded —
-/// queue again on the same target after a pause. Failed: a final error for the caller. Cancelled: the batch token fired.</summary>
+/// <summary>Ok: results stored (the scheduler delivers them when it ends the calls). Fallback: the provider failed — try
+/// the next one. Retry: the provider is overloaded — queue again on the same target after a pause. Failed: a final error
+/// for the caller. Cancelled: the batch token fired.</summary>
 internal sealed record ExecResult(ExecStatus Status, Exception? Error = null, ExecSample? Sample = null)
 {
     /// <summary>Retry: the pause the provider asked for (its Retry-After), when it named one.</summary>

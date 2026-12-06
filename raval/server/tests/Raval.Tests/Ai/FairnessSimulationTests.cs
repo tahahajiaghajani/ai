@@ -72,7 +72,7 @@ public class FairnessSimulationTests(ITestOutputHelper output)
                 else
                 {
                     p.Refused++;
-                    var retry = c.Channel.Reader.Completion.Exception?.InnerException is AiBusyException b ? b.RetryAfterSeconds : 5;
+                    var retry = c.Reader.Completion.Exception?.InnerException is AiBusyException b ? b.RetryAfterSeconds : 5;
                     p.NextAsk = t + Math.Min(retry, 45);
                 }
             }
