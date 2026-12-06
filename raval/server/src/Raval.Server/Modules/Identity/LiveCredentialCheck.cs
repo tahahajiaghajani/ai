@@ -14,7 +14,8 @@ namespace Raval.Modules.Identity;
 /// it is an emergency account's session), the request guard's (two-step sign-in passed, or carried by a token when the
 /// policy demands it of its owner; no password change owed) and the token scope middleware's (<see cref="ApiScopes"/>).
 /// </summary>
-public sealed class LiveCredentialCheck(Db db, SettingsService settings, AccessService access, NetworkPolicy network) : ILiveCredentialCheck
+public sealed class LiveCredentialCheck(Db db, SettingsService settings, AccessService access, NetworkPolicy network, ILogger<LiveCredentialCheck> log)
+    : ILiveCredentialCheck
 {
     private sealed class SessionRow
     {
@@ -48,21 +49,38 @@ public sealed class LiveCredentialCheck(Db db, SettingsService settings, AccessS
             where t.id = any(@tokenIds) and t.revoked_at is null and t.expires_at > now()
               and u.status = 'active' and u.deleted_at is null and not u.emergency
             """, new { tokenIds }, ct)).ToDictionary(r => r.Id);
+        // the policies are asked once for a person at an address, whatever number of connections they hold from it
+        var refused = new Dictionary<(Guid, ClientAddress), bool>();
+        async Task<bool> Refused(LiveCredential c)
+        {
+            if (!refused.TryGetValue((c.UserId, c.Client), out var r))
+                refused[(c.UserId, c.Client)] = r = await network.Refusal(s, c.UserId, c.Client, ct) is not null;
+            return r;
+        }
+
         var valid = new HashSet<LiveCredential>();
         foreach (var c in credentials)
         {
-            if (TokenId(c.SessionId) is { } tokenId)
+            try
             {
-                if (!tokens.TryGetValue(tokenId, out var t) || t.UserId != c.UserId
-                    || !ApiScopes.Allows(t.Scopes ?? [], HttpMethods.Get, LiveHub.Path)
-                    || !NetworkPolicy.TokenAllows(t.AllowedNetworks ?? [], c.Client)
-                    || await network.Refusal(s, c.UserId, c.Client, ct) is not null
-                    || await MfaPolicy.Demands(s, access, c.UserId, ct) && !(t.MfaVerified && s.ApiTokensCarryMfa))
+                if (TokenId(c.SessionId) is { } tokenId)
+                {
+                    if (!tokens.TryGetValue(tokenId, out var t) || t.UserId != c.UserId
+                        || !ApiScopes.Allows(t.Scopes ?? [], HttpMethods.Get, LiveHub.Path)
+                        || !NetworkPolicy.TokenAllows(t.AllowedNetworks ?? [], c.Client)
+                        || await Refused(c)
+                        || await MfaPolicy.Demands(s, access, c.UserId, ct) && !(t.MfaVerified && s.ApiTokensCarryMfa))
+                        continue;
+                }
+                else if (!sessions.TryGetValue(c.SessionId, out var row) || row.UserId != c.UserId || !row.Emergency && await Refused(c))
                     continue;
             }
-            else if (!sessions.TryGetValue(c.SessionId, out var row) || row.UserId != c.UserId
-                     || !row.Emergency && await network.Refusal(s, c.UserId, c.Client, ct) is not null)
-                continue;
+            catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                // the others are still decided; this one is kept until the next check (as a whole batch is when the
+                // database cannot be asked)
+                log.LogWarning(e, "A live connection's credential could not be checked");
+            }
             valid.Add(c);
         }
         return valid;

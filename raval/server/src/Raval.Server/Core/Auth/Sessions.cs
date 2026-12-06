@@ -55,9 +55,9 @@ public sealed class SessionStore(Db db, SettingsService settings, Raval.Core.Acc
     private static int Stripe(Guid userId, long[] gens) => (int)((uint)userId.GetHashCode() % (uint)gens.Length);
 
     /// <summary>
-    /// A session, every session of a person, or every session changed: raised as the cache forgets it — before and after the
-    /// change's write, again once the transaction it runs in commits, and for a change heard from another process
-    /// (<see cref="SessionListener"/>). The live hub checks the connections it names (<see cref="Realtime.LiveConnections"/>).
+    /// A session, every session of a person, or every session changed: raised once the change is committed (at once outside
+    /// a transaction; never for one rolled back), and for a change heard from another process (<see cref="SessionListener"/>).
+    /// The live hub checks the connections it names (<see cref="Realtime.LiveConnections"/>).
     /// </summary>
     public event Action<SessionChange>? Changed;
 
@@ -65,7 +65,6 @@ public sealed class SessionStore(Db db, SettingsService settings, Raval.Core.Acc
     {
         Interlocked.Increment(ref _sessionGens[Stripe(sessionId, _sessionGens)]);
         _cache.TryRemove(sessionId, out _);
-        Changed?.Invoke(new SessionChange(sessionId, null));
     }
 
     private void BumpUser(Guid userId)
@@ -73,22 +72,29 @@ public sealed class SessionStore(Db db, SettingsService settings, Raval.Core.Acc
         Interlocked.Increment(ref _userChanges);
         Interlocked.Increment(ref _userGens[Stripe(userId, _userGens)]);
         foreach (var k in _cache.Where(x => x.Value.User.Id == userId).Select(x => x.Key).ToList()) _cache.TryRemove(k, out _);
-        Changed?.Invoke(new SessionChange(null, userId));
     }
 
     /// <summary>What was read of the session before now is not served, nor what was read before the commit of the
-    /// transaction this runs in (outside one, that is now).</summary>
+    /// transaction this runs in (outside one, that is now); once committed, the change is announced.</summary>
     private void SessionChanged(string sessionId)
     {
         BumpSession(sessionId);
-        db.AfterCommit(() => BumpSession(sessionId));
+        db.AfterCommit(() =>
+        {
+            BumpSession(sessionId);
+            Changed?.Invoke(new SessionChange(sessionId, null));
+        });
     }
 
     /// <summary>As <see cref="SessionChanged"/>, for every session of the person.</summary>
     private void UserChanged(Guid userId)
     {
         BumpUser(userId);
-        db.AfterCommit(() => BumpUser(userId));
+        db.AfterCommit(() =>
+        {
+            BumpUser(userId);
+            Changed?.Invoke(new SessionChange(null, userId));
+        });
     }
 
     /// <param name="mfaVerified">A second factor was checked for this sign-in (not merely none owed).</param>

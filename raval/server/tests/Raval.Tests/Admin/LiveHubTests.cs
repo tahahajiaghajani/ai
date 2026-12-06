@@ -149,6 +149,65 @@ public class LiveHubTests(AdminApp app) : IClassFixture<AdminApp>
         Assert.True(await daraLive.EndsWithin(Soon));
     }
 
+    /// <summary>Changes made together — many people in one transaction (an import, a directory sync), many sessions revoked
+    /// by another server — are checked together once they commit, not one check each, and a change rolled back is not
+    /// checked at all.</summary>
+    [DbFact]
+    public async Task ChangesMadeTogetherAreCheckedTogetherOnceCommitted()
+    {
+        var hub = app.Get<LiveConnections>();
+        var sessions = app.Get<Raval.Core.Auth.SessionStore>();
+        var db = app.Get<Raval.Core.Data.Db>();
+        var people = new List<(Guid Id, Live Live)>();
+        try
+        {
+            for (var i = 0; i < 30; i++)
+            {
+                var id = await app.User($"lh_many{i}");
+                var cookie = AppInfo.SessionCookie + "=" + await sessions.Create(id, mfaPassed: true, "127.0.0.1", "tests");
+                people.Add((id, await Connect(WithCookie(cookie), cookie: cookie)));
+            }
+            var ids = people.Select(p => p.Id).ToArray();
+            async Task<int> Settled()
+            {
+                // what was announced so far is checked
+                await Task.Delay(LiveConnections.Gather * 4);
+                return hub.GatheredChecks;
+            }
+
+            // thirty people changed in one long transaction: nothing is checked before it commits, then one check
+            var before = await Settled();
+            await db.Tx(async (c, tx) =>
+            {
+                foreach (var id in ids) sessions.Forget(id);
+                await Task.Delay(LiveConnections.Gather * 3);
+                Assert.Equal(before, hub.GatheredChecks);
+                return 0;
+            });
+            Assert.Equal(before + 1, await Settled());
+            Assert.All(people, p => Assert.False(p.Live.Ended.IsCompleted));
+
+            // … rolled back: nothing to check
+            before = hub.GatheredChecks;
+            await Assert.ThrowsAsync<InvalidOperationException>(() => db.Tx<int>((c, tx) =>
+            {
+                foreach (var id in ids) sessions.Forget(id);
+                throw new InvalidOperationException("rolled back");
+            }));
+            Assert.Equal(before, await Settled());
+
+            // another server revokes their sessions (thirty notices): every connection ends, in a check or two
+            before = hub.GatheredChecks;
+            await app.Db.Exec("update iam.sessions set revoked_at = now() where user_id = any(@ids) and revoked_at is null", new { ids });
+            foreach (var p in people) Assert.True(await p.Live.EndsWithin(Soon));
+            Assert.InRange(await Settled() - before, 1, 3);
+        }
+        finally
+        {
+            foreach (var p in people) await p.Live.DisposeAsync();
+        }
+    }
+
     [DbFact]
     public async Task ATokenReachesTheHubOnlyWithTheLiveScopeAndUntilItIsRevoked()
     {

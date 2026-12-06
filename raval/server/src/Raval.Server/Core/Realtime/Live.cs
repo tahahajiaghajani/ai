@@ -28,8 +28,9 @@ public sealed class LiveHub(LiveConnections connections, ProxyWatch proxies) : H
             Context.Abort();
             return;
         }
+        // checked before it hears anything: a credential that no longer gets in (or cannot be checked now) ends it
+        if (!await connections.Opened(Context, new LiveCredential(sid, userId, ClientAddress.Of(http, proxies)))) return;
         await Groups.AddToGroupAsync(Context.ConnectionId, "u:" + userId);
-        await connections.Opened(Context, new LiveCredential(sid, userId, ClientAddress.Of(http, proxies)));
         await base.OnConnectedAsync();
     }
 
