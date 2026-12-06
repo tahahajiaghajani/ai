@@ -52,6 +52,11 @@ public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, Re
     /// <summary>The largest picture of an image field drawn, and the most pictures of one print.</summary>
     private const long MaxImageBytes = 8 * 1024 * 1024;
     private const int MaxImages = 24;
+    /// <summary>What the pictures of one print may cost together: the pixels of PNG files decoded, and the bytes of picture data
+    /// the file holds. A picture past either is left out (its file's name is shown), so a record's pictures never make a print
+    /// heavy for the server whoever uploads them.</summary>
+    internal const long MaxImagesPixels = 48_000_000;
+    internal const long MaxImagesData = 48L * 1024 * 1024;
 
     /// <summary>«خروجی و چاپ» on the record, or owning it (the rule of the record page's print since the start).</summary>
     public static bool CanPrint(UserContext who, Guid? ownerId, Perm perms) =>
@@ -147,7 +152,8 @@ public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, Re
     }
 
     /// <summary>The pictures of the record's image and signature fields the reader sees unmasked: files of this record only
-    /// (<c>forms.record_files</c>), JPEG or PNG, each at most 8 MB.</summary>
+    /// (<c>forms.record_files</c>), JPEG or PNG, each at most 8 MB, together within <see cref="MaxImagesPixels"/> and
+    /// <see cref="MaxImagesData"/> in the form's order.</summary>
     private async Task<Dictionary<Guid, PdfImage>> Images(Guid recordId, ParsedSchema schema, JsonObject data, IReadOnlyCollection<string> masked, CancellationToken ct)
     {
         var images = new Dictionary<Guid, PdfImage>();
@@ -157,12 +163,16 @@ public sealed class RecordPrints(Db db, FormStore forms, RecordStore records, Re
         if (wanted.Count == 0) return images;
         var own = (await db.Query<Guid>("select blob_id from forms.record_files where record_id = @recordId and blob_id = any(@ids)",
             new { recordId, ids = wanted.Distinct().ToArray() }, ct)).ToHashSet();
+        long pixels = MaxImagesPixels, bytes = MaxImagesData;
         foreach (var id in wanted.Distinct().Where(own.Contains).Take(MaxImages))
         {
             if (await blobs.Get(id, ct) is not { Size: > 0 and <= MaxImageBytes } blob) continue;
             try
             {
-                if (PdfImage.TryRead(await File.ReadAllBytesAsync(blobs.PathOf(blob), ct)) is { } image) images[id] = image;
+                if (PdfImage.TryRead(await File.ReadAllBytesAsync(blobs.PathOf(blob), ct), pixels, bytes) is not { } image) continue;
+                images[id] = image;
+                pixels -= image.DecodedPixels;
+                bytes -= image.Bytes;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* the file is gone from the disk: its name is shown */ }
         }

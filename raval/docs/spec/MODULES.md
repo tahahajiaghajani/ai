@@ -92,7 +92,11 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   the reader sees): headings and text with `{{key}}` placeholders (fields and the values of `PrintLayout.SystemKeys` ↔
   the web's `PRINT_SYSTEM`: `$number`, `$title`, `$status`, `$createdAt`, `$today`, `$printedBy` …), fields (some, or all
   the reader sees: sections as headings, grids as tables, images drawn), a block repeated over a grid's rows (a table of
-  its columns, or a paragraph per row with `{{column}}` and `{{$index}}`), rules and up to four signature boxes. A saved
+  its columns, or a paragraph per row with `{{column}}` and `{{$index}}`), rules and up to four signature boxes. The
+  pictures of image and signature fields are the record's own JPEG or PNG files of at most 8 MB, at most 24 of them
+  within 48 million decoded pixels and 48 MB of picture data per print (`RecordPrints.MaxImagesPixels`/`MaxImagesData`;
+  past either a picture is named by its file): `PdfImage` inflates a PNG only as far as the picture it declares needs and
+  decodes it a row at a time, so a small file cannot make the server inflate gigabytes. A saved
   template is checked block by block (422 keyed `name`, `blocks[2].text` …); its preview draws labels in place of
   values (no record, nothing kept). A print shows what the person printing may read — fields hidden for them left out,
   sensitive values masked without «دیدن داده‌های حساس» — and needs «خروجی و چاپ» on the record or owning it; an
