@@ -364,4 +364,44 @@ public class WorkflowReviewTests(AutomationTestApp app) : IClassFixture<Automati
         await AutomationWorld.Update(w.Clerk, form, fresh, new { state = "escalated" });
         Assert.Equal("escalated", (await Stored(fresh)).State);
     }
+
+    // ------------------------------------------------------------------------------------------ 6. files and tables on a screen
+
+    [DbFact]
+    public async Task AScreensFilesAndTablesGoWithTheTransition()
+    {
+        // «امضای قرارداد» requires the signed contract (a file) and asks for the guarantees (a table) on its screen
+        var (w, form, _) = await Setup(
+            extraFields: """
+                ,{"type":"file","key":"contract","label":"قرارداد امضاشده"}
+                ,{"type":"grid","key":"guarantees","label":"تضمین‌ها","components":[
+                  {"type":"text","key":"kind","label":"نوع"},{"type":"currency","key":"worth","label":"مبلغ"}]}
+                """,
+            extraTransitions: """,{"id":"sign","label":"امضای قرارداد","from":["registered"],"to":"approved","require":["contract"],"screen":["contract","guarantees"]}""");
+        var rid = await AutomationWorld.Record(w.Clerk, form, new { title = "قرارداد", amount = 10 });
+        var sign = await OfferedOne(w.Clerk, form, rid, "sign");
+        Assert.Equal(["contract", "guarantees"], Keys(sign["screen"]));
+        Assert.Equal(["contract"], Keys(sign["require"]));
+
+        // without the file the transition is refused for it, and a file someone else uploaded is not the clerk's to attach
+        var (status, title, _) = await Refusal(await Patch(w.Clerk, form, rid, new { state = "approved" }, 1));
+        Assert.Equal((422, "برای «امضای قرارداد»، «قرارداد امضاشده» را پر کنید."), (status, title));
+        var foreign = await FormsKit.Upload(w.Designer, "other.pdf", "%PDF-1.4 other"u8.ToArray(), "application/pdf");
+        var (status2, _, errors) = await Refusal(await Patch(w.Clerk, form, rid, new { state = "approved", contract = new { id = foreign } }, 1));
+        Assert.Equal(422, status2);
+        Assert.Equal("فایل «other.pdf» را شما بارگذاری نکرده‌اید.", Str(errors!["contract"]![0]));
+        Assert.Equal("registered", (await Stored(rid)).State);
+
+        // the record page and the board send what the screen filled with the status in one PATCH: the file and the table too
+        var blob = await FormsKit.Upload(w.Clerk, "contract.pdf", "%PDF-1.4 contract"u8.ToArray(), "application/pdf");
+        var answer = await (await Patch(w.Clerk, form, rid, new
+        {
+            state = "approved", contract = new { id = blob }, guarantees = new[] { new { kind = "سفته", worth = 5000 } },
+        }, 1)).Json();
+        Assert.Equal(2, answer["version"]!.GetValue<int>());
+        var data = answer["record"]!["data"]!;
+        Assert.Equal("approved", Str(data["state"]));
+        Assert.Equal("contract.pdf", Str(data["contract"]!["name"]));
+        Assert.Equal("سفته", Str(data["guarantees"]![0]!["kind"]));
+    }
 }

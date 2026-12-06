@@ -31,7 +31,8 @@ switch in `web/src/modules/forms/RecordsPage.tsx`; process boards in `web/src/mo
   field access (`readOnlyFor`/`hiddenFor`, process field states when the record belongs to an open case: refuse
   with a Persian message), edit permission, optimistic concurrency (409 with the current version). History and
   audit as for any update. `$status` moves use the existing status transitions; on a form with a workflow (§G) a move
-  of its status field is a transition.
+  of its status field is a transition, and the values its screen filled — files and tables included, taken as a full
+  edit takes them — go with it (bulk changes still refuse files and tables).
 - **Process boards:** the cases page of a process gets a board layout: columns = the open step (current
   user-task names) plus «پایان‌یافته»; cards = cases the person may see; read-only (cases move by completing tasks).
 - **Acceptance:** a loan form with a `status` select shows as a board; dragging a card changes the field (and its
@@ -318,7 +319,8 @@ it is enforced), `Modules/Forms/Validation/WorkflowLinter.cs`, the actions after
   to, who?: [principals], whoFields?: [user/users/group/orgUnit fields, "$owner", "$createdBy"], condition?
   (Condition JSON), conditionText? (RQL), require?: [fields], screen?: [fields], actions?: [automation actions] }]`.
   `require` are its validators; `screen` the fields its screen shows when it is taken (filled or changed with it in the
-  same save, checked as any value; never the status field). One transition per pair of statuses; one from «هر وضعیت»
+  same save, checked as any value; never the status field) — files (those the person uploaded: a signed contract, a
+  signature) and tables included, which the move's PATCH takes as a full edit does. One transition per pair of statuses; one from «هر وضعیت»
   (`*`) per target, which a transition naming the source explicitly overrides. The linter refuses the rest in Persian
   (key `workflow`), and sensitive or hidden fields anywhere in conditions, who-fields, required fields or screens (a
   transition must not become an oracle on them). Publishing also resolves the names
