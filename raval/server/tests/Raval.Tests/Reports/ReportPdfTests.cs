@@ -296,6 +296,45 @@ public class ReportPdfTests
         Assert.Contains("جمع کل۶٬۰۰۰", pages.SelectMany(p => PdfText.Lines(p, "جمع کل")));
     }
 
+    [Theory]
+    [InlineData(true, 31)]
+    [InlineData(true, 40)]
+    [InlineData(false, 40)]
+    [InlineData(false, 90)]
+    public void A_horizontal_bar_chart_of_many_groups_stays_on_the_paper_and_with_its_heading(bool landscape, int groups)
+    {
+        var names = Enumerable.Range(1, groups).Select(i => "استان " + PersianText.ToPersianDigits(i.ToString())).ToList();
+        var byProvince = new QueryResult
+        {
+            Dataset = "form:loan", DatasetLabel = "درخواست وام",
+            Columns = [Dim("d0", "استان"), Measure("m0", "تعداد")],
+            Rows = [.. names.Select((n, i) => Row(("d0", n), ("d0Label", n), ("m0", 500 - i)))],
+        };
+        // a table of eight columns after it turns the whole file sideways; a report before it puts its heading lower on a page
+        var columns = landscape ? 7 : 2;
+        var detail = new QueryResult
+        {
+            Dataset = "form:loan", DatasetLabel = "درخواست وام",
+            Columns = [Dim("d0", "شعبه"), .. Enumerable.Range(0, columns).Select(i => Measure($"m{i}", "سنجهٔ " + PersianText.ToPersianDigits((i + 1).ToString())))],
+            Rows = [.. Branches.Select(b => Row([("d0", b), ("d0Label", b), .. Enumerable.Range(0, columns).Select(i => ($"m{i}", (JsonNode?)(i + 1)))]))],
+        };
+        const string title = "وام‌ها به تفکیک استان";
+        var bytes = Pdf("داشبورد استان‌ها", new ExportSheet("درخواست‌ها به تفکیک شعبه", ByBranch(), null, null, "table"),
+            new ExportSheet(title, byProvince, null, null, "hbar"), new ExportSheet("جزئیات", detail, null, null, "table"));
+
+        using var pdf = PdfReader.Open(bytes);
+        var pages = pdf.GetPages().ToList();
+        Assert.Equal(landscape, pages[0].Width > pages[0].Height);
+        var drawn = pages.Select(p => (p.Number, Bars: PdfText.Filled(p, Blue))).Where(x => x.Bars.Count > 0).ToList();
+        // a bar for every group, all on one page, above the foot (the content box ends 44 points above the paper's edge)
+        var page = Assert.Single(drawn);
+        Assert.Equal(groups, page.Bars.Count);
+        Assert.True(page.Bars.All(b => b.Bottom >= 44 && b.Top <= pages[0].Height - 36),
+            $"{(landscape ? "landscape" : "portrait")}, {groups} groups: the lowest bar ends {page.Bars.Min(b => b.Bottom):0.0} points above the paper's edge");
+        // its heading on the same page
+        Assert.Contains(title, pages[page.Number - 1].Text);
+    }
+
     [Fact]
     public void An_empty_result_says_so()
     {

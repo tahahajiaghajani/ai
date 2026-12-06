@@ -417,7 +417,8 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   bar/column (grouped or stacked), horizontal bar, line, area, pie and donut (eight slices, the rest «سایر»), funnel,
   KPI tiles, gauge (its share as a bar); any other chart (treemap, map, …) as its table alone —, its rows with «جمع کل»
   (the database's totals; at most 1,000 rows, with a note that the Excel file has all; a page turned sideways for more
-  than seven columns) and its summary; a dashboard is its widgets in order with its text blocks. A **scheduled
+  than seven columns — a chart then takes at most what that page holds under its heading, a horizontal bar chart of many
+  groups with thinner bars) and its summary; a dashboard is its widgets in order with its text blocks. A **scheduled
   delivery** sends an Excel file or a PDF of each recipient's own result (`format` xlsx|pdf on the schedule, xlsx by
   default; «فایل ارسالی»), and its audit names the format.
 - **Analytics (real data, no LLM needed):** process mining from `bpm.activity_log` (directly-follows graph with

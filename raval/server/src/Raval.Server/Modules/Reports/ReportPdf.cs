@@ -125,15 +125,18 @@ public static class ReportPdf
 
     // ------------------------------------------------------------------------------------------------ sections
 
+    /// <summary>The height a section's heading takes.</summary>
+    private static float HeadingHeight => PdfFlow.LineHeight(Bold, 12.5f) + 2;
+
     /// <summary>A section's heading; it goes to the next page with the first <paramref name="keep"/> points of what it heads
     /// rather than end a page alone.</summary>
     private static void Heading(PdfFlow flow, string title, float keep = 60)
     {
         var lh = PdfFlow.LineHeight(Bold, 12.5f);
-        flow.Need(lh + keep);
+        flow.Need(HeadingHeight + keep);
         flow.Page.FillRect(flow.Right - 3, flow.Y + 3, 3, lh - 6, Accent);
         flow.Page.Text(title, flow.Left, flow.Y + Bold.AscentAt(12.5f) * 1.025f, flow.Width - 9, Bold, 12.5f, Ink);
-        flow.Space(lh + 2);
+        flow.Space(HeadingHeight);
     }
 
     private static void TextBlock(PdfFlow flow, ExportSheet sheet)
@@ -149,29 +152,42 @@ public static class ReportPdf
     private static bool TilesOnly(QueryResult r, string chart) =>
         chart is "kpi" or "gauge" && !r.Dimensions.Any() && r.Measures.Any() && r.Measures.Count() <= 4 && (r.Rows.Count > 0 || r.Totals is not null);
 
-    /// <summary>About how tall the first block under a report's heading is: its chart, else the start of its table.</summary>
-    private static float FirstBlock(QueryResult r, string chart) => chart switch
+    /// <summary>The height of a horizontal bar chart of <paramref name="n"/> groups, before the page's room limits it.</summary>
+    private static float HbarHeight(int n) => Math.Clamp(n * 15f + 36, 140, 560);
+
+    /// <summary>About how tall the first block under a report's heading is, at most <paramref name="room"/> (all a chart may
+    /// take): its chart, else the start of its table.</summary>
+    private static float FirstBlock(QueryResult r, string chart, float room) => Math.Min(room, chart switch
     {
         "kpi" or "gauge" => 90,
         "bar" or "stacked" or "line" or "area" => ChartHeight + 30,
-        "hbar" => Math.Min(Math.Clamp(r.Rows.Count * 15f + 36, 140, 560) + 30, 420),
+        "hbar" => HbarHeight(r.Rows.Count) + 30,
         "pie" or "donut" => ChartHeight - 20,
         "funnel" => r.Rows.Count * 24f,
         _ => 90,
-    };
+    });
+
+    /// <summary>The height of a paragraph across the content box.</summary>
+    private static float ParagraphHeight(PdfFlow flow, string text, PdfFont font, float size) =>
+        TextLayout.Lines(text, font, size, flow.Width, TextDirection.Rtl).Count * PdfFlow.LineHeight(font, size);
 
     private static void Sheet(PdfFlow flow, ExportSheet sheet, bool titled)
     {
         var r = sheet.Result;
         var chart = Drawn(sheet);
-        if (titled) Heading(flow, sheet.Title, 28 + FirstBlock(r, chart));
         var about = new List<string?> { r.DatasetLabel, string.IsNullOrWhiteSpace(sheet.Description) ? r.Period?.Label : sheet.Description };
         if (r.ComparePeriod is not null) about.Add("در مقایسه با " + r.ComparePeriod.Label);
-        flow.Paragraph(string.Join(" · ", about.Where(s => !string.IsNullOrWhiteSpace(s))), Regular, 8.5f, Ink2);
+        var line = string.Join(" · ", about.Where(s => !string.IsNullOrWhiteSpace(s)));
+        // the chart takes at most what a page holds under its heading and the lines above it (a landscape page holds less):
+        // it never runs off the paper, and the heading goes to the next page with it
+        var lead = ParagraphHeight(flow, line, Regular, 8.5f) + r.Warnings.Sum(w => ParagraphHeight(flow, w, Regular, 8.5f)) + 8;
+        var room = flow.ContentHeight - (titled ? HeadingHeight : 0) - lead;
+        if (titled) Heading(flow, sheet.Title, lead + FirstBlock(r, chart, room));
+        flow.Paragraph(line, Regular, 8.5f, Ink2);
         foreach (var w in r.Warnings) flow.Paragraph(w, Regular, 8.5f, Warn);
         flow.Space(8);
 
-        var drawn = (r.Rows.Count > 0 || r.Totals is not null) && Chart(flow, r, chart);
+        var drawn = (r.Rows.Count > 0 || r.Totals is not null) && Chart(flow, r, chart, room);
         if (drawn) flow.Space(12);
         // any result but a single value's tiles lists its rows under its chart
         if (!(drawn && TilesOnly(r, chart))) Table(flow, r);
@@ -298,11 +314,12 @@ public static class ReportPdf
 
     // ------------------------------------------------------------------------------------------------ charts
 
-    private static bool Chart(PdfFlow flow, QueryResult r, string chart) => chart switch
+    /// <summary>Draws the chart within <paramref name="room"/> points of height (its legend included) where it can grow.</summary>
+    private static bool Chart(PdfFlow flow, QueryResult r, string chart, float room) => chart switch
     {
         "kpi" => Tiles(flow, r, gauge: false),
         "gauge" => Tiles(flow, r, gauge: true),
-        "bar" or "hbar" or "stacked" or "line" or "area" => Cartesian(flow, r, chart),
+        "bar" or "hbar" or "stacked" or "line" or "area" => Cartesian(flow, r, chart, room),
         "pie" or "donut" => Pie(flow, r, donut: chart == "donut"),
         "funnel" => Funnel(flow, r),
         _ => false,
@@ -467,7 +484,7 @@ public static class ReportPdf
         }
     }
 
-    private static bool Cartesian(PdfFlow flow, QueryResult r, string type)
+    private static bool Cartesian(PdfFlow flow, QueryResult r, string type, float room)
     {
         var line = type is "line" or "area";
         if (Plot(r, line) is not { } plot || plot.Categories.Count == 0) return false;
@@ -478,7 +495,9 @@ public static class ReportPdf
         var n = cats.Count;
         var legend = series.Count > 1 ? series.Select(s => (s.Name, s.Color)).ToList() : new List<(string Name, PdfColor Color)>();
         var legendHeight = legend.Count > 0 ? Legend(null, legend, flow.Left, flow.Right, 0) + 6 : 0;
-        var height = horizontal ? Math.Clamp(n * 15f + 36, 140, 560) : ChartHeight;
+        // within the room a page leaves it (never less than a column chart's height: on a page of its own it still fits); many
+        // groups then get thinner bars, their names every other one or so (the table under the chart lists them all)
+        var height = Math.Max(60, Math.Min(horizontal ? HbarHeight(n) : ChartHeight, Math.Max(room, ChartHeight) - legendHeight));
         flow.Need(height + legendHeight);
         var page = flow.Page;
         if (legend.Count > 0) Legend(page, legend, flow.Left, flow.Right, flow.Y);
