@@ -1,17 +1,22 @@
 import { COPY } from "@/content/copy";
 import { STORY } from "@/content/story";
-import { getStoryPhotos } from "@/lib/data";
+import { getItems, getPosts, getStoryPhotos, getWorks } from "@/lib/data";
 import type { Lang } from "@/lib/i18n";
 import { Intro } from "@/components/fx/intro";
 import { Typewriter } from "@/components/fx/typewriter";
 import { Book } from "@/components/fx/book";
 import { Journey } from "@/components/fx/journey";
 import { teaserBook } from "@/components/story/book-pages";
+import { HomeCall, HomeEvents, HomeServices, HomeShelf, HomeShop } from "@/components/home/sections";
 
 export async function HomePage({ lang }: { lang: Lang }) {
   const c = COPY[lang];
   const s = STORY[lang];
-  const photos = await getStoryPhotos();
+  const [photos, works, items, posts] = await Promise.all([getStoryPhotos(), getWorks(), getItems(), getPosts()]);
+  // the chapters after the effects are numbered as printed: an empty one takes no number
+  const chapters = [true, works.length > 0, items.some((i) => i.kind !== "service"), posts.length > 0];
+  const of = chapters.filter(Boolean).length;
+  const no = (i: number) => chapters.slice(0, i + 1).filter(Boolean).length;
   return (
     <>
       <Intro label={c.common.skip} alt={c.brand} />
@@ -36,6 +41,11 @@ export async function HomePage({ lang }: { lang: Lang }) {
         ]}
       />
       <Book lang={lang} pages={teaserBook(lang, photos)} hint={c.about.bookHint} label={c.about.cover} />
+      <HomeServices lang={lang} n={no(0)} of={of} />
+      <HomeShelf lang={lang} n={no(1)} of={of} works={works} />
+      <HomeShop lang={lang} n={no(2)} of={of} items={items} />
+      <HomeEvents lang={lang} n={no(3)} of={of} posts={posts} />
+      <HomeCall lang={lang} />
     </>
   );
 }

@@ -1,7 +1,196 @@
 /*
- * Sinanegar — styles of one area of the public site (home). Imported by globals.css; use the tokens and the shared
- * classes defined there, and add here only what this area needs. Logical properties only (the site is RTL in
- * Persian and LTR in English).
+ * Sinanegar — the chapters of the home page after the effects, and the About page. Imported by globals.css; built
+ * with its tokens and shared classes. Logical properties only (RTL in Persian, LTR in English).
  */
 @layer components {
+  /* a chapter: its title stays on one side while its matter runs down the other */
+  .home-split {
+    display: grid;
+    gap: 2.5rem;
+    padding-block-start: clamp(2.2rem, 5vw, 4rem);
+  }
+  .home-split > header {
+    display: grid;
+    gap: 1.5rem;
+    justify-items: start;
+  }
+  @media (min-width: 60rem) {
+    .home-split {
+      grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+      gap: 5rem;
+      align-items: start;
+    }
+    .home-split > header {
+      position: sticky;
+      inset-block-start: calc(var(--head) + 2.5rem);
+    }
+  }
+  /* a chapter's title with its way onward on the same line */
+  .home-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 1.5rem 2.5rem;
+    padding-block: clamp(2.2rem, 5vw, 4rem) clamp(2rem, 4vw, 3.2rem);
+  }
+  .home-row .t-lede {
+    margin-block-start: 0.9rem;
+    max-width: 38rem;
+  }
+  .home-note {
+    margin-block-start: 1rem;
+    color: var(--color-muted);
+  }
+
+  /* the shelf: room above for a spine that is pulled out, and books that fill the board on a desk */
+  .home-shelf {
+    padding-block-start: 1.4rem;
+  }
+  .home-shelf .spine {
+    width: var(--w, 3.1rem);
+  }
+  .home-shelf .spine[data-edge] {
+    box-shadow: inset 0 0 0 1px var(--color-ash);
+  }
+  .home-shelf .spine:focus-visible {
+    transform: translateY(-0.9rem);
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+  @media (min-width: 60rem) {
+    .home-shelf .spine {
+      flex: 1 1 var(--w, 3.1rem);
+      max-width: calc(var(--w, 3.1rem) * 1.7);
+      font-size: 1.22rem;
+    }
+  }
+
+  /* the shop window */
+  .home-window .card > .t-type {
+    margin-block-end: -0.4rem;
+  }
+
+  /* «رویدادها»: the newest set large, the rest as lines of a journal */
+  .home-events {
+    display: grid;
+    gap: 3rem;
+  }
+  @media (min-width: 60rem) {
+    .home-events {
+      grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+      gap: 4.5rem;
+      align-items: start;
+    }
+    .home-events--one {
+      grid-template-columns: minmax(0, 46rem);
+    }
+  }
+  .home-lead {
+    display: grid;
+    gap: 0.9rem;
+    justify-items: start;
+  }
+  .home-lead .crop {
+    display: block;
+    width: 100%;
+    margin-block-end: 0.6rem;
+  }
+  .home-lead .pic img {
+    transition: transform 0.9s var(--ease-page);
+  }
+  .home-lead:hover .pic img {
+    transform: scale(1.03);
+  }
+  .home-lead .t-head {
+    transition: color 0.25s;
+  }
+  .home-lead:hover .t-head {
+    color: var(--color-accent-deep);
+  }
+  .home-lead .t-lede {
+    font-size: clamp(1.3rem, 1.6vw, 1.5rem);
+  }
+  .home-news > li > a {
+    grid-template-columns: 2.6rem 1fr;
+  }
+  .home-news .meta {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .home-news h3 {
+    grid-column: 2;
+  }
+
+  /* the last word, in ink */
+  .home-call {
+    text-align: center;
+  }
+  .home-call .t-type {
+    color: var(--color-ash);
+  }
+  .home-call .t-display {
+    margin-block: 1.4rem 1.5rem;
+  }
+  .home-call .t-lede {
+    color: var(--color-fog);
+    margin-inline: auto;
+    max-width: 38rem;
+  }
+  .home-call-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.9rem;
+    margin-block-start: 2.4rem;
+  }
+
+  /* ───────── About ───────── */
+  .about-hero {
+    position: relative;
+    padding-block: clamp(2.5rem, 6vw, 5rem) clamp(3rem, 6vw, 5rem);
+    text-align: center;
+    /* the reed pen reaches beyond the mark while it writes; it must not widen a phone's page */
+    overflow-x: clip;
+  }
+  .about-hero .corners {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    font-family: var(--type-stack);
+    font-size: var(--fs-type);
+    color: var(--color-muted);
+  }
+  .about-hero .lw {
+    width: min(64vw, 23rem);
+    margin: clamp(1.5rem, 4vw, 3rem) auto clamp(1.6rem, 3vw, 2.4rem);
+  }
+  .about-hero .t-lede {
+    margin: 1.2rem auto 0;
+    max-width: 36rem;
+  }
+  .about-motto {
+    display: inline-grid;
+    gap: 0.3rem;
+    margin-block-start: clamp(2rem, 4vw, 3rem);
+    padding: 0.9rem 2.2rem 1.1rem;
+    border-block: 1px solid var(--color-line);
+  }
+  .about-motto q {
+    quotes: none;
+    font-size: clamp(1.6rem, 2.6vw, 2.2rem);
+    font-weight: 600;
+    line-height: 1.5;
+  }
+  .about-motto span {
+    font-family: var(--type-stack);
+    font-size: var(--fs-type);
+    color: var(--color-muted);
+  }
+  .about-frames-head {
+    padding-block: clamp(2.2rem, 5vw, 4rem) clamp(2rem, 4vw, 3.2rem);
+  }
+  .about-frames .figure {
+    background: var(--color-paper);
+  }
 }

@@ -518,6 +518,42 @@ html[lang="en"] {
   .head-cta {
     display: none;
   }
+  /* a phone's width holds the mark, the name and four small tools — just */
+  @media (max-width: 30rem) {
+    .site-head .row {
+      gap: 0.5rem;
+    }
+    .brand {
+      gap: 0.5rem;
+    }
+    .brand img {
+      width: 2.4rem;
+    }
+    .brand span {
+      font-size: 1.28rem;
+    }
+    html[lang="en"] .brand span {
+      font-size: 1.1rem;
+    }
+    .head-tools {
+      gap: 0.1rem;
+    }
+    .head-tools .icon-btn {
+      width: 2.4rem;
+    }
+  }
+  /* on the narrowest screens the other language is reached from the menu */
+  @media (max-width: 23.5rem) {
+    .head-tools > a[lang] {
+      display: none;
+    }
+    .brand span {
+      font-size: 1.16rem;
+    }
+    html[lang="en"] .brand span {
+      font-size: 0.92rem;
+    }
+  }
   @media (min-width: 72rem) {
     .nav {
       display: flex;
@@ -958,6 +994,13 @@ html[lang="en"] {
   }
   .card .price .quote {
     color: var(--color-muted);
+  }
+  /* in the narrow columns of a phone the struck price takes a line of its own */
+  @media (max-width: 40rem) {
+    .card .price s {
+      display: block;
+      margin: 0;
+    }
   }
 
   /* an index line: title ………… meta */
@@ -1406,7 +1449,7 @@ html[lang="en"] {
     display: flex;
     align-items: center;
     justify-content: flex-start;
-    padding-block: 1rem;
+    padding: 1.7rem 0 0.9rem;
     background: var(--bg, var(--color-ink));
     color: var(--fg, #fff);
     writing-mode: vertical-rl;
@@ -1425,6 +1468,13 @@ html[lang="en"] {
     top: 0.55rem;
     height: 2px;
     background: var(--band, var(--color-accent));
+  }
+  /* a Persian spine reads downwards with the heads of its letters toward the front cover (the mirror of a Latin one) */
+  [dir="rtl"] .spine {
+    justify-content: flex-end;
+  }
+  [dir="rtl"] .spine span {
+    transform: rotate(180deg);
   }
   .spine:hover {
     transform: translateY(-0.9rem);
