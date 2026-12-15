@@ -1,6 +1,6 @@
 /* ======================================================================== */
 /*  The Pro layer: seal, hallmark, jewel-box frame, arch doorway, the        */
-/*  12-digit code field and the membership steps (src/components/pro/*,      */
+/*  4-digit code field and the membership steps (src/components/pro/*,       */
 /*  src/components/ui/{lux-frame,arch-door}.tsx). Components layer, so       */
 /*  utilities on the same element win. Motion stops with reduced motion      */
 /*  (the global rules in globals.css).                                       */
@@ -359,6 +359,7 @@
   }
 
   /* ------------------------------------------------- the code field */
+  /* one group of four cells for a code of now, three groups of four for an older 12-digit code (code-input.tsx) */
   .code-form {
     --cell-ground: rgb(255 255 255 / 0.9);
     --cell-line: rgb(140 129 120 / 0.75);
@@ -436,9 +437,18 @@
     cursor: default;
   }
   .code-cells {
+    --code-gap: clamp(0.3rem, 1.6vw, 0.6rem);
     display: flex;
     align-items: center;
-    gap: clamp(0.3rem, 1.6vw, 0.6rem);
+    gap: var(--code-gap);
+  }
+  /* a 4-digit code: its one group centred and exactly as wide as each of the three groups of an older code (four gaps
+     and two hairlines between those), so the cells keep their size when a fifth digit opens the other two groups */
+  .code-cells[data-cells="4"] {
+    justify-content: center;
+  }
+  .code-cells[data-cells="4"] .code-group {
+    flex: 0 0 calc((100% - 4 * var(--code-gap) - 2px) / 3);
   }
   .code-group {
     position: relative;

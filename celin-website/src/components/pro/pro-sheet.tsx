@@ -18,7 +18,7 @@ import { ProSteps } from "@/components/pro/steps";
  * The membership sheet, mounted once per page: «ورود با کد» (a membership or a Pro code) | «درخواست عضویت».
  * Opened with openProSheet().
  * The private salon: an espresso panel, the PRO hallmark under an arcade of champagne hairlines, then the
- * 12-digit code in its cells — or the way to membership with its four steps. The hallmark turns and glows
+ * 4-digit code in its cells — or the way to membership with its four steps. The hallmark turns and glows
  * when a code is accepted, then the sheet closes and the prices fade in.
  */
 export function ProSheet({ lang }: { lang: Lang }) {
