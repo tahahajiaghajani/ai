@@ -108,7 +108,8 @@ async function codeFiller(userId: string): Promise<(body: string, lang: Lang, me
       const state = row ? codeState(row) : null;
       const code = row && row.user_id === userId && (state === "active" || state === "issued") ? revealCode(row) : "";
       if (!code) return NOT_ACTIVE[lang];
-      // inside Persian text the digit groups would be laid out right-to-left; a leading LRM keeps their order
+      // inside Persian text the digit groups of an older 12-digit code would be laid out right-to-left; a leading LRM
+      // keeps their order (harmless before a 4-digit code)
       return lang === "fa" ? `\u200e${code}` : code;
     });
     // a message stored with the date as text: that line follows the code row now too (renewed, revoked, extended)

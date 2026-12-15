@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { requireAdminPage } from "@/lib/admin-auth";
 import { listCodes, listRequests, type CodeListRow, type RequestRow } from "@/lib/members";
+import { codeMask } from "@/lib/pro";
 import { getSettings } from "@/lib/settings";
 import { env } from "@/lib/env";
 import { formatDate, formatPhone, num } from "@/lib/format";
@@ -186,7 +187,7 @@ function Codes({ codes, defaultDays }: { codes: CodeListRow[]; defaultDays: numb
                 </span>
               </div>
               <span className="text-xs text-muted">
-                <span className="ltr font-mono tabular-nums">•••• •••• {c.hint}</span>
+                <span className="ltr font-mono tabular-nums">{codeMask(c.hint)}</span>
               </span>
               <span className="hidden lg:block">
                 <ProBadge state={c.state} />

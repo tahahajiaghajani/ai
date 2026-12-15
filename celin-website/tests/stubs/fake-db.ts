@@ -1,10 +1,10 @@
 /**
  * A tiny in-memory stand-in for the Supabase client: enough of the query builder (select / insert / update /
- * delete with eq, is, in, contains, or(role.eq.x), order (one or more columns), limit, range, maybeSingle, single,
- * select-after-write, upsert) and rpc for the server code under test. Unknown columns in a write fail like PostgREST
- * (PGRST204) when the table declares its columns, so "before the migration" paths can be tested too. Like hosted
- * Supabase (PostgREST max-rows), a read returns at most `maxRows` rows per request, silently — code that may read
- * more pages with range (src/lib/db.ts allRows).
+ * delete with eq, is, in, gte, contains, or(role.eq.x), order (one or more columns), limit, range, maybeSingle, single,
+ * select-after-write, upsert), optional unique indexes and rpc for the server code under test. Unknown columns in a
+ * write fail like PostgREST (PGRST204) when the table declares its columns, so "before the migration" paths can be
+ * tested too. Like hosted Supabase (PostgREST max-rows), a read returns at most `maxRows` rows per request, silently —
+ * code that may read more pages with range (src/lib/db.ts allRows).
  */
 type Row = Record<string, unknown>;
 type Filter = (r: Row) => boolean;
@@ -18,6 +18,11 @@ export class FakeDb {
   /** how many reads each table answered (to see that a long list was read page by page) */
   reads: Record<string, number> = {};
   columns: Record<string, string[]> = {};
+  /**
+   * Unique indexes by table, optionally partial (`where`): an insert whose columns equal those of a row already there
+   * (both kept by `where`) fails like Postgres (23505).
+   */
+  uniques: Record<string, { name: string; cols: string[]; where?: (r: Row) => boolean }[]> = {};
   rpcs: Record<string, (args: Record<string, unknown>) => { data: unknown; error: { message: string; code?: string } | null }> = {};
   calls: { table: string; op: string; values?: Row }[] = [];
   /** objects removed from storage (bucket/path) */
@@ -106,6 +111,15 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
     this.filters.push((r) => Number(value(r, col)) <= v);
     return this;
   }
+  /** at or after: numbers, or timestamps written as ISO strings (null never matches, as in SQL) */
+  gte(col: string, v: number | string) {
+    this.filters.push((r) => {
+      const x = value(r, col);
+      if (x === null || x === undefined) return false;
+      return typeof v === "number" ? Number(x) >= v : Date.parse(String(x)) >= Date.parse(v);
+    });
+    return this;
+  }
   is(col: string, v: unknown) {
     this.filters.push((r) => (r[col] ?? null) === v);
     return this;
@@ -170,6 +184,9 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
       for (const v of list) {
         const bad = this.unknownColumn(v);
         if (bad) return { data: null, error: { message: `Could not find the '${bad}' column`, code: "PGRST204" } };
+        const keeps = (u: { where?: (r: Row) => boolean }, r: Row) => !u.where || u.where(r);
+        const clash = (this.db.uniques[this.name] ?? []).find((u) => keeps(u, v) && t.some((r) => keeps(u, r) && u.cols.every((c) => (r[c] ?? null) === (v[c] ?? null))));
+        if (clash) return { data: null, error: { message: `duplicate key value violates unique constraint "${clash.name}"`, code: "23505" } };
       }
       rows = list.map((v) => ({ id: crypto.randomUUID(), ...v }));
       t.push(...rows);

@@ -23,7 +23,7 @@ export interface MemberRow extends Account {
   has_password: boolean;
   /** "" when Users → «مدیر کردن» may make this account admin, otherwise why not (promotionBlock) */
   promote_block: string;
-  /** the membership code */
+  /** the membership code (`hint`: its last digits, shown with codeMask) */
   pro: { state: CodeState | "none"; expires_at: string | null; code_id: string | null; hint: string };
   /** which prices: members' (an active code) or Pro (pro_at) — src/lib/pricing.ts */
   level: "member" | "pro" | null;
@@ -141,7 +141,8 @@ async function deliverCode(user: Pick<Account, "id" | "name" | "phone" | "email"
   const mark = codeMark(issued.id);
   const s = await getSettings();
   const site = env.siteUrl.replace(/^https?:\/\//, "");
-  // inside Persian text the digit groups of "1234 5678 9012" would be laid out right-to-left; a leading LRM keeps their order
+  // inside Persian text the digit groups of an older code ("1234 5678 9012") would be laid out right-to-left; a leading
+  // LRM keeps their order (harmless before a 4-digit code)
   const faCode = `\u200e${code}`;
   if (reason === "pro" || reason === "pro-new") return deliverProCode(user, issued, s, faCode, mark, site, reason === "pro");
   // «اعتبار تا …» is drawn from the code row when the message is read (renewals, revokes and new expiries change it)

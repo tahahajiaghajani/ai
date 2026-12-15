@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import { requireAdminPage } from "@/lib/admin-auth";
 import { listMembers } from "@/lib/members";
 import { listOrders } from "@/lib/orders";
+import { codeMask } from "@/lib/pro";
 import { getSettings } from "@/lib/settings";
 import { env } from "@/lib/env";
 import { formatDate, formatPhone, formatPrice, num } from "@/lib/format";
@@ -94,7 +95,7 @@ export default async function UserPage({ params }: { params: Promise<{ id: strin
                 <ProBadge state={m.pro.state} />
                 {m.pro.hint && (
                   <span className="text-xs text-muted">
-                    <span className="ltr font-mono tabular-nums">•••• •••• {m.pro.hint}</span>
+                    <span className="ltr font-mono tabular-nums">{codeMask(m.pro.hint)}</span>
                   </span>
                 )}
               </div>

@@ -56,7 +56,7 @@ const MSG = {
   saved: { fa: "ذخیره شد.", en: "Saved." },
   passwordChanged: { fa: "رمز عبور ذخیره شد.", en: "Your password has been saved." },
   currentWrong: { fa: "رمز فعلی درست نیست.", en: "The current password is not correct." },
-  codeBad: { fa: "این کد معتبر نیست. کد ۱۲ رقمی را همان‌طور که دریافت کرده‌اید وارد کنید.", en: "This code is not valid. Enter the 12-digit code exactly as you received it." },
+  codeBad: { fa: "این کد معتبر نیست. کد ۴ رقمی را همان‌طور که دریافت کرده‌اید وارد کنید.", en: "This code is not valid. Enter the 4-digit code exactly as you received it." },
   codeRevoked: { fa: "این کد دیگر فعال نیست؛ برای کد تازه با فروشگاه تماس بگیرید.", en: "This code is no longer active — contact the store for a new one." },
   codeExpired: { fa: "اعتبار این کد به پایان رسیده است؛ برای تمدید با فروشگاه تماس بگیرید.", en: "This code has expired — contact the store to renew it." },
   codeOther: { fa: "این کد متعلق به حساب دیگری است. اگر حساب دیگری دارید، از این حساب خارج شوید و با کد وارد شوید.", en: "This code belongs to another account. Sign out first and sign in with the code." },
@@ -187,8 +187,10 @@ export async function signIn(input: Record<string, unknown>): Promise<Result<{ n
 }
 
 /**
- * Enters a membership or Pro code. Signed in: unlocks stock and prices on this account (the code must be its own).
- * Signed out: the code also signs its account in — the way in for accounts the admin created without a password.
+ * Enters a membership or Pro code (4 digits, or an older 12-digit one). Signed in: unlocks stock and prices on this
+ * account (the code must be its own). Signed out: the code also signs its account in — the way in for accounts the
+ * admin created without a password (the owner's choice: the code alone, no phone number). Four digits can be
+ * guessed, so attempts are limited per IP (10 in 15 minutes, 30 a day) and from everywhere together (60 a minute).
  */
 export async function enterCode(input: Record<string, unknown>): Promise<Result<{ next: string; signedIn: boolean }>> {
   const lang = langOf(input.lang);
@@ -199,7 +201,7 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
     return { ok: false, error: MSG.soon[lang] };
   }
   const ip = await ipKey();
-  if (!(await allow(`code:${ip}`, 900, 10)) || !(await allow("code:global", 60, 120))) return { ok: false, error: MSG.rate[lang] };
+  if (!(await allow(`code:${ip}`, 900, 10)) || !(await allow(`code-day:${ip}`, 86400, 30)) || !(await allow("code:global", 60, 60))) return { ok: false, error: MSG.rate[lang] };
   if (!norm) return { ok: false, error: MSG.codeBad[lang], field: "code" };
   let row;
   try {
