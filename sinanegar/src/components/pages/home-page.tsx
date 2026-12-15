@@ -1,5 +1,6 @@
 import { COPY } from "@/content/copy";
 import { STORY } from "@/content/story";
+import { getStoryPhotos } from "@/lib/data";
 import type { Lang } from "@/lib/i18n";
 import { Intro } from "@/components/fx/intro";
 import { Typewriter } from "@/components/fx/typewriter";
@@ -10,6 +11,7 @@ import { teaserBook } from "@/components/story/book-pages";
 export async function HomePage({ lang }: { lang: Lang }) {
   const c = COPY[lang];
   const s = STORY[lang];
+  const photos = await getStoryPhotos();
   return (
     <>
       <Intro label={c.common.skip} alt={c.brand} />
@@ -33,7 +35,7 @@ export async function HomePage({ lang }: { lang: Lang }) {
           { label: c.nav.collaborate, path: "/collaborate", line: true },
         ]}
       />
-      <Book lang={lang} pages={teaserBook(lang)} hint={c.about.bookHint} label={c.about.cover} />
+      <Book lang={lang} pages={teaserBook(lang, photos)} hint={c.about.bookHint} label={c.about.cover} />
     </>
   );
 }

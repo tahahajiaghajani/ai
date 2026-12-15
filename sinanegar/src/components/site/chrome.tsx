@@ -14,7 +14,7 @@ export function SiteChrome({ lang, children }: { lang: Lang; children: ReactNode
       <a href="#main" className="sr">
         {lang === "fa" ? "پرش به متن" : "Skip to content"}
       </a>
-      <Header lang={lang} items={navItems(lang)} labels={{ brand: c.brand, menu: c.nav.menu, close: c.nav.close, cart: c.nav.cart, other: c.nav.other, track: c.nav.track }} />
+      <Header lang={lang} items={navItems(lang)} labels={{ brand: c.brand, menu: c.nav.menu, close: c.nav.close, cart: c.nav.cart, other: c.nav.other, track: c.nav.track, login: c.nav.login, library: c.nav.library }} />
       <main id="main">{children}</main>
       <Footer lang={lang} />
       <SmoothScroll />

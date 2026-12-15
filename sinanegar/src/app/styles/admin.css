@@ -1,0 +1,7 @@
+/*
+ * Sinanegar — the admin panel. Imported only by the panel's own root layout, after globals.css (so the tokens and
+ * the shared classes are there). The panel speaks Persian and is set in Vazirmatn; it is a working tool: calm,
+ * dense enough, and never decorated with the public site's effects.
+ */
+@layer components {
+}

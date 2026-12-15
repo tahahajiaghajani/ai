@@ -4,11 +4,23 @@ import type { L } from "@/lib/i18n";
 export type Pic = { src: string; srcset: string; w: number; h: number; blur?: string | null; id?: string };
 export type FileRef = { id: string; url: string; name: string; size: number };
 
-export const SPEC_KEYS = ["author", "translator", "editor", "publisher", "edition", "year", "pages", "format", "binding", "printRun", "isbn", "language"] as const;
+export const SPEC_KEYS = ["author", "translator", "editor", "narrator", "publisher", "edition", "year", "pages", "duration", "format", "binding", "printRun", "isbn", "language"] as const;
 export type SpecKey = (typeof SPEC_KEYS)[number];
 export type Specs = Partial<Record<SpecKey, string>>;
 
-export type ItemKind = "book" | "service";
+/** what the shop carries: a printed book, four kinds of digital work, and services to order */
+export const ITEM_KINDS = ["book", "audio", "podcast", "ebook", "digital", "service"] as const;
+export type ItemKind = (typeof ITEM_KINDS)[number];
+export const DIGITAL_KINDS: readonly ItemKind[] = ["audio", "podcast", "ebook", "digital"];
+/** a digital work is read or heard on the site by the members it has been opened for */
+export const isDigital = (kind: string): boolean => (DIGITAL_KINDS as readonly string[]).includes(kind);
+
+/** one part of a digital work: a chapter or episode to hear, a file to open, or pages to read on the site */
+export const PART_KINDS = ["audio", "file", "text"] as const;
+export type PartKind = (typeof PART_KINDS)[number];
+/** what anyone may know about a part (never where its bytes are) */
+export type PartInfo = { id: string; kind: PartKind; title: L; seconds: number; size: number; ext: string; sample: boolean };
+
 export type Item = {
   id: string;
   kind: ItemKind;
@@ -17,7 +29,7 @@ export type Item = {
   byline: L;
   summary: L;
   body: L;
-  /** toman; null = quoted after review */
+  /** toman; null = quoted after review; 0 = free */
   price: number | null;
   oldPrice: number | null;
   /** false only when stock is tracked and has run out (the count itself never leaves the server) */
@@ -26,10 +38,12 @@ export type Item = {
   cover: Pic | null;
   gallery: Pic[];
   featured: boolean;
+  /** the parts of a digital work, in order (empty for books and services) */
+  parts: PartInfo[];
   demo?: boolean;
 };
 
-export const WORK_TYPES = ["book", "article", "audio", "ebook", "library"] as const;
+export const WORK_TYPES = ["book", "article", "audio", "podcast", "ebook", "library"] as const;
 export type WorkType = (typeof WORK_TYPES)[number];
 export type Work = {
   id: string;
@@ -78,6 +92,9 @@ export type Contact = {
 };
 
 export type GalleryPhoto = { pic: Pic; caption: L };
+
+/** a signed-in member, as the pages may know them */
+export type Member = { id: string; name: string; phone: string; email: string };
 
 export const ORDER_STATUSES = ["new", "confirmed", "processing", "sent", "done", "cancelled"] as const;
 export type OrderStatus = (typeof ORDER_STATUSES)[number];

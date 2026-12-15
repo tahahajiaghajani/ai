@@ -9,8 +9,9 @@ import { env } from "@/lib/env";
  * - `db` (default): a bytea column in the same Postgres — nothing else to configure, moves with a plain dump;
  * - `fs`: files under MEDIA_DIR, for a self-hosted copy with a disk.
  * The site always serves them from its own origin (/media/…), so pages never point at a storage vendor.
- * Keys: `i/<media id>/<width>.<ext>` pictures · `f/<media id>/<name>` public files · `p/<media id>/<name>`
- * private attachments (only the panel reads them).
+ * Keys: `i/<media id>/<width>.<ext>` pictures · `f/<media id>/<name>` public files · `p/<id>/<name>` private
+ * files: attachments of requests (only the panel reads them) and, while no vault is configured, the small files
+ * of digital works (src/lib/vault.ts).
  */
 export type Stored = { bytes: Buffer; mime: string };
 
@@ -28,6 +29,9 @@ const MIME: Record<string, string> = {
   txt: "text/plain; charset=utf-8",
   zip: "application/zip",
   mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  m4b: "audio/mp4",
+  ogg: "audio/ogg",
   epub: "application/epub+zip",
 };
 

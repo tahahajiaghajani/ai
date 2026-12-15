@@ -11,10 +11,12 @@ const securityHeaders = [
   { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
   // HTTPS only from the first visit on (Vercel adds it too; a self-hosted copy needs it from here)
   { key: "Strict-Transport-Security", value: "max-age=31536000" },
-  // no plugins, no <base> tricks, not framed by other sites, forms post only here (scripts stay as they are:
-  // the static pages carry one small inline boot script)
-  { key: "Content-Security-Policy", value: "object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'" },
 ];
+
+// no plugins, no <base> tricks, not framed by other sites, forms post only here (scripts stay as they are: the
+// static pages carry one small inline boot script). Not sent with the files themselves (/media, /api/part): a
+// PDF there is shown by the browser's own viewer, which «object-src 'none'» would stop in some browsers.
+const pagePolicy = [{ key: "Content-Security-Policy", value: "object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'" }];
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
@@ -25,12 +27,14 @@ const nextConfig: NextConfig = {
   reactStrictMode: true,
   experimental: {
     globalNotFound: true,
-    // a collaboration request may carry one attachment (4 MB at most; Vercel's own ceiling is 4.5 MB)
+    // a collaboration request may carry one attachment (4 MB at most; Vercel's own ceiling is 4.5 MB); the large
+    // files of digital works never pass through an action — the browser sends them straight to the vault
     serverActions: { bodySizeLimit: "5mb" },
   },
   async headers() {
     return [
       { source: "/:path*", headers: securityHeaders },
+      { source: "/((?!media/|api/part/|admin/files/).*)", headers: pagePolicy },
       // the brand's own photographs: a changed picture gets a new file name
       { source: "/photos/:path*", headers: [{ key: "Cache-Control", value: "public, max-age=2592000, stale-while-revalidate=31536000" }] },
       // the logo files keep their names when redrawn: a day in the browser, then revalidated

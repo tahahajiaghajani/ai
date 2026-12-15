@@ -1,5 +1,9 @@
 @import "tailwindcss";
 @import "./fx.css";
+@import "./styles/shop.css";
+@import "./styles/content.css";
+@import "./styles/forms.css";
+@import "./styles/member.css";
 
 /*
  * Sinanegar — the brand in CSS. White paper dominates; ink black and a ladder of greys carry the text; one
@@ -479,6 +483,10 @@ html[lang="en"] {
     color: var(--color-ink);
     font-family: var(--type-stack);
     font-size: 0.82rem;
+  }
+  /* the reader icon of a signed-in member */
+  .icon-btn[data-on] {
+    color: var(--color-accent-deep);
   }
   .icon-btn:hover {
     background: var(--color-mist);

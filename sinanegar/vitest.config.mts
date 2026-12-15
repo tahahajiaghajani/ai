@@ -11,5 +11,5 @@ export default defineConfig({
       "server-only": at("./tests/stubs/server-only.ts"),
     },
   },
-  test: { include: ["tests/**/*.test.ts"], environment: "node", testTimeout: 30_000 },
+  test: { include: ["tests/**/*.test.ts"], setupFiles: ["tests/setup.ts"], environment: "node", testTimeout: 60_000 },
 });

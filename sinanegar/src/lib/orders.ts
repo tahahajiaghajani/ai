@@ -5,12 +5,14 @@ import { randomCode } from "@/lib/crypto";
 import { env } from "@/lib/env";
 import { faNum, grouped, type Lang } from "@/lib/i18n";
 import { isUuid } from "@/lib/media";
-import { ORDER_STATUSES, type OrderLine, type OrderStatus, type Result } from "@/lib/types";
+import { isDigital, ORDER_STATUSES, type OrderLine, type OrderStatus, type Result } from "@/lib/types";
 
 /**
  * Orders are registered, not paid: the visitor fills a basket, leaves a name and a phone number, and the manager
  * calls back. Prices and stock are read from the database at that moment — nothing the browser sends about them
  * is believed — and stock (where counted) is taken inside the same transaction.
+ * A digital work is ordered once and only by a signed-in member: the order carries the member, and when the
+ * manager has settled it the work is opened in that member's library (src/lib/access.ts).
  */
 export type Order = {
   id: string;
@@ -27,11 +29,13 @@ export type Order = {
   quoted: number;
   lang: Lang;
   adminNote: string;
+  /** the member who placed it while signed in; null for a guest */
+  memberId: string | null;
   createdAt: string;
   updatedAt: string;
 };
 
-export type OrderInput = { lines: { id: string; qty: number }[]; name: string; phone: string; email: string; address: string; postal: string; note: string; lang: Lang };
+export type OrderInput = { lines: { id: string; qty: number }[]; name: string; phone: string; email: string; address: string; postal: string; note: string; lang: Lang; memberId?: string | null };
 
 function toOrder(r: Row): Order {
   return {
@@ -49,6 +53,7 @@ function toOrder(r: Row): Order {
     quoted: Number(r.quoted),
     lang: r.lang === "en" ? "en" : "fa",
     adminNote: String(r.admin_note),
+    memberId: r.member_id ? String(r.member_id) : null,
     createdAt: iso(r.created_at),
     updatedAt: iso(r.updated_at),
   };
@@ -75,8 +80,17 @@ export async function placeOrder(input: OrderInput): Promise<Result<{ code: stri
       const lines: OrderLine[] = [];
       let total = 0;
       let quoted = 0;
+      const member = isUuid(input.memberId) ? input.memberId : null;
+      const digital = rows.filter((r) => isDigital(String(r.kind)));
+      if (digital.length && !member) return { ok: false as const, error: fa ? "برای سفارش اثر دیجیتال، نخست وارد شوید یا عضو شوید تا اثر در کتابخانۀ شما باز شود." : "To order a digital work, please sign in or join first, so it can be opened in your library." };
+      if (digital.length) {
+        const owned = await t.query<{ item_id: string }>("select item_id from sinanegar_access where member_id = $1 and item_id = any($2::uuid[])", [member, digital.map((r) => r.id)]);
+        const hit = digital.find((r) => owned.some((x) => String(x.item_id) === String(r.id)));
+        if (hit) return { ok: false as const, error: fa ? `«${hit.title_fa}» هم‌اکنون در کتابخانۀ شماست؛ آن را از سبد بردارید.` : `“${hit.title_en || hit.title_fa}” is already in your library; please remove it from the basket.` };
+      }
       for (const r of rows) {
-        const qty = wanted.get(String(r.id))!;
+        // a digital work is one copy, whatever the browser asked for
+        const qty = isDigital(String(r.kind)) ? 1 : wanted.get(String(r.id))!;
         const title = { fa: String(r.title_fa), en: String(r.title_en || "") };
         if (r.stock != null && Number(r.stock) < qty) {
           const left = Number(r.stock);
@@ -97,9 +111,9 @@ export async function placeOrder(input: OrderInput): Promise<Result<{ code: stri
       for (let attempt = 0; attempt < 6; attempt++) {
         const code = `SN-${randomCode(6)}`;
         const ins = await t.query(
-          `insert into sinanegar_orders (code, name, phone, email, address, postal, note, lines, total, quoted, lang)
-           values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11) on conflict (code) do nothing returning *`,
-          [code, input.name, input.phone, input.email, input.address, input.postal, input.note, JSON.stringify(lines), total, quoted, input.lang],
+          `insert into sinanegar_orders (code, name, phone, email, address, postal, note, lines, total, quoted, lang, member_id)
+           values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12) on conflict (code) do nothing returning *`,
+          [code, input.name, input.phone, input.email, input.address, input.postal, input.note, JSON.stringify(lines), total, quoted, input.lang, member],
         );
         if (ins[0]) return { ok: true as const, code, order: toOrder(ins[0]) };
       }
@@ -122,11 +136,20 @@ export async function traceOrder(code: string, phone: string): Promise<OrderTrac
   return { code: o.code, status: o.status, createdAt: o.createdAt, lines: o.lines, total: o.total, quoted: o.quoted };
 }
 
+/** the customer's own orders, newest first (for «حساب من») */
+export async function memberOrders(memberId: string): Promise<OrderTrace[]> {
+  if (!isUuid(memberId)) return [];
+  const d = await db();
+  const rows = await d.query("select * from sinanegar_orders where member_id = $1 order by created_at desc limit 100", [memberId]);
+  return rows.map(toOrder).map((o) => ({ code: o.code, status: o.status, createdAt: o.createdAt, lines: o.lines, total: o.total, quoted: o.quoted }));
+}
+
 export function orderMessage(o: Order): string {
   const out = [`🧾 سفارش تازه — ${o.code}`, `نام: ${o.name}`, `تلفن: ${o.phone}`];
   if (o.email) out.push(`ایمیل: ${o.email}`);
+  if (o.memberId) out.push("عضو سایت");
   out.push("");
-  for (const x of o.lines) out.push(`• ${x.title.fa} × ${faNum(x.qty)}${x.price == null ? " — قیمت پس از بررسی" : ` — ${grouped(x.price * x.qty, "fa")} تومان`}`);
+  for (const x of o.lines) out.push(`• ${x.title.fa}${isDigital(x.kind) ? " (دیجیتال)" : ""} × ${faNum(x.qty)}${x.price == null ? " — قیمت پس از بررسی" : x.price === 0 ? " — رایگان" : ` — ${grouped(x.price * x.qty, "fa")} تومان`}`);
   out.push(`جمع: ${grouped(o.total, "fa")} تومان${o.quoted ? ` (+ ${faNum(o.quoted)} قلم با قیمت توافقی)` : ""}`);
   if (o.address) out.push("", `نشانی: ${o.address}${o.postal ? ` — کد پستی ${o.postal}` : ""}`);
   if (o.note) out.push(`توضیح: ${o.note}`);
@@ -144,6 +167,14 @@ export async function adminOrders(status?: string): Promise<Order[]> {
     ? await d.query("select * from sinanegar_orders where status = $1 order by created_at desc limit 500", [status])
     : await d.query("select * from sinanegar_orders order by created_at desc limit 500");
   return rows.map(toOrder);
+}
+
+/** the orders of one member, for the member's page in the panel */
+export async function adminOrdersOf(memberId: string): Promise<Order[]> {
+  await assertAdmin();
+  if (!isUuid(memberId)) return [];
+  const d = await db();
+  return (await d.query("select * from sinanegar_orders where member_id = $1 order by created_at desc limit 200", [memberId])).map(toOrder);
 }
 
 export async function adminOrder(id: string): Promise<Order | null> {

@@ -3,8 +3,9 @@ import { unstable_cache } from "next/cache";
 import { db, day, hasDb, iso, type Row } from "@/lib/db";
 import type { L } from "@/lib/i18n";
 import { fileOf, isUuid, mediaByIds, picOf, type Media } from "@/lib/media";
-import { DEFAULTS, readSetting, type ShopSettings } from "@/lib/settings";
-import type { Contact, GalleryPhoto, Item, Pic, Post, Specs, Work } from "@/lib/types";
+import { partsFor } from "@/lib/parts";
+import { DEFAULTS, readSetting, type PhotoEntry, type ShopSettings } from "@/lib/settings";
+import { isDigital, type Contact, type GalleryPhoto, type Item, type Pic, type Post, type Specs, type Work } from "@/lib/types";
 import { DEMO_ITEMS, DEMO_POSTS, DEMO_WORKS } from "@/content/demo";
 import { GALLERY_ORDER, PHOTOS, seedPic } from "@/content/photos";
 
@@ -40,6 +41,8 @@ const loadItems = unstable_cache(
     const d = await db();
     const rows = await d.query("select * from sinanegar_items where published order by sort asc, created_at desc limit 1000");
     const m = await allMedia(rows);
+    // the outline of each digital work: titles and lengths only — never where a part's bytes are
+    const parts = await partsFor(rows.filter((r) => isDigital(String(r.kind))).map((r) => String(r.id)), d);
     return rows.map((r) => ({
       id: String(r.id),
       kind: r.kind as Item["kind"],
@@ -55,6 +58,7 @@ const loadItems = unstable_cache(
       cover: pic(r.cover, m),
       gallery: pics(r.gallery, m),
       featured: !!r.featured,
+      parts: parts.get(String(r.id)) || [],
     }));
   },
   ["sn-items"],
@@ -141,34 +145,56 @@ export async function getShop(): Promise<ShopSettings> {
   return hasDb() ? safe(loadShop, DEFAULTS.shop) : DEFAULTS.shop;
 }
 
-function defaultGallery(): GalleryPhoto[] {
-  return GALLERY_ORDER.flatMap((k) => {
+/**
+ * The photographs. Every one of them — the frames of «قاب‌های ماندگار» and the pictures inside «the Sinanegar
+ * book» alike — can be replaced and re-captioned in the panel («قاب‌ها»). A built-in picture keeps its `seed`
+ * name (that is how a page of the book finds it); once the manager uploads another picture for it, `media`
+ * takes its place. `hidden` only takes a frame out of the album.
+ */
+export type Frames = { album: GalleryPhoto[]; story: Record<string, GalleryPhoto> };
+
+function defaultFrames(): Frames {
+  const story: Record<string, GalleryPhoto> = {};
+  for (const k of Object.keys(PHOTOS)) {
     const p = seedPic(k);
-    return p ? [{ pic: p, caption: PHOTOS[k].caption }] : [];
-  });
+    if (p) story[k] = { pic: p, caption: PHOTOS[k].caption };
+  }
+  return { album: GALLERY_ORDER.flatMap((k) => (story[k] ? [story[k]] : [])), story };
 }
 
-const loadGallery = unstable_cache(
-  async (): Promise<GalleryPhoto[]> => {
+export function framesFrom(list: PhotoEntry[], media: Map<string, Media>): Frames {
+  const out = defaultFrames();
+  const album: GalleryPhoto[] = [];
+  for (const e of list) {
+    const p = pic(e.media, media) ?? (e.seed ? seedPic(e.seed) : null);
+    if (!p) continue;
+    const photo: GalleryPhoto = { pic: p, caption: { fa: e.fa || "", en: e.en || "" } };
+    if (e.seed && PHOTOS[e.seed]) out.story[e.seed] = photo;
+    if (!e.hidden) album.push(photo);
+  }
+  return { album, story: out.story };
+}
+
+const loadFrames = unstable_cache(
+  async (): Promise<Frames> => {
     const s = await readSetting("photos");
-    if (!s?.list) return defaultGallery();
-    const m = await mediaByIds(s.list.map((e) => e.media));
-    return s.list.flatMap((e) => {
-      if (e.hidden) return [];
-      const p = e.seed ? seedPic(e.seed) : pic(e.media, m);
-      return p ? [{ pic: p, caption: { fa: e.fa, en: e.en } }] : [];
-    });
+    if (!s?.list) return defaultFrames();
+    return framesFrom(s.list, await mediaByIds(s.list.map((e) => e.media)));
   },
-  ["sn-gallery"],
+  ["sn-frames"],
   { tags: ["settings"], revalidate: TTL },
 );
 
-export async function getGallery(): Promise<GalleryPhoto[]> {
-  return hasDb() ? safe(loadGallery, defaultGallery()) : defaultGallery();
+export async function getFrames(): Promise<Frames> {
+  return hasDb() ? safe(loadFrames, defaultFrames()) : defaultFrames();
 }
 
-/** the built-in pictures of the story pages keep their captions in code; the gallery's may be edited */
-export function storyPhoto(key: string): GalleryPhoto | null {
-  const p = seedPic(key);
-  return p ? { pic: p, caption: PHOTOS[key].caption } : null;
+/** «قاب‌های ماندگار», in the manager's order */
+export async function getGallery(): Promise<GalleryPhoto[]> {
+  return (await getFrames()).album;
+}
+
+/** the pictures of the story pages by their built-in name (p04 … p13), as they are now */
+export async function getStoryPhotos(): Promise<Record<string, GalleryPhoto>> {
+  return (await getFrames()).story;
 }

@@ -14,6 +14,13 @@ export const Arrow = () => (
 );
 export const MenuIcon = () => svg(<path d="M3.5 7h17M3.5 12h17M3.5 17h11" />);
 export const CloseIcon = () => svg(<path d="M5 5l14 14M19 5 5 19" />);
+/** a reader: the door to «کتابخانۀ من» and to signing in */
+export const ReaderIcon = () => svg(<><circle cx="12" cy="8" r="3.4" /><path d="M5 20c.6-3.6 3.4-5.6 7-5.6s6.400 2 7 5.600" /></>);
+export const PlayIcon = () => svg(<path d="M8 5.500v13l11-6.500L8 5.500Z" />, true);
+export const PauseIcon = () => svg(<path d="M7.500 5.500h3v13h-3zM13.500 5.500h3v13h-3z" />, true);
+export const HeadphonesIcon = () => svg(<><path d="M4.500 14.500V12a7.500 7.500 0 0 1 15 0v2.500" /><rect x="3.500" y="13.500" width="4" height="6" rx="1.500" /><rect x="16.500" y="13.500" width="4" height="6" rx="1.500" /></>);
+export const PageIcon = () => svg(<><path d="M7 3.500h7l4 4V20a.500.500 0 0 1-.500.500h-10.500a.500.500 0 0 1-.500-.500V4a.500.500 0 0 1 .500-.500Z" /><path d="M14 3.500V8h4M9.500 12.500h5M9.500 16h5" /></>);
+export const LockIcon = () => svg(<><rect x="5.500" y="10.500" width="13" height="9.500" rx="1.500" /><path d="M8.500 10.500V8a3.500 3.500 0 0 1 7 0v2.500" /></>);
 export const BasketIcon = () => svg(<><path d="M4 8.5h16l-1.4 10.2a1.5 1.5 0 0 1-1.5 1.3H6.9a1.5 1.5 0 0 1-1.5-1.3L4 8.5Z" /><path d="M8.5 8.5V7a3.5 3.5 0 0 1 7 0v1.5" /></>);
 
 /** plain line drawings of each channel (not the vendors' trademarks) */

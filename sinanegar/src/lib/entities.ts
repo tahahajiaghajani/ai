@@ -6,6 +6,7 @@ import { isUuid, mediaByIds, removeMedia, type Media } from "@/lib/media";
 import { ENTITIES, fieldsOf, type Entity, type EntityKey, type Field } from "@/lib/schema";
 import { slugify } from "@/lib/typeset";
 import { SPEC_KEYS, type Result } from "@/lib/types";
+import { dropPartFiles } from "@/lib/parts";
 import { randomCode } from "@/lib/crypto";
 
 /** The panel's side of the three collections: every function checks the admin session itself. */
@@ -125,7 +126,10 @@ export async function saveRow(key: EntityKey, input: Record<string, unknown>): P
     values[f.name] = p.value;
   }
   values.slug = await freeSlug(e, (values.slug as string) || slugify(String(values.title_en || "")) || slugify(String(values.title_fa || "")), id);
-  if (typeof values.link === "string" && values.link && !/^https?:\/\/\S+$/i.test(values.link)) return { ok: false, error: "پیوند باید با https:// آغاز شود.", field: "link" };
+  // a link is a full address, or a page of this site (a work that is sold in the shop: /shop/…)
+  if (typeof values.link === "string" && values.link && !/^(https?:\/\/\S+|\/(?!\/)\S*)$/i.test(values.link)) return { ok: false, error: "پیوند باید با https:// آغاز شود، یا نشانی صفحه‌ای از همین سایت باشد (مثل ‎/shop/…).", field: "link" };
+  // only printed books are counted
+  if (key === "items" && values.kind !== "book") values.stock = null;
 
   const d = await db();
   const before = id ? (await d.query(`select * from ${e.table} where id = $1`, [id]))[0] : null;
@@ -166,6 +170,8 @@ export async function deleteRow(key: EntityKey, id: string): Promise<Result> {
   if (!isUuid(id)) return { ok: false, error: "شناسه نادرست است." };
   const e = ENTITIES[key];
   const d = await db();
+  // the stored files of a digital work go with it (its parts and what was opened for members follow by cascade)
+  if (key === "items") await dropPartFiles(id);
   const rows = await d.query(`delete from ${e.table} where id = $1 returning *`, [id]);
   if (rows[0]) await removeMedia(mediaIds(e, rows[0]));
   return { ok: true, message: "پاک شد." };

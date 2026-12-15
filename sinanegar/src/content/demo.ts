@@ -66,6 +66,7 @@ const service = (s: (typeof SERVICE_SEEDS)[number], i: number): Item => ({
   cover: null,
   gallery: [],
   featured: i < 3,
+  parts: [],
   demo: true,
 });
 
@@ -84,14 +85,43 @@ const book = (i: number, slug: string, fa: string, en: string, genreFa: string, 
   cover: null,
   gallery: [],
   featured: true,
+  parts: [],
   demo: true,
 });
+
+/** one digital work, so the shop's digital shelf and the outline of its parts can be seen before anything is entered */
+const audio: Item = {
+  id: "demo-audio-1",
+  kind: "audio",
+  slug: "sample-audio-book",
+  title: { fa: "کتاب صوتی نمونه", en: "A sample audiobook" },
+  byline: { fa: "اثر دیجیتال · نمونۀ نمایشی", en: "Digital work · sample entry" },
+  summary: {
+    fa: "نمونه‌ای برای دیدن شکل آثار دیجیتال: فصل‌ها این‌جا فهرست می‌شوند، بخش «نمونه» را همه می‌شنوند و بقیه برای عضوی باز می‌شود که اثر را سفارش داده است.",
+    en: "A sample to show the shape of a digital work: its chapters are listed here, the “sample” is open to everyone, and the rest is opened for the member who ordered it.",
+  },
+  body: none,
+  price: null,
+  oldPrice: null,
+  available: true,
+  specs: {},
+  cover: null,
+  gallery: [],
+  featured: false,
+  parts: [
+    { id: "demo-part-1", kind: "audio", title: { fa: "فصل یکم", en: "Chapter one" }, seconds: 0, size: 0, ext: "mp3", sample: true },
+    { id: "demo-part-2", kind: "audio", title: { fa: "فصل دوم", en: "Chapter two" }, seconds: 0, size: 0, ext: "mp3", sample: false },
+    { id: "demo-part-3", kind: "file", title: { fa: "دفترچۀ همراه", en: "Companion booklet" }, seconds: 0, size: 0, ext: "pdf", sample: false },
+  ],
+  demo: true,
+};
 
 export const DEMO_ITEMS: Item[] = [
   book(1, "yaddasht-e-mikhail", "یادداشت میخائیل", "Yāddāsht-e Mikhāil", "رمان", "novel"),
   book(2, "hadis-e-sine-ye-sina", "حدیث سینۀ سینا", "Hadis-e Sine-ye Sina", "شعر", "poetry"),
   book(3, "owham-e-damangir", "اوهام دامنگیر", "Owhām-e Dāmangir", "شعر", "poetry"),
   book(4, "forsat-nabud", "فرصت نبود", "Forsat Nabud", "شعر", "poetry"),
+  audio,
   ...SERVICE_SEEDS.map(service),
 ];
 

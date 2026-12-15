@@ -1,0 +1,7 @@
+/*
+ * Sinanegar — styles of one area of the public site (member). Imported by globals.css; use the tokens and the shared
+ * classes defined there, and add here only what this area needs. Logical properties only (the site is RTL in
+ * Persian and LTR in English).
+ */
+@layer components {
+}
