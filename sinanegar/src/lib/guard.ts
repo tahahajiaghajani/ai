@@ -14,6 +14,11 @@ export function looksAutomated(trap: unknown, elapsedMs: unknown): boolean {
   return !Number.isFinite(ms) || ms < 1500;
 }
 
+/** the same check for a form sent with the <Guard /> of components/ui/form.tsx inside it */
+export function guarded(form: FormData): boolean {
+  return looksAutomated(form.get("website"), form.get("elapsed"));
+}
+
 /**
  * True when this visitor has used up `limit` tries of `scope` within `windowSec`. With a `subject` (the phone
  * number being signed in to, say) that subject has a counter of its own as well.

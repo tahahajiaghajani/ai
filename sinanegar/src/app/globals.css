@@ -1,8 +1,10 @@
 @import "tailwindcss";
 @import "./fx.css";
+@import "./styles/forms.css";
+@import "./styles/home.css";
 @import "./styles/shop.css";
 @import "./styles/content.css";
-@import "./styles/forms.css";
+@import "./styles/contact.css";
 @import "./styles/member.css";
 
 /*

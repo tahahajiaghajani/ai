@@ -1,7 +1,78 @@
 /*
- * Sinanegar — styles of one area of the public site (forms). Imported by globals.css; use the tokens and the shared
- * classes defined there, and add here only what this area needs. Logical properties only (the site is RTL in
- * Persian and LTR in English).
+ * Sinanegar — what every form of the site shares (ordering, joining, signing in, requests, messages). Imported by
+ * globals.css, which has the fields themselves (.field, .input, .form-error, .hp, .btn). Logical properties only.
  */
 @layer components {
+  /* a form is a sheet: one column on a phone, pairs of fields on a desk */
+  .form {
+    display: grid;
+    gap: 1.7rem;
+  }
+  .form-row {
+    display: grid;
+    gap: 1.7rem;
+  }
+  @media (min-width: 40rem) {
+    .form-row {
+      grid-template-columns: 1fr 1fr;
+      gap: 1.7rem 2.2rem;
+    }
+  }
+  .form-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 1rem 1.6rem;
+    padding-block-start: 0.4rem;
+  }
+  .field > span i {
+    font-style: normal;
+    color: var(--color-ash);
+  }
+  .field small {
+    font-size: 1.02rem;
+    line-height: 1.6;
+    color: var(--color-muted);
+  }
+  html[lang="en"] .field small {
+    font-size: 0.92rem;
+  }
+  .field small.bad {
+    color: var(--color-accent-deep);
+  }
+  .field[data-bad] .input {
+    border-color: var(--color-accent);
+  }
+  /* a tick box with its sentence */
+  .check {
+    display: flex;
+    align-items: baseline;
+    gap: 0.7rem;
+    cursor: pointer;
+    font-size: 1.14rem;
+    line-height: 1.6;
+  }
+  .check input {
+    flex: none;
+    inline-size: 1.05rem;
+    block-size: 1.05rem;
+    accent-color: var(--color-ink);
+    transform: translateY(0.12rem);
+  }
+  /* the quiet line under a form: what happens next, who to turn to */
+  .form-note {
+    font-size: 1.06rem;
+    line-height: 1.7;
+    color: var(--color-muted);
+  }
+  /* a form that went through: the typed confirmation */
+  .form-done {
+    display: grid;
+    gap: 1rem;
+    justify-items: start;
+  }
+  .btn[aria-busy="true"] {
+    opacity: 0.7;
+    cursor: progress;
+  }
 }
