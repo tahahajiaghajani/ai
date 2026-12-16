@@ -40,7 +40,8 @@ export async function adminCreateMember(input: Record<string, unknown>): Promise
   return guard(async () => {
     const r = await createMember({ ...input, name: input.name, phone: input.phone });
     refresh();
-    return { ok: true, message: r.code ? "حساب ساخته شد و کد عضویت صادر شد." : "حساب ساخته شد.", id: r.id, code: r.code, ...deliveredNote(r.delivered) };
+    const message = r.code ? "حساب ساخته شد و کد عضویت صادر شد." : r.superseded ? "حساب ساخته شد؛ کدی که در همین لحظه از جای دیگری برایش صادر شد، کد آن است." : "حساب ساخته شد.";
+    return { ok: true, message, id: r.id, code: r.code, ...deliveredNote(r.delivered) };
   });
 }
 

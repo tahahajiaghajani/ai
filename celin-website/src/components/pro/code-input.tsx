@@ -3,23 +3,24 @@
 import { Fragment, useEffect, useId, useRef, useState, type ClipboardEvent, type CSSProperties, type SyntheticEvent } from "react";
 import { enterCode } from "@/app/actions/account";
 import { commonCopy } from "@/content/copy/common";
-import { latinDigits, num, type Lang } from "@/lib/format";
+import { num, type Lang } from "@/lib/format";
 import { Icon } from "@/components/ui/icons";
 import { proUnlocked } from "@/components/pro/events";
 import { sessionChanged } from "@/components/pro/session";
-
-const LEN = 12;
-/** Persian, Arabic-Indic or Latin digits, with spaces, dashes or a whole SMS around them → up to 12 digits. */
-const digitsOf = (raw: string) => latinDigits(raw).replace(/\D/g, "").slice(0, LEN);
+import { cellCount, keepsTyping, LONG, pastedCode, pasteInto, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
 
 export type CodeState = "idle" | "pending" | "ok" | "error";
 
 /**
- * The single most important field of the site: the 12-digit code (membership or Pro) in three groups of four, one cell per
- * digit (Persian digits on Persian pages). Under the cells is ONE real input (numeric keyboard, one-time-code
- * autofill, paste of a whole SMS, native Backspace), so screen readers meet a single labelled field. It submits
- * by itself at 12 digits; an error shakes the cells, a success fills them with light and the prices appear.
- * `tone="night"` for espresso grounds (the sheet, the ceremony).
+ * The single most important field of the site: the 4-digit code (membership or Pro), one cell per digit (Persian
+ * digits on Persian pages), centred. Under the cells is ONE real input (numeric keyboard, one-time-code autofill,
+ * paste of a whole SMS or message — the code after its colon is taken, not the digits of its date or address —, native
+ * Backspace), so screen readers meet a single labelled field. It submits by itself at 4 digits. An older 12-digit
+ * code still works: its first four digits get the answer «keep typing» (no error, no shake: the digits stay, the field
+ * shows three groups of four and one quiet line under them), and it submits again at 12; a fifth digit typed or
+ * pasted also shows the three groups (a pasted 12-digit code is sent at once). While four digits are being checked the
+ * field stays open, and an answer about digits no longer in it is dropped. The rules are in code-rules.ts. An error
+ * shakes the cells, a success fills them with light and the prices appear. `tone="night"` for espresso grounds.
  */
 export function CodeInput({
   lang,
@@ -44,8 +45,13 @@ export function CodeInput({
   const id = useId();
   const ref = useRef<HTMLInputElement>(null);
   const [value, setValue] = useState("");
+  // what the field holds right now and the digits being checked, for answers that come back after more typing
+  const valueRef = useRef("");
+  const checking = useRef<string | null>(null);
   const [state, setStateRaw] = useState<CodeState>("idle");
   const [error, setError] = useState("");
+  // the four digits the server answered «keep typing» for (the first group of an older 12-digit code)
+  const [moreFor, setMoreFor] = useState<string | null>(null);
   const [focused, setFocused] = useState(false);
   const [shake, setShake] = useState(0);
   const onStateRef = useRef(onState);
@@ -63,12 +69,23 @@ export function CodeInput({
   }, [autoFocus]);
 
   async function submit(code: string) {
-    if (state === "pending" || state === "ok" || code.length < LEN) return;
+    if (state === "ok" || !sendable(code) || checking.current === code) return;
+    checking.current = code;
     setStateRaw("pending");
     setError("");
+    // an answer about digits that are no longer in the field (the member typed on: an older 12-digit code starts
+    // with four digits, or they deleted some) is dropped; the field goes on as it is now
+    const moved = () => valueRef.current !== code;
+    const settle = () => {
+      if (checking.current === code) checking.current = null;
+    };
     try {
       const r = await enterCode({ code, lang, next });
+      settle();
       if (r.ok) {
+        // accepted (the account is open now, whatever was typed after): the field shows the code that opened it
+        valueRef.current = code;
+        setValue(code);
         setStateRaw("ok");
         ref.current?.blur();
         // the page re-renders with the new session at once (and the login page moves on): the moment is kept
@@ -79,12 +96,23 @@ export function CodeInput({
           await sessionChanged();
           onDone?.({ signedIn: r.signedIn, next: r.next });
         }, 1400);
+      } else if (moved()) {
+        if (!checking.current) setStateRaw((s) => (s === "pending" ? "idle" : s));
+      } else if ("more" in r) {
+        // the first group of an older code: no error and no shake — the digits stay, the rest is asked for
+        setMoreFor(code);
+        setStateRaw("idle");
       } else {
         setStateRaw("error");
         setError(r.error);
         setShake((n) => n + 1);
       }
     } catch {
+      settle();
+      if (moved()) {
+        if (!checking.current) setStateRaw((s) => (s === "pending" ? "idle" : s));
+        return;
+      }
       setStateRaw("error");
       setError(commonCopy(lang).errors.network);
       setShake((n) => n + 1);
@@ -92,16 +120,21 @@ export function CodeInput({
   }
 
   function change(raw: string) {
-    const d = digitsOf(raw);
+    const d = pastedCode(raw);
+    const prev = valueRef.current;
+    valueRef.current = d;
     setValue(d);
-    if (state === "error") setStateRaw("idle");
-    if (d.length === LEN && d !== value) void submit(d);
+    if (moreFor !== null && !keepsTyping(moreFor, d)) setMoreFor(null);
+    // typing on clears an error, and a check of other digits (its answer will be dropped)
+    if (state === "error" || (state === "pending" && d !== checking.current)) setStateRaw("idle");
+    if (submitsOnChange(prev, d)) void submit(d);
   }
 
-  // a pasted code (or an SMS holding one) replaces what is there instead of being appended to it
+  // a pasted code (or an SMS or message holding one) replaces what is there instead of being appended to it — except
+  // the rest of an older code after «keep typing», which is added to its first group (pasteInto)
   function paste(e: ClipboardEvent<HTMLInputElement>) {
-    const d = digitsOf(e.clipboardData.getData("text"));
-    if (d.length < 4) return;
+    const d = pasteInto(valueRef.current, moreFor, e.clipboardData.getData("text"));
+    if (d === null) return;
     e.preventDefault();
     change(d);
   }
@@ -114,8 +147,11 @@ export function CodeInput({
     if (el.selectionStart !== n || el.selectionEnd !== n) el.setSelectionRange(n, n);
   }
 
-  const locked = state === "pending" || state === "ok";
-  const at = Math.min(value.length, LEN - 1);
+  // only a 12-digit check closes the field: while four digits are checked, a member with an older code types on
+  const locked = state === "ok" || (state === "pending" && value.length === LONG);
+  const more = keepsTyping(moreFor, value);
+  const cells = cellCount(value, more);
+  const at = Math.min(value.length, cells - 1);
   return (
     <form
       noValidate
@@ -170,15 +206,16 @@ export function CodeInput({
           aria-describedby={`${id}-help ${id}-note`}
           className="code-input"
         />
-        <div key={shake} aria-hidden className={`code-cells ltr ${shake ? "code-shake" : ""}`}>
-          {[0, 1, 2].map((g) => (
+        {/* one group of four, or three for an older 12-digit code (the first group stays the same element) */}
+        <div key={shake} aria-hidden data-cells={cells} className={`code-cells ltr ${shake ? "code-shake" : ""}`}>
+          {Array.from({ length: cells / SHORT }, (_, g) => (
             <Fragment key={g}>
               {g > 0 && <span className="code-sep" />}
               <span className="code-group">
-                {[0, 1, 2, 3].map((k) => {
-                  const i = g * 4 + k;
+                {Array.from({ length: SHORT }, (_, k) => {
+                  const i = g * SHORT + k;
                   const ch = value[i];
-                  const active = focused && !locked && i === at && value.length < LEN;
+                  const active = focused && !locked && i === at && value.length < cells;
                   return (
                     <span key={i} className="code-cell" data-filled={ch ? "" : undefined} data-active={active ? "" : undefined} style={{ "--i": i } as CSSProperties}>
                       {ch ? num(ch, lang) : ""}
@@ -201,6 +238,7 @@ export function CodeInput({
             {error}
           </p>
         )}
+        {more && state === "idle" && value.length < LONG && <p className="code-more">{c.keepTyping}</p>}
         {state === "pending" && <p className="sr-only">{c.checking}</p>}
         {state === "ok" && (
           <p className="code-ok">
@@ -209,7 +247,7 @@ export function CodeInput({
           </p>
         )}
       </div>
-      <button type="submit" disabled={locked || value.length < LEN} aria-busy={state === "pending" || undefined} data-done={state === "ok" ? "" : undefined} className="btn btn-metal btn-lg w-full">
+      <button type="submit" disabled={locked || state === "pending" || !sendable(value)} aria-busy={state === "pending" || undefined} data-done={state === "ok" ? "" : undefined} className="btn btn-metal btn-lg w-full">
         {state === "ok" ? <Icon name="check" className="size-5" /> : <Icon name="unlock" className="size-[18px]" />}
         <span>{c.submit}</span>
         {state === "pending" && <span aria-hidden className="btn-spinner" />}

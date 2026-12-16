@@ -152,6 +152,29 @@ export async function isKnownDevice(id: string, passwordHash: string | null | un
   return Boolean(v && passwordHash && hasSecret() && safeEqual(v, deviceValue(id, passwordHash)));
 }
 
+// A browser where a code of an account signed in carries this (signed; per account and its session version): while
+// code entry is paused for everyone (actions/account.ts enterCode), it may still enter that account's code, with a
+// small allowance of failures of its own. It ends with the account's sessions (session_version moves on: a replaced
+// code, a new password, the admin's reset), and it is kept on signing out, like the known-device cookie above.
+const CODE_DEVICE = "celin_code_device";
+
+const codeDeviceSig = (id: string, ver: number) => sign(`code-device:${id}:${ver}`);
+
+export async function markCodeDevice(a: Pick<Account, "id" | "session_version">): Promise<void> {
+  if (!hasSecret()) return;
+  (await cookies()).set(CODE_DEVICE, `${a.id}.${a.session_version}.${codeDeviceSig(a.id, a.session_version)}`, { httpOnly: true, secure: secure(), sameSite: "lax", path: "/", maxAge: 365 * 86400 });
+}
+
+/** The account (and its session version then) whose code signed in in this browser, from a mark that checks out; else null. */
+export async function codeDevice(): Promise<{ id: string; ver: number } | null> {
+  const v = (await cookies()).get(CODE_DEVICE)?.value;
+  if (!v || !hasSecret()) return null;
+  const [id, verS, sig, ...rest] = v.split(".");
+  const ver = Number(verS);
+  if (rest.length || !sig || !/^[0-9a-f-]{36}$/i.test(id ?? "") || !/^\d+$/.test(verS ?? "")) return null;
+  return safeEqual(sig, codeDeviceSig(id, ver)) ? { id, ver } : null;
+}
+
 export async function endUserSession(): Promise<void> {
   const jar = await cookies();
   jar.delete(COOKIE);
