@@ -16,22 +16,45 @@ export function codeDigits(raw: string): string {
   return latinDigits(String(raw ?? "")).replace(/\D/g, "").slice(0, LONG);
 }
 
-/**
- * A code standing on its own in a text: an older 12-digit code in groups of four (spaces, dashes or direction marks
- * between them, or none), else exactly 4 digits; never digits touching other digits (a date, a port, a site's
- * address). No lookbehind: older Safari cannot parse it.
- */
-const CODE_TOKEN = /(?:^|\D)(\d{4}(?:[\s\u200e\u200f-]?\d{4}){2}|\d{4})(?!\d)/;
+/** An older 12-digit code in groups of four (spaces, dashes or direction marks between them, or none), else exactly 4 digits. */
+const CODE = String.raw`\d{4}(?:[\s\u200e\u200f-]?\d{4}){2}|\d{4}`;
 
 /**
- * What a pasted text (or one a keyboard inserts as typing) puts into the field: the first code standing on its own in
- * it — the code of a whole message the site wrote, not the digits of its «اعتبار تا …» date or its address — else
- * every digit, as codeDigits. For digits alone it is codeDigits.
+ * The code the site writes in its texts: right after a colon and a space or a direction mark («…شما: ‎4827», "code:
+ * 4827") — so a date or a time before it (an inbox card's «۲۵ آذر ۱۴۰۵، ۸:۲۶»), or an address before it (Telegram
+ * puts the shared link first), never wins; a port or a time right after a colon has no space before it.
+ */
+const AFTER_COLON = new RegExp(String.raw`[:\uff1a][\s\u200e\u200f]+(${CODE})(?!\d)`);
+
+/**
+ * Else a code standing on its own: never digits touching other digits (a date, a port, a site's address). No
+ * lookbehind: older Safari cannot parse it.
+ */
+const CODE_TOKEN = new RegExp(String.raw`(?:^|\D)(${CODE})(?!\d)`);
+
+/**
+ * What a pasted text (or one a keyboard inserts as typing) puts into the field: the code right after a colon (where
+ * every text the site writes puts it), else the first code standing on its own in it — the code of a whole message,
+ * not the digits of its date, its «اعتبار تا …» line or its address — else every digit, as codeDigits. For digits
+ * alone it is codeDigits.
  */
 export function pastedCode(raw: string): string {
   const s = latinDigits(String(raw ?? ""));
-  const m = CODE_TOKEN.exec(s);
+  const m = AFTER_COLON.exec(s) ?? CODE_TOKEN.exec(s);
   return m ? m[1].replace(/\D/g, "") : codeDigits(s);
+}
+
+/**
+ * What a paste makes of the field (`value`, `moreFor` as in keepsTyping): while «keep typing» shows for the first
+ * group of an older code, pasted digits that fit in the cells left (the rest of the code, «1930 5561») are added to it;
+ * a whole 12-digit code, or anything else, replaces what is there (pastedCode). null: fewer than 4 digits, left to the
+ * browser (it inserts them at the caret, as typing does).
+ */
+export function pasteInto(value: string, moreFor: string | null, raw: string): string | null {
+  const digits = latinDigits(String(raw ?? "")).replace(/\D/g, "");
+  if (digits && keepsTyping(moreFor, value) && value.length + digits.length <= LONG) return value + digits;
+  const d = pastedCode(raw);
+  return d.length >= SHORT ? d : null;
 }
 
 /**

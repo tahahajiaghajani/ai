@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { cellCount, codeDigits, keepsTyping, LONG, pastedCode, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
+import { cellCount, codeDigits, keepsTyping, LONG, pastedCode, pasteInto, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
 import { commonCopy } from "@/content/copy/common";
 
 /**
@@ -117,8 +117,49 @@ describe("a pasted text", () => {
     expect(pastedCode("abc")).toBe("");
   });
 
+  it("looks first for the code right after a colon — every text the site writes puts it there — so a date, a time or an address before it never wins", () => {
+    // what a member gets when selecting a whole inbox card: «تازه:» for screen readers, the title, the date and time, the body
+    const cardFa = (code: string) => `تازه:کد عضویت شما صادر شد\n۲۵ آذر ۱۴۰۵، ۸:۲۶\n${inboxFa(code)}`;
+    const cardEn = (code: string) => `New: Your membership code has been issued\n15 Dec 2026, 08:26\n${inboxEn(code)}`;
+    // Telegram puts the shared address before the text
+    const telegram = (code: string) => `https://celin2024.ir:8443/pro\nسلین | کد اختصاصی شما: \u200e${code}`;
+    for (const text of [cardFa("4827"), cardEn("4827"), telegram("4827"), `http://127.0.0.1:3130/pro\nYour code: 4827`, `کد شما:\u200f 4827`]) expect(pastedCode(text)).toBe("4827");
+    for (const text of [cardFa("4827 1930 5561"), cardEn("4827 1930 5561"), telegram("4827 1930 5561")]) expect(pastedCode(text)).toBe("482719305561");
+    // what the field took before: the year of the date line, the year in the address
+    expect(pastedCode(cardFa("4827").replace(/: \u200e4827/, " 4827"))).toBe("1405");
+    expect(pastedCode(telegram("4827").replace(/: \u200e4827/, " 4827"))).toBe("2024");
+    // a port or a time right after a colon is no code (a space or a direction mark always comes before the site's code)
+    expect(pastedCode("ورود: celin.ir:8443/pro و ۸:۲۶")).toBe("8443");
+  });
+
   it("is the same as codeDigits for digits alone (what typing gives)", () => {
     for (const v of ["", "4", "482", "4827", "48271", "48271930", "48271930556", "482719305561", "4827193055619", "۴۸۲۷"]) expect(pastedCode(v)).toBe(codeDigits(v));
+  });
+});
+
+describe("pasting the rest of an older code after «keep typing»", () => {
+  it("adds what is pasted to the first group instead of replacing it, as long as it fits", () => {
+    expect(pasteInto("6656", "6656", "1228 5418")).toBe("665612285418");
+    expect(pasteInto("6656", "6656", "12285418")).toBe("665612285418");
+    expect(pasteInto("6656", "6656", "۱۲۲۸")).toBe("66561228");
+    expect(pasteInto("66561228", "6656", "5418")).toBe("665612285418");
+    // the code it sends at 12 digits, like typing does
+    expect(submitsOnChange("6656", pasteInto("6656", "6656", "1228 5418")!)).toBe(true);
+  });
+
+  it("a whole 12-digit code still replaces, and so does anything that does not fit", () => {
+    expect(pasteInto("6656", "6656", "6656 1228 5418")).toBe("665612285418");
+    expect(pasteInto("6656", "6656", "9999 8888 7777")).toBe("999988887777");
+    expect(pasteInto("66561228", "6656", "1111 2222")).toBe("1111");
+  });
+
+  it("without «keep typing», a paste gives the code in it (pastedCode); fewer than four digits are left to the browser", () => {
+    expect(pasteInto("", null, "1228 5418")).toBe("1228");
+    expect(pasteInto("6656", null, "1228 5418")).toBe("1228");
+    // «keep typing» was for other digits
+    expect(pasteInto("1111", "6656", "1228 5418")).toBe("1228");
+    expect(pasteInto("", null, "12")).toBeNull();
+    expect(pasteInto("6656", "6656", "abc")).toBeNull();
   });
 });
 
@@ -132,7 +173,7 @@ describe("the code field uses those rules", () => {
     expect(src).toContain("if (submitsOnChange(prev, d)) void submit(d);");
     // a pasted text (also one a keyboard inserts as typing) gives the code in it
     expect(src).toContain("const d = pastedCode(raw);");
-    expect(src).toContain('const d = pastedCode(e.clipboardData.getData("text"));');
+    expect(src).toContain('const d = pasteInto(valueRef.current, moreFor, e.clipboardData.getData("text"));');
   });
 
   it("answers «keep typing» with no error and no shake: the digits stay, 12 cells, one quiet line", () => {

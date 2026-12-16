@@ -7,14 +7,14 @@ import { num, type Lang } from "@/lib/format";
 import { Icon } from "@/components/ui/icons";
 import { proUnlocked } from "@/components/pro/events";
 import { sessionChanged } from "@/components/pro/session";
-import { cellCount, keepsTyping, LONG, pastedCode, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
+import { cellCount, keepsTyping, LONG, pastedCode, pasteInto, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
 
 export type CodeState = "idle" | "pending" | "ok" | "error";
 
 /**
  * The single most important field of the site: the 4-digit code (membership or Pro), one cell per digit (Persian
  * digits on Persian pages), centred. Under the cells is ONE real input (numeric keyboard, one-time-code autofill,
- * paste of a whole SMS or message — the code standing in it is taken, not the digits of its date or address —, native
+ * paste of a whole SMS or message — the code after its colon is taken, not the digits of its date or address —, native
  * Backspace), so screen readers meet a single labelled field. It submits by itself at 4 digits. An older 12-digit
  * code still works: its first four digits get the answer «keep typing» (no error, no shake: the digits stay, the field
  * shows three groups of four and one quiet line under them), and it submits again at 12; a fifth digit typed or
@@ -130,10 +130,11 @@ export function CodeInput({
     if (submitsOnChange(prev, d)) void submit(d);
   }
 
-  // a pasted code (or an SMS or message holding one) replaces what is there instead of being appended to it
+  // a pasted code (or an SMS or message holding one) replaces what is there instead of being appended to it — except
+  // the rest of an older code after «keep typing», which is added to its first group (pasteInto)
   function paste(e: ClipboardEvent<HTMLInputElement>) {
-    const d = pastedCode(e.clipboardData.getData("text"));
-    if (d.length < SHORT) return;
+    const d = pasteInto(valueRef.current, moreFor, e.clipboardData.getData("text"));
+    if (d === null) return;
     e.preventDefault();
     change(d);
   }

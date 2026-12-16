@@ -1229,6 +1229,28 @@ describe("pasting what the site sends into the code field", async () => {
     }
   });
 
+  it.each([
+    ["a 4-digit code", undefined],
+    ["an older 12-digit code", "6712 3456 7890"],
+  ])("%s: a whole inbox card as a member selects it (title, date and time, body) and the Telegram share (address first) give the code", async (_, code) => {
+    const { formatDate } = await import("@/lib/format");
+    const { accountCopy } = await import("@/content/copy/account");
+    await texts(code);
+    const m = fake.table("celin_users").at(-1)!;
+    const [msg] = await listMessages(m.id as string);
+    const want = code ? "671234567890" : "4827";
+    for (const lang of ["fa", "en"] as const) {
+      const title = lang === "fa" ? msg.title_fa : msg.title_en;
+      const body = lang === "fa" ? msg.body_fa : msg.body_en;
+      // «تازه:» is for screen readers (sr-only), the time element follows the title
+      const card = `${accountCopy(lang).messages.new}:${lang === "en" ? " " : ""}${title}\n${formatDate(msg.created_at, lang, true)}\n${body}`;
+      expect(card).toMatch(lang === "fa" ? /\n[۰-۹]+ [^\n]+ [۰-۹]{4}،? [۰-۹]+:[۰-۹]{2}\n/ : /\n\d+ \w+ \d{4},? \d{2}:\d{2}\n/);
+      expect(pastedCode(card), card).toBe(want);
+    }
+    // the admin's «تلگرام»: Telegram writes the shared address first, then the text
+    expect(pastedCode(`${SITE}/pro\nسلین | کد اختصاصی شما: \u200e${code ?? "4827"}`)).toBe(want);
+  });
+
   it("an older 12-digit code: the code in its groups of four", async () => {
     const t = await texts("6712 3456 7890");
     expect(t.fa).toContain("‎6712 3456 7890\n");
