@@ -1,7 +1,8 @@
 import { COPY } from "@/content/copy";
 import { STORY } from "@/content/story";
-import { getItems, getPosts, getStoryPhotos, getWorks } from "@/lib/data";
+import { getContact, getItems, getPosts, getStoryPhotos, getWorks } from "@/lib/data";
 import type { Lang } from "@/lib/i18n";
+import { houseJsonLd } from "@/lib/seo";
 import { Intro } from "@/components/fx/intro";
 import { Typewriter } from "@/components/fx/typewriter";
 import { Book } from "@/components/fx/book";
@@ -12,13 +13,14 @@ import { HomeCall, HomeEvents, HomeServices, HomeShelf, HomeShop } from "@/compo
 export async function HomePage({ lang }: { lang: Lang }) {
   const c = COPY[lang];
   const s = STORY[lang];
-  const [photos, works, items, posts] = await Promise.all([getStoryPhotos(), getWorks(), getItems(), getPosts()]);
+  const [photos, works, items, posts, contact] = await Promise.all([getStoryPhotos(), getWorks(), getItems(), getPosts(), getContact()]);
   // the chapters after the effects are numbered as printed: an empty one takes no number
   const chapters = [true, works.length > 0, items.some((i) => i.kind !== "service"), posts.length > 0];
   const of = chapters.filter(Boolean).length;
   const no = (i: number) => chapters.slice(0, i + 1).filter(Boolean).length;
   return (
     <>
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: houseJsonLd(lang, contact) }} />
       <Intro label={c.common.skip} alt={c.brand} />
       <Typewriter
         lines={s.slogan.lines}

@@ -1,7 +1,9 @@
 import type { Metadata, Viewport } from "next";
 import { COPY } from "@/content/copy";
+import { channels } from "@/lib/contact";
 import { env } from "@/lib/env";
 import { href, type Lang } from "@/lib/i18n";
+import type { Contact } from "@/lib/types";
 
 export const siteViewport: Viewport = { themeColor: "#ffffff", colorScheme: "light", width: "device-width", initialScale: 1 };
 
@@ -19,6 +21,38 @@ export function siteMetadata(lang: Lang): Metadata {
   };
 }
 
+/** a page's canonical address and its twin in the other language (Persian is the one offered to everybody else) */
+function twins(lang: Lang, path: string): NonNullable<Metadata["alternates"]> {
+  return { canonical: href(lang, path), languages: { fa: href("fa", path), en: href("en", path), "x-default": href("fa", path) } };
+}
+
+/** the first page keeps the title and the preview of its layout and adds only its two addresses */
+export function homeMeta(lang: Lang): Metadata {
+  return { alternates: twins(lang, "/") };
+}
+
+/**
+ * What a search engine may know about the house itself: its two names, its mark, and those public profiles the
+ * manager has filled in — nothing that is not already printed on the page.
+ */
+export function houseJsonLd(lang: Lang, contact: Contact): string {
+  const abs = (path: string) => new URL(path, env.siteUrl).toString();
+  const profiles = channels(contact, lang)
+    .filter((ch) => (ch.key === "instagram" || ch.key === "telegram" || ch.key === "bale") && ch.href)
+    .map((ch) => ch.href);
+  const data: Record<string, unknown> = {
+    "@context": "https://schema.org",
+    "@type": "Organization",
+    name: COPY[lang].brand,
+    alternateName: COPY[lang === "fa" ? "en" : "fa"].brand,
+    url: abs(href(lang, "/")),
+    logo: abs("/brand/logo.svg"),
+  };
+  if (profiles.length) data.sameAs = profiles;
+  // «<» is escaped so that no text can ever close the script element
+  return JSON.stringify(data).replace(/</g, "\\u003c");
+}
+
 /**
  * A page's own title and description, its canonical address and its twin in the other language.
  * `image` is a picture of our own (/media/… or /photos/…) for link previews.
@@ -29,7 +63,7 @@ export function pageMeta(lang: Lang, path: string, title: string, description?: 
   return {
     title,
     description: text,
-    alternates: { canonical: href(lang, path), languages: { fa: href("fa", path), en: href("en", path), "x-default": href("fa", path) } },
+    alternates: twins(lang, path),
     openGraph: {
       type: "website",
       siteName: c.brand,

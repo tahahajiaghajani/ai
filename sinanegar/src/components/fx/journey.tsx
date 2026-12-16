@@ -58,8 +58,9 @@ function Words({ paragraphs, keys }: { paragraphs: string[]; keys: string[] }) {
             <span key={i} className={key ? "jr-w jr-k" : "jr-w"}>
               {w}
             </span>,
-            " ",
           );
+          // a space between words only: one left after the last word makes the browser justify the closing line too
+          if (i < words.length - 1) out.push(" ");
         }
         return <p key={pi}>{out}</p>;
       })}
