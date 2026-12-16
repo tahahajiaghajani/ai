@@ -25,7 +25,7 @@ if (!routes || typeof routes !== "object" || !Object.keys(routes).length) {
 }
 
 /** the same for every visitor and every database: these may stay as they were built */
-const FIXED = /^\/(_not-found|_global-error|icon\.svg|apple-icon\.png)$/;
+const FIXED = /^\/(_not-found|_global-error|favicon\.ico|icon\.svg|apple-icon\.png)$/;
 /** one visitor's pages, the panel and the API: written per request, never at build time */
 const PRIVATE = /^\/(en\/)?(account|library|read|admin|api)(\/|$)/;
 
