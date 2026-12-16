@@ -18,6 +18,7 @@ import {
   updateMember,
   type Delivered,
 } from "@/lib/members";
+import { CodeSupersededError } from "@/lib/pro";
 import { text, type Result } from "@/lib/action";
 
 /** Admin: accounts, membership requests and codes, Pro. Every action runs through guard() (session check first). */
@@ -25,6 +26,23 @@ import { text, type Result } from "@/lib/action";
 /** The panel page the action came from is rendered again into its answer. */
 function refresh() {
   refreshRouter();
+}
+
+/** A code issue that another issue for the account replaced at the same moment: the dialog says so and offers no second try. */
+type Superseded = { ok: false; error: string; superseded: true };
+
+/**
+ * Runs an issue; when another issue for the account at the same moment replaced its code (CodeSupersededError), the
+ * page is drawn again (the codes and the request changed) and the answer says so.
+ */
+async function issuing<T>(fn: () => Promise<T>): Promise<{ r: T } | Superseded> {
+  try {
+    return { r: await fn() };
+  } catch (e) {
+    if (!(e instanceof CodeSupersededError)) throw e;
+    refresh();
+    return { ok: false, error: e.message, superseded: true };
+  }
 }
 
 /** What actually carried the code to the member; `warn` when nothing did (the admin sends it with the buttons). */
@@ -99,9 +117,11 @@ export async function adminDeleteMemberFromPage(input: Record<string, unknown>):
   });
 }
 
-export async function adminApproveRequest(input: Record<string, unknown>): Promise<Result<{ code: string; note: string; warn: boolean; name: string; phone: string }>> {
+export async function adminApproveRequest(input: Record<string, unknown>): Promise<Result<{ code: string; note: string; warn: boolean; name: string; phone: string }> | Superseded> {
   return guard(async () => {
-    const r = await approveRequest(text(input.id, 40), input.days);
+    const done = await issuing(() => approveRequest(text(input.id, 40), input.days));
+    if (!("r" in done)) return done;
+    const { r } = done;
     refresh();
     return { ok: true, message: "درخواست عضویت تأیید شد و کد عضویت صادر شد.", code: r.code, ...deliveredNote(r.delivered), name: r.user.name, phone: r.user.phone };
   });
@@ -115,9 +135,11 @@ export async function adminRejectRequest(input: Record<string, unknown>): Promis
   });
 }
 
-export async function adminIssueCode(input: Record<string, unknown>): Promise<Result<{ code: string; note: string; warn: boolean }>> {
+export async function adminIssueCode(input: Record<string, unknown>): Promise<Result<{ code: string; note: string; warn: boolean }> | Superseded> {
   return guard(async () => {
-    const r = await issueForMember(text(input.userId, 40), input.days);
+    const done = await issuing(() => issueForMember(text(input.userId, 40), input.days));
+    if (!("r" in done)) return done;
+    const { r } = done;
     refresh();
     const d = deliveredNote(r.delivered);
     const ended = r.ended ? ` کد قبلی (که استفاده شده بود) باطل شد و عضو از همه‌ی دستگاه‌ها خارج شد${r.passwordCleared ? "؛ رمزی هم که با آن کد ساخته شده بود پاک شد" : ""}.` : "";

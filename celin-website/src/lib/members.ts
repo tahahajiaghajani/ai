@@ -649,7 +649,7 @@ export async function approveRequest(requestId: string, daysInput?: unknown): Pr
   } catch (e) {
     // another issue for the account at the same moment («کد تازه», a second tab) gave the member a working code: the
     // request is answered by it and stays approved; this approval's code was neither shown nor sent
-    if (e instanceof CodeSupersededError) throw new UserError("درخواست تأیید شد، اما در همین لحظه کد دیگری برای همین حساب صادر شد و همان کد معتبر است؛ کد این تأیید فرستاده نشد. صفحه را تازه کنید.");
+    if (e instanceof CodeSupersededError) throw new CodeSupersededError(e.replacedLive, "درخواست تأیید شد، اما در همین لحظه کد دیگری برای همین حساب صادر شد و همان کد معتبر است؛ کد این تأیید فرستاده نشد.");
     // give the request back, so it can be approved again
     await c.from(REQUESTS).update({ status: "pending", decided_at: null }).eq("id", req.id);
     throw e;

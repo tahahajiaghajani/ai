@@ -19,6 +19,8 @@ const h = vi.hoisted(() => ({
   sms: [] as string[],
   /** the team's chat is down */
   notifyFails: false,
+  /** how many times a Server Action asked for the page to be drawn again (next/cache refresh) */
+  refreshes: 0,
   /** per request (AsyncLocalStorage): its own headers and cookie jar, for requests sent side by side */
   als: null as null | { getStore(): { headers: Record<string, string>; jar: unknown } | undefined; run<T>(store: { headers: Record<string, string>; jar: unknown }, f: () => T): T },
 }));
@@ -34,7 +36,7 @@ vi.mock("next/headers", async () => {
   h.als = new AsyncLocalStorage();
   return { cookies: async () => h.als!.getStore()?.jar ?? h.jar, headers: async () => new Headers(h.als!.getStore()?.headers ?? h.headers) };
 });
-vi.mock("next/cache", () => ({ unstable_cache: <T>(fn: T) => fn, revalidatePath: () => undefined, revalidateTag: () => undefined, refresh: () => undefined }));
+vi.mock("next/cache", () => ({ unstable_cache: <T>(fn: T) => fn, revalidatePath: () => undefined, revalidateTag: () => undefined, refresh: () => void h.refreshes++ }));
 vi.mock("next/server", () => ({ after: (f: () => unknown) => void h.later.push(f) }));
 vi.mock("@/lib/notify", () => ({
   notifyTeam: async (text: string) => {
@@ -92,6 +94,7 @@ beforeEach(() => {
   h.notes = [];
   h.sms = [];
   h.notifyFails = false;
+  h.refreshes = 0;
   fake.columns.celin_users = USERS_COLS;
   // created_at defaults to now(), as in the database: the start of the inserting transaction, so a row stored after
   // another one was written has a later time (microseconds there; here one millisecond on, at least)
@@ -614,6 +617,61 @@ describe("two issues for one account at the same moment", () => {
     expect(pro.body_fa).not.toMatch(/کد (Pro )?شما/);
     // a text message carries a code: none goes out without one
     expect(h.sms.filter((t) => t.startsWith("سلین | حساب شما Pro شد"))).toEqual([]);
+  });
+
+  it("the panel's «صدور کد» and «تأیید» that another issue replaced answer `superseded` and draw the page again (the dialog then says so in place of its button)", async () => {
+    await asAdmin();
+    const { adminApproveRequest, adminIssueCode } = await import("@/app/actions/admin-members");
+    const { issueForMember } = await import("@/lib/members");
+    const u = member("09121110318");
+    stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    holdFirstRevoke(() => issueForMember(u.id, 30));
+    const issued = await adminIssueCode({ userId: u.id, days: 30 });
+    expect(issued).toEqual({ ok: false, superseded: true, error: "در همین لحظه کد دیگری برای همین حساب صادر شد و جای این کد را گرفت؛ همان کد معتبر است و این یکی فرستاده نشد." });
+    expect(h.refreshes).toBe(1);
+    const req = { id: crypto.randomUUID(), user_id: u.id, business: "Shop", city: "", instagram: "", kind: "retail", note: "", status: "pending", reply: "", created_at: ago(1), decided_at: null };
+    fake.table("celin_pro_requests").push(req);
+    draws("7150", "8260");
+    holdFirstRevoke(() => issueForMember(u.id, 30));
+    expect(await adminApproveRequest({ id: req.id, days: 30 })).toEqual({ ok: false, superseded: true, error: "درخواست تأیید شد، اما در همین لحظه کد دیگری برای همین حساب صادر شد و همان کد معتبر است؛ کد این تأیید فرستاده نشد." });
+    expect(h.refreshes).toBe(2);
+    expect(req.status).toBe("approved");
+    // any other failure is a plain error, with nothing drawn again
+    expect(await adminIssueCode({ userId: crypto.randomUUID(), days: 30 })).toEqual({ ok: false, error: "حساب پیدا نشد." });
+    expect(h.refreshes).toBe(2);
+  });
+
+  it("the panel's issuing dialogs show an error inside the dialog, and for a replaced code close and say so at page level, with no button to issue again", async () => {
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const src = (f: string) => readFileSync(path.resolve(__dirname, "..", f), "utf8");
+    const actions = src("src/components/admin/pro-actions.tsx");
+    const dialogs = src("src/components/admin/pro-code-dialog.tsx");
+    const toasts = src("src/components/admin/toast.tsx");
+    // «تأیید و صدور کد» and «صدور کد»: no toast for an error (it would sit under the dialog's backdrop), the dialog shows it
+    for (const action of ["adminApproveRequest", "adminIssueCode"]) {
+      const at = actions.indexOf(`run(() => ${action}(`);
+      const call = actions.slice(at, actions.indexOf("onError: failed,", at) + 16);
+      expect(call).toContain("inline: true,");
+      expect(call).toMatch(/onError: failed,$/);
+      expect(call.split("run(").length).toBe(2);
+    }
+    expect(actions.match(/error=\{error\}/g)).toHaveLength(2);
+    const hook = actions.slice(actions.indexOf("function useDialogError"), actions.indexOf("export function ApproveRequestButton"));
+    expect(hook).toMatch(/if \(r\?\.superseded\) \{\s+close\(\);\s+superseded\(text\);\s+\} else setError\(text\);/);
+    // the page-level notice: its title, the action's text, and only «بستن»
+    const notice = dialogs.slice(dialogs.indexOf("function SupersededDialog"), dialogs.indexOf("/**", dialogs.indexOf("function SupersededDialog")));
+    expect(notice).toContain('title="کد دیگری همین الان صادر شد"');
+    expect(notice.match(/<Button\b/g)).toHaveLength(1);
+    expect(notice).toContain("بستن");
+    const days = dialogs.slice(dialogs.indexOf("export function DaysDialog"));
+    expect(days.indexOf("{error && (")).toBeGreaterThan(-1);
+    expect(days.indexOf("{error && (")).toBeLessThan(days.indexOf("{confirmLabel}"));
+    // the messages are drawn above an open modal dialog: a manual popover, shown again when one arrives
+    expect(toasts).toContain('popover="manual"');
+    expect(toasts).toContain("el.showPopover();");
+    expect(toasts).toContain("if (!opts.inline) toast(false, r.error);");
   });
 
   it("a new account whose code is issued twice at once: it is created, and the newer code is its code", async () => {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import type { Result } from "@/lib/action";
 
 type Toast = { id: number; ok: boolean; text: string };
@@ -9,8 +9,27 @@ export function toast(ok: boolean, text: string) {
   window.dispatchEvent(new CustomEvent("celin:toast", { detail: { ok, text } }));
 }
 
+/**
+ * The panel's messages, at the foot of the screen. A manual popover, shown again whenever a message arrives, so it is
+ * drawn in the top layer above an open modal dialog (and its blurred backdrop) instead of under it.
+ */
 export function Toaster() {
   const [items, setItems] = useState<Toast[]>([]);
+  const ref = useRef<HTMLDivElement>(null);
+  const shown = useRef(0);
+  useEffect(() => {
+    const el = ref.current;
+    const added = items.length > 0 && items[items.length - 1].id !== shown.current;
+    shown.current = items.length ? items[items.length - 1].id : 0;
+    if (!el || typeof el.showPopover !== "function") return;
+    try {
+      // shown again, it goes above whatever entered the top layer since (a dialog opened after it)
+      if (el.matches(":popover-open") && (added || !items.length)) el.hidePopover();
+      if (items.length && !el.matches(":popover-open")) el.showPopover();
+    } catch {
+      // detached, or popovers not supported after all: the messages still show, as a fixed block
+    }
+  }, [items]);
   useEffect(() => {
     let n = 0;
     const on = (e: Event) => {
@@ -23,9 +42,16 @@ export function Toaster() {
     return () => window.removeEventListener("celin:toast", on);
   }, []);
   return (
-    <div aria-live="polite" className="pointer-events-none fixed inset-x-0 bottom-5 z-[100] flex flex-col items-center gap-2 px-4">
+    // the popover's own browser styles (inset 0, margin auto, a border, a canvas ground) are set back to the panel's;
+    // closed, the browser hides it (no display class outside :popover-open)
+    <div
+      ref={ref}
+      popover="manual"
+      aria-live="polite"
+      className="pointer-events-none fixed inset-x-0 top-auto bottom-5 z-[100] m-0 h-auto w-auto max-w-none overflow-visible border-0 bg-transparent p-0 px-4 text-ink [&:popover-open]:flex [&:popover-open]:flex-col [&:popover-open]:items-center [&:popover-open]:gap-2"
+    >
       {items.map((t) => (
-        <div key={t.id} className={`pointer-events-auto flex max-w-lg animate-fade-in items-start gap-2.5 border bg-white px-5 py-3 text-sm shadow-[0_10px_40px_rgb(20_17_15/0.14)] ${t.ok ? "border-line" : "border-danger/40"}`}>
+        <div key={t.id} className={`pointer-events-auto mx-auto flex w-fit max-w-lg animate-fade-in items-start gap-2.5 border bg-white px-5 py-3 text-sm shadow-[0_10px_40px_rgb(20_17_15/0.14)] ${t.ok ? "border-line" : "border-danger/40"}`}>
           <span className={`mt-1 size-1.5 shrink-0 rounded-full ${t.ok ? "bg-success" : "bg-danger"}`} />
           <span>{t.text}</span>
         </div>
@@ -34,23 +60,30 @@ export function Toaster() {
   );
 }
 
-/** Runs a Server Action with pending state and a toast. */
+/**
+ * Runs a Server Action with pending state and a toast. `silent`: no toast for a success; `inline`: none for an error
+ * either (the caller shows it, e.g. in its dialog). onError also gets the failed answer itself (undefined when the
+ * server could not be reached).
+ */
 export function useAction() {
   const [pending, start] = useTransition();
-  const run = <T,>(fn: () => Promise<Result<T>>, opts: { silent?: boolean; onOk?: (r: Result<T> & { ok: true }) => void; onError?: (error: string) => void } = {}) =>
+  const run = <R extends Result>(
+    fn: () => Promise<R>,
+    opts: { silent?: boolean; inline?: boolean; onOk?: (r: Extract<R, { ok: true }>) => void; onError?: (error: string, r?: Extract<R, { ok: false }>) => void } = {},
+  ) =>
     start(async () => {
       try {
         const r = await fn();
         if (r.ok) {
           if (!opts.silent) toast(true, r.message ?? "انجام شد.");
-          opts.onOk?.(r);
+          opts.onOk?.(r as Extract<R, { ok: true }>);
         } else {
-          toast(false, r.error);
-          opts.onError?.(r.error);
+          if (!opts.inline) toast(false, r.error);
+          opts.onError?.(r.error, r as Extract<R, { ok: false }>);
         }
       } catch (e) {
         const msg = e instanceof Error && e.message ? "ارتباط با سرور برقرار نشد؛ دوباره امتحان کنید." : "خطا";
-        toast(false, msg);
+        if (!opts.inline) toast(false, msg);
         opts.onError?.(msg);
       }
     });

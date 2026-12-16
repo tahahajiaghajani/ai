@@ -181,12 +181,13 @@ export class NoFreeCodeError extends UserError {
  * Thrown by issueCode when another issue for the same account, at the same moment, replaced the code it had just
  * stored (two admins or tabs, an approval and «کد تازه», an automatic Pro): the newer code is the account's code, so
  * this one is neither shown nor sent. `replacedLive`: a code this issue revoked had been used — the caller still ends
- * what was opened with it (members.ts endCodeAccess).
+ * what was opened with it (members.ts endCodeAccess). The panel's action draws the page again and its dialog shows the
+ * message in place of its button (actions/admin-members.ts).
  */
 export class CodeSupersededError extends UserError {
   readonly replacedLive: boolean;
-  constructor(replacedLive: boolean) {
-    super("در همین لحظه کد دیگری برای همین حساب صادر شد و جای این کد را گرفت؛ همان کد معتبر است و این یکی فرستاده نشد. صفحه را تازه کنید.");
+  constructor(replacedLive: boolean, message = "در همین لحظه کد دیگری برای همین حساب صادر شد و جای این کد را گرفت؛ همان کد معتبر است و این یکی فرستاده نشد.") {
+    super(message);
     this.name = "CodeSupersededError";
     this.replacedLive = replacedLive;
   }

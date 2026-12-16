@@ -10,6 +10,26 @@ import { useAction } from "@/components/admin/toast";
 
 type Size = "sm" | "md";
 
+/**
+ * The answer of an issuing dialog's action when it fails: shown in the dialog, above its buttons — except a code that
+ * another issue replaced at that very moment (`superseded`; the action has drawn the page again): this dialog closes
+ * and the page-level notice says so, with no button to issue once more (it would replace the code just sent).
+ */
+function useDialogError(setOpen: (open: boolean) => void, superseded: (text: string) => void) {
+  const [error, setError] = useState("");
+  const close = () => {
+    setOpen(false);
+    setError("");
+  };
+  const failed = (text: string, r?: { ok: false; error: string; superseded?: true }) => {
+    if (r?.superseded) {
+      close();
+      superseded(text);
+    } else setError(text);
+  };
+  return { error, close, failed };
+}
+
 export function ApproveRequestButton({
   id,
   name,
@@ -29,7 +49,8 @@ export function ApproveRequestButton({
 }) {
   const [open, setOpen] = useState(false);
   const { pending, run } = useAction();
-  const { show } = useProCode();
+  const { show, superseded } = useProCode();
+  const { error, close, failed } = useDialogError(setOpen, superseded);
   return (
     <>
       <Button variant="gold" size={size} icon="check" onClick={() => setOpen(true)}>
@@ -37,18 +58,21 @@ export function ApproveRequestButton({
       </Button>
       <DaysDialog
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={close}
         title="تأیید درخواست عضویت"
         confirmLabel="تأیید و صدور کد"
         defaultDays={defaultDays}
         pending={pending}
+        error={error}
         onConfirm={(days) =>
           run(() => adminApproveRequest({ id, days }), {
             silent: true,
+            inline: true,
             onOk: (r) => {
-              setOpen(false);
+              close();
               show({ code: r.code, name: r.name || name, phone: r.phone || phone, note: r.note, warn: r.warn, href: `/admin/users/${userId}`, fresh: true });
             },
+            onError: failed,
           })
         }
       >
@@ -113,7 +137,8 @@ export function IssueCodeButton({
 }) {
   const [open, setOpen] = useState(false);
   const { pending, run } = useAction();
-  const { show } = useProCode();
+  const { show, superseded } = useProCode();
+  const { error, close, failed } = useDialogError(setOpen, superseded);
   return (
     <>
       <Button variant={variant} size={size} icon="plus" onClick={() => setOpen(true)}>
@@ -121,18 +146,21 @@ export function IssueCodeButton({
       </Button>
       <DaysDialog
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={close}
         title="صدور کد عضویت"
         confirmLabel="صدور کد"
         defaultDays={defaultDays}
         pending={pending}
+        error={error}
         onConfirm={(days) =>
           run(() => adminIssueCode({ userId, days }), {
             silent: true,
+            inline: true,
             onOk: (r) => {
-              setOpen(false);
+              close();
               show({ code: r.code, name, phone, note: r.note, warn: r.warn, href: `/admin/users/${userId}`, fresh: true });
             },
+            onError: failed,
           })
         }
       >
