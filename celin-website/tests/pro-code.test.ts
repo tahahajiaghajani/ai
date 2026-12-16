@@ -439,6 +439,24 @@ describe("two issues for one account at the same moment", () => {
     }
   });
 
+  it("an issue that finds a newer code of the account already stored says so, even before that newer issue revoked it", async () => {
+    const u = member("09121110309");
+    stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    const first = pro.issueCode(u.id, { days: 30 });
+    const firstDone = first.then(
+      () => undefined,
+      () => undefined,
+    );
+    // the second issue's revoke waits until the first issue has answered
+    let revokes = 0;
+    fake.hold = (q) => (q.table === "celin_pro_codes" && q.op === "update" && (q.values as Record<string, unknown>)?.revoked_at && ++revokes === 2 ? firstDone : undefined);
+    const second = pro.issueCode(u.id, { days: 30 });
+    await expect(first).rejects.toMatchObject({ name: "CodeSupersededError" });
+    expect(await second).toMatchObject({ code: "6040" });
+    expect(open(u.id).map((r) => r.hint)).toEqual(["40"]);
+  });
+
   it("«کد تازه» while an approval is issuing: the newer code works, the request stays approved, and the used code's sessions end", async () => {
     await asAdmin();
     const { approveRequest, issueForMember } = await import("@/lib/members");
