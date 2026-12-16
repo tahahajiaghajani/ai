@@ -9,11 +9,13 @@ import {
   PROFILE_COLUMNS,
   USERS,
   checkPassword,
+  codeDevice,
   currentUser,
   endUserSession,
   hashPassword,
   isAdminRow,
   isKnownDevice,
+  markCodeDevice,
   markKnownDevice,
   sessionState,
   setProHint,
@@ -27,7 +29,7 @@ import { href } from "@/lib/i18n";
 import { markAllRead } from "@/lib/messages";
 import { notifyTeam } from "@/lib/notify";
 import { CodeRevokedError, codeState, findCode, normalizeCode, proStatus, REQUESTS, startsLiveLegacyCode, touchCode } from "@/lib/pro";
-import { allow, limited, limitedUntil } from "@/lib/rate-limit";
+import { allow, limited, limitedUntil, release } from "@/lib/rate-limit";
 import { clientIp } from "@/lib/request";
 import { getSettings } from "@/lib/settings";
 import { langOf, text, type Lang, type Result } from "@/lib/action";
@@ -39,6 +41,11 @@ const MSG = {
   soon: { fa: "ورود به حساب به‌زودی فعال می‌شود.", en: "Accounts open soon." },
   adminPassword: { fa: "رمز حساب مدیر را باید از پنل مدیریت (کاربران) تعیین کرد.", en: "The password of an admin account is set in the admin panel (Users)." },
   rate: { fa: "تلاش‌های زیادی انجام شد؛ چند دقیقه‌ی دیگر دوباره امتحان کنید.", en: "Too many attempts — please try again in a few minutes." },
+  // code entry paused for everyone (failed-attempt budgets): the same for everyone, it may last up to a day
+  paused: {
+    fa: "ورود با کد فعلاً متوقف است؛ کمی بعد دوباره امتحان کنید، یا اگر رمز عبور دارید با شماره و رمز وارد شوید.",
+    en: "Signing in with a code is paused for now. Please try again later, or sign in with your number and password if you have one.",
+  },
   name: { fa: "نام و نام خانوادگی را بنویسید.", en: "Please enter your full name." },
   phone: { fa: "شماره‌ی موبایل معتبر نیست (مثلاً ۰۹۱۲۳۴۵۶۷۸۹).", en: "Please enter a valid Iranian mobile number (e.g. 09123456789)." },
   email: { fa: "نشانی ایمیل معتبر نیست.", en: "The e-mail address is not valid." },
@@ -187,13 +194,19 @@ export async function signIn(input: Record<string, unknown>): Promise<Result<{ n
 
 /**
  * Failed code attempts from everywhere together. With 9,000 numbers, the per-address limits do not stop someone
- * guessing from many addresses; these do: once one is used up, entering a code answers «too many attempts» to
- * everyone until its window ends (signing in with a password is not affected), and the team is told once per window.
+ * guessing from many addresses; these do: once one is used up, code entry is paused for everyone until its window ends
+ * (an hour, or a day, from the first failed try of that window) — signing in with a password is not affected, and a
+ * browser that proved an account may still enter that account's code (VOUCHED_ALLOWANCE) — and the team is told once
+ * per window. A slot is taken before a code is looked at and given back when the answer is not a failure, so requests
+ * sent side by side never get more tries than the budget.
  */
 const CODE_FAIL_BUDGETS = [
   { key: "code-fail:global:h", window: 3600, max: 30, span: "یک ساعت" },
   { key: "code-fail:global:d", window: 86400, max: 150, span: "یک روز" },
 ] as const;
+
+/** While code entry is paused: the failures a day a browser that proved an account may still make (signed in to it, or its code-device mark). */
+const VOUCHED_ALLOWANCE = { window: 86400, max: 5 };
 
 /** When entering a code opens again, while a failed-attempt budget is used up; null while it is open. */
 async function codesPausedUntil(): Promise<number | null> {
@@ -201,16 +214,17 @@ async function codesPausedUntil(): Promise<number | null> {
   return ends.length ? Math.max(...ends) : null;
 }
 
-/** Counts a failed code attempt. The attempt that uses up a budget tells the team, after the answer and never in its way. */
-async function codeFailed(): Promise<void> {
+/** A budget that a failed attempt (or a refused slot) found used up tells the team, once per window, after the answer and never in its way. */
+async function tellTeamIfPaused(): Promise<void> {
   for (const b of CODE_FAIL_BUDGETS) {
-    await allow(b.key, b.window, b.max);
     const until = await limitedUntil(b.key, b.window, b.max);
     // the key names the window: only the first request that finds it used up sends the message
     if (until === null || !(await allow(`code-fail:told:${b.key}:${until}`, b.window, 1))) continue;
     after(async () => {
       try {
-        await notifyTeam(`ورود با کد عضویت به‌خاطر تلاش‌های ناموفق زیاد تا ${formatDate(new Date(until).toISOString(), "fa", true)} متوقف شد؛ ورود با رمز عبور کار می‌کند.\n${num(b.max, "fa")} تلاش ناموفق با کد در ${b.span}، از همه‌ی نشانی‌ها با هم.`);
+        await notifyTeam(
+          `ورود با کد عضویت به‌خاطر تلاش‌های ناموفق زیاد تا ${formatDate(new Date(until).toISOString(), "fa", true)} متوقف شد؛ ورود با رمز عبور کار می‌کند، و مرورگری که پیش‌تر با کد همان حساب وارد شده هم می‌تواند وارد شود.\n${num(b.max, "fa")} تلاش ناموفق با کد در ${b.span}، از همه‌ی نشانی‌ها با هم.`,
+        );
       } catch (e) {
         console.error("[account] code pause message", e);
       }
@@ -219,15 +233,34 @@ async function codeFailed(): Promise<void> {
 }
 
 /**
+ * The account a browser proves while code entry is paused: the one it is signed in to, else the one whose code signed
+ * in here before (codeDevice), while that mark is of the account's current session version and the account may sign
+ * in with a code (not admin, not disabled); null otherwise.
+ */
+async function vouchedAccount(me: Account | null): Promise<string | null> {
+  if (me) return me.id;
+  const mark = await codeDevice();
+  if (!mark) return null;
+  const { data, error } = await db()!.from(USERS).select("session_version, role, disabled").eq("id", mark.id).maybeSingle();
+  const u = data as Pick<Account, "session_version" | "role" | "disabled"> | null;
+  return !error && u && u.session_version === mark.ver && !isAdminRow(u) && !u.disabled ? mark.id : null;
+}
+
+/**
  * Enters a membership or Pro code (4 digits, or an older 12-digit one). Signed in: unlocks stock and prices on this
  * account (the code must be its own). Signed out: the code also signs its account in — the way in for accounts the
  * admin created without a password (the owner's choice: the code alone, no phone number). Four digits can be
  * guessed, so attempts are limited per IP (10 in 15 minutes, 30 a day; an IPv6 /64 is one address) and from
  * everywhere together (60 a minute), failed attempts from everywhere together pause code entry (30 an hour, 150 a
- * day: CODE_FAIL_BUDGETS), and the answers do not map the numbers: signed out, a revoked code, an admin account's and
- * a disabled account's code answer exactly like an unknown one (only an expired code says so); signed in, so does
- * another account's code. Four digits that start an older 12-digit code that is not revoked answer `more` (the member
- * is typing it; the field asks for the rest) — that answer and a success are the only ones not counted as failed.
+ * day: CODE_FAIL_BUDGETS; a slot is taken before the lookup), and the answers do not map the numbers: signed out, a
+ * revoked code, an admin account's and a disabled account's code answer exactly like an unknown one (only an expired
+ * code says so); signed in, so does another account's code. Four digits that start an older 12-digit code that is not
+ * revoked answer `more` (the member is typing it; the field asks for the rest) — that answer and a success are the
+ * only ones not counted as failed.
+ * The pause is checked first (a member trying again while it lasts uses up none of their own limits) and answered the
+ * same for everyone (MSG.paused), except for a browser that proves an account (vouchedAccount): it may enter that
+ * account's code, with VOUCHED_ALLOWANCE failures a day of its own and none of everyone's budget; any other code from
+ * it gets the pause answer too.
  */
 export async function enterCode(input: Record<string, unknown>): Promise<Result<{ next: string; signedIn: boolean }> | { ok: false; more: true; error?: undefined; field?: undefined }> {
   const lang = langOf(input.lang);
@@ -237,33 +270,54 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
     accountsOff("pro code");
     return { ok: false, error: MSG.soon[lang] };
   }
+  const paused = { ok: false as const, error: MSG.paused[lang] };
+  const me = await currentUser();
+  const vouched = (await codesPausedUntil()) !== null ? await vouchedAccount(me) : undefined;
+  if (vouched === null) return paused;
   const ip = await ipKey();
   if (!(await allow(`code:${ip}`, 900, 10)) || !(await allow(`code-day:${ip}`, 86400, 30)) || !(await allow("code:global", 60, 60))) return { ok: false, error: MSG.rate[lang] };
-  if ((await codesPausedUntil()) !== null) return { ok: false, error: MSG.rate[lang] };
+  // a slot of each budget before the code is looked at (celin_hit_rate_limit counts and answers in one step)
+  const slots = vouched ? [{ key: `code-fail:acct:${vouched}`, ...VOUCHED_ALLOWANCE }] : CODE_FAIL_BUDGETS;
+  const held: (typeof slots)[number][] = [];
+  const giveBack = () => Promise.all(held.map((s) => release(s.key, s.window).catch((e) => console.error("[account] code slot", e))));
+  for (const s of slots) {
+    if (!(await allow(s.key, s.window, s.max))) {
+      await giveBack();
+      if (!vouched) await tellTeamIfPaused();
+      return paused;
+    }
+    held.push(s);
+  }
   const failed = async (error: string = MSG.codeBad[lang]) => {
-    await codeFailed();
+    if (!vouched) await tellTeamIfPaused();
     return { ok: false as const, error, field: "code" };
   };
-  if (!norm) return failed();
+  if (!norm) return vouched ? paused : failed();
   let row;
   try {
     row = await findCode(norm);
   } catch (e) {
     console.error("[account] code lookup", e);
+    await giveBack();
     return { ok: false, error: MSG.db[lang] };
   }
+  // while paused, a code that is not the vouched account's is answered like the pause itself (and uses its allowance)
+  if (vouched && row && row.user_id !== vouched) return paused;
   if (!row) {
     // the first group of an older 12-digit code that is not revoked: the field sent it by itself, the member types on
     let more = false;
     try {
-      more = await startsLiveLegacyCode(norm);
+      more = await startsLiveLegacyCode(norm, vouched);
     } catch (e) {
       console.error("[account] older code lookup", e);
     }
-    return more ? { ok: false, more: true } : failed();
+    if (more) {
+      await giveBack();
+      return { ok: false, more: true };
+    }
+    return vouched ? paused : failed();
   }
 
-  const me = await currentUser();
   if (me && me.id !== row.user_id) return failed();
   const state = codeState(row);
   if (state === "revoked") return failed(me ? MSG.codeRevoked[lang] : MSG.codeBad[lang]);
@@ -271,7 +325,10 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
   let user: Account | null = me;
   if (!user) {
     const { data, error } = await c.from(USERS).select(`${PROFILE_COLUMNS}, password_hash`).eq("id", row.user_id).maybeSingle();
-    if (error) return { ok: false, error: MSG.db[lang] };
+    if (error) {
+      await giveBack();
+      return { ok: false, error: MSG.db[lang] };
+    }
     const found = data as (Account & { password_hash: string | null }) | null;
     // never an admin account (the panel is opened with the password only; a code travels by SMS, WhatsApp…) and never
     // a disabled one — answered like an unknown code, so trying numbers tells nothing about the accounts
@@ -286,6 +343,7 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
     // revoked or replaced a moment ago: refused, so no session outlives the revocation
     if (e instanceof CodeRevokedError) return failed(me ? MSG.codeRevoked[lang] : MSG.codeBad[lang]);
     console.error("[account] code touch", e);
+    await giveBack();
     return { ok: false, error: MSG.failed[lang] };
   }
   if (me) {
@@ -295,6 +353,9 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
     await c.from(USERS).update({ last_sign_in_at: new Date().toISOString() }).eq("id", user.id);
     await startUserSession(user, true, "code");
   }
+  // this browser has proved the account: it may enter its code while code entry is paused
+  await markCodeDevice(user);
+  await giveBack();
   return { ok: true, message: MSG.proOn[lang], next: safeNext(input.next, lang), signedIn: !me };
 }
 

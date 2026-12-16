@@ -6,7 +6,8 @@
 -- 1. a unique index over the hashes of codes that are not revoked: two codes that can be used never share a number;
 -- 2. a plain index over every hash, for the lookup of what someone typed (it may find the old revoked row and the
 --    new one; the site takes the one that works).
--- 3. a trigger that keeps the tombstone of every deleted code someone may still type, in the delete's own transaction.
+-- 3. a trigger that keeps the tombstone of every deleted code someone may still type, in the delete's own transaction;
+-- 4. a function that gives back a rate-limit slot in one step (the code attempts take one before a code is looked at).
 -- The site works the same before this file runs: a revoked code's number is then never issued again, and the site
 -- writes a deleted account's tombstones itself (it still does: one written twice is harmless).
 
@@ -104,6 +105,23 @@ create trigger celin_pro_codes_retire_on_delete
 -- the trigger's functions are never called through the API
 revoke all on function public.celin_live_tombstones(jsonb) from public, anon, authenticated;
 revoke all on function public.celin_retire_deleted_code() from public, anon, authenticated;
+
+-- ------------------------------------------------------------------ 4. a rate-limit slot given back in one step
+-- A code attempt takes a slot of the failed-attempt budgets before the code is looked at (celin_hit_rate_limit) and
+-- gives it back when the answer is not a failure (src/lib/rate-limit.ts release): one statement, so slots given back
+-- side by side are never lost. Only within the window the key is in now (a window that started again keeps its count).
+create or replace function public.celin_release_rate_limit(p_key text, p_window integer)
+returns void
+language sql
+security definer
+set search_path = public
+as $$
+  update celin_rate_limits set count = count - 1
+  where key = p_key and count > 0 and window_start >= now() - make_interval(secs => p_window);
+$$;
+
+revoke all on function public.celin_release_rate_limit(text, integer) from public, anon, authenticated;
+grant execute on function public.celin_release_rate_limit(text, integer) to service_role;
 
 insert into public.celin_migrations (name) values ('20261215100000_celin_short_codes') on conflict (name) do nothing;
 

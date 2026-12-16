@@ -95,6 +95,14 @@ describe("the short-codes SQL file", () => {
     expect(code.indexOf("insert into public.celin_migrations")).toBeGreaterThan(code.indexOf(create));
   });
 
+  it("gives back a rate-limit slot in one step, only within its window, callable by the server only", () => {
+    const fn = /create or replace function public\.celin_release_rate_limit\(p_key text, p_window integer\)\s+returns void\s+language sql\s+security definer\s+set search_path = public\s+as \$\$([^]*?)\$\$;/.exec(code);
+    expect(fn).not.toBeNull();
+    expect(fn![1].replace(/\s+/g, " ").trim()).toBe("update celin_rate_limits set count = count - 1 where key = p_key and count > 0 and window_start >= now() - make_interval(secs => p_window);");
+    expect(code).toContain("revoke all on function public.celin_release_rate_limit(text, integer) from public, anon, authenticated;");
+    expect(code).toContain("grant execute on function public.celin_release_rate_limit(text, integer) to service_role;");
+  });
+
   it("records itself and ends by reloading the API's schema", () => {
     const record = `insert into public.celin_migrations (name) values ('${NAME}') on conflict (name) do nothing;`;
     expect(code).toContain(record);

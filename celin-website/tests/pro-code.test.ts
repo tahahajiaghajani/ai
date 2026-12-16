@@ -19,6 +19,8 @@ const h = vi.hoisted(() => ({
   sms: [] as string[],
   /** the team's chat is down */
   notifyFails: false,
+  /** per request (AsyncLocalStorage): its own headers and cookie jar, for requests sent side by side */
+  als: null as null | { getStore(): { headers: Record<string, string>; jar: unknown } | undefined; run<T>(store: { headers: Record<string, string>; jar: unknown }, f: () => T): T },
 }));
 
 // generateCode's random digits can be dictated (draws below); with none queued they are random as always
@@ -27,7 +29,11 @@ vi.mock("node:crypto", async (importOriginal) => {
   const randomInt = ((...a: [number]) => (h.digits.length ? h.digits.shift()! : real.randomInt(...a))) as typeof real.randomInt;
   return { ...real, default: { ...real, randomInt }, randomInt };
 });
-vi.mock("next/headers", () => ({ cookies: async () => h.jar, headers: async () => new Headers(h.headers) }));
+vi.mock("next/headers", async () => {
+  const { AsyncLocalStorage } = await import("node:async_hooks");
+  h.als = new AsyncLocalStorage();
+  return { cookies: async () => h.als!.getStore()?.jar ?? h.jar, headers: async () => new Headers(h.als!.getStore()?.headers ?? h.headers) };
+});
 vi.mock("next/cache", () => ({ unstable_cache: <T>(fn: T) => fn, revalidatePath: () => undefined, revalidateTag: () => undefined, refresh: () => undefined }));
 vi.mock("next/server", () => ({ after: (f: () => unknown) => void h.later.push(f) }));
 vi.mock("@/lib/notify", () => ({
@@ -905,6 +911,9 @@ describe("entering a code", async () => {
 describe("failed code attempts from everywhere together", async () => {
   const { enterCode } = await import("@/app/actions/account");
   const RATE = "Too many attempts — please try again in a few minutes.";
+  /** the answer while code entry is paused: the same for everyone, it promises no minutes and points to the password */
+  const PAUSED = "Signing in with a code is paused for now. Please try again later, or sign in with your number and password if you have one.";
+  const PAUSED_FA = "ورود با کد فعلاً متوقف است؛ کمی بعد دوباره امتحان کنید، یا اگر رمز عبور دارید با شماره و رمز وارد شوید.";
   const T0 = Date.parse("2026-12-15T08:00:00Z");
   let n = 0;
   /** one try from an address of its own (the per-address limits never stop these) */
@@ -920,7 +929,7 @@ describe("failed code attempts from everywhere together", async () => {
     vi.setSystemTime(new Date(T0));
   });
 
-  it("after 30 in an hour, code entry answers «too many attempts» to everyone until the hour ends; the team is told once; passwords still work", async () => {
+  it("after 30 in an hour, code entry is paused for everyone until an hour after the first of them; the team is told once; passwords still work", async () => {
     const { hashPassword } = await import("@/lib/auth");
     const { signIn } = await import("@/app/actions/account");
     const a = member("09121110220");
@@ -928,17 +937,19 @@ describe("failed code attempts from everywhere together", async () => {
     const pw = member("09121110221", { password_hash: await hashPassword("a-good-password") });
     for (let i = 0; i < 30; i++) expect(await fromAnywhere(String(5000 + i))).toMatchObject({ ok: false, field: "code" });
     // even the right code, from an address that never tried
-    expect(await fromAnywhere("4827")).toEqual({ ok: false, error: RATE });
-    expect(await fromAnywhere("5999")).toEqual({ ok: false, error: RATE });
+    expect(await fromAnywhere("4827")).toEqual({ ok: false, error: PAUSED });
+    expect(await fromAnywhere("5999")).toEqual({ ok: false, error: PAUSED });
+    h.headers = { "x-forwarded-for": "203.0.200.1" };
+    expect(await enterCode({ code: "4827", lang: "fa" })).toEqual({ ok: false, error: PAUSED_FA });
     expect((h.jar as FakeJar).get("celin_session")).toBeUndefined();
     await afterAnswer();
     expect(h.notes).toHaveLength(1);
-    expect(h.notes[0]).toMatch(/^ورود با کد عضویت به‌خاطر تلاش‌های ناموفق زیاد تا .+ متوقف شد؛ ورود با رمز عبور کار می‌کند\./);
+    expect(h.notes[0]).toMatch(/^ورود با کد عضویت به‌خاطر تلاش‌های ناموفق زیاد تا .+ متوقف شد؛ ورود با رمز عبور کار می‌کند/);
     expect(await signIn({ login: pw.phone, password: "a-good-password", lang: "fa" })).toMatchObject({ ok: true });
     h.jar = new FakeJar();
     // more tries in the same hour: no second message
     vi.setSystemTime(new Date(T0 + 40 * 60_000));
-    expect(await fromAnywhere("4827")).toEqual({ ok: false, error: RATE });
+    expect(await fromAnywhere("4827")).toEqual({ ok: false, error: PAUSED });
     await afterAnswer();
     expect(h.notes).toHaveLength(1);
     // the hour is over
@@ -955,11 +966,11 @@ describe("failed code attempts from everywhere together", async () => {
       for (let i = 0; i < 25; i++) expect(await fromAnywhere(String(5000 + i))).toMatchObject({ ok: false, field: "code" });
     }
     vi.setSystemTime(new Date(T0 + 7 * 3600_000));
-    expect(await fromAnywhere("4827")).toEqual({ ok: false, error: RATE });
+    expect(await fromAnywhere("4827")).toEqual({ ok: false, error: PAUSED });
     await afterAnswer();
     expect(h.notes).toHaveLength(1);
     vi.setSystemTime(new Date(T0 + 23 * 3600_000));
-    expect(await fromAnywhere("4827")).toEqual({ ok: false, error: RATE });
+    expect(await fromAnywhere("4827")).toEqual({ ok: false, error: PAUSED });
     vi.setSystemTime(new Date(T0 + 24 * 3600_000 + 5000));
     expect(await fromAnywhere("4827")).toMatchObject({ ok: true });
   });
@@ -976,8 +987,161 @@ describe("failed code attempts from everywhere together", async () => {
   it("a message to the team that fails never changes the answer", async () => {
     h.notifyFails = true;
     for (let i = 0; i < 30; i++) await fromAnywhere(String(5000 + i));
-    expect(await fromAnywhere("5999")).toEqual({ ok: false, error: RATE });
+    expect(await fromAnywhere("5999")).toEqual({ ok: false, error: PAUSED });
     await expect(afterAnswer()).resolves.toBeUndefined();
+  });
+
+  it("wrong codes sent side by side never get more tries than the budget: a slot is taken before a code is looked at", async () => {
+    const a = member("09121110224");
+    stored("4827", { user_id: a.id });
+    const answers = await Promise.all(
+      Array.from({ length: 60 }, (_, i) => h.als!.run({ headers: { "x-forwarded-for": `203.1.${i >> 8}.${i & 255}` }, jar: new FakeJar() }, () => enterCode({ code: String(5000 + i), lang: "en" }))),
+    );
+    // exactly the hour's 30 were looked at (and answered as wrong codes); the others were paused before any lookup
+    expect(answers.filter((r) => !r.ok && "field" in r && r.field === "code")).toHaveLength(30);
+    expect(answers.filter((r) => !r.ok && r.error === PAUSED)).toHaveLength(30);
+    expect(await fromAnywhere("4827")).toEqual({ ok: false, error: PAUSED });
+  });
+
+  it.each([
+    ["in one step (the SQL file's celin_release_rate_limit)", true],
+    ["before the SQL file (written over the count read, again after a clash)", false],
+  ])("a slot taken by a success or a «keep typing» answer is given back %s, also when they come side by side with wrong codes", async (_, rpc) => {
+    let calls = 0;
+    if (rpc)
+      fake.rpcs.celin_release_rate_limit = (a) => {
+        calls++;
+        const r = fake.table("celin_rate_limits").find((x) => x.key === a.p_key) as { window_start: string; count: number } | undefined;
+        if (r && r.count > 0 && Date.parse(r.window_start) >= Date.now() - Number(a.p_window) * 1000) r.count--;
+        return { data: null, error: null };
+      };
+    stored("1111 2222 3333");
+    const a = member("09121110225");
+    stored("4827", { user_id: a.id });
+    const send = (code: string, i: number) => h.als!.run({ headers: { "x-forwarded-for": `203.2.${i >> 8}.${i & 255}` }, jar: new FakeJar() }, () => enterCode({ code, lang: "en" }));
+    // thirty side by side: each holds a slot while it is looked at
+    const answers = await Promise.all([...Array.from({ length: 19 }, (_, i) => send(String(5000 + i), i)), ...Array.from({ length: 10 }, (_, i) => send("1111", 100 + i)), send("4827", 200)]);
+    expect(answers.filter((r) => "more" in r)).toHaveLength(10);
+    expect(answers.filter((r) => r.ok)).toHaveLength(1);
+    expect(failedThisHour()).toBe(19);
+    expect(calls).toBe(rpc ? 22 : 0);
+    // eleven more wrong codes are still looked at, the twelfth is not
+    for (let i = 0; i < 11; i++) expect(await fromAnywhere(String(6000 + i))).toMatchObject({ ok: false, field: "code" });
+    expect(await fromAnywhere("6999")).toEqual({ ok: false, error: PAUSED });
+  });
+
+  it("is checked first: a member who tries again while it lasts uses up none of the address's own tries", async () => {
+    const a = member("09121110226");
+    stored("4827", { user_id: a.id });
+    for (let i = 0; i < 30; i++) await fromAnywhere(String(5000 + i));
+    h.headers = { "x-forwarded-for": "198.51.100.77" };
+    for (let i = 0; i < 40; i++) expect(await enterCode({ code: "4827", lang: "en" })).toEqual({ ok: false, error: PAUSED });
+    expect(fake.table("celin_rate_limits").filter((r) => String(r.key).startsWith("code:") || String(r.key).startsWith("code-day:"))).toHaveLength(30 * 2 + 1);
+    vi.setSystemTime(new Date(T0 + 60 * 60_000 + 1000));
+    h.headers = { "x-forwarded-for": "198.51.100.77" };
+    expect(await enterCode({ code: "4827", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+  });
+});
+
+describe("while code entry is paused, a browser that proved an account", async () => {
+  const { enterCode } = await import("@/app/actions/account");
+  const PAUSED = "Signing in with a code is paused for now. Please try again later, or sign in with your number and password if you have one.";
+  const T0 = Date.parse("2026-12-15T08:00:00Z");
+  let n = 0;
+  /** a try from its own address, in browser `jar` */
+  const tryIn = (jar: FakeJar, code: string) => {
+    n++;
+    h.jar = jar;
+    h.headers = { "x-forwarded-for": `203.3.${n >> 8}.${n & 255}` };
+    return enterCode({ code, lang: "en" });
+  };
+  /** 30 wrong codes from everywhere: code entry is paused for the hour */
+  async function pause() {
+    for (let i = 0; i < 30; i++) await tryIn(new FakeJar(), String(5000 + i));
+    expect(await tryIn(new FakeJar(), "5999")).toEqual({ ok: false, error: PAUSED });
+  }
+  /** a browser that signed in with this code before and signed out since (it keeps only its long-lived marks) */
+  async function signedInBefore(code: string) {
+    const jar = new FakeJar();
+    expect(await tryIn(jar, code)).toMatchObject({ ok: true, signedIn: true });
+    jar.delete("celin_session");
+    return jar;
+  }
+  const failed = () => (fake.table("celin_rate_limits").find((r) => r.key === "code-fail:global:h")?.count as number | undefined) ?? 0;
+
+  beforeEach(() => {
+    n = 0;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(T0));
+  });
+
+  it("gets a signed, long-lived mark of that account when a code of it signs in", async () => {
+    const a = member("09121110330");
+    stored("4827", { user_id: a.id });
+    const jar = await signedInBefore("4827");
+    const mark = jar.get("celin_code_device")?.value ?? "";
+    expect(mark.startsWith(`${a.id}.0.`)).toBe(true);
+    expect(jar.options.get("celin_code_device")).toMatchObject({ httpOnly: true, sameSite: "lax", path: "/", maxAge: 365 * 86400 });
+  });
+
+  it("may enter that account's code (an older 12-digit one too, group by group); a fresh browser may not", async () => {
+    const a = member("09121110331");
+    stored("4827", { user_id: a.id });
+    const b = member("09121110332");
+    stored("1212 3434 5656", { user_id: b.id });
+    const ja = await signedInBefore("4827");
+    const jb = await signedInBefore("1212 3434 5656");
+    await pause();
+    expect(await tryIn(new FakeJar(), "4827")).toEqual({ ok: false, error: PAUSED });
+    expect(await tryIn(ja, "4827")).toMatchObject({ ok: true, signedIn: true });
+    expect(await tryIn(jb, "1212")).toEqual({ ok: false, more: true });
+    expect(await tryIn(jb, "1212 3434 5656")).toMatchObject({ ok: true, signedIn: true });
+    // and so may a browser signed in to the account (a member entering their code to see prices)
+    const { sessionValue } = await import("@/lib/auth");
+    const signed = new FakeJar();
+    signed.set("celin_session", sessionValue(a.id, 0, Date.now(), "pw"));
+    expect(await tryIn(signed, "4827")).toMatchObject({ ok: true, signedIn: false });
+  });
+
+  it("gets the pause answer for any other code, counted against a small allowance of its own, never against everyone's budget", async () => {
+    const a = member("09121110333");
+    stored("4827", { user_id: a.id });
+    stored("5151", { user_id: member("09121110334").id });
+    const ja = await signedInBefore("4827");
+    await pause();
+    const before = failed();
+    // another account's code and unknown ones: exactly what a fresh browser gets
+    expect(await tryIn(ja, "5151")).toEqual({ ok: false, error: PAUSED });
+    for (const code of ["6001", "6002", "6003", "6004"]) expect(await tryIn(ja, code)).toEqual({ ok: false, error: PAUSED });
+    expect(failed()).toBe(before);
+    // five failures today: from now on it is a browser like any other until the pause ends
+    expect(await tryIn(ja, "4827")).toEqual({ ok: false, error: PAUSED });
+    vi.setSystemTime(new Date(T0 + 61 * 60_000));
+    expect(await tryIn(ja, "4827")).toMatchObject({ ok: true });
+  });
+
+  it("its own account's revoked or expired code gets the usual answer, counted against its allowance", async () => {
+    const a = member("09121110335");
+    const current = stored("4827", { user_id: a.id });
+    const ja = await signedInBefore("4827");
+    current.expires_at = ago(1);
+    await pause();
+    expect(await tryIn(ja, "4827")).toEqual({ ok: false, error: "This code has expired — contact the store to renew it.", field: "code" });
+    expect(fake.table("celin_rate_limits").find((r) => r.key === `code-fail:acct:${a.id}`)?.count).toBe(1);
+  });
+
+  it("vouches for nothing once the account's sessions have ended (a replaced code, a new password) or when it was tampered with", async () => {
+    const a = member("09121110336");
+    stored("4827", { user_id: a.id });
+    const ja = await signedInBefore("4827");
+    const forged = new FakeJar();
+    const b = member("09121110337");
+    stored("6161", { user_id: b.id });
+    forged.set("celin_code_device", ja.get("celin_code_device")!.value.replace(a.id, b.id));
+    await pause();
+    expect(await tryIn(forged, "6161")).toEqual({ ok: false, error: PAUSED });
+    a.session_version = 1;
+    expect(await tryIn(ja, "4827")).toEqual({ ok: false, error: PAUSED });
   });
 });
 
