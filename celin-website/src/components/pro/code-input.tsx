@@ -7,7 +7,7 @@ import { num, type Lang } from "@/lib/format";
 import { Icon } from "@/components/ui/icons";
 import { proUnlocked } from "@/components/pro/events";
 import { sessionChanged } from "@/components/pro/session";
-import { cellCount, codeDigits, LONG, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
+import { cellCount, codeDigits, keepsTyping, LONG, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
 
 export type CodeState = "idle" | "pending" | "ok" | "error";
 
@@ -15,11 +15,12 @@ export type CodeState = "idle" | "pending" | "ok" | "error";
  * The single most important field of the site: the 4-digit code (membership or Pro), one cell per digit (Persian
  * digits on Persian pages), centred. Under the cells is ONE real input (numeric keyboard, one-time-code autofill,
  * paste of a whole SMS, native Backspace), so screen readers meet a single labelled field. It submits by itself at
- * 4 digits. An older 12-digit code still works: once a fifth digit is typed or pasted the field shows three groups of
- * four and submits at 12 (a pasted 12-digit code at once); after a failed 4-digit try the digits stay, so a member
- * holding an older code just keeps typing — and while the four digits are being checked the field stays open, and an
- * answer about digits no longer in it is dropped. The rules are in code-rules.ts. An error shakes the cells, a
- * success fills them with light and the prices appear. `tone="night"` for espresso grounds (the sheet, the ceremony).
+ * 4 digits. An older 12-digit code still works: its first four digits get the answer «keep typing» (no error, no
+ * shake: the digits stay, the field shows three groups of four and one quiet line under them), and it submits again
+ * at 12; a fifth digit typed or pasted also shows the three groups (a pasted 12-digit code is sent at once). While
+ * four digits are being checked the field stays open, and an answer about digits no longer in it is dropped. The
+ * rules are in code-rules.ts. An error shakes the cells, a success fills them with light and the prices appear.
+ * `tone="night"` for espresso grounds.
  */
 export function CodeInput({
   lang,
@@ -49,6 +50,8 @@ export function CodeInput({
   const checking = useRef<string | null>(null);
   const [state, setStateRaw] = useState<CodeState>("idle");
   const [error, setError] = useState("");
+  // the four digits the server answered «keep typing» for (the first group of an older 12-digit code)
+  const [moreFor, setMoreFor] = useState<string | null>(null);
   const [focused, setFocused] = useState(false);
   const [shake, setShake] = useState(0);
   const onStateRef = useRef(onState);
@@ -95,6 +98,10 @@ export function CodeInput({
         }, 1400);
       } else if (moved()) {
         if (!checking.current) setStateRaw((s) => (s === "pending" ? "idle" : s));
+      } else if ("more" in r) {
+        // the first group of an older code: no error and no shake — the digits stay, the rest is asked for
+        setMoreFor(code);
+        setStateRaw("idle");
       } else {
         setStateRaw("error");
         setError(r.error);
@@ -117,6 +124,7 @@ export function CodeInput({
     const prev = valueRef.current;
     valueRef.current = d;
     setValue(d);
+    if (moreFor !== null && !keepsTyping(moreFor, d)) setMoreFor(null);
     // typing on clears an error, and a check of other digits (its answer will be dropped)
     if (state === "error" || (state === "pending" && d !== checking.current)) setStateRaw("idle");
     if (submitsOnChange(prev, d)) void submit(d);
@@ -140,7 +148,8 @@ export function CodeInput({
 
   // only a 12-digit check closes the field: while four digits are checked, a member with an older code types on
   const locked = state === "ok" || (state === "pending" && value.length === LONG);
-  const cells = cellCount(value);
+  const more = keepsTyping(moreFor, value);
+  const cells = cellCount(value, more);
   const at = Math.min(value.length, cells - 1);
   return (
     <form
@@ -228,6 +237,7 @@ export function CodeInput({
             {error}
           </p>
         )}
+        {more && state === "idle" && value.length < LONG && <p className="code-more">{c.keepTyping}</p>}
         {state === "pending" && <p className="sr-only">{c.checking}</p>}
         {state === "ok" && (
           <p className="code-ok">

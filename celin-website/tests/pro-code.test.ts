@@ -573,11 +573,17 @@ describe("entering a code", async () => {
     expect(readSession((h.jar as FakeJar).get("celin_session")!.value)).toMatchObject({ id: b.id });
   });
 
-  it("the first group of an older code alone opens nothing", async () => {
+  it("the first group of an older working code opens nothing: it answers «keep typing», with no error, and the full code signs in", async () => {
+    const { readSession } = await import("@/lib/auth");
     const b = member("09121110203");
     stored("1111 2222 3333", { user_id: b.id });
-    expect(await enterCode({ code: "1111", lang: "fa" })).toEqual({ ok: false, error: "این کد معتبر نیست. کد ۴ رقمی را همان‌طور که دریافت کرده‌اید وارد کنید.", field: "code" });
+    expect(await enterCode({ code: "1111", lang: "fa" })).toEqual({ ok: false, more: true });
     expect((h.jar as FakeJar).get("celin_session")).toBeUndefined();
+    // not a failed attempt (the member is typing their older code), but it is one of the address's tries
+    expect(failedThisHour()).toBe(0);
+    expect(fake.table("celin_rate_limits").find((r) => String(r.key).startsWith("code:") && r.key !== "code:global")?.count).toBe(1);
+    expect(await enterCode({ code: "1111 2222 3333", lang: "fa" })).toMatchObject({ ok: true, signedIn: true });
+    expect(readSession((h.jar as FakeJar).get("celin_session")!.value)).toMatchObject({ id: b.id });
   });
 
   it("allows 10 tries in 15 minutes and 30 a day from one address", async () => {

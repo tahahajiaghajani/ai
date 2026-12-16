@@ -618,6 +618,16 @@
   .code-error {
     color: var(--color-danger);
   }
+  /* «keep typing» after the first group of an older 12-digit code: a quiet line, no icon */
+  .code-more {
+    font-family: var(--font-ui);
+    font-size: var(--text-sm);
+    line-height: 1.8;
+    color: var(--color-ink-2);
+  }
+  .code-form[data-tone="night"] .code-more {
+    color: var(--color-on-night-muted);
+  }
   .code-ok {
     color: var(--color-gold-text);
   }

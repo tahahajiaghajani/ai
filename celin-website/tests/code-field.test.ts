@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { cellCount, codeDigits, LONG, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
+import { cellCount, codeDigits, keepsTyping, LONG, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
+import { commonCopy } from "@/content/copy/common";
 
 /**
  * The code field (src/components/pro/code-input.tsx): one group of four cells; three groups of four once a fifth digit
@@ -68,14 +69,48 @@ describe("the code field's rules", () => {
   });
 });
 
+describe("«keep typing» (the first four digits of an older 12-digit code)", () => {
+  it("shows 12 cells while the field still starts with the four digits that got that answer", () => {
+    expect(keepsTyping("4827", "4827")).toBe(true);
+    expect(keepsTyping("4827", "48271930")).toBe(true);
+    expect(keepsTyping("4827", "482")).toBe(false);
+    expect(keepsTyping("4827", "5827")).toBe(false);
+    expect(keepsTyping(null, "4827")).toBe(false);
+    expect(cellCount("4827", true)).toBe(12);
+    expect(cellCount("4827", false)).toBe(4);
+    expect(cellCount("48271", false)).toBe(12);
+  });
+
+  it("then sends the code again at 12 digits, and not before", () => {
+    expect(typeIn("19305561", "4827")).toEqual(["482719305561"]);
+  });
+
+  it("says so in one quiet line, in both languages", () => {
+    expect(commonCopy("fa").proSheet.keepTyping).toBe("ادامه‌ی کد ۱۲ رقمی خود را وارد کنید.");
+    expect(commonCopy("en").proSheet.keepTyping).toBe("Keep typing your 12-digit code.");
+  });
+});
+
 describe("the code field uses those rules", () => {
   const src = readFileSync(path.resolve(__dirname, "../src/components/pro/code-input.tsx"), "utf8");
   const css = readFileSync(path.resolve(__dirname, "../src/app/pro.css"), "utf8");
 
   it("draws the cells from cellCount and sends through submitsOnChange", () => {
-    expect(src).toContain("const cells = cellCount(value);");
+    expect(src).toContain("const cells = cellCount(value, more);");
     expect(src).toContain("data-cells={cells}");
     expect(src).toContain("if (submitsOnChange(prev, d)) void submit(d);");
+  });
+
+  it("answers «keep typing» with no error and no shake: the digits stay, 12 cells, one quiet line", () => {
+    expect(src).toContain('} else if ("more" in r) {');
+    expect(src).toContain("const more = keepsTyping(moreFor, value);");
+    // that branch sets no error and no shake
+    const branch = src.slice(src.indexOf('} else if ("more" in r) {'), src.indexOf("} else {", src.indexOf('} else if ("more" in r) {')));
+    expect(branch).toContain("setMoreFor(code);");
+    expect(branch).toContain('setStateRaw("idle");');
+    expect(branch).not.toMatch(/setError|setShake|"error"/);
+    expect(src).toContain('<p className="code-more">{c.keepTyping}</p>');
+    expect(css).toContain(".code-more {");
     expect(src).not.toMatch(/\bLEN\b|slice\(0, 12\)/);
   });
 

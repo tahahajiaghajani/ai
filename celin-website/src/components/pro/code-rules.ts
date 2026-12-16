@@ -16,9 +16,17 @@ export function codeDigits(raw: string): string {
   return latinDigits(String(raw ?? "")).replace(/\D/g, "").slice(0, LONG);
 }
 
-/** How many cells the field shows for what is in it: 4, or 12 once there are more than 4 digits. */
-export function cellCount(value: string): typeof SHORT | typeof LONG {
-  return value.length > SHORT ? LONG : SHORT;
+/**
+ * Whether the field is in «keep typing» — the server answered `more` for these four digits (the first group of an
+ * older 12-digit code) and the field still starts with them.
+ */
+export function keepsTyping(moreFor: string | null, value: string): boolean {
+  return moreFor !== null && value.startsWith(moreFor);
+}
+
+/** How many cells the field shows for what is in it: 4, or 12 once there are more than 4 digits or while `more` (keepsTyping). */
+export function cellCount(value: string, more = false): typeof SHORT | typeof LONG {
+  return more || value.length > SHORT ? LONG : SHORT;
 }
 
 /** Whether what is in the field can be sent: exactly 4 digits, or exactly 12. */

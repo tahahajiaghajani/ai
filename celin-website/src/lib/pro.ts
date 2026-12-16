@@ -384,6 +384,26 @@ function noFreeCode(taken: { hashes: Set<string>; prefixes: Set<string> }): NoFr
 }
 
 /**
+ * Whether four digits that matched no code start an older 12-digit code that works now (not revoked, not expired):
+ * the field sends an older code's first group by itself, so the member is told to keep typing (enterCode). Only the
+ * working rows are opened (revealCode), and only those of older codes (a 4-digit code's hint has 2 digits).
+ */
+export async function startsLiveLegacyCode(input: string): Promise<boolean> {
+  const norm = normalizeCode(input);
+  const c = db();
+  if (norm.length !== CODE_LENGTH || !c) return false;
+  const rows = await allRows<Pick<CodeRow, "code_enc" | "hint" | "expires_at" | "redeemed_at" | "revoked_at">>((a, b) =>
+    c.from(CODES).select("code_enc, hint, expires_at, redeemed_at, revoked_at").is("revoked_at", null).order("created_at").order("id").range(a, b),
+  );
+  const now = Date.now();
+  return rows.some((r) => {
+    if (String(r.hint ?? "").length === 2 || !["active", "issued"].includes(codeState(r, now))) return false;
+    const old = normalizeCode(revealCode(r));
+    return old.length === LEGACY_CODE_LENGTH && old.startsWith(norm);
+  });
+}
+
+/**
  * Of the rows that share a code's hash (once a retired number is issued again: the old revoked row and the new one),
  * the one that counts: a working one (not revoked, not expired) first, else the newest. `rows` newest first.
  */

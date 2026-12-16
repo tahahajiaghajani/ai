@@ -26,7 +26,7 @@ import { normalizePhone } from "@/lib/format";
 import { href } from "@/lib/i18n";
 import { markAllRead } from "@/lib/messages";
 import { notifyTeam } from "@/lib/notify";
-import { CodeRevokedError, codeState, findCode, normalizeCode, proStatus, REQUESTS, touchCode } from "@/lib/pro";
+import { CodeRevokedError, codeState, findCode, normalizeCode, proStatus, REQUESTS, startsLiveLegacyCode, touchCode } from "@/lib/pro";
 import { allow, limited } from "@/lib/rate-limit";
 import { clientIp } from "@/lib/request";
 import { getSettings } from "@/lib/settings";
@@ -191,8 +191,10 @@ export async function signIn(input: Record<string, unknown>): Promise<Result<{ n
  * account (the code must be its own). Signed out: the code also signs its account in — the way in for accounts the
  * admin created without a password (the owner's choice: the code alone, no phone number). Four digits can be
  * guessed, so attempts are limited per IP (10 in 15 minutes, 30 a day) and from everywhere together (60 a minute).
+ * Four digits that start an older 12-digit code that works answer `more` (the member is typing it; the field asks for
+ * the rest).
  */
-export async function enterCode(input: Record<string, unknown>): Promise<Result<{ next: string; signedIn: boolean }>> {
+export async function enterCode(input: Record<string, unknown>): Promise<Result<{ next: string; signedIn: boolean }> | { ok: false; more: true; error?: undefined; field?: undefined }> {
   const lang = langOf(input.lang);
   const norm = normalizeCode(text(input.code, 40));
   const c = db();
@@ -210,7 +212,16 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
     console.error("[account] code lookup", e);
     return { ok: false, error: MSG.db[lang] };
   }
-  if (!row) return { ok: false, error: MSG.codeBad[lang], field: "code" };
+  if (!row) {
+    // the first group of an older 12-digit code that works: the field sent it by itself, the member types on
+    let more = false;
+    try {
+      more = await startsLiveLegacyCode(norm);
+    } catch (e) {
+      console.error("[account] older code lookup", e);
+    }
+    return more ? { ok: false, more: true } : { ok: false, error: MSG.codeBad[lang], field: "code" };
+  }
   const state = codeState(row);
   if (state === "revoked") return { ok: false, error: MSG.codeRevoked[lang], field: "code" };
   if (state === "expired") return { ok: false, error: MSG.codeExpired[lang], field: "code" };
