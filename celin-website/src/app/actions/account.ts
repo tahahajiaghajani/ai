@@ -234,16 +234,15 @@ async function tellTeamIfPaused(): Promise<void> {
 
 /**
  * The account a browser proves while code entry is paused: the one it is signed in to, else the one whose code signed
- * in here before (codeDevice), while that mark is of the account's current session version and the account may sign
- * in with a code (not admin, not disabled); null otherwise.
+ * in here before (codeDevice), while that account may sign in with a code (not admin, not disabled); null otherwise.
  */
 async function vouchedAccount(me: Account | null): Promise<string | null> {
   if (me) return me.id;
   const mark = await codeDevice();
   if (!mark) return null;
-  const { data, error } = await db()!.from(USERS).select("session_version, role, disabled").eq("id", mark.id).maybeSingle();
-  const u = data as Pick<Account, "session_version" | "role" | "disabled"> | null;
-  return !error && u && u.session_version === mark.ver && !isAdminRow(u) && !u.disabled ? mark.id : null;
+  const { data, error } = await db()!.from(USERS).select("role, disabled").eq("id", mark.id).maybeSingle();
+  const u = data as Pick<Account, "role" | "disabled"> | null;
+  return !error && u && !isAdminRow(u) && !u.disabled ? mark.id : null;
 }
 
 /**

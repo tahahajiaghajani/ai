@@ -1234,7 +1234,9 @@ describe("while code entry is paused, a browser that proved an account", async (
     stored("4827", { user_id: a.id });
     const jar = await signedInBefore("4827");
     const mark = jar.get("celin_code_device")?.value ?? "";
-    expect(mark.startsWith(`${a.id}.0.`)).toBe(true);
+    // the account only: not its session version, which a new code moves on
+    expect(mark.split(".")).toHaveLength(2);
+    expect(mark.startsWith(`${a.id}.`)).toBe(true);
     expect(jar.options.get("celin_code_device")).toMatchObject({ httpOnly: true, sameSite: "lax", path: "/", maxAge: 365 * 86400 });
   });
 
@@ -1284,18 +1286,48 @@ describe("while code entry is paused, a browser that proved an account", async (
     expect(fake.table("celin_rate_limits").find((r) => r.key === `code-fail:acct:${a.id}`)?.count).toBe(1);
   });
 
-  it("vouches for nothing once the account's sessions have ended (a replaced code, a new password) or when it was tampered with", async () => {
+  it("keeps vouching when the account's sessions end (a new code in place of a used one, a new password): the member types the new code", async () => {
+    await asAdmin();
+    const { issueForMember } = await import("@/lib/members");
     const a = member("09121110336");
+    stored("4827", { user_id: a.id, redeemed_at: ago(1) });
+    const ja = await signedInBefore("4827");
+    await pause();
+    // «کد تازه» in place of the used code: every session of the account ends (session_version moves on)
+    draws("5930");
+    expect(await issueForMember(a.id, 30)).toMatchObject({ code: "5930", ended: true });
+    expect(a.session_version).toBe(1);
+    expect(await tryIn(ja, "4827")).toMatchObject({ ok: false, field: "code" });
+    expect(await tryIn(ja, "5930")).toMatchObject({ ok: true, signedIn: true });
+  });
+
+  it("vouches for nothing when it was tampered with, or for an account that is disabled or made admin since", async () => {
+    const a = member("09121110337");
     stored("4827", { user_id: a.id });
     const ja = await signedInBefore("4827");
     const forged = new FakeJar();
-    const b = member("09121110337");
+    const b = member("09121110338");
     stored("6161", { user_id: b.id });
     forged.set("celin_code_device", ja.get("celin_code_device")!.value.replace(a.id, b.id));
     await pause();
     expect(await tryIn(forged, "6161")).toEqual({ ok: false, error: PAUSED });
-    a.session_version = 1;
+    a.disabled = true;
     expect(await tryIn(ja, "4827")).toEqual({ ok: false, error: PAUSED });
+    Object.assign(a, { disabled: false, role: "admin" });
+    expect(await tryIn(ja, "4827")).toEqual({ ok: false, error: PAUSED });
+  });
+
+  it("a mark written with the account's session version (as before) still vouches for that account, whatever its version now", async () => {
+    const { sign } = await import("@/lib/crypto");
+    const a = member("09121110339", { session_version: 4 });
+    stored("4827", { user_id: a.id });
+    const jar = new FakeJar();
+    jar.set("celin_code_device", `${a.id}.2.${sign(`code-device:${a.id}:2`)}`);
+    await pause();
+    expect(await tryIn(jar, "4827")).toMatchObject({ ok: true, signedIn: true });
+    const bad = new FakeJar();
+    bad.set("celin_code_device", `${a.id}.3.${sign(`code-device:${a.id}:2`)}`);
+    expect(await tryIn(bad, "4827")).toEqual({ ok: false, error: PAUSED });
   });
 });
 
