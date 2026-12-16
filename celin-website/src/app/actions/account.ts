@@ -29,7 +29,7 @@ import { href } from "@/lib/i18n";
 import { markAllRead } from "@/lib/messages";
 import { notifyTeam } from "@/lib/notify";
 import { CodeRevokedError, codeState, findCode, normalizeCode, proStatus, REQUESTS, startsLiveLegacyCode, touchCode } from "@/lib/pro";
-import { allow, limited, limitedUntil, release } from "@/lib/rate-limit";
+import { allow, limited, limitedUntil, release, takeSlot, type Slot } from "@/lib/rate-limit";
 import { clientIp } from "@/lib/request";
 import { getSettings } from "@/lib/settings";
 import { langOf, text, type Lang, type Result } from "@/lib/action";
@@ -197,8 +197,8 @@ export async function signIn(input: Record<string, unknown>): Promise<Result<{ n
  * guessing from many addresses; these do: once one is used up, code entry is paused for everyone until its window ends
  * (an hour, or a day, from the first failed try of that window) — signing in with a password is not affected, and a
  * browser that proved an account may still enter that account's code (VOUCHED_ALLOWANCE) — and the team is told once
- * per window. A slot is taken before a code is looked at and given back when the answer is not a failure, so requests
- * sent side by side never get more tries than the budget.
+ * per window. A slot is taken before a code is looked at and given back, to the window it went into, when the answer
+ * is not a failure, so requests sent side by side never get more tries than the budget (also across a window's end).
  */
 const CODE_FAIL_BUDGETS = [
   { key: "code-fail:global:h", window: 3600, max: 30, span: "یک ساعت" },
@@ -276,17 +276,19 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
   if (vouched === null) return paused;
   const ip = await ipKey();
   if (!(await allow(`code:${ip}`, 900, 10)) || !(await allow(`code-day:${ip}`, 86400, 30)) || !(await allow("code:global", 60, 60))) return { ok: false, error: MSG.rate[lang] };
-  // a slot of each budget before the code is looked at (celin_hit_rate_limit counts and answers in one step)
+  // a slot of each budget before the code is looked at (celin_hit_rate_limit counts and answers in one step); given
+  // back only to the window it went into (takeSlot notes when it was taken)
   const slots = vouched ? [{ key: `code-fail:acct:${vouched}`, ...VOUCHED_ALLOWANCE }] : CODE_FAIL_BUDGETS;
-  const held: (typeof slots)[number][] = [];
-  const giveBack = () => Promise.all(held.map((s) => release(s.key, s.window).catch((e) => console.error("[account] code slot", e))));
+  const held: Slot[] = [];
+  const giveBack = () => Promise.all(held.map((s) => release(s).catch((e) => console.error("[account] code slot", e))));
   for (const s of slots) {
-    if (!(await allow(s.key, s.window, s.max))) {
+    const { allowed, slot } = await takeSlot(s.key, s.window, s.max);
+    if (!allowed) {
       await giveBack();
       if (!vouched) await tellTeamIfPaused();
       return paused;
     }
-    held.push(s);
+    held.push(slot);
   }
   const failed = async (error: string = MSG.codeBad[lang]) => {
     if (!vouched) await tellTeamIfPaused();

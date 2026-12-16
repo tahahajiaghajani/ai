@@ -1048,6 +1048,80 @@ describe("failed code attempts from everywhere together", async () => {
     expect(await fromAnywhere("6999")).toEqual({ ok: false, error: PAUSED });
   });
 
+  /** celin_release_rate_limit of 20261215100000_celin_short_codes.sql: one step, within the key's current window */
+  const releaseRpc = (a: Record<string, unknown>) => {
+    const r = fake.table("celin_rate_limits").find((x) => x.key === a.p_key) as { window_start: string; count: number } | undefined;
+    if (r && r.count > 0 && Date.parse(r.window_start) >= Date.now() - Number(a.p_window) * 1000) r.count--;
+    return { data: null, error: null };
+  };
+
+  it.each([
+    ["in one step (the SQL file's celin_release_rate_limit)", true],
+    ["before the SQL file", false],
+  ])("a slot taken just before a window ends and given back after the next one started leaves the next one's count as it is, %s", async (_, rpc) => {
+    if (rpc) fake.rpcs.celin_release_rate_limit = releaseRpc;
+    stored("1111 2222 3333");
+    // 29 failures in an hour that ends half a second from now
+    fake.table("celin_rate_limits").push({ key: "code-fail:global:h", window_start: new Date(T0 - 3599_500).toISOString(), count: 29 });
+    // a «keep typing» request takes the hour's 30th slot; its look at the older codes is slow…
+    let go!: () => void;
+    const gate = new Promise<void>((ok) => (go = ok));
+    let armed = true;
+    let held!: () => void;
+    const reached = new Promise<void>((ok) => (held = ok));
+    fake.hold = (q) => {
+      if (!armed || q.table !== "celin_pro_codes" || q.cols !== "code_enc, hint") return undefined;
+      armed = false;
+      held();
+      return gate;
+    };
+    const more = fromAnywhere("1111");
+    await reached;
+    // …the hour ends meanwhile, and a wrong code starts the next one
+    vi.setSystemTime(new Date(T0 + 1000));
+    expect(await fromAnywhere("5000")).toMatchObject({ ok: false, field: "code" });
+    expect(failedThisHour()).toBe(1);
+    go();
+    expect(await more).toEqual({ ok: false, more: true });
+    // the slot went back to nowhere: the new hour still counts its one failure
+    expect(failedThisHour()).toBe(1);
+    // and the day (whose window the «keep typing» request opened) only that failure too
+    expect(fake.table("celin_rate_limits").find((r) => r.key === "code-fail:global:d")?.count).toBe(1);
+  });
+
+  it.each([
+    ["in one step (the SQL file's celin_release_rate_limit)", true],
+    ["before the SQL file", false],
+  ])("a success that opened its window itself gets its slot back, though the window started a moment after the slot was taken, %s", async (_, rpc) => {
+    if (rpc) fake.rpcs.celin_release_rate_limit = releaseRpc;
+    // the database's clock: a window opened by a hit starts when the hit arrives, a few milliseconds after it was sent
+    const hit = fake.rpcs.celin_hit_rate_limit;
+    fake.rpcs.celin_hit_rate_limit = (a) => {
+      vi.setSystemTime(new Date(Date.now() + 7));
+      return hit(a);
+    };
+    const a = member("09121110227");
+    stored("4827", { user_id: a.id });
+    expect(await fromAnywhere("4827")).toMatchObject({ ok: true });
+    expect(failedThisHour()).toBe(0);
+    expect(fake.table("celin_rate_limits").find((r) => r.key === "code-fail:global:d")?.count).toBe(0);
+  });
+
+  it("in a window's last seconds a slot is given back only over the window and count just read, not in one step (the window could move on in between)", async () => {
+    let calls = 0;
+    fake.rpcs.celin_release_rate_limit = (a) => {
+      calls++;
+      return releaseRpc(a);
+    };
+    fake.table("celin_rate_limits").push({ key: "code-fail:global:h", window_start: new Date(T0 - 3597_000).toISOString(), count: 5 });
+    const a = member("09121110228");
+    stored("4827", { user_id: a.id });
+    expect(await fromAnywhere("4827")).toMatchObject({ ok: true });
+    expect(failedThisHour()).toBe(5);
+    // the day's window has hours to run: one step
+    expect(calls).toBe(1);
+  });
+
   it("is checked first: a member who tries again while it lasts uses up none of the address's own tries", async () => {
     const a = member("09121110226");
     stored("4827", { user_id: a.id });
