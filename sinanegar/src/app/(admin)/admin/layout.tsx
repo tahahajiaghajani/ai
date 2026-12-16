@@ -1,6 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
-import { ADMIN_FONTS } from "@/fonts/admin";
+import { FontPreload } from "@/components/site/font-preload";
 import { siteViewport } from "@/lib/seo";
 import "../../globals.css";
 import "../../styles/admin.css";
@@ -18,8 +18,11 @@ export const viewport: Viewport = siteViewport;
  */
 export default function AdminRoot({ children }: { children: ReactNode }) {
   return (
-    <html lang="fa" dir="rtl" className={ADMIN_FONTS}>
-      <body className="ad">{children}</body>
+    <html lang="fa" dir="rtl">
+      <body className="ad">
+        <FontPreload set="admin" />
+        {children}
+      </body>
     </html>
   );
 }

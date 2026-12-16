@@ -98,11 +98,18 @@ type MemberRow = Row & { id: string; name: string; phone: string; email: string;
 
 const toMember = (r: Row): Member => ({ id: String(r.id), name: String(r.name), phone: String(r.phone), email: String(r.email || "") });
 
-/** The signed-in member of this request, or null. Never throws: a broken cookie or database reads as «not signed in». */
+/**
+ * The signed-in member of this request, or null. Never throws: a broken cookie or database reads as «not signed in».
+ *
+ * The cookies are read before anything else, on purpose: reading them is what tells Next.js that the page
+ * belongs to one visitor. Were `membersEnabled()` asked first, a site built before its variables were set
+ * would bake «not signed in» into the member pages and send every member to the sign-in page for ever.
+ */
 export const currentMember = cache(async (): Promise<Member | null> => {
+  const jar = await cookies();
   if (!membersEnabled()) return null;
   try {
-    const raw = (await cookies()).get(COOKIE)?.value;
+    const raw = jar.get(COOKIE)?.value;
     const t = raw ? readMemberToken(raw) : null;
     if (!t) return null;
     const d = await db();

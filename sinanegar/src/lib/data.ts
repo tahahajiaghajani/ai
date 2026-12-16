@@ -13,15 +13,31 @@ import { GALLERY_ORDER, PHOTOS, seedPic } from "@/content/photos";
  * What the public pages read. Everything is cached with a tag («shop», «works», «posts», «settings») that the
  * panel's actions invalidate, so the pages stay static. With no database the built-in sample content is shown;
  * when the database cannot be reached a page gets an empty list instead of an error (and nothing is cached).
+ *
+ * A page drawn without the database must not be kept as it is. A prerendered page with no cached read in it
+ * never expires, so a site built before its variables were set would show the sample content for ever (and a
+ * page built while the database was away would stay empty for ten minutes). `brief()` is a cached read that
+ * does nothing but give such a page a life of one second: its first visit once the database is there redraws
+ * it, and from then on it lives by the tags and TTL like every other page. (One second, so that even a server
+ * started right after its build finds these pages old: scripts/start.mjs visits them once for that reason.)
  */
 const TTL = 600;
+const BRIEF = 1;
+
+const brief = unstable_cache(async () => 0, ["sn-brief"], { revalidate: BRIEF });
+
+/** a stand-in for what the database would have said: the page that shows it is short-lived */
+async function standIn<T>(value: T): Promise<T> {
+  await brief();
+  return value;
+}
 
 async function safe<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
   try {
     return await fn();
   } catch (e) {
     console.error("[sinanegar] data:", e instanceof Error ? e.message : e);
-    return fallback;
+    return standIn(fallback);
   }
 }
 
@@ -117,19 +133,19 @@ const loadPosts = unstable_cache(
 );
 
 export async function getItems(): Promise<Item[]> {
-  return hasDb() ? safe(loadItems, []) : DEMO_ITEMS;
+  return hasDb() ? safe(loadItems, []) : standIn(DEMO_ITEMS);
 }
 export async function getItem(slug: string): Promise<Item | null> {
   return (await getItems()).find((i) => i.slug === slug) ?? null;
 }
 export async function getWorks(): Promise<Work[]> {
-  return hasDb() ? safe(loadWorks, []) : DEMO_WORKS;
+  return hasDb() ? safe(loadWorks, []) : standIn(DEMO_WORKS);
 }
 export async function getWork(slug: string): Promise<Work | null> {
   return (await getWorks()).find((w) => w.slug === slug) ?? null;
 }
 export async function getPosts(): Promise<Post[]> {
-  return hasDb() ? safe(loadPosts, []) : DEMO_POSTS;
+  return hasDb() ? safe(loadPosts, []) : standIn(DEMO_POSTS);
 }
 export async function getPost(slug: string): Promise<Post | null> {
   return (await getPosts()).find((p) => p.slug === slug) ?? null;
@@ -139,10 +155,10 @@ const loadContact = unstable_cache(async (): Promise<Contact> => readSetting("co
 const loadShop = unstable_cache(async (): Promise<ShopSettings> => readSetting("shop"), ["sn-shop"], { tags: ["settings"], revalidate: TTL });
 
 export async function getContact(): Promise<Contact> {
-  return hasDb() ? safe(loadContact, DEFAULTS.contact) : DEFAULTS.contact;
+  return hasDb() ? safe(loadContact, DEFAULTS.contact) : standIn(DEFAULTS.contact);
 }
 export async function getShop(): Promise<ShopSettings> {
-  return hasDb() ? safe(loadShop, DEFAULTS.shop) : DEFAULTS.shop;
+  return hasDb() ? safe(loadShop, DEFAULTS.shop) : standIn(DEFAULTS.shop);
 }
 
 /**
@@ -186,7 +202,7 @@ const loadFrames = unstable_cache(
 );
 
 export async function getFrames(): Promise<Frames> {
-  return hasDb() ? safe(loadFrames, defaultFrames()) : defaultFrames();
+  return hasDb() ? safe(loadFrames, defaultFrames()) : standIn(defaultFrames());
 }
 
 /** «قاب‌های ماندگار», in the manager's order */
