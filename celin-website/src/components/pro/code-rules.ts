@@ -44,15 +44,22 @@ export function pastedCode(raw: string): string {
   return m ? m[1].replace(/\D/g, "") : codeDigits(s);
 }
 
+/** Digits and what may separate a code's groups (spaces, dashes, direction marks) — no words, no colon. */
+const DIGITS_ONLY = /^[\d\s\u200e\u200f-]*$/;
+
 /**
- * What a paste makes of the field (`value`, `moreFor` as in keepsTyping): while «keep typing» shows for the first
- * group of an older code, pasted digits that fit in the cells left (the rest of the code, «1930 5561») are added to it;
- * a whole 12-digit code, or anything else, replaces what is there (pastedCode). null: fewer than 4 digits, left to the
- * browser (it inserts them at the caret, as typing does).
+ * What a paste makes of the field (`value`, `moreFor` as in keepsTyping; `sel` the field's selection): while «keep
+ * typing» shows for the first group of an older code, the rest of that code («1930 5561») is added to it — a text of
+ * digits and separators alone (so never a message, whose code comes after a colon, or a code among other words), that
+ * fits in the cells left, pasted with the caret after the digits there. Anything else replaces what is there
+ * (pastedCode): a whole message, or a paste over selected digits (select-all, then the code). null: fewer than 4
+ * digits, left to the browser (it inserts them at the caret, as typing does).
  */
-export function pasteInto(value: string, moreFor: string | null, raw: string): string | null {
-  const digits = latinDigits(String(raw ?? "")).replace(/\D/g, "");
-  if (digits && keepsTyping(moreFor, value) && value.length + digits.length <= LONG) return value + digits;
+export function pasteInto(value: string, moreFor: string | null, raw: string, sel?: { start: number | null; end: number | null }): string | null {
+  const s = latinDigits(String(raw ?? ""));
+  const digits = s.replace(/\D/g, "");
+  const atEnd = !sel || (sel.start === value.length && sel.end === value.length);
+  if (digits && keepsTyping(moreFor, value) && atEnd && DIGITS_ONLY.test(s) && value.length + digits.length <= LONG) return value + digits;
   const d = pastedCode(raw);
   return d.length >= SHORT ? d : null;
 }

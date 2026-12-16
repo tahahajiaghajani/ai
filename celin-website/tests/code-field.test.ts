@@ -153,6 +153,31 @@ describe("pasting the rest of an older code after «keep typing»", () => {
     expect(pasteInto("66561228", "6656", "1111 2222")).toBe("1111");
   });
 
+  // what the site sends with a 4-digit code: the SMS, the admin's «کپی پیام» and the Telegram share
+  const texts = (code: string) => [
+    `سلین | کد عضویت شما: \u200e${code}\nورود: celin.ir/pro`,
+    `سلین | کد اختصاصی شما: \u200e${code}\nورود: https://celin2024.ir:8443/pro`,
+    `https://celin2024.ir:8443/pro\nسلین | کد اختصاصی شما: \u200e${code}`,
+  ];
+
+  it("a whole message holding a code replaces the first group, though its digits would fit (the SMS, «کپی پیام», Telegram)", () => {
+    for (const text of texts("2680")) {
+      expect(pasteInto("3197", "3197", text)).toBe("2680");
+      expect(pasteInto("3197", "3197", text, { start: 4, end: 4 })).toBe("2680");
+    }
+    // so does any text with a code after a colon or other words around the digits
+    expect(pasteInto("3197", "3197", "code: 2680")).toBe("2680");
+    expect(pasteInto("3197", "3197", "کد 2680")).toBe("2680");
+  });
+
+  it("a paste over a selection replaces what is selected: select-all, then the code", () => {
+    expect(pasteInto("3197", "3197", "2680", { start: 0, end: 4 })).toBe("2680");
+    expect(pasteInto("31971930", "3197", "2680", { start: 0, end: 8 })).toBe("2680");
+    for (const text of texts("2680")) expect(pasteInto("3197", "3197", text, { start: 0, end: 4 })).toBe("2680");
+    // the rest of the code with the caret after the digits is still added
+    expect(pasteInto("3197", "3197", "1930 5561", { start: 4, end: 4 })).toBe("319719305561");
+  });
+
   it("without «keep typing», a paste gives the code in it (pastedCode); fewer than four digits are left to the browser", () => {
     expect(pasteInto("", null, "1228 5418")).toBe("1228");
     expect(pasteInto("6656", null, "1228 5418")).toBe("1228");
@@ -173,7 +198,8 @@ describe("the code field uses those rules", () => {
     expect(src).toContain("if (submitsOnChange(prev, d)) void submit(d);");
     // a pasted text (also one a keyboard inserts as typing) gives the code in it
     expect(src).toContain("const d = pastedCode(raw);");
-    expect(src).toContain('const d = pasteInto(valueRef.current, moreFor, e.clipboardData.getData("text"));');
+    // with the field's selection: a paste over selected digits replaces them
+    expect(src).toContain('const d = pasteInto(valueRef.current, moreFor, e.clipboardData.getData("text"), { start: el.selectionStart, end: el.selectionEnd });');
   });
 
   it("answers «keep typing» with no error and no shake: the digits stay, 12 cells, one quiet line", () => {

@@ -131,9 +131,10 @@ export function CodeInput({
   }
 
   // a pasted code (or an SMS or message holding one) replaces what is there instead of being appended to it — except
-  // the rest of an older code after «keep typing», which is added to its first group (pasteInto)
+  // the rest of an older code after «keep typing», pasted after its first group, which is added to it (pasteInto)
   function paste(e: ClipboardEvent<HTMLInputElement>) {
-    const d = pasteInto(valueRef.current, moreFor, e.clipboardData.getData("text"));
+    const el = e.currentTarget;
+    const d = pasteInto(valueRef.current, moreFor, e.clipboardData.getData("text"), { start: el.selectionStart, end: el.selectionEnd });
     if (d === null) return;
     e.preventDefault();
     change(d);
