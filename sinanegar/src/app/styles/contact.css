@@ -2,6 +2,387 @@
  * Sinanegar — styles of one area of the public site (contact). Imported by globals.css; use the tokens and the shared
  * classes defined there, and add here only what this area needs. Logical properties only (the site is RTL in
  * Persian and LTR in English).
+ *
+ * `cf-` is the sheet of «درخواست همکاری» with its margin note, `ct-` the imprint and the sheet of «تماس با ما»
+ * (and the typed slip both sheets end in).
  */
 @layer components {
+  /* ───────── «درخواست همکاری»: the sheet and, in its margin, the editor's note ───────── */
+  .cf-desk,
+  .ct-desk {
+    display: grid;
+    gap: clamp(3rem, 6vw, 5.5rem);
+    align-items: start;
+    padding-block-end: clamp(4rem, 9vw, 7rem);
+  }
+  @media (min-width: 64rem) {
+    .cf-desk {
+      grid-template-columns: minmax(0, 7fr) minmax(0, 4fr);
+    }
+    .cf-margin {
+      position: sticky;
+      inset-block-start: calc(var(--head) + 2rem);
+    }
+  }
+  .cf-sheet .runhead,
+  .ct-sheet .runhead {
+    margin-block-end: 2.2rem;
+  }
+  .cf-sheet .runhead h2 {
+    font: inherit;
+  }
+
+  /* the kind of work: typed slugs, one of them inked */
+  .cf-kinds {
+    min-inline-size: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  .cf-kinds legend {
+    padding: 0;
+    margin-block-end: 0.75rem;
+    font-family: var(--type-stack);
+    font-size: var(--fs-type);
+    color: var(--color-muted);
+  }
+  html[lang="en"] .cf-kinds legend {
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+  }
+  .cf-kinds legend em {
+    font-style: normal;
+    color: var(--color-accent-deep);
+  }
+  .cf-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .cf-chip {
+    position: relative;
+    cursor: pointer;
+  }
+  /* the radio itself lies over its slug, unseen: it keeps the keyboard, the screen reader and a plain post */
+  .cf-chip input {
+    position: absolute;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .cf-chip span {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 2.6rem;
+    padding: 0.2rem 1rem 0.3rem;
+    border: 1px solid var(--color-line);
+    border-radius: 2px;
+    background: var(--color-paper);
+    font-family: var(--type-stack);
+    font-size: 0.95rem;
+    line-height: 1.5;
+    color: var(--color-soft);
+    transition: border-color 0.2s, background-color 0.2s, color 0.2s;
+  }
+  html[lang="en"] .cf-chip span {
+    font-size: 0.8rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .cf-chip:hover span {
+    border-color: var(--color-ink);
+    color: var(--color-ink);
+  }
+  .cf-chip input:checked + span {
+    border-color: var(--color-ink);
+    background: var(--color-ink);
+    color: var(--color-paper);
+    box-shadow: inset 0 -2px 0 var(--color-accent);
+  }
+  .cf-chip input:focus-visible + span {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  /* the two ways back share one line of advice */
+  .cf-ways {
+    display: grid;
+    gap: 0.6rem;
+  }
+  textarea.input.cf-message {
+    min-block-size: 15.6rem;
+  }
+
+  /* the attachment: a dashed slot, as for a paper clip */
+  .cf-slot {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem 1.1rem;
+    min-block-size: 4.2rem;
+    margin-block-start: 0.3rem;
+    padding: 0.8rem 1rem;
+    border: 1px dashed var(--color-ash);
+    transition: border-color 0.2s;
+  }
+  .cf-file > label i {
+    font-style: normal;
+    color: var(--color-ash);
+  }
+  .cf-slot:focus-within,
+  .cf-file[data-bad] .cf-slot {
+    border-color: var(--color-accent);
+  }
+  .cf-slot input[type="file"] {
+    max-inline-size: 100%;
+    font-family: var(--type-stack);
+    font-size: 0.85rem;
+    color: var(--color-muted);
+  }
+  .cf-slot input[type="file"]::file-selector-button {
+    margin-inline-end: 0.9rem;
+    padding: 0.45rem 1rem;
+    border: 1px solid var(--color-ink);
+    border-radius: 2px;
+    background: var(--color-paper);
+    font: inherit;
+    color: var(--color-ink);
+    cursor: pointer;
+  }
+  .cf-slot .cf-pick {
+    display: none;
+    cursor: pointer;
+  }
+  /* once the page is awake the browser's own field steps back (still there for the keyboard) */
+  .cf-file[data-awake] .cf-pick {
+    display: inline-flex;
+  }
+  .cf-file[data-awake] input[type="file"] {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    opacity: 0;
+    clip-path: inset(50%);
+  }
+  .cf-file[data-awake] input[type="file"]:focus-visible + .cf-pick {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+  .cf-picked {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.75rem;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    font-size: 1.14rem;
+    line-height: 1.5;
+  }
+  .cf-picked bdi {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cf-picked .t-type {
+    flex: none;
+  }
+  .cf-drop {
+    flex: none;
+    display: grid;
+    place-items: center;
+    inline-size: 2.2rem;
+    block-size: 2.2rem;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--color-muted);
+    cursor: pointer;
+  }
+  .cf-drop:hover {
+    color: var(--color-accent-deep);
+  }
+  .cf-drop svg {
+    inline-size: 1rem;
+    block-size: 1rem;
+  }
+
+  /* the margin note: one thin orange rule, a typed heading, the list in the book face */
+  .cf-margin {
+    display: grid;
+    gap: 1.2rem;
+    justify-items: start;
+    padding-inline-start: 1.5rem;
+    border-inline-start: 1px solid var(--color-accent);
+  }
+  .cf-margin h2 {
+    color: var(--color-accent-deep);
+  }
+  .cf-list {
+    inline-size: 100%;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .cf-list li {
+    display: flex;
+    align-items: baseline;
+    gap: 0.9rem;
+    padding-block: 0.42rem;
+    border-block-end: 1px dotted var(--color-ash);
+    font-size: 1.22rem;
+    line-height: 1.6;
+  }
+  html[lang="en"] .cf-list li {
+    font-size: 1.08rem;
+  }
+  .cf-list .t-type {
+    font-size: 0.8rem;
+    color: var(--color-muted);
+  }
+  .cf-note {
+    font-size: 1.18rem;
+    line-height: 1.9;
+    color: var(--color-soft);
+  }
+  html[lang="en"] .cf-note {
+    font-size: 1.04rem;
+    line-height: 1.7;
+    font-style: italic;
+  }
+
+  /* ───────── the slip a sheet ends in ───────── */
+  .ct-slip {
+    display: grid;
+    gap: 1rem;
+    justify-items: start;
+    max-inline-size: 36rem;
+  }
+  .ct-slip:focus {
+    outline: none;
+  }
+  .ct-slip:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 4px;
+  }
+  .ct-slip-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 1rem;
+    inline-size: 100%;
+    padding-block-end: 1rem;
+    border-block-end: 1px dashed var(--color-ash);
+  }
+  .ct-slip-head p {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.1rem;
+    margin: 0;
+  }
+  .ct-slip .stamp {
+    margin-block-start: 0.5rem;
+    font-size: 0.86rem;
+  }
+
+  /* ───────── «تماس با ما»: the imprint and the sheet ───────── */
+  @media (min-width: 60rem) {
+    .ct-desk {
+      grid-template-columns: minmax(0, 6fr) minmax(0, 5fr);
+    }
+  }
+  .ct-side {
+    display: grid;
+    gap: 1.8rem;
+  }
+  .ct-imprint {
+    padding-block: 1.5rem 0.5rem;
+  }
+  /* each channel is a ruled line of the card: its drawing and typed name, then its value */
+  .colophon.ct-imprint dl {
+    display: block;
+  }
+  .ct-row {
+    display: grid;
+    grid-template-columns: 8.2rem minmax(0, 1fr);
+    align-items: baseline;
+    gap: 0 1rem;
+    padding-block: 0.6rem;
+    border-block-end: 1px solid var(--color-line);
+  }
+  @media (max-width: 30rem) {
+    .ct-row {
+      grid-template-columns: 6.9rem minmax(0, 1fr);
+      gap: 0 0.7rem;
+    }
+  }
+  .ct-row:last-child {
+    border-block-end: 0;
+  }
+  .ct-row dt {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.65rem;
+  }
+  .ct-row dt svg {
+    flex: none;
+    inline-size: 1.15rem;
+    block-size: 1.15rem;
+    color: var(--color-ink);
+  }
+  .ct-row dd {
+    overflow-wrap: anywhere;
+  }
+  .ct-row dd a {
+    transition: color 0.2s;
+  }
+  .ct-row dd a:hover {
+    color: var(--color-accent-deep);
+  }
+  .ct-row dd a.ct-map,
+  .ct-map {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    margin-inline-start: 0.9rem;
+    color: var(--color-accent-deep);
+    white-space: nowrap;
+  }
+  .ct-map-alone {
+    padding-block: 0.6rem;
+  }
+  .ct-map-alone .ct-map {
+    margin-inline-start: 0;
+  }
+  /* no channel filled in yet: one calm line, and no title of any channel */
+  .ct-none {
+    max-inline-size: 30rem;
+    padding-inline-start: 1.3rem;
+    border-inline-start: 1px solid var(--color-accent);
+    font-size: 1.28rem;
+    line-height: 1.9;
+    color: var(--color-soft);
+  }
+  html[lang="en"] .ct-none {
+    font-size: 1.12rem;
+    line-height: 1.7;
+  }
+  .ct-also {
+    font-size: 1.16rem;
+    line-height: 1.8;
+    color: var(--color-muted);
+  }
+  html[lang="en"] .ct-also {
+    font-size: 1.02rem;
+  }
+  .ct-also .link {
+    color: var(--color-ink);
+  }
+  .ct-sheet h2 {
+    margin-block-end: 1.6rem;
+  }
 }
