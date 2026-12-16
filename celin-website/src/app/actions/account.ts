@@ -22,12 +22,12 @@ import {
 } from "@/lib/auth";
 import { hashIp, sha256 } from "@/lib/crypto";
 import { db, isMissingColumn, isMissingTable, missingDbVars } from "@/lib/db";
-import { normalizePhone } from "@/lib/format";
+import { formatDate, normalizePhone, num } from "@/lib/format";
 import { href } from "@/lib/i18n";
 import { markAllRead } from "@/lib/messages";
 import { notifyTeam } from "@/lib/notify";
 import { CodeRevokedError, codeState, findCode, normalizeCode, proStatus, REQUESTS, startsLiveLegacyCode, touchCode } from "@/lib/pro";
-import { allow, limited } from "@/lib/rate-limit";
+import { allow, limited, limitedUntil } from "@/lib/rate-limit";
 import { clientIp } from "@/lib/request";
 import { getSettings } from "@/lib/settings";
 import { langOf, text, type Lang, type Result } from "@/lib/action";
@@ -37,7 +37,6 @@ const MSG = {
   // accounts are not set up on this deployment yet (no database): calm words for visitors, details in the server log
   soonSignUp: { fa: "ثبت‌نام به‌زودی فعال می‌شود.", en: "Accounts open soon." },
   soon: { fa: "ورود به حساب به‌زودی فعال می‌شود.", en: "Accounts open soon." },
-  usePassword: { fa: "این حساب با رمز عبور وارد می‌شود؛ با شماره‌ی موبایل و رمز عبور وارد شوید.", en: "This account signs in with its password — please sign in with your number and password." },
   adminPassword: { fa: "رمز حساب مدیر را باید از پنل مدیریت (کاربران) تعیین کرد.", en: "The password of an admin account is set in the admin panel (Users)." },
   rate: { fa: "تلاش‌های زیادی انجام شد؛ چند دقیقه‌ی دیگر دوباره امتحان کنید.", en: "Too many attempts — please try again in a few minutes." },
   name: { fa: "نام و نام خانوادگی را بنویسید.", en: "Please enter your full name." },
@@ -59,7 +58,6 @@ const MSG = {
   codeBad: { fa: "این کد معتبر نیست. کد ۴ رقمی را همان‌طور که دریافت کرده‌اید وارد کنید.", en: "This code is not valid. Enter the 4-digit code exactly as you received it." },
   codeRevoked: { fa: "این کد دیگر فعال نیست؛ برای کد تازه با فروشگاه تماس بگیرید.", en: "This code is no longer active — contact the store for a new one." },
   codeExpired: { fa: "اعتبار این کد به پایان رسیده است؛ برای تمدید با فروشگاه تماس بگیرید.", en: "This code has expired — contact the store to renew it." },
-  codeOther: { fa: "این کد متعلق به حساب دیگری است. اگر حساب دیگری دارید، از این حساب خارج شوید و با کد وارد شوید.", en: "This code belongs to another account. Sign out first and sign in with the code." },
   // a membership code or a Pro code: the words fit both
   proOn: { fa: "کد پذیرفته شد؛ قیمت‌ها اکنون برای شما نمایش داده می‌شود.", en: "Code accepted — prices are now shown to you." },
   alreadyPro: { fa: "عضویت شما فعال است.", en: "Your membership is already active." },
@@ -187,12 +185,48 @@ export async function signIn(input: Record<string, unknown>): Promise<Result<{ n
 }
 
 /**
+ * Failed code attempts from everywhere together. With 9,000 numbers, the per-address limits do not stop someone
+ * guessing from many addresses; these do: once one is used up, entering a code answers «too many attempts» to
+ * everyone until its window ends (signing in with a password is not affected), and the team is told once per window.
+ */
+const CODE_FAIL_BUDGETS = [
+  { key: "code-fail:global:h", window: 3600, max: 30, span: "یک ساعت" },
+  { key: "code-fail:global:d", window: 86400, max: 150, span: "یک روز" },
+] as const;
+
+/** When entering a code opens again, while a failed-attempt budget is used up; null while it is open. */
+async function codesPausedUntil(): Promise<number | null> {
+  const ends = (await Promise.all(CODE_FAIL_BUDGETS.map((b) => limitedUntil(b.key, b.window, b.max)))).filter((e): e is number => e !== null);
+  return ends.length ? Math.max(...ends) : null;
+}
+
+/** Counts a failed code attempt. The attempt that uses up a budget tells the team, after the answer and never in its way. */
+async function codeFailed(): Promise<void> {
+  for (const b of CODE_FAIL_BUDGETS) {
+    await allow(b.key, b.window, b.max);
+    const until = await limitedUntil(b.key, b.window, b.max);
+    // the key names the window: only the first request that finds it used up sends the message
+    if (until === null || !(await allow(`code-fail:told:${b.key}:${until}`, b.window, 1))) continue;
+    after(async () => {
+      try {
+        await notifyTeam(`ورود با کد عضویت به‌خاطر تلاش‌های ناموفق زیاد تا ${formatDate(new Date(until).toISOString(), "fa", true)} متوقف شد؛ ورود با رمز عبور کار می‌کند.\n${num(b.max, "fa")} تلاش ناموفق با کد در ${b.span}، از همه‌ی نشانی‌ها با هم.`);
+      } catch (e) {
+        console.error("[account] code pause message", e);
+      }
+    });
+  }
+}
+
+/**
  * Enters a membership or Pro code (4 digits, or an older 12-digit one). Signed in: unlocks stock and prices on this
  * account (the code must be its own). Signed out: the code also signs its account in — the way in for accounts the
  * admin created without a password (the owner's choice: the code alone, no phone number). Four digits can be
- * guessed, so attempts are limited per IP (10 in 15 minutes, 30 a day) and from everywhere together (60 a minute).
- * Four digits that start an older 12-digit code that works answer `more` (the member is typing it; the field asks for
- * the rest).
+ * guessed, so attempts are limited per IP (10 in 15 minutes, 30 a day; an IPv6 /64 is one address) and from
+ * everywhere together (60 a minute), failed attempts from everywhere together pause code entry (30 an hour, 150 a
+ * day: CODE_FAIL_BUDGETS), and the answers do not map the numbers: signed out, a revoked code, an admin account's and
+ * a disabled account's code answer exactly like an unknown one (only an expired code says so); signed in, so does
+ * another account's code. Four digits that start an older 12-digit code that works answer `more` (the member is
+ * typing it; the field asks for the rest) — that answer and a success are the only ones not counted as failed.
  */
 export async function enterCode(input: Record<string, unknown>): Promise<Result<{ next: string; signedIn: boolean }> | { ok: false; more: true; error?: undefined; field?: undefined }> {
   const lang = langOf(input.lang);
@@ -204,7 +238,12 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
   }
   const ip = await ipKey();
   if (!(await allow(`code:${ip}`, 900, 10)) || !(await allow(`code-day:${ip}`, 86400, 30)) || !(await allow("code:global", 60, 60))) return { ok: false, error: MSG.rate[lang] };
-  if (!norm) return { ok: false, error: MSG.codeBad[lang], field: "code" };
+  if ((await codesPausedUntil()) !== null) return { ok: false, error: MSG.rate[lang] };
+  const failed = async (error: string = MSG.codeBad[lang]) => {
+    await codeFailed();
+    return { ok: false as const, error, field: "code" };
+  };
+  if (!norm) return failed();
   let row;
   try {
     row = await findCode(norm);
@@ -220,31 +259,31 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
     } catch (e) {
       console.error("[account] older code lookup", e);
     }
-    return more ? { ok: false, more: true } : { ok: false, error: MSG.codeBad[lang], field: "code" };
+    return more ? { ok: false, more: true } : failed();
   }
-  const state = codeState(row);
-  if (state === "revoked") return { ok: false, error: MSG.codeRevoked[lang], field: "code" };
-  if (state === "expired") return { ok: false, error: MSG.codeExpired[lang], field: "code" };
 
   const me = await currentUser();
-  if (me && me.id !== row.user_id) return { ok: false, error: MSG.codeOther[lang], field: "code" };
+  if (me && me.id !== row.user_id) return failed();
+  const state = codeState(row);
+  if (state === "revoked") return failed(me ? MSG.codeRevoked[lang] : MSG.codeBad[lang]);
+  if (state === "expired") return failed(MSG.codeExpired[lang]);
   let user: Account | null = me;
   if (!user) {
     const { data, error } = await c.from(USERS).select(`${PROFILE_COLUMNS}, password_hash`).eq("id", row.user_id).maybeSingle();
     if (error) return { ok: false, error: MSG.db[lang] };
     const found = data as (Account & { password_hash: string | null }) | null;
-    if (!found) return { ok: false, error: MSG.codeBad[lang], field: "code" };
-    // never an admin account: the panel is opened with the password only (a code travels by SMS, WhatsApp…)
-    if (isAdminRow(found)) return { ok: false, error: MSG.usePassword[lang], field: "code" };
+    // never an admin account (the panel is opened with the password only; a code travels by SMS, WhatsApp…) and never
+    // a disabled one — answered like an unknown code, so trying numbers tells nothing about the accounts
+    if (!found || isAdminRow(found) || found.disabled) return failed();
     const { password_hash: _, ...rest } = found;
     user = rest;
   }
-  if (user.disabled) return { ok: false, error: MSG.disabled[lang] };
+  if (user.disabled) return failed(MSG.disabled[lang]);
   try {
     await touchCode(row);
   } catch (e) {
     // revoked or replaced a moment ago: refused, so no session outlives the revocation
-    if (e instanceof CodeRevokedError) return { ok: false, error: MSG.codeRevoked[lang], field: "code" };
+    if (e instanceof CodeRevokedError) return failed(me ? MSG.codeRevoked[lang] : MSG.codeBad[lang]);
     console.error("[account] code touch", e);
     return { ok: false, error: MSG.failed[lang] };
   }

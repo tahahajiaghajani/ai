@@ -11,10 +11,12 @@ import { latinDigits } from "@/lib/format";
  * a Persian phone keyboard (its digit row gives ۰–۹, normalised here). Entering the code — signed in, or on its own
  * as a sign-in (the owner's choice: no phone number is asked) — unlocks stock, the members' prices and ordering for
  * that account while the code is active (not revoked, not expired). Four digits can be guessed, so: attempts are
- * rate-limited per IP (15 minutes and a day) and globally (actions/account.ts enterCode), the code never opens an
- * admin account, and issueCode never hands out a number that someone may still type for another account (a code
- * that works or was retired less than REUSE_AFTER_DAYS ago — also one of a deleted account, retireCodes — or the
- * first group of an older 12-digit code: the field sends four digits by itself). An account whose accepted orders reach the threshold becomes Pro
+ * rate-limited per IP (15 minutes and a day, an IPv6 /64 counting as one address) and failed attempts from everywhere
+ * together (an hour and a day; actions/account.ts enterCode), the answers never tell a revoked, admin, disabled or
+ * other account's code from an unknown one, the code never opens an admin account, and issueCode never hands out a
+ * number that someone may still type for another account (a code that works or was retired less than
+ * REUSE_AFTER_DAYS ago — also one of a deleted account, retireCodes — or the first group of an older 12-digit code:
+ * the field sends four digits by itself). An account whose accepted orders reach the threshold becomes Pro
  * (celin_users.pro_at, members.ts checkPro): it pays the admin's prices from then on and gets a separate Pro code
  * (kind 'pro', no expiry) that replaces its membership code. Only an HMAC of a code is stored for the lookup, plus
  * an encrypted copy so the admin can show or resend it, and a short hint (codeMask). The table names keep their

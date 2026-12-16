@@ -23,14 +23,21 @@ export async function allow(key: string, windowSeconds: number, max: number): Pr
 
 /** Whether `key` has already reached `max` hits in its current window — without counting this call. */
 export async function limited(key: string, windowSeconds: number, max: number): Promise<boolean> {
+  return (await limitedUntil(key, windowSeconds, max)) !== null;
+}
+
+/** When `key`'s current window ends (ms), if it has already reached `max` hits in it — without counting this call; null otherwise. */
+export async function limitedUntil(key: string, windowSeconds: number, max: number): Promise<number | null> {
   const c = db();
   if (c) {
     const { data, error } = await c.from("celin_rate_limits").select("window_start, count").eq("key", key).maybeSingle();
     if (!error) {
       const r = data as { window_start: string; count: number } | null;
-      return Boolean(r && Date.parse(r.window_start) > Date.now() - windowSeconds * 1000 && r.count >= max);
+      const end = r ? Date.parse(r.window_start) + windowSeconds * 1000 : 0;
+      return r && end > Date.now() && r.count >= max ? end : null;
     }
   }
   const cur = memory.get(key);
-  return Boolean(cur && Date.now() - cur.start <= windowSeconds * 1000 && cur.count >= max);
+  const end = cur ? cur.start + windowSeconds * 1000 : 0;
+  return cur && end >= Date.now() && cur.count >= max ? end : null;
 }

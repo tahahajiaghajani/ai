@@ -586,12 +586,50 @@ describe("entering a code", async () => {
     expect(readSession((h.jar as FakeJar).get("celin_session")!.value)).toMatchObject({ id: b.id });
   });
 
+  it("the first group of an older code that is revoked or expired answers like an unknown code (and counts as a failed try)", async () => {
+    const bad = await enterCode({ code: "9999", lang: "fa" });
+    expect(bad).toEqual({ ok: false, error: "این کد معتبر نیست. کد ۴ رقمی را همان‌طور که دریافت کرده‌اید وارد کنید.", field: "code" });
+    stored("1111 2222 3333", { user_id: member("09121110204").id, revoked_at: ago(2) });
+    stored("2222 3333 4444", { user_id: member("09121110205").id, expires_at: ago(2) });
+    expect(await enterCode({ code: "1111", lang: "fa" })).toEqual(bad);
+    expect(await enterCode({ code: "2222", lang: "fa" })).toEqual(bad);
+    expect(failedThisHour()).toBe(3);
+  });
+
+  it("signed out: a revoked code, an admin's code and a disabled account's code answer exactly like an unknown one; an expired code says so", async () => {
+    const bad = await enterCode({ code: "9999", lang: "en" });
+    expect(bad).toEqual({ ok: false, error: "This code is not valid. Enter the 4-digit code exactly as you received it.", field: "code" });
+    stored("1111", { user_id: member("09121110206").id, revoked_at: ago(3), redeemed_at: ago(9) });
+    stored("2222", { user_id: member("09121110207", { role: "admin", password_hash: "scrypt$x" }).id, redeemed_at: ago(9) });
+    stored("3333", { user_id: member("09121110208", { disabled: true }).id, redeemed_at: ago(9) });
+    stored("4444", { user_id: member("09121110209").id, expires_at: ago(1) });
+    for (const code of ["1111", "2222", "3333"]) expect(await enterCode({ code, lang: "en" })).toEqual(bad);
+    expect(await enterCode({ code: "4444", lang: "en" })).toEqual({ ok: false, error: "This code has expired — contact the store to renew it.", field: "code" });
+    expect((h.jar as FakeJar).get("celin_session")).toBeUndefined();
+    // every one of them is a failed attempt
+    expect(failedThisHour()).toBe(5);
+  });
+
+  it("signed in: another account's code answers like an unknown one and leaves no mark on that code", async () => {
+    const { sessionValue } = await import("@/lib/auth");
+    const me = member("09121110210");
+    const other = stored("5555", { user_id: member("09121110211").id });
+    (h.jar as FakeJar).set("celin_session", sessionValue(me.id, 0, Date.now(), "pw"));
+    const bad = { ok: false, error: "این کد معتبر نیست. کد ۴ رقمی را همان‌طور که دریافت کرده‌اید وارد کنید.", field: "code" };
+    expect(await enterCode({ code: "5555", lang: "fa" })).toEqual(bad);
+    expect(await enterCode({ code: "9999", lang: "fa" })).toEqual(bad);
+    expect(other).toMatchObject({ redeemed_at: null, last_used_at: null });
+    expect(failedThisHour()).toBe(2);
+  });
+
   it("allows 10 tries in 15 minutes and 30 a day from one address", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-15T08:00:00Z"));
+    // the first group of an older working code: every try is checked, none is a failed attempt (that budget is tested below)
+    stored("1000 2000 3000");
     const tries = async (n: number) => {
       const out: boolean[] = [];
-      for (let i = 0; i < n; i++) out.push(notLimited(await enterCode({ code: String(1000 + i), lang: "en" })));
+      for (let i = 0; i < n; i++) out.push(notLimited(await enterCode({ code: "1000", lang: "en" })));
       return out;
     };
     expect(await tries(11)).toEqual([...Array(10).fill(true), false]);
@@ -614,6 +652,7 @@ describe("entering a code", async () => {
   it("allows 60 tries a minute from everywhere together", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-15T08:00:00Z"));
+    stored("1234 5678 9012");
     const results: boolean[] = [];
     for (let i = 0; i < 61; i++) {
       h.headers = { "x-forwarded-for": `198.51.100.${i + 10}` };
@@ -622,5 +661,131 @@ describe("entering a code", async () => {
     expect(results).toEqual([...Array(60).fill(true), false]);
     vi.setSystemTime(new Date("2026-12-15T08:01:01Z"));
     expect(notLimited(await enterCode({ code: "1234", lang: "en" }))).toBe(true);
+  });
+
+  it("counts the addresses of one IPv6 /64 as one address", async () => {
+    process.env.VERCEL = "1";
+    delete process.env.TRUSTED_IP_HEADER;
+    const results: boolean[] = [];
+    for (let i = 1; i <= 12; i++) {
+      h.headers = { "x-vercel-forwarded-for": `2001:db8:1:2:${i.toString(16)}::${(i * 7).toString(16)}` };
+      results.push(notLimited(await enterCode({ code: String(1000 + i), lang: "en" })));
+    }
+    expect(results).toEqual([...Array(10).fill(true), false, false]);
+    // the next /64 is another address
+    h.headers = { "x-vercel-forwarded-for": "2001:db8:1:3::1" };
+    expect(notLimited(await enterCode({ code: "1999", lang: "en" }))).toBe(true);
+  });
+});
+
+describe("failed code attempts from everywhere together", async () => {
+  const { enterCode } = await import("@/app/actions/account");
+  const RATE = "Too many attempts — please try again in a few minutes.";
+  const T0 = Date.parse("2026-12-15T08:00:00Z");
+  let n = 0;
+  /** one try from an address of its own (the per-address limits never stop these) */
+  const fromAnywhere = (code: string) => {
+    n++;
+    h.headers = { "x-forwarded-for": `203.0.${n >> 8}.${n & 255}` };
+    return enterCode({ code, lang: "en" });
+  };
+
+  beforeEach(() => {
+    n = 0;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(T0));
+  });
+
+  it("after 30 in an hour, code entry answers «too many attempts» to everyone until the hour ends; the team is told once; passwords still work", async () => {
+    const { hashPassword } = await import("@/lib/auth");
+    const { signIn } = await import("@/app/actions/account");
+    const a = member("09121110220");
+    stored("4827", { user_id: a.id });
+    const pw = member("09121110221", { password_hash: await hashPassword("a-good-password") });
+    for (let i = 0; i < 30; i++) expect(await fromAnywhere(String(5000 + i))).toMatchObject({ ok: false, field: "code" });
+    // even the right code, from an address that never tried
+    expect(await fromAnywhere("4827")).toEqual({ ok: false, error: RATE });
+    expect(await fromAnywhere("5999")).toEqual({ ok: false, error: RATE });
+    expect((h.jar as FakeJar).get("celin_session")).toBeUndefined();
+    await afterAnswer();
+    expect(h.notes).toHaveLength(1);
+    expect(h.notes[0]).toMatch(/^ورود با کد عضویت به‌خاطر تلاش‌های ناموفق زیاد تا .+ متوقف شد؛ ورود با رمز عبور کار می‌کند\./);
+    expect(await signIn({ login: pw.phone, password: "a-good-password", lang: "fa" })).toMatchObject({ ok: true });
+    h.jar = new FakeJar();
+    // more tries in the same hour: no second message
+    vi.setSystemTime(new Date(T0 + 40 * 60_000));
+    expect(await fromAnywhere("4827")).toEqual({ ok: false, error: RATE });
+    await afterAnswer();
+    expect(h.notes).toHaveLength(1);
+    // the hour is over
+    vi.setSystemTime(new Date(T0 + 60 * 60_000 + 1000));
+    expect(await fromAnywhere("4827")).toMatchObject({ ok: true, signedIn: true });
+  });
+
+  it("after 150 in a day, until the day ends (even when no hour reached 30)", async () => {
+    const a = member("09121110222");
+    stored("4827", { user_id: a.id });
+    // six hours of 25 (each hour's window starts at its first try, so these are six windows)
+    for (let hour = 0; hour < 6; hour++) {
+      vi.setSystemTime(new Date(T0 + hour * 3610_000));
+      for (let i = 0; i < 25; i++) expect(await fromAnywhere(String(5000 + i))).toMatchObject({ ok: false, field: "code" });
+    }
+    vi.setSystemTime(new Date(T0 + 7 * 3600_000));
+    expect(await fromAnywhere("4827")).toEqual({ ok: false, error: RATE });
+    await afterAnswer();
+    expect(h.notes).toHaveLength(1);
+    vi.setSystemTime(new Date(T0 + 23 * 3600_000));
+    expect(await fromAnywhere("4827")).toEqual({ ok: false, error: RATE });
+    vi.setSystemTime(new Date(T0 + 24 * 3600_000 + 5000));
+    expect(await fromAnywhere("4827")).toMatchObject({ ok: true });
+  });
+
+  it("never counts a success or the «keep typing» answer", async () => {
+    stored("1111 2222 3333");
+    for (let i = 0; i < 40; i++) expect(await fromAnywhere("1111")).toEqual({ ok: false, more: true });
+    const a = member("09121110223");
+    stored("4827", { user_id: a.id });
+    expect(await fromAnywhere("4827")).toMatchObject({ ok: true });
+    expect(failedThisHour()).toBe(0);
+  });
+
+  it("a message to the team that fails never changes the answer", async () => {
+    h.notifyFails = true;
+    for (let i = 0; i < 30; i++) await fromAnywhere(String(5000 + i));
+    expect(await fromAnywhere("5999")).toEqual({ ok: false, error: RATE });
+    await expect(afterAnswer()).resolves.toBeUndefined();
+  });
+});
+
+describe("one address per IPv6 /64", () => {
+  it("buckets an IPv6 address by its /64, keeps IPv4 as it is, and reads an IPv4-mapped address as IPv4", async () => {
+    const { hashIp, ipBucket } = await import("@/lib/crypto");
+    expect(ipBucket("198.51.100.7")).toBe("198.51.100.7");
+    expect(ipBucket("2001:db8:1:2:3:4:5:6")).toBe("2001:db8:1:2::/64");
+    expect(ipBucket("2001:0DB8:0001:0002:ffff::1")).toBe("2001:db8:1:2::/64");
+    expect(ipBucket("2001:db8:1:2::")).toBe("2001:db8:1:2::/64");
+    expect(ipBucket("2001:db8::1")).toBe("2001:db8:0:0::/64");
+    expect(ipBucket("[2001:db8:1:2::9]:443")).toBe("2001:db8:1:2::/64");
+    expect(ipBucket("fe80::1%eth0")).toBe("fe80:0:0:0::/64");
+    expect(ipBucket("::ffff:198.51.100.7")).toBe("198.51.100.7");
+    expect(ipBucket("::ffff:c633:6407")).toBe("198.51.100.7");
+    expect(ipBucket("0.0.0.0")).toBe("0.0.0.0");
+    expect(ipBucket("not an address")).toBe("not an address");
+    expect(hashIp("2001:db8:1:2::a")).toBe(hashIp("2001:db8:1:2:ffff:ffff:ffff:ffff"));
+    expect(hashIp("2001:db8:1:2::a")).not.toBe(hashIp("2001:db8:1:3::a"));
+    expect(hashIp("::ffff:198.51.100.7")).toBe(hashIp("198.51.100.7"));
+    expect(hashIp("198.51.100.7")).not.toBe(hashIp("198.51.100.8"));
+  });
+
+  it("every limit keyed by the address goes through hashIp (ipKey of the account actions, the admin's login)", async () => {
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const src = (f: string) => readFileSync(path.resolve(__dirname, "..", f), "utf8");
+    const account = src("src/app/actions/account.ts");
+    const admin = src("src/app/actions/admin.ts");
+    expect(account.match(/clientIp\(\)/g)).toEqual(["clientIp()"]);
+    expect(account).toContain("return hashIp(await clientIp());");
+    expect(admin.match(/clientIp\(\)/g)).toHaveLength(2);
+    expect(admin.match(/hashIp\(await clientIp\(\)\)/g)).toHaveLength(2);
   });
 });
