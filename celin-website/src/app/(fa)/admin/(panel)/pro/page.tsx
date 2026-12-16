@@ -168,6 +168,8 @@ function Codes({ codes, defaultDays }: { codes: CodeListRow[]; defaultDays: numb
       <ul className="divide-y divide-line">
         {codes.map((c) => {
           const open = c.state !== "revoked";
+          // a code retired a year after its expiry reads as expired, but is not shown, extended or revoked any more
+          const live = !c.revoked_at;
           const name = c.user?.name ?? "";
           const phone = c.user?.phone ?? "";
           return (
@@ -195,18 +197,18 @@ function Codes({ codes, defaultDays }: { codes: CodeListRow[]; defaultDays: numb
               </span>
               <span className="text-xs text-ink-2">
                 <span className="text-muted lg:hidden">انقضا: </span>
-                {c.revoked_at ? `باطل ${formatDate(c.revoked_at, "fa")}` : c.expires_at ? formatDate(c.expires_at, "fa") : "بدون انقضا"}
+                {c.state === "revoked" && c.revoked_at ? `باطل ${formatDate(c.revoked_at, "fa")}` : c.expires_at ? formatDate(c.expires_at, "fa") : "بدون انقضا"}
               </span>
               <span className="text-xs text-ink-2">
                 <span className="text-muted lg:hidden">آخرین استفاده: </span>
                 {c.last_used_at ? formatDate(c.last_used_at, "fa", true) : c.redeemed_at ? formatDate(c.redeemed_at, "fa", true) : "هنوز وارد نشده"}
               </span>
               <div className="flex flex-wrap gap-2 lg:w-[272px] lg:justify-end">
-                {open && <RevealCodeButton codeId={c.id} userId={c.user_id} name={name} phone={phone} />}
-                {open && <ExtendCodeButton codeId={c.id} name={name} defaultDays={defaultDays} />}
-                {open && c.state !== "expired" && <RevokeCodeButton codeId={c.id} />}
+                {live && <RevealCodeButton codeId={c.id} userId={c.user_id} name={name} phone={phone} />}
+                {live && <ExtendCodeButton codeId={c.id} name={name} defaultDays={defaultDays} />}
+                {live && c.state !== "expired" && <RevokeCodeButton codeId={c.id} />}
                 {latest.has(c.id) && (c.state === "revoked" || c.state === "expired") && (
-                  <IssueCodeButton userId={c.user_id} name={name} phone={phone} defaultDays={defaultDays} replaces={c.state === "expired"} />
+                  <IssueCodeButton userId={c.user_id} name={name} phone={phone} defaultDays={defaultDays} replaces={live && c.state === "expired"} />
                 )}
               </div>
             </li>

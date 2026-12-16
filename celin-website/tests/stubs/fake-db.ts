@@ -1,7 +1,7 @@
 /**
  * A tiny in-memory stand-in for the Supabase client: enough of the query builder (select / insert / update /
- * delete with eq, is, in, gte, contains, or(role.eq.x), order (one or more columns), limit, range, maybeSingle, single,
- * select-after-write, upsert), optional unique indexes and rpc for the server code under test. Unknown columns in a
+ * delete with eq, neq, is, in, lt, gte, contains, or(role.eq.x), order (one or more columns), limit, range, maybeSingle, single,
+ * select-after-write, upsert), optional unique indexes, `on delete cascade` and rpc for the server code under test. Unknown columns in a
  * write fail like PostgREST (PGRST204) when the table declares its columns, so "before the migration" paths can be
  * tested too. Like hosted Supabase (PostgREST max-rows), a read returns at most `maxRows` rows per request, silently —
  * code that may read more pages with range (src/lib/db.ts allRows).
@@ -24,6 +24,8 @@ export class FakeDb {
    */
   uniques: Record<string, { name: string; cols: string[]; where?: (r: Row) => boolean }[]> = {};
   rpcs: Record<string, (args: Record<string, unknown>) => { data: unknown; error: { message: string; code?: string } | null }> = {};
+  /** foreign keys `on delete cascade`: deleting rows of a table also deletes the rows of `table` whose `col` names them */
+  cascades: Record<string, { table: string; col: string }[]> = {};
   calls: { table: string; op: string; values?: Row }[] = [];
   /** objects removed from storage (bucket/path) */
   removed: string[] = [];
@@ -109,6 +111,15 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
   }
   lte(col: string, v: number) {
     this.filters.push((r) => Number(value(r, col)) <= v);
+    return this;
+  }
+  /** before: numbers, or timestamps written as ISO strings (null never matches, as in SQL) */
+  lt(col: string, v: number | string) {
+    this.filters.push((r) => {
+      const x = value(r, col);
+      if (x === null || x === undefined) return false;
+      return typeof v === "number" ? Number(x) < v : Date.parse(String(x)) < Date.parse(v);
+    });
     return this;
   }
   /** at or after: numbers, or timestamps written as ISO strings (null never matches, as in SQL) */
@@ -209,6 +220,10 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
     } else if (this.op === "delete") {
       rows = t.filter(match);
       this.db.tables[this.name] = t.filter((r) => !match(r));
+      for (const { table, col } of this.db.cascades[this.name] ?? []) {
+        const gone = new Set(rows.map((r) => r.id));
+        this.db.tables[table] = this.db.table(table).filter((r) => !gone.has(r[col]));
+      }
     } else {
       if (this.cols !== "*" && this.db.columns[this.name]) {
         const missing = this.cols.split(",").map((x) => x.trim()).find((c) => !this.db.columns[this.name].includes(c));

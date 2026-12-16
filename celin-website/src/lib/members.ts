@@ -7,7 +7,7 @@ import { mailHtml, sendEmail } from "@/lib/email";
 import { env } from "@/lib/env";
 import { formatPrice, normalizePhone, num } from "@/lib/format";
 import { codeMark, postMessage, untilMark } from "@/lib/messages";
-import { CODE_COLUMNS, CODES, codeState, issueCode, proSince, REQUESTS, revealCode, wasUsed, type CodeRow, type CodeState } from "@/lib/pro";
+import { CODE_COLUMNS, CODES, codeState, issueCode, proSince, REQUESTS, retireCodes, revealCode, wasUsed, type CodeRow, type CodeState } from "@/lib/pro";
 import { notifyTeam } from "@/lib/notify";
 import { ACCEPTED_STATUSES } from "@/lib/order-meta";
 import { getSettings, getSettingsFresh } from "@/lib/settings";
@@ -23,7 +23,10 @@ export interface MemberRow extends Account {
   has_password: boolean;
   /** "" when Users → «مدیر کردن» may make this account admin, otherwise why not (promotionBlock) */
   promote_block: string;
-  /** the membership code (`hint`: its last digits, shown with codeMask) */
+  /**
+   * the account's newest code (`hint`: its last digits, shown with codeMask); `code_id` is null when there is nothing
+   * to show, extend or revoke: none, revoked, or retired a year after its expiry (it still reads as expired)
+   */
   pro: { state: CodeState | "none"; expires_at: string | null; code_id: string | null; hint: string };
   /** which prices: members' (an active code) or Pro (pro_at) — src/lib/pricing.ts */
   level: "member" | "pro" | null;
@@ -82,12 +85,15 @@ export async function listMembers(): Promise<MemberRow[] | null> {
   }
   const settings = await getSettings();
   const windowStart = Date.now() - settings.pro.proDays * 86400_000;
+  // every code row (light columns): an account's newest one tells its state — a code that expired more than a year ago
+  // is retired (pro.ts retireExpired) and still reads as expired, so the open rows alone would not do
+  type ListCode = Pick<CodeRow, "id" | "user_id" | "hint" | "expires_at" | "redeemed_at" | "revoked_at" | "created_at">;
   const [codes, orders, requests] = await Promise.all([
-    allRows<CodeRow>((a, b) => c.from(CODES).select(CODE_COLUMNS).is("revoked_at", null).order("created_at", { ascending: false }).range(a, b)),
+    allRows<ListCode>((a, b) => c.from(CODES).select("id, user_id, hint, expires_at, redeemed_at, revoked_at, created_at").order("created_at", { ascending: false }).order("id").range(a, b)),
     allRows<{ user_id: string; total: number; subtotal: number; discount: number; status: string; created_at: string }>((a, b) => c.from("celin_orders").select("user_id, total, subtotal, discount, status, created_at").order("created_at").range(a, b)),
     allRows<{ user_id: string }>((a, b) => c.from(REQUESTS).select("user_id").eq("status", "pending").range(a, b)),
   ]);
-  const codeOf = new Map<string, CodeRow>();
+  const codeOf = new Map<string, ListCode>();
   for (const k of codes) if (!codeOf.has(k.user_id)) codeOf.set(k.user_id, k);
   // the count towards Pro starts again when the admin takes Pro away (goodsBought)
   const offAt = new Map(users.map((u) => [u.id, u.pro_off_at ? Date.parse(u.pro_off_at) : 0]));
@@ -102,7 +108,8 @@ export async function listMembers(): Promise<MemberRow[] | null> {
   }
   const pending = new Set(requests.map((r) => r.user_id));
   return users.map(({ password_hash, password_from_code, pro_at, pro_by, pro_off_at: _off, ...u }) => {
-    const k = codeOf.get(u.id);
+    const newest = codeOf.get(u.id);
+    const k = newest && codeState(newest) !== "revoked" ? newest : undefined;
     const memberActive = k ? codeState(k) === "active" : false;
     return {
       ...u,
@@ -111,7 +118,7 @@ export async function listMembers(): Promise<MemberRow[] | null> {
       pro_by: pro_by ?? "",
       has_password: Boolean(password_hash),
       promote_block: u.role === "admin" ? "" : promotionBlock({ ...u, password_hash, password_from_code }),
-      pro: k ? { state: codeState(k), expires_at: k.expires_at, code_id: k.id, hint: k.hint } : { state: "none", expires_at: null, code_id: null, hint: "" },
+      pro: k ? { state: codeState(k), expires_at: k.expires_at, code_id: k.revoked_at ? null : k.id, hint: k.hint } : { state: "none", expires_at: null, code_id: null, hint: "" },
       orders: stats.get(u.id)?.n ?? 0,
       spent: stats.get(u.id)?.spent ?? 0,
       recent: stats.get(u.id)?.recent ?? 0,
@@ -531,9 +538,19 @@ export async function setMemberRole(id: string, role: "user" | "admin"): Promise
   return { changed: true, who };
 }
 
+/**
+ * Deletes an account; its codes go with it (on delete cascade). Every code of it that someone may still type is kept
+ * as a tombstone first (pro.ts retireCodes), so its number goes to nobody else for a year — if that cannot be
+ * written, nothing is deleted.
+ */
 export async function deleteMember(id: string): Promise<void> {
   await assertAdmin();
-  const { error } = await requireDb().from(USERS).delete().eq("id", id);
+  const c = requireDb();
+  const codes = await allRows<Pick<CodeRow, "code_enc" | "revoked_at" | "expires_at"> & { code_hash: string }>((a, b) =>
+    c.from(CODES).select("code_hash, code_enc, revoked_at, expires_at").eq("user_id", id).order("created_at").order("id").range(a, b),
+  );
+  await retireCodes(codes);
+  const { error } = await c.from(USERS).delete().eq("id", id);
   if (error) throw new Error(error.message);
 }
 
@@ -703,11 +720,15 @@ export async function revokeMemberCode(codeId: string): Promise<{ ended: boolean
   return { ended: used, passwordCleared, pro };
 }
 
-/** Sets a new expiry: `days` from today (0 = never expires). */
+/**
+ * Sets a new expiry: `days` from today (0 = never expires). A revoked code, or one retired a year after its expiry
+ * (its number may be someone else's by now), is not extended.
+ */
 export async function extendMemberCode(codeId: string, daysInput: unknown): Promise<void> {
   await assertAdmin();
   const days = Math.max(0, Math.round(Number(daysInput) || 0));
   const expires_at = days ? new Date(Date.now() + days * 86400_000).toISOString() : null;
-  const { error } = await requireDb().from(CODES).update({ expires_at }).eq("id", codeId).is("revoked_at", null);
+  const { data, error } = await requireDb().from(CODES).update({ expires_at }).eq("id", codeId).is("revoked_at", null).select("id");
   if (error) throw new Error(error.message);
+  if (!(data as unknown[] | null)?.length) throw new UserError("این کد دیگر تمدید نمی‌شود (باطل شده، یا بیش از یک سال از پایان اعتبارش گذشته است)؛ کد تازه صادر کنید.");
 }

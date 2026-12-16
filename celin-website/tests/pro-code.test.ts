@@ -7,7 +7,19 @@ import { FakeDb, FakeJar } from "./stubs/fake-db";
  * which row a typed code finds, and the limits on trying codes.
  */
 
-const h = vi.hoisted(() => ({ db: null as unknown, jar: null as unknown, headers: {} as Record<string, string>, digits: [] as number[] }));
+const h = vi.hoisted(() => ({
+  db: null as unknown,
+  jar: null as unknown,
+  headers: {} as Record<string, string>,
+  digits: [] as number[],
+  /** what the actions left for after their answer (next/server after) */
+  later: [] as (() => unknown)[],
+  /** the team's messages (notifyTeam) and the text messages sent (sendSms) */
+  notes: [] as string[],
+  sms: [] as string[],
+  /** the team's chat is down */
+  notifyFails: false,
+}));
 
 // generateCode's random digits can be dictated (draws below); with none queued they are random as always
 vi.mock("node:crypto", async (importOriginal) => {
@@ -17,7 +29,20 @@ vi.mock("node:crypto", async (importOriginal) => {
 });
 vi.mock("next/headers", () => ({ cookies: async () => h.jar, headers: async () => new Headers(h.headers) }));
 vi.mock("next/cache", () => ({ unstable_cache: <T>(fn: T) => fn, revalidatePath: () => undefined, revalidateTag: () => undefined, refresh: () => undefined }));
-vi.mock("next/server", () => ({ after: () => undefined }));
+vi.mock("next/server", () => ({ after: (f: () => unknown) => void h.later.push(f) }));
+vi.mock("@/lib/notify", () => ({
+  notifyTeam: async (text: string) => {
+    if (h.notifyFails) throw new Error("bot down");
+    h.notes.push(text);
+    return { ok: true };
+  },
+}));
+vi.mock("@/lib/sms", () => ({
+  sendSms: async (_phone: string, m: { text: string }) => {
+    h.sms.push(m.text);
+    return { ok: true };
+  },
+}));
 vi.mock("@/lib/db", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/lib/db")>();
   return {
@@ -57,13 +82,45 @@ beforeEach(() => {
   h.jar = new FakeJar();
   h.headers = { "x-forwarded-for": "198.51.100.7" };
   h.digits = [];
+  h.later = [];
+  h.notes = [];
+  h.sms = [];
+  h.notifyFails = false;
+  fake.columns.celin_users = USERS_COLS;
+  // celin_pro_codes.user_id references celin_users(id) on delete cascade
+  fake.cascades.celin_users = [{ table: "celin_pro_codes", col: "user_id" }];
   process.env.TRUSTED_IP_HEADER = "x-forwarded-for";
   delete process.env.VERCEL;
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
+
+const USERS_COLS = ["id", "phone", "email", "name", "business", "city", "address", "postal_code", "role", "disabled", "session_version", "password_hash", "password_from_code", "created_by_admin", "admin_note", "last_sign_in_at", "created_at", "updated_at"];
+
+/** An account (no password: it signs in with its code). */
+function member(phone: string, over: Record<string, unknown> = {}) {
+  const row = { id: crypto.randomUUID(), phone, email: "", name: "QA", business: "", city: "", address: "", postal_code: "", role: "user", disabled: false, session_version: 0, password_hash: null, password_from_code: false, created_by_admin: true, admin_note: "", created_at: new Date().toISOString(), ...over };
+  fake.table("celin_users").push(row);
+  return row;
+}
+
+const ago = (days: number) => new Date(Date.now() - days * DAY).toISOString();
+
+/** The admin's functions (members.ts) check the admin session first. */
+async function asAdmin() {
+  vi.spyOn(await import("@/lib/admin-auth"), "assertAdmin").mockResolvedValue(undefined as never);
+}
+
+/** Runs what an action left for after its answer. */
+async function afterAnswer() {
+  while (h.later.length) await h.later.shift()!();
+}
+
+/** How many failed code attempts the hour's budget has counted. */
+const failedThisHour = () => (fake.table("celin_rate_limits").find((r) => r.key === "code-fail:global:h")?.count as number | undefined) ?? 0;
 
 const pro = await import("@/lib/pro");
 const { encrypt } = await import("@/lib/crypto");
@@ -162,7 +219,6 @@ describe("the code itself", () => {
 describe("issueCode chooses a number nobody else may still type", () => {
   const { issueCode, findCode, revealCode, NoFreeCodeError } = pro;
   const me = "00000000-0000-4000-8000-000000000001";
-  const ago = (days: number) => new Date(Date.now() - days * DAY).toISOString();
   const live = () => fake.table("celin_pro_codes").filter((r) => r.user_id === me && !r.revoked_at);
 
   it("issues 4 digits, stores a 2-digit hint and an encrypted copy, and revokes the account's earlier code", async () => {
@@ -176,10 +232,10 @@ describe("issueCode chooses a number nobody else may still type", () => {
     expect(revealCode(row as { code_enc: string })).toBe("5930");
   });
 
-  it("skips the number of a code that works, waits, or expired (an expired code can still be extended)", async () => {
+  it("skips the number of a code that works, waits, or expired less than a year ago (an expired code can still be extended)", async () => {
     stored("4827", { redeemed_at: ago(2) });
     stored("1111");
-    stored("2222", { expires_at: ago(500) });
+    stored("2222", { expires_at: ago(300) });
     draws("4827", "1111", "2222", "5930");
     expect((await issueCode(me)).code).toBe("5930");
   });
@@ -256,9 +312,223 @@ describe("issueCode chooses a number nobody else may still type", () => {
   });
 });
 
+describe("issueCode replaces the account's code only once the new one is stored", () => {
+  const { issueCode, NoFreeCodeError } = pro;
+  const me = "00000000-0000-4000-8000-000000000002";
+  const mine = () => fake.table("celin_pro_codes").filter((r) => r.user_id === me);
+
+  it("before the SQL file, when every number that looks free is held by a code retired long ago (23505): NoFreeCodeError, and the working code stays", async () => {
+    uniqueHashes(false);
+    const working = stored("2468", { user_id: me, redeemed_at: ago(1) });
+    const old = Array.from({ length: 60 }, (_, i) => String(3000 + i));
+    for (const n of old) stored(n, { revoked_at: ago(400), created_at: ago(800) });
+    draws(...old);
+    await expect(issueCode(me)).rejects.toBeInstanceOf(NoFreeCodeError);
+    expect(working.revoked_at).toBeNull();
+    expect(mine()).toEqual([working]);
+  });
+
+  it("any other failed insert leaves the account's code as it was too", async () => {
+    // a Pro code before round five's SQL file: the kind column is missing
+    fake.columns.celin_pro_codes = ["id", "user_id", "code_hash", "code_enc", "hint", "request_id", "expires_at", "redeemed_at", "last_used_at", "revoked_at", "created_at"];
+    const working = stored("2468", { user_id: me, redeemed_at: ago(1) });
+    draws("5930");
+    await expect(issueCode(me, { kind: "pro" })).rejects.toThrow(/kind/);
+    expect(working.revoked_at).toBeNull();
+    expect(mine()).toEqual([working]);
+  });
+
+  it("when the earlier code cannot be revoked, the new one is taken back", async () => {
+    const working = stored("2468", { user_id: me, redeemed_at: ago(1) });
+    const from = fake.from.bind(fake);
+    fake.from = ((name: string) => {
+      const q = from(name);
+      if (name === "celin_pro_codes") q.update = () => ({ eq: () => ({ is: () => ({ neq: () => ({ select: async () => ({ data: null, error: { message: "connection lost" } }) }) }) }) }) as never;
+      return q;
+    }) as typeof fake.from;
+    draws("5930");
+    await expect(issueCode(me)).rejects.toThrow("connection lost");
+    expect(working.revoked_at).toBeNull();
+    expect(mine()).toEqual([working]);
+  });
+
+  it("stores the new code first, then revokes the account's other open codes; replacedLive comes from those", async () => {
+    const unused = stored("2468", { user_id: me });
+    const someoneElse = stored("1357");
+    draws("5930");
+    const r = await issueCode(me);
+    expect(r).toMatchObject({ code: "5930", replacedLive: false });
+    expect(unused.revoked_at).not.toBeNull();
+    expect(someoneElse.revoked_at).toBeNull();
+    const ops = fake.calls.filter((c) => c.table === "celin_pro_codes").map((c) => c.op);
+    expect(ops).toEqual(["insert", "update"]);
+    expect(mine().filter((x) => !x.revoked_at).map((x) => x.id)).toEqual([r.id]);
+    // a used code is replaced: the caller ends what was opened with it
+    stored("1111", { user_id: me, redeemed_at: ago(5), revoked_at: null });
+    draws("6040");
+    expect(await issueCode(me)).toMatchObject({ code: "6040", replacedLive: true });
+  });
+
+  it("issueForMember still signs the member out when the replaced code was used", async () => {
+    await asAdmin();
+    const { issueForMember } = await import("@/lib/members");
+    const m = member("09121110230", { session_version: 3 });
+    stored("2468", { user_id: m.id, redeemed_at: ago(1) });
+    draws("5930");
+    expect(await issueForMember(m.id, 30)).toMatchObject({ code: "5930", ended: true });
+    expect(m.session_version).toBe(4);
+  });
+});
+
+describe("a deleted account's numbers", () => {
+  const { issueCode, codeHashes } = pro;
+  const me = "00000000-0000-4000-8000-000000000003";
+  type Tomb = { h: string; g?: string; at: string };
+  const tombs = () => ((fake.table("celin_settings").find((r) => r.key === "retired_codes")?.value as { list: Tomb[] } | undefined)?.list ?? []);
+
+  /** An account with the codes it may have had, then deleted by the admin (its rows go with it: on delete cascade). */
+  async function deletedAccount(phone: string) {
+    await asAdmin();
+    const { deleteMember } = await import("@/lib/members");
+    const gone = member(phone);
+    const rows = {
+      working: stored("4827", { user_id: gone.id, redeemed_at: ago(3), created_at: ago(20) }),
+      revoked: stored("1111 2222 3333", { user_id: gone.id, revoked_at: ago(30), created_at: ago(90) }),
+      expired: stored("6000", { user_id: gone.id, expires_at: ago(20), created_at: ago(400) }),
+      retired: stored("7000", { user_id: gone.id, revoked_at: ago(400), created_at: ago(800) }),
+    };
+    await deleteMember(gone.id);
+    expect(fake.table("celin_users").some((u) => u.id === gone.id)).toBe(false);
+    expect(fake.table("celin_pro_codes").filter((r) => r.user_id === gone.id)).toHaveLength(0);
+    return rows;
+  }
+
+  it.each([
+    ["before", false],
+    ["after", true],
+  ])("%s the SQL file: a number its holder may still type goes to nobody else for a year", async (_, after) => {
+    uniqueHashes(after);
+    await deletedAccount("09121110240");
+    draws("4827", "1111", "6000", "7000");
+    expect((await issueCode(me)).code).toBe("7000");
+  });
+
+  it("keeps a tombstone per such code: its hash, an older code's first group, and when it was retired", async () => {
+    const before = Date.now();
+    const rows = await deletedAccount("09121110241");
+    const list = tombs();
+    expect(list).toHaveLength(3);
+    expect(list.find((t) => t.h === rows.working.code_hash)).toEqual({ h: rows.working.code_hash, at: expect.any(String) });
+    expect(Date.parse(list.find((t) => t.h === rows.working.code_hash)!.at)).toBeGreaterThanOrEqual(before);
+    expect(list.find((t) => t.h === rows.revoked.code_hash)).toEqual({ h: rows.revoked.code_hash, g: codeHashes("1111")[0], at: rows.revoked.revoked_at });
+    expect(list.find((t) => t.h === rows.expired.code_hash)).toMatchObject({ at: expect.any(String) });
+    expect(list.some((t) => t.h === rows.retired.code_hash)).toBe(false);
+  });
+
+  it("a tombstone older than a year blocks nothing and is pruned at the next write; a younger one still blocks", async () => {
+    fake.table("celin_settings").push({
+      key: "retired_codes",
+      value: {
+        list: [
+          { h: codeHashes("4827")[0], at: ago(400) },
+          { h: codeHashes("5555 6666 7777")[0], g: codeHashes("5555")[0], at: ago(400) },
+          { h: codeHashes("8888")[0], at: ago(300) },
+          { h: codeHashes("9999 1111 2222")[0], g: codeHashes("9999")[0], at: ago(300) },
+        ],
+      },
+      updated_at: ago(300),
+    });
+    draws("8888", "9999", "4827");
+    expect((await issueCode(me)).code).toBe("4827");
+    draws("5555");
+    expect((await issueCode("00000000-0000-4000-8000-000000000004")).code).toBe("5555");
+    // the next write (another account deleted) drops what no longer blocks
+    await asAdmin();
+    const { deleteMember } = await import("@/lib/members");
+    const gone = member("09121110242");
+    const its = stored("2345", { user_id: gone.id });
+    await deleteMember(gone.id);
+    const hashes = tombs().map((t) => t.h);
+    expect(hashes).toContain(its.code_hash);
+    expect(hashes).not.toContain(codeHashes("4827")[0]);
+    expect(hashes).not.toContain(codeHashes("5555 6666 7777")[0]);
+    expect(hashes).toContain(codeHashes("8888")[0]);
+    expect(hashes).toContain(codeHashes("9999 1111 2222")[0]);
+  });
+
+  it("two accounts deleted at the same moment both keep their tombstones", async () => {
+    fake.uniques.celin_settings = [{ name: "celin_settings_pkey", cols: ["key"] }];
+    await asAdmin();
+    const { deleteMember } = await import("@/lib/members");
+    const a = member("09121110243");
+    const b = member("09121110244");
+    const ra = stored("2345", { user_id: a.id });
+    const rb = stored("3456", { user_id: b.id });
+    await Promise.all([deleteMember(a.id), deleteMember(b.id)]);
+    expect(tombs().map((t) => t.h).sort()).toEqual([ra.code_hash, rb.code_hash].sort());
+    // and once the list exists, two more at once (each writes only over the version it read)
+    const c2 = member("09121110245");
+    const d2 = member("09121110246");
+    const rc = stored("4567", { user_id: c2.id });
+    const rd = stored("5678", { user_id: d2.id });
+    await Promise.all([deleteMember(c2.id), deleteMember(d2.id)]);
+    expect(tombs().map((t) => t.h).sort()).toEqual([ra.code_hash, rb.code_hash, rc.code_hash, rd.code_hash].sort());
+    expect(fake.table("celin_settings").filter((r) => r.key === "retired_codes")).toHaveLength(1);
+  });
+
+  it("is read straight from the database, not from the cached settings", async () => {
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const src = readFileSync(path.resolve(__dirname, "../src/lib/pro.ts"), "utf8");
+    expect(src).toMatch(/\.from\("celin_settings"\)\.select\("value, updated_at"\)\.eq\("key", RETIRED_KEY\)\.maybeSingle\(\)/);
+    expect(src).not.toMatch(/getSettings/);
+  });
+});
+
+describe("codes that expired more than a year ago", () => {
+  const { codeState, issueCode, proStatus } = pro;
+  const me = "00000000-0000-4000-8000-000000000005";
+
+  it("read as expired, not revoked, once retired at their expiry (compared as times)", () => {
+    const now = Date.parse("2026-10-23T12:00:00Z");
+    expect(codeState({ revoked_at: "2025-01-01T00:00:00Z", expires_at: "2025-01-01T00:00:00.000+00:00", redeemed_at: "2024-01-01T00:00:00Z" }, now)).toBe("expired");
+    expect(codeState({ revoked_at: "2025-01-01T03:30:00+03:30", expires_at: "2025-01-01T00:00:00Z", redeemed_at: null }, now)).toBe("expired");
+    expect(codeState({ revoked_at: "2025-01-01T00:00:00.001Z", expires_at: "2025-01-01T00:00:00Z", redeemed_at: null }, now)).toBe("revoked");
+    expect(codeState({ revoked_at: "2025-01-01T00:00:00Z", expires_at: null, redeemed_at: null }, now)).toBe("revoked");
+  });
+
+  it("issueCode retires them first, so their numbers (and an older code's first group) are free again", async () => {
+    uniqueHashes(true);
+    const a = member("09121110250");
+    const old = stored("4827", { user_id: a.id, redeemed_at: ago(760), expires_at: ago(400), created_at: ago(765) });
+    const legacy = stored("1111 2222 3333", { expires_at: ago(366), created_at: ago(731) });
+    const recent = stored("2222", { expires_at: ago(300), created_at: ago(665) });
+    draws("2222", "4827");
+    expect((await issueCode(me)).code).toBe("4827");
+    expect(old.revoked_at).toBe(old.expires_at);
+    expect(legacy.revoked_at).toBe(legacy.expires_at);
+    expect(recent.revoked_at).toBeNull();
+    expect(codeState(old as never)).toBe("expired");
+    expect(await proStatus(a.id)).toMatchObject({ active: false, ended: { reason: "expired", at: old.expires_at } });
+    draws("1111");
+    expect((await issueCode("00000000-0000-4000-8000-000000000006")).code).toBe("1111");
+  });
+
+  it("the admin's lists show them as expired, with nothing to extend or revoke", async () => {
+    await asAdmin();
+    const { listCodes, listMembers, extendMemberCode } = await import("@/lib/members");
+    const a = member("09121110251");
+    const old = stored("4827", { user_id: a.id, redeemed_at: ago(760), expires_at: ago(400), created_at: ago(765) });
+    draws("5930");
+    await issueCode(me);
+    expect((await listCodes())!.find((c) => c.id === old.id)).toMatchObject({ state: "expired" });
+    expect((await listMembers())!.find((m) => m.id === a.id)!.pro).toEqual({ state: "expired", expires_at: old.expires_at, code_id: null, hint: "27" });
+    await expect(extendMemberCode(old.id, 30)).rejects.toThrow("کد تازه صادر کنید");
+  });
+});
+
 describe("findCode, when rows share a hash", () => {
   const { findCode, pickCodeRow } = pro;
-  const ago = (days: number) => new Date(Date.now() - days * DAY).toISOString();
 
   it("takes the working row before any revoked one, whatever their order", async () => {
     const oldRow = stored("4827", { revoked_at: ago(400), created_at: ago(800) });
@@ -290,18 +560,6 @@ describe("entering a code", async () => {
   const { enterCode } = await import("@/app/actions/account");
   /** the answer is not the «too many attempts» refusal */
   const notLimited = (r: Awaited<ReturnType<typeof enterCode>>) => r.ok || r.error !== "Too many attempts — please try again in a few minutes.";
-  const USERS_COLS = ["id", "phone", "email", "name", "business", "city", "address", "postal_code", "role", "disabled", "session_version", "password_hash", "password_from_code", "created_by_admin", "admin_note", "last_sign_in_at", "created_at", "updated_at"];
-
-  function member(phone: string) {
-    const row = { id: crypto.randomUUID(), phone, email: "", name: "QA", business: "", city: "", address: "", postal_code: "", role: "user", disabled: false, session_version: 0, password_hash: null, password_from_code: false, created_by_admin: true, admin_note: "", created_at: new Date().toISOString() };
-    fake.table("celin_users").push(row);
-    return row;
-  }
-
-  beforeEach(() => {
-    fake.columns.celin_users = USERS_COLS;
-  });
-
   it("a 4-digit code on its own signs its account in, and so does an older 12-digit one", async () => {
     const { readSession } = await import("@/lib/auth");
     const a = member("09121110201");
