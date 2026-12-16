@@ -17,6 +17,24 @@ export function codeDigits(raw: string): string {
 }
 
 /**
+ * A code standing on its own in a text: an older 12-digit code in groups of four (spaces, dashes or direction marks
+ * between them, or none), else exactly 4 digits; never digits touching other digits (a date, a port, a site's
+ * address). No lookbehind: older Safari cannot parse it.
+ */
+const CODE_TOKEN = /(?:^|\D)(\d{4}(?:[\s\u200e\u200f-]?\d{4}){2}|\d{4})(?!\d)/;
+
+/**
+ * What a pasted text (or one a keyboard inserts as typing) puts into the field: the first code standing on its own in
+ * it — the code of a whole message the site wrote, not the digits of its «اعتبار تا …» date or its address — else
+ * every digit, as codeDigits. For digits alone it is codeDigits.
+ */
+export function pastedCode(raw: string): string {
+  const s = latinDigits(String(raw ?? ""));
+  const m = CODE_TOKEN.exec(s);
+  return m ? m[1].replace(/\D/g, "") : codeDigits(s);
+}
+
+/**
  * Whether the field is in «keep typing» — the server answered `more` for these four digits (the first group of an
  * older 12-digit code) and the field still starts with them.
  */

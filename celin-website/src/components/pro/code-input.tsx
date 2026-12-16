@@ -7,20 +7,20 @@ import { num, type Lang } from "@/lib/format";
 import { Icon } from "@/components/ui/icons";
 import { proUnlocked } from "@/components/pro/events";
 import { sessionChanged } from "@/components/pro/session";
-import { cellCount, codeDigits, keepsTyping, LONG, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
+import { cellCount, keepsTyping, LONG, pastedCode, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
 
 export type CodeState = "idle" | "pending" | "ok" | "error";
 
 /**
  * The single most important field of the site: the 4-digit code (membership or Pro), one cell per digit (Persian
  * digits on Persian pages), centred. Under the cells is ONE real input (numeric keyboard, one-time-code autofill,
- * paste of a whole SMS, native Backspace), so screen readers meet a single labelled field. It submits by itself at
- * 4 digits. An older 12-digit code still works: its first four digits get the answer «keep typing» (no error, no
- * shake: the digits stay, the field shows three groups of four and one quiet line under them), and it submits again
- * at 12; a fifth digit typed or pasted also shows the three groups (a pasted 12-digit code is sent at once). While
- * four digits are being checked the field stays open, and an answer about digits no longer in it is dropped. The
- * rules are in code-rules.ts. An error shakes the cells, a success fills them with light and the prices appear.
- * `tone="night"` for espresso grounds.
+ * paste of a whole SMS or message — the code standing in it is taken, not the digits of its date or address —, native
+ * Backspace), so screen readers meet a single labelled field. It submits by itself at 4 digits. An older 12-digit
+ * code still works: its first four digits get the answer «keep typing» (no error, no shake: the digits stay, the field
+ * shows three groups of four and one quiet line under them), and it submits again at 12; a fifth digit typed or
+ * pasted also shows the three groups (a pasted 12-digit code is sent at once). While four digits are being checked the
+ * field stays open, and an answer about digits no longer in it is dropped. The rules are in code-rules.ts. An error
+ * shakes the cells, a success fills them with light and the prices appear. `tone="night"` for espresso grounds.
  */
 export function CodeInput({
   lang,
@@ -120,7 +120,7 @@ export function CodeInput({
   }
 
   function change(raw: string) {
-    const d = codeDigits(raw);
+    const d = pastedCode(raw);
     const prev = valueRef.current;
     valueRef.current = d;
     setValue(d);
@@ -130,9 +130,9 @@ export function CodeInput({
     if (submitsOnChange(prev, d)) void submit(d);
   }
 
-  // a pasted code (or an SMS holding one) replaces what is there instead of being appended to it
+  // a pasted code (or an SMS or message holding one) replaces what is there instead of being appended to it
   function paste(e: ClipboardEvent<HTMLInputElement>) {
-    const d = codeDigits(e.clipboardData.getData("text"));
+    const d = pastedCode(e.clipboardData.getData("text"));
     if (d.length < SHORT) return;
     e.preventDefault();
     change(d);

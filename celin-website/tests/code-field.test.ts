@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { cellCount, codeDigits, keepsTyping, LONG, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
+import { cellCount, codeDigits, keepsTyping, LONG, pastedCode, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
 import { commonCopy } from "@/content/copy/common";
 
 /**
@@ -91,6 +91,37 @@ describe("«keep typing» (the first four digits of an older 12-digit code)", ()
   });
 });
 
+describe("a pasted text", () => {
+  // the texts the site writes (src/lib/members.ts deliverCode, messages.ts untilLine, admin/pro-code-dialog.tsx codeMessage);
+  // tests/pro-code.test.ts pastes the ones the site really wrote for an issued code
+  const inboxFa = (code: string) => `کد اختصاصی شما: \u200e${code}\nاین کد را در بخش «عضویت و Pro» یا هنگام ورود وارد کنید تا قیمت محصولات نمایش داده شود و بتوانید سفارش ثبت کنید.\nاعتبار تا ۲۴ آذر ۱۴۰۶`;
+  const inboxEn = (code: string) => `Your personal code: ${code}\nEnter it under “Membership & Pro” or when signing in to see prices and to place orders.\nValid until 15 Dec 2027`;
+  const sms = (code: string) => `سلین | کد عضویت شما: \u200e${code}\nورود: celin24.ir/pro`;
+  const copy = (code: string) => `سلین | کد اختصاصی شما: \u200e${code}\nورود: https://celin2024.ir:8443/pro`;
+
+  it("gives the 4-digit code in it, not the digits of a date or an address after it", () => {
+    for (const text of [inboxFa("4827"), inboxEn("4827"), sms("4827"), copy("4827"), inboxFa("۴۸۲۷")]) expect(pastedCode(text)).toBe("4827");
+  });
+
+  it("gives an older 12-digit code in it, in groups of four with spaces or dashes, or none", () => {
+    for (const code of ["4827 1930 5561", "4827-1930-5561", "482719305561", "۴۸۲۷ ۱۹۳۰ ۵۵۶۱"]) for (const text of [inboxFa(code), inboxEn(code), sms(code), copy(code)]) expect(pastedCode(text)).toBe("482719305561");
+  });
+
+  it("takes the first code-like run, and falls back to every digit when there is none", () => {
+    expect(pastedCode("کد: 4827 و کد قبلی: 1111 2222 3333")).toBe("4827");
+    expect(pastedCode("1111 2222 3333 then 4827")).toBe("111122223333");
+    // no stand-alone run of exactly 4 or a 12-digit code: as before
+    expect(pastedCode("48 27")).toBe("4827");
+    expect(pastedCode("4827 1930 5561 99")).toBe("482719305561");
+    expect(pastedCode("482719")).toBe("482719");
+    expect(pastedCode("abc")).toBe("");
+  });
+
+  it("is the same as codeDigits for digits alone (what typing gives)", () => {
+    for (const v of ["", "4", "482", "4827", "48271", "48271930", "48271930556", "482719305561", "4827193055619", "۴۸۲۷"]) expect(pastedCode(v)).toBe(codeDigits(v));
+  });
+});
+
 describe("the code field uses those rules", () => {
   const src = readFileSync(path.resolve(__dirname, "../src/components/pro/code-input.tsx"), "utf8");
   const css = readFileSync(path.resolve(__dirname, "../src/app/pro.css"), "utf8");
@@ -99,6 +130,9 @@ describe("the code field uses those rules", () => {
     expect(src).toContain("const cells = cellCount(value, more);");
     expect(src).toContain("data-cells={cells}");
     expect(src).toContain("if (submitsOnChange(prev, d)) void submit(d);");
+    // a pasted text (also one a keyboard inserts as typing) gives the code in it
+    expect(src).toContain("const d = pastedCode(raw);");
+    expect(src).toContain('const d = pastedCode(e.clipboardData.getData("text"));');
   });
 
   it("answers «keep typing» with no error and no shake: the digits stay, 12 cells, one quiet line", () => {

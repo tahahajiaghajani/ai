@@ -789,3 +789,58 @@ describe("one address per IPv6 /64", () => {
     expect(admin.match(/hashIp\(await clientIp\(\)\)/g)).toHaveLength(2);
   });
 });
+
+describe("pasting what the site sends into the code field", async () => {
+  const { pastedCode, codeDigits } = await import("@/components/pro/code-rules");
+  const { listMessages } = await import("@/lib/messages");
+  const { codeMessage } = await import("@/components/admin/pro-code-dialog");
+  const SITE = "https://celin2024.ir:8443";
+
+  beforeEach(() => {
+    process.env.NEXT_PUBLIC_SITE_URL = SITE;
+    // text messages on, so the code's SMS is written too
+    fake.table("celin_settings").push({ key: "sms", value: { provider: "smsir", onCode: true } });
+  });
+  afterEach(() => {
+    delete process.env.NEXT_PUBLIC_SITE_URL;
+  });
+
+  /** A code issued by the admin, as the member gets it: the inbox message (fa, en, with «اعتبار تا …»), the SMS, «کپی پیام». */
+  async function texts(code?: string) {
+    await asAdmin();
+    const { issueForMember } = await import("@/lib/members");
+    const m = member("09121110260");
+    draws("4827");
+    const issued = await issueForMember(m.id, 365);
+    expect(issued.code).toBe("4827");
+    let sms = h.sms.at(-1)!;
+    if (code) {
+      // an older 12-digit code in the same texts: the row the inbox message names holds it
+      const row = fake.table("celin_pro_codes").find((r) => r.user_id === m.id && !r.revoked_at)!;
+      row.code_enc = (await import("@/lib/crypto")).encrypt(code);
+      sms = sms.replace("4827", code);
+    }
+    const [msg] = await listMessages(m.id);
+    return { fa: msg.body_fa, en: msg.body_en, sms, copy: codeMessage(code ?? issued.code, SITE) };
+  }
+
+  it("a 4-digit code: the code, not the digits of the date or the site's address", async () => {
+    const t = await texts();
+    expect(t.fa).toMatch(/^کد اختصاصی شما: ‎4827\n[^]*\nاعتبار تا [۰-۹]+ [^\n]+ [۰-۹]{4}$/);
+    expect(t.en).toMatch(/^Your personal code: 4827\n[^]*\nValid until \d+ \w+ \d{4}$/);
+    expect(t.sms).toBe("سلین | کد عضویت شما: ‎4827\nورود: celin2024.ir:8443/pro");
+    expect(t.copy).toBe("سلین | کد اختصاصی شما: ‎4827\nورود: https://celin2024.ir:8443/pro");
+    for (const text of [t.fa, t.en, t.sms, t.copy]) {
+      expect(pastedCode(text)).toBe("4827");
+      // what the field did before: every digit of the text
+      expect(codeDigits(text)).not.toBe("4827");
+    }
+  });
+
+  it("an older 12-digit code: the code in its groups of four", async () => {
+    const t = await texts("6712 3456 7890");
+    expect(t.fa).toContain("‎6712 3456 7890\n");
+    expect(t.fa).toMatch(/اعتبار تا /);
+    for (const text of [t.fa, t.en, t.sms, t.copy]) expect(pastedCode(text)).toBe("671234567890");
+  });
+});
