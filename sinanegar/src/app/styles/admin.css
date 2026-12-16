@@ -2037,3 +2037,420 @@
     grid-column: 1 / -1;
   }
 }
+
+/*
+ * ───────── the contents of digital works («آثار دیجیتال») ─────────
+ * Everything here starts with `ad-dg-`. The list of a work's parts is an index: a folio, what the part is and
+ * where it comes from, its length, then its few tools; a queue of uploads under a dashed drop line; the members
+ * the work is open for.
+ */
+@layer components {
+  .ad-dg-top {
+    margin-block: 1rem 0.4rem;
+  }
+  .ad-dg-colophon {
+    max-inline-size: 46rem;
+    margin-block-start: 1.4rem;
+    line-height: 1.95;
+  }
+  .ad-dg-price {
+    text-decoration-color: var(--color-ash);
+  }
+
+  /* the work in one line under the title */
+  .ad-dg-sum {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    margin-block: 1.1rem 1.9rem;
+  }
+  .ad-dg-sum dl {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 0;
+    margin: 0;
+    min-inline-size: 0;
+  }
+  .ad-dg-sum dl > div {
+    padding-inline: 1.1rem;
+    border-inline-start: 1px solid var(--color-line);
+  }
+  .ad-dg-sum dl > div:first-child {
+    padding-inline-start: 0;
+    border-inline-start: 0;
+  }
+  .ad-dg-sum dt {
+    font-size: 0.72rem;
+    line-height: 1.5;
+    color: var(--color-muted);
+  }
+  .ad-dg-sum dd {
+    margin: 0;
+    font-size: 0.9rem;
+    font-weight: 600;
+    line-height: 1.7;
+  }
+  .ad-dg-anchor {
+    scroll-margin-block-start: 5rem;
+  }
+  /* a block that carries an anchor keeps the distance blocks keep from one another */
+  .ad-block + .ad-dg-anchor,
+  .ad-dg-anchor + .ad-block {
+    margin-block-start: 2.5rem;
+  }
+  .ad-dg-gap {
+    margin-block-end: 0.6rem;
+  }
+
+  /* the parts, in order */
+  .ad-dg-parts {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .ad-dg-parts > li {
+    display: grid;
+    grid-template-columns: 2rem minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 0.35rem 1rem;
+    padding: 0.75rem 0.25rem;
+    border-block-end: 1px solid var(--color-fog);
+    scroll-margin-block-start: 5rem;
+  }
+  .ad-dg-parts > li[data-open] {
+    border-block-end-color: var(--color-ink);
+  }
+  .ad-dg-n {
+    align-self: start;
+    padding-block-start: 0.15rem;
+    font-size: 0.8rem;
+    color: var(--color-accent-deep);
+  }
+  .ad-dg-what {
+    min-inline-size: 0;
+  }
+  .ad-dg-what b {
+    display: block;
+    font-weight: 600;
+    line-height: 1.7;
+    overflow-wrap: anywhere;
+  }
+  .ad-dg-what small {
+    display: block;
+    font-size: 0.78rem;
+    line-height: 1.7;
+    color: var(--color-muted);
+    overflow-wrap: anywhere;
+  }
+  .ad-dg-what small.ad-dg-en {
+    text-align: end;
+    font-size: 0.8rem;
+  }
+  .ad-dg-what small.ad-dg-src {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.1rem 0.75rem;
+    margin-block-start: 0.2rem;
+  }
+  .ad-dg-src .ad-file-name {
+    font-size: 0.74rem;
+  }
+  .ad-dg-len {
+    min-inline-size: 3.2rem;
+    font-size: 0.86rem;
+    text-align: end;
+  }
+  .ad-dg-len .ad-muted {
+    font-size: 0.76rem;
+  }
+  .ad-dg-tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.2rem 0.35rem;
+  }
+  .ad-dg-tools form {
+    display: flex;
+  }
+  .ad-dg-sample {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    margin-inline-end: 0.5rem;
+    font-size: 0.78rem;
+    color: var(--color-muted);
+  }
+  .ad-dg-sample[data-on] {
+    font-weight: 700;
+    color: var(--color-ink);
+  }
+  .ad-dg-move {
+    display: inline-flex;
+  }
+  .ad-btn.ad-dg-ico {
+    padding-inline: 0.4rem;
+  }
+  .ad-btn.ad-dg-ico svg {
+    inline-size: 1.05rem;
+    block-size: 1.05rem;
+  }
+  .ad-btn.ad-dg-del:hover {
+    color: var(--color-accent-deep);
+  }
+  .ad-dg-read,
+  .ad-dg-edit {
+    grid-column: 2 / -1;
+    min-inline-size: 0;
+  }
+  .ad-dg-read > summary {
+    inline-size: fit-content;
+    font-size: 0.8rem;
+    color: var(--color-muted);
+    cursor: pointer;
+  }
+  .ad-dg-read > summary:hover,
+  .ad-dg-read[open] > summary {
+    color: var(--color-ink);
+  }
+  .ad-dg-read > .ad-preview {
+    margin-block: 0.5rem 0.3rem;
+  }
+  .ad-dg-edit {
+    margin-block: 0.4rem 0.5rem;
+    padding: 1rem 1.15rem 1.15rem;
+    border: 1px solid var(--color-line);
+    border-radius: 2px;
+  }
+  @media (max-width: 56rem) {
+    .ad-dg-parts > li {
+      grid-template-columns: 2rem minmax(0, 1fr) auto;
+    }
+    .ad-dg-tools {
+      grid-column: 2 / -1;
+      justify-content: flex-start;
+      margin-inline-start: -0.4rem;
+    }
+    .ad-dg-sample {
+      margin-inline-start: 0.4rem;
+    }
+  }
+  @media (max-width: 36rem) {
+    .ad-dg-parts > li {
+      grid-template-columns: 1.6rem minmax(0, 1fr) auto;
+      column-gap: 0.6rem;
+    }
+    .ad-dg-read,
+    .ad-dg-edit,
+    .ad-dg-tools {
+      grid-column: 1 / -1;
+    }
+    .ad-dg-tools {
+      margin-inline-start: -0.3rem;
+    }
+    .ad-dg-edit {
+      padding: 0.85rem 0.8rem 1rem;
+    }
+    /* on a phone the four facts of the work stand two by two, without the dividing lines */
+    .ad-dg-sum dl {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.5rem 1rem;
+      flex: 1;
+    }
+    .ad-dg-sum dl > div {
+      padding-inline: 0;
+      border-inline-start: 0;
+    }
+  }
+
+  /* adding a part: three ways, then the form of the chosen one */
+  .ad-dg-add > nav {
+    margin-block-end: 1.1rem;
+  }
+  .ad-dg-form {
+    align-items: start;
+  }
+  .ad-dg-form > .ad-check,
+  .ad-dg-form > .ad-dg-foot,
+  .ad-dg-form > .ad-note {
+    grid-column: 1 / -1;
+  }
+  .ad-dg-check small {
+    display: block;
+    font-size: 0.78rem;
+    font-weight: 400;
+    line-height: 1.8;
+    color: var(--color-muted);
+  }
+  .ad-dg-count {
+    margin-inline-start: auto;
+    font-size: 0.72rem;
+    font-weight: 400;
+    color: var(--color-muted);
+  }
+  .ad-dg-rich textarea.ad-input {
+    min-block-size: 13rem;
+  }
+  .ad-dg-len-in {
+    max-inline-size: 9rem;
+  }
+  .ad-dg-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+    margin-block-start: 0.5rem;
+  }
+  .ad-dg-filed .ad-dg-replace {
+    margin-inline-start: auto;
+  }
+  .ad-dg-replace {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.3rem 0.6rem;
+    font-size: 0.82rem;
+  }
+  .ad-dg-replace .ad-bad {
+    flex-basis: 100%;
+  }
+
+  /* the drop line and the queue of files */
+  .ad-dg-drop {
+    padding-block: 0.9rem;
+    line-height: 1.8;
+  }
+  .ad-dg-drop > span {
+    flex: 1;
+    min-inline-size: 0;
+  }
+  .ad-dg-drop small {
+    display: block;
+    line-height: 1.85;
+  }
+  .ad-dg-queue {
+    list-style: none;
+    margin: 0.6rem 0 0;
+    padding: 0;
+  }
+  .ad-dg-queue > li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.35rem 1rem;
+    padding: 0.6rem 0.1rem;
+    border-block-end: 1px solid var(--color-fog);
+  }
+  .ad-dg-q-main {
+    min-inline-size: 0;
+  }
+  .ad-dg-q-main b {
+    display: block;
+    font-weight: 600;
+    line-height: 1.7;
+    overflow-wrap: anywhere;
+  }
+  .ad-dg-q-main small {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 0.8rem;
+    margin-block-start: 0.2rem;
+    font-size: 0.76rem;
+    color: var(--color-muted);
+  }
+  .ad-dg-q-main .ad-file-name {
+    font-size: 0.74rem;
+  }
+  .ad-dg-q-state {
+    display: flex;
+    align-items: center;
+    gap: 0.3rem 0.5rem;
+    font-size: 0.82rem;
+    white-space: nowrap;
+  }
+  .ad-dg-queue > li > .ad-file-bar,
+  .ad-dg-queue > li > .ad-bad {
+    grid-column: 1 / -1;
+  }
+  .ad-dg-queue > li[data-state="done"] b {
+    font-weight: 500;
+    color: var(--color-muted);
+  }
+  .ad-dg-ok {
+    font-weight: 600;
+  }
+  .ad-dg-ok::before {
+    content: "";
+    display: inline-block;
+    inline-size: 0.45rem;
+    block-size: 0.45rem;
+    margin-inline-end: 0.45rem;
+    border-radius: 50%;
+    background: var(--color-ink);
+  }
+
+  /* the members a work is open for, and the small box that finds one more */
+  .ad-dg-holders {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .ad-dg-holders > li {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding-block: 0.5rem;
+    border-block-end: 1px solid var(--color-fog);
+  }
+  .ad-dg-holders > li > a {
+    flex: 1;
+    min-inline-size: 0;
+  }
+  .ad-dg-holders b {
+    display: block;
+    font-weight: 600;
+    line-height: 1.7;
+    overflow-wrap: anywhere;
+  }
+  .ad-dg-holders a:hover b {
+    color: var(--color-accent-deep);
+  }
+  .ad-dg-holders small {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 0.8rem;
+    font-size: 0.76rem;
+    line-height: 1.7;
+    color: var(--color-muted);
+  }
+  .ad-dg-find {
+    margin-block-start: 1.4rem;
+  }
+  .ad-dg-find > h3 {
+    margin-block-end: 0.45rem;
+    font-size: 0.86rem;
+    font-weight: 700;
+  }
+  .ad-dg-find > .ad-search {
+    max-inline-size: none;
+    margin-block-end: 0.5rem;
+  }
+  .ad-dg-find > .ad-hint {
+    display: block;
+  }
+  .ad-dg-vault {
+    font-size: 0.84rem;
+    line-height: 1.95;
+    color: var(--color-soft);
+  }
+  .ad-dg-vault b {
+    font-weight: 700;
+    color: var(--color-ink);
+  }
+  .ad-dg-vault[data-bad] b {
+    color: var(--color-accent-deep);
+  }
+}
