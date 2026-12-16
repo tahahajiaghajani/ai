@@ -81,6 +81,7 @@ export function presignS3(c: S3Config, method: "GET" | "PUT" | "DELETE", key: st
 }
 
 // ───────── Supabase Storage (its own REST interface, with the service key — never sent to a browser) ─────────
+// The requests are the ones the official client (@supabase/storage-js) makes; tests/vault-supabase.test.ts pins them.
 
 function supabase() {
   const key = env.supabaseKey;
@@ -129,7 +130,7 @@ async function remote(key: string, range: ByteRange | null, signal?: AbortSignal
   try {
     if (kind === "s3") return await fetch(presignS3(env.s3, "GET", key, 600, new Date()), { headers: wanted, cache: "no-store", signal: signal ? AbortSignal.any([timeout.signal, signal]) : timeout.signal });
     const { base, bucket, headers } = supabase();
-    return await fetch(`${base}/object/authenticated/${bucket}/${key}`, { headers: { ...headers, ...wanted }, cache: "no-store", signal: signal ? AbortSignal.any([timeout.signal, signal]) : timeout.signal });
+    return await fetch(`${base}/object/${bucket}/${key}`, { headers: { ...headers, ...wanted }, cache: "no-store", signal: signal ? AbortSignal.any([timeout.signal, signal]) : timeout.signal });
   } finally {
     clearTimeout(timer);
   }
