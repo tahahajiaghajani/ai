@@ -1,6 +1,6 @@
 # Fonts
 
-All faces are self-hosted (no third-party request at runtime) and loaded with `next/font/local` in `src/lib/fonts.ts`. The files are the unmodified web builds of the upstream projects; their licences are in `licenses/`.
+All faces are self-hosted (no third-party request at runtime) and loaded with `next/font/local` in `src/fonts/fa.ts`, `en.ts` and `admin.ts` (one module per root layout, so that each preloads only its own faces). The files are the unmodified web builds of the upstream projects; their licences are in `licenses/`.
 
 | File | Face | Source | Licence |
 | --- | --- | --- | --- |
