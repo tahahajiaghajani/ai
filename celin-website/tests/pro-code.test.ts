@@ -567,20 +567,53 @@ describe("two issues for one account at the same moment", () => {
     expect(open(u.id).map((r) => [r.hint, r.kind])).toEqual([["40", "pro"]]);
   });
 
-  it("Pro at the same moment as a membership code: Pro is taken back, the membership code works", async () => {
+  /** the inbox messages of an account, oldest first */
+  const inbox = (userId: string) => fake.table("celin_messages").filter((m) => m.user_id === userId) as { title_fa: string; body_fa: string }[];
+
+  it("Pro at the same moment as a membership code: Pro stays (it needs no code), and the Pro message names the membership code that works", async () => {
     await asAdmin();
     fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
     const { approveRequest, setMemberPro } = await import("@/lib/members");
+    fake.table("celin_settings").push({ key: "sms", value: { provider: "smsir", onCode: true } });
     const u = member("09121110313", { pro_at: null, pro_by: "", pro_off_at: null });
     stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
     const req = { id: crypto.randomUUID(), user_id: u.id, business: "Shop", city: "", instagram: "", kind: "retail", note: "", status: "pending", reply: "", created_at: ago(1), decided_at: null };
     fake.table("celin_pro_requests").push(req);
     draws("5930", "6040");
     const other = holdFirstRevoke(() => approveRequest(req.id, 30));
-    await expect(setMemberPro(u.id, true)).rejects.toThrow(/^حساب Pro نشد: در همین لحظه کد عضویت دیگری برای همین حساب صادر شد/);
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true });
     expect(other.value).toMatchObject({ code: "6040" });
-    expect((u as Record<string, unknown>).pro_at).toBeNull();
-    expect(open(u.id).map((r) => r.hint)).toEqual(["40"]);
+    expect((u as Record<string, unknown>).pro_at).not.toBeNull();
+    const live = open(u.id);
+    expect(live.map((r) => r.hint)).toEqual(["40"]);
+    const pro = inbox(u.id).find((m) => m.title_fa === "حساب شما Pro شد")!;
+    expect(pro.body_fa).toContain(`کد شما: {{pro-code:${live[0].id}}}`);
+    expect(pro.body_fa).not.toContain("کد Pro شما");
+    expect(h.sms.filter((t) => t.startsWith("سلین | حساب شما Pro شد."))).toEqual([expect.stringMatching(/^سلین \| حساب شما Pro شد\. کد شما: \u200e6040\n\S+\/account\/pro$/)]);
+  });
+
+  it("Pro at the same moment as a code that is revoked straight after: Pro stays, and the Pro message goes out without a code", async () => {
+    await asAdmin();
+    fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
+    const { issueForMember, setMemberPro } = await import("@/lib/members");
+    fake.table("celin_settings").push({ key: "sms", value: { provider: "smsir", onCode: true } });
+    const u = member("09121110317", { pro_at: null, pro_by: "", pro_off_at: null });
+    stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    const other = holdFirstRevoke(async () => {
+      const r = await issueForMember(u.id, 30);
+      for (const row of open(u.id)) row.revoked_at = new Date().toISOString();
+      return r;
+    });
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true });
+    expect(other.value).toMatchObject({ code: "6040" });
+    expect((u as Record<string, unknown>).pro_at).not.toBeNull();
+    expect(open(u.id)).toEqual([]);
+    const pro = inbox(u.id).find((m) => m.title_fa === "حساب شما Pro شد")!;
+    expect(pro.body_fa).not.toMatch(/\{\{pro-code/);
+    expect(pro.body_fa).not.toMatch(/کد (Pro )?شما/);
+    // a text message carries a code: none goes out without one
+    expect(h.sms.filter((t) => t.startsWith("سلین | حساب شما Pro شد"))).toEqual([]);
   });
 
   it("a new account whose code is issued twice at once: it is created, and the newer code is its code", async () => {

@@ -142,7 +142,7 @@ export interface Delivered {
  * only as a placeholder naming this code, see messages.ts), SMS, e-mail. Module-private: callers check the
  * admin session.
  */
-async function deliverCode(user: Pick<Account, "id" | "name" | "phone" | "email">, issued: { code: string; id: string; expiresAt: string | null }, reason: "request" | "admin" | "pro" | "pro-new"): Promise<Delivered> {
+async function deliverCode(user: Pick<Account, "id" | "name" | "phone" | "email">, issued: { code: string; id: string; expiresAt: string | null }, reason: "request" | "admin" | "pro-new"): Promise<Delivered> {
   await assertAdmin();
   const { code } = issued;
   const mark = codeMark(issued.id);
@@ -151,7 +151,7 @@ async function deliverCode(user: Pick<Account, "id" | "name" | "phone" | "email"
   // inside Persian text the digit groups of an older code ("1234 5678 9012") would be laid out right-to-left; a leading
   // LRM keeps their order (harmless before a 4-digit code)
   const faCode = `\u200e${code}`;
-  if (reason === "pro" || reason === "pro-new") return deliverProCode(user, issued, s, faCode, mark, site, reason === "pro");
+  if (reason === "pro-new") return deliverNewProCode(user, issued, s, faCode, mark, site);
   // «اعتبار تا …» is drawn from the code row when the message is read (renewals, revokes and new expiries change it)
   const until = untilMark(issued.id);
   await postMessage(user.id, {
@@ -186,33 +186,49 @@ async function deliverCode(user: Pick<Account, "id" | "name" | "phone" | "email"
   return { inbox: s.pro.codeInInbox, sms, smsError, email };
 }
 
-/** The message, SMS and e-mail of a Pro code: the account pays the admin's prices from now on. */
-async function deliverProCode(
-  user: Pick<Account, "id" | "name" | "phone" | "email">,
-  issued: { code: string; id: string },
-  s: Awaited<ReturnType<typeof getSettings>>,
-  faCode: string,
-  mark: string,
-  site: string,
-  fresh: boolean,
-): Promise<Delivered> {
-  if (!fresh) return deliverNewProCode(user, issued, s, faCode, mark, site);
+/**
+ * The message, SMS and e-mail of an account that became Pro: it pays the admin's prices from now on. With its new Pro
+ * code — or, when another issue at the same moment replaced that code (makePro), with the account's newest open code
+ * («کد شما»: a membership code signs a Pro account in at its prices too), or without a code when none is open.
+ * Module-private: callers check the admin session.
+ */
+async function deliverProCode(user: Pick<Account, "id" | "name" | "phone" | "email">, issued: { code: string; id: string; kind: "pro" | "member" } | null): Promise<Delivered> {
+  await assertAdmin();
+  const s = await getSettings();
+  const site = env.siteUrl.replace(/^https?:\/\//, "");
+  const lead = {
+    fa: "از این پس موجودی آثار و همه‌ی قیمت‌ها را با قیمت عمده می‌بینید و سفارش‌هایتان با همین قیمت ثبت می‌شود.",
+    en: "From now on you see the stock and every price at the wholesale price, and your orders are placed at it.",
+  };
+  const pro = issued?.kind === "pro";
+  const label = pro ? { fa: "کد Pro شما", en: "Your Pro code" } : { fa: "کد شما", en: "Your code" };
+  const use = pro
+    ? { fa: "برای ورود به حساب با کد، همین کد را به کار ببرید؛ کد عضویت قبلی دیگر کار نمی‌کند.", en: "From now on, sign in with this code; your previous membership code no longer works." }
+    : { fa: "برای ورود به حساب با کد، همین کد را به کار ببرید.", en: "Sign in with this code." };
+  // see deliverCode: an LRM keeps an older code's digit groups in order inside Persian text
+  const faCode = issued ? `\u200e${issued.code}` : "";
+  const mark = issued ? codeMark(issued.id) : "";
   await postMessage(user.id, {
     kind: "pro",
     title_fa: "حساب شما Pro شد",
     title_en: "Your account is now Pro",
-    body_fa: s.pro.codeInInbox
-      ? `از این پس موجودی آثار و همه‌ی قیمت‌ها را با قیمت عمده می‌بینید و سفارش‌هایتان با همین قیمت ثبت می‌شود.\nکد Pro شما: ${mark}\nبرای ورود به حساب با کد، همین کد را به کار ببرید؛ کد عضویت قبلی دیگر کار نمی‌کند.`
-      : "از این پس موجودی آثار و همه‌ی قیمت‌ها را با قیمت عمده می‌بینید و سفارش‌هایتان با همین قیمت ثبت می‌شود. کد Pro شما از طریق پیامک یا تماس فروشگاه برایتان ارسال می‌شود.",
-    body_en: s.pro.codeInInbox
-      ? `From now on you see the stock and every price at the wholesale price, and your orders are placed at it.\nYour Pro code: ${mark}\nFrom now on, sign in with this code; your previous membership code no longer works.`
-      : "From now on you see the stock and every price at the wholesale price, and your orders are placed at it. Your Pro code will reach you by text message or a call from the store.",
+    body_fa: !issued
+      ? lead.fa
+      : s.pro.codeInInbox
+        ? `${lead.fa}\n${label.fa}: ${mark}\n${use.fa}`
+        : `${lead.fa} ${label.fa} از طریق پیامک یا تماس فروشگاه برایتان ارسال می‌شود.`,
+    body_en: !issued
+      ? lead.en
+      : s.pro.codeInInbox
+        ? `${lead.en}\n${label.en}: ${mark}\n${use.en}`
+        : `${lead.en} ${label.en} will reach you by text message or a call from the store.`,
     link: "/account/pro",
   });
   let sms = false;
   let smsError = "";
-  if (s.sms.onCode && s.sms.provider !== "none") {
-    const r = await sendSms(user.phone, { kind: "code", code: issued.code, text: `سلین | حساب شما Pro شد. کد Pro شما: ${faCode}\n${site}/account/pro` }, s.sms);
+  // the text message carries a code (its template, if any, is the code's): none without one
+  if (issued && s.sms.onCode && s.sms.provider !== "none") {
+    const r = await sendSms(user.phone, { kind: "code", code: issued.code, text: `سلین | حساب شما Pro شد. ${label.fa}: ${faCode}\n${site}/account/pro` }, s.sms);
     sms = r.ok;
     smsError = r.ok ? "" : String((r as { error?: string }).error ?? "failed");
   }
@@ -220,7 +236,7 @@ async function deliverProCode(
   if (user.email) {
     const html = mailHtml(
       "fa",
-      [`${user.name ? `${user.name} عزیز، ` : ""}حساب شما در سلین Pro شد.`, "از این پس موجودی آثار و همه‌ی قیمت‌ها را با قیمت عمده می‌بینید و سفارش‌هایتان با همین قیمت ثبت می‌شود.", `کد Pro شما: ${faCode}`, "برای ورود به حساب با کد، همین کد را به کار ببرید؛ کد عضویت قبلی دیگر کار نمی‌کند."],
+      [`${user.name ? `${user.name} عزیز، ` : ""}حساب شما در سلین Pro شد.`, lead.fa, ...(issued ? [`${label.fa}: ${faCode}`, use.fa] : [])],
       { href: `${env.siteUrl}/account/pro`, label: "حساب من" },
     );
     email = (await sendEmail(user.email, "حساب Pro سلین", html)).ok;
@@ -293,9 +309,10 @@ export async function goodsBought(userId: string, days: number, after?: string |
  * Makes an account Pro now (only if it is not already): it pays the admin's prices from then on and gets its own
  * Pro code, which replaces the membership code — nobody is signed out (the code is not marked as used until the
  * member enters it). False when it was Pro already (another change got there first). If the code cannot be
- * issued, Pro is taken back so the account is never left without a working code — except when another issue at the
- * same moment replaced it with a Pro code of its own («کد تازه» from an admin who already saw the account as Pro):
- * the account stays Pro with that code, and the member is told with it.
+ * issued, Pro is taken back so the account keeps exactly what it had — except when another issue at the same moment
+ * replaced it (CodeSupersededError: an approval, «کد تازه», another admin): Pro needs no code, so the account stays
+ * Pro, and the member is told with the account's newest open code, a Pro or a membership code (either signs a Pro
+ * account in at its prices), or without a code when none is open.
  */
 async function makePro(userId: string, by: "auto" | "admin"): Promise<boolean> {
   await assertAdmin();
@@ -308,21 +325,18 @@ async function makePro(userId: string, by: "auto" | "admin"): Promise<boolean> {
   }
   const user = ((data ?? []) as Pick<Account, "id" | "name" | "phone" | "email">[])[0];
   if (!user) return false;
-  let issued: Pick<Awaited<ReturnType<typeof issueCode>>, "code" | "id" | "expiresAt">;
+  let issued: { code: string; id: string; kind: "pro" | "member" } | null;
   try {
-    issued = await issueCode(user.id, { kind: "pro", days: null });
+    issued = { ...(await issueCode(user.id, { kind: "pro", days: null })), kind: "pro" };
   } catch (e) {
-    const newer = e instanceof CodeSupersededError ? await openProCode(user.id) : null;
-    if (!newer) {
+    if (!(e instanceof CodeSupersededError)) {
       await c.from(USERS).update({ pro_at: null, pro_by: "", updated_at: new Date().toISOString() }).eq("id", user.id);
-      // a membership code issued at the same moment is the account's code now: Pro waits for another try
-      if (e instanceof CodeSupersededError) throw new UserError("حساب Pro نشد: در همین لحظه کد عضویت دیگری برای همین حساب صادر شد و همان کد معتبر است. صفحه را تازه کنید و دوباره امتحان کنید.");
       throw e;
     }
-    issued = newer;
+    issued = await newestOpenCode(user.id);
   }
   try {
-    if (issued.code) await deliverCode(user, issued, "pro");
+    await deliverProCode(user, issued);
   } catch (e) {
     // the account is Pro and its code exists (the admin can show or resend it); only the message failed
     console.error("[pro] deliver", e);
@@ -330,15 +344,15 @@ async function makePro(userId: string, by: "auto" | "admin"): Promise<boolean> {
   return true;
 }
 
-/** The account's newest open code when it is a Pro code (the plain code read back for the member's message), else null. */
-async function openProCode(userId: string): Promise<{ code: string; id: string; expiresAt: null } | null> {
+/** The account's newest open code, read back (plain) for the member's message; null when none is open or it cannot be read. */
+async function newestOpenCode(userId: string): Promise<{ code: string; id: string; kind: "pro" | "member" } | null> {
   const { data, error } = await requireDb().from(CODES).select("id, code_enc, kind").eq("user_id", userId).is("revoked_at", null).order("created_at", { ascending: false }).order("id", { ascending: false }).limit(1).maybeSingle();
   if (error) {
     console.error("[pro] newest code", error.message);
     return null;
   }
   const row = data as { id: string; code_enc: string; kind?: string } | null;
-  return row?.kind === "pro" ? { code: revealCode(row), id: row.id, expiresAt: null } : null;
+  return row ? { code: revealCode(row), id: row.id, kind: row.kind === "pro" ? "pro" : "member" } : null;
 }
 
 /**
