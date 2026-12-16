@@ -1,9 +1,25 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { contentRange, parseRange, resolveRange, sliceStream } from "@/lib/http-range";
 import { clock, megabytes, partKindOf, sniffPart } from "@/lib/part-types";
 import { presignS3 } from "@/lib/vault";
 
 describe("S3 pre-signed addresses", () => {
+  it("signs exactly as the reference AWS library does, for path-style and bucket-in-host stores", () => {
+    // tests/fixtures/s3-presign.json was produced by botocore (generate_presigned_url) with a made-up key pair
+    const vectors = JSON.parse(readFileSync(new URL("./fixtures/s3-presign.json", import.meta.url), "utf8")) as {
+      endpoint: string; pathStyle: boolean; method: "GET" | "PUT" | "DELETE"; key: string; expires: number; region: string; bucket: string; date: string; url: string;
+    }[];
+    expect(vectors.length).toBeGreaterThanOrEqual(5);
+    for (const v of vectors) {
+      const now = new Date(v.date.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/, "$1-$2-$3T$4:$5:$6Z"));
+      const mine = new URL(presignS3({ endpoint: v.endpoint, region: v.region, bucket: v.bucket, accessKey: "SNTESTACCESSKEY00001", secretKey: "sn-test-secret-key/not+real=0000000000000", pathStyle: v.pathStyle }, v.method, v.key, v.expires, now));
+      const theirs = new URL(v.url);
+      expect(mine.origin + mine.pathname, `${v.method} ${v.key}`).toBe(theirs.origin + theirs.pathname);
+      expect(Object.fromEntries(mine.searchParams), `${v.method} ${v.key}`).toEqual(Object.fromEntries(theirs.searchParams));
+    }
+  });
+
   it("reproduces the example of the AWS Signature Version 4 documentation", () => {
     // the key pair below is the published sample of that documentation, not a real credential
     const url = presignS3(

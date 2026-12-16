@@ -1,0 +1,57 @@
+[
+ {
+  "endpoint": "https://s3.example.ir",
+  "pathStyle": true,
+  "method": "PUT",
+  "key": "p/3f2b8c1e-7a4d-4e5f-9b6a-1c2d3e4f5a6b/chapter-01.mp3",
+  "expires": 3600,
+  "region": "us-east-1",
+  "bucket": "sn-vault",
+  "date": "20261215T134221Z",
+  "url": "https://s3.example.ir/sn-vault/p/3f2b8c1e-7a4d-4e5f-9b6a-1c2d3e4f5a6b/chapter-01.mp3?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SNTESTACCESSKEY00001%2F20261215%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261215T134221Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=660474736672234daeee3c8464310c1480714eac64d4fb71cac560eaa81552ff"
+ },
+ {
+  "endpoint": "https://s3.example.ir",
+  "pathStyle": true,
+  "method": "GET",
+  "key": "p/3f2b8c1e-7a4d-4e5f-9b6a-1c2d3e4f5a6b/chapter-01.mp3",
+  "expires": 600,
+  "region": "us-east-1",
+  "bucket": "sn-vault",
+  "date": "20261215T134222Z",
+  "url": "https://s3.example.ir/sn-vault/p/3f2b8c1e-7a4d-4e5f-9b6a-1c2d3e4f5a6b/chapter-01.mp3?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SNTESTACCESSKEY00001%2F20261215%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261215T134222Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Signature=bd0fe1c22648a15fcb6fe0fc678c41c57c9c39ad2ee06100dcf131748d46c7e7"
+ },
+ {
+  "endpoint": "https://s3.example.ir",
+  "pathStyle": true,
+  "method": "DELETE",
+  "key": "p/3f2b8c1e-7a4d-4e5f-9b6a-1c2d3e4f5a6b/chapter-01.mp3",
+  "expires": 120,
+  "region": "us-east-1",
+  "bucket": "sn-vault",
+  "date": "20261215T134222Z",
+  "url": "https://s3.example.ir/sn-vault/p/3f2b8c1e-7a4d-4e5f-9b6a-1c2d3e4f5a6b/chapter-01.mp3?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SNTESTACCESSKEY00001%2F20261215%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261215T134222Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host&X-Amz-Signature=7748eca722ac78b4b296795e9a3c04b4141af53d5aee6a8472d6d6477a9fcdb2"
+ },
+ {
+  "endpoint": "https://storage.example.ir:9000",
+  "pathStyle": true,
+  "method": "GET",
+  "key": "p/00000000-0000-4000-8000-000000000000/ping",
+  "expires": 60,
+  "region": "ir-thr-1",
+  "bucket": "sn-vault",
+  "date": "20261215T134222Z",
+  "url": "https://storage.example.ir:9000/sn-vault/p/00000000-0000-4000-8000-000000000000/ping?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SNTESTACCESSKEY00001%2F20261215%2Fir-thr-1%2Fs3%2Faws4_request&X-Amz-Date=20261215T134222Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=9d37c4228a3b7a9dcec4750b06ec9da5bcdfe1c9b1576d831a7f22fc9ef554fa"
+ },
+ {
+  "endpoint": "https://s3.example.ir",
+  "pathStyle": false,
+  "method": "PUT",
+  "key": "p/3f2b8c1e-7a4d-4e5f-9b6a-1c2d3e4f5a6b/Book_v2.final.epub",
+  "expires": 3600,
+  "region": "eu-central-1",
+  "bucket": "sn-vault",
+  "date": "20261215T134222Z",
+  "url": "https://sn-vault.s3.example.ir/p/3f2b8c1e-7a4d-4e5f-9b6a-1c2d3e4f5a6b/Book_v2.final.epub?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SNTESTACCESSKEY00001%2F20261215%2Feu-central-1%2Fs3%2Faws4_request&X-Amz-Date=20261215T134222Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=0de268f9cfcdae47392ff9e7a09da6d1bbab4257121870dd83abe51c0c420f53"
+ }
+]
