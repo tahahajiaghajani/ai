@@ -7,7 +7,7 @@ import { mailHtml, sendEmail } from "@/lib/email";
 import { env } from "@/lib/env";
 import { formatPrice, normalizePhone, num } from "@/lib/format";
 import { codeMark, postMessage, untilMark } from "@/lib/messages";
-import { CODE_COLUMNS, CODES, codeState, issueCode, proSince, REQUESTS, retireCodes, revealCode, wasUsed, type CodeRow, type CodeState } from "@/lib/pro";
+import { CODE_COLUMNS, CODES, CodeSupersededError, codeState, issueCode, proSince, REQUESTS, retireCodes, revealCode, wasUsed, type CodeRow, type CodeState } from "@/lib/pro";
 import { notifyTeam } from "@/lib/notify";
 import { ACCEPTED_STATUSES } from "@/lib/order-meta";
 import { getSettings, getSettingsFresh } from "@/lib/settings";
@@ -293,7 +293,9 @@ export async function goodsBought(userId: string, days: number, after?: string |
  * Makes an account Pro now (only if it is not already): it pays the admin's prices from then on and gets its own
  * Pro code, which replaces the membership code — nobody is signed out (the code is not marked as used until the
  * member enters it). False when it was Pro already (another change got there first). If the code cannot be
- * issued, Pro is taken back so the account is never left without a working code.
+ * issued, Pro is taken back so the account is never left without a working code — except when another issue at the
+ * same moment replaced it with a Pro code of its own («کد تازه» from an admin who already saw the account as Pro):
+ * the account stays Pro with that code, and the member is told with it.
  */
 async function makePro(userId: string, by: "auto" | "admin"): Promise<boolean> {
   await assertAdmin();
@@ -306,20 +308,37 @@ async function makePro(userId: string, by: "auto" | "admin"): Promise<boolean> {
   }
   const user = ((data ?? []) as Pick<Account, "id" | "name" | "phone" | "email">[])[0];
   if (!user) return false;
-  let issued: Awaited<ReturnType<typeof issueCode>>;
+  let issued: Pick<Awaited<ReturnType<typeof issueCode>>, "code" | "id" | "expiresAt">;
   try {
     issued = await issueCode(user.id, { kind: "pro", days: null });
   } catch (e) {
-    await c.from(USERS).update({ pro_at: null, pro_by: "", updated_at: new Date().toISOString() }).eq("id", user.id);
-    throw e;
+    const newer = e instanceof CodeSupersededError ? await openProCode(user.id) : null;
+    if (!newer) {
+      await c.from(USERS).update({ pro_at: null, pro_by: "", updated_at: new Date().toISOString() }).eq("id", user.id);
+      // a membership code issued at the same moment is the account's code now: Pro waits for another try
+      if (e instanceof CodeSupersededError) throw new UserError("حساب Pro نشد: در همین لحظه کد عضویت دیگری برای همین حساب صادر شد و همان کد معتبر است. صفحه را تازه کنید و دوباره امتحان کنید.");
+      throw e;
+    }
+    issued = newer;
   }
   try {
-    await deliverCode(user, issued, "pro");
+    if (issued.code) await deliverCode(user, issued, "pro");
   } catch (e) {
     // the account is Pro and its code exists (the admin can show or resend it); only the message failed
     console.error("[pro] deliver", e);
   }
   return true;
+}
+
+/** The account's newest open code when it is a Pro code (the plain code read back for the member's message), else null. */
+async function openProCode(userId: string): Promise<{ code: string; id: string; expiresAt: null } | null> {
+  const { data, error } = await requireDb().from(CODES).select("id, code_enc, kind").eq("user_id", userId).is("revoked_at", null).order("created_at", { ascending: false }).order("id", { ascending: false }).limit(1).maybeSingle();
+  if (error) {
+    console.error("[pro] newest code", error.message);
+    return null;
+  }
+  const row = data as { id: string; code_enc: string; kind?: string } | null;
+  return row?.kind === "pro" ? { code: revealCode(row), id: row.id, expiresAt: null } : null;
 }
 
 /**
@@ -410,8 +429,12 @@ export interface CreateMemberInput {
   days?: unknown;
 }
 
-/** Admin creates an account by hand (optionally with a password) and, if asked, issues its membership code. */
-export async function createMember(input: CreateMemberInput): Promise<{ id: string; code: string | null; delivered: Delivered | null }> {
+/**
+ * Admin creates an account by hand (optionally with a password) and, if asked, issues its membership code. When another
+ * issue for the new account at the same moment replaced that code (CodeSupersededError), the account is still created
+ * and has that other code: `superseded`, no code to show.
+ */
+export async function createMember(input: CreateMemberInput): Promise<{ id: string; code: string | null; delivered: Delivered | null; superseded?: boolean }> {
   await assertAdmin();
   const c = requireDb();
   const name = text(input.name, 80);
@@ -441,7 +464,13 @@ export async function createMember(input: CreateMemberInput): Promise<{ id: stri
   const id = (data as { id: string }).id;
   if (input.issue === true || input.issue === "on" || input.issue === "true") {
     const days = Math.max(0, Math.round(Number(input.days ?? (await getSettings()).pro.defaultDays) || 0));
-    const issued = await issueCode(id, { days });
+    let issued;
+    try {
+      issued = await issueCode(id, { days });
+    } catch (e) {
+      if (e instanceof CodeSupersededError) return { id, code: null, delivered: null, superseded: true };
+      throw e;
+    }
     const delivered = await deliverCode({ id, name, phone, email }, issued, "admin");
     return { id, code: issued.code, delivered };
   }
@@ -595,8 +624,11 @@ export async function approveRequest(requestId: string, daysInput?: unknown): Pr
   const days = Math.max(0, Math.round(Number(daysInput ?? (await getSettings()).pro.defaultDays) || 0));
   let issued;
   try {
-    issued = await issueCode(user.id, { days, requestId: req.id });
+    issued = await issueReplacing(user.id, { days, requestId: req.id });
   } catch (e) {
+    // another issue for the account at the same moment («کد تازه», a second tab) gave the member a working code: the
+    // request is answered by it and stays approved; this approval's code was neither shown nor sent
+    if (e instanceof CodeSupersededError) throw new UserError("درخواست تأیید شد، اما در همین لحظه کد دیگری برای همین حساب صادر شد و همان کد معتبر است؛ کد این تأیید فرستاده نشد. صفحه را تازه کنید.");
     // give the request back, so it can be approved again
     await c.from(REQUESTS).update({ status: "pending", decided_at: null }).eq("id", req.id);
     throw e;
@@ -631,6 +663,20 @@ export async function rejectRequest(requestId: string, reply: string): Promise<v
   });
 }
 
+/**
+ * issueCode for an admin's renewal or approval: when another issue for the account at the same moment replaced this
+ * code (CodeSupersededError, which goes on to the admin), a used code this issue revoked still ends what was opened
+ * with it (endCodeAccess), as it would have had this issue gone through.
+ */
+async function issueReplacing(userId: string, opts: Parameters<typeof issueCode>[1]): Promise<Awaited<ReturnType<typeof issueCode>>> {
+  try {
+    return await issueCode(userId, opts);
+  } catch (e) {
+    if (e instanceof CodeSupersededError && e.replacedLive) await endCodeAccess(userId);
+    throw e;
+  }
+}
+
 /** Issues (or re-issues) a code for an account directly, without a request. */
 export async function issueForMember(userId: string, daysInput?: unknown): Promise<{ code: string; delivered: Delivered; ended: boolean; passwordCleared: boolean; pro: boolean }> {
   await assertAdmin();
@@ -642,7 +688,7 @@ export async function issueForMember(userId: string, daysInput?: unknown): Promi
   // a Pro account gets a new Pro code (no expiry); everyone else a membership code
   const pro = Boolean(await proSince(user.id));
   const days = pro ? 0 : Math.max(0, Math.round(Number(daysInput ?? (await getSettings()).pro.defaultDays) || 0));
-  const issued = await issueCode(user.id, pro ? { kind: "pro", days: null } : { days });
+  const issued = await issueReplacing(user.id, pro ? { kind: "pro", days: null } : { days });
   // the replaced code was used (still working or expired since — a renewal): whoever used it is signed out and a
   // password made with it is removed (a leaked code is the usual reason to replace one)
   const { passwordCleared } = issued.replacedLive ? await endCodeAccess(user.id) : { passwordCleared: false };

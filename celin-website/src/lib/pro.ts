@@ -16,7 +16,8 @@ import { latinDigits } from "@/lib/format";
  * other account's code from an unknown one, the code never opens an admin account, and issueCode never hands out a
  * number that someone may still type for another account (a code that works or was retired less than
  * REUSE_AFTER_DAYS ago — also one of a deleted account, retireCodes — or the first group of an older 12-digit code:
- * the field sends four digits by itself). An account whose accepted orders reach the threshold becomes Pro
+ * the field sends four digits by itself), and two issues for one account at once leave its newer code working. An
+ * account whose accepted orders reach the threshold becomes Pro
  * (celin_users.pro_at, members.ts checkPro): it pays the admin's prices from then on and gets a separate Pro code
  * (kind 'pro', no expiry) that replaces its membership code. Only an HMAC of a code is stored for the lookup, plus
  * an encrypted copy so the admin can show or resend it, and a short hint (codeMask). The table names keep their
@@ -176,6 +177,21 @@ export class NoFreeCodeError extends UserError {
   }
 }
 
+/**
+ * Thrown by issueCode when another issue for the same account, at the same moment, replaced the code it had just
+ * stored (two admins or tabs, an approval and «کد تازه», an automatic Pro): the newer code is the account's code, so
+ * this one is neither shown nor sent. `replacedLive`: a code this issue revoked had been used — the caller still ends
+ * what was opened with it (members.ts endCodeAccess).
+ */
+export class CodeSupersededError extends UserError {
+  readonly replacedLive: boolean;
+  constructor(replacedLive: boolean) {
+    super("در همین لحظه کد دیگری برای همین حساب صادر شد و جای این کد را گرفت؛ همان کد معتبر است و این یکی فرستاده نشد. صفحه را تازه کنید.");
+    this.name = "CodeSupersededError";
+    this.replacedLive = replacedLive;
+  }
+}
+
 /** What issueCode reads of every code that may block a number. */
 type TakenRow = Pick<CodeRow, "code_enc" | "revoked_at"> & { code_hash: string };
 
@@ -256,18 +272,21 @@ export async function retireCodes(rows: (TakenRow & Pick<CodeRow, "expires_at">)
  *   account's (tombstones) — so whoever remembers an old code never lands in another member's account;
  * - `prefixes`: the first four digits of every such older 12-digit code: the field sends four digits by itself, so a
  *   member typing an older code sends its first group first, and that must never be someone else's code (a deleted
- *   account's first groups are in `hashes`, as the hash of the four digits).
+ *   account's first groups are in `hashes`, as the hash of the four digits);
+ * - `mine`: the ids of the account's open codes (issueCode revokes them once the new one is stored).
+ * Read one after another, in this order: a code revoked meanwhile left the open rows only to show up among the revoked
+ * ones, and one deleted meanwhile had its tombstone written before the delete.
+ * Read side by side, a revoke or delete between two reads could take a number out of every set.
  */
-async function takenNumbers(now: number): Promise<{ hashes: Set<string>; prefixes: Set<string> }> {
+async function takenNumbers(userId: string, now: number): Promise<{ hashes: Set<string>; prefixes: Set<string>; mine: string[] }> {
   const c = db();
   if (!c) throw new Error("db_missing");
   const cutoff = new Date(now - REUSE_AFTER_DAYS * DAY_MS).toISOString();
-  const cols = "code_hash, code_enc, revoked_at";
-  const [open, retired, tombstones] = await Promise.all([
-    allRows<TakenRow>((a, b) => c.from(CODES).select(cols).is("revoked_at", null).order("created_at").order("id").range(a, b)),
-    allRows<TakenRow>((a, b) => c.from(CODES).select(cols).gte("revoked_at", cutoff).order("created_at").order("id").range(a, b)),
-    readTombstones(),
-  ]);
+  const cols = "id, user_id, code_hash, code_enc, revoked_at";
+  type Row = TakenRow & Pick<CodeRow, "id" | "user_id">;
+  const open = await allRows<Row>((a, b) => c.from(CODES).select(cols).is("revoked_at", null).order("created_at").order("id").range(a, b));
+  const retired = await allRows<Row>((a, b) => c.from(CODES).select(cols).gte("revoked_at", cutoff).order("created_at").order("id").range(a, b));
+  const tombstones = await readTombstones();
   const hashes = new Set<string>();
   const prefixes = new Set<string>();
   for (const r of [...open, ...retired]) {
@@ -280,7 +299,23 @@ async function takenNumbers(now: number): Promise<{ hashes: Set<string>; prefixe
     hashes.add(t.h);
     if (t.g) hashes.add(t.g);
   }
-  return { hashes, prefixes };
+  return { hashes, prefixes, mine: open.filter((r) => r.user_id === userId).map((r) => r.id) };
+}
+
+/**
+ * Whether a number just stored for an account (row `id`) is still nobody else's: no other row of it that someone may
+ * still type — not revoked, or revoked less than REUSE_AFTER_DAYS ago — and no tombstone of it. takenNumbers read before the insert; a number issued to someone else after that read and revoked (or
+ * its account deleted) before the insert passes the database's unique index (it only covers codes not revoked), and
+ * is caught here.
+ */
+async function stillFree(c: NonNullable<ReturnType<typeof db>>, norm: string, id: string, now: number): Promise<boolean> {
+  const hashes = codeHashes(norm);
+  const { data, error } = await c.from(CODES).select("id, revoked_at").in("code_hash", hashes).neq("id", id);
+  if (error) throw new Error(error.message);
+  const cutoff = now - REUSE_AFTER_DAYS * DAY_MS;
+  if (((data ?? []) as Pick<CodeRow, "id" | "revoked_at">[]).some((r) => !r.revoked_at || Date.parse(r.revoked_at) > cutoff)) return false;
+  const { list } = await readTombstones();
+  return !list.some((t) => blocksAt(t, now) && (hashes.includes(t.h) || (t.g !== undefined && hashes.includes(t.g))));
 }
 
 /**
@@ -308,14 +343,20 @@ async function retireExpired(c: NonNullable<ReturnType<typeof db>>, now: number)
 }
 
 /**
- * Issues a new code for an account: the new code is stored first, then the account's other open codes are revoked,
+ * Issues a new code for an account: the new code is stored first, then the account's earlier open codes are revoked,
  * so one account has one code at a time and a failed issue leaves the account's codes exactly as they were.
  * Returns the plain code (shown to the admin once, and sent to the member).
  * The number is a random 4-digit one that nobody may still type for another account (takenNumbers; codes that
  * expired more than a year ago are retired first, retireExpired); a number taken at the same moment by another issue
  * — or, before 20261215100000_celin_short_codes.sql, held by a code retired long ago — fails the database's unique
- * index (23505) and the next number is tried. When no free number comes up in ISSUE_TRIES draws, NoFreeCodeError.
- * The account's own number is never drawn (it is taken), so the new row never clashes with it.
+ * index (23505), and one whose other code was revoked (or whose account was deleted) after the numbers were read is
+ * caught once stored (stillFree) and taken back; then the next number is tried. When no free number comes up in
+ * ISSUE_TRIES draws, NoFreeCodeError. The account's own number is never drawn (it is taken), so the new row never
+ * clashes with it.
+ * Two issues for one account at the same moment (two admins or tabs, an approval and «کد تازه», an automatic Pro):
+ * each revokes only the codes that were open when it read the numbers or were stored before its own (created_at, then
+ * id), so the newer code survives and the account is never left without one. The older issue, when it sees its code
+ * already replaced, throws CodeSupersededError instead of returning a code that does not work.
  */
 export async function issueCode(
   userId: string,
@@ -326,7 +367,7 @@ export async function issueCode(
   const now = new Date();
   const expiresAt = opts.days && opts.days > 0 ? new Date(now.getTime() + opts.days * DAY_MS).toISOString() : null;
   await retireExpired(c, now.getTime());
-  const taken = await takenNumbers(now.getTime());
+  const taken = await takenNumbers(userId, now.getTime());
   // random numbers, each looked at once, at most ISSUE_TRIES draws in all (inserts that hit 23505 included)
   const tried = new Set<string>();
   let draws = 0;
@@ -340,7 +381,7 @@ export async function issueCode(
     }
     return null;
   };
-  let issued: { code: string; id: string } | null = null;
+  let issued: { code: string; id: string; createdAt: string } | null = null;
   for (let norm = next(); norm && !issued; ) {
     const code = formatCode(norm);
     const row = {
@@ -354,30 +395,64 @@ export async function issueCode(
       // only Pro codes name their kind (the column comes with round five's database file; a membership code is the default)
       ...(opts.kind === "pro" ? { kind: "pro" } : {}),
     };
-    const { data, error } = await c.from(CODES).insert(row).select("id").single();
-    if (!error && data) issued = { code, id: (data as { id: string }).id };
-    // taken a moment ago — or, until 20261215100000_celin_short_codes.sql has run, held by a code revoked long ago
-    else if (error?.code === "23505") norm = next();
-    else throw new Error(error?.message ?? "insert failed");
+    const { data, error } = await c.from(CODES).insert(row).select("id, created_at").single();
+    if (error || !data) {
+      // taken a moment ago — or, until 20261215100000_celin_short_codes.sql has run, held by a code revoked long ago
+      if (error?.code === "23505") {
+        norm = next();
+        continue;
+      }
+      throw new Error(error?.message ?? "insert failed");
+    }
+    const stored = data as { id: string; created_at: string };
+    let free: boolean;
+    try {
+      free = await stillFree(c, norm, stored.id, now.getTime());
+    } catch (e) {
+      await takeBack(c, stored.id);
+      throw e;
+    }
+    if (free) issued = { code, id: stored.id, createdAt: stored.created_at };
+    else {
+      await takeBack(c, stored.id);
+      norm = next();
+    }
   }
   if (!issued) throw noFreeCode(taken);
-  // only now the account's earlier codes end. Replacing a code that was ever entered — still working or expired since
-  // (a renewal) — ends what may have been opened with it: sessions and a password set from a code session
-  // (members.ts endCodeAccess, on replacedLive)
+  // only now the account's earlier codes end: those open when the numbers were read, and any stored before this one
+  // since (a concurrent issue that began earlier) — never a newer one. Replacing a code that was ever entered — still
+  // working or expired since (a renewal) — ends what may have been opened with it: sessions and a password set from a
+  // code session (members.ts endCodeAccess, on replacedLive)
+  const at = `"${issued.createdAt}"`;
+  const older = [...(taken.mine.length ? [`id.in.(${taken.mine.join(",")})`] : []), `created_at.lt.${at}`, `and(created_at.eq.${at},id.lt.${issued.id})`].join(",");
   const { data: replaced, error: revokeError } = await c
     .from(CODES)
     .update({ revoked_at: now.toISOString() })
     .eq("user_id", userId)
     .is("revoked_at", null)
     .neq("id", issued.id)
+    .or(older)
     .select("redeemed_at, last_used_at");
   if (revokeError) {
     // the new code is taken back, so the account keeps exactly the code it had
-    const { error: undoError } = await c.from(CODES).delete().eq("id", issued.id);
-    if (undoError) console.error("[pro] a new code could not be taken back after a failed issue", undoError.message);
+    await takeBack(c, issued.id);
     throw new Error(revokeError.message);
   }
-  return { ...issued, expiresAt, replacedLive: wasUsed((replaced ?? []) as Pick<CodeRow, "redeemed_at" | "last_used_at">[]) };
+  const replacedLive = wasUsed((replaced ?? []) as Pick<CodeRow, "redeemed_at" | "last_used_at">[]);
+  // a newer issue for the account at the same moment may already have replaced this code: then it is not handed out
+  const { data: after, error: readError } = await c.from(CODES).select("revoked_at").eq("id", issued.id).maybeSingle();
+  if (readError) console.error("[pro] a new code could not be read back", readError.message);
+  else if (!after) throw new UserError("این حساب در همین لحظه حذف شد؛ کدی صادر نشد.");
+  else if ((after as Pick<CodeRow, "revoked_at">).revoked_at) throw new CodeSupersededError(replacedLive);
+  return { code: issued.code, id: issued.id, expiresAt, replacedLive };
+}
+
+/** Takes a code just stored back (a failed issue): deleted, or, if that fails, revoked — never left working. */
+async function takeBack(c: NonNullable<ReturnType<typeof db>>, id: string): Promise<void> {
+  const { error } = await c.from(CODES).delete().eq("id", id);
+  if (!error) return;
+  const { error: revokeError } = await c.from(CODES).update({ revoked_at: new Date().toISOString() }).eq("id", id);
+  if (revokeError) console.error("[pro] a new code could not be taken back after a failed issue", error.message, revokeError.message);
 }
 
 function noFreeCode(taken: { hashes: Set<string>; prefixes: Set<string> }): NoFreeCodeError {

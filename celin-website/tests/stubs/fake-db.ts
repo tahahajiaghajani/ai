@@ -1,7 +1,9 @@
 /**
  * A tiny in-memory stand-in for the Supabase client: enough of the query builder (select / insert / update /
- * delete with eq, neq, is, in, lt, gte, contains, or(role.eq.x), order (one or more columns), limit, range, maybeSingle, single,
- * select-after-write, upsert), optional unique indexes, `on delete cascade` and rpc for the server code under test. Unknown columns in a
+ * delete with eq, neq, is, in, lt, gte, contains, or(…) with eq/neq/lt/lte/gt/gte/in/is, quoted values and nested
+ * and(…), order (one or more columns), limit, range, maybeSingle, single, select-after-write, upsert), optional unique
+ * indexes, column defaults, `on delete cascade`, a hook that holds a request back (to play two requests in a chosen
+ * order) and rpc for the server code under test. Unknown columns in a
  * write fail like PostgREST (PGRST204) when the table declares its columns, so "before the migration" paths can be
  * tested too. Like hosted Supabase (PostgREST max-rows), a read returns at most `maxRows` rows per request, silently —
  * code that may read more pages with range (src/lib/db.ts allRows).
@@ -27,6 +29,13 @@ export class FakeDb {
   /** foreign keys `on delete cascade`: deleting rows of a table also deletes the rows of `table` whose `col` names them */
   cascades: Record<string, { table: string; col: string }[]> = {};
   calls: { table: string; op: string; values?: Row }[] = [];
+  /** values an insert gets for the columns it leaves out (the database's defaults, e.g. created_at = now()) */
+  defaults: Record<string, () => Row> = {};
+  /**
+   * Called before each request runs: a promise returned holds the request back until it settles (it then runs on the
+   * data as it is by then). `trace` lists the filters ("is.revoked_at.null", "eq.user_id", "lt.expires_at", …).
+   */
+  hold: ((q: { table: string; op: string; cols: string; trace: string[]; values: Row | Row[] | null }) => Promise<unknown> | undefined) | null = null;
   /** objects removed from storage (bucket/path) */
   removed: string[] = [];
   storage = {
@@ -64,6 +73,7 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
   private orderBy: { col: string; asc: boolean }[] = [];
   private counting = false;
   private head = false;
+  private trace: string[] = [];
 
   constructor(
     private db: FakeDb,
@@ -89,6 +99,7 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
     return this;
   }
   contains(col: string, vs: unknown[]) {
+    this.trace.push(`cs.${col}`);
     this.filters.push((r) => Array.isArray(r[col]) && vs.every((x) => (r[col] as unknown[]).includes(x)));
     return this;
   }
@@ -102,19 +113,23 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
     return this;
   }
   eq(col: string, v: unknown) {
+    this.trace.push(`eq.${col}`);
     this.filters.push((r) => value(r, col) === v);
     return this;
   }
   neq(col: string, v: unknown) {
+    this.trace.push(`neq.${col}`);
     this.filters.push((r) => value(r, col) !== v);
     return this;
   }
   lte(col: string, v: number) {
+    this.trace.push(`lte.${col}`);
     this.filters.push((r) => Number(value(r, col)) <= v);
     return this;
   }
   /** before: numbers, or timestamps written as ISO strings (null never matches, as in SQL) */
   lt(col: string, v: number | string) {
+    this.trace.push(`lt.${col}`);
     this.filters.push((r) => {
       const x = value(r, col);
       if (x === null || x === undefined) return false;
@@ -124,6 +139,7 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
   }
   /** at or after: numbers, or timestamps written as ISO strings (null never matches, as in SQL) */
   gte(col: string, v: number | string) {
+    this.trace.push(`gte.${col}`);
     this.filters.push((r) => {
       const x = value(r, col);
       if (x === null || x === undefined) return false;
@@ -132,21 +148,18 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
     return this;
   }
   is(col: string, v: unknown) {
+    this.trace.push(`is.${col}.${v}`);
     this.filters.push((r) => (r[col] ?? null) === v);
     return this;
   }
   in(col: string, vs: unknown[]) {
+    this.trace.push(`in.${col}`);
     this.filters.push((r) => vs.includes(r[col]));
     return this;
   }
   or(expr: string) {
-    const parts = expr.split(/,(?![^(]*\))/);
-    const tests = parts.map((p) => {
-      const m = /^(\w+)\.(eq|in)\.(.+)$/.exec(p)!;
-      const [, col, op, val] = m;
-      return op === "eq" ? (r: Row) => String(r[col]) === val : (r: Row) => val.replace(/^\(|\)$/g, "").split(",").includes(String(r[col]));
-    });
-    this.filters.push((r) => tests.some((t) => t(r)));
+    this.trace.push(`or.${expr}`);
+    this.filters.push(logicTree("or", expr));
     return this;
   }
   order(col: string, o: { ascending?: boolean } = {}) {
@@ -199,7 +212,8 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
         const clash = (this.db.uniques[this.name] ?? []).find((u) => keeps(u, v) && t.some((r) => keeps(u, r) && u.cols.every((c) => (r[c] ?? null) === (v[c] ?? null))));
         if (clash) return { data: null, error: { message: `duplicate key value violates unique constraint "${clash.name}"`, code: "23505" } };
       }
-      rows = list.map((v) => ({ id: crypto.randomUUID(), ...v }));
+      const defaults = this.db.defaults[this.name];
+      rows = list.map((v) => ({ id: crypto.randomUUID(), ...(defaults ? defaults() : {}), ...v }));
       t.push(...rows);
       this.db.calls.push({ table: this.name, op: "insert" });
     } else if (this.op === "upsert") {
@@ -255,8 +269,43 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
   }
 
   then<A, B>(ok?: ((v: { data: unknown; error: { message: string; code?: string } | null; count?: number }) => A | PromiseLike<A>) | null, fail?: ((e: unknown) => B | PromiseLike<B>) | null) {
+    const wait = this.db.hold?.({ table: this.name, op: this.op, cols: this.cols, trace: this.trace, values: this.values });
+    if (wait) return wait.then(() => this.run()).then(ok, fail);
     return Promise.resolve(this.run()).then(ok, fail);
   }
+}
+
+/** Compares a stored value with a filter's text: timestamps as times, numbers as numbers, anything else as text. */
+function compare(x: unknown, v: string): number {
+  const iso = /^\d{4}-\d{2}-\d{2}T/;
+  if (typeof x === "string" && iso.test(x) && iso.test(v)) return Date.parse(x) - Date.parse(v);
+  if (typeof x === "number") return x - Number(v);
+  const a = String(x);
+  return a < v ? -1 : a > v ? 1 : 0;
+}
+
+/** One condition of a PostgREST logic tree ("created_at.lt.\"2026-…\"", "id.in.(a,b)", "and(…)"). */
+function logicTree(kind: "or" | "and", body: string): Filter {
+  const parts = body.split(/,(?![^(]*\))/);
+  const tests = parts.map((p): Filter => {
+    const nested = /^(and|or)\((.*)\)$/.exec(p);
+    if (nested) return logicTree(nested[1] as "and" | "or", nested[2]);
+    const m = /^([\w>-]+)\.(eq|neq|lt|lte|gt|gte|in|is)\.(.+)$/.exec(p);
+    if (!m) throw new Error(`fake-db: cannot read the filter ${p}`);
+    const [, col, op, raw] = m;
+    const val = raw.replace(/^"(.*)"$/, "$1");
+    return (r: Row) => {
+      const x = value(r, col);
+      if (op === "is") return (x ?? null) === (val === "null" ? null : val === "true" ? true : val === "false" ? false : val);
+      if (op === "in") return val.replace(/^\(|\)$/g, "").split(",").includes(String(x));
+      if (x === null || x === undefined) return false;
+      if (op === "eq") return String(x) === val;
+      if (op === "neq") return String(x) !== val;
+      const d = compare(x, val);
+      return op === "lt" ? d < 0 : op === "lte" ? d <= 0 : op === "gt" ? d > 0 : d >= 0;
+    };
+  });
+  return kind === "or" ? (r) => tests.some((t) => t(r)) : (r) => tests.every((t) => t(r));
 }
 
 /** A column, or a JSON field written as PostgREST does ("image->>path"). */
@@ -271,14 +320,18 @@ function value(r: Row, col: string): unknown {
 /** A cookie jar for next/headers' cookies(). */
 export class FakeJar {
   store = new Map<string, string>();
+  /** the options each cookie was last set with (httpOnly, maxAge, …) */
+  options = new Map<string, Record<string, unknown>>();
   get(name: string) {
     const value = this.store.get(name);
     return value === undefined ? undefined : { name, value };
   }
-  set(name: string, value: string) {
+  set(name: string, value: string, opts: Record<string, unknown> = {}) {
     this.store.set(name, value);
+    this.options.set(name, opts);
   }
   delete(name: string) {
     this.store.delete(name);
+    this.options.delete(name);
   }
 }

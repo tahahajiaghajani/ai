@@ -87,6 +87,14 @@ beforeEach(() => {
   h.sms = [];
   h.notifyFails = false;
   fake.columns.celin_users = USERS_COLS;
+  // created_at defaults to now(), as in the database: the start of the inserting transaction, so a row stored after
+  // another one was written has a later time (microseconds there; here one millisecond on, at least)
+  let lastInsert = 0;
+  fake.defaults.celin_pro_codes = () => {
+    lastInsert = Math.max(Date.now(), lastInsert + 1);
+    return { created_at: new Date(lastInsert).toISOString() };
+  };
+  fake.defaults.celin_messages = () => ({ created_at: new Date().toISOString() });
   // celin_pro_codes.user_id references celin_users(id) on delete cascade
   fake.cascades.celin_users = [{ table: "celin_pro_codes", col: "user_id" }];
   process.env.TRUSTED_IP_HEADER = "x-forwarded-for";
@@ -343,7 +351,9 @@ describe("issueCode replaces the account's code only once the new one is stored"
     const from = fake.from.bind(fake);
     fake.from = ((name: string) => {
       const q = from(name);
-      if (name === "celin_pro_codes") q.update = () => ({ eq: () => ({ is: () => ({ neq: () => ({ select: async () => ({ data: null, error: { message: "connection lost" } }) }) }) }) }) as never;
+      // every filter of the revoke step answers with itself; its select fails
+      const failing: Record<string, unknown> = new Proxy({}, { get: (_, k) => (k === "select" ? async () => ({ data: null, error: { message: "connection lost" } }) : () => failing) });
+      if (name === "celin_pro_codes") q.update = () => failing as never;
       return q;
     }) as typeof fake.from;
     draws("5930");
@@ -377,6 +387,125 @@ describe("issueCode replaces the account's code only once the new one is stored"
     draws("5930");
     expect(await issueForMember(m.id, 30)).toMatchObject({ code: "5930", ended: true });
     expect(m.session_version).toBe(4);
+  });
+
+});
+
+describe("two issues for one account at the same moment", () => {
+  const open = (userId: string) => fake.table("celin_pro_codes").filter((r) => r.user_id === userId && !r.revoked_at);
+  /** the newer of two stored rows, as the database orders them: created_at, then id */
+  const newer = (a: Record<string, unknown>, b: Record<string, unknown>) => {
+    const d = Date.parse(String(a.created_at)) - Date.parse(String(b.created_at));
+    return d > 0 || (d === 0 && String(a.id) > String(b.id)) ? a : b;
+  };
+  /** Holds the first revoke step (an update that sets revoked_at) until `then` has run to its end. */
+  function holdFirstRevoke(then: () => Promise<unknown>) {
+    let armed = true;
+    const done: { value?: unknown; error?: unknown } = {};
+    fake.hold = (q) => {
+      if (!armed || q.table !== "celin_pro_codes" || q.op !== "update" || !(q.values as Record<string, unknown>)?.revoked_at) return undefined;
+      armed = false;
+      return then().then(
+        (v) => void (done.value = v),
+        (e) => void (done.error = e),
+      );
+    };
+    return done;
+  }
+
+  it("leave exactly one working code, the newer; the older issue says so instead of handing out a dead code", async () => {
+    for (let round = 0; round < 8; round++) {
+      const u = member(`091211103${round}0`);
+      const old = stored(String(2000 + round), { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+      const results = await Promise.allSettled([pro.issueCode(u.id, { days: 30 }), pro.issueCode(u.id, { days: 30 })]);
+      const live = open(u.id);
+      expect(live).toHaveLength(1);
+      expect(live[0].id).not.toBe(old.id);
+      const rows = fake.table("celin_pro_codes").filter((r) => r.user_id === u.id && r.id !== old.id);
+      expect(rows).toHaveLength(2);
+      expect(live[0].id).toBe(newer(rows[0], rows[1]).id);
+      const ok = results.filter((r) => r.status === "fulfilled");
+      const refused = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      expect(ok).toHaveLength(1);
+      expect((ok[0] as PromiseFulfilledResult<{ id: string }>).value.id).toBe(live[0].id);
+      expect(refused).toHaveLength(1);
+      expect(refused[0].reason).toMatchObject({ name: "CodeSupersededError", message: expect.stringMatching(/^در همین لحظه کد دیگری برای همین حساب صادر شد/) });
+    }
+  });
+
+  it("«کد تازه» while an approval is issuing: the newer code works, the request stays approved, and the used code's sessions end", async () => {
+    await asAdmin();
+    const { approveRequest, issueForMember } = await import("@/lib/members");
+    const u = member("09121110310", { session_version: 2 });
+    stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    const req = { id: crypto.randomUUID(), user_id: u.id, business: "Shop", city: "", instagram: "", kind: "retail", note: "", status: "pending", reply: "", created_at: ago(1), decided_at: null };
+    fake.table("celin_pro_requests").push(req);
+    draws("5930", "6040");
+    // the approval stores its code; the admin's «کد تازه» runs to its end before the approval revokes anything
+    const other = holdFirstRevoke(() => issueForMember(u.id, 30));
+    await expect(approveRequest(req.id, 30)).rejects.toThrow(/^درخواست تأیید شد، اما در همین لحظه کد دیگری برای همین حساب صادر شد/);
+    expect(other.error).toBeUndefined();
+    expect(other.value).toMatchObject({ code: "6040" });
+    expect(open(u.id).map((r) => r.hint)).toEqual(["40"]);
+    expect(req.status).toBe("approved");
+    expect(u.session_version).toBeGreaterThan(2);
+  });
+
+  it("an approval while «کد تازه» is issuing: «کد تازه» says so, the approval's code works", async () => {
+    await asAdmin();
+    const { approveRequest, issueForMember } = await import("@/lib/members");
+    const u = member("09121110311");
+    stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    const req = { id: crypto.randomUUID(), user_id: u.id, business: "Shop", city: "", instagram: "", kind: "retail", note: "", status: "pending", reply: "", created_at: ago(1), decided_at: null };
+    fake.table("celin_pro_requests").push(req);
+    draws("5930", "6040");
+    const other = holdFirstRevoke(() => approveRequest(req.id, 30));
+    await expect(issueForMember(u.id, 30)).rejects.toMatchObject({ name: "CodeSupersededError" });
+    expect(other.value).toMatchObject({ code: "6040" });
+    expect(open(u.id).map((r) => r.hint)).toEqual(["40"]);
+    expect(req.status).toBe("approved");
+  });
+
+  it("Pro at the same moment as a new Pro code: Pro stays, and the newer Pro code is the account's", async () => {
+    await asAdmin();
+    fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
+    const { issueForMember, setMemberPro } = await import("@/lib/members");
+    const u = member("09121110312", { pro_at: null, pro_by: "", pro_off_at: null });
+    stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    // makePro stores its Pro code; the admin's «کد تازه» (which now sees the account as Pro) runs to its end first
+    const other = holdFirstRevoke(() => issueForMember(u.id));
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true });
+    expect(other.value).toMatchObject({ code: "6040", pro: true });
+    expect((u as Record<string, unknown>).pro_at).not.toBeNull();
+    expect(open(u.id).map((r) => [r.hint, r.kind])).toEqual([["40", "pro"]]);
+  });
+
+  it("Pro at the same moment as a membership code: Pro is taken back, the membership code works", async () => {
+    await asAdmin();
+    fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
+    const { approveRequest, setMemberPro } = await import("@/lib/members");
+    const u = member("09121110313", { pro_at: null, pro_by: "", pro_off_at: null });
+    stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    const req = { id: crypto.randomUUID(), user_id: u.id, business: "Shop", city: "", instagram: "", kind: "retail", note: "", status: "pending", reply: "", created_at: ago(1), decided_at: null };
+    fake.table("celin_pro_requests").push(req);
+    draws("5930", "6040");
+    const other = holdFirstRevoke(() => approveRequest(req.id, 30));
+    await expect(setMemberPro(u.id, true)).rejects.toThrow(/^حساب Pro نشد: در همین لحظه کد عضویت دیگری برای همین حساب صادر شد/);
+    expect(other.value).toMatchObject({ code: "6040" });
+    expect((u as Record<string, unknown>).pro_at).toBeNull();
+    expect(open(u.id).map((r) => r.hint)).toEqual(["40"]);
+  });
+
+  it("a new account whose code is issued twice at once: it is created, and the newer code is its code", async () => {
+    await asAdmin();
+    const { createMember, issueForMember } = await import("@/lib/members");
+    draws("5930", "6040");
+    const other = holdFirstRevoke(() => issueForMember(fake.table("celin_users").find((r) => r.phone === "09121110314")!.id as string, 30));
+    const r = await createMember({ name: "QA", phone: "09121110314", issue: true, days: 30 });
+    expect(r).toMatchObject({ code: null, delivered: null, superseded: true });
+    expect(other.value).toMatchObject({ code: "6040" });
+    expect(open(r.id).map((x) => x.hint)).toEqual(["40"]);
   });
 });
 
@@ -482,6 +611,62 @@ describe("a deleted account's numbers", () => {
     const src = readFileSync(path.resolve(__dirname, "../src/lib/pro.ts"), "utf8");
     expect(src).toMatch(/\.from\("celin_settings"\)\.select\("value, updated_at"\)\.eq\("key", RETIRED_KEY\)\.maybeSingle\(\)/);
     expect(src).not.toMatch(/getSettings/);
+  });
+});
+
+describe("what an issue reads of the numbers is one consistent picture", () => {
+  /** Holds issueCode's read of the open codes (the first of its reads of the numbers) until `then` has run. */
+  function holdOpenRead(then: () => Promise<unknown>) {
+    let armed = true;
+    fake.hold = (q) => {
+      const openRead = q.table === "celin_pro_codes" && q.op === "select" && q.cols.includes("code_hash") && q.trace.includes("is.revoked_at.null") && !q.trace.some((t) => t.startsWith("lt.") || t === "eq.user_id");
+      if (!armed || !openRead) return undefined;
+      armed = false;
+      return then();
+    };
+  }
+
+  it.each([
+    ["before", false],
+    ["after", true],
+  ])("%s the SQL file: an account deleted while the numbers are read keeps its number from the next member", async (_, after) => {
+    uniqueHashes(after);
+    await asAdmin();
+    const { deleteMember } = await import("@/lib/members");
+    const gone = member("09121110320");
+    stored("2345", { user_id: gone.id, redeemed_at: ago(3) });
+    holdOpenRead(() => deleteMember(gone.id));
+    draws("2345", "6789");
+    expect((await pro.issueCode(member("09121110321").id)).code).toBe("6789");
+  });
+
+  it("after the SQL file: a code revoked while the numbers are read keeps its number from the next member", async () => {
+    uniqueHashes(true);
+    await asAdmin();
+    const { revokeMemberCode } = await import("@/lib/members");
+    const x = member("09121110322");
+    const its = stored("3456", { user_id: x.id, redeemed_at: ago(3) });
+    holdOpenRead(() => revokeMemberCode(its.id));
+    draws("3456", "6789");
+    expect((await pro.issueCode(member("09121110323").id)).code).toBe("6789");
+    expect(its.revoked_at).not.toBeNull();
+  });
+
+  it("after the SQL file: a number issued and revoked for someone else between the reads and the insert is taken back, and the next one is issued", async () => {
+    uniqueHashes(true);
+    const y = member("09121110324");
+    const z = member("09121110325");
+    let armed = true;
+    fake.hold = (q) => {
+      if (!armed || q.table !== "celin_pro_codes" || q.op !== "insert") return undefined;
+      armed = false;
+      // another admin issued 4567 to z and replaced it a moment later: whoever holds it may still type it
+      stored("4567", { user_id: z.id, redeemed_at: ago(0), revoked_at: new Date().toISOString() });
+      return Promise.resolve();
+    };
+    draws("4567", "6789");
+    expect((await pro.issueCode(y.id)).code).toBe("6789");
+    expect(fake.table("celin_pro_codes").filter((r) => r.user_id === y.id).map((r) => r.hint)).toEqual(["89"]);
   });
 });
 
