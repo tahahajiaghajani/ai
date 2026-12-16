@@ -605,6 +605,35 @@ describe("a deleted account's numbers", () => {
     expect(fake.table("celin_settings").filter((r) => r.key === "retired_codes")).toHaveLength(1);
   });
 
+  it("a code issued while its account is being deleted keeps its number from the next member too", async () => {
+    await asAdmin();
+    const { deleteMember } = await import("@/lib/members");
+    const gone = member("09121110247");
+    stored("2345", { user_id: gone.id, redeemed_at: ago(3) });
+    let late: ReturnType<typeof stored> | null = null;
+    fake.hold = (q) => {
+      // the first delete deleteMember makes: another admin's issue for the account lands just before it
+      if (late || q.op !== "delete" || !["celin_pro_codes", "celin_users"].includes(q.table)) return undefined;
+      late = stored("3579", { user_id: gone.id });
+      return Promise.resolve();
+    };
+    await deleteMember(gone.id);
+    expect(late).not.toBeNull();
+    expect(tombs().map((t) => t.h)).toContain(late!.code_hash);
+    draws("3579", "6789");
+    expect((await issueCode(me)).code).toBe("6789");
+  });
+
+  it("reads an older code's first group from a tombstone the database wrote (its encrypted code; the database cannot hash)", async () => {
+    fake.table("celin_settings").push({
+      key: "retired_codes",
+      value: { list: [{ h: codeHashes("1234 5678 9012")[0], at: ago(2), e: encrypt("1234 5678 9012") }, { h: codeHashes("2345")[0], at: ago(2) }] },
+      updated_at: ago(2),
+    });
+    draws("1234", "2345", "6789");
+    expect((await issueCode(me)).code).toBe("6789");
+  });
+
   it("is read straight from the database, not from the cached settings", async () => {
     const { readFileSync } = await import("node:fs");
     const path = await import("node:path");

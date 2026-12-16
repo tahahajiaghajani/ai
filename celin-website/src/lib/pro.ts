@@ -202,17 +202,33 @@ export const RETIRED_KEY = "retired_codes";
  * A code of a deleted account that someone may still type: `h` its hash, `g` the hash of its first four digits (an
  * older 12-digit code only; the field sends four digits by itself), `at` when it was retired (its revoked_at, else
  * the deletion). Both stay blocked until REUSE_AFTER_DAYS after `at`. Stored in celin_settings as { list } — no
- * database change, so it works before and after 20261215100000_celin_short_codes.sql.
+ * database change, so it works before and after 20261215100000_celin_short_codes.sql. That file adds a trigger that
+ * writes one for every such code row deleted (in the same transaction, so also for a code issued while its account was
+ * being deleted, or an account deleted in Supabase itself); it cannot hash, so for an older code it keeps `e`, the
+ * encrypted code, and the first group is read from that.
  */
 export interface Tombstone {
   h: string;
   g?: string;
+  e?: string;
   at: string;
 }
 
 const isTombstone = (t: unknown): t is Tombstone => {
   const x = t as Partial<Tombstone> | null;
-  return typeof x?.h === "string" && typeof x.at === "string" && !Number.isNaN(Date.parse(x.at)) && (x.g === undefined || typeof x.g === "string");
+  return (
+    typeof x?.h === "string" &&
+    typeof x.at === "string" &&
+    !Number.isNaN(Date.parse(x.at)) &&
+    (x.g === undefined || typeof x.g === "string") &&
+    (x.e === undefined || typeof x.e === "string")
+  );
+};
+/** The first four digits of the older 12-digit code a tombstone holds (written by the database's trigger), else "". */
+const tombstoneGroup = (t: Tombstone): string => {
+  if (!t.e) return "";
+  const old = normalizeCode(revealCode({ code_enc: t.e }));
+  return old.length === LEGACY_CODE_LENGTH ? old.slice(0, CODE_LENGTH) : "";
 };
 const blocksAt = (t: Tombstone, now: number) => Date.parse(t.at) > now - REUSE_AFTER_DAYS * DAY_MS;
 
@@ -272,10 +288,10 @@ export async function retireCodes(rows: (TakenRow & Pick<CodeRow, "expires_at">)
  *   account's (tombstones) — so whoever remembers an old code never lands in another member's account;
  * - `prefixes`: the first four digits of every such older 12-digit code: the field sends four digits by itself, so a
  *   member typing an older code sends its first group first, and that must never be someone else's code (a deleted
- *   account's first groups are in `hashes`, as the hash of the four digits);
+ *   account's first groups are in `hashes`, as the hash of the four digits, or come from its tombstone's `e`);
  * - `mine`: the ids of the account's open codes (issueCode revokes them once the new one is stored).
  * Read one after another, in this order: a code revoked meanwhile left the open rows only to show up among the revoked
- * ones, and one deleted meanwhile had its tombstone written before the delete.
+ * ones, and one deleted meanwhile had its tombstone written before the delete (or with it, by the database's trigger).
  * Read side by side, a revoke or delete between two reads could take a number out of every set.
  */
 async function takenNumbers(userId: string, now: number): Promise<{ hashes: Set<string>; prefixes: Set<string>; mine: string[] }> {
@@ -298,13 +314,16 @@ async function takenNumbers(userId: string, now: number): Promise<{ hashes: Set<
     if (!blocksAt(t, now)) continue;
     hashes.add(t.h);
     if (t.g) hashes.add(t.g);
+    const group = tombstoneGroup(t);
+    if (group) prefixes.add(group);
   }
   return { hashes, prefixes, mine: open.filter((r) => r.user_id === userId).map((r) => r.id) };
 }
 
 /**
  * Whether a number just stored for an account (row `id`) is still nobody else's: no other row of it that someone may
- * still type — not revoked, or revoked less than REUSE_AFTER_DAYS ago — and no tombstone of it. takenNumbers read before the insert; a number issued to someone else after that read and revoked (or
+ * still type — not revoked, or revoked less than REUSE_AFTER_DAYS ago — and no tombstone of it (or of an older code
+ * it starts). takenNumbers read before the insert; a number issued to someone else after that read and revoked (or
  * its account deleted) before the insert passes the database's unique index (it only covers codes not revoked), and
  * is caught here.
  */
@@ -315,7 +334,7 @@ async function stillFree(c: NonNullable<ReturnType<typeof db>>, norm: string, id
   const cutoff = now - REUSE_AFTER_DAYS * DAY_MS;
   if (((data ?? []) as Pick<CodeRow, "id" | "revoked_at">[]).some((r) => !r.revoked_at || Date.parse(r.revoked_at) > cutoff)) return false;
   const { list } = await readTombstones();
-  return !list.some((t) => blocksAt(t, now) && (hashes.includes(t.h) || (t.g !== undefined && hashes.includes(t.g))));
+  return !list.some((t) => blocksAt(t, now) && (hashes.includes(t.h) || (t.g !== undefined && hashes.includes(t.g)) || tombstoneGroup(t) === norm));
 }
 
 /**

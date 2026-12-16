@@ -568,17 +568,24 @@ export async function setMemberRole(id: string, role: "user" | "admin"): Promise
 }
 
 /**
- * Deletes an account; its codes go with it (on delete cascade). Every code of it that someone may still type is kept
- * as a tombstone first (pro.ts retireCodes), so its number goes to nobody else for a year — if that cannot be
- * written, nothing is deleted.
+ * Deletes an account. Every code of it that someone may still type is kept as a tombstone first (pro.ts retireCodes),
+ * so its number goes to nobody else for a year — if that cannot be written, nothing is deleted. Then its code rows are
+ * deleted (with what was deleted read back: a code issued for the account since the first read gets its tombstone
+ * too), and only then the account. Once 20261215100000_celin_short_codes.sql has run, the database itself writes the
+ * tombstone of every code row deleted, in the delete's own transaction — also of one issued in the last moment, which
+ * the account's delete takes with it (on delete cascade); the site's own tombstones stay for databases without it.
  */
 export async function deleteMember(id: string): Promise<void> {
   await assertAdmin();
   const c = requireDb();
-  const codes = await allRows<Pick<CodeRow, "code_enc" | "revoked_at" | "expires_at"> & { code_hash: string }>((a, b) =>
-    c.from(CODES).select("code_hash, code_enc, revoked_at, expires_at").eq("user_id", id).order("created_at").order("id").range(a, b),
-  );
+  type Gone = Pick<CodeRow, "id" | "code_enc" | "revoked_at" | "expires_at"> & { code_hash: string };
+  const cols = "id, code_hash, code_enc, revoked_at, expires_at";
+  const codes = await allRows<Gone>((a, b) => c.from(CODES).select(cols).eq("user_id", id).order("created_at").order("id").range(a, b));
   await retireCodes(codes);
+  const { data, error: codesError } = await c.from(CODES).delete().eq("user_id", id).select(cols);
+  if (codesError) throw new Error(codesError.message);
+  const seen = new Set(codes.map((r) => r.id));
+  await retireCodes(((data ?? []) as Gone[]).filter((r) => !seen.has(r.id)));
   const { error } = await c.from(USERS).delete().eq("id", id);
   if (error) throw new Error(error.message);
 }

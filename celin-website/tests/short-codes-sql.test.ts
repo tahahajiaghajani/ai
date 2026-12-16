@@ -27,6 +27,8 @@ const code = sql
   .filter((l) => !/^\s*--/.test(l))
   .join("\n")
   .trim();
+/** the statements outside function bodies ($$ … $$) */
+const outside = code.replace(/as \$\$[^]*?\$\$;/g, "as $$ … $$;");
 
 describe("the short-codes SQL file", () => {
   it("starts with a guard that only reads, so nothing applies without the tables it changes", () => {
@@ -47,11 +49,50 @@ describe("the short-codes SQL file", () => {
   });
 
   it("is idempotent: every create and drop may run again", () => {
-    const creates = code.match(/\bcreate\b[^;]*/gi) ?? [];
+    const creates = outside.match(/\bcreate\b[^;]*/gi) ?? [];
     expect(creates.length).toBeGreaterThan(0);
-    for (const c of creates) expect(c).toMatch(/create (unique )?index if not exists|create or replace/i);
-    for (const d of code.match(/\bdrop\b[^;]*/gi) ?? []) expect(d).toMatch(/drop \w+ if exists/i);
-    expect(code).not.toMatch(/\b(update|delete from|truncate)\b/i);
+    for (const c of creates) {
+      const trigger = /^create trigger (\w+)\s.*?\son (public\.\w+)/is.exec(c);
+      // a trigger is dropped first (create or replace trigger is newer than some databases)
+      if (trigger) expect(outside.indexOf(`drop trigger if exists ${trigger[1]} on ${trigger[2]};`)).toBeGreaterThan(-1);
+      else expect(c).toMatch(/create (unique )?index if not exists|create or replace function/i);
+    }
+    for (const d of outside.match(/\bdrop\b[^;]*/gi) ?? []) expect(d).toMatch(/drop \w+ if exists/i);
+    // nothing outside a function body changes rows
+    expect(outside).not.toMatch(/\b(update|delete from|truncate)\b/i);
+  });
+
+  it("keeps a deleted code's tombstone in the database itself, in the delete's own transaction (also for a cascade)", () => {
+    const fn = /create or replace function public\.celin_retire_deleted_code\(\)\s+returns trigger\s+language plpgsql\s+set search_path = public\s+as \$\$([^]*?)\$\$;/.exec(code);
+    expect(fn).not.toBeNull();
+    const body = fn![1];
+    // only a code someone may still type: not revoked, or revoked less than a year ago (pro.ts REUSE_AFTER_DAYS)
+    expect(body).toContain("coalesce(old.revoked_at, now())");
+    expect(body).toContain("interval '365 days'");
+    // { h, at } as the site writes them; e (the encrypted code) for an older 12-digit one, whose first group the site reads
+    expect(body).toContain("jsonb_build_object('h', old.code_hash, 'at', to_char(v_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))");
+    expect(body).toContain("length(coalesce(old.hint, '')) = 4");
+    expect(body).toContain("jsonb_build_object('e', old.code_enc)");
+    // one row, added to under its lock (a concurrent write waits and then adds to the newest list), pruned after a year
+    expect(body).toContain("insert into public.celin_settings as s (key, value, updated_at)");
+    expect(body).toContain("on conflict (key) do update set");
+    expect(body).toMatch(/updated_at = greatest\(now\(\), s\.updated_at \+ interval '1 millisecond'\)/);
+    // pruned on every write: entries a year old or older go, one whose time cannot be read never fails the delete
+    expect(body).toContain("public.celin_live_tombstones(s.value -> 'list') || jsonb_build_array(v_new)");
+    const prune = /create or replace function public\.celin_live_tombstones\(p_list jsonb\)([^]*?)\$\$;/.exec(code)![1];
+    expect(prune).toContain("exception when others then");
+    expect(prune).toContain("if v_at > now() - interval '365 days' then");
+    expect(code).toContain("revoke all on function public.celin_live_tombstones(jsonb) from public, anon, authenticated;");
+    expect(body.trim().endsWith("return old;\nend;")).toBe(true);
+    const drop = "drop trigger if exists celin_pro_codes_retire_on_delete on public.celin_pro_codes;";
+    const create = "create trigger celin_pro_codes_retire_on_delete\n  before delete on public.celin_pro_codes\n  for each row execute function public.celin_retire_deleted_code();";
+    expect(code).toContain(drop);
+    expect(code).toContain(create);
+    expect(code.indexOf(create)).toBeGreaterThan(code.indexOf(drop));
+    expect(code.indexOf(create)).toBeGreaterThan(fn!.index);
+    // nobody calls it through the API
+    expect(code).toContain("revoke all on function public.celin_retire_deleted_code() from public, anon, authenticated;");
+    expect(code.indexOf("insert into public.celin_migrations")).toBeGreaterThan(code.indexOf(create));
   });
 
   it("records itself and ends by reloading the API's schema", () => {
@@ -87,7 +128,7 @@ describe("Admin → Connections asks for the short-codes file", async () => {
     const files = migrationFiles().map((f) => f.name);
     expect(files.at(-1)).toBe(`${NAME}.sql`);
     for (const f of files) if (f >= "20261024120000" && f !== `${NAME}.sql`) fake.table("celin_migrations").push({ name: f.replace(/\.sql$/, "") });
-    expect(await pendingMigrations()).toEqual([{ file: `${NAME}.sql`, why: "کدهای ۴ رقمی: شماره‌ی کدی که یک سال از باطل شدنش گذشته، دوباره صادر شدنی می‌شود" }]);
+    expect(await pendingMigrations()).toEqual([{ file: `${NAME}.sql`, why: "کدهای ۴ رقمی: شماره‌ی کدی که یک سال از باطل شدنش گذشته، دوباره صادر شدنی می‌شود و کد حذف‌شده را خود پایگاه داده کنار می‌گذارد" }]);
     fake.table("celin_migrations").push({ name: NAME });
     expect(await pendingMigrations()).toEqual([]);
   });
