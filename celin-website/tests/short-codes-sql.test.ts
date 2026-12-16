@@ -83,6 +83,8 @@ describe("the short-codes SQL file", () => {
     expect(prune).toContain("exception when others then");
     expect(prune).toContain("if v_at > now() - interval '365 days' then");
     expect(code).toContain("revoke all on function public.celin_live_tombstones(jsonb) from public, anon, authenticated;");
+    // the trigger runs with the rights of whoever deletes: the site's own deletes (service_role) call the helper too
+    expect(code).toContain("grant execute on function public.celin_live_tombstones(jsonb) to service_role;");
     expect(body.trim().endsWith("return old;\nend;")).toBe(true);
     const drop = "drop trigger if exists celin_pro_codes_retire_on_delete on public.celin_pro_codes;";
     const create = "create trigger celin_pro_codes_retire_on_delete\n  before delete on public.celin_pro_codes\n  for each row execute function public.celin_retire_deleted_code();";

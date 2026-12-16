@@ -102,9 +102,11 @@ create trigger celin_pro_codes_retire_on_delete
   before delete on public.celin_pro_codes
   for each row execute function public.celin_retire_deleted_code();
 
--- the trigger's functions are never called through the API
+-- never called through the API; the trigger runs with the rights of whoever deletes, so the site's own deletes
+-- (service_role: an account, a code taken back) need the helper too (a cascade runs as the table's owner)
 revoke all on function public.celin_live_tombstones(jsonb) from public, anon, authenticated;
 revoke all on function public.celin_retire_deleted_code() from public, anon, authenticated;
+grant execute on function public.celin_live_tombstones(jsonb) to service_role;
 
 -- ------------------------------------------------------------------ 4. a rate-limit slot given back in one step
 -- A code attempt takes a slot of the failed-attempt budgets before the code is looked at (celin_hit_rate_limit) and
