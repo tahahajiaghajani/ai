@@ -112,7 +112,7 @@ describe("the vault on Supabase Storage", () => {
   it("reads a whole object or a byte range with the service key, and knows a missing one", async () => {
     const v = await fresh();
     const text = new TextEncoder().encode("0123456789");
-    const calls = stand((c) => {
+    const calls = stand((c): Answer => {
       if (c.url.endsWith("/missing.mp3")) return { status: 400, json: { statusCode: "404", error: "not_found", message: "Object not found" } };
       if (c.headers.range === "bytes=2-5") return { status: 206, bytes: text.subarray(2, 6), headers: { "content-range": "bytes 2-5/10" } };
       if (c.headers.range === "bytes=0-3") return { status: 200, bytes: text }; // a store that ignores the range
