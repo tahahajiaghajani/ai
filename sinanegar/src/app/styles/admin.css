@@ -1721,3 +1721,319 @@
     }
   }
 }
+
+/*
+ * ───────── orders · requests and messages · members (the pages of «مخاطبان» and of the orders) ─────────
+ * Everything here starts with `ad-pp-`. A detail page is a main column beside a narrower one (stacked on a
+ * phone); the rest are small things: a row of marks, the foot of a short form, the typed slip of a temporary
+ * password, the list of works with their switches.
+ */
+@layer components {
+  .ad-pp-split {
+    display: grid;
+    gap: 2.5rem 3rem;
+    align-items: start;
+  }
+  .ad-pp-main,
+  .ad-pp-side {
+    min-inline-size: 0;
+  }
+  @media (min-width: 66rem) {
+    .ad-pp-split {
+      grid-template-columns: minmax(0, 1fr) minmax(19rem, 23rem);
+    }
+  }
+  .ad-pp-marks {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.3rem 0.4rem;
+  }
+  .ad-cell-main small.ad-pp-marks {
+    display: flex;
+    margin-block-start: 0.2rem;
+  }
+  .ad-pp-sums {
+    margin-block-start: 0.6rem;
+    margin-inline-start: auto;
+    max-inline-size: 26rem;
+  }
+  .ad-pp-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem 0.9rem;
+  }
+  .ad-pp-open {
+    display: grid;
+    gap: 0.8rem;
+    justify-items: start;
+  }
+  .ad-pp-open > .ad-note {
+    justify-self: stretch;
+  }
+  .ad-pp-open p {
+    max-inline-size: 38rem;
+    color: var(--color-soft);
+  }
+
+  /* requests: a kind beside the search box, the letter as it was written, its attachment */
+  .ad-pp-filter {
+    display: flex;
+    flex: 1 1 22rem;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    max-inline-size: 40rem;
+  }
+  .ad-pp-filter > select {
+    flex: 0 1 13rem;
+    inline-size: auto;
+    min-inline-size: 9rem;
+  }
+  .ad-pp-clamp {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 1;
+    overflow: hidden;
+  }
+  .ad-table tr[data-new] .ad-cell-main b {
+    font-weight: 700;
+  }
+  .ad-pp-clip {
+    display: inline-flex;
+    color: var(--color-muted);
+  }
+  .ad-pp-clip svg,
+  .ad-pp-attach svg {
+    flex: none;
+    inline-size: 1.05rem;
+    block-size: 1.05rem;
+  }
+  .ad-pp-letter {
+    max-inline-size: 44rem;
+    font-size: 1rem;
+    line-height: 2.1;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .ad-pp-attach {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.75rem;
+    max-inline-size: 100%;
+    margin-block-start: 1.4rem;
+    padding: 0.6rem 0.9rem;
+    border: 1px solid var(--color-line);
+    border-radius: 2px;
+    transition: border-color 0.15s;
+  }
+  .ad-pp-attach:hover {
+    border-color: var(--color-ink);
+  }
+  .ad-pp-attach b,
+  .ad-pp-attach small {
+    display: block;
+    overflow-wrap: anywhere;
+  }
+  .ad-pp-attach b {
+    font-weight: 600;
+  }
+  .ad-pp-attach small {
+    font-size: 0.78rem;
+    color: var(--color-muted);
+  }
+  .ad-pp-gone {
+    margin-block-start: 1.2rem;
+    font-size: 0.86rem;
+  }
+  .ad-cell-main small.ad-pp-clamp {
+    display: -webkit-box;
+  }
+
+  /* members: the form that adds one, the slip of a temporary password, the works with their switches */
+  .ad-pp-add {
+    max-inline-size: 46rem;
+    margin-block-end: 2.5rem;
+  }
+  .ad-pp-made {
+    display: grid;
+    gap: 1.1rem;
+    justify-items: start;
+  }
+  .ad-pp-gap {
+    margin-block: 1.25rem;
+  }
+  .ad-pp-wrap {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  /* a slip torn from the typewriter: dashed edges, the password set wide in the typed face */
+  .ad-pp-slip {
+    display: grid;
+    gap: 0.75rem;
+    justify-items: start;
+    inline-size: 100%;
+    max-inline-size: 27rem;
+    padding: 0.9rem 1.15rem 1.05rem;
+    border: 1px solid var(--color-line);
+    border-block-start: 2px solid var(--color-accent);
+    border-block-end-style: dashed;
+    border-radius: 2px;
+    background: var(--color-paper);
+    text-align: start;
+  }
+  .ad-pp-slip-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    inline-size: 100%;
+    font-size: 0.74rem;
+    color: var(--color-muted);
+  }
+  .ad-pp-slip-head span:last-child {
+    color: var(--color-accent-deep);
+  }
+  .ad-pp-slip dl {
+    inline-size: 100%;
+    margin: 0;
+  }
+  .ad-pp-slip dl > div {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.1rem 1rem;
+    padding-block: 0.35rem;
+    border-block-end: 1px dotted var(--color-ash);
+  }
+  .ad-pp-slip dt {
+    font-size: 0.8rem;
+    color: var(--color-muted);
+  }
+  .ad-pp-slip dd {
+    margin: 0;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .ad-pp-slip-pass {
+    font-family: var(--ad-mono);
+    font-size: 1.25rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    direction: ltr;
+    unicode-bidi: isolate;
+    user-select: all;
+  }
+  .ad-pp-slip-foot {
+    font-size: 0.8rem;
+    line-height: 1.9;
+    color: var(--color-soft);
+  }
+
+  .ad-pp-quick {
+    margin-block-start: 0;
+  }
+  .ad-pp-quick > .ad-input {
+    flex: 1 1 12rem;
+    max-inline-size: 20rem;
+  }
+  .ad-pp-quick > div {
+    display: flex;
+    gap: 0.15rem;
+  }
+  .ad-pp-quick [aria-pressed="true"] {
+    color: var(--color-ink);
+    box-shadow: inset 0 -2px 0 var(--color-accent);
+  }
+  .ad-pp-works {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .ad-pp-works > li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 0.2rem 1.25rem;
+    padding: 0.7rem 0.25rem;
+    border-block-end: 1px solid var(--color-fog);
+  }
+  .ad-pp-works b {
+    display: block;
+    font-weight: 600;
+    line-height: 1.7;
+    overflow-wrap: anywhere;
+  }
+  .ad-pp-works > li:not([data-open]) b {
+    font-weight: 500;
+    color: var(--color-soft);
+  }
+  .ad-pp-works small {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 0.9rem;
+    font-size: 0.78rem;
+    line-height: 1.7;
+    color: var(--color-muted);
+  }
+  .ad-pp-works em {
+    font-style: normal;
+    color: var(--color-accent-deep);
+  }
+  .ad-pp-works p {
+    font-size: 0.8rem;
+    color: var(--color-muted);
+    white-space: nowrap;
+  }
+  .ad-pp-switch {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+  }
+  .ad-pp-switch > span {
+    min-inline-size: 2.1rem;
+    font-size: 0.8rem;
+    text-align: end;
+    color: var(--color-muted);
+  }
+  .ad-pp-switch > span[data-on] {
+    font-weight: 700;
+    color: var(--color-ink);
+  }
+  @media (max-width: 36rem) {
+    .ad-pp-works > li {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+    .ad-pp-works > li > div {
+      grid-column: 1 / -1;
+    }
+    .ad-pp-works p {
+      white-space: normal;
+    }
+  }
+
+  /* what is done to an account: a sentence about each thing, and its button */
+  .ad-pp-tools > * {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.6rem 1rem;
+    padding-block: 0.85rem;
+    border-block-end: 1px solid var(--color-fog);
+  }
+  .ad-pp-tools > :first-child {
+    padding-block-start: 0.2rem;
+  }
+  .ad-pp-tools b {
+    font-weight: 600;
+  }
+  .ad-pp-tools p {
+    font-size: 0.8rem;
+    line-height: 1.85;
+    color: var(--color-muted);
+  }
+  .ad-pp-tools .ad-pp-slip,
+  .ad-pp-tools .ad-note {
+    grid-column: 1 / -1;
+  }
+}

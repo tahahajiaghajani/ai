@@ -2,11 +2,12 @@ import type { CSSProperties } from "react";
 import Link from "next/link";
 import { COPY } from "@/content/copy";
 import { STORY } from "@/content/story";
-import { date, href, money, num, tr, type Lang } from "@/lib/i18n";
+import { date, href, num, tr, type Lang } from "@/lib/i18n";
 import type { Item, Post, Work } from "@/lib/types";
 import { Cover } from "@/components/ui/cover";
 import { Picture } from "@/components/ui/picture";
 import { Arrow } from "@/components/site/icons";
+import { Price } from "@/components/shop/price";
 
 /**
  * The second half of the home page, after the effects: what the house does, what it has published, what can be
@@ -134,19 +135,6 @@ export function HomeShelf({ lang, n, of, works }: { lang: Lang; n: number; of: n
 }
 
 // ───────── the shop window ─────────
-
-function Price({ lang, item }: { lang: Lang; item: Item }) {
-  const c = COPY[lang];
-  if (!item.available) return <span className="quote">{c.shop.out}</span>;
-  if (item.price == null) return <span className="quote">{c.shop.quote}</span>;
-  if (item.price === 0) return <span>{c.common.free}</span>;
-  return (
-    <>
-      {item.oldPrice && item.oldPrice > item.price ? <s>{money(lang, item.oldPrice)}</s> : null}
-      <span>{money(lang, item.price)}</span>
-    </>
-  );
-}
 
 export function HomeShop({ lang, n, of, items }: { lang: Lang; n: number; of: number; items: Item[] }) {
   const c = COPY[lang];
