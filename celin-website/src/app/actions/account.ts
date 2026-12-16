@@ -55,7 +55,8 @@ const MSG = {
   saved: { fa: "ذخیره شد.", en: "Saved." },
   passwordChanged: { fa: "رمز عبور ذخیره شد.", en: "Your password has been saved." },
   currentWrong: { fa: "رمز فعلی درست نیست.", en: "The current password is not correct." },
-  codeBad: { fa: "این کد معتبر نیست. کد ۴ رقمی را همان‌طور که دریافت کرده‌اید وارد کنید.", en: "This code is not valid. Enter the 4-digit code exactly as you received it." },
+  // one answer for every code that does not work (4 or 12 digits; revoked, another account's…): it names no length
+  codeBad: { fa: "این کد معتبر نیست. کد را همان‌طور که دریافت کرده‌اید وارد کنید.", en: "This code is not valid. Enter the code exactly as you received it." },
   codeRevoked: { fa: "این کد دیگر فعال نیست؛ برای کد تازه با فروشگاه تماس بگیرید.", en: "This code is no longer active — contact the store for a new one." },
   codeExpired: { fa: "اعتبار این کد به پایان رسیده است؛ برای تمدید با فروشگاه تماس بگیرید.", en: "This code has expired — contact the store to renew it." },
   // a membership code or a Pro code: the words fit both
@@ -225,8 +226,8 @@ async function codeFailed(): Promise<void> {
  * everywhere together (60 a minute), failed attempts from everywhere together pause code entry (30 an hour, 150 a
  * day: CODE_FAIL_BUDGETS), and the answers do not map the numbers: signed out, a revoked code, an admin account's and
  * a disabled account's code answer exactly like an unknown one (only an expired code says so); signed in, so does
- * another account's code. Four digits that start an older 12-digit code that works answer `more` (the member is
- * typing it; the field asks for the rest) — that answer and a success are the only ones not counted as failed.
+ * another account's code. Four digits that start an older 12-digit code that is not revoked answer `more` (the member
+ * is typing it; the field asks for the rest) — that answer and a success are the only ones not counted as failed.
  */
 export async function enterCode(input: Record<string, unknown>): Promise<Result<{ next: string; signedIn: boolean }> | { ok: false; more: true; error?: undefined; field?: undefined }> {
   const lang = langOf(input.lang);
@@ -252,7 +253,7 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
     return { ok: false, error: MSG.db[lang] };
   }
   if (!row) {
-    // the first group of an older 12-digit code that works: the field sent it by itself, the member types on
+    // the first group of an older 12-digit code that is not revoked: the field sent it by itself, the member types on
     let more = false;
     try {
       more = await startsLiveLegacyCode(norm);

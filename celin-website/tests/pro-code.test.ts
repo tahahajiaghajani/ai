@@ -800,19 +800,29 @@ describe("entering a code", async () => {
     expect(readSession((h.jar as FakeJar).get("celin_session")!.value)).toMatchObject({ id: b.id });
   });
 
-  it("the first group of an older code that is revoked or expired answers like an unknown code (and counts as a failed try)", async () => {
+  it("the first group of an older code that is revoked answers like an unknown code (and counts as a failed try)", async () => {
     const bad = await enterCode({ code: "9999", lang: "fa" });
-    expect(bad).toEqual({ ok: false, error: "این کد معتبر نیست. کد ۴ رقمی را همان‌طور که دریافت کرده‌اید وارد کنید.", field: "code" });
+    expect(bad).toEqual({ ok: false, error: "این کد معتبر نیست. کد را همان‌طور که دریافت کرده‌اید وارد کنید.", field: "code" });
     stored("1111 2222 3333", { user_id: member("09121110204").id, revoked_at: ago(2) });
-    stored("2222 3333 4444", { user_id: member("09121110205").id, expires_at: ago(2) });
     expect(await enterCode({ code: "1111", lang: "fa" })).toEqual(bad);
-    expect(await enterCode({ code: "2222", lang: "fa" })).toEqual(bad);
-    expect(failedThisHour()).toBe(3);
+    expect(failedThisHour()).toBe(2);
+  });
+
+  it("the first group of an older code that has expired asks for the rest too; its 12 digits then say it has expired", async () => {
+    stored("2222 3333 4444", { user_id: member("09121110205").id, expires_at: ago(2), redeemed_at: ago(40) });
+    expect(await enterCode({ code: "2222", lang: "fa" })).toEqual({ ok: false, more: true });
+    expect(failedThisHour()).toBe(0);
+    expect(await enterCode({ code: "2222 3333 4444", lang: "fa" })).toEqual({ ok: false, error: "اعتبار این کد به پایان رسیده است؛ برای تمدید با فروشگاه تماس بگیرید.", field: "code" });
+    expect(failedThisHour()).toBe(1);
+    // one retired a year after its expiry is no one's any more: an unknown code
+    const at = ago(400);
+    stored("3333 4444 5555", { user_id: member("09121110215").id, expires_at: at, revoked_at: at });
+    expect(await enterCode({ code: "3333", lang: "fa" })).toMatchObject({ ok: false, field: "code" });
   });
 
   it("signed out: a revoked code, an admin's code and a disabled account's code answer exactly like an unknown one; an expired code says so", async () => {
     const bad = await enterCode({ code: "9999", lang: "en" });
-    expect(bad).toEqual({ ok: false, error: "This code is not valid. Enter the 4-digit code exactly as you received it.", field: "code" });
+    expect(bad).toEqual({ ok: false, error: "This code is not valid. Enter the code exactly as you received it.", field: "code" });
     stored("1111", { user_id: member("09121110206").id, revoked_at: ago(3), redeemed_at: ago(9) });
     stored("2222", { user_id: member("09121110207", { role: "admin", password_hash: "scrypt$x" }).id, redeemed_at: ago(9) });
     stored("3333", { user_id: member("09121110208", { disabled: true }).id, redeemed_at: ago(9) });
@@ -829,7 +839,7 @@ describe("entering a code", async () => {
     const me = member("09121110210");
     const other = stored("5555", { user_id: member("09121110211").id });
     (h.jar as FakeJar).set("celin_session", sessionValue(me.id, 0, Date.now(), "pw"));
-    const bad = { ok: false, error: "این کد معتبر نیست. کد ۴ رقمی را همان‌طور که دریافت کرده‌اید وارد کنید.", field: "code" };
+    const bad = { ok: false, error: "این کد معتبر نیست. کد را همان‌طور که دریافت کرده‌اید وارد کنید.", field: "code" };
     expect(await enterCode({ code: "5555", lang: "fa" })).toEqual(bad);
     expect(await enterCode({ code: "9999", lang: "fa" })).toEqual(bad);
     expect(other).toMatchObject({ redeemed_at: null, last_used_at: null });
