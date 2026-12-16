@@ -6,7 +6,7 @@ import { setEntityFlag } from "@/app/actions/admin";
 import { requireAdminPage } from "@/lib/admin-auth";
 import { hasDb } from "@/lib/db";
 import { listRows, type AdminRow } from "@/lib/entities";
-import { date, faNum, money } from "@/lib/i18n";
+import { date, faNum, grouped, money } from "@/lib/i18n";
 import { picOf } from "@/lib/media";
 import { ENTITIES, fieldsOf, isEntityKey } from "@/lib/schema";
 import { Flash, Switch } from "@/components/admin/client";
@@ -38,7 +38,7 @@ function Price({ row }: { row: AdminRow }) {
       {old && price !== null && old > price ? (
         <>
           {" "}
-          <s className="ad-muted ad-num">{faNum(old.toLocaleString("en-US").replace(/,/g, "٬"))}</s>
+          <s className="ad-muted ad-num">{grouped(old, "fa")}</s>
         </>
       ) : null}
       {stock === null ? null : (

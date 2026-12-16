@@ -190,8 +190,8 @@ type Tile = { key: string; pic?: Pic; preview?: string; part?: number; error?: s
 
 let tileSeq = 0;
 const newKey = () => `u${++tileSeq}`;
-const pictures = (files: FileList | File[] | null | undefined) => Array.from(files ?? []).filter((f) => f.type.startsWith("image/") || /\.(jpe?g|png|webp|avif|gif|bmp|heic|heif)$/i.test(f.name));
-const dropped = (e: DragEvent) => (e.dataTransfer.types.includes("Files") ? e.dataTransfer.files : null);
+const isPicture = (f: File) => f.type.startsWith("image/") || /\.(jpe?g|png|webp|avif|gif|bmp|heic|heif)$/i.test(f.name);
+const dropped = (e: DragEvent) => (e.dataTransfer.types.includes("Files") ? Array.from(e.dataTransfer.files) : null);
 
 const Arrow = ({ back = false }: { back?: boolean }) => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -233,8 +233,12 @@ export function ImagesInput({ name, label, initial = [], max = 30, onChange, onB
   const [said, setSaid] = useState("");
   const [fault, setFault] = useState("");
   const [over, setOver] = useState<string | null>(null);
+  const [drag, setDrag] = useState<string | null>(null);
   const dragging = useRef<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLUListElement>(null);
+  // a tile moved or removed with the keyboard takes its buttons along: the focus is put back where the hand is
+  const refocus = useRef<{ key: string; dir: "prev" | "next" } | "add" | null>(null);
   const hooks = useRef({ onChange, onBusy });
   hooks.current = { onChange, onBusy };
   const single = max === 1;
@@ -253,14 +257,25 @@ export function ImagesInput({ name, label, initial = [], max = 30, onChange, onB
   // the chosen files are shown from memory while they travel: give the memory back afterwards
   const previews = useRef(new Set<string>());
   useEffect(() => () => previews.current.forEach((u) => URL.revokeObjectURL(u)), []);
+  useEffect(() => {
+    const want = refocus.current;
+    refocus.current = null;
+    const root = list.current;
+    if (!want || !root) return;
+    if (want === "add") return (root.querySelector<HTMLElement>(".ad-up-add") ?? root.querySelector<HTMLElement>(".ad-up-tools button:last-child"))?.focus();
+    const tile = root.querySelector(`[data-key="${want.key}"]`);
+    (tile?.querySelector<HTMLElement>(`button[data-move="${want.dir}"]:not(:disabled)`) ?? tile?.querySelector<HTMLElement>("button[data-move]:not(:disabled)"))?.focus();
+  });
 
   const patch = (key: string, next: Partial<Tile>) => setTiles((list) => list.map((t) => (t.key === key ? { ...t, ...next } : t)));
 
-  async function add(files: File[]) {
+  async function add(offered: File[]) {
+    const files = offered.filter(isPicture);
     const room = single ? 1 : max - tiles.filter((t) => !t.error).length;
     const chosen = files.slice(0, Math.max(0, room));
-    setFault("");
-    if (!chosen.length) return files.length ? setFault(`بیش از ${faNum(max)} تصویر پذیرفته نیست.`) : undefined;
+    // what is left out is said, never dropped in silence
+    setFault(files.length < offered.length ? NOT_IMAGE : files.length <= chosen.length ? "" : single ? "این‌جا تنها یک تصویر جا می‌گیرد؛ نخستین تصویر گذاشته شد." : `بیش از ${faNum(max)} تصویر پذیرفته نیست؛ بقیه کنار گذاشته شد.`);
+    if (!chosen.length) return;
     const fresh = chosen.map((file) => {
       const preview = URL.createObjectURL(file);
       previews.current.add(preview);
@@ -282,18 +297,22 @@ export function ImagesInput({ name, label, initial = [], max = 30, onChange, onB
   }
 
   const remove = (key: string) => {
-    setTiles((list) => list.filter((t) => t.key !== key));
+    refocus.current = "add";
+    setTiles((all) => all.filter((t) => t.key !== key));
     setSaid("تصویر برداشته شد.");
   };
-  const move = (key: string, to: number) =>
-    setTiles((list) => {
-      const from = list.findIndex((t) => t.key === key);
-      if (from < 0 || to < 0 || to >= list.length || from === to) return list;
-      const next = [...list];
+  const move = (key: string, to: number, dir?: "prev" | "next") => {
+    if (to < 0 || to >= tiles.length) return;
+    if (dir) refocus.current = { key, dir };
+    setTiles((all) => {
+      const from = all.findIndex((t) => t.key === key);
+      if (from < 0 || to >= all.length || from === to) return all;
+      const next = [...all];
       next.splice(to, 0, next.splice(from, 1)[0]);
-      setSaid(`تصویر به جای ${faNum(to + 1)} رفت.`);
       return next;
     });
+    setSaid(`تصویر به جای ${faNum(to + 1)} رفت.`);
+  };
 
   const full = !single && tiles.filter((t) => !t.error).length >= max;
   return (
@@ -312,24 +331,29 @@ export function ImagesInput({ name, label, initial = [], max = 30, onChange, onB
         if (!files) return;
         e.preventDefault();
         setOver(null);
-        void add(pictures(files));
+        void add(files);
       }}
     >
-      <ul className="ad-ups">
+      <ul ref={list} className="ad-ups">
         {tiles.map((t, i) => (
           <li
             key={t.key}
             className="ad-up"
+            data-key={t.key}
             data-bad={t.error ? "" : undefined}
             data-over={over === t.key ? "" : undefined}
+            data-drag={drag === t.key ? "" : undefined}
             draggable={!single && !!t.pic}
             onDragStart={(e) => {
               dragging.current = t.key;
               e.dataTransfer.effectAllowed = "move";
               e.dataTransfer.setData("text/plain", t.key);
+              // after the browser has taken its picture of the tile, the tile itself fades
+              requestAnimationFrame(() => setDrag(dragging.current));
             }}
             onDragEnd={() => {
               dragging.current = null;
+              setDrag(null);
               setOver(null);
             }}
             onDragOver={(e) => {
@@ -343,6 +367,7 @@ export function ImagesInput({ name, label, initial = [], max = 30, onChange, onB
               e.preventDefault();
               move(dragging.current, i);
               dragging.current = null;
+              setDrag(null);
               setOver(null);
             }}
           >
@@ -355,10 +380,10 @@ export function ImagesInput({ name, label, initial = [], max = 30, onChange, onB
                 </button>
               ) : (
                 <>
-                  <button type="button" aria-label={`بردن تصویر ${faNum(i + 1)} به پیش`} title="به پیش" disabled={i === 0} onClick={() => move(t.key, i - 1)}>
+                  <button type="button" data-move="prev" aria-label={`بردن تصویر ${faNum(i + 1)} به پیش`} title="به پیش" disabled={i === 0} onClick={() => move(t.key, i - 1, "prev")}>
                     <Arrow back />
                   </button>
-                  <button type="button" aria-label={`بردن تصویر ${faNum(i + 1)} به پس`} title="به پس" disabled={i === tiles.length - 1} onClick={() => move(t.key, i + 1)}>
+                  <button type="button" data-move="next" aria-label={`بردن تصویر ${faNum(i + 1)} به پس`} title="به پس" disabled={i === tiles.length - 1} onClick={() => move(t.key, i + 1, "next")}>
                     <Arrow />
                   </button>
                 </>
@@ -386,7 +411,7 @@ export function ImagesInput({ name, label, initial = [], max = 30, onChange, onB
         hidden
         aria-label={label}
         onChange={(e) => {
-          const files = pictures(e.target.files);
+          const files = Array.from(e.target.files ?? []);
           e.target.value = "";
           void add(files);
         }}
@@ -417,6 +442,7 @@ export function FileInput({ name, label, initial = null, accept = FILE_ACCEPT, o
   const [error, setError] = useState("");
   const [over, setOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const pick = useRef<HTMLButtonElement>(null);
   const id = useId();
 
   async function send(f: File | undefined) {
@@ -464,7 +490,7 @@ export function FileInput({ name, label, initial = null, accept = FILE_ACCEPT, o
           <span className="ad-muted">{part === null ? "پرونده‌ای گذاشته نشده است." : "در حال فرستادن…"}</span>
         )}
         <span className="ad-actions">
-          <button type="button" className="ad-btn ad-btn-line ad-btn-small" disabled={part !== null} aria-describedby={error ? `${id}-e` : undefined} onClick={() => input.current?.click()}>
+          <button ref={pick} type="button" className="ad-btn ad-btn-line ad-btn-small" disabled={part !== null} aria-describedby={error ? `${id}-e` : undefined} onClick={() => input.current?.click()}>
             {file ? "جایگزینی" : "برگزیدن پرونده"}
           </button>
           {file ? (
@@ -475,6 +501,7 @@ export function FileInput({ name, label, initial = null, accept = FILE_ACCEPT, o
               onClick={() => {
                 setFile(null);
                 onChange?.(null);
+                pick.current?.focus();
               }}
             >
               برداشتن

@@ -4,6 +4,7 @@ import { useActionState, useEffect, useRef, type RefObject } from "react";
 import type { Copy } from "@/content/copy";
 import type { Lang } from "@/lib/i18n";
 import { joinAction, passwordAction, profileAction, signInAction } from "@/app/actions/member";
+import { authChanged } from "@/components/site/header";
 import { Field, FormError, Guard, Submit } from "@/components/ui/form";
 import type { FormState } from "@/components/member/util";
 
@@ -36,12 +37,21 @@ function useBadField(state: FormState): RefObject<HTMLFormElement | null> {
   return form;
 }
 
+/**
+ * A door that closes behind a new member tells the header: the action's redirect may lead (through `next`) to a
+ * page of any area, and not every page carries an <AuthPing />. The form leaving the page is the moment.
+ */
+function useDoorPing() {
+  useEffect(() => () => void authChanged(), []);
+}
+
 const bad = (state: FormState, field: string) => (state?.field === field ? state.error : null);
 /** the message of a refusal that is about no single field */
 const general = (state: FormState) => (state?.error && !state.field ? state.error : null);
 
 export function LoginForm({ lang, shown, t, next }: Base & { next: string }) {
   const [state, action] = useActionState(signInAction, null);
+  useDoorPing();
   return (
     <form action={action} className="form">
       <Hidden lang={lang} shown={shown} next={next} />
@@ -62,6 +72,7 @@ export function LoginForm({ lang, shown, t, next }: Base & { next: string }) {
 export function JoinForm({ lang, shown, t, next }: Base & { next: string }) {
   const [state, action] = useActionState(joinAction, null);
   const form = useBadField(state);
+  useDoorPing();
   const v = state?.values;
   return (
     <form ref={form} action={action} className="form">

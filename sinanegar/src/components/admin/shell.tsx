@@ -36,10 +36,15 @@ export function Shell({ counts, children }: { counts: Counts; children: ReactNod
     closeBtn.current?.focus();
     const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
     window.addEventListener("keydown", esc);
+    // a window made wide (a phone turned, a tablet) shows the column itself: the drawer has nothing left to do
+    const wide = window.matchMedia("(min-width: 64rem)");
+    const widened = () => wide.matches && setOpen(false);
+    wide.addEventListener("change", widened);
     const back = menuBtn.current;
     return () => {
       document.documentElement.style.overflow = "";
       window.removeEventListener("keydown", esc);
+      wide.removeEventListener("change", widened);
       back?.focus();
     };
   }, [open]);
@@ -133,7 +138,8 @@ export function Shell({ counts, children }: { counts: Counts; children: ReactNod
         </div>
       </aside>
 
-      <main id="ad-main" className="ad-main" tabIndex={-1}>
+      {/* while the drawer is open the page behind it is out of reach of the keyboard and of a screen reader */}
+      <main id="ad-main" className="ad-main" tabIndex={-1} inert={open}>
         {children}
       </main>
       <Toaster />

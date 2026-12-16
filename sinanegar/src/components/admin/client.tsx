@@ -5,9 +5,10 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, useTran
 import type { Result } from "@/lib/types";
 
 /**
- * The interactive pieces every panel page shares: a toast, a helper that runs a Server Action from a button,
- * a button that asks before it acts, and a one-click switch. (Plain pieces — Page, Tabs, Pill, Notice, Empty,
- * Field — are in components/admin/ui.tsx.)
+ * The interactive pieces every panel page shares: toast() · useAction (a Server Action from a button) ·
+ * ConfirmButton (asks first) · Switch (saves at a click) · useAnswer + SaveBar (the foot of a form) · Flash (a
+ * word after a redirect). Plain pieces — Page, Tabs, Block, Details, Pill, Notice, Empty, NoDb, Field — are in
+ * components/admin/ui.tsx; ImageInput, ImagesInput and FileInput in components/admin/upload.tsx.
  */
 
 // ───────── toast ─────────
@@ -158,6 +159,49 @@ export function Switch({ checked, label, action, disabled = false }: { checked: 
     });
   };
   return <button type="button" role="switch" className="ad-switch" aria-checked={on} aria-label={label} title={label} aria-busy={pending || undefined} disabled={disabled} onClick={flip} />;
+}
+
+// ───────── the foot of a form ─────────
+
+/**
+ * Says what a form's action answered — the state of useActionState, a Result or null: a passing word when it
+ * went through, a longer one when it was refused.   useAnswer(state);
+ * (A refusal that names a field is also shown at the field: <Field error={state.field === "name" ? state.error : null}>.)
+ */
+export function useAnswer(state: Result | null | undefined, done?: string) {
+  useEffect(() => {
+    if (!state) return;
+    if (state.ok) toast(done ?? state.message ?? "ذخیره شد.");
+    else toast(state.error, "bad");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state]);
+}
+
+/**
+ * The bar that stays at the foot of a form: the button that saves, a quiet word about the state, and — far from
+ * the rest — whatever cannot be undone (children).
+ *   const [state, action, pending] = useActionState(saveContact, null);
+ *   useAnswer(state);
+ *   <form action={action}> … <SaveBar pending={pending} /> </form>
+ * `note` is the quiet word («تغییرهای ذخیره‌نشده»); tone "ok" or "dirty" puts a dot before it.
+ */
+export function SaveBar({ pending, label = "ذخیره", busy = "در حال ذخیره…", disabled = false, note, tone, children }: { pending: boolean; label?: string; busy?: string; disabled?: boolean; note?: ReactNode; tone?: "ok" | "dirty"; children?: ReactNode }) {
+  return (
+    <div className="ad-savebar">
+      <button type="submit" className="ad-btn" disabled={pending || disabled} aria-busy={pending || undefined}>
+        {pending ? busy : label}
+      </button>
+      <span className="ad-state" data-tone={note ? tone : undefined} role="status">
+        {note}
+      </span>
+      {children ? (
+        <>
+          <span className="ad-spacer" />
+          {children}
+        </>
+      ) : null}
+    </div>
+  );
 }
 
 // ───────── a word after a redirect ─────────

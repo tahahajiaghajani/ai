@@ -2,7 +2,7 @@
 
 import { useActionState, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { deleteEntity, saveEntity } from "@/app/actions/admin";
-import { ConfirmButton, toast } from "@/components/admin/client";
+import { ConfirmButton, SaveBar, toast } from "@/components/admin/client";
 import { ENTITY_PLACES } from "@/components/admin/nav";
 import type { FormValue, FormValues, SaveState } from "@/components/admin/types";
 import { Notice } from "@/components/admin/ui";
@@ -345,16 +345,15 @@ export function EntityForm({ entity, id, initial, justSaved = false }: { entity:
         </Notice>
       ) : null}
 
-      <div className="ad-savebar">
-        <button type="submit" className="ad-btn" disabled={pending || uploading} aria-busy={pending || undefined}>
-          {pending ? "در حال ذخیره…" : id ? "ذخیره" : `ذخیرۀ ${e.one}`}
-        </button>
-        <span className="ad-state" data-tone={uploading ? undefined : fresh && !dirty ? "ok" : dirty ? "dirty" : undefined} role="status">
-          {uploading ? "در حال فرستادن پرونده…" : fresh && !dirty ? (values.published === false ? "ذخیره شد — اکنون در سایت پنهان است." : "ذخیره شد.") : dirty ? "تغییرهای ذخیره‌نشده" : ""}
-        </span>
-        <span className="ad-spacer" />
+      <SaveBar
+        pending={pending}
+        disabled={uploading}
+        label={id ? "ذخیره" : `ذخیرۀ ${e.one}`}
+        tone={uploading ? undefined : fresh && !dirty ? "ok" : dirty ? "dirty" : undefined}
+        note={uploading ? "در حال فرستادن پرونده…" : fresh && !dirty ? (values.published === false ? "ذخیره شد — اکنون در سایت پنهان است." : "ذخیره شد.") : dirty ? "تغییرهای ذخیره‌نشده" : ""}
+      >
         {id ? <ConfirmButton label="پاک‌کردن" title={`این ${e.one} پاک شود؟`} text="از سایت و پنل برداشته می‌شود و تصویرها و پرونده‌هایش نیز پاک می‌شوند. این کار بازگشت ندارد." confirm="بله، پاک شود" action={() => deleteEntity(entity, id)} className="ad-btn ad-btn-quiet ad-btn-small" /> : null}
-      </div>
+      </SaveBar>
     </form>
   );
 }

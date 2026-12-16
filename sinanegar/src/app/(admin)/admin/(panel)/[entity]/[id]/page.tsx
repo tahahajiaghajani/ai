@@ -49,10 +49,18 @@ export default async function EditEntity({ params, searchParams }: Props) {
               محتوای دیجیتال این اثر
             </Link>
           ) : null}
-          <a href={`${place.site}/${row.slug}`} target="_blank" rel="noopener" className="ad-btn ad-btn-line" aria-disabled={published ? undefined : true} title={published ? undefined : "تا «نمایش در سایت» روشن نشود، این صفحه در سایت نیست."}>
-            دیدن در سایت
-            <OutIcon />
-          </a>
+          {published ? (
+            <a href={`${place.site}/${row.slug}`} target="_blank" rel="noopener" className="ad-btn ad-btn-line">
+              دیدن در سایت
+              <OutIcon />
+            </a>
+          ) : (
+            // a hidden row has no page on the site: the way there is shown, closed, with the reason
+            <span className="ad-btn ad-btn-line" aria-disabled="true" title="تا «نمایش در سایت» روشن نشود، این صفحه در سایت نیست.">
+              دیدن در سایت
+              <OutIcon />
+            </span>
+          )}
         </>
       }
     >

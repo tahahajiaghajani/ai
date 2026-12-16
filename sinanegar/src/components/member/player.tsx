@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import { num, type Lang } from "@/lib/i18n";
 import type { PlayerLabels, Track } from "@/components/member/player-kit";
 import { timecode } from "@/components/member/util";
@@ -14,7 +14,8 @@ import { LockIcon, PauseIcon, PlayIcon } from "@/components/site/icons";
  *
  * It remembers, per work and in this browser only, where each part was left and which part was last heard, and
  * offers to go on from there; it never plays on its own. Transport and time run left to right in both languages,
- * as on every tape deck. Without JavaScript the parts are listed with the browser's own controls.
+ * as on every tape deck. The server's HTML also lists the parts with the browser's own controls: that is what a
+ * visitor without JavaScript (or whose script never arrived) hears with.
  * Give it `key={workId}` when the same page can show another work.
  */
 const RATES = [0.75, 1, 1.25, 1.5, 2];
@@ -23,6 +24,8 @@ const RATE_KEY = "sn-play-rate";
 const PLAY_EVENT = "sn:play";
 
 type Saved = { last?: string; at: Record<string, number> };
+
+const never = () => () => {};
 
 function readSaved(key: string): Saved {
   try {
@@ -86,6 +89,8 @@ export function Player({
   compact?: boolean;
 }) {
   const uid = useId();
+  /** true in the server's HTML and while React takes it over, false ever after */
+  const fromServer = useSyncExternalStore(never, () => false, () => true);
   const storeKey = `sn-play:${workId}`;
   const firstOpen = tracks.findIndex((t) => !t.locked);
   const audio = useRef<HTMLAudioElement>(null);
@@ -517,7 +522,8 @@ export function Player({
         onEnded={onEnded}
         onError={onError}
       />
-      <noscript>
+      {/* only in the page as the server wrote it; member.css shows it while «js» is off, and it goes once the deck is live */}
+      {fromServer ? (
         <ol className="player-plain">
           {tracks.map((t) => (
             <li key={t.id}>
@@ -526,7 +532,7 @@ export function Player({
             </li>
           ))}
         </ol>
-      </noscript>
+      ) : null}
     </div>
   );
 }

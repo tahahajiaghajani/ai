@@ -277,6 +277,9 @@
     min-inline-size: 0;
     padding: clamp(1.25rem, 3vw, 2.25rem) var(--ad-pad) 6rem;
   }
+  .ad-main:focus {
+    outline: none;
+  }
   .ad-page {
     max-inline-size: 72rem;
   }
@@ -402,6 +405,42 @@
     .ad-cols {
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 2.5rem 3rem;
+    }
+  }
+
+  /* a page on its way: the place of its head, and one streak of orange running along the rule (after a short
+     wait, so a page that answers at once never flickers) */
+  .ad-loading {
+    position: relative;
+    display: flex;
+    align-items: flex-end;
+    min-block-size: 5.4rem;
+    padding-block-end: 0.9rem;
+    border-block-end: 1px solid var(--color-line);
+    overflow: hidden;
+    font-size: 0.8rem;
+    color: var(--color-muted);
+    opacity: 0;
+    animation: ad-appear 0.25s 0.3s forwards;
+  }
+  .ad-loading::after {
+    content: "";
+    position: absolute;
+    inset-block-end: 0;
+    inset-inline-start: -30%;
+    inline-size: 30%;
+    block-size: 2px;
+    background: var(--color-accent);
+    animation: ad-run 1.3s 0.3s ease-in-out infinite;
+  }
+  @keyframes ad-appear {
+    to {
+      opacity: 1;
+    }
+  }
+  @keyframes ad-run {
+    to {
+      inset-inline-start: 100%;
     }
   }
 
@@ -712,6 +751,36 @@
   }
   .ad-leaders a:hover span {
     color: var(--color-accent-deep);
+  }
+
+  /* label–value lines of a detail page (<Details />): who ordered, where to, what was written */
+  .ad-dl {
+    margin: 0;
+  }
+  .ad-dl > div {
+    display: grid;
+    grid-template-columns: 7.5rem minmax(0, 1fr);
+    align-items: baseline;
+    gap: 0 1rem;
+    padding-block: 0.5rem;
+    border-block-end: 1px solid var(--color-fog);
+  }
+  .ad-dl dt {
+    font-size: 0.8rem;
+    line-height: 1.9;
+    color: var(--color-muted);
+  }
+  .ad-dl dd {
+    margin: 0;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+    /* an address or a note keeps the lines its writer gave it */
+    white-space: pre-line;
+  }
+  @media (max-width: 26rem) {
+    .ad-dl > div {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 
   /* ───────── form fields ───────── */
@@ -1629,6 +1698,14 @@
     .ad-rows > li > a,
     .ad-steps > li > a {
       transition: none;
+      animation: none;
+    }
+    .ad-loading {
+      opacity: 1;
+      animation: none;
+    }
+    .ad-loading::after {
+      inset-inline-start: 0;
       animation: none;
     }
   }

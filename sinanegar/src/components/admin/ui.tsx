@@ -74,6 +74,26 @@ export function Block({ title, more, note, children }: { title: string; more?: {
   );
 }
 
+/**
+ * Label–value lines of a detail page (who ordered, a member's account, the state of the system); a line whose
+ * value is empty is left out:
+ *   <Details rows={[["نام", o.name], ["تلفن", <a className="ad-link ad-mono" href={`tel:${o.phone}`}>{o.phone}</a>], ["یادداشت", o.note]]} />
+ */
+export function Details({ rows }: { rows: [label: string, value: ReactNode][] }) {
+  const shown = rows.filter(([, v]) => v !== null && v !== undefined && v !== "" && v !== false);
+  if (!shown.length) return null;
+  return (
+    <dl className="ad-dl">
+      {shown.map(([k, v]) => (
+        <div key={k}>
+          <dt>{k}</dt>
+          <dd>{v}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 /** The state of a thing in a word. tone: "accent" (new, needs you) · "ink" (done, on) · "line" (in hand) · "muted" (off, closed) · default (neutral). */
 export type Tone = "accent" | "ink" | "line" | "muted" | "plain";
 export function Pill({ tone = "plain", children }: { tone?: Tone; children: ReactNode }) {
