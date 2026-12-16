@@ -891,8 +891,11 @@ describe("findCode, when rows share a hash", () => {
 
 describe("entering a code", async () => {
   const { enterCode } = await import("@/app/actions/account");
-  /** the answer is not the «too many attempts» refusal */
-  const notLimited = (r: Awaited<ReturnType<typeof enterCode>>) => r.ok || r.error !== "Too many attempts — please try again in a few minutes.";
+  const RATE = "Too many attempts — please try again in a few minutes.";
+  /** the daily limit of one address: it lasts until its day ends, so it promises no minutes and points to the password */
+  const IP_DAY = "Too many codes were entered from this connection today. Please try again later, or sign in with your number and password if you have one.";
+  /** the answer is not one of the per-address or per-minute refusals */
+  const notLimited = (r: Awaited<ReturnType<typeof enterCode>>) => r.ok || (r.error !== RATE && r.error !== IP_DAY);
   it("a 4-digit code on its own signs its account in, and so does an older 12-digit one", async () => {
     const { readSession } = await import("@/lib/auth");
     const a = member("09121110201");
@@ -975,14 +978,18 @@ describe("entering a code", async () => {
       for (let i = 0; i < n; i++) out.push(notLimited(await enterCode({ code: "1000", lang: "en" })));
       return out;
     };
-    expect(await tries(11)).toEqual([...Array(10).fill(true), false]);
+    expect(await tries(10)).toEqual(Array(10).fill(true));
+    // the 15-minute limit keeps its «a few minutes»
+    expect(await enterCode({ code: "1000", lang: "en" })).toEqual({ ok: false, error: RATE });
     for (let w = 1; w <= 2; w++) {
       vi.setSystemTime(new Date(Date.parse("2026-12-15T08:00:00Z") + w * 16 * 60_000));
       expect((await tries(10)).every(Boolean)).toBe(true);
     }
-    // a fourth quarter-hour: the 15-minute window is new, but 30 tries were made today
+    // a fourth quarter-hour: the 15-minute window is new, but 30 tries were made today — and the answer says so
     vi.setSystemTime(new Date(Date.parse("2026-12-15T08:00:00Z") + 3 * 16 * 60_000));
     expect(await tries(1)).toEqual([false]);
+    expect(await enterCode({ code: "1000", lang: "en" })).toEqual({ ok: false, error: IP_DAY });
+    expect(await enterCode({ code: "1000", lang: "fa" })).toEqual({ ok: false, error: "از این اینترنت امروز بیش از حد کد وارد شده است؛ بعداً دوباره امتحان کنید، یا اگر رمز عبور دارید با شماره و رمز وارد شوید." });
     // another address still may
     h.headers = { "x-forwarded-for": "198.51.100.8" };
     expect(await tries(1)).toEqual([true]);
@@ -1307,6 +1314,53 @@ describe("while code entry is paused, a browser that proved an account", async (
     expect(await tryIn(ja, "4827")).toEqual({ ok: false, error: PAUSED });
     vi.setSystemTime(new Date(T0 + 61 * 60_000));
     expect(await tryIn(ja, "4827")).toMatchObject({ ok: true });
+  });
+
+  it("signed in to the account, a wrong code gets the usual answer, never the pause answer — counted against the account's allowance", async () => {
+    const { sessionValue } = await import("@/lib/auth");
+    const a = member("09121110340");
+    stored("4827", { user_id: a.id });
+    stored("5151", { user_id: member("09121110341").id });
+    await pause();
+    const before = failed();
+    const signed = new FakeJar();
+    signed.set("celin_session", sessionValue(a.id, 0, Date.now(), "pw"));
+    const BAD = { ok: false, error: "This code is not valid. Enter the code exactly as you received it.", field: "code" };
+    // an unknown code, another account's code, digits that are no code: what a signed-in member gets outside a pause
+    for (const code of ["6001", "5151", "12"]) expect(await tryIn(signed, code)).toEqual(BAD);
+    expect(fake.table("celin_rate_limits").find((r) => r.key === `code-fail:acct:${a.id}`)?.count).toBe(3);
+    expect(failed()).toBe(before);
+    // its own code still works
+    expect(await tryIn(signed, "4827")).toMatchObject({ ok: true, signedIn: false });
+    // five failures today: then neither the pause answer nor «sign in», but the account's own limit
+    for (const code of ["6002", "6003"]) expect(await tryIn(signed, code)).toEqual(BAD);
+    expect(await tryIn(signed, "4827")).toEqual({ ok: false, error: "Too many wrong codes were entered for this account today. Please try again later." });
+    h.jar = signed;
+    h.headers = { "x-forwarded-for": "203.3.250.1" };
+    expect(await enterCode({ code: "4827", lang: "fa" })).toEqual({ ok: false, error: "امروز برای این حساب بیش از حد کد نادرست وارد شده است؛ بعداً دوباره امتحان کنید." });
+  });
+
+  it("signed in, a code entered as the pause begins (the last slot taken a moment earlier) is still looked at, under the account's allowance", async () => {
+    const { sessionValue } = await import("@/lib/auth");
+    const a = member("09121110342");
+    stored("4827", { user_id: a.id });
+    fake.table("celin_rate_limits").push({ key: "code-fail:global:h", window_start: new Date(T0 - 60_000).toISOString(), count: 29 });
+    // between the pause check and its slot, another request takes the hour's last slot
+    let armed = true;
+    fake.hold = (q) => {
+      if (!armed || q.table !== "celin_rate_limits" || q.cols !== "window_start") return undefined;
+      armed = false;
+      (fake.table("celin_rate_limits").find((r) => r.key === "code-fail:global:h") as { count: number }).count = 30;
+      return undefined;
+    };
+    const signed = new FakeJar();
+    signed.set("celin_session", sessionValue(a.id, 0, Date.now(), "pw"));
+    expect(await tryIn(signed, "6001")).toEqual({ ok: false, error: "This code is not valid. Enter the code exactly as you received it.", field: "code" });
+    expect(fake.table("celin_rate_limits").find((r) => r.key === `code-fail:acct:${a.id}`)?.count).toBe(1);
+    // signed out, the same moment gets the pause answer
+    armed = true;
+    (fake.table("celin_rate_limits").find((r) => r.key === "code-fail:global:h") as { count: number }).count = 29;
+    expect(await tryIn(new FakeJar(), "4827")).toEqual({ ok: false, error: PAUSED });
   });
 
   it("its own account's revoked or expired code gets the usual answer, counted against its allowance", async () => {
