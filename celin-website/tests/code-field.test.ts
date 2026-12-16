@@ -85,6 +85,14 @@ describe("«keep typing» (the first four digits of an older 12-digit code)", ()
     expect(typeIn("19305561", "4827")).toEqual(["482719305561"]);
   });
 
+  it("the texts that ask for a waiting code name no length (a member may still hold an older 12-digit one)", async () => {
+    const { accountCopy } = await import("@/content/copy/account");
+    expect(accountCopy("fa").membership.issuedText).toBe("کدی را که در پیام‌ها یا پیامک دریافت کرده‌اید، این‌جا وارد کنید.");
+    expect(accountCopy("en").membership.issuedText).toBe("Enter the code from your messages or text message here.");
+    expect(commonCopy("fa").proBar.issuedText).toBe("کدی را که در پیام‌ها یا پیامک دریافت کرده‌اید، این‌جا وارد کنید.");
+    expect(commonCopy("en").proBar.issuedText).toBe("Enter the code from your messages or text message here.");
+  });
+
   it("says so in one quiet line, in both languages", () => {
     expect(commonCopy("fa").proSheet.keepTyping).toBe("ادامه‌ی کد ۱۲ رقمی خود را وارد کنید.");
     expect(commonCopy("en").proSheet.keepTyping).toBe("Keep typing your 12-digit code.");

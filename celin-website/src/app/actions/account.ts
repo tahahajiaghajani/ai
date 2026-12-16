@@ -202,7 +202,7 @@ export async function signIn(input: Record<string, unknown>): Promise<Result<{ n
 /**
  * Failed code attempts from everywhere together. With 9,000 numbers, the per-address limits do not stop someone
  * guessing from many addresses; these do: once one is used up, code entry is paused for everyone until its window ends
- * (an hour, or a day, from the first failed try of that window) — signing in with a password is not affected, and a
+ * (an hour, or a day, from the window's first code attempt — any attempt opens it, failed or not) — signing in with a password is not affected, and a
  * browser that proved an account may still enter that account's code (VOUCHED_ALLOWANCE) — and the team is told once
  * per window. A slot is taken before a code is looked at and given back, to the window it went into, when the answer
  * is not a failure, so requests sent side by side never get more tries than the budget (also across a window's end).
