@@ -4,7 +4,9 @@ import { clientIp } from "@/lib/request";
 
 /**
  * The quiet defences every public form shares (orders, requests, messages, joining, signing in): a field people
- * never see, the time it took to fill the form in, and a limit on how often one visitor may try.
+ * never see, the time it took to fill the form in, and a limit on how often one visitor may try. The time is
+ * measured by a script, so a form sent without JavaScript is judged by the hidden field and the limit alone:
+ * a form must still work as a plain post.
  */
 
 /** `trap` is the hidden field (must stay empty); `elapsedMs` the time between the form appearing and its sending */
@@ -14,9 +16,19 @@ export function looksAutomated(trap: unknown, elapsedMs: unknown): boolean {
   return !Number.isFinite(ms) || ms < 1500;
 }
 
-/** the same check for a form sent with the <Guard /> of components/ui/form.tsx inside it */
+/**
+ * The same check for a form sent with the <Guard /> of components/ui/form.tsx inside it. Without JavaScript, or
+ * when the form is sent before the page woke up, the script never measured the time: then the moment the server
+ * drew the form stands in for it where the page carries one (a hidden `shown`, on pages drawn per request), and
+ * with neither only the hidden field speaks.
+ */
 export function guarded(form: FormData): boolean {
-  return looksAutomated(form.get("website"), form.get("elapsed"));
+  const trap = form.get("website");
+  const elapsed = form.get("elapsed");
+  if (elapsed != null) return looksAutomated(trap, elapsed);
+  if (typeof trap === "string" && trap.trim() !== "") return true;
+  const shown = Number(form.get("shown"));
+  return Number.isFinite(shown) && shown > 0 && Date.now() - shown < 1500;
 }
 
 /**

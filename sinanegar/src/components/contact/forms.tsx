@@ -1,6 +1,6 @@
 "use client";
 
-import { useActionState, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from "react";
+import { useActionState, useEffect, useRef, useState, type ChangeEvent } from "react";
 import { sendMessageAction, submitRequestAction, type SheetState } from "@/app/actions/forms";
 import { COPY } from "@/content/copy";
 import { href, num, type Lang } from "@/lib/i18n";
@@ -44,12 +44,6 @@ function Slip({ lang, code, label, title, text, another, to }: { lang: Lang; cod
     </section>
   );
 }
-
-const noScript = (text: string): ReactNode => (
-  <noscript>
-    <p className="form-error">{text}</p>
-  </noscript>
-);
 
 /** «درخواست همکاری»: the kind as typed chips, who is asking, the work, the request on ruled paper, a link, a file */
 export function RequestForm({ lang }: { lang: Lang }) {
@@ -107,7 +101,6 @@ export function RequestForm({ lang }: { lang: Lang }) {
     <form action={action} className="form cf-form" noValidate>
       <Guard />
       <input type="hidden" name="lang" value={lang} />
-      {noScript(t.noScript)}
 
       <fieldset className="cf-kinds">
         <legend>
@@ -209,7 +202,6 @@ export function MessageForm({ lang }: { lang: Lang }) {
     <form action={action} className="form" noValidate>
       <Guard />
       <input type="hidden" name="lang" value={lang} />
-      {noScript(t.noScript)}
       <Field label={t.name} required error={err("name")}>
         <input className="input" name="name" defaultValue={v.name ?? ""} autoComplete="name" maxLength={80} required aria-invalid={bad("name")} />
       </Field>

@@ -309,7 +309,6 @@ const fa = {
     errFileType: "این گونه پرونده پذیرفته نیست؛ PDF، Word، متن یا ZIP بفرستید.",
     received: "رسید",
     another: "نوشتن درخواستی دیگر",
-    noScript: "فرستادن این برگه به جاوااسکریپت مرورگر نیاز دارد. اگر خاموش است روشنش کنید، یا از راه‌های صفحۀ «تماس با ما» با ما سخن بگویید.",
   },
   events: {
     title: "رویدادها",
@@ -342,7 +341,6 @@ const fa = {
     code: "شناسۀ پیام",
     another: "نوشتن پیامی دیگر",
     toCollaborate: "برای سپردن ویرایش، ترجمه یا کاری سفارشی، برگۀ جداگانه‌ای آماده است:",
-    noScript: "فرستادن این برگه به جاوااسکریپت مرورگر نیاز دارد. اگر خاموش است روشنش کنید، یا از یکی از راه‌های همین صفحه با ما سخن بگویید.",
   },
   foot: {
     explore: "فهرست",
@@ -673,7 +671,6 @@ const en: typeof fa = {
     errFileType: "This kind of file is not accepted; send a PDF, Word, text or ZIP file.",
     received: "Received",
     another: "Write another request",
-    noScript: "Sending this sheet needs JavaScript in your browser. If it is off, turn it on, or reach us by one of the ways on the Contact page.",
   },
   events: {
     title: "Events",
@@ -706,7 +703,6 @@ const en: typeof fa = {
     code: "Message code",
     another: "Write another message",
     toCollaborate: "For editing, translation or a custom piece of work there is a sheet of its own:",
-    noScript: "Sending this sheet needs JavaScript in your browser. If it is off, turn it on, or reach us by one of the ways on this page.",
   },
   foot: {
     explore: "Contents",

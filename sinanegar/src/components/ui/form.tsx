@@ -5,7 +5,8 @@ import { useFormStatus } from "react-dom";
 
 /**
  * The quiet defences of a public form (see lib/guard.ts): a field people never see and the time the form took to
- * fill in. Put <Guard /> inside the <form>; the action reads both with `guarded(form)`.
+ * fill in. Put <Guard /> inside the <form>; the action reads both with `guarded(form)`. The time is stamped by a
+ * script; a form sent without JavaScript carries none and is judged by the hidden field alone.
  */
 export function Guard() {
   const box = useRef<HTMLDivElement>(null);

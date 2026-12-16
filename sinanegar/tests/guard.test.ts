@@ -35,7 +35,30 @@ describe("the quiet defences of a public form", () => {
     expect(guarded(form)).toBe(false);
     form.set("website", "x");
     expect(guarded(form)).toBe(true);
-    expect(guarded(new FormData())).toBe(true);
+    form.set("website", "");
+    form.set("elapsed", "200");
+    expect(guarded(form)).toBe(true);
+  });
+
+  it("lets a form sent without JavaScript through on the hidden field alone", () => {
+    // no script ran, so nothing measured the time: the form is a plain post and must still be accepted
+    const plain = new FormData();
+    plain.set("website", "");
+    expect(guarded(plain)).toBe(false);
+    expect(guarded(new FormData())).toBe(false);
+    plain.set("website", "https://spam.example");
+    expect(guarded(plain)).toBe(true);
+
+    // a page drawn per request says when it drew the form; that moment then stands in for the measure
+    const stamped = new FormData();
+    stamped.set("shown", String(Date.now() - 200));
+    expect(guarded(stamped)).toBe(true);
+    stamped.set("shown", String(Date.now() - 6000));
+    expect(guarded(stamped)).toBe(false);
+    stamped.set("shown", String(Date.now() + 60_000));
+    expect(guarded(stamped)).toBe(true);
+    stamped.set("shown", "soon");
+    expect(guarded(stamped)).toBe(false);
   });
 
   it("believes only the address the platform itself wrote", async () => {

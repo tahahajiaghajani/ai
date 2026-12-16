@@ -26,18 +26,6 @@ const secret = (form: FormData, key: string): string => {
   return typeof v === "string" ? v : "";
 };
 
-/**
- * <Guard /> measures how long a form took with a script. A form sent without JavaScript (or before the page woke
- * up) carries no such measure, so the moment the server drew the form (`shown`) stands in for it.
- */
-function automated(form: FormData): boolean {
-  if (form.get("elapsed") == null) {
-    const shown = Number(form.get("shown"));
-    if (Number.isFinite(shown) && shown > 0) form.set("elapsed", String(Date.now() - shown));
-  }
-  return guarded(form);
-}
-
 const loginPath = (lang: Lang, next: string) => `${href(lang, "/account/login")}?next=${encodeURIComponent(href(lang, next))}`;
 
 export async function joinAction(_prev: FormState, form: FormData): Promise<FormState> {
@@ -45,7 +33,7 @@ export async function joinAction(_prev: FormState, form: FormData): Promise<Form
   const c = COPY[lang];
   const values = { name: text(form, "name", 80), phone: text(form, "phone", 30), email: text(form, "email") };
   if (!membersEnabled()) return { error: c.account.off, values };
-  if (automated(form)) return { error: c.account.again, values };
+  if (guarded(form)) return { error: c.account.again, values };
   if (await overLimit("member-join", 5, 3600)) return { error: c.common.tooMany, values };
   const r = await joinMember({ ...values, password: secret(form, "password"), lang });
   if (!r.ok) return { error: r.error, field: r.field, values };
@@ -58,7 +46,7 @@ export async function signInAction(_prev: FormState, form: FormData): Promise<Fo
   const login = text(form, "login");
   const values = { login };
   if (!membersEnabled()) return { error: c.account.off, values };
-  if (automated(form)) return { error: c.account.again, values };
+  if (guarded(form)) return { error: c.account.again, values };
   // the account being tried has a counter of its own, however the number is typed
   if (await overLimit("member-signin", 10, 600, phone(login) || login.toLowerCase())) return { error: c.common.tooMany, values };
   const r = await signInMember(login, secret(form, "password"), lang);
@@ -79,7 +67,7 @@ export async function profileAction(_prev: FormState, form: FormData): Promise<F
   const values = { name: text(form, "name", 80), email: text(form, "email") };
   const member = await currentMember();
   if (!member) redirect(loginPath(lang, "/account"));
-  if (automated(form)) return { error: c.account.again, values };
+  if (guarded(form)) return { error: c.account.again, values };
   if (await overLimit("member-profile", 20, 3600, member.id)) return { error: c.common.tooMany, values };
   const r = await updateMemberProfile(member.id, values, lang);
   if (!r.ok) return { error: r.error, field: r.field, values };
@@ -92,7 +80,7 @@ export async function passwordAction(_prev: FormState, form: FormData): Promise<
   const c = COPY[lang];
   const member = await currentMember();
   if (!member) redirect(loginPath(lang, "/account"));
-  if (automated(form)) return { error: c.account.again };
+  if (guarded(form)) return { error: c.account.again };
   if (await overLimit("member-password", 6, 3600, member.id)) return { error: c.common.tooMany };
   const r = await changeMemberPassword(member.id, secret(form, "current"), secret(form, "next"), lang);
   if (!r.ok) return { error: r.error, field: r.field };
