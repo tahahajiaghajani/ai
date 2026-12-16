@@ -2,7 +2,6 @@ import type { Metadata, Viewport } from "next";
 import Link from "next/link";
 import { Document } from "@/components/site/document";
 import { COPY } from "@/content/copy";
-import { FA_FONTS } from "@/fonts/fa";
 import { siteViewport } from "@/lib/seo";
 import "./globals.css";
 
@@ -20,7 +19,7 @@ export default function GlobalNotFound() {
   const fa = COPY.fa;
   const en = COPY.en;
   return (
-    <Document lang="fa" fonts={FA_FONTS}>
+    <Document lang="fa">
       <main className="grid min-h-[100svh] place-items-center py-16">
         <div className="wrap-text text-center">
           <Link href="/" aria-label={fa.brand} className="inline-block">

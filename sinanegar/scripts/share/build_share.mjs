@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const font = (f) => `url("data:font/woff2;base64,${readFileSync(path.join(root, "src/fonts", f)).toString("base64")}") format("woff2")`;
+const font = (f) => `url("data:font/woff2;base64,${readFileSync(path.join(root, "public/fonts", f.replace(/\.woff2$/, ".v1.woff2"))).toString("base64")}") format("woff2")`;
 const logo = readFileSync(path.join(root, "public/brand/logo.svg"), "utf8");
 const icon = readFileSync(path.join(root, "src/app/icon.svg"), "utf8");
 

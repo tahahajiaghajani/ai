@@ -1,7 +1,6 @@
 "use client";
 
 import { COPY } from "@/content/copy";
-import { FA_FONTS } from "@/fonts/fa";
 import "./globals.css";
 
 /**
@@ -12,7 +11,7 @@ export default function GlobalError({ error, retry }: { error: Error & { digest?
   const fa = COPY.fa;
   const en = COPY.en;
   return (
-    <html lang="fa" dir="rtl" className={FA_FONTS}>
+    <html lang="fa" dir="rtl">
       <body>
         <title>{`${fa.error.title} — ${fa.brandShort}`}</title>
         <main className="grid min-h-[100svh] place-items-center py-16">

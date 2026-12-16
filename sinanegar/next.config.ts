@@ -35,6 +35,8 @@ const nextConfig: NextConfig = {
     return [
       { source: "/:path*", headers: securityHeaders },
       { source: "/((?!media/|api/part/|admin/files/).*)", headers: pagePolicy },
+      // the faces: a changed font gets a new file name (….v2.woff2)
+      { source: "/fonts/:path*", headers: [{ key: "Cache-Control", value: "public, max-age=31536000, immutable" }] },
       // the brand's own photographs: a changed picture gets a new file name
       { source: "/photos/:path*", headers: [{ key: "Cache-Control", value: "public, max-age=2592000, stale-while-revalidate=31536000" }] },
       // the logo files keep their names when redrawn: a day in the browser, then revalidated
