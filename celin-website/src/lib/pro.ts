@@ -375,8 +375,10 @@ async function retireExpired(c: NonNullable<ReturnType<typeof db>>, now: number)
  * Two issues for one account at the same moment (two admins or tabs, an approval and «کد تازه», an automatic Pro):
  * each revokes only the codes that were open when it read the numbers or were stored before its own (created_at, then
  * id), so the newer code survives and the account is never left without one. The older issue, when it reads its code
- * back revoked, or finds a newer open code of the account already stored, throws CodeSupersededError instead of
- * returning a code that does not work (or will not in a moment).
+ * back revoked, or finds a newer open code of the account already stored, settles it itself (the newer issue may not
+ * see its row, stored late, or may fail and take its own row back): it reads again, up to SETTLE_READS times; while a
+ * newer open code is still there it revokes its own row and throws CodeSupersededError instead of returning a code
+ * that does not work (or will not in a moment); when none is left and its own row still works, it returns its code.
  */
 export async function issueCode(
   userId: string,
@@ -461,15 +463,43 @@ export async function issueCode(
   const replacedLive = wasUsed((replaced ?? []) as Pick<CodeRow, "redeemed_at" | "last_used_at">[]);
   // a newer issue for the account at the same moment may already have replaced this code, or stored its own and be
   // about to: then this one is not handed out (it would stop working a moment later)
-  const { data: after, error: readError } = await c.from(CODES).select("id, created_at, revoked_at").eq("user_id", userId).or(`id.eq.${issued.id},revoked_at.is.null`);
-  if (readError) console.error("[pro] a new code could not be read back", readError.message);
-  else {
-    const rows = (after ?? []) as Pick<CodeRow, "id" | "created_at" | "revoked_at">[];
-    const own = rows.find((r) => r.id === issued.id);
-    if (!own) throw new UserError("این حساب در همین لحظه حذف شد؛ کدی صادر نشد.");
-    if (own.revoked_at || rows.some((r) => r.id !== issued.id && !r.revoked_at && storedAfter(r, own))) throw new CodeSupersededError(replacedLive);
+  let seen = await readBack(c, userId, issued.id);
+  if (seen && (!seen.ownOpen || seen.newerOpen)) {
+    // settled here, not left to the newer issue: it may not see this row (stored late) or fail and take its own back
+    for (let i = 0; i < SETTLE_READS && seen.ownOpen && seen.newerOpen; i++) {
+      await new Promise((ok) => setTimeout(ok, SETTLE_PAUSE_MS));
+      seen = (await readBack(c, userId, issued.id)) ?? seen;
+    }
+    if (seen.ownOpen && seen.newerOpen) {
+      // the newer code stays the account's: this one, never shown or sent, must not stay open beside it
+      const { error } = await c.from(CODES).update({ revoked_at: new Date().toISOString() }).eq("id", issued.id).is("revoked_at", null);
+      if (error) console.error("[pro] a superseded code could not be revoked", error.message);
+    }
+    // no newer code is left open (that issue failed and took its row back) and this one still works: it is the code
+    if (!seen.ownOpen || seen.newerOpen) throw new CodeSupersededError(replacedLive);
   }
   return { code: issued.code, id: issued.id, expiresAt, replacedLive };
+}
+
+/** How many times a superseded issue reads the account's codes again (issueCode), and the pause before each read. */
+const SETTLE_READS = 4;
+const SETTLE_PAUSE_MS = 150;
+
+/**
+ * The account's codes as an issue reads them back: whether its own row `id` is still open, and whether a newer open
+ * code of the account is stored. Null when they cannot be read (logged); throws when the row is gone (the account was
+ * deleted meanwhile).
+ */
+async function readBack(c: NonNullable<ReturnType<typeof db>>, userId: string, id: string): Promise<{ ownOpen: boolean; newerOpen: boolean } | null> {
+  const { data, error } = await c.from(CODES).select("id, created_at, revoked_at").eq("user_id", userId).or(`id.eq.${id},revoked_at.is.null`);
+  if (error) {
+    console.error("[pro] a new code could not be read back", error.message);
+    return null;
+  }
+  const rows = (data ?? []) as Pick<CodeRow, "id" | "created_at" | "revoked_at">[];
+  const own = rows.find((r) => r.id === id);
+  if (!own) throw new UserError("این حساب در همین لحظه حذف شد؛ کدی صادر نشد.");
+  return { ownOpen: !own.revoked_at, newerOpen: rows.some((r) => r.id !== id && !r.revoked_at && storedAfter(r, own)) };
 }
 
 /** Whether row `a` was stored after row `b`: created_at to the microsecond (Date.parse keeps milliseconds only), then id. */

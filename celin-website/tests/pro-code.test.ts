@@ -457,6 +457,68 @@ describe("two issues for one account at the same moment", () => {
     expect(open(u.id).map((r) => r.hint)).toEqual(["40"]);
   });
 
+  it("an older issue whose row was stored only after the newer issue had finished (so it never revoked it) takes its own row back and says so", async () => {
+    const u = member("09121110315");
+    const old = stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    // the older issue's insert waits (on the unique index, say) until the newer issue has run to its end; its row keeps
+    // the time its own transaction began, before the newer one's
+    const begun = new Date(Date.now() - 50).toISOString();
+    const defaults = fake.defaults.celin_pro_codes;
+    let newer: Promise<{ code: string }> | null = null;
+    fake.hold = (q) => {
+      if (newer || q.table !== "celin_pro_codes" || q.op !== "insert") return undefined;
+      newer = pro.issueCode(u.id, { days: 30 });
+      return newer.then(() => void (fake.defaults.celin_pro_codes = () => ({ created_at: begun })));
+    };
+    const older = pro.issueCode(u.id, { days: 30 });
+    await expect(older).rejects.toMatchObject({ name: "CodeSupersededError" });
+    fake.defaults.celin_pro_codes = defaults;
+    expect(await newer!).toMatchObject({ code: "6040" });
+    // one working code, the one that was handed out; the other one was never shown, and it does not work either
+    expect(open(u.id).map((r) => r.hint)).toEqual(["40"]);
+    expect(old.revoked_at).not.toBeNull();
+    const { enterCode } = await import("@/app/actions/account");
+    expect(await enterCode({ code: "5930", lang: "en" })).toMatchObject({ ok: false, field: "code" });
+  });
+
+  it("an older issue whose newer one failed and took its row back hands out its own code: the account keeps a code that works", async () => {
+    const u = member("09121110316");
+    const old = stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    let newer: Promise<unknown> | null = null;
+    let revokes = 0;
+    const from = fake.from.bind(fake);
+    fake.hold = (q) => {
+      // the older issue reads its code back once the newer one has stored its row
+      if (!newer && q.table === "celin_pro_codes" && q.op === "select" && q.cols === "id, created_at, revoked_at") {
+        newer = pro.issueCode(u.id, { days: 30 }).catch((e: Error) => e);
+        return new Promise((ok) => {
+          const wait = () => (fake.table("celin_pro_codes").some((r) => r.hint === "40") ? ok(undefined) : setTimeout(wait, 1));
+          wait();
+        });
+      }
+      return undefined;
+    };
+    // the newer issue's revoke (the second one) fails a moment later: it takes its row back
+    fake.from = ((name: string) => {
+      const q = from(name);
+      if (name !== "celin_pro_codes") return q;
+      const update = q.update.bind(q);
+      q.update = ((v: Record<string, unknown>) => {
+        if (!v.revoked_at || ++revokes !== 2) return update(v);
+        const failing: Record<string, unknown> = new Proxy({}, { get: (_, k) => (k === "select" ? () => new Promise((ok) => setTimeout(() => ok({ data: null, error: { message: "connection lost" } }), 20)) : () => failing) });
+        return failing as never;
+      }) as typeof q.update;
+      return q;
+    }) as typeof fake.from;
+    const r = await pro.issueCode(u.id, { days: 30 });
+    expect(r).toMatchObject({ code: "5930" });
+    expect(await newer!).toMatchObject({ message: "connection lost" });
+    expect(open(u.id).map((x) => x.hint)).toEqual(["30"]);
+    expect(old.revoked_at).not.toBeNull();
+  });
+
   it("«کد تازه» while an approval is issuing: the newer code works, the request stays approved, and the used code's sessions end", async () => {
     await asAdmin();
     const { approveRequest, issueForMember } = await import("@/lib/members");
