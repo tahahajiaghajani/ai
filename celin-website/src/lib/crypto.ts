@@ -87,11 +87,14 @@ export function hashIp(ip: string): string {
 
 /**
  * What one address is for the rate limits: an IPv6 address stands for its /64 prefix ("2001:db8:1:2::/64" — one
- * home or host gets a whole /64), an IPv4-mapped IPv6 address ("::ffff:198.51.100.7") for its IPv4 address, and
- * anything else — an IPv4 address, or text that is not an address — as it is.
+ * home or host gets a whole /64), an IPv4-mapped IPv6 address ("::ffff:198.51.100.7") for its IPv4 address, an IPv4
+ * address with a port (a proxy that writes "198.51.100.7:5555") for the address alone, and anything else — an IPv4
+ * address, or text that is not an address — as it is.
  */
 export function ipBucket(ip: string): string {
   let a = ip.trim().toLowerCase();
+  const v4port = /^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/.exec(a);
+  if (v4port) return v4port[1];
   const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(a);
   if (bracketed) a = bracketed[1];
   a = a.replace(/%.*$/, "");

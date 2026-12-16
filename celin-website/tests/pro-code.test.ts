@@ -1146,7 +1146,7 @@ describe("while code entry is paused, a browser that proved an account", async (
 });
 
 describe("one address per IPv6 /64", () => {
-  it("buckets an IPv6 address by its /64, keeps IPv4 as it is, and reads an IPv4-mapped address as IPv4", async () => {
+  it("buckets an IPv6 address by its /64, keeps IPv4 as it is (without a port), and reads an IPv4-mapped address as IPv4", async () => {
     const { hashIp, ipBucket } = await import("@/lib/crypto");
     expect(ipBucket("198.51.100.7")).toBe("198.51.100.7");
     expect(ipBucket("2001:db8:1:2:3:4:5:6")).toBe("2001:db8:1:2::/64");
@@ -1158,6 +1158,10 @@ describe("one address per IPv6 /64", () => {
     expect(ipBucket("::ffff:198.51.100.7")).toBe("198.51.100.7");
     expect(ipBucket("::ffff:c633:6407")).toBe("198.51.100.7");
     expect(ipBucket("0.0.0.0")).toBe("0.0.0.0");
+    // a proxy that writes the source port too: still the one address
+    expect(ipBucket("198.51.100.7:5555")).toBe("198.51.100.7");
+    expect(hashIp("198.51.100.7:5555")).toBe(hashIp("198.51.100.7"));
+    expect(hashIp("198.51.100.7:5555")).toBe(hashIp("198.51.100.7:443"));
     expect(ipBucket("not an address")).toBe("not an address");
     expect(hashIp("2001:db8:1:2::a")).toBe(hashIp("2001:db8:1:2:ffff:ffff:ffff:ffff"));
     expect(hashIp("2001:db8:1:2::a")).not.toBe(hashIp("2001:db8:1:3::a"));
