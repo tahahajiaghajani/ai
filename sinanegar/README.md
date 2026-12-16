@@ -22,6 +22,7 @@ npm run dev
 | `npm test` | unit tests (vitest; the database tests run on an in-process Postgres) |
 | `npm run typecheck` | route types + `tsc` |
 | `npm run build` | production build; passes with **no environment variable at all** |
+| `npm start` | serves the finished build as a plain Node server (`scripts/start.mjs`; `PORT`, `HOST`) — for a host other than Vercel |
 | `npm run sql` | re-bundles `supabase/migrations/*.sql` after adding a migration |
 
 The app creates and upgrades its own tables on first connection. Environment variables are described in `.env.example`.

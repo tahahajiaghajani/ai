@@ -46,3 +46,4 @@ Read `docs/SETUP_FA.md` (owner's setup) and `docs/BRAND_FA.md` (brand and design
 
 ## Commands
 - `npm run dev` · `npm run typecheck` · `npm test` · `npm run build` · `npm run sql` (after adding a migration).
+- `npm start` serves a finished build as a plain Node server (`output: "standalone"` + `scripts/start.mjs`); Vercel does not use it.
