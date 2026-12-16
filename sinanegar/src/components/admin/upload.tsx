@@ -206,10 +206,12 @@ const Cross = () => (
 
 /** the picture of one tile: the stored one, or the chosen file while it travels, under its progress or its error */
 function TilePic({ tile, alt, n }: { tile: Tile; alt: string; n?: number }) {
-  const src = tile.pic?.src ?? tile.preview;
+  // a file the browser cannot draw (or one that was refused) shows its message on plain paper, not a broken picture
+  const [broken, setBroken] = useState(false);
+  const src = tile.error || broken ? undefined : (tile.pic?.src ?? tile.preview);
   return (
     <span className="ad-up-pic" style={tile.pic?.blur ? { backgroundImage: `url(${tile.pic.blur})`, backgroundSize: "cover" } : undefined}>
-      {src ? <img src={src} alt={alt} draggable={false} /> : null}
+      {src ? <img src={src} alt={alt} draggable={false} onError={() => setBroken(true)} /> : null}
       {n ? <span className="ad-up-n">{faNum(n)}</span> : null}
       {tile.error ? (
         <span className="ad-up-wait" role="alert">
@@ -236,7 +238,7 @@ export function ImagesInput({ name, label, initial = [], max = 30, onChange, onB
   const [drag, setDrag] = useState<string | null>(null);
   const dragging = useRef<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
-  const list = useRef<HTMLUListElement>(null);
+  const row = useRef<HTMLUListElement>(null);
   // a tile moved or removed with the keyboard takes its buttons along: the focus is put back where the hand is
   const refocus = useRef<{ key: string; dir: "prev" | "next" } | "add" | null>(null);
   const hooks = useRef({ onChange, onBusy });
@@ -260,7 +262,7 @@ export function ImagesInput({ name, label, initial = [], max = 30, onChange, onB
   useEffect(() => {
     const want = refocus.current;
     refocus.current = null;
-    const root = list.current;
+    const root = row.current;
     if (!want || !root) return;
     if (want === "add") return (root.querySelector<HTMLElement>(".ad-up-add") ?? root.querySelector<HTMLElement>(".ad-up-tools button:last-child"))?.focus();
     const tile = root.querySelector(`[data-key="${want.key}"]`);
@@ -315,6 +317,8 @@ export function ImagesInput({ name, label, initial = [], max = 30, onChange, onB
   };
 
   const full = !single && tiles.filter((t) => !t.error).length >= max;
+  // a refused file is not one of the pictures: the number on a tile is what `image:2` in a text counts
+  const numbers = tiles.map((t, i) => (t.error ? 0 : tiles.slice(0, i + 1).filter((x) => !x.error).length));
   return (
     <div
       role="group"
@@ -334,7 +338,7 @@ export function ImagesInput({ name, label, initial = [], max = 30, onChange, onB
         void add(files);
       }}
     >
-      <ul ref={list} className="ad-ups">
+      <ul ref={row} className="ad-ups">
         {tiles.map((t, i) => (
           <li
             key={t.key}
@@ -371,24 +375,24 @@ export function ImagesInput({ name, label, initial = [], max = 30, onChange, onB
               setOver(null);
             }}
           >
-            <TilePic tile={t} alt={`${label}، ${faNum(i + 1)}`} n={single ? undefined : i + 1} />
+            <TilePic tile={t} alt={single ? label : `${label}، ${faNum(numbers[i])}`} n={single ? undefined : numbers[i]} />
             {t.pic && name ? <input type="hidden" name={name} value={t.pic.id ?? ""} /> : null}
             <div className="ad-up-tools">
               {single ? (
                 <button type="button" className="ad-btn ad-btn-quiet ad-btn-small" style={{ inlineSize: "auto" }} onClick={() => input.current?.click()}>
                   جایگزینی
                 </button>
-              ) : (
+              ) : t.error ? null : (
                 <>
-                  <button type="button" data-move="prev" aria-label={`بردن تصویر ${faNum(i + 1)} به پیش`} title="به پیش" disabled={i === 0} onClick={() => move(t.key, i - 1, "prev")}>
+                  <button type="button" data-move="prev" aria-label={`بردن تصویر ${faNum(numbers[i])} به پیش`} title="به پیش" disabled={i === 0} onClick={() => move(t.key, i - 1, "prev")}>
                     <Arrow back />
                   </button>
-                  <button type="button" data-move="next" aria-label={`بردن تصویر ${faNum(i + 1)} به پس`} title="به پس" disabled={i === tiles.length - 1} onClick={() => move(t.key, i + 1, "next")}>
+                  <button type="button" data-move="next" aria-label={`بردن تصویر ${faNum(numbers[i])} به پس`} title="به پس" disabled={i === tiles.length - 1} onClick={() => move(t.key, i + 1, "next")}>
                     <Arrow />
                   </button>
                 </>
               )}
-              <button type="button" aria-label={single ? "برداشتن تصویر" : `برداشتن تصویر ${faNum(i + 1)}`} title="برداشتن" onClick={() => remove(t.key)}>
+              <button type="button" aria-label={t.error ? "برداشتن این پیام" : single ? "برداشتن تصویر" : `برداشتن تصویر ${faNum(numbers[i])}`} title="برداشتن" onClick={() => remove(t.key)}>
                 <Cross />
               </button>
             </div>

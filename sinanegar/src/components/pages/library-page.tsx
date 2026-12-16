@@ -39,9 +39,7 @@ export async function LibraryPage({ lang, kind }: { lang: Lang; kind?: string | 
       <AuthPing />
       <MemberRun lang={lang} here="library" name={member.name} />
       <header className="page-head wrap">
-        <p className="kicker">
-          <b>{member.name}</b>
-        </p>
+        <p className="kicker">{shelf.length ? `${num(lang, shelf.length)} ${shelf.length === 1 ? t.work : t.works}` : c.account.card}</p>
         <h1 className="t-title">{t.title}</h1>
         <p className="t-lede">{t.lede}</p>
       </header>

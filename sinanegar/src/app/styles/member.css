@@ -572,6 +572,7 @@
   }
   .lib-part {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 1.4rem;
     justify-items: start;
   }
@@ -687,8 +688,10 @@
     border: 1px solid var(--color-ink);
     background: var(--color-paper);
   }
+  /* one column as wide as the slip's place, whatever it holds: a long title is cut short, the keys draw closer */
   .player-ui {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 1.25rem;
     padding: clamp(1.15rem, 3.5vw, 2rem);
   }
@@ -741,6 +744,7 @@
   }
   .player-deck {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.9rem;
   }
   .player-seekrow {
@@ -810,13 +814,14 @@
     justify-content: center;
     gap: clamp(0.25rem, 2.4vw, 1.1rem);
   }
+  /* round keys: their full size where there is room, all of them a little smaller in a narrow place */
   .player-key {
     position: relative;
     display: grid;
     place-items: center;
-    flex: none;
-    inline-size: 3rem;
-    block-size: 3rem;
+    flex: 0 1 3rem;
+    min-inline-size: 2.25rem;
+    aspect-ratio: 1;
     border: 0;
     border-radius: 50%;
     background: none;
@@ -854,9 +859,9 @@
   .player-play {
     display: grid;
     place-items: center;
-    flex: none;
-    inline-size: 4.2rem;
-    block-size: 4.2rem;
+    flex: 0 1 4.2rem;
+    min-inline-size: 3rem;
+    aspect-ratio: 1;
     border: 1px solid var(--color-ink);
     border-radius: 50%;
     background: var(--color-ink);
@@ -1045,6 +1050,25 @@
     block-size: 1.05rem;
     transform: translateY(0.2rem);
   }
+  /* on a phone a row is three columns — the number, the title with its stamp under it, the length — and no leader */
+  @media (max-width: 30rem) {
+    .player-row {
+      display: grid;
+      grid-template-columns: 1.7rem minmax(0, 1fr) auto;
+      gap: 0.3rem 0.75rem;
+    }
+    .player-row > i {
+      display: none;
+    }
+    .player-row .stamp {
+      grid-column: 2;
+      justify-self: start;
+    }
+    .player-row .d {
+      grid-column: 3;
+      grid-row: 1;
+    }
+  }
   /* the browser's own players, when there is no script */
   .player-plain {
     margin: 0;
@@ -1084,8 +1108,8 @@
     grid-row: 1 / span 2;
   }
   .player[data-compact] .player-play {
+    flex: none;
     inline-size: 3.1rem;
-    block-size: 3.1rem;
   }
   .player[data-compact] .player-play svg {
     inline-size: 1.45rem;
@@ -1211,6 +1235,11 @@
   html[lang="en"] .read-text[lang="fa"] {
     font-size: calc(1.34rem * 1.06 * var(--read-scale, 1));
     line-height: 1.92;
+  }
+  /* a text that opens with a heading starts at the top of its column */
+  .read-text .prose > :first-child,
+  .lib-part .prose > :first-child {
+    margin-block-start: 0;
   }
   .read-text p {
     overflow-wrap: break-word;

@@ -30,6 +30,12 @@ function sizeText(lang: Lang, bytes: number): string {
   return `${num(lang, n).replace(".", lang === "fa" ? "٫" : ".")} ${unit === "MB" ? t.mb : t.kb}`;
 }
 
+/** the work's name for the tab, from the shop's public outline (a work taken out of the window keeps the plain title) */
+export async function libraryTitle(lang: Lang, slug: string): Promise<string> {
+  const work = await getItem(slug).catch(() => null);
+  return work ? tr(lang, work.title) : COPY[lang].library.title;
+}
+
 /**
  * A work of the member's library, opened: its cover and what matters of its imprint, then the player for what is
  * heard, an index of what is read on the site, the files to open or take away, and the description. Every part

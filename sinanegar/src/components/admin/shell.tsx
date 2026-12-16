@@ -1,11 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { signOut } from "@/app/actions/admin";
 import { CloseIcon, MenuIcon } from "@/components/site/icons";
-import { Toaster } from "@/components/admin/client";
+import { Toaster, mayLeave, staying } from "@/components/admin/client";
 import { NAV, NAV_HOME, isCurrent, type NavLink } from "@/components/admin/nav";
 import { DoorIcon, OutIcon } from "@/components/admin/ui";
 import { faNum } from "@/lib/i18n";
@@ -13,6 +13,41 @@ import { faNum } from "@/lib/i18n";
 export type Counts = { orders: number; requests: number };
 
 const COUNT_WORDS: Record<keyof Counts, string> = { orders: "سفارش تازه", requests: "درخواست یا پیام تازه" };
+
+/**
+ * Every link of the panel passes through here on its way: a form with unsaved work is asked first (mayLeave),
+ * and while the next page is fetched — every page reads the database — a thin streak runs along the top edge.
+ */
+function Going() {
+  const pathname = usePathname();
+  const search = useSearchParams().toString();
+  const [going, setGoing] = useState(false);
+  // arrived
+  useEffect(() => setGoing(false), [pathname, search]);
+  useEffect(() => {
+    const click = (ev: MouseEvent) => {
+      const a = (ev.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
+      if (!a || ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+      // a link that opens elsewhere (the telephone, the mail, another tab, a download) takes nothing away from this page
+      if (!/^https?:$/.test(a.protocol)) return staying();
+      if ((a.target && a.target !== "_self") || a.hasAttribute("download")) return;
+      const here = a.origin === window.location.origin;
+      // another place on the same page (the skip link) leaves nothing behind and fetches nothing
+      if (here && a.pathname + a.search === window.location.pathname + window.location.search) return;
+      if (!mayLeave()) return ev.preventDefault();
+      if (here) setGoing(true);
+    };
+    document.addEventListener("click", click, true);
+    return () => document.removeEventListener("click", click, true);
+  }, []);
+  // a page that never arrives (the line dropped) must not leave the streak running for ever
+  useEffect(() => {
+    if (!going) return;
+    const t = window.setTimeout(() => setGoing(false), 15000);
+    return () => window.clearTimeout(t);
+  }, [going]);
+  return <span className="ad-going" data-on={going ? "" : undefined} aria-hidden="true" />;
+}
 
 /**
  * The frame around every page of the panel: the side navigation (a column on a desk, a drawer on a phone), the
@@ -127,7 +162,13 @@ export function Shell({ counts, children }: { counts: Counts; children: ReactNod
               </a>
             </li>
             <li>
-              <form action={signOut}>
+              {/* signing out leaves the page too: unsaved work is asked about first */}
+              <form
+                action={signOut}
+                onSubmit={(ev) => {
+                  if (!mayLeave()) ev.preventDefault();
+                }}
+              >
                 <button type="submit">
                   <span>خروج</span>
                   <DoorIcon />
@@ -143,6 +184,9 @@ export function Shell({ counts, children }: { counts: Counts; children: ReactNod
         {children}
       </main>
       <Toaster />
+      <Suspense fallback={null}>
+        <Going />
+      </Suspense>
     </div>
   );
 }

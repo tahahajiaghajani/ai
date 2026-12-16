@@ -9,7 +9,7 @@ import { latinDigits } from "@/lib/i18n";
 import { jalaliToIso } from "@/lib/jalali";
 import { ENTITIES, fieldsOf, isEntityKey, type Entity } from "@/lib/schema";
 import { SPEC_KEYS, type Result } from "@/lib/types";
-import type { SaveState, SignInState } from "@/components/admin/types";
+import type { FormValues, SaveState, SignInState } from "@/components/admin/types";
 
 /**
  * The panel's own actions: the door (signing in and out) and the three managed collections. Every action that
@@ -76,6 +76,27 @@ function read(e: Entity, form: FormData): { input: Record<string, unknown> } | {
   return { input };
 }
 
+/**
+ * What was typed, as the form holds it in the browser. It goes back with a refusal, so a form that was posted as
+ * a plain page (before the scripts arrived, or without them) is redrawn with it; pictures and files are left
+ * out — the page already has them.
+ */
+function typedOf(e: Entity, form: FormData): FormValues {
+  const text = (k: string) => {
+    const v = form.get(k);
+    return typeof v === "string" ? v : "";
+  };
+  const out: FormValues = {};
+  for (const f of fieldsOf(e)) {
+    if (f.type === "image" || f.type === "images" || f.type === "file") continue;
+    if (f.type === "bool") out[f.name] = form.get(f.name) === "on";
+    else if (f.type === "date") out[f.name] = [text(`${f.name}__y`), text(`${f.name}__m`), text(`${f.name}__d`)];
+    else if (f.type === "specs") out[f.name] = Object.fromEntries(SPEC_KEYS.map((k) => [k, text(`${f.name}.${k}`)]));
+    else out[f.name] = text(f.name);
+  }
+  return out;
+}
+
 export async function saveEntity(_: SaveState, form: FormData): Promise<SaveState> {
   const at = Date.now();
   try {
@@ -87,15 +108,15 @@ export async function saveEntity(_: SaveState, form: FormData): Promise<SaveStat
   if (typeof key !== "string" || !isEntityKey(key)) return { ok: false, error: BAD, at };
   const e = ENTITIES[key];
   const posted = read(e, form);
-  if ("error" in posted) return { ok: false, ...posted, at };
+  if ("error" in posted) return { ok: false, ...posted, typed: typedOf(e, form), at };
 
   let res: Awaited<ReturnType<typeof saveRow>>;
   try {
     res = await saveRow(key, posted.input);
   } catch {
-    return { ok: false, error: DOWN, at };
+    return { ok: false, error: DOWN, typed: typedOf(e, form), at };
   }
-  if (!res.ok) return { ...res, at };
+  if (!res.ok) return { ...res, typed: typedOf(e, form), at };
   updateTag(e.tag);
   // a new row gets its own address; the notice follows it there
   if (!posted.input.id) redirect(`/admin/${key}/${res.id}?saved=1`);

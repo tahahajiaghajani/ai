@@ -2,7 +2,7 @@
 
 import { useActionState, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { deleteEntity, saveEntity } from "@/app/actions/admin";
-import { ConfirmButton, SaveBar, toast } from "@/components/admin/client";
+import { ConfirmButton, SaveBar, toast, useUnsaved } from "@/components/admin/client";
 import { ENTITY_PLACES } from "@/components/admin/nav";
 import type { FormValue, FormValues, SaveState } from "@/components/admin/types";
 import { Notice } from "@/components/admin/ui";
@@ -120,10 +120,12 @@ function DateControl({ id, name, value, onChange }: { id: string; name: string; 
 export function EntityForm({ entity, id, initial, justSaved = false }: { entity: EntityKey; id: string | null; initial: FormValues; justSaved?: boolean }) {
   const e = ENTITIES[entity];
   const place = ENTITY_PLACES[entity];
-  const [values, setValues] = useState<FormValues>(initial);
   const [state, action, pending] = useActionState<SaveState, FormData>(saveEntity, null);
+  // a refusal that came back as a whole page (the form was posted before the scripts arrived, or without them) is redrawn with what was typed
+  const [values, setValues] = useState<FormValues>(() => (state && !state.ok && state.typed ? { ...initial, ...state.typed } : initial));
   const [saved, setSaved] = useState(() => stamp(initial));
-  const [fresh, setFresh] = useState(justSaved);
+  // (a save posted as a plain page comes back with its answer already there)
+  const [fresh, setFresh] = useState(justSaved || state?.ok === true);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const sent = useRef<FormValues>(initial);
   const form = useRef<HTMLFormElement>(null);
@@ -158,21 +160,18 @@ export function EntityForm({ entity, id, initial, justSaved = false }: { entity:
   }, [state?.at]);
 
   // unsaved work is not lost by a slip: closing the tab asks, and so does a link that leads elsewhere
+  useUnsaved(dirty);
+
+  // Ctrl+S (⌘S) saves, as in anything one writes in
   useEffect(() => {
-    if (!dirty) return;
-    const leave = (ev: BeforeUnloadEvent) => ev.preventDefault();
-    const click = (ev: MouseEvent) => {
-      const a = (ev.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
-      if (!a || a.target === "_blank" || ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey) return;
-      if (!window.confirm("تغییرهای این صفحه ذخیره نشده است. بدون ذخیره می‌روید؟")) ev.preventDefault();
+    const key = (ev: KeyboardEvent) => {
+      if (!(ev.ctrlKey || ev.metaKey) || ev.altKey || ev.key.toLowerCase() !== "s") return;
+      ev.preventDefault();
+      form.current?.requestSubmit();
     };
-    window.addEventListener("beforeunload", leave);
-    document.addEventListener("click", click, true);
-    return () => {
-      window.removeEventListener("beforeunload", leave);
-      document.removeEventListener("click", click, true);
-    };
-  }, [dirty]);
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
 
   const error = (name: string) => (state && !state.ok && state.field === name ? state.error : null);
   const loose = state && !state.ok && !(state.field && fieldNames(e.groups).includes(state.field)) ? state.error : null;
@@ -210,7 +209,7 @@ export function EntityForm({ entity, id, initial, justSaved = false }: { entity:
         body = (
           <div className="ad-affix">
             <span>{place.site}/</span>
-            <input {...common} dir="ltr" value={text(v)} onChange={(ev) => set(f.name, ev.target.value)} maxLength={f.max} placeholder={id ? undefined : "automatic"} autoComplete="off" spellCheck={false} />
+            <input {...common} dir="ltr" value={text(v)} onChange={(ev) => set(f.name, ev.target.value)} maxLength={f.max} autoComplete="off" spellCheck={false} />
           </div>
         );
         break;
@@ -323,6 +322,12 @@ export function EntityForm({ entity, id, initial, justSaved = false }: { entity:
     >
       <input type="hidden" name="entity" value={entity} />
       <input type="hidden" name="id" value={id ?? ""} />
+      {/* without scripts nothing can point at the refused field: the page says it at its head */}
+      {state && !state.ok ? (
+        <noscript>
+          <Notice tone="warn">{state.error}</Notice>
+        </noscript>
+      ) : null}
       {e.groups.map((g) => {
         const fields = g.fields.filter(visible);
         if (!fields.length) return null;

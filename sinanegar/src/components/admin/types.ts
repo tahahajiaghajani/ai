@@ -4,8 +4,11 @@ import type { FileRef, Pic } from "@/lib/types";
 
 export type SignInState = { error?: string };
 
-/** `at` changes with every answer, so the same message can be announced twice in a row */
-export type SaveState = { ok: true; message: string; slug: string; at: number } | { ok: false; error: string; field?: string; at: number } | null;
+/**
+ * `at` changes with every answer, so the same message can be announced twice in a row. A refusal carries back
+ * what was typed (`typed`): a form that was posted as a plain page, without scripts, is redrawn with it.
+ */
+export type SaveState = { ok: true; message: string; slug: string; at: number } | { ok: false; error: string; field?: string; at: number; typed?: FormValues } | null;
 
 /** the value of one field of the generic form, as the browser holds it while the manager edits */
 export type FormValue = string | boolean | Pic | Pic[] | FileRef | Record<string, string> | [string, string, string] | null;

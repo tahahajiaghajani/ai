@@ -408,35 +408,33 @@
     }
   }
 
-  /* a page on its way: the place of its head, and one streak of orange running along the rule (after a short
-     wait, so a page that answers at once never flickers) */
-  .ad-loading {
-    position: relative;
-    display: flex;
-    align-items: flex-end;
-    min-block-size: 5.4rem;
-    padding-block-end: 0.9rem;
-    border-block-end: 1px solid var(--color-line);
+  /* a page on its way (the shell switches it on when a link is followed): one streak of orange runs along the
+     top edge — after a short wait, so a page that answers at once never flickers */
+  .ad-going {
+    position: fixed;
+    inset-block-start: 0;
+    inset-inline: 0;
+    z-index: 95;
+    block-size: 2px;
     overflow: hidden;
-    font-size: 0.8rem;
-    color: var(--color-muted);
+    pointer-events: none;
     opacity: 0;
-    animation: ad-appear 0.25s 0.3s forwards;
+    transition: opacity 0.15s;
   }
-  .ad-loading::after {
+  .ad-going[data-on] {
+    opacity: 1;
+    transition-delay: 0.25s;
+  }
+  .ad-going::after {
     content: "";
     position: absolute;
-    inset-block-end: 0;
+    inset-block: 0;
     inset-inline-start: -30%;
     inline-size: 30%;
-    block-size: 2px;
     background: var(--color-accent);
-    animation: ad-run 1.3s 0.3s ease-in-out infinite;
   }
-  @keyframes ad-appear {
-    to {
-      opacity: 1;
-    }
+  .ad-going[data-on]::after {
+    animation: ad-run 1.2s 0.25s ease-in-out infinite;
   }
   @keyframes ad-run {
     to {
@@ -540,6 +538,8 @@
    * <table class="ad-table" role="table"> with role="row" / "columnheader" / "cell" written out (the phone layout
    * changes `display`, which would otherwise take the table's meaning away from a screen reader). Give each <td>
    * a data-label (the phone prints it before the value); the leading cell of a row is `.ad-cell-main`.
+   * `.ad-shrink` keeps a column as narrow as what is in it, `.ad-end` sets a cell against the far edge, and
+   * `.ad-desk` leaves a cell out on a phone (a button that only repeats the row's own link).
    */
   .ad-table {
     inline-size: 100%;
@@ -753,6 +753,19 @@
     color: var(--color-accent-deep);
   }
 
+  /* a plain framed box for something that stands apart on a page (a summary, a note to oneself) */
+  .ad-box {
+    padding: 1rem 1.15rem 1.1rem;
+    border: 1px solid var(--color-line);
+    border-radius: 2px;
+  }
+  .ad-box > h2,
+  .ad-box > h3 {
+    margin-block-end: 0.5rem;
+    font-size: 0.92rem;
+    font-weight: 700;
+    line-height: 1.7;
+  }
   /* label–value lines of a detail page (<Details />): who ordered, where to, what was written */
   .ad-dl {
     margin: 0;
@@ -838,7 +851,7 @@
     border-color: var(--color-ink);
   }
   .ad-input[dir="ltr"] {
-    text-align: left;
+    text-align: start;
   }
   /* a phone's browser zooms into a field whose type is under 16px */
   @media (pointer: coarse) {
@@ -1700,12 +1713,10 @@
       transition: none;
       animation: none;
     }
-    .ad-loading {
-      opacity: 1;
-      animation: none;
-    }
-    .ad-loading::after {
+    /* the streak stands still, a full hairline, for as long as the page is on its way */
+    .ad-going[data-on]::after {
       inset-inline-start: 0;
+      inline-size: 100%;
       animation: none;
     }
   }

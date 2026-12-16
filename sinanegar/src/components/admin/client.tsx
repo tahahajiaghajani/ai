@@ -6,9 +6,10 @@ import type { Result } from "@/lib/types";
 
 /**
  * The interactive pieces every panel page shares: toast() · useAction (a Server Action from a button) ·
- * ConfirmButton (asks first) · Switch (saves at a click) · useAnswer + SaveBar (the foot of a form) · Flash (a
- * word after a redirect). Plain pieces — Page, Tabs, Block, Details, Pill, Notice, Empty, NoDb, Field — are in
- * components/admin/ui.tsx; ImageInput, ImagesInput and FileInput in components/admin/upload.tsx.
+ * ConfirmButton (asks first) · Switch (saves at a click) · useAnswer + SaveBar (the foot of a form) · useUnsaved
+ * + mayLeave (unsaved work is asked about before it is left) · Flash (a word after a redirect).
+ * Plain pieces — Page, Tabs, Block, Details, Pill, Notice, Empty, NoDb, Field — are in components/admin/ui.tsx;
+ * ImageInput, ImagesInput and FileInput in components/admin/upload.tsx.
  */
 
 // ───────── toast ─────────
@@ -159,6 +160,45 @@ export function Switch({ checked, label, action, disabled = false }: { checked: 
     });
   };
   return <button type="button" role="switch" className="ad-switch" aria-checked={on} aria-label={label} title={label} aria-busy={pending || undefined} disabled={disabled} onClick={flip} />;
+}
+
+// ───────── unsaved work ─────────
+
+let unsaved = 0;
+/** when the manager last agreed to leave (or opened something outside the page): the browser's own question is not put on top */
+let agreed = 0;
+
+/**
+ * Keeps unsaved work from being lost by a slip: while `dirty` is true, closing the tab asks first, and so does
+ * any link of the panel that leads elsewhere (the shell asks mayLeave() before it lets a link through).
+ *   const dirty = stamp(values) !== saved;   useUnsaved(dirty);
+ */
+export function useUnsaved(dirty: boolean) {
+  useEffect(() => {
+    if (!dirty) return;
+    unsaved += 1;
+    const leave = (ev: BeforeUnloadEvent) => {
+      if (Date.now() - agreed > 2000) ev.preventDefault();
+    };
+    window.addEventListener("beforeunload", leave);
+    return () => {
+      unsaved -= 1;
+      window.removeEventListener("beforeunload", leave);
+    };
+  }, [dirty]);
+}
+
+/** true when nothing on the page is unsaved, or the manager agrees to leave it behind */
+export function mayLeave(): boolean {
+  if (unsaved <= 0) return true;
+  if (!window.confirm("تغییرهای این صفحه ذخیره نشده است. بدون ذخیره می‌روید؟")) return false;
+  agreed = Date.now();
+  return true;
+}
+
+/** a link to the telephone or the mail takes nothing away, though the browser announces it as leaving: no question then */
+export function staying() {
+  agreed = Date.now();
 }
 
 // ───────── the foot of a form ─────────
