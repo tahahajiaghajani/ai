@@ -29,7 +29,7 @@ import { href } from "@/lib/i18n";
 import { markAllRead } from "@/lib/messages";
 import { notifyTeam } from "@/lib/notify";
 import { CodeRevokedError, codeState, findCode, normalizeCode, proStatus, REQUESTS, startsLiveLegacyCode, touchCode } from "@/lib/pro";
-import { allow, limited, limitedUntil, release } from "@/lib/rate-limit";
+import { allow, limited, limitedUntil, release, takeSlot, type Slot } from "@/lib/rate-limit";
 import { clientIp } from "@/lib/request";
 import { getSettings } from "@/lib/settings";
 import { langOf, text, type Lang, type Result } from "@/lib/action";
@@ -41,6 +41,15 @@ const MSG = {
   soon: { fa: "ورود به حساب به‌زودی فعال می‌شود.", en: "Accounts open soon." },
   adminPassword: { fa: "رمز حساب مدیر را باید از پنل مدیریت (کاربران) تعیین کرد.", en: "The password of an admin account is set in the admin panel (Users)." },
   rate: { fa: "تلاش‌های زیادی انجام شد؛ چند دقیقه‌ی دیگر دوباره امتحان کنید.", en: "Too many attempts — please try again in a few minutes." },
+  // codes from one address in a day: it lasts until that address's day (24 hours from its first counted try) ends, so
+  // no minutes are promised; signed in, without the advice to sign in (ipDayIn)
+  ipDay: {
+    fa: "از این اینترنت امروز بیش از حد کد وارد شده است؛ بعداً دوباره امتحان کنید، یا اگر رمز عبور دارید با شماره و رمز وارد شوید.",
+    en: "Too many codes were entered from this connection today. Please try again later, or sign in with your number and password if you have one.",
+  },
+  ipDayIn: { fa: "از این اینترنت امروز بیش از حد کد وارد شده است؛ بعداً دوباره امتحان کنید.", en: "Too many codes were entered from this connection today. Please try again later." },
+  // signed in while code entry is paused: the account's own failures of the day are used up (VOUCHED_ALLOWANCE)
+  acctDay: { fa: "امروز برای این حساب بیش از حد کد نادرست وارد شده است؛ بعداً دوباره امتحان کنید.", en: "Too many wrong codes were entered for this account today. Please try again later." },
   // code entry paused for everyone (failed-attempt budgets): the same for everyone, it may last up to a day
   paused: {
     fa: "ورود با کد فعلاً متوقف است؛ کمی بعد دوباره امتحان کنید، یا اگر رمز عبور دارید با شماره و رمز وارد شوید.",
@@ -195,10 +204,10 @@ export async function signIn(input: Record<string, unknown>): Promise<Result<{ n
 /**
  * Failed code attempts from everywhere together. With 9,000 numbers, the per-address limits do not stop someone
  * guessing from many addresses; these do: once one is used up, code entry is paused for everyone until its window ends
- * (an hour, or a day, from the first failed try of that window) — signing in with a password is not affected, and a
+ * (an hour, or a day, from the window's first code attempt — any attempt opens it, failed or not) — signing in with a password is not affected, and a
  * browser that proved an account may still enter that account's code (VOUCHED_ALLOWANCE) — and the team is told once
- * per window. A slot is taken before a code is looked at and given back when the answer is not a failure, so requests
- * sent side by side never get more tries than the budget.
+ * per window. A slot is taken before a code is looked at and given back, to the window it went into, when the answer
+ * is not a failure, so requests sent side by side never get more tries than the budget (also across a window's end).
  */
 const CODE_FAIL_BUDGETS = [
   { key: "code-fail:global:h", window: 3600, max: 30, span: "یک ساعت" },
@@ -234,16 +243,15 @@ async function tellTeamIfPaused(): Promise<void> {
 
 /**
  * The account a browser proves while code entry is paused: the one it is signed in to, else the one whose code signed
- * in here before (codeDevice), while that mark is of the account's current session version and the account may sign
- * in with a code (not admin, not disabled); null otherwise.
+ * in here before (codeDevice), while that account may sign in with a code (not admin, not disabled); null otherwise.
  */
 async function vouchedAccount(me: Account | null): Promise<string | null> {
   if (me) return me.id;
   const mark = await codeDevice();
   if (!mark) return null;
-  const { data, error } = await db()!.from(USERS).select("session_version, role, disabled").eq("id", mark.id).maybeSingle();
-  const u = data as Pick<Account, "session_version" | "role" | "disabled"> | null;
-  return !error && u && u.session_version === mark.ver && !isAdminRow(u) && !u.disabled ? mark.id : null;
+  const { data, error } = await db()!.from(USERS).select("role, disabled").eq("id", mark.id).maybeSingle();
+  const u = data as Pick<Account, "role" | "disabled"> | null;
+  return !error && u && !isAdminRow(u) && !u.disabled ? mark.id : null;
 }
 
 /**
@@ -260,7 +268,11 @@ async function vouchedAccount(me: Account | null): Promise<string | null> {
  * The pause is checked first (a member trying again while it lasts uses up none of their own limits) and answered the
  * same for everyone (MSG.paused), except for a browser that proves an account (vouchedAccount): it may enter that
  * account's code, with VOUCHED_ALLOWANCE failures a day of its own and none of everyone's budget; any other code from
- * it gets the pause answer too.
+ * a signed-out browser gets the pause answer too. A signed-in request never gets the pause answer (it says to sign in):
+ * a wrong code gets the usual answer, counted against that allowance, and MSG.acctDay once it is used up. The per-IP
+ * daily limit answers MSG.ipDay (it lasts until 24 hours after the address's first counted try; looked at before the
+ * 15-minute one, so an address whose day is used up never hears «a few minutes» again; signed in, MSG.ipDayIn, without
+ * the advice to sign in), the others MSG.rate.
  */
 export async function enterCode(input: Record<string, unknown>): Promise<Result<{ next: string; signedIn: boolean }> | { ok: false; more: true; error?: undefined; field?: undefined }> {
   const lang = langOf(input.lang);
@@ -272,27 +284,46 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
   }
   const paused = { ok: false as const, error: MSG.paused[lang] };
   const me = await currentUser();
-  const vouched = (await codesPausedUntil()) !== null ? await vouchedAccount(me) : undefined;
+  let vouched = (await codesPausedUntil()) !== null ? await vouchedAccount(me) : undefined;
   if (vouched === null) return paused;
   const ip = await ipKey();
-  if (!(await allow(`code:${ip}`, 900, 10)) || !(await allow(`code-day:${ip}`, 86400, 30)) || !(await allow("code:global", 60, 60))) return { ok: false, error: MSG.rate[lang] };
-  // a slot of each budget before the code is looked at (celin_hit_rate_limit counts and answers in one step)
-  const slots = vouched ? [{ key: `code-fail:acct:${vouched}`, ...VOUCHED_ALLOWANCE }] : CODE_FAIL_BUDGETS;
-  const held: (typeof slots)[number][] = [];
-  const giveBack = () => Promise.all(held.map((s) => release(s.key, s.window).catch((e) => console.error("[account] code slot", e))));
-  for (const s of slots) {
-    if (!(await allow(s.key, s.window, s.max))) {
-      await giveBack();
-      if (!vouched) await tellTeamIfPaused();
-      return paused;
+  // an address whose day is used up hears so on every try (never «a few minutes»), and its tries no longer fill the
+  // 15-minute window; a member signed in is not told to sign in
+  const ipDay = { ok: false as const, error: (me ? MSG.ipDayIn : MSG.ipDay)[lang] };
+  if (await limited(`code-day:${ip}`, 86400, 30)) return ipDay;
+  if (!(await allow(`code:${ip}`, 900, 10))) return { ok: false, error: MSG.rate[lang] };
+  if (!(await allow(`code-day:${ip}`, 86400, 30))) return ipDay;
+  if (!(await allow("code:global", 60, 60))) return { ok: false, error: MSG.rate[lang] };
+  // a slot of each budget before the code is looked at (celin_hit_rate_limit counts and answers in one step); given
+  // back only to the window it went into (takeSlot notes which one that is)
+  const allowance = (id: string) => [{ key: `code-fail:acct:${id}`, ...VOUCHED_ALLOWANCE }];
+  const held: Slot[] = [];
+  const giveBack = () => Promise.all(held.splice(0).map((s) => release(s).catch((e) => console.error("[account] code slot", e))));
+  const take = async (slots: readonly { key: string; window: number; max: number }[]) => {
+    for (const s of slots) {
+      const { allowed, slot } = await takeSlot(s.key, s.window, s.max);
+      if (!allowed) return false;
+      held.push(slot);
     }
-    held.push(s);
+    return true;
+  };
+  if (!(await take(vouched ? allowance(vouched) : CODE_FAIL_BUDGETS))) {
+    await giveBack();
+    if (!vouched) await tellTeamIfPaused();
+    // signed in, never the pause answer (it says to sign in): the account's own allowance, also when the pause begins
+    // with this very request
+    if (!me) return paused;
+    if (vouched || !(await take(allowance(me.id)))) return { ok: false, error: MSG.acctDay[lang] };
+    vouched = me.id;
   }
   const failed = async (error: string = MSG.codeBad[lang]) => {
     if (!vouched) await tellTeamIfPaused();
     return { ok: false as const, error, field: "code" };
   };
-  if (!norm) return vouched ? paused : failed();
+  // while paused, a signed-out browser's code that is not its vouched account's is answered like the pause itself (and
+  // uses its allowance); signed in, it gets the usual answers
+  const pausedFor = vouched && !me;
+  if (!norm) return pausedFor ? paused : failed();
   let row;
   try {
     row = await findCode(norm);
@@ -301,8 +332,7 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
     await giveBack();
     return { ok: false, error: MSG.db[lang] };
   }
-  // while paused, a code that is not the vouched account's is answered like the pause itself (and uses its allowance)
-  if (vouched && row && row.user_id !== vouched) return paused;
+  if (pausedFor && row && row.user_id !== vouched) return paused;
   if (!row) {
     // the first group of an older 12-digit code that is not revoked: the field sent it by itself, the member types on
     let more = false;
@@ -315,7 +345,7 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
       await giveBack();
       return { ok: false, more: true };
     }
-    return vouched ? paused : failed();
+    return pausedFor ? paused : failed();
   }
 
   if (me && me.id !== row.user_id) return failed();

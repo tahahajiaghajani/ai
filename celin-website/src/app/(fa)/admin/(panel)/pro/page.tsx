@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { requireAdminPage } from "@/lib/admin-auth";
 import { listCodes, listRequests, type CodeListRow, type RequestRow } from "@/lib/members";
-import { codeMask } from "@/lib/pro";
+import { carriedUse, codeMask } from "@/lib/pro";
 import { getSettings } from "@/lib/settings";
 import { env } from "@/lib/env";
 import { formatDate, formatPhone, num } from "@/lib/format";
@@ -201,7 +201,8 @@ function Codes({ codes, defaultDays }: { codes: CodeListRow[]; defaultDays: numb
               </span>
               <span className="text-xs text-ink-2">
                 <span className="text-muted lg:hidden">آخرین استفاده: </span>
-                {c.last_used_at ? formatDate(c.last_used_at, "fa", true) : c.redeemed_at ? formatDate(c.redeemed_at, "fa", true) : "هنوز وارد نشده"}
+                {/* a Pro code that carries the use of the code it replaced was not entered itself (carriedUse) */}
+                {c.last_used_at ? `${carriedUse(c) ? "با کد قبلی، " : ""}${formatDate(c.last_used_at, "fa", true)}` : c.redeemed_at ? formatDate(c.redeemed_at, "fa", true) : "هنوز وارد نشده"}
               </span>
               <div className="flex flex-wrap gap-2 lg:w-[272px] lg:justify-end">
                 {live && <RevealCodeButton codeId={c.id} userId={c.user_id} name={name} phone={phone} />}

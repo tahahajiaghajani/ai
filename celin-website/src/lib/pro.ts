@@ -180,13 +180,16 @@ export class NoFreeCodeError extends UserError {
 /**
  * Thrown by issueCode when another issue for the same account, at the same moment, replaced the code it had just
  * stored (two admins or tabs, an approval and «کد تازه», an automatic Pro): the newer code is the account's code, so
- * this one is neither shown nor sent. `replacedLive`: a code this issue revoked had been used — the caller still ends
- * what was opened with it (members.ts endCodeAccess).
+ * this one is neither shown nor sent. `replacedLive`: a code this issue was to replace (open when it read the numbers)
+ * had been used and is revoked now — by this issue or by the newer one — so the caller still ends what was opened with
+ * it (members.ts issueReplacing → endCodeAccess): the newer issue may not have ended it (makePro signs nobody out), and
+ * ending it twice does no harm. The panel's action draws the page again; its dialog closes and a page-level notice
+ * (ProCodeProvider) shows the message, with no button to issue again (actions/admin-members.ts).
  */
 export class CodeSupersededError extends UserError {
   readonly replacedLive: boolean;
-  constructor(replacedLive: boolean) {
-    super("در همین لحظه کد دیگری برای همین حساب صادر شد و جای این کد را گرفت؛ همان کد معتبر است و این یکی فرستاده نشد. صفحه را تازه کنید.");
+  constructor(replacedLive: boolean, message = "در همین لحظه کد دیگری برای همین حساب صادر شد و جای این کد را گرفت؛ همان کد معتبر است و این یکی فرستاده نشد.") {
+    super(message);
     this.name = "CodeSupersededError";
     this.replacedLive = replacedLive;
   }
@@ -232,12 +235,16 @@ const tombstoneGroup = (t: Tombstone): string => {
 };
 const blocksAt = (t: Tombstone, now: number) => Date.parse(t.at) > now - REUSE_AFTER_DAYS * DAY_MS;
 
-/** The stored tombstones — read straight from the database (a cached copy could miss one written a moment ago). */
-async function readTombstones(): Promise<{ list: Tombstone[]; updatedAt: string | null }> {
+/**
+ * The stored tombstones — read straight from the database (a cached copy could miss one written a moment ago).
+ * `signal`: gives up (an error) when it fires.
+ */
+async function readTombstones(signal?: AbortSignal): Promise<{ list: Tombstone[]; updatedAt: string | null }> {
   const c = db();
   if (!c) throw new Error("db_missing");
-  const { data, error } = await c.from("celin_settings").select("value, updated_at").eq("key", RETIRED_KEY).maybeSingle();
-  if (error) throw new Error(error.message);
+  const q = c.from("celin_settings").select("value, updated_at").eq("key", RETIRED_KEY);
+  const { data, error } = await (signal ? q.abortSignal(signal) : q).maybeSingle();
+  if (error) throw readError(error);
   const row = data as { value: { list?: unknown } | null; updated_at: string } | null;
   const list = row?.value?.list;
   return { list: Array.isArray(list) ? list.filter(isTombstone) : [], updatedAt: row?.updated_at ?? null };
@@ -325,16 +332,24 @@ async function takenNumbers(userId: string, now: number): Promise<{ hashes: Set<
  * still type — not revoked, or revoked less than REUSE_AFTER_DAYS ago — and no tombstone of it (or of an older code
  * it starts). takenNumbers read before the insert; a number issued to someone else after that read and revoked (or
  * its account deleted) before the insert passes the database's unique index (it only covers codes not revoked), and
- * is caught here.
+ * is caught here. Each of its two reads gives up after STILL_FREE_READ_MS (an error: the issue takes its row back), so
+ * an older issue for the account settling at the same moment knows how long to wait for it (SETTLE_MAX_MS).
  */
 async function stillFree(c: NonNullable<ReturnType<typeof db>>, norm: string, id: string, now: number): Promise<boolean> {
   const hashes = codeHashes(norm);
-  const { data, error } = await c.from(CODES).select("id, revoked_at").in("code_hash", hashes).neq("id", id);
-  if (error) throw new Error(error.message);
+  const { data, error } = await c.from(CODES).select("id, revoked_at").in("code_hash", hashes).neq("id", id).abortSignal(AbortSignal.timeout(STILL_FREE_READ_MS));
+  if (error) throw readError(error);
   const cutoff = now - REUSE_AFTER_DAYS * DAY_MS;
   if (((data ?? []) as Pick<CodeRow, "id" | "revoked_at">[]).some((r) => !r.revoked_at || Date.parse(r.revoked_at) > cutoff)) return false;
-  const { list } = await readTombstones();
+  const { list } = await readTombstones(AbortSignal.timeout(STILL_FREE_READ_MS));
   return !list.some((t) => blocksAt(t, now) && (hashes.includes(t.h) || (t.g !== undefined && hashes.includes(t.g)) || tombstoneGroup(t) === norm));
+}
+
+/** A failed read as an Error; one that gave up on its time limit is a TimeoutError (the panel words it in Persian). */
+function readError(error: { message: string }): Error {
+  const e = new Error(error.message);
+  if (/^(TimeoutError|AbortError)\b/.test(error.message)) e.name = "TimeoutError";
+  return e;
 }
 
 /**
@@ -374,20 +389,37 @@ async function retireExpired(c: NonNullable<ReturnType<typeof db>>, now: number)
  * clashes with it.
  * Two issues for one account at the same moment (two admins or tabs, an approval and «کد تازه», an automatic Pro):
  * each revokes only the codes that were open when it read the numbers or were stored before its own (created_at, then
- * id), so the newer code survives and the account is never left without one. The older issue, when it reads its code
- * back revoked, or finds a newer open code of the account already stored, throws CodeSupersededError instead of
- * returning a code that does not work (or will not in a moment).
+ * id), so the newer code survives. The older issue, when it reads its code back revoked, or finds a newer open code of
+ * the account already stored, settles it itself (the newer issue may not see its row, stored late, or may fail and take
+ * its own row back): it reads again, a little longer apart each time, while both are open, for up to SETTLE_MAX_MS —
+ * longer than the newer issue can take to fail before its revoke (its number check, stillFree); none left and its own
+ * row still works → it returns its code; a newer open code still there → it revokes its own row and watches the
+ * account's codes a little longer (SETTLE_WATCH_MS, the newer issue's take-back round trip): if no code is open by
+ * then (the newer issue took its row back as this one revoked its own), it reopens its own row and returns its code;
+ * otherwise it throws CodeSupersededError instead of returning a code that does not work (or will not in a moment). A
+ * newer issue whose revoke fails keeps its row when no code it was to replace is still open (the revoke went through
+ * after all, or the older issue settled meanwhile): its code is then the account's only one, and it goes on as issued.
+ * What is guaranteed: the account keeps a working code, unless the newer issue's database calls stall for longer than
+ * the older one waits and watches (SETTLE_MAX_MS, then SETTLE_WATCH_MS) and it takes its row back after that — with no
+ * lock in the database, some stall is always longer. Then the account has no open code (the admin issues one again).
+ * `ifNoneOpen`: issue only while the account has no open code (else CodeSupersededError, nothing stored or revoked).
+ * `replacedUse`: the newest use (redeemed_at, last_used_at) of the codes this issue replaced that were ever entered
+ * (null: none was) — makePro carries its last use onto the Pro code (members.ts carryUse). `replacedLive`: a code this
+ * issue was to replace was used — one it revoked (replacedUse), or one an older issue for the account revoked first (an
+ * older makePro, which signs nobody out) — so the caller ends what was opened with it. `replacedCarried`: that use only
+ * came with the code before it (carriedUse: the replaced Pro code itself was never entered; the admin is told so).
  */
 export async function issueCode(
   userId: string,
-  opts: { days?: number | null; requestId?: string | null; activate?: boolean; kind?: "member" | "pro" } = {},
-): Promise<{ code: string; id: string; expiresAt: string | null; replacedLive: boolean }> {
+  opts: { days?: number | null; requestId?: string | null; activate?: boolean; kind?: "member" | "pro"; ifNoneOpen?: boolean } = {},
+): Promise<{ code: string; id: string; expiresAt: string | null; replacedLive: boolean; replacedCarried: boolean; replacedUse: CodeUse | null }> {
   const c = db();
   if (!c) throw new Error("db_missing");
   const now = new Date();
   const expiresAt = opts.days && opts.days > 0 ? new Date(now.getTime() + opts.days * DAY_MS).toISOString() : null;
   await retireExpired(c, now.getTime());
   const taken = await takenNumbers(userId, now.getTime());
+  if (opts.ifNoneOpen && taken.mine.length) throw new CodeSupersededError(false);
   // random numbers, each looked at once, at most ISSUE_TRIES draws in all (inserts that hit 23505 included)
   const tried = new Set<string>();
   let draws = 0;
@@ -452,28 +484,165 @@ export async function issueCode(
     .is("revoked_at", null)
     .neq("id", issued.id)
     .or(older)
-    .select("redeemed_at, last_used_at");
+    .select("id, redeemed_at, last_used_at, created_at");
+  let replacedUse: CodeUse | null;
+  let replacedLive: boolean;
+  let replacedCarried: boolean;
   if (revokeError) {
-    // the new code is taken back, so the account keeps exactly the code it had
-    await takeBack(c, issued.id);
-    throw new Error(revokeError.message);
+    const left = await stillToReplace(c, userId, issued.id, older, taken.mine);
+    if (!left || left.open) {
+      // the new code is taken back, so the account keeps exactly the code it had
+      await takeBack(c, issued.id);
+      throw new Error(revokeError.message);
+    }
+    // none of them is open any more: the revoke went through after all (its answer was lost), or an older issue for
+    // the account settled meanwhile and revoked its own row — taking this one back now would leave the account without
+    // a code that works. A code that was open when the numbers were read and is revoked now was replaced here, or by
+    // that older issue (which ends what it opened too: ending it twice does no harm)
+    replacedUse = left.use;
+    replacedLive = replacedUse !== null;
+    replacedCarried = left.carried;
+  } else {
+    const rows = (replaced ?? []) as Pick<CodeRow, "id" | "redeemed_at" | "last_used_at" | "created_at">[];
+    replacedUse = lastUse(rows);
+    replacedLive = replacedUse !== null;
+    replacedCarried = onlyCarried(rows);
+    if (!replacedLive) {
+      // a code it was to replace that an older issue for the account revoked first (makePro, which signs nobody out and
+      // ends what that code opened only once it finds itself replaced): replaced all the same, so a use of it counts here
+      // too and the admin is told of the sign-out (ending it twice does no harm). Not carried on (replacedUse): the
+      // older issue ends it
+      const other = await revokedAmong(c, taken.mine.filter((id) => !rows.some((r) => r.id === id)));
+      replacedLive = wasUsed(other);
+      replacedCarried = onlyCarried(other);
+    }
   }
-  const replacedLive = wasUsed((replaced ?? []) as Pick<CodeRow, "redeemed_at" | "last_used_at">[]);
+  const done = { code: issued.code, id: issued.id, expiresAt, replacedLive, replacedCarried, replacedUse };
   // a newer issue for the account at the same moment may already have replaced this code, or stored its own and be
   // about to: then this one is not handed out (it would stop working a moment later)
-  const { data: after, error: readError } = await c.from(CODES).select("id, created_at, revoked_at").eq("user_id", userId).or(`id.eq.${issued.id},revoked_at.is.null`);
-  if (readError) console.error("[pro] a new code could not be read back", readError.message);
-  else {
-    const rows = (after ?? []) as Pick<CodeRow, "id" | "created_at" | "revoked_at">[];
-    const own = rows.find((r) => r.id === issued.id);
-    if (!own) throw new UserError("این حساب در همین لحظه حذف شد؛ کدی صادر نشد.");
-    if (own.revoked_at || rows.some((r) => r.id !== issued.id && !r.revoked_at && storedAfter(r, own))) throw new CodeSupersededError(replacedLive);
+  let seen = await readBack(c, userId, issued.id);
+  if (seen && (!seen.ownOpen || seen.newerOpen)) {
+    // settled here, not left to the newer issue: it may not see this row (stored late) or fail and take its own back
+    const since = Date.now();
+    for (let i = 0; seen.ownOpen && seen.newerOpen && Date.now() - since < SETTLE_MAX_MS; i++) {
+      await pause(SETTLE_PAUSES_MS[Math.min(i, SETTLE_PAUSES_MS.length - 1)]);
+      seen = (await readBack(c, userId, issued.id)) ?? seen;
+    }
+    // no newer code is left open (that issue failed and took its row back) and this one still works: it is the code
+    if (seen.ownOpen && !seen.newerOpen) return done;
+    // the newer code stays the account's: this one, never shown or sent, must not stay open beside it — unless that
+    // issue takes its row back just as this one steps aside (stepAside)
+    if (seen.ownOpen && (await stepAside(c, userId, issued.id))) return done;
+    // the codes this issue was to replace were replaced all the same — here or by the newer issue: one of them that was
+    // used still ends what was opened with it (members.ts issueReplacing; the newer issue may have ended it too, or may
+    // be makePro, which signs nobody out: ending it twice does no harm)
+    throw new CodeSupersededError(replacedLive || wasUsed(await revokedAmong(c, taken.mine)));
   }
-  return { code: issued.code, id: issued.id, expiresAt, replacedLive };
+  return done;
+}
+
+/** How long each read of stillFree may take before it gives up. */
+const STILL_FREE_READ_MS = 3000;
+/**
+ * How long an older issue that finds a newer open code waits for that issue's outcome (issueCode): longer than the
+ * newer issue's two stillFree reads can take, the only steps after its insert that end in taking its row back however
+ * this one settles. The pauses between its reads grow to the last one given here.
+ */
+const SETTLE_MAX_MS = 2 * STILL_FREE_READ_MS + 1500;
+const SETTLE_PAUSES_MS = [150, 300, 600, 1000];
+/**
+ * After an older issue revoked its own row (stepAside): the pauses before each look at the account's open codes — about
+ * two round trips of the newer issue's take-back (a delete, then a revoke if that fails), which may follow its look at
+ * this row a moment before this one was revoked.
+ */
+const SETTLE_WATCH_MS = [100, 250, 500, 1000];
+
+const pause = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
+
+/**
+ * The older of two issues for an account, whose wait ended with the newer code still open: its own row is revoked, then
+ * the account's codes are watched for SETTLE_WATCH_MS. The newer issue may take its row back right then (its failed
+ * revoke saw this row still open a moment earlier): with no code open, this row is reopened — only while it is revoked
+ * with the very time written here — and is the account's code (true), unless a newer code was stored meanwhile (then it
+ * is revoked again). False: the newer code is the account's, or this row was revoked by someone else.
+ */
+async function stepAside(c: NonNullable<ReturnType<typeof db>>, userId: string, id: string): Promise<boolean> {
+  const at = new Date().toISOString();
+  const { data, error } = await c.from(CODES).update({ revoked_at: at }).eq("id", id).is("revoked_at", null).select("id");
+  if (error) {
+    console.error("[pro] a superseded code could not be revoked", error.message);
+    return false;
+  }
+  if (!(data as unknown[] | null)?.length) return false;
+  for (const ms of SETTLE_WATCH_MS) {
+    await pause(ms);
+    const { data: open, error: e } = await c.from(CODES).select("id").eq("user_id", userId).is("revoked_at", null).limit(1);
+    if (e) {
+      console.error("[pro] the account's codes could not be read", e.message);
+      continue;
+    }
+    if ((open as unknown[] | null)?.length) continue;
+    const { data: back, error: be } = await c.from(CODES).update({ revoked_at: null }).eq("id", id).eq("revoked_at", at).select("id");
+    if (be || !(back as unknown[] | null)?.length) {
+      if (be) console.error("[pro] a code could not be reopened", be.message);
+      return false;
+    }
+    // a third issue may have stored its code between that look and the reopening: then that one is the account's
+    const seen = await readBack(c, userId, id);
+    if (!seen?.newerOpen) return true;
+    await c.from(CODES).update({ revoked_at: new Date().toISOString() }).eq("id", id).is("revoked_at", null);
+    return false;
+  }
+  return false;
+}
+
+/** Those of the codes `ids` (open when an issue read the numbers) that are revoked now; none when they cannot be read (logged). */
+async function revokedAmong(c: NonNullable<ReturnType<typeof db>>, ids: string[]): Promise<Pick<CodeRow, "redeemed_at" | "last_used_at" | "created_at">[]> {
+  if (!ids.length) return [];
+  const { data, error } = await c.from(CODES).select("id, revoked_at, redeemed_at, last_used_at, created_at").in("id", ids);
+  if (error) {
+    console.error("[pro] the codes an issue replaced could not be read", error.message);
+    return [];
+  }
+  return ((data ?? []) as Pick<CodeRow, "revoked_at" | "redeemed_at" | "last_used_at" | "created_at">[]).filter((r) => r.revoked_at);
+}
+
+/**
+ * After a failed revoke (issueCode): the account's codes it was to replace — open when the numbers were read (`mine`),
+ * or stored before the new row (`older`) — as they are now: whether one is still open, and the newest use of those open
+ * then that were ever used (`use`, now that they are revoked; `carried`: only a use carried from the code before them).
+ * Null when they cannot be read.
+ */
+async function stillToReplace(c: NonNullable<ReturnType<typeof db>>, userId: string, id: string, older: string, mine: string[]): Promise<{ open: boolean; use: CodeUse | null; carried: boolean } | null> {
+  const { data, error } = await c.from(CODES).select("id, revoked_at, redeemed_at, last_used_at, created_at").eq("user_id", userId).neq("id", id).or(older);
+  if (error) {
+    console.error("[pro] the codes a new one replaces could not be read", error.message);
+    return null;
+  }
+  const rows = (data ?? []) as Pick<CodeRow, "id" | "revoked_at" | "redeemed_at" | "last_used_at" | "created_at">[];
+  const replaced = rows.filter((r) => mine.includes(r.id));
+  return { open: rows.some((r) => !r.revoked_at), use: lastUse(replaced), carried: onlyCarried(replaced) };
+}
+
+/**
+ * The account's codes as an issue reads them back: whether its own row `id` is still open, and whether a newer open
+ * code of the account is stored. Null when they cannot be read (logged); throws when the row is gone (the account was
+ * deleted meanwhile).
+ */
+async function readBack(c: NonNullable<ReturnType<typeof db>>, userId: string, id: string): Promise<{ ownOpen: boolean; newerOpen: boolean } | null> {
+  const { data, error } = await c.from(CODES).select("id, created_at, revoked_at").eq("user_id", userId).or(`id.eq.${id},revoked_at.is.null`);
+  if (error) {
+    console.error("[pro] a new code could not be read back", error.message);
+    return null;
+  }
+  const rows = (data ?? []) as Pick<CodeRow, "id" | "created_at" | "revoked_at">[];
+  const own = rows.find((r) => r.id === id);
+  if (!own) throw new UserError("این حساب در همین لحظه حذف شد؛ کدی صادر نشد.");
+  return { ownOpen: !own.revoked_at, newerOpen: rows.some((r) => r.id !== id && !r.revoked_at && storedAfter(r, own)) };
 }
 
 /** Whether row `a` was stored after row `b`: created_at to the microsecond (Date.parse keeps milliseconds only), then id. */
-function storedAfter(a: Pick<CodeRow, "id" | "created_at">, b: Pick<CodeRow, "id" | "created_at">): boolean {
+export function storedAfter(a: Pick<CodeRow, "id" | "created_at">, b: Pick<CodeRow, "id" | "created_at">): boolean {
   const micros = (t: string) => Date.parse(t) * 1000 + Number(((/\.(\d+)/.exec(t)?.[1] ?? "") + "000000").slice(3, 6));
   const d = micros(a.created_at) - micros(b.created_at);
   return d > 0 || (d === 0 && a.id > b.id);
@@ -535,6 +704,41 @@ export async function findCode(input: string): Promise<CodeRow | null> {
 /** Whether any of these codes was ever entered (so a session or a code-made password may hang on it). */
 export function wasUsed(rows: Pick<CodeRow, "redeemed_at" | "last_used_at">[]): boolean {
   return rows.some((r) => Boolean(r.redeemed_at || r.last_used_at));
+}
+
+/** When a code was first entered and last used (both set, as touchCode writes them). */
+export interface CodeUse {
+  redeemed_at: string;
+  last_used_at: string;
+}
+
+/** The newest use among these codes (each stamp the latest of them, compared as times), null when none was ever entered. */
+export function lastUse(rows: Pick<CodeRow, "redeemed_at" | "last_used_at">[]): CodeUse | null {
+  const latest = (a: string, b: string) => (Date.parse(b) > Date.parse(a) ? b : a);
+  let use: CodeUse | null = null;
+  for (const r of rows) {
+    const first = r.redeemed_at ?? r.last_used_at;
+    const last = r.last_used_at ?? r.redeemed_at;
+    if (!first || !last) continue;
+    use = use ? { redeemed_at: latest(use.redeemed_at, first), last_used_at: latest(use.last_used_at, last) } : { redeemed_at: first, last_used_at: last };
+  }
+  return use;
+}
+
+/**
+ * Whether a code's use came with the code it replaced (makePro carries a used code's last use onto the new Pro code as
+ * its last_used_at, never as redeemed_at — members.ts carryUse) and this code itself was not entered since: never
+ * entered (touchCode sets redeemed_at), and its last use is older than the code. Such a code reads as issued, not as an
+ * active membership (codeState); the panel says the member signed in earlier with the code before it.
+ */
+export function carriedUse(c: Pick<CodeRow, "redeemed_at" | "last_used_at" | "created_at">): boolean {
+  return !c.redeemed_at && Boolean(c.last_used_at) && Date.parse(c.last_used_at!) < Date.parse(c.created_at);
+}
+
+/** Whether these codes were used and every use among them came with a code before them (carriedUse): none was entered itself. */
+export function onlyCarried(rows: Pick<CodeRow, "redeemed_at" | "last_used_at" | "created_at">[]): boolean {
+  const used = rows.filter((r) => r.redeemed_at || r.last_used_at);
+  return used.length > 0 && used.every(carriedUse);
 }
 
 /** Thrown by touchCode when the code was revoked (or replaced) between the lookup and its use. */

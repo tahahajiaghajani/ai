@@ -101,7 +101,8 @@ export default async function UserPage({ params }: { params: Promise<{ id: strin
               </div>
               <div className="mt-3 divide-y divide-line border-t border-line">
                 <Row label="اعتبار">{m.pro.state === "none" ? "—" : m.pro.expires_at ? `تا ${formatDate(m.pro.expires_at, "fa")}` : "بدون انقضا"}</Row>
-                {m.pro.state === "issued" && <Row label="وضعیت">عضو هنوز کد را وارد نکرده است.</Row>}
+                {/* a code that carries the use of the code before it (a Pro upgrade, carriedUse) was not entered itself */}
+                {m.pro.state === "issued" && <Row label="وضعیت">{m.pro.carried ? "عضو این کد را هنوز وارد نکرده است؛ پیش‌تر با کد قبلی وارد شده بود." : "عضو هنوز کد را وارد نکرده است."}</Row>}
               </div>
               {m.pending_request && (
                 <Link href="/admin/pro" className="mt-3 flex items-center justify-between gap-3 border border-warning/30 bg-warning-soft px-3 py-2.5 text-xs text-warning">
@@ -119,6 +120,7 @@ export default async function UserPage({ params }: { params: Promise<{ id: strin
                   phone={m.phone}
                   defaultDays={defaultDays}
                   replaces={Boolean(open)}
+                  pro={m.level === "pro"}
                   variant={open ? "secondary" : "gold"}
                   label={open ? "کد تازه" : "صدور کد عضویت"}
                 />

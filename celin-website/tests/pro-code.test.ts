@@ -19,6 +19,8 @@ const h = vi.hoisted(() => ({
   sms: [] as string[],
   /** the team's chat is down */
   notifyFails: false,
+  /** how many times a Server Action asked for the page to be drawn again (next/cache refresh) */
+  refreshes: 0,
   /** per request (AsyncLocalStorage): its own headers and cookie jar, for requests sent side by side */
   als: null as null | { getStore(): { headers: Record<string, string>; jar: unknown } | undefined; run<T>(store: { headers: Record<string, string>; jar: unknown }, f: () => T): T },
 }));
@@ -34,7 +36,7 @@ vi.mock("next/headers", async () => {
   h.als = new AsyncLocalStorage();
   return { cookies: async () => h.als!.getStore()?.jar ?? h.jar, headers: async () => new Headers(h.als!.getStore()?.headers ?? h.headers) };
 });
-vi.mock("next/cache", () => ({ unstable_cache: <T>(fn: T) => fn, revalidatePath: () => undefined, revalidateTag: () => undefined, refresh: () => undefined }));
+vi.mock("next/cache", () => ({ unstable_cache: <T>(fn: T) => fn, revalidatePath: () => undefined, revalidateTag: () => undefined, refresh: () => void h.refreshes++ }));
 vi.mock("next/server", () => ({ after: (f: () => unknown) => void h.later.push(f) }));
 vi.mock("@/lib/notify", () => ({
   notifyTeam: async (text: string) => {
@@ -92,6 +94,7 @@ beforeEach(() => {
   h.notes = [];
   h.sms = [];
   h.notifyFails = false;
+  h.refreshes = 0;
   fake.columns.celin_users = USERS_COLS;
   // created_at defaults to now(), as in the database: the start of the inserting transaction, so a row stored after
   // another one was written has a later time (microseconds there; here one millisecond on, at least)
@@ -419,6 +422,19 @@ describe("two issues for one account at the same moment", () => {
     return done;
   }
 
+  /**
+   * Each time an issue reads its code back, the clock (Date only) moves on `ms`: an older issue that waits for a newer
+   * one's outcome reaches its limit after a read or two instead of seconds later.
+   */
+  function hurrySettle(ms = 4000) {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const inner = fake.hold;
+    fake.hold = (q) => {
+      if (q.table === "celin_pro_codes" && q.op === "select" && q.cols === "id, created_at, revoked_at") vi.setSystemTime(new Date(Date.now() + ms));
+      return inner?.(q);
+    };
+  }
+
   it("leave exactly one working code, the newer; the older issue says so instead of handing out a dead code", async () => {
     for (let round = 0; round < 8; round++) {
       const u = member(`091211103${round}0`);
@@ -448,14 +464,201 @@ describe("two issues for one account at the same moment", () => {
       () => undefined,
       () => undefined,
     );
-    // the second issue's revoke waits until the first issue has answered
+    // the second issue's revoke waits until the first issue has answered (which waits for the second one's outcome as
+    // long as it may)
     let revokes = 0;
     fake.hold = (q) => (q.table === "celin_pro_codes" && q.op === "update" && (q.values as Record<string, unknown>)?.revoked_at && ++revokes === 2 ? firstDone : undefined);
+    hurrySettle();
     const second = pro.issueCode(u.id, { days: 30 });
     await expect(first).rejects.toMatchObject({ name: "CodeSupersededError" });
     expect(await second).toMatchObject({ code: "6040" });
     expect(open(u.id).map((r) => r.hint)).toEqual(["40"]);
   });
+
+  it("an older issue whose row was stored only after the newer issue had finished (so it never revoked it) takes its own row back and says so", async () => {
+    const u = member("09121110315");
+    const old = stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    // the older issue's insert waits (on the unique index, say) until the newer issue has run to its end; its row keeps
+    // the time its own transaction began, before the newer one's
+    const begun = new Date(Date.now() - 50).toISOString();
+    const defaults = fake.defaults.celin_pro_codes;
+    let newer: Promise<{ code: string }> | null = null;
+    fake.hold = (q) => {
+      if (newer || q.table !== "celin_pro_codes" || q.op !== "insert") return undefined;
+      newer = pro.issueCode(u.id, { days: 30 });
+      return newer.then(() => void (fake.defaults.celin_pro_codes = () => ({ created_at: begun })));
+    };
+    // nothing changes while the older issue waits: it waits as long as it may, then settles
+    hurrySettle();
+    const older = pro.issueCode(u.id, { days: 30 });
+    await expect(older).rejects.toMatchObject({ name: "CodeSupersededError" });
+    fake.defaults.celin_pro_codes = defaults;
+    expect(await newer!).toMatchObject({ code: "6040" });
+    // one working code, the one that was handed out; the other one was never shown, and it does not work either
+    expect(open(u.id).map((r) => r.hint)).toEqual(["40"]);
+    expect(old.revoked_at).not.toBeNull();
+    const { enterCode } = await import("@/app/actions/account");
+    expect(await enterCode({ code: "5930", lang: "en" })).toMatchObject({ ok: false, field: "code" });
+  });
+
+  it("an older issue whose newer one failed and took its row back hands out its own code: the account keeps a code that works", async () => {
+    const u = member("09121110316");
+    const old = stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    let newer: Promise<unknown> | null = null;
+    let revokes = 0;
+    const from = fake.from.bind(fake);
+    fake.hold = (q) => {
+      // the older issue reads its code back once the newer one has stored its row
+      if (!newer && q.table === "celin_pro_codes" && q.op === "select" && q.cols === "id, created_at, revoked_at") {
+        newer = pro.issueCode(u.id, { days: 30 }).catch((e: Error) => e);
+        return new Promise((ok) => {
+          const wait = () => (fake.table("celin_pro_codes").some((r) => r.hint === "40") ? ok(undefined) : setTimeout(wait, 1));
+          wait();
+        });
+      }
+      return undefined;
+    };
+    // the newer issue's revoke (the second one) fails a moment later: it takes its row back
+    fake.from = ((name: string) => {
+      const q = from(name);
+      if (name !== "celin_pro_codes") return q;
+      const update = q.update.bind(q);
+      q.update = ((v: Record<string, unknown>) => {
+        if (!v.revoked_at || ++revokes !== 2) return update(v);
+        const failing: Record<string, unknown> = new Proxy({}, { get: (_, k) => (k === "select" ? () => new Promise((ok) => setTimeout(() => ok({ data: null, error: { message: "connection lost" } }), 20)) : () => failing) });
+        return failing as never;
+      }) as typeof q.update;
+      return q;
+    }) as typeof fake.from;
+    const r = await pro.issueCode(u.id, { days: 30 });
+    expect(r).toMatchObject({ code: "5930" });
+    expect(await newer!).toMatchObject({ message: "connection lost" });
+    expect(open(u.id).map((x) => x.hint)).toEqual(["30"]);
+    expect(old.revoked_at).not.toBeNull();
+  });
+
+  /**
+   * The newer issue's revoke (the `nth` revoke step) fails after `delayMs` — or, with `whenDone`, once that settles — and,
+   * with `goesThrough`, only its answer is lost: the rows are revoked all the same.
+   */
+  function failRevoke(nth: number, opts: { delayMs?: number; whenDone?: Promise<unknown>; goesThrough?: boolean } = {}) {
+    let revokes = 0;
+    const from = fake.from.bind(fake);
+    fake.from = ((name: string) => {
+      const q = from(name);
+      if (name !== "celin_pro_codes") return q;
+      const update = q.update.bind(q);
+      q.update = ((v: Record<string, unknown>) => {
+        if (!v.revoked_at || ++revokes !== nth) return update(v);
+        const real = update(v) as unknown as Record<string, (...a: unknown[]) => unknown>;
+        const lost = { data: null, error: { message: "connection lost" } };
+        const chain: Record<string, unknown> = new Proxy(
+          {},
+          {
+            get: (_, k) =>
+              k === "select"
+                ? async (cols: string) => {
+                    await (opts.whenDone ?? new Promise((ok) => setTimeout(ok, opts.delayMs ?? 0)));
+                    if (opts.goesThrough) await (real.select(cols) as Promise<unknown>);
+                    return lost;
+                  }
+                : (...a: unknown[]) => {
+                    real[k as string](...a);
+                    return chain;
+                  },
+          },
+        );
+        return chain as never;
+      }) as typeof q.update;
+      return q;
+    }) as typeof fake.from;
+  }
+
+  /** Starts the newer issue once the older one reads its code back, and lets the older one read on once the newer row is stored. */
+  function newerAtReadBack(u: { id: string }) {
+    const box: { newer: Promise<unknown> | null } = { newer: null };
+    fake.hold = (q) => {
+      if (!box.newer && q.table === "celin_pro_codes" && q.op === "select" && q.cols === "id, created_at, revoked_at") {
+        box.newer = pro.issueCode(u.id, { days: 30 }).catch((e: Error) => e);
+        return new Promise((ok) => {
+          const wait = () => (fake.table("celin_pro_codes").some((r) => r.hint === "40") ? ok(undefined) : setTimeout(wait, 1));
+          wait();
+        });
+      }
+      return undefined;
+    };
+    return box;
+  }
+
+  it("an older issue waits for the newer one's outcome, so a newer revoke that fails a second later still leaves the older code working", async () => {
+    const u = member("09121110319");
+    const old = stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    const box = newerAtReadBack(u);
+    failRevoke(2, { delayMs: 1200 });
+    const r = await pro.issueCode(u.id, { days: 30 });
+    expect(r).toMatchObject({ code: "5930", replacedLive: true });
+    expect(await box.newer).toMatchObject({ message: "connection lost" });
+    expect(open(u.id).map((x) => x.hint)).toEqual(["30"]);
+    expect(old.revoked_at).not.toBeNull();
+  });
+
+  it("a newer issue whose revoke fails after the older one stopped waiting keeps its code, so the account keeps a code that works", async () => {
+    const u = member("09121110320");
+    const old = stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    const box = newerAtReadBack(u);
+    hurrySettle();
+    let olderDone!: () => void;
+    const settled = new Promise<void>((ok) => (olderDone = ok));
+    failRevoke(2, { whenDone: settled });
+    const older = pro.issueCode(u.id, { days: 30 });
+    await expect(older).rejects.toMatchObject({ name: "CodeSupersededError", replacedLive: true });
+    olderDone();
+    // the older issue revoked its own row; taking the newer one back now would leave no code: it is the account's code
+    expect(await box.newer).toMatchObject({ code: "6040", replacedLive: false });
+    expect(open(u.id).map((x) => x.hint)).toEqual(["40"]);
+    expect(old.revoked_at).not.toBeNull();
+    const { enterCode } = await import("@/app/actions/account");
+    expect(await enterCode({ code: "6040", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+  });
+
+  it("a revoke whose answer is lost though it went through does not take the new code back (and still knows a used code was replaced)", async () => {
+    await asAdmin();
+    const { issueForMember } = await import("@/lib/members");
+    const u = member("09121110321", { session_version: 4 });
+    const old = stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930");
+    failRevoke(1, { goesThrough: true });
+    expect(await issueForMember(u.id, 30)).toMatchObject({ code: "5930", ended: true });
+    expect(open(u.id).map((x) => x.hint)).toEqual(["30"]);
+    expect(old.revoked_at).not.toBeNull();
+    expect(u.session_version).toBe(5);
+  });
+
+  it("the number check gives up on its time limit, so a newer issue's outcome is known in time; the panel says the service did not answer", async () => {
+    await asAdmin();
+    const { adminIssueCode } = await import("@/app/actions/admin-members");
+    const u = member("09121110322");
+    const old = stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930");
+    // stillFree's read of the number's other rows never answers
+    fake.hold = (q) => (q.table === "celin_pro_codes" && q.op === "select" && q.cols === "id, revoked_at" ? new Promise(() => undefined) : undefined);
+    const started = Date.now();
+    expect(await adminIssueCode({ userId: u.id, days: 30 })).toEqual({ ok: false, error: "سرویس در زمان مقرر پاسخ نداد؛ کمی بعد دوباره امتحان کنید." });
+    expect(Date.now() - started).toBeLessThan(4500);
+    // the new row was taken back: the account keeps exactly the code it had
+    expect(open(u.id).map((x) => x.id)).toEqual([old.id]);
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const src = readFileSync(path.resolve(__dirname, "../src/lib/pro.ts"), "utf8");
+    // the older issue waits longer than those two reads can take
+    expect(src).toContain("const STILL_FREE_READ_MS = 3000;");
+    expect(src).toContain("const SETTLE_MAX_MS = 2 * STILL_FREE_READ_MS + 1500;");
+    expect(src.match(/abortSignal\(AbortSignal\.timeout\(STILL_FREE_READ_MS\)\)|readTombstones\(AbortSignal\.timeout\(STILL_FREE_READ_MS\)\)/g)).toHaveLength(2);
+  }, 10_000);
 
   it("«کد تازه» while an approval is issuing: the newer code works, the request stays approved, and the used code's sessions end", async () => {
     await asAdmin();
@@ -499,26 +702,655 @@ describe("two issues for one account at the same moment", () => {
     draws("5930", "6040");
     // makePro stores its Pro code; the admin's «کد تازه» (which now sees the account as Pro) runs to its end first
     const other = holdFirstRevoke(() => issueForMember(u.id));
-    expect(await setMemberPro(u.id, true)).toEqual({ changed: true });
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
     expect(other.value).toMatchObject({ code: "6040", pro: true });
     expect((u as Record<string, unknown>).pro_at).not.toBeNull();
+    const live = open(u.id);
+    expect(live.map((r) => [r.hint, r.kind])).toEqual([["40", "pro"]]);
+    // the Pro message carries the Pro code «کد تازه» has just sent, and says so
+    const msg = (fake.table("celin_messages") as { user_id: string; title_fa: string; body_fa: string }[]).find((m) => m.user_id === u.id && m.title_fa === "حساب شما Pro شد")!;
+    expect(msg.body_fa).toContain(`کد Pro شما: {{pro-code:${live[0].id}}}\nاین همان کدی است که همین الان برایتان فرستاده شد`);
+    expect(msg.body_fa).not.toContain("کد عضویت قبلی دیگر کار نمی‌کند");
+  });
+
+  it("Pro whose issue revoked the used code just before «کد تازه» replaced it: what that code opened ends, as «کد تازه» would have ended it", async () => {
+    await asAdmin();
+    fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
+    const { issueForMember, setMemberPro } = await import("@/lib/members");
+    // the leaked code signed a browser in, which set a password from that session
+    const u = member("09121110323", { pro_at: null, pro_by: "", pro_off_at: null, session_version: 2, password_hash: "scrypt$x", password_from_code: true });
+    stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    // makePro revokes the used code first; when it reads its own code back, the admin's «کد تازه» (which sees the
+    // account as Pro) runs to its end: it replaces only makePro's code, never used, so on its own it would end nothing
+    let other: Promise<{ ended: boolean }> | null = null;
+    fake.hold = (q) => {
+      if (other || q.table !== "celin_pro_codes" || q.op !== "select" || q.cols !== "id, created_at, revoked_at") return undefined;
+      other = issueForMember(u.id);
+      return other.then(() => undefined);
+    };
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
+    expect(await other!).toMatchObject({ code: "6040", pro: true, ended: false });
+    expect(u.session_version).toBe(3);
+    expect(u.password_hash).toBeNull();
+    expect(u.password_from_code).toBe(false);
     expect(open(u.id).map((r) => [r.hint, r.kind])).toEqual([["40", "pro"]]);
   });
 
-  it("Pro at the same moment as a membership code: Pro is taken back, the membership code works", async () => {
+  /** An account whose code P was used: the leaked code signed a browser in, which set a password from that session. */
+  function leaked(phone: string, code = "2345") {
+    fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
+    const u = member(phone, { pro_at: null, pro_by: "", pro_off_at: null, session_version: 2, password_hash: "scrypt$x", password_from_code: true });
+    const used = stored(code, { user_id: u.id, redeemed_at: ago(9), last_used_at: ago(3), created_at: ago(30) });
+    return { u, used };
+  }
+  /** what that code opened is still open (no sign-out, the code-made password kept) */
+  const stillOpen = (u: Record<string, unknown>) => expect([u.session_version, u.password_hash, u.password_from_code]).toEqual([2, "scrypt$x", true]);
+  /** what that code opened has ended once (every session signed out, the code-made password removed) */
+  const ended = (u: Record<string, unknown>, times = 1) => expect([u.session_version, u.password_hash, u.password_from_code]).toEqual([2 + times, null, false]);
+
+  it("Pro, then «کد تازه»: the Pro code carries the use of the code it replaced (nobody is signed out by Pro), so «کد تازه» still ends what that code opened", async () => {
+    await asAdmin();
+    const { issueForMember, listMembers, listCodes, setMemberPro } = await import("@/lib/members");
+    const { u, used } = leaked("09121110326");
+    draws("5930", "6040");
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
+    stillOpen(u);
+    const [proCode] = open(u.id);
+    expect([proCode.hint, proCode.kind]).toEqual(["30", "pro"]);
+    // the use it carries is the replaced code's last use, older than the Pro code itself — never as an entry of it
+    // (redeemed_at): the Pro code reads as issued, not as a membership someone entered
+    expect([proCode.redeemed_at, proCode.last_used_at]).toEqual([null, used.last_used_at]);
+    expect(pro.codeState(proCode as { expires_at: null; redeemed_at: null; revoked_at: null })).toBe("issued");
+    // the panel does not say the Pro code was entered: its use came with the code before
+    expect(pro.carriedUse(proCode as { redeemed_at: null; last_used_at: string; created_at: string })).toBe(true);
+    expect((await listMembers())!.find((m) => m.id === u.id)!.pro).toMatchObject({ state: "issued", carried: true });
+    expect(pro.carriedUse((await listCodes())!.find((c) => c.id === proCode.id)!)).toBe(true);
+    expect(await issueForMember(u.id)).toMatchObject({ code: "6040", pro: true, ended: true, carried: true, passwordCleared: true });
+    ended(u);
+    // a code entered for real (touchCode writes both stamps) is no longer «with the code before»
+    const now = new Date().toISOString();
+    expect(pro.carriedUse({ redeemed_at: now, last_used_at: now, created_at: proCode.created_at as string })).toBe(false);
+  });
+
+  it("Pro, then «باطل کردن» of the Pro code, or an approval: what the replaced used code opened ends", async () => {
+    await asAdmin();
+    const { approveRequest, revokeMemberCode, setMemberPro } = await import("@/lib/members");
+    const a = leaked("09121110327");
+    draws("5930");
+    await setMemberPro(a.u.id, true);
+    stillOpen(a.u);
+    expect(await revokeMemberCode(open(a.u.id)[0].id as string)).toEqual({ ended: true, passwordCleared: true, pro: true, active: false, carried: true, already: false });
+    ended(a.u);
+    const b = leaked("09121110328", "3456");
+    draws("6040", "7150");
+    await setMemberPro(b.u.id, true);
+    stillOpen(b.u);
+    const req = { id: crypto.randomUUID(), user_id: b.u.id, business: "Shop", city: "", instagram: "", kind: "retail", note: "", status: "pending", reply: "", created_at: ago(1), decided_at: null };
+    fake.table("celin_pro_requests").push(req);
+    expect(await approveRequest(req.id, 30)).toMatchObject({ code: "7150" });
+    ended(b.u);
+  });
+
+  it("Pro whose code is replaced before it could carry the use: what the used code opened ends at once", async () => {
+    await asAdmin();
+    const { issueForMember, setMemberPro } = await import("@/lib/members");
+    const { u } = leaked("09121110329");
+    draws("5930", "6040");
+    // «کد تازه» replaces the Pro code right after it was issued, before makePro writes the use onto it
+    let other: Promise<{ ended: boolean }> | null = null;
+    fake.hold = (q) => {
+      if (other || q.table !== "celin_pro_codes" || q.op !== "update" || !(q.values as Record<string, unknown>)?.last_used_at) return undefined;
+      other = issueForMember(u.id);
+      return other.then(() => undefined);
+    };
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
+    expect(await other!).toMatchObject({ code: "6040", ended: false });
+    ended(u);
+  });
+
+  it("«کد تازه» whose code a Pro upgrade at the same moment replaced (Pro the newer issue): what the used code opened still ends", async () => {
+    await asAdmin();
+    const { issueForMember, setMemberPro } = await import("@/lib/members");
+    const { u, used } = leaked("09121110330");
+    draws("5930", "6040");
+    // «کد تازه» stores its code; the Pro upgrade runs to its end before «کد تازه» revokes anything: it revokes the used
+    // code and the «کد تازه» row, and signs nobody out
+    const other = holdFirstRevoke(() => setMemberPro(u.id, true));
+    await expect(issueForMember(u.id, 30)).rejects.toMatchObject({ name: "CodeSupersededError", replacedLive: true });
+    expect(other.value).toEqual({ changed: true, sent: "pro" });
+    expect(used.revoked_at).not.toBeNull();
+    expect(open(u.id).map((r) => [r.hint, r.kind])).toEqual([["40", "pro"]]);
+    ended(u);
+  });
+
+  it("an approval whose code a Pro upgrade at the same moment replaced: what the used code opened still ends, and the request stays approved", async () => {
+    await asAdmin();
+    const { approveRequest, setMemberPro } = await import("@/lib/members");
+    const { u } = leaked("09121110331");
+    const req = { id: crypto.randomUUID(), user_id: u.id, business: "Shop", city: "", instagram: "", kind: "retail", note: "", status: "pending", reply: "", created_at: ago(1), decided_at: null };
+    fake.table("celin_pro_requests").push(req);
+    draws("5930", "6040");
+    const other = holdFirstRevoke(() => setMemberPro(u.id, true));
+    await expect(approveRequest(req.id, 30)).rejects.toThrow(/^درخواست تأیید شد، اما در همین لحظه کد دیگری برای همین حساب صادر شد/);
+    expect(other.value).toEqual({ changed: true, sent: "pro" });
+    expect(req.status).toBe("approved");
+    expect(open(u.id).map((r) => [r.hint, r.kind])).toEqual([["40", "pro"]]);
+    ended(u);
+  });
+
+  it("Pro, then «برداشتن Pro»: the carried use is no membership — no prices until the code is entered, for a lapsed member either — and «کد تازه» still ends what the used code opened", async () => {
+    await asAdmin();
+    const { issueForMember, listMembers, setMemberPro } = await import("@/lib/members");
+    const { u } = leaked("09121110334");
+    expect(await pro.proStatus(u.id)).toMatchObject({ active: true, level: "member" });
+    draws("5930", "6040");
+    await setMemberPro(u.id, true);
+    expect(await setMemberPro(u.id, false)).toEqual({ changed: true, left: "issued" });
+    // the Pro code now works as a membership code — once entered: the session the used code opened (never the Pro
+    // code) sees no prices, and the panel shows no membership
+    expect(await pro.proStatus(u.id)).toMatchObject({ active: false, level: null, issued: true, expiresAt: null });
+    expect((await listMembers())!.find((m) => m.id === u.id)).toMatchObject({ level: null, pro: { state: "issued", carried: true } });
+    stillOpen(u);
+    expect(await issueForMember(u.id, 30)).toMatchObject({ code: "6040", pro: false, ended: true, carried: true, passwordCleared: true });
+    ended(u);
+    // a member whose code had expired gets no membership back from it either
+    fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
+    const v = member("09121110335", { pro_at: null, pro_by: "", pro_off_at: null });
+    stored("3456", { user_id: v.id, redeemed_at: ago(60), last_used_at: ago(40), expires_at: ago(5), created_at: ago(90) });
+    expect(await pro.proStatus(v.id)).toMatchObject({ active: false, level: null });
+    draws("7150");
+    await setMemberPro(v.id, true);
+    await setMemberPro(v.id, false);
+    expect(await pro.proStatus(v.id)).toMatchObject({ active: false, level: null, issued: true });
+    // entering the code is what makes it a membership
+    const { enterCode } = await import("@/app/actions/account");
+    expect(await enterCode({ code: "7150", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+    expect(await pro.proStatus(v.id)).toMatchObject({ active: true, level: "member", expiresAt: null });
+    expect(pro.carriedUse(open(v.id)[0] as { redeemed_at: string; last_used_at: string; created_at: string })).toBe(false);
+  });
+
+  it("the admin's answers say a replaced or revoked Pro code was not entered, only the code before it", async () => {
+    await asAdmin();
+    const { setMemberPro } = await import("@/lib/members");
+    const { adminIssueCode, adminRevokeCode } = await import("@/app/actions/admin-members");
+    const a = leaked("09121110336");
+    draws("5930", "6040");
+    await setMemberPro(a.u.id, true);
+    const issued = await adminIssueCode({ userId: a.u.id });
+    expect(issued).toMatchObject({ ok: true, code: "6040" });
+    const note = (issued as { note: string }).note;
+    expect(note).toContain(" عضو کد قبلی را وارد نکرده بود، اما پیش‌تر با کد پیش از آن وارد شده بود؛ از همه‌ی دستگاه‌ها خارج شد و رمزی که با کد ساخته بود پاک شد.");
+    expect(note).not.toContain("که استفاده شده بود");
+    ended(a.u);
+    const b = leaked("09121110337", "3456");
+    draws("7150");
+    await setMemberPro(b.u.id, true);
+    expect(await adminRevokeCode({ id: open(b.u.id)[0].id })).toEqual({
+      ok: true,
+      message: "کد باطل شد؛ این حساب Pro است و قیمت عمده را همچنان می‌بیند (برای پایان Pro، «برداشتن Pro»). عضو این کد را وارد نکرده بود، اما پیش‌تر با کد قبلی وارد شده بود؛ از همه‌ی دستگاه‌ها خارج شد و رمزی که با کد ساخته بود پاک شد.",
+    });
+    ended(b.u);
+    // the user page says only what is known: the code was not entered, the member signed in earlier with the one before
+    // (not that this sign-in still holds: the member may have signed out since)
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const page = readFileSync(path.resolve(__dirname, "../src/app/(fa)/admin/(panel)/users/[id]/page.tsx"), "utf8");
+    expect(page).toContain('{m.pro.state === "issued" && <Row label="وضعیت">{m.pro.carried ? "عضو این کد را هنوز وارد نکرده است؛ پیش‌تر با کد قبلی وارد شده بود." : "عضو هنوز کد را وارد نکرده است."}</Row>}');
+    expect(page).not.toContain("برقرار است");
+  });
+
+  it("«باطل کردن» of the used code a Pro upgrade replaced — a page loaded before it, or at that very moment — still ends what it opened, and says so", async () => {
+    await asAdmin();
+    const { listMembers, revokeMemberCode, setMemberPro } = await import("@/lib/members");
+    const { adminRevokeCode } = await import("@/app/actions/admin-members");
+    // a page loaded before the upgrade
+    const a = leaked("09121110338");
+    draws("5930");
+    await setMemberPro(a.u.id, true);
+    stillOpen(a.u);
+    expect(await adminRevokeCode({ id: a.used.id })).toEqual({
+      ok: true,
+      message: "این کد پیش‌تر جایش را به کد Pro داده بود؛ چون استفاده شده بود، عضو حالا از همه‌ی دستگاه‌ها خارج شد و رمزی که با کد ساخته بود پاک شد. این حساب Pro است و قیمت عمده را همچنان می‌بیند (برای پایان Pro، «برداشتن Pro»).",
+    });
+    ended(a.u);
+    // the use the Pro code carried is over: the panel no longer says the member signed in with the code before
+    expect(open(a.u.id).map((r) => [r.hint, r.last_used_at])).toEqual([["30", null]]);
+    expect((await listMembers())!.find((m) => m.id === a.u.id)!.pro).toMatchObject({ state: "issued", carried: false });
+    // the member had entered the Pro code since (on another device), which overwrote the carried use
+    const b = leaked("09121110339", "3456");
+    draws("6040");
+    await setMemberPro(b.u.id, true);
+    h.jar = new FakeJar();
+    const { enterCode } = await import("@/app/actions/account");
+    expect(await enterCode({ code: "6040", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+    stillOpen(b.u);
+    expect(await revokeMemberCode(b.used.id as string)).toEqual({ ended: true, passwordCleared: true, pro: true, active: false, carried: false, already: true });
+    ended(b.u);
+    // at the very moment of the upgrade: after its revoke of the used code, before it wrote that use onto the Pro code
+    const c = leaked("09121110340", "4567");
+    draws("7150");
+    let revoked: Promise<unknown> | null = null;
+    fake.hold = (q) => {
+      if (revoked || q.table !== "celin_pro_codes" || q.op !== "select" || q.cols !== "id, created_at, revoked_at") return undefined;
+      revoked = revokeMemberCode(c.used.id as string);
+      return revoked.then(() => undefined);
+    };
+    expect(await setMemberPro(c.u.id, true)).toEqual({ changed: true, sent: "pro" });
+    expect(await revoked!).toEqual({ ended: true, passwordCleared: true, pro: true, active: false, carried: false, already: true });
+    ended(c.u);
+  });
+
+  it("«باطل کردن» of a code already replaced in any other way changes nothing, and says so", async () => {
+    await asAdmin();
+    const { issueForMember } = await import("@/lib/members");
+    const { adminRevokeCode } = await import("@/app/actions/admin-members");
+    const { u, used } = leaked("09121110341");
+    draws("5930");
+    expect(await issueForMember(u.id, 30)).toMatchObject({ ended: true, carried: false });
+    ended(u);
+    expect(await adminRevokeCode({ id: used.id })).toEqual({ ok: true, message: "این کد پیش‌تر باطل شده بود یا جایش را به کد تازه‌تری داده بود؛ چیزی تغییر نکرد." });
+    ended(u);
+    expect(inbox(u.id).filter((m) => /باطل شد|پایان یافت/.test(m.title_fa))).toEqual([]);
+  });
+
+  it("«باطل کردن» of the used code a Pro upgrade replaced changes nothing once that Pro code was replaced or revoked: that signed the member out already, and what the member opened since stays", async () => {
+    await asAdmin();
+    const { issueForMember, revokeMemberCode, setMemberPro } = await import("@/lib/members");
+    const { adminRevokeCode } = await import("@/app/actions/admin-members");
+    const { enterCode } = await import("@/app/actions/account");
+    const nothing = { ok: true, message: "این کد پیش‌تر باطل شده بود یا جایش را به کد تازه‌تری داده بود؛ چیزی تغییر نکرد." };
+    // «کد تازه» of the Pro code (it carried the use): signed out then; the member enters the new code and sets a
+    // password from that session; a page loaded before the upgrade then revokes the used code
+    const a = leaked("09121110350");
+    draws("5930", "6040");
+    await setMemberPro(a.u.id, true);
+    expect(await issueForMember(a.u.id)).toMatchObject({ code: "6040", ended: true, carried: true });
+    ended(a.u);
+    h.jar = new FakeJar();
+    expect(await enterCode({ code: "6040", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+    Object.assign(a.u, { password_hash: "scrypt$new", password_from_code: true });
+    expect(await adminRevokeCode({ id: a.used.id })).toEqual(nothing);
+    expect([a.u.session_version, a.u.password_hash, a.u.password_from_code]).toEqual([3, "scrypt$new", true]);
+    // the same once the member had entered the Pro code before it was replaced (the entry overwrote the carried use)
+    const b = leaked("09121110351", "3456");
+    draws("7150", "8260");
+    await setMemberPro(b.u.id, true);
+    h.jar = new FakeJar();
+    expect(await enterCode({ code: "7150", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+    expect(await issueForMember(b.u.id)).toMatchObject({ code: "8260", ended: true, carried: false });
+    ended(b.u);
+    expect(await revokeMemberCode(b.used.id as string)).toEqual({ ended: false, passwordCleared: false, pro: true, active: false, carried: false, already: true });
+    ended(b.u);
+    // «باطل کردن» of the Pro code: signed out then; a stale revoke of the used code afterwards changes nothing (twice)
+    const c = leaked("09121110352", "4567");
+    draws("9370");
+    await setMemberPro(c.u.id, true);
+    expect(await revokeMemberCode(open(c.u.id)[0].id as string)).toMatchObject({ ended: true, carried: true });
+    ended(c.u);
+    expect(await adminRevokeCode({ id: c.used.id })).toEqual(nothing);
+    expect(await adminRevokeCode({ id: c.used.id })).toEqual(nothing);
+    ended(c.u);
+  });
+
+  it("«برداشتن Pro» says whether the account still sees members' prices: only with a code the member has entered", async () => {
+    await asAdmin();
+    const { adminIssueCode, adminRevokeCode, adminSetPro } = await import("@/app/actions/admin-members");
+    const { enterCode } = await import("@/app/actions/account");
+    // a Pro code that only carries the use of the code before it: no prices until it is entered
+    const a = leaked("09121110353");
+    draws("5930");
+    await adminSetPro({ id: a.u.id, on: true });
+    expect(await adminSetPro({ id: a.u.id, on: false })).toEqual({ ok: true, message: "Pro برداشته شد؛ عضو تا کدش را وارد نکند قیمتی نمی‌بیند (کدش کار می‌کند)." });
+    expect(await pro.proStatus(a.u.id)).toMatchObject({ active: false, level: null, issued: true });
+    // revoking it: no prices were shown with it, the member was signed out (they had signed in with the code before it)
+    // and gets the note that the membership has ended
+    expect(await adminRevokeCode({ id: open(a.u.id)[0].id })).toEqual({
+      ok: true,
+      message: "کد باطل شد. عضو این کد را وارد نکرده بود، اما پیش‌تر با کد قبلی وارد شده بود؛ از همه‌ی دستگاه‌ها خارج شد و رمزی که با کد ساخته بود پاک شد.",
+    });
+    ended(a.u);
+    expect(inbox(a.u.id).map((m) => m.title_fa)).toContain("عضویت شما پایان یافت");
+    // the member entered the Pro code: members' prices once Pro is taken back
+    const b = leaked("09121110354", "3456");
+    draws("6040");
+    await adminSetPro({ id: b.u.id, on: true });
+    h.jar = new FakeJar();
+    expect(await enterCode({ code: "6040", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+    expect(await adminSetPro({ id: b.u.id, on: false })).toEqual({ ok: true, message: "Pro برداشته شد؛ این حساب از این پس قیمت اعضا را می‌بیند (کدش کار می‌کند)." });
+    expect(await pro.proStatus(b.u.id)).toMatchObject({ active: true, level: "member" });
+    expect(await adminRevokeCode({ id: open(b.u.id)[0].id })).toEqual({
+      ok: true,
+      message: "کد باطل شد؛ قیمت‌ها برای این حساب دیگر نمایش داده نمی‌شود. عضو از همه‌ی دستگاه‌ها خارج شد و رمزی که با این کد ساخته بود پاک شد.",
+    });
+    // a Pro account with no code left
+    const v = member("09121110355", { pro_at: ago(1), pro_by: "admin", pro_off_at: null });
+    expect(await adminSetPro({ id: v.id, on: false })).toEqual({ ok: true, message: "Pro برداشته شد؛ این حساب کد معتبری ندارد و قیمتی نمی‌بیند. برای قیمت اعضا، کد تازه صادر کنید." });
+    // a membership code never entered: revoking it ends no prices (none were shown with it), and the member gets no note
+    draws("7150");
+    expect(await adminIssueCode({ userId: v.id, days: 30 })).toMatchObject({ ok: true, code: "7150", pro: false });
+    expect(await adminRevokeCode({ id: open(v.id)[0].id })).toEqual({ ok: true, message: "کد باطل شد." });
+    expect(inbox(v.id).filter((m) => /پایان یافت/.test(m.title_fa))).toEqual([]);
+  });
+
+  it("a Pro account's «کد تازه» dialog names a Pro code and asks no validity (a Pro code never expires)", async () => {
+    await asAdmin();
+    const { adminIssueCode, adminSetPro } = await import("@/app/actions/admin-members");
+    const a = leaked("09121110356");
+    draws("5930", "6040");
+    await adminSetPro({ id: a.u.id, on: true });
+    expect(await adminIssueCode({ userId: a.u.id, days: 30 })).toMatchObject({ ok: true, code: "6040", pro: true });
+    expect(open(a.u.id).map((r) => [r.kind, r.expires_at])).toEqual([["pro", null]]);
+    const { createElement } = await import("react");
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { CodeDialog, DaysDialog } = await import("@/components/admin/pro-code-dialog");
+    const shown = (pro?: boolean) => renderToStaticMarkup(createElement(CodeDialog, { value: { code: "6040", fresh: true, pro }, siteUrl: "https://celin.test", onClose: () => undefined }));
+    expect(shown(true)).toContain(">کد Pro صادر شد</h2>");
+    expect(shown(false)).toContain(">کد عضویت صادر شد</h2>");
+    const ask = (noDays?: boolean) => renderToStaticMarkup(createElement(DaysDialog, { open: true, onClose: () => undefined, title: "t", confirmLabel: "صدور کد", defaultDays: 30, onConfirm: () => undefined, noDays }));
+    expect(ask(true)).not.toContain("مدت اعتبار");
+    expect(ask(false)).toContain("مدت اعتبار از امروز");
+    // the user page tells the button the account is Pro; the button titles and words its dialog by it, and the result
+    // dialog follows the action's answer
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const src = (f: string) => readFileSync(path.resolve(__dirname, "..", f), "utf8");
+    expect(src("src/app/(fa)/admin/(panel)/users/[id]/page.tsx")).toContain('pro={m.level === "pro"}');
+    const button = src("src/components/admin/pro-actions.tsx").slice(src("src/components/admin/pro-actions.tsx").indexOf("export function IssueCodeButton"));
+    expect(button).toContain('title={pro ? "صدور کد Pro" : "صدور کد عضویت"}');
+    expect(button).toContain("noDays={pro}");
+    expect(button).toContain('{pro ? "کد Pro تازه" : "کد عضویت تازه"} برای');
+    expect(button).toContain("fresh: true, pro: r.pro });");
+  });
+
+  it("an issue that a Pro upgrade replaces at the same moment ends the carried use it signed out for: the Pro code then says it was not entered, and the next «کد تازه» signs nobody out again", async () => {
+    await asAdmin();
+    const { issueForMember, listMembers, setMemberPro } = await import("@/lib/members");
+    const { u } = leaked("09121110342");
+    draws("5930", "6040", "7150");
+    // «کد تازه» stores its code; the Pro upgrade runs to its end (it revokes the used code, signs nobody out and carries
+    // the use onto its Pro code) before «کد تازه» revokes anything
+    const other = holdFirstRevoke(() => setMemberPro(u.id, true));
+    await expect(issueForMember(u.id, 30)).rejects.toMatchObject({ name: "CodeSupersededError", replacedLive: true });
+    expect(other.value).toEqual({ changed: true, sent: "pro" });
+    ended(u);
+    expect(open(u.id).map((r) => [r.hint, r.kind, r.last_used_at])).toEqual([["40", "pro", null]]);
+    expect((await listMembers())!.find((m) => m.id === u.id)!.pro).toMatchObject({ state: "issued", carried: false });
+    expect(await issueForMember(u.id)).toMatchObject({ code: "7150", ended: false });
+    ended(u);
+  });
+
+  it("«کد تازه» newer than a Pro upgrade that revoked the used code first: «کد تازه» wins and says the member was signed out", async () => {
+    await asAdmin();
+    const { setMemberPro } = await import("@/lib/members");
+    const { adminIssueCode } = await import("@/app/actions/admin-members");
+    const { u, used } = leaked("09121110343");
+    draws("5930", "6040");
+    // makePro stores its Pro code first; «کد تازه» reads the numbers (the used code still open) and stores its own; then
+    // makePro revokes the used code, and «کد تازه» revokes what is left (makePro's code, never used)
+    let renewal: Promise<unknown> | null = null;
+    let atNewerRevoke!: () => void;
+    const newerAtRevoke = new Promise<void>((ok) => (atNewerRevoke = ok));
+    fake.hold = (q) => {
+      if (q.table !== "celin_pro_codes" || q.op !== "update" || !(q.values as Record<string, unknown>)?.revoked_at || !q.trace.some((t) => t.startsWith("or."))) return undefined;
+      if (!renewal) {
+        renewal = adminIssueCode({ userId: u.id });
+        return newerAtRevoke;
+      }
+      atNewerRevoke();
+      return new Promise((ok) => setTimeout(ok, 5));
+    };
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
+    const r = (await renewal!) as { ok: boolean; code: string; note: string };
+    expect(r).toMatchObject({ ok: true, code: "6040" });
+    expect(r.note).toContain(" کد قبلی (که استفاده شده بود) باطل شد و عضو از همه‌ی دستگاه‌ها خارج شد؛ رمزی هم که با آن کد ساخته شده بود پاک شد.");
+    expect(used.revoked_at).not.toBeNull();
+    // ended by «کد تازه» and once more by the Pro upgrade, which found itself replaced (twice does no harm)
+    ended(u, 2);
+    expect(open(u.id).map((r) => [r.hint, r.kind])).toEqual([["40", "pro"]]);
+  });
+
+  it("an older issue that steps aside just as the newer one takes its row back reopens its own code: the account is not left without one", async () => {
+    const u = member("09121110332");
+    const old = stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    const box = newerAtReadBack(u);
+    hurrySettle();
+    const inner = fake.hold;
+    const db = fake;
+    const own = () => db.table("celin_pro_codes").find((r) => r.user_id === u.id && r.hint === "30");
+    let asked!: () => void;
+    const askedToStepAside = new Promise<void>((ok) => (asked = ok));
+    let looked!: () => void;
+    const newerLooked = new Promise<void>((ok) => (looked = ok));
+    fake.hold = (q) => {
+      if (q.table === "celin_pro_codes") {
+        // the older issue revokes its own row (its wait is over, the newer code still open)…
+        if (q.op === "update" && (q.values as Record<string, unknown>)?.revoked_at && q.trace.includes("eq.id") && !q.trace.some((t) => t.startsWith("or."))) {
+          asked();
+          return newerLooked;
+        }
+        // …while the newer issue, whose revoke failed that very moment, reads the older row still open…
+        if (q.op === "select" && q.cols === "id, revoked_at, redeemed_at, last_used_at, created_at" && q.trace.some((t) => t.startsWith("or."))) {
+          setTimeout(looked, 0);
+          return Promise.resolve();
+        }
+        // …and takes its own row back only after the older one has revoked its own
+        if (q.op === "delete")
+          return new Promise<void>((ok) => {
+            const wait = () => (own()?.revoked_at !== null ? ok() : setTimeout(wait, 1));
+            wait();
+          });
+      }
+      return inner?.(q);
+    };
+    failRevoke(2, { whenDone: askedToStepAside });
+    const r = await pro.issueCode(u.id, { days: 30 });
+    expect(r).toMatchObject({ code: "5930", replacedLive: true });
+    expect(await box.newer).toMatchObject({ message: "connection lost" });
+    expect(open(u.id).map((x) => x.hint)).toEqual(["30"]);
+    expect(old.revoked_at).not.toBeNull();
+    const { enterCode } = await import("@/app/actions/account");
+    expect(await enterCode({ code: "5930", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+  });
+
+  /** the inbox messages of an account, oldest first */
+  const inbox = (userId: string) => fake.table("celin_messages").filter((m) => m.user_id === userId) as { title_fa: string; body_fa: string }[];
+
+  it("Pro at the same moment as an approval's membership code: Pro stays (it needs no code), and the code the approval has just shown becomes the Pro code — same number, no expiry", async () => {
     await asAdmin();
     fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
     const { approveRequest, setMemberPro } = await import("@/lib/members");
+    fake.table("celin_settings").push({ key: "sms", value: { provider: "smsir", onCode: true } });
     const u = member("09121110313", { pro_at: null, pro_by: "", pro_off_at: null });
     stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
     const req = { id: crypto.randomUUID(), user_id: u.id, business: "Shop", city: "", instagram: "", kind: "retail", note: "", status: "pending", reply: "", created_at: ago(1), decided_at: null };
     fake.table("celin_pro_requests").push(req);
-    draws("5930", "6040");
+    draws("5930", "6040", "7150");
     const other = holdFirstRevoke(() => approveRequest(req.id, 30));
-    await expect(setMemberPro(u.id, true)).rejects.toThrow(/^حساب Pro نشد: در همین لحظه کد عضویت دیگری برای همین حساب صادر شد/);
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
+    // the approval answered with its code (shown in its dialog and sent): it keeps working, now as the Pro code —
+    // never revoked a moment later by a Pro code issued once more
     expect(other.value).toMatchObject({ code: "6040" });
-    expect((u as Record<string, unknown>).pro_at).toBeNull();
-    expect(open(u.id).map((r) => r.hint)).toEqual(["40"]);
+    expect(req.status).toBe("approved");
+    expect((u as Record<string, unknown>).pro_at).not.toBeNull();
+    const live = open(u.id);
+    expect(live.map((r) => [r.hint, r.kind, r.expires_at])).toEqual([["40", "pro", null]]);
+    expect(fake.table("celin_pro_codes").some((r) => r.hint === "50")).toBe(false);
+    const msg = inbox(u.id).find((m) => m.title_fa === "حساب شما Pro شد")!;
+    expect(msg.body_fa).toContain(`کد Pro شما: {{pro-code:${live[0].id}}}\nاین همان کدی است که همین الان برایتان فرستاده شد و از این پس کد Pro شماست؛`);
+    expect(msg.body_fa).not.toContain("کد عضویت قبلی دیگر کار نمی‌کند");
+    expect(h.sms.filter((t) => t.startsWith("سلین | حساب شما Pro شد."))).toEqual([expect.stringMatching(/^سلین \| حساب شما Pro شد\. کد Pro شما: \u200e6040\n\S+\/account\/pro$/)]);
+    const { enterCode } = await import("@/app/actions/account");
+    expect(await enterCode({ code: "6040", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+  });
+
+  it("Pro at the same moment as «کد تازه» of a membership code: the code that «کد تازه» has just shown keeps working, as the Pro code", async () => {
+    await asAdmin();
+    fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
+    const { issueForMember, setMemberPro } = await import("@/lib/members");
+    const u = member("09121110333", { pro_at: null, pro_by: "", pro_off_at: null });
+    stored("2345", { user_id: u.id, created_at: ago(30) });
+    draws("5930", "6040", "7150");
+    // makePro stores its code; «کد تازه», which began before the account was Pro, runs to its end first
+    let other: Promise<{ code: string; pro: boolean }> | null = null;
+    fake.hold = (q) => {
+      if (other || q.table !== "celin_pro_codes" || q.op !== "update" || !(q.values as Record<string, unknown>)?.revoked_at) return undefined;
+      (u as Record<string, unknown>).pro_at = null;
+      other = issueForMember(u.id, 30);
+      return other.then(() => void ((u as Record<string, unknown>).pro_at = new Date().toISOString()));
+    };
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
+    expect(await other!).toMatchObject({ code: "6040", pro: false });
+    expect(open(u.id).map((r) => [r.hint, r.kind, r.expires_at])).toEqual([["40", "pro", null]]);
+  });
+
+  it("Pro at the same moment as a code that is revoked straight after: Pro stays, and still gets its Pro code", async () => {
+    await asAdmin();
+    fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
+    const { issueForMember, setMemberPro } = await import("@/lib/members");
+    const u = member("09121110317", { pro_at: null, pro_by: "", pro_off_at: null });
+    stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040", "7150");
+    const other = holdFirstRevoke(async () => {
+      const r = await issueForMember(u.id, 30);
+      for (const row of open(u.id)) row.revoked_at = new Date().toISOString();
+      return r;
+    });
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
+    expect(other.value).toMatchObject({ code: "6040" });
+    expect((u as Record<string, unknown>).pro_at).not.toBeNull();
+    expect(open(u.id).map((r) => [r.hint, r.kind, r.expires_at])).toEqual([["50", "pro", null]]);
+  });
+
+  it("when no Pro code can be had (the shown code cannot become one, or one issued once more fails): Pro stays, the message goes with the member's current code (or none), and the admin is told no Pro code was issued", async () => {
+    await asAdmin();
+    fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
+    const { adminSetPro } = await import("@/app/actions/admin-members");
+    const { approveRequest } = await import("@/lib/members");
+    fake.table("celin_settings").push({ key: "sms", value: { provider: "smsir", onCode: true } });
+    /** the second insert of a Pro code from now on fails (the database is having a moment) */
+    const from = fake.from.bind(fake);
+    const failProInserts = () => {
+      let pros = 0;
+      fake.from = ((name: string) => {
+        const q = from(name);
+        if (name !== "celin_pro_codes") return q;
+        const insert = q.insert.bind(q);
+        q.insert = ((v: Record<string, unknown>) => {
+          if (v.kind !== "pro" || ++pros !== 2) return insert(v);
+          const failing: Record<string, unknown> = new Proxy({}, { get: (_, k) => (k === "single" ? async () => ({ data: null, error: { message: "server closed the connection" } }) : () => failing) });
+          return failing as never;
+        }) as typeof q.insert;
+        return q;
+      }) as typeof fake.from;
+    };
+    // with the approval's membership code, which cannot be made the Pro code either (the database is having a moment)
+    const u = member("09121110324", { pro_at: null, pro_by: "", pro_off_at: null });
+    stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    const req = { id: crypto.randomUUID(), user_id: u.id, business: "Shop", city: "", instagram: "", kind: "retail", note: "", status: "pending", reply: "", created_at: ago(1), decided_at: null };
+    fake.table("celin_pro_requests").push(req);
+    draws("5930", "6040", "7150");
+    holdFirstRevoke(() => approveRequest(req.id, 30));
+    const keep = fake.from.bind(fake);
+    fake.from = ((name: string) => {
+      const q = keep(name);
+      if (name !== "celin_pro_codes") return q;
+      const update = q.update.bind(q);
+      q.update = ((v: Record<string, unknown>) => {
+        if (v.kind !== "pro") return update(v);
+        const failing: Record<string, unknown> = new Proxy({}, { get: (_, k) => (k === "select" ? async () => ({ data: null, error: { message: "server closed the connection" } }) : () => failing) });
+        return failing as never;
+      }) as typeof q.update;
+      return q;
+    }) as typeof fake.from;
+    const r = await adminSetPro({ id: u.id, on: true });
+    expect(r).toEqual({ ok: true, message: "حساب Pro شد، اما کد Pro صادر نشد؛ پیام Pro با کد فعلی عضو فرستاده شد. برای کد Pro، کد تازه صادر کنید." });
+    expect((u as Record<string, unknown>).pro_at).not.toBeNull();
+    const live = open(u.id);
+    expect(live.map((x) => x.hint)).toEqual(["40"]);
+    expect(inbox(u.id).find((m) => m.title_fa === "حساب شما Pro شد")!.body_fa).toContain(`کد شما: {{pro-code:${live[0].id}}}`);
+    // with no open code at all: the Pro code issued once more fails
+    fake.from = keep;
+    const v = member("09121110325", { pro_at: null, pro_by: "", pro_off_at: null });
+    stored("3456", { user_id: v.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("8260", "9370", "4180");
+    holdFirstRevoke(async () => {
+      const x = await pro.issueCode(v.id, { days: 30 });
+      for (const row of open(v.id)) row.revoked_at = new Date().toISOString();
+      return x;
+    });
+    failProInserts();
+    expect(await adminSetPro({ id: v.id, on: true })).toEqual({ ok: true, message: "حساب Pro شد، اما کد Pro صادر نشد و عضو کد فعالی ندارد؛ برای کد Pro، کد تازه صادر کنید." });
+    expect((v as Record<string, unknown>).pro_at).not.toBeNull();
+    expect(open(v.id)).toEqual([]);
+    expect(inbox(v.id).find((m) => m.title_fa === "حساب شما Pro شد")!.body_fa).not.toMatch(/\{\{pro-code|کد (Pro )?شما/);
+    // a text message carries a code: none goes out without one
+    expect(h.sms.filter((t) => t.startsWith("سلین | حساب شما Pro شد"))).toHaveLength(1);
+  });
+
+  it("the panel's «صدور کد» and «تأیید» that another issue replaced answer `superseded` and draw the page again (their dialog closes for a page-level notice)", async () => {
+    await asAdmin();
+    const { adminApproveRequest, adminIssueCode } = await import("@/app/actions/admin-members");
+    const { issueForMember } = await import("@/lib/members");
+    const u = member("09121110318");
+    stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    holdFirstRevoke(() => issueForMember(u.id, 30));
+    const issued = await adminIssueCode({ userId: u.id, days: 30 });
+    expect(issued).toEqual({ ok: false, superseded: true, error: "در همین لحظه کد دیگری برای همین حساب صادر شد و جای این کد را گرفت؛ همان کد معتبر است و این یکی فرستاده نشد." });
+    expect(h.refreshes).toBe(1);
+    const req = { id: crypto.randomUUID(), user_id: u.id, business: "Shop", city: "", instagram: "", kind: "retail", note: "", status: "pending", reply: "", created_at: ago(1), decided_at: null };
+    fake.table("celin_pro_requests").push(req);
+    draws("7150", "8260");
+    holdFirstRevoke(() => issueForMember(u.id, 30));
+    expect(await adminApproveRequest({ id: req.id, days: 30 })).toEqual({ ok: false, superseded: true, error: "درخواست تأیید شد، اما در همین لحظه کد دیگری برای همین حساب صادر شد و همان کد معتبر است؛ کد این تأیید فرستاده نشد." });
+    expect(h.refreshes).toBe(2);
+    expect(req.status).toBe("approved");
+    // any other failure is a plain error, with nothing drawn again
+    expect(await adminIssueCode({ userId: crypto.randomUUID(), days: 30 })).toEqual({ ok: false, error: "حساب پیدا نشد." });
+    expect(h.refreshes).toBe(2);
+  });
+
+  it("the panel's issuing dialogs show an error inside the dialog, and for a replaced code close and say so at page level, with no button to issue again", async () => {
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const src = (f: string) => readFileSync(path.resolve(__dirname, "..", f), "utf8");
+    const actions = src("src/components/admin/pro-actions.tsx");
+    const dialogs = src("src/components/admin/pro-code-dialog.tsx");
+    const toasts = src("src/components/admin/toast.tsx");
+    // «تأیید و صدور کد» and «صدور کد»: no toast for an error (it would sit under the dialog's backdrop), the dialog shows it
+    for (const action of ["adminApproveRequest", "adminIssueCode"]) {
+      const at = actions.indexOf(`run(() => ${action}(`);
+      const call = actions.slice(at, actions.indexOf("onError: failed,", at) + 16);
+      expect(call).toContain("inline: true,");
+      expect(call).toMatch(/onError: failed,$/);
+      expect(call.split("run(").length).toBe(2);
+    }
+    expect(actions.match(/error=\{error\}/g)).toHaveLength(2);
+    const hook = actions.slice(actions.indexOf("function useDialogError"), actions.indexOf("export function ApproveRequestButton"));
+    expect(hook).toMatch(/if \(r\?\.superseded\) \{\s+close\(\);\s+superseded\(text\);\s+\} else setError\(text\);/);
+    // the page-level notice: its title, the action's text, and only «بستن»
+    const notice = dialogs.slice(dialogs.indexOf("function SupersededDialog"), dialogs.indexOf("/**", dialogs.indexOf("function SupersededDialog")));
+    expect(notice).toContain('title="کد دیگری همین الان صادر شد"');
+    expect(notice.match(/<Button\b/g)).toHaveLength(1);
+    expect(notice).toContain("بستن");
+    const days = dialogs.slice(dialogs.indexOf("export function DaysDialog"));
+    expect(days.indexOf("{error && (")).toBeGreaterThan(-1);
+    expect(days.indexOf("{error && (")).toBeLessThan(days.indexOf("{confirmLabel}"));
+    // the messages are drawn above an open modal dialog: a manual popover, shown again when one arrives while a dialog
+    // is open; it is open from the start, so its live region is there before the first message (screen readers read it)
+    expect(toasts).toContain('popover="manual"');
+    expect(toasts).toContain('if (added && el.matches(":popover-open") && document.querySelector("dialog:modal")) el.hidePopover();');
+    expect(toasts).toContain('if (!el.matches(":popover-open")) el.showPopover();');
+    expect(toasts).not.toMatch(/items\.length && !el\.matches/);
+    expect(toasts).toContain("if (!opts.inline) toast(false, r.error);");
+    // and never on an open dialog's buttons: at the top of the screen when there is no room under the dialog's box (a
+    // phone), decided before the browser paints
+    expect(toasts).toContain("return window.innerHeight - box.bottom < el.offsetHeight + FOOT_GAP;");
+    expect(toasts).toContain("if (added) setTop(overDialogFoot(el));");
+    expect(toasts).toContain('${top ? "top-2 bottom-auto" : "top-auto bottom-5"}');
+    expect(toasts).toMatch(/useLayoutEffect\(\(\) => \{\s+const el = ref\.current;/);
   });
 
   it("a new account whose code is issued twice at once: it is created, and the newer code is its code", async () => {
@@ -662,7 +1494,7 @@ describe("a deleted account's numbers", () => {
     const { readFileSync } = await import("node:fs");
     const path = await import("node:path");
     const src = readFileSync(path.resolve(__dirname, "../src/lib/pro.ts"), "utf8");
-    expect(src).toMatch(/\.from\("celin_settings"\)\.select\("value, updated_at"\)\.eq\("key", RETIRED_KEY\)\.maybeSingle\(\)/);
+    expect(src).toMatch(/\.from\("celin_settings"\)\.select\("value, updated_at"\)\.eq\("key", RETIRED_KEY\);\n\s+const \{ data, error \} = await \(signal \? q\.abortSignal\(signal\) : q\)\.maybeSingle\(\);/);
     expect(src).not.toMatch(/getSettings/);
   });
 });
@@ -760,7 +1592,7 @@ describe("codes that expired more than a year ago", () => {
     draws("5930");
     await issueCode(me);
     expect((await listCodes())!.find((c) => c.id === old.id)).toMatchObject({ state: "expired" });
-    expect((await listMembers())!.find((m) => m.id === a.id)!.pro).toEqual({ state: "expired", expires_at: old.expires_at, code_id: null, hint: "27" });
+    expect((await listMembers())!.find((m) => m.id === a.id)!.pro).toEqual({ state: "expired", expires_at: old.expires_at, code_id: null, hint: "27", carried: false });
     await expect(extendMemberCode(old.id, 30)).rejects.toThrow("کد تازه صادر کنید");
   });
 });
@@ -796,8 +1628,11 @@ describe("findCode, when rows share a hash", () => {
 
 describe("entering a code", async () => {
   const { enterCode } = await import("@/app/actions/account");
-  /** the answer is not the «too many attempts» refusal */
-  const notLimited = (r: Awaited<ReturnType<typeof enterCode>>) => r.ok || r.error !== "Too many attempts — please try again in a few minutes.";
+  const RATE = "Too many attempts — please try again in a few minutes.";
+  /** the daily limit of one address: it lasts until its day ends, so it promises no minutes and points to the password */
+  const IP_DAY = "Too many codes were entered from this connection today. Please try again later, or sign in with your number and password if you have one.";
+  /** the answer is not one of the per-address or per-minute refusals */
+  const notLimited = (r: Awaited<ReturnType<typeof enterCode>>) => r.ok || (r.error !== RATE && r.error !== IP_DAY);
   it("a 4-digit code on its own signs its account in, and so does an older 12-digit one", async () => {
     const { readSession } = await import("@/lib/auth");
     const a = member("09121110201");
@@ -880,14 +1715,26 @@ describe("entering a code", async () => {
       for (let i = 0; i < n; i++) out.push(notLimited(await enterCode({ code: "1000", lang: "en" })));
       return out;
     };
-    expect(await tries(11)).toEqual([...Array(10).fill(true), false]);
+    expect(await tries(10)).toEqual(Array(10).fill(true));
+    // the 15-minute limit keeps its «a few minutes»
+    expect(await enterCode({ code: "1000", lang: "en" })).toEqual({ ok: false, error: RATE });
     for (let w = 1; w <= 2; w++) {
       vi.setSystemTime(new Date(Date.parse("2026-12-15T08:00:00Z") + w * 16 * 60_000));
       expect((await tries(10)).every(Boolean)).toBe(true);
     }
-    // a fourth quarter-hour: the 15-minute window is new, but 30 tries were made today
+    // a fourth quarter-hour: the 15-minute window is new, but 30 tries were made today — and the answer says so
     vi.setSystemTime(new Date(Date.parse("2026-12-15T08:00:00Z") + 3 * 16 * 60_000));
     expect(await tries(1)).toEqual([false]);
+    expect(await enterCode({ code: "1000", lang: "en" })).toEqual({ ok: false, error: IP_DAY });
+    expect(await enterCode({ code: "1000", lang: "fa" })).toEqual({ ok: false, error: "از این اینترنت امروز بیش از حد کد وارد شده است؛ بعداً دوباره امتحان کنید، یا اگر رمز عبور دارید با شماره و رمز وارد شوید." });
+    // and so on every try for the rest of that day — also past ten in one quarter hour: a try the day refuses never
+    // reaches the 15-minute window, which would promise «a few minutes» again
+    const quarter = () => ({ ...fake.table("celin_rate_limits").find((r) => String(r.key).startsWith("code:") && r.key !== "code:global") });
+    const before = quarter();
+    for (let i = 0; i < 12; i++) expect(await enterCode({ code: "1000", lang: "en" })).toEqual({ ok: false, error: IP_DAY });
+    expect(quarter()).toEqual(before);
+    vi.setSystemTime(new Date(Date.parse("2026-12-15T08:00:00Z") + 3 * 16 * 60_000 + 20 * 60_000));
+    expect(await enterCode({ code: "1000", lang: "en" })).toEqual({ ok: false, error: IP_DAY });
     // another address still may
     h.headers = { "x-forwarded-for": "198.51.100.8" };
     expect(await tries(1)).toEqual([true]);
@@ -895,6 +1742,19 @@ describe("entering a code", async () => {
     h.headers = { "x-forwarded-for": "198.51.100.7" };
     vi.setSystemTime(new Date("2026-12-16T09:00:00Z"));
     expect(await tries(1)).toEqual([true]);
+  });
+
+  it("the address's daily answer does not tell a member who is signed in to sign in", async () => {
+    const { sessionValue } = await import("@/lib/auth");
+    const { hashIp } = await import("@/lib/crypto");
+    // thirty codes from this address since a window that began two hours ago
+    fake.table("celin_rate_limits").push({ key: `code-day:${hashIp("198.51.100.7")}`, window_start: new Date(Date.now() - 2 * 3600_000).toISOString(), count: 30 });
+    const me = member("09121110216", { password_hash: "scrypt$x" });
+    stored("4827", { user_id: me.id });
+    expect(await enterCode({ code: "4827", lang: "en" })).toEqual({ ok: false, error: IP_DAY });
+    (h.jar as FakeJar).set("celin_session", sessionValue(me.id, 0, Date.now(), "pw"));
+    expect(await enterCode({ code: "4827", lang: "en" })).toEqual({ ok: false, error: "Too many codes were entered from this connection today. Please try again later." });
+    expect(await enterCode({ code: "4827", lang: "fa" })).toEqual({ ok: false, error: "از این اینترنت امروز بیش از حد کد وارد شده است؛ بعداً دوباره امتحان کنید." });
   });
 
   it("allows 60 tries a minute from everywhere together", async () => {
@@ -1048,6 +1908,157 @@ describe("failed code attempts from everywhere together", async () => {
     expect(await fromAnywhere("6999")).toEqual({ ok: false, error: PAUSED });
   });
 
+  /** celin_release_rate_limit of 20261215100000_celin_short_codes.sql: one step, within the key's current window */
+  const releaseRpc = (a: Record<string, unknown>) => {
+    const r = fake.table("celin_rate_limits").find((x) => x.key === a.p_key) as { window_start: string; count: number } | undefined;
+    if (r && r.count > 0 && Date.parse(r.window_start) >= Date.now() - Number(a.p_window) * 1000) r.count--;
+    return { data: null, error: null };
+  };
+
+  it.each([
+    ["in one step (the SQL file's celin_release_rate_limit)", true],
+    ["before the SQL file", false],
+  ])("a slot taken just before a window ends and given back after the next one started leaves the next one's count as it is, %s", async (_, rpc) => {
+    if (rpc) fake.rpcs.celin_release_rate_limit = releaseRpc;
+    stored("1111 2222 3333");
+    // 29 failures in an hour that ends half a second from now
+    fake.table("celin_rate_limits").push({ key: "code-fail:global:h", window_start: new Date(T0 - 3599_500).toISOString(), count: 29 });
+    // a «keep typing» request takes the hour's 30th slot; its look at the older codes is slow…
+    let go!: () => void;
+    const gate = new Promise<void>((ok) => (go = ok));
+    let armed = true;
+    let held!: () => void;
+    const reached = new Promise<void>((ok) => (held = ok));
+    fake.hold = (q) => {
+      if (!armed || q.table !== "celin_pro_codes" || q.cols !== "code_enc, hint") return undefined;
+      armed = false;
+      held();
+      return gate;
+    };
+    const more = fromAnywhere("1111");
+    await reached;
+    // …the hour ends meanwhile, and a wrong code starts the next one
+    vi.setSystemTime(new Date(T0 + 1000));
+    expect(await fromAnywhere("5000")).toMatchObject({ ok: false, field: "code" });
+    expect(failedThisHour()).toBe(1);
+    go();
+    expect(await more).toEqual({ ok: false, more: true });
+    // the slot went back to nowhere: the new hour still counts its one failure
+    expect(failedThisHour()).toBe(1);
+    // and the day (whose window the «keep typing» request opened) only that failure too
+    expect(fake.table("celin_rate_limits").find((r) => r.key === "code-fail:global:d")?.count).toBe(1);
+  });
+
+  it.each([
+    ["in one step (the SQL file's celin_release_rate_limit)", true],
+    ["before the SQL file", false],
+  ])("with this server's clock ahead of the database's, a slot taken in a window's last moments still never goes to the next window, %s", async (_, rpc) => {
+    // the database's clock runs two seconds behind this server's: what it writes and compares is on its own clock
+    const SKEW = 2000;
+    const dbClock = <T,>(f: () => T): T => {
+      const now = Date.now();
+      vi.setSystemTime(new Date(now - SKEW));
+      try {
+        return f();
+      } finally {
+        vi.setSystemTime(new Date(now));
+      }
+    };
+    const hit = fake.rpcs.celin_hit_rate_limit;
+    fake.rpcs.celin_hit_rate_limit = (a) => dbClock(() => hit(a));
+    if (rpc) fake.rpcs.celin_release_rate_limit = (a) => dbClock(() => releaseRpc(a));
+    stored("1111 2222 3333");
+    // 29 failures in an hour that ends, by the database's clock, a second from now (by this server's, it is over)
+    fake.table("celin_rate_limits").push({ key: "code-fail:global:h", window_start: new Date(T0 - SKEW - 3599_000).toISOString(), count: 29 });
+    let go!: () => void;
+    const gate = new Promise<void>((ok) => (go = ok));
+    let armed = true;
+    let held!: () => void;
+    const reached = new Promise<void>((ok) => (held = ok));
+    fake.hold = (q) => {
+      if (!armed || q.table !== "celin_pro_codes" || q.cols !== "code_enc, hint") return undefined;
+      armed = false;
+      held();
+      return gate;
+    };
+    // a «keep typing» request takes the hour's 30th slot (the database counts it in the hour still running)…
+    const more = fromAnywhere("1111");
+    await reached;
+    expect(failedThisHour()).toBe(30);
+    // …the hour ends meanwhile, and a wrong code starts the next one
+    vi.setSystemTime(new Date(T0 + 1500));
+    expect(await fromAnywhere("5000")).toMatchObject({ ok: false, field: "code" });
+    expect(failedThisHour()).toBe(1);
+    go();
+    expect(await more).toEqual({ ok: false, more: true });
+    // the slot went back to nowhere: the new hour still counts its one failure
+    expect(failedThisHour()).toBe(1);
+    // the day's window, which the «keep typing» request opened itself, got its slot back
+    expect(fake.table("celin_rate_limits").find((r) => r.key === "code-fail:global:d")?.count).toBe(1);
+  });
+
+  it.each([
+    ["in one step (the SQL file's celin_release_rate_limit)", true],
+    ["before the SQL file", false],
+  ])("a slot whose window is read seconds after the hit (a stalled request) never goes to the window a wrong code opened meanwhile, %s", async (_, rpc) => {
+    if (rpc) fake.rpcs.celin_release_rate_limit = releaseRpc;
+    stored("1111 2222 3333");
+    // 29 failures in an hour that ends a fifth of a second from now
+    fake.table("celin_rate_limits").push({ key: "code-fail:global:h", window_start: new Date(T0 - 3599_800).toISOString(), count: 29 });
+    // this server's monotonic clock, which the request's own timing is read from
+    const real = performance.now.bind(performance);
+    let shift = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => real() + shift);
+    // a «keep typing» request takes the hour's 30th slot; the read of the hour's window after it is held for 7 seconds,
+    // and meanwhile the hour ends and a wrong code opens the next one (6.8 seconds after the end of the first)
+    let reads = 0;
+    fake.hold = (q) => {
+      if (q.table !== "celin_rate_limits" || q.op !== "select" || q.cols !== "window_start" || ++reads !== 2) return undefined;
+      return (async () => {
+        shift += 7000;
+        vi.setSystemTime(new Date(T0 + 7000));
+        expect(await fromAnywhere("5000")).toMatchObject({ ok: false, field: "code" });
+        expect(failedThisHour()).toBe(1);
+      })();
+    };
+    expect(await fromAnywhere("1111")).toEqual({ ok: false, more: true });
+    // the slot went back to nowhere: the new hour still counts its one failure
+    expect(failedThisHour()).toBe(1);
+  });
+
+  it.each([
+    ["in one step (the SQL file's celin_release_rate_limit)", true],
+    ["before the SQL file", false],
+  ])("a success that opened its window itself gets its slot back, though the window started a moment after the slot was taken, %s", async (_, rpc) => {
+    if (rpc) fake.rpcs.celin_release_rate_limit = releaseRpc;
+    // the database's clock: a window opened by a hit starts when the hit arrives, a few milliseconds after it was sent
+    const hit = fake.rpcs.celin_hit_rate_limit;
+    fake.rpcs.celin_hit_rate_limit = (a) => {
+      vi.setSystemTime(new Date(Date.now() + 7));
+      return hit(a);
+    };
+    const a = member("09121110227");
+    stored("4827", { user_id: a.id });
+    expect(await fromAnywhere("4827")).toMatchObject({ ok: true });
+    expect(failedThisHour()).toBe(0);
+    expect(fake.table("celin_rate_limits").find((r) => r.key === "code-fail:global:d")?.count).toBe(0);
+  });
+
+  it("in a window's last seconds a slot is given back only over the window and count just read, not in one step (the window could move on in between)", async () => {
+    let calls = 0;
+    fake.rpcs.celin_release_rate_limit = (a) => {
+      calls++;
+      return releaseRpc(a);
+    };
+    fake.table("celin_rate_limits").push({ key: "code-fail:global:h", window_start: new Date(T0 - 3597_000).toISOString(), count: 5 });
+    const a = member("09121110228");
+    stored("4827", { user_id: a.id });
+    expect(await fromAnywhere("4827")).toMatchObject({ ok: true });
+    expect(failedThisHour()).toBe(5);
+    // the day's window has hours to run: one step
+    expect(calls).toBe(1);
+  });
+
   it("is checked first: a member who tries again while it lasts uses up none of the address's own tries", async () => {
     const a = member("09121110226");
     stored("4827", { user_id: a.id });
@@ -1098,7 +2109,9 @@ describe("while code entry is paused, a browser that proved an account", async (
     stored("4827", { user_id: a.id });
     const jar = await signedInBefore("4827");
     const mark = jar.get("celin_code_device")?.value ?? "";
-    expect(mark.startsWith(`${a.id}.0.`)).toBe(true);
+    // the account only: not its session version, which a new code moves on
+    expect(mark.split(".")).toHaveLength(2);
+    expect(mark.startsWith(`${a.id}.`)).toBe(true);
     expect(jar.options.get("celin_code_device")).toMatchObject({ httpOnly: true, sameSite: "lax", path: "/", maxAge: 365 * 86400 });
   });
 
@@ -1138,6 +2151,53 @@ describe("while code entry is paused, a browser that proved an account", async (
     expect(await tryIn(ja, "4827")).toMatchObject({ ok: true });
   });
 
+  it("signed in to the account, a wrong code gets the usual answer, never the pause answer — counted against the account's allowance", async () => {
+    const { sessionValue } = await import("@/lib/auth");
+    const a = member("09121110340");
+    stored("4827", { user_id: a.id });
+    stored("5151", { user_id: member("09121110341").id });
+    await pause();
+    const before = failed();
+    const signed = new FakeJar();
+    signed.set("celin_session", sessionValue(a.id, 0, Date.now(), "pw"));
+    const BAD = { ok: false, error: "This code is not valid. Enter the code exactly as you received it.", field: "code" };
+    // an unknown code, another account's code, digits that are no code: what a signed-in member gets outside a pause
+    for (const code of ["6001", "5151", "12"]) expect(await tryIn(signed, code)).toEqual(BAD);
+    expect(fake.table("celin_rate_limits").find((r) => r.key === `code-fail:acct:${a.id}`)?.count).toBe(3);
+    expect(failed()).toBe(before);
+    // its own code still works
+    expect(await tryIn(signed, "4827")).toMatchObject({ ok: true, signedIn: false });
+    // five failures today: then neither the pause answer nor «sign in», but the account's own limit
+    for (const code of ["6002", "6003"]) expect(await tryIn(signed, code)).toEqual(BAD);
+    expect(await tryIn(signed, "4827")).toEqual({ ok: false, error: "Too many wrong codes were entered for this account today. Please try again later." });
+    h.jar = signed;
+    h.headers = { "x-forwarded-for": "203.3.250.1" };
+    expect(await enterCode({ code: "4827", lang: "fa" })).toEqual({ ok: false, error: "امروز برای این حساب بیش از حد کد نادرست وارد شده است؛ بعداً دوباره امتحان کنید." });
+  });
+
+  it("signed in, a code entered as the pause begins (the last slot taken a moment earlier) is still looked at, under the account's allowance", async () => {
+    const { sessionValue } = await import("@/lib/auth");
+    const a = member("09121110342");
+    stored("4827", { user_id: a.id });
+    fake.table("celin_rate_limits").push({ key: "code-fail:global:h", window_start: new Date(T0 - 60_000).toISOString(), count: 29 });
+    // between the pause check and its slot, another request takes the hour's last slot
+    let armed = true;
+    fake.hold = (q) => {
+      if (!armed || q.table !== "celin_rate_limits" || q.cols !== "window_start") return undefined;
+      armed = false;
+      (fake.table("celin_rate_limits").find((r) => r.key === "code-fail:global:h") as { count: number }).count = 30;
+      return undefined;
+    };
+    const signed = new FakeJar();
+    signed.set("celin_session", sessionValue(a.id, 0, Date.now(), "pw"));
+    expect(await tryIn(signed, "6001")).toEqual({ ok: false, error: "This code is not valid. Enter the code exactly as you received it.", field: "code" });
+    expect(fake.table("celin_rate_limits").find((r) => r.key === `code-fail:acct:${a.id}`)?.count).toBe(1);
+    // signed out, the same moment gets the pause answer
+    armed = true;
+    (fake.table("celin_rate_limits").find((r) => r.key === "code-fail:global:h") as { count: number }).count = 29;
+    expect(await tryIn(new FakeJar(), "4827")).toEqual({ ok: false, error: PAUSED });
+  });
+
   it("its own account's revoked or expired code gets the usual answer, counted against its allowance", async () => {
     const a = member("09121110335");
     const current = stored("4827", { user_id: a.id });
@@ -1148,18 +2208,48 @@ describe("while code entry is paused, a browser that proved an account", async (
     expect(fake.table("celin_rate_limits").find((r) => r.key === `code-fail:acct:${a.id}`)?.count).toBe(1);
   });
 
-  it("vouches for nothing once the account's sessions have ended (a replaced code, a new password) or when it was tampered with", async () => {
+  it("keeps vouching when the account's sessions end (a new code in place of a used one, a new password): the member types the new code", async () => {
+    await asAdmin();
+    const { issueForMember } = await import("@/lib/members");
     const a = member("09121110336");
+    stored("4827", { user_id: a.id, redeemed_at: ago(1) });
+    const ja = await signedInBefore("4827");
+    await pause();
+    // «کد تازه» in place of the used code: every session of the account ends (session_version moves on)
+    draws("5930");
+    expect(await issueForMember(a.id, 30)).toMatchObject({ code: "5930", ended: true });
+    expect(a.session_version).toBe(1);
+    expect(await tryIn(ja, "4827")).toMatchObject({ ok: false, field: "code" });
+    expect(await tryIn(ja, "5930")).toMatchObject({ ok: true, signedIn: true });
+  });
+
+  it("vouches for nothing when it was tampered with, or for an account that is disabled or made admin since", async () => {
+    const a = member("09121110337");
     stored("4827", { user_id: a.id });
     const ja = await signedInBefore("4827");
     const forged = new FakeJar();
-    const b = member("09121110337");
+    const b = member("09121110338");
     stored("6161", { user_id: b.id });
     forged.set("celin_code_device", ja.get("celin_code_device")!.value.replace(a.id, b.id));
     await pause();
     expect(await tryIn(forged, "6161")).toEqual({ ok: false, error: PAUSED });
-    a.session_version = 1;
+    a.disabled = true;
     expect(await tryIn(ja, "4827")).toEqual({ ok: false, error: PAUSED });
+    Object.assign(a, { disabled: false, role: "admin" });
+    expect(await tryIn(ja, "4827")).toEqual({ ok: false, error: PAUSED });
+  });
+
+  it("a mark written with the account's session version (as before) still vouches for that account, whatever its version now", async () => {
+    const { sign } = await import("@/lib/crypto");
+    const a = member("09121110339", { session_version: 4 });
+    stored("4827", { user_id: a.id });
+    const jar = new FakeJar();
+    jar.set("celin_code_device", `${a.id}.2.${sign(`code-device:${a.id}:2`)}`);
+    await pause();
+    expect(await tryIn(jar, "4827")).toMatchObject({ ok: true, signedIn: true });
+    const bad = new FakeJar();
+    bad.set("celin_code_device", `${a.id}.3.${sign(`code-device:${a.id}:2`)}`);
+    expect(await tryIn(bad, "4827")).toEqual({ ok: false, error: PAUSED });
   });
 });
 

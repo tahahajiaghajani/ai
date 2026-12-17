@@ -1,6 +1,6 @@
 /**
  * A tiny in-memory stand-in for the Supabase client: enough of the query builder (select / insert / update /
- * delete with eq, neq, is, in, lt, gte, contains, or(…) with eq/neq/lt/lte/gt/gte/in/is, quoted values and nested
+ * delete with eq, neq, is, not … is, in, lt, gte, contains, or(…) with eq/neq/lt/lte/gt/gte/in/is, quoted values and nested
  * and(…), order (one or more columns), limit, range, maybeSingle, single, select-after-write, upsert), optional unique
  * indexes, column defaults, `on delete cascade`, a hook that holds a request back (to play two requests in a chosen
  * order) and rpc for the server code under test. Unknown columns in a
@@ -74,6 +74,7 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
   private counting = false;
   private head = false;
   private trace: string[] = [];
+  private signal: AbortSignal | null = null;
 
   constructor(
     private db: FakeDb,
@@ -152,6 +153,13 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
     this.filters.push((r) => (r[col] ?? null) === v);
     return this;
   }
+  /** not(col, "is", null): the column is set (the only negation the code under test uses) */
+  not(col: string, op: string, v: unknown) {
+    if (op !== "is") throw new Error(`fake-db: not.${op} is not supported`);
+    this.trace.push(`not.${col}.is.${v}`);
+    this.filters.push((r) => (r[col] ?? null) !== v);
+    return this;
+  }
   in(col: string, vs: unknown[]) {
     this.trace.push(`in.${col}`);
     this.filters.push((r) => vs.includes(r[col]));
@@ -178,6 +186,11 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
   }
   maybeSingle() {
     this.one = "maybe";
+    return this;
+  }
+  /** like supabase-js: once the signal fires, the request answers with an error (a held one gives up waiting) */
+  abortSignal(signal: AbortSignal) {
+    this.signal = signal;
     return this;
   }
   single() {
@@ -269,9 +282,14 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
   }
 
   then<A, B>(ok?: ((v: { data: unknown; error: { message: string; code?: string } | null; count?: number }) => A | PromiseLike<A>) | null, fail?: ((e: unknown) => B | PromiseLike<B>) | null) {
+    const signal = this.signal;
+    const answer = () => (signal?.aborted ? { data: null, error: { message: `${(signal.reason as Error | undefined)?.name ?? "AbortError"}: The operation was aborted`, code: "" } } : this.run());
     const wait = this.db.hold?.({ table: this.name, op: this.op, cols: this.cols, trace: this.trace, values: this.values });
-    if (wait) return wait.then(() => this.run()).then(ok, fail);
-    return Promise.resolve(this.run()).then(ok, fail);
+    if (wait) {
+      const gaveUp = signal ? new Promise<void>((done) => (signal.aborted ? done() : signal.addEventListener("abort", () => done(), { once: true }))) : null;
+      return (gaveUp ? Promise.race([wait, gaveUp]) : wait).then(answer).then(ok, fail);
+    }
+    return Promise.resolve(answer()).then(ok, fail);
   }
 }
 

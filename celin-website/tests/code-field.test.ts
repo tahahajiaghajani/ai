@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { cellCount, codeDigits, keepsTyping, LONG, pastedCode, pasteInto, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
+import { cellCount, codeDigits, insertInto, keepsTyping, LONG, pastedCode, pasteInto, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
 import { commonCopy } from "@/content/copy/common";
 
 /**
@@ -85,6 +85,15 @@ describe("«keep typing» (the first four digits of an older 12-digit code)", ()
     expect(typeIn("19305561", "4827")).toEqual(["482719305561"]);
   });
 
+  it("the texts that ask for a waiting code name no length (a member may still hold an older 12-digit one)", async () => {
+    const { accountCopy } = await import("@/content/copy/account");
+    expect(accountCopy("fa").membership.issuedText).toBe("کدی را که در پیام‌ها یا پیامک دریافت کرده‌اید، این‌جا وارد کنید.");
+    expect(accountCopy("en").membership.issuedText).toBe("Enter the code from your messages or text message here.");
+    // the pro bar has no field of its own, only «ورود با کد»: no «here», and what the code is for
+    expect(commonCopy("fa").proBar.issuedText).toBe("کدی را که در پیام‌ها یا پیامک دریافت کرده‌اید وارد کنید تا قیمت‌ها نمایش داده شود.");
+    expect(commonCopy("en").proBar.issuedText).toBe("Enter the code from your messages or text message to see prices.");
+  });
+
   it("says so in one quiet line, in both languages", () => {
     expect(commonCopy("fa").proSheet.keepTyping).toBe("ادامه‌ی کد ۱۲ رقمی خود را وارد کنید.");
     expect(commonCopy("en").proSheet.keepTyping).toBe("Keep typing your 12-digit code.");
@@ -141,7 +150,8 @@ describe("pasting the rest of an older code after «keep typing»", () => {
   it("adds what is pasted to the first group instead of replacing it, as long as it fits", () => {
     expect(pasteInto("6656", "6656", "1228 5418")).toBe("665612285418");
     expect(pasteInto("6656", "6656", "12285418")).toBe("665612285418");
-    expect(pasteInto("6656", "6656", "۱۲۲۸")).toBe("66561228");
+    expect(pasteInto("6656", "6656", "۱۲۲۸ ۵۴")).toBe("6656122854");
+    // four digits that finish the 12: the last group
     expect(pasteInto("66561228", "6656", "5418")).toBe("665612285418");
     // the code it sends at 12 digits, like typing does
     expect(submitsOnChange("6656", pasteInto("6656", "6656", "1228 5418")!)).toBe(true);
@@ -153,6 +163,41 @@ describe("pasting the rest of an older code after «keep typing»", () => {
     expect(pasteInto("66561228", "6656", "1111 2222")).toBe("1111");
   });
 
+  // what the site sends with a 4-digit code: the SMS, the admin's «کپی پیام» and the Telegram share
+  const texts = (code: string) => [
+    `سلین | کد عضویت شما: \u200e${code}\nورود: celin.ir/pro`,
+    `سلین | کد اختصاصی شما: \u200e${code}\nورود: https://celin2024.ir:8443/pro`,
+    `https://celin2024.ir:8443/pro\nسلین | کد اختصاصی شما: \u200e${code}`,
+  ];
+
+  it("a whole message holding a code replaces the first group, though its digits would fit (the SMS, «کپی پیام», Telegram)", () => {
+    for (const text of texts("2680")) {
+      expect(pasteInto("3197", "3197", text)).toBe("2680");
+      expect(pasteInto("3197", "3197", text, { start: 4, end: 4 })).toBe("2680");
+    }
+    // so does any text with a code after a colon or other words around the digits
+    expect(pasteInto("3197", "3197", "code: 2680")).toBe("2680");
+    expect(pasteInto("3197", "3197", "کد 2680")).toBe("2680");
+  });
+
+  it("four digits on their own replace the first group (the code copied from a message or «Copy code» after a typo), and are sent", () => {
+    expect(pasteInto("3197", "3197", "2680", { start: 4, end: 4 })).toBe("2680");
+    expect(pasteInto("3197", "3197", "2680")).toBe("2680");
+    expect(pasteInto("3197", "3197", "۲۶۸۰", { start: 4, end: 4 })).toBe("2680");
+    expect(pasteInto("3197", "3197", " 2680\n", { start: 4, end: 4 })).toBe("2680");
+    expect(submitsOnChange("3197", pasteInto("3197", "3197", "2680", { start: 4, end: 4 })!)).toBe(true);
+    // also after a fifth digit was typed
+    expect(pasteInto("31971", "3197", "2680", { start: 5, end: 5 })).toBe("2680");
+  });
+
+  it("a paste over a selection replaces what is selected: select-all, then the code", () => {
+    expect(pasteInto("3197", "3197", "2680", { start: 0, end: 4 })).toBe("2680");
+    expect(pasteInto("31971930", "3197", "2680", { start: 0, end: 8 })).toBe("2680");
+    for (const text of texts("2680")) expect(pasteInto("3197", "3197", text, { start: 0, end: 4 })).toBe("2680");
+    // the rest of the code with the caret after the digits is still added
+    expect(pasteInto("3197", "3197", "1930 5561", { start: 4, end: 4 })).toBe("319719305561");
+  });
+
   it("without «keep typing», a paste gives the code in it (pastedCode); fewer than four digits are left to the browser", () => {
     expect(pasteInto("", null, "1228 5418")).toBe("1228");
     expect(pasteInto("6656", null, "1228 5418")).toBe("1228");
@@ -160,6 +205,61 @@ describe("pasting the rest of an older code after «keep typing»", () => {
     expect(pasteInto("1111", "6656", "1228 5418")).toBe("1228");
     expect(pasteInto("", null, "12")).toBeNull();
     expect(pasteInto("6656", "6656", "abc")).toBeNull();
+  });
+});
+
+describe("a keyboard that puts a whole code in at once (no paste event)", () => {
+  /** what the field holds after one change of the input to `raw`, as code-input.tsx's input() does */
+  const after = (value: string, moreFor: string | null, raw: string) => insertInto(value, moreFor, raw) ?? pastedCode(raw);
+
+  it("a code of now that a keyboard suggestion, its clipboard chip or SMS autofill adds replaces the first group, and is sent", () => {
+    for (const raw of ["64692560", "6469۲۵۶۰", "6469 2560", "6469\u200e2560"]) {
+      expect(insertInto("6469", "6469", raw)).toBe("2560");
+      expect(submitsOnChange("6469", after("6469", "6469", raw))).toBe(true);
+    }
+    // so does a whole message (its code after the colon), though its digits would fit
+    expect(insertInto("6469", "6469", "6469سلین | کد عضویت شما: \u200e2560\nورود: celin.ir/pro")).toBe("2560");
+  });
+
+  it("the rest of an older code (eight more digits, or the last four of twelve) is added to it, as a paste of it is", () => {
+    expect(insertInto("6469", "6469", "646919305561")).toBe("646919305561");
+    expect(insertInto("6469", "6469", "64691930 5561")).toBe("646919305561");
+    expect(insertInto("64691930", "6469", "646919305561")).toBe("646919305561");
+    // the same as pasting that text at the caret
+    for (const [value, text] of [["6469", "2560"], ["6469", "19305561"], ["64691930", "5561"]]) expect(insertInto(value, "6469", value + text)).toBe(pasteInto(value, "6469", text));
+  });
+
+  it("typing digit by digit and a value the input replaced itself go on as usual", () => {
+    // one to three digits at once: typing
+    expect(insertInto("6469", "6469", "64691")).toBeNull();
+    expect(insertInto("6469", "6469", "6469193")).toBeNull();
+    expect(insertInto("111", null, "1112")).toBeNull();
+    expect(insertInto("", null, "1")).toBeNull();
+    // the keyboard replaced the digits there (a suggestion over the whole field): the value is the new code itself
+    expect(insertInto("6469", "6469", "2560")).toBeNull();
+    expect(after("6469", "6469", "2560")).toBe("2560");
+  });
+
+  it("after a wrong code, or a few digits typed, the code a keyboard or SMS autofill puts in replaces them and is sent", () => {
+    // the member typed a wrong code, saw the error, then took the code from the SMS (suggestion, clipboard chip, autofill)
+    expect(insertInto("1112", null, "11127636")).toBe("7636");
+    expect(submitsOnChange("1112", after("1112", null, "11127636"))).toBe(true);
+    expect(insertInto("12", null, "127636")).toBe("7636");
+    expect(insertInto("6469", null, "64692560")).toBe("2560");
+    // the field no longer starts with the digits «keep typing» was for: no «keep typing» either
+    expect(insertInto("4827", "6469", "48272560")).toBe("2560");
+    // a whole message (its code after the colon), and a whole older code
+    expect(insertInto("1112", null, "1112سلین | کد عضویت شما: \u200e7636\nورود: celin.ir/pro")).toBe("7636");
+    expect(insertInto("1112", null, "1112482719305561")).toBe("482719305561");
+    // the same as pasting that text
+    for (const [value, text] of [["1112", "7636"], ["12", "7636"], ["6469", "2560"]]) expect(insertInto(value, null, value + text)).toBe(pasteInto(value, null, text));
+  });
+
+  it("digits that make up the twelve of an older code are added to the digits there, also before «keep typing» came back", () => {
+    expect(insertInto("4827", null, "482719305561")).toBe("482719305561");
+    expect(insertInto("48271", null, "48271 9305561")).toBe("482719305561");
+    expect(insertInto("", null, "4827 1930 5561")).toBe("482719305561");
+    expect(submitsOnChange("4827", after("4827", null, "482719305561"))).toBe(true);
   });
 });
 
@@ -173,7 +273,11 @@ describe("the code field uses those rules", () => {
     expect(src).toContain("if (submitsOnChange(prev, d)) void submit(d);");
     // a pasted text (also one a keyboard inserts as typing) gives the code in it
     expect(src).toContain("const d = pastedCode(raw);");
-    expect(src).toContain('const d = pasteInto(valueRef.current, moreFor, e.clipboardData.getData("text"));');
+    // with the field's selection: a paste over selected digits replaces them
+    expect(src).toContain('const d = pasteInto(valueRef.current, moreFor, e.clipboardData.getData("text"), { start: el.selectionStart, end: el.selectionEnd });');
+    // a change that puts four digits or more in at once is read like a paste of them (insertInto)
+    expect(src).toContain("onChange={(e) => input(e.target.value)}");
+    expect(src).toContain("change(insertInto(valueRef.current, moreFor, raw) ?? raw);");
   });
 
   it("answers «keep typing» with no error and no shake: the digits stay, 12 cells, one quiet line", () => {
