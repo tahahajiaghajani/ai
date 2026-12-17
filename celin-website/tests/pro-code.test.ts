@@ -780,7 +780,7 @@ describe("two issues for one account at the same moment", () => {
     draws("5930");
     await setMemberPro(a.u.id, true);
     stillOpen(a.u);
-    expect(await revokeMemberCode(open(a.u.id)[0].id as string)).toEqual({ ended: true, passwordCleared: true, pro: true, carried: true, already: false });
+    expect(await revokeMemberCode(open(a.u.id)[0].id as string)).toEqual({ ended: true, passwordCleared: true, pro: true, active: false, carried: true, already: false });
     ended(a.u);
     const b = leaked("09121110328", "3456");
     draws("6040", "7150");
@@ -846,7 +846,7 @@ describe("two issues for one account at the same moment", () => {
     expect(await pro.proStatus(u.id)).toMatchObject({ active: true, level: "member" });
     draws("5930", "6040");
     await setMemberPro(u.id, true);
-    expect(await setMemberPro(u.id, false)).toEqual({ changed: true });
+    expect(await setMemberPro(u.id, false)).toEqual({ changed: true, left: "issued" });
     // the Pro code now works as a membership code — once entered: the session the used code opened (never the Pro
     // code) sees no prices, and the panel shows no membership
     expect(await pro.proStatus(u.id)).toMatchObject({ active: false, level: null, issued: true, expiresAt: null });
@@ -925,7 +925,7 @@ describe("two issues for one account at the same moment", () => {
     const { enterCode } = await import("@/app/actions/account");
     expect(await enterCode({ code: "6040", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
     stillOpen(b.u);
-    expect(await revokeMemberCode(b.used.id as string)).toEqual({ ended: true, passwordCleared: true, pro: true, carried: false, already: true });
+    expect(await revokeMemberCode(b.used.id as string)).toEqual({ ended: true, passwordCleared: true, pro: true, active: false, carried: false, already: true });
     ended(b.u);
     // at the very moment of the upgrade: after its revoke of the used code, before it wrote that use onto the Pro code
     const c = leaked("09121110340", "4567");
@@ -937,7 +937,7 @@ describe("two issues for one account at the same moment", () => {
       return revoked.then(() => undefined);
     };
     expect(await setMemberPro(c.u.id, true)).toEqual({ changed: true, sent: "pro" });
-    expect(await revoked!).toEqual({ ended: true, passwordCleared: true, pro: true, carried: false, already: true });
+    expect(await revoked!).toEqual({ ended: true, passwordCleared: true, pro: true, active: false, carried: false, already: true });
     ended(c.u);
   });
 
@@ -952,6 +952,115 @@ describe("two issues for one account at the same moment", () => {
     expect(await adminRevokeCode({ id: used.id })).toEqual({ ok: true, message: "این کد پیش‌تر باطل شده بود یا جایش را به کد تازه‌تری داده بود؛ چیزی تغییر نکرد." });
     ended(u);
     expect(inbox(u.id).filter((m) => /باطل شد|پایان یافت/.test(m.title_fa))).toEqual([]);
+  });
+
+  it("«باطل کردن» of the used code a Pro upgrade replaced changes nothing once that Pro code was replaced or revoked: that signed the member out already, and what the member opened since stays", async () => {
+    await asAdmin();
+    const { issueForMember, revokeMemberCode, setMemberPro } = await import("@/lib/members");
+    const { adminRevokeCode } = await import("@/app/actions/admin-members");
+    const { enterCode } = await import("@/app/actions/account");
+    const nothing = { ok: true, message: "این کد پیش‌تر باطل شده بود یا جایش را به کد تازه‌تری داده بود؛ چیزی تغییر نکرد." };
+    // «کد تازه» of the Pro code (it carried the use): signed out then; the member enters the new code and sets a
+    // password from that session; a page loaded before the upgrade then revokes the used code
+    const a = leaked("09121110350");
+    draws("5930", "6040");
+    await setMemberPro(a.u.id, true);
+    expect(await issueForMember(a.u.id)).toMatchObject({ code: "6040", ended: true, carried: true });
+    ended(a.u);
+    h.jar = new FakeJar();
+    expect(await enterCode({ code: "6040", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+    Object.assign(a.u, { password_hash: "scrypt$new", password_from_code: true });
+    expect(await adminRevokeCode({ id: a.used.id })).toEqual(nothing);
+    expect([a.u.session_version, a.u.password_hash, a.u.password_from_code]).toEqual([3, "scrypt$new", true]);
+    // the same once the member had entered the Pro code before it was replaced (the entry overwrote the carried use)
+    const b = leaked("09121110351", "3456");
+    draws("7150", "8260");
+    await setMemberPro(b.u.id, true);
+    h.jar = new FakeJar();
+    expect(await enterCode({ code: "7150", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+    expect(await issueForMember(b.u.id)).toMatchObject({ code: "8260", ended: true, carried: false });
+    ended(b.u);
+    expect(await revokeMemberCode(b.used.id as string)).toEqual({ ended: false, passwordCleared: false, pro: true, active: false, carried: false, already: true });
+    ended(b.u);
+    // «باطل کردن» of the Pro code: signed out then; a stale revoke of the used code afterwards changes nothing (twice)
+    const c = leaked("09121110352", "4567");
+    draws("9370");
+    await setMemberPro(c.u.id, true);
+    expect(await revokeMemberCode(open(c.u.id)[0].id as string)).toMatchObject({ ended: true, carried: true });
+    ended(c.u);
+    expect(await adminRevokeCode({ id: c.used.id })).toEqual(nothing);
+    expect(await adminRevokeCode({ id: c.used.id })).toEqual(nothing);
+    ended(c.u);
+  });
+
+  it("«برداشتن Pro» says whether the account still sees members' prices: only with a code the member has entered", async () => {
+    await asAdmin();
+    const { adminIssueCode, adminRevokeCode, adminSetPro } = await import("@/app/actions/admin-members");
+    const { enterCode } = await import("@/app/actions/account");
+    // a Pro code that only carries the use of the code before it: no prices until it is entered
+    const a = leaked("09121110353");
+    draws("5930");
+    await adminSetPro({ id: a.u.id, on: true });
+    expect(await adminSetPro({ id: a.u.id, on: false })).toEqual({ ok: true, message: "Pro برداشته شد؛ عضو تا کدش را وارد نکند قیمتی نمی‌بیند (کدش کار می‌کند)." });
+    expect(await pro.proStatus(a.u.id)).toMatchObject({ active: false, level: null, issued: true });
+    // revoking it: no prices were shown with it, the member was signed out (they had signed in with the code before it)
+    // and gets the note that the membership has ended
+    expect(await adminRevokeCode({ id: open(a.u.id)[0].id })).toEqual({
+      ok: true,
+      message: "کد باطل شد. عضو این کد را وارد نکرده بود، اما پیش‌تر با کد قبلی وارد شده بود؛ از همه‌ی دستگاه‌ها خارج شد و رمزی که با کد ساخته بود پاک شد.",
+    });
+    ended(a.u);
+    expect(inbox(a.u.id).map((m) => m.title_fa)).toContain("عضویت شما پایان یافت");
+    // the member entered the Pro code: members' prices once Pro is taken back
+    const b = leaked("09121110354", "3456");
+    draws("6040");
+    await adminSetPro({ id: b.u.id, on: true });
+    h.jar = new FakeJar();
+    expect(await enterCode({ code: "6040", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+    expect(await adminSetPro({ id: b.u.id, on: false })).toEqual({ ok: true, message: "Pro برداشته شد؛ این حساب از این پس قیمت اعضا را می‌بیند (کدش کار می‌کند)." });
+    expect(await pro.proStatus(b.u.id)).toMatchObject({ active: true, level: "member" });
+    expect(await adminRevokeCode({ id: open(b.u.id)[0].id })).toEqual({
+      ok: true,
+      message: "کد باطل شد؛ قیمت‌ها برای این حساب دیگر نمایش داده نمی‌شود. عضو از همه‌ی دستگاه‌ها خارج شد و رمزی که با این کد ساخته بود پاک شد.",
+    });
+    // a Pro account with no code left
+    const v = member("09121110355", { pro_at: ago(1), pro_by: "admin", pro_off_at: null });
+    expect(await adminSetPro({ id: v.id, on: false })).toEqual({ ok: true, message: "Pro برداشته شد؛ این حساب کد معتبری ندارد و قیمتی نمی‌بیند. برای قیمت اعضا، کد تازه صادر کنید." });
+    // a membership code never entered: revoking it ends no prices (none were shown with it), and the member gets no note
+    draws("7150");
+    expect(await adminIssueCode({ userId: v.id, days: 30 })).toMatchObject({ ok: true, code: "7150", pro: false });
+    expect(await adminRevokeCode({ id: open(v.id)[0].id })).toEqual({ ok: true, message: "کد باطل شد." });
+    expect(inbox(v.id).filter((m) => /پایان یافت/.test(m.title_fa))).toEqual([]);
+  });
+
+  it("a Pro account's «کد تازه» dialog names a Pro code and asks no validity (a Pro code never expires)", async () => {
+    await asAdmin();
+    const { adminIssueCode, adminSetPro } = await import("@/app/actions/admin-members");
+    const a = leaked("09121110356");
+    draws("5930", "6040");
+    await adminSetPro({ id: a.u.id, on: true });
+    expect(await adminIssueCode({ userId: a.u.id, days: 30 })).toMatchObject({ ok: true, code: "6040", pro: true });
+    expect(open(a.u.id).map((r) => [r.kind, r.expires_at])).toEqual([["pro", null]]);
+    const { createElement } = await import("react");
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { CodeDialog, DaysDialog } = await import("@/components/admin/pro-code-dialog");
+    const shown = (pro?: boolean) => renderToStaticMarkup(createElement(CodeDialog, { value: { code: "6040", fresh: true, pro }, siteUrl: "https://celin.test", onClose: () => undefined }));
+    expect(shown(true)).toContain(">کد Pro صادر شد</h2>");
+    expect(shown(false)).toContain(">کد عضویت صادر شد</h2>");
+    const ask = (noDays?: boolean) => renderToStaticMarkup(createElement(DaysDialog, { open: true, onClose: () => undefined, title: "t", confirmLabel: "صدور کد", defaultDays: 30, onConfirm: () => undefined, noDays }));
+    expect(ask(true)).not.toContain("مدت اعتبار");
+    expect(ask(false)).toContain("مدت اعتبار از امروز");
+    // the user page tells the button the account is Pro; the button titles and words its dialog by it, and the result
+    // dialog follows the action's answer
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const src = (f: string) => readFileSync(path.resolve(__dirname, "..", f), "utf8");
+    expect(src("src/app/(fa)/admin/(panel)/users/[id]/page.tsx")).toContain('pro={m.level === "pro"}');
+    const button = src("src/components/admin/pro-actions.tsx").slice(src("src/components/admin/pro-actions.tsx").indexOf("export function IssueCodeButton"));
+    expect(button).toContain('title={pro ? "صدور کد Pro" : "صدور کد عضویت"}');
+    expect(button).toContain("noDays={pro}");
+    expect(button).toContain('{pro ? "کد Pro تازه" : "کد عضویت تازه"} برای');
+    expect(button).toContain("fresh: true, pro: r.pro });");
   });
 
   it("an issue that a Pro upgrade replaces at the same moment ends the carried use it signed out for: the Pro code then says it was not entered, and the next «کد تازه» signs nobody out again", async () => {

@@ -121,6 +121,7 @@ export function IssueCodeButton({
   phone,
   defaultDays,
   replaces,
+  pro,
   size = "sm",
   variant = "secondary",
   label = "صدور کد تازه",
@@ -131,6 +132,8 @@ export function IssueCodeButton({
   defaultDays: number;
   /** the member already has an open code (it will be revoked) */
   replaces?: boolean;
+  /** the account is Pro: it gets a Pro code, which never expires (issueForMember) */
+  pro?: boolean;
   size?: Size;
   variant?: "secondary" | "gold" | "primary";
   label?: string;
@@ -147,9 +150,10 @@ export function IssueCodeButton({
       <DaysDialog
         open={open}
         onClose={close}
-        title="صدور کد عضویت"
+        title={pro ? "صدور کد Pro" : "صدور کد عضویت"}
         confirmLabel="صدور کد"
         defaultDays={defaultDays}
+        noDays={pro}
         pending={pending}
         error={error}
         onConfirm={(days) =>
@@ -158,14 +162,15 @@ export function IssueCodeButton({
             inline: true,
             onOk: (r) => {
               close();
-              show({ code: r.code, name, phone, note: r.note, warn: r.warn, href: `/admin/users/${userId}`, fresh: true });
+              // the server's answer says which code it issued (the account may have become Pro or stopped being Pro since)
+              show({ code: r.code, name, phone, note: r.note, warn: r.warn, href: `/admin/users/${userId}`, fresh: true, pro: r.pro });
             },
             onError: failed,
           })
         }
       >
         <p className="text-sm leading-7 text-ink-2">
-          کد عضویت تازه برای <span className="font-medium">{name || "این حساب"}</span> صادر می‌شود.
+          {pro ? "کد Pro تازه" : "کد عضویت تازه"} برای <span className="font-medium">{name || "این حساب"}</span> صادر می‌شود{pro ? " (بدون انقضا)" : ""}.
           {replaces && <span className="mt-1 block text-warning">کد فعلی این حساب باطل می‌شود.</span>}
         </p>
       </DaysDialog>

@@ -120,6 +120,7 @@ export default async function UserPage({ params }: { params: Promise<{ id: strin
                   phone={m.phone}
                   defaultDays={defaultDays}
                   replaces={Boolean(open)}
+                  pro={m.level === "pro"}
                   variant={open ? "secondary" : "gold"}
                   label={open ? "کد تازه" : "صدور کد عضویت"}
                 />

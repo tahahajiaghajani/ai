@@ -24,6 +24,8 @@ export interface ShownCode {
   href?: string;
   /** a freshly issued code (vs. a stored one shown again) */
   fresh?: boolean;
+  /** a Pro code (a Pro account's «کد تازه»), not a membership code */
+  pro?: boolean;
 }
 
 const Ctx = createContext<{ show: (c: ShownCode) => void; superseded: (text: string) => void; siteUrl: string } | null>(null);
@@ -99,7 +101,7 @@ export function CodeDialog({ value, siteUrl, onClose }: { value: ShownCode | nul
   const msg = v ? codeMessage(v.code, siteUrl) : "";
   const phone = v?.phone && /^09\d{9}$/.test(v.phone) ? v.phone : "";
   return (
-    <Dialog open={Boolean(v)} onClose={onClose} title={v?.fresh ? "کد عضویت صادر شد" : "کد اختصاصی"}>
+    <Dialog open={Boolean(v)} onClose={onClose} title={v?.fresh ? (v.pro ? "کد Pro صادر شد" : "کد عضویت صادر شد") : "کد اختصاصی"}>
       {v && (
         <div className="space-y-5">
           {(v.name || phone) && (
@@ -188,7 +190,10 @@ export function DaysPicker({ value, onChange, defaultDays }: { value: number; on
   );
 }
 
-/** Dialog that asks for a validity and runs `onConfirm(days)`; `error`: the action's answer, shown above its buttons (a toast would sit under the dialog). */
+/**
+ * Dialog that asks for a validity and runs `onConfirm(days)`; `error`: the action's answer, shown above its buttons (a
+ * toast would sit under the dialog). `noDays`: no validity to choose (a Pro code never expires).
+ */
 export function DaysDialog({
   open,
   onClose,
@@ -198,6 +203,7 @@ export function DaysDialog({
   pending,
   onConfirm,
   error,
+  noDays,
   children,
 }: {
   open: boolean;
@@ -208,6 +214,7 @@ export function DaysDialog({
   pending?: boolean;
   onConfirm: (days: number) => void;
   error?: string;
+  noDays?: boolean;
   children?: ReactNode;
 }) {
   const [days, setDays] = useState(defaultDays);
@@ -215,10 +222,12 @@ export function DaysDialog({
     <Dialog open={open} onClose={onClose} title={title}>
       <div className="space-y-5">
         {children}
-        <div>
-          <div className="mb-2 text-xs font-medium text-ink-2">مدت اعتبار از امروز</div>
-          <DaysPicker value={days} onChange={setDays} defaultDays={defaultDays} />
-        </div>
+        {!noDays && (
+          <div>
+            <div className="mb-2 text-xs font-medium text-ink-2">مدت اعتبار از امروز</div>
+            <DaysPicker value={days} onChange={setDays} defaultDays={defaultDays} />
+          </div>
+        )}
         {error && (
           <p role="alert" className="flex items-start gap-2 text-sm leading-7 text-danger">
             <Icon name="warning" className="mt-1.5 size-4 shrink-0" />

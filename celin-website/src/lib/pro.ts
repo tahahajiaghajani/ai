@@ -642,7 +642,7 @@ async function readBack(c: NonNullable<ReturnType<typeof db>>, userId: string, i
 }
 
 /** Whether row `a` was stored after row `b`: created_at to the microsecond (Date.parse keeps milliseconds only), then id. */
-function storedAfter(a: Pick<CodeRow, "id" | "created_at">, b: Pick<CodeRow, "id" | "created_at">): boolean {
+export function storedAfter(a: Pick<CodeRow, "id" | "created_at">, b: Pick<CodeRow, "id" | "created_at">): boolean {
   const micros = (t: string) => Date.parse(t) * 1000 + Number(((/\.(\d+)/.exec(t)?.[1] ?? "") + "000000").slice(3, 6));
   const d = micros(a.created_at) - micros(b.created_at);
   return d > 0 || (d === 0 && a.id > b.id);

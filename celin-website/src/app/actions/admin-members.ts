@@ -136,7 +136,7 @@ export async function adminRejectRequest(input: Record<string, unknown>): Promis
   });
 }
 
-export async function adminIssueCode(input: Record<string, unknown>): Promise<Result<{ code: string; note: string; warn: boolean }> | Superseded> {
+export async function adminIssueCode(input: Record<string, unknown>): Promise<Result<{ code: string; note: string; warn: boolean; pro: boolean }> | Superseded> {
   return guard(async () => {
     const done = await issuing(() => issueForMember(text(input.userId, 40), input.days));
     if (!("r" in done)) return done;
@@ -149,7 +149,7 @@ export async function adminIssueCode(input: Record<string, unknown>): Promise<Re
       : r.carried
         ? ` عضو کد قبلی را وارد نکرده بود، اما پیش‌تر با کد پیش از آن وارد شده بود؛ از همه‌ی دستگاه‌ها خارج شد${r.passwordCleared ? " و رمزی که با کد ساخته بود پاک شد" : ""}.`
         : ` کد قبلی (که استفاده شده بود) باطل شد و عضو از همه‌ی دستگاه‌ها خارج شد${r.passwordCleared ? "؛ رمزی هم که با آن کد ساخته شده بود پاک شد" : ""}.`;
-    return { ok: true, message: r.pro ? "کد Pro تازه صادر شد (کدهای قبلی این حساب باطل شدند)." : "کد عضویت تازه صادر شد (کدهای قبلی این حساب باطل شدند).", code: r.code, note: `${d.note}${ended}`, warn: d.warn };
+    return { ok: true, message: r.pro ? "کد Pro تازه صادر شد (کدهای قبلی این حساب باطل شدند)." : "کد عضویت تازه صادر شد (کدهای قبلی این حساب باطل شدند).", code: r.code, note: `${d.note}${ended}`, warn: d.warn, pro: r.pro };
   });
 }
 
@@ -158,12 +158,14 @@ function revokedMessage(r: Revoked): string {
   const pw = r.passwordCleared ? (r.carried || r.already ? " و رمزی که با کد ساخته بود پاک شد" : " و رمزی که با این کد ساخته بود پاک شد") : "";
   const proNote = "این حساب Pro است و قیمت عمده را همچنان می‌بیند (برای پایان Pro، «برداشتن Pro»).";
   if (r.already) {
-    // a page loaded before the code was replaced: only a Pro upgrade's replacement left what it opened open
+    // a page loaded before the code was replaced: only a Pro upgrade's replacement leaves what it opened open, until
+    // that Pro code is replaced or revoked too (revokedBefore)
     if (!r.ended) return "این کد پیش‌تر باطل شده بود یا جایش را به کد تازه‌تری داده بود؛ چیزی تغییر نکرد.";
     return `این کد پیش‌تر جایش را به کد Pro داده بود؛ چون استفاده شده بود، عضو حالا از همه‌ی دستگاه‌ها خارج شد${pw}.${r.pro ? ` ${proNote}` : ""}`;
   }
   const extra = !r.ended ? "" : r.carried ? ` عضو این کد را وارد نکرده بود، اما پیش‌تر با کد قبلی وارد شده بود؛ از همه‌ی دستگاه‌ها خارج شد${pw}.` : ` عضو از همه‌ی دستگاه‌ها خارج شد${pw}.`;
-  return r.pro ? `کد باطل شد؛ ${proNote}${extra}` : `کد باطل شد؛ قیمت‌ها برای این حساب دیگر نمایش داده نمی‌شود.${extra}`;
+  // the members' prices end only with a code the member had entered (one never entered showed none)
+  return r.pro ? `کد باطل شد؛ ${proNote}${extra}` : r.active ? `کد باطل شد؛ قیمت‌ها برای این حساب دیگر نمایش داده نمی‌شود.${extra}` : `کد باطل شد.${extra}`;
 }
 
 export async function adminRevealCode(input: Record<string, unknown>): Promise<Result<{ code: string }>> {
@@ -178,14 +180,24 @@ export async function adminRevokeCode(input: Record<string, unknown>): Promise<R
   });
 }
 
-/** Pro by hand: on → Pro now with its own code (as when the threshold is reached); off → back to the members' prices. */
+/** The answer to «برداشتن Pro», by the account's open code (setMemberPro's `left`). */
+const TAKEN_BACK = {
+  active: "Pro برداشته شد؛ این حساب از این پس قیمت اعضا را می‌بیند (کدش کار می‌کند).",
+  issued: "Pro برداشته شد؛ عضو تا کدش را وارد نکند قیمتی نمی‌بیند (کدش کار می‌کند).",
+  none: "Pro برداشته شد؛ این حساب کد معتبری ندارد و قیمتی نمی‌بیند. برای قیمت اعضا، کد تازه صادر کنید.",
+  unknown: "Pro برداشته شد.",
+} as const;
+
+/** Pro by hand: on → Pro now with its own code (as when the threshold is reached); off → back to the members' prices, with a code the member has entered. */
 export async function adminSetPro(input: Record<string, unknown>): Promise<Result> {
   return guard(async () => {
     const on = input.on === true;
     const r = await setMemberPro(text(input.id, 40), on);
     refresh();
     if (!r.changed) return { ok: true, message: on ? "این حساب از قبل Pro بود." : "این حساب Pro نبود." };
-    if (!on) return { ok: true, message: "Pro برداشته شد؛ این حساب از این پس قیمت اعضا را می‌بیند (کدش کار می‌کند)." };
+    // members' prices only with a code the member has entered (a Pro code that only carries the use of the code before
+    // it was not entered: setMemberPro's `left`)
+    if (!on) return { ok: true, message: TAKEN_BACK[r.left ?? "unknown"] };
     // a Pro code nearly always; only when none could be issued, the member's current code (or none) went with the message
     const message =
       r.sent === "pro"
