@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, useTransition } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useTransition } from "react";
 import type { Result } from "@/lib/action";
 
 type Toast = { id: number; ok: boolean; text: string };
@@ -9,17 +9,34 @@ export function toast(ok: boolean, text: string) {
   window.dispatchEvent(new CustomEvent("celin:toast", { detail: { ok, text } }));
 }
 
+/** The toaster's distance from the foot of the screen (bottom-5). */
+const FOOT_GAP = 20;
+
 /**
- * The panel's messages, at the foot of the screen. A manual popover, open from the start (an empty strip that lets
- * clicks through), so its live region is there before any message and screen readers read each one; shown again when a
- * message arrives while a modal dialog is open, so it is drawn in the top layer above that dialog (and its blurred
- * backdrop) instead of under it.
+ * Whether the messages go to the top of the screen: while a modal dialog is open and the room under its box is too
+ * small for them (a phone, where the box reaches almost to the foot), they would sit on its buttons.
+ */
+function overDialogFoot(el: HTMLElement): boolean {
+  const dialog = document.querySelector("dialog:modal");
+  if (!dialog) return false;
+  const box = (dialog.firstElementChild ?? dialog).getBoundingClientRect();
+  return window.innerHeight - box.bottom < el.offsetHeight + FOOT_GAP;
+}
+
+/**
+ * The panel's messages, at the foot of the screen — or at its top while a modal dialog leaves no room for them under
+ * its box (overDialogFoot), so they never cover the dialog's buttons. A manual popover, open from the start (an empty
+ * strip that lets clicks through), so its live region is there before any message and screen readers read each one;
+ * shown again when a message arrives while a modal dialog is open, so it is drawn in the top layer above that dialog
+ * (and its blurred backdrop) instead of under it.
  */
 export function Toaster() {
   const [items, setItems] = useState<Toast[]>([]);
+  const [top, setTop] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const shown = useRef(0);
-  useEffect(() => {
+  // before the browser paints, so a message never shows for a moment on the dialog's buttons
+  useLayoutEffect(() => {
     const el = ref.current;
     const added = items.length > 0 && items[items.length - 1].id !== shown.current;
     shown.current = items.length ? items[items.length - 1].id : 0;
@@ -32,6 +49,7 @@ export function Toaster() {
     } catch {
       // detached, or popovers not supported after all: the messages still show, as a fixed block
     }
+    if (added) setTop(overDialogFoot(el));
   }, [items]);
   useEffect(() => {
     let n = 0;
@@ -51,7 +69,7 @@ export function Toaster() {
       ref={ref}
       popover="manual"
       aria-live="polite"
-      className="pointer-events-none fixed inset-x-0 top-auto bottom-5 z-[100] m-0 h-auto w-auto max-w-none overflow-visible border-0 bg-transparent p-0 px-4 text-ink [&:popover-open]:flex [&:popover-open]:flex-col [&:popover-open]:items-center [&:popover-open]:gap-2"
+      className={`pointer-events-none fixed inset-x-0 ${top ? "top-2 bottom-auto" : "top-auto bottom-5"} z-[100] m-0 h-auto w-auto max-w-none overflow-visible border-0 bg-transparent p-0 px-4 text-ink [&:popover-open]:flex [&:popover-open]:flex-col [&:popover-open]:items-center [&:popover-open]:gap-2`}
     >
       {items.map((t) => (
         <div key={t.id} className={`pointer-events-auto mx-auto flex w-fit max-w-lg animate-fade-in items-start gap-2.5 border bg-white px-5 py-3 text-sm shadow-[0_10px_40px_rgb(20_17_15/0.14)] ${t.ok ? "border-line" : "border-danger/40"}`}>

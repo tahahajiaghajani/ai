@@ -1066,6 +1066,12 @@ describe("two issues for one account at the same moment", () => {
     expect(toasts).toContain('if (!el.matches(":popover-open")) el.showPopover();');
     expect(toasts).not.toMatch(/items\.length && !el\.matches/);
     expect(toasts).toContain("if (!opts.inline) toast(false, r.error);");
+    // and never on an open dialog's buttons: at the top of the screen when there is no room under the dialog's box (a
+    // phone), decided before the browser paints
+    expect(toasts).toContain("return window.innerHeight - box.bottom < el.offsetHeight + FOOT_GAP;");
+    expect(toasts).toContain("if (added) setTop(overDialogFoot(el));");
+    expect(toasts).toContain('${top ? "top-2 bottom-auto" : "top-auto bottom-5"}');
+    expect(toasts).toMatch(/useLayoutEffect\(\(\) => \{\s+const el = ref\.current;/);
   });
 
   it("a new account whose code is issued twice at once: it is created, and the newer code is its code", async () => {
