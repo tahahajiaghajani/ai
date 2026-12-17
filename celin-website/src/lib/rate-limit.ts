@@ -64,27 +64,35 @@ async function storedStart(key: string): Promise<number | null | undefined> {
 }
 
 /**
- * How close after the end of the window read before a hit another window may start and still be one the hit did not
- * open (takeSlot): the time between the hit and the read after it, with room to spare.
+ * The least gap between the end of the window read before a hit and the start of the one read after it for which the
+ * hit is known to have opened (or gone into) the later one (takeSlot) — never less than the time the hit and the read
+ * after it took.
  */
 const SEAM_MS = 5000;
 
 /**
  * allow(), noting the window the hit went into, so release() gives it back to that window only — never to a later one.
- * The key's window is read before the hit and after it, and only the database's own times are compared (this server's
- * clock may be off): the same start before and after — the hit went into that window; none before — the hit's own (or
- * one opened a moment before it, which it went into too); another start after — the hit's own, unless it starts within
- * SEAM_MS of the end of the one before: then the hit may have gone into that one in its last moments and the next been
- * opened before the read, so it is not certain, and nothing is given back.
+ * The key's window is read before the hit and after it, and the windows' starts are the database's own times (this
+ * server's clock may be off): the same start before and after — the hit went into that window; none before — the hit's
+ * own (or one opened a moment before it, which it went into too); another start after — the hit's own, unless it starts
+ * so soon after the end of the one before that the hit may have gone into that one in its last moments and the next
+ * been opened before the read: then it is not certain, and nothing is given back. "So soon" is measured, not assumed:
+ * the hit and the read after it both ran between sending the hit and the read's answer, so a window that went into
+ * the database after the hit starts at most that long (this server's monotonic clock, `took`) after the end of the
+ * window the hit found; a gap wider than both `took` and SEAM_MS proves the hit is the later window's. The one thing
+ * assumed is that the database's clock and this server's monotonic clock run at the same rate over those seconds (the
+ * database's clock is not set back or forward meanwhile).
  */
 export async function takeSlot(key: string, windowSeconds: number, max: number): Promise<{ allowed: boolean; slot: Slot }> {
   const before = await storedStart(key);
+  const sent = performance.now();
   const allowed = await allow(key, windowSeconds, max);
   const after = allowed ? await storedStart(key) : undefined;
+  const took = performance.now() - sent;
   const ms = windowSeconds * 1000;
   let start: number | null = null;
   if (typeof after === "number" && before !== undefined) {
-    if (before === null || after === before || after - (before + ms) > SEAM_MS) start = after;
+    if (before === null || after === before || after - (before + ms) > Math.max(SEAM_MS, took)) start = after;
   }
   return { allowed, slot: { key, window: windowSeconds, start } };
 }

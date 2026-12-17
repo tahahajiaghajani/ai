@@ -1702,6 +1702,35 @@ describe("failed code attempts from everywhere together", async () => {
   it.each([
     ["in one step (the SQL file's celin_release_rate_limit)", true],
     ["before the SQL file", false],
+  ])("a slot whose window is read seconds after the hit (a stalled request) never goes to the window a wrong code opened meanwhile, %s", async (_, rpc) => {
+    if (rpc) fake.rpcs.celin_release_rate_limit = releaseRpc;
+    stored("1111 2222 3333");
+    // 29 failures in an hour that ends a fifth of a second from now
+    fake.table("celin_rate_limits").push({ key: "code-fail:global:h", window_start: new Date(T0 - 3599_800).toISOString(), count: 29 });
+    // this server's monotonic clock, which the request's own timing is read from
+    const real = performance.now.bind(performance);
+    let shift = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => real() + shift);
+    // a «keep typing» request takes the hour's 30th slot; the read of the hour's window after it is held for 7 seconds,
+    // and meanwhile the hour ends and a wrong code opens the next one (6.8 seconds after the end of the first)
+    let reads = 0;
+    fake.hold = (q) => {
+      if (q.table !== "celin_rate_limits" || q.op !== "select" || q.cols !== "window_start" || ++reads !== 2) return undefined;
+      return (async () => {
+        shift += 7000;
+        vi.setSystemTime(new Date(T0 + 7000));
+        expect(await fromAnywhere("5000")).toMatchObject({ ok: false, field: "code" });
+        expect(failedThisHour()).toBe(1);
+      })();
+    };
+    expect(await fromAnywhere("1111")).toEqual({ ok: false, more: true });
+    // the slot went back to nowhere: the new hour still counts its one failure
+    expect(failedThisHour()).toBe(1);
+  });
+
+  it.each([
+    ["in one step (the SQL file's celin_release_rate_limit)", true],
+    ["before the SQL file", false],
   ])("a success that opened its window itself gets its slot back, though the window started a moment after the slot was taken, %s", async (_, rpc) => {
     if (rpc) fake.rpcs.celin_release_rate_limit = releaseRpc;
     // the database's clock: a window opened by a hit starts when the hit arrives, a few milliseconds after it was sent
