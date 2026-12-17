@@ -1,5 +1,7 @@
 import "server-only";
 
+export const SECRET_MIN = 32;
+
 /** Everything is read lazily: the build and the public pages work with no environment variable at all. */
 export const env = {
   get databaseUrl(): string {
@@ -15,9 +17,19 @@ export const env = {
   get adminPassword(): string {
     return process.env.ADMIN_PASSWORD || "";
   },
-  /** signs the admin and member sessions and seals the bot tokens; falls back to the admin password */
+  /**
+   * Signs the members' sessions. There is no stand-in for it: were the admin password used instead, every
+   * member's cookie would be a way to test guesses of that password at leisure. A value shorter than
+   * `SECRET_MIN` characters counts as absent (membership then stays closed and the system page says why).
+   */
   get appSecret(): string {
-    return process.env.APP_SECRET || process.env.ADMIN_PASSWORD || "";
+    const v = (process.env.APP_SECRET || "").trim();
+    return v.length >= SECRET_MIN ? v : "";
+  },
+  /** true when APP_SECRET is written but too short to be used */
+  get appSecretShort(): boolean {
+    const v = (process.env.APP_SECRET || "").trim();
+    return v.length > 0 && v.length < SECRET_MIN;
   },
   get siteUrl(): string {
     const v = (process.env.SITE_URL || "").trim().replace(/\/+$/, "");

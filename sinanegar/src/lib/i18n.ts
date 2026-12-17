@@ -75,8 +75,11 @@ export function date(lang: Lang, value: string, long = true): string {
  * is not a phone number.
  */
 export function phone(input: string): string {
-  let s = latinDigits(input).replace(/[\s\-().]/g, "");
+  // direction marks come along with a number copied from a Persian text
+  let s = latinDigits(input).replace(/[\s\-().\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
   if (s.startsWith("00")) s = `+${s.slice(2)}`;
+  // «+98 0912…» and «+98 (0) 912…»: the country code written before the leading zero
+  if (/^\+980\d{10}$/.test(s)) s = s.slice(3);
   if (/^\+98\d{10}$/.test(s)) s = `0${s.slice(3)}`;
   if (/^98\d{10}$/.test(s)) s = `0${s.slice(2)}`;
   if (/^9\d{9}$/.test(s)) s = `0${s}`;

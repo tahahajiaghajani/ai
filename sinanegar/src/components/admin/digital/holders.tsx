@@ -23,7 +23,7 @@ export function AccessButton({ member, item, open, name }: { member: string; ite
       <input type="hidden" name="item" value={item} />
       <input type="hidden" name="open" value={open ? "1" : "0"} />
       <button type="submit" className={`ad-btn ad-btn-small ${open ? "ad-btn-line" : "ad-btn-quiet"}`} disabled={pending} aria-busy={pending || undefined} aria-label={open ? `بازکردن این اثر برای ${name}` : `بستن این اثر برای ${name}`}>
-        {open ? "باز کن" : "بستن"}
+        {open ? "بازکردن" : "بستن"}
       </button>
     </form>
   );

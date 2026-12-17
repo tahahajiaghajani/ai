@@ -4,7 +4,7 @@ import { refresh, updateTag } from "next/cache";
 import { redirect } from "next/navigation";
 import { adminConfigured, assertAdmin, closeSession, openSession, passwordOk } from "@/lib/admin-auth";
 import { deleteRow, saveRow, setFlag } from "@/lib/entities";
-import { overLimit } from "@/lib/guard";
+import { ADMIN_SIGNIN, blocked, failed } from "@/lib/guard";
 import { latinDigits } from "@/lib/i18n";
 import { jalaliToIso } from "@/lib/jalali";
 import { ENTITIES, fieldsOf, isEntityKey, type Entity } from "@/lib/schema";
@@ -25,9 +25,13 @@ const BAD = "درخواست نادرست است.";
 
 export async function signIn(_: SignInState, form: FormData): Promise<SignInState> {
   if (!adminConfigured()) return { error: "گذرواژۀ مدیریت هنوز در تنظیمات میزبان گذاشته نشده است." };
-  if (await overLimit("admin-login", 8, 600)) return { error: "شمار تلاش‌ها از اندازه گذشت. ده دقیقۀ دیگر دوباره بیازمایید." };
+  // only wrong passwords are counted: per visitor, and all visitors together (the brake against many addresses)
+  if (await blocked(ADMIN_SIGNIN)) return { error: "شمار تلاش‌ها از اندازه گذشت. ده دقیقۀ دیگر دوباره بیازمایید." };
   const password = form.get("password");
-  if (typeof password !== "string" || !passwordOk(password)) return { error: "گذرواژه درست نیست." };
+  if (typeof password !== "string" || !passwordOk(password)) {
+    await failed(ADMIN_SIGNIN);
+    return { error: "گذرواژه درست نیست." };
+  }
   await openSession();
   redirect("/admin");
 }
@@ -47,6 +51,8 @@ function read(e: Entity, form: FormData): { input: Record<string, unknown> } | {
     return typeof v === "string" ? v : "";
   };
   const input: Record<string, unknown> = { id: text("id") };
+  // the stock the form was opened with (lib/entities.ts keeps the live count when it was not touched)
+  if (form.has("stock__was")) input.stock__was = text("stock__was");
   for (const f of fieldsOf(e)) {
     switch (f.type) {
       case "bool":

@@ -38,7 +38,7 @@ describe("what the manager sets in the panel", () => {
     expect(await getShop()).toEqual({ open: true, note: { fa: "", en: "" } });
     expect(await readSetting("photos")).toBeNull();
     const v = await notifyView();
-    expect(v.telegram).toEqual({ connected: false, name: "", chat: "", title: "", on: false, broken: false });
+    expect(v.telegram).toEqual({ connected: false, name: "", chat: "", title: "", on: false, broken: false, failed: "" });
     expect(v.orders && v.requests).toBe(true);
   });
 
@@ -63,6 +63,17 @@ describe("what the manager sets in the panel", () => {
   });
 });
 
+describe("the contact channels", () => {
+  it("shows a handle as @name, and an invite link by the channel's label instead of «@+…»", () => {
+    const c = { ...DEFAULTS.contact, telegram: "https://t.me/+AbCdEf123", bale: "https://ble.ir/joinchat/xyz", instagram: "@sinanegar" };
+    const fa = channels(c, "fa");
+    expect(fa.find((x) => x.key === "telegram")).toMatchObject({ text: "پیوستن در تلگرام", href: "https://t.me/+AbCdEf123" });
+    expect(fa.find((x) => x.key === "bale")).toMatchObject({ text: "پیوستن در بله", href: "https://ble.ir/joinchat/xyz" });
+    expect(fa.find((x) => x.key === "instagram")).toMatchObject({ text: "@sinanegar", href: "https://instagram.com/sinanegar", ltr: true });
+    expect(channels({ ...c, telegram: "https://t.me/sinanegar" }, "en").find((x) => x.key === "telegram")).toMatchObject({ text: "@sinanegar" });
+  });
+});
+
 describe("the notifying bots", () => {
   it("refuses a token that is not one, and one the messenger does not know", async () => {
     const calls = botApi({});
@@ -83,7 +94,7 @@ describe("the notifying bots", () => {
     expect(stored).not.toContain(TOKEN);
     expect(stored).toContain("v1.");
     const v = await notifyView();
-    expect(v.bale).toEqual({ connected: true, name: "@sinanegar_bot", chat: "", title: "", on: false, broken: false });
+    expect(v.bale).toEqual({ connected: true, name: "@sinanegar_bot", chat: "", title: "", on: false, broken: false, failed: "" });
     expect(JSON.stringify(v)).not.toContain("AAExample");
 
     // without a chat nothing can be sent yet
@@ -144,6 +155,43 @@ describe("the notifying bots", () => {
     botApi({ sendMessage: { ok: false, description: "Forbidden: bot was blocked by the user" } });
     const blocked = await sendTest("telegram");
     expect(!blocked.ok && blocked.error).toContain("/start");
+
+    // a chat id with a wrong digit, or a group the bot was taken out of: the chat is blamed, not the token
+    botApi({ sendMessage: { ok: false, description: "Bad Request: chat not found" } });
+    const wrong = await sendTest("telegram");
+    expect(!wrong.ok && wrong.error).toContain("/start");
+    expect(!wrong.ok && wrong.error).not.toContain("توکن");
+    botApi({ getMe: { ok: false, description: "Unauthorized" } });
+    const token = await connectBot("bale", TOKEN);
+    expect(!token.ok && token.error).toContain("توکن پذیرفته نشد");
+
+    // a failed delivery of a real order stands on the card until a message goes through again
+    botApi({ sendMessage: { ok: false, description: "Forbidden: bot was kicked from the group chat" } });
+    await notifyManager("request", "درخواست");
+    expect((await notifyView()).telegram.failed).toContain("/start");
+    botApi({ sendMessage: { ok: true, result: {} } });
+    await notifyManager("request", "درخواست");
+    expect((await notifyView()).telegram.failed).toBe("");
+  });
+
+  it("finds a channel as the receiving chat too", async () => {
+    botApi({ getUpdates: { ok: true, result: [{ update_id: 1, channel_post: { chat: { id: -100123, title: "کانال سفارش‌ها", type: "channel" } } }] } });
+    expect(await findChat("telegram")).toEqual({ ok: true, title: "کانال سفارش‌ها" });
+    expect((await notifyView()).telegram).toMatchObject({ chat: "-100123", on: true });
+  });
+
+  it("does not hand a stored value of the wrong type to the pages", async () => {
+    const d = await db();
+    await d.query("insert into sinanegar_settings (key, value) values ('contact', $1::jsonb) on conflict (key) do update set value = excluded.value", [JSON.stringify({ email: 5, address: "x", hours: null, mobile: "09120000000" })]);
+    const c = await readSetting("contact");
+    expect(c.email).toBe("");
+    expect(c.mobile).toBe("09120000000");
+    expect(() => channels(c, "fa")).not.toThrow();
+    await d.query("update sinanegar_settings set value = '[1,2]'::jsonb where key = 'contact'");
+    expect(await readSetting("contact")).toEqual(DEFAULTS.contact);
+    await d.query("insert into sinanegar_settings (key, value) values ('shop', $1::jsonb) on conflict (key) do update set value = excluded.value", [JSON.stringify({ open: "false" })]);
+    expect((await readSetting("shop")).open).toBe(true);
+    await d.query("delete from sinanegar_settings where key in ('contact', 'shop')");
   });
 
   it("forgets a bot when it is disconnected, and says so when its token can no longer be opened", async () => {
@@ -154,7 +202,7 @@ describe("the notifying bots", () => {
     await disconnectBot("bale");
     await disconnectBot("telegram");
     const v = await notifyView();
-    expect(v.bale).toEqual({ connected: false, name: "", chat: "", title: "", on: false, broken: false });
+    expect(v.bale).toEqual({ connected: false, name: "", chat: "", title: "", on: false, broken: false, failed: "" });
     expect(v.telegram.connected).toBe(false);
     const calls = botApi({ sendMessage: { ok: true, result: {} } });
     await notifyManager("request", "درخواست");

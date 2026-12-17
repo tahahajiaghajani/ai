@@ -570,6 +570,15 @@ html[lang="en"] {
     }
   }
 
+  /* the menu button needs the script; until the page is awake its place is a link to the contents at the foot */
+  html.js .menu-link,
+  html:not(.js) button.menu-btn {
+    display: none;
+  }
+  #contents {
+    scroll-margin-block-start: calc(var(--head) + 1rem);
+  }
+
   /* the phone menu is a table of contents */
   .toc-menu {
     position: fixed;
@@ -743,6 +752,9 @@ html[lang="en"] {
     height: 1.25rem;
   }
   .foot-btn {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 2.75rem;
     background: none;
     border: 0;
     padding: 0;

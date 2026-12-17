@@ -33,7 +33,7 @@ export async function Footer({ lang }: { lang: Lang }) {
               </div>
             ) : null}
           </div>
-          <nav aria-label={c.foot.explore}>
+          <nav id="contents" aria-label={c.foot.explore}>
             <h2>{c.foot.explore}</h2>
             <ol className="toc toc-small">
               {items.map((i, n) => (

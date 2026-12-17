@@ -10,7 +10,7 @@ type Seed = { w: number; h: number; widths: number[]; caption: L };
 export const PHOTOS: Record<string, Seed> = {
   p04: { w: 1280, h: 1006, widths: [640, 1280], caption: { fa: "از آلبوم سال‌های نخست", en: "From the album of the early years" } },
   p05: { w: 1280, h: 851, widths: [640, 1280], caption: { fa: "پشت میز کار؛ نسخه در برابر، واژه به واژه", en: "At the desk: the manuscript in front, word by word" } },
-  p06: { w: 1280, h: 853, widths: [640, 1280], caption: { fa: "شب امضای «یادداشت میخائیل»", en: "The signing night of “Yāddāsht-e Mikhāil”" } },
+  p06: { w: 1280, h: 853, widths: [640, 1280], caption: { fa: "شبی با کتاب و امضا", en: "An evening of books and signatures" } },
   p07: { w: 1280, h: 851, widths: [640, 1280], caption: { fa: "شبی در کنار دوستان", en: "An evening among friends" } },
   p08: { w: 720, h: 1280, widths: [640, 720], caption: { fa: "دفتر کار، میان کتاب‌ها و کاغذها", en: "The office, among books and papers" } },
   p09: { w: 1078, h: 606, widths: [640, 1078], caption: { fa: "در قاب heute journal، شبکۀ ZDF", en: "On ZDF’s heute journal" } },

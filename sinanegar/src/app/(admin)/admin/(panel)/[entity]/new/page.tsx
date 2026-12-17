@@ -12,7 +12,7 @@ type Props = { params: Promise<{ entity: string }>; searchParams: Promise<Record
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { entity } = await params;
-  return { title: isEntityKey(entity) ? ENTITY_PLACES[entity].add : "پیدا نشد" };
+  return { title: isEntityKey(entity) ? ENTITY_PLACES[entity].add : "این صفحه پیدا نشد" };
 }
 
 /** A new entry of a collection. A kind in the address (?kind=audio, from the tab the manager was on) is preselected. */

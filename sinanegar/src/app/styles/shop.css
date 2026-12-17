@@ -499,6 +499,13 @@
   .cart-line-sum {
     font-size: 0.9rem;
   }
+  /* a book that sold out while it waited in the basket: pale, and its «تمام شده» in the accent */
+  .cart-line[data-out] .cover {
+    opacity: 0.45;
+  }
+  .cart-line[data-out] .cart-line-text .price .quote {
+    color: var(--color-accent-deep);
+  }
   .cart-remove {
     padding: 0.2rem 0;
     border: 0;

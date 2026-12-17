@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode, type RefObject } from "react";
 import { useFormStatus } from "react-dom";
 
 /**
@@ -26,6 +26,21 @@ export function Guard() {
       </label>
     </div>
   );
+}
+
+/**
+ * For the <form> of a sheet with an action: after a refusal the cursor goes to the refused field, so the
+ * correction starts where the mistake is; a refusal about no field (or about one that cannot take the cursor)
+ * leaves it on the sending button, where it was, instead of letting it fall to the top of the page.
+ */
+export function useRefusal(state: { error?: string; field?: string } | null | undefined): RefObject<HTMLFormElement | null> {
+  const form = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    if (!state?.error) return;
+    const field = state.field ? form.current?.querySelector<HTMLElement>(`[name="${state.field}"]:not([type="hidden"])`) : null;
+    (field ?? form.current?.querySelector<HTMLElement>('button[type="submit"]'))?.focus();
+  }, [state]);
+  return form;
 }
 
 /**

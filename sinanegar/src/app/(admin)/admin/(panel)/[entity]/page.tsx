@@ -17,7 +17,7 @@ type Props = { params: Promise<{ entity: string }>; searchParams: Promise<Record
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { entity } = await params;
-  return { title: isEntityKey(entity) ? ENTITY_PLACES[entity].label : "پیدا نشد" };
+  return { title: isEntityKey(entity) ? ENTITY_PLACES[entity].label : "این صفحه پیدا نشد" };
 }
 
 /** the short heads of the one-click switches */

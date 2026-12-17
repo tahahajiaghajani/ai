@@ -1,6 +1,6 @@
 "use client";
 
-import { useActionState, useState } from "react";
+import { useActionState, useEffect, useState } from "react";
 import { botStep, dropBot, setNotifySwitch } from "@/app/actions/admin-settings";
 import type { BotKind, BotView } from "@/lib/notify";
 import { ConfirmButton, Switch } from "@/components/admin/client";
@@ -24,7 +24,8 @@ function stateOf(v: BotView): { label: string; tone: Tone } {
   if (v.broken) return { label: "نیازمند اتصال دوباره", tone: "accent" };
   if (!v.connected) return { label: "وصل نیست", tone: "muted" };
   if (!v.chat) return { label: "در انتظار گفت‌وگو", tone: "accent" };
-  return v.on ? { label: "روشن", tone: "ink" } : { label: "ایستاده", tone: "line" };
+  if (v.on && v.failed) return { label: "پیام نرسید", tone: "accent" };
+  return v.on ? { label: "روشن", tone: "ink" } : { label: "خاموش", tone: "line" };
 }
 
 /**
@@ -40,6 +41,11 @@ export function BotCard({ kind, view }: { kind: BotKind; view: BotView }) {
   const st = stateOf(view);
   const busy = (op: string) => pending && going === op;
   const bad = (field: string) => (state && !state.ok && state.field === field ? state.error : null);
+  // the token stays in its box after a refusal (a slow Bale, a mistyped character): it is not fetched twice
+  const [token, setToken] = useState("");
+  useEffect(() => {
+    if (state?.ok) setToken("");
+  }, [state]);
 
   const tokenForm = (
     <form action={action} className="ad-st-inline" onSubmit={() => setGoing("connect")}>
@@ -49,7 +55,7 @@ export function BotCard({ kind, view }: { kind: BotKind; view: BotView }) {
             چیزی مانند <span className="ad-mono">123456:ABC…</span> است؛ پس از ثبت دیگر نشان داده نمی‌شود.
           </>
         }>
-        <input className="ad-input" name="token" type="password" dir="ltr" required maxLength={80} autoComplete="off" spellCheck={false} />
+        <input className="ad-input" name="token" type="password" value={token} onChange={(e) => setToken(e.target.value)} dir="ltr" required maxLength={80} autoComplete="off" spellCheck={false} />
       </Field>
       <button type="submit" name="op" value="connect" className="ad-btn" disabled={pending} aria-busy={busy("connect") || undefined}>
         {busy("connect") ? "در حال بررسی…" : "بررسی و اتصال"}
@@ -66,9 +72,10 @@ export function BotCard({ kind, view }: { kind: BotKind; view: BotView }) {
 
       {view.broken ? (
         <Notice tone="warn" title="توکن این ربات دیگر خوانده نمی‌شود.">
-          کلید سایت (<code>APP_SECRET</code> یا گذرواژۀ مدیر) پس از ثبت این ربات عوض شده است. توکن را در گام ۲ دوباره بچسبانید.
+          ربات باید دوباره وصل شود: توکن آن را در گام دوم همین کارت دوباره بچسبانید. (کلید سایت یا گذرواژۀ مدیریت عوض شده است.)
         </Notice>
       ) : null}
+      {view.connected && view.failed ? <Notice tone="warn" title="آخرین پیام به این ربات نرسید.">{view.failed}</Notice> : null}
 
       <ol className="ad-st-steps">
         <li>

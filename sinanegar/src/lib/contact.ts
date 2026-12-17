@@ -36,12 +36,18 @@ function intl(v: string): string {
   return s;
 }
 
-function social(v: string, base: string): { text: string; href: string } | null {
+/** a full address whose path is not a plain handle: an invite link (t.me/+…, t.me/joinchat/…), a group, a post */
+const notHandle = (raw: string) => /^https?:\/\/[^/]+\/(\+|joinchat\/|[^/?#]+\/[^/?#])/i.test(raw);
+
+function social(v: string, base: string, label: string): { text: string; href: string; ltr: boolean } | null {
   const raw = v.trim();
   if (!raw) return null;
+  const link = /^https?:\/\//i.test(raw);
+  // an invite link has no name to show: the channel's own label stands in for «@+AbCd…»
+  if (link && notHandle(raw)) return { text: label, href: raw, ltr: false };
   const name = user(raw);
   if (!name) return null;
-  return { text: `@${name}`, href: /^https?:\/\//i.test(raw) ? raw : `${base}${name}` };
+  return { text: `@${name}`, href: link ? raw : `${base}${name}`, ltr: true };
 }
 
 export function channels(c: Contact, lang: Lang): Channel[] {
@@ -54,12 +60,13 @@ export function channels(c: Contact, lang: Lang): Channel[] {
   if (c.landline.trim()) add("landline", c.landline, `tel:${intl(c.landline)}`, true);
   if (c.mobile.trim()) add("mobile", c.mobile, `tel:${intl(c.mobile)}`, true);
   if (c.email.trim()) add("email", c.email, `mailto:${c.email.trim()}`, true);
-  const ig = social(c.instagram, "https://instagram.com/");
-  if (ig) add("instagram", ig.text, ig.href, true);
-  const tg = social(c.telegram, "https://t.me/");
-  if (tg) add("telegram", tg.text, tg.href, true);
-  const bl = social(c.bale, "https://ble.ir/");
-  if (bl) add("bale", bl.text, bl.href, true);
+  const page = (key: ChannelKey) => (lang === "fa" ? `صفحۀ ${LABELS[key].fa}` : `${LABELS[key].en} page`);
+  const ig = social(c.instagram, "https://instagram.com/", page("instagram"));
+  if (ig) add("instagram", ig.text, ig.href, ig.ltr);
+  const tg = social(c.telegram, "https://t.me/", lang === "fa" ? "پیوستن در تلگرام" : "Join on Telegram");
+  if (tg) add("telegram", tg.text, tg.href, tg.ltr);
+  const bl = social(c.bale, "https://ble.ir/", lang === "fa" ? "پیوستن در بله" : "Join on Bale");
+  if (bl) add("bale", bl.text, bl.href, bl.ltr);
   if (c.whatsapp.trim()) {
     const raw = c.whatsapp.trim();
     if (/^https?:\/\//i.test(raw)) add("whatsapp", lang === "fa" ? "گفت‌وگو در واتساپ" : "Chat on WhatsApp", raw);

@@ -7,7 +7,7 @@ import { db, hasDb, iso, type Row } from "@/lib/db";
 import { assertAdmin } from "@/lib/admin-auth";
 import { randomCode, safeEqual, sign } from "@/lib/crypto";
 import { env } from "@/lib/env";
-import { href, phone as normalPhone, type Lang } from "@/lib/i18n";
+import { href, latinDigits, phone as normalPhone, type Lang } from "@/lib/i18n";
 import { isUuid } from "@/lib/media";
 import type { Member, Result } from "@/lib/types";
 
@@ -88,10 +88,23 @@ async function openMemberSession(id: string, epoch: number) {
   jar.set(HINT, "1", { httpOnly: false, secure, sameSite: "lax", path: "/", maxAge: LIFE });
 }
 
+/**
+ * Signing out raises the epoch, so a copy of the cookie (taken on a shared computer, say) stops working as well;
+ * the member's other devices are signed out with it.
+ */
 export async function closeMemberSession() {
   const jar = await cookies();
+  const raw = jar.get(COOKIE)?.value;
   jar.delete(COOKIE);
   jar.delete(HINT);
+  const t = raw && membersEnabled() ? readMemberToken(raw) : null;
+  if (!t) return;
+  try {
+    const d = await db();
+    await d.query("update sinanegar_members set epoch = epoch + 1 where id = $1 and epoch = $2", [t.id, t.epoch]);
+  } catch {
+    // the cookie is gone from this browser all the same
+  }
 }
 
 type MemberRow = Row & { id: string; name: string; phone: string; email: string; pass: string; status: string; epoch: number };
@@ -146,16 +159,22 @@ const clean = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/[
 
 export type JoinInput = { name: string; phone: string; email: string; password: string; lang: Lang };
 
+/** what signing in looks the account up by: the normalised number, or the e-mail in lower case (the limiter's subject too) */
+export function loginKey(login: string): { email: string } | { phone: string } {
+  const raw = clean(login, 254);
+  return raw.includes("@") ? { email: raw.toLowerCase() } : { phone: normalPhone(raw) };
+}
+
 const T = {
   name: { fa: "نام خود را بنویسید.", en: "Please write your name." },
   phone: { fa: "شمارۀ همراه درست نیست.", en: "The mobile number is not valid." },
   email: { fa: "ایمیل درست نیست.", en: "The email is not valid." },
   password: { fa: "گذرواژه باید دست‌کم هشت نویسه باشد.", en: "The password needs at least eight characters." },
-  phoneTaken: { fa: "با این شماره پیش‌تر عضو شده‌اید؛ وارد شوید.", en: "This number is already a member; please sign in." },
+  phoneTaken: { fa: "با این شماره پیش‌تر عضو شده‌اید؛ وارد شوید.", en: "This number is already registered; please sign in." },
   emailTaken: { fa: "این ایمیل پیش‌تر به نام عضو دیگری ثبت شده است.", en: "This email already belongs to another member." },
-  wrong: { fa: "شماره یا گذرواژه درست نیست.", en: "The number or the password is not right." },
+  wrong: { fa: "شماره (یا ایمیل) یا گذرواژه درست نیست.", en: "The number, email or password is not correct." },
   blocked: { fa: "این حساب بسته شده است؛ با ما تماس بگیرید.", en: "This account is closed; please contact us." },
-  current: { fa: "گذرواژۀ کنونی درست نیست.", en: "The current password is not right." },
+  current: { fa: "گذرواژۀ کنونی درست نیست.", en: "The current password is not correct." },
   off: { fa: "عضویت هنوز راه‌اندازی نشده است.", en: "Membership is not set up yet." },
   failed: { fa: "انجام نشد. کمی بعد دوباره بیازمایید.", en: "It could not be done. Please try again shortly." },
   saved: { fa: "ذخیره شد.", en: "Saved." },
@@ -164,17 +183,27 @@ const T = {
 const say = (k: keyof typeof T, lang: Lang) => T[k][lang];
 const isTaken = (e: unknown, what: string) => e instanceof Error && /duplicate key|unique/i.test(e.message) && e.message.includes(what);
 
+/** the joining form's own mistakes (asked before the limiter counts a try, so a typo costs none) */
+export function joinProblem(input: JoinInput): Extract<Result, { ok: false }> | null {
+  const lang = input.lang;
+  const password = typeof input.password === "string" ? input.password : "";
+  if (clean(input.name, 80).length < 2) return { ok: false, error: say("name", lang), field: "name" };
+  if (!normalPhone(clean(input.phone, 30))) return { ok: false, error: say("phone", lang), field: "phone" };
+  const email = clean(input.email, 254).toLowerCase();
+  if (email && !EMAIL.test(email)) return { ok: false, error: say("email", lang), field: "email" };
+  if (password.length < 8 || password.length > 200) return { ok: false, error: say("password", lang), field: "password" };
+  return null;
+}
+
 export async function joinMember(input: JoinInput): Promise<Result<{ member: Member }>> {
   const lang = input.lang;
   if (!membersEnabled()) return { ok: false, error: say("off", lang) };
+  const problem = joinProblem(input);
+  if (problem) return problem;
   const name = clean(input.name, 80);
   const phone = normalPhone(clean(input.phone, 30));
   const email = clean(input.email, 254).toLowerCase();
-  const password = typeof input.password === "string" ? input.password : "";
-  if (name.length < 2) return { ok: false, error: say("name", lang), field: "name" };
-  if (!phone) return { ok: false, error: say("phone", lang), field: "phone" };
-  if (email && !EMAIL.test(email)) return { ok: false, error: say("email", lang), field: "email" };
-  if (password.length < 8 || password.length > 200) return { ok: false, error: say("password", lang), field: "password" };
+  const password = input.password;
   try {
     const d = await db();
     if ((await d.query("select 1 from sinanegar_members where phone = $1", [phone])).length) return { ok: false, error: say("phoneTaken", lang), field: "phone" };
@@ -197,17 +226,16 @@ export async function joinMember(input: JoinInput): Promise<Result<{ member: Mem
 /** `login` is the mobile number or the e-mail of the account */
 export async function signInMember(login: string, password: string, lang: Lang): Promise<Result<{ member: Member }>> {
   if (!membersEnabled()) return { ok: false, error: say("off", lang) };
-  const raw = clean(login, 254);
+  const key = loginKey(login);
   const pw = typeof password === "string" ? password.slice(0, 200) : "";
   try {
     const d = await db();
-    const byMail = raw.includes("@");
-    const phone = byMail ? "" : normalPhone(raw);
-    const rows = byMail
-      ? await d.query<MemberRow>("select * from sinanegar_members where lower(email) = $1", [raw.toLowerCase()])
-      : phone
-        ? await d.query<MemberRow>("select * from sinanegar_members where phone = $1", [phone])
-        : [];
+    const rows =
+      "email" in key
+        ? await d.query<MemberRow>("select * from sinanegar_members where lower(email) = $1", [key.email])
+        : key.phone
+          ? await d.query<MemberRow>("select * from sinanegar_members where phone = $1", [key.phone])
+          : [];
     const m = rows[0];
     const good = await verifyPassword(pw, m ? String(m.pass) : DUMMY);
     if (!m || !good) return { ok: false, error: say("wrong", lang) };
@@ -276,10 +304,11 @@ const COUNTS = `(select count(*) from sinanegar_access a where a.member_id = m.i
 export async function adminMembers(q = ""): Promise<AdminMember[]> {
   await assertAdmin();
   const d = await db();
-  const text = clean(q, 80);
+  // Persian digits as a Persian keyboard types them: the numbers are stored in Latin ones
+  const text = latinDigits(clean(q, 80));
   if (!text) return (await d.query(`select m.*, ${COUNTS} from sinanegar_members m order by m.created_at desc limit 300`)).map(toAdmin);
   const like = `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-  const phone = normalPhone(text) || text;
+  const phone = normalPhone(text) || text.replace(/[\s\-().]/g, "");
   return (
     await d.query(
       `select m.*, ${COUNTS} from sinanegar_members m

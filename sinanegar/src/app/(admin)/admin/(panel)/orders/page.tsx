@@ -4,10 +4,11 @@ import Link from "next/link";
 import { requireAdminPage } from "@/lib/admin-auth";
 import { hasDb } from "@/lib/db";
 import { date, faNum } from "@/lib/i18n";
-import { adminOrders } from "@/lib/orders";
+import { adminOrderCounts, adminOrders, ORDERS_PAGE } from "@/lib/orders";
 import { isDigital, ORDER_STATUSES } from "@/lib/types";
+import { Flash } from "@/components/admin/client";
 import { Total } from "@/components/admin/orders/total";
-import { fold, str } from "@/components/admin/orders/words";
+import { str } from "@/components/admin/orders/words";
 import { Empty, NoDb, ORDER_STATUS, OrderPill, Page, Pill, SearchIcon, Tabs, type TabItem } from "@/components/admin/ui";
 
 export const metadata: Metadata = { title: "سفارش‌ها" };
@@ -37,29 +38,30 @@ export default async function Orders({ searchParams }: Props) {
     return `/admin/orders${s ? `?${s}` : ""}`;
   };
 
-  const rows = await adminOrders();
-  const needle = fold(q);
-  const found = needle ? rows.filter((o) => [o.code, o.phone, o.name].some((v) => fold(v).includes(needle))) : rows;
-  const list = tab ? found.filter((o) => o.status === tab) : found;
+  // the search and the tabs are answered by the database over every order, not only the newest ones
+  const [list, counts, all] = await Promise.all([adminOrders(tab, q), adminOrderCounts(q), q ? adminOrderCounts() : null]);
+  const rows = { length: (all ?? counts).all };
+  const found = list.length >= ORDERS_PAGE ? counts[(tab || "all") as keyof typeof counts] : list.length;
   const tabs: TabItem[] = [
-    { href: here(""), label: "همه", count: found.length, current: !tab },
-    ...ORDER_STATUSES.map((s) => ({ href: here(s), label: ORDER_STATUS[s].label, count: found.filter((o) => o.status === s).length, current: tab === s })),
+    { href: here(""), label: "همه", count: counts.all, current: !tab },
+    ...ORDER_STATUSES.map((s) => ({ href: here(s), label: ORDER_STATUS[s].label, count: counts[s], current: tab === s })),
   ];
 
   return (
     <Page group="فروشگاه" title="سفارش‌ها" tabs={<Tabs label="وضعیت سفارش" items={tabs} />}>
+      <Flash param="deleted" text="سفارش پاک شد." />
       {rows.length ? (
         <div className="ad-tools">
           <Form action="/admin/orders" className="ad-search" role="search">
             {tab ? <input type="hidden" name="status" value={tab} /> : null}
-            <input className="ad-input" type="search" name="q" defaultValue={q} placeholder="کد پیگیری، تلفن یا نام" aria-label="جست‌وجو با کد پیگیری، تلفن یا نام" enterKeyHint="search" />
+            <input className="ad-input" type="search" name="q" defaultValue={q} placeholder="شناسۀ سفارش، تلفن یا نام" aria-label="جست‌وجو با شناسۀ سفارش، تلفن یا نام" enterKeyHint="search" />
             <button type="submit" className="ad-btn ad-btn-line" aria-label="جست‌وجو">
               <SearchIcon />
             </button>
           </Form>
           {q ? (
             <span className="ad-tools-note">
-              {faNum(list.length)} یافته برای «{q}» ·{" "}
+              {faNum(found)} یافته برای «{q}» ·{" "}
               <Link href={here(tab, "")} className="ad-link">
                 پاک‌کردن جست‌وجو
               </Link>

@@ -51,16 +51,16 @@ export function MemberTools({ m }: { m: M }) {
       <form
         action={resetAction}
         onSubmit={(e) => {
-          if (!window.confirm("گذرواژۀ کنونی این عضو از کار می‌افتد و از همۀ دستگاه‌ها بیرون می‌رود. گذرواژۀ تازه ساخته شود؟")) e.preventDefault();
+          if (!window.confirm("گذرواژۀ کنونی این عضو از کار می‌افتد و عضو از همۀ دستگاه‌ها بیرون می‌رود. گذرواژۀ تازه ساخته شود؟")) e.preventDefault();
         }}
       >
         <input type="hidden" name="id" value={m.id} />
         <div>
-          <b>رمز تازه</b>
+          <b>گذرواژۀ تازه</b>
           <p>برای عضوی که گذرواژه‌اش را گم کرده است: گذرواژه‌ای موقت ساخته می‌شود و یک بار نمایش داده می‌شود.</p>
         </div>
         <button type="submit" className="ad-btn ad-btn-line ad-btn-small" disabled={resetting} aria-busy={resetting || undefined}>
-          {resetting ? "در حال ساختن…" : "ساختن رمز تازه"}
+          {resetting ? "در حال ساختن…" : "ساختن گذرواژۀ تازه"}
         </button>
         {reset?.ok && reset.password ? <PasswordSlip name={m.name} phone={m.phone} password={reset.password} /> : null}
         {reset && !reset.ok ? <Notice tone="warn" live title={reset.error} /> : null}

@@ -27,9 +27,11 @@ const nextConfig: NextConfig = {
   reactStrictMode: true,
   experimental: {
     globalNotFound: true,
-    // a collaboration request may carry one attachment (4 MB at most; Vercel's own ceiling is 4.5 MB); the large
-    // files of digital works never pass through an action — the browser sends them straight to the vault
-    serverActions: { bodySizeLimit: "5mb" },
+    // a collaboration request may carry one attachment (4 MB at most, refused with a sentence by the action; Vercel's
+    // own ceiling is 4.5 MB). The body may be larger than that so a plain post (no JavaScript) of a 5–10 MB file is
+    // still answered at the field instead of with a bare error; the large files of digital works never pass
+    // through an action — the browser sends them straight to the vault
+    serverActions: { bodySizeLimit: "10mb" },
   },
   async headers() {
     return [

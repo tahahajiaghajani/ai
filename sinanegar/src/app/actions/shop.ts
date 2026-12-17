@@ -1,10 +1,11 @@
 "use server";
 
+import { updateTag } from "next/cache";
 import { after } from "next/server";
 import { COPY } from "@/content/copy";
 import { getItems } from "@/lib/data";
 import { hasDb } from "@/lib/db";
-import { guarded, overLimit } from "@/lib/guard";
+import { blocked, failed, guarded, overLimit, type TryRule } from "@/lib/guard";
 import { latinDigits, phone, type L, type Lang } from "@/lib/i18n";
 import { currentMember } from "@/lib/members";
 import { notifyManager } from "@/lib/notify";
@@ -43,6 +44,9 @@ function basket(form: FormData): { id: string; qty: number }[] {
 export type Receipt = { code: string; total: number; quoted: number; member: boolean; digital: boolean; lines: { title: L; qty: number; price: number | null }[] };
 export type OrderState = { error?: string; field?: string; done?: Receipt } | null;
 
+/** six orders an hour per visitor; an order refused (sold out, closed shop…) is not counted */
+const ORDERS: TryRule = { scope: "order", perVisitor: 6, windowSec: 3600 };
+
 export async function placeOrderAction(_prev: OrderState, form: FormData): Promise<OrderState> {
   const lang = langOf(form);
   const c = COPY[lang];
@@ -62,12 +66,15 @@ export async function placeOrderAction(_prev: OrderState, form: FormData): Promi
   if (email && !EMAIL.test(email)) return { error: c.cart.errEmail, field: "email" };
   if (wanted.some((l) => books.has(l.id)) && address.length < 8) return { error: c.cart.errAddress, field: "address" };
 
-  if (await overLimit("order", 6, 3600)) return { error: c.common.tooMany };
+  if (await blocked(ORDERS)) return { error: c.common.tooManyHour };
   // who orders is read from the session, never from the form
   const member = await currentMember();
   const r = await placeOrder({ lines: wanted, name, phone: mobile, email, address, postal, note: lines(form, "note", 1000), lang, memberId: member?.id ?? null });
   if (!r.ok) return { error: r.error, field: r.field };
+  await failed(ORDERS);
   const order = r.order;
+  // the stock it took is shown by the cached shop pages («تمام شده» once the last copy is ordered)
+  if (order.lines.some((l) => l.counted)) updateTag("shop");
   after(() => notifyManager("order", orderMessage(order)));
   return {
     done: {

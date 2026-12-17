@@ -3,14 +3,27 @@ import { headers } from "next/headers";
 import { env } from "@/lib/env";
 
 /**
- * The visitor's address for rate limiting. Only a header that the platform itself sets is trusted: Vercel's
- * `x-vercel-forwarded-for`, or — on another host — the one named in TRUSTED_PROXY_HEADER. `x-forwarded-for` as
- * sent by the browser is never believed.
+ * The visitor's address for rate limiting. Only a header that the platform itself overwrites is believed: the one
+ * named in TRUSTED_PROXY_HEADER (a proxy of the owner's own), or — on Vercel and nowhere else —
+ * `x-vercel-forwarded-for`. Off Vercel that header is whatever the visitor sent, so it is never read there, and
+ * neither is `x-forwarded-for` anywhere. With no such header the address is "unknown": the limiter then counts
+ * all such visitors together under a much higher ceiling (lib/guard.ts) and the system page says what to set.
  */
+function trustedHeader(): string {
+  return env.proxyHeader || (process.env.VERCEL ? "x-vercel-forwarded-for" : "");
+}
+
 export async function clientIp(): Promise<string> {
-  const h = await headers();
-  const v = h.get("x-vercel-forwarded-for") || (env.proxyHeader ? h.get(env.proxyHeader) : null);
-  return (v || "").split(",")[0].trim() || "unknown";
+  const name = trustedHeader();
+  if (!name) return "unknown";
+  const v = (await headers()).get(name);
+  return (v || "").split(",")[0].trim().slice(0, 64) || "unknown";
+}
+
+/** for «وضعیت سامانه»: where the visitor's address comes from, and whether this very request carried it */
+export async function addressSource(): Promise<{ header: string; own: boolean; seen: boolean }> {
+  const header = trustedHeader();
+  return { header, own: !!env.proxyHeader, seen: !!header && !!((await headers()).get(header) || "").trim() };
 }
 
 /** same-origin check for route handlers that change something (Server Actions have their own) */

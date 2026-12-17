@@ -4,10 +4,10 @@ import Link from "next/link";
 import { requireAdminPage } from "@/lib/admin-auth";
 import { hasDb } from "@/lib/db";
 import { date, faNum } from "@/lib/i18n";
-import { adminRequests, KIND_LABELS } from "@/lib/requests";
+import { adminRequestCounts, adminRequests, KIND_LABELS, REQUESTS_PAGE } from "@/lib/requests";
 import { REQUEST_KINDS, REQUEST_STATUSES, type RequestKind } from "@/lib/types";
 import { Flash } from "@/components/admin/client";
-import { fold, str } from "@/components/admin/orders/words";
+import { str } from "@/components/admin/orders/words";
 import { ClipIcon, Empty, NoDb, Page, REQUEST_STATUS, RequestPill, SearchIcon, Tabs, type TabItem } from "@/components/admin/ui";
 
 export const metadata: Metadata = { title: "درخواست‌ها و پیام‌ها" };
@@ -39,17 +39,17 @@ export default async function Requests({ searchParams }: Props) {
     return `/admin/requests${s ? `?${s}` : ""}`;
   };
 
-  const rows = await adminRequests();
-  const needle = fold(q);
-  const ofKind = kind ? rows.filter((r) => r.kind === kind) : rows;
-  const found = needle ? ofKind.filter((r) => [r.code, r.name, r.phone, r.email, r.org, r.subject].some((v) => fold(v).includes(needle))) : ofKind;
-  const list = tab ? found.filter((r) => r.status === tab) : found;
+  // the kind, the search and the tabs are answered by the database over every request, not only the newest ones
+  const filter = { kind, q };
+  const [list, counts, all] = await Promise.all([adminRequests(tab, filter), adminRequestCounts(filter), q || kind ? adminRequestCounts() : null]);
+  const rows = { length: (all ?? counts).all };
+  const found = list.length >= REQUESTS_PAGE ? counts[(tab || "all") as keyof typeof counts] : list.length;
   const tabs: TabItem[] = [
-    { href: here(""), label: "همه", count: found.length, current: !tab },
-    ...REQUEST_STATUSES.map((s) => ({ href: here(s), label: REQUEST_STATUS[s].label, count: found.filter((r) => r.status === s).length, current: tab === s })),
+    { href: here(""), label: "همه", count: counts.all, current: !tab },
+    ...REQUEST_STATUSES.map((s) => ({ href: here(s), label: REQUEST_STATUS[s].label, count: counts[s], current: tab === s })),
   ];
   // only the kinds that have come in are offered (and the one being looked at)
-  const kinds = REQUEST_KINDS.filter((k) => k === kind || rows.some((r) => r.kind === k));
+  const kinds = REQUEST_KINDS.filter((k) => k === kind || (all ?? counts).kinds.includes(k));
 
   return (
     <Page group="مخاطبان" title="درخواست‌ها و پیام‌ها" tabs={<Tabs label="وضعیت" items={tabs} />}>
@@ -67,7 +67,7 @@ export default async function Requests({ searchParams }: Props) {
               ))}
             </select>
             <span className="ad-search">
-              <input className="ad-input" type="search" name="q" defaultValue={q} placeholder="نام، تلفن، عنوان یا کد" aria-label="جست‌وجو با نام، تلفن، عنوان یا کد" enterKeyHint="search" />
+              <input className="ad-input" type="search" name="q" defaultValue={q} placeholder="نام، تلفن، عنوان یا شناسه" aria-label="جست‌وجو با نام، تلفن، عنوان یا شناسه" enterKeyHint="search" />
               <button type="submit" className="ad-btn ad-btn-line" aria-label="نمایش">
                 <SearchIcon />
               </button>
@@ -75,7 +75,7 @@ export default async function Requests({ searchParams }: Props) {
           </Form>
           {q || kind ? (
             <span className="ad-tools-note">
-              {faNum(list.length)} یافته{kind ? ` در «${KIND_LABELS[kind]}»` : ""}
+              {faNum(found as number)} یافته{kind ? ` در «${KIND_LABELS[kind]}»` : ""}
               {q ? ` برای «${q}»` : ""} ·{" "}
               <Link href={here(tab, "", "")} className="ad-link">
                 نمایش همه
@@ -94,7 +94,7 @@ export default async function Requests({ searchParams }: Props) {
           <table className="ad-table" role="table">
             <thead role="rowgroup">
               <tr role="row">
-                {["فرستنده و عنوان", "نوع", "کد", "تاریخ", "وضعیت"].map((h) => (
+                {["فرستنده و عنوان", "نوع", "شناسه", "تاریخ", "وضعیت"].map((h) => (
                   <th key={h} role="columnheader" scope="col">
                     {h}
                   </th>
@@ -128,7 +128,7 @@ export default async function Requests({ searchParams }: Props) {
                       ) : null}
                     </span>
                   </td>
-                  <td role="cell" data-label="کد">
+                  <td role="cell" data-label="شناسه">
                     <span className="ad-mono">{r.code}</span>
                   </td>
                   <td role="cell" data-label="تاریخ" className="ad-num">

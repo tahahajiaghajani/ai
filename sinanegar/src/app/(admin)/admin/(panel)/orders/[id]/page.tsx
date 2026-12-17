@@ -8,6 +8,7 @@ import { faNum, money } from "@/lib/i18n";
 import { adminMember } from "@/lib/members";
 import { adminOrder } from "@/lib/orders";
 import { isDigital } from "@/lib/types";
+import { DeleteOrder } from "@/components/admin/orders/delete-order";
 import { OpenWorks, OrderForm } from "@/components/admin/orders/order-forms";
 import { LinePrice } from "@/components/admin/orders/total";
 import { kindLabel, when } from "@/components/admin/orders/words";
@@ -176,6 +177,7 @@ export default async function OrderPage({ params }: Props) {
           <Block title="وضعیت و یادداشت">
             <OrderForm id={o.id} status={o.status} note={o.adminNote} />
           </Block>
+          <DeleteOrder id={o.id} status={o.status} />
         </aside>
       </div>
     </Page>

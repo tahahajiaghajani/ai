@@ -1,11 +1,11 @@
 import "server-only";
 import { db, day, iso, type Row } from "@/lib/db";
 import { assertAdmin } from "@/lib/admin-auth";
-import { latinDigits } from "@/lib/i18n";
+import { faNum, latinDigits } from "@/lib/i18n";
 import { isUuid, mediaByIds, removeMedia, type Media } from "@/lib/media";
 import { ENTITIES, fieldsOf, type Entity, type EntityKey, type Field } from "@/lib/schema";
 import { slugify } from "@/lib/typeset";
-import { SPEC_KEYS, type Result } from "@/lib/types";
+import { isDigital, SPEC_KEYS, type Result } from "@/lib/types";
 import { dropPartFiles } from "@/lib/parts";
 import { randomCode } from "@/lib/crypto";
 
@@ -34,7 +34,7 @@ function parse(f: Field, v: unknown): Parsed {
       const s = latinDigits(clean(v === null || v === undefined ? "" : String(v), 20)).replace(/[,٬\s]/g, "");
       if (!s) return { ok: true, value: f.name === "sort" ? 0 : null };
       const n = Number(s);
-      if (!/^\d+$/.test(s) || n > 2_000_000_000) return { ok: false, error: `«${f.label}» باید عددی درست باشد.` };
+      if (!/^\d+$/.test(s) || n > 2_000_000_000) return { ok: false, error: `«${f.label}» باید عددی درست باشد: تنها رقم بنویسید؛ جداکنندۀ هزارگان «٬» یا «,» آزاد است.` };
       return { ok: true, value: n };
     }
     case "bool":
@@ -135,6 +135,29 @@ export async function saveRow(key: EntityKey, input: Record<string, unknown>): P
   const before = id ? (await d.query(`select * from ${e.table} where id = $1`, [id]))[0] : null;
   if (id && !before) return { ok: false, error: "این ردیف دیگر وجود ندارد." };
 
+  if (key === "items" && before) {
+    // the form carries the stock it was opened with: when the count was not touched, the stock as it is now
+    // stays (orders placed while the form was open are not undone by saving a new price)
+    if (typeof input.stock__was === "string") {
+      const was = parse({ name: "stock", label: "", type: "int" } as Field, input.stock__was);
+      if (was.ok && was.value === values.stock) values.stock = before.stock == null || values.kind !== "book" ? values.stock : Number(before.stock);
+    }
+    // a digital work that members hold, or that has parts, keeps a digital kind (it would leave their lists in the panel)
+    if (isDigital(String(before.kind)) && !isDigital(String(values.kind))) {
+      const held = await d.query<{ members: number; parts: number }>(
+        "select (select count(*) from sinanegar_access where item_id = $1)::int as members, (select count(*) from sinanegar_parts where item_id = $1)::int as parts",
+        [id],
+      );
+      const { members = 0, parts = 0 } = held[0] ?? {};
+      if (members || parts)
+        return {
+          ok: false,
+          error: `این اثر دیجیتال ${members ? `برای ${faNum(members)} عضو باز است` : ""}${members && parts ? " و " : ""}${parts ? `${faNum(parts)} بخش دارد` : ""}؛ نوع آن به کتاب چاپی یا خدمت برنمی‌گردد. برای کالای تازه، ردیفی تازه بسازید.`,
+          field: "kind",
+        };
+    }
+  }
+
   // only pictures and files that really exist (and are of the right kind) are attached
   const wanted = mediaIds(e, { ...values, specs: null });
   const known = await mediaByIds(wanted);
@@ -170,8 +193,18 @@ export async function deleteRow(key: EntityKey, id: string): Promise<Result> {
   if (!isUuid(id)) return { ok: false, error: "شناسه نادرست است." };
   const e = ENTITIES[key];
   const d = await db();
-  // the stored files of a digital work go with it (its parts and what was opened for members follow by cascade)
-  if (key === "items") await dropPartFiles(id);
+  if (key === "items") {
+    // a work on members' shelves is not deleted: it would vanish from «کتابخانۀ من» for good
+    const held = await d.query<{ n: number }>("select count(*)::int as n from sinanegar_access where item_id = $1", [id]);
+    const n = Number(held[0]?.n || 0);
+    if (n)
+      return {
+        ok: false,
+        error: `این اثر برای ${faNum(n)} عضو باز است و با پاک‌شدن از کتابخانۀ آنان نیز برداشته می‌شود. برای برداشتن از فروشگاه، «در سایت نمایش داده شود» را خاموش کنید؛ در کتابخانۀ اعضا می‌ماند.`,
+      };
+    // the stored files of a digital work go with it (its parts follow by cascade)
+    await dropPartFiles(id);
+  }
   const rows = await d.query(`delete from ${e.table} where id = $1 returning *`, [id]);
   if (rows[0]) await removeMedia(mediaIds(e, rows[0]));
   return { ok: true, message: "پاک شد." };

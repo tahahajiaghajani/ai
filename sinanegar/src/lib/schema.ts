@@ -146,7 +146,7 @@ export const ENTITIES: Record<EntityKey, Entity> = {
       {
         title: "شناسه",
         fields: [
-          { name: "type", label: "گونه", type: "select", options: WORK_TYPE_LABELS, required: true, half: true },
+          { name: "type", label: "نوع", type: "select", options: WORK_TYPE_LABELS, required: true, half: true },
           slug,
           ...titles(),
           { name: "byline_fa", label: "پدیدآور", type: "text", max: 200, half: true },

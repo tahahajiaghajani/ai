@@ -9,8 +9,8 @@ import { env } from "@/lib/env";
 import { date, faNum, money } from "@/lib/i18n";
 import { adminMemberCount } from "@/lib/members";
 import { notifyView } from "@/lib/notify";
-import { adminOrders } from "@/lib/orders";
-import { KIND_LABELS, adminRequests } from "@/lib/requests";
+import { adminOrderCounts, adminOrders } from "@/lib/orders";
+import { KIND_LABELS, adminRequestCounts, adminRequests } from "@/lib/requests";
 import { ITEM_KIND_LABELS } from "@/lib/schema";
 import { readSetting } from "@/lib/settings";
 import { vaultHealth } from "@/lib/vault";
@@ -32,10 +32,10 @@ async function FirstSteps({ noItems }: { noItems: boolean }) {
   if (contact && !channels(contact, "fa").length) steps.push({ href: "/admin/settings/contact", title: "راه‌های تماس را بنویسید", text: "نشانی، تلفن و شبکه‌های اجتماعی هنوز خالی‌اند و در سایت جایی برایشان نیست." });
   if (noItems) steps.push({ href: "/admin/items/new", title: "نخستین کالا یا خدمت را بیفزایید", text: "فروشگاه سایت هنوز خالی است." });
   if (notify && !notify.telegram.connected && !notify.bale.connected) steps.push({ href: "/admin/settings/bots", title: "یک ربات اطلاع‌رسان وصل کنید", text: "تا هر سفارش و درخواست تازه در تلگرام یا بله به دستتان برسد." });
-  if (pending?.length) steps.push({ href: "/admin/settings/system", title: "ساختار پایگاه‌داده به‌روز نیست", text: `${faNum(pending.length)} تغییر هنوز اجرا نشده است.` });
+  if (pending?.length) steps.push({ href: "/admin/settings/system", title: "ساختار پایگاه‌داده به‌روز نیست", text: `${faNum(pending.length)} به‌روزرسانی جدول‌ها هنوز اعمال نشده است.` });
   if (vault && !vault.ok) steps.push({ href: "/admin/settings/system", title: "مخزن پرونده‌های دیجیتال پاسخ نمی‌دهد", text: vault.detail });
-  // with no APP_SECRET the signing key falls back to the admin password (lib/env.ts): the two are then the same
-  if (env.appSecret === env.adminPassword) steps.push({ href: "/admin/settings/system", title: "کلید APP_SECRET را تعیین کنید", text: "اکنون نشست اعضا و توکن ربات‌ها به گذرواژۀ مدیریت بسته است؛ با عوض‌شدن گذرواژه همه از کار می‌افتند." });
+  // without an APP_SECRET of 32 characters or more membership stays closed (lib/env.ts)
+  if (!env.appSecret) steps.push({ href: "/admin/settings/system", title: "کلید سایت (APP_SECRET) را جداگانه بگذارید", text: "تا آن زمان عضویت و «کتابخانۀ من» بسته‌اند." });
   if (!steps.length) return null;
   return (
     <Block title="گام‌های نخست" note={`${faNum(steps.length)} کار مانده`}>
@@ -63,12 +63,14 @@ export default async function Dashboard() {
       </Page>
     );
 
-  const [newOrders, orders, newRequests, requests, members, items, works, posts] = await Promise.all([adminOrders("new"), adminOrders(), adminRequests("new"), adminRequests(), adminMemberCount(), listRows("items"), listRows("works"), listRows("posts")]);
-  const messages = newRequests.filter((r) => r.kind === "message").length;
+  const [orderCounts, orders, requestCounts, requests, members, items, works, posts] = await Promise.all([adminOrderCounts(), adminOrders(), adminRequestCounts(), adminRequests(), adminMemberCount(), listRows("items"), listRows("works"), listRows("posts")]);
+  // counted in the database; the two lists are read only for their newest five rows
+  const newOrders = { length: orderCounts.new };
+  const newRequests = { length: requestCounts.new };
+  const messages = requestCounts.messages;
   const shown = (rows: AdminRow[]) => rows.filter((r) => r.published === true).length;
   const perKind = ITEM_KIND_LABELS.map(([kind, label]) => ({ kind, label, n: items.rows.filter((r) => r.kind === kind).length }));
-  // the library reads at most 500 orders (and requests) at a time, so a full page is «500 or more»
-  const count = (n: number) => (n >= 500 ? `${faNum(n)}+` : faNum(n));
+  const count = (n: number) => faNum(n);
 
   return (
     <Page title="پیشخوان">
@@ -76,7 +78,7 @@ export default async function Dashboard() {
         <Link href="/admin/orders?status=new" className="ad-stat" data-hot={newOrders.length ? "" : undefined}>
           <b>{count(newOrders.length)}</b>
           <span>سفارش تازه</span>
-          <small>{count(orders.length)} سفارش در کل</small>
+          <small>{count(orderCounts.all)} سفارش در کل</small>
         </Link>
         <Link href="/admin/requests?status=new" className="ad-stat" data-hot={newRequests.length ? "" : undefined}>
           <b>{count(newRequests.length)}</b>
@@ -111,7 +113,7 @@ export default async function Dashboard() {
                         <span className="ad-mono">{o.code}</span>
                         <span>{date("fa", o.createdAt)}</span>
                         <span>
-                          {faNum(o.lines.reduce((n, l) => n + l.qty, 0))} قلم
+                          {faNum(o.lines.length)} قلم
                           {o.total > 0 ? ` · ${money("fa", o.total)}` : ""}
                         </span>
                       </small>

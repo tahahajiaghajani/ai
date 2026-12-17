@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { href, num, twin, type Lang } from "@/lib/i18n";
 import { BasketIcon, CloseIcon, MenuIcon, ReaderIcon } from "@/components/site/icons";
 import { useCart } from "@/components/shop/cart-store";
@@ -46,19 +46,44 @@ export function Header({ lang, items, labels }: { lang: Lang; items: Item[]; lab
 
   useEffect(() => setOpen(false), [pathname]);
 
+  // The phone menu is a dialog: the cursor goes into it when it opens, Tab stays inside it while it is open,
+  // and Escape or «بستن» hands the cursor back to the button that opened it.
+  const menu = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLButtonElement>(null);
+  const wasOpen = useRef(false);
   useEffect(() => {
     document.documentElement.style.overflow = open ? "hidden" : "";
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    if (open) window.addEventListener("keydown", esc);
+    if (open) menu.current?.querySelector<HTMLElement>("button")?.focus();
+    else if (wasOpen.current) opener.current?.focus();
+    wasOpen.current = open;
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") return setOpen(false);
+      const box = menu.current;
+      if (e.key !== "Tab" || !box) return;
+      const stops = box.querySelectorAll<HTMLElement>("a[href], button");
+      const first = stops[0];
+      const last = stops[stops.length - 1];
+      const at = document.activeElement;
+      const to = !box.contains(at) ? first : e.shiftKey && at === first ? last : !e.shiftKey && at === last ? first : null;
+      if (!to) return;
+      e.preventDefault();
+      to.focus();
+    };
+    if (open) window.addEventListener("keydown", key);
     return () => {
       document.documentElement.style.overflow = "";
-      window.removeEventListener("keydown", esc);
+      window.removeEventListener("keydown", key);
     };
   }, [open]);
 
   const active = (path: string) => (path === "/" ? here === "/" : here === path || here.startsWith(`${path}/`));
   const cta = items.find((i) => i.key === "collaborate");
   const other = twin(lang, pathname);
+  // the page is static, so the query (an order's code, the way back after signing in, the chosen kind of
+  // collaboration) is only known in the browser: it joins the other language's address at the click
+  const withQuery = (e: MouseEvent<HTMLAnchorElement>) => {
+    e.currentTarget.href = other + window.location.search;
+  };
 
   return (
     <>
@@ -78,7 +103,7 @@ export function Header({ lang, items, labels }: { lang: Lang; items: Item[]; lab
               ))}
           </nav>
           <div className="head-tools">
-            <a href={other} className="icon-btn" lang={lang === "fa" ? "en" : "fa"} aria-label={labels.other} title={labels.other}>
+            <a href={other} onClick={withQuery} className="icon-btn" lang={lang === "fa" ? "en" : "fa"} aria-label={labels.other} title={labels.other}>
               {lang === "fa" ? "EN" : "فا"}
             </a>
             <Link href={href(lang, account.path)} className="icon-btn" aria-label={account.label} title={account.label} data-on={member ? "" : undefined}>
@@ -95,14 +120,18 @@ export function Header({ lang, items, labels }: { lang: Lang; items: Item[]; lab
                 {cta.label}
               </Link>
             ) : null}
-            <button type="button" className="icon-btn menu-btn" aria-expanded={open} aria-controls="toc-menu" aria-label={labels.menu} onClick={() => setOpen(true)}>
+            <button ref={opener} type="button" className="icon-btn menu-btn" aria-expanded={open} aria-controls="toc-menu" aria-label={labels.menu} onClick={() => setOpen(true)}>
               <MenuIcon />
             </button>
+            {/* without JavaScript the drawer cannot open: the same sign then leads to the contents at the foot */}
+            <a href="#contents" className="icon-btn menu-btn menu-link" aria-label={labels.menu}>
+              <MenuIcon />
+            </a>
           </div>
         </div>
       </header>
 
-      <div id="toc-menu" className="toc-menu" data-open={open ? "" : undefined} data-lenis-prevent role="dialog" aria-modal="true" aria-label={labels.menu} inert={!open}>
+      <div ref={menu} id="toc-menu" className="toc-menu" data-open={open ? "" : undefined} data-lenis-prevent role="dialog" aria-modal="true" aria-label={labels.menu} inert={!open}>
         <div className="flex items-center justify-between" style={{ height: "calc(var(--head) - 1rem)" }}>
           <span className="t-type muted">{labels.menu}</span>
           <button type="button" className="icon-btn" aria-label={labels.close} onClick={() => setOpen(false)}>
@@ -130,7 +159,7 @@ export function Header({ lang, items, labels }: { lang: Lang; items: Item[]; lab
           <Link href={href(lang, "/track")} onClick={() => setOpen(false)}>
             {labels.track}
           </Link>
-          <a href={other} lang={lang === "fa" ? "en" : "fa"}>
+          <a href={other} onClick={withQuery} lang={lang === "fa" ? "en" : "fa"}>
             {labels.other}
           </a>
         </div>

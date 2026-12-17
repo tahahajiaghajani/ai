@@ -35,7 +35,7 @@ describe("collaboration requests and messages", () => {
     const d = await db();
     expect(await d.query("select 1 from sinanegar_requests where kind = 'edit'")).toHaveLength(0);
 
-    const ok = await submitRequest({ ...base, kind: "edit", message: "دست‌نوشته پیوست است.", file: { name: "دست‌نوشته.docx", bytes: Buffer.from("PK manuscript") } });
+    const ok = await submitRequest({ ...base, kind: "edit", message: "دست‌نوشته پیوست است.", file: { name: "دست‌نوشته.docx", bytes: Buffer.from("PK\x03\x04 manuscript", "latin1") } });
     expect(ok.ok).toBe(true);
     if (!ok.ok) return;
     const fileId = ok.request.file!;
@@ -44,8 +44,8 @@ describe("collaboration requests and messages", () => {
     await expect(adminRequest(ok.request.id)).rejects.toThrow("unauthorized");
     asAdmin();
     const seen = await adminRequest(ok.request.id);
-    expect(seen?.file).toMatchObject({ id: fileId, kind: "private", name: "file.docx", size: 13 });
-    expect((await storage.get(`p/${fileId}/file.docx`))?.bytes.toString()).toBe("PK manuscript");
+    expect(seen?.file).toMatchObject({ id: fileId, kind: "private", name: "file.docx", size: 15 });
+    expect((await storage.get(`p/${fileId}/file.docx`))?.bytes.toString("latin1")).toBe("PK\x03\x04 manuscript");
 
     expect((await deleteRequest(ok.request.id)).ok).toBe(true);
     expect(await adminRequest(ok.request.id)).toBeNull();

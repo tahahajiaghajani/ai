@@ -98,7 +98,8 @@ export type Member = { id: string; name: string; phone: string; email: string };
 
 export const ORDER_STATUSES = ["new", "confirmed", "processing", "sent", "done", "cancelled"] as const;
 export type OrderStatus = (typeof ORDER_STATUSES)[number];
-export type OrderLine = { id: string; kind: ItemKind; slug: string; title: L; qty: number; price: number | null };
+/** `counted`: the order holds stock of this line (taken when it was placed, given back when it is cancelled) */
+export type OrderLine = { id: string; kind: ItemKind; slug: string; title: L; qty: number; price: number | null; counted?: boolean };
 
 export const REQUEST_STATUSES = ["new", "seen", "answered", "closed"] as const;
 export type RequestStatus = (typeof REQUEST_STATUSES)[number];

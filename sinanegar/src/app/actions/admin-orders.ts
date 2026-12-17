@@ -1,9 +1,11 @@
 "use server";
 
 import { refresh, updateTag } from "next/cache";
+import { redirect } from "next/navigation";
 import { adminOpenOrder } from "@/lib/access";
 import { assertAdmin } from "@/lib/admin-auth";
-import { setOrderNote, setOrderStatus } from "@/lib/orders";
+import { adminDeleteOrder, setOrderNote, setOrderStatus } from "@/lib/orders";
+import type { Result } from "@/lib/types";
 import { DOWN, EXPIRED, str, type OrderState } from "@/components/admin/orders/words";
 
 /**
@@ -49,4 +51,22 @@ export async function openOrderWorks(_: OrderState, form: FormData): Promise<Ord
   } catch {
     return { ok: false, error: DOWN, at };
   }
+}
+
+/** «پاک‌کردن سفارش» (spam and test orders): stock and opened works follow the rule of lib/orders.ts adminDeleteOrder */
+export async function removeOrder(id: string): Promise<Result> {
+  try {
+    await assertAdmin();
+  } catch {
+    return { ok: false, error: EXPIRED };
+  }
+  let res: Result;
+  try {
+    res = await adminDeleteOrder(typeof id === "string" ? id : "");
+  } catch {
+    return { ok: false, error: DOWN };
+  }
+  if (!res.ok) return res;
+  updateTag("shop");
+  redirect("/admin/orders?deleted=1");
 }

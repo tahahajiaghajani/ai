@@ -81,7 +81,7 @@ export async function submitRequestAction(_prev: SheetState, form: FormData): Pr
     file = { name: sent.name, bytes: Buffer.from(await sent.arrayBuffer()) };
   }
 
-  if (await overLimit("request", 5, 3600)) return refuse(c.common.tooMany);
+  if (await overLimit("request", 5, 3600)) return refuse(c.common.tooManyHour);
   return register({ kind, name: values.name ?? "", phone: mobile, email, org: values.org ?? "", subject: values.subject ?? "", message: values.message ?? "", link: values.link ?? "", lang, file }, values);
 }
 
@@ -101,6 +101,6 @@ export async function sendMessageAction(_prev: SheetState, form: FormData): Prom
   if (!email && !mobile) return refuse(c.collaborate.errContact, "contact");
   if ((values.message ?? "").length < 5) return refuse(c.collaborate.errMessage, "message");
 
-  if (await overLimit("message", 5, 3600)) return refuse(c.common.tooMany);
+  if (await overLimit("message", 5, 3600)) return refuse(c.common.tooManyHour);
   return register({ kind: "message", name: values.name ?? "", phone: mobile, email, org: "", subject: "", message: values.message ?? "", link: "", lang }, values);
 }

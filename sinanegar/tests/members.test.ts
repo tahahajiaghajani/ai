@@ -271,6 +271,11 @@ describe("digital works", () => {
     const key = (await partFile(stored.id))!.key;
     expect(await storage.get(key)).not.toBeNull();
     expect((await deletePart(parts.find((p) => p.source === "url")!.id)).ok).toBe(true);
+    // a work on a member's shelf is not deleted (unpublishing is the way out of the shop); closed for them, it is
+    const refused = await deleteRow("items", item);
+    expect(!refused.ok && refused.error).toContain("۱ عضو باز است");
+    expect(await storage.get(key)).not.toBeNull();
+    expect((await adminSetAccess(memberId, item, false)).ok).toBe(true);
     expect((await deleteRow("items", item)).ok).toBe(true);
     expect(await storage.get(key)).toBeNull();
     expect(await adminParts(item)).toEqual([]);
@@ -299,5 +304,36 @@ describe("the photographs of the site", () => {
     expect(frames.story.p06.caption.fa).toBe("پنهان از آلبوم");
     // a built-in picture the list does not mention keeps its own caption
     expect(frames.story.p11.pic.src).toBe("/photos/p11-1280.webp");
+  });
+});
+
+describe("the stock and the kind of an item the manager edits", () => {
+  it("keeps the stock orders took while the form was open, unless the count itself was changed", async () => {
+    asAdmin();
+    const r = await saveRow("items", { kind: "book", title_fa: "کتاب فرم کهنه", title_en: "", price: "1000", stock: "5", published: true });
+    if (!r.ok) throw new Error(r.error);
+    asVisitor();
+    expect((await placeOrder({ ...buyer, lines: [{ id: r.id, qty: 2 }] })).ok).toBe(true);
+    asAdmin();
+    const stock = async () => Number((await (await db()).query<{ stock: number }>("select stock from sinanegar_items where id = $1", [r.id]))[0].stock);
+    // the form opened with 5 saves a new price
+    expect((await saveRow("items", { id: r.id, kind: "book", title_fa: "کتاب فرم کهنه", title_en: "", price: "1200", stock: "5", stock__was: "5", published: true })).ok).toBe(true);
+    expect(await stock()).toBe(3);
+    // a count typed by the manager is written as typed
+    expect((await saveRow("items", { id: r.id, kind: "book", title_fa: "کتاب فرم کهنه", title_en: "", price: "1200", stock: "9", stock__was: "3", published: true })).ok).toBe(true);
+    expect(await stock()).toBe(9);
+  });
+
+  it("does not turn a digital work that members hold into a book", async () => {
+    const id = await digitalItem("صوتی نگه‌داشته", 0);
+    asAdmin();
+    const m = await adminCreateMember({ name: "دارندۀ اثر", phone: "09129990303", email: "" });
+    if (!m.ok) throw new Error(m.error);
+    const memberId = m.id;
+    expect((await adminSetAccess(memberId, id, true)).ok).toBe(true);
+    const r = await saveRow("items", { id, kind: "book", title_fa: "صوتی نگه‌داشته", title_en: "", price: "0", published: true });
+    expect(r).toMatchObject({ ok: false, field: "kind" });
+    expect((await adminSetAccess(memberId, id, false)).ok).toBe(true);
+    expect((await saveRow("items", { id, kind: "book", title_fa: "صوتی نگه‌داشته", title_en: "", price: "0", published: true })).ok).toBe(true);
   });
 });

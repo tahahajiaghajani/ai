@@ -110,13 +110,30 @@ export function safeName(name: string, fallback = "file"): string {
   return `${base || fallback}${ext ? `.${ext}` : ""}`;
 }
 
+/** what the first bytes of each accepted extension must be: a file is what it says it is, never just its name */
+const MAGIC: Record<string, (b: Buffer) => boolean> = {
+  pdf: (b) => b.toString("latin1", 0, 5) === "%PDF-",
+  jpg: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+  png: (b) => b.toString("latin1", 0, 8) === "\x89PNG\r\n\x1a\n",
+  // zip, and the formats that are zip inside (docx, odt, epub); an empty archive starts with PK 05 06
+  zip: (b) => b.toString("latin1", 0, 4) === "PK\x03\x04" || b.toString("latin1", 0, 4) === "PK\x05\x06",
+  docx: (b) => b.toString("latin1", 0, 4) === "PK\x03\x04",
+  odt: (b) => b.toString("latin1", 0, 4) === "PK\x03\x04",
+  epub: (b) => b.toString("latin1", 0, 4) === "PK\x03\x04",
+  // the old Word format is an OLE compound file
+  doc: (b) => b.toString("hex", 0, 8) === "d0cf11e0a1b11ae1",
+  rtf: (b) => b.toString("latin1", 0, 5) === "{\\rtf",
+  // an ID3 tag, or straight away an MPEG audio frame
+  mp3: (b) => b.toString("latin1", 0, 3) === "ID3" || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0),
+  // plain text: no NUL byte, and not a web page in disguise
+  txt: (b) => !b.subarray(0, 8192).includes(0) && !/^\s*<(!doctype|html|script|svg|\?xml)/i.test(b.toString("utf8", 0, 512).replace(/^\ufeff/, "")),
+};
+
 export function fileAllowed(kind: "file" | "private", name: string, bytes: Buffer): boolean {
   const ext = extOf(name);
   if (!(kind === "file" ? PUBLIC_FILES : PRIVATE_FILES).has(ext)) return false;
   if (bytes.length === 0 || bytes.length > MAX_FILE_BYTES) return false;
-  // a PDF must be a PDF (it is the one type the site shows in the browser)
-  if (ext === "pdf" && bytes.toString("latin1", 0, 5) !== "%PDF-") return false;
-  return true;
+  return MAGIC[ext]?.(bytes) ?? false;
 }
 
 export async function saveFile(kind: "file" | "private", name: string, bytes: Buffer): Promise<Media> {
@@ -145,4 +162,31 @@ export async function removeMedia(ids: (string | null | undefined)[]): Promise<v
       await storage.removeAll(r.kind === "image" ? "i" : r.kind === "file" ? "f" : "p", String(r.id));
     } catch {}
   }
+}
+
+/**
+ * Pictures and files that nothing refers to any more: uploaded in the panel and never saved with their row, left
+ * behind by a replaced picture, or a request's attachment whose request is gone. Only those older than a day are
+ * taken (a form being filled in now keeps its fresh uploads), and «refers» is read widely: a cover, a gallery or
+ * a file of the three collections, an attachment of a request, any setting (the photographs), and any mention of
+ * the id in a text of the collections or of a digital work's parts (a picture linked by hand inside a body).
+ * Called by the daily keepalive.
+ */
+export async function sweepMedia(limit = 200): Promise<number> {
+  const d = await db();
+  const used = (t: string, cols: string) => `exists (select 1 from ${t} x where x.cover = m.id or m.id = any(x.gallery)${cols} or concat_ws(' ', x.body_fa, x.body_en) like '%' || m.id::text || '%')`;
+  const rows = await d.query<{ id: string }>(
+    `select m.id from sinanegar_media m
+     where m.created_at < now() - interval '1 day'
+       and not ${used("sinanegar_items", " or x.specs::text like '%' || m.id::text || '%'")}
+       and not ${used("sinanegar_works", " or x.file = m.id or x.link like '%' || m.id::text || '%' or x.specs::text like '%' || m.id::text || '%'")}
+       and not ${used("sinanegar_posts", "")}
+       and not exists (select 1 from sinanegar_requests r where r.file = m.id)
+       and not exists (select 1 from sinanegar_parts p where concat_ws(' ', p.body_fa, p.body_en, p.url) like '%' || m.id::text || '%')
+       and not exists (select 1 from sinanegar_settings s where s.value::text like '%' || m.id::text || '%')
+     order by m.created_at limit $1`,
+    [limit],
+  );
+  await removeMedia(rows.map((r) => String(r.id)));
+  return rows.length;
 }

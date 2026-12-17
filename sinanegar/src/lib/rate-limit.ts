@@ -39,3 +39,33 @@ export async function allow(scope: string, subject: string, limit: number, windo
     return inMemory(key, limit, windowSec);
   }
 }
+
+/** how many hits this scope and subject have in the window that is running now (nothing is counted by asking) */
+export async function count(scope: string, subject: string, windowSec: number): Promise<number> {
+  const key = sha256(`${scope}:${subject}`).slice(0, 40);
+  const local = () => {
+    const e = memory.get(key);
+    return e && Date.now() - e.start <= windowSec * 1000 ? e.count : 0;
+  };
+  if (!hasDb()) return local();
+  try {
+    const d = await db();
+    const rows = await d.query<{ count: number }>("select count from sinanegar_rate where key = $1 and start >= now() - ($2::int * interval '1 second')", [key, windowSec]);
+    return Number(rows[0]?.count ?? 0);
+  } catch {
+    return local();
+  }
+}
+
+/** the counter of this scope and subject starts again (a right password clears the account's wrong tries) */
+export async function forget(scope: string, subject: string): Promise<void> {
+  const key = sha256(`${scope}:${subject}`).slice(0, 40);
+  memory.delete(key);
+  if (!hasDb()) return;
+  try {
+    const d = await db();
+    await d.query("delete from sinanegar_rate where key = $1", [key]);
+  } catch {
+    // a counter that stays only runs out with its window
+  }
+}

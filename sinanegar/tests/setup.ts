@@ -5,7 +5,7 @@ import { vi } from "vitest";
  * read and fill, a redirect is an error that carries its target, and the data cache is a plain function call.
  */
 process.env.ADMIN_PASSWORD = "test-admin-password";
-process.env.APP_SECRET = "test-app-secret-0123456789";
+process.env.APP_SECRET = "test-app-secret-0123456789-abcdefghijkl";
 
 type Jar = Map<string, string>;
 const g = globalThis as unknown as { __jar?: Jar; __headers?: Headers };

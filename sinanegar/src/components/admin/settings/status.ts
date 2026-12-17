@@ -1,6 +1,7 @@
 import "server-only";
 import { db, hasDb, pendingMigrations } from "@/lib/db";
-import { env } from "@/lib/env";
+import { env, SECRET_MIN } from "@/lib/env";
+import { addressSource } from "@/lib/request";
 import { faNum } from "@/lib/i18n";
 import { membersEnabled } from "@/lib/members";
 import { vaultHealth } from "@/lib/vault";
@@ -27,7 +28,7 @@ async function database(): Promise<StatusRow> {
     return { ...base, mark: "warn", state: "پاسخ نمی‌دهد", text: "نشانی پایگاه‌داده گذاشته شده، ولی اتصال برقرار نشد. نشانی، گذرواژه و در دسترس بودن پایگاه را بازبینی کنید." };
   }
   const pending = await pendingMigrations();
-  if (pending.length) return { ...base, mark: "warn", state: "وصل، با دگرگونی‌های مانده", text: `${faNum(pending.length)} دگرگونی جدول‌ها هنوز اعمال نشده است؛ با نخستین درخواست پس از راه‌اندازی دوباره اعمال می‌شود.` };
+  if (pending.length) return { ...base, mark: "warn", state: "وصل، با به‌روزرسانی‌های مانده", text: `${faNum(pending.length)} به‌روزرسانی جدول‌ها هنوز اعمال نشده است؛ با نخستین درخواست پس از راه‌اندازی دوباره اعمال می‌شود.` };
   return { ...base, mark: "ok", state: "وصل است", text: "جدول‌ها ساخته شده و به‌روزند؛ سایت خودش آن‌ها را می‌سازد و نو می‌کند." };
 }
 
@@ -76,15 +77,34 @@ function members(): StatusRow {
 }
 
 function secret(): StatusRow {
-  const own = set("APP_SECRET");
+  const own = !!env.appSecret;
+  const short = env.appSecretShort;
   return {
     key: "secret",
     title: "کلید سایت",
     mark: own ? "ok" : "warn",
-    state: own ? "جداگانه گذاشته شده" : "گذرواژۀ مدیر جای آن نشسته",
-    text: own ? "نشست مدیر و اعضا با این کلید امضا و توکن ربات‌ها با آن مهر می‌شود." : "کلید جداگانه‌ای گذاشته نشده است. با عوض‌شدن گذرواژۀ مدیر، نشست همۀ اعضا پایان می‌یابد و توکن ربات‌ها را باید دوباره وارد کرد؛ بهتر است کلیدی جدا بگذارید.",
+    state: own ? "جداگانه گذاشته شده" : short ? "کوتاه‌تر از اندازه" : "گذاشته نشده",
+    text: own
+      ? "نشست اعضا با این کلید امضا می‌شود و نشست مدیر با این کلید و گذرواژۀ مدیریت با هم؛ توکن ربات‌ها نیز با آن مهر می‌شود."
+      : `${short ? "کلیدی که گذاشته‌اید کوتاه است و به کار گرفته نمی‌شود. " : ""}عضویت تا گذاشتن کلیدی دست‌کم ${faNum(SECRET_MIN)} نویسه‌ای بسته می‌ماند؛ گذرواژۀ مدیریت جای آن نمی‌نشیند، چون هر کوکی عضو راهی برای آزمودن آن گذرواژه می‌شد. پس از گذاشتن کلید، توکن ربات‌ها را یک بار دیگر وارد کنید.`,
     vars: ["APP_SECRET"],
   };
+}
+
+/** where the limiter of the public forms reads the visitor's address from (lib/request.ts) */
+async function visitors(): Promise<StatusRow> {
+  const src = await addressSource();
+  const base = { key: "proxy", title: "نشانی بازدیدکنندگان", vars: ["TRUSTED_PROXY_HEADER"] };
+  if (!src.header)
+    return {
+      ...base,
+      mark: "warn",
+      state: "ناشناخته",
+      text: "میزبان نشانی بازدیدکننده را نمی‌گوید، پس سقف تلاش‌ها (سفارش، درخواست، عضویت، ورود) برای همۀ بازدیدکنندگان یکی و بسیار بالاتر شمرده می‌شود. بیرون از Vercel نام سرآیندی را که پراکسی شما نشانی واقعی را در آن می‌نویسد (و هر مقدار آمده از مرورگر را رویش می‌نویسد)، در TRUSTED_PROXY_HEADER بگذارید.",
+    };
+  if (!src.seen)
+    return { ...base, mark: "warn", state: "سرآیند نرسید", text: `سرآیند «${src.header}» در همین درخواست نبود؛ نام آن را با پیکربندی پراکسی بسنجید. تا آن زمان همۀ بازدیدکنندگان یک شمارنده دارند.` };
+  return { ...base, mark: "ok", state: src.own ? "از پراکسی خودتان" : "از Vercel", text: "سقف تلاش‌ها برای هر بازدیدکننده جدا شمرده می‌شود." };
 }
 
 function address(): StatusRow {
@@ -118,6 +138,6 @@ function cron(): StatusRow {
 }
 
 export async function systemStatus(): Promise<StatusRow[]> {
-  const [d, v] = await Promise.all([database(), digital()]);
-  return [d, pictures(), v, members(), secret(), address(), cron()];
+  const [d, v, p] = await Promise.all([database(), digital(), visitors()]);
+  return [d, pictures(), v, members(), secret(), p, address(), cron()];
 }

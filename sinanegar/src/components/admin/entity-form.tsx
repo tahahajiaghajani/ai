@@ -214,11 +214,16 @@ export function EntityForm({ entity, id, initial, justSaved = false }: { entity:
         );
         break;
       case "int": {
-        const n = Number(latinDigits(text(v)).replace(/[,٬\s]/g, ""));
+        // the same cleaning as the server's: digits of either script, «٬» or «,» between thousands; anything else
+        // («۲۷۵.۵۰۰», «۲۷۵/۵۰۰», a word) is said at once instead of being read as another amount
+        const digits = latinDigits(text(v)).replace(/[,٬\s]/g, "");
+        const n = /^\d+$/.test(digits) ? Number(digits) : NaN;
         body = (
           <>
             <input {...common} value={text(v)} onChange={(ev) => set(f.name, ev.target.value)} inputMode="numeric" maxLength={14} autoComplete="off" />
-            {/price/.test(f.name) && text(v).trim() && Number.isFinite(n) ? <span className="ad-hint">{n === 0 ? "رایگان" : money("fa", n)}</span> : null}
+            {/price/.test(f.name) && digits ? (
+              <span className="ad-hint">{Number.isFinite(n) ? (n === 0 ? "رایگان" : money("fa", n)) : "تنها رقم بنویسید؛ جداکنندۀ هزارگان «٬» یا «,» آزاد است."}</span>
+            ) : null}
           </>
         );
         break;
@@ -322,6 +327,7 @@ export function EntityForm({ entity, id, initial, justSaved = false }: { entity:
     >
       <input type="hidden" name="entity" value={entity} />
       <input type="hidden" name="id" value={id ?? ""} />
+      {id && entity === "items" ? <input type="hidden" name="stock__was" value={text(initial.stock)} /> : null}
       {/* without scripts nothing can point at the refused field: the page says it at its head */}
       {state && !state.ok ? (
         <noscript>
@@ -357,7 +363,7 @@ export function EntityForm({ entity, id, initial, justSaved = false }: { entity:
         tone={uploading ? undefined : fresh && !dirty ? "ok" : dirty ? "dirty" : undefined}
         note={uploading ? "در حال فرستادن پرونده…" : fresh && !dirty ? (values.published === false ? "ذخیره شد — اکنون در سایت پنهان است." : "ذخیره شد.") : dirty ? "تغییرهای ذخیره‌نشده" : ""}
       >
-        {id ? <ConfirmButton label="پاک‌کردن" title={`این ${e.one} پاک شود؟`} text="از سایت و پنل برداشته می‌شود و تصویرها و پرونده‌هایش نیز پاک می‌شوند. این کار بازگشت ندارد." confirm="بله، پاک شود" action={() => deleteEntity(entity, id)} className="ad-btn ad-btn-quiet ad-btn-small" /> : null}
+        {id ? <ConfirmButton label="پاک‌کردن" title={`این ${e.one} پاک شود؟`} text={entity === "items" ? "از سایت و پنل برداشته می‌شود و تصویرها و پرونده‌هایش نیز پاک می‌شوند. اثر دیجیتالی که برای عضوی باز است پاک نمی‌شود؛ برای برداشتن آن از فروشگاه، «در سایت نمایش داده شود» را خاموش کنید. این کار بازگشت ندارد." : "از سایت و پنل برداشته می‌شود و تصویرها و پرونده‌هایش نیز پاک می‌شوند. این کار بازگشت ندارد."} confirm="بله، پاک شود" action={() => deleteEntity(entity, id)} className="ad-btn ad-btn-quiet ad-btn-small" /> : null}
       </SaveBar>
     </form>
   );

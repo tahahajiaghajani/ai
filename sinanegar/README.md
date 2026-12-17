@@ -25,13 +25,16 @@ npm run dev
 | `npm start` | serves the finished build as a plain Node server (`scripts/start.mjs`; `PORT`, `HOST`) — for a host other than Vercel |
 | `npm run sql` | re-bundles `supabase/migrations/*.sql` after adding a migration |
 
-The app creates and upgrades its own tables on first connection. Environment variables are described in `.env.example`.
+The app creates and upgrades its own tables on first connection. Environment variables are described in `.env.example` and, for the owner, in section 8 of `docs/SETUP_FA.md`. In short: `DATABASE_URL` (without it, sample content marked «نمونه»), `ADMIN_PASSWORD` (10 characters or more, the one password of the panel), `APP_SECRET` (32 characters or more; without it membership and the members' library stay closed), `SITE_URL`, `CRON_SECRET` for the daily `/api/keepalive`, and the storage and vault choices. Off Vercel, behind a reverse proxy with HTTPS, also set `TRUSTED_PROXY_HEADER` to a header the proxy overwrites (for example `x-real-ip`).
+
+What the site does not have, by design: no payment gateway (orders are registered and followed up by the publisher), no SMS or e-mail service (numbers are not verified; the manager resets passwords), one password for the panel.
 
 ## What is where
 
 - `src/app/(fa)`, `src/app/(en)/en`, `src/app/(admin)/admin`: the three root layouts (Persian, English, the panel).
 - `src/components/fx`: the four signature effects (the typewriter, the logo written with a reed pen, the book that turns its pages, the journey into the page).
-- `src/lib`: the data layer (orders, members, access to digital works, the vault of large files, notifier bots, settings).
+- `src/lib`: the data layer (orders, members, access to digital works, the vault of large files, notifier bots, settings, the daily sweep of unused uploads).
+- `src/components/admin/nav.ts`: the map of the panel (its four groups and pages).
 - `src/content`: the publisher's own texts (`story.ts`, verbatim) and every interface word in both languages (`copy.ts`).
 
 The repository is public: no secret, personal detail or identity document belongs in it. Contact details and all content are entered in the admin panel.

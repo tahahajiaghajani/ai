@@ -4,9 +4,9 @@ import { refresh } from "next/cache";
 import { redirect } from "next/navigation";
 import { COPY } from "@/content/copy";
 import { accessSet, claimFree } from "@/lib/access";
-import { guarded, overLimit } from "@/lib/guard";
-import { href, phone, type Lang } from "@/lib/i18n";
-import { changeMemberPassword, closeMemberSession, currentMember, joinMember, membersEnabled, safeNext, signInMember, updateMemberProfile } from "@/lib/members";
+import { blocked, failed, guarded, MEMBER_SIGNIN, overLimit, succeeded, trapped } from "@/lib/guard";
+import { href, type Lang } from "@/lib/i18n";
+import { changeMemberPassword, closeMemberSession, currentMember, joinMember, joinProblem, loginKey, membersEnabled, safeNext, signInMember, updateMemberProfile } from "@/lib/members";
 import type { Result } from "@/lib/types";
 import type { FormState } from "@/components/member/util";
 
@@ -34,8 +34,12 @@ export async function joinAction(_prev: FormState, form: FormData): Promise<Form
   const values = { name: text(form, "name", 80), phone: text(form, "phone", 30), email: text(form, "email") };
   if (!membersEnabled()) return { error: c.account.off, values };
   if (guarded(form)) return { error: c.account.again, values };
-  if (await overLimit("member-join", 5, 3600)) return { error: c.common.tooMany, values };
-  const r = await joinMember({ ...values, password: secret(form, "password"), lang });
+  const input = { ...values, password: secret(form, "password"), lang };
+  // a mistyped field is answered before the limiter counts a try
+  const problem = joinProblem(input);
+  if (problem) return { error: problem.error, field: problem.field, values };
+  if (await overLimit("member-join", 5, 3600)) return { error: c.common.tooManyHour, values };
+  const r = await joinMember(input);
   if (!r.ok) return { error: r.error, field: r.field, values };
   redirect(safeNext(form.get("next"), href(lang, "/library")));
 }
@@ -46,11 +50,18 @@ export async function signInAction(_prev: FormState, form: FormData): Promise<Fo
   const login = text(form, "login");
   const values = { login };
   if (!membersEnabled()) return { error: c.account.off, values };
-  if (guarded(form)) return { error: c.account.again, values };
-  // the account being tried has a counter of its own, however the number is typed
-  if (await overLimit("member-signin", 10, 600, phone(login) || login.toLowerCase())) return { error: c.common.tooMany, values };
+  // a browser that fills the form in by itself sends it at once: only the hidden field is asked here
+  if (trapped(form)) return { error: c.account.again, values };
+  // only wrong passwords are counted: per visitor, and per account (looked up exactly as signInMember looks it up)
+  const key = loginKey(login);
+  const subject = "email" in key ? key.email : key.phone;
+  if (await blocked(MEMBER_SIGNIN, subject)) return { error: c.common.tooMany, values };
   const r = await signInMember(login, secret(form, "password"), lang);
-  if (!r.ok) return { error: r.error, values };
+  if (!r.ok) {
+    await failed(MEMBER_SIGNIN, subject);
+    return { error: r.error, values };
+  }
+  await succeeded(MEMBER_SIGNIN, subject);
   redirect(safeNext(form.get("next"), href(lang, "/library")));
 }
 
@@ -67,7 +78,8 @@ export async function profileAction(_prev: FormState, form: FormData): Promise<F
   const values = { name: text(form, "name", 80), email: text(form, "email") };
   const member = await currentMember();
   if (!member) redirect(loginPath(lang, "/account"));
-  if (guarded(form)) return { error: c.account.again, values };
+  // a member's own forms need a session already: only the hidden field is asked (a browser may fill them at once)
+  if (trapped(form)) return { error: c.account.again, values };
   if (await overLimit("member-profile", 20, 3600, member.id)) return { error: c.common.tooMany, values };
   const r = await updateMemberProfile(member.id, values, lang);
   if (!r.ok) return { error: r.error, field: r.field, values };
@@ -80,7 +92,7 @@ export async function passwordAction(_prev: FormState, form: FormData): Promise<
   const c = COPY[lang];
   const member = await currentMember();
   if (!member) redirect(loginPath(lang, "/account"));
-  if (guarded(form)) return { error: c.account.again };
+  if (trapped(form)) return { error: c.account.again };
   if (await overLimit("member-password", 6, 3600, member.id)) return { error: c.common.tooMany };
   const r = await changeMemberPassword(member.id, secret(form, "current"), secret(form, "next"), lang);
   if (!r.ok) return { error: r.error, field: r.field };

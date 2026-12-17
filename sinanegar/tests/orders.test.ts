@@ -1,7 +1,10 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { db } from "@/lib/db";
 import { saveRow } from "@/lib/entities";
-import { adminOrder, adminOrders, orderMessage, placeOrder, setOrderNote, setOrderStatus, traceOrder } from "@/lib/orders";
+import { adminDeleteOrder, adminOrder, adminOrderCounts, adminOrders, orderMessage, placeOrder, setOrderNote, setOrderStatus, traceOrder } from "@/lib/orders";
+import { adminOpenOrder, hasAccess } from "@/lib/access";
+import { joinMember } from "@/lib/members";
+import { writeSetting } from "@/lib/settings";
 import { asAdmin, asVisitor, freshDb } from "./helpers/db";
 
 const buyer = { name: "خریدار نمونه", phone: "09121112233", email: "", address: "تهران، خیابان نمونه", postal: "1234567890", note: "پس از ساعت پنج", lang: "fa" as const };
@@ -164,10 +167,121 @@ describe("the manager's side of an order", () => {
     expect(text).toContain("ایمیل: reader@example.org");
     expect(text).toContain("• کتاب پیام × ۲ — ۳۰۰٬۰۰۰ تومان");
     expect(text).toContain("• صفحه‌آرایی × ۱ — قیمت پس از بررسی");
-    expect(text).toContain("جمع: ۳۰۰٬۰۰۰ تومان (+ ۱ قلم با قیمت توافقی)");
+    expect(text).toContain("جمع: ۳۰۰٬۰۰۰ تومان (+ ۱ قلم با قیمتِ پس از بررسی)");
     expect(text).toContain("نشانی: تهران، خیابان نمونه — کد پستی 1234567890");
     expect(text).toContain("توضیح: پس از ساعت پنج");
     expect(text.trim().endsWith(`/admin/orders/${r.order.id}`)).toBe(true);
     expect(text).not.toContain("عضو سایت");
+  });
+});
+
+describe("the rules of stock, access and the shop's switch", () => {
+  it("registers nothing while ordering is closed in the panel", async () => {
+    const book = await item({ title_fa: "کتاب بسته", price: "1000", stock: "4" });
+    await writeSetting("shop", { open: false, note: { fa: "تا پایان نمایشگاه بسته‌ایم.", en: "" } });
+    const r = await placeOrder({ ...buyer, lines: [{ id: book, qty: 1 }] });
+    expect(r).toMatchObject({ ok: false, error: "تا پایان نمایشگاه بسته‌ایم." });
+    await writeSetting("shop", { open: false, note: { fa: "", en: "" } });
+    const en = await placeOrder({ ...buyer, lang: "en", lines: [{ id: book, qty: 1 }] });
+    expect(en).toMatchObject({ ok: false, error: "Ordering is closed for now." });
+    expect(await stockOf(book)).toBe(4);
+    await writeSetting("shop", { open: true, note: { fa: "", en: "" } });
+    expect((await placeOrder({ ...buyer, lines: [{ id: book, qty: 1 }] })).ok).toBe(true);
+  });
+
+  it("un-cancels every line or none: a short line leaves the stock of the others alone", async () => {
+    const a = await item({ title_fa: "الف", price: "1000", stock: "5" });
+    const b = await item({ title_fa: "ب", price: "1000", stock: "5" });
+    const r = await placeOrder({ ...buyer, lines: [{ id: a, qty: 2 }, { id: b, qty: 2 }] });
+    if (!r.ok) throw new Error(r.error);
+    asAdmin();
+    expect((await setOrderStatus(r.order.id, "cancelled")).ok).toBe(true);
+    expect([await stockOf(a), await stockOf(b)]).toEqual([5, 5]);
+    const d = await db();
+    await d.query("update sinanegar_items set stock = 1 where id = $1", [b]);
+    for (let i = 0; i < 2; i++) {
+      const back = await setOrderStatus(r.order.id, "new");
+      expect(back.ok).toBe(false);
+      expect([await stockOf(a), await stockOf(b)]).toEqual([5, 1]);
+    }
+    expect((await adminOrder(r.order.id))?.status).toBe("cancelled");
+    asVisitor();
+  });
+
+  it("gives back on cancelling only the stock the order took", async () => {
+    const book = await item({ title_fa: "بی‌شمار", price: "1000" });
+    const r = await placeOrder({ ...buyer, lines: [{ id: book, qty: 3 }] });
+    if (!r.ok) throw new Error(r.error);
+    expect(r.order.lines[0].counted).toBe(false);
+    asAdmin();
+    // the manager counts the shelf afterwards
+    expect((await saveRow("items", { id: book, kind: "book", title_fa: "بی‌شمار", title_en: "", price: "1000", stock: "10", published: true })).ok).toBe(true);
+    expect((await setOrderStatus(r.order.id, "cancelled")).ok).toBe(true);
+    expect(await stockOf(book)).toBe(10);
+    // un-cancelled now, it takes from the count, and a second cancel gives exactly that back
+    expect((await setOrderStatus(r.order.id, "new")).ok).toBe(true);
+    expect(await stockOf(book)).toBe(7);
+    expect((await setOrderStatus(r.order.id, "cancelled")).ok).toBe(true);
+    expect(await stockOf(book)).toBe(10);
+    asVisitor();
+  });
+
+  it("closes the works a cancelled order opened, and refuses a second order of the same unsettled work", async () => {
+    asVisitor();
+    const j = await joinMember({ name: "خریدار دیجیتال", phone: "09129990202", email: "", password: "ketab-1404-zz", lang: "fa" });
+    if (!j.ok) throw new Error(j.error);
+    const work = await item({ kind: "ebook", title_fa: "کتاب الکترونیکی آزمون", price: "5000" });
+    const first = await placeOrder({ ...buyer, memberId: j.member.id, lines: [{ id: work, qty: 1 }] });
+    if (!first.ok) throw new Error(first.error);
+    const twice = await placeOrder({ ...buyer, memberId: j.member.id, lines: [{ id: work, qty: 1 }] });
+    expect(twice.ok).toBe(false);
+    if (!twice.ok) expect(twice.error).toContain(first.code);
+    asAdmin();
+    expect((await adminOpenOrder(first.order.id)).ok).toBe(true);
+    expect(await hasAccess(j.member.id, work)).toBe(true);
+    expect((await setOrderStatus(first.order.id, "cancelled")).ok).toBe(true);
+    expect(await hasAccess(j.member.id, work)).toBe(false);
+    // once cancelled it may be ordered again
+    expect((await placeOrder({ ...buyer, memberId: j.member.id, lines: [{ id: work, qty: 1 }] })).ok).toBe(true);
+    asVisitor();
+  });
+
+  it("deletes an order: an early one gives its stock and works back, a sent one keeps them", async () => {
+    asVisitor();
+    const j = await joinMember({ name: "خریدار پاک‌شده", phone: "09129990203", email: "", password: "ketab-1404-zz", lang: "fa" });
+    if (!j.ok) throw new Error(j.error);
+    const book = await item({ title_fa: "کتاب پاک‌شدنی", price: "1000", stock: "6" });
+    const work = await item({ kind: "audio", title_fa: "صوتی پاک‌شدنی", price: "1000" });
+    const early = await placeOrder({ ...buyer, memberId: j.member.id, lines: [{ id: book, qty: 2 }, { id: work, qty: 1 }] });
+    const late = await placeOrder({ ...buyer, lines: [{ id: book, qty: 1 }] });
+    if (!early.ok || !late.ok) throw new Error("order");
+    expect(await stockOf(book)).toBe(3);
+    await expect(adminDeleteOrder(early.order.id)).rejects.toThrow("unauthorized"); // a visitor cannot
+    asAdmin();
+    await adminOpenOrder(early.order.id);
+    expect(await hasAccess(j.member.id, work)).toBe(true);
+    expect((await adminDeleteOrder(early.order.id)).ok).toBe(true);
+    expect(await adminOrder(early.order.id)).toBeNull();
+    expect(await stockOf(book)).toBe(5);
+    expect(await hasAccess(j.member.id, work)).toBe(false);
+    expect((await setOrderStatus(late.order.id, "sent")).ok).toBe(true);
+    expect((await adminDeleteOrder(late.order.id)).ok).toBe(true);
+    expect(await stockOf(book)).toBe(5);
+    expect((await adminDeleteOrder(late.order.id)).ok).toBe(false);
+    asVisitor();
+  });
+
+  it("counts and searches every order in the database, not only the newest", async () => {
+    asAdmin();
+    const all = await adminOrders();
+    const counts = await adminOrderCounts();
+    expect(counts.all).toBe(all.length);
+    expect(counts.new).toBe(all.filter((o) => o.status === "new").length);
+    const one = all[all.length - 1];
+    expect((await adminOrders("", one.code.toLowerCase())).map((o) => o.id)).toContain(one.id);
+    expect((await adminOrders("", "۰۹۱۲۱۱۱")).length).toBeGreaterThan(0);
+    expect((await adminOrderCounts("۰۹۱۲۱۱۱")).all).toBe((await adminOrders("", "09121112233")).length);
+    expect(await adminOrders("", "%")).toEqual([]);
+    asVisitor();
   });
 });

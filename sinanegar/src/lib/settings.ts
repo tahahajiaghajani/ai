@@ -8,7 +8,8 @@ import type { Contact } from "@/lib/types";
 export type ShopSettings = { open: boolean; note: L };
 /** a photograph of the gallery: `seed` names a built-in picture, `media` an uploaded one */
 export type PhotoEntry = { seed?: string; media?: string; fa: string; en: string; hidden?: boolean };
-export type BotState = { token: string; chat: string; name: string; title: string; on: boolean };
+/** `failed`: why the last message did not go through («» when it did) */
+export type BotState = { token: string; chat: string; name: string; title: string; on: boolean; failed: string };
 export type NotifySettings = { telegram: BotState; bale: BotState; orders: boolean; requests: boolean };
 
 export type SettingsMap = {
@@ -19,7 +20,7 @@ export type SettingsMap = {
 };
 
 const empty: L = { fa: "", en: "" };
-const noBot: BotState = { token: "", chat: "", name: "", title: "", on: false };
+const noBot: BotState = { token: "", chat: "", name: "", title: "", on: false, failed: "" };
 
 export const DEFAULTS: SettingsMap = {
   contact: { address: empty, landline: "", mobile: "", email: "", instagram: "", telegram: "", bale: "", whatsapp: "", hours: empty, map: "" },
@@ -28,9 +29,16 @@ export const DEFAULTS: SettingsMap = {
   notify: { telegram: noBot, bale: noBot, orders: true, requests: true },
 };
 
+/**
+ * The stored value over the defaults, key by key. A stored leaf of another type than its default (a number where a
+ * text belongs, «"false"» for a switch — a hand edit or a restore) is not believed: the default stands in, so no
+ * page is handed something it cannot draw. (`photos` has no default shape: its own reader checks it.)
+ */
 function merge<T>(base: T, v: unknown): T {
-  if (base === null || typeof base !== "object" || Array.isArray(base)) return (v === undefined || v === null ? base : v) as T;
-  if (!v || typeof v !== "object") return base;
+  if (v === undefined || v === null) return base;
+  if (base === null) return v as T;
+  if (typeof base !== "object" || Array.isArray(base)) return (typeof v === typeof base && Array.isArray(v) === Array.isArray(base) ? v : base) as T;
+  if (typeof v !== "object" || Array.isArray(v)) return base;
   const out: Record<string, unknown> = { ...(base as Record<string, unknown>) };
   for (const k of Object.keys(out)) out[k] = merge(out[k], (v as Record<string, unknown>)[k]);
   return out as T;

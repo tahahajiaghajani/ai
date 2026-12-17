@@ -12,7 +12,7 @@ import { Price } from "@/components/shop/price";
 import { useSignedIn } from "@/components/site/header";
 import { Arrow } from "@/components/site/icons";
 import { Cover } from "@/components/ui/cover";
-import { Field, FormError, Guard, Submit } from "@/components/ui/form";
+import { Field, FormError, Guard, Submit, useRefusal } from "@/components/ui/form";
 
 /**
  * The basket and its order sheet. The basket itself lives in this browser (item ids and quantities); the page
@@ -88,6 +88,7 @@ export function CartDesk({ lang, catalogue, open, closedNote }: { lang: Lang; ca
   const { lines, ready } = useCart();
   const signedIn = useSignedIn();
   const [state, action] = useActionState(placeOrderAction, null);
+  const sheet = useRefusal(state);
   // undefined: a signed-in visitor whose details are still on their way
   const [who, setWho] = useState<Who | null | undefined>(undefined);
   const [v, setV] = useState({ name: "", phone: "", email: "", address: "", postal: "", note: "" });
@@ -98,16 +99,21 @@ export function CartDesk({ lang, catalogue, open, closedNote }: { lang: Lang; ca
     const item = byId.get(l.id);
     return item ? [{ item, qty: item.kind === "book" ? l.qty : 1 }] : [];
   });
-  const total = rows.reduce((s, r) => s + (r.item.price ?? 0) * r.qty, 0);
-  const quoted = rows.filter((r) => r.item.price == null).length;
+  // a book that sold out after it was put in the basket is no part of the sum, and has to leave before sending
+  const gone = rows.some((r) => !r.item.available);
+  const total = rows.reduce((s, r) => s + (r.item.available ? (r.item.price ?? 0) * r.qty : 0), 0);
+  const quoted = rows.filter((r) => r.item.available && r.item.price == null).length;
   const hasBook = rows.some((r) => r.item.kind === "book");
   const hasDigital = rows.some((r) => isDigital(r.item.kind));
   const demo = rows.some((r) => r.item.demo);
 
-  // an item that has left the shop leaves the basket too (the header's counter follows)
+  // An item that has left the shop leaves the basket too (the header's counter follows) — but only when this
+  // catalogue is the shop's own: the empty list of a moment without the database, or the sample one of a site
+  // built before its database, says nothing about what the shop holds and must not empty anyone's basket.
+  const live = catalogue.length > 0 && !catalogue.some((i) => i.demo);
   useEffect(() => {
-    if (ready) for (const l of lines) if (!byId.has(l.id)) cart.remove(l.id);
-  }, [ready, lines, byId]);
+    if (ready && live) for (const l of lines) if (!byId.has(l.id)) cart.remove(l.id);
+  }, [ready, live, lines, byId]);
 
   // a member's own details fill the sheet in, without touching what has been typed already
   useEffect(() => {
@@ -169,7 +175,7 @@ export function CartDesk({ lang, catalogue, open, closedNote }: { lang: Lang; ca
             const title = tr(lang, item.title);
             const to = href(lang, `/shop/${item.slug}`);
             return (
-              <li key={item.id} className="cart-line">
+              <li key={item.id} className="cart-line" data-out={item.available ? undefined : ""}>
                 <Link href={to} tabIndex={-1} aria-hidden="true">
                   <Cover pic={item.cover} title={title} lang={lang} paper={item.kind === "service"} sizes="5rem" />
                 </Link>
@@ -184,7 +190,7 @@ export function CartDesk({ lang, catalogue, open, closedNote }: { lang: Lang; ca
                     </p>
                   </div>
                   <div className="cart-line-acts">
-                    {item.kind === "book" ? (
+                    {!item.available ? null : item.kind === "book" ? (
                       <span className="qty" role="group" aria-label={`${t.qty}: ${title}`}>
                         <button type="button" onClick={() => cart.set(item.id, qty - 1)} aria-label={t.less} disabled={qty <= 1}>
                           −
@@ -197,7 +203,7 @@ export function CartDesk({ lang, catalogue, open, closedNote }: { lang: Lang; ca
                     ) : (
                       <span className="t-type muted">{t.oneCopy}</span>
                     )}
-                    {item.price && qty > 1 ? <span className="t-type cart-line-sum">{money(lang, item.price * qty)}</span> : null}
+                    {item.available && item.price && qty > 1 ? <span className="t-type cart-line-sum">{money(lang, item.price * qty)}</span> : null}
                     <button type="button" className="cart-remove" onClick={() => cart.remove(item.id)} aria-label={`${t.remove}: ${title}`}>
                       {t.remove}
                     </button>
@@ -233,7 +239,7 @@ export function CartDesk({ lang, catalogue, open, closedNote }: { lang: Lang; ca
         ) : demo ? (
           <p className="form-note">{c.common.noDb}</p>
         ) : (
-          <form action={action} className="form" noValidate>
+          <form ref={sheet} action={action} className="form" noValidate>
             <Guard />
             <input type="hidden" name="lang" value={lang} />
             <input type="hidden" name="lines" value={JSON.stringify(rows.map((r) => ({ id: r.item.id, qty: r.qty })))} />
@@ -267,6 +273,11 @@ export function CartDesk({ lang, catalogue, open, closedNote }: { lang: Lang; ca
               <textarea className="input" name="note" rows={3} value={v.note} onChange={set("note")} maxLength={1000} />
             </Field>
             <FormError message={state?.error && !state.field ? state.error : null} />
+            {gone ? (
+              <p className="form-error" role="status">
+                {t.outNote}
+              </p>
+            ) : null}
             {hasDigital && signedIn && who === undefined ? null : hasDigital && !who ? (
               <div className="cart-login">
                 <p>{t.digitalLogin}</p>
@@ -277,7 +288,9 @@ export function CartDesk({ lang, catalogue, open, closedNote }: { lang: Lang; ca
               </div>
             ) : (
               <div className="form-foot">
-                <Submit busy={c.common.sending}>{t.submit}</Submit>
+                <Submit busy={c.common.sending} disabled={gone}>
+                  {t.submit}
+                </Submit>
               </div>
             )}
             <p className="form-note">{t.note}</p>

@@ -4,7 +4,7 @@ import { useActionState, useEffect, useRef, useState, type ChangeEvent } from "r
 import { sendMessageAction, submitRequestAction, type SheetState } from "@/app/actions/forms";
 import { COPY } from "@/content/copy";
 import { href, num, type Lang } from "@/lib/i18n";
-import { Field, FormError, Guard, Submit } from "@/components/ui/form";
+import { Field, FormError, Guard, Submit, useRefusal } from "@/components/ui/form";
 import { KINDS, isKind, type Kind } from "@/components/contact/kinds";
 
 /**
@@ -50,6 +50,7 @@ export function RequestForm({ lang }: { lang: Lang }) {
   const c = COPY[lang];
   const t = c.collaborate;
   const [state, action] = useActionState<SheetState, FormData>(submitRequestAction, null);
+  const sheet = useRefusal(state);
   const v = state?.values ?? {};
   // what a refused sheet hands back is the chip to start from again (React resets a form after its action)
   const kind: Kind = isKind(v.kind) ? v.kind : KINDS[0];
@@ -66,10 +67,15 @@ export function RequestForm({ lang }: { lang: Lang }) {
     const chip = isKind(wanted) ? chips.current?.querySelector<HTMLInputElement>(`input[value="${wanted}"]`) : null;
     if (chip) chip.checked = true;
   }, []);
-  // the browser empties the file field after every sending: say so instead of showing a name that is gone
+  // The browser empties the file field after every sending. A refused sheet comes back with its text but
+  // without its attachment: say so at the field, or the corrected sheet would go off without the manuscript.
+  const attached = useRef(false);
+  attached.current = !!file;
   useEffect(() => {
-    if (state) setFile(null);
-  }, [state]);
+    if (!state) return;
+    if (attached.current && state.error && state.field !== "file") setFileError(COPY[lang].collaborate.fileAgain);
+    setFile(null);
+  }, [state, lang]);
 
   if (state?.done) return <Slip lang={lang} code={state.done.code} label={t.code} title={t.doneTitle} text={t.doneText} another={t.another} to={href(lang, "/collaborate")} />;
 
@@ -98,7 +104,7 @@ export function RequestForm({ lang }: { lang: Lang }) {
   };
 
   return (
-    <form action={action} className="form cf-form" noValidate>
+    <form ref={sheet} action={action} className="form cf-form" noValidate>
       <Guard />
       <input type="hidden" name="lang" value={lang} />
 
@@ -163,7 +169,7 @@ export function RequestForm({ lang }: { lang: Lang }) {
           {file ? (
             <span className="cf-picked">
               <bdi>{file.name}</bdi>
-              <span className="t-type muted ltr">{file.size < 1_000_000 ? `${num(lang, Math.max(1, Math.round(file.size / 1000)))} kB` : `${num(lang, (file.size / 1_000_000).toFixed(1))} MB`}</span>
+              <span className="t-type muted">{file.size < 1_000_000 ? `${num(lang, Math.max(1, Math.round(file.size / 1000)))} ${c.library.kb}` : `${num(lang, (file.size / 1_000_000).toFixed(1)).replace(".", lang === "fa" ? "٫" : ".")} ${c.library.mb}`}</span>
               <button type="button" className="cf-drop" onClick={drop} aria-label={t.remove} title={t.remove}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
                   <path d="M6 6l12 12M18 6 6 18" />
@@ -194,12 +200,13 @@ export function MessageForm({ lang }: { lang: Lang }) {
   const c = COPY[lang];
   const t = c.contact;
   const [state, action] = useActionState<SheetState, FormData>(sendMessageAction, null);
+  const sheet = useRefusal(state);
   if (state?.done) return <Slip lang={lang} code={state.done.code} label={t.code} title={t.doneTitle} text={t.doneText} another={t.another} to={href(lang, "/contact")} />;
   const v = state?.values ?? {};
   const err = (k: string) => (state?.field === k ? state.error : null);
   const bad = (k: string) => (err(k) ? true : undefined);
   return (
-    <form action={action} className="form" noValidate>
+    <form ref={sheet} action={action} className="form" noValidate>
       <Guard />
       <input type="hidden" name="lang" value={lang} />
       <Field label={t.name} required error={err("name")}>
