@@ -199,7 +199,7 @@ export async function startPartUpload(input: { itemId: string; name: string; siz
     return { ok: true, key, url: up.url, headers: up.headers, mime: mimeOf(name) };
   } catch (e) {
     console.error("[sinanegar] vault:", e instanceof Error ? e.message : e);
-    return { ok: false, error: "مخزن پرونده‌ها پاسخ نداد؛ تنظیم‌های آن را در «اتصال‌ها» بازبینی کنید." };
+    return { ok: false, error: "مخزن پرونده‌ها پاسخ نداد؛ تنظیم‌های آن را در «تنظیمات ← وضعیت سامانه» بازبینی کنید." };
   }
 }
 

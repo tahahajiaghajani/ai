@@ -216,7 +216,7 @@ export const vault = {
   },
 };
 
-/** for the panel's «اتصال‌ها» page: which driver is in use and whether it answers */
+/** for the panel's «وضعیت سامانه» page: which driver is in use and whether it answers */
 export async function vaultHealth(): Promise<{ kind: VaultKind; limit: number; ok: boolean; detail: string }> {
   const kind = vaultKind();
   const limit = vaultLimit();

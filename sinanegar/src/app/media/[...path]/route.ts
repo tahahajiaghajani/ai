@@ -4,11 +4,13 @@ import { storage, validKey } from "@/lib/storage";
 
 /**
  * Uploaded pictures and public files, from the site's own address: /media/i/<id>/<width>.webp and
- * /media/f/<id>/<name>. A stored file never changes (a new upload gets a new id), so it is cached for a year.
+ * /media/f/<id>/<name>. A stored file never changes (a new upload gets a new id), so it is cached for a year, by
+ * browsers and by the host's CDN too (`s-maxage`: Vercel keeps a function's answer only with it), so a picture is
+ * read from the database once, not once per visitor.
  * Private files (p/…) are never served here: attachments go through the panel, the parts of digital works
  * through /api/part.
  */
-const YEAR = "public, max-age=31536000, immutable";
+const YEAR = "public, max-age=31536000, s-maxage=31536000, immutable";
 
 export async function GET(_req: Request, ctx: { params: Promise<{ path: string[] }> }) {
   const key = (await ctx.params).path.join("/");

@@ -53,3 +53,4 @@ Read `docs/SETUP_FA.md` (owner's setup) and `docs/BRAND_FA.md` (brand and design
 ## Commands
 - `npm run dev` · `npm run typecheck` · `npm test` · `npm run build` · `npm run sql` (after adding a migration).
 - `npm start` serves a finished build as a plain Node server (`output: "standalone"` + `scripts/start.mjs`); Vercel does not use it.
+- Node is pinned to `22.x` in `engines` (package.json and package-lock.json), so Vercel runs what CI tests: change both together with `node-version` in `.github/workflows/sinanegar.yml`.
