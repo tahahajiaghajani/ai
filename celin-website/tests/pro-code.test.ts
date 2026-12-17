@@ -1459,6 +1459,19 @@ describe("entering a code", async () => {
     expect(await tries(1)).toEqual([true]);
   });
 
+  it("the address's daily answer does not tell a member who is signed in to sign in", async () => {
+    const { sessionValue } = await import("@/lib/auth");
+    const { hashIp } = await import("@/lib/crypto");
+    // thirty codes from this address since a window that began two hours ago
+    fake.table("celin_rate_limits").push({ key: `code-day:${hashIp("198.51.100.7")}`, window_start: new Date(Date.now() - 2 * 3600_000).toISOString(), count: 30 });
+    const me = member("09121110216", { password_hash: "scrypt$x" });
+    stored("4827", { user_id: me.id });
+    expect(await enterCode({ code: "4827", lang: "en" })).toEqual({ ok: false, error: IP_DAY });
+    (h.jar as FakeJar).set("celin_session", sessionValue(me.id, 0, Date.now(), "pw"));
+    expect(await enterCode({ code: "4827", lang: "en" })).toEqual({ ok: false, error: "Too many codes were entered from this connection today. Please try again later." });
+    expect(await enterCode({ code: "4827", lang: "fa" })).toEqual({ ok: false, error: "از این اینترنت امروز بیش از حد کد وارد شده است؛ بعداً دوباره امتحان کنید." });
+  });
+
   it("allows 60 tries a minute from everywhere together", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-15T08:00:00Z"));
