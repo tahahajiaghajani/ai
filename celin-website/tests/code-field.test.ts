@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { cellCount, codeDigits, keepsTyping, LONG, pastedCode, pasteInto, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
+import { cellCount, codeDigits, insertInto, keepsTyping, LONG, pastedCode, pasteInto, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
 import { commonCopy } from "@/content/copy/common";
 
 /**
@@ -208,6 +208,40 @@ describe("pasting the rest of an older code after «keep typing»", () => {
   });
 });
 
+describe("a keyboard that puts a whole code in at once after «keep typing» (no paste event)", () => {
+  /** what the field holds after one change of the input to `raw`, as code-input.tsx's input() does */
+  const after = (value: string, moreFor: string | null, raw: string) => insertInto(value, moreFor, raw) ?? pastedCode(raw);
+
+  it("a code of now that a keyboard suggestion, its clipboard chip or SMS autofill adds replaces the first group, and is sent", () => {
+    for (const raw of ["64692560", "6469۲۵۶۰", "6469 2560", "6469\u200e2560"]) {
+      expect(insertInto("6469", "6469", raw)).toBe("2560");
+      expect(submitsOnChange("6469", after("6469", "6469", raw))).toBe(true);
+    }
+    // so does a whole message (its code after the colon), though its digits would fit
+    expect(insertInto("6469", "6469", "6469سلین | کد عضویت شما: \u200e2560\nورود: celin.ir/pro")).toBe("2560");
+  });
+
+  it("the rest of an older code (eight more digits, or the last four of twelve) is added to it, as a paste of it is", () => {
+    expect(insertInto("6469", "6469", "646919305561")).toBe("646919305561");
+    expect(insertInto("6469", "6469", "64691930 5561")).toBe("646919305561");
+    expect(insertInto("64691930", "6469", "646919305561")).toBe("646919305561");
+    // the same as pasting that text at the caret
+    for (const [value, text] of [["6469", "2560"], ["6469", "19305561"], ["64691930", "5561"]]) expect(insertInto(value, "6469", value + text)).toBe(pasteInto(value, "6469", text));
+  });
+
+  it("typing digit by digit, a value the input replaced itself, and anything outside «keep typing» go on as usual", () => {
+    // one to three digits at once: typing
+    expect(insertInto("6469", "6469", "64691")).toBeNull();
+    expect(insertInto("6469", "6469", "6469193")).toBeNull();
+    // the keyboard replaced the digits there (a suggestion over the whole field): the value is the new code itself
+    expect(insertInto("6469", "6469", "2560")).toBeNull();
+    expect(after("6469", "6469", "2560")).toBe("2560");
+    // no «keep typing»: the field reads the value as it always did
+    expect(insertInto("6469", null, "64692560")).toBeNull();
+    expect(insertInto("4827", "6469", "48272560")).toBeNull();
+  });
+});
+
 describe("the code field uses those rules", () => {
   const src = readFileSync(path.resolve(__dirname, "../src/components/pro/code-input.tsx"), "utf8");
   const css = readFileSync(path.resolve(__dirname, "../src/app/pro.css"), "utf8");
@@ -220,6 +254,9 @@ describe("the code field uses those rules", () => {
     expect(src).toContain("const d = pastedCode(raw);");
     // with the field's selection: a paste over selected digits replaces them
     expect(src).toContain('const d = pasteInto(valueRef.current, moreFor, e.clipboardData.getData("text"), { start: el.selectionStart, end: el.selectionEnd });');
+    // a change that puts four digits or more in at once is read like a paste of them (insertInto)
+    expect(src).toContain("onChange={(e) => input(e.target.value)}");
+    expect(src).toContain("change(insertInto(valueRef.current, moreFor, raw) ?? raw);");
   });
 
   it("answers «keep typing» with no error and no shake: the digits stay, 12 cells, one quiet line", () => {

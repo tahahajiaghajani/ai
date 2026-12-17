@@ -68,6 +68,25 @@ export function pasteInto(value: string, moreFor: string | null, raw: string, se
 }
 
 /**
+ * What one change of the input that put four digits or more in at once makes of the field during «keep typing»: a
+ * phone keyboard's suggestion or clipboard chip, or SMS one-time-code autofill, commit their text as one input event
+ * (insertText, insertReplacementText) with no paste event — read here from the value it leaves (`raw`, the input's value
+ * after the change; `value` the digits before it, which it starts with when the text went in after them, where the
+ * caret always is). It is taken as a paste of that text at the caret (pasteInto): the rest of an older code (eight more
+ * digits) is added to the first group; a code of now (four digits on their own) or a message holding a code replaces
+ * it. null: not «keep typing», fewer than four digits put in (typing), or a value that no longer starts with the digits
+ * there (the input replaced them itself) — the change goes on as usual.
+ */
+export function insertInto(value: string, moreFor: string | null, raw: string): string | null {
+  if (!keepsTyping(moreFor, value)) return null;
+  const s = latinDigits(String(raw ?? ""));
+  if (!s.startsWith(value)) return null;
+  const text = s.slice(value.length);
+  if (text.replace(/\D/g, "").length < SHORT) return null;
+  return pasteInto(value, moreFor, text);
+}
+
+/**
  * Whether the field is in «keep typing» — the server answered `more` for these four digits (the first group of an
  * older 12-digit code) and the field still starts with them.
  */

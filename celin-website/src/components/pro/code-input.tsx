@@ -7,7 +7,7 @@ import { num, type Lang } from "@/lib/format";
 import { Icon } from "@/components/ui/icons";
 import { proUnlocked } from "@/components/pro/events";
 import { sessionChanged } from "@/components/pro/session";
-import { cellCount, keepsTyping, LONG, pastedCode, pasteInto, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
+import { cellCount, insertInto, keepsTyping, LONG, pastedCode, pasteInto, SHORT, sendable, submitsOnChange } from "@/components/pro/code-rules";
 
 export type CodeState = "idle" | "pending" | "ok" | "error";
 
@@ -130,6 +130,13 @@ export function CodeInput({
     if (submitsOnChange(prev, d)) void submit(d);
   }
 
+  // what the input holds after a change. One change that put four digits or more in at once — a keyboard's suggestion or
+  // clipboard chip, SMS one-time-code autofill — is read like a paste of them during «keep typing» (insertInto): a code
+  // of now replaces the first group instead of being added to it
+  function input(raw: string) {
+    change(insertInto(valueRef.current, moreFor, raw) ?? raw);
+  }
+
   // a pasted code (or an SMS or message holding one) replaces what is there instead of being appended to it — except
   // the rest of an older code after «keep typing», pasted after its first group, which is added to it (pasteInto)
   function paste(e: ClipboardEvent<HTMLInputElement>) {
@@ -190,7 +197,7 @@ export function CodeInput({
           id={id}
           name="code"
           value={value}
-          onChange={(e) => change(e.target.value)}
+          onChange={(e) => input(e.target.value)}
           onPaste={paste}
           onSelect={keepCaretAtEnd}
           onFocus={() => setFocused(true)}
