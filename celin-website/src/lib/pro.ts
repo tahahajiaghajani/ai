@@ -180,9 +180,11 @@ export class NoFreeCodeError extends UserError {
 /**
  * Thrown by issueCode when another issue for the same account, at the same moment, replaced the code it had just
  * stored (two admins or tabs, an approval and «کد تازه», an automatic Pro): the newer code is the account's code, so
- * this one is neither shown nor sent. `replacedLive`: a code this issue revoked had been used — the caller still ends
- * what was opened with it (members.ts endCodeAccess). The panel's action draws the page again; its dialog closes and a
- * page-level notice (ProCodeProvider) shows the message, with no button to issue again (actions/admin-members.ts).
+ * this one is neither shown nor sent. `replacedLive`: a code this issue was to replace (open when it read the numbers)
+ * had been used and is revoked now — by this issue or by the newer one — so the caller still ends what was opened with
+ * it (members.ts issueReplacing → endCodeAccess): the newer issue may not have ended it (makePro signs nobody out), and
+ * ending it twice does no harm. The panel's action draws the page again; its dialog closes and a page-level notice
+ * (ProCodeProvider) shows the message, with no button to issue again (actions/admin-members.ts).
  */
 export class CodeSupersededError extends UserError {
   readonly replacedLive: boolean;
@@ -387,26 +389,34 @@ async function retireExpired(c: NonNullable<ReturnType<typeof db>>, now: number)
  * clashes with it.
  * Two issues for one account at the same moment (two admins or tabs, an approval and «کد تازه», an automatic Pro):
  * each revokes only the codes that were open when it read the numbers or were stored before its own (created_at, then
- * id), so the newer code survives and the account is never left without one. The older issue, when it reads its code
- * back revoked, or finds a newer open code of the account already stored, settles it itself (the newer issue may not
- * see its row, stored late, or may fail and take its own row back): it reads again, a little longer apart each time,
- * while both are open, for up to SETTLE_MAX_MS — longer than the newer issue can take to fail before its revoke (its
- * number check, stillFree); a newer open code still there → it revokes its own row and throws CodeSupersededError
- * instead of returning a code that does not work (or will not in a moment); none left and its own row still works →
- * it returns its code. A newer issue whose revoke fails later than that keeps its row when no code it was to replace is
- * still open (the revoke went through after all, or the older issue settled meanwhile): its code is then the account's
- * only one, and it goes on as issued — so the account is never left without a working code.
+ * id), so the newer code survives. The older issue, when it reads its code back revoked, or finds a newer open code of
+ * the account already stored, settles it itself (the newer issue may not see its row, stored late, or may fail and take
+ * its own row back): it reads again, a little longer apart each time, while both are open, for up to SETTLE_MAX_MS —
+ * longer than the newer issue can take to fail before its revoke (its number check, stillFree); none left and its own
+ * row still works → it returns its code; a newer open code still there → it revokes its own row and watches the
+ * account's codes a little longer (SETTLE_WATCH_MS, the newer issue's take-back round trip): if no code is open by
+ * then (the newer issue took its row back as this one revoked its own), it reopens its own row and returns its code;
+ * otherwise it throws CodeSupersededError instead of returning a code that does not work (or will not in a moment). A
+ * newer issue whose revoke fails keeps its row when no code it was to replace is still open (the revoke went through
+ * after all, or the older issue settled meanwhile): its code is then the account's only one, and it goes on as issued.
+ * What is guaranteed: the account keeps a working code, unless the newer issue's database calls stall for longer than
+ * the older one waits and watches (SETTLE_MAX_MS, then SETTLE_WATCH_MS) and it takes its row back after that — with no
+ * lock in the database, some stall is always longer. Then the account has no open code (the admin issues one again).
+ * `ifNoneOpen`: issue only while the account has no open code (else CodeSupersededError, nothing stored or revoked).
+ * `replacedUse`: the newest use (redeemed_at, last_used_at) of the codes this issue replaced that were ever entered
+ * (null: none was) — makePro carries it onto the Pro code (members.ts carryUse); `replacedLive` is whether there is one.
  */
 export async function issueCode(
   userId: string,
-  opts: { days?: number | null; requestId?: string | null; activate?: boolean; kind?: "member" | "pro" } = {},
-): Promise<{ code: string; id: string; expiresAt: string | null; replacedLive: boolean }> {
+  opts: { days?: number | null; requestId?: string | null; activate?: boolean; kind?: "member" | "pro"; ifNoneOpen?: boolean } = {},
+): Promise<{ code: string; id: string; expiresAt: string | null; replacedLive: boolean; replacedUse: CodeUse | null }> {
   const c = db();
   if (!c) throw new Error("db_missing");
   const now = new Date();
   const expiresAt = opts.days && opts.days > 0 ? new Date(now.getTime() + opts.days * DAY_MS).toISOString() : null;
   await retireExpired(c, now.getTime());
   const taken = await takenNumbers(userId, now.getTime());
+  if (opts.ifNoneOpen && taken.mine.length) throw new CodeSupersededError(false);
   // random numbers, each looked at once, at most ISSUE_TRIES draws in all (inserts that hit 23505 included)
   const tried = new Set<string>();
   let draws = 0;
@@ -472,7 +482,7 @@ export async function issueCode(
     .neq("id", issued.id)
     .or(older)
     .select("redeemed_at, last_used_at");
-  let replacedLive: boolean;
+  let replacedUse: CodeUse | null;
   if (revokeError) {
     const left = await stillToReplace(c, userId, issued.id, older, taken.mine);
     if (!left || left.open) {
@@ -484,8 +494,10 @@ export async function issueCode(
     // the account settled meanwhile and revoked its own row — taking this one back now would leave the account without
     // a code that works. A code that was open when the numbers were read and is revoked now was replaced here, or by
     // that older issue (which ends what it opened too: ending it twice does no harm)
-    replacedLive = left.replacedLive;
-  } else replacedLive = wasUsed((replaced ?? []) as Pick<CodeRow, "redeemed_at" | "last_used_at">[]);
+    replacedUse = left.use;
+  } else replacedUse = lastUse((replaced ?? []) as Pick<CodeRow, "redeemed_at" | "last_used_at">[]);
+  const replacedLive = replacedUse !== null;
+  const done = { code: issued.code, id: issued.id, expiresAt, replacedLive, replacedUse };
   // a newer issue for the account at the same moment may already have replaced this code, or stored its own and be
   // about to: then this one is not handed out (it would stop working a moment later)
   let seen = await readBack(c, userId, issued.id);
@@ -493,18 +505,20 @@ export async function issueCode(
     // settled here, not left to the newer issue: it may not see this row (stored late) or fail and take its own back
     const since = Date.now();
     for (let i = 0; seen.ownOpen && seen.newerOpen && Date.now() - since < SETTLE_MAX_MS; i++) {
-      await new Promise((ok) => setTimeout(ok, SETTLE_PAUSES_MS[Math.min(i, SETTLE_PAUSES_MS.length - 1)]));
+      await pause(SETTLE_PAUSES_MS[Math.min(i, SETTLE_PAUSES_MS.length - 1)]);
       seen = (await readBack(c, userId, issued.id)) ?? seen;
     }
-    if (seen.ownOpen && seen.newerOpen) {
-      // the newer code stays the account's: this one, never shown or sent, must not stay open beside it
-      const { error } = await c.from(CODES).update({ revoked_at: new Date().toISOString() }).eq("id", issued.id).is("revoked_at", null);
-      if (error) console.error("[pro] a superseded code could not be revoked", error.message);
-    }
     // no newer code is left open (that issue failed and took its row back) and this one still works: it is the code
-    if (!seen.ownOpen || seen.newerOpen) throw new CodeSupersededError(replacedLive);
+    if (seen.ownOpen && !seen.newerOpen) return done;
+    // the newer code stays the account's: this one, never shown or sent, must not stay open beside it — unless that
+    // issue takes its row back just as this one steps aside (stepAside)
+    if (seen.ownOpen && (await stepAside(c, userId, issued.id))) return done;
+    // the codes this issue was to replace were replaced all the same — here or by the newer issue: one of them that was
+    // used still ends what was opened with it (members.ts issueReplacing; the newer issue may have ended it too, or may
+    // be makePro, which signs nobody out: ending it twice does no harm)
+    throw new CodeSupersededError(replacedLive || (await usedAmong(c, taken.mine)));
   }
-  return { code: issued.code, id: issued.id, expiresAt, replacedLive };
+  return done;
 }
 
 /** How long each read of stillFree may take before it gives up. */
@@ -516,20 +530,76 @@ const STILL_FREE_READ_MS = 3000;
  */
 const SETTLE_MAX_MS = 2 * STILL_FREE_READ_MS + 1500;
 const SETTLE_PAUSES_MS = [150, 300, 600, 1000];
+/**
+ * After an older issue revoked its own row (stepAside): the pauses before each look at the account's open codes — about
+ * two round trips of the newer issue's take-back (a delete, then a revoke if that fails), which may follow its look at
+ * this row a moment before this one was revoked.
+ */
+const SETTLE_WATCH_MS = [100, 250, 500, 1000];
+
+const pause = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
+
+/**
+ * The older of two issues for an account, whose wait ended with the newer code still open: its own row is revoked, then
+ * the account's codes are watched for SETTLE_WATCH_MS. The newer issue may take its row back right then (its failed
+ * revoke saw this row still open a moment earlier): with no code open, this row is reopened — only while it is revoked
+ * with the very time written here — and is the account's code (true), unless a newer code was stored meanwhile (then it
+ * is revoked again). False: the newer code is the account's, or this row was revoked by someone else.
+ */
+async function stepAside(c: NonNullable<ReturnType<typeof db>>, userId: string, id: string): Promise<boolean> {
+  const at = new Date().toISOString();
+  const { data, error } = await c.from(CODES).update({ revoked_at: at }).eq("id", id).is("revoked_at", null).select("id");
+  if (error) {
+    console.error("[pro] a superseded code could not be revoked", error.message);
+    return false;
+  }
+  if (!(data as unknown[] | null)?.length) return false;
+  for (const ms of SETTLE_WATCH_MS) {
+    await pause(ms);
+    const { data: open, error: e } = await c.from(CODES).select("id").eq("user_id", userId).is("revoked_at", null).limit(1);
+    if (e) {
+      console.error("[pro] the account's codes could not be read", e.message);
+      continue;
+    }
+    if ((open as unknown[] | null)?.length) continue;
+    const { data: back, error: be } = await c.from(CODES).update({ revoked_at: null }).eq("id", id).eq("revoked_at", at).select("id");
+    if (be || !(back as unknown[] | null)?.length) {
+      if (be) console.error("[pro] a code could not be reopened", be.message);
+      return false;
+    }
+    // a third issue may have stored its code between that look and the reopening: then that one is the account's
+    const seen = await readBack(c, userId, id);
+    if (!seen?.newerOpen) return true;
+    await c.from(CODES).update({ revoked_at: new Date().toISOString() }).eq("id", id).is("revoked_at", null);
+    return false;
+  }
+  return false;
+}
+
+/** Whether one of the codes `ids` (open when an issue read the numbers) is revoked now and was ever used; false when they cannot be read (logged). */
+async function usedAmong(c: NonNullable<ReturnType<typeof db>>, ids: string[]): Promise<boolean> {
+  if (!ids.length) return false;
+  const { data, error } = await c.from(CODES).select("id, revoked_at, redeemed_at, last_used_at").in("id", ids);
+  if (error) {
+    console.error("[pro] the codes an issue replaced could not be read", error.message);
+    return false;
+  }
+  return wasUsed(((data ?? []) as Pick<CodeRow, "revoked_at" | "redeemed_at" | "last_used_at">[]).filter((r) => r.revoked_at));
+}
 
 /**
  * After a failed revoke (issueCode): the account's codes it was to replace — open when the numbers were read (`mine`),
- * or stored before the new row (`older`) — as they are now: whether one is still open, and whether one of those open
- * then was ever used (`replacedLive`, now that they are revoked). Null when they cannot be read.
+ * or stored before the new row (`older`) — as they are now: whether one is still open, and the newest use of those open
+ * then that were ever used (`use`, now that they are revoked). Null when they cannot be read.
  */
-async function stillToReplace(c: NonNullable<ReturnType<typeof db>>, userId: string, id: string, older: string, mine: string[]): Promise<{ open: boolean; replacedLive: boolean } | null> {
+async function stillToReplace(c: NonNullable<ReturnType<typeof db>>, userId: string, id: string, older: string, mine: string[]): Promise<{ open: boolean; use: CodeUse | null } | null> {
   const { data, error } = await c.from(CODES).select("id, revoked_at, redeemed_at, last_used_at").eq("user_id", userId).neq("id", id).or(older);
   if (error) {
     console.error("[pro] the codes a new one replaces could not be read", error.message);
     return null;
   }
   const rows = (data ?? []) as Pick<CodeRow, "id" | "revoked_at" | "redeemed_at" | "last_used_at">[];
-  return { open: rows.some((r) => !r.revoked_at), replacedLive: wasUsed(rows.filter((r) => mine.includes(r.id))) };
+  return { open: rows.some((r) => !r.revoked_at), use: lastUse(rows.filter((r) => mine.includes(r.id))) };
 }
 
 /**
@@ -612,6 +682,34 @@ export async function findCode(input: string): Promise<CodeRow | null> {
 /** Whether any of these codes was ever entered (so a session or a code-made password may hang on it). */
 export function wasUsed(rows: Pick<CodeRow, "redeemed_at" | "last_used_at">[]): boolean {
   return rows.some((r) => Boolean(r.redeemed_at || r.last_used_at));
+}
+
+/** When a code was first entered and last used (both set, as touchCode writes them). */
+export interface CodeUse {
+  redeemed_at: string;
+  last_used_at: string;
+}
+
+/** The newest use among these codes (each stamp the latest of them, compared as times), null when none was ever entered. */
+export function lastUse(rows: Pick<CodeRow, "redeemed_at" | "last_used_at">[]): CodeUse | null {
+  const latest = (a: string, b: string) => (Date.parse(b) > Date.parse(a) ? b : a);
+  let use: CodeUse | null = null;
+  for (const r of rows) {
+    const first = r.redeemed_at ?? r.last_used_at;
+    const last = r.last_used_at ?? r.redeemed_at;
+    if (!first || !last) continue;
+    use = use ? { redeemed_at: latest(use.redeemed_at, first), last_used_at: latest(use.last_used_at, last) } : { redeemed_at: first, last_used_at: last };
+  }
+  return use;
+}
+
+/**
+ * Whether a code's use came with the code it replaced (makePro carries a used code's stamps onto the new Pro code,
+ * members.ts carryUse) and this code itself was not entered since: its last use is older than the code. The panel says
+ * so instead of naming that time as this code's use.
+ */
+export function carriedUse(c: Pick<CodeRow, "last_used_at" | "created_at">): boolean {
+  return Boolean(c.last_used_at) && Date.parse(c.last_used_at!) < Date.parse(c.created_at);
 }
 
 /** Thrown by touchCode when the code was revoked (or replaced) between the lookup and its use. */

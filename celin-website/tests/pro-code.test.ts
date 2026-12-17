@@ -605,7 +605,7 @@ describe("two issues for one account at the same moment", () => {
     expect(old.revoked_at).not.toBeNull();
   });
 
-  it("a newer issue whose revoke fails after the older one stopped waiting keeps its code, so the account is never left without one", async () => {
+  it("a newer issue whose revoke fails after the older one stopped waiting keeps its code, so the account keeps a code that works", async () => {
     const u = member("09121110320");
     const old = stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
     draws("5930", "6040");
@@ -732,10 +732,153 @@ describe("two issues for one account at the same moment", () => {
     expect(open(u.id).map((r) => [r.hint, r.kind])).toEqual([["40", "pro"]]);
   });
 
+  /** An account whose code P was used: the leaked code signed a browser in, which set a password from that session. */
+  function leaked(phone: string, code = "2345") {
+    fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
+    const u = member(phone, { pro_at: null, pro_by: "", pro_off_at: null, session_version: 2, password_hash: "scrypt$x", password_from_code: true });
+    const used = stored(code, { user_id: u.id, redeemed_at: ago(9), last_used_at: ago(3), created_at: ago(30) });
+    return { u, used };
+  }
+  /** what that code opened is still open (no sign-out, the code-made password kept) */
+  const stillOpen = (u: Record<string, unknown>) => expect([u.session_version, u.password_hash, u.password_from_code]).toEqual([2, "scrypt$x", true]);
+  /** what that code opened has ended once (every session signed out, the code-made password removed) */
+  const ended = (u: Record<string, unknown>, times = 1) => expect([u.session_version, u.password_hash, u.password_from_code]).toEqual([2 + times, null, false]);
+
+  it("Pro, then «کد تازه»: the Pro code carries the use of the code it replaced (nobody is signed out by Pro), so «کد تازه» still ends what that code opened", async () => {
+    await asAdmin();
+    const { issueForMember, listMembers, listCodes, setMemberPro } = await import("@/lib/members");
+    const { u, used } = leaked("09121110326");
+    draws("5930", "6040");
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
+    stillOpen(u);
+    const [proCode] = open(u.id);
+    expect([proCode.hint, proCode.kind]).toEqual(["30", "pro"]);
+    // the use it carries is the replaced code's, older than the Pro code itself
+    expect([proCode.redeemed_at, proCode.last_used_at]).toEqual([used.redeemed_at, used.last_used_at]);
+    // the panel does not say the Pro code was entered: its use came with the code before
+    expect(pro.carriedUse(proCode as { last_used_at: string; created_at: string })).toBe(true);
+    expect((await listMembers())!.find((m) => m.id === u.id)!.pro).toMatchObject({ state: "active", carried: true });
+    expect(pro.carriedUse((await listCodes())!.find((c) => c.id === proCode.id)!)).toBe(true);
+    expect(await issueForMember(u.id)).toMatchObject({ code: "6040", pro: true, ended: true, passwordCleared: true });
+    ended(u);
+    // a code entered for real is no longer «with the code before»
+    expect(pro.carriedUse({ last_used_at: new Date().toISOString(), created_at: proCode.created_at as string })).toBe(false);
+  });
+
+  it("Pro, then «باطل کردن» of the Pro code, or an approval: what the replaced used code opened ends", async () => {
+    await asAdmin();
+    const { approveRequest, revokeMemberCode, setMemberPro } = await import("@/lib/members");
+    const a = leaked("09121110327");
+    draws("5930");
+    await setMemberPro(a.u.id, true);
+    stillOpen(a.u);
+    expect(await revokeMemberCode(open(a.u.id)[0].id as string)).toEqual({ ended: true, passwordCleared: true, pro: true });
+    ended(a.u);
+    const b = leaked("09121110328", "3456");
+    draws("6040", "7150");
+    await setMemberPro(b.u.id, true);
+    stillOpen(b.u);
+    const req = { id: crypto.randomUUID(), user_id: b.u.id, business: "Shop", city: "", instagram: "", kind: "retail", note: "", status: "pending", reply: "", created_at: ago(1), decided_at: null };
+    fake.table("celin_pro_requests").push(req);
+    expect(await approveRequest(req.id, 30)).toMatchObject({ code: "7150" });
+    ended(b.u);
+  });
+
+  it("Pro whose code is replaced before it could carry the use: what the used code opened ends at once", async () => {
+    await asAdmin();
+    const { issueForMember, setMemberPro } = await import("@/lib/members");
+    const { u } = leaked("09121110329");
+    draws("5930", "6040");
+    // «کد تازه» replaces the Pro code right after it was issued, before makePro writes the use onto it
+    let other: Promise<{ ended: boolean }> | null = null;
+    fake.hold = (q) => {
+      if (other || q.table !== "celin_pro_codes" || q.op !== "update" || !(q.values as Record<string, unknown>)?.last_used_at) return undefined;
+      other = issueForMember(u.id);
+      return other.then(() => undefined);
+    };
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
+    expect(await other!).toMatchObject({ code: "6040", ended: false });
+    ended(u);
+  });
+
+  it("«کد تازه» whose code a Pro upgrade at the same moment replaced (Pro the newer issue): what the used code opened still ends", async () => {
+    await asAdmin();
+    const { issueForMember, setMemberPro } = await import("@/lib/members");
+    const { u, used } = leaked("09121110330");
+    draws("5930", "6040");
+    // «کد تازه» stores its code; the Pro upgrade runs to its end before «کد تازه» revokes anything: it revokes the used
+    // code and the «کد تازه» row, and signs nobody out
+    const other = holdFirstRevoke(() => setMemberPro(u.id, true));
+    await expect(issueForMember(u.id, 30)).rejects.toMatchObject({ name: "CodeSupersededError", replacedLive: true });
+    expect(other.value).toEqual({ changed: true, sent: "pro" });
+    expect(used.revoked_at).not.toBeNull();
+    expect(open(u.id).map((r) => [r.hint, r.kind])).toEqual([["40", "pro"]]);
+    ended(u);
+  });
+
+  it("an approval whose code a Pro upgrade at the same moment replaced: what the used code opened still ends, and the request stays approved", async () => {
+    await asAdmin();
+    const { approveRequest, setMemberPro } = await import("@/lib/members");
+    const { u } = leaked("09121110331");
+    const req = { id: crypto.randomUUID(), user_id: u.id, business: "Shop", city: "", instagram: "", kind: "retail", note: "", status: "pending", reply: "", created_at: ago(1), decided_at: null };
+    fake.table("celin_pro_requests").push(req);
+    draws("5930", "6040");
+    const other = holdFirstRevoke(() => setMemberPro(u.id, true));
+    await expect(approveRequest(req.id, 30)).rejects.toThrow(/^درخواست تأیید شد، اما در همین لحظه کد دیگری برای همین حساب صادر شد/);
+    expect(other.value).toEqual({ changed: true, sent: "pro" });
+    expect(req.status).toBe("approved");
+    expect(open(u.id).map((r) => [r.hint, r.kind])).toEqual([["40", "pro"]]);
+    ended(u);
+  });
+
+  it("an older issue that steps aside just as the newer one takes its row back reopens its own code: the account is not left without one", async () => {
+    const u = member("09121110332");
+    const old = stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
+    draws("5930", "6040");
+    const box = newerAtReadBack(u);
+    hurrySettle();
+    const inner = fake.hold;
+    const db = fake;
+    const own = () => db.table("celin_pro_codes").find((r) => r.user_id === u.id && r.hint === "30");
+    let asked!: () => void;
+    const askedToStepAside = new Promise<void>((ok) => (asked = ok));
+    let looked!: () => void;
+    const newerLooked = new Promise<void>((ok) => (looked = ok));
+    fake.hold = (q) => {
+      if (q.table === "celin_pro_codes") {
+        // the older issue revokes its own row (its wait is over, the newer code still open)…
+        if (q.op === "update" && (q.values as Record<string, unknown>)?.revoked_at && q.trace.includes("eq.id") && !q.trace.some((t) => t.startsWith("or."))) {
+          asked();
+          return newerLooked;
+        }
+        // …while the newer issue, whose revoke failed that very moment, reads the older row still open…
+        if (q.op === "select" && q.cols === "id, revoked_at, redeemed_at, last_used_at" && q.trace.some((t) => t.startsWith("or."))) {
+          setTimeout(looked, 0);
+          return Promise.resolve();
+        }
+        // …and takes its own row back only after the older one has revoked its own
+        if (q.op === "delete")
+          return new Promise<void>((ok) => {
+            const wait = () => (own()?.revoked_at !== null ? ok() : setTimeout(wait, 1));
+            wait();
+          });
+      }
+      return inner?.(q);
+    };
+    failRevoke(2, { whenDone: askedToStepAside });
+    const r = await pro.issueCode(u.id, { days: 30 });
+    expect(r).toMatchObject({ code: "5930", replacedLive: true });
+    expect(await box.newer).toMatchObject({ message: "connection lost" });
+    expect(open(u.id).map((x) => x.hint)).toEqual(["30"]);
+    expect(old.revoked_at).not.toBeNull();
+    const { enterCode } = await import("@/app/actions/account");
+    expect(await enterCode({ code: "5930", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+  });
+
   /** the inbox messages of an account, oldest first */
   const inbox = (userId: string) => fake.table("celin_messages").filter((m) => m.user_id === userId) as { title_fa: string; body_fa: string }[];
 
-  it("Pro at the same moment as a membership code: Pro stays (it needs no code), and the Pro code is issued once more — no expiring code for a Pro account", async () => {
+  it("Pro at the same moment as an approval's membership code: Pro stays (it needs no code), and the code the approval has just shown becomes the Pro code — same number, no expiry", async () => {
     await asAdmin();
     fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
     const { approveRequest, setMemberPro } = await import("@/lib/members");
@@ -747,16 +890,40 @@ describe("two issues for one account at the same moment", () => {
     draws("5930", "6040", "7150");
     const other = holdFirstRevoke(() => approveRequest(req.id, 30));
     expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
-    // the approval answered with its 30-day membership code, which the Pro code then replaced — as an approval
-    // followed by Pro would have it
+    // the approval answered with its code (shown in its dialog and sent): it keeps working, now as the Pro code —
+    // never revoked a moment later by a Pro code issued once more
     expect(other.value).toMatchObject({ code: "6040" });
     expect(req.status).toBe("approved");
     expect((u as Record<string, unknown>).pro_at).not.toBeNull();
     const live = open(u.id);
-    expect(live.map((r) => [r.hint, r.kind, r.expires_at])).toEqual([["50", "pro", null]]);
-    const pro = inbox(u.id).find((m) => m.title_fa === "حساب شما Pro شد")!;
-    expect(pro.body_fa).toContain(`کد Pro شما: {{pro-code:${live[0].id}}}`);
-    expect(h.sms.filter((t) => t.startsWith("سلین | حساب شما Pro شد."))).toEqual([expect.stringMatching(/^سلین \| حساب شما Pro شد\. کد Pro شما: \u200e7150\n\S+\/account\/pro$/)]);
+    expect(live.map((r) => [r.hint, r.kind, r.expires_at])).toEqual([["40", "pro", null]]);
+    expect(fake.table("celin_pro_codes").some((r) => r.hint === "50")).toBe(false);
+    const msg = inbox(u.id).find((m) => m.title_fa === "حساب شما Pro شد")!;
+    expect(msg.body_fa).toContain(`کد Pro شما: {{pro-code:${live[0].id}}}\nاین همان کدی است که همین الان برایتان فرستاده شد و از این پس کد Pro شماست؛`);
+    expect(msg.body_fa).not.toContain("کد عضویت قبلی دیگر کار نمی‌کند");
+    expect(h.sms.filter((t) => t.startsWith("سلین | حساب شما Pro شد."))).toEqual([expect.stringMatching(/^سلین \| حساب شما Pro شد\. کد Pro شما: \u200e6040\n\S+\/account\/pro$/)]);
+    const { enterCode } = await import("@/app/actions/account");
+    expect(await enterCode({ code: "6040", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+  });
+
+  it("Pro at the same moment as «کد تازه» of a membership code: the code that «کد تازه» has just shown keeps working, as the Pro code", async () => {
+    await asAdmin();
+    fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
+    const { issueForMember, setMemberPro } = await import("@/lib/members");
+    const u = member("09121110333", { pro_at: null, pro_by: "", pro_off_at: null });
+    stored("2345", { user_id: u.id, created_at: ago(30) });
+    draws("5930", "6040", "7150");
+    // makePro stores its code; «کد تازه», which began before the account was Pro, runs to its end first
+    let other: Promise<{ code: string; pro: boolean }> | null = null;
+    fake.hold = (q) => {
+      if (other || q.table !== "celin_pro_codes" || q.op !== "update" || !(q.values as Record<string, unknown>)?.revoked_at) return undefined;
+      (u as Record<string, unknown>).pro_at = null;
+      other = issueForMember(u.id, 30);
+      return other.then(() => void ((u as Record<string, unknown>).pro_at = new Date().toISOString()));
+    };
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
+    expect(await other!).toMatchObject({ code: "6040", pro: false });
+    expect(open(u.id).map((r) => [r.hint, r.kind, r.expires_at])).toEqual([["40", "pro", null]]);
   });
 
   it("Pro at the same moment as a code that is revoked straight after: Pro stays, and still gets its Pro code", async () => {
@@ -777,7 +944,7 @@ describe("two issues for one account at the same moment", () => {
     expect(open(u.id).map((r) => [r.hint, r.kind, r.expires_at])).toEqual([["50", "pro", null]]);
   });
 
-  it("when the Pro code cannot be issued once more either: Pro stays, the message goes with the member's current code (or none), and the admin is told no Pro code was issued", async () => {
+  it("when no Pro code can be had (the shown code cannot become one, or one issued once more fails): Pro stays, the message goes with the member's current code (or none), and the admin is told no Pro code was issued", async () => {
     await asAdmin();
     fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
     const { adminSetPro } = await import("@/app/actions/admin-members");
@@ -799,21 +966,33 @@ describe("two issues for one account at the same moment", () => {
         return q;
       }) as typeof fake.from;
     };
-    // with the approval's membership code
+    // with the approval's membership code, which cannot be made the Pro code either (the database is having a moment)
     const u = member("09121110324", { pro_at: null, pro_by: "", pro_off_at: null });
     stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
     const req = { id: crypto.randomUUID(), user_id: u.id, business: "Shop", city: "", instagram: "", kind: "retail", note: "", status: "pending", reply: "", created_at: ago(1), decided_at: null };
     fake.table("celin_pro_requests").push(req);
     draws("5930", "6040", "7150");
     holdFirstRevoke(() => approveRequest(req.id, 30));
-    failProInserts();
+    const keep = fake.from.bind(fake);
+    fake.from = ((name: string) => {
+      const q = keep(name);
+      if (name !== "celin_pro_codes") return q;
+      const update = q.update.bind(q);
+      q.update = ((v: Record<string, unknown>) => {
+        if (v.kind !== "pro") return update(v);
+        const failing: Record<string, unknown> = new Proxy({}, { get: (_, k) => (k === "select" ? async () => ({ data: null, error: { message: "server closed the connection" } }) : () => failing) });
+        return failing as never;
+      }) as typeof q.update;
+      return q;
+    }) as typeof fake.from;
     const r = await adminSetPro({ id: u.id, on: true });
     expect(r).toEqual({ ok: true, message: "حساب Pro شد، اما کد Pro صادر نشد؛ پیام Pro با کد فعلی عضو فرستاده شد. برای کد Pro، کد تازه صادر کنید." });
     expect((u as Record<string, unknown>).pro_at).not.toBeNull();
     const live = open(u.id);
     expect(live.map((x) => x.hint)).toEqual(["40"]);
     expect(inbox(u.id).find((m) => m.title_fa === "حساب شما Pro شد")!.body_fa).toContain(`کد شما: {{pro-code:${live[0].id}}}`);
-    // with no open code at all
+    // with no open code at all: the Pro code issued once more fails
+    fake.from = keep;
     const v = member("09121110325", { pro_at: null, pro_by: "", pro_off_at: null });
     stored("3456", { user_id: v.id, redeemed_at: ago(3), created_at: ago(30) });
     draws("8260", "9370", "4180");
@@ -1128,7 +1307,7 @@ describe("codes that expired more than a year ago", () => {
     draws("5930");
     await issueCode(me);
     expect((await listCodes())!.find((c) => c.id === old.id)).toMatchObject({ state: "expired" });
-    expect((await listMembers())!.find((m) => m.id === a.id)!.pro).toEqual({ state: "expired", expires_at: old.expires_at, code_id: null, hint: "27" });
+    expect((await listMembers())!.find((m) => m.id === a.id)!.pro).toEqual({ state: "expired", expires_at: old.expires_at, code_id: null, hint: "27", carried: false });
     await expect(extendMemberCode(old.id, 30)).rejects.toThrow("کد تازه صادر کنید");
   });
 });

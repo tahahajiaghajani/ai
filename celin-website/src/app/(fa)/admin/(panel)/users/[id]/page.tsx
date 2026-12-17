@@ -102,6 +102,7 @@ export default async function UserPage({ params }: { params: Promise<{ id: strin
               <div className="mt-3 divide-y divide-line border-t border-line">
                 <Row label="اعتبار">{m.pro.state === "none" ? "—" : m.pro.expires_at ? `تا ${formatDate(m.pro.expires_at, "fa")}` : "بدون انقضا"}</Row>
                 {m.pro.state === "issued" && <Row label="وضعیت">عضو هنوز کد را وارد نکرده است.</Row>}
+                {m.pro.state === "active" && m.pro.carried && <Row label="وضعیت">عضو این کد را هنوز وارد نکرده است؛ ورودش با کد قبلی برقرار است.</Row>}
               </div>
               {m.pending_request && (
                 <Link href="/admin/pro" className="mt-3 flex items-center justify-between gap-3 border border-warning/30 bg-warning-soft px-3 py-2.5 text-xs text-warning">
