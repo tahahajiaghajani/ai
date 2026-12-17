@@ -24,9 +24,11 @@ export interface ShownCode {
   href?: string;
   /** a freshly issued code (vs. a stored one shown again) */
   fresh?: boolean;
+  /** a Pro code (a Pro account's «کد تازه»), not a membership code */
+  pro?: boolean;
 }
 
-const Ctx = createContext<{ show: (c: ShownCode) => void; siteUrl: string } | null>(null);
+const Ctx = createContext<{ show: (c: ShownCode) => void; superseded: (text: string) => void; siteUrl: string } | null>(null);
 
 export function useProCode() {
   const c = useContext(Ctx);
@@ -36,13 +38,39 @@ export function useProCode() {
 
 export function ProCodeProvider({ siteUrl, children }: { siteUrl: string; children: ReactNode }) {
   const [shown, setShown] = useState<ShownCode | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const show = useCallback((c: ShownCode) => setShown(c), []);
-  const value = useMemo(() => ({ show, siteUrl }), [show, siteUrl]);
+  const superseded = useCallback((text: string) => setNotice(text), []);
+  const value = useMemo(() => ({ show, superseded, siteUrl }), [show, superseded, siteUrl]);
   return (
     <Ctx.Provider value={value}>
       {children}
       <CodeDialog value={shown} siteUrl={siteUrl} onClose={() => setShown(null)} />
+      <SupersededDialog text={notice} onClose={() => setNotice(null)} />
     </Ctx.Provider>
+  );
+}
+
+/**
+ * An issue (or an approval) that another issue for the same account replaced at that very moment: the other code is
+ * the account's code. Said here, at page level — the page is drawn again (an approved request's button is gone) — and
+ * with no button to issue again, which would replace the code that was just sent.
+ */
+function SupersededDialog({ text, onClose }: { text: string | null; onClose: () => void }) {
+  return (
+    <Dialog open={Boolean(text)} onClose={onClose} title="کد دیگری همین الان صادر شد">
+      {text && (
+        <div className="space-y-5">
+          <p role="alert" className="flex items-start gap-2 text-sm leading-7 text-ink-2">
+            <Icon name="warning" className="mt-1.5 size-4 shrink-0 text-warning" />
+            {text}
+          </p>
+          <div className="flex justify-end border-t border-line pt-4">
+            <Button onClick={onClose}>بستن</Button>
+          </div>
+        </div>
+      )}
+    </Dialog>
   );
 }
 
@@ -73,7 +101,7 @@ export function CodeDialog({ value, siteUrl, onClose }: { value: ShownCode | nul
   const msg = v ? codeMessage(v.code, siteUrl) : "";
   const phone = v?.phone && /^09\d{9}$/.test(v.phone) ? v.phone : "";
   return (
-    <Dialog open={Boolean(v)} onClose={onClose} title={v?.fresh ? "کد عضویت صادر شد" : "کد اختصاصی"}>
+    <Dialog open={Boolean(v)} onClose={onClose} title={v?.fresh ? (v.pro ? "کد Pro صادر شد" : "کد عضویت صادر شد") : "کد اختصاصی"}>
       {v && (
         <div className="space-y-5">
           {(v.name || phone) && (
@@ -162,7 +190,10 @@ export function DaysPicker({ value, onChange, defaultDays }: { value: number; on
   );
 }
 
-/** Dialog that asks for a validity and runs `onConfirm(days)`. */
+/**
+ * Dialog that asks for a validity and runs `onConfirm(days)`; `error`: the action's answer, shown above its buttons (a
+ * toast would sit under the dialog). `noDays`: no validity to choose (a Pro code never expires).
+ */
 export function DaysDialog({
   open,
   onClose,
@@ -171,6 +202,8 @@ export function DaysDialog({
   defaultDays,
   pending,
   onConfirm,
+  error,
+  noDays,
   children,
 }: {
   open: boolean;
@@ -180,6 +213,8 @@ export function DaysDialog({
   defaultDays: number;
   pending?: boolean;
   onConfirm: (days: number) => void;
+  error?: string;
+  noDays?: boolean;
   children?: ReactNode;
 }) {
   const [days, setDays] = useState(defaultDays);
@@ -187,10 +222,18 @@ export function DaysDialog({
     <Dialog open={open} onClose={onClose} title={title}>
       <div className="space-y-5">
         {children}
-        <div>
-          <div className="mb-2 text-xs font-medium text-ink-2">مدت اعتبار از امروز</div>
-          <DaysPicker value={days} onChange={setDays} defaultDays={defaultDays} />
-        </div>
+        {!noDays && (
+          <div>
+            <div className="mb-2 text-xs font-medium text-ink-2">مدت اعتبار از امروز</div>
+            <DaysPicker value={days} onChange={setDays} defaultDays={defaultDays} />
+          </div>
+        )}
+        {error && (
+          <p role="alert" className="flex items-start gap-2 text-sm leading-7 text-danger">
+            <Icon name="warning" className="mt-1.5 size-4 shrink-0" />
+            {error}
+          </p>
+        )}
         <div className="flex justify-end gap-2 border-t border-line pt-4">
           <Button variant="ghost" onClick={onClose}>
             انصراف

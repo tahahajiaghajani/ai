@@ -59,7 +59,7 @@ function OrRule({ lang }: { lang: Lang }) {
 /**
  * «ورود» · «ثبت‌نام» · «ورود با کد» on one page, inside the CELIN doorway; the tab lives in the URL (?tab=)
  * without a server round trip. Sign-in and sign-up stand on porcelain under the CELIN mark; the code tab
- * turns the doorway into the night salon with the PRO hallmark, the 12-digit cells and the four steps.
+ * turns the doorway into the night salon with the PRO hallmark, the cells of the 4-digit code and the four steps.
  */
 export function AuthForms({ lang, tab: initial, next, contact }: { lang: Lang; tab: AuthTab; next: string; contact: StoreContactInfo }) {
   const c = accountCopy(lang);

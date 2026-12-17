@@ -271,7 +271,7 @@ select
 پروژهٔ Task Flow (ریشهٔ مخزن) همین دو بخش را در `vercel.json` ریشه دارد، با کنار گذاشتن پوشهٔ همهٔ پروژه‌های جدا. Vercel این دستور را به ۲۵۶ نویسه محدود می‌کند؛ برای همین کامیت قبلی (`VERCEL_GIT_PREVIOUS_SHA` یا `HEAD^`) یک بار در `p` گذاشته می‌شود و `':!siraf'` شکل کوتاه `':(exclude)siraf'` است:
 
 ```bash
-p=${VERCEL_GIT_PREVIOUS_SHA:-HEAD^};[ "$p" = "$VERCEL_GIT_COMMIT_SHA" ]&&exit 1;git cat-file -e "$p^{commit}" 2>/dev/null&&git diff --quiet "$p" HEAD -- . ':!siraf' ':!itsm' ':!pars-website' ':!celin-website' ':!portfolio'||exit 1
+p=${VERCEL_GIT_PREVIOUS_SHA:-HEAD^};[ "$p" = "$VERCEL_GIT_COMMIT_SHA" ]&&exit 1;git cat-file -e "$p^{commit}" 2>/dev/null&&git diff --quiet "$p" HEAD -- . ':!siraf' ':!itsm' ':!pars-website' ':!celin-website' ':!portfolio' ':!sinanegar'||exit 1
 ```
 
 اگر قبلاً در داشبورد یکی از این پروژه‌ها دستوری گذاشته‌اید، آن را با همین دستور عوض یا پاک کنید: فقط برای شاخه‌هایی به کار می‌رود که این `vercel.json` را هنوز ندارند.

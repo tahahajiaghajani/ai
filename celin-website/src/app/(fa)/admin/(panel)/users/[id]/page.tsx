@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import { requireAdminPage } from "@/lib/admin-auth";
 import { listMembers } from "@/lib/members";
 import { listOrders } from "@/lib/orders";
+import { codeMask } from "@/lib/pro";
 import { getSettings } from "@/lib/settings";
 import { env } from "@/lib/env";
 import { formatDate, formatPhone, formatPrice, num } from "@/lib/format";
@@ -94,13 +95,14 @@ export default async function UserPage({ params }: { params: Promise<{ id: strin
                 <ProBadge state={m.pro.state} />
                 {m.pro.hint && (
                   <span className="text-xs text-muted">
-                    <span className="ltr font-mono tabular-nums">•••• •••• {m.pro.hint}</span>
+                    <span className="ltr font-mono tabular-nums">{codeMask(m.pro.hint)}</span>
                   </span>
                 )}
               </div>
               <div className="mt-3 divide-y divide-line border-t border-line">
                 <Row label="اعتبار">{m.pro.state === "none" ? "—" : m.pro.expires_at ? `تا ${formatDate(m.pro.expires_at, "fa")}` : "بدون انقضا"}</Row>
-                {m.pro.state === "issued" && <Row label="وضعیت">عضو هنوز کد را وارد نکرده است.</Row>}
+                {/* a code that carries the use of the code before it (a Pro upgrade, carriedUse) was not entered itself */}
+                {m.pro.state === "issued" && <Row label="وضعیت">{m.pro.carried ? "عضو این کد را هنوز وارد نکرده است؛ پیش‌تر با کد قبلی وارد شده بود." : "عضو هنوز کد را وارد نکرده است."}</Row>}
               </div>
               {m.pending_request && (
                 <Link href="/admin/pro" className="mt-3 flex items-center justify-between gap-3 border border-warning/30 bg-warning-soft px-3 py-2.5 text-xs text-warning">
@@ -118,6 +120,7 @@ export default async function UserPage({ params }: { params: Promise<{ id: strin
                   phone={m.phone}
                   defaultDays={defaultDays}
                   replaces={Boolean(open)}
+                  pro={m.level === "pro"}
                   variant={open ? "secondary" : "gold"}
                   label={open ? "کد تازه" : "صدور کد عضویت"}
                 />

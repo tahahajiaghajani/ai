@@ -11,7 +11,7 @@ import { FakeDb, FakeJar } from "./stubs/fake-db";
 const h = vi.hoisted(() => ({ db: null as unknown, jar: null as unknown, headers: {} as Record<string, string> }));
 
 vi.mock("next/headers", () => ({ cookies: async () => h.jar, headers: async () => new Headers(h.headers) }));
-vi.mock("next/cache", () => ({ unstable_cache: <T>(fn: T) => fn, revalidatePath: () => undefined, revalidateTag: () => undefined }));
+vi.mock("next/cache", () => ({ unstable_cache: <T>(fn: T) => fn, revalidatePath: () => undefined, revalidateTag: () => undefined, refresh: () => undefined }));
 vi.mock("next/server", () => ({ after: (fn: () => unknown) => void fn() }));
 vi.mock("next/navigation", () => ({
   redirect: (url: string) => {
@@ -319,7 +319,7 @@ describe("revoking or replacing a used code", async () => {
     const m = user({ phone: "09121110040", session_version: 5, password_hash: "scrypt$made-with-code", password_from_code: true });
     const { row } = await issue(m.id, true);
     const r = await revokeMemberCode(row.id);
-    expect(r).toEqual({ ended: true, passwordCleared: true, pro: false });
+    expect(r).toEqual({ ended: true, passwordCleared: true, pro: false, active: true, carried: false, already: false });
     expect(m.session_version).toBe(6);
     expect(m.password_hash).toBeNull();
     expect(fake.table("celin_messages").some((x) => x.user_id === m.id && x.kind === "pro")).toBe(true);
@@ -329,7 +329,7 @@ describe("revoking or replacing a used code", async () => {
     await asAdmin();
     const m = user({ phone: "09121110041", session_version: 1, password_hash: "scrypt$own" });
     const { row } = await issue(m.id, true);
-    expect(await revokeMemberCode(row.id)).toEqual({ ended: true, passwordCleared: false, pro: false });
+    expect(await revokeMemberCode(row.id)).toEqual({ ended: true, passwordCleared: false, pro: false, active: true, carried: false, already: false });
     expect(m.session_version).toBe(2);
     expect(m.password_hash).toBe("scrypt$own");
   });
@@ -338,7 +338,7 @@ describe("revoking or replacing a used code", async () => {
     await asAdmin();
     const m = user({ phone: "09121110042", session_version: 1 });
     const { row } = await issue(m.id, false);
-    expect(await revokeMemberCode(row.id)).toEqual({ ended: false, passwordCleared: false, pro: false });
+    expect(await revokeMemberCode(row.id)).toEqual({ ended: false, passwordCleared: false, pro: false, active: false, carried: false, already: false });
     expect(m.session_version).toBe(1);
   });
 

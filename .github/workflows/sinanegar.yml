@@ -1,0 +1,38 @@
+# Sinanegar Publishers website — typecheck, tests and build (without environment variables) for changes in sinanegar/
+name: "Sinanegar website · CI"
+
+on:
+  pull_request:
+    paths:
+      - "sinanegar/**"
+      - ".github/workflows/sinanegar.yml"
+  push:
+    branches: [main]
+    paths:
+      - "sinanegar/**"
+
+concurrency:
+  group: sinanegar-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: sinanegar
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sinanegar/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      # the build above had no variables: no page may be kept for ever, none may be a visitor's own
+      - run: node scripts/check-build.mjs

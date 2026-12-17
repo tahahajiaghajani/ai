@@ -1,0 +1,5 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "ignoreCommand": "P=$VERCEL_GIT_PREVIOUS_SHA; [ \"$P\" = \"$VERCEL_GIT_COMMIT_SHA\" ] && exit 1; [ -z \"$P\" ] && [ \"$VERCEL_ENV\" = production ] && exit 1; git cat-file -e \"${P:-HEAD^}^{commit}\" 2>/dev/null && git diff --quiet \"${P:-HEAD^}\" HEAD -- . || exit 1",
+  "crons": [{ "path": "/api/keepalive", "schedule": "41 3 * * *" }]
+}
