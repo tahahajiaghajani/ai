@@ -1,0 +1,1368 @@
+/*
+ * Sinanegar — membership, «کتابخانۀ من», the player and the reader. Imported by globals.css; built with its tokens
+ * and shared classes, adding only what this area needs. Logical properties only (RTL in Persian, LTR in English).
+ */
+@layer components {
+  /* ───────── the desk and the membership card ───────── */
+  .member-desk {
+    padding-block: clamp(3rem, 6vw, 4.5rem) clamp(4.5rem, 9vw, 7.5rem);
+  }
+  .member-desk-grid {
+    display: grid;
+    gap: 3.5rem;
+    align-items: start;
+  }
+  @media (min-width: 60rem) {
+    .member-desk-grid {
+      grid-template-columns: minmax(0, 34rem) minmax(0, 1fr);
+      gap: clamp(3.5rem, 8vw, 7rem);
+    }
+  }
+  /* a sheet of card lying on another: ink edge, a hairline inside it, a second sheet showing beneath */
+  .member-card {
+    position: relative;
+    padding: clamp(1.5rem, 4.5vw, 2.75rem);
+    border: 1px solid var(--color-ink);
+    background: var(--color-paper);
+    box-shadow: 7px 7px 0 -1px var(--color-paper), 7px 7px 0 0 var(--color-ash);
+  }
+  .member-card::before {
+    content: "";
+    position: absolute;
+    inset: 5px;
+    border: 1px solid var(--color-line);
+    pointer-events: none;
+  }
+  .member-card-head {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 0.85rem;
+    padding-block-end: 1.1rem;
+    margin-block-end: 1.9rem;
+    border-block-end: 1px solid var(--color-ink);
+  }
+  /* the double rule under a card's heading */
+  .member-card-head::after {
+    content: "";
+    position: absolute;
+    inset-inline: 0;
+    inset-block-end: -4px;
+    block-size: 1px;
+    background: var(--color-line);
+  }
+  .member-card-head img {
+    flex: none;
+    inline-size: 2.7rem;
+    block-size: auto;
+  }
+  .member-card-head p {
+    display: grid;
+    min-inline-size: 0;
+    padding-inline-end: 5.5rem;
+  }
+  .member-card-head strong {
+    font-size: 1.36rem;
+    font-weight: 600;
+    line-height: 1.35;
+  }
+  html[lang="en"] .member-card-head strong {
+    font-size: 1.2rem;
+    font-weight: 500;
+  }
+  .member-card-head span {
+    font-family: var(--type-stack);
+    font-size: var(--fs-type);
+    line-height: 1.6;
+    color: var(--color-muted);
+  }
+  html[lang="en"] .member-card-head span {
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+  }
+  /* the stamped corner: a round date stamp, a little askew, over the card's edge */
+  .member-seal {
+    position: absolute;
+    z-index: 1;
+    inset-block-start: -1.5rem;
+    inset-inline-end: clamp(0.9rem, 3vw, 1.75rem);
+    display: grid;
+    place-content: center;
+    justify-items: center;
+    gap: 0.12rem;
+    inline-size: 6.4rem;
+    block-size: 6.4rem;
+    border: 1.5px solid var(--color-accent);
+    border-radius: 50%;
+    background: var(--color-paper);
+    color: var(--color-accent-deep);
+    font-family: var(--type-stack);
+    line-height: 1.3;
+    text-align: center;
+    transform: rotate(-9deg);
+  }
+  .member-seal::before {
+    content: "";
+    position: absolute;
+    inset: 4px;
+    border: 1px dashed var(--color-accent);
+    border-radius: 50%;
+    opacity: 0.7;
+  }
+  .member-seal i {
+    font-style: normal;
+    font-size: 0.64rem;
+  }
+  .member-seal b {
+    padding: 0.02rem 0.5rem 0.1rem;
+    border-block: 1px solid currentColor;
+    font-size: 1rem;
+    font-weight: 400;
+  }
+  html[lang="en"] .member-seal {
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+  }
+  html[lang="en"] .member-seal i {
+    font-size: 0.5rem;
+  }
+  html[lang="en"] .member-seal b {
+    font-size: 0.74rem;
+  }
+  .member-card-foot {
+    display: grid;
+    gap: 0.7rem;
+    margin-block-start: 2rem;
+    padding-block-start: 1.3rem;
+    border-block-start: 1px solid var(--color-line);
+    font-size: 1.14rem;
+    line-height: 1.7;
+  }
+  html[lang="en"] .member-card-foot {
+    font-size: 1.02rem;
+  }
+  .member-forgot summary {
+    display: inline-block;
+    cursor: pointer;
+    color: var(--color-muted);
+    text-decoration: underline dotted;
+    text-underline-offset: 0.3em;
+    list-style: none;
+  }
+  .member-forgot summary::-webkit-details-marker {
+    display: none;
+  }
+  .member-forgot summary:hover,
+  .member-forgot[open] summary {
+    color: var(--color-ink);
+  }
+  .member-forgot p {
+    margin-block-start: 0.6rem;
+    padding-inline-start: 1rem;
+    border-inline-start: 2px solid var(--color-accent);
+    color: var(--color-soft);
+  }
+  /* numbers, addresses and passwords are written left to right, but sit under their label */
+  .member-ltr {
+    direction: ltr;
+  }
+  [dir="rtl"] .member-ltr {
+    text-align: end;
+  }
+  .member-off {
+    padding: 0.9rem 1.1rem;
+    border-inline-start: 2px solid var(--color-ash);
+    background: var(--color-mist);
+    color: var(--color-soft);
+    font-size: 1.2rem;
+    line-height: 1.75;
+  }
+  .member-gives {
+    display: grid;
+    gap: 1.3rem;
+    padding-block-start: 0.4rem;
+  }
+  .member-gives .index p {
+    grid-column: 2 / -1;
+    grid-row: 1;
+    font-size: 1.26rem;
+    color: var(--color-soft);
+  }
+  html[lang="en"] .member-gives .index p {
+    font-size: 1.1rem;
+  }
+  /* what went well, said quietly */
+  .member-ok {
+    font-family: var(--type-stack);
+    font-size: var(--fs-type);
+    color: var(--color-accent-deep);
+  }
+  .member-ok:empty {
+    display: none;
+  }
+  .member-fixed {
+    min-block-size: 3.1rem;
+    padding: 0.55rem 0.2rem 0.5rem;
+    border-block-end: 1px dashed var(--color-ash);
+    font-family: var(--type-stack);
+    font-size: 1.05rem;
+    line-height: 1.9;
+    color: var(--color-soft);
+  }
+  [dir="rtl"] .member-fixed {
+    text-align: end;
+  }
+
+  /* ───────── the running head of the member's pages ───────── */
+  .member-run {
+    margin-block-start: clamp(0.5rem, 2vw, 1.25rem);
+  }
+  .member-run nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.2rem 1.5rem;
+  }
+  .member-run a {
+    padding-block: 0.15rem;
+    border-block-end: 1px solid transparent;
+    transition: color 0.2s, border-color 0.2s;
+  }
+  .member-run a:hover,
+  .member-run a[data-on] {
+    color: var(--color-ink);
+  }
+  .member-run a[data-on] {
+    border-color: var(--color-accent);
+  }
+  .member-run .folio {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-transform: none;
+    letter-spacing: 0;
+  }
+
+  /* ───────── «حساب من» ───────── */
+  .member-account {
+    padding-block-end: clamp(4rem, 9vw, 7rem);
+  }
+  /* a chapter of the account: its name on one side, its matter on the other */
+  .member-split {
+    display: grid;
+    gap: 1.6rem;
+    padding-block: clamp(2.2rem, 5vw, 3.4rem);
+    border-block-start: 1px solid var(--color-line);
+  }
+  .member-split > .form {
+    max-inline-size: 34rem;
+  }
+  @media (min-width: 56rem) {
+    .member-split {
+      grid-template-columns: minmax(0, 4fr) minmax(0, 8fr);
+      gap: 3rem;
+      align-items: start;
+    }
+  }
+  .member-none {
+    color: var(--color-muted);
+    font-size: 1.24rem;
+  }
+  html[lang="en"] .member-none {
+    font-size: 1.1rem;
+  }
+  .member-out {
+    display: flex;
+    padding-block-start: clamp(2rem, 4vw, 2.8rem);
+    border-block-start: 1px solid var(--color-ink);
+  }
+
+  /* an order, as a typed slip: code and stamp, the lines with their dot leaders, the sum */
+  .member-orders {
+    display: grid;
+    gap: 2.2rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .member-order {
+    display: grid;
+    gap: 0.9rem;
+    justify-items: start;
+    padding: 1.3rem 1.4rem 1.4rem;
+    border: 1px solid var(--color-line);
+    border-block-start: 1px solid var(--color-ink);
+    background: var(--color-paper);
+  }
+  .member-order > * {
+    min-inline-size: 0;
+  }
+  .member-order > header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1.1rem;
+    inline-size: 100%;
+  }
+  .member-order .code {
+    font-family: var(--type-stack);
+    font-size: 1.3rem;
+    letter-spacing: 0.08em;
+    line-height: 1.4;
+  }
+  .member-order time {
+    margin-inline-start: auto;
+    font-family: var(--type-stack);
+    font-size: var(--fs-type);
+    color: var(--color-muted);
+  }
+  .member-order ul {
+    inline-size: 100%;
+    margin: 0;
+    padding: 0.5rem 0 0.2rem;
+    list-style: none;
+    border-block: 1px solid var(--color-line);
+  }
+  .member-order ul li {
+    display: flex;
+    align-items: baseline;
+    gap: 0.6rem;
+    padding-block: 0.32rem;
+    font-size: 1.22rem;
+    line-height: 1.6;
+  }
+  html[lang="en"] .member-order ul li {
+    font-size: 1.08rem;
+  }
+  .member-order ul li > span:first-child {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+  .member-order ul i {
+    flex: none;
+    font-style: normal;
+    font-family: var(--type-stack);
+    font-size: 0.85rem;
+    color: var(--color-muted);
+  }
+  /* the dot leader between a line and its amount */
+  .member-order ul b {
+    flex: 1;
+    min-inline-size: 1.2rem;
+    border-block-end: 1px dotted var(--color-ash);
+    transform: translateY(-0.3em);
+  }
+  .member-order .amount {
+    flex: none;
+    font-family: var(--type-stack);
+    font-size: 0.9rem;
+    color: var(--color-soft);
+  }
+  .member-order .sum-row {
+    inline-size: 100%;
+    padding-block: 0;
+  }
+  .member-order .note {
+    font-size: 1.06rem;
+    color: var(--color-muted);
+  }
+  .member-order .link {
+    font-size: 1.14rem;
+  }
+  html[lang="en"] .member-order .link {
+    font-size: 1.02rem;
+  }
+
+  /* ───────── «کتابخانۀ من»: covers standing on a shelf drawn with a hairline ───────── */
+  .member-library {
+    display: grid;
+    gap: clamp(1.8rem, 4vw, 2.6rem);
+    padding-block-end: clamp(4.5rem, 10vw, 8rem);
+  }
+  .member-library .empty {
+    display: grid;
+    justify-items: center;
+    gap: 0.6rem;
+  }
+  .member-library .empty p {
+    max-inline-size: 34rem;
+  }
+  .member-library .empty .btn {
+    margin-block-start: 1rem;
+  }
+  .lib-shelf {
+    --lib-gap: 1.5rem;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 3rem var(--lib-gap);
+    margin: 0 -1rem;
+    padding: 0 1rem;
+    list-style: none;
+    /* the board of each row runs on to the edge of the shelf, and no further */
+    overflow-x: clip;
+  }
+  @media (min-width: 40rem) {
+    .lib-shelf {
+      --lib-gap: 2rem;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+  @media (min-width: 56rem) {
+    .lib-shelf {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+  }
+  @media (min-width: 72rem) {
+    .lib-shelf {
+      --lib-gap: 2.5rem;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      row-gap: 3.5rem;
+    }
+  }
+  .lib-shelf > li {
+    min-inline-size: 0;
+  }
+  /* where a cover stands: room above for the lift of a hover, the board below (its shadow stays above the board) */
+  .lib-stand {
+    position: relative;
+    display: block;
+    padding-block-start: 0.6rem;
+    margin-block-end: 0.5rem;
+    overflow-y: clip;
+  }
+  .lib-stand::after {
+    content: "";
+    position: absolute;
+    inset-inline: calc(var(--lib-gap) / -2 - 1px);
+    inset-block-end: 0;
+    block-size: 1px;
+    background: var(--color-ink);
+  }
+  .lib-shelf > li:last-child .lib-stand::after {
+    inset-inline-end: -100vw;
+  }
+  /* square feet on the board (the selector has to outweigh the shared `[dir="rtl"] .cover`, which comes later) */
+  .lib-shelf .lib-stand .cover {
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+  }
+  .card:hover .lib-stand .cover {
+    transform: translateY(-0.5rem);
+  }
+  .lib-kind {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    margin-block-end: -0.4rem;
+    font-family: var(--type-stack);
+    font-size: var(--fs-type);
+    line-height: 1.6;
+    color: var(--color-muted);
+  }
+  html[lang="en"] .lib-kind {
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+  }
+  .lib-kind svg {
+    flex: none;
+    inline-size: 1.05rem;
+    block-size: 1.05rem;
+    color: var(--color-accent-deep);
+  }
+  .lib-shelf h2 {
+    font-size: 1.42rem;
+    line-height: 1.4;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  html[lang="en"] .lib-shelf h2 {
+    font-size: 1.22rem;
+    line-height: 1.25;
+    font-weight: 500;
+  }
+  .lib-meta {
+    font-family: var(--type-stack);
+    font-size: 0.86rem;
+    line-height: 1.6;
+    color: var(--color-soft);
+  }
+
+  /* ───────── a work of the library, opened ───────── */
+  .lib-work {
+    display: grid;
+    gap: clamp(3rem, 7vw, 5rem);
+    padding-block-end: clamp(4.5rem, 10vw, 8rem);
+  }
+  .lib-work > * {
+    min-inline-size: 0;
+  }
+  .lib-work-head {
+    display: grid;
+    gap: 2rem;
+  }
+  /* the sections below keep their own distance (.page-head comes later in the layer: outweigh it) */
+  .lib-work .lib-work-head {
+    padding-block-end: 0;
+  }
+  .lib-work-cover {
+    inline-size: min(58%, 15rem);
+  }
+  .lib-work-title {
+    display: grid;
+    justify-items: start;
+    min-inline-size: 0;
+  }
+  .lib-work-title .t-title {
+    overflow-wrap: anywhere;
+  }
+  .lib-work-title .lib-kind {
+    align-items: center;
+    margin-block-end: 0;
+  }
+  @media (min-width: 48rem) {
+    .lib-work-head {
+      grid-template-columns: minmax(0, 17rem) minmax(0, 1fr);
+      gap: clamp(2.5rem, 6vw, 5rem);
+      align-items: end;
+    }
+    .lib-work-cover {
+      inline-size: auto;
+    }
+  }
+  /* the few facts that matter, as a typed line of the imprint */
+  .lib-facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.9rem 2.4rem;
+    margin: 2rem 0 0;
+    padding-block-start: 1.2rem;
+    border-block-start: 1px solid var(--color-line);
+    inline-size: 100%;
+  }
+  .lib-facts div {
+    display: grid;
+    gap: 0.1rem;
+  }
+  .lib-facts dt {
+    font-family: var(--type-stack);
+    font-size: 0.82rem;
+    line-height: 1.6;
+    color: var(--color-muted);
+  }
+  html[lang="en"] .lib-facts dt {
+    font-size: 0.72rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .lib-facts dd {
+    margin: 0;
+    font-size: 1.22rem;
+    line-height: 1.5;
+  }
+  html[lang="en"] .lib-facts dd {
+    font-size: 1.08rem;
+  }
+  .lib-facts dd.ltr {
+    font-family: var(--type-stack);
+    font-size: 1rem;
+    line-height: 1.85;
+  }
+  [dir="rtl"] .lib-facts dd.ltr {
+    text-align: end;
+  }
+  .lib-part {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.4rem;
+    justify-items: start;
+  }
+  .lib-part > :not(.kicker) {
+    inline-size: 100%;
+  }
+  .lib-part > .player,
+  .lib-part > .lib-index {
+    max-inline-size: 52rem;
+  }
+  /* an index with dot leaders: what is read on the site, the files to open or take away */
+  .lib-index {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    border-block-start: 1px solid var(--color-ink);
+  }
+  .lib-index > li > a,
+  .lib-index > li > div {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.4rem 0.8rem;
+    padding-block: 1rem;
+    border-block-end: 1px solid var(--color-line);
+    transition: padding 0.4s var(--ease-page), background-color 0.3s;
+  }
+  .lib-index > li > a:hover {
+    padding-inline: 0.75rem;
+    background: var(--color-mist);
+  }
+  .lib-index .n {
+    flex: none;
+    inline-size: 1.9rem;
+    font-family: var(--type-stack);
+    font-size: 0.85rem;
+    color: var(--color-accent-deep);
+  }
+  .lib-index .t {
+    min-inline-size: 0;
+    font-size: 1.4rem;
+    font-weight: 500;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  html[lang="en"] .lib-index .t {
+    font-size: 1.22rem;
+  }
+  .lib-index i {
+    flex: 1;
+    min-inline-size: 1.5rem;
+    border-block-end: 1px dotted var(--color-ash);
+    transform: translateY(-0.3em);
+  }
+  .lib-index .go,
+  .lib-index .d {
+    flex: none;
+    font-family: var(--type-stack);
+    font-size: 0.86rem;
+    color: var(--color-muted);
+  }
+  html[lang="en"] .lib-index .go,
+  html[lang="en"] .lib-index .d {
+    font-size: 0.76rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .lib-index .go {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5em;
+    color: var(--color-ink);
+  }
+  .lib-index .go .arrow {
+    inline-size: 1.1em;
+    block-size: 1.1em;
+    transition: transform 0.3s var(--ease-page);
+  }
+  [dir="rtl"] .lib-index .go .arrow {
+    transform: scaleX(-1);
+  }
+  [dir="rtl"] .lib-index a:hover .go .arrow {
+    transform: scaleX(-1) translateX(4px);
+  }
+  [dir="ltr"] .lib-index a:hover .go .arrow {
+    transform: translateX(4px);
+  }
+  .lib-index .acts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-self: center;
+  }
+  /* on a phone the buttons of a file take a line of their own, under its name */
+  @media (max-width: 40rem) {
+    .lib-index .acts {
+      flex-basis: 100%;
+      padding-inline-start: 2.7rem;
+    }
+  }
+  .lib-work-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 1rem 2rem;
+    padding-block-start: 2rem;
+    border-block-start: 1px solid var(--color-line);
+  }
+
+  /* ───────── the player: a typed slip ───────── */
+  .player {
+    position: relative;
+    border: 1px solid var(--color-ink);
+    background: var(--color-paper);
+  }
+  /* one column as wide as the slip's place, whatever it holds: a long title is cut short, the keys draw closer */
+  .player-ui {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.25rem;
+    padding: clamp(1.15rem, 3.5vw, 2rem);
+  }
+  /* without a script (or with one that never took over) the browser's own controls stand in: .player-plain */
+  html:not(.js) .player-ui,
+  html.js .player-plain {
+    display: none;
+  }
+  .player audio:not([controls]) {
+    display: none;
+  }
+  .player-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 1rem;
+    padding-block-end: 0.7rem;
+    border-block-end: 1px solid var(--color-line);
+    font-family: var(--type-stack);
+    font-size: var(--fs-type);
+    line-height: 1.6;
+    color: var(--color-muted);
+  }
+  html[lang="en"] .player-head {
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+  }
+  .player-head > :first-child {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .player-head [data-live] {
+    color: var(--color-accent-deep);
+  }
+  .player-head .ltr {
+    flex: none;
+    color: var(--color-ink);
+  }
+  .player-title {
+    font-size: clamp(1.5rem, 2.1vw, 1.8rem);
+    font-weight: 600;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  html[lang="en"] .player-title {
+    font-weight: 500;
+    line-height: 1.25;
+  }
+  .player-deck {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.9rem;
+  }
+  .player-seekrow {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.9rem;
+  }
+  .player-time {
+    min-inline-size: 2.9em;
+    font-family: var(--type-stack);
+    font-size: 0.86rem;
+    line-height: 1;
+    color: var(--color-soft);
+    font-variant-numeric: tabular-nums;
+  }
+  .player-time:last-child {
+    text-align: end;
+  }
+  /* the stroke: a grey hairline, the heard part pencilled over it in orange, an ink nib where the sound is */
+  .player-seek {
+    position: relative;
+    block-size: 2.4rem;
+    cursor: pointer;
+    touch-action: pan-y;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .player-seek[aria-disabled] {
+    pointer-events: none;
+    opacity: 0.45;
+  }
+  .player-seek::before {
+    content: "";
+    position: absolute;
+    inset-inline: 0;
+    inset-block-start: 50%;
+    block-size: 1px;
+    background: var(--color-ash);
+  }
+  .player-stroke {
+    position: absolute;
+    inset-inline-start: 0;
+    inset-block-start: calc(50% - 1px);
+    inline-size: calc(var(--p, 0) * 100%);
+    block-size: 3px;
+    border-radius: 2px;
+    background: var(--color-accent);
+  }
+  .player-nib {
+    position: absolute;
+    inset-inline-start: calc(var(--p, 0) * 100%);
+    inset-block-start: calc(50% - 0.55rem);
+    inline-size: 2px;
+    block-size: 1.1rem;
+    margin-inline-start: -1px;
+    background: var(--color-ink);
+    transition: block-size 0.2s, inset-block-start 0.2s;
+  }
+  .player-seek:hover .player-nib,
+  .player-seek[data-drag] .player-nib {
+    inset-block-start: calc(50% - 0.75rem);
+    block-size: 1.5rem;
+  }
+  .player-keys {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: clamp(0.25rem, 2.4vw, 1.1rem);
+  }
+  /* round keys: their full size where there is room, all of them a little smaller in a narrow place */
+  .player-key {
+    position: relative;
+    display: grid;
+    place-items: center;
+    flex: 0 1 3rem;
+    min-inline-size: 2.25rem;
+    aspect-ratio: 1;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    color: var(--color-ink);
+    transition: background-color 0.2s, color 0.2s;
+  }
+  .player-key:hover {
+    background: var(--color-mist);
+    color: var(--color-accent-deep);
+  }
+  .player-key svg {
+    inline-size: 1.75rem;
+    block-size: 1.75rem;
+  }
+  /* the seconds a turn of the reel is worth, inside its circle */
+  .player-key i {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    padding-block-start: 0.2rem;
+    font-style: normal;
+    font-family: var(--type-stack);
+    font-size: 0.56rem;
+    line-height: 1;
+  }
+  .player-key[disabled],
+  .player-play[disabled],
+  .player-speed button[disabled],
+  .player-rate[disabled] {
+    opacity: 0.35;
+    pointer-events: none;
+  }
+  /* the ink disc */
+  .player-play {
+    display: grid;
+    place-items: center;
+    flex: 0 1 4.2rem;
+    min-inline-size: 3rem;
+    aspect-ratio: 1;
+    border: 1px solid var(--color-ink);
+    border-radius: 50%;
+    background: var(--color-ink);
+    color: var(--color-paper);
+    transition: background-color 0.25s, border-color 0.25s, transform 0.25s var(--ease-page), box-shadow 0.25s;
+  }
+  .player-play:hover {
+    background: var(--color-accent-deep);
+    border-color: var(--color-accent-deep);
+  }
+  .player-play:active {
+    transform: scale(0.96);
+  }
+  .player-play svg {
+    inline-size: 1.9rem;
+    block-size: 1.9rem;
+  }
+  /* waiting for the next piece of the file: a thin orange ring */
+  .player-play[data-wait] {
+    box-shadow: 0 0 0 3px var(--color-paper), 0 0 0 4px var(--color-accent);
+  }
+  .player-speed {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: center;
+    gap: 0.1rem 0.35rem;
+    font-family: var(--type-stack);
+    font-size: 0.84rem;
+    line-height: 1.6;
+    color: var(--color-muted);
+  }
+  html[lang="en"] .player-speed > span {
+    font-size: 0.74rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+  }
+  .player-speed > span {
+    margin-inline-end: 0.5rem;
+  }
+  .player-speed button,
+  .player-rate {
+    min-inline-size: 2.6rem;
+    min-block-size: 2.2rem;
+    padding: 0.2rem 0.35rem;
+    border: 0;
+    border-radius: 2px;
+    background: none;
+    color: var(--color-muted);
+    font-family: var(--type-stack);
+    font-size: 0.84rem;
+    transition: color 0.2s, background-color 0.2s;
+  }
+  .player-speed button:hover,
+  .player-rate:hover {
+    color: var(--color-ink);
+    background: var(--color-mist);
+  }
+  .player-speed button[aria-pressed="true"] {
+    color: var(--color-ink);
+    text-decoration: underline var(--color-accent);
+    text-decoration-thickness: 2px;
+    text-underline-offset: 0.45em;
+  }
+  .player-rate {
+    color: var(--color-ink);
+    border: 1px solid var(--color-line);
+  }
+  /* «go on from where you were» */
+  .player-resume {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.2rem 0.9rem;
+    padding: 0.7rem 1rem 0.8rem;
+    border: 0;
+    border-inline-start: 2px solid var(--color-accent);
+    background: var(--color-mist);
+    text-align: start;
+    font-size: 1.2rem;
+    line-height: 1.6;
+    transition: background-color 0.2s;
+  }
+  html[lang="en"] .player-resume {
+    font-size: 1.06rem;
+  }
+  .player-resume:hover {
+    background: var(--color-fog);
+  }
+  .player-resume i {
+    font-style: normal;
+    font-family: var(--type-stack);
+    font-size: 0.84rem;
+    color: var(--color-muted);
+  }
+  .player-fault button {
+    border: 0;
+    padding-inline: 0;
+    color: inherit;
+  }
+  .player-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    border-block-start: 1px solid var(--color-ink);
+  }
+  .player-list > li {
+    position: relative;
+    border-block-end: 1px solid var(--color-line);
+  }
+  /* how far each part has been heard: the same pencil, on the row's own rule */
+  .player-list > li::after {
+    content: "";
+    position: absolute;
+    inset-inline-start: 0;
+    inset-block-end: -1px;
+    inline-size: calc(var(--p, 0) * 100%);
+    block-size: 2px;
+    background: var(--color-accent);
+    pointer-events: none;
+  }
+  .player-row {
+    display: flex;
+    align-items: baseline;
+    gap: 0.75rem;
+    inline-size: 100%;
+    padding: 0.85rem 0.3rem 0.9rem;
+    border: 0;
+    background: none;
+    text-align: start;
+    transition: background-color 0.2s, padding 0.4s var(--ease-page);
+  }
+  button.player-row:hover {
+    padding-inline: 0.75rem;
+    background: var(--color-mist);
+  }
+  .player-row .n {
+    flex: none;
+    inline-size: 1.7rem;
+    font-family: var(--type-stack);
+    font-size: 0.85rem;
+    color: var(--color-accent-deep);
+  }
+  .player-row .n svg {
+    display: block;
+    inline-size: 1rem;
+    block-size: 1rem;
+    transform: translateY(0.15rem);
+    color: var(--color-accent);
+  }
+  .player-row .t {
+    min-inline-size: 0;
+    font-size: 1.3rem;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  html[lang="en"] .player-row .t {
+    font-size: 1.14rem;
+  }
+  .player-list > li[data-on] .t {
+    font-weight: 600;
+  }
+  .player-list > li[data-locked] .t {
+    color: var(--color-muted);
+  }
+  .player-row .stamp {
+    flex: none;
+    align-self: center;
+  }
+  .player-row i {
+    flex: 1;
+    min-inline-size: 1rem;
+    border-block-end: 1px dotted var(--color-ash);
+    transform: translateY(-0.3em);
+  }
+  .player-row .d {
+    flex: none;
+    font-family: var(--type-stack);
+    font-size: 0.82rem;
+    color: var(--color-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .player-row .d svg {
+    display: block;
+    inline-size: 1.05rem;
+    block-size: 1.05rem;
+    transform: translateY(0.2rem);
+  }
+  /* on a phone a row is three columns — the number, the title with its stamp under it, the length — and no leader */
+  @media (max-width: 30rem) {
+    .player-row {
+      display: grid;
+      grid-template-columns: 1.7rem minmax(0, 1fr) auto;
+      gap: 0.3rem 0.75rem;
+    }
+    .player-row > i {
+      display: none;
+    }
+    .player-row .stamp {
+      grid-column: 2;
+      justify-self: start;
+    }
+    .player-row .d {
+      grid-column: 3;
+      grid-row: 1;
+    }
+  }
+  /* the browser's own players, when there is no script */
+  .player-plain {
+    margin: 0;
+    padding: 0.4rem clamp(1.15rem, 3.5vw, 2rem);
+    list-style: none;
+  }
+  .player-plain li {
+    display: grid;
+    gap: 0.5rem;
+    padding-block: 0.9rem;
+    border-block-end: 1px solid var(--color-line);
+  }
+  .player-plain li:last-child {
+    border: 0;
+  }
+  .player-plain audio {
+    inline-size: 100%;
+  }
+  .player-plain small {
+    font-family: var(--type-stack);
+    font-size: 0.82rem;
+    color: var(--color-muted);
+  }
+
+  /* one line for a sample: the disc, the title, the stroke */
+  .player[data-compact] .player-ui {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.1rem 1rem;
+    padding: 0.9rem 1.1rem;
+  }
+  .player[data-compact] .player-deck {
+    display: contents;
+  }
+  .player[data-compact] .player-keys {
+    grid-column: 1;
+    grid-row: 1 / span 2;
+  }
+  .player[data-compact] .player-play {
+    flex: none;
+    inline-size: 3.1rem;
+  }
+  .player[data-compact] .player-play svg {
+    inline-size: 1.45rem;
+    block-size: 1.45rem;
+  }
+  .player[data-compact] .player-title {
+    grid-column: 2;
+    grid-row: 1;
+    font-size: 1.24rem;
+    line-height: 1.5;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  html[lang="en"] .player[data-compact] .player-title {
+    font-size: 1.1rem;
+  }
+  .player[data-compact] .player-rate {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .player[data-compact] .player-seekrow {
+    grid-column: 2 / -1;
+    grid-row: 2;
+    gap: 0.7rem;
+  }
+  .player[data-compact] .player-seek {
+    block-size: 1.9rem;
+  }
+  .player[data-compact] .player-resume,
+  .player[data-compact] .player-fault,
+  .player[data-compact] .player-list {
+    grid-column: 1 / -1;
+    margin-block-start: 0.7rem;
+  }
+  .player[data-compact] .player-row {
+    padding-block: 0.6rem 0.65rem;
+  }
+  .player[data-compact] .player-row .t {
+    font-size: 1.16rem;
+  }
+
+  /* ───────── the reading page ───────── */
+  .read {
+    padding-block: clamp(0.5rem, 2vw, 1.25rem) clamp(4.5rem, 10vw, 8rem);
+  }
+  /* the measure of a page of text */
+  .read-col {
+    inline-size: min(100% - 2 * var(--gut), 44rem);
+    margin-inline: auto;
+  }
+  .read .runhead a {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    transition: color 0.2s;
+  }
+  .read .runhead a:hover {
+    color: var(--color-ink);
+  }
+  .read .runhead .folio {
+    flex: none;
+  }
+  /* the part's title, with the two size buttons at the far end of its line */
+  .read-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 1.2rem 2rem;
+  }
+  /* closer to its text than the head of a page (.page-head comes later in the layer: outweigh it) */
+  .read .read-head {
+    padding-block: clamp(2.2rem, 5vw, 3.6rem) clamp(1.6rem, 3vw, 2.4rem);
+  }
+  .read-head > div {
+    min-inline-size: 0;
+  }
+  .read-head .t-title {
+    overflow-wrap: anywhere;
+  }
+  /* smaller / larger: the same letter in two sizes */
+  .read-tools {
+    display: none;
+    flex: none;
+    gap: 0.3rem;
+    padding-block-end: 0.5rem;
+  }
+  html.js .read-tools {
+    display: flex;
+  }
+  .read-tools button {
+    display: grid;
+    place-items: center;
+    inline-size: 2.75rem;
+    block-size: 2.75rem;
+    border: 1px solid var(--color-line);
+    border-radius: 2px;
+    background: none;
+    line-height: 1;
+    transition: border-color 0.2s, background-color 0.2s;
+  }
+  .read-tools button:first-child {
+    font-size: 1.05rem;
+  }
+  .read-tools button:last-child {
+    font-size: 1.6rem;
+  }
+  .read-tools button:hover {
+    border-color: var(--color-ink);
+  }
+  .read-tools button[disabled] {
+    opacity: 0.35;
+    pointer-events: none;
+  }
+  .read-text {
+    padding-block-start: clamp(1.6rem, 3vw, 2.4rem);
+    border-block-start: 1px solid var(--color-line);
+    font-size: calc(var(--fs) * 1.06 * var(--read-scale, 1));
+    line-height: calc(var(--lh) + 0.1);
+  }
+  html[lang="en"] .read-text[lang="fa"] {
+    font-size: calc(1.34rem * 1.06 * var(--read-scale, 1));
+    line-height: 1.92;
+  }
+  /* a text that opens with a heading starts at the top of its column */
+  .read-text .prose > :first-child,
+  .lib-part .prose > :first-child {
+    margin-block-start: 0;
+  }
+  .read-text p {
+    overflow-wrap: break-word;
+  }
+  @media (min-width: 48rem) {
+    .read-text p {
+      text-align: justify;
+    }
+    html[lang="en"] .read-text:not([lang="fa"]) p {
+      hyphens: auto;
+    }
+  }
+  .read-end {
+    margin-block: 2.6rem 2.2rem;
+    text-align: center;
+    font-family: var(--type-stack);
+    font-size: 1rem;
+    letter-spacing: 0.4em;
+    color: var(--color-accent-deep);
+  }
+  .read-note {
+    margin-block-end: 2rem;
+    padding-inline-start: 1rem;
+    border-inline-start: 2px solid var(--color-accent);
+  }
+  /* the leaf before and the leaf after */
+  .read-nav {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    border-block: 1px solid var(--color-ink);
+  }
+  .read-nav a {
+    display: grid;
+    gap: 0.2rem;
+    align-content: start;
+    padding-block: 1.1rem 1.25rem;
+    transition: background-color 0.3s, padding 0.4s var(--ease-page);
+  }
+  .read-nav a:hover {
+    background: var(--color-mist);
+    padding-inline: 0.75rem;
+  }
+  .read-nav a[data-rel="next"] {
+    text-align: end;
+    justify-items: end;
+    border-inline-start: 1px solid var(--color-line);
+    padding-inline-start: 1rem;
+  }
+  .read-nav a[data-rel="prev"] {
+    padding-inline-end: 1rem;
+  }
+  .read-nav span {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5em;
+    font-family: var(--type-stack);
+    font-size: var(--fs-type);
+    color: var(--color-muted);
+  }
+  html[lang="en"] .read-nav span {
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+  }
+  .read-nav span svg {
+    inline-size: 1em;
+    block-size: 1em;
+  }
+  .read-nav strong {
+    font-size: 1.36rem;
+    font-weight: 500;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+  html[lang="en"] .read-nav strong {
+    font-size: 1.2rem;
+  }
+  .read-back {
+    margin-block-start: 1.8rem;
+    font-size: 1.18rem;
+  }
+  html[lang="en"] .read-back {
+    font-size: 1.06rem;
+  }
+  /* how much of the text has come into view: the pencil again, under the header */
+  .read-progress {
+    position: fixed;
+    inset-inline: 0;
+    inset-block-start: var(--head);
+    z-index: 59;
+    block-size: 2px;
+    pointer-events: none;
+  }
+  .read-progress span {
+    display: block;
+    inline-size: 0;
+    block-size: 100%;
+    background: var(--color-accent);
+  }
+  /* a part that is not open for this visitor */
+  .read-locked .wrap-text {
+    display: grid;
+    justify-items: center;
+    gap: 1.1rem;
+    text-align: center;
+  }
+  .read-lock {
+    display: grid;
+    place-items: center;
+    inline-size: 4rem;
+    block-size: 4rem;
+    border: 1px solid var(--color-line);
+    border-radius: 50%;
+    color: var(--color-accent-deep);
+  }
+  .read-lock svg {
+    inline-size: 1.6rem;
+    block-size: 1.6rem;
+  }
+  .read-locked-acts {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.75rem;
+    margin-block-start: 1.4rem;
+  }
+}
