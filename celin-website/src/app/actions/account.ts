@@ -268,7 +268,8 @@ async function vouchedAccount(me: Account | null): Promise<string | null> {
  * account's code, with VOUCHED_ALLOWANCE failures a day of its own and none of everyone's budget; any other code from
  * a signed-out browser gets the pause answer too. A signed-in request never gets the pause answer (it says to sign in):
  * a wrong code gets the usual answer, counted against that allowance, and MSG.acctDay once it is used up. The per-IP
- * daily limit answers MSG.ipDay (it lasts until its day ends), the others MSG.rate.
+ * daily limit answers MSG.ipDay (it lasts until its day ends; looked at before the 15-minute one, so an address whose
+ * day is used up never hears «a few minutes» again), the others MSG.rate.
  */
 export async function enterCode(input: Record<string, unknown>): Promise<Result<{ next: string; signedIn: boolean }> | { ok: false; more: true; error?: undefined; field?: undefined }> {
   const lang = langOf(input.lang);
@@ -283,11 +284,14 @@ export async function enterCode(input: Record<string, unknown>): Promise<Result<
   let vouched = (await codesPausedUntil()) !== null ? await vouchedAccount(me) : undefined;
   if (vouched === null) return paused;
   const ip = await ipKey();
+  // an address whose day is used up hears so on every try (never «a few minutes»), and its tries no longer fill the
+  // 15-minute window
+  if (await limited(`code-day:${ip}`, 86400, 30)) return { ok: false, error: MSG.ipDay[lang] };
   if (!(await allow(`code:${ip}`, 900, 10))) return { ok: false, error: MSG.rate[lang] };
   if (!(await allow(`code-day:${ip}`, 86400, 30))) return { ok: false, error: MSG.ipDay[lang] };
   if (!(await allow("code:global", 60, 60))) return { ok: false, error: MSG.rate[lang] };
   // a slot of each budget before the code is looked at (celin_hit_rate_limit counts and answers in one step); given
-  // back only to the window it went into (takeSlot notes when it was taken)
+  // back only to the window it went into (takeSlot notes which one that is)
   const allowance = (id: string) => [{ key: `code-fail:acct:${id}`, ...VOUCHED_ALLOWANCE }];
   const held: Slot[] = [];
   const giveBack = () => Promise.all(held.splice(0).map((s) => release(s).catch((e) => console.error("[account] code slot", e))));

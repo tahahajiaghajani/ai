@@ -167,7 +167,15 @@ export async function adminSetPro(input: Record<string, unknown>): Promise<Resul
     const r = await setMemberPro(text(input.id, 40), on);
     refresh();
     if (!r.changed) return { ok: true, message: on ? "این حساب از قبل Pro بود." : "این حساب Pro نبود." };
-    return { ok: true, message: on ? "حساب Pro شد؛ کد Pro برای عضو فرستاده شد." : "Pro برداشته شد؛ این حساب از این پس قیمت اعضا را می‌بیند (کدش کار می‌کند)." };
+    if (!on) return { ok: true, message: "Pro برداشته شد؛ این حساب از این پس قیمت اعضا را می‌بیند (کدش کار می‌کند)." };
+    // a Pro code nearly always; only when none could be issued, the member's current code (or none) went with the message
+    const message =
+      r.sent === "pro"
+        ? "حساب Pro شد؛ کد Pro برای عضو فرستاده شد."
+        : r.sent === "member"
+          ? "حساب Pro شد، اما کد Pro صادر نشد؛ پیام Pro با کد فعلی عضو فرستاده شد. برای کد Pro، کد تازه صادر کنید."
+          : "حساب Pro شد، اما کد Pro صادر نشد و عضو کد فعالی ندارد؛ برای کد Pro، کد تازه صادر کنید.";
+    return { ok: true, message };
   });
 }
 

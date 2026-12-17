@@ -51,15 +51,18 @@ const DIGITS_ONLY = /^[\d\s\u200e\u200f-]*$/;
  * What a paste makes of the field (`value`, `moreFor` as in keepsTyping; `sel` the field's selection): while «keep
  * typing» shows for the first group of an older code, the rest of that code («1930 5561») is added to it — a text of
  * digits and separators alone (so never a message, whose code comes after a colon, or a code among other words), that
- * fits in the cells left, pasted with the caret after the digits there. Anything else replaces what is there
- * (pastedCode): a whole message, or a paste over selected digits (select-all, then the code). null: fewer than 4
- * digits, left to the browser (it inserts them at the caret, as typing does).
+ * fits in the cells left, pasted with the caret after the digits there — but never four digits that do not finish the
+ * 12: those are a code of now on its own (the code copied from a message, or «Copy code», after a typo). Anything else
+ * replaces what is there (pastedCode): such a code, a whole message, or a paste over selected digits (select-all, then
+ * the code). null: fewer than 4 digits, left to the browser (it inserts them at the caret, as typing does).
  */
 export function pasteInto(value: string, moreFor: string | null, raw: string, sel?: { start: number | null; end: number | null }): string | null {
   const s = latinDigits(String(raw ?? ""));
   const digits = s.replace(/\D/g, "");
   const atEnd = !sel || (sel.start === value.length && sel.end === value.length);
-  if (digits && keepsTyping(moreFor, value) && atEnd && DIGITS_ONLY.test(s) && value.length + digits.length <= LONG) return value + digits;
+  const fits = value.length + digits.length <= LONG;
+  const codeOfNow = digits.length === SHORT && value.length + SHORT !== LONG;
+  if (digits && keepsTyping(moreFor, value) && atEnd && DIGITS_ONLY.test(s) && fits && !codeOfNow) return value + digits;
   const d = pastedCode(raw);
   return d.length >= SHORT ? d : null;
 }

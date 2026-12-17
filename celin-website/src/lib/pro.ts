@@ -181,8 +181,8 @@ export class NoFreeCodeError extends UserError {
  * Thrown by issueCode when another issue for the same account, at the same moment, replaced the code it had just
  * stored (two admins or tabs, an approval and «کد تازه», an automatic Pro): the newer code is the account's code, so
  * this one is neither shown nor sent. `replacedLive`: a code this issue revoked had been used — the caller still ends
- * what was opened with it (members.ts endCodeAccess). The panel's action draws the page again and its dialog shows the
- * message in place of its button (actions/admin-members.ts).
+ * what was opened with it (members.ts endCodeAccess). The panel's action draws the page again; its dialog closes and a
+ * page-level notice (ProCodeProvider) shows the message, with no button to issue again (actions/admin-members.ts).
  */
 export class CodeSupersededError extends UserError {
   readonly replacedLive: boolean;
@@ -233,12 +233,16 @@ const tombstoneGroup = (t: Tombstone): string => {
 };
 const blocksAt = (t: Tombstone, now: number) => Date.parse(t.at) > now - REUSE_AFTER_DAYS * DAY_MS;
 
-/** The stored tombstones — read straight from the database (a cached copy could miss one written a moment ago). */
-async function readTombstones(): Promise<{ list: Tombstone[]; updatedAt: string | null }> {
+/**
+ * The stored tombstones — read straight from the database (a cached copy could miss one written a moment ago).
+ * `signal`: gives up (an error) when it fires.
+ */
+async function readTombstones(signal?: AbortSignal): Promise<{ list: Tombstone[]; updatedAt: string | null }> {
   const c = db();
   if (!c) throw new Error("db_missing");
-  const { data, error } = await c.from("celin_settings").select("value, updated_at").eq("key", RETIRED_KEY).maybeSingle();
-  if (error) throw new Error(error.message);
+  const q = c.from("celin_settings").select("value, updated_at").eq("key", RETIRED_KEY);
+  const { data, error } = await (signal ? q.abortSignal(signal) : q).maybeSingle();
+  if (error) throw readError(error);
   const row = data as { value: { list?: unknown } | null; updated_at: string } | null;
   const list = row?.value?.list;
   return { list: Array.isArray(list) ? list.filter(isTombstone) : [], updatedAt: row?.updated_at ?? null };
@@ -326,16 +330,24 @@ async function takenNumbers(userId: string, now: number): Promise<{ hashes: Set<
  * still type — not revoked, or revoked less than REUSE_AFTER_DAYS ago — and no tombstone of it (or of an older code
  * it starts). takenNumbers read before the insert; a number issued to someone else after that read and revoked (or
  * its account deleted) before the insert passes the database's unique index (it only covers codes not revoked), and
- * is caught here.
+ * is caught here. Each of its two reads gives up after STILL_FREE_READ_MS (an error: the issue takes its row back), so
+ * an older issue for the account settling at the same moment knows how long to wait for it (SETTLE_MAX_MS).
  */
 async function stillFree(c: NonNullable<ReturnType<typeof db>>, norm: string, id: string, now: number): Promise<boolean> {
   const hashes = codeHashes(norm);
-  const { data, error } = await c.from(CODES).select("id, revoked_at").in("code_hash", hashes).neq("id", id);
-  if (error) throw new Error(error.message);
+  const { data, error } = await c.from(CODES).select("id, revoked_at").in("code_hash", hashes).neq("id", id).abortSignal(AbortSignal.timeout(STILL_FREE_READ_MS));
+  if (error) throw readError(error);
   const cutoff = now - REUSE_AFTER_DAYS * DAY_MS;
   if (((data ?? []) as Pick<CodeRow, "id" | "revoked_at">[]).some((r) => !r.revoked_at || Date.parse(r.revoked_at) > cutoff)) return false;
-  const { list } = await readTombstones();
+  const { list } = await readTombstones(AbortSignal.timeout(STILL_FREE_READ_MS));
   return !list.some((t) => blocksAt(t, now) && (hashes.includes(t.h) || (t.g !== undefined && hashes.includes(t.g)) || tombstoneGroup(t) === norm));
+}
+
+/** A failed read as an Error; one that gave up on its time limit is a TimeoutError (the panel words it in Persian). */
+function readError(error: { message: string }): Error {
+  const e = new Error(error.message);
+  if (/^(TimeoutError|AbortError)\b/.test(error.message)) e.name = "TimeoutError";
+  return e;
 }
 
 /**
@@ -377,9 +389,13 @@ async function retireExpired(c: NonNullable<ReturnType<typeof db>>, now: number)
  * each revokes only the codes that were open when it read the numbers or were stored before its own (created_at, then
  * id), so the newer code survives and the account is never left without one. The older issue, when it reads its code
  * back revoked, or finds a newer open code of the account already stored, settles it itself (the newer issue may not
- * see its row, stored late, or may fail and take its own row back): it reads again, up to SETTLE_READS times; while a
- * newer open code is still there it revokes its own row and throws CodeSupersededError instead of returning a code
- * that does not work (or will not in a moment); when none is left and its own row still works, it returns its code.
+ * see its row, stored late, or may fail and take its own row back): it reads again, a little longer apart each time,
+ * while both are open, for up to SETTLE_MAX_MS — longer than the newer issue can take to fail before its revoke (its
+ * number check, stillFree); a newer open code still there → it revokes its own row and throws CodeSupersededError
+ * instead of returning a code that does not work (or will not in a moment); none left and its own row still works →
+ * it returns its code. A newer issue whose revoke fails later than that keeps its row when no code it was to replace is
+ * still open (the revoke went through after all, or the older issue settled meanwhile): its code is then the account's
+ * only one, and it goes on as issued — so the account is never left without a working code.
  */
 export async function issueCode(
   userId: string,
@@ -456,19 +472,28 @@ export async function issueCode(
     .neq("id", issued.id)
     .or(older)
     .select("redeemed_at, last_used_at");
+  let replacedLive: boolean;
   if (revokeError) {
-    // the new code is taken back, so the account keeps exactly the code it had
-    await takeBack(c, issued.id);
-    throw new Error(revokeError.message);
-  }
-  const replacedLive = wasUsed((replaced ?? []) as Pick<CodeRow, "redeemed_at" | "last_used_at">[]);
+    const left = await stillToReplace(c, userId, issued.id, older, taken.mine);
+    if (!left || left.open) {
+      // the new code is taken back, so the account keeps exactly the code it had
+      await takeBack(c, issued.id);
+      throw new Error(revokeError.message);
+    }
+    // none of them is open any more: the revoke went through after all (its answer was lost), or an older issue for
+    // the account settled meanwhile and revoked its own row — taking this one back now would leave the account without
+    // a code that works. A code that was open when the numbers were read and is revoked now was replaced here, or by
+    // that older issue (which ends what it opened too: ending it twice does no harm)
+    replacedLive = left.replacedLive;
+  } else replacedLive = wasUsed((replaced ?? []) as Pick<CodeRow, "redeemed_at" | "last_used_at">[]);
   // a newer issue for the account at the same moment may already have replaced this code, or stored its own and be
   // about to: then this one is not handed out (it would stop working a moment later)
   let seen = await readBack(c, userId, issued.id);
   if (seen && (!seen.ownOpen || seen.newerOpen)) {
     // settled here, not left to the newer issue: it may not see this row (stored late) or fail and take its own back
-    for (let i = 0; i < SETTLE_READS && seen.ownOpen && seen.newerOpen; i++) {
-      await new Promise((ok) => setTimeout(ok, SETTLE_PAUSE_MS));
+    const since = Date.now();
+    for (let i = 0; seen.ownOpen && seen.newerOpen && Date.now() - since < SETTLE_MAX_MS; i++) {
+      await new Promise((ok) => setTimeout(ok, SETTLE_PAUSES_MS[Math.min(i, SETTLE_PAUSES_MS.length - 1)]));
       seen = (await readBack(c, userId, issued.id)) ?? seen;
     }
     if (seen.ownOpen && seen.newerOpen) {
@@ -482,9 +507,30 @@ export async function issueCode(
   return { code: issued.code, id: issued.id, expiresAt, replacedLive };
 }
 
-/** How many times a superseded issue reads the account's codes again (issueCode), and the pause before each read. */
-const SETTLE_READS = 4;
-const SETTLE_PAUSE_MS = 150;
+/** How long each read of stillFree may take before it gives up. */
+const STILL_FREE_READ_MS = 3000;
+/**
+ * How long an older issue that finds a newer open code waits for that issue's outcome (issueCode): longer than the
+ * newer issue's two stillFree reads can take, the only steps after its insert that end in taking its row back however
+ * this one settles. The pauses between its reads grow to the last one given here.
+ */
+const SETTLE_MAX_MS = 2 * STILL_FREE_READ_MS + 1500;
+const SETTLE_PAUSES_MS = [150, 300, 600, 1000];
+
+/**
+ * After a failed revoke (issueCode): the account's codes it was to replace — open when the numbers were read (`mine`),
+ * or stored before the new row (`older`) — as they are now: whether one is still open, and whether one of those open
+ * then was ever used (`replacedLive`, now that they are revoked). Null when they cannot be read.
+ */
+async function stillToReplace(c: NonNullable<ReturnType<typeof db>>, userId: string, id: string, older: string, mine: string[]): Promise<{ open: boolean; replacedLive: boolean } | null> {
+  const { data, error } = await c.from(CODES).select("id, revoked_at, redeemed_at, last_used_at").eq("user_id", userId).neq("id", id).or(older);
+  if (error) {
+    console.error("[pro] the codes a new one replaces could not be read", error.message);
+    return null;
+  }
+  const rows = (data ?? []) as Pick<CodeRow, "id" | "revoked_at" | "redeemed_at" | "last_used_at">[];
+  return { open: rows.some((r) => !r.revoked_at), replacedLive: wasUsed(rows.filter((r) => mine.includes(r.id))) };
+}
 
 /**
  * The account's codes as an issue reads them back: whether its own row `id` is still open, and whether a newer open

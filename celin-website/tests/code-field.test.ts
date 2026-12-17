@@ -89,8 +89,9 @@ describe("«keep typing» (the first four digits of an older 12-digit code)", ()
     const { accountCopy } = await import("@/content/copy/account");
     expect(accountCopy("fa").membership.issuedText).toBe("کدی را که در پیام‌ها یا پیامک دریافت کرده‌اید، این‌جا وارد کنید.");
     expect(accountCopy("en").membership.issuedText).toBe("Enter the code from your messages or text message here.");
-    expect(commonCopy("fa").proBar.issuedText).toBe("کدی را که در پیام‌ها یا پیامک دریافت کرده‌اید، این‌جا وارد کنید.");
-    expect(commonCopy("en").proBar.issuedText).toBe("Enter the code from your messages or text message here.");
+    // the pro bar has no field of its own, only «ورود با کد»: no «here», and what the code is for
+    expect(commonCopy("fa").proBar.issuedText).toBe("کدی را که در پیام‌ها یا پیامک دریافت کرده‌اید وارد کنید تا قیمت‌ها نمایش داده شود.");
+    expect(commonCopy("en").proBar.issuedText).toBe("Enter the code from your messages or text message to see prices.");
   });
 
   it("says so in one quiet line, in both languages", () => {
@@ -149,7 +150,8 @@ describe("pasting the rest of an older code after «keep typing»", () => {
   it("adds what is pasted to the first group instead of replacing it, as long as it fits", () => {
     expect(pasteInto("6656", "6656", "1228 5418")).toBe("665612285418");
     expect(pasteInto("6656", "6656", "12285418")).toBe("665612285418");
-    expect(pasteInto("6656", "6656", "۱۲۲۸")).toBe("66561228");
+    expect(pasteInto("6656", "6656", "۱۲۲۸ ۵۴")).toBe("6656122854");
+    // four digits that finish the 12: the last group
     expect(pasteInto("66561228", "6656", "5418")).toBe("665612285418");
     // the code it sends at 12 digits, like typing does
     expect(submitsOnChange("6656", pasteInto("6656", "6656", "1228 5418")!)).toBe(true);
@@ -176,6 +178,16 @@ describe("pasting the rest of an older code after «keep typing»", () => {
     // so does any text with a code after a colon or other words around the digits
     expect(pasteInto("3197", "3197", "code: 2680")).toBe("2680");
     expect(pasteInto("3197", "3197", "کد 2680")).toBe("2680");
+  });
+
+  it("four digits on their own replace the first group (the code copied from a message or «Copy code» after a typo), and are sent", () => {
+    expect(pasteInto("3197", "3197", "2680", { start: 4, end: 4 })).toBe("2680");
+    expect(pasteInto("3197", "3197", "2680")).toBe("2680");
+    expect(pasteInto("3197", "3197", "۲۶۸۰", { start: 4, end: 4 })).toBe("2680");
+    expect(pasteInto("3197", "3197", " 2680\n", { start: 4, end: 4 })).toBe("2680");
+    expect(submitsOnChange("3197", pasteInto("3197", "3197", "2680", { start: 4, end: 4 })!)).toBe(true);
+    // also after a fifth digit was typed
+    expect(pasteInto("31971", "3197", "2680", { start: 5, end: 5 })).toBe("2680");
   });
 
   it("a paste over a selection replaces what is selected: select-all, then the code", () => {

@@ -43,14 +43,13 @@ export async function limitedUntil(key: string, windowSeconds: number, max: numb
 }
 
 /**
- * A hit counted with takeSlot() that may be given back (release): when it was taken (this server's clock, just
- * before the hit) and whether a window of the key was running then.
+ * A hit counted with takeSlot() that may be given back (release): the start of the key's window it went into, as the
+ * database wrote it (ms), or null when that is not certain (then it is never given back).
  */
 export interface Slot {
   key: string;
   window: number;
-  at: number;
-  running: boolean;
+  start: number | null;
 }
 
 /** The start (ms) of the key's stored window, null when there is none; undefined when it cannot be read. */
@@ -64,14 +63,30 @@ async function storedStart(key: string): Promise<number | null | undefined> {
   return memory.get(key)?.start ?? null;
 }
 
-/** allow(), keeping what release() needs to give the hit back to the window it went into — never to a later one. */
+/**
+ * How close after the end of the window read before a hit another window may start and still be one the hit did not
+ * open (takeSlot): the time between the hit and the read after it, with room to spare.
+ */
+const SEAM_MS = 5000;
+
+/**
+ * allow(), noting the window the hit went into, so release() gives it back to that window only — never to a later one.
+ * The key's window is read before the hit and after it, and only the database's own times are compared (this server's
+ * clock may be off): the same start before and after — the hit went into that window; none before — the hit's own (or
+ * one opened a moment before it, which it went into too); another start after — the hit's own, unless it starts within
+ * SEAM_MS of the end of the one before: then the hit may have gone into that one in its last moments and the next been
+ * opened before the read, so it is not certain, and nothing is given back.
+ */
 export async function takeSlot(key: string, windowSeconds: number, max: number): Promise<{ allowed: boolean; slot: Slot }> {
-  const start = await storedStart(key);
-  const at = Date.now();
+  const before = await storedStart(key);
   const allowed = await allow(key, windowSeconds, max);
-  // unknown counts as running: then only a window that started before the hit is its own
-  const running = start === undefined || (start !== null && start + windowSeconds * 1000 > at);
-  return { allowed, slot: { key, window: windowSeconds, at, running } };
+  const after = allowed ? await storedStart(key) : undefined;
+  const ms = windowSeconds * 1000;
+  let start: number | null = null;
+  if (typeof after === "number" && before !== undefined) {
+    if (before === null || after === before || after - (before + ms) > SEAM_MS) start = after;
+  }
+  return { allowed, slot: { key, window: windowSeconds, start } };
 }
 
 /** How long a window must still run for the one-step give-back (it cannot move on between the read and the call). */
@@ -79,19 +94,17 @@ const ONE_STEP_MARGIN_MS = 5000;
 
 /**
  * Gives back a slot taken with takeSlot() before an attempt that turned out not to count (a code that worked, or the
- * first group of an older code) — only to the window it went into: the key's window then is the one that was running
- * when the slot was taken (it started no later), or, when none was, the one the hit itself opened (it starts less than
- * a window after). A window that started after a running one ended holds other attempts only, and keeps its count. The
- * stored window is read first; then one step with celin_release_rate_limit (20261215100000_celin_short_codes.sql), so
- * slots given back side by side are never lost, while the window has more than ONE_STEP_MARGIN_MS to run; otherwise
- * (and before that file) written only over the window and count just read (a hit counted meanwhile is never lost) and
- * tried again after a clash. The window's start comes from the database's clock and `at` from this server's: they
- * agree to within milliseconds. Best effort: a hit that cannot be given back stays counted.
+ * first group of an older code) — only while the key's window is still the one the hit went into (the same start, as
+ * the database wrote it; a later window holds other attempts only and keeps its count). The stored window is read
+ * first; then one step with celin_release_rate_limit (20261215100000_celin_short_codes.sql), so slots given back side
+ * by side are never lost, while the window has more than ONE_STEP_MARGIN_MS to run; otherwise (and before that file)
+ * written only over the window and count just read (a hit counted meanwhile is never lost) and tried again after a
+ * clash. Best effort: a hit that cannot be given back stays counted.
  */
 export async function release(slot: Slot): Promise<void> {
-  const { key, at, running } = slot;
+  const { key, start: own } = slot;
+  if (own === null) return;
   const ms = slot.window * 1000;
-  const own = (start: number) => start <= at || (!running && start < at + ms);
   const c = db();
   if (c) {
     let oneStep = true;
@@ -101,8 +114,9 @@ export async function release(slot: Slot): Promise<void> {
       const r = data as { window_start: string; count: number } | null;
       if (!r || r.count <= 0) return;
       const start = Date.parse(r.window_start);
-      // its window is over, or the key is in a later window than the slot's: nothing to give back
-      if (start + ms <= Date.now() || !own(start)) return;
+      // the key is in a later window than the slot's, or the slot's is over: nothing to give back
+      if (start !== own || start + ms <= Date.now()) return;
+      // the margin is far wider than any gap between this server's clock and the database's
       if (oneStep && start + ms - Date.now() > ONE_STEP_MARGIN_MS) {
         const { error: rpcError } = await c.rpc("celin_release_rate_limit", { p_key: key, p_window: slot.window });
         if (!rpcError) return;
@@ -117,5 +131,5 @@ export async function release(slot: Slot): Promise<void> {
     if (!memory.has(key)) return;
   }
   const cur = memory.get(key);
-  if (cur && cur.count > 0 && Date.now() - cur.start <= ms && own(cur.start)) cur.count--;
+  if (cur && cur.count > 0 && cur.start === own && Date.now() - cur.start <= ms) cur.count--;
 }

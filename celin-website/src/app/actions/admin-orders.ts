@@ -5,7 +5,7 @@ import { after } from "next/server";
 import { guard } from "@/lib/admin-action";
 import { requireDb, UserError } from "@/lib/db";
 import { formatPrice } from "@/lib/format";
-import { checkPro, proStillEarned } from "@/lib/members";
+import { checkPro, proStillEarned, type ProCodeSent } from "@/lib/members";
 import { postMessage } from "@/lib/messages";
 import { ACCEPTED_STATUSES, canMove, isOrderStatus, STATUS_LABEL } from "@/lib/order-meta";
 import { getOrder, setOrderStatus } from "@/lib/orders";
@@ -17,6 +17,11 @@ function money(v: unknown): number {
   const n = Math.round(Number(String(v ?? "0").replace(/[,٬\s]/g, "")));
   if (!Number.isFinite(n) || n < 0) throw new UserError("مبلغ باید عددی صفر یا بیشتر (به تومان) باشد.");
   return n;
+}
+
+/** The end of the admin's note when an order made its account Pro: a Pro code went out, or none could be issued. */
+function proCodeNote(sent: ProCodeSent | undefined): string {
+  return sent === "pro" ? " و کد Pro برایش فرستاده شد." : "، اما کد Pro برایش صادر نشد؛ از صفحه‌ی کاربر برایش کد تازه صادر کنید.";
 }
 
 /** Moves an order to a new status, tells the member (inbox, and SMS when enabled) and logs the step. */
@@ -64,7 +69,7 @@ export async function adminSetOrderStatus(input: Record<string, unknown>): Promi
       });
     }
     const proNote = pro?.promoted
-      ? " · حساب این مشتری با این خرید Pro شد و کد Pro برایش فرستاده شد."
+      ? ` · حساب این مشتری با این خرید Pro شد${proCodeNote(pro.sent)}`
       : pro?.error
         ? ` · ${pro.error}`
         : lapsed
@@ -109,6 +114,6 @@ export async function adminUpdateOrder(input: Record<string, unknown>): Promise<
     // a larger amount on an accepted order may take the account over the Pro threshold
     // a smaller discount raises the goods of an accepted order (shipping never counts towards Pro)
     const pro = discount < order.discount && order.user_id && ACCEPTED_STATUSES.includes(order.status) ? await checkPro(order.user_id) : null;
-    return { ok: true, message: pro?.promoted ? "ذخیره شد · حساب این مشتری Pro شد و کد Pro برایش فرستاده شد." : pro?.error ? `ذخیره شد · ${pro.error}` : "ذخیره شد.", total: formatPrice(total, "fa") };
+    return { ok: true, message: pro?.promoted ? `ذخیره شد · حساب این مشتری Pro شد${proCodeNote(pro.sent)}` : pro?.error ? `ذخیره شد · ${pro.error}` : "ذخیره شد.", total: formatPrice(total, "fa") };
   });
 }

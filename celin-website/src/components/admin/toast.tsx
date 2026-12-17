@@ -10,8 +10,10 @@ export function toast(ok: boolean, text: string) {
 }
 
 /**
- * The panel's messages, at the foot of the screen. A manual popover, shown again whenever a message arrives, so it is
- * drawn in the top layer above an open modal dialog (and its blurred backdrop) instead of under it.
+ * The panel's messages, at the foot of the screen. A manual popover, open from the start (an empty strip that lets
+ * clicks through), so its live region is there before any message and screen readers read each one; shown again when a
+ * message arrives while a modal dialog is open, so it is drawn in the top layer above that dialog (and its blurred
+ * backdrop) instead of under it.
  */
 export function Toaster() {
   const [items, setItems] = useState<Toast[]>([]);
@@ -23,9 +25,10 @@ export function Toaster() {
     shown.current = items.length ? items[items.length - 1].id : 0;
     if (!el || typeof el.showPopover !== "function") return;
     try {
-      // shown again, it goes above whatever entered the top layer since (a dialog opened after it)
-      if (el.matches(":popover-open") && (added || !items.length)) el.hidePopover();
-      if (items.length && !el.matches(":popover-open")) el.showPopover();
+      // shown again, it goes above whatever entered the top layer since (a dialog opened after it); with no dialog open it
+      // is left as it is, so its live region stays put
+      if (added && el.matches(":popover-open") && document.querySelector("dialog:modal")) el.hidePopover();
+      if (!el.matches(":popover-open")) el.showPopover();
     } catch {
       // detached, or popovers not supported after all: the messages still show, as a fixed block
     }
@@ -43,7 +46,7 @@ export function Toaster() {
   }, []);
   return (
     // the popover's own browser styles (inset 0, margin auto, a border, a canvas ground) are set back to the panel's;
-    // closed, the browser hides it (no display class outside :popover-open)
+    // closed (until its first effect opens it), the browser hides it (no display class outside :popover-open)
     <div
       ref={ref}
       popover="manual"

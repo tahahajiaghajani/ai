@@ -74,6 +74,7 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
   private counting = false;
   private head = false;
   private trace: string[] = [];
+  private signal: AbortSignal | null = null;
 
   constructor(
     private db: FakeDb,
@@ -180,6 +181,11 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
     this.one = "maybe";
     return this;
   }
+  /** like supabase-js: once the signal fires, the request answers with an error (a held one gives up waiting) */
+  abortSignal(signal: AbortSignal) {
+    this.signal = signal;
+    return this;
+  }
   single() {
     this.one = "single";
     return this;
@@ -269,9 +275,14 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
   }
 
   then<A, B>(ok?: ((v: { data: unknown; error: { message: string; code?: string } | null; count?: number }) => A | PromiseLike<A>) | null, fail?: ((e: unknown) => B | PromiseLike<B>) | null) {
+    const signal = this.signal;
+    const answer = () => (signal?.aborted ? { data: null, error: { message: `${(signal.reason as Error | undefined)?.name ?? "AbortError"}: The operation was aborted`, code: "" } } : this.run());
     const wait = this.db.hold?.({ table: this.name, op: this.op, cols: this.cols, trace: this.trace, values: this.values });
-    if (wait) return wait.then(() => this.run()).then(ok, fail);
-    return Promise.resolve(this.run()).then(ok, fail);
+    if (wait) {
+      const gaveUp = signal ? new Promise<void>((done) => (signal.aborted ? done() : signal.addEventListener("abort", () => done(), { once: true }))) : null;
+      return (gaveUp ? Promise.race([wait, gaveUp]) : wait).then(answer).then(ok, fail);
+    }
+    return Promise.resolve(answer()).then(ok, fail);
   }
 }
 

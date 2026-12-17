@@ -188,8 +188,9 @@ async function deliverCode(user: Pick<Account, "id" | "name" | "phone" | "email"
 
 /**
  * The message, SMS and e-mail of an account that became Pro: it pays the admin's prices from now on. With its new Pro
- * code — or, when another issue at the same moment replaced that code (makePro), with the account's newest open code
- * («کد شما»: a membership code signs a Pro account in at its prices too), or without a code when none is open.
+ * code — or, when none could be issued after another issue at the same moment replaced it (makePro), with the account's
+ * newest open code («کد شما»: a membership code signs a Pro account in at its prices too), or without a code when none
+ * is open.
  * Module-private: callers check the admin session.
  */
 async function deliverProCode(user: Pick<Account, "id" | "name" | "phone" | "email">, issued: { code: string; id: string; kind: "pro" | "member" } | null): Promise<Delivered> {
@@ -305,16 +306,20 @@ export async function goodsBought(userId: string, days: number, after?: string |
   return rows.reduce((sum, r) => sum + Math.max(0, Number(r.subtotal ?? 0) - Number(r.discount ?? 0)), 0);
 }
 
+/** The code the Pro message carried (makePro): a Pro code, the account's membership code (no Pro code could be issued), or none. */
+export type ProCodeSent = "pro" | "member" | "none";
+
 /**
  * Makes an account Pro now (only if it is not already): it pays the admin's prices from then on and gets its own
  * Pro code, which replaces the membership code — nobody is signed out (the code is not marked as used until the
- * member enters it). False when it was Pro already (another change got there first). If the code cannot be
- * issued, Pro is taken back so the account keeps exactly what it had — except when another issue at the same moment
- * replaced it (CodeSupersededError: an approval, «کد تازه», another admin): Pro needs no code, so the account stays
- * Pro, and the member is told with the account's newest open code, a Pro or a membership code (either signs a Pro
- * account in at its prices), or without a code when none is open.
+ * member enters it). Null when it was Pro already (another change got there first), else the code the Pro message
+ * carried (the admin's answer says so). If the code cannot be issued, Pro is taken back so the account keeps exactly
+ * what it had — except when another issue at the same moment replaced it (CodeSupersededError: an approval, «کد تازه»,
+ * another admin): Pro needs no code, so the account stays Pro; a used code this issue had revoked still ends what was
+ * opened with it, as that other issue would have done had it revoked the code itself (issueReplacing); and the account
+ * still gets a Pro code (proCodeAfterAll).
  */
-async function makePro(userId: string, by: "auto" | "admin"): Promise<boolean> {
+async function makePro(userId: string, by: "auto" | "admin"): Promise<ProCodeSent | null> {
   await assertAdmin();
   const c = requireDb();
   const now = new Date().toISOString();
@@ -324,16 +329,16 @@ async function makePro(userId: string, by: "auto" | "admin"): Promise<boolean> {
     throw new Error(error.message);
   }
   const user = ((data ?? []) as Pick<Account, "id" | "name" | "phone" | "email">[])[0];
-  if (!user) return false;
+  if (!user) return null;
   let issued: { code: string; id: string; kind: "pro" | "member" } | null;
   try {
-    issued = { ...(await issueCode(user.id, { kind: "pro", days: null })), kind: "pro" };
+    issued = { ...(await issueReplacing(user.id, { kind: "pro", days: null })), kind: "pro" };
   } catch (e) {
     if (!(e instanceof CodeSupersededError)) {
       await c.from(USERS).update({ pro_at: null, pro_by: "", updated_at: new Date().toISOString() }).eq("id", user.id);
       throw e;
     }
-    issued = await newestOpenCode(user.id);
+    issued = await proCodeAfterAll(user.id);
   }
   try {
     await deliverProCode(user, issued);
@@ -341,7 +346,25 @@ async function makePro(userId: string, by: "auto" | "admin"): Promise<boolean> {
     // the account is Pro and its code exists (the admin can show or resend it); only the message failed
     console.error("[pro] deliver", e);
   }
-  return true;
+  return issued?.kind ?? "none";
+}
+
+/**
+ * makePro's code when another issue at the same moment replaced its Pro code: the account's newest open code if it is a
+ * Pro code (a «کد تازه» that already saw the account as Pro); otherwise — a membership code, which would end with its
+ * expiry while Pro never does, or no code at all — the Pro code is issued once more, as an approval followed by Pro
+ * would have it. If that cannot be issued either, the newest open code, or none (the admin is told no Pro code was
+ * issued).
+ */
+async function proCodeAfterAll(userId: string): Promise<{ code: string; id: string; kind: "pro" | "member" } | null> {
+  const newest = await newestOpenCode(userId);
+  if (newest?.kind === "pro") return newest;
+  try {
+    return { ...(await issueReplacing(userId, { kind: "pro", days: null })), kind: "pro" };
+  } catch (e) {
+    if (!(e instanceof CodeSupersededError)) console.error("[pro] a Pro code issued once more", e);
+    return newestOpenCode(userId);
+  }
 }
 
 /** The account's newest open code, read back (plain) for the member's message; null when none is open or it cannot be read. */
@@ -360,7 +383,7 @@ async function newestOpenCode(userId: string): Promise<{ code: string; id: strin
  * `proThreshold` Toman, it becomes Pro (makePro). Called after the admin accepts an order or raises its amount;
  * never throws (the order change itself has already happened): a failure comes back as `error` for the admin.
  */
-export async function checkPro(userId: string): Promise<{ promoted: boolean; total: number; error?: string }> {
+export async function checkPro(userId: string): Promise<{ promoted: boolean; total: number; sent?: ProCodeSent; error?: string }> {
   await assertAdmin();
   try {
     const s = (await getSettings()).pro;
@@ -369,9 +392,10 @@ export async function checkPro(userId: string): Promise<{ promoted: boolean; tot
     if (!row || row.pro_at) return { promoted: false, total: 0 };
     const total = await goodsBought(userId, s.proDays, row.pro_off_at);
     if (total < s.proThreshold) return { promoted: false, total };
-    const promoted = await makePro(userId, "auto");
-    if (promoted) await notifyTeam(`حساب ${row.name || "بی‌نام"} — ${row.phone} با ${formatPrice(total, "fa")} خرید تأییدشده در ${num(s.proDays, "fa")} روز گذشته Pro شد.\n${env.siteUrl}/admin/users/${userId}`);
-    return { promoted, total };
+    const sent = await makePro(userId, "auto");
+    if (!sent) return { promoted: false, total };
+    await notifyTeam(`حساب ${row.name || "بی‌نام"} — ${row.phone} با ${formatPrice(total, "fa")} خرید تأییدشده در ${num(s.proDays, "fa")} روز گذشته Pro شد.\n${env.siteUrl}/admin/users/${userId}`);
+    return { promoted: true, total, sent };
   } catch (e) {
     console.error("[pro] check", e);
     return { promoted: false, total: 0, error: e instanceof UserError ? e.message : "بررسی Pro انجام نشد؛ جزئیات در لاگ سرور است." };
@@ -398,9 +422,12 @@ export async function proStillEarned(userId: string): Promise<boolean> {
  * Admin: makes an account Pro by hand, or takes Pro back (its code then works as a membership code). Taking it back
  * also restarts the count: only orders placed after that moment can make the account Pro again on their own.
  */
-export async function setMemberPro(userId: string, on: boolean): Promise<{ changed: boolean }> {
+export async function setMemberPro(userId: string, on: boolean): Promise<{ changed: boolean; sent?: ProCodeSent }> {
   await assertAdmin();
-  if (on) return { changed: await makePro(userId, "admin") };
+  if (on) {
+    const sent = await makePro(userId, "admin");
+    return sent ? { changed: true, sent } : { changed: false };
+  }
   const now = new Date().toISOString();
   const { data, error } = await requireDb().from(USERS).update({ pro_at: null, pro_by: "", pro_off_at: now, updated_at: now }).eq("id", userId).not("pro_at", "is", null).select("id");
   if (error) {
@@ -685,9 +712,9 @@ export async function rejectRequest(requestId: string, reply: string): Promise<v
 }
 
 /**
- * issueCode for an admin's renewal or approval: when another issue for the account at the same moment replaced this
- * code (CodeSupersededError, which goes on to the admin), a used code this issue revoked still ends what was opened
- * with it (endCodeAccess), as it would have had this issue gone through.
+ * issueCode for an admin's renewal or approval, and for makePro: when another issue for the account at the same moment
+ * replaced this code (CodeSupersededError, which goes on to the caller), a used code this issue revoked still ends what
+ * was opened with it (endCodeAccess) — the other issue would have ended it, had it revoked that code itself.
  */
 async function issueReplacing(userId: string, opts: Parameters<typeof issueCode>[1]): Promise<Awaited<ReturnType<typeof issueCode>>> {
   try {
