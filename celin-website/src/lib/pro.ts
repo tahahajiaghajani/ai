@@ -404,12 +404,15 @@ async function retireExpired(c: NonNullable<ReturnType<typeof db>>, now: number)
  * lock in the database, some stall is always longer. Then the account has no open code (the admin issues one again).
  * `ifNoneOpen`: issue only while the account has no open code (else CodeSupersededError, nothing stored or revoked).
  * `replacedUse`: the newest use (redeemed_at, last_used_at) of the codes this issue replaced that were ever entered
- * (null: none was) — makePro carries it onto the Pro code (members.ts carryUse); `replacedLive` is whether there is one.
+ * (null: none was) — makePro carries its last use onto the Pro code (members.ts carryUse). `replacedLive`: a code this
+ * issue was to replace was used — one it revoked (replacedUse), or one an older issue for the account revoked first (an
+ * older makePro, which signs nobody out) — so the caller ends what was opened with it. `replacedCarried`: that use only
+ * came with the code before it (carriedUse: the replaced Pro code itself was never entered; the admin is told so).
  */
 export async function issueCode(
   userId: string,
   opts: { days?: number | null; requestId?: string | null; activate?: boolean; kind?: "member" | "pro"; ifNoneOpen?: boolean } = {},
-): Promise<{ code: string; id: string; expiresAt: string | null; replacedLive: boolean; replacedUse: CodeUse | null }> {
+): Promise<{ code: string; id: string; expiresAt: string | null; replacedLive: boolean; replacedCarried: boolean; replacedUse: CodeUse | null }> {
   const c = db();
   if (!c) throw new Error("db_missing");
   const now = new Date();
@@ -481,8 +484,10 @@ export async function issueCode(
     .is("revoked_at", null)
     .neq("id", issued.id)
     .or(older)
-    .select("redeemed_at, last_used_at");
+    .select("id, redeemed_at, last_used_at, created_at");
   let replacedUse: CodeUse | null;
+  let replacedLive: boolean;
+  let replacedCarried: boolean;
   if (revokeError) {
     const left = await stillToReplace(c, userId, issued.id, older, taken.mine);
     if (!left || left.open) {
@@ -495,9 +500,24 @@ export async function issueCode(
     // a code that works. A code that was open when the numbers were read and is revoked now was replaced here, or by
     // that older issue (which ends what it opened too: ending it twice does no harm)
     replacedUse = left.use;
-  } else replacedUse = lastUse((replaced ?? []) as Pick<CodeRow, "redeemed_at" | "last_used_at">[]);
-  const replacedLive = replacedUse !== null;
-  const done = { code: issued.code, id: issued.id, expiresAt, replacedLive, replacedUse };
+    replacedLive = replacedUse !== null;
+    replacedCarried = left.carried;
+  } else {
+    const rows = (replaced ?? []) as Pick<CodeRow, "id" | "redeemed_at" | "last_used_at" | "created_at">[];
+    replacedUse = lastUse(rows);
+    replacedLive = replacedUse !== null;
+    replacedCarried = onlyCarried(rows);
+    if (!replacedLive) {
+      // a code it was to replace that an older issue for the account revoked first (makePro, which signs nobody out and
+      // ends what that code opened only once it finds itself replaced): replaced all the same, so a use of it counts here
+      // too and the admin is told of the sign-out (ending it twice does no harm). Not carried on (replacedUse): the
+      // older issue ends it
+      const other = await revokedAmong(c, taken.mine.filter((id) => !rows.some((r) => r.id === id)));
+      replacedLive = wasUsed(other);
+      replacedCarried = onlyCarried(other);
+    }
+  }
+  const done = { code: issued.code, id: issued.id, expiresAt, replacedLive, replacedCarried, replacedUse };
   // a newer issue for the account at the same moment may already have replaced this code, or stored its own and be
   // about to: then this one is not handed out (it would stop working a moment later)
   let seen = await readBack(c, userId, issued.id);
@@ -516,7 +536,7 @@ export async function issueCode(
     // the codes this issue was to replace were replaced all the same — here or by the newer issue: one of them that was
     // used still ends what was opened with it (members.ts issueReplacing; the newer issue may have ended it too, or may
     // be makePro, which signs nobody out: ending it twice does no harm)
-    throw new CodeSupersededError(replacedLive || (await usedAmong(c, taken.mine)));
+    throw new CodeSupersededError(replacedLive || wasUsed(await revokedAmong(c, taken.mine)));
   }
   return done;
 }
@@ -576,30 +596,32 @@ async function stepAside(c: NonNullable<ReturnType<typeof db>>, userId: string, 
   return false;
 }
 
-/** Whether one of the codes `ids` (open when an issue read the numbers) is revoked now and was ever used; false when they cannot be read (logged). */
-async function usedAmong(c: NonNullable<ReturnType<typeof db>>, ids: string[]): Promise<boolean> {
-  if (!ids.length) return false;
-  const { data, error } = await c.from(CODES).select("id, revoked_at, redeemed_at, last_used_at").in("id", ids);
+/** Those of the codes `ids` (open when an issue read the numbers) that are revoked now; none when they cannot be read (logged). */
+async function revokedAmong(c: NonNullable<ReturnType<typeof db>>, ids: string[]): Promise<Pick<CodeRow, "redeemed_at" | "last_used_at" | "created_at">[]> {
+  if (!ids.length) return [];
+  const { data, error } = await c.from(CODES).select("id, revoked_at, redeemed_at, last_used_at, created_at").in("id", ids);
   if (error) {
     console.error("[pro] the codes an issue replaced could not be read", error.message);
-    return false;
+    return [];
   }
-  return wasUsed(((data ?? []) as Pick<CodeRow, "revoked_at" | "redeemed_at" | "last_used_at">[]).filter((r) => r.revoked_at));
+  return ((data ?? []) as Pick<CodeRow, "revoked_at" | "redeemed_at" | "last_used_at" | "created_at">[]).filter((r) => r.revoked_at);
 }
 
 /**
  * After a failed revoke (issueCode): the account's codes it was to replace — open when the numbers were read (`mine`),
  * or stored before the new row (`older`) — as they are now: whether one is still open, and the newest use of those open
- * then that were ever used (`use`, now that they are revoked). Null when they cannot be read.
+ * then that were ever used (`use`, now that they are revoked; `carried`: only a use carried from the code before them).
+ * Null when they cannot be read.
  */
-async function stillToReplace(c: NonNullable<ReturnType<typeof db>>, userId: string, id: string, older: string, mine: string[]): Promise<{ open: boolean; use: CodeUse | null } | null> {
-  const { data, error } = await c.from(CODES).select("id, revoked_at, redeemed_at, last_used_at").eq("user_id", userId).neq("id", id).or(older);
+async function stillToReplace(c: NonNullable<ReturnType<typeof db>>, userId: string, id: string, older: string, mine: string[]): Promise<{ open: boolean; use: CodeUse | null; carried: boolean } | null> {
+  const { data, error } = await c.from(CODES).select("id, revoked_at, redeemed_at, last_used_at, created_at").eq("user_id", userId).neq("id", id).or(older);
   if (error) {
     console.error("[pro] the codes a new one replaces could not be read", error.message);
     return null;
   }
-  const rows = (data ?? []) as Pick<CodeRow, "id" | "revoked_at" | "redeemed_at" | "last_used_at">[];
-  return { open: rows.some((r) => !r.revoked_at), use: lastUse(rows.filter((r) => mine.includes(r.id))) };
+  const rows = (data ?? []) as Pick<CodeRow, "id" | "revoked_at" | "redeemed_at" | "last_used_at" | "created_at">[];
+  const replaced = rows.filter((r) => mine.includes(r.id));
+  return { open: rows.some((r) => !r.revoked_at), use: lastUse(replaced), carried: onlyCarried(replaced) };
 }
 
 /**
@@ -704,12 +726,19 @@ export function lastUse(rows: Pick<CodeRow, "redeemed_at" | "last_used_at">[]): 
 }
 
 /**
- * Whether a code's use came with the code it replaced (makePro carries a used code's stamps onto the new Pro code,
- * members.ts carryUse) and this code itself was not entered since: its last use is older than the code. The panel says
- * so instead of naming that time as this code's use.
+ * Whether a code's use came with the code it replaced (makePro carries a used code's last use onto the new Pro code as
+ * its last_used_at, never as redeemed_at — members.ts carryUse) and this code itself was not entered since: never
+ * entered (touchCode sets redeemed_at), and its last use is older than the code. Such a code reads as issued, not as an
+ * active membership (codeState); the panel says the member signed in earlier with the code before it.
  */
-export function carriedUse(c: Pick<CodeRow, "last_used_at" | "created_at">): boolean {
-  return Boolean(c.last_used_at) && Date.parse(c.last_used_at!) < Date.parse(c.created_at);
+export function carriedUse(c: Pick<CodeRow, "redeemed_at" | "last_used_at" | "created_at">): boolean {
+  return !c.redeemed_at && Boolean(c.last_used_at) && Date.parse(c.last_used_at!) < Date.parse(c.created_at);
+}
+
+/** Whether these codes were used and every use among them came with a code before them (carriedUse): none was entered itself. */
+export function onlyCarried(rows: Pick<CodeRow, "redeemed_at" | "last_used_at" | "created_at">[]): boolean {
+  const used = rows.filter((r) => r.redeemed_at || r.last_used_at);
+  return used.length > 0 && used.every(carriedUse);
 }
 
 /** Thrown by touchCode when the code was revoked (or replaced) between the lookup and its use. */

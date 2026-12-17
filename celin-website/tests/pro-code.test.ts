@@ -705,7 +705,12 @@ describe("two issues for one account at the same moment", () => {
     expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
     expect(other.value).toMatchObject({ code: "6040", pro: true });
     expect((u as Record<string, unknown>).pro_at).not.toBeNull();
-    expect(open(u.id).map((r) => [r.hint, r.kind])).toEqual([["40", "pro"]]);
+    const live = open(u.id);
+    expect(live.map((r) => [r.hint, r.kind])).toEqual([["40", "pro"]]);
+    // the Pro message carries the Pro code «کد تازه» has just sent, and says so
+    const msg = (fake.table("celin_messages") as { user_id: string; title_fa: string; body_fa: string }[]).find((m) => m.user_id === u.id && m.title_fa === "حساب شما Pro شد")!;
+    expect(msg.body_fa).toContain(`کد Pro شما: {{pro-code:${live[0].id}}}\nاین همان کدی است که همین الان برایتان فرستاده شد`);
+    expect(msg.body_fa).not.toContain("کد عضویت قبلی دیگر کار نمی‌کند");
   });
 
   it("Pro whose issue revoked the used code just before «کد تازه» replaced it: what that code opened ends, as «کد تازه» would have ended it", async () => {
@@ -753,16 +758,19 @@ describe("two issues for one account at the same moment", () => {
     stillOpen(u);
     const [proCode] = open(u.id);
     expect([proCode.hint, proCode.kind]).toEqual(["30", "pro"]);
-    // the use it carries is the replaced code's, older than the Pro code itself
-    expect([proCode.redeemed_at, proCode.last_used_at]).toEqual([used.redeemed_at, used.last_used_at]);
+    // the use it carries is the replaced code's last use, older than the Pro code itself — never as an entry of it
+    // (redeemed_at): the Pro code reads as issued, not as a membership someone entered
+    expect([proCode.redeemed_at, proCode.last_used_at]).toEqual([null, used.last_used_at]);
+    expect(pro.codeState(proCode as { expires_at: null; redeemed_at: null; revoked_at: null })).toBe("issued");
     // the panel does not say the Pro code was entered: its use came with the code before
-    expect(pro.carriedUse(proCode as { last_used_at: string; created_at: string })).toBe(true);
-    expect((await listMembers())!.find((m) => m.id === u.id)!.pro).toMatchObject({ state: "active", carried: true });
+    expect(pro.carriedUse(proCode as { redeemed_at: null; last_used_at: string; created_at: string })).toBe(true);
+    expect((await listMembers())!.find((m) => m.id === u.id)!.pro).toMatchObject({ state: "issued", carried: true });
     expect(pro.carriedUse((await listCodes())!.find((c) => c.id === proCode.id)!)).toBe(true);
-    expect(await issueForMember(u.id)).toMatchObject({ code: "6040", pro: true, ended: true, passwordCleared: true });
+    expect(await issueForMember(u.id)).toMatchObject({ code: "6040", pro: true, ended: true, carried: true, passwordCleared: true });
     ended(u);
-    // a code entered for real is no longer «with the code before»
-    expect(pro.carriedUse({ last_used_at: new Date().toISOString(), created_at: proCode.created_at as string })).toBe(false);
+    // a code entered for real (touchCode writes both stamps) is no longer «with the code before»
+    const now = new Date().toISOString();
+    expect(pro.carriedUse({ redeemed_at: now, last_used_at: now, created_at: proCode.created_at as string })).toBe(false);
   });
 
   it("Pro, then «باطل کردن» of the Pro code, or an approval: what the replaced used code opened ends", async () => {
@@ -772,7 +780,7 @@ describe("two issues for one account at the same moment", () => {
     draws("5930");
     await setMemberPro(a.u.id, true);
     stillOpen(a.u);
-    expect(await revokeMemberCode(open(a.u.id)[0].id as string)).toEqual({ ended: true, passwordCleared: true, pro: true });
+    expect(await revokeMemberCode(open(a.u.id)[0].id as string)).toEqual({ ended: true, passwordCleared: true, pro: true, carried: true, already: false });
     ended(a.u);
     const b = leaked("09121110328", "3456");
     draws("6040", "7150");
@@ -831,6 +839,168 @@ describe("two issues for one account at the same moment", () => {
     ended(u);
   });
 
+  it("Pro, then «برداشتن Pro»: the carried use is no membership — no prices until the code is entered, for a lapsed member either — and «کد تازه» still ends what the used code opened", async () => {
+    await asAdmin();
+    const { issueForMember, listMembers, setMemberPro } = await import("@/lib/members");
+    const { u } = leaked("09121110334");
+    expect(await pro.proStatus(u.id)).toMatchObject({ active: true, level: "member" });
+    draws("5930", "6040");
+    await setMemberPro(u.id, true);
+    expect(await setMemberPro(u.id, false)).toEqual({ changed: true });
+    // the Pro code now works as a membership code — once entered: the session the used code opened (never the Pro
+    // code) sees no prices, and the panel shows no membership
+    expect(await pro.proStatus(u.id)).toMatchObject({ active: false, level: null, issued: true, expiresAt: null });
+    expect((await listMembers())!.find((m) => m.id === u.id)).toMatchObject({ level: null, pro: { state: "issued", carried: true } });
+    stillOpen(u);
+    expect(await issueForMember(u.id, 30)).toMatchObject({ code: "6040", pro: false, ended: true, carried: true, passwordCleared: true });
+    ended(u);
+    // a member whose code had expired gets no membership back from it either
+    fake.columns.celin_users = [...USERS_COLS, "pro_at", "pro_by", "pro_off_at"];
+    const v = member("09121110335", { pro_at: null, pro_by: "", pro_off_at: null });
+    stored("3456", { user_id: v.id, redeemed_at: ago(60), last_used_at: ago(40), expires_at: ago(5), created_at: ago(90) });
+    expect(await pro.proStatus(v.id)).toMatchObject({ active: false, level: null });
+    draws("7150");
+    await setMemberPro(v.id, true);
+    await setMemberPro(v.id, false);
+    expect(await pro.proStatus(v.id)).toMatchObject({ active: false, level: null, issued: true });
+    // entering the code is what makes it a membership
+    const { enterCode } = await import("@/app/actions/account");
+    expect(await enterCode({ code: "7150", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+    expect(await pro.proStatus(v.id)).toMatchObject({ active: true, level: "member", expiresAt: null });
+    expect(pro.carriedUse(open(v.id)[0] as { redeemed_at: string; last_used_at: string; created_at: string })).toBe(false);
+  });
+
+  it("the admin's answers say a replaced or revoked Pro code was not entered, only the code before it", async () => {
+    await asAdmin();
+    const { setMemberPro } = await import("@/lib/members");
+    const { adminIssueCode, adminRevokeCode } = await import("@/app/actions/admin-members");
+    const a = leaked("09121110336");
+    draws("5930", "6040");
+    await setMemberPro(a.u.id, true);
+    const issued = await adminIssueCode({ userId: a.u.id });
+    expect(issued).toMatchObject({ ok: true, code: "6040" });
+    const note = (issued as { note: string }).note;
+    expect(note).toContain(" عضو کد قبلی را وارد نکرده بود، اما پیش‌تر با کد پیش از آن وارد شده بود؛ از همه‌ی دستگاه‌ها خارج شد و رمزی که با کد ساخته بود پاک شد.");
+    expect(note).not.toContain("که استفاده شده بود");
+    ended(a.u);
+    const b = leaked("09121110337", "3456");
+    draws("7150");
+    await setMemberPro(b.u.id, true);
+    expect(await adminRevokeCode({ id: open(b.u.id)[0].id })).toEqual({
+      ok: true,
+      message: "کد باطل شد؛ این حساب Pro است و قیمت عمده را همچنان می‌بیند (برای پایان Pro، «برداشتن Pro»). عضو این کد را وارد نکرده بود، اما پیش‌تر با کد قبلی وارد شده بود؛ از همه‌ی دستگاه‌ها خارج شد و رمزی که با کد ساخته بود پاک شد.",
+    });
+    ended(b.u);
+    // the user page says only what is known: the code was not entered, the member signed in earlier with the one before
+    // (not that this sign-in still holds: the member may have signed out since)
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const page = readFileSync(path.resolve(__dirname, "../src/app/(fa)/admin/(panel)/users/[id]/page.tsx"), "utf8");
+    expect(page).toContain('{m.pro.state === "issued" && <Row label="وضعیت">{m.pro.carried ? "عضو این کد را هنوز وارد نکرده است؛ پیش‌تر با کد قبلی وارد شده بود." : "عضو هنوز کد را وارد نکرده است."}</Row>}');
+    expect(page).not.toContain("برقرار است");
+  });
+
+  it("«باطل کردن» of the used code a Pro upgrade replaced — a page loaded before it, or at that very moment — still ends what it opened, and says so", async () => {
+    await asAdmin();
+    const { listMembers, revokeMemberCode, setMemberPro } = await import("@/lib/members");
+    const { adminRevokeCode } = await import("@/app/actions/admin-members");
+    // a page loaded before the upgrade
+    const a = leaked("09121110338");
+    draws("5930");
+    await setMemberPro(a.u.id, true);
+    stillOpen(a.u);
+    expect(await adminRevokeCode({ id: a.used.id })).toEqual({
+      ok: true,
+      message: "این کد پیش‌تر جایش را به کد Pro داده بود؛ چون استفاده شده بود، عضو حالا از همه‌ی دستگاه‌ها خارج شد و رمزی که با کد ساخته بود پاک شد. این حساب Pro است و قیمت عمده را همچنان می‌بیند (برای پایان Pro، «برداشتن Pro»).",
+    });
+    ended(a.u);
+    // the use the Pro code carried is over: the panel no longer says the member signed in with the code before
+    expect(open(a.u.id).map((r) => [r.hint, r.last_used_at])).toEqual([["30", null]]);
+    expect((await listMembers())!.find((m) => m.id === a.u.id)!.pro).toMatchObject({ state: "issued", carried: false });
+    // the member had entered the Pro code since (on another device), which overwrote the carried use
+    const b = leaked("09121110339", "3456");
+    draws("6040");
+    await setMemberPro(b.u.id, true);
+    h.jar = new FakeJar();
+    const { enterCode } = await import("@/app/actions/account");
+    expect(await enterCode({ code: "6040", lang: "en" })).toMatchObject({ ok: true, signedIn: true });
+    stillOpen(b.u);
+    expect(await revokeMemberCode(b.used.id as string)).toEqual({ ended: true, passwordCleared: true, pro: true, carried: false, already: true });
+    ended(b.u);
+    // at the very moment of the upgrade: after its revoke of the used code, before it wrote that use onto the Pro code
+    const c = leaked("09121110340", "4567");
+    draws("7150");
+    let revoked: Promise<unknown> | null = null;
+    fake.hold = (q) => {
+      if (revoked || q.table !== "celin_pro_codes" || q.op !== "select" || q.cols !== "id, created_at, revoked_at") return undefined;
+      revoked = revokeMemberCode(c.used.id as string);
+      return revoked.then(() => undefined);
+    };
+    expect(await setMemberPro(c.u.id, true)).toEqual({ changed: true, sent: "pro" });
+    expect(await revoked!).toEqual({ ended: true, passwordCleared: true, pro: true, carried: false, already: true });
+    ended(c.u);
+  });
+
+  it("«باطل کردن» of a code already replaced in any other way changes nothing, and says so", async () => {
+    await asAdmin();
+    const { issueForMember } = await import("@/lib/members");
+    const { adminRevokeCode } = await import("@/app/actions/admin-members");
+    const { u, used } = leaked("09121110341");
+    draws("5930");
+    expect(await issueForMember(u.id, 30)).toMatchObject({ ended: true, carried: false });
+    ended(u);
+    expect(await adminRevokeCode({ id: used.id })).toEqual({ ok: true, message: "این کد پیش‌تر باطل شده بود یا جایش را به کد تازه‌تری داده بود؛ چیزی تغییر نکرد." });
+    ended(u);
+    expect(inbox(u.id).filter((m) => /باطل شد|پایان یافت/.test(m.title_fa))).toEqual([]);
+  });
+
+  it("an issue that a Pro upgrade replaces at the same moment ends the carried use it signed out for: the Pro code then says it was not entered, and the next «کد تازه» signs nobody out again", async () => {
+    await asAdmin();
+    const { issueForMember, listMembers, setMemberPro } = await import("@/lib/members");
+    const { u } = leaked("09121110342");
+    draws("5930", "6040", "7150");
+    // «کد تازه» stores its code; the Pro upgrade runs to its end (it revokes the used code, signs nobody out and carries
+    // the use onto its Pro code) before «کد تازه» revokes anything
+    const other = holdFirstRevoke(() => setMemberPro(u.id, true));
+    await expect(issueForMember(u.id, 30)).rejects.toMatchObject({ name: "CodeSupersededError", replacedLive: true });
+    expect(other.value).toEqual({ changed: true, sent: "pro" });
+    ended(u);
+    expect(open(u.id).map((r) => [r.hint, r.kind, r.last_used_at])).toEqual([["40", "pro", null]]);
+    expect((await listMembers())!.find((m) => m.id === u.id)!.pro).toMatchObject({ state: "issued", carried: false });
+    expect(await issueForMember(u.id)).toMatchObject({ code: "7150", ended: false });
+    ended(u);
+  });
+
+  it("«کد تازه» newer than a Pro upgrade that revoked the used code first: «کد تازه» wins and says the member was signed out", async () => {
+    await asAdmin();
+    const { setMemberPro } = await import("@/lib/members");
+    const { adminIssueCode } = await import("@/app/actions/admin-members");
+    const { u, used } = leaked("09121110343");
+    draws("5930", "6040");
+    // makePro stores its Pro code first; «کد تازه» reads the numbers (the used code still open) and stores its own; then
+    // makePro revokes the used code, and «کد تازه» revokes what is left (makePro's code, never used)
+    let renewal: Promise<unknown> | null = null;
+    let atNewerRevoke!: () => void;
+    const newerAtRevoke = new Promise<void>((ok) => (atNewerRevoke = ok));
+    fake.hold = (q) => {
+      if (q.table !== "celin_pro_codes" || q.op !== "update" || !(q.values as Record<string, unknown>)?.revoked_at || !q.trace.some((t) => t.startsWith("or."))) return undefined;
+      if (!renewal) {
+        renewal = adminIssueCode({ userId: u.id });
+        return newerAtRevoke;
+      }
+      atNewerRevoke();
+      return new Promise((ok) => setTimeout(ok, 5));
+    };
+    expect(await setMemberPro(u.id, true)).toEqual({ changed: true, sent: "pro" });
+    const r = (await renewal!) as { ok: boolean; code: string; note: string };
+    expect(r).toMatchObject({ ok: true, code: "6040" });
+    expect(r.note).toContain(" کد قبلی (که استفاده شده بود) باطل شد و عضو از همه‌ی دستگاه‌ها خارج شد؛ رمزی هم که با آن کد ساخته شده بود پاک شد.");
+    expect(used.revoked_at).not.toBeNull();
+    // ended by «کد تازه» and once more by the Pro upgrade, which found itself replaced (twice does no harm)
+    ended(u, 2);
+    expect(open(u.id).map((r) => [r.hint, r.kind])).toEqual([["40", "pro"]]);
+  });
+
   it("an older issue that steps aside just as the newer one takes its row back reopens its own code: the account is not left without one", async () => {
     const u = member("09121110332");
     const old = stored("2345", { user_id: u.id, redeemed_at: ago(3), created_at: ago(30) });
@@ -852,7 +1022,7 @@ describe("two issues for one account at the same moment", () => {
           return newerLooked;
         }
         // …while the newer issue, whose revoke failed that very moment, reads the older row still open…
-        if (q.op === "select" && q.cols === "id, revoked_at, redeemed_at, last_used_at" && q.trace.some((t) => t.startsWith("or."))) {
+        if (q.op === "select" && q.cols === "id, revoked_at, redeemed_at, last_used_at, created_at" && q.trace.some((t) => t.startsWith("or."))) {
           setTimeout(looked, 0);
           return Promise.resolve();
         }

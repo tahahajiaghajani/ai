@@ -17,6 +17,7 @@ import {
   setMemberRole,
   updateMember,
   type Delivered,
+  type Revoked,
 } from "@/lib/members";
 import { CodeSupersededError } from "@/lib/pro";
 import { text, type Result } from "@/lib/action";
@@ -142,9 +143,27 @@ export async function adminIssueCode(input: Record<string, unknown>): Promise<Re
     const { r } = done;
     refresh();
     const d = deliveredNote(r.delivered);
-    const ended = r.ended ? ` کد قبلی (که استفاده شده بود) باطل شد و عضو از همه‌ی دستگاه‌ها خارج شد${r.passwordCleared ? "؛ رمزی هم که با آن کد ساخته شده بود پاک شد" : ""}.` : "";
+    // a replaced Pro code that only carried the use of the code before it was never entered itself (carriedUse)
+    const ended = !r.ended
+      ? ""
+      : r.carried
+        ? ` عضو کد قبلی را وارد نکرده بود، اما پیش‌تر با کد پیش از آن وارد شده بود؛ از همه‌ی دستگاه‌ها خارج شد${r.passwordCleared ? " و رمزی که با کد ساخته بود پاک شد" : ""}.`
+        : ` کد قبلی (که استفاده شده بود) باطل شد و عضو از همه‌ی دستگاه‌ها خارج شد${r.passwordCleared ? "؛ رمزی هم که با آن کد ساخته شده بود پاک شد" : ""}.`;
     return { ok: true, message: r.pro ? "کد Pro تازه صادر شد (کدهای قبلی این حساب باطل شدند)." : "کد عضویت تازه صادر شد (کدهای قبلی این حساب باطل شدند).", code: r.code, note: `${d.note}${ended}`, warn: d.warn };
   });
+}
+
+/** The admin's answer to «باطل کردن» (revokeMemberCode). */
+function revokedMessage(r: Revoked): string {
+  const pw = r.passwordCleared ? (r.carried || r.already ? " و رمزی که با کد ساخته بود پاک شد" : " و رمزی که با این کد ساخته بود پاک شد") : "";
+  const proNote = "این حساب Pro است و قیمت عمده را همچنان می‌بیند (برای پایان Pro، «برداشتن Pro»).";
+  if (r.already) {
+    // a page loaded before the code was replaced: only a Pro upgrade's replacement left what it opened open
+    if (!r.ended) return "این کد پیش‌تر باطل شده بود یا جایش را به کد تازه‌تری داده بود؛ چیزی تغییر نکرد.";
+    return `این کد پیش‌تر جایش را به کد Pro داده بود؛ چون استفاده شده بود، عضو حالا از همه‌ی دستگاه‌ها خارج شد${pw}.${r.pro ? ` ${proNote}` : ""}`;
+  }
+  const extra = !r.ended ? "" : r.carried ? ` عضو این کد را وارد نکرده بود، اما پیش‌تر با کد قبلی وارد شده بود؛ از همه‌ی دستگاه‌ها خارج شد${pw}.` : ` عضو از همه‌ی دستگاه‌ها خارج شد${pw}.`;
+  return r.pro ? `کد باطل شد؛ ${proNote}${extra}` : `کد باطل شد؛ قیمت‌ها برای این حساب دیگر نمایش داده نمی‌شود.${extra}`;
 }
 
 export async function adminRevealCode(input: Record<string, unknown>): Promise<Result<{ code: string }>> {
@@ -155,8 +174,7 @@ export async function adminRevokeCode(input: Record<string, unknown>): Promise<R
   return guard(async () => {
     const r = await revokeMemberCode(text(input.id, 40));
     refresh();
-    const extra = r.ended ? ` عضو از همه‌ی دستگاه‌ها خارج شد${r.passwordCleared ? " و رمزی که با این کد ساخته بود پاک شد" : ""}.` : "";
-    return { ok: true, message: r.pro ? `کد باطل شد؛ این حساب Pro است و قیمت عمده را همچنان می‌بیند (برای پایان Pro، «برداشتن Pro»).${extra}` : `کد باطل شد؛ قیمت‌ها برای این حساب دیگر نمایش داده نمی‌شود.${extra}` };
+    return { ok: true, message: revokedMessage(r) };
   });
 }
 

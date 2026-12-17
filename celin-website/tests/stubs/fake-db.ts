@@ -1,6 +1,6 @@
 /**
  * A tiny in-memory stand-in for the Supabase client: enough of the query builder (select / insert / update /
- * delete with eq, neq, is, in, lt, gte, contains, or(…) with eq/neq/lt/lte/gt/gte/in/is, quoted values and nested
+ * delete with eq, neq, is, not … is, in, lt, gte, contains, or(…) with eq/neq/lt/lte/gt/gte/in/is, quoted values and nested
  * and(…), order (one or more columns), limit, range, maybeSingle, single, select-after-write, upsert), optional unique
  * indexes, column defaults, `on delete cascade`, a hook that holds a request back (to play two requests in a chosen
  * order) and rpc for the server code under test. Unknown columns in a
@@ -151,6 +151,13 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string; co
   is(col: string, v: unknown) {
     this.trace.push(`is.${col}.${v}`);
     this.filters.push((r) => (r[col] ?? null) === v);
+    return this;
+  }
+  /** not(col, "is", null): the column is set (the only negation the code under test uses) */
+  not(col: string, op: string, v: unknown) {
+    if (op !== "is") throw new Error(`fake-db: not.${op} is not supported`);
+    this.trace.push(`not.${col}.is.${v}`);
+    this.filters.push((r) => (r[col] ?? null) !== v);
     return this;
   }
   in(col: string, vs: unknown[]) {

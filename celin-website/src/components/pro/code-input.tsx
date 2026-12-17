@@ -131,8 +131,8 @@ export function CodeInput({
   }
 
   // what the input holds after a change. One change that put four digits or more in at once — a keyboard's suggestion or
-  // clipboard chip, SMS one-time-code autofill — is read like a paste of them during «keep typing» (insertInto): a code
-  // of now replaces the first group instead of being added to it
+  // clipboard chip, SMS one-time-code autofill — is read like a paste of them (insertInto): a code of now replaces the
+  // digits there (a wrong code, the first group during «keep typing») instead of being added to them
   function input(raw: string) {
     change(insertInto(valueRef.current, moreFor, raw) ?? raw);
   }

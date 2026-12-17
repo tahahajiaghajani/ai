@@ -362,14 +362,17 @@ async function makePro(userId: string, by: "auto" | "admin"): Promise<ProCodeSen
 
 /**
  * A used code that makePro's Pro code replaced: nobody is signed out by a Pro upgrade, so the Pro code carries that use
- * (its redeemed_at / last_used_at; the panel says it came with the code before, carriedUse) — «کد تازه», «باطل کردن» or
- * an approval that later replaces or revokes it then ends what the used code opened, as they would have before. Written
- * only while the Pro code is still open: replaced or revoked meanwhile (whoever did it may not have seen a use), or not
- * written at all, what the used code opened ends now instead (endCodeAccess). Never throws (logged).
+ * — its last use, as last_used_at only: redeemed_at stays empty, so the Pro code still reads as issued (codeState), never
+ * as a membership someone entered (a session that never had the Pro code gets no members' prices from it once Pro is
+ * taken back); the panel says the member signed in earlier with the code before it (carriedUse). «کد تازه», «باطل
+ * کردن» or an approval that later replaces or revokes it then ends what the used code opened, as they would have before.
+ * Written only while the Pro code is still open and not entered: replaced or revoked meanwhile (whoever did it may not
+ * have seen a use), or not written at all, what the used code opened ends now instead (endCodeAccess). Never throws
+ * (logged).
  */
 async function carryUse(userId: string, issued: { id: string; replacedUse: CodeUse | null }): Promise<void> {
   if (!issued.replacedUse) return;
-  const { data, error } = await requireDb().from(CODES).update(issued.replacedUse).eq("id", issued.id).is("revoked_at", null).select("id");
+  const { data, error } = await requireDb().from(CODES).update({ last_used_at: issued.replacedUse.last_used_at }).eq("id", issued.id).is("revoked_at", null).is("redeemed_at", null).select("id");
   if (!error && (data as unknown[] | null)?.length) return;
   if (error) console.error("[pro] the Pro code could not carry the replaced code's use", error.message);
   try {
@@ -381,7 +384,8 @@ async function carryUse(userId: string, issued: { id: string; replacedUse: CodeU
 
 /**
  * makePro's code when another issue at the same moment replaced its Pro code. The account's newest open code: a Pro
- * code (a «کد تازه» that already saw the account as Pro) is the Pro code; a membership code that has not expired — the
+ * code (a «کد تازه» that already saw the account as Pro, and has just shown and sent it: `kept`) is the Pro code; a
+ * membership code that has not expired — the
  * code an approval or «کد تازه» has just shown and sent — becomes the Pro code in place (kind 'pro', no expiry: Pro
  * never ends with a date), keeping its number, so the code that was shown keeps working; only when no code is open
  * (or the newest has expired) is a Pro code issued once more (and only while none is open: ifNoneOpen). If none can be
@@ -391,7 +395,8 @@ async function proCodeAfterAll(userId: string): Promise<ProCode | null> {
   const c = requireDb();
   for (let attempt = 0; attempt < 4; attempt++) {
     const newest = await newestOpenCode(userId);
-    if (newest?.kind === "pro") return newest;
+    // the Pro code a «کد تازه» that already saw the account as Pro has just shown and sent
+    if (newest?.kind === "pro") return { ...newest, kept: true };
     if (newest && codeState(newest) !== "expired") {
       const { data, error } = await c.from(CODES).update({ kind: "pro", expires_at: null }).eq("id", newest.id).is("revoked_at", null).select("id");
       if (error) {
@@ -488,7 +493,8 @@ export async function setMemberPro(userId: string, on: boolean): Promise<{ chang
 
 /**
  * What was opened with a code ends with it: every session of the account (session_version) and a password
- * the member set from a code session (password_from_code). Called when a used code is revoked or replaced.
+ * the member set from a code session (password_from_code). Called when a used code is revoked or replaced. A use an
+ * open code of the account carries (clearCarried) is over then too.
  */
 async function endCodeAccess(userId: string): Promise<{ passwordCleared: boolean }> {
   const c = requireDb();
@@ -498,12 +504,36 @@ async function endCodeAccess(userId: string): Promise<{ passwordCleared: boolean
   const u = row.data as { session_version: number; password_from_code?: boolean } | null;
   if (!u) return { passwordCleared: false };
   const clear = u.password_from_code === true;
+  const at = new Date().toISOString();
   const { error } = await c
     .from(USERS)
-    .update({ session_version: u.session_version + 1, updated_at: new Date().toISOString(), ...(clear ? { password_hash: null, password_from_code: false } : {}) })
+    .update({ session_version: u.session_version + 1, updated_at: at, ...(clear ? { password_hash: null, password_from_code: false } : {}) })
     .eq("id", userId);
   if (error) throw new Error(error.message);
+  await clearCarried(userId, at);
   return { passwordCleared: clear };
+}
+
+/**
+ * Once every session of an account has ended (endCodeAccess at `endedAt`): a use an open code of it carries (carriedUse
+ * — a Pro upgrade moved an earlier code's use there) is over too, so the stamp goes — the panel then says the code was
+ * not entered, and a later «کد تازه» or «باطل کردن» does not sign the member out once more for it. Only a stamp older
+ * than that sign-out, and only while it is still the one read (an entry meanwhile writes its own). A stamp makePro writes
+ * a moment after this (it was storing its Pro code just then) stays: the next «کد تازه» then signs out once more, which
+ * does no harm. Never throws (logged): the sign-out has happened.
+ */
+async function clearCarried(userId: string, endedAt: string): Promise<void> {
+  const c = requireDb();
+  const { data, error } = await c.from(CODES).select("id, created_at, redeemed_at, last_used_at").eq("user_id", userId).is("revoked_at", null);
+  if (error) {
+    console.error("[pro] the account's codes could not be read after a sign-out", error.message);
+    return;
+  }
+  for (const r of (data ?? []) as Pick<CodeRow, "id" | "created_at" | "redeemed_at" | "last_used_at">[]) {
+    if (!carriedUse(r) || Date.parse(r.last_used_at!) >= Date.parse(endedAt)) continue;
+    const { error: e } = await c.from(CODES).update({ last_used_at: null }).eq("id", r.id).is("redeemed_at", null).eq("last_used_at", r.last_used_at!);
+    if (e) console.error("[pro] a carried use could not be cleared", e.message);
+  }
 }
 
 export interface CreateMemberInput {
@@ -775,8 +805,12 @@ async function issueReplacing(userId: string, opts: Parameters<typeof issueCode>
   }
 }
 
-/** Issues (or re-issues) a code for an account directly, without a request. */
-export async function issueForMember(userId: string, daysInput?: unknown): Promise<{ code: string; delivered: Delivered; ended: boolean; passwordCleared: boolean; pro: boolean }> {
+/**
+ * Issues (or re-issues) a code for an account directly, without a request. `ended`: the replaced code was used and what
+ * it opened ended; `carried`: that use was only carried by it (a Pro code never entered, carriedUse — the member had
+ * signed in with the code before it).
+ */
+export async function issueForMember(userId: string, daysInput?: unknown): Promise<{ code: string; delivered: Delivered; ended: boolean; carried: boolean; passwordCleared: boolean; pro: boolean }> {
   await assertAdmin();
   const c = requireDb();
   const { data, error } = await c.from(USERS).select("id, name, phone, email").eq("id", userId).maybeSingle();
@@ -793,7 +827,7 @@ export async function issueForMember(userId: string, daysInput?: unknown): Promi
   // an open request of this member is answered by this code
   await c.from(REQUESTS).update({ status: "approved", decided_at: new Date().toISOString() }).eq("user_id", user.id).eq("status", "pending");
   const delivered = await deliverCode(user, issued, pro ? "pro-new" : "admin");
-  return { code: issued.code, delivered, ended: issued.replacedLive, passwordCleared, pro };
+  return { code: issued.code, delivered, ended: issued.replacedLive, carried: issued.replacedLive && issued.replacedCarried, passwordCleared, pro };
 }
 
 export async function listCodes(): Promise<CodeListRow[] | null> {
@@ -825,19 +859,33 @@ export async function revealMemberCode(codeId: string): Promise<string> {
   return code;
 }
 
+/** What «باطل کردن» did (the admin's answer words it). */
+export interface Revoked {
+  /** the code was used: every session of the account ended (and a code-made password went: passwordCleared) */
+  ended: boolean;
+  passwordCleared: boolean;
+  /** the account is Pro (it keeps its prices without a code) */
+  pro: boolean;
+  /** its use was only carried (a Pro code never entered, carriedUse: the member had signed in with the code before it) */
+  carried: boolean;
+  /** it was no longer open (replaced or revoked before — a page loaded earlier, or at that very moment): nothing revoked */
+  already: boolean;
+}
+
 /**
  * Revokes a code. If it was in use, every session of the account ends and a password set from a code
- * session is removed (whoever had the code loses the account too); the member gets an inbox note.
+ * session is removed (whoever had the code loses the account too); the member gets an inbox note. A code that is no
+ * longer open is not revoked again (revokedBefore).
  */
-export async function revokeMemberCode(codeId: string): Promise<{ ended: boolean; passwordCleared: boolean; pro: boolean }> {
+export async function revokeMemberCode(codeId: string): Promise<Revoked> {
   await assertAdmin();
   const c = requireDb();
   // the returned row is the one after the update: a use of the code that got in before it shows in
   // redeemed_at / last_used_at, and one that comes after it is refused (touchCode needs revoked_at null)
-  const { data, error } = await c.from(CODES).update({ revoked_at: new Date().toISOString() }).eq("id", codeId).is("revoked_at", null).select("user_id, redeemed_at, last_used_at, expires_at").maybeSingle();
+  const { data, error } = await c.from(CODES).update({ revoked_at: new Date().toISOString() }).eq("id", codeId).is("revoked_at", null).select("user_id, redeemed_at, last_used_at, expires_at, created_at").maybeSingle();
   if (error) throw new Error(error.message);
-  const row = data as { user_id: string; redeemed_at: string | null; last_used_at: string | null; expires_at: string | null } | null;
-  if (!row) return { ended: false, passwordCleared: false, pro: false };
+  const row = data as { user_id: string; redeemed_at: string | null; last_used_at: string | null; expires_at: string | null; created_at: string } | null;
+  if (!row) return revokedBefore(codeId);
   const used = wasUsed([row]);
   const { passwordCleared } = used ? await endCodeAccess(row.user_id) : { passwordCleared: false };
   // a Pro account keeps its prices without a code (only «برداشتن Pro» ends Pro)
@@ -861,7 +909,38 @@ export async function revokeMemberCode(codeId: string): Promise<{ ended: boolean
       link: "/account/pro",
     });
   }
-  return { ended: used, passwordCleared, pro };
+  return { ended: used, passwordCleared, pro, carried: carriedUse(row), already: false };
+}
+
+/**
+ * «باطل کردن» of a code that is no longer open (a page loaded before it was replaced or revoked, or a revoke at the
+ * very moment of a Pro upgrade): nothing is revoked, and the member gets no note. Every replacement or revoke of a used
+ * code ended what it opened — except a Pro upgrade's, which signs nobody out: a used code it replaced has what it opened
+ * open still, so that ends now (endCodeAccess), as this revoke would have ended it a moment earlier. Such a code: an
+ * open code of the account carries its very use (carriedUse with its last use: makePro moved it there), or it was
+ * replaced by the upgrade itself (stored before the account became Pro, revoked at or after it — also when the member
+ * has entered the Pro code since, which overwrote the carried use).
+ */
+async function revokedBefore(codeId: string): Promise<Revoked> {
+  const c = requireDb();
+  const { data, error } = await c.from(CODES).select("user_id, redeemed_at, last_used_at, revoked_at, created_at").eq("id", codeId).maybeSingle();
+  if (error) throw new Error(error.message);
+  const row = data as Pick<CodeRow, "user_id" | "redeemed_at" | "last_used_at" | "revoked_at" | "created_at"> | null;
+  if (!row) throw new UserError("این کد دیگر وجود ندارد؛ صفحه را دوباره باز کنید.");
+  const since = await proSince(row.user_id);
+  const nothing: Revoked = { ended: false, passwordCleared: false, pro: Boolean(since), carried: false, already: true };
+  const last = row.last_used_at ?? row.redeemed_at;
+  if (!last) return nothing;
+  const at = (t: string | null) => (t ? Date.parse(t) : NaN);
+  let open = Boolean(since && at(row.created_at) < at(since) && at(row.revoked_at) >= at(since));
+  if (!open) {
+    const { data: codes, error: e } = await c.from(CODES).select("created_at, redeemed_at, last_used_at").eq("user_id", row.user_id).is("revoked_at", null);
+    if (e) throw new Error(e.message);
+    open = ((codes ?? []) as Pick<CodeRow, "created_at" | "redeemed_at" | "last_used_at">[]).some((k) => carriedUse(k) && at(k.last_used_at) === at(last));
+  }
+  if (!open) return nothing;
+  const { passwordCleared } = await endCodeAccess(row.user_id);
+  return { ...nothing, ended: true, passwordCleared };
 }
 
 /**

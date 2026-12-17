@@ -208,7 +208,7 @@ describe("pasting the rest of an older code after «keep typing»", () => {
   });
 });
 
-describe("a keyboard that puts a whole code in at once after «keep typing» (no paste event)", () => {
+describe("a keyboard that puts a whole code in at once (no paste event)", () => {
   /** what the field holds after one change of the input to `raw`, as code-input.tsx's input() does */
   const after = (value: string, moreFor: string | null, raw: string) => insertInto(value, moreFor, raw) ?? pastedCode(raw);
 
@@ -229,16 +229,37 @@ describe("a keyboard that puts a whole code in at once after «keep typing» (no
     for (const [value, text] of [["6469", "2560"], ["6469", "19305561"], ["64691930", "5561"]]) expect(insertInto(value, "6469", value + text)).toBe(pasteInto(value, "6469", text));
   });
 
-  it("typing digit by digit, a value the input replaced itself, and anything outside «keep typing» go on as usual", () => {
+  it("typing digit by digit and a value the input replaced itself go on as usual", () => {
     // one to three digits at once: typing
     expect(insertInto("6469", "6469", "64691")).toBeNull();
     expect(insertInto("6469", "6469", "6469193")).toBeNull();
+    expect(insertInto("111", null, "1112")).toBeNull();
+    expect(insertInto("", null, "1")).toBeNull();
     // the keyboard replaced the digits there (a suggestion over the whole field): the value is the new code itself
     expect(insertInto("6469", "6469", "2560")).toBeNull();
     expect(after("6469", "6469", "2560")).toBe("2560");
-    // no «keep typing»: the field reads the value as it always did
-    expect(insertInto("6469", null, "64692560")).toBeNull();
-    expect(insertInto("4827", "6469", "48272560")).toBeNull();
+  });
+
+  it("after a wrong code, or a few digits typed, the code a keyboard or SMS autofill puts in replaces them and is sent", () => {
+    // the member typed a wrong code, saw the error, then took the code from the SMS (suggestion, clipboard chip, autofill)
+    expect(insertInto("1112", null, "11127636")).toBe("7636");
+    expect(submitsOnChange("1112", after("1112", null, "11127636"))).toBe(true);
+    expect(insertInto("12", null, "127636")).toBe("7636");
+    expect(insertInto("6469", null, "64692560")).toBe("2560");
+    // the field no longer starts with the digits «keep typing» was for: no «keep typing» either
+    expect(insertInto("4827", "6469", "48272560")).toBe("2560");
+    // a whole message (its code after the colon), and a whole older code
+    expect(insertInto("1112", null, "1112سلین | کد عضویت شما: \u200e7636\nورود: celin.ir/pro")).toBe("7636");
+    expect(insertInto("1112", null, "1112482719305561")).toBe("482719305561");
+    // the same as pasting that text
+    for (const [value, text] of [["1112", "7636"], ["12", "7636"], ["6469", "2560"]]) expect(insertInto(value, null, value + text)).toBe(pasteInto(value, null, text));
+  });
+
+  it("digits that make up the twelve of an older code are added to the digits there, also before «keep typing» came back", () => {
+    expect(insertInto("4827", null, "482719305561")).toBe("482719305561");
+    expect(insertInto("48271", null, "48271 9305561")).toBe("482719305561");
+    expect(insertInto("", null, "4827 1930 5561")).toBe("482719305561");
+    expect(submitsOnChange("4827", after("4827", null, "482719305561"))).toBe(true);
   });
 });
 
