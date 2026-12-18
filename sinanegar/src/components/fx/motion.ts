@@ -29,6 +29,26 @@ export function useMotion(): boolean {
   return useSyncExternalStore(subscribe, motionAllowed, () => false);
 }
 
+/**
+ * Runs `fn` once the white sheet of a first visit (html[data-intro], see intro.tsx) is gone — at once when there
+ * is none. It watches the flag itself, so it fires however the sheet went: written to the end, skipped, or taken
+ * away by the boot failsafe. Returns a function that cancels the wait.
+ */
+export function afterIntro(fn: () => void): () => void {
+  const h = document.documentElement;
+  if (!h.dataset.intro) {
+    fn();
+    return () => {};
+  }
+  const mo = new MutationObserver(() => {
+    if (h.dataset.intro) return;
+    mo.disconnect();
+    fn();
+  });
+  mo.observe(h, { attributes: true, attributeFilter: ["data-intro"] });
+  return () => mo.disconnect();
+}
+
 // ───────── one scroll loop for every pinned scene ─────────
 type Fn = () => void;
 const subs = new Set<Fn>();

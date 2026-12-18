@@ -24,6 +24,8 @@ const LAG = 0.2;
 const DWELL = 0.17;
 const OPEN_MS = 1150;
 const RIFFLE = 6;
+/** on a phone, the least time one leaf takes to turn, however far a flick of the thumb carries the page */
+const TURN_MS = 850;
 
 type Mode = "static" | "spread" | "single";
 
@@ -34,7 +36,7 @@ const ease = (x: number) => {
 
 function Strips({ j, front, back }: { j: number; front: ReactNode; back: ReactNode }) {
   return (
-    <div className="bk-strip" style={{ "--j": j } as CSSProperties}>
+    <div className="bk-strip" style={{ "--j": j } as CSSProperties} data-last={j + 1 < STRIPS ? undefined : ""}>
       <div className="bk-face front">
         <div className="bk-copy">{front}</div>
       </div>
@@ -176,7 +178,9 @@ export function Book({ lang, pages, hint, label }: { lang: Lang; pages: ReactNod
           flick();
         }
       } else {
-        s.pos += (s.target - s.pos) * (1 - Math.pow(0.78, dt / 16.7));
+        const step = (s.target - s.pos) * (1 - Math.pow(0.78, dt / 16.7));
+        const most = single ? dt / TURN_MS : Infinity;
+        s.pos += Math.max(-most, Math.min(most, step));
         if (Math.abs(s.target - s.pos) < 0.0009) s.pos = s.target;
         pos = s.pos;
       }
