@@ -33,7 +33,7 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
 {
     // ================================================================== generate
 
-    private static readonly string[] GenTypes =
+    public static readonly string[] GenTypes =
     [
         "text", "textarea", "number", "currency", "percent", "email", "mobile", "phone", "nationalCode", "legalId", "sheba", "card",
         "postalCode", "date", "datetime", "time", "select", "multiselect", "radio", "checkbox", "checkboxes", "switch", "rating",
@@ -201,7 +201,7 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
         return (title.Length == 0 ? "فرم جدید" : title, new JsonObject { ["components"] = comps });
     }
 
-    private static JsonObject Field(string label, string type, string? key, bool required, List<string> options, string? help, HashSet<string> keys)
+    internal static JsonObject Field(string label, string type, string? key, bool required, List<string> options, string? help, HashSet<string> keys)
     {
         var (suggested, sensitive, defaultOptions) = Suggest(label);
         if (suggested is not null && type is "text" or "number") type = suggested;

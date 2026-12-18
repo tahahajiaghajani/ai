@@ -1,0 +1,720 @@
+using System.Text.Json.Nodes;
+using Raval.Core.Persian;
+using Raval.Modules.Composer.Model;
+using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Services;
+using Raval.Modules.Forms.Validation;
+
+namespace Raval.Modules.Composer.Compile;
+
+// §3.1 forms: the case form and step forms, fields canonicalised against the catalog, existing forms reused as is.
+internal sealed partial class CompileRun
+{
+    /// <summary>What a known field's definition may carry into another form: what describes the value itself. Rules over
+    /// other fields (visibleIf, calc, uniqueWith, defaultExpr, a lookup's fill …) name fields of the form it came from.</summary>
+    private static readonly string[] PortableProperties =
+        ["options", "validation", "sensitive", "mask", "showWords", "decimals", "accept", "maxSizeMb", "multiple", "placeholder", "help"];
+
+    /// <summary>Types that mean nothing outside their own form (computed from it, or layout).</summary>
+    private static readonly HashSet<string> NotPortable = ["calc", "autonumber", "hidden", "grid", "html", "divider"];
+
+    /// <summary>Kinds of values specific enough that «کد ملی متقاضی» is the organisation's «کد ملی».</summary>
+    private static readonly HashSet<string> SpecificFamilies =
+        ["nationalCode", "legalId", "sheba", "card", "mobile", "phone", "email", "postalCode", "orgUnit", "user", "group", "image", "file"];
+
+    private readonly HashSet<KnownField> _nearUsed = [];
+    private readonly List<(FieldInfo Field, string State)> _startStates = [];
+
+    private void BuildForms(string processName)
+    {
+        var refs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string UniqueRef(string? wanted, string fallback)
+        {
+            var r = PersianText.Clean(wanted);
+            if (r.Length == 0) r = fallback;
+            var candidate = r;
+            for (var i = 2; !refs.Add(candidate); i++) candidate = r + i;
+            return candidate;
+        }
+
+        var planForms = (plan.Forms ?? []).Where(f => f is not null).ToList();
+        var caseForms = planForms.Where(f => !IsStepRole(f)).ToList();
+        var primary = caseForms.FirstOrDefault();
+        _case = new FormInfo
+        {
+            Plan = primary, Ref = UniqueRef(primary?.Ref, "case"), Role = FormRoles.Case,
+            Title = PersianText.Clean(primary?.Title) is { Length: > 0 } t ? t : processName,
+        };
+        _forms.Add(_case);
+        var section = 0;
+        void Gather(FormInfo form, PlanForm source)
+        {
+            foreach (var s in source.Sections ?? [])
+            {
+                section++;
+                foreach (var f in s?.Fields ?? [])
+                    if (f is not null) form.PlanFields.Add((section, PersianText.Clean(s!.Title), f));
+            }
+        }
+        if (primary is not null) Gather(_case, primary);
+        foreach (var extra in caseForms.Skip(1))
+        {
+            Warning($"روال یک فرم پرونده دارد؛ اطلاعات «{PersianText.Clean(extra.Title)}» به فرم پرونده افزوده شد.", _case.Ref);
+            Gather(_case, extra);
+        }
+
+        foreach (var pf in planForms.Where(IsStepRole))
+        {
+            var form = new FormInfo
+            {
+                Plan = pf, Ref = UniqueRef(pf.Ref, "f" + (_forms.Count + 1)), Role = FormRoles.Step,
+                Title = PersianText.Clean(pf.Title) is { Length: > 0 } t2 ? t2 : "فرم مرحله",
+            };
+            var owner = StepById(pf.Step);
+            foreach (var s in _all)
+            {
+                var names = owner == s || string.Equals((s.Plan.Form ?? "").Trim(), (pf.Ref ?? "").Trim(), StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(pf.Ref);
+                if (!names) continue;
+                if (!s.Person)
+                {
+                    Warning($"فرم «{form.Title}» برای «{s.Name}» آمده که کسی انجامش نمی‌دهد؛ به آن وصل نشد.", form.Ref);
+                    continue;
+                }
+                if (s.StepForm is not null)
+                {
+                    Warning($"«{s.Name}» یک فرم مرحله دارد («{s.StepForm.Title}»)؛ «{form.Title}» به آن وصل نشد.", s.Id);
+                    continue;
+                }
+                s.StepForm = form;
+                form.Steps.Add(s);
+            }
+            if (form.Steps.Count == 0)
+            {
+                Warning($"فرم «{form.Title}» به هیچ مرحله‌ای وصل نیست و ساخته نمی‌شود.", form.Ref);
+                continue;
+            }
+            Gather(form, pf);
+            _forms.Add(form);
+        }
+        foreach (var s in _all)
+        {
+            var wanted = (s.Plan.Form ?? "").Trim();
+            if (wanted.Length == 0 || s.StepForm is not null || string.Equals(wanted, _case.Ref, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(wanted, (primary?.Ref ?? "").Trim(), StringComparison.OrdinalIgnoreCase)) continue;
+            if (planForms.Any(f => string.Equals((f.Ref ?? "").Trim(), wanted, StringComparison.OrdinalIgnoreCase))) continue;
+            Warning($"«{s.Name}» فرم «{wanted}» را می‌خواهد که در روال نیست؛ فرم پرونده را نشان می‌دهد.", s.Id);
+        }
+
+        // existing forms first: their keys cannot change, so new fields are keyed around them
+        foreach (var form in _forms) DecideExisting(form);
+        foreach (var form in _forms.Where(f => !f.IsNew))
+            foreach (var f in form.Fields)
+                if (!_keys.Add(f.Key))
+                    Warning($"«{f.Label}» در فرم «{form.Title}» کلید «{f.Key}» را دارد که در این روال نام اطلاعات دیگری یا متغیری از موتور فرایند است؛ یکی جای دیگری را در متغیرهای پرونده می‌گیرد.", form.Ref);
+        foreach (var form in _forms.Where(f => f.IsNew)) BuildNew(form);
+
+        AttachFields();
+        AssignFormKeys();
+        foreach (var form in _forms.Where(f => f.IsNew)) FinishSchema(form);
+    }
+
+    private static bool IsStepRole(PlanForm f) => string.Equals((f.Role ?? "").Trim(), FormRoles.Step, StringComparison.OrdinalIgnoreCase);
+
+    // ------------------------------------------------------------------------------------------ existing forms
+    /// <summary>A form the plan proposes to reuse (<see cref="PlanForm.Existing"/>): as is when it holds every field the
+    /// plan describes; otherwise the person chooses (form:&lt;ref&gt;) between it without the missing fields and a new
+    /// form copied from it — until they do, the composition keeps everything they described (a new copy).</summary>
+    private void DecideExisting(FormInfo form)
+    {
+        var wanted = PersianText.Clean(form.Plan?.Existing);
+        if (wanted.Length == 0) return;
+        var existing = catalog.Forms.FirstOrDefault(f => string.Equals(f.Key, wanted, StringComparison.OrdinalIgnoreCase))
+            ?? (catalog.Forms.Where(f => ComposerText.Norm(f.Title) == ComposerText.Norm(wanted)).ToList() is [var one] ? one : null);
+        if (existing is null)
+        {
+            Warning($"فرم «{wanted}» در فرم‌های منتشرشده‌ای که می‌بینید نیست؛ «{form.Title}» تازه ساخته می‌شود.", form.Ref);
+            return;
+        }
+        var (mapped, missing) = MapOnto(existing, form);
+        if (missing.Count == 0)
+        {
+            Reuse(form, existing, mapped);
+            return;
+        }
+        var qid = "form:" + form.Ref;
+        var reuse = "reuse:" + existing.Key;
+        var labels = missing.Select(m => PersianText.Clean(m.Label)).ToList();
+        var answer = Ask(new ComposerQuestion
+        {
+            Id = qid, Kind = "form", About = form.Ref,
+            Text = $"فرم «{existing.Title}» این اطلاعات را ندارد: {CompileText.Quoted(labels)}. همان فرم بدون آن‌ها به کار رود یا فرم تازه‌ای از روی آن ساخته شود؟",
+            Options =
+            [
+                new QuestionOption(reuse, $"همان «{existing.Title}» بدون این اطلاعات", "فرم موجود دست نمی‌خورد؛ مرحله‌هایی که این اطلاعات را داشتند بی آن‌ها کار می‌کنند."),
+                new QuestionOption("new", "فرم تازه با همهٔ اطلاعات", $"فیلدهای «{existing.Title}» کپی می‌شوند و اطلاعات تازه به آن افزوده می‌شود."),
+            ],
+            Answer = Answer(qid, [reuse, "new"]),
+        });
+        if (answer == reuse)
+        {
+            Reuse(form, existing, mapped);
+            form.Dropped.AddRange(labels);
+            Info($"فرم «{existing.Title}» بدون {CompileText.Quoted(labels)} به کار می‌رود.", form.Ref);
+        }
+        else form.CopyOf = existing;
+    }
+
+    /// <summary>The plan's fields of a form matched to an existing form's fields by canonical label (each existing field
+    /// once), and those it does not have.</summary>
+    private (List<(PlanField Plan, CatalogField Field)> Mapped, List<PlanField> Missing) MapOnto(CatalogForm existing, FormInfo form)
+    {
+        var free = existing.Fields.ToList();
+        var mapped = new List<(PlanField, CatalogField)>();
+        var missing = new List<PlanField>();
+        foreach (var (_, _, pf) in form.PlanFields)
+        {
+            var names = new[] { pf.Existing, pf.Label }.Select(PersianText.Clean).Where(n => n.Length > 0).Distinct().ToList();
+            if (names.Count == 0) continue; // a field without a name is reported when the form is built
+            var hit = free.FirstOrDefault(cf => names.Any(n => ComposerText.Norm(n) == ComposerText.Norm(cf.Label) || string.Equals(n, cf.Key, StringComparison.Ordinal)));
+            if (hit is null)
+            {
+                var family = Family(EffectiveType(names[^1], pf.Type));
+                hit = free.Where(cf => Family(cf.Type) == family)
+                    .Select(cf => (cf, score: names.Max(n => ComposerText.Similarity(n, cf.Label))))
+                    .Where(x => x.score >= 0.75)
+                    .OrderByDescending(x => x.score)
+                    .Select(x => x.cf)
+                    .FirstOrDefault();
+            }
+            if (hit is null) missing.Add(pf);
+            else
+            {
+                mapped.Add((pf, hit));
+                free.Remove(hit);
+            }
+        }
+        return (mapped, missing);
+    }
+
+    private void Reuse(FormInfo form, CatalogForm existing, List<(PlanField Plan, CatalogField Field)> mapped)
+    {
+        form.Existing = existing;
+        form.Key = existing.Key;
+        form.Title = existing.Title;
+        foreach (var cf in existing.Fields)
+        {
+            var pf = mapped.FirstOrDefault(m => m.Field == cf).Plan;
+            var f = new FieldInfo
+            {
+                Form = form, Plan = pf, Key = cf.Key, Label = cf.Label, Type = cf.Type, Required = cf.Required || pf?.Required == true,
+                Sensitive = cf.Sensitive, Options = OptionsOf(cf.Definition["options"]), ReusedFromForm = existing.Title, ReusedFromKey = cf.Key,
+            };
+            Alias(f, cf.Label, pf?.Label, pf?.Existing);
+            form.Fields.Add(f);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------ new forms
+    private void BuildNew(FormInfo form)
+    {
+        var copied = new List<FieldInfo>();
+        var rest = form.PlanFields.ToList();
+        if (form.CopyOf is { } source)
+        {
+            var (mapped, _) = MapOnto(source, form);
+            foreach (var cf in source.Fields)
+            {
+                var pf = mapped.FirstOrDefault(m => m.Field == cf).Plan;
+                if (pf is not null) rest.RemoveAll(x => x.Field == pf);
+                if (Portable(cf.Definition, cf.Type) is not { } def)
+                {
+                    Warning($"«{cf.Label}» از فرم «{source.Title}» ({TypeLabel(cf.Type)}) کپی نشد: بیرون از فرم خودش معنا ندارد.", form.Ref);
+                    continue;
+                }
+                var f = NewField(form, pf, Keyed(def, UniqueKey(cf.Key), cf.Label, PersianText.Clean(pf?.Help)), cf.Label);
+                f.Required = cf.Required || pf?.Required == true;
+                f.ReusedFromForm = source.Title;
+                f.ReusedFromKey = cf.Key;
+                Alias(f, pf?.Label, pf?.Existing);
+                copied.Add(f);
+            }
+            if (copied.Count > 0) form.Sections.Add((source.Title, copied));
+        }
+        foreach (var group in rest.GroupBy(x => x.Section))
+        {
+            var fields = new List<FieldInfo>();
+            foreach (var (_, _, pf) in group)
+                if (BuildField(form, pf) is { } f) fields.Add(f);
+            if (fields.Count > 0) form.Sections.Add((group.First().Title is { Length: > 0 } t ? t : "اطلاعات", fields));
+        }
+        foreach (var (_, fields) in form.Sections) form.Fields.AddRange(fields);
+        foreach (var dup in form.Fields.GroupBy(f => ComposerText.Norm(f.Label)).Where(g => g.Count() > 1))
+            Error("duplicate_field", $"فرم «{form.Title}» «{dup.First().Label}» را {CompileText.Digits(dup.Count())} بار دارد؛ هر اطلاعات یک بار می‌آید.", form.Ref);
+    }
+
+    /// <summary>One field of a new form: a list reference, a known field of the organisation, or built as the form
+    /// designer's AI builds fields (type and sensitivity from the label, key from the label).</summary>
+    private FieldInfo? BuildField(FormInfo form, PlanField pf)
+    {
+        var label = PersianText.Clean(pf.Label);
+        if (label.Length == 0)
+        {
+            Error("bad_field", $"فرم «{form.Title}»: یکی از اطلاعات نام ندارد.", form.Ref);
+            return null;
+        }
+        var type = (pf.Type ?? "").Trim();
+        if (type.Length == 0) type = "text";
+        var options = (pf.Options ?? []).Select(PersianText.Clean).Where(o => o.Length > 0).Distinct().ToList();
+        var help = PersianText.Clean(pf.Help);
+        if (type == "lookup" || !string.IsNullOrWhiteSpace(pf.Lookup)) return BuildLookup(form, pf, label, options, help);
+        if (!FormAi.GenTypes.Contains(type))
+        {
+            Warning($"نوع «{type}» برای «{label}» شناخته نیست؛ متن کوتاه گذاشته شد.", form.Ref);
+            type = "text";
+        }
+        if (Canonical(label, pf.Existing, EffectiveType(label, type)) is { } known && Portable(known.Definition, known.Type) is { } def)
+        {
+            var f = NewField(form, pf, Keyed(def, UniqueKey(known.Key), label, help), label);
+            f.ReusedFromForm = known.Forms.FirstOrDefault() ?? "";
+            f.ReusedFromKey = known.Key;
+            return f;
+        }
+        var built = FormAi.Field(label, type, null, false, options, help.Length > 0 ? help : null, _keys);
+        DistinctOptionValues(built);
+        Range(built, pf, label, form);
+        return NewField(form, pf, built, label);
+    }
+
+    /// <summary>A reference to a list: only when the plan names one list the person may browse. Otherwise a drop-down
+    /// with the plan's own options (several lists by that name: the person may pick one, lookup:&lt;label&gt;).</summary>
+    private FieldInfo BuildLookup(FormInfo form, PlanField pf, string label, List<string> options, string help)
+    {
+        var target = PersianText.Clean(pf.Lookup);
+        var lists = target.Length == 0 ? [] : catalog.Forms
+            .Where(f => f.Kind == "list" && (string.Equals(f.Key, target, StringComparison.OrdinalIgnoreCase) || ComposerText.Norm(f.Title) == ComposerText.Norm(target)))
+            .ToList();
+        if (lists.Count == 0 && target.Length > 0)
+            lists = catalog.Forms.Where(f => f.Kind == "list" && (ComposerText.ContainsWords(f.Title, target) || ComposerText.ContainsWords(target, f.Title))).ToList();
+        lists = lists.DistinctBy(f => f.Key).ToList();
+        var chosen = lists.Count == 1 ? lists[0] : null;
+        if (lists.Count > 1)
+        {
+            var qid = "lookup:" + ComposerText.Norm(label);
+            var answer = Ask(new ComposerQuestion
+            {
+                Id = qid, Kind = "field", About = form.Ref, Required = false,
+                Text = $"«{label}» از کدام فهرست انتخاب شود؟",
+                Options = [.. lists.Select(l => new QuestionOption(l.Key, l.Title, l.Key)), new QuestionOption("select", "فهرست کشویی با گزینه‌های خود فرم")],
+                Answer = Answer(qid, lists.Select(l => l.Key).Append("select")),
+            });
+            chosen = lists.FirstOrDefault(l => l.Key == answer);
+            if (answer is null) Info($"چند فهرست به نام «{target}» هست؛ تا یکی را برنگزینید «{label}» فهرست کشویی می‌ماند.", form.Ref);
+        }
+        if (chosen is not null)
+        {
+            var known = catalog.Fields.FirstOrDefault(k => ComposerText.Norm(k.Label) == ComposerText.Norm(label) && k.Type == "lookup"
+                && (k.Definition["optionsSource"] as JsonObject)?["formKey"]?.GetValue<string>() == chosen.Key);
+            var def = known is not null && Portable(known.Definition, "lookup") is { } kd ? kd : new JsonObject
+            {
+                ["type"] = "lookup",
+                ["optionsSource"] = new JsonObject { ["formKey"] = chosen.Key, ["valueField"] = "$number", ["labelField"] = "$title" },
+            };
+            var f = NewField(form, pf, Keyed(def, UniqueKey(known?.Key ?? FormAi.KeyFrom(label)), label, help), label);
+            if (known is not null)
+            {
+                f.ReusedFromForm = known.Forms.FirstOrDefault() ?? "";
+                f.ReusedFromKey = known.Key;
+            }
+            return f;
+        }
+        if (lists.Count == 0)
+            Info(target.Length == 0
+                ? $"برای «{label}» فهرستی گفته نشده بود؛ فهرست کشویی با گزینه‌های خودش شد."
+                : $"فهرستی به نام «{target}» پیدا نشد؛ «{label}» فهرست کشویی با گزینه‌های خودش شد.", form.Ref);
+        var built = FormAi.Field(label, options.Count > 0 ? "select" : "text", null, false, options, help.Length > 0 ? help : null, _keys);
+        DistinctOptionValues(built);
+        return NewField(form, pf, built, label);
+    }
+
+    /// <summary>
+    /// The organisation's field a plan field is, by normalised label: its own or the known label the plan names, exactly
+    /// first; then a near match of the same kind of value — the label written a little differently, or, for values as
+    /// specific as a national code, the known label within it («کد ملی متقاضی»). A near match is used once.
+    /// </summary>
+    private KnownField? Canonical(string label, string? existingLabel, string type)
+    {
+        var names = new[] { existingLabel, label }.Select(PersianText.Clean).Where(n => n.Length > 0).Distinct().ToList();
+        foreach (var n in names)
+        {
+            var norm = ComposerText.Norm(n);
+            if (catalog.Fields.FirstOrDefault(k => ComposerText.Norm(k.Label) == norm || ComposerText.Norm(k.NormalizedLabel) == norm) is { } exact) return exact;
+        }
+        var family = Family(type);
+        double Score(string n, string known)
+        {
+            var sim = ComposerText.Similarity(n, known);
+            if (sim >= 0.75) return sim;
+            return SpecificFamilies.Contains(family) && (ComposerText.ContainsWords(n, known) || ComposerText.ContainsWords(known, n)) ? Math.Max(sim, 0.5) : 0;
+        }
+        var best = catalog.Fields
+            .Where(k => !_nearUsed.Contains(k) && Family(k.Type) == family)
+            .Select(k => (k, score: names.Max(n => Score(n, k.Label))))
+            .Where(x => x.score > 0)
+            .OrderByDescending(x => x.score).ThenByDescending(x => x.k.Count).ThenBy(x => x.k.Label, StringComparer.Ordinal)
+            .Select(x => x.k)
+            .FirstOrDefault();
+        if (best is not null) _nearUsed.Add(best);
+        return best;
+    }
+
+    /// <summary>The type a plan field ends up with before canonicalisation, as <c>FormAi</c> decides it from the label.</summary>
+    private static string EffectiveType(string label, string? type)
+    {
+        var t = string.IsNullOrWhiteSpace(type) ? "text" : type.Trim();
+        var (suggested, _, options) = FormAi.Suggest(label);
+        if (suggested is not null && t is "text" or "number") return suggested;
+        return t == "text" && options is not null ? "radio" : t;
+    }
+
+    /// <summary>Kinds of values that may stand for one another when labels are close.</summary>
+    private static string Family(string? type) => type switch
+    {
+        "text" or "textarea" or "richtext" => "text",
+        "number" or "currency" or "percent" => "number",
+        "rating" or "slider" => "rating",
+        "date" or "datetime" => "date",
+        "select" or "radio" => "choice",
+        "multiselect" or "checkboxes" => "multi",
+        "checkbox" or "switch" => "boolean",
+        "file" or "files" => "file",
+        "image" or "signature" => "image",
+        "user" or "users" => "user",
+        null => "text",
+        _ => type,
+    };
+
+    /// <summary>A known definition reduced to what describes the value (<see cref="PortableProperties"/>), or null when it cannot
+    /// leave its form: a computed or layout type, a choice without options, a list reference to a form the person may
+    /// not browse.</summary>
+    private JsonObject? Portable(JsonObject definition, string type)
+    {
+        var t = definition["type"] is JsonValue v && v.TryGetValue<string>(out var s) ? s : type;
+        if (!FieldTypes.Known(t) || NotPortable.Contains(t)) return null;
+        var o = new JsonObject { ["type"] = t };
+        foreach (var p in PortableProperties)
+            if (definition[p] is { } node) o[p] = node.DeepClone();
+        if (o["validation"] is JsonObject validation)
+        {
+            validation.Remove("expr");
+            validation.Remove("exprMessage");
+            if (validation.Count == 0) o.Remove("validation");
+        }
+        if (definition["optionsSource"] is JsonObject source && J.Str(source, "formKey") is { } formKey && catalog.Forms.Any(f => f.Key == formKey))
+            o["optionsSource"] = new JsonObject
+            {
+                ["formKey"] = formKey, ["valueField"] = source["valueField"]?.DeepClone(), ["labelField"] = source["labelField"]?.DeepClone(),
+            };
+        if (t == "lookup" && o["optionsSource"] is null) return null;
+        if (FieldTypes.Choice.Contains(t) && o["options"] is not JsonArray { Count: > 0 } && o["optionsSource"] is null) return null;
+        return o;
+    }
+
+    /// <summary>A definition with its key, label and help first, as the designer writes fields.</summary>
+    private static JsonObject Keyed(JsonObject definition, string key, string label, string? help)
+    {
+        var o = new JsonObject { ["type"] = definition["type"]?.DeepClone(), ["key"] = key, ["label"] = label };
+        foreach (var (k, v) in definition)
+            if (k is not ("type" or "key" or "label" or "required")) o[k] = v?.DeepClone();
+        if (!string.IsNullOrWhiteSpace(help)) o["help"] = help;
+        return o;
+    }
+
+    private FieldInfo NewField(FormInfo form, PlanField? pf, JsonObject def, string label)
+    {
+        var f = new FieldInfo
+        {
+            Form = form, Plan = pf, Key = J.Str(def, "key") ?? "", Label = label, Type = J.Str(def, "type") ?? "text",
+            Required = pf?.Required == true, Sensitive = J.Bool(def, "sensitive"), Options = OptionsOf(def["options"]), Definition = def,
+        };
+        Alias(f, label, pf?.Label, pf?.Existing);
+        return f;
+    }
+
+    private static void Alias(FieldInfo f, params string?[] names)
+    {
+        foreach (var n in names.Select(PersianText.Clean).Where(n => n.Length > 0))
+            if (!f.Aliases.Contains(n)) f.Aliases.Add(n);
+    }
+
+    private static List<(string Value, string Label)> OptionsOf(JsonNode? options) =>
+        (options as JsonArray ?? []).OfType<JsonObject>()
+            .Select(o => (Value: J.Str(o, "value") ?? "", Label: J.Str(o, "label") ?? J.Str(o, "value") ?? ""))
+            .Where(o => o.Value.Length > 0)
+            .ToList();
+
+    /// <summary>Option values are made from labels; two labels that read alike must not become one value.</summary>
+    private static void DistinctOptionValues(JsonObject def)
+    {
+        if (def["options"] is not JsonArray options) return;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var o in options.OfType<JsonObject>())
+        {
+            var v = J.Str(o, "value") is { Length: > 0 } s ? s : "o";
+            var candidate = v;
+            for (var i = 2; !seen.Add(candidate); i++) candidate = v + i;
+            o["value"] = candidate;
+        }
+    }
+
+    /// <summary>The plan's lower and upper bounds, for numbers only.</summary>
+    private void Range(JsonObject def, PlanField pf, string label, FormInfo form)
+    {
+        if (pf.Min is null && pf.Max is null) return;
+        if (!FieldTypes.Numeric.Contains(J.Str(def, "type") ?? ""))
+        {
+            Warning($"کمینه و بیشینهٔ «{label}» نادیده گرفته شد: فقط برای عدد و مبلغ است.", form.Ref);
+            return;
+        }
+        if (pf.Min > pf.Max)
+        {
+            Warning($"کمینهٔ «{label}» از بیشینه‌اش بیشتر است؛ هیچ‌کدام گذاشته نشد.", form.Ref);
+            return;
+        }
+        var validation = def["validation"] as JsonObject ?? new JsonObject();
+        if (pf.Min is { } min) validation["min"] = min;
+        if (pf.Max is { } max) validation["max"] = max;
+        def["validation"] = validation;
+    }
+
+    /// <summary>A field key not taken in the composition (case variables are one namespace) and valid for forms.</summary>
+    private string UniqueKey(string key)
+    {
+        if (!FormLinter.KeyRe().IsMatch(key) || ExprRunner.Reserved.Contains(key)) key = "field";
+        var candidate = key;
+        for (var i = 2; !_keys.Add(candidate); i++) candidate = key + i;
+        return candidate;
+    }
+
+    private static string TypeLabel(string type) => FieldTypes.Labels.GetValueOrDefault(type, type);
+
+    // ------------------------------------------------------------------------------------------ who enters what
+    /// <summary>
+    /// Who enters each field: a step form's fields its steps; a case field the step the plan names, the steps whose
+    /// <see cref="PlanStep.Fills"/> name it, and otherwise the initiator at the start. <see cref="PlanStep.Hides"/> hides
+    /// fields from a step's performer.
+    /// </summary>
+    private void AttachFields()
+    {
+        foreach (var form in _forms)
+            foreach (var f in form.Fields)
+            {
+                if (form.Role == FormRoles.Step)
+                {
+                    f.FilledBy.AddRange(form.Steps);
+                    continue;
+                }
+                var at = PersianText.Clean(f.Plan?.Step);
+                if (at.Length == 0) continue;
+                if (at.Equals("start", StringComparison.OrdinalIgnoreCase) || ComposerText.Norm(at) == ComposerText.Norm("شروع"))
+                {
+                    f.AtStart = true;
+                    continue;
+                }
+                var s = StepById(at);
+                if (s is null) Error("bad_field", $"«{f.Label}» به مرحلهٔ «{at}» نسبت داده شده که در روال نیست.", form.Ref);
+                else if (!s.Person) Error("bad_field", $"«{f.Label}» را «{s.Name}» وارد می‌کند که کسی انجامش نمی‌دهد.", form.Ref);
+                else if (s.StepForm is not null) Warning($"«{s.Name}» فرم خودش را دارد؛ «{f.Label}» از فرم پرونده در آن مرحله وارد نمی‌شود.", s.Id);
+                else
+                {
+                    Filler(f, s);
+                    continue;
+                }
+                f.AtStart = true;
+            }
+
+        foreach (var s in _all)
+        {
+            foreach (var raw in s.Plan.Fills ?? [])
+            {
+                var label = PersianText.Clean(raw);
+                if (label.Length == 0) continue;
+                var f = FindField(label, s.StepForm);
+                if (f is null)
+                {
+                    if (DroppedFrom(label) is { } form)
+                        Info($"«{label}» در فرم «{form.Title}» نیست (آن را بدون این اطلاعات برگزیدید)؛ «{s.Name}» آن را وارد نمی‌کند.", s.Id);
+                    else Error("unknown_fill", $"«{s.Name}» اطلاعات «{label}» را وارد می‌کند، اما چنین اطلاعاتی در فرم‌ها نیست.", s.Id);
+                    continue;
+                }
+                if (!s.Person) Warning($"«{s.Name}» کسی ندارد که «{label}» را وارد کند؛ نادیده گرفته شد.", s.Id);
+                else if (f.Form.Role == FormRoles.Step && !f.Form.Steps.Contains(s))
+                    Warning($"«{label}» در فرم مرحلهٔ «{f.Form.Title}» است؛ «{s.Name}» آن را وارد نمی‌کند.", s.Id);
+                else if (f.Form == _case && s.StepForm is not null)
+                    Warning($"«{s.Name}» فرم خودش را دارد؛ «{label}» از فرم پرونده در آن مرحله وارد نمی‌شود.", s.Id);
+                else Filler(f, s);
+            }
+            foreach (var raw in s.Plan.Hides ?? [])
+            {
+                var label = PersianText.Clean(raw);
+                if (label.Length == 0) continue;
+                var f = FindField(label, s.StepForm);
+                if (f is null)
+                {
+                    if (DroppedFrom(label) is null) Warning($"«{s.Name}» «{label}» را پنهان می‌کند، اما چنین اطلاعاتی در فرم‌ها نیست.", s.Id);
+                    continue;
+                }
+                if (f.FilledBy.Contains(s)) Warning($"«{s.Name}» «{label}» را هم وارد می‌کند و هم پنهان؛ وارد کردن ماند.", s.Id);
+                else if (!s.Hides.Contains(f)) s.Hides.Add(f);
+            }
+        }
+        // nobody enters it later: the initiator does, on the start form
+        foreach (var f in _case.Fields)
+            if (f.FilledBy.Count == 0) f.AtStart = true;
+    }
+
+    private static void Filler(FieldInfo f, StepInfo s)
+    {
+        if (!f.FilledBy.Contains(s)) f.FilledBy.Add(s);
+    }
+
+    /// <summary>A field by any of its labels or its key: in the step's own form first, then the case form, then the rest.</summary>
+    private FieldInfo? FindField(string label, FormInfo? prefer)
+    {
+        var n = ComposerText.Norm(label);
+        if (n.Length == 0) return null;
+        var order = (prefer is null ? [] : new[] { prefer }).Append(_case).Concat(_forms).Distinct();
+        foreach (var form in order)
+            if (form.Fields.FirstOrDefault(f => f.Aliases.Any(a => ComposerText.Norm(a) == n) || f.Key == label.Trim()) is { } hit) return hit;
+        return null;
+    }
+
+    private FormInfo? DroppedFrom(string label) =>
+        _forms.FirstOrDefault(f => f.Dropped.Any(d => ComposerText.Norm(d) == ComposerText.Norm(label)));
+
+    // ------------------------------------------------------------------------------------------ keys, schemas, lint
+    /// <summary>New forms are keyed after the process (<c>&lt;processKey&gt;-case</c>, <c>&lt;processKey&gt;-&lt;ref&gt;</c>),
+    /// never a key commit found taken or a form the person can see.</summary>
+    private void AssignFormKeys()
+    {
+        var taken = new HashSet<string>(options.TakenFormKeys ?? new HashSet<string>(), StringComparer.OrdinalIgnoreCase);
+        foreach (var f in catalog.Forms) taken.Add(f.Key);
+        foreach (var f in _forms.Where(f => !f.IsNew)) taken.Add(f.Key);
+        var root = _processKey.Length > 48 ? _processKey[..48].TrimEnd('-', '_') : _processKey;
+        foreach (var form in _forms.Where(f => f.IsNew))
+        {
+            var suffix = form.Role == FormRoles.Case ? "case" : RefSlug(form.Ref);
+            form.Key = UniqueText($"{root}-{suffix}", taken, 61);
+        }
+    }
+
+    private static string RefSlug(string reference)
+    {
+        var s = new string(reference.ToLowerInvariant().Where(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_').ToArray());
+        if (s.Length == 0) s = "form";
+        if (s == "case") s = "step";
+        return s.Length > 10 ? s[..10] : s;
+    }
+
+    /// <summary>The key itself when free, else with «-2», «-3» …, within <paramref name="max"/> characters.</summary>
+    private static string UniqueText(string key, ISet<string> taken, int max)
+    {
+        var candidate = key.Length > max ? key[..max] : key;
+        for (var i = 2; taken.Contains(candidate); i++)
+        {
+            var suffix = "-" + i;
+            candidate = (key.Length + suffix.Length > max ? key[..(max - suffix.Length)] : key) + suffix;
+        }
+        taken.Add(candidate);
+        return candidate;
+    }
+
+    /// <summary>The schema of a new form — form-level «required» only for what the initiator enters at the start (later
+    /// fields are required by their step's state) — checked with the form designer's linter.</summary>
+    private void FinishSchema(FormInfo form)
+    {
+        foreach (var f in form.Fields)
+        {
+            var def = f.Definition!;
+            if (form.Role == FormRoles.Case && f.EnteredBy is null && f.Required) def["required"] = true;
+            else def.Remove("required");
+        }
+        var sections = form.Sections.Where(s => s.Fields.Count > 0).ToList();
+        JsonArray components;
+        if (sections.Count <= 1) components = new JsonArray(form.Fields.Select(f => (JsonNode?)f.Definition!.DeepClone()).ToArray());
+        else
+        {
+            var keys = new HashSet<string>(form.Fields.Select(f => f.Key), StringComparer.Ordinal);
+            components = [];
+            foreach (var (title, fields) in sections)
+            {
+                var key = "section" + (components.Count + 1);
+                var candidate = key;
+                for (var i = 2; !keys.Add(candidate); i++) candidate = key + "x" + i;
+                components.Add(new JsonObject
+                {
+                    ["type"] = "section", ["key"] = candidate, ["label"] = title,
+                    ["components"] = new JsonArray(fields.Select(f => (JsonNode?)f.Definition!.DeepClone()).ToArray()),
+                });
+            }
+        }
+        form.Schema = new JsonObject { ["components"] = components };
+        if (form.Fields.Count == 0)
+        {
+            Error("no_fields", form.Role == FormRoles.Case
+                ? "فرم پرونده هیچ اطلاعاتی ندارد؛ دست‌کم اطلاعاتی که درخواست‌کننده وارد می‌کند لازم است."
+                : $"فرم «{form.Title}» هیچ اطلاعاتی ندارد.", form.Ref);
+            return;
+        }
+        foreach (var issue in FormLinter.Lint(form.Schema.DeepClone(), SourceForm))
+        {
+            if (issue.Severity == "error") Error("bad_field", $"فرم «{form.Title}»: {issue.Message}", form.Ref);
+            else Warning($"فرم «{form.Title}»: {issue.Message}", form.Ref);
+        }
+    }
+
+    /// <summary>A published form of the snapshot as the form linter reads lookup sources.</summary>
+    private ParsedSchema? SourceForm(string key)
+    {
+        if (catalog.Forms.FirstOrDefault(f => f.Key == key) is not { } form) return null;
+        var components = new JsonArray();
+        foreach (var cf in form.Fields)
+        {
+            var d = (JsonObject)cf.Definition.DeepClone();
+            d["key"] ??= cf.Key;
+            d["type"] ??= cf.Type;
+            d["label"] ??= cf.Label;
+            if (cf.Sensitive) d["sensitive"] = true;
+            components.Add(d);
+        }
+        return ParsedSchema.Parse(new JsonObject { ["components"] = components });
+    }
+
+    // ------------------------------------------------------------------------------------------ field states (§3.2)
+    /// <summary>
+    /// Field states at the start event and at every person's step: what a step enters is editable (required when the
+    /// field is), what was entered before it read-only, what comes later hidden, and what it hides hidden. The start
+    /// shows the start fields and hides every later one.
+    /// </summary>
+    private void ComputeStates()
+    {
+        foreach (var f in _case.Fields)
+            _startStates.Add((f, f.EnteredBy is null ? (f.Required ? "required" : "editable") : "hidden"));
+        foreach (var s in _all.Where(x => x.Person))
+            foreach (var f in (s.StepForm ?? _case).Fields)
+            {
+                string state;
+                if (f.FilledBy.Contains(s)) state = f.Required ? "required" : "editable";
+                else if (s.Hides.Contains(f)) state = "hidden";
+                else if (f.EnteredBy is null || f.FilledBy.Any(x => Precedes(x, s))) state = "readonly";
+                else state = "hidden";
+                s.States.Add((f, state));
+            }
+    }
+
+    private static JsonObject StatesJson(IEnumerable<(FieldInfo Field, string State)> states)
+    {
+        var o = new JsonObject();
+        foreach (var (f, state) in states) o[f.Key] = state;
+        return o;
+    }
+}
