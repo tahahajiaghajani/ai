@@ -13,7 +13,7 @@ function lift() {
 
 /**
  * The first home-page view of a session opens on a white sheet on which the mark is written; then the sheet
- * lifts and the typewriter begins (it waits for html[data-intro] to go, see afterIntro in motion.ts). The boot
+ * lifts and the typewriter begins (it starts as html[data-intro] turns "out", see afterIntro in motion.ts). The boot
  * script decides before the first paint, so there is no flash; any click, key or scroll skips the writing, the
  * page behind the sheet never moves, and a timer ends it if the artwork cannot load.
  */
@@ -29,12 +29,13 @@ export function Intro({ label, alt }: { label: string; alt: string }) {
     ended.current = true;
     window.setTimeout(() => {
       setOut(true);
-      window.setTimeout(() => {
-        // whatever happened behind the sheet, the page opens at its top, where the typewriter waits — unless the
-        // address itself names a place further down (a shared link to a chapter)
-        if (window.scrollY && !window.location.hash) window.scrollTo(0, 0);
-        lift();
-      }, 520);
+      // whatever happened behind the sheet, the page opens at its top, where the typewriter waits — unless the
+      // address itself names a place further down (a shared link to a chapter)
+      if (window.scrollY && !window.location.hash) window.scrollTo(0, 0);
+      // the sheet fades: the typewriter may begin under it, so its first letter falls as the sheet goes
+      const h = document.documentElement;
+      if (h.dataset.intro) h.dataset.intro = "out";
+      window.setTimeout(lift, 520);
     }, pause);
   }, []);
 

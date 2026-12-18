@@ -65,19 +65,23 @@
   .tw-corner.b {
     inset-inline-end: var(--gut);
   }
+  /* the paper's foot is the print point: the finished page rests just above the card holder on every screen
+     (centred higher up, it floated far above the machine on tall phone and tablet screens) */
   .tw-paper {
     position: absolute;
-    inset: 0;
+    inset-inline: 0;
+    inset-block: 0 calc((1 - var(--line)) * 100%);
     z-index: 2;
     display: flex;
-    align-items: center;
+    align-items: flex-end;
+    align-items: safe flex-end;
     justify-content: center;
-    padding-bottom: calc(var(--R) + 9svh);
     pointer-events: none;
     will-change: transform;
   }
   .tw-text {
     margin: 0;
+    margin-block-end: 1.1em;
     font-family: var(--type-stack);
     font-weight: 400;
     font-size: clamp(1.7rem, 4.3vw, 4.1rem);
@@ -448,7 +452,7 @@
     height: calc(100svh + var(--flips, 3) * var(--step, 85svh));
   }
   .bk[data-mode="spread"] {
-    --step: 76svh;
+    --step: 86svh;
   }
   .bk[data-mode="single"] {
     --step: 90svh;
@@ -478,8 +482,23 @@
     perspective-origin: 50% 46%;
     transform: translateX(calc(var(--shift, 0) * var(--sgn) * 25%));
   }
+  /* a phone's book is centred on a fraction of a pixel: as one layer, the turning leaf and the pages under it are
+     drawn from the same whole pixel (otherwise the leaf, a layer of its own, lost the fraction and the page beneath
+     showed down its edge as a white line). Where leaf and page still share the spine, the hairline the two blend into
+     is covered by the board's own black */
   .bk[data-mode="single"] .bk-book {
     transform: none;
+    will-change: transform;
+  }
+  .bk[data-mode="single"] .bk-book::after {
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: -1px;
+    width: 2px;
+    background: var(--color-night);
+    z-index: 8;
+    pointer-events: none;
   }
   .bk[data-mode="spread"] .bk-page,
   .bk[data-mode="single"] .bk-page {
@@ -617,6 +636,15 @@
     width: 100%;
     inset-inline-end: 0;
   }
+  /* a phone shows one page and no facing one: its stiff leaf (and the riffle) turn away at the spine and pass out of
+     sight there, clipped to the page. Clipping flattens the box, so it carries the book's perspective itself */
+  .bk[data-mode="single"] .bk-leaf,
+  .bk[data-mode="single"] .bk-riffle {
+    overflow: hidden;
+    transform-style: flat;
+    perspective: 150rem;
+    perspective-origin: 50% 46%;
+  }
   .bk-leaf[data-on] {
     visibility: visible !important;
   }
@@ -722,11 +750,34 @@
     width: 50%;
     inset-inline-end: 0;
     z-index: 7;
-    transform-style: preserve-3d;
     pointer-events: none;
+  }
+  .bk[data-mode="spread"] .bk-riffle {
+    transform-style: preserve-3d;
   }
   .bk[data-mode="single"] .bk-riffle {
     width: 100%;
+  }
+  /* a phone's riffle is clipped, so flat (see .bk-leaf): its leaves no longer sort themselves by depth and are
+     stacked by hand, as they would lie — the first to set off has turned the most, is the nearest and lies on top
+     (six leaves: RIFFLE in book.tsx) */
+  .bk[data-mode="single"] .bk-riffle i:nth-child(1) {
+    z-index: 6;
+  }
+  .bk[data-mode="single"] .bk-riffle i:nth-child(2) {
+    z-index: 5;
+  }
+  .bk[data-mode="single"] .bk-riffle i:nth-child(3) {
+    z-index: 4;
+  }
+  .bk[data-mode="single"] .bk-riffle i:nth-child(4) {
+    z-index: 3;
+  }
+  .bk[data-mode="single"] .bk-riffle i:nth-child(5) {
+    z-index: 2;
+  }
+  .bk[data-mode="single"] .bk-riffle i:nth-child(6) {
+    z-index: 1;
   }
   .bk-riffle i {
     position: absolute;

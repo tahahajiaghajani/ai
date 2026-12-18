@@ -7,9 +7,10 @@
  * The files are cached for a year: a changed font gets a new file name (….v2.woff2).
  * No metric-adjusted fallback face: a local Arial has Arabic glyphs and would catch Persian letters first.
  */
+/* v2: the upstream file with «ۀ» added (scripts/fonts/markazi-heh-yeh.py, see src/fonts/README.md) */
 @font-face {
   font-family: "SN Markazi Arabic";
-  src: url("/fonts/markazi-arabic.v1.woff2") format("woff2");
+  src: url("/fonts/markazi-arabic.v2.woff2") format("woff2");
   font-weight: 400 700;
   font-style: normal;
   font-display: swap;
