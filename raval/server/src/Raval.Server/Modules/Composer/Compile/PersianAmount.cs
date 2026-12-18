@@ -129,6 +129,7 @@ internal static class PersianAmount
     /// <summary>
     /// Digits with separators: «٬ , ، '» group thousands (every group after the first has three digits); one «. ٫ /» is the
     /// decimal point, except when every group after the first «.» has three digits and there are several («1.500.000»).
+    /// A lone «.» before three digits («1.500») reads both ways — one and a half, fifteen hundred — and is no number.
     /// </summary>
     private static bool TryNumber(string raw, out decimal n)
     {
@@ -157,6 +158,7 @@ internal static class PersianAmount
         else if (decimals == 1 && !Thousands(seps[^1]))
         {
             if (groups.Skip(1).SkipLast(1).Any(g => g.Length != 3)) return false;
+            if (seps is ['.'] && groups[1].Length == 3 && groups[0] != "0") return false;
             digits = string.Concat(groups.SkipLast(1)) + "." + groups[^1];
         }
         else if (seps.All(c => c == '.') && groups.Skip(1).All(g => g.Length == 3)) digits = string.Concat(groups);
