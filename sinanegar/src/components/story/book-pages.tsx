@@ -17,7 +17,7 @@ function Cover({ lang }: { lang: Lang }) {
   const c = COPY[lang];
   return (
     <div className="pg pg-cover">
-      <img src="/brand/logo-white.svg" alt="" width={1000} height={974} />
+      <img src="/brand/logo-white.svg" alt="" width={1000} height={974} decoding="sync" />
       <strong>{c.about.cover}</strong>
       <span>{c.about.coverSub}</span>
       <i />
@@ -89,7 +89,7 @@ function Photo({ lang, photo }: { lang: Lang; photo: GalleryPhoto | undefined })
   return (
     <div className="pg pg-photo">
       <figure>
-        <Picture pic={photo.pic} alt={caption} sizes="(min-width: 56rem) 32rem, 88vw" bw />
+        <Picture pic={photo.pic} alt={caption} sizes="(min-width: 56rem) 32rem, 88vw" bw sync />
         {caption ? <figcaption>{caption}</figcaption> : null}
       </figure>
     </div>
@@ -101,7 +101,7 @@ function End({ lang, to, label }: { lang: Lang; to: string; label: string }) {
   return (
     <div className="pg pg-end">
       <div className="pg-body">
-        <img src="/brand/logo.svg" alt="" width={1000} height={974} className="w-[26cqw]" />
+        <img src="/brand/logo.svg" alt="" width={1000} height={974} decoding="sync" className="w-[26cqw]" />
         <p>{c.about.end}</p>
         <Link href={href(lang, to)} className="btn">
           {label}

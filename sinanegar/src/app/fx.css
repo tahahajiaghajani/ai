@@ -405,7 +405,8 @@
     position: relative;
     --ph: min(calc(100svh - var(--head) - 8.5rem), 43rem);
     --bw: min(92vw, calc(var(--ph) * 1.46));
-    --sw: calc(var(--bw) / 2 / var(--strips));
+    --pw: calc(var(--bw) / 2);
+    --sw: calc(var(--pw) / var(--strips));
     --sgn: 1;
   }
   [dir="ltr"] .bk {
@@ -458,7 +459,8 @@
     --step: 90svh;
     --ph: min(calc(100svh - var(--head) - 8rem), 38rem);
     --bw: min(88vw, calc(var(--ph) * 0.69));
-    --sw: calc(var(--bw) / var(--strips));
+    --pw: var(--bw);
+    --sw: calc(var(--pw) / var(--strips));
   }
   .bk[data-mode="spread"] .bk-pin,
   .bk[data-mode="single"] .bk-pin {
@@ -478,8 +480,6 @@
     display: block;
     height: var(--ph);
     width: var(--bw);
-    perspective: 150rem;
-    perspective-origin: 50% 46%;
     transform: translateX(calc(var(--shift, 0) * var(--sgn) * 25%));
   }
   /* a phone's book is centred on a fraction of a pixel: as one layer, the turning leaf and the pages under it are
@@ -534,8 +534,7 @@
     inset-inline-start: 0;
   }
   /* the gutter's shade */
-  .bk[data-mode="spread"] .bk-page::after,
-  .bk-face::before {
+  .bk[data-mode="spread"] .bk-page::after {
     content: "";
     position: absolute;
     inset: 0;
@@ -607,19 +606,28 @@
     inset-inline-start: 0;
     background: linear-gradient(to var(--to-spine, right), #0000004d, #0000 calc(30% + var(--lift, 0) * 40%));
   }
+  /* --eye-x: where the eye stands across a leaf, over the spine (a phone's: over the middle of its one page) */
   .bk[dir="rtl"] {
     --from-spine: left;
     --to-spine: right;
+    --eye-x: 100%;
   }
   .bk[dir="ltr"] {
     --from-spine: right;
     --to-spine: left;
+    --eye-x: 0%;
+  }
+  .bk[data-mode="single"] {
+    --eye-x: 50%;
   }
   .bk[data-mode="single"] .bk-shadow.r {
     display: none;
   }
 
-  /* the turning leaf: a chain of strips, each hinged on the one before, so the paper bends as it turns */
+  /* the turning leaf, cut into strips that lie side by side, each a window onto its slice of the page. Each strip is
+     turned and moved by a transform of its own (book.tsx: lay), and the strips are drawn in order from the spine
+     out: in a bend the outer one is always the nearer, so no strip relies on the browser to sort them in depth.
+     The leaf is flat and carries the book's perspective itself */
   .bk[data-mode="spread"] .bk-leaf,
   .bk[data-mode="single"] .bk-leaf {
     display: block;
@@ -628,80 +636,65 @@
     height: 100%;
     width: 50%;
     z-index: 6;
-    transform-style: preserve-3d;
     pointer-events: none;
     visibility: hidden;
+    perspective: 150rem;
+    perspective-origin: var(--eye-x) 46%;
   }
   .bk[data-mode="single"] .bk-leaf {
     width: 100%;
     inset-inline-end: 0;
   }
-  /* a phone shows one page and no facing one: its stiff leaf (and the riffle) turn away at the spine and pass out of
-     sight there, clipped to the page. Clipping flattens the box, so it carries the book's perspective itself */
+  /* a phone shows one page and no facing one: its leaf (and the riffle) pass out of sight at the spine, cut off
+     there. Only there: lifted towards the eye, the paper may stand out over the board around the page */
   .bk[data-mode="single"] .bk-leaf,
   .bk[data-mode="single"] .bk-riffle {
-    overflow: hidden;
-    transform-style: flat;
-    perspective: 150rem;
-    perspective-origin: 50% 46%;
+    clip-path: inset(-12% 0 -12% -12%);
+  }
+  .bk[data-mode="single"][dir="ltr"] .bk-leaf,
+  .bk[data-mode="single"][dir="ltr"] .bk-riffle {
+    clip-path: inset(-12% -12% -12% 0);
   }
   .bk-leaf[data-on] {
     visibility: visible !important;
   }
-  .bk-strip {
+  /* a strip: a front and a back face, both the size of the strip and two pixels more on its far side (--ext,
+     book.tsx: EXT), which lie under the next strip, drawn over it: no line shows at a joint */
+  .bk-face {
     position: absolute;
     top: 0;
     height: 100%;
-    width: 100%;
-    inset-inline-start: 100%;
-    transform-style: preserve-3d;
-    transform-origin: 100% 50%;
-    transform: rotateY(calc(var(--sgn) * var(--d, 0deg)));
-  }
-  [dir="ltr"] .bk-strip {
-    transform-origin: 0 50%;
-  }
-  .bk-leaf > .bk-strip {
-    width: var(--sw);
-    inset-inline-start: 0;
-    transform: rotateY(calc(var(--sgn) * var(--a0, 0deg)));
-  }
-  .bk-face {
-    position: absolute;
-    inset-block: 0;
-    /* a pixel wider than its strip on each side where it meets a neighbour: whichever of the two lies in front
-       covers their joint, so no line shows between the strips — in either direction of reading. Not at the spine
-       or at the free edge, where nothing lies beyond (the page under the leaf would show a sliver of paper) */
-    --bs: 1px;
-    --be: 1px;
-    inset-inline: calc(var(--bs) * -1) calc(var(--be) * -1);
-    overflow: hidden;
+    --ext: 2px;
+    inset-inline-start: calc(var(--j) * var(--sw));
+    width: calc(var(--sw) + var(--ext));
     backface-visibility: hidden;
     -webkit-backface-visibility: hidden;
-    background: var(--color-paper);
+    pointer-events: none;
+    overflow: hidden;
   }
-  .bk-leaf > .bk-strip > .bk-face {
-    --bs: 0px;
+  .bk-face[data-last] {
+    --ext: 0px;
   }
-  .bk-strip[data-last] > .bk-face {
-    --be: 0px;
-  }
-  .bk-face.back {
-    transform: rotateY(180deg);
-  }
+  /* a face has no ground of its own (a turned strip's ground may be drawn up to a pixel past its edge, over the strip
+     before it): the page it shows is its paper. That page is drawn as one picture and cut at the edge of the strip as
+     a whole (the opacity): cut layer by layer, a paper, a picture's ground and the picture itself each kept a share
+     of the pixel the edge runs through, and under a picture the paper showed there as a fine light line, on screens
+     whose pixels are not a whole number of CSS pixels (a laptop at 125%, many phones) */
   .bk-copy {
     position: absolute;
     top: 0;
     height: 100%;
-    width: calc(var(--sw) * var(--strips));
+    width: var(--pw);
     container-type: size;
+    opacity: 0.999;
   }
-  /* the slice of the page this strip carries (the face's own overreach taken off, so the print runs on unbroken) */
+  /* the slice of the page this strip carries, so the print runs on unbroken from strip to strip. A back face is
+     turned about its own middle, so its spine side is its far one */
   .bk-face.front .bk-copy {
-    inset-inline-start: calc(var(--bs) - var(--j) * var(--sw));
+    inset-inline-start: calc(var(--j) * var(--sw) * -1);
   }
   .bk-face.back .bk-copy {
-    inset-inline-end: calc(var(--bs) - var(--j) * var(--sw));
+    inset-inline-end: calc(var(--j) * var(--sw) * -1);
   }
   /* the gutter's shade travels with the leaf */
   .bk[data-mode="spread"] .bk-copy::after {
@@ -719,28 +712,38 @@
   .bk[data-mode="spread"][dir="ltr"] .bk-face.front .bk-copy::after {
     background: linear-gradient(to right, #0000002e, #0000000f 5%, #0000 16%);
   }
-  /* light: a face darkens as it turns away from the reader — one unbroken gradient over the bent sheet */
-  .bk-face::before {
-    opacity: 0;
+  /* light: a face darkens as it turns away from the eye, from the angle at the spine side of its strip (--s0) to the
+     angle at the far side (--s1), so the shade runs on unbroken over the bent sheet. A leaf's shade lies in its copy,
+     over the slice of the page its strip shows and a pixel past it on both sides, and is cut at the edge of the strip
+     together with the page: a shade of its own, beside the page or as a layer over it, was at times put a pixel off
+     and drew a light or a dark line down a joint */
+  .bk-copy > .bk-shade {
+    position: absolute;
+    top: 0;
+    height: 100%;
+    width: calc(var(--sw) + var(--ext) + 2px);
     z-index: 4;
+    pointer-events: none;
   }
-  @supports (opacity: calc(cos(10deg))) {
-    .bk-face::before {
-      opacity: 1;
-      --t0: calc(var(--a0, 0deg) + (var(--j) - 0.5) * var(--d, 0deg));
-      --t1: calc(var(--a0, 0deg) + (var(--j) + 0.5) * var(--d, 0deg));
-    }
-    .bk-face.front::before {
-      background: linear-gradient(to var(--from-spine, left), rgb(0 0 0 / calc(0.36 * (1 - cos(var(--t0))))), rgb(0 0 0 / calc(0.36 * (1 - cos(var(--t1))))));
-    }
-    .bk-face.back::before {
-      background: linear-gradient(to var(--to-spine, right), rgb(0 0 0 / calc(0.3 * (1 + cos(var(--t0))))), rgb(0 0 0 / calc(0.3 * (1 + cos(var(--t1))))));
-    }
+  .bk-face.front .bk-shade {
+    inset-inline-start: calc(var(--j) * var(--sw) - 1px);
+    background: linear-gradient(to var(--from-spine), rgb(0 0 0 / var(--s0, 0)) 1px, rgb(0 0 0 / var(--s1, 0)) calc(var(--sw) + 1px));
+  }
+  .bk-face.back .bk-shade {
+    inset-inline-end: calc(var(--j) * var(--sw) - 1px);
+    background: linear-gradient(to var(--to-spine), rgb(0 0 0 / var(--s0, 0)) 1px, rgb(0 0 0 / var(--s1, 0)) calc(var(--sw) + 1px));
+  }
+  .bk-sheet > .bk-face.front::after {
+    background: linear-gradient(to var(--from-spine), rgb(0 0 0 / var(--s0, 0)), rgb(0 0 0 / var(--s1, 0)) var(--sw));
+  }
+  .bk-sheet > .bk-face.back::after {
+    background: linear-gradient(to var(--to-spine), rgb(0 0 0 / var(--s0, 0)), rgb(0 0 0 / var(--s1, 0)) var(--sw));
   }
   .pg-blank {
     background: var(--color-mist);
   }
-  /* loose leaves that riffle past when the book is first opened */
+  /* loose leaves that riffle past when the book is first opened: blank, ruled sheets that bend like the leaf, each
+     its own flat scene in the book's perspective (the highest is drawn over the others: book.tsx, flick) */
   .bk[data-mode="spread"] .bk-riffle,
   .bk[data-mode="single"] .bk-riffle {
     display: block;
@@ -752,57 +755,38 @@
     z-index: 7;
     pointer-events: none;
   }
-  .bk[data-mode="spread"] .bk-riffle {
-    transform-style: preserve-3d;
-  }
   .bk[data-mode="single"] .bk-riffle {
     width: 100%;
   }
-  /* a phone's riffle is clipped, so flat (see .bk-leaf): its leaves no longer sort themselves by depth and are
-     stacked by hand, as they would lie — the first to set off has turned the most, is the nearest and lies on top
-     (six leaves: RIFFLE in book.tsx) */
-  .bk[data-mode="single"] .bk-riffle i:nth-child(1) {
-    z-index: 6;
-  }
-  .bk[data-mode="single"] .bk-riffle i:nth-child(2) {
-    z-index: 5;
-  }
-  .bk[data-mode="single"] .bk-riffle i:nth-child(3) {
-    z-index: 4;
-  }
-  .bk[data-mode="single"] .bk-riffle i:nth-child(4) {
-    z-index: 3;
-  }
-  .bk[data-mode="single"] .bk-riffle i:nth-child(5) {
-    z-index: 2;
-  }
-  .bk[data-mode="single"] .bk-riffle i:nth-child(6) {
-    z-index: 1;
-  }
-  .bk-riffle i {
+  .bk-sheet {
     position: absolute;
     inset: 0;
-    transform-origin: 100% 50%;
-    transform-style: preserve-3d;
     visibility: hidden;
+    perspective: 150rem;
+    perspective-origin: var(--eye-x) 46%;
+    --sw: calc(var(--pw) / var(--strips));
   }
-  [dir="ltr"] .bk-riffle i {
-    transform-origin: 0 50%;
+  .bk-sheet[data-on] {
+    visibility: visible;
   }
-  .bk-riffle i::before,
-  .bk-riffle i::after {
+  /* the ruled block of a blank page, its slice on every strip */
+  .bk-sheet > .bk-face {
+    background-image: repeating-linear-gradient(to bottom, #0000 0 1.05rem, #e3e1dc 1.05rem 1.2rem), linear-gradient(var(--color-paper), var(--color-paper));
+    background-repeat: no-repeat;
+    background-size: calc(var(--pw) * 0.72) 68%, 100% 100%;
+  }
+  .bk[dir="rtl"] .bk-sheet > .bk-face.front,
+  .bk[dir="ltr"] .bk-sheet > .bk-face.back {
+    background-position: right calc(var(--pw) * 0.14 - var(--j) * var(--sw)) top 16%, 0 0;
+  }
+  .bk[dir="ltr"] .bk-sheet > .bk-face.front,
+  .bk[dir="rtl"] .bk-sheet > .bk-face.back {
+    background-position: left calc(var(--pw) * 0.14 - var(--j) * var(--sw)) top 16%, 0 0;
+  }
+  .bk-sheet > .bk-face::after {
     content: "";
     position: absolute;
     inset: 0;
-    backface-visibility: hidden;
-    background:
-      linear-gradient(#0000, #0000) padding-box,
-      repeating-linear-gradient(to bottom, #0000 0 1.05rem, #e3e1dc 1.05rem 1.2rem) 50% 16% / 72% 68% no-repeat,
-      var(--color-paper);
-    box-shadow: inset 0 0 3rem #0000000f;
-  }
-  .bk-riffle i::after {
-    transform: rotateY(180deg);
   }
   .bk[data-mode="spread"] .bk-hud,
   .bk[data-mode="single"] .bk-hud {
@@ -915,7 +899,6 @@
   }
   .pg-body p + p {
     margin-block-start: 0.7em;
-    text-indent: 1.4em;
   }
   .pg-body ul {
     list-style: none;
@@ -1061,11 +1044,14 @@
       gap: 0;
     }
   }
+  /* --fit (journey.tsx): in the live scene, the print of both pages and the room around it are made as much smaller
+     as it takes for each page to hold all it carries in the window; never larger than their own size */
   .jr-page {
     position: relative;
     background: var(--color-paper);
     border: 1px solid var(--color-line);
-    padding: clamp(1.6rem, 4vw, 3.2rem) clamp(1.5rem, 4vw, 3.4rem) clamp(1.4rem, 3vw, 2.4rem);
+    padding: calc(clamp(1.6rem, 4vw, 3.2rem) * var(--fit, 1)) calc(clamp(1.5rem, 4vw, 3.4rem) * var(--fit, 1))
+      calc(clamp(1.4rem, 3vw, 2.4rem) * var(--fit, 1));
     display: flex;
     flex-direction: column;
   }
@@ -1075,43 +1061,41 @@
     }
   }
   .jr-page h2 {
-    font-size: clamp(2rem, 3.4vw, 2.9rem);
-    margin-block: 0.4rem 1.3rem;
+    font-size: calc(clamp(2rem, 3.4vw, 2.9rem) * var(--fit, 1));
+    margin-block: calc(0.4rem * var(--fit, 1)) calc(1.3rem * var(--fit, 1));
   }
   .jr-text p,
   .jr-page > p {
-    font-size: clamp(1.2rem, 1.5vw, 1.42rem);
+    --jr-fs: clamp(1.2rem, 1.5vw, 1.42rem);
+    font-size: calc(var(--jr-fs) * var(--fit, 1));
     line-height: 1.9;
     text-align: justify;
   }
   html[lang="en"] .jr-text p,
   html[lang="en"] .jr-page > p {
-    font-size: clamp(1.04rem, 1.25vw, 1.2rem);
+    --jr-fs: clamp(1.04rem, 1.25vw, 1.2rem);
     line-height: 1.62;
   }
+  /* a paragraph begins flush with the others, a little apart from the one before it */
   .jr-text p + p,
   .jr-page > p + p {
     margin-block-start: 0.9em;
-    text-indent: 1.4em;
-  }
-  .jr-k {
-    white-space: nowrap;
   }
   .jr-page .pg-head {
     font-size: 0.82rem;
     padding-block-end: 0.7rem;
-    margin-block-end: 1.4rem;
+    margin-block-end: calc(1.4rem * var(--fit, 1));
   }
   .jr-page .pg-folio {
     margin-block-start: auto;
-    padding-block-start: 1.6rem;
+    padding-block-start: calc(1.6rem * var(--fit, 1));
     font-size: 0.82rem;
   }
   .jr-cta {
     display: flex;
     flex-wrap: wrap;
     gap: 0.75rem;
-    margin-block-start: 1.75rem;
+    margin-block-start: calc(1.75rem * var(--fit, 1));
   }
 
   /* live: one page, pinned; the scroll carries the reader through it to the next */
@@ -1124,9 +1108,10 @@
     height: 100svh;
     overflow: clip;
   }
+  /* the pages keep clear of the hint below them (.jr-hint) */
   .jr[data-mode="live"] .jr-spread {
     position: absolute;
-    inset: var(--head) 0 0;
+    inset: var(--head) 0 2.9rem;
     width: auto;
     display: grid;
     grid-template-columns: 1fr;
@@ -1138,7 +1123,7 @@
   .jr[data-mode="live"] .jr-page {
     grid-area: 1 / 1;
     width: min(100% - 2 * var(--gut), 35rem);
-    max-height: calc(100svh - var(--head) - 3rem);
+    max-height: calc(100svh - var(--head) - 4.4rem);
     border: 1px solid var(--color-line);
     box-shadow: 0 1.6rem 3rem -2.2rem #00000080;
     will-change: transform, opacity;
@@ -1180,18 +1165,18 @@
   }
   @media (max-height: 40rem), (max-width: 30rem) {
     .jr[data-mode="live"] .jr-text p {
-      font-size: 1.06rem;
+      --jr-fs: 1.06rem;
       line-height: 1.72;
     }
     .jr[data-mode="live"] .jr-page h2 {
-      font-size: 1.6rem;
-      margin-block-end: 0.7rem;
+      font-size: calc(1.6rem * var(--fit, 1));
+      margin-block-end: calc(0.7rem * var(--fit, 1));
     }
     .jr[data-mode="live"] .jr-page {
-      padding: 1.1rem 1.25rem 1rem;
+      padding: calc(1.1rem * var(--fit, 1)) 1.25rem calc(1rem * var(--fit, 1));
     }
     .jr[data-mode="live"] .jr-page .pg-head {
-      margin-block-end: 0.7rem;
+      margin-block-end: calc(0.7rem * var(--fit, 1));
     }
   }
 }

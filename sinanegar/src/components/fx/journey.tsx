@@ -24,6 +24,9 @@ import { Arrow } from "@/components/site/icons";
  */
 type Unit = {
   text: string;
+  /** its words (more than one for a key phrase), each with its place across from the middle of the unit: on the page
+   * a line set justified may space them wider than a plain space would */
+  parts: { text: string; off: number }[];
   key: boolean;
   fx: number;
   fy: number;
@@ -67,7 +70,9 @@ function depthAt(t: number): number {
   return (TRAVEL * f) / (1 - (EASE_IN + EASE_OUT) / 2);
 }
 
-/** the words of the paragraphs, each in a span the journey can measure; key words keep their group together */
+/** the words of the paragraphs, each in a span the journey can measure. A key word that goes on from the key word
+ * before it is marked so (data-join): the two travel as one phrase when a line holds them both (Journey: measure),
+ * and the line may still break between them, so it is never left short and stretched wide */
 function Words({ paragraphs, keys }: { paragraphs: string[]; keys: string[] }) {
   let next = 0;
   return (
@@ -75,22 +80,17 @@ function Words({ paragraphs, keys }: { paragraphs: string[]; keys: string[] }) {
       {paragraphs.map((p, pi) => {
         const out: ReactNode[] = [];
         const words = p.split(" ");
+        let after = false;
         for (let i = 0; i < words.length; i++) {
-          let w = words[i];
-          let key = false;
-          if (next < keys.length && w === keys[next]) {
-            key = true;
-            next++;
-            while (next < keys.length && JOINED.has(keys[next]) && words[i + 1] === keys[next]) {
-              w += ` ${words[++i]}`;
-              next++;
-            }
-          }
+          const w = words[i];
+          const key = next < keys.length && w === keys[next];
+          if (key) next++;
           out.push(
-            <span key={i} className={key ? "jr-w jr-k" : "jr-w"}>
+            <span key={i} className={key ? "jr-w jr-k" : "jr-w"} data-join={key && after && JOINED.has(w) ? "" : undefined}>
               {w}
             </span>,
           );
+          after = key;
           // a space between words only: one left after the last word makes the browser justify the closing line too
           if (i < words.length - 1) out.push(" ");
         }
@@ -171,7 +171,34 @@ export function Journey({
       return (v.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
     };
 
+    /** the print of both pages at the largest size, at most their own, at which each page holds all it carries in
+     * the window: a short or a narrow one may not have room for all of it (fx.css: --fit) */
+    const fit = () => {
+      el.style.removeProperty("--fit");
+      // a page holds it all when its last line, the folio (set at its foot by its auto margin), ends inside its
+      // padding: its scrollHeight would let the print run over the padding to the very border. Layout values, which
+      // the transforms of the flight leave alone
+      const holds = () =>
+        [a, b].every((p) => {
+          const last = p.lastElementChild;
+          if (!(last instanceof HTMLElement)) return true;
+          return last.offsetTop + last.offsetHeight <= p.clientHeight - (parseFloat(getComputedStyle(p).paddingBlockEnd) || 0) + 1;
+        });
+      if (holds()) return;
+      let lo = 0.5;
+      let hi = 1;
+      for (let i = 0; i < 7; i++) {
+        const mid = (lo + hi) / 2;
+        el.style.setProperty("--fit", mid.toFixed(3));
+        if (holds()) lo = mid;
+        else hi = mid;
+      }
+      el.style.setProperty("--fit", lo.toFixed(3));
+    };
+    fit();
+
     const measure = () => {
+      fit();
       const pr = pn.getBoundingClientRect();
       W = pr.width;
       H = pr.height;
@@ -194,7 +221,18 @@ export function Journey({
         const desc = m.fontBoundingBoxDescent;
         if (asc + desc > 0) font.ascent = asc / (asc + desc);
       }
-      const spans = Array.from(a.querySelectorAll<HTMLElement>(".jr-w"));
+      // the words where the page has them; a key word that goes on from the one before it, on the same line, joins it
+      const words: { parts: { text: string; mid: number }[]; key: boolean; left: number; right: number; top: number; height: number }[] = [];
+      for (const s of a.querySelectorAll<HTMLElement>(".jr-w")) {
+        const r = s.getBoundingClientRect();
+        const prev = words[words.length - 1];
+        const part = { text: s.textContent || "", mid: (r.left + r.right) / 2 };
+        if (s.hasAttribute("data-join") && prev?.key && Math.abs(prev.top - r.top) < r.height / 2) {
+          prev.parts.push(part);
+          prev.left = Math.min(prev.left, r.left);
+          prev.right = Math.max(prev.right, r.right);
+        } else words.push({ parts: [part], key: s.classList.contains("jr-k"), left: r.left, right: r.right, top: r.top, height: r.height });
+      }
       const cx = W / 2;
       const cy = H / 2;
       const edge = Math.max(14, W * 0.04);
@@ -205,23 +243,22 @@ export function Journey({
       const first = rtl ? 1 : -1;
       const h = font.size * 1.15;
       let nKey = 0;
-      const total = spans.filter((s) => s.classList.contains("jr-k")).length;
-      units = spans.map((s, i) => {
-        const r = s.getBoundingClientRect();
-        const key = s.classList.contains("jr-k");
-        const fx = r.left - pr.left + r.width / 2 - cx;
+      const total = words.filter((w) => w.key).length;
+      units = words.map(({ parts: ws, key, left, right, top, height }, i) => {
+        const mid = (left + right) / 2;
+        const parts = ws.map((w) => ({ text: w.text, off: w.mid - mid }));
+        const fx = mid - pr.left - cx;
         // the baseline: an inline box is as tall as the font's own ascent + descent
-        const fy = r.top - pr.top + r.height * font.ascent - cy;
-        const text = s.textContent || "";
+        const fy = top - pr.top + height * font.ascent - cy;
         if (!key) {
           // the other words fill the depth, roughly in reading order, so the road never runs empty
-          const z = 0.55 + 4.3 * clamp01(0.62 * (i / Math.max(1, spans.length - 1)) + 0.38 * rnd(i));
-          return { text, key, fx, fy, z, dx: 0, dy: 0, until: 1, out: 1 };
+          const z = 0.55 + 4.3 * clamp01(0.62 * (i / Math.max(1, words.length - 1)) + 0.38 * rnd(i));
+          return { text: ws.map((w) => w.text).join(" "), parts, key, fx, fy, z, dx: 0, dy: 0, until: 1, out: 1 };
         }
         // key words are strung along the road in reading order, evenly, so they come at an even pace
         const k = nKey++;
         const z = KEYS_FROM + (total > 1 ? (k / (total - 1)) * (KEYS_TO - KEYS_FROM) : 0);
-        const w = Math.max(1, r.width);
+        const w = Math.max(1, right - left);
         // across, as far to its side as still lets the whole word be read at READ (a long word on a phone keeps
         // to the middle)
         const room = Math.max(0, (W / 2 - edge) / READ - w / 2);
@@ -230,7 +267,7 @@ export function Journey({
         const out = Math.max(1.3, Math.min((W / 2 - edge) / (Math.abs(ax) + w / 2), (H / 2 - edge) / (lane + h / 2)));
         // it is in its lane well before it is near: the farther it waits, the more slowly it moves there
         const until = Math.max(0.3, 0.6 * z * (1 - 1 / Math.min(READ, out)));
-        return { text, key, fx, fy, z, dx: ax - fx, dy: ay - fy, until, out };
+        return { text: ws.map((w) => w.text).join(" "), parts, key, fx, fy, z, dx: ax - fx, dy: ay - fy, until, out };
       });
       a.style.transform = keepA;
       units.sort((p, q) => q.z - p.z);
@@ -291,9 +328,12 @@ export function Journey({
         const alpha = near * (u.key ? Math.max(haze, lerp(1, 0.22, fog)) : haze * lerp(1, 0.5, fog));
         if (alpha < 0.012) continue;
         g.globalAlpha = alpha;
-        g.font = `${u.key && s > 1.2 ? 600 : font.weight} ${size.toFixed(1)}px ${font.family}`;
+        const bold = u.key && s > 1.2;
+        g.font = `${bold ? 600 : font.weight} ${size.toFixed(1)}px ${font.family}`;
         g.fillStyle = u.key ? orange : black;
-        g.fillText(u.text, x, y);
+        // a phrase leaves the page word by word, each where the line set it; once bold (wider), it is set as one
+        if (bold || u.parts.length < 2) g.fillText(u.text, x, y);
+        else for (const part of u.parts) g.fillText(part.text, x + part.off * s, y);
       }
       g.globalAlpha = 1;
     };
@@ -354,6 +394,7 @@ export function Journey({
       cancelAnimationFrame(raf);
       ro.disconnect();
       el.removeAttribute("data-moving");
+      el.style.removeProperty("--fit");
       for (const x of [a, b]) {
         x.style.transform = "";
         x.style.opacity = "";
