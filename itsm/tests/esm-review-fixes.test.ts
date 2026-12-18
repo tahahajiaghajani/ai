@@ -3,6 +3,7 @@
 //     entitlement starts as a draft; a customer files cases only under their own account; brands and notices do not
 //     show customers other accounts; a proactive case never carries the internal incident's title
 //   · only HR of the department starts a journey, and the HR owner it names is HR too
+//   · moving a journey's anchor re-plans from its start day in the organisation's zone, not the UTC date of its start
 //   · a Windows push neither moves an HR case out of its secure workspace nor adds outsiders as its watchers
 //   · technicians do not read each other's positions
 //   · a case's requester neither transfers it nor spawns child cases; a protected case's text stays behind on transfer
@@ -145,6 +146,24 @@ describe("esm/csm/field service review fixes", () => {
     await w.o.post(`${w.P}/r/journey_template_activity`, { template_id: t2.row.id, code: "ack", name: "خواندن آیین‌نامه", kind: "acknowledge", assignee: "subject", start_offset: null, duration_days: 2 });
     const ok = await w.p.hrdesk.client.post(`${w.P}/esm/journeys`, { template_id: t2.row.id, anchor_date: dayFrom(3), subject_person_id: w.p.emp.userId, manager_id: w.p.mgr.userId, hr_owner_id: w.p.hr.userId });
     expect(ok.journey.hr_owner_id).toBe(w.p.hr.userId);
+  });
+
+  it("re-plans a journey from its start day in the organisation's zone, not the UTC date of its start", async () => {
+    const tpl = await w.o.post(`${w.P}/r/journey_template`, { name: "آزمون برنامهٔ دوباره", type: "custom", department_id: w.dept.hr.id, owner_group_id: w.g["کارشناسان منابع انسانی"] });
+    await w.o.post(`${w.P}/r/journey_template_activity`, { template_id: tpl.row.id, code: "intro", name: "آشنایی", kind: "acknowledge", assignee: "subject", start_offset: null, duration_days: 1 });
+    const res = await w.p.hrdesk.client.post(`${w.P}/esm/journeys`, { template_id: tpl.row.id, anchor_date: dayFrom(10), subject_person_id: w.p.emp.userId, manager_id: w.p.mgr.userId });
+    const id = String(res.journey.id);
+    await w.drain();
+    // begun at 00:30 on Friday 2026-12-18 in Tehran, 21:00 UTC on the Thursday: the activity that starts with the
+    // journey starts on the Saturday, and moving the anchor keeps it there (the UTC date moved it to the Thursday)
+    await sysWrite((tx) => updateIn(tx, w.sys, "journey", id, { started_at: "2026-12-17T21:00:00.000Z" }, { trusted: true, keepVersion: true }));
+    const j = await w.get("journey", id, w.p.hrdesk.client);
+    await w.p.hrdesk.client.patch(`${w.P}/r/journey/${id}`, { anchor_date: dayFrom(12), version: j.version });
+    const tr = await w.p.hrdesk.client.get(`${w.P}/esm/journeys/${id}/tracker`);
+    const intro = tr.activities.find((a: Record<string, any>) => a.code === "intro");
+    expect([intro.start_date, intro.due_date]).toEqual(["2026-12-19", "2026-12-20"]);
+    // its HR task follows the due date
+    expect(tr.tasks.map((t: Record<string, any>) => t.due_date)).toEqual(["2026-12-20"]);
   });
 
   // ----- department cases -------------------------------------------------------------------------------------------
