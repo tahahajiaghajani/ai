@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { flushSync } from "react-dom";
-import { clamp01, easeInOut, onScrollFrame, smooth, useMotion } from "@/components/fx/motion";
+import { clamp01, easeInOut, onScrollFrame, useMotion } from "@/components/fx/motion";
 import { num, type Lang } from "@/lib/i18n";
 
 /**
@@ -12,10 +12,12 @@ import { num, type Lang } from "@/lib/i18n";
  * like loose proofs. With motion the section is pinned and becomes a book — an open spread on wide windows
  * (leaf i carries page 2i on its front and 2i+1 on its back), one page per leaf on phones. Pages at rest are the
  * real elements; only the leaf that is in the air is a 3D copy, cut into strips hinged on one another so the
- * paper bends as it turns (.bk-leaf, fx.css).
+ * paper bends as it turns (.bk-leaf, fx.css). On a phone it is one stiff sheet that turns away at the spine: the
+ * joints of the strips drew fine vertical lines on some phone screens.
  *
  * On first sight the cover opens by itself and a few leaves riffle past; after that every stretch of scroll
- * turns one leaf, forwards or back, with a still moment on every spread.
+ * turns one leaf, forwards or back, with a still moment on every spread. The leaf follows the scroll softly
+ * (FOLLOW), so a turn takes its time even when the wheel moves in jumps.
  */
 const STRIPS = 10;
 /** how far the spine side of a leaf trails behind its free edge, as a share of one turn */
@@ -26,6 +28,8 @@ const OPEN_MS = 1150;
 const RIFFLE = 6;
 /** on a phone, the least time one leaf takes to turn, however far a flick of the thumb carries the page */
 const TURN_MS = 850;
+/** the share of the way to the scroll still left after a frame (1/60 s): open book, phone */
+const FOLLOW = { spread: 0.9, single: 0.78 };
 
 type Mode = "static" | "spread" | "single";
 
@@ -34,16 +38,16 @@ const ease = (x: number) => {
   return t * t * (3 - 2 * t);
 };
 
-function Strips({ j, front, back }: { j: number; front: ReactNode; back: ReactNode }) {
+function Strips({ j, count, front, back }: { j: number; count: number; front: ReactNode; back: ReactNode }) {
   return (
-    <div className="bk-strip" style={{ "--j": j } as CSSProperties} data-last={j + 1 < STRIPS ? undefined : ""}>
+    <div className="bk-strip" style={{ "--j": j } as CSSProperties} data-last={j + 1 < count ? undefined : ""}>
       <div className="bk-face front">
         <div className="bk-copy">{front}</div>
       </div>
       <div className="bk-face back">
         <div className="bk-copy">{back}</div>
       </div>
-      {j + 1 < STRIPS ? <Strips j={j + 1} front={front} back={back} /> : null}
+      {j + 1 < count ? <Strips j={j + 1} count={count} front={front} back={back} /> : null}
     </div>
   );
 }
@@ -63,6 +67,7 @@ export function Book({ lang, pages, hint, label }: { lang: Lang; pages: ReactNod
 
   const n = pages.length;
   const single = mode === "single";
+  const strips = single ? 1 : STRIPS;
   const leaves = single ? n : Math.ceil(n / 2);
   // the last position the scroll reaches: the last page lying open (with an even count, the book closed again)
   const max = single ? n - 1 : n % 2 ? leaves - 1 : leaves;
@@ -122,13 +127,14 @@ export function Book({ lang, pages, hint, label }: { lang: Lang; pages: ReactNod
           s.turn = k;
           flushSync(() => setTurn(k));
         }
-        const edge = 180 * ease(t / (1 - LAG));
-        const spine = 180 * ease((t - LAG) / (1 - LAG));
+        // the free edge leads and the spine side follows, so the sheet bends. A phone's stiff sheet turns whole, and
+        // with no facing page it is gone once it stands upright (the leaf is clipped to the page, fx.css): its turn
+        // of the stretch is the way up to there
+        const edge = single ? 90 * ease(t) : 180 * ease(t / (1 - LAG));
+        const spine = single ? edge : 180 * ease((t - LAG) / (1 - LAG));
         const mean = (edge + spine) / 2;
         lf.style.setProperty("--a0", `${spine.toFixed(2)}deg`);
-        lf.style.setProperty("--d", `${((edge - spine) / (STRIPS - 1)).toFixed(2)}deg`);
-        // a phone shows one page: the turned leaf leaves the window instead of landing on a facing page
-        lf.style.opacity = single ? String(1 - smooth(96, 166, mean)) : "";
+        lf.style.setProperty("--d", single ? "0deg" : `${((edge - spine) / (STRIPS - 1)).toFixed(2)}deg`);
         const m2 = Math.sin((mean * Math.PI) / 90);
         su = Math.max(0, m2);
         sr = Math.max(0, -m2);
@@ -178,7 +184,7 @@ export function Book({ lang, pages, hint, label }: { lang: Lang; pages: ReactNod
           flick();
         }
       } else {
-        const step = (s.target - s.pos) * (1 - Math.pow(0.78, dt / 16.7));
+        const step = (s.target - s.pos) * (1 - Math.pow(single ? FOLLOW.single : FOLLOW.spread, dt / 16.7));
         const most = single ? dt / TURN_MS : Infinity;
         s.pos += Math.max(-most, Math.min(most, step));
         if (Math.abs(s.target - s.pos) < 0.0009) s.pos = s.target;
@@ -199,7 +205,8 @@ export function Book({ lang, pages, hint, label }: { lang: Lang; pages: ReactNod
       const span = r.height - vh;
       const at = (span > 0 ? clamp01(-r.top / span) : 0) * flips;
       const k = Math.min(flips - 1, Math.floor(at));
-      s.target = Math.min(max, 1 + k + smooth(DWELL, 1 - DWELL, at - k));
+      // between the still moments the leaf moves evenly with the scroll: its own turn eases in and out (paint)
+      s.target = Math.min(max, 1 + k + clamp01((at - k - DWELL) / (1 - 2 * DWELL)));
       if (s.opened < 1 && !s.opening) {
         if (r.bottom < 0) {
           // passed while out of sight: coming back from below finds the book open at its last page
@@ -234,7 +241,6 @@ export function Book({ lang, pages, hint, label }: { lang: Lang; pages: ReactNod
       bk.removeEventListener("focusin", onFocus);
       show([]);
       lf.removeAttribute("data-on");
-      lf.style.opacity = "";
       bk.style.removeProperty("--shift");
     };
   }, [mode, single, leaves, max, flips, n, lang]);
@@ -250,7 +256,7 @@ export function Book({ lang, pages, hint, label }: { lang: Lang; pages: ReactNod
       className="bk"
       dir={lang === "fa" ? "rtl" : "ltr"}
       data-mode={live ? mode : undefined}
-      style={{ "--flips": flips, "--strips": STRIPS } as CSSProperties}
+      style={{ "--flips": flips, "--strips": strips } as CSSProperties}
       aria-label={label}
     >
       <div className="bk-pin">
@@ -264,7 +270,7 @@ export function Book({ lang, pages, hint, label }: { lang: Lang; pages: ReactNod
           <div ref={shadowU} className="bk-shadow u" aria-hidden="true" />
           <div ref={shadowR} className="bk-shadow r" aria-hidden="true" />
           <div ref={leaf} className="bk-leaf" aria-hidden="true" inert>
-            {live ? <Strips j={0} front={front} back={back} /> : null}
+            {live ? <Strips j={0} count={strips} front={front} back={back} /> : null}
           </div>
           <div ref={riffle} className="bk-riffle" aria-hidden="true">
             {Array.from({ length: RIFFLE }, (_, i) => (

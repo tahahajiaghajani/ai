@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { typeUnits } from "@/lib/typeset";
-import { afterIntro, motionAllowed } from "@/components/fx/motion";
+import { afterIntro, introGone, motionAllowed } from "@/components/fx/motion";
 
 /**
  * The opening of the site: an old typewriter writes the name and the slogan. The typebars really swing — a fan
@@ -11,7 +11,7 @@ import { afterIntro, motionAllowed } from "@/components/fx/motion";
  * returns. The words in `accent` are typed with the orange half of the ribbon.
  * The server sends the finished text; this only plays over it (and never without motion).
  *
- * It plays once the fonts are in and the white sheet of a first visit has lifted. Only a deliberate gesture
+ * It plays as soon as the fonts are in — on a first visit, as the white sheet begins to fade. Only a deliberate gesture
  * ends it early — the skip button, a click on the paper, Escape, Enter or the space bar — or the visitor
  * scrolling the machine (almost) out of sight; scrolling past it, turning a phone or resizing the window does not.
  */
@@ -158,8 +158,8 @@ export function Typewriter({ lines, accent, cornerA, cornerB, labels }: { lines:
     window.addEventListener("resize", refit);
     try {
       // feed the paper in
-      move(0, 720, "cubic-bezier(.22,.8,.2,1)");
-      await sleep(860);
+      move(0, 460, "cubic-bezier(.22,.8,.2,1)");
+      await sleep(520);
 
       for (let i = 0; i < units.length; i++) {
         if (!alive()) return;
@@ -194,7 +194,7 @@ export function Typewriter({ lines, accent, cornerA, cornerB, labels }: { lines:
     }
   }, [finish, strike]);
 
-  // start: after the fonts are in and — on the first visit — after the logo has been written
+  // start: once the fonts are in and — on the first visit — as the sheet over the written logo starts to fade
   useEffect(() => {
     if (!motionAllowed()) {
       setState("done");
@@ -207,15 +207,15 @@ export function Typewriter({ lines, accent, cornerA, cornerB, labels }: { lines:
       wait = afterIntro(() => {
         void document.fonts.ready.then(() => {
           window.clearTimeout(timer);
-          timer = window.setTimeout(start, 380);
+          timer = window.setTimeout(start, 60);
         });
-      });
+      }, true);
     };
     const start = () => {
       const el = root.current;
       if (gone || !el) return;
       // the sheet came back (the page was taken over late): wait for it again
-      if (document.documentElement.dataset.intro) return begin();
+      if (!introGone(true)) return begin();
       // stillness asked for while it waited, or a visitor who has already scrolled past: the page is simply written
       if (!motionAllowed() || inSight(el.querySelector(".tw-stage") ?? el) < SEEN) finish(false);
       else void play();

@@ -18,8 +18,9 @@ import { Arrow } from "@/components/site/icons";
  * The trick that makes the start seamless: a word at depth z is placed at (its flat position × z) and drawn
  * z times larger, so from the starting point every word projects exactly where the page had it.
  *
- * The flight follows the scroll, eased and never faster than PACE: a flick of the thumb sets it going but cannot
- * rush the reader past the words.
+ * The flight follows the scroll, lightly eased: in the middle of the road it may trail it by a little (SLACK), at
+ * its two ends not at all — the next page has landed when the scroll says so, and going back the first page is in
+ * its place before the scene lets the window go.
  */
 type Unit = {
   text: string;
@@ -41,12 +42,12 @@ const FRAME_Z = 0.42; // the paper itself: the first thing the reader passes thr
 const KEYS_FROM = 1; // the depths of the first key word and of the last (which fades just before the next page)
 const KEYS_TO = 5;
 const READ = 3; // the scale at which a key word is read, at its side of the road
-const SOFT = 0.12; // the share of the flight spent gathering speed at its start and losing it at its end
+const EASE_IN = 0.12; // the share of the flight spent gathering speed at its start…
+const EASE_OUT = 0.07; // …and losing it at its end, where the next page lands
 const FROM = 0.03; // the flight takes the scroll from FROM to FROM + SPAN; before it the page is still, after it
 const SPAN = 0.85; // the next page rests
-const PACE = 0.5; // the fastest the reader moves, in depth per second, however fast the page is scrolled
-/** depth per unit of scroll in the even middle of the flight */
-const RATE = TRAVEL / ((1 - SOFT) * SPAN);
+const SLACK = 0.05; // the most the flight trails the scroll (a share of it), none at the ends of the flight
+const FOLLOW = 0.8; // the share of the distance to the scroll still left after a frame (1/60 s)
 const JOINED = new Set(["دیجیتال", "مصنوعی", "libraries", "intelligence."]);
 
 /** a steady pseudo-random number for a word's index, so a re-measure keeps every depth */
@@ -57,8 +58,13 @@ function rnd(i: number): number {
 
 /** how deep the reader is at a point of the flight (0…1): an even speed, gathered softly and softly lost */
 function depthAt(t: number): number {
-  const f = t < SOFT ? (t * t) / (2 * SOFT) : t > 1 - SOFT ? 1 - SOFT - (1 - t) ** 2 / (2 * SOFT) : t - SOFT / 2;
-  return (TRAVEL * f) / (1 - SOFT);
+  const f =
+    t < EASE_IN
+      ? (t * t) / (2 * EASE_IN)
+      : t > 1 - EASE_OUT
+        ? 1 - EASE_IN / 2 - EASE_OUT / 2 - (1 - t) ** 2 / (2 * EASE_OUT)
+        : t - EASE_IN / 2;
+  return (TRAVEL * f) / (1 - (EASE_IN + EASE_OUT) / 2);
 }
 
 /** the words of the paragraphs, each in a span the journey can measure; key words keep their group together */
@@ -292,7 +298,7 @@ export function Journey({
       g.globalAlpha = 1;
     };
 
-    // the flight follows the scroll (target) at its own pace (shown); out of sight it simply is where the scroll is
+    // the flight (shown) follows the scroll (target); out of sight it simply is where the scroll is
     let target = 0;
     let shown = -1;
     let seen = false;
@@ -304,15 +310,11 @@ export function Journey({
       last = now;
       if (shown < 0 || !seen) shown = target;
       else {
-        // the still stretches at both ends change nothing on screen: they are passed at once, so the pace holds the
-        // reader back only where the reader moves
-        const lo = FROM;
-        const hi = FROM + SPAN;
-        if (target > shown) shown = shown >= hi ? target : Math.max(shown, Math.min(target, lo));
-        else shown = shown <= lo ? target : Math.min(shown, Math.max(target, hi));
-        const step = (target - shown) * (1 - Math.pow(0.84, dt / 16.7));
-        const most = (PACE * dt) / 1000 / RATE;
-        shown += Math.max(-most, Math.min(most, step));
+        shown += (target - shown) * (1 - Math.pow(FOLLOW, dt / 16.7));
+        // it may trail the scroll in the middle of the road only, so it lands (and, going back, starts from the first
+        // page) exactly where the scroll does; the still stretches beyond are no road at all
+        const slack = SLACK * clamp01(Math.min(target - FROM, FROM + SPAN - target) / SLACK);
+        shown = Math.min(target + slack, Math.max(target - slack, shown));
         if (Math.abs(target - shown) < 0.0002) shown = target;
       }
       draw(shown);

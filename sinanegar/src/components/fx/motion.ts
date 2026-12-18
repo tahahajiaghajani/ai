@@ -29,23 +29,28 @@ export function useMotion(): boolean {
   return useSyncExternalStore(subscribe, motionAllowed, () => false);
 }
 
+/** the white sheet of a first visit (html[data-intro], see intro.tsx) is gone — or, `early`, fading away ("out") */
+export function introGone(early = false): boolean {
+  const v = document.documentElement.dataset.intro;
+  return !v || (early && v === "out");
+}
+
 /**
- * Runs `fn` once the white sheet of a first visit (html[data-intro], see intro.tsx) is gone — at once when there
+ * Runs `fn` once the white sheet of a first visit is gone (`early`: once it starts to fade) — at once when there
  * is none. It watches the flag itself, so it fires however the sheet went: written to the end, skipped, or taken
  * away by the boot failsafe. Returns a function that cancels the wait.
  */
-export function afterIntro(fn: () => void): () => void {
-  const h = document.documentElement;
-  if (!h.dataset.intro) {
+export function afterIntro(fn: () => void, early = false): () => void {
+  if (introGone(early)) {
     fn();
     return () => {};
   }
   const mo = new MutationObserver(() => {
-    if (h.dataset.intro) return;
+    if (!introGone(early)) return;
     mo.disconnect();
     fn();
   });
-  mo.observe(h, { attributes: true, attributeFilter: ["data-intro"] });
+  mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-intro"] });
   return () => mo.disconnect();
 }
 
