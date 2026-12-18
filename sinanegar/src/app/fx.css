@@ -104,12 +104,12 @@
     color: var(--color-accent);
   }
   /* before the typing (with JavaScript and motion) the paper is blank; while typing only the struck letters
-     show. The second rule needs no html.js: the typing itself proves the script runs */
+     show. The typing rules need no html.js: the typing itself proves the script runs */
   html.js:not([data-motion="off"]) .tw[data-state="idle"] .tw-u,
-  .tw[data-state="typing"] .tw-u {
+  html:not([data-motion="off"]) .tw[data-state="typing"] .tw-u {
     opacity: 0;
   }
-  .tw[data-state="typing"] .tw-u.on {
+  html:not([data-motion="off"]) .tw[data-state="typing"] .tw-u.on {
     opacity: var(--ink, 1);
     animation: tw-ink 0.12s ease-out;
   }

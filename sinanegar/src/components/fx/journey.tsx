@@ -304,6 +304,12 @@ export function Journey({
       last = now;
       if (shown < 0 || !seen) shown = target;
       else {
+        // the still stretches at both ends change nothing on screen: they are passed at once, so the pace holds the
+        // reader back only where the reader moves
+        const lo = FROM;
+        const hi = FROM + SPAN;
+        if (target > shown) shown = shown >= hi ? target : Math.max(shown, Math.min(target, lo));
+        else shown = shown <= lo ? target : Math.min(shown, Math.max(target, hi));
         const step = (target - shown) * (1 - Math.pow(0.84, dt / 16.7));
         const most = (PACE * dt) / 1000 / RATE;
         shown += Math.max(-most, Math.min(most, step));

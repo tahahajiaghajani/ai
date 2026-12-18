@@ -139,6 +139,8 @@ export function Typewriter({ lines, accent, cornerA, cornerB, labels }: { lines:
       py = mc.offsetTop;
     };
     const move = (i: number, ms: number, ease = "cubic-bezier(.3,.7,.3,1)") => {
+      // once the typing is over (skipped, say, during the pause of a space) the finished page stays where it is
+      if (!alive()) return;
       at = i;
       pp.style.transition = ms ? `transform ${ms}ms ${ease}` : "none";
       pp.style.transform = `translate3d(${px - pos[i].x}px, ${py - pos[i].y}px, 0)`;
@@ -214,8 +216,8 @@ export function Typewriter({ lines, accent, cornerA, cornerB, labels }: { lines:
       if (gone || !el) return;
       // the sheet came back (the page was taken over late): wait for it again
       if (document.documentElement.dataset.intro) return begin();
-      // a visitor who has already scrolled past finds the page written
-      if (inSight(el.querySelector(".tw-stage") ?? el) < SEEN) finish(false);
+      // stillness asked for while it waited, or a visitor who has already scrolled past: the page is simply written
+      if (!motionAllowed() || inSight(el.querySelector(".tw-stage") ?? el) < SEEN) finish(false);
       else void play();
     };
     begin();
