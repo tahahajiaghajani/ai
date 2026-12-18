@@ -27,7 +27,7 @@ export async function HomePage({ lang }: { lang: Lang }) {
         accent={s.slogan.accent}
         cornerA={c.home.est}
         cornerB={c.home.licence}
-        labels={{ skip: c.common.skip, replay: c.common.replay, soundOn: c.common.soundOn, soundOff: c.common.soundOff, cue: c.common.scroll }}
+        labels={{ skip: c.common.skip, cue: c.common.scroll }}
       />
       <Journey
         lang={lang}

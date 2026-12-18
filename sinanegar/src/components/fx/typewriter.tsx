@@ -2,77 +2,35 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { typeUnits } from "@/lib/typeset";
-import { motionAllowed } from "@/components/fx/motion";
+import { afterIntro, motionAllowed } from "@/components/fx/motion";
 
 /**
  * The opening of the site: an old typewriter writes the name and the slogan. The typebars really swing — a fan
  * of bars lies under a fixed print point, the bar of each letter rises, strikes, and at that instant the letter
  * is on the paper; the ribbon hops, the carriage (the paper) steps one letter over, and at the end of a line it
- * rings and returns. The words in `accent` are typed with the orange half of the ribbon.
+ * returns. The words in `accent` are typed with the orange half of the ribbon.
  * The server sends the finished text; this only plays over it (and never without motion).
+ *
+ * It plays once the fonts are in and the white sheet of a first visit has lifted. Only a deliberate gesture
+ * ends it early — the skip button, a click on the paper, Escape, Enter or the space bar — or the visitor
+ * scrolling the machine (almost) out of sight; scrolling past it, turning a phone or resizing the window does not.
  */
 const BARS = 41;
 const SPREAD = 58;
 const REST = -57; // the resting tilt of a bar — the same number as in fx.css
+/** below this share of the stage in sight the typing is over: the visitor has moved on */
+const SEEN = 0.35;
 
-type Labels = { skip: string; replay: string; soundOn: string; soundOff: string; cue: string };
-
-class Sfx {
-  private ctx: AudioContext;
-  private noise: AudioBuffer;
-  constructor() {
-    const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    this.ctx = new Ctor();
-    this.noise = this.ctx.createBuffer(1, this.ctx.sampleRate * 0.4, this.ctx.sampleRate);
-    const d = this.noise.getChannelData(0);
-    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
-  }
-  private burst(freq: number, q: number, gain: number, dur: number) {
-    const t = this.ctx.currentTime;
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noise;
-    const f = this.ctx.createBiquadFilter();
-    f.type = "bandpass";
-    f.frequency.value = freq;
-    f.Q.value = q;
-    const g = this.ctx.createGain();
-    g.gain.setValueAtTime(gain, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    src.connect(f).connect(g).connect(this.ctx.destination);
-    src.start(t, Math.random() * 0.2, dur + 0.02);
-  }
-  private tone(freq: number, gain: number, dur: number, type: OscillatorType = "sine") {
-    const t = this.ctx.currentTime;
-    const o = this.ctx.createOscillator();
-    o.type = type;
-    o.frequency.value = freq;
-    const g = this.ctx.createGain();
-    g.gain.setValueAtTime(gain, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    o.connect(g).connect(this.ctx.destination);
-    o.start(t);
-    o.stop(t + dur + 0.02);
-  }
-  key() {
-    this.burst(2300 + Math.random() * 500, 1.1, 0.5, 0.045);
-    this.tone(150, 0.3, 0.06, "triangle");
-  }
-  space() {
-    this.burst(900, 0.8, 0.22, 0.06);
-  }
-  bell() {
-    this.tone(2093, 0.16, 1.1);
-    this.tone(3136, 0.07, 0.8);
-  }
-  ret() {
-    this.burst(600, 0.6, 0.2, 0.38);
-  }
-  close() {
-    void this.ctx.close();
-  }
-}
+type Labels = { skip: string; cue: string };
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** the share of an element inside the window */
+function inSight(el: Element): number {
+  const r = el.getBoundingClientRect();
+  if (!r.height) return 0;
+  return Math.max(0, Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0)) / r.height;
+}
 
 export function Typewriter({ lines, accent, cornerA, cornerB, labels }: { lines: string[]; accent?: string; cornerA: string; cornerB: string; labels: Labels }) {
   const root = useRef<HTMLElement>(null);
@@ -81,9 +39,7 @@ export function Typewriter({ lines, accent, cornerA, cornerB, labels }: { lines:
   const machine = useRef<HTMLDivElement>(null);
   const ribbon = useRef<HTMLSpanElement>(null);
   const token = useRef(0);
-  const sfx = useRef<Sfx | null>(null);
   const [state, setState] = useState<"idle" | "typing" | "done">("idle");
-  const [sound, setSound] = useState(false);
 
   const typed = useMemo(
     () =>
@@ -147,7 +103,6 @@ export function Typewriter({ lines, accent, cornerA, cornerB, labels }: { lines:
       paper.current.style.transition = animated ? "transform 1s cubic-bezier(.22,.8,.2,1)" : "none";
       paper.current.style.transform = "none";
     }
-    if (machine.current) machine.current.style.transform = "";
     setState("done");
   }, []);
 
@@ -155,78 +110,86 @@ export function Typewriter({ lines, accent, cornerA, cornerB, labels }: { lines:
     const el = root.current;
     const pp = paper.current;
     const mc = machine.current;
-    if (!el || !pp || !mc) return;
+    const stage = el?.querySelector<HTMLElement>(".tw-stage");
+    if (!el || !pp || !mc || !stage) return;
     const my = ++token.current;
     const alive = () => token.current === my;
-    const stage = el.querySelector<HTMLElement>(".tw-stage")!;
     const units = Array.from(el.querySelectorAll<HTMLElement>(".tw-u"));
     units.forEach((u) => u.classList.remove("on"));
     setState("typing");
 
-    // where every keystroke lands on the resting paper
-    pp.style.transition = "none";
-    pp.style.transform = "none";
-    const sr = stage.getBoundingClientRect();
-    const rtl = getComputedStyle(el).direction === "rtl";
-    const R = el.querySelector<HTMLElement>(".tw-bar")?.offsetHeight || 260;
-    const pos = units.map((u) => {
-      const r = u.getBoundingClientRect();
-      const lr = (u.parentElement as HTMLElement).getBoundingClientRect();
-      return { x: r.left + r.width / 2 - sr.left, y: lr.top + lr.height / 2 - sr.top, line: u.parentElement };
-    });
-    const widest = Math.max(...Array.from(el.querySelectorAll<HTMLElement>(".tw-line")).map((l) => {
-      const first = l.firstElementChild?.getBoundingClientRect();
-      const last = l.lastElementChild?.getBoundingClientRect();
-      return first && last ? Math.abs(last.left - first.left) + Math.max(first.width, last.width) : 0;
-    }));
-    // the print point: the middle of the stage when a whole line fits beside it, otherwise pushed towards the
-    // side the line starts from (never so far that the fan of bars leaves the screen)
-    const half = R * Math.sin((SPREAD * Math.PI) / 180) + 10;
-    const px = rtl ? Math.min(sr.width / 2, Math.max(half, sr.width - widest - 14)) : Math.max(sr.width / 2, Math.min(sr.width - half, widest + 14));
-    const py = mc.offsetTop;
-    mc.style.transform = `translateX(${px - sr.width / 2}px)`;
-
+    // where every keystroke lands on the resting paper. The print point is the middle of the stage, where the
+    // machine stands; on a narrow screen the carriage carries a long line past the edge, as a real one does.
+    let pos: { x: number; y: number; line: Element | null }[] = [];
+    let px = 0;
+    let py = 0;
+    let size = "";
+    let at = 0;
+    const measure = () => {
+      pp.style.transition = "none";
+      pp.style.transform = "none";
+      const sr = stage.getBoundingClientRect();
+      size = `${sr.width}x${sr.height}`;
+      pos = units.map((u) => {
+        const r = u.getBoundingClientRect();
+        const lr = (u.parentElement as HTMLElement).getBoundingClientRect();
+        return { x: r.left + r.width / 2 - sr.left, y: lr.top + lr.height / 2 - sr.top, line: u.parentElement };
+      });
+      px = sr.width / 2;
+      py = mc.offsetTop;
+    };
     const move = (i: number, ms: number, ease = "cubic-bezier(.3,.7,.3,1)") => {
-      pp.style.transition = `transform ${ms}ms ${ease}`;
+      at = i;
+      pp.style.transition = ms ? `transform ${ms}ms ${ease}` : "none";
       pp.style.transform = `translate3d(${px - pos[i].x}px, ${py - pos[i].y}px, 0)`;
     };
-    // feed the paper in
-    move(0, 720, "cubic-bezier(.22,.8,.2,1)");
-    await sleep(860);
-
-    for (let i = 0; i < units.length; i++) {
+    // a turned phone or a resized window moves the letters: measure them again and type on
+    const refit = () => {
       if (!alive()) return;
-      const u = units[i];
-      const c = u.dataset.c || "";
-      if (u.dataset.s !== undefined) {
-        sfx.current?.space();
-        await sleep(50 + Math.random() * 30);
-      } else {
-        strike(barOf(c), u.classList.contains("o"));
-        await sleep(55);
+      const sr = stage.getBoundingClientRect();
+      if (`${sr.width}x${sr.height}` === size) return;
+      measure();
+      move(at, 0);
+    };
+
+    measure();
+    window.addEventListener("resize", refit);
+    try {
+      // feed the paper in
+      move(0, 720, "cubic-bezier(.22,.8,.2,1)");
+      await sleep(860);
+
+      for (let i = 0; i < units.length; i++) {
         if (!alive()) return;
-        u.style.setProperty("--ink", (0.84 + Math.random() * 0.16).toFixed(2));
-        u.classList.add("on");
-        sfx.current?.key();
-        text.current?.animate([{ transform: "translateY(0)" }, { transform: "translateY(1.5px)" }, { transform: "translateY(0)" }], { duration: 90 });
+        const u = units[i];
+        const c = u.dataset.c || "";
+        if (u.dataset.s !== undefined) {
+          await sleep(50 + Math.random() * 30);
+        } else {
+          strike(barOf(c), u.classList.contains("o"));
+          await sleep(55);
+          if (!alive()) return;
+          u.style.setProperty("--ink", (0.84 + Math.random() * 0.16).toFixed(2));
+          u.classList.add("on");
+          text.current?.animate([{ transform: "translateY(0)" }, { transform: "translateY(1.5px)" }, { transform: "translateY(0)" }], { duration: 90 });
+        }
+        if (i + 1 >= units.length) break;
+        if (pos[i + 1].line !== pos[i].line) {
+          // end of the line: a breath, then the carriage returns and the platen turns one line
+          await sleep(360);
+          if (!alive()) return;
+          move(i + 1, 440, "cubic-bezier(.5,0,.2,1)");
+          await sleep(600);
+        } else {
+          move(i + 1, 60);
+          await sleep(24 + Math.random() * 34 + (/[،,؛;.:]/.test(c) ? 200 : 0));
+        }
       }
-      if (i + 1 >= units.length) break;
-      if (pos[i + 1].line !== pos[i].line) {
-        // end of the line: the bell, then the carriage returns and the platen turns one line
-        await sleep(120);
-        sfx.current?.bell();
-        await sleep(240);
-        if (!alive()) return;
-        sfx.current?.ret();
-        move(i + 1, 440, "cubic-bezier(.5,0,.2,1)");
-        await sleep(600);
-      } else {
-        move(i + 1, 60);
-        await sleep(24 + Math.random() * 34 + (/[،,؛;.:]/.test(c) ? 200 : 0));
-      }
+      await sleep(520);
+      if (alive()) finish(true);
+    } finally {
+      window.removeEventListener("resize", refit);
     }
-    await sleep(520);
-    if (alive()) finish(true);
   }, [finish, strike]);
 
   // start: after the fonts are in and — on the first visit — after the logo has been written
@@ -237,50 +200,52 @@ export function Typewriter({ lines, accent, cornerA, cornerB, labels }: { lines:
     }
     let gone = false;
     let timer = 0;
-    const start = () => {
-      if (gone) return;
-      if (window.scrollY > window.innerHeight * 0.6) finish(false);
-      else void play();
-    };
+    let wait = () => {};
     const begin = () => {
-      window.clearTimeout(timer);
-      void document.fonts.ready.then(() => {
-        timer = window.setTimeout(start, 380);
+      wait = afterIntro(() => {
+        void document.fonts.ready.then(() => {
+          window.clearTimeout(timer);
+          timer = window.setTimeout(start, 380);
+        });
       });
     };
-    if (document.documentElement.dataset.intro) {
-      window.addEventListener("sn:intro-done", begin, { once: true });
-      timer = window.setTimeout(begin, 12000);
-    } else begin();
+    const start = () => {
+      const el = root.current;
+      if (gone || !el) return;
+      // the sheet came back (the page was taken over late): wait for it again
+      if (document.documentElement.dataset.intro) return begin();
+      // a visitor who has already scrolled past finds the page written
+      if (inSight(el.querySelector(".tw-stage") ?? el) < SEEN) finish(false);
+      else void play();
+    };
+    begin();
     const still = () => !motionAllowed() && finish(false);
     window.addEventListener("sn:motion", still);
     return () => {
       gone = true;
       token.current += 1;
+      wait();
       window.clearTimeout(timer);
-      window.removeEventListener("sn:intro-done", begin);
       window.removeEventListener("sn:motion", still);
     };
   }, [finish, play]);
 
-  // while typing: any sign of impatience shows the finished page
+  // while typing: a deliberate gesture shows the finished page, and so does leaving the machine behind
   useEffect(() => {
     if (state !== "typing") return;
+    const el = root.current;
+    const stage = el?.querySelector(".tw-stage");
+    if (!el || !stage) return;
     const done = () => finish(true);
     const key = (e: KeyboardEvent) => ["Escape", "Enter", " "].includes(e.key) && done();
-    const resize = () => finish(false);
-    const el = root.current;
-    el?.addEventListener("pointerdown", done);
+    const io = new IntersectionObserver((entries) => entries.some((e) => e.intersectionRatio < SEEN) && finish(false), { threshold: [SEEN] });
+    io.observe(stage);
+    el.addEventListener("click", done);
     window.addEventListener("keydown", key);
-    window.addEventListener("wheel", done, { passive: true });
-    window.addEventListener("touchmove", done, { passive: true });
-    window.addEventListener("resize", resize);
     return () => {
-      el?.removeEventListener("pointerdown", done);
+      io.disconnect();
+      el.removeEventListener("click", done);
       window.removeEventListener("keydown", key);
-      window.removeEventListener("wheel", done);
-      window.removeEventListener("touchmove", done);
-      window.removeEventListener("resize", resize);
     };
   }, [state, finish]);
 
@@ -288,34 +253,16 @@ export function Typewriter({ lines, accent, cornerA, cornerB, labels }: { lines:
   useEffect(() => {
     if (state !== "done") return;
     const key = (e: KeyboardEvent) => {
-      if (e.key.length !== 1 || e.ctrlKey || e.metaKey || e.altKey || !motionAllowed()) return;
+      if (e.key.length !== 1 || e.key === " " || e.ctrlKey || e.metaKey || e.altKey || !motionAllowed()) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.isContentEditable || /^(input|textarea|select)$/i.test(t.tagName))) return;
       const r = root.current?.getBoundingClientRect();
       if (!r || r.bottom < 200) return;
-      if (e.key !== " ") strike(barOf(e.key));
-      if (e.key === " ") sfx.current?.space();
-      else sfx.current?.key();
+      strike(barOf(e.key));
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [state, strike]);
-
-  useEffect(() => () => sfx.current?.close(), []);
-
-  const toggleSound = () => {
-    if (sound) {
-      sfx.current?.close();
-      sfx.current = null;
-      setSound(false);
-      return;
-    }
-    try {
-      sfx.current = new Sfx();
-      sfx.current.bell();
-      setSound(true);
-    } catch {}
-  };
 
   return (
     <section ref={root} className="tw" data-state={state}>
@@ -356,20 +303,13 @@ export function Typewriter({ lines, accent, cornerA, cornerB, labels }: { lines:
         <div className="tw-cue t-type">
           <span>{labels.cue}</span>
         </div>
-        <div className="tw-tools">
-          {state === "typing" ? (
+        {state === "typing" ? (
+          <div className="tw-tools">
             <button type="button" onClick={() => finish(true)}>
               {labels.skip}
             </button>
-          ) : (
-            <button type="button" onClick={() => void play()}>
-              {labels.replay}
-            </button>
-          )}
-          <button type="button" onClick={toggleSound} aria-pressed={sound}>
-            {sound ? labels.soundOn : labels.soundOff}
-          </button>
-        </div>
+          </div>
+        ) : null}
       </div>
     </section>
   );

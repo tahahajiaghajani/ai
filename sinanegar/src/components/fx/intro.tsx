@@ -5,8 +5,9 @@ import { LogoWriting } from "@/components/fx/logo-writing";
 
 /**
  * The first home-page view of a session opens on a white sheet on which the mark is written; then the sheet
- * lifts and the typewriter begins. The boot script decides (html[data-intro]) before the first paint, so there
- * is no flash; any click, key or scroll skips it, and a timer ends it if the artwork cannot load.
+ * lifts and the typewriter begins (it waits for html[data-intro] to go, see afterIntro in motion.ts). The boot
+ * script decides before the first paint, so there is no flash; any click, key or scroll skips the writing, the
+ * page behind the sheet never moves, and a timer ends it if the artwork cannot load.
  */
 export function Intro({ label, alt }: { label: string; alt: string }) {
   const [on, setOn] = useState(false);
@@ -20,11 +21,12 @@ export function Intro({ label, alt }: { label: string; alt: string }) {
     window.setTimeout(() => {
       setOut(true);
       window.setTimeout(() => {
+        // whatever happened behind the sheet, the page opens at its top, where the typewriter waits
+        if (window.scrollY) window.scrollTo(0, 0);
         delete document.documentElement.dataset.intro;
         try {
           sessionStorage.setItem("sn-intro", "1");
         } catch {}
-        window.dispatchEvent(new Event("sn:intro-done"));
       }, 520);
     }, pause);
   }, []);
@@ -32,7 +34,9 @@ export function Intro({ label, alt }: { label: string; alt: string }) {
   useEffect(() => {
     if (!document.documentElement.dataset.intro) return;
     setOn(true);
-    const hurry = () => setSkip((s) => s + 1);
+    const hurry = () => {
+      if (!ended.current) setSkip((s) => s + 1);
+    };
     const failsafe = window.setTimeout(() => leave(0), 8000);
     window.addEventListener("keydown", hurry);
     window.addEventListener("wheel", hurry, { passive: true });

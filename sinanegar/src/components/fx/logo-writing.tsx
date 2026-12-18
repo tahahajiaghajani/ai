@@ -6,29 +6,11 @@ import { easeInOut, motionAllowed } from "@/components/fx/motion";
 /**
  * The mark of Sinanegar, written as a calligrapher would: the outline of every stroke comes from the original
  * artwork, and inside it the ink spreads along the path a reed pen takes (src/content/logo.json — outlines plus
- * pen strokes with their widths and timing, traced by scripts/logo/build_logo.py). When the writing ends the
- * crisp SVG takes over. Without motion only the SVG is shown.
+ * pen strokes with their widths and timing, traced by scripts/logo/build_logo.py). The pen itself is never
+ * drawn: only the writing appears. When it ends the crisp SVG takes over. Without motion only the SVG is shown.
  */
 type Stroke = { t0: number; t1: number; pts: number[] };
 type Doc = { w: number; h: number; comps: { d: string; strokes: Stroke[] }[] };
-
-// the canvas is larger than the mark so the pen has room: the offsets match .lw-canvas in fx.css
-const OX = 0.06;
-const OY = 0.34;
-const GROW = 1.4;
-const PEN_ANGLE = (-52 * Math.PI) / 180;
-
-function penPath(g: CanvasRenderingContext2D) {
-  // nib at the origin, the reed runs along +x
-  g.beginPath();
-  g.moveTo(0, -6);
-  g.lineTo(64, -15);
-  g.lineTo(436, -15);
-  g.quadraticCurveTo(446, 0, 436, 15);
-  g.lineTo(64, 15);
-  g.lineTo(0, 7);
-  g.closePath();
-}
 
 export function LogoWriting({
   play = "view",
@@ -87,7 +69,6 @@ export function LogoWriting({
         if (gone) return;
         const doc = m.default as Doc;
         const paths = doc.comps.map((c) => new Path2D(c.d));
-        const strokes = doc.comps.flatMap((c) => c.strokes).sort((a, b) => a.t0 - b.t0);
         const g = cv.getContext("2d");
         if (!g) return end();
         const color = white ? "#ffffff" : "#141413";
@@ -101,9 +82,10 @@ export function LogoWriting({
         };
 
         const draw = (t: number) => {
+          // the canvas covers the mark's own box (.lw-canvas in fx.css)
           const dpr = Math.min(2, window.devicePixelRatio || 1);
-          const cssW = el.clientWidth * GROW;
-          const cssH = el.clientHeight * GROW;
+          const cssW = el.clientWidth;
+          const cssH = el.clientHeight;
           if (cv.width !== Math.round(cssW * dpr) || cv.height !== Math.round(cssH * dpr)) {
             cv.width = Math.round(cssW * dpr);
             cv.height = Math.round(cssH * dpr);
@@ -111,7 +93,7 @@ export function LogoWriting({
           const k = (el.clientWidth / doc.w) * dpr;
           g.setTransform(1, 0, 0, 1, 0, 0);
           g.clearRect(0, 0, cv.width, cv.height);
-          g.setTransform(k, 0, 0, k, OX * doc.w * k, OY * doc.h * k);
+          g.setTransform(k, 0, 0, k, 0, 0);
           g.fillStyle = color;
 
           doc.comps.forEach((c, i) => {
@@ -149,76 +131,6 @@ export function LogoWriting({
             g.fill();
             g.restore();
           });
-
-          // the pen: on the paper during a stroke, lifted in an arc between two strokes
-          let pen: [number, number] | null = null;
-          let lift = 0;
-          let alpha = 1;
-          const first = strokes[0];
-          const lastS = strokes[strokes.length - 1];
-          if (t < first.t0) {
-            const u = t / Math.max(first.t0, 0.0001);
-            const [x, y] = at(first, 0);
-            pen = [x + (1 - u) * 60, y - (1 - u) * 80];
-            lift = 1 - u;
-            alpha = Math.min(1, u * 3 + 0.2);
-          } else if (t >= lastS.t1) {
-            const u = Math.min(1, (t - lastS.t1) / Math.max(1 - lastS.t1, 0.0001));
-            const [x, y] = at(lastS, lastS.pts.length / 3 - 1);
-            pen = [x + u * 90, y - u * 120];
-            lift = u;
-            alpha = 1 - u;
-          } else {
-            for (let i = 0; i < strokes.length; i++) {
-              const s = strokes[i];
-              if (t >= s.t0 && t <= s.t1) {
-                pen = at(s, easeInOut((t - s.t0) / (s.t1 - s.t0)) * (s.pts.length / 3 - 1));
-                break;
-              }
-              const next = strokes[i + 1];
-              if (next && t > s.t1 && t < next.t0) {
-                const u = easeInOut((t - s.t1) / (next.t0 - s.t1));
-                const a = at(s, s.pts.length / 3 - 1);
-                const b = at(next, 0);
-                pen = [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u];
-                lift = Math.sin(Math.PI * u);
-                break;
-              }
-            }
-          }
-          if (pen && alpha > 0.01) {
-            g.save();
-            g.globalAlpha = alpha * 0.16;
-            g.fillStyle = "#000";
-            g.beginPath();
-            g.ellipse(pen[0] + 10 + lift * 26, pen[1] + 12 + lift * 30, 46, 13, PEN_ANGLE, 0, Math.PI * 2);
-            g.fill();
-            g.globalAlpha = alpha;
-            g.translate(pen[0] - lift * 6, pen[1] - lift * 34);
-            g.rotate(PEN_ANGLE);
-            const grad = g.createLinearGradient(0, -15, 0, 15);
-            grad.addColorStop(0, "#f0ece3");
-            grad.addColorStop(0.55, "#d6d0c2");
-            grad.addColorStop(1, "#a9a292");
-            penPath(g);
-            g.fillStyle = grad;
-            g.fill();
-            g.lineWidth = 1.6;
-            g.strokeStyle = "#5d584e";
-            g.stroke();
-            // the inked nib and the orange binding
-            g.beginPath();
-            g.moveTo(0, -6);
-            g.lineTo(40, -11.6);
-            g.lineTo(40, 12);
-            g.lineTo(0, 7);
-            g.closePath();
-            g.fillStyle = "#171716";
-            g.fill();
-            g.fillStyle = "#f26522";
-            g.fillRect(150, -15, 13, 30);
-            g.restore();
-          }
         };
 
         const run = () => {
