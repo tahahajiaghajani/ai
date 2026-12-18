@@ -6,9 +6,13 @@
 //     a desk from facilities — each department works its own record under its own access; activities follow their
 //     records; the anchor date re-plans open work; approval activities settle with their round; cancelling skips
 //     what is open
+//   · the working calendar: a journey started on a Friday or a holiday plans and creates its work as one started on
+//     the next working day (the approval test failed on every such day while the horizon counted from the closed day)
 import "./fixtures/rag";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { dayFrom, esmWorld, type EsmWorld } from "./esm-helpers";
+import { planJourney, readyToStart, type LiveActivity, type PlanActivity } from "@shared/esm/logic";
+import { calendarOf, DEFAULT_HOURS } from "@shared/sla/calendar";
 
 // each test drives a whole organisation and drains its jobs; the full suite runs many such files side by side
 vi.setConfig({ testTimeout: 180_000 });
@@ -242,5 +246,44 @@ describe("esm: employee journeys", () => {
     await w.p.hrdesk.client.post(`${w.P}/esm/journeys`, { template_id: tpl.row.id, anchor_date: dayFrom(3), subject_person_id: w.p.emp.userId }, 400);
     // an HR agent is no administrator of the department: no services of their own
     await w.p.hrdesk.client.post(`${w.P}/r/esm_service`, { name: "خدمت تازه", department_id: w.dept.hr.id, case_table: "hr_case" }, 403);
+  });
+});
+
+describe("esm: journeys on the working calendar", () => {
+  // the office calendar (Friday closed, Thursday a half day) and a holiday on Wednesday 2026-12-23; the approval test
+  // above passed on Thursday 2026-12-17 and failed on Friday 2026-12-18
+  const cal = calendarOf({ timezone: "Asia/Tehran", hours: DEFAULT_HOURS }, [{ date: "2026-12-23", title: "تعطیل رسمی" }]);
+  const THU = "2026-12-17", FRI = "2026-12-18", SAT = "2026-12-19", HOLIDAY = "2026-12-23", AFTER_HOLIDAY = "2026-12-24";
+
+  it("starts the activity after a short approval once it is approved, whatever day the journey started on", () => {
+    const acts: PlanActivity[] = [
+      { code: "approve", start_offset: null, duration_days: 2, after: [] },
+      { code: "letter", start_offset: null, duration_days: 2, after: ["approve"] },
+    ];
+    // started on the Friday, the journey starts on the Saturday: the letter on Tuesday, three working days after it
+    const fri = planJourney(acts, { anchor: FRI, start: FRI, cal });
+    expect(fri).toEqual(planJourney(acts, { anchor: FRI, start: SAT, cal }));
+    expect(fri.get("letter")!.start_date).toBe("2026-12-22");
+    for (const today of [THU, FRI, SAT, HOLIDAY]) {
+      const plan = planJourney(acts, { anchor: today, start: today, cal });
+      const live = acts.map((a) => ({ ...a, ...plan.get(a.code)!, state: a.code === "approve" ? "done" : "pending" }));
+      expect(readyToStart(live, { today, horizon: 3, cal }), today).toEqual(["letter"]);
+    }
+  });
+
+  it("counts the horizon from the next working day when today is a Friday or a holiday", () => {
+    const acts: LiveActivity[] = ["2026-12-19", "2026-12-20", "2026-12-21", "2026-12-22", "2026-12-24", "2026-12-26"].map((d) => ({ code: d, state: "pending", after: [], start_date: d, due_date: d }));
+    const ready = (today: string, horizon: number) => readyToStart(acts, { today, horizon, cal });
+    // from Thursday three working days reach Monday (the Friday is closed)
+    expect(ready(THU, 3)).toEqual(["2026-12-19", "2026-12-20", "2026-12-21"]);
+    // a closed day's window is that of the working day after it
+    for (let horizon = 0; horizon <= 5; horizon++) {
+      expect(ready(FRI, horizon), `Friday, horizon ${horizon}`).toEqual(ready(SAT, horizon));
+      expect(ready(HOLIDAY, horizon), `holiday, horizon ${horizon}`).toEqual(ready(AFTER_HOLIDAY, horizon));
+    }
+    expect(ready(FRI, 3)).toEqual(["2026-12-19", "2026-12-20", "2026-12-21", "2026-12-22"]);
+    // each working day of horizon reaches one working day further, from a closed day too
+    expect(ready(FRI, 0)).toEqual(["2026-12-19"]);
+    expect(ready(FRI, 1)).toEqual(["2026-12-19", "2026-12-20"]);
   });
 });

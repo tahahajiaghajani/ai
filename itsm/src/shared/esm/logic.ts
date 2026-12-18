@@ -176,11 +176,14 @@ export interface LiveActivity {
 
 /**
  * The pending activities that may start now: every prerequisite done (or skipped) and their start no later than
- * `horizon` working days from today (work is created a few days ahead, as the template's owner chose).
+ * `horizon` working days from today (work is created a few days ahead, as the template's owner chose). The days count
+ * from today's working day — the next one when the calendar closes today (a Friday, a holiday), the day `planJourney`
+ * starts a journey begun today: counted from the closed day itself the window was one working day shorter, so a journey
+ * begun on a Friday held back work (the activity after a two-day approval) that the same plan begun on Saturday created.
  */
 export function readyToStart(acts: readonly LiveActivity[], opts: { today: string; horizon: number; cal: BusinessCalendar | null }): string[] {
   const state = new Map(acts.map((a) => [a.code, a.state]));
-  const limit = addWorkingDays(opts.cal, opts.today, Math.max(0, opts.horizon));
+  const limit = addWorkingDays(opts.cal, nearestWorkingDay(opts.cal, opts.today, 1), Math.max(0, opts.horizon));
   return acts
     .filter((a) => a.state === "pending" && a.after.every((d) => !state.has(d) || ACTIVITY_SETTLED.has(state.get(d)!)) && (!a.start_date || a.start_date <= limit))
     .map((a) => a.code);
