@@ -750,11 +750,34 @@
     width: 50%;
     inset-inline-end: 0;
     z-index: 7;
-    transform-style: preserve-3d;
     pointer-events: none;
+  }
+  .bk[data-mode="spread"] .bk-riffle {
+    transform-style: preserve-3d;
   }
   .bk[data-mode="single"] .bk-riffle {
     width: 100%;
+  }
+  /* a phone's riffle is clipped, so flat (see .bk-leaf): its leaves no longer sort themselves by depth and are
+     stacked by hand, as they would lie — the first to set off has turned the most, is the nearest and lies on top
+     (six leaves: RIFFLE in book.tsx) */
+  .bk[data-mode="single"] .bk-riffle i:nth-child(1) {
+    z-index: 6;
+  }
+  .bk[data-mode="single"] .bk-riffle i:nth-child(2) {
+    z-index: 5;
+  }
+  .bk[data-mode="single"] .bk-riffle i:nth-child(3) {
+    z-index: 4;
+  }
+  .bk[data-mode="single"] .bk-riffle i:nth-child(4) {
+    z-index: 3;
+  }
+  .bk[data-mode="single"] .bk-riffle i:nth-child(5) {
+    z-index: 2;
+  }
+  .bk[data-mode="single"] .bk-riffle i:nth-child(6) {
+    z-index: 1;
   }
   .bk-riffle i {
     position: absolute;

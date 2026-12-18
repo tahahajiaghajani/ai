@@ -312,8 +312,10 @@ export function Journey({
       else {
         shown += (target - shown) * (1 - Math.pow(FOLLOW, dt / 16.7));
         // it may trail the scroll in the middle of the road only, so it lands (and, going back, starts from the first
-        // page) exactly where the scroll does; the still stretches beyond are no road at all
-        const slack = SLACK * clamp01(Math.min(target - FROM, FROM + SPAN - target) / SLACK);
+        // page) exactly where the scroll does; the still stretches beyond are no road at all. The leash shortens
+        // gently (a quarter of the way still left), so the lag is made up at no more than 1.25 times the scroll's
+        // own speed and the landing keeps its ease
+        const slack = Math.min(SLACK, Math.max(0, Math.min(target - FROM, FROM + SPAN - target)) / 4);
         shown = Math.min(target + slack, Math.max(target - slack, shown));
         if (Math.abs(target - shown) < 0.0002) shown = target;
       }

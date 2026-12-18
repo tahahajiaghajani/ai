@@ -239,7 +239,9 @@ export function Typewriter({ lines, accent, cornerA, cornerB, labels }: { lines:
     const stage = el?.querySelector(".tw-stage");
     if (!el || !stage) return;
     const done = () => finish(true);
-    const key = (e: KeyboardEvent) => ["Escape", "Enter", " "].includes(e.key) && done();
+    // not a key held down, nor one meant for the white sheet still fading above it (html[data-intro] until it lifts)
+    const key = (e: KeyboardEvent) =>
+      !e.repeat && !document.documentElement.dataset.intro && ["Escape", "Enter", " "].includes(e.key) && done();
     const io = new IntersectionObserver((entries) => entries.some((e) => e.intersectionRatio < SEEN) && finish(false), { threshold: [SEEN] });
     io.observe(stage);
     el.addEventListener("click", done);
