@@ -1,0 +1,252 @@
+namespace Raval.Modules.Composer.Model;
+
+// Shared contract of the composer (docs/spec/COMPOSER.md): what the agents produce and the compiler consumes. Nothing here
+// is trusted — every name, key, duration and condition is checked by the compiler. Serialised camelCase into
+// bpm.compositions.state with ComposerJson.Options. Changes go through the spec, not a workstream.
+
+/// <summary>
+/// A process as the composer's agents describe it, before anything is resolved: steps in order (block-structured: a
+/// decision or a parallel step holds its branches, one level deep), the people of each step as the person named them
+/// (<see cref="PlanActor"/>), the information the process collects (<see cref="PlanForm"/>) and conditions over it, in
+/// words and in structure (<see cref="PlanCondition"/>).
+/// </summary>
+public sealed class ComposerPlan
+{
+    /// <summary>The process's Persian name.</summary>
+    public string Name { get; set; } = "";
+    /// <summary>A short Persian description of the process (the process's description when created).</summary>
+    public string? Summary { get; set; }
+    public string? Category { get; set; }
+    /// <summary>Deadline of the whole case: ISO 8601 duration in working time.</summary>
+    public string? CaseDue { get; set; }
+    /// <summary>The main path in order. Step ids are unique across all steps, branches included.</summary>
+    public List<PlanStep> Steps { get; set; } = [];
+    /// <summary>The case form first (<see cref="FormRoles.Case"/>), then step forms.</summary>
+    public List<PlanForm> Forms { get; set; } = [];
+}
+
+public static class StepKinds
+{
+    /// <summary>A person does work or enters information.</summary>
+    public const string Task = "task";
+    /// <summary>A person approves or rejects (outcome approve | reject).</summary>
+    public const string Approval = "approval";
+    /// <summary>The system tells someone (the engine's notification connector).</summary>
+    public const string Notify = "notify";
+    /// <summary>Waits for a duration (timer).</summary>
+    public const string Wait = "wait";
+    /// <summary>Exclusive branches chosen by their conditions.</summary>
+    public const string Decision = "decision";
+    /// <summary>Branches at the same time, joined after.</summary>
+    public const string Parallel = "parallel";
+    /// <summary>A system operation: a record in a form, a decision table, an inquiry.</summary>
+    public const string Operation = "operation";
+    /// <summary>Ends the case here (on a branch).</summary>
+    public const string End = "end";
+
+    public static readonly string[] All = [Task, Approval, Notify, Wait, Decision, Parallel, Operation, End];
+}
+
+public sealed class PlanStep
+{
+    /// <summary>Latin, unique in the plan («s1»). The BPMN node of a step is <c>Activity_&lt;Id&gt;</c>.</summary>
+    public string Id { get; set; } = "";
+    /// <summary>Persian, short, with a verb («بررسی کارشناس اعتبارات»).</summary>
+    public string Name { get; set; } = "";
+    /// <summary>One of <see cref="StepKinds"/>.</summary>
+    public string Kind { get; set; } = StepKinds.Task;
+    /// <summary>Who does the step (task, approval) — null for system steps.</summary>
+    public PlanActor? Actor { get; set; }
+    /// <summary>Persian labels of the information this step enters (editable there; required when the field is).</summary>
+    public List<string> Fills { get; set; } = [];
+    /// <summary>Labels of information hidden from this step's performer (otherwise information entered earlier is read-only).</summary>
+    public List<string> Hides { get; set; } = [];
+    /// <summary>ISO 8601 duration in working time.</summary>
+    public string? Due { get; set; }
+    public PlanEscalation? Escalation { get; set; }
+    /// <summary>approval: what a rejection does — end (default) | initiator (back to the initiator to correct, then this
+    /// step again) | previous (back to the step before) | continue (on to the next step).</summary>
+    public string? OnReject { get; set; }
+    /// <summary>The step happens only when this holds (else it is skipped).</summary>
+    public PlanCondition? OnlyIf { get; set; }
+    /// <summary>Outcomes besides approve/reject the step offers (Persian labels; the compiler makes the keys).</summary>
+    public List<string> Outcomes { get; set; } = [];
+    /// <summary>notify: whom and what.</summary>
+    public PlanNotice? Notice { get; set; }
+    /// <summary>wait: ISO 8601 duration.</summary>
+    public string? Wait { get; set; }
+    /// <summary>operation: what to do.</summary>
+    public PlanOperation? Operation { get; set; }
+    /// <summary>decision/parallel: the branches (their steps hold no branches of their own).</summary>
+    public List<PlanBranch> Branches { get; set; } = [];
+    /// <summary>The <see cref="PlanForm.Ref"/> of a step form this step fills instead of the case form.</summary>
+    public string? Form { get; set; }
+}
+
+public sealed class PlanBranch
+{
+    public string? Name { get; set; }
+    /// <summary>decision: when this branch is taken.</summary>
+    public PlanCondition? When { get; set; }
+    /// <summary>decision: the branch taken when no other holds.</summary>
+    public bool Otherwise { get; set; }
+    public List<PlanStep> Steps { get; set; } = [];
+}
+
+public static class ActorKinds
+{
+    public const string Person = "person";
+    public const string Group = "group";
+    /// <summary>A business role (سمت): «رئیس شعبه», «کارشناس اعتبارات».</summary>
+    public const string Role = "role";
+    /// <summary>Anyone in an org unit (they claim the task).</summary>
+    public const string Unit = "unit";
+    /// <summary>The manager of a named unit, of a kind of unit above the initiator, or of the initiator's unit.</summary>
+    public const string UnitManager = "unitManager";
+    public const string Initiator = "initiator";
+    public const string InitiatorManager = "initiatorManager";
+    /// <summary><see cref="PlanActor.Levels"/> levels above the initiator.</summary>
+    public const string ManagerChain = "managerChain";
+    /// <summary>The manager of the previous step's performer.</summary>
+    public const string PreviousManager = "previousManager";
+    /// <summary>Whoever did an earlier step (<see cref="PlanActor.Step"/>).</summary>
+    public const string SameAs = "sameAs";
+    /// <summary>A person holding a skill (<see cref="PlanActor.Name"/>) at a level (<see cref="PlanActor.Levels"/>).</summary>
+    public const string Skill = "skill";
+    /// <summary>No person (operations, notifications).</summary>
+    public const string System = "system";
+
+    public static readonly string[] All =
+        [Person, Group, Role, Unit, UnitManager, Initiator, InitiatorManager, ManagerChain, PreviousManager, SameAs, Skill, System];
+}
+
+public sealed class PlanActor
+{
+    /// <summary>The words the person used («رئیس شعبهٔ متقاضی»).</summary>
+    public string Text { get; set; } = "";
+    /// <summary>One of <see cref="ActorKinds"/>.</summary>
+    public string Kind { get; set; } = ActorKinds.Role;
+    /// <summary>The name to look up: a person's, group's, role's, unit's or skill's.</summary>
+    public string? Name { get; set; }
+    /// <summary>role/unitManager: where — "initiator" (the initiator's unit and those above it), a unit's name, or a
+    /// unit kind («شعبه», «اداره»).</summary>
+    public string? Unit { get; set; }
+    /// <summary>managerChain: levels (1–5); skill: the minimum level (1–5).</summary>
+    public int? Levels { get; set; }
+    /// <summary>claim (the candidates claim it; default) | roundRobin | leastLoaded.</summary>
+    public string? Pick { get; set; }
+    /// <summary>sameAs: the earlier step's id.</summary>
+    public string? Step { get; set; }
+}
+
+public sealed class PlanEscalation
+{
+    /// <summary>ISO 8601 duration after the step's deadline.</summary>
+    public string After { get; set; } = "";
+    /// <summary>remind | reassign | notify.</summary>
+    public string Action { get; set; } = "remind";
+    public PlanActor? To { get; set; }
+}
+
+public sealed class PlanNotice
+{
+    public PlanActor? To { get; set; }
+    public string? Message { get; set; }
+    /// <summary>inbox (default) | email | sms.</summary>
+    public string? Channel { get; set; }
+}
+
+public sealed class PlanOperation
+{
+    /// <summary>record (a record in another form) | decision (a decision table) | inquiry (a web service).</summary>
+    public string Type { get; set; } = "";
+    /// <summary>The form, decision table or connection as the person named it.</summary>
+    public string Name { get; set; } = "";
+}
+
+public static class ConditionOps
+{
+    public const string Gt = "gt", Gte = "gte", Lt = "lt", Lte = "lte", Eq = "eq", Neq = "neq", In = "in",
+        Empty = "empty", NotEmpty = "notEmpty", IsTrue = "isTrue", IsFalse = "isFalse", Contains = "contains";
+
+    public static readonly string[] All = [Gt, Gte, Lt, Lte, Eq, Neq, In, Empty, NotEmpty, IsTrue, IsFalse, Contains];
+}
+
+/// <summary>A condition in structure (a field compared with a value, or a step's outcome, or all/any of others) and in
+/// the person's words (<see cref="Text"/>, shown in the preview).</summary>
+public sealed class PlanCondition
+{
+    public string? Text { get; set; }
+    /// <summary>The information compared, by its Persian label (or its key).</summary>
+    public string? Field { get; set; }
+    /// <summary>One of <see cref="ConditionOps"/>.</summary>
+    public string? Op { get; set; }
+    /// <summary>The value as written: Persian digits, «هزار/میلیون/میلیارد», «ریال/تومان», an option's label.</summary>
+    public string? Value { get; set; }
+    /// <summary>in: the values.</summary>
+    public List<string> Values { get; set; } = [];
+    /// <summary>On a step's outcome: the step's id …</summary>
+    public string? Step { get; set; }
+    /// <summary>… and approve | reject | one of its <see cref="PlanStep.Outcomes"/>.</summary>
+    public string? Outcome { get; set; }
+    /// <summary>Every one of these (and-ed with the rest of this condition).</summary>
+    public List<PlanCondition> All { get; set; } = [];
+    /// <summary>At least one of these.</summary>
+    public List<PlanCondition> Any { get; set; } = [];
+}
+
+public static class FormRoles
+{
+    /// <summary>The case's form: the start form, edited by the steps (mode "case").</summary>
+    public const string Case = "case";
+    /// <summary>A form of one step (mode "task": a record of its own).</summary>
+    public const string Step = "step";
+}
+
+public sealed class PlanForm
+{
+    /// <summary>The plan's own name for the form ("case", "f2" …), referred to by <see cref="PlanStep.Form"/>.</summary>
+    public string Ref { get; set; } = "";
+    public string Title { get; set; } = "";
+    /// <summary>One of <see cref="FormRoles"/>.</summary>
+    public string Role { get; set; } = FormRoles.Case;
+    /// <summary>step forms: the step that fills it.</summary>
+    public string? Step { get; set; }
+    /// <summary>The key of an existing published form the agent proposes to reuse as is.</summary>
+    public string? Existing { get; set; }
+    public List<PlanSection> Sections { get; set; } = [];
+}
+
+public sealed class PlanSection
+{
+    public string? Title { get; set; }
+    public List<PlanField> Fields { get; set; } = [];
+}
+
+public sealed class PlanField
+{
+    /// <summary>Persian label.</summary>
+    public string Label { get; set; } = "";
+    /// <summary>One of <c>FormAi</c>'s generated types, or "lookup".</summary>
+    public string Type { get; set; } = "text";
+    public bool Required { get; set; }
+    /// <summary>Choices (Persian labels) of select/radio/multiselect/checkboxes.</summary>
+    public List<string> Options { get; set; } = [];
+    public string? Help { get; set; }
+    /// <summary>Who enters it: "start" (the initiator, on the start form) or a step's id.</summary>
+    public string? Step { get; set; }
+    /// <summary>The label of a known field (catalog) this one is.</summary>
+    public string? Existing { get; set; }
+    /// <summary>lookup: the title of the list (a form of kind list) it points to.</summary>
+    public string? Lookup { get; set; }
+    public decimal? Min { get; set; }
+    public decimal? Max { get; set; }
+}
+
+/// <summary>The person's answer to a <see cref="ComposerQuestion"/>.</summary>
+public sealed class ComposerAnswer
+{
+    public string QuestionId { get; set; } = "";
+    /// <summary>An option's value, or the person's own text when the question allows it.</summary>
+    public string Value { get; set; } = "";
+}
