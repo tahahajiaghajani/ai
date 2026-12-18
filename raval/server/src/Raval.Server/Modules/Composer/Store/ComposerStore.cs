@@ -61,6 +61,22 @@ public sealed class CompositionRow
     public Composition? ReadPreview() => ComposerJson.FromNode<Composition>(Preview);
 }
 
+/// <summary>A line of the person's list of compositions.</summary>
+public sealed class CompositionSummary
+{
+    /// <summary>How much of the description a nameless composition shows in the list.</summary>
+    public const int ExcerptLength = 120;
+
+    public Guid Id { get; set; }
+    public string? Name { get; set; }
+    public string Excerpt { get; set; } = "";
+    public string Status { get; set; } = "";
+    public string? Stage { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public DateTime UpdatedAt { get; set; }
+    public Guid? ProcessId { get; set; }
+}
+
 /// <summary>
 /// What the stage machine keeps between runs (bpm.compositions.state, serialised with <see cref="ComposerJson.Options"/>):
 /// what the gather stage found, the plan as the agents (or the sentences) made it, each agent's last answer — the base a
@@ -94,6 +110,20 @@ public sealed class ComposerState
     public bool Reviewed { get; set; }
     /// <summary>The critic's issues that were not sent back (info notes of the preview).</summary>
     public List<ComposerIssue> ReviewNotes { get; set; } = [];
+
+    /// <summary>A description too long for one call goes to the agent in these parts, one per run of the job (never cut);
+    /// <see cref="Part"/> is the next one to send, <see cref="Draft"/> holds what the earlier parts made (its steps in the
+    /// structure stage, its forms in the forms stage). Empty when the stage needs one call.</summary>
+    public List<string> Parts { get; set; } = [];
+    public int Part { get; set; }
+    public ComposerPlan? Draft { get; set; }
+    /// <summary>A part of the forms stage was answered by the model (its forms then wait for the compiler and the repair
+    /// round; forms made from sentences alone get what the steps need at once).</summary>
+    public bool FormsByModel { get; set; }
+
+    /// <summary>The code already gave a field to what the steps enter and the conditions compare when the model could not
+    /// repair it (no model, or no repair round left): done once per run of the pipeline.</summary>
+    public bool GapsFilled { get; set; }
 
     /// <summary>The model cannot be used any more in this run of the pipeline (unavailable, or the setting turned off): the
     /// remaining stages use the sentences of the description and skip repair and review.</summary>
@@ -145,12 +175,15 @@ public sealed class ComposerStore(Db db)
         return row;
     }
 
-    /// <summary>The person's latest compositions, newest first.</summary>
-    public async Task<List<CompositionRow>> Recent(Guid ownerId, int count, CancellationToken ct = default) =>
-        (await db.Query<CompositionRow>($"""
-            select {CompositionRow.Columns} from bpm.compositions
+    /// <summary>The person's latest compositions, newest first, without their plans and previews (a list reads only what
+    /// it shows): the name the person gave, else the one the composer made, else the description's beginning.</summary>
+    public async Task<List<CompositionSummary>> Recent(Guid ownerId, int count, CancellationToken ct = default) =>
+        (await db.Query<CompositionSummary>("""
+            select id, coalesce(nullif(btrim(name), ''), nullif(btrim(preview->>'name'), ''), nullif(btrim(state #>> '{plan,name}'), '')) as name,
+                   left(description, @excerpt) as excerpt, status, stage, created_at, updated_at, process_id
+            from bpm.compositions
             where owner_id = @ownerId order by created_at desc, id desc limit @count
-            """, new { ownerId, count }, ct)).ToList();
+            """, new { ownerId, count, excerpt = CompositionSummary.ExcerptLength }, ct)).ToList();
 
     public async Task Insert(NpgsqlTransaction tx, CompositionRow row, CancellationToken ct)
     {
@@ -187,8 +220,9 @@ public sealed class ComposerStore(Db db)
 
     /// <summary>
     /// Queues the composition again under a new job (answers, an instruction, a retry) when its status is one of
-    /// <paramref name="from"/> and no commit holds it; inside the transaction that queued the job, so the job exists only
-    /// if this succeeds. False when the status moved on meanwhile.
+    /// <paramref name="from"/> and no commit holds it (a commit whose server stopped holds it for <see cref="CommitHold"/>);
+    /// inside the transaction that queued the job, so the job exists only if this succeeds. False when the status moved on
+    /// meanwhile.
     /// </summary>
     public async Task<bool> Requeue(NpgsqlTransaction tx, CompositionRow row, string[] from, string stage, ComposerState state,
         List<ComposerAnswer> answers, Guid jobId, UserContext who, CancellationToken ct)
@@ -196,30 +230,31 @@ public sealed class ComposerStore(Db db)
         var n = await tx.Connection!.ExecuteAsync(tx.Cmd("""
             update bpm.compositions set status = 'queued', stage = @stage, state = @state, answers = @answers, error = null,
                    job_id = @jobId, ip = @ip, user_agent = @ua, updated_at = now()
-            where id = @id and owner_id = @owner and status = any(@from) and stage is distinct from @commit
+            where id = @id and owner_id = @owner and status = any(@from)
+              and (stage is distinct from @commit or updated_at < now() - @hold)
             """, new
         {
             id = row.Id, owner = row.OwnerId, from, stage, state = new Jsonb(ComposerJson.ToNode(state)),
-            answers = new Jsonb(ComposerJson.ToNode(answers)), jobId, ip = who.Ip, ua = who.UserAgent, commit = CommitStage,
+            answers = new Jsonb(ComposerJson.ToNode(answers)), jobId, ip = who.Ip, ua = who.UserAgent, commit = CommitStage, hold = CommitHold,
         }, ct));
         return n == 1;
     }
 
-    /// <summary>Marks a composition in progress cancelled; the job it had, when it had one (null when it was not in progress).</summary>
-    public async Task<(bool Cancelled, Guid? JobId)> Cancel(Guid id, Guid ownerId, CancellationToken ct)
+    /// <summary>Marks a composition in progress cancelled, inside the transaction that audits it; the job it had (cancelled
+    /// by the caller once this commits). Not cancelled when it was no longer in progress.</summary>
+    public async Task<(bool Cancelled, Guid? JobId)> Cancel(NpgsqlTransaction tx, Guid id, Guid ownerId, CancellationToken ct)
     {
-        var row = await db.One<CancelRow>("""
+        var row = await tx.Connection!.QuerySingleOrDefaultAsync<CancelRow>(tx.Cmd("""
             update bpm.compositions set status = 'cancelled', updated_at = now()
             where id = @id and owner_id = @ownerId and status in ('queued', 'running')
-            returning job_id, stage
-            """, new { id, ownerId }, ct);
+            returning job_id
+            """, new { id, ownerId }, ct));
         return row is null ? (false, null) : (true, row.JobId);
     }
 
     private sealed class CancelRow
     {
         public Guid? JobId { get; set; }
-        public string? Stage { get; set; }
     }
 
     /// <summary>Ends a composition the job left (failed for good, its owner gone): only while it is still this job's.</summary>
@@ -230,19 +265,25 @@ public sealed class ComposerStore(Db db)
             """, new { id, jobId, stage, state = new Jsonb(ComposerJson.ToNode(state)), error }, ct);
 
     /// <summary>
-    /// The person's compositions in progress whose job is no longer queued or running — it ended without finishing them
-    /// (it died on its last attempt, or was taken off the queue): they are failed, so the page offers a retry. Returns the
-    /// ones it ended.
+    /// The person's compositions in progress (all, or the one <paramref name="id"/> names) whose job is no longer queued or
+    /// running — it ended without finishing them (it died on its last attempt, or an operator took it off the queue): they
+    /// are failed at the stage they had reached, so the page offers a retry that resumes there. Returns the ones it ended.
     /// </summary>
-    public async Task<List<(Guid Id, string? Stage)>> SettleStopped(Guid ownerId, string error, CancellationToken ct) =>
-        (await db.Query<(Guid, string?)>("""
+    public async Task<List<SettledRow>> SettleStopped(Guid ownerId, string error, CancellationToken ct, Guid? id = null) =>
+        (await db.Query<SettledRow>("""
             update bpm.compositions c
                set status = 'failed', error = @error, updated_at = now(),
                    state = jsonb_set(c.state, '{failedStage}', to_jsonb(coalesce(c.stage, 'gather')), true)
-            where c.owner_id = @ownerId and c.status in ('queued', 'running')
+            where c.owner_id = @ownerId and (@id::uuid is null or c.id = @id) and c.status in ('queued', 'running')
               and not exists (select 1 from core.jobs j where j.id = c.job_id and j.status in ('queued', 'running'))
             returning c.id, c.stage
-            """, new { ownerId, error }, ct)).ToList();
+            """, new { ownerId, error, id }, ct)).ToList();
+
+    public sealed class SettledRow
+    {
+        public Guid Id { get; set; }
+        public string? Stage { get; set; }
+    }
 
     // ------------------------------------------------------------------------------------------ commit
 

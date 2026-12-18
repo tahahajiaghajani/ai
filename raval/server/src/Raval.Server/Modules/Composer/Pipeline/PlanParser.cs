@@ -495,6 +495,50 @@ public static partial class PlanParser
         foreach (var x in c.All.Concat(c.Any)) Remap(x, ids);
     }
 
+    /// <summary>
+    /// The steps of a later part of a long description (one call per part, §2) after the plan's: an id the part repeats
+    /// gets a new one, and the part's own references to it follow (inside a part a model means its own step); references
+    /// to steps of earlier parts stay. The name, summary and deadline of the first part that gives them are kept.
+    /// </summary>
+    public static void AppendSteps(ComposerPlan plan, StructureResult part)
+    {
+        var taken = Flatten(plan.Steps).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var own = Flatten(part.Steps).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var renamed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var n = taken.Count + own.Count;
+        foreach (var s in Flatten(part.Steps))
+        {
+            if (taken.Add(s.Id)) continue;
+            string id;
+            do id = "s" + ++n; while (taken.Contains(id) || own.Contains(id));
+            renamed.TryAdd(s.Id, id);
+            s.Id = id;
+            taken.Add(id);
+        }
+        if (renamed.Count > 0)
+        {
+            string? To(string? id) => id is not null && renamed.TryGetValue(id, out var to) ? to : id;
+            void Condition(PlanCondition? c)
+            {
+                if (c is null) return;
+                c.Step = To(c.Step);
+                foreach (var x in c.All.Concat(c.Any)) Condition(x);
+            }
+            foreach (var s in Flatten(part.Steps))
+            {
+                if (s.Actor is { } a) a.Step = To(a.Step);
+                if (s.Notice?.To is { } r) r.Step = To(r.Step);
+                if (s.Escalation?.To is { } e) e.Step = To(e.Step);
+                Condition(s.OnlyIf);
+                foreach (var b in s.Branches) Condition(b.When);
+            }
+        }
+        plan.Steps.AddRange(part.Steps);
+        if (string.IsNullOrWhiteSpace(plan.Name) && part.Name is { } name) plan.Name = name;
+        plan.Summary ??= part.Summary;
+        plan.CaseDue ??= part.CaseDue;
+    }
+
     /// <summary>Every step of the plan, branch steps after the step that holds them.</summary>
     public static IEnumerable<PlanStep> Flatten(IEnumerable<PlanStep> steps)
     {
@@ -683,6 +727,26 @@ public static partial class PlanParser
                 Add(caseForm, "اطلاعات درخواست", new PlanField { Label = label, Type = FieldType(null, label), Required = true, Step = "start" });
         if (!caseForm.Sections.Any(x => x.Fields.Count > 0) && caseForm.Existing is null)
             Add(caseForm, "اطلاعات درخواست", new PlanField { Label = "شرح درخواست", Type = "textarea", Required = true, Step = "start" });
+    }
+
+    /// <summary>The forms of a later part of a long description into the plan's: the case form into the case form, a step
+    /// form into the form of the same step (else the same ref), fields whose label is already there left out.</summary>
+    public static void MergeForms(List<PlanForm> into, List<PlanForm> part)
+    {
+        foreach (var f in part)
+        {
+            var same = f.Role == FormRoles.Case
+                ? into.FirstOrDefault(x => x.Role == FormRoles.Case)
+                : into.FirstOrDefault(x => x.Role == FormRoles.Step && x.Step is not null && x.Step == f.Step)
+                  ?? (f.Ref.Length > 0 ? into.FirstOrDefault(x => string.Equals(x.Ref, f.Ref, StringComparison.OrdinalIgnoreCase)) : null);
+            if (same is null)
+            {
+                into.Add(f);
+                continue;
+            }
+            Merge(same, f);
+            same.Existing ??= f.Existing;
+        }
     }
 
     private static string CaseTitle(ComposerPlan plan) => string.IsNullOrWhiteSpace(plan.Name) ? "فرم درخواست" : "فرم " + plan.Name.Trim();
