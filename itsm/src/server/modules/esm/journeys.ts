@@ -183,7 +183,11 @@ export async function replanJourneyIn(tx: Tx, ctx: Ctx, j: Row): Promise<number>
   const sys = sysOf(ctx);
   const acts = await activitiesOf(tx, ctx, String(j.id));
   const cal = await calendarFor(tx, ctx, j.calendar_id);
-  const start = j.started_at ? String(j.started_at).slice(0, 10) : todayOf(ctx);
+  // the day the journey began in the organisation's zone, as its first plan took it (`todayOf` then): the UTC date of
+  // `started_at` is the day before for a journey begun after 20:30 UTC (00:00–03:30 in Tehran), and could move the
+  // activities that start with the journey to the working day before
+  const began = j.started_at ? Date.parse(String(j.started_at)) : NaN;
+  const start = todayOf(ctx, Number.isFinite(began) ? began : Date.now());
   const plan = planJourney(acts.map(planOf), { anchor: String(j.anchor_date), start, cal });
   let moved = 0;
   for (const a of acts) {
