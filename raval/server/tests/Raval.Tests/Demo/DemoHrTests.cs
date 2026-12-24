@@ -6,6 +6,7 @@ using Raval.Core.Settings;
 using Raval.Modules.Demo;
 using Raval.Modules.Identity;
 using Raval.Tests.Infrastructure;
+using Xunit.Abstractions;
 using static Raval.Tests.Demo.DemoScenario;
 
 namespace Raval.Tests.Demo;
@@ -13,10 +14,11 @@ namespace Raval.Tests.Demo;
 /// <summary>
 /// The demo's organisation and settings (§4.2, §4.3) and the workspace «منابع انسانی» (§4.4, §4.7) on a seeded TestApp:
 /// every HR process along its presentation path as the people themselves, over HTTP — each step in exactly the expected
-/// person's kartable — the reject path of a leave, its branch for more than three days, the clearance's four parallel
-/// branches, who may start what, and the seeding itself (lint-clean, refused twice, quick).
+/// person's kartable — and its reject path (and a recruitment's interview that hires nobody), a leave's branch for more
+/// than three days, the clearance's four parallel branches, who may start what, and the seeding itself (lint-clean,
+/// refused twice, quick).
 /// </summary>
-public sealed class DemoHrTests(DemoFixture demo) : IClassFixture<DemoFixture>
+public sealed class DemoHrTests(DemoFixture demo, ITestOutputHelper output) : IClassFixture<DemoFixture>
 {
     private DemoScenario S => demo.Scenario;
     private Raval.Core.Data.Db Db => demo.App.Database.Db;
@@ -25,6 +27,7 @@ public sealed class DemoHrTests(DemoFixture demo) : IClassFixture<DemoFixture>
     [DbFact]
     public void TheDemoIsSeededInWellUnderAMinute()
     {
+        output.WriteLine($"seeded in {demo.SeedTime.TotalSeconds:0.0} s: {demo.Result}");
         Assert.True(demo.SeedTime < TimeSpan.FromSeconds(60), $"seeding took {demo.SeedTime.TotalSeconds:0.0} s");
         Assert.True(demo.Result.Users >= DemoDirectory.People.Count, $"users: {demo.Result.Users}");
         Assert.True(demo.Result.Workspaces >= 1 && demo.Result.Forms >= 4 && demo.Result.Processes >= 3, $"{demo.Result}");
@@ -57,9 +60,12 @@ public sealed class DemoHrTests(DemoFixture demo) : IClassFixture<DemoFixture>
             Assert.NotNull(u.Unit);
             Assert.Equal(p.Username == DemoSeeder.AdminUsername, u.Admin);
         }
-        // the sign-in of a person, and what they are
-        var me = await (await S.As("hr.expert")).GetJson("/api/auth/me");
-        Assert.Equal("hr.expert", (me["user"] ?? me)["username"]!.GetValue<string>());
+        // every account signs in with the demo password, as itself
+        foreach (var account in Accounts)
+        {
+            var me = await (await S.As(account)).GetJson("/api/auth/me");
+            Assert.Equal(account, me["user"]!["username"]!.GetValue<string>());
+        }
         // the administrator manages the system
         Assert.Equal(HttpStatusCode.OK, (await (await S.As(DemoSeeder.AdminUsername)).GetAsync("/api/admin/settings/demo")).StatusCode);
         // a former employee no longer signs in
@@ -191,9 +197,21 @@ public sealed class DemoHrTests(DemoFixture demo) : IClassFixture<DemoFixture>
             leaveType = "annual", fromDate = Day(3), toDate = Day(4), substitute = await S.UserValue("pm.mohammadi"), contactMobile = "09121000108",
         });
         Assert.StartsWith("LV-", c.Number);
-        await S.Step(c, DemoHr.Leave.ManagerApproval, "pmo.head", "approve");
-        await S.Step(c, DemoHr.Leave.Registration, "hr.expert", data: new { attendanceRegistered = true, remainingBalance = 16, hrNote = "ثبت شد" });
+        // the manager reviews the request; HR's fields are not shown to them
+        var manager = await S.ExpectTask(c, DemoHr.Leave.ManagerApproval, "pmo.head");
+        var form = (await S.TaskPage("pmo.head", manager))["form"]!;
+        Assert.All(DemoHr.Leave.HrFields, f => Assert.Equal("hidden", form["fieldStates"]![f]!.GetValue<string>()));
+        Assert.Equal("annual", form["data"]!["leaveType"]!.GetValue<string>());
+        await S.Complete("pmo.head", manager, "approve");
+        // HR's fields are its own: required at its step
+        var register = await S.ExpectTask(c, DemoHr.Leave.Registration, "hr.expert");
+        var hrForm = (await S.TaskPage("hr.expert", register))["form"]!;
+        Assert.Equal("required", hrForm["fieldStates"]!["attendanceRegistered"]!.GetValue<string>());
+        Assert.Equal("readonly", hrForm["fieldStates"]!["fromDate"]!.GetValue<string>());
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("hr.expert", register, data: new { hrNote = "ثبت شد" })).StatusCode);
+        await S.Complete("hr.expert", register, data: new { attendanceRegistered = true, remainingBalance = 16, hrNote = "ثبت شد" });
         await S.ExpectEnd(c, DemoHr.Leave.Done);
+        await S.ExpectNotified("pm.hosseini", c, "ثبت شد");
         var vars = await S.Variables(c);
         Assert.Equal(2, vars["days"]!.GetValue<double>());
         Assert.Equal("مرخصی ۲ روزه", (await S.CasePage(c))["instance"]!["title"]!.GetValue<string>());
@@ -220,11 +238,9 @@ public sealed class DemoHrTests(DemoFixture demo) : IClassFixture<DemoFixture>
         Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("sec.head", task, "reject")).StatusCode);
         await S.Complete("sec.head", task, "reject", comment: "در این ساعت جلسهٔ بازبینی اسناد برگزار می‌شود.");
         await S.ExpectEnd(c, DemoHr.Rejected);
+        await S.ExpectNoTask(c, DemoHr.Leave.Registration);
         // the initiator is told
-        Assert.True(await Db.Scalar<bool>("""
-            select exists(select 1 from core.notifications n join iam.users u on u.id = n.user_id
-                          where u.username = 'sec.archive' and n.kind = 'process.notification' and n.link like '%' || @id || '%')
-            """, new { id = c.Id.ToString() }));
+        await S.ExpectNotified("sec.archive", c, "تأیید نشد");
     }
 
     [DbFact]
@@ -251,11 +267,11 @@ public sealed class DemoHrTests(DemoFixture demo) : IClassFixture<DemoFixture>
         Assert.Equal((await S.UnitValue("it-dev"))["id"]!.GetValue<string>(), (await S.Variables(c))["requestingUnit"]!["id"]!.GetValue<string>());
         await S.Step(c, DemoHr.Recruitment.HrReview, "hr.expert", data: new { budgetLine = "yes", hrOpinion = "جایگزین نیروی مستعفی است." });
         await S.Step(c, DemoHr.Recruitment.DeputyApproval, "hr.deputy", "approve");
+        await S.ExpectNoTask(c, DemoHr.Recruitment.CeoApproval);
         await S.Step(c, DemoHr.Recruitment.Screening, "hr.expert", data: new
         {
             candidates = new[] { new { fullName = "رامین سلطانی", degree = "bachelor", years = 3, score = 81 }, new { fullName = "الناز قربانی", degree = "master", years = 2, score = 77 } },
         });
-        await S.ExpectNoTask(c, DemoHr.Recruitment.CeoApproval);
         await S.Step(c, DemoHr.Recruitment.Interview, "dev.head", data: new { selectedCandidate = "رامین سلطانی", interviewScore = 84, recommendation = "hire" });
         await S.Step(c, DemoHr.Recruitment.Contract, "hr.expert", data: new { startDate = Day(20), contractNumber = "ق-۱۰۱" });
         await S.ExpectEnd(c, DemoHr.Recruitment.Hired);
@@ -276,6 +292,41 @@ public sealed class DemoHrTests(DemoFixture demo) : IClassFixture<DemoFixture>
         await S.Step(c, DemoHr.Recruitment.Interview, "pmo.head", data: new { selectedCandidate = "سپیده کاویانی", interviewScore = 91, recommendation = "hire" });
         await S.Step(c, DemoHr.Recruitment.Contract, "hr.expert", data: new { startDate = Day(30), contractNumber = "ق-۱۰۲" });
         await S.ExpectEnd(c, DemoHr.Recruitment.Hired);
+        await S.ExpectNotified("pmo.head", c, "صادر شد");
+    }
+
+    [DbFact]
+    public async Task ARecruitmentTheDeputyRejectsEndsRejected()
+    {
+        var c = await S.Start("fin.acc", DemoHr.RecruitmentKey, new
+        {
+            jobTitle = "کارشناس حسابداری", headcount = 1, contractType = "permanent", reason = "replacement", minDegree = "bachelor",
+            duties = "ثبت اسناد حسابداری و تهیهٔ صورت‌های مالی", proposedSalary = 350_000_000, neededBy = Day(30),
+        });
+        await S.Step(c, DemoHr.Recruitment.HrReview, "hr.expert", data: new { budgetLine = "no", hrOpinion = "ردیف بودجه ندارد." });
+        await S.Step(c, DemoHr.Recruitment.DeputyApproval, "hr.deputy", "reject", comment: "تا بودجهٔ سال آینده صبر کنید.");
+        await S.ExpectEnd(c, DemoHr.Rejected);
+        await S.ExpectNotified("fin.acc", c, "تأیید نشد");
+    }
+
+    [DbFact]
+    public async Task ARecruitmentWhoseInterviewFindsNobodyEndsWithoutHiring()
+    {
+        var c = await S.Start("infra.head", DemoHr.RecruitmentKey, new
+        {
+            jobTitle = "کارشناس امنیت شبکه", headcount = 1, contractType = "contract", reason = "expansion", minDegree = "bachelor",
+            duties = "پایش رخدادهای امنیتی و سخت‌سازی تجهیزات شبکه", proposedSalary = 550_000_000, neededBy = Day(50),
+        });
+        await S.Step(c, DemoHr.Recruitment.HrReview, "hr.expert", data: new { budgetLine = "yes", hrOpinion = "موافق" });
+        await S.Step(c, DemoHr.Recruitment.DeputyApproval, "hr.deputy", "approve");
+        await S.Step(c, DemoHr.Recruitment.Screening, "hr.expert", data: new { candidates = new[] { new { fullName = "کامیار بهرامی", degree = "bachelor", years = 1, score = 58 } } });
+        // the interview asks for its result
+        var interview = await S.ExpectTask(c, DemoHr.Recruitment.Interview, "infra.head");
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("infra.head", interview, data: new { selectedCandidate = "کامیار بهرامی" })).StatusCode);
+        await S.Complete("infra.head", interview, data: new { selectedCandidate = "کامیار بهرامی", interviewScore = 52, recommendation = "reserve" });
+        await S.ExpectNoTask(c, DemoHr.Recruitment.Contract);
+        await S.ExpectEnd(c, DemoHr.Recruitment.NotHired);
+        await S.ExpectNotified("infra.head", c);
     }
 
     // ============================================================================================ clearance
@@ -305,6 +356,26 @@ public sealed class DemoHrTests(DemoFixture demo) : IClassFixture<DemoFixture>
         await S.Step(c, DemoHr.Clearance.FinalApproval, "hr.head", "approve", new { certificateNumber = "ت-۹۹" });
         await S.ExpectEnd(c, DemoHr.Clearance.Done);
         Assert.Equal("تسویه‌حساب علی رضایی", (await S.CasePage(c))["instance"]!["title"]!.GetValue<string>());
+        // everyone who took part hears that the certificate is out
+        foreach (var person in new[] { "hr.expert", "infra.head", "fin.acc", "sec.archive", "hr.head" })
+            await S.ExpectNotified(person, c, "صادر شد");
+    }
+
+    [DbFact]
+    public async Task AClearanceTheFinalApprovalRejectsEndsRejected()
+    {
+        var c = await S.Start("hr.expert", DemoHr.ClearanceKey, new
+        {
+            employee = await S.UserValue("mina.sadri"), personnelNumber = "0951", unit = await S.UnitValue("fin-acc"), lastWorkingDay = Day(-3),
+            reason = "contractEnd",
+        });
+        await S.Step(c, DemoHr.Clearance.Handover, "fin.acc", data: new { workHandedOver = true });
+        await S.Step(c, DemoHr.Clearance.Equipment, "infra.head", data: new { laptopReturned = true, accountsDisabled = true });
+        await S.Step(c, DemoHr.Clearance.Finance, "fin.acc", data: new { loanBalance = 0, advanceBalance = 0, financeSettled = true });
+        await S.Step(c, DemoHr.Clearance.Documents, "sec.archive", data: new { documentsReturned = true });
+        await S.Step(c, DemoHr.Clearance.FinalApproval, "hr.head", "reject", comment: "پروندهٔ پرسنلی هنوز کامل نیست.");
+        await S.ExpectEnd(c, DemoHr.Rejected);
+        await S.ExpectNotified("hr.expert", c, "تأیید نشد");
     }
 
     // ============================================================================================ who may start what

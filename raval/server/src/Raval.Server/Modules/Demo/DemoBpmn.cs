@@ -8,7 +8,8 @@ namespace Raval.Modules.Demo;
 /// (assignment, form, fieldStates, defaultFieldState, approval, due, notification connector), so that every demo process
 /// is drawn the same way and lints clean. <see cref="BpmnWriter"/> lays them out. Assignments come from
 /// <see cref="DemoContext.Assign"/> (they need the directory's ids). The JSON given to a builder is copied, so one
-/// <see cref="States"/> object or assignment may serve several nodes. DemoHr.cs uses every one of them.
+/// <see cref="States"/> object or assignment may serve several nodes. DemoHr.cs is the worked example (approvals with their
+/// gateways, a condition on a case variable, a parallel split and join, notifications, per-step field states).
 /// </summary>
 public static class DemoBpmn
 {
@@ -50,13 +51,29 @@ public static class DemoBpmn
     }
 
     /// <summary>An approval: a <see cref="Task"/> with the outcomes approve («تأیید») and reject («رد»، which needs a
-    /// comment). Follow it with an <see cref="Xor"/> whose <see cref="Flow"/> on <see cref="Approved"/> goes on and whose
-    /// <see cref="Default"/> goes to the reject path. The maker-checker rule keeps the initiator off it.</summary>
-    public static SimpleNode Approval(string id, string name, JsonObject assignment, string? formKey = null, string due = "P1D", JsonObject? fieldStates = null) =>
-        Task(id, name, assignment, formKey, due, fieldStates, approval: true);
+    /// comment), or <paramref name="outcomes"/> (e.g. approve and «نیاز به اصلاح»). Follow it with an <see cref="Xor"/> whose
+    /// <see cref="Flow"/> on <see cref="Approved"/> (or <see cref="OutcomeIs"/>) goes on and whose <see cref="Default"/> goes
+    /// to the reject path. The maker-checker rule keeps the initiator off it.</summary>
+    public static SimpleNode Approval(string id, string name, JsonObject assignment, string? formKey = null, string due = "P1D", JsonObject? fieldStates = null,
+        JsonArray? outcomes = null) =>
+        Task(id, name, assignment, formKey, due, fieldStates, outcomes: outcomes, approval: true);
 
     /// <summary>The condition «this approval was approved»: <c>tasks.&lt;id&gt;.outcome == "approve"</c>.</summary>
-    public static string Approved(string taskId) => $"tasks.{taskId}.outcome == \"approve\"";
+    public static string Approved(string taskId) => OutcomeIs(taskId, "approve");
+
+    /// <summary>The condition «this step ended with the outcome <paramref name="key"/>»: <c>tasks.&lt;id&gt;.outcome == "key"</c>
+    /// (the engine keeps each step's outcome under tasks.&lt;node id&gt;).</summary>
+    public static string OutcomeIs(string taskId, string key) => $"tasks.{taskId}.outcome == \"{key}\"";
+
+    /// <summary>A step's buttons for <see cref="Task"/> or <see cref="Approval"/>: <c>Outcomes(new("approve", "تأیید"),
+    /// new("revise", "نیاز به اصلاح", "negative", RequireComment: true))</c>. A rework loop is a flow from the step's gateway on
+    /// <c>OutcomeIs(step, "revise")</c> to a task of <see cref="DemoAssignments.Initiator"/> that flows back to the step.</summary>
+    public static JsonArray Outcomes(params DemoOutcome[] outcomes) => new([.. outcomes.Select(o =>
+    {
+        var x = new JsonObject { ["key"] = o.Key, ["label"] = o.Label, ["type"] = o.Type };
+        if (o.RequireComment) x["requireComment"] = true;
+        return (JsonNode?)x;
+    })]);
 
     /// <summary>A notification (service task) to <paramref name="to"/>: "initiator", "participants", "assignees" or
     /// principals; <paramref name="title"/> and <paramref name="body"/> may hold {{variable}} placeholders. The notice links to
@@ -70,8 +87,13 @@ public static class DemoBpmn
             ["title"] = title,
         };
         if (body is not null) connector["body"] = body;
-        return new SimpleNode { Id = id, Type = "serviceTask", Name = name, Config = new JsonObject { ["connector"] = connector } };
+        return Service(id, name, connector);
     }
+
+    /// <summary>A service task running a connector (<c>{type: "formRecord" | "notification" | …, …}</c>, as the designer's
+    /// connector panel writes it; the linter checks its fields).</summary>
+    public static SimpleNode Service(string id, string name, JsonObject connector) =>
+        new() { Id = id, Type = "serviceTask", Name = name, Config = new JsonObject { ["connector"] = connector.DeepClone() } };
 
     /// <summary>An exclusive gateway (one way out: the first flow whose condition holds, else the default).</summary>
     public static SimpleNode Xor(string id, string name) => new() { Id = id, Type = "exclusiveGateway", Name = name };
@@ -108,6 +130,10 @@ public static class DemoBpmn
     /// <summary>A model from its nodes and flows.</summary>
     public static SimpleModel Model(IEnumerable<SimpleNode> nodes, IEnumerable<SimpleFlow> flows) => new() { Nodes = [.. nodes], Flows = [.. flows] };
 }
+
+/// <summary>A button of a step (<see cref="DemoBpmn.Outcomes"/>): its key (Latin, what conditions read), its Persian label,
+/// its look (positive, negative, neutral) and whether it needs a comment.</summary>
+public sealed record DemoOutcome(string Key, string Label, string Type = "positive", bool RequireComment = false);
 
 /// <summary>
 /// Assignment rules of demo steps by the directory's names (<see cref="DemoContext.Assign"/>): the ids the engine needs are
@@ -166,5 +192,29 @@ public sealed class DemoAssignments
         ["rule"] = "unitManager",
         ["unitFrom"] = "variable",
         ["unitVariable"] = variable,
+    };
+
+    /// <summary>The person a case variable names: a user field of the case form (e.g. "projectManager", filled by the
+    /// starter or by a lookup's fill, or "referTo", filled at an earlier step). The field must hold a person by then.</summary>
+    public JsonObject Variable(string variable) => new()
+    {
+        ["rule"] = "variable",
+        ["variable"] = variable,
+    };
+
+    /// <summary>Whoever completed an earlier person's step of the case (<paramref name="nodeId"/>: a user task's id, not the
+    /// start event — for the starter use <see cref="Initiator"/>). Approvals given so check the maker-checker rule.</summary>
+    public JsonObject SameAs(string nodeId) => new()
+    {
+        ["rule"] = "sameAs",
+        ["nodeId"] = nodeId,
+    };
+
+    /// <summary>The people of an org unit (and its sub-units) as a queue.</summary>
+    public JsonObject UnitQueue(string unitKey, bool includeSubUnits = false) => new()
+    {
+        ["rule"] = "candidates",
+        ["principals"] = new JsonArray(new JsonObject { ["type"] = "org_unit", ["id"] = _ctx.Unit(unitKey).ToString() }),
+        ["includeSubUnits"] = includeSubUnits,
     };
 }

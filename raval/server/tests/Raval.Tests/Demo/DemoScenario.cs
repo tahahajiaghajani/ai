@@ -147,6 +147,19 @@ public sealed class DemoScenario(TestApp app)
         return id;
     }
 
+    /// <summary>The case's open task named so is a queue in the kartables of exactly <paramref name="usernames"/> (a group's
+    /// members, a role's holders …: any of them completes it); returns its id.</summary>
+    public async Task<Guid> ExpectQueue(ScenarioCase c, string taskName, params string[] usernames)
+    {
+        var holders = await Holders(c, taskName);
+        var expected = usernames.Order(StringComparer.Ordinal).ToList();
+        var found = holders.Keys.Order(StringComparer.Ordinal).ToList();
+        if (!expected.SequenceEqual(found) || holders.Values.Distinct().Count() != 1)
+            throw new Xunit.Sdk.XunitException($"«{taskName}» of case {c.Number} should be in the kartables of {string.Join(", ", expected)}, but it is in: "
+                + (found.Count == 0 ? "nobody's" : string.Join(", ", found)) + $" (open: {await OpenTasks(c)})");
+        return holders.Values.First();
+    }
+
     /// <summary>No demo account has an open task named so in this case.</summary>
     public async Task ExpectNoTask(ScenarioCase c, string taskName)
     {
@@ -163,6 +176,10 @@ public sealed class DemoScenario(TestApp app)
         var list = open.Select(t => $"«{t.Name}» → {t.Assignee ?? "queue"}").ToList();
         return list.Count == 0 ? "none" : string.Join("، ", list);
     }
+
+    /// <summary>A task's page as <paramref name="username"/> sees it (GET /api/tasks/{id}: the task, its form with the step's
+    /// field states, the case's data as that person reads it).</summary>
+    public async Task<JsonNode> TaskPage(string username, Guid taskId) => await (await As(username)).GetJson($"/api/tasks/{taskId}");
 
     // ------------------------------------------------------------------------------------------ completing
     /// <summary>Completes a task as <paramref name="username"/> (POST /api/tasks/{id}/complete).</summary>
@@ -193,6 +210,25 @@ public sealed class DemoScenario(TestApp app)
         var end = instance["endReason"]?.GetValue<string>();
         if (status != "completed" || end != endName)
             throw new Xunit.Sdk.XunitException($"case {c.Number} should have ended at «{endName}» but is {status} ({end ?? "-"}); open: {await OpenTasks(c)}");
+    }
+
+    /// <summary>The process notifications (a «notification» step) a person got about the case, newest first: their titles
+    /// (GET /api/notifications).</summary>
+    public async Task<IReadOnlyList<string>> Notifications(string username, ScenarioCase c)
+    {
+        var page = await (await As(username)).GetJson("/api/notifications?limit=200");
+        return [.. page["items"]!.AsArray()
+            .Where(n => n!["kind"]?.GetValue<string>() == "process.notification" && n["link"]?.GetValue<string>() == $"/instances/{c.Id}")
+            .Select(n => n!["title"]!.GetValue<string>())];
+    }
+
+    /// <summary>The person got a process notification about the case (whose title contains <paramref name="titlePart"/>).</summary>
+    public async Task ExpectNotified(string username, ScenarioCase c, string? titlePart = null)
+    {
+        var titles = await Notifications(username, c);
+        if (!titles.Any(t => titlePart is null || t.Contains(titlePart, StringComparison.Ordinal)))
+            throw new Xunit.Sdk.XunitException($"{username} got no notification about case {c.Number}{(titlePart is null ? "" : $" saying «{titlePart}»")}: "
+                + (titles.Count == 0 ? "none" : string.Join(" | ", titles)));
     }
 
     /// <summary>The case's variables as the administrator reads them.</summary>
