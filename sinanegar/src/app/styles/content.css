@@ -1,0 +1,714 @@
+/*
+ * Sinanegar — styles of one area of the public site (content): «آثار منتشرشده», «رویدادها» and «خدمات».
+ * Imported by globals.css; use the tokens and the shared classes defined there, and add here only what this
+ * area needs. Logical properties only (the site is RTL in Persian and LTR in English).
+ */
+@layer components {
+  /* the mark of a link that leaves the page (components/content/kit.tsx) */
+  .out {
+    inline-size: 1.05em;
+    block-size: 1.05em;
+    flex: none;
+  }
+  [dir="rtl"] .out {
+    transform: scaleX(-1);
+  }
+  .content-tabs {
+    margin-block-end: clamp(2rem, 4vw, 3rem);
+  }
+
+  /* ───────── «آثار منتشرشده»: one chapter per kind of work ───────── */
+  .works {
+    padding-block-end: clamp(4rem, 9vw, 7rem);
+  }
+  .works-chapter {
+    scroll-margin-block-start: calc(var(--head) + 1rem);
+  }
+  .works-chapter + .works-chapter {
+    margin-block-start: clamp(4rem, 8vw, 6.5rem);
+  }
+  .works-chapter[hidden] {
+    display: none;
+  }
+  .works-chapter[hidden] + .works-chapter {
+    margin-block-start: 0;
+  }
+  .works-chapter > .t-head {
+    margin-block: clamp(1.8rem, 4vw, 3rem) clamp(1.8rem, 4vw, 2.8rem);
+  }
+  .work-kind {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5em;
+  }
+  .work-kind svg {
+    inline-size: 1.15em;
+    block-size: 1.15em;
+    flex: none;
+    color: var(--color-accent-deep);
+  }
+  .work-card > .work-kind {
+    margin-block-end: -0.45rem;
+  }
+  .work-card h3,
+  .work-card .by {
+    overflow-wrap: anywhere;
+  }
+
+  /* the articles' index: number, title, a dot leader, who and when */
+  .index.works-articles > li > div {
+    grid-template-columns: 2.6rem minmax(0, 1fr);
+  }
+  .index.works-articles h3 {
+    grid-column: 2;
+    overflow-wrap: anywhere;
+  }
+  .index.works-articles h3 a {
+    transition: color 0.2s;
+  }
+  .index.works-articles h3 a:hover {
+    color: var(--color-accent-deep);
+  }
+  .index.works-articles h3 .stamp {
+    margin-inline-start: 0.7rem;
+    vertical-align: 0.25em;
+  }
+  .works-out {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3em;
+    margin-inline-start: 0.7rem;
+    color: var(--color-accent-deep);
+    font-size: 0.74rem;
+    letter-spacing: 0.06em;
+    vertical-align: 0.2em;
+    white-space: nowrap;
+  }
+  .works-out .out {
+    inline-size: 0.95rem;
+    block-size: 0.95rem;
+  }
+  .works-dots {
+    display: none;
+  }
+  .index.works-articles .meta {
+    grid-column: 2;
+    white-space: normal;
+  }
+  .index.works-articles p {
+    grid-column: 2;
+  }
+  .works-page-link {
+    white-space: nowrap;
+    color: var(--color-soft);
+  }
+  @media (min-width: 48rem) {
+    .index.works-articles > li > div {
+      grid-template-columns: 2.6rem fit-content(62%) minmax(2.5rem, 1fr) auto;
+    }
+    .index.works-articles h3 {
+      grid-column: 2;
+    }
+    .works-dots {
+      display: block;
+      align-self: center;
+      border-block-end: 2px dotted var(--color-ash);
+      transform: translateY(0.2em);
+    }
+    .index.works-articles .meta {
+      grid-column: 4;
+    }
+    .index.works-articles p {
+      grid-column: 2 / -1;
+      max-inline-size: 46rem;
+    }
+  }
+
+  /* «کتابخانۀ دیجیتال»: a small title page, a few lines, the way out */
+  .works-library {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-block-start: 1px solid var(--color-ink);
+  }
+  .works-library > li {
+    display: grid;
+    grid-template-columns: minmax(0, 5.5rem) minmax(0, 1fr);
+    gap: 1.25rem;
+    padding-block: 2rem;
+    border-block-end: 1px solid var(--color-line);
+  }
+  .works-library > li > div {
+    display: grid;
+    gap: 0.5rem;
+    align-content: start;
+    min-inline-size: 0;
+  }
+  .works-library h3 a:hover {
+    color: var(--color-accent-deep);
+  }
+  .works-library p {
+    max-inline-size: 44rem;
+  }
+  .works-acts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.8rem 1.5rem;
+    margin-block-start: 0.6rem;
+  }
+  @media (min-width: 48rem) {
+    .works-library > li {
+      grid-template-columns: 9.5rem minmax(0, 1fr);
+      gap: 2.75rem;
+      padding-block: 2.6rem;
+    }
+  }
+
+  /* ───────── one work: a title page, the identity card, the text ───────── */
+  .work {
+    padding-block: 0.6rem clamp(4rem, 9vw, 7rem);
+  }
+  .work > .runhead a:hover {
+    color: var(--color-accent-deep);
+  }
+  .work-title {
+    display: grid;
+    gap: clamp(2rem, 5vw, 4.5rem);
+    padding-block: clamp(2rem, 5vw, 4rem) clamp(2.5rem, 6vw, 5rem);
+  }
+  @media (min-width: 56rem) {
+    .work-title {
+      grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+      align-items: start;
+    }
+  }
+  .work-title-text {
+    display: grid;
+    gap: 1.1rem;
+    justify-items: start;
+    min-inline-size: 0;
+  }
+  .work-title-text .t-title,
+  .work-title-text .t-lede {
+    overflow-wrap: anywhere;
+  }
+  .work-title-text .rule-accent {
+    margin-block: 0.5rem 0.3rem;
+  }
+  .work-summary {
+    max-inline-size: 38rem;
+    font-size: 1.08em;
+    line-height: 1.85;
+    color: var(--color-soft);
+  }
+  html[lang="en"] .work-summary {
+    line-height: 1.65;
+  }
+  .work-acts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.8rem;
+    margin-block-start: 0.9rem;
+  }
+  .work-acts .btn small {
+    font-size: 0.7rem;
+    letter-spacing: 0.08em;
+    opacity: 0.7;
+  }
+  .work-about {
+    display: grid;
+    gap: clamp(2.5rem, 5vw, 4.5rem);
+    padding-block: clamp(2.5rem, 6vw, 4.5rem);
+    border-block-start: 1px solid var(--color-line);
+  }
+  @media (min-width: 56rem) {
+    .work-about:not([data-solo]) {
+      grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+      align-items: start;
+    }
+  }
+  .work-about .colophon {
+    inline-size: min(100%, 26rem);
+    margin-block-start: 0.8rem;
+  }
+  .work-about .colophon dd {
+    overflow-wrap: anywhere;
+  }
+  /* a Persian name on the English card still starts where the other rows start */
+  .work-about .colophon dd[dir] {
+    text-align: end;
+  }
+  .work-about .prose {
+    margin-block-start: 1.2rem;
+  }
+  .work-others {
+    padding-block-start: clamp(1rem, 3vw, 2rem);
+  }
+  .work-others .runhead {
+    margin-block-end: clamp(2rem, 4vw, 3rem);
+  }
+  .work-others .runhead h2 {
+    font: inherit;
+  }
+
+  /* ───────── «رویدادها»: a journal — the newest entry large, the rest as dated lines ───────── */
+  .events {
+    padding-block-end: clamp(4rem, 9vw, 7rem);
+  }
+  .event-date {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.7rem;
+    font-family: var(--type-stack);
+    font-size: var(--fs-type);
+    line-height: 1.6;
+    color: var(--color-muted);
+  }
+  html[lang="en"] .event-date {
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+  }
+  .event-date b {
+    font-family: var(--text-stack);
+    font-size: clamp(2.6rem, 4vw, 3.4rem);
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: 0;
+    color: var(--color-ink);
+  }
+  .event-where {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem 0.9rem;
+    color: var(--color-muted);
+  }
+  .event-lead {
+    display: grid;
+    gap: 2rem;
+    padding-block-end: clamp(2.5rem, 6vw, 4.5rem);
+  }
+  .event-lead-pic {
+    display: block;
+  }
+  .event-lead-text {
+    display: grid;
+    gap: 0.9rem;
+    justify-items: start;
+    min-inline-size: 0;
+  }
+  .event-lead-text .t-head,
+  .event-text .t-sub {
+    overflow-wrap: anywhere;
+  }
+  .event-lead-text .t-head a,
+  .event-text .t-sub a {
+    transition: color 0.25s;
+  }
+  .event-lead-text .t-head a:hover,
+  .event-text .t-sub a:hover {
+    color: var(--color-accent-deep);
+  }
+  .event-lead-text .t-lede {
+    font-size: clamp(1.3rem, 1.6vw, 1.5rem);
+  }
+  .event-lead-text .btn {
+    margin-block-start: 0.6rem;
+  }
+  .event-lead .pic img,
+  .event-thumb .pic img {
+    transition: transform 0.9s var(--ease-page);
+  }
+  .event-lead:hover .pic img,
+  .event-row:hover .pic img {
+    transform: scale(1.03);
+  }
+  /* an entry with no picture opens like a chapter: the date, an orange rule, the title set larger */
+  .event-lead[data-plain] {
+    max-inline-size: 52rem;
+    padding-block-start: clamp(1.5rem, 3vw, 2.5rem);
+    border-block-start: 1px solid var(--color-ink);
+  }
+  .event-lead[data-plain] .t-head {
+    font-size: clamp(2.2rem, 4.2vw, 3.5rem);
+  }
+  @media (min-width: 60rem) {
+    .event-lead:not([data-plain]) {
+      grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+      gap: 4.5rem;
+      align-items: center;
+    }
+  }
+  .event-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-block-start: 1px solid var(--color-ink);
+  }
+  .event-row {
+    display: grid;
+    gap: 1.1rem;
+    padding-block: 2rem 2.2rem;
+    border-block-end: 1px solid var(--color-line);
+  }
+  .event-text {
+    display: grid;
+    gap: 0.55rem;
+    align-content: start;
+    min-inline-size: 0;
+  }
+  .event-text > p:not(.event-where) {
+    max-inline-size: 40rem;
+  }
+  .event-thumb {
+    display: block;
+  }
+  /* a Persian line on the English journal still starts at the journal's own margin */
+  html[lang="en"] .event-text [lang="fa"],
+  html[lang="en"] .event-lead-text [lang="fa"] {
+    text-align: end;
+  }
+  @media (min-width: 48rem) {
+    .event-row {
+      grid-template-columns: 8.5rem minmax(0, 1fr) 15rem;
+      gap: 2.5rem;
+      padding-block: 2.6rem 2.8rem;
+      align-items: start;
+    }
+    .event-row[data-plain] {
+      grid-template-columns: 8.5rem minmax(0, 1fr);
+    }
+    .event-row .event-date {
+      display: grid;
+      gap: 0.5rem;
+    }
+    /* without a picture the type is the picture */
+    .event-row[data-plain] .t-sub {
+      font-size: clamp(1.7rem, 2.6vw, 2.2rem);
+    }
+  }
+
+  /* ───────── one event ───────── */
+  .event {
+    padding-block: 0.6rem clamp(4rem, 9vw, 7rem);
+  }
+  .event > .runhead a:hover {
+    color: var(--color-accent-deep);
+  }
+  .event-head {
+    padding-block: clamp(2.5rem, 6vw, 4.5rem) clamp(2rem, 4vw, 3rem);
+  }
+  .event-head .t-title {
+    margin-block: 1rem 0;
+    overflow-wrap: anywhere;
+  }
+  .event-head .t-lede {
+    margin-block-start: 1.2rem;
+  }
+  .event-facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem 2.75rem;
+    margin-block: 1.9rem 0;
+    padding-block: 0.8rem 0.9rem;
+    border-block: 1px solid var(--color-line);
+  }
+  .event-facts > div {
+    display: flex;
+    align-items: baseline;
+    gap: 0.8rem;
+  }
+  .event-facts dt {
+    font-family: var(--type-stack);
+    font-size: var(--fs-type);
+    color: var(--color-muted);
+  }
+  html[lang="en"] .event-facts dt {
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+  }
+  .event-facts dd {
+    margin: 0;
+  }
+  .event .event-cover {
+    width: min(100% - 2 * var(--gut), 64rem);
+    margin-block-end: clamp(2.5rem, 5vw, 4rem);
+  }
+  .event-cover .pic {
+    max-block-size: 82vh;
+  }
+  .event-gallery {
+    margin-block-start: clamp(3.5rem, 7vw, 6rem);
+  }
+  .event-gallery .runhead,
+  .event-others .runhead {
+    margin-block-end: clamp(2rem, 4vw, 3rem);
+  }
+  .event-gallery .runhead h2,
+  .event-others .runhead h2 {
+    font: inherit;
+  }
+  .event-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    list-style: none;
+    padding: 0;
+    margin-block: clamp(2.5rem, 5vw, 3.5rem) 0;
+  }
+  .event-tags li {
+    padding: 0.15rem 0.8rem 0.25rem;
+    border: 1px solid var(--color-line);
+    border-radius: 2px;
+    color: var(--color-soft);
+  }
+  .event-tags li::before {
+    content: "#";
+    margin-inline-end: 0.3em;
+    color: var(--color-accent-deep);
+  }
+  .event-others {
+    margin-block-start: clamp(4rem, 8vw, 6rem);
+  }
+  .event-others .runhead {
+    margin-block-end: 0;
+    border-block-end: 0;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .event-lead .pic img,
+    .event-thumb .pic img {
+      transition: none;
+      transform: none;
+    }
+  }
+
+  /* ───────── «خدمات»: a contents page, four chapter openings, the road of a book, the ways on ───────── */
+  .svc-front {
+    display: grid;
+    gap: 1rem;
+    padding-block-end: clamp(3rem, 7vw, 5.5rem);
+  }
+  .svc-toc {
+    padding-block-start: 1.1rem;
+    border-block-start: 1px solid var(--color-ink);
+  }
+  .svc-toc > h2 {
+    margin-block-end: 0.6rem;
+    color: var(--color-muted);
+  }
+  .svc-toc .toc a {
+    font-size: 1.5rem;
+    padding-block: 0.5rem;
+    transition: color 0.2s;
+  }
+  html[lang="en"] .svc-toc .toc a {
+    font-size: 1.3rem;
+  }
+  .svc-toc .toc a:hover {
+    color: var(--color-accent-deep);
+  }
+  @media (min-width: 60rem) {
+    .svc-front {
+      grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+      gap: 5rem;
+      align-items: start;
+    }
+    /* the contents begin on the line of the kicker */
+    .svc-toc {
+      margin-block-start: calc(clamp(3rem, 7vw, 6rem) + 0.6rem);
+    }
+  }
+  .svc-chapter {
+    padding-block-end: clamp(4.5rem, 10vw, 8rem);
+    scroll-margin-block-start: calc(var(--head) + 0.5rem);
+  }
+  .svc-open {
+    display: grid;
+    gap: 2.75rem;
+    padding-block-start: clamp(2.5rem, 6vw, 5rem);
+  }
+  .svc-open > header {
+    display: grid;
+    gap: 1.2rem;
+    justify-items: start;
+  }
+  /* «فصل ۱»: the word typed, the numeral set large and pale, as on a chapter's opening page */
+  .svc-no {
+    display: flex;
+    align-items: baseline;
+    gap: 0.9rem;
+    line-height: 1;
+    color: var(--color-muted);
+  }
+  .svc-no b {
+    font-size: clamp(4.6rem, 9vw, 7.6rem);
+    font-weight: 400;
+    line-height: 0.9;
+    color: var(--color-ash);
+  }
+  .svc-open > header .t-title::before {
+    content: "";
+    display: block;
+    inline-size: 3.5rem;
+    block-size: 2px;
+    margin-block-end: 1.4rem;
+    background: var(--color-accent);
+  }
+  .svc-open > header .t-lede {
+    max-inline-size: 30rem;
+  }
+  @media (min-width: 60rem) {
+    .svc-open:not([data-wide]) {
+      grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+      gap: 5rem;
+      align-items: start;
+    }
+    .svc-open:not([data-wide]) > header {
+      position: sticky;
+      inset-block-start: calc(var(--head) + 2.5rem);
+    }
+    .svc-open:not([data-wide]) > .svc-matter {
+      padding-block-start: 1.2rem;
+    }
+  }
+  .index.svc-lines > li > div {
+    grid-template-columns: 2.6rem minmax(0, 1fr);
+  }
+  .index.svc-lines h3 {
+    font-size: 1.62rem;
+  }
+  html[lang="en"] .index.svc-lines h3 {
+    font-size: 1.4rem;
+  }
+  .svc-note {
+    margin-block-start: clamp(2.2rem, 4vw, 3rem);
+    padding-inline-start: 1.5rem;
+    border-inline-start: 2px solid var(--color-accent);
+  }
+  .svc-note > h3 {
+    margin-block-end: 0.5rem;
+    color: var(--color-muted);
+  }
+  .svc-note > p {
+    max-inline-size: 38rem;
+    font-size: 1.14em;
+    line-height: 1.8;
+    color: var(--color-soft);
+  }
+  html[lang="en"] .svc-note > p {
+    line-height: 1.6;
+  }
+  .svc-statement {
+    padding-block-start: 1.6rem;
+    border-block-start: 1px solid var(--color-ink);
+    font-size: clamp(1.8rem, 3vw, 2.6rem);
+    font-weight: 500;
+    line-height: 1.6;
+    text-wrap: balance;
+  }
+  html[lang="en"] .svc-statement {
+    line-height: 1.3;
+  }
+
+  /* the road of a book: six stations on one line */
+  .svc-path {
+    list-style: none;
+    margin: clamp(1.8rem, 4vw, 2.8rem) 0 0;
+    padding: 0;
+    display: grid;
+  }
+  .svc-path > li {
+    position: relative;
+    display: grid;
+    gap: 0.1rem;
+    padding: 0 1.6rem 1.5rem;
+    border-inline-start: 1px solid var(--color-ink);
+  }
+  .svc-path > li:last-child {
+    padding-block-end: 0;
+  }
+  .svc-path > li::before {
+    content: "";
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-start: -0.3rem;
+    inline-size: 0.55rem;
+    block-size: 0.55rem;
+    border-radius: 50%;
+    background: var(--color-ink);
+  }
+  .svc-path > li:last-child::before {
+    background: var(--color-accent);
+  }
+  .svc-path .n {
+    font-family: var(--type-stack);
+    font-size: 0.85rem;
+    line-height: 1;
+    color: var(--color-accent-deep);
+  }
+  .svc-path strong {
+    font-size: 1.55rem;
+    font-weight: 600;
+    line-height: 1.5;
+  }
+  html[lang="en"] .svc-path strong {
+    font-size: 1.3rem;
+    font-weight: 500;
+    line-height: 1.3;
+  }
+  @media (min-width: 56rem) {
+    .svc-path {
+      grid-auto-flow: column;
+      grid-auto-columns: minmax(0, 1fr);
+    }
+    .svc-path > li {
+      gap: 0.5rem;
+      padding: 1.5rem 1rem 0 0;
+      padding-inline: 0 1rem;
+      border-inline-start: 0;
+      border-block-start: 1px solid var(--color-ink);
+    }
+    .svc-path > li::before {
+      inset-block-start: -0.3rem;
+      inset-inline-start: 0;
+    }
+  }
+
+  /* the two ways on */
+  .svc-ways {
+    display: grid;
+    gap: 3.5rem;
+  }
+  .svc-ways[data-solo] {
+    max-inline-size: 48rem;
+  }
+  .svc-ask {
+    display: grid;
+    gap: 1.3rem;
+    justify-items: start;
+  }
+  .svc-ask .btn {
+    margin-block-start: 0.7rem;
+  }
+  .svc-shop .runhead {
+    border-block-end-color: var(--color-ink);
+  }
+  .svc-shop .runhead h3 {
+    font: inherit;
+  }
+  .svc-shop > p {
+    margin-block: 1.3rem 1.5rem;
+  }
+  .svc-shop .index h3 .stamp {
+    margin-inline-start: 0.7rem;
+    vertical-align: 0.25em;
+  }
+  @media (min-width: 60rem) {
+    .svc-ways:not([data-solo]) {
+      grid-template-columns: minmax(0, 6fr) minmax(0, 6fr);
+      gap: 5.5rem;
+      align-items: start;
+    }
+  }
+}

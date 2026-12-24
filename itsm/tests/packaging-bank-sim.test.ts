@@ -103,6 +103,17 @@ describe("the simulation's scripts", () => {
     for (const sam of ["ali", "maryam", "sara"]) expect(m).toContain(`extra: stable("${sam}"`);
   });
 
+  it("the data folder's ACL sweep skips an entry PostgreSQL removed while it ran, and still fails on any other error (run 46179256443)", () => {
+    const sim = readFileSync(join(SIM_PS, "bank-sim.ps1"), "utf8");
+    const fn = /function Get-WideAces[\s\S]*?\n}\n/.exec(sim)![0];
+    // the ACL read stops on its own error; only an entry that no longer exists is skipped, anything else is re-thrown
+    expect(fn).toContain("try { $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop } catch { if (Test-Path -LiteralPath $Path) { throw }; return $bad }");
+    expect(fn.match(/Get-Acl /g)).toHaveLength(1);
+    // the sweep still walks the live data folder and fails on an entry open to users
+    expect(sim).toContain("Get-ChildItem -LiteralPath $DataDir -Recurse -Force");
+    expect(sim).toContain('Fail "data folder entries open to users:');
+  });
+
   it("keeps the CI machine's own agents online but never the test's tools, and keeps the PFX password out of the artifact", () => {
     const net = readFileSync(join(SIM_PS, "bank-net.ps1"), "utf8");
     expect(net).toMatch(/\$tools = .*node\|powershell\|pwsh\|chrome/);
