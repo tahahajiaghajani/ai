@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -158,6 +159,135 @@ public class PackageFileTests : IDisposable
         // a manifest larger than any of ours
         var huge = Zip("manifest.ravbak", [("manifest.json", new byte[(1 << 20) + 10]), ("database.dump", dump)]);
         Refused(() => BackupPackage.Inspect(huge));
+    }
+
+    private static void RefusedForCount(Action read)
+    {
+        var e = Assert.Throws<ApiException>(read);
+        Assert.Equal("bad_package", e.Code);
+        Assert.Contains("شمار فایل‌های درون آن از اندازه بیرون است", e.Message);
+    }
+
+    private static int EndRecord(byte[] zip)
+    {
+        for (var i = zip.Length - 22; i >= 0; i--)
+            if (BinaryPrimitives.ReadUInt32LittleEndian(zip.AsSpan(i)) == 0x06054b50) return i;
+        throw new InvalidOperationException("no end record");
+    }
+
+    [Fact]
+    public void A_package_declaring_more_entries_than_it_can_hold_is_refused_from_its_end_record()
+    {
+        var dump = Encoding.ASCII.GetBytes("dump");
+        var blob = Blob("پیوست");
+        var file = Zip("small.ravbak", [("manifest.json", ManifestBytes(Manifest(dump, 1, blob.Bytes.Length))), ("database.dump", dump), ("blobs/" + blob.Rel, blob.Bytes)]);
+        using (var fs = File.OpenRead(file)) Assert.Equal(3, BackupPackage.DeclaredEntries(fs));
+        BackupPackage.Inspect(file);
+        var bytes = File.ReadAllBytes(file);
+        var end = EndRecord(bytes);
+
+        // the end record rewritten to declare 60 000 entries, more than a file of a kilobyte holds: refused for the
+        // count, not after .NET has read the central directory looking for them
+        var lying = (byte[])bytes.Clone();
+        BinaryPrimitives.WriteUInt16LittleEndian(lying.AsSpan(end + 8), 60_000);
+        BinaryPrimitives.WriteUInt16LittleEndian(lying.AsSpan(end + 10), 60_000);
+        var sixty = Path.Combine(_dir, "sixty.ravbak");
+        File.WriteAllBytes(sixty, lying);
+        RefusedForCount(() => BackupPackage.Inspect(sixty));
+
+        // a Zip64 end record (and its locator) declaring six billion entries, the old record saturated to point at it
+        var record = new byte[56];
+        BinaryPrimitives.WriteUInt32LittleEndian(record, 0x06064b50);
+        BinaryPrimitives.WriteUInt64LittleEndian(record.AsSpan(4), 44);
+        BinaryPrimitives.WriteUInt16LittleEndian(record.AsSpan(12), 45);
+        BinaryPrimitives.WriteUInt16LittleEndian(record.AsSpan(14), 45);
+        BinaryPrimitives.WriteUInt64LittleEndian(record.AsSpan(24), 6_000_000_000);
+        BinaryPrimitives.WriteUInt64LittleEndian(record.AsSpan(32), 6_000_000_000);
+        BinaryPrimitives.WriteUInt64LittleEndian(record.AsSpan(40), BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(end + 12)));
+        BinaryPrimitives.WriteUInt64LittleEndian(record.AsSpan(48), BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(end + 16)));
+        var locator = new byte[20];
+        BinaryPrimitives.WriteUInt32LittleEndian(locator, 0x07064b50);
+        BinaryPrimitives.WriteUInt64LittleEndian(locator.AsSpan(8), (ulong)end);
+        BinaryPrimitives.WriteUInt32LittleEndian(locator.AsSpan(16), 1);
+        var saturated = bytes[end..];
+        BinaryPrimitives.WriteUInt16LittleEndian(saturated.AsSpan(8), ushort.MaxValue);
+        BinaryPrimitives.WriteUInt16LittleEndian(saturated.AsSpan(10), ushort.MaxValue);
+        var billions = Path.Combine(_dir, "billions.ravbak");
+        File.WriteAllBytes(billions, [.. bytes[..end], .. record, .. locator, .. saturated]);
+        using (var fs = File.OpenRead(billions)) Assert.Equal(6_000_000_000, BackupPackage.DeclaredEntries(fs));
+        RefusedForCount(() => BackupPackage.Inspect(billions));
+
+        // a locator pointing at no Zip64 record is not a zip, as .NET reads it
+        BinaryPrimitives.WriteUInt64LittleEndian(locator.AsSpan(8), 3);
+        var astray = Path.Combine(_dir, "astray.ravbak");
+        File.WriteAllBytes(astray, [.. bytes[..end], .. record, .. locator, .. saturated]);
+        using (var fs = File.OpenRead(astray)) Assert.Null(BackupPackage.DeclaredEntries(fs));
+        Refused(() => BackupPackage.Inspect(astray));
+    }
+
+    [Fact]
+    public void A_package_of_more_entries_than_the_old_end_record_holds_is_counted_from_its_Zip64_record()
+    {
+        // .NET writes a Zip64 end record past 65 535 entries: the count is read from it, and one entry fewer allowed
+        // refuses the file having read its last kilobytes only — not the central directory, most of the file
+        const int n = 65_600;
+        var dump = Encoding.ASCII.GetBytes("dump");
+        var file = Path.Combine(_dir, "large.ravbak");
+        var digest = new byte[32];
+        var random = new Random(7);
+        using (var fs = File.Create(file))
+        using (var zip = new ZipArchive(fs, ZipArchiveMode.Create))
+        {
+            using (var m = zip.CreateEntry("manifest.json").Open()) m.Write(ManifestBytes(Manifest(dump, n, 0)));
+            using (var d = zip.CreateEntry("database.dump", CompressionLevel.NoCompression).Open()) d.Write(dump);
+            var names = new HashSet<string>();
+            while (names.Count < n)
+            {
+                random.NextBytes(digest);
+                var hex = Convert.ToHexStringLower(digest);
+                if (names.Add(hex)) zip.CreateEntry($"blobs/{hex[..2]}/{hex[2..4]}/{hex}", CompressionLevel.NoCompression);
+            }
+        }
+        using (var fs = File.OpenRead(file)) Assert.Equal(n + 2, BackupPackage.DeclaredEntries(fs));
+        Assert.Equal(n, BackupPackage.Inspect(file).Blobs.Count);
+
+        using (var counted = new ReadCounter(File.OpenRead(file)))
+        {
+            RefusedForCount(() => BackupPackage.OpenZip(counted, maxEntries: n + 1).Dispose());
+            Assert.True(counted.BytesRead < 70_000, $"{counted.BytesRead} bytes of {counted.Length} read");
+        }
+        using (var counted = new ReadCounter(File.OpenRead(file)))
+        using (var zip = BackupPackage.OpenZip(counted, maxEntries: n + 2))
+            Assert.Equal(n + 2, zip.Entries.Count);
+    }
+
+    /// <summary>A file read through, the bytes read counted.</summary>
+    private sealed class ReadCounter(Stream inner) : Stream
+    {
+        public long BytesRead { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => inner.Length;
+        public override long Position { get => inner.Position; set => inner.Position = value; }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => Counted(inner.Read(buffer, offset, count));
+        public override int Read(Span<byte> buffer) => Counted(inner.Read(buffer));
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        private int Counted(int n)
+        {
+            BytesRead += n;
+            return n;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     [Fact]

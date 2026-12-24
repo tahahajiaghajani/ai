@@ -181,7 +181,8 @@ Tests:
 
 - package round trip: write, inspect, restore into another database;
 - the TOC filter refuses an event trigger or a foreign server;
-- zip slip and a size bomb are refused;
+- zip slip and a size bomb are refused; so is a zip whose end record (or Zip64 record) declares more entries than the
+  limit or than its length can hold, before .NET reads its central directory into memory;
 - a newer version is refused;
 - same key versus other key: the audit chain verifies after the restore, and the foreign rows are kept;
 - rights: an administrator without ManageBackups is refused, and an API token is refused with `session_required`;

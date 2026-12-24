@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Data;
 using System.Diagnostics;
 using System.Globalization;
@@ -51,7 +52,10 @@ public sealed record PackageCounts(long Users, long Workspaces, long Forms, long
 /// <para>
 /// Reading never trusts the file: only the three kinds of names above are accepted (nothing that climbs out of a folder,
 /// is rooted or repeats), the number of entries and their declared and actual sizes are bounded (a zip bomb stops at the
-/// first byte past what its entry declared), and the dump and every attachment are checked against their SHA-256.
+/// first byte past what its entry declared), and the dump and every attachment are checked against their SHA-256. The
+/// number of entries is read from the zip's end record before its central directory (<see cref="DeclaredEntries"/>):
+/// .NET keeps every entry of the central directory in memory (about half a kilobyte each), so a file declaring more than
+/// the limit, or more than its own length can hold, is refused before one is read.
 /// </para>
 /// </summary>
 public static class BackupPackage
@@ -66,6 +70,9 @@ public static class BackupPackage
 
     /// <summary>Entries a package may have (the dump, the manifest and the attachment files).</summary>
     internal const long MaxEntries = 5_000_000;
+    /// <summary>The fewest bytes an entry of a package takes in its file: a local header (30) and a central directory
+    /// record (46), each with the shortest name a package has (13, «manifest.json»), and no data.</summary>
+    internal const int MinEntryBytes = 30 + 46 + 2 * 13;
     /// <summary>The most a package may unpack to (bytes), whatever its size.</summary>
     internal const long MaxTotalBytes = 4L << 40;
     /// <summary>A larger manifest is not one of ours.</summary>
@@ -264,10 +271,59 @@ public static class BackupPackage
         }
     }
 
-    private static ZipArchive OpenZip(Stream s)
+    /// <summary>The zip of a package, its declared number of entries checked first (<see cref="DeclaredEntries"/>): at most
+    /// <paramref name="maxEntries"/>, and no more than a file of its length can hold.</summary>
+    internal static ZipArchive OpenZip(Stream s, long maxEntries = MaxEntries)
     {
+        long? declared;
+        try { declared = DeclaredEntries(s); }
+        catch (EndOfStreamException) { declared = null; }
+        if (declared is null) throw Damaged("فایل zip نیست.");
+        if (declared > Math.Min(maxEntries, s.Length / MinEntryBytes)) throw Damaged("شمار فایل‌های درون آن از اندازه بیرون است.");
+        s.Position = 0;
         try { return new ZipArchive(s, ZipArchiveMode.Read, leaveOpen: true, Encoding.UTF8); }
         catch (InvalidDataException) { throw Damaged("فایل zip نیست."); }
+    }
+
+    /// <summary>
+    /// The number of entries a zip declares, read from the end of the file as .NET reads it — the end of central directory
+    /// record (the last one within a comment's reach of the end), and the Zip64 record its locator points to when the
+    /// record's count, disk or offset is saturated — without reading the central directory, which .NET reads whole into
+    /// memory, as many entries as this says, the first time the entries are asked for. Null when the file has no end
+    /// record (or a Zip64 locator pointing at none), which .NET refuses as well.
+    /// </summary>
+    internal static long? DeclaredEntries(Stream s)
+    {
+        const int EndSize = 22, LocatorSize = 20, Zip64Size = 56;
+        var length = s.Length;
+        if (length < EndSize) return null;
+        var window = (int)Math.Min(length, EndSize + ushort.MaxValue);
+        var tail = new byte[window];
+        s.Position = length - window;
+        s.ReadExactly(tail);
+        var at = -1;
+        for (var i = window - EndSize; i >= 0 && at < 0; i--)
+            if (BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(i)) == 0x06054b50) at = i;
+        if (at < 0) return null;
+        var end = tail.AsSpan(at, EndSize);
+        long entries = BinaryPrimitives.ReadUInt16LittleEndian(end[10..]);
+        var saturated = BinaryPrimitives.ReadUInt16LittleEndian(end[4..]) == ushort.MaxValue || entries == ushort.MaxValue
+                        || BinaryPrimitives.ReadUInt32LittleEndian(end[16..]) == uint.MaxValue;
+        var endAt = length - window + at;
+        if (!saturated || endAt < LocatorSize) return entries;
+        Span<byte> locator = stackalloc byte[LocatorSize];
+        s.Position = endAt - LocatorSize;
+        s.ReadExactly(locator);
+        // without the locator .NET keeps the end record's own figures
+        if (BinaryPrimitives.ReadUInt32LittleEndian(locator) != 0x07064b50) return entries;
+        var offset = BinaryPrimitives.ReadUInt64LittleEndian(locator[8..]);
+        if (offset > (ulong)(length - Zip64Size)) return null;
+        Span<byte> record = stackalloc byte[Zip64Size];
+        s.Position = (long)offset;
+        s.ReadExactly(record);
+        if (BinaryPrimitives.ReadUInt32LittleEndian(record) != 0x06064b50) return null;
+        var total = BinaryPrimitives.ReadUInt64LittleEndian(record[32..]);
+        return total > long.MaxValue ? long.MaxValue : (long)total;
     }
 
     /// <summary>Every entry's name, size and ratio, then the manifest and what it says against the entries.</summary>
