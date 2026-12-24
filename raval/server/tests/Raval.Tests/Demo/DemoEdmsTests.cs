@@ -15,11 +15,12 @@ namespace Raval.Tests.Demo;
 /// <summary>
 /// The workspace «مدیریت اسناد و مکاتبات» (docs/spec/DEMO.md §4.6, §4.7) on a seeded TestApp: its three libraries with
 /// their own permissions and classification (a person outside legal, finance and the managers never reads a contract;
-/// the AI of every library is off), its Persian sample documents read back and found by search once indexed, and every
-/// process along its presentation path as the people themselves, over HTTP — each step in exactly the expected person's
-/// kartable — with its rework or reject path: a document sent back for correction and, when confidential, through legal;
-/// an incoming letter routed to the receiving unit's manager, then to the person referred to and back; a loan of a
-/// confidential document through legal, refused by the manager or not found in the archive.
+/// the AI of every library is off until the administrator switches it on, never the contracts'), its Persian sample
+/// documents read back and found by search once indexed, and every process along its presentation path as the people
+/// themselves, over HTTP — each step in exactly the expected person's kartable — with its rework or reject path: a
+/// document sent back for correction and, when confidential, through legal; an incoming letter routed to the receiving
+/// unit's manager, then to the person referred to and back; a loan of a confidential document through legal, refused by
+/// the manager or not found in the archive.
 /// </summary>
 public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : IClassFixture<DemoFixture>
 {
@@ -29,7 +30,7 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
 
     // ============================================================================================ helpers
     /// <summary>A PDF the person uploads (POST /api/files), as a file field's value.</summary>
-    private async Task<JsonObject> File(string username, string name, string title)
+    private async Task<JsonObject> UploadPdf(string username, string name, string title)
     {
         var id = await FormsKit.Upload(await S.As(username), name, DemoFiles.Pdf(title, "متن نمونه برای آزمون نسخهٔ نمایشی."), DemoFiles.PdfType);
         return new JsonObject { ["id"] = id.ToString(), ["name"] = name };
@@ -39,7 +40,7 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
         await S.Start(initiator, DemoEdms.ApprovalKey, new JsonObject
         {
             ["docTitle"] = title, ["docType"] = type, ["revision"] = 1, ["ownerUnit"] = await S.UnitValue(unit), ["confidentiality"] = confidentiality,
-            ["summary"] = "نسخهٔ نخست سند برای تأیید و انتشار.", ["docFile"] = await File(initiator, "پیش‌نویس.pdf", title), ["validUntil"] = Day(365),
+            ["summary"] = "نسخهٔ نخست سند برای تأیید و انتشار.", ["docFile"] = await UploadPdf(initiator, "پیش‌نویس.pdf", title), ["validUntil"] = Day(365),
             ["keywords"] = "آزمون",
         });
 
@@ -49,7 +50,7 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
         {
             ["senderOrg"] = "سازمان نمونهٔ فرستنده", ["senderLetterNo"] = "۱۰۰/۱۴۰۵", ["senderLetterDate"] = Day(-1), ["urgency"] = urgency,
             ["subject"] = subject, ["summary"] = "خلاصهٔ نامه برای آزمون.", ["classification"] = "normal", ["receivingUnit"] = await S.UnitValue(unit),
-            ["letterScan"] = await File(registrar, "نامه.pdf", subject),
+            ["letterScan"] = await UploadPdf(registrar, "نامه.pdf", subject),
         });
 
     private Task<ScenarioCase> AskToBorrow(string initiator, string title, int days = 5) =>
@@ -128,12 +129,12 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
 
     // ============================================================================================ libraries
     [DbFact]
-    public async Task TheThreeLibrariesKeepTheirOwnPermissionsAndTheirAiIsOff()
+    public async Task TheThreeLibrariesKeepTheirOwnPermissionsAndTheirAiIsOffUntilTheAdministratorSwitchesItOn()
     {
-        var libraries = await Db.Query<(Guid Id, string Key, string Name)>("""
+        var libraries = (await Db.Query<(Guid Id, string Key, string Name)>("""
             select l.id, l.key, l.name from docs.libraries l join core.workspaces w on w.id = l.workspace_id
             where w.key = @key and l.deleted_at is null order by l.created_at, l.id
-            """, new { key = DemoEdms.WorkspaceKey });
+            """, new { key = DemoEdms.WorkspaceKey })).ToList();
         Assert.Equal(
             [(DemoEdms.Libraries.PoliciesKey, DemoEdms.Libraries.PoliciesName), (DemoEdms.Libraries.ContractsKey, DemoEdms.Libraries.ContractsName),
              (DemoEdms.Libraries.LettersKey, DemoEdms.Libraries.LettersName)],
@@ -187,6 +188,35 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
         Assert.Equal(HttpStatusCode.Forbidden,
             (await DocsApi.UploadRaw(await S.As("fin.acc"), await LibraryId(DemoEdms.Libraries.ContractsKey), "آزمون.pdf", pdf)).StatusCode);
         Assert.Contains((await DocsApi.UploadRaw(await S.As("dev.ghasemi"), await LibraryId(DemoEdms.Libraries.LettersKey), "آزمون.pdf", pdf)).StatusCode, Refused);
+
+        // the guide's way to show answers from the documents: the administrator reviews who reads the policies and switches
+        // their AI on — sending the library's whole settings back, as its settings page does; the secretariat, who keeps the
+        // library, may not; the contracts' never (confidential). The test switches it off again whatever happens.
+        var (policies, contracts) = (libraries[0].Id, libraries[1].Id);
+        var settings = (await admin.GetJson($"/api/libraries/{policies}"))["settings"]!.AsObject();
+        settings["aiEnabled"] = true;
+        Assert.Equal(HttpStatusCode.Forbidden, (await (await S.As("sec.head")).PutAsJsonAsync($"/api/libraries/{policies}", new { settings })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, await Read("sec.head", $"/api/libraries/{policies}/ai-review"));
+        Assert.True((await admin.GetJson($"/api/libraries/{policies}/ai-review"))["readers"]!.GetValue<int>() >= DemoEdms.People.Length);
+        try
+        {
+            await admin.PutJson($"/api/libraries/{policies}", new { settings });
+            var opened = await admin.GetJson($"/api/libraries/{policies}");
+            Assert.True(opened["settings"]!["aiEnabled"]!.GetValue<bool>());
+            Assert.Null(opened["aiOff"]?.GetValue<string>());
+            Assert.Equal(5, opened["settings"]!["columns"]!.AsArray().Count);
+            var closed = (await admin.GetJson($"/api/libraries/{contracts}"))["settings"]!.AsObject();
+            closed["aiEnabled"] = true;
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, (await admin.PutAsJsonAsync($"/api/libraries/{contracts}", new { settings = closed })).StatusCode);
+            await DocsApi.WaitJobs(demo.App);
+        }
+        finally
+        {
+            settings["aiEnabled"] = false;
+            await admin.PutJson($"/api/libraries/{policies}", new { settings });
+            await DocsApi.WaitJobs(demo.App);
+        }
+        Assert.False((await admin.GetJson($"/api/libraries/{policies}"))["settings"]!["aiEnabled"]!.GetValue<bool>());
     }
 
     [DbFact]
@@ -288,7 +318,7 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
         Assert.Equal("hidden", States(page)["docNumber"]!.GetValue<string>());
         await S.Complete("fin.acc", fix, data: new
         {
-            summary = "سقف تنخواه هر واحد در ماده ۳ آمد.", docFile = await File("fin.acc", "پیش‌نویس-اصلاح‌شده.pdf", "دستورالعمل تنخواه‌گردان"),
+            summary = "سقف تنخواه هر واحد در ماده ۳ آمد.", docFile = await UploadPdf("fin.acc", "پیش‌نویس-اصلاح‌شده.pdf", "دستورالعمل تنخواه‌گردان"),
         });
         // back to the reviewers, then the unit's manager, then legal because it is confidential
         await S.Complete("hr.head", await S.ExpectQueue(c, DemoEdms.DocApproval.Review, "dev.head", "hr.head", "legal.head"), "approve");
@@ -351,7 +381,7 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
         await S.Complete("dev.ghasemi", action, data: new
         {
             draftReply = "اتصال پس از امضای قرارداد محرمانگی و آزمون در محیط آزمایشی ممکن است.", writtenReply = "yes",
-            replyAttachment = await File("dev.ghasemi", "پاسخ.pdf", "پیش‌نویس پاسخ"),
+            replyAttachment = await UploadPdf("dev.ghasemi", "پاسخ.pdf", "پیش‌نویس پاسخ"),
         });
         // the manager who referred it confirms the answer, then the secretariat sends the letter
         await S.Step(c, DemoEdms.Letter.Confirm, "dev.head", "approve");
