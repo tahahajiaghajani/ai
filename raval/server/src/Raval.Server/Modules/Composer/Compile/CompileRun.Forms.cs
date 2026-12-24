@@ -178,9 +178,11 @@ internal sealed partial class CompileRun
         static string Bare(string? t) => string.Join(' ', ComposerText.Words(t).Where(w => w != ComposerText.Norm("فرم")));
         var title = Bare(form.Title);
         if (title.Length == 0) return null;
+        bool Near(CatalogForm f) => Bare(f.Title) is { Length: > 0 } t
+            && (ComposerText.ContainsWords(title, t) || ComposerText.ContainsWords(t, title) || ComposerText.Similarity(t, title) >= 0.7);
+        // a near title and half its fields, or every one of its fields (three at least) whatever the title
         var hits = catalog.Forms.Where(f => f.Kind == "form" && f.Fields.Count > 0)
-            .Where(f => Bare(f.Title) is { Length: > 0 } t && (ComposerText.ContainsWords(title, t) || ComposerText.ContainsWords(t, title) || ComposerText.Similarity(t, title) >= 0.7))
-            .Where(f => MapOnto(f, form).Mapped.Count is var n && n >= 2 && n * 2 >= f.Fields.Count)
+            .Where(f => MapOnto(f, form).Mapped.Count is var n && ((n >= 2 && n * 2 >= f.Fields.Count && Near(f)) || (n >= 3 && n == f.Fields.Count)))
             .ToList();
         return hits is [var one] ? one : null;
     }

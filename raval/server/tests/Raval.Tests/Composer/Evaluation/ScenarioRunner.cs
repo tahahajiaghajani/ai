@@ -196,7 +196,9 @@ public static class ScenarioRunner
             // a live model names its steps itself: a reply by the question's kind and the step's words
             var key = s.Replies.Keys.FirstOrDefault(k => k.StartsWith(q.Kind + ":", StringComparison.Ordinal) && k.Contains('~')
                 && q.Text.Contains(k[(k.IndexOf('~') + 1)..], StringComparison.Ordinal));
-            if (key is null) return null;
+            if (key is null)
+                // a form the composer found to reuse: the person keeps the existing form
+                return q.Kind == "form" ? q.Options.FirstOrDefault(o => o.Value.StartsWith("reuse:", StringComparison.Ordinal))?.Value : null;
             v = s.Replies[key];
         }
         var at = v.IndexOf(":@", StringComparison.Ordinal);

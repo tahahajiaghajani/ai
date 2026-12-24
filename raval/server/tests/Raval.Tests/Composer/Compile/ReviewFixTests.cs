@@ -154,6 +154,10 @@ public class ReviewFixTests
         plan.Forms[0].Sections[0].Fields.Add(Field("علت", "textarea", true, "start"));
         var asked = await Compile(plan, Catalog([leave]));
         Assert.Contains(asked.Questions, q => q.Id == "form:case");
+        // every one of its fields under another title: the same form
+        var renamed = Plan("پرونده مرخصی", [Task("s1", "ثبت", Person("احمدی"))],
+            Field("نوع مرخصی", "text", true, "start"), Field("از تاریخ", "date", true, "start"), Field("تعداد روز", "number", true, "start"));
+        Assert.Equal("existing", (await Compile(renamed, Catalog([leave]))).Forms[0].Status);
         // another title: a new form
         var other = Plan("درخواست مأموریت", [Task("s1", "ثبت", Person("احمدی"))], Field("از تاریخ", "date", true, "start"), Field("تعداد روز", "number", true, "start"));
         Assert.Equal("new", (await Compile(other, Catalog([leave]))).Forms[0].Status);
