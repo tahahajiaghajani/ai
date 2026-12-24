@@ -10,10 +10,14 @@ import { useLiveEvent } from "./live";
 import { GlobalSearch } from "./GlobalSearch";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
+import { SectionIcon } from "@/components/PageHeader";
 
 const { Sider, Header, Content } = Layout;
 
-/** Signed-in frame: side menu (four groups), header with the search box, notifications and the person's menu, page outlet. */
+/**
+ * Signed-in frame: side menu (four groups, dark indigo: theme.ts and brand.css), header with the search box, notifications
+ * and the person's menu, page outlet (its PageHeader shows the icon of the section it belongs to).
+ */
 export function AppShell() {
   const { me, can, canAny, logout } = useAuth();
   const nav = useNavigate();
@@ -43,15 +47,17 @@ export function AppShell() {
     const paths = allNav().map((n) => n.path).filter((p) => p === "/" ? loc.pathname === "/" : loc.pathname.startsWith(p));
     return paths.sort((a, b) => b.length - a.length).slice(0, 1);
   }, [loc.pathname]);
+  const sectionIcon = useMemo(() => allNav().find((n) => n.path === selected[0])?.icon ?? null, [selected]);
 
   return (
-    <Layout style={{ minHeight: "100vh" }}>
-      <Sider width={232} collapsible collapsed={collapsed} onCollapse={setCollapsed} theme="light" breakpoint="lg" trigger={null} className="no-print"
-        style={{ borderInlineEnd: "1px solid #eef0f3", overflow: "auto", height: "100vh", position: "sticky", top: 0 }}>
-        <div style={{ padding: "16px 20px", fontWeight: 700, fontSize: 18, cursor: "pointer" }} onClick={() => nav("/")}>
-          {collapsed ? me.app.name.slice(0, 1) : me.app.name}
+    <Layout className="raval-shell" style={{ minHeight: "100vh" }}>
+      <Sider width={232} collapsible collapsed={collapsed} onCollapse={setCollapsed} theme="dark" breakpoint="lg" trigger={null} className="no-print raval-sider"
+        style={{ overflow: "auto", height: "100vh", position: "sticky", top: 0 }}>
+        <div className="raval-brand" onClick={() => nav("/")}>
+          <span className="raval-logo" aria-hidden>{me.app.name.slice(0, 1)}</span>
+          {!collapsed && <span>{me.app.name}</span>}
         </div>
-        <Menu mode="inline" items={items} selectedKeys={selected} onClick={(e) => nav(e.key)} style={{ borderInlineEnd: 0 }} />
+        <Menu theme="dark" mode="inline" items={items} selectedKeys={selected} onClick={(e) => nav(e.key)} style={{ borderInlineEnd: 0 }} />
       </Sider>
       <Layout>
         <Header className="no-print" style={{ background: "#fff", paddingInline: 16, display: "flex", alignItems: "center", gap: 12, borderBottom: "1px solid #eef0f3" }}>
@@ -78,7 +84,9 @@ export function AppShell() {
           </Dropdown>
         </Header>
         <Content>
-          <Outlet />
+          <SectionIcon.Provider value={sectionIcon}>
+            <Outlet />
+          </SectionIcon.Provider>
         </Content>
       </Layout>
       <Drawer title="اعلان‌ها" open={notifOpen} onClose={() => setNotifOpen(false)} size="default" placement="left"
