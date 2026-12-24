@@ -236,6 +236,11 @@ public sealed class ProcessSettings : IValidatedSettings
     public int ConnectorRetries { get; set; } = 3;
     public bool AiCaseSummary { get; set; } = true;
     public bool AiProcessGeneration { get; set; } = true;
+    /// <summary>The composer («ساخت کامل با هوش مصنوعی», docs/spec/COMPOSER.md): forms, steps and who does them from a
+    /// description. Off: no new composition starts and no model is asked for one; those already made can still be read,
+    /// answered, retried, cancelled and created, every stage that would ask a model building from the description's
+    /// sentences instead.</summary>
+    public bool AiComposer { get; set; } = true;
     public bool AiTasks { get; set; } = true;
     /// <summary>Guard against models that loop without a wait state.</summary>
     public int MaxStepsPerTransaction { get; set; } = 5000;
