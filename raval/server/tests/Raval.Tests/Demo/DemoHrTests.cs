@@ -403,4 +403,68 @@ public sealed class DemoHrTests(DemoFixture demo, ITestOutputHelper output) : IC
         var add = await (await S.As("pm.hosseini")).PostAsJsonAsync($"/api/forms/{courses}/records", new { data = new { title = "دورهٔ تازه" } });
         Assert.Equal(HttpStatusCode.Forbidden, add.StatusCode);
     }
+
+    // ============================================================================================ the building blocks
+    /// <summary>What the other workspaces build with and HR does not use — a case variable's person, the doer of an earlier
+    /// step, a unit's queue, custom outcomes with a rework loop, a connector by its config — publishes lint-clean and runs.</summary>
+    [DbFact]
+    public async Task TheBuildingBlocksOfOtherWorkspacesPublishLintCleanAndRun()
+    {
+        var ct = CancellationToken.None;
+        var ctx = new DemoContext(demo.App.Services, new DemoSeedOptions());
+        await ctx.Refresh(ct);
+        await ctx.CreateForm(DemoHr.WorkspaceKey, "demo-blocks", "فرم آزمایشی", (JsonObject)JsonNode.Parse("""
+            {"components": [
+              {"type": "text", "key": "subject", "label": "موضوع", "required": true},
+              {"type": "user", "key": "reviewer", "label": "بررسی‌کننده", "required": true},
+              {"type": "textarea", "key": "answer", "label": "پاسخ"}
+            ], "settings": {"itemLevel": {"edit": "none"}}}
+            """)!, ct: ct);
+        var a = ctx.Assign;
+        var revise = DemoBpmn.Outcomes(new("approve", "تأیید"), new("revise", "نیاز به اصلاح", "negative", RequireComment: true));
+        var model = DemoBpmn.Model(
+        [
+            DemoBpmn.Start("start", "ثبت", "demo-blocks"),
+            DemoBpmn.Task("review", "بررسی", a.Variable("reviewer"), "demo-blocks", outcomes: revise),
+            DemoBpmn.Xor("reviewResult", "نتیجهٔ بررسی؟"),
+            DemoBpmn.Task("fix", "اصلاح", a.Initiator(), "demo-blocks", defaultFieldState: "editable"),
+            DemoBpmn.Task("queue", "پاسخ امور کارکنان", a.UnitQueue("hr-personnel"), "demo-blocks", fieldStates: DemoBpmn.States(("required", ["answer"]))),
+            DemoBpmn.Approval("confirm", "تأیید پاسخ", a.SameAs("review"), "demo-blocks"),
+            DemoBpmn.Xor("confirmResult", "تأیید شد؟"),
+            DemoBpmn.Service("tell", "اطلاع", new JsonObject { ["type"] = "notification", ["to"] = new JsonArray("initiator"), ["title"] = "پاسخ {{subject}} آماده است" }),
+            DemoBpmn.End("done", "پاسخ داده شد"),
+            DemoBpmn.End("rejected", DemoHr.Rejected),
+        ],
+        [
+            .. DemoBpmn.Chain("start", "review", "reviewResult"),
+            DemoBpmn.Flow("reviewResult", "fix", "اصلاح", DemoBpmn.OutcomeIs("review", "revise")),
+            DemoBpmn.Default("reviewResult", "queue", "تأیید"),
+            DemoBpmn.Flow("fix", "review"),
+            .. DemoBpmn.Chain("queue", "confirm", "confirmResult"),
+            DemoBpmn.Flow("confirmResult", "tell", "تأیید", DemoBpmn.Approved("confirm")),
+            DemoBpmn.Default("confirmResult", "rejected", "رد"),
+            DemoBpmn.Flow("tell", "done"),
+        ]);
+        var published = await ctx.CreateProcess(DemoHr.WorkspaceKey, "demo-blocks", "فرایند آزمایشی", model, ct: ct);
+        Assert.Empty(published.Warnings);
+
+        var started = await ctx.StartCase("pm.hosseini", "demo-blocks", new JsonObject { ["subject"] = "گواهی اشتغال", ["reviewer"] = ctx.UserValue("dev.head") }, ct);
+        var c = new ScenarioCase(started.Id, started.Number, "demo-blocks", "pm.hosseini");
+        // the reviewer the form names, then the initiator to fix it, then the reviewer again
+        await S.Step(c, "بررسی", "dev.head", "revise", comment: "موضوع را کامل بنویسید.");
+        await S.Step(c, "اصلاح", "pm.hosseini", data: new { subject = "گواهی اشتغال به کار برای سفارت" });
+        await S.Step(c, "بررسی", "dev.head", "approve");
+        // a queue of the unit's people: either may answer
+        var queue = await S.ExpectQueue(c, "پاسخ امور کارکنان", "hr.head", "hr.expert");
+        await S.Complete("hr.expert", queue, data: new { answer = "گواهی صادر شد." });
+        // back to whoever reviewed
+        await ctx.CompleteTask("dev.head", c.Id, "تأیید پاسخ", "approve", ct: ct);
+        await ctx.ExpectEnded(c.Id, "پاسخ داده شد", ct);
+        await S.ExpectNotified("pm.hosseini", c, "گواهی اشتغال به کار برای سفارت");
+        // the DemoContext refuses a step that is not the person's, saying whose it is
+        var other = await ctx.StartCase("pm.hosseini", "demo-blocks", new JsonObject { ["subject"] = "نمونه", ["reviewer"] = ctx.UserValue("dev.head") }, ct);
+        var e = await Assert.ThrowsAsync<InvalidOperationException>(() => ctx.CompleteTask("pmo.head", other.Id, "بررسی", "approve", ct: ct));
+        Assert.Contains("dev.head", e.Message);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => ctx.CompleteTask("dev.head", other.Id, "تأیید پاسخ", "approve", ct: ct));
+    }
 }
