@@ -71,7 +71,7 @@ describe("the sign-in page", () => {
       "GET /meta": () => meta,
       "GET /auth/me": () => problem(401, "unauthorized", "وارد نشده‌اید."),
       "GET /auth/demo": () => ({
-        notice: "نسخهٔ نمایشی — همهٔ نام‌ها و داده‌ها ساختگی‌اند",
+        notice: "همهٔ نام‌ها و داده‌ها ساختگی‌اند.",
         accounts: [{ id: "d1", username: "dev.ghasemi", displayName: "محمد قاسمی", title: "کارشناس ارشد نرم‌افزار", unit: "ادارهٔ توسعهٔ نرم‌افزار", roles: [], color: "#4263eb", hints: ["منابع انسانی"], admin: false }],
       }),
     });
