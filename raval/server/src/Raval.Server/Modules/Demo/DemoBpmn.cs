@@ -65,6 +65,16 @@ public static class DemoBpmn
     /// (the engine keeps each step's outcome under tasks.&lt;node id&gt;).</summary>
     public static string OutcomeIs(string taskId, string key) => $"tasks.{taskId}.outcome == \"{key}\"";
 
+    /// <summary>The condition «the case was started by <paramref name="person"/>» (<c>initiator == "id"</c>: the engine gives
+    /// every condition the initiator's id), e.g. the CEO, whom no manager above approves: a gateway on it sends the CEO's own
+    /// request another way instead of to a manager the organisation does not have.</summary>
+    public static string InitiatorIs(Guid person) => $"initiator == \"{person}\"";
+
+    /// <summary>The condition «<paramref name="person"/> did this step» — themselves or through whoever acted for them (the
+    /// engine keeps who completed each step under tasks.&lt;id&gt;.by, and for whom under onBehalfOf): e.g. the CEO already
+    /// approved, as the direct manager or in place of a deputy who started the case, so no second approval of theirs follows.</summary>
+    public static string DoneBy(string taskId, Guid person) => $"(tasks.{taskId}.onBehalfOf || tasks.{taskId}.by) == \"{person}\"";
+
     /// <summary>A step's buttons for <see cref="Task"/> or <see cref="Approval"/>: <c>Outcomes(new("approve", "تأیید"),
     /// new("revise", "نیاز به اصلاح", "negative", RequireComment: true))</c>. A rework loop is a flow from the step's gateway on
     /// <c>OutcomeIs(step, "revise")</c> to a task of <see cref="DemoAssignments.Initiator"/> that flows back to the step.</summary>

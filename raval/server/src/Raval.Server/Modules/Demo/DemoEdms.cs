@@ -54,6 +54,8 @@ public sealed partial class DemoEdms : IDemoWorkspace
         public const string Name = "تأیید و انتشار سند";
         public const string Review = "بازبینی کیفی";
         public const string Fix = "اصلاح سند";
+        /// <summary>The owning unit's manager (one level up when that manager sent the document; none for a document of the
+        /// CEO's own office the CEO sends himself).</summary>
         public const string OwnerApproval = "تأیید مدیر واحد مالک";
         public const string LegalApproval = "تأیید حقوقی";
         public const string Publish = "ثبت و انتشار";
@@ -86,6 +88,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
     public static class Loan
     {
         public const string Name = "درخواست امانت سند";
+        /// <summary>The direct manager's approval (none for the CEO: his request goes to the archive directly).</summary>
         public const string ManagerApproval = "تأیید مدیر مستقیم";
         public const string ArchiveReview = "بررسی بایگانی";
         public const string LegalApproval = "تأیید حقوقی";
@@ -312,9 +315,16 @@ public sealed partial class DemoEdms : IDemoWorkspace
         """);
 
     // -------------------------------------------------------------------------------------------- processes
+    /// <summary>
+    /// «تأیید و انتشار سند»: the reviewers (or back to its author), the manager of the unit that owns it — one level up when
+    /// that manager sent it, by the four-eyes rule; a document of the CEO's own office the CEO sends himself has nobody above
+    /// him, and his sending it is its approval — legal for a confidential one, and the secretariat publishes it.
+    /// </summary>
     private static Raval.Modules.Bpm.Model.SimpleModel ApprovalProcess(DemoContext ctx)
     {
         var a = ctx.Assign;
+        var ceo = ctx.User(DemoDirectory.RootManager);
+        var ceoOffice = ctx.Unit(DemoDirectory.RootKey);
         var hidePublish = States(("hidden", DocApproval.PublishFields));
         return Model(
         [
@@ -324,6 +334,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
             Xor("reviewResult", "نتیجهٔ بازبینی؟"),
             // the initiator corrects the document (every field of the start may change) and sends it back to the review
             Task("fix", DocApproval.Fix, a.Initiator(), ApprovalKey, "P2D", hidePublish, defaultFieldState: "editable"),
+            Xor("ownOffice", "سند دفتر مدیرعامل از سوی خود او؟"),
             Approval("owner", DocApproval.OwnerApproval, a.UnitManagerOf("ownerUnit"), ApprovalKey, "P2D", hidePublish),
             Xor("ownerResult", "نظر مدیر واحد مالک؟"),
             Xor("confidential", "سند محرمانه است؟"),
@@ -338,8 +349,10 @@ public sealed partial class DemoEdms : IDemoWorkspace
         [
             .. Chain("start", "review", "reviewResult"),
             Flow("reviewResult", "fix", "نیاز به اصلاح", OutcomeIs("review", DocApproval.Revise)),
-            Default("reviewResult", "owner", "تأیید"),
+            Default("reviewResult", "ownOffice", "تأیید"),
             Flow("fix", "review"),
+            Flow("ownOffice", "confidential", "بله", $"{InitiatorIs(ceo)} && ownerUnit != null && ownerUnit.id == \"{ceoOffice}\""),
+            Default("ownOffice", "owner", "خیر"),
             Flow("owner", "ownerResult"),
             Flow("ownerResult", "confidential", "تأیید", Approved("owner")),
             Default("ownerResult", "notifyRejected", "رد"),
@@ -386,9 +399,15 @@ public sealed partial class DemoEdms : IDemoWorkspace
         ]);
     }
 
+    /// <summary>
+    /// «درخواست امانت سند»: the direct manager approves — the CEO, who has none, asks the archive directly — the archive
+    /// checks it is there and how it is classified, legal approves a confidential one, the archive hands it over and takes it
+    /// back.
+    /// </summary>
     private static Raval.Modules.Bpm.Model.SimpleModel LoanProcess(DemoContext ctx)
     {
         var a = ctx.Assign;
+        var ceo = ctx.User(DemoDirectory.RootManager);
         var later = States(("hidden", [.. Loan.ArchiveFields, .. Loan.HandoverFields, .. Loan.ReturnFields]));
         var afterArchive = States(("hidden", [.. Loan.HandoverFields, .. Loan.ReturnFields]));
         var giveBack = Task("return", Loan.Return, a.Role("archivist"), LoanKey, "P7D", States(("required", Loan.ReturnFields)));
@@ -397,6 +416,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
         return Model(
         [
             Start("start", "ثبت درخواست امانت", LoanKey, later),
+            Xor("byCeo", "درخواست مدیرعامل؟"),
             Approval("manager", Loan.ManagerApproval, a.InitiatorManager(), LoanKey, "P1D", later),
             Xor("managerResult", "نظر مدیر؟"),
             Task("archive", Loan.ArchiveReview, a.Role("archivist"), LoanKey, "P1D",
@@ -415,7 +435,10 @@ public sealed partial class DemoEdms : IDemoWorkspace
             End("rejected", Rejected),
         ],
         [
-            .. Chain("start", "manager", "managerResult"),
+            Flow("start", "byCeo"),
+            Flow("byCeo", "archive", "بله", InitiatorIs(ceo)),
+            Default("byCeo", "manager", "خیر"),
+            Flow("manager", "managerResult"),
             Flow("managerResult", "archive", "تأیید", Approved("manager")),
             Default("managerResult", "notifyRejected", "رد"),
             Flow("archive", "availableResult"),
