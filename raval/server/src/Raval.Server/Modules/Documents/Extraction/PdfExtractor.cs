@@ -2,6 +2,9 @@ using System.Text;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.Content;
 using UglyToad.PdfPig.Exceptions;
+using UglyToad.PdfPig.Graphics.Operations.TextObjects;
+using UglyToad.PdfPig.Graphics.Operations.TextShowing;
+using RavalPdf = Raval.Core.Pdf.PdfDocument;
 
 namespace Raval.Modules.Documents.Extraction;
 
@@ -10,8 +13,9 @@ namespace Raval.Modules.Documents.Extraction;
 /// Persian PDFs usually carry glyphs in visual order (left to right), so a right-to-left line read naïvely comes out
 /// reversed; every word is read back from visual to logical order (RTL runs reversed and brackets mirrored, digit
 /// and Latin runs kept) and the words of a line are ordered by its direction (a simplified Unicode bidi algorithm).
-/// Also: Arabic presentation forms to letters, running headers/footers dropped, two-column pages read column by
-/// column, larger single lines become headings, page numbers kept.
+/// Raval's own PDFs (<see cref="RavalPdf.Producer"/>) carry their text in logical order and are read as drawn instead
+/// (<see cref="AsDrawn"/>), unless they do not look drawn that way. Also: Arabic presentation forms to letters, running
+/// headers/footers dropped, two-column pages read column by column, larger single lines become headings, page numbers kept.
 /// </summary>
 internal static class PdfExtractor
 {
@@ -34,6 +38,9 @@ internal static class PdfExtractor
         public int Number;
         public bool HasImages;
         public bool Rtl;
+        /// <summary>Read as drawn (<see cref="AsDrawn"/>): its lines keep the order they were drawn in, each piece drawn
+        /// on a line one of its words, and neither direction nor columns apply.</summary>
+        public bool AsDrawn;
         public List<PLine> Lines = [];
     }
 
@@ -53,18 +60,13 @@ internal static class PdfExtractor
         catch (PdfDocumentEncryptedException e) { throw new ExtractionException("فایل PDF گذرواژه دارد و خوانده نمی‌شود.", e); }
         using (pdf)
         {
-            var pages = new List<PPage>();
-            var chars = 0;
-            foreach (var page in pdf.GetPages())
-            {
-                ct.ThrowIfCancellationRequested();
-                var p = ReadPage(page);
-                pages.Add(p);
-                chars += p.Lines.Sum(l => l.Chars);
-                if (chars > maxChars) break;
-            }
-            string? title = null;
+            string? title = null, producer = null;
             try { title = pdf.Information?.Title; } catch { /* broken info dictionary */ }
+            try { producer = pdf.Information?.Producer; } catch { /* broken info dictionary */ }
+            // a PDF of Raval's own is read as drawn, unless a page of it is not drawn as Raval draws; any other from positions
+            var pages = (string.Equals(producer?.Trim(), RavalPdf.Producer, StringComparison.Ordinal) ? Read(pdf, AsDrawn, maxChars, ct) : null)
+                        ?? Read(pdf, ReadPage, maxChars, ct)!;
+            var chars = pages.Sum(p => p.Lines.Sum(l => l.Chars));
             if (pages.Count > 0 && chars < 20 * pages.Count && pages.Any(p => p.HasImages))
             {
                 var skipped = ExtractedText.Skipped("PDF تصویری (اسکن‌شده) است؛ متن‌خوانی (OCR) در نسخه‌های بعدی اضافه می‌شود.");
@@ -77,6 +79,115 @@ internal static class PdfExtractor
                 if (!Emit(p, x)) break;
             return x;
         }
+    }
+
+    /// <summary>The pages read one way until more than <paramref name="maxChars"/> are read; null when a page cannot be read that way.</summary>
+    private static List<PPage>? Read(PdfDocument pdf, Func<Page, PPage?> read, int maxChars, CancellationToken ct)
+    {
+        var pages = new List<PPage>();
+        var chars = 0;
+        foreach (var page in pdf.GetPages())
+        {
+            ct.ThrowIfCancellationRequested();
+            if (read(page) is not { } p) return null;
+            pages.Add(p);
+            chars += p.Lines.Sum(l => l.Chars);
+            if (chars > maxChars) break;
+        }
+        return pages;
+    }
+
+    private static double SizeOf(Letter l) => l.PointSize > 0.5 ? l.PointSize : Math.Max(Math.Abs(l.BoundingBox.Height), 8);
+
+    // ------------------------------------------------------------------------------------------ Raval's own PDFs
+
+    /// <summary>
+    /// A page of a PDF Raval made (<c>Core/Pdf</c>): each piece of a line is one text object (BT … ET) whose glyphs come in the
+    /// order of the text, every code with its characters in the ToUnicode map, so its letters as drawn are the text as it
+    /// was typed — «‌», brackets, «۱۲٫۵» and marks included, which the rebuild from positions misplaces. Pieces drawn one
+    /// after another on one baseline (a table row's cells, a page head's two sides) make a line, and the lines keep the
+    /// order they were drawn in. Null when the page is not drawn that way — text shown otherwise than by Tj, outside a text
+    /// object or not upright, or right-to-left letters drawn from left to right (visual order) — so it is read from positions.
+    /// </summary>
+    private static PPage? AsDrawn(Page page)
+    {
+        var pp = new PPage { Number = page.Number, AsDrawn = true };
+        try { pp.HasImages = page.NumberOfImages > 0; } catch { /* image parsing problems do not matter for text */ }
+        var letters = page.Letters;
+        if (letters.Count == 0) return pp;
+
+        // the text object of each text-showing operation, in their order (a letter's TextSequence counts them from 1)
+        var objectOf = new List<int>();
+        int objects = 0, open = -1;
+        foreach (var op in page.Operations)
+            switch (op)
+            {
+                case BeginText: open = objects++; break;
+                case EndText: open = -1; break;
+                case ShowText: objectOf.Add(open); break;
+                case ShowTextsWithPositioning or MoveToNextLineShowText or MoveToNextLineShowTextWithSpacing: return null;
+            }
+        var pieces = new List<List<Letter>>();
+        var last = -1;
+        foreach (var l in letters)
+        {
+            var shown = l.TextSequence - 1;
+            if (l.TextOrientation != TextOrientation.Horizontal || shown < 0 || shown >= objectOf.Count || objectOf[shown] < 0) return null;
+            if (pieces.Count == 0 || objectOf[shown] != last) pieces.Add([]);
+            last = objectOf[shown];
+            pieces[^1].Add(l);
+        }
+
+        // right-to-left letters in the order of the text go from right to left; in visual order from left to right
+        int leftward = 0, rightward = 0;
+        foreach (var piece in pieces)
+        {
+            double? prev = null;
+            foreach (var l in piece)
+            {
+                if (l.Value.Length == 0 || !char.IsLetter(l.Value[0]) || !DocText.IsRtl(l.Value[0])) continue;
+                var at = l.StartBaseLine.X;
+                if (prev is { } p)
+                {
+                    if (at < p - 0.01) leftward++;
+                    else if (at > p + 0.01) rightward++;
+                }
+                prev = at;
+            }
+        }
+        if (rightward > leftward) return null;
+
+        var sizes = new List<List<double>>();
+        foreach (var piece in pieces)
+        {
+            var text = DocText.CleanExtracted(string.Concat(piece.Select(l => l.Value))).Trim();
+            if (text.Length == 0) continue;
+            var y = Median(piece.Select(l => l.StartBaseLine.Y));
+            var size = Median(piece.Select(SizeOf));
+            var word = new PWord(text, Class(text), piece.Min(l => Math.Min(l.StartBaseLine.X, l.EndBaseLine.X)),
+                piece.Max(l => Math.Max(l.StartBaseLine.X, l.EndBaseLine.X)));
+            if (pp.Lines.Count > 0 && Math.Abs(pp.Lines[^1].Y - y) <= Math.Max(1.0, 0.45 * Math.Max(pp.Lines[^1].Size, size)))
+            {
+                pp.Lines[^1].Words.Add(word);
+                sizes[^1].AddRange(piece.Select(SizeOf));
+                continue;
+            }
+            pp.Lines.Add(new PLine { Y = y, Size = size, Words = [word] });
+            sizes.Add([.. piece.Select(SizeOf)]);
+        }
+        for (var i = 0; i < pp.Lines.Count; i++)
+        {
+            var line = pp.Lines[i];
+            line.Size = Median(sizes[i]);
+            line.Text = string.Join(' ', line.Words.Select(w => w.Text));
+        }
+        return pp;
+    }
+
+    private static double Median(IEnumerable<double> values)
+    {
+        var sorted = values.Order().ToList();
+        return sorted[sorted.Count / 2];
     }
 
     // ------------------------------------------------------------------------------------------ page → lines
@@ -107,8 +218,7 @@ internal static class PdfExtractor
             var x1 = l.EndBaseLine.X * ux + l.EndBaseLine.Y * uy;
             if (x1 < x0) (x0, x1) = (x1, x0);
             var y = l.StartBaseLine.X * vx + l.StartBaseLine.Y * vy;
-            var size = l.PointSize > 0.5 ? l.PointSize : Math.Max(Math.Abs(l.BoundingBox.Height), 8);
-            glyphs.Add(new Glyph(l.Value, x0, Math.Max(x1, x0 + 0.01), y, size, glyphs.Count));
+            glyphs.Add(new Glyph(l.Value, x0, Math.Max(x1, x0 + 0.01), y, SizeOf(l), glyphs.Count));
         }
 
         // lines: glyphs whose baselines are within a fraction of the font size
@@ -332,9 +442,11 @@ internal static class PdfExtractor
     private static bool Emit(PPage page, ExtractedText x)
     {
         if (page.Lines.Count == 0) return true;
-        var lines = page.Lines.OrderByDescending(l => l.Y).ToList();
+        // a page read as drawn keeps that order; one rebuilt from positions is read from the top, column by column
+        var lines = page.AsDrawn ? page.Lines : page.Lines.OrderByDescending(l => l.Y).ToList();
         var weighted = lines.SelectMany(l => Enumerable.Repeat(l.Size, Math.Max(1, l.Chars))).OrderBy(z => z).ToList();
         var body = weighted[weighted.Count / 2];
+        if (page.AsDrawn) return Paragraphs(lines, body, page.Number, x);
 
         foreach (var sequence in Columns(lines, page.Rtl))
             if (!Paragraphs(sequence, body, page.Number, x)) return false;

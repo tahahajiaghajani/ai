@@ -74,6 +74,11 @@ public sealed class PdfDocument
 {
     public const float A4Width = 595.28f, A4Height = 841.89f;
 
+    /// <summary>The /Producer of every PDF written here. The documents' text extraction reads such a PDF in the order it was
+    /// drawn (<c>Modules/Documents/Extraction/PdfExtractor.cs</c>), which <see cref="PdfPage.Text(TextLine, float, float, PdfColor)"/>
+    /// makes the text's: a piece of a line is one text object (BT … ET) of Tj in the order of the text, upright.</summary>
+    public const string Producer = "Raval";
+
     public string? Title { get; set; }
     public string? Author { get; set; }
     public string? Subject { get; set; }
@@ -196,7 +201,7 @@ public sealed class PdfDocument
         if (!string.IsNullOrEmpty(Author)) sb.Append(" /Author ").Append(PdfSyntax.Text(Author));
         if (!string.IsNullOrEmpty(Subject)) sb.Append(" /Subject ").Append(PdfSyntax.Text(Subject));
         if (!string.IsNullOrEmpty(Keywords)) sb.Append(" /Keywords ").Append(PdfSyntax.Text(Keywords));
-        sb.Append(" /Creator ").Append(PdfSyntax.Text(Creator)).Append(" /Producer ").Append(PdfSyntax.Text("Raval"));
+        sb.Append(" /Creator ").Append(PdfSyntax.Text(Creator)).Append(" /Producer ").Append(PdfSyntax.Text(Producer));
         sb.Append(" /CreationDate ").Append(date).Append(" /ModDate ").Append(date).Append(" >>");
         return sb.ToString();
     }
