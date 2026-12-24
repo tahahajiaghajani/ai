@@ -575,4 +575,44 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
         Assert.Equal(DemoEdms.Papers.AuditReply.Number, (await S.Variables(new ScenarioCase(letters[0].Id, letters[0].Number, DemoEdms.LetterKey, "sec.head")))
             ["outgoingNo"]!.GetValue<string>());
     }
+
+    [DbFact]
+    public async Task TheReviewersOfTheWaitingSampleDocumentDownloadItAndNobodyOutsideItsCaseDoes()
+    {
+        // the sample document of pm.hosseini waiting in the reviewers' queue (docs/DEMO_FA.md, «تأیید و انتشار سند»): none of
+        // the reviewers reads the form's records through its permissions, yet the review step shows them the document — so
+        // they open it, as the presentation does
+        var waiting = await Db.One<(Guid Id, string Number)>("""
+            select i.id, i.number from bpm.instances i join bpm.processes p on p.id = i.process_id join iam.users u on u.id = i.initiator_id
+            where p.key = @key and u.username = 'pm.hosseini' and i.status = 'active' order by i.started_at, i.id limit 1
+            """, new { key = DemoEdms.ApprovalKey });
+        var c = new ScenarioCase(waiting.Id, waiting.Number, DemoEdms.ApprovalKey, "pm.hosseini");
+        var review = await S.ExpectQueue(c, DemoEdms.DocApproval.Review, "dev.head", "hr.head", "legal.head");
+        var fileId = "";
+        foreach (var reviewer in new[] { "legal.head", "hr.head", "dev.head" })
+        {
+            var page = await S.TaskPage(reviewer, review);
+            Assert.Equal("readonly", States(page)["docFile"]!.GetValue<string>());
+            var file = page["form"]!["data"]!["docFile"]!;
+            fileId = file["id"]!.GetValue<string>();
+            var r = await (await S.As(reviewer)).GetAsync($"/api/files/{fileId}?download=true");
+            Assert.True(r.StatusCode == HttpStatusCode.OK, $"{reviewer} could not download the document: {(int)r.StatusCode} {await r.Content.ReadAsStringAsync()}");
+            Assert.Equal(DemoFiles.PdfType, r.Content.Headers.ContentType?.MediaType);
+            var bytes = await r.Content.ReadAsByteArrayAsync();
+            Assert.Equal(file["size"]!.GetValue<long>(), bytes.Length);
+            Assert.Equal("%PDF", System.Text.Encoding.ASCII.GetString(bytes, 0, 4));
+            // the download is audited as every download is
+            Assert.True(await Db.Scalar<bool>("""
+                select exists(select 1 from core.audit_log a join iam.users u on u.id = a.actor_id
+                              where a.action = 'file.downloaded' and a.object_id = @fileId and u.username = @reviewer)
+                """, new { fileId, reviewer }), $"{reviewer}'s download was not audited");
+        }
+        // a person outside the case reads neither the case nor its document
+        foreach (var outsider in new[] { "pm.mohammadi", "fin.treasury" })
+        {
+            var client = await S.As(outsider);
+            Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync($"/api/instances/{c.Id}")).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync($"/api/files/{fileId}")).StatusCode);
+        }
+    }
 }
