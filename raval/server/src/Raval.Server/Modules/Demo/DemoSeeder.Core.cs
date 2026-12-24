@@ -18,8 +18,8 @@ namespace Raval.Modules.Demo;
 /// </summary>
 public static partial class DemoSeeder
 {
-    /// <summary>The banner line demo mode shows (§4.2).</summary>
-    public const string Notice = "نسخهٔ نمایشی — همهٔ نام‌ها و داده‌ها ساختگی‌اند";
+    /// <summary>The notice of demo mode (§4.2): the banner prints «نسخهٔ نمایشی» itself and this after it.</summary>
+    public const string Notice = "همهٔ نام‌ها و داده‌ها ساختگی‌اند.";
 
     /// <summary>The workspaces of the demo in the order they are seeded (every <see cref="IDemoWorkspace"/> in the assembly).</summary>
     public static IReadOnlyList<IDemoWorkspace> Workspaces() =>

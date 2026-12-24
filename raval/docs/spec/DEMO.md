@@ -267,7 +267,7 @@ Forms are realistic, with 8–16 fields each:
 
 ### 4.2 Settings the seeder sets
 
-- `demo.Enabled = true`, with the notice «نسخهٔ نمایشی — همهٔ نام‌ها و داده‌ها ساختگی‌اند».
+- `demo.Enabled = true`, with the notice «همهٔ نام‌ها و داده‌ها ساختگی‌اند.» (the banner prints «نسخهٔ نمایشی» before it).
 - Branding organisation «بانک نمونه», when a branding section exists.
 - No MFA requirement, no password expiry, no network rules.
 - A session lifetime of at least 8 hours.
