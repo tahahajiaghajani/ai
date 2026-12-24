@@ -5,7 +5,7 @@ import {
   type CollisionDetection, type DragEndEvent, type DragStartEvent,
 } from "@dnd-kit/core";
 import {
-  Alert, Badge, Button, Card, Checkbox, Col, Drawer, Dropdown, Empty, Input, InputNumber, List, Modal, Radio, Row, Space, Spin, Table, Tabs, Tag, Typography, message,
+  Alert, Badge, Button, Card, Checkbox, Col, Drawer, Dropdown, Empty, Input, InputNumber, List, Modal, Radio, Row, Space, Spin, Table, Tabs, Tag, Typography, message, theme,
 } from "antd";
 import {
   BranchesOutlined, CloudUploadOutlined, EyeOutlined, HistoryOutlined, LockOutlined, MoreOutlined, RobotOutlined, SaveOutlined, SettingOutlined, TableOutlined,
@@ -34,6 +34,7 @@ import { allKeys, appendAll, duplicate, findComponent, getList, innerLists, inse
 /** The form designer: palette → canvas (drag & drop) → properties, live preview, JSON, settings, versions, publish. */
 export function DesignerPage() {
   const { id } = useParams();
+  const { token } = theme.useToken();
   const nav = useNavigate();
   const qc = useQueryClient();
   const detail = useFormDetail(id);
@@ -284,7 +285,7 @@ export function DesignerPage() {
           )}
         </Row>
         <DragOverlay dropAnimation={null}>
-          {dragging ? <div style={{ padding: "6px 10px", background: "#fff", border: "1px solid #1f4e8c", borderRadius: 6, boxShadow: "0 4px 12px rgba(0,0,0,.15)", width: 200 }}>{dragging}</div> : null}
+          {dragging ? <div style={{ padding: "6px 10px", background: token.colorBgElevated, border: `1px solid ${token.colorPrimary}`, borderRadius: 6, boxShadow: token.boxShadowSecondary, width: 200 }}>{dragging}</div> : null}
         </DragOverlay>
       </DndContext>
 
@@ -309,6 +310,7 @@ function DesignerPermissions({ formId, securableId, title, onClose }: { formId: 
 }
 
 function Preview({ schema, formId }: { schema: FormSchema; formId: string }) {
+  const { token } = theme.useToken();
   const [data, setData] = useState<Record<string, any>>({});
   const [errors, setErrors] = useState<FormErrors>({});
   const [round, setRound] = useState(0);
@@ -320,7 +322,7 @@ function Preview({ schema, formId }: { schema: FormSchema; formId: string }) {
         <Button type="primary" onClick={() => { const e = validateForm(schema, data, undefined, { context }); setErrors(e); if (!Object.keys(e).length) message.success("داده‌ها معتبرند."); }}>بررسی اعتبار</Button>
         <Button onClick={() => { setData({}); setErrors({}); setRound((n) => n + 1); }}>پاک کردن</Button>
       </Space>
-      {Object.keys(data).length > 0 && <pre className="ltr" style={{ fontSize: 11, background: "#fafafa", padding: 8, marginTop: 12, maxHeight: 200, overflow: "auto" }}>{JSON.stringify(data, null, 2)}</pre>}
+      {Object.keys(data).length > 0 && <pre className="ltr" style={{ fontSize: 11, background: token.colorFillAlter, padding: 8, marginTop: 12, maxHeight: 200, overflow: "auto" }}>{JSON.stringify(data, null, 2)}</pre>}
     </div>
   );
 }

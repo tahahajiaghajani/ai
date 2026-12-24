@@ -1,7 +1,7 @@
 // Questions over documents with streamed answers (SSE: queue → delta → final | error) and clickable citations.
 // Used by the «پرسش از اسناد» page and the «پرسش از این سند» tab of a document.
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Alert, Button, Empty, Input, Space, Spin, Tag, Tooltip, Typography, message } from "antd";
+import { Alert, Button, Empty, Input, Space, Spin, Tag, Tooltip, Typography, message, theme } from "antd";
 import { DislikeFilled, DislikeOutlined, FileTextOutlined, LikeFilled, LikeOutlined, SendOutlined, StopOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
@@ -52,12 +52,13 @@ export function AnswerText({ text, citations, onOpen }: { text: string; citation
 }
 
 export function CitationList({ citations, onOpen }: { citations: Citation[]; onOpen: (c: Citation) => void }) {
+  const { token } = theme.useToken();
   if (citations.length === 0) return null;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
       {citations.map((c) => (
         <div key={`${c.n}-${c.documentId}`} onClick={() => onOpen(c)}
-          style={{ cursor: "pointer", border: "1px solid #eef0f3", borderRadius: 6, padding: "6px 10px", background: "#fafbfc" }}>
+          style={{ cursor: "pointer", border: `1px solid ${token.colorBorderSecondary}`, borderRadius: 6, padding: "6px 10px", background: token.colorFillQuaternary }}>
           <Space size={6} wrap>
             <Tag color="blue">{faNum(c.n)}</Tag>
             <FileTextOutlined />
@@ -94,12 +95,13 @@ function Feedback({ m }: { m: ChatMessage }) {
 }
 
 function Bubble({ m, onOpen }: { m: ChatMessage; onOpen: (c: Citation) => void }) {
+  const { token } = theme.useToken();
   if (m.role === "user")
     return (
-      <div style={{ alignSelf: "flex-start", maxWidth: "85%", background: "#e8f0fb", borderRadius: 10, padding: "8px 12px", whiteSpace: "pre-wrap" }}>{m.content}</div>
+      <div style={{ alignSelf: "flex-start", maxWidth: "85%", background: token.colorPrimaryBg, borderRadius: 10, padding: "8px 12px", whiteSpace: "pre-wrap" }}>{m.content}</div>
     );
   return (
-    <div style={{ alignSelf: "stretch", background: "#fff", border: "1px solid #eef0f3", borderRadius: 10, padding: "10px 14px" }}>
+    <div style={{ alignSelf: "stretch", background: token.colorBgContainer, border: `1px solid ${token.colorBorderSecondary}`, borderRadius: 10, padding: "10px 14px" }}>
       {m.mode === "search" && <Tag color="orange" style={{ marginBottom: 6 }}>حالت جست‌وجو (بدون مدل)</Tag>}
       {m.mode === "error" && !m.contentHidden ? <Typography.Text type="danger">{m.content}</Typography.Text>
         : m.mode === "not_found" || m.contentHidden ? <Typography.Text type="secondary">{m.content}</Typography.Text>
@@ -128,6 +130,7 @@ export function DocChat({ scope, conversationId, onConversation, placeholder, mi
   placeholder?: string;
   minHeight?: number;
 }) {
+  const { token } = theme.useToken();
   const status = useRagStatus();
   const openCitation = useOpenCitation();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -207,7 +210,7 @@ export function DocChat({ scope, conversationId, onConversation, placeholder, mi
           <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="پرسش خود را دربارهٔ اسناد بنویسید؛ پاسخ با ارجاع به منبع داده می‌شود." />
         ) : messages.map((m) => <Bubble key={m.id} m={m} onOpen={openCitation} />)}
         {streaming && (
-          <div style={{ alignSelf: "stretch", background: "#fff", border: "1px dashed #c9cdd4", borderRadius: 10, padding: "10px 14px" }}>
+          <div style={{ alignSelf: "stretch", background: token.colorBgContainer, border: `1px dashed ${token.colorBorder}`, borderRadius: 10, padding: "10px 14px" }}>
             {streaming.text ? <AnswerText text={streaming.text} onOpen={openCitation} /> : (
               <Space>
                 <Spin size="small" />

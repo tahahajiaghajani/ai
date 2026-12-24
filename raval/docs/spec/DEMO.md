@@ -559,6 +559,15 @@ Pages:
 
 Keep AntD components; change no page logic. The page tests must still pass.
 
+**One palette:** pages have no accent colours of their own. A page's inline style takes the theme's tokens
+(`theme.useToken()`: `colorPrimary`, `colorPrimaryBg`, `colorError`, `colorBorderSecondary` …) and a stylesheet AntD's
+CSS variables with the theme's value as fallback (`var(--ant-color-primary, #4263eb)`: the diagrams' highlights in
+`process.css` — done, current and failed steps in the success, primary and error colours —, the records page's board,
+calendar and timeline in `views.css`). `app/palette.test.ts` refuses the first look's accents (`#1f4e8c` and its tints)
+and AntD's default blue anywhere in `web/src`, and checks every fallback against the theme. Colours people choose
+(board columns, workflow statuses), the charts' series, the infographics' themes and file-type icons are data, not
+accents.
+
 **Permissions:** make them findable everywhere.
 
 - Every item that has permissions shows a visible «دسترسی‌ها» button (`TeamOutlined` icon and text), next to its other

@@ -1,7 +1,7 @@
 import type { CSSProperties, ReactNode } from "react";
 import { useDraggable, useDroppable } from "@dnd-kit/core";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { Button, Col, Row, Space, Tag, Tooltip, Typography } from "antd";
+import { Button, Col, Row, Space, Tag, Tooltip, Typography, theme } from "antd";
 import {
   AppstoreOutlined, BorderOuterOutlined, CalculatorOutlined, CalendarOutlined, CheckSquareOutlined, CopyOutlined, DeleteOutlined,
   EyeInvisibleOutlined, FieldNumberOutlined, FileOutlined, FontSizeOutlined, HolderOutlined, IdcardOutlined, LinkOutlined, LockOutlined,
@@ -38,10 +38,10 @@ const ICONS: Partial<Record<FieldType | ContainerType, ReactNode>> = {
 
 export const typeLabel = (t: FieldType | ContainerType) => (t in CONTAINER_LABELS ? CONTAINER_LABELS[t as ContainerType] : FIELD_TYPE_LABELS[t as FieldType]);
 
-const paletteItem: CSSProperties = {
-  display: "flex", alignItems: "center", gap: 6, padding: "5px 8px", border: "1px solid #e5e7eb", borderRadius: 6, background: "#fff",
-  cursor: "grab", fontSize: 13, userSelect: "none",
-};
+const paletteItem = (token: ReturnType<typeof theme.useToken>["token"]): CSSProperties => ({
+  display: "flex", alignItems: "center", gap: 6, padding: "5px 8px", border: `1px solid ${token.colorBorderSecondary}`, borderRadius: 6,
+  background: token.colorBgContainer, cursor: "grab", fontSize: 13, userSelect: "none",
+});
 
 export function Palette({ onAdd }: { onAdd: (type: FieldType | ContainerType) => void }) {
   return (
@@ -60,8 +60,9 @@ export function Palette({ onAdd }: { onAdd: (type: FieldType | ContainerType) =>
 
 function PaletteItem({ type, onAdd }: { type: FieldType | ContainerType; onAdd: (t: FieldType | ContainerType) => void }) {
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({ id: `new:${type}`, data: { kind: "new", type } });
+  const { token } = theme.useToken();
   return (
-    <div ref={setNodeRef} {...listeners} {...attributes} style={{ ...paletteItem, opacity: isDragging ? 0.5 : 1 }} onClick={() => onAdd(type)}
+    <div ref={setNodeRef} {...listeners} {...attributes} style={{ ...paletteItem(token), opacity: isDragging ? 0.5 : 1 }} onClick={() => onAdd(type)}
       title="بکشید و روی بوم رها کنید یا کلیک کنید">
       {ICONS[type]}<span>{typeLabel(type)}</span>
     </div>
@@ -78,11 +79,12 @@ export interface CanvasProps {
 
 export function CanvasList({ id, components, label, ...p }: { id: ListId; components: Component[]; label?: string } & CanvasProps) {
   const { setNodeRef, isOver } = useDroppable({ id: `list:${id}`, data: { kind: "list", listId: id } });
+  const { token } = theme.useToken();
   return (
     <SortableContext id={id} items={components.map((c) => c.key)} strategy={verticalListSortingStrategy}>
       <div ref={setNodeRef} style={{
         minHeight: components.length ? 24 : 56, padding: 6, borderRadius: 6, transition: "background .15s",
-        background: isOver ? "#eef4ff" : id === "root" ? "transparent" : "#fafbfc", border: id === "root" ? undefined : "1px dashed #d6dae0",
+        background: isOver ? token.colorPrimaryBg : id === "root" ? "transparent" : token.colorFillQuaternary, border: id === "root" ? undefined : `1px dashed ${token.colorBorder}`,
       }}>
         {label && <Typography.Text type="secondary" style={{ fontSize: 11 }}>{label}</Typography.Text>}
         {components.map((c) => <CanvasItem key={c.key} comp={c} listId={id} {...p} />)}
@@ -94,6 +96,7 @@ export function CanvasList({ id, components, label, ...p }: { id: ListId; compon
 
 function CanvasItem({ comp, listId, ...p }: { comp: Component; listId: ListId } & CanvasProps) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: comp.key, data: { kind: "item", key: comp.key, listId } });
+  const { token } = theme.useToken();
   const selected = p.selected === comp.key;
   const issue = p.issuesByKey.get(comp.key);
   const style: CSSProperties = {
@@ -103,26 +106,26 @@ function CanvasItem({ comp, listId, ...p }: { comp: Component; listId: ListId } 
     marginBottom: 6,
     padding: "6px 8px",
     borderRadius: 6,
-    background: "#fff",
-    border: `1px solid ${selected ? "#1f4e8c" : issue === "error" ? "#ff4d4f" : issue === "warning" ? "#faad14" : "#e5e7eb"}`,
-    boxShadow: selected ? "0 0 0 2px rgba(31,78,140,.15)" : undefined,
+    background: token.colorBgContainer,
+    border: `1px solid ${selected ? token.colorPrimary : issue === "error" ? token.colorError : issue === "warning" ? token.colorWarning : token.colorBorderSecondary}`,
+    boxShadow: selected ? `0 0 0 2px ${token.colorPrimaryBg}` : undefined,
     cursor: "pointer",
   };
   const f = comp as FieldComponent;
   return (
     <div ref={setNodeRef} style={style} onClick={(e) => { e.stopPropagation(); p.onSelect(comp.key); }}>
       <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-        <span {...attributes} {...listeners} style={{ cursor: "grab", color: "#9aa3ad" }} onClick={(e) => e.stopPropagation()}><HolderOutlined /></span>
-        <span style={{ color: "#1f4e8c" }}>{ICONS[comp.type]}</span>
+        <span {...attributes} {...listeners} style={{ cursor: "grab", color: token.colorTextTertiary }} onClick={(e) => e.stopPropagation()}><HolderOutlined /></span>
+        <span style={{ color: token.colorPrimary }}>{ICONS[comp.type]}</span>
         <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
           {isContainer(comp) ? <b>{comp.type === "section" ? comp.label || CONTAINER_LABELS.section : CONTAINER_LABELS[comp.type]}</b>
             : f.type === "divider" ? <span className="muted">— {f.label || "جداکننده"} —</span>
             : f.type === "html" ? <span className="muted">{(f.content ?? "").replace(/<[^>]+>/g, " ").slice(0, 60)}</span>
-            : <>{f.label}{f.required && <span style={{ color: "#ff4d4f" }}> *</span>}</>}
+            : <>{f.label}{f.required && <span style={{ color: token.colorError }}> *</span>}</>}
         </span>
         <Space size={2}>
           {!isContainer(comp) && <Tag style={{ marginInlineEnd: 0, fontSize: 11 }}>{FIELD_TYPE_LABELS[f.type]}</Tag>}
-          {f.sensitive && <Tooltip title="حساس"><LockOutlined style={{ color: "#d46b08" }} /></Tooltip>}
+          {f.sensitive && <Tooltip title="حساس"><LockOutlined style={{ color: token.colorWarningTextActive }} /></Tooltip>}
           {(f.visibleIf || f.requiredIf || f.readOnlyIf || (comp as any).visibleIf) && <Tooltip title="شرط دارد"><Tag color="purple" style={{ marginInlineEnd: 0, fontSize: 11 }}>شرط</Tag></Tooltip>}
           {f.calc && f.type !== "calc" && <Tag color="cyan" style={{ marginInlineEnd: 0, fontSize: 11 }}>فرمول</Tag>}
           {f.unique && <Tag color="gold" style={{ marginInlineEnd: 0, fontSize: 11 }}>یکتا</Tag>}

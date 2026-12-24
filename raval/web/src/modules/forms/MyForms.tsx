@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router";
-import { Button, Card, Col, Empty, Form, Input, List, Modal, Radio, Row, Space, Spin, Table, Tag, Typography, message } from "antd";
+import { Button, Card, Col, Empty, Form, Input, List, Modal, Radio, Row, Space, Spin, Table, Tag, Typography, message, theme } from "antd";
 import { DatabaseOutlined, EditOutlined, FormOutlined, PlusOutlined, RobotOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
@@ -25,6 +25,7 @@ const useMine = () => useQuery({ queryKey: ["forms-mine"], queryFn: () => api.ge
 /** «فرم‌های من»: forms the person may fill, their drafts and latest submissions. */
 export function MyForms() {
   const nav = useNavigate();
+  const { token } = theme.useToken();
   const mine = useMine();
   const [q, setQ] = useState("");
   if (mine.isLoading) return <div className="page"><Spin /></div>;
@@ -42,7 +43,7 @@ export function MyForms() {
                   <Col key={f.id} xs={24} md={12}>
                     <Card size="small" hoverable onClick={() => nav(`/forms/${f.key}/new`)}>
                       <Card.Meta
-                        avatar={f.kind === "list" ? <DatabaseOutlined style={{ fontSize: 20, color: "#1f4e8c" }} /> : <FormOutlined style={{ fontSize: 20, color: "#1f4e8c" }} />}
+                        avatar={f.kind === "list" ? <DatabaseOutlined style={{ fontSize: 20, color: token.colorPrimary }} /> : <FormOutlined style={{ fontSize: 20, color: token.colorPrimary }} />}
                         title={f.title}
                         description={<Space orientation="vertical" size={0}>{f.description && <span>{f.description}</span>}<span className="muted">{f.workspaceName}</span></Space>}
                       />

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Alert, Button, Checkbox, Descriptions, Drawer, Dropdown, Empty, Form, Input, Modal, Popconfirm, Radio, Result, Select, Space, Spin, Steps,
-  Table, Tabs, Tag, Typography, Upload, message,
+  Table, Tabs, Tag, Typography, Upload, message, theme,
 } from "antd";
 import { DownloadOutlined, ImportOutlined, PlusOutlined, UploadOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
@@ -397,6 +397,7 @@ function SetPassword({ open, onClose, userId }: { open: boolean; onClose: () => 
 
 // ------------------------------------------------------------------------------------------ import
 function ImportUsers({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { token } = theme.useToken();
   const [step, setStep] = useState(0);
   const [file, setFile] = useState<File | null>(null);
   const [mode, setMode] = useState("create");
@@ -465,14 +466,14 @@ function ImportUsers({ open, onClose }: { open: boolean; onClose: () => void }) 
             <Tag color="red">خطا: {faNum(preview.summary.errors)}</Tag>
           </Space>
           <Table size="small" rowKey="row" dataSource={preview.rows} pagination={{ pageSize: 50 }} scroll={{ x: true }}
-            onRow={(r: any) => ({ style: r.action === "error" ? { background: "#fff1f0" } : undefined })}
+            onRow={(r: any) => ({ style: r.action === "error" ? { background: token.colorErrorBg } : undefined })}
             columns={[
               { title: "سطر", dataIndex: "row", width: 60 },
               { title: "اقدام", dataIndex: "action", width: 100, render: (a) => (a === "error" ? <Tag color="red">خطا</Tag> : a === "update" ? <Tag color="blue">به‌روزرسانی</Tag> : <Tag color="green">ساخت</Tag>) },
               { title: "نام کاربری", render: (_, r: any) => <Ltr>{r.data.username}</Ltr> },
               { title: "نام", render: (_, r: any) => r.data.displayName },
               { title: "واحد", render: (_, r: any) => r.data.orgUnit },
-              { title: "خطا و هشدار", render: (_, r: any) => <>{(r.errors as string[]).map((e, i) => <div key={i} style={{ color: "#cf1322" }}>{e}</div>)}{(r.warnings as string[]).map((w, i) => <div key={`w${i}`} className="muted">{w}</div>)}</> },
+              { title: "خطا و هشدار", render: (_, r: any) => <>{(r.errors as string[]).map((e, i) => <div key={i} style={{ color: token.colorError }}>{e}</div>)}{(r.warnings as string[]).map((w, i) => <div key={`w${i}`} className="muted">{w}</div>)}</> },
             ]} />
           <Space style={{ marginTop: 12 }}>
             <Button onClick={() => setStep(0)}>بازگشت</Button>
