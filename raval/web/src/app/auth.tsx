@@ -179,7 +179,17 @@ function recoveryWarning(left?: number | null) {
   });
 }
 
+/** The notice of a restore from a file («?restored=1», where the page that waited for it sends everyone), taken off the address. */
+function takeRestoredNotice(): boolean {
+  const params = new URLSearchParams(location.search);
+  if (!params.has("restored")) return false;
+  params.delete("restored");
+  history.replaceState(history.state, "", location.pathname + (params.size ? `?${params}` : "") + location.hash);
+  return true;
+}
+
 function LoginPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
+  const [restored] = useState(takeRestoredNotice);
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const [needCode, setNeedCode] = useState(false);
@@ -213,6 +223,7 @@ function LoginPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
       }
     >
       {meta.org.loginMessage && <Alert type="info" title={meta.org.loginMessage} style={{ marginBottom: 12 }} />}
+      {restored && <Alert type="success" showIcon title="بازگردانی از فایل انجام شد؛ دوباره وارد شوید." style={{ marginBottom: 12 }} />}
       {error && <Alert type="error" title={error} style={{ marginBottom: 12 }} />}
       <Form form={form} layout="vertical" onFinish={submit} disabled={loading}>
         <Form.Item name="username" label="نام کاربری" rules={[{ required: true, message: "نام کاربری را وارد کنید" }]}>

@@ -343,7 +343,7 @@ public sealed class ImportService(RavalOptions options, SettingsService settings
             return Results.Ok(new
             {
                 last,
-                pending = pending is null ? null : new { pending.FileName, pending.RequestedAt, requestedBy = pending.RequestedBy.Name },
+                pending = pending is null ? null : new { pending.Id, pending.FileName, pending.RequestedAt, requestedBy = pending.RequestedBy.Name },
             });
         });
 
