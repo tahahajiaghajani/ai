@@ -208,7 +208,7 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         Assert.All(Risk.AssessmentFields, f => Assert.Equal("required", form["fieldStates"]![f]!.GetValue<string>()));
         Assert.All(Risk.CommitteeFields.Concat(Risk.ExecutionFields).Concat(Risk.ClosingFields),
             f => Assert.Equal("hidden", form["fieldStates"]![f]!.GetValue<string>()));
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("pm.hosseini", assess, data: new { probability = 2, impact = 5 })).StatusCode);
+        Names(await Refusal(await S.TryComplete("pm.hosseini", assess, data: new { probability = 2, impact = 5 })), "riskOwner", "strategy", "responseActions", "deadline");
         await S.Complete("pm.hosseini", assess, data: new
         {
             probability = 2, impact = 5, riskOwner = await S.UserValue("dev.head"), strategy = "transfer",
@@ -220,8 +220,7 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         await S.Step(c, Risk.Actions, "dev.head", data: new { actionsTaken = "پیش‌نویس الحاقیهٔ سطح خدمت برای شرکت پرداخت فرستاده شد." });
         // whoever assessed it reviews it: a return to the owner needs its reason
         var close = await S.ExpectTask(c, Risk.Close, "pm.hosseini");
-        Assert.Equal(HttpStatusCode.UnprocessableEntity,
-            (await S.TryComplete("pm.hosseini", close, "reject", new { monitoringNotes = "الحاقیه هنوز امضا نشده است." })).StatusCode);
+        Names(await Refusal(await S.TryComplete("pm.hosseini", close, "reject", new { monitoringNotes = "الحاقیه هنوز امضا نشده است." })), "comment");
         await S.Complete("pm.hosseini", close, "reject", new { monitoringNotes = "الحاقیه هنوز امضا نشده است." }, "تا امضای الحاقیه و راه‌اندازی سرویس دوم ادامه دهید.");
         await S.Step(c, Risk.Actions, "dev.head", data: new { actionsTaken = "الحاقیه امضا شد و سرویس استعلام دوم راه‌اندازی شد." });
         await S.Step(c, Risk.Close, "pm.hosseini", "approve", new { monitoringNotes = "زمان پاسخ استعلام یک هفته زیر یک ثانیه ماند.", closedOn = Day(0) });
@@ -251,7 +250,7 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         Assert.Equal(("required", "editable", "required"), (form["fieldStates"]!["committeeDecision"]!.GetValue<string>(),
             form["fieldStates"]!["committeeBudget"]!.GetValue<string>(), form["fieldStates"]!["committeeNote"]!.GetValue<string>()));
         Assert.Equal(12, form["data"]!["score"]!.GetValue<double>());
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("legal.head", committee, data: new { committeeBudget = 500_000_000 })).StatusCode);
+        Names(await Refusal(await S.TryComplete("legal.head", committee, data: new { committeeBudget = 500_000_000 })), "committeeDecision", "committeeNote");
         await S.Complete("legal.head", committee, data: new
         {
             committeeDecision = "revised", committeeBudget = 700_000_000, committeeNote = "آزمون بازگردانی هر فصل تکرار و نتیجه به کمیته گزارش شود.",
@@ -306,10 +305,10 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         Assert.Contains(await S.TryStart("dev.ghasemi", DemoPmo.CharterKey, new { name = "پروژه" }), Refused);
         Assert.Empty((await S.Startable("hr.expert")).Intersect([DemoPmo.RiskKey, DemoPmo.InvoiceKey, DemoPmo.ChangeKey, DemoPmo.CharterKey]));
         // a closed project takes no risk nor change, a proposed one no invoice
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, await S.TryStart("dev.ghasemi", DemoPmo.RiskKey, risk with { project = "PRJ-105" }));
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, await S.TryStart("dev.ghasemi", DemoPmo.ChangeKey, change with { project = "PRJ-105" }));
-        Assert.Equal(HttpStatusCode.UnprocessableEntity,
-            await S.TryStart("pm.mohammadi", DemoPmo.InvoiceKey, await InvoiceData("pm.mohammadi", "PRJ-104", "سپهر", "SPH-1404-090", 100_000_000)));
+        Names(await Refusal(await StartAnswer("dev.ghasemi", DemoPmo.RiskKey, risk with { project = "PRJ-105" })), "project");
+        Names(await Refusal(await StartAnswer("dev.ghasemi", DemoPmo.ChangeKey, change with { project = "PRJ-105" })), "project");
+        Names(await Refusal(await StartAnswer("pm.mohammadi", DemoPmo.InvoiceKey,
+            await InvoiceData("pm.mohammadi", "PRJ-104", "سپهر", "SPH-1404-090", 100_000_000))), "project");
         // a case form's record is made only through its process
         foreach (var (person, key) in new[] { ("dev.ghasemi", DemoPmo.RiskKey), ("dev.ghasemi", DemoPmo.ChangeKey), ("dev.head", DemoPmo.CharterKey) })
         {
@@ -332,7 +331,7 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         Assert.Equal(arman.Sheba, vars["sheba"]!.GetValue<string>());
         // the PMO asks for a correction, saying why
         var control = await S.ExpectTask(c, Invoice.PmoControl, "pmo.head");
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("pmo.head", control, "revise")).StatusCode);
+        Names(await Refusal(await S.TryComplete("pmo.head", control, "revise")), "comment");
         await S.Complete("pmo.head", control, "revise", comment: "پیشرفت تأییدشده ۴۰ درصد است؛ مبلغ را بر همین پایه اصلاح کنید.");
         var fix = await S.ExpectTask(c, Invoice.Fix, "pm.hosseini");
         var fixForm = (await S.TaskPage("pm.hosseini", fix))["form"]!;
@@ -343,15 +342,14 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         // 1.54 billion rials with its tax: no deputy
         await S.ExpectNoTask(c, Invoice.DeputyApproval);
         var booking = await S.ExpectTask(c, Invoice.Accounting, "fin.acc");
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("fin.acc", booking, data: new { accountCode = "520301" })).StatusCode);
+        Names(await Refusal(await S.TryComplete("fin.acc", booking, data: new { accountCode = "520301" })), "voucherNumber");
         await S.Complete("fin.acc", booking, data: new { accountCode = "520301", voucherNumber = "1404-2400" });
         // the treasurer pays to the Sheba, which they read whole, not before the invoice's date
         var payment = await S.ExpectTask(c, Invoice.Payment, "fin.treasury");
         var payForm = (await S.TaskPage("fin.treasury", payment))["form"]!;
         Assert.Equal(arman.Sheba, payForm["data"]!["sheba"]!.GetValue<string>());
         Assert.Equal(1_540_000_000, payForm["data"]!["total"]!.GetValue<double>());
-        Assert.Equal(HttpStatusCode.UnprocessableEntity,
-            (await S.TryComplete("fin.treasury", payment, data: new { paymentDate = Day(-30), trackingNumber = "PAYA-1404-800001" })).StatusCode);
+        Names(await Refusal(await S.TryComplete("fin.treasury", payment, data: new { paymentDate = Day(-30), trackingNumber = "PAYA-1404-800001" })), "paymentDate");
         await S.Complete("fin.treasury", payment, data: new { paymentDate = Day(0), trackingNumber = "PAYA-1404-800001" });
         await S.ExpectEnd(c, Invoice.Paid);
         await S.ExpectNotified("pm.hosseini", c, "پرداخت شد");
@@ -390,7 +388,7 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         var c = await S.Start("pm.hosseini", DemoPmo.InvoiceKey, await InvoiceData("pm.hosseini", "PRJ-103", "پارس", "PNT-0500", 2_500_000_000));
         await S.Step(c, Invoice.PmoControl, "pmo.head", "approve");
         var deputy = await S.ExpectTask(c, Invoice.DeputyApproval, "it.deputy");
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("it.deputy", deputy, "reject")).StatusCode);
+        Names(await Refusal(await S.TryComplete("it.deputy", deputy, "reject")), "comment");
         await S.Complete("it.deputy", deputy, "reject", comment: "پروژه متوقف است؛ تا ازسرگیری آن پرداختی انجام نمی‌شود.");
         await S.ExpectEnd(c, DemoPmo.Rejected);
         await S.ExpectNoTask(c, Invoice.Accounting);
@@ -414,7 +412,7 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         var form = (await S.TaskPage("pm.mohammadi", analysis))["form"]!;
         Assert.Equal("required", form["fieldStates"]!["recommendation"]!.GetValue<string>());
         Assert.Equal("hidden", form["fieldStates"]!["ccbResolution"]!.GetValue<string>());
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("pm.mohammadi", analysis, data: new { timeImpactDays = 15 })).StatusCode);
+        Names(await Refusal(await S.TryComplete("pm.mohammadi", analysis, data: new { timeImpactDays = 15 })), "costImpact", "scopeImpact", "recommendation");
         await S.Complete("pm.mohammadi", analysis, data: new
         {
             timeImpactDays = 15, costImpact = 400_000_000, scopeImpact = "یک نوع کارت تازه با فرایند صدور آنی", changeRisks = "وابستگی به سرویس توکن‌سازی شاپرک",
@@ -425,7 +423,7 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         await S.Complete("dev.head", ccb, "approve", new { ccbResolution = "با پانزده روز زمان و ۴۰۰ میلیون ریال بودجهٔ بیشتر تصویب شد." });
         // whoever analysed it updates the plan: the baseline must be updated
         var apply = await S.ExpectTask(c, Change.Apply, "pm.mohammadi");
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("pm.mohammadi", apply, data: new { baselineUpdated = false })).StatusCode);
+        Names(await Refusal(await S.TryComplete("pm.mohammadi", apply, data: new { baselineUpdated = false })), "baselineUpdated");
         await S.Complete("pm.mohammadi", apply, data: new { baselineUpdated = true, newEndDate = Day(75) });
         await S.ExpectEnd(c, Change.Applied);
         await S.ExpectNotified("dev.ghasemi", c, "تصویب و در برنامهٔ پروژه اعمال شد");
@@ -444,7 +442,7 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
             timeImpactDays = -10, costImpact = -150_000_000, scopeImpact = "آزمون نفوذ حذف می‌شود.", recommendation = "reject",
         });
         var ccb = await S.ExpectQueue(rejected, Change.Ccb, "it.deputy", "pmo.head", "dev.head");
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("it.deputy", ccb, "reject")).StatusCode);
+        Names(await Refusal(await S.TryComplete("it.deputy", ccb, "reject")), "comment");
         await S.Complete("it.deputy", ccb, "reject", comment: "آزمون نفوذ پیش از هر استقرار الزام امنیتی بانک است.");
         await S.ExpectEnd(rejected, DemoPmo.Rejected);
         await S.ExpectNoTask(rejected, Change.Apply);
@@ -460,7 +458,7 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
             timeImpactDays = 0, costImpact = 300_000_000, scopeImpact = "سامانهٔ امضای ابری افزوده می‌شود.", recommendation = "defer",
         });
         var board = await S.ExpectQueue(deferred, Change.Ccb, "it.deputy", "pmo.head", "dev.head");
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("pmo.head", board, "defer")).StatusCode);
+        Names(await Refusal(await S.TryComplete("pmo.head", board, "defer")), "comment");
         await S.Complete("pmo.head", board, "defer", comment: "تا ابلاغ ضوابط امضای ابری تصمیم به تعویق می‌افتد.");
         await S.ExpectEnd(deferred, Change.Deferred);
         await S.ExpectNotified("dev.ghasemi", deferred, "به تعویق افتاد");
@@ -475,13 +473,13 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         // the requesting unit is the initiator's
         Assert.Equal((await S.UnitValue("hr"))["id"]!.GetValue<string>(), (await S.Variables(c))["unit"]!["id"]!.GetValue<string>());
         var review = await S.ExpectTask(c, Charter.PmoReview, "pmo.head");
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("pmo.head", review, "approve")).StatusCode);
+        Names(await Refusal(await S.TryComplete("pmo.head", review, "approve")), "priority", "pmoAssessment");
         await S.Complete("pmo.head", review, "approve", new { priority = "high", pmoAssessment = "پیش‌نیاز حذف سامانه‌های پراکندهٔ کارگزینی است." });
         await S.Step(c, Charter.DeputyApproval, "it.deputy", "approve");
         await S.Step(c, Charter.CeoApproval, "ceo", "approve");
         // the PMO names the project's manager
         var assign = await S.ExpectTask(c, Charter.AssignManager, "pmo.head");
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("pmo.head", assign)).StatusCode);
+        Names(await Refusal(await S.TryComplete("pmo.head", assign)), "projectManager");
         await S.Complete("pmo.head", assign, data: new { projectManager = await S.UserValue("pm.hosseini") });
         await S.ExpectEnd(c, Charter.Started);
         // the project joins «پروژه‌ها»: proposed, linked to its case, with the charter's values
@@ -507,7 +505,7 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         var c = await S.Start("dev.head", DemoPmo.CharterKey, await CharterData("درگاه پرداخت قبوض شرکتی", "PRJ-202", 4_000_000_000));
         var review = await S.ExpectTask(c, Charter.PmoReview, "pmo.head");
         var assessment = new { priority = "low", pmoAssessment = "دامنه مبهم است." };
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("pmo.head", review, "revise", assessment)).StatusCode);
+        Names(await Refusal(await S.TryComplete("pmo.head", review, "revise", assessment)), "comment");
         await S.Complete("pmo.head", review, "revise", assessment, "مشتریان هدف و شمار قبوض را در دامنه بنویسید.");
         // the initiator corrects it; the PMO's assessment stays as it was
         var fix = await S.ExpectTask(c, Charter.Fix, "dev.head");
@@ -531,7 +529,7 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         var c = await S.Start("sec.head", DemoPmo.CharterKey, await CharterData("بایگانی الکترونیکی اسناد شعب", "PRJ-203", 3_000_000_000));
         await S.Step(c, Charter.PmoReview, "pmo.head", "approve", new { priority = "low", pmoAssessment = "با پروژهٔ مدیریت اسناد هم‌پوشانی دارد." });
         var deputy = await S.ExpectTask(c, Charter.DeputyApproval, "it.deputy");
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await S.TryComplete("it.deputy", deputy, "reject")).StatusCode);
+        Names(await Refusal(await S.TryComplete("it.deputy", deputy, "reject")), "comment");
         await S.Complete("it.deputy", deputy, "reject", comment: "در پروژهٔ مدیریت اسناد و مکاتبات دیده شده است.");
         await S.ExpectEnd(c, DemoPmo.Rejected);
         await S.ExpectNoTask(c, Charter.AssignManager);
@@ -554,29 +552,32 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         // a new project starts proposed; its code is the PMO's pattern and unique
         var active = data.DeepClone().AsObject();
         active["status"] = DemoPmo.Projects.Active;
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await pmo.PostAsJsonAsync($"/api/forms/{projects}/records", new { data = active })).StatusCode);
+        Assert.Contains("پیشنهادی", Message(await Refusal(await pmo.PostAsJsonAsync($"/api/forms/{projects}/records", new { data = active })), "status"));
         var badCode = data.DeepClone().AsObject();
         badCode["code"] = "301";
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await pmo.PostAsJsonAsync($"/api/forms/{projects}/records", new { data = badCode })).StatusCode);
+        Assert.Equal("کد پروژه به شکل PRJ-101 است.", Message(await Refusal(await pmo.PostAsJsonAsync($"/api/forms/{projects}/records", new { data = badCode })), "code"));
         var created = await pmo.PostJson($"/api/forms/{projects}/records", new { data });
         var id = created["id"]!.GetValue<Guid>();
         var version = created["version"]!.GetValue<int>();
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await pmo.PostAsJsonAsync($"/api/forms/{projects}/records", new { data })).StatusCode);
+        Assert.Equal("پروژه‌ای با این کد ثبت شده است.", Message(await Refusal(await pmo.PostAsJsonAsync($"/api/forms/{projects}/records", new { data })), "code"));
         Assert.Equal(190, (await Project("PRJ-301"))!.Value.Data["durationDays"]!.GetValue<double>());
 
         // a project manager does not start a project; the PMO manager does
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await Patch("pm.mohammadi", id, version, new { status = DemoPmo.Projects.Active })).StatusCode);
+        Assert.Equal("انجام «شروع اجرا» برای شما مجاز نیست.",
+            Message(await Refusal(await Patch("pm.mohammadi", id, version, new { status = DemoPmo.Projects.Active })), "status"));
         version = await Move("pmo.head", id, version, new { status = DemoPmo.Projects.Active });
         // its own manager holds it, giving the reason; another project manager may not
-        Assert.Equal(HttpStatusCode.UnprocessableEntity,
-            (await Patch("pm.hosseini", id, version, new { status = DemoPmo.Projects.OnHold, holdReason = "منابع آزاد نیست." })).StatusCode);
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await Patch("pm.mohammadi", id, version, new { status = DemoPmo.Projects.OnHold })).StatusCode);
+        Assert.Equal("انجام «توقف پروژه» برای شما مجاز نیست.",
+            Message(await Refusal(await Patch("pm.hosseini", id, version, new { status = DemoPmo.Projects.OnHold, holdReason = "منابع آزاد نیست." })), "status"));
+        Names(await Refusal(await Patch("pm.mohammadi", id, version, new { status = DemoPmo.Projects.OnHold })), "holdReason");
         version = await Move("pm.mohammadi", id, version, new { status = DemoPmo.Projects.OnHold, holdReason = "در انتظار تأمین بودجهٔ سال آینده" });
         // only the PMO manager resumes it
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await Patch("pm.mohammadi", id, version, new { status = DemoPmo.Projects.Active })).StatusCode);
+        Assert.Equal("انجام «ازسرگیری اجرا» برای شما مجاز نیست.",
+            Message(await Refusal(await Patch("pm.mohammadi", id, version, new { status = DemoPmo.Projects.Active })), "status"));
         version = await Move("pmo.head", id, version, new { status = DemoPmo.Projects.Active });
         // and closes it at 100% only
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await Patch("pmo.head", id, version, new { status = DemoPmo.Projects.Closed })).StatusCode);
+        Assert.Equal("شرط «بستن پروژه» برای این رکورد برقرار نیست.",
+            Message(await Refusal(await Patch("pmo.head", id, version, new { status = DemoPmo.Projects.Closed })), "status"));
         version = await Move("pm.mohammadi", id, version, new { progress = 100 });
         await Move("pmo.head", id, version, new { status = DemoPmo.Projects.Closed });
         Assert.Equal(DemoPmo.Projects.Closed, (await Project("PRJ-301"))!.Value.Data["status"]!.GetValue<string>());
@@ -653,6 +654,27 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         where f.key = @key and r.data->>'code' = @code and h.changes->'status'->>'to' = @status
         order by h.changed_at desc, h.id desc limit 1
         """, new { key = DemoPmo.ProjectsKey, code, status });
+
+    /// <summary>A refusal of the values (422, problem+json): its errors, by field.</summary>
+    private static async Task<JsonObject> Refusal(HttpResponseMessage r)
+    {
+        var body = await r.Content.ReadAsStringAsync();
+        Assert.True(r.StatusCode == HttpStatusCode.UnprocessableEntity, $"expected a refusal of the values (422), got {(int)r.StatusCode}: {body}");
+        return JsonNode.Parse(body)!["errors"]?.AsObject() ?? [];
+    }
+
+    /// <summary>The refusal names each of these fields.</summary>
+    private static void Names(JsonObject errors, params string[] fields) =>
+        Assert.True(fields.All(errors.ContainsKey), $"the refusal should name {string.Join(", ", fields)}: {string.Join(", ", errors.Select(e => e.Key))}");
+
+    /// <summary>The refusal's first message for a field.</summary>
+    private static string Message(JsonObject errors, string field) =>
+        errors[field] is JsonArray { Count: > 0 } list ? list[0]!.GetValue<string>()
+            : throw new Xunit.Sdk.XunitException($"the refusal does not name «{field}»: {string.Join(", ", errors.Select(e => e.Key))}");
+
+    /// <summary>POST /api/processes/{id}/start as a person, with the answer (for its refusal).</summary>
+    private async Task<HttpResponseMessage> StartAnswer(string username, string processKey, object data) =>
+        await (await S.As(username)).PostAsJsonAsync($"/api/processes/{await S.ProcessId(processKey)}/start", new { data });
 
     /// <summary>PATCH /api/forms/{projects}/records/{id}: a few values of a project, as a board changes them.</summary>
     private async Task<HttpResponseMessage> Patch(string username, Guid recordId, int version, object set) =>
