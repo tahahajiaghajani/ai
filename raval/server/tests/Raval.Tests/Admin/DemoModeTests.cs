@@ -160,6 +160,49 @@ public class DemoModeTests(AdminApp app) : IClassFixture<AdminApp>
     }
 
     [DbFact]
+    public async Task TheListFollowsTheOrgChart()
+    {
+        // a tree of its own: a root; two deputies under it, the one shown first named after the other (the display order
+        // decides) and a third unit with the second's display order (the name decides); an office under the first deputy
+        Guid root = Uuid7.New(), first = Uuid7.New(), office = Uuid7.New(), second = Uuid7.New(), third = Uuid7.New();
+        await app.Db.Exec("""
+            insert into iam.org_units (id, parent_id, name, kind, sort) values (@root, null, 'dm_ord بانک', 'organization', 0);
+            insert into iam.org_units (id, parent_id, name, kind, sort) values (@first, @root, 'ی معاونت نخست', 'department', 0);
+            insert into iam.org_units (id, parent_id, name, kind, sort) values (@second, @root, 'الف معاونت دوم', 'department', 1);
+            insert into iam.org_units (id, parent_id, name, kind, sort) values (@third, @root, 'ب ادارهٔ سوم', 'department', 1);
+            insert into iam.org_units (id, parent_id, name, kind, sort) values (@office, @first, 'ادارهٔ زیر معاونت نخست', 'department', 0);
+            """, new { root, first, second, third, office });
+        // names that sort otherwise: a manager after the others of the unit, the root's manager last of all
+        var ceo = await DemoUser("dm_ord.ceo", "یاسر مدیرعامل دمو", unit: root);
+        await DemoUser("dm_ord.admin", "آرمان مدیر سامانهٔ دمو", unit: root, admin: true);
+        var deputy = await DemoUser("dm_ord.first", "مهسا معاون نخست دمو", unit: first);
+        await DemoUser("dm_ord.expert", "الهه کارشناس دمو", unit: first);
+        var head = await DemoUser("dm_ord.office", "بابک رئیس اداره دمو", unit: office);
+        var other = await DemoUser("dm_ord.second", "پریا معاون دوم دمو", unit: second);
+        await DemoUser("dm_ord.third", "تینا کارشناس سوم دمو", unit: third);
+        await DemoUser("dm_ord.none", "آبتین بی‌واحد دمو");
+        await app.Db.Exec("""
+            update iam.org_units set manager_id = @ceo where id = @root;
+            update iam.org_units set manager_id = @deputy where id = @first;
+            update iam.org_units set manager_id = @head where id = @office;
+            update iam.org_units set manager_id = @other where id = @second;
+            """, new { root, first, office, second, ceo, deputy, head, other });
+
+        await Demo(true);
+        try
+        {
+            using var anyone = From(IPAddress.Parse("10.20.2.9"));
+            var (status, body) = await anyone.Send(HttpMethod.Get, "/api/auth/demo");
+            Assert.Equal(200, status);
+            var order = body!["accounts"]!.AsArray().Select(a => a!.Str("username")).Where(u => u.StartsWith("dm_ord.", StringComparison.Ordinal));
+            // the root's manager, the root's others; the first deputy's unit (its manager first), its office; the second;
+            // the third; no unit last
+            Assert.Equal(["dm_ord.ceo", "dm_ord.admin", "dm_ord.first", "dm_ord.expert", "dm_ord.office", "dm_ord.second", "dm_ord.third", "dm_ord.none"], order);
+        }
+        finally { await Demo(false); }
+    }
+
+    [DbFact]
     public async Task ADemoSignInOpensASessionAndIsAudited()
     {
         var id = await DemoUser("dm_in.a");

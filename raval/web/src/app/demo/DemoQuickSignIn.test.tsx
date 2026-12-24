@@ -1,5 +1,6 @@
 // «ورود سریع (نسخهٔ نمایشی)» under the sign-in form (docs/spec/DEMO.md §3): nothing while demo mode is off (the server
-// answers 404); on, the demo accounts as cards grouped by the workspaces they show up in, and one click signs in.
+// answers 404); on, the demo accounts as cards — each person once, in the server's order, with tags of the workspaces they
+// show up in and filter chips above them —, and one click signs in.
 // Run: npx vitest run src/app/demo
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DemoQuickSignIn } from "./DemoQuickSignIn";
@@ -10,17 +11,23 @@ const account = (id: string, displayName: string, more: Partial<DemoAccount> = {
   id, username: id, displayName, title: null, unit: null, roles: [], color: "#3b5bdb", hints: [], admin: false, ...more,
 });
 
+// in the server's order (the org chart's: the CEO first), which is not the names' order
 const demo: DemoInfo = {
-  notice: "همهٔ نام‌ها و داده‌ها ساختگی‌اند.",
+  notice: "نسخهٔ نمایشی — همهٔ نام‌ها و داده‌ها ساختگی‌اند.",
   accounts: [
-    account("u-admin", "مدیر سامانه", { admin: true }),
+    account("u-ceo", "کامران رستگار", { title: "مدیرعامل", unit: "بانک نمونه", hints: ["منابع انسانی", "مدیریت پروژه"] }),
+    account("u-admin", "مدیر سامانه", { admin: true, unit: "بانک نمونه" }),
     account("u-hr", "رضا کریمی", { title: "رئیس امور کارکنان", unit: "ادارهٔ امور کارکنان", hints: ["منابع انسانی", "اسناد"], roles: ["کارشناس منابع انسانی"] }),
     account("u-pm", "زهرا موسوی", { title: "مدیر پروژه", unit: "دفتر پروژه‌ها", hints: ["مدیریت پروژه"] }),
   ],
 };
 
-const cards = (root: ParentNode, name: string) =>
-  [...root.querySelectorAll<HTMLButtonElement>("button.demo-account")].filter((b) => b.textContent?.includes(name));
+const cards = (root: ParentNode, name?: string) =>
+  [...root.querySelectorAll<HTMLButtonElement>("button.demo-account")].filter((b) => !name || b.textContent?.includes(name));
+const names = (root: ParentNode) => cards(root).map((b) => b.querySelector(".demo-account-name")!.textContent);
+const chips = (root: ParentNode) => [...root.querySelectorAll<HTMLElement>(".demo-workspace-chips .ant-tag-checkable")];
+const chip = (root: ParentNode, text: string) => chips(root).find((c) => c.textContent === text)!;
+const tags = (card: Element) => [...card.querySelectorAll(".demo-workspace-tags .ant-tag")].map((t) => t.textContent);
 
 describe("the quick sign-in of demo mode", () => {
   afterEach(() => {
@@ -39,25 +46,44 @@ describe("the quick sign-in of demo mode", () => {
     await page.unmount();
   });
 
-  it("groups the cards by workspace, the people without one last, and signs in with one click", async () => {
+  it("lists each person once in the server's order with their workspaces, filters by a chip, and signs in with one click", async () => {
     const calls = fakeApi({ "GET /auth/demo": () => demo, "POST /auth/demo/signin": () => ({ status: "ok" }) });
     const onDone = vi.fn();
     const page = await renderRoutes([{ path: "*", element: <DemoQuickSignIn onDone={onDone} /> }], "/");
     await waitFor(() => !!page.div.querySelector("section"), "the quick sign-in");
     expect(page.div.textContent).toContain("ورود سریع (نسخهٔ نمایشی)");
+    // the notice without the title it starts with
     expect(page.div.textContent).toContain("همهٔ نام‌ها و داده‌ها ساختگی‌اند.");
+    expect(page.div.textContent).not.toContain("نسخهٔ نمایشی —");
 
-    const groups = [...page.div.querySelectorAll<HTMLElement>("[role=group]")];
-    expect(groups.map((g) => g.getAttribute("aria-label"))).toEqual(["اسناد", "مدیریت پروژه", "منابع انسانی", "سایر"]);
-    // a person shows up in each of their workspaces, with title and unit
-    expect(cards(page.div, "رضا کریمی")).toHaveLength(2);
-    const hr = cards(groups[2], "رضا کریمی")[0];
+    // everyone once, as the server ordered them; no groups
+    expect(names(page.div)).toEqual(["کامران رستگار", "مدیر سامانه", "رضا کریمی", "زهرا موسوی"]);
+    expect(page.div.querySelector("[role=group]")).toBeNull();
+    const hr = cards(page.div, "رضا کریمی")[0];
     expect(hr.textContent).toContain("رئیس امور کارکنان");
     expect(hr.textContent).toContain("ادارهٔ امور کارکنان");
     expect(hr.getAttribute("title")).toBe("کارشناس منابع انسانی");
-    expect(groups[3].textContent).toContain("مدیر سامانه");
+    expect(tags(hr)).toEqual(["منابع انسانی", "اسناد"]);
+    expect(tags(cards(page.div, "مدیر سامانه")[0])).toEqual(["مدیر سامانه"]);
+    // a workspace's tag keeps its colour on every card
+    const colour = (card: Element, text: string) => [...card.querySelectorAll(".demo-workspace-tags .ant-tag")].find((t) => t.textContent === text)!.className;
+    expect(colour(hr, "منابع انسانی")).toBe(colour(cards(page.div, "کامران رستگار")[0], "منابع انسانی"));
+    expect(colour(hr, "منابع انسانی")).not.toBe(colour(hr, "اسناد"));
 
-    await click(cards(groups[1], "زهرا موسوی")[0]);
+    // the chips: «همه» and the workspaces in the order the list brings them; one narrows the list, chosen again it lets go
+    expect(chips(page.div).map((c) => c.textContent)).toEqual(["همه", "منابع انسانی", "مدیریت پروژه", "اسناد"]);
+    expect(chip(page.div, "همه").getAttribute("aria-checked")).toBe("true");
+    await click(chip(page.div, "مدیریت پروژه"));
+    expect(names(page.div)).toEqual(["کامران رستگار", "زهرا موسوی"]);
+    expect(chip(page.div, "همه").getAttribute("aria-checked")).toBe("false");
+    await click(chip(page.div, "اسناد"));
+    expect(names(page.div)).toEqual(["رضا کریمی"]);
+    await click(chip(page.div, "اسناد"));
+    expect(names(page.div)).toHaveLength(4);
+    expect(chip(page.div, "همه").getAttribute("aria-checked")).toBe("true");
+    await click(chip(page.div, "مدیریت پروژه"));
+
+    await click(cards(page.div, "زهرا موسوی")[0]);
     await waitFor(() => onDone.mock.calls.length === 1, "the sign-in");
     expect(calls.filter((c) => c.method === "POST")).toEqual([expect.objectContaining({ path: "/auth/demo/signin", body: { userId: "u-pm" } })]);
     await page.unmount();

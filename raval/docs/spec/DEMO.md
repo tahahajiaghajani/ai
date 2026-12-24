@@ -200,7 +200,9 @@ Tests:
 When demo mode is on:
 
 - `GET /api/auth/demo` (anonymous) lists the active demo accounts with id, display name, title, unit, roles (names),
-  a colour, and the workspace hints the seeder stores in `attributes.demoHint`. When the mode is off it answers 404.
+  a colour, and the workspace hints the seeder stores in `attributes.demoHint`, in the org chart's order: units as its
+  tree shows them, in a unit its manager first and then by name, people without a unit last (so the CEO comes first).
+  When the mode is off it answers 404.
 - `POST /api/auth/demo/signin {userId}` (anonymous, CSRF header, rate-limited as the login is) signs in as that demo
   account.
   - It is the password sign-in without the password: the network policy, the status checks and `MfaPolicy.Demands` all
@@ -212,12 +214,13 @@ When demo mode is on:
 
 On the page:
 
-- The sign-in page gets a section «ورود سریع (نسخهٔ نمایشی)». Its cards are grouped by workspace hint and show the name,
-  title and unit; one click signs in.
-- The header gets a «تغییر کاربر» button with the current person's avatar. It opens a searchable popover of the demo
-  accounts, grouped by hint, with title and unit; one click switches. After a switch the page reloads to `/`, which drops
-  the query cache and the live connection.
-- A thin banner «نسخهٔ نمایشی» shows the notice.
+- The sign-in page gets a section «ورود سریع (نسخهٔ نمایشی)». Its cards, in two columns, list each person once in the
+  server's order and show the name, title, unit and small tags of the workspaces the person shows up in; filter chips
+  («همه» and each workspace hint) narrow them; one click signs in.
+- The header gets a «تغییر کاربر» button with the current person's avatar. It opens a popover of the same list (each
+  person once, with title, unit and workspace tags) with a search box and the same chips; one click switches. After a
+  switch the page reloads to `/`, which drops the query cache and the live connection.
+- A thin banner «نسخهٔ نمایشی» shows the notice (a notice that starts with the title does not repeat it).
 - The health page shows a warning «حالت نمایشی روشن است».
 - The users page shows a tag «نمایشی» on demo accounts.
 
