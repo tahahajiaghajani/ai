@@ -45,7 +45,9 @@ export function TimeInput({ value, onChange, disabled, placeholder, id }: {
           placeholder={placeholder}
           needConfirm={false}
           showNow={false}
-          style={{ width: "100%" }}
+          // the page's right-to-left direction is inherited (AntD's left-to-right look only drops its -rtl classes)
+          style={{ width: "100%", direction: "ltr" }}
+          styles={{ popup: { root: { direction: "ltr" } } }}
         />
       </ConfigProvider>
     </div>

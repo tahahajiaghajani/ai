@@ -40,8 +40,10 @@ describe("a form's time field", () => {
     await waitFor(() => !!input(page.div), "the picker");
     expect(input(page.div).value).toBe("16:00");
     expect(input(page.div).type).not.toBe("time");
-    // inside the right-to-left form the field itself runs left to right
+    // inside the right-to-left form the field itself runs left to right (not only without AntD's -rtl look: the page's
+    // direction is inherited otherwise)
     expect(page.div.querySelector(".ant-picker")!.className).not.toContain("ant-picker-rtl");
+    expect(page.div.querySelector<HTMLElement>(".ant-picker")!.style.direction).toBe("ltr");
     await page.unmount();
   });
 
@@ -55,7 +57,8 @@ describe("a form's time field", () => {
       input(page.div).click();
     });
     await waitFor(() => document.querySelectorAll(".ant-picker-dropdown .ant-picker-time-panel-column").length === 2, "the panel");
-    // 24 hours, no AM/PM column
+    // left to right too, 24 hours, no AM/PM column
+    expect(document.querySelector<HTMLElement>(".ant-picker-dropdown")!.style.direction).toBe("ltr");
     const hours = [...document.querySelectorAll(".ant-picker-dropdown .ant-picker-time-panel-column")[0].querySelectorAll(".ant-picker-time-panel-cell-inner")];
     expect(hours.map((h) => h.textContent)).toEqual(Array.from({ length: 24 }, (_, i) => String(i).padStart(2, "0")));
     await act(async () => { cell(0, "17").click(); });
