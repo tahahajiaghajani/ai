@@ -162,4 +162,20 @@ public class ReviewFixTests
         var other = Plan("درخواست مأموریت", [Task("s1", "ثبت", Person("احمدی"))], Field("از تاریخ", "date", true, "start"), Field("تعداد روز", "number", true, "start"));
         Assert.Equal("new", (await Compile(other, Catalog([leave]))).Forms[0].Status);
     }
+
+    [Fact]
+    public async Task A_fill_by_part_of_a_label_and_a_text_the_conditions_read_as_yes_no_or_a_number()
+    {
+        var s1 = Task("s1", "تطبیق مدارک", Person("احمدی"), "شناسه ملی");
+        var s2 = Task("s2", "بررسی حقوقی", Person("احمدی"), "مطابقت قوانین", "سقف");
+        var s3 = Task("s3", "تأیید", Person("احمدی"));
+        s3.OnlyIf = new PlanCondition { All = [When("مطابقت قوانین", "isTrue"), When("سقف", "gt", "۱۰")] };
+        var c = await Compile(Plan("حساب", [s1, s2, s3],
+            Field("شناسه ملی شرکت", "text", false, "s1"), Field("مطابقت قوانین", "text", false, "s2"), Field("سقف", "text", false, "s2")));
+        Assert.DoesNotContain("unknown_fill", Errors(c));
+        Assert.Contains("شناسه ملی شرکت", c.Steps.Single(x => x.Id == "s1").Editable);
+        Assert.Equal("checkbox", FieldOf(c, "مطابقت قوانین").Type);
+        Assert.Equal("number", FieldOf(c, "سقف").Type);
+        Assert.False(c.HasErrors, Describe(c));
+    }
 }

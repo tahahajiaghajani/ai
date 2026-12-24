@@ -296,6 +296,12 @@ internal sealed partial class CompileRun
             Warning($"نوع «{type}» برای «{label}» شناخته نیست؛ متن کوتاه گذاشته شد.", form.Ref);
             type = "text";
         }
+        // a text the conditions read as yes/no, or compare as a number: of the type they need
+        if (type is "text" or "textarea" && ConditionUse(label) is { } needed)
+        {
+            Info($"«{label}» در شرط‌ها {(needed == "checkbox" ? "بله/خیر" : "عدد")} سنجیده می‌شود؛ نوع آن {(needed == "checkbox" ? "گزینهٔ بله/خیر" : "عدد")} شد.", form.Ref);
+            type = needed;
+        }
         if (Canonical(label, pf.Existing, EffectiveType(label, type)) is { } known && Portable(known.Definition, known.Type) is { } def)
         {
             // as sensitive as any form that has it, or as its name says («کد ملی»): a copy never loosens the mark
@@ -617,6 +623,32 @@ internal sealed partial class CompileRun
         var order = (prefer is null ? [] : new[] { prefer }).Append(_case).Concat(_forms).Distinct();
         foreach (var form in order)
             if (form.Fields.FirstOrDefault(f => f.Aliases.Any(a => ComposerText.Norm(a) == n) || f.Key == label.Trim()) is { } hit) return hit;
+        // «شناسه ملی» for «شناسه ملی شرکت»: the one field whose label holds the words, or that the words hold
+        var near = order.SelectMany(f => f.Fields).Distinct()
+            .Where(f => f.Aliases.Any(a => ComposerText.ContainsWords(a, label) || ComposerText.ContainsWords(label, a) && ComposerText.Words(a).Length >= 2))
+            .ToList();
+        return near is [var one] ? one : null;
+    }
+
+    /// <summary>checkbox when a condition of the plan reads this label as yes/no, number when it compares it with
+    /// more/less than; null otherwise.</summary>
+    private string? ConditionUse(string label)
+    {
+        var ops = new List<string>();
+        void Walk(PlanCondition? c)
+        {
+            if (c is null) return;
+            foreach (var x in c.All.Concat(c.Any)) Walk(x);
+            if (c.Field is { } f && c.Op is { } op && ComposerText.Norm(f) == ComposerText.Norm(label)) ops.Add(op);
+        }
+        foreach (var s in _all)
+        {
+            Walk(s.Plan.OnlyIf);
+            foreach (var b in s.Plan.Branches ?? []) Walk(b?.When);
+        }
+        if (ops.Count == 0) return null;
+        if (ops.All(o => o is ConditionOps.IsTrue or ConditionOps.IsFalse)) return "checkbox";
+        if (ops.All(o => o is ConditionOps.Gt or ConditionOps.Gte or ConditionOps.Lt or ConditionOps.Lte)) return "number";
         return null;
     }
 
