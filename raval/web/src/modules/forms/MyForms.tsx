@@ -105,7 +105,7 @@ export function MyFormsWidget() {
         <List
           size="small"
           dataSource={forms}
-          locale={{ emptyText: "فرمی در دسترس نیست" }}
+          locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="فرمی در دسترس نیست" /> }}
           renderItem={(f) => (
             <List.Item style={{ cursor: "pointer" }} onClick={() => nav(`/forms/${f.key}/new`)}>
               <List.Item.Meta title={f.title} description={<span className="muted">{f.workspaceName}</span>} />

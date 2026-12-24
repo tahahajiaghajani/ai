@@ -11,6 +11,8 @@ const KINDS: Record<string, string> = {
   anomaly: "ناهنجاری", bottleneck: "گلوگاه", rework: "دوباره‌کاری", sla_risk: "ریسک موعد", forecast: "پیش‌بینی", workload: "بار کاری", recommendation: "پیشنهاد",
 };
 
+export const NO_INSIGHTS = "بینش تازه‌ای نیست؛ بینش‌ها هر روز از داده‌های فرایندها ساخته می‌شوند.";
+
 /** Severity is never colour alone: icon + word. */
 export function SeverityTag({ severity }: { severity: Insight["severity"] }) {
   if (severity === "critical") return <Tag icon={<ExclamationCircleOutlined />} color={STATUS.critical}>بحرانی</Tag>;
@@ -35,7 +37,8 @@ export function InsightsList({ processId, limit = 20, compact }: { processId?: s
       loading={q.isLoading}
       size={compact ? "small" : "default"}
       dataSource={q.data ?? []}
-      locale={{ emptyText: <Empty description="بینش تازه‌ای نیست" /> }}
+      // small, as the home page's other widgets: what insights are and when they come, not only that there are none
+      locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={NO_INSIGHTS} /> }}
       renderItem={(i) => (
         <List.Item
           actions={compact ? undefined : [
