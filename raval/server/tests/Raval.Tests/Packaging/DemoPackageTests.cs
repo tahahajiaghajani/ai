@@ -90,7 +90,14 @@ public class DemoPackageTests
             var started = await Scalar<DateTime>("select now()");
             var outcome = await PackageCliTests.Stage(options, file, Guid.NewGuid(), keyId);
             Assert.True(outcome["ok"]!.GetValue<bool>(), outcome.ToJsonString());
+            Assert.False(outcome["unreadableSecrets"]!.GetValue<bool>());
             NpgsqlConnection.ClearAllPools();
+            // nor does it hold any stored secret: restored under another master key, it asks for none again
+            await using (var c = new NpgsqlConnection(database))
+            {
+                await c.OpenAsync();
+                Assert.Equal(0, (await Backups.ProbeSecrets(c, SecretProtector.NewKey()))!.Value.Samples);
+            }
             Assert.Equal(0, await Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
             Assert.True(await Scalar<bool>("select (value ->> 'enabled')::boolean from core.settings where key = 'demo'"));
             Assert.Equal(0, await Scalar<long>("select count(*) from core.audit_log where at < @started", new { started }));

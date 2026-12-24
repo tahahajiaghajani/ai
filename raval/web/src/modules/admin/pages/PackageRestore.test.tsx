@@ -286,6 +286,27 @@ describe("the whole server in one file", () => {
     expect(page.div.textContent).toContain("raval__before_restore_14050914101500");
     await page.unmount();
   });
+
+  it("asks for the stored secrets again only when the package of another key holds some this key cannot open", async () => {
+    auth.codes.add("health");
+    const restored = (fileName: string, over: Record<string, unknown>) => () => ({
+      last: { id: ID, ok: true, at: new Date().toISOString(), fileName, keyPlan: "foreign", warnings: [], ...over },
+      pending: null,
+    });
+    // a demo package holds none
+    fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": restored("raval-demo.ravbak", { kind: "demo", unreadableSecrets: false }) });
+    let page = await openOps();
+    await waitFor(() => page.div.textContent!.includes("raval-demo.ravbak"), "the demo's restore");
+    expect(page.div.textContent).toContain("انجام شد");
+    expect(page.div.textContent).not.toContain("رمزهای ذخیره‌شده");
+    await page.unmount();
+
+    fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": restored(FILE, { kind: "export", unreadableSecrets: true }) });
+    page = await openOps();
+    await waitFor(() => page.div.textContent!.includes(FILE), "the export's restore");
+    expect(page.div.textContent).toContain("با کلید اصلی دیگری نوشته شده بود: رمزهای ذخیره‌شده را دوباره وارد کنید.");
+    await page.unmount();
+  });
 });
 
 describe("«شروع سریع»", () => {

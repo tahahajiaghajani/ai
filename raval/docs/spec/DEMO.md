@@ -162,8 +162,10 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
 
       With an escrow, the key is adopted as `raval restore --key-file` does.
    5. Last:
-      - audit `system.restored` in the new chain with the requester, file name, sha256, manifest summary, key plan and
-        rows set aside;
+      - audit `system.restored` in the new chain with the requester, file name, sha256, manifest summary, key plan,
+        rows set aside and `unreadableSecrets` (whether it holds stored secrets the key in use cannot open, asked once
+        the key is settled; also in the outcome, so the Operations page asks for them again only then — not after a
+        demo, which holds none);
       - write the restore log to `<data>/logs/restore-<stamp>.log`;
       - move the package to `<data>/restore/done/`.
 

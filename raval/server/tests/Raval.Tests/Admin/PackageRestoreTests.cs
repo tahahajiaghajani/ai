@@ -16,6 +16,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 using Raval.App;
+using Raval.App.Install;
 using Raval.Core.Access;
 using Raval.Core.Ai;
 using Raval.Core.Audit;
@@ -414,6 +415,7 @@ public class PackageRestoreTests
             var last = StagedRestore.Last(b.Options)!;
             Assert.True(last["ok"]!.GetValue<bool>(), last.ToJsonString());
             Assert.Equal("foreign", last.Str("keyPlan"));
+            Assert.True(last["unreadableSecrets"]!.GetValue<bool>()); // the package's stored secret does not open with this server's key
             Assert.True(await b.Scalar<long>("select count(*) from core.audit_log_foreign where kind = 'event' and source_key_id = @sourceKeyId", new { sourceKeyId }) > 0);
             Assert.Equal(1, await b.Scalar<long>("select count(*) from core.audit_log_foreign where kind = 'anchor' and row->>'kind' = 'switch'"));
             Assert.Equal(0, await b.Scalar<long>("select count(*) from core.audit_log where action = 'auth.login' and actor_name = 'src_admin'"));
@@ -460,6 +462,7 @@ public class PackageRestoreTests
             last = StagedRestore.Last(b.Options)!;
             Assert.True(last["ok"]!.GetValue<bool>(), last.ToJsonString());
             Assert.Equal("adopt", last.Str("keyPlan"));
+            Assert.False(last["unreadableSecrets"]!.GetValue<bool>());
             Assert.Equal(sourceKey, b.Options.Security.MasterKey);
             Assert.Equal(0, await b.Scalar<long>("select count(*) from core.audit_log_foreign"));
             var secret = await b.Scalar<string>("select value->>'password' from core.settings where key = 'pkg_secret'");
@@ -475,6 +478,42 @@ public class PackageRestoreTests
             File.Delete(export);
             File.Delete(demo);
         }
+    }
+
+    [DbFact]
+    public async Task A_package_that_holds_no_stored_secrets_asks_for_none_under_another_master_key()
+    {
+        // as a demo package: nothing a key opens, so the notice of the restore does not ask for the secrets again
+        var demo = Temp("demo.ravbak");
+        await using (var a = await PackageServer.Start(SecretProtector.NewKey()))
+        {
+            await a.User("src_admin", admin: true);
+            await using (var c = await a.Open())
+                Assert.Equal(0, (await Backups.ProbeSecrets(c, a.Options.Security.MasterKey))!.Value.Samples);
+            await BackupPackage.Write(a.Options, a.Options.Db.Database, a.Options.BlobsDir, demo, "demo", CancellationToken.None);
+        }
+        try
+        {
+            await using var b = await PackageServer.Start();
+            await b.User("dst_admin", admin: true);
+            var admin = await b.Login("dst_admin");
+            var (status, info) = await PackageServer.Upload(admin, demo);
+            Assert.True(status == 200, info?.ToJsonString());
+            Assert.Equal("otherKey", info!["key"]!.Str("situation"));
+            Assert.Equal(202, (await admin.Send(HttpMethod.Post, $"/api/admin/backups/import/{info.Str("id")}/restore",
+                new { confirm = "بازگردانی", password = PackageServer.Password })).Status);
+            await b.Restart();
+            var last = StagedRestore.Last(b.Options)!;
+            Assert.True(last["ok"]!.GetValue<bool>(), last.ToJsonString());
+            Assert.Equal("foreign", last.Str("keyPlan"));
+            Assert.False(last["unreadableSecrets"]!.GetValue<bool>());
+            Assert.Empty(last["warnings"]!.AsArray());
+            Assert.Equal("false", await b.Scalar<string>("select details->>'unreadableSecrets' from core.audit_log where action = 'system.restored'"));
+            // as the Operations page reads it
+            var shown = await (await b.Login("src_admin")).GetJson("/api/admin/backups/restore/last");
+            Assert.False(shown["last"]!["unreadableSecrets"]!.GetValue<bool>());
+        }
+        finally { File.Delete(demo); }
     }
 
     [DbFact]
@@ -690,6 +729,7 @@ public class PackageRestoreTests
             var resumed = StagedRestore.Last(s.Options)!;
             Assert.True(resumed["ok"]!.GetValue<bool>(), resumed.ToJsonString());
             Assert.Equal(before, resumed.Str("before"));
+            Assert.False(resumed["unreadableSecrets"]!.GetValue<bool>()); // asked of the restored database, though this run prepared nothing
             Assert.Equal(2, await Restored());
             Assert.False(StagedRestore.HasPending(s.Options));
             Assert.True(File.Exists(Path.Combine(StagedRestore.DoneFolder(s.Options), Path.GetFileName(staged))));

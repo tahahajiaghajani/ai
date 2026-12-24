@@ -393,6 +393,12 @@ export function RestoringScreen({ restoring, onBack }: { restoring: Restoring; o
 
 const recent = (at?: string | null) => !!at && Date.now() - new Date(at).getTime() < 7 * 24 * 3600 * 1000;
 
+/** Whether the last restore asks for the stored secrets again: a package of another master key whose database holds
+ * secrets the key in use cannot open (the server's `unreadableSecrets`), so not one that holds none (a demo). Not known
+ * (null, or a restore by an earlier version) is taken as so. */
+const asksForSecrets = (last: { keyPlan?: string; unreadableSecrets?: boolean | null }) =>
+  last.keyPlan === "foreign" && last.unreadableSecrets !== false;
+
 /** The last restore from a file (the server keeps it in <data>/restore/last.json, the database being replaced) and one waiting. */
 export function LastRestore() {
   const q = useQuery({ queryKey: ["restore-last"], queryFn: () => api.get<any>("/admin/backups/restore/last") });
@@ -422,7 +428,7 @@ export function LastRestore() {
           title={<>بازگردانی از فایل «<Ltr>{last.fileName}</Ltr>» در {formatJalali(last.at, true)} انجام شد.</>}
           description={(
             <>
-              {last.keyPlan === "foreign" && <div>با کلید اصلی دیگری نوشته شده بود: رمزهای ذخیره‌شده را دوباره وارد کنید.</div>}
+              {asksForSecrets(last) && <div>با کلید اصلی دیگری نوشته شده بود: رمزهای ذخیره‌شده را دوباره وارد کنید.</div>}
               {((last.warnings ?? []) as string[]).map((w) => <div key={w}>{w}</div>)}
               {last.before && <div className="muted">پایگاه دادهٔ پیشین: <Ltr>{last.before}</Ltr></div>}
             </>
