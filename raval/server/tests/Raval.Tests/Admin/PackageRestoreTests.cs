@@ -1,0 +1,570 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json.Nodes;
+using Dapper;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Npgsql;
+using Raval.App;
+using Raval.Core.Access;
+using Raval.Core.Ai;
+using Raval.Core.Audit;
+using Raval.Core.Auth;
+using Raval.Core.Storage;
+using Raval.Core.Security;
+using Raval.Modules.Admin;
+using Raval.Modules.Identity.Directory;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Admin;
+
+/// <summary>Records the stop a restore asks for instead of stopping the test server.</summary>
+public sealed class RecordedRestart(IHostApplicationLifetime lifetime, IServiceProvider services, ILogger<ServerRestart> log)
+    : ServerRestart(lifetime, services, log)
+{
+    public ConcurrentQueue<string> Stops { get; } = new();
+    public override bool Automatic => true;
+    public override void Stop(string reason) => Stops.Enqueue(reason);
+}
+
+/// <summary>
+/// The whole server on a database of its own that is stopped and started again on the same data folder and database —
+/// what a restore from a file does: its start applies the restore waiting (<see cref="StagedRestore"/>).
+/// </summary>
+public sealed class PackageServer : IAsyncDisposable
+{
+    public const string Password = "Test-Pass-12345";
+    public TestDb Database { get; } = new();
+    public RavalOptions Options { get; private set; } = null!;
+    public WebApplication App { get; private set; } = null!;
+    private readonly FakeAiGateway _ai = new();
+    private readonly FakeLdap _ldap = new();
+
+    public static async Task<PackageServer> Start(string? masterKey = null)
+    {
+        var s = new PackageServer();
+        await s.Database.InitializeAsync();
+        var cs = new NpgsqlConnectionStringBuilder(s.Database.ConnectionString);
+        var dataDir = Path.Combine(Path.GetTempPath(), "raval-package-test-" + s.Database.Name);
+        Directory.CreateDirectory(dataDir);
+        s.Options = new RavalOptions
+        {
+            DataDir = dataDir,
+            ConfigFile = Path.Combine(dataDir, "raval.json"),
+            Db = { Host = cs.Host!, Port = cs.Port, Database = cs.Database!, Username = cs.Username!, Password = cs.Password, PgBinDir = TestDb.PgBin },
+            Security = { MasterKey = masterKey ?? SecretProtector.NewKey(), WindowsAuth = false },
+            Server = { HttpPort = 0, HttpsPort = 0 },
+            Ai = { Runtime = "off" },
+        };
+        s.App = s.Build();
+        await s.App.StartAsync();
+        return s;
+    }
+
+    private WebApplication Build() => ServerHost.Build([], Options, s =>
+    {
+        s.RemoveAll<IAiGateway>();
+        s.AddSingleton<IAiGateway>(_ai);
+        s.RemoveAll<ILdapGateway>();
+        s.AddSingleton<ILdapGateway>(_ldap);
+        s.RemoveAll<ServerRestart>();
+        s.AddSingleton<ServerRestart, RecordedRestart>();
+    }, b => b.WebHost.UseTestServer());
+
+    /// <summary>Stops the server and starts it again on the same options (a restore waiting is applied first).</summary>
+    public async Task Restart()
+    {
+        await App.StopAsync();
+        await App.DisposeAsync();
+        App = Build();
+        await App.StartAsync();
+    }
+
+    public RecordedRestart Restarts => (RecordedRestart)App.Services.GetRequiredService<ServerRestart>();
+    public T Get<T>() where T : notnull => App.Services.GetRequiredService<T>();
+
+    /// <summary>A connection of its own (no pool): the database behind the name changes with a restore.</summary>
+    public async Task<NpgsqlConnection> Open(string? database = null)
+    {
+        var cs = new NpgsqlConnectionStringBuilder(Database.ConnectionString) { Pooling = false };
+        if (database is not null) cs.Database = database;
+        var c = new NpgsqlConnection(cs.ConnectionString);
+        await c.OpenAsync();
+        return c;
+    }
+
+    public async Task<T> Scalar<T>(string sql, object? args = null)
+    {
+        await using var c = await Open();
+        return (await c.ExecuteScalarAsync<T>(sql, args))!;
+    }
+
+    public async Task<Guid> User(string username, bool admin = false, params BuiltinLevels.Level[] levels)
+    {
+        var id = Guid.CreateVersion7();
+        await using (var c = await Open())
+        {
+            await c.ExecuteAsync("""
+                insert into iam.users (id, username, display_name, password_hash, is_system_admin, status)
+                values (@id, @username, @username, @h, @admin, 'active')
+                """, new { id, username, h = PasswordHasher.Hash(Password), admin });
+            foreach (var l in admin ? [BuiltinLevels.SystemAdmin, .. levels] : levels)
+                await c.ExecuteAsync("insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values (gen_random_uuid(), @root, 'user', @id, @lvl)",
+                    new { root = WellKnown.SystemSecurable, id, lvl = l.Id });
+        }
+        Get<AccessService>().InvalidatePrincipals();
+        Get<AccessService>().InvalidateSecurables();
+        return id;
+    }
+
+    public async Task<HttpClient> Login(string username)
+    {
+        var c = CookieClient();
+        var r = await c.PostAsJsonAsync("/api/auth/login", new { username, password = Password });
+        if (!r.IsSuccessStatusCode) throw new HttpRequestException($"login failed {(int)r.StatusCode}: {await r.Content.ReadAsStringAsync()}");
+        return c;
+    }
+
+    private readonly ConditionalWeakTable<HttpClient, CookieContainer> _jars = new();
+
+    public HttpClient CookieClient(CookieContainer? cookies = null)
+    {
+        cookies ??= new CookieContainer();
+        var c = new HttpClient(new Jar(cookies) { InnerHandler = App.GetTestServer().CreateHandler() }) { BaseAddress = new Uri("http://localhost") };
+        c.DefaultRequestHeaders.Add("X-Raval-Request", "1");
+        _jars.AddOrUpdate(c, cookies);
+        return c;
+    }
+
+    /// <summary>A client of the server as it runs now with the cookies of <paramref name="old"/> (a client of the server
+    /// before a restart).</summary>
+    public HttpClient Again(HttpClient old) => CookieClient(_jars.TryGetValue(old, out var jar) ? jar : null);
+
+    /// <summary>Uploads a package as the page does (the raw file, its name in the address).</summary>
+    public static async Task<(int Status, JsonNode? Body)> Upload(HttpClient c, string file, string? name = null)
+    {
+        await using var s = File.OpenRead(file);
+        var content = new StreamContent(s);
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        using var r = await c.PostAsync("/api/admin/backups/import?fileName=" + Uri.EscapeDataString(name ?? Path.GetFileName(file)), content);
+        var text = await r.Content.ReadAsStringAsync();
+        return ((int)r.StatusCode, text.Length == 0 ? null : JsonNode.Parse(text));
+    }
+
+    /// <summary>Waits until the sealer has chained every audit row.</summary>
+    public async Task Sealed()
+    {
+        for (var i = 0; i < 300; i++)
+        {
+            if (await Scalar<long>("select count(*) from core.audit_log where seq is null") == 0) return;
+            await Task.Delay(100);
+        }
+        throw new TimeoutException("audit rows were not sealed: " + Get<AuditSealer>().Blocked);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await App.StopAsync();
+            await App.DisposeAsync();
+        }
+        catch (ObjectDisposedException) { }
+        NpgsqlConnection.ClearAllPools();
+        await using (var c = new NpgsqlConnection(TestDb.ServerConnection))
+        {
+            await c.OpenAsync();
+            foreach (var name in await c.QueryAsync<string>("select datname from pg_database where starts_with(datname, @p)", new { p = Database.Name + "__" }))
+                await c.ExecuteAsync($"drop database if exists \"{name}\" with (force)");
+        }
+        await Database.DisposeAsync();
+        try { Directory.Delete(Options.DataDir, true); } catch { }
+    }
+
+    private sealed class Jar(CookieContainer jar) : DelegatingHandler
+    {
+        private readonly CookieContainer _jar = jar;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var header = _jar.GetCookieHeader(request.RequestUri!);
+            if (!string.IsNullOrEmpty(header)) request.Headers.Add("Cookie", header);
+            var response = await base.SendAsync(request, ct);
+            if (response.Headers.TryGetValues("Set-Cookie", out var set))
+                foreach (var s in set) _jar.SetCookies(request.RequestUri!, s);
+            return response;
+        }
+    }
+}
+
+/// <summary>
+/// «خروجی کامل» and «بازگردانی از فایل» end to end (docs/spec/DEMO.md §2): the export job and its download, the upload and
+/// what it is told about the package, the restore asked with the confirmation word and the password and applied when the
+/// server starts again; a package of another master key (its audit rows set aside, or dropped for a demo, and a new chain
+/// that verifies) or with that key's escrow (adopted); and packages with what Raval never makes, refused before anything
+/// is swapped.
+/// </summary>
+public class PackageRestoreTests
+{
+    private static string Temp(string name) => Path.Combine(Path.GetTempPath(), $"raval-pkg-{Guid.NewGuid():N}-{name}");
+
+    [DbFact]
+    public async Task Export_download_upload_and_restore_at_the_next_start()
+    {
+        await using var s = await PackageServer.Start();
+        var adminId = await s.User("pkg_admin", admin: true);
+        var admin = await s.Login("pkg_admin");
+        var blob = await s.Get<BlobStore>().Save(new MemoryStream(Encoding.UTF8.GetBytes("پیوست پیش از خروجی")), "doc.txt", "text/plain", null);
+        await using (var c = await s.Open()) await c.ExecuteAsync("insert into core.settings (key, value) values ('before_export', '{}'::jsonb)");
+
+        // «خروجی کامل»: a job of the person who asked, a row of kind export, the file in the backups folder
+        var queued = await admin.PostJson("/api/admin/backups/export", new { });
+        var job = await WaitJob(s, Guid.Parse(queued.Str("jobId")));
+        Assert.True(job == "done", job);
+        var list = await admin.GetJson("/api/admin/backups");
+        var row = list["items"]!.AsArray().Single(b => b!.Str("kind") == "export")!;
+        Assert.Equal("ok", row.Str("status"));
+        Assert.Matches(@"^raval-export-\d{8}-\d{6}\.ravbak$", row.Str("fileName"));
+        Assert.Equal(1, await s.Scalar<long>("select count(*) from core.notifications where kind = 'backup.export' and user_id = @adminId", new { adminId }));
+        Assert.Equal(1, await s.Scalar<long>("select count(*) from core.audit_log where action = 'backup.export_requested' and actor_id = @adminId", new { adminId }));
+        Assert.Equal(1, await s.Scalar<long>("select count(*) from core.audit_log where action = 'backup.exported'"));
+
+        // «دریافت»: with ranges (a download resumed), audited
+        var id = row.Str("id");
+        using (var partial = new HttpRequestMessage(HttpMethod.Get, $"/api/admin/backups/{id}/download"))
+        {
+            partial.Headers.Range = new RangeHeaderValue(0, 99);
+            using var r = await admin.SendAsync(partial);
+            Assert.Equal(HttpStatusCode.PartialContent, r.StatusCode);
+            Assert.Equal(100, (await r.Content.ReadAsByteArrayAsync()).Length);
+        }
+        var package = Temp("export.ravbak");
+        await File.WriteAllBytesAsync(package, await admin.GetByteArrayAsync($"/api/admin/backups/{id}/download"));
+        try
+        {
+            Assert.True(await s.Scalar<long>("select count(*) from core.audit_log where action = 'backup.downloaded' and actor_id = @adminId", new { adminId }) >= 1);
+            var manifest = BackupPackage.Inspect(package);
+            Assert.Equal("export", manifest.Kind);
+            Assert.Equal(AppInfo.Version, manifest.Version);
+            Assert.Equal(MasterKeyEscrow.KeyIdOf(s.Options.Security.MasterKey), manifest.KeyId);
+            Assert.True(manifest.Counts.Users >= 1);
+            Assert.True(manifest.Blobs.Count >= 1);
+            var sha = await BackupPackage.Sha256(package, CancellationToken.None);
+
+            // written after the export: gone after the restore; the attachment removed from the store comes back
+            await using (var c = await s.Open()) await c.ExecuteAsync("insert into core.settings (key, value) values ('after_export', '{}'::jsonb)");
+            var later = await s.User("after_export_user");
+            File.Delete(Path.Combine(s.Options.BlobsDir, blob.StoragePath));
+
+            // the upload says what the package is
+            var (status, info) = await PackageServer.Upload(admin, package, "از سرور اصلی.ravbak");
+            Assert.True(status == 200, info?.ToJsonString());
+            Assert.Equal("sameKey", info!["key"]!.Str("situation"));
+            Assert.True(info["version"]!["ok"]!.GetValue<bool>());
+            Assert.Equal("password", info.Str("reauth"));
+            Assert.Equal("بازگردانی", info.Str("confirmWord"));
+            Assert.Equal(sha, info.Str("sha256"));
+            Assert.Equal(manifest.Counts.Users, info["manifest"]!["counts"]!["users"]!.GetValue<long>());
+            var importId = info.Str("id");
+
+            // the confirmation word, then the password
+            var noWord = await admin.Send(HttpMethod.Post, $"/api/admin/backups/import/{importId}/restore", new { confirm = "بله", password = PackageServer.Password });
+            Assert.Equal((400, "confirm_required"), (noWord.Status, noWord.Body.Str("code")));
+            var badPassword = await admin.Send(HttpMethod.Post, $"/api/admin/backups/import/{importId}/restore", new { confirm = "بازگردانی", password = "wrong" });
+            Assert.Equal(400, badPassword.Status);
+            Assert.False(StagedRestore.HasPending(s.Options));
+            var asked = await admin.Send(HttpMethod.Post, $"/api/admin/backups/import/{importId}/restore", new { confirm = "بازگردانی", password = PackageServer.Password });
+            Assert.True(asked.Status == 202, asked.Body?.ToJsonString());
+            Assert.True(asked.Body!["restarting"]!.GetValue<bool>());
+            Assert.True(StagedRestore.HasPending(s.Options));
+            Assert.True(await Eventually(() => Task.FromResult(!s.Restarts.Stops.IsEmpty)));
+            Assert.Equal(1, await s.Scalar<long>("select count(*) from core.audit_log where action = 'backup.restore_requested' and actor_id = @adminId", new { adminId }));
+            var waiting = await admin.GetJson("/api/admin/backups/restore/last");
+            Assert.Equal("از سرور اصلی.ravbak", waiting["pending"]!.Str("fileName"));
+
+            // the next start applies it before anything else
+            await s.Restart();
+            var last = StagedRestore.Last(s.Options)!;
+            Assert.True(last["ok"]!.GetValue<bool>(), last.ToJsonString());
+            Assert.Equal("same", last.Str("keyPlan"));
+            Assert.False(StagedRestore.HasPending(s.Options));
+            Assert.Equal(1, await s.Scalar<long>("select count(*) from core.settings where key = 'before_export'"));
+            Assert.Equal(0, await s.Scalar<long>("select count(*) from core.settings where key = 'after_export'"));
+            Assert.Equal(0, await s.Scalar<long>("select count(*) from iam.users where id = @later", new { later }));
+            Assert.True(File.Exists(Path.Combine(s.Options.BlobsDir, blob.StoragePath)));
+            Assert.Equal(0, await s.Scalar<long>("select count(*) from iam.sessions where user_id = @adminId", new { adminId }));
+            Assert.Equal(1, await s.Scalar<long>("""
+                select count(*) from core.audit_log where action = 'system.restored' and actor_id = @adminId and details->>'sha256' = @sha
+                """, new { adminId, sha }));
+            // the database before the restore is kept beside it, the one restored into is gone
+            Assert.Equal(1, await s.Scalar<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = s.Database.Name + "__before_restore_" }));
+            Assert.Equal(0, await s.Scalar<long>("select count(*) from pg_database where datname = @d", new { d = s.Database.Name + "__restore" }));
+            // the export the package was written during does not run again here
+            Assert.Equal(0, await s.Scalar<long>("select count(*) from core.jobs where kind = 'admin.export' and status in ('queued', 'running')"));
+
+            // the sessions of the package are gone: everyone signs in again
+            Assert.Equal(HttpStatusCode.Unauthorized, (await s.Again(admin).GetAsync("/api/auth/me")).StatusCode);
+            var again = await s.Login("pkg_admin");
+            var shown = await again.GetJson("/api/admin/backups/restore/last");
+            Assert.True(shown["last"]!["ok"]!.GetValue<bool>());
+            Assert.Null(shown["pending"]);
+
+            // the chain of the same key goes on and verifies
+            await s.Sealed();
+            var verified = await s.Get<AuditService>().Verify();
+            Assert.True(verified.Ok, verified.Message);
+            Assert.True(verified.Keyed);
+        }
+        finally { File.Delete(package); }
+    }
+
+    [DbFact]
+    public async Task A_package_of_another_master_key_starts_a_new_chain_or_adopts_its_escrowed_key()
+    {
+        var sourceKey = SecretProtector.NewKey();
+        var sourceKeyId = MasterKeyEscrow.KeyIdOf(sourceKey)!;
+        var export = Temp("other.ravbak");
+        var demo = Temp("demo.ravbak");
+        await using (var a = await PackageServer.Start(sourceKey))
+        {
+            await a.User("src_admin", admin: true);
+            await a.Login("src_admin");
+            await using (var c = await a.Open())
+                await c.ExecuteAsync("insert into core.settings (key, value) values ('pkg_secret', jsonb_build_object('password', @p::text))",
+                    new { p = new SecretProtector(a.Options).Protect("smtp-1403") });
+            await a.Sealed();
+            Assert.True((await a.Get<AuditService>().Verify()).Keyed);
+            await BackupPackage.Write(a.Options, a.Options.Db.Database, a.Options.BlobsDir, export, "export", CancellationToken.None);
+            await BackupPackage.Write(a.Options, a.Options.Db.Database, a.Options.BlobsDir, demo, "demo", CancellationToken.None);
+        }
+        try
+        {
+            await using var b = await PackageServer.Start();
+            Assert.NotEqual(sourceKey, b.Options.Security.MasterKey);
+            await b.User("dst_admin", admin: true);
+            await b.Sealed();
+
+            // without the key's escrow: the package's audit rows are kept apart and a new keyed chain starts
+            var admin = await b.Login("dst_admin");
+            var (status, info) = await PackageServer.Upload(admin, export);
+            Assert.True(status == 200, info?.ToJsonString());
+            Assert.Equal("otherKey", info!["key"]!.Str("situation"));
+            Assert.Equal(sourceKeyId, info["key"]!.Str("packageKeyId"));
+            Assert.Equal(202, (await admin.Send(HttpMethod.Post, $"/api/admin/backups/import/{info.Str("id")}/restore",
+                new { confirm = "بازگردانی", password = PackageServer.Password })).Status);
+            await b.Restart();
+            var last = StagedRestore.Last(b.Options)!;
+            Assert.True(last["ok"]!.GetValue<bool>(), last.ToJsonString());
+            Assert.Equal("foreign", last.Str("keyPlan"));
+            Assert.True(await b.Scalar<long>("select count(*) from core.audit_log_foreign where kind = 'event' and source_key_id = @sourceKeyId", new { sourceKeyId }) > 0);
+            Assert.Equal(1, await b.Scalar<long>("select count(*) from core.audit_log_foreign where kind = 'anchor' and row->>'kind' = 'switch'"));
+            Assert.Equal(0, await b.Scalar<long>("select count(*) from core.audit_log where action = 'auth.login' and actor_name = 'src_admin'"));
+            Assert.Equal(0, await b.Scalar<long>("select count(*) from iam.users where username = 'dst_admin'"));
+            await b.Sealed();
+            var verified = await b.Get<AuditService>().Verify();
+            Assert.True(verified.Ok, verified.Message);
+            Assert.True(verified.Keyed);
+            // the rows kept apart cannot be changed either
+            await Assert.ThrowsAsync<PostgresException>(async () =>
+            {
+                await using var c = await b.Open();
+                await c.ExecuteAsync("delete from core.audit_log_foreign");
+            });
+
+            // a demo package's rows are dropped
+            admin = await b.Login("src_admin");
+            (status, info) = await PackageServer.Upload(admin, demo);
+            Assert.True(status == 200, info?.ToJsonString());
+            Assert.Equal("demo", info!["manifest"]!.Str("kind"));
+            Assert.Equal(202, (await admin.Send(HttpMethod.Post, $"/api/admin/backups/import/{info.Str("id")}/restore",
+                new { confirm = "بازگردانی", password = PackageServer.Password })).Status);
+            await b.Restart();
+            Assert.True(StagedRestore.Last(b.Options)!["ok"]!.GetValue<bool>());
+            Assert.Equal(0, await b.Scalar<long>("select count(*) from core.audit_log_foreign"));
+            await b.Sealed();
+            Assert.True((await b.Get<AuditService>().Verify()).Ok);
+
+            // with the escrow of the package's key: the key is adopted, the package's own chain and secrets read again
+            var escrow = MasterKeyEscrow.ToText(MasterKeyEscrow.Create(sourceKey, "a long passphrase 1403", Guid.NewGuid(), "web", "گاوصندوق", "test", DateTime.UtcNow));
+            admin = await b.Login("src_admin");
+            (status, info) = await PackageServer.Upload(admin, export);
+            Assert.True(status == 200, info?.ToJsonString());
+            var wrong = await admin.Send(HttpMethod.Post, $"/api/admin/backups/import/{info!.Str("id")}/restore",
+                new { confirm = "بازگردانی", password = PackageServer.Password, escrow, passphrase = "another passphrase 1404" });
+            Assert.Equal(400, wrong.Status);
+            Assert.StartsWith("escrow_", wrong.Body.Str("code"));
+            Assert.Equal(202, (await admin.Send(HttpMethod.Post, $"/api/admin/backups/import/{info.Str("id")}/restore",
+                new { confirm = "بازگردانی", password = PackageServer.Password, escrow, passphrase = "a long passphrase 1403" })).Status);
+            var pending = StagedRestore.Pending(b.Options)!;
+            Assert.Equal("adopt", pending.Plan);
+            Assert.DoesNotContain(sourceKey, File.ReadAllText(StagedRestore.PendingFile(b.Options))); // kept encrypted
+            await b.Restart();
+            last = StagedRestore.Last(b.Options)!;
+            Assert.True(last["ok"]!.GetValue<bool>(), last.ToJsonString());
+            Assert.Equal("adopt", last.Str("keyPlan"));
+            Assert.Equal(sourceKey, b.Options.Security.MasterKey);
+            Assert.Equal(0, await b.Scalar<long>("select count(*) from core.audit_log_foreign"));
+            var secret = await b.Scalar<string>("select value->>'password' from core.settings where key = 'pkg_secret'");
+            Assert.Equal("smtp-1403", new SecretProtector(b.Options).Unprotect(secret));
+            Assert.True(await b.Scalar<long>("select count(*) from core.key_escrows where key_id = @sourceKeyId and verified_at is not null", new { sourceKeyId }) >= 1);
+            await b.Sealed();
+            verified = await b.Get<AuditService>().Verify();
+            Assert.True(verified.Ok, verified.Message);
+            Assert.True(verified.Keyed);
+        }
+        finally
+        {
+            File.Delete(export);
+            File.Delete(demo);
+        }
+    }
+
+    [DbFact]
+    public async Task A_package_with_an_event_trigger_a_foreign_server_or_an_untrusted_function_is_refused_before_anything_is_swapped()
+    {
+        var key = SecretProtector.NewKey();
+        var packages = new List<(string File, string Expected)>();
+        await using (var a = await PackageServer.Start(key))
+        {
+            async Task Package(string setup, string teardown, string expected)
+            {
+                var file = Temp(packages.Count + ".ravbak");
+                await using (var c = await a.Open()) await c.ExecuteAsync(setup);
+                await BackupPackage.Write(a.Options, a.Options.Db.Database, a.Options.BlobsDir, file, "export", CancellationToken.None);
+                await using (var c = await a.Open()) await c.ExecuteAsync(teardown);
+                packages.Add((file, expected));
+            }
+            await Package("""
+                create function core.t_ddl() returns event_trigger language plpgsql as $$ begin end $$;
+                create event trigger t_grab on ddl_command_start execute function core.t_ddl();
+                """, "drop event trigger t_grab; drop function core.t_ddl();", "تریگر رویداد");
+            await Package("""
+                create extension if not exists postgres_fdw;
+                create server t_elsewhere foreign data wrapper postgres_fdw options (host '127.0.0.1', dbname 'postgres');
+                """, "drop server t_elsewhere; drop extension postgres_fdw;", "سرور خارجی");
+            await Package("create function core.t_inc(integer) returns integer language internal immutable strict as 'int4inc';",
+                "drop function core.t_inc(integer);", "internal");
+        }
+        await using var b = await PackageServer.Start(key);
+        var adminId = await b.User("dst_admin", admin: true);
+        await using (var c = await b.Open()) await c.ExecuteAsync("insert into core.settings (key, value) values ('live_marker', '{}'::jsonb)");
+        try
+        {
+            foreach (var (file, expected) in packages)
+            {
+                // staged as the page stages it (the package among the uploads, the request for the next start)
+                Directory.CreateDirectory(StagedRestore.IncomingFolder(b.Options));
+                var id = Guid.NewGuid();
+                var staged = Path.Combine(StagedRestore.IncomingFolder(b.Options), $"{id:N}.ravbak");
+                File.Copy(file, staged);
+                var sha = await BackupPackage.Sha256(staged, CancellationToken.None);
+                var keyId = MasterKeyEscrow.KeyIdOf(key);
+                StagedRestore.Request(b.Options, new RestoreRequest(id, staged, Path.GetFileName(file), sha, DateTime.UtcNow,
+                    new RestorePerson(adminId, "dst_admin", "dst_admin"), "same", keyId, keyId, "the same key"));
+
+                var outcome = (await StagedRestore.ApplyPending(b.Options))!;
+                Assert.False(outcome["ok"]!.GetValue<bool>(), outcome.ToJsonString());
+                Assert.Contains(expected, outcome.Str("error"));
+                Assert.Contains("چیزی جایگزین نشد", outcome.Str("error"));
+                Assert.False(StagedRestore.HasPending(b.Options));
+                // the live database is the one from before, nothing was made beside it
+                Assert.Equal(1, await b.Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
+                Assert.Equal(0, await b.Scalar<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = b.Database.Name + "__" }));
+                Assert.Equal(0, await b.Scalar<long>("select count(*) from pg_event_trigger"));
+                Assert.Equal(outcome.Str("error"), StagedRestore.Last(b.Options)!.Str("error"));
+                Assert.True(await b.Scalar<long>("select count(*) from core.audit_log where action = 'system.restore_failed' and details->>'sha256' = @sha", new { sha }) == 1);
+            }
+            // the page shows the last refusal
+            var admin = await b.Login("dst_admin");
+            var shown = await admin.GetJson("/api/admin/backups/restore/last");
+            Assert.False(shown["last"]!["ok"]!.GetValue<bool>());
+            Assert.Contains("internal", shown["last"]!.Str("error"));
+        }
+        finally
+        {
+            foreach (var (file, _) in packages) File.Delete(file);
+        }
+    }
+
+    [DbFact]
+    public async Task A_package_of_a_newer_version_is_refused_at_the_upload()
+    {
+        await using var s = await PackageServer.Start();
+        await s.User("ver_admin", admin: true);
+        var admin = await s.Login("ver_admin");
+        var package = Temp("newer.ravbak");
+        var newer = Temp("newer2.ravbak");
+        try
+        {
+            await BackupPackage.Write(s.Options, s.Options.Db.Database, s.Options.BlobsDir, package, "export", CancellationToken.None);
+            // the same package, its manifest naming a version this server does not have yet
+            using (var from = System.IO.Compression.ZipFile.OpenRead(package))
+            using (var to = System.IO.Compression.ZipFile.Open(newer, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                foreach (var e in from.Entries)
+                {
+                    var n = to.CreateEntry(e.FullName, System.IO.Compression.CompressionLevel.NoCompression);
+                    await using var w = n.Open();
+                    await using var r = e.Open();
+                    if (e.FullName == "manifest.json")
+                    {
+                        var m = JsonNode.Parse(r)!.AsObject();
+                        m["version"] = "99.0.0";
+                        await w.WriteAsync(Encoding.UTF8.GetBytes(m.ToJsonString()));
+                    }
+                    else await r.CopyToAsync(w);
+                }
+            }
+            var (status, body) = await PackageServer.Upload(admin, newer);
+            Assert.Equal((400, "newer_version"), (status, body.Str("code")));
+            Assert.Contains("99.0.0", body.Str("title"));
+            // nothing of it is kept
+            Assert.Empty(Directory.EnumerateFiles(StagedRestore.IncomingFolder(s.Options)));
+
+            // what is not a package is refused, and an upload past the setting's size too
+            File.WriteAllText(package + ".txt", "not a package");
+            Assert.Equal(400, (await PackageServer.Upload(admin, package + ".txt", "x.ravbak")).Status);
+            Assert.Equal(400, (await PackageServer.Upload(admin, package, "x.zip")).Status);
+            Assert.Empty(Directory.EnumerateFiles(StagedRestore.IncomingFolder(s.Options)));
+        }
+        finally
+        {
+            File.Delete(package);
+            File.Delete(package + ".txt");
+            File.Delete(newer);
+        }
+    }
+
+    private static async Task<string> WaitJob(PackageServer s, Guid id)
+    {
+        for (var i = 0; i < 1200; i++)
+        {
+            await using (var c = await s.Open())
+            {
+                var job = await c.QueryFirstOrDefaultAsync<(string Status, string? Error)>("select status, last_error from core.jobs where id = @id", new { id });
+                if (job.Status is "done") return job.Status;
+                if (job.Status is "failed" or "dead" or "cancelled") return $"{job.Status}: {job.Error}";
+            }
+            await Task.Delay(100);
+        }
+        return "timeout";
+    }
+
+    private static async Task<bool> Eventually(Func<Task<bool>> check, int seconds = 10)
+    {
+        for (var i = 0; i < seconds * 10; i++)
+        {
+            if (await check()) return true;
+            await Task.Delay(100);
+        }
+        return false;
+    }
+}

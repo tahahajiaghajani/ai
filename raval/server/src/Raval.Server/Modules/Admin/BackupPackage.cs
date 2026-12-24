@@ -65,9 +65,9 @@ public static class BackupPackage
     public static readonly IReadOnlyList<string> Kinds = ["export", "demo", "backup"];
 
     /// <summary>Entries a package may have (the dump, the manifest and the attachment files).</summary>
-    internal static long MaxEntries { get; set; } = 5_000_000;
+    internal const long MaxEntries = 5_000_000;
     /// <summary>The most a package may unpack to (bytes), whatever its size.</summary>
-    internal static long MaxTotalBytes { get; set; } = 4L << 40;
+    internal const long MaxTotalBytes = 4L << 40;
     /// <summary>A larger manifest is not one of ours.</summary>
     internal const int MaxManifestBytes = 1 << 20;
     /// <summary>Uncompressed bytes per compressed byte an entry may claim (the dump and the files are stored, the
@@ -271,12 +271,12 @@ public static class BackupPackage
     }
 
     /// <summary>Every entry's name, size and ratio, then the manifest and what it says against the entries.</summary>
-    internal static Layout Check(ZipArchive zip, long fileLength)
+    internal static Layout Check(ZipArchive zip, long fileLength, long maxEntries = MaxEntries, long maxTotalBytes = MaxTotalBytes)
     {
         IReadOnlyCollection<ZipArchiveEntry> entries;
         try { entries = zip.Entries; }
         catch (InvalidDataException) { throw Damaged("فهرست درون فایل خوانده نشد."); }
-        if (entries.Count > MaxEntries) throw Damaged("شمار فایل‌های درون آن از اندازه بیرون است.");
+        if (entries.Count > maxEntries) throw Damaged("شمار فایل‌های درون آن از اندازه بیرون است.");
         var seen = new HashSet<string>(StringComparer.Ordinal);
         ZipArchiveEntry? manifestEntry = null, dump = null;
         var blobs = new List<(string, ZipArchiveEntry)>();
@@ -295,7 +295,7 @@ public static class BackupPackage
             if (length < 0 || compressed < 0) throw Damaged("اندازهٔ فایلی درون آن درست نیست.");
             if (length > 1 << 20 && length / Math.Max(compressed, 1) > MaxRatio) throw Damaged("فایلی درون آن بیش از اندازه فشرده شده است.");
             total += length;
-            if (total > MaxTotalBytes || total > Math.Max(fileLength, 1) * (long)MaxRatio) throw Damaged("حجم بازشدهٔ آن از اندازه بیرون است.");
+            if (total > maxTotalBytes || total > Math.Max(fileLength, 1) * (long)MaxRatio) throw Damaged("حجم بازشدهٔ آن از اندازه بیرون است.");
         }
         if (manifestEntry is null) throw Damaged("manifest.json ندارد.");
         if (dump is null) throw Damaged("نسخهٔ پایگاه داده (database.dump) ندارد.");

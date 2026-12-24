@@ -1,0 +1,79 @@
+using Npgsql;
+using Raval.Core.Data;
+using Raval.Core.Http;
+using Raval.Core.Persian;
+using Raval.Core.Security;
+using Raval.Modules.Admin;
+
+namespace Raval.App.Install;
+
+/// <summary>`raval export`: the whole server in one package (<see cref="BackupPackage"/>), as «خروجی کامل» of the
+/// Operations page writes it, while the server runs.</summary>
+internal static class ExportCommand
+{
+    public const string Usage = """
+        raval export [--out FILE] [--data-dir DIR] [--pg-bin DIR]
+          Writes the whole server into one package (default <data>\backups\raval-export-<date>-<time>.ravbak): the
+          database (pg_dump, one consistent snapshot; the server keeps running), the attachment files and a manifest.
+          It holds all the data: keep it as safe as the server. It holds no master key: elsewhere `raval restore
+          FILE.ravbak --key-file` (or «بازگردانی از فایل» on the Operations page, with the key's escrow) reads its
+          stored secrets.
+        """;
+
+    public static async Task<int> Run(string[] args)
+    {
+        if (Cli.Flag(args, "--help")) { Console.WriteLine(Usage); return 0; }
+        var names = InstallNames.Current;
+        var dataDir = InstallPaths.ResolveDataDir(args, names);
+        var o = RavalConfig.Load(dataDir);
+        if (!File.Exists(o.ConfigFile)) { Console.Error.WriteLine($"error: {o.ConfigFile} not found (is Raval installed? give --data-dir)"); return 1; }
+        if (Cli.Option(args, "--pg-bin") is { Length: > 0 } bin) o.Db.PgBinDir = InstallPaths.Normalize(bin);
+        var outFile = Cli.Option(args, "--out") is { Length: > 0 } f ? InstallPaths.Normalize(f) : Path.Combine(o.BackupsDir, ExportService.FileName(DateTime.UtcNow));
+        if (!outFile.EndsWith(BackupPackage.Extension, StringComparison.OrdinalIgnoreCase)) outFile += BackupPackage.Extension;
+        if (File.Exists(outFile)) { Console.Error.WriteLine($"error: {outFile} exists"); return 2; }
+        using var log = Backups.OpenLog(dataDir, "export", $"raval export {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}");
+        try
+        {
+            log.Step($"export into {outFile}");
+            Directory.CreateDirectory(Path.GetDirectoryName(outFile)!);
+            var m = await BackupPackage.Write(o, o.Db.Database, o.BlobsDir, outFile, ExportService.Kind, CancellationToken.None);
+            var size = new FileInfo(outFile).Length;
+            log.Info($"{m.Counts.Users} people, {m.Counts.Forms} forms, {m.Counts.Processes} processes, {m.Counts.Records} records, " +
+                     $"{m.Counts.Documents} documents; {m.Blobs.Count} attachment files ({ModelFiles.FormatSize(m.Blobs.Bytes)})" +
+                     (m.Blobs.Missing > 0 ? $", {m.Blobs.Missing} missing from the store" : ""));
+            await Audit(o, outFile, size, m, log);
+            log.Step($"package written: {outFile} ({ModelFiles.FormatSize(size)})");
+            if (m.KeyId is { } keyId)
+                log.Info($"the package holds no master key: on other hardware its restore needs the escrow of master key {keyId} (raval key export)");
+            Console.WriteLine(outFile);
+            return 0;
+        }
+        catch (Exception e)
+        {
+            log.Error("EXPORT FAILED: " + (e is SetupException or InvalidOperationException ? e.Message : e.ToString()));
+            BackupPackage.TryDelete(outFile);
+            return 1;
+        }
+    }
+
+    /// <summary>Taking everything away is audited as the page's export is (the sealer chains the row).</summary>
+    private static async Task Audit(RavalOptions o, string file, long size, PackageManifest m, InstallLog log)
+    {
+        try
+        {
+            await using var c = new NpgsqlConnection(PgServer.ConnectionString(o.Db.Host, o.Db.Port, o.Db.Database, o.Db.Username, o.Db.Password ?? ""));
+            await c.OpenAsync();
+            await using var cmd = new NpgsqlCommand("""
+                insert into core.audit_log (actor_name, action, object_type, object_id, details)
+                values ('raval export', 'backup.exported', 'backup', @id, @details::jsonb)
+                """, c);
+            cmd.Parameters.AddWithValue("id", Uuid7.New().ToString());
+            cmd.Parameters.AddWithValue("details", System.Text.Json.JsonSerializer.Serialize(new
+            {
+                file, size, blobs = m.Blobs.Count, missing = m.Blobs.Missing, keyId = m.KeyId, machine = Environment.MachineName, cli = true,
+            }, Json.Options));
+            await cmd.ExecuteNonQueryAsync();
+        }
+        catch (Exception e) when (e is NpgsqlException or InvalidOperationException) { log.Warn($"the export was not audited: {e.Message}"); }
+    }
+}

@@ -154,6 +154,7 @@ public static partial class StagedRestore
                     };
                     rlog.Error("RESTORE REFUSED: " + message + (e is RestoreRefusedException or ApiException ? "" : Environment.NewLine + e));
                     await run.DropRestoreDatabase();
+                    await run.GiveBack();
                     await run.AuditFailure(message);
                     rlog.Info("the database in use was kept");
                     return WriteLast(options, Failure(request, message, rlog.FilePath));
@@ -240,6 +241,8 @@ public static partial class StagedRestore
         private long _foreignRows;
         private (int Files, long Bytes) _blobs;
         private readonly List<string> _warnings = [];
+        private bool _adminIsSuper;
+        private string[] _extensions = [];
 
         private (string User, string Password) Admin()
         {
@@ -305,8 +308,9 @@ public static partial class StagedRestore
             await using (var c = new NpgsqlConnection(AdminCs("postgres")))
             {
                 await c.OpenAsync(ct);
-                var can = await c.ExecuteScalarAsync<bool>("select rolsuper or rolcreatedb from pg_roles where rolname = current_user");
-                if (!can)
+                var (super, createdb) = await c.QuerySingleAsync<(bool, bool)>("select rolsuper, rolcreatedb from pg_roles where rolname = current_user");
+                _adminIsSuper = super;
+                if (!super && !createdb)
                     throw new RestoreRefusedException("حساب پایگاه دادهٔ raval.json اجازهٔ ساختن پایگاه داده ندارد؛ حساب مدیر PostgreSQL (db.adminUsername) را در raval.json بدهید.");
                 if (!await c.ExecuteScalarAsync<bool>("select exists(select 1 from pg_database where datname = @d)", new { d = _live }))
                     throw new RestoreRefusedException($"پایگاه دادهٔ {_live} پیدا نشد.");
@@ -342,6 +346,7 @@ public static partial class StagedRestore
                 await c.OpenAsync(ct);
                 extensions = (await c.QueryAsync<string>("select extname from pg_extension where extname <> 'plpgsql' order by extname")).ToArray();
             }
+            _extensions = extensions;
             await using (var c = new NpgsqlConnection(AdminCs("postgres")))
             {
                 await c.OpenAsync(ct);
@@ -362,18 +367,51 @@ public static partial class StagedRestore
             }
 
             log.Step("pg_restore as the application's account");
+            // the application's account owns the live database: an entry of the package could drop or change it while it
+            // runs as that account, so the database is lent to the superuser meanwhile; and the account may change its
+            // own password and settings, which are compared afterwards (and put back)
+            RestoreToc.RoleState role;
+            string? liveBefore;
+            await using (var c = new NpgsqlConnection(AdminCs("postgres")))
+            {
+                await c.OpenAsync(ct);
+                role = await RestoreToc.Role(c, options.Db.Username, _adminIsSuper, ct);
+                liveBefore = await RestoreToc.DatabaseState(c, _live, ct);
+                if (_adminIsSuper && !string.Equals(Admin().User, options.Db.Username, StringComparison.Ordinal))
+                {
+                    await c.ExecuteAsync($"alter database {Ident(_live)} owner to current_user");
+                    log.Info($"{_live} is owned by the superuser while pg_restore runs");
+                }
+                else log.Warn($"{_live} stays owned by the account pg_restore runs as (raval.json names no other superuser)");
+            }
             var jobs = Math.Clamp(Environment.ProcessorCount / 2, 1, 4).ToString(CultureInfo.InvariantCulture);
-            await PgTools.Run(PgTools.Path(options, "pg_restore"),
-                ["--host", options.Db.Host, "--port", options.Db.Port.ToString(CultureInfo.InvariantCulture), "--username", options.Db.Username,
-                 "--dbname", RestoreDb, "--no-password", "--no-owner", "--no-acl", "--role=" + options.Db.Username, "--exit-on-error",
-                 "--jobs", jobs, "--use-list", list, dump],
-                options.Db.Password, "raval-restore", ct);
+            try
+            {
+                await PgTools.Run(PgTools.Path(options, "pg_restore"),
+                    ["--host", options.Db.Host, "--port", options.Db.Port.ToString(CultureInfo.InvariantCulture), "--username", options.Db.Username,
+                     "--dbname", RestoreDb, "--no-password", "--no-owner", "--no-acl", "--role=" + options.Db.Username, "--exit-on-error",
+                     "--jobs", jobs, "--use-list", list, dump],
+                    options.Db.Password, "raval-restore", ct);
+            }
+            finally
+            {
+                await GiveBack();
+            }
 
             log.Step("checking the restored catalog");
+            await using (var c = new NpgsqlConnection(AdminCs("postgres")))
+            {
+                await c.OpenAsync(ct);
+                var found = await RestoreToc.RoleChanges(c, role, ct);
+                if (found.Count > 0) log.Error("the package changed the application's account (put back): " + string.Join(", ", found));
+                found.AddRange(await RestoreToc.DatabaseProblems(c, RestoreDb, options.Db.Username, ct));
+                if (await RestoreToc.DatabaseState(c, _live, ct) != liveBefore) found.Add($"database {_live} changed");
+                if (found.Count > 0) throw new RestoreRefusedException("بسته پایگاه داده یا حساب برنامه را تغییر داد و پذیرفته نشد: " + string.Join("، ", found.Take(5)) + ". چیزی جایگزین نشد.");
+            }
             await using (var c = new NpgsqlConnection(AdminCs(RestoreDb)))
             {
                 await c.OpenAsync(ct);
-                var found = await RestoreToc.CatalogProblems(c, schemas, ct);
+                var found = await RestoreToc.CatalogProblems(c, schemas, _extensions, ct);
                 if (found.Count > 0) throw new RestoreRefusedException("بسته چیزهایی دارد که روال نمی‌سازد: " + string.Join("، ", found.Take(5)) + ". چیزی جایگزین نشد.");
             }
 
@@ -406,6 +444,18 @@ public static partial class StagedRestore
                 }
                 var sessions = await c.ExecuteAsync("delete from iam.sessions");
                 log.Info($"{sessions} sessions of the package removed");
+                // the package was written while its own export ran (and perhaps a backup): those rows and jobs would run
+                // again here, on another server, and their files are not here
+                var stopped = await c.ExecuteAsync("""
+                    update core.jobs set status = 'cancelled', finished_at = now(), locked_by = null, locked_until = null,
+                           last_error = 'در بستهٔ بازگردانده‌شده در جریان بود؛ دوباره اجرا نمی‌شود.'
+                    where (kind = 'admin.export' and status in ('queued', 'running')) or (kind = 'admin.backup' and status = 'running')
+                    """);
+                await c.ExecuteAsync("""
+                    update core.backups set status = 'failed', finished_at = now(), error = 'در بستهٔ بازگردانده‌شده در جریان بود.'
+                    where status = 'running'
+                    """);
+                if (stopped > 0) log.Info($"{stopped} export or backup job(s) the package was written during were cancelled");
                 var keyId = MasterKeyEscrow.KeyIdOf(r.Plan == "adopt" ? _adoptKey : options.Security.MasterKey) ?? "(none)";
                 var probe = await Backups.ProbeSecrets(c, r.Plan == "adopt" ? _adoptKey : options.Security.MasterKey);
                 if (probe is { Samples: > 0 } p)
@@ -648,6 +698,33 @@ public static partial class StagedRestore
         }
 
         // ------------------------------------------------------------------ failure
+
+        /// <summary>The live database back to the application's account (it was lent to the superuser while pg_restore ran;
+        /// as setup leaves it, so also after a run cut off).</summary>
+        public async Task GiveBack()
+        {
+            try
+            {
+                var (user, _) = Admin();
+                if (string.Equals(user, options.Db.Username, StringComparison.Ordinal)) return;
+                await using var c = new NpgsqlConnection(AdminCs("postgres"));
+                await c.OpenAsync();
+                if (!await c.ExecuteScalarAsync<bool>("select rolsuper from pg_roles where rolname = current_user")) return;
+                await c.ExecuteAsync($"""
+                    do $$ begin
+                      if exists (select 1 from pg_database where datname = {Literal(_live)} and pg_get_userbyid(datdba) <> {Literal(options.Db.Username)}) then
+                        execute format('alter database %I owner to %I', {Literal(_live)}, {Literal(options.Db.Username)});
+                      end if;
+                    end $$
+                    """);
+            }
+            catch (Exception e) when (e is NpgsqlException or InvalidOperationException or SetupException)
+            {
+                log.Warn($"{_live} was not given back to {options.Db.Username}: {e.Message} (alter database {_live} owner to {options.Db.Username})");
+            }
+        }
+
+        private static string Literal(string s) => "'" + s.Replace("'", "''") + "'";
 
         public async Task DropRestoreDatabase()
         {

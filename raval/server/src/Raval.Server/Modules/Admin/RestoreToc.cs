@@ -187,7 +187,8 @@ internal static partial class RestoreToc
     }
 
     /// <summary>What the restored database must not have, named (checked in its catalog, whatever the entries said).</summary>
-    internal static async Task<List<string>> CatalogProblems(NpgsqlConnection c, IReadOnlySet<string> schemas, CancellationToken ct) =>
+    internal static async Task<List<string>> CatalogProblems(NpgsqlConnection c, IReadOnlySet<string> schemas, IReadOnlyCollection<string> extensions,
+        CancellationToken ct) =>
         (await c.QueryAsync<string>(new CommandDefinition("""
             select 'event trigger ' || evtname from pg_event_trigger
             union all select 'foreign data wrapper ' || fdwname from pg_foreign_data_wrapper
@@ -196,12 +197,89 @@ internal static partial class RestoreToc
             union all select 'publication ' || pubname from pg_publication
             union all select 'subscription ' || subname from pg_subscription where subdbid = (select oid from pg_database where datname = current_database())
             union all select 'language ' || lanname from pg_language where lanname not in ('internal', 'c', 'sql', 'plpgsql')
+            union all select 'extension ' || extname from pg_extension where extname <> 'plpgsql' and extname <> all(@extensions)
             union all select 'schema ' || nspname from pg_namespace
               where nspname !~ '^pg_' and nspname not in ('information_schema', 'public') and nspname <> all(@schemas)
             union all select 'function ' || n.nspname || '.' || p.proname || ' (' || l.lanname || ')'
               from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang
               where n.nspname not in ('pg_catalog', 'information_schema') and l.lanname not in ('sql', 'plpgsql')
                 and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+            union all select 'function public.' || p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+              where n.nspname = 'public' and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+            union all select 'object public.' || r.relname from pg_class r join pg_namespace n on n.oid = r.relnamespace
+              where n.nspname = 'public' and not exists (select 1 from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = r.oid and d.deptype = 'e')
             union all select 'rule ' || rulename from pg_rules where schemaname not in ('pg_catalog', 'information_schema')
-            """, new { schemas = schemas.ToArray() }, cancellationToken: ct))).ToList();
+            """, new { schemas = schemas.ToArray(), extensions = extensions.ToArray() }, cancellationToken: ct))).ToList();
+
+    /// <summary>What the restore may have changed in the database it went into (as its owner): settings of its own, a
+    /// connection limit, another owner. The database becomes the live one, so it must be as it was created.</summary>
+    internal static async Task<List<string>> DatabaseProblems(NpgsqlConnection admin, string database, string owner, CancellationToken ct) =>
+        (await admin.QueryAsync<string>(new CommandDefinition("""
+            select 'database setting ' || array_to_string(s.setconfig, ', ') from pg_db_role_setting s join pg_database d on d.oid = s.setdatabase where d.datname = @database
+            union all select 'database ' || datname || ' refuses connections' from pg_database where datname = @database and (not datallowconn or datconnlimit <> -1)
+            union all select 'database ' || datname || ' owned by ' || pg_get_userbyid(datdba) from pg_database where datname = @database and pg_get_userbyid(datdba) <> @owner
+            union all select 'database ' || @database || ' is gone' where not exists (select 1 from pg_database where datname = @database)
+            """, new { database, owner }, cancellationToken: ct))).ToList();
+
+    /// <summary>A database's settings, connection switches and owner in one text, to tell whether they changed (null: none
+    /// of that name).</summary>
+    internal static async Task<string?> DatabaseState(NpgsqlConnection admin, string database, CancellationToken ct) =>
+        await admin.ExecuteScalarAsync<string?>(new CommandDefinition("""
+            select coalesce((select string_agg(s.setrole::text || '=' || array_to_string(s.setconfig, ','), ';' order by s.setrole)
+                             from pg_db_role_setting s where s.setdatabase = d.oid), '')
+                   || '|' || datallowconn::text || '|' || datconnlimit::text || '|' || pg_get_userbyid(datdba)
+            from pg_database d where datname = @database
+            """, new { database }, cancellationToken: ct));
+
+    /// <summary>The application's account as it was before pg_restore ran as it: a role may change its own password and its
+    /// own settings, which the restore must not.</summary>
+    internal sealed record RoleState(string Role, string? Password, bool PasswordRead, string[] Settings);
+
+    /// <summary>Reads the role (its password only as a superuser: pg_authid).</summary>
+    internal static async Task<RoleState> Role(NpgsqlConnection admin, string role, bool superuser, CancellationToken ct)
+    {
+        string? password = null;
+        if (superuser)
+            password = await admin.ExecuteScalarAsync<string?>(new CommandDefinition("select rolpassword from pg_authid where rolname = @role", new { role }, cancellationToken: ct));
+        var settings = (await admin.QueryAsync<string>(new CommandDefinition("""
+            select coalesce(d.datname, '*') || ':' || array_to_string(s.setconfig, chr(31))
+            from pg_db_role_setting s left join pg_database d on d.oid = s.setdatabase
+            where s.setrole = (select oid from pg_roles where rolname = @role) order by 1
+            """, new { role }, cancellationToken: ct))).ToArray();
+        return new RoleState(role, password, superuser, settings);
+    }
+
+    /// <summary>What changed in the role since <paramref name="before"/>, put back as it was (its password, its settings);
+    /// empty when nothing did.</summary>
+    internal static async Task<List<string>> RoleChanges(NpgsqlConnection admin, RoleState before, CancellationToken ct)
+    {
+        var now = await Role(admin, before.Role, before.PasswordRead, ct);
+        var changes = new List<string>();
+        var role = "\"" + before.Role.Replace("\"", "\"\"") + "\"";
+        if (before.PasswordRead && now.Password != before.Password)
+        {
+            changes.Add($"password of {before.Role}");
+            // a stored verifier (SCRAM or MD5) given as the password is kept as it is
+            await admin.ExecuteAsync(new CommandDefinition(before.Password is null ? $"alter role {role} password null"
+                : $"alter role {role} password '{before.Password.Replace("'", "''")}'", cancellationToken: ct));
+        }
+        if (!now.Settings.SequenceEqual(before.Settings))
+        {
+            changes.Add($"settings of {before.Role}");
+            var oid = await admin.ExecuteScalarAsync<uint>(new CommandDefinition("select oid from pg_roles where rolname = @r", new { r = before.Role }, cancellationToken: ct));
+            await using var tx = await admin.BeginTransactionAsync(ct);
+            await admin.ExecuteAsync(new CommandDefinition("delete from pg_db_role_setting where setrole = @oid", new { oid }, tx, cancellationToken: ct));
+            foreach (var row in before.Settings)
+            {
+                var colon = row.IndexOf(':');
+                var db = row[..colon];
+                await admin.ExecuteAsync(new CommandDefinition("""
+                    insert into pg_db_role_setting (setdatabase, setrole, setconfig)
+                    values (case when @db = '*' then 0::oid else (select oid from pg_database where datname = @db) end, @oid, string_to_array(@config, chr(31)))
+                    """, new { db, oid, config = row[(colon + 1)..] }, tx, cancellationToken: ct));
+            }
+            await tx.CommitAsync(ct);
+        }
+        return changes;
+    }
 }
