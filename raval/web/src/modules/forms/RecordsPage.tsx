@@ -361,7 +361,7 @@ export function RecordsPage() {
 function Cell({ field, keyName, record }: { field?: FieldComponent; keyName: string; record: RecordItem }) {
   if (keyName.startsWith("$")) {
     const text = formatSystem(keyName, record);
-    return keyName === "$number" ? <span className="ltr">{text}</span> : <WithCode text={text} code={record.number} />;
+    return keyName === "$number" ? <span className="ltr" style={{ whiteSpace: "nowrap" }}>{text}</span> : <WithCode text={text} code={record.number} />;
   }
   const v = record.data?.[keyName];
   const text = formatValue(field, v);

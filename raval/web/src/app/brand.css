@@ -51,8 +51,10 @@
 /* ---- the sign-in pages: a gradient brand panel and the form in a card (what goes under the card, too) */
 /* minmax(0, …): the form's column narrows with the window (its card's width is a most, not a least) */
 .raval-signin { min-height: 100vh; display: grid; grid-template-columns: minmax(320px, 5fr) minmax(0, 7fr); background: #f4f6fb; }
+/* one screen tall and kept in view: the form's column can run longer (the demo's quick sign-in), the app's name stays */
 .raval-signin-brand {
-  position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center; padding: 48px;
+  position: sticky; top: 0; align-self: start; box-sizing: border-box; height: 100vh;
+  overflow: hidden; display: flex; align-items: center; justify-content: center; padding: 48px;
   color: #fff; background: linear-gradient(160deg, #1b2559 0%, #2b3a8c 55%, #4263eb 100%);
 }
 .raval-signin-brand::before, .raval-signin-brand::after {
@@ -73,7 +75,7 @@
 .raval-signin-below:empty { display: none; }
 @media (max-width: 860px) {
   .raval-signin { grid-template-columns: minmax(0, 1fr); }
-  .raval-signin-brand { padding: 32px 24px; justify-content: flex-start; }
+  .raval-signin-brand { position: relative; height: auto; padding: 32px 24px; justify-content: flex-start; }
   .raval-signin-name { font-size: 40px; margin-top: 12px; }
   .raval-signin-main { justify-content: flex-start; padding-top: 24px; }
 }

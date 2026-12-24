@@ -92,6 +92,35 @@ function applyMarkers(instance: any, markers: Record<string, string[]>) {
 }
 
 /** The designer's canvas. */
+/**
+ * The diagram fitted to the canvas beside bpmn-js's palette, in the middle of the room the palette leaves: "fit-viewport"
+ * alone uses the whole canvas, and the palette over its side then hides the start of a wide process. Never above 100%,
+ * as "fit-viewport"; without a palette or a laid-out canvas (a hidden tab) the plain fit stays.
+ */
+function fitBesidePalette(m: any) {
+  const canvas = m.get("canvas");
+  canvas.zoom("fit-viewport", "auto");
+  const container: HTMLElement | undefined = canvas.getContainer?.();
+  const palette = container?.querySelector<HTMLElement>(".djs-palette");
+  const { inner, outer } = canvas.viewbox();
+  if (!container || !palette || !inner?.width || !inner?.height || !outer?.width || !outer?.height) return;
+  const box = container.getBoundingClientRect();
+  const p = palette.getBoundingClientRect();
+  if (!p.width) return;
+  const onLeft = p.left - box.left <= box.right - p.right;
+  const reserved = (onLeft ? p.right - box.left : box.right - p.left) + 16;
+  const scale = Math.min(1, (outer.width - reserved - 24) / inner.width, (outer.height - 48) / inner.height);
+  if (!(scale > 0)) return;
+  const free = (outer.width - reserved) / scale;
+  const height = outer.height / scale;
+  canvas.viewbox({
+    x: inner.x - (onLeft ? reserved / scale : 0) - (free - inner.width) / 2,
+    y: inner.y - (height - inner.height) / 2,
+    width: outer.width / scale,
+    height,
+  });
+}
+
 export const BpmnModelerView = forwardRef<ModelerHandle, { xml: string; onSelect?: (e: BpmnElement | null) => void; onChange?: () => void; onError?: (msg: string) => void }>(
   function BpmnModelerView({ xml, onSelect, onChange, onError }, ref) {
     const host = useRef<HTMLDivElement>(null);
@@ -111,7 +140,7 @@ export const BpmnModelerView = forwardRef<ModelerHandle, { xml: string; onSelect
       const m = modeler.current;
       if (!m || !xml) return;
       m.importXML(xml)
-        .then(() => m.get("canvas").zoom("fit-viewport", "auto"))
+        .then(() => fitBesidePalette(m))
         .catch((e: any) => {
           console.warn("bpmn import:", e); // the parser's own text, for support
           callbacks.current.onError?.(`نمودار باز نشد: ${importErrorMessage(e)}`);
@@ -128,7 +157,7 @@ export const BpmnModelerView = forwardRef<ModelerHandle, { xml: string; onSelect
       },
       importXml: async (x: string) => {
         await modeler.current.importXML(x);
-        modeler.current.get("canvas").zoom("fit-viewport", "auto");
+        fitBesidePalette(modeler.current);
       },
       select: (id: string) => {
         const el = modeler.current.get("elementRegistry").get(id);
