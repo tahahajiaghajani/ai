@@ -5,6 +5,7 @@ import { CopyOutlined, DownloadOutlined } from "@ant-design/icons";
 import QRCode from "qrcode";
 import { faNum } from "@/lib/persian";
 import { api, ApiError, errorMessage } from "./api";
+import { DemoQuickSignIn } from "./demo/DemoQuickSignIn";
 
 export interface Me {
   user: {
@@ -236,6 +237,7 @@ function LoginPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
           </Button>
         )}
       </Form>
+      <DemoQuickSignIn onDone={onDone} />
       <Typography.Paragraph type="secondary" style={{ marginTop: 16, marginBottom: 0, fontSize: 12, textAlign: "center" }}>
         {meta.app.tagline} · نسخهٔ <span className="ltr">{meta.app.version}</span>
       </Typography.Paragraph>

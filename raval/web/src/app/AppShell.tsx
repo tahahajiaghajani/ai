@@ -8,6 +8,8 @@ import { useAuth } from "./auth";
 import { api } from "./api";
 import { useLiveEvent } from "./live";
 import { GlobalSearch } from "./GlobalSearch";
+import { DemoBanner } from "./demo/DemoBanner";
+import { DemoSwitcher } from "./demo/DemoSwitcher";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 
@@ -54,11 +56,13 @@ export function AppShell() {
         <Menu mode="inline" items={items} selectedKeys={selected} onClick={(e) => nav(e.key)} style={{ borderInlineEnd: 0 }} />
       </Sider>
       <Layout>
+        <DemoBanner />
         <Header className="no-print" style={{ background: "#fff", paddingInline: 16, display: "flex", alignItems: "center", gap: 12, borderBottom: "1px solid #eef0f3" }}>
           <Button type="text" icon={<MenuOutlined />} onClick={() => setCollapsed(!collapsed)} />
           <Typography.Text type="secondary">{me.org.name}</Typography.Text>
           <GlobalSearch />
           <div style={{ flex: 1 }} />
+          <DemoSwitcher />
           <Badge count={notifications.data?.unread ? (notifications.data.unread > 99 ? `${faNum(99)}+` : faNum(notifications.data.unread)) : 0} size="small">
             <Button type="text" icon={<BellOutlined />} onClick={() => setNotifOpen(true)} />
           </Badge>
