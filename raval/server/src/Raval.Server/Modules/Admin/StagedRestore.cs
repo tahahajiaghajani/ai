@@ -695,6 +695,7 @@ public static partial class StagedRestore
                     Warn($"the master key was not adopted: {e.Message}", "کلید اصلی بسته در raval.json نوشته نشد؛ آن را با `raval key` یا بازگردانی دوباره با فایل امانی بدهید.");
                 }
             }
+            var unreadable = await UnreadableSecrets();
             string? aside = null;
             try
             {
@@ -720,6 +721,7 @@ public static partial class StagedRestore
                     ["keyReason"] = r.Reason,
                     ["packageKeyId"] = r.PackageKeyId,
                     ["auditRowsSetAside"] = _foreignRows,
+                    ["unreadableSecrets"] = unreadable,
                     ["blobsCopied"] = _blobs.Files,
                     ["before"] = _before,
                     ["headsSetAside"] = aside,
@@ -760,6 +762,7 @@ public static partial class StagedRestore
                 ["createdAt"] = manifest?.CreatedAt,
                 ["keyPlan"] = r.Plan,
                 ["auditRowsSetAside"] = _foreignRows,
+                ["unreadableSecrets"] = unreadable,
                 ["blobsCopied"] = _blobs.Files,
                 ["before"] = _before,
                 ["warnings"] = new JsonArray([.. _warnings.Select(w => (JsonNode?)w)]),
@@ -771,6 +774,28 @@ public static partial class StagedRestore
         {
             log.Warn(english);
             _warnings.Add(persian);
+        }
+
+        /// <summary>
+        /// Whether the restored database, live now, holds stored secrets (<see cref="Backups.ProbeSecrets"/>) the master key
+        /// in use cannot open; null when that cannot be asked. Asked again once the key is settled: Prepare asked with the key
+        /// the restore meant to use, but an adoption that failed leaves the server's own, and a run resumed after the swap
+        /// asked nothing. The outcome's <c>unreadableSecrets</c>: the Operations page asks for the secrets again only then,
+        /// so not after a package that holds none (a demo).
+        /// </summary>
+        private async Task<bool?> UnreadableSecrets()
+        {
+            try
+            {
+                await using var c = new NpgsqlConnection(AppCs(_live));
+                await c.OpenAsync();
+                return await Backups.ProbeSecrets(c, options.Security.MasterKey) is { } p ? p.Opened < p.Samples : null;
+            }
+            catch (Exception e) when (e is NpgsqlException or InvalidOperationException)
+            {
+                log.Warn($"whether the stored secrets open with the master key in use is not known: {e.Message}");
+                return null;
+            }
         }
 
         private PackageManifest? SafeManifest(string file)
