@@ -80,7 +80,7 @@ public class DemoModeTests(AdminApp app) : IClassFixture<AdminApp>
     public async Task OffTheEndpointsDoNotExist()
     {
         var id = await DemoUser("dm_off.a");
-        await DemoUser("dm_off.b");
+        var target = await DemoUser("dm_off.b");
         var from = IPAddress.Parse("10.20.1.1");
         await Demo(false);
         using (var anyone = From(from)) Assert.Equal(404, (await anyone.Send(HttpMethod.Get, "/api/auth/demo")).Status);
@@ -89,7 +89,6 @@ public class DemoModeTests(AdminApp app) : IClassFixture<AdminApp>
         // a session (a password sign-in of the same account) cannot switch either
         var password = await Post("/api/auth/login", new { username = "dm_off.a", password = "Test-Pass-12345" }, from);
         Assert.Equal(200, password.Status);
-        var target = await app.Db.Scalar<Guid>("select id from iam.users where username = 'dm_off.b'");
         Assert.Equal(404, (await Post("/api/auth/demo/switch", new { userId = target }, from, password.Session)).Status);
         Assert.Equal("dm_off.a", await Me(password.Session!, from));
         Assert.Equal(0, await Audits("auth.demo_signin", id));
@@ -278,7 +277,11 @@ public class DemoModeTests(AdminApp app) : IClassFixture<AdminApp>
             await SignInKit.Security(app, s => s.IpAllowList = ["10.20.0.0/16"]);
             try
             {
-                Assert.Equal((403, "network_not_allowed"), ((await SignIn(other, Outside)).Status, (await SignIn(Guid.NewGuid(), Outside)).Code));
+                foreach (var anyone in new[] { other, Guid.NewGuid() })
+                {
+                    var r = await SignIn(anyone, Outside);
+                    Assert.Equal((403, "network_not_allowed", null), (r.Status, r.Code, r.Session));
+                }
                 Assert.Equal(200, (await SignIn(other, Office)).Status);
             }
             finally { await SignInKit.Security(app, s => s.IpAllowList = []); }
