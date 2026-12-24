@@ -11,6 +11,7 @@ import { DeleteOutlined, EditOutlined, PaperClipOutlined, PlusOutlined, UploadOu
 import { useQuery } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
 import { JalaliInput } from "./JalaliInput";
+import { TimeInput } from "@/components/TimeInput";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { contextVars, tryEval, type ExprContext } from "@/lib/expr";
 import { jalaliDate } from "@/lib/conditions";
@@ -585,7 +586,7 @@ export function FieldInput({ f, v, onChange, disabled, path, row }: { f: FieldCo
       );
     case "date": return <JalaliInput value={v} onChange={onChange} disabled={disabled} placeholder={f.placeholder} />;
     case "datetime": return <JalaliInput value={v} onChange={onChange} disabled={disabled} withTime placeholder={f.placeholder} />;
-    case "time": return <Input style={ltr} type="time" value={v ?? ""} onChange={(e) => onChange(e.target.value || null)} disabled={disabled} />;
+    case "time": return <TimeInput value={v} onChange={onChange} disabled={disabled} placeholder={f.placeholder} />;
     case "select": case "radio": case "multiselect": case "checkboxes":
       if (f.optionsSource) return <RemoteChoice f={f} v={v} onChange={onChange} disabled={disabled} path={path} row={row} />;
       if (f.type === "select") return <Select value={v ?? undefined} onChange={(x) => onChange(x ?? null)} disabled={disabled} options={options} allowClear showSearch optionFilterProp="label" placeholder={f.placeholder} style={{ width: "100%" }} />;

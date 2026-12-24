@@ -1,4 +1,4 @@
-import { Alert, Card, Col, Row, Statistic, Tag, Typography } from "antd";
+import { Alert, Card, Col, Row, Statistic, Tag, Typography, theme } from "antd";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import { api } from "@/app/api";
@@ -19,6 +19,7 @@ interface Tile {
 
 /** Administration home: where attention is needed, and the way into every section. */
 export default function AdminHome() {
+  const { token } = theme.useToken();
   const { canAny, can } = useAuth();
   const nav = useNavigate();
   const o = useQuery({ queryKey: ["admin-overview"], queryFn: () => api.get<any>("/admin/overview"), refetchInterval: 60_000 });
@@ -60,7 +61,7 @@ export default function AdminHome() {
         {tiles.map((t) => (
           <Col key={t.title} xs={12} md={8} lg={6}>
             <Card size="small" hoverable onClick={() => nav(t.path)}>
-              <Statistic title={t.title} value={t.value ?? 0} formatter={(v) => faNum(Number(v))} suffix={t.suffix} styles={{ content: { color: t.warn ? "#cf1322" : undefined } }} />
+              <Statistic title={t.title} value={t.value ?? 0} formatter={(v) => faNum(Number(v))} suffix={t.suffix} styles={{ content: { color: t.warn ? token.colorError : undefined } }} />
             </Card>
           </Col>
         ))}

@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Outlet, useLocation, useNavigate } from "react-router";
-import { Avatar, Badge, Button, Drawer, Dropdown, Layout, List, Menu, Typography } from "antd";
+import { Avatar, Badge, Button, Drawer, Dropdown, Layout, List, Menu, Typography, theme } from "antd";
 import { BellOutlined, LogoutOutlined, MenuOutlined, UserOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { allNav, NAV_GROUPS } from "./modules";
@@ -22,6 +22,7 @@ const { Sider, Header, Content } = Layout;
  */
 export function AppShell() {
   const { me, can, canAny, logout } = useAuth();
+  const { token } = theme.useToken();
   const nav = useNavigate();
   const loc = useLocation();
   const [collapsed, setCollapsed] = useState(false);
@@ -63,7 +64,7 @@ export function AppShell() {
       </Sider>
       <Layout>
         <DemoBanner />
-        <Header className="no-print" style={{ background: "#fff", paddingInline: 16, display: "flex", alignItems: "center", gap: 12, borderBottom: "1px solid #eef0f3" }}>
+        <Header className="no-print" style={{ background: token.colorBgContainer, paddingInline: 16, display: "flex", alignItems: "center", gap: 12, borderBottom: `1px solid ${token.colorBorderSecondary}` }}>
           <Button type="text" icon={<MenuOutlined />} onClick={() => setCollapsed(!collapsed)} />
           <Typography.Text type="secondary">{me.org.name}</Typography.Text>
           <GlobalSearch />

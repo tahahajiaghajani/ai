@@ -1,7 +1,7 @@
 // Workspace tab «اسناد» (libraries of a workspace, the workspace's recycle bin) and the library settings form with its
 // metadata columns.
 import { useState, type Key } from "react";
-import { Button, Card, Col, Divider, Drawer, Empty, Form, Input, InputNumber, Modal, Popconfirm, Radio, Row, Select, Space, Spin, Switch, Table, Tag, Typography, message } from "antd";
+import { Button, Card, Col, Divider, Drawer, Empty, Form, Input, InputNumber, Modal, Popconfirm, Radio, Row, Select, Space, Spin, Switch, Table, Tag, Typography, message, theme } from "antd";
 import { DeleteOutlined, FolderOpenOutlined, PlusOutlined, RestOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
@@ -232,6 +232,7 @@ interface WorkspaceBinEntry {
  * restore or delete for good. */
 export function WorkspaceRecycleBin({ ws, open, onClose }: { ws: Workspace; open: boolean; onClose: () => void }) {
   const qc = useQueryClient();
+  const { token } = theme.useToken();
   const bin = useQuery({
     queryKey: ["workspace-bin", ws.id], enabled: open,
     queryFn: () => api.get<WorkspaceBinEntry[]>("/libraries/recycle-bin", { workspaceId: ws.id }),
@@ -271,7 +272,7 @@ export function WorkspaceRecycleBin({ ws, open, onClose }: { ws: Workspace; open
             title: "نام",
             render: (_, x: WorkspaceBinEntry) => (
               <Space wrap>
-                {x.type === "library" ? <FolderOpenOutlined style={{ color: "#1f4e8c" }} />
+                {x.type === "library" ? <FolderOpenOutlined style={{ color: token.colorPrimary }} />
                   : <FileIcon folder={x.type === "folder"} extension={x.type === "folder" ? null : "." + String(x.name).split(".").pop()} />}
                 {x.name}
                 {x.type === "library" && <Tag>کتابخانه</Tag>}
@@ -292,6 +293,7 @@ export function WorkspaceRecycleBin({ ws, open, onClose }: { ws: Workspace; open
 /** Workspace tab «اسناد»: the libraries of the workspace and a new-library dialog. */
 export function LibrariesTab({ ws }: { ws: Workspace }) {
   const nav = useNavigate();
+  const { token } = theme.useToken();
   const qc = useQueryClient();
   const libs = useQuery({ queryKey: ["libraries", ws.id], queryFn: () => api.get<Library[]>("/libraries", { workspaceId: ws.id }) });
   const [open, setOpen] = useState(false);
@@ -332,7 +334,7 @@ export function LibrariesTab({ ws }: { ws: Workspace }) {
             <Col key={l.id} xs={24} sm={12} lg={8}>
               <Card hoverable size="small" onClick={() => nav(`/libraries/${l.id}`)}>
                 <Card.Meta
-                  avatar={<FolderOpenOutlined style={{ fontSize: 22, color: "#1f4e8c" }} />}
+                  avatar={<FolderOpenOutlined style={{ fontSize: 22, color: token.colorPrimary }} />}
                   title={l.name}
                   description={
                     <>

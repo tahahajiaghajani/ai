@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Alert, Avatar, Button, Card, Empty, Input, Segmented, Space, Spin, Tooltip, Typography, message } from "antd";
+import { Alert, Avatar, Button, Card, Empty, Input, Segmented, Space, Spin, Tooltip, Typography, message, theme } from "antd";
 import { CopyOutlined, PlusOutlined, RobotOutlined, SendOutlined, StopOutlined, UserOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
@@ -25,6 +25,7 @@ export function useAiStatus() {
 
 /** The general assistant: a conversation with the local model, streamed, with queue position while waiting. */
 export function AssistantPage() {
+  const { token } = theme.useToken();
   const status = useAiStatus();
   const stream = useAiStream();
   const userId = useAuth().me.user.id;
@@ -112,7 +113,7 @@ export function AssistantPage() {
       )}
       <Card size="small" styles={{ body: { minHeight: 360, maxHeight: "calc(100vh - 330px)", overflowY: "auto" } }}>
         {turns.length === 0 && stream.status === "idle" ? (
-          <Empty image={<RobotOutlined style={{ fontSize: 48, color: "#1f4e8c" }} />} description="پرسش خود را بنویسید؛ پاسخ به‌تدریج نمایش داده می‌شود." />
+          <Empty image={<RobotOutlined style={{ fontSize: 48, color: token.colorPrimary }} />} description="پرسش خود را بنویسید؛ پاسخ به‌تدریج نمایش داده می‌شود." />
         ) : (
           <Space orientation="vertical" size={16} style={{ width: "100%" }}>
             {turns.map((t, i) => (
@@ -176,10 +177,11 @@ export function AssistantPage() {
 }
 
 function Row({ icon, assistant, children }: { icon: ReactNode; assistant?: boolean; children: ReactNode }) {
+  const { token } = theme.useToken();
   return (
     <div style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
-      <Avatar size="small" icon={icon} style={{ background: assistant ? "#1f4e8c" : "#8c8c8c", flex: "none" }} />
-      <div style={{ flex: 1, minWidth: 0, background: assistant ? "#f6f8fb" : "transparent", borderRadius: 8, padding: assistant ? "8px 12px" : "4px 0" }}>{children}</div>
+      <Avatar size="small" icon={icon} style={{ background: assistant ? token.colorPrimary : token.colorTextTertiary, flex: "none" }} />
+      <div style={{ flex: 1, minWidth: 0, background: assistant ? token.colorFillTertiary : "transparent", borderRadius: 8, padding: assistant ? "8px 12px" : "4px 0" }}>{children}</div>
     </div>
   );
 }

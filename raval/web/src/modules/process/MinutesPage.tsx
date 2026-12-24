@@ -2,7 +2,7 @@
 // and comment (with a column to sign), and the decision. Kept with the case (server: EngineRun.Committee).
 import { useNavigate, useParams } from "react-router";
 import { useQuery } from "@tanstack/react-query";
-import { Alert, Button, Space, Spin, Tag } from "antd";
+import { Alert, Button, Space, Spin, Tag, theme } from "antd";
 import { PrinterOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { formatJalali } from "@/lib/jalali";
@@ -14,6 +14,7 @@ const cell: React.CSSProperties = { border: "1px solid #d9d9d9", padding: "6px 1
 const head: React.CSSProperties = { ...cell, background: "#fafafa", fontWeight: 600 };
 
 export function MinutesPage() {
+  const { token } = theme.useToken();
   const { id, mid } = useParams();
   const nav = useNavigate();
   const q = useQuery({ queryKey: ["minutes", id, mid], queryFn: () => api.get<CommitteeMinutes>(`/instances/${id}/minutes/${mid}`) });
@@ -32,7 +33,7 @@ export function MinutesPage() {
   ];
   return (
     <div className="page print-page" style={{ maxWidth: 900, margin: "0 auto", background: "#fff" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", borderBottom: "2px solid #1f4e8c", paddingBottom: 8, marginBottom: 16 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", borderBottom: `2px solid ${token.colorPrimary}`, paddingBottom: 8, marginBottom: 16 }}>
         <div>
           <div style={{ fontWeight: 700, fontSize: 18 }}>صورتجلسهٔ {m.title}</div>
           <div style={{ fontSize: 14 }}>{m.instance.processName}{m.instance.title ? ` — ${m.instance.title}` : ""}</div>

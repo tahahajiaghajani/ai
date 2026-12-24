@@ -1,10 +1,12 @@
 // Typed editor of a library's metadata columns (the form schema's field types). Values keep FormRenderer's shapes
 // (dates "yyyy-mm-dd", date-times a UTC instant, people as {type, id, name}). Dates use the shared JalaliDateInput: it
 // unwraps react-multi-date-picker whatever the bundler's interop, leaves an empty date empty on focus, commits only
-// whole typed dates and keeps Escape to its calendar (this editor's own copy of the picker did none of that).
+// whole typed dates and keeps Escape to its calendar (this editor's own copy of the picker did none of that). Times use
+// the shared TimeInput: "HH:mm" in 24 hours, whatever the browser's language.
 import { Form, Input, InputNumber, Radio, Rate, Select, Switch } from "antd";
 import { JalaliDateInput } from "@/components/JalaliDateInput";
 import { PrincipalPicker } from "@/components/PrincipalPicker";
+import { TimeInput } from "@/components/TimeInput";
 import { enDigits } from "@/lib/persian";
 import { metaText } from "./bits";
 import type { ColumnDef } from "./types";
@@ -51,7 +53,7 @@ function Field({ col, value, onChange }: { col: ColumnDef; value: any; onChange:
     case "rating": return <Rate value={value ?? 0} onChange={onChange} />;
     case "date": return <JalaliDateInput value={value} onChange={onChange} />;
     case "datetime": return <JalaliDateInput value={value} onChange={onChange} withTime />;
-    case "time": return <Input className="ltr" type="time" value={value ?? ""} onChange={(e) => onChange(e.target.value)} />;
+    case "time": return <TimeInput value={value} onChange={onChange} />;
     case "select": return <Select allowClear showSearch optionFilterProp="label" value={value ?? undefined} onChange={onChange} options={options} />;
     case "radio": return <Radio.Group value={value} onChange={(e) => onChange(e.target.value)} options={options} />;
     case "multiselect":

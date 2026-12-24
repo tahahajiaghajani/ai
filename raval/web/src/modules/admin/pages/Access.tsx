@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  Alert, Button, Card, Checkbox, Col, Collapse, Drawer, Empty, Form, Input, InputNumber, Popconfirm, Radio, Row, Select, Space, Statistic, Table, Tabs, Tag, Typography,
+  Alert, Button, Card, Checkbox, Col, Collapse, Drawer, Empty, Form, Input, InputNumber, Popconfirm, Radio, Row, Select, Space, Statistic, Table, Tabs, Tag, Typography, theme,
 } from "antd";
 import { LockOutlined, PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
@@ -250,6 +250,7 @@ function PrincipalReport() {
 const SEVERITY: Record<string, { label: string; color: string }> = { high: { label: "زیاد", color: "red" }, medium: { label: "متوسط", color: "orange" } };
 
 function Oversharing() {
+  const { token } = theme.useToken();
   const [largeGroup, setLargeGroup] = useState(100);
   const [uniqueLimit, setUniqueLimit] = useState(50);
   const [perms, setPerms] = useState<{ id: string; title: string } | null>(null);
@@ -286,7 +287,7 @@ function Oversharing() {
               ["باز برای همه", d.summary.everyone], ["گروه/واحد بزرگ", d.summary.largeGroups], ["دسترسی مستقیم کاربر", d.summary.directGrants],
               ["فضای کاری بیش از سقف", d.summary.workspacesOverLimit], ["دسترسی بی‌صاحب", d.summary.orphaned], ["منقضی و باقی‌مانده", d.summary.expired],
             ].map(([t, v]) => (
-              <Col key={t as string} xs={12} md={8} lg={4}><Card size="small"><Statistic title={t as string} value={v as number} formatter={(n) => faNum(Number(n))} styles={{ content: { color: (v as number) > 0 ? "#cf1322" : undefined } }} /></Card></Col>
+              <Col key={t as string} xs={12} md={8} lg={4}><Card size="small"><Statistic title={t as string} value={v as number} formatter={(n) => faNum(Number(n))} styles={{ content: { color: (v as number) > 0 ? token.colorError : undefined } }} /></Card></Col>
             ))}
           </Row>
           <Collapse defaultActiveKey={["everyone", "large"]} items={[
