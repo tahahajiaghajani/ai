@@ -35,7 +35,7 @@ namespace Raval.Tests.Composer.Pipeline;
 /// caller. The ai lane is paused in the real worker: <see cref="Step"/> runs a composition's job one run at a time, as
 /// the worker would.
 /// </summary>
-public sealed class ComposerTestApp : IAsyncLifetime
+public class ComposerTestApp : IAsyncLifetime
 {
     public TestDb Database { get; } = new();
     public WebApplication App { get; private set; } = null!;
@@ -68,12 +68,15 @@ public sealed class ComposerTestApp : IAsyncLifetime
         {
             s.RemoveAll<IAiGateway>();
             s.AddSingleton<IAiGateway>(Ai);
-            s.RemoveAll<IComposerCatalog>();
-            s.AddSingleton<IComposerCatalog>(Catalog);
-            s.RemoveAll<IComposerDirectory>();
-            s.AddSingleton<IComposerDirectory>(Directory);
-            s.RemoveAll<IPlanCompiler>();
-            s.AddSingleton<IPlanCompiler>(Compiler);
+            if (!Real)
+            {
+                s.RemoveAll<IComposerCatalog>();
+                s.AddSingleton<IComposerCatalog>(Catalog);
+                s.RemoveAll<IComposerDirectory>();
+                s.AddSingleton<IComposerDirectory>(Directory);
+                s.RemoveAll<IPlanCompiler>();
+                s.AddSingleton<IPlanCompiler>(Compiler);
+            }
             s.AddSingleton<RecordingHubLifetimeManager>();
             s.AddSingleton<Microsoft.AspNetCore.SignalR.HubLifetimeManager<Raval.Core.Realtime.LiveHub>>(sp => sp.GetRequiredService<RecordingHubLifetimeManager>());
         }, b => b.WebHost.UseTestServer());
@@ -83,7 +86,14 @@ public sealed class ComposerTestApp : IAsyncLifetime
         var q = await settings.Get<QueueSettings>();
         q.PausedLanes = ["ai"];
         await settings.Set(q, null);
+        await Seed();
     }
+
+    /// <summary>The real catalog, directory and compiler instead of the fakes (the evaluation and the knowledge tests).</summary>
+    protected virtual bool Real => false;
+
+    /// <summary>What a derived fixture puts in the database once the server runs.</summary>
+    protected virtual Task Seed() => Task.CompletedTask;
 
     public async Task DisposeAsync()
     {
