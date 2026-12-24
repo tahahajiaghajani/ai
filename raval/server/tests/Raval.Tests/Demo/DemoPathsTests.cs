@@ -1,0 +1,634 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Modules.Bpm.Api;
+using Raval.Modules.Bpm.Engine;
+using Raval.Modules.Demo;
+using Raval.Tests.Infrastructure;
+using Xunit.Abstractions;
+using Change = Raval.Modules.Demo.DemoPmo.Change;
+using Charter = Raval.Modules.Demo.DemoPmo.Charter;
+using Clearance = Raval.Modules.Demo.DemoHr.Clearance;
+using DocApproval = Raval.Modules.Demo.DemoEdms.DocApproval;
+using Invoice = Raval.Modules.Demo.DemoPmo.Invoice;
+using Leave = Raval.Modules.Demo.DemoHr.Leave;
+using Letter = Raval.Modules.Demo.DemoEdms.Letter;
+using Loan = Raval.Modules.Demo.DemoEdms.Loan;
+using Recruitment = Raval.Modules.Demo.DemoHr.Recruitment;
+using Risk = Raval.Modules.Demo.DemoPmo.Risk;
+
+namespace Raval.Tests.Demo;
+
+/// <summary>
+/// No demo process gets stuck (docs/DEMO_FA.md): every published process of the demo, started by every demo person who may
+/// start it — as GET /api/processes/startable answers that person —, with data taking each branch (both sides of every
+/// condition's boundary, every outcome of its decisions, its loops) is driven to its end, each step completed by whoever it
+/// lands with (its assignee, or someone of its queue). No step may be left without an assignee or candidates, with someone
+/// the four-eyes rule keeps from doing it, or with an incident; and every case ends where its branches say. The new routes
+/// of the CEO and his deputies (a gateway on who started the case, a deputy's long leave to the CEO alone …) are checked
+/// step by step as well.
+/// </summary>
+public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) : IClassFixture<DemoFixture>
+{
+    private Raval.Core.Data.Db Db => demo.App.Database.Db;
+
+    /// <summary>Cases driven at once (each runs its steps in order; the engine keeps cases apart).</summary>
+    private static readonly int Parallel = Math.Clamp(Environment.ProcessorCount - 1, 1, 3);
+
+    // ============================================================================================ every path
+    [DbFact]
+    public async Task EveryProcessEndsForEveryoneWhoMayStartItOnEveryBranch()
+    {
+        var ct = CancellationToken.None;
+        var ctx = await Context(ct);
+        var published = (await Db.Query<string>("""
+            select p.key from bpm.processes p join core.workspaces w on w.id = p.workspace_id and w.archived_at is null
+            where p.deleted_at is null and p.status = 'published' order by p.key
+            """, ct: ct)).ToList();
+        Assert.True(published.Count >= 10, $"published processes: {string.Join(", ", published)}");
+        var missing = published.Except(Processes.Keys).ToList();
+        Assert.True(missing.Count == 0, $"published demo processes without paths here (add their variants): {string.Join(", ", missing)}");
+
+        // who may start what, as the process list answers each person
+        var starters = published.ToDictionary(k => k, _ => new List<string>(), StringComparer.Ordinal);
+        foreach (var account in DemoScenario.Accounts)
+            foreach (var key in await demo.Scenario.Startable(account))
+                if (starters.TryGetValue(key, out var list)) list.Add(account);
+        foreach (var (key, list) in starters)
+            Assert.True(list.Count > 0, $"nobody may start «{key}»");
+        Assert.Equal(DemoScenario.Accounts.Count, starters[DemoHr.LeaveKey].Count);
+
+        var runs = new List<(string Process, Starter Starter, Variant Variant)>();
+        foreach (var key in published)
+        {
+            var who = starters[key];
+            for (var i = 0; i < who.Count; i++)
+                foreach (var v in Processes[key].Variants(new Starter(who[i], i, who.Count)))
+                    runs.Add((key, new Starter(who[i], i, who.Count), v));
+        }
+
+        var watch = Stopwatch.StartNew();
+        var failures = new ConcurrentBag<string>();
+        var done = new ConcurrentBag<(string Process, int Steps, string End)>();
+        var numbers = await FreshNumbers(ct);
+        using var gate = new SemaphoreSlim(Parallel);
+        await Task.WhenAll(runs.Select(async r =>
+        {
+            await gate.WaitAsync(ct);
+            try
+            {
+                var run = new Run(ctx, r.Process, r.Starter, r.Variant, numbers);
+                var result = await Drive(run, QueuePick.Rotate, ct);
+                var problems = Expected(run, result);
+                if (problems.Count > 0) failures.Add($"«{r.Process}» by {r.Starter.Username} ({r.Variant.Name}): {string.Join("; ", problems)} — {Route(result.Trail)}");
+                done.Add((r.Process, result.Trail.Count, result.End));
+            }
+            catch (Exception e)
+            {
+                failures.Add($"«{r.Process}» by {r.Starter.Username} ({r.Variant.Name}): {e.GetType().Name}: {e.Message}");
+            }
+            finally { gate.Release(); }
+        }));
+
+        foreach (var g in done.GroupBy(d => d.Process).OrderBy(g => g.Key))
+            output.WriteLine($"{g.Key}: {g.Count()} cases by {starters[g.Key].Count} people, {g.Sum(d => d.Steps)} steps; ends: "
+                + string.Join(", ", g.GroupBy(d => d.End).OrderBy(e => e.Key).Select(e => $"{e.Key} ×{e.Count()}")));
+        output.WriteLine($"{runs.Count} cases, {done.Sum(d => d.Steps)} steps in {watch.Elapsed.TotalSeconds:0.0} s ({Parallel} at once)");
+        Assert.True(failures.IsEmpty, $"{failures.Count} of {runs.Count} cases did not end as they should:\n" + string.Join("\n", failures.Order()));
+        Assert.Equal(runs.Count, done.Count);
+    }
+
+    // ============================================================================================ the new routes
+    /// <summary>The routes of the people at the top, step by step: the CEO's leave is arranged by the HR deputy, a deputy's
+    /// long leave is the CEO's alone, nobody approves his own request twice or at all — and the routes below them stay as
+    /// they were (an expert's long leave still goes up two levels, a head's charter over ten billion to the CEO).</summary>
+    [DbFact]
+    public async Task TheCeoAndHisDeputiesHaveRoutesOfTheirOwn()
+    {
+        var ct = CancellationToken.None;
+        var ctx = await Context(ct);
+        var numbers = await FreshNumbers(ct);
+        var failures = new List<string>();
+
+        async Task Expect(string process, string starter, Variant v, string end, params (string Task, string Actor)[] route)
+        {
+            try
+            {
+                var result = await Drive(new Run(ctx, process, new Starter(starter, 0, 1), v, numbers), QueuePick.First, ct);
+                var expected = string.Join(" → ", route.Select(s => $"{s.Task} ({s.Actor})"));
+                var actual = string.Join(" → ", result.Trail.Select(s => $"{s.Task} ({s.Actor})"));
+                if (expected != actual || result.End != end)
+                    failures.Add($"«{process}» by {starter} ({v.Name}):\n  expected {expected} ⇒ {end}\n  got      {actual} ⇒ {result.End}");
+            }
+            catch (Exception e) { failures.Add($"«{process}» by {starter} ({v.Name}): {e.GetType().Name}: {e.Message}"); }
+        }
+
+        // leave: the CEO has no manager — the HR deputy arranges it; a deputy's (or a unit directly under the CEO) long
+        // leave is the CEO's to approve and nobody's above him; below them two levels, as before
+        var longLeave = new Variant("4 days", r => LeaveStart(r, "annual", 10, 13), _ => Leave.Done);
+        var shortLeave = new Variant("3 days", r => LeaveStart(r, "annual", 10, 12), _ => Leave.Done);
+        await Expect(DemoHr.LeaveKey, "ceo", longLeave, Leave.Done, (Leave.CeoLeave, "hr.deputy"), (Leave.Registration, "hr.expert"));
+        await Expect(DemoHr.LeaveKey, "hr.deputy", longLeave, Leave.Done, (Leave.ManagerApproval, "ceo"), (Leave.Registration, "hr.expert"));
+        await Expect(DemoHr.LeaveKey, "legal.head", longLeave, Leave.Done, (Leave.ManagerApproval, "ceo"), (Leave.Registration, "hr.expert"));
+        await Expect(DemoHr.LeaveKey, DemoSeeder.AdminUsername, longLeave, Leave.Done, (Leave.ManagerApproval, "ceo"), (Leave.Registration, "hr.expert"));
+        await Expect(DemoHr.LeaveKey, "hr.head", longLeave, Leave.Done,
+            (Leave.ManagerApproval, "hr.deputy"), (Leave.DeputyApproval, "ceo"), (Leave.Registration, "hr.expert"));
+        await Expect(DemoHr.LeaveKey, "dev.ghasemi", longLeave, Leave.Done,
+            (Leave.ManagerApproval, "dev.head"), (Leave.DeputyApproval, "it.deputy"), (Leave.Registration, "hr.expert"));
+        await Expect(DemoHr.LeaveKey, "dev.ghasemi", shortLeave, Leave.Done, (Leave.ManagerApproval, "dev.head"), (Leave.Registration, "hr.expert"));
+
+        // recruitment of three: the CEO does not approve his own request, nor twice when the HR deputy's comes to him
+        var three = new Variant("3 people", r => RecruitStart(r, 3, Recruitment.CeoSalary), _ => Recruitment.Hired);
+        await Expect(DemoHr.RecruitmentKey, "ceo", three, Recruitment.Hired, (Recruitment.HrReview, "hr.expert"),
+            (Recruitment.DeputyApproval, "hr.deputy"), (Recruitment.Screening, "hr.expert"), (Recruitment.Interview, "ceo"), (Recruitment.Contract, "hr.expert"));
+        await Expect(DemoHr.RecruitmentKey, "hr.deputy", three, Recruitment.Hired, (Recruitment.HrReview, "hr.expert"),
+            (Recruitment.DeputyApproval, "ceo"), (Recruitment.Screening, "hr.expert"), (Recruitment.Interview, "hr.deputy"), (Recruitment.Contract, "hr.expert"));
+        await Expect(DemoHr.RecruitmentKey, "dev.head", three, Recruitment.Hired, (Recruitment.HrReview, "hr.expert"),
+            (Recruitment.DeputyApproval, "hr.deputy"), (Recruitment.CeoApproval, "ceo"), (Recruitment.Screening, "hr.expert"),
+            (Recruitment.Interview, "dev.head"), (Recruitment.Contract, "hr.expert"));
+
+        // a charter over ten billion rials: the CEO's own needs no approval of his, the IT deputy's is approved by the CEO once
+        var big = new Variant("10 billion and 1 rials", r => CharterStart(r, Charter.CeoBudget + 1), _ => Charter.Started);
+        await Expect(DemoPmo.CharterKey, "ceo", big, Charter.Started,
+            (Charter.PmoReview, "pmo.head"), (Charter.DeputyApproval, "it.deputy"), (Charter.AssignManager, "pmo.head"));
+        await Expect(DemoPmo.CharterKey, "it.deputy", big, Charter.Started,
+            (Charter.PmoReview, "pmo.head"), (Charter.DeputyApproval, "ceo"), (Charter.AssignManager, "pmo.head"));
+        await Expect(DemoPmo.CharterKey, "dev.head", big, Charter.Started,
+            (Charter.PmoReview, "pmo.head"), (Charter.DeputyApproval, "it.deputy"), (Charter.CeoApproval, "ceo"), (Charter.AssignManager, "pmo.head"));
+
+        // a document of the CEO's office he sends himself needs no approval of his; another unit's, its manager's
+        var ownOffice = new Variant("the CEO's office", r => DocStart(r, DemoDirectory.RootKey, "internal"), _ => DocApproval.Published);
+        var hrDoc = new Variant("of HR", r => DocStart(r, "hr", "internal"), _ => DocApproval.Published);
+        await Expect(DemoEdms.ApprovalKey, "ceo", ownOffice, DocApproval.Published, (DocApproval.Review, "hr.head"), (DocApproval.Publish, "sec.head"));
+        await Expect(DemoEdms.ApprovalKey, "ceo", hrDoc, DocApproval.Published,
+            (DocApproval.Review, "hr.head"), (DocApproval.OwnerApproval, "hr.deputy"), (DocApproval.Publish, "sec.head"));
+        await Expect(DemoEdms.ApprovalKey, DemoSeeder.AdminUsername, ownOffice, DocApproval.Published,
+            (DocApproval.Review, "hr.head"), (DocApproval.OwnerApproval, "ceo"), (DocApproval.Publish, "sec.head"));
+
+        // a loan: the CEO's request goes straight to the archive; everyone else's to their manager first
+        var loan = new Variant("internal", LoanStart, _ => Loan.Returned);
+        await Expect(DemoEdms.LoanKey, "ceo", loan, Loan.Returned, (Loan.ArchiveReview, "sec.archive"), (Loan.Handover, "sec.archive"), (Loan.Return, "sec.archive"));
+        await Expect(DemoEdms.LoanKey, "hr.deputy", loan, Loan.Returned,
+            (Loan.ManagerApproval, "ceo"), (Loan.ArchiveReview, "sec.archive"), (Loan.Handover, "sec.archive"), (Loan.Return, "sec.archive"));
+
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
+    // ============================================================================================ the processes' paths
+    /// <summary>Who starts a case: one of <paramref name="Count"/> people who may (variants spread work over them by
+    /// <paramref name="Index"/>).</summary>
+    private sealed record Starter(string Username, int Index, int Count);
+
+    /// <summary>A step done: its name, who did it and the outcome chosen.</summary>
+    private sealed record Step(string Task, string Actor, string? Outcome);
+
+    /// <summary>
+    /// A way through a process: its start data, the outcome of each decision by visit (default: approve), values of its
+    /// own for a step, the end it reaches (from the steps it took: some starters skip a step), and steps it must take or
+    /// skip whoever starts it.
+    /// </summary>
+    private sealed record Variant(string Name, Func<Run, Task<JsonObject>> Start, Func<IReadOnlyList<Step>, string> End,
+        IReadOnlyDictionary<string, string[]>? Decide = null, Func<Run, string, JsonObject?>? Set = null,
+        string[]? Through = null, string[]? Skips = null);
+
+    /// <summary>A process's variants for a starter, and each step's data (task name, actor) on every path.</summary>
+    private sealed record Paths(Func<Starter, IEnumerable<Variant>> Variants, Func<Run, string, string, JsonObject?> Data);
+
+    private static IReadOnlyDictionary<string, string[]> Decide(params (string Task, string[] Outcomes)[] d) =>
+        d.ToDictionary(x => x.Task, x => x.Outcomes, StringComparer.Ordinal);
+
+    private static Func<IReadOnlyList<Step>, string> RejectedIf(string task, string rejected, string otherwise) =>
+        t => t.Any(s => s.Task == task) ? rejected : otherwise;
+
+    private static string[] UnitKeys { get; } = [DemoDirectory.RootKey, .. DemoDirectory.Units.Select(u => u.Key)];
+
+    private static readonly IReadOnlyDictionary<string, Paths> Processes = new Dictionary<string, Paths>(StringComparer.Ordinal)
+    {
+        // ---------------------------------------------------------------------------------------------- HR
+        [DemoHr.LeaveKey] = new(_ =>
+        [
+            new("3 days of annual leave, approved", r => LeaveStart(r, "annual", 10, 12), _ => Leave.Done, Skips: [Leave.DeputyApproval]),
+            new("4 days of sick leave, approved", r => LeaveStart(r, "sick", -6, -3), _ => Leave.Done),
+            new("4 days of unpaid leave, the second approver rejects", r => LeaveStart(r, "unpaid", 20, 23),
+                RejectedIf(Leave.DeputyApproval, DemoHr.Rejected, Leave.Done), Decide((Leave.DeputyApproval, ["reject"]))),
+            new("hourly leave, the manager rejects", r => LeaveStart(r, "hourly", 2, 2),
+                RejectedIf(Leave.ManagerApproval, DemoHr.Rejected, Leave.Done), Decide((Leave.ManagerApproval, ["reject"])), Skips: [Leave.DeputyApproval]),
+        ], (r, task, actor) => task switch
+        {
+            Leave.Registration => new JsonObject { ["attendanceRegistered"] = true, ["remainingBalance"] = 12, ["hrNote"] = "ثبت شد." },
+            _ => null,
+        }),
+
+        [DemoHr.RecruitmentKey] = new(_ =>
+        [
+            new("2 people at the salary limit: no CEO, hired", r => RecruitStart(r, Recruitment.CeoHeadcount, Recruitment.CeoSalary),
+                _ => Recruitment.Hired, Skips: [Recruitment.CeoApproval]),
+            new("3 people: the CEO as well, hired", r => RecruitStart(r, Recruitment.CeoHeadcount + 1, Recruitment.CeoSalary), _ => Recruitment.Hired),
+            new("1 person above the salary limit: the CEO rejects", r => RecruitStart(r, 1, Recruitment.CeoSalary + 1),
+                RejectedIf(Recruitment.CeoApproval, DemoHr.Rejected, Recruitment.Hired), Decide((Recruitment.CeoApproval, ["reject"]))),
+            new("the HR deputy rejects", r => RecruitStart(r, 1, 500_000_000), _ => DemoHr.Rejected, Decide((Recruitment.DeputyApproval, ["reject"]))),
+            new("nobody suitable at the interview", r => RecruitStart(r, 1, 500_000_000), _ => Recruitment.NotHired,
+                Set: (r, task) => task == Recruitment.Interview ? new JsonObject { ["recommendation"] = "reserve" } : null),
+        ], (r, task, actor) => task switch
+        {
+            Recruitment.HrReview => new JsonObject { ["budgetLine"] = "yes", ["hrOpinion"] = "نیاز با چارت سازمانی واحد هم‌خوان است." },
+            Recruitment.Screening => new JsonObject
+            {
+                ["candidates"] = new JsonArray(
+                    new JsonObject { ["fullName"] = "نامزد نخست", ["degree"] = "master", ["years"] = 5, ["score"] = 86 },
+                    new JsonObject { ["fullName"] = "نامزد دوم", ["degree"] = "bachelor", ["years"] = 3, ["score"] = 74 }),
+            },
+            Recruitment.Interview => new JsonObject { ["selectedCandidate"] = "نامزد نخست", ["interviewScore"] = 84, ["recommendation"] = "hire" },
+            Recruitment.Contract => new JsonObject { ["startDate"] = r.Ctx.Day(30), ["contractNumber"] = $"ق-آزمون-{r.Number}" },
+            _ => null,
+        }),
+
+        // the units are shared among the starters, so that the manager of every unit takes a handover
+        [DemoHr.ClearanceKey] = new(s =>
+        [
+            .. UnitKeys.Where((_, i) => i % s.Count == s.Index)
+                .Select(u => new Variant($"an employee of «{u}», cleared", r => ClearanceStart(r, u), _ => Clearance.Done)),
+            new("rejected at the final approval", r => ClearanceStart(r, UnitKeys[(s.Index * 5 + 3) % UnitKeys.Length]), _ => DemoHr.Rejected,
+                Decide((Clearance.FinalApproval, ["reject"]))),
+        ], (r, task, actor) => task switch
+        {
+            Clearance.Handover => new JsonObject { ["workHandedOver"] = true, ["handoverTo"] = r.Ctx.UserValue(actor) },
+            Clearance.Equipment => new JsonObject { ["laptopReturned"] = true, ["accountsDisabled"] = true },
+            Clearance.Finance => new JsonObject { ["loanBalance"] = 0, ["advanceBalance"] = 0, ["financeSettled"] = true },
+            Clearance.Documents => new JsonObject { ["documentsReturned"] = true },
+            Clearance.FinalApproval => new JsonObject { ["certificateNumber"] = $"ت-آزمون-{r.Number}" },
+            _ => null,
+        }),
+
+        // ---------------------------------------------------------------------------------------------- PMO
+        [DemoPmo.RiskKey] = new(_ =>
+        [
+            new("score 12: the risk committee decides", r => RiskStart(r, "PRJ-101"), _ => Risk.Closed,
+                Set: (r, task) => task == Risk.Assessment ? new JsonObject { ["probability"] = 3, ["impact"] = 4, ["riskOwner"] = r.Ctx.UserValue("dev.head") } : null,
+                Through: [Risk.Committee]),
+            new("score 10: no committee, sent back once and closed", r => RiskStart(r, "PRJ-102"), _ => Risk.Closed, Decide((Risk.Close, ["reject", "approve"])),
+                Set: (r, task) => task == Risk.Assessment
+                    ? new JsonObject { ["probability"] = 2, ["impact"] = 5, ["riskOwner"] = r.Ctx.UserValue(r.Starter.Username) } : null,
+                Skips: [Risk.Committee]),
+        ], (r, task, actor) => task switch
+        {
+            Risk.Assessment => new JsonObject
+            {
+                ["probability"] = 3, ["impact"] = 3, ["riskOwner"] = r.Ctx.UserValue(actor), ["strategy"] = "mitigate",
+                ["responseActions"] = "پایش هفتگی و برنامهٔ جایگزین", ["deadline"] = r.Ctx.Day(14),
+            },
+            Risk.Committee => new JsonObject { ["committeeDecision"] = "approved", ["committeeNote"] = "اقدامات پاسخ تصویب شد." },
+            Risk.Actions => new JsonObject { ["actionsTaken"] = "اقدامات پاسخ انجام شد." },
+            Risk.Close => new JsonObject { ["monitoringNotes"] = "ریسک دو هفته پایش شد.", ["closedOn"] = r.Ctx.Day(0) },
+            _ => null,
+        }),
+
+        // a total of exactly 2 billion rials (1,818,181,818 + 10% VAT) needs no deputy; one rial more does
+        [DemoPmo.InvoiceKey] = new(_ =>
+        [
+            new("a total of exactly 2 billion rials: no deputy, paid", r => InvoiceStart(r, 1_818_181_818), _ => Invoice.Paid,
+                Skips: [Invoice.DeputyApproval]),
+            new("a total of 2 billion and 1 rials: the IT deputy approves, paid", r => InvoiceStart(r, 1_818_181_819), _ => Invoice.Paid,
+                Through: [Invoice.DeputyApproval]),
+            new("corrected once, then the IT deputy rejects", r => InvoiceStart(r, 1_818_181_819), _ => DemoPmo.Rejected,
+                Decide((Invoice.PmoControl, ["revise", "approve"]), (Invoice.DeputyApproval, ["reject"])), Through: [Invoice.Fix]),
+        ], (r, task, actor) => task switch
+        {
+            Invoice.Fix => new JsonObject { ["acceptedProgress"] = 35 },
+            Invoice.Accounting => new JsonObject { ["accountCode"] = "520301", ["voucherNumber"] = $"آزمون-{r.Number}" },
+            Invoice.Payment => new JsonObject { ["paymentDate"] = r.Ctx.Day(0), ["trackingNumber"] = $"TRK{r.Number:00000}" },
+            _ => null,
+        }),
+
+        [DemoPmo.ChangeKey] = new(_ =>
+        [
+            new("approved and put into the plan", r => ChangeStart(r, "PRJ-101"), _ => Change.Applied),
+            new("deferred", r => ChangeStart(r, "PRJ-102"), _ => Change.Deferred, Decide((Change.Ccb, ["defer"])), Skips: [Change.Apply]),
+            new("rejected", r => ChangeStart(r, "PRJ-104"), _ => DemoPmo.Rejected, Decide((Change.Ccb, ["reject"])), Skips: [Change.Apply]),
+        ], (r, task, actor) => task switch
+        {
+            Change.Analysis => new JsonObject
+            {
+                ["timeImpactDays"] = 10, ["costImpact"] = 150_000_000, ["scopeImpact"] = "یک گزارش تازه افزوده می‌شود.", ["recommendation"] = "approve",
+            },
+            Change.Ccb => new JsonObject { ["ccbResolution"] = "مصوبهٔ کمیته" },
+            Change.Apply => new JsonObject { ["baselineUpdated"] = true, ["newEndDate"] = r.Ctx.Day(200) },
+            _ => null,
+        }),
+
+        [DemoPmo.CharterKey] = new(_ =>
+        [
+            new("exactly 10 billion rials: no CEO, started", r => CharterStart(r, Charter.CeoBudget), _ => Charter.Started, Skips: [Charter.CeoApproval]),
+            new("10 billion and 1 rials, revised once: started", r => CharterStart(r, Charter.CeoBudget + 1), _ => Charter.Started,
+                Decide((Charter.PmoReview, ["revise", "approve"])), Through: [Charter.Fix]),
+            new("10 billion and 1 rials: the CEO rejects", r => CharterStart(r, Charter.CeoBudget + 1),
+                RejectedIf(Charter.CeoApproval, DemoPmo.Rejected, Charter.Started), Decide((Charter.CeoApproval, ["reject"]))),
+            new("the IT deputy rejects", r => CharterStart(r, 5_000_000_000), _ => DemoPmo.Rejected, Decide((Charter.DeputyApproval, ["reject"]))),
+        ], (r, task, actor) => task switch
+        {
+            Charter.PmoReview => new JsonObject { ["priority"] = "medium", ["pmoAssessment"] = "با راهبرد بانک هم‌راستاست." },
+            Charter.Fix => new JsonObject { ["scope"] = "دامنهٔ روشن‌شده پس از بازبینی" },
+            Charter.AssignManager => new JsonObject { ["projectManager"] = r.Ctx.UserValue("pm.hosseini") },
+            _ => null,
+        }),
+
+        // ---------------------------------------------------------------------------------------------- EDMS
+        [DemoEdms.ApprovalKey] = new(_ =>
+        [
+            new("internal, of the sender's own unit: published", r => DocStart(r, UnitOf(r), "internal"), _ => DocApproval.Published,
+                Skips: [DocApproval.LegalApproval]),
+            new("confidential, of the CEO's office, revised once: legal approves too", r => DocStart(r, DemoDirectory.RootKey, "confidential"),
+                _ => DocApproval.Published, Decide((DocApproval.Review, [DocApproval.Revise, "approve"])), Through: [DocApproval.Fix, DocApproval.LegalApproval]),
+            new("confidential, of HR: legal rejects", r => DocStart(r, "hr", "confidential"), _ => DemoEdms.Rejected,
+                Decide((DocApproval.LegalApproval, ["reject"])), Through: [DocApproval.OwnerApproval]),
+            new("normal, of the sender's own unit: its manager rejects", r => DocStart(r, UnitOf(r), "normal"),
+                RejectedIf(DocApproval.OwnerApproval, DemoEdms.Rejected, DocApproval.Published), Decide((DocApproval.OwnerApproval, ["reject"]))),
+        ], (r, task, actor) => task switch
+        {
+            DocApproval.Fix => new JsonObject { ["summary"] = "خلاصهٔ اصلاح‌شده پس از بازبینی" },
+            DocApproval.Publish => new JsonObject { ["docNumber"] = $"س-آزمون-{r.Number}", ["publishedOn"] = r.Ctx.Day(0) },
+            _ => null,
+        }),
+
+        [DemoEdms.LetterKey] = new(_ =>
+        [
+            new("to finance: a written reply", r => LetterStart(r, "fin"), _ => Letter.Replied, Set: Refer("fin.acc", "yes"), Through: [Letter.Outgoing]),
+            new("to the secretariat, sent back once: no written reply", r => LetterStart(r, "sec"), _ => Letter.Archived,
+                Decide((Letter.Confirm, [Letter.Revise, "approve"])), Set: Refer("sec.archive", "no"), Skips: [Letter.Outgoing]),
+            new("to the CEO's office: a written reply", r => LetterStart(r, DemoDirectory.RootKey), _ => Letter.Replied, Set: Refer("legal.head", "yes")),
+        ], (r, task, actor) => task switch
+        {
+            Letter.Referral => new JsonObject { ["referTo"] = r.Ctx.UserValue(actor), ["managerNote"] = "پیگیری و پاسخ شود.", ["replyDeadline"] = r.Ctx.Day(3) },
+            Letter.Action => new JsonObject { ["draftReply"] = "پیش‌نویس پاسخ آماده است.", ["writtenReply"] = "yes" },
+            Letter.Outgoing => new JsonObject { ["outgoingNo"] = $"ص-آزمون-{r.Number}", ["sentOn"] = r.Ctx.Day(0), ["sendMethod"] = "post" },
+            _ => null,
+        }),
+
+        [DemoEdms.LoanKey] = new(_ =>
+        [
+            new("an internal document, handed over and returned", LoanStart, _ => Loan.Returned, Skips: [Loan.LegalApproval]),
+            new("a confidential document: legal approves", LoanStart, _ => Loan.Returned, Set: Archive("yes", "confidential"), Through: [Loan.LegalApproval]),
+            new("not in the archive", LoanStart, _ => Loan.Unavailable, Set: Archive("no", "normal"), Skips: [Loan.Handover]),
+            new("the manager rejects", LoanStart, RejectedIf(Loan.ManagerApproval, DemoEdms.Rejected, Loan.Returned), Decide((Loan.ManagerApproval, ["reject"]))),
+            new("a confidential document: legal rejects", LoanStart, _ => DemoEdms.Rejected, Decide((Loan.LegalApproval, ["reject"])),
+                Set: Archive("yes", "confidential")),
+        ], (r, task, actor) => task switch
+        {
+            Loan.ArchiveReview => new JsonObject
+            {
+                ["available"] = "yes", ["docClassification"] = "internal", ["shelf"] = "قفسهٔ ۴، ردیف ۲", ["archiveNote"] = "پرونده کامل است.",
+            },
+            Loan.Handover => new JsonObject { ["handedOverOn"] = r.Ctx.Day(0) },
+            Loan.Return => new JsonObject { ["returnedOn"] = r.Ctx.Day(5), ["returnCondition"] = "intact" },
+            _ => null,
+        }),
+    };
+
+    private static Func<Run, string, JsonObject?> Refer(string referTo, string writtenReply) => (r, task) => task switch
+    {
+        Letter.Referral => new JsonObject { ["referTo"] = r.Ctx.UserValue(referTo) },
+        Letter.Action => new JsonObject { ["writtenReply"] = writtenReply },
+        _ => null,
+    };
+
+    private static Func<Run, string, JsonObject?> Archive(string available, string classification) => (_, task) =>
+        task == Loan.ArchiveReview ? new JsonObject { ["available"] = available, ["docClassification"] = classification } : null;
+
+    private static string UnitOf(Run r) => DemoDirectory.Person(r.Starter.Username).Unit;
+
+    // ------------------------------------------------------------------------------------------ start forms
+    private static async Task<JsonObject> LeaveStart(Run r, string type, int from, int to)
+    {
+        var data = new JsonObject { ["leaveType"] = type, ["contactMobile"] = "09121000199", ["reason"] = "آزمون مسیر مرخصی" };
+        if (type == "hourly")
+        {
+            data["leaveDate"] = r.Ctx.Day(from);
+            data["fromTime"] = "14:00";
+            data["toTime"] = "16:00";
+            return data;
+        }
+        data["fromDate"] = r.Ctx.Day(from);
+        data["toDate"] = r.Ctx.Day(to);
+        if (type == "sick") data["medicalCertificate"] = await r.Upload("گواهی پزشک");
+        return data;
+    }
+
+    private static Task<JsonObject> RecruitStart(Run r, int headcount, long salary) => Task.FromResult(new JsonObject
+    {
+        ["jobTitle"] = $"کارشناس آزمون {r.Number}", ["headcount"] = headcount, ["contractType"] = "contract", ["reason"] = "expansion",
+        ["minDegree"] = "bachelor", ["fieldsOfStudy"] = "مهندسی کامپیوتر", ["yearsExperience"] = 2,
+        ["duties"] = "پشتیبانی و توسعهٔ سامانه‌های واحد", ["skills"] = "تحلیل و برنامه‌نویسی", ["proposedSalary"] = salary, ["neededBy"] = r.Ctx.Day(45),
+    });
+
+    private static Task<JsonObject> ClearanceStart(Run r, string unit) => Task.FromResult(new JsonObject
+    {
+        ["employee"] = r.Ctx.UserValue(r.Number % 2 == 0 ? "ali.rezaei" : "mina.sadri"), ["personnelNumber"] = $"{2000 + r.Number}",
+        ["unit"] = r.Ctx.UnitValue(unit), ["lastWorkingDay"] = r.Ctx.Day(-3), ["reason"] = "resignation", ["notes"] = "آزمون مسیر تسویه",
+    });
+
+    private static Task<JsonObject> RiskStart(Run r, string project) => Task.FromResult(new JsonObject
+    {
+        ["project"] = project, ["title"] = $"ریسک آزمون {r.Number}", ["category"] = "technical",
+        ["description"] = "شرح ریسک آزمون مسیر", ["causes"] = "علت‌های نمونه", ["consequences"] = "پیامدهای نمونه",
+    });
+
+    private static async Task<JsonObject> InvoiceStart(Run r, long amount) => new()
+    {
+        ["project"] = "PRJ-101", ["contractor"] = DemoPmo.Contractors.ByName("آرمان").NationalId, ["invoiceNumber"] = $"TST-{r.Number}",
+        ["invoiceDate"] = r.Ctx.Day(-5), ["period"] = "دورهٔ آزمون", ["services"] = "خدمات آزمون مسیر", ["amount"] = amount,
+        ["acceptedProgress"] = 40, ["invoiceFile"] = await r.Upload("صورتحساب"),
+    };
+
+    private static Task<JsonObject> ChangeStart(Run r, string project) => Task.FromResult(new JsonObject
+    {
+        ["project"] = project, ["title"] = $"تغییر آزمون {r.Number}", ["changeType"] = "scope", ["description"] = "شرح تغییر آزمون",
+        ["justification"] = "توجیه تغییر آزمون", ["urgency"] = "normal",
+    });
+
+    /// <summary>A charter with a code of its own: the project it starts joins «پروژه‌ها», whose codes are unique.</summary>
+    private static Task<JsonObject> CharterStart(Run r, long budget) => Task.FromResult(new JsonObject
+    {
+        ["name"] = $"پروژهٔ آزمون {r.Number}", ["code"] = $"PRJ-{r.Next(Charters, 200):000}", ["sponsor"] = r.Ctx.UserValue("it.deputy"),
+        ["goals"] = "اهداف پروژهٔ آزمون", ["scope"] = "دامنهٔ پروژهٔ آزمون", ["deliverables"] = "تحویل‌دادنی‌های آزمون", ["budget"] = budget,
+        ["startDate"] = r.Ctx.Day(30), ["endDate"] = r.Ctx.Day(300),
+    });
+
+    private static async Task<JsonObject> DocStart(Run r, string ownerUnit, string confidentiality) => new()
+    {
+        ["docTitle"] = $"دستورالعمل آزمون {r.Number}", ["docType"] = "instruction", ["revision"] = 1, ["ownerUnit"] = r.Ctx.UnitValue(ownerUnit),
+        ["confidentiality"] = confidentiality, ["summary"] = "خلاصهٔ سند آزمون", ["docFile"] = await r.Upload("سند"),
+    };
+
+    private static async Task<JsonObject> LetterStart(Run r, string unit) => new()
+    {
+        ["senderOrg"] = "سازمان نمونهٔ آزمون", ["senderLetterNo"] = $"ن-{r.Number}", ["senderLetterDate"] = r.Ctx.Day(-2), ["urgency"] = "normal",
+        ["subject"] = $"نامهٔ آزمون {r.Number}", ["summary"] = "خلاصهٔ نامهٔ آزمون", ["classification"] = "normal",
+        ["receivingUnit"] = r.Ctx.UnitValue(unit), ["letterScan"] = await r.Upload("نامه"),
+    };
+
+    private static Task<JsonObject> LoanStart(Run r) => Task.FromResult(new JsonObject
+    {
+        ["documentTitle"] = $"پروندهٔ آزمون {r.Number}", ["copyType"] = "physical", ["neededOn"] = r.Ctx.Day(2), ["days"] = 5,
+        ["reason"] = "بررسی سوابق برای آزمون مسیر",
+    });
+
+    // ============================================================================================ the driver
+    /// <summary>One case to drive: the process, who starts it, its variant and its unique number (for numbers the forms
+    /// must not repeat).</summary>
+    private sealed class Run(DemoContext ctx, string process, Starter starter, Variant variant, Numbers numbers)
+    {
+        private static readonly Lazy<byte[]> PdfFile = new(() => DemoFiles.Pdf("سند آزمون مسیرها", "این فایل را آزمون مسیرهای نمونه ساخته است."));
+
+        public DemoContext Ctx => ctx;
+        public string Process => process;
+        public Starter Starter => starter;
+        public Variant Variant => variant;
+        public int Number { get; } = numbers.Next("case", 1);
+
+        public int Next(string series, int first) => numbers.Next(series, first);
+
+        /// <summary>A PDF the starter uploads for a file field of the start form.</summary>
+        public Task<JsonObject> Upload(string name) => ctx.UploadFile(starter.Username, $"{name}-{Number}.pdf", PdfFile.Value, DemoFiles.PdfType);
+    }
+
+    private sealed class Numbers
+    {
+        private readonly ConcurrentDictionary<string, int> _next = new(StringComparer.Ordinal);
+        public int Next(string series, int first) => _next.AddOrUpdate(series, first, (_, n) => n + 1);
+        /// <summary>The series' next number is at least <paramref name="first"/>.</summary>
+        public void After(string series, int first) => _next[series] = first - 1;
+    }
+
+    /// <summary>Unique numbers for this test's cases; charter codes after every project code a record holds already (the
+    /// sample projects of «پروژه‌ها», and the charters another test of this class started, ended or not).</summary>
+    private async Task<Numbers> FreshNumbers(CancellationToken ct)
+    {
+        var used = await Db.Scalar<int?>("""
+            select max(substring(data->>'code' from 5)::int) from forms.records where data->>'code' ~ '^PRJ-[0-9]{3}$'
+            """, ct: ct);
+        var numbers = new Numbers();
+        numbers.After(Charters, Math.Max(200, (used ?? 0) + 1));
+        return numbers;
+    }
+
+    private const string Charters = "charter";
+
+    private sealed record Result(DemoCase Case, IReadOnlyList<Step> Trail, string End);
+
+    /// <summary>Whom a queue's step goes to: its first member (in the directory's order) or, case by case, each in turn.</summary>
+    private enum QueuePick { First, Rotate }
+
+    private sealed class PathFailure(string message) : Exception(message);
+
+    private const int MaxSteps = 30;
+
+    /// <summary>
+    /// Starts the case and completes its open steps one at a time, each as the person it lands with, until it ends; fails
+    /// (<see cref="PathFailure"/>) on an incident, a step without an assignee or candidates, a step left with someone the
+    /// four-eyes rule excludes, a queue nobody may take from, or a case that waits with no open step.
+    /// </summary>
+    private async Task<Result> Drive(Run run, QueuePick pick, CancellationToken ct)
+    {
+        var ctx = run.Ctx;
+        var c = await ctx.StartCase(run.Starter.Username, run.Process, await run.Variant.Start(run), ct);
+        var trail = new List<Step>();
+        var visits = new Dictionary<string, int>(StringComparer.Ordinal);
+        while (true)
+        {
+            var incidents = (await Db.Query<(string? Kind, string? NodeId, string Error)>(
+                "select kind, node_id, error from bpm.incidents where instance_id = @id and resolved_at is null order by created_at, id", new { id = c.Id }, ct)).ToList();
+            if (incidents.Count > 0)
+                throw new PathFailure($"case {c.Number}: incident {string.Join("; ", incidents.Select(i => $"[{i.Kind}] at {i.NodeId}: {i.Error}"))} after {Route(trail)}");
+            var (status, end) = await Db.One<(string Status, string? End)>("select status, end_reason from bpm.instances where id = @id", new { id = c.Id }, ct);
+            if (status == "completed") return new Result(c, trail, end ?? "");
+            if (status != "active") throw new PathFailure($"case {c.Number} is {status} after {Route(trail)}");
+            var open = (await Db.Query<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where instance_id = @id and status in ('open', 'waiting') order by created_at, id",
+                new { id = c.Id }, ct)).ToList();
+            if (open.Count == 0)
+            {
+                var tokens = await Db.Query<(string NodeId, string Status, string? WaitKind)>(
+                    "select node_id, status, wait_kind from bpm.tokens where instance_id = @id and status in ('active', 'waiting') order by created_at, id", new { id = c.Id }, ct);
+                throw new PathFailure($"case {c.Number} waits with no open step after {Route(trail)}; tokens: "
+                    + string.Join(", ", tokens.Select(t => $"{t.NodeId} ({t.Status}, {t.WaitKind ?? "-"})")));
+            }
+            if (trail.Count >= MaxSteps) throw new PathFailure($"case {c.Number} has not ended after {MaxSteps} steps: {Route(trail)}");
+            var task = open.FirstOrDefault(t => t.Status == "open")
+                       ?? throw new PathFailure($"case {c.Number}: only steps that wait ({string.Join(", ", open.Select(t => t.Name))}) after {Route(trail)}");
+            var actor = await Actor(ctx, task, pick, run.Number, ct);
+            var visit = visits[task.Name] = visits.GetValueOrDefault(task.Name) + 1;
+            var outcome = run.Variant.Decide?.GetValueOrDefault(task.Name) is { Length: > 0 } d ? d[Math.Min(visit, d.Length) - 1]
+                : task.Approval || task.Kind == "approval" ? "approve" : null;
+            var data = Merge(Processes[run.Process].Data(run, task.Name, actor), run.Variant.Set?.Invoke(run, task.Name));
+            await ctx.CompleteTask(actor, c.Id, task.Name, outcome, data, outcome is null or "approve" ? null : $"آزمون مسیر: {outcome}", ct);
+            trail.Add(new Step(task.Name, actor, outcome));
+        }
+    }
+
+    /// <summary>Who completes an open step: its assignee — never one the four-eyes rule excludes, nor someone who cannot
+    /// sign in —, or a member of its queue who may take it (the first, or each in turn).</summary>
+    private async Task<string> Actor(DemoContext ctx, TaskRow task, QueuePick pick, int number, CancellationToken ct)
+    {
+        if (task.AssigneeId is { } assignee)
+        {
+            var name = ctx.UsernameOf(assignee) ?? throw new PathFailure($"«{task.Name}» is assigned to {assignee}, who is no demo person");
+            if (task.ExcludedUsers.Contains(assignee)) throw new PathFailure($"«{task.Name}» is left with {name}, whom the four-eyes rule excludes from it");
+            if (!DemoScenario.Accounts.Contains(name)) throw new PathFailure($"«{task.Name}» is assigned to {name}, who cannot sign in");
+            return name;
+        }
+        if (!task.HasCandidates) throw new PathFailure($"«{task.Name}» has neither an assignee nor candidates");
+        var key = string.Join("|", task.ProcessId, task.NodeId, string.Join(",", task.CandidateUsers), string.Join(",", task.CandidateGroups),
+            string.Join(",", task.CandidateUnits), string.Join(",", task.CandidateRoleKeys), string.Join(",", task.ExcludedUsers.Order()));
+        var members = await _queues.GetOrAdd(key, _ => new Lazy<Task<List<string>>>(() => Members(ctx, task, ct))).Value;
+        if (members.Count == 0) throw new PathFailure($"nobody may take «{task.Name}» from its queue");
+        return pick == QueuePick.First ? members[0] : members[number % members.Count];
+    }
+
+    /// <summary>The demo people who may take a queue's step (in the directory's order): the engine's own answer.</summary>
+    private static async Task<List<string>> Members(DemoContext ctx, TaskRow task, CancellationToken ct)
+    {
+        var process = await ctx.With(DemoSeeder.AdminUsername, (sp, _) => sp.GetRequiredService<ProcessDefinitions>().Get(task.ProcessId, ct));
+        var members = new List<string>();
+        foreach (var account in DemoScenario.Accounts)
+        {
+            if (task.ExcludedUsers.Contains(ctx.User(account))) continue;
+            var acting = await ctx.With(account, (sp, who) => sp.GetRequiredService<ProcessEngine>().ActingFor(who, task, process, ct));
+            if (acting is { OnBehalfOf: null }) members.Add(account);
+        }
+        return members;
+    }
+
+    private readonly ConcurrentDictionary<string, Lazy<Task<List<string>>>> _queues = new(StringComparer.Ordinal);
+
+    private static JsonObject? Merge(JsonObject? data, JsonObject? set)
+    {
+        if (set is null) return data;
+        var merged = data ?? new JsonObject();
+        foreach (var (k, v) in set) merged[k] = v?.DeepClone();
+        return merged;
+    }
+
+    /// <summary>What the case should have done: end where its variant says, through the steps it must take and past the
+    /// ones it must skip.</summary>
+    private static List<string> Expected(Run run, Result result)
+    {
+        var problems = new List<string>();
+        var end = run.Variant.End(result.Trail);
+        if (result.End != end) problems.Add($"ended at «{result.End}», not «{end}»");
+        foreach (var step in run.Variant.Through ?? [])
+            if (!result.Trail.Any(s => s.Task == step)) problems.Add($"did not go through «{step}»");
+        foreach (var step in run.Variant.Skips ?? [])
+            if (result.Trail.Any(s => s.Task == step)) problems.Add($"went through «{step}»");
+        return problems;
+    }
+
+    private static string Route(IReadOnlyList<Step> trail) =>
+        trail.Count == 0 ? "the start" : string.Join(" → ", trail.Select(s => $"{s.Task} ({s.Actor}{(s.Outcome is null ? "" : ": " + s.Outcome)})"));
+
+    private async Task<DemoContext> Context(CancellationToken ct)
+    {
+        var ctx = new DemoContext(demo.App.Services, new DemoSeedOptions());
+        await ctx.Refresh(ct);
+        return ctx;
+    }
+}

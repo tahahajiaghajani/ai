@@ -31,8 +31,14 @@ public sealed class DemoHr : IDemoWorkspace
     public static class Leave
     {
         public const string Name = "درخواست مرخصی";
+        /// <summary>The direct manager's approval (everyone but the CEO, who has no manager above him).</summary>
         public const string ManagerApproval = "تأیید مدیر مستقیم";
+        /// <summary>The second level for more than three days: the manager of the direct manager — unless the direct manager is
+        /// the CEO (a deputy's leave, or the leave of a unit directly under the CEO), whose approval is the last level.</summary>
         public const string DeputyApproval = "تأیید معاون";
+        /// <summary>The CEO's own leave: the HR deputy arranges his substitute and the notice to the board (nobody above him
+        /// approves it), then امور کارکنان registers it.</summary>
+        public const string CeoLeave = "هماهنگی معاون سرمایهٔ انسانی";
         public const string Registration = "ثبت در امور کارکنان";
         public const string Done = "تأیید و ثبت شد";
         /// <summary>The fields only امور کارکنان fills (hidden before its step).</summary>
@@ -52,7 +58,7 @@ public sealed class DemoHr : IDemoWorkspace
         public const string Hired = "استخدام انجام شد";
         public const string NotHired = "بدون استخدام";
         /// <summary>Above these the CEO approves too: more than <see cref="CeoHeadcount"/> people or a monthly salary above
-        /// <see cref="CeoSalary"/> rials.</summary>
+        /// <see cref="CeoSalary"/> rials — unless he asked for them himself or approved already in the HR deputy's place.</summary>
         public const int CeoHeadcount = 2;
         public const long CeoSalary = 800_000_000;
         public static readonly string[] ReviewFields = ["budgetLine", "hrOpinion"];
@@ -103,7 +109,7 @@ public sealed class DemoHr : IDemoWorkspace
         await ctx.Grant(training.SecurableId, DemoPrincipal.Everyone, "read", "همه تقویم آموزشی را می‌بینند", ct: ct);
 
         await ctx.CreateProcess(WorkspaceKey, LeaveKey, Leave.Name, LeaveProcess(ctx), new DemoProcessOptions(
-            "مرخصی با تأیید مدیر، تأیید معاون برای بیش از سه روز و ثبت در امور کارکنان", WorkspaceName, "calendar",
+            "مرخصی با تأیید مدیر، تأیید معاون برای بیش از سه روز و ثبت در امور کارکنان؛ مرخصی مدیرعامل با هماهنگی معاون سرمایهٔ انسانی", WorkspaceName, "calendar",
             Settings: Settings("LV", "{{leaveType == 'hourly' ? 'مرخصی ساعتی' : 'مرخصی ' + faDigits(days) + ' روزه'}}")), ct);
         var recruitment = await ctx.CreateProcess(WorkspaceKey, RecruitmentKey, Recruitment.Name, RecruitmentProcess(ctx), new DemoProcessOptions(
             "درخواست نیروی تازه از سوی مدیران تا صدور حکم", WorkspaceName, "user-add", Settings: Settings("RC", "جذب {{jobTitle}}")), ct);
@@ -260,16 +266,26 @@ public sealed class DemoHr : IDemoWorkspace
         """);
 
     // -------------------------------------------------------------------------------------------- processes
+    /// <summary>
+    /// «درخواست مرخصی»: the direct manager approves; more than three days goes one level higher (the manager's manager)
+    /// unless the direct manager who approved is the CEO — a deputy's leave, or that of a unit directly under the CEO, is the
+    /// CEO's to approve and nobody's above him. The CEO's own leave has no approver above him: the HR deputy arranges it
+    /// (his substitute, the notice to the board) and امور کارکنان registers it like every other.
+    /// </summary>
     private static Raval.Modules.Bpm.Model.SimpleModel LeaveProcess(DemoContext ctx)
     {
         var a = ctx.Assign;
+        var ceo = ctx.User(DemoDirectory.RootManager);
         var hrHidden = States(("hidden", Leave.HrFields));
         return Model(
         [
             Start("start", "ثبت درخواست مرخصی", LeaveKey, hrHidden),
+            Xor("byCeo", "مرخصی مدیرعامل؟"),
+            Task("ceoLeave", Leave.CeoLeave, a.UnitManager("hr"), LeaveKey, "P1D", hrHidden),
             Approval("manager", Leave.ManagerApproval, a.InitiatorManager(), LeaveKey, "P1D", hrHidden),
             Xor("managerResult", "نظر مدیر؟"),
             Xor("longLeave", "بیش از سه روز؟"),
+            Xor("ceoApproved", "مدیر مستقیم، مدیرعامل است؟"),
             Approval("deputy", Leave.DeputyApproval, a.ManagerChain(2), LeaveKey, "P1D", hrHidden),
             Xor("deputyResult", "نظر معاون؟"),
             Task("register", Leave.Registration, a.Role("hr-expert"), LeaveKey, "P2D",
@@ -280,12 +296,17 @@ public sealed class DemoHr : IDemoWorkspace
             End("rejected", Rejected),
         ],
         [
-            Flow("start", "manager"),
+            Flow("start", "byCeo"),
+            Flow("byCeo", "ceoLeave", "بله", InitiatorIs(ceo)),
+            Default("byCeo", "manager", "خیر"),
+            Flow("ceoLeave", "register"),
             Flow("manager", "managerResult"),
             Flow("managerResult", "longLeave", "تأیید", Approved("manager")),
             Default("managerResult", "notifyRejected", "رد"),
-            Flow("longLeave", "deputy", "بیش از ۳ روز", "days > 3"),
+            Flow("longLeave", "ceoApproved", "بیش از ۳ روز", "days > 3"),
             Default("longLeave", "register", "تا ۳ روز"),
+            Flow("ceoApproved", "register", "بله؛ تأیید مدیرعامل بس است", DoneBy("manager", ceo)),
+            Default("ceoApproved", "deputy", "خیر"),
             Flow("deputy", "deputyResult"),
             Flow("deputyResult", "register", "تأیید", Approved("deputy")),
             Default("deputyResult", "notifyRejected", "رد"),
@@ -295,9 +316,15 @@ public sealed class DemoHr : IDemoWorkspace
         ]);
     }
 
+    /// <summary>
+    /// «درخواست جذب و استخدام نیرو»: HR reviews, the HR deputy approves (a request of the HR deputy's own goes to the CEO by
+    /// the four-eyes rule), and more than two people or a high salary needs the CEO too — unless the CEO asked for them himself
+    /// or has approved already in the deputy's place: nobody approves his own request, nor twice.
+    /// </summary>
     private static Raval.Modules.Bpm.Model.SimpleModel RecruitmentProcess(DemoContext ctx)
     {
         var a = ctx.Assign;
+        var ceo = ctx.User(DemoDirectory.RootManager);
         static string[] Fields(params string[][] groups) => [.. groups.SelectMany(g => g)];
         return Model(
         [
@@ -309,6 +336,7 @@ public sealed class DemoHr : IDemoWorkspace
                 States(("hidden", Fields(Recruitment.ScreeningFields, Recruitment.InterviewFields, Recruitment.ContractFields)))),
             Xor("deputyResult", "نظر معاون؟"),
             Xor("needsCeo", "نیاز به تأیید مدیرعامل؟"),
+            Xor("ceoAlready", "درخواست یا تأیید مدیرعامل؟"),
             Approval("ceo", Recruitment.CeoApproval, a.UnitManager(DemoDirectory.RootKey), RecruitmentKey, "P2D",
                 States(("hidden", Fields(Recruitment.ScreeningFields, Recruitment.InterviewFields, Recruitment.ContractFields)))),
             Xor("ceoResult", "نظر مدیرعامل؟"),
@@ -330,8 +358,10 @@ public sealed class DemoHr : IDemoWorkspace
             .. Chain("start", "review", "deputy", "deputyResult"),
             Flow("deputyResult", "needsCeo", "تأیید", Approved("deputy")),
             Default("deputyResult", "notifyRejected", "رد"),
-            Flow("needsCeo", "ceo", "بیش از دو نفر یا حقوق بالا", $"headcount > {Recruitment.CeoHeadcount} || proposedSalary > {Recruitment.CeoSalary}"),
+            Flow("needsCeo", "ceoAlready", "بیش از دو نفر یا حقوق بالا", $"headcount > {Recruitment.CeoHeadcount} || proposedSalary > {Recruitment.CeoSalary}"),
             Default("needsCeo", "screening", "خیر"),
+            Flow("ceoAlready", "screening", "بله؛ تأیید دوباره لازم نیست", $"{InitiatorIs(ceo)} || {DoneBy("deputy", ceo)}"),
+            Default("ceoAlready", "ceo", "خیر"),
             Flow("ceo", "ceoResult"),
             Flow("ceoResult", "screening", "تأیید", Approved("ceo")),
             Default("ceoResult", "notifyRejected", "رد"),
