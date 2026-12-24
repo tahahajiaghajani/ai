@@ -1,0 +1,578 @@
+# Demo package, full export/import and a fresher look («بستهٔ نمایشی»)
+
+The owner wants to present Raval from start to end, with realistic processes, without preparing anything by hand:
+
+- install the latest version;
+- **import one file** (as a backup is restored);
+- sign in as different people (switching in one click) and take each process from its first step to its end.
+
+The app must also **export all its data** to one file just as easily, and import such a file.
+
+Last, two small rounds of polish:
+
+- **UX:** permissions decide who may start, see and fill a process or a form (that is how work is «assigned»). They are
+  hidden under the «…» menu today and must be easy to find everywhere.
+- **UI:** better colours and buttons, done centrally and cheaply.
+
+## 1. Parts and owners
+
+| Part | Owner | Branch |
+|---|---|---|
+| §2 one-file export and import (restore from the browser), CLI `export`, packages in `restore` | A | `raval/demo-io` |
+| §4 seeder core, people and organisation, HR workspace, scenario tests | B1 | `raval/demo-seed` |
+| §3 demo mode and quick sign-in / user switching | B2 | `raval/demo-mode` |
+| §4.5 project-management workspace (from B1's branch) | C | `raval/demo-seed-pmo` |
+| §4.6 EDMS workspace (from B1's branch) | D | `raval/demo-seed-edms` |
+| §5 UI/UX refresh | E | `raval/ui-refresh` |
+| §6 CLI `demo-package`, merging, the guide, CI | M | `raval/demo-trial` |
+
+The shared contracts are already committed with this file:
+
+- migration `0545_identity_demo_accounts.sql` (`iam.users.demo`);
+- `Modules/Identity/DemoSettings.cs` (settings section `demo`);
+- `Modules/Demo/DemoSeeder.cs`, holding the signatures the CLI calls.
+
+Do not change their shape; add to them.
+
+## 2. One-file export and import (A)
+
+### 2.1 The package (`.ravbak`)
+
+A zip archive that holds:
+
+| Entry | Contents |
+|---|---|
+| `manifest.json` | See below. |
+| `database.dump` | `pg_dump -Fc` of the whole database, made online and consistent, as the backup service makes it. |
+| `blobs/<the store's own relative paths>` | Every file of the attachment store that the database refers to. The store is content-addressed, so these are names of hex digests and the folders they sit in. |
+
+The manifest is `{format: 1, app: "raval", kind: "export" | "demo" | "backup", version, createdAt, jalali, keyId,
+database, pgVersion, dump: {file, bytes, sha256}, blobs: {count, bytes}, counts: {users, workspaces, forms, processes,
+cases, records, documents}, organization}`.
+
+- `kind` is `export` when an operator asks for it in the browser or with `raval export`, and `demo` when
+  `raval demo-package` writes it (§6).
+- `keyId` is `MasterKeyEscrow.KeyIdOf` of the server that wrote the package.
+- `organization` is the name in the branding settings, if any.
+
+`BackupPackage` (namespace `Raval.Modules.Admin`, owned by A) is the one place that reads and writes packages. Both the
+browser and the CLIs use it:
+
+```csharp
+public static class BackupPackage {
+  public const string Extension = ".ravbak";
+  // dumps `database` of options' PostgreSQL server as the application's account, packs the files of `blobsDir` the
+  // database refers to, writes the manifest; streams (never the whole dump in memory); returns the manifest.
+  public static Task<PackageManifest> Write(RavalOptions options, string database, string blobsDir, string outFile,
+      string kind, CancellationToken ct);
+  // opens and checks a package without extracting it (structure, manifest, sizes, names); throws ApiException.BadRequest
+  // with a Persian message for a file that is not a Raval package or is damaged.
+  public static PackageManifest Inspect(string file);
+}
+```
+
+### 2.2 Export
+
+On the Operations page, «پشتیبان‌گیری» tab, the button «خروجی کامل» queues a job (kind `admin.export`, lane system,
+owner = the person, `Admit`). The job:
+
+- writes `raval-export-<jalali>-<time>.ravbak` into the backups folder;
+- records a `core.backups` row of kind `export`.
+
+When it is done:
+
+- the row offers «دریافت»: `GET /api/admin/backups/{id}/download`, streamed with range support,
+  `.RequireRateLimiting(HeavyWork.Files)`, audited `backup.downloaded`;
+- the person who asked is notified.
+
+Rights:
+
+- export and download need ManageBackups **and** being a system administrator (`Administrators.Is`), because the
+  file holds every record;
+- the existing pruning keeps the newest export and removes older ones by `KeepDays`.
+
+`raval export [--out FILE] [--data-dir DIR] [--pg-bin DIR]` does the same from the command line.
+
+### 2.3 Import (restore from a file)
+
+Import is the restore of a backup, from the browser. Same tab, button «بازگردانی از فایل».
+
+1. **Upload.** `POST /api/admin/backups/import` streams the file to disk at `<data>/restore/incoming/<id>.ravbak`.
+   - It is never buffered in memory.
+   - The limit is the setting `backup.maxImportGb` (default 50).
+   - It needs ManageBackups and a system administrator.
+   - The response is `BackupPackage.Inspect` plus the key situation (`sameKey` or `otherKey`) and the version check.
+     A package of a **newer** version is refused: «ابتدا نسخهٔ … را نصب کنید».
+2. **Confirm.** `POST /api/admin/backups/import/{id}/restore` takes:
+   - `{confirm: "بازگردانی"}`;
+   - re-authentication (`AuthModule.Reauthenticate`: password, or the second factor's code when the person has one);
+   - optional key escrow: the file's text and its passphrase.
+
+   The server then:
+   - writes `<data>/restore/pending.json` with the file, who asked (id, username, name), when, and the key plan from
+     `RestoreKeys.Decide`;
+   - audits `backup.restore_requested` in the current database;
+   - answers 202;
+   - stops with `HardwareTierService.RestartExitCode` (3011) after the response is flushed.
+
+   Under the Windows service, the recovery actions start it again, as the hardware tier relies on. Elsewhere the answer
+   says the server must be started again.
+3. **Apply.** At start, before migrations, `StagedRestore.ApplyPending(options, log)` runs. It is called from
+   `ServerHost`'s start path; tests call it directly.
+   1. Restore into a **new** database `<db>__restore`:
+      - the superuser of raval.json creates the database (owner = the application's role) and its extensions (the
+        install's list);
+      - `pg_restore` runs **as the application's role**, never the superuser, with `--no-owner --no-acl --role=<app>`;
+      - it uses a TOC list (`pg_restore -l`, filtered, `-L`) that keeps only allowed entry types in Raval's schemas and
+        drops `EXTENSION`, `EVENT TRIGGER`, `FOREIGN DATA WRAPPER`, `SERVER`, `USER MAPPING`, `PUBLICATION`,
+        `SUBSCRIPTION`, `PROCEDURAL LANGUAGE`, and functions in languages other than sql/plpgsql. Anything unexpected
+        refuses the restore.
+
+      A crafted dump must not run code as the superuser.
+   2. On success:
+      - rename the live database to `<db>__before_restore_<stamp>`, dropping an older one of that name pattern first;
+      - rename `<db>__restore` to `<db>`.
+
+      On failure: drop `<db>__restore`, keep the live database, and record the error for the page.
+   3. Then, against the restored database:
+      - run this version's migrations and `Seeder.Run`;
+      - copy the package's missing blobs into the store, with each name checked (no `..`, no rooted paths, hex names
+        only);
+      - set the kept chain heads aside, as `raval restore` does (`AuditService.SetHeadsAside`);
+      - clear `iam.sessions`: everyone signs in again.
+   4. **Other key** (`keyId` differs and no escrow was given):
+      - the secrets stored in the database stay unreadable and must be entered again, as with `--keep-key`;
+      - the package's audit rows cannot be verified here. They are moved to `core.audit_log_foreign` (migration `06xx`:
+        the row as JSON, the source key id, and when it was imported), with the append-only guard disabled around the
+        move, as migrations do;
+      - `core.audit_log`, the anchors and the verifications are emptied, so the sealer starts a fresh keyed chain;
+      - for kind `demo` the rows are dropped rather than kept.
+
+      With an escrow, the key is adopted as `raval restore --key-file` does.
+   5. Last:
+      - audit `system.restored` in the new chain with the requester, file name, sha256, manifest summary, key plan and
+        rows set aside;
+      - write the restore log to `<data>/logs/restore-<stamp>.log`;
+      - move the package to `<data>/restore/done/`.
+
+   The page meanwhile shows a full-screen «در حال بازگردانی…». It polls `/api/health` until the server answers, then
+   goes to the sign-in page with a notice. A failed apply shows its error on the Operations page:
+   `GET /api/admin/backups/restore/last`.
+4. **CLI.** `raval restore` also accepts a `.ravbak`: it extracts to a temp folder and continues as today.
+5. **First run.** On a system with no forms or processes of its own, the home page shows system administrators one card
+   «شروع سریع». It links to the import, and to the demo package when one is downloaded.
+
+Tests:
+
+- package round trip: write, inspect, restore into another database;
+- the TOC filter refuses an event trigger or a foreign server;
+- zip slip and a size bomb are refused;
+- a newer version is refused;
+- same key versus other key: the audit chain verifies after the restore, and the foreign rows are kept;
+- rights: an administrator without ManageBackups is refused, and an API token is refused with `session_required`;
+- the endpoints are in `ApiScopes` on purpose (scope admin).
+
+## 3. Demo mode and quick sign-in (B2)
+
+`DemoSettings` (section `demo`, ManageSecurity):
+
+- `Enabled` (default false);
+- `Notice`: an optional line shown in the banner.
+
+`iam.users.demo` marks demo accounts. Only the seeder sets it; there is no API that sets it.
+
+When demo mode is on:
+
+- `GET /api/auth/demo` (anonymous) lists the active demo accounts with id, display name, title, unit, roles (names),
+  a colour, and the workspace hints the seeder stores in `attributes.demoHint`. When the mode is off it answers 404.
+- `POST /api/auth/demo/signin {userId}` (anonymous, CSRF header, rate-limited as the login is) signs in as that demo
+  account.
+  - It is the password sign-in without the password: the network policy, the status checks and `MfaPolicy.Demands` all
+    apply.
+  - It is audited `auth.demo_signin`.
+  - It is refused when the mode is off (404) and for accounts that are not demo accounts (404).
+- `POST /api/auth/demo/switch {userId}` works from a session only (an API token gets `session_required`). It ends the
+  current session, starts one for the target and is audited `auth.demo_switch` (from, to).
+
+On the page:
+
+- The sign-in page gets a section «ورود سریع (نسخهٔ نمایشی)». Its cards are grouped by workspace hint and show the name,
+  title and unit; one click signs in.
+- The header gets a «تغییر کاربر» button with the current person's avatar. It opens a searchable popover of the demo
+  accounts, grouped by hint, with title and unit; one click switches. After a switch the page reloads to `/`, which drops
+  the query cache and the live connection.
+- A thin banner «نسخهٔ نمایشی» shows the notice.
+- The health page shows a warning «حالت نمایشی روشن است».
+- The users page shows a tag «نمایشی» on demo accounts.
+
+Tests: off means 404; a non-demo target is refused; a disabled account is refused; a network rule applies; switch
+needs a session; audits are written.
+
+## 4. The demo content (B1, C, D)
+
+### 4.1 Architecture
+
+`Raval.Modules.Demo` is server code, so `raval demo-package` (§6) and the tests run the same seeder.
+
+`DemoSeeder.Run(IServiceProvider root, DemoSeedOptions, ct)`:
+
+- opens a scope;
+- refuses when any `iam.users.demo` exists;
+- builds the directory (§4.3) and settings (§4.2);
+- runs every `IDemoWorkspace` found in the assembly by `Order`: first `Seed`, then `SeedCases` (§4.7).
+
+A workspace class lives in its own file (`DemoHr.cs`, `DemoPmo.cs`, `DemoEdms.cs`), so the owners never edit the same
+file. It works through the services as the person who would do it: `DemoContext.As("pm.hosseini")` gives a
+`UserContext`. It uses the services, never SQL, except for what has no service (the `demo` flag, the first admin).
+
+`DemoContext` (B1) offers:
+
+- lookups: `User(username)`, `Unit(key)`, `Role(code)`, `Group(key)`, `Workspace(key)`;
+- `CreateWorkspace`;
+- `CreateForm(ws, key, title, schema, kind)`, which creates and publishes;
+- `CreateProcess(ws, key, name, BpmnWriter.SimpleModel or xml, …)`, which creates, saves, lints (no errors allowed) and
+  publishes;
+- `Grant(securableId, principal, level)`;
+- `AddRecord(username, formKey, data)`;
+- `StartCase(username, processKey, data)`;
+- `CompleteTask(username, caseId, taskName, outcome, data)`, which asserts the task is that person's;
+- `UploadDocument(username, library, folder, fileName, bytes)`.
+
+Each of these throws, with what failed, the moment anything is off.
+
+Processes are built with `BpmnWriter` (`SimpleModel`, auto-layout) and its config: assignments, `form`, `fieldStates`,
+`approval: true`, due dates, notifications. Field keys are lowerCamel and Latin; labels are Persian.
+
+Forms are realistic, with 8–16 fields each:
+
+- the right types: date (Jalali), currency with words, nationalCode, mobile, sheba sensitive, user, orgUnit, lookup, file;
+- required fields, `visibleIf`, and calculations (days between dates, totals, tax, risk score and level);
+- options with Latin values and Persian labels.
+
+### 4.2 Settings the seeder sets
+
+- `demo.Enabled = true`, with the notice «نسخهٔ نمایشی — همهٔ نام‌ها و داده‌ها ساختگی‌اند».
+- Branding organisation «بانک نمونه», when a branding section exists.
+- No MFA requirement, no password expiry, no network rules.
+- A session lifetime of at least 8 hours.
+
+All demo accounts share the password `Raval-Demo-1405` (`DemoSeeder.DefaultPassword`). They are active, not required to
+change it, and have `demo = true`.
+
+### 4.3 The organisation (B1)
+
+The root unit is renamed «بانک نمونه»; its manager is `ceo`.
+
+| Unit key | Name | Parent | Manager |
+|---|---|---|---|
+| hr | معاونت سرمایهٔ انسانی و پشتیبانی | root | hr.deputy |
+| hr-personnel | ادارهٔ امور کارکنان | hr | hr.head |
+| hr-training | ادارهٔ آموزش و توسعه | hr | hr.training |
+| it | معاونت فناوری اطلاعات | root | it.deputy |
+| it-pmo | دفتر مدیریت پروژه‌ها | it | pmo.head |
+| it-dev | ادارهٔ توسعهٔ نرم‌افزار | it | dev.head |
+| it-infra | ادارهٔ زیرساخت و شبکه | it | infra.head |
+| fin | معاونت مالی | root | fin.deputy |
+| fin-acc | ادارهٔ حسابداری | fin | fin.acc |
+| fin-treasury | ادارهٔ خزانه‌داری | fin | fin.treasury |
+| sec | ادارهٔ دبیرخانه و اسناد | root | sec.head |
+| legal | ادارهٔ حقوقی و قراردادها | root | legal.head |
+
+People: username, name and title. Each sits in the unit they manage, or the unit given.
+
+| Username | Name | Title |
+|---|---|---|
+| admin | مدیر سامانه | system administrator; root unit; takes part in no process |
+| ceo | دکتر کامران رستگار | مدیرعامل |
+| hr.deputy | مریم احمدی | معاون سرمایهٔ انسانی |
+| hr.head | رضا کریمی | رئیس امور کارکنان |
+| hr.expert | زهرا موسوی | کارشناس امور کارکنان (hr-personnel) |
+| hr.training | سارا نوری | رئیس آموزش و توسعه |
+| it.deputy | حمید صادقی | معاون فناوری اطلاعات |
+| pmo.head | نرگس جعفری | رئیس دفتر مدیریت پروژه‌ها |
+| pm.hosseini | امیر حسینی | مدیر پروژه (it-pmo) |
+| pm.mohammadi | لیلا محمدی | مدیر پروژه (it-pmo) |
+| dev.head | بهزاد کاظمی | رئیس توسعهٔ نرم‌افزار |
+| dev.ghasemi | محمد قاسمی | کارشناس ارشد نرم‌افزار (it-dev) |
+| infra.head | فاطمه رحیمی | رئیس زیرساخت و شبکه |
+| fin.deputy | بهرام اکبری | معاون مالی |
+| fin.acc | الهام شریفی | رئیس حسابداری |
+| fin.treasury | جواد یزدانی | خزانه‌دار |
+| sec.head | نیلوفر فرهادی | رئیس دبیرخانه و اسناد |
+| sec.archive | کیوان فتحی | مسئول بایگانی (sec) |
+| legal.head | شیرین صالحی | رئیس حقوقی و قراردادها |
+
+Every name is fictional. Give each person an email `<username>@bank.example` and a mobile `0912…`.
+
+Business roles (code: name → holders, each in their unit):
+
+- `hr-expert`: کارشناس منابع انسانی → hr.expert
+- `training-expert`: کارشناس آموزش → hr.training
+- `project-manager`: مدیر پروژه → pm.hosseini, pm.mohammadi
+- `pmo-manager`: مدیر دفتر پروژه‌ها → pmo.head
+- `accountant`: کارشناس مالی → fin.acc
+- `treasurer`: خزانه‌دار → fin.treasury
+- `secretariat`: مسئول دبیرخانه → sec.head
+- `archivist`: مسئول بایگانی → sec.archive
+- `legal-expert`: کارشناس حقوقی → legal.head
+- `it-support`: مسئول تجهیزات و دسترسی‌ها → infra.head
+
+Groups (key: name → members):
+
+- `managers`: مدیران → every unit manager and ceo
+- `hr-team`: تیم سرمایهٔ انسانی → hr.deputy, hr.head, hr.expert, hr.training
+- `recruitment-committee`: کمیتهٔ جذب → hr.deputy, hr.head, it.deputy
+- `pmo-team`: تیم مدیریت پروژه → pmo.head, pm.hosseini, pm.mohammadi
+- `ccb`: کمیتهٔ کنترل تغییرات → it.deputy, pmo.head, dev.head
+- `risk-committee`: کمیتهٔ ریسک → it.deputy, pmo.head, fin.deputy, legal.head
+- `finance-team`: تیم مالی → fin.deputy, fin.acc, fin.treasury
+- `doc-reviewers`: بازبینان اسناد → legal.head, hr.head, dev.head
+- `secretariat-team`: دبیرخانه → sec.head, sec.archive
+
+`attributes.demoHint` holds the workspaces each person shows up in («منابع انسانی»، «مدیریت پروژه»، «اسناد»), for the
+quick sign-in.
+
+### 4.4 Workspace «منابع انسانی» (B1, key `hr`, colour green)
+
+Permissions:
+
+- everyone may start the leave request and the document requests and sees their own items;
+- `hr-team` manages the workspace;
+- `managers` may start recruitment;
+- `hr-expert` may start clearance.
+
+Processes (`→` is the order; «تأیید» is an approval with approve/reject; a reject notifies the initiator and ends at
+«رد شد»):
+
+1. **`leave-request` «درخواست مرخصی»** (case form `leave-request`).
+   - Fields: type (استحقاقی، استعلاجی، بدون حقوق، ساعتی); from/to dates; days (calculated); for hourly, a date and
+     from/to time; substitute (user); reason; contact mobile; medical certificate (file, required for استعلاجی).
+   - HR's fields, hidden before HR's step: registered in attendance (checkbox), remaining balance, HR note.
+   - Steps: start → «تأیید مدیر مستقیم» (initiatorManager, due 1 business day) → if days > 3, «تأیید معاون»
+     (managerChain level 2) → «ثبت در امور کارکنان» (role hr-expert, HR fields editable, due 2 business days) → notify
+     the initiator → end «تأیید و ثبت شد».
+2. **`recruitment` «درخواست جذب و استخدام نیرو»**.
+   - Fields: job title, requesting unit (orgUnit, default the initiator's), headcount, contract type, minimum degree,
+     fields of study, years of experience, duties, skills, proposed salary (currency), reason (replacement/expansion),
+     needed by.
+   - Steps: start (managers) → «بررسی کارشناسی منابع انسانی» (hr-expert: budget-line yes/no, opinion) → «تأیید معاون
+     سرمایهٔ انسانی» (unitManager of `hr`, fixed) → if headcount > 2 or salary > ۸۰۰٬۰۰۰٬۰۰۰ ریال, «تأیید مدیرعامل»
+     (unitManager root) → «غربالگری و معرفی نامزدها» (hr-expert: a grid of candidates with name, degree, years and
+     score; resumes) → «مصاحبهٔ تخصصی» (the initiator, `sameAs` start: selected candidate, score, recommendation) →
+     «صدور حکم و قرارداد» (hr-expert: start date, contract number) → notify → end.
+3. **`clearance` «تسویه‌حساب کارکنان»**.
+   - Fields: employee (user), unit (orgUnit), last working day, reason (استعفا/بازنشستگی/پایان قرارداد/انتقال),
+     personnel number, notes.
+   - Steps: start (hr-expert) → parallel split:
+     - «تحویل کار و اموال» (unitManager, unitFrom variable = the unit field);
+     - «تسویهٔ تجهیزات و دسترسی‌ها» (it-support: laptop returned, accounts disabled);
+     - «تسویهٔ مالی» (accountant: loan balance and advance as currency, settled);
+     - «تسویهٔ اسناد» (archivist: documents returned).
+
+     Then join → «تأیید نهایی و صدور برگ تسویه» (unitManager of hr-personnel) → notify the participants → end.
+
+### 4.5 Workspace «مدیریت پروژه» (C, key `pmo`, colour indigo)
+
+Lists:
+
+- `projects` «پروژه‌ها»: name, code, project manager (user), sponsor (user), unit, start, end, budget (currency),
+  progress %, status. Status is a form workflow: پیشنهادی → در حال اجرا → متوقف ↔ در حال اجرا → بسته‌شده, with who
+  allowed per transition.
+  - Seed 5 projects with fictional bank projects:
+    - «پیاده‌سازی بانکداری باز»;
+    - «نوسازی سامانهٔ کارت»;
+    - «مهاجرت مرکز داده»;
+    - «احراز هویت دیجیتال (eKYC)»;
+    - «همراه‌بانک نسخهٔ ۵».
+- `contractors` «پیمانکاران»: name, national id, economic code, contact person, mobile, sheba (sensitive, mask last4),
+  contract number and ceiling.
+  - Seed 5 fictional companies.
+
+Permissions:
+
+- `pmo-team` manages the workspace;
+- the IT units (subunits included) may report risks and change requests;
+- `project-manager` may start invoices;
+- `finance-team` sees invoices;
+- `managers` may start charters.
+
+Processes:
+
+1. **`risk` «ثبت و پایش ریسک»**. The case form `risk` is the risk register.
+   - Fields:
+     - project (lookup → projects; fills the project manager into a user field `projectManager`);
+     - title, category, description, causes, consequences;
+     - probability and impact (1–5);
+     - score (calculated, probability × impact);
+     - level (calculated: ≥15 بحرانی، ≥8 بالا، ≥4 متوسط، otherwise کم);
+     - risk owner (user), response strategy (اجتناب/کاهش/انتقال/پذیرش), actions, deadline;
+     - monitoring notes, closed on.
+   - Steps: start (reporter: project to consequences) → «ارزیابی ریسک» (assignment variable `projectManager`:
+     probability, impact, owner, strategy) → if score ≥ 12, «تصمیم کمیتهٔ ریسک» (candidates `risk-committee`: decision,
+     budget, note) → «اجرای اقدامات پاسخ» (variable `riskOwner`: actions taken, evidence file) → «تأیید و بستن ریسک»
+     (sameAs the assessment: approve closes it, reject returns to the actions) → end.
+2. **`invoice` «تأیید صورتحساب پیمانکار»**.
+   - Fields:
+     - project (lookup), contractor (lookup; fills the sheba);
+     - invoice number and date, period/services;
+     - amount (currency, ریال), VAT 10% (calculated), total (calculated);
+     - accepted progress %, invoice file;
+     - accounting fields: account code, voucher number;
+     - payment fields: payment date, tracking number.
+   - Steps: start (project-manager) → «کنترل دفتر مدیریت پروژه» (pmo-manager: approve / «نیاز به اصلاح», which goes to
+     «اصلاح صورتحساب» by the initiator and back) → if total > ۲٬۰۰۰٬۰۰۰٬۰۰۰ ریال, «تأیید معاون فناوری» (unitManager of
+     `it`) → «بررسی و ثبت سند مالی» (accountant) → «پرداخت» (treasurer) → notify the initiator → end.
+3. **`change-request` «درخواست تغییر»**.
+   - Fields: project (lookup → `projectManager`), title, type (دامنه/زمان/هزینه/فنی), description, justification,
+     urgency, attachment.
+   - Steps: start → «تحلیل اثر» (variable `projectManager`: time impact in days, cost impact, scope/quality impact,
+     risks, recommendation) → «تصمیم کمیتهٔ کنترل تغییرات» (candidates `ccb`; outcomes approve/reject/defer through an
+     exclusive gateway) → on approve, «اعمال تغییر در برنامه» (sameAs the analysis: baseline updated, new end date) →
+     notify the initiator → end.
+4. **`project-charter` «منشور و شروع پروژه»**.
+   - Fields: name, code, requesting unit, sponsor, goals, scope, out of scope, deliverables, budget, start/end dates,
+     stakeholders, initial risks.
+   - Steps: start (managers) → «بررسی دفتر مدیریت پروژه» (pmo-manager: priority and assessment; approve / return for
+     correction to the initiator) → «تأیید معاون فناوری» (unitManager `it`) → if budget > ۱۰٬۰۰۰٬۰۰۰٬۰۰۰ ریال,
+     «تأیید مدیرعامل» → «تعیین مدیر پروژه» (pmo-manager: a project manager user, required) → a project record created in
+     `projects` (formRecord connector, if it can create; otherwise this step's task form) → notify the chosen manager
+     and the initiator → end.
+
+### 4.6 Workspace «مدیریت اسناد و مکاتبات» (D, key `edms`, colour orange)
+
+Document libraries:
+
+- «آیین‌نامه‌ها و دستورالعمل‌ها»: everyone reads; `doc-reviewers` and `secretariat-team` edit.
+- «قراردادها»: confidential; `legal-expert`, `finance-team` and `managers` read.
+- «بایگانی مکاتبات»: `secretariat-team`.
+
+Seed 5–6 Persian documents as PDFs made with `Core/Pdf` (title, sections, paragraphs; fictional text), so search finds
+them: leave policy, information security policy, project management method, records retention guideline, and one sample
+contract in «قراردادها». The libraries' AI stays off; the guide says how to switch it on to show RAG.
+
+Processes:
+
+1. **`doc-approval` «تأیید و انتشار سند»**.
+   - Fields: title, type (آیین‌نامه/دستورالعمل/روش اجرایی/فرم/گزارش), revision, owner unit, confidentiality
+     (عادی/داخلی/محرمانه), summary, file (required), valid until, keywords.
+   - Steps: start (everyone) → «بازبینی کیفی» (candidates `doc-reviewers`: approve / «نیاز به اصلاح», which goes to
+     «اصلاح سند» by the initiator and back) → «تأیید مدیر واحد مالک» (unitManager, unitFrom variable = owner unit) →
+     if محرمانه, «تأیید حقوقی» (legal-expert) → «ثبت و انتشار» (secretariat: document number, publication date) →
+     notify → end.
+2. **`incoming-letter` «نامهٔ وارده و ارجاع»**.
+   - Fields: registration date (default today), sender organisation, sender's letter number and date, subject, summary,
+     urgency (عادی/فوری/آنی), classification, receiving unit (orgUnit), letter scan (file), attachments.
+   - Steps: start (secretariat-team) → «بررسی و ارجاع» (unitManager, unitFrom variable = the receiving unit: «ارجاع به»
+     user (required), the manager's note, reply deadline) → «اقدام و تهیهٔ پاسخ» (variable = «ارجاع به»: draft reply,
+     reply attachment, written reply needed yes/no) → «تأیید پاسخ» (sameAs the referral: approve, or reject back to the
+     expert) → if a written reply is needed, «ثبت و ارسال نامهٔ صادره» (secretariat: outgoing number, send date,
+     method) → end.
+3. **`doc-loan` «درخواست امانت سند»**.
+   - Fields: document title/number, physical or electronic, reason, days, needed on.
+   - Steps: start (everyone) → «تأیید مدیر مستقیم» (initiatorManager) → «بررسی بایگانی» (archivist: available, the
+     document's classification, shelf) → if محرمانه, «تأیید حقوقی» (legal-expert) → «تحویل سند» (archivist: handed over
+     on, return due calculated) → «بازگشت سند» (archivist: returned on, condition) → end.
+
+### 4.7 Sample cases (each owner, in `SeedCases`)
+
+- Per process, **2 completed cases** following the presentation path, plus the reject path once in leave and invoice,
+  so reports and the timeline have something to show.
+- **1–2 cases waiting** at a telling step:
+  - leave at «تأیید مدیر مستقیم» for dev.head;
+  - invoice at «پرداخت»;
+  - a letter at «بررسی و ارجاع»;
+  - a risk at the committee.
+- A few records in the lists.
+
+Every case is driven through the engine as the people themselves (`StartCase` / `CompleteTask`), so seeding proves each
+path works. Durations stay short and no escalation reassigns anyone, because the package is imported weeks later.
+
+### 4.8 Scenario tests (each owner, own test file)
+
+`server/tests/Raval.Tests/Demo/Demo<Workspace>Tests.cs` on `TestApp`:
+
+1. Run the seeder.
+2. Over HTTP, sign in as the demo people with the demo password, and for every process:
+   - start it as the presentation's initiator;
+   - at each step, check the task is in the kartable of exactly the expected person, and complete it with the
+     outcome / data of the presentation path;
+   - check the case ends in the expected end;
+   - check the reject or rework path once.
+3. Check every form and process is published with no lint errors, and that a person outside a workspace cannot start
+   its processes.
+
+B1 provides the shared helpers in `Demo/DemoScenario.cs`.
+
+## 5. UI/UX refresh (E) — central and cheap
+
+**Theme** (`web/src/app/theme.ts`, plus one small global CSS file).
+
+Tokens:
+
+| Token | Value |
+|---|---|
+| colorPrimary | `#4263eb` |
+| colorInfo | `#4263eb` |
+| colorSuccess | `#12b886` |
+| colorWarning | `#f59f00` |
+| colorError | `#e03131` |
+| colorBgLayout | `#f4f6fb` |
+| borderRadius | 10 (8 small, 14 large) |
+| controlHeight | 36 |
+| fontFamily | as today |
+
+Components:
+
+- **Button:** primary with a soft shadow `0 4px 12px rgba(66,99,235,.25)`, and a gradient
+  `linear-gradient(135deg,#4263eb,#5f3dc4)` through a class on primary buttons; font weight 500.
+- **Card:** no border, radius 14, shadow `0 1px 2px rgba(16,24,40,.04), 0 6px 20px rgba(16,24,40,.06)`.
+- **Table:** header `#f8f9fc`, row hover `#f1f4ff`.
+- **Tag:** rounded.
+- **Menu and Layout:** a dark indigo sider `linear-gradient(180deg,#1b2559,#2b3a8c)` with white text, and the selected
+  item as a soft pill `rgba(255,255,255,.14)` with an accent bar.
+- **Header:** white with a hairline shadow.
+
+Pages:
+
+- **PageHeader:** a 20px/600 title, an optional soft icon badge, and actions aligned at the end.
+- **Sign-in page:** a split layout, with a gradient brand panel («روال» and one line) and the form card; the quick
+  sign-in of §3 goes under the card.
+
+Keep AntD components; change no page logic. The page tests must still pass.
+
+**Permissions:** make them findable everywhere.
+
+- Every item that has permissions shows a visible «دسترسی‌ها» button (`TeamOutlined` icon and text), next to its other
+  main actions. Do not leave it only in the «…» menu. The items: process (list card or row, and the designer header),
+  form (records page header and forms list rows), workspace, document library and folder, report, dashboard,
+  connections.
+- Its tooltip says what it decides, for example «چه کسانی این فرایند را ببینند، شروع کنند یا مدیریت کنند».
+- In `PermissionsPanel`, show friendly names for the levels by item type, for example «شروع فرایند» for the level that
+  starts a process and «ثبت فرم» for submit. Map them to the existing levels; add no new levels.
+
+## 6. Integration (M)
+
+**`raval demo-package [--out FILE] [--data-dir DIR] [--pg-bin DIR]`:**
+
+1. Load raval.json, create a temporary database `raval_demo_<stamp>` (superuser), and use a temp data dir.
+2. Build the host against them (`ServerHost.Build`, AI off, listening only on loopback or not at all), migrate and seed,
+   and start the job workers.
+3. Run `DemoSeeder.Run`, then wait until the queue is idle: document ingestion and notifications.
+4. Stop. Empty the audit tables with the guard disabled: a demo needs no audit history.
+5. Write the package with `BackupPackage.Write(kind: "demo")`, then drop the database and the temp dir.
+
+It never touches the live database.
+
+**Other work:**
+
+- Merge A, B1→C→D, B2 and E. Generate the package here. Restore it into a fresh installation through
+  `StagedRestore.ApplyPending`, sign in as demo people and run one path per workspace over HTTP. Run the whole server
+  suite and the web checks.
+- `raval/docs/DEMO_FA.md`, the Persian presentation guide:
+  - install, then import the file;
+  - the accounts and the password;
+  - per process: who starts it, who does each step, and what to show;
+  - how to switch AI on for a library to show RAG;
+  - how to turn demo mode off.
+- CI: the smoke test runs `raval demo-package` on the installed server, then restores it with the CLI and signs in as a
+  demo person. The release step also attaches `Raval-Demo-<version>.ravbak`.
