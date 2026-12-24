@@ -10,6 +10,7 @@ using Raval.Core.Data;
 using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Security;
+using Raval.Modules.Bpm.Model;
 
 namespace Raval.Modules.Bpm.Engine;
 
@@ -68,6 +69,33 @@ public sealed partial class ProcessEngine
             foreach (var (k, st) in states)
                 if (st == "hidden") data.Remove(k);
         return new TaskReading(schema, states, data, recordId, mode, ownDraft);
+    }
+
+    /// <summary>The start event where the initiator filled in the case record: the none start event with the case form (the
+    /// field states the initiator had there are theirs on the record, <see cref="ReadStart"/>, and when it comes back to them).</summary>
+    public static FlowNode? InitiatorStart(ProcessModel model, string caseKey) =>
+        model.NoneStarts(null).FirstOrDefault(n => n.Obj("form")?["key"].S() == caseKey);
+
+    /// <summary>
+    /// The case record as its initiator reads it through the start form they filled it in with (<see cref="InitiatorStart"/>):
+    /// the start form's field states over the record as it is now, read as a task page reads it (<see cref="ReadTask"/>,
+    /// never a draft). Null when no start form filled in the case record: a called case (started by its caller), a case
+    /// whose record a step saved first.
+    /// </summary>
+    public async Task<TaskReading?> ReadStart(UserContext who, InstanceRow inst, CancellationToken ct)
+    {
+        if (inst.ParentInstanceId is not null || inst.RecordId is null || inst.CaseFormKey is not { } caseKey || Forms is not { } forms) return null;
+        if (InitiatorStart(await models.Get(inst.VersionId, ct: ct), caseKey) is not { } start) return null;
+        // the start form as the start page serves it (the version the start event names, else the published one)
+        if (await forms.GetFormByKey(caseKey, start.Obj("form")?["version"].I(), ct) is not { } def) return null;
+        var page = new TaskRow
+        {
+            InstanceId = inst.Id, ProcessId = inst.ProcessId, NodeId = start.Id, Name = start.DisplayName, Kind = "start", Status = "completed",
+            FormId = def.Id, FormVersion = def.Version, FormKey = caseKey, RecordId = inst.RecordId,
+            FieldStates = start.Obj("fieldStates")?.DeepClone() as JsonObject,
+            Config = new JsonObject { ["formMode"] = "case", ["defaultFieldState"] = start.Str("defaultFieldState") },
+        };
+        return await ReadTask(who, page, inst, withDraft: false, ct);
     }
 
     private static readonly JsonSerializerOptions CanonicalText = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };

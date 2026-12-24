@@ -451,7 +451,7 @@ public sealed partial class EngineRun
     /// </summary>
     private async Task<(JsonObject? States, string? Default)> InitiatorStates(InstanceState inst, string caseKey)
     {
-        var node = inst.Model.NoneStarts(null).FirstOrDefault(n => n.Obj("form")?["key"].S() == caseKey);
+        var node = ProcessEngine.InitiatorStart(inst.Model, caseKey);
         if (node is null)
         {
             var nodeId = await C.ExecuteScalarAsync<string?>(Tx.Cmd("""
