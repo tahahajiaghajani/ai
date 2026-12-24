@@ -1,0 +1,137 @@
+{
+  "name": "07-mission-expense",
+  "title": "هزینهٔ مأموریت (شخص به نام، مالی)",
+  "description": "کارمند فرم هزینه مأموریت را با مقصد، تاریخ رفت، تاریخ برگشت، هزینه اقامت، هزینه ایاب و ذهاب و تصویر رسیدها پر می‌کند. مدیر مستقیم تأیید می‌کند و سپس آقای محمدی از اداره مالی هزینه را پرداخت و تاریخ پرداخت را ثبت می‌کند.",
+  "answers": {
+    "structure": {
+      "name": "پرداخت هزینه مأموریت",
+      "summary": "تأیید مدیر مستقیم و پرداخت هزینه در اداره مالی",
+      "steps": [
+        {
+          "id": "s1",
+          "name": "تأیید مدیر مستقیم",
+          "kind": "approval",
+          "actor": {
+            "text": "مدیر مستقیم",
+            "kind": "initiatorManager"
+          }
+        },
+        {
+          "id": "s2",
+          "name": "پرداخت هزینه",
+          "kind": "task",
+          "actor": {
+            "text": "آقای محمدی از اداره مالی",
+            "kind": "person",
+            "name": "محمدی",
+            "unit": "اداره مالی"
+          },
+          "fills": [
+            "تاریخ پرداخت"
+          ]
+        }
+      ]
+    },
+    "forms": {
+      "forms": [
+        {
+          "ref": "case",
+          "title": "هزینه مأموریت",
+          "role": "case",
+          "sections": [
+            {
+              "title": "مأموریت",
+              "fields": [
+                {
+                  "label": "مقصد",
+                  "type": "text",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "تاریخ رفت",
+                  "type": "date",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "تاریخ برگشت",
+                  "type": "date",
+                  "required": true,
+                  "step": "start"
+                }
+              ]
+            },
+            {
+              "title": "هزینه‌ها",
+              "fields": [
+                {
+                  "label": "هزینه اقامت",
+                  "type": "currency",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "هزینه ایاب و ذهاب",
+                  "type": "currency",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "تصویر رسیدها",
+                  "type": "files",
+                  "required": true,
+                  "step": "start"
+                }
+              ]
+            },
+            {
+              "title": "پرداخت",
+              "fields": [
+                {
+                  "label": "تاریخ پرداخت",
+                  "type": "date",
+                  "required": true,
+                  "step": "s2"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "review": {
+      "issues": []
+    }
+  },
+  "replies": {
+    "actor:s2": "user:@رضا محمدی"
+  },
+  "expect": {
+    "steps": [
+      {
+        "id": "s1",
+        "kind": "approval",
+        "rule": "initiatorManager"
+      },
+      {
+        "id": "s2",
+        "kind": "task",
+        "rule": "user",
+        "person": "رضا محمدی",
+        "fills": [
+          "تاریخ پرداخت"
+        ]
+      }
+    ],
+    "fields": [
+      "مقصد",
+      "تاریخ رفت",
+      "تاریخ برگشت",
+      "هزینه اقامت",
+      "هزینه ایاب و ذهاب",
+      "تصویر رسیدها",
+      "تاریخ پرداخت"
+    ]
+  }
+}
