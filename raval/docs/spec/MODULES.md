@@ -459,7 +459,13 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   (`/api/tasks/{id}/paraf|sign|recall`, `/api/tasks/bulk`), the case file (`/api/instances/{id}/print`),
   the incidents across cases with bulk retry and cancel (`/api/incidents`), decisions CRUD + test. The case page gives monitors the variables as the
   case's forms let them read them (hidden fields left out, sensitive ones masked: `maskedVariables`), and a manager
-  sets or removes only variables they read.
+  sets or removes only variables they read. The files in the fields of a case's records (grid cells too) are served
+  (`Api/CaseFileAccess.cs`) to whom a page of the case shows them in their field, as that page's own code reads it:
+  any task page of it to whoever may see the case (`ProcessQueries.InstanceRights`; `ProcessEngine.ReadTask` without
+  their draft: the step's hidden fields left out, the form's hidden fields too, sensitive values masked without
+  `ViewSensitive`) — so whoever did a step keeps the files it showed them —, the start form's states to its initiator
+  (`ProcessEngine.ReadStart`), the variables to its monitors (`ProcessEngine.ReadCase`); none of a record in the
+  recycle bin, or of a form there. It never widens the form's own rule (`FormBlobAccess`: readers of the record).
 - **Web:** workspace tab «فرایندها», designer (bpmn-js + properties), simple designer, start page, kartable
   (nav «کارتابل», group work, with counts, bulk actions on selected tasks, recall from the follow-up folder, the risk
   tag, «فقط پرریسک» and the sort «بیشترین ریسک مهلت»), task page (with «ریسک مهلت»), instance page (BPMN viewer with active/completed node highlight, timeline), the printable case file
