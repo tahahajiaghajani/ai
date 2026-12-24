@@ -131,19 +131,48 @@ public sealed class ExportService(Db db, RavalOptions options, SettingsService s
         g.MapGet("/{id:guid}/download", async Task<PhysicalFileHttpResult> (Guid id, HttpContext http, UserContext who, AccessService access, Db db,
             AuditService audit, CancellationToken ct) =>
         {
-            await PackageRights.Demand(who, access, ct);
+            var u = await PackageRights.Demand(who, access, ct);
             var b = await db.One<(Guid Id, string Kind, string Status, string? Directory, string? FileName)>(
                 "select id, kind, status, directory, file_name from core.backups where id = @id", new { id }, ct);
             if (b.Id == Guid.Empty || b.Kind != Kind) throw ApiException.NotFound("این خروجی پیدا نشد.");
             if (b.Status != "ok") throw ApiException.Conflict("این خروجی آماده نیست.");
             var path = Path.Combine(b.Directory ?? "", b.FileName ?? "");
             if (b.FileName is null || !File.Exists(path)) throw ApiException.NotFound("فایل این خروجی دیگر در سرور نیست.");
-            // a download resumed from the middle (a range after the start) is the same download
-            var range = http.Request.Headers.Range.ToString();
-            if (range.Length == 0 || range.StartsWith("bytes=0-", StringComparison.Ordinal))
-                await audit.Log(who, "backup.downloaded", "backup", id.ToString(), new { b.FileName, size = new FileInfo(path).Length }, ct: ct);
+            var size = new FileInfo(path).Length;
+            // decided by what is sent, once the range, If-Range and the preconditions have been applied to the response
+            http.Response.OnStarting(() => AuditDownload(http, u, who, audit, db, id, b.FileName, size));
             return TypedResults.PhysicalFile(path, "application/octet-stream", b.FileName, enableRangeProcessing: true);
         }).RequireRateLimiting(HeavyWork.Files);
+    }
+
+    /// <summary>How long a part after the first byte counts as the rest of a download already audited.</summary>
+    internal static readonly TimeSpan ResumeWindow = TimeSpan.FromDays(1);
+
+    /// <summary>
+    /// A download is audited from the response it gets, never from the Range header asked (a suffix range, several ranges
+    /// or an If-Range that does not hold send the whole file): the whole file or a part from its first byte always; a part
+    /// after it only when this person has no download of the file from this address within <see cref="ResumeWindow"/> —
+    /// then it is the rest of a download resumed, not a way around the audit; nothing for a response that sends none of
+    /// the file (304, 412, 416).
+    /// </summary>
+    private static async Task AuditDownload(HttpContext http, SessionUser u, UserContext who, AuditService audit, Db db, Guid id, string fileName, long size)
+    {
+        var response = http.Response;
+        string? range = null;
+        if (response.StatusCode == StatusCodes.Status206PartialContent)
+        {
+            range = response.Headers.ContentRange.ToString();
+            if (response.GetTypedHeaders().ContentRange is { From: > 0 } && await db.Scalar<bool>("""
+                    select exists(select 1 from core.audit_log
+                                  where object_type = 'backup' and object_id = @oid and action = 'backup.downloaded' and actor_id = @actor
+                                    and ip is not distinct from @ip and at > now() - @window)
+                    """, new { oid = id.ToString(), actor = u.Id, ip = who.Ip, window = ResumeWindow }, CancellationToken.None))
+                return;
+        }
+        else if (response.StatusCode != StatusCodes.Status200OK) return;
+        var asked = http.Request.Headers.Range.ToString();
+        await audit.Log(who, "backup.downloaded", "backup", id.ToString(),
+            new { fileName, size, range, asked = asked.Length == 0 ? null : asked.Length > 200 ? asked[..200] : asked }, ct: CancellationToken.None);
     }
 }
 

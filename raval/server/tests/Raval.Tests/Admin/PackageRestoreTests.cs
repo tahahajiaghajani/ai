@@ -265,20 +265,41 @@ public class PackageRestoreTests
         Assert.Equal(1, await s.Scalar<long>("select count(*) from core.audit_log where action = 'backup.export_requested' and actor_id = @adminId", new { adminId }));
         Assert.Equal(1, await s.Scalar<long>("select count(*) from core.audit_log where action = 'backup.exported'"));
 
-        // «دریافت»: with ranges (a download resumed), audited
+        // «دریافت»: audited by what each response sends — the whole file, or a part of it from its first byte, always; a
+        // part after it only as the rest of a download of the same person from the same address
         var id = row.Str("id");
-        using (var partial = new HttpRequestMessage(HttpMethod.Get, $"/api/admin/backups/{id}/download"))
+        var size = new FileInfo(Path.Combine(row.Str("directory"), row.Str("fileName"))).Length;
+        async Task<(HttpStatusCode Status, int Bytes, long Audited)> Get(Action<HttpRequestHeaders> headers)
         {
-            partial.Headers.Range = new RangeHeaderValue(0, 99);
-            using var r = await admin.SendAsync(partial);
-            Assert.Equal(HttpStatusCode.PartialContent, r.StatusCode);
-            Assert.Equal(100, (await r.Content.ReadAsByteArrayAsync()).Length);
+            using var m = new HttpRequestMessage(HttpMethod.Get, $"/api/admin/backups/{id}/download");
+            headers(m.Headers);
+            using var r = await admin.SendAsync(m);
+            var bytes = (await r.Content.ReadAsByteArrayAsync()).Length;
+            return (r.StatusCode, bytes, await s.Scalar<long>("select count(*) from core.audit_log where action = 'backup.downloaded' and actor_id = @adminId", new { adminId }));
         }
+        // all but the first four bytes (a zip's are always the same) before any download of it: audited
+        Assert.Equal((HttpStatusCode.PartialContent, (int)size - 4, 1L), await Get(h => h.Range = new RangeHeaderValue(4, null)));
+        Assert.Equal($"bytes 4-{size - 1}/{size}",
+            await s.Scalar<string>("select details->>'range' from core.audit_log where action = 'backup.downloaded' and actor_id = @adminId", new { adminId }));
+        // the rest of it resumed: the same download
+        Assert.Equal((HttpStatusCode.PartialContent, (int)size - 100, 1L), await Get(h => h.Range = new RangeHeaderValue(100, null)));
+        // from the first byte, the whole file as a suffix, several ranges (sent whole), an If-Range that does not hold (sent
+        // whole): each audited
+        Assert.Equal((HttpStatusCode.PartialContent, 100, 2L), await Get(h => h.Range = new RangeHeaderValue(0, 99)));
+        Assert.Equal((HttpStatusCode.PartialContent, (int)size, 3L), await Get(h => h.Range = new RangeHeaderValue(null, size)));
+        Assert.Equal((HttpStatusCode.OK, (int)size, 4L), await Get(h => h.Add("Range", "bytes=1-2,4-5")));
+        Assert.Equal((HttpStatusCode.OK, (int)size, 5L), await Get(h =>
+        {
+            h.Range = new RangeHeaderValue(100, null);
+            h.IfRange = new RangeConditionHeaderValue(DateTimeOffset.UtcNow.AddYears(-1));
+        }));
+        // a range past the end sends nothing
+        Assert.Equal((HttpStatusCode.RequestedRangeNotSatisfiable, 0, 5L), await Get(h => h.Range = new RangeHeaderValue(size + 10, null)));
         var package = Temp("export.ravbak");
         await File.WriteAllBytesAsync(package, await admin.GetByteArrayAsync($"/api/admin/backups/{id}/download"));
         try
         {
-            Assert.True(await s.Scalar<long>("select count(*) from core.audit_log where action = 'backup.downloaded' and actor_id = @adminId", new { adminId }) >= 1);
+            Assert.Equal(6, await s.Scalar<long>("select count(*) from core.audit_log where action = 'backup.downloaded' and actor_id = @adminId", new { adminId }));
             var manifest = BackupPackage.Inspect(package);
             Assert.Equal("export", manifest.Kind);
             Assert.Equal(AppInfo.Version, manifest.Version);

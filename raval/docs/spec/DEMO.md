@@ -82,7 +82,9 @@ owner = the person, `Admit`). The job:
 When it is done:
 
 - the row offers «دریافت»: `GET /api/admin/backups/{id}/download`, streamed with range support,
-  `.RequireRateLimiting(HeavyWork.Files)`, audited `backup.downloaded`;
+  `.RequireRateLimiting(HeavyWork.Files)`, audited `backup.downloaded` by what the response sends, not by the Range
+  header asked: the whole file or a part from its first byte always, a part after it only when the same person has no
+  download of the file from the same address within a day (the rest of a download resumed); nothing for 304, 412, 416;
 - the person who asked is notified.
 
 Rights:
