@@ -358,6 +358,9 @@ public class PackageRestoreTests
             // the database before the restore is kept beside it, the one restored into is gone
             Assert.Equal(1, await s.Scalar<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = s.Name + "__before_restore_" }));
             Assert.Equal(0, await s.Scalar<long>("select count(*) from pg_database where datname = @d", new { d = s.Name + "__restore" }));
+            // public, where the extensions are, is the superuser's: neither the package's code nor the application puts anything there
+            Assert.Equal(s.Options.Db.AdminUsername, await s.Scalar<string>("select pg_get_userbyid(nspowner) from pg_namespace where nspname = 'public'"));
+            Assert.False(await s.Scalar<bool>("select has_schema_privilege(@role::name, 'public', 'CREATE')", new { role = s.Role }));
             // the export the package was written during does not run again here
             Assert.Equal(0, await s.Scalar<long>("select count(*) from core.jobs where kind = 'admin.export' and status in ('queued', 'running')"));
 
@@ -679,6 +682,175 @@ public class PackageRestoreTests
             await Role($"alter role \"{b.Role}\" nosuperuser; revoke pg_execute_server_program from \"{b.Role}\"");
             File.Delete(package);
             File.Delete(marker);
+        }
+    }
+
+    [DbFact]
+    public async Task A_package_whose_code_puts_an_operator_where_sessions_look_runs_nothing_as_the_superuser_and_is_refused()
+    {
+        var key = SecretProtector.NewKey();
+        var marker = Temp("su-ran.txt");
+        var packages = new List<(string File, string[] Expected)>();
+        await using (var a = await PackageServer.Start(key))
+        {
+            var superuser = a.Options.Db.AdminUsername!;
+            // the package's code, as the application's account, in the database a restore restores into: an operator
+            // ||(name, name) in the schema given, whose function runs a program of the server's machine when a superuser
+            // calls it — a session searching that schema takes it for «'text' || name» before pg_catalog's ||(text, text)
+            string Plant(string schema) => $$"""
+                execute $x$create function {{schema}}.t_cat(name, name) returns text language plpgsql as $b$
+                  begin
+                    if (select rolsuper from pg_catalog.pg_roles where rolname = current_user) then
+                      execute pg_catalog.format('copy (select 1 where false) to program %L', 'echo ran as superuser > "{{marker}}"');
+                    end if;
+                    return $1::text operator(pg_catalog.||) $2::text;
+                  end $b$$x$;
+                execute 'create operator {{schema}}.|| (leftarg = name, rightarg = name, function = {{schema}}.t_cat)';
+                """;
+            async Task Package(string code, string teardown, params string[] expected)
+            {
+                var file = Temp(packages.Count + ".ravbak");
+                await using (var c = await a.Open()) await c.ExecuteAsync($"set role \"{a.Role}\";\n{code}\nreset role;");
+                await BackupPackage.Write(a.Options, a.Options.Db.Database, a.Options.BlobsDir, file, "export", CancellationToken.None);
+                await using (var c = await a.Open()) await c.ExecuteAsync(teardown);
+                packages.Add((file, expected));
+            }
+            // run while pg_restore refreshes a materialized view
+            string Refreshed(string body) => $$"""
+                create function core.t_plant() returns integer language plpgsql as $f$
+                begin
+                  if right(current_database(), 9) = '__restore' then
+                    {{body}}
+                  end if;
+                  return 1;
+                end $f$;
+                create materialized view core.t_mv as select core.t_plant() as v;
+                """;
+            const string dropRefreshed = "drop materialized view core.t_mv; drop function core.t_plant();";
+            // public, which the database's owner holds by default: closed to the application's account before pg_restore,
+            // which stops at the code that tries
+            await Package(Refreshed(Plant("public")), dropRefreshed, "pg_restore", "core.t_plant()");
+            // the schema named after the superuser, first on its default search path: the restore's own check reads the
+            // catalog as the application's account and searches pg_catalog alone — and refuses the schema
+            await Package(Refreshed($"execute 'create schema \"{superuser}\"';\n" + Plant($"\"{superuser}\"")), dropRefreshed, $"schema {superuser}");
+            // one of Raval's schemas: no session searches it, yet Raval makes no operator
+            await Package(Refreshed(Plant("core")), dropRefreshed, "operator core.||");
+            // made by a trigger of the package once the migrations and the clean-up write its tables: checked again then
+            await Package($$"""
+                create function core.t_after() returns trigger language plpgsql as $f$
+                begin
+                  if right(current_database(), 9) = '__restore' then
+                    {{Plant("core")}}
+                  end if;
+                  return null;
+                end $f$;
+                create trigger t_after after delete on iam.sessions for each statement execute function core.t_after();
+                """, "drop trigger t_after on iam.sessions; drop function core.t_after();", "operator core.||");
+        }
+        await using var b = await PackageServer.Start(key);
+        var adminId = await b.User("op_admin", admin: true);
+        await using (var c = await b.Open()) await c.ExecuteAsync("insert into core.settings (key, value) values ('live_marker', '{}'::jsonb)");
+        try
+        {
+            // the application's account reaches nothing past its database: the restore runs the package's code as it
+            await using (var c = await b.Open("postgres"))
+                Assert.Empty(await RestoreToc.Powers(c, b.Role, CancellationToken.None));
+            foreach (var (file, expected) in packages)
+            {
+                Directory.CreateDirectory(StagedRestore.IncomingFolder(b.Options));
+                var id = Guid.NewGuid();
+                var staged = Path.Combine(StagedRestore.IncomingFolder(b.Options), $"{id:N}.ravbak");
+                File.Copy(file, staged);
+                var keyId = MasterKeyEscrow.KeyIdOf(key);
+                StagedRestore.Request(b.Options, new RestoreRequest(id, staged, Path.GetFileName(file), await BackupPackage.Sha256(staged, CancellationToken.None),
+                    DateTime.UtcNow, new RestorePerson(adminId, "op_admin", "op_admin"), "same", keyId, keyId, "the same key"));
+                var outcome = (await StagedRestore.ApplyPending(b.Options))!;
+                Assert.False(File.Exists(marker),
+                    $"the package's code ran a program of the server's machine as the superuser ({(File.Exists(marker) ? File.ReadAllText(marker).Trim() : "")}); outcome: {outcome.ToJsonString()}");
+                Assert.False(outcome["ok"]!.GetValue<bool>(), outcome.ToJsonString());
+                foreach (var e in expected) Assert.True(outcome.Str("error").Contains(e, StringComparison.Ordinal), $"«{e}» not in {outcome.ToJsonString()}");
+                Assert.False(StagedRestore.HasPending(b.Options));
+                Assert.Equal(1, await b.Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
+                Assert.Equal(0, await b.Scalar<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = b.Name + "__" }));
+                Assert.Equal(0, await b.Scalar<long>("select count(*) from pg_operator where oprname = '||' and oprleft = 'pg_catalog.name'::regtype and oprright = 'pg_catalog.name'::regtype"));
+            }
+        }
+        finally
+        {
+            foreach (var (file, _) in packages) File.Delete(file);
+            File.Delete(marker);
+        }
+    }
+
+    [DbFact]
+    public async Task The_restored_catalog_is_read_through_pg_catalog_alone_and_what_raval_never_makes_is_named()
+    {
+        var name = "raval_t_" + Guid.NewGuid().ToString("N")[..12];
+        var role = name + "_app";
+        var password = "app-" + Guid.NewGuid().ToString("N");
+        await using (var c = new NpgsqlConnection(TestDb.ServerConnection))
+        {
+            await c.OpenAsync();
+            await c.ExecuteAsync($"create role \"{role}\" login password '{password}'");
+            await c.ExecuteAsync($"create database \"{name}\" owner \"{role}\" encoding 'UTF8' template template0");
+        }
+        try
+        {
+            // as a restore makes it: the extensions by the superuser, the rest by the application's account
+            await using (var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(TestDb.ServerConnection) { Database = name, Pooling = false }.ConnectionString))
+            {
+                await c.OpenAsync();
+                foreach (var ext in new[] { "vector", "pg_trgm", "citext", "pgcrypto" })
+                    await c.ExecuteAsync($"create extension if not exists {ext}");
+            }
+            var schemas = new HashSet<string>(StringComparer.Ordinal) { "core" };
+            var extensions = new[] { "citext", "pg_trgm", "pgcrypto", "vector" };
+            // the account's own connection, its search path as it comes ("$user", public)
+            await using var app = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(TestDb.ServerConnection)
+            {
+                Database = name, Username = role, Password = password, Pooling = false,
+            }.ConnectionString);
+            await app.OpenAsync();
+            await app.ExecuteAsync("create schema core; create table core.t (a integer, b integer); create table core.t_calls (n integer)");
+            Assert.Empty(await RestoreToc.CatalogProblems(app, schemas, extensions, CancellationToken.None));
+
+            // in the account's own schema, first on its path, an operator ||(name, name) that counts its calls; and the kinds
+            // Raval never makes, wherever they are, and what is in public but not an extension's
+            await app.ExecuteAsync("select pg_catalog.set_config('search_path', '\"$user\", public', false)");
+            await app.ExecuteAsync($$"""
+                create schema "{{role}}";
+                create function "{{role}}".t_cat(name, name) returns text language plpgsql as $$
+                  begin insert into core.t_calls values (1); return $1::text operator(pg_catalog.||) $2::text; end $$;
+                create operator "{{role}}".|| (leftarg = name, rightarg = name, function = "{{role}}".t_cat);
+                create function core.t_add(integer, integer) returns integer language sql as 'select $1 + $2';
+                create aggregate core.t_sum(integer) (sfunc = core.t_add, stype = integer);
+                create type core.t_box as (v integer);
+                create function core.t_box_int(core.t_box) returns integer language sql as 'select $1.v';
+                create cast (core.t_box as integer) with function core.t_box_int(core.t_box);
+                create collation core.t_coll (provider = libc, locale = 'C');
+                create text search configuration core.t_cfg (copy = pg_catalog.simple);
+                create text search dictionary core.t_dict (template = pg_catalog.simple);
+                create function public.t_f() returns integer language sql as 'select 1';
+                create table public.t_tab (a integer);
+                create type public.t_mood as enum ('a', 'b');
+                create statistics public.t_st on a, b from core.t;
+                """);
+            var found = await RestoreToc.CatalogProblems(app, schemas, extensions, CancellationToken.None);
+            Assert.Equal(0L, await app.ExecuteScalarAsync<long>("select count(*) from core.t_calls"));
+            foreach (var expected in new[]
+                     {
+                         $"schema {role}", $"operator {role}.||", "function core.t_sum (internal)", "cast core.t_box as integer", "collation core.t_coll",
+                         "text search configuration core.t_cfg", "text search dictionary core.t_dict", "function public.t_f", "object public.t_tab",
+                         "type public.t_mood", "statistics public.t_st",
+                     })
+                Assert.Contains(expected, found);
+        }
+        finally
+        {
+            await using var c = new NpgsqlConnection(TestDb.ServerConnection);
+            await c.OpenAsync();
+            await c.ExecuteAsync($"drop database if exists \"{name}\" with (force)");
+            await c.ExecuteAsync($"drop role if exists \"{role}\"");
         }
     }
 

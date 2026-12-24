@@ -132,7 +132,16 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
       - it uses a TOC list (`pg_restore -l`, filtered, `-L`) that keeps only allowed entry types in Raval's schemas and
         drops `EXTENSION`, `EVENT TRIGGER`, `FOREIGN DATA WRAPPER`, `SERVER`, `USER MAPPING`, `PUBLICATION`,
         `SUBSCRIPTION`, `PROCEDURAL LANGUAGE`, and functions in languages other than sql/plpgsql. Anything unexpected
-        refuses the restore.
+        refuses the restore;
+      - before it, schema `public` (where the extensions are; by default the database owner's, so the application's
+        role's) becomes the superuser's and nobody else may create in it, for good: an operator, function or type the
+        dump's code put there would be found by any session that keeps the default search_path, the superuser's too;
+      - after it, no superuser session opens the database: the catalog is checked (`RestoreToc.CatalogProblems`) as the
+        application's role on a connection that searches only `pg_catalog`, every name cast to text — once after
+        `pg_restore` and once more after the migrations and the clean-up of step 3, which fire the dump's triggers. It
+        refuses what reaches past the database, a schema not Raval's, any operator, operator class or family, cast,
+        collation, conversion, text search object or transform (Raval makes none), and anything in `public` but the
+        extensions'.
 
       A crafted dump must not run code as the superuser.
    2. On success:

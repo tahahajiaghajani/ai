@@ -310,6 +310,24 @@ public static partial class StagedRestore
         private string AdminCs(string database) { var (u, p) = Admin(); return PgServer.ConnectionString(options.Db.Host, options.Db.Port, database, u, p, 15); }
         private string AppCs(string database) => PgServer.ConnectionString(options.Db.Host, options.Db.Port, database, options.Db.Username, options.Db.Password ?? "", 15);
 
+        /// <summary>
+        /// The restored catalog checked (<see cref="RestoreToc.CatalogProblems"/>) as the application's account — the
+        /// package's code runs as it anyway — on a connection that searches pg_catalog alone from its start: no session of
+        /// the superuser ever opens a database after the package's code has run in it, whatever that code put where a
+        /// session looks for an operator or a function.
+        /// </summary>
+        private async Task CheckCatalog(IReadOnlySet<string> schemas, CancellationToken ct)
+        {
+            await using var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(AppCs(RestoreDb)) { SearchPath = "pg_catalog" }.ConnectionString);
+            await c.OpenAsync(ct);
+            var found = await RestoreToc.CatalogProblems(c, schemas, _extensions, ct);
+            if (found.Count > 0)
+            {
+                foreach (var f in found.Take(50)) log.Warn("refused in the catalog: " + f);
+                throw new RestoreRefusedException("بسته چیزهایی دارد که روال نمی‌سازد: " + string.Join("، ", found.Take(5)) + ". چیزی جایگزین نشد.");
+            }
+        }
+
         // ------------------------------------------------------------------ before the swap
 
         public async Task Prepare(CancellationToken ct)
@@ -426,6 +444,18 @@ public static partial class StagedRestore
                         throw new RestoreRefusedException($"افزونهٔ {ext} در پایگاه دادهٔ تازه ساخته نشد ({e.MessageText}); حساب مدیر PostgreSQL (db.adminUsername) را در raval.json بدهید.");
                     }
                 }
+                // public, where the extensions are, is searched by every session that keeps the default search_path — the
+                // superuser's too — and by default it is the database owner's: the application's account, as which the
+                // package's code runs. It becomes the superuser's and nobody else creates in it, before the package's code
+                // runs and for good (Raval keeps nothing of its own there)
+                if (_adminIsSuper && !string.Equals(Admin().User, options.Db.Username, StringComparison.Ordinal))
+                {
+                    await c.ExecuteAsync("alter schema public owner to current_user; revoke create on schema public from public");
+                    if (await c.ExecuteScalarAsync<bool>("select pg_catalog.has_schema_privilege(@role::pg_catalog.name, 'public', 'CREATE')", new { role = options.Db.Username }))
+                        throw new RestoreRefusedException($"حساب برنامه ({options.Db.Username}) هنوز می‌تواند در شِمای public پایگاه دادهٔ تازه چیز بسازد؛ چیزی جایگزین نشد.");
+                    log.Info("schema public is the superuser's; the application's account creates nothing in it");
+                }
+                else log.Warn("schema public stays the database owner's (raval.json names no other superuser)");
             }
 
             log.Step("pg_restore as the application's account");
@@ -475,12 +505,7 @@ public static partial class StagedRestore
                 if (found.Count > 0) throw new RestoreRefusedException("بسته پایگاه داده یا حساب برنامه را تغییر داد و پذیرفته نشد: " + string.Join("، ", found.Take(5)) + ". چیزی جایگزین نشد.");
             }
             if (failed is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed);
-            await using (var c = new NpgsqlConnection(AdminCs(RestoreDb)))
-            {
-                await c.OpenAsync(ct);
-                var found = await RestoreToc.CatalogProblems(c, schemas, _extensions, ct);
-                if (found.Count > 0) throw new RestoreRefusedException("بسته چیزهایی دارد که روال نمی‌سازد: " + string.Join("، ", found.Take(5)) + ". چیزی جایگزین نشد.");
-            }
+            await CheckCatalog(schemas, ct);
 
             long lastAudit;
             await using (var c = new NpgsqlConnection(AppCs(RestoreDb)))
@@ -539,6 +564,9 @@ public static partial class StagedRestore
                     await KeyCommand.RecordTested(c, new OpenedEscrow(inUse, e.KeyId, e.Id, e.Source, e.CreatedUtc, e.Machine, e.Note),
                         $"بازگردانی از فایل ({r.RequestedBy.Username})");
             }
+            // the migrations and the clean-up wrote the package's tables, whose triggers are the package's code: once more
+            log.Step("checking the catalog after the migrations");
+            await CheckCatalog(schemas, ct);
 
             log.Step("attachment store (missing files only)");
             var blobs = Path.Combine(work, "blobs");

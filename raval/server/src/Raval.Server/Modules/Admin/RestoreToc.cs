@@ -13,8 +13,8 @@ namespace Raval.Modules.Admin;
 /// not SQL — an event trigger, a foreign-data wrapper, server or user mapping, a foreign table, a publication or
 /// subscription, a procedural language, a function in a language other than SQL and PL/pgSQL — and any kind of entry Raval
 /// does not make refuses the whole package before a database is created. pg_restore then runs as the application's own
-/// account — never one with <see cref="PowersSql"/>, which the restore refuses before anything else — and
-/// <see cref="CatalogProblems"/> checks the restored catalog once more.
+/// account — never one with <see cref="PowersSql"/>, which the restore refuses before anything else — in a database whose
+/// public the superuser holds, and <see cref="CatalogProblems"/> checks the restored catalog once more, as that account.
 /// </summary>
 internal static partial class RestoreToc
 {
@@ -187,30 +187,84 @@ internal static partial class RestoreToc
         return result;
     }
 
-    /// <summary>What the restored database must not have, named (checked in its catalog, whatever the entries said).</summary>
+    /// <summary>
+    /// What the restored database must not have, named (checked in its catalog, whatever the entries said): what reaches
+    /// past the database or runs code that is not SQL; a schema that is not Raval's; any object of a kind Raval never makes
+    /// — an operator, an operator class or family, a cast, a collation, a conversion, a text search object, a transform —
+    /// wherever it is; and anything in public but the extensions' (a function, a relation, a type, statistics). A session
+    /// that searches a schema finds what is there before what pg_catalog only reaches by a conversion — an operator
+    /// <c>||(name, name)</c> before the catalog's <c>||(text, text)</c> —, so the package's code must have put nothing where
+    /// a session of the superuser, of the application or of an operator looks. The check reads the catalog alone: its
+    /// connection searches only pg_catalog, from its start (<c>Search Path</c> of the connection string) and again here,
+    /// and every name is cast to text before it is joined to another.
+    /// </summary>
     internal static async Task<List<string>> CatalogProblems(NpgsqlConnection c, IReadOnlySet<string> schemas, IReadOnlyCollection<string> extensions,
-        CancellationToken ct) =>
-        (await c.QueryAsync<string>(new CommandDefinition("""
-            select 'event trigger ' || evtname from pg_event_trigger
-            union all select 'foreign data wrapper ' || fdwname from pg_foreign_data_wrapper
-            union all select 'foreign server ' || srvname from pg_foreign_server
-            union all select 'user mapping for ' || srvname from pg_user_mappings
-            union all select 'publication ' || pubname from pg_publication
-            union all select 'subscription ' || subname from pg_subscription where subdbid = (select oid from pg_database where datname = current_database())
-            union all select 'language ' || lanname from pg_language where lanname not in ('internal', 'c', 'sql', 'plpgsql')
-            union all select 'extension ' || extname from pg_extension where extname <> 'plpgsql' and extname <> all(@extensions)
-            union all select 'schema ' || nspname from pg_namespace
-              where nspname !~ '^pg_' and nspname not in ('information_schema', 'public') and nspname <> all(@schemas)
-            union all select 'function ' || n.nspname || '.' || p.proname || ' (' || l.lanname || ')'
-              from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang
-              where n.nspname not in ('pg_catalog', 'information_schema') and l.lanname not in ('sql', 'plpgsql')
-                and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
-            union all select 'function public.' || p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-              where n.nspname = 'public' and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
-            union all select 'object public.' || r.relname from pg_class r join pg_namespace n on n.oid = r.relnamespace
-              where n.nspname = 'public' and not exists (select 1 from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = r.oid and d.deptype = 'e')
-            union all select 'rule ' || rulename from pg_rules where schemaname not in ('pg_catalog', 'information_schema')
+        CancellationToken ct)
+    {
+        await c.ExecuteAsync(new CommandDefinition("select pg_catalog.set_config('search_path', 'pg_catalog', false)", cancellationToken: ct));
+        return (await c.QueryAsync<string>(new CommandDefinition("""
+            select 'event trigger ' || evtname::text from pg_catalog.pg_event_trigger
+            union all select 'foreign data wrapper ' || fdwname::text from pg_catalog.pg_foreign_data_wrapper
+            union all select 'foreign server ' || srvname::text from pg_catalog.pg_foreign_server
+            union all select 'user mapping for ' || srvname::text from pg_catalog.pg_user_mappings
+            union all select 'publication ' || pubname::text from pg_catalog.pg_publication
+            union all select 'subscription ' || subname::text from pg_catalog.pg_subscription
+              where subdbid = (select oid from pg_catalog.pg_database where datname = pg_catalog.current_database())
+            union all select 'language ' || lanname::text from pg_catalog.pg_language where lanname::text <> all(array['internal', 'c', 'sql', 'plpgsql'])
+            union all select 'extension ' || extname::text from pg_catalog.pg_extension where extname::text <> 'plpgsql' and extname::text <> all(@extensions)
+            union all select 'schema ' || nspname::text from pg_catalog.pg_namespace
+              where nspname::text !~ '^pg_' and nspname::text <> all(array['information_schema', 'public']) and nspname::text <> all(@schemas)
+            union all select 'function ' || n.nspname::text || '.' || p.proname::text || ' (' || l.lanname::text || ')'
+              from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace join pg_catalog.pg_language l on l.oid = p.prolang
+              where n.nspname::text <> all(array['pg_catalog', 'information_schema']) and l.lanname::text <> all(array['sql', 'plpgsql'])
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass and d.objid = p.oid and d.deptype = 'e')
+            union all select 'function public.' || p.proname::text from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+              where n.nspname::text = 'public'
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass and d.objid = p.oid and d.deptype = 'e')
+            union all select 'object public.' || r.relname::text from pg_catalog.pg_class r join pg_catalog.pg_namespace n on n.oid = r.relnamespace
+              where n.nspname::text = 'public'
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass and d.objid = r.oid and d.deptype = 'e')
+            -- a type made with another object (an array's, a table's row) goes with that one: an internal dependency
+            union all select 'type public.' || t.typname::text from pg_catalog.pg_type t join pg_catalog.pg_namespace n on n.oid = t.typnamespace
+              where n.nspname::text = 'public'
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_type'::pg_catalog.regclass and d.objid = t.oid and d.deptype in ('e', 'i'))
+            union all select 'statistics public.' || s.stxname::text from pg_catalog.pg_statistic_ext s join pg_catalog.pg_namespace n on n.oid = s.stxnamespace
+              where n.nspname::text = 'public'
+            union all select 'operator ' || n.nspname::text || '.' || o.oprname::text from pg_catalog.pg_operator o join pg_catalog.pg_namespace n on n.oid = o.oprnamespace
+              where n.nspname::text <> all(array['pg_catalog', 'information_schema'])
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_operator'::pg_catalog.regclass and d.objid = o.oid and d.deptype = 'e')
+            union all select 'operator class ' || n.nspname::text || '.' || x.opcname::text from pg_catalog.pg_opclass x join pg_catalog.pg_namespace n on n.oid = x.opcnamespace
+              where n.nspname::text <> all(array['pg_catalog', 'information_schema'])
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_opclass'::pg_catalog.regclass and d.objid = x.oid and d.deptype = 'e')
+            union all select 'operator family ' || n.nspname::text || '.' || x.opfname::text from pg_catalog.pg_opfamily x join pg_catalog.pg_namespace n on n.oid = x.opfnamespace
+              where n.nspname::text <> all(array['pg_catalog', 'information_schema'])
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_opfamily'::pg_catalog.regclass and d.objid = x.oid and d.deptype = 'e')
+            union all select 'cast ' || pg_catalog.format_type(x.castsource, null) || ' as ' || pg_catalog.format_type(x.casttarget, null) from pg_catalog.pg_cast x
+              where x.oid >= 16384
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_cast'::pg_catalog.regclass and d.objid = x.oid and d.deptype = 'e')
+            union all select 'collation ' || n.nspname::text || '.' || x.collname::text from pg_catalog.pg_collation x join pg_catalog.pg_namespace n on n.oid = x.collnamespace
+              where n.nspname::text <> all(array['pg_catalog', 'information_schema'])
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_collation'::pg_catalog.regclass and d.objid = x.oid and d.deptype = 'e')
+            union all select 'conversion ' || n.nspname::text || '.' || x.conname::text from pg_catalog.pg_conversion x join pg_catalog.pg_namespace n on n.oid = x.connamespace
+              where n.nspname::text <> all(array['pg_catalog', 'information_schema'])
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_conversion'::pg_catalog.regclass and d.objid = x.oid and d.deptype = 'e')
+            union all select 'text search configuration ' || n.nspname::text || '.' || x.cfgname::text from pg_catalog.pg_ts_config x join pg_catalog.pg_namespace n on n.oid = x.cfgnamespace
+              where n.nspname::text <> all(array['pg_catalog', 'information_schema'])
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_ts_config'::pg_catalog.regclass and d.objid = x.oid and d.deptype = 'e')
+            union all select 'text search dictionary ' || n.nspname::text || '.' || x.dictname::text from pg_catalog.pg_ts_dict x join pg_catalog.pg_namespace n on n.oid = x.dictnamespace
+              where n.nspname::text <> all(array['pg_catalog', 'information_schema'])
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_ts_dict'::pg_catalog.regclass and d.objid = x.oid and d.deptype = 'e')
+            union all select 'text search parser ' || n.nspname::text || '.' || x.prsname::text from pg_catalog.pg_ts_parser x join pg_catalog.pg_namespace n on n.oid = x.prsnamespace
+              where n.nspname::text <> all(array['pg_catalog', 'information_schema'])
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_ts_parser'::pg_catalog.regclass and d.objid = x.oid and d.deptype = 'e')
+            union all select 'text search template ' || n.nspname::text || '.' || x.tmplname::text from pg_catalog.pg_ts_template x join pg_catalog.pg_namespace n on n.oid = x.tmplnamespace
+              where n.nspname::text <> all(array['pg_catalog', 'information_schema'])
+                and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_ts_template'::pg_catalog.regclass and d.objid = x.oid and d.deptype = 'e')
+            union all select 'transform for ' || pg_catalog.format_type(x.trftype, null) from pg_catalog.pg_transform x
+              where not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_transform'::pg_catalog.regclass and d.objid = x.oid and d.deptype = 'e')
+            union all select 'rule ' || rulename::text from pg_catalog.pg_rules where schemaname::text <> all(array['pg_catalog', 'information_schema'])
             """, new { schemas = schemas.ToArray(), extensions = extensions.ToArray() }, cancellationToken: ct))).ToList();
+    }
 
     /// <summary>What the restore may have changed in the database it went into (as its owner): settings of its own, a
     /// connection limit, another owner. The database becomes the live one, so it must be as it was created.</summary>
