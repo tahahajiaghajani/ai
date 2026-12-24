@@ -336,6 +336,31 @@ public class ReportPdfTests
     }
 
     [Fact]
+    public void A_value_axis_ticks_no_finer_than_its_labels_tell_apart()
+    {
+        static QueryResult Of(ResultColumn measure, params double[] values)
+        {
+            string[] groups = ["فنی", "پیمانکار و تأمین", "منابع انسانی"];
+            return new()
+            {
+                Dataset = "form:risk", DatasetLabel = "ثبت و پایش ریسک", Noun = "ریسک", Columns = [Dim("d0", "دستهٔ ریسک"), measure],
+                Rows = [.. groups.Select((g, i) => Row(("d0", g), ("d0Label", g), ("m0", values[i])))],
+            };
+        }
+
+        // one risk of each kind: the axis beside the bars read «۰٫۲ … ۰٫۸» of a risk (the demo's project dashboard)
+        var risks = PdfText.All(Chart(Of(Measure("m0", "تعداد"), 1, 1, 1), "stacked"));
+        Assert.DoesNotContain("۰٫", risks);
+        Assert.Contains("پیمانکار و تأمین", risks);
+        // cases of seconds: «۰ ساعت» at every line of the axis; now its foot and a tenth of an hour above it
+        var cycles = PdfText.All(Chart(Of(Measure("m0", "میانگین زمان چرخه", "hours", "avg"), 0.001, 0.002, 0.003), "line"));
+        Assert.Contains("۰٫۱ ساعت", cycles);
+        // a mean of scores keeps its finer steps
+        var scores = PdfText.All(Chart(Of(Measure("m0", "میانگین امتیاز", null, "avg"), 0.2, 0.4, 1), "bar"));
+        Assert.Contains("۰٫۸", scores);
+    }
+
+    [Fact]
     public void An_empty_result_says_so()
     {
         var r = new QueryResult { Dataset = "form:loan", DatasetLabel = "درخواست وام", Columns = [Dim("d0", "شعبه"), Measure("m0", "تعداد")] };
