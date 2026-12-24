@@ -18,7 +18,9 @@ function Home() {
   return (
     <div className="page">
       <PageHeader title={`سلام ${me.user.displayName}`} subtitle={me.user.orgUnitName ?? me.org.name} />
-      <Row gutter={[16, 16]}>
+      {/* a widget with nothing to show (the «شروع سریع» of an administrator, empty for everyone else) leaves no gap:
+          global.css hides its empty column */}
+      <Row gutter={[16, 16]} className="home-widgets">
         {widgets.map((w) => (
           <Col key={w.key} xs={24} lg={w.span ?? 12}>
             {w.render()}

@@ -239,8 +239,8 @@ function LoginPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
           <Typography.Text type="secondary">{meta.org.name}</Typography.Text>
         </div>
       }
-      // under the form card: the quick sign-in of demo mode (docs/spec/DEMO.md §3), below={<DemoQuickSignIn onDone={onDone} />}
-      below={null}
+      // under the form card: the quick sign-in of demo mode (docs/spec/DEMO.md §3); it renders nothing while the mode is off
+      below={<DemoQuickSignIn onDone={onDone} />}
     >
       {meta.org.loginMessage && <Alert type="info" title={meta.org.loginMessage} style={{ marginBottom: 12 }} />}
       {restored && <Alert type="success" showIcon title="بازگردانی از فایل انجام شد؛ دوباره وارد شوید." style={{ marginBottom: 12 }} />}
@@ -267,7 +267,6 @@ function LoginPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
           </Button>
         )}
       </Form>
-      <DemoQuickSignIn onDone={onDone} />
       <Typography.Paragraph type="secondary" style={{ marginTop: 16, marginBottom: 0, fontSize: 12, textAlign: "center" }}>
         نسخهٔ <span className="ltr">{meta.app.version}</span>
       </Typography.Paragraph>

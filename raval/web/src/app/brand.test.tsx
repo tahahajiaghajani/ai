@@ -65,6 +65,26 @@ describe("the sign-in page", () => {
     expect(calls.find((c) => c.method === "POST" && c.path === "/auth/login")!.body).toEqual({ username: "admin", password: "secret" });
     await page.unmount();
   });
+
+  it("puts the demo's quick sign-in under the card, at the card's width, while demo mode is on", async () => {
+    fakeApi({
+      "GET /meta": () => meta,
+      "GET /auth/me": () => problem(401, "unauthorized", "وارد نشده‌اید."),
+      "GET /auth/demo": () => ({
+        notice: "نسخهٔ نمایشی — همهٔ نام‌ها و داده‌ها ساختگی‌اند",
+        accounts: [{ id: "d1", username: "dev.ghasemi", displayName: "محمد قاسمی", title: "کارشناس ارشد نرم‌افزار", unit: "ادارهٔ توسعهٔ نرم‌افزار", roles: [], color: "#4263eb", hints: ["منابع انسانی"], admin: false }],
+      }),
+    });
+    const page = await renderRoutes([{ path: "/", element: <AuthProvider><p>برنامه</p></AuthProvider> }], "/");
+    await waitFor(() => !!page.div.querySelector(".demo-quick-sign-in"), "the quick sign-in");
+    const card = page.div.querySelector<HTMLElement>(".raval-signin-card")!;
+    const below = page.div.querySelector<HTMLElement>(".raval-signin-below")!;
+    expect(card.querySelector(".demo-quick-sign-in")).toBeNull();
+    expect(below.querySelector(".demo-quick-sign-in")!.textContent).toContain("محمد قاسمی");
+    expect(card.nextElementSibling).toBe(below);
+    expect(below.style.width).toBe(card.style.width);
+    await page.unmount();
+  });
 });
 
 describe("the page header", () => {
