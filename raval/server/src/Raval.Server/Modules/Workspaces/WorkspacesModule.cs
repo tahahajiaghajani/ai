@@ -59,28 +59,7 @@ public sealed class WorkspacesModule : IModule
         });
 
         g.MapPost("/", async (WorkspaceInput input, UserContext who, Db db, AccessService access, Securables securables, AuditService audit, CancellationToken ct) =>
-        {
-            await access.DemandGlobal(who, Perm.CreateWorkspaces, ct);
-            Validate(input);
-            var id = Uuid7.New();
-            await db.Tx(async (c, tx) =>
-            {
-                var sid = await securables.Create(tx, "workspace", WellKnown.SystemSecurable, input.Name, who.Id, id, ct: ct);
-                await c.ExecuteAsync(tx.Cmd("""
-                    insert into core.workspaces (id, securable_id, key, name, description, icon, color, created_by)
-                    values (@id, @sid, @Key, @Name, @Description, @Icon, @Color, @by)
-                    """, new { id, sid, input.Key, input.Name, input.Description, input.Icon, input.Color, by = who.Id }, ct));
-                // the new workspace gets its own ACL (nothing inherited from the system root, whose grants are global): the creator gets full control
-                await c.ExecuteAsync(tx.Cmd("update iam.securables set inherits = false, acl_id = @sid where id = @sid", new { sid }, ct));
-                await c.ExecuteAsync(tx.Cmd("""
-                    insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, granted_by, reason)
-                    values (gen_random_uuid(), @sid, 'user', @uid, @lvl, @uid, 'سازندهٔ فضای کاری')
-                    """, new { sid, uid = who.Id, lvl = BuiltinLevels.FullControl.Id }, ct));
-                await audit.Write(who, "workspace.created", "workspace", id.ToString(), input, id, tx, ct);
-            }, ct);
-            access.InvalidateSecurables();
-            return Results.Ok(new { id });
-        });
+            Results.Ok(new { id = await Create(who, input, db, access, securables, audit, ct) }));
 
         // settings («تنظیمات» on the workspace page): name, description, icon and colour. The key stays what the workspace
         // was made with (others name it by its key); sent, it must be that one.
@@ -162,6 +141,34 @@ public sealed class WorkspacesModule : IModule
                or exists (select 1 from bpm.tasks t join forms.forms f on f.id = t.form_id
                           where t.instance_id = i.id and t.status in ('open', 'waiting') and f.workspace_id = @id))
         """;
+
+    /// <summary>Creates a workspace as <paramref name="who"/> (what POST /api/workspaces does; the demo seeder calls it too):
+    /// demands «ساخت فضای کاری», gives the workspace its own ACL with full control for the creator, audits
+    /// <c>workspace.created</c>. Returns the workspace id.</summary>
+    public static async Task<Guid> Create(UserContext who, WorkspaceInput input, Db db, AccessService access, Securables securables, AuditService audit,
+        CancellationToken ct)
+    {
+        await access.DemandGlobal(who, Perm.CreateWorkspaces, ct);
+        Validate(input);
+        var id = Uuid7.New();
+        await db.Tx(async (c, tx) =>
+        {
+            var sid = await securables.Create(tx, "workspace", WellKnown.SystemSecurable, input.Name, who.Id, id, ct: ct);
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into core.workspaces (id, securable_id, key, name, description, icon, color, created_by)
+                values (@id, @sid, @Key, @Name, @Description, @Icon, @Color, @by)
+                """, new { id, sid, input.Key, input.Name, input.Description, input.Icon, input.Color, by = who.Id }, ct));
+            // the new workspace gets its own ACL (nothing inherited from the system root, whose grants are global): the creator gets full control
+            await c.ExecuteAsync(tx.Cmd("update iam.securables set inherits = false, acl_id = @sid where id = @sid", new { sid }, ct));
+            await c.ExecuteAsync(tx.Cmd("""
+                insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id, granted_by, reason)
+                values (gen_random_uuid(), @sid, 'user', @uid, @lvl, @uid, 'سازندهٔ فضای کاری')
+                """, new { sid, uid = who.Id, lvl = BuiltinLevels.FullControl.Id }, ct));
+            await audit.Write(who, "workspace.created", "workspace", id.ToString(), input, id, tx, ct);
+        }, ct);
+        access.InvalidateSecurables();
+        return id;
+    }
 
     private static void Validate(WorkspaceInput i)
     {
