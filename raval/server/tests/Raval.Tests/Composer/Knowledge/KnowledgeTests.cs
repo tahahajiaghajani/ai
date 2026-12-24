@@ -1,0 +1,407 @@
+using System.Text.Json.Nodes;
+using Raval.Core.Auth;
+using Raval.Modules.Composer;
+using Raval.Modules.Composer.Catalog;
+using Raval.Modules.Composer.Model;
+
+namespace Raval.Tests.Composer.Knowledge;
+
+/// <summary>
+/// The composer's knowledge (docs/spec/COMPOSER.md §1 part K, §3.3) on the sample bank: the catalog trimmed as the person,
+/// names resolved by code to the engine's assignment rules (exact, contains, near; courtesy words; Persian spellings;
+/// roles by where they are held), questions when it cannot decide, answers that win once checked, and hints for prompts.
+/// </summary>
+public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
+{
+    private BankIds B => app.Bank;
+
+    private async Task<CatalogSnapshot> Snapshot(UserContext who) =>
+        await app.Knowledge((c, _) => c.Load(who, B.Workspace));
+
+    private async Task<ActorResolution> Resolve(UserContext who, PlanActor actor, string? answer = null, IReadOnlyList<StepRef>? earlier = null)
+    {
+        var snapshot = await Snapshot(who);
+        return await app.Knowledge((_, d) => d.Resolve(who, actor, new ResolveContext
+        {
+            StepId = "s1", Answer = answer, Earlier = earlier ?? [], Catalog = snapshot,
+        }));
+    }
+
+    private static string? S(JsonObject? o, string key) => o?[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+
+    // ================================================================== catalog
+
+    [Fact]
+    public async Task Catalog_holds_forms_fields_processes_decisions_and_roles_the_designer_may_see()
+    {
+        var (_, who) = await app.BankDesigner();
+        var s = await Snapshot(who);
+        Assert.True(s.CanViewDirectory);
+        var leave = Assert.Single(s.Forms, f => f.Key == "leave-request");
+        Assert.Equal(["نوع مرخصی", "از تاریخ", "تا تاریخ", "تعداد روز", "توضیحات"], leave.Fields.Select(f => f.Label));
+        Assert.Equal(["استحقاقی", "استعلاجی", "بدون حقوق"], leave.Fields[0].Options);
+        Assert.Equal("select", leave.Fields[0].Definition["type"]!.GetValue<string>());
+        Assert.Equal("list", s.Forms.Single(f => f.Key == "customers").Kind);
+
+        var code = Assert.Single(s.Fields, k => k.Label == "کد ملی");
+        Assert.Equal("nationalCode", code.Key);
+        Assert.True(code.Sensitive);
+        Assert.Equal(2, code.Count);
+        Assert.Contains("اطلاعات مشتری", code.Forms);
+
+        var loan = Assert.Single(s.Processes, p => p.Key == "qarz-loan");
+        Assert.Equal(["بررسی کارشناس اعتبارات"], loan.Steps);
+        Assert.True(loan.CanDesign);
+        Assert.True(loan.DraftChanged);
+
+        Assert.Contains(s.Decisions, d => d.Key == "legal-deductions" && d.Name == "کسورات قانونی");
+        var head = s.Roles.Single(r => r.Name == "رئیس شعبه");
+        Assert.Equal(3, head.Units);
+        Assert.Equal(3, head.Holders);
+        Assert.Equal(0, s.Roles.Single(r => r.Name == "بازرس").Holders);
+        Assert.Contains("branch", s.UnitKinds);
+        Assert.Contains(s.Skills, k => k.Name == "حقوق قراردادها");
+    }
+
+    [Fact]
+    public async Task Catalog_is_trimmed_for_someone_without_rights_on_the_bank()
+    {
+        // a designer of another workspace, without the directory level
+        var other = await app.Workspace();
+        var name = ComposerTestAppNames.Name("outsider");
+        var user = await app.CreateUser(name);
+        await app.Grant(other, user, Raval.Core.Access.BuiltinLevels.Design.Id);
+        await app.DenyDirectory(user);
+        var who = Pipeline.ComposerTestApp.Ctx(user, name);
+
+        var s = await app.Knowledge((c, _) => c.Load(who, B.Workspace));
+        Assert.False(s.CanViewDirectory);
+        Assert.DoesNotContain(s.Forms, f => f.WorkspaceId == B.Workspace);
+        Assert.Empty(s.Fields.Where(f => f.Label == "کد ملی"));
+        Assert.DoesNotContain(s.Processes, p => p.Key == "qarz-loan");
+        Assert.Empty(s.Decisions);
+
+        // and the directory finds nobody by name for them: a question with no person in it
+        var r = await app.Knowledge((_, d) => d.Resolve(who, new PlanActor { Text = "آقای احمدی", Kind = ActorKinds.Person, Name = "احمدی" },
+            new ResolveContext { StepId = "s1", Catalog = s }));
+        Assert.False(r.Resolved);
+        Assert.NotNull(r.Question);
+        Assert.DoesNotContain(r.Question!.Options, o => o.Value.StartsWith("user:", StringComparison.Ordinal));
+        Assert.DoesNotContain("احمد احمدی", r.Question.Text + string.Join(" ", r.Question.Options.Select(o => o.Label + o.Detail)));
+
+        // nor are groups or units hinted to them
+        var hints = await app.Knowledge((_, d) => d.Hints(who, "کمیته اعتباری و اداره حقوقی و رئیس شعبه", 20));
+        Assert.DoesNotContain(hints, h => h.Kind is "group" or "unit");
+        Assert.Contains(hints, h => h.Kind == "role" && h.Name == "رئیس شعبه");
+    }
+
+    [Fact]
+    public async Task Catalog_leaves_out_an_archived_workspace()
+    {
+        var (ws, designerId, _, designer) = await app.Designer();
+        var who = Pipeline.ComposerTestApp.Ctx(designerId, designer);
+        var admin = await app.AdminCtx();
+        await app.WithScope(async sp =>
+        {
+            var forms = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<Raval.Modules.Forms.Services.FormStore>(sp);
+            var id = await forms.Create(admin, new Raval.Modules.Forms.Services.FormInput(ws, "archived-one", "فرم بایگانی", null, null, "form",
+                new JsonObject { ["components"] = new JsonArray(new JsonObject { ["key"] = "x", ["label"] = "فیلد بایگانی", ["type"] = "text" }) }));
+            await forms.Publish(admin, id, null);
+            return 0;
+        });
+        Assert.Contains((await app.Knowledge((c, _) => c.Load(who, ws))).Forms, f => f.Key == "archived-one");
+        await app.Archive(ws);
+        Assert.DoesNotContain((await app.Knowledge((c, _) => c.Load(who, ws))).Forms, f => f.Key == "archived-one");
+    }
+
+    // ================================================================== roles
+
+    [Fact]
+    public async Task A_role_held_in_many_units_is_the_nearest_holder_above_the_initiator()
+    {
+        var (_, who) = await app.BankDesigner();
+        var r = await Resolve(who, new PlanActor { Text = "رئیس شعبه", Kind = ActorKinds.Role, Name = "رئیس شعبه" });
+        Assert.Equal("initiatorRole", S(r.Rule, "rule"));
+        Assert.Equal(B.Roles["رئیس شعبه"].ToString(), S(r.Rule, "roleId"));
+        Assert.Contains("رئیس شعبه", r.Display);
+        Assert.Contains("نزدیک‌ترین", r.Display);
+
+        // «رئیس شعبهٔ متقاضی», in Arabic letters: the same
+        var a = await Resolve(who, new PlanActor { Text = "رييس شعبهٔ متقاضی", Kind = ActorKinds.Role, Name = "رييس شعبهٔ متقاضی" });
+        Assert.Equal("initiatorRole", S(a.Rule, "rule"));
+        Assert.Equal(B.Roles["رئیس شعبه"].ToString(), S(a.Rule, "roleId"));
+    }
+
+    [Fact]
+    public async Task A_role_placed_in_a_kind_of_unit_is_that_kind_above_the_initiator()
+    {
+        var (_, who) = await app.BankDesigner();
+        var r = await Resolve(who, new PlanActor { Text = "کارشناس اعتبارات شعبه", Kind = ActorKinds.Role, Name = "کارشناس اعتبارات", Unit = "شعبه" });
+        Assert.Equal("roleInUnit", S(r.Rule, "rule"));
+        Assert.Equal("initiator", S(r.Rule, "unitFrom"));
+        Assert.Equal("branch", S(r.Rule, "unitKind"));
+
+        // the place written into the name («كارشناس اعتبارات شعبه», Arabic kaf)
+        var s = await Resolve(who, new PlanActor { Text = "كارشناس اعتبارات شعبه", Kind = ActorKinds.Role, Name = "كارشناس اعتبارات شعبه" });
+        Assert.Equal("roleInUnit", S(s.Rule, "rule"));
+        Assert.Equal("branch", S(s.Rule, "unitKind"));
+    }
+
+    [Fact]
+    public async Task A_role_in_a_named_unit_and_a_role_held_in_one_unit()
+    {
+        var (_, who) = await app.BankDesigner();
+        var r = await Resolve(who, new PlanActor { Text = "کارشناس اعتبارات اداره اعتبارات", Kind = ActorKinds.Role, Name = "کارشناس اعتبارات", Unit = "اداره اعتبارات" });
+        Assert.Equal("roleInUnit", S(r.Rule, "rule"));
+        Assert.Equal("fixed", S(r.Rule, "unitFrom"));
+        Assert.Equal(B.Units["اداره اعتبارات"].ToString(), S(r.Rule, "unitId"));
+
+        var legal = await Resolve(who, new PlanActor { Text = "کارشناس حقوقی", Kind = ActorKinds.Role, Name = "کارشناس حقوقی" });
+        Assert.Equal("candidates", S(legal.Rule, "rule"));
+        var p = Assert.IsType<JsonObject>(Assert.Single(legal.Rule!["principals"]!.AsArray()));
+        Assert.Equal("role", S(p, "type"));
+        Assert.Equal(B.Units["اداره حقوقی"].ToString(), S(p, "unitId"));
+        Assert.Contains("اداره حقوقی", legal.Display);
+    }
+
+    [Fact]
+    public async Task A_role_placed_in_a_kind_it_is_held_in_once_is_that_unit()
+    {
+        var (_, who) = await app.BankDesigner();
+        var r = await Resolve(who, new PlanActor { Text = "کارشناس منابع انسانی", Kind = ActorKinds.Role, Name = "کارشناس منابع انسانی", Unit = "اداره" });
+        Assert.Equal("candidates", S(r.Rule, "rule"));
+        Assert.Equal(B.Units["اداره منابع انسانی"].ToString(), S(r.Rule!["principals"]![0] as JsonObject, "unitId"));
+        // the initiator's own one is still the initiator's
+        var mine = await Resolve(who, new PlanActor { Text = "کارشناس منابع انسانی", Kind = ActorKinds.Role, Name = "کارشناس منابع انسانی", Unit = "اداره متقاضی" });
+        Assert.Equal("roleInUnit", S(mine.Rule, "rule"));
+    }
+
+    [Fact]
+    public async Task A_role_nobody_holds_is_kept_with_a_warning()
+    {
+        var (_, who) = await app.BankDesigner();
+        var r = await Resolve(who, new PlanActor { Text = "بازرس", Kind = ActorKinds.Role, Name = "بازرس" });
+        Assert.Equal("initiatorRole", S(r.Rule, "rule"));
+        Assert.Contains(r.Issues, i => i.Severity == ComposerIssue.Warning && i.Message.Contains("کسی این سمت را ندارد"));
+    }
+
+    [Fact]
+    public async Task An_unknown_role_is_a_question_with_near_roles()
+    {
+        var (_, who) = await app.BankDesigner();
+        var r = await Resolve(who, new PlanActor { Text = "کارشناس اعتباری", Kind = ActorKinds.Role, Name = "کارشناس اعتباری ارشد" });
+        Assert.False(r.Resolved);
+        Assert.Equal("actor:s1", r.Question!.Id);
+        Assert.Contains(r.Question.Options, o => o.Value == "role:" + B.Roles["کارشناس اعتبارات"]);
+        // the answer wins
+        var a = await Resolve(who, new PlanActor { Text = "کارشناس اعتباری", Kind = ActorKinds.Role, Name = "کارشناس اعتباری ارشد", Unit = "شعبه" },
+            "role:" + B.Roles["کارشناس اعتبارات"]);
+        Assert.Equal("roleInUnit", S(a.Rule, "rule"));
+        Assert.Equal("branch", S(a.Rule, "unitKind"));
+    }
+
+    [Fact]
+    public async Task Without_the_directory_who_holds_a_role_is_not_told()
+    {
+        var (_, who) = await app.BankDesigner(directory: false);
+        // a role held in one unit only: no unit id in the rule, no «در یک واحد»
+        var legal = await Resolve(who, new PlanActor { Text = "کارشناس حقوقی", Kind = ActorKinds.Role, Name = "کارشناس حقوقی" });
+        Assert.Equal("initiatorRole", S(legal.Rule, "rule"));
+        Assert.DoesNotContain(B.Units["اداره حقوقی"].ToString(), legal.Rule!.ToJsonString());
+        // a role nobody holds: no warning saying so
+        var nobody = await Resolve(who, new PlanActor { Text = "بازرس", Kind = ActorKinds.Role, Name = "بازرس" });
+        Assert.DoesNotContain(nobody.Issues, i => i.Message.Contains("کسی این سمت را ندارد"));
+        // options name roles without their holders, hints too
+        var q = await Resolve(who, new PlanActor { Text = "کارشناس اعتباری", Kind = ActorKinds.Role, Name = "کارشناس اعتباری ارشد" });
+        Assert.All(q.Question!.Options, o => Assert.Null(o.Detail));
+        var hints = await app.Knowledge((_, d) => d.Hints(who, "بازرس و رئیس شعبه", 10));
+        Assert.All(hints.Where(h => h.Kind == "role"), h => Assert.Null(h.Detail));
+        Assert.DoesNotContain("در چند واحد", CatalogHints.ForStructure(await Snapshot(who), hints, "رئیس شعبه", 2000));
+    }
+
+    [Fact]
+    public void A_known_field_is_as_sensitive_as_the_strictest_form_using_its_key()
+    {
+        static CatalogForm Form(string title, int version, bool sensitive, string? mask) => new()
+        {
+            Id = Guid.NewGuid(), Key = title, Title = title, Version = version,
+            Fields =
+            [
+                new CatalogField
+                {
+                    Key = "nationalCode", Label = "کد ملی", Type = "nationalCode", Sensitive = sensitive,
+                    Definition = sensitive
+                        ? new JsonObject { ["key"] = "nationalCode", ["label"] = "کد ملی", ["type"] = "nationalCode", ["sensitive"] = true, ["mask"] = mask }
+                        : new JsonObject { ["key"] = "nationalCode", ["label"] = "کد ملی", ["type"] = "nationalCode" },
+                },
+            ],
+        };
+        // the newest form does not mark it; an older one masks it whole
+        var known = Assert.Single(ComposerCatalog.KnownFields([Form("الف", 5, false, null), Form("ب", 2, true, "all"), Form("پ", 3, true, "last4")]));
+        Assert.True(known.Sensitive);
+        Assert.True(known.Definition["sensitive"]!.GetValue<bool>());
+        Assert.Equal("all", known.Definition["mask"]!.GetValue<string>());
+    }
+
+    // ================================================================== people
+
+    [Fact]
+    public async Task A_person_by_surname_courtesy_words_dropped()
+    {
+        var (_, who) = await app.BankDesigner();
+        var r = await Resolve(who, new PlanActor { Text = "جناب آقای احمدی", Kind = ActorKinds.Person, Name = "آقای احمدی" });
+        Assert.Equal("user", S(r.Rule, "rule"));
+        Assert.Equal(B.People["احمد احمدی"].ToString(), S(r.Rule!["principals"]![0] as JsonObject, "id"));
+        Assert.Equal("احمد احمدی (کارشناس اعتبارات · اداره اعتبارات)", r.Display);
+    }
+
+    [Fact]
+    public async Task Two_namesakes_are_a_question_unless_the_unit_tells_them_apart()
+    {
+        var (_, who) = await app.BankDesigner();
+        var q = await Resolve(who, new PlanActor { Text = "آقای محمدی", Kind = ActorKinds.Person, Name = "محمدی" });
+        Assert.False(q.Resolved);
+        Assert.Equal(2, q.Question!.Options.Count(o => o.Value.StartsWith("user:", StringComparison.Ordinal)));
+        Assert.True(q.Question.AllowText);
+
+        var r = await Resolve(who, new PlanActor { Text = "آقای محمدی از اداره مالی", Kind = ActorKinds.Person, Name = "محمدی", Unit = "اداره مالی" });
+        Assert.Equal(B.People["رضا محمدی"].ToString(), S(r.Rule!["principals"]![0] as JsonObject, "id"));
+
+        // an answer naming one wins; an answer naming nobody asks again, saying so
+        var a = await Resolve(who, new PlanActor { Text = "آقای محمدی", Kind = ActorKinds.Person, Name = "محمدی" }, "user:" + B.People["علی محمدی"]);
+        Assert.Equal(B.People["علی محمدی"].ToString(), S(a.Rule!["principals"]![0] as JsonObject, "id"));
+        var bad = await Resolve(who, new PlanActor { Text = "آقای محمدی", Kind = ActorKinds.Person, Name = "محمدی" }, "user:" + Guid.NewGuid());
+        Assert.False(bad.Resolved);
+        Assert.Contains("پاسخ پیشین", bad.Question!.Text);
+        // the person's own words
+        var text = await Resolve(who, new PlanActor { Text = "آقای محمدی", Kind = ActorKinds.Person, Name = "محمدی" }, "علی محمدی");
+        Assert.Equal(B.People["علی محمدی"].ToString(), S(text.Rule!["principals"]![0] as JsonObject, "id"));
+    }
+
+    [Fact]
+    public async Task A_person_named_in_full_in_a_roles_words_is_that_person()
+    {
+        var (_, who) = await app.BankDesigner();
+        var r = await Resolve(who, new PlanActor { Text = "مدیر مالی حسین موسوی", Kind = ActorKinds.Role, Name = "مدیر مالی" });
+        Assert.Equal("user", S(r.Rule, "rule"));
+        Assert.Equal(B.People["حسین موسوی"].ToString(), S(r.Rule!["principals"]![0] as JsonObject, "id"));
+        // without the directory: the role
+        var (_, blind) = await app.BankDesigner(directory: false);
+        Assert.Equal("initiatorRole", S((await Resolve(blind, new PlanActor { Text = "مدیر مالی حسین موسوی", Kind = ActorKinds.Role, Name = "مدیر مالی" })).Rule, "rule"));
+    }
+
+    [Fact]
+    public async Task A_person_nobody_has_is_a_question_and_a_role_named_as_a_person_is_found_as_the_role()
+    {
+        var (_, who) = await app.BankDesigner();
+        var none = await Resolve(who, new PlanActor { Text = "خانم تهرانی", Kind = ActorKinds.Person, Name = "تهرانی" });
+        Assert.False(none.Resolved);
+        Assert.True(none.Question!.AllowText);
+
+        var role = await Resolve(who, new PlanActor { Text = "مدیر مالی", Kind = ActorKinds.Person, Name = "مدیر مالی" });
+        Assert.True(role.Resolved);
+        Assert.Contains(role.Issues, i => i.Severity == ComposerIssue.Info && i.Message.Contains("سمت"));
+    }
+
+    // ================================================================== groups, units, managers, skills
+
+    [Fact]
+    public async Task Groups_with_and_without_their_leading_word_and_picked_by_turns()
+    {
+        var (_, who) = await app.BankDesigner();
+        var g = await Resolve(who, new PlanActor { Text = "کارشناسان حقوقی", Kind = ActorKinds.Group, Name = "کارشناسان حقوقی" });
+        Assert.Equal("candidates", S(g.Rule, "rule"));
+        Assert.Equal(B.Groups["گروه کارشناسان حقوقی"].ToString(), S(g.Rule!["principals"]![0] as JsonObject, "id"));
+        Assert.Equal("گروه کارشناسان حقوقی", g.Display);
+
+        var rr = await Resolve(who, new PlanActor { Text = "به نوبت بین اعضای میز خدمت", Kind = ActorKinds.Group, Name = "میز خدمت فناوری اطلاعات", Pick = "roundRobin" });
+        Assert.Equal("roundRobin", S(rr.Rule, "rule"));
+        Assert.Equal("group", S(rr.Rule!["principals"]![0] as JsonObject, "type"));
+    }
+
+    [Fact]
+    public async Task Units_and_their_managers()
+    {
+        var (_, who) = await app.BankDesigner();
+        var u = await Resolve(who, new PlanActor { Text = "یکی از کارکنان اداره فناوری اطلاعات", Kind = ActorKinds.Unit, Name = "اداره فناوری اطلاعات" });
+        Assert.Equal("candidates", S(u.Rule, "rule"));
+        Assert.Equal("org_unit", S(u.Rule!["principals"]![0] as JsonObject, "type"));
+
+        var near = await Resolve(who, new PlanActor { Text = "واحد حقوقی", Kind = ActorKinds.Unit, Name = "واحد حقوقی" });
+        Assert.Equal(B.Units["اداره حقوقی"].ToString(), S(near.Rule!["principals"]![0] as JsonObject, "id"));
+
+        var m = await Resolve(who, new PlanActor { Text = "مدیر اداره مالی", Kind = ActorKinds.UnitManager, Name = "اداره مالی" });
+        Assert.Equal("unitManager", S(m.Rule, "rule"));
+        Assert.Equal("fixed", S(m.Rule, "unitFrom"));
+        Assert.Equal(B.Units["اداره مالی"].ToString(), S(m.Rule, "unitId"));
+        Assert.Empty(m.Issues);
+
+        var noManager = await Resolve(who, new PlanActor { Text = "مدیر اداره فناوری اطلاعات", Kind = ActorKinds.UnitManager, Name = "اداره فناوری اطلاعات" });
+        Assert.Contains(noManager.Issues, i => i.Message.Contains("مدیری"));
+
+        var kind = await Resolve(who, new PlanActor { Text = "رئیس شعبه", Kind = ActorKinds.UnitManager, Unit = "شعبه" });
+        Assert.Equal("initiator", S(kind.Rule, "unitFrom"));
+        Assert.Equal("branch", S(kind.Rule, "unitKind"));
+
+        var mine = await Resolve(who, new PlanActor { Text = "مدیر واحد", Kind = ActorKinds.UnitManager, Name = "مدیر واحد" });
+        Assert.Equal("initiator", S(mine.Rule, "unitFrom"));
+        Assert.Null(S(mine.Rule, "unitKind"));
+    }
+
+    [Fact]
+    public async Task Skills_managers_and_earlier_steps()
+    {
+        var (_, who) = await app.BankDesigner();
+        var s = await Resolve(who, new PlanActor { Text = "کارشناس با مهارت حقوق قراردادها", Kind = ActorKinds.Skill, Name = "حقوق قراردادها", Levels = 3 });
+        Assert.Equal("skill", S(s.Rule, "rule"));
+        var skill = s.Rule!["skills"]![0]!.AsObject();
+        Assert.Equal(B.Skills["حقوق قراردادها"].ToString(), S(skill, "skillId"));
+        Assert.Equal(3, skill["minLevel"]!.GetValue<int>());
+
+        var chain = await Resolve(who, new PlanActor { Text = "دو سطح بالاتر", Kind = ActorKinds.ManagerChain, Levels = 2 });
+        Assert.Equal("managerChain", S(chain.Rule, "rule"));
+        Assert.Equal(2, chain.Rule!["levels"]!.GetValue<int>());
+
+        StepRef[] earlier = [new("s1", "Activity_s1", "تأیید مدیر واحد", StepKinds.Approval)];
+        var same = await Resolve(who, new PlanActor { Text = "همان مدیر", Kind = ActorKinds.SameAs, Step = "s1" }, earlier: earlier);
+        Assert.Equal("sameAs", S(same.Rule, "rule"));
+        Assert.Equal("Activity_s1", S(same.Rule, "nodeId"));
+        var unnamed = await Resolve(who, new PlanActor { Text = "همان کسی که تأیید کرد", Kind = ActorKinds.SameAs }, earlier: [.. earlier, new("s2", "Activity_s2", "ثبت حکم", StepKinds.Task)]);
+        Assert.False(unnamed.Resolved);
+        Assert.Contains(unnamed.Question!.Options, o => o.Value == "step:s1");
+        var answered = await Resolve(who, new PlanActor { Text = "همان کسی که تأیید کرد", Kind = ActorKinds.SameAs }, "step:s1", earlier);
+        Assert.Equal("Activity_s1", S(answered.Rule, "nodeId"));
+    }
+
+    // ================================================================== hints
+
+    [Fact]
+    public async Task Hints_name_what_the_text_mentions_first_and_fit_their_budget()
+    {
+        var (_, who) = await app.BankDesigner();
+        const string text = "متقاضی کد ملی و مبلغ وام را ثبت می‌کند، رئیس شعبه تأیید می‌کند و کمیته اعتباری تصمیم می‌گیرد. کسورات قانونی محاسبه شود.";
+        var names = await app.Knowledge((_, d) => d.Hints(who, text, 30));
+        Assert.Contains(names, h => h.Kind == "role" && h.Name == "رئیس شعبه" && h.Detail == "در چند واحد");
+        Assert.Contains(names, h => h.Kind == "group" && h.Name == "کمیته اعتباری");
+        Assert.DoesNotContain(names, h => h.Name.Contains("احمدی"));
+
+        var s = await Snapshot(who);
+        var structure = CatalogHints.ForStructure(s, names, text, 2000);
+        var lines = structure.Split('\n');
+        Assert.StartsWith("سمت: رئیس شعبه", lines.First(l => l.Contains("رئیس شعبه")));
+        Assert.True(Array.FindIndex(lines, l => l.Contains("رئیس شعبه")) < Array.FindIndex(lines, l => l.Contains("مسئول تدارکات")));
+        Assert.Contains("جدول تصمیم: کسورات قانونی", structure);
+        Assert.True(CatalogHints.ForStructure(s, names, text, 120).Length <= 120);
+
+        var forms = CatalogHints.ForForms(s, text, 2000);
+        Assert.Contains("فیلد: کد ملی (nationalCode، حساس)", forms);
+        Assert.Contains("فیلد: مبلغ وام (currency)", forms);
+        Assert.DoesNotContain("نوع مرخصی", forms.Split('\n').FirstOrDefault() ?? "");
+    }
+}
+
+/// <summary>Names unique per test run.</summary>
+internal static class ComposerTestAppNames
+{
+    public static string Name(string prefix) => Pipeline.ComposerTestApp.Name(prefix);
+}

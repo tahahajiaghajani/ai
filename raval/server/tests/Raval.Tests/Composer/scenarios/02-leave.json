@@ -1,0 +1,164 @@
+{
+  "name": "02-leave",
+  "title": "مرخصی استحقاقی (فرم موجود، زنجیرهٔ مدیران)",
+  "description": "کارمند درخواست مرخصی را ثبت می‌کند. مدیر مستقیم او تأیید می‌کند و اگر تعداد روزها بیشتر از ۵ روز بود مدیر بالاتر (دو سطح بالاتر) هم باید تأیید کند. سپس کارشناس منابع انسانی مرخصی را در سامانه ثبت می‌کند و به کارمند اطلاع داده می‌شود.",
+  "answers": {
+    "structure": {
+      "name": "درخواست مرخصی استحقاقی",
+      "summary": "تأیید مدیر مستقیم، تأیید مدیر دو سطح بالاتر برای مرخصی بیش از ۵ روز و ثبت در منابع انسانی",
+      "steps": [
+        {
+          "id": "s1",
+          "name": "تأیید مدیر مستقیم",
+          "kind": "approval",
+          "actor": {
+            "text": "مدیر مستقیم",
+            "kind": "initiatorManager"
+          }
+        },
+        {
+          "id": "s2",
+          "name": "تأیید مدیر بالاتر",
+          "kind": "approval",
+          "actor": {
+            "text": "مدیر بالاتر (دو سطح بالاتر)",
+            "kind": "managerChain",
+            "levels": 2
+          },
+          "onlyIf": {
+            "text": "تعداد روزها بیشتر از ۵ روز",
+            "field": "تعداد روز",
+            "op": "gt",
+            "value": "۵ روز"
+          }
+        },
+        {
+          "id": "s3",
+          "name": "ثبت مرخصی در سامانه",
+          "kind": "task",
+          "actor": {
+            "text": "کارشناس منابع انسانی",
+            "kind": "role",
+            "name": "کارشناس منابع انسانی"
+          }
+        },
+        {
+          "id": "s4",
+          "name": "اطلاع به کارمند",
+          "kind": "notify",
+          "notice": {
+            "to": {
+              "text": "کارمند",
+              "kind": "initiator"
+            },
+            "message": "مرخصی شما تأیید و در سامانه ثبت شد.",
+            "channel": "inbox"
+          }
+        }
+      ]
+    },
+    "forms": {
+      "forms": [
+        {
+          "ref": "case",
+          "title": "درخواست مرخصی",
+          "role": "case",
+          "existing": "leave-request",
+          "sections": [
+            {
+              "title": "درخواست مرخصی",
+              "fields": [
+                {
+                  "label": "نوع مرخصی",
+                  "type": "select",
+                  "required": true,
+                  "step": "start",
+                  "options": [
+                    "استحقاقی",
+                    "استعلاجی",
+                    "بدون حقوق"
+                  ]
+                },
+                {
+                  "label": "از تاریخ",
+                  "type": "date",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "تا تاریخ",
+                  "type": "date",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "تعداد روز",
+                  "type": "number",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "توضیحات",
+                  "type": "textarea",
+                  "required": false,
+                  "step": "start"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "review": {
+      "issues": []
+    }
+  },
+  "replies": {},
+  "expect": {
+    "steps": [
+      {
+        "id": "s1",
+        "kind": "approval",
+        "rule": "initiatorManager"
+      },
+      {
+        "id": "s2",
+        "kind": "approval",
+        "rule": "managerChain",
+        "levels": 2,
+        "condition": [
+          "days",
+          "5"
+        ]
+      },
+      {
+        "id": "s3",
+        "kind": "task",
+        "rule": "candidates",
+        "role": "کارشناس منابع انسانی",
+        "unit": "اداره منابع انسانی"
+      },
+      {
+        "id": "s4",
+        "notify": true
+      }
+    ],
+    "fields": [
+      "نوع مرخصی",
+      "از تاریخ",
+      "تا تاریخ",
+      "تعداد روز",
+      "توضیحات"
+    ],
+    "reused": [
+      "نوع مرخصی",
+      "از تاریخ",
+      "تا تاریخ",
+      "تعداد روز",
+      "توضیحات"
+    ],
+    "existingForms": [
+      "leave-request"
+    ]
+  }
+}

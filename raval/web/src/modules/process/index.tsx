@@ -15,6 +15,8 @@ import { SimpleDesigner } from "./designer/SimpleDesigner";
 import { DecisionEditor, DecisionsPage } from "./DecisionsPage";
 import { ConnectionsPage } from "./ConnectionsPage";
 import { MyTasksWidget } from "./HomeWidget";
+import { ComposePage } from "./composer/ComposePage";
+import { CompositionPage } from "./composer/CompositionPage";
 
 export default {
   id: "process",
@@ -34,6 +36,8 @@ export default {
     { path: "instances/:id/print", element: <CasePrintPage /> },
     { path: "instances/:id/minutes/:mid", element: <MinutesPage /> },
     { path: "processes", element: <ProcessList /> },
+    { path: "processes/compose", element: <ComposePage /> },
+    { path: "processes/compose/:id", element: <CompositionPage /> },
     { path: "processes/:id", element: <ProcessPage /> },
     { path: "processes/:id/design", element: <DesignerPage /> },
     { path: "processes/:id/simple", element: <SimpleDesigner /> },

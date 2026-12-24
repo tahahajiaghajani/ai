@@ -1,0 +1,295 @@
+using System.Text.Json.Nodes;
+using Raval.Core.Persian;
+using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Composer.Model;
+
+namespace Raval.Modules.Composer.Compile;
+
+// §3.3 actors: who does each step and who a notification reaches, through the directory; escalation targets the same way.
+internal sealed partial class CompileRun
+{
+    private const string InitiatorText = "آغازکنندهٔ درخواست";
+
+    /// <summary>
+    /// The people of every step, in plan order (a sameAs needs the steps before it): person steps get the engine's
+    /// assignment rule from the directory, notifications their recipients. A step nobody can be found for has no rule and
+    /// says why — the directory's question, or an error <c>no_actor</c>.
+    /// </summary>
+    private async Task ResolveActors()
+    {
+        foreach (var s in _all)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (s.Person) await ResolvePerson(s);
+            else if (s.Kind == StepKinds.Notify) await ResolveRecipients(s);
+        }
+    }
+
+    private static bool IsSystemActor(PlanActor? a) =>
+        a is null || string.Equals((a.Kind ?? "").Trim(), ActorKinds.System, StringComparison.OrdinalIgnoreCase);
+
+    private async Task ResolvePerson(StepInfo s)
+    {
+        var actor = s.Plan.Actor;
+        if (IsSystemActor(actor))
+        {
+            if (s.Manual)
+            {
+                // an operation done by hand: whoever did the last step for sure before it, else the initiator
+                var last = s.Before.LastOrDefault(b => b.Person && Unconditional(b) && b.Assignment is not null);
+                if (last is not null)
+                {
+                    s.Assignment = new JsonObject { ["rule"] = "sameAs", ["nodeId"] = last.NodeId };
+                    s.ActorDisplay = $"انجام‌دهندهٔ «{last.Name}»";
+                }
+                else
+                {
+                    s.Assignment = new JsonObject { ["rule"] = "initiator" };
+                    s.ActorDisplay = InitiatorText;
+                }
+                s.ActorResolved = true;
+                return;
+            }
+            Error("no_actor", $"برای «{s.Name}» گفته نشده چه کسی آن را انجام می‌دهد.", s.Id);
+            s.ActorReported = true;
+            return;
+        }
+        var resolution = await Resolve(actor!, s.Id, s);
+        s.Assignment = resolution.Rule?.DeepClone() as JsonObject;
+        s.ActorDisplay = resolution.Display is { Length: > 0 } d ? d : PersianText.Clean(actor!.Text);
+        s.ActorResolved = resolution.Resolved;
+        if (!resolution.Resolved)
+        {
+            s.ActorReported = true;
+            if (resolution.Question is not { Required: true } && !resolution.Issues.Any(i => i.Code == "no_actor" && i.Severity == ComposerIssue.Error))
+                Error("no_actor", $"انجام‌دهندهٔ «{s.Name}» («{PersianText.Clean(actor!.Text)}») در سامانه پیدا نشد.", s.Id);
+            return;
+        }
+        if (Rule(s.Assignment) == "sameAs") CheckSameAs(s);
+    }
+
+    /// <summary>A sameAs rule must name a person step done before this one on every path: the engine takes whoever did it.</summary>
+    private void CheckSameAs(StepInfo s)
+    {
+        var nodeId = s.Assignment?["nodeId"] is JsonValue v && v.TryGetValue<string>(out var n) ? n : null;
+        var target = s.Before.FirstOrDefault(b => b.Person && b.NodeId == nodeId);
+        if (target is null)
+        {
+            var named = _all.FirstOrDefault(x => x.NodeId == nodeId);
+            Error("same_as_later", named is null
+                ? $"«{s.Name}» به انجام‌دهندهٔ مرحله‌ای سپرده شده که در روال نیست."
+                : $"«{s.Name}» به انجام‌دهندهٔ «{named.Name}» سپرده شده که پیش از آن (در همهٔ مسیرها) انجام نمی‌شود.", s.Id);
+            s.Assignment = null;
+            s.ActorResolved = false;
+            s.ActorReported = true;
+            return;
+        }
+        if (!Unconditional(target))
+            Warning($"«{s.Name}» به انجام‌دهندهٔ «{target.Name}» سپرده شده که گاهی انجام نمی‌شود؛ آن‌گاه پرونده در این مرحله می‌ماند.", s.Id);
+    }
+
+    /// <summary>The step happens whenever the path reaches it: no condition of its own nor of a block it sits in.</summary>
+    private static bool Unconditional(StepInfo s) => s.Plan.OnlyIf is null && s.Ancestors().All(a => a.Plan.OnlyIf is null);
+
+    private static string? Rule(JsonObject? assignment) =>
+        assignment?["rule"] is JsonValue v && v.TryGetValue<string>(out var r) ? r : null;
+
+    /// <summary>Asks the directory, and keeps its question and issues (about this step unless they say otherwise).</summary>
+    private async Task<ActorResolution> Resolve(PlanActor actor, string questionStep, StepInfo s)
+    {
+        var resolution = await directory.Resolve(who, actor, new ResolveContext
+        {
+            StepId = questionStep,
+            Answer = _answers.TryGetValue("actor:" + questionStep, out var a) && a.Length > 0 ? a : null,
+            Earlier = [.. s.Before.Select(b => b.Ref())],
+            Catalog = catalog,
+        }, ct);
+        if (resolution.Question is { } q)
+        {
+            q.About ??= s.Id;
+            Ask(q);
+        }
+        foreach (var issue in resolution.Issues) Add(issue with { Ref = issue.Ref ?? s.Id });
+        return resolution;
+    }
+
+    // ------------------------------------------------------------------------------------------ notifications
+    /// <summary>
+    /// Whom a notification reaches, in what the engine's notification connector can say: principals, «initiator»,
+    /// «participants», or an expression returning people. An assignment rule it cannot say (the initiator's manager, a
+    /// skill …) becomes the closest it can — whoever did an earlier step with that same rule, else everyone who took part
+    /// in the case — with a warning.
+    /// </summary>
+    private async Task ResolveRecipients(StepInfo s)
+    {
+        var notice = s.Plan.Notice;
+        var channel = (notice?.Channel ?? "").Trim().ToLowerInvariant();
+        if (channel is "email" or "sms")
+            Warning($"«{s.Name}» در سامانه فرستاده می‌شود؛ رسیدنش با {(channel == "sms" ? "پیامک" : "ایمیل")} به تنظیمات اعلان هر گیرنده بستگی دارد.", s.Id);
+        if (IsSystemActor(notice?.To))
+        {
+            s.NotifyTo = new JsonArray("initiator");
+            s.ActorDisplay = InitiatorText;
+            s.ActorResolved = true;
+            Warning($"گیرندهٔ «{s.Name}» گفته نشده بود؛ به {InitiatorText} فرستاده می‌شود.", s.Id);
+            return;
+        }
+        var actor = notice!.To!;
+        if (string.Equals((actor.Kind ?? "").Trim(), ActorKinds.Initiator, StringComparison.OrdinalIgnoreCase))
+        {
+            s.NotifyTo = new JsonArray("initiator");
+            s.ActorDisplay = InitiatorText;
+            s.ActorResolved = true;
+            return;
+        }
+        var resolution = await Resolve(actor, s.Id, s);
+        s.ActorDisplay = resolution.Display is { Length: > 0 } d ? d : PersianText.Clean(actor.Text);
+        if (resolution.Rule is not { } rule)
+        {
+            s.NotifyTo = new JsonArray("initiator");
+            s.ActorResolved = false;
+            s.ActorReported = true;
+            if (resolution.Question is not { Required: true } && !resolution.Issues.Any(i => i.Code == "no_actor" && i.Severity == ComposerIssue.Error))
+                Error("no_actor", $"گیرندهٔ «{s.Name}» («{PersianText.Clean(actor.Text)}») در سامانه پیدا نشد.", s.Id);
+            return;
+        }
+        s.ActorResolved = true;
+        s.NotifyTo = Recipients(rule, s);
+    }
+
+    private JsonNode Recipients(JsonObject rule, StepInfo s)
+    {
+        var principals = rule["principals"] as JsonArray;
+        string? Text(string key) => rule[key] is JsonValue v && v.TryGetValue<string>(out var x) && !string.IsNullOrWhiteSpace(x) ? x : null;
+        switch (Rule(rule))
+        {
+            case "user":
+            case "candidates":
+                if (rule["includeSubUnits"] is JsonValue sub && sub.TryGetValue<bool>(out var withSub) && withSub)
+                    Warning($"«{s.Name}» فقط به افراد خود واحدها می‌رسد، نه زیرواحدهای آن‌ها.", s.Id);
+                return principals?.DeepClone() ?? new JsonArray("initiator");
+            case "roundRobin":
+            case "leastLoaded":
+                Warning($"«{s.Name}» به همهٔ این افراد می‌رسد، نه فقط یکی از آن‌ها.", s.Id);
+                return principals?.DeepClone() ?? new JsonArray("initiator");
+            case "initiator":
+                return new JsonArray("initiator");
+            case "roleInUnit" when Text("unitFrom") == "fixed" && Text("roleId") is { } role && Text("unitId") is { } unit:
+                return new JsonArray(new JsonObject { ["type"] = "role", ["id"] = role, ["unitId"] = unit });
+            case "roleInUnit" or "initiatorRole" when Text("roleId") is { } role:
+                Warning($"«{s.Name}» به همهٔ دارندگان این سمت می‌رسد، نه فقط دارندهٔ آن در واحد پرونده.", s.Id);
+                return new JsonArray(new JsonObject { ["type"] = "role", ["id"] = role });
+            case "sameAs" when Text("nodeId") is { } nodeId:
+                if (s.Before.FirstOrDefault(b => b.Person && b.NodeId == nodeId) is null)
+                {
+                    Error("same_as_later", $"«{s.Name}» به انجام‌دهندهٔ مرحله‌ای فرستاده می‌شود که پیش از آن انجام نمی‌شود.", s.Id);
+                    return new JsonArray("initiator");
+                }
+                return Performer(nodeId);
+            case "expression" when Text("expression") is { } expression:
+                return JsonValue.Create(expression);
+            case "variable" when Text("variable") is { } variable:
+                return JsonValue.Create(variable);
+        }
+        // the closest the connector can say: whoever did an earlier step that had this same rule
+        var same = s.Before.LastOrDefault(b => b.Person && b.Assignment is not null && JsonNode.DeepEquals(b.Assignment, rule));
+        if (same is not null)
+        {
+            Warning($"«{s.Name}» به انجام‌دهندهٔ «{same.Name}» فرستاده می‌شود (همان کسی که گفته‌اید).", s.Id);
+            return Performer(same.NodeId);
+        }
+        Warning($"اعلان نمی‌تواند خودش «{s.ActorDisplay}» را پیدا کند؛ «{s.Name}» به همهٔ کسانی که تا این‌جا در پرونده کاری کرده‌اند می‌رسد.", s.Id);
+        return new JsonArray("participants");
+    }
+
+    /// <summary>An expression naming who did a step (for whom, when they acted for someone): the engine's sameAs.</summary>
+    private static JsonNode Performer(string nodeId) =>
+        JsonValue.Create($"(typeof tasks !== \"undefined\" && tasks.{nodeId}) ? (tasks.{nodeId}.onBehalfOf || tasks.{nodeId}.by) : null");
+
+    // ------------------------------------------------------------------------------------------ escalation
+    /// <summary>
+    /// Escalations of person steps in the engine's shapes: «remind» reminds the performer (a reminder at the deadline plus
+    /// the delay), «reassign»/«notify» are an escalation level past the deadline (to the person the plan names, else the
+    /// performer's manager). Without a deadline a delay counts from the task's start, with a warning. The case's deadline
+    /// is read here too (an error when it is no duration).
+    /// </summary>
+    private async Task ResolveEscalations()
+    {
+        foreach (var s in _all.Where(x => x.Person && x.Plan.Escalation is not null))
+        {
+            ct.ThrowIfCancellationRequested();
+            var e = s.Plan.Escalation!;
+            var action = (e.Action ?? "").Trim().ToLowerInvariant();
+            if (action is not ("remind" or "reassign" or "notify"))
+            {
+                Warning($"کنش «{e.Action}» برای پیگیری «{s.Name}» شناخته نیست؛ یادآوری گذاشته شد.", s.Id);
+                action = "remind";
+            }
+            var after = string.IsNullOrWhiteSpace(e.After) ? (IsoDuration?)null : Duration(e.After, $"زمان پیگیری «{s.Name}»", s.Id);
+            if (after is null && !string.IsNullOrWhiteSpace(e.After)) continue; // bad_duration already said
+            if (action == "remind")
+            {
+                IsoDuration at;
+                if (s.Due is { } due) at = after is { } a ? Sum(due, a) : due;
+                else if (after is { } a2)
+                {
+                    at = a2;
+                    Warning($"«{s.Name}» مهلت ندارد؛ یادآوری پس از {CompileText.Duration(a2, true)} از ساختن کار فرستاده می‌شود.", s.Id);
+                }
+                else
+                {
+                    Warning($"یادآوری «{s.Name}» نه مهلت دارد نه زمان؛ گذاشته نشد.", s.Id);
+                    continue;
+                }
+                s.Reminders = [new JsonObject { ["after"] = at.ToString(), ["businessTime"] = true }];
+                continue;
+            }
+            var level = new JsonObject();
+            var verb = action == "reassign" ? "واگذاری" : "اعلان";
+            if (s.Due is not null)
+            {
+                if (after is { } a)
+                {
+                    level["on"] = "pastDeadline";
+                    level["after"] = a.ToString();
+                    level["label"] = $"{verb} {CompileText.Duration(a, true)} پس از مهلت";
+                }
+                else
+                {
+                    level["on"] = "deadline";
+                    level["label"] = $"{verb} در پایان مهلت";
+                }
+            }
+            else if (after is { } a)
+            {
+                level["on"] = "start";
+                level["after"] = a.ToString();
+                level["label"] = $"{verb} پس از {CompileText.Duration(a, true)}";
+                Warning($"«{s.Name}» مهلت ندارد؛ {verb} پس از {CompileText.Duration(a, true)} از ساختن کار انجام می‌شود.", s.Id);
+            }
+            else
+            {
+                Warning($"پیگیری «{s.Name}» نه مهلت دارد نه زمان؛ گذاشته نشد.", s.Id);
+                continue;
+            }
+            level["action"] = action;
+            if (!IsSystemActor(e.To))
+            {
+                var resolution = await Resolve(e.To!, s.Id + ".escalation", s);
+                if (resolution.Rule is { } to && Rule(to) == "sameAs" && s.Before.All(b => !b.Person || b.NodeId != (to["nodeId"] is JsonValue nv && nv.TryGetValue<string>(out var nid) ? nid : null)))
+                    Warning($"پیگیری «{s.Name}» به انجام‌دهندهٔ مرحله‌ای سپرده شده که پیش از آن انجام نمی‌شود؛ به مدیر انجام‌دهنده می‌رسد.", s.Id);
+                else if (resolution.Rule is { } to2) level["to"] = to2.DeepClone();
+                else Warning($"«{PersianText.Clean(e.To!.Text)}» برای پیگیری «{s.Name}» پیدا نشد؛ به مدیر انجام‌دهنده می‌رسد.", s.Id);
+            }
+            s.Escalations = [level];
+        }
+    }
+
+    /// <summary>The process's config: the case deadline.</summary>
+    private JsonObject? ProcessConfig()
+    {
+        if (string.IsNullOrWhiteSpace(plan.CaseDue)) return null;
+        var due = Duration(plan.CaseDue, "مهلت پرونده", null);
+        return due is null ? null : new JsonObject { ["due"] = new JsonObject { ["duration"] = due.Value.ToString(), ["businessTime"] = true } };
+    }
+}

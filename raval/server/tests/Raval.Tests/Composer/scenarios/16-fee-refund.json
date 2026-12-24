@@ -1,0 +1,171 @@
+{
+  "name": "16-fee-refund",
+  "title": "استرداد کارمزد (نزدیک‌ترین دارندهٔ سمت، ایمیل)",
+  "description": "مشتری درخواست استرداد کارمزد را با شماره حساب، مبلغ کارمزد، تاریخ کسر و دلیل درخواست ثبت می‌کند. معاون شعبه بررسی می‌کند و رئیس شعبه تأیید می‌کند. در صورت تأیید، اداره مالی مبلغ را به حساب مشتری واریز می‌کند و به مشتری ایمیل زده می‌شود.",
+  "answers": {
+    "structure": {
+      "name": "استرداد کارمزد",
+      "summary": "بررسی معاون شعبه، تأیید رئیس شعبه، واریز در اداره مالی و ایمیل به مشتری",
+      "steps": [
+        {
+          "id": "s1",
+          "name": "بررسی معاون شعبه",
+          "kind": "task",
+          "actor": {
+            "text": "معاون شعبه",
+            "kind": "role",
+            "name": "معاون شعبه"
+          },
+          "fills": [
+            "نظر معاون شعبه"
+          ]
+        },
+        {
+          "id": "s2",
+          "name": "تأیید رئیس شعبه",
+          "kind": "approval",
+          "actor": {
+            "text": "رئیس شعبه",
+            "kind": "role",
+            "name": "رئیس شعبه"
+          },
+          "onReject": "end"
+        },
+        {
+          "id": "s3",
+          "name": "واریز مبلغ به حساب مشتری",
+          "kind": "task",
+          "actor": {
+            "text": "اداره مالی",
+            "kind": "unit",
+            "name": "اداره مالی"
+          },
+          "fills": [
+            "تاریخ واریز"
+          ]
+        },
+        {
+          "id": "s4",
+          "name": "ایمیل به مشتری",
+          "kind": "notify",
+          "notice": {
+            "to": {
+              "text": "مشتری",
+              "kind": "initiator"
+            },
+            "message": "کارمزد به حساب شما بازگردانده شد.",
+            "channel": "email"
+          }
+        }
+      ]
+    },
+    "forms": {
+      "forms": [
+        {
+          "ref": "case",
+          "title": "درخواست استرداد کارمزد",
+          "role": "case",
+          "sections": [
+            {
+              "title": "درخواست",
+              "fields": [
+                {
+                  "label": "شماره حساب",
+                  "type": "text",
+                  "required": true,
+                  "step": "start",
+                  "existing": "شماره حساب"
+                },
+                {
+                  "label": "مبلغ کارمزد",
+                  "type": "currency",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "تاریخ کسر",
+                  "type": "date",
+                  "required": true,
+                  "step": "start"
+                },
+                {
+                  "label": "دلیل درخواست",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "start"
+                }
+              ]
+            },
+            {
+              "title": "بررسی و واریز",
+              "fields": [
+                {
+                  "label": "نظر معاون شعبه",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "s1"
+                },
+                {
+                  "label": "تاریخ واریز",
+                  "type": "date",
+                  "required": true,
+                  "step": "s3"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "review": {
+      "issues": []
+    }
+  },
+  "replies": {},
+  "expect": {
+    "steps": [
+      {
+        "id": "s1",
+        "kind": "task",
+        "rule": "initiatorRole",
+        "role": "معاون شعبه",
+        "fills": [
+          "نظر معاون شعبه"
+        ]
+      },
+      {
+        "id": "s2",
+        "kind": "approval",
+        "rule": "initiatorRole",
+        "role": "رئیس شعبه"
+      },
+      {
+        "id": "s3",
+        "kind": "task",
+        "rule": "candidates",
+        "unit": "اداره مالی",
+        "fills": [
+          "تاریخ واریز"
+        ]
+      },
+      {
+        "id": "s4",
+        "notify": true
+      }
+    ],
+    "fields": [
+      "شماره حساب",
+      "مبلغ کارمزد",
+      "تاریخ کسر",
+      "دلیل درخواست",
+      "نظر معاون شعبه",
+      "تاریخ واریز"
+    ],
+    "reused": [
+      "شماره حساب"
+    ],
+    "warnings": [
+      "ایمیل"
+    ]
+  }
+}
