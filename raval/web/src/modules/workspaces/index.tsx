@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Alert, App, Button, Card, Col, Divider, Empty, Form, Input, Modal, Row, Segmented, Space, Spin, Tabs, Tag, Typography, message } from "antd";
-import { AppstoreOutlined, InboxOutlined, LockOutlined, PlusOutlined, RollbackOutlined, SettingOutlined } from "@ant-design/icons";
+import { AppstoreOutlined, InboxOutlined, PlusOutlined, RollbackOutlined, SettingOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams } from "react-router";
 import type { RavalModule, Workspace } from "@/app/modules";
@@ -10,6 +10,7 @@ import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
 import { AccessDenied, RequestAccessButton, refusedSecurable } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { PermissionsButton } from "@/components/PermissionsButton";
 import { formatJalali } from "@/lib/jalali";
 
 /** The workspaces the person may see: those in use, or (archived) those in the archive. */
@@ -152,7 +153,7 @@ export function WorkspacePage() {
       <PageHeader title={w.name} subtitle={w.description}
         actions={<>
           {canManage && <Button icon={<SettingOutlined />} onClick={() => setSettings(true)}>تنظیمات</Button>}
-          {canPerm ? <Button icon={<LockOutlined />} onClick={() => setPerm(true)}>دسترسی‌ها</Button> : <RequestAccessButton securableId={w.securableId} />}
+          {canPerm ? <PermissionsButton item="workspace" onClick={() => setPerm(true)} /> : <RequestAccessButton securableId={w.securableId} />}
         </>} />
       {w.archivedAt && (
         <Alert type="warning" showIcon icon={<InboxOutlined />} style={{ marginBottom: 16 }}

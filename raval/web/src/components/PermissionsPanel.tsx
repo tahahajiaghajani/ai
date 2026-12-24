@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Alert, Button, Checkbox, Drawer, Form, Input, Popconfirm, Radio, Select, Space, Table, Tabs, Tag, Typography, message } from "antd";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
@@ -9,6 +9,38 @@ import { formatJalali, tehranOffset } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 
 interface Level { id: string; code: string; name: string; scope: string; isBuiltin: boolean; permissions: string[] }
+
+/**
+ * What the levels mean on each kind of item (securable type → level code → name; docs/spec/DEMO.md §5): the same levels
+ * (BuiltinLevels on the server), named for the item — «شروع فرایند» for the level that starts a process, «ثبت فرم» for
+ * the one that submits a form. A level not named here (one an administrator made, or one that means nothing special for
+ * the item) keeps its own name.
+ */
+export const LEVEL_NAMES: Record<string, Record<string, string>> = {
+  workspace: { full_control: "کنترل کامل فضای کاری", design: "طراحی فرم، فرایند و گزارش", read: "خواندن همهٔ محتوا", submit: "ثبت فرم و شروع فرایند" },
+  process: { full_control: "کنترل کامل فرایند", design: "طراحی فرایند", monitor: "نظارت بر پرونده‌ها", submit: "شروع فرایند" },
+  instance: { monitor: "نظارت بر پرونده", read: "خواندن پرونده", view_only: "فقط دیدن پرونده" },
+  form: {
+    full_control: "کنترل کامل فرم", design: "طراحی فرم", contribute: "ثبت، ویرایش و حذف رکوردها", read: "خواندن رکوردها",
+    view_only: "فقط دیدن رکوردها", submit: "ثبت فرم",
+  },
+  record: { contribute: "ویرایش و حذف رکورد", read: "خواندن رکورد", view_only: "فقط دیدن رکورد" },
+  library: {
+    contribute: "بارگذاری، ویرایش و حذف اسناد", approve: "بارگذاری، ویرایش و تأیید اسناد", read: "خواندن و دریافت اسناد",
+    view_only: "فقط دیدن اسناد", submit: "بارگذاری سند",
+  },
+  document: { contribute: "ویرایش و حذف سند", read: "خواندن و دریافت سند", view_only: "فقط دیدن سند" },
+  report: { design: "ساخت و ویرایش گزارش", read: "دیدن و خروجی گزارش", view_only: "فقط دیدن گزارش" },
+  dashboard: { design: "ساخت و ویرایش داشبورد", read: "دیدن و خروجی داشبورد", view_only: "فقط دیدن داشبورد" },
+  connection: { design: "به‌کارگیری در فرایندها" },
+};
+LEVEL_NAMES.folder = LEVEL_NAMES.library;
+
+/** A level as an item of this type names it: the friendly name with the level's own after it, or the level's own name. */
+export function levelLabel(type: string | undefined, level: { code?: string | null; name: string }): ReactNode {
+  const friendly = type && level.code ? LEVEL_NAMES[type]?.[level.code] : undefined;
+  return friendly && friendly !== level.name ? <>{friendly} <span className="muted">({level.name})</span></> : level.name;
+}
 
 /** A change of the ACL: confirmed when it is saved, its Persian error shown when it is refused. */
 async function change(fn: () => Promise<unknown>, done: string, after?: () => unknown): Promise<boolean> {
@@ -42,7 +74,8 @@ export function PermissionsPanel({ securableId, open, onClose, title, rowFields 
   const [sharing, setSharing] = useState(false);
   const refresh = () => qc.invalidateQueries({ queryKey: ["perms", securableId] });
   const d = perms.data;
-  const isRoot = d?.securable?.type === "system";
+  const type: string | undefined = d?.securable?.type;
+  const isRoot = type === "system";
   const objectLevels = (levels.data ?? []).filter((l) => (isRoot ? true : l.scope === "object"));
 
   return (
@@ -97,7 +130,7 @@ export function PermissionsPanel({ securableId, open, onClose, title, rowFields 
                       pagination={false}
                       columns={[
                         { title: "گیرنده", render: (_, a: any) => <PrincipalCell a={a} /> },
-                        { title: "سطح", render: (_, a: any) => <Space>{a.effect === "deny" ? <Tag color="red">منع</Tag> : null}{a.levelName}</Space> },
+                        { title: "سطح", render: (_, a: any) => <Space>{a.effect === "deny" ? <Tag color="red">منع</Tag> : null}{levelLabel(type, { code: a.levelCode, name: a.levelName })}</Space> },
                         { title: "شرط / محدوده", render: (_, a: any) => <>{a.condition && <Tag color="gold">شرط</Tag>}{a.rowFilter && <Tag color="cyan">فیلتر ردیف</Tag>}{a.validTo && <Tag>تا {formatJalali(a.validTo)}</Tag>}</> },
                         { title: "دهنده", render: (_, a: any) => <span className="muted">{a.shared && <Tag>اشتراک</Tag>}{a.grantedByName ?? "سامانه"} · {formatJalali(a.grantedAt)}</span> },
                         {
@@ -123,7 +156,8 @@ export function PermissionsPanel({ securableId, open, onClose, title, rowFields 
           ]}
         />
       )}
-      <AddAssignment open={adding} onClose={() => setAdding(false)} securableId={securableId} levels={objectLevels} rowFields={rowFields} onDone={() => { setAdding(false); refresh(); }} />
+      <AddAssignment open={adding} onClose={() => setAdding(false)} securableId={securableId} type={type} levels={objectLevels} rowFields={rowFields}
+        onDone={() => { setAdding(false); refresh(); }} />
       {d?.canShare && (
         <ShareItem open={sharing} onClose={() => setSharing(false)} securableId={securableId} panel={d} onDone={() => { setSharing(false); refresh(); }} />
       )}
@@ -203,7 +237,7 @@ function ShareItem({ open, onClose, securableId, panel, onDone }: { open: boolea
           <PrincipalPicker types={shareTypes(rules)} />
         </Form.Item>
         <Form.Item name="level" label="سطح دسترسی (تا دسترسی خودتان)" rules={[{ required: true, message: "سطح را انتخاب کنید" }]}>
-          <Select options={(panel.shareLevels as any[]).map((l) => ({ value: l.id, label: l.name }))} />
+          <Select options={(panel.shareLevels as any[]).map((l) => ({ value: l.id, label: levelLabel(panel.securable.type, l) }))} />
         </Form.Item>
         <Form.Item name="validTo" label="تا" rules={rules.maxDays > 0 ? [{ required: true, message: "پایان اشتراک را تعیین کنید" }] : []}>
           <JalaliDateInput minDate={new Date()} maxDate={rules.maxDays > 0 ? tehranDay(rules.maxDays) : undefined} />
@@ -243,8 +277,8 @@ export function principalOf(v: { principal?: Principal | null; scope?: Principal
   };
 }
 
-function AddAssignment({ open, onClose, securableId, levels, rowFields, onDone }: {
-  open: boolean; onClose: () => void; securableId: string; levels: Level[]; rowFields?: FieldDef[]; onDone: () => void;
+function AddAssignment({ open, onClose, securableId, type, levels, rowFields, onDone }: {
+  open: boolean; onClose: () => void; securableId: string; type?: string; levels: Level[]; rowFields?: FieldDef[]; onDone: () => void;
 }) {
   const [form] = Form.useForm();
   const [saving, setSaving] = useState(false);
@@ -285,7 +319,7 @@ function AddAssignment({ open, onClose, securableId, levels, rowFields, onDone }
           </Form.Item>
         )}
         <Form.Item name="level" label="سطح دسترسی" rules={[{ required: true }]}>
-          <Select options={levels.map((l) => ({ value: l.id, label: l.name }))} />
+          <Select options={levels.map((l) => ({ value: l.id, label: levelLabel(type, l) }))} />
         </Form.Item>
         <Form.Item name="effect" label="نوع">
           <Radio.Group options={[{ value: "allow", label: "اجازه" }, { value: "deny", label: "منع (بر اجازه مقدم است)" }]} />
