@@ -17,13 +17,15 @@ namespace Raval.Tests.Composer.Knowledge;
 /// nobody holds), groups, people (two «محمدی»), skills, published forms and lists with known fields (sensitive ones too),
 /// a published process and a decision table. <see cref="Bank"/> holds the ids.
 /// </summary>
-public sealed class BankTestApp : ComposerTestApp
+public class BankTestApp : ComposerTestApp
 {
     protected override bool Real => true;
 
     public BankIds Bank { get; } = new();
 
-    protected override async Task Seed()
+    protected override async Task Seed() => await SeedBank();
+
+    protected async Task SeedBank()
     {
         var b = Bank;
         b.Workspace = await Workspace();

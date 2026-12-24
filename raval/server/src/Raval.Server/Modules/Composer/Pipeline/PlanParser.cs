@@ -81,10 +81,70 @@ public static partial class PlanParser
             result.Steps.Add(MainStep(o, ctx));
         }
         Remap(result.Steps, ctx.Ids);
+        StartStep(result);
+        Outcomes(result.Steps);
         if (ctx.Flattened) result.Notes.Add("شاخه‌های تودرتوی پاسخ هوش مصنوعی در یک سطح چیده شدند؛ شرط مراحل آن‌ها را بازبینی کنید.");
         if (ctx.Clamped) result.Notes.Add($"فقط {PersianText.ToPersianDigits(MaxSteps.ToString(CultureInfo.InvariantCulture))} مرحلهٔ نخست پاسخ هوش مصنوعی نگه داشته شد.");
         return result;
     }
+
+    /// <summary>
+    /// The initiator filling the request is the start, not a step: a first task the initiator does unconditionally is
+    /// taken out (its information goes on the start form), and «the same person as that step» is the initiator.
+    /// </summary>
+    private static void StartStep(StructureResult result)
+    {
+        if (result.Steps is not [{ Kind: StepKinds.Task, Actor.Kind: ActorKinds.Initiator, OnlyIf: null, Branches.Count: 0 } first, _, ..]) return;
+        result.Steps.RemoveAt(0);
+        foreach (var s in Flatten(result.Steps))
+            foreach (var a in new[] { s.Actor, s.Notice?.To, s.Escalation?.To })
+                if (a is { Kind: ActorKinds.SameAs } && string.Equals(a.Step, first.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    a.Kind = ActorKinds.Initiator;
+                    a.Step = null;
+                }
+        result.Notes.Add($"«{first.Name}» کار آغازکننده بود و در فرم آغاز پرونده آمد، نه به‌صورت مرحله.");
+    }
+
+    /// <summary>A condition on «outcome» or «نتیجه» as if it were information: the outcome of the nearest approval before it
+    /// (or of the step it names).</summary>
+    private static void Outcomes(List<PlanStep> steps)
+    {
+        string? lastApproval = null, lastPerson = null;
+        void Fix(PlanCondition? c)
+        {
+            if (c is null) return;
+            foreach (var x in c.All.Concat(c.Any)) Fix(x);
+            if (c.Field is null || !IsOutcomeWord(c.Field)) return;
+            var outcome = OutcomeKey(c.Value) ?? (c.Op == ConditionOps.IsTrue ? "approve" : c.Op == ConditionOps.IsFalse ? "reject" : null);
+            var step = c.Step ?? lastApproval ?? lastPerson;
+            if (outcome is null || step is null) return;
+            if (c.Op == ConditionOps.Neq) outcome = outcome == "approve" ? "reject" : outcome == "reject" ? "approve" : outcome;
+            c.Field = null;
+            c.Value = null;
+            c.Op = null;
+            c.Step = step;
+            c.Outcome = outcome;
+        }
+        void Walk(List<PlanStep> list)
+        {
+            foreach (var s in list)
+            {
+                Fix(s.OnlyIf);
+                foreach (var b in s.Branches)
+                {
+                    Fix(b.When);
+                    Walk(b.Steps);
+                }
+                if (s.Kind == StepKinds.Approval) lastApproval = s.Id;
+                if (s.Kind is StepKinds.Approval or StepKinds.Task) lastPerson = s.Id;
+            }
+        }
+        Walk(steps);
+    }
+
+    private static bool IsOutcomeWord(string field) =>
+        ComposerText.Norm(field).Replace(" ", "") is "outcome" or "result" or "status" or "نتیجه" or "نتیجهتایید" or "نتیجهبررسی" or "نتیجهدرخواست" or "وضعیتتایید";
 
     private sealed class Context
     {
@@ -198,6 +258,9 @@ public static partial class PlanParser
         }
         if (o["operation"] is JsonObject op)
             step.Operation = new PlanOperation { Type = Pick(Str(op["type"]), OperationTypes) ?? "record", Name = Short(Str(op["name"]), NameLength) ?? "" };
+        // «operation» for what a person does (a review, a check): a task; a record, a decision table or an inquiry stays one
+        if (kind == StepKinds.Operation && step.Operation is null && step.Actor is { } doer && doer.Kind != ActorKinds.System)
+            step.Kind = kind = StepKinds.Task;
         if (o["escalation"] is JsonObject esc && Duration(Str(esc["after"])) is { } after)
             step.Escalation = new PlanEscalation { After = after, Action = Pick(Str(esc["action"]), EscalationActions) ?? "remind", To = Actor(esc["to"]) };
         step.Name = Short(Str(o["name"]) ?? Str(o["title"]), NameLength) ?? DefaultName(step, ctx.Count);
@@ -268,7 +331,27 @@ public static partial class PlanParser
         };
         if (kind is ActorKinds.ManagerChain or ActorKinds.Skill)
             actor.Levels = Math.Clamp(Int(o["levels"]) ?? Int(o["level"]) ?? 1, 1, 5);
+        // «متقاضی» given as a person or a role is whoever started the case
+        if (kind is ActorKinds.Person or ActorKinds.Role or ActorKinds.Group or ActorKinds.Unit && (IsApplicant(name) || IsApplicant(text)))
+        {
+            actor.Kind = ActorKinds.Initiator;
+            actor.Name = null;
+            actor.Unit = null;
+        }
         return actor;
+    }
+
+    /// <summary>Words that name whoever starts the case, alone («متقاضی», «خود کارمند», «همان مشتری»).</summary>
+    private static readonly HashSet<string> Applicant =
+    [
+        .. new[] { "متقاضی", "درخواست کننده", "درخواست‌کننده", "درخواستکننده", "درخواست دهنده", "آغازکننده", "آغاز کننده", "آغازگر", "کارمند",
+            "مشتری", "کاربر", "ثبت کننده", "ثبت‌کننده", "initiator", "applicant", "requester" }.Select(ComposerText.Norm),
+    ];
+
+    public static bool IsApplicant(string? words)
+    {
+        var w = ComposerText.Words(words).SkipWhile(x => x is "خود" or "همان" or "شخص").ToArray();
+        return w.Length > 0 && Applicant.Contains(string.Join(' ', w));
     }
 
     /// <summary>The actor kind a model meant, else the one its words point to («مدیر مستقیم» → initiatorManager).</summary>
@@ -597,7 +680,23 @@ public static partial class PlanParser
             }
             if (form.Sections.Count > 0 || form.Existing is not null) forms.Add(form);
         }
+        NobodysFields(forms, plan);
         return forms;
+    }
+
+    /// <summary>A field said to be entered by a step no person does (a notification, a timer, an operation): entered by
+    /// the person step before it, else at the start, and not required (nobody was meant to enter it there).</summary>
+    private static void NobodysFields(List<PlanForm> forms, ComposerPlan plan)
+    {
+        var order = Flatten(plan.Steps).ToList();
+        foreach (var field in forms.SelectMany(f => f.Sections).SelectMany(s => s.Fields))
+        {
+            if (field.Step is null or "start") continue;
+            var at = order.FindIndex(s => string.Equals(s.Id, field.Step, StringComparison.OrdinalIgnoreCase));
+            if (at < 0 || order[at].Kind is StepKinds.Task or StepKinds.Approval) continue;
+            field.Step = order.Take(at).LastOrDefault(s => s.Kind is StepKinds.Task or StepKinds.Approval)?.Id ?? "start";
+            field.Required = false;
+        }
     }
 
     private static PlanField? Field(JsonObject o, HashSet<string> steps)

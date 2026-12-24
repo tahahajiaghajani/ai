@@ -143,6 +143,9 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
 
         private async Task<ActorResolution> ByKind(string kind, string name, string? unit)
         {
+            // «متقاضی», «خود کارمند»: whoever started the case, whatever kind the plan gave it
+            if (kind is ActorKinds.Person or ActorKinds.Role or ActorKinds.Group or ActorKinds.Unit && Pipeline.PlanParser.IsApplicant(name))
+                kind = ActorKinds.Initiator;
             switch (kind)
             {
                 case ActorKinds.Initiator:

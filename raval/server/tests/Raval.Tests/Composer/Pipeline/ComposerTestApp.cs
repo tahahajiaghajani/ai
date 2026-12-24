@@ -66,8 +66,11 @@ public class ComposerTestApp : IAsyncLifetime
         };
         App = ServerHost.Build([], Options, s =>
         {
-            s.RemoveAll<IAiGateway>();
-            s.AddSingleton<IAiGateway>(Ai);
+            if (!RealAi)
+            {
+                s.RemoveAll<IAiGateway>();
+                s.AddSingleton<IAiGateway>(Ai);
+            }
             if (!Real)
             {
                 s.RemoveAll<IComposerCatalog>();
@@ -91,6 +94,9 @@ public class ComposerTestApp : IAsyncLifetime
 
     /// <summary>The real catalog, directory and compiler instead of the fakes (the evaluation and the knowledge tests).</summary>
     protected virtual bool Real => false;
+
+    /// <summary>The server's own AI gateway instead of <see cref="Ai"/> (the live evaluation: a real model behind a provider).</summary>
+    protected virtual bool RealAi => false;
 
     /// <summary>What a derived fixture puts in the database once the server runs.</summary>
     protected virtual Task Seed() => Task.CompletedTask;

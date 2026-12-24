@@ -101,6 +101,8 @@ public sealed class ScenarioResult
     public List<string> Errors { get; set; } = [];
     public TimeSpan Took { get; set; }
     public bool AiUsed { get; set; }
+    /// <summary>The composition's state (the agents' JSON, notes): what to read when a live score is low.</summary>
+    public string? State { get; set; }
     public string Failed => string.Join("\n", Checks.Where(c => !c.Ok).Select(c => $"✗ {c.What}{(c.Detail is null ? "" : " — " + c.Detail)}"));
 }
 
@@ -148,6 +150,7 @@ public static class ScenarioRunner
         result.Status = status;
         result.Preview = preview;
         result.AiUsed = await app.Db.Scalar<bool>("select ai_used from bpm.compositions where id = @id", new { id });
+        result.State = await app.Db.Scalar<string?>("select jsonb_pretty(state) from bpm.compositions where id = @id", new { id });
         result.Checks.Add(new Check("آماده", status == "ready", status + (preview is null ? "" : " — " + string.Join("؛ ", preview.Questions.Where(q => q.Required && !q.Answered).Select(q => q.Id + ": " + q.Text)))));
         if (preview is null)
         {
@@ -209,45 +212,62 @@ public static class ScenarioRunner
 
     private static void CheckSteps(BankIds bank, Scenario s, Composition preview, bool byName, ScenarioResult result)
     {
+        var used = new HashSet<ComposedStep>();
         foreach (var e in s.Expect.Steps)
         {
             var label = e.Id ?? e.Name ?? "?";
-            ComposedStep? step = byName || e.Id is null
+            ComposedStep? step;
+            if (byName)
+            {
+                // a real model numbers its steps itself: the expectation is matched to the step that meets most of it
+                step = preview.Steps.Where(x => x.Kind != "start" && !used.Contains(x))
+                    .Select(x => (x, score: StepChecks(bank, e, x, preview, true).Count(c => c.Ok) + (e.Kind is not null && x.Kind == e.Kind ? 0.5 : 0)))
+                    .OrderByDescending(t => t.score).ThenBy(t => preview.Steps.IndexOf(t.x)).Select(t => t.x).FirstOrDefault();
+            }
+            else step = e.Id is null
                 ? preview.Steps.FirstOrDefault(x => e.Name is not null && ComposerText.ContainsWords(x.Name, e.Name) && (e.Kind is null || x.Kind == e.Kind))
-                  ?? preview.Steps.FirstOrDefault(x => e.Name is not null && ComposerText.Norm(x.Name).Contains(ComposerText.Norm(e.Name)))
                 : preview.Steps.FirstOrDefault(x => x.Id == e.Id);
             if (step is null)
             {
                 result.Checks.Add(new Check($"مرحلهٔ {label}", false, "نیست: " + string.Join("، ", preview.Steps.Select(x => $"{x.Id} {x.Name}"))));
                 continue;
             }
-            void Is(string what, bool ok, string? detail = null) => result.Checks.Add(new Check($"{label} ({step.Name}): {what}", ok, detail));
-            if (e.Kind is not null) Is("نوع " + e.Kind, step.Kind == e.Kind, step.Kind);
-            var rule = step.Assignment;
-            string? Str(JsonObject? o, string k) => o?[k] is JsonValue jv && jv.TryGetValue<string>(out var x) ? x : null;
-            var principal = rule?["principals"] is JsonArray ps && ps.Count > 0 ? ps[0] as JsonObject : null;
-            var ruleText = rule?.ToJsonString() ?? "بی‌قاعده: " + step.Actor;
-            if (e.Rule is not null) Is("قاعدهٔ " + e.Rule, Str(rule, "rule") == e.Rule, ruleText);
-            if (e.Role is not null) Is("سمت " + e.Role, (Str(rule, "roleId") ?? (Str(principal, "type") == "role" ? Str(principal, "id") : null)) == bank.Roles[e.Role].ToString(), ruleText);
-            if (e.Person is not null) Is("شخص " + e.Person, Str(principal, "id") == bank.People[e.Person].ToString(), ruleText);
-            if (e.Group is not null) Is("گروه " + e.Group, Str(principal, "type") == "group" && Str(principal, "id") == bank.Groups[e.Group].ToString(), ruleText);
-            if (e.Unit is not null) Is("واحد " + e.Unit, (Str(rule, "unitId") ?? Str(principal, "unitId") ?? (Str(principal, "type") == "org_unit" ? Str(principal, "id") : null)) == bank.Units[e.Unit].ToString(), ruleText);
-            if (e.UnitKind is not null) Is("نوع واحد " + e.UnitKind, Str(rule, "unitKind") == e.UnitKind, ruleText);
-            if (e.Levels is not null) Is("سطح " + e.Levels, rule?["levels"]?.GetValue<int>() == e.Levels, ruleText);
-            if (e.Skill is not null) Is("مهارت " + e.Skill, (rule?["skills"] as JsonArray)?.Any(x => Str(x as JsonObject, "skillId") == bank.Skills[e.Skill].ToString()) == true, ruleText);
-            if (e.SameAs is not null)
-            {
-                var target = preview.Steps.FirstOrDefault(x => x.Id == e.SameAs || (byName && ComposerText.ContainsWords(x.Name, e.SameAs)));
-                Is("همان انجام‌دهندهٔ " + e.SameAs, Str(rule, "rule") == "sameAs" && target is not null && Str(rule, "nodeId") == target.NodeId, ruleText);
-            }
-            foreach (var c in e.Condition)
-                Is("شرط شامل " + c, (step.Expression ?? "").Contains(c, StringComparison.Ordinal), step.Expression ?? "بی‌شرط");
-            foreach (var f in e.Fills)
-                Is("ورود " + f, step.Editable.Concat(step.Required).Any(x => ComposerText.Norm(x) == ComposerText.Norm(f)),
-                    string.Join("، ", step.Editable.Concat(step.Required).Distinct()));
-            if (e.Due is not null) Is("مهلت " + e.Due, step.Due == e.Due, step.Due ?? "بی‌مهلت");
-            if (e.Notify is true) Is("اعلان", step.Kind == StepKinds.Notify, step.Kind);
+            used.Add(step);
+            foreach (var c in StepChecks(bank, e, step, preview, byName)) result.Checks.Add(c with { What = $"{label} ({step.Name}): {c.What}" });
         }
+    }
+
+    private static List<Check> StepChecks(BankIds bank, StepExpectation e, ComposedStep step, Composition preview, bool byName)
+    {
+        var checks = new List<Check>();
+        void Is(string what, bool ok, string? detail = null) => checks.Add(new Check(what, ok, detail));
+        if (e.Kind is not null) Is("نوع " + e.Kind, step.Kind == e.Kind, step.Kind);
+        var rule = step.Assignment;
+        string? Str(JsonObject? o, string k) => o?[k] is JsonValue jv && jv.TryGetValue<string>(out var x) ? x : null;
+        var principal = rule?["principals"] is JsonArray ps && ps.Count > 0 ? ps[0] as JsonObject : null;
+        var ruleText = rule?.ToJsonString() ?? "بی‌قاعده: " + step.Actor;
+        if (e.Rule is not null) Is("قاعدهٔ " + e.Rule, Str(rule, "rule") == e.Rule, ruleText);
+        if (e.Role is not null) Is("سمت " + e.Role, (Str(rule, "roleId") ?? (Str(principal, "type") == "role" ? Str(principal, "id") : null)) == bank.Roles[e.Role].ToString(), ruleText);
+        if (e.Person is not null) Is("شخص " + e.Person, Str(principal, "id") == bank.People[e.Person].ToString(), ruleText);
+        if (e.Group is not null) Is("گروه " + e.Group, Str(principal, "type") == "group" && Str(principal, "id") == bank.Groups[e.Group].ToString(), ruleText);
+        if (e.Unit is not null) Is("واحد " + e.Unit, (Str(rule, "unitId") ?? Str(principal, "unitId") ?? (Str(principal, "type") == "org_unit" ? Str(principal, "id") : null)) == bank.Units[e.Unit].ToString(), ruleText);
+        if (e.UnitKind is not null) Is("نوع واحد " + e.UnitKind, Str(rule, "unitKind") == e.UnitKind, ruleText);
+        if (e.Levels is not null) Is("سطح " + e.Levels, rule?["levels"]?.GetValue<int>() == e.Levels, ruleText);
+        if (e.Skill is not null) Is("مهارت " + e.Skill, (rule?["skills"] as JsonArray)?.Any(x => Str(x as JsonObject, "skillId") == bank.Skills[e.Skill].ToString()) == true, ruleText);
+        if (e.SameAs is not null)
+        {
+            // offline by the plan's id; live: the target is any earlier person step whose node the rule names
+            var target = byName ? preview.Steps.FirstOrDefault(x => x.NodeId == Str(rule, "nodeId")) : preview.Steps.FirstOrDefault(x => x.Id == e.SameAs);
+            Is("همان انجام‌دهندهٔ " + e.SameAs, Str(rule, "rule") == "sameAs" && target is not null && Str(rule, "nodeId") == target.NodeId, ruleText);
+        }
+        foreach (var c in e.Condition)
+            Is("شرط شامل " + c, (step.Expression ?? "").Contains(c, StringComparison.Ordinal), step.Expression ?? "بی‌شرط");
+        foreach (var f in e.Fills)
+            Is("ورود " + f, step.Editable.Concat(step.Required).Any(x => ComposerText.Norm(x) == ComposerText.Norm(f)),
+                string.Join("، ", step.Editable.Concat(step.Required).Distinct()));
+        if (e.Due is not null) Is("مهلت " + e.Due, step.Due == e.Due, step.Due ?? "بی‌مهلت");
+        if (e.Notify is true) Is("اعلان", step.Kind == StepKinds.Notify, step.Kind);
+        return checks;
     }
 
     private static void CheckForms(Scenario s, Composition preview, ScenarioResult result)

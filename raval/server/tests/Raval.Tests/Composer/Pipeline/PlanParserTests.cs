@@ -1,0 +1,102 @@
+using System.Text.Json.Nodes;
+using Raval.Modules.Composer.Model;
+using Raval.Modules.Composer.Pipeline;
+
+namespace Raval.Tests.Composer.Pipeline;
+
+/// <summary>
+/// What the parser puts right in a small model's answer before anything is compiled — each seen in the live evaluation
+/// with Qwen3-4B: the initiator's filling of the request written as a first step, «متقاضی» given as a person, a person's
+/// review called an operation, a condition on «outcome» written as if it were information, fields entered by a
+/// notification.
+/// </summary>
+public class PlanParserTests
+{
+    private static PlanParser.StructureResult Parse(string json) => PlanParser.Structure(JsonNode.Parse(json));
+
+    [Fact]
+    public void The_initiator_filling_the_request_is_the_start_not_a_step()
+    {
+        var r = Parse("""
+            {"name":"وام","steps":[
+              {"id":"s1","name":"پرکردن فرم درخواست","kind":"task","actor":{"text":"متقاضی","kind":"person","name":"متقاضی"},"fills":["مبلغ وام"]},
+              {"id":"s2","name":"بررسی","kind":"task","actor":{"text":"کارشناس","kind":"role","name":"کارشناس اعتبارات"}},
+              {"id":"s3","name":"اصلاح","kind":"task","actor":{"text":"همان متقاضی","kind":"sameAs","step":"s1"}}]}
+            """);
+        Assert.Equal(["s2", "s3"], r.Steps.Select(s => s.Id));
+        Assert.Equal(ActorKinds.Initiator, r.Steps[1].Actor!.Kind);
+        Assert.Contains(r.Notes, n => n.Contains("پرکردن فرم درخواست"));
+    }
+
+    [Fact]
+    public void A_lone_initiator_task_and_a_conditional_one_stay_steps()
+    {
+        Assert.Single(Parse("""{"steps":[{"id":"s1","name":"ثبت","kind":"task","actor":{"text":"متقاضی","kind":"initiator"}}]}""").Steps);
+        var r = Parse("""
+            {"steps":[{"id":"s1","name":"ثبت مدارک","kind":"task","actor":{"text":"متقاضی","kind":"initiator"},"onlyIf":{"field":"مبلغ","op":"gt","value":"۱۰"}},
+                      {"id":"s2","name":"بررسی","kind":"task","actor":{"text":"رئیس شعبه","kind":"role"}}]}
+            """);
+        Assert.Equal(2, r.Steps.Count);
+    }
+
+    [Theory]
+    [InlineData("متقاضی", "person")]
+    [InlineData("خود کارمند", "role")]
+    [InlineData("همان مشتری", "person")]
+    [InlineData("درخواست‌کننده", "unit")]
+    public void Applicant_words_are_the_initiator_whatever_kind_the_model_gave(string words, string kind)
+    {
+        var a = PlanParser.Actor(new JsonObject { ["text"] = words, ["kind"] = kind, ["name"] = words })!;
+        Assert.Equal(ActorKinds.Initiator, a.Kind);
+        Assert.Null(a.Name);
+        // a real name with such a word in it is not
+        Assert.Equal(ActorKinds.Role, PlanParser.Actor(new JsonObject { ["text"] = "کارشناس امور مشتریان", ["kind"] = "role" })!.Kind);
+    }
+
+    [Fact]
+    public void An_operation_a_person_does_is_a_task_a_record_stays_an_operation()
+    {
+        var r = Parse("""
+            {"steps":[
+              {"id":"s1","name":"بررسی مدارک","kind":"operation","actor":{"text":"کارشناس اعتبارات","kind":"role"}},
+              {"id":"s2","name":"ثبت در فهرست","kind":"operation","actor":{"text":"سامانه","kind":"system"},"operation":{"type":"record","name":"اطلاعات مشتری"}},
+              {"id":"s3","name":"استعلام","kind":"operation","actor":{"text":"معاون شعبه","kind":"role"},"operation":{"type":"inquiry","name":"ثبت شرکت‌ها"}}]}
+            """);
+        Assert.Equal([StepKinds.Task, StepKinds.Operation, StepKinds.Operation], r.Steps.Select(s => s.Kind));
+    }
+
+    [Fact]
+    public void A_condition_on_outcome_is_the_outcome_of_the_approval_before_it()
+    {
+        var r = Parse("""
+            {"steps":[
+              {"id":"s1","name":"تأیید رئیس","kind":"approval","actor":{"text":"رئیس شعبه","kind":"role"}},
+              {"id":"s2","name":"پرداخت","kind":"task","actor":{"text":"مدیر مالی","kind":"role"},"onlyIf":{"field":"outcome","op":"eq","value":"approve"}},
+              {"id":"s3","name":"پیامک رد","kind":"notify","notice":{"to":{"text":"متقاضی","kind":"initiator"}},"onlyIf":{"field":"نتیجه","op":"neq","value":"تأیید"}}]}
+            """);
+        var paid = r.Steps[1].OnlyIf!;
+        Assert.Equal(("s1", "approve", (string?)null), (paid.Step, paid.Outcome, paid.Field));
+        Assert.Equal(("s1", "reject"), (r.Steps[2].OnlyIf!.Step, r.Steps[2].OnlyIf!.Outcome));
+    }
+
+    [Fact]
+    public void A_field_a_notification_would_enter_goes_to_the_person_step_before_it_not_required()
+    {
+        var plan = new ComposerPlan
+        {
+            Steps =
+            [
+                new PlanStep { Id = "s1", Name = "بررسی", Kind = StepKinds.Task },
+                new PlanStep { Id = "s2", Name = "پیامک", Kind = StepKinds.Notify },
+            ],
+        };
+        var forms = PlanParser.Forms(JsonNode.Parse("""
+            {"forms":[{"ref":"case","title":"فرم","role":"case","sections":[{"fields":[
+              {"label":"شماره شبا","type":"sheba","required":true,"step":"s2"},
+              {"label":"نظر","type":"textarea","required":true,"step":"s1"}]}]}]}
+            """), plan);
+        var fields = forms.Single().Sections.Single().Fields;
+        Assert.Equal(("s1", false), (fields[0].Step, fields[0].Required));
+        Assert.Equal(("s1", true), (fields[1].Step, fields[1].Required));
+    }
+}
