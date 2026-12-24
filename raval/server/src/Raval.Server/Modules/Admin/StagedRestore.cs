@@ -154,6 +154,7 @@ public static partial class StagedRestore
                     };
                     rlog.Error("RESTORE REFUSED: " + message + (e is RestoreRefusedException or ApiException ? "" : Environment.NewLine + e));
                     await run.DropRestoreDatabase();
+                    if (resumed) await run.ResetAccount();
                     await run.GiveBack();
                     await run.AuditFailure(message);
                     rlog.Info("the database in use was kept");
@@ -385,6 +386,7 @@ public static partial class StagedRestore
                 else log.Warn($"{_live} stays owned by the account pg_restore runs as (raval.json names no other superuser)");
             }
             var jobs = Math.Clamp(Environment.ProcessorCount / 2, 1, 4).ToString(CultureInfo.InvariantCulture);
+            Exception? failed = null;
             try
             {
                 await PgTools.Run(PgTools.Path(options, "pg_restore"),
@@ -393,21 +395,25 @@ public static partial class StagedRestore
                      "--jobs", jobs, "--use-list", list, dump],
                     options.Db.Password, "raval-restore", ct);
             }
+            catch (Exception e) { failed = e; }
             finally
             {
                 await GiveBack();
             }
 
-            log.Step("checking the restored catalog");
+            // whether pg_restore ended or failed (a password changed under it fails its next connection): the account and
+            // the live database as they were, before anything else
+            log.Step("checking the application's account and the restored catalog");
             await using (var c = new NpgsqlConnection(AdminCs("postgres")))
             {
-                await c.OpenAsync(ct);
-                var found = await RestoreToc.RoleChanges(c, role, ct);
+                await c.OpenAsync(CancellationToken.None);
+                var found = await RestoreToc.RoleChanges(c, role, CancellationToken.None);
                 if (found.Count > 0) log.Error("the package changed the application's account (put back): " + string.Join(", ", found));
-                found.AddRange(await RestoreToc.DatabaseProblems(c, RestoreDb, options.Db.Username, ct));
-                if (await RestoreToc.DatabaseState(c, _live, ct) != liveBefore) found.Add($"database {_live} changed");
+                if (await RestoreToc.DatabaseState(c, _live, CancellationToken.None) != liveBefore) found.Add($"database {_live} changed");
+                if (failed is null) found.AddRange(await RestoreToc.DatabaseProblems(c, RestoreDb, options.Db.Username, ct));
                 if (found.Count > 0) throw new RestoreRefusedException("بسته پایگاه داده یا حساب برنامه را تغییر داد و پذیرفته نشد: " + string.Join("، ", found.Take(5)) + ". چیزی جایگزین نشد.");
             }
+            if (failed is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed);
             await using (var c = new NpgsqlConnection(AdminCs(RestoreDb)))
             {
                 await c.OpenAsync(ct);
@@ -698,6 +704,26 @@ public static partial class StagedRestore
         }
 
         // ------------------------------------------------------------------ failure
+
+        /// <summary>After a run cut off while pg_restore ran as the application's account (the account as it was before is
+        /// not known then): its password as raval.json has it, as every run of setup sets it.</summary>
+        public async Task ResetAccount()
+        {
+            try
+            {
+                var (user, _) = Admin();
+                if (string.Equals(user, options.Db.Username, StringComparison.Ordinal) || string.IsNullOrEmpty(options.Db.Password)) return;
+                await using var c = new NpgsqlConnection(AdminCs("postgres"));
+                await c.OpenAsync();
+                if (!await c.ExecuteScalarAsync<bool>("select rolsuper from pg_roles where rolname = current_user")) return;
+                await c.ExecuteAsync($"alter role {Ident(options.Db.Username)} with login password {Literal(options.Db.Password)}");
+                log.Info($"the password of {options.Db.Username} set from raval.json");
+            }
+            catch (Exception e) when (e is NpgsqlException or InvalidOperationException or SetupException)
+            {
+                log.Warn($"the password of {options.Db.Username} was not set from raval.json: {e.Message} (raval setup sets it)");
+            }
+        }
 
         /// <summary>The live database back to the application's account (it was lent to the superuser while pg_restore ran;
         /// as setup leaves it, so also after a run cut off).</summary>

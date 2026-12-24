@@ -128,7 +128,7 @@ public sealed class ExportService(Db db, RavalOptions options, SettingsService s
             await audit.Log(who, "backup.export_requested", "backup", job.ToString(), ct: ct);
             return Results.Ok(new { jobId = job });
         });
-        g.MapGet("/{id:guid}/download", async Task<Results<PhysicalFileHttpResult, NotFound>> (Guid id, HttpContext http, UserContext who, AccessService access, Db db,
+        g.MapGet("/{id:guid}/download", async Task<PhysicalFileHttpResult> (Guid id, HttpContext http, UserContext who, AccessService access, Db db,
             AuditService audit, CancellationToken ct) =>
         {
             await PackageRights.Demand(who, access, ct);

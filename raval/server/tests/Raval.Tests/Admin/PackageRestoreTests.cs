@@ -19,6 +19,7 @@ using Raval.Core.Access;
 using Raval.Core.Ai;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
+using Raval.Core.Data;
 using Raval.Core.Storage;
 using Raval.Core.Security;
 using Raval.Modules.Admin;
@@ -110,7 +111,7 @@ public sealed class PackageServer : IAsyncDisposable
 
     public async Task<Guid> User(string username, bool admin = false, params BuiltinLevels.Level[] levels)
     {
-        var id = Guid.CreateVersion7();
+        var id = Uuid7.New();
         await using (var c = await Open())
         {
             await c.ExecuteAsync("""
