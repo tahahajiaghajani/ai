@@ -277,7 +277,7 @@ public class ComposerApiTests(ComposerTestApp app) : IClassFixture<ComposerTestA
         var who = ComposerTestApp.Ctx(d.User, d.Username);
         var key = Key("loan");
         var target = await NewProcess(d.Workspace, d.User, key);
-        await app.WithScope(async sp => await sp.GetRequiredService<ProcessDefinitions>().Publish(who, target, new PublishInput(null, "نسخهٔ نخست"), default));
+        await app.WithScope(async sp => await sp.GetRequiredService<ProcessDefinitions>().Publish(who, target, new Raval.Modules.Bpm.Api.PublishInput(null, "نسخهٔ نخست"), default));
         var published = await app.Db.Scalar<string>("select bpmn_xml from bpm.process_versions where process_id = @target and version = 1", new { target });
 
         var id = await Ready(d);

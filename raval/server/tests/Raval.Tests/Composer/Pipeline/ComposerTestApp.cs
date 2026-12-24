@@ -15,6 +15,7 @@ using Raval.Core.Ai;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Jobs;
+using Raval.Core.Resources;
 using Raval.Core.Security;
 using Raval.Core.Settings;
 using Raval.Modules.Bpm.Model;
