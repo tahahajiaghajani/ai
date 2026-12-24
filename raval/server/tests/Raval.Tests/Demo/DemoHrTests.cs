@@ -456,6 +456,8 @@ public sealed class DemoHrTests(DemoFixture demo, ITestOutputHelper output) : IC
         await S.Step(c, "اصلاح", "pm.hosseini", data: new { subject = "گواهی اشتغال به کار برای سفارت" });
         await S.Step(c, "بررسی", "dev.head", "approve");
         // a queue of the unit's people: either may answer
+        await ctx.ExpectQueued(c.Id, "پاسخ امور کارکنان", ["hr.head", "hr.expert"], ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => ctx.ExpectQueued(c.Id, "پاسخ امور کارکنان", ["pm.hosseini"], ct));
         var queue = await S.ExpectQueue(c, "پاسخ امور کارکنان", "hr.head", "hr.expert");
         await S.Complete("hr.expert", queue, data: new { answer = "گواهی صادر شد." });
         // back to whoever reviewed

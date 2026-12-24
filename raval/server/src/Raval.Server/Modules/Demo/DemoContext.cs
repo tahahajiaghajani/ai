@@ -523,5 +523,25 @@ public sealed class DemoContext
                 + string.Join("، ", s.OpenTasks.Select(t => $"«{t.Name}» ({t.Assignee ?? "queue"})")));
     }
 
+    /// <summary>Throws unless the case waits at exactly one open task named <paramref name="taskName"/> that is a queue (a
+    /// group's members, a role's holders …: nobody has taken it yet) which each of <paramref name="members"/> may take.</summary>
+    public async Task ExpectQueued(Guid caseId, string taskName, IReadOnlyCollection<string> members, CancellationToken ct = default)
+    {
+        var open = (await Db.Query<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where instance_id = @caseId and status = 'open' order by created_at, id",
+            new { caseId }, ct)).ToList();
+        var number = await NumberOf(caseId, ct);
+        if (open.Count != 1 || open[0].Name != taskName || open[0].AssigneeId is not null)
+            throw new InvalidOperationException($"demo: case {number} should wait at the queue «{taskName}» but its open tasks are: "
+                + (open.Count == 0 ? "none" : string.Join("، ", open.Select(t => $"«{t.Name}» ({Who(t)})"))));
+        var task = open[0];
+        foreach (var member in members)
+        {
+            var acting = await With(member, async (sp, who) =>
+                await sp.GetRequiredService<ProcessEngine>().ActingFor(who, task, await sp.GetRequiredService<ProcessDefinitions>().Get(task.ProcessId, ct), ct));
+            if (acting is not { OnBehalfOf: null })
+                throw new InvalidOperationException($"demo: «{taskName}» of case {number} is not in {member}'s queue: {Who(task)}");
+        }
+    }
+
     internal void CountUsers(int n) => Users += n;
 }

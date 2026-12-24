@@ -24,6 +24,6 @@ public interface IDemoWorkspace
     /// <summary>The sample data (§4.7): records in the lists (<see cref="DemoContext.AddRecord"/>), documents
     /// (<see cref="DemoContext.UploadDocument"/>) and cases driven through the engine as the people themselves
     /// (<see cref="DemoContext.StartCase"/>, <see cref="DemoContext.CompleteTask"/>), each checked where it ends or waits
-    /// (<see cref="DemoContext.ExpectEnded"/>, <see cref="DemoContext.ExpectWaiting"/>).</summary>
+    /// (<see cref="DemoContext.ExpectEnded"/>, <see cref="DemoContext.ExpectWaiting"/>, <see cref="DemoContext.ExpectQueued"/>).</summary>
     Task SeedCases(DemoContext ctx, CancellationToken ct);
 }
