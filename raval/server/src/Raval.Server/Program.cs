@@ -19,7 +19,7 @@ namespace Raval;
 ///   raval audit-head | audit-verify   sign the audit chain head into a file / check the database against it (Core/Audit)
 ///   raval version
 ///   raval db-service              internal: the Windows service RavalDB (PostgreSQL in a job object, App/Cli)
-/// Installation commands (setup, uninstall, backup, restore, key, status, models, hw) live in App/Cli.
+/// Installation commands (setup, uninstall, backup, restore, export, demo-package, key, status, models, hw) live in App/Cli.
 /// </summary>
 public static class Program
 {

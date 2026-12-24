@@ -149,7 +149,7 @@ public class PackageCliTests
     }
 
     /// <summary>The package staged as the server's page stages it, then applied as the next start applies it.</summary>
-    private static async Task<System.Text.Json.Nodes.JsonObject> Stage(RavalOptions options, string package, Guid person, string? keyId)
+    internal static async Task<System.Text.Json.Nodes.JsonObject> Stage(RavalOptions options, string package, Guid person, string? keyId)
     {
         Directory.CreateDirectory(StagedRestore.IncomingFolder(options));
         var id = Guid.NewGuid();
@@ -162,7 +162,7 @@ public class PackageCliTests
     }
 
     /// <summary>pg_dump refuses servers of a newer major version.</summary>
-    private static async Task<bool> PgDumpFitsServer()
+    internal static async Task<bool> PgDumpFitsServer()
     {
         try
         {
