@@ -139,6 +139,12 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
       - rename the live database to `<db>__before_restore_<stamp>`, dropping an older one of that name pattern first;
       - rename `<db>__restore` to `<db>`.
 
+      Both renames run in one transaction, and `applying.json` records phase `swapping` with the name the live database
+      goes under (`before`) before they run. A start that finds phase `swapping` (the server stopped while they
+      committed, or the call failed) asks the catalog: the database before under that name means they committed, and
+      the restore is finished; otherwise it is given up as below. When PostgreSQL does not answer, `applying.json` is
+      kept for the next start.
+
       On failure: drop `<db>__restore`, keep the live database, and record the error for the page.
    3. Then, against the restored database:
       - run this version's migrations and `Seeder.Run`;

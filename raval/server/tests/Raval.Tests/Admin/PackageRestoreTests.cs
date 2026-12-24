@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.AspNetCore.Builder;
@@ -640,6 +641,75 @@ public class PackageRestoreTests
             File.Delete(package);
             File.Delete(marker);
         }
+    }
+
+    [DbFact]
+    public async Task A_restore_cut_off_while_the_databases_are_renamed_is_finished_or_given_up_at_the_next_start()
+    {
+        await using var s = await PackageServer.Start();
+        var adminId = await s.User("swap_admin", admin: true);
+        await using (var c = await s.Open()) await c.ExecuteAsync("insert into core.settings (key, value) values ('in_package', '{}'::jsonb)");
+        var file = Temp("swap.ravbak");
+        await BackupPackage.Write(s.Options, s.Options.Db.Database, s.Options.BlobsDir, file, "export", CancellationToken.None);
+        await using (var c = await s.Open()) await c.ExecuteAsync("insert into core.settings (key, value) values ('after_package', '{}'::jsonb)");
+        try
+        {
+            Directory.CreateDirectory(StagedRestore.IncomingFolder(s.Options));
+            var id = Guid.NewGuid();
+            var staged = Path.Combine(StagedRestore.IncomingFolder(s.Options), $"{id:N}.ravbak");
+            File.Copy(file, staged);
+            var sha = await BackupPackage.Sha256(staged, CancellationToken.None);
+            var keyId = MasterKeyEscrow.KeyIdOf(s.Options.Security.MasterKey);
+            var request = new RestoreRequest(id, staged, "swap.ravbak", sha, DateTime.UtcNow, new RestorePerson(adminId, "swap_admin", "swap_admin"),
+                "same", keyId, keyId, "the same key");
+            StagedRestore.Request(s.Options, request);
+            await s.Restart();
+            var first = StagedRestore.Last(s.Options)!;
+            Assert.True(first["ok"]!.GetValue<bool>(), first.ToJsonString());
+            var before = first.Str("before");
+            async Task<long> Restored() =>
+                await s.Scalar<long>("select count(*) from core.audit_log where action = 'system.restored' and details->>'sha256' = @sha", new { sha });
+            Assert.Equal(1, await Restored());
+
+            // what a run leaves when the server stops while it renames the databases: the package still among the uploads,
+            // applying.json recording the renames and the name the database before goes under
+            void CutOff(string beforeName)
+            {
+                var done = Path.Combine(StagedRestore.DoneFolder(s.Options), Path.GetFileName(staged));
+                if (File.Exists(done)) File.Move(done, staged);
+                var state = JsonSerializer.SerializeToNode(request, StagedRestore.FileJson)!.AsObject();
+                state["phase"] = "swapping";
+                state["stamp"] = "14031001-000000";
+                state["before"] = beforeName;
+                File.WriteAllText(Path.Combine(StagedRestore.Folder(s.Options), "applying.json"), state.ToJsonString());
+            }
+
+            // stopped once the renames had committed (the database before is under its new name): finished at the next start
+            CutOff(before);
+            await s.Restart();
+            var resumed = StagedRestore.Last(s.Options)!;
+            Assert.True(resumed["ok"]!.GetValue<bool>(), resumed.ToJsonString());
+            Assert.Equal(before, resumed.Str("before"));
+            Assert.Equal(2, await Restored());
+            Assert.False(StagedRestore.HasPending(s.Options));
+            Assert.True(File.Exists(Path.Combine(StagedRestore.DoneFolder(s.Options), Path.GetFileName(staged))));
+            Assert.Equal(1, await s.Scalar<long>("select count(*) from core.settings where key = 'in_package'"));
+            Assert.Equal(0, await s.Scalar<long>("select count(*) from core.settings where key = 'after_package'"));
+
+            // stopped before they committed (the restored copy still under its own name): given up, the database in use kept
+            await using (var c = await s.Open()) await c.ExecuteAsync("insert into core.settings (key, value) values ('live_marker', '{}'::jsonb)");
+            await using (var c = await s.Open("postgres")) await c.ExecuteAsync($"create database \"{s.Name}__restore\" owner \"{s.Role}\"");
+            CutOff(s.Name + "__before_restore_20990101000000");
+            await s.Restart();
+            var given = StagedRestore.Last(s.Options)!;
+            Assert.False(given["ok"]!.GetValue<bool>(), given.ToJsonString());
+            Assert.Contains("پایگاه دادهٔ پیشین سر جای خود است", given.Str("error"));
+            Assert.False(StagedRestore.HasPending(s.Options));
+            Assert.Equal(1, await s.Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
+            Assert.Equal(0, await s.Scalar<long>("select count(*) from pg_database where datname = @d", new { d = s.Name + "__restore" }));
+            Assert.Equal(1, await s.Scalar<long>("select count(*) from pg_database where datname = @d", new { d = before }));
+        }
+        finally { File.Delete(file); }
     }
 
     [DbFact]

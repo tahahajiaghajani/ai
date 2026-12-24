@@ -30,6 +30,8 @@ public sealed record RestoreEscrow(Guid Id, string KeyId, string Source, DateTim
 /// <paramref name="Plan"/> is how the master key goes: <c>same</c> (the package's is the server's), <c>adopt</c> (an escrow
 /// of the package's key was given: <paramref name="AdoptKey"/>, encrypted with the server's key of the time) or
 /// <c>foreign</c> (another key and no escrow: the stored secrets stay unreadable and the audit rows are set aside).
+/// <paramref name="Phase"/> is how far a run got (<c>applying.json</c>): <c>prepare</c>, <c>swapping</c> (written with
+/// <paramref name="Before"/>, the name the live database is renamed to, before the renames) and <c>swapped</c>.
 /// </summary>
 public sealed record RestoreRequest(
     Guid Id,
@@ -47,7 +49,8 @@ public sealed record RestoreRequest(
     RestoreEscrow? Escrow = null,
     string Phase = "pending",
     string? Stamp = null,
-    JsonObject? Result = null);
+    JsonObject? Result = null,
+    string? Before = null);
 
 /// <summary>
 /// The restore of a package (<see cref="BackupPackage"/>) the Operations page asked for, applied when the server starts and
@@ -86,7 +89,7 @@ public static partial class StagedRestore
     public static string DoneFolder(RavalOptions o) => Path.Combine(Folder(o), "done");
     public static string PendingFile(RavalOptions o) => Path.Combine(Folder(o), "pending.json");
     public static string LastFile(RavalOptions o) => Path.Combine(Folder(o), "last.json");
-    private static string ApplyingFile(RavalOptions o) => Path.Combine(Folder(o), "applying.json");
+    internal static string ApplyingFile(RavalOptions o) => Path.Combine(Folder(o), "applying.json");
     private static string WorkFolder(RavalOptions o, Guid id) => Path.Combine(Folder(o), "work", id.ToString("N"));
 
     internal static readonly JsonSerializerOptions FileJson = new(Json.Options) { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -117,7 +120,8 @@ public static partial class StagedRestore
         var pending = PendingFile(options);
         var applying = ApplyingFile(options);
         RestoreRequest? request;
-        // applying.json is removed whenever a run ends: found here, the server stopped while a restore was applied
+        // applying.json is removed whenever a run ends (kept only when PostgreSQL did not say whether the databases were
+        // renamed): found here, the server stopped while a restore was applied
         var resumed = File.Exists(applying);
         if (resumed)
         {
@@ -146,28 +150,56 @@ public static partial class StagedRestore
         using var rlog = new RestoreLog(options, request.Stamp ?? TehranClock.Format(DateTime.UtcNow, "yyyyMMdd-HHmmss"), log);
         var run = new Run(options, request, rlog, request.Stamp ?? TehranClock.Format(DateTime.UtcNow, "yyyyMMdd-HHmmss"));
         JsonObject last;
+        var keep = false;
         try
         {
             if (request.Phase != "swapped")
             {
+                Exception? failed = null;
                 try
                 {
                     // a run cut off before the swap is given up: the live database is still the one from before
-                    if (resumed) throw new RestoreRefusedException("سرور در میانهٔ آماده‌سازی بازگردانی بسته شد؛ پایگاه دادهٔ پیشین سر جای خود است. دوباره درخواست کنید.");
-                    await run.Prepare(ct);
-                    await run.Swap(ct);
+                    if (resumed && request.Phase != "swapping")
+                        throw new RestoreRefusedException("سرور در میانهٔ آماده‌سازی بازگردانی بسته شد؛ پایگاه دادهٔ پیشین سر جای خود است. دوباره درخواست کنید.");
+                    if (!resumed)
+                    {
+                        await run.Prepare(ct);
+                        await run.Swap(ct);
+                    }
                 }
-                catch (Exception e)
+                catch (Exception e) { failed = e; }
+                // the renames may have run (a server stopped while they committed, or a call that failed): they commit
+                // together, so whether the database before is there under its new name says whether the restored one is live
+                if (run.Request.Phase == "swapping" && (resumed || failed is not null))
                 {
-                    var message = e switch
+                    switch (await run.Renamed())
+                    {
+                        case true:
+                            rlog.Warn(failed is null ? "the server stopped after the databases were renamed: the restore is finished now"
+                                                     : $"the databases were renamed though the call failed ({failed.Message}): the restore is finished");
+                            failed = null;
+                            break;
+                        case false:
+                            failed ??= new RestoreRefusedException("سرور پیش از جابه‌جایی پایگاه‌های داده بسته شد؛ پایگاه دادهٔ پیشین سر جای خود است. دوباره درخواست کنید.");
+                            break;
+                        default:
+                            // not known now (PostgreSQL does not answer): kept for the next start, which decides
+                            keep = true;
+                            rlog.Error("PostgreSQL did not say whether the databases were renamed: the next start finishes or gives up the restore");
+                            return WriteLast(options, Failure(request, "PostgreSQL پاسخ نداد و معلوم نیست پایگاه داده جابه‌جا شده است یا نه؛ راه‌اندازی بعدی سرور بازگردانی را تمام یا رها می‌کند.", rlog.FilePath));
+                    }
+                }
+                if (failed is not null)
+                {
+                    var message = failed switch
                     {
                         RestoreRefusedException r => r.Message,
                         ApiException a => a.Message,
                         KeyEscrowException k => k.Persian,
                         OperationCanceledException => "بازگردانی لغو شد.",
-                        _ => "بازگردانی انجام نشد: " + e.Message,
+                        _ => "بازگردانی انجام نشد: " + failed.Message,
                     };
-                    rlog.Error("RESTORE REFUSED: " + message + (e is RestoreRefusedException or ApiException ? "" : Environment.NewLine + e));
+                    rlog.Error("RESTORE REFUSED: " + message + (failed is RestoreRefusedException or ApiException ? "" : Environment.NewLine + failed));
                     await run.DropRestoreDatabase();
                     if (resumed) await run.ResetAccount();
                     await run.GiveBack();
@@ -185,7 +217,7 @@ public static partial class StagedRestore
         }
         finally
         {
-            BackupPackage.TryDelete(applying);
+            if (!keep) BackupPackage.TryDelete(applying);
             run.RemoveWork();
         }
         return WriteLast(options, last);
@@ -250,7 +282,7 @@ public static partial class StagedRestore
         private readonly string _live = options.Db.Database;
         private string RestoreDb => _live + "__restore";
         private string BeforePrefix => _live + "__before_restore_";
-        private string? _before;
+        private string? _before = request.Before;
         private bool _created;
         private PackageManifest? _manifest;
         private string? _adoptKey;
@@ -557,6 +589,10 @@ public static partial class StagedRestore
                 await c.ExecuteAsync($"drop database if exists {Ident(old)} with (force)");
                 log.Info($"database {old} (kept by an earlier restore) dropped");
             }
+            // recorded before the renames: a server stopped while they commit is finished or given up at its next start by
+            // whether the database before is there under this name (Renamed)
+            Request = Request with { Phase = "swapping", Before = _before };
+            WriteJson(ApplyingFile(options), Request);
             for (var attempt = 1; ; attempt++)
             {
                 await c.ExecuteAsync("select pg_terminate_backend(pid) from pg_stat_activity where datname = any(@d) and pid <> pg_backend_pid()",
@@ -579,6 +615,24 @@ public static partial class StagedRestore
         }
 
         private string Stamp() => stamp.Replace("-", "", StringComparison.Ordinal);
+
+        /// <summary>Whether the renames of <see cref="Swap"/> were committed — they commit together, so the database before
+        /// is under its new name (<see cref="RestoreRequest.Before"/>) only then; null when PostgreSQL does not say.</summary>
+        public async Task<bool?> Renamed()
+        {
+            if (_before is null) return false;
+            try
+            {
+                await using var c = new NpgsqlConnection(AdminCs("postgres"));
+                await c.OpenAsync();
+                return await c.ExecuteScalarAsync<bool>("select exists(select 1 from pg_database where datname = @d)", new { d = _before });
+            }
+            catch (Exception e) when (e is NpgsqlException or InvalidOperationException or SetupException or System.TimeoutException)
+            {
+                log.Warn($"whether {_before} is there is not known: {e.Message}");
+                return null;
+            }
+        }
 
         // ------------------------------------------------------------------ after the swap
 
