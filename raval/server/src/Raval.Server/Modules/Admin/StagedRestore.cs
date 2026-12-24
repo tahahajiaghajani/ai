@@ -20,7 +20,15 @@ using Raval.Core.Security;
 namespace Raval.Modules.Admin;
 
 /// <summary>Who asked for a restore (kept in the request: the database it names is replaced).</summary>
-public sealed record RestorePerson(Guid Id, string Username, string Name);
+public sealed record RestorePerson(Guid Id, string Username, string Name)
+{
+    /// <summary><c>raval restore FILE.ravbak</c> on the server's machine: no person of the database.</summary>
+    public static RestorePerson CommandLine { get; } = new(Guid.Empty, "raval restore", "raval restore");
+
+    /// <summary>The actor of the audit rows: none for <see cref="CommandLine"/>.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Guid? ActorId => Id == Guid.Empty ? null : Id;
+}
 
 /// <summary>The escrow a restore opened, recorded as tested in the restored database once its key was adopted.</summary>
 public sealed record RestoreEscrow(Guid Id, string KeyId, string Source, DateTime? CreatedUtc, string? Machine, string? Note);
@@ -526,8 +534,9 @@ public static partial class StagedRestore
                         if (r.Plan != "foreign") _warnings.Add("برخی رمزهای ذخیره‌شده با کلید اصلی باز نمی‌شوند و باید دوباره وارد شوند.");
                     }
                 }
-                if (r.Plan == "adopt" && r.Escrow is { } e)
-                    await KeyCommand.RecordTested(c, new OpenedEscrow(_adoptKey!, e.KeyId, e.Id, e.Source, e.CreatedUtc, e.Machine, e.Note),
+                // the escrow given is known to open the key the restored server uses: recorded as tested
+                if (r.Escrow is { } e && (r.Plan == "adopt" ? _adoptKey : options.Security.MasterKey) is { } inUse && MasterKeyEscrow.KeyIdOf(inUse) == e.KeyId)
+                    await KeyCommand.RecordTested(c, new OpenedEscrow(inUse, e.KeyId, e.Id, e.Source, e.CreatedUtc, e.Machine, e.Note),
                         $"بازگردانی از فایل ({r.RequestedBy.Username})");
             }
 
@@ -720,7 +729,7 @@ public static partial class StagedRestore
                 await db.Exec("""
                     insert into core.audit_log (actor_id, actor_name, action, object_type, object_id, details)
                     values (@actor, @name, 'system.restored', 'backup', @id, @details)
-                    """, new { actor = r.RequestedBy.Id, name = r.RequestedBy.Name, id = r.Id.ToString(), details = new Jsonb(details) }, ct);
+                    """, new { actor = r.RequestedBy.ActorId, name = r.RequestedBy.Name, id = r.Id.ToString(), details = new Jsonb(details) }, ct);
             }
             catch (Exception e) when (e is NpgsqlException or InvalidOperationException or IOException)
             {
@@ -859,7 +868,7 @@ public static partial class StagedRestore
                     values (@actor, @name, 'system.restore_failed', 'backup', @id, @details::jsonb)
                     """, new
                 {
-                    actor = r.RequestedBy.Id, name = r.RequestedBy.Name, id = r.Id.ToString(),
+                    actor = r.RequestedBy.ActorId, name = r.RequestedBy.Name, id = r.Id.ToString(),
                     details = new JsonObject { ["file"] = r.FileName, ["sha256"] = r.Sha256, ["error"] = error, ["log"] = log.FilePath }.ToJsonString(Json.Options),
                 });
             }

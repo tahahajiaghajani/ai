@@ -170,7 +170,10 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
    The page meanwhile shows a full-screen «در حال بازگردانی…». It polls `/api/health` until the server answers, then
    goes to the sign-in page with a notice. A failed apply shows its error on the Operations page:
    `GET /api/admin/backups/restore/last`.
-4. **CLI.** `raval restore` also accepts a `.ravbak`: it extracts to a temp folder and continues as today.
+4. **CLI.** `raval restore FILE.ravbak` restores a package as step 3 does, never as the superuser: with the service
+   stopped it copies the package among the uploads, writes the request (`RestorePerson.CommandLine`, audited without
+   an actor) and runs `StagedRestore.ApplyPending` at once; the key plan comes from `--key-file` / `--keep-key` as
+   for a backup folder. A refused package exits 1 and changes nothing; the copy is not kept.
 5. **First run.** On a system with no forms or processes of its own, the home page shows system administrators one card
    «شروع سریع». It links to the import, and to the demo package when one is downloaded.
 

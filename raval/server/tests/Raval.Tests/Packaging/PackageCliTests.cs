@@ -13,7 +13,7 @@ namespace Raval.Tests.Packaging;
 /// One-file packages on an installation as the installer leaves it — the application's own account, which owns the
 /// database, and the superuser in raval.json: <c>raval export</c>, the restore the server applies at its start
 /// (pg_restore as the application's account, the live database lent to the superuser meanwhile, the account's password
-/// guarded) and <c>raval restore FILE.ravbak</c> (docs/spec/DEMO.md §2).
+/// guarded) and <c>raval restore FILE.ravbak</c>, which restores the same way (docs/spec/DEMO.md §2).
 /// </summary>
 public class PackageCliTests
 {
@@ -127,13 +127,65 @@ public class PackageCliTests
             finally { File.Delete(hostile); }
             await Exec("drop table core.t_taken; drop function core.t_take(integer);");
 
-            // raval restore takes a package as it takes a backup folder
+            // raval restore takes a package as the server's start does: a package with what Raval never makes (an event
+            // trigger, which pg_restore as the superuser would make) is refused and the database in use kept
+            var incoming = StagedRestore.IncomingFolder(options);
+            var done = StagedRestore.DoneFolder(options);
+            int Files(string folder) => Directory.Exists(folder) ? Directory.EnumerateFiles(folder).Count() : 0;
+            var (incomingBefore, doneBefore) = (Files(incoming), Files(done));
+            await Exec("""
+                create function core.t_ddl() returns event_trigger language plpgsql as $$ begin end $$;
+                create event trigger t_grab on ddl_command_start execute function core.t_ddl();
+                """);
+            var trigger = file + ".trigger.ravbak";
+            await BackupPackage.Write(options, dbName, options.BlobsDir, trigger, "export", CancellationToken.None);
+            await Exec("drop event trigger t_grab; drop function core.t_ddl();");
             await Exec("insert into core.settings (key, value) values ('after_staged', '{}'::jsonb)");
-            Assert.Equal(0, await Cli.Run("restore", [file, "--yes", "--data-dir", dataDir, .. pgBin]));
-            NpgsqlConnection.ClearAllPools();
-            Assert.Equal(0, await Scalar<long>("select count(*) from core.settings where key = 'after_staged'"));
-            Assert.Equal(1, await Scalar<long>("select count(*) from core.settings where key = 'before_export'"));
-            Assert.Equal(role, await Scalar<string>("select tableowner from pg_tables where schemaname = 'core' and tablename = 'jobs'"));
+            try
+            {
+                Assert.Equal(1, await Cli.Run("restore", [trigger, "--yes", "--data-dir", dataDir, .. pgBin]));
+                NpgsqlConnection.ClearAllPools();
+                Assert.Equal(1, await Scalar<long>("select count(*) from core.settings where key = 'after_staged'"));
+                Assert.Equal(0, await Scalar<long>("select count(*) from pg_event_trigger"));
+                Assert.Equal(0, await Scalar<long>("select count(*) from pg_database where datname = @d", new { d = dbName + "__restore" }));
+                Assert.Contains("تریگر رویداد", StagedRestore.Last(options)!["error"]!.GetValue<string>());
+                Assert.False(StagedRestore.HasPending(options));
+                Assert.Equal((incomingBefore, doneBefore), (Files(incoming), Files(done)));
+            }
+            finally { File.Delete(trigger); }
+
+            // a package written while an export and a backup ran and people were signed in: none of it goes on here
+            var (exportJob, queuedExport, backupJob, backupRow) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+            await Exec("""
+                insert into iam.sessions (id, user_id, expires_at) values ('pkg-cli-session', @person, now() + interval '1 day');
+                insert into core.jobs (id, lane, kind, status, locked_by, locked_until, started_at) values
+                  (@exportJob, 'system', 'admin.export', 'running', 'elsewhere:1', now() + interval '5 minutes', now()),
+                  (@queuedExport, 'system', 'admin.export', 'queued', null, null, null),
+                  (@backupJob, 'system', 'admin.backup', 'running', 'elsewhere:1', now() + interval '5 minutes', now());
+                insert into core.backups (id, kind, status) values (@backupRow, 'manual', 'running');
+                """, new { person, exportJob, queuedExport, backupJob, backupRow });
+            var during = file + ".during.ravbak";
+            await BackupPackage.Write(options, dbName, options.BlobsDir, during, "export", CancellationToken.None);
+            await Exec("insert into core.settings (key, value) values ('after_during', '{}'::jsonb)");
+            try
+            {
+                Assert.Equal(0, await Cli.Run("restore", [during, "--yes", "--data-dir", dataDir, .. pgBin]));
+                NpgsqlConnection.ClearAllPools();
+                Assert.Equal(0, await Scalar<long>("select count(*) from core.settings where key = 'after_during'"));
+                Assert.Equal(1, await Scalar<long>("select count(*) from core.settings where key = 'after_staged'"));
+                Assert.Equal(1, await Scalar<long>("select count(*) from core.settings where key = 'before_export'"));
+                Assert.Equal(0, await Scalar<long>("select count(*) from iam.sessions"));
+                Assert.Equal(3, await Scalar<long>("select count(*) from core.jobs where id = any(@ids) and status = 'cancelled'",
+                    new { ids = new[] { exportJob, queuedExport, backupJob } }));
+                Assert.Equal("failed", await Scalar<string>("select status from core.backups where id = @backupRow", new { backupRow }));
+                // pg_restore ran as the application's account; the database before is kept beside it, the copy of the package not
+                Assert.Equal(role, await Scalar<string>("select tableowner from pg_tables where schemaname = 'core' and tablename = 'jobs'"));
+                Assert.Equal(1, await Scalar<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = dbName + "__before_restore_" }));
+                Assert.Equal(1, await Scalar<long>("select count(*) from core.audit_log where action = 'system.restored' and actor_name = 'raval restore' and actor_id is null"));
+                Assert.Equal((incomingBefore, doneBefore), (Files(incoming), Files(done)));
+                Assert.False(StagedRestore.HasPending(options));
+            }
+            finally { File.Delete(during); }
         }
         finally
         {
