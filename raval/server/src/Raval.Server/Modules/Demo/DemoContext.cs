@@ -203,6 +203,9 @@ public sealed class DemoContext
     public DemoWorkspaceRef Workspace(string key) =>
         _workspaces.TryGetValue(key, out var w) ? w : throw new InvalidOperationException($"demo: no workspace «{key}»");
 
+    /// <summary>Assignment rules for process steps by the directory's names (<see cref="DemoAssignments"/>).</summary>
+    public DemoAssignments Assign => new(this);
+
     /// <summary>A person as a form's user value: <c>{type: "user", id, name}</c>.</summary>
     public JsonObject UserValue(string username) =>
         new() { ["type"] = "user", ["id"] = User(username).ToString(), ["name"] = NameOf(username) };

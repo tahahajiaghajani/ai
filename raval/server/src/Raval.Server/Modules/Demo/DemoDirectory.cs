@@ -114,7 +114,7 @@ public static class DemoDirectory
     /// <summary>The demo accounts: every person but the former employees.</summary>
     public static IEnumerable<PersonDef> Accounts => People.Where(p => !p.Former);
 
-    /// <summary>The usernames of every unit's manager and the root's.</summary>
+    /// <summary>The username of a unit's manager (<see cref="RootManager"/> for the root).</summary>
     public static string ManagerOf(string unitKey) =>
         unitKey == RootKey ? RootManager
         : Units.FirstOrDefault(u => u.Key == unitKey)?.Manager ?? throw new InvalidOperationException($"demo: no unit «{unitKey}» in the directory");
