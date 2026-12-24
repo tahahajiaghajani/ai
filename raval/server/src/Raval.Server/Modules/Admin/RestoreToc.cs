@@ -1,0 +1,207 @@
+using System.Text.RegularExpressions;
+using Dapper;
+using Npgsql;
+using Raval.App;
+
+namespace Raval.Modules.Admin;
+
+/// <summary>
+/// What a package's dump may create when it is restored (<see cref="StagedRestore"/>): <c>pg_restore --list</c> of the dump
+/// is read entry by entry and only the kinds of objects Raval's migrations make are kept, in Raval's own schemas
+/// (<see cref="StagedRestore.RavalSchemas"/>). The extensions are not restored from the dump (the superuser created the
+/// installation's own beforehand), nor grants or ownership. Anything that could reach past the database or run code that is
+/// not SQL — an event trigger, a foreign-data wrapper, server or user mapping, a foreign table, a publication or
+/// subscription, a procedural language, a function in a language other than SQL and PL/pgSQL — and any kind of entry Raval
+/// does not make refuses the whole package before a database is created. pg_restore then runs as the application's own
+/// account (no superuser), and <see cref="CatalogProblems"/> checks the restored catalog once more.
+/// </summary>
+internal static partial class RestoreToc
+{
+    /// <summary>The descriptions <c>pg_restore --list</c> writes, longest first (a description has up to five words).</summary>
+    private static readonly string[] Types =
+    [
+        "PUBLICATION TABLES IN SCHEMA", "MATERIALIZED VIEW DATA", "TEXT SEARCH CONFIGURATION", "TEXT SEARCH DICTIONARY", "TEXT SEARCH TEMPLATE",
+        "FOREIGN DATA WRAPPER", "TEXT SEARCH PARSER", "SUBSCRIPTION TABLE", "DATABASE PROPERTIES", "PROCEDURAL LANGUAGE", "MATERIALIZED VIEW",
+        "PUBLICATION TABLE", "SEQUENCE OWNED BY", "CHECK CONSTRAINT", "OPERATOR FAMILY", "STATISTICS DATA", "OPERATOR CLASS", "EVENT TRIGGER",
+        "FK CONSTRAINT", "FOREIGN TABLE", "ACCESS METHOD", "BLOB METADATA", "INDEX ATTACH", "LARGE OBJECT", "SEQUENCE SET", "TABLE ATTACH",
+        "USER MAPPING", "DEFAULT ACL", "ROW SECURITY", "SUBSCRIPTION", "PUBLICATION", "SHELL TYPE", "STATISTICS", "TABLE DATA", "CONSTRAINT",
+        "CONVERSION", "SEARCHPATH", "STDSTRINGS", "AGGREGATE", "COLLATION", "EXTENSION", "PROCEDURE", "TRANSFORM", "FUNCTION", "SEQUENCE",
+        "DATABASE", "OPERATOR", "ENCODING", "TRIGGER", "COMMENT", "DEFAULT", "DOMAIN", "POLICY", "SCHEMA", "SERVER", "BLOBS", "INDEX", "TABLE",
+        "BLOB", "CAST", "RULE", "TYPE", "VIEW", "ACL",
+    ];
+
+    /// <summary>Kinds restored as they are, in Raval's schemas.</summary>
+    private static readonly HashSet<string> Kept =
+    [
+        "SCHEMA", "TABLE", "TABLE DATA", "INDEX", "CONSTRAINT", "FK CONSTRAINT", "CHECK CONSTRAINT", "SEQUENCE", "SEQUENCE OWNED BY",
+        "SEQUENCE SET", "DEFAULT", "TRIGGER", "FUNCTION", "PROCEDURE", "VIEW", "MATERIALIZED VIEW", "MATERIALIZED VIEW DATA", "TYPE",
+        "DOMAIN", "COMMENT", "INDEX ATTACH", "TABLE ATTACH", "STATISTICS",
+    ];
+
+    /// <summary>Kinds left out: made by the installation (extensions) or not restored at all (grants).</summary>
+    private static readonly HashSet<string> Dropped = ["EXTENSION", "ACL", "DEFAULT ACL"];
+
+    /// <summary>Kinds that refuse a package, by their name for people.</summary>
+    private static readonly Dictionary<string, string> Refused = new()
+    {
+        ["EVENT TRIGGER"] = "تریگر رویداد (event trigger)",
+        ["FOREIGN DATA WRAPPER"] = "پوشانندهٔ دادهٔ خارجی (foreign data wrapper)",
+        ["SERVER"] = "سرور خارجی (foreign server)",
+        ["USER MAPPING"] = "نگاشت کاربر سرور خارجی (user mapping)",
+        ["FOREIGN TABLE"] = "جدول خارجی (foreign table)",
+        ["PUBLICATION"] = "انتشار (publication)",
+        ["PUBLICATION TABLE"] = "انتشار (publication)",
+        ["PUBLICATION TABLES IN SCHEMA"] = "انتشار (publication)",
+        ["SUBSCRIPTION"] = "اشتراک (subscription)",
+        ["SUBSCRIPTION TABLE"] = "اشتراک (subscription)",
+        ["PROCEDURAL LANGUAGE"] = "زبان برنامه‌نویسی (procedural language)",
+        ["TRANSFORM"] = "تبدیل زبان (transform)",
+        ["ACCESS METHOD"] = "روش دسترسی (access method)",
+        ["CAST"] = "تبدیل نوع (cast)",
+        ["RULE"] = "قاعدهٔ بازنویسی (rule)",
+        ["LARGE OBJECT"] = "شیء بزرگ (large object)",
+        ["BLOB"] = "شیء بزرگ (large object)",
+        ["BLOBS"] = "شیء بزرگ (large object)",
+        ["BLOB METADATA"] = "شیء بزرگ (large object)",
+    };
+
+    /// <summary>One line of <c>pg_restore --list</c>: «id; catalog oid TYPE namespace tag owner».</summary>
+    internal sealed record Entry(string Line, int Id, string Type, string Namespace, string Tag);
+
+    [GeneratedRegex(@"^(\d+); (\d+) (\d+) (.*)$")]
+    private static partial Regex EntryLine();
+
+    internal static Entry? Parse(string line)
+    {
+        var m = EntryLine().Match(line);
+        if (!m.Success) return null;
+        var rest = m.Groups[4].Value;
+        var type = Types.FirstOrDefault(t => rest.StartsWith(t + " ", StringComparison.Ordinal) || rest == t);
+        if (type is null) return null;
+        var after = rest.Length > type.Length ? rest[(type.Length + 1)..] : "";
+        var space = after.IndexOf(' ');
+        var ns = space < 0 ? after : after[..space];
+        var tag = space < 0 ? "" : after[(space + 1)..];
+        return new Entry(line, int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture), type, ns, tag);
+    }
+
+    /// <summary>The entries to restore and what refuses the package (named for people, empty when nothing does).</summary>
+    internal static (List<Entry> Keep, List<string> Problems) Filter(IEnumerable<Entry> entries, IReadOnlySet<string> schemas)
+    {
+        var keep = new List<Entry>();
+        var problems = new List<string>();
+        foreach (var e in entries)
+        {
+            if (Refused.TryGetValue(e.Type, out var named)) { problems.Add(named + Named(e)); continue; }
+            if (Dropped.Contains(e.Type)) continue;
+            if (!Kept.Contains(e.Type)) { problems.Add($"«{e.Type}»" + Named(e)); continue; }
+            if (e.Namespace == "-")
+            {
+                // objects of no schema: Raval's schemas themselves, and the comments on them or on the extensions
+                var name = e.Type == "COMMENT" ? e.Tag : e.Tag.Split(' ')[0];
+                if (e.Type == "SCHEMA" && schemas.Contains(name)) keep.Add(e);
+                else if (e.Type == "SCHEMA" && name == "public") { /* exists in every database */ }
+                else if (e.Type == "COMMENT" && name.StartsWith("SCHEMA ", StringComparison.Ordinal) && schemas.Contains(name[7..].Split(' ')[0])) keep.Add(e);
+                else if (e.Type == "COMMENT" && (name.StartsWith("EXTENSION ", StringComparison.Ordinal) || name.StartsWith("SCHEMA public", StringComparison.Ordinal))) { /* the installation's */ }
+                else problems.Add($"«{e.Type} {Short(e.Tag)}»");
+                continue;
+            }
+            if (!schemas.Contains(e.Namespace)) { problems.Add($"«{e.Type}» در شِمای {Short(e.Namespace)}"); continue; }
+            keep.Add(e);
+        }
+        return (keep, problems);
+    }
+
+    private static string Named(Entry e) => e.Namespace == "-" ? $" «{Short(e.Tag.Split(' ')[0])}»" : $" «{Short(e.Namespace)}.{Short(e.Tag.Split(' ')[0])}»";
+    private static string Short(string s) => s.Length > 40 ? s[..40] + "…" : s;
+
+    /// <summary>
+    /// Reads the dump's entries, writes the list pg_restore restores from (<c>--use-list</c>) and returns how many it keeps;
+    /// refuses the package (<see cref="RestoreRefusedException"/>) when an entry is not allowed or a function's language is
+    /// not SQL or PL/pgSQL (read from the SQL pg_restore writes for the functions, which names it before the body).
+    /// </summary>
+    internal static async Task<int> Plan(RavalOptions o, string dump, string listFile, IReadOnlySet<string> schemas, RestoreLog log, CancellationToken ct)
+    {
+        var tool = PgTools.Path(o, "pg_restore");
+        var output = await PgTools.Run(tool, ["--list", dump], null, "raval-restore", ct);
+        var entries = new List<Entry>();
+        var problems = new List<string>();
+        foreach (var raw in output.Split('\n'))
+        {
+            var line = raw.TrimEnd('\r');
+            if (line.Length == 0 || line.StartsWith(';')) continue;
+            if (Parse(line) is { } e) entries.Add(e);
+            else problems.Add($"سطری ناشناخته در فهرست نسخهٔ پایگاه داده ({Short(line)})");
+        }
+        if (entries.Count == 0) problems.Add("نسخهٔ پایگاه داده چیزی ندارد");
+        var (keep, refused) = Filter(entries, schemas);
+        problems.AddRange(refused);
+
+        var functions = keep.Where(e => e.Type is "FUNCTION" or "PROCEDURE").ToList();
+        if (functions.Count > 0 && problems.Count == 0)
+        {
+            var list = listFile + ".functions";
+            var sql = listFile + ".functions.sql";
+            await File.WriteAllLinesAsync(list, functions.Select(f => f.Line), ct);
+            await PgTools.Run(tool, ["--use-list", list, "--file", sql, dump], null, "raval-restore", ct);
+            var languages = Languages(await File.ReadAllTextAsync(sql, ct));
+            if (languages.Count != functions.Count) problems.Add("زبان همهٔ تابع‌ها خوانده نشد");
+            foreach (var (name, language) in languages.Where(l => l.Language is not ("sql" or "plpgsql")))
+                problems.Add($"تابع «{Short(name)}» به زبان {language}");
+        }
+        if (problems.Count > 0)
+        {
+            foreach (var p in problems.Take(50)) log.Warn("refused entry: " + p);
+            var shown = problems.Distinct().Take(6).ToList();
+            throw new RestoreRefusedException("بسته چیزهایی دارد که روال نمی‌سازد و پذیرفته نشد: " + string.Join("، ", shown)
+                + (problems.Distinct().Count() > shown.Count ? " و …" : "") + ". چیزی جایگزین نشد.");
+        }
+        await File.WriteAllLinesAsync(listFile, keep.Select(e => e.Line), ct);
+        return keep.Count;
+    }
+
+    [GeneratedRegex(@"^-- Name: (?<name>.*); Type: (?:FUNCTION|PROCEDURE); Schema: (?<schema>[^;]*); Owner: ")]
+    private static partial Regex FunctionHeader();
+
+    [GeneratedRegex(@"^\s+LANGUAGE\s+""?([A-Za-z0-9_]+)""?")]
+    private static partial Regex LanguageLine();
+
+    /// <summary>The language of each function in a script pg_restore wrote: the first LANGUAGE clause after its header
+    /// (pg_dump writes it before the body).</summary>
+    internal static List<(string Name, string Language)> Languages(string sql)
+    {
+        var result = new List<(string, string)>();
+        string? current = null;
+        foreach (var raw in sql.Split('\n'))
+        {
+            var line = raw.TrimEnd('\r');
+            var h = FunctionHeader().Match(line);
+            if (h.Success) { current = h.Groups["schema"].Value + "." + h.Groups["name"].Value; continue; }
+            if (current is null) continue;
+            var l = LanguageLine().Match(line);
+            if (!l.Success) continue;
+            result.Add((current, l.Groups[1].Value.ToLowerInvariant()));
+            current = null;
+        }
+        return result;
+    }
+
+    /// <summary>What the restored database must not have, named (checked in its catalog, whatever the entries said).</summary>
+    internal static async Task<List<string>> CatalogProblems(NpgsqlConnection c, IReadOnlySet<string> schemas, CancellationToken ct) =>
+        (await c.QueryAsync<string>(new CommandDefinition("""
+            select 'event trigger ' || evtname from pg_event_trigger
+            union all select 'foreign data wrapper ' || fdwname from pg_foreign_data_wrapper
+            union all select 'foreign server ' || srvname from pg_foreign_server
+            union all select 'user mapping for ' || srvname from pg_user_mappings
+            union all select 'publication ' || pubname from pg_publication
+            union all select 'subscription ' || subname from pg_subscription where subdbid = (select oid from pg_database where datname = current_database())
+            union all select 'language ' || lanname from pg_language where lanname not in ('internal', 'c', 'sql', 'plpgsql')
+            union all select 'schema ' || nspname from pg_namespace
+              where nspname !~ '^pg_' and nspname not in ('information_schema', 'public') and nspname <> all(@schemas)
+            union all select 'function ' || n.nspname || '.' || p.proname || ' (' || l.lanname || ')'
+              from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang
+              where n.nspname not in ('pg_catalog', 'information_schema') and l.lanname not in ('sql', 'plpgsql')
+                and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+            union all select 'rule ' || rulename from pg_rules where schemaname not in ('pg_catalog', 'information_schema')
+            """, new { schemas = schemas.ToArray() }, cancellationToken: ct))).ToList();
+}

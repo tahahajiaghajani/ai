@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using Dapper;
 using Npgsql;
 using Raval.Core.Data;
+using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Resources;
 using Raval.Core.Seed;
@@ -157,6 +158,28 @@ internal static class Backups
             ? beside : null;
     }
 
+    /// <summary>The key the backup's stored secrets were encrypted with (<see cref="RestoreKeys"/>) replaces raval.json's;
+    /// the certificate and superuser passwords of raval.json are re-encrypted with it (`raval restore` and the restore of a
+    /// package the server applies at its start, <see cref="StagedRestore"/>).</summary>
+    public static RavalOptions AdoptKey(RavalOptions current, string key, InstallLog log)
+    {
+        var (file, raw) = ConfigMerge.ReadExisting(current.ConfigFile);
+        if (file is null || key == file.Security.MasterKey) return current;
+        var certPassword = ConfigMerge.Reveal(file, file.Server.CertificatePassword);
+        var adminPassword = ConfigMerge.Reveal(file, file.Db.AdminPassword);
+        file.Security.MasterKey = key;
+        var protector = new SecretProtector(file);
+        file.Server.CertificatePassword = string.IsNullOrEmpty(certPassword) ? file.Server.CertificatePassword : protector.Protect(certPassword);
+        file.Db.AdminPassword = string.IsNullOrEmpty(adminPassword) ? file.Db.AdminPassword : protector.Protect(adminPassword);
+        file.DataDir = current.DataDir;
+        file.ConfigFile = current.ConfigFile;
+        File.Copy(current.ConfigFile, current.ConfigFile + ".before-restore", overwrite: true);
+        ConfigMerge.Write(file, raw);
+        log.Info($"master key {MasterKeyEscrow.KeyIdOf(key)} adopted (the secrets stored in the database stay readable); the previous raval.json was kept as " +
+                 "raval.json.before-restore");
+        return RavalConfig.Load(current.DataDir);
+    }
+
     /// <summary>
     /// Up to five secrets stored in a restored database (settings, two-step sign-in, AI providers) and how many of them
     /// open with <paramref name="masterKey"/>: a restore says whether the key now in raval.json reads what the backup
@@ -302,10 +325,11 @@ internal static class BackupCommand
 internal static class RestoreCommand
 {
     public const string Usage = """
-        raval restore <backup-folder | file.dump> [--yes] [--key-file FILE [--passphrase-file FILE]] [--keep-key] [--no-blobs]
-                      [--data-dir DIR] [--pg-bin DIR]
+        raval restore <backup-folder | file.dump | file.ravbak> [--yes] [--key-file FILE [--passphrase-file FILE]] [--keep-key]
+                      [--no-blobs] [--data-dir DIR] [--pg-bin DIR]
           Replaces the database with the backup (everything written since is lost), copies the backup's missing
-          attachment files and applies this version's migrations. The secrets stored in the database open only with the
+          attachment files and applies this version's migrations. A package (.ravbak, written by `raval export` or the
+          «خروجی کامل» of the Operations page) is checked and unpacked into <data>\tmp first, then restored the same way. The secrets stored in the database open only with the
           master key the backup was written with (its manifest names it): a backup of this server's key keeps it; on other
           hardware give that key's escrow with --key-file (written by `raval key export`; the passphrase is asked, or the
           first line of --passphrase-file) and it is adopted. Without it the restore is refused before anything is
@@ -317,6 +341,35 @@ internal static class RestoreCommand
         if (Cli.Flag(args, "--help")) { Console.WriteLine(Usage); return 0; }
         var source = args.FirstOrDefault(a => !a.StartsWith('-') && !IsOptionValue(args, a));
         if (source is null) { Console.Error.WriteLine(Usage); return 2; }
+        if (!source.EndsWith(BackupPackage.Extension, StringComparison.OrdinalIgnoreCase) || !File.Exists(source)) return await Restore(args, source);
+
+        // a package: unpacked (its names, sizes and digests checked) into a folder of its own, then restored as a backup folder
+        var o = RavalConfig.Load(InstallPaths.ResolveDataDir(args, InstallNames.Current));
+        var folder = Path.Combine(o.TempDir, $"restore-{Backups.Stamp()}-{Guid.NewGuid():N}");
+        try
+        {
+            PackageManifest manifest;
+            try { manifest = await BackupPackage.Extract(Path.GetFullPath(source), folder, CancellationToken.None); }
+            catch (ApiException e) { Console.Error.WriteLine($"error: {source}: {e.Message}"); return 2; }
+            catch (IOException e) { Console.Error.WriteLine($"error: {source} could not be unpacked into {folder}: {e.Message}"); return 1; }
+            if (StagedRestore.Newer(manifest.Version))
+            {
+                Console.Error.WriteLine($"error: the package comes from version {manifest.Version}, newer than this one ({AppInfo.Version}): install that version first. Nothing was changed.");
+                return 2;
+            }
+            File.Move(Path.Combine(folder, BackupPackage.DumpEntry), Path.Combine(folder, Backups.DumpFile));
+            // its manifest names the master key and the version as a backup folder's does
+            Backups.WriteManifest(folder, JsonSerializer.SerializeToNode(manifest, Json.Options)!.AsObject());
+            return await Restore(args, folder);
+        }
+        finally
+        {
+            try { if (Directory.Exists(folder)) Directory.Delete(folder, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private static async Task<int> Restore(string[] args, string source)
+    {
         var names = InstallNames.Current;
         var dataDir = InstallPaths.ResolveDataDir(args, names);
         var o = RavalConfig.Load(dataDir);
@@ -433,7 +486,7 @@ internal static class RestoreCommand
                 }
             }
 
-            var options = plan.Adopt is { } adopt ? AdoptKey(o, adopt, log) : o;
+            var options = plan.Adopt is { } adopt ? Backups.AdoptKey(o, adopt, log) : o;
             await using (var c = new NpgsqlConnection(PgServer.ConnectionString(o.Db.Host, o.Db.Port, o.Db.Database, user, password)))
             {
                 await c.OpenAsync();
@@ -503,26 +556,5 @@ internal static class RestoreCommand
     {
         var i = Array.IndexOf(args, value);
         return i > 0 && args[i - 1] is "--data-dir" or "--pg-bin" or "--key-file" or "--passphrase-file";
-    }
-
-    /// <summary>The key the backup's stored secrets were encrypted with (<see cref="RestoreKeys"/>) replaces raval.json's;
-    /// the certificate and superuser passwords of raval.json are re-encrypted with it.</summary>
-    private static RavalOptions AdoptKey(RavalOptions current, string key, InstallLog log)
-    {
-        var (file, raw) = ConfigMerge.ReadExisting(current.ConfigFile);
-        if (file is null || key == file.Security.MasterKey) return current;
-        var certPassword = ConfigMerge.Reveal(file, file.Server.CertificatePassword);
-        var adminPassword = ConfigMerge.Reveal(file, file.Db.AdminPassword);
-        file.Security.MasterKey = key;
-        var protector = new SecretProtector(file);
-        file.Server.CertificatePassword = string.IsNullOrEmpty(certPassword) ? file.Server.CertificatePassword : protector.Protect(certPassword);
-        file.Db.AdminPassword = string.IsNullOrEmpty(adminPassword) ? file.Db.AdminPassword : protector.Protect(adminPassword);
-        file.DataDir = current.DataDir;
-        file.ConfigFile = current.ConfigFile;
-        File.Copy(current.ConfigFile, current.ConfigFile + ".before-restore", overwrite: true);
-        ConfigMerge.Write(file, raw);
-        log.Info($"master key {MasterKeyEscrow.KeyIdOf(key)} adopted (the secrets stored in the database stay readable); the previous raval.json was kept as " +
-                 "raval.json.before-restore");
-        return RavalConfig.Load(current.DataDir);
     }
 }
