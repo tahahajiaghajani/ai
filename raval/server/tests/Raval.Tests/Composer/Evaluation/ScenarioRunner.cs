@@ -246,7 +246,8 @@ public static class ScenarioRunner
         string? Str(JsonObject? o, string k) => o?[k] is JsonValue jv && jv.TryGetValue<string>(out var x) ? x : null;
         var principal = rule?["principals"] is JsonArray ps && ps.Count > 0 ? ps[0] as JsonObject : null;
         var ruleText = rule?.ToJsonString() ?? "بی‌قاعده: " + step.Actor;
-        if (e.Rule is not null) Is("قاعدهٔ " + e.Rule, Str(rule, "rule") == e.Rule, ruleText);
+        // «a|b»: either is right (an equivalent rule a good model may choose)
+        if (e.Rule is not null) Is("قاعدهٔ " + e.Rule, e.Rule.Split('|').Contains(Str(rule, "rule")), ruleText);
         if (e.Role is not null) Is("سمت " + e.Role, (Str(rule, "roleId") ?? (Str(principal, "type") == "role" ? Str(principal, "id") : null)) == bank.Roles[e.Role].ToString(), ruleText);
         if (e.Person is not null) Is("شخص " + e.Person, Str(principal, "id") == bank.People[e.Person].ToString(), ruleText);
         if (e.Group is not null) Is("گروه " + e.Group, Str(principal, "type") == "group" && Str(principal, "id") == bank.Groups[e.Group].ToString(), ruleText);
@@ -274,7 +275,7 @@ public static class ScenarioRunner
     {
         var all = preview.Forms.SelectMany(f => f.Fields).ToList();
         foreach (var label in s.Expect.Fields)
-            result.Checks.Add(new Check($"فیلد «{label}»", all.Any(f => ComposerText.Norm(f.Label) == ComposerText.Norm(label)),
+            result.Checks.Add(new Check($"فیلد «{label}»", label.Split('|').Any(l => all.Any(f => ComposerText.Norm(f.Label) == ComposerText.Norm(l))),
                 string.Join("، ", all.Select(f => f.Label))));
         foreach (var label in s.Expect.Reused)
             result.Checks.Add(new Check($"فیلد موجود «{label}»", all.Any(f => ComposerText.Norm(f.Label) == ComposerText.Norm(label) && f.ReusedFromForm is not null),
