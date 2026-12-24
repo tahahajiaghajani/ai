@@ -261,6 +261,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
     private static void UseStructure(Turn run, List<PlanStep> steps, PlanParser.StructureResult from)
     {
         var s = run.State;
+        PlanParser.Currency(steps, run.Row.Description);
         var plan = new ComposerPlan
         {
             Name = !string.IsNullOrWhiteSpace(from.Name) ? from.Name : s.Plan?.Name is { Length: > 0 } before ? before : "فرایند پیشنهادی",
@@ -482,7 +483,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
                 var answer = await Ask(run, task.Agent, true, messages, ct);
                 if (answer.Wait is { } w) return Waiting(w);
                 if (answer.Miss is Miss.None or Miss.BadOutput) s.RepairCalls++;
-                if (answer.Json is not null && Apply(s, task, answer.Json)) run.AiUsed = true;
+                if (answer.Json is not null && Apply(s, task, answer.Json, run.Row.Description)) run.AiUsed = true;
                 else
                 {
                     if (answer.Miss != Miss.Unavailable) s.Note(RepairFailed);
@@ -502,7 +503,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
     }
 
     /// <summary>An agent's repaired JSON into the plan; false when it gave nothing usable (the plan stays as it was).</summary>
-    private static bool Apply(ComposerState s, RepairTask task, JsonNode json)
+    private static bool Apply(ComposerState s, RepairTask task, JsonNode json, string description)
     {
         var plan = s.Plan!;
         if (task.Agent == ComposerStages.Forms)
@@ -516,6 +517,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
         }
         var parsed = PlanParser.Structure(json);
         if (parsed.Steps.Count == 0) return false;
+        PlanParser.Currency(parsed.Steps, description);
         plan.Steps = parsed.Steps;
         if (parsed.Name is { } name) plan.Name = name;
         plan.Summary = parsed.Summary ?? plan.Summary;

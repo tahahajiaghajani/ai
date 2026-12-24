@@ -279,6 +279,18 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
     }
 
     [Fact]
+    public async Task A_person_named_in_full_in_a_roles_words_is_that_person()
+    {
+        var (_, who) = await app.BankDesigner();
+        var r = await Resolve(who, new PlanActor { Text = "مدیر مالی حسین موسوی", Kind = ActorKinds.Role, Name = "مدیر مالی" });
+        Assert.Equal("user", S(r.Rule, "rule"));
+        Assert.Equal(B.People["حسین موسوی"].ToString(), S(r.Rule!["principals"]![0] as JsonObject, "id"));
+        // without the directory: the role
+        var (_, blind) = await app.BankDesigner(directory: false);
+        Assert.Equal("initiatorRole", S((await Resolve(blind, new PlanActor { Text = "مدیر مالی حسین موسوی", Kind = ActorKinds.Role, Name = "مدیر مالی" })).Rule, "rule"));
+    }
+
+    [Fact]
     public async Task A_person_nobody_has_is_a_question_and_a_role_named_as_a_person_is_found_as_the_role()
     {
         var (_, who) = await app.BankDesigner();

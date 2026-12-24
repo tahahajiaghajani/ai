@@ -113,4 +113,38 @@ public class PlanParserTests
         Assert.Equal(expected, a.Kind);
         Assert.Equal(levels, a.Levels);
     }
+
+    [Fact]
+    public void A_unit_head_named_as_a_role_and_the_requesting_unit()
+    {
+        var head = PlanParser.Actor(new JsonObject { ["text"] = "مدیر واحد", ["kind"] = "role", ["name"] = "مدیر واحد" })!;
+        Assert.Equal((ActorKinds.UnitManager, (string?)null), (head.Kind, head.Name));
+        var named = PlanParser.Actor(new JsonObject { ["text"] = "مدیر واحد حقوقی", ["kind"] = "role" })!;
+        Assert.Equal((ActorKinds.UnitManager, "حقوقی"), (named.Kind, named.Name));
+        Assert.Equal(ActorKinds.Initiator, PlanParser.Actor(new JsonObject { ["text"] = "واحد درخواست‌کننده", ["kind"] = "unit", ["name"] = "واحد درخواست‌کننده" })!.Kind);
+    }
+
+    [Fact]
+    public void A_decision_of_one_branch_puts_its_steps_in_the_main_path_under_its_condition()
+    {
+        var r = Parse("""
+            {"steps":[{"id":"s1","name":"ثبت","kind":"task","actor":{"text":"کارشناس","kind":"role"}},
+              {"id":"s2","name":"کمیته؟","kind":"decision","onlyIf":{"field":"برآورد قیمت","op":"gt","value":"200000000"},
+               "branches":[{"steps":[{"id":"s3","name":"بررسی کمیته","kind":"task","actor":{"text":"کارپردازان","kind":"group"}}]}]},
+              {"id":"s4","name":"پایان کار","kind":"task","actor":{"text":"مدیر مالی","kind":"role"}}]}
+            """);
+        Assert.Equal(["s1", "s3", "s4"], r.Steps.Select(s => s.Id));
+        Assert.Equal(("برآورد قیمت", "gt"), (r.Steps[1].OnlyIf!.Field, r.Steps[1].OnlyIf!.Op));
+    }
+
+    [Fact]
+    public void Tomans_the_model_left_out_come_back_from_the_description()
+    {
+        var steps = new List<PlanStep> { new() { Id = "s1", OnlyIf = new PlanCondition { Field = "برآورد قیمت", Op = "gt", Value = "200000000" } },
+            new() { Id = "s2", OnlyIf = new PlanCondition { Field = "مبلغ", Op = "gt", Value = "۵۰۰ میلیون ریال" } } };
+        PlanParser.Currency(steps, "اگر برآورد قیمت بیشتر از ۲۰۰ میلیون تومان باشد به کمیته می‌رود و اگر مبلغ بیش از ۵۰۰ میلیون ریال بود رئیس تأیید می‌کند.");
+        Assert.Equal("200000000 تومان", steps[0].OnlyIf!.Value);
+        Assert.Equal("۵۰۰ میلیون ریال", steps[1].OnlyIf!.Value);
+        Assert.Equal([2_000_000_000m / 10], PlanParser.TomanAmounts("بیش از دویست میلیون تومان"));
+    }
 }

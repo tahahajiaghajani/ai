@@ -81,6 +81,7 @@ public static partial class PlanParser
             result.Steps.Add(MainStep(o, ctx));
         }
         Remap(result.Steps, ctx.Ids);
+        LoneBranches(result);
         StartStep(result);
         Outcomes(result.Steps);
         if (ctx.Flattened) result.Notes.Add("شاخه‌های تودرتوی پاسخ هوش مصنوعی در یک سطح چیده شدند؛ شرط مراحل آن‌ها را بازبینی کنید.");
@@ -104,6 +105,67 @@ public static partial class PlanParser
                     a.Step = null;
                 }
         result.Notes.Add($"«{first.Name}» کار آغازکننده بود و در فرم آغاز پرونده آمد، نه به‌صورت مرحله.");
+    }
+
+    /// <summary>
+    /// A decision of one branch (its condition often written on the decision instead of the branch) is no choice: its steps
+    /// take its place, each happening only when that condition holds.
+    /// </summary>
+    private static void LoneBranches(StructureResult result)
+    {
+        for (var i = 0; i < result.Steps.Count; i++)
+        {
+            var d = result.Steps[i];
+            if (d.Kind != StepKinds.Decision || d.Branches.Count != 1 || d.Branches[0].Otherwise) continue;
+            var when = d.Branches[0].When ?? d.OnlyIf;
+            if (when is null || d.Branches[0].Steps.Count == 0) continue;
+            if (d.Branches[0].When is not null && d.OnlyIf is not null) when = new PlanCondition { All = [Plain(d.OnlyIf), Plain(d.Branches[0].When!)] };
+            foreach (var step in d.Branches[0].Steps)
+                step.OnlyIf = step.OnlyIf is null ? Copy(when) : new PlanCondition { All = [Plain(when), Plain(step.OnlyIf)] };
+            result.Steps.RemoveAt(i);
+            result.Steps.InsertRange(i, d.Branches[0].Steps);
+            i += d.Branches[0].Steps.Count - 1;
+            result.Notes.Add($"تصمیم «{d.Name}» یک مسیر داشت؛ مرحله‌های آن با همان شرط در مسیر اصلی آمدند.");
+        }
+    }
+
+    /// <summary>
+    /// «تومان» the model left out: an amount in a condition written without a currency that the description says in
+    /// tomans («بیشتر از ۲۰۰ میلیون تومان» → «200000000») gets it back, so an amount field compares rials.
+    /// </summary>
+    public static void Currency(List<PlanStep> steps, string description)
+    {
+        var tomans = TomanAmounts(description);
+        if (tomans.Count == 0) return;
+        void Fix(PlanCondition? c)
+        {
+            if (c is null) return;
+            foreach (var x in c.All.Concat(c.Any)) Fix(x);
+            if (string.IsNullOrWhiteSpace(c.Value) || ComposerText.Words(c.Value).Any(w => w is "ریال" or "تومان" or "تومن")) return;
+            if (Compile.PersianAmount.TryParse(c.Value, out var v) && !v.Toman && tomans.Contains(v.Value)) c.Value = c.Value.Trim() + " تومان";
+        }
+        foreach (var s in Flatten(steps))
+        {
+            Fix(s.OnlyIf);
+            foreach (var b in s.Branches) Fix(b.When);
+        }
+    }
+
+    /// <summary>The amounts the text says in tomans: the longest run of number words before each «تومان».</summary>
+    internal static HashSet<decimal> TomanAmounts(string text)
+    {
+        var words = ComposerText.Words(PersianText.ToLatinDigits(text.Replace('\u200C', ' ')));
+        var found = new HashSet<decimal>();
+        for (var i = 0; i < words.Length; i++)
+        {
+            if (words[i] is not ("تومان" or "تومن")) continue;
+            decimal? best = null;
+            for (var j = i - 1; j >= Math.Max(0, i - 8); j--)
+                if (Compile.PersianAmount.TryParse(string.Join(' ', words[j..i]), out var r)) best = r.Value;
+                else if (best is not null) break;
+            if (best is { } b) found.Add(b);
+        }
+        return found;
     }
 
     /// <summary>A condition on «outcome» or «نتیجه» as if it were information: the outcome of the nearest approval before it
@@ -331,8 +393,14 @@ public static partial class PlanParser
         };
         if (kind is ActorKinds.ManagerChain or ActorKinds.Skill)
             actor.Levels = Math.Clamp(Int(o["levels"]) ?? Int(o["level"]) ?? 1, 1, 5);
+        // «مدیر واحد» (of the initiator, or of a unit it names) given as a role
+        if (kind is ActorKinds.Person or ActorKinds.Role && UnitHead(name ?? text) is { } unitName)
+        {
+            actor.Kind = ActorKinds.UnitManager;
+            actor.Name = unitName.Length > 0 ? unitName : null;
+        }
         // «مدیر مستقیم» or «مدیر دو سطح بالاتر» given as a role: the initiator's managers
-        if (kind is ActorKinds.Person or ActorKinds.Role && (Managers(name) ?? Managers(text)) is { } chain)
+        if (actor.Kind is ActorKinds.Person or ActorKinds.Role && (Managers(name) ?? Managers(text)) is { } chain)
         {
             actor.Kind = chain == 1 ? ActorKinds.InitiatorManager : ActorKinds.ManagerChain;
             actor.Levels = chain == 1 ? null : chain;
@@ -340,13 +408,22 @@ public static partial class PlanParser
             actor.Unit = null;
         }
         // «متقاضی» given as a person or a role is whoever started the case
-        if (kind is ActorKinds.Person or ActorKinds.Role or ActorKinds.Group or ActorKinds.Unit && (IsApplicant(name) || IsApplicant(text)))
+        if (actor.Kind is ActorKinds.Person or ActorKinds.Role or ActorKinds.Group or ActorKinds.Unit && (IsApplicant(name) || IsApplicant(text)))
         {
             actor.Kind = ActorKinds.Initiator;
             actor.Name = null;
             actor.Unit = null;
         }
         return actor;
+    }
+
+    /// <summary>«مدیر واحد» / «رئیس واحد …»: the unit's name after it («» for the initiator's own unit); null otherwise.</summary>
+    public static string? UnitHead(string? words)
+    {
+        var w = ComposerText.Words(words);
+        if (w.Length < 2 || !(w[0] == ComposerText.Norm("مدیر") || w[0] == ComposerText.Norm("رئیس")) || w[1] != ComposerText.Norm("واحد")) return null;
+        var rest = w.Skip(2).Where(x => !Applicant.Contains(x) && x is not ("او" or "خود" or "مربوط" or "مربوطه")).ToList();
+        return string.Join(' ', rest);
     }
 
     /// <summary>How many levels above the initiator words like «مدیر مستقیم کارمند» (1) or «مدیر بالاتر (دو سطح بالاتر)» (2)
@@ -374,7 +451,7 @@ public static partial class PlanParser
 
     public static bool IsApplicant(string? words)
     {
-        var w = ComposerText.Words(words).SkipWhile(x => x is "خود" or "همان" or "شخص").ToArray();
+        var w = ComposerText.Words(words).SkipWhile(x => x is "خود" or "همان" or "شخص" || x == ComposerText.Norm("واحد")).ToArray();
         return w.Length > 0 && Applicant.Contains(string.Join(' ', w));
     }
 

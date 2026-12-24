@@ -262,6 +262,21 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
                 """, new { patterns = words.Select(w => "%" + Like(w) + "%").ToArray(), n }, ct)];
         }
 
+        /// <summary>The one active person whose whole name (two words at least) the words hold.</summary>
+        private async Task<UserRow?> NamedInFull(string words)
+        {
+            var t = ComposerText.Norm(words);
+            if (t.Split(' ').Length < 2) return null;
+            var rows = await db.Query<UserRow>("""
+                select u.id, u.display_name, u.title, ou.name as unit_name
+                from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
+                where u.deleted_at is null and u.status = 'active' and position(' ' in btrim(u.display_name)) > 0
+                  and (' ' || @t || ' ') like '% ' || core.fa_normalize(btrim(u.display_name)) || ' %'
+                limit 3
+                """, new { t }, ct);
+            return rows.Where(u => ComposerText.ContainsWords(t, u.DisplayName)).ToList() is [var one] ? one : null;
+        }
+
         private async Task<UserRow?> User(Guid id) => await db.One<UserRow>("""
             select u.id, u.display_name, u.title, ou.name as unit_name
             from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
@@ -380,6 +395,8 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
 
         private async Task<ActorResolution> RoleByName(string name, string? unit)
         {
+            // «مدیر مالی حسین موسوی»: a person named in full in the words is that person
+            if (Directory && await NamedInFull(Words) is { } named) return Person(named);
             var n = ComposerText.Name(name);
             var (roles, rest) = FindRole(n);
             if (roles.Count == 1) return await RoleRule(roles[0], !string.IsNullOrWhiteSpace(unit) ? unit : rest);
