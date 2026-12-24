@@ -158,11 +158,20 @@ public sealed class ComposerCatalog(Db db, AccessService access, FormStore forms
                 .OrderByDescending(g => g.Count()).ThenByDescending(g => g.Max(u => u.Form.Version)).ThenBy(g => g.Key.Key, StringComparer.Ordinal)
                 .First();
             var pick = best.OrderByDescending(u => u.Form.Version).ThenBy(u => u.Order).First();
+            // the strictest mark of the forms using this key: sensitive when any is, the whole value masked when any masks it so
+            var sameKey = uses.Where(u => u.Field.Key == pick.Field.Key).ToList();
+            var definition = (JsonObject)pick.Field.Definition.DeepClone();
+            if (sameKey.Any(u => u.Field.Sensitive))
+            {
+                definition["sensitive"] = true;
+                var masks = sameKey.Where(u => u.Field.Sensitive).Select(u => u.Field.Definition["mask"]?.ToString()).ToList();
+                definition["mask"] = masks.Contains("all") ? "all" : masks.FirstOrDefault(m => !string.IsNullOrEmpty(m)) ?? "last4";
+            }
             result.Add(new KnownField
             {
                 NormalizedLabel = PersianText.Normalize(pick.Field.Label),
-                Label = pick.Field.Label, Key = pick.Field.Key, Type = pick.Field.Type, Sensitive = uses.Any(u => u.Field.Sensitive && u.Field.Key == pick.Field.Key),
-                Definition = (JsonObject)pick.Field.Definition.DeepClone(),
+                Label = pick.Field.Label, Key = pick.Field.Key, Type = pick.Field.Type, Sensitive = sameKey.Any(u => u.Field.Sensitive),
+                Definition = definition,
                 Forms = [.. uses.Select(u => u.Form.Title).Distinct()],
                 Count = uses.Select(u => u.Form.Id).Distinct().Count(),
             });
@@ -209,7 +218,9 @@ public sealed class ComposerCatalog(Db db, AccessService access, FormStore forms
             list.Add(new CatalogProcess
             {
                 Id = p.Id, WorkspaceId = p.WorkspaceId, Key = p.Key, Name = p.Name, Description = p.Description, Status = p.Status,
-                CurrentVersion = p.CurrentVersion, Steps = StepNames(p.PublishedXml ?? p.DraftXml),
+                CurrentVersion = p.CurrentVersion,
+                // a draft nobody published is its designers' to read: someone who may only start the process gets the published steps
+                Steps = StepNames(p.PublishedXml ?? (perms.Has(Perm.BrowseStructure) ? p.DraftXml : null)),
                 CanDesign = perms.Has(Perm.DesignProcess), DraftChanged = draftChanged,
             });
         }

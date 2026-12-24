@@ -274,6 +274,12 @@ internal sealed partial class CompileRun
         }
         if (Canonical(label, pf.Existing, EffectiveType(label, type)) is { } known && Portable(known.Definition, known.Type) is { } def)
         {
+            // as sensitive as any form that has it, or as its name says («کد ملی»): a copy never loosens the mark
+            if (known.Sensitive || FormAi.Suggest(label).Sensitive)
+            {
+                def["sensitive"] = true;
+                if (def["mask"] is null) def["mask"] = "last4";
+            }
             var f = NewField(form, pf, Keyed(def, UniqueKey(known.Key), label, help), label);
             f.ReusedFromForm = known.Forms.FirstOrDefault() ?? "";
             f.ReusedFromKey = known.Key;

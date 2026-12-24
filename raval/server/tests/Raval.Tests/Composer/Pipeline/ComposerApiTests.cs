@@ -184,6 +184,37 @@ public class ComposerApiTests(ComposerTestApp app) : IClassFixture<ComposerTestA
     // ------------------------------------------------------------------------------------------ commit
 
     [DbFact]
+    public async Task A_commit_whose_workspace_is_archived_midway_still_takes_away_what_it_made_and_says_so()
+    {
+        app.Reset();
+        var d = await app.Designer();
+        var id = await Ready(d);
+        // the moment the commit makes its process, the workspace is archived: the draft cannot be saved, and neither the
+        // person's archiving of the process nor their deleting of the forms is allowed any more
+        var fn = "composer_archive_" + Guid.NewGuid().ToString("N")[..8];
+        await app.Db.Exec($"""
+            create function bpm.{fn}() returns trigger language plpgsql as $$
+            begin update core.workspaces set archived_at = now() where id = new.workspace_id; return new; end $$;
+            create trigger {fn} after insert on bpm.processes for each row when (new.workspace_id = '{d.Workspace}') execute function bpm.{fn}();
+            """);
+        try
+        {
+            var r = await d.Client.Commit(id);
+            Assert.Equal(409, r.Status);
+            Assert.Equal(WorkspaceGuard.Code, r.Body.Code());
+        }
+        finally
+        {
+            await app.Db.Exec($"drop trigger if exists {fn} on bpm.processes; drop function if exists bpm.{fn}();");
+        }
+        Assert.Equal(0, await app.Db.Scalar<int>("select count(*)::int from forms.forms where workspace_id = @w and deleted_at is null", new { w = d.Workspace }));
+        Assert.Equal(0, await app.Db.Scalar<int>("select count(*)::int from bpm.processes where workspace_id = @w and deleted_at is null", new { w = d.Workspace }));
+        var undone = (await app.Audit(id)).Single(a => a.Action == "composer.undone").Details!["removed"]!.AsArray();
+        Assert.Equal(2, undone.Count);
+        Assert.Equal(("ready", "done"), await app.Row(id));
+    }
+
+    [DbFact]
     public async Task Commit_creates_the_forms_published_and_a_process_whose_draft_is_the_composition()
     {
         app.Reset();

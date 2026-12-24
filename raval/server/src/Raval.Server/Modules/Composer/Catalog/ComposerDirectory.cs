@@ -406,8 +406,9 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             return (top, null);
         }
 
+        /// <summary>A role to choose; who holds it (nobody, one unit, many) only for someone who may browse the directory.</summary>
         private QuestionOption RoleOption(CatalogRole r) => new("role:" + r.Id, r.Name,
-            r.Holders == 0 ? "کسی این سمت را ندارد" : r.Units > 1 ? "در چند واحد" : "در یک واحد");
+            !Directory ? null : r.Holders == 0 ? "کسی این سمت را ندارد" : r.Units > 1 ? "در چند واحد" : "در یک واحد");
 
         private async Task<ActorResolution> RoleRule(CatalogRole role, string? where)
         {
@@ -447,7 +448,8 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
                 _issues.Add(new ComposerIssue(ComposerIssue.Info,
                     $"«{PersianText.Clean(where!)}» برای سمت «{role.Name}» واحد یا نوع واحد شناخته‌شده‌ای نیست؛ سمت بدون آن پیدا شد.", context.StepId));
             }
-            if (w.Length > 0 || role.Units > 1 || role.Holders == 0)
+            // without the directory the holders are not the person's to know: the nearest holder above the initiator
+            if (w.Length > 0 || role.Units > 1 || role.Holders == 0 || !Directory)
             {
                 NoHolder(role);
                 var rule = new JsonObject { ["rule"] = "initiatorRole", ["roleId"] = roleId, ["roleName"] = role.Name };
@@ -471,7 +473,7 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
 
         private void NoHolder(CatalogRole role)
         {
-            if (role.Holders == 0)
+            if (role.Holders == 0 && Directory)
                 _issues.Add(new ComposerIssue(ComposerIssue.Warning, $"کسی این سمت را ندارد: «{role.Name}»؛ تا کسی آن را نگیرد این مرحله کارتابلی ندارد.", context.StepId));
         }
 
@@ -538,7 +540,7 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
 
         private ActorResolution NoDirectory(string what) => Ask(
             $"«{Words}» ({what}) را نمی‌توان پیدا کرد: جستجوی کاربران، گروه‌ها و واحدها برای شما باز نیست. انجام‌دهنده را از گزینه‌ها برگزینید یا بعداً در طراح فرایند تعیین کنید.",
-            [.. Catalog.Roles.Where(r => r.Holders > 0).Select(r => (r, s: ComposerText.Similarity(r.Name, LookupName))).OrderByDescending(x => x.s)
+            [.. Catalog.Roles.Select(r => (r, s: ComposerText.Similarity(r.Name, LookupName))).OrderByDescending(x => x.s)
                 .Take(MaxOptions - 2).Select(x => RoleOption(x.r)),
              new QuestionOption("initiatorManager", "مدیر مستقیم آغازکننده"), new QuestionOption("initiator", InitiatorText)],
             allowText: false);
@@ -617,7 +619,7 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             """, ct: ct);
         foreach (var r in roles)
             if (Mention(text, r.Name) is var s and > 0)
-                found.Add((new DirectoryHint("role", r.Name, r.Holders == 0 ? "کسی ندارد" : r.Units > 1 ? "در چند واحد" : "در یک واحد"), s + 0.02));
+                found.Add((new DirectoryHint("role", r.Name, !directory ? null : r.Holders == 0 ? "کسی ندارد" : r.Units > 1 ? "در چند واحد" : "در یک واحد"), s + 0.02));
         foreach (var s in await db.Query<NamedRow>("select id, name, category as detail from iam.skills where deleted_at is null", ct: ct))
             if (Mention(text, s.Name) is var sc and > 0) found.Add((new DirectoryHint("skill", s.Name), sc));
         foreach (var k in await db.Query<string>("select distinct kind from iam.org_units where deleted_at is null and kind is not null", ct: ct))

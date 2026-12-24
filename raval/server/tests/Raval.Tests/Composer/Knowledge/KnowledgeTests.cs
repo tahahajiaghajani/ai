@@ -188,6 +188,49 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         Assert.Equal("branch", S(a.Rule, "unitKind"));
     }
 
+    [Fact]
+    public async Task Without_the_directory_who_holds_a_role_is_not_told()
+    {
+        var (_, who) = await app.BankDesigner(directory: false);
+        // a role held in one unit only: no unit id in the rule, no «در یک واحد»
+        var legal = await Resolve(who, new PlanActor { Text = "کارشناس حقوقی", Kind = ActorKinds.Role, Name = "کارشناس حقوقی" });
+        Assert.Equal("initiatorRole", S(legal.Rule, "rule"));
+        Assert.DoesNotContain(B.Units["اداره حقوقی"].ToString(), legal.Rule!.ToJsonString());
+        // a role nobody holds: no warning saying so
+        var nobody = await Resolve(who, new PlanActor { Text = "بازرس", Kind = ActorKinds.Role, Name = "بازرس" });
+        Assert.DoesNotContain(nobody.Issues, i => i.Message.Contains("کسی این سمت را ندارد"));
+        // options name roles without their holders, hints too
+        var q = await Resolve(who, new PlanActor { Text = "کارشناس اعتباری", Kind = ActorKinds.Role, Name = "کارشناس اعتباری ارشد" });
+        Assert.All(q.Question!.Options, o => Assert.Null(o.Detail));
+        var hints = await app.Knowledge((_, d) => d.Hints(who, "بازرس و رئیس شعبه", 10));
+        Assert.All(hints.Where(h => h.Kind == "role"), h => Assert.Null(h.Detail));
+        Assert.DoesNotContain("در چند واحد", CatalogHints.ForStructure(await Snapshot(who), hints, "رئیس شعبه", 2000));
+    }
+
+    [Fact]
+    public void A_known_field_is_as_sensitive_as_the_strictest_form_using_its_key()
+    {
+        static CatalogForm Form(string title, int version, bool sensitive, string? mask) => new()
+        {
+            Id = Guid.NewGuid(), Key = title, Title = title, Version = version,
+            Fields =
+            [
+                new CatalogField
+                {
+                    Key = "nationalCode", Label = "کد ملی", Type = "nationalCode", Sensitive = sensitive,
+                    Definition = sensitive
+                        ? new JsonObject { ["key"] = "nationalCode", ["label"] = "کد ملی", ["type"] = "nationalCode", ["sensitive"] = true, ["mask"] = mask }
+                        : new JsonObject { ["key"] = "nationalCode", ["label"] = "کد ملی", ["type"] = "nationalCode" },
+                },
+            ],
+        };
+        // the newest form does not mark it; an older one masks it whole
+        var known = Assert.Single(ComposerCatalog.KnownFields([Form("الف", 5, false, null), Form("ب", 2, true, "all"), Form("پ", 3, true, "last4")]));
+        Assert.True(known.Sensitive);
+        Assert.True(known.Definition["sensitive"]!.GetValue<bool>());
+        Assert.Equal("all", known.Definition["mask"]!.GetValue<string>());
+    }
+
     // ================================================================== people
 
     [Fact]

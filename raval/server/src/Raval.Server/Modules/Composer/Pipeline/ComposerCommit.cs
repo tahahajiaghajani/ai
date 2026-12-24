@@ -61,6 +61,7 @@ public sealed partial class ComposerCommit(Db db, ComposerStore store, ComposerS
         var created = new List<Guid>();
         Guid? createdProcess = null;
         string? earlierDraft = null;
+        string? writtenDraft = null;
         Composition? fresh = null;
         try
         {
@@ -108,6 +109,7 @@ public sealed partial class ComposerCommit(Db db, ComposerStore store, ComposerS
                 processId = target.Id;
                 lint = await processes.SaveDraft(who, processId, composition.Xml, ct);
                 earlierDraft = now.DraftXml ?? BpmnWriter.Empty(now.Key, now.Name);
+                writtenDraft = composition.Xml;
             }
 
             // 5–6. audited and recorded together
@@ -138,7 +140,7 @@ public sealed partial class ComposerCommit(Db db, ComposerStore store, ComposerS
             // what this commit made is undone whatever stopped it (also a request the person left): nothing half-made stays
             if (e is ApiException) log.LogInformation("composer: commit of {Id} refused: {Message}", row.Id, e.Message);
             else log.LogWarning(e, "composer: commit of {Id} failed; what it made is undone", row.Id);
-            await Undo(who, createdProcess, target, earlierDraft, created);
+            await Undo(who, createdProcess, target, earlierDraft, writtenDraft, created, row.WorkspaceId, row.Id);
             var status = fresh is { HasOpenQuestions: true } ? CompositionStatus.Questions : CompositionStatus.Ready;
             if (await store.ReleaseCommit(row.Id, status, fresh is null ? null : ComposerJson.ToNode(fresh), CancellationToken.None) > 0
                 && status != row.Status)
@@ -275,25 +277,66 @@ public sealed partial class ComposerCommit(Db db, ComposerStore store, ComposerS
 
     /// <summary>
     /// Undoes what a commit made before it failed, newest first, through the same services (each audits its own step): the
-    /// new process archived, an existing process's draft written back, the new forms deleted (soft). Never cancelled: the
-    /// request may be gone, the undo must still happen. What cannot be undone is logged for the operator.
+    /// new process archived, the new forms deleted (soft). When a service refuses — the workspace archived or the person's
+    /// right taken away in the middle of the commit — this commit's own rows are still taken away (they never existed
+    /// before it), audited «composer.undone». An existing process's draft is written back only while it is still the
+    /// composition's (nobody saved it since). Never cancelled: the request may be gone, the undo must still happen.
     /// </summary>
-    private async Task Undo(UserContext who, Guid? createdProcess, ProcessRow? target, string? earlierDraft, List<Guid> createdForms)
+    private async Task Undo(UserContext who, Guid? createdProcess, ProcessRow? target, string? earlierDraft, string? writtenDraft, List<Guid> createdForms,
+        Guid workspaceId, Guid compositionId)
     {
+        var forced = new List<object>();
         if (createdProcess is { } pid)
         {
             try { await processes.Archive(who, pid, CancellationToken.None); }
-            catch (Exception e) { log.LogError(e, "composer: the process {Process} of a failed commit was not removed", pid); }
+            catch (Exception e)
+            {
+                log.LogWarning(e, "composer: the process {Process} of a failed commit is removed without the person's rights", pid);
+                if (await Force("update bpm.processes set deleted_at = now(), status = 'archived', updated_at = now() where id = @id and deleted_at is null", pid))
+                    forced.Add(new { process = pid });
+            }
         }
-        if (target is not null && earlierDraft is not null)
+        if (target is not null && earlierDraft is not null && writtenDraft is not null)
         {
-            try { await processes.SaveDraft(who, target.Id, earlierDraft, CancellationToken.None); }
-            catch (Exception e) { log.LogError(e, "composer: the draft of process {Process} was not put back after a failed commit", target.Id); }
+            // compare and swap: a designer who saved the draft after the commit wrote it keeps their work
+            var restored = await Force("""
+                update bpm.processes set draft_xml = @earlier, draft_updated_at = now(), draft_updated_by = @by, updated_at = now()
+                where id = @id and draft_xml = @written
+                """, target.Id, new { earlier = earlierDraft, written = writtenDraft, by = who.Id });
+            await Audited(who, "composer.draft_restored", compositionId, new { compositionId, processId = target.Id, restored }, workspaceId);
         }
         foreach (var formId in Enumerable.Reverse(createdForms))
         {
             try { await forms.Delete(who, formId, CancellationToken.None); }
-            catch (Exception e) { log.LogError(e, "composer: the form {Form} of a failed commit was not removed", formId); }
+            catch (Exception e)
+            {
+                log.LogWarning(e, "composer: the form {Form} of a failed commit is removed without the person's rights", formId);
+                if (await Force("update forms.forms set deleted_at = now(), status = 'archived', updated_at = now() where id = @id and deleted_at is null", formId))
+                    forced.Add(new { form = formId });
+            }
         }
+        if (forced.Count > 0) await Audited(who, "composer.undone", compositionId, new { compositionId, removed = forced }, workspaceId);
+    }
+
+    /// <summary>A compensating write of the undo, outside the person's rights; false when it changed nothing or failed (logged).</summary>
+    private async Task<bool> Force(string sql, Guid id, object? args = null)
+    {
+        try
+        {
+            var p = new Dapper.DynamicParameters(args);
+            p.Add("id", id);
+            return await db.Exec(sql, p, CancellationToken.None) > 0;
+        }
+        catch (Exception e)
+        {
+            log.LogError(e, "composer: the undo of a failed commit could not change {Id}", id);
+            return false;
+        }
+    }
+
+    private async Task Audited(UserContext who, string action, Guid compositionId, object details, Guid workspaceId)
+    {
+        try { await audit.Write(who, action, "composition", compositionId.ToString(), details, workspaceId, ct: CancellationToken.None); }
+        catch (Exception e) { log.LogError(e, "composer: {Action} of {Id} was not audited", action, compositionId); }
     }
 }

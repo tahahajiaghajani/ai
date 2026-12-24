@@ -39,7 +39,8 @@ public static class CatalogHints
         if (catalog.UnitKinds.Count > 0)
             lines.Add(("انواع واحد: " + string.Join("، ", catalog.UnitKinds.Select(ComposerDirectory.KindLabel).Distinct()), 5));
         foreach (var r in catalog.Roles)
-            lines.Add(($"سمت: {r.Name} ({(r.Holders == 0 ? "کسی ندارد" : r.Units > 1 ? "در چند واحد" : "در یک واحد")})", Relevance(text, r.Name)));
+            lines.Add((catalog.CanViewDirectory ? $"سمت: {r.Name} ({(r.Holders == 0 ? "کسی ندارد" : r.Units > 1 ? "در چند واحد" : "در یک واحد")})" : $"سمت: {r.Name}",
+                Relevance(text, r.Name)));
         foreach (var s in catalog.Skills) lines.Add(($"مهارت: {s.Name}", Relevance(text, s.Name) - 0.05));
         foreach (var d in catalog.Decisions) lines.Add(($"جدول تصمیم: {d.Name}", Relevance(text, d.Name) + 0.1));
         foreach (var c in catalog.Connections) lines.Add(($"سرویس: {(string.IsNullOrWhiteSpace(c.Name) ? c.Key : c.Name)}", Relevance(text, c.Name) - 0.05));

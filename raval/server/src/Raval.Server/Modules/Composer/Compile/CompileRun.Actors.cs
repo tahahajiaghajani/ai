@@ -276,7 +276,9 @@ internal sealed partial class CompileRun
             if (!IsSystemActor(e.To))
             {
                 var resolution = await Resolve(e.To!, s.Id + ".escalation", s);
-                if (resolution.Rule is { } to) level["to"] = to.DeepClone();
+                if (resolution.Rule is { } to && Rule(to) == "sameAs" && s.Before.All(b => !b.Person || b.NodeId != (to["nodeId"] is JsonValue nv && nv.TryGetValue<string>(out var nid) ? nid : null)))
+                    Warning($"پیگیری «{s.Name}» به انجام‌دهندهٔ مرحله‌ای سپرده شده که پیش از آن انجام نمی‌شود؛ به مدیر انجام‌دهنده می‌رسد.", s.Id);
+                else if (resolution.Rule is { } to2) level["to"] = to2.DeepClone();
                 else Warning($"«{PersianText.Clean(e.To!.Text)}» برای پیگیری «{s.Name}» پیدا نشد؛ به مدیر انجام‌دهنده می‌رسد.", s.Id);
             }
             s.Escalations = [level];
