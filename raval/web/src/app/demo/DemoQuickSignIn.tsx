@@ -61,13 +61,18 @@ export function DemoQuickSignIn({ onDone }: { onDone: () => void }) {
             onClick={() => signIn(a)}
             style={{ height: "auto", padding: "8px 10px", justifyContent: "flex-start", alignItems: "flex-start", gap: 8, textAlign: "start", whiteSpace: "normal" }}
           >
-            <Avatar size={32} style={{ background: a.color, flex: "none" }}>
-              {initials(a.displayName)}
-            </Avatar>
+            {/* the tags under the whole card, not beside the avatar: a person's three workspaces fit on one line */}
             <span style={{ display: "block", minWidth: 0, flex: 1 }}>
-              <span className="demo-account-name" style={{ ...line, fontWeight: 600 }}>{a.displayName}</span>
-              {a.title && <span className="muted" style={{ ...line, fontSize: 12 }}>{a.title}</span>}
-              {a.unit && <span className="muted" style={{ ...line, fontSize: 12 }}>{a.unit}</span>}
+              <span style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+                <Avatar size={32} style={{ background: a.color, flex: "none" }}>
+                  {initials(a.displayName)}
+                </Avatar>
+                <span style={{ display: "block", minWidth: 0, flex: 1 }}>
+                  <span className="demo-account-name" style={{ ...line, fontWeight: 600 }}>{a.displayName}</span>
+                  {a.title && <span className="muted" style={{ ...line, fontSize: 12 }}>{a.title}</span>}
+                  {a.unit && <span className="muted" style={{ ...line, fontSize: 12 }}>{a.unit}</span>}
+                </span>
+              </span>
               <WorkspaceTags account={a} workspaces={workspaces} />
             </span>
           </Button>

@@ -17,6 +17,7 @@ const demo: DemoInfo = {
   accounts: [
     account("u-ceo", "کامران رستگار", { title: "مدیرعامل", unit: "بانک نمونه", hints: ["منابع انسانی", "مدیریت پروژه"] }),
     account("u-admin", "مدیر سامانه", { admin: true, unit: "بانک نمونه" }),
+    account("u-it", "سارا امینی", { admin: true, title: "راهبر فناوری", unit: "بانک نمونه" }),
     account("u-hr", "رضا کریمی", { title: "رئیس امور کارکنان", unit: "ادارهٔ امور کارکنان", hints: ["منابع انسانی", "اسناد"], roles: ["کارشناس منابع انسانی"] }),
     account("u-pm", "زهرا موسوی", { title: "مدیر پروژه", unit: "دفتر پروژه‌ها", hints: ["مدیریت پروژه"] }),
   ],
@@ -57,14 +58,16 @@ describe("the quick sign-in of demo mode", () => {
     expect(page.div.textContent).not.toContain("نسخهٔ نمایشی —");
 
     // everyone once, as the server ordered them; no groups
-    expect(names(page.div)).toEqual(["کامران رستگار", "مدیر سامانه", "رضا کریمی", "زهرا موسوی"]);
+    expect(names(page.div)).toEqual(["کامران رستگار", "مدیر سامانه", "سارا امینی", "رضا کریمی", "زهرا موسوی"]);
     expect(page.div.querySelector("[role=group]")).toBeNull();
     const hr = cards(page.div, "رضا کریمی")[0];
     expect(hr.textContent).toContain("رئیس امور کارکنان");
     expect(hr.textContent).toContain("ادارهٔ امور کارکنان");
     expect(hr.getAttribute("title")).toBe("کارشناس منابع انسانی");
     expect(tags(hr)).toEqual(["منابع انسانی", "اسناد"]);
-    expect(tags(cards(page.div, "مدیر سامانه")[0])).toEqual(["مدیر سامانه"]);
+    // a system administrator is tagged so, unless the name says it already
+    expect(tags(cards(page.div, "سارا امینی")[0])).toEqual(["مدیر سامانه"]);
+    expect(tags(cards(page.div, "مدیر سامانه")[0])).toEqual([]);
     // a workspace's tag keeps its colour on every card
     const colour = (card: Element, text: string) => [...card.querySelectorAll(".demo-workspace-tags .ant-tag")].find((t) => t.textContent === text)!.className;
     expect(colour(hr, "منابع انسانی")).toBe(colour(cards(page.div, "کامران رستگار")[0], "منابع انسانی"));
@@ -79,7 +82,7 @@ describe("the quick sign-in of demo mode", () => {
     await click(chip(page.div, "اسناد"));
     expect(names(page.div)).toEqual(["رضا کریمی"]);
     await click(chip(page.div, "اسناد"));
-    expect(names(page.div)).toHaveLength(4);
+    expect(names(page.div)).toHaveLength(5);
     expect(chip(page.div, "همه").getAttribute("aria-checked")).toBe("true");
     await click(chip(page.div, "مدیریت پروژه"));
 

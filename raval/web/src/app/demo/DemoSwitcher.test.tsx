@@ -68,7 +68,8 @@ describe("switching between demo accounts", () => {
     expect(names()).toEqual(["رضا کریمی", "علی رئیسی", "زهرا موسوی"]);
     expect(document.querySelector(".demo-switcher [role=group]")).toBeNull();
     expect(rows("علی رئیسی")[0].textContent).toContain("مسئول بایگانی · ادارهٔ اسناد");
-    expect([...rows("زهرا موسوی")[0].querySelectorAll(".demo-workspace-tags .ant-tag")].map((t) => t.textContent)).toEqual(["مدیریت پروژه", "اسناد"]);
+    // her workspaces in the chips' order
+    expect([...rows("زهرا موسوی")[0].querySelectorAll(".demo-workspace-tags .ant-tag")].map((t) => t.textContent)).toEqual(["اسناد", "مدیریت پروژه"]);
     // the current person is marked and cannot be chosen
     expect(rows("رضا کریمی")[0].textContent).toContain("شما");
     expect(rows("رضا کریمی")[0].disabled).toBe(true);
