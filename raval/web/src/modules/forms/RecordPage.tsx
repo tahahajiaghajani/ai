@@ -11,6 +11,7 @@ import { PrintMenu } from "./print/PrintMenu";
 import { PageHeader } from "@/components/PageHeader";
 import { AccessDenied, RequestAccessButton, refusedSecurable } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { PermissionsButton } from "@/components/PermissionsButton";
 import { NotFound } from "@/components/NotFound";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
 import { useFormContext } from "@/components/forms/context";
@@ -171,7 +172,7 @@ export function RecordPage() {
                   <Button icon={<PrinterOutlined />}>چاپ</Button>
                 </PrintMenu>
               )}
-              {(p.share || p.managePermissions) && !deleted && <Button icon={<LockOutlined />} onClick={openPermissions}>دسترسی‌ها</Button>}
+              {(p.share || p.managePermissions) && !deleted && <PermissionsButton item="record" onClick={openPermissions} />}
               {!p.managePermissions && !deleted && <RequestAccessButton securableId={r.securableId ?? v.form.securableId} compact />}
               {p.delete && (
                 <Popconfirm title="این رکورد حذف شود؟ (از سطل بازیافت برمی‌گردد)" onConfirm={async () => {

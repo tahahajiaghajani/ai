@@ -1,8 +1,10 @@
 using System.Text.Json;
+using Microsoft.Extensions.Hosting.WindowsServices;
 using Raval.App;
 using Raval.Core.Data;
 using Raval.Core.Resources;
 using Raval.Core.Security;
+using Raval.Modules.Admin;
 
 namespace Raval;
 
@@ -17,7 +19,7 @@ namespace Raval;
 ///   raval audit-head | audit-verify   sign the audit chain head into a file / check the database against it (Core/Audit)
 ///   raval version
 ///   raval db-service              internal: the Windows service RavalDB (PostgreSQL in a job object, App/Cli)
-/// Installation commands (setup, uninstall, backup, restore, key, status, models, hw) live in App/Cli.
+/// Installation commands (setup, uninstall, backup, restore, export, demo-package, key, status, models, hw) live in App/Cli.
 /// </summary>
 public static class Program
 {
@@ -34,9 +36,14 @@ public static class Program
                 case "serve":
                 {
                     var options = RavalConfig.Load(Cli.Option(rest, "--data-dir"));
+                    // a restore waiting (Modules/Admin/StagedRestore.cs): a Windows service answers the service manager
+                    // first, restores, and is started again by its recovery actions; elsewhere ServerHost.Build applies it
+                    if (OperatingSystem.IsWindows() && WindowsServiceHelpers.IsWindowsService() && StagedRestore.HasPending(options))
+                        return StagedRestore.RunAsWindowsService(options);
                     var app = ServerHost.Build(rest, options);
                     await app.RunAsync();
-                    return 0;
+                    // a stop the server asked for itself (a restore from a file) ends with its code
+                    return ServerRestart.RequestedExitCode ?? 0;
                 }
                 case "version":
                     Console.WriteLine($"{AppInfo.NameEn} {AppInfo.Version}");

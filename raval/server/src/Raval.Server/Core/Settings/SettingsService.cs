@@ -509,6 +509,7 @@ public sealed class BackupSettings : IValidatedSettings
         var errors = new Dictionary<string, string[]>();
         if (!SettingsRules.IsClockTime(At)) SettingsRules.Add(errors, "at", "ساعت پشتیبان‌گیری را به شکل ۰۲:۰۰ (ساعت:دقیقه) بنویسید.");
         SettingsRules.Range(errors, "keepDays", KeepDays, 1, 3650, "نگهداری پشتیبان‌ها", "روز");
+        SettingsRules.Range(errors, "maxImportGb", MaxImportGb, 1, 10240, "بیشترین اندازهٔ فایل بازگردانی", "گیگابایت");
         if (!string.IsNullOrWhiteSpace(Path) && !System.IO.Path.IsPathFullyQualified(Path.Trim()))
             SettingsRules.Add(errors, "path", @"پوشهٔ پشتیبان باید مسیر کامل باشد (مثل D:\RavalBackups یا \\nas\backups).");
         return errors;
@@ -518,6 +519,8 @@ public sealed class BackupSettings : IValidatedSettings
     public string At { get; set; } = "02:00";
     public int KeepDays { get; set; } = 14;
     public string? Path { get; set; }
+    /// <summary>The largest package (.ravbak) «بازگردانی از فایل» takes, in GB: the upload streams to disk and stops there.</summary>
+    public int MaxImportGb { get; set; } = 50;
 }
 
 [SettingsSection("retention", Perm.ManageDataRetention)]

@@ -6,11 +6,13 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
 import type { Workspace } from "@/app/modules";
 import { PageHeader } from "@/components/PageHeader";
+import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { PermissionsButton } from "@/components/PermissionsButton";
 import { STATUS_LABELS } from "@/components/forms/schema";
 import { WithCode } from "@/components/forms/Bidi";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
-import { can, type FormSummary } from "./api";
+import { can, conditionFields, useFormFields, type FormSummary } from "./api";
 
 interface Mine {
   forms: FormSummary[];
@@ -121,6 +123,7 @@ export function WorkspaceForms({ ws }: { ws: Workspace }) {
   const qc = useQueryClient();
   const forms = useQuery({ queryKey: ["forms", ws.id], queryFn: () => api.get<FormSummary[]>("/forms", { workspaceId: ws.id }) });
   const [creating, setCreating] = useState(false);
+  const [perm, setPerm] = useState<FormSummary | null>(null);
   // nothing new in an archived workspace (each form's own actions follow its workspaceArchived: `can`)
   const designer = !ws.archivedAt && ws.permissions.includes("manage_lists");
   return (
@@ -154,21 +157,29 @@ export function WorkspaceForms({ ws }: { ws: Workspace }) {
           },
           {
             title: "",
-            width: 260,
+            width: 360,
             render: (_, f) => (
-              <Space>
+              <Space wrap size={[8, 4]}>
                 {f.currentVersion && can(f, "add") && <Button size="small" onClick={() => nav(`/forms/${f.key}/new`)}>ثبت</Button>}
                 {f.currentVersion && <Button size="small" onClick={() => nav(`/forms/${f.id}/records`)}>رکوردها</Button>}
                 {can(f, "manage_lists") && <Button size="small" icon={<EditOutlined />} onClick={() => nav(`/forms/${f.id}/design`)}>طراحی</Button>}
+                {(can(f, "manage_permissions") || can(f, "share")) && <PermissionsButton item={f.kind === "list" ? "list" : "form"} size="small" onClick={() => setPerm(f)} />}
               </Space>
             ),
           },
         ]}
       />
+      {perm && <FormPermissions form={perm} onClose={() => setPerm(null)} />}
       <NewFormModal open={creating} onClose={() => setCreating(false)} workspaceId={ws.id}
         onCreated={async (id) => { setCreating(false); await qc.invalidateQueries({ queryKey: ["forms", ws.id] }); nav(`/forms/${id}/design`); }} />
     </>
   );
+}
+
+/** A form's permissions from the list, with its fields for row filters (as on its records page). */
+function FormPermissions({ form, onClose }: { form: FormSummary; onClose: () => void }) {
+  const fields = useFormFields(form.id);
+  return <PermissionsPanel securableId={form.securableId} open onClose={onClose} title={`دسترسی‌های «${form.title}»`} rowFields={conditionFields(fields.data, false)} />;
 }
 
 const slug = (s: string) =>

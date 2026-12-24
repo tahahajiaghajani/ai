@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using Dapper;
 using Npgsql;
 using Raval.Core.Data;
+using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Resources;
 using Raval.Core.Seed;
@@ -157,6 +158,28 @@ internal static class Backups
             ? beside : null;
     }
 
+    /// <summary>The key the backup's stored secrets were encrypted with (<see cref="RestoreKeys"/>) replaces raval.json's;
+    /// the certificate and superuser passwords of raval.json are re-encrypted with it (`raval restore` and the restore of a
+    /// package the server applies at its start, <see cref="StagedRestore"/>).</summary>
+    public static RavalOptions AdoptKey(RavalOptions current, string key, InstallLog log)
+    {
+        var (file, raw) = ConfigMerge.ReadExisting(current.ConfigFile);
+        if (file is null || key == file.Security.MasterKey) return current;
+        var certPassword = ConfigMerge.Reveal(file, file.Server.CertificatePassword);
+        var adminPassword = ConfigMerge.Reveal(file, file.Db.AdminPassword);
+        file.Security.MasterKey = key;
+        var protector = new SecretProtector(file);
+        file.Server.CertificatePassword = string.IsNullOrEmpty(certPassword) ? file.Server.CertificatePassword : protector.Protect(certPassword);
+        file.Db.AdminPassword = string.IsNullOrEmpty(adminPassword) ? file.Db.AdminPassword : protector.Protect(adminPassword);
+        file.DataDir = current.DataDir;
+        file.ConfigFile = current.ConfigFile;
+        File.Copy(current.ConfigFile, current.ConfigFile + ".before-restore", overwrite: true);
+        ConfigMerge.Write(file, raw);
+        log.Info($"master key {MasterKeyEscrow.KeyIdOf(key)} adopted (the secrets stored in the database stay readable); the previous raval.json was kept as " +
+                 "raval.json.before-restore");
+        return RavalConfig.Load(current.DataDir);
+    }
+
     /// <summary>
     /// Up to five secrets stored in a restored database (settings, two-step sign-in, AI providers) and how many of them
     /// open with <paramref name="masterKey"/>: a restore says whether the key now in raval.json reads what the backup
@@ -302,13 +325,19 @@ internal static class BackupCommand
 internal static class RestoreCommand
 {
     public const string Usage = """
-        raval restore <backup-folder | file.dump> [--yes] [--key-file FILE [--passphrase-file FILE]] [--keep-key] [--no-blobs]
-                      [--data-dir DIR] [--pg-bin DIR]
+        raval restore <backup-folder | file.dump | file.ravbak> [--yes] [--key-file FILE [--passphrase-file FILE]] [--keep-key]
+                      [--no-blobs] [--data-dir DIR] [--pg-bin DIR]
           Replaces the database with the backup (everything written since is lost), copies the backup's missing
-          attachment files and applies this version's migrations. The secrets stored in the database open only with the
-          master key the backup was written with (its manifest names it): a backup of this server's key keeps it; on other
-          hardware give that key's escrow with --key-file (written by `raval key export`; the passphrase is asked, or the
-          first line of --passphrase-file) and it is adopted. Without it the restore is refused before anything is
+          attachment files and applies this version's migrations. A package (.ravbak, written by `raval export`, `raval
+          demo-package` or the «خروجی کامل» of the Operations page) is restored as the server restores one uploaded on
+          that page: into <db>__restore as the application's account (refused when that account is a superuser or reaches
+          the server's programs or files: give raval.json an account without those and db.adminUsername), keeping only the
+          kinds of objects Raval makes, without the jobs and sessions it was written with, then swapped with the database
+          in use, which is kept as <db>__before_restore_<time>; a refused package changes nothing (<data>\restore\last.json,
+          <data>\logs\restore-<time>.log; --no-blobs is for backup folders). The secrets stored in the database open only
+          with the master key the backup was written with (its manifest names it): a backup of this server's key keeps it;
+          on other hardware give that key's escrow with --key-file (written by `raval key export`; the passphrase is asked,
+          or the first line of --passphrase-file) and it is adopted. Without it the restore is refused before anything is
           replaced, unless --keep-key (the stored secrets must then be entered again).
         """;
 
@@ -317,6 +346,195 @@ internal static class RestoreCommand
         if (Cli.Flag(args, "--help")) { Console.WriteLine(Usage); return 0; }
         var source = args.FirstOrDefault(a => !a.StartsWith('-') && !IsOptionValue(args, a));
         if (source is null) { Console.Error.WriteLine(Usage); return 2; }
+        if (!source.EndsWith(BackupPackage.Extension, StringComparison.OrdinalIgnoreCase) || !File.Exists(source)) return await Restore(args, source);
+        return await RestorePackage(args, Path.GetFullPath(source));
+    }
+
+    /// <summary>
+    /// A package is restored as the server's start restores one asked for on the Operations page (<see cref="StagedRestore"/>):
+    /// put among the uploads with a request, then applied here, with the service stopped — into <c>&lt;db&gt;__restore</c> as
+    /// the application's account (never one that reaches past its database), only the kinds of objects Raval makes, the
+    /// catalog checked, the jobs and sessions it was written with stopped, then swapped with the live database, which is
+    /// kept beside it. A refused package changes nothing.
+    /// </summary>
+    private static async Task<int> RestorePackage(string[] args, string file)
+    {
+        var names = InstallNames.Current;
+        var dataDir = InstallPaths.ResolveDataDir(args, names);
+        var o = RavalConfig.Load(dataDir);
+        if (!File.Exists(o.ConfigFile)) { Console.Error.WriteLine($"error: {o.ConfigFile} not found (is Raval installed? give --data-dir)"); return 1; }
+        if (Cli.Option(args, "--pg-bin") is { Length: > 0 } bin) o.Db.PgBinDir = InstallPaths.Normalize(bin);
+        PackageManifest manifest;
+        try { manifest = BackupPackage.Inspect(file); }
+        catch (ApiException e) { Console.Error.WriteLine($"error: {file}: {e.Message}"); return 2; }
+        catch (IOException e) { Console.Error.WriteLine($"error: {file}: {e.Message}"); return 1; }
+        if (StagedRestore.Newer(manifest.Version))
+        {
+            Console.Error.WriteLine($"error: the package comes from version {manifest.Version}, newer than this one ({AppInfo.Version}): install that version first. Nothing was changed.");
+            return 2;
+        }
+        if (StagedRestore.HasPending(o))
+        {
+            Console.Error.WriteLine($"error: a restore waits for the server's next start ({StagedRestore.Folder(o)}): start Raval to apply it first. Nothing was changed.");
+            return 2;
+        }
+
+        // the master key, decided before anything is replaced
+        var escrow = ReadEscrow(args, out var escrowError);
+        if (escrowError is not null) { Console.Error.WriteLine(escrowError); return 2; }
+        var decided = RestoreKeys.Decide(o.Security.MasterKey, manifest.KeyId, escrow?.MasterKey, null, Cli.Flag(args, "--keep-key"));
+        if (decided.Refusal is not null) { Console.Error.WriteLine($"error: {decided.Refusal}. Nothing was changed."); return 2; }
+        if (!Confirmed(args, $"This replaces the database '{o.Db.Database}' with the package {file}. Everything written since it was made is lost.")) return 2;
+
+        using var log = Backups.OpenLog(dataDir, "restore", $"raval restore {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}");
+        var service = new AppServiceHold(names, log);
+        string? staged = null;
+        var id = Uuid7.New();
+        try
+        {
+            if (OperatingSystem.IsWindows() && !WinMachine.IsElevated()) throw new SetupException("run `raval restore` from an elevated prompt");
+            log.Info($"package: {manifest.Kind}, version {manifest.Version}, written {manifest.CreatedAt:O} on database {manifest.Database}, key {manifest.KeyId ?? "(none)"}");
+            // a server without a master key takes the package's (the request keeps an adopted key encrypted with the server's)
+            if (decided.Adopt is { } first && string.IsNullOrWhiteSpace(o.Security.MasterKey)) o = Backups.AdoptKey(o, first, log);
+            var current = MasterKeyEscrow.KeyIdOf(o.Security.MasterKey);
+            string plan;
+            string? adopt = null;
+            if (manifest.KeyId is not null && manifest.KeyId == current) plan = "same";
+            else if (decided.Adopt is { } key)
+            {
+                plan = "adopt";
+                adopt = new SecretProtector(o).Protect(key);
+            }
+            else plan = "foreign";
+
+            // among the uploads, as the page puts it there, then the request for it once the service is stopped
+            var incoming = StagedRestore.IncomingFolder(o);
+            Directory.CreateDirectory(incoming);
+            var size = new FileInfo(file).Length;
+            if (new DriveInfo(Path.GetPathRoot(Path.GetFullPath(incoming))!).AvailableFreeSpace < size + (256L << 20))
+                throw new SetupException($"not enough free space in {incoming} for a copy of the package ({ModelFiles.FormatSize(size)})");
+            staged = Path.Combine(incoming, $"{id:N}{BackupPackage.Extension}");
+            log.Step($"copying the package into {incoming}");
+            File.Copy(file, staged);
+            var sha = await BackupPackage.Sha256(staged, CancellationToken.None);
+            service.Stop();
+            StagedRestore.Request(o, new RestoreRequest(id, staged, Path.GetFileName(file), sha, DateTime.UtcNow, RestorePerson.CommandLine, plan, current,
+                manifest.KeyId, decided.Reason, decided.Warning, adopt,
+                escrow is null ? null : new RestoreEscrow(escrow.Id, escrow.KeyId, escrow.Source, escrow.CreatedUtc, escrow.Machine, escrow.Note)));
+
+            var outcome = await StagedRestore.ApplyPending(o);
+            if (outcome?["ok"]?.GetValue<bool>() != true)
+                throw new SetupException("the package was not restored: " + (outcome?["error"]?.GetValue<string>() ?? "no outcome") +
+                                         $" ({StagedRestore.LastFile(o)}, {outcome?["log"]?.GetValue<string>() ?? "no log"})");
+            // the restore's own log has told the warnings and the name the database before is kept under
+            if (outcome["log"]?.GetValue<string>() is { } restoreLog) log.Info($"the restore's log: {restoreLog}");
+            service.Start();
+            log.Step("restore finished");
+            return 0;
+        }
+        catch (Exception e)
+        {
+            log.Error("RESTORE FAILED: " + (e is SetupException ? e.Message : e.ToString()));
+            // never left for the service's next start to apply
+            if (StagedRestore.Pending(o)?.Id == id) BackupPackage.TryDelete(StagedRestore.PendingFile(o));
+            service.Restore();
+            return 1;
+        }
+        finally
+        {
+            // the user's file is the package: the copy goes, wherever the restore left it — unless a restore PostgreSQL
+            // could not finish waits for the next start
+            if (staged is not null && !StagedRestore.HasPending(o))
+            {
+                BackupPackage.TryDelete(staged);
+                BackupPackage.TryDelete(Path.Combine(StagedRestore.DoneFolder(o), Path.GetFileName(staged)));
+            }
+        }
+    }
+
+    /// <summary>The escrow of --key-file, opened with its passphrase; null without --key-file.</summary>
+    private static OpenedEscrow? ReadEscrow(string[] args, out string? error)
+    {
+        error = null;
+        if (Cli.Option(args, "--key-file") is not { Length: > 0 } keyFile) return null;
+        try
+        {
+            var passphrase = KeyCommand.ReadPassphrase(args, confirm: false);
+            if (passphrase is null) { error = "error: give the key file's passphrase with --passphrase-file FILE (input is redirected)"; return null; }
+            return MasterKeyEscrow.Open(File.ReadAllText(Path.GetFullPath(keyFile)), passphrase);
+        }
+        catch (Exception e) when (e is KeyEscrowException or IOException or UnauthorizedAccessException)
+        {
+            error = $"error: {keyFile}: {e.Message}";
+            return null;
+        }
+    }
+
+    /// <summary>--yes, else YES typed at the prompt.</summary>
+    private static bool Confirmed(string[] args, string what)
+    {
+        if (Cli.Flag(args, "--yes")) return true;
+        if (Console.IsInputRedirected) { Console.Error.WriteLine("error: restore replaces the whole database: add --yes to confirm"); return false; }
+        Console.Write($"{what} Type YES to continue: ");
+        if (Console.ReadLine()?.Trim() == "YES") return true;
+        Console.WriteLine("cancelled");
+        return false;
+    }
+
+    /// <summary>
+    /// The application's Windows service while a restore replaces the database: stopped and held (a restart Windows'
+    /// recovery has queued, Raval having crashed, would start it against a half-restored database), the database service
+    /// running; released and started after, or as it was after a failure. Nothing without the service (a development
+    /// machine, Linux).
+    /// </summary>
+    private sealed class AppServiceHold(InstallNames names, InstallLog log)
+    {
+        private readonly bool _serviceMode = OperatingSystem.IsWindows() && WinServices.Exists(names.AppService);
+        private bool _wasRunning;
+        private bool _held;
+
+        public void Stop()
+        {
+            if (!_serviceMode || !OperatingSystem.IsWindows()) return;
+            _wasRunning = WinServices.Status(names.AppService) == System.ServiceProcess.ServiceControllerStatus.Running;
+            _held = WinServices.Hold(names.AppService, log);
+            WinServices.Stop(names.AppService, log, TimeSpan.FromMinutes(2));
+            if (WinServices.Exists(names.DbService))
+            {
+                // the database must run, also after `raval service stop` held it
+                WinServices.Release(names.DbService, ServiceStartPlan.SetupMode(delayed: false), log, enable: true);
+                WinServices.Start(names.DbService, log, DbServicePlan.StartWait);
+            }
+        }
+
+        /// <summary>After the restore: released and started.</summary>
+        public void Start()
+        {
+            if (!_serviceMode || !OperatingSystem.IsWindows()) return;
+            WinServices.Release(names.AppService, ServiceStartPlan.SetupMode(delayed: true), log, enable: true);
+            _held = false;
+            WinServices.Start(names.AppService, log, TimeSpan.FromMinutes(3));
+            _wasRunning = false;
+        }
+
+        /// <summary>After a failure: released as it was, and started again when it ran.</summary>
+        public void Restore()
+        {
+            if (!OperatingSystem.IsWindows()) return;
+            if (_held)
+            {
+                try { WinServices.Release(names.AppService, ServiceStartPlan.SetupMode(delayed: true), log, enable: false); }
+                catch (Exception s) { log.Warn($"{names.AppService} is still held: {s.Message}"); }
+            }
+            if (_wasRunning)
+            {
+                try { WinServices.Start(names.AppService, log, TimeSpan.FromMinutes(3)); } catch (Exception s) { log.Warn($"{names.AppService} not started again: {s.Message}"); }
+            }
+        }
+    }
+
+    private static async Task<int> Restore(string[] args, string source)
+    {
         var names = InstallNames.Current;
         var dataDir = InstallPaths.ResolveDataDir(args, names);
         var o = RavalConfig.Load(dataDir);
@@ -329,21 +547,8 @@ internal static class RestoreCommand
         // the master key, decided before anything is replaced
         var manifest = Backups.ReadManifest(folder, dump);
         var backupKeyId = manifest?["keyId"] is JsonValue k && k.TryGetValue<string>(out var id) ? id : null;
-        OpenedEscrow? escrow = null;
-        if (Cli.Option(args, "--key-file") is { Length: > 0 } keyFile)
-        {
-            try
-            {
-                var passphrase = KeyCommand.ReadPassphrase(args, confirm: false);
-                if (passphrase is null) { Console.Error.WriteLine("error: give the key file's passphrase with --passphrase-file FILE (input is redirected)"); return 2; }
-                escrow = MasterKeyEscrow.Open(File.ReadAllText(Path.GetFullPath(keyFile)), passphrase);
-            }
-            catch (Exception e) when (e is KeyEscrowException or IOException or UnauthorizedAccessException)
-            {
-                Console.Error.WriteLine($"error: {keyFile}: {e.Message}");
-                return 2;
-            }
-        }
+        var escrow = ReadEscrow(args, out var escrowError);
+        if (escrowError is not null) { Console.Error.WriteLine(escrowError); return 2; }
         // backups of earlier versions held a copy of raval.json with the key (never the data folder's own raval.json)
         string? legacyKey = null;
         var backupConfig = Path.Combine(folder, names.ConfigFile);
@@ -356,16 +561,9 @@ internal static class RestoreCommand
         var plan = RestoreKeys.Decide(o.Security.MasterKey, backupKeyId, escrow?.MasterKey, legacyKey, Cli.Flag(args, "--keep-key"));
         if (plan.Refusal is not null) { Console.Error.WriteLine($"error: {plan.Refusal}. Nothing was changed."); return 2; }
 
-        if (!Cli.Flag(args, "--yes"))
-        {
-            if (Console.IsInputRedirected) { Console.Error.WriteLine("error: restore replaces the whole database: add --yes to confirm"); return 2; }
-            Console.Write($"This replaces the database '{o.Db.Database}' with {dump}. Everything written since that backup is lost. Type YES to continue: ");
-            if (Console.ReadLine()?.Trim() != "YES") { Console.WriteLine("cancelled"); return 2; }
-        }
+        if (!Confirmed(args, $"This replaces the database '{o.Db.Database}' with {dump}. Everything written since that backup is lost.")) return 2;
         using var log = Backups.OpenLog(dataDir, "restore", $"raval restore {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}");
-        var serviceMode = OperatingSystem.IsWindows() && WinServices.Exists(names.AppService);
-        var appWasRunning = false;
-        var appHeld = false;
+        var service = new AppServiceHold(names, log);
         try
         {
             if (OperatingSystem.IsWindows() && !WinMachine.IsElevated()) throw new SetupException("run `raval restore` from an elevated prompt");
@@ -378,20 +576,7 @@ internal static class RestoreCommand
             }
             log.Info("master key: " + plan.Reason);
             if (plan.Warning is not null) log.Warn(plan.Warning);
-            if (serviceMode && OperatingSystem.IsWindows())
-            {
-                appWasRunning = WinServices.Status(names.AppService) == System.ServiceProcess.ServiceControllerStatus.Running;
-                // held while the database is replaced: a restart Windows' recovery has queued (Raval crashed) would start
-                // it against a half-restored database
-                appHeld = WinServices.Hold(names.AppService, log);
-                WinServices.Stop(names.AppService, log, TimeSpan.FromMinutes(2));
-                if (WinServices.Exists(names.DbService))
-                {
-                    // the database must run, also after `raval service stop` held it
-                    WinServices.Release(names.DbService, ServiceStartPlan.SetupMode(delayed: false), log, enable: true);
-                    WinServices.Start(names.DbService, log, DbServicePlan.StartWait);
-                }
-            }
+            service.Stop();
             var (user, password, superuser) = Backups.Credentials(o);
             log.Secret(password);
             if (!superuser) log.Warn("raval.json has no PostgreSQL superuser: restoring as the application's account (it must be allowed to create databases)");
@@ -433,7 +618,7 @@ internal static class RestoreCommand
                 }
             }
 
-            var options = plan.Adopt is { } adopt ? AdoptKey(o, adopt, log) : o;
+            var options = plan.Adopt is { } adopt ? Backups.AdoptKey(o, adopt, log) : o;
             await using (var c = new NpgsqlConnection(PgServer.ConnectionString(o.Db.Host, o.Db.Port, o.Db.Database, user, password)))
             {
                 await c.OpenAsync();
@@ -473,28 +658,14 @@ internal static class RestoreCommand
                 var (files, bytes) = Backups.CopyTree(Path.Combine(folder, "blobs"), options.BlobsDir, onlyMissing: true);
                 log.Info($"{files} missing files copied ({ModelFiles.FormatSize(bytes)})");
             }
-            if (serviceMode && OperatingSystem.IsWindows())
-            {
-                WinServices.Release(names.AppService, ServiceStartPlan.SetupMode(delayed: true), log, enable: true);
-                appHeld = false;
-                WinServices.Start(names.AppService, log, TimeSpan.FromMinutes(3));
-                appWasRunning = false;
-            }
+            service.Start();
             log.Step("restore finished");
             return 0;
         }
         catch (Exception e)
         {
             log.Error("RESTORE FAILED: " + (e is SetupException ? e.Message : e.ToString()));
-            if (appHeld && OperatingSystem.IsWindows())
-            {
-                try { WinServices.Release(names.AppService, ServiceStartPlan.SetupMode(delayed: true), log, enable: false); }
-                catch (Exception s) { log.Warn($"{names.AppService} is still held: {s.Message}"); }
-            }
-            if (appWasRunning && OperatingSystem.IsWindows())
-            {
-                try { WinServices.Start(names.AppService, log, TimeSpan.FromMinutes(3)); } catch (Exception s) { log.Warn($"{names.AppService} not started again: {s.Message}"); }
-            }
+            service.Restore();
             return 1;
         }
     }
@@ -503,26 +674,5 @@ internal static class RestoreCommand
     {
         var i = Array.IndexOf(args, value);
         return i > 0 && args[i - 1] is "--data-dir" or "--pg-bin" or "--key-file" or "--passphrase-file";
-    }
-
-    /// <summary>The key the backup's stored secrets were encrypted with (<see cref="RestoreKeys"/>) replaces raval.json's;
-    /// the certificate and superuser passwords of raval.json are re-encrypted with it.</summary>
-    private static RavalOptions AdoptKey(RavalOptions current, string key, InstallLog log)
-    {
-        var (file, raw) = ConfigMerge.ReadExisting(current.ConfigFile);
-        if (file is null || key == file.Security.MasterKey) return current;
-        var certPassword = ConfigMerge.Reveal(file, file.Server.CertificatePassword);
-        var adminPassword = ConfigMerge.Reveal(file, file.Db.AdminPassword);
-        file.Security.MasterKey = key;
-        var protector = new SecretProtector(file);
-        file.Server.CertificatePassword = string.IsNullOrEmpty(certPassword) ? file.Server.CertificatePassword : protector.Protect(certPassword);
-        file.Db.AdminPassword = string.IsNullOrEmpty(adminPassword) ? file.Db.AdminPassword : protector.Protect(adminPassword);
-        file.DataDir = current.DataDir;
-        file.ConfigFile = current.ConfigFile;
-        File.Copy(current.ConfigFile, current.ConfigFile + ".before-restore", overwrite: true);
-        ConfigMerge.Write(file, raw);
-        log.Info($"master key {MasterKeyEscrow.KeyIdOf(key)} adopted (the secrets stored in the database stay readable); the previous raval.json was kept as " +
-                 "raval.json.before-restore");
-        return RavalConfig.Load(current.DataDir);
     }
 }

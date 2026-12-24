@@ -124,6 +124,8 @@ internal static class HelpCommand
             "setup" => SetupOptions.Usage,
             "backup" => BackupCommand.Usage,
             "restore" => RestoreCommand.Usage,
+            "export" => ExportCommand.Usage,
+            "demo-package" => DemoPackageCommand.Usage,
             "key" => KeyCommand.Usage,
             "hw" => HwCommand.Usage,
             "status" => StatusCommand.Usage,
@@ -138,7 +140,9 @@ internal static class HelpCommand
                   raval setup                      install or upgrade on this machine (raval help setup)
                   raval status                     services, ports, database, health, certificate, disk
                   raval backup [--out DIR]         database dump + attachments + raval.json (without its secrets)
-                  raval restore <backup>           replace the database from a backup (--key-file on new hardware)
+                  raval restore <backup>           replace the database from a backup or a package (--key-file on new hardware)
+                  raval export [--out FILE]        the whole server in one package (.ravbak) to take elsewhere
+                  raval demo-package [--out FILE]  the demo (sample bank, people, processes) in one package to restore
                   raval key status|export|verify   the master key's escrow, kept apart from the backups
                   raval models list|import         local AI models (GGUF)
                   raval hw [--json]                the hardware, laptop or not, and the tier and sizing it gets

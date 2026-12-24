@@ -1,0 +1,313 @@
+using System.Text.RegularExpressions;
+using Dapper;
+using Npgsql;
+using Raval.App;
+
+namespace Raval.Modules.Admin;
+
+/// <summary>
+/// What a package's dump may create when it is restored (<see cref="StagedRestore"/>): <c>pg_restore --list</c> of the dump
+/// is read entry by entry and only the kinds of objects Raval's migrations make are kept, in Raval's own schemas
+/// (<see cref="StagedRestore.RavalSchemas"/>). The extensions are not restored from the dump (the superuser created the
+/// installation's own beforehand), nor grants or ownership. Anything that could reach past the database or run code that is
+/// not SQL — an event trigger, a foreign-data wrapper, server or user mapping, a foreign table, a publication or
+/// subscription, a procedural language, a function in a language other than SQL and PL/pgSQL — and any kind of entry Raval
+/// does not make refuses the whole package before a database is created. pg_restore then runs as the application's own
+/// account — never one with <see cref="PowersSql"/>, which the restore refuses before anything else — and
+/// <see cref="CatalogProblems"/> checks the restored catalog once more.
+/// </summary>
+internal static partial class RestoreToc
+{
+    /// <summary>The descriptions <c>pg_restore --list</c> writes, longest first (a description has up to five words).</summary>
+    private static readonly string[] Types =
+    [
+        "PUBLICATION TABLES IN SCHEMA", "MATERIALIZED VIEW DATA", "TEXT SEARCH CONFIGURATION", "TEXT SEARCH DICTIONARY", "TEXT SEARCH TEMPLATE",
+        "FOREIGN DATA WRAPPER", "TEXT SEARCH PARSER", "SUBSCRIPTION TABLE", "DATABASE PROPERTIES", "PROCEDURAL LANGUAGE", "MATERIALIZED VIEW",
+        "PUBLICATION TABLE", "SEQUENCE OWNED BY", "CHECK CONSTRAINT", "OPERATOR FAMILY", "STATISTICS DATA", "OPERATOR CLASS", "EVENT TRIGGER",
+        "FK CONSTRAINT", "FOREIGN TABLE", "ACCESS METHOD", "BLOB METADATA", "INDEX ATTACH", "LARGE OBJECT", "SEQUENCE SET", "TABLE ATTACH",
+        "USER MAPPING", "DEFAULT ACL", "ROW SECURITY", "SUBSCRIPTION", "PUBLICATION", "SHELL TYPE", "STATISTICS", "TABLE DATA", "CONSTRAINT",
+        "CONVERSION", "SEARCHPATH", "STDSTRINGS", "AGGREGATE", "COLLATION", "EXTENSION", "PROCEDURE", "TRANSFORM", "FUNCTION", "SEQUENCE",
+        "DATABASE", "OPERATOR", "ENCODING", "TRIGGER", "COMMENT", "DEFAULT", "DOMAIN", "POLICY", "SCHEMA", "SERVER", "BLOBS", "INDEX", "TABLE",
+        "BLOB", "CAST", "RULE", "TYPE", "VIEW", "ACL",
+    ];
+
+    /// <summary>Kinds restored as they are, in Raval's schemas.</summary>
+    private static readonly HashSet<string> Kept =
+    [
+        "SCHEMA", "TABLE", "TABLE DATA", "INDEX", "CONSTRAINT", "FK CONSTRAINT", "CHECK CONSTRAINT", "SEQUENCE", "SEQUENCE OWNED BY",
+        "SEQUENCE SET", "DEFAULT", "TRIGGER", "FUNCTION", "PROCEDURE", "VIEW", "MATERIALIZED VIEW", "MATERIALIZED VIEW DATA", "TYPE",
+        "DOMAIN", "COMMENT", "INDEX ATTACH", "TABLE ATTACH", "STATISTICS",
+    ];
+
+    /// <summary>Kinds left out: made by the installation (extensions) or not restored at all (grants).</summary>
+    private static readonly HashSet<string> Dropped = ["EXTENSION", "ACL", "DEFAULT ACL"];
+
+    /// <summary>Kinds that refuse a package, by their name for people.</summary>
+    private static readonly Dictionary<string, string> Refused = new()
+    {
+        ["EVENT TRIGGER"] = "تریگر رویداد (event trigger)",
+        ["FOREIGN DATA WRAPPER"] = "پوشانندهٔ دادهٔ خارجی (foreign data wrapper)",
+        ["SERVER"] = "سرور خارجی (foreign server)",
+        ["USER MAPPING"] = "نگاشت کاربر سرور خارجی (user mapping)",
+        ["FOREIGN TABLE"] = "جدول خارجی (foreign table)",
+        ["PUBLICATION"] = "انتشار (publication)",
+        ["PUBLICATION TABLE"] = "انتشار (publication)",
+        ["PUBLICATION TABLES IN SCHEMA"] = "انتشار (publication)",
+        ["SUBSCRIPTION"] = "اشتراک (subscription)",
+        ["SUBSCRIPTION TABLE"] = "اشتراک (subscription)",
+        ["PROCEDURAL LANGUAGE"] = "زبان برنامه‌نویسی (procedural language)",
+        ["TRANSFORM"] = "تبدیل زبان (transform)",
+        ["ACCESS METHOD"] = "روش دسترسی (access method)",
+        ["CAST"] = "تبدیل نوع (cast)",
+        ["RULE"] = "قاعدهٔ بازنویسی (rule)",
+        ["LARGE OBJECT"] = "شیء بزرگ (large object)",
+        ["BLOB"] = "شیء بزرگ (large object)",
+        ["BLOBS"] = "شیء بزرگ (large object)",
+        ["BLOB METADATA"] = "شیء بزرگ (large object)",
+    };
+
+    /// <summary>One line of <c>pg_restore --list</c>: «id; catalog oid TYPE namespace tag owner».</summary>
+    internal sealed record Entry(string Line, int Id, string Type, string Namespace, string Tag);
+
+    [GeneratedRegex(@"^(\d+); (\d+) (\d+) (.*)$")]
+    private static partial Regex EntryLine();
+
+    internal static Entry? Parse(string line)
+    {
+        var m = EntryLine().Match(line);
+        if (!m.Success) return null;
+        var rest = m.Groups[4].Value;
+        var type = Types.FirstOrDefault(t => rest.StartsWith(t + " ", StringComparison.Ordinal) || rest == t);
+        if (type is null) return null;
+        var after = rest.Length > type.Length ? rest[(type.Length + 1)..] : "";
+        var space = after.IndexOf(' ');
+        var ns = space < 0 ? after : after[..space];
+        var tag = space < 0 ? "" : after[(space + 1)..];
+        return new Entry(line, int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture), type, ns, tag);
+    }
+
+    /// <summary>The entries to restore and what refuses the package (named for people, empty when nothing does).</summary>
+    internal static (List<Entry> Keep, List<string> Problems) Filter(IEnumerable<Entry> entries, IReadOnlySet<string> schemas)
+    {
+        var keep = new List<Entry>();
+        var problems = new List<string>();
+        foreach (var e in entries)
+        {
+            if (Refused.TryGetValue(e.Type, out var named)) { problems.Add(named + Named(e)); continue; }
+            if (Dropped.Contains(e.Type)) continue;
+            if (!Kept.Contains(e.Type)) { problems.Add($"«{e.Type}»" + Named(e)); continue; }
+            if (e.Namespace == "-")
+            {
+                // objects of no schema: Raval's schemas themselves, and the comments on them or on the extensions
+                var name = e.Type == "COMMENT" ? e.Tag : e.Tag.Split(' ')[0];
+                if (e.Type == "SCHEMA" && schemas.Contains(name)) keep.Add(e);
+                else if (e.Type == "SCHEMA" && name == "public") { /* exists in every database */ }
+                else if (e.Type == "COMMENT" && name.StartsWith("SCHEMA ", StringComparison.Ordinal) && schemas.Contains(name[7..].Split(' ')[0])) keep.Add(e);
+                else if (e.Type == "COMMENT" && (name.StartsWith("EXTENSION ", StringComparison.Ordinal) || name.StartsWith("SCHEMA public", StringComparison.Ordinal))) { /* the installation's */ }
+                else problems.Add($"«{e.Type} {Short(e.Tag)}»");
+                continue;
+            }
+            if (!schemas.Contains(e.Namespace)) { problems.Add($"«{e.Type}» در شِمای {Short(e.Namespace)}"); continue; }
+            keep.Add(e);
+        }
+        return (keep, problems);
+    }
+
+    private static string Named(Entry e) => e.Namespace == "-" ? $" «{Short(e.Tag.Split(' ')[0])}»" : $" «{Short(e.Namespace)}.{Short(e.Tag.Split(' ')[0])}»";
+    private static string Short(string s) => s.Length > 40 ? s[..40] + "…" : s;
+
+    /// <summary>
+    /// Reads the dump's entries, writes the list pg_restore restores from (<c>--use-list</c>) and returns how many it keeps;
+    /// refuses the package (<see cref="RestoreRefusedException"/>) when an entry is not allowed or a function's language is
+    /// not SQL or PL/pgSQL (read from the SQL pg_restore writes for the functions, which names it before the body).
+    /// </summary>
+    internal static async Task<int> Plan(RavalOptions o, string dump, string listFile, IReadOnlySet<string> schemas, RestoreLog log, CancellationToken ct)
+    {
+        var tool = PgTools.Path(o, "pg_restore");
+        var output = await PgTools.Run(tool, ["--list", dump], null, "raval-restore", ct);
+        var entries = new List<Entry>();
+        var problems = new List<string>();
+        foreach (var raw in output.Split('\n'))
+        {
+            var line = raw.TrimEnd('\r');
+            if (line.Length == 0 || line.StartsWith(';')) continue;
+            if (Parse(line) is { } e) entries.Add(e);
+            else problems.Add($"سطری ناشناخته در فهرست نسخهٔ پایگاه داده ({Short(line)})");
+        }
+        if (entries.Count == 0) problems.Add("نسخهٔ پایگاه داده چیزی ندارد");
+        var (keep, refused) = Filter(entries, schemas);
+        problems.AddRange(refused);
+
+        var functions = keep.Where(e => e.Type is "FUNCTION" or "PROCEDURE").ToList();
+        if (functions.Count > 0 && problems.Count == 0)
+        {
+            var list = listFile + ".functions";
+            var sql = listFile + ".functions.sql";
+            await File.WriteAllLinesAsync(list, functions.Select(f => f.Line), ct);
+            await PgTools.Run(tool, ["--use-list", list, "--file", sql, dump], null, "raval-restore", ct);
+            var languages = Languages(await File.ReadAllTextAsync(sql, ct));
+            if (languages.Count != functions.Count) problems.Add("زبان همهٔ تابع‌ها خوانده نشد");
+            foreach (var (name, language) in languages.Where(l => l.Language is not ("sql" or "plpgsql")))
+                problems.Add($"تابع «{Short(name)}» به زبان {language}");
+        }
+        if (problems.Count > 0)
+        {
+            foreach (var p in problems.Take(50)) log.Warn("refused entry: " + p);
+            var shown = problems.Distinct().Take(6).ToList();
+            throw new RestoreRefusedException("بسته چیزهایی دارد که روال نمی‌سازد و پذیرفته نشد: " + string.Join("، ", shown)
+                + (problems.Distinct().Count() > shown.Count ? " و …" : "") + ". چیزی جایگزین نشد.");
+        }
+        await File.WriteAllLinesAsync(listFile, keep.Select(e => e.Line), ct);
+        return keep.Count;
+    }
+
+    [GeneratedRegex(@"^-- Name: (?<name>.*); Type: (?:FUNCTION|PROCEDURE); Schema: (?<schema>[^;]*); Owner: ")]
+    private static partial Regex FunctionHeader();
+
+    [GeneratedRegex(@"^\s+LANGUAGE\s+""?([A-Za-z0-9_]+)""?")]
+    private static partial Regex LanguageLine();
+
+    /// <summary>The language of each function in a script pg_restore wrote: the first LANGUAGE clause after its header
+    /// (pg_dump writes it before the body).</summary>
+    internal static List<(string Name, string Language)> Languages(string sql)
+    {
+        var result = new List<(string, string)>();
+        string? current = null;
+        foreach (var raw in sql.Split('\n'))
+        {
+            var line = raw.TrimEnd('\r');
+            var h = FunctionHeader().Match(line);
+            if (h.Success) { current = h.Groups["schema"].Value + "." + h.Groups["name"].Value; continue; }
+            if (current is null) continue;
+            var l = LanguageLine().Match(line);
+            if (!l.Success) continue;
+            result.Add((current, l.Groups[1].Value.ToLowerInvariant()));
+            current = null;
+        }
+        return result;
+    }
+
+    /// <summary>What the restored database must not have, named (checked in its catalog, whatever the entries said).</summary>
+    internal static async Task<List<string>> CatalogProblems(NpgsqlConnection c, IReadOnlySet<string> schemas, IReadOnlyCollection<string> extensions,
+        CancellationToken ct) =>
+        (await c.QueryAsync<string>(new CommandDefinition("""
+            select 'event trigger ' || evtname from pg_event_trigger
+            union all select 'foreign data wrapper ' || fdwname from pg_foreign_data_wrapper
+            union all select 'foreign server ' || srvname from pg_foreign_server
+            union all select 'user mapping for ' || srvname from pg_user_mappings
+            union all select 'publication ' || pubname from pg_publication
+            union all select 'subscription ' || subname from pg_subscription where subdbid = (select oid from pg_database where datname = current_database())
+            union all select 'language ' || lanname from pg_language where lanname not in ('internal', 'c', 'sql', 'plpgsql')
+            union all select 'extension ' || extname from pg_extension where extname <> 'plpgsql' and extname <> all(@extensions)
+            union all select 'schema ' || nspname from pg_namespace
+              where nspname !~ '^pg_' and nspname not in ('information_schema', 'public') and nspname <> all(@schemas)
+            union all select 'function ' || n.nspname || '.' || p.proname || ' (' || l.lanname || ')'
+              from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang
+              where n.nspname not in ('pg_catalog', 'information_schema') and l.lanname not in ('sql', 'plpgsql')
+                and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+            union all select 'function public.' || p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+              where n.nspname = 'public' and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+            union all select 'object public.' || r.relname from pg_class r join pg_namespace n on n.oid = r.relnamespace
+              where n.nspname = 'public' and not exists (select 1 from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = r.oid and d.deptype = 'e')
+            union all select 'rule ' || rulename from pg_rules where schemaname not in ('pg_catalog', 'information_schema')
+            """, new { schemas = schemas.ToArray(), extensions = extensions.ToArray() }, cancellationToken: ct))).ToList();
+
+    /// <summary>What the restore may have changed in the database it went into (as its owner): settings of its own, a
+    /// connection limit, another owner. The database becomes the live one, so it must be as it was created.</summary>
+    internal static async Task<List<string>> DatabaseProblems(NpgsqlConnection admin, string database, string owner, CancellationToken ct) =>
+        (await admin.QueryAsync<string>(new CommandDefinition("""
+            select 'database setting ' || array_to_string(s.setconfig, ', ') from pg_db_role_setting s join pg_database d on d.oid = s.setdatabase where d.datname = @database
+            union all select 'database ' || datname || ' refuses connections' from pg_database where datname = @database and (not datallowconn or datconnlimit <> -1)
+            union all select 'database ' || datname || ' owned by ' || pg_get_userbyid(datdba) from pg_database where datname = @database and pg_get_userbyid(datdba) <> @owner
+            union all select 'database ' || @database || ' is gone' where not exists (select 1 from pg_database where datname = @database)
+            """, new { database, owner }, cancellationToken: ct))).ToList();
+
+    /// <summary>A database's settings, connection switches and owner in one text, to tell whether they changed (null: none
+    /// of that name).</summary>
+    internal static async Task<string?> DatabaseState(NpgsqlConnection admin, string database, CancellationToken ct) =>
+        await admin.ExecuteScalarAsync<string?>(new CommandDefinition("""
+            select coalesce((select string_agg(s.setrole::text || '=' || array_to_string(s.setconfig, ','), ';' order by s.setrole)
+                             from pg_db_role_setting s where s.setdatabase = d.oid), '')
+                   || '|' || datallowconn::text || '|' || datconnlimit::text || '|' || pg_get_userbyid(datdba)
+            from pg_database d where datname = @database
+            """, new { database }, cancellationToken: ct));
+
+    /// <summary>
+    /// What an account must not have to run a package's SQL — the function bodies, index expressions, checks and views a
+    /// dump runs while it is restored (a materialized view is refreshed, a check calls its function on every row) all run
+    /// as the account pg_restore runs as: being a superuser, being able to become one (a member of a superuser role),
+    /// reaching the server's programs or files (<c>pg_execute_server_program</c>, <c>pg_write_server_files</c>,
+    /// <c>pg_read_server_files</c>), or CREATEROLE before PostgreSQL 16 (which could grant it those). With any of it the
+    /// package's code runs on the machine and in every database, past what the entry list and the catalog checks contain.
+    /// Empty when the account has none (or does not exist).
+    /// </summary>
+    internal const string PowersSql = """
+        select case when r.rolsuper then 'superuser' when s.rolsuper then 'member of the superuser ' || s.rolname else s.rolname::text end
+        from pg_roles r join pg_roles s
+          on (r.rolsuper and s.oid = r.oid)
+          or (not r.rolsuper and s.oid <> r.oid
+              and (s.rolsuper or s.rolname in ('pg_execute_server_program', 'pg_write_server_files', 'pg_read_server_files'))
+              and pg_has_role(r.oid, s.oid, 'MEMBER'))
+        where r.rolname = @role
+        union all
+        select 'createrole' from pg_roles
+        where rolname = @role and rolcreaterole and not rolsuper and current_setting('server_version_num')::int < 160000
+        order by 1
+        """;
+
+    /// <summary><see cref="PowersSql"/> of <paramref name="role"/>, asked on any connection (the catalog is everyone's).</summary>
+    internal static async Task<List<string>> Powers(NpgsqlConnection c, string role, CancellationToken ct) =>
+        (await c.QueryAsync<string>(new CommandDefinition(PowersSql, new { role }, cancellationToken: ct))).ToList();
+
+    /// <summary>The application's account as it was before pg_restore ran as it: a role may change its own password and its
+    /// own settings, which the restore must not.</summary>
+    internal sealed record RoleState(string Role, string? Password, bool PasswordRead, string[] Settings);
+
+    /// <summary>Reads the role (its password only as a superuser: pg_authid).</summary>
+    internal static async Task<RoleState> Role(NpgsqlConnection admin, string role, bool superuser, CancellationToken ct)
+    {
+        string? password = null;
+        if (superuser)
+            password = await admin.ExecuteScalarAsync<string?>(new CommandDefinition("select rolpassword from pg_authid where rolname = @role", new { role }, cancellationToken: ct));
+        var settings = (await admin.QueryAsync<string>(new CommandDefinition("""
+            select coalesce(d.datname, '*') || ':' || array_to_string(s.setconfig, chr(31))
+            from pg_db_role_setting s left join pg_database d on d.oid = s.setdatabase
+            where s.setrole = (select oid from pg_roles where rolname = @role) order by 1
+            """, new { role }, cancellationToken: ct))).ToArray();
+        return new RoleState(role, password, superuser, settings);
+    }
+
+    /// <summary>What changed in the role since <paramref name="before"/>, put back as it was (its password, its settings);
+    /// empty when nothing did.</summary>
+    internal static async Task<List<string>> RoleChanges(NpgsqlConnection admin, RoleState before, CancellationToken ct)
+    {
+        var now = await Role(admin, before.Role, before.PasswordRead, ct);
+        var changes = new List<string>();
+        var role = "\"" + before.Role.Replace("\"", "\"\"") + "\"";
+        if (before.PasswordRead && now.Password != before.Password)
+        {
+            changes.Add($"password of {before.Role}");
+            // a stored verifier (SCRAM or MD5) given as the password is kept as it is
+            await admin.ExecuteAsync(new CommandDefinition(before.Password is null ? $"alter role {role} password null"
+                : $"alter role {role} password '{before.Password.Replace("'", "''")}'", cancellationToken: ct));
+        }
+        if (!now.Settings.SequenceEqual(before.Settings))
+        {
+            changes.Add($"settings of {before.Role}");
+            var oid = await admin.ExecuteScalarAsync<uint>(new CommandDefinition("select oid from pg_roles where rolname = @r", new { r = before.Role }, cancellationToken: ct));
+            await using var tx = await admin.BeginTransactionAsync(ct);
+            await admin.ExecuteAsync(new CommandDefinition("delete from pg_db_role_setting where setrole = @oid", new { oid }, tx, cancellationToken: ct));
+            foreach (var row in before.Settings)
+            {
+                var colon = row.IndexOf(':');
+                var db = row[..colon];
+                await admin.ExecuteAsync(new CommandDefinition("""
+                    insert into pg_db_role_setting (setdatabase, setrole, setconfig)
+                    values (case when @db = '*' then 0::oid else (select oid from pg_database where datname = @db) end, @oid, string_to_array(@config, chr(31)))
+                    """, new { db, oid, config = row[(colon + 1)..] }, tx, cancellationToken: ct));
+            }
+            await tx.CommitAsync(ct);
+        }
+        return changes;
+    }
+}

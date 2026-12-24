@@ -99,7 +99,8 @@ public sealed class AuthModule : IModule
         api.MapPost("/setup/first-admin", FirstAdmin).AllowAnonymous().RequireRateLimiting("login");
     }
 
-    private static CookieOptions CookieFor(HttpContext http) => new()
+    /// <summary>The session cookie of every sign-in (password, Windows, first run, demo mode).</summary>
+    internal static CookieOptions CookieFor(HttpContext http) => new()
     {
         HttpOnly = true,
         Secure = http.Request.IsHttps,
@@ -221,13 +222,13 @@ public sealed class AuthModule : IModule
         return Results.Ok(new { status = mfaPassed ? "ok" : "mfa_setup_required", recoveryCodesLeft = proof?.Left });
     }
 
-    private static ApiException Locked() => new(423, "locked", "حساب به دلیل تلاش‌های ناموفق موقتاً قفل شده است؛ کمی بعد دوباره تلاش کنید.");
+    internal static ApiException Locked() => new(423, "locked", "حساب به دلیل تلاش‌های ناموفق موقتاً قفل شده است؛ کمی بعد دوباره تلاش کنید.");
 
-    private static ApiException NetworkNotAllowed() => new(403, "network_not_allowed", "ورود از این نشانی شبکه مجاز نیست.");
+    internal static ApiException NetworkNotAllowed() => new(403, "network_not_allowed", "ورود از این نشانی شبکه مجاز نیست.");
 
     /// <summary>A sign-in the network policy refuses is answered a random 300–800 ms after it arrived, whatever was checked
     /// before (an emergency account's password from outside): the time of the answer tells no name from another.</summary>
-    private static async Task RefusalPause(long started, CancellationToken ct)
+    internal static async Task RefusalPause(long started, CancellationToken ct)
     {
         var wait = TimeSpan.FromMilliseconds(Random.Shared.Next(300, 800)) - Stopwatch.GetElapsedTime(started);
         if (wait > TimeSpan.Zero) await Task.Delay(wait, ct);

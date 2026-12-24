@@ -5,11 +5,12 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, App, Button, Checkbox, Col, Empty, Form, Input, Modal, Popconfirm, Radio, Row, Space, Spin, Table, Tag, Typography, Upload } from "antd";
-import { DeleteOutlined, EditOutlined, MinusCircleOutlined, PlusOutlined, SafetyCertificateOutlined, TeamOutlined, UploadOutlined } from "@ant-design/icons";
+import { DeleteOutlined, EditOutlined, MinusCircleOutlined, PlusOutlined, SafetyCertificateOutlined, UploadOutlined } from "@ant-design/icons";
 import { api, ApiError, errorMessage } from "@/app/api";
 import { useAuth } from "@/app/auth";
 import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { PermissionsButton } from "@/components/PermissionsButton";
 import { faNum } from "@/lib/persian";
 import { SECRET_MASK, type ProcessConnection } from "./api";
 import { DateText } from "./shared";
@@ -72,11 +73,11 @@ export function ConnectionsPage() {
           },
           { title: "به‌روزرسانی", dataIndex: "updatedAt", render: (v: string) => <DateText value={v} withTime={false} /> },
           {
-            title: "", key: "actions", width: 120,
+            title: "", key: "actions", width: 200,
             render: (_, r) => r.canManage ? (
               <Space size={0}>
                 <Button type="text" size="small" icon={<EditOutlined />} title="ویرایش" aria-label="ویرایش" onClick={() => setEditing(r.id)} />
-                <Button type="text" size="small" icon={<TeamOutlined />} title="چه کسانی از آن استفاده کنند" aria-label="دسترسی‌ها" onClick={() => setAccess(r)} />
+                <PermissionsButton item="connection" type="text" size="small" onClick={() => setAccess(r)} />
                 <Popconfirm title={`اتصال «${r.title}» حذف شود؟`} description="اتصالی که فرایندی آن را به کار می‌برد حذف نمی‌شود."
                   okText="حذف" cancelText="انصراف" okButtonProps={{ danger: true }} onConfirm={() => remove(r)}>
                   <Button type="text" size="small" danger icon={<DeleteOutlined />} title="حذف" aria-label="حذف" />

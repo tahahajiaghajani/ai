@@ -1,8 +1,10 @@
 html, body, #root { height: 100%; margin: 0; }
-body { font-family: Vazirmatn, Tahoma, sans-serif; background: #f5f6f8; }
+body { font-family: Vazirmatn, Tahoma, sans-serif; background: #f4f6fb; }
 .ltr { direction: ltr; unicode-bidi: isolate; text-align: left; }
 .num { font-feature-settings: "tnum"; }
 .page { padding: 16px 20px; }
+/* the home page: a widget that renders nothing takes no row (and no row gap) */
+.home-widgets > .ant-col:empty { display: none; }
 .muted { color: rgba(0, 0, 0, 0.45); }
 .bpmn-host { height: 100%; min-height: 520px; background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; direction: ltr; }
 .form-canvas { min-height: 420px; background: #fff; border: 1px dashed #c9cdd4; border-radius: 8px; padding: 12px; }

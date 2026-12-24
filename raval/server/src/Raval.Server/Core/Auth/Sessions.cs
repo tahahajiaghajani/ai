@@ -381,7 +381,8 @@ public sealed class SessionAuthHandler(
 /// </summary>
 public sealed class RequestGuardMiddleware(RequestDelegate next)
 {
-    private static readonly string[] Always = ["/api/auth/me", "/api/auth/logout", "/api/auth/login", "/api/auth/sso", "/api/meta", "/api/health", "/api/setup"];
+    // a sign-in (the password's, Windows', the demo mode's one-click one) answers wherever the browser's session stands
+    private static readonly string[] Always = ["/api/auth/me", "/api/auth/logout", "/api/auth/login", "/api/auth/sso", "/api/auth/demo/signin", "/api/meta", "/api/health", "/api/setup"];
     private static readonly string[] MfaStep = ["/api/auth/mfa/verify", "/api/auth/mfa/setup", "/api/auth/mfa/enable"];
     private static readonly string[] PasswordStep = ["/api/auth/change-password"];
 

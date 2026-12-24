@@ -18,8 +18,8 @@ public sealed record HolidayInput(DateOnly? Day, string? Jalali, string? Title, 
 public sealed record HolidayImportInput(string? Text, bool Replace);
 
 /// <summary>
-/// Operations and system administration: health checks, health alerts, metrics for monitoring tools, backups and the
-/// master key's escrow, the hardware tier, data retention, audit-chain verification and export, the queue's dead-letter view, the holiday
+/// Operations and system administration: health checks, health alerts, metrics for monitoring tools, backups, the full
+/// export and the restore from a file (<see cref="BackupPackage"/>, <see cref="StagedRestore"/>), the master key's escrow, the hardware tier, data retention, audit-chain verification and export, the queue's dead-letter view, the holiday
 /// calendar and the administration overview. Settings sections themselves are served by the core (/api/admin/settings/{key}), as are the
 /// queue's lanes and jobs (/api/admin/queue/…).
 /// </summary>
@@ -35,6 +35,9 @@ public sealed class AdminModule : IModule
         services.AddSingleton<HealthAlertService>();
         services.AddHostedService(sp => sp.GetRequiredService<HealthAlertService>());
         services.AddSingleton<BackupService>();
+        services.AddSingleton<ExportService>();
+        services.AddSingleton<ImportService>();
+        services.AddSingleton<ServerRestart>();
         services.AddSingleton<AuditChainService>();
         services.AddScoped<RetentionService>();
         services.AddSingleton<DeadLetterService>();
@@ -42,6 +45,7 @@ public sealed class AdminModule : IModule
         services.AddSingleton<HardwareTierService>();
 
         services.AddJobHandler<BackupJob>();
+        services.AddJobHandler<ExportJob>();
         services.AddDailyJob(BackupJob.KindName, Lanes.System, async sp =>
         {
             var s = await sp.GetRequiredService<SettingsService>().Get<BackupSettings>();
@@ -58,6 +62,8 @@ public sealed class AdminModule : IModule
     public void MapEndpoints(IEndpointRouteBuilder api)
     {
         BackupService.Map(api);
+        ExportService.Map(api);
+        ImportService.Map(api);
         RetentionService.Map(api);
         AuditChainService.Map(api);
         HealthAlertService.Map(api);

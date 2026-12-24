@@ -7,6 +7,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { api, type Paged } from "@/app/api";
 import { useAuth } from "@/app/auth";
+import { DEMO_QUERY_KEY } from "@/app/demo/demo";
 import { PageHeader } from "@/components/PageHeader";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { SENSITIVITY } from "@/components/PermissionsPanel";
@@ -116,7 +117,25 @@ function Policy() {
         </Space>
       </SettingsForm>
       <SharingPolicy />
+      <DemoPolicy />
     </>
+  );
+}
+
+/** Demo mode (docs/spec/DEMO.md §3): the demo accounts sign in with one click and switch between one another in the
+ *  header; the sign-in page and the header ask the server again once it is saved. */
+function DemoPolicy() {
+  const refresh = useRefresh();
+  return (
+    <SettingsForm section="demo" title="حالت نمایشی" onSaved={() => refresh(DEMO_QUERY_KEY[0])}>
+      <Form.Item name="enabled" valuePropName="checked"
+        extra="حساب‌های نمایشی (ساختهٔ دادهٔ نمایشی) بی‌گذرواژه وارد می‌شوند و از سرصفحه میانشان جابه‌جا می‌شوید؛ در به‌کارگیری واقعی خاموش بماند.">
+        <Checkbox>حالت نمایشی روشن است</Checkbox>
+      </Form.Item>
+      <Form.Item name="notice" label="متن نوار «نسخهٔ نمایشی»" rules={[{ max: 200, message: "متن اعلان حداکثر ۲۰۰ نویسه است." }]}>
+        <Input maxLength={200} placeholder="مثلاً همهٔ نام‌ها و داده‌ها ساختگی‌اند." />
+      </Form.Item>
+    </SettingsForm>
   );
 }
 

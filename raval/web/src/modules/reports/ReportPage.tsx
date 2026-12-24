@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { Alert, Button, Drawer, Empty, Form, Input, InputNumber, List, Popconfirm, Select, Space, Spin, Switch, Tag, Typography, message } from "antd";
-import { BellOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, LockOutlined, SaveOutlined, SendOutlined } from "@ant-design/icons";
+import { BellOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, SaveOutlined, SendOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { AccessDenied, RequestAccessButton, refusedSecurable } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { PermissionsButton } from "@/components/PermissionsButton";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { formatJalali } from "@/lib/jalali";
 import { faDigits } from "@/lib/persian";
@@ -212,7 +213,7 @@ export function ReportPage() {
               {manage && <Button icon={<EditOutlined />} onClick={() => setEditing((e) => !e)}>{editing ? "پایان ویرایش" : "ویرایش"}</Button>}
               {manage && <Button icon={<ClockCircleOutlined />} onClick={() => setSchedules(true)}>ارسال زمان‌بندی‌شده</Button>}
               {run.data && <Button icon={<BellOutlined />} onClick={() => setAlerts(true)}>هشدار</Button>}
-              {r.permissions.includes("manage_permissions") ? <Button icon={<LockOutlined />} onClick={() => setPerm(true)}>دسترسی‌ها</Button> : <RequestAccessButton securableId={r.securableId} compact />}
+              {r.permissions.includes("manage_permissions") ? <PermissionsButton item="report" onClick={() => setPerm(true)} /> : <RequestAccessButton securableId={r.securableId} compact />}
               {manage && (
                 <Popconfirm title="این گزارش حذف شود؟" onConfirm={async () => { await reportsApi.remove(r.id); nav("/reports?tab=saved"); }}>
                   <Button danger icon={<DeleteOutlined />} />

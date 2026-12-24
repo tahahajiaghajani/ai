@@ -78,11 +78,16 @@ public static class ApiScopes
         new("files", "فایل‌ها", "بارگذاری و دریافت فایل", ["/api/files"]),
         new("workspaces", "فضاهای کاری و دسترسی‌ها", "فضاهای کاری و دسترسی موارد", ["/api/workspaces", "/api/securables", "/api/permission-levels"]),
         new("identity", "کاربران، گروه‌ها و چارت", "همگام‌سازی از سامانهٔ منابع انسانی", ["/api/admin/users", "/api/admin/groups", "/api/admin/org", "/api/directory"]),
+        // /api/admin/backups stays in this scope on purpose: its whole-server export and restore from a file refuse every
+        // token in the endpoint itself (session_required, Modules/Admin/Exports.cs PackageRights), whatever its scopes
         new("admin", "مدیریت سامانه", "همهٔ نشانی‌های مدیریتی", ["/api/admin"]),
         new("live", "رویدادهای زنده", "خبر لحظه‌ای تغییرهای کارتابل، اعلان‌ها و اسناد صاحب توکن", [LiveHub.Path]),
     ];
 
-    private static readonly string[] Always = ["/api/auth/me", "/api/meta", "/api/health"];
+    // demo mode (DemoMode) is in no scope on purpose and open to every token: its list is anyone's (anonymous), and its
+    // sign-in and switch are a browser's — each refuses a token itself with session_required, a clearer answer than
+    // token_scope
+    private static readonly string[] Always = ["/api/auth/me", "/api/meta", "/api/health", "/api/auth/demo"];
 
     public static bool Known(string code) => Catalog.Any(c => c.Code == code);
 

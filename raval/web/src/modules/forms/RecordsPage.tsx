@@ -13,6 +13,7 @@ import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { AccessDenied, refusedSecurable, requestAccessItem } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { PermissionsButton } from "@/components/PermissionsButton";
 import { ConditionBuilder } from "@/components/ConditionBuilder";
 import { RqlInput } from "@/components/RqlInput";
 import { formatSystem, formatValue } from "@/components/forms/format";
@@ -213,6 +214,7 @@ export function RecordsPage() {
         subtitle={<Space size={4}>{form.workspaceName}{deleted && <Tag color="red">حذف‌شده‌ها</Tag>}</Space>}
         actions={<>
           {form.currentVersion && can(form, "add") && <Button type="primary" icon={<PlusOutlined />} onClick={() => nav(`/forms/${form.key}/new`)}>ثبت جدید</Button>}
+          {(can(form, "manage_permissions") || can(form, "share")) && <PermissionsButton item={form.kind === "list" ? "list" : "form"} onClick={() => setPerm(true)} />}
           {menu.length > 0 && <Dropdown menu={{ items: menu }}><Button icon={<MoreOutlined />} /></Dropdown>}
         </>}
       />
@@ -359,7 +361,7 @@ export function RecordsPage() {
 function Cell({ field, keyName, record }: { field?: FieldComponent; keyName: string; record: RecordItem }) {
   if (keyName.startsWith("$")) {
     const text = formatSystem(keyName, record);
-    return keyName === "$number" ? <span className="ltr">{text}</span> : <WithCode text={text} code={record.number} />;
+    return keyName === "$number" ? <span className="ltr" style={{ whiteSpace: "nowrap" }}>{text}</span> : <WithCode text={text} code={record.number} />;
   }
   const v = record.data?.[keyName];
   const text = formatValue(field, v);

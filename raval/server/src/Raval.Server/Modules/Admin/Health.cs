@@ -9,6 +9,7 @@ using Raval.Core.Persian;
 using Raval.Core.Resources;
 using Raval.Core.Security;
 using Raval.Core.Settings;
+using Raval.Modules.Identity;
 using Raval.Modules.Identity.Directory;
 
 namespace Raval.Modules.Admin;
@@ -19,7 +20,8 @@ public sealed record HealthCheck(string Key, string Name, string Status, string 
 /// Health of the installation for administrators: database latency and size, free disk on the data and backup
 /// folders, queue backlog and failures, AI availability, resource pressure, backup age, the master key's escrow, audit
 /// chain, directory sync, the HTTPS certificate's expiry and, when there is something to say, how clients reach the server
-/// (a reverse proxy on it that the network policy cannot tell from the console: <see cref="ProxyWatch"/>). Each check is
+/// (a reverse proxy on it that the network policy cannot tell from the console: <see cref="ProxyWatch"/>) and demo mode
+/// (<see cref="DemoMode"/>: a warning while it is on). Each check is
 /// ok / warning / critical with a Persian message; disks, the queue's wait and the certificate use the thresholds of the
 /// monitoring settings (<see cref="HealthRules"/>), which the alerts share.
 /// </summary>
@@ -181,6 +183,15 @@ public sealed class HealthService(
         // how clients reach the server: a reverse proxy on it that the network policy cannot tell from the console
         if (services.GetService<ProxyWatch>()?.Problems() is { Count: > 0 } proxy)
             checks.Add(new("clients", "نشانی کاربران", "warning", string.Join(" ", proxy)));
+
+        // demo mode: the demo accounts are signed into without their password (DemoMode), so a real installation turns it off
+        if ((await settings.Get<DemoSettings>(ct)).Enabled)
+        {
+            var accounts = await db.Scalar<long>($"select count(*) from iam.users u where {DemoMode.Demo} and u.status = 'active'", ct: ct);
+            checks.Add(new("demo", "حالت نمایشی", HealthRules.Warning,
+                $"حالت نمایشی روشن است: {Fa(accounts)} حساب نمایشی بی‌گذرواژه وارد می‌شوند. پیش از به‌کارگیری واقعی، آن را در «امنیت و ورود» خاموش کنید.",
+                new { accounts }));
+        }
 
         var worst = checks.Any(c => c.Status == "critical") ? "critical" : checks.Any(c => c.Status == "warning") ? "warning" : "ok";
         return new

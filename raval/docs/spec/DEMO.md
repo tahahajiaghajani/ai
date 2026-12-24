@@ -82,7 +82,9 @@ owner = the person, `Admit`). The job:
 When it is done:
 
 - the row offers «دریافت»: `GET /api/admin/backups/{id}/download`, streamed with range support,
-  `.RequireRateLimiting(HeavyWork.Files)`, audited `backup.downloaded`;
+  `.RequireRateLimiting(HeavyWork.Files)`, audited `backup.downloaded` by what the response sends, not by the Range
+  header asked: the whole file or a part from its first byte always, a part after it only when the same person has no
+  download of the file from the same address within a day (the rest of a download resumed); nothing for 304, 412, 416;
 - the person who asked is notified.
 
 Rights:
@@ -123,6 +125,10 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
       - the superuser of raval.json creates the database (owner = the application's role) and its extensions (the
         install's list);
       - `pg_restore` runs **as the application's role**, never the superuser, with `--no-owner --no-acl --role=<app>`;
+        a role that reaches past its database — a superuser, a member of a superuser role or of
+        `pg_execute_server_program`, `pg_write_server_files` or `pg_read_server_files`, CREATEROLE before PostgreSQL 16
+        (`RestoreToc.Powers`) — refuses the restore before anything is unpacked, and the confirmation already answers
+        409 `restore_account` (`StagedRestore.AccountProblem`), since the dump's functions, views and checks run as it;
       - it uses a TOC list (`pg_restore -l`, filtered, `-L`) that keeps only allowed entry types in Raval's schemas and
         drops `EXTENSION`, `EVENT TRIGGER`, `FOREIGN DATA WRAPPER`, `SERVER`, `USER MAPPING`, `PUBLICATION`,
         `SUBSCRIPTION`, `PROCEDURAL LANGUAGE`, and functions in languages other than sql/plpgsql. Anything unexpected
@@ -132,6 +138,12 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
    2. On success:
       - rename the live database to `<db>__before_restore_<stamp>`, dropping an older one of that name pattern first;
       - rename `<db>__restore` to `<db>`.
+
+      Both renames run in one transaction, and `applying.json` records phase `swapping` with the name the live database
+      goes under (`before`) before they run. A start that finds phase `swapping` (the server stopped while they
+      committed, or the call failed) asks the catalog: the database before under that name means they committed, and
+      the restore is finished; otherwise it is given up as below. When PostgreSQL does not answer, `applying.json` is
+      kept for the next start.
 
       On failure: drop `<db>__restore`, keep the live database, and record the error for the page.
    3. Then, against the restored database:
@@ -158,7 +170,10 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
    The page meanwhile shows a full-screen «در حال بازگردانی…». It polls `/api/health` until the server answers, then
    goes to the sign-in page with a notice. A failed apply shows its error on the Operations page:
    `GET /api/admin/backups/restore/last`.
-4. **CLI.** `raval restore` also accepts a `.ravbak`: it extracts to a temp folder and continues as today.
+4. **CLI.** `raval restore FILE.ravbak` restores a package as step 3 does, never as the superuser: with the service
+   stopped it copies the package among the uploads, writes the request (`RestorePerson.CommandLine`, audited without
+   an actor) and runs `StagedRestore.ApplyPending` at once; the key plan comes from `--key-file` / `--keep-key` as
+   for a backup folder. A refused package exits 1 and changes nothing; the copy is not kept.
 5. **First run.** On a system with no forms or processes of its own, the home page shows system administrators one card
    «شروع سریع». It links to the import, and to the demo package when one is downloaded.
 
@@ -166,7 +181,8 @@ Tests:
 
 - package round trip: write, inspect, restore into another database;
 - the TOC filter refuses an event trigger or a foreign server;
-- zip slip and a size bomb are refused;
+- zip slip and a size bomb are refused; so is a zip whose end record (or Zip64 record) declares more entries than the
+  limit or than its length can hold, before .NET reads its central directory into memory;
 - a newer version is refused;
 - same key versus other key: the audit chain verifies after the restore, and the foreign rows are kept;
 - rights: an administrator without ManageBackups is refused, and an API token is refused with `session_required`;

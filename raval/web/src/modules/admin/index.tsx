@@ -6,6 +6,7 @@ import {
 } from "@ant-design/icons";
 import type { RavalModule } from "@/app/modules";
 import { ADMIN_CODES, Guard } from "./shared";
+import { QuickStart } from "./QuickStart";
 
 const pages = {
   home: lazy(() => import("./pages/AdminHome")),
@@ -92,5 +93,7 @@ export default {
     { path: "my-access", element: page(pages.mine) },
     { path: "access/request", element: page(pages.request) },
   ],
+  // «شروع سریع»: system administrators of a system with nothing of its own yet (it renders nothing for anyone else)
+  homeWidgets: [{ key: "quick-start", order: 1, span: 24, render: () => <QuickStart /> }],
 } satisfies RavalModule;
 
