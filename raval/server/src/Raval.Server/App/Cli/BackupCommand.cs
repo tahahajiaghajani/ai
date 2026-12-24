@@ -426,8 +426,8 @@ internal static class RestoreCommand
             if (outcome?["ok"]?.GetValue<bool>() != true)
                 throw new SetupException("the package was not restored: " + (outcome?["error"]?.GetValue<string>() ?? "no outcome") +
                                          $" ({StagedRestore.LastFile(o)}, {outcome?["log"]?.GetValue<string>() ?? "no log"})");
-            foreach (var w in outcome["warnings"]?.AsArray() ?? []) if (w is not null) log.Warn(w.GetValue<string>());
-            if (outcome["before"]?.GetValue<string>() is { } before) log.Info($"the database before the restore is kept as {before}");
+            // the restore's own log has told the warnings and the name the database before is kept under
+            if (outcome["log"]?.GetValue<string>() is { } restoreLog) log.Info($"the restore's log: {restoreLog}");
             service.Start();
             log.Step("restore finished");
             return 0;
