@@ -11,7 +11,7 @@ function sections() {
   const state = {
     process: {
       connectorAllowedHosts: [] as string[], connectorTimeoutSeconds: 30, connectorMaxResponseKb: 4096, connectorRetries: 3,
-      aiCaseSummary: true, aiProcessGeneration: true, aiTasks: true, maxStepsPerTransaction: 5000, livePushLimit: 300,
+      aiCaseSummary: true, aiProcessGeneration: true, aiComposer: true, aiTasks: true, maxStepsPerTransaction: 5000, livePushLimit: 300,
     } as Record<string, any>,
     automation: {
       enabled: true, dispatchSeconds: 3, maxChainDepth: 3, defaultRateLimit: 10, maxRunsPerRulePerHour: 1000, scheduleBatch: 500,

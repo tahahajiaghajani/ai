@@ -59,6 +59,7 @@ function ProcessSettingsForm() {
       <Card size="small" type="inner" title="هوش مصنوعی در فرایندها" style={{ marginBottom: 16 }}>
         <Space wrap size="large">
           <Form.Item name="aiProcessGeneration" valuePropName="checked" noStyle><Checkbox>ساخت فرایند از توضیح</Checkbox></Form.Item>
+          <Form.Item name="aiComposer" valuePropName="checked" noStyle><Checkbox>ساخت کامل فرایند و فرم‌ها با هوش مصنوعی</Checkbox></Form.Item>
           <Form.Item name="aiCaseSummary" valuePropName="checked" noStyle><Checkbox>خلاصهٔ پرونده</Checkbox></Form.Item>
           <Form.Item name="aiTasks" valuePropName="checked" noStyle><Checkbox>وظیفهٔ هوش مصنوعی در فرایند</Checkbox></Form.Item>
         </Space>

@@ -102,7 +102,18 @@ function CreateProcess({ open, workspaces, fixed, onClose }: { open: boolean; wo
   const qc = useQueryClient();
   const [form] = Form.useForm();
   const [busy, setBusy] = useState(false);
+  const start = Form.useWatch("start", form);
+  const composing = start === "compose";
   const submit = async (v: any) => {
+    if (v.start === "compose") {
+      // the composer creates nothing until its preview is accepted: only the workspace and the name go along
+      const qs = new URLSearchParams({ workspaceId: fixed?.id ?? v.workspaceId });
+      if (v.name?.trim()) qs.set("name", v.name.trim());
+      onClose();
+      form.resetFields();
+      nav(`/processes/compose?${qs}`);
+      return;
+    }
     setBusy(true);
     try {
       const r = await api.post<{ id: string }>("/processes", {
@@ -126,16 +137,21 @@ function CreateProcess({ open, workspaces, fixed, onClose }: { open: boolean; wo
             <Select options={workspaces.map((w) => ({ value: w.id, label: w.name }))} />
           </Form.Item>
         )}
-        <Form.Item name="name" label="نام" rules={[{ required: true, message: "نام لازم است" }]}><Input /></Form.Item>
-        <Form.Item name="key" label="کلید لاتین" rules={[{ required: true, pattern: /^[a-z][a-z0-9_-]{1,60}$/, message: "حروف کوچک لاتین، عدد، - و _" }]}><Input className="ltr" /></Form.Item>
-        <Form.Item name="category" label="دسته"><Input placeholder="مثلاً اعتبارات" /></Form.Item>
-        <Form.Item name="description" label="توضیح"><Input.TextArea rows={2} /></Form.Item>
+        <Form.Item name="name" label={composing ? "نام (اختیاری)" : "نام"} rules={[{ required: !composing, message: "نام لازم است" }]}><Input /></Form.Item>
+        {!composing && (
+          <>
+            <Form.Item name="key" label="کلید لاتین" rules={[{ required: true, pattern: /^[a-z][a-z0-9_-]{1,60}$/, message: "حروف کوچک لاتین، عدد، - و _" }]}><Input className="ltr" /></Form.Item>
+            <Form.Item name="category" label="دسته"><Input placeholder="مثلاً اعتبارات" /></Form.Item>
+            <Form.Item name="description" label="توضیح"><Input.TextArea rows={2} /></Form.Item>
+          </>
+        )}
         <Form.Item name="start" label="شروع طراحی با">
           <Radio.Group>
             <Space orientation="vertical">
               <Radio value="simple">زنجیرهٔ تأیید ساده</Radio>
               <Radio value="design">طراح کامل BPMN</Radio>
               <Radio value="ai">پیش‌نویس از شرح فارسی (هوش مصنوعی)</Radio>
+              <Radio value="compose">ساخت کامل با هوش مصنوعی (فرم‌ها، مراحل و مسئولان)</Radio>
             </Space>
           </Radio.Group>
         </Form.Item>
