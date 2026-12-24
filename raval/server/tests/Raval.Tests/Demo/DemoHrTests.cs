@@ -406,7 +406,8 @@ public sealed class DemoHrTests(DemoFixture demo, ITestOutputHelper output) : IC
 
     // ============================================================================================ the building blocks
     /// <summary>What the other workspaces build with and HR does not use — a case variable's person, the doer of an earlier
-    /// step, a unit's queue, custom outcomes with a rework loop, a connector by its config — publishes lint-clean and runs.</summary>
+    /// step, a unit's queue, custom outcomes with a rework loop, a connector by its config — publishes lint-clean and runs; a
+    /// library of its own permissions takes a person's upload and refuses an outsider's.</summary>
     [DbFact]
     public async Task TheBuildingBlocksOfOtherWorkspacesPublishLintCleanAndRun()
     {
@@ -466,5 +467,21 @@ public sealed class DemoHrTests(DemoFixture demo, ITestOutputHelper output) : IC
         var e = await Assert.ThrowsAsync<InvalidOperationException>(() => ctx.CompleteTask("pmo.head", other.Id, "بررسی", "approve", ct: ct));
         Assert.Contains("dev.head", e.Message);
         await Assert.ThrowsAsync<InvalidOperationException>(() => ctx.CompleteTask("dev.head", other.Id, "تأیید پاسخ", "approve", ct: ct));
+
+        // a library of its own permissions (everyone reads, the HR team keeps it), a folder and a document
+        var library = await ctx.CreateLibrary(DemoHr.WorkspaceKey, "hr-forms", "فرم‌های امور کارکنان", ct: ct);
+        await ctx.BreakInheritance(library.SecurableId, ct: ct);
+        await ctx.Grant(library.SecurableId, DemoPrincipal.Group("hr-team"), "full_control", ct: ct);
+        await ctx.Grant(library.SecurableId, DemoPrincipal.Everyone, "read", ct: ct);
+        var folder = await ctx.CreateFolder(library.Id, "مرخصی", ct: ct);
+        var doc = await ctx.UploadDocument("hr.head", library.Id, folder, "آیین-نامه-مرخصی.pdf",
+            DemoFiles.Pdf("آیین‌نامهٔ مرخصی", "مرخصی استحقاقی سالانه بیست‌وشش روز است."), DemoFiles.PdfType, title: "آیین‌نامهٔ مرخصی", ct: ct);
+        Assert.Equal((library.Id, (Guid?)folder, "آیین‌نامهٔ مرخصی"), await Db.One<(Guid, Guid?, string)>(
+            "select library_id, folder_id, title from docs.documents where id = @doc", new { doc }));
+        // a person outside the team reads it but cannot add one
+        Assert.Equal(HttpStatusCode.OK, (await (await S.As("pm.hosseini")).GetAsync($"/api/documents/{doc}")).StatusCode);
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ctx.UploadDocument("pm.hosseini", library.Id, folder, "x.pdf", DemoFiles.Pdf("x"), DemoFiles.PdfType, ct: ct));
+        Assert.Contains("«x.pdf» was not uploaded", refused.Message);
     }
 }
