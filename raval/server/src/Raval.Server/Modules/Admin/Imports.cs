@@ -167,6 +167,8 @@ public sealed class ImportService(RavalOptions options, SettingsService settings
         if ((input.Confirm ?? "").Trim() != StagedRestore.ConfirmWord)
             throw ApiException.BadRequest($"برای بازگردانی واژهٔ «{StagedRestore.ConfirmWord}» را بنویسید.", "confirm_required");
         var info = Find(id);
+        // refused at the next start all the same (StagedRestore.Prepare): the server is not stopped for nothing
+        if (await StagedRestore.AccountProblem(options, ct) is { } refusal) throw ApiException.Conflict(refusal, "restore_account");
         var method = await AuthModule.Reauthenticate(who, input.Password, input.Code, sp, ct);
 
         var current = MasterKeyEscrow.KeyIdOf(options.Security.MasterKey);

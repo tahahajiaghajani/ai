@@ -66,6 +66,21 @@ public static partial class StagedRestore
 {
     public const string ConfirmWord = "بازگردانی";
 
+    /// <summary>The refusal when the application's account has <see cref="RestoreToc.PowersSql"/>: a package's code runs
+    /// as that account while it is restored.</summary>
+    public static string AccountRefusal(string user) =>
+        $"حساب پایگاه دادهٔ برنامه ({user}) مدیر کل PostgreSQL است یا به برنامه‌ها و فایل‌های سرور دسترسی دارد؛ بستهٔ پشتیبان با چنین حسابی بازگردانده نمی‌شود، " +
+        "چون کد درون بسته با همین اختیارها اجرا می‌شود. در raval.json حسابی بدون این اختیارها (db.username) و حساب مدیر PostgreSQL (db.adminUsername) را بدهید؛ چیزی جایگزین نشد.";
+
+    /// <summary>Why a restore would be refused for the application's account (<see cref="AccountRefusal"/>), asked as the
+    /// account itself before a request is written, so the server is not stopped for nothing; null when it may run.</summary>
+    public static async Task<string?> AccountProblem(RavalOptions o, CancellationToken ct)
+    {
+        await using var c = new NpgsqlConnection(PgServer.ConnectionString(o.Db.Host, o.Db.Port, o.Db.Database, o.Db.Username, o.Db.Password ?? "", 15));
+        await c.OpenAsync(ct);
+        return (await RestoreToc.Powers(c, o.Db.Username, ct)).Count > 0 ? AccountRefusal(o.Db.Username) : null;
+    }
+
     public static string Folder(RavalOptions o) => Path.Combine(o.DataDir, "restore");
     public static string IncomingFolder(RavalOptions o) => Path.Combine(Folder(o), "incoming");
     public static string DoneFolder(RavalOptions o) => Path.Combine(Folder(o), "done");
@@ -315,6 +330,12 @@ public static partial class StagedRestore
                     throw new RestoreRefusedException("حساب پایگاه دادهٔ raval.json اجازهٔ ساختن پایگاه داده ندارد؛ حساب مدیر PostgreSQL (db.adminUsername) را در raval.json بدهید.");
                 if (!await c.ExecuteScalarAsync<bool>("select exists(select 1 from pg_database where datname = @d)", new { d = _live }))
                     throw new RestoreRefusedException($"پایگاه دادهٔ {_live} پیدا نشد.");
+                // the package's code runs as the application's account: never one that reaches past its own database
+                if (await RestoreToc.Powers(c, options.Db.Username, ct) is { Count: > 0 } powers)
+                {
+                    log.Error($"the application's account {options.Db.Username} has {string.Join(", ", powers)}");
+                    throw new RestoreRefusedException(AccountRefusal(options.Db.Username));
+                }
             }
 
             // unpacked and checked: the dump and every attachment against their digests

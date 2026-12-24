@@ -39,12 +39,17 @@ public sealed class RecordedRestart(IHostApplicationLifetime lifetime, IServiceP
 
 /// <summary>
 /// The whole server on a database of its own that is stopped and started again on the same data folder and database —
-/// what a restore from a file does: its start applies the restore waiting (<see cref="StagedRestore"/>).
+/// what a restore from a file does: its start applies the restore waiting (<see cref="StagedRestore"/>). Its accounts
+/// are an installation's (<c>raval setup</c>): the application's own role owns the database and is no superuser, and the
+/// test server's superuser is raval.json's <c>db.adminUsername</c>; the server's start migrates and seeds as the role.
 /// </summary>
 public sealed class PackageServer : IAsyncDisposable
 {
     public const string Password = "Test-Pass-12345";
-    public TestDb Database { get; } = new();
+    /// <summary>The live database (a restore swaps another one in under this name).</summary>
+    public string Name { get; } = "raval_t_" + Guid.NewGuid().ToString("N")[..12];
+    /// <summary>The application's account (db.username).</summary>
+    public string Role => Name + "_app";
     public RavalOptions Options { get; private set; } = null!;
     public WebApplication App { get; private set; } = null!;
     private readonly FakeAiGateway _ai = new();
@@ -53,22 +58,43 @@ public sealed class PackageServer : IAsyncDisposable
     public static async Task<PackageServer> Start(string? masterKey = null)
     {
         var s = new PackageServer();
-        await s.Database.InitializeAsync();
-        var cs = new NpgsqlConnectionStringBuilder(s.Database.ConnectionString);
-        var dataDir = Path.Combine(Path.GetTempPath(), "raval-package-test-" + s.Database.Name);
+        var su = new NpgsqlConnectionStringBuilder(TestDb.ServerConnection);
+        var dataDir = Path.Combine(Path.GetTempPath(), "raval-package-test-" + s.Name);
         Directory.CreateDirectory(dataDir);
         s.Options = new RavalOptions
         {
             DataDir = dataDir,
             ConfigFile = Path.Combine(dataDir, "raval.json"),
-            Db = { Host = cs.Host!, Port = cs.Port, Database = cs.Database!, Username = cs.Username!, Password = cs.Password, PgBinDir = TestDb.PgBin },
+            Db =
+            {
+                Host = su.Host!, Port = su.Port, Database = s.Name, Username = s.Role, Password = "app-" + Guid.NewGuid().ToString("N"),
+                AdminUsername = su.Username, AdminPassword = su.Password, PgBinDir = TestDb.PgBin,
+            },
             Security = { MasterKey = masterKey ?? SecretProtector.NewKey(), WindowsAuth = false },
             Server = { HttpPort = 0, HttpsPort = 0 },
             Ai = { Runtime = "off" },
         };
-        s.App = s.Build();
-        await s.App.StartAsync();
-        return s;
+        try
+        {
+            // as setup makes them: the role, its database, the extensions only a superuser may create
+            await using (var c = new NpgsqlConnection(TestDb.ServerConnection))
+            {
+                await c.OpenAsync();
+                await c.ExecuteAsync($"create role \"{s.Role}\" login password '{s.Options.Db.Password}'");
+                await c.ExecuteAsync($"create database \"{s.Name}\" owner \"{s.Role}\" encoding 'UTF8' template template0");
+            }
+            await using (var c = await s.Open())
+                foreach (var ext in new[] { "vector", "pg_trgm", "citext", "pgcrypto" })
+                    await c.ExecuteAsync($"create extension if not exists {ext}");
+            s.App = s.Build();
+            await s.App.StartAsync();
+            return s;
+        }
+        catch
+        {
+            await s.DisposeAsync();
+            throw;
+        }
     }
 
     private WebApplication Build() => ServerHost.Build([], Options, s =>
@@ -93,11 +119,11 @@ public sealed class PackageServer : IAsyncDisposable
     public RecordedRestart Restarts => (RecordedRestart)App.Services.GetRequiredService<ServerRestart>();
     public T Get<T>() where T : notnull => App.Services.GetRequiredService<T>();
 
-    /// <summary>A connection of its own (no pool): the database behind the name changes with a restore.</summary>
+    /// <summary>A connection of its own (no pool) as the test server's superuser: the database behind the name changes
+    /// with a restore.</summary>
     public async Task<NpgsqlConnection> Open(string? database = null)
     {
-        var cs = new NpgsqlConnectionStringBuilder(Database.ConnectionString) { Pooling = false };
-        if (database is not null) cs.Database = database;
+        var cs = new NpgsqlConnectionStringBuilder(TestDb.ServerConnection) { Database = database ?? Name, Pooling = false };
         var c = new NpgsqlConnection(cs.ConnectionString);
         await c.OpenAsync();
         return c;
@@ -174,20 +200,21 @@ public sealed class PackageServer : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        try
-        {
-            await App.StopAsync();
-            await App.DisposeAsync();
-        }
-        catch (ObjectDisposedException) { }
+        if (App is not null)
+            try
+            {
+                await App.StopAsync();
+                await App.DisposeAsync();
+            }
+            catch (ObjectDisposedException) { }
         NpgsqlConnection.ClearAllPools();
         await using (var c = new NpgsqlConnection(TestDb.ServerConnection))
         {
             await c.OpenAsync();
-            foreach (var name in await c.QueryAsync<string>("select datname from pg_database where starts_with(datname, @p)", new { p = Database.Name + "__" }))
+            foreach (var name in await c.QueryAsync<string>("select datname from pg_database where datname = @n or starts_with(datname, @p)", new { n = Name, p = Name + "__" }))
                 await c.ExecuteAsync($"drop database if exists \"{name}\" with (force)");
+            await c.ExecuteAsync($"drop role if exists \"{Role}\"");
         }
-        await Database.DisposeAsync();
         try { Directory.Delete(Options.DataDir, true); } catch { }
     }
 
@@ -306,8 +333,8 @@ public class PackageRestoreTests
                 select count(*) from core.audit_log where action = 'system.restored' and actor_id = @adminId and details->>'sha256' = @sha
                 """, new { adminId, sha }));
             // the database before the restore is kept beside it, the one restored into is gone
-            Assert.Equal(1, await s.Scalar<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = s.Database.Name + "__before_restore_" }));
-            Assert.Equal(0, await s.Scalar<long>("select count(*) from pg_database where datname = @d", new { d = s.Database.Name + "__restore" }));
+            Assert.Equal(1, await s.Scalar<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = s.Name + "__before_restore_" }));
+            Assert.Equal(0, await s.Scalar<long>("select count(*) from pg_database where datname = @d", new { d = s.Name + "__restore" }));
             // the export the package was written during does not run again here
             Assert.Equal(0, await s.Scalar<long>("select count(*) from core.jobs where kind = 'admin.export' and status in ('queued', 'running')"));
 
@@ -478,7 +505,7 @@ public class PackageRestoreTests
                 Assert.False(StagedRestore.HasPending(b.Options));
                 // the live database is the one from before, nothing was made beside it
                 Assert.Equal(1, await b.Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
-                Assert.Equal(0, await b.Scalar<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = b.Database.Name + "__" }));
+                Assert.Equal(0, await b.Scalar<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = b.Name + "__" }));
                 Assert.Equal(0, await b.Scalar<long>("select count(*) from pg_event_trigger"));
                 Assert.Equal(outcome.Str("error"), StagedRestore.Last(b.Options)!.Str("error"));
                 Assert.True(await b.Scalar<long>("select count(*) from core.audit_log where action = 'system.restore_failed' and details->>'sha256' = @sha", new { sha }) == 1);
@@ -492,6 +519,137 @@ public class PackageRestoreTests
         finally
         {
             foreach (var (file, _) in packages) File.Delete(file);
+        }
+    }
+
+    [DbFact]
+    public async Task A_package_is_never_restored_as_an_account_that_reaches_past_its_database()
+    {
+        var key = SecretProtector.NewKey();
+        var package = Temp("program.ravbak");
+        var marker = Temp("ran.txt");
+        await using (var a = await PackageServer.Start(key))
+        {
+            // the package's code, made by the application's account as anyone who can write a package can make it: a
+            // materialized view whose function runs a program of the server's machine once it runs in the database a
+            // restore restores into, where pg_restore refreshes the view as the account it runs as
+            await using var c = await a.Open();
+            await c.ExecuteAsync($$"""
+                set role "{{a.Role}}";
+                create function core.t_probe() returns integer language plpgsql as $f$
+                begin
+                  if right(current_database(), 9) = '__restore' then
+                    execute format('copy (select 1 where false) to program %L', 'echo ran > "{{marker}}"');
+                  end if;
+                  return 1;
+                end $f$;
+                create materialized view core.t_mv as select core.t_probe() as v;
+                reset role;
+                """);
+            await BackupPackage.Write(a.Options, a.Options.Db.Database, a.Options.BlobsDir, package, "export", CancellationToken.None);
+        }
+        await using var b = await PackageServer.Start(key);
+        var adminId = await b.User("acct_admin", admin: true);
+        await using (var c = await b.Open()) await c.ExecuteAsync("insert into core.settings (key, value) values ('live_marker', '{}'::jsonb)");
+        async Task Role(string sql)
+        {
+            await using var c = await b.Open("postgres");
+            await c.ExecuteAsync(sql);
+        }
+        // staged as the page stages it, applied as the next start applies it
+        async Task<JsonNode> Apply(RavalOptions options)
+        {
+            Directory.CreateDirectory(StagedRestore.IncomingFolder(b.Options));
+            var id = Guid.NewGuid();
+            var staged = Path.Combine(StagedRestore.IncomingFolder(b.Options), $"{id:N}.ravbak");
+            File.Copy(package, staged);
+            var keyId = MasterKeyEscrow.KeyIdOf(key);
+            StagedRestore.Request(b.Options, new RestoreRequest(id, staged, "program.ravbak", await BackupPackage.Sha256(staged, CancellationToken.None),
+                DateTime.UtcNow, new RestorePerson(adminId, "acct_admin", "acct_admin"), "same", keyId, keyId, "the same key"));
+            return (await StagedRestore.ApplyPending(options))!;
+        }
+        async Task Kept(JsonNode outcome, string? refusedFor)
+        {
+            Assert.False(outcome["ok"]!.GetValue<bool>(), outcome.ToJsonString());
+            if (refusedFor is not null) Assert.Equal(StagedRestore.AccountRefusal(refusedFor), outcome.Str("error"));
+            else Assert.Contains("pg_restore", outcome.Str("error"));
+            Assert.False(File.Exists(marker), "the package's code ran a program of the server's machine");
+            Assert.False(StagedRestore.HasPending(b.Options));
+            Assert.Equal(1, await b.Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
+            Assert.Equal(0, await b.Scalar<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = b.Name + "__" }));
+        }
+        try
+        {
+            // a superuser as the application's account and no db.adminUsername (a development setup on the superuser)
+            var su = new NpgsqlConnectionStringBuilder(TestDb.ServerConnection);
+            var onSuperuser = new RavalOptions
+            {
+                DataDir = b.Options.DataDir,
+                ConfigFile = b.Options.ConfigFile,
+                Db = { Host = su.Host!, Port = su.Port, Database = b.Name, Username = su.Username!, Password = su.Password, PgBinDir = TestDb.PgBin },
+                Security = { MasterKey = key, WindowsAuth = false },
+            };
+            await Kept(await Apply(onSuperuser), su.Username!);
+
+            // the application's account made a superuser after setup
+            await Role($"alter role \"{b.Role}\" superuser");
+            await Kept(await Apply(b.Options), b.Role);
+            await Role($"alter role \"{b.Role}\" nosuperuser");
+
+            // given the server's programs: refused at the confirmation already (the server does not stop), and at the start
+            await Role($"grant pg_execute_server_program to \"{b.Role}\"");
+            var admin = await b.Login("acct_admin");
+            var (status, info) = await PackageServer.Upload(admin, package);
+            Assert.True(status == 200, info?.ToJsonString());
+            var asked = await admin.Send(HttpMethod.Post, $"/api/admin/backups/import/{info!.Str("id")}/restore",
+                new { confirm = "بازگردانی", password = PackageServer.Password });
+            Assert.Equal((409, "restore_account"), (asked.Status, asked.Body.Str("code")));
+            Assert.Equal(StagedRestore.AccountRefusal(b.Role), asked.Body.Str("title"));
+            Assert.False(StagedRestore.HasPending(b.Options));
+            Assert.True(b.Restarts.Stops.IsEmpty);
+            await Kept(await Apply(b.Options), b.Role);
+            await Role($"revoke pg_execute_server_program from \"{b.Role}\"");
+
+            // the account setup makes: the package's code runs without the server's programs and pg_restore stops at it
+            await Kept(await Apply(b.Options), null);
+        }
+        finally
+        {
+            await Role($"alter role \"{b.Role}\" nosuperuser; revoke pg_execute_server_program from \"{b.Role}\"");
+            File.Delete(package);
+            File.Delete(marker);
+        }
+    }
+
+    [DbFact]
+    public async Task The_powers_a_restore_refuses_are_found_through_memberships()
+    {
+        var p = "raval_t_pw_" + Guid.NewGuid().ToString("N")[..8];
+        await using var c = new NpgsqlConnection(TestDb.ServerConnection);
+        await c.OpenAsync();
+        try
+        {
+            await c.ExecuteAsync($"""
+                create role {p}_plain login;
+                create role {p}_su superuser nologin;
+                create role {p}_mid nologin;
+                grant pg_read_server_files to {p}_mid;
+                create role {p}_nested login in role {p}_mid;
+                create role {p}_noinherit login noinherit in role {p}_mid;
+                create role {p}_sumember login in role {p}_su;
+                create role {p}_writer login in role pg_write_server_files;
+                """);
+            Assert.Empty(await RestoreToc.Powers(c, p + "_plain", CancellationToken.None));
+            Assert.Empty(await RestoreToc.Powers(c, p + "_unknown", CancellationToken.None));
+            Assert.Equal(new[] { "pg_read_server_files" }, await RestoreToc.Powers(c, p + "_nested", CancellationToken.None));
+            Assert.Equal(new[] { "pg_read_server_files" }, await RestoreToc.Powers(c, p + "_noinherit", CancellationToken.None));
+            Assert.Equal(new[] { $"member of the superuser {p}_su" }, await RestoreToc.Powers(c, p + "_sumember", CancellationToken.None));
+            Assert.Equal(new[] { "pg_write_server_files" }, await RestoreToc.Powers(c, p + "_writer", CancellationToken.None));
+            Assert.Equal(new[] { "superuser" }, await RestoreToc.Powers(c, new NpgsqlConnectionStringBuilder(TestDb.ServerConnection).Username!, CancellationToken.None));
+        }
+        finally
+        {
+            await c.ExecuteAsync($"drop role if exists {p}_plain, {p}_nested, {p}_noinherit, {p}_sumember, {p}_writer, {p}_mid, {p}_su");
         }
     }
 

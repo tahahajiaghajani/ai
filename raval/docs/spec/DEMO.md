@@ -123,6 +123,10 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
       - the superuser of raval.json creates the database (owner = the application's role) and its extensions (the
         install's list);
       - `pg_restore` runs **as the application's role**, never the superuser, with `--no-owner --no-acl --role=<app>`;
+        a role that reaches past its database — a superuser, a member of a superuser role or of
+        `pg_execute_server_program`, `pg_write_server_files` or `pg_read_server_files`, CREATEROLE before PostgreSQL 16
+        (`RestoreToc.Powers`) — refuses the restore before anything is unpacked, and the confirmation already answers
+        409 `restore_account` (`StagedRestore.AccountProblem`), since the dump's functions, views and checks run as it;
       - it uses a TOC list (`pg_restore -l`, filtered, `-L`) that keeps only allowed entry types in Raval's schemas and
         drops `EXTENSION`, `EVENT TRIGGER`, `FOREIGN DATA WRAPPER`, `SERVER`, `USER MAPPING`, `PUBLICATION`,
         `SUBSCRIPTION`, `PROCEDURAL LANGUAGE`, and functions in languages other than sql/plpgsql. Anything unexpected

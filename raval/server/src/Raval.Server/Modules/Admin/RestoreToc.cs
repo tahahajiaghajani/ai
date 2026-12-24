@@ -13,7 +13,8 @@ namespace Raval.Modules.Admin;
 /// not SQL — an event trigger, a foreign-data wrapper, server or user mapping, a foreign table, a publication or
 /// subscription, a procedural language, a function in a language other than SQL and PL/pgSQL — and any kind of entry Raval
 /// does not make refuses the whole package before a database is created. pg_restore then runs as the application's own
-/// account (no superuser), and <see cref="CatalogProblems"/> checks the restored catalog once more.
+/// account — never one with <see cref="PowersSql"/>, which the restore refuses before anything else — and
+/// <see cref="CatalogProblems"/> checks the restored catalog once more.
 /// </summary>
 internal static partial class RestoreToc
 {
@@ -230,6 +231,33 @@ internal static partial class RestoreToc
                    || '|' || datallowconn::text || '|' || datconnlimit::text || '|' || pg_get_userbyid(datdba)
             from pg_database d where datname = @database
             """, new { database }, cancellationToken: ct));
+
+    /// <summary>
+    /// What an account must not have to run a package's SQL — the function bodies, index expressions, checks and views a
+    /// dump runs while it is restored (a materialized view is refreshed, a check calls its function on every row) all run
+    /// as the account pg_restore runs as: being a superuser, being able to become one (a member of a superuser role),
+    /// reaching the server's programs or files (<c>pg_execute_server_program</c>, <c>pg_write_server_files</c>,
+    /// <c>pg_read_server_files</c>), or CREATEROLE before PostgreSQL 16 (which could grant it those). With any of it the
+    /// package's code runs on the machine and in every database, past what the entry list and the catalog checks contain.
+    /// Empty when the account has none (or does not exist).
+    /// </summary>
+    internal const string PowersSql = """
+        select case when r.rolsuper then 'superuser' when s.rolsuper then 'member of the superuser ' || s.rolname else s.rolname::text end
+        from pg_roles r join pg_roles s
+          on (r.rolsuper and s.oid = r.oid)
+          or (not r.rolsuper and s.oid <> r.oid
+              and (s.rolsuper or s.rolname in ('pg_execute_server_program', 'pg_write_server_files', 'pg_read_server_files'))
+              and pg_has_role(r.oid, s.oid, 'MEMBER'))
+        where r.rolname = @role
+        union all
+        select 'createrole' from pg_roles
+        where rolname = @role and rolcreaterole and not rolsuper and current_setting('server_version_num')::int < 160000
+        order by 1
+        """;
+
+    /// <summary><see cref="PowersSql"/> of <paramref name="role"/>, asked on any connection (the catalog is everyone's).</summary>
+    internal static async Task<List<string>> Powers(NpgsqlConnection c, string role, CancellationToken ct) =>
+        (await c.QueryAsync<string>(new CommandDefinition(PowersSql, new { role }, cancellationToken: ct))).ToList();
 
     /// <summary>The application's account as it was before pg_restore ran as it: a role may change its own password and its
     /// own settings, which the restore must not.</summary>
