@@ -46,8 +46,10 @@ public class PackageRightsTests(AdminApp app) : IClassFixture<AdminApp>
             Assert.Equal(403, await c.Status(HttpMethod.Get, $"/api/admin/backups/{export}/download"));
             Assert.Equal(403, await c.Status(HttpMethod.Post, $"/api/admin/backups/import/{Guid.NewGuid()}/restore", new { confirm = "بازگردانی", password = "x" }));
             Assert.Equal(403, await c.Status(HttpMethod.Post, "/api/admin/backups/import/demo"));
-            Assert.False((await c.GetJson("/api/admin/backups/quick-start"))["show"]!.GetValue<bool>());
         }
+        // «شروع سریع»: no card for one who manages backups without being a system administrator, a refusal for the rest
+        Assert.False((await (await app.Login("pr_operator")).GetJson("/api/admin/backups/quick-start"))["show"]!.GetValue<bool>());
+        Assert.Equal(403, await (await app.Login("pr_security")).Status(HttpMethod.Get, "/api/admin/backups/quick-start"));
         Assert.Equal(0, await app.Db.Scalar<long>("select count(*) from core.jobs where kind = 'admin.export'"));
         // the operator still sees the outcome of the last restore on the backups tab
         Assert.Equal(200, await (await app.Login("pr_operator")).Status(HttpMethod.Get, "/api/admin/backups/restore/last"));

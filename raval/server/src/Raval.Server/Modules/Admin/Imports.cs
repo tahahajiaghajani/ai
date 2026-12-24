@@ -349,9 +349,11 @@ public sealed class ImportService(RavalOptions options, SettingsService settings
 
         g.MapGet("/quick-start", async (UserContext who, AccessService access, Db db, ImportService imports, CancellationToken ct) =>
         {
-            // the home page asks quietly: whoever cannot restore sees no card, no refusal
+            // the home page asks only for a system administrator who manages backups; one who manages backups and may not
+            // restore (not a system administrator, a token) is told there is no card
             var u = who.Require();
-            if (!u.IsSystemAdmin || u.IsApiToken || !(await access.Global(who, ct)).Has(Perm.ManageBackups)) return Results.Ok(new { show = false });
+            await access.DemandGlobal(who, Perm.ManageBackups, ct);
+            if (!u.IsSystemAdmin || u.IsApiToken) return Results.Ok(new { show = false });
             var own = await db.Scalar<bool>("""
                 select exists(select 1 from forms.forms where deleted_at is null) or exists(select 1 from bpm.processes where deleted_at is null)
                 """, ct: ct);
