@@ -149,14 +149,18 @@ public sealed class BackupService(Db db, RavalOptions options, SettingsService s
         return (copied, bytes, total);
     }
 
-    /// <summary>Removes dumps older than KeepDays; the newest successful dump always stays.</summary>
-    private async Task<int> Prune(BackupSettings s, string folder, CancellationToken ct)
+    /// <summary>Removes dumps and full exports (<see cref="ExportService"/>) older than KeepDays; the newest successful dump
+    /// and the newest export always stay (each kind its own: an export never pushes out the last dump, nor a dump the
+    /// last export).</summary>
+    internal async Task<int> Prune(BackupSettings s, string folder, CancellationToken ct)
     {
         if (s.KeepDays <= 0) return 0;
-        var newest = await db.Scalar<Guid?>("select id from core.backups where status = 'ok' order by started_at desc, id desc limit 1", ct: ct);
+        var newest = (await db.Query<Guid>("""
+            select distinct on (kind = 'export') id from core.backups where status = 'ok' order by kind = 'export', started_at desc, id desc
+            """, ct: ct)).ToArray();
         var old = (await db.Query<(Guid Id, string? Directory, string? FileName)>("""
             select id, directory, file_name from core.backups
-            where status = 'ok' and started_at < now() - make_interval(days => @days) and id is distinct from @newest
+            where status = 'ok' and started_at < now() - make_interval(days => @days) and id <> all(@newest)
             """, new { days = s.KeepDays, newest }, ct)).ToList();
         var removed = 0;
         foreach (var b in old)

@@ -9,6 +9,8 @@ import { PageHeader } from "@/components/PageHeader";
 import { faNum } from "@/lib/persian";
 import { TIER_LABELS } from "@/modules/ai/labels";
 import { ErrorAlert, HARDWARE_TIERS, HEALTH, JsonView, Ltr, SettingsForm, TimeInput, When, bytes, run, timeRule, useRefresh } from "../shared";
+import { useMayRestore } from "../QuickStart";
+import { DownloadButton, ExportButton, LastRestore, PACKAGE_KINDS, RestoreFromFile } from "./PackageRestore";
 
 export default function OperationsPage() {
   const { can, canAny } = useAuth();
@@ -141,6 +143,10 @@ const BACKUP_STATUS: Record<string, { label: string; color: string }> = {
 
 function Backups() {
   const { can } = useAuth();
+  // «خروجی کامل» and «بازگردانی از فایل» (PackageRestore.tsx): a system administrator who manages backups
+  const mayRestore = useMayRestore();
+  const [params, setParams] = useSearchParams();
+  const startRestore = mayRestore ? (({ file: "file", demo: "demo" }) as const)[params.get("restore") ?? ""] : undefined;
   const q = useQuery({ queryKey: ["admin-backups"], queryFn: () => api.get<any>("/admin/backups"), refetchInterval: (query) => ((query.state.data as any)?.items ?? []).some((b: any) => b.status === "running") ? 3000 : 30_000 });
   const refresh = useRefresh();
   const [jobId, setJobId] = useState<string | null>(null);
@@ -154,6 +160,7 @@ function Backups() {
             <Form.Item name="at" label="ساعت (به وقت تهران)" rules={[timeRule]}><TimeInput /></Form.Item>
             <Form.Item name="keepDays" label="نگهداری (روز)"><InputNumber min={1} max={3650} /></Form.Item>
             <Form.Item name="path" label="پوشهٔ پشتیبان (خالی = پوشهٔ backups داده‌ها)" extra="بهتر است دیسک یا مسیر شبکهٔ دیگری باشد."><Input className="ltr" /></Form.Item>
+            <Form.Item name="maxImportGb" label="بیشترین اندازهٔ فایل بازگردانی (گیگابایت)"><InputNumber min={1} max={10240} /></Form.Item>
           </SettingsForm>
         )}
         <Card size="small" title="بازیابی">
@@ -161,17 +168,27 @@ function Backups() {
           <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6 }}>raval restore "&lt;backup.dump&gt;"</pre>
           <Typography.Paragraph>روی سرور دیگر، با نسخهٔ امانی کلید اصلی (زبانهٔ «کلید اصلی»):</Typography.Paragraph>
           <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6 }}>raval restore "&lt;backup.dump&gt;" --key-file "&lt;raval-master-key.json&gt;"</pre>
+          <Typography.Paragraph>فایل خروجی کامل (<Ltr>.ravbak</Ltr>) هم با «بازگردانی از فایل» یا با خط فرمان بازگردانده می‌شود:</Typography.Paragraph>
+          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6 }}>raval export --out "&lt;file.ravbak&gt;"{"\n"}raval restore "&lt;file.ravbak&gt;"</pre>
           <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>کنار هر فایل پشتیبان یک فایل json با مشخصات آن است. فایل‌های پیوست در پوشهٔ blobs کنار پشتیبان‌ها نگهداری می‌شوند.</Typography.Paragraph>
         </Card>
       </Col>
       <Col xs={24} xl={15}>
         <Card size="small" title="پشتیبان‌ها"
           extra={can("backups") && (
-            <Button type="primary" onClick={async () => { const r = await run(() => api.post<any>("/admin/backups/run"), "پشتیبان‌گیری در صف قرار گرفت.", () => refresh("admin-backups")); if (r) setJobId(r.jobId); }}>
-              پشتیبان‌گیری اکنون
-            </Button>
+            <Space wrap>
+              {mayRestore && <ExportButton />}
+              {mayRestore && (
+                <RestoreFromFile start={startRestore}
+                  onClosed={() => setParams((p) => { p.delete("restore"); return p; }, { replace: true })} />
+              )}
+              <Button type="primary" onClick={async () => { const r = await run(() => api.post<any>("/admin/backups/run"), "پشتیبان‌گیری در صف قرار گرفت.", () => refresh("admin-backups")); if (r) setJobId(r.jobId); }}>
+                پشتیبان‌گیری اکنون
+              </Button>
+            </Space>
           )}>
           <ErrorAlert error={q.error} />
+          <LastRestore />
           {d && <Typography.Paragraph type="secondary">پوشه: <Ltr>{d.folder}</Ltr> · فضای آزاد: {bytes(d.freeBytes)} · <Ltr>{d.pgDump}</Ltr></Typography.Paragraph>}
           {d?.keyId && d.keyEscrowed === false && (
             <Alert type="warning" showIcon style={{ marginBottom: 8 }}
@@ -183,7 +200,7 @@ function Backups() {
             expandable={{ rowExpandable: (b: any) => !!b.error, expandedRowRender: (b: any) => <Alert type="error" title={b.error} /> }}
             columns={[
               { title: "زمان", render: (_, b: any) => <When value={b.startedAt} /> },
-              { title: "نوع", dataIndex: "kind", render: (k) => (k === "manual" ? "دستی" : "شبانه") },
+              { title: "نوع", dataIndex: "kind", render: (k) => (k === "manual" ? "دستی" : k === "export" ? PACKAGE_KINDS.export : "شبانه") },
               { title: "وضعیت", render: (_, b: any) => <Tag color={BACKUP_STATUS[b.status]?.color}>{BACKUP_STATUS[b.status]?.label}</Tag> },
               { title: "حجم", render: (_, b: any) => bytes(b.sizeBytes) },
               { title: "فایل‌های تازه", render: (_, b: any) => (b.blobsCopied === null ? "—" : `${faNum(b.blobsCopied)} (${bytes(b.blobsBytes)})`) },
@@ -191,11 +208,14 @@ function Backups() {
               { title: "فایل", render: (_, b: any) => b.fileName && <Ltr>{b.fileName}</Ltr> },
               {
                 title: "",
-                width: 70,
+                width: 140,
                 render: (_, b: any) => can("backups") && b.status === "ok" && (
-                  <Popconfirm title="فایل این پشتیبان حذف شود؟" onConfirm={() => run(() => api.del(`/admin/backups/${b.id}`), "حذف شد.", () => refresh("admin-backups"))}>
-                    <Button size="small" type="link" danger>حذف</Button>
-                  </Popconfirm>
+                  <Space size={0}>
+                    {mayRestore && b.kind === "export" && b.exists && <DownloadButton id={b.id} />}
+                    <Popconfirm title="فایل این پشتیبان حذف شود؟" onConfirm={() => run(() => api.del(`/admin/backups/${b.id}`), "حذف شد.", () => refresh("admin-backups"))}>
+                      <Button size="small" type="link" danger>حذف</Button>
+                    </Popconfirm>
+                  </Space>
                 ),
               },
             ]} />

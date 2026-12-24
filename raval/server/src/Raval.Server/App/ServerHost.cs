@@ -36,6 +36,9 @@ public static class ServerHost
     {
         Directory.CreateDirectory(options.DataDir);
         Directory.CreateDirectory(options.LogsDir);
+        // a restore asked on the Operations page («بازگردانی از فایل») is applied before anything is built: the database it
+        // replaces is not opened yet, and a master key it adopts is the one every service starts with
+        if (Raval.Modules.Admin.StagedRestore.HasPending(options)) Raval.Modules.Admin.StagedRestore.ApplyPending(options).GetAwaiter().GetResult();
         var webRoot = options.Server.WebRoot ?? Path.Combine(AppContext.BaseDirectory, "wwwroot");
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
