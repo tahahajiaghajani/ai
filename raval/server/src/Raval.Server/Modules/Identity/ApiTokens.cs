@@ -84,7 +84,10 @@ public static class ApiScopes
         new("live", "رویدادهای زنده", "خبر لحظه‌ای تغییرهای کارتابل، اعلان‌ها و اسناد صاحب توکن", [LiveHub.Path]),
     ];
 
-    private static readonly string[] Always = ["/api/auth/me", "/api/meta", "/api/health"];
+    // demo mode (DemoMode) is in no scope on purpose and open to every token: its list is anyone's (anonymous), and its
+    // sign-in and switch are a browser's — each refuses a token itself with session_required, a clearer answer than
+    // token_scope
+    private static readonly string[] Always = ["/api/auth/me", "/api/meta", "/api/health", "/api/auth/demo"];
 
     public static bool Known(string code) => Catalog.Any(c => c.Code == code);
 

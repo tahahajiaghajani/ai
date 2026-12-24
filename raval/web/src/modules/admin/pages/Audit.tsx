@@ -14,6 +14,7 @@ import { ErrorAlert, JsonView, Ltr, When, run, useRefresh } from "../shared";
 /** Persian names of the common audit actions (others show their code). */
 const ACTIONS: Record<string, string> = {
   "auth.login": "ورود", "auth.login_failed": "ورود ناموفق", "auth.locked": "قفل حساب", "auth.password_changed": "تغییر گذرواژه",
+  "auth.demo_signin": "ورود نمایشی", "auth.demo_switch": "تغییر کاربر نمایشی",
   "user.created": "ساخت کاربر", "user.updated": "ویرایش کاربر", "user.disabled": "غیرفعال‌سازی کاربر", "user.enabled": "فعال‌سازی کاربر",
   "user.deleted": "حذف کاربر", "user.password_reset": "بازنشانی گذرواژه", "user.mfa_reset": "بازنشانی ورود دومرحله‌ای", "user.unlocked": "باز کردن قفل",
   "user.imported": "ورود گروهی کاربران", "user.exported": "خروجی کاربران",

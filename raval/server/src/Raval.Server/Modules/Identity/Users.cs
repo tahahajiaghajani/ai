@@ -163,7 +163,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         var args = new { term, status, source, unit = orgUnitId, subtree, groupId, roleId, isService, p.SafeSize, p.Offset };
         var items = await db.Rows($"""
             select u.id, u.username::text as username, u.display_name, u.email::text as email, u.mobile, u.title, u.employee_no, u.national_code,
-                   u.org_unit_id, ou.name as org_unit_name, u.source, u.status, u.is_service, u.is_system_admin, u.mfa_enabled,
+                   u.org_unit_id, ou.name as org_unit_name, u.source, u.status, u.is_service, u.is_system_admin, u.mfa_enabled, u.demo,
                    coalesce(u.locked_until > now(), false) as locked, u.last_login_at, u.created_at
             from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id
             {where}
@@ -179,7 +179,7 @@ public sealed class UserService(Db db, AccessService access, AuditService audit,
         var u = await db.Row("""
             select u.id, u.username::text as username, u.display_name, u.email::text as email, u.mobile, u.national_code, u.employee_no, u.title,
                    u.org_unit_id, ou.name as org_unit_name, u.manager_id, m.display_name as manager_name, u.source, u.external_id, u.directory_dn,
-                   u.status, u.status_reason, u.status_changed_at, u.is_service, u.is_system_admin, u.mfa_enabled, u.must_change_password,
+                   u.status, u.status_reason, u.status_changed_at, u.is_service, u.is_system_admin, u.mfa_enabled, u.demo, u.must_change_password,
                    u.failed_logins, u.locked_until, coalesce(u.locked_until > now(), false) as locked, u.last_login_at, u.password_changed_at,
                    u.attributes, u.created_at, u.updated_at, u.last_synced_at,
                    (select array_agg(a.name order by array_position(ou.path, a.id)) from iam.org_units a where a.id = any(ou.path)) as org_unit_path

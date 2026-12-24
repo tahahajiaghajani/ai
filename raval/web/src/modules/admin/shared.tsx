@@ -140,6 +140,7 @@ export function UserStatusTags({ u }: { u: any }) {
       {u.isService && <Tag color="cyan">سرویس</Tag>}
       {u.isSystemAdmin && <Tag color="magenta">مدیر سامانه</Tag>}
       {u.mfaEnabled && <Tag>دومرحله‌ای</Tag>}
+      {u.demo && <Tag color="gold">نمایشی</Tag>}
     </Space>
   );
 }
