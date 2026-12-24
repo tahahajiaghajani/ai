@@ -99,8 +99,9 @@ public sealed class ComposerCatalog(Db db, AccessService access, FormStore forms
         var components = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
         Walk(raw["components"] as JsonArray, components, parsed);
         var result = new List<CatalogField>();
-        foreach (var f in parsed.Fields)
+        foreach (var entry in parsed.Entries)
         {
+            var f = entry.Field;
             if (string.IsNullOrEmpty(f.Key)) continue;
             var def = components.TryGetValue(f.Key, out var c) ? (JsonObject)c.DeepClone() : new JsonObject { ["key"] = f.Key, ["type"] = f.Type, ["label"] = f.Label };
             result.Add(new CatalogField
@@ -108,6 +109,7 @@ public sealed class ComposerCatalog(Db db, AccessService access, FormStore forms
                 Key = f.Key, Label = f.Label, Type = f.Type, Required = f.Required, Sensitive = f.Sensitive,
                 Options = f.Options?.Select(o => o.Label ?? o.Value ?? "").Where(o => o.Length > 0).ToList() ?? [],
                 Definition = def,
+                Conditional = entry.ContainerConditions.Count > 0 || !string.IsNullOrWhiteSpace(f.VisibleIf) || !string.IsNullOrWhiteSpace(f.RequiredIf),
             });
         }
         return result;

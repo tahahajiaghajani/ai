@@ -286,12 +286,14 @@ internal sealed partial class CompileRun
             return new(text, null);
         }
 
+        // «none of these» is a neq over several values
+        var many = op == ConditionOps.In || (op == ConditionOps.Neq && values.Count > 0 && string.IsNullOrWhiteSpace(value));
         if (FieldTypes.Numeric.Contains(f.Type))
         {
             if (op is ConditionOps.Contains or ConditionOps.IsTrue or ConditionOps.IsFalse)
                 return Bad($"«{f.Label}» عدد است؛ با «بیشتر، کمتر، برابر یا نابرابر» سنجیده می‌شود.");
             var numbers = new List<string>();
-            foreach (var v in op == ConditionOps.In ? values : [value])
+            foreach (var v in many ? values : [value])
             {
                 if (Amount(v, f, what, reference) is not { } n) return new(text, null);
                 numbers.Add(n);
@@ -300,6 +302,7 @@ internal sealed partial class CompileRun
             return op switch
             {
                 ConditionOps.In => new(text, Present(Paren(string.Join(" || ", numbers.Select(n => $"{k} == {n}"))))),
+                ConditionOps.Neq when numbers.Count > 1 => new(text, Absent("!" + Paren(string.Join(" || ", numbers.Select(n => $"{k} == {n}"))))),
                 ConditionOps.Neq => new(text, Absent($"{k} != {numbers[0]}")),
                 _ => new(text, Present($"{k} {JsOp(op)} {numbers[0]}")),
             };
@@ -309,7 +312,7 @@ internal sealed partial class CompileRun
             if (op is ConditionOps.Gt or ConditionOps.Gte or ConditionOps.Lt or ConditionOps.Lte or ConditionOps.IsTrue or ConditionOps.IsFalse)
                 return Bad($"«{f.Label}» یکی از گزینه‌هایش است؛ با «برابر، نابرابر یا یکی از» سنجیده می‌شود.");
             var chosen = new List<string>();
-            foreach (var v in op == ConditionOps.In ? values : [value])
+            foreach (var v in many ? values : [value])
             {
                 if (OptionValue(f, v, what, reference) is not { } ov) return new(text, null);
                 chosen.Add(ov);
@@ -318,6 +321,7 @@ internal sealed partial class CompileRun
             return op switch
             {
                 ConditionOps.In => new(text, Present($"contains([{string.Join(", ", chosen.Select(Js))}], {k})")),
+                ConditionOps.Neq when chosen.Count > 1 => new(text, Absent($"!contains([{string.Join(", ", chosen.Select(Js))}], {k})")),
                 ConditionOps.Neq => new(text, Absent($"{k} != {Js(chosen[0])}")),
                 _ => new(text, Present($"{k} == {Js(chosen[0])}")),
             };
@@ -327,7 +331,7 @@ internal sealed partial class CompileRun
             if (op is ConditionOps.Gt or ConditionOps.Gte or ConditionOps.Lt or ConditionOps.Lte or ConditionOps.IsTrue or ConditionOps.IsFalse)
                 return Bad($"«{f.Label}» چند گزینه دارد؛ سنجیده می‌شود که گزینه‌ای در آن باشد یا نباشد.");
             var chosen = new List<string>();
-            foreach (var v in op == ConditionOps.In ? values : [value])
+            foreach (var v in many ? values : [value])
             {
                 if (OptionValue(f, v, what, reference) is not { } ov) return new(text, null);
                 chosen.Add(ov);
@@ -437,7 +441,7 @@ internal sealed partial class CompileRun
     /// path demands it. Otherwise the expression first checks it exists (an absent variable is an error in the engine).</summary>
     private bool Guaranteed(FieldInfo f, StepInfo at)
     {
-        if (!f.Required) return false;
+        if (!f.Required || f.Conditional) return false;
         if (f.EnteredBy is null) return f.Form == _case;
         return f.FilledBy.Any(x => at.Before.Contains(x) && Unconditional(x));
     }

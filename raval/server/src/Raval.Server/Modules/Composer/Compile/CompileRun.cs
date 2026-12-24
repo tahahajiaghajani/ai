@@ -19,7 +19,14 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
 {
     /// <summary>Names the engine keeps among the case variables (EngineRun.VarsFor, CompleteTask): a field by one of these
     /// names would be overwritten by the engine, or overwrite what conditions read.</summary>
-    private static readonly string[] EngineNames = ["tasks", "outcome", "initiator", "instanceId", "caseNumber", "businessKey"];
+    /// <summary>Names the engine writes into the case's variables (its own, a form record's id, a multi-instance's counters):
+    /// a field keyed so would be overwritten. A decision table's result is <c>decision_&lt;step&gt;</c> (field keys never
+    /// start so: <see cref="UniqueKey"/>).</summary>
+    private static readonly string[] EngineNames =
+    [
+        "tasks", "outcome", "initiator", "instanceId", "caseNumber", "businessKey", "recordId", "recordIdNumber", "loopCounter",
+        "nrOfInstances", "nrOfCompletedInstances", "nrOfActiveInstances",
+    ];
 
     private static readonly JsonSerializerOptions Literal = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
@@ -93,6 +100,18 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
     private void Flatten()
     {
         var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // every id the plan writes: an id made for another step (a duplicate's «a_2», a fallback «s3») never takes one of them
+        var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Reserve(List<PlanStep>? steps)
+        {
+            foreach (var p in steps ?? [])
+            {
+                if (p is null) continue;
+                if ((p.Id ?? "").Trim() is { Length: > 0 } r) reserved.Add(r);
+                foreach (var b in p.Branches ?? []) Reserve(b?.Steps);
+            }
+        }
+        Reserve(plan.Steps);
         var order = 0;
         List<StepInfo> Walk(List<PlanStep>? steps, StepInfo? parent, int branch)
         {
@@ -101,7 +120,7 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
             {
                 if (p is null) continue;
                 var raw = (p.Id ?? "").Trim();
-                var id = StepId(raw, taken, order);
+                var id = StepId(raw, taken, reserved, order);
                 var stepName = PersianText.Clean(p.Name) is { Length: > 0 } n ? n : $"مرحلهٔ {CompileText.Digits(order + 1)}";
                 var kind = StepKinds.All.FirstOrDefault(k => string.Equals(k, (p.Kind ?? "").Trim(), StringComparison.OrdinalIgnoreCase));
                 if (kind is null)
@@ -134,7 +153,7 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
     }
 
     /// <summary>A Latin id usable in node ids and in expressions (letters, digits, «_»), unique in the plan.</summary>
-    private static string StepId(string raw, HashSet<string> taken, int index)
+    private static string StepId(string raw, HashSet<string> taken, IReadOnlySet<string> reserved, int index)
     {
         var sb = new StringBuilder();
         foreach (var ch in raw)
@@ -145,7 +164,8 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
         else if (!char.IsAsciiLetter(id[0])) id = "s" + id;
         if (id.Length > 40) id = id[..40];
         var candidate = id;
-        for (var i = 2; !taken.Add(candidate); i++) candidate = id + "_" + i;
+        for (var i = 2; (!string.Equals(candidate, raw, StringComparison.OrdinalIgnoreCase) && reserved.Contains(candidate)) || !taken.Add(candidate); i++)
+            candidate = id + "_" + i;
         return candidate;
     }
 
@@ -165,7 +185,7 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
     /// decision's branch steps count after the decision only on their own path (one of them ran), a parallel block's all
     /// count after its join. Steps after an end on the same path are never reached.
     /// </summary>
-    private void ComputeBefore(List<StepInfo> sequence, List<StepInfo> before)
+    private List<StepInfo> ComputeBefore(List<StepInfo> sequence, List<StepInfo> before)
     {
         var done = new List<StepInfo>(before);
         foreach (var s in sequence)
@@ -173,12 +193,19 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
             s.Before = [.. done];
             if (s.IsBlock)
             {
-                foreach (var branch in s.Branches) ComputeBefore(branch, [.. done, s]);
+                var ends = s.Branches.Select(branch => ComputeBefore(branch, [.. done, s])).ToList();
                 done.Add(s);
-                if (s.Kind == StepKinds.Parallel) done.AddRange(s.Descendants());
+                // after a join, what every branch did on all of its own paths (a decision inside a branch: only its common part)
+                if (s.Kind == StepKinds.Parallel)
+                {
+                    var seen = done.ToHashSet();
+                    foreach (var x in ends.SelectMany(e => e))
+                        if (seen.Add(x)) done.Add(x);
+                }
             }
             else done.Add(s);
         }
+        return done;
     }
 
     private static bool IsPersonKind(string kind) => kind is StepKinds.Task or StepKinds.Approval;

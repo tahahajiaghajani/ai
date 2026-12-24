@@ -129,6 +129,8 @@ public sealed class CatalogField
     public bool Sensitive { get; init; }
     public List<string> Options { get; init; } = [];
     public JsonObject Definition { get; init; } = new();
+    /// <summary>Shown or required only under a condition (its own visibleIf/requiredIf or a container's): a record may lack it.</summary>
+    public bool Conditional { get; init; }
 }
 
 public sealed class KnownField

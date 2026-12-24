@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Raval.Core.Persian;
 using Raval.Modules.Bpm.Model;
 using Raval.Modules.Composer.Model;
+using Raval.Modules.Forms.Model;
 
 namespace Raval.Modules.Composer.Compile;
 
@@ -227,8 +228,11 @@ internal sealed partial class CompileRun
         if (onReject == "continue") return [new Exit(taskId)];
         var gate = AddNode(Fresh($"Gateway_{s.Id}_outcome"), "exclusiveGateway", "نتیجه؟", null, s);
         Flow(taskId, gate.Id);
-        // with outcomes of its own, every outcome but a rejection goes on
-        var approve = new Exit(gate.Id, "تأیید", s.Outcomes is null ? $"tasks.{taskId}.outcome == \"approve\"" : $"tasks.{taskId}.outcome != \"reject\"");
+        // with outcomes of its own, every outcome that is not negative goes on; a negative one is a rejection
+        var goOn = s.Outcomes is null ? ["approve"]
+            : s.Outcomes.OfType<JsonObject>().Where(o => J.Str(o, "type") != "negative").Select(o => J.Str(o, "key")).OfType<string>().ToList();
+        if (goOn.Count == 0) goOn = ["approve"];
+        var approve = new Exit(gate.Id, "تأیید", string.Join(" || ", goOn.Select(k => $"tasks.{taskId}.outcome == {Js(k)}")));
         var reject = new Exit(gate.Id, "رد", Default: true);
         switch (onReject)
         {
@@ -311,7 +315,10 @@ internal sealed partial class CompileRun
         if (defaultIndex < 0 && s.Branches.Count > 1)
         {
             defaultIndex = s.Branches.Count - 1;
-            Info($"«{s.Name}» مسیر «در غیر این صورت» ندارد؛ اگر هیچ شرطی برقرار نباشد مسیر «{BranchName(s, defaultIndex)}» می‌رود.", s.Id);
+            // the last branch is taken whenever no other holds, its own condition or not: the preview says so too
+            var (text, expr, _, failed) = s.BranchConditions[defaultIndex];
+            s.BranchConditions[defaultIndex] = (text is { Length: > 0 } t ? $"{t} (یا هیچ شرط دیگری برقرار نباشد)" : text, expr, true, failed);
+            Warning($"«{s.Name}» مسیر «در غیر این صورت» ندارد؛ هرگاه هیچ شرط دیگری برقرار نباشد مسیر «{BranchName(s, defaultIndex)}» می‌رود، شرط خودش برقرار باشد یا نه.", s.Id);
         }
         if (s.Branches.Count == 1 && defaultIndex == 0)
             Warning($"تصمیم «{s.Name}» فقط مسیر «در غیر این صورت» دارد و همیشه همان می‌رود.", s.Id);

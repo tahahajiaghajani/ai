@@ -109,8 +109,8 @@ internal sealed partial class CompileRun
         foreach (var form in _forms) DecideExisting(form);
         foreach (var form in _forms.Where(f => !f.IsNew))
             foreach (var f in form.Fields)
-                if (!_keys.Add(f.Key))
-                    Warning($"«{f.Label}» در فرم «{form.Title}» کلید «{f.Key}» را دارد که در این روال نام اطلاعات دیگری یا متغیری از موتور فرایند است؛ یکی جای دیگری را در متغیرهای پرونده می‌گیرد.", form.Ref);
+                if (!_keys.Add(f.Key) || f.Key.StartsWith("decision_", StringComparison.Ordinal))
+                    Error("key_collision", $"«{f.Label}» در فرم «{form.Title}» کلید «{f.Key}» را دارد که در این روال نام اطلاعات دیگری یا متغیری از موتور فرایند است؛ یکی جای دیگری را در متغیرهای پرونده می‌گیرد. به جای این فرم، فرم تازه‌ای بخواهید.", form.Ref);
         foreach (var form in _forms.Where(f => f.IsNew)) BuildNew(form);
 
         AttachFields();
@@ -208,6 +208,7 @@ internal sealed partial class CompileRun
             {
                 Form = form, Plan = pf, Key = cf.Key, Label = cf.Label, Type = cf.Type, Required = cf.Required || pf?.Required == true,
                 Sensitive = cf.Sensitive, Options = OptionsOf(cf.Definition["options"]), ReusedFromForm = existing.Title, ReusedFromKey = cf.Key,
+                Conditional = cf.Conditional || cf.Definition["visibleIf"] is not null || cf.Definition["requiredIf"] is not null,
             };
             Alias(f, cf.Label, pf?.Label, pf?.Existing);
             form.Fields.Add(f);
@@ -496,6 +497,8 @@ internal sealed partial class CompileRun
     private string UniqueKey(string key)
     {
         if (!FormLinter.KeyRe().IsMatch(key) || ExprRunner.Reserved.Contains(key)) key = "field";
+        // decision_<step> is where a decision table's result goes
+        if (key.StartsWith("decision_", StringComparison.Ordinal)) key = "f" + key;
         var candidate = key;
         for (var i = 2; !_keys.Add(candidate); i++) candidate = key + i;
         return candidate;

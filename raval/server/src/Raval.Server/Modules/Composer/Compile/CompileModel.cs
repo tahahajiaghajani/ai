@@ -118,6 +118,8 @@ internal sealed class FieldInfo
     public string? ReusedFromKey { get; set; }
     /// <summary>The labels the plan may call it by (its own, the existing field's).</summary>
     public List<string> Aliases { get; } = [];
+    /// <summary>An existing form's field shown or required only under a condition: a record may lack it.</summary>
+    public bool Conditional { get; set; }
     /// <summary>The initiator enters it on the start form.</summary>
     public bool AtStart { get; set; }
     /// <summary>The steps that enter or edit it.</summary>

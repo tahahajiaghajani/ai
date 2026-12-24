@@ -52,16 +52,24 @@ internal static class PersianAmount
         if (string.IsNullOrWhiteSpace(text)) return false;
         var tokens = Tokens(PersianText.ToLatinDigits(text.Replace('\u200C', ' ')));
         if (tokens is null) return false;
-        decimal total = 0, current = 0, lastScale = 0;
+        decimal total = 0, current = 0, lastScale = 0, justScale = 0;
         bool any = false, toman = false, negative = false;
         foreach (var (token, number) in tokens)
         {
-            if (number is { } n) { current += n; any = true; continue; }
+            if (number is { } n) { current += n; any = true; justScale = 0; continue; }
             var w = PersianText.Normalize(token);
             if (w == "و" || Ignored.Contains(w)) continue;
             if (Toman.Contains(w)) { toman = true; continue; }
             if (w == "منفی" && !any) { negative = true; continue; }
-            if (w == "نیم") { current += 0.5m; any = true; continue; }
+            if (w == "نیم")
+            {
+                // «یک میلیون و نیم» is half of the scale just said; «یک و نیم» half of one
+                if (current == 0 && justScale > 0) total += 0.5m * justScale;
+                else current += 0.5m;
+                any = true;
+                justScale = 0;
+                continue;
+            }
             if (w == "صد")
             {
                 // «سه صد» written apart is three hundred; «صد» alone a hundred
@@ -69,7 +77,7 @@ internal static class PersianAmount
                 any = true;
                 continue;
             }
-            if (Units.TryGetValue(w, out var u)) { current += u; any = true; continue; }
+            if (Units.TryGetValue(w, out var u)) { current += u; any = true; justScale = 0; continue; }
             if (Scales.TryGetValue(w, out var s))
             {
                 if (current == 0) current = 1;
@@ -78,6 +86,7 @@ internal static class PersianAmount
                 if (total > 0 && s > lastScale) total = (total + current) * s;
                 else total += current * s;
                 lastScale = Math.Max(lastScale, s);
+                justScale = s;
                 current = 0;
                 any = true;
                 continue;
