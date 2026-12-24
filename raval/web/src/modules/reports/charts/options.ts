@@ -481,6 +481,9 @@ function treemap(result: QueryResult, s: ChartSettings): EChartsOption | null {
 }
 
 // ---------------------------------------------------------------------------------------------- two dimensions
+/** Room under a heatmap's x axis for its colour scale (a horizontal visual map at the foot) and the values its handles write. */
+export const SCALE_ROOM = 80;
+
 function heatmap(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const ds = dimsOf(result.columns);
   const m = chartMeasures(result, s.measure)[0];
@@ -491,7 +494,8 @@ function heatmap(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const values = data.map((d) => d[2] as number);
   return {
     ...base(),
-    grid: { left: 12, right: 12, top: 12, bottom: 56, ...CONTAIN_LABELS },
+    // the scale's handles write their values above it: a row of their own, or «۰» and «۱» read as more groups of the x axis
+    grid: { left: 12, right: 12, top: 12, bottom: SCALE_ROOM, ...CONTAIN_LABELS },
     tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${esc(xs[p.value[0]])} · ${esc(ys[p.value[1]])}: ${fmt(p.value[2], m.format, m.unit)}` },
     xAxis: categoryAxis(xs, { inverse: true, splitArea: { show: false } }),
     yAxis: categoryAxis(ys, { position: "right", splitArea: { show: false } }),
@@ -724,7 +728,7 @@ function calendar(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const values = data.map((d) => d[2] as number);
   return {
     ...base(),
-    grid: { left: 8, right: 8, top: 8, bottom: 52, ...CONTAIN_LABELS },
+    grid: { left: 8, right: 8, top: 8, bottom: SCALE_ROOM, ...CONTAIN_LABELS },
     tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${faDigits(String(p.data[3]).replace(/-/g, "/"))}: ${fmt(p.data[2], m.format, m.unit)}` },
     xAxis: {
       type: "category",
