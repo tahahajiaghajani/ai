@@ -197,8 +197,14 @@ public static class ScenarioRunner
             var key = s.Replies.Keys.FirstOrDefault(k => k.StartsWith(q.Kind + ":", StringComparison.Ordinal) && k.Contains('~')
                 && q.Text.Contains(k[(k.IndexOf('~') + 1)..], StringComparison.Ordinal));
             if (key is null)
-                // a form the composer found to reuse: the person keeps the existing form
-                return q.Kind == "form" ? q.Options.FirstOrDefault(o => o.Value.StartsWith("reuse:", StringComparison.Ordinal))?.Value : null;
+            {
+                // a form the composer would reuse without some of the plan's information: the person keeps the existing
+                // form when it lacks one at most («… این اطلاعات را ندارد: «X»»), and takes a new one when it lacks more
+                if (q.Kind != "form") return null;
+                var missing = q.Text.Split(':').ElementAtOrDefault(1)?.Count(ch => ch == '«') ?? 0;
+                return missing <= 1 ? q.Options.FirstOrDefault(o => o.Value.StartsWith("reuse:", StringComparison.Ordinal))?.Value
+                    : q.Options.FirstOrDefault(o => o.Value == "new")?.Value;
+            }
             v = s.Replies[key];
         }
         var at = v.IndexOf(":@", StringComparison.Ordinal);
