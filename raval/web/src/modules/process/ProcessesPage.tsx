@@ -12,6 +12,7 @@ import type { Workspace } from "@/app/modules";
 import { PageHeader } from "@/components/PageHeader";
 import { AccessDenied, refusedSecurable, requestAccessItem } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { PermissionsButton } from "@/components/PermissionsButton";
 import type { FieldDef } from "@/components/ConditionBuilder";
 import { faNum } from "@/lib/persian";
 import { BpmnViewerView } from "./bpmn/bpmn";
@@ -46,6 +47,7 @@ export function ProcessList({ workspace }: { workspace?: Workspace }) {
   const nav = useNavigate();
   const [q, setQ] = useState("");
   const [creating, setCreating] = useState(false);
+  const [perm, setPerm] = useState<ProcessSummary | null>(null);
   const list = useQuery({ queryKey: ["processes", workspace?.id ?? "all"], queryFn: () => processApi.list(workspace?.id) });
   const workspaces = useWorkspacesList();
   // an archived workspace's processes start no case and are not designed until it is restored (the server refuses both)
@@ -80,12 +82,16 @@ export function ProcessList({ workspace }: { workspace?: Workspace }) {
               <Space size={4}>
                 {!frozen && p.status === "published" && p.permissions.includes("start") && <Button size="small" icon={<PlayCircleOutlined />} onClick={() => nav(`/processes/${p.id}/start`)}>شروع</Button>}
                 {!frozen && p.permissions.includes("design_process") && <Button size="small" icon={<EditOutlined />} onClick={() => nav(`/processes/${p.id}/design`)}>طراحی</Button>}
+                {p.permissions.includes("manage_permissions") && <PermissionsButton item="process" size="small" onClick={() => setPerm(p)} />}
               </Space>
             ),
           },
         ]}
       />
       <CreateProcess open={creating} workspaces={designable} fixed={workspace} onClose={() => setCreating(false)} />
+      {perm && (
+        <PermissionsPanel securableId={perm.securableId} open onClose={() => setPerm(null)} title={`دسترسی‌های «${perm.name}»`} rowFields={INSTANCE_ROW_FIELDS} />
+      )}
     </>
   );
   if (workspace) return table;
@@ -182,6 +188,7 @@ export function ProcessPage() {
           <>
             {p.status === "published" && can("start") && <Button type="primary" icon={<PlayCircleOutlined />} onClick={() => nav(`/processes/${id}/start`)}>شروع پرونده</Button>}
             {can("design_process") && <Button icon={<ApartmentOutlined />} onClick={() => nav(`/processes/${id}/design`)}>طراحی</Button>}
+            {can("manage_permissions") && <PermissionsButton item="process" onClick={() => setPerm(true)} />}
             {more.length > 0 && <Dropdown menu={{ items: more }}><Button icon={<MoreOutlined />} /></Dropdown>}
           </>
         }

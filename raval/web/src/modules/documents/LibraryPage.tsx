@@ -14,6 +14,7 @@ import { useLiveEvent } from "@/app/live";
 import { PageHeader } from "@/components/PageHeader";
 import { AccessDenied, refusedSecurable, requestAccessItem } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { PermissionsButton } from "@/components/PermissionsButton";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faDigits, faNum } from "@/lib/persian";
 import { CheckoutTag, documentFields, FileIcon, folderTree, IndexTag, metaText, ROOT, STATUS_LABEL, StatusTag } from "./bits";
@@ -372,6 +373,7 @@ export function LibraryPage() {
               setShowUpload(!showUpload);
             }}>بارگذاری</Button>}
             {can(p, "add") && <Button icon={<FolderAddOutlined />} onClick={() => setFolderDialog({ mode: "new", name: "" })}>پوشهٔ جدید</Button>}
+            {can(p, "manage_permissions") && <PermissionsButton item="library" onClick={() => setPerm({ id: l.securableId, title: `دسترسی‌های «${l.name}»` })} />}
             <Dropdown menu={{ items: more }}><Button icon={<MoreOutlined />} /></Dropdown>
           </>
         }
@@ -415,7 +417,7 @@ export function LibraryPage() {
             {currentFolder && (
               <Space size={4} wrap style={{ marginTop: 8 }}>
                 {can(p, "edit") && <Button size="small" icon={<EditOutlined />} onClick={() => setFolderDialog({ mode: "rename", name: currentFolder.name })}>تغییر نام</Button>}
-                {(can(p, "manage_permissions") || can(p, "share")) && <Button size="small" icon={<TeamOutlined />} onClick={folderPermissions}>دسترسی</Button>}
+                {(can(p, "manage_permissions") || can(p, "share")) && <PermissionsButton item="folder" size="small" onClick={folderPermissions} />}
                 {can(p, "delete") && (
                   <Popconfirm title={`پوشهٔ «${currentFolder.name}» و همهٔ محتوای آن حذف شود؟`} okButtonProps={{ danger: true }} onConfirm={async () => {
                     try {

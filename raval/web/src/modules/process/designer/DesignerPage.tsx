@@ -6,9 +6,12 @@ import { Alert, Badge, Button, Dropdown, Input, List, Modal, Space, Spin, Tag, T
 import { CheckCircleOutlined, CloudUploadOutlined, DownloadOutlined, ExperimentOutlined, MoreOutlined, RedoOutlined, SaveOutlined, UndoOutlined, UploadOutlined } from "@ant-design/icons";
 import { api, ApiError, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
+import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { PermissionsButton } from "@/components/PermissionsButton";
 import { faNum } from "@/lib/persian";
 import { BpmnModelerView, type ModelerHandle } from "../bpmn/bpmn";
 import { processApi, type LintIssue } from "../api";
+import { INSTANCE_ROW_FIELDS } from "../ProcessesPage";
 import { useUnsavedChanges } from "../shared";
 import { PropertiesPanel } from "./PropertiesPanel";
 import { FieldStateMatrix } from "./FieldStateMatrix";
@@ -56,6 +59,7 @@ export function DesignerPage() {
   const [note, setNote] = useState("");
   const [search] = useSearchParams();
   const [aiOpen, setAiOpen] = useState(search.get("ai") === "1");
+  const [perm, setPerm] = useState(false);
   const [modeler, setModeler] = useState<any>(null);
   useUnsavedChanges(dirty);
 
@@ -179,6 +183,7 @@ export function DesignerPage() {
               <Button icon={<CheckCircleOutlined />} loading={busy === "lint"} onClick={lint}>بررسی</Button>
             </Badge>
             <Button type="primary" icon={<CloudUploadOutlined />} onClick={() => setPublishOpen(true)}>انتشار</Button>
+            {p.permissions.includes("manage_permissions") && <PermissionsButton item="process" onClick={() => setPerm(true)} />}
             <Dropdown
               menu={{
                 items: [
@@ -221,6 +226,7 @@ export function DesignerPage() {
         <Input.TextArea rows={3} placeholder="شرح تغییرات این نسخه" value={note} onChange={(e) => setNote(e.target.value)} />
       </Modal>
       <AiDraftModal open={aiOpen} onClose={() => setAiOpen(false)} onDraft={(x, list) => { setXml(x); setDirty(true); setIssues(list); setAiOpen(false); }} />
+      {perm && <PermissionsPanel securableId={p.securableId} open onClose={() => setPerm(false)} title={`دسترسی‌های «${p.name}»`} rowFields={INSTANCE_ROW_FIELDS} />}
     </div>
   );
 }

@@ -1,5 +1,5 @@
 html, body, #root { height: 100%; margin: 0; }
-body { font-family: Vazirmatn, Tahoma, sans-serif; background: #f5f6f8; }
+body { font-family: Vazirmatn, Tahoma, sans-serif; background: #f4f6fb; }
 .ltr { direction: ltr; unicode-bidi: isolate; text-align: left; }
 .num { font-feature-settings: "tnum"; }
 .page { padding: 16px 20px; }

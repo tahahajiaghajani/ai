@@ -15,6 +15,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { PermissionsButton } from "@/components/PermissionsButton";
 import { FormRenderer, validateForm, type FormErrors } from "@/components/forms/FormRenderer";
 import { useFormContext } from "@/components/forms/context";
 import { flattenFields, type Component, type ContainerType, type FieldType, type FormSchema, type FormSettings } from "@/components/forms/schema";
@@ -206,6 +207,7 @@ export function DesignerPage() {
           </Badge>
           <Button icon={<SaveOutlined />} loading={saving} disabled={!dirty} onClick={() => save()}>ذخیره</Button>
           <Button type="primary" icon={<CloudUploadOutlined />} onClick={() => setPublishing(true)}>انتشار</Button>
+          {can(form, "manage_permissions") && <PermissionsButton item={form.kind === "list" ? "list" : "form"} onClick={() => setDrawer("permissions")} />}
           <Dropdown menu={{
             items: [
               { key: "settings", icon: <SettingOutlined />, label: "تنظیمات فرم", onClick: () => setDrawer("settings") },

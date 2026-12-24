@@ -137,12 +137,29 @@ export function FullSpin() {
   );
 }
 
-function CenterCard({ title, children, width = 380 }: { title: ReactNode; children: ReactNode; width?: number }) {
+/**
+ * The pages before the app (sign-in, first run, two-step sign-in, a new password): a gradient brand panel — the app's name
+ * and its one line — beside the page's card, and what goes under the card (`below`). Styles: brand.css.
+ */
+function CenterCard({ title, children, width = 400, below }: { title: ReactNode; children: ReactNode; width?: number; below?: ReactNode }) {
+  // read before any of these pages shows (AuthProvider waits for it)
+  const app = useQueryClient().getQueryData<Meta>(["meta"])?.app;
+  const name = app?.name ?? document.title;
   return (
-    <div style={{ minHeight: "100vh", display: "grid", placeItems: "center", padding: 16 }}>
-      <Card title={title} style={{ width, maxWidth: "100%" }}>
-        {children}
-      </Card>
+    <div className="raval-signin">
+      <aside className="raval-signin-brand">
+        <div className="raval-signin-brand-inner">
+          <span className="raval-logo" aria-hidden>{name.slice(0, 1)}</span>
+          <h1 className="raval-signin-name">{name}</h1>
+          {app?.tagline && <p className="raval-signin-tagline">{app.tagline}</p>}
+        </div>
+      </aside>
+      <main className="raval-signin-main">
+        <Card title={title} className="raval-signin-card" style={{ width }}>
+          {children}
+        </Card>
+        {below && <div className="raval-signin-below" style={{ width }}>{below}</div>}
+      </main>
     </div>
   );
 }
@@ -217,11 +234,13 @@ function LoginPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
       title={
         <div>
           <Typography.Title level={4} style={{ margin: 0 }}>
-            {meta.app.name}
+            ورود به {meta.app.name}
           </Typography.Title>
           <Typography.Text type="secondary">{meta.org.name}</Typography.Text>
         </div>
       }
+      // under the form card: the quick sign-in of demo mode (docs/spec/DEMO.md §3), below={<DemoQuickSignIn onDone={onDone} />}
+      below={null}
     >
       {meta.org.loginMessage && <Alert type="info" title={meta.org.loginMessage} style={{ marginBottom: 12 }} />}
       {restored && <Alert type="success" showIcon title="بازگردانی از فایل انجام شد؛ دوباره وارد شوید." style={{ marginBottom: 12 }} />}
@@ -250,7 +269,7 @@ function LoginPage({ meta, onDone }: { meta: Meta; onDone: () => void }) {
       </Form>
       <DemoQuickSignIn onDone={onDone} />
       <Typography.Paragraph type="secondary" style={{ marginTop: 16, marginBottom: 0, fontSize: 12, textAlign: "center" }}>
-        {meta.app.tagline} · نسخهٔ <span className="ltr">{meta.app.version}</span>
+        نسخهٔ <span className="ltr">{meta.app.version}</span>
       </Typography.Paragraph>
     </CenterCard>
   );

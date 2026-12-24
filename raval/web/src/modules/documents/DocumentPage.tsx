@@ -12,6 +12,7 @@ import { useLiveEvent } from "@/app/live";
 import { PageHeader } from "@/components/PageHeader";
 import { AccessDenied, refusedSecurable, requestAccessItem } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { PermissionsButton } from "@/components/PermissionsButton";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { ActivityTab } from "./Activity";
@@ -324,6 +325,7 @@ export function DocumentPage() {
         actions={
           <>
             {can(p, "export") && <Button icon={<DownloadOutlined />} href={`/api/documents/${d.id}/download${previewVersion ? `?versionId=${previewVersion}` : ""}`}>دریافت فایل</Button>}
+            {(can(p, "manage_permissions") || can(p, "share")) && <PermissionsButton item="document" onClick={permissions} />}
             {menu.length > 0 && <Dropdown menu={{ items: menu }} trigger={["click"]}><Button icon={<MoreOutlined />}>عملیات</Button></Dropdown>}
           </>
         }

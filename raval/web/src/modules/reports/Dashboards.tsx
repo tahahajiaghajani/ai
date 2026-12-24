@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Alert, AutoComplete, Button, Card, Col, Drawer, Empty, Form, Input, Modal, Popconfirm, Row, Segmented, Select, Space, Spin, Tag, Typography, message } from "antd";
 import {
-  ArrowDownOutlined, ArrowUpOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, FileExcelOutlined, FileImageOutlined, FilePdfOutlined, LockOutlined,
+  ArrowDownOutlined, ArrowUpOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, FileExcelOutlined, FileImageOutlined, FilePdfOutlined,
   PlusOutlined, PrinterOutlined, SaveOutlined, SettingOutlined,
 } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -10,6 +10,7 @@ import { errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
 import { AccessDenied, RequestAccessButton, refusedSecurable } from "@/components/AccessDenied";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
+import { PermissionsButton } from "@/components/PermissionsButton";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
@@ -373,7 +374,7 @@ export function DashboardPage() {
               {canExport && <Button icon={<PrinterOutlined />} onClick={print}>چاپ</Button>}
               {canExport && <Button icon={<FileExcelOutlined />} loading={exporting} onClick={exportExcel}>اکسل</Button>}
               {manage && !editing && <Button icon={<ClockCircleOutlined />} onClick={() => setSchedules(true)} />}
-              {d.permissions.includes("manage_permissions") && !editing && <Button icon={<LockOutlined />} onClick={() => setPerm(true)} />}
+              {d.permissions.includes("manage_permissions") && !editing && <PermissionsButton item="dashboard" onClick={() => setPerm(true)} />}
               {!d.permissions.includes("manage_permissions") && <RequestAccessButton securableId={d.securableId} compact />}
               {manage && !editing && (
                 <Popconfirm title="این داشبورد حذف شود؟" onConfirm={async () => { await reportsApi.removeDashboard(d.id); nav("/dashboards"); }}>
