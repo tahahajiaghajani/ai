@@ -139,4 +139,23 @@ public class ReviewFixTests
         var c = await Compile(plan, Catalog([form]));
         Assert.Contains("key_collision", Errors(c));
     }
+
+    [Fact]
+    public async Task A_case_form_like_a_published_one_reuses_it_even_unasked()
+    {
+        var leave = CatalogForm("leave-request", "درخواست مرخصی", "form",
+            CatalogField("leaveType", "نوع مرخصی"), CatalogField("fromDate", "از تاریخ", "date"), CatalogField("days", "تعداد روز", "number"));
+        var plan = Plan("درخواست مرخصی", [Task("s1", "ثبت", Person("احمدی"))],
+            Field("نوع مرخصی", "text", true, "start"), Field("از تاریخ", "date", true, "start"), Field("تعداد روز", "number", true, "start"));
+        var c = await Compile(plan, Catalog([leave]));
+        Assert.Equal(("existing", "leave-request"), (c.Forms[0].Status, c.Forms[0].Key));
+        Assert.Contains(c.Issues, i => i.Severity == ComposerIssue.Info && i.Message.Contains("فرم موجود"));
+        // a field it lacks: the person is asked
+        plan.Forms[0].Sections[0].Fields.Add(Field("علت", "textarea", true, "start"));
+        var asked = await Compile(plan, Catalog([leave]));
+        Assert.Contains(asked.Questions, q => q.Id == "form:case");
+        // another title: a new form
+        var other = Plan("درخواست مأموریت", [Task("s1", "ثبت", Person("احمدی"))], Field("از تاریخ", "date", true, "start"), Field("تعداد روز", "number", true, "start"));
+        Assert.Equal("new", (await Compile(other, Catalog([leave]))).Forms[0].Status);
+    }
 }

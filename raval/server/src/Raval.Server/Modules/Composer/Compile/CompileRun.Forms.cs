@@ -127,7 +127,13 @@ internal sealed partial class CompileRun
     private void DecideExisting(FormInfo form)
     {
         var wanted = PersianText.Clean(form.Plan?.Existing);
-        if (wanted.Length == 0) return;
+        if (wanted.Length == 0)
+        {
+            // the agent did not say so, but a published form is this one: its title and most of its fields
+            if (Lookalike(form) is not { } like) return;
+            Info($"فرم موجود «{like.Title}» با همین عنوان و بیشتر همین اطلاعات پیدا شد و به جای فرم تازه به کار می‌رود.", form.Ref);
+            wanted = like.Key;
+        }
         var existing = catalog.Forms.FirstOrDefault(f => string.Equals(f.Key, wanted, StringComparison.OrdinalIgnoreCase))
             ?? (catalog.Forms.Where(f => ComposerText.Norm(f.Title) == ComposerText.Norm(wanted)).ToList() is [var one] ? one : null);
         if (existing is null)
@@ -162,6 +168,21 @@ internal sealed partial class CompileRun
             Info($"فرم «{existing.Title}» بدون {CompileText.Quoted(labels)} به کار می‌رود.", form.Ref);
         }
         else form.CopyOf = existing;
+    }
+
+    /// <summary>The one published form (not a list) the plan's case form looks like: a title that holds the other's words
+    /// (without «فرم») or is near it, and at least half of that form's fields (two at least) among the plan's.</summary>
+    private CatalogForm? Lookalike(FormInfo form)
+    {
+        if (form.Role != FormRoles.Case || form.Plan is null) return null;
+        static string Bare(string? t) => string.Join(' ', ComposerText.Words(t).Where(w => w != ComposerText.Norm("فرم")));
+        var title = Bare(form.Title);
+        if (title.Length == 0) return null;
+        var hits = catalog.Forms.Where(f => f.Kind == "form" && f.Fields.Count > 0)
+            .Where(f => Bare(f.Title) is { Length: > 0 } t && (ComposerText.ContainsWords(title, t) || ComposerText.ContainsWords(t, title) || ComposerText.Similarity(t, title) >= 0.7))
+            .Where(f => MapOnto(f, form).Mapped.Count is var n && n >= 2 && n * 2 >= f.Fields.Count)
+            .ToList();
+        return hits is [var one] ? one : null;
     }
 
     /// <summary>The plan's fields of a form matched to an existing form's fields by canonical label (each existing field

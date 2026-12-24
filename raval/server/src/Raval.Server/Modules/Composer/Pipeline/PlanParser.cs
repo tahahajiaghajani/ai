@@ -331,6 +331,14 @@ public static partial class PlanParser
         };
         if (kind is ActorKinds.ManagerChain or ActorKinds.Skill)
             actor.Levels = Math.Clamp(Int(o["levels"]) ?? Int(o["level"]) ?? 1, 1, 5);
+        // «مدیر مستقیم» or «مدیر دو سطح بالاتر» given as a role: the initiator's managers
+        if (kind is ActorKinds.Person or ActorKinds.Role && (Managers(name) ?? Managers(text)) is { } chain)
+        {
+            actor.Kind = chain == 1 ? ActorKinds.InitiatorManager : ActorKinds.ManagerChain;
+            actor.Levels = chain == 1 ? null : chain;
+            actor.Name = null;
+            actor.Unit = null;
+        }
         // «متقاضی» given as a person or a role is whoever started the case
         if (kind is ActorKinds.Person or ActorKinds.Role or ActorKinds.Group or ActorKinds.Unit && (IsApplicant(name) || IsApplicant(text)))
         {
@@ -339,6 +347,22 @@ public static partial class PlanParser
             actor.Unit = null;
         }
         return actor;
+    }
+
+    /// <summary>How many levels above the initiator words like «مدیر مستقیم کارمند» (1) or «مدیر بالاتر (دو سطح بالاتر)» (2)
+    /// name; null for anything else («مدیر مالی» is a role).</summary>
+    public static int? Managers(string? words)
+    {
+        var w = ComposerText.Words(words).Where(x => !Applicant.Contains(x) && x is not ("او" or "خود" or "وی" or "همان")).ToList();
+        if (w.Count == 0 || w[0] != ComposerText.Norm("مدیر")) return null;
+        var rest = string.Join(' ', w.Skip(1));
+        if (rest.Length == 0 || rest == ComposerText.Norm("مستقیم")) return 1;
+        if (!rest.Contains(ComposerText.Norm("بالاتر"), StringComparison.Ordinal) && !rest.Contains(ComposerText.Norm("ارشد"), StringComparison.Ordinal)
+            && !rest.StartsWith(ComposerText.Norm("مدیر"), StringComparison.Ordinal)) return null;
+        var numbers = new Dictionary<string, int> { ["یک"] = 1, ["دو"] = 2, ["سه"] = 3, ["چهار"] = 4, ["پنج"] = 5, ["1"] = 1, ["2"] = 2, ["3"] = 3, ["4"] = 4, ["5"] = 5 };
+        foreach (var x in ComposerText.Words(PersianText.ToLatinDigits(rest)))
+            if (numbers.TryGetValue(x, out var n)) return n;
+        return 2;
     }
 
     /// <summary>Words that name whoever starts the case, alone («متقاضی», «خود کارمند», «همان مشتری»).</summary>

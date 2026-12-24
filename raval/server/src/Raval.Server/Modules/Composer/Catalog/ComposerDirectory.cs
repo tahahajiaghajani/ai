@@ -424,6 +424,12 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
                 var kindWords = w.Split(' ').Where(x => !InitiatorWords.Contains(x)).ToArray();
                 if (KindOf(string.Join(' ', kindWords)) is { } kind)
                 {
+                    // «کارشناس منابع انسانی (اداره)»: a role held in one unit of that kind only is that unit's, not the
+                    // initiator's — unless the words say the initiator's («شعبهٔ متقاضی»)
+                    if (Directory && role.Units == 1 && kindWords.Length == w.Split(' ').Length
+                        && await OnlyUnit(role.Id) is { } only && only.Kind == kind)
+                        return Picked(new JsonObject { ["type"] = "role", ["id"] = roleId, ["name"] = role.Name, ["unitId"] = only.Id.ToString(), ["unitName"] = only.Name },
+                            $"سمت {role.Name} ({only.Name})");
                     var rule = new JsonObject { ["rule"] = "roleInUnit", ["unitFrom"] = "initiator", ["unitKind"] = kind, ["roleId"] = roleId, ["roleName"] = role.Name };
                     if (pick == "leastLoaded") rule["pick"] = "leastLoaded";
                     NoHolder(role);
@@ -473,6 +479,14 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             }
             return Picked(principal, unitName.Length > 0 ? $"سمت {role.Name} ({unitName})" : $"سمت {role.Name}");
         }
+
+        /// <summary>The unit of a role's holders when they all sit in one.</summary>
+        private async Task<UnitRow?> OnlyUnit(Guid roleId) => await db.One<UnitRow>("""
+            select ou.id, ou.name, ou.kind, ou.manager_id from iam.org_units ou
+            where ou.deleted_at is null and ou.id = (
+              select min(ur.org_unit_id::text)::uuid from iam.user_roles ur join iam.users u on u.id = ur.user_id and u.status = 'active' and u.deleted_at is null
+              where ur.role_id = @roleId and (ur.valid_to is null or ur.valid_to > now()))
+            """, new { roleId }, ct);
 
         private void NoHolder(CatalogRole role)
         {

@@ -99,4 +99,18 @@ public class PlanParserTests
         Assert.Equal(("s1", false), (fields[0].Step, fields[0].Required));
         Assert.Equal(("s1", true), (fields[1].Step, fields[1].Required));
     }
+
+    [Theory]
+    [InlineData("مدیر مستقیم کارمند", "role", ActorKinds.InitiatorManager, null)]
+    [InlineData("مدیر مستقیم", "person", ActorKinds.InitiatorManager, null)]
+    [InlineData("مدیر بالاتر (دو سطح بالاتر)", "role", ActorKinds.ManagerChain, 2)]
+    [InlineData("مدیر ۳ سطح بالاتر", "role", ActorKinds.ManagerChain, 3)]
+    [InlineData("مدیر مالی", "role", ActorKinds.Role, null)]
+    [InlineData("مدیر امور شعب", "role", ActorKinds.Role, null)]
+    public void Managers_named_as_roles_are_the_initiators_managers(string words, string kind, string expected, int? levels)
+    {
+        var a = PlanParser.Actor(new JsonObject { ["text"] = words, ["kind"] = kind, ["name"] = words })!;
+        Assert.Equal(expected, a.Kind);
+        Assert.Equal(levels, a.Levels);
+    }
 }

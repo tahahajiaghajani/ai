@@ -165,6 +165,18 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
     }
 
     [Fact]
+    public async Task A_role_placed_in_a_kind_it_is_held_in_once_is_that_unit()
+    {
+        var (_, who) = await app.BankDesigner();
+        var r = await Resolve(who, new PlanActor { Text = "کارشناس منابع انسانی", Kind = ActorKinds.Role, Name = "کارشناس منابع انسانی", Unit = "اداره" });
+        Assert.Equal("candidates", S(r.Rule, "rule"));
+        Assert.Equal(B.Units["اداره منابع انسانی"].ToString(), S(r.Rule!["principals"]![0] as JsonObject, "unitId"));
+        // the initiator's own one is still the initiator's
+        var mine = await Resolve(who, new PlanActor { Text = "کارشناس منابع انسانی", Kind = ActorKinds.Role, Name = "کارشناس منابع انسانی", Unit = "اداره متقاضی" });
+        Assert.Equal("roleInUnit", S(mine.Rule, "rule"));
+    }
+
+    [Fact]
     public async Task A_role_nobody_holds_is_kept_with_a_warning()
     {
         var (_, who) = await app.BankDesigner();
