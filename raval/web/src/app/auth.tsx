@@ -157,7 +157,7 @@ function CenterCard({ title, children, width = 400, below }: { title: ReactNode;
         <Card title={title} className="raval-signin-card" style={{ width }}>
           {children}
         </Card>
-        {below}
+        {below && <div className="raval-signin-below" style={{ width }}>{below}</div>}
       </main>
     </div>
   );
