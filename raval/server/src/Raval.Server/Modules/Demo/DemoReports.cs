@@ -314,7 +314,7 @@ public sealed class DemoReports : IDemoWorkspace
     }
 
     private static async Task<Guid> ReportId(DemoContext ctx, string title, CancellationToken ct) =>
-        await ctx.Service<Db>().Scalar<Guid?>("select id from rpt.reports where title = @title and deleted_at is null order by created_at limit 1", new { title }, ct)
+        await ctx.Service<Db>().Scalar<Guid?>("select id from rpt.reports where title = @title and deleted_at is null order by created_at, id limit 1", new { title }, ct)
         ?? throw new InvalidOperationException($"demo: no report «{title}»");
 
     private static JsonObject Spec(string dataset, JsonObject[] dimensions, JsonObject[] measures, JsonObject? filters = null, JsonObject? timeRange = null)
