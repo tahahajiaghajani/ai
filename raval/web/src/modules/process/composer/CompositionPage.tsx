@@ -7,7 +7,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Alert, Button, Card, Empty, Input, List, Modal, Radio, Result, Space, Spin, Steps, Table, Tabs, Tag, Typography, message,
 } from "antd";
-import { WarningOutlined } from "@ant-design/icons";
+import { PlusOutlined, WarningOutlined } from "@ant-design/icons";
 import { errorMessage } from "@/app/api";
 import { useLiveEvent } from "@/app/live";
 import { PageHeader } from "@/components/PageHeader";
@@ -23,6 +23,7 @@ const WORKING = new Set(["queued", "running"]);
 
 export function CompositionPage() {
   const { id = "" } = useParams();
+  const nav = useNavigate();
   const qc = useQueryClient();
   const q = useQuery({
     queryKey: ["composer", id],
@@ -47,7 +48,7 @@ export function CompositionPage() {
       <PageHeader
         title={d.preview?.name || d.name || "ساخت فرایند با هوش مصنوعی"}
         subtitle={<Tag color={status?.color}>{status?.label ?? d.status}</Tag>}
-        actions={<Link to="/processes/compose">ساخت تازه</Link>}
+        actions={<Button icon={<PlusOutlined />} onClick={() => nav("/processes/compose")}>ساخت تازه</Button>}
       />
       {d.notes.length > 0 && d.status !== "committed" && (
         <Alert type="info" style={{ marginBottom: 12 }} title={d.notes.length === 1 ? d.notes[0] : <ul style={{ margin: 0 }}>{d.notes.map((n, i) => <li key={i}>{n}</li>)}</ul>} />
