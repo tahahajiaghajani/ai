@@ -751,13 +751,17 @@ public static partial class PlanParser
 
     private static string CaseTitle(ComposerPlan plan) => string.IsNullOrWhiteSpace(plan.Name) ? "فرم درخواست" : "فرم " + plan.Name.Trim();
 
+    /// <summary>The fields of <paramref name="from"/> that <paramref name="into"/> lacks, each into its section of the same
+    /// title (a new section otherwise).</summary>
     private static void Merge(PlanForm into, PlanForm from)
     {
         foreach (var section in from.Sections)
         {
             var fields = section.Fields.Where(f => !into.Sections.SelectMany(x => x.Fields).Any(x => SameLabel(x.Label, f.Label))).ToList();
             if (fields.Count == 0) continue;
-            into.Sections.Add(new PlanSection { Title = section.Title ?? from.Title, Fields = fields });
+            var title = section.Title ?? from.Title;
+            if (into.Sections.FirstOrDefault(x => x.Title == title || SameLabel(x.Title, title)) is { } same) same.Fields.AddRange(fields);
+            else into.Sections.Add(new PlanSection { Title = title, Fields = fields });
         }
     }
 
