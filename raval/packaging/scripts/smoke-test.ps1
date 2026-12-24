@@ -5,7 +5,9 @@
 #   1. silent install -> services RavalDB and Raval running as their virtual accounts -> /api/health over HTTP and HTTPS
 #      (the certificate names the host) -> HTTP redirects to HTTPS -> /api/meta firstRun -> the first administrator with
 #      the token of setup-url.txt -> sign-in -> a workspace -> a report as PDF -> raval status / backup / models list ->
-#      the administrator moves HTTP to another port with `raval setup`
+#      `raval demo-package` into the installer's folder (the workflow publishes it beside the installer), `raval restore`
+#      of it, a demo person signs in over HTTPS, then the backup restored again -> the administrator moves HTTP to
+#      another port with `raval setup`
 #   2. RavalDB is first turned into what older versions registered (pg_ctl runservice), then the same installer again:
 #      an upgrade in place keeps ports (also the one `raval setup` changed), secrets and data and makes RavalDB
 #      raval.exe db-service again; then PostgreSQL's server process is killed: alone, alone while one of its children is
@@ -324,6 +326,17 @@ function Assert-Health([int]$Https, [int]$Http) {
         if ($san -notmatch [regex]::Escape($HostName)) { Fail "the certificate does not name $HostName ($san)" }
         if ($cert.NotAfter -lt (Get-Date).AddYears(4)) { Fail "the self-signed certificate expires already on $($cert.NotAfter)" }
     } finally { $tcp.Dispose() }
+}
+
+# HTTPS /api/health answers again (after `raval restore`, which stops Raval and starts it again), within 3 minutes
+function Wait-Health([int]$Https) {
+    $deadline = (Get-Date).AddMinutes(3)
+    while ((Get-Date) -lt $deadline) {
+        try { if ((Invoke-WebRequest -Uri "https://$($HostName):$Https/api/health" -SkipCertificateCheck -TimeoutSec 10 -UseBasicParsing).StatusCode -eq 200) { return } } catch { }
+        Start-Sleep -Seconds 3
+    }
+    Show-Logs
+    Fail "HTTPS /api/health did not answer within 3 minutes"
 }
 
 function Assert-SignIn {
@@ -650,6 +663,41 @@ try {
     Write-Log "backup: $($backup.FullName) ($([math]::Round((Get-ChildItem $backup.FullName -Recurse -File | Measure-Object Length -Sum).Sum / 1KB)) KB)"
     Invoke-Raval @('models', 'list') | Out-Null
     Save-Logs 'install'
+
+    # the demo package (docs/spec/DEMO.md §6): built on a temporary database of this PostgreSQL - the live database is
+    # not opened - into the installer's folder, where the workflow's release step attaches it beside the installer
+    Write-Step 'the demo package: raval demo-package, raval restore of it, a demo person signs in over HTTPS, the backup back'
+    $demoPackage = Join-Path (Split-Path -Parent $Installer) "Raval-Demo-$(Get-RavalVersion).ravbak"
+    if (Test-Path -LiteralPath $demoPackage) { Remove-Item -LiteralPath $demoPackage -Force }
+    Invoke-Raval @('demo-package', '--out', $demoPackage) | Out-Null
+    if (-not (Test-Path -LiteralPath $demoPackage)) { Fail "raval demo-package wrote no $demoPackage" }
+    Write-Log "demo package: $demoPackage ($([math]::Round((Get-Item -LiteralPath $demoPackage).Length / 1MB, 1)) MB)"
+    if (Get-ChildItem (Join-Path $DataDir 'tmp') -Directory -Filter 'demo-package-*' -ErrorAction SilentlyContinue) { Fail 'raval demo-package left its temporary folder in tmp' }
+    if (-not (@(Invoke-Api GET '/api/workspaces' $null $s) | Where-Object { $_.key -eq 'smoke' })) { Fail 'raval demo-package changed the live database' }
+    # the package was made with this installation's master key: raval restore takes it without --keep-key
+    Invoke-Raval @('restore', $demoPackage, '--yes') | Out-Null
+    Assert-Services 'running'
+    Wait-Health $https
+    $meta = Invoke-Api GET '/api/meta'
+    if ($meta.org.name -ne 'بانک نمونه') { Fail "the restored demo names the organisation '$($meta.org.name)', expected بانک نمونه" }
+    $demoAccounts = @((Invoke-Api GET '/api/auth/demo').accounts)
+    if (-not ($demoAccounts | Where-Object { $_.username -eq 'dev.ghasemi' })) { Fail 'after the restore demo mode is off or lists no dev.ghasemi' }
+    Write-Log "demo mode on: $($demoAccounts.Count) accounts to sign in with one click"
+    $d = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $r = Invoke-Api POST '/api/auth/login' @{ username = 'dev.ghasemi'; password = 'Raval-Demo-1405' } $d
+    if ($r.status -ne 'ok') { Fail "dev.ghasemi's sign-in answered $($r | ConvertTo-Json -Compress)" }
+    $me = Invoke-Api GET '/api/auth/me' $null $d
+    if ($me.user.username -ne 'dev.ghasemi') { Fail "signed in as '$($me.user.username)', not dev.ghasemi" }
+    $startable = @(Invoke-Api GET '/api/processes/startable' $null $d)
+    if (-not ($startable | Where-Object { $_.key -eq 'leave-request' })) { Fail 'dev.ghasemi may not start the leave request' }
+    Write-Log "signed in over HTTPS as dev.ghasemi with the demo password; $($startable.Count) processes to start"
+    Save-Logs 'demo'
+    # the smoke test's own installation back: the stages below sign in as its administrator and look for its workspace
+    Invoke-Raval @('restore', $backup.FullName, '--yes') | Out-Null
+    Assert-Services 'running'
+    Wait-Health $https
+    $s = Assert-SignIn
+    if (-not (@(Invoke-Api GET '/api/workspaces' $null $s) | Where-Object { $_.key -eq 'smoke' })) { Fail 'the backup restored after the demo has no workspace smoke' }
 
     Write-Step 'the administrator moves HTTP to another port with raval setup'
     $httpMoved = Get-FreePort ($http + 1)
