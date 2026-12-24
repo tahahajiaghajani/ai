@@ -168,3 +168,45 @@ describe("process designer and the simple designer's draft", () => {
     await page.unmount();
   }, 30_000);
 });
+
+describe("the designer's «دسترسی‌ها»", () => {
+  const permissions = () => ({
+    securable: { id: "s1", type: "process", inherits: false, title: "درخواست مرخصی", sensitivity: "internal" },
+    effectiveSensitivity: "internal",
+    canManage: true,
+    mine: ["design_process", "manage_permissions"],
+    assignments: [{
+      id: "a1", principal: { type: "group", id: "g1", name: "کارکنان" }, levelId: "l7", levelCode: "submit", levelName: "ثبت و شروع", effect: "allow",
+      includeDescendants: false, grantedAt: "2026-11-01T10:00:00Z", grantedByName: "مدیر",
+    }],
+  });
+  const permissionButtons = (root: ParentNode) => [...root.querySelectorAll("button")].filter((b) => b.textContent?.trim() === "دسترسی‌ها");
+
+  it("is a button in the header for whoever manages the process's permissions, opening its panel", async () => {
+    const calls = fakeApi({
+      "GET /processes/p1": () => ({ ...process(CHAIN), permissions: ["design_process", "manage_permissions"] }),
+      "GET /processes/reference": () => reference,
+      "GET /securables/s1/permissions": permissions,
+      "GET /permission-levels": () => [],
+      "GET /permission-levels/catalog": () => [],
+    });
+    const page = await renderRoutes(routes, "/processes/p1/design");
+    await waitFor(() => canvas.loaded.length > 0, "the designer");
+    const header = page.div.querySelector<HTMLElement>(".raval-page-header")!;
+    expect(permissionButtons(header)).toHaveLength(1);
+    await click(permissionButtons(header)[0]);
+    await waitFor(() => !!document.querySelector('.ant-drawer tr[data-row-key="a1"]'), "the permissions panel");
+    expect(document.querySelector(".ant-drawer-title")!.textContent).toBe("دسترسی‌های «درخواست مرخصی»");
+    expect(document.querySelector('.ant-drawer tr[data-row-key="a1"]')!.textContent).toContain("شروع فرایند (ثبت و شروع)");
+    expect(calls.some((c) => c.path === "/securables/s1/permissions")).toBe(true);
+    await page.unmount();
+  }, 30_000);
+
+  it("is no button for a designer who does not manage them", async () => {
+    fakeApi({ "GET /processes/p1": () => process(CHAIN), "GET /processes/reference": () => reference });
+    const page = await renderRoutes(routes, "/processes/p1/design");
+    await waitFor(() => canvas.loaded.length > 0, "the designer");
+    expect(permissionButtons(page.div)).toHaveLength(0);
+    await page.unmount();
+  }, 30_000);
+});
