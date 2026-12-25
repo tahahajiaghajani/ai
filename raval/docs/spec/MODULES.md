@@ -971,8 +971,10 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   start, recovery restart, depends on RavalDB), firewall rule, `setup-url.txt` with the first-run link, model
   files found next to the installer copied to `<data>\models`. `raval uninstall [--purge]`, `raval status`,
   `raval backup [--out]` (raval.json copied without its secrets: no backup holds the master key), `raval restore
-  <file>` (stops the service; keeps the server's key for a backup of it, adopts the escrowed key of `--key-file` on
-  other hardware, refuses before replacing anything otherwise unless `--keep-key`), `raval key status|export|verify`
+  <file>` (stops the service; a backup or a package restored as a package uploaded on the Operations page is, into
+  `<db>__restore` as the application's account and swapped, `docs/spec/DEMO.md` §2.3; keeps the server's key for a
+  backup of it, adopts the escrowed key of `--key-file` on other hardware, refuses before replacing anything otherwise
+  unless `--keep-key`), `raval key status|export|verify`
   (the master key's escrow), `raval models list|import`.
   Linux/macOS: the same verbs print what they would do or support a `--dev` mode where it makes sense.
 - `packaging/deps.json`: pinned URLs + SHA-256 of PostgreSQL 17 Windows binaries (EDB zip), pgvector tag +

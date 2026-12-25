@@ -118,6 +118,18 @@ public sealed class PackageServer : IAsyncDisposable
         await App.StartAsync();
     }
 
+    /// <summary>Stops the server, runs <paramref name="meanwhile"/> (a command of the installation that needs the service
+    /// stopped, as `raval restore`) and starts it again on the same options.</summary>
+    public async Task WhileStopped(Func<Task> meanwhile)
+    {
+        await App.StopAsync();
+        await App.DisposeAsync();
+        NpgsqlConnection.ClearAllPools();
+        await meanwhile();
+        App = Build();
+        await App.StartAsync();
+    }
+
     public RecordedRestart Restarts => (RecordedRestart)App.Services.GetRequiredService<ServerRestart>();
     public T Get<T>() where T : notnull => App.Services.GetRequiredService<T>();
 
@@ -920,6 +932,52 @@ public class PackageRestoreTests
             Assert.Equal(1, await s.Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
             Assert.Equal(0, await s.Scalar<long>("select count(*) from pg_database where datname = @d", new { d = s.Name + "__restore" }));
             Assert.Equal(1, await s.Scalar<long>("select count(*) from pg_database where datname = @d", new { d = before }));
+        }
+        finally { File.Delete(file); }
+    }
+
+    [DbFact]
+    public async Task A_restore_finished_at_the_next_start_still_tells_of_stored_secrets_the_key_does_not_open()
+    {
+        await using var s = await PackageServer.Start();
+        var adminId = await s.User("keys_admin", admin: true);
+        // a package of this server's key whose database holds a secret stored under another key (one changed by hand)
+        var stale = new SecretProtector(Convert.FromBase64String(SecretProtector.NewKey())).Protect("mail-password");
+        await using (var c = await s.Open())
+            await c.ExecuteAsync("insert into core.settings (key, value) values ('t_mail', jsonb_build_object('password', @stale))", new { stale });
+        var file = Temp("stale.ravbak");
+        await BackupPackage.Write(s.Options, s.Options.Db.Database, s.Options.BlobsDir, file, "export", CancellationToken.None);
+        try
+        {
+            Directory.CreateDirectory(StagedRestore.IncomingFolder(s.Options));
+            var id = Guid.NewGuid();
+            var staged = Path.Combine(StagedRestore.IncomingFolder(s.Options), $"{id:N}.ravbak");
+            File.Copy(file, staged);
+            var keyId = MasterKeyEscrow.KeyIdOf(s.Options.Security.MasterKey)!;
+            var request = new RestoreRequest(id, staged, "stale.ravbak", await BackupPackage.Sha256(staged, CancellationToken.None), DateTime.UtcNow,
+                new RestorePerson(adminId, "keys_admin", "keys_admin"), "same", keyId, keyId, "the same key");
+            // the server stopped once the databases were renamed: the run that prepared the restore (and said what it found
+            // of the secrets) is gone, the database before is under its new name, the next start finishes the restore
+            var before = s.Name + "__before_restore_14031001-000000";
+            await using (var c = await s.Open("postgres")) await c.ExecuteAsync($"create database \"{before}\" owner \"{s.Role}\"");
+            var state = JsonSerializer.SerializeToNode(request, StagedRestore.FileJson)!.AsObject();
+            state["phase"] = "swapping";
+            state["stamp"] = "14031001-000000";
+            state["before"] = before;
+            Directory.CreateDirectory(StagedRestore.Folder(s.Options));
+            File.WriteAllText(Path.Combine(StagedRestore.Folder(s.Options), "applying.json"), state.ToJsonString());
+            await s.Restart();
+
+            var resumed = StagedRestore.Last(s.Options)!;
+            Assert.True(resumed["ok"]!.GetValue<bool>(), resumed.ToJsonString());
+            Assert.Equal("same", resumed.Str("keyPlan"));
+            Assert.True(resumed["unreadableSecrets"]!.GetValue<bool>());
+            // the log of the run says it, as a run that prepared the restore says it
+            Assert.Contains($"stored secrets do not open with the master key {keyId}", File.ReadAllText(resumed.Str("log")));
+            // and the page is told (its notice reads unreadableSecrets, whatever the key plan)
+            var admin = await s.Login("keys_admin");
+            var shown = await admin.GetJson("/api/admin/backups/restore/last");
+            Assert.True(shown["last"]!["unreadableSecrets"]!.GetValue<bool>());
         }
         finally { File.Delete(file); }
     }

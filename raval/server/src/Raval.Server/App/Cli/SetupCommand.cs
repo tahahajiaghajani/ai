@@ -440,7 +440,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             Proc.Run(pgCtl, ["start", "-D", db, "-l", Path.Combine(_dataDir, "logs", "postgresql.log"), "-w", "-t", "300"], log,
                 new ProcOptions { DetachedChildren = true, Timeout = TimeSpan.FromMinutes(6) });
         }
-        await PgServer.WaitReady(PgServer.ConnectionString(_cfg.Db.Host, _cfg.Db.Port, "postgres", _cfg.Db.AdminUsername!, AdminPassword()), TimeSpan.FromMinutes(3), log);
+        await PgServer.WaitReady(PgServer.AdminConnectionString(_cfg.Db.Host, _cfg.Db.Port, "postgres", _cfg.Db.AdminUsername!, AdminPassword()), TimeSpan.FromMinutes(3), log);
         log.Info($"PostgreSQL {major} accepts connections on 127.0.0.1:{_cfg.Db.Port}");
         await PgServer.Bootstrap(_cfg, _cfg.Db.AdminUsername!, AdminPassword(), _names.Extensions, log);
     }
@@ -492,7 +492,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         log.Step($"PostgreSQL at {_cfg.Db.Host}:{_cfg.Db.Port}");
         if (!string.IsNullOrWhiteSpace(_cfg.Db.AdminUsername) && ConfigMerge.Reveal(_cfg, _cfg.Db.AdminPassword) is { Length: > 0 } adminPassword)
         {
-            await PgServer.WaitReady(PgServer.ConnectionString(_cfg.Db.Host, _cfg.Db.Port, "postgres", _cfg.Db.AdminUsername, adminPassword), TimeSpan.FromSeconds(30), log);
+            await PgServer.WaitReady(PgServer.AdminConnectionString(_cfg.Db.Host, _cfg.Db.Port, "postgres", _cfg.Db.AdminUsername, adminPassword), TimeSpan.FromSeconds(30), log);
             await PgServer.Bootstrap(_cfg, _cfg.Db.AdminUsername, adminPassword, _names.Extensions, log);
             return;
         }

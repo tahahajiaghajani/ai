@@ -61,6 +61,7 @@ public class DevSetupTests
                 Assert.Contains("citext", extensions);
                 Assert.Equal(0, await c.ExecuteScalarAsync<long>(
                     "select count(*) from pg_tables where schemaname in ('core','iam','forms','bpm','docs','ai','rpt') and tableowner <> @role", new { role }));
+                await PublicIsTheSuperusers(c, role);
             }
 
             // a second run is an upgrade in place: same secrets, same ports, same first-run token
@@ -72,6 +73,8 @@ public class DevSetupTests
             Assert.Equal(config.Server.HttpPort, again.Server.HttpPort);
             Assert.Equal(config.Security.SetupToken, again.Security.SetupToken);
             Assert.Equal(JsonNode.Parse(before)!.ToJsonString(), JsonNode.Parse(File.ReadAllText(config.ConfigFile))!.ToJsonString());
+            await using (var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString))
+                await PublicIsTheSuperusers(c, role);
 
             // status: the database answers, the server is not running here
             Assert.Equal(1, await Cli.Run("status", ["--data-dir", dataDir, "--json"]));
@@ -132,7 +135,14 @@ public class DevSetupTests
                 NpgsqlConnection.ClearAllPools();
                 Assert.Equal(0, await Count("select count(*) from core.settings where key = 'after_backup'"));
                 await using (var c = new NpgsqlConnection(database))
+                {
                     Assert.Equal(role, await c.ExecuteScalarAsync<string>("select tableowner from pg_tables where schemaname = 'core' and tablename = 'jobs'"));
+                    // restored as the application's account into a database of its own, public as setup leaves it, the
+                    // database before kept beside it
+                    await PublicIsTheSuperusers(c, role);
+                    Assert.Equal(1, await c.ExecuteScalarAsync<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = dbName + "__before_restore_" }));
+                    Assert.Equal(1, await c.ExecuteScalarAsync<long>("select count(*) from core.audit_log where action = 'system.restored' and actor_name = 'raval restore'"));
+                }
                 Assert.True(File.Exists(Path.Combine(dataDir, "blobs", "ab", "abc")));
                 Assert.Equal(config.Security.MasterKey, RavalConfig.Load(dataDir).Security.MasterKey);
                 Assert.Contains($"stored secrets open with the master key {keyId}", File.ReadAllText(Path.Combine(dataDir, "logs", "restore.log")));
@@ -175,13 +185,28 @@ public class DevSetupTests
             NpgsqlConnection.ClearAllPools();
             await using var c = new NpgsqlConnection(Server);
             await c.OpenAsync();
-            await c.ExecuteAsync($"drop database if exists {dbName} with (force)");
+            // the restores keep the database they replaced beside it (<db>__before_restore_<time>)
+            foreach (var name in await c.QueryAsync<string>("select datname from pg_database where datname = @n or starts_with(datname, @p)", new { n = dbName, p = dbName + "__" }))
+                await c.ExecuteAsync($"drop database if exists \"{name}\" with (force)");
             await c.ExecuteAsync($"drop role if exists {role}");
             foreach (var dir in new[] { dataDir, newDataDir })
                 try { Directory.Delete(dir, true); } catch { }
             foreach (var file in new[] { escrowFile, passphraseFile, wrongPassphraseFile })
                 try { File.Delete(file); } catch { }
         }
+    }
+
+    /// <summary>As setup leaves the application's database when it has the superuser (and a restore leaves it): schema public,
+    /// where the extensions are, is the superuser's, and the application's account creates nothing in it.</summary>
+    private static async Task PublicIsTheSuperusers(NpgsqlConnection c, string role)
+    {
+        Assert.Equal(new NpgsqlConnectionStringBuilder(Server).Username,
+            await c.ExecuteScalarAsync<string>("select pg_get_userbyid(nspowner) from pg_namespace where nspname = 'public'"));
+        Assert.False(await c.ExecuteScalarAsync<bool>("select has_schema_privilege(@role::name, 'public', 'CREATE')", new { role }));
+        Assert.False(await c.ExecuteScalarAsync<bool>("select has_schema_privilege('public', 'public', 'CREATE')"));
+        Assert.Equal(0, await c.ExecuteScalarAsync<long>("""
+            select count(*) from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname <> 'plpgsql' and n.nspname <> 'public'
+            """));
     }
 
     /// <summary>pg_dump refuses servers of a newer major version: the backup part needs a client at least as new.</summary>

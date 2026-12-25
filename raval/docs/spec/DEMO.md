@@ -173,7 +173,8 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
    5. Last:
       - audit `system.restored` in the new chain with the requester, file name, sha256, manifest summary, key plan,
         rows set aside and `unreadableSecrets` (whether it holds stored secrets the key in use cannot open, asked once
-        the key is settled; also in the outcome, so the Operations page asks for them again only then — not after a
+        the key is settled — also by a run finished at a later start, which prepared nothing; the log says it then too;
+        also in the outcome, so the Operations page asks for them again only then, whatever the key plan — not after a
         demo, which holds none);
       - write the restore log to `<data>/logs/restore-<stamp>.log`;
       - move the package to `<data>/restore/done/`.
@@ -184,7 +185,13 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
 4. **CLI.** `raval restore FILE.ravbak` restores a package as step 3 does, never as the superuser: with the service
    stopped it copies the package among the uploads, writes the request (`RestorePerson.CommandLine`, audited without
    an actor) and runs `StagedRestore.ApplyPending` at once; the key plan comes from `--key-file` / `--keep-key` as
-   for a backup folder. A refused package exits 1 and changes nothing; the copy is not kept.
+   for a backup folder. A refused package exits 1 and changes nothing; the copy is not kept. A backup (the folder of
+   `raval backup` or setup's `pre-upgrade-<time>`, a nightly `.dump` with its `.json`) takes the same path: its request
+   (`source: backup`) names the dump where it lies and the backup's `blobs` folder (none with `--no-blobs`), its
+   manifest is read in place of a package's (a newer version refused, its dump's digest checked when the manifest
+   names it), and its key is the manifest's — else, for a backup of an earlier version, the escrow's or that of its
+   copy of raval.json; when none is known (`--keep-key`), the plan is `foreign`. The run writes into the command's
+   log (`<data>/logs/restore.log`), and the backup stays where it is.
 5. **First run.** On a system with no forms or processes of its own, the home page shows system administrators one card
    «شروع سریع». It links to the import, and to the demo package when one is downloaded.
 
