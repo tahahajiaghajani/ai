@@ -9,7 +9,8 @@ namespace Raval.Core.Hosting;
 /// junction or a symbolic link to another disk (on Linux, a separate mount), or a network share. On Windows the folder
 /// itself is measured (<c>GetDiskFreeSpaceExW</c>, which follows a mounted folder or a junction and reads a UNC share as
 /// the share reports itself) and its volume is named by the serial number of the volume a handle to it is on; elsewhere
-/// the file system of the folder is measured (statvfs) and named by the mount its real path, links followed, is under.
+/// the file system of the folder is measured (statvfs) and named by the mount its real path, links followed, is under
+/// (<see cref="MountNames"/>: as the system lists it, its escapes read back).
 /// A folder that does not exist yet is on the volume of the nearest one above it that does.
 /// </summary>
 public static class Volumes
@@ -49,7 +50,7 @@ public static class Volumes
                 return $"{info.VolumeSerialNumber:x8}:{Measure(path).Total}";
             }
             var real = RealPath(path);
-            var mount = DriveInfo.GetDrives().Select(d => d.Name).Where(m => Under(real, m)).MaxBy(m => m.Length);
+            var mount = DriveInfo.GetDrives().SelectMany(d => MountNames(d.Name)).Where(m => Under(real, m)).MaxBy(m => m.Length);
             return mount is null ? null : $"{mount}:{Measure(path).Total}";
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { return null; }
@@ -61,6 +62,33 @@ public static class Volumes
         var path = Path.GetFullPath(folder);
         while (!Directory.Exists(path) && Path.GetDirectoryName(path) is { } parent) path = parent;
         return path;
+    }
+
+    /// <summary>
+    /// A mount's folder as Linux lists it (/proc/self/mountinfo, which <see cref="DriveInfo.GetDrives"/> gives as it is):
+    /// a space, a tab, a new line and a backslash in its name are written «\040», «\011», «\012» and «\134» — read back
+    /// here (a backup disk mounted at «/mnt/backup disk»), and the name as given too, should the list come read back.
+    /// </summary>
+    internal static IEnumerable<string> MountNames(string listed)
+    {
+        yield return listed;
+        if (Unescape(listed) is var read && read != listed) yield return read;
+    }
+
+    private static string Unescape(string listed)
+    {
+        if (!listed.Contains('\\')) return listed;
+        var b = new System.Text.StringBuilder(listed.Length);
+        for (var i = 0; i < listed.Length; i++)
+        {
+            char? c = listed[i] == '\\' && i + 3 < listed.Length ? listed.Substring(i + 1, 3) switch
+            {
+                "040" => ' ', "011" => '\t', "012" => '\n', "134" => '\\', _ => null,
+            } : null;
+            if (c is { } one) { b.Append(one); i += 3; }
+            else b.Append(listed[i]);
+        }
+        return b.ToString();
     }
 
     private static bool Under(string path, string mount) =>

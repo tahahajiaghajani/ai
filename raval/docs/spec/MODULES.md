@@ -1020,7 +1020,8 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   `backup.failed`, naming a folder an earlier version kept in the settings as no longer used; so does a full export —
   the dump twice, in the package and beside it while it is written, and every attachment the database names — told to
   whoever asked for it; the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
-  share is measured as itself, never as its path's root), for the health page, the metrics and the alerts too; a run that
+  share is measured as itself, never as its path's root; on Linux named by its mount, whose name the system lists with
+  a space, a tab, a new line or a backslash escaped — read back), for the health page, the metrics and the alerts too; a run that
   fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package —; once a
   run's file is made and its row says so, what follows never fails it (`BackupService.Housekeep`: retention, which keeps
   the last earlier good dump and export beside the run's own however old, and the sweep, which removes the partial files

@@ -115,6 +115,77 @@ public class VolumeTests
     }
 }
 
+/// <summary>
+/// Linux lists a mount whose folder's name has a space, a tab, a new line or a backslash with those written «\040»,
+/// «\011», «\012», «\134» (/proc/self/mountinfo, as <see cref="DriveInfo.GetDrives"/> gives it): a folder on such a mount
+/// is named by that mount, not by the mount above it — two mounts of one size are two volumes, not the one above them.
+/// </summary>
+public class SpacedMountTests
+{
+    private static bool Run(string command, params string[] args)
+    {
+        var start = new System.Diagnostics.ProcessStartInfo(command) { RedirectStandardError = true, RedirectStandardOutput = true };
+        foreach (var a in args) start.ArgumentList.Add(a);
+        using var p = System.Diagnostics.Process.Start(start)!;
+        p.WaitForExit(30_000);
+        return p.HasExited && p.ExitCode == 0;
+    }
+
+    [SpacedMountFact]
+    public void Folders_on_two_mounts_whose_names_have_spaces_are_two_volumes()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"raval-mounts-{Guid.NewGuid():N}");
+        var a = Path.Combine(root, "backup disk");
+        var b = Path.Combine(root, @"data\ disk");
+        Directory.CreateDirectory(a);
+        Directory.CreateDirectory(b);
+        var mounted = new List<string>();
+        try
+        {
+            // two small memory file systems of one size; a system that will not mount here has nothing to tell apart
+            foreach (var m in new[] { a, b })
+            {
+                if (!Run("mount", "-t", "tmpfs", "-o", "size=4m", "tmpfs", m)) return;
+                mounted.Add(m);
+            }
+            Assert.Equal(Volumes.Measure(a).Total, Volumes.Measure(b).Total);
+            Assert.StartsWith(a + ":", Volumes.Identity(a));
+            Assert.StartsWith(b + ":", Volumes.Identity(Path.Combine(b, "blobs")));
+            Assert.False(Volumes.Same(a, b));
+            Assert.False(Volumes.Same(a, root));
+            Assert.True(Volumes.Same(Path.Combine(a, "blobs", "later"), a));
+        }
+        finally
+        {
+            // the folders go once nothing is mounted on them (a mount left keeps its folder: never deleted through it)
+            if (mounted.ConvertAll(m => Run("umount", m)).TrueForAll(done => done)) Directory.Delete(root, true);
+        }
+    }
+}
+
+/// <summary>A fact that mounts file systems (<see cref="SpacedMountTests"/>): Linux, with the right to mount
+/// (CAP_SYS_ADMIN, as root has it outside a container that takes it away).</summary>
+public sealed class SpacedMountFactAttribute : FactAttribute
+{
+    public SpacedMountFactAttribute()
+    {
+        if (!CanMount()) Skip = "mounts a file system: Linux, with the right to mount (CAP_SYS_ADMIN)";
+    }
+
+    private static bool CanMount()
+    {
+        if (!OperatingSystem.IsLinux() || !File.Exists("/bin/mount") && !File.Exists("/usr/bin/mount")) return false;
+        try
+        {
+            var effective = File.ReadLines("/proc/self/status").FirstOrDefault(l => l.StartsWith("CapEff:", StringComparison.Ordinal));
+            return effective is not null
+                && ulong.TryParse(effective["CapEff:".Length..].Trim(), System.Globalization.NumberStyles.HexNumber, null, out var caps)
+                && (caps & (1UL << 21)) != 0;
+        }
+        catch (IOException) { return false; }
+    }
+}
+
 /// <summary>A fact that needs a volume other than the temporary folder's (<see cref="VolumeTests.OtherVolume"/>).</summary>
 public sealed class OtherVolumeFactAttribute : FactAttribute
 {
