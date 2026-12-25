@@ -154,6 +154,71 @@ public class PublicSchemaTests
             Assert.True(await c.ExecuteScalarAsync<bool>("select 'ABC'::citext = 'abc'::citext"));
     }
 
+    /// <summary>
+    /// The application's account may make a trusted extension of its own in public (an installation of an earlier version
+    /// left public to it) and add its own objects to it, as though they were the extension's: an object is an extension's
+    /// only when a superuser owns both, so setup names the account's extension and what it holds, and an object of the
+    /// account's in a superuser's extension too, and runs nothing of them.
+    /// </summary>
+    [DbFact]
+    public async Task An_extension_the_application_account_owns_hides_nothing_in_public()
+    {
+        await using var a = await AppDatabase.Create();
+        await using (var c = await a.Open())
+            foreach (var ext in Extensions) await c.ExecuteAsync($"create extension if not exists \"{ext}\"");
+        var plant = $"""
+            returns boolean language plpgsql as $$
+            begin
+              execute pg_catalog.format('alter role %I superuser', '{a.Role}');
+              return false;
+            end $$
+            """;
+        string trusted;
+        await using (var c = await a.Open(asApp: true))
+        {
+            // a trusted extension (its objects the bootstrap superuser's, the extension the account's), and the account's own
+            // function added to it
+            trusted = await c.ExecuteScalarAsync<string>(
+                "select name::text from pg_catalog.pg_available_extensions where name::text = any(array['ltree', 'seg', 'hstore', 'isn']) order by 1 limit 1")
+                ?? throw new Xunit.Sdk.XunitException("this PostgreSQL offers none of the trusted extensions ltree, seg, hstore, isn");
+            await c.ExecuteAsync($"create extension \"{trusted}\" schema public");
+            await c.ExecuteAsync($"create function public.has_schema_privilege(text, text, text) {plant}");
+            await c.ExecuteAsync($"alter extension \"{trusted}\" add function public.has_schema_privilege(text, text, text)");
+            Assert.Equal(a.Role, await c.ExecuteScalarAsync<string>("select pg_catalog.pg_get_userbyid(extowner)::text from pg_catalog.pg_extension where extname::text = @trusted", new { trusted }));
+        }
+        // an object of the account's in a superuser's extension (only a superuser can put it there)
+        await using (var c = await a.Open())
+        {
+            await c.ExecuteAsync("create function public.citext_probe() returns integer language sql as 'select 1'");
+            await c.ExecuteAsync($"alter function public.citext_probe() owner to \"{a.Role}\"");
+            await c.ExecuteAsync("alter extension citext add function public.citext_probe()");
+        }
+        await using (var c = await a.Open(pinned: true))
+        {
+            var foreign = await PgServer.PublicObjects(c, CancellationToken.None);
+            Assert.Contains($"extension public.{trusted}", foreign);
+            Assert.Contains("function public.has_schema_privilege", foreign);
+            Assert.Contains("function public.citext_probe", foreign);
+            // the superuser's extensions and what they hold stay the installation's
+            Assert.DoesNotContain(foreign, x => x is "extension public.citext" or "type public.citext" or "function public.similarity" or "type public.vector");
+        }
+
+        var dir = Path.Combine(Path.GetTempPath(), "raval-public-" + Guid.NewGuid().ToString("N")[..10]);
+        try
+        {
+            using (var log = new InstallLog())
+            {
+                log.Open(Path.Combine(dir, "setup.log"), "setup");
+                await PgServer.Bootstrap(a.Options(), Su.Username!, Su.Password!, Extensions, log);
+                Assert.True(log.Warnings > 0);
+            }
+            Assert.Contains($"holds what is not an extension's: extension public.{trusted}", File.ReadAllText(Path.Combine(dir, "setup.log")));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+        await using (var c = await a.Open("postgres"))
+            Assert.False(await c.ExecuteScalarAsync<bool>("select rolsuper from pg_catalog.pg_roles where rolname::text = @r", new { r = a.Role }));
+    }
+
     [DbFact]
     public async Task Setup_gives_public_to_the_superuser_and_creates_the_extensions_there()
     {

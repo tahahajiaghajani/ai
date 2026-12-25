@@ -266,29 +266,43 @@ internal static partial class PgServer
 
     /// <summary>
     /// What schema public holds that is not an extension's (named «kind public.name»; empty when nothing): a function,
-    /// a relation, a type, an operator and its classes and families, a collation, a conversion, statistics or a text
-    /// search object. A type made with another object (an array's, a relation's row) goes with that one. Read through the
-    /// catalog alone, every name cast to text before it is joined to another.
+    /// a relation, a type, an operator and its classes and families, a collation, a conversion, statistics, a text search
+    /// object — or an extension. Only a superuser's extension and the superusers' objects it holds are the installation's:
+    /// an account may make a trusted extension of its own and add its own objects to it (<c>alter extension … add</c>),
+    /// which would hide them, so an object counts as an extension's only when a superuser owns both it and the extension
+    /// (pg_depend → pg_extension), and an extension in public that no superuser owns is named itself. A type or a function
+    /// made with another object (an array's or a relation's row type, a range's constructors) goes with that one when a
+    /// superuser owns it. Read through the catalog alone, every name cast to text before it is joined to another.
     /// </summary>
     internal static async Task<List<string>> PublicObjects(NpgsqlConnection c, CancellationToken ct) =>
         (await c.QueryAsync<string>(new CommandDefinition("""
             select x.kind || ' public.' || x.name from (
-              select 'function' as kind, p.proname::text as name, 'pg_catalog.pg_proc'::pg_catalog.regclass as cls, p.oid, p.pronamespace as ns from pg_catalog.pg_proc p
-              union all select 'relation', r.relname::text, 'pg_catalog.pg_class'::pg_catalog.regclass, r.oid, r.relnamespace from pg_catalog.pg_class r
-              union all select 'type', t.typname::text, 'pg_catalog.pg_type'::pg_catalog.regclass, t.oid, t.typnamespace from pg_catalog.pg_type t
-              union all select 'operator', o.oprname::text, 'pg_catalog.pg_operator'::pg_catalog.regclass, o.oid, o.oprnamespace from pg_catalog.pg_operator o
-              union all select 'operator class', o.opcname::text, 'pg_catalog.pg_opclass'::pg_catalog.regclass, o.oid, o.opcnamespace from pg_catalog.pg_opclass o
-              union all select 'operator family', o.opfname::text, 'pg_catalog.pg_opfamily'::pg_catalog.regclass, o.oid, o.opfnamespace from pg_catalog.pg_opfamily o
-              union all select 'collation', o.collname::text, 'pg_catalog.pg_collation'::pg_catalog.regclass, o.oid, o.collnamespace from pg_catalog.pg_collation o
-              union all select 'conversion', o.conname::text, 'pg_catalog.pg_conversion'::pg_catalog.regclass, o.oid, o.connamespace from pg_catalog.pg_conversion o
-              union all select 'statistics', o.stxname::text, 'pg_catalog.pg_statistic_ext'::pg_catalog.regclass, o.oid, o.stxnamespace from pg_catalog.pg_statistic_ext o
-              union all select 'text search configuration', o.cfgname::text, 'pg_catalog.pg_ts_config'::pg_catalog.regclass, o.oid, o.cfgnamespace from pg_catalog.pg_ts_config o
-              union all select 'text search dictionary', o.dictname::text, 'pg_catalog.pg_ts_dict'::pg_catalog.regclass, o.oid, o.dictnamespace from pg_catalog.pg_ts_dict o
-              union all select 'text search parser', o.prsname::text, 'pg_catalog.pg_ts_parser'::pg_catalog.regclass, o.oid, o.prsnamespace from pg_catalog.pg_ts_parser o
-              union all select 'text search template', o.tmplname::text, 'pg_catalog.pg_ts_template'::pg_catalog.regclass, o.oid, o.tmplnamespace from pg_catalog.pg_ts_template o
+              select 'function' as kind, p.proname::text as name, 'pg_catalog.pg_proc'::pg_catalog.regclass as cls, p.oid, p.pronamespace as ns, p.proowner as owner from pg_catalog.pg_proc p
+              union all select 'relation', r.relname::text, 'pg_catalog.pg_class'::pg_catalog.regclass, r.oid, r.relnamespace, r.relowner from pg_catalog.pg_class r
+              union all select 'type', t.typname::text, 'pg_catalog.pg_type'::pg_catalog.regclass, t.oid, t.typnamespace, t.typowner from pg_catalog.pg_type t
+              union all select 'operator', o.oprname::text, 'pg_catalog.pg_operator'::pg_catalog.regclass, o.oid, o.oprnamespace, o.oprowner from pg_catalog.pg_operator o
+              union all select 'operator class', o.opcname::text, 'pg_catalog.pg_opclass'::pg_catalog.regclass, o.oid, o.opcnamespace, o.opcowner from pg_catalog.pg_opclass o
+              union all select 'operator family', o.opfname::text, 'pg_catalog.pg_opfamily'::pg_catalog.regclass, o.oid, o.opfnamespace, o.opfowner from pg_catalog.pg_opfamily o
+              union all select 'collation', o.collname::text, 'pg_catalog.pg_collation'::pg_catalog.regclass, o.oid, o.collnamespace, o.collowner from pg_catalog.pg_collation o
+              union all select 'conversion', o.conname::text, 'pg_catalog.pg_conversion'::pg_catalog.regclass, o.oid, o.connamespace, o.conowner from pg_catalog.pg_conversion o
+              union all select 'statistics', o.stxname::text, 'pg_catalog.pg_statistic_ext'::pg_catalog.regclass, o.oid, o.stxnamespace, o.stxowner from pg_catalog.pg_statistic_ext o
+              union all select 'text search configuration', o.cfgname::text, 'pg_catalog.pg_ts_config'::pg_catalog.regclass, o.oid, o.cfgnamespace, o.cfgowner from pg_catalog.pg_ts_config o
+              union all select 'text search dictionary', o.dictname::text, 'pg_catalog.pg_ts_dict'::pg_catalog.regclass, o.oid, o.dictnamespace, o.dictowner from pg_catalog.pg_ts_dict o
+              -- a parser or a template has no owner: only a superuser makes one
+              union all select 'text search parser', o.prsname::text, 'pg_catalog.pg_ts_parser'::pg_catalog.regclass, o.oid, o.prsnamespace, null::pg_catalog.oid from pg_catalog.pg_ts_parser o
+              union all select 'text search template', o.tmplname::text, 'pg_catalog.pg_ts_template'::pg_catalog.regclass, o.oid, o.tmplnamespace, null::pg_catalog.oid from pg_catalog.pg_ts_template o
+              union all select 'extension', e.extname::text, 'pg_catalog.pg_extension'::pg_catalog.regclass, e.oid, e.extnamespace, e.extowner from pg_catalog.pg_extension e
             ) x
             where x.ns = (select n.oid from pg_catalog.pg_namespace n where n.nspname::text = 'public')
-              and not exists (select 1 from pg_catalog.pg_depend d where d.classid = x.cls and d.objid = x.oid and d.deptype in ('e', 'i'))
+              and not (
+                (x.owner is null or exists (select 1 from pg_catalog.pg_roles r where r.oid = x.owner and r.rolsuper))
+                and (x.cls = 'pg_catalog.pg_extension'::pg_catalog.regclass
+                     or exists (select 1 from pg_catalog.pg_depend d
+                                  join pg_catalog.pg_extension e on e.oid = d.refobjid
+                                  join pg_catalog.pg_roles r on r.oid = e.extowner
+                                where d.classid = x.cls and d.objid = x.oid and d.deptype = 'e'
+                                  and d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass and r.rolsuper)
+                     or exists (select 1 from pg_catalog.pg_depend d where d.classid = x.cls and d.objid = x.oid and d.deptype = 'i')))
             order by 1
             """, cancellationToken: ct))).ToList();
 
