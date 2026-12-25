@@ -38,7 +38,7 @@ public sealed partial class DemoContext
     public DateTime? SimulatedNow => _simulated;
 
     /// <summary>The day (Tehran) of what is seeded now: of the last <see cref="At"/> or <see cref="Ago"/>, else today.</summary>
-    public DateOnly StepDate => DateOnly.FromDateTime(Jalali.ToTehran(_simulated ?? DateTime.UtcNow));
+    public DateOnly StepDate => _simulated is { } at ? DateOnly.FromDateTime(Jalali.ToTehran(at)) : Today;
 
     /// <summary>A date <paramref name="days"/> calendar days from <see cref="StepDate"/>, as a form's date value (yyyy-MM-dd): what a
     /// step records about itself (paid on, published on, closed on …).</summary>
@@ -82,7 +82,8 @@ public sealed partial class DemoContext
 
     /// <summary>
     /// What follows happened <paramref name="workingTime"/> of working time ago ("PT2H", "P1DT3H": a working day is the same
-    /// clock time on the working day before) — counted from now in working hours, else from the end of the last working day.
+    /// clock time on the working day before) — counted from the build (<see cref="BuiltAt"/>) in working hours, else from the
+    /// end of the last working day.
     /// For the cases still waiting: their open steps came in a few hours ago, well within their deadlines whenever the
     /// package is built.
     /// </summary>
@@ -92,7 +93,7 @@ public sealed partial class DemoContext
         if (!IsoDuration.TryParse(workingTime, out var d) || d.Years != 0 || d.Months != 0 || d.Hours + d.Minutes == 0)
             throw new ArgumentException($"demo: «{workingTime}» is not working days and hours (PT2H, P1DT3H)", nameof(workingTime));
         var cal = Calendar;
-        var local = Jalali.ToTehran(DateTime.UtcNow);
+        var local = Jalali.ToTehran(BuiltAt);
         if (!cal.Continuous)
         {
             // from the last working moment: now within working hours, else the end of the last working day
@@ -139,7 +140,7 @@ public sealed partial class DemoContext
 
     private async Task Begin(DateTime? simulated, CancellationToken ct)
     {
-        if (simulated is { } s && s >= DateTime.UtcNow)
+        if (simulated is { } s && s >= BuiltAt)
             throw new InvalidOperationException($"demo: {Describe(s)} is not in the past; sample cases happen before the package is built");
         var mark = DateTime.SpecifyKind(await Service<Db>().Scalar<DateTime>("select clock_timestamp()", ct: ct), DateTimeKind.Utc);
         // PostgreSQL keeps microseconds: two stretches never begin at the same moment

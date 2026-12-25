@@ -98,14 +98,20 @@ public sealed partial class DemoContext
     {
         _root = root;
         Options = options;
-        Today = DateOnly.FromDateTime(Jalali.ToTehran(root.GetRequiredService<ProcessClock>().UtcNow)); // the engine's clock: a test may pin it
+        BuiltAt = root.GetRequiredService<ProcessClock>().UtcNow; // the engine's clock: a test may pin it
+        Today = DateOnly.FromDateTime(Jalali.ToTehran(BuiltAt));
     }
 
     private sealed record Person(Guid Id, string Username, string DisplayName, Guid? OrgUnitId, bool IsSystemAdmin, string Status);
 
     public DemoSeedOptions Options { get; }
 
-    /// <summary>Today in Tehran: sample cases date themselves from it, so the package looks recent wherever it is imported.</summary>
+    /// <summary>When the package is built (UTC): the engine's clock as the seeding began — the machine's, or the instant a test
+    /// pinned it to. The sample cases happen before it (<see cref="At"/>, <see cref="Ago"/>).</summary>
+    public DateTime BuiltAt { get; }
+
+    /// <summary>Today in Tehran (of <see cref="BuiltAt"/>): sample cases date themselves from it, so the package looks recent
+    /// wherever it is imported.</summary>
     public DateOnly Today { get; }
 
     /// <summary>A date <paramref name="days"/> from <see cref="Today"/> as a form's date value (yyyy-MM-dd).</summary>
