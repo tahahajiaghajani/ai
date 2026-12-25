@@ -137,8 +137,8 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
             if (b.Id == Guid.Empty || b.Kind != Kind) throw ApiException.NotFound("این خروجی پیدا نشد.");
             if (b.Status != "ok") throw ApiException.Conflict("این خروجی آماده نیست.");
             // the row's folder and name are the database's, which a restored package wrote: only an export file this server
-            // could have written (its name, in a folder named in full) of the size the row recorded is served — never
-            // another file of the server, nor another export whose name and size the row only guessed
+            // could have written (its name) of the size the row recorded is served — never another file of the server, nor
+            // another export whose name and size the row only guessed
             if (Served(b.Directory, b.FileName, b.SizeBytes) is not { } path) throw ApiException.NotFound("فایل این خروجی دیگر در سرور نیست.");
             var size = new FileInfo(path).Length;
             var name = Path.GetFileName(path);
@@ -149,14 +149,19 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
     }
 
     /// <summary>The file of an export row to serve, or null: a name <see cref="FileName"/> writes (nothing but the name),
-    /// in a folder named in full, there now with the size the row recorded when it was written.</summary>
+    /// there now with the size the row recorded when it was written. The folder is the one the export was written to: in
+    /// full, or relative to the server's working folder as the job wrote it for a data folder given relative
+    /// (<c>dev-init --data-dir ./data</c>) — the name and the size, not the folder, keep the row to an export.</summary>
     internal static string? Served(string? directory, string? fileName, long? size)
     {
-        if (string.IsNullOrWhiteSpace(directory) || !Path.IsPathFullyQualified(directory) || fileName is null || size is null
-            || !ExportName().IsMatch(fileName)) return null;
-        var path = Path.Combine(directory, fileName);
-        var file = new FileInfo(path);
-        return file.Exists && file.Length == size ? path : null;
+        if (string.IsNullOrWhiteSpace(directory) || fileName is null || size is null || !ExportName().IsMatch(fileName)) return null;
+        try
+        {
+            var path = Path.GetFullPath(Path.Combine(directory, fileName));
+            var file = new FileInfo(path);
+            return file.Exists && file.Length == size ? path : null;
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or NotSupportedException) { return null; } // no path at all
     }
 
     [System.Text.RegularExpressions.GeneratedRegex(@"\Araval-export-[0-9]{8}-[0-9]{6}\.ravbak\z")]

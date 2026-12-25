@@ -258,6 +258,39 @@ public class PackageRestoreTests
 {
     private static string Temp(string name) => Path.Combine(Path.GetTempPath(), $"raval-pkg-{Guid.NewGuid():N}-{name}");
 
+    /// <summary>
+    /// A data folder given relative (<c>dev-init --data-dir ./data</c>, the way CLAUDE.md starts a server from the sources)
+    /// has the export job write its row's folder relative to the server's working folder: the download serves that export
+    /// as any other, while the row's name and size still keep it to an export.
+    /// </summary>
+    [Fact]
+    public void An_export_in_a_folder_written_relative_to_the_working_folder_is_served()
+    {
+        var data = $"raval-relative-{Guid.NewGuid():N}";
+        var folder = Path.Combine(data, "backups"); // RavalOptions.BackupsDir of DataDir = data
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var name = ExportService.FileName(DateTime.UtcNow);
+            File.WriteAllText(Path.Combine(folder, name), "package");
+            var full = Path.GetFullPath(Path.Combine(folder, name));
+            Assert.False(Path.IsPathFullyQualified(folder));
+            Assert.Equal(full, ExportService.Served(folder, name, 7));
+            Assert.Equal(full, ExportService.Served(Path.GetFullPath(folder), name, 7));
+            // another size, another file of the folder, a name that climbs out, no folder: nothing served
+            File.WriteAllText(Path.Combine(data, "raval.json"), "package");
+            Assert.Null(ExportService.Served(folder, name, 8));
+            Assert.Null(ExportService.Served(folder, "../raval.json", 7));
+            Assert.Null(ExportService.Served(data, "raval.json", 7));
+            Assert.Null(ExportService.Served(folder, "../backups/" + name, 7));
+            Assert.Null(ExportService.Served(" ", name, 7));
+        }
+        finally
+        {
+            Directory.Delete(data, recursive: true);
+        }
+    }
+
     [DbFact]
     public async Task Export_download_upload_and_restore_at_the_next_start()
     {
