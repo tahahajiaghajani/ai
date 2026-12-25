@@ -739,7 +739,22 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   the second unit's are lines on the second; a third unit has no axis until one is freed. «سری‌ها» sets each
   measure's mark (bars or a line), axis or hiding — kept in the saved visual as `visual.series` (per measure column:
   `type` bar|line, `axis` right|left, `hidden`); a measure asked onto an axis another unit holds is drawn on the free
-  one, and the tooltip gives every value in its own format. Other charts show one unit at a time. A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
+  one, and the tooltip gives every value in its own format. Other charts show one unit at a time. **Colours**
+  (`visual.colors` per measure column, `visual.categoryColors` per value of a grouping; set in «رنگ سری‌ها» by whoever
+  may change the report — a row for each series, bar, part, stage, block, polygon, bubble or node the chart draws now,
+  with the palette's tokens and «پیش‌فرض») are tokens, never a typed colour: the chart palette's eight hues in their
+  order (`blue`, `orange`, `teal`, `yellow`, `pink`, `green`, `violet`, `red`: the slots of series without one) and
+  `success`, `warning`, `error` (the goals' status colours), `info` (a calm blue) and `neutral` (a grey darker than
+  «سایر»'s), each with a step for a light surface and one for a dark one (`ChartPalette` ↔ web `charts/colors.ts`, both
+  reading `tests/Reports/chart-colors.json`, which names the text that reads inside each too). A value is named by its
+  raw value, never its label: text as it is, a number as JavaScript writes it, yes or no as `true`/`false`, none as the
+  empty text (`ChartColors.Key` ↔ `valueKey`). A measure's colour paints its series (bars, line, legend); a value's paints
+  a second grouping's series, a pie's or donut's part, a funnel's stage (its text white or the ink, whichever reads on
+  it), a treemap's block, a radar's polygon, a bubble and a sankey node, and the bars of a result of one measure drawn
+  alone (no previous period beside them) each take their category's. «سایر» and the previous period stay grey;
+  heatmaps, calendars, the map, gauges, tiles, tables and infographics keep their scales. The server refuses a word that
+  is no token, more than 100 values or a value longer than 200 characters (422 «رنگ سری‌های گزارش درست نیست.», each
+  error at `visual.colors.m0`, `visual.categoryColors.<value>`). A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
   a select's options, process steps (`FieldDef.StageSql`) by where in their cases they come — with the conversion
   from the first and the previous stage; it takes 2–10 stages of an uncut result. **Goals** (a saved report's
   `visual.goals`, per measure column `m0`…, set in «هدف» by whoever may change the report): a target (green when
@@ -749,7 +764,7 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   show «نسبت به هدف», gauges draw the red/amber/green track and a mark at the target, table cells their colours.
   The server keeps only what it knows of a visual (`Visuals.Clean`) and refuses a goal that contradicts itself
   (422; the same checks in `charts/goals.ts`). A visual is of its spec's measures: when they change, its goals,
-  series and chosen measure follow their measure (its aggregation of its field, the n-th of equal ones the n-th) to
+  series, colours and chosen measure follow their measure (its aggregation of its field, the n-th of equal ones the n-th) to
   its new column and go with a measure removed — the saved one when a spec is saved without a visual
   (`Visuals.Realign`), the one being edited when the report page previews an edited spec (`visual.ts`); a visual
   saved with a spec is that spec's. A **pivot** takes 2–3 groupings and any measures: the last
@@ -855,8 +870,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   title, period, unit and date (`.rpt-print-title`).
   A **PDF** («PDF» beside «چاپ» and «اکسل») is drawn by the server (`ReportPdf` on `Core/Pdf`: no browser, Office or
   library of others draws it; HarfBuzz shapes the Persian text, the bundled Vazirmatn is embedded, and the text reads
-  back — copied, searched, PdfPig — in its logical order): `POST /api/reports/pdf` (`{spec, title?}`, drawn as
-  `spec.chart`), `GET /api/reports/{id}/pdf?chart=` (the chart on screen, else the saved one) and
+  back — copied, searched, PdfPig — in its logical order): `POST /api/reports/pdf` (`{spec, title?, visual?}`, drawn
+  as `spec.chart`), `GET /api/reports/{id}/pdf?chart=` (the chart on screen, else the saved one), `POST
+  /api/reports/{id}/pdf` (`{chart?, visual?}`: in the colours of the visual on screen, saved or not) and
   `GET|POST /api/dashboards/{id}/pdf` (POST with the run's body: the period and unit the viewer chose; GET the saved
   ones), each by its Excel file's rule (403 «خروجی و چاپ», 404 for a report one may not open) and audited as it is
   (`report.exported` / `dashboard.exported` with `format: pdf`). It is what the reader may see — their rows, masks and
@@ -864,7 +880,8 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   title, «دوره:» and «تهیه‌شده در» with the Tehran time in Jalali, and ends with «تهیه‌شده برای» the reader and «صفحهٔ n
   از N»; numbers read as on screen (the web's formats, Persian digits). A report is its chart as the web draws it —
   bar/column (grouped or stacked), horizontal bar, line, area, pie and donut (eight slices, the rest «سایر»), funnel,
-  KPI tiles, gauge (its share as a bar); any other chart (treemap, map, …) as its table alone —, its rows with «جمع کل»
+  KPI tiles, gauge (its share as a bar); any other chart (treemap, map, …) as its table alone —, in the colours its
+  visual gives (the saved one's, else those the browser sends, checked as a saved one's are; light steps on paper), its rows with «جمع کل»
   (the database's totals; at most 1,000 rows, with a note that the Excel file has all; a page turned sideways for more
   than seven columns — a chart then takes at most what that page holds under its heading, a horizontal bar chart of many
   groups with thinner bars) and its summary; a dashboard is its description, its widgets in order (a KPI widget as its
