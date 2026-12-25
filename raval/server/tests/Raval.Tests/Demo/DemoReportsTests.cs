@@ -445,6 +445,29 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
         foreach (var slot in new[] { "#257de0", "#f47230", "#00b894", "#f2a600" }) Assert.Equal(0, Filled(slot));
     }
 
+    /// <summary>
+    /// The HR dashboard's two charts of the types of leave give each type the same colour — chosen for the type, not the slot
+    /// each chart happens to give it (the donut's third slot, the stacked chart's second: «استعلاجی» green beside orange).
+    /// </summary>
+    [DbFact]
+    public async Task EachTypeOfLeaveWearsOneColourOnTheHrDashboard()
+    {
+        var hr = await S.As(DemoReports.Hr.Owner);
+        async Task<Dictionary<string, string>> Colors(string title) =>
+            (await hr.GetJson($"/api/reports/{await ReportId(title)}"))["visual"]?["categoryColors"]?.AsObject()
+                .ToDictionary(x => x.Key, x => x.Value!.GetValue<string>()) ?? [];
+        var byType = await Colors(DemoReports.Hr.LeaveByType);
+        Assert.Equal(byType, await Colors(DemoReports.Hr.LeaveByMonth));
+        Assert.Equal(byType.Count, byType.Values.Distinct().Count());
+
+        // every type the two charts draw has its colour
+        var drawn = ByGroup(await hr.PostJson($"/api/reports/{await ReportId(DemoReports.Hr.LeaveByType)}/run", new { })).Keys.ToHashSet();
+        var byMonth = await hr.PostJson($"/api/reports/{await ReportId(DemoReports.Hr.LeaveByMonth)}/run", new { });
+        drawn.UnionWith(byMonth["result"]!["rows"]!.AsArray().Select(r => r!["d1"]?.ToString()).OfType<string>());
+        Assert.True(drawn.Count >= 3, $"leave types drawn: {string.Join(", ", drawn)}");
+        Assert.Subset(byType.Keys.ToHashSet(), drawn);
+    }
+
     // ============================================================================================ helpers
     /// <summary>The leave requests per type of the seeded records — of one person's own, or all.</summary>
     private async Task<Dictionary<string, long>> LeaveTypes(string? ownedBy) =>

@@ -531,6 +531,8 @@ Processes:
   - a risk at the committee.
 - The risk register spans the four levels (two closed risks below the committee, «متوسط» and «کم», beside the «بالا»
   and «بحرانی» ones), so «ریسک‌ها بر اساس دسته و سطح» draws each level in its colour.
+- The two charts of the HR dashboard that draw the types of leave give each type one colour (`categoryColors`: استحقاقی
+  blue, استعلاجی orange, ساعتی teal, بدون حقوق violet), not the slot each chart happens to give it.
 - A few records in the lists.
 
 Every case is driven through the engine as the people themselves (`StartCase` / `CompleteTask`), so seeding proves each

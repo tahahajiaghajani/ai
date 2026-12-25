@@ -116,14 +116,16 @@ public sealed class DemoReports : IDemoWorkspace
                 Measure("avg", "days", "میانگین روز هر مرخصی", Cond("leaveType", "ne", "hourly")),
                 Measure("sum", "days", "روزهای مرخصی ثبت‌شده", Is("attendanceRegistered", true)),
             ]), Visual("kpi"), ct);
+        // each type of leave in one colour on both charts that draw the types, not in the slot each chart happens to give it
+        JsonObject TypeColors() => new() { ["annual"] = "blue", ["sick"] = "orange", ["hourly"] = "teal", ["unpaid"] = "violet" };
         var byType = await Report(ctx, Hr.Owner, ws, Hr.LeaveByType, "سهم هر نوع مرخصی از درخواست‌ها",
-            Spec(leave, [Dim("leaveType")], [Count("درخواست‌ها")]), Visual("donut"), ct);
+            Spec(leave, [Dim("leaveType")], [Count("درخواست‌ها")]), Visual("donut").With("categoryColors", TypeColors()), ct);
         var byUnit = await Report(ctx, Hr.Owner, ws, Hr.LeaveByUnit, "درخواست‌های مرخصی هر واحد و روزهای آن‌ها",
             Spec(leave, [Dim("orgUnit")], [Count("درخواست‌ها"), Measure("sum", "days", "روزهای مرخصی")]), Visual("hbar"), ct);
         // the types as the second grouping: a series for each type there is, none drawn empty
         var byMonth = await Report(ctx, Hr.Owner, ws, Hr.LeaveByMonth, "مرخصی‌های روزانه بر اساس ماه شروع، به تفکیک نوع (مرخصی ساعتی تاریخ شروع ندارد)",
             Spec(leave, [Dim("fromDate", "jalali_month"), Dim("leaveType")], [Count("درخواست‌ها")],
-                filters: All(Cond("fromDate", "notEmpty"), Cond("leaveType", "ne", "hourly"))), Visual("stacked"), ct);
+                filters: All(Cond("fromDate", "notEmpty"), Cond("leaveType", "ne", "hourly"))), Visual("stacked").With("categoryColors", TypeColors()), ct);
         // the steps every request goes through, in their order: the CEO's approval, of some requests only, would widen it again
         var funnel = await Report(ctx, Hr.Owner, ws, Hr.Recruitment,
             "درخواست‌های جذب نیرو در هر مرحله‌ای که همهٔ درخواست‌ها از آن می‌گذرند، از بررسی کارشناسی تا صدور حکم (تأیید مدیرعامل فقط برای برخی درخواست‌هاست)",
