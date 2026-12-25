@@ -187,7 +187,7 @@ export function TaskPage() {
                 fallbackSchema.isLoading ? <Spin /> : <Alert type="warning" title="فرم این مرحله پیدا نشد." />
               ) : (
                 <FormRenderer schema={schema} value={data} onChange={setData} fieldStates={d.form.fieldStates ?? undefined} readOnly={d.form.readOnly} errors={errors}
-                  newRecord={!d.form.recordId} />
+                  newRecord={!d.form.recordId} formId={d.form.formId} version={d.form.version} />
               )}
             </Card>
           ) : (
