@@ -1,9 +1,12 @@
 using System.Globalization;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Dapper;
 using Npgsql;
 using Raval.Core.Data;
 using Raval.Core.Persian;
+using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Services;
 
 namespace Raval.Modules.Demo;
 
@@ -21,9 +24,10 @@ internal static partial class DemoTimes
     /// process's counters (core.counters <c>bpm:{process}:{year}</c>) are left at the last number of each of those years and
     /// no other, so the next case — the presenter's — takes the next number of its own year; and the notifications about a
     /// case (their link is the case or one of its steps) name it by its new number. A process with a number of another shape
-    /// keeps its numbers. The sealed audit trail keeps the numbers the cases had when they were seeded.
+    /// keeps its numbers. The record a case made carries the case's number (RecordStore.NumberFor) and takes its new one
+    /// (<see cref="RenumberRecords"/>). The sealed audit trail keeps the numbers the cases had when they were seeded.
     /// </summary>
-    private static async Task<List<DemoRenumbered>> Renumber(NpgsqlConnection c, NpgsqlTransaction tx, IReadOnlyCollection<Guid> moved, CancellationToken ct)
+    private static async Task<List<DemoRenumbered>> Renumber(NpgsqlConnection c, NpgsqlTransaction tx, IReadOnlyCollection<Guid> moved, FormStore forms, CancellationToken ct)
     {
         var renumbered = new List<DemoRenumbered>();
         var processes = (await c.QueryAsync<Guid>(tx.Cmd("select distinct process_id from bpm.instances where id = any(@moved)",
@@ -74,7 +78,63 @@ internal static partial class DemoTimes
                     """, new { x.Id, from = x.From, to = x.To }, ct));
             renumbered.AddRange(changed);
         }
+        await RenumberRecords(c, tx, renumbered, forms, ct);
         return renumbered;
+    }
+
+    /// <summary>
+    /// The records the renumbered cases made, which carry the numbers their cases gave up (RecordStore.NumberFor: the start
+    /// form's record, or the case form's first save at a step), take the cases' new numbers, so the list, the record page, the
+    /// header search and a print name a case and its record alike: the record's number and its autonumber fields, the title
+    /// and search text made from them (ValueText, as RetitleJob makes them), the history row and the case's variables that
+    /// hold the autonumber fields, and the notifications about the record. A record that took its form's own number keeps it.
+    /// </summary>
+    private static async Task RenumberRecords(NpgsqlConnection c, NpgsqlTransaction tx, List<DemoRenumbered> renumbered, FormStore forms, CancellationToken ct)
+    {
+        if (renumbered.Count == 0) return;
+        var records = (await c.QueryAsync<(Guid Id, Guid Case, Guid FormId, int FormVersion, string Data, string From, string To)>(tx.Cmd("""
+            select r.id, i.id, r.form_id, r.form_version, r.data::text, v.from_number, v.to_number
+            from unnest(@ids, @froms, @tos) as v(id, from_number, to_number)
+            join bpm.instances i on i.id = v.id
+            join forms.records r on r.id = i.record_id and r.number = v.from_number
+            order by r.id
+            """, new
+        {
+            ids = renumbered.Select(x => x.Id).ToArray(),
+            froms = renumbered.Select(x => x.From).ToArray(),
+            tos = renumbered.Select(x => x.To).ToArray(),
+        }, ct))).ToList();
+        if (records.Count == 0) return;
+
+        // through numbers no record has, as records_form_number_uq is checked row by row: a record may take the number another
+        // record of its form gives up
+        await c.ExecuteAsync(tx.Cmd("update forms.records set number = '~' || id::text where id = any(@ids)",
+            new { ids = records.Select(r => r.Id).ToArray() }, ct));
+        foreach (var r in records)
+        {
+            var own = await forms.Version(r.FormId, r.FormVersion, ct, tx)
+                      ?? throw new InvalidOperationException($"demo: the record of {r.To} has a form version that is not there");
+            var current = (await forms.Get(r.FormId, ct, tx))?.CurrentVersion is { } v ? (await forms.Version(r.FormId, v, ct, tx))?.Parsed : null;
+            var data = JsonNode.Parse(r.Data)!.AsObject();
+            var autonumbers = own.Parsed.Fields.Where(f => f.Type == "autonumber" && J.Text(data[f.Key]) == r.From).Select(f => f.Key).ToList();
+            foreach (var key in autonumbers) data[key] = r.To;
+            var title = ValueText.Title(own.Parsed.Settings.TitleTemplate, own.Parsed, data, r.To, current);
+            var search = ValueText.Search(own.Parsed, data, r.To, title, current);
+            await c.ExecuteAsync(tx.Cmd("""
+                update forms.records set number = @To, data = @data, title = @title, search = core.fa_tsv(@search) where id = @Id
+                """, new { r.Id, r.To, data = new Jsonb(data), title, search }, ct));
+            foreach (var key in autonumbers)
+                await c.ExecuteAsync(tx.Cmd("""
+                    update forms.record_history set changes = jsonb_set(changes, array[@key, 'to'], to_jsonb(@To::text))
+                    where record_id = @Id and changes -> @key ->> 'to' = @From;
+                    update bpm.instances set variables = jsonb_set(variables, array[@key], to_jsonb(@To::text))
+                    where id = @Case and variables ->> @key = @From;
+                    """, new { r.Id, r.Case, key, r.From, r.To }, ct));
+            await c.ExecuteAsync(tx.Cmd("""
+                update core.notifications set title = replace(title, @From, @To), body = replace(body, @From, @To)
+                where link like '/forms/%/records/' || @Id::text || '%' and (strpos(title, @From) > 0 or strpos(coalesce(body, ''), @From) > 0)
+                """, new { r.Id, r.From, r.To }, ct));
+        }
     }
 
     /// <summary>A case number as ProcessEngine.NextNumber writes it: an optional prefix, the Jalali year and the sequence.</summary>

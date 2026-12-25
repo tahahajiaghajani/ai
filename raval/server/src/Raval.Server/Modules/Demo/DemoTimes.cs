@@ -6,6 +6,7 @@ using Npgsql;
 using Raval.Core.Data;
 using Raval.Modules.Bpm.Calendar;
 using Raval.Modules.Bpm.Engine;
+using Raval.Modules.Forms.Services;
 using Raval.Modules.Reports;
 
 namespace Raval.Modules.Demo;
@@ -142,7 +143,7 @@ internal static partial class DemoTimes
             }
 
             await MoveJsonTimes(c, tx, windows, ct);
-            renumbered = await Renumber(c, tx, moved, ct);
+            renumbered = await Renumber(c, tx, moved, ctx.Service<FormStore>(), ct);
             await Check(c, tx, end, ct);
         }, ct);
         ctx.Renumbered(renumbered);

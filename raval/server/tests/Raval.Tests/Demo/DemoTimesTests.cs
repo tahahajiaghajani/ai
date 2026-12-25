@@ -512,6 +512,22 @@ public sealed class DemoTimesTests(DemoFixture demo, ITestOutputHelper output) :
             """))
             foreach (Match m in Regex.Matches(text, @"\b[A-Z]+-\d{4}-\d{4}\b"))
                 if (m.Value != number) problems.Add($"a notification about {number} names {m.Value}: «{text}»");
+        // the record a case made carries the case's number (RecordStore.NumberFor), renumbered with it: in the list, its search
+        // text (every word of the number) and a notification about the record
+        foreach (var (number, record, searched) in await db.Query<(string, string?, bool)>("""
+            select i.number, r.number, coalesce(tsvector_to_array(core.fa_tsv(i.number)) <@ tsvector_to_array(r.search), false)
+            from bpm.instances i join forms.records r on r.id = i.record_id order by i.number
+            """))
+        {
+            if (record != number) problems.Add($"the record of {number} is numbered {record ?? "none"}");
+            else if (!searched) problems.Add($"the search text of the record of {number} does not hold its number");
+        }
+        foreach (var (number, text) in await db.Query<(string, string)>("""
+            select i.number, n.title || ' ' || coalesce(n.body, '') from core.notifications n
+            join bpm.instances i on i.record_id is not null and n.link like '/forms/%/records/' || i.record_id::text || '%'
+            """))
+            foreach (Match m in Regex.Matches(text, @"\b[A-Z]+-\d{4}-\d{4}\b"))
+                if (m.Value != number) problems.Add($"a notification about the record of {number} names {m.Value}: «{text}»");
         return problems;
     }
 
