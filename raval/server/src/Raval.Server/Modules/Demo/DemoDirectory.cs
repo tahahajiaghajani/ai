@@ -21,8 +21,8 @@ public static class DemoDirectory
     public sealed record UnitDef(string Key, string Name, string Parent, string Manager);
 
     /// <param name="Unit">The unit's key the person sits in.</param>
-    /// <param name="Former">A former employee (cleared and left): kept as a disabled account and not a demo account; the HR
-    /// clearance cases (§4.7) are about them.</param>
+    /// <param name="Former">A former employee (left, cleared or being cleared): kept as a disabled account and not a demo
+    /// account; the HR clearance cases (§4.7) are about them.</param>
     public sealed record PersonDef(string Username, string Name, string Title, string Unit, string Mobile, string EmployeeNo, bool Former = false)
     {
         public string Email => $"{Username}@{MailDomain}";
@@ -77,6 +77,7 @@ public static class DemoDirectory
         // former employees: the subjects of the sample clearance cases (HR), disabled once cleared
         new("ali.rezaei", "علی رضایی", "کارشناس شبکه", "it-infra", "09121000150", "0950", Former: true),
         new("mina.sadri", "مینا صدری", "کارشناس حسابداری", "fin-acc", "09121000151", "0951", Former: true),
+        new("negin.soltani", "نگین سلطانی", "کارشناس آموزش", "hr-training", "09121000152", "0952", Former: true),
     ];
 
     public static readonly IReadOnlyList<RoleDef> Roles =

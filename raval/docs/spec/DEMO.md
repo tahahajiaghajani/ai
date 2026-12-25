@@ -410,6 +410,8 @@ Permissions:
 
 - everyone may start the leave request and the document requests and sees their own items;
 - `hr-team` manages the workspace;
+- `managers` read the leave records of their unit's subtree (level «خواندن» on the leave form with the row filter
+  `$orgUnit inMyUnitTree`), so a manager's HR dashboard counts his people's leave and HR reads all of it;
 - `managers` may start recruitment;
 - `hr-expert` may start clearance.
 
@@ -561,7 +563,13 @@ Processes:
   - leave at «تأیید مدیر مستقیم» for dev.head;
   - invoice at «پرداخت»;
   - a letter at «بررسی و ارجاع»;
-  - a risk at the committee.
+  - a risk at the committee;
+  - a clearance at «تسویهٔ مالی» for the accountant (a former training expert, who heads no unit) and a physical loan
+    handed over and not yet back at «بازگشت سند» for the archivist, so the tiles of work in progress count something.
+- Leave and incoming letters have five cases or more begun within the last 60 days (six and five), so the
+  daily insights show HR and the secretariat a bottleneck as they show the project office the risks'.
+- One of the two recruitment requests ends at the interview without hiring («بدون استخدام»), so the recruitment funnel
+  narrows at «صدور حکم و قرارداد».
 - The risk register spans the four levels (two closed risks below the committee, «متوسط» and «کم», beside the «بالا»
   and «بحرانی» ones), so «ریسک‌ها بر اساس دسته و سطح» draws each level in its colour.
 - The two charts of the HR dashboard that draw the types of leave give each type one colour (`categoryColors`: استحقاقی
@@ -580,12 +588,27 @@ built, as docs/DEMO_FA.md quotes it:
 - `At` counts working days back from `DemoContext.HistoryEnd`, the first day of the last weekend before the build (whole
   weeks earlier while an official holiday on a working weekday falls in the `CaseWeeks` = 4 weeks before it, which hold
   every case step), so the history's days fall on the same weekdays and as many calendar days apart;
-- the waiting invoice and risk, whose earlier steps are measured, take them on the last working day whose hours had ended
-  (`OnLastWorkingDay`), as many hours apart, their open steps well within their two- and three-day deadlines;
+- the waiting invoice, risk, clearance and loan, whose earlier steps are measured, take them on the last working day whose
+  hours had ended (`OnLastWorkingDay`), as many hours apart, their open steps well within their deadlines (two and three
+  days; the loan's two weeks);
 - the cases waiting at their first step come in a few working hours before the build (`Ago`), which nothing measures.
 
 `Demo/DemoTimesTests.cs` seeds the demo on a Sunday night, a Wednesday afternoon and after Nowruz with the clock pinned
-and reads the guide's process analysis table, the HR dashboard's clearance tile and the risk register's insight.
+and reads the guide's process analysis table, the HR dashboard's clearance tile, the insights of the risks, the leave
+requests and the incoming letters, and the case numbers the guide quotes.
+
+A history that reaches back across Nowruz keeps the year before's holidays and numbers: the seeder adds the fixed official
+holidays of the build's Jalali year, the year before and the year after (the server's start-up seeds only this and next
+year's), and `DemoTimes` numbers each process's cases again by the Jalali year each began in (a case begun in Esfand of a
+package built in Farvardin 1406 is `LV-1405-…`), leaving the counters at each year's last number so the presenter's next
+case takes its own year's; the notifications and the seeder's notes name the new numbers, and HR's contract and clearance
+certificate numbers are papers of their own, not the case's. `DemoTimesTests` seeds on 2 Farvardin on a server installed
+that year to check it.
+
+The sample papers' PDF files carry the build's moment as the time they were made (`ToPdf(ctx.BuiltAt)`), so a paper the
+seeding makes twice (the file a request carries and the document published from it) is one file in the store, and every
+build holds as many users, cases, records, documents and files as docs/DEMO_FA.md says (`DemoTimesTests` reads them as
+the seeding leaves them, `DemoFixture.Counts`).
 
 ### 4.8 Scenario tests (each owner, own test file)
 

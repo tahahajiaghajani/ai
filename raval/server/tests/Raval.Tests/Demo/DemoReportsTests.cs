@@ -4,7 +4,9 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Auth;
+using Raval.Core.Jobs;
 using Raval.Core.Persian;
+using Raval.Modules.Analytics;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Demo;
 using Raval.Modules.Documents;
@@ -22,8 +24,8 @@ namespace Raval.Tests.Demo;
 /// answers, with rows — and is listed in its workspace's «گزارش‌ها» tab; someone outside the readers neither finds nor runs
 /// any of them; a reader outside the team sees only the rows their permissions give them; the leave requests by type are
 /// the seeded records; the recruitment funnel never widens and no chart draws an empty series; the example alert told
-/// pmo.head in the app, without an e-mail; no report hangs on the day the package is built or shown; and the series that
-/// mean something wear the colours of what they mean.
+/// pmo.head in the app, without an e-mail; no report hangs on the day the package is built or shown; the series that
+/// mean something wear the colours of what they mean; and the day's insights show each head the bottleneck of a process.
 /// </summary>
 public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output) : IClassFixture<DemoFixture>
 {
@@ -199,12 +201,26 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
         Assert.True(all.Count >= 2, $"seeded leave requests: {string.Join(", ", all)}");
         foreach (var person in new[] { DemoReports.Hr.Owner, "hr.deputy" })
             Assert.Equal(all, ByGroup(await (await S.As(person)).PostJson($"/api/reports/{report}/run", new { })));
-        // ... a manager outside it (a reader of the dashboard) only their own requests, as the form's permissions give them
-        foreach (var manager in new[] { "dev.head", "pmo.head" })
+        // ... a unit's manager outside it (a reader of the dashboard) the requests of his unit and the units under it, as the
+        // form's permissions give the managers: his people's besides his own, not the other units'
+        foreach (var manager in new[] { "dev.head", "pmo.head", "sec.head" })
         {
-            var own = ByGroup(await (await S.As(manager)).PostJson($"/api/reports/{report}/run", new { }));
-            Assert.Equal(await LeaveTypes(manager), own);
-            Assert.True(own.Values.Sum() < all.Values.Sum(), $"{manager} counts {own.Values.Sum()} of {all.Values.Sum()} leave requests");
+            var unit = ByGroup(await (await S.As(manager)).PostJson($"/api/reports/{report}/run", new { }));
+            Assert.Equal(await LeaveTypes(null, unitOf: manager), unit);
+            Assert.True(unit.Values.Sum() > (await LeaveTypes(manager)).Values.Sum(), $"{manager} counts {unit.Values.Sum()} leave requests, his own only");
+            Assert.True(unit.Values.Sum() < all.Values.Sum(), $"{manager} counts {unit.Values.Sum()} of {all.Values.Sum()} leave requests");
+        }
+        // ... through a read narrowed by a row filter that shows no sensitive value unmasked (the level «خواندن»)
+        var form = await Db.Scalar<Guid>("select securable_id from forms.forms where key = @key and deleted_at is null", new { key = DemoHr.LeaveKey });
+        using (var scope = demo.App.Services.CreateScope())
+        {
+            var access = scope.ServiceProvider.GetRequiredService<AccessService>();
+            foreach (var manager in new[] { "dev.head", "pmo.head", "sec.head" })
+            {
+                var who = Raval.Tests.Reports.ReportSeed.Who(await S.UserId(manager), manager);
+                Assert.False((await access.Effective(who, form)).Has(Perm.ViewSensitive), $"{manager} reads the leave form's sensitive values");
+                Assert.False((await access.Rows(who, form, Perm.ViewItems)).All, $"{manager} reads every leave request");
+            }
         }
 
         // the dashboard's tiles: every request, and the ones registered in attendance
@@ -216,6 +232,35 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
             select count(*) from forms.records r join forms.forms f on f.id = r.form_id
             where f.key = @key and r.deleted_at is null and r.status <> 'draft' and (r.data->>'attendanceRegistered')::boolean
             """, new { key = DemoHr.LeaveKey }), Number(row["m1"]));
+    }
+
+    /// <summary>
+    /// The HR dashboard counts the leave each of its readers may read (docs/DEMO_FA.md): all of it for HR's head, the requests
+    /// of his unit and the units under it for a unit's manager — dev.head his developers', sec.head her archivist's —, so a
+    /// manager's tiles read his people's requests, their days and the registered ones, not «۰» and «—»; the charts of leave by
+    /// type and by unit count the same, and every widget runs for each of them.
+    /// </summary>
+    [DbFact]
+    public async Task TheHrDashboardCountsTheLeaveEachReaderMayRead()
+    {
+        var dashboard = await DashboardId(DemoReports.Hr.Dashboard);
+        foreach (var (person, unitOf) in new[] { (DemoReports.Hr.Owner, (string?)null), ("dev.head", "dev.head"), ("sec.head", "sec.head") })
+        {
+            var widgets = (await (await S.As(person)).PostJson($"/api/dashboards/{dashboard}/run", new { }))["widgets"]!.AsArray();
+            foreach (var w in widgets) Assert.True(w!["ok"]?.GetValue<bool>() == true, $"{person}: {w.ToJsonString()}");
+            JsonArray Rows(string title) => widgets.Single(w => w!["report"]!["title"]!.GetValue<string>() == title)!["output"]!["result"]!["rows"]!.AsArray();
+
+            var tiles = Rows(DemoReports.Hr.LeaveAtAGlance).Single()!;
+            output.WriteLine($"{person}: {tiles.ToJsonString()}");
+            var (count, registered, avgDays, registeredDays) = await LeaveAtAGlance(unitOf);
+            Assert.True(count > 0 && avgDays is not null, $"{person} reads {count} leave requests, of days {avgDays}");
+            Assert.Equal(count, Number(tiles["m0"]));
+            Assert.Equal(registered, Number(tiles["m1"]));
+            Assert.Equal(avgDays.Value, tiles["m2"]!.GetValue<double>(), 6);
+            Assert.Equal(registeredDays, tiles["m3"]?.GetValue<double>() ?? 0, 6);
+            Assert.Equal(await LeaveTypes(null, unitOf: unitOf), Rows(DemoReports.Hr.LeaveByType).ToDictionary(r => r!["d0"]!.ToString(), r => Number(r!["m0"])));
+            Assert.Equal(await LeaveUnits(unitOf), Rows(DemoReports.Hr.LeaveByUnit).ToDictionary(r => r!["d0"]!.ToString(), r => Number(r!["m0"])));
+        }
     }
 
     /// <summary>The recruitment funnel never widens: its stages are the steps every request goes through, in their order, and
@@ -234,6 +279,72 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
         Assert.Equal(await Db.Scalar<long>("""
             select count(*) from bpm.instances i join bpm.processes p on p.id = i.process_id where p.key = @key
             """, new { key = DemoHr.RecruitmentKey }), counts[DemoHr.Recruitment.HrReview]);
+        // ... and it narrows: an interview that hires nobody ends the request before the contract
+        Assert.True(counts.GetValueOrDefault(DemoHr.Recruitment.Contract) < counts[DemoHr.Recruitment.Interview],
+            $"«{DemoHr.Recruitment.Contract}» counts {counts.GetValueOrDefault(DemoHr.Recruitment.Contract)}, as many as «{DemoHr.Recruitment.Interview}»");
+    }
+
+    /// <summary>
+    /// The tiles of work in progress count the samples that wait (docs/DEMO_FA.md «داشبوردها»): the HR dashboard's clearances
+    /// «در جریان» the clearance whose finance is still open, beside the ended ones, and the documents dashboard's
+    /// «امانت‌های بازنگشته» the file handed over and not yet back, beside the returned ones and all the requests.
+    /// </summary>
+    [DbFact]
+    public async Task TheTilesOfWorkInProgressCountTheWaitingSamples()
+    {
+        JsonNode Tiles(JsonNode run, string title) =>
+            run["widgets"]!.AsArray().Single(w => w!["report"]!["title"]!.GetValue<string>() == title)!["output"]!["result"]!["rows"]!.AsArray().Single()!;
+        var hr = await (await S.As(DemoReports.Hr.Owner)).PostJson($"/api/dashboards/{await DashboardId(DemoReports.Hr.Dashboard)}/run", new { });
+        var clearances = Tiles(hr, DemoReports.Hr.Clearances);
+        var (active, completed) = await Db.One<(long, long)>("""
+            select count(*) filter (where i.status = 'active'), count(*) filter (where i.status = 'completed')
+            from bpm.instances i join bpm.processes p on p.id = i.process_id where p.key = @key
+            """, new { key = DemoHr.ClearanceKey });
+        Assert.True(active > 0 && completed > 0, $"clearances: {active} in progress, {completed} ended");
+        Assert.Equal((active, completed), (Number(clearances["m0"]), Number(clearances["m1"])));
+
+        var edms = await (await S.As(DemoReports.Edms.Owner)).PostJson($"/api/dashboards/{await DashboardId(DemoReports.Edms.Dashboard)}/run", new { });
+        var loans = Tiles(edms, DemoReports.Edms.Loans);
+        var (unreturned, returned, all) = await Db.One<(long, long, long)>("""
+            select count(*) filter (where coalesce(r.data->>'handedOverOn', '') <> '' and coalesce(r.data->>'returnedOn', '') = ''),
+                   count(*) filter (where coalesce(r.data->>'returnedOn', '') <> ''), count(*)
+            from forms.records r join forms.forms f on f.id = r.form_id where f.key = @key and r.deleted_at is null and r.status <> 'draft'
+            """, new { key = DemoEdms.LoanKey });
+        Assert.True(unreturned > 0 && returned > 0, $"loans: {unreturned} out, {returned} back, of {all}");
+        Assert.Equal((unreturned, returned, all), (Number(loans["m0"]), Number(loans["m1"]), Number(loans["m2"])));
+    }
+
+    /// <summary>
+    /// «بینش‌های تازه» on the home (docs/DEMO_FA.md): the daily insights, made from the seeded history, show HR's team the
+    /// bottleneck of the leave requests, the secretariat that of the incoming letters and the project office's head that of
+    /// the risks — the administrator all three — each among the six the home's card lists; someone who monitors no process
+    /// reads none.
+    /// </summary>
+    [DbFact]
+    public async Task TheDailyInsightsShowEachHeadTheBottleneckOfAProcess()
+    {
+        using (var scope = demo.App.Services.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<InsightsJob>().Handle(new JobContext
+            {
+                Id = Guid.NewGuid(), Kind = InsightsJob.KindName, Lane = Lanes.Reports, Payload = new JsonObject { ["force"] = true }, Attempt = 1, MaxAttempts = 3,
+                Services = scope.ServiceProvider,
+            }, CancellationToken.None);
+        async Task<List<JsonNode>> Home(string person)
+        {
+            var list = (await (await S.As(person)).GetJson("/api/analytics/insights?limit=6")).AsArray().Select(i => i!).ToList();
+            output.WriteLine($"{person}: {string.Join(" | ", list.Select(i => $"{i["kind"]}: {i["title"]}"))}");
+            return list;
+        }
+        foreach (var (person, process) in new[]
+        {
+            ("hr.head", DemoHr.Leave.Name), ("hr.expert", DemoHr.Leave.Name), ("sec.head", DemoEdms.Letter.Name), ("sec.archive", DemoEdms.Letter.Name),
+            ("pmo.head", DemoPmo.Risk.Name),
+        })
+            Assert.Contains(await Home(person), i => i["kind"]!.GetValue<string>() == "bottleneck" && i["title"]!.GetValue<string>().Contains($"«{process}»"));
+        var admin = await Home(DemoSeeder.AdminUsername);
+        foreach (var process in new[] { DemoHr.Leave.Name, DemoEdms.Letter.Name, DemoPmo.Risk.Name })
+            Assert.Contains(admin, i => i["kind"]!.GetValue<string>() == "bottleneck" && i["title"]!.GetValue<string>().Contains($"«{process}»"));
+        Assert.Empty(await Home("dev.ghasemi"));
     }
 
     /// <summary>No series of the HR dashboard's charts is drawn empty: the daily leave requests by month have a series for each
@@ -469,14 +580,41 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
     }
 
     // ============================================================================================ helpers
-    /// <summary>The leave requests per type of the seeded records — of one person's own, or all.</summary>
-    private async Task<Dictionary<string, long>> LeaveTypes(string? ownedBy) =>
-        (await Db.Query<(string Type, long Count)>("""
+    /// <summary>The leave requests by type: all, those <paramref name="ownedBy"/> owns, or those made in the unit of
+    /// <paramref name="unitOf"/> and the units under it.</summary>
+    private async Task<Dictionary<string, long>> LeaveTypes(string? ownedBy, string? unitOf = null) =>
+        (await Db.Query<(string Type, long Count)>($"""
             select r.data->>'leaveType', count(*) from forms.records r join forms.forms f on f.id = r.form_id
             where f.key = @key and r.deleted_at is null and r.status <> 'draft'
-              and (@owner::text is null or r.owner_id = (select id from iam.users where username = @owner))
+              and (@owner::text is null or r.owner_id = (select id from iam.users where username = @owner)) and {InUnitOf}
             group by 1
-            """, new { key = DemoHr.LeaveKey, owner = ownedBy })).ToDictionary(x => x.Type, x => x.Count);
+            """, new { key = DemoHr.LeaveKey, owner = ownedBy, unitOf })).ToDictionary(x => x.Type, x => x.Count);
+
+    /// <summary>The leave requests by the unit they were made in (its id), of <paramref name="unitOf"/>'s unit and the units
+    /// under it, or all.</summary>
+    private async Task<Dictionary<string, long>> LeaveUnits(string? unitOf) =>
+        (await Db.Query<(string Unit, long Count)>($"""
+            select r.org_unit_id::text, count(*) from forms.records r join forms.forms f on f.id = r.form_id
+            where f.key = @key and r.deleted_at is null and r.status <> 'draft' and {InUnitOf}
+            group by 1
+            """, new { key = DemoHr.LeaveKey, unitOf })).ToDictionary(x => x.Unit, x => x.Count);
+
+    /// <summary>The HR dashboard's leave tiles as the database has them: the requests, those registered in attendance, the
+    /// average days of a daily leave and the registered days — all, or of <paramref name="unitOf"/>'s unit and those under it.</summary>
+    private async Task<(long Count, long Registered, double? AvgDays, double RegisteredDays)> LeaveAtAGlance(string? unitOf) =>
+        await Db.One<(long, long, double?, double)>($"""
+            select count(*), count(*) filter (where (r.data->>'attendanceRegistered')::boolean),
+                   (avg((r.data->>'days')::numeric) filter (where r.data->>'leaveType' <> 'hourly'))::float8,
+                   coalesce(sum((r.data->>'days')::numeric) filter (where (r.data->>'attendanceRegistered')::boolean), 0)::float8
+            from forms.records r join forms.forms f on f.id = r.form_id
+            where f.key = @key and r.deleted_at is null and r.status <> 'draft' and {InUnitOf}
+            """, new { key = DemoHr.LeaveKey, unitOf });
+
+    /// <summary>A record made in the unit of the person @unitOf or a unit under it (any record when it is null).</summary>
+    private const string InUnitOf = """
+        (@unitOf::text is null or exists (select 1 from iam.org_units ou where ou.id = r.org_unit_id
+           and (select org_unit_id from iam.users where username = @unitOf) = any(ou.path)))
+        """;
 
     /// <summary>A one-grouping report's first measure by its groups' values.</summary>
     /// <summary>The rows a chart of the result draws (those with a value), each as its JSON, in one order.</summary>

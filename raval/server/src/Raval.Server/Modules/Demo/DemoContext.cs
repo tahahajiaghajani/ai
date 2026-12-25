@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
@@ -129,6 +130,17 @@ public sealed partial class DemoContext
 
     /// <summary>A note for the operator (shown by <c>raval demo-package</c> and kept in the package manifest).</summary>
     public void Note(string text) => _notes.Add(text);
+
+    /// <summary>The notes name the cases by the numbers <see cref="DemoTimes"/> gave them after their times (all at once: a
+    /// case may take the number another gave up).</summary>
+    internal void Renumbered(IReadOnlyCollection<DemoRenumbered> cases)
+    {
+        // a number two processes gave (no prefix) names neither for sure
+        var map = cases.GroupBy(x => x.From, StringComparer.Ordinal).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().To, StringComparer.Ordinal);
+        if (map.Count == 0) return;
+        var numbers = new Regex(string.Join("|", map.Keys.OrderByDescending(k => k.Length).Select(Regex.Escape)), RegexOptions.CultureInvariant);
+        for (var i = 0; i < _notes.Count; i++) _notes[i] = numbers.Replace(_notes[i], m => map[m.Value]);
+    }
 
     /// <summary>Adds a workspace name to <paramref name="username"/>'s <c>attributes.demoHint</c> (the quick sign-in shows where each
     /// person appears: «منابع انسانی»، «مدیریت پروژه»، «اسناد»). Written once at the end of seeding.</summary>
@@ -354,12 +366,13 @@ public sealed partial class DemoContext
     // ------------------------------------------------------------------------------------------ permissions
     /// <summary>
     /// Gives <paramref name="principal"/> a permission level (by code: full_control, design, edit, approve, contribute, read,
-    /// submit, view_only, monitor, or a custom level's code) on a securable, through the path the «دسترسی‌ها» panel uses. A
-    /// securable that still inherits gets its own ACL first, copied from its parent (see <see cref="BreakInheritance"/> to
-    /// start from nothing instead).
+    /// submit, view_only, monitor, or a custom level's code) on a securable, through the path the «دسترسی‌ها» panel uses —
+    /// on a form's records that <paramref name="rowFilter"/> holds for only, when given (a condition on the record:
+    /// <c>{"field": "$orgUnit", "op": "inMyUnitTree"}</c>). A securable that still inherits gets its own ACL first, copied
+    /// from its parent (see <see cref="BreakInheritance"/> to start from nothing instead).
     /// </summary>
     public async Task<Guid> Grant(Guid securableId, DemoPrincipal principal, string levelCode, string? reason = null, string? by = null,
-        CancellationToken ct = default)
+        JsonNode? rowFilter = null, CancellationToken ct = default)
     {
         var level = BuiltinLevels.All.FirstOrDefault(l => l.Code == levelCode)?.Id
             ?? await Db.Scalar<Guid?>("select id from iam.permission_levels where code = @levelCode", new { levelCode }, ct)
@@ -374,7 +387,8 @@ public sealed partial class DemoContext
             _ => throw new InvalidOperationException($"demo: unknown principal type «{principal.Type}»"),
         };
         var scope = principal.Type == "role" && principal.UnitKey is { } uk ? Unit(uk) : (Guid?)null;
-        var input = new AssignmentInput(principal.Type, id, level, ScopeUnitId: scope, IncludeDescendants: principal.IncludeSubUnits, Reason: reason ?? "نسخهٔ نمایشی");
+        var input = new AssignmentInput(principal.Type, id, level, ScopeUnitId: scope, IncludeDescendants: principal.IncludeSubUnits, RowFilter: rowFilter,
+            Reason: reason ?? "نسخهٔ نمایشی");
         return await With(by ?? DemoSeeder.AdminUsername, (sp, who) => sp.GetRequiredService<Securables>().AddAssignment(who, securableId, input, ct));
     }
 

@@ -260,8 +260,10 @@ public sealed class DemoTimesTests(DemoFixture demo, ITestOutputHelper output) :
     /// engine's clock pinned to a Sunday night, a Wednesday afternoon and the days after Nowruz (whose holidays the cases' weeks
     /// keep clear of: <see cref="DemoContext.HistoryEnd"/>), «تحلیل فرایند» reads for each account and process of the guide's
     /// table what the table says (the cases, the median of the completed, the cases with rework, the bottleneck and its share of
-    /// the time), the HR dashboard's tile the clearances' average the guide gives, and the risk register's bottleneck the step
-    /// and share of the guide's «بینش‌های تازه» — with as many cases and hours as the daily insights need to show it.
+    /// the time), the HR dashboard's tile the clearances' average the guide gives, and each bottleneck of the guide's
+    /// «بینش‌های تازه» — the risks' on pmo.head's home, the leave requests' on hr.head's, the incoming letters' on sec.head's —
+    /// the step and share it gives, with as many cases and hours as the daily insights need to show it. Built within a year,
+    /// the case numbers the guide quotes are those of the cases that wait (or the next one of their process).
     /// </summary>
     [DbFact]
     public async Task TheGuidesNumbersHoldWhicheverDayThePackageIsBuilt()
@@ -271,9 +273,13 @@ public sealed class DemoTimesTests(DemoFixture demo, ITestOutputHelper output) :
             + @"«(?<step>[^»]+)» \((?<share>[۰-۹]+٪)\) \|\r?$", RegexOptions.Multiline);
         Assert.Equal(4, rows.Count);
         var tile = Regex.Match(guide, @"«میانگین زمان تسویه» \((?<value>[^)]+)\)");
-        var insight = Regex.Match(guide, @"گلوگاه «(?<process>[^»]+)» را نشان می‌دهد \(مرحلهٔ «(?<step>[^»]+)»،\s+(?<share>[۰-۹٫]+٪) زمان پرونده‌ها\)");
+        var insights = Regex.Matches(guide,
+            @"در خانهٔ `(?<who>[a-z.]+)`[^()]*?گلوگاه «(?<process>[^»]+)» را نشان می‌دهد \(مرحلهٔ «(?<step>[^»]+)»،\s+(?<share>[۰-۹٫]+٪) زمان پرونده‌ها\)");
         Assert.True(tile.Success, "the guide gives the clearances' average on the HR dashboard");
-        Assert.True(insight.Success, "the guide gives the risk register's bottleneck in «بینش‌های تازه»");
+        Assert.Equal(new[] { "pmo.head", "hr.head", "sec.head" }, insights.Select(m => m.Groups["who"].Value).ToArray());
+        // the case numbers the guide quotes (a waiting case's, or the next of its process as an example), its year aside
+        var quoted = Regex.Matches(guide, @"`(?<prefix>[A-Z]+)-\d{4}-(?<seq>\d{4})`").Select(m => (m.Groups["prefix"].Value, m.Groups["seq"].Value)).Distinct().ToList();
+        Assert.NotEmpty(quoted);
 
         // ahead of the machine's clock, so nothing the engine plans comes due while the demo is built; next year's holidays are seeded
         var year = Jalali.Parts(DateTime.UtcNow).Year + 1;
@@ -317,16 +323,39 @@ public sealed class DemoTimesTests(DemoFixture demo, ITestOutputHelper output) :
                         + $"{Fmt.Percent(m["rework"]!["share"]!.GetValue<double>())} | «{top["name"]}» ({Fmt.Number(top["timeShare"]!.GetValue<double>() * 100, 0)}٪)");
                 }
 
+                // the cases' numbers follow the year each began in (a case begun in Esfand, built in Farvardin, has the year before's)
+                problems.AddRange((await NumbersOffTheirYears(app.Database.Db)).Select(p => $"built {when}, {p}"));
+
                 var clearances = Rows(await Run(s, DemoReports.Hr.Owner, DemoReports.Hr.Dashboard), DemoReports.Hr.Clearances).Single()!;
                 Check("the clearances' tile", tile.Groups["value"].Value, Fmt.Value(clearances["m2"]!.GetValue<double>(), "hours", null));
 
-                // the daily insight: the bottleneck of the last 60 days, of a process with five cases or more, an 8-hour step or longer
-                var risk = await Mining("pmo.head", insight.Groups["process"].Value);
-                var b = risk["bottlenecks"]![0]!;
-                Check("the risk register's bottleneck", $"«{insight.Groups["step"]}» {insight.Groups["share"]}", $"«{b["name"]}» {Fmt.Percent(b["timeShare"]!.GetValue<double>())}");
-                Assert.True(risk["summary"]!["cases"]!.GetValue<int>() >= 5);
-                Assert.True((b["meanWaitHours"]?.GetValue<double>() ?? 0) + (b["meanProcessingHours"]?.GetValue<double>() ?? 0) >= 8);
-                Assert.True(risk["summary"]!["from"]!.GetValue<DateTime>() > built.AddDays(-59), $"the first risk began {risk["summary"]!["from"]}");
+                // the daily insights: the bottleneck of the last 60 days, of a process with five cases or more, an 8-hour step or longer
+                foreach (Match insight in insights)
+                {
+                    var (who, process) = (insight.Groups["who"].Value, insight.Groups["process"].Value);
+                    var m = await Mining(who, process);
+                    var b = m["bottlenecks"]![0]!;
+                    Check($"the bottleneck of «{process}» on {who}'s home", $"«{insight.Groups["step"]}» {insight.Groups["share"]}",
+                        $"«{b["name"]}» {Fmt.Percent(b["timeShare"]!.GetValue<double>())}");
+                    Assert.True(m["summary"]!["cases"]!.GetValue<int>() >= 5, $"built {when}, «{process}» has {m["summary"]!["cases"]} cases");
+                    var hours = (b["meanWaitHours"]?.GetValue<double>() ?? 0) + (b["meanProcessingHours"]?.GetValue<double>() ?? 0);
+                    Assert.True(hours >= 8, $"built {when}, «{b["name"]}» of «{process}» takes {hours:0.0} hours");
+                    Assert.True(m["summary"]!["from"]!.GetValue<DateTime>() > built.AddDays(-59), $"built {when}, the first case of «{process}» began {m["summary"]!["from"]}");
+                }
+
+                // within a year (not around Nowruz, when the cases that wait began in the new one), the numbers the guide quotes
+                if (Jalali.Parts(built).Month > 1)
+                {
+                    var cases = (await app.Database.Db.Query<(string Number, string Status)>("select number, status from bpm.instances")).ToList();
+                    foreach (var (prefix, seq) in quoted)
+                    {
+                        var ofProcess = cases.Where(c => c.Number.StartsWith(prefix + "-", StringComparison.Ordinal)).ToList();
+                        var waiting = ofProcess.Where(c => c.Status == "active").Select(c => c.Number[^4..]);
+                        var next = (ofProcess.Count + 1).ToString("0000", CultureInfo.InvariantCulture);
+                        if (!waiting.Contains(seq) && seq != next)
+                            problems.Add($"built {when}, the guide quotes {prefix}-…-{seq}: no case of {prefix} waits with it (waiting: {string.Join(", ", waiting)}; next {next})");
+                    }
+                }
             }
             finally
             {
@@ -334,6 +363,156 @@ public sealed class DemoTimesTests(DemoFixture demo, ITestOutputHelper output) :
             }
         }
         Assert.True(problems.Count == 0, string.Join("\n", problems));
+    }
+
+    /// <summary>
+    /// What the restore window shows of the package (docs/DEMO_FA.md, «بازگردانی از فایل») is what was seeded: the users,
+    /// workspaces, forms, processes, cases, records and documents as the package's manifest counts them (BackupPackage), the
+    /// attachment files the database names, and the accounts among the users (the former employees aside) — as the seeding
+    /// left them (<see cref="DemoFixture.Counts"/>), whatever the class's other tests have added since.
+    /// </summary>
+    [DbFact]
+    public void TheGuidesPackageCountsAreTheSeededOnes()
+    {
+        var m = Regex.Match(Guide(),
+            @"«(?<users>[۰-۹]+) کاربر، (?<workspaces>[۰-۹]+) فضای کاری، (?<forms>[۰-۹]+) فرم، (?<processes>[۰-۹]+) فرایند، (?<cases>[۰-۹]+) پرونده، " +
+            @"(?<records>[۰-۹]+) رکورد، (?<documents>[۰-۹]+) سند»\s+و (?<files>[۰-۹]+) فایل پیوست \((?<people>[۰-۹]+) کاربر: (?<accounts>[۰-۹]+) حساب");
+        Assert.True(m.Success, "the guide gives the package's counts");
+        long Said(string group) => long.Parse(PersianText.ToLatinDigits(m.Groups[group].Value), CultureInfo.InvariantCulture);
+        var seeded = demo.Counts;
+        output.WriteLine($"seeded {seeded}");
+        Assert.Equal(new DemoCounts(Said("users"), Said("workspaces"), Said("forms"), Said("processes"), Said("cases"), Said("records"), Said("documents"), Said("files")),
+            seeded);
+        Assert.Equal(seeded.Users, Said("people"));
+        Assert.Equal(seeded.Users - DemoDirectory.People.Count(p => p.Former), Said("accounts"));
+    }
+
+    /// <summary>
+    /// A paper the seeding makes twice is one file in the store, however many seconds apart it was made — the leave policy
+    /// the approval request carries and the one the library publishes, the answer drafted and the letter filed — so a package
+    /// holds as many files as the guide says whenever it is built.
+    /// </summary>
+    [DbFact]
+    public async Task APaperMadeTwiceIsOneFile()
+    {
+        foreach (var pair in new[]
+                 {
+                     new[] { "آیین‌نامه-مرخصی-کارکنان-ویرایش-۳.pdf", "آیین‌نامه-مرخصی-کارکنان.pdf" },
+                     new[] { "پیش‌نویس-پاسخ-حسابرسی.pdf", "نامهٔ-ص-۱۴۰۵-۲۳۱.pdf" },
+                 })
+        {
+            var files = (await demo.App.Database.Db.Query<(string Name, string Path)>(
+                "select file_name, storage_path from core.blobs where file_name = any(@pair)", new { pair })).ToList();
+            Assert.Equal(pair.Order(), files.Select(f => f.Name).Distinct().Order());
+            Assert.True(files.Select(f => f.Path).Distinct().Count() == 1, $"{string.Join(" and ", pair)} are {string.Join(", ", files.Select(f => f.Path).Distinct())}");
+        }
+    }
+
+    // ============================================================================================ the year before
+    /// <summary>
+    /// Built in the first days of a Jalali year by a server installed that year — whose start-up seeded only this and next
+    /// year's fixed holidays —, the demo adds the year before's (audited, as «تقویم کاری» adds a year's), so its history
+    /// keeps clear of them: no sample case, step, record or document is dated on 29 Esfand or another fixed holiday, and the
+    /// waiting cases came in on the last working day before Nowruz. The cases, all begun in the year before, are numbered
+    /// with its year from one, and the counters leave the build's year to the presenter's cases (<c>LV-{year}-0001</c> next).
+    /// </summary>
+    [DbFact]
+    public async Task BuiltAtNowruzTheHistoryKeepsTheYearBeforesHolidaysAndNumbers()
+    {
+        // two years ahead of the machine's clock, which the engine numbers the cases by while they are seeded: neither the
+        // build's year nor the year before, so only the cases' times give the year before's numbers
+        var year = Jalali.Parts(DateTime.UtcNow).Year + 2;
+        var built = Jalali.FromTehran(Jalali.ToGregorian(year, 1, 2).AddHours(10));
+        var app = new TestApp();
+        await app.InitializeAsync();
+        try
+        {
+            var db = app.Database.Db;
+            await db.Exec("delete from core.holidays where day < @first", new { first = DateOnly.FromDateTime(Jalali.ToGregorian(year, 1, 1)) });
+            app.Services.GetRequiredService<BusinessCalendar>().Invalidate();
+            app.Services.GetRequiredService<ProcessClock>().Frozen = built;
+            var result = await DemoSeeder.Run(app.Services, new DemoSeedOptions(), CancellationToken.None);
+
+            // the fixed holidays of both years (as Core/Seed/Seeder.cs lists them), each an official holiday of the calendar
+            (int M, int D)[] fixedDays = [(1, 1), (1, 2), (1, 3), (1, 4), (1, 12), (1, 13), (3, 14), (3, 15), (11, 22), (12, 29)];
+            var days = new[] { year - 1, year }.SelectMany(y => fixedDays.Select(d => DateOnly.FromDateTime(Jalali.ToGregorian(y, d.M, d.D)))).ToHashSet();
+            var official = (await db.Query<DateTime>("select day::timestamp from core.holidays where kind = 'official'")).Select(DateOnly.FromDateTime).ToHashSet();
+            Assert.Empty(days.Where(d => !official.Contains(d)).Select(d => d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)));
+            Assert.Equal(1, await db.Scalar<long>("""
+                select count(*) from core.audit_log a join iam.users u on u.id = a.actor_id
+                where a.action = 'calendar.fixed_holidays_added' and a.object_id = @y and u.username = @admin
+                """, new { y = (year - 1).ToString(CultureInfo.InvariantCulture), admin = DemoSeeder.AdminUsername }));
+
+            var problems = new List<string>();
+            foreach (var (what, at) in await db.Query<(string, DateTime)>("""
+                select 'case ' || number, started_at from bpm.instances
+                union all
+                select 'a step of ' || i.number || ' «' || t.name || '»', coalesce(t.completed_at, t.created_at) from bpm.tasks t join bpm.instances i on i.id = t.instance_id
+                union all
+                select 'an activity of ' || i.number, a.started_at from bpm.activity_log a join bpm.instances i on i.id = a.instance_id
+                union all
+                select 'a record of ' || f.key, r.created_at from forms.records r join forms.forms f on f.id = r.form_id
+                union all
+                select 'document «' || title || '»', created_at from docs.documents
+                """))
+                if (days.Contains(DateOnly.FromDateTime(Jalali.ToTehran(at)))) problems.Add($"{what}: on the holiday {Describe(at)}");
+            // the waiting cases came in before Nowruz, on a working day before the holidays that end the year
+            var lastBefore = DateOnly.FromDateTime(Jalali.ToGregorian(year, 1, 1));
+            do lastBefore = lastBefore.AddDays(-1);
+            while (days.Contains(lastBefore) || lastBefore.DayOfWeek is DayOfWeek.Thursday or DayOfWeek.Friday);
+            foreach (var (number, started) in await db.Query<(string, DateTime)>("select number, started_at from bpm.instances where status = 'active'"))
+                if (DateOnly.FromDateTime(Jalali.ToTehran(started)) > lastBefore) problems.Add($"{number}: began {Describe(started)}, after {lastBefore:yyyy-MM-dd}");
+
+            // the cases all began in the year before: numbered with it from one, no counter left of the build's year
+            problems.AddRange(await NumbersOffTheirYears(db));
+            var years = await db.Query<string>("select distinct substring(number from '-(\\d{4})-') from bpm.instances");
+            Assert.Equal(new[] { (year - 1).ToString(CultureInfo.InvariantCulture) }, years.ToArray());
+            Assert.Equal(0, await db.Scalar<long>("select count(*) from core.counters where scope like 'bpm:%:' || @y", new { y = year.ToString(CultureInfo.InvariantCulture) }));
+            // and the operator's notes name the cases as they are numbered now
+            var numbers = (await db.Query<string>("select number from bpm.instances")).ToHashSet(StringComparer.Ordinal);
+            var named = result.Notes.SelectMany(n => Regex.Matches(n, @"\b[A-Z]+-\d{4}-\d{4}\b").Select(m => m.Value)).ToList();
+            Assert.NotEmpty(named);
+            problems.AddRange(named.Where(n => !numbers.Contains(n)).Select(n => $"a note names {n}, no case's number"));
+            Assert.True(problems.Count == 0, string.Join("\n", problems));
+        }
+        finally
+        {
+            await app.DisposeAsync();
+        }
+    }
+
+    /// <summary>What is off in the cases' numbers: each process's cases, in the order they began, numbered from one in each
+    /// Jalali year they began in, with that year; its counters at the last number of each such year, of no other year; and
+    /// a notification about a case naming no number but its own.</summary>
+    private static async Task<List<string>> NumbersOffTheirYears(Raval.Core.Data.Db db)
+    {
+        var problems = new List<string>();
+        var cases = await db.Query<(Guid Process, string Number, DateTime Started)>("select process_id, number, started_at from bpm.instances order by process_id, started_at, id");
+        foreach (var process in cases.GroupBy(c => c.Process))
+        {
+            var years = new Dictionary<int, long>();
+            foreach (var c in process)
+            {
+                var (year, _, _) = Jalali.Parts(c.Started);
+                var seq = years[year] = years.GetValueOrDefault(year) + 1;
+                var expected = Regex.Replace(c.Number, @"-\d{4}-\d{4}$", "-" + year.ToString(CultureInfo.InvariantCulture) + "-" + seq.ToString("0000", CultureInfo.InvariantCulture));
+                if (c.Number != expected) problems.Add($"{c.Number} began {Describe(c.Started)}: {expected} expected");
+            }
+            var counters = (await db.Query<(string Scope, long Value)>("select scope, value from core.counters where scope like @scopes order by scope",
+                new { scopes = $"bpm:{process.Key}:%" })).Select(x => $"{x.Scope}={x.Value}");
+            var expectedCounters = years.OrderBy(y => y.Key).Select(y => $"bpm:{process.Key}:{y.Key}={y.Value}");
+            if (!counters.SequenceEqual(expectedCounters))
+                problems.Add($"the counters of {process.First().Number}'s process: {string.Join(", ", counters)}; {string.Join(", ", expectedCounters)} expected");
+        }
+        foreach (var (number, text) in await db.Query<(string, string)>("""
+            select i.number, n.title || ' ' || coalesce(n.body, '') from core.notifications n join bpm.instances i on n.link = '/instances/' || i.id::text
+            union all
+            select i.number, n.title || ' ' || coalesce(n.body, '') from core.notifications n
+            join bpm.tasks t on n.link = '/tasks/' || t.id::text join bpm.instances i on i.id = t.instance_id
+            """))
+            foreach (Match m in Regex.Matches(text, @"\b[A-Z]+-\d{4}-\d{4}\b"))
+                if (m.Value != number) problems.Add($"a notification about {number} names {m.Value}: «{text}»");
+        return problems;
     }
 
     /// <summary>docs/DEMO_FA.md of the checkout the tests run from.</summary>
