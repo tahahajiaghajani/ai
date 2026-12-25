@@ -75,16 +75,20 @@ public static class ValueText
         return PersianText.ToPersianDigits(n.ToString(format, CultureInfo.InvariantCulture)).Replace(",", "٬").Replace(".", "٫");
     }
 
-    /// <summary>Text of a grid for search and history: "column: value" of each row; sensitive columns (of this grid or of
-    /// its <paramref name="current"/> definition) left out.</summary>
-    public static string GridText(FieldDef grid, JsonNode? v, FieldDef? current = null)
+    /// <summary>Text of a grid for search and history: the values of each row; sensitive columns (of this grid or of its
+    /// <paramref name="current"/> definition) left out. At most <paramref name="max"/> characters: the rows after them are
+    /// not read.</summary>
+    public static string GridText(FieldDef grid, JsonNode? v, FieldDef? current = null, int max = int.MaxValue)
     {
         if (v is not JsonArray rows) return "";
         var secret = (current?.Components ?? []).Where(c => c.Sensitive).Select(c => c.Key).ToHashSet(StringComparer.Ordinal);
         var sb = new StringBuilder();
         foreach (var row in rows.OfType<JsonObject>())
+        {
             foreach (var c in grid.Components ?? [])
                 if (!c.Sensitive && !secret.Contains(c.Key) && Display(c, row[c.Key]) is { Length: > 0 } t) sb.Append(t).Append(' ');
+            if (sb.Length >= max) return sb.ToString(0, max);
+        }
         return sb.ToString();
     }
 
@@ -138,14 +142,15 @@ public static class ValueText
     /// The values of a record its search text holds, field by field in the order of the schema: a field's text
     /// (<see cref="Display"/>, a grid's <see cref="GridText"/>) and, for a select or radio, its stored value too. Sensitive
     /// values and fields hidden from some people — by the record's version or by <paramref name="current"/> — are not
-    /// searchable (search would reveal them), nor are hidden fields: the header search's excerpts read the same.
+    /// searchable (search would reveal them), nor are hidden fields: the header search's excerpts read the same, a grid's
+    /// text made only as far as <paramref name="max"/> characters.
     /// </summary>
-    public static IEnumerable<(FieldDef Field, string Text)> SearchParts(ParsedSchema schema, JsonObject data, ParsedSchema? current = null)
+    public static IEnumerable<(FieldDef Field, string Text)> SearchParts(ParsedSchema schema, JsonObject data, ParsedSchema? current = null, int max = int.MaxValue)
     {
         foreach (var f in schema.Fields)
         {
             if (SensitiveDef(f, current) is not null || f.Type is "hidden" || HiddenForSome(f, current)) continue;
-            var t = f.Type == "grid" ? GridText(f, data[f.Key], current?.Field(f.Key)) : Display(f, data[f.Key]);
+            var t = f.Type == "grid" ? GridText(f, data[f.Key], current?.Field(f.Key), max) : Display(f, data[f.Key]);
             if (t.Length > 0) yield return (f, t);
             if (f.Type is "select" or "radio" && J.Text(data[f.Key]) is { } raw) yield return (f, raw);
         }

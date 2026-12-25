@@ -45,3 +45,29 @@ describe("the email attachments policy", () => {
     await page.unmount();
   });
 });
+
+describe("the test notification for oneself", () => {
+  it("says where it goes and, as a warning, which channel that is on cannot reach the presser", async () => {
+    const success = vi.spyOn(message, "success").mockImplementation((() => Promise.resolve(true)) as any);
+    const warning = vi.spyOn(message, "warning").mockImplementation((() => Promise.resolve(true)) as any);
+    let answer = { ok: true, complete: false, message: "اعلان آزمایشی فرستاده شد؛ پیامک آن به «09120000002» می‌رود. ایمیلی نمی‌رود، چون نشانی ایمیلی در نمایهٔ شما نیست." };
+    const calls = fakeApi({ "POST /admin/notifications/test-me": () => answer });
+    const page = await renderRoutes([{ path: "/admin/notifications", element: <NotificationsPage /> }], "/admin/notifications?tab=test");
+    await waitFor(() => !!page.div.textContent?.includes("اعلان آزمایشی برای خودم"), "the test tab");
+    expect(page.div.textContent).toContain("هر چه ترجیحات شما باشد");
+    const card = [...page.div.querySelectorAll<HTMLElement>(".ant-card")].find((c) => c.textContent?.includes("اعلان آزمایشی برای خودم"))!;
+
+    await click(button(card, "ارسال اعلان آزمایشی"));
+    await waitFor(() => warning.mock.calls.length === 1, "the warning");
+    expect(warning).toHaveBeenCalledWith(answer.message);
+    expect(success).not.toHaveBeenCalled();
+    expect(calls.filter((c) => c.method === "POST" && c.path === "/admin/notifications/test-me")).toHaveLength(1);
+
+    answer = { ok: true, complete: true, message: "اعلان آزمایشی فرستاده شد؛ ایمیل آن به «ops@bank.local» و پیامک آن به «09120000002» می‌رود." };
+    await click(button(card, "ارسال اعلان آزمایشی"));
+    await waitFor(() => success.mock.calls.length === 1, "the success");
+    expect(success).toHaveBeenCalledWith(answer.message);
+    expect(warning).toHaveBeenCalledTimes(1);
+    await page.unmount();
+  });
+});

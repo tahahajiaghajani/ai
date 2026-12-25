@@ -265,25 +265,32 @@ internal static class RestoreKeys
 internal static class BackupCommand
 {
     public const string Usage = """
-        raval backup [--out DIR] [--no-blobs] [--label NAME] [--data-dir DIR] [--pg-bin DIR]
+        raval backup [--out DIR] [--no-blobs] [--label NAME] [--force] [--data-dir DIR] [--pg-bin DIR]
           Writes <out>\raval-backup-<label>-<time>\ (default <data>\backups): raval.dump (pg_dump -Fc), blobs\, raval.json
           without its secrets, keys\ and manifest.json. The folder holds all the data: keep it as safe as the server. It
-          holds no master key: to restore on other hardware keep the key's escrow (raval key export) apart from it.
+          holds no master key: to restore on other hardware keep the key's escrow (raval key export) apart from it. It
+          writes nothing when it would leave under 2 GB free on the disk of <out> (the dump and the attachment files it
+          copies), unless --force.
         """;
 
-    public static Task<int> Run(string[] args)
+    public static async Task<int> Run(string[] args)
     {
-        if (Cli.Flag(args, "--help")) { Console.WriteLine(Usage); return Task.FromResult(0); }
+        if (Cli.Flag(args, "--help")) { Console.WriteLine(Usage); return 0; }
         var names = InstallNames.Current;
         var dataDir = InstallPaths.ResolveDataDir(args, names);
         var o = RavalConfig.Load(dataDir);
-        if (!File.Exists(o.ConfigFile)) { Console.Error.WriteLine($"error: {o.ConfigFile} not found (is Raval installed? give --data-dir)"); return Task.FromResult(1); }
+        if (!File.Exists(o.ConfigFile)) { Console.Error.WriteLine($"error: {o.ConfigFile} not found (is Raval installed? give --data-dir)"); return 1; }
         using var log = Backups.OpenLog(dataDir, "backup", $"raval backup {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}");
         try
         {
             var label = Cli.Option(args, "--label") is { Length: > 0 } l ? "-" + string.Concat(l.Where(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_')) : "";
             var outDir = Cli.Option(args, "--out") is { Length: > 0 } od ? InstallPaths.Normalize(od) : o.BackupsDir;
             var folder = Path.Combine(outDir, $"raval-backup{label}-{Backups.Stamp()}");
+            if (!Cli.Flag(args, "--force") && await Room(o, outDir, !Cli.Flag(args, "--no-blobs"), log) is { } refused)
+            {
+                log.Error(refused);
+                return 2;
+            }
             Directory.CreateDirectory(folder);
             if (OperatingSystem.IsWindows() && !folder.StartsWith(dataDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             {
@@ -309,13 +316,34 @@ internal static class BackupCommand
             if (MasterKeyEscrow.KeyIdOf(o.Security.MasterKey) is { } keyId)
                 log.Info($"the backup holds no master key: on other hardware `raval restore` needs the escrow of master key {keyId} (raval key export)");
             Console.WriteLine(folder);
-            return Task.FromResult(0);
+            return 0;
         }
         catch (Exception e)
         {
             log.Error("BACKUP FAILED: " + (e is SetupException ? e.Message : e.ToString()));
-            return Task.FromResult(1);
+            return 1;
         }
+    }
+
+    /// <summary>Why the backup would not fit on the disk of <paramref name="outDir"/> (<see cref="BackupService.RoomRefusal"/>):
+    /// the dump (<see cref="BackupService.DumpEstimate"/>) and, with <paramref name="blobs"/>, every attachment file it copies;
+    /// a database that cannot be asked is not checked (pg_dump then says why it cannot reach it).</summary>
+    private static async Task<string?> Room(RavalOptions o, string outDir, bool blobs, InstallLog log)
+    {
+        long dump;
+        try
+        {
+            await using var c = new NpgsqlConnection(PgServer.ConnectionString(o.Db.Host, o.Db.Port, o.Db.Database, o.Db.Username, o.Db.Password ?? ""));
+            await c.OpenAsync();
+            dump = await BackupService.DumpEstimate(c, exports: false, CancellationToken.None);
+        }
+        catch (Exception e) when (e is NpgsqlException or InvalidOperationException)
+        {
+            log.Warn($"the room the backup needs was not checked: {e.Message}");
+            return null;
+        }
+        var needed = dump + (blobs ? Backups.Size(o.BlobsDir) : 0);
+        return BackupService.RoomRefusal(outDir, needed, blobs ? "the backup (the database and every attachment file)" : "the backup of the database");
     }
 }
 

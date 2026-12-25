@@ -1,0 +1,297 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Access;
+using Raval.Core.Forms;
+using Raval.Core.Jobs;
+using Raval.Tests.Forms;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Bpm;
+
+/// <summary>
+/// A person an open step of a case is about (a manager rule with skipSubject found them) does not manage that case while
+/// the step is open, whatever they hold on its process and its form: not its permissions or its record's (they would give
+/// a colleague of their choosing the case to manage), not its record outside the steps, not the messages and signals it
+/// waits for. The pages say why; once the step is done they manage the case again. End to end, through the browser's paths.
+/// </summary>
+public class StepSubjectTests(TestApp app) : IClassFixture<TestApp>
+{
+    private const string Schema = """
+        {"components":[
+          {"type":"text","key":"title","label":"عنوان","required":true},
+          {"type":"user","key":"employee","label":"کارمند","required":true}
+        ]}
+        """;
+
+    private sealed record World(string Tag, HttpClient Admin, HttpClient Staff, Guid StaffId, Guid BossId, Guid ColleagueId, Guid Form, Guid Process,
+        string Message, string Signal);
+
+    private sealed record Case(Guid Id, Guid Record, Guid Handover, string Key);
+
+    /// <summary>The person the steps are about (staff) holds full control of the process and «ویرایش» on its case form (the
+    /// list's design, edits and shares, not its permissions); the step «تحویل کار و اموال» goes to their manager (boss).
+    /// Beside it each case waits for a message (by its title) and a signal.</summary>
+    private async Task<World> Make(string tag)
+    {
+        await app.CreateUser(tag + "_admin", admin: true);
+        var admin = await app.Login(tag + "_admin");
+        var boss = await app.CreateUser(tag + "_boss");
+        var staff = await app.CreateUser(tag + "_staff", displayName: "کارمند مورد بررسی");
+        var colleague = await app.CreateUser(tag + "_colleague");
+        await app.Database.Db.Exec("update iam.users set manager_id = @boss where id = any(@ids)", new { boss, ids = new[] { staff, colleague } });
+        var ws = await FormsKit.Workspace(admin, tag);
+        var form = await FormsKit.Form(admin, ws, tag + "-case", Schema);
+        var process = (await admin.PostJson("/api/processes", new { workspaceId = ws, key = tag + "proc", name = "تسویه‌حساب " + tag }))["id"]!.GetValue<Guid>();
+        var (message, signal) = (tag + "-docs", tag + "-audit");
+        var rule = new { rule = "personManager", variable = "employee", skipSubject = true, subjectVariable = "employee" };
+        var xml = B.Doc($$"""
+            {{B.Start("start", new { form = new { key = tag + "-case" } })}}
+            {{B.And("fork")}}
+            {{B.User("handover", new { assignment = rule }, "تحویل کار و اموال")}}
+            <bpmn:intermediateCatchEvent id="docs">{{B.Ext(new { correlationKey = "title" })}}<bpmn:messageEventDefinition messageRef="m_docs"/></bpmn:intermediateCatchEvent>
+            {{B.SignalCatch("audit", "s_audit")}}
+            {{B.And("join")}}{{B.End()}}
+            {{B.Flows("start", "fork")}}{{B.Flows("fork", "handover", "join")}}{{B.Flows("fork", "docs", "join")}}{{B.Flows("fork", "audit", "join")}}{{B.Flows("join", "end")}}
+            """, defs: B.Message("m_docs", message) + B.Signal("s_audit", signal));
+        await Ok(admin.PutAsJsonAsync($"/api/processes/{process}/draft", new { xml }));
+        await Ok(admin.PostAsJsonAsync($"/api/processes/{process}/publish", new { note = "نسخهٔ نخست" }));
+        var processSecurable = (await admin.GetJson($"/api/processes/{process}"))["securableId"]!.GetValue<Guid>();
+        await Grant(admin, processSecurable, staff, BuiltinLevels.FullControl.Id);
+        await Grant(admin, await FormsKit.SecurableOf(admin, form), staff, BuiltinLevels.Edit.Id);
+        return new World(tag, admin, await app.Login(tag + "_staff"), staff, boss, colleague, form, process, message, signal);
+    }
+
+    /// <summary>A case started by the administrator about <paramref name="employee"/>: its step goes to the employee's manager.</summary>
+    private async Task<Case> Start(World w, Guid employee, string key)
+    {
+        var started = await w.Admin.PostJson($"/api/processes/{w.Process}/start", new { data = new { title = key, employee = employee.ToString() } });
+        var id = started["instanceId"]!.GetValue<Guid>();
+        var record = await app.Database.Db.Scalar<Guid>("select record_id from bpm.instances where id = @id", new { id });
+        var task = await app.Database.Db.One<(Guid Id, Guid? AssigneeId, Guid[] Subjects)>(
+            "select id, assignee_id, subjects from bpm.tasks where instance_id = @id and node_id = 'handover' and status = 'open'", new { id });
+        Assert.Equal(w.BossId, task.AssigneeId);
+        Assert.Equal([employee], task.Subjects);
+        return new Case(id, record, task.Id, key);
+    }
+
+    private static async Task Grant(HttpClient admin, Guid securable, Guid user, Guid level) =>
+        await Ok(admin.PostAsJsonAsync($"/api/securables/{securable}/permissions",
+            new { principalType = "user", principalId = user, permissionLevelId = level, effect = "allow", breakInheritance = true }));
+
+    private static async Task<JsonNode> Ok(Task<HttpResponseMessage> call)
+    {
+        var r = await call;
+        var text = await r.Content.ReadAsStringAsync();
+        Assert.True(r.IsSuccessStatusCode, $"{r.RequestMessage?.Method} {r.RequestMessage?.RequestUri}: {(int)r.StatusCode} {text}");
+        return string.IsNullOrEmpty(text) ? new JsonObject() : JsonNode.Parse(text)!;
+    }
+
+    /// <summary>Refused as the person a step of the case is about (403 step_subject), with why.</summary>
+    private static async Task Refused(Task<HttpResponseMessage> call, string what)
+    {
+        var r = await call;
+        var text = await r.Content.ReadAsStringAsync();
+        Assert.True(r.StatusCode == HttpStatusCode.Forbidden, $"{what}: {(int)r.StatusCode} {text}");
+        Assert.Contains(StepSubject.Code, text);
+        Assert.Contains(StepSubject.ManagedByOthers, text);
+    }
+
+    private async Task CompleteHandover(World w, Case c)
+    {
+        using var boss = await app.Login(w.Tag + "_boss");
+        await Ok(boss.PostAsJsonAsync($"/api/tasks/{c.Handover}/complete", new { }));
+    }
+
+    /// <summary>A bulk operation once the worker has run it (at most 30 seconds).</summary>
+    private async Task<JsonNode> Finished(HttpClient c, Guid form, Guid bulk)
+    {
+        var until = DateTime.UtcNow.AddSeconds(30);
+        while (true)
+        {
+            var summary = await c.GetJson($"/api/forms/{form}/records/bulk/{bulk}");
+            if (summary["status"]!.GetValue<string>() is not ("queued" or "running") || DateTime.UtcNow > until) return summary;
+            app.Services.GetRequiredService<JobWorker>().Wake(Lanes.Engine);
+            await Task.Delay(100);
+        }
+    }
+
+    private Task<long> Assignments(Guid securable, Guid user) => app.Database.Db.Scalar<long>(
+        "select count(*) from iam.role_assignments where securable_id = @securable and principal_type = 'user' and principal_id = @user", new { securable, user });
+
+    [DbFact]
+    public async Task ThePersonAStepIsAboutChangesNoPermissionsOfTheCaseOrItsRecordWhileItIsOpen()
+    {
+        var w = await Make("ssacl");
+        var c = await Start(w, w.StaffId, "ssacl-1");
+
+        // the case page: they see the case, manage neither it nor its permissions, and are told why
+        var rights = (await w.Staff.GetJson($"/api/instances/{c.Id}"))["rights"]!;
+        Assert.True(rights["monitor"]!.GetValue<bool>());
+        Assert.False(rights["manage"]!.GetValue<bool>());
+        Assert.False(rights["managePermissions"]!.GetValue<bool>());
+        Assert.True(rights["subject"]!.GetValue<bool>());
+        Assert.Equal(StepSubject.ManagedByOthers, (await w.Staff.GetJson($"/api/tasks/{c.Handover}"))["managedByOthers"]!.GetValue<string>());
+
+        // they do not give the case permissions of its own …
+        await Refused(w.Staff.PostAsync($"/api/instances/{c.Id}/securable", null), "the case's own permissions");
+        Assert.Null(await app.Database.Db.Scalar<Guid?>("select securable_id from bpm.instances where id = @id", new { id = c.Id }));
+        // … nor, once another manager has, grant on them, break or restore their inheritance, take a grant back or classify the case
+        var sid = (await Ok(w.Admin.PostAsync($"/api/instances/{c.Id}/securable", null)))["securableId"]!.GetValue<Guid>();
+        await Refused(w.Staff.PostAsJsonAsync($"/api/securables/{sid}/permissions",
+            new { principalType = "user", principalId = w.ColleagueId, permissionLevelId = BuiltinLevels.FullControl.Id, effect = "allow", breakInheritance = true }), "a grant");
+        await Refused(w.Staff.PostAsJsonAsync($"/api/securables/{sid}/inheritance", new { action = "break", copy = true }), "inheritance broken");
+        Assert.True(await app.Database.Db.Scalar<bool>("select inherits from iam.securables where id = @sid", new { sid }));
+        await Grant(w.Admin, sid, w.ColleagueId, BuiltinLevels.ReadLevel.Id);
+        var granted = await app.Database.Db.Scalar<Guid>(
+            "select id from iam.role_assignments where securable_id = @sid and principal_id = @u", new { sid, u = w.ColleagueId });
+        await Refused(w.Staff.DeleteAsync($"/api/securables/{sid}/permissions/{granted}"), "a grant taken back");
+        await Refused(w.Staff.PostAsJsonAsync($"/api/securables/{sid}/inheritance", new { action = "restore" }), "inheritance restored");
+        await Refused(w.Staff.PutAsJsonAsync($"/api/securables/{sid}/sensitivity", new { sensitivity = "public" }), "a classification");
+        Assert.Equal(1, await Assignments(sid, w.ColleagueId));
+        Assert.False(await app.Database.Db.Scalar<bool>("select inherits from iam.securables where id = @sid", new { sid }));
+        Assert.Equal("internal", await app.Database.Db.Scalar<string>("select sensitivity from iam.securables where id = @sid", new { sid }));
+        // the permissions page offers them nothing to change, and says why
+        var panel = await w.Staff.GetJson($"/api/securables/{sid}/permissions");
+        Assert.False(panel["canManage"]!.GetValue<bool>());
+        Assert.False(panel["canShare"]!.GetValue<bool>());
+        Assert.Equal(StepSubject.ManagedByOthers, panel["shareRefusal"]!.GetValue<string>());
+        Assert.Empty(panel["assignments"]!.AsArray());
+
+        // the case's record: they share it with nobody (they hold «share» on the form, not its permissions)
+        var rsid = (await Ok(w.Admin.PostAsync($"/api/forms/{w.Form}/records/{c.Record}/securable", null)))["securableId"]!.GetValue<Guid>();
+        var share = new { principalType = "user", principalId = w.ColleagueId, permissionLevelId = BuiltinLevels.ReadLevel.Id, effect = "allow", breakInheritance = true };
+        await Refused(w.Staff.PostAsJsonAsync($"/api/securables/{rsid}/permissions", share), "a share of the case's record");
+        Assert.Equal(0, await Assignments(rsid, w.ColleagueId));
+        var view = await w.Staff.GetJson($"/api/forms/{w.Form}/records/{c.Record}");
+        Assert.False(view["permissions"]!["share"]!.GetValue<bool>());
+        Assert.Equal(StepSubject.ManagedByOthers, view["managedByOthers"]!.GetValue<string>());
+
+        // a case of the same process that is not about them is theirs to manage
+        var other = await Start(w, w.ColleagueId, "ssacl-2");
+        var otherSid = (await Ok(w.Staff.PostAsync($"/api/instances/{other.Id}/securable", null)))["securableId"]!.GetValue<Guid>();
+        await Grant(w.Staff, otherSid, w.BossId, BuiltinLevels.ReadLevel.Id);
+
+        // once the step is done they manage the case's permissions and share its record again
+        await CompleteHandover(w, c);
+        Assert.True((await w.Staff.GetJson($"/api/instances/{c.Id}"))["rights"]!["managePermissions"]!.GetValue<bool>());
+        await Ok(w.Staff.DeleteAsync($"/api/securables/{sid}/permissions/{granted}"));
+        await Ok(w.Staff.PostAsJsonAsync($"/api/securables/{rsid}/permissions", share));
+        Assert.Equal(1, await Assignments(rsid, w.ColleagueId));
+        Assert.True((await w.Staff.GetJson($"/api/securables/{sid}/permissions"))["canManage"]!.GetValue<bool>());
+    }
+
+    [DbFact]
+    public async Task ThePersonAStepIsAboutChangesTheCasesRecordOutsideItsStepsNoMoreThanTheyManageTheCase()
+    {
+        var w = await Make("ssrec");
+        var c = await Start(w, w.StaffId, "ssrec-1");
+        var url = $"/api/forms/{w.Form}/records/{c.Record}";
+        async Task<int> Version() => await app.Database.Db.Scalar<int>("select version from forms.records where id = @id", new { id = c.Record });
+        var before = await Version();
+
+        // the record page offers them no edit, delete or permissions, and says why
+        var view = await w.Staff.GetJson(url);
+        Assert.False(view["permissions"]!["edit"]!.GetValue<bool>());
+        Assert.False(view["permissions"]!["delete"]!.GetValue<bool>());
+        Assert.False(view["permissions"]!["managePermissions"]!.GetValue<bool>());
+        Assert.Equal(StepSubject.ManagedByOthers, view["managedByOthers"]!.GetValue<string>());
+        // a board does not offer the record to them as theirs to move
+        var board = await FormsKit.List(w.Staff, w.Form, new { group = new { field = "employee" } });
+        var card = board["groups"]!.AsArray().SelectMany(g => g!["records"]!.AsArray()).Single(x => x!["id"]!.GetValue<Guid>() == c.Record)!;
+        Assert.False(card["editable"]!.GetValue<bool>());
+
+        // a full edit, a board's patch, a new owner, a delete — each refused, with why
+        await Refused(w.Staff.PutAsJsonAsync(url, new { data = new { title = "ssrec-1", employee = w.ColleagueId.ToString() } }), "an edit");
+        await Refused(w.Staff.PatchAsJsonAsync(url, new { set = new { title = "عوض‌شده" }, expectedVersion = before }), "a patch");
+        await Refused(w.Staff.PatchAsJsonAsync(url, new { set = new JsonObject { ["$owner"] = w.StaffId.ToString() }, expectedVersion = before }), "a new owner");
+        await Refused(w.Staff.DeleteAsync(url), "a delete");
+        // a bulk change takes each record through the same paths: this one fails, with why
+        foreach (var action in new object[]
+        {
+            new { action = "set", records = new[] { new { id = c.Record, version = before } }, set = new { title = "گروهی" } },
+            new { action = "delete", records = new[] { new { id = c.Record, version = before } } },
+        })
+        {
+            var bulk = (await Ok(w.Staff.PostAsJsonAsync($"/api/forms/{w.Form}/records/bulk", action)))["id"]!.GetValue<Guid>();
+            var summary = await Finished(w.Staff, w.Form, bulk);
+            Assert.Equal("done", summary["status"]!.GetValue<string>());
+            Assert.Equal(1, summary["failed"]!.GetValue<int>());
+            var item = (await w.Staff.GetJson($"/api/forms/{w.Form}/records/bulk/{bulk}/items?status=failed"))["items"]!.AsArray().Single()!;
+            Assert.Equal(StepSubject.ManagedByOthers, item["message"]!.GetValue<string>());
+        }
+        Assert.Equal(before, await Version());
+        Assert.Equal("ssrec-1", await app.Database.Db.Scalar<string>("select data->>'title' from forms.records where id = @id", new { id = c.Record }));
+        Assert.Null(await app.Database.Db.Scalar<DateTime?>("select deleted_at from forms.records where id = @id", new { id = c.Record }));
+
+        // the case's other managers change it; a record of a case not about them is theirs to change
+        await Ok(w.Admin.PatchAsJsonAsync(url, new { set = new { title = "ssrec-1 (اصلاح)" }, expectedVersion = before }));
+        var other = await Start(w, w.ColleagueId, "ssrec-2");
+        var otherVersion = await app.Database.Db.Scalar<int>("select version from forms.records where id = @id", new { id = other.Record });
+        await Ok(w.Staff.PatchAsJsonAsync($"/api/forms/{w.Form}/records/{other.Record}", new { set = new { title = "ssrec-2 (اصلاح)" }, expectedVersion = otherVersion }));
+
+        // once the step is done the record is theirs to change again
+        await CompleteHandover(w, c);
+        Assert.True((await w.Staff.GetJson(url))["permissions"]!["edit"]!.GetValue<bool>());
+        await Ok(w.Staff.PatchAsJsonAsync(url, new { set = new { title = "ssrec-1 (پایانی)" }, expectedVersion = await Version() }));
+    }
+
+    [DbFact]
+    public async Task ThePersonAStepIsAboutDeliversNoMessageOrSignalToTheirCase()
+    {
+        var w = await Make("ssmsg");
+        var mine = await Start(w, w.StaffId, "ssmsg-1");
+        var theirs = await Start(w, w.ColleagueId, "ssmsg-2");
+        Task<long> Waiting(Case c, string kind) => app.Database.Db.Scalar<long>(
+            "select count(*) from bpm.subscriptions where instance_id = @id and kind = @kind", new { id = c.Id, kind });
+
+        // the message their case waits for: refused, with why, and no process starts with it in its place
+        await Refused(w.Staff.PostAsJsonAsync("/api/processes/messages", new { name = w.Message, correlationKey = mine.Key }), "a message to their case");
+        Assert.Equal(1, await Waiting(mine, "message"));
+        // to a case of the process that is not about them it goes
+        var delivered = await Ok(w.Staff.PostAsJsonAsync("/api/processes/messages", new { name = w.Message, correlationKey = theirs.Key }));
+        Assert.Equal("delivered", delivered["status"]!.GetValue<string>());
+        Assert.Equal(0, await Waiting(theirs, "message"));
+
+        // a signal reaches the cases they manage and passes theirs over; when theirs is all it would reach, it is refused
+        Assert.Equal(1, (await Ok(w.Staff.PostAsJsonAsync("/api/processes/signals", new { name = w.Signal })))["delivered"]!.GetValue<int>());
+        Assert.Equal(0, await Waiting(theirs, "signal"));
+        Assert.Equal(1, await Waiting(mine, "signal"));
+        await Refused(w.Staff.PostAsJsonAsync("/api/processes/signals", new { name = w.Signal }), "a signal to their case alone");
+        Assert.Equal(1, await Waiting(mine, "signal"));
+
+        // another manager delivers both; once the step is done, so may they
+        await Ok(w.Admin.PostAsJsonAsync("/api/processes/messages", new { name = w.Message, correlationKey = mine.Key }));
+        Assert.Equal(0, await Waiting(mine, "message"));
+        await CompleteHandover(w, mine);
+        Assert.Equal(1, (await Ok(w.Staff.PostAsJsonAsync("/api/processes/signals", new { name = w.Signal })))["delivered"]!.GetValue<int>());
+        Assert.Equal("completed", await app.Database.Db.Scalar<string>("select status from bpm.instances where id = @id", new { id = mine.Id }));
+    }
+
+    [DbFact]
+    public async Task TheIncidentsOfACaseAStepIsAboutAreNotOfferedToThatPersonToManage()
+    {
+        var w = await Make("ssinc");
+        var mine = await Start(w, w.StaffId, "ssinc-1");
+        var theirs = await Start(w, w.ColleagueId, "ssinc-2");
+        foreach (var c in new[] { mine, theirs })
+            await app.Database.Db.Exec("""
+                insert into bpm.incidents (id, instance_id, token_id, node_id, error, details, kind) values (gen_random_uuid(), @id, null, null, 'خطای آزمایشی', '{}'::jsonb, 'sla')
+                """, new { id = c.Id });
+
+        JsonNode Of(JsonNode list, Case c) => list["items"]!.AsArray().Single(x => x!["instanceId"]!.GetValue<Guid>() == c.Id)!;
+        var listed = await w.Staff.GetJson($"/api/incidents?processId={w.Process}");
+        Assert.False(Of(listed, mine)["canManage"]!.GetValue<bool>());
+        Assert.True(Of(listed, mine)["subject"]!.GetValue<bool>());
+        Assert.True(Of(listed, theirs)["canManage"]!.GetValue<bool>());
+        Assert.False(Of(listed, theirs)["subject"]!.GetValue<bool>());
+        // another manager manages both
+        var admins = await w.Admin.GetJson($"/api/incidents?processId={w.Process}");
+        Assert.True(Of(admins, mine)["canManage"]!.GetValue<bool>());
+        Assert.False(Of(admins, mine)["subject"]!.GetValue<bool>());
+
+        await CompleteHandover(w, mine);
+        Assert.True(Of(await w.Staff.GetJson($"/api/incidents?processId={w.Process}"), mine)["canManage"]!.GetValue<bool>());
+    }
+}

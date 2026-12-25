@@ -1,7 +1,10 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
+using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Persian;
 using Raval.Modules.Search;
@@ -374,6 +377,157 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
             Assert.Null(hit["excerpt"]);
             Assert.DoesNotContain("نهفته", Groups(await Search(c, "لاجوردین")));
         }
+    }
+
+    // ------------------------------------------------------------------ excerpts: one snapshot, bounded, within the time
+
+    private static readonly AsyncLocal<bool> Hooked = new();
+
+    /// <summary>A search in this process as <paramref name="who"/>, running <paramref name="afterHits"/> once the statement
+    /// that finds the records is done, before anything the search does after it (Npgsql's activities of this flow only, as
+    /// <see cref="SearchScaleTests"/> counts them).</summary>
+    private async Task<JsonObject> SearchWithHook(UserContext who, string q, Action afterHits, SearchLimits? limits = null)
+    {
+        var started = new ConcurrentDictionary<Activity, bool>();
+        var ran = 0;
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == "Npgsql",
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => Hooked.Value ? ActivitySamplingResult.AllData : ActivitySamplingResult.None,
+            ActivityStarted = a =>
+            {
+                if (Hooked.Value) started.TryAdd(a, true);
+            },
+            ActivityStopped = a =>
+            {
+                if (!started.TryRemove(a, out _)) return;
+                var text = (a.GetTagItem("db.query.text") ?? a.GetTagItem("db.statement"))?.ToString() ?? "";
+                if (text.Contains("r.search @@ core.fa_tsquery(", StringComparison.Ordinal) && Interlocked.Exchange(ref ran, 1) == 0) afterHits();
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+        using var scope = app.Services.CreateScope();
+        Hooked.Value = true;
+        try
+        {
+            var result = await ActivatorUtilities.CreateInstance<SearchService>(scope.ServiceProvider, limits ?? SearchLimits.Default)
+                .Search(who, q, null, CancellationToken.None);
+            Assert.Equal(1, ran);
+            // as a client reads it
+            return JsonNode.Parse(result.ToJsonString())!.AsObject();
+        }
+        finally { Hooked.Value = false; }
+    }
+
+    private static UserContext As(Guid id, string username, bool admin = false) =>
+        UserContext.For(new SessionUser(id, username, username, null, admin, true, false, "t"));
+
+    /// <summary>
+    /// A record's excerpt is of the record as the search found and admitted it — read in the statement that finds it, in
+    /// its snapshot: a change committed once the record was found (here it moves to a branch the reader may not read, with
+    /// a text of that branch) never shows in its excerpt.
+    /// </summary>
+    [DbFact]
+    public async Task AnExcerptIsOfTheRecordAsTheSearchFoundAndAdmittedIt()
+    {
+        var s = await Init();
+        var form = await FormsKit.Form(s.Admin, s.Workspace, "xcp_snapshot", """
+            {"components":[
+              {"type":"text","key":"subject","label":"موضوع","required":true},
+              {"type":"select","key":"branch","label":"شعبه","options":[{"value":"A","label":"الف"},{"value":"B","label":"ب"}]},
+              {"type":"textarea","key":"details","label":"شرح"}
+            ],"settings":{"numbering":{"prefix":"ES-","digits":4},"titleTemplate":"{{subject}}"}}
+            """);
+        await FormsKit.Grant(s.Admin, await FormsKit.SecurableOf(s.Admin, form), s.BranchId, BuiltinLevels.ReadLevel.Id,
+            """{"field":"branch","op":"eq","value":"B"}""");
+        var rid = Id(await FormsKit.Create(s.Admin, form, new { subject = "پروندهٔ شعبه", branch = "B", details = "گزارش زمردین شعبهٔ ب" }));
+
+        var result = await SearchWithHook(As(s.BranchId, "sr_branch"), "زمردین", () => Task.Run(() => app.Database.Db.Exec("""
+            update forms.records set data = data || jsonb_build_object('branch', 'A', 'details', 'زمردین: رمز گاوصندوق شعبهٔ الف ۷۷۳۱')
+            where id = @id
+            """, new { id = Guid.Parse(rid) })).GetAwaiter().GetResult());
+        var (text, marked) = ExcerptOf(Hit(result, "records", rid) ?? throw new Xunit.Sdk.XunitException("not found: " + Groups(result)));
+        Assert.Equal("شرح: گزارش زمردین شعبهٔ ب", text);
+        Assert.Equal(["زمردین"], marked);
+        Assert.DoesNotContain("گاوصندوق", Groups(result));
+        // the record as it is now is not the reader's
+        Assert.Null(Hit(await Search(s.Branch, "زمردین"), "records", rid));
+    }
+
+    /// <summary>The records found are answered when the group's time runs out after they were read: without their excerpts,
+    /// never dropped for them.</summary>
+    [DbFact]
+    public async Task TheRecordsFoundComeWithoutExcerptsWhenTheTimeRunsOutAfterThem()
+    {
+        var s = await Init();
+        var form = await FormsKit.Form(s.Admin, s.Workspace, "xcp_late", """
+            {"components":[
+              {"type":"text","key":"subject","label":"موضوع","required":true},
+              {"type":"textarea","key":"details","label":"شرح"}
+            ],"settings":{"numbering":{"prefix":"EL-","digits":4},"titleTemplate":"{{subject}}"}}
+            """);
+        var rid = Id(await FormsKit.Create(s.Admin, form, new { subject = "پروندهٔ دیرهنگام", details = "گزارش بنفش‌گون شعبه" }));
+
+        // the group's second runs out right after the records were found
+        var result = await SearchWithHook(As(s.AdminId, "sr_admin", admin: true), "بنفش‌گون", () => Thread.Sleep(1500),
+            new SearchLimits(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(1)));
+        Assert.False(Group(result, "records")["timedOut"]!.GetValue<bool>(), Groups(result));
+        var hit = Hit(result, "records", rid) ?? throw new Xunit.Sdk.XunitException("not found: " + Groups(result));
+        Assert.Null(hit["excerpt"]);
+        Assert.Equal("پروندهٔ دیرهنگام", hit["title"]!.GetValue<string>());
+        // with time, its excerpt
+        Assert.Equal("شرح: گزارش بنفش‌گون شعبه", ExcerptOf(Hit(await Search(s.Admin, "بنفش‌گون"), "records", rid)!).Text);
+    }
+
+    /// <summary>
+    /// What an excerpt reads of a value is bounded whatever the value is: a grid of thousands of rows is sent only as far as
+    /// its first <see cref="SearchService.ExcerptChars"/> characters — its first rows — and its text is cut there too.
+    /// </summary>
+    [DbFact]
+    public async Task AGridOfThousandsOfRowsIsReadOnlyAsFarAsAnExcerptReads()
+    {
+        var s = await Init();
+        var form = await FormsKit.Form(s.Admin, s.Workspace, "xcp_grid", """
+            {"components":[
+              {"type":"text","key":"subject","label":"موضوع","required":true},
+              {"type":"grid","key":"items","label":"اقلام","components":[
+                {"type":"text","key":"name","label":"کالا"},
+                {"type":"textarea","key":"note","label":"شرح"}
+              ]}
+            ],"settings":{"numbering":{"prefix":"EG-","digits":4},"titleTemplate":"{{subject}}"}}
+            """);
+        var rid = Guid.Parse(Id(await FormsKit.Create(s.Admin, form, new
+        {
+            subject = "سیاههٔ بلند",
+            items = new[] { new { name = "کالای سرخابی نخست", note = "ردیف نخست" } },
+        })));
+        // grown past what any form page would send: 20 000 rows of about 300 characters, one of 300 000 in the middle
+        await app.Database.Db.Exec("""
+            update forms.records set data = jsonb_set(data, '{items}', data->'items' || (
+              select jsonb_agg(jsonb_build_object('name', 'کالای شمارهٔ ' || i, 'note', case when i = 10000 then repeat('ث', 300000) else repeat('ج', 300) end) order by i)
+              from generate_series(2, 20000) i))
+            where id = @rid
+            """, new { rid });
+
+        var sent = await app.Database.Db.Scalar<string>($"select {SearchService.ExcerptValues("r.data")}::text from forms.records r where r.id = @rid",
+            new { rid, chars = SearchService.ExcerptChars });
+        Assert.InRange(sent!.Length, SearchService.ExcerptChars / 2, 2 * SearchService.ExcerptChars);
+        var items = JsonNode.Parse(sent)!["items"]!.AsArray();
+        Assert.Equal("کالای سرخابی نخست", items[0]!["name"]!.GetValue<string>());
+        Assert.InRange(items.Count, 100, 1000);
+        // a text deep inside is cut as one at the top: a single row of a whole megabyte is not sent whole either
+        await app.Database.Db.Exec("""
+            update forms.records set data = jsonb_set(data, '{items}', jsonb_build_array(jsonb_build_object('name', 'کالای سرخابی نخست', 'note', repeat('ح', 1000000))))
+            where id = @rid
+            """, new { rid });
+        sent = await app.Database.Db.Scalar<string>($"select {SearchService.ExcerptValues("r.data")}::text from forms.records r where r.id = @rid",
+            new { rid, chars = SearchService.ExcerptChars });
+        Assert.InRange(sent!.Length, SearchService.ExcerptChars / 2, 2 * SearchService.ExcerptChars);
+
+        // the search finds it by its first row, the excerpt from there
+        var (text, marked) = ExcerptOf(Hit(await Search(s.Admin, "سرخابی"), "records", rid.ToString())!);
+        Assert.StartsWith("اقلام: کالای سرخابی نخست", text);
+        Assert.Equal(["سرخابی"], marked);
     }
 
     /// <summary>

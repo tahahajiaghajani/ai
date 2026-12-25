@@ -156,6 +156,7 @@ export function TaskPage() {
         }
       />
       {d.makerChecker && <Alert type="error" showIcon style={{ marginBottom: 12 }} title={d.makerChecker} />}
+      {d.managedByOthers && <Alert type="info" showIcon style={{ marginBottom: 12 }} title={d.managedByOthers} />}
       {t.returnInfo?.reason && (
         <Alert type="warning" showIcon style={{ marginBottom: 12 }}
           title={<>این پرونده از «{t.returnInfo.from}» توسط {t.returnInfo.byName} برگشت خورده است.</>} description={t.returnInfo.reason} />

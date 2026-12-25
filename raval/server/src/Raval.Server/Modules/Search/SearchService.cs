@@ -29,11 +29,12 @@ namespace Raval.Modules.Search;
 /// Ranked (an exact number first, then the words' rank, then the latest) and capped (<c>limit</c> per group, and
 /// <c>more</c> when there are others). A record or document found by words its title does not show carries an
 /// <c>excerpt</c> (<see cref="Excerpt"/>): a short piece of the text it was found by, the words marked — taken only from
-/// what the search reads for the person (a record's values its search text holds, the texts of the document version they
-/// read). The statements do not grow with the number of forms — after a permission change too: the securables and ACLs of
-/// the forms are read at once (<see cref="AccessService.Warm"/>) — and every group runs within what is left of
-/// <see cref="SearchLimits.Budget"/> (at most <see cref="SearchLimits.GroupBudget"/>): a group that does not finish in time
-/// is answered empty with <c>timedOut</c>, the others still come.
+/// what the search reads for the person (a record's values its search text holds, read with the record in the statement
+/// that found it; the texts of the document version they read). The statements do not grow with the number of forms —
+/// after a permission change too: the securables and ACLs of the forms are read at once (<see cref="AccessService.Warm"/>)
+/// — and every group runs within what is left of <see cref="SearchLimits.Budget"/> (at most
+/// <see cref="SearchLimits.GroupBudget"/>): a group that does not finish in time is answered empty with <c>timedOut</c>,
+/// the others still come; records found before the time ran out come without their excerpts.
 /// </summary>
 public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, RecordSecurity security, AccessService access,
     ProcessQueries processes, DocAccess documents, SearchLimits limits)
@@ -128,12 +129,26 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         public string Status { get; set; } = "";
         public DateTime UpdatedAt { get; set; }
         public bool Exact { get; set; }
+        /// <summary>The record's values as its excerpt reads them (<see cref="ExcerptValues"/>), of the records shown when the
+        /// search has words; read with the hit, in its snapshot.</summary>
+        public JsonObject? Data { get; set; }
     }
 
     /// <summary>At most this many characters of a record's values are read for its excerpt: the first of each value, and no
     /// further value once that many are read (as its search text, <see cref="ValueText.Search"/>, ends after a whole field).
-    /// The database sends each text value cut there too, and only of the records shown.</summary>
+    /// The database sends each value cut there too (<see cref="ExcerptValues"/>), and only of the records shown.</summary>
     internal const int ExcerptChars = 100_000;
+
+    /// <summary>
+    /// The values of a record (<paramref name="data"/>, a jsonb expression) as an excerpt reads them: each sent only as far
+    /// as its first <c>@chars</c> characters, depth first (<c>forms.excerpt_cut</c>, migration 0194: a text cut there, a grid
+    /// or another list only its first rows or members, a row's long text cut too) — a value of megabytes is never sent
+    /// whole. A value whose stored form is no longer than that is sent as it is: it holds no more characters.
+    /// </summary>
+    internal static string ExcerptValues(string data) => $$"""
+        (select coalesce(jsonb_object_agg(e.key, case when pg_column_size(e.value) <= @chars then e.value else forms.excerpt_cut(e.value, @chars) end), '{}'::jsonb)
+         from jsonb_each({{data}}) e)
+        """;
 
     private async Task<Group> Records(UserContext who, string text, int size, List<(FormRow Form, Perm Perms)> visible, CancellationToken ct)
     {
@@ -142,35 +157,44 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         var args = new DynamicParameters();
         var readable = await security.AcrossForms(who, current, Perm.ViewItems, args, ct);
         if (readable == "false") return Group.Empty;
+        // the excerpts' words: none, no excerpts and no values read
+        var words = SearchWords.Of(text, SearchForm.Records);
         args.Add("q", text);
         args.Add("limit", size + 1);
-        // the number: the records_number_norm_idx expression; the words: records_search_idx — then each form's own rules
+        args.Add("size", size);
+        args.Add("excerpts", words is not null);
+        args.Add("chars", ExcerptChars);
+        // the number: the records_number_norm_idx expression; the words: records_search_idx — then each form's own rules.
+        // The values an excerpt reads come in the same statement, of the very rows it found and admitted (one snapshot: a
+        // change committed since, a record moved where the person may not read it, is never read), of the records shown only
         var hits = (await db.Query<RecordHit>($"""
-            select r.id, r.form_id, r.form_version, r.number, r.title, r.status, r.updated_at,
-                   (r.number is not null and core.fa_normalize(r.number) = core.fa_normalize(@q)) as exact
-            from forms.records r {RecordSecurity.Join}
-            where r.deleted_at is null
-              and ((r.number is not null and core.fa_normalize(r.number) = core.fa_normalize(@q)) or r.search @@ core.fa_tsquery(@q))
-              and {readable}
-            order by exact desc, coalesce(ts_rank(r.search, core.fa_tsquery(@q)), 0) desc, r.updated_at desc, r.id
-            limit @limit
+            with hits as materialized (
+              select r.id, r.form_id, r.form_version, r.number, r.title, r.status, r.updated_at, r.data,
+                     (r.number is not null and core.fa_normalize(r.number) = core.fa_normalize(@q)) as exact,
+                     coalesce(ts_rank(r.search, core.fa_tsquery(@q)), 0) as score
+              from forms.records r {RecordSecurity.Join}
+              where r.deleted_at is null
+                and ((r.number is not null and core.fa_normalize(r.number) = core.fa_normalize(@q)) or r.search @@ core.fa_tsquery(@q))
+                and {readable}
+              order by exact desc, score desc, r.updated_at desc, r.id
+              limit @limit)
+            select h.id, h.form_id, h.form_version, h.number, h.title, h.status, h.updated_at, h.exact,
+                   case when @excerpts and row_number() over (order by h.exact desc, h.score desc, h.updated_at desc, h.id) <= @size
+                        then {ExcerptValues("h.data")} end as data
+            from hits h
+            order by h.exact desc, h.score desc, h.updated_at desc, h.id
             """, args, ct)).ToList();
         var byId = visible.ToDictionary(v => v.Form.Id, v => v.Form);
         var shown = hits.Take(size).ToList();
-        // the excerpts: each record's values as its version and the form's current version let them be searched
-        var words = SearchWords.Of(text, SearchForm.Records);
-        var versions = words is null ? [] : await schemas.Versions(shown.Select(h => (h.FormId, h.FormVersion)), ct);
+        // the excerpts: each record's values as its version and the form's current version let them be searched — past the
+        // group's time, the records found without them
+        Dictionary<(Guid, int), ParsedSchema> versions = [];
+        if (words is not null && shown.Count > 0)
+            try { versions = await schemas.Versions(shown.Select(h => (h.FormId, h.FormVersion)), ct); }
+            catch (Exception e) when (ct.IsCancellationRequested && IsCancel(e)) { }
         var currentOf = current.ToDictionary(c => c.Form.Id, c => c.Schema);
-        // the values of the records shown only, each text cut at what an excerpt reads
-        var data = words is null || shown.Count == 0 ? [] : (await db.Query<(Guid Id, JsonObject Data)>("""
-            select r.id, coalesce((select jsonb_object_agg(e.key, case when jsonb_typeof(e.value) = 'string' and length(e.value #>> '{}') > @chars
-                                                                     then to_jsonb(left(e.value #>> '{}', @chars)) else e.value end)
-                                   from jsonb_each(r.data) e), '{}'::jsonb) as data
-            from forms.records r where r.id = any(@ids)
-            """, new { ids = shown.Select(h => h.Id).ToArray(), chars = ExcerptChars }, ct)).ToDictionary(x => x.Id, x => x.Data);
         return new Group(shown.Select(h =>
         {
-            ct.ThrowIfCancellationRequested();
             var form = byId[h.FormId];
             var item = new JsonObject
             {
@@ -185,7 +209,7 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
                 ["exact"] = h.Exact,
                 ["link"] = $"/forms/{h.FormId}/records/{h.Id}",
             };
-            if (words is not null && versions.TryGetValue((h.FormId, h.FormVersion), out var schema) && data.TryGetValue(h.Id, out var values)
+            if (words is not null && !ct.IsCancellationRequested && versions.TryGetValue((h.FormId, h.FormVersion), out var schema) && h.Data is { } values
                 && Excerpts.Of(words, SearchForm.Records, $"{h.Title} {h.Number}", RecordSources(schema, values, currentOf[h.FormId])) is { } excerpt)
                 item["excerpt"] = excerpt.ToJson();
             return item;
@@ -197,14 +221,14 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
     /// else (<see cref="ValueText.SearchParts"/>: no sensitive value, masked or not, no field hidden from anyone, no
     /// comment), read by the record's version and by the form's current version as it is now — a field made sensitive or
     /// hidden since stays out also before the record's search text is rewritten — each value after its field's label, the
-    /// first <see cref="ExcerptChars"/> of each and none past that many in all (read as they are asked for: the excerpt
-    /// stops at a value holding every word of the search).
+    /// first <see cref="ExcerptChars"/> of each (a grid's text made only so far) and none past that many in all (read as
+    /// they are asked for: the excerpt stops at a value holding every word of the search).
     /// </summary>
     internal static IEnumerable<ExcerptSource> RecordSources(ParsedSchema schema, JsonObject data, ParsedSchema current)
     {
         var read = 0;
         string? last = null;
-        foreach (var (field, value) in ValueText.SearchParts(schema, data, current))
+        foreach (var (field, value) in ValueText.SearchParts(schema, data, current, ExcerptChars))
         {
             if (last is not null && last != field.Key && read > ExcerptChars) yield break;
             last = field.Key;

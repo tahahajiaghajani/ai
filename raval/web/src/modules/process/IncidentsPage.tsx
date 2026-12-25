@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Button, Col, Input, Modal, Row, Segmented, Select, Space, Table, Tag, message, theme } from "antd";
+import { Button, Col, Input, Modal, Row, Segmented, Select, Space, Table, Tag, Tooltip, message, theme } from "antd";
 import { RedoOutlined, StopOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
@@ -144,6 +144,10 @@ export function IncidentsPage() {
         rowSelection={{
           selectedRowKeys: selected.map((x) => x.id), preserveSelectedRowKeys: true,
           getCheckboxProps: (x) => ({ disabled: !x.canManage || !!x.resolvedAt }),
+          // a case an open step of which is about the person: its managers are others until the step is done
+          renderCell: (_checked, x, _i, node) => x.subject && !x.resolvedAt
+            ? <Tooltip title={list.data?.managedByOthers}><span>{node}</span></Tooltip>
+            : node,
           onChange: (_keys, rows) => setSelected((rows as (IncidentItem | undefined)[]).filter((x): x is IncidentItem => !!x)),
         }}
         locale={{ emptyText: status === "open" ? "خطای بازی نیست" : "خطایی نیست" }}

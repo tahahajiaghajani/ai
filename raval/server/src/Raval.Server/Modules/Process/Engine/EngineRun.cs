@@ -1191,6 +1191,25 @@ public sealed partial class EngineRun
         await _e.Enqueue(Tx, IncidentNoticeKind, new { processId = inst.Row.ProcessId }, Now, IncidentNoticeKey(inst.Row.ProcessId), Ct, maxAttempts: 3);
     }
 
+    /// <summary>
+    /// Raises an incident of the case that stops no token (as an event's start without its own deadline does): a problem its
+    /// monitors must see and fix outside the case — an escalation with nobody left to reach. One per step while it is
+    /// unresolved (<paramref name="details"/>' taskId); a retry only marks it resolved. The process's monitors hear of it.
+    /// </summary>
+    public async Task RaiseCaseIncident(InstanceState inst, string? nodeId, string message, string kind, JsonObject details)
+    {
+        if (await C.ExecuteScalarAsync<bool>(Tx.Cmd("""
+                select exists(select 1 from bpm.incidents where instance_id = @inst and token_id is null and resolved_at is null and kind = @kind
+                              and details->>'taskId' is not distinct from @task)
+                """, new { inst = inst.Row.Id, kind, task = details["taskId"].S() }, Ct)))
+            return;
+        await C.ExecuteAsync(Tx.Cmd("""
+            insert into bpm.incidents (id, instance_id, token_id, node_id, error, details, kind) values (@id, @inst, null, @node, @error, @details, @kind)
+            """, new { id = Uuid7.New(), inst = inst.Row.Id, node = nodeId, error = message, details = new Jsonb(details), kind }, Ct));
+        _e.Log.LogWarning("process incident {Instance} at {Node}: {Error}", inst.Row.Number, nodeId, message);
+        await _e.Enqueue(Tx, IncidentNoticeKind, new { processId = inst.Row.ProcessId }, Now, IncidentNoticeKey(inst.Row.ProcessId), Ct, maxAttempts: 3);
+    }
+
     /// <summary>Raises an incident on a token from outside the agenda: a service task out of retries (phase service: a retry
     /// calls the service again), or a called instance cancelled by an operator (phase enter: a retry enters the call activity again).</summary>
     public Task RaiseIncident(InstanceState inst, TokenRow t, string message, string kind, string phase = "service") =>

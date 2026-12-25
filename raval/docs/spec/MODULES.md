@@ -422,12 +422,23 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   reaches them: they do not see it in their kartable, queue counts or notices, claim it or act on it — not as the
   holder's out-of-office deputy, nor through a queue it is sent to — and nobody acts on it for them; a forward, a
   delegation of the task or a reassignment to them is refused (`step_subject`), an escalation is neither handed to
-  them nor told to them (it records why) and follows no delegation to, through or from them (a level whose target is that
-  person — by default the manager of the holder, or of the initiator while the step waits in a queue — reaches nobody,
-  never their deputy). Nor do they manage a case while a step about them is open in it (or in a case of its call
+  them nor told to them and follows no delegation to, through or from them: the default level (the manager of the
+  holder, or of the initiator while the step waits in a queue) passes that person over for the manager above them,
+  climbing while it is still one of them (as `skipSubject` does), and the case history says so («این مرحله دربارهٔ «…»
+  است؛ تشدید به مدیر بالاتر از او رسید.»); with nobody above them it reaches nobody, says why, and the case gets an
+  `assignment` incident at the step (one while it is unresolved; a retry marks it resolved) that the process's monitors
+  hear of; a level whose own rule names that person reaches nobody either, never their deputy (it records why). Nor do they manage a case while a step about them is open in it (or in a case of its call
   tree): holding ManageInstances on it (a team's full control) they forward, copy or reassign none of its steps, nor
-  cancel, suspend, resume, retry, migrate it or change its variables (`step_subject`, «مرحلهٔ بازی از این پرونده دربارهٔ
-  خودِ شماست…»; the task and case pages offer none of it); its other managers do, and once the step is done they manage
+  cancel, suspend, resume, retry, migrate it or change its variables, nor deliver it a message (refused when their case
+  was all that waited for it, and nothing starts in its place) or a signal (it passes their case over; refused when their
+  case was all it would reach); holding ManagePermissions or «share» they change no permissions of the case or of its
+  record — no grant or share, none taken back, inheritance neither broken nor restored, no classification (Core's
+  `IAclChangeRule`, which the process module's `CaseAclRule` fills: an access request they approve too); holding
+  ManageLists they change the case's record outside its steps no more — no edit, board move or bulk change, new
+  owner, delete or restore (the forms module asks `ICaseSteps.AboutThem`). Each is refused with `step_subject`
+  («مرحلهٔ بازی از این پرونده دربارهٔ خودِ شماست…», `StepSubject` in Core); the task, case and record pages and the
+  permissions panel offer none of it and say why (`managedByOthers`, `rights.subject`), and «خطاها» marks the case's
+  incidents `subject` and does not offer them. Its other managers do all of it, and once the step is done they manage
   the case again. A CC to them is not refused: it shows the step, never acts on it. The linter refuses the option on
   other rules and a variable name that is none. Expression or variable naming **people,
   groups, units or roles** (an id, a username, `group:نام`, `unit:کد`, `role:کد` or `role:کد@کد-واحد`, a picker's
@@ -478,7 +489,9 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   (two processes on one form, or numbering in the form's own pattern — a form used on its own for a while may be
   thousands ahead) moves its counter past the highest number the form has in its pattern and takes the next, which no
   record has, its record with it; one already started leaves its record the form's own number. Records saved outside a
-  process keep the form's own sequence, past the numbers its cases took.
+  process keep the form's own sequence, past the numbers its cases took. That highest number is read, under the form's
+  lock, from an index of the numbers' heads and trailing sequences (`forms.number_head`/`forms.number_seq`, one entry),
+  not from every record of the form.
 - **AI:** generate a process from a Persian description (LLM → simplified JSON model → validated → BPMN XML
   with DI auto-layout, never auto-published), suggest the next assignee, summarise a case's history for the
   task page (only the case data the requester may read, never a sensitive field). A case's data is read through the
@@ -536,7 +549,9 @@ Implements `IAiGateway` (register with `services.AddSingleton<IAiGateway, …>()
   checked against its `--help`): an option it no longer knows would stop every role at start, so it is refused on save
   and dropped at launch with a warning (`--mlock`, `--no-mmap` — its `-lm`/`--load-mode` now —, `--defrag-thold`,
   `--attention`); flash attention (`-fa`) is saved only with its value (on, off, auto), and one stored without goes as
-  `-fa on`.
+  `-fa on`. The load mode (`-lm`) is one of the build's — auto, none, mmap, mlock, mmap+mlock or dio, one in capitals
+  passed in lower case — and an option that takes a value never goes without one (llama-server would take the next
+  argument as its value, or stop): either is refused on save with what it may be and dropped at launch with a warning.
 - **Scheduler (the heart):** priority classes Interactive > Standard > Background > Bulk (`AiPriority`) with
   aging; weighted fair share between people inside a class (deficit round-robin); at least one slot reserved
   for Interactive; per-user concurrency (default 2) and daily token quota; queue limit with `AiBusyException`
@@ -1002,13 +1017,19 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
   blobs mirror, retention from `BackupSettings`; its manifest and `core.backups.key_id` name the master key the dump's
   stored secrets need, never the key; a backup that would leave under 2 GB free on its folder's disk — the dump taken as
-  large as the last one and the files the mirror lacks — writes nothing and fails with the reason, told as
+  large as the last one (before there is one, as the data of the database's tables without their indexes:
+  `BackupService.DumpEstimate`) and the files the mirror lacks — writes nothing and fails with the reason, told as
   `backup.failed`, naming a folder an earlier version kept in the settings as no longer used; so does a full export —
   the dump twice, in the package and beside it while it is written, and every attachment the database names — told to
   whoever asked for it; the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
-  share is measured as itself, never as its path's root), for the health page, the metrics and the alerts too; a run that
-  fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package — and each
-  backup removes partial files a crash left anywhere in the folder a day ago or more), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
+  share is measured as itself, never as its path's root; on Linux named by its mount, whose name the system lists with
+  a space, a tab, a new line or a backslash escaped — read back), for the health page, the metrics and the alerts too; a run that
+  fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package —; once a
+  run's file is made and its row says so, what follows never fails it (`BackupService.Housekeep`: retention, which keeps
+  the last earlier good dump and export beside the run's own however old, and the sweep, which removes the partial files
+  the server writes — in the folder itself and in `blobs/**` — that a crash left a day ago or more, follows no link or
+  junction, passes over a folder it may not list and never enters another folder there, such as a `raval backup` or
+  upgrade folder; what goes wrong is logged)), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
   encrypted with a passphrase — PBKDF2-HMAC-SHA512 600 000, AES-256-GCM, `MasterKeyEscrow` — taken and tested by a
   system administrator in the browser, never by an API token, the file downloaded and never stored, audited
   `system.key_exported` / `system.key_escrow_verified` / `system.key_escrow_refused`, security officers told
@@ -1018,7 +1039,10 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   health alerts (`HealthAlertService`: every server every minute, disk / stuck queue / jobs out of attempts / lasting
   memory pressure / AI down / certificate expiry / email or SMS failing for 15 minutes with none going — a delivery
   that fails for good, such as a host `OutboundGuard` refuses, ends its job without a retry, so `DeliveryHealth` tells
-  it with the newest error and the outbound.allowLocal entries a refused host needs —, throttled per key in
+  it with the newest error and the outbound.allowLocal entries a refused host needs, counted up to a cap; resolved by a
+  delivery that goes, «ارسال اعلان آزمایشی» (`TestKind`: every channel that is on, whatever the templates and
+  preferences say, past the quiet hours; the answer says which channel cannot reach the presser) or a direct test send
+  that goes, and started again by a save of either notification settings section —, throttled per key in
   `core.health_alerts`, notification kind `system.alert`; `raval setup` warns of the hosts the settings name that the
   guard refuses, with those entries, `OutboundHosts`), the queue's dead-letter view (`DeadLetterService`: failed and dead jobs grouped by kind and error
   signature, audited bulk retry and discard, job data with secrets masked), metrics
@@ -1050,7 +1074,8 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   self-signed certificate for the host name), app service `Raval` (`sc.exe`, virtual account, delayed auto
   start, recovery restart, depends on RavalDB), firewall rule, `setup-url.txt` with the first-run link, model
   files found next to the installer copied to `<data>\models`. `raval uninstall [--purge]`, `raval status`,
-  `raval backup [--out]` (raval.json copied without its secrets: no backup holds the master key), `raval restore
+  `raval backup [--out] [--force]` (raval.json copied without its secrets: no backup holds the master key; like
+  `raval export`, it writes nothing that would leave under 2 GB free on its folder's disk unless `--force`), `raval restore
   <file>` (stops the service; a backup or a package restored as a package uploaded on the Operations page is, into
   `<db>__restore` as the application's account and swapped, `docs/spec/DEMO.md` §2.3; keeps the server's key for a
   backup of it, adopts the escrowed key of `--key-file` on other hardware, refuses before replacing anything otherwise

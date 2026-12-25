@@ -33,11 +33,35 @@ public sealed record AssignmentView(
 /// <summary>
 /// Creates securables and manages their ACLs (inheritance, assignments). Every change is audited; a change that can give
 /// someone rights (a grant, the removal of a deny, inheritance restored) runs through the <see cref="IAclChangeGuard"/>
-/// (separation of duties between permission levels).
+/// (separation of duties between permission levels), and every change of an ACL is first put to the modules' rules about
+/// who may make it now (<see cref="IAclChangeRule"/>).
 /// </summary>
-public sealed class Securables(Db db, AccessService access, AuditService audit, IEnumerable<ISharingPolicy> sharing, IEnumerable<IAclChangeGuard> guards)
+public sealed class Securables(Db db, AccessService access, AuditService audit, IEnumerable<ISharingPolicy> sharing, IEnumerable<IAclChangeGuard> guards,
+    IEnumerable<IAclChangeRule> rules)
 {
     private readonly IAclChangeGuard? _guard = guards.SingleOrDefault();
+    private readonly IReadOnlyList<IAclChangeRule> _rules = [.. rules];
+
+    /// <summary>The refusal a module's rule gives the person for changing the permissions of <paramref name="target"/> now
+    /// (<see cref="IAclChangeRule"/>: a person an open step of a case is about, for that case), or null. The system's own
+    /// changes are never refused.</summary>
+    public async Task<ApiException?> ChangeRefusal(UserContext who, SecurableRow target, CancellationToken ct = default)
+    {
+        if (who.IsSystem) return null;
+        foreach (var rule in _rules)
+            if (await rule.Refusal(who, target, ct) is { } refusal) return refusal;
+        return null;
+    }
+
+    private async Task DemandChange(UserContext who, SecurableRow target, CancellationToken ct)
+    {
+        if (await ChangeRefusal(who, target, ct) is { } refusal) throw refusal;
+    }
+
+    private async Task DemandChange(UserContext who, Guid securableId, CancellationToken ct)
+    {
+        if (_rules.Count > 0) await DemandChange(who, await access.Securable(securableId, ct) ?? throw ApiException.NotFound(), ct);
+    }
 
     /// <summary>A change of the ACL <paramref name="securableId"/> reads, in one transaction, through the guard.</summary>
     private Task AclTx(UserContext who, Guid securableId, string change, Func<NpgsqlConnection, NpgsqlTransaction, Task> write, CancellationToken ct) =>
@@ -80,6 +104,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
     public async Task BreakInheritance(UserContext who, Guid id, bool copy, CancellationToken ct = default)
     {
         await access.Demand(who, id, Perm.ManagePermissions, ct);
+        await DemandChange(who, id, ct);
         await db.Tx(async (c, tx) => await BreakInTx(who, tx, id, copy, ct), ct);
         access.InvalidateSecurables();
     }
@@ -107,6 +132,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
     {
         await access.Demand(who, id, Perm.ManagePermissions, ct);
         if (id == WellKnown.SystemSecurable) throw ApiException.BadRequest("ریشهٔ سامانه وراثت ندارد.");
+        await DemandChange(who, id, ct);
         await AclTx(who, id, "permissions.inheritance_restored", async (c, tx) =>
         {
             var s = await c.QueryFirstOrDefaultAsync<SecurableRow>(tx.Cmd("select * from iam.securables where id = @id for update", new { id }, ct))
@@ -177,6 +203,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
                 throw ApiException.Forbidden("برای این اشتراک‌گذاری دسترسی کافی ندارید.");
             if (await SharingRefusal(who, target, ct) is { } why) throw ApiException.Forbidden(why);
         }
+        await DemandChange(who, target, ct);
         GuardRootLevel(who, securableId, mine, levelPerms);
         input = input with { ValidFrom = NormalizeValidity(input.ValidFrom, endOfDay: false), ValidTo = NormalizeValidity(input.ValidTo, endOfDay: true) };
         if (share)
@@ -240,6 +267,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
         // whoever shared an item takes back what they shared, also once they no longer hold «share» there
         var unshare = !CanManageAcl(mine, securableId);
         if (unshare && (row.Id == Guid.Empty || !row.Shared || row.GrantedBy != who.User?.Id)) throw ApiException.Forbidden();
+        await DemandChange(who, securableId, ct);
         GuardRootLevel(who, securableId, mine, (Perm)row.Permissions);
         // taking a deny back gives what it withheld
         await AclTx(who, securableId, unshare ? "permissions.share_revoked" : "permissions.revoked", async (c, tx) =>
@@ -378,6 +406,7 @@ public sealed class Securables(Db db, AccessService access, AuditService audit, 
         if (securableId == WellKnown.SystemSecurable) throw ApiException.BadRequest("ریشهٔ سامانه طبقه‌بندی ندارد.");
         if (!CanManageAcl(await access.Effective(who, securableId, ct), securableId))
             throw ApiException.Forbidden("طبقه‌بندی را مدیر دسترسی‌های این مورد تعیین می‌کند.");
+        await DemandChange(who, securableId, ct);
         await db.Tx(async (c, tx) =>
         {
             var s = await c.QueryFirstOrDefaultAsync<SecurableRow>(tx.Cmd("select * from iam.securables where id = @securableId for update", new { securableId }, ct))

@@ -15,6 +15,15 @@ using Raval.Core.Settings;
 
 namespace Raval.Modules.Notifications;
 
+/// <summary>Whether a channel is on: switched on, with a server to send through (the delivery job, the test and the
+/// notifications' health check read it alike).</summary>
+public static class DeliveryChannels
+{
+    public static bool EmailOn(NotificationSettings ns) => ns.EmailEnabled && !string.IsNullOrWhiteSpace(ns.SmtpHost);
+
+    public static bool SmsOn(NotificationSettings ns) => ns.SmsEnabled && !string.IsNullOrWhiteSpace(ns.SmsUrlTemplate);
+}
+
 /// <summary>Delivery details that complement the core NotificationSettings (SMTP host, SMS URL template).</summary>
 [SettingsSection("notify_delivery", Perm.ManageSystem)]
 public sealed class NotificationDeliverySettings

@@ -93,7 +93,11 @@ Rights:
   file holds every record;
 - the existing pruning keeps the newest export and removes older ones by `KeepDays`.
 
-`raval export [--out FILE] [--data-dir DIR] [--pg-bin DIR]` does the same from the command line.
+`raval export [--out FILE] [--force] [--data-dir DIR] [--pg-bin DIR]` does the same from the command line, with the
+same room rule (exit 2 and nothing written when the package would leave under 2 GB free on its folder's disk, unless
+`--force`; `raval backup` has the rule too, for its dump and the attachment files it copies). Where no good backup or
+export says how large the dump is (backups switched off, none succeeded yet), the dump is taken as the data of the
+database's tables without their indexes — more than a compressed dump of it, never nothing.
 
 ### 2.3 Import (restore from a file)
 
@@ -244,12 +248,19 @@ UNC path — those are raval.json's (`RavalOptions`); hosts called by function s
 A refusal is not silent. An email or SMS the guard refuses fails for good (its job ends without a retry) and is told:
 the health page's check «اعلان‌ها (ایمیل و پیامک)» and the alerts `notify:email` / `notify:sms` (`DeliveryHealth`,
 `AlertRules.Delivery`, ManageSystem, after 15 minutes) name a channel that is on and whose deliveries failed with none
-going since — within a day and since the notification settings were saved —, quote the newest error and, for a refused
-host, the outbound.allowLocal entries it needs (`OutboundGuard.EntryFor`: never one for the database's port); one
-delivery that goes resolves it. An upgrade tells it before anyone misses a notice: `raval setup` resolves the hosts the
-settings and rows name (SMTP, the SMS gateway, the domain controllers, the enabled AI servers: `OutboundHosts`) and
-warns of each the guard refuses, with the entries that would open it — it never writes them into raval.json (proof:
+going since — within a day and since either notification settings section was saved —, quote the newest error and,
+for a refused host, the outbound.allowLocal entries it needs (`OutboundGuard.EntryFor`: never one for the database's
+port); what shows the channel works again resolves it: a delivery that goes — a notification's, or «ارسال اعلان
+آزمایشی», which goes to the presser on every channel that is on whatever the templates and their preferences say, past
+the quiet hours, and says which channel cannot reach them (`NotificationsModule.TestKind`) — or a direct test send that
+goes (its audit event). The failures are counted up to a cap («بیش از ۱۰۰۰»), each read a short range of
+`notification_deliveries_channel_idx` (migration 0509), never the day's failures sorted. An upgrade tells it before
+anyone misses a notice: `raval setup` resolves the hosts the settings and rows name (SMTP, the SMS gateway, the domain
+controllers, the enabled AI servers: `OutboundHosts`) and warns of each the guard refuses, with the entries that would
+open it — it never writes them into raval.json (proof:
 `HealthAlertTests.EmailsTheOutboundGuardRefusesAreToldWithTheEntryTheirHostNeeds`,
+`HealthAlertTests.AnSmsChannelRepairedIsResolvedByTheTestNotificationADirectTestOrASaveOfItsSettings`,
+`HealthAlertTests.ADayOfFailuresIsCountedUpToItsCapAndReadFromItsIndex`,
 `OutboundGuardTests.The_entry_that_would_open_a_refused_address_is_named_but_never_for_the_database_port`,
 `DevSetupTests.Setup_twice_then_status_backup_restore`).
 

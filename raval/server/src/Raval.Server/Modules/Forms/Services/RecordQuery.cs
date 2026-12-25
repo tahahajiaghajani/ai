@@ -604,7 +604,11 @@ public sealed class RecordQuery(Db db, FormStore forms, RecordSecurity security,
         flow ??= b.Schema.Workflow is null ? null : await RecordWorkflow.Evaluator.For(db, access, who, b.Schema, ct);
         // who set the people fields that name the person on the cards they may move (one statement for the page)
         if (flow is not null && !frozen) await flow.Prepare(ordered.Where(r => editable.Contains(r.Id)), ct);
-        bool CanEdit(RecordRow row) => !frozen && editable.Contains(row.Id) && (row.ProcessInstanceId is null || manage);
+        // … nor by a person an open step of its case is about (RecordSecurity.AboutThem)
+        var about = manage && !frozen
+            ? await security.CasesAboutThem(who, ordered.Where(r => r.ProcessInstanceId is not null && editable.Contains(r.Id)).Select(r => r.ProcessInstanceId!.Value).ToList(), ct)
+            : new HashSet<Guid>();
+        bool CanEdit(RecordRow row) => !frozen && editable.Contains(row.Id) && (row.ProcessInstanceId is not { } instance || manage && !about.Contains(instance));
         // the open steps of the cases of the cards a designer may move: a move keeps to them (RecordPatch), so do the offers
         var cases = flow is null ? [] : ordered.Where(r => r.ProcessInstanceId is not null && CanEdit(r)).Select(r => (r.ProcessInstanceId!.Value, form.Id)).ToList();
         var steps = cases.Count > 0 && caseSteps.FirstOrDefault() is { } stepsOf

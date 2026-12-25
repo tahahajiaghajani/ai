@@ -213,6 +213,59 @@ public class PackageCliTests
         }
     }
 
+    /// <summary>
+    /// `raval export` and `raval backup` write nothing that would leave under 2 GB free on their folder's disk, as the
+    /// Operations page's «خروجی کامل» and backups do: before, the command line had no such rule, and an export into the
+    /// data folder (its default) while the server ran could fill the disk of the attachments and the database. Here the
+    /// newest good dump is as large as the disk's free room. --force writes them anyway.
+    /// </summary>
+    [DbFact]
+    public async Task Export_and_backup_on_the_command_line_write_nothing_that_would_fill_their_disk()
+    {
+        if (!await PgDumpFitsServer()) return; // DevSetupTests tells when the programs given do not fit the server
+        var id = Guid.NewGuid().ToString("N")[..10];
+        var dbName = "raval_t_room_" + id;
+        var role = "raval_t_roomapp_" + id;
+        var dataDir = Path.Combine(Path.GetTempPath(), "raval-room-cli-" + id);
+        var su = new NpgsqlConnectionStringBuilder(Server);
+        string[] pgBin = TestDb.PgBin is { } bin ? ["--pg-bin", bin] : [];
+        var database = new NpgsqlConnectionStringBuilder(Server) { Database = dbName, Pooling = false }.ConnectionString;
+        try
+        {
+            Assert.Equal(0, await Cli.Run("setup",
+            [
+                "--dev", "--data-dir", dataDir, "--db-host", su.Host!, "--db-port", su.Port.ToString(), "--db-name", dbName, "--db-user", role,
+                "--admin-user", su.Username!, "--admin-password", su.Password!, "--host", "raval.test.local",
+            ]));
+            var outDir = Path.Combine(dataDir, "out");
+            var package = Path.Combine(outDir, "whole.ravbak");
+            await using (var c = new NpgsqlConnection(database))
+                await c.ExecuteAsync("""
+                    insert into core.backups (id, kind, status, file_name, started_at, finished_at, size_bytes)
+                    values (gen_random_uuid(), 'scheduled', 'ok', 'raval-14050101-020000.dump', now(), now(), @free)
+                    """, new { free = Raval.Core.Hosting.Volumes.Measure(dataDir).Free });
+
+            Assert.Equal(2, await Cli.Run("export", ["--out", package, "--data-dir", dataDir, .. pgBin]));
+            Assert.False(File.Exists(package));
+            Assert.Equal(2, await Cli.Run("backup", ["--out", outDir, "--label", "room", "--data-dir", dataDir, .. pgBin]));
+            Assert.Empty(Directory.Exists(outDir) ? Directory.EnumerateFileSystemEntries(outDir) : []);
+
+            Assert.Equal(0, await Cli.Run("export", ["--out", package, "--force", "--data-dir", dataDir, .. pgBin]));
+            Assert.True(File.Exists(package));
+            Assert.Equal(0, await Cli.Run("backup", ["--out", outDir, "--label", "room", "--force", "--data-dir", dataDir, .. pgBin]));
+            Assert.True(File.Exists(Path.Combine(Assert.Single(Directory.GetDirectories(outDir, "raval-backup-room-*")), "raval.dump")));
+        }
+        finally
+        {
+            NpgsqlConnection.ClearAllPools();
+            await using var c = new NpgsqlConnection(Server);
+            await c.OpenAsync();
+            await c.ExecuteAsync($"drop database if exists \"{dbName}\" with (force)");
+            await c.ExecuteAsync($"drop role if exists {role}");
+            try { Directory.Delete(dataDir, true); } catch { }
+        }
+    }
+
     /// <summary>The package staged as the server's page stages it, then applied as the next start applies it.</summary>
     internal static async Task<System.Text.Json.Nodes.JsonObject> Stage(RavalOptions options, string package, Guid person, string? keyId)
     {

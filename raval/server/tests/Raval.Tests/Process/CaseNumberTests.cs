@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Raval.Core.Persian;
+using Raval.Modules.Forms.Services;
 using Raval.Tests.Forms;
 using Raval.Tests.Infrastructure;
 
@@ -73,6 +74,33 @@ public class CaseNumberTests(TestApp app) : IClassFixture<TestApp>
         app.Database.Db.One<(Guid, string?, string?, string?)>("""
             select r.id, r.number, r.data->>'trackingNo', r.title from bpm.instances i join forms.records r on r.id = i.record_id where i.id = @caseId
             """, new { caseId })!;
+
+    /// <summary>A case whose number a record of its form has moves past the highest number of the form in that pattern —
+    /// read under the form's lock, at every such start of a form two processes share: it is read from the index of the
+    /// numbers' heads and sequences (one entry), not from every record of the form; a head that ends in a digit, which the
+    /// index does not hold as a head, from the records, with the same answer.</summary>
+    [DbFact]
+    public async Task TheHighestNumberOfAPatternIsReadFromAnIndexNotFromEveryRecordOfTheForm()
+    {
+        var s = await Make("cnix", null);
+        var head = $"{Year}-";
+        // a busy form's records: in the pattern, in another one (a process numbered «CL-…»), in none
+        await app.Database.Db.Exec("""
+            insert into forms.records (id, form_id, form_version, number, data)
+            select gen_random_uuid(), @form, 1, case g % 3 when 0 then @head || lpad(g::text, 6, '0') when 1 then 'CL-' || @head || lpad(g::text, 6, '0')
+                                                         else 'R2' || lpad(g::text, 5, '0') end, '{}'::jsonb
+            from generate_series(1, 30000) g;
+            analyze forms.records;
+            """, new { form = s.Form, head });
+        object Args(string h) => new { form = s.Form, head = h, length = h.Length, from = h.Length + 1 };
+        Assert.Equal(30000, await app.Database.Db.Scalar<long>(RecordStore.HighestSql(head), Args(head)));
+        Assert.Equal(29998, await app.Database.Db.Scalar<long>(RecordStore.HighestSql("CL-" + head), Args("CL-" + head)));
+        var plan = await app.Database.Db.Scalar<string>("explain (format json) " + RecordStore.HighestSql(head), Args(head));
+        Assert.Contains("records_number_seq_idx", plan);
+        Assert.DoesNotContain("Seq Scan", plan);
+        Assert.Equal(29999, await app.Database.Db.Scalar<long>(RecordStore.HighestSql("R2"), Args("R2")));
+        Assert.Equal(0, await app.Database.Db.Scalar<long?>(RecordStore.HighestSql("NONE-"), Args("NONE-")) ?? 0);
+    }
 
     [DbFact]
     public async Task ACasesRecordTakesItsCasesNumberAndTheFormKeepsItsOwnSequence()

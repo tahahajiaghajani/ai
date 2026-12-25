@@ -107,6 +107,23 @@ describe("«خطاها»", () => {
     await page.unmount();
   }, 30_000);
 
+  // a person an open step of the case is about manages it no more than its steps: its incidents are others' to retry or cancel
+  it("does not offer an incident of a case an open step of which is about the person, and says why", async () => {
+    const why = "مرحلهٔ بازی از این پرونده دربارهٔ خودِ شماست؛ تا آن مرحله باز است، پرونده را دیگران مدیریت می‌کنند.";
+    fakeApi({
+      "GET /incidents": () => ({ ...listOf([incident({}), incident({ id: "x2", instanceId: "i2", number: "1405-00013", canManage: false, subject: true })]), managedByOthers: why }),
+    });
+    const page = await renderRoutes(routes, "/cases/incidents");
+    await waitFor(() => page.div.textContent!.includes("1405-00013"), "the rows");
+    const cell = (n: string) => [...page.div.querySelectorAll("tbody tr")].find((r) => r.textContent!.includes(n))!.querySelector<HTMLElement>(".ant-table-selection-column")!;
+    expect(cell("1405-00013").querySelector<HTMLInputElement>("input[type=checkbox]")!.disabled).toBe(true);
+    expect(cell("1405-00012").querySelector<HTMLInputElement>("input[type=checkbox]")!.disabled).toBe(false);
+    const before = new Set(document.querySelectorAll(".ant-tooltip"));
+    await act(async () => { cell("1405-00013").querySelector("span")!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); });
+    await waitFor(() => [...document.querySelectorAll(".ant-tooltip")].some((t) => !before.has(t) && t.textContent!.includes(why)), "why");
+    await page.unmount();
+  }, 30_000);
+
   it("cancels the cases of the selected incidents with a reason", async () => {
     const calls = fakeApi({
       "GET /incidents": () => listOf([incident({})]),

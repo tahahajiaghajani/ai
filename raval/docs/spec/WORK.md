@@ -225,10 +225,14 @@ Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyW
     excerpted: a record's values its search text holds (`ValueText.SearchParts`: never a sensitive value, masked or not,
     a field hidden from anyone or a comment), by its version and the form's current version as it is now; a document's
     texts of the version they read (the summary only when it is of that version, the passage of that version the
-    search ranks first, tags, metadata, the file name). What an excerpt reads is bounded: a record's values are read
-    only for the records shown, each text value sent cut at 100 000 characters, the first 100 000 of each value read
-    and none past that many in all (`SearchService.ExcerptChars`, as the search text ends after a whole field); no
-    text is read after one holding every word of the search, and the group's time limit stops the excerpts too.
+    search ranks first, tags, metadata, the file name). A record's values are read in the statement that finds it, of
+    the very row it found and admitted (one snapshot: a change committed since, a record moved where the person may not
+    read it, never shows in its excerpt). What an excerpt reads is bounded: a record's values are read only for the
+    records shown, each value sent only as far as its first 100 000 characters (`forms.excerpt_cut`, migration 0194:
+    a text cut there, a grid or another list only its first rows or members, a long text in a row cut too), the first
+    100 000 of each value read (a grid's text made only so far) and none past that many in all
+    (`SearchService.ExcerptChars`, as the search text ends after a whole field); no text is read after one holding every
+    word of the search, and once the group's time limit passes the records found come without their excerpts.
 - **Bounded:** the statements do not grow with the number of forms — the forms' schemas, the unique ACLs of their
   records and, right after a permission change, their securables and ACLs are read at once (`FormSchemas`,
   `AccessService.Warm`) — and each of the records, cases and documents groups runs within what is left of 4 s, at most

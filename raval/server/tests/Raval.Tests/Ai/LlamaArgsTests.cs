@@ -109,10 +109,88 @@ public class LlamaArgsTests
     [Fact]
     public void AValueNeverCarriesAnOption()
     {
-        // llama.cpp would take "--host" as the temperature: it is judged as the option it looks like
+        // llama.cpp would take "--host" as the temperature: it is judged as the option it looks like, and the temperature,
+        // left without a value, is not passed either
         var (allowed, rejected) = LlamaServerArgs.Split(["--temp", "--host", "0.0.0.0"]);
-        Assert.Equal(["--temp"], allowed);
-        Assert.Equal(["--host", "0.0.0.0"], rejected);
+        Assert.Empty(allowed);
+        Assert.Equal(["--temp", "--host", "0.0.0.0"], rejected);
+    }
+
+    /// <summary>The plan of a chat role with these extra arguments (as <see cref="ArgumentsStoredEarlierStillStartTheRuntime"/>).</summary>
+    private static LaunchPlan PlanWith(params string[] extra)
+    {
+        var profile = HardwareProfile.From(new HardwareInfo("test", "host", 8, 4, true, false, 16_384, 12_000, 500_000, []),
+            new RavalOptions { Resources = { Profile = "medium" } });
+        var model = new ModelEntry
+        {
+            Name = "chat-q4", File = "chat.gguf", Role = ModelRoles.Chat, Size = 2_000L * 1024 * 1024, Layers = 28, TrainCtx = 32768,
+            KvBytesPerToken = 28L * 2 * 256 * 2,
+        };
+        var plan = LaunchPlanner.Plan(new PlanInput(ModelRoles.Chat, model, "/data/models/chat.gguf", profile, [new LlamaBuild("cpu", "/opt/llama/cpu/llama-server", [])],
+            new RuntimeOverrides(ExtraArgs: extra), 18080, "secret-key", 12_000, 0));
+        Assert.True(plan.Ok, plan.Error);
+        return plan;
+    }
+
+    /// <summary>
+    /// The load mode (-lm, which replaced --mlock and --no-mmap) is one of the bundled build's: auto, none, mmap, mlock,
+    /// mmap+mlock or dio, in lower case — the build stops at start on another value, one in capitals or none at all, for
+    /// every role. One in capitals is passed in lower case; another, or none, is refused on save with the modes it may be,
+    /// and dropped at launch, said so.
+    /// </summary>
+    [Fact]
+    public void TheLoadModeIsOneTheBundledBuildKnows()
+    {
+        foreach (var mode in new[] { "auto", "none", "mmap", "mlock", "mmap+mlock", "dio" }) LlamaServerArgs.Validate(["-lm", mode], "extraArgs");
+        LlamaServerArgs.Validate(["--load-mode", "MLOCK"], "extraArgs");
+        Assert.Equal(["--load-mode", "mmap+mlock", "--jinja"], LlamaServerArgs.Split(["--load-mode", "MMAP+MLOCK", "--jinja"]).Allowed);
+
+        foreach (var (args, said) in new (string[], string)[]
+        {
+            (["-lm", "mlock+mmap"], "‎-lm mlock+mmap‎ را نمی‌پذیرد"), (["--load-mode", "V"], "‎--load-mode V‎ را نمی‌پذیرد"),
+            (["-lm"], "‎-lm‎ مقدار می‌خواهد"), (["-lm", "--jinja"], "‎-lm‎ مقدار می‌خواهد"),
+        })
+        {
+            var refused = Assert.Throws<ApiException>(() => LlamaServerArgs.Validate(args, "extraArgs"));
+            var message = Assert.Single(refused.Errors!["extraArgs"]);
+            Assert.Contains(said, message);
+            Assert.Contains("auto، none، mmap، mlock، mmap+mlock یا dio", message);
+        }
+        var (allowed, rejected) = LlamaServerArgs.Split(["-lm", "mlock+mmap", "--jinja"]);
+        Assert.Equal(["--jinja"], allowed);
+        Assert.Equal(["-lm", "mlock+mmap"], rejected);
+        (allowed, rejected) = LlamaServerArgs.Split(["-lm", "--jinja"]);
+        Assert.Equal(["--jinja"], allowed);
+        Assert.Equal(["-lm"], rejected);
+
+        // stored before the check: the runtime still starts, without it
+        var bad = PlanWith("-lm", "mlock+mmap", "--jinja");
+        Assert.DoesNotContain("-lm", bad.Args);
+        Assert.DoesNotContain("mlock+mmap", bad.Args);
+        Assert.Contains("--jinja", bad.Args);
+        Assert.Contains(bad.Warnings, w => w.Contains("-lm mlock+mmap"));
+        var capitals = PlanWith("-lm", "MLOCK");
+        Assert.Equal("mlock", capitals.Args[capitals.Args.ToList().IndexOf("-lm") + 1]);
+    }
+
+    /// <summary>An option that takes a value, given none, is refused on save and never passed: llama-server would take the
+    /// next argument as its value (another option, or one Raval plans) or stop at start.</summary>
+    [Fact]
+    public void AnOptionThatTakesAValueIsNeverPassedWithoutOne()
+    {
+        foreach (var args in new[] { new[] { "--temp" }, ["-t", "--jinja"], ["--jinja", "-ctk"] })
+        {
+            var refused = Assert.Throws<ApiException>(() => LlamaServerArgs.Validate(args, "extraArgs"));
+            Assert.Contains(refused.Errors!["extraArgs"], m => m.Contains($"‎{args.First(a => a != "--jinja")}‎ مقدار می‌خواهد"));
+        }
+        var (allowed, rejected) = LlamaServerArgs.Split(["-t", "--jinja"]);
+        Assert.Equal(["--jinja"], allowed);
+        Assert.Equal(["-t"], rejected);
+        LlamaServerArgs.Validate(["-t", "4", "--temp", "-0.5", "--jinja"], "extraArgs");
+
+        var plan = PlanWith("--jinja", "-ctk");
+        Assert.DoesNotContain("-ctk", plan.Args);
+        Assert.Contains(plan.Warnings, w => w.Contains("-ctk"));
     }
 
     [Fact]

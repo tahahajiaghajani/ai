@@ -264,16 +264,11 @@ public class BackupFolderTests(TestApp app) : IClassFixture<TestApp>
             .Save(new MemoryStream(new byte[2 << 20]), "attachment.bin", "application/octet-stream", person, ct);
         try
         {
-            var dump = await db.Scalar<long?>("""
-                select size from (
-                  select size_bytes as size, started_at, id from core.backups where status = 'ok' and kind in ('manual', 'scheduled') and size_bytes is not null
-                  union all
-                  select greatest(size_bytes - coalesce(blobs_bytes, 0), 0), started_at, id from core.backups where status = 'ok' and kind = 'export' and size_bytes is not null
-                ) x order by started_at desc, id desc limit 1
-                """) ?? 0;
+            // the dump as large as the newest (else the data of the tables, BackupRoomTests), twice, and the attachments
             var blobs = await db.Scalar<long>("select coalesce(sum(size), 0)::bigint from (select max(size) as size from core.blobs where storage_path is not null group by storage_path) x");
             Assert.True(blobs >= 2 << 20);
-            var needed = 2 * dump + blobs;
+            var needed = await db.Use(c => BackupService.ExportNeeds(c, ct), ct);
+            Assert.Equal(2 * await db.Use(c => BackupService.DumpEstimate(c, exports: true, ct), ct) + blobs, needed);
             var before = Directory.GetFiles(folder).Order().ToArray();
 
             // a byte short of the package, the dump beside it and the 2 GB left
