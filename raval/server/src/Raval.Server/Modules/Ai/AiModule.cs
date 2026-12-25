@@ -18,7 +18,11 @@ namespace Raval.Modules.Ai;
 /// machine's proxy (providers marked "use proxy"). No client timeout: deadlines come from the scheduler.</summary>
 public static class AiHttp
 {
+    /// <summary>The bundled runtime, which the server starts on 127.0.0.1 itself (never a host the database names).</summary>
     public const string Local = "raval-ai";
+    /// <summary>A provider the settings name, called directly: guarded by OutboundGuard.</summary>
+    public const string Direct = "raval-ai-direct";
+    /// <summary>A provider the settings name, called through the machine's proxy: guarded by OutboundGuard.</summary>
     public const string Proxied = "raval-ai-proxy";
 }
 
@@ -47,13 +51,25 @@ public sealed class AiModule : IModule
                 MaxConnectionsPerServer = 256,
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             });
+        services.TryAddSingleton(sp => new Raval.Core.Security.OutboundGuard(sp.GetRequiredService<RavalOptions>()));
+        services.AddHttpClient(AiHttp.Direct, c => c.Timeout = Timeout.InfiniteTimeSpan)
+            .ConfigurePrimaryHttpMessageHandler(sp => new SocketsHttpHandler
+            {
+                UseProxy = false,
+                ConnectTimeout = TimeSpan.FromSeconds(10),
+                PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+                MaxConnectionsPerServer = 256,
+                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+                ConnectCallback = sp.GetRequiredService<Raval.Core.Security.OutboundGuard>().ConnectCallback,
+            });
         services.AddHttpClient(AiHttp.Proxied, c => c.Timeout = Timeout.InfiniteTimeSpan)
-            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            .ConfigurePrimaryHttpMessageHandler(sp => new SocketsHttpHandler
             {
                 UseProxy = true,
                 ConnectTimeout = TimeSpan.FromSeconds(15),
                 PooledConnectionLifetime = TimeSpan.FromMinutes(5),
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+                ConnectCallback = sp.GetRequiredService<Raval.Core.Security.OutboundGuard>().ConnectCallback,
             });
 
         services.TryAddSingleton(TimeProvider.System);

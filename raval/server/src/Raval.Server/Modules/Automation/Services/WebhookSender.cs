@@ -86,7 +86,7 @@ public sealed partial class WebhookSender(IHttpClientFactory http, SettingsServi
         {
             // the details (addresses, proxies, the platform's English text) go to the server log, not to people
             log.LogWarning(e, "automation webhook {Run} to {Host} failed ({Error})", runId, req.RequestUri?.Host, e.HttpRequestError);
-            return new Delivery(false, null, TransportError(e.HttpRequestError));
+            return new Delivery(false, null, OutboundGuard.RefusalIn(e) ?? TransportError(e.HttpRequestError));
         }
     }
 

@@ -86,7 +86,7 @@ public sealed record ConnectorCall(JsonObject Config, IReadOnlyDictionary<string
 /// outside any database transaction; the engine applies their result in a new transaction afterwards.
 /// </summary>
 public sealed class ExternalConnectors(ExpressionEngine expressions, SettingsService settings, IAiGateway ai, Raval.Core.Data.Db db,
-    ConnectionResolver connections, ConnectionClients clients, ILogger<ExternalConnectors> log)
+    ConnectionResolver connections, ConnectionClients clients, ILogger<ExternalConnectors> log, Raval.Core.Security.OutboundGuard guard)
 {
     public const string HttpClientName = "raval-connectors";
     public static readonly string[] Types = ["http", "soap", "email", "ai"];
@@ -109,7 +109,8 @@ public sealed class ExternalConnectors(ExpressionEngine expressions, SettingsSer
         catch (ExpressionException e) { return ConnectorOutcome.Fail(e.Message); }
         catch (ConnectorRefused e) { return ConnectorOutcome.Fail(e.Message); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return ConnectorOutcome.Fail("مهلت پاسخ سرویس به پایان رسید."); }
-        catch (HttpRequestException e) { return ConnectorOutcome.Fail("ارتباط با سرویس برقرار نشد: " + e.Message); }
+        catch (HttpRequestException e) { return ConnectorOutcome.Fail("ارتباط با سرویس برقرار نشد: " + (Raval.Core.Security.OutboundGuard.RefusalIn(e) ?? e.Message)); }
+        catch (Raval.Core.Security.OutboundRefusedException e) { return ConnectorOutcome.Fail(e.Message); }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             // SMTP/socket errors, bad addresses, AI gateway failures …: a failed call the engine retries and then turns into
@@ -378,7 +379,14 @@ public sealed class ExternalConnectors(ExpressionEngine expressions, SettingsSer
         var body = Templates.Render(c["body"].S(), call.Vars, expressions, c["html"].B() ? TemplateMode.Xml : TemplateMode.Text);
         msg.Body = new TextPart(c["html"].B() ? "html" : "plain") { Text = body };
         using var smtp = new SmtpClient { Timeout = 30_000 };
-        await smtp.ConnectAsync(n.SmtpHost, n.SmtpPort, n.SmtpSsl ? SecureSocketOptions.SslOnConnect : SecureSocketOptions.StartTlsWhenAvailable, ct);
+        // connected by OutboundGuard (never this server's loopback or a link-local address unless raval.json allows it)
+        var socket = await guard.Connect(n.SmtpHost!.Trim(), n.SmtpPort, ct);
+        try { await smtp.ConnectAsync(socket, n.SmtpHost.Trim(), n.SmtpPort, n.SmtpSsl ? SecureSocketOptions.SslOnConnect : SecureSocketOptions.StartTlsWhenAvailable, ct); }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
         if (!string.IsNullOrWhiteSpace(n.SmtpUser)) await smtp.AuthenticateAsync(n.SmtpUser, n.SmtpPassword ?? "", ct);
         await smtp.SendAsync(new MailKit.SendRequest(msg), ct);
         await smtp.DisconnectAsync(true, ct);

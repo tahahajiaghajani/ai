@@ -18,6 +18,7 @@ public sealed class RavalOptions
     public PathsOptions Paths { get; set; } = new();
     public ResourceOptions Resources { get; set; } = new();
     public StorageOptions Storage { get; set; } = new();
+    public OutboundOptions Outbound { get; set; } = new();
 
     [JsonIgnore] public string ConfigFile { get; set; } = "";
 
@@ -98,6 +99,19 @@ public sealed class PathsOptions
     public string? Logs { get; set; }
     public string? Models { get; set; }
     public string? Temp { get; set; }
+}
+
+/// <summary>Where the calls to the hosts the database names may go besides other machines (<c>OutboundGuard</c>).</summary>
+public sealed class OutboundOptions
+{
+    /// <summary>
+    /// Addresses of this server or link-local ones (loopback, 169.254.x.x, fe80::…) that the hosts the settings and rows of
+    /// the database name — process connections and connectors, webhooks, AI endpoints, the SMS gateway, SMTP, the
+    /// directory — may still reach: each an address, or an address and port ("127.0.0.1:25", "[::1]:11434"). A relay or a
+    /// model server on this machine is the operator's to open here, never a value of the database's, which a restored file
+    /// or an administrator in the browser writes. Empty: none (the bundled AI runtime is the server's own and needs none).
+    /// </summary>
+    public List<string> AllowLocal { get; set; } = [];
 }
 
 /// <summary>The attachment store's machine configuration.</summary>
