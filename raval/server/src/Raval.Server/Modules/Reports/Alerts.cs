@@ -594,22 +594,28 @@ public sealed class AlertCheckJob(Db db, ReportStore reports, AlertStore alerts,
             returning s.firing and s.last_fired_at = now()
             """, new { alert = a.Id, user = userId, firing = outcome.Holds, value = outcome.Value, cooldown = a.CooldownMinutes }, ct)) == true;
 
-    /// <summary>Keeps the check's outcome; a scheduled check queues the next one — unless the alert was changed (or turned off)
-    /// while it ran: its change queued its own.</summary>
+    /// <summary>Keeps the check's outcome — only while the alert is the one it checked: one changed while it ran (edited, its
+    /// measure moved or gone with the report's change, turned off) keeps what its change wrote (<see cref="AlertStore.Realign"/>
+    /// turns one off with the reason), and its next check tells. A scheduled check queues the next one — unless the alert was
+    /// turned off or given another time while it ran: its change queued its own.</summary>
     private async Task<JobOutcome> Finish(AlertRow a, string status, string? error, bool scheduled, CancellationToken ct, JsonObject? result = null)
     {
         var next = scheduled || a.NextCheckAt is null ? DateTime.UtcNow.AddMinutes(a.EveryMinutes) : a.NextCheckAt.Value;
         await db.Tx(async (c, tx) =>
         {
-            var now = await c.QuerySingleOrDefaultAsync<(bool Enabled, DateTime? NextCheckAt)>(tx.Cmd(
-                "select enabled, next_check_at from rpt.alerts where id = @id for update", new { id = a.Id }, ct));
+            var now = await c.QuerySingleOrDefaultAsync<(bool Enabled, DateTime? NextCheckAt, DateTime UpdatedAt)>(tx.Cmd(
+                "select enabled, next_check_at, updated_at from rpt.alerts where id = @id for update", new { id = a.Id }, ct));
+            // every change of an alert stamps updated_at (a report's deletion only turns its alerts off)
+            var checkedIt = now.Enabled && now.UpdatedAt == a.UpdatedAt;
             var same = now.Enabled && (now.NextCheckAt is null ? a.NextCheckAt is null
                 : a.NextCheckAt is { } was && Math.Abs((now.NextCheckAt.Value - was).TotalSeconds) < 1);
             await c.ExecuteAsync(tx.Cmd("""
-                update rpt.alerts set last_checked_at = now(), last_status = @status, last_error = @error,
+                update rpt.alerts set last_checked_at = case when @checkedIt then now() else last_checked_at end,
+                  last_status = case when @checkedIt then @status else last_status end,
+                  last_error = case when @checkedIt then @error else last_error end,
                   next_check_at = case when @same then @next else next_check_at end
                 where id = @id
-                """, new { id = a.Id, status, error, same, next }, ct));
+                """, new { id = a.Id, status, error, checkedIt, same, next }, ct));
             if (scheduled && same) await alerts.Enqueue(a.Id, next, tx, ct);
         }, ct);
         return JobOutcome.Done(result ?? new JsonObject { ["status"] = status });
