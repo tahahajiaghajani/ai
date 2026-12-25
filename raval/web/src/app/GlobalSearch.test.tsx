@@ -159,6 +159,28 @@ describe("GlobalSearch", () => {
     expect(calls.filter((c) => c.path === "/search")).toEqual([]);
   });
 
+  it("finds a case and its record by the one number they share", async () => {
+    // the record a case made carries the case's number (RecordStore.NumberFor): both answer to it, and both show it
+    const shared: SearchAnswer = {
+      q: "RK-1405-0005",
+      groups: [
+        { kind: "records", label: "رکوردها", more: false, timedOut: false,
+          items: [{ id: "r5", link: "/forms/f9/records/r5", exact: true, number: "RK-1405-0005", title: "تأخیر تأمین‌کننده", formTitle: "ثبت ریسک", workspaceName: "دفتر مدیریت پروژه" }] },
+        { kind: "cases", label: "پرونده‌ها", more: false, timedOut: false,
+          items: [{ id: "i5", link: "/instances/i5", exact: true, number: "RK-1405-0005", title: "تأخیر تأمین‌کننده", processName: "ثبت ریسک" }] },
+      ],
+    };
+    fakeApi({ "GET /search": () => shared });
+    page = await renderRoutes(shell, "/");
+    await act(async () => { input().focus(); });
+    await act(async () => typeInto(input(), "RK-1405-0005"));
+    await waitFor(() => optionTexts().length === 2, "the record and the case");
+    expect(groupTexts()).toEqual(["رکوردها", "پرونده‌ها"]);
+    expect([...document.querySelectorAll(".ant-select-item-option .ltr")].map((n) => n.textContent)).toEqual(["RK-1405-0005", "RK-1405-0005"]);
+    await key(input(), { key: "Enter", code: "Enter", keyCode: 13 });
+    await waitFor(() => where() === "/forms/f9/records/r5", "the record page");
+  });
+
   it("says when nothing is found", async () => {
     fakeApi({ "GET /search": () => ({ q: "هیچ", groups: answer.groups.map((g) => ({ ...g, items: [], more: false, timedOut: false })) }) });
     page = await renderRoutes(shell, "/");

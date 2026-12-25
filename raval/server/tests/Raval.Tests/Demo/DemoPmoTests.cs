@@ -204,6 +204,16 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
             probability = 5, impact = 5,
         });
         Assert.StartsWith("RK-", c.Number);
+        // the risk register lists the case's record under the case's number, as every seeded risk (docs/DEMO_FA.md)
+        var db = S.App.Database.Db;
+        Assert.Equal(c.Number, await db.Scalar<string>("select r.number from bpm.instances i join forms.records r on r.id = i.record_id where i.id = @id", new { id = c.Id }));
+        var (risks, apart) = await db.One<(long, long)>("""
+            select count(*), count(*) filter (where r.number is distinct from i.number)
+            from bpm.instances i join bpm.processes p on p.id = i.process_id join forms.records r on r.id = i.record_id
+            where p.key = @key
+            """, new { key = DemoPmo.RiskKey });
+        Assert.True(risks > 1, $"{risks} risk cases with a record");
+        Assert.Equal(0L, apart);
         Assert.Equal("ریسک: کندی پاسخ سرویس استعلام شبا", (await S.CasePage(c))["instance"]!["title"]!.GetValue<string>());
         // the project's manager comes with the project and assesses it
         var vars = await S.Variables(c);

@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Button, Card, Col, InputNumber, Radio, Row, Select, Switch } from "antd";
 import { DeleteOutlined, PlusOutlined } from "@ant-design/icons";
 import { faNum } from "@/lib/persian";
-import { AssignmentEditor, DurationInput, Field, LazyInput } from "./editors";
+import { AssignmentEditor, DurationInput, Field, LazyInput, type PersonVariable } from "./editors";
 
 export type DueSource = "none" | "fixed" | "expression" | "decision";
 
@@ -126,7 +126,7 @@ export const escalationOn = (e: Record<string, any>): string => (ESCALATION_ON.s
 export const escalationLabel = (e: Record<string, any>, i: number): string => (typeof e.label === "string" && e.label.trim() ? e.label.trim() : `سطح ${faNum(i + 1)}`);
 
 /** The escalation levels of a step: when each fires, whether it notifies or hands the task over, and to whom. */
-export function EscalationsEditor({ value, onChange, roles, unitKinds, userTasks, skills, hasDue }: {
+export function EscalationsEditor({ value, onChange, roles, unitKinds, userTasks, skills, hasDue, personVariables }: {
   value?: Record<string, any>[] | null;
   onChange: (v: Record<string, any>[]) => void;
   roles: { id: string; name: string }[];
@@ -134,6 +134,7 @@ export function EscalationsEditor({ value, onChange, roles, unitKinds, userTasks
   userTasks: { id: string; name: string }[];
   skills?: { id: string; name: string; category?: string | null }[];
   hasDue: boolean;
+  personVariables?: PersonVariable[];
 }) {
   const rows = value ?? [];
   const set = (i: number, patch: Record<string, any>) => onChange(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
@@ -184,7 +185,8 @@ export function EscalationsEditor({ value, onChange, roles, unitKinds, userTasks
                 options={[{ value: "notify", label: "اعلان" }, { value: "reassign", label: "سپردن کار" }]} />
             </Field>
             <Field label={e.action === "reassign" ? "سپردن به" : "اعلان به"} help="خالی: مدیر کسی که کار را در دست دارد">
-              <AssignmentEditor value={e.to} onChange={(to) => set(i, { to })} roles={roles} unitKinds={unitKinds} userTasks={userTasks} skills={skills} allowNone />
+              <AssignmentEditor value={e.to} onChange={(to) => set(i, { to })} roles={roles} unitKinds={unitKinds} userTasks={userTasks} skills={skills} allowNone
+                personVariables={personVariables} />
             </Field>
           </Card>
         );

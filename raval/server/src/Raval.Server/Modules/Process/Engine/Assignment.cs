@@ -10,7 +10,10 @@ using Raval.Modules.Bpm.Model;
 namespace Raval.Modules.Bpm.Engine;
 
 /// <summary>Who a task goes to: one assignee, or candidates who claim it (users, groups, units, roles in units).</summary>
-public sealed record AssignmentResult(Guid? Assignee, Guid[] Users, Guid[] Groups, Guid[] Units, JsonArray Roles, Guid? DelegatedFrom = null, string? Note = null)
+/// <param name="Subjects">The people the step is about when its manager rule must not land on them (<c>skipSubject</c>):
+/// neither the maker-checker's move nor a delegation hands the step to one of them.</param>
+public sealed record AssignmentResult(Guid? Assignee, Guid[] Users, Guid[] Groups, Guid[] Units, JsonArray Roles, Guid? DelegatedFrom = null, string? Note = null,
+    Guid[]? Subjects = null)
 {
     public static AssignmentResult To(Guid user, string? note = null) => new(user, [], [], [], [], null, note);
     public bool Empty => Assignee is null && Users.Length == 0 && Groups.Length == 0 && Units.Length == 0 && Roles.Count == 0;
@@ -37,13 +40,15 @@ public sealed class AssignmentContext
 /// Assignment rules of user tasks: user, candidates (users/groups/units — with their sub-units on request — and roles),
 /// initiator, a role in a unit («رئیس شعبهٔ پرونده»: the unit from the initiator, a case variable or expression, or a
 /// fixed unit, or the nearest unit of a kind above it), the initiator's manager, the manager of the previous performer,
-/// the manager chain N levels up, a unit's manager (the unit found the same ways), an expression or a variable naming
-/// people, groups, units or roles, the lane's rule, round-robin, least-loaded, skill-based («کارشناس با مهارت تحلیل
-/// اعتبار در سطح ۳ به بالا») and "same as step X". Round-robin, least-loaded and skill rules pick among the people who are
-/// available: not away (an active out-of-office delegation), on duty now (their own working days and hours, else the
-/// organisation's) and under their capacity — each filter only when it leaves someone; least-loaded weighs open tasks by
-/// priority and due date. Out-of-office delegations (iam.delegations) are honoured and the maker-checker rule moves an
-/// approval away from an excluded person to their manager.
+/// the manager of a person a variable names, the manager chain N levels up, a unit's manager (the unit found the same
+/// ways), an expression or a variable naming people, groups, units or roles, the lane's rule, round-robin, least-loaded,
+/// skill-based («کارشناس با مهارت تحلیل اعتبار در سطح ۳ به بالا») and "same as step X". A manager rule with
+/// <c>skipSubject</c> never lands on the person the step is about (<see cref="Subjects"/>): it goes on to the manager
+/// above them. Round-robin, least-loaded and skill rules pick among the people who are available: not away (an active
+/// out-of-office delegation), on duty now (their own working days and hours, else the organisation's) and under their
+/// capacity — each filter only when it leaves someone; least-loaded weighs open tasks by priority and due date.
+/// Out-of-office delegations (iam.delegations) are honoured and the maker-checker rule moves an approval away from an
+/// excluded person to their manager.
 /// </summary>
 public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCalendar calendar)
 {
@@ -90,7 +95,17 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
             case "initiatorManager":
             {
                 var init = inst.InitiatorId ?? throw new EngineFault("این پرونده آغازگر ندارد.", "assignment");
-                return await ManagerOf(tx, init, ct) is { } m ? AssignmentResult.To(m) : throw new EngineFault("برای آغازگر مدیری تعریف نشده است.", "assignment");
+                return await ManagerOf(tx, init, ct) is { } m ? await NotTheSubject(ctx, rule, m, ct) : throw new EngineFault("برای آغازگر مدیری تعریف نشده است.", "assignment");
+            }
+            case "personManager":
+            {
+                var name = rule["variable"].S()?.Trim();
+                if (string.IsNullOrEmpty(name)) throw new EngineFault("متغیری که شخص را نام می‌برد در قاعدهٔ تخصیص مشخص نیست.", "assignment");
+                var people = await People(tx, JsonExt.Path(ctx.Vars, name), ct);
+                if (people.Count == 0) throw new EngineFault($"متغیر «{name}» شخصی را نام نمی‌برد.", "assignment");
+                if (people.Count > 1) throw new EngineFault($"متغیر «{name}» بیش از یک شخص را نام می‌برد؛ معلوم نیست مدیرِ کدام کار را بگیرد.", "assignment");
+                return await ManagerOf(tx, people[0], ct) is { } m ? await NotTheSubject(ctx, rule, m, ct)
+                    : throw new EngineFault($"برای شخصی که متغیر «{name}» نام می‌برد مدیری تعریف نشده است.", "assignment");
             }
             case "previousAssigneeManager":
             {
@@ -101,7 +116,7 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
                     """, new { i = inst.Id, n = node.Id }, ct));
                 prev ??= inst.InitiatorId;
                 if (prev is null) throw new EngineFault("مرحلهٔ پیشین انجام‌دهنده ندارد.", "assignment");
-                return await ManagerOf(tx, prev.Value, ct) is { } m ? AssignmentResult.To(m) : throw new EngineFault("برای انجام‌دهندهٔ مرحلهٔ پیشین مدیری تعریف نشده است.", "assignment");
+                return await ManagerOf(tx, prev.Value, ct) is { } m ? await NotTheSubject(ctx, rule, m, ct) : throw new EngineFault("برای انجام‌دهندهٔ مرحلهٔ پیشین مدیری تعریف نشده است.", "assignment");
             }
             case "managerChain":
             {
@@ -109,7 +124,7 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
                 var current = inst.InitiatorId ?? throw new EngineFault("این پرونده آغازگر ندارد.", "assignment");
                 for (var i = 0; i < levels; i++)
                     current = await ManagerOf(tx, current, ct) ?? throw new EngineFault($"زنجیرهٔ مدیران آغازگر به {levels} سطح نمی‌رسد.", "assignment");
-                return AssignmentResult.To(current);
+                return await NotTheSubject(ctx, rule, current, ct);
             }
             case "unitManager":
             {
@@ -118,11 +133,15 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
                 if (rule["unitKind"].S() is { } unitKind)
                     unit = (await Chain(tx, unit.Id, ct)).FirstOrDefault(u => u.Kind == unitKind) is { Name: not null } k ? k
                         : throw new EngineFault($"«{unit.Name}» و واحدهای بالاتر آن واحدی از نوع «{unitKind}» ندارند.", "assignment");
-                var m = await c.ExecuteScalarAsync<Guid?>(tx.Cmd("""
-                    select ou.manager_id from iam.org_units ou join iam.users u on u.id = ou.manager_id
-                    where ou.id = @unit and u.status = 'active' and u.deleted_at is null
-                    """, new { unit = unit.Id }, ct));
-                return m is { } mm ? AssignmentResult.To(mm) : throw new EngineFault($"برای واحد «{unit.Name}» مدیری تعریف نشده است.", "assignment");
+                var head = await HeadOf(tx, unit.Id, ct) ?? throw new EngineFault($"برای واحد «{unit.Name}» مدیری تعریف نشده است.", "assignment");
+                var subjects = await Subjects(ctx, rule, ct);
+                if (!subjects.Contains(head)) return AssignmentResult.To(head) with { Subjects = Listed(subjects) };
+                // the unit's head is the person the step is about: the head of the nearest unit above it who is someone
+                // else (units above without a head are passed, as a person's manager is found)
+                foreach (var above in (await Chain(tx, unit.Id, ct)).Skip(1))
+                    if (await HeadOf(tx, above.Id, ct) is { } h && !subjects.Contains(h))
+                        return AssignmentResult.To(h, AboveSubjectNote) with { Subjects = Listed(subjects) };
+                throw new EngineFault($"رئیس واحد «{unit.Name}» خودِ {await NameOf(tx, head, ct)} است که این مرحله دربارهٔ اوست و بالاتر از این واحد رئیس دیگری نیست.", "assignment");
             }
             case "initiatorRole":
                 return await RoleInUnit(ctx, rule, "initiator", ct);
@@ -172,6 +191,83 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
     }
 
     private static bool Excluded(AssignmentContext ctx, Guid user) => ctx.Approval && ctx.MakerChecker && ctx.Excluded.Contains(user);
+
+    // ------------------------------------------------------------------------------------------ the person the step is about
+    /// <summary>The note on a step a manager rule found above the person it is about.</summary>
+    public const string AboveSubjectNote = "مدیرِ یافته‌شده خودِ شخصی بود که این مرحله دربارهٔ اوست؛ به مدیر بالاتر سپرده شد.";
+
+    /// <summary>
+    /// Whom a manager rule must not land on (<c>skipSubject</c>): the people the person variable <c>subjectVariable</c>
+    /// names (a picker's value, an id or a username, or a list of them — none when it is empty: then nobody is skipped),
+    /// else the case's initiator. Without <c>skipSubject</c>, nobody.
+    /// </summary>
+    private static async Task<HashSet<Guid>> Subjects(AssignmentContext ctx, JsonObject rule, CancellationToken ct)
+    {
+        if (!rule["skipSubject"].B()) return [];
+        var name = rule["subjectVariable"].S()?.Trim();
+        if (string.IsNullOrEmpty(name)) return ctx.Instance.InitiatorId is { } initiator ? [initiator] : [];
+        return [.. await People(ctx.Tx, JsonExt.Path(ctx.Vars, name), ct)];
+    }
+
+    private static Guid[]? Listed(HashSet<Guid> subjects) => subjects.Count == 0 ? null : [.. subjects];
+
+    /// <summary>The manager a person-based rule found, or — when that is the person the step is about — the manager above
+    /// them (<see cref="ManagerOf"/>), climbing while it is still one of them; nobody left is an assignment incident.</summary>
+    private static async Task<AssignmentResult> NotTheSubject(AssignmentContext ctx, JsonObject rule, Guid manager, CancellationToken ct)
+    {
+        var subjects = await Subjects(ctx, rule, ct);
+        if (!subjects.Contains(manager)) return AssignmentResult.To(manager) with { Subjects = Listed(subjects) };
+        var current = manager;
+        for (var i = 0; i < 20; i++)
+        {
+            if (await ManagerOf(ctx.Tx, current, ct) is not { } above) break;
+            if (!subjects.Contains(above)) return AssignmentResult.To(above, AboveSubjectNote) with { Subjects = Listed(subjects) };
+            current = above;
+        }
+        throw new EngineFault($"مدیرِ یافته‌شده خودِ {await NameOf(ctx.Tx, manager, ct)} است که این مرحله دربارهٔ اوست و مدیر بالاتری برای او تعریف نشده است.", "assignment");
+    }
+
+    /// <summary>The unit's head when they are active.</summary>
+    private static async Task<Guid?> HeadOf(NpgsqlTransaction tx, Guid unitId, CancellationToken ct) =>
+        await tx.Connection!.ExecuteScalarAsync<Guid?>(tx.Cmd("""
+            select ou.manager_id from iam.org_units ou join iam.users u on u.id = ou.manager_id
+            where ou.id = @unitId and ou.deleted_at is null and u.status = 'active' and u.deleted_at is null
+            """, new { unitId }, ct));
+
+    private static async Task<string> NameOf(NpgsqlTransaction tx, Guid userId, CancellationToken ct) =>
+        $"«{await tx.Connection!.ExecuteScalarAsync<string?>(tx.Cmd("select display_name from iam.users where id = @userId", new { userId }, ct)) ?? userId.ToString()}»";
+
+    /// <summary>The people a value names — a picker's {type: "user", id}, {id}, {username}, an id, a username or
+    /// «user:…», or a list of them — whatever their status: a person who has left is still the one their clearance is
+    /// about, and still has a manager.</summary>
+    private static async Task<List<Guid>> People(NpgsqlTransaction tx, JsonNode? v, CancellationToken ct)
+    {
+        var ids = new List<Guid>();
+        var names = new List<string>();
+        void Text(string? s)
+        {
+            s = s?.Trim();
+            if (s is not null && s.StartsWith("user:", StringComparison.OrdinalIgnoreCase)) s = s[5..].Trim();
+            if (string.IsNullOrEmpty(s)) return;
+            if (Guid.TryParse(s, out var g)) ids.Add(g);
+            else names.Add(s);
+        }
+        void Add(JsonNode? x)
+        {
+            switch (x)
+            {
+                case JsonArray a: foreach (var i in a) Add(i); break;
+                case JsonObject o when o["type"].S() is { } type && type != "user": break;
+                case JsonObject o: Text((o["id"] ?? o["username"]).S()); break;
+                case JsonValue: Text(x.S()); break;
+            }
+        }
+        Add(v);
+        if (ids.Count + names.Count == 0) return [];
+        return (await tx.Connection!.QueryAsync<Guid>(tx.Cmd("""
+            select id from iam.users where (id = any(@ids) or username = any(@names::citext[])) and deleted_at is null order by id
+            """, new { ids = ids.ToArray(), names = names.ToArray() }, ct))).Distinct().ToList();
+    }
 
     // ------------------------------------------------------------------------------------------ units
     /// <summary>A unit (not deleted) with its name and kind.</summary>
@@ -598,11 +694,14 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
     {
         if (r.Assignee is not { } assignee) return r;
         string? note = r.Note;
-        // maker-checker: an excluded person never gets an approval step; it goes one level up
+        // the person the step is about (a manager rule with skipSubject) gets it neither way
+        var subjects = r.Subjects ?? [];
+        // maker-checker: an excluded person never gets an approval step; it goes one level up (past the person it is about)
         if (ctx.Approval && ctx.MakerChecker && ctx.Excluded.Contains(assignee))
         {
             var manager = await ManagerOf(ctx.Tx, assignee, ct);
-            if (manager is { } m && !ctx.Excluded.Contains(m))
+            for (var i = 0; i < 20 && manager is { } s && subjects.Contains(s); i++) manager = await ManagerOf(ctx.Tx, s, ct);
+            if (manager is { } m && !ctx.Excluded.Contains(m) && !subjects.Contains(m))
             {
                 assignee = m;
                 note = "به دلیل اصل چهار چشم به مدیر بالاتر سپرده شد.";
@@ -610,7 +709,7 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
         }
         // out-of-office delegation
         var (to, from) = await Delegate(ctx.Tx, assignee, ctx.Process, ct);
-        if (to != assignee && !(ctx.Approval && ctx.MakerChecker && ctx.Excluded.Contains(to)))
+        if (to != assignee && !(ctx.Approval && ctx.MakerChecker && ctx.Excluded.Contains(to)) && !subjects.Contains(to))
             return r with { Assignee = to, DelegatedFrom = from, Note = note ?? "به جانشین سپرده شد." };
         return r with { Assignee = assignee, Note = note };
     }

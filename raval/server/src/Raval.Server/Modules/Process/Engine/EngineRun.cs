@@ -912,11 +912,12 @@ public sealed partial class EngineRun
     // ====================================================================================== instances
     /// <param name="unattended">An event's start (<see cref="StartInput.Unattended"/>): a case deadline that cannot be read
     /// does not refuse it — the case starts with the fixed duration (or no deadline) and an incident naming the problem.</param>
+    /// <param name="number">the case's number, taken already (its start form's record took it); none: the next</param>
     public async Task<InstanceState> CreateInstance(ProcessRow p, Guid versionId, ProcessModel model, Guid? initiator, JsonObject vars, string? businessKey,
-        InstanceState? parent, TokenRow? parentToken, Guid? recordId, Guid? startedBy, Guid? instanceId = null, bool unattended = false)
+        InstanceState? parent, TokenRow? parentToken, Guid? recordId, Guid? startedBy, Guid? instanceId = null, bool unattended = false, string? number = null)
     {
         var id = instanceId ?? Uuid7.New();
-        var number = await ProcessEngine.NextNumber(Tx, p, model, Now, Ct);
+        number ??= await ProcessEngine.NextNumber(Tx, p, model, Now, Ct);
         Guid? unit = initiator is { } u ? await C.ExecuteScalarAsync<Guid?>(Tx.Cmd("select org_unit_id from iam.users where id = @u", new { u }, Ct)) : null;
         var row = new InstanceRow
         {

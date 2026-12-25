@@ -250,18 +250,23 @@ public sealed partial class ProcessEngine(
             await WorkspaceGuard.RequireWritable(run.Tx, p.WorkspaceId, ct);
             Guid? recordId = null;
             var vars = new JsonObject();
+            // the record of the start form takes the case's number, so that people see one number for both: the store asks for
+            // it once it holds the form's numbering (as before, the form's lock before the process's counter) and for the next
+            // while the form has a record with the one offered; the case keeps the last
+            string? number = null;
+            async Task<string?> CaseNumber() => number = await NextNumber(run.Tx, p, model, run.Now, ct);
             if (startForm is { } def && Forms is { } forms)
             {
                 var fields = forms.Fields(def.Schema);
                 var states = EffectiveStates(start.Obj("fieldStates"), start.Str("defaultFieldState"), fields);
                 var saved = await forms.Save(run.Tx, who, def.Id, def.Version, null, Writable(data, fields, states),
-                    new RecordSaveOptions(states, "submitted", instanceId, SkipPermissionCheck: true, Inquiries: inquiries), ct);
+                    new RecordSaveOptions(states, "submitted", instanceId, SkipPermissionCheck: true, Inquiries: inquiries, CaseNumber: CaseNumber), ct);
                 recordId = saved.RecordId;
                 foreach (var (k, v) in saved.Data) vars[k] = v?.DeepClone();
             }
             else foreach (var (k, v) in formKey is null ? data : Filter(data, start.Obj("fieldStates"), start.Str("defaultFieldState"), out _)) vars[k] = v?.DeepClone();
             var inst = await run.CreateInstance(p, versionId, model, userId, vars, string.IsNullOrWhiteSpace(input.BusinessKey) ? null : input.BusinessKey.Trim(),
-                null, null, recordId, userId, instanceId, input.Unattended);
+                null, null, recordId, userId, instanceId, input.Unattended, number);
             inst.Row.CaseFormKey = formKey;
             run.Enter(inst, run.NewToken(inst, start.Id, null));
             if (input.DraftId is { } draft && userId is { } me)
@@ -445,8 +450,21 @@ public sealed partial class ProcessEngine(
             var fields = forms.Fields(def.Schema);
             var states = EffectiveStates(task.FieldStates, defaultState, fields);
             data = await Unmasked(forms, who, def, target, inst, fields, data, ct);
+            // the case's record made at a step takes the case's number — offered once: a case already started keeps its own,
+            // and its record takes the form's number when the form has a record with the case's
+            Func<Task<string?>>? caseNumber = null;
+            if (mode == "case" && inst.Row.RecordId is null)
+            {
+                var offer = inst.Row.Number;
+                caseNumber = () =>
+                {
+                    var once = offer;
+                    offer = null;
+                    return Task.FromResult(once);
+                };
+            }
             var saved = await forms.Save(run.Tx, who, formId, def.Version, target, Writable(data, fields, states),
-                new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true, Inquiries: inquiries), ct);
+                new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true, Inquiries: inquiries, CaseNumber: caseNumber), ct);
             if (mode == "case" && inst.Row.RecordId is null)
             {
                 inst.Row.RecordId = saved.RecordId;
