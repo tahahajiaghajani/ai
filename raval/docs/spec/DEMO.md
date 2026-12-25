@@ -628,7 +628,9 @@ accents.
 2. Build the host against them (`ServerHost.Build`, AI off, listening only on loopback or not at all), migrate and seed,
    and start the job workers.
 3. Run `DemoSeeder.Run`, then wait until the queue is idle: document ingestion and notifications.
-4. Stop. Empty the audit tables with the guard disabled: a demo needs no audit history.
+4. Stop. Empty the audit tables with the guard disabled: a demo needs no audit history. Drop the changes still waiting
+   for their watchers' digest (`forms.watch_events`): sent at the package's first start, a digest of changes made days
+   before the build would read in the bell as news of that moment.
 5. Write the package with `BackupPackage.Write(kind: "demo")`, then drop the database and the temp dir.
 
 It never touches the live database.

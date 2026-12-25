@@ -249,7 +249,9 @@ internal static class DemoPackageCommand
     /// <summary>
     /// The temporary server's history, which the demo does not need: the audit tables (append-only for the application:
     /// their guards are disabled around the deletion, as a migration that rewrites audit rows does), finished and
-    /// recurring jobs, sessions, the health alerts it raised for itself and their notices, and backups (none run).
+    /// recurring jobs, sessions, the health alerts it raised for itself and their notices, and backups (none run) — and the
+    /// changes still waiting for their watchers' digest: they happened days before the build, and a digest sent at the
+    /// package's first start would read in the bell as news of that moment.
     /// What the people did — cases, records, comments, notifications — stays.
     /// </summary>
     internal static async Task Clean(NpgsqlConnection c, CancellationToken ct)
@@ -273,6 +275,7 @@ internal static class DemoPackageCommand
             delete from core.notifications where kind = 'system.alert';
             delete from core.health_alerts;
             delete from core.backups;
+            delete from forms.watch_events;
             """, transaction: tx, cancellationToken: ct));
         await tx.CommitAsync(ct);
     }

@@ -109,6 +109,8 @@ public class DemoPackageTests
             Assert.Equal(0, await Scalar<long>("select count(*) from iam.sessions"));
             Assert.Equal(0, await Scalar<long>("select count(*) from core.jobs where status <> 'queued' or dedupe_key like 'recurring:%'"));
             Assert.Equal(0, await Scalar<long>("select count(*) from core.health_alerts"));
+            // no change of the seeding waits for its watchers' digest, which the first start would send as news of the moment
+            Assert.Equal(0, await Scalar<long>("select count(*) from forms.watch_events"));
             // the documents were indexed before the package was written, and the people's notifications made
             Assert.Equal(0, await Scalar<long>("select count(*) from docs.document_versions where index_status <> 'indexed'"));
             Assert.True(await Scalar<long>("select count(*) from docs.chunks") > 0);
