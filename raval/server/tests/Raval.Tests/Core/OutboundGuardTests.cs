@@ -1,9 +1,11 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Raval.Core.Security;
+using Raval.Core.Settings;
 using Raval.Modules.Ai;
 using Raval.Modules.Automation;
 using Raval.Modules.Identity.Directory;
@@ -181,8 +183,44 @@ public class OutboundGuardTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(0, directory.Connections);
     }
 
+    /// <summary>A process's email step sends through the notification settings' SMTP server, connected by the guard too.</summary>
+    [DbFact]
+    public async Task The_email_step_of_a_process_reaches_no_local_address_unless_raval_json_names_it()
+    {
+        await using var smtp = new FakeSmtpServer();
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var before = await settings.Get<NotificationSettings>();
+        await settings.Update<NotificationSettings>(s =>
+        {
+            s.EmailEnabled = true;
+            s.SmtpHost = "127.0.0.1";
+            s.SmtpPort = smtp.Port;
+            s.SmtpSsl = false;
+            s.FromAddress = "raval@bank.local";
+        }, null);
+        try
+        {
+            var call = new ConnectorCall(new JsonObject { ["type"] = "email", ["to"] = "someone@bank.local", ["subject"] = "آزمون", ["body"] = "متن" },
+                new Dictionary<string, JsonNode?>(), Guid.NewGuid(), "mail", "ارسال ایمیل", null, new HashSet<string>());
+            ExternalConnectors With(OutboundGuard guard) => ActivatorUtilities.CreateInstance<ExternalConnectors>(app.Services, guard);
+
+            var refused = await With(new OutboundGuard([])).Execute(call, CancellationToken.None);
+            Assert.False(refused.Success);
+            Assert.Contains("outbound.allowLocal", refused.ErrorMessage);
+            Assert.Empty(smtp.Messages);
+
+            var sent = await With(new OutboundGuard([$"127.0.0.1:{smtp.Port}"])).Execute(call, CancellationToken.None);
+            Assert.True(sent.Success, sent.ErrorMessage);
+            Assert.Single(smtp.Messages);
+        }
+        finally
+        {
+            await settings.Set(before, null);
+        }
+    }
+
     /// <summary>Every client the server calls a host the database names with is guarded; only the bundled runtime's is not.</summary>
-    [Fact]
+    [DbFact]
     public void Every_client_of_a_host_the_database_names_is_guarded()
     {
         var factory = app.Services.GetRequiredService<IHttpMessageHandlerFactory>();
