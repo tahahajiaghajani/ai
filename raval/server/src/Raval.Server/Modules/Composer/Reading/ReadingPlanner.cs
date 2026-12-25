@@ -52,6 +52,7 @@ internal sealed class ReadingPlanner
         Escalations();
         Redundant();
         Choices();
+        Halves();
         Amend();
         Renumber();
     }
@@ -91,6 +92,10 @@ internal sealed class ReadingPlanner
     }
 
     private string NextId() => "s" + ++_n;
+
+    /// <summary>«دربارهٔ شیء تصمیم می‌گیرد و تصمیم نهایی را می‌نویسد»: a decision that is written, which nothing is said to refuse.</summary>
+    private bool Decided(Passage p) => p.Clauses.Any(c => _reading.VerbNoun(c) == "تصمیم") && p.Labels.Any(l => ComposerText.Words(l.Label)[0] == "تصمیم" || ComposerText.Norm(l.Label).StartsWith("نتیجه تصمیم", StringComparison.Ordinal))
+        && !_reading.Passages.Any(q => q.Act == Act.Reject && q.Index > p.Index && (q.Everywhere || _reading.Passages.Where(x => x.Person && x.Index < q.Index).LastOrDefault() == p)) && !_reading.Passages.Any(q => q.When is { } w && w.Index > p.Clauses[^1].Index && _reading.Refused(w));
 
     /// <summary>«در صورت تأیید …» after an approval whose rejection ends or returns the case says nothing more: the case is there
     /// only when it was given.</summary>
@@ -247,6 +252,31 @@ internal sealed class ReadingPlanner
         }
     }
 
+    /// <summary>
+    /// «اصلاح اسناد تا ۵۰ میلیون را مدیر مستقیم و بالاتر از آن را مدیر مالی تأیید کند»: two steps one after another, one for what is not
+    /// the other's, are the branches of one decision.
+    /// </summary>
+    private void Halves()
+    {
+        for (var i = 0; i + 1 < Plan.Steps.Count; i++)
+        {
+            var (a, b) = (Plan.Steps[i], Plan.Steps[i + 1]);
+            if (a.Kind is not (StepKinds.Task or StepKinds.Approval) || b.Kind is not (StepKinds.Task or StepKinds.Approval) || a.OnlyIf is not { Field: { } f, Value: { } v } first || b.OnlyIf is not { Field: { } g, Value: { } w } second || !PlanParser.SameLabel(f, g)) continue;
+            if (!Compile.PersianAmount.TryParse(v, out var x) || !Compile.PersianAmount.TryParse(w, out var y) || x.Value != y.Value) continue;
+            if ((first.Op, second.Op) is not ((ConditionOps.Lte, ConditionOps.Gt) or (ConditionOps.Gt, ConditionOps.Lte) or (ConditionOps.Lt, ConditionOps.Gte) or (ConditionOps.Gte, ConditionOps.Lt) or (ConditionOps.Lt, ConditionOps.Gt) or (ConditionOps.Gt, ConditionOps.Lt))) continue;
+            var step = new PlanStep { Id = NextId(), Kind = StepKinds.Decision, Name = PlanParser.Short(f, 60) + "؟" };
+            // (the amount itself is with «not more than» when the text gives it to neither)
+            step.Branches.Add(new PlanBranch { When = first, Name = Limit(first), Steps = [a] });
+            step.Branches.Add(new PlanBranch { Otherwise = true, Name = Limit(second), Steps = [b] });
+            a.OnlyIf = b.OnlyIf = null;
+            Plan.Steps.RemoveRange(i, 2);
+            Plan.Steps.Insert(i, step);
+            if (_steps.FirstOrDefault(s => s.Step == a) is { } made) _steps.Insert(_steps.IndexOf(made), new ReadStep(step, made.Passage, null));
+        }
+
+        static string Limit(PlanCondition c) => PlanParser.Short((c.Op is ConditionOps.Gt ? "بیش از " : c.Op is ConditionOps.Gte ? "از " : c.Op is ConditionOps.Lt ? "کمتر از " : "تا ") + c.Value, 60) ?? "";
+    }
+
     /// <summary>The information a condition is about, a range («بیش از … تا …») included.</summary>
     private static string? Field(PlanCondition c) => c.Field ?? (c.All.Count > 0 && c.All.Select(x => x.Field).Distinct().ToList() is [{ } one] ? one : null);
 
@@ -301,7 +331,9 @@ internal sealed class ReadingPlanner
             var end = p.Who.FirstOrDefault(w => w.From > c.At[at])?.From ?? int.MaxValue;
             // «برای چک و سفته | به نامه نیازی نیست»
             var about = new Clause { At = [.. c.At.Skip(at).TakeWhile((i, k) => i < end && !(k > 1 && _reading.Text.Word(i) is "به" or "نیازی" or "لازم" or "را"))] };
-            if (ConditionReader.Read(_reading, about, _labels) is { OnOutcome: false, Fact: null } said) return said.Condition;
+            // (a question is meant only where its words are said: «فقط تو را به خدا …» asks nothing)
+            if (ConditionReader.Read(_reading, about, _labels) is { OnOutcome: false, Fact: null } said
+                && !(said.Condition is { Op: ConditionOps.IsTrue or ConditionOps.IsFalse, Field: { } asked } && _reading.Text.Covers(asked, about.At) < 0.3)) return said.Condition;
         }
         // «محصول تسهیلاتی را کمیته اعتباری تصویب می‌کند»: the choice as a quality of the thing
         foreach (var c in p.Clauses.Take(1))
@@ -334,6 +366,8 @@ internal sealed class ReadingPlanner
     {
         if (!when.OnOutcome) return Entered(when, step);
         var approval = LastApproval();
+        // «بررسی می‌کند و اگر ایراد داشت، پرونده بسته می‌شود»: whoever can say no decides
+        if (approval is null && when.Condition.Outcome == "reject" && _steps.LastOrDefault(s => s.Step.Kind == StepKinds.Task) is { } decides) { decides.Step.Kind = StepKinds.Approval; approval = decides.Step; }
         if (approval is null) return null;
         // after an approval the case only goes on when it was given; the condition says something only where a rejection goes on too
         if (when.Condition.Outcome == "reject") approval.OnReject = "continue";
@@ -399,6 +433,7 @@ internal sealed class ReadingPlanner
         var step = new PlanStep { Kind = StepKinds.Decision };
         var known = branches.FirstOrDefault(b => b.Condition is { Fact: null, OnOutcome: false })?.Condition?.Condition;
         var whens = branches.Select(b => b.Condition is null ? null
+            : b.Condition.OnOutcome ? Resolve(b.Condition, step)
             : b.Condition.Fact is not null && known is not null && PlanParser.Opposite(known) is { } turned ? turned : Entered(b.Condition, step)).ToList();
         // «اگر … نه» against a fact already asked: its opposite
         for (var i = 1; i < whens.Count; i++)
@@ -409,7 +444,7 @@ internal sealed class ReadingPlanner
             }
         step.Id = NextId();
         var field = whens.FirstOrDefault(w => w?.Field is not null)?.Field;
-        step.Name = field is null ? "تصمیم" : PlanParser.Short(field, 60) + "؟";
+        step.Name = field is not null ? PlanParser.Short(field, 60) + "؟" : whens.Any(w => w?.Outcome is not null) ? "نتیجهٔ تأیید" : "تصمیم";
         Plan.Steps.Add(step);
         Track(step, branches[0].Passages[0], null);
         for (var i = 0; i < branches.Count; i++)
@@ -496,7 +531,7 @@ internal sealed class ReadingPlanner
             if (actor.Kind == ActorKinds.SameAs) Same(actor, p);
             var step = new PlanStep
             {
-                Id = NextId(), Actor = actor, Kind = p.Act == Act.Approve ? StepKinds.Approval : StepKinds.Task,
+                Id = NextId(), Actor = actor, Kind = p.Act == Act.Approve && !Decided(p) ? StepKinds.Approval : StepKinds.Task,
                 Due = p.Dues.FirstOrDefault(d => d.Who.Kind == who.Actor.Kind && d.Who.Name == who.Actor.Name).Iso ?? p.Due ?? _reading.EachDue,
                 // (and «نظر» alone says nothing more than «نظر حقوقی»)
                 Fills = [.. p.Labels.Where(l => !ComposerText.Words(l.Label).Any(others.Contains) && !(ComposerText.Words(l.Label).Length == 1 && p.Labels.Any(x => x != l && ComposerText.Words(x.Label) is { Length: > 1 } w && w[0] == ComposerText.Norm(l.Label)))).Select(l => l.Label)],
@@ -591,7 +626,7 @@ internal sealed class ReadingPlanner
             while (before.Count > 0 && text.Word(before[^1]) is "با" or "هم" or "نیز" or "فقط" or "یکی" or "از" or "کارکنان") before.RemoveAt(before.Count - 1);
             if (before.Count is >= 1 and <= 6 && text.Word(before[0]) is not ("کار" or "ان" or "مسوولیت") && !before.Any(i => text.Word(i) is "که" or "را" || text.Tokens[i].Comma)) return Named(text.Raw(before), by);
         }
-        if (p.Act == Act.Approve)
+        if (p.Act == Act.Approve || Decided(p))
         {
             var noun = p.Clauses.Select(c => _reading.VerbNoun(c)).FirstOrDefault(n => n is "تصمیم" or "امضا");
             return PlanParser.Short((noun == "تصمیم" ? "تصمیم" : noun == "امضا" ? "امضای" : "تأیید") + (by.Length > 0 ? by : Object(p) is { } o ? " " + o : ""), 80)!;
@@ -752,7 +787,13 @@ internal sealed class ReadingPlanner
                 foreach (var s in p.Since is { } n ? all.TakeLast(n) : all) s.Step.OnReject = p.Back;
                 continue;
             }
-            var everywhere = p.Words.Concat(p.When?.At ?? []).Any(i => _reading.Text.Word(i) is "هر" or "همه" or "هرکدام");
+            // «اگر تأمین‌کننده در ردیف ۵ یا ۶ تصویب نشود»: those stages
+            if (_reading.Text.StagesAt([.. p.When?.At ?? [], .. p.Words]) is { Count: > 0 } rows && _steps.Where(s => s.Step.Kind is StepKinds.Approval or StepKinds.Task && s.Passage.Clauses.Any(c => rows.Contains(c.Stage))).ToList() is { Count: > 0 } there)
+            {
+                foreach (var s in there) { s.Step.Kind = StepKinds.Approval; s.Step.OnReject = p.Back; }
+                continue;
+            }
+            var everywhere = p.Words.Concat(p.When?.At ?? []).Any(i => _reading.Text.Word(i) is "هر" or "همه" or "هرکدام" or "تاییدکننده" || _reading.Text.Word(i) == "تایید" && _reading.Text.Word(i + 1) == "کننده");
             var before = _steps.Where(s => s.Passage.Index < p.Index && s.Passage.Person && s.Step.Kind is StepKinds.Approval or StepKinds.Task && (s.Step.Fills is not [_] || s.Passage.Words.Any(i => Lexicon.Review.Contains(_reading.Text.Word(i)))) || s.Passage.Index < p.Index && s.Step.Kind == StepKinds.Approval).ToList();
             // «… تطبیق می‌دهد و ساعت تأییدشده را می‌نویسد، اگر نخواند رد»: what was said in the same sentence
             if (_steps.LastOrDefault(s => s.Passage.Index < p.Index && s.Passage.Person && s.Step.Kind is StepKinds.Approval or StepKinds.Task && s.Passage.Clauses.Count > 0 && p.Clauses.Count > 0 && s.Passage.Clauses[^1].Sentence == p.Clauses[0].Sentence) is { } near && !before.Contains(near)) before.Add(near);
@@ -787,7 +828,7 @@ internal sealed class ReadingPlanner
             {
                 var skipped = ConditionReader.Read(_reading, p.When ?? clause, _labels);
                 if (!skipped.OnOutcome && ConditionReader.Not(skipped.Condition) is { } otherwise)
-                    foreach (var s in _steps.Where(s => s.Passage == of)) s.Step.OnlyIf = s.Step.OnlyIf is { } has ? new PlanCondition { All = [has, otherwise] } : otherwise;
+                    foreach (var s in _steps.Where(s => s.Passage == of && !Says(s.Step.OnlyIf, otherwise))) s.Step.OnlyIf = s.Step.OnlyIf is { } has ? new PlanCondition { All = [has, otherwise] } : otherwise;
                 continue;
             }
             var target = p.Who.Count > 0
@@ -801,6 +842,10 @@ internal sealed class ReadingPlanner
             if (said is { OnOutcome: false, Fact: null } && PlanParser.Opposite(said.Condition) is { } needed) target.Step.OnlyIf ??= needed;
         }
     }
+
+    /// <summary>A condition holds another already.</summary>
+    private static bool Says(PlanCondition? has, PlanCondition other) => has is not null && (has.All.Any(x => Says(x, other))
+        || has.Field is { } f && other.Field is { } g && PlanParser.SameLabel(f, g) && has.Op == other.Op && ComposerText.Norm(has.Value) == ComposerText.Norm(other.Value) && has.Values.Select(ComposerText.Norm).Order().SequenceEqual(other.Values.Select(ComposerText.Norm).Order()));
 
     private void Escalations()
     {

@@ -149,12 +149,15 @@ internal static class ConditionReader
     {
         double Score(SaidLabel l, List<int> at)
         {
-            var telling = ComposerText.Words(l.Label).Select(Lexicon.Read).Where(w => !Lexicon.Filler.Contains(w)).ToList();
+            var telling = ComposerText.Words(l.Was ?? l.Label).Select(Lexicon.Read).Where(w => !Lexicon.Filler.Contains(w)).ToList();
             if (telling.Count == 0) return 0;
             var have = at.Select(text.Word).Where(w => !Noise.Contains(w)).ToList();
             return (double)telling.Count(w => have.Any(h => ProcessText.SameWord(h, w))) / telling.Count;
         }
-        var best = labels.Select((l, i) => (l, i, s: Score(l, before))).Where(x => x.s > 0).OrderByDescending(x => x.s).ThenByDescending(x => x.i).FirstOrDefault();
+        // («اصلاح اسناد بالاتر از ۵۰ میلیون تومان» is not about «شرح اصلاح»; «بیش از ۲۰ درصد» about what is said in percent)
+        bool Fits(SaidLabel l) => l.Options.Count == 0 && !l.YesNo && !(money && LabelTypes.Of(l.Label) is "textarea" or "date" or "datetime" or "file" or "files" or "nationalCode" or "mobile" or "phone" or "orgUnit" or "email");
+        if (!money && labels.Where(l => l.Unit is { } u && after.Any(i => ProcessText.SameWord(text.Word(i), u))).ToList() is { Count: > 0 } measured && (measured.Count == 1 || before.All(i => Noise.Contains(text.Word(i))))) return measured[^1].Label;
+        var best = labels.Select((l, i) => (l, i, s: Fits(l) ? Score(l, before) : 0)).Where(x => x.s > 0).OrderByDescending(x => x.s).ThenByDescending(x => x.i).FirstOrDefault();
         var unit = labels.Select((l, i) => (l, i, s: Score(l, after))).Where(x => x.s >= 0.5).OrderByDescending(x => x.s).ThenByDescending(x => x.i).FirstOrDefault();
         // «تغییرات بالای ۳۰ نفر روز»: its unit names it better than «تغییر» does
         if (unit.l is not null && !money && (best.l is null || unit.s > best.s)) return unit.l.Label;
@@ -184,7 +187,8 @@ internal static class ConditionReader
             if (l.Options.Count < 2) continue;
             // the label's own words are not its choice («نوع مغایرت» holds none of «کسری، اضافه»)
             var named = text.Find(l.Label).Where(p => c.At.Contains(p.From)).ToList();
-            var hits = l.Options.Where(o => text.Find(o).Any(p => c.At.Contains(p.From) && !named.Any(n => p.From >= n.From && p.To <= n.To))).ToList();
+            var own = ComposerText.Words(l.Label).Select(Lexicon.Read).ToHashSet(StringComparer.Ordinal);
+            var hits = l.Options.Where(o => text.Find(o).Any(p => c.At.Contains(p.From) && !named.Any(n => p.From >= n.From && p.To <= n.To) && !(p.From == p.To && own.Contains(text.Word(p.From)) && ComposerText.Norm(o) != text.Word(p.From)))).ToList();
             // «وثیقه بیشتر» holds «بیشتر»: the longest choice only
             hits = hits.Where(o => !hits.Any(other => other != o && ComposerText.ContainsWords(other, o))).ToList();
             if (hits.Count == 0) continue;
@@ -194,8 +198,8 @@ internal static class ConditionReader
         if (best is null && Reworded(text, c, labels, said) is { } reworded) return reworded;
         if (best is not { } b) return null;
         // «اگر رفع نشده بود»: the negative is the choice's own word, unless another one is said
-        var own = b.Options.SelectMany(o => text.Find(o)).Where(p => c.At.Contains(p.From)).ToList();
-        negative = c.At.Any(i => (Lexicon.Negative.Contains(text.Word(i)) || text.Word(i) == "عدم") && !own.Any(p => i >= p.From && i <= p.To));
+        var chosen = b.Options.SelectMany(o => text.Find(o)).Where(p => c.At.Contains(p.From)).ToList();
+        negative = c.At.Any(i => (Lexicon.Negative.Contains(text.Word(i)) || text.Word(i) == "عدم") && !chosen.Any(p => i >= p.From && i <= p.To));
         var contains = c.At.Any(i => text.Word(i) == "شامل");
         return b.Options.Count > 1
             ? new PlanCondition { Text = said, Field = b.Label.Label, Op = negative ? ConditionOps.Neq : ConditionOps.In, Values = b.Options }

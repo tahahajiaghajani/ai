@@ -29,6 +29,9 @@ internal static partial class NotesText
     /// <summary>«مهلت هر دو حالت: ۴ ساعت کاری»: of the last so many.</summary>
     [GeneratedRegex(@"^\s*مهلت\s+(?:هر\s+)?(?<n>دو|سه|هردو)\s*(?:حالت|مورد|کار|مرحله|تا)?\s*[:：]?\s*(?<d>.+)$")] private static partial Regex DueOfThose();
 
+    /// <summary>«فرم تحویل کارت: …»، «برگهٔ ۲ - شناسایی: …»: a line for each form, said in sentences.</summary>
+    [GeneratedRegex(@"^\s*(?:[-–•*▪●◦·]\s*|\(?[0-9۰-۹]{1,2}[.)\-–]\s*)?(?:فرم|برگه|برگهٔ|برگه‌ی|کاربرگ)\s+(?!جداگانه|مجزا|مرحله|مرحلهٔ|درخواست\s*[:：]\s*$)(?<t>[^:：.،()\n]{3,45})[:：]\s*(?<r>\S.{12,})$")] private static partial Regex FormLine();
+
     private static readonly Dictionary<string, HashSet<string>> Columns = new()
     {
         ["row"] = Lexicon.Set("ردیف شماره"),
@@ -64,6 +67,8 @@ internal static partial class NotesText
         public string? OwnForm;
         /// <summary>The number of a part («3-1») of the stage before it.</summary>
         public string? Part;
+        /// <summary>Its number in a table.</summary>
+        public string? Row;
     }
 
     /// <summary>«مهمان که رفت»، «نظر هر دو که آمد»: only when.</summary>
@@ -84,6 +89,9 @@ internal static partial class NotesText
         var flows = lines.Count(l => Arrow().IsMatch(l));
         var dashed = lines.Count(l => Bullet().IsMatch(l) && Regex.IsMatch(Bullet().Replace(l, "", 1), @"\s[-–]\s"));
         var headed = lines.Count(l => Heading().IsMatch(l));
+        var forms = lines.Count(l => FormLine().IsMatch(l));
+        if (forms >= 2) lines = [.. lines.SelectMany((l, k) => FormLine().Match(l) is { Success: true } m ? new[] { $"مرحله {lines.Take(k + 1).Count(x => FormLine().IsMatch(x))}: {m.Groups["t"].Value.Trim()}", m.Groups["r"].Value.Trim() } : [l])];
+        if (forms >= 2 && rows < 2 && flows == 0 && dashed < 2 && headed < 2) return string.Join('\n', lines);
         if (rows < 2 && flows == 0 && dashed < 2 && headed < 2 && lines.Count(reader.Short) < 2) return null;
         return reader.Write(lines);
     }
@@ -132,6 +140,7 @@ internal static partial class NotesText
                 var part = PartNumber().Match(line);
                 var bullet = part.Success || Bullet().IsMatch(line);
                 var body = (part.Success ? line[part.Length..] : Bullet().Replace(line, "", 1)).Trim();
+                if (_section is null && ComposerText.Words(body) is { Length: > 0 and <= 5 } heads && Lexicon.Aside.Concat(Lexicon.Heading).Any(h => h.SequenceEqual(heads))) { EndList(); Line(body.TrimEnd(':', ' ')); continue; }
                 if (_list is { } list) { if (bullet) { list.Items.Add(body.TrimEnd('.', '،', '؛')); continue; } EndList(); }
                 if (_section is { } section) { Into(section, body, i + 1 < lines.Count && Bullet().IsMatch(lines[i + 1])); continue; }
                 // «→ کارشناس IT: …»: a line of a flow
@@ -340,7 +349,7 @@ internal static partial class NotesText
                 var kind = _columns is not null && i < _columns.Count ? _columns[i] : i == 0 ? "work" : IsActor(cell) ? "actor" : IsDuration(cell) ? "due" : "fields";
                 switch (kind)
                 {
-                    case "row": break;
+                    case "row": item.Row = ComposerText.Norm(cell).Trim(); break;
                     case null when cell.All(ch => char.IsDigit(ch) || ch is '.' or ')' or '-'): break;
                     case "actor": item.Actor = cell; break;
                     case "due": item.Due = cell; break;
@@ -451,7 +460,7 @@ internal static partial class NotesText
             {
                 if (piece.Length == 0) continue;
                 var words = ComposerText.Words(piece).Select(Lexicon.Read).ToList();
-                if (Lexicon.Enter.Contains(words[0]) && Lexicon.IsData([.. words.Skip(1)]) && (k > 0 || item.Fields.Count == 0 && words.Count > 1)) { item.Fields.Add(piece[(piece.IndexOf(' ') + 1)..].Trim()); if (item.Work.Length == 0) item.Work = piece; continue; }
+                if (Lexicon.Enter.Contains(words[0]) && Lexicon.IsData([.. words.Skip(1)]) && !(words.IndexOf("در") > 1 && words.IndexOf("و") > 0) && (k > 0 || item.Fields.Count == 0 && words.Count > 1)) { item.Fields.Add(piece[(piece.IndexOf(' ') + 1)..].Trim()); if (item.Work.Length == 0) item.Work = piece; continue; }
                 // «ارسال رول‌ها و ثبت شماره مرسوله»
                 var and = Regex.Match(piece, @"\s+و\s+(?:ثبت|درج|وارد کردن|اعلام)\s+(?<l>.+)$");
                 if (and.Success && Lexicon.IsData([.. ComposerText.Words(and.Groups["l"].Value).Select(Lexicon.Read)])) { item.Fields.Add(and.Groups["l"].Value.Trim()); item.Work = piece[..and.Index].Trim(); continue; }
@@ -479,6 +488,7 @@ internal static partial class NotesText
             item.Work = title;
             item.When ??= _block;
             if (item.Part is null) item.Raw = (++_stage).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (item.Row is { } row && int.TryParse(row, out var n) && n >= _stage) { _stage = n; item.Raw = row; }
             _made.Add(item);
         }
 
