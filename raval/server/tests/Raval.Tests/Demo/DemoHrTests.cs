@@ -170,17 +170,50 @@ public sealed class DemoHrTests(DemoFixture demo, ITestOutputHelper output) : IC
                 join iam.users u on u.id = i.initiator_id where p.key = @key order by i.started_at, i.id limit @n
                 """, new { key, n })];
         Assert.Equal(
-            [("pm.hosseini", "completed", DemoHr.Leave.Done), ("pm.mohammadi", "completed", DemoHr.Leave.Done), ("sec.archive", "completed", DemoHr.Rejected),
-             ("dev.ghasemi", "active", null)],
-            await First(DemoHr.LeaveKey, 4));
-        Assert.Equal([("dev.head", "completed", DemoHr.Recruitment.Hired), ("pmo.head", "completed", DemoHr.Recruitment.Hired)], await First(DemoHr.RecruitmentKey, 2));
-        Assert.Equal([("hr.expert", "completed", DemoHr.Clearance.Done), ("hr.expert", "completed", DemoHr.Clearance.Done)], await First(DemoHr.ClearanceKey, 2));
+            [("dev.ghasemi", "completed", DemoHr.Leave.Done), ("pm.hosseini", "completed", DemoHr.Leave.Done), ("pm.mohammadi", "completed", DemoHr.Leave.Done),
+             ("sec.archive", "completed", DemoHr.Rejected), ("sec.archive", "completed", DemoHr.Leave.Done), ("dev.ghasemi", "active", null)],
+            await First(DemoHr.LeaveKey, 6));
+        // one recruitment hires, the other's interview finds nobody (so the funnel narrows at the contract)
+        Assert.Equal([("dev.head", "completed", DemoHr.Recruitment.Hired), ("pmo.head", "completed", DemoHr.Recruitment.NotHired)],
+            await First(DemoHr.RecruitmentKey, 2));
+        Assert.Equal(
+            [("hr.expert", "completed", DemoHr.Clearance.Done), ("hr.expert", "completed", DemoHr.Clearance.Done), ("hr.expert", "active", null)],
+            await First(DemoHr.ClearanceKey, 3));
         // the waiting leave is in dev.head's kartable alone
         var waiting = await Db.One<(Guid Id, string Number)>("""
             select i.id, i.number from bpm.instances i join bpm.processes p on p.id = i.process_id where p.key = @key and i.status = 'active'
             order by i.started_at, i.id limit 1
             """, new { key = DemoHr.LeaveKey });
         await S.ExpectTask(new ScenarioCase(waiting.Id, waiting.Number, DemoHr.LeaveKey, "dev.ghasemi"), DemoHr.Leave.ManagerApproval, "dev.head");
+        // the clearance in progress is of an employee who heads no unit: her unit's manager took her work back, IT her laptop
+        // and the archive her documents; the finance waits in accounting's kartable, the final approval after it
+        var clearing = await Db.One<(Guid Id, string Number, string Employee)>("""
+            select i.id, i.number, u.username::text from bpm.instances i join bpm.processes p on p.id = i.process_id
+            join iam.users u on u.id = (i.variables->'employee'->>'id')::uuid where p.key = @key and i.status = 'active'
+            order by i.started_at, i.id limit 1
+            """, new { key = DemoHr.ClearanceKey });
+        var person = DemoDirectory.Person(clearing.Employee);
+        Assert.True(person.Former, $"{person.Username} is no former employee");
+        Assert.DoesNotContain(DemoDirectory.Units, u => u.Manager == person.Username);
+        var clearance = new ScenarioCase(clearing.Id, clearing.Number, DemoHr.ClearanceKey, "hr.expert");
+        Assert.Equal(
+            [(DemoHr.Clearance.Handover, DemoDirectory.Units.Single(u => u.Key == person.Unit).Manager), (DemoHr.Clearance.Equipment, "infra.head"),
+             (DemoHr.Clearance.Documents, "sec.archive")],
+            await Db.Query<(string, string)>("""
+                select t.name, u.username::text from bpm.tasks t join iam.users u on u.id = t.completed_by
+                where t.instance_id = @id and t.status = 'completed' order by t.completed_at, t.id
+                """, new { id = clearing.Id }));
+        await S.ExpectTask(clearance, DemoHr.Clearance.Finance, "fin.acc");
+        await S.ExpectNoTask(clearance, DemoHr.Clearance.FinalApproval);
+        // the recruitment that hired nobody ended at the interview, with no contract
+        var notHired = await Db.Scalar<Guid>("""
+            select i.id from bpm.instances i join bpm.processes p on p.id = i.process_id where p.key = @key and i.end_reason = @end
+            order by i.started_at, i.id limit 1
+            """, new { key = DemoHr.RecruitmentKey, end = DemoHr.Recruitment.NotHired });
+        Assert.Equal((DemoHr.Recruitment.Interview, 0L), await Db.One<(string, long)>("""
+            select (select t.name from bpm.tasks t where t.instance_id = @id and t.status = 'completed' order by t.completed_at desc, t.id desc limit 1),
+                   (select count(*) from bpm.tasks t where t.instance_id = @id and t.name = @contract)
+            """, new { id = notHired, contract = DemoHr.Recruitment.Contract }));
         // the sick leave carries its certificate; the courses are listed
         Assert.True(await Db.Scalar<bool>("""
             select exists(select 1 from bpm.instances i join bpm.processes p on p.id = i.process_id

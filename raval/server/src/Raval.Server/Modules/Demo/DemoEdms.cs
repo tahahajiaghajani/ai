@@ -649,6 +649,39 @@ public sealed partial class DemoEdms : IDemoWorkspace
 
     private static async Task LetterCases(DemoContext ctx, CancellationToken ct)
     {
+        // the server supplier offers to renew its support: IT's deputy refers it to infrastructure, whose head drafts the
+        // answer the next afternoon; confirmed the morning after and sent by post
+        await ctx.At(-9, "09:40", ct);
+        var supportScan = await ctx.UploadFile("sec.archive", "نامهٔ-۵۶۰-پایاسامانه.pdf", Dated(Papers.SupportRenewal, ctx.StepWorkingDate(-2)).ToPdf(),
+            DemoFiles.PdfType, ct);
+        var support = await ctx.StartCase("sec.archive", LetterKey, new JsonObject
+        {
+            ["registeredOn"] = ctx.StepDay(), ["senderOrg"] = Papers.SupplierName, ["senderLetterNo"] = Papers.SupportRenewal.Number,
+            ["senderLetterDate"] = ctx.StepWorkingDay(-2), ["urgency"] = "normal", ["subject"] = Papers.SupportRenewal.Subject,
+            ["summary"] = "دورهٔ پشتیبانی سخت‌افزاری شش سرور مرکز داده ماه آینده تمام می‌شود؛ شرکت تمدید دوساله با همان سطح خدمت را پیشنهاد داده و پاسخ کتبی خواسته است.",
+            ["classification"] = "normal", ["receivingUnit"] = ctx.UnitValue("it"), ["letterScan"] = supportScan,
+        }, ct);
+        await ctx.At(-9, "11:05", ct);
+        await ctx.CompleteTask("it.deputy", support.Id, Letter.Referral, null, new JsonObject
+        {
+            ["referTo"] = ctx.UserValue("infra.head"), ["managerNote"] = "وضع خرابی‌های دو سال گذشته را بررسی و پیش‌نویس پاسخ را آماده کنید.",
+            ["replyDeadline"] = ctx.StepWorkingDay(3),
+        }, ct: ct);
+        await ctx.At(-8, "13:20", ct);
+        await ctx.CompleteTask("infra.head", support.Id, Letter.Action, null, new JsonObject
+        {
+            ["draftReply"] = "در دو سال گذشته سه خرابی پیش آمد که هر سه در مهلت قرارداد رفع شد. تمدید دوساله پذیرفته می‌شود به شرط افزودن بازدید پیشگیرانهٔ فصلی؛ قرارداد تازه از راه ادارهٔ حقوقی تنظیم می‌شود.",
+            ["writtenReply"] = "yes",
+        }, ct: ct);
+        await ctx.At(-7, "08:55", ct);
+        await ctx.CompleteTask("it.deputy", support.Id, Letter.Confirm, "approve", ct: ct);
+        await ctx.At(-7, "10:30", ct);
+        await ctx.CompleteTask("sec.head", support.Id, Letter.Outgoing, null, new JsonObject
+        {
+            ["outgoingNo"] = "ص/۱۴۰۵/۲۲۴", ["sentOn"] = ctx.StepDay(), ["sendMethod"] = "post",
+        }, ct: ct);
+        await ctx.ExpectEnded(support.Id, Letter.Replied, ct);
+
         // the auditor asks for documents: finance's deputy refers it to accounting the same morning, the answer is confirmed
         // and sent three days later
         await ctx.At(-7, "08:50", ct);
@@ -726,6 +759,34 @@ public sealed partial class DemoEdms : IDemoWorkspace
         await ctx.At(-2, "13:50", ct);
         await ctx.CompleteTask("pmo.head", release.Id, Letter.Confirm, "approve", ct: ct);
         await ctx.ExpectEnded(release.Id, Letter.Archived, ct);
+
+        // a training institute offers a course: HR's deputy refers it to training, whose head enrols six people the next day;
+        // no written reply, so the case ends archived once the deputy confirms
+        await ctx.At(-3, "09:10", ct);
+        var courseScan = await ctx.UploadFile("sec.head", "نامهٔ-۲۹۸-آموزش-پارسه.pdf", Dated(Papers.CourseOffer, ctx.StepWorkingDate(-1)).ToPdf(),
+            DemoFiles.PdfType, ct);
+        var course = await ctx.StartCase("sec.head", LetterKey, new JsonObject
+        {
+            ["registeredOn"] = ctx.StepDay(), ["senderOrg"] = Papers.InstituteName, ["senderLetterNo"] = Papers.CourseOffer.Number,
+            ["senderLetterDate"] = ctx.StepWorkingDay(-1), ["urgency"] = "normal", ["subject"] = Papers.CourseOffer.Subject,
+            ["summary"] = "مؤسسه دورهٔ سه‌روزهٔ امنیت سایبری در بانکداری الکترونیک را در دو نوبت برگزار می‌کند و از بانک خواسته کارکنان فناوری اطلاعات را معرفی کند.",
+            ["classification"] = "normal", ["receivingUnit"] = ctx.UnitValue("hr"), ["letterScan"] = courseScan,
+        }, ct);
+        await ctx.At(-3, "11:20", ct);
+        await ctx.CompleteTask("hr.deputy", course.Id, Letter.Referral, null, new JsonObject
+        {
+            ["referTo"] = ctx.UserValue("hr.training"), ["managerNote"] = "با نیازسنجی آموزشی امسال مقایسه کنید و اگر مناسب است ثبت‌نام کنید.",
+            ["replyDeadline"] = ctx.StepWorkingDay(5),
+        }, ct: ct);
+        await ctx.At(-2, "10:40", ct);
+        await ctx.CompleteTask("hr.training", course.Id, Letter.Action, null, new JsonObject
+        {
+            ["draftReply"] = "سرفصل‌ها با نیاز آموزشی کارکنان فناوری اطلاعات هم‌خوان است. شش نفر از ادارهٔ توسعهٔ نرم‌افزار و ادارهٔ زیرساخت و شبکه در نوبت دوم ثبت‌نام شدند؛ ثبت‌نام از سامانهٔ مؤسسه انجام شد و پاسخ کتبی لازم نیست.",
+            ["writtenReply"] = "no",
+        }, ct: ct);
+        await ctx.At(-1, "09:30", ct);
+        await ctx.CompleteTask("hr.deputy", course.Id, Letter.Confirm, "approve", ct: ct);
+        await ctx.ExpectEnded(course.Id, Letter.Archived, ct);
 
         // waiting: the insurer's letter, registered two hours ago, at «بررسی و ارجاع» for the deputy of human capital
         await ctx.Ago("PT2H", ct);
@@ -805,5 +866,25 @@ public sealed partial class DemoEdms : IDemoWorkspace
         await ctx.CompleteTask("pmo.head", minutes.Id, Loan.ManagerApproval, "reject",
             comment: "مصوبات مربوط به پروژه‌ها در گزارش ماهانهٔ دفتر آمده است؛ صورت‌جلسه‌های کامل لازم نیست.", ct: ct);
         await ctx.ExpectEnded(minutes.Id, Rejected, ct);
+
+        // out on loan: the as-built drawings of the head office for two weeks of cabling work — approved, found and handed
+        // over the same day, due back when the two weeks end
+        await ctx.OnLastWorkingDay("08:20", ct);
+        var drawings = await ctx.StartCase("infra.head", LoanKey, new JsonObject
+        {
+            ["documentTitle"] = "نقشه‌های چون‌ساخت تأسیسات و شبکهٔ ساختمان مرکزی", ["documentNumber"] = "ن/۱۳۹۸/۰۰۷", ["copyType"] = "physical",
+            ["neededOn"] = ctx.StepDay(), ["days"] = 14, ["reason"] = "طراحی مسیر کابل‌کشی تازهٔ مرکز داده و هماهنگی با پیمانکار تأسیسات",
+        }, ct);
+        await ctx.OnLastWorkingDay("09:35", ct);
+        await ctx.CompleteTask("it.deputy", drawings.Id, Loan.ManagerApproval, "approve", ct: ct);
+        await ctx.OnLastWorkingDay("10:50", ct);
+        await ctx.CompleteTask("sec.archive", drawings.Id, Loan.ArchiveReview, null, new JsonObject
+        {
+            ["available"] = "yes", ["docClassification"] = "internal", ["shelf"] = "قفسهٔ نقشه‌ها، کشوی ۴", ["archiveNote"] = "سه لولهٔ نقشه، فهرست برگ‌ها پیوست است.",
+        }, ct: ct);
+        await ctx.OnLastWorkingDay("13:10", ct);
+        await ctx.CompleteTask("sec.archive", drawings.Id, Loan.Handover, null, new JsonObject { ["handedOverOn"] = ctx.StepDay() }, ct: ct);
+        await ctx.ExpectWaiting(drawings.Id, Loan.Return, "sec.archive", ct);
+        ctx.Note($"EDMS: document loan {drawings.Number} of infra.head is out until its return, in sec.archive's kartable at «{Loan.Return}».");
     }
 }

@@ -366,12 +366,13 @@ public sealed partial class DemoContext
     // ------------------------------------------------------------------------------------------ permissions
     /// <summary>
     /// Gives <paramref name="principal"/> a permission level (by code: full_control, design, edit, approve, contribute, read,
-    /// submit, view_only, monitor, or a custom level's code) on a securable, through the path the «دسترسی‌ها» panel uses. A
-    /// securable that still inherits gets its own ACL first, copied from its parent (see <see cref="BreakInheritance"/> to
-    /// start from nothing instead).
+    /// submit, view_only, monitor, or a custom level's code) on a securable, through the path the «دسترسی‌ها» panel uses —
+    /// on a form's records that <paramref name="rowFilter"/> holds for only, when given (a condition on the record:
+    /// <c>{"field": "$orgUnit", "op": "inMyUnitTree"}</c>). A securable that still inherits gets its own ACL first, copied
+    /// from its parent (see <see cref="BreakInheritance"/> to start from nothing instead).
     /// </summary>
     public async Task<Guid> Grant(Guid securableId, DemoPrincipal principal, string levelCode, string? reason = null, string? by = null,
-        CancellationToken ct = default)
+        JsonNode? rowFilter = null, CancellationToken ct = default)
     {
         var level = BuiltinLevels.All.FirstOrDefault(l => l.Code == levelCode)?.Id
             ?? await Db.Scalar<Guid?>("select id from iam.permission_levels where code = @levelCode", new { levelCode }, ct)
@@ -386,7 +387,8 @@ public sealed partial class DemoContext
             _ => throw new InvalidOperationException($"demo: unknown principal type «{principal.Type}»"),
         };
         var scope = principal.Type == "role" && principal.UnitKey is { } uk ? Unit(uk) : (Guid?)null;
-        var input = new AssignmentInput(principal.Type, id, level, ScopeUnitId: scope, IncludeDescendants: principal.IncludeSubUnits, Reason: reason ?? "نسخهٔ نمایشی");
+        var input = new AssignmentInput(principal.Type, id, level, ScopeUnitId: scope, IncludeDescendants: principal.IncludeSubUnits, RowFilter: rowFilter,
+            Reason: reason ?? "نسخهٔ نمایشی");
         return await With(by ?? DemoSeeder.AdminUsername, (sp, who) => sp.GetRequiredService<Securables>().AddAssignment(who, securableId, input, ct));
     }
 
