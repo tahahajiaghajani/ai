@@ -92,7 +92,8 @@ function isShortcut(e: KeyboardEvent): boolean {
  * are offered: Enter pressed before they come (a scanner, a quick typist) searches the text at once and opens its first
  * result when it comes — unless the person changes the text or leaves the box meanwhile.
  */
-export function GlobalSearch() {
+/** The header's search box; `compact` on a phone: it takes the room the header leaves and a short placeholder. */
+export function GlobalSearch({ compact = false }: { compact?: boolean }) {
   const nav = useNavigate();
   const ref = useRef<RefSelectProps>(null);
   const [text, setText] = useState("");
@@ -179,7 +180,7 @@ export function GlobalSearch() {
     : <span className="muted">در حال جستجو…</span>;
 
   return (
-    <div style={{ flex: 1, minWidth: 140, maxWidth: 420 }}>
+    <div style={{ flex: 1, minWidth: compact ? 0 : 140, maxWidth: 420 }}>
       <AutoComplete
         ref={ref}
         value={text}
@@ -209,7 +210,7 @@ export function GlobalSearch() {
         virtual={false}
         allowClear
         prefix={<SearchOutlined className="muted" />}
-        placeholder="جستجو در همه‌جا (Ctrl+K)"
+        placeholder={compact ? "جستجو" : "جستجو در همه‌جا (Ctrl+K)"}
         aria-label="جستجو در همه‌جا"
         popupMatchSelectWidth={false}
         styles={{ popup: { root: { width: 400, maxWidth: "calc(100vw - 32px)" } } }}

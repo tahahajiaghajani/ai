@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Outlet, useLocation, useNavigate } from "react-router";
-import { Badge, Button, Drawer, Dropdown, Layout, List, Menu, Typography, theme } from "antd";
+import { Badge, Button, Drawer, Dropdown, Grid, Layout, List, Menu, Typography, theme } from "antd";
 import { BellOutlined, LogoutOutlined, MenuOutlined, UserOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { allNav, NAV_GROUPS } from "./modules";
@@ -28,6 +28,9 @@ export function AppShell() {
   const loc = useLocation();
   const [collapsed, setCollapsed] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
+  // a phone's header keeps the buttons and the search box only: the organisation, the person's name and «تغییر کاربر»
+  // would push them off the screen (their names stay in tooltips and for screen readers)
+  const narrow = Grid.useBreakpoint().md === false;
   const qc = useQueryClient();
 
   const notifications = useQuery({
@@ -65,16 +68,18 @@ export function AppShell() {
       </Sider>
       <Layout>
         <DemoBanner />
-        <Header className="no-print" style={{ background: token.colorBgContainer, paddingInline: 16, display: "flex", alignItems: "center", gap: 12, borderBottom: `1px solid ${token.colorBorderSecondary}` }}>
-          <Button type="text" icon={<MenuOutlined />} onClick={() => setCollapsed(!collapsed)} />
-          <Typography.Text type="secondary">{me.org.name}</Typography.Text>
-          <GlobalSearch />
-          <div style={{ flex: 1 }} />
-          <DemoSwitcher />
+        <Header className="no-print" style={{ background: token.colorBgContainer, paddingInline: narrow ? 12 : 16, display: "flex", alignItems: "center", gap: narrow ? 8 : 12, borderBottom: `1px solid ${token.colorBorderSecondary}` }}>
+          <Button type="text" icon={<MenuOutlined />} aria-label="منو" onClick={() => setCollapsed(!collapsed)} />
+          {!narrow && <Typography.Text type="secondary" style={{ whiteSpace: "nowrap" }}>{me.org.name}</Typography.Text>}
+          <GlobalSearch compact={narrow} />
+          {!narrow && <div style={{ flex: 1 }} />}
+          <DemoSwitcher compact={narrow} />
           <Badge count={notifications.data?.unread ? (notifications.data.unread > 99 ? `${faNum(99)}+` : faNum(notifications.data.unread)) : 0} size="small">
-            <Button type="text" icon={<BellOutlined />} onClick={() => setNotifOpen(true)} />
+            <Button type="text" icon={<BellOutlined />} aria-label="اعلان‌ها" onClick={() => setNotifOpen(true)} />
           </Badge>
+          {/* a button that opens on a click: reached with the keyboard, too */}
           <Dropdown
+            trigger={["click"]}
             menu={{
               items: [
                 { key: "profile", icon: <UserOutlined />, label: "حساب من", onClick: () => nav("/me") },
@@ -83,10 +88,11 @@ export function AppShell() {
               ],
             }}
           >
-            <span style={{ cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <Button type="text" className="raval-account" aria-label={narrow ? me.user.displayName : undefined}
+              style={{ display: "inline-flex", alignItems: "center", gap: 8, paddingInline: narrow ? 4 : 8 }}>
               <PersonAvatar name={me.user.displayName} tooltip />
-              {me.user.displayName}
-            </span>
+              {!narrow && me.user.displayName}
+            </Button>
           </Dropdown>
         </Header>
         <Content>

@@ -6,7 +6,7 @@
 import { useMemo, useState } from "react";
 import { Alert, Button, Input, Popover, Tag, Typography } from "antd";
 import { PersonAvatar } from "@/components/PersonAvatar";
-import { SearchOutlined } from "@ant-design/icons";
+import { SearchOutlined, UserSwitchOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { useAuth } from "@/app/auth";
 import { ALL, demoMatches, demoNavigation, demoWorkspaces, inWorkspace, useDemo, type DemoAccount } from "./demo";
@@ -14,7 +14,8 @@ import { WorkspaceChips, WorkspaceTags } from "./parts";
 
 const line = { display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } as const;
 
-export function DemoSwitcher() {
+/** `compact` on a phone: an icon alone, the button named «تغییر کاربر» for screen readers. */
+export function DemoSwitcher({ compact = false }: { compact?: boolean }) {
   const { me } = useAuth();
   const demo = useDemo();
   const [open, setOpen] = useState(false);
@@ -85,7 +86,9 @@ export function DemoSwitcher() {
   );
 
   return (
-    <Popover content={list} trigger="click" placement="bottomLeft" open={open} destroyOnHidden
+    // on a phone the list is nearly as wide as the screen: under the button, moved to stay on it (AntD shifts a
+    // bottom placement, while bottomLeft would run off the screen's edge)
+    <Popover content={list} trigger="click" placement={compact ? "bottom" : "bottomLeft"} open={open} destroyOnHidden
       onOpenChange={(o) => {
         setOpen(o);
         if (!o) {
@@ -94,10 +97,15 @@ export function DemoSwitcher() {
           setError(undefined);
         }
       }}>
-      <Button type="text" className="demo-switch-button">
-        <PersonAvatar name={me.user.displayName} tooltip />
-        تغییر کاربر
-      </Button>
+      {compact ? (
+        // the account's avatar is beside it: a second one would read as the same button
+        <Button type="text" className="demo-switch-button" icon={<UserSwitchOutlined />} aria-label="تغییر کاربر" />
+      ) : (
+        <Button type="text" className="demo-switch-button">
+          <PersonAvatar name={me.user.displayName} tooltip />
+          تغییر کاربر
+        </Button>
+      )}
     </Popover>
   );
 }
