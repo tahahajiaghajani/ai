@@ -368,30 +368,44 @@ public sealed class DemoTimesTests(DemoFixture demo, ITestOutputHelper output) :
     /// <summary>
     /// What the restore window shows of the package (docs/DEMO_FA.md, «بازگردانی از فایل») is what was seeded: the users,
     /// workspaces, forms, processes, cases, records and documents as the package's manifest counts them (BackupPackage), the
-    /// attachment files the database names, and the accounts among the users (the former employees aside).
+    /// attachment files the database names, and the accounts among the users (the former employees aside) — as the seeding
+    /// left them (<see cref="DemoFixture.Counts"/>), whatever the class's other tests have added since.
     /// </summary>
     [DbFact]
-    public async Task TheGuidesPackageCountsAreTheSeededOnes()
+    public void TheGuidesPackageCountsAreTheSeededOnes()
     {
         var m = Regex.Match(Guide(),
             @"«(?<users>[۰-۹]+) کاربر، (?<workspaces>[۰-۹]+) فضای کاری، (?<forms>[۰-۹]+) فرم، (?<processes>[۰-۹]+) فرایند، (?<cases>[۰-۹]+) پرونده، " +
             @"(?<records>[۰-۹]+) رکورد، (?<documents>[۰-۹]+) سند»\s+و (?<files>[۰-۹]+) فایل پیوست \((?<people>[۰-۹]+) کاربر: (?<accounts>[۰-۹]+) حساب");
         Assert.True(m.Success, "the guide gives the package's counts");
         long Said(string group) => long.Parse(PersianText.ToLatinDigits(m.Groups[group].Value), CultureInfo.InvariantCulture);
-        var seeded = await demo.App.Database.Db.One<(long Users, long Workspaces, long Forms, long Processes, long Cases, long Records, long Documents, long Files)>("""
-            select (select count(*) from iam.users where deleted_at is null),
-                   (select count(*) from core.workspaces where archived_at is null),
-                   (select count(*) from forms.forms where deleted_at is null),
-                   (select count(*) from bpm.processes where deleted_at is null),
-                   (select count(*) from bpm.instances),
-                   (select count(*) from forms.records where deleted_at is null),
-                   (select count(*) from docs.documents where deleted_at is null),
-                   (select count(distinct storage_path) from core.blobs where storage_path is not null)
-            """);
+        var seeded = demo.Counts;
         output.WriteLine($"seeded {seeded}");
-        Assert.Equal((Said("users"), Said("workspaces"), Said("forms"), Said("processes"), Said("cases"), Said("records"), Said("documents"), Said("files")), seeded);
+        Assert.Equal(new DemoCounts(Said("users"), Said("workspaces"), Said("forms"), Said("processes"), Said("cases"), Said("records"), Said("documents"), Said("files")),
+            seeded);
         Assert.Equal(seeded.Users, Said("people"));
         Assert.Equal(seeded.Users - DemoDirectory.People.Count(p => p.Former), Said("accounts"));
+    }
+
+    /// <summary>
+    /// A paper the seeding makes twice is one file in the store, however many seconds apart it was made — the leave policy
+    /// the approval request carries and the one the library publishes, the answer drafted and the letter filed — so a package
+    /// holds as many files as the guide says whenever it is built.
+    /// </summary>
+    [DbFact]
+    public async Task APaperMadeTwiceIsOneFile()
+    {
+        foreach (var pair in new[]
+                 {
+                     new[] { "آیین‌نامه-مرخصی-کارکنان-ویرایش-۳.pdf", "آیین‌نامه-مرخصی-کارکنان.pdf" },
+                     new[] { "پیش‌نویس-پاسخ-حسابرسی.pdf", "نامهٔ-ص-۱۴۰۵-۲۳۱.pdf" },
+                 })
+        {
+            var files = (await demo.App.Database.Db.Query<(string Name, string Path)>(
+                "select file_name, storage_path from core.blobs where file_name = any(@pair)", new { pair })).ToList();
+            Assert.Equal(pair.Order(), files.Select(f => f.Name).Distinct().Order());
+            Assert.True(files.Select(f => f.Path).Distinct().Count() == 1, $"{string.Join(" and ", pair)} are {string.Join(", ", files.Select(f => f.Path).Distinct())}");
+        }
     }
 
     // ============================================================================================ the year before

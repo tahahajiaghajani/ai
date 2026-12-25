@@ -531,7 +531,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
         // the leave policy's third revision: a reviewer approves, the owner unit's manager approves, the secretariat publishes;
         // four working days
         await ctx.At(-12, "09:30", ct);
-        var leaveFile = await ctx.UploadFile("hr.expert", "آیین‌نامه-مرخصی-کارکنان-ویرایش-۳.pdf", LeavePolicy(ctx).ToPdf(), DemoFiles.PdfType, ct);
+        var leaveFile = await ctx.UploadFile("hr.expert", "آیین‌نامه-مرخصی-کارکنان-ویرایش-۳.pdf", LeavePolicy(ctx).ToPdf(ctx.BuiltAt), DemoFiles.PdfType, ct);
         var leave = await ctx.StartCase("hr.expert", ApprovalKey, new JsonObject
         {
             ["docTitle"] = Papers.LeavePolicy.Title, ["docType"] = "regulation", ["revision"] = 3, ["ownerUnit"] = ctx.UnitValue("hr-personnel"),
@@ -555,7 +555,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
         var authority = Dated(ctx, Papers.FinancialAuthority, 7);
         var draft = authority with { Body = [.. authority.Body.Where(l => !l.Contains("هیئت‌مدیره", StringComparison.Ordinal))] };
         await ctx.At(-8, "09:20", ct);
-        var draftFile = await ctx.UploadFile("fin.acc", "دستورالعمل-اختیارات-مالی-ویرایش-۴.pdf", draft.ToPdf(), DemoFiles.PdfType, ct);
+        var draftFile = await ctx.UploadFile("fin.acc", "دستورالعمل-اختیارات-مالی-ویرایش-۴.pdf", draft.ToPdf(ctx.BuiltAt), DemoFiles.PdfType, ct);
         var financial = await ctx.StartCase("fin.acc", ApprovalKey, new JsonObject
         {
             ["docTitle"] = Papers.FinancialAuthority.Title, ["docType"] = "instruction", ["revision"] = 4, ["ownerUnit"] = ctx.UnitValue("fin"),
@@ -567,7 +567,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
         await ctx.CompleteTask("dev.head", financial.Id, DocApproval.Review, DocApproval.Revise,
             comment: "جدول سقف اختیارات ردیف معاملات بیش از یکصد میلیارد ریال را ندارد و تبصرهٔ تأیید حقوقی به آن اشاره می‌کند؛ لطفاً تکمیل شود.", ct: ct);
         await ctx.At(-6, "10:30", ct);
-        var fixedFile = await ctx.UploadFile("fin.acc", "دستورالعمل-اختیارات-مالی-ویرایش-۴-اصلاح‌شده.pdf", authority.ToPdf(), DemoFiles.PdfType, ct);
+        var fixedFile = await ctx.UploadFile("fin.acc", "دستورالعمل-اختیارات-مالی-ویرایش-۴-اصلاح‌شده.pdf", authority.ToPdf(ctx.BuiltAt), DemoFiles.PdfType, ct);
         await ctx.CompleteTask("fin.acc", financial.Id, DocApproval.Fix, null, new JsonObject
         {
             ["docFile"] = fixedFile,
@@ -589,7 +589,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
         // waiting: the project management method's second revision, sent this morning, in the reviewers' queue
         var method = Dated(ctx, Papers.ProjectMethod, 7) with { Revision = "۲" };
         await ctx.Ago("PT3H", ct);
-        var methodFile = await ctx.UploadFile("pm.hosseini", "روش-اجرایی-مدیریت-پروژه-ویرایش-۲.pdf", method.ToPdf(), DemoFiles.PdfType, ct);
+        var methodFile = await ctx.UploadFile("pm.hosseini", "روش-اجرایی-مدیریت-پروژه-ویرایش-۲.pdf", method.ToPdf(ctx.BuiltAt), DemoFiles.PdfType, ct);
         var waiting = await ctx.StartCase("pm.hosseini", ApprovalKey, new JsonObject
         {
             ["docTitle"] = Papers.ProjectMethod.Title, ["docType"] = "procedure", ["revision"] = 2, ["ownerUnit"] = ctx.UnitValue("it-pmo"),
@@ -621,7 +621,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
         foreach (var p in papers)
         {
             await ctx.At(p.Day, p.Clock, ct);
-            await ctx.UploadDocument("sec.head", policies, await FolderId(db, policies, p.Folder, ct), p.File, p.Paper.ToPdf(), DemoFiles.PdfType,
+            await ctx.UploadDocument("sec.head", policies, await FolderId(db, policies, p.Folder, ct), p.File, p.Paper.ToPdf(ctx.BuiltAt), DemoFiles.PdfType,
                 p.Paper.Title, metadata: new JsonObject
                 {
                     ["docType"] = p.Type, ["docNumber"] = p.Paper.Number, ["revision"] = p.Revision, ["ownerUnit"] = ctx.UnitValue(p.Unit),
@@ -631,7 +631,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
 
         var contract = Dated(ctx, Papers.SupportContract, -85);
         await ctx.At(-37, "11:30", ct);
-        await ctx.UploadDocument("legal.head", await LibraryId(db, Libraries.ContractsKey, ct), null, "قرارداد-پشتیبانی-همراه-بانک.pdf", contract.ToPdf(),
+        await ctx.UploadDocument("legal.head", await LibraryId(db, Libraries.ContractsKey, ct), null, "قرارداد-پشتیبانی-همراه-بانک.pdf", contract.ToPdf(ctx.BuiltAt),
             DemoFiles.PdfType, contract.Title, metadata: new JsonObject
             {
                 ["contractNumber"] = contract.Number, ["counterparty"] = Papers.ContractorName, ["amount"] = 48_000_000_000L,
@@ -652,7 +652,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
         // the server supplier offers to renew its support: IT's deputy refers it to infrastructure, whose head drafts the
         // answer the next afternoon; confirmed the morning after and sent by post
         await ctx.At(-9, "09:40", ct);
-        var supportScan = await ctx.UploadFile("sec.archive", "نامهٔ-۵۶۰-پایاسامانه.pdf", Dated(Papers.SupportRenewal, ctx.StepWorkingDate(-2)).ToPdf(),
+        var supportScan = await ctx.UploadFile("sec.archive", "نامهٔ-۵۶۰-پایاسامانه.pdf", Dated(Papers.SupportRenewal, ctx.StepWorkingDate(-2)).ToPdf(ctx.BuiltAt),
             DemoFiles.PdfType, ct);
         var support = await ctx.StartCase("sec.archive", LetterKey, new JsonObject
         {
@@ -685,7 +685,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
         // the auditor asks for documents: finance's deputy refers it to accounting the same morning, the answer is confirmed
         // and sent three days later
         await ctx.At(-7, "08:50", ct);
-        var auditScan = await ctx.UploadFile("sec.head", "نامهٔ-۴۱۲-حسابرسی.pdf", Dated(Papers.AuditRequest, ctx.StepWorkingDate(-2)).ToPdf(), DemoFiles.PdfType, ct);
+        var auditScan = await ctx.UploadFile("sec.head", "نامهٔ-۴۱۲-حسابرسی.pdf", Dated(Papers.AuditRequest, ctx.StepWorkingDate(-2)).ToPdf(ctx.BuiltAt), DemoFiles.PdfType, ct);
         var audit = await ctx.StartCase("sec.head", LetterKey, new JsonObject
         {
             ["registeredOn"] = ctx.StepDay(), ["senderOrg"] = Papers.AuditorName, ["senderLetterNo"] = Papers.AuditRequest.Number,
@@ -701,7 +701,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
         }, ct: ct);
         var reply = Dated(Papers.AuditReply, ctx.WorkingDate(-4));
         await ctx.At(-5, "14:10", ct);
-        var replyFile = await ctx.UploadFile("fin.acc", "پیش‌نویس-پاسخ-حسابرسی.pdf", reply.ToPdf(), DemoFiles.PdfType, ct);
+        var replyFile = await ctx.UploadFile("fin.acc", "پیش‌نویس-پاسخ-حسابرسی.pdf", reply.ToPdf(ctx.BuiltAt), DemoFiles.PdfType, ct);
         await ctx.CompleteTask("fin.acc", audit.Id, Letter.Action, null, new JsonObject
         {
             ["draftReply"] = "مستندات چهارگانه آماده شد و نسخهٔ الکترونیکی آن‌ها پیوست پاسخ است؛ اصل اسناد برای بازدید حسابرس در بایگانی نگهداری می‌شود.",
@@ -719,7 +719,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
         await ctx.At(-4, "14:20", ct);
         var letters = await LibraryId(ctx.Service<Db>(), Libraries.LettersKey, ct);
         await ctx.UploadDocument("sec.archive", letters, await FolderId(ctx.Service<Db>(), letters, Libraries.OutgoingFolder, ct), "نامهٔ-ص-۱۴۰۵-۲۳۱.pdf",
-            reply.ToPdf(), DemoFiles.PdfType, reply.Subject, metadata: new JsonObject
+            reply.ToPdf(ctx.BuiltAt), DemoFiles.PdfType, reply.Subject, metadata: new JsonObject
             {
                 ["direction"] = "outgoing", ["letterNumber"] = reply.Number, ["letterDate"] = ctx.StepDay(), ["counterpart"] = Papers.AuditorName,
             }, tags: ["حسابرسی"], ct: ct);
@@ -727,7 +727,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
         // the contractor announces a release: the PMO's head refers it to the project manager, sends the report back once,
         // then confirms it; no written reply, so the case ends archived; routed within hours, closed in three days
         await ctx.At(-4, "10:15", ct);
-        var releaseScan = await ctx.UploadFile("sec.archive", "نامهٔ-۳۸۷-نوآوران-افق.pdf", Dated(Papers.ReleaseNotice, ctx.StepWorkingDate(-1)).ToPdf(),
+        var releaseScan = await ctx.UploadFile("sec.archive", "نامهٔ-۳۸۷-نوآوران-افق.pdf", Dated(Papers.ReleaseNotice, ctx.StepWorkingDate(-1)).ToPdf(ctx.BuiltAt),
             DemoFiles.PdfType, ct);
         var release = await ctx.StartCase("sec.archive", LetterKey, new JsonObject
         {
@@ -763,7 +763,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
         // a training institute offers a course: HR's deputy refers it to training, whose head enrols six people the next day;
         // no written reply, so the case ends archived once the deputy confirms
         await ctx.At(-3, "09:10", ct);
-        var courseScan = await ctx.UploadFile("sec.head", "نامهٔ-۲۹۸-آموزش-پارسه.pdf", Dated(Papers.CourseOffer, ctx.StepWorkingDate(-1)).ToPdf(),
+        var courseScan = await ctx.UploadFile("sec.head", "نامهٔ-۲۹۸-آموزش-پارسه.pdf", Dated(Papers.CourseOffer, ctx.StepWorkingDate(-1)).ToPdf(ctx.BuiltAt),
             DemoFiles.PdfType, ct);
         var course = await ctx.StartCase("sec.head", LetterKey, new JsonObject
         {
@@ -790,7 +790,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
 
         // waiting: the insurer's letter, registered two hours ago, at «بررسی و ارجاع» for the deputy of human capital
         await ctx.Ago("PT2H", ct);
-        var insuranceScan = await ctx.UploadFile("sec.head", "نامهٔ-۱۲۵۴-بیمه.pdf", Dated(Papers.InsuranceRenewal, ctx.StepWorkingDate(-2)).ToPdf(),
+        var insuranceScan = await ctx.UploadFile("sec.head", "نامهٔ-۱۲۵۴-بیمه.pdf", Dated(Papers.InsuranceRenewal, ctx.StepWorkingDate(-2)).ToPdf(ctx.BuiltAt),
             DemoFiles.PdfType, ct);
         var waiting = await ctx.StartCase("sec.head", LetterKey, new JsonObject
         {

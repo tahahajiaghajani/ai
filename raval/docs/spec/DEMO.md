@@ -555,8 +555,9 @@ built, as docs/DEMO_FA.md quotes it:
 - `At` counts working days back from `DemoContext.HistoryEnd`, the first day of the last weekend before the build (whole
   weeks earlier while an official holiday on a working weekday falls in the `CaseWeeks` = 4 weeks before it, which hold
   every case step), so the history's days fall on the same weekdays and as many calendar days apart;
-- the waiting invoice and risk, whose earlier steps are measured, take them on the last working day whose hours had ended
-  (`OnLastWorkingDay`), as many hours apart, their open steps well within their two- and three-day deadlines;
+- the waiting invoice, risk, clearance and loan, whose earlier steps are measured, take them on the last working day whose
+  hours had ended (`OnLastWorkingDay`), as many hours apart, their open steps well within their deadlines (two and three
+  days; the loan's two weeks);
 - the cases waiting at their first step come in a few working hours before the build (`Ago`), which nothing measures.
 
 `Demo/DemoTimesTests.cs` seeds the demo on a Sunday night, a Wednesday afternoon and after Nowruz with the clock pinned
@@ -570,6 +571,11 @@ package built in Farvardin 1406 is `LV-1405-…`), leaving the counters at each 
 case takes its own year's; the notifications and the seeder's notes name the new numbers, and HR's contract and clearance
 certificate numbers are papers of their own, not the case's. `DemoTimesTests` seeds on 2 Farvardin on a server installed
 that year to check it.
+
+The sample papers' PDF files carry the build's moment as the time they were made (`ToPdf(ctx.BuiltAt)`), so a paper the
+seeding makes twice (the file a request carries and the document published from it) is one file in the store, and every
+build holds as many users, cases, records, documents and files as docs/DEMO_FA.md says (`DemoTimesTests` reads them as
+the seeding leaves them, `DemoFixture.Counts`).
 
 ### 4.8 Scenario tests (each owner, own test file)
 
