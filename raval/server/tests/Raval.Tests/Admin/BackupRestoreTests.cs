@@ -129,8 +129,8 @@ public class BackupRestoreTests
         }
         finally
         {
-            // a recursive delete removes the links, never what they point to
-            try { Directory.Delete(root, true); } catch (DirectoryNotFoundException) { }
+            // the links go as links, never what they point to
+            Links.DeleteTree(root);
         }
     }
 

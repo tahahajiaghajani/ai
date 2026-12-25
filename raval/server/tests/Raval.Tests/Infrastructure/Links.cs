@@ -26,4 +26,29 @@ public static class Links
         if (p.ExitCode != 0 || new DirectoryInfo(link).LinkTarget is null)
             throw new InvalidOperationException($"mklink /J {link} {target} failed ({p.ExitCode}): {output}");
     }
+
+    /// <summary>
+    /// Deletes a folder a test made, with the links planted in it: each link is removed as a link first, never followed, then
+    /// the rest. A recursive <see cref="Directory.Delete(string, bool)"/> alone does not do on Windows: it takes a junction
+    /// inside the folder for a volume mount point and fails on it («The parameter is incorrect»).
+    /// </summary>
+    public static void DeleteTree(string root)
+    {
+        if (!Directory.Exists(root)) return;
+        Unlink(new DirectoryInfo(root));
+        Directory.Delete(root, true);
+    }
+
+    private static void Unlink(DirectoryInfo folder)
+    {
+        foreach (var entry in folder.EnumerateFileSystemInfos())
+        {
+            if (entry.LinkTarget is not null || entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                if (entry is DirectoryInfo) Directory.Delete(entry.FullName);
+                else File.Delete(entry.FullName);
+            }
+            else if (entry is DirectoryInfo sub) Unlink(sub);
+        }
+    }
 }

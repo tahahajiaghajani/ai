@@ -77,16 +77,19 @@ public class BackupFolderTests(TestApp app) : IClassFixture<TestApp>
         File.WriteAllText(ownDump, "the folder's own dump");
         File.WriteAllText(Path.ChangeExtension(ownDump, ".json"), "{}");
         Guid Row() => Guid.NewGuid();
-        var (byFolder, byClimb, byRooted, own) = (Row(), Row(), Row(), Row());
+        var (byFolder, byClimb, byRooted, own, newest) = (Row(), Row(), Row(), Row(), Row());
         try
         {
+            // and the newest successful dump, which retention always keeps: without it one of the rows past their days would
+            // be the newest (the test does not lean on a backup another test of the class made before it)
             await db.Exec("""
                 insert into core.backups (id, kind, status, file_name, directory, started_at, finished_at) values
+                  (@newest, 'scheduled', 'ok', 'raval-14040103-120000.dump', null, now(), now()),
                   (@byFolder, 'scheduled', 'ok', @dump, @elsewhere, now() - interval '400 days', now() - interval '400 days'),
                   (@byClimb, 'scheduled', 'ok', '../victim.txt', @folder, now() - interval '400 days', now() - interval '400 days'),
                   (@byRooted, 'manual', 'ok', @rooted, null, now() - interval '400 days', now() - interval '400 days'),
                   (@own, 'scheduled', 'ok', 'raval-14040102-120000.dump', @unc, now() - interval '400 days', now() - interval '400 days')
-                """, new { byFolder, byClimb, byRooted, own, dump = Dump, elsewhere, folder, rooted = victims[2], unc = @"\\attacker\share" });
+                """, new { newest, byFolder, byClimb, byRooted, own, dump = Dump, elsewhere, folder, rooted = victims[2], unc = @"\\attacker\share" });
 
             // the list: only the folder's own dump exists, whatever folder its row names
             var list = await admin.GetJson("/api/admin/backups");
@@ -117,7 +120,7 @@ public class BackupFolderTests(TestApp app) : IClassFixture<TestApp>
         }
         finally
         {
-            await db.Exec("delete from core.backups where id = any(@ids)", new { ids = new[] { byFolder, byClimb, byRooted, own } });
+            await db.Exec("delete from core.backups where id = any(@ids)", new { ids = new[] { byFolder, byClimb, byRooted, own, newest } });
             foreach (var v in victims) File.Delete(v);
         }
     }
@@ -130,6 +133,8 @@ public class BackupFolderTests(TestApp app) : IClassFixture<TestApp>
     [DbFact]
     public async Task A_backup_folder_the_database_names_is_never_used_and_is_named_until_the_section_is_saved()
     {
+        // pg_dump of the test server's version (RAVAL_TEST_PG_BIN on CI's Windows job, where none is on the PATH)
+        app.Options.Db.PgBinDir = TestDb.PgBin;
         await app.CreateUser("bkf_ops", admin: true);
         var admin = await app.Login("bkf_ops");
         var db = app.Database.Db;
@@ -184,6 +189,8 @@ public class BackupFolderTests(TestApp app) : IClassFixture<TestApp>
     public async Task A_backup_that_would_leave_its_disk_nearly_full_writes_nothing_and_says_why()
     {
         var ct = CancellationToken.None;
+        // pg_dump of the test server's version (RAVAL_TEST_PG_BIN on CI's Windows job, where none is on the PATH)
+        app.Options.Db.PgBinDir = TestDb.PgBin;
         var manager = await app.CreateUser("bkf_room", admin: true);
         var db = app.Database.Db;
         var settings = app.Services.GetRequiredService<SettingsService>();
