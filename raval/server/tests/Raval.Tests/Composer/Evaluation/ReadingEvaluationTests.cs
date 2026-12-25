@@ -27,7 +27,7 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
         ("skill", "تحلیل اعتبار"), ("skill", "حقوق قراردادها"),
     ];
 
-    private static string Folder([CallerFilePath] string source = "") => Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(source))!, "readings");
+    internal static string Folder([CallerFilePath] string source = "") => Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(source))!, "readings");
 
     internal static List<ReadingCase> Set(string name) => JsonSerializer.Deserialize<List<ReadingCase>>(File.ReadAllText(Path.Combine(Folder(), name + ".json")), ComposerJson.Options)!;
 
@@ -42,6 +42,7 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
     [InlineData("last", 100, 0, 21)]
     [InlineData("next", 106, 0, 22)]
     [InlineData("after", 113, 0, 22)]
+    [InlineData("later", 112, 0, 22)]
     public void The_rules_read_a_set_of_texts_no_worse_than_before(string set, int exact, int extra, int perfect)
     {
         int steps = 0, right = 0, more = 0, whole = 0;
@@ -75,7 +76,7 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
     [InlineData(3)]
     public void No_text_makes_the_rules_throw(int part)
     {
-        var texts = new[] { "heldout", "unseen", "fresh", "final", "last", "next", "after" }.SelectMany(Set).ToList();
+        var texts = new[] { "heldout", "unseen", "fresh", "final", "last", "next", "after", "later" }.SelectMany(Set).ToList();
         var failed = new List<string>();
         for (var k = part; k < texts.Count * 6; k += 4)
         {

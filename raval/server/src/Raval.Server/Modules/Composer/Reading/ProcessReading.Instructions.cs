@@ -747,7 +747,8 @@ internal sealed partial class ProcessReading
         if (c.At.FindIndex(i => Text.Starts(i, InsteadOf) > 0) is >= 0 and var k && k + Text.Starts(c.At[k], InsteadOf) is var past && past < c.At.Count) old = all.FirstOrDefault(a => a.From == c.At[past]);
         // «…، نه اداره بازرسی»
         if (sentence.FirstOrDefault(x => x != c && x.At.Count > 1 && !x.HasVerb && W(x.At[0]) == "نه") is { } not) old ??= Whom(not.With([.. not.At.Skip(1)])).FirstOrDefault();
-        var now = all.Where(a => old is null || (a.From != old.From && !SameWho(a.Actor, old.Actor))).ToList();
+        // («به‌جای آقای محمدی، آقای رضا محمدی»: by his whole name, another)
+        var now = all.Where(a => old is null || a.From != old.From && (!SameWho(a.Actor, old.Actor) || a.Actor.Kind == ActorKinds.Person && old.Actor.Kind == ActorKinds.Person && ComposerText.Words(a.Actor.Name).Length > ComposerText.Words(old.Actor.Name).Length)).ToList();
         if (now.Count == 0 || now.All(n => n.Actor.Kind == ActorKinds.SameAs)) return false;
         var next = now.FirstOrDefault(a => a.Part is SaidActor.By or SaidActor.Toward or SaidActor.With) ?? now[^1];
         var rest = c.At.Where(i => !all.Any(a => i >= a.From && i <= a.To)).ToList();
@@ -910,6 +911,16 @@ internal sealed partial class ProcessReading
         {
             foreach (var p in _pair) p.Due = change == 0 ? due.Iso : Changed(p.Due ?? EachDue) ?? p.Due;
             did(SaidChange.Due, _pair[^1], _pair[^1].Due);
+            return true;
+        }
+        // «برای هر کدام از دو تأیید حداکثر سه روز کاری مهلت بگذارید»، «مهلت هر دو تأیید سه روز کاری باشد»: of the approvals alone
+        if (c.At.Where(i => i < due.From || i > due.To).Select(W).ToList() is var around && around.Any(w => w is "تایید" or "تاییدها" or "تاییدهای") && around.Any(w => w is "هر" or "هردو" or "هرکدام" or "هریک" or "دو" or "همه" or "تمام") && !around.Any(w => w is "مرحله" or "مراحل" or "کارها")
+            && _who.All(c, labelled: true).Count == 0 && Passages.Where(p => p.Act == Act.Approve).ToList() is { Count: > 1 } approvals)
+        {
+            var these = around.Contains("سه") ? approvals.TakeLast(3).ToList() : around.Contains("دو") || around.Contains("هردو") ? approvals.TakeLast(2).ToList() : approvals;
+            if (these.Any(p => (change == 0 ? due.Iso : Changed(p.Due ?? EachDue)) is null)) { did(SaidChange.Unread, null, null); return true; }
+            foreach (var p in these) p.Due = change == 0 ? due.Iso : Changed(p.Due ?? EachDue);
+            did(SaidChange.Due, these[^1], these[^1].Due);
             return true;
         }
         if (due.Scope == SaidDuration.Each || (words.Contains("مراحل") && words.Any(w => w is "همه" or "تمام" or "تمامی" or "کلیه")))

@@ -99,9 +99,14 @@ internal static class SecondLook
             if (c.At.FindIndex(i => text.Starts(i, Needless) > 0) is >= 0 and var need && (c.At.Skip(need).Any(i => Lexicon.Negative.Contains(text.Word(i))) || text.Word(c.At[need]) is "معاف" or "بدون" or "مستثنی" or "مستثنا")
                 && !steps.Any(s => s.OnlyIf is not null || s.Branches.Count > 0)) { yield return Said(c); continue; }
             // «اگر رد شد …»: something becomes of it
-            if (c.IsCondition && reading.SaidNo(c) && !reading.Outsider(c) && !steps.Any(s => s.OnReject is not null) && !conditions.Any(x => x.Outcome is not null || x.Text == Said(c))) yield return Said(c);
+            if (c.IsCondition && reading.SaidNo(c) && !reading.Outsider(c) && !(steps.Any(s => s.Escalation is not null) && text.Clauses.Any(x => x.IsCondition && x.Sentence == c.Sentence && reading.Late(x))) && !steps.Any(s => s.OnReject is not null) && !conditions.Any(x => x.Outcome is not null || x.Text == Said(c))) yield return Said(c);
         }
         foreach (var words in reading.Unplaced) yield return words;
+        // «رئیس شعبه تأیید می‌کند، بیشتر از ۵ روز | مدیر منابع انسانی»: somebody of the organisation who does something and is in no step
+        List<PlanActor> people = [.. steps.SelectMany(s => new[] { s.Actor, s.Notice?.To, s.Escalation?.To }).OfType<PlanActor>().Concat(reading.Passages.Where(p => p.Act == Act.Start).SelectMany(p => p.Who).Select(w => w.Actor)).SelectMany(a => (a.Or ?? []).Prepend(a))];
+        bool Somewhere(PlanActor a) => people.Any(p => ReadingPlanner.Alike(p, a) || (ComposerText.Words(p.Name ?? p.Text), ComposerText.Words(a.Name ?? a.Text)) is var (x, y) && (x.All(y.Contains) || y.All(x.Contains)));
+        foreach (var c in clauses.Where(c => c is { IsCondition: false, IsTime: false } && (c.HasVerb || c.Inline) && !reading.Changed(c)))
+            if (reading.Everyone(c).Any(a => !a.Guess && a.Actor.Kind is ActorKinds.Role or ActorKinds.Unit or ActorKinds.Group or ActorKinds.Person && (a.Part is SaidActor.Subject or SaidActor.By || a.Part == SaidActor.Of && c is { Inline: true, HasVerb: false } && a.To >= c.At[^1] - 1) && !Somewhere(a.Actor))) yield return Said(c);
 
         // ------------------------------------------------------------- information
         // «کارمند درخواست را با … ثبت می‌کند»: with what

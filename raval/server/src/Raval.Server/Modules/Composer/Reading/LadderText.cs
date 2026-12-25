@@ -69,14 +69,15 @@ internal sealed class LadderText
     public static string? Rewrite(string text, IReadOnlyList<(string Kind, string Name)> names)
     {
         if (!text.Any(char.IsDigit) && !ComposerText.Words(text).Any(Scales.Contains)) return null;
-        return new LadderText(text, names).Written(text);
+        return new LadderText(text, names).Written();
     }
 
     private string W(int i) => _text.Word(i);
     private bool Breaks(int i) => i < _text.Tokens.Count && (_text.Tokens[i].Comma || _text.Tokens[i].Colon || _text.Tokens[i].Line || _text.Tokens[i].Before.AsSpan().IndexOfAny("؛;|–—•") >= 0 || W(i) == "و");
 
-    private string? Written(string source)
+    private string? Written()
     {
+        var source = _text.Source;
         var sentences = Sentences();
         var made = new StringBuilder();
         var done = 0;
@@ -202,7 +203,7 @@ internal sealed class LadderText
         }
         if (_text.Starts(i, Rest, end) is > 0 and var rest) return Made(Side.Rest, i + rest);
         // «اگر بیشتر باشد»، «بیشتر بود»، «بالاترش»، «تا ۱۰۰ میلیون، بالاتر کمیته اعتباری»
-        if (At(i) is "بیشتر" or "بالاتر" or "کمتر" && (At(i + 1) is "باشد" or "باشه" or "بود" or "شد" or "است" || _text.Tokens[i].Owned || Breaks(i) && At(i + 1) is not ("از" or "" or "و"))) return Made(At(i) == "کمتر" ? Side.BelowThat : Side.OverThat, i + 1);
+        if (At(i) is "بیشتر" or "بالاتر" or "کمتر" && (At(i + 1) is "باشد" or "باشه" or "بود" or "شد" or "است" || _text.Tokens[i].Owned || Breaks(i) && At(i + 1) is not ("از" or "" or "و") || i > 0 && W(i - 1) == "و" && At(i + 1) is "را" or "با" or "توسط")) return Made(At(i) == "کمتر" ? Side.BelowThat : Side.OverThat, i + 1);
         return null;
     }
 
@@ -226,6 +227,8 @@ internal sealed class LadderText
     private static Amount? Whole(Amount a, Amount b)
     {
         if (a.Time != b.Time && a.Time) return null;
+        // «از ۴ تا ۱۰ روز»
+        if (b.Time && !a.Time && ComposerText.Words(b.Said).LastOrDefault(Times.Contains) is { } counted) return a with { Said = a.Said + " " + counted, Time = true };
         var unit = ComposerText.Words(b.Said).SkipWhile(w => !Scales.Contains(w) && !Currencies.Contains(w) && !Times.Contains(w)).ToList();
         if (a.Scaled || unit.Count == 0 || !b.Scaled) return a.Currency is null && b.Currency is not null ? a with { Said = a.Said + " " + b.Currency, Currency = b.Currency } : a;
         var said = a.Said + " " + string.Join(' ', unit);
@@ -238,8 +241,24 @@ internal sealed class LadderText
         if (!a.Time) return false;
         var next = a.Next < end ? W(a.Next) : "";
         if (next is "کاری" or "اداری" || a.Said.Contains("کاری", StringComparison.Ordinal)) return true;
-        if (_text.Starts(i, Lexicon.Less) > 0 || _text.Starts(i, Lexicon.More) > 0 || W(i) is "بین" or "از") return false;
+        if (_text.Starts(i, Lexicon.Less) > 0 || _text.Starts(i, Lexicon.More) > 0 || W(i) is "بین" or "از" || Beyond(a)) return false;
         return !(next == "را" || Enumerable.Range(Math.Max(0, i - 4), Math.Min(4, i)).Any(k => W(k) is "برای" or "اگر" or "اگه" or "مرخصی" or "ماموریت" or "مرخصیهای"));
+    }
+
+    /// <summary>«تا ۵ روز رئیس شعبه، | بیشتر از ۵ روز مدیر منابع انسانی»: longer ones are somebody else's, so it measures (a deadline that passes says so:
+    /// «بیشتر از ۵ روز طول کشید …»).</summary>
+    private bool Beyond(Amount a)
+    {
+        var sentence = _text.SentenceOf(a.Next - 1);
+        for (var j = a.Next; j < _text.Tokens.Count && _text.SentenceOf(j) <= sentence + 1; j++)
+        {
+            var n = Math.Max(_text.Starts(j, Lexicon.More), W(j) is "از" or "بین" ? 1 : 0);
+            if (n == 0 || Read(j + n, _text.Tokens.Count) is not { } b || b.Value < a.Value) continue;
+            // («از ۴ تا ۱۰ روز»: the unit comes with the second)
+            if (!b.Time && !(W(b.Next) == "تا" && Read(b.Next + 1, _text.Tokens.Count) is { Time: true })) continue;
+            return !Enumerable.Range(b.Next, 3).Any(k => W(k) is "طول" or "گذشت" or "بگذرد" or "گذشته" or "کشید" or "بکشد" or "تاخیر" or "معطل" or "ماند" or "بماند" or "مانده" or "شد" or "شود" or "نشد" or "نکرد" or "کاری" or "بعد" or "پس" or "قبل");
+        }
+        return false;
     }
 
     // ================================================================== whose rung

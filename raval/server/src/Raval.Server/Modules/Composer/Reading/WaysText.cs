@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using Raval.Core.Persian;
 using Raval.Modules.Composer.Compile;
 using Raval.Modules.Composer.Model;
@@ -13,7 +14,7 @@ namespace Raval.Modules.Composer.Reading;
 /// does some work). A wording that is read wrong becomes one line here, with its case in <c>readings/rules.txt</c>. What the plain form cannot hold
 /// is told in a note.
 /// </summary>
-internal sealed class WaysText : IWayWords
+internal sealed partial class WaysText : IWayWords
 {
     /// <summary>The plain way of a match; null when it is not that after all, "" when the sentence says nothing new.</summary>
     private delegate string? Plain(Said m);
@@ -30,6 +31,8 @@ internal sealed class WaysText : IWayWords
     private readonly int[] _ends;
     private readonly Dictionary<int, int?> _people = [];
     private readonly List<(string Label, string Option, string[] Words)> _options = [];
+    /// <summary>What the text says is entered.</summary>
+    private readonly HashSet<string> _labels = new(StringComparer.Ordinal);
     /// <summary>The description a later instruction is about.</summary>
     private readonly WaysText? _of;
     private readonly List<string> _notes;
@@ -52,9 +55,11 @@ internal sealed class WaysText : IWayWords
             return;
         }
         foreach (var c in _text.Clauses.Where(c => c.At.Count > 1))
-            foreach (var l in LabelReader.Said(_text, c, _who.Performers(c)).Where(l => l.Options.Count >= 2))
-                foreach (var o in l.Options)
-                    if (_options.All(x => x.Option != o)) _options.Add((l.Label, o, ComposerText.Words(o)));
+            foreach (var l in LabelReader.Said(_text, c, _who.Performers(c)))
+            {
+                _labels.Add(ComposerText.Norm(l.Label));
+                if (l.Options.Count >= 2) foreach (var o in l.Options) if (_options.All(x => x.Option != o)) _options.Add((l.Label, o, ComposerText.Words(o)));
+            }
     }
 
     /// <summary>The description in the plain ways; null when it has none of the others. <paramref name="notes"/>: what they could not hold.</summary>
@@ -73,14 +78,14 @@ internal sealed class WaysText : IWayWords
         for (var pass = 0; pass < MaxPasses; pass++)
         {
             var one = new WaysText(now, names, notes, of);
-            if (one.Once(now, ways) is not { } next || next == now) break;
+            if (one.Once(ways) is not { } next || next == now) break;
             now = next;
         }
         return now == text ? null : now;
     }
 
     /// <summary>One time through the text: each sentence by the first way that fits it.</summary>
-    private string? Once(string source, Way[] ways)
+    private string? Once(Way[] ways)
     {
         var edits = new List<(int From, int To, string Text)>();
         for (var at = 0; at < Count;)
@@ -100,6 +105,8 @@ internal sealed class WaysText : IWayWords
             at = next;
         }
         if (edits.Count == 0) return null;
+        // (the words stand where they stand in what was read: «بعد از OK» is written out there)
+        var source = _text.Source;
         var sb = new StringBuilder();
         var done = 0;
         foreach (var (from, to, text) in edits)
@@ -123,7 +130,7 @@ internal sealed class WaysText : IWayWords
         for (var i = at; i < end; i++)
         {
             foreach (var (to, of) in way.Pattern.Match(this, i))
-                if (to > i && way.Make(new Said(this, i, to, of)) is { } text && text != _text.Raw(i, to - 1)) return (i, to, text);
+                if (to > i && new Said(this, i, to, of) is var said && way.Make(said) is { } text && text != _text.Raw(i, to - 1) && !said.Drops) return (i, to, text);
             // (a sentence that begins with «و سپس …» begins again after it)
             if (way.Pattern.Anchored && i > at && !Begins(i)) break;
         }
@@ -223,15 +230,29 @@ internal sealed class WaysText : IWayWords
     /// <summary>A match, and what the rest of the text says of its words.</summary>
     private sealed class Said(WaysText text, int from, int to, Dictionary<string, (int From, int To)> of)
     {
-        public string this[string name] => of.TryGetValue(name, out var s) && s.To > s.From ? text._text.Raw(s.From, s.To - 1) : "";
-        public bool Has(string name) => of.TryGetValue(name, out var s) && s.To > s.From;
-        public IEnumerable<string> Words(string name) => of.TryGetValue(name, out var s) ? Enumerable.Range(s.From, s.To - s.From).Select(text.Word) : [];
+        private readonly HashSet<string> _asked = new(StringComparer.Ordinal);
+        private bool Part(string name, out (int From, int To) s)
+        {
+            _asked.Add(name);
+            return of.TryGetValue(name, out s);
+        }
+
+        /// <summary>A part of it that says somebody does something, and that the plain form never looked at: it would be lost («اگر مثبت بود | رئیس شعبه
+        /// تأیید می‌کند و درخواست | به اداره چاپ ارسال می‌شود»).</summary>
+        public bool Drops => of.Any(x => !_asked.Contains(x.Key) && x.Value.To > x.Value.From && Enumerable.Range(x.Value.From, x.Value.To - x.Value.From).ToList() is var at
+            && at.Any(i => !text._text.Tokens[i].InParens && !text._text.Tokens[i].Quoted && (Lexicon.Finite.Contains(text.Word(i)) && !Lexicon.NounVerbs.Contains(text.Word(i)) || Lexicon.Continuous.Contains(text.Word(i)) || Lexicon.JoinedVerb(text.Word(i))))
+            && at.Any(i => Lexicon.Work.Contains(text.Word(i)) || Lexicon.WorkToo.Contains(text.Word(i)) || Lexicon.Approve.Contains(text.Word(i)) || Lexicon.Review.Contains(text.Word(i)))
+            && (at.Any(i => text.Word(i) == "را") || text._who.All(new Clause { At = at }, labelled: true).Count > 0));
+
+        public string this[string name] => Part(name, out var s) && s.To > s.From ? text._text.Raw(s.From, s.To - 1) : "";
+        public bool Has(string name) => Part(name, out var s) && s.To > s.From;
+        public IEnumerable<string> Words(string name) => Part(name, out var s) ? Enumerable.Range(s.From, s.To - s.From).Select(text.Word) : [];
         public string Word(string name) => Words(name).FirstOrDefault() ?? "";
         public bool Holds(string name, params string[] words) => Words(name).Any(words.Contains);
         /// <summary>A part without the words at its end that are left out.</summary>
         public string Lead(string name, Func<string, bool> but)
         {
-            if (!of.TryGetValue(name, out var s)) return "";
+            if (!Part(name, out var s)) return "";
             var end = s.To;
             while (end > s.From && but(text.Word(end - 1))) end--;
             return end > s.From ? text._text.Raw(s.From, end - 1) : "";
@@ -239,15 +260,23 @@ internal sealed class WaysText : IWayWords
         /// <summary>A part up to one of its words, and what comes after that.</summary>
         public (string Before, string After)? Cut(string name, string at)
         {
-            if (!of.TryGetValue(name, out var s) || Enumerable.Range(s.From, s.To - s.From).FirstOrDefault(i => text.Word(i) == at, -1) is not (>= 0 and var k)) return null;
+            if (!Part(name, out var s) || Enumerable.Range(s.From, s.To - s.From).FirstOrDefault(i => text.Word(i) == at, -1) is not (>= 0 and var k)) return null;
             return (k > s.From ? text._text.Raw(s.From, k - 1) : "", k + 1 < s.To ? text._text.Raw(k + 1, s.To - 1) : "");
         }
         /// <summary>A part begins after a pause.</summary>
-        public bool After(string name) => of.TryGetValue(name, out var s) && text.Pause(s.From);
+        public bool After(string name) => Part(name, out var s) && text.Pause(s.From);
         /// <summary>It goes on with another name («…، معاون شعبه و مدیر مالی»).</summary>
         public bool More => to < text.SentenceEnd(from) && (text.Word(to) is "و" or "یا" ? to + 1 < text.SentenceEnd(from) && text.Someone(to + 1) is not null : text.Pause(to) && text.Someone(to) is not null);
         /// <summary>The first of the places, for what stands before it.</summary>
         public string Before => from > 0 && text._text.SentenceOf(from - 1) == text._text.SentenceOf(from) ? text.Word(from - 1) : "";
+        /// <summary>A part is some information the text says is entered.</summary>
+        public bool Labelled(string name) => text._labels.Contains(ComposerText.Norm(this[name]));
+        /// <summary>Somebody approved right before this (whose approval it is, is said already).</summary>
+        public bool Approved => text._text.Clauses.LastOrDefault(c => c is { IsCondition: false, IsTime: false, HasVerb: true, At.Count: > 0 } && c.At[^1] < from) is { } last && last.At.Any(i => Lexicon.Approve.Contains(text.Word(i)));
+        /// <summary>A part compares with a number, or names a choice.</summary>
+        public bool Compares(string name) => Part(name, out var s) && Enumerable.Range(s.From, s.To - s.From).Any(i => text._text.Tokens[i].Number || text.Word(i) is "میلیون" or "میلیارد" or "تومان" or "ریال" || text.OptionAt(i, s.To).Any());
+        /// <summary>One of these things was spoken of before («شماره سند» is no paper).</summary>
+        public bool Earlier(params string[] words) => Enumerable.Range(0, to).Any(i => words.Contains(text.Word(i)) && text.Word(i - 1) is not ("شماره" or "تاریخ" or "کد" or "مبلغ"));
         public bool Sentence(params string[] words) => Enumerable.Range(0, text.Count).Any(i => text._text.SentenceOf(i) == text._text.SentenceOf(from) && words.Contains(text.Word(i)));
         /// <summary>How many amounts are said around here: in the sentence, the one before it and the one after.</summary>
         public int Numbers
@@ -262,13 +291,25 @@ internal sealed class WaysText : IWayWords
             }
         }
 
+        /// <summary>How many ranges of its kind (money, or time) are said around here: «بالای ۵۰ میلیون»، «تا ۵ روز». Several are a ladder (<see cref="LadderText"/>).</summary>
+        public int Ranges(string number)
+        {
+            static bool Time(IEnumerable<string> w) => w.Any(x => x is "روز" or "ساعت" or "هفته" or "ماه" or "سال");
+            var here = text._text.SentenceOf(from);
+            var time = Time(Words(number));
+            return Enumerable.Range(0, text.Count).Count(i => Math.Abs(text._text.SentenceOf(i) - here) <= 1
+                && Math.Max(Math.Max(text._text.Starts(i, Lexicon.More), text._text.Starts(i, Lexicon.Less)), text.Word(i) is "تا" or "حداکثر" or "حداقل" ? 1 : 0) is > 0 and var n && i + n < text.Count
+                && text.NumberAt(i + n, text.SentenceEnd(i)).FirstOrDefault() is > 0 and var end && Time(Enumerable.Range(i + n, Math.Min(text.Count, end + 1) - i - n).Select(text.Word)) == time)
+                + Enumerable.Range(0, text.Count).Count(i => Math.Abs(text._text.SentenceOf(i) - here) <= 1 && text._text.Starts(i, Lexicon.More) is > 0 and var m && text.Word(i + m) is "ان" or "این");
+        }
+
         public bool First => text._text.SentenceOf(from) == text._text.SentenceOf(0);
 
-        public SaidActor? Who(string name) => of.TryGetValue(name, out var s) ? text.Named(s.From, s.To) : null;
+        public SaidActor? Who(string name) => Part(name, out var s) ? text.Named(s.From, s.To) : null;
         public bool SameWho(string a, SaidActor b) => Who(a)?.Actor is { } x && Alike(x, b.Actor);
         public bool SameWho(string a, string b) => Who(a)?.Actor is { } x && Who(b)?.Actor is { } y && Alike(x, y);
         /// <summary>Somebody named in a part of it.</summary>
-        public SaidActor? Named(string name) => of.TryGetValue(name, out var s) ? text._who.All(new Clause { At = [.. Enumerable.Range(s.From, s.To - s.From)] }, labelled: true).FirstOrDefault(a => a.Actor.Kind != ActorKinds.Initiator) : null;
+        public SaidActor? Named(string name) => Part(name, out var s) ? text._who.All(new Clause { At = [.. Enumerable.Range(s.From, s.To - s.From)] }, labelled: true).FirstOrDefault(a => a.Actor.Kind != ActorKinds.Initiator) : null;
 
         private WaysText There => text._of ?? text;
 
@@ -282,6 +323,18 @@ internal sealed class WaysText : IWayWords
 
         /// <summary>They approve elsewhere, beyond this place.</summary>
         public bool Approves(string name) => Who(name) is { } w && Doing(w.Actor).Any(x => x.Clause.At.Any(i => Lexicon.Approve.Contains(There.Word(i)) || Lexicon.Decide.Contains(There.Word(i))));
+
+        /// <summary>The one who approves elsewhere whose name holds these words («امور شعب» → «مدیر امور شعب»), or the first but one of them.</summary>
+        public string? Approver(string? name, string? but = null)
+        {
+            var called = name is null ? [] : Words(name).ToList();
+            var not = but is null ? null : Who(but)?.Actor;
+            var there = There;
+            foreach (var c in there._text.Clauses.Where(c => c is { IsCondition: false, IsTime: false, At.Count: > 0 } && c.At.Any(i => Lexicon.Approve.Contains(there.Word(i)))))
+                foreach (var a in there._who.Performers(c).Where(a => a.Actor.Kind != ActorKinds.Initiator && (not is null || !Alike(a.Actor, not))))
+                    if (called.All(w => ComposerText.Words(there._text.Raw(a.From, a.To)).Select(Lexicon.Read).Contains(w))) return there._text.Raw(a.From, a.To);
+            return null;
+        }
 
         /// <summary>They do something elsewhere.</summary>
         public bool Acts(string name) => Who(name) is { } w && Doing(w.Actor).Any();
@@ -321,12 +374,12 @@ internal sealed class WaysText : IWayWords
         public string Channel => Enumerable.Range(from, to - from).Select(text.Word).FirstOrDefault(w => w is "پیامک" or "ایمیل") ?? "پیام";
 
         /// <summary>All of it stands in parentheses.</summary>
-        public bool InParentheses(string name) => of.TryGetValue(name, out var s) && Enumerable.Range(s.From, s.To - s.From).All(i => text._text.Tokens[i].InParens);
+        public bool InParentheses(string name) => Part(name, out var s) && Enumerable.Range(s.From, s.To - s.From).All(i => text._text.Tokens[i].InParens);
 
         /// <summary>«بررسی مدارک توسط کارشناس حقوقی و تأیید مدیر مالی»: each work with who does it (and on what); null when a part names nobody.</summary>
         public List<(string Work, string? On, string Who, string Name)>? Pieces(string name)
         {
-            if (!of.TryGetValue(name, out var s)) return null;
+            if (!Part(name, out var s)) return null;
             var found = new List<(string, string?, string, string)>();
             string? work = null, on = null;
             for (var i = s.From; i < s.To;)
@@ -409,6 +462,16 @@ internal sealed class WaysText : IWayWords
     /// <summary>Who does a piece of work said again: the one named with it, when they do it elsewhere, else whoever does.</summary>
     private static string? Whose(Said m, string work, string who) => m.Has(who) ? (Lexicon.Approve.Contains(m.Word(work)) ? m.Approves(who) : m.Does(who, work)) ? m[who] : null : m.Doer(work);
 
+    /// <summary>A range, then who and what they do: under that condition, unless other ranges stand beside it.</summary>
+    private static string? First(Said m, string number, string range)
+    {
+        var rest = m.Words("rest").ToList();
+        // («تا ۲ روز» is a deadline)
+        if (range == "تا " && !m.Words(number).Any(w => w is "تومان" or "ریال" or "میلیون" or "میلیارد" or "هزار")) return null;
+        if (m.Ranges(number) > 1 || !rest.Any(w => Lexicon.Finite.Contains(w) || Lexicon.JoinedVerb(w) || Lexicon.Continuous.Contains(w)) || rest[0] is "وقت" or "مهلت" or "فرصت" or "زمان" || m.Whole.Contains("طول", StringComparison.Ordinal)) return null;
+        return $"اگر {range}{m[number]} باشد {m["who"]}{(m.Whole.Contains(" هم ", StringComparison.Ordinal) || m.Whole.Contains(" نیز ", StringComparison.Ordinal) ? " هم" : "")} {Done(Bare(m["rest"]))}.";
+    }
+
     /// <summary>They ask for something («بگذارید»، «باید»): no remark.</summary>
     private static bool Asks(IEnumerable<string> words) => words.Any(w => w is "باید" or "لطفا" or "کنید" or "کن" or "بکنید" or "بکن" or "بدهید" or "بده" or "بگذارید" or "بگذار" or "شود" or "بشود" or "بشه" or "بزنید" or "بزن" or "باشد" or "باشه" or "بفرستید" or "بفرست" or "بگیرید" or "بپرسید" or "کند" or "کنند");
 
@@ -424,6 +487,16 @@ internal sealed class WaysText : IWayWords
     // ------------------------------------------------------------------ plain forms that take more than a line
 
     private static string Bare(string sentence) => sentence.TrimEnd('.', ' ', '،', '؛');
+
+    private static string Unquoted(string s) => s.Trim(' ', '«', '»', '"', '،', '.');
+
+    /// <summary>«نوع همکاری‌اش تدریس» → «نوع همکاری تدریس»: whose it is, is said already.</summary>
+    private static string Theirs(string s) => TheirEnding().Replace(s, "");
+
+    /// <summary>«رضا محمدی اداره مالی»: somebody, and of what office.</summary>
+    [GeneratedRegex(@"^(?:آقای|خانم|جناب)?\s*(?<n>\p{L}[\p{L}\u200c]*(?:\s+(?!از\s|اداره|واحد|شعبه|مدیریت|بخش)\p{L}[\p{L}\u200c]*){0,2})\s*(?:از\s+)?(?<u>(?:اداره|واحد|شعبه|مدیریت|بخش)\s.+)?$")] private static partial Regex OfOffice();
+    [GeneratedRegex(@"^\s*(?:آقای|خانم|جناب)\s+")] private static partial Regex Untitled();
+    [GeneratedRegex(@"(?<=\p{L})[\u200c]?(?:اش|شان|شون)(?=\s)|(?<=\p{L}{3})(?:شان|شون)(?=\s)")] private static partial Regex TheirEnding();
 
     /// <summary>What a work is on, as its object («مدارک» → «مدارک را»).</summary>
     private static string Object(string on) => on.Length == 0 || ComposerText.Norm(on) is "نهایی" ? "" : ComposerText.Words(on)[^1] == "را" ? on : on + " را";
@@ -608,11 +681,25 @@ internal sealed class WaysText : IWayWords
         On("^ {things} <upto> {num} را {who} {ok} <do> و برای? مبالغ/مبلغ_های/موارد? بیشتر/بالاتر {who2} هم/نیز {rest$}", m => $"{m["who"]} تأیید می‌کند. اگر مبلغ بیشتر از {m["num"]} باشد {m["who2"]} هم تأیید می‌کند."),
         // «باید علاوه بر الف توسط ب هم تأیید شود»
         On("^ {things} {cond} باید? علاوه بر {who} توسط? {who2} هم/نیز? باید? {ok} <done>", m => (m.Approves("who") ? "" : $"{m["who"]} تأیید می‌کند. ") + $"{m["things"]} {m["cond"]} را {m["who2"]} هم تأیید می‌کند."),
+        // «بالای ۵۰ میلیون تومان مدیر مالی هم باید تأیید کند»، «بیشتر از ۵ روز مدیر منابع انسانی هم …»: the only range said, of nothing by name
+        On("^ برای? <over> {num} ،? {who} هم/نیز? باید? {rest$}", m => First(m, "num", "بیشتر از ")),
+        On("^ برای? <over> {dur} ،? {who} هم/نیز? باید? {rest$}", m => First(m, "dur", "بیشتر از ")),
+        On("^ برای? <under> {num} ،? {who} باید? {rest$}", m => First(m, "num", "کمتر از ")),
+        On("^ برای? <under> {dur} ،? {who} باید? {rest$}", m => First(m, "dur", "کمتر از ")),
+        On("^ برای? <upto> {num} ،? {who} باید? {rest$}", m => First(m, "num", "تا ")),
+        On("و <over> {num} {who} هم/نیز باید? {rest$}", m => Lexicon.Finite.Contains(m.Before) || Lexicon.JoinedVerb(m.Before) ? First(m, "num", "بیشتر از ") is { } then ? ". " + then : null : null),
+        On("و <over> {dur} {who} هم/نیز باید? {rest$}", m => Lexicon.Finite.Contains(m.Before) || Lexicon.JoinedVerb(m.Before) ? First(m, "dur", "بیشتر از ") is { } then ? ". " + then : null : null),
+        On("، <over> {num} {who} هم/نیز باید? {rest$}", m => First(m, "num", "بیشتر از ")),
+        On("، <over> {dur} {who} هم/نیز باید? {rest$}", m => First(m, "dur", "بیشتر از ")),
+        // «اگر بیشتر از ۵ روز طول کشید به … ارجاع شود»: the deadline passed
+        On("^ <if>? <over> {dur} طول_کشید/طول_بکشد/طول_بکشه/طول_کشیده_باشد/معطل_شد/معطل_ماند/معطل_بماند/معطل_شود/گذشت/بگذرد/بگذره ،? {rest$}", m => $"اگر تا {m["dur"]} انجام نشد، {m["rest"]}"),
+        On("، <if>? <over> {dur} طول_کشید/طول_بکشد/طول_بکشه/طول_کشیده_باشد/معطل_شد/معطل_ماند/معطل_بماند/معطل_شود/گذشت/بگذرد/بگذره ،? {rest$}", m => $"اگر تا {m["dur"]} انجام نشد، {m["rest"]}"),
         // «برای کارکنان با سابقه کمتر از ۲ سال …»
         On("^ برای {things} با/دارای {x} کمتر/بیشتر/بیش از {num} {rest$}", m => $"اگر {m["x"]} {(m.Sentence("کمتر") ? "کمتر" : "بیشتر")} از {m["num"]} باشد {m["rest"]}"),
 
         // «… را کمیته به‌جای رئیس شعبه تأیید می‌کند و بقیه را رئیس شعبه»: the rest is his already
         On("^ {things} {cond} را {who} به_جای/بجای/جای {who2} {v} ،? و <rest> {more}? را? {who3} {v2}? $", m => m.SameWho("who2", "who3") && m.Approves("who2") ? $"{m["things"]} {m["cond"]} را {m["who"]} به‌جای {m["who2"]} {m["v"]}" : null),
+        On("^ <if> {cond} مستقیم/مستقیما/یک_راست/یکراست/صاف می? رود/میرود/میره/برود/بره برای/به/سراغ {w} $", m => m.Words("cond").Count() <= 6 && m.Doer("w") is not null ? "" : null),
         On("،? <else> مستقیم/مستقیما/یک_راست/یکراست/صاف می? رود/برود/بره/میره/میرود/ارسال_شود/ارجاع_شود پیش/نزد/به/برای/سراغ {who} که/تا? {rest$}?", m => m.Has("rest") ? $". سپس {m["who"]} {m["rest"]}" : $". سپس به {m["who"]} ارجاع می‌شود"),
 
         // ------------------------------------------------------------- a kind of them: «خریدهای فوری»
@@ -648,6 +735,7 @@ internal sealed class WaysText : IWayWords
         On("^ <if> {app} راضی/موافق <isnt> {rest$}", m => m.Holds("rest", "برگردد", "برمیگردد", "گردد", "برگرده", "برمیگرده") ? $"{m["app"]} تأیید می‌کند. اگر رد کرد {m["rest"]}" : null),
         On("^ <if> {cond} <is> درخواست/پرونده/تقاضا/وام/ان رد می_شود/میشود/شود/بشود/می_گردد/گردد و {rest$}", m => m.Holds("rest", "برمی", "برگردد", "برمیگردد", "بازگردد", "بازگردانده", "برگردانده", "عودت", "برگرده", "برمیگرده") ? $"اگر {m["cond"]} باشد {m["rest"]}" : null),
         On("درخواست/پرونده/تقاضا/وام/ان رد می_شود/میشود/می_گردد/میگردد/میشه", m => m.Sentence("اگر", "چنانچه", "صورت") && m.Before is not "اگر" && !m.Sentence("برمی", "برگردد", "برگردند", "برمیگردد", "بازگردد", "بازگردانده", "برگردانده", "برگشت", "عودت", "اصلاح", "برگرده", "برمیگرده") ? "پرونده بسته می‌شود" : null),
+        On("رد می_شود/میشود/می_گردد/میگردد/میشه/خواهد_شد", m => m.Sentence("اگر", "چنانچه", "اگه") && m.Before is "بود" or "باشد" or "باشه" or "نبود" or "نباشد" or "داشت" or "نداشت" or "نباشه" ? "پرونده بسته می‌شود" : null),
         On("غیرقابل/غیر_قابل قبول/پذیرش <is>", _ => "رد شد"),
         On("پرونده/درخواست/تقاضا/کار/فرایند همان_جا/همانجا/در_همان_جا? بسته/مختومه/متوقف/لغو و {rest$}", m => m.Sentence("شود", "میشود", "گردد", "بشود") ? $"پرونده بسته می‌شود و {m["rest"]}" : null),
         On("در_صورت {x}", m => m.InParentheses("x") && m.Word("x") is "نیاز" or "وجود" or "لزوم" or "تمایل" or "امکان" or "داشتن" ? "اختیاری" : null),
@@ -675,6 +763,8 @@ internal sealed class WaysText : IWayWords
         On("^ در_نهایت/نهایتا/در_انتها/در_پایان/در_اخر {obj} را {who} {rest$}", m => m.Words("obj").Count() > 6 || m.Named("obj") is not null ? null : $"در پایان {m["who"]} {m["obj"]} را {m["rest"]}"),
         On("{who} یک {who2} انتخاب/تعیین/معرفی/مشخص <do>", m => $"{m["who"]} نام {m["who2"]} را ثبت می‌کند"),
         On("^ {x}? به {who} داده/فرستاده/ارسال/ارجاع/سپرده/واگذار/تحویل <done> و/تا/که او/وی/ایشان/انها/ان_ها/انان {rest$}", Sent),
+        // «فرم دوم، «مشخصات قرارداد»، مال کارشناس حقوقی است و شماره قرارداد، تاریخ شروع و فایل قرارداد دارد»
+        On("^ فرم {x} مال/برای/با/به_عهده/بر_عهده {who} <is> و? {list} <has>", m => (m["list"].Contains('،') || m.Words("list").Contains("و")) && !m.Words("list").Any(w => Lexicon.Finite.Contains(w) || Lexicon.Continuous.Contains(w) || w is "وقت" or "مهلت" or "فرصت") ? $"فرم {m["x"]} را {m["who"]} پر می‌کند: {m["list"]}" : null),
         On("^ {app} {x}? فرم/فرمی را? پر/تکمیل <do> که شامل {list} <is> $", m => $"{m["app"]} درخواست را با {m["list"]} ثبت می‌کند."),
         On("^ {app} با وارد_کردن/درج/نوشتن/ذکر/ثبت {list} ، {obj} ثبت/ارسال/تکمیل/پر <do>", m => m.Word("obj") is "درخواست" or "تقاضا" or "فرم" ? $"{m["app"]} {m["obj"].Replace(" را", "", StringComparison.Ordinal)} را با {m["list"]} ثبت می‌کند" : null),
         On("^ <if> {who} نبود/نباشد/نباشه/حضور_نداشت/غایب_بود/مرخصی_بود/در_مرخصی_بود {who2} {ok} <do>", Substitute),
@@ -682,6 +772,8 @@ internal sealed class WaysText : IWayWords
 
         // ------------------------------------------------------------- how long
         On("^ {who} و {who2} هر? کدام/یک/هرکدام/هریک? {dur} برای {w} وقت/فرصت/مهلت/زمان <has>", m => m.Does("who", "w") ? null : $"{m["who"]} ظرف {m["dur"]} {m["w"]} می‌کند. {m["who2"]} ظرف {m["dur"]} {m["w"]} می‌کند."),
+        // «مدیر مستقیم او یک روز وقت دارد تأیید کند»
+        On("^ {who} {dur} وقت/فرصت/مهلت/زمان <has> که/تا? {rest$}", m => m.Word("rest") is "و" or "ولی" or "اما" or "اگر" || m.After("rest") || !m.Words("rest").Any(w => Lexicon.Approve.Contains(w) || Lexicon.Work.Contains(w) || Lexicon.Enter.Contains(w) || Lexicon.Review.Contains(w) || Lexicon.Decide.Contains(w)) || !m.Words("rest").Any(w => Lexicon.Finite.Contains(w)) ? null : $"{m["who"]} ظرف {m["dur"]} {m["rest"]}"),
         On("^ {who} {dur} برای {w} وقت/فرصت/مهلت/زمان <has>", m => m.Does("who", "w") ? $"{m["who"]} {m["dur"]} وقت دارد" : $"{m["who"]} ظرف {m["dur"]} {m["w"]} می‌کند."),
         // «تأیید رئیس شعبه حداکثر ظرف ۲ روز و پرداخت حداکثر ظرف ۴۸ ساعت انجام شود»: of the steps said before
         On("^ {w} {who}? حداکثر/نهایتا? ظرف/طی/تا {dur} و {w2} {who2}? حداکثر/نهایتا? ظرف/طی/تا {dur2} {v$}", m => m.Holds("v", "شود", "بشود", "گیرد", "بگیرد", "پذیرد", "باشد", "شوند") && m.Words("v").Count() <= 4 && Whose(m, "w", "who") is { } a && Whose(m, "w2", "who2") is { } b ? $"{a} {m["dur"]} وقت دارد. {b} {m["dur2"]} وقت دارد." : null),
@@ -726,6 +818,7 @@ internal sealed class WaysText : IWayWords
         On("^ {app} {x}? پیامک/ایمیل/پیام/اعلان می? گیرد/میگیرد/دریافت_می_کند/دریافت_میکند/گیره/میگیره {w1} و {w2$}", m => m.Holds("w1", "بعد", "پس", "قبل", "پیش", "هنگام") && m.Holds("w2", "بعد", "پس", "قبل", "پیش", "هنگام") ? $"{m["w1"]} به {m["app"]} {m.Channel} زده می‌شود. {m["w2"]} به {m["app"]} {m.Channel} زده می‌شود." : null),
         On("{x} با/از_طریق پیامک و ایمیل {rest$}", m => $"{m["x"]} با پیامک {m["rest"]}. {m["x"]} با ایمیل {m["rest"]}"),
         On("{x} با/از_طریق ایمیل و پیامک {rest$}", m => $"{m["x"]} با ایمیل {m["rest"]}. {m["x"]} با پیامک {m["rest"]}"),
+        .. Everyday(),
     ];
 
     // ================================================================== the ways of a later instruction
@@ -757,6 +850,30 @@ internal sealed class WaysText : IWayWords
         On("^ ان_هایی/انهایی/ان_ها/کسانی/افرادی/همکارانی/اون_هایی/اونایی/ان_کسانی که {opt} را? می? زنند/زنن/میزنند/میزنن/بزنند/انتخاب_می_کنند/انتخاب_میکنند/انتخاب_کنند/انتخاب_کرده_اند/انتخاب_کردند/خواستند/می_خواهند/میخواهند {why}? ، {rest$}", m => !m.Has("why") || m.Word("why") is "چون" or "زیرا" ? $"اگر {m.Label("opt")} {m.Option("opt")} باشد، {m["rest"]}" : null),
         On("^ مخالفت/رد/رد_کردن/نه_گفتن {who} هم/نیز? نباید/نمی? جلوی/جلو کار/پرونده/درخواست/ان را? می? بگیرد/بگیره/گیرد/نمیگیرد {y$}?", m => $"اگر {m["who"]} رد کرد، کار ادامه پیدا می‌کند{More(m, "y")}."),
         On("^ <if> {cond} پرونده/درخواست/کار/تقاضا/فرایند بسته/تمام/مختومه/رد/متوقف نشود/نشه ،? {rest$}", m => m.Holds("cond", "رد", "نکرد", "نکند", "نداد", "نپذیرفت", "مخالفت", "نشد") ? $"اگر {m["cond"]} {m["rest"]}" : null),
+        // «هر کدام از این دو نفر که قرارداد را رد کرد، برگردد پیش کارشناس حقوقی»
+        On("^ هر_کدام/هرکدام/هر_یک/هریک/هر_کدوم/هرکدوم از? این/ان/اون? دو/سه? نفر/تایید/تا/مرحله? که {x}? رد/مخالفت <did> ،? {rest$}", m => m.Words("x").Count() <= 4 ? $"اگر یکی از این دو نفر رد کرد، {m["rest"]}" : null),
+        // «این که گفتم با رد شدن تمام شود را پس می‌گیرم؛ برگردد به خود رئیس شعبه»
+        On("^ این_که/اینکه/ان_که گفتم/گفته_بودم/نوشتم {x} را? پس می_گیرم/میگیرم/می_گیریم . {rest$}", m => m.Holds("x", "رد", "مخالفت") ? $"در صورت رد {m["rest"]}" : null),
+        // «خوب شده، فقط چند تا اصلاح: …»
+        On("^ {x}? ،? فقط/ولی/اما? چند/یک/دو/سه تا/مورد/نکته? اصلاح/تغییر/نکته/ایراد/مورد دارد/داره/هست/لازم_است/کوچک? ، {rest$}", m => m.Words("x").Count() <= 4 && m.Named("x") is null && !m.Words("x").Any(w => Lexicon.Work.Contains(w)) ? m["rest"] : null),
+        // «کسی که نوع همکاری‌اش تدریس است لازم نیست پیش کارشناس حقوقی برود»
+        On("^ کسی/کسانی/هرکس/هر_کس/ان_هایی/انهایی/کارمندی/همکاری که {cond} <is> لازم/نیازی/نیاز نیست که? پیش/نزد/به/سراغ/برای? {who} برود/بروند/بره/برن/ارجاع_شود/فرستاده_شود/برسد {y$}?", m => m.Words("cond").Count() <= 7 ? $"کار {m["who"]} فقط وقتی لازم است که {Theirs(m["cond"])} نباشد{(m.Has("y") ? ". " + System.Text.RegularExpressions.Regex.Replace(m["y"], @"^\s*[،,؛]?\s*(?:و\s+)?", "") : "")}" : null),
+        // «تأیید مدیر امور شعب فقط برای ساختمان‌هایی باشد که سال ساختشان قبل از ۱۳۷۰ است، بقیه مستقیم بروند برای نصب»
+        On("^ {ok} {who} فقط/تنها برای/مال/مخصوص {x} باشد/باشه/است/لازم_است/لازم_باشد که {cond} <is> ،? و? <rest> {y$}", m => m.Words("x").Count() <= 4 && m.Words("cond").Count() <= 9 && !m.Words("y").Any(w => Lexicon.Approve.Contains(w)) ? $"{m["ok"]} {m["who"]} فقط وقتی لازم است که {Theirs(m["cond"])} باشد" : null),
+        On("^ {ok} {who} فقط/تنها برای/مال/مخصوص {x} باشد/باشه/است/لازم_است/لازم_باشد که {cond} <is> $", m => m.Words("x").Count() <= 4 && m.Words("cond").Count() <= 9 ? $"{m["ok"]} {m["who"]} فقط وقتی لازم است که {Theirs(m["cond"])} باشد" : null),
+        // «آخر کار به‌جای رئیس شعبه، مدیر امور شعب را خبر کنید»
+        On("به_جای/بجای/جای {who} ،? {who2} را خبر/خبردار/باخبر/مطلع/در_جریان کنید/کن/کنیم/بکنید/بگذارید/بذارید", m => $"به {m["who"]} خبر ندهید. به {m["who2"]} خبر داده شود"),
+        // «منظورم از محمدی، رضا محمدی اداره مالی بود، نه رئیس شعبه ونک»
+        On("^ منظورم/منظور_من/منظور از? {a} ،? {x} بود/است/هست/بوده ،? نه? {y$}?", m => m.Words("a").Count() <= 3 && m.Words("x").Count() is >= 2 and <= 7 && OfOffice().Match(m["x"]) is { Success: true } said ? $"به‌جای آقای {Untitled().Replace(m["a"], "")}، آقای {said.Groups["n"].Value.Trim()}{(said.Groups["u"].Success ? " از " + said.Groups["u"].Value.Trim() : "")} این کار را انجام بدهد" : null),
+        // «اسم «مصرف ماهانه برق» بشود «میانگین مصرف سالانه»»
+        On("^ اسم/نام/عنوان {l} بشود/بشه/شود/باشد/باشه {l2} $", m => m.Named("l") is null && m.Named("l2") is null && m.Words("l").Count() <= 6 && m.Words("l2").Count() <= 6 ? $"اسم «{Unquoted(m["l"])}» را بگذار «{Unquoted(m["l2"])}»" : null),
+        On("^ {l} هم/نیز? به دردمان/دردمون/دردم/دردشان/دردشون/کارمان/کارمون/کارم نمی_خورد/نمیخورد/نمی_خوره/نمیخوره/نمی_اید/نمیاد ،? {rest$}?", m => m.Named("l") is null && m.Words("l").Count() <= 6 ? $"فیلد {m["l"]} را حذف کنید." : null),
+        // «ترتیب دو تأیید برعکس شود: اول مدیر منابع انسانی، بعد مدیر مالی»
+        On("^ ترتیب/جای {x}? را? با_هم/باهم? برعکس/عوض/جابه_جا/جابجا کنید/کن/کنیم/کنین/بشود/شود/بشه/است/باشد ،? اول/ابتدا {who} ،? بعد/سپس/بعدش {who2} $", m => m.Approves("who") || m.Approves("who2") ? $"اول {m["who"]} تأیید کند، بعد {m["who2"]} تأیید کند" : null),
+        // «جای این دو تا تأیید را با هم عوض کن، اول امور شعب ببیند بعد منابع انسانی»: by a part of their names
+        On("^ ترتیب/جای {x}? را? با_هم/باهم? برعکس/عوض/جابه_جا/جابجا کنید/کن/کنیم/کنین/بشود/شود/بشه/است/باشد ،? اول/ابتدا {a} ببیند/ببینه/بیند/تایید_کند/تایید_کنه/باشد/باشه? ،? بعد/سپس/بعدش {b} ببیند/ببینه/تایید_کند/تایید_کنه/باشد/باشه? $", m => m.Approver("a") is { } a && m.Approver("b") is { } b && a != b ? $"اول {a} تأیید کند، بعد {b} تأیید کند" : null),
+        // «اول مدیر مالی»: before whoever else approves
+        On("^ اول/ابتدا {who} $", m => m.Approves("who") && m.Approver(null, but: "who") is { } other ? $"اول {m["who"]} تأیید کند، بعد {other} تأیید کند" : null),
         // «تأیید را از خانم رضایی بگیرید و بدهید به مدیر مستقیم»
         On("^ {ok} {x}? را از {who} بگیرید/بگیر/بگیرین و بدهید/بده/بدین/بسپارید/بسپار به {who2} $", m => $"به‌جای {m["who"]}، {m["who2"]} تأیید کند"),
         // «تأیید فقط با منابع انسانی نباشد؛ مدیر منابع انسانی و بعد از او مدیر مالی، هر دو تأیید کنند»
@@ -796,6 +913,12 @@ internal sealed class WaysText : IWayWords
         On("^ {main} ، بعد/پس/قبل/پیش از {who} $", m => m.Holds("main", "اگر") ? null : $"{(m.Sentence("قبل", "پیش") ? "قبل" : "بعد")} از {m["who"]}، {m["main"]}"),
         On("^ {who} اول/ابتدا {x} ،? بعد/سپس/بعدا {who2} {ok} <do>", m => m.Approves("who2") ? $"قبل از تأیید {m["who2"]}، {m["who"]} {m["x"]}" : null),
         On("^ {who} موقع/هنگام/زمان/وقت/در_زمان {w} {l} هم/را/نیز {rest$}", m => m.Holds("rest", "بنویسد", "نویسد", "ثبت", "وارد", "بنویسه", "درج") && m.Words("l").Count() <= 5 ? $"{m["who"]} {m["l"]} را هم بنویسد" : null),
+        // «مسئول تدارکات هم موقع پست کردن شماره مرسوله را کنار تاریخ ارسال بنویسد»
+        On("^ {who} هم/نیز? موقع/هنگام/زمان/وقت/در_زمان {x}? کردن/دادن/زدن/گرفتن/شدن/خریدن/فرستادن/تحویل/پرداخت/ارسال/صدور {l} را هم/نیز? {rest$}", m => m.Holds("rest", "بنویسد", "نویسد", "ثبت", "وارد", "بنویسه", "درج") && m.Words("l").Count() <= 5 && m.Words("x").Count() <= 3 && !m.Holds("l", "را") ? $"{m["who"]} {m["l"]} را هم بنویسد" : null),
+        // «به رئیس شعبه هم مهلت بدهید، ولی چهار ساعت کاری»
+        On("^ به/برای {who} هم/نیز? مهلت/وقت/فرصت/زمان بدهید/بده/بدین/بگذارید/بذارید/بگذار/بذار/بدهیم ،? ولی/اما/فقط/حداکثر/منتها? {dur} $", m => $"مهلت {m["who"]} {m["dur"]} باشد"),
+        // «خرید گل را مسئول تدارکات انجام نمی‌دهد، با گروه کارپردازان است»
+        On("^ {x} را? {who} انجام نمی_دهد/نمیدهد/نمی_ده/نمیده/ندهد/نده ،? با/بر_عهده/به_عهده/کار/وظیفه {who2} <is>", m => m.Words("x").Count() <= 5 && m.Acts("who") ? $"به‌جای {m["who"]}، {m["who2"]} {m["x"]} را انجام بدهد" : null),
         On("^ {who} {x} و {dur} مهلت/وقت/فرصت/زمان <has>", m => m.Holds("x", "و", "روز", "ساعت") ? null : $"{m["who"]} {m["x"]}. مهلت {m["who"]} {m["dur"]} باشد."),
         On("^ {who} {dur} و {who2} {dur2} مهلت/وقت/فرصت/زمان <has>", m => $"مهلت {m["who"]} {m["dur"]} باشد. مهلت {m["who2"]} {m["dur2"]} باشد."),
         On("^ {who} {dur} مهلت/وقت/فرصت/زمان <has> و بعد/پس از ان/این به {who2} {rest$}", m => $"مهلت {m["who"]} {m["dur"]} باشد. اگر مهلت {m["who"]} گذشت به {m["who2"]} {m["rest"]}"),
@@ -812,5 +935,6 @@ internal sealed class WaysText : IWayWords
             : m.Word("x") == "که" && m.Cut("x", "که") is { After.Length: > 0 } does ? $"قبل از {m.Written(first)}، {m["who"]} {does.After}" : null),
         On("^ {w} را دو/سه/2/3/هر_دو نفر انجام بدهند/دهند/بدن ،? {who} و {who2} $", m => $"{m["w"]} را {m["who"]} و {m["who2"]} انجام بدهند"),
         On("^ {w} {who} را بگذار/بگذارید/ببر/ببرید/بذار/بیاور بعد/قبل/پیش/پس از {x$}", m => $"{m["w"]} {m["who"]} {(m.Sentence("قبل", "پیش") ? "قبل" : "بعد")} از {m["x"].TrimEnd('.')} انجام شود."),
+        .. EverydayLater(),
     ];
 }

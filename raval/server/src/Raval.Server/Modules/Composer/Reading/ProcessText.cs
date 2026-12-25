@@ -130,7 +130,8 @@ internal sealed class ProcessText
 
     /// <summary>Latin abbreviations people mix in, in the words the organisation's names use.</summary>
     private static readonly (string Pattern, string Word)[] Latin =
-        [(@"\bHR\b", "منابع انسانی"), (@"\bIT\b", "فناوری اطلاعات"), (@"\bSLA\b", "مهلت"), (@"\bOK\b", "تأیید"), (@"\be-?mail\b", "ایمیل"), (@"\bSMS\b", "پیامک")];
+        [(@"\bHR\b", "منابع انسانی"), (@"\bIT\b", "فناوری اطلاعات"), (@"\bSLA\b", "مهلت"), (@"\bOK\b", "تأیید"), (@"\be-?mail\b", "ایمیل"), (@"\bSMS\b", "پیامک"),
+         (@"\breject(?:ed)?\b", "رد"), (@"\bapproved?\b", "تأیید"), (@"\b(?:notif|notify|notification|alert)\b", "اطلاع"), (@"\bdeadline\b", "مهلت"), (@"\bsubmit\b", "ثبت"), (@"\bupload\b", "بارگذاری"), (@"\bassign\b", "ارجاع"), (@"\bworkflow\b", "گردش کار")];
 
     /// <summary>Signs of comparison before a number, in words.</summary>
     private static readonly (string Pattern, string Word)[] Symbols =
@@ -189,7 +190,8 @@ internal sealed class ProcessText
                 }
                 var (word, ending) = char.IsDigit(ch) ? (PersianText.ToLatinDigits(raw).Replace("٬", "").Replace(",", "").Replace("،", ""), null) : Lexicon.ReadWord(norm);
                 // «گزارش بازدید به همراه برآورد هزینه»
-                if (word is "همراه" or "انضمام" && list.Count > 0 && list[^1].Word == "به" && before.Length == 0) { list[^1] = list[^1] with { Word = "و", End = i }; continue; }
+                // («درخواست خود را به همراه …»: with it)
+                if (word is "همراه" or "انضمام" && list.Count > 0 && list[^1].Word == "به" && before.Length == 0) { list[^1] = list[^1] with { Word = list.Count > 1 && list[^2].Word == "را" ? "با" : "و", End = i }; continue; }
                 if (word.Length > 0)
                 {
                     list.Add(new Token(word, start, i, before.ToString(), depth > 0, quoted, ending));
@@ -594,10 +596,12 @@ internal sealed class ProcessText
     /// <summary>«رد کرد»، «ایراد داشت»، «درج حقوق خواسته بود»: something that may have been, said before what is then to be done.</summary>
     private bool Supposed(Clause c) => Starts(c.At[0], Lexicon.Leads) == 0 && !c.At.Any(i => Word(i) is "که" or "را" or "به" or "از" || Tokens[i].Number)
         && (Word(c.At[^1]) is "کرد" or "نکرد" or "شد" or "نشد" or "داد" or "نداد" or "داشت" or "نداشت" or "بود" or "نبود" && c.At.Any(i => Lexicon.Refusal.Contains(Word(i)) || Lexicon.Findings.Contains(Word(i)) || Lexicon.Approve.Contains(Word(i)))
-            || Word(c.At[^1]) is "بود" && Word(c.At[^2]) is "خواسته" or "نخواسته" || Word(c.At[^1]) is "خواست" or "نخواست");
+            || Word(c.At[^1]) is "بود" && Word(c.At[^2]) is "خواسته" or "نخواسته" || Word(c.At[^1]) is "خواست" or "نخواست"
+            // «هر کدام رد کردند، پیشنهاد برگردد»
+            || Word(c.At[0]) is "هر" or "هرکدام" or "هرکدوم" or "هریک" or "هرکس" or "هرکی" or "یکیشون" or "یکیشان" && c.At.Any(i => Lexicon.Refusal.Contains(Word(i))));
 
     /// <summary>It says what is to be done («باید …»، «برگردد»، «تأیید کند»).</summary>
-    private bool Orders(Clause c) => c.At.Any(i => Word(i) is "باید" or "برگردد" or "برگرده" or "برمیگرده" or "برگرداند") || Word(c.At[^1]) is "کند" or "کنه" or "کنند" or "کنن" or "بکنه" or "شود" or "بشه" or "بشود" or "برود" or "بره" or "بدهد" or "بده" or "بنویسه" or "بنویسد" or "ببینه";
+    private bool Orders(Clause c) => c.At.Any(i => Word(i) is "تمام" or "بسته" or "مختومه" or "تمومه" or "تمامه" or "منتفی") && Word(c.At[^1]) is "است" or "تمومه" or "تمامه" or "شود" or "میشود" || c.At.Any(i => Word(i) is "باید" or "برگردد" or "برگرده" or "برمیگرده" or "برگرداند") || Word(c.At[^1]) is "کند" or "کنه" or "کنند" or "کنن" or "بکنه" or "شود" or "بشه" or "بشود" or "برود" or "بره" or "بدهد" or "بده" or "بنویسه" or "بنویسد" or "ببینه";
 
     private readonly HashSet<int> _either = [];
 
@@ -756,9 +760,12 @@ internal sealed class ProcessText
             c.Together |= together;
             if (c.IsTime) continue;
             if (c.IsCondition) { current = c; decided = false; other = false; continue; }
+            // «…، ولی در هر صورت مدیر بازاریابی تأیید می‌کند»: whichever way it went
+            if (c.At.Count > 2 && Enumerable.Range(0, Math.Min(3, c.At.Count)).Any(k => Starts(c.At[k], EitherWay) > 0)) { c.Under = null; c.Otherwise = false; decided = true; current = null; other = false; continue; }
             if (c.Otherwise) other = true;
             if (c.Under is not null || c.Otherwise) { decided = true; continue; }
-            if (other && current is null) { c.Otherwise = true; continue; }
+            // («…، وگرنه به مشتری ایمیل می‌شود و کار تمام است»: both)
+            if (other) { c.Otherwise = true; c.Loose = current is not null && Resumes(c); continue; }
             if (current is not null)
             {
                 // «اگر … باشد و … نداشته باشد رئیس …»: a second condition joined to the first
@@ -798,6 +805,8 @@ internal sealed class ProcessText
         return null;
     }
 
+    private static readonly string[][] EitherWay = Lexicon.Phrases("در هر صورت", "در هر حال", "در هر دو صورت", "در هر دو حالت", "به هر حال");
+
     /// <summary>The verb of a clause ends at this word.</summary>
     private bool EndsClause(int i, int end)
     {
@@ -821,6 +830,8 @@ internal sealed class ProcessText
                 && !(i > 1 && i + 1 < end && w is "باشد" or "باشند" && Lexicon.Duty.Contains(Tokens[i - 2].Word));
         // «… میخواد، بعد …»: nothing follows it that it could be the modal of
         if (Lexicon.JoinedVerb(w)) return !(w.StartsWith("می", StringComparison.Ordinal) || w.StartsWith("نمی", StringComparison.Ordinal)) || w[(w[0] == 'ن' ? 3 : 2)..] is var stem && (!Lexicon.Modal.Contains(stem) || Lexicon.Wants.Contains(stem)) || i + 1 >= end || Tokens[i + 1].Comma;
+        // «اگر اشتباه نبوده، به متصدی خبر داده شود»، «اگر اشتباه بوده همان متصدی تماس می‌گیرد»: a perfect without «است» closes its condition
+        if (i > 0 && i + 1 < end && (w is "بوده" or "نبوده" or "داشته" or "نداشته" || Lexicon.Done.Contains(w) || w[0] == 'ن' && Lexicon.Done.Contains(w[1..])) && (Tokens[i + 1].Comma || w is "بوده" or "نبوده" && Word(i + 1) is not ("و" or "یا" or "که" or "اند" or "ام" or "ایم") && !Lexicon.Finite.Contains(Word(i + 1))) && Wondered(i)) return true;
         if (!Lexicon.Finite.Contains(w)) return false;
         // «موظف است گزارش را ثبت نماید»، «سه روز فرصت دارد که تأیید کند»: the real verb comes after
         if (i > 0 && i + 1 < end && Lexicon.Duty.Contains(Tokens[i - 1].Word) && (w is "است" or "هست" or "هستند" or "نیست" or "نیستند" || (w is "دارد" or "دارند" or "داره" or "دارن" && Word(i + 1) is "که" or "تا"))) return false;
@@ -834,6 +845,15 @@ internal sealed class ProcessText
         if (i > 0 && Word(i - 1) == "قرار" && i + 2 < end && !Tokens[i + 1].Comma) return false;
         // «داده شده است»: the last of a run of verbs ends it; «ایراد داشت برگردد …» are two
         return i + 1 >= end || !(Lexicon.Finite.Contains(Tokens[i + 1].Word) && Tokens[i + 1].Before.Length == 0) || (w is not ("شده" or "کرده") && Word(i + 1) is "تمومه" or "تمامه" or "برگردد" or "برگردند" or "بازگردد" or "برگرده" or "برمیگرده" or "برمیگردد");
+    }
+
+    /// <summary>The words before this one, back to a comma or the start of the sentence, open with «اگر».</summary>
+    private bool Wondered(int i)
+    {
+        var from = i;
+        while (from > 0 && i - from < 10 && _sentence[from - 1] == _sentence[i] && !Tokens[from].Comma) from--;
+        while (from < i && Word(from) is "و" or "ولی" or "اما" or "حالا" or "حال") from++;
+        return Starts(from, Lexicon.If, i) > 0;
     }
 
     /// <summary>A participle that is this clause's verb («… را تطبیق داده و …»), not a word about a noun («اقدام انجام‌شده و تاریخ»)
@@ -1025,6 +1045,7 @@ internal sealed class ProcessText
     private static readonly string[][] Deadlines = Lexicon.Phrases("ظرف", "حداکثر", "مهلت", "طی", "در مدت", "فرصت", "تا", "در عرض", "کمتر از", "در کمتر از", "موعد", "وقت", "نباید", "در");
     private static readonly string[][] Waits = Lexicon.Phrases("صبر", "منتظر", "انتظار", "پس از گذشت", "بعد از گذشت", "پس از", "بعد از", "مکث", "توقف", "گذشت", "بگذرد", "بعد", "پس از ان");
     private static readonly string[][] EachStep = Lexicon.Phrases("هر مرحله", "هر یک از مراحل", "هر کدام از مراحل", "همه مراحل", "همه ی مراحل", "تمام مراحل", "تمامی مراحل", "کلیه مراحل", "هر گام", "هر نفر", "هر کس", "هر کار", "هر کدام", "هر یک", "هریک");
+    private static readonly string[][] EachOfThem = Lexicon.Phrases("هر کدام", "هر یک", "هریک", "هرکدام", "هر دو", "هردو");
     private static readonly string[][] WholeCase = Lexicon.Phrases("کل فرایند", "کل فراینده", "کل پرونده", "کل درخواست", "کل کار", "کل مراحل", "در مجموع", "مجموعا", "از ابتدا تا انتها", "کل مدت", "سرجمع", "از زمان ثبت تا پایان", "از ثبت تا پایان", "از اغاز تا پایان", "از ابتدا تا پایان", "از شروع تا پایان", "از لحظه ثبت تا پایان", "از اول تا اخر", "از اول تا اخرش", "از ثبت تا", "از زمان ثبت تا", "از اغاز تا", "از شروع تا", "از ابتدا تا", "از لحظه ثبت تا", "سرتاسر", "کل این کار", "کل این فرایند", "کل این روال", "سر جمع", "همه کارها", "همه فرایند", "تمام فرایند", "کل روال", "کل ماجرا", "کل ماجرا", "کل قضیه", "کل داستان", "کل جریان", "کل گردش", "کل گردش کار");
 
     private static readonly string[][] MustNot = Lexicon.Phrases("نباید"), MustNot3 = Lexicon.Phrases("نباید", "حداکثر", "ظرف"), Past = Lexicon.Phrases("تجاوز", "بیشتر", "فراتر"), Within = Lexicon.Phrases("حداکثر", "ظرف", "مهلت", "طی", "در مدت", "در عرض", "تا");
@@ -1057,8 +1078,12 @@ internal sealed class ProcessText
         var whole = Enumerable.Range(Math.Max(0, from - 16), Math.Min(16, from)).Where(j => _sentence[j] == s && Word(j) == "از" && Word(j + 1) is "ثبت" or "زمان" or "لحظه" or "اغاز" or "شروع" or "دریافت" or "وصول" or "اعلام" or "درخواست" or "ارسال" or "ابتدا" or "اول").ToList() is { Count: > 0 } since
             && Enumerable.Range(since[0] + 2, Math.Max(0, from - since[0] - 2)).Any(j => Word(j) == "تا" && !Tokens[j + 1].Number && !IsNumberWord(Word(j + 1)));
         if (whole && (InSentence(MustNot3) || Near(Lexicon.More, 3, 0))) return (SaidDuration.Deadline, SaidDuration.Case);
-        if (Word(from - 1) == "تا" && (Word(from - 2) is "های" or "هایی" || Word(from - 2).EndsWith("های", StringComparison.Ordinal))) return (SaidDuration.Value, SaidDuration.Step);
-        var scope = InSentence(WholeCase) ? SaidDuration.Case : InSentence(EachStep) ? SaidDuration.Each : SaidDuration.Step;
+        // («درخواست‌های تا ۵ روز»، «درخواست‌های کمتر از ۵ روز»)
+        var ranged = Word(from - 1) == "تا" ? from - 2 : Enumerable.Range(Math.Max(1, from - 3), Math.Min(3, Math.Max(0, from - 1))).Where(j => Starts(j, Lexicon.Less) is > 0 and var n && j + n == from).Select(j => j - 1).DefaultIfEmpty(-1).First();
+        if (ranged > 0 && (Word(ranged) is "های" or "هایی" || Word(ranged).EndsWith("های", StringComparison.Ordinal))) return (SaidDuration.Value, SaidDuration.Step);
+        // («اداره مالی و اداره بازرسی … هر یک ظرف دو روز کاری نظر خود را ثبت می‌کنند»: of those named there)
+        var theirs = clause is { HasVerb: true, At.Count: > 6 } && Word(clause.At[^1]) is "کنند" or "دهند" or "نویسند" or "نمایند" or "گذارند" or "کنن" or "میکنند" or "میدهند" && clause.At.Any(i => i < from && Starts(i, EachOfThem) > 0) && !clause.At.Any(i => Word(i) is "مرحله" or "مراحل" or "گام");
+        var scope = InSentence(WholeCase) ? SaidDuration.Case : InSentence(EachStep) && !theirs ? SaidDuration.Each : SaidDuration.Step;
         if (clause.Key == "due") return (SaidDuration.Deadline, scope);
         if (clause.Key == "escalation") return (SaidDuration.Wait, scope);
         // «این کار بیشتر از سه روز کاری طول نکشد»، «بیشتر از … وقت نبرد»
@@ -1068,6 +1093,8 @@ internal sealed class ProcessText
         if (InSentence(MustNot) && (Near(Lexicon.More, 3, 0) || Near(Past, 3, 3))) return (SaidDuration.Deadline, scope);
         if (Tokens[to].Word is "روزه" or "ساعته" && to + 2 < Tokens.Count && _sentence[to + 1] == s && Tokens[to + 1].Before.Length == 0 && !clause.IsCondition && Word(to + 1) is not ("را" or "و" or "به" or "از" or "در" or "که" or "با" or "است" or "ای" or "یا" or "هم") && !Lexicon.Finite.Contains(Word(to + 1)) && !Lexicon.JoinedVerb(Word(to + 1)) && !Lexicon.Continuous.Contains(Word(to + 1)) && !Lexicon.Data.Contains(Word(from - 1)) && Word(from - 1) is not ("مرخصی" or "ماموریت" or "دوره" or "سفر")) return (SaidDuration.Deadline, scope);
         if (Near(Lexicon.More, 3, 0) || Near(Lexicon.AtLeast, 2, 2)) return (SaidDuration.Value, scope);
+        // «برای تعداد روز کمتر از ۵ روز»: compared with what is counted so
+        if (Enumerable.Range(Math.Max(1, from - 4), Math.Max(0, Math.Min(4, from - 1))).Any(j => j < from && _sentence[j - 1] == s && Starts(j, Lexicon.Less) is > 0 and var n && j + n == from && (Word(j - 1) is "مدت" or "سابقه" or "مرخصی" or "ماموریت" or "سن" || Lexicon.Units.Contains(Word(j - 1)) && Word(j - 2) is "تعداد" or "مدت" or "میزان"))) return (SaidDuration.Value, scope);
         if (clause.IsCondition) return (Near(Waits, 3, 5) ? SaidDuration.Wait : SaidDuration.Value, scope);
         // «سی روز پس از …»، «۳ روز بعد»، «پس از ۱۰ روز»
         if (Near(Waits, 3, 2) && !Near(Within, 3, 0)) return (SaidDuration.Wait, scope);

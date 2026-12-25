@@ -90,6 +90,38 @@ internal static partial class PlainText
         return Joined().Replace(sb.ToString(), "${m}\u200c");
     }
 
+    [GeneratedRegex(@"^\s*(?:(?:فرایند|فرآیند|پروسه|روال|گردش[\s\u200c]*کار)\s+(?!های))?")] private static partial Regex Flow();
+
+    /// <summary>
+    /// «درخواست دسترسی به سامانه: کارمند نام سامانه و دلیل را می‌نویسد. …»: what stands before the colon, on the line of what somebody does, is the
+    /// process's name; null when the text does not begin so («کارمند: …»، «شرح کار: …» are other headings).
+    /// </summary>
+    public static string? Titled(string text, IReadOnlyList<(string Kind, string Name)> names)
+    {
+        var colon = text.IndexOf(':', StringComparison.Ordinal);
+        if (colon is < 5 or > 90 || colon + 1 >= text.Length || text.AsSpan(0, colon).Trim().IndexOfAny("\n.؛;،,؟?!()«»") >= 0) return null;
+        var line = text.IndexOf('\n', colon) is >= 0 and var ends ? ends : text.Length;
+        if (text[(colon + 1)..line].Trim().Length < 10) return null;
+        var title = text[..colon].Trim();
+        var words = ComposerText.Words(title).Select(Lexicon.Read).ToList();
+        if (words.Count is < 2 or > 9 || words.Any(w => Lexicon.Finite.Contains(w) && !Lexicon.NounVerbs.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || w is "که" or "اگر" or "را" or "باید" or "مرحله" or "گام" or "مراحل")) return null;
+        static bool Is(IReadOnlyList<string> w, string[][] phrases) => phrases.Any(p => p.SequenceEqual(w));
+        if (Is(words, Lexicon.Heading) || Is(words, Lexicon.Aside) || Lexicon.Keys.Any(k => Is(words, k.Words)) || words[0] is "نام" or "عنوان" or "موضوع") return null;
+        var read = new ProcessText(text);
+        // («HR» is written out in it: the mark stands elsewhere)
+        (text, colon) = (read.Source, read.Source.IndexOf(':', StringComparison.Ordinal));
+        var first = Enumerable.Range(0, read.Tokens.Count).FirstOrDefault(i => read.Tokens[i].Start > colon, -1);
+        if (first <= 0) return null;
+        var who = new ActorReader(read, names) { Opening = false };
+        if (who.All(new Clause { At = [.. Enumerable.Range(0, first)] }, labelled: true).Any(a => a.From == 0)) return null;
+        // (somebody begins: «کارمند …»، «مدیر مالی …»)
+        var after = first;
+        while (after < read.Tokens.Count && read.Starts(after, Lexicon.Leads) is > 0 and var lead) after += lead;
+        if (after >= read.Tokens.Count || read.Starts(after, Lexicon.Applicants) == 0 && who.NameAt(new Clause { At = [.. Enumerable.Range(after, Math.Min(read.Tokens.Count, after + 12) - after)] }, 0) is null) return null;
+        var name = Flow().Replace(title, "", 1).Trim();
+        return $"نام فرایند: {(name.Length < 3 ? title : name)}\n{text[(colon + 1)..].TrimStart()}";
+    }
+
     /// <summary>The plain text, and whether something was understood that is to be looked at; null when nothing was to be made plain.</summary>
     public static (string Text, bool Guessed)? Rewrite(string text)
     {

@@ -49,7 +49,7 @@ internal sealed class WriterText
         // (a quick look: nobody speaks of themselves in most texts)
         if (!ComposerText.Words(text).Any(w => Me.Contains(w) || Mine.ContainsKey(w) || w.Length > 2 && w[^1] == 'م' && (Verbs.ContainsKey(w) || Acts(w)))) return null;
         var one = new WriterText(text, names);
-        return one.Written(text, ref me);
+        return one.Written(ref me);
     }
 
     private static bool Acts(string w) => !Speech.Contains(w) && !w.EndsWith("یم", StringComparison.Ordinal) && (Verbs.ContainsKey(w) || w.StartsWith("می", StringComparison.Ordinal) && w.Length > 4 && Lexicon.JoinedVerb(w) || Third(w) is not null);
@@ -73,12 +73,14 @@ internal sealed class WriterText
         // («کوتاه می‌نویسم»، «خلاصه می‌گویم»: nothing is written there)
         if (w is "نویسم" or "مینویسم" or "بنویسم" or "نوشتم" && !Enumerable.Range(Math.Max(0, i - 14), Math.Min(14, i)).Any(j => Same(j, i) && (W(j) == "را" || Lexicon.Data.Contains(W(j))))) return null;
         if (Enumerable.Range(Math.Max(0, i - 6), Math.Min(6, i)).Any(j => Same(j, i) && W(j) is "خواهم" or "خواستم" or "خوام" or "میخواهم" or "میخوام")) return null;
+        // («می‌خواهم فرایند تمدید گواهی امنیتی سرورها را طراحی کنم»: however long its name)
+        if (Enumerable.Range(Math.Max(0, i - 20), Math.Min(20, i)).LastOrDefault(j => Same(j, i) && W(j) is "خواهم" or "خواستم" or "خوام" or "میخواهم" or "میخوام", -1) is >= 0 and var wish && !Enumerable.Range(wish + 1, i - wish - 1).Any(j => Me.Contains(W(j)) || W(j) is "وقتی" or "بعد" or "سپس" or "تا" || Lexicon.Finite.Contains(W(j)))) return null;
         if (i > 0 && Lexicon.Continuous.Contains(W(i - 1)) && Same(i - 1, i)) return Third(w);
         if (Verbs.TryGetValue(w, out var third)) return third;
         return w.StartsWith("می", StringComparison.Ordinal) && Third(w[2..]) is { } joined ? "می‌" + joined : null;
     }
 
-    private string? Written(string source, ref string? me)
+    private string? Written(ref string? me)
     {
         var n = _text.Tokens.Count;
         var edits = new List<(int From, int To, string Text)>();
@@ -98,7 +100,7 @@ internal sealed class WriterText
         if (me is null && acts.Count > 0) me = !Before(acts[0]) && Subject(acts[0]) ? "متقاضی" : Writer;
         if (me is null or "متقاضی")
             for (var i = 0; i < n; i++) if (Mine.TryGetValue(W(i), out var manager) && !_text.Tokens[i].Quoted && (W(i) != "مستقیمم" || i > 0 && W(i - 1) is "مدیر" or "سرپرست" or "رییس")) edits.Add((i, i, manager));
-        if (me is null) return edits.Count == 0 ? null : Edited(source, edits);
+        if (me is null) return edits.Count == 0 ? null : Edited(edits);
         var last = -1;
         foreach (var i in acts)
         {
@@ -116,7 +118,7 @@ internal sealed class WriterText
             if (Me.Contains(W(i)) && !_text.Tokens[i].Quoted && !edits.Any(e => i >= e.From && i <= e.To)
                 // («خود من», «من خودم»: once)
                 && !(W(i) == "خودم" && i > 0 && Me.Contains(W(i - 1)) && Same(i - 1, i))) edits.Add((i > 0 && W(i - 1) == "خود" && Same(i - 1, i) ? i - 1 : i, W(i + 1) == "خودم" && Same(i, Math.Min(i + 1, n - 1)) ? i + 1 : i, me));
-        return edits.Count == 0 ? null : Edited(source, edits);
+        return edits.Count == 0 ? null : Edited(edits);
 
         // somebody else does something before it
         bool Before(int i) => _text.Clauses.Any(c => c.At.Count > 0 && c.At[^1] < Start(i) && c.HasVerb && _who.Performers(c).Count > 0 && c.At.Any(x => Lexicon.Work.Contains(W(x)) || Lexicon.Approve.Contains(W(x))));
@@ -124,8 +126,9 @@ internal sealed class WriterText
         bool Subject(int i) => Enumerable.Range(Start(i), i - Start(i)).Any(j => Me.Contains(W(j))) || Lexicon.Enter.Contains(W(i - 1)) || Lexicon.Enter.Contains(W(i - 2));
     }
 
-    private string Edited(string source, List<(int From, int To, string Text)> edits)
+    private string Edited(List<(int From, int To, string Text)> edits)
     {
+        var source = _text.Source;
         var sb = new StringBuilder();
         var done = 0;
         foreach (var (from, to, words) in edits.OrderBy(e => e.From).ThenBy(e => e.To))

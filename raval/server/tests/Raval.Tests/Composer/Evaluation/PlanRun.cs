@@ -54,7 +54,7 @@ internal static class PlanRun
         {
             s.Kind, s.Kind == StepKinds.Notify ? "to " + Who(s.Notice?.To) + " " + (s.Notice?.Channel ?? "inbox") : s.Kind == StepKinds.Wait ? Time(s.Wait) : Who(s.Actor),
             s.Fills.Count > 0 ? "{" + string.Join("، ", s.Fills.Select(ComposerText.Norm).Order(StringComparer.Ordinal)) + "}" : "", s.Due is { } due ? "due " + Time(due) : "",
-            s.Kind == StepKinds.Approval ? "refused " + (s.OnReject ?? "end") : "", s.Escalation is { } late ? $"late {Time(late.After)} {Who(late.To)}" : "", s.Actor?.Pick is { } pick and not "claim" ? pick : "",
+            s.Kind == StepKinds.Approval ? "refused " + (s.OnReject ?? "end") : "", s.Escalation is { } late ? $"late {late.Action} {Time(late.After)} {Who(late.To)}" : "", s.Actor?.Pick is { } pick and not "claim" ? pick : "",
         }.Where(p => p.Length > 0));
 
         // («همان کارشناس»: whoever did that step)

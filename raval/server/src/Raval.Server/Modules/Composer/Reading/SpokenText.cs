@@ -17,7 +17,7 @@ internal static partial class SpokenText
     private static readonly HashSet<string> Writes = Lexicon.Set("بنویسم نویسم مینویسم مینوشتم نوشتم");
     /// <summary>The same with a verb that says other things too: only beside a question or a piece of information.</summary>
     private static readonly HashSet<string> Puts = Lexicon.Set("بزنم میزنم بذارم بگذارم میذارم میذاشتم بفرستم میفرستم بگم بگویم");
-    private static readonly HashSet<string> Asked = Lexicon.Set("چند چه چی چیا چیه چیست کدام کجا کجاست کجاس کی کیه کیست چقدر چقدره چقد چرا");
+    private static readonly HashSet<string> Asked = Lexicon.Set("چند چه چی چیا چیه چیست کدام کجا کجاست کجاس کی کیه کیست چقدر چقدره چقد چرا چندتا چندتاست چندتاس چنده");
     private static readonly HashSet<string> Verbs = Lexicon.Set("میخوام میخواهم خواهم خوام میخواد میرم برم بروم میره میاد میان بیان بیاد میشه میشن شده شد بود هست است هستن هستند دارم داره دارن میدم بدم میگیرم بگیرم میخورم رفته اومده بره برن باشه نیاز لازم دارند");
     private static readonly HashSet<string> Leads = Lexicon.Set("و هم رو را از با به در برای تو سر این ان یک که اصلا مثلا یعنی دقیقا الان");
     /// <summary>Places called by a name («کدوم شرکت» → نام شرکت).</summary>
@@ -38,6 +38,7 @@ internal static partial class SpokenText
     public static string? Rewrite(string text, IReadOnlyList<(string Kind, string Name)> names)
     {
         var read = new ProcessText(text);
+        text = read.Source;
         var at = Wish(read);
         if (at is not { } verb) return null;
         var sentences = Sentences(read);
@@ -173,7 +174,9 @@ internal static partial class SpokenText
                 case "چند" when Next() is "ساعت" or "ساعته" or "روز" or "روزه" or "دقیقه" or "دقیقهای" or "ماه" or "ماهه":
                     label = "مدت" + (noun.Count > 0 ? " " + read.Raw(noun) : "") + " (به " + (Next().StartsWith("ساعت", StringComparison.Ordinal) ? "ساعت" : Next().StartsWith("روز", StringComparison.Ordinal) ? "روز" : Next().StartsWith("ماه", StringComparison.Ordinal) ? "ماه" : "دقیقه") + ")"; skip = 1; break;
                 case "چند" when Next() is "تا" or "عدد" or "دونه" or "دانه": label = "تعداد" + (i + 2 <= to && !Verbs.Contains(Next(2)) && !read.Tokens[i + 2].Comma ? " " + read.Raw(i + 2, i + 2) : noun.Count > 0 ? " " + read.Raw(noun) : ""); skip = 2; break;
-                case "چند" or "چقدر" or "چقدره" or "چقد": label = noun.Count > 0 ? Worth(Bare(read, noun)) : "مبلغ"; break;
+                case "چندتا" or "چندتاست" or "چندتاس": label = noun.Count > 0 ? read.Word(noun[0]) == "تعداد" ? Bare(read, noun) : "تعداد " + read.Raw(noun) : "تعداد"; break;
+                case "کی" when noun.Count > 0 && Lexicon.Data.Contains(read.Word(noun[0])): label = Bare(read, [.. before.Where(j => !Leads.Contains(read.Word(j)))]); break;
+                case "چند" or "چقدر" or "چقدره" or "چقد" or "چنده": label = noun.Count > 0 ? Worth(Bare(read, noun)) : "مبلغ"; break;
                 case "چه" when Next() is "روزی" or "تاریخی" or "زمانی" or "وقتی" or "موقعی": label = "تاریخ"; skip = 1; break;
                 case "چه" when Next() is "ساعتی": label = "ساعت"; skip = 1; break;
                 case "چه" when Next() is "کاری" or "منظوری" or "دلیلی" or "علتی": label = "علت"; skip = 1; break;
@@ -217,10 +220,13 @@ internal static partial class SpokenText
         var last = words[^1];
         // («عکسشم»: «عکسش هم»)
         foreach (var ending in new[] { "شونم", "شم", "ش", "م", "مون" })
-            if (last.Length > ending.Length + 2 && last.EndsWith(ending, StringComparison.Ordinal) && !(ending == "م" && last is "نام" or "فرم" or "اسم" or "قلم" or "رقم" or "تیم" or "سهم" or "حجم")) { last = last[..^ending.Length].TrimEnd('\u200c'); break; }
+            if (last.Length > ending.Length + 2 && last.EndsWith(ending, StringComparison.Ordinal) && !(ending == "ش" && OfItself().IsMatch(last)) && !(ending == "م" && last is "نام" or "فرم" or "اسم" or "قلم" or "رقم" or "تیم" or "سهم" or "حجم")) { last = last[..^ending.Length].TrimEnd('\u200c'); break; }
         words[^1] = ComposerText.Norm(last) is "الان" or "فعلی" ? "فعلی" : last;
         return string.Join(' ', words.Where((w, k) => !(k == 0 && ComposerText.Norm(w) is "و" or "هم")));
     }
+
+    /// <summary>Words that end so themselves («سفارش»، «آموزش»، «فروش»، «بخش»).</summary>
+    [GeneratedRegex(@"(?:ارش|یرش|رزش|وزش|روش|ایش|اهش|وهش|ردش|انش|نجش|وشش|کشش|ترش|خش|قش|فش)$")] private static partial Regex OfItself();
 
     private static string Worth(string noun) => ComposerText.Norm(noun) switch { "خرج" or "خرجش" => "هزینه", "پول" or "پولش" => "مبلغ", _ => noun };
 

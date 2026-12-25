@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Raval.Core.Persian;
 using Raval.Modules.Composer.Compile;
 using Raval.Modules.Composer.Model;
@@ -14,7 +15,7 @@ internal sealed record SaidCondition(PlanCondition Condition, bool OnOutcome = f
 /// label its words or its unit name, a choice of a label («اگر سیار باشد»), a yes/no, an approval's outcome — else the fact
 /// itself, for the plan to have someone enter it. A label the text does not have is given as the text words it.
 /// </summary>
-internal static class ConditionReader
+internal static partial class ConditionReader
 {
     private static readonly string[][] Equal = Lexicon.Phrases("برابر با", "برابر", "مساوی با", "مساوی", "معادل");
     private static readonly HashSet<string> Noise = Lexicon.Set("پس بعد سپس انگاه حالا اگر چنانچه فقط تنها ولی اما و که برای در صورتی صورت وقتی هرگاه درخواست درخواستهایی هایی ها های ان انها این اش البته مورد خصوص باشد بود است شد شود نیز هم را به از با همه تمام پرونده مگر جز بجز غیر اینکه یا وثایق مبالغ هنوز همچنان حالتی");
@@ -92,11 +93,13 @@ internal static class ConditionReader
                 : text.Starts(c.At[k], Lexicon.AtLeast) is > 0 and var least ? (ConditionOps.Gte, least)
                 : text.Starts(c.At[k], Lexicon.AtMost) is > 0 and var most ? (ConditionOps.Lte, most)
                 : text.Starts(c.At[k], Equal) is > 0 and var equal ? (ConditionOps.Eq, equal)
+                // «سال ساخت قبل از ۱۳۷۰»، «تاریخ ثبت بعد از ۱۴۰۰»: a year
+                : text.Word(c.At[k]) is "قبل" or "پیش" or "بعد" or "پس" && k + 2 < c.At.Count && text.Word(c.At[k + 1]) == "از" && text.Tokens[c.At[k + 2]].Word is { Length: 4 } year && int.TryParse(year, out var when0) && when0 is > 1250 and < 1500 ? (text.Word(c.At[k]) is "قبل" or "پیش" ? ConditionOps.Lt : ConditionOps.Gt, 2)
                 // «وثایق با ارزش تا ۳ میلیارد تومان»
                 : text.Word(c.At[k]) == "تا" && k + 1 < c.At.Count && (text.Tokens[c.At[k + 1]].Number || PersianAmount.TryParse(text.Word(c.At[k + 1]), out _)) ? (ConditionOps.Lte, 1)
                 // «برآورد هزینه از دو میلیارد تومان بیشتر باشد»
                 : text.Word(c.At[k]) == "از" && Enumerable.Range(k + 1, Math.Max(0, Math.Min(c.At.Count, k + 8) - k - 1)).FirstOrDefault(j => text.Word(c.At[j]) is "بیشتر" or "بالاتر" or "کمتر" or "پایینتر" or "بگذرد" or "بگذره" or "تجاوز" or "عبور", -1) is > 0 and var said2
-                    && PersianAmount.TryParse(string.Join(' ', c.At.Skip(k + 1).Take(said2 - k - 1).Select(text.Word)), out _) ? (text.Word(c.At[said2]) is "کمتر" or "پایینتر" ? ConditionOps.Lt : ConditionOps.Gt, 1) : (null, 0);
+                    && PersianAmount.TryParse(string.Join(' ', c.At.Skip(k + 1).Take(said2 - k - 1).Select(text.Word).Where(w => w is not ("هم" or "نیز"))), out _) ? (text.Word(c.At[said2]) is "کمتر" or "پایینتر" ? ConditionOps.Lt : ConditionOps.Gt, 1) : (null, 0);
             // («بیشتر از ۵۰ میلیون و | کمتر از ۲۰۰ میلیون»: «و کمتر» goes on to a number of its own)
             if (op is null || text.Word(c.At[k]) is "و" or "یا" && k + length < c.At.Count && text.Word(c.At[k + length]) == "از") continue;
             var from = k + length;
@@ -145,7 +148,7 @@ internal static class ConditionReader
             if (field is null && !money && before.All(i => Noise.Contains(text.Word(i))) && TimeMeasure.Of(value) is not null)
                 field = (c.IsCondition ? text.Clauses.Where(x => x.IsCondition && x.Index < c.Index && x.Index >= c.Index - 8 && x.Part == c.Part) : []).Reverse().SelectMany(x => Comparisons(text, x, labels, said)).FirstOrDefault(x => x.Field is { Length: > 0 } && TimeMeasure.Of(x.Value) is not null)?.Field
                     ?? (labels.Where(l => ComposerText.Words(l.Label) is ["مدت", ..] or ["طول", ..]).ToList() is [var lasts] ? lasts.Label : null);
-            found.Add(new PlanCondition { Text = said, Field = field ?? Phrase(text, before), Op = op, Value = value });
+            found.Add(new PlanCondition { Text = said, Field = field ?? Measured(Phrase(text, before), [.. c.At.Skip(to).Take(1).Select(text.Word).Concat(ComposerText.Words(value))], money), Op = op, Value = value });
             past = to;
             k = Math.Max(k, to - 1);
         }
@@ -184,7 +187,9 @@ internal static class ConditionReader
         // («اصلاح اسناد بالاتر از ۵۰ میلیون تومان» is not about «شرح اصلاح»; «بیش از ۲۰ درصد» about what is said in percent)
         // («وام‌های بیش از ۳۶ قسط»: no amount of money)
         var counts = !money && after.Any(i => Lexicon.Counted.Contains(text.Word(i)));
-        bool Fits(SaidLabel l) => l.Options.Count == 0 && !l.YesNo && !(counts && LabelTypes.Of(l.Label) == "currency") && !(money && LabelTypes.Of(l.Label) is "textarea" or "date" or "datetime" or "file" or "files" or "nationalCode" or "mobile" or "phone" or "orgUnit" or "email");
+        // («اگر مرخصی بیشتر از ۵ روز باشد» is about neither «دلیل مرخصی» nor «تاریخ پایان مرخصی»)
+        bool Fits(SaidLabel l) => l.Options.Count == 0 && !l.YesNo && !(counts && LabelTypes.Of(l.Label) == "currency") && !(money && ComposerText.Words(l.Label)[0] is "تعداد")
+            && !((money || counts) && (LabelTypes.Of(l.Label) is "textarea" or "date" or "datetime" or "file" or "files" or "nationalCode" or "mobile" or "phone" or "orgUnit" or "email" || ComposerText.Words(l.Label)[0] is "شماره" or "کد" or "شناسه" or "نام" or "عنوان" or "موضوع" or "سریال" or "دلیل" or "علت" or "نوع" or "محل" or "نشانی" or "ادرس" or "وضعیت"));
         if (!money && labels.Where(l => l.Unit is { } u && after.Any(i => ProcessText.SameWord(text.Word(i), u))).ToList() is { Count: > 0 } measured && (measured.Count == 1 || before.All(i => Noise.Contains(text.Word(i))))) return measured[^1].Label;
         // «مبلغ درخواست» beside «مبلغ مصوب»: the one said by its whole name
         if (labels.Where(l => Fits(l) && text.Find(l.Was ?? l.Label).Any(p => before.Contains(p.From) && before.Contains(p.To))).OrderByDescending(l => ComposerText.Words(l.Label).Length).FirstOrDefault() is { } named) return named.Label;
@@ -200,6 +205,21 @@ internal static class ConditionReader
         var amounts = labels.Where(l => LabelTypes.Of(l.Label) == "currency").ToList();
         return amounts.Count == 1 || before.All(i => Noise.Contains(text.Word(i)) || Lexicon.Finite.Contains(text.Word(i))) ? amounts.LastOrDefault()?.Label : null;
     }
+
+    /// <summary>What a number measures that nothing in the text is named for: «اگر بیشتر از ۵ روز باشد» → «تعداد روز»، «اگر مرخصی بیشتر از ۵ روز باشد» →
+    /// «تعداد روز مرخصی»، «اگر خرید بیشتر از ۵۰ میلیون تومان باشد» → «مبلغ خرید».</summary>
+    private static string? Measured(string? phrase, string[] number, bool money)
+    {
+        var unit = money ? null : number.FirstOrDefault(Lexicon.Counted.Contains);
+        if (phrase is null) return money ? "مبلغ" : unit switch { null => null, "درصد" => "درصد", "نفر" => "تعداد نفرات", _ => "تعداد " + unit };
+        var words = ComposerText.Words(phrase);
+        if (!money && unit is null || words.Length > 3 || Measures.Contains(words[0]) || LabelTypes.Of(phrase) is "number" or "currency" or "percent" or "date" or "datetime") return phrase;
+        var one = Many().Replace(phrase, "");
+        return money ? "مبلغ " + one : unit switch { "درصد" => "درصد " + one, _ when TimeMeasure.Of(unit) is not null => $"تعداد {unit} {one}", _ => "تعداد " + phrase };
+    }
+
+    private static readonly HashSet<string> Measures = Lexicon.Set("مدت طول میزان مقدار سن سابقه سنوات فاصله زمان درصد سهم نرخ سود معدل حجم وزن متراژ مساحت حقوق درامد گردش تاخیر دیرکرد فروش سرمایه بدهی موجودی کسری مازاد مغایرت خسارت ضرر زیان تخفیف جریمه سقف");
+    [GeneratedRegex(@"[\s\u200c]?(?:ها|های|هایی)$")] private static partial Regex Many();
 
     /// <summary>The words before a comparison, as a label («اگر برآورد قیمت» → «برآورد قیمت»).</summary>
     private static string? Phrase(ProcessText text, List<int> at)
@@ -286,7 +306,14 @@ internal static class ConditionReader
     {
         var asked = labels.Where(l => l.YesNo).ToList();
         if (asked.Count == 0) return null;
-        var best = asked.Select((l, i) => (l, i, s: Share(text, l.Label, c))).Where(x => x.s >= 0.6).OrderByDescending(x => x.s).ThenByDescending(x => x.i).FirstOrDefault();
+        // («نوع درخواست عادی» is not what «نوع درخواست فوری است» asks: each says something the other does not)
+        bool Another(SaidLabel l)
+        {
+            var its = ComposerText.Words(l.Label).Select(Lexicon.Read).ToList();
+            var own = c.At.Select(text.Word).Where(w => w.Length > 2 && !Noise.Contains(w) && !Lexicon.Filler.Contains(w) && !Lexicon.Finite.Contains(w) && !Lexicon.Continuous.Contains(w) && !Lexicon.Done.Contains(w) && !Lexicon.Negative.Contains(w)).ToList();
+            return own.Any(w => !its.Any(x => ProcessText.SameWord(x, w) || w[0] == 'ن' && w[1..] == x)) && its.Where(w => w.Length > 2 && !Noise.Contains(w) && !Lexicon.Filler.Contains(w) && !Lexicon.Finite.Contains(w) && !Lexicon.Done.Contains(w)).Any(x => !own.Any(w => ProcessText.SameWord(x, w)));
+        }
+        var best = asked.Select((l, i) => (l, i, s: Share(text, l.Label, c))).Where(x => x.s >= 0.6 && (x.s >= 0.99 || !Another(x.l))).OrderByDescending(x => x.s).ThenByDescending(x => x.i).FirstOrDefault();
         // «نرسیده» for «رسیده است»: the question's own word, said no to
         var asks = asked.SelectMany(l => ComposerText.Words(l.Label)).ToHashSet(StringComparer.Ordinal);
         var telling = c.At.Select(text.Word).Select(w => w.Length > 4 && w.StartsWith("نیا", StringComparison.Ordinal) && asks.Contains("ا" + w[3..]) ? "ا" + w[3..] : w.Length > 4 && w[0] == 'ن' && asks.Contains(w[1..]) ? w[1..] : w == "جا" && asks.Contains("جای") ? "جای" : w).Where(w => !Noise.Contains(w) && !Lexicon.Finite.Contains(w) && !Lexicon.Continuous.Contains(w)).ToList();
@@ -295,6 +322,8 @@ internal static class ConditionReader
         if (best.l is null && telling.Count == 0) best = (asked[^1], 0, 1);
         // «در صورت احراز تقلب» for «محرز بودن تقلب»: the one question about it
         if (best.l is null && telling.Count is 1 or 2 && asked.Where(l => ComposerText.Words(l.Label).Any(w => w.Length > 2 && telling.Any(t => ProcessText.SameWord(t, w)))).ToList() is [var one]) best = (one, 0, 1);
+        // «چنانچه این مهلت به پایان نرسیده باشد» after «که مهلت قانونی نگهداری دفاتر به پایان رسیده است یا خیر»: all it says is asked there
+        if (best.l is null && telling.Count >= 2 && asked.Where(l => ComposerText.Words(l.Label) is var its && telling.All(t => its.Any(w => ProcessText.SameWord(t, w)))).ToList() is [var whole]) best = (whole, 0, 1);
         return best.l is null ? null : new PlanCondition { Text = said, Field = best.l.Label, Op = negative ? ConditionOps.IsFalse : ConditionOps.IsTrue };
     }
 

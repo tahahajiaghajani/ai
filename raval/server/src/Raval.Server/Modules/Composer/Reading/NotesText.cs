@@ -11,7 +11,7 @@ namespace Raval.Modules.Composer.Reading;
 internal static partial class NotesText
 {
     [GeneratedRegex(@"\s*(?:→|⟶|⇒|➔|➜|-+>|=+>|»»)\s*")] private static partial Regex Arrow();
-    [GeneratedRegex(@"^\s*(?:[-–•*▪●◦·]|\(?[0-9۰-۹]{1,2}[.)\-–]?(?=\s))\s*")] private static partial Regex Bullet();
+    [GeneratedRegex(@"^\s*(?:[-–•*▪●◦·](?!-*>)|\(?[0-9۰-۹]{1,2}[.)\-–]?(?=\s))\s*")] private static partial Regex Bullet();
     [GeneratedRegex(@"\s+[-–—]\s+|\s*[:：]\s*|\s*؛\s*")] private static partial Regex Parts();
     [GeneratedRegex(@"\((?<i>[^()]*)\)")] private static partial Regex Parens();
     [GeneratedRegex(@"^\s*#{1,5}\s+")] private static partial Regex Heading();
@@ -186,6 +186,21 @@ internal static partial class NotesText
                 if (!bullet && !_made.OfType<Item>().Any() && Whose().Match(body) is { Success: true } first0 && IsActor(first0.Groups["a"].Value.Trim()) && IsFields(first0.Groups["r"].Value) && i + 1 < lines.Count && Arrow().IsMatch(lines[i + 1]))
                 {
                     Emit(new Item { Actor = first0.Groups["a"].Value.Trim(), Fields = [first0.Groups["r"].Value.Trim(' ', '.')], Raw = body });
+                    continue;
+                }
+                // «ثبت درخواست (هر همکاری که مهمان داره): نام بازدیدکننده + شرکت + تاریخ بازدید» over the lines of a flow
+                if (!bullet && !_made.OfType<Item>().Any() && !Arrow().IsMatch(body) && Whose().Match(body) is { Success: true } asked0 && Regex.Replace(asked0.Groups["a"].Value, @"\([^()]*\)", "").Trim() is var form0 && ComposerText.Words(form0) is { Length: >= 1 and <= 5 } names0
+                    && names0.Any(w => w is "درخواست" or "فرم" or "تقاضا") && !Said(form0) && IsFields(asked0.Groups["r"].Value) && lines.Skip(i + 1).FirstOrDefault(l => l.Trim().Length > 0) is { } flow && Arrow().IsMatch(flow))
+                {
+                    Emit(new Item { Work = form0, Actor = "متقاضی", Fields = [asked0.Groups["r"].Value.Trim(' ', '.')], Raw = body });
+                    continue;
+                }
+                // «تایید مدیر اداره IT / اگه reject شد => برگرده به درخواست‌دهنده»: the work, and then a sentence
+                if (Regex.Match(body, @"\s/\s*(?=(?:اگر|اگه|در صورت)\s)") is { Success: true, Index: > 3 } slash && Arrow().IsMatch(body[slash.Index..]) && !Arrow().IsMatch(body[..slash.Index]))
+                {
+                    Emit(Parse(body[..slash.Index].Trim()));
+                    var (if1, then1) = Arrow().Split(body[(slash.Index + slash.Length)..], 2) is [var x1, var x2] ? (x1.Trim(), x2.Trim()) : (body[(slash.Index + slash.Length)..].Trim(), "");
+                    if (_made.LastOrDefault() is Item over) over.Said.Add($"{if1}، {then1.TrimEnd('.')}"); else Line($"{if1}، {then1.TrimEnd('.')}.");
                     continue;
                 }
                 // «پیدا نشد: به کاربر خبر بده + پایان»
@@ -458,7 +473,8 @@ internal static partial class NotesText
         {
             var words = ComposerText.Words(text).Select(Lexicon.Read).ToList();
             if (words.Count is 0 or > 10) return null;
-            if (words[0] is "اگر" or "وقتی" or "چنانچه") return Regex.Replace(text, @"^\s*(?:اگر|اگه|وقتی|چنانچه)\s*", "");
+            // («تجهیزات همراه = بله»: it is so)
+            if (words[0] is "اگر" or "وقتی" or "چنانچه") return Regex.Replace(Regex.Replace(text, @"^\s*(?:اگر|اگه|وقتی|چنانچه)\s*", ""), @"^(?<a>[^=<>]{2,40}?)\s*=\s*(?<b>[^=<>،]{2,30})$", "${a} ${b} باشد");
             // «مهلت رد شد»: it passed
             if (words[0] == "مهلت" && words.Any(w => w is "رد" or "گذشت" or "تمام")) return "مهلت گذشت";
             if (words[^1] is "کرد" or "شد" or "نشد" or "نکرد" or "بود" or "نبود" or "باشد" or "داشت" or "نداشت" or "نخوند" or "شده" or "نشده" or "نداد" or "داد" or "نپذیرفت" or "پذیرفت" or "دارد" or "ندارد") return text;
@@ -489,7 +505,7 @@ internal static partial class NotesText
                 if (Only(inside) is { } only) { item.When ??= only; return " "; }
                 // «(هر کی زودتر برداشت)»: whoever takes it first, as it always is
                 if (ComposerText.Words(inside) is { Length: <= 7 } first0 && first0.Contains("زودتر")) return " ";
-                if (ComposerText.Norm(inside) is "به نوبت" or "نوبتی" or "کم کارترین") { item.Actor = (item.Actor ?? "") + "|" + inside; return " "; }
+                if (ComposerText.Norm(inside) is "به نوبت" or "نوبتی" or "کم کارترین" || ComposerText.Words(inside) is { Length: <= 6 } turns && turns[0] == "به" && turns[1..] is ["نوبت", "بین" or "میان", ..]) { item.Actor = (item.Actor ?? "") + "|" + inside; return " "; }
                 if (Said(inside) || label || !several) return m.Value;
                 item.Fields.Add(inside);
                 return " ";
@@ -511,6 +527,8 @@ internal static partial class NotesText
                 if (k > 0 && IsFields(segment)) { item.Fields.AddRange(segment.Split('+').Select(s => s.Trim())); continue; }
                 // «فروش مستقیم ، نام خریدار و قیمت فروش»
                 var comma = segment.IndexOf('،');
+                // «تایید مدیر مستقیم، SLA = ۴ ساعت کاری»
+                if (comma > 0 && item.Due is null && !Said(segment) && DueOf(segment[(comma + 1)..]) is { } within) { item.Due = within; work.Add(segment[..comma].Trim()); continue; }
                 if (comma > 0 && IsFields(segment[(comma + 1)..]) && !Said(segment)) { item.Fields.Add(segment[(comma + 1)..].Trim()); work.Add(segment[..comma].Trim()); continue; }
                 work.Add(segment);
             }
