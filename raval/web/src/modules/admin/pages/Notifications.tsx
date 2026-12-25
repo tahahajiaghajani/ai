@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Alert, Button, Card, Checkbox, Col, Drawer, Form, Input, InputNumber, Popconfirm, Radio, Row, Select, Space, Table, Tabs, Tag, Typography } from "antd";
+import { Alert, Button, Card, Checkbox, Col, Drawer, Form, Input, InputNumber, Popconfirm, Radio, Row, Select, Space, Table, Tabs, Tag, Typography, message } from "antd";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { api } from "@/app/api";
@@ -173,8 +173,15 @@ function TestSend() {
       </Col>
       <Col xs={24} lg={12}>
         <Card size="small" title="اعلان آزمایشی برای خودم">
-          <Typography.Paragraph>یک اعلان واقعی از مسیر صف ارسال می‌شود؛ بر اساس تنظیمات و ترجیحات شما به ایمیل یا پیامک هم می‌رسد.</Typography.Paragraph>
-          <Button onClick={() => run(() => api.post("/admin/notifications/test-me"), "اعلان آزمایشی فرستاده شد.")}>ارسال اعلان آزمایشی</Button>
+          <Typography.Paragraph>
+            یک اعلان واقعی از مسیر صف برای خودتان فرستاده می‌شود و با هر راهی که روشن است — هر چه ترجیحات شما باشد، در ساعت‌های سکوت هم — به ایمیل و شمارهٔ همراه نمایهٔ شما هم می‌رسد.
+          </Typography.Paragraph>
+          <Button onClick={async () => {
+            // the server says where it goes, and which channel that is on cannot reach you
+            const r = await run(() => api.post<{ complete: boolean; message: string }>("/admin/notifications/test-me"));
+            if (r?.complete) message.success(r.message);
+            else if (r) message.warning(r.message);
+          }}>ارسال اعلان آزمایشی</Button>
         </Card>
       </Col>
     </Row>

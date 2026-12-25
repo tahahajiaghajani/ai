@@ -22,12 +22,15 @@ public sealed record ChannelHealth(string Channel, bool On, int Failed, DateTime
         {
             if (!On) return $"ارسال {Name} خاموش است.";
             if (!Failing) return $"ارسال {Name} ناموفقی ندارد.";
-            var text = $"از {Jalali.Format(Since!.Value, true, true)} {PersianText.ToPersianDigits(Failed.ToString(System.Globalization.CultureInfo.InvariantCulture))} {Name} "
+            var count = PersianText.ToPersianDigits(Math.Min(Failed, DeliveryHealth.CountCap).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            var text = $"از {Jalali.Format(Since!.Value, true, true)} {(Failed > DeliveryHealth.CountCap ? "بیش از " + count : count)} {Name} "
                 + $"فرستاده نشد و هیچ {Name}ی پس از آن نرفته است؛ آخرین خطا: {Error}";
             if (Entries.Count > 0)
                 text += $" اگر این سرویس واقعاً روی همین سرور است، {string.Join("، ", Entries.Select(e => $"«{e}»"))} را در outbound.allowLocal در raval.json بنویسید "
                     + "و سرویس روال را دوباره راه‌اندازی کنید.";
-            return text + " پس از رفع مشکل، در «اعلان‌ها ← ارسال آزمایشی» «ارسال اعلان آزمایشی» را بزنید.";
+            return text + " پس از رفع مشکل، در «اعلان‌ها ← ارسال آزمایشی» «ارسال اعلان آزمایشی» را بزنید (با هر راهی که روشن است به "
+                + (Channel == "sms" ? "شمارهٔ همراه" : "نشانی ایمیل") + $" نمایهٔ خودتان می‌رود) یا با «ارسال مستقیم به یک نشانی» یک {Name} بفرستید: "
+                + $"نخستین {Name}ی که برود این هشدار را برطرف می‌کند.";
         }
     }
 }
@@ -38,33 +41,58 @@ public sealed record ChannelHealth(string Channel, bool On, int Failed, DateTime
 /// the mail server refuses — is recorded only in core.notification_deliveries and its job ends without a retry, so
 /// nothing else would tell of it: the health page's check «اعلان‌ها» and the alerts <c>notify:email</c> /
 /// <c>notify:sms</c> (<see cref="AlertRules.Delivery"/>) tell of a channel that is on and whose deliveries failed with
-/// none going since — within a day, and since the notification settings were last saved — quoting the newest error
-/// and, for a refused host, the entries outbound.allowLocal needs (<see cref="OutboundHosts"/>). A delivery that goes
-/// (a real notification: «ارسال اعلان آزمایشی») resolves it.
+/// none going since — within a day, and since the notification settings (either section: «notifications»,
+/// «notify_delivery») were last saved — quoting the newest error and, for a refused host, the entries
+/// outbound.allowLocal needs (<see cref="OutboundHosts"/>). What shows the channel works again resolves it: a delivery
+/// that goes (a real notification, or «ارسال اعلان آزمایشی», which goes on every channel that is on:
+/// <see cref="Raval.Modules.Notifications.NotificationsModule.TestKind"/>) or a direct test send that goes (its audit
+/// event, <see cref="Raval.Modules.Notifications.NotificationsModule.TestSentAction"/>).
 /// </summary>
 public static class DeliveryHealth
 {
     public static readonly string[] Channels = ["email", "sms"];
 
+    /// <summary>The failures counted at most: past it the check says «بیش از …» — a day of failures at a bank's volume is
+    /// never read whole.</summary>
+    public const int CountCap = 1000;
+
+    /// <summary>
+    /// A channel's failures since it last worked: how many (up to one past <see cref="CountCap"/>), since when and the
+    /// newest one's error. Each read is a short range of the channel's entries of <c>notification_deliveries_channel_idx</c>
+    /// (migration 0509), read in its order — the newest delivery that went, then the failures after it: counted up to the
+    /// cap, the oldest and the newest —, never the day's failures sorted. The channel is bound (<see cref="Args"/>), so the
+    /// plan is made for it.
+    /// </summary>
+    internal const string FailingSql = """
+        with w as materialized (
+          select greatest(now() - interval '1 day',
+            (select d.updated_at from core.notification_deliveries d
+             where d.status = 'sent' and d.channel = @channel and d.updated_at > now() - interval '1 day'
+             order by d.updated_at desc, d.notification_id desc limit 1),
+            (select max(a.at) from core.audit_log a
+             where a.action = @tested and a.at > now() - interval '1 day' and a.details->>'channel' = @channel and a.details->>'ok' = 'true'),
+            (select max(s.updated_at) from core.settings s where s.key in ('notifications', 'notify_delivery'))) as after)
+        select (select count(*) from (select 1 from core.notification_deliveries d
+                  where d.status = 'failed' and d.channel = @channel and d.updated_at > (select after from w)
+                  order by d.updated_at desc, d.notification_id desc limit @cap + 1) x)::int as failed,
+               (select d.updated_at from core.notification_deliveries d
+                where d.status = 'failed' and d.channel = @channel and d.updated_at > (select after from w)
+                order by d.updated_at, d.notification_id limit 1) as since,
+               (select d.last_error from core.notification_deliveries d
+                where d.status = 'failed' and d.channel = @channel and d.updated_at > (select after from w)
+                order by d.updated_at desc, d.notification_id desc limit 1) as error
+        """;
+
+    internal static object Args(string channel) => new { channel, tested = Raval.Modules.Notifications.NotificationsModule.TestSentAction, cap = CountCap };
+
     public static async Task<List<ChannelHealth>> Of(Db db, NotificationSettings ns, OutboundGuard? guard, CancellationToken ct)
     {
-        var failing = (await db.Query<(string Channel, int Failed, DateTime Since, string? Error)>("""
-            with went as (
-              select channel, max(updated_at) as at from core.notification_deliveries
-              where status = 'sent' and updated_at > now() - interval '1 day' group by channel)
-            select d.channel, count(*)::int, min(d.updated_at), (array_agg(d.last_error order by d.updated_at desc, d.notification_id desc))[1]
-            from core.notification_deliveries d left join went w on w.channel = d.channel
-            where d.status = 'failed' and d.updated_at > now() - interval '1 day' and (w.at is null or d.updated_at > w.at)
-              and d.updated_at > coalesce((select updated_at from core.settings where key = 'notifications'), '-infinity'::timestamptz)
-            group by d.channel
-            """, ct: ct)).ToDictionary(x => x.Channel);
         var list = new List<ChannelHealth>();
         foreach (var channel in Channels)
         {
-            var on = channel == "email"
-                ? ns.EmailEnabled && !string.IsNullOrWhiteSpace(ns.SmtpHost)
-                : ns.SmsEnabled && !string.IsNullOrWhiteSpace(ns.SmsUrlTemplate);
-            if (!on || !failing.TryGetValue(channel, out var f))
+            var on = channel == "email" ? Raval.Modules.Notifications.DeliveryChannels.EmailOn(ns) : Raval.Modules.Notifications.DeliveryChannels.SmsOn(ns);
+            var f = on ? await db.One<(int Failed, DateTime? Since, string? Error)>(FailingSql, Args(channel), ct) : default;
+            if (f.Failed == 0)
             {
                 list.Add(new(channel, on, 0, null, null, []));
                 continue;

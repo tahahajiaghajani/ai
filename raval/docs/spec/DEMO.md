@@ -248,12 +248,19 @@ UNC path — those are raval.json's (`RavalOptions`); hosts called by function s
 A refusal is not silent. An email or SMS the guard refuses fails for good (its job ends without a retry) and is told:
 the health page's check «اعلان‌ها (ایمیل و پیامک)» and the alerts `notify:email` / `notify:sms` (`DeliveryHealth`,
 `AlertRules.Delivery`, ManageSystem, after 15 minutes) name a channel that is on and whose deliveries failed with none
-going since — within a day and since the notification settings were saved —, quote the newest error and, for a refused
-host, the outbound.allowLocal entries it needs (`OutboundGuard.EntryFor`: never one for the database's port); one
-delivery that goes resolves it. An upgrade tells it before anyone misses a notice: `raval setup` resolves the hosts the
-settings and rows name (SMTP, the SMS gateway, the domain controllers, the enabled AI servers: `OutboundHosts`) and
-warns of each the guard refuses, with the entries that would open it — it never writes them into raval.json (proof:
+going since — within a day and since either notification settings section was saved —, quote the newest error and,
+for a refused host, the outbound.allowLocal entries it needs (`OutboundGuard.EntryFor`: never one for the database's
+port); what shows the channel works again resolves it: a delivery that goes — a notification's, or «ارسال اعلان
+آزمایشی», which goes to the presser on every channel that is on whatever the templates and their preferences say, past
+the quiet hours, and says which channel cannot reach them (`NotificationsModule.TestKind`) — or a direct test send that
+goes (its audit event). The failures are counted up to a cap («بیش از ۱۰۰۰»), each read a short range of
+`notification_deliveries_channel_idx` (migration 0509), never the day's failures sorted. An upgrade tells it before
+anyone misses a notice: `raval setup` resolves the hosts the settings and rows name (SMTP, the SMS gateway, the domain
+controllers, the enabled AI servers: `OutboundHosts`) and warns of each the guard refuses, with the entries that would
+open it — it never writes them into raval.json (proof:
 `HealthAlertTests.EmailsTheOutboundGuardRefusesAreToldWithTheEntryTheirHostNeeds`,
+`HealthAlertTests.AnSmsChannelRepairedIsResolvedByTheTestNotificationADirectTestOrASaveOfItsSettings`,
+`HealthAlertTests.ADayOfFailuresIsCountedUpToItsCapAndReadFromItsIndex`,
 `OutboundGuardTests.The_entry_that_would_open_a_refused_address_is_named_but_never_for_the_database_port`,
 `DevSetupTests.Setup_twice_then_status_backup_restore`).
 

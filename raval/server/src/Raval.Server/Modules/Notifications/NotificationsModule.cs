@@ -30,6 +30,15 @@ public sealed class NotificationsModule : IModule
     public int Order => 15;
     public string Name => "notifications";
 
+    /// <summary>The test notification an administrator sends themselves («ارسال اعلان آزمایشی»): it goes on every channel
+    /// that is on, to the addresses of their profile, whatever the template and their preferences say and past the quiet
+    /// hours (<see cref="NotificationDeliverJob"/>) — the step that shows a repaired channel works.</summary>
+    public const string TestKind = "system.test";
+
+    /// <summary>The audit event of a direct test send; one that went (<c>ok</c>) on a channel shows it works, as a delivery
+    /// that went does (<see cref="Raval.Modules.Admin.DeliveryHealth"/>).</summary>
+    public const string TestSentAction = "notifications.test_sent";
+
     /// <summary>Kinds raised by the platform, with Persian names for the preferences page (modules may raise others).</summary>
     public static readonly IReadOnlyDictionary<string, string> KnownKinds = new Dictionary<string, string>
     {
@@ -51,7 +60,7 @@ public sealed class NotificationsModule : IModule
         ["backup.failed"] = "خطای پشتیبان‌گیری",
         ["report.scheduled"] = "گزارش زمان‌بندی‌شده",
         ["report.alert"] = "هشدار دادهٔ گزارش",
-        ["system.test"] = "اعلان آزمایشی",
+        [TestKind] = "اعلان آزمایشی",
     };
 
     public void ConfigureServices(IServiceCollection services, RavalOptions options)
@@ -135,10 +144,11 @@ public sealed class NotificationsModule : IModule
             var general = await settings.Get<GeneralSettings>(ct);
             var to = IdentityText.Trim(input.To) ?? throw ApiException.BadRequest("گیرنده را وارد کنید.");
             var text = IdentityText.Trim(input.Text) ?? $"پیام آزمایشی {AppInfo.Name} — {general.OrgName}";
+            var channel = input.Channel == "sms" ? "sms" : "email";
             var sw = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                if (input.Channel == "sms")
+                if (channel == "sms")
                 {
                     var mobile = IdentityText.NormalizeMobile(to);
                     if (!Core.Persian.IranValidators.Mobile(mobile)) throw ApiException.BadRequest("شمارهٔ همراه درست نیست.");
@@ -149,21 +159,26 @@ public sealed class NotificationsModule : IModule
                     if (!IdentityText.EmailPattern().IsMatch(to)) throw ApiException.BadRequest("نشانی ایمیل درست نیست.");
                     await email.Send(ns, ds, new EmailMessage(to, null, $"آزمایش ایمیل {AppInfo.Name}", text, TemplateText.Html(text, null, ds.EmailFooter, general.OrgName)), ct);
                 }
-                await audit.Log(who, "notifications.test_sent", null, null, new { channel = input.Channel ?? "email", to, ok = true }, ct: ct);
+                // a send that went shows the channel works: the notifications' health check reads it (DeliveryHealth)
+                await audit.Log(who, TestSentAction, null, null, new { channel, to, ok = true }, ct: ct);
                 return Results.Ok(new { ok = true, ms = sw.ElapsedMilliseconds });
             }
             catch (DeliveryException e)
             {
-                await audit.Log(who, "notifications.test_sent", null, null, new { channel = input.Channel ?? "email", to, ok = false, error = e.Message }, ct: ct);
+                await audit.Log(who, TestSentAction, null, null, new { channel, to, ok = false, error = e.Message }, ct: ct);
                 return Results.Ok(new { ok = false, error = e.Message, ms = sw.ElapsedMilliseconds });
             }
         });
-        // a real notification to me, delivered through the queue like every other
-        g.MapPost("/test-me", async (UserContext who, AccessService access, Notifier notifier, CancellationToken ct) =>
+        // a real notification to me, delivered through the queue like every other — on every channel that is on (TestKind);
+        // the answer says where it goes and which channel cannot reach me
+        g.MapPost("/test-me", async (UserContext who, AccessService access, SettingsService settings, Db db, Notifier notifier, CancellationToken ct) =>
         {
             await access.DemandGlobal(who, Perm.ManageSystem, ct);
-            await notifier.Send(Notice.Of(who.Id, "system.test", "اعلان آزمایشی", "اگر این پیام را در ایمیل یا پیامک هم دریافت کرده‌اید، ارسال اعلان‌ها درست کار می‌کند.", "/me"), ct);
-            return Results.Ok(new { ok = true });
+            var ns = await settings.Get<NotificationSettings>(ct);
+            var (email, mobile) = await db.One<(string? Email, string? Mobile)>("select email::text, mobile from iam.users where id = @id", new { id = who.Id }, ct);
+            await notifier.Send(Notice.Of(who.Id, TestKind, "اعلان آزمایشی", "اگر این پیام را در ایمیل یا پیامک هم دریافت کرده‌اید، ارسال اعلان‌ها درست کار می‌کند.", "/me"), ct);
+            var (said, complete) = TestMeAnswer(DeliveryChannels.EmailOn(ns), IdentityText.Trim(email), DeliveryChannels.SmsOn(ns), IdentityText.Trim(mobile));
+            return Results.Ok(new { ok = true, complete, message = said });
         });
         g.MapGet("/deliveries", async (string? status, string? channel, int? page, int? pageSize, UserContext who, AccessService access, Db db, CancellationToken ct) =>
         {
@@ -183,6 +198,29 @@ public sealed class NotificationsModule : IModule
                 """, ct: ct);
             return Results.Ok(new { page = new Paged<JsonObject>(items, total, p.SafePage, p.SafeSize), lastDay = stats });
         });
+    }
+
+    /// <summary>What «ارسال اعلان آزمایشی» says: where the test goes (the addresses of the person's profile, on the channels
+    /// that are on) and why a channel that is on does not reach them; <c>complete</c> when every channel that is on goes.</summary>
+    internal static (string Message, bool Complete) TestMeAnswer(bool emailOn, string? email, bool smsOn, string? mobile)
+    {
+        var goes = new List<string>();
+        var missing = new List<string>();
+        if (emailOn)
+        {
+            if (email is null) missing.Add("ایمیلی نمی‌رود، چون نشانی ایمیلی در نمایهٔ شما نیست");
+            else goes.Add($"ایمیل آن به «{email}»");
+        }
+        if (smsOn)
+        {
+            if (mobile is null) missing.Add("پیامکی نمی‌رود، چون شمارهٔ همراهی در نمایهٔ شما نیست");
+            else goes.Add($"پیامک آن به «{mobile}»");
+        }
+        var text = "اعلان آزمایشی فرستاده شد";
+        text += goes.Count > 0 ? $"؛ {string.Join(" و ", goes)} می‌رود." : !emailOn && !smsOn ? "؛ ارسال ایمیل و پیامک خاموش است." : ".";
+        if (missing.Count > 0)
+            text += $" {string.Join(" و ", missing)}؛ برای آزمودن {(missing.Count > 1 ? "آن‌ها" : "آن")}، «ارسال مستقیم به یک نشانی» را به کار ببرید.";
+        return (text, missing.Count == 0);
     }
 
     public static async Task<object> Preferences(Guid userId, Db db, SettingsService settings, CancellationToken ct)
@@ -290,11 +328,13 @@ public sealed class NotificationDeliverJob(Db db, SettingsService settings, IEma
         var fallback = templates.GetValueOrDefault("*");
         var prefs = (await db.Query<(string Kind, bool Email, bool Sms)>("select kind, email, sms from core.notification_prefs where user_id = @u and kind in (@k, '*')",
             new { u = n.UserId, k = n.Kind }, ct)).ToDictionary(x => x.Kind);
-        // the person's choice for this kind, else their default, else the template's default; mandatory channels always go
+        // the person's choice for this kind, else their default, else the template's default; mandatory channels always go,
+        // and an administrator's test goes on every channel that is on, past the quiet hours too (TestKind)
         (bool Email, bool Sms)? pref = prefs.TryGetValue(n.Kind, out var pk) ? (pk.Email, pk.Sms) : prefs.TryGetValue("*", out var pd) ? (pd.Email, pd.Sms) : null;
-        bool Wants(bool templateDefault, bool? personal) => (t.Mandatory && templateDefault) || (personal ?? templateDefault);
-        var wantEmail = ns.EmailEnabled && !string.IsNullOrWhiteSpace(ns.SmtpHost) && !string.IsNullOrWhiteSpace(n.Email) && Wants(t.Email, pref?.Email);
-        var wantSms = ns.SmsEnabled && !string.IsNullOrWhiteSpace(ns.SmsUrlTemplate) && !string.IsNullOrWhiteSpace(n.Mobile) && Wants(t.Sms, pref?.Sms);
+        var test = n.Kind == NotificationsModule.TestKind;
+        bool Wants(bool templateDefault, bool? personal) => test || (t.Mandatory && templateDefault) || (personal ?? templateDefault);
+        var wantEmail = DeliveryChannels.EmailOn(ns) && !string.IsNullOrWhiteSpace(n.Email) && Wants(t.Email, pref?.Email);
+        var wantSms = DeliveryChannels.SmsOn(ns) && !string.IsNullOrWhiteSpace(n.Mobile) && Wants(t.Sms, pref?.Sms);
         if (!wantEmail && !wantSms) return JobOutcome.Done(new JsonObject { ["email"] = "off", ["sms"] = "off" });
 
         var done = (await db.Query<(string Channel, string Status)>("select channel, status from core.notification_deliveries where notification_id = @id", new { id }, ct))
@@ -348,7 +388,7 @@ public sealed class NotificationDeliverJob(Db db, SettingsService settings, IEma
 
         if (wantSms && done.GetValueOrDefault("sms") != "sent")
         {
-            var quiet = t.Mandatory ? null : TemplateText.QuietUntil(ds.SmsQuietStart, ds.SmsQuietEnd, DateTime.UtcNow);
+            var quiet = t.Mandatory || test ? null : TemplateText.QuietUntil(ds.SmsQuietStart, ds.SmsQuietEnd, DateTime.UtcNow);
             if (quiet is { } until)
             {
                 wait = until - DateTime.UtcNow;

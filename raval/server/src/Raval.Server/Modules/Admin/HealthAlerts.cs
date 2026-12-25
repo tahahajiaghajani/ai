@@ -163,7 +163,8 @@ public static class AlertRules
     /// Email or SMS whose deliveries failed with none going since (<see cref="DeliveryHealth"/>: a refused host, a gateway
     /// that answers 4xx …, which end their jobs without a retry and would be told nowhere else): told after
     /// <see cref="DeliveryDelay"/>, with the newest error and the outbound.allowLocal entries a refused host needs; again
-    /// after the repeat hours; resolved once a delivery goes or the channel is switched off. Not told again for each
+    /// after the repeat hours; resolved once a delivery goes — a notification's, «ارسال اعلان آزمایشی» (on every channel
+    /// that is on) or a direct test send —, the notification settings are saved or the channel is switched off. Not told again for each
     /// failure (no <see cref="AlertSignal.Latest"/>): the alert's own email fails on a broken channel too. The notice
     /// opens the delivery log.
     /// </summary>
