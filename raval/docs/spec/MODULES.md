@@ -382,7 +382,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   either, else 503 `risk_unavailable` without the analytics module). The first time a held task turns high-risk
   (its due time still ahead) a job every 15 minutes (`analytics.sla-risk.alerts`, lane `reports`) tells its holder
   and the holder's manager (`task.sla_risk`, once per task: `bpm.task_risk_alerts`); the manager only when they
-  may read the case. A task waiting in a queue is told to whoever takes it, if it is still at high risk then.
+  may read the case, and never a person the step is about (`bpm.tasks.subjects`: the manager above them is told
+  instead). A task waiting in a queue is told to whoever takes it, if it is still at high risk then.
 - **Incidents across cases («خطاها»):** `GET /api/incidents` lists the incidents of the cases a person monitors
   (`MonitorInstances` on the process with its row filters, or on a case with unique permissions), filtered by process,
   step (of the chosen process), kind, age (`olderThanHours`), status (open, resolved, all) and a search over the case's
