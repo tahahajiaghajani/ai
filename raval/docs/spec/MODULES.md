@@ -999,7 +999,12 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   blobs mirror, retention from `BackupSettings`; its manifest and `core.backups.key_id` name the master key the dump's
   stored secrets need, never the key; a backup that would leave under 2 GB free on its folder's disk — the dump taken as
   large as the last one and the files the mirror lacks — writes nothing and fails with the reason, told as
-  `backup.failed`, naming a folder an earlier version kept in the settings as no longer used), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
+  `backup.failed`, naming a folder an earlier version kept in the settings as no longer used; so does a full export —
+  the dump twice, in the package and beside it while it is written, and every attachment the database names — told to
+  whoever asked for it; the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
+  share is measured as itself, never as its path's root), for the health page, the metrics and the alerts too; a run that
+  fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package — and each
+  backup removes partial files a crash left anywhere in the folder a day ago or more), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
   encrypted with a passphrase — PBKDF2-HMAC-SHA512 600 000, AES-256-GCM, `MasterKeyEscrow` — taken and tested by a
   system administrator in the browser, never by an API token, the file downloaded and never stored, audited
   `system.key_exported` / `system.key_escrow_verified` / `system.key_escrow_refused`, security officers told

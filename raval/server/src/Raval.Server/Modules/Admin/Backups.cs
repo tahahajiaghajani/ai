@@ -78,11 +78,14 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             values (@id, @kind, 'running', @name, @folder, @by, @jobId, @keyId)
             """, new { id, kind, name, folder, by, jobId, keyId }, ct);
         var sw = Stopwatch.StartNew();
+        // the dump once it has its name: a run that fails after it takes it (and its manifest) away with it
+        var named = false;
         try
         {
             await EnsureRoom(folder, ct);
             await Dump(partial, ct);
             File.Move(partial, path, overwrite: true);
+            named = true;
             var size = new FileInfo(path).Length;
             var (copied, bytes, total) = MirrorBlobs(Path.Combine(folder, "blobs"), ct);
             var manifest = new JsonObject
@@ -103,7 +106,7 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            try { if (File.Exists(partial)) File.Delete(partial); } catch { }
+            Discard(partial, named ? path : null);
             var error = e.Message.Length > 2000 ? e.Message[^2000..] : e.Message;
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = @error, duration_ms = @ms where id = @id",
                 new { id, error, ms = (int)sw.ElapsedMilliseconds }, CancellationToken.None);
@@ -113,10 +116,18 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         }
         catch (OperationCanceledException)
         {
-            try { if (File.Exists(partial)) File.Delete(partial); } catch { }
+            Discard(partial, named ? path : null);
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = 'لغو شد.' where id = @id", new { id }, CancellationToken.None);
             throw;
         }
+    }
+
+    /// <summary>What a failed run wrote: its partial dump, and its dump and manifest once named — a failed row stands for no
+    /// file, and the retention removes only successful ones.</summary>
+    private void Discard(string partial, string? named)
+    {
+        try { if (File.Exists(partial)) File.Delete(partial); } catch (Exception e) { log.LogWarning(e, "could not remove {File}", partial); }
+        try { DeleteFile(named); } catch (Exception e) { log.LogWarning(e, "could not remove the dump {File} of a failed backup", named); }
     }
 
     private async Task Dump(string file, CancellationToken ct)
@@ -177,12 +188,43 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             order by started_at desc, id desc limit 1
             """, ct: ct) ?? 0;
         var needed = lastDump + Store(Path.Combine(folder, "blobs"), ct).Where(f => f.Lacking).Sum(f => f.Length);
+        await Refuse(folder, volume, needed, "پشتیبان و رونوشت پیوست‌ها", ct);
+    }
+
+    /// <summary>
+    /// Refuses, before anything is written, a full export (<see cref="ExportService"/>) that would leave less than
+    /// <see cref="MinFreeLeft"/> free on the backups folder's disk: the package holds the dump (taken as large as the newest
+    /// one, a backup's or an export's) and every attachment file the database names, and while it is written the dump lies
+    /// beside it once more. A disk whose room cannot be read is not checked.
+    /// </summary>
+    internal async Task EnsureExportRoom(string folder, CancellationToken ct)
+    {
+        if (VolumeOf(folder) is not { } volume) return;
+        var dump = await db.Scalar<long?>("""
+            select size from (
+              select size_bytes as size, started_at, id from core.backups
+              where status = 'ok' and kind in ('manual', 'scheduled') and size_bytes is not null
+              union all
+              select greatest(size_bytes - coalesce(blobs_bytes, 0), 0), started_at, id from core.backups
+              where status = 'ok' and kind = 'export' and size_bytes is not null
+            ) x order by started_at desc, id desc limit 1
+            """, ct: ct) ?? 0;
+        var blobs = await db.Scalar<long>("""
+            select coalesce(sum(size), 0)::bigint from (select max(size) as size from core.blobs where storage_path is not null group by storage_path) x
+            """, ct: ct);
+        await Refuse(folder, volume, 2 * dump + blobs, "خروجی کامل (پایگاه داده و همهٔ فایل‌های پیوست)", ct);
+    }
+
+    /// <summary>Throws, naming the folder and what to do, when <paramref name="needed"/> bytes would leave less than
+    /// <see cref="MinFreeLeft"/> free.</summary>
+    private async Task Refuse(string folder, (long Free, long Total) volume, long needed, string what, CancellationToken ct)
+    {
         if (volume.Free - needed >= MinFreeLeft) return;
         static string Gb(long bytes) =>
             PersianText.ToPersianDigits((Math.Max(0, bytes) / 1073741824.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture));
         var earlier = await BackupFolderConfig.Earlier(db, ct);
         throw new InvalidOperationException(
-            $"فضای دیسک پوشهٔ پشتیبان ({folder}) کافی نیست: پشتیبان و رونوشت پیوست‌ها حدود {Gb(needed)} گیگابایت می‌گیرد و {Gb(volume.Free)} گیگابایت آزاد است "
+            $"فضای دیسک پوشهٔ پشتیبان ({folder}) کافی نیست: {what} حدود {Gb(needed)} گیگابایت می‌گیرد و {Gb(volume.Free)} گیگابایت آزاد است "
             + $"و روال کمتر از {Gb(MinFreeLeft)} گیگابایت آزاد روی آن دیسک باقی نمی‌گذارد؛ چیزی نوشته نشد. "
             + (earlier is not null && !BackupFolderConfig.Same(earlier, folder)
                 ? $"پوشهٔ «{earlier}» که در تنظیمات نسخهٔ پیشین مانده دیگر به کار نمی‌رود: اگر پشتیبان‌ها باید آن‌جا باشند، آن را در paths.backups در raval.json بنویسید و سرویس را دوباره راه‌اندازی کنید."
@@ -214,8 +256,16 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             total++;
             if (!lacking) continue;
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-            File.Copy(from, dest + ".partial", overwrite: true);
-            File.Move(dest + ".partial", dest, overwrite: true);
+            try
+            {
+                File.Copy(from, dest + ".partial", overwrite: true);
+                File.Move(dest + ".partial", dest, overwrite: true);
+            }
+            catch
+            {
+                try { File.Delete(dest + ".partial"); } catch (Exception e) { log.LogWarning(e, "could not remove {File}", dest + ".partial"); }
+                throw;
+            }
             copied++;
             bytes += length;
         }
@@ -248,9 +298,12 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             }
             catch (Exception e) { log.LogWarning(e, "could not remove old backup {File}", b.FileName); }
         }
-        // stray dumps left by a crash
-        foreach (var partial in Directory.EnumerateFiles(folder, "*.partial"))
-            try { if (File.GetLastWriteTimeUtc(partial) < DateTime.UtcNow.AddDays(-1)) File.Delete(partial); } catch { }
+        // what a crash left a day ago or more: partial dumps and exports, partial copies of the mirror's files (blobs/**),
+        // an export's dump written beside its package
+        var strays = Directory.EnumerateFiles(folder, "*.partial", SearchOption.AllDirectories)
+            .Concat(Directory.EnumerateFiles(folder, ".raval-export-*.ravbak.*.dump"));
+        foreach (var stray in strays)
+            try { if (File.GetLastWriteTimeUtc(stray) < DateTime.UtcNow.AddDays(-1)) File.Delete(stray); } catch { }
         return removed;
     }
 

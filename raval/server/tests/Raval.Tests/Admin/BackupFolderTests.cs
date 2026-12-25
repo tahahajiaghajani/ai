@@ -234,4 +234,104 @@ public class BackupFolderTests(TestApp app) : IClassFixture<TestApp>
             if (File.Exists(mirrored)) File.Delete(mirrored);
         }
     }
+
+    /// <summary>
+    /// A full export that would leave less than 2 GB free on the backups folder's disk — the package (the dump, as large as
+    /// the newest, and every attachment the database names) and the dump written beside it while it is made — writes
+    /// nothing and fails, and the person who asked for it is told why; with room it is made.
+    /// </summary>
+    [DbFact]
+    public async Task A_full_export_that_would_leave_its_disk_nearly_full_writes_nothing_and_says_why()
+    {
+        var ct = CancellationToken.None;
+        var person = await app.CreateUser("bkf_export_room", admin: true);
+        var db = app.Database.Db;
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var exports = app.Services.GetRequiredService<ExportService>();
+        var folder = backups.Folder();
+        Directory.CreateDirectory(folder);
+        // an attachment of 2 MB the database names
+        var stored = await app.Services.GetRequiredService<Raval.Core.Storage.BlobStore>()
+            .Save(new MemoryStream(new byte[2 << 20]), "attachment.bin", "application/octet-stream", person, ct);
+        try
+        {
+            var dump = await db.Scalar<long?>("""
+                select size from (
+                  select size_bytes as size, started_at, id from core.backups where status = 'ok' and kind in ('manual', 'scheduled') and size_bytes is not null
+                  union all
+                  select greatest(size_bytes - coalesce(blobs_bytes, 0), 0), started_at, id from core.backups where status = 'ok' and kind = 'export' and size_bytes is not null
+                ) x order by started_at desc, id desc limit 1
+                """) ?? 0;
+            var blobs = await db.Scalar<long>("select coalesce(sum(size), 0)::bigint from (select max(size) as size from core.blobs where storage_path is not null group by storage_path) x");
+            Assert.True(blobs >= 2 << 20);
+            var needed = 2 * dump + blobs;
+            var before = Directory.GetFiles(folder).Order().ToArray();
+
+            // a byte short of the package, the dump beside it and the 2 GB left
+            backups.VolumeOf = _ => (BackupService.MinFreeLeft + needed - 1, 100L << 30);
+            var refused = await Assert.ThrowsAsync<BackupFailedException>(() => exports.Run(person, null, ct));
+            foreach (var said in new[] { folder, "خروجی کامل", "paths.backups", "raval.json", "کافی نیست", "چیزی نوشته نشد" })
+                Assert.Contains(said, refused.Message);
+            Assert.Equal(before, Directory.GetFiles(folder).Order().ToArray());
+            var row = await db.One<(string Kind, string Status, string? Error)>("select kind, status, error from core.backups order by started_at desc, id desc limit 1");
+            Assert.Equal(("export", "failed"), (row.Kind, row.Status));
+            Assert.Contains("کافی نیست", row.Error);
+            var told = await db.Query<(string Title, string Body)>("select title, body from core.notifications where user_id = @person and kind = 'backup.export'", new { person });
+            Assert.Contains(told, n => n.Title == "خروجی کامل ساخته نشد" && n.Body.Contains("کافی نیست"));
+
+            // with room, the export is made
+            backups.VolumeOf = _ => (BackupService.MinFreeLeft + needed + (1L << 30), 100L << 30);
+            var made = await exports.Run(person, null, ct);
+            Assert.True(File.Exists(Path.Combine(folder, made["file"]!.GetValue<string>())));
+        }
+        finally
+        {
+            backups.VolumeOf = Raval.Core.Hosting.HealthRules.Volume;
+        }
+    }
+
+    /// <summary>
+    /// A backup that fails once its dump has its name — here the copy of an attachment into the mirror — takes away what it
+    /// wrote: no dump or manifest stays for a failed row (the retention removes only successful ones), nor the attachment's
+    /// partial copy; and a partial copy a crash left in the mirror's folders a day ago or more goes with the next backup.
+    /// </summary>
+    [DbFact]
+    public async Task A_backup_that_fails_after_its_dump_leaves_no_file_behind()
+    {
+        var ct = CancellationToken.None;
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var folder = backups.Folder();
+        Directory.CreateDirectory(folder);
+        // an attachment whose place in the mirror is taken by a folder: its copy cannot be put there
+        var blob = Path.Combine(app.Options.BlobsDir, "fd", $"{Guid.NewGuid():N}");
+        var mirrored = Path.Combine(folder, "blobs", Path.GetRelativePath(app.Options.BlobsDir, blob));
+        Directory.CreateDirectory(Path.GetDirectoryName(blob)!);
+        File.WriteAllBytes(blob, new byte[4096]);
+        Directory.CreateDirectory(mirrored);
+        // a partial copy a crash left two days ago, deep in the mirror
+        var stray = Path.Combine(folder, "blobs", "fd", $"{Guid.NewGuid():N}.partial");
+        File.WriteAllBytes(stray, new byte[16]);
+        File.SetLastWriteTimeUtc(stray, DateTime.UtcNow.AddDays(-2));
+        try
+        {
+            var before = Directory.GetFiles(folder).Order().ToArray();
+            await Assert.ThrowsAsync<BackupFailedException>(() => backups.Run("manual", null, null, ct));
+            Assert.Equal(before, Directory.GetFiles(folder).Order().ToArray());
+            Assert.False(File.Exists(mirrored + ".partial"));
+            Assert.Equal("failed", await app.Database.Db.Scalar<string>("select status from core.backups where kind = 'manual' order by started_at desc, id desc limit 1"));
+
+            Directory.Delete(mirrored);
+            var made = await backups.Run("manual", null, null, ct);
+            Assert.True(File.Exists(Path.Combine(folder, made["file"]!.GetValue<string>())));
+            Assert.True(File.Exists(mirrored));
+            Assert.False(File.Exists(stray));
+        }
+        finally
+        {
+            File.Delete(blob);
+            if (Directory.Exists(mirrored)) Directory.Delete(mirrored);
+            if (File.Exists(mirrored)) File.Delete(mirrored);
+            if (File.Exists(stray)) File.Delete(stray);
+        }
+    }
 }
