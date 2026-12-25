@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Outlet, useLocation, useNavigate } from "react-router";
-import { Avatar, Badge, Button, Drawer, Dropdown, Layout, List, Menu, Typography, theme } from "antd";
+import { Badge, Button, Drawer, Dropdown, Layout, List, Menu, Typography, theme } from "antd";
 import { BellOutlined, LogoutOutlined, MenuOutlined, UserOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { allNav, NAV_GROUPS } from "./modules";
@@ -13,6 +13,7 @@ import { DemoSwitcher } from "./demo/DemoSwitcher";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { SectionIcon } from "@/components/PageHeader";
+import { PersonAvatar } from "@/components/PersonAvatar";
 
 const { Sider, Header, Content } = Layout;
 
@@ -83,7 +84,7 @@ export function AppShell() {
             }}
           >
             <span style={{ cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 8 }}>
-              <Avatar size="small" icon={<UserOutlined />} />
+              <PersonAvatar name={me.user.displayName} tooltip />
               {me.user.displayName}
             </span>
           </Dropdown>

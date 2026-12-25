@@ -1,13 +1,13 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
-import { Alert, Avatar, Button, Card, Col, Empty, Popconfirm, Popover, Row, Space, Spin, Tag, Timeline, Tooltip, Typography, message, theme } from "antd";
+import { Alert, Button, Card, Col, Empty, Popconfirm, Popover, Row, Space, Spin, Tag, Timeline, Tooltip, Typography, message, theme } from "antd";
 import {
   BranchesOutlined, CommentOutlined, DeleteOutlined, EditOutlined, LinkOutlined, LockOutlined, PaperClipOutlined, ReloadOutlined, ThunderboltOutlined,
-  UserOutlined,
 } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, errorMessage } from "@/app/api";
 import { formatValue } from "@/components/forms/format";
+import { PersonAvatar } from "@/components/PersonAvatar";
 import { fieldByKey, STATUS_LABELS, type FieldComponent, type FormSchema } from "@/components/forms/schema";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
@@ -233,7 +233,7 @@ function CommentRow({ c, formId, recordId, focused }: { c: CommentItem; formId: 
   return (
     <div style={box}>
       <Space wrap size={6}>
-        <Avatar size="small" icon={<UserOutlined />} />
+        <PersonAvatar name={c.authorName} />
         <b>{c.authorName ?? "—"}</b>
         <When at={c.createdAt} />
         {internal && (

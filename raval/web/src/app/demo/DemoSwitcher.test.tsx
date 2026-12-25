@@ -57,10 +57,17 @@ describe("switching between demo accounts", () => {
     const calls = fakeApi({ "GET /auth/demo": () => demo, "POST /auth/demo/switch": () => ({ status: "ok" }) });
     const page = await renderRoutes([{ path: "*", element: <DemoSwitcher /> }], "/");
     await waitFor(() => !!opener(page.div), "the button");
-    // the current person's avatar, in their colour
+    // the current person's avatar, as the app shows people everywhere (components/PersonAvatar): the brand's tint, not
+    // the demo account's colour, and the name in its tooltip
     const avatar = opener(page.div)!.querySelector<HTMLElement>(".ant-avatar")!;
     expect(avatar.textContent).toBe("رک");
-    expect(avatar.style.background).toContain("rgb(194, 37, 92)");
+    expect(avatar.classList).toContain("raval-person-avatar");
+    expect(avatar.style.background).not.toContain("rgb(194, 37, 92)");
+    await act(async () => {
+      avatar.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    });
+    await waitFor(() => !!document.querySelector(".ant-tooltip"), "the tooltip");
+    expect(document.querySelector(".ant-tooltip")!.textContent).toBe("رضا کریمی");
 
     await click(opener(page.div)!);
     await waitFor(() => rows().length > 0, "the list");

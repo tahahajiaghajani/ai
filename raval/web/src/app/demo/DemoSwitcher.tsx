@@ -4,11 +4,12 @@
 // one click ends this session and opens the chosen person's (POST /api/auth/demo/switch), and the app starts over at "/"
 // as them. Off, nothing shows.
 import { useMemo, useState } from "react";
-import { Alert, Avatar, Button, Input, Popover, Tag, Typography } from "antd";
+import { Alert, Button, Input, Popover, Tag, Typography } from "antd";
+import { PersonAvatar } from "@/components/PersonAvatar";
 import { SearchOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { useAuth } from "@/app/auth";
-import { ALL, demoMatches, demoNavigation, demoWorkspaces, inWorkspace, initials, useDemo, type DemoAccount } from "./demo";
+import { ALL, demoMatches, demoNavigation, demoWorkspaces, inWorkspace, useDemo, type DemoAccount } from "./demo";
 import { WorkspaceChips, WorkspaceTags } from "./parts";
 
 const line = { display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } as const;
@@ -27,7 +28,6 @@ export function DemoSwitcher() {
   const shown = useMemo(() => accounts.filter((a) => inWorkspace(a, workspace) && demoMatches(a, q)), [accounts, workspace, q]);
   if (accounts.length === 0) return null;
 
-  const current = accounts.find((a) => a.id === me.user.id);
   const switchTo = async (a: DemoAccount) => {
     setBusy(a.id);
     setError(undefined);
@@ -64,9 +64,7 @@ export function DemoSwitcher() {
               onClick={() => switchTo(a)}
               style={{ height: "auto", padding: "6px 8px", justifyContent: "flex-start", alignItems: "flex-start", gap: 8, textAlign: "start", whiteSpace: "normal" }}
             >
-              <Avatar size="small" style={{ background: a.color, flex: "none", marginTop: 2 }}>
-                {initials(a.displayName)}
-              </Avatar>
+              <PersonAvatar name={a.displayName} style={{ marginTop: 2 }} />
               <span style={{ display: "block", minWidth: 0, flex: 1 }}>
                 <span className="demo-account-name" style={{ ...line, fontWeight: 500 }}>
                   {a.displayName}
@@ -97,9 +95,7 @@ export function DemoSwitcher() {
         }
       }}>
       <Button type="text" className="demo-switch-button">
-        <Avatar size="small" style={{ background: current?.color }}>
-          {initials(me.user.displayName)}
-        </Avatar>
+        <PersonAvatar name={me.user.displayName} tooltip />
         تغییر کاربر
       </Button>
     </Popover>
