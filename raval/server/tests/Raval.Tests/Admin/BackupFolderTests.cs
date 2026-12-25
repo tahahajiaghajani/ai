@@ -251,6 +251,8 @@ public class BackupFolderTests(TestApp app) : IClassFixture<TestApp>
     public async Task A_full_export_that_would_leave_its_disk_nearly_full_writes_nothing_and_says_why()
     {
         var ct = CancellationToken.None;
+        // pg_dump of the test server's version (RAVAL_TEST_PG_BIN on CI's Windows job, where none is on the PATH)
+        app.Options.Db.PgBinDir = TestDb.PgBin;
         var person = await app.CreateUser("bkf_export_room", admin: true);
         var db = app.Database.Db;
         var backups = app.Services.GetRequiredService<BackupService>();
@@ -306,6 +308,8 @@ public class BackupFolderTests(TestApp app) : IClassFixture<TestApp>
     public async Task A_backup_that_fails_after_its_dump_leaves_no_file_behind()
     {
         var ct = CancellationToken.None;
+        // pg_dump of the test server's version (RAVAL_TEST_PG_BIN on CI's Windows job, where none is on the PATH)
+        app.Options.Db.PgBinDir = TestDb.PgBin;
         var backups = app.Services.GetRequiredService<BackupService>();
         var folder = backups.Folder();
         Directory.CreateDirectory(folder);

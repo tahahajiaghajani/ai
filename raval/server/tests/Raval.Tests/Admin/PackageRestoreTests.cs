@@ -1215,7 +1215,8 @@ public class PackageRestoreTests
     [DbFact]
     public async Task A_dump_of_a_newer_PostgreSQL_is_refused_in_Persian()
     {
-        var o = new RavalOptions { DataDir = Path.Combine(Path.GetTempPath(), $"raval-pgv-{Guid.NewGuid():N}") };
+        // pg_restore of the test server's version (RAVAL_TEST_PG_BIN on CI's Windows job, where none is on the PATH)
+        var o = new RavalOptions { DataDir = Path.Combine(Path.GetTempPath(), $"raval-pgv-{Guid.NewGuid():N}"), Db = { PgBinDir = TestDb.PgBin } };
         Directory.CreateDirectory(o.LogsDir);
         var dump = Temp("newer.dump");
         // a custom-format archive's header, of a format version no pg_restore of today reads
