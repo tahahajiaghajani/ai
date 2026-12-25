@@ -135,7 +135,14 @@ public class DevSetupTests
                 NpgsqlConnection.ClearAllPools();
                 Assert.Equal(0, await Count("select count(*) from core.settings where key = 'after_backup'"));
                 await using (var c = new NpgsqlConnection(database))
+                {
                     Assert.Equal(role, await c.ExecuteScalarAsync<string>("select tableowner from pg_tables where schemaname = 'core' and tablename = 'jobs'"));
+                    // restored as the application's account into a database of its own, public as setup leaves it, the
+                    // database before kept beside it
+                    await PublicIsTheSuperusers(c, role);
+                    Assert.Equal(1, await c.ExecuteScalarAsync<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = dbName + "__before_restore_" }));
+                    Assert.Equal(1, await c.ExecuteScalarAsync<long>("select count(*) from core.audit_log where action = 'system.restored' and actor_name = 'raval restore'"));
+                }
                 Assert.True(File.Exists(Path.Combine(dataDir, "blobs", "ab", "abc")));
                 Assert.Equal(config.Security.MasterKey, RavalConfig.Load(dataDir).Security.MasterKey);
                 Assert.Contains($"stored secrets open with the master key {keyId}", File.ReadAllText(Path.Combine(dataDir, "logs", "restore.log")));
@@ -178,7 +185,9 @@ public class DevSetupTests
             NpgsqlConnection.ClearAllPools();
             await using var c = new NpgsqlConnection(Server);
             await c.OpenAsync();
-            await c.ExecuteAsync($"drop database if exists {dbName} with (force)");
+            // the restores keep the database they replaced beside it (<db>__before_restore_<time>)
+            foreach (var name in await c.QueryAsync<string>("select datname from pg_database where datname = @n or starts_with(datname, @p)", new { n = dbName, p = dbName + "__" }))
+                await c.ExecuteAsync($"drop database if exists \"{name}\" with (force)");
             await c.ExecuteAsync($"drop role if exists {role}");
             foreach (var dir in new[] { dataDir, newDataDir })
                 try { Directory.Delete(dir, true); } catch { }

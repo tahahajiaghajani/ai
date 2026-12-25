@@ -118,10 +118,12 @@ internal static partial class RestoreToc
 
     /// <summary>
     /// Reads the dump's entries, writes the list pg_restore restores from (<c>--use-list</c>) and returns how many it keeps;
-    /// refuses the package (<see cref="RestoreRefusedException"/>) when an entry is not allowed or a function's language is
-    /// not SQL or PL/pgSQL (read from the SQL pg_restore writes for the functions, which names it before the body).
+    /// refuses the package (<see cref="RestoreRefusedException"/>, which names it as <paramref name="source"/>: «بسته» or
+    /// «پشتیبان») when an entry is not allowed or a function's language is not SQL or PL/pgSQL (read from the SQL pg_restore
+    /// writes for the functions, which names it before the body).
     /// </summary>
-    internal static async Task<int> Plan(RavalOptions o, string dump, string listFile, IReadOnlySet<string> schemas, RestoreLog log, CancellationToken ct)
+    internal static async Task<int> Plan(RavalOptions o, string dump, string listFile, IReadOnlySet<string> schemas, RestoreLog log, CancellationToken ct,
+        string source = "بسته")
     {
         var tool = PgTools.Path(o, "pg_restore");
         var output = await PgTools.Run(tool, ["--list", dump], null, "raval-restore", ct);
@@ -154,7 +156,7 @@ internal static partial class RestoreToc
         {
             foreach (var p in problems.Take(50)) log.Warn("refused entry: " + p);
             var shown = problems.Distinct().Take(6).ToList();
-            throw new RestoreRefusedException("بسته چیزهایی دارد که روال نمی‌سازد و پذیرفته نشد: " + string.Join("، ", shown)
+            throw new RestoreRefusedException($"{source} چیزهایی دارد که روال نمی‌سازد و پذیرفته نشد: " + string.Join("، ", shown)
                 + (problems.Distinct().Count() > shown.Count ? " و …" : "") + ". چیزی جایگزین نشد.");
         }
         await File.WriteAllLinesAsync(listFile, keep.Select(e => e.Line), ct);

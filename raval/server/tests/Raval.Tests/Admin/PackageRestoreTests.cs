@@ -118,6 +118,18 @@ public sealed class PackageServer : IAsyncDisposable
         await App.StartAsync();
     }
 
+    /// <summary>Stops the server, runs <paramref name="meanwhile"/> (a command of the installation that needs the service
+    /// stopped, as `raval restore`) and starts it again on the same options.</summary>
+    public async Task WhileStopped(Func<Task> meanwhile)
+    {
+        await App.StopAsync();
+        await App.DisposeAsync();
+        NpgsqlConnection.ClearAllPools();
+        await meanwhile();
+        App = Build();
+        await App.StartAsync();
+    }
+
     public RecordedRestart Restarts => (RecordedRestart)App.Services.GetRequiredService<ServerRestart>();
     public T Get<T>() where T : notnull => App.Services.GetRequiredService<T>();
 

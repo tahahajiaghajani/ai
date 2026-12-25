@@ -35,6 +35,11 @@ public sealed record RestoreEscrow(Guid Id, string KeyId, string Source, DateTim
 
 /// <summary>
 /// <c>&lt;data&gt;/restore/pending.json</c>: a restore the server applies at its next start (<see cref="StagedRestore"/>).
+/// <paramref name="Source"/> is what <paramref name="File"/> is: <c>package</c> (a <c>.ravbak</c> among the uploads,
+/// <c>&lt;data&gt;/restore/incoming</c>) or <c>backup</c> (the dump of a backup — <c>raval backup</c>, setup's safety backup
+/// or the nightly one —, read where it lies: only <c>raval restore</c> asks for one), whose missing attachment files are
+/// copied from <paramref name="Blobs"/> (none when null). <paramref name="PackageKeyId"/> is the key the source was
+/// written with, as the request decided it (a backup's manifest names it, or the key of an earlier version's copy of raval.json).
 /// <paramref name="Plan"/> is how the master key goes: <c>same</c> (the package's is the server's), <c>adopt</c> (an escrow
 /// of the package's key was given: <paramref name="AdoptKey"/>, encrypted with the server's key of the time) or
 /// <c>foreign</c> (another key and no escrow: the stored secrets stay unreadable and the audit rows are set aside).
@@ -58,7 +63,33 @@ public sealed record RestoreRequest(
     string Phase = "pending",
     string? Stamp = null,
     JsonObject? Result = null,
-    string? Before = null);
+    string? Before = null,
+    string Source = "package",
+    string? Blobs = null);
+
+/// <summary>What the file a restore reads says of itself, whichever its source: a package's manifest, or a backup's
+/// (<see cref="Backups.ReadManifest"/>: manifest.json of <c>raval backup</c> and of setup's safety backup, the .json the
+/// nightly backup writes beside its dump). Null where it says nothing.</summary>
+internal sealed record RestoreSourceInfo(
+    string Kind, string? Version, DateTime? CreatedAt, string? Database, string? KeyId, string? Machine = null, string? Organization = null,
+    PackageCounts? Counts = null, string? DumpSha256 = null, string? Created = null)
+{
+    public static RestoreSourceInfo Of(PackageManifest m) => new(m.Kind, m.Version, m.CreatedAt, m.Database, m.KeyId, Organization: m.Organization, Counts: m.Counts);
+
+    /// <summary>The manifest of the backup whose dump is <paramref name="dump"/>; null without one (a backup of an earlier
+    /// version, or a dump without its .json). Its digest of the dump only when it names that file.</summary>
+    public static RestoreSourceInfo? OfBackup(string dump)
+    {
+        if (Backups.ReadManifest(Path.GetDirectoryName(Path.GetFullPath(dump))!, dump) is not JsonObject m) return null;
+        static string? S(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+        var created = S(m["createdUtc"]) ?? S(m["createdAt"]);
+        DateTime? at = DateTime.TryParse(created, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var t)
+            ? t : null;
+        var entry = m["dump"] as JsonObject;
+        var sha = entry is not null && string.Equals(S(entry["file"]), Path.GetFileName(dump), StringComparison.OrdinalIgnoreCase) ? S(entry["sha256"]) : null;
+        return new(S(m["kind"]) ?? "backup", S(m["version"]), at, S(m["database"]), S(m["keyId"]), S(m["machine"]), DumpSha256: sha, Created: created);
+    }
+}
 
 /// <summary>
 /// The restore of a package (<see cref="BackupPackage"/>) the Operations page asked for, applied when the server starts and
@@ -71,7 +102,9 @@ public sealed record RestoreRequest(
 /// sessions are applied there; only then is the live database renamed aside (<c>&lt;db&gt;__before_restore_&lt;time&gt;</c>,
 /// the one before it dropped) and the restored one renamed into its place, in one transaction. Whatever fails before
 /// that leaves the live database as it was; the outcome is kept in <c>&lt;data&gt;/restore/last.json</c> (the database it
-/// would go into is the one replaced) and its steps in <c>&lt;data&gt;/logs/restore-&lt;time&gt;.log</c>.
+/// would go into is the one replaced) and its steps in <c>&lt;data&gt;/logs/restore-&lt;time&gt;.log</c>. <c>raval restore</c>
+/// takes the same path for a package and for a backup folder or dump (<see cref="RestoreRequest.Source"/>), with the
+/// service stopped, logging into the command's own log.
 /// </summary>
 public static partial class StagedRestore
 {
@@ -123,7 +156,13 @@ public static partial class StagedRestore
     /// <c>last.json</c>); null when none waits. Never throws for a refused or failed restore: the server starts either way,
     /// on the database that is live afterwards. <paramref name="options"/> takes the master key a restore adopted.
     /// </summary>
-    public static async Task<JsonObject?> ApplyPending(RavalOptions options, ILogger? log = null, CancellationToken ct = default)
+    public static Task<JsonObject?> ApplyPending(RavalOptions options, ILogger? log = null, CancellationToken ct = default) => Apply(options, log, null, ct);
+
+    /// <summary><see cref="ApplyPending(RavalOptions, ILogger?, CancellationToken)"/> for <c>raval restore</c>: the run's lines go
+    /// into the command's log (<paramref name="into"/>: its console and <c>&lt;data&gt;/logs/restore.log</c>), which the outcome names.</summary>
+    internal static Task<JsonObject?> ApplyPendingInto(RavalOptions options, InstallLog into, CancellationToken ct = default) => Apply(options, null, into, ct);
+
+    private static async Task<JsonObject?> Apply(RavalOptions options, ILogger? log, InstallLog? into, CancellationToken ct)
     {
         var pending = PendingFile(options);
         var applying = ApplyingFile(options);
@@ -148,6 +187,13 @@ public static partial class StagedRestore
                 BackupPackage.TryDelete(pending);
                 return WriteLast(options, Failure(null, "درخواست بازگردانی خوانده نشد؛ چیزی تغییر نکرد.", null));
             }
+            // a backup is read where it lies, so only `raval restore` asks for one, and applies it at once: a request for one
+            // found at a start (the command cut off before it began, or written by anything else) is given up
+            if (request.Source == "backup" && into is null)
+            {
+                BackupPackage.TryDelete(pending);
+                return WriteLast(options, Failure(request, "بازگردانی پشتیبان فقط با فرمان raval restore انجام می‌شود؛ چیزی تغییر نکرد.", null));
+            }
             // claimed before anything is done: a run that dies is never started again blindly
             request = request with { Phase = "prepare", Stamp = TehranClock.Format(DateTime.UtcNow, "yyyyMMdd-HHmmss") };
             WriteJson(applying, request);
@@ -155,8 +201,9 @@ public static partial class StagedRestore
         }
         else return null;
 
-        using var rlog = new RestoreLog(options, request.Stamp ?? TehranClock.Format(DateTime.UtcNow, "yyyyMMdd-HHmmss"), log);
-        var run = new Run(options, request, rlog, request.Stamp ?? TehranClock.Format(DateTime.UtcNow, "yyyyMMdd-HHmmss"));
+        var stamp = request.Stamp ?? TehranClock.Format(DateTime.UtcNow, "yyyyMMdd-HHmmss");
+        using var rlog = into is null ? new RestoreLog(options, stamp, log) : new RestoreLog(options, stamp, into);
+        var run = new Run(options, request, rlog, stamp);
         JsonObject last;
         var keep = false;
         try
@@ -221,7 +268,8 @@ public static partial class StagedRestore
             }
             // the restored database is live: what follows only warns, and runs to its end (it is short)
             last = await run.Finish(CancellationToken.None);
-            rlog.Info("restore finished");
+            // `raval restore` says so itself once the service runs again
+            if (into is null) rlog.Info("restore finished");
         }
         finally
         {
@@ -292,7 +340,7 @@ public static partial class StagedRestore
         private string BeforePrefix => _live + "__before_restore_";
         private string? _before = request.Before;
         private bool _created;
-        private PackageManifest? _manifest;
+        private RestoreSourceInfo? _info;
         private string? _adoptKey;
         private long _foreignRows;
         private (int Files, long Bytes) _blobs;
@@ -326,17 +374,23 @@ public static partial class StagedRestore
             if (found.Count > 0)
             {
                 foreach (var f in found.Take(50)) log.Warn("refused in the catalog: " + f);
-                throw new RestoreRefusedException("بسته چیزهایی دارد که روال نمی‌سازد: " + string.Join("، ", found.Take(5)) + ". چیزی جایگزین نشد.");
+                throw new RestoreRefusedException($"{Fa} چیزهایی دارد که روال نمی‌سازد: " + string.Join("، ", found.Take(5)) + ". چیزی جایگزین نشد.");
             }
         }
 
         // ------------------------------------------------------------------ before the swap
 
-        public async Task Prepare(CancellationToken ct)
+        private bool IsBackup => Request.Source == "backup";
+        /// <summary>What the source is called in the log.</summary>
+        private string Noun => IsBackup ? "backup" : "package";
+        /// <summary>What the source is called in the messages people read (and with its ezafe).</summary>
+        private string Fa => IsBackup ? "پشتیبان" : "بسته";
+        private string FaThe => IsBackup ? "پشتیبان" : "بستهٔ";
+
+        /// <summary>A package: among the uploads, as uploaded (its digest), its manifest read; a newer version's is refused.</summary>
+        private async Task<PackageManifest> DescribePackage(CancellationToken ct)
         {
             var r = Request;
-            log.Step($"restore of {r.FileName} asked by {r.RequestedBy.Username} at {TehranClock.Format(r.RequestedAt)}");
-            log.Secret(options.Db.Password);
             var incoming = Path.GetFullPath(IncomingFolder(options)) + Path.DirectorySeparatorChar;
             var file = Path.GetFullPath(r.File);
             if (!file.StartsWith(incoming, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
@@ -345,18 +399,52 @@ public static partial class StagedRestore
             if (!File.Exists(file)) throw new RestoreRefusedException("فایل بسته دیگر در سرور نیست؛ دوباره بارگذاری کنید.");
             if (await BackupPackage.Sha256(file, ct) != r.Sha256) throw new RestoreRefusedException("فایل بسته پس از بارگذاری تغییر کرده است؛ دوباره بارگذاری کنید.");
             var manifest = BackupPackage.Inspect(file);
-            _manifest = manifest;
             log.Info($"package: {manifest.Kind}, version {manifest.Version}, written {manifest.CreatedAt:O} on database {manifest.Database}, " +
                      $"key {manifest.KeyId ?? "(none)"}, {manifest.Blobs.Count} attachment files");
             if (Newer(manifest.Version)) throw new RestoreRefusedException($"این بسته از نسخهٔ {manifest.Version} روال است؛ ابتدا نسخهٔ {manifest.Version} را نصب کنید.");
+            return manifest;
+        }
 
-            // the master key: as asked, and only while raval.json still has the key it was asked under
+        /// <summary>A backup: its dump where it lies, as it was when the restore was asked (its digest, and its manifest's
+        /// when that names it), and what its manifest says; a newer version's is refused.</summary>
+        private async Task<RestoreSourceInfo> DescribeBackup(CancellationToken ct)
+        {
+            var r = Request;
+            var file = Path.GetFullPath(r.File);
+            if (!File.Exists(file)) throw new RestoreRefusedException($"فایل پشتیبان ({r.FileName}) دیگر سر جای خود نیست؛ چیزی جایگزین نشد.");
+            log.Info($"database dump: {file} ({ModelFiles.FormatSize(new FileInfo(file).Length)})");
+            if (await BackupPackage.Sha256(file, ct) != r.Sha256) throw new RestoreRefusedException("فایل پشتیبان پس از درخواست تغییر کرده است؛ دوباره درخواست کنید.");
+            if (RestoreSourceInfo.OfBackup(file) is not { } info)
+            {
+                log.Info("the backup has no manifest (a backup of an earlier version, or a dump without its .json)");
+                return new RestoreSourceInfo("backup", null, null, null, null);
+            }
+            log.Info($"backup of {info.Created} (version {info.Version}, machine {info.Machine})");
+            if (info.DumpSha256 is { } want && !want.Equals(r.Sha256, StringComparison.OrdinalIgnoreCase))
+                throw new RestoreRefusedException("فایل پایگاه دادهٔ پشتیبان با manifest.json آن نمی‌خواند (آسیب دیده یا عوض شده است)؛ چیزی جایگزین نشد.");
+            if (info.Version is { } v && Newer(v)) throw new RestoreRefusedException($"این پشتیبان از نسخهٔ {v} روال است؛ ابتدا نسخهٔ {v} را نصب کنید.");
+            return info;
+        }
+
+        public async Task Prepare(CancellationToken ct)
+        {
+            var r = Request;
+            log.Step($"restore of {r.FileName} asked by {r.RequestedBy.Username} at {TehranClock.Format(r.RequestedAt)}");
+            log.Secret(options.Db.Password);
+            var manifest = IsBackup ? null : await DescribePackage(ct);
+            var info = manifest is null ? await DescribeBackup(ct) : RestoreSourceInfo.Of(manifest);
+            _info = info;
+
+            // the master key: as asked, and only while raval.json still has the key it was asked under. The key the source
+            // was written with is the request's: a package's manifest names it, and a backup's when it has one (else the key
+            // of an earlier version's copy of raval.json, or none known)
             var current = MasterKeyEscrow.KeyIdOf(options.Security.MasterKey);
             if (current != r.CurrentKeyId) throw new RestoreRefusedException("کلید اصلی raval.json پس از درخواست تغییر کرده است؛ دوباره درخواست کنید.");
-            if (manifest.KeyId != r.PackageKeyId) throw new RestoreRefusedException("کلید بسته با درخواست نمی‌خواند.");
+            if (IsBackup ? info.KeyId is not null && info.KeyId != r.PackageKeyId : info.KeyId != r.PackageKeyId)
+                throw new RestoreRefusedException(IsBackup ? "کلید پشتیبان با درخواست نمی‌خواند." : "کلید بسته با درخواست نمی‌خواند.");
             switch (r.Plan)
             {
-                case "same" when manifest.KeyId is not null && manifest.KeyId == current:
+                case "same" when r.PackageKeyId is not null && r.PackageKeyId == current:
                     break;
                 case "adopt":
                     if (r.AdoptKey is null || string.IsNullOrWhiteSpace(options.Security.MasterKey)) throw new RestoreRefusedException("کلید امانی درخواست خوانده نشد.");
@@ -365,7 +453,9 @@ public static partial class StagedRestore
                     {
                         throw new RestoreRefusedException("کلید امانی درخواست با کلید اصلی سرور باز نشد.");
                     }
-                    if (MasterKeyEscrow.KeyIdOf(_adoptKey) != manifest.KeyId) throw new RestoreRefusedException("کلید امانی با کلید بسته نمی‌خواند.");
+                    // a backup that names no key takes the escrow given for it
+                    if (MasterKeyEscrow.KeyIdOf(_adoptKey) != r.PackageKeyId && !(IsBackup && r.PackageKeyId is null))
+                        throw new RestoreRefusedException(IsBackup ? "کلید امانی با کلید پشتیبان نمی‌خواند." : "کلید امانی با کلید بسته نمی‌خواند.");
                     log.Secret(_adoptKey);
                     break;
                 case "foreign":
@@ -398,26 +488,39 @@ public static partial class StagedRestore
                 }
             }
 
-            // unpacked and checked: the dump and every attachment against their digests
+            // a package unpacked and checked (the dump and every attachment against their digests); a backup's dump and
+            // attachment files are read where they lie
             var work = WorkFolder(options, r.Id);
             if (Directory.Exists(work)) Directory.Delete(work, true);
-            var need = manifest.Dump.Bytes + manifest.Blobs.Bytes;
-            try
+            string dump;
+            string? blobs;
+            if (manifest is null)
             {
                 Directory.CreateDirectory(work);
-                var free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(work))!).AvailableFreeSpace;
-                if (free < need + (256L << 20))
-                    throw new RestoreRefusedException($"فضای خالی دیسک پوشهٔ داده برای باز کردن بسته کافی نیست (دست‌کم {Math.Ceiling((need + (256L << 20)) / 1073741824.0).ToString(CultureInfo.InvariantCulture)} گیگابایت).");
+                dump = Path.GetFullPath(r.File);
+                blobs = r.Blobs;
             }
-            catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { /* the extraction says what is wrong */ }
-            log.Step("unpacking the package");
-            await BackupPackage.Extract(file, work, ct);
-            var dump = Path.Combine(work, BackupPackage.DumpEntry);
+            else
+            {
+                var need = manifest.Dump.Bytes + manifest.Blobs.Bytes;
+                try
+                {
+                    Directory.CreateDirectory(work);
+                    var free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(work))!).AvailableFreeSpace;
+                    if (free < need + (256L << 20))
+                        throw new RestoreRefusedException($"فضای خالی دیسک پوشهٔ داده برای باز کردن بسته کافی نیست (دست‌کم {Math.Ceiling((need + (256L << 20)) / 1073741824.0).ToString(CultureInfo.InvariantCulture)} گیگابایت).");
+                }
+                catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { /* the extraction says what is wrong */ }
+                log.Step("unpacking the package");
+                await BackupPackage.Extract(Path.GetFullPath(r.File), work, ct);
+                dump = Path.Combine(work, BackupPackage.DumpEntry);
+                blobs = Path.Combine(work, "blobs");
+            }
 
             log.Step("checking the dump's entries");
             var schemas = RavalSchemas();
             var list = Path.Combine(work, "restore.list");
-            var kept = await RestoreToc.Plan(options, dump, list, schemas, log, ct);
+            var kept = await RestoreToc.Plan(options, dump, list, schemas, log, ct, Fa);
             log.Info($"{kept} entries kept for pg_restore");
 
             log.Step($"creating {RestoreDb}");
@@ -503,10 +606,10 @@ public static partial class StagedRestore
             {
                 await c.OpenAsync(CancellationToken.None);
                 var found = await RestoreToc.RoleChanges(c, role, CancellationToken.None);
-                if (found.Count > 0) log.Error("the package changed the application's account (put back): " + string.Join(", ", found));
+                if (found.Count > 0) log.Error($"the {Noun} changed the application's account (put back): " + string.Join(", ", found));
                 if (await RestoreToc.DatabaseState(c, _live, CancellationToken.None) != liveBefore) found.Add($"database {_live} changed");
                 if (failed is null) found.AddRange(await RestoreToc.DatabaseProblems(c, RestoreDb, options.Db.Username, ct));
-                if (found.Count > 0) throw new RestoreRefusedException("بسته پایگاه داده یا حساب برنامه را تغییر داد و پذیرفته نشد: " + string.Join("، ", found.Take(5)) + ". چیزی جایگزین نشد.");
+                if (found.Count > 0) throw new RestoreRefusedException($"{Fa} پایگاه داده یا حساب برنامه را تغییر داد و پذیرفته نشد: " + string.Join("، ", found.Take(5)) + ". چیزی جایگزین نشد.");
             }
             if (failed is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed);
             await CheckCatalog(schemas, ct);
@@ -534,49 +637,59 @@ public static partial class StagedRestore
                 await c.OpenAsync(ct);
                 if (r.Plan == "foreign")
                 {
-                    log.Step(manifest.Kind == "demo" ? "the package's audit rows are dropped (a demo)" : "the package's audit rows are set aside (another master key)");
-                    _foreignRows = await SetAuditAside(c, lastAudit, manifest.Kind != "demo", manifest.KeyId, ct);
-                    log.Info($"{_foreignRows} audit rows {(manifest.Kind == "demo" ? "dropped" : "moved to core.audit_log_foreign")}; a new keyed chain starts");
+                    var demo = manifest?.Kind == "demo";
+                    log.Step(demo ? "the package's audit rows are dropped (a demo)" : $"the {Noun}'s audit rows are set aside (another master key)");
+                    _foreignRows = await SetAuditAside(c, lastAudit, !demo, r.PackageKeyId, ct);
+                    log.Info($"{_foreignRows} audit rows {(demo ? "dropped" : "moved to core.audit_log_foreign")}; a new keyed chain starts");
                 }
                 var sessions = await c.ExecuteAsync("delete from iam.sessions");
-                log.Info($"{sessions} sessions of the package removed");
-                // the package was written while its own export ran (and perhaps a backup): those rows and jobs would run
-                // again here, on another server, and their files are not here
+                log.Info($"{sessions} sessions of the {Noun} removed");
+                // the package was written while its own export ran (and perhaps a backup), a backup perhaps while one ran:
+                // those rows and jobs would run again here, perhaps on another server, and their files are not here
                 var stopped = await c.ExecuteAsync("""
                     update core.jobs set status = 'cancelled', finished_at = now(), locked_by = null, locked_until = null,
-                           last_error = 'در بستهٔ بازگردانده‌شده در جریان بود؛ دوباره اجرا نمی‌شود.'
+                           last_error = @error
                     where (kind = 'admin.export' and status in ('queued', 'running')) or (kind = 'admin.backup' and status = 'running')
-                    """);
+                    """, new { error = $"در {FaThe} بازگردانده‌شده در جریان بود؛ دوباره اجرا نمی‌شود." });
                 await c.ExecuteAsync("""
-                    update core.backups set status = 'failed', finished_at = now(), error = 'در بستهٔ بازگردانده‌شده در جریان بود.'
+                    update core.backups set status = 'failed', finished_at = now(), error = @error
                     where status = 'running'
-                    """);
-                if (stopped > 0) log.Info($"{stopped} export or backup job(s) the package was written during were cancelled");
-                var keyId = MasterKeyEscrow.KeyIdOf(r.Plan == "adopt" ? _adoptKey : options.Security.MasterKey) ?? "(none)";
-                var probe = await Backups.ProbeSecrets(c, r.Plan == "adopt" ? _adoptKey : options.Security.MasterKey);
-                if (probe is { Samples: > 0 } p)
+                    """, new { error = $"در {FaThe} بازگردانده‌شده در جریان بود." });
+                if (stopped > 0) log.Info($"{stopped} export or backup job(s) the {Noun} was written during were cancelled");
+                // the stored secrets, with the key the restored server will use (the outcome's unreadableSecrets is asked of
+                // the live database once the key is settled, Finish)
+                var keyInUse = r.Plan == "adopt" ? _adoptKey : options.Security.MasterKey;
+                var keyId = MasterKeyEscrow.KeyIdOf(keyInUse) ?? "(none)";
+                var probe = await Backups.ProbeSecrets(c, keyInUse);
+                if (probe is not { } p) log.Info($"the stored secrets were not checked (the {Noun}'s version keeps them elsewhere)");
+                else if (p.Samples == 0) log.Info($"the {Noun} holds no stored secrets to check");
+                else if (p.Opened == p.Samples) log.Info($"the stored secrets open with the master key {keyId} ({p.Samples} checked)");
+                else
                 {
-                    if (p.Opened == p.Samples) log.Info($"the stored secrets open with the master key {keyId} ({p.Samples} checked)");
-                    else
-                    {
-                        log.Warn($"{p.Samples - p.Opened} of {p.Samples} stored secrets do not open with the master key {keyId}: they must be entered again");
-                        if (r.Plan != "foreign") _warnings.Add("برخی رمزهای ذخیره‌شده با کلید اصلی باز نمی‌شوند و باید دوباره وارد شوند.");
-                    }
+                    log.Warn(SecretsUnreadable(p, keyId));
+                    if (r.Plan != "foreign") _warnings.Add("برخی رمزهای ذخیره‌شده با کلید اصلی باز نمی‌شوند و باید دوباره وارد شوند.");
                 }
                 // the escrow given is known to open the key the restored server uses: recorded as tested
-                if (r.Escrow is { } e && (r.Plan == "adopt" ? _adoptKey : options.Security.MasterKey) is { } inUse && MasterKeyEscrow.KeyIdOf(inUse) == e.KeyId)
-                    await KeyCommand.RecordTested(c, new OpenedEscrow(inUse, e.KeyId, e.Id, e.Source, e.CreatedUtc, e.Machine, e.Note),
-                        $"بازگردانی از فایل ({r.RequestedBy.Username})");
+                if (r.Escrow is { } e && keyInUse is not null && MasterKeyEscrow.KeyIdOf(keyInUse) == e.KeyId)
+                    await KeyCommand.RecordTested(c, new OpenedEscrow(keyInUse, e.KeyId, e.Id, e.Source, e.CreatedUtc, e.Machine, e.Note),
+                        IsBackup ? "raval restore --key-file" : $"بازگردانی از فایل ({r.RequestedBy.Username})");
             }
             // the migrations and the clean-up wrote the package's tables, whose triggers are the package's code: once more
             log.Step("checking the catalog after the migrations");
             await CheckCatalog(schemas, ct);
 
+            if (blobs is null) return;
             log.Step("attachment store (missing files only)");
-            var blobs = Path.Combine(work, "blobs");
             _blobs = Backups.CopyTree(blobs, options.BlobsDir, onlyMissing: true);
             log.Info($"{_blobs.Files} missing files copied ({ModelFiles.FormatSize(_blobs.Bytes)})");
         }
+
+        /// <summary>The warning of stored secrets that do not open with the key in use (<see cref="Backups.ProbeSecrets"/>):
+        /// they must be entered again — or, from the command line, the escrow of the key the source was written with given.</summary>
+        private string SecretsUnreadable((int Samples, int Opened) p, string keyId) =>
+            $"{p.Samples - p.Opened} of {p.Samples} stored secrets do not open with the master key {keyId}: two-step sign-in, directory, mail, SMS, " +
+            $"AI and webhook passwords stored before the {Noun} was written must be entered again" +
+            (Request.RequestedBy.Id == Guid.Empty && Request.Plan != "adopt" ? $", or restore again with --key-file and the escrow of the key the {Noun} was written with" : "");
 
         /// <summary>
         /// The package's chain cannot be checked with this server's key: its events, checkpoints, anchors and checks go to
@@ -685,7 +798,7 @@ public static partial class StagedRestore
         public async Task<JsonObject> Finish(CancellationToken ct)
         {
             var r = Request;
-            var manifest = _manifest ?? SafeManifest(r.File);
+            var info = _info ?? SafeInfo(r);
             if (r.Plan == "adopt")
             {
                 try
@@ -698,7 +811,7 @@ public static partial class StagedRestore
                     }
                     else if (MasterKeyEscrow.KeyIdOf(options.Security.MasterKey) != MasterKeyEscrow.KeyIdOf(_adoptKey))
                     {
-                        log.Step("adopting the package's master key");
+                        log.Step($"adopting the {Noun}'s master key");
                         var adopted = Backups.AdoptKey(options, _adoptKey, log.Install);
                         if (!ReferenceEquals(adopted, options))
                         {
@@ -712,7 +825,7 @@ public static partial class StagedRestore
                             // secrets of its configuration are encrypted with it again
                             log.Warn("raval.json was not changed: the master key is adopted for this run");
                             if (!File.Exists(options.ConfigFile))
-                                _warnings.Add("raval.json پیدا نشد؛ کلید اصلی بسته فقط برای همین اجرای سرور به کار رفت. آن را در raval.json بنویسید.");
+                                _warnings.Add($"raval.json پیدا نشد؛ کلید اصلی {Fa} فقط برای همین اجرای سرور به کار رفت. آن را در raval.json بنویسید.");
                             var admin = ConfigMerge.Reveal(options, options.Db.AdminPassword);
                             var cert = ConfigMerge.Reveal(options, options.Server.CertificatePassword);
                             var reseal = (options.Db.AdminPassword?.StartsWith("v1:", StringComparison.Ordinal) ?? false,
@@ -727,17 +840,17 @@ public static partial class StagedRestore
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or SetupException or JsonException
                                               or System.Security.Cryptography.CryptographicException or FormatException)
                 {
-                    Warn($"the master key was not adopted: {e.Message}", "کلید اصلی بسته در raval.json نوشته نشد؛ آن را با `raval key` یا بازگردانی دوباره با فایل امانی بدهید.");
+                    Warn($"the master key was not adopted: {e.Message}", $"کلید اصلی {Fa} در raval.json نوشته نشد؛ آن را با `raval key` یا بازگردانی دوباره با فایل امانی بدهید.");
                 }
             }
-            var unreadable = await UnreadableSecrets();
+            bool? unreadable = await ProbeLive() is { } p ? p.Opened < p.Samples : null;
             string? aside = null;
             try
             {
                 var copy = ConfigMerge.Clone(options);
                 var profile = HardwareProfile.From(HardwareInfo.Detect(options.DataDir), copy);
                 await using var db = new Db(copy, profile);
-                try { aside = await AuditService.SetHeadsAside(db, options.DataDir, r.FileName, ct); }
+                try { aside = await AuditService.SetHeadsAside(db, options.DataDir, IsBackup ? r.File : r.FileName, ct); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
                     Warn($"the audit chain heads were not set aside: {e.Message}", "سرآیندهای زنجیرهٔ رویدادنگار کنار گذاشته نشدند؛ پوشهٔ audit\\heads را جای دیگری ببرید.");
@@ -746,12 +859,13 @@ public static partial class StagedRestore
                 var details = new JsonObject
                 {
                     ["file"] = r.FileName,
+                    ["source"] = r.Source,
                     ["sha256"] = r.Sha256,
-                    ["kind"] = manifest?.Kind,
-                    ["version"] = manifest?.Version,
-                    ["createdAt"] = manifest?.CreatedAt,
-                    ["organization"] = manifest?.Organization,
-                    ["counts"] = manifest is null ? null : JsonSerializer.SerializeToNode(manifest.Counts, Json.Options),
+                    ["kind"] = info?.Kind,
+                    ["version"] = info?.Version,
+                    ["createdAt"] = info?.CreatedAt,
+                    ["organization"] = info?.Organization,
+                    ["counts"] = info?.Counts is { } counts ? JsonSerializer.SerializeToNode(counts, Json.Options) : null,
                     ["keyPlan"] = r.Plan,
                     ["keyReason"] = r.Reason,
                     ["packageKeyId"] = r.PackageKeyId,
@@ -773,15 +887,16 @@ public static partial class StagedRestore
                 Warn($"the restore was not audited in the restored database: {e.Message}", "بازگردانی در رویدادنگار پایگاه دادهٔ تازه ثبت نشد.");
             }
 
-            // the package is kept with the ones restored before
-            try
-            {
-                Directory.CreateDirectory(DoneFolder(options));
-                if (File.Exists(r.File)) File.Move(r.File, Path.Combine(DoneFolder(options), Path.GetFileName(r.File)), overwrite: true);
-                var info = Path.ChangeExtension(r.File, ".json");
-                if (File.Exists(info)) File.Move(info, Path.Combine(DoneFolder(options), Path.GetFileName(info)), overwrite: true);
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log.Warn($"the package was not moved to {DoneFolder(options)}: {e.Message}"); }
+            // the package is kept with the ones restored before (a backup stays where it is)
+            if (!IsBackup)
+                try
+                {
+                    Directory.CreateDirectory(DoneFolder(options));
+                    if (File.Exists(r.File)) File.Move(r.File, Path.Combine(DoneFolder(options), Path.GetFileName(r.File)), overwrite: true);
+                    var described = Path.ChangeExtension(r.File, ".json");
+                    if (File.Exists(described)) File.Move(described, Path.Combine(DoneFolder(options), Path.GetFileName(described)), overwrite: true);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log.Warn($"the package was not moved to {DoneFolder(options)}: {e.Message}"); }
 
             return new JsonObject
             {
@@ -792,9 +907,10 @@ public static partial class StagedRestore
                 ["sha256"] = r.Sha256,
                 ["requestedBy"] = JsonSerializer.SerializeToNode(r.RequestedBy, Json.Options),
                 ["requestedAt"] = r.RequestedAt,
-                ["kind"] = manifest?.Kind,
-                ["version"] = manifest?.Version,
-                ["createdAt"] = manifest?.CreatedAt,
+                ["source"] = r.Source,
+                ["kind"] = info?.Kind,
+                ["version"] = info?.Version,
+                ["createdAt"] = info?.CreatedAt,
                 ["keyPlan"] = r.Plan,
                 ["auditRowsSetAside"] = _foreignRows,
                 ["unreadableSecrets"] = unreadable,
@@ -812,19 +928,19 @@ public static partial class StagedRestore
         }
 
         /// <summary>
-        /// Whether the restored database, live now, holds stored secrets (<see cref="Backups.ProbeSecrets"/>) the master key
-        /// in use cannot open; null when that cannot be asked. Asked again once the key is settled: Prepare asked with the key
-        /// the restore meant to use, but an adoption that failed leaves the server's own, and a run resumed after the swap
-        /// asked nothing. The outcome's <c>unreadableSecrets</c>: the Operations page asks for the secrets again only then,
-        /// so not after a package that holds none (a demo).
+        /// The stored secrets of the restored database, live now (<see cref="Backups.ProbeSecrets"/>), with the master key in
+        /// use: how many were tried and opened; null when that cannot be asked. Asked again once the key is settled: Prepare
+        /// asked with the key the restore meant to use, but an adoption that failed leaves the server's own, and a run
+        /// resumed after the swap asked nothing. The outcome's <c>unreadableSecrets</c>: the Operations page asks for the
+        /// secrets again only when some do not open (so not after a package that holds none, a demo).
         /// </summary>
-        private async Task<bool?> UnreadableSecrets()
+        private async Task<(int Samples, int Opened)?> ProbeLive()
         {
             try
             {
                 await using var c = new NpgsqlConnection(AppCs(_live));
                 await c.OpenAsync();
-                return await Backups.ProbeSecrets(c, options.Security.MasterKey) is { } p ? p.Opened < p.Samples : null;
+                return await Backups.ProbeSecrets(c, options.Security.MasterKey);
             }
             catch (Exception e) when (e is NpgsqlException or InvalidOperationException)
             {
@@ -833,10 +949,15 @@ public static partial class StagedRestore
             }
         }
 
-        private PackageManifest? SafeManifest(string file)
+        /// <summary>What the source says of itself for a run resumed after the swap (null when it cannot be read).</summary>
+        private static RestoreSourceInfo? SafeInfo(RestoreRequest r)
         {
-            try { return File.Exists(file) ? BackupPackage.Inspect(file) : null; }
-            catch (ApiException) { return null; }
+            try
+            {
+                if (!File.Exists(r.File)) return null;
+                return r.Source == "backup" ? RestoreSourceInfo.OfBackup(r.File) : RestoreSourceInfo.Of(BackupPackage.Inspect(r.File));
+            }
+            catch (Exception e) when (e is ApiException or IOException or UnauthorizedAccessException) { return null; }
         }
 
         private string? OpenAdoptKey(RestoreRequest r)
@@ -1026,13 +1147,24 @@ public sealed class RestoreRefusedException(string message) : Exception(message)
 internal sealed class RestoreLog : IDisposable
 {
     private readonly ILogger? _logger;
-    public InstallLog Install { get; } = new();
+    private readonly bool _owned;
+    public InstallLog Install { get; }
     public string? FilePath => Install.FilePath;
 
     public RestoreLog(RavalOptions o, string stamp, ILogger? logger)
     {
         _logger = logger;
+        _owned = true;
+        Install = new InstallLog();
         Install.Open(Path.Combine(o.LogsDir, $"restore-{stamp}.log"), $"restore {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}");
+    }
+
+    /// <summary>Into the log of <c>raval restore</c>, which stays the command's (not closed here); opened on
+    /// <c>restore-&lt;time&gt;.log</c> when it has no file (no logs folder in the data folder).</summary>
+    public RestoreLog(RavalOptions o, string stamp, InstallLog into)
+    {
+        Install = into;
+        if (into.FilePath is null) into.Open(Path.Combine(o.LogsDir, $"restore-{stamp}.log"), $"restore {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}");
     }
 
     public void Secret(string? value) => Install.Secret(value);
@@ -1040,5 +1172,8 @@ internal sealed class RestoreLog : IDisposable
     public void Step(string m) { Install.Step(m); _logger?.LogInformation("{Message}", Install.Mask("==> " + m)); }
     public void Warn(string m) { Install.Warn(m); _logger?.LogWarning("{Message}", Install.Mask(m)); }
     public void Error(string m) { Install.Error(m); _logger?.LogError("{Message}", Install.Mask(m)); }
-    public void Dispose() => Install.Dispose();
+    public void Dispose()
+    {
+        if (_owned) Install.Dispose();
+    }
 }
