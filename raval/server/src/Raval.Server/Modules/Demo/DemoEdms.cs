@@ -54,8 +54,8 @@ public sealed partial class DemoEdms : IDemoWorkspace
         public const string Name = "تأیید و انتشار سند";
         public const string Review = "بازبینی کیفی";
         public const string Fix = "اصلاح سند";
-        /// <summary>The owning unit's manager (one level up when that manager sent the document; none for a document of the
-        /// CEO's own office the CEO sends himself).</summary>
+        /// <summary>The owning unit's manager (one level up when that manager sent the document or reviewed it — nobody approves
+        /// one document twice; none for a document of the CEO's own office the CEO sends himself).</summary>
         public const string OwnerApproval = "تأیید مدیر واحد مالک";
         public const string LegalApproval = "تأیید حقوقی";
         public const string Publish = "ثبت و انتشار";
@@ -100,6 +100,11 @@ public sealed partial class DemoEdms : IDemoWorkspace
         public static readonly string[] HandoverFields = ["handedOverOn", "returnDue"];
         public static readonly string[] ReturnFields = ["returnedOn", "returnCondition"];
     }
+
+    /// <summary>The head of legal: the one legal expert, who approves confidential documents and loans.</summary>
+    public const string LegalHead = "legal.head";
+    /// <summary>The group whose members review documents' quality (each a unit's manager).</summary>
+    public const string ReviewersGroup = "doc-reviewers";
 
     /// <summary>The people this workspace's presentation shows (the quick sign-in lists them under «اسناد»).</summary>
     public static readonly string[] People =
@@ -317,27 +322,41 @@ public sealed partial class DemoEdms : IDemoWorkspace
     // -------------------------------------------------------------------------------------------- processes
     /// <summary>
     /// «تأیید و انتشار سند»: the reviewers (or back to its author), the manager of the unit that owns it — one level up when
-    /// that manager sent it, by the four-eyes rule; a document of the CEO's own office the CEO sends himself has nobody above
-    /// him, and his sending it is its approval — legal for a confidential one, and the secretariat publishes it.
+    /// that manager sent it, by the four-eyes rule, or reviewed it; a document of the CEO's own office the CEO sends himself has
+    /// nobody above him, and his sending it is its approval — legal for a confidential one, and the secretariat publishes it.
+    /// Nobody approves one document twice: legal does not approve again what legal's head has approved already (as its
+    /// reviewer or its unit's manager), nor what the CEO has approved when legal's step would go to him (a document legal's
+    /// head sends himself).
     /// </summary>
     private static Raval.Modules.Bpm.Model.SimpleModel ApprovalProcess(DemoContext ctx)
     {
         var a = ctx.Assign;
         var ceo = ctx.User(DemoDirectory.RootManager);
+        var legalHead = ctx.User(LegalHead);
         var ceoOffice = ctx.Unit(DemoDirectory.RootKey);
         var hidePublish = States(("hidden", DocApproval.PublishFields));
+        // a reviewer who manages the unit that owns the document: that unit's approval goes one level above him
+        var reviewerOwns = string.Join(" || ", DemoDirectory.Groups.Single(g => g.Key == ReviewersGroup).Members
+            .SelectMany(m => DemoDirectory.Units.Where(u => u.Manager == m).Select(u => $"{DoneBy("review", ctx.User(m))} && ownerUnit.id == \"{ctx.Unit(u.Key)}\"")));
+        // legal's head has approved it already — as its reviewer or its unit's manager —, or sent it himself and the CEO, to
+        // whom legal's step would go by the four-eyes rule, has approved it as its unit's manager
+        var legalGiven = $"{DoneBy("review", legalHead)} || tasks.owner != null && ({DoneBy("owner", legalHead)} || {InitiatorIs(legalHead)} && {DoneBy("owner", ceo)})";
         return Model(
         [
             Start("start", "ارسال سند برای تأیید", ApprovalKey, hidePublish),
-            Approval("review", DocApproval.Review, a.Group("doc-reviewers"), ApprovalKey, "P2D", hidePublish,
+            Approval("review", DocApproval.Review, a.Group(ReviewersGroup), ApprovalKey, "P2D", hidePublish,
                 Outcomes(new("approve", "تأیید"), new(DocApproval.Revise, "نیاز به اصلاح", "negative", RequireComment: true))),
             Xor("reviewResult", "نتیجهٔ بازبینی؟"),
             // the initiator corrects the document (every field of the start may change) and sends it back to the review
             Task("fix", DocApproval.Fix, a.Initiator(), ApprovalKey, "P2D", hidePublish, defaultFieldState: "editable"),
             Xor("ownOffice", "سند دفتر مدیرعامل از سوی خود او؟"),
+            Xor("reviewerOwns", "بازبین، مدیر واحد مالک است؟"),
             Approval("owner", DocApproval.OwnerApproval, a.UnitManagerOf("ownerUnit"), ApprovalKey, "P2D", hidePublish),
             Xor("ownerResult", "نظر مدیر واحد مالک؟"),
+            Approval("ownerAbove", DocApproval.OwnerApproval, a.PreviousAssigneeManager(), ApprovalKey, "P2D", hidePublish),
+            Xor("ownerAboveResult", "نظر مدیر بالاتر؟"),
             Xor("confidential", "سند محرمانه است؟"),
+            Xor("legalGiven", "تأیید حقوقی پیش‌تر داده شده؟"),
             Approval("legal", DocApproval.LegalApproval, a.Role("legal-expert"), ApprovalKey, "P2D", hidePublish),
             Xor("legalResult", "نظر حقوقی؟"),
             Task("publish", DocApproval.Publish, a.Role("secretariat"), ApprovalKey, "P1D", States(("required", DocApproval.PublishFields))),
@@ -352,12 +371,19 @@ public sealed partial class DemoEdms : IDemoWorkspace
             Default("reviewResult", "ownOffice", "تأیید"),
             Flow("fix", "review"),
             Flow("ownOffice", "confidential", "بله", $"{InitiatorIs(ceo)} && ownerUnit != null && ownerUnit.id == \"{ceoOffice}\""),
-            Default("ownOffice", "owner", "خیر"),
+            Default("ownOffice", "reviewerOwns", "خیر"),
+            Flow("reviewerOwns", "ownerAbove", "بله؛ تأیید با مدیر بالاتر", $"ownerUnit != null && ({reviewerOwns})"),
+            Default("reviewerOwns", "owner", "خیر"),
             Flow("owner", "ownerResult"),
             Flow("ownerResult", "confidential", "تأیید", Approved("owner")),
             Default("ownerResult", "notifyRejected", "رد"),
-            Flow("confidential", "legal", "محرمانه", "confidentiality == \"confidential\""),
+            Flow("ownerAbove", "ownerAboveResult"),
+            Flow("ownerAboveResult", "confidential", "تأیید", Approved("ownerAbove")),
+            Default("ownerAboveResult", "notifyRejected", "رد"),
+            Flow("confidential", "legalGiven", "محرمانه", "confidentiality == \"confidential\""),
             Default("confidential", "publish", "عادی یا داخلی"),
+            Flow("legalGiven", "publish", "بله؛ تأیید دوباره لازم نیست", legalGiven),
+            Default("legalGiven", "legal", "خیر"),
             Flow("legal", "legalResult"),
             Flow("legalResult", "publish", "تأیید", Approved("legal")),
             Default("legalResult", "notifyRejected", "رد"),
@@ -401,13 +427,15 @@ public sealed partial class DemoEdms : IDemoWorkspace
 
     /// <summary>
     /// «درخواست امانت سند»: the direct manager approves — the CEO, who has none, asks the archive directly — the archive
-    /// checks it is there and how it is classified, legal approves a confidential one, the archive hands it over and takes it
-    /// back.
+    /// checks it is there and how it is classified, legal approves a confidential one (not a request of legal's head: the CEO
+    /// approved it as his manager, and legal's step would go to the CEO again by the four-eyes rule), the archive hands it
+    /// over and takes it back.
     /// </summary>
     private static Raval.Modules.Bpm.Model.SimpleModel LoanProcess(DemoContext ctx)
     {
         var a = ctx.Assign;
         var ceo = ctx.User(DemoDirectory.RootManager);
+        var legalHead = ctx.User(LegalHead);
         var later = States(("hidden", [.. Loan.ArchiveFields, .. Loan.HandoverFields, .. Loan.ReturnFields]));
         var afterArchive = States(("hidden", [.. Loan.HandoverFields, .. Loan.ReturnFields]));
         var giveBack = Task("return", Loan.Return, a.Role("archivist"), LoanKey, "P7D", States(("required", Loan.ReturnFields)));
@@ -423,6 +451,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
                 States(("required", ["available", "docClassification"]), ("editable", ["shelf", "archiveNote"]), ("hidden", [.. Loan.HandoverFields, .. Loan.ReturnFields]))),
             Xor("availableResult", "سند موجود است؟"),
             Xor("confidential", "سند محرمانه است؟"),
+            Xor("ownLegal", "درخواست خود رئیس حقوقی؟"),
             Approval("legal", Loan.LegalApproval, a.Role("legal-expert"), LoanKey, "P1D", afterArchive),
             Xor("legalResult", "نظر حقوقی؟"),
             Task("handover", Loan.Handover, a.Role("archivist"), LoanKey, "P1D", States(("required", ["handedOverOn"]), ("hidden", Loan.ReturnFields))),
@@ -444,8 +473,10 @@ public sealed partial class DemoEdms : IDemoWorkspace
             Flow("archive", "availableResult"),
             Flow("availableResult", "notifyUnavailable", "موجود نیست", "available == \"no\""),
             Default("availableResult", "confidential", "موجود است"),
-            Flow("confidential", "legal", "محرمانه", "docClassification == \"confidential\""),
+            Flow("confidential", "ownLegal", "محرمانه", "docClassification == \"confidential\""),
             Default("confidential", "handover", "عادی یا داخلی"),
+            Flow("ownLegal", "handover", "بله؛ مدیرعامل تأیید کرده است", InitiatorIs(legalHead)),
+            Default("ownLegal", "legal", "خیر"),
             Flow("legal", "legalResult"),
             Flow("legalResult", "handover", "تأیید", Approved("legal")),
             Default("legalResult", "notifyRejected", "رد"),

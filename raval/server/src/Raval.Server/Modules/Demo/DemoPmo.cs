@@ -129,10 +129,14 @@ public sealed class DemoPmo : IDemoWorkspace
         public const string PmoControl = "کنترل دفتر مدیریت پروژه";
         public const string Fix = "اصلاح صورتحساب";
         public const string DeputyApproval = "تأیید معاون فناوری";
+        /// <summary>The approval above the PMO's control when the IT deputy did that control (an invoice of the PMO's head, by
+        /// the four-eyes rule): the CEO approves in the deputy's place, so that nobody approves one invoice twice.</summary>
+        public const string CeoApproval = "تأیید مدیرعامل";
         public const string Accounting = "بررسی و ثبت سند مالی";
         public const string Payment = "پرداخت";
         public const string Paid = "پرداخت شد";
-        /// <summary>Above this total (amount and 10% VAT, rials) the IT deputy approves as well.</summary>
+        /// <summary>Above this total (amount and 10% VAT, rials) the IT deputy approves as well (the CEO when the IT deputy
+        /// did the PMO's control).</summary>
         public const long DeputyTotal = 2_000_000_000;
         /// <summary>What the initiator may change when the PMO asks for a correction.</summary>
         public static readonly string[] FixFields = ["invoiceNumber", "invoiceDate", "period", "services", "amount", "acceptedProgress", "invoiceFile"];
@@ -165,7 +169,7 @@ public sealed class DemoPmo : IDemoWorkspace
         public const string AssignManager = "تعیین مدیر پروژه";
         public const string Started = "پروژه آغاز شد";
         /// <summary>Above this budget (rials) the CEO approves as well — unless he proposed the charter or approved it already
-        /// in the IT deputy's place (a charter of the IT deputy's own).</summary>
+        /// in the IT deputy's place (a charter of the IT deputy's own, or one the IT deputy reviewed in the PMO's place).</summary>
         public const long CeoBudget = 10_000_000_000;
         public static readonly string[] ReviewFields = ["priority", "pmoAssessment"];
         public static readonly string[] AssignFields = ["projectManager"];
@@ -505,9 +509,15 @@ public sealed class DemoPmo : IDemoWorkspace
         ]);
     }
 
+    /// <summary>
+    /// «تأیید صورتحساب پیمانکار»: the PMO controls it (or sends it back to its author; an invoice of the PMO's head goes to the
+    /// IT deputy by the four-eyes rule), a total above two billion rials needs the IT deputy's approval — the CEO's when the IT
+    /// deputy did the control, so that nobody approves one invoice twice —, then accounting records it and the treasury pays.
+    /// </summary>
     private static SimpleModel InvoiceProcess(DemoContext ctx)
     {
         var a = ctx.Assign;
+        var itDeputy = ctx.User(DemoDirectory.Units.Single(u => u.Key == "it").Manager);
         string[] finance = [.. Invoice.AccountingFields, .. Invoice.PaymentFields];
         var financeHidden = States(("hidden", finance));
         return Model(
@@ -518,8 +528,11 @@ public sealed class DemoPmo : IDemoWorkspace
             Xor("controlResult", "نتیجهٔ کنترل؟"),
             Task("fix", Invoice.Fix, a.Initiator(), InvoiceKey, "P2D", States(("editable", Invoice.FixFields), ("hidden", finance))),
             Xor("bigInvoice", "مبلغ کل بیش از ۲ میلیارد ریال؟"),
+            Xor("deputyControlled", "کنترل با معاون فناوری بوده؟"),
             Approval("deputy", Invoice.DeputyApproval, a.UnitManager("it"), InvoiceKey, "P2D", financeHidden),
             Xor("deputyResult", "نظر معاون فناوری؟"),
+            Approval("ceo", Invoice.CeoApproval, a.UnitManager(DemoDirectory.RootKey), InvoiceKey, "P2D", financeHidden),
+            Xor("ceoResult", "نظر مدیرعامل؟"),
             Task("accounting", Invoice.Accounting, a.Role("accountant"), InvoiceKey, "P2D",
                 States(("required", Invoice.AccountingFields), ("hidden", Invoice.PaymentFields))),
             Task("payment", Invoice.Payment, a.Role("treasurer"), InvoiceKey, "P2D", States(("required", Invoice.PaymentFields))),
@@ -533,11 +546,17 @@ public sealed class DemoPmo : IDemoWorkspace
             Flow("controlResult", "fix", "نیاز به اصلاح", OutcomeIs("control", "revise")),
             Default("controlResult", "bigInvoice", "تأیید"),
             Flow("fix", "control"),
-            Flow("bigInvoice", "deputy", "بیش از ۲ میلیارد ریال", $"total > {Invoice.DeputyTotal}"),
+            Flow("bigInvoice", "deputyControlled", "بیش از ۲ میلیارد ریال", $"total > {Invoice.DeputyTotal}"),
             Default("bigInvoice", "accounting", "تا ۲ میلیارد ریال"),
+            // the IT deputy who controlled it in the PMO's place does not approve it again: the CEO does
+            Flow("deputyControlled", "ceo", "بله؛ تأیید با مدیرعامل", DoneBy("control", itDeputy)),
+            Default("deputyControlled", "deputy", "خیر"),
             Flow("deputy", "deputyResult"),
             Flow("deputyResult", "accounting", "تأیید", Approved("deputy")),
             Default("deputyResult", "notifyRejected", "رد"),
+            Flow("ceo", "ceoResult"),
+            Flow("ceoResult", "accounting", "تأیید", Approved("ceo")),
+            Default("ceoResult", "notifyRejected", "رد"),
             .. Chain("accounting", "payment", "notifyPaid", "paid"),
             Flow("notifyRejected", "rejected"),
         ]);
@@ -576,15 +595,17 @@ public sealed class DemoPmo : IDemoWorkspace
     }
 
     /// <summary>
-    /// «منشور و شروع پروژه»: the PMO reviews (or sends it back to its author), the IT deputy approves (a charter of the IT
-    /// deputy's own goes to the CEO by the four-eyes rule), and more than ten billion rials needs the CEO too — unless the CEO
-    /// proposed it himself or has approved it already in the deputy's place: nobody approves his own charter, nor twice. Then
-    /// the PMO names the project's manager and the project joins «پروژه‌ها».
+    /// «منشور و شروع پروژه»: the PMO reviews (or sends it back to its author; a charter of the PMO's head goes to the IT deputy
+    /// by the four-eyes rule), the IT deputy approves (a charter of the IT deputy's own goes to the CEO by the four-eyes rule;
+    /// one the IT deputy reviewed in the PMO's place goes to the CEO instead of him, whatever its budget), and more than ten
+    /// billion rials needs the CEO too — unless the CEO proposed it himself or has approved it already in the deputy's place:
+    /// nobody approves his own charter, nor twice. Then the PMO names the project's manager and the project joins «پروژه‌ها».
     /// </summary>
     private static SimpleModel CharterProcess(DemoContext ctx)
     {
         var a = ctx.Assign;
         var ceo = ctx.User(DemoDirectory.RootManager);
+        var itDeputy = ctx.User(DemoDirectory.Units.Single(u => u.Key == "it").Manager);
         var managerHidden = States(("hidden", Charter.AssignFields));
         return Model(
         [
@@ -593,6 +614,7 @@ public sealed class DemoPmo : IDemoWorkspace
                 States(("required", Charter.ReviewFields), ("hidden", Charter.AssignFields)),
                 Outcomes(new("approve", "تأیید"), new("revise", "بازگشت برای اصلاح", "negative", RequireComment: true))),
             Xor("reviewResult", "نظر دفتر مدیریت پروژه؟"),
+            Xor("deputyReviewed", "بررسی با معاون فناوری بوده؟"),
             Task("fix", Charter.Fix, a.Initiator(), CharterKey, "P2D",
                 States(("readonly", Charter.ReviewFields), ("hidden", Charter.AssignFields)), defaultFieldState: "editable"),
             Approval("deputy", Charter.DeputyApproval, a.UnitManager("it"), CharterKey, "P2D", managerHidden),
@@ -628,8 +650,11 @@ public sealed class DemoPmo : IDemoWorkspace
         [
             .. Chain("start", "review", "reviewResult"),
             Flow("reviewResult", "fix", "بازگشت برای اصلاح", OutcomeIs("review", "revise")),
-            Default("reviewResult", "deputy", "تأیید"),
+            Default("reviewResult", "deputyReviewed", "تأیید"),
             Flow("fix", "review"),
+            // the IT deputy who reviewed it in the PMO's place does not approve it again: the CEO does
+            Flow("deputyReviewed", "ceo", "بله؛ تأیید با مدیرعامل", DoneBy("review", itDeputy)),
+            Default("deputyReviewed", "deputy", "خیر"),
             Flow("deputy", "deputyResult"),
             Flow("deputyResult", "bigBudget", "تأیید", Approved("deputy")),
             Default("deputyResult", "notifyRejected", "رد"),

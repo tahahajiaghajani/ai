@@ -25,9 +25,10 @@ namespace Raval.Tests.Demo;
 /// start it — as GET /api/processes/startable answers that person —, with data taking each branch (both sides of every
 /// condition's boundary, every outcome of its decisions, its loops) is driven to its end, each step completed by whoever it
 /// lands with (its assignee, or someone of its queue). No step may be left without an assignee or candidates, with someone
-/// the four-eyes rule keeps from doing it, or with an incident; and every case ends where its branches say. The new routes
-/// of the CEO and his deputies (a gateway on who started the case, a deputy's long leave to the CEO alone …) are checked
-/// step by step as well.
+/// the four-eyes rule keeps from doing it, or with an incident; every case ends where its branches say; and nobody approves
+/// a case twice — no person completes two of its approval steps. The new routes of the CEO and his deputies (a gateway on
+/// who started the case, a deputy's long leave to the CEO alone …) and of those who would otherwise approve a case twice are
+/// checked step by step as well.
 /// </summary>
 public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) : IClassFixture<DemoFixture>
 {
@@ -110,19 +111,8 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
         var ctx = await Context(ct);
         var numbers = await FreshNumbers(ct);
         var failures = new List<string>();
-
-        async Task Expect(string process, string starter, Variant v, string end, params (string Task, string Actor)[] route)
-        {
-            try
-            {
-                var result = await Drive(new Run(ctx, process, new Starter(starter, 0, 1), v, numbers), QueuePick.First, ct);
-                var expected = string.Join(" → ", route.Select(s => $"{s.Task} ({s.Actor})"));
-                var actual = string.Join(" → ", result.Trail.Select(s => $"{s.Task} ({s.Actor})"));
-                if (expected != actual || result.End != end)
-                    failures.Add($"«{process}» by {starter} ({v.Name}):\n  expected {expected} ⇒ {end}\n  got      {actual} ⇒ {result.End}");
-            }
-            catch (Exception e) { failures.Add($"«{process}» by {starter} ({v.Name}): {e.GetType().Name}: {e.Message}"); }
-        }
+        Task Expect(string process, string starter, Variant v, string end, params (string Task, string Actor)[] route) =>
+            ExpectRoute(ctx, numbers, failures, process, starter, v, end, route);
 
         // leave: the CEO has no manager — the HR deputy arranges it; a deputy's (or a unit directly under the CEO) long
         // leave is the CEO's to approve and nobody's above him; below them two levels, as before
@@ -175,28 +165,120 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
         Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
 
+    /// <summary>Nobody approves one case twice, step by step: the PMO's head's invoice and charter are checked by the IT deputy
+    /// (the four-eyes rule) and approved above him by the CEO; a reviewer who manages the document's unit leaves its approval
+    /// to the manager above; legal does not approve again what legal's head has approved, nor what the CEO has when legal's
+    /// step would go to him — and the routes of everyone else stay as they were.</summary>
+    [DbFact]
+    public async Task NobodyApprovesACaseTwice()
+    {
+        var ct = CancellationToken.None;
+        var ctx = await Context(ct);
+        var numbers = await FreshNumbers(ct);
+        var failures = new List<string>();
+        Task Expect(string process, string starter, Variant v, string end, params (string Task, string Actor)[] route) =>
+            ExpectRoute(ctx, numbers, failures, process, starter, v, end, route);
+
+        // an invoice above two billion rials: the IT deputy approves after the PMO's control, the CEO when the IT deputy did it
+        var bigInvoice = new Variant("2 billion and 1 rials", r => InvoiceStart(r, 1_818_181_819), _ => Invoice.Paid);
+        await Expect(DemoPmo.InvoiceKey, "pm.hosseini", bigInvoice, Invoice.Paid,
+            (Invoice.PmoControl, "pmo.head"), (Invoice.DeputyApproval, "it.deputy"), (Invoice.Accounting, "fin.acc"), (Invoice.Payment, "fin.treasury"));
+        await Expect(DemoPmo.InvoiceKey, "pmo.head", bigInvoice, Invoice.Paid,
+            (Invoice.PmoControl, "it.deputy"), (Invoice.CeoApproval, "ceo"), (Invoice.Accounting, "fin.acc"), (Invoice.Payment, "fin.treasury"));
+        // a charter: the PMO's head's own, of any budget, goes from the IT deputy's review to the CEO
+        var charter = new Variant("5 billion rials", r => CharterStart(r, 5_000_000_000), _ => Charter.Started);
+        await Expect(DemoPmo.CharterKey, "pmo.head", charter, Charter.Started,
+            (Charter.PmoReview, "it.deputy"), (Charter.CeoApproval, "ceo"), (Charter.AssignManager, "pmo.head"));
+        await Expect(DemoPmo.CharterKey, "dev.head", charter, Charter.Started,
+            (Charter.PmoReview, "pmo.head"), (Charter.DeputyApproval, "it.deputy"), (Charter.AssignManager, "pmo.head"));
+
+        // a document reviewed by the manager of its unit: the unit's approval is the next manager's
+        var ownUnit = new Variant("internal, of the sender's own unit", r => DocStart(r, UnitOf(r), "internal"), _ => DocApproval.Published);
+        await Expect(DemoEdms.ApprovalKey, "hr.expert", ownUnit with { Takes = Takes((DocApproval.Review, ["hr.head"])) }, DocApproval.Published,
+            (DocApproval.Review, "hr.head"), (DocApproval.OwnerApproval, "hr.deputy"), (DocApproval.Publish, "sec.head"));
+        await Expect(DemoEdms.ApprovalKey, "dev.ghasemi", ownUnit with { Takes = Takes((DocApproval.Review, ["dev.head"])) }, DocApproval.Published,
+            (DocApproval.Review, "dev.head"), (DocApproval.OwnerApproval, "it.deputy"), (DocApproval.Publish, "sec.head"));
+        await Expect(DemoEdms.ApprovalKey, "dev.ghasemi", ownUnit with { Takes = Takes((DocApproval.Review, [DemoEdms.LegalHead])) }, DocApproval.Published,
+            (DocApproval.Review, "legal.head"), (DocApproval.OwnerApproval, "dev.head"), (DocApproval.Publish, "sec.head"));
+        // a confidential one: legal's head who reviewed it has approved it for legal; one he sends himself goes to the CEO for
+        // legal by the four-eyes rule — unless the CEO has approved it already as its unit's manager
+        var ceoOffice = new Variant("confidential, of the CEO's office", r => DocStart(r, DemoDirectory.RootKey, "confidential"), _ => DocApproval.Published);
+        var hr = new Variant("confidential, of HR", r => DocStart(r, "hr", "confidential"), _ => DocApproval.Published);
+        await Expect(DemoEdms.ApprovalKey, "dev.ghasemi", ceoOffice, DocApproval.Published,
+            (DocApproval.Review, "hr.head"), (DocApproval.OwnerApproval, "ceo"), (DocApproval.LegalApproval, "legal.head"), (DocApproval.Publish, "sec.head"));
+        await Expect(DemoEdms.ApprovalKey, "dev.ghasemi", ceoOffice with { Takes = Takes((DocApproval.Review, [DemoEdms.LegalHead])) }, DocApproval.Published,
+            (DocApproval.Review, "legal.head"), (DocApproval.OwnerApproval, "ceo"), (DocApproval.Publish, "sec.head"));
+        await Expect(DemoEdms.ApprovalKey, "legal.head", ceoOffice, DocApproval.Published,
+            (DocApproval.Review, "hr.head"), (DocApproval.OwnerApproval, "ceo"), (DocApproval.Publish, "sec.head"));
+        await Expect(DemoEdms.ApprovalKey, "legal.head", hr, DocApproval.Published,
+            (DocApproval.Review, "hr.head"), (DocApproval.OwnerApproval, "hr.deputy"), (DocApproval.LegalApproval, "ceo"), (DocApproval.Publish, "sec.head"));
+        // a loan of a confidential document: legal's head's own has the CEO's approval as his manager
+        var confidentialLoan = new Variant("confidential", LoanStart, _ => Loan.Returned, Set: Archive("yes", "confidential"));
+        await Expect(DemoEdms.LoanKey, "legal.head", confidentialLoan, Loan.Returned,
+            (Loan.ManagerApproval, "ceo"), (Loan.ArchiveReview, "sec.archive"), (Loan.Handover, "sec.archive"), (Loan.Return, "sec.archive"));
+        await Expect(DemoEdms.LoanKey, "hr.expert", confidentialLoan, Loan.Returned, (Loan.ManagerApproval, "hr.head"), (Loan.ArchiveReview, "sec.archive"),
+            (Loan.LegalApproval, "legal.head"), (Loan.Handover, "sec.archive"), (Loan.Return, "sec.archive"));
+
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
+    /// <summary>Drives one case of <paramref name="process"/> by <paramref name="starter"/> (each queue's step to its first
+    /// member, or the variant's taker) and adds a failure unless it went <paramref name="route"/> step by step and ended at
+    /// <paramref name="end"/>.</summary>
+    private async Task ExpectRoute(DemoContext ctx, Numbers numbers, List<string> failures, string process, string starter, Variant v, string end,
+        params (string Task, string Actor)[] route)
+    {
+        try
+        {
+            var result = await Drive(new Run(ctx, process, new Starter(starter, 0, 1), v, numbers), QueuePick.First, CancellationToken.None);
+            var expected = string.Join(" → ", route.Select(s => $"{s.Task} ({s.Actor})"));
+            var actual = string.Join(" → ", result.Trail.Select(s => $"{s.Task} ({s.Actor})"));
+            if (expected != actual || result.End != end)
+                failures.Add($"«{process}» by {starter} ({v.Name}):\n  expected {expected} ⇒ {end}\n  got      {actual} ⇒ {result.End}");
+            else if (Expected(new Run(ctx, process, new Starter(starter, 0, 1), v, numbers), result) is { Count: > 0 } problems)
+                failures.Add($"«{process}» by {starter} ({v.Name}): {string.Join("; ", problems)}");
+        }
+        catch (Exception e) { failures.Add($"«{process}» by {starter} ({v.Name}): {e.GetType().Name}: {e.Message}"); }
+    }
+
     // ============================================================================================ the processes' paths
     /// <summary>Who starts a case: one of <paramref name="Count"/> people who may (variants spread work over them by
     /// <paramref name="Index"/>).</summary>
     private sealed record Starter(string Username, int Index, int Count);
 
-    /// <summary>A step done: its name, who did it and the outcome chosen.</summary>
-    private sealed record Step(string Task, string Actor, string? Outcome);
+    /// <summary>A step done: its name, who did it, the outcome chosen and whether it is an approval.</summary>
+    private sealed record Step(string Task, string Actor, string? Outcome, bool Approval = false);
 
     /// <summary>
     /// A way through a process: its start data, the outcome of each decision by visit (default: approve), values of its
-    /// own for a step, the end it reaches (from the steps it took: some starters skip a step), and steps it must take or
-    /// skip whoever starts it.
+    /// own for a step, the end it reaches (from the steps it took: some starters skip a step), steps it must take or skip
+    /// whoever starts it, and who takes a queue's step (by its name: the first of those people its queue holds, else whoever
+    /// the queue's turn gives it to).
     /// </summary>
     private sealed record Variant(string Name, Func<Run, Task<JsonObject>> Start, Func<IReadOnlyList<Step>, string> End,
         IReadOnlyDictionary<string, string[]>? Decide = null, Func<Run, string, JsonObject?>? Set = null,
-        string[]? Through = null, string[]? Skips = null);
+        string[]? Through = null, string[]? Skips = null, IReadOnlyDictionary<string, string[]>? Takes = null);
 
     /// <summary>A process's variants for a starter, and each step's data (task name, actor) on every path.</summary>
     private sealed record Paths(Func<Starter, IEnumerable<Variant>> Variants, Func<Run, string, string, JsonObject?> Data);
 
     private static IReadOnlyDictionary<string, string[]> Decide(params (string Task, string[] Outcomes)[] d) =>
         d.ToDictionary(x => x.Task, x => x.Outcomes, StringComparer.Ordinal);
+
+    private static IReadOnlyDictionary<string, string[]> Takes(params (string Task, string[] People)[] t) =>
+        t.ToDictionary(x => x.Task, x => x.People, StringComparer.Ordinal);
+
+    /// <summary>Whether <paramref name="username"/> holds the PMO's control (the role «مدیر دفتر پروژه‌ها»): their own
+    /// invoice and charter go to the IT deputy by the four-eyes rule, and the approval above it to the CEO.</summary>
+    private static bool ControlsPmo(string username) => DemoDirectory.Roles.Single(r => r.Code == "pmo-manager").Holders.Contains(username);
+
+    /// <summary>The document reviewers but legal's head: a review legal's head did is legal's approval as well.</summary>
+    private static readonly string[] OtherReviewers =
+        [.. DemoDirectory.Groups.Single(g => g.Key == DemoEdms.ReviewersGroup).Members.Where(m => m != DemoEdms.LegalHead)];
+
+    /// <summary>The manager of a person's unit.</summary>
+    private static string ManagerOfUnit(string username) => DemoDirectory.Person(username).Unit is var unit && unit == DemoDirectory.RootKey
+        ? DemoDirectory.RootManager : DemoDirectory.Units.Single(u => u.Key == unit).Manager;
 
     private static Func<IReadOnlyList<Step>, string> RejectedIf(string task, string rejected, string otherwise) =>
         t => t.Any(s => s.Task == task) ? rejected : otherwise;
@@ -284,16 +366,21 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
             _ => null,
         }),
 
-        // a total of exactly 2 billion rials (1,818,181,818 + 10% VAT) needs no deputy; one rial more does
-        [DemoPmo.InvoiceKey] = new(_ =>
-        [
-            new("a total of exactly 2 billion rials: no deputy, paid", r => InvoiceStart(r, 1_818_181_818), _ => Invoice.Paid,
-                Skips: [Invoice.DeputyApproval]),
-            new("a total of 2 billion and 1 rials: the IT deputy approves, paid", r => InvoiceStart(r, 1_818_181_819), _ => Invoice.Paid,
-                Through: [Invoice.DeputyApproval]),
-            new("corrected once, then the IT deputy rejects", r => InvoiceStart(r, 1_818_181_819), _ => DemoPmo.Rejected,
-                Decide((Invoice.PmoControl, ["revise", "approve"]), (Invoice.DeputyApproval, ["reject"])), Through: [Invoice.Fix]),
-        ], (r, task, actor) => task switch
+        // a total of exactly 2 billion rials (1,818,181,818 + 10% VAT) needs no deputy; one rial more does — the CEO in the IT
+        // deputy's place when the IT deputy did the PMO's control (an invoice of the PMO's head)
+        [DemoPmo.InvoiceKey] = new(s =>
+        {
+            var (above, other) = ControlsPmo(s.Username) ? (Invoice.CeoApproval, Invoice.DeputyApproval) : (Invoice.DeputyApproval, Invoice.CeoApproval);
+            return
+            [
+                new("a total of exactly 2 billion rials: no deputy, paid", r => InvoiceStart(r, 1_818_181_818), _ => Invoice.Paid,
+                    Skips: [Invoice.DeputyApproval, Invoice.CeoApproval]),
+                new($"a total of 2 billion and 1 rials: «{above}», paid", r => InvoiceStart(r, 1_818_181_819), _ => Invoice.Paid,
+                    Through: [above], Skips: [other]),
+                new($"corrected once, then «{above}» rejects", r => InvoiceStart(r, 1_818_181_819), _ => DemoPmo.Rejected,
+                    Decide((Invoice.PmoControl, ["revise", "approve"]), (above, ["reject"])), Through: [Invoice.Fix]),
+            ];
+        }, (r, task, actor) => task switch
         {
             Invoice.Fix => new JsonObject { ["acceptedProgress"] = 35 },
             Invoice.Accounting => new JsonObject { ["accountCode"] = "520301", ["voucherNumber"] = $"آزمون-{r.Number}" },
@@ -317,15 +404,25 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
             _ => null,
         }),
 
-        [DemoPmo.CharterKey] = new(_ =>
-        [
-            new("exactly 10 billion rials: no CEO, started", r => CharterStart(r, Charter.CeoBudget), _ => Charter.Started, Skips: [Charter.CeoApproval]),
-            new("10 billion and 1 rials, revised once: started", r => CharterStart(r, Charter.CeoBudget + 1), _ => Charter.Started,
-                Decide((Charter.PmoReview, ["revise", "approve"])), Through: [Charter.Fix]),
-            new("10 billion and 1 rials: the CEO rejects", r => CharterStart(r, Charter.CeoBudget + 1),
-                RejectedIf(Charter.CeoApproval, DemoPmo.Rejected, Charter.Started), Decide((Charter.CeoApproval, ["reject"]))),
-            new("the IT deputy rejects", r => CharterStart(r, 5_000_000_000), _ => DemoPmo.Rejected, Decide((Charter.DeputyApproval, ["reject"]))),
-        ], (r, task, actor) => task switch
+        // a charter of the PMO's head: the IT deputy reviews it in the PMO's place and the CEO approves it in his, whatever its
+        // budget
+        [DemoPmo.CharterKey] = new(s =>
+        {
+            var own = ControlsPmo(s.Username);
+            var above = own ? Charter.CeoApproval : Charter.DeputyApproval;
+            return
+            [
+                own
+                    ? new("exactly 10 billion rials: the CEO in the IT deputy's place, started", r => CharterStart(r, Charter.CeoBudget), _ => Charter.Started,
+                        Through: [Charter.CeoApproval], Skips: [Charter.DeputyApproval])
+                    : new("exactly 10 billion rials: no CEO, started", r => CharterStart(r, Charter.CeoBudget), _ => Charter.Started, Skips: [Charter.CeoApproval]),
+                new("10 billion and 1 rials, revised once: started", r => CharterStart(r, Charter.CeoBudget + 1), _ => Charter.Started,
+                    Decide((Charter.PmoReview, ["revise", "approve"])), Through: [Charter.Fix]),
+                new("10 billion and 1 rials: the CEO rejects", r => CharterStart(r, Charter.CeoBudget + 1),
+                    RejectedIf(Charter.CeoApproval, DemoPmo.Rejected, Charter.Started), Decide((Charter.CeoApproval, ["reject"]))),
+                new($"«{above}» rejects", r => CharterStart(r, 5_000_000_000), _ => DemoPmo.Rejected, Decide((above, ["reject"]))),
+            ];
+        }, (r, task, actor) => task switch
         {
             Charter.PmoReview => new JsonObject { ["priority"] = "medium", ["pmoAssessment"] = "با راهبرد بانک هم‌راستاست." },
             Charter.Fix => new JsonObject { ["scope"] = "دامنهٔ روشن‌شده پس از بازبینی" },
@@ -334,17 +431,36 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
         }),
 
         // ---------------------------------------------------------------------------------------------- EDMS
-        [DemoEdms.ApprovalKey] = new(_ =>
-        [
-            new("internal, of the sender's own unit: published", r => DocStart(r, UnitOf(r), "internal"), _ => DocApproval.Published,
-                Skips: [DocApproval.LegalApproval]),
-            new("confidential, of the CEO's office, revised once: legal approves too", r => DocStart(r, DemoDirectory.RootKey, "confidential"),
-                _ => DocApproval.Published, Decide((DocApproval.Review, [DocApproval.Revise, "approve"])), Through: [DocApproval.Fix, DocApproval.LegalApproval]),
-            new("confidential, of HR: legal rejects", r => DocStart(r, "hr", "confidential"), _ => DemoEdms.Rejected,
-                Decide((DocApproval.LegalApproval, ["reject"])), Through: [DocApproval.OwnerApproval]),
-            new("normal, of the sender's own unit: its manager rejects", r => DocStart(r, UnitOf(r), "normal"),
-                RejectedIf(DocApproval.OwnerApproval, DemoEdms.Rejected, DocApproval.Published), Decide((DocApproval.OwnerApproval, ["reject"]))),
-        ], (r, task, actor) => task switch
+        // reviewed by a reviewer other than legal's head (whose review is legal's approval as well), but where a variant says
+        // otherwise; a document legal's head sends of the CEO's office has the CEO's approval, to whom legal's would go
+        [DemoEdms.ApprovalKey] = new(s =>
+        {
+            var byLegal = s.Username == DemoEdms.LegalHead;
+            var manager = ManagerOfUnit(s.Username);
+            return
+            [
+                new("internal, of the sender's own unit: published", r => DocStart(r, UnitOf(r), "internal"), _ => DocApproval.Published,
+                    Skips: [DocApproval.LegalApproval]),
+                new("confidential, of the CEO's office, revised once: legal approves too", r => DocStart(r, DemoDirectory.RootKey, "confidential"),
+                    _ => DocApproval.Published, Decide((DocApproval.Review, [DocApproval.Revise, "approve"])), Takes: Takes((DocApproval.Review, OtherReviewers)),
+                    Through: byLegal ? [DocApproval.Fix] : [DocApproval.Fix, DocApproval.LegalApproval], Skips: byLegal ? [DocApproval.LegalApproval] : null),
+                new("confidential, of HR: legal rejects", r => DocStart(r, "hr", "confidential"), _ => DemoEdms.Rejected,
+                    Decide((DocApproval.LegalApproval, ["reject"])), Takes: Takes((DocApproval.Review, OtherReviewers)), Through: [DocApproval.OwnerApproval]),
+                new("normal, of the sender's own unit: its manager rejects", r => DocStart(r, UnitOf(r), "normal"),
+                    RejectedIf(DocApproval.OwnerApproval, DemoEdms.Rejected, DocApproval.Published), Decide((DocApproval.OwnerApproval, ["reject"]))),
+                .. byLegal ? Array.Empty<Variant>() :
+                [
+                    new("confidential, of the CEO's office, reviewed by legal's head: no legal step after it", r => DocStart(r, DemoDirectory.RootKey, "confidential"),
+                        _ => DocApproval.Published, Takes: Takes((DocApproval.Review, [DemoEdms.LegalHead])), Skips: [DocApproval.LegalApproval]),
+                ],
+                // a reviewer who manages the sender's unit reviews it: the unit's approval is the next manager's
+                .. manager == s.Username || !OtherReviewers.Append(DemoEdms.LegalHead).Contains(manager) ? Array.Empty<Variant>() :
+                [
+                    new($"internal, of the sender's own unit, reviewed by {manager}: the manager above approves", r => DocStart(r, UnitOf(r), "internal"),
+                        _ => DocApproval.Published, Takes: Takes((DocApproval.Review, [manager])), Through: [DocApproval.OwnerApproval]),
+                ],
+            ];
+        }, (r, task, actor) => task switch
         {
             DocApproval.Fix => new JsonObject { ["summary"] = "خلاصهٔ اصلاح‌شده پس از بازبینی" },
             DocApproval.Publish => new JsonObject { ["docNumber"] = $"س-آزمون-{r.Number}", ["publishedOn"] = r.Ctx.Day(0) },
@@ -365,15 +481,25 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
             _ => null,
         }),
 
-        [DemoEdms.LoanKey] = new(_ =>
-        [
-            new("an internal document, handed over and returned", LoanStart, _ => Loan.Returned, Skips: [Loan.LegalApproval]),
-            new("a confidential document: legal approves", LoanStart, _ => Loan.Returned, Set: Archive("yes", "confidential"), Through: [Loan.LegalApproval]),
-            new("not in the archive", LoanStart, _ => Loan.Unavailable, Set: Archive("no", "normal"), Skips: [Loan.Handover]),
-            new("the manager rejects", LoanStart, RejectedIf(Loan.ManagerApproval, DemoEdms.Rejected, Loan.Returned), Decide((Loan.ManagerApproval, ["reject"]))),
-            new("a confidential document: legal rejects", LoanStart, _ => DemoEdms.Rejected, Decide((Loan.LegalApproval, ["reject"])),
-                Set: Archive("yes", "confidential")),
-        ], (r, task, actor) => task switch
+        // legal's head's own request has the CEO's approval as his manager, to whom legal's would go: no legal step
+        [DemoEdms.LoanKey] = new(s => s.Username == DemoEdms.LegalHead
+            ?
+            [
+                new("an internal document, handed over and returned", LoanStart, _ => Loan.Returned, Skips: [Loan.LegalApproval]),
+                new("a confidential document of legal's head: no legal step after the CEO's approval", LoanStart, _ => Loan.Returned,
+                    Set: Archive("yes", "confidential"), Through: [Loan.ManagerApproval], Skips: [Loan.LegalApproval]),
+                new("not in the archive", LoanStart, _ => Loan.Unavailable, Set: Archive("no", "normal"), Skips: [Loan.Handover]),
+                new("the manager rejects", LoanStart, _ => DemoEdms.Rejected, Decide((Loan.ManagerApproval, ["reject"]))),
+            ]
+            :
+            [
+                new("an internal document, handed over and returned", LoanStart, _ => Loan.Returned, Skips: [Loan.LegalApproval]),
+                new("a confidential document: legal approves", LoanStart, _ => Loan.Returned, Set: Archive("yes", "confidential"), Through: [Loan.LegalApproval]),
+                new("not in the archive", LoanStart, _ => Loan.Unavailable, Set: Archive("no", "normal"), Skips: [Loan.Handover]),
+                new("the manager rejects", LoanStart, RejectedIf(Loan.ManagerApproval, DemoEdms.Rejected, Loan.Returned), Decide((Loan.ManagerApproval, ["reject"]))),
+                new("a confidential document: legal rejects", LoanStart, _ => DemoEdms.Rejected, Decide((Loan.LegalApproval, ["reject"])),
+                    Set: Archive("yes", "confidential")),
+            ], (r, task, actor) => task switch
         {
             Loan.ArchiveReview => new JsonObject
             {
@@ -555,19 +681,20 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
             if (trail.Count >= MaxSteps) throw new PathFailure($"case {c.Number} has not ended after {MaxSteps} steps: {Route(trail)}");
             var task = open.FirstOrDefault(t => t.Status == "open")
                        ?? throw new PathFailure($"case {c.Number}: only steps that wait ({string.Join(", ", open.Select(t => t.Name))}) after {Route(trail)}");
-            var actor = await Actor(ctx, task, pick, run.Number, ct);
+            var actor = await Actor(ctx, task, pick, run.Number, run.Variant.Takes?.GetValueOrDefault(task.Name), ct);
             var visit = visits[task.Name] = visits.GetValueOrDefault(task.Name) + 1;
             var outcome = run.Variant.Decide?.GetValueOrDefault(task.Name) is { Length: > 0 } d ? d[Math.Min(visit, d.Length) - 1]
                 : task.Approval || task.Kind == "approval" ? "approve" : null;
             var data = Merge(Processes[run.Process].Data(run, task.Name, actor), run.Variant.Set?.Invoke(run, task.Name));
             await ctx.CompleteTask(actor, c.Id, task.Name, outcome, data, outcome is null or "approve" ? null : $"آزمون مسیر: {outcome}", ct);
-            trail.Add(new Step(task.Name, actor, outcome));
+            trail.Add(new Step(task.Name, actor, outcome, task.Approval || task.Kind == "approval"));
         }
     }
 
     /// <summary>Who completes an open step: its assignee — never one the four-eyes rule excludes, nor someone who cannot
-    /// sign in —, or a member of its queue who may take it (the first, or each in turn).</summary>
-    private async Task<string> Actor(DemoContext ctx, TaskRow task, QueuePick pick, int number, CancellationToken ct)
+    /// sign in —, or a member of its queue who may take it (the first of <paramref name="takers"/> it holds, else the first
+    /// member, or each in turn).</summary>
+    private async Task<string> Actor(DemoContext ctx, TaskRow task, QueuePick pick, int number, string[]? takers, CancellationToken ct)
     {
         if (task.AssigneeId is { } assignee)
         {
@@ -581,6 +708,7 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
             string.Join(",", task.CandidateUnits), string.Join(",", task.CandidateRoleKeys), string.Join(",", task.ExcludedUsers.Order()));
         var members = await _queues.GetOrAdd(key, _ => new Lazy<Task<List<string>>>(() => Members(ctx, task, ct))).Value;
         if (members.Count == 0) throw new PathFailure($"nobody may take «{task.Name}» from its queue");
+        if (takers?.FirstOrDefault(members.Contains) is { } taker) return taker;
         return pick == QueuePick.First ? members[0] : members[number % members.Count];
     }
 
@@ -609,7 +737,8 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
     }
 
     /// <summary>What the case should have done: end where its variant says, through the steps it must take and past the
-    /// ones it must skip.</summary>
+    /// ones it must skip — and nobody approves it twice: no person completes two of its approval steps (one step decided
+    /// again after a correction is one approval).</summary>
     private static List<string> Expected(Run run, Result result)
     {
         var problems = new List<string>();
@@ -619,6 +748,9 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
             if (!result.Trail.Any(s => s.Task == step)) problems.Add($"did not go through «{step}»");
         foreach (var step in run.Variant.Skips ?? [])
             if (result.Trail.Any(s => s.Task == step)) problems.Add($"went through «{step}»");
+        foreach (var twice in result.Trail.Where(s => s.Approval).GroupBy(s => s.Actor))
+            if (twice.Select(s => s.Task).Distinct().ToList() is { Count: > 1 } steps)
+                problems.Add($"{twice.Key} approves it twice: {string.Join(" and ", steps.Select(s => $"«{s}»"))}");
         return problems;
     }
 
