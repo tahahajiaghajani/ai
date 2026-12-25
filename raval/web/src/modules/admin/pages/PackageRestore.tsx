@@ -404,6 +404,9 @@ const secretsNotice = (last: { keyPlan?: string; unreadableSecrets?: boolean | n
     ? last.unreadableSecrets !== false ? "با کلید اصلی دیگری نوشته شده بود: رمزهای ذخیره‌شده را دوباره وارد کنید." : null
     : last.unreadableSecrets === true ? SECRETS_UNREADABLE : null;
 
+/** What the outcome restored: a backup (`raval restore` of a backup folder or dump) or a file (a package). */
+const restoreOf = (last: { source?: string }) => last.source === "backup" ? "بازگردانی پشتیبان" : "بازگردانی از فایل";
+
 /** The last restore from a file (the server keeps it in <data>/restore/last.json, the database being replaced) and one waiting. */
 export function LastRestore() {
   const q = useQuery({ queryKey: ["restore-last"], queryFn: () => api.get<any>("/admin/backups/restore/last") });
@@ -416,7 +419,7 @@ export function LastRestore() {
           title={<>بازگردانی «<Ltr>{pending.fileName}</Ltr>» در انتظار راه‌اندازی دوبارهٔ سرور است.</>} />
       )}
       {last && !last.ok && (
-        <Alert type="error" showIcon style={{ marginBottom: 8 }} title="آخرین بازگردانی از فایل انجام نشد؛ پایگاه دادهٔ پیشین سر جای خود ماند."
+        <Alert type="error" showIcon style={{ marginBottom: 8 }} title={`آخرین ${restoreOf(last)} انجام نشد؛ پایگاه دادهٔ پیشین سر جای خود ماند.`}
           description={(
             <>
               <div>{last.error}</div>
@@ -430,7 +433,7 @@ export function LastRestore() {
       )}
       {last?.ok && recent(last.at) && (
         <Alert type="success" showIcon closable style={{ marginBottom: 8 }}
-          title={<>بازگردانی از فایل «<Ltr>{last.fileName}</Ltr>» در {formatJalali(last.at, true)} انجام شد.</>}
+          title={<>{restoreOf(last)} «<Ltr>{last.fileName}</Ltr>» در {formatJalali(last.at, true)} انجام شد.</>}
           description={(
             <>
               {secretsNotice(last) && <div>{secretsNotice(last)}</div>}

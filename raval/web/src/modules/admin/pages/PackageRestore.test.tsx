@@ -308,6 +308,30 @@ describe("the whole server in one file", () => {
     await page.unmount();
   });
 
+  it("names a backup restored by raval restore as a backup", async () => {
+    auth.codes.add("health");
+    const folder = "raval-backup-20261201-020000";
+    fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": () => ({
+      last: { id: ID, ok: true, at: new Date().toISOString(), fileName: folder, source: "backup", keyPlan: "same", warnings: [] },
+      pending: null,
+    }) });
+    let page = await openOps();
+    await waitFor(() => page.div.textContent!.includes(folder), "the restore");
+    expect(page.div.textContent).toContain(`بازگردانی پشتیبان «${folder}»`);
+    expect(page.div.textContent).not.toContain(`بازگردانی از فایل «${folder}»`);
+    await page.unmount();
+
+    fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": () => ({
+      last: { id: ID, ok: false, at: new Date().toISOString(), fileName: folder, source: "backup", error: "پشتیبان پذیرفته نشد." },
+      pending: null,
+    }) });
+    page = await openOps();
+    await waitFor(() => page.div.textContent!.includes("پشتیبان پذیرفته نشد."), "the failure");
+    expect(page.div.textContent).toContain("آخرین بازگردانی پشتیبان انجام نشد");
+    expect(page.div.textContent).not.toContain("آخرین بازگردانی از فایل انجام نشد");
+    await page.unmount();
+  });
+
   it("asks for the stored secrets again after a restore of this key too, also one finished at the next start", async () => {
     auth.codes.add("health");
     const unreadable = "برخی رمزهای ذخیره‌شده با کلید اصلی باز نمی‌شوند و باید دوباره وارد شوند.";
