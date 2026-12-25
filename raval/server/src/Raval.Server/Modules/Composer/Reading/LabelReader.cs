@@ -437,6 +437,12 @@ internal static class LabelReader
             while (clean.Count > 1 && text.Tokens[clean[^1]].Word is "خود" or "مربوطه" or "مربوط" or "ان" or "وی" or "او" or "را" or "هم" or "نیز" or "است" || (clean.Count is > 1 and < 3 && text.Tokens[clean[^1]].Word == "لازم")) clean.RemoveAt(clean.Count - 1);
             // «… و تاریخ حمل در سامانه ثبت نماید»: where it is entered
             if (clean.Count > 1 && clean.FindIndex(1, x => text.Tokens[x].Word == "در") is > 0 and var where && where + 1 < clean.Count && text.Tokens[clean[where + 1]].Word is "سامانه" or "سیستم" or "پرونده" or "فرم" or "لیست" or "فهرست" or "دفتر" or "ان" or "کارتابل") clean.RemoveRange(where, clean.Count - where);
+            // «نوع وام از فهرست انواع وام»
+            if (clean.Count > 3 && clean.FindIndex(1, x => text.Tokens[x].Word == "از" && text.Word(x + 1) is "فهرست" or "لیست") is > 0 and <= MaxWords and var chosen && chosen + 2 < clean.Count && clean.Count - chosen - 2 <= MaxWords)
+            {
+                found.Add(new SaidLabel(text.Raw(clean.Take(chosen).ToList()), [], text.Raw(clean.Skip(chosen + 2).ToList()), clean.Any(x => Optional.Contains(text.Tokens[x].Word)) || i.Any(x => Optional.Contains(text.Tokens[x].Word)), clean[0], clean[^1]));
+                continue;
+            }
             // «محرز بودن یا نبودن تقلب»
             if (clean.Count is >= 4 and <= 9 && clean.FindIndex(x => text.Tokens[x].Word == "یا") is > 0 and var or && or + 1 < clean.Count && text.Tokens[clean[or + 1]].Word is "نبودن" or "نشدن" or "نداشتن" && text.Tokens[clean[or - 1]].Word is "بودن" or "شدن" or "داشتن")
             {
@@ -450,10 +456,10 @@ internal static class LabelReader
             else if (i.Count is 1 or 2 && Measures.Contains(text.Tokens[i[^1]].Word) && (i.Count == 1 || text.Tokens[i[0]].Word is "به" or "بر" or "حسب" or "چند")) unit = text.Tokens[i[^1]].Word;
             var optional = clean.Any(x => Optional.Contains(text.Tokens[x].Word)) || i.Any(x => Optional.Contains(text.Tokens[x].Word));
             clean.RemoveAll(x => Optional.Contains(text.Tokens[x].Word) || Required.Contains(text.Tokens[x].Word));
-            var question = clean.Count > 4 && text.Tokens[clean[^1]].Word is "نه" or "خیر" && text.Tokens[clean[^2]].Word == "یا";
+            var question = clean.Count > 3 && text.Tokens[clean[^1]].Word is "نه" or "خیر" && text.Tokens[clean[^2]].Word == "یا";
             if (clean.Count == 0 || clean.Count > (question ? 14 : MaxWords)) continue;
             // «این که خبر جنبهٔ حقوقی دارد یا نه»: a yes/no
-            if (clean.Count > 4 && text.Tokens[clean[^1]].Word is "نه" or "خیر" && text.Tokens[clean[^2]].Word == "یا")
+            if (question)
             {
                 var inner = clean.SkipLast(2).SkipWhile(x => text.Tokens[x].Word is "این" or "اینکه" or "که" or "ان").ToList();
                 if (inner.Count > 0) found.Add(new SaidLabel(Written(text, inner), [], null, false, inner[0], inner[^1], YesNo: true));

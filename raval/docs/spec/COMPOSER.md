@@ -476,3 +476,25 @@ asset transfer, credit limit, and a committee decision. Each scenario has:
 
 An offline test runs each scenario through the real pipeline with `FakeAiGateway`. A live run (`RAVAL_LIVE_AI`) scores a
 real model on the same descriptions and writes a report. It is never a gate.
+
+## 9. The form agent and the process agent by themselves
+
+The composer makes a whole process. Two smaller agents make one half of it for a designer who already has the other: «ساخت از توصیف» of a form
+(`POST /api/forms/ai/generate`, the form designer's drawer and the new-form window) and «ساخت پیش‌نویس از شرح فارسی» of a process
+(`POST /api/processes/ai/generate`, the process designer). Neither saves anything. Both know what the organisation has through
+`Core/Ai/Drafts.cs` (`IFormDrafts`, `IProcessDrafts`), which `Modules/Composer/Drafts` implements over the same catalog, directory, rules and
+compiler as the composer — so a field, a list, a form or a process is used or named, not made twice, and everything is trimmed for the person asking.
+An API token may ask (these endpoints change nothing) but finds nobody by name: its scope is not the directory's.
+
+**The form agent.** `FormText` reads the description by rules: its title, the information it lists (after «شامل», «با فیلدهای» or a colon, or a line
+each), choices, lists («از فهرست …»), headings («بخش …:») and what is optional. When that is everything the text says, no model is asked. Otherwise the
+model answers an outline (its prompt has the names of known fields, forms and lists), and `Complete` puts everything the person listed into it, in
+their words; what the model added is told. Then `IPlanCompiler.Form` makes the fields as §3.1 makes them. The answer:
+`{ title, schema, source: "ai" | "rules", warnings, reused: [label], similar: [{ id, key, title, shared }] }`. The new-form window shows a form like it
+before a second one is made.
+
+**The process agent.** The description is read as §2.1 reads it; a model is asked once, only when the rules are not sure, its plan held to the text and
+taken only when it fits better. The plan is compiled with `CompileOptions.ProcessOnly`: people, groups, roles and units are found as §3.3 says, a form
+of the organisation the text names is shown by the steps, and a form that does not exist yet is not referred to. The answer:
+`{ xml, issues, ai, name, notes: [text], variables: [{ key, label, type }], similar: [{ id, key, name }] }`; the notes say what is left to the designer —
+who could not be settled, the information no form holds yet, processes like this one — and stay beside the diagram until closed.

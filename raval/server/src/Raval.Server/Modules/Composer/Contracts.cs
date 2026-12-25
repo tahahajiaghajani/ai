@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Raval.Core.Ai;
 using Raval.Core.Auth;
 using Raval.Modules.Composer.Model;
 
@@ -43,6 +44,10 @@ public interface IPlanCompiler
 {
     Task<Composition> Compile(UserContext who, ComposerPlan plan, CatalogSnapshot catalog, IReadOnlyList<ComposerAnswer> answers,
         CompileOptions options, CancellationToken ct = default);
+
+    /// <summary>The one form of a plan without steps, for the form agent (§9): its fields made as a composition's are, the
+    /// organisation's forms like it named.</summary>
+    DraftedForm Form(UserContext who, ComposerPlan plan, CatalogSnapshot catalog);
 }
 
 public sealed class CompileOptions
@@ -54,6 +59,8 @@ public sealed class CompileOptions
     /// <summary>Keys commit found taken in the database (forms and processes): never proposed.</summary>
     public IReadOnlySet<string> TakenFormKeys { get; init; } = new HashSet<string>();
     public IReadOnlySet<string> TakenProcessKeys { get; init; } = new HashSet<string>();
+    /// <summary>The process alone (the process agent, §9): forms that do not exist yet are not referred to.</summary>
+    public bool ProcessOnly { get; init; }
 }
 
 /// <summary>Where a step is in the plan, for sameAs and for questions about it.</summary>

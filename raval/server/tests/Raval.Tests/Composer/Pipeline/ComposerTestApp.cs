@@ -600,6 +600,8 @@ public sealed class FakeCompiler : IPlanCompiler
         lock (_calls) _calls.Clear();
     }
 
+    public DraftedForm Form(UserContext who, ComposerPlan plan, CatalogSnapshot catalog) => throw new NotSupportedException();
+
     public Task<Composition> Compile(UserContext who, ComposerPlan plan, CatalogSnapshot catalog, IReadOnlyList<ComposerAnswer> answers,
         CompileOptions options, CancellationToken ct = default)
     {

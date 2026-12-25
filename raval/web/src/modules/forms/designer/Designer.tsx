@@ -22,6 +22,7 @@ import { flattenFields, type Component, type ContainerType, type FieldType, type
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { can, conditionFields, useFormDetail, useFormFields, type LintIssue } from "../api";
+import { GeneratedNotes, SOURCE_LABEL, type GeneratedForm } from "../generated";
 import { PrintTemplates } from "../print/PrintTemplates";
 import { checkWorkflow, renameField, syncWorkflow } from "../workflow/model";
 import { WorkflowEditor } from "../workflow/WorkflowEditor";
@@ -486,16 +487,14 @@ function VersionsDrawer({ open, onClose, formId, onRestored }: { open: boolean; 
   );
 }
 
-interface Generated { title: string; schema: FormSchema; source: "ai" | "rules"; warnings: string[] }
-
-function AiDrawer({ open, onClose, workspaceId, onUse }: { open: boolean; onClose: () => void; workspaceId: string; onUse: (s: FormSchema, mode: "replace" | "append") => void }) {
+export function AiDrawer({ open, onClose, workspaceId, onUse }: { open: boolean; onClose: () => void; workspaceId: string; onUse: (s: FormSchema, mode: "replace" | "append") => void }) {
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<Generated | null>(null);
+  const [result, setResult] = useState<GeneratedForm | null>(null);
   const run = async () => {
     setBusy(true);
     try {
-      setResult(await api.post<Generated>("/forms/ai/generate", { workspaceId, description }));
+      setResult(await api.post<GeneratedForm>("/forms/ai/generate", { workspaceId, description }));
     } catch (e) {
       message.error(errorMessage(e));
     } finally {
@@ -511,10 +510,10 @@ function AiDrawer({ open, onClose, workspaceId, onUse }: { open: boolean; onClos
       {result && (
         <div style={{ marginTop: 16 }}>
           <Space style={{ marginBottom: 8 }}>
-            <Tag color={result.source === "ai" ? "purple" : "default"}>{result.source === "ai" ? "ساخته‌شده با هوش مصنوعی" : "ساخته‌شده با قواعد ساده"}</Tag>
+            <Tag color={result.source === "ai" ? "purple" : "default"}>{SOURCE_LABEL[result.source]}</Tag>
             <span>{result.title}</span>
           </Space>
-          {result.warnings.map((w, i) => <Alert key={i} type="warning" showIcon title={w} style={{ marginBottom: 6 }} />)}
+          <GeneratedNotes form={result} />
           <Card size="small" title="پیش‌نمایش"><FormRenderer schema={result.schema} value={{}} readOnly /></Card>
           <Typography.Paragraph type="secondary" style={{ marginTop: 8, fontSize: 12 }}>خروجی پیش‌نویس است؛ پیش از انتشار فیلدها و قواعد را بازبینی کنید.</Typography.Paragraph>
         </div>

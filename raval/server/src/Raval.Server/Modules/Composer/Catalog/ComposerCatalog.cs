@@ -39,7 +39,8 @@ public sealed class ComposerCatalog(Db db, AccessService access, FormStore forms
         {
             WorkspaceId = workspaceId,
             WorkspaceName = workspace?.Name ?? "",
-            CanViewDirectory = who.IsSystem || global.Has(Perm.ViewDirectory),
+            // (an API token reaches what its scope names, never the directory through a draft)
+            CanViewDirectory = who.IsSystem || global.Has(Perm.ViewDirectory) && who.User?.IsApiToken != true,
             Roles = await Roles(ct),
             UnitKinds = [.. await db.Query<string>("select distinct kind from iam.org_units where deleted_at is null and kind is not null order by kind", ct: ct)],
             Forms = formList,

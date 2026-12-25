@@ -46,11 +46,7 @@ internal sealed partial class CompileRun
             if (wanted == "previous" && PreviousOf(s) is { } target) _loopTargets.Add(target);
         }
 
-        AddNode("StartEvent_1", "start", "ثبت درخواست", new JsonObject
-        {
-            ["form"] = new JsonObject { ["key"] = _case.Key },
-            ["fieldStates"] = StatesJson(_startStates),
-        }, null);
+        AddNode("StartEvent_1", "start", "ثبت درخواست", Shows(new JsonObject(), _case, _startStates, closed: false), null);
         var exits = Sequence(_top, [new Exit("StartEvent_1")], inParallel: false);
         if (exits.Count > 0)
         {
@@ -175,17 +171,24 @@ internal sealed partial class CompileRun
         return Duration(s.Plan.Wait, $"زمان انتظار «{s.Name}»", s.Id)?.ToString() ?? "P1D";
     }
 
+    /// <summary>The form a node shows and what may be entered in it there. Of a form that is only described
+    /// (<see cref="CompileOptions.ProcessOnly"/>) nothing is said: it does not exist.</summary>
+    /// <param name="closed">What the step does not enter is read-only for its performer (fields of later versions of the form too).</param>
+    private JsonObject Shows(JsonObject node, FormInfo form, List<(FieldInfo Field, string State)> states, bool closed = true)
+    {
+        if (options.ProcessOnly && form.IsNew) return node;
+        node["form"] = form.Role == FormRoles.Step ? new JsonObject { ["key"] = form.Key, ["mode"] = "task" } : new JsonObject { ["key"] = form.Key };
+        node["fieldStates"] = StatesJson(states);
+        if (closed) node["defaultFieldState"] = "readonly";
+        return node;
+    }
+
     private JsonObject TaskConfig(StepInfo s)
     {
         var c = new JsonObject();
         if (s.Assignment is { } a) c["assignment"] = a.DeepClone();
         if (s.Kind == StepKinds.Approval) c["approval"] = true;
-        c["form"] = s.StepForm is { } own
-            ? new JsonObject { ["key"] = own.Key, ["mode"] = "task" }
-            : new JsonObject { ["key"] = _case.Key };
-        c["fieldStates"] = StatesJson(s.States);
-        // what the step does not enter is read-only for its performer (fields of later versions of the form too)
-        c["defaultFieldState"] = "readonly";
+        Shows(c, s.StepForm ?? _case, s.States);
         if (s.Due is { } due) c["due"] = new JsonObject { ["duration"] = due.ToString(), ["businessTime"] = true };
         if (s.Outcomes is { } outcomes) c["outcomes"] = outcomes.DeepClone();
         if (s.Reminders is { } reminders) c["reminders"] = reminders.DeepClone();
@@ -255,16 +258,11 @@ internal sealed partial class CompileRun
     /// so its condition is decided again on the corrected data — or withdraws it (as <c>BpmnWriter.ApprovalChain</c>).</summary>
     private void Rework(StepInfo s, Exit reject, bool inParallel)
     {
-        var rework = AddNode(Fresh($"Activity_{s.Id}_rework"), "userTask", "اصلاح درخواست", new JsonObject
-        {
-            ["assignment"] = new JsonObject { ["rule"] = "initiator" },
-            ["form"] = new JsonObject { ["key"] = _case.Key },
-            ["fieldStates"] = StatesJson(_startStates),
-            ["defaultFieldState"] = "readonly",
-            ["outcomes"] = new JsonArray(
-                new JsonObject { ["key"] = "resubmit", ["label"] = "ارسال دوباره", ["type"] = "positive" },
-                new JsonObject { ["key"] = "withdraw", ["label"] = "انصراف", ["type"] = "negative" }),
-        }, s);
+        var again = Shows(new JsonObject { ["assignment"] = new JsonObject { ["rule"] = "initiator" } }, _case, _startStates);
+        again["outcomes"] = new JsonArray(
+            new JsonObject { ["key"] = "resubmit", ["label"] = "ارسال دوباره", ["type"] = "positive" },
+            new JsonObject { ["key"] = "withdraw", ["label"] = "انصراف", ["type"] = "negative" });
+        var rework = AddNode(Fresh($"Activity_{s.Id}_rework"), "userTask", "اصلاح درخواست", again, s);
         s.ReworkNodeId = rework.Id;
         Connect([reject], rework.Id);
         var gate = AddNode(Fresh($"Gateway_{s.Id}_rework"), "exclusiveGateway", "ارسال دوباره؟", null, s);

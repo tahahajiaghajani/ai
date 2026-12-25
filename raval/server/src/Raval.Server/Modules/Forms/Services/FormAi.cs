@@ -21,15 +21,16 @@ public sealed record ExtractInput(Guid? BlobId, string? Text);
 /// <summary>
 /// AI helpers of the form designer and the fill page, each with a non-AI path:
 /// <list type="bullet">
-/// <item>generate a form from a Persian description — the model answers a JSON schema-constrained outline that is
-/// validated and normalised here (keys, types, options, validators suggested from field names); without a model the
-/// description is split into fields by rules;</item>
+/// <item>generate a form from a Persian description — read by rules first: a description that lists its fields needs no model;
+/// for the rest the model answers a JSON schema-constrained outline, completed by what the description lists. The fields are
+/// made with what the organisation already has (<see cref="IFormDrafts"/>: a field it knows is that field, a list it has is
+/// pointed to, a form like it is named), its keys, types, options and validators suggested from the names otherwise;</item>
 /// <item>fill a form from a document — rules find Iranian identifiers, e-mails and dates; the model (when available)
 /// reads the text for the other fields. Fields marked sensitive are never described to the model, and identifiers of
 /// sensitive types are removed from the text it gets.</item>
 /// </list>
 /// </summary>
-public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, AuditService audit, BlobStore blobs, FormStore forms)
+public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, AuditService audit, BlobStore blobs, FormStore forms, IFormDrafts drafts)
 {
     // ================================================================== generate
 
@@ -61,6 +62,7 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
                         "type": { "type": "string", "enum": [{{string.Join(",", GenTypes.Select(t => "\"" + t + "\""))}}] },
                         "required": { "type": "boolean" },
                         "options": { "type": "array", "items": { "type": "string" } },
+                        "list": { "type": "string" },
                         "help": { "type": "string" }
                       },
                       "required": ["label", "type"]
@@ -82,7 +84,11 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
           ایمیل email، تاریخ date، مبلغ‌ها currency و توضیحات طولانی textarea را به کار ببر.
         - برای فیلدهای چندگزینه‌ای (select، radio، multiselect، checkboxes) گزینه‌ها را فارسی در options بنویس.
         - فیلدهای مرتبط را در بخش‌ها (sections) با عنوان مناسب گروه کن؛ فیلدهای ضروری را required بگذار.
+        - همهٔ اطلاعاتی را که کاربر نام برده بیاور، هر کدام یک بار و با همان نام.
+        - اگر فیلدی در «نام‌های موجود در سامانه» همان است، برچسب آن را عیناً بنویس؛ اگر مقدار از فهرستی موجود انتخاب می‌شود، عنوان آن فهرست را در list بنویس.
         """;
+
+    private const string HintsTitle = "نام‌های موجود در سامانه (فقط اگر به توصیف مربوط است به کار ببر):";
 
     public async Task<JsonObject> Generate(UserContext who, GenerateInput input, CancellationToken ct = default)
     {
@@ -94,80 +100,80 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
         if (description.Length > 4000) throw ApiException.Validation(new Dictionary<string, string[]> { ["description"] = ["توصیف حداکثر ۴۰۰۰ نویسه است."] });
 
         var warnings = new List<string>();
-        JsonNode? outline = null;
+        var draft = await drafts.Open(who, ws.Id, description, ct);
+        // «فرم … شامل نام، کد ملی و مبلغ»: everything is said, a model could only guess at more
+        var outline = draft.Said is { Whole: true } said ? said : null;
         var source = "rules";
-        if (ai.IsAvailable(AiCapability.Chat))
+        if (outline is null && ai.IsAvailable(AiCapability.Chat))
         {
             try
             {
-                outline = await ai.ChatJson([ChatMessage.System(GenPrompt), ChatMessage.User(description)], GenSchema(),
+                var json = await ai.ChatJson([ChatMessage.System(GenPrompt), ChatMessage.User(draft.Hints.Length == 0 ? description : $"{description}\n\n{HintsTitle}\n{draft.Hints}")], GenSchema(),
                     new AiCaller(who.Id, "forms.generate", AiPriority.Interactive), maxTokens: 3000, ct: ct);
-                source = "ai";
+                if (json is JsonObject o && Outline(o) is { } proposed)
+                {
+                    (outline, var added) = draft.Complete(proposed);
+                    source = "ai";
+                    if (added.Count > 0 && draft.Said.Fields.Any()) warnings.Add($"این فیلدها پیشنهاد هوش مصنوعی‌اند و در توصیف نیستند: {string.Join("، ", added.Select(x => $"«{x}»"))}.");
+                }
+                else warnings.Add("پاسخ مدل فیلد قابل استفاده‌ای نداشت؛ فرم با قواعد از توصیف ساخته شد.");
             }
-            catch (AiUnavailableException) { warnings.Add("هوش مصنوعی در دسترس نبود؛ فرم با قواعد ساده از توصیف ساخته شد."); }
-            catch (AiBusyException) { warnings.Add("صف هوش مصنوعی پر بود؛ فرم با قواعد ساده از توصیف ساخته شد."); }
-            catch (ApiException e) when (e.Code == "ai_bad_output") { warnings.Add("پاسخ مدل قابل استفاده نبود؛ فرم با قواعد ساده ساخته شد."); }
+            catch (AiUnavailableException) { warnings.Add("هوش مصنوعی در دسترس نبود؛ فرم با قواعد از توصیف ساخته شد."); }
+            catch (AiBusyException) { warnings.Add("صف هوش مصنوعی پر بود؛ فرم با قواعد از توصیف ساخته شد."); }
+            catch (ApiException e) when (e.Code == "ai_bad_output") { warnings.Add("پاسخ مدل قابل استفاده نبود؛ فرم با قواعد از توصیف ساخته شد."); }
         }
-        else warnings.Add("هوش مصنوعی راه‌اندازی نشده است؛ فرم با قواعد ساده از توصیف ساخته شد.");
-
-        (string Title, JsonObject Schema) result;
-        if (outline is JsonObject o && FromOutline(o) is { } built && CountFields(built.Schema) > 0) result = built;
-        else
+        else if (outline is null) warnings.Add("هوش مصنوعی راه‌اندازی نشده است؛ فرم با قواعد از توصیف ساخته شد.");
+        if (outline is null)
         {
-            if (source == "ai")
+            outline = draft.Said;
+            if (outline.Unread.Count > 0) warnings.Add($"این بخش از توصیف در فرم نیامده است: {string.Join("، ", outline.Unread.Take(4).Select(x => $"«{x}»"))}.");
+            if (!outline.Fields.Any())
             {
-                warnings.Add("پاسخ مدل فیلد قابل استفاده‌ای نداشت؛ فرم با قواعد ساده از توصیف ساخته شد.");
-                source = "rules";
+                warnings.Add("توصیف نمی‌گوید چه اطلاعاتی گرفته شود؛ «شرح درخواست» گذاشته شد. فیلدها را پس از «شامل» نام ببرید، یا خودتان بیفزایید.");
+                outline = outline with { Sections = [new OutlineSection(null, [new OutlineField("شرح درخواست", "textarea", true)])] };
             }
-            result = FromRules(description);
         }
-        var (title, schema) = result;
-        var issues = FormLinter.Lint(schema);
-        warnings.AddRange(issues.Select(i => i.Message));
-        await audit.Write(who, "forms.ai_generate", "workspace", ws.Id.ToString(), new { source, fields = CountFields(schema), length = description.Length }, ws.Id, ct: ct);
+        var form = draft.Make(outline);
+        warnings.AddRange(FormLinter.Lint(form.Schema).Select(i => i.Message));
+        warnings.AddRange(form.Notes);
+        await audit.Write(who, "forms.ai_generate", "workspace", ws.Id.ToString(), new { source, fields = CountFields(form.Schema), reused = form.Reused.Count, length = description.Length }, ws.Id, ct: ct);
         return new JsonObject
         {
-            ["title"] = title,
-            ["schema"] = schema,
+            ["title"] = form.Title,
+            ["schema"] = form.Schema,
             ["source"] = source,
-            ["warnings"] = new JsonArray(warnings.Distinct().Select(w => (JsonNode?)w).ToArray()),
+            ["warnings"] = new JsonArray([.. warnings.Distinct().Select(w => (JsonNode?)w)]),
+            // the organisation's own fields that were used, and its forms like this one
+            ["reused"] = new JsonArray([.. form.Reused.Select(l => (JsonNode?)l)]),
+            ["similar"] = new JsonArray([.. form.Similar.Select(f => (JsonNode?)new JsonObject { ["id"] = f.Id.ToString(), ["key"] = f.Key, ["title"] = f.Title, ["shared"] = f.Shared })]),
         };
     }
 
     private static int CountFields(JsonObject schema) => ParsedSchema.Parse((JsonObject)schema.DeepClone()).Entries.Count;
 
-    /// <summary>The model's outline → a schema (sections, keys, types, options), every value checked.</summary>
-    public static (string Title, JsonObject Schema)? FromOutline(JsonObject outline)
+    /// <summary>The model's outline with every value checked; null when it has no field.</summary>
+    public static FormOutline? Outline(JsonObject outline)
     {
-        var keys = new HashSet<string>(StringComparer.Ordinal);
-        var sections = new JsonArray();
-        var n = 0;
+        var sections = new List<OutlineSection>();
+        var labels = new HashSet<string>(StringComparer.Ordinal);
         foreach (var s in (outline["sections"] as JsonArray ?? []).OfType<JsonObject>())
         {
-            var comps = new JsonArray();
+            var fields = new List<OutlineField>();
             foreach (var f in (s["fields"] as JsonArray ?? []).OfType<JsonObject>())
             {
                 var label = PersianText.Clean(J.Str(f, "label"));
-                if (label.Length == 0) continue;
-                var type = J.Str(f, "type") is { } t && GenTypes.Contains(t) ? t : "text";
+                // (the same information twice is one field)
+                if (label.Length == 0 || labels.Count >= MaxFields || !labels.Add(PersianText.Normalize(label))) continue;
                 var options = (f["options"] as JsonArray ?? []).Select(J.Text).Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => PersianText.Clean(x)).Distinct().ToList();
-                comps.Add(Field(label, type, J.Str(f, "key"), J.Bool(f, "required"), options, J.Str(f, "help"), keys));
-                if (++n >= 80) break;
+                fields.Add(new OutlineField(label, J.Str(f, "type") is { } t && GenTypes.Contains(t) ? t : "text", J.Bool(f, "required"), options,
+                    PersianText.Clean(J.Str(f, "help")) is { Length: > 0 } help ? help : null, PersianText.Clean(J.Str(f, "list")) is { Length: > 0 } list ? list : null, J.Str(f, "key")));
             }
-            if (comps.Count == 0) continue;
-            sections.Add(new JsonObject
-            {
-                ["type"] = "section",
-                ["key"] = UniqueKey("section" + (sections.Count + 1), keys),
-                ["label"] = PersianText.Clean(J.Str(s, "title")) is { Length: > 0 } st ? st : "اطلاعات",
-                ["components"] = comps,
-            });
+            if (fields.Count > 0) sections.Add(new OutlineSection(PersianText.Clean(J.Str(s, "title")) is { Length: > 0 } st ? st : null, fields));
         }
-        if (sections.Count == 0) return null;
-        var components = sections.Count == 1 && sections[0] is JsonObject only ? (JsonArray)only["components"]!.DeepClone() : sections;
-        var title = PersianText.Clean(J.Str(outline, "title"));
-        return (title.Length == 0 ? "فرم جدید" : title, new JsonObject { ["components"] = components });
+        return sections.Count == 0 ? null : new FormOutline(PersianText.Clean(J.Str(outline, "title")) is { Length: > 0 } title ? title : "فرم جدید", sections, []);
     }
+
+    private const int MaxFields = 80;
 
     [GeneratedRegex(@"^\s*(?:[-*•·]|\d+[.)\-]|[۰-۹]+[.)\-])\s*")] private static partial Regex Bullet();
     [GeneratedRegex(@"\s*(?:شامل|با فیلدهای|با موارد|دارای|که باید|با اطلاعات)\s*[:：]?\s*", RegexOptions.None)] private static partial Regex Includes();

@@ -1,3 +1,4 @@
+using Raval.Core.Ai;
 using Raval.Core.Auth;
 using Raval.Core.Expressions;
 using Raval.Modules.Bpm.Api;
@@ -35,4 +36,8 @@ public sealed class PlanCompiler : IPlanCompiler
     public Task<Composition> Compile(UserContext who, ComposerPlan plan, CatalogSnapshot catalog, IReadOnlyList<ComposerAnswer> answers,
         CompileOptions options, CancellationToken ct = default) =>
         new CompileRun(who, plan, catalog, answers, options, _directory, _expressions, _references(catalog.WorkspaceId), ct).Run();
+
+    /// <summary>The one form of a plan without steps, for the form agent (§9): its fields made as a composition's are.</summary>
+    public DraftedForm Form(UserContext who, ComposerPlan plan, CatalogSnapshot catalog) =>
+        new CompileRun(who, plan, catalog, [], new CompileOptions(), _directory, _expressions, _references(catalog.WorkspaceId), default).FormAlone();
 }

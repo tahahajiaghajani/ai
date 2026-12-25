@@ -358,26 +358,27 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         app.Ai.Available = true;
         app.Ai.Responder = req => req.JsonSchema is not null
             ? """
-              {"name":"درخواست تسهیلات","nodes":[
-                {"id":"s","type":"start","name":"ثبت"},
-                {"id":"review","type":"userTask","name":"بررسی کارشناس","assignment":{"rule":"initiatorManager"},"approval":true,"due":"P2D"},
-                {"id":"gw","type":"exclusiveGateway","name":"نتیجه؟"},
-                {"id":"ok","type":"end","name":"تأیید"},{"id":"no","type":"end","name":"رد"}],
-               "flows":[{"from":"s","to":"review"},{"from":"review","to":"gw"},
-                {"from":"gw","to":"ok","condition":"tasks.review.outcome == \"approve\""},{"from":"gw","to":"no","default":true}]}
+              {"name":"درخواست تسهیلات","steps":[
+                {"id":"s1","name":"بررسی و تأیید مدیر","kind":"approval","actor":{"text":"مدیر مستقیم متقاضی","kind":"initiatorManager"},"onReject":"end"}]}
               """
             : "پرونده در مرحلهٔ بررسی است.";
-        var gen = await c.PostJson("/api/processes/ai/generate", new { description = "مشتری درخواست می‌دهد، مدیرش بررسی و تأیید یا رد می‌کند." });
-        Assert.True(gen["ai"]!.GetValue<bool>());
-        Assert.Contains("بررسی کارشناس", gen["xml"]!.GetValue<string>());
+        // a description the rules are not sure of goes to the model …
+        var gen = await c.PostJson("/api/processes/ai/generate", new { description = "تسهیلات از دست مدیر مستقیم متقاضی رد می‌شود و هرچه او گفت همان است." });
+        Assert.Contains("bpmn:userTask", gen["xml"]!.GetValue<string>());
         Assert.DoesNotContain(gen["issues"]!.AsArray(), i => i!["severity"]!.GetValue<string>() == "error");
         // the prompt never carries data beyond the description
         Assert.Contains(app.Ai.Requests, r => r.JsonSchema is not null);
+        // … and one they read whole does not
+        app.Ai.Requests.Clear();
+        var read = await c.PostJson("/api/processes/ai/generate", new { description = "کارمند درخواست تسهیلات را با مبلغ ثبت می‌کند. مدیر مستقیم او تأیید یا رد می‌کند." });
+        Assert.False(read["ai"]!.GetValue<bool>());
+        Assert.Contains("initiatorManager", read["xml"]!.GetValue<string>());
+        Assert.DoesNotContain(app.Ai.Requests, r => r.JsonSchema is not null);
 
         app.Ai.Available = false;
         var fallback = await c.PostJson("/api/processes/ai/generate", new { description = "ابتدا کارشناس شعبه بررسی می‌کند. سپس مدیر تأیید می‌کند. در نهایت بایگانی می‌شود." });
         Assert.False(fallback["ai"]!.GetValue<bool>());
-        Assert.NotNull(fallback["note"]);
+        Assert.NotEmpty(fallback["notes"]!.AsArray());
         Assert.Contains("bpmn:userTask", fallback["xml"]!.GetValue<string>());
 
         // case summary: AI when available, otherwise facts from the database; sensitive fields never reach the model

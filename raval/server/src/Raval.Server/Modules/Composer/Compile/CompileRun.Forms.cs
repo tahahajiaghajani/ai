@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Raval.Core.Ai;
 using Raval.Core.Persian;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Forms.Model;
@@ -106,7 +107,7 @@ internal sealed partial class CompileRun
         }
 
         // existing forms first: their keys cannot change, so new fields are keyed around them
-        foreach (var form in _forms) DecideExisting(form);
+        if (!_alone) foreach (var form in _forms) DecideExisting(form);
         foreach (var form in _forms.Where(f => !f.IsNew))
             foreach (var f in form.Fields)
                 if (!_keys.Add(f.Key) || f.Key.StartsWith("decision_", StringComparison.Ordinal))
@@ -119,6 +120,45 @@ internal sealed partial class CompileRun
     }
 
     private static bool IsStepRole(PlanForm f) => string.Equals((f.Role ?? "").Trim(), FormRoles.Step, StringComparison.OrdinalIgnoreCase);
+
+    // ------------------------------------------------------------------------------------------ one form alone
+    /// <summary>The form of a plan without steps is asked for by itself: it is made new, whatever forms there are.</summary>
+    private bool _alone;
+
+    /// <summary>The plan's form alone (the form agent, §9): made new, as the person asked, with the organisation's fields and lists; its
+    /// forms like this one are named so that none is made twice.</summary>
+    public DraftedForm FormAlone()
+    {
+        _alone = true;
+        _processKey = "form";
+        BuildForms(PersianText.Clean(plan.Name) is { Length: > 0 } name ? name : "فرم جدید");
+        return new DraftedForm(_case.Title, _case.Schema!, [.. _case.Fields.Where(f => f.ReusedFromKey is not null).Select(f => f.Label)], Alike(_case), [.. _issues.Select(i => i.Message).Distinct()]);
+    }
+
+    /// <summary>Most forms named as like this one.</summary>
+    private const int MaxAlike = 3;
+
+    /// <summary>The published forms like this one: near its title, or with half of its fields (three at least) by the same names.</summary>
+    private List<SimilarForm> Alike(FormInfo form)
+    {
+        var labels = form.PlanFields.Select(p => ComposerText.Norm(p.Field.Label)).Where(l => l.Length > 0).ToHashSet(StringComparer.Ordinal);
+        return
+        [
+            .. catalog.Forms.Where(f => f.Kind == "form" && f.Fields.Count > 0)
+                .Select(f => (Form: f, Shared: f.Fields.Count(x => labels.Contains(ComposerText.Norm(x.Label))), Near: NearTitle(form.Title, f.Title)))
+                .Where(x => x.Near || x.Shared >= 3 && x.Shared * 2 >= labels.Count)
+                .OrderByDescending(x => x.Near).ThenByDescending(x => x.Shared).ThenBy(x => x.Form.Title, StringComparer.Ordinal).ThenBy(x => x.Form.Key, StringComparer.Ordinal)
+                .Take(MaxAlike).Select(x => new SimilarForm(x.Form.Id, x.Form.Key, x.Form.Title, x.Shared)),
+        ];
+    }
+
+    /// <summary>A title that holds the other's words (without «فرم»), or is near it.</summary>
+    private static bool NearTitle(string? one, string? other)
+    {
+        static string Bare(string? t) => string.Join(' ', ComposerText.Words(t).Where(w => w != ComposerText.Norm("فرم")));
+        return Bare(one) is { Length: > 0 } a && Bare(other) is { Length: > 0 } b
+            && (ComposerText.ContainsWords(a, b) || ComposerText.ContainsWords(b, a) || ComposerText.Similarity(a, b) >= 0.7);
+    }
 
     // ------------------------------------------------------------------------------------------ existing forms
     /// <summary>A form the plan proposes to reuse (<see cref="PlanForm.Existing"/>): as is when it holds every field the
@@ -174,15 +214,10 @@ internal sealed partial class CompileRun
     /// (without «فرم») or is near it, and at least half of that form's fields (two at least) among the plan's.</summary>
     private CatalogForm? Lookalike(FormInfo form)
     {
-        if (form.Role != FormRoles.Case || form.Plan is null) return null;
-        static string Bare(string? t) => string.Join(' ', ComposerText.Words(t).Where(w => w != ComposerText.Norm("فرم")));
-        var title = Bare(form.Title);
-        if (title.Length == 0) return null;
-        bool Near(CatalogForm f) => Bare(f.Title) is { Length: > 0 } t
-            && (ComposerText.ContainsWords(title, t) || ComposerText.ContainsWords(t, title) || ComposerText.Similarity(t, title) >= 0.7);
+        if (form.Role != FormRoles.Case || form.Plan is null || ComposerText.Words(form.Title).All(w => w == ComposerText.Norm("فرم"))) return null;
         // a near title and half its fields, or every one of its fields (three at least) whatever the title
         var hits = catalog.Forms.Where(f => f.Kind == "form" && f.Fields.Count > 0)
-            .Where(f => MapOnto(f, form).Mapped.Count is var n && ((n >= 2 && n * 2 >= f.Fields.Count && Near(f)) || (n >= 3 && n == f.Fields.Count)))
+            .Where(f => MapOnto(f, form).Mapped.Count is var n && ((n >= 2 && n * 2 >= f.Fields.Count && NearTitle(form.Title, f.Title)) || (n >= 3 && n == f.Fields.Count)))
             .ToList();
         return hits is [var one] ? one : null;
     }
@@ -315,7 +350,7 @@ internal sealed partial class CompileRun
             f.ReusedFromKey = known.Key;
             return f;
         }
-        var built = FormAi.Field(label, type, null, false, options, help.Length > 0 ? help : null, _keys);
+        var built = FormAi.Field(label, type, pf.Key, false, options, help.Length > 0 ? help : null, _keys);
         DistinctOptionValues(built);
         Range(built, pf, label, form);
         return NewField(form, pf, built, label);

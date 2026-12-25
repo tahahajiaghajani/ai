@@ -242,6 +242,8 @@ public sealed class PlanField
     public string? Existing { get; set; }
     /// <summary>lookup: the title of the list (a form of kind list) it points to.</summary>
     public string? Lookup { get; set; }
+    /// <summary>A Latin key proposed for a new field (the form agent's); without one it is made from the label.</summary>
+    public string? Key { get; set; }
     /// <summary>Taken from a form of the organisation that marks it sensitive: the mark stays whatever becomes of that form, and its
     /// options are nowhere in the plan. Never a model's to say.</summary>
     public bool Sensitive { get; set; }

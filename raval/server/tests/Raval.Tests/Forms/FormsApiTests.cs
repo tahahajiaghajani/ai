@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using ClosedXML.Excel;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Forms;
@@ -354,10 +355,14 @@ public partial class FormsApiTests(TestApp app) : IClassFixture<TestApp>
     {
         var admin = await Admin();
         var ws = await FormsKit.Workspace(admin, "ai");
+        // somebody who designs in this workspace alone: the administrator sees the other tests' forms, whose fields would be used again
+        var me = await app.CreateUser("ai_designer");
+        await FormsKit.Grant(admin, await app.Database.Db.Scalar<Guid>("select securable_id from core.workspaces where id = @ws", new { ws }), me, BuiltinLevels.Design.Id);
+        var designer = await app.Login("ai_designer");
         app.Ai.Responder = r => r.Messages[0].Content.Contains("طراح فرم") ? Outline : Extracted;
         try
         {
-            var gen = await admin.PostJson("/api/forms/ai/generate", new { workspaceId = ws, description = "فرم درخواست تسهیلات با نام، کد ملی و مبلغ" });
+            var gen = await designer.PostJson("/api/forms/ai/generate", new { workspaceId = ws, description = "یک فرم تسهیلات لازم داریم" });
             Assert.Equal("ai", gen["source"]!.GetValue<string>());
             Assert.Equal("درخواست تسهیلات", gen["title"]!.GetValue<string>());
             var fields = gen["schema"]!["components"]!.AsArray();
@@ -368,7 +373,7 @@ public partial class FormsApiTests(TestApp app) : IClassFixture<TestApp>
             Assert.Equal(2, fields.First(f => f!["type"]!.GetValue<string>() == "select")!["options"]!.AsArray().Count);
 
             app.Ai.Available = false;
-            var rules = await admin.PostJson("/api/forms/ai/generate", new { workspaceId = ws, description = "فرم درخواست وام شامل: نام، نام خانوادگی، کد ملی، شماره همراه، مبلغ وام، تاریخ تولد، توضیحات" });
+            var rules = await designer.PostJson("/api/forms/ai/generate", new { workspaceId = ws, description = "فرم درخواست وام شامل: نام، نام خانوادگی، کد ملی، شماره همراه، مبلغ وام، تاریخ تولد، توضیحات" });
             Assert.Equal("rules", rules["source"]!.GetValue<string>());
             Assert.Equal("فرم درخواست وام", rules["title"]!.GetValue<string>());
             var types = rules["schema"]!["components"]!.AsArray().ToDictionary(f => f!["key"]!.GetValue<string>(), f => f!["type"]!.GetValue<string>());
@@ -377,7 +382,11 @@ public partial class FormsApiTests(TestApp app) : IClassFixture<TestApp>
             Assert.Equal("currency", types["loanAmount"]);
             Assert.Equal("date", types["birthDate"]);
             Assert.Equal("textarea", types["description"]);
-            Assert.NotEmpty(rules["warnings"]!.AsArray());
+            // every field was said: a model would have added nothing but guesses
+            Assert.Empty(rules["warnings"]!.AsArray());
+            var open = await designer.PostJson("/api/forms/ai/generate", new { workspaceId = ws, description = "یک فرم تسهیلات لازم داریم" });
+            Assert.Equal("rules", open["source"]!.GetValue<string>());
+            Assert.NotEmpty(open["warnings"]!.AsArray());
             app.Ai.Available = true;
 
             // fill from a document: rules find identifiers (sensitive ones too), the model gets only non-sensitive fields

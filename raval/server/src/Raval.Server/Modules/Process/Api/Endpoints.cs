@@ -16,7 +16,7 @@ using Raval.Modules.Workspaces;
 namespace Raval.Modules.Bpm.Api;
 
 public sealed record StartRequest(JsonObject? Data, string? BusinessKey, Guid? DraftId);
-public sealed record GenerateRequest(string? Description, string? Name);
+public sealed record GenerateRequest(string? Description, string? Name, Guid? WorkspaceId = null);
 public sealed record MessageRequest(string Name, string? CorrelationKey, string? BusinessKey, JsonObject? Variables);
 public sealed record SignalRequest(string Name, JsonObject? Variables);
 public sealed record ReasonRequest(string? Reason);
@@ -175,7 +175,7 @@ public static class ProcessEndpoints
         });
 
         g.MapPost("/ai/generate", async (GenerateRequest input, UserContext who, ProcessAi ai, CancellationToken ct) =>
-            Results.Ok(await ai.Generate(who, input.Description, input.Name, ct)));
+            Results.Ok(await ai.Generate(who, input.Description, input.Name, input.WorkspaceId, ct)));
 
         g.MapPost("/messages", async (MessageRequest input, UserContext who, ProcessEngine engine, CancellationToken ct) =>
         {

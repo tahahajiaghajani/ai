@@ -1,7 +1,9 @@
 using Raval.App;
+using Raval.Core.Ai;
 using Raval.Core.Modules;
 using Raval.Modules.Composer.Catalog;
 using Raval.Modules.Composer.Compile;
+using Raval.Modules.Composer.Drafts;
 using Raval.Modules.Composer.Pipeline;
 
 namespace Raval.Modules.Composer;
@@ -21,6 +23,9 @@ public sealed class ComposerModule : IModule
         services.AddScoped<IComposerCatalog, ComposerCatalog>();
         services.AddScoped<IComposerDirectory, ComposerDirectory>();
         services.AddScoped<IPlanCompiler, PlanCompiler>();
+        // the form agent and the process agent ask the composer what the organisation already has (§9)
+        services.AddScoped<IFormDrafts, FormDrafts>();
+        services.AddScoped<IProcessDrafts, ProcessDrafts>();
         ComposerPipelineServices.Add(services, options);
     }
 

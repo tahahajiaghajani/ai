@@ -1,6 +1,5 @@
 using System.Text;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Dapper;
 using Raval.Core.Ai;
 using Raval.Core.Auth;
@@ -16,154 +15,29 @@ using Raval.Modules.Bpm.Model;
 namespace Raval.Modules.Bpm.Api;
 
 /// <summary>
-/// AI around processes, always with a non-AI path: generating a draft process from a Persian description
-/// (LLM → simplified JSON → validated → BPMN with auto-layout; never published automatically; without a model a
-/// rule-based draft is built from the sentences), a case summary for the task page (no sensitive fields; without a
+/// AI around processes, always with a non-AI path: a draft process from a Persian description (read by rules first, a model
+/// asked only for what they are not sure of — <see cref="IProcessDrafts"/>; never saved nor published automatically), a case
+/// summary for the task page (no sensitive fields; without a
 /// model a factual summary from the database) and data-driven assignee suggestions.
 /// </summary>
-public sealed partial class ProcessAi(IAiGateway ai, Db db, SettingsService settings, ProcessQueries queries, ProcessEngine engine,
-    ExpressionEngine expressions, ProcessDefinitions definitions, ILogger<ProcessAi> log)
+public sealed class ProcessAi(IAiGateway ai, Db db, SettingsService settings, ProcessQueries queries, ProcessEngine engine,
+    ExpressionEngine expressions, ProcessDefinitions definitions, IProcessDrafts drafts)
 {
-    private static readonly JsonNode Schema = JsonNode.Parse("""
-        {
-          "type": "object",
-          "properties": {
-            "name": { "type": "string" },
-            "nodes": { "type": "array", "items": { "type": "object", "properties": {
-              "id": { "type": "string" },
-              "type": { "type": "string", "enum": ["start", "end", "userTask", "serviceTask", "scriptTask", "exclusiveGateway", "parallelGateway", "inclusiveGateway", "timer"] },
-              "name": { "type": "string" },
-              "approval": { "type": "boolean" },
-              "assignment": { "type": "object", "properties": {
-                "rule": { "type": "string", "enum": ["initiator", "initiatorManager", "previousAssigneeManager", "managerChain", "initiatorRole"] },
-                "roleName": { "type": "string" }, "levels": { "type": "integer" } } },
-              "due": { "type": "string" },
-              "timer": { "type": "string" } }, "required": ["id", "type", "name"] } },
-            "flows": { "type": "array", "items": { "type": "object", "properties": {
-              "from": { "type": "string" }, "to": { "type": "string" }, "name": { "type": "string" },
-              "condition": { "type": "string" }, "default": { "type": "boolean" } }, "required": ["from", "to"] } },
-            "variables": { "type": "array", "items": { "type": "object", "properties": {
-              "key": { "type": "string" }, "label": { "type": "string" }, "type": { "type": "string" } } } }
-          },
-          "required": ["name", "nodes", "flows"]
-        }
-        """)!;
+    /// <summary>Longest description of a draft, in characters; a longer one is refused, never cut.</summary>
+    public const int MaxDescription = 8000;
 
-    private const string GeneratePrompt = """
-        تو طراح فرایندهای بانکی با BPMN هستی. از توضیح کاربر یک فرایند اجرایی ساده بساز و فقط JSON مطابق ساختار خواسته‌شده برگردان.
-        قواعد:
-        - نام گام‌ها فارسی، کوتاه و با فعل باشد (مثل «بررسی کارشناس اعتبارات»).
-        - انواع گره: start، end، userTask (کار انسانی)، serviceTask (فراخوانی سامانهٔ دیگر)، exclusiveGateway (تصمیم)، parallelGateway (کارهای هم‌زمان)، timer (انتظار با مدت ISO مثل P2D).
-        - برای هر userTask قاعدهٔ تخصیص بده: initiator (آغازگر)، initiatorManager (مدیر مستقیم آغازگر)، previousAssigneeManager، managerChain با levels، یا initiatorRole با roleName (مثل «رئیس شعبه»).
-        - گام‌های تأیید را approval=true بگذار؛ نتیجهٔ هر گام در متغیر tasks.<id>.outcome با مقدار approve یا reject است.
-        - شرط جریان‌های خروجی دروازه‌ها عبارت JavaScript روی متغیرهای لاتین است، مثل amount > 500000000 یا tasks.review.outcome == "approve"؛ یک جریان خروجی هر دروازه را default بگذار.
-        - مهلت هر کار را در due با مدت ISO در زمان کاری بنویس (مثل P1D یا PT4H).
-        - شناسه‌ها لاتین، بدون فاصله و یکتا باشند. یک start و دست‌کم یک end بگذار.
-        - متغیرهای لازم فرم را در variables با کلید لاتین و برچسب فارسی بیاور.
-        """;
-
-    public async Task<object> Generate(UserContext who, string? description, string? name, CancellationToken ct)
+    /// <summary>A draft for the designer from a Persian description (<see cref="IProcessDrafts"/>: who does each step found in the
+    /// directory, the organisation's forms used, what is left open told); nothing is saved or published.</summary>
+    /// <param name="workspaceId">The workspace of the process being designed, when there is one.</param>
+    public async Task<object> Generate(UserContext who, string? description, string? name, Guid? workspaceId, CancellationToken ct)
     {
         var text = description?.Trim() ?? "";
         if (text.Length < 10) throw ApiException.Validation(new Dictionary<string, string[]> { ["description"] = ["فرایند را دست‌کم در یک جمله شرح دهید."] });
-        if (text.Length > 8000) text = text[..8000];
+        if (text.Length > MaxDescription) throw ApiException.Validation(new Dictionary<string, string[]> { ["description"] = ["شرح فرایند حداکثر ۸۰۰۰ نویسه است."] });
         var s = await settings.Get<ProcessSettings>(ct);
-        SimpleModel model;
-        string? note = null;
-        var usedAi = false;
-        JsonArray? variables = null;
-        if (s.AiProcessGeneration && ai.IsAvailable(AiCapability.Chat))
-        {
-            try
-            {
-                var json = await ai.ChatJson([ChatMessage.System(GeneratePrompt), ChatMessage.User(text)], Schema,
-                    new AiCaller(who.User?.Id, "process.generate", AiPriority.Standard), maxTokens: 3000, ct: ct);
-                model = await FromAi(json, ct);
-                variables = json["variables"] as JsonArray;
-                usedAi = model.Nodes.Count > 0;
-                if (!usedAi) { model = await Heuristic(text, ct); note = "پاسخ هوش مصنوعی گامی نداشت؛ پیش‌نویس ساده‌ای از متن ساخته شد."; }
-            }
-            catch (Exception e) when (e is AiUnavailableException or AiBusyException or ApiException { Code: "ai_bad_output" })
-            {
-                log.LogInformation("process generation fell back to the rule-based draft: {Message}", e.Message);
-                model = await Heuristic(text, ct);
-                note = "هوش مصنوعی پاسخ نداد؛ پیش‌نویس ساده‌ای از جمله‌های متن ساخته شد.";
-            }
-        }
-        else
-        {
-            model = await Heuristic(text, ct);
-            note = "هوش مصنوعی در دسترس نیست؛ پیش‌نویس ساده‌ای از جمله‌های متن ساخته شد.";
-        }
-        if (!string.IsNullOrWhiteSpace(name)) model.Name = name.Trim();
-        var xml = BpmnWriter.Write(model);
-        var lint = await Linter.Run(xml, expressions, definitions.References, ct);
-        return new { xml, issues = lint.Issues, ai = usedAi, note, name = model.Name, variables };
-    }
-
-    /// <summary>The model's JSON → a simplified model (roles resolved by name, bad conditions dropped).</summary>
-    private async Task<SimpleModel> FromAi(JsonNode json, CancellationToken ct)
-    {
-        var m = new SimpleModel { Name = json["name"].S() };
-        foreach (var n in json["nodes"] as JsonArray ?? [])
-        {
-            if (n is not JsonObject o) continue;
-            var node = new SimpleNode { Id = o["id"].S() ?? "", Type = o["type"].S() ?? "userTask", Name = o["name"].S() };
-            var cfg = new JsonObject();
-            if (o["approval"].B()) cfg["approval"] = true;
-            if (o["due"].S() is { } due && Calendar.IsoDuration.TryParse(due, out _)) cfg["due"] = new JsonObject { ["duration"] = due, ["businessTime"] = true };
-            if (o["assignment"] is JsonObject a && a["rule"].S() is { } rule)
-            {
-                var assignment = new JsonObject { ["rule"] = rule };
-                if (rule == "managerChain") assignment["levels"] = Math.Clamp(a["levels"].I() ?? 1, 1, 5);
-                if (rule == "initiatorRole")
-                {
-                    var roleName = a["roleName"].S() ?? "";
-                    var role = await db.One<(Guid Id, string Name)>("""
-                        select id, name from iam.roles where core.fa_normalize(name) = core.fa_normalize(@roleName)
-                           or core.fa_normalize(name) like '%' || core.fa_normalize(@roleName) || '%' order by length(name) limit 1
-                        """, new { roleName }, ct);
-                    if (role.Id != Guid.Empty) { assignment["roleId"] = role.Id.ToString(); assignment["roleName"] = role.Name; }
-                    else assignment = null;
-                }
-                if (assignment is not null) cfg["assignment"] = assignment;
-            }
-            if (node.Type == "timer") node.Value = o["timer"].S() is { } t && Calendar.IsoDuration.TryParse(t, out _) ? t : "P1D";
-            node.Config = cfg.Count > 0 ? cfg : null;
-            m.Nodes.Add(node);
-        }
-        foreach (var f in json["flows"] as JsonArray ?? [])
-        {
-            if (f is not JsonObject o) continue;
-            var condition = o["condition"].S();
-            if (condition is not null && expressions.SyntaxError(condition) is not null) condition = null;
-            m.Flows.Add(new SimpleFlow { From = o["from"].S() ?? "", To = o["to"].S() ?? "", Name = o["name"].S(), Condition = condition, Default = o["default"].B() });
-        }
-        return m;
-    }
-
-    [GeneratedRegex(@"\n+|(?:^|\s)(?:[0-9۰-۹]+[\.\)\-])\s+|\s(?:سپس|بعد از آن|پس از آن|و بعد|در نهایت|و در پایان|و سپس)\s|[.؛;]\s*")]
-    private static partial Regex StepSplit();
-
-    /// <summary>Without a model: one approval step per sentence, assignments guessed from words like «مدیر» or «رئیس شعبه».</summary>
-    private async Task<SimpleModel> Heuristic(string text, CancellationToken ct)
-    {
-        var parts = StepSplit().Split(text).Select(p => p.Trim(' ', '،', ',', '-', '•')).Where(p => p.Length >= 4).Take(15).ToList();
-        if (parts.Count == 0) parts.Add(text.Length > 60 ? text[..60] : text);
-        var steps = new List<ApprovalStep>();
-        var roles = (await db.Query<(Guid Id, string Name)>("select id, name from iam.roles order by length(name) desc", ct: ct)).ToList();
-        foreach (var part in parts)
-        {
-            var normalized = PersianText.Normalize(part);
-            JsonObject? assignment = null;
-            var role = roles.FirstOrDefault(r => normalized.Contains(PersianText.Normalize(r.Name)));
-            if (role.Id != Guid.Empty) assignment = new JsonObject { ["rule"] = "initiatorRole", ["roleId"] = role.Id.ToString(), ["roleName"] = role.Name };
-            else if (normalized.Contains("مدیر")) assignment = new JsonObject { ["rule"] = "initiatorManager" };
-            else if (normalized.Contains("متقاضی") || normalized.Contains("اغازگر")) assignment = new JsonObject { ["rule"] = "initiator" };
-            var title = part.Length > 60 ? part[..60] : part;
-            steps.Add(new ApprovalStep { Name = title, Assignment = assignment, Due = "P2D" });
-        }
-        return BpmnWriter.ApprovalChain(new ApprovalChainInput { Name = "فرایند پیشنهادی", Steps = steps });
+        var draft = await drafts.Draft(who, new ProcessDraftRequest(text, name, workspaceId, s.AiProcessGeneration), ct);
+        var lint = await Linter.Run(draft.Xml, expressions, definitions.References, ct);
+        return new { xml = draft.Xml, issues = lint.Issues, ai = draft.Ai, notes = draft.Notes, name = draft.Name, variables = draft.Variables, similar = draft.Similar };
     }
 
     // ------------------------------------------------------------------------------------------ case summary

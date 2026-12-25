@@ -77,7 +77,7 @@ internal static class ReadingForms
         }
     }
 
-    private static PlanField Field(SaidLabel l, string step)
+    internal static PlanField Field(SaidLabel l, string step)
     {
         var words = ComposerText.Words(l.Label);
         // «رسانه‌های هدف (سایت، خبرگزاری، …)»: more than one of them
@@ -89,8 +89,10 @@ internal static class ReadingForms
         return new PlanField
         {
             Label = l.Label, Type = type, Options = [.. l.Options], Lookup = l.List, Step = step, Help = unit is null || type is "percent" or "currency" ? null : "به " + unit,
-            // a yes/no left empty says «no»; papers are asked for when the text names them, not when it only leaves room for them
-            Required = !l.Optional && type is not ("checkbox" or "switch") && !(type is "file" or "files" && words.Any(w => w is "پیوست" or "ضمیمه" or "مستندات")),
+            // a yes/no left empty says «no»; papers are asked for when the text names them, not when it only leaves room for them; and nobody
+            // must have a remark
+            Required = !l.Optional && type is not ("checkbox" or "switch") && !(type is "file" or "files" && words.Any(w => w is "پیوست" or "ضمیمه" or "مستندات"))
+                && words is not (["توضیحات"] or ["توضیح"] or ["ملاحظات"] or ["یادداشت"] or [_, "تکمیلی"] or ["سایر", "توضیحات"]),
         };
     }
 
