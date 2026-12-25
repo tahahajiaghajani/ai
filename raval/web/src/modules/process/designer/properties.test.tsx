@@ -76,4 +76,32 @@ describe("properties panel", () => {
     expect(page.div.textContent).not.toContain("readonly");
     await page.unmount();
   }, 30_000);
+
+  it("a manager rule's person the step is about is picked among the person fields of the process's forms", async () => {
+    fakeApi({
+      "GET /processes/reference": () => ({ roles: [], decisions: [], processes: [], unitKinds: [] }),
+      "GET /forms": () => [],
+      "GET /directory/search": () => [],
+      "GET /processes/forms/clearance/fields": () => ({
+        available: true, fields: [
+          { key: "employee", label: "کارمند", type: "user", sensitive: false, options: [] },
+          { key: "unit", label: "واحد محل خدمت", type: "orgUnit", sensitive: false, options: [] },
+        ],
+      }),
+      "GET /processes/forms/handover-note/fields": () => ({
+        available: true, fields: [{ key: "successor", label: "جانشین", type: "user", sensitive: false, options: [] }],
+      }),
+    });
+    const config = (cfg: object) => ({ values: [{ $type: "raval:Config", value: JSON.stringify(cfg) }] });
+    const start = { id: "Start", type: "bpmn:StartEvent", businessObject: { $type: "bpmn:StartEvent", id: "Start", extensionElements: config({ form: { key: "clearance" } }) } };
+    const assignment = { rule: "unitManager", unitFrom: "variable", unitVariable: "unit", skipSubject: true, subjectVariable: "employee" };
+    const bo = { $type: "bpmn:UserTask", id: "Activity_Handover", name: "تحویل کار و اموال", extensionElements: config({ assignment, form: { key: "handover-note" } }) };
+    const task = { id: "Activity_Handover", type: "bpmn:UserTask", businessObject: bo };
+    const page = await renderRoutes([{ path: "/", element: <PropertiesPanel modeler={modelerWith([start, task])} element={task} onOpenMatrix={() => {}} /> }], "/");
+    await waitFor(() => page.div.textContent!.includes("کارمند (employee)"), "the start form's person field as the person the step is about");
+    expect(page.div.textContent).toContain("اگر مدیر، خودِ همین شخص بود، به مدیر بالاتر برسد");
+    const box = [...page.div.querySelectorAll<HTMLInputElement>("input[type=checkbox]")].find((b) => b.closest("label")?.textContent?.includes("مدیر بالاتر"));
+    expect(box?.checked).toBe(true);
+    await page.unmount();
+  }, 30_000);
 });

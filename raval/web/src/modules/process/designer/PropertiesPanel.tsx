@@ -4,13 +4,13 @@
 import { useEffect, useMemo, useReducer, useState } from "react";
 import { AutoComplete, Button, Checkbox, Col, Collapse, Divider, Form, InputNumber, Radio, Row, Select, Switch, Tag, Typography } from "antd";
 import { TableOutlined } from "@ant-design/icons";
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
 import { ConditionBuilder, type FieldDef } from "@/components/ConditionBuilder";
 import { faNum } from "@/lib/persian";
 import { elementType, formalExpression, readConfig, writeConfig, type BpmnElement } from "../bpmn/bpmn";
 import { processApi, useReference } from "../api";
-import { AssignmentEditor, ConnectorEditor, DurationInput, Field, LazyInput, ListEditor } from "./editors";
+import { AssignmentEditor, ConnectorEditor, DurationInput, Field, LazyInput, ListEditor, personVariablesOf, type PersonVariable } from "./editors";
 import { FIELD_STATE_COLORS, fieldStateLabel } from "./fieldStates";
 import { DueEditor, EscalationsEditor } from "./sla";
 import { CommitteeEditor } from "./committee";
@@ -52,6 +52,17 @@ export function useFormFields(key?: string | null) {
   return useQuery({ queryKey: ["form-fields", key], queryFn: () => processApi.formFields(key!), enabled: !!key, retry: false });
 }
 
+/** The case's person variables: the person fields of the forms the model's start events and tasks show. */
+export function usePersonVariables(modeler: any): PersonVariable[] {
+  const keys: string[] = [];
+  for (const e of modeler?.get("elementRegistry").filter((x: any) => /^bpmn:(StartEvent|UserTask|ManualTask)$/.test(x.type)) ?? []) {
+    const k = readConfig(e.businessObject).form?.key;
+    if (typeof k === "string" && k && !keys.includes(k)) keys.push(k);
+  }
+  const forms = useQueries({ queries: keys.map((key) => ({ queryKey: ["form-fields", key], queryFn: () => processApi.formFields(key), retry: false })) });
+  return personVariablesOf(forms.map((f) => f.data));
+}
+
 /** The model's decision tables are those of its process's workspace (workspaceId). */
 export function PropertiesPanel({ modeler, element, onOpenMatrix, workspaceId }: {
   modeler: any; element: BpmnElement | null; onOpenMatrix: (formKey?: string) => void; workspaceId?: string;
@@ -67,6 +78,7 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix, workspaceId }:
   }, [modeler, target]);
   const ref = useReference(workspaceId);
   const forms = useFormKeys();
+  const personVariables = usePersonVariables(modeler);
   if (!modeler || !target) return null;
   const type = elementType(target);
   const bo = target.businessObject;
@@ -106,7 +118,7 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix, workspaceId }:
 
       {(type === "userTask" || type === "manualTask") && (
         <TaskSection cfg={cfg} setCfg={setCfg} type={type} roles={roles} unitKinds={unitKinds} skills={skills} userTasks={userTasks.filter((t: any) => t.id !== target.id)}
-          formOptions={formOptions} onOpenMatrix={onOpenMatrix} decisions={decisions} />
+          formOptions={formOptions} onOpenMatrix={onOpenMatrix} decisions={decisions} personVariables={personVariables} />
       )}
 
       {(type === "serviceTask" || type === "sendTask") && (
@@ -167,7 +179,8 @@ export function PropertiesPanel({ modeler, element, onOpenMatrix, workspaceId }:
 
       {type === "lane" && (
         <Field label="قاعدهٔ تخصیص پیش‌فرض این خط">
-          <AssignmentEditor value={cfg.assignment} onChange={(assignment) => setCfg({ assignment })} roles={roles} unitKinds={unitKinds} skills={skills} userTasks={userTasks} allowNone />
+          <AssignmentEditor value={cfg.assignment} onChange={(assignment) => setCfg({ assignment })} roles={roles} unitKinds={unitKinds} skills={skills} userTasks={userTasks} allowNone
+            personVariables={personVariables} />
         </Field>
       )}
 
@@ -248,15 +261,17 @@ function FormSection({ cfg, setCfg, formOptions, onOpenMatrix, start }: { cfg: a
   );
 }
 
-function TaskSection({ cfg, setCfg, type, roles, unitKinds, skills, userTasks, formOptions, onOpenMatrix, decisions }: {
+function TaskSection({ cfg, setCfg, type, roles, unitKinds, skills, userTasks, formOptions, onOpenMatrix, decisions, personVariables }: {
   cfg: any; setCfg: (p: any) => void; type: string; roles: any[]; unitKinds: string[]; skills: any[]; userTasks: { id: string; name: string }[];
   formOptions: { value: string; label: string }[]; onOpenMatrix: (k?: string) => void; decisions: { key: string; name: string }[];
+  personVariables: PersonVariable[];
 }) {
   const outcomes = cfg.outcomes as any[] | undefined;
   return (
     <>
       <Divider plain>انجام‌دهنده</Divider>
-      <AssignmentEditor value={cfg.assignment} onChange={(assignment) => setCfg({ assignment })} roles={roles} unitKinds={unitKinds} skills={skills} userTasks={userTasks} allowNone={type === "manualTask"} />
+      <AssignmentEditor value={cfg.assignment} onChange={(assignment) => setCfg({ assignment })} roles={roles} unitKinds={unitKinds} skills={skills} userTasks={userTasks}
+        allowNone={type === "manualTask"} personVariables={personVariables} />
       <Row gutter={8} style={{ marginTop: 8 }}>
         <Col span={12}><Field label="مرحلهٔ تأیید" help="اصل چهار چشم: آغازگر و انجام‌دهندهٔ مراحل انحصاری نمی‌توانند تأیید کنند"><Switch checked={!!cfg.approval} onChange={(approval) => setCfg({ approval })} /></Field></Col>
         <Col span={12}><Field label="مرحلهٔ انحصاری" help="انجام‌دهندهٔ این مرحله نمی‌تواند مراحل تأیید بعدی را انجام دهد"><Switch checked={!!cfg.exclusive} onChange={(exclusive) => setCfg({ exclusive })} /></Field></Col>
@@ -296,7 +311,7 @@ function TaskSection({ cfg, setCfg, type, roles, unitKinds, skills, userTasks, f
                   <EscalationsEditor
                     value={[...(cfg.escalation ? [cfg.escalation] : []), ...(cfg.escalations ?? [])]}
                     onChange={(rows) => setCfg({ escalations: rows.length ? rows : undefined, escalation: undefined })}
-                    roles={roles} unitKinds={unitKinds} userTasks={userTasks} skills={skills} hasDue={!!cfg.due} />
+                    roles={roles} unitKinds={unitKinds} userTasks={userTasks} skills={skills} hasDue={!!cfg.due} personVariables={personVariables} />
                 </Field>
               </>
             ),
