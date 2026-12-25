@@ -365,6 +365,35 @@ public sealed class DemoTimesTests(DemoFixture demo, ITestOutputHelper output) :
         Assert.True(problems.Count == 0, string.Join("\n", problems));
     }
 
+    /// <summary>
+    /// What the restore window shows of the package (docs/DEMO_FA.md, «بازگردانی از فایل») is what was seeded: the users,
+    /// workspaces, forms, processes, cases, records and documents as the package's manifest counts them (BackupPackage), the
+    /// attachment files the database names, and the accounts among the users (the former employees aside).
+    /// </summary>
+    [DbFact]
+    public async Task TheGuidesPackageCountsAreTheSeededOnes()
+    {
+        var m = Regex.Match(Guide(),
+            @"«(?<users>[۰-۹]+) کاربر، (?<workspaces>[۰-۹]+) فضای کاری، (?<forms>[۰-۹]+) فرم، (?<processes>[۰-۹]+) فرایند، (?<cases>[۰-۹]+) پرونده، " +
+            @"(?<records>[۰-۹]+) رکورد، (?<documents>[۰-۹]+) سند»\s+و (?<files>[۰-۹]+) فایل پیوست \((?<people>[۰-۹]+) کاربر: (?<accounts>[۰-۹]+) حساب");
+        Assert.True(m.Success, "the guide gives the package's counts");
+        long Said(string group) => long.Parse(PersianText.ToLatinDigits(m.Groups[group].Value), CultureInfo.InvariantCulture);
+        var seeded = await demo.App.Database.Db.One<(long Users, long Workspaces, long Forms, long Processes, long Cases, long Records, long Documents, long Files)>("""
+            select (select count(*) from iam.users where deleted_at is null),
+                   (select count(*) from core.workspaces where archived_at is null),
+                   (select count(*) from forms.forms where deleted_at is null),
+                   (select count(*) from bpm.processes where deleted_at is null),
+                   (select count(*) from bpm.instances),
+                   (select count(*) from forms.records where deleted_at is null),
+                   (select count(*) from docs.documents where deleted_at is null),
+                   (select count(distinct storage_path) from core.blobs where storage_path is not null)
+            """);
+        output.WriteLine($"seeded {seeded}");
+        Assert.Equal((Said("users"), Said("workspaces"), Said("forms"), Said("processes"), Said("cases"), Said("records"), Said("documents"), Said("files")), seeded);
+        Assert.Equal(seeded.Users, Said("people"));
+        Assert.Equal(seeded.Users - DemoDirectory.People.Count(p => p.Former), Said("accounts"));
+    }
+
     // ============================================================================================ the year before
     /// <summary>
     /// Built in the first days of a Jalali year by a server installed that year — whose start-up seeded only this and next
