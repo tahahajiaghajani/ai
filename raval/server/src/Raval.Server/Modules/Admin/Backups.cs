@@ -174,7 +174,7 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         if (VolumeOf(folder) is not { } volume) return;
         var lastDump = await db.Scalar<long?>("""
             select size_bytes from core.backups where status = 'ok' and kind in ('manual', 'scheduled') and size_bytes is not null
-            order by started_at desc limit 1
+            order by started_at desc, id desc limit 1
             """, ct: ct) ?? 0;
         var needed = lastDump + Store(Path.Combine(folder, "blobs"), ct).Where(f => f.Lacking).Sum(f => f.Length);
         if (volume.Free - needed >= MinFreeLeft) return;

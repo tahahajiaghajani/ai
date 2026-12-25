@@ -202,7 +202,7 @@ public class BackupFolderTests(TestApp app) : IClassFixture<TestApp>
             settings.Invalidate();
             var lastDump = await db.Scalar<long?>("""
                 select size_bytes from core.backups where status = 'ok' and kind in ('manual', 'scheduled') and size_bytes is not null
-                order by started_at desc limit 1
+                order by started_at desc, id desc limit 1
                 """) ?? 0;
             Directory.CreateDirectory(folder);
             var before = Directory.GetFiles(folder).Order().ToArray();
