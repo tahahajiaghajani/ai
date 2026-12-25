@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Forms;
 using Raval.Core.Jobs;
+using Raval.Modules.Bpm.Engine;
 using Raval.Tests.Forms;
 using Raval.Tests.Infrastructure;
 
@@ -329,6 +330,53 @@ public class StepSubjectTests(TestApp app) : IClassFixture<TestApp>
         await CompleteHandover(w, mine);
         Assert.Equal(1, (await Ok(w.Staff.PostAsJsonAsync("/api/processes/signals", new { name = w.Signal })))["delivered"]!.GetValue<int>());
         Assert.Equal("completed", await app.Database.Db.Scalar<string>("select status from bpm.instances where id = @id", new { id = mine.Id }));
+    }
+
+    /// <summary>
+    /// Whether an open step of a case is about a person is asked at every view, save and change of a case's record and of the
+    /// case, its permissions and its incidents: it is read from an index of the open steps' subjects — the person's own few —
+    /// never from every open step of the bank. With many open steps about no one the answers are the same, and the plan
+    /// reads the steps through that index alone.
+    /// </summary>
+    [DbFact]
+    public async Task WhetherAStepIsAboutAPersonIsReadFromAnIndexNotFromEveryOpenStep()
+    {
+        var w = await Make("ssidx");
+        var mine = await Start(w, w.StaffId, "ssidx-1");
+        var theirs = await Start(w, w.ColleagueId, "ssidx-2");
+        // a busy bank: thousands of open steps about no one (copies of the other case's step)
+        await app.Database.Db.Exec("""
+            insert into bpm.tasks
+            select (jsonb_populate_record(t, jsonb_build_object('id', gen_random_uuid(), 'subjects', '[]'::jsonb))).*
+            from bpm.tasks t cross join generate_series(1, 30000) where t.id = @task;
+            analyze bpm.tasks;
+            """, new { task = theirs.Handover });
+
+        Assert.True(await app.Database.Db.Scalar<bool>(ProcessEngine.AboutCaseSql, new { root = mine.Id, me = w.StaffId }));
+        Assert.False(await app.Database.Db.Scalar<bool>(ProcessEngine.AboutCaseSql, new { root = theirs.Id, me = w.StaffId }));
+        var cases = new { me = w.StaffId, ids = new[] { mine.Id, theirs.Id } };
+        Assert.Equal([mine.Id], await app.Database.Db.Query<Guid>(ProcessEngine.AboutCasesSql, cases));
+        Assert.Equal(StepSubject.ManagedByOthers, (await w.Staff.GetJson($"/api/forms/{w.Form}/records/{mine.Record}"))["managedByOthers"]!.GetValue<string>());
+        Assert.Null((await w.Staff.GetJson($"/api/forms/{w.Form}/records/{theirs.Record}"))["managedByOthers"]);
+
+        foreach (var (sql, args) in new (string, object)[] { (ProcessEngine.AboutCasesSql, cases), (ProcessEngine.AboutCaseSql, new { root = mine.Id, me = w.StaffId }) })
+        {
+            var plan = JsonNode.Parse(await app.Database.Db.Scalar<string>("explain (format json) " + sql, args) ?? "[]")!;
+            var nodes = new List<JsonObject>();
+            void Walk(JsonNode? n)
+            {
+                if (n is not JsonObject o) return;
+                nodes.Add(o);
+                foreach (var child in o["Plans"]?.AsArray() ?? []) Walk(child);
+            }
+            Walk(plan[0]!["Plan"]);
+            // the steps are read through the subjects' index or, from one case, through its own steps — never scanned
+            var reads = nodes.Where(n => n["Relation Name"]?.GetValue<string>() == "tasks" || n["Index Name"]?.GetValue<string>()?.StartsWith("tasks_") == true)
+                .Select(n => n["Index Name"]?.GetValue<string>() ?? n["Node Type"]!.GetValue<string>()).ToList();
+            Assert.True(reads.Count > 0 && reads.All(r => r is "tasks_subjects_idx" or "tasks_instance_idx" or "Bitmap Heap Scan")
+                        && (sql != ProcessEngine.AboutCasesSql || reads.Contains("tasks_subjects_idx")),
+                $"the steps are read by {string.Join(", ", reads)}: {plan.ToJsonString()}");
+        }
     }
 
     [DbFact]

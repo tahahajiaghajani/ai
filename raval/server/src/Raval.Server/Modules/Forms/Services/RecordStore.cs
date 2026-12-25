@@ -995,10 +995,14 @@ public sealed partial class RecordStore(
         // a record of an archived workspace is read-only until the workspace is restored (FormStore.RequireWritable)
         var frozen = form.WorkspaceArchivedAt is not null;
         var manage = perms.Has(Perm.ManageLists);
-        // the record of a case an open step of which is about the person: its managers change it, and its permissions (StepSubject)
-        var about = await security.AboutThem(who, row, ct);
+        // the record of a case an open step of which is about the person: its managers change it, restore it and its
+        // permissions (StepSubject) — asked only when the person could do any of that (a reader is told nothing about the
+        // case's steps, and no question is asked for them)
+        var about = row.ProcessInstanceId is not null
+                    && (deleted || manage || perms.Has(Perm.ShareItems) || perms.Has(Perm.ManagePermissions))
+                    && await security.AboutThem(who, row, ct);
         // EditItems on this record, and on a process case's record ManageLists as well (edited from the kartable)
-        var canEdit = !frozen && await security.CanEdit(who, form, current, row, ct: ct);
+        var canEdit = !frozen && await security.CanEdit(who, form, current, row, ct: ct, about: about);
         var canDelete = !frozen && !deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct)
                         && (row.ProcessInstanceId is null || manage && !about);
         var mine = who.User is { } u && row.OwnerId == u.Id;
