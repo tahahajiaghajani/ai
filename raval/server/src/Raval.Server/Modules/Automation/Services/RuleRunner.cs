@@ -501,6 +501,8 @@ public sealed class RuleRunner(
                 RecordSaveResult saved;
                 try
                 {
+                    // the system's save asks no one whether the case is about them: its author is asked here (a person's save asks them)
+                    if (ctx.Who.IsSystem) await NotAboutTheAuthor(ctx, ct);
                     saved = await records.Save(tx, ctx.Who, ctx.Form.Id, ctx.Record.FormVersion, ctx.Record.Id, patch,
                         new RecordSaveOptions(Status: pendingStatus ?? storedStatus, ExpectedVersion: ctx.RecordVersion), ct);
                 }
@@ -710,6 +712,19 @@ public sealed class RuleRunner(
         }
     }
 
+    /// <summary>
+    /// Refuses a change of the record of a case — its fields, its status, its owner — by a rule an open step of the case is
+    /// about the author of (StepSubject): the record's own paths refuse them the change while the step is open, and their
+    /// rule is theirs, whether it runs as them or as the system (which skips the record's permissions, not its author's
+    /// being the person the case is about).
+    /// </summary>
+    private async Task NotAboutTheAuthor(RuleContext ctx, CancellationToken ct)
+    {
+        if (ctx.Record.ProcessInstanceId is null) return;
+        var author = ctx.Who.IsSystem ? await identities.Person(ctx.Rule.OwnerId, "automation:" + ctx.Rule.Id, ct) : ctx.Who;
+        if (author is not null && await forms.AboutThem(author, ctx.Record, ct)) throw StepSubject.Refusal();
+    }
+
     private async Task SetOwner(NpgsqlTransaction tx, RuleContext ctx, JsonObject a, int i, Exec x, CancellationToken ct)
     {
         var c = tx.Connection!;
@@ -731,6 +746,8 @@ public sealed class RuleRunner(
             if (!(await forms.RecordPerms(ctx.Who, ctx.Form, ctx.Record.SecurableId, ct)).Has(Perm.ManageLists))
                 throw ApiException.Forbidden("تغییر مالک رکورد دسترسی طراحی فهرست می‌خواهد.");
         }
+        // the record of a case changes hands by the case's managers while a step of it is about the rule's author (as RecordPatch)
+        await NotAboutTheAuthor(ctx, ct);
         var preview = new JsonObject { ["owner"] = name };
         if (owner == ctx.OwnerId) { x.Ok(i, "مالک رکورد همان بود.", preview); return; }
         if (!x.Dry)

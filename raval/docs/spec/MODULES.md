@@ -438,7 +438,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   record — no grant or share, none taken back, inheritance neither broken nor restored, no classification (Core's
   `IAclChangeRule`, which the process module's `CaseAclRule` fills: an access request they approve too); holding
   ManageLists they change the case's record outside its steps no more — no edit, board move or bulk change, new
-  owner, delete or restore (the forms module asks `ICaseSteps.AboutThem`). Each is refused with `step_subject`
+  owner, delete or restore (the forms module asks `ICaseSteps.AboutThem`), and no rule of theirs does it for them
+  (its field, status and owner changes fail, run as them or as the system). Each is refused with `step_subject`
   («مرحلهٔ بازی از این پرونده دربارهٔ خودِ شماست…», `StepSubject` in Core); the task, case and record pages and the
   permissions panel offer none of it and say why (`managedByOthers`, `rights.subject`), and «خطاها» marks the case's
   incidents `subject` and does not offer them. Its other managers do all of it, and once the step is done they manage

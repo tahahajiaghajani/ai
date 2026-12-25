@@ -85,7 +85,10 @@ module's public `ProcessEngine.Start(who, process, StartInput)` and the connecto
 - **Rule** (`auto.rules`): workspace, optional form, name, enabled, `trigger`, `condition` (Condition JSON or RQL
   text), `actions` (ordered), `runAs` (`owner` = the rule's author, permission-checked when saved and at every run;
   `system` only for system administrators), rate limit, securable (inherits the workspace's ACL; managing rules
-  needs `ManageLists` on the workspace or form, reading the run log `ViewItems`).
+  needs `ManageLists` on the workspace or form, reading the run log `ViewItems`). Either way the rule is its
+  author's: while an open step of a case is about them (MODULES.md §2, `step_subject`) it changes the case's record
+  — its fields, its status, its owner — no more than they do by hand; the action fails with why, even run as the
+  system.
 - **Triggers:** `record.created`, `record.updated` (optional: only when one of `fields` changed; `changed(field)`
   and `previous.field` available to conditions and templates), `record.status` (from → to), `record.commented`,
   `schedule` (daily/weekly at a Tehran time, over the records matching the condition — e.g. due date passed),
