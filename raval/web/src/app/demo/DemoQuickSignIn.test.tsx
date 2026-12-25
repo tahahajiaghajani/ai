@@ -59,7 +59,9 @@ describe("the quick sign-in of demo mode", () => {
 
     // everyone once, as the server ordered them; no groups
     expect(names(page.div)).toEqual(["کامران رستگار", "مدیر سامانه", "سارا امینی", "رضا کریمی", "زهرا موسوی"]);
-    expect(page.div.querySelector("[role=group]")).toBeNull();
+    // the only group is the chips', named
+    expect([...page.div.querySelectorAll("[role=group]")].map((g) => g.getAttribute("aria-label"))).toEqual(["فضای کاری"]);
+    expect(page.div.querySelector('[role=group][aria-label="فضای کاری"] .demo-workspace-chips')).not.toBeNull();
     const hr = cards(page.div, "رضا کریمی")[0];
     expect(hr.textContent).toContain("رئیس امور کارکنان");
     expect(hr.textContent).toContain("ادارهٔ امور کارکنان");
