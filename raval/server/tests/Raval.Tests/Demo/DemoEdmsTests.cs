@@ -148,11 +148,12 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
             Assert.True(l["uniquePermissions"]!.GetValue<bool>(), key);
             Assert.Equal(key == DemoEdms.Libraries.ContractsKey ? "confidential" : "internal", l["settings"]!["sensitivity"]!.GetValue<string>());
         }
-        // the sample documents, each in its own place
+        // the sample documents, each in its own place, in the order they were filed (ids grow in it; their dates are the
+        // sample's own, weeks apart: DemoTimes)
         var documents = await Db.Query<(string Library, string Folder, string Title)>("""
             select l.key, coalesce(f.name, ''), d.title from docs.documents d join docs.libraries l on l.id = d.library_id
             left join docs.folders f on f.id = d.folder_id
-            where l.key like 'edms-%' and d.deleted_at is null order by d.created_at, d.id
+            where l.key like 'edms-%' and d.deleted_at is null order by d.id
             """);
         Assert.Equal(
             [(DemoEdms.Libraries.PoliciesKey, DemoEdms.Libraries.RegulationsFolder, DemoEdms.Papers.LeavePolicy.Title),

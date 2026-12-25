@@ -234,7 +234,7 @@ export function Builder({ catalog, spec, onRun, running }: { catalog: Catalog; s
                 </Space>
                 {problem && <div><Typography.Text type="danger">{problem}</Typography.Text></div>}
                 {conditionShown && (
-                  <div style={{ marginTop: 6, paddingInlineStart: 12, borderInlineStart: "2px solid #e5e7eb" }}>
+                  <div style={{ marginTop: 6, paddingInlineStart: 12, borderInlineStart: "2px solid var(--ant-color-border-secondary)" }}>
                     <ConditionBuilder fields={conditionFields(ds, lookups)} value={m.filter ?? null} onChange={(c) => setMeasure(i, { ...m, filter: c })} />
                   </div>
                 )}

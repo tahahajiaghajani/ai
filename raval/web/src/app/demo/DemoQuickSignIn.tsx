@@ -5,9 +5,10 @@
 // account's status, two-step sign-in): a session that owes the code goes on to the two-step page as after a password.
 // Off, nothing shows.
 import { useState } from "react";
-import { Alert, Avatar, Button, Divider, Typography } from "antd";
+import { Alert, Button, Divider, Typography } from "antd";
+import { PersonAvatar } from "@/components/PersonAvatar";
 import { api, errorMessage } from "@/app/api";
-import { ALL, demoWorkspaces, inWorkspace, initials, noticeAfterTitle, useDemo, type DemoAccount } from "./demo";
+import { ALL, demoWorkspaces, inWorkspace, noticeAfterTitle, useDemo, type DemoAccount } from "./demo";
 import { WorkspaceChips, WorkspaceTags } from "./parts";
 
 const line = { display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } as const;
@@ -64,9 +65,7 @@ export function DemoQuickSignIn({ onDone }: { onDone: () => void }) {
             {/* the tags under the whole card, not beside the avatar: a person's three workspaces fit on one line */}
             <span style={{ display: "block", minWidth: 0, flex: 1 }}>
               <span style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
-                <Avatar size={32} style={{ background: a.color, flex: "none" }}>
-                  {initials(a.displayName)}
-                </Avatar>
+                <PersonAvatar name={a.displayName} size={32} />
                 <span style={{ display: "block", minWidth: 0, flex: 1 }}>
                   <span className="demo-account-name" style={{ ...line, fontWeight: 600 }}>{a.displayName}</span>
                   {a.title && <span className="muted" style={{ ...line, fontSize: 12 }}>{a.title}</span>}

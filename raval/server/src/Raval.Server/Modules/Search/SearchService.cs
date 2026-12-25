@@ -286,10 +286,13 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         }).ToList(), size);
     }
 
-    /// <summary>Where a form opens for the person, as the workspace's forms tab opens it.</summary>
+    /// <summary>Where a form opens for the person, as the workspace's forms tab opens it: its records for a reader, its fill
+    /// page for whoever adds records there (<see cref="FormStore.Submittable"/>), their own records on a published form they
+    /// fill only through its process, the designer otherwise.</summary>
     public static string FormLink(FormRow f, Perm p) =>
         p.Has(Perm.ViewItems) || f.Kind == "list" ? $"/forms/{f.Id}/records"
-        : f.CurrentVersion is not null ? $"/forms/{f.Key}/new"
+        : FormStore.Submittable(f, p) ? $"/forms/{f.Key}/new"
+        : f.CurrentVersion is not null ? $"/forms/{f.Id}/records"
         : $"/forms/{f.Id}/design";
 
     private sealed class WorkspaceHit

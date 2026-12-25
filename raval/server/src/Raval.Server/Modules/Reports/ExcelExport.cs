@@ -4,8 +4,9 @@ using Raval.Core.Persian;
 
 namespace Raval.Modules.Reports;
 
-/// <summary>One sheet of an exported workbook; <paramref name="Chart"/> is how the report is drawn (a pivot keeps its layout).</summary>
-public sealed record ExportSheet(string Title, QueryResult Result, string? Description, string? Narrative, string? Chart = null);
+/// <summary>One sheet of an exported workbook; <paramref name="Chart"/> is how the report is drawn (a pivot keeps its layout),
+/// <paramref name="Colors"/> the colours its visual gives its series and categories (a PDF draws them; Excel has no chart).</summary>
+public sealed record ExportSheet(string Title, QueryResult Result, string? Description, string? Narrative, string? Chart = null, ChartColors? Colors = null);
 
 /// <summary>
 /// Excel export (ClosedXML): one right-to-left sheet per report with a title, the period and Jalali generation

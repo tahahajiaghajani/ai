@@ -3,6 +3,7 @@ using Dapper;
 using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Security;
+using Raval.Modules.Admin;
 using Raval.Modules.Identity;
 using Raval.Tests.Infrastructure;
 
@@ -31,12 +32,15 @@ public class PackageRightsTests(AdminApp app) : IClassFixture<AdminApp>
         await app.User("pr_operator", levels: BuiltinLevels.Operator); // manages backups, not a system administrator
         await app.User("pr_security", levels: BuiltinLevels.SecurityAdmin); // an administrator without the backups
         await app.User("pr_admin", admin: true);
+        // an export as the job writes it: its name in the backups folder, of the size its row records
         var export = Guid.NewGuid();
-        var file = Path.Combine(app.Options.DataDir, "rights.ravbak");
+        var fileName = ExportService.FileName(DateTime.UtcNow);
+        Directory.CreateDirectory(app.Options.BackupsDir);
+        var file = Path.Combine(app.Options.BackupsDir, fileName);
         File.WriteAllText(file, "package");
         await app.Db.Exec("""
-            insert into core.backups (id, kind, status, file_name, directory, finished_at) values (@export, 'export', 'ok', 'rights.ravbak', @dir, now())
-            """, new { export, dir = app.Options.DataDir });
+            insert into core.backups (id, kind, status, file_name, directory, size_bytes, finished_at) values (@export, 'export', 'ok', @fileName, @dir, @size, now())
+            """, new { export, fileName, dir = app.Options.BackupsDir, size = new FileInfo(file).Length });
 
         foreach (var name in new[] { "pr_operator", "pr_security" })
         {

@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Button, Card, Input, InputNumber, Select, Space } from "antd";
+import { Button, Card, Input, InputNumber, Select, Space, theme } from "antd";
 import { DeleteOutlined, PlusOutlined } from "@ant-design/icons";
 import { OPERATORS, network, type Condition } from "@/lib/conditions";
 import { enDigits } from "@/lib/persian";
@@ -75,6 +75,7 @@ export function ConditionBuilder({ value, onChange, fields, allowUserRefs }: {
   fields: FieldDef[];
   allowUserRefs?: boolean;
 }) {
+  const { token } = theme.useToken();
   const mode: "all" | "any" = value && "any" in value ? "any" : "all";
   const rules: any[] = value ? ((value as any)[mode] ?? []) : [];
   const set = (m: "all" | "any", list: any[]) => onChange?.(list.length ? ({ [m]: list } as any) : null);
@@ -87,7 +88,7 @@ export function ConditionBuilder({ value, onChange, fields, allowUserRefs }: {
       </Space>
       {rules.map((r, i) =>
         "all" in r || "any" in r ? (
-          <div key={i} style={{ marginBottom: 6, paddingInlineStart: 12, borderInlineStart: "2px solid #e5e7eb" }}>
+          <div key={i} style={{ marginBottom: 6, paddingInlineStart: 12, borderInlineStart: `2px solid ${token.colorBorderSecondary}` }}>
             <ConditionBuilder value={r} fields={fields} allowUserRefs={allowUserRefs} onChange={(v) => set(mode, v ? rules.map((x, j) => (j === i ? v : x)) : rules.filter((_, j) => j !== i))} />
           </div>
         ) : (

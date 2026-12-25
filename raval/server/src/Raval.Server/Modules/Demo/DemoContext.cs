@@ -80,7 +80,7 @@ public sealed record DemoPrincipal(string Type, string? Key = null, string? Unit
 /// by their directory key (<see cref="DemoDirectory.Groups"/>), workspaces, forms and processes by key. See DemoHr.cs for a
 /// worked example of every call.</para>
 /// </summary>
-public sealed class DemoContext
+public sealed partial class DemoContext
 {
     private readonly IServiceProvider _root;
     private readonly Dictionary<string, Person> _people = new(StringComparer.Ordinal);
@@ -98,14 +98,20 @@ public sealed class DemoContext
     {
         _root = root;
         Options = options;
-        Today = DateOnly.FromDateTime(Jalali.ToTehran(DateTime.UtcNow));
+        BuiltAt = root.GetRequiredService<ProcessClock>().UtcNow; // the engine's clock: a test may pin it
+        Today = DateOnly.FromDateTime(Jalali.ToTehran(BuiltAt));
     }
 
     private sealed record Person(Guid Id, string Username, string DisplayName, Guid? OrgUnitId, bool IsSystemAdmin, string Status);
 
     public DemoSeedOptions Options { get; }
 
-    /// <summary>Today in Tehran: sample cases date themselves from it, so the package looks recent wherever it is imported.</summary>
+    /// <summary>When the package is built (UTC): the engine's clock as the seeding began — the machine's, or the instant a test
+    /// pinned it to. The sample cases happen before it (<see cref="At"/>, <see cref="Ago"/>).</summary>
+    public DateTime BuiltAt { get; }
+
+    /// <summary>Today in Tehran (of <see cref="BuiltAt"/>): sample cases date themselves from it, so the package looks recent
+    /// wherever it is imported.</summary>
     public DateOnly Today { get; }
 
     /// <summary>A date <paramref name="days"/> from <see cref="Today"/> as a form's date value (yyyy-MM-dd).</summary>
@@ -382,6 +388,7 @@ public sealed class DemoContext
     /// validation, numbering and automation apply). Returns the saved record with its calculated fields.</summary>
     public async Task<RecordSaveResult> AddRecord(string username, string formKey, JsonObject data, string? status = null, CancellationToken ct = default)
     {
+        Recording(formKey);
         var r = await With(username, async (sp, who) =>
         {
             var forms = sp.GetRequiredService<FormStore>();
@@ -445,11 +452,13 @@ public sealed class DemoContext
     public async Task<DemoCase> StartCase(string username, string processKey, JsonObject data, CancellationToken ct = default)
     {
         var p = await Process(processKey, ct);
+        await Stepping($"a case of «{processKey}» by {username}", null, processKey, ct);
         var r = await With(username, async (sp, who) =>
         {
             var row = await sp.GetRequiredService<ProcessDefinitions>().Visible(who, p.Id, Perm.StartProcess, ct);
             return await sp.GetRequiredService<ProcessEngine>().Start(who, row, new StartInput(data), ct);
         });
+        Stepped(r.InstanceId, processKey);
         Cases++;
         return new DemoCase(r.InstanceId, r.Number ?? "", processKey);
     }
@@ -469,6 +478,7 @@ public sealed class DemoContext
         if (named.Count == 0)
             throw new InvalidOperationException($"demo: case {await NumberOf(caseId, ct)} has no open task «{taskName}»; open: "
                 + (open.Count == 0 ? "none" : string.Join("، ", open.Select(t => $"«{t.Name}» ({Who(t)})"))));
+        await Stepping($"«{taskName}» by {username}", caseId, null, ct);
         var r = await With(username, async (sp, who) =>
         {
             var engine = sp.GetRequiredService<ProcessEngine>();
@@ -481,6 +491,7 @@ public sealed class DemoContext
             var done = await engine.Complete(who, mine.Id, new CompleteInput(outcome, data, comment), ct);
             return new DemoTaskDone(mine.Id, done.InstanceId, done.NextTaskId);
         });
+        Stepped(caseId, null);
         return r;
     }
 

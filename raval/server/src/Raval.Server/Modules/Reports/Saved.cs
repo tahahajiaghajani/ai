@@ -139,7 +139,7 @@ public static class ScheduleCalc
 /// Saved reports and dashboards: securables under their workspace (ManageReports to create/edit, ViewReports to
 /// open), audited changes, and their delivery schedules.
 /// </summary>
-public sealed class ReportStore(Db db, AccessService access, Securables securables, AuditService audit, ReportEngine engine, JobQueue queue)
+public sealed class ReportStore(Db db, AccessService access, Securables securables, AuditService audit, ReportEngine engine, JobQueue queue, Catalog catalog)
 {
     private const string ReportCols = "id, workspace_id, securable_id, title, description, spec, visual, source, prompt, created_by, created_at, updated_at";
     private const string DashboardCols = "id, workspace_id, securable_id, title, description, kind, layout, filters, settings, created_by, created_at, updated_at";
@@ -151,13 +151,45 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         db.One<DashboardRow>($"select {DashboardCols} from rpt.dashboards where id = @id and deleted_at is null", new { id }, ct);
 
     /// <summary>The report if the person may open it (404 otherwise, so ids do not leak existence).</summary>
-    public async Task<(ReportRow Report, Perm Perm)> ReportFor(UserContext who, Guid id, Perm required, CancellationToken ct)
+    public async Task<(ReportRow Report, Perm Perm)> ReportFor(UserContext who, Guid id, Perm required, CancellationToken ct) =>
+        await Checked(who, await Report(id, ct) ?? throw ApiException.NotFound("گزارش پیدا نشد."), required, ct);
+
+    private async Task<(ReportRow Report, Perm Perm)> Checked(UserContext who, ReportRow r, Perm required, CancellationToken ct)
     {
-        var r = await Report(id, ct) ?? throw ApiException.NotFound("گزارش پیدا نشد.");
         var p = await access.Effective(who, r.SecurableId, ct);
         if (!p.Has(Perm.ViewReports) && !p.Has(Perm.ManageReports)) throw ApiException.NotFound("گزارش پیدا نشد.");
         if (!p.Has(required)) throw AccessService.Refusal(r.SecurableId);
         return (r, p);
+    }
+
+    /// <summary>The code of a dashboard widget broken for everyone (<see cref="WidgetData"/>).</summary>
+    public const string WidgetBroken = "widget_broken";
+
+    /// <summary>
+    /// A dashboard widget's report and its data as the person finds them — the dashboard's run, its PDF, its Excel file and the
+    /// files a schedule sends alike. A report they may not read, or whose data they may not read, is not found (404, or 403 for
+    /// a report they may manage but not read: the quiet «دادهٔ این ابزارک برای شما در دسترس نیست», security trimming). A widget
+    /// broken for everyone says so instead (410 <see cref="WidgetBroken"/>, a warning on its page and in its files): its report
+    /// deleted, or — to whoever may change the dashboard (<paramref name="mayChange"/>), who can mend it — its data's form
+    /// deleted, taken out of publication or not built. To anyone else data that is gone stays as unreadable as data they may
+    /// not read: which forms exist is not theirs to learn.
+    /// </summary>
+    public async Task<(ReportRow Report, DatasetDef Dataset, Scope Scope)> WidgetData(UserContext who, ScopeContext sc, Guid reportId, bool mayChange,
+        CancellationToken ct)
+    {
+        var (r, _) = await Checked(who, await Report(reportId, ct)
+            ?? throw ApiException.Gone("گزارش این ابزارک حذف شده است؛ گزارش دیگری برایش برگزینید یا آن را از داشبورد بردارید.", WidgetBroken), Perm.ViewReports, ct);
+        try
+        {
+            var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
+            return (r, ds, scope);
+        }
+        catch (ApiException e) when (e.Status == 404 && mayChange)
+        {
+            if (await catalog.Get(r.Query.Dataset, ct) is null)
+                throw ApiException.Gone("دادهٔ گزارش این ابزارک دیگر نیست: فرم آن حذف یا از انتشار خارج شده یا ساخته نشده است.", WidgetBroken);
+            throw;
+        }
     }
 
     public async Task<(DashboardRow Dashboard, Perm Perm)> DashboardFor(UserContext who, Guid id, Perm required, CancellationToken ct)
@@ -201,8 +233,11 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     /// What one person takes away of a dashboard (whose export they may make), the same whether they take it themselves or a
     /// schedule sends it: each report widget whose report they read and whose data they may export, run with the dashboard's
     /// period and filters (with the run's choice, <paramref name="input"/>) and described as its own export describes it.
-    /// For its PDF also the text blocks in their places, and each widget drawn as the dashboard draws it — its own chart,
-    /// else its report's, a KPI widget as tiles. <c>Reports</c> counts the widgets' sheets (a text block is none).
+    /// For its PDF also the text blocks in their places, each widget drawn as the dashboard draws it — its own chart, else its
+    /// report's, a KPI widget as tiles, in the colours its report's visual gives —, and in the place of a widget that does not
+    /// run for them what its page shows there (<see cref="ReportPdf.NotRunSheet"/>: quietly, when they may not read its report
+    /// or its data; a warning when it is broken, <see cref="WidgetData"/>). <c>Reports</c> counts the widgets' sheets (a text
+    /// block is none, nor a widget that did not run).
     /// </summary>
     public async Task<(List<ExportSheet> Sheets, int Reports)> DashboardSheets(UserContext who, DashboardRow dash, RunInput? input, bool pdf, CancellationToken ct)
     {
@@ -210,6 +245,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         var (time, filters) = DashboardFilters(dash, input);
         var sheets = new List<ExportSheet>();
         var reports = 0;
+        var mayChange = (await access.Effective(who, dash.SecurableId, ct)).Has(Perm.ManageReports);
         foreach (var w in dash.Layout.OfType<JsonObject>())
         {
             if (w.Str("type") == "text")
@@ -217,11 +253,11 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 if (pdf && !string.IsNullOrWhiteSpace(w.Str("text"))) sheets.Add(ReportPdf.TextSheet(w.Str("title"), w.Str("text")!));
                 continue;
             }
-            if (!Guid.TryParse(w.Str("reportId"), out var rid) || await Report(rid, ct) is not { } r) continue;
-            if (!(await access.Effective(who, r.SecurableId, ct)).Has(Perm.ViewReports)) continue;
+            if (!Guid.TryParse(w.Str("reportId"), out var rid)) continue;
             try
             {
-                var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
+                // as the dashboard's run finds it: one the person may not read is not found, one deleted is broken
+                var (r, ds, scope) = await WidgetData(who, sc, rid, mayChange, ct);
                 if (!scope.CanExport) continue;
                 var spec = Apply(r.Query, ds, time, filters, []);
                 // a KPI or an infographic's number is a tile in a PDF, as on the screen
@@ -229,10 +265,12 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 var result = await engine.Run(sc, spec, ct, chart: wanted ?? "table");
                 // an infographic's number says its sentence, with the numbers of the one who takes the file
                 sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec),
-                    Infographic.Sentence(w, result) ?? Narrative.Text(Narrative.Facts(result, spec)), pdf ? ChartAdvisor.Drawn(wanted, spec, result) : wanted));
+                    Infographic.Sentence(w, result) ?? Narrative.Text(Narrative.Facts(result, spec)), pdf ? ChartAdvisor.Drawn(wanted, spec, result) : wanted,
+                    ChartColors.Of(r.Visual)));
                 reports++;
             }
-            catch (ApiException) { /* a widget not available to this person */ }
+            // a widget that does not run for this person is no sheet of the Excel file; its place in a PDF says why, as its page does
+            catch (ApiException e) { if (pdf) sheets.Add(ReportPdf.NotRunSheet(w.Str("title"), e)); }
         }
         return (sheets, reports);
     }
@@ -307,8 +345,10 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         var (r, _) = await ReportFor(who, id, Perm.ManageReports, ct);
         var title = Title(input.Title);
         var spec = input.Spec is null ? r.Query : await CheckSpec(who, input.Spec, ct);
-        // a visual sent is of the spec it is saved with; the saved one, kept, follows its measures to their columns
-        var visual = input.Visual is not null ? Visuals.Clean(input.Visual) : input.Spec is null ? r.Visual : Visuals.Realign(r.Visual, r.Query, spec);
+        // a visual sent is of the spec it is saved with (the values' colours its editor was not shown kept); the saved one,
+        // kept, follows its measures to their columns
+        var visual = input.Visual is not null ? Visuals.Clean(Visuals.KeepUnseenValueColors(input.Visual, r.Visual))
+            : input.Spec is null ? r.Visual : Visuals.Realign(r.Visual, r.Query, spec);
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
@@ -704,7 +744,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                 var facts = Narrative.Facts(result, report.Query);
                 // described like the interactive export: what is measured, the period and the filters
                 var sheet = new ExportSheet(report.Title, result, NlService.Describe(ds, report.Query), Narrative.Text(facts),
-                    pdf ? ChartAdvisor.Drawn(report.Chart, report.Query, result) : report.Chart);
+                    pdf ? ChartAdvisor.Drawn(report.Chart, report.Query, result) : report.Chart, ChartColors.Of(report.Visual));
                 return new Delivered([sheet], report.Title, null, 1);
             };
         }
@@ -720,7 +760,9 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                 if (!MayExport(await access.Effective(who, dash.SecurableId, ct))) return null;
                 // as its own export or PDF makes it for them: the dashboard's filters, its text blocks and KPI tiles in a PDF
                 var (sheets, reports) = await store.DashboardSheets(who, dash, null, pdf, ct);
-                return sheets.Count == 0 ? null : new Delivered(sheets, dash.Title, dash.Description, reports);
+                // nothing for them in it (no text block, nothing they may read): nothing sent
+                return sheets.All(x => x.Chart is ReportPdf.UnavailableChart or ReportPdf.FailedChart) ? null
+                    : new Delivered(sheets, dash.Title, dash.Description, reports);
             };
         }
         else return JobOutcome.Done();
@@ -746,14 +788,14 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                 var rows = built.Sheets.Sum(x => x.Result.Rows.Count);
                 await db.Tx(async (_, tx) =>
                 {
-                    // the email says what each result holds (a dashboard's text blocks are in its PDF, not results)
+                    // the email says what each result holds (a dashboard's text blocks and widgets that did not run are in its PDF, not results)
                     await notifier.Add(tx, new NotificationInput(u.Id, "report.scheduled", $"گزارش زمان‌بندی‌شده: {title}",
                         $"{PersianText.ToPersianDigits(rows.ToString(CultureInfo.InvariantCulture))} ردیف · {ScheduleCalc.Describe(s.Schedule)}",
                         $"{link}?file={blob.Id}",
                         new
                         {
                             blobId = blob.Id, fileName, reportId = s.ReportId, dashboardId = s.DashboardId, attachments = new[] { new { blobId = blob.Id, name = fileName } },
-                            attachToEmail = s.Attach, summary = Narrative.Summary(built.Sheets.Where(x => x.Chart != ReportPdf.TextChart)),
+                            attachToEmail = s.Attach, summary = Narrative.Summary(built.Sheets.Where(ReportPdf.IsResult)),
                         }), ct);
                     // the recipient received the data as a file: the same audit as their own export
                     await audit.Write(who, s.ReportId is not null ? "report.exported" : "dashboard.exported", s.ReportId is not null ? "report" : "dashboard",

@@ -54,8 +54,8 @@ public sealed partial class DemoEdms : IDemoWorkspace
         public const string Name = "تأیید و انتشار سند";
         public const string Review = "بازبینی کیفی";
         public const string Fix = "اصلاح سند";
-        /// <summary>The owning unit's manager (one level up when that manager sent the document; none for a document of the
-        /// CEO's own office the CEO sends himself).</summary>
+        /// <summary>The owning unit's manager (one level up when that manager sent the document or reviewed it — nobody approves
+        /// one document twice; none for a document of the CEO's own office the CEO sends himself).</summary>
         public const string OwnerApproval = "تأیید مدیر واحد مالک";
         public const string LegalApproval = "تأیید حقوقی";
         public const string Publish = "ثبت و انتشار";
@@ -100,6 +100,11 @@ public sealed partial class DemoEdms : IDemoWorkspace
         public static readonly string[] HandoverFields = ["handedOverOn", "returnDue"];
         public static readonly string[] ReturnFields = ["returnedOn", "returnCondition"];
     }
+
+    /// <summary>The head of legal: the one legal expert, who approves confidential documents and loans.</summary>
+    public const string LegalHead = "legal.head";
+    /// <summary>The group whose members review documents' quality (each a unit's manager).</summary>
+    public const string ReviewersGroup = "doc-reviewers";
 
     /// <summary>The people this workspace's presentation shows (the quick sign-in lists them under «اسناد»).</summary>
     public static readonly string[] People =
@@ -317,27 +322,41 @@ public sealed partial class DemoEdms : IDemoWorkspace
     // -------------------------------------------------------------------------------------------- processes
     /// <summary>
     /// «تأیید و انتشار سند»: the reviewers (or back to its author), the manager of the unit that owns it — one level up when
-    /// that manager sent it, by the four-eyes rule; a document of the CEO's own office the CEO sends himself has nobody above
-    /// him, and his sending it is its approval — legal for a confidential one, and the secretariat publishes it.
+    /// that manager sent it, by the four-eyes rule, or reviewed it; a document of the CEO's own office the CEO sends himself has
+    /// nobody above him, and his sending it is its approval — legal for a confidential one, and the secretariat publishes it.
+    /// Nobody approves one document twice: legal does not approve again what legal's head has approved already (as its
+    /// reviewer or its unit's manager), nor what the CEO has approved when legal's step would go to him (a document legal's
+    /// head sends himself).
     /// </summary>
     private static Raval.Modules.Bpm.Model.SimpleModel ApprovalProcess(DemoContext ctx)
     {
         var a = ctx.Assign;
         var ceo = ctx.User(DemoDirectory.RootManager);
+        var legalHead = ctx.User(LegalHead);
         var ceoOffice = ctx.Unit(DemoDirectory.RootKey);
         var hidePublish = States(("hidden", DocApproval.PublishFields));
+        // a reviewer who manages the unit that owns the document: that unit's approval goes one level above him
+        var reviewerOwns = string.Join(" || ", DemoDirectory.Groups.Single(g => g.Key == ReviewersGroup).Members
+            .SelectMany(m => DemoDirectory.Units.Where(u => u.Manager == m).Select(u => $"{DoneBy("review", ctx.User(m))} && ownerUnit.id == \"{ctx.Unit(u.Key)}\"")));
+        // legal's head has approved it already — as its reviewer or its unit's manager —, or sent it himself and the CEO, to
+        // whom legal's step would go by the four-eyes rule, has approved it as its unit's manager
+        var legalGiven = $"{DoneBy("review", legalHead)} || tasks.owner != null && ({DoneBy("owner", legalHead)} || {InitiatorIs(legalHead)} && {DoneBy("owner", ceo)})";
         return Model(
         [
             Start("start", "ارسال سند برای تأیید", ApprovalKey, hidePublish),
-            Approval("review", DocApproval.Review, a.Group("doc-reviewers"), ApprovalKey, "P2D", hidePublish,
+            Approval("review", DocApproval.Review, a.Group(ReviewersGroup), ApprovalKey, "P2D", hidePublish,
                 Outcomes(new("approve", "تأیید"), new(DocApproval.Revise, "نیاز به اصلاح", "negative", RequireComment: true))),
             Xor("reviewResult", "نتیجهٔ بازبینی؟"),
             // the initiator corrects the document (every field of the start may change) and sends it back to the review
             Task("fix", DocApproval.Fix, a.Initiator(), ApprovalKey, "P2D", hidePublish, defaultFieldState: "editable"),
             Xor("ownOffice", "سند دفتر مدیرعامل از سوی خود او؟"),
+            Xor("reviewerOwns", "بازبین، مدیر واحد مالک است؟"),
             Approval("owner", DocApproval.OwnerApproval, a.UnitManagerOf("ownerUnit"), ApprovalKey, "P2D", hidePublish),
             Xor("ownerResult", "نظر مدیر واحد مالک؟"),
+            Approval("ownerAbove", DocApproval.OwnerApproval, a.PreviousAssigneeManager(), ApprovalKey, "P2D", hidePublish),
+            Xor("ownerAboveResult", "نظر مدیر بالاتر؟"),
             Xor("confidential", "سند محرمانه است؟"),
+            Xor("legalGiven", "تأیید حقوقی پیش‌تر داده شده؟"),
             Approval("legal", DocApproval.LegalApproval, a.Role("legal-expert"), ApprovalKey, "P2D", hidePublish),
             Xor("legalResult", "نظر حقوقی؟"),
             Task("publish", DocApproval.Publish, a.Role("secretariat"), ApprovalKey, "P1D", States(("required", DocApproval.PublishFields))),
@@ -352,12 +371,19 @@ public sealed partial class DemoEdms : IDemoWorkspace
             Default("reviewResult", "ownOffice", "تأیید"),
             Flow("fix", "review"),
             Flow("ownOffice", "confidential", "بله", $"{InitiatorIs(ceo)} && ownerUnit != null && ownerUnit.id == \"{ceoOffice}\""),
-            Default("ownOffice", "owner", "خیر"),
+            Default("ownOffice", "reviewerOwns", "خیر"),
+            Flow("reviewerOwns", "ownerAbove", "بله؛ تأیید با مدیر بالاتر", $"ownerUnit != null && ({reviewerOwns})"),
+            Default("reviewerOwns", "owner", "خیر"),
             Flow("owner", "ownerResult"),
             Flow("ownerResult", "confidential", "تأیید", Approved("owner")),
             Default("ownerResult", "notifyRejected", "رد"),
-            Flow("confidential", "legal", "محرمانه", "confidentiality == \"confidential\""),
+            Flow("ownerAbove", "ownerAboveResult"),
+            Flow("ownerAboveResult", "confidential", "تأیید", Approved("ownerAbove")),
+            Default("ownerAboveResult", "notifyRejected", "رد"),
+            Flow("confidential", "legalGiven", "محرمانه", "confidentiality == \"confidential\""),
             Default("confidential", "publish", "عادی یا داخلی"),
+            Flow("legalGiven", "publish", "بله؛ تأیید دوباره لازم نیست", legalGiven),
+            Default("legalGiven", "legal", "خیر"),
             Flow("legal", "legalResult"),
             Flow("legalResult", "publish", "تأیید", Approved("legal")),
             Default("legalResult", "notifyRejected", "رد"),
@@ -401,13 +427,15 @@ public sealed partial class DemoEdms : IDemoWorkspace
 
     /// <summary>
     /// «درخواست امانت سند»: the direct manager approves — the CEO, who has none, asks the archive directly — the archive
-    /// checks it is there and how it is classified, legal approves a confidential one, the archive hands it over and takes it
-    /// back.
+    /// checks it is there and how it is classified, legal approves a confidential one (not a request of legal's head: the CEO
+    /// approved it as his manager, and legal's step would go to the CEO again by the four-eyes rule), the archive hands it
+    /// over and takes it back.
     /// </summary>
     private static Raval.Modules.Bpm.Model.SimpleModel LoanProcess(DemoContext ctx)
     {
         var a = ctx.Assign;
         var ceo = ctx.User(DemoDirectory.RootManager);
+        var legalHead = ctx.User(LegalHead);
         var later = States(("hidden", [.. Loan.ArchiveFields, .. Loan.HandoverFields, .. Loan.ReturnFields]));
         var afterArchive = States(("hidden", [.. Loan.HandoverFields, .. Loan.ReturnFields]));
         var giveBack = Task("return", Loan.Return, a.Role("archivist"), LoanKey, "P7D", States(("required", Loan.ReturnFields)));
@@ -423,6 +451,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
                 States(("required", ["available", "docClassification"]), ("editable", ["shelf", "archiveNote"]), ("hidden", [.. Loan.HandoverFields, .. Loan.ReturnFields]))),
             Xor("availableResult", "سند موجود است؟"),
             Xor("confidential", "سند محرمانه است؟"),
+            Xor("ownLegal", "درخواست خود رئیس حقوقی؟"),
             Approval("legal", Loan.LegalApproval, a.Role("legal-expert"), LoanKey, "P1D", afterArchive),
             Xor("legalResult", "نظر حقوقی؟"),
             Task("handover", Loan.Handover, a.Role("archivist"), LoanKey, "P1D", States(("required", ["handedOverOn"]), ("hidden", Loan.ReturnFields))),
@@ -444,8 +473,10 @@ public sealed partial class DemoEdms : IDemoWorkspace
             Flow("archive", "availableResult"),
             Flow("availableResult", "notifyUnavailable", "موجود نیست", "available == \"no\""),
             Default("availableResult", "confidential", "موجود است"),
-            Flow("confidential", "legal", "محرمانه", "docClassification == \"confidential\""),
+            Flow("confidential", "ownLegal", "محرمانه", "docClassification == \"confidential\""),
             Default("confidential", "handover", "عادی یا داخلی"),
+            Flow("ownLegal", "handover", "بله؛ مدیرعامل تأیید کرده است", InitiatorIs(legalHead)),
+            Default("ownLegal", "legal", "خیر"),
             Flow("legal", "legalResult"),
             Flow("legalResult", "handover", "تأیید", Approved("legal")),
             Default("legalResult", "notifyRejected", "رد"),
@@ -465,9 +496,10 @@ public sealed partial class DemoEdms : IDemoWorkspace
     }
 
     /// <summary>A day <paramref name="days"/> from today as a document prints it («۱۴۰۵/۱۰/۰۳»).</summary>
-    private static string JalaliDay(DemoContext ctx, int days)
+    private static string JalaliDay(DemoContext ctx, int days) => JalaliDay(ctx.Today.AddDays(days));
+
+    private static string JalaliDay(DateOnly d)
     {
-        var d = ctx.Today.AddDays(days);
         var (y, m, dd) = Jalali.ToJalali(d.Year, d.Month, d.Day);
         return PersianText.ToPersianDigits(string.Create(CultureInfo.InvariantCulture, $"{y:0000}/{m:00}/{dd:00}"));
     }
@@ -475,15 +507,30 @@ public sealed partial class DemoEdms : IDemoWorkspace
     /// <summary>The sample documents dated from today, so the package looks recent wherever it is imported.</summary>
     private static DemoPaper Dated(DemoContext ctx, DemoPaper paper, int days) => paper with { EffectiveFrom = JalaliDay(ctx, days) };
 
-    private static DemoLetter Dated(DemoContext ctx, DemoLetter letter, int days) => letter with { Date = JalaliDay(ctx, days) };
+    /// <summary>A letter dated the day it was written (the letters of the sample cases: the days before they came in, the
+    /// day a reply went out).</summary>
+    private static DemoLetter Dated(DemoLetter letter, DateOnly day) => letter with { Date = JalaliDay(day) };
 
-    /// <summary>The leave policy as revision 3 approves it (the first case) and the secretariat files it (planned to take
-    /// effect a week after its approval).</summary>
+    /// <summary>The leave policy as revision 3 approves it (the first case, two weeks before the package is built) and the
+    /// secretariat files it (planned to take effect next week).</summary>
     private static DemoPaper LeavePolicy(DemoContext ctx) => Dated(ctx, Papers.LeavePolicy, 7);
+
+    /// <summary>The working day (as <see cref="DemoContext.At"/> takes it) <paramref name="after"/> working days after
+    /// <paramref name="day"/>, or across long holidays the last one within <paramref name="days"/> calendar days of it (at
+    /// worst <paramref name="day"/> itself): a loan comes back before its deadline whenever the package is built.</summary>
+    private static int Within(DemoContext ctx, int day, int after, int days)
+    {
+        var limit = ctx.WorkingDate(day).AddDays(days - 1);
+        var n = Math.Min(day + after, -1);
+        while (n > day && ctx.WorkingDate(n) > limit) n--;
+        return n;
+    }
 
     private static async Task ApprovalCases(DemoContext ctx, CancellationToken ct)
     {
-        // the leave policy's third revision: a reviewer approves, the owner unit's manager approves, the secretariat publishes
+        // the leave policy's third revision: a reviewer approves, the owner unit's manager approves, the secretariat publishes;
+        // four working days
+        await ctx.At(-12, "09:30", ct);
         var leaveFile = await ctx.UploadFile("hr.expert", "آیین‌نامه-مرخصی-کارکنان-ویرایش-۳.pdf", LeavePolicy(ctx).ToPdf(), DemoFiles.PdfType, ct);
         var leave = await ctx.StartCase("hr.expert", ApprovalKey, new JsonObject
         {
@@ -492,11 +539,14 @@ public sealed partial class DemoEdms : IDemoWorkspace
             ["summary"] = "ویرایش سوم: انتقال حداکثر نُه روز مرخصی استفاده‌نشده به سال بعد، سقف دوازده ساعت مرخصی ساعتی در ماه و ثبت همهٔ مرخصی‌ها از راه فرایند «درخواست مرخصی».",
             ["docFile"] = leaveFile, ["validUntil"] = ctx.Day(730), ["keywords"] = "مرخصی، مرخصی استحقاقی، مرخصی استعلاجی، جانشین",
         }, ct);
+        await ctx.At(-11, "10:45", ct);
         await ctx.CompleteTask("legal.head", leave.Id, DocApproval.Review, "approve", comment: "از نظر شکلی و حقوقی ایرادی ندارد.", ct: ct);
+        await ctx.At(-10, "13:20", ct);
         await ctx.CompleteTask("hr.head", leave.Id, DocApproval.OwnerApproval, "approve", ct: ct);
+        await ctx.At(-9, "09:40", ct);
         await ctx.CompleteTask("sec.head", leave.Id, DocApproval.Publish, null, new JsonObject
         {
-            ["docNumber"] = Papers.LeavePolicy.Number, ["publishedOn"] = ctx.Day(0),
+            ["docNumber"] = Papers.LeavePolicy.Number, ["publishedOn"] = ctx.StepDay(),
         }, ct: ct);
         await ctx.ExpectEnded(leave.Id, DocApproval.Published, ct);
 
@@ -504,6 +554,7 @@ public sealed partial class DemoEdms : IDemoWorkspace
         // manager and legal approve before the secretariat publishes it
         var authority = Dated(ctx, Papers.FinancialAuthority, 7);
         var draft = authority with { Body = [.. authority.Body.Where(l => !l.Contains("هیئت‌مدیره", StringComparison.Ordinal))] };
+        await ctx.At(-8, "09:20", ct);
         var draftFile = await ctx.UploadFile("fin.acc", "دستورالعمل-اختیارات-مالی-ویرایش-۴.pdf", draft.ToPdf(), DemoFiles.PdfType, ct);
         var financial = await ctx.StartCase("fin.acc", ApprovalKey, new JsonObject
         {
@@ -512,25 +563,32 @@ public sealed partial class DemoEdms : IDemoWorkspace
             ["summary"] = "ویرایش چهارم: سقف اختیار هر مقام در معاملات و تعهد هزینه به‌روز شد و منع تقسیم معامله افزوده شد.",
             ["docFile"] = draftFile, ["validUntil"] = ctx.Day(365), ["keywords"] = "اختیارات مالی، سقف معاملات، تعهد هزینه",
         }, ct);
+        await ctx.At(-7, "14:00", ct);
         await ctx.CompleteTask("dev.head", financial.Id, DocApproval.Review, DocApproval.Revise,
             comment: "جدول سقف اختیارات ردیف معاملات بیش از یکصد میلیارد ریال را ندارد و تبصرهٔ تأیید حقوقی به آن اشاره می‌کند؛ لطفاً تکمیل شود.", ct: ct);
+        await ctx.At(-6, "10:30", ct);
         var fixedFile = await ctx.UploadFile("fin.acc", "دستورالعمل-اختیارات-مالی-ویرایش-۴-اصلاح‌شده.pdf", authority.ToPdf(), DemoFiles.PdfType, ct);
         await ctx.CompleteTask("fin.acc", financial.Id, DocApproval.Fix, null, new JsonObject
         {
             ["docFile"] = fixedFile,
             ["summary"] = "ویرایش چهارم: سقف اختیار هر مقام، از رئیس اداره تا هیئت‌مدیره، در معاملات و تعهد هزینه به‌روز شد و منع تقسیم معامله افزوده شد.",
         }, comment: "ردیف هیئت‌مدیره به جدول افزوده شد.", ct: ct);
+        await ctx.At(-5, "09:15", ct);
         await ctx.CompleteTask("dev.head", financial.Id, DocApproval.Review, "approve", ct: ct);
+        await ctx.At(-4, "11:40", ct);
         await ctx.CompleteTask("fin.deputy", financial.Id, DocApproval.OwnerApproval, "approve", ct: ct);
+        await ctx.At(-3, "10:05", ct);
         await ctx.CompleteTask("legal.head", financial.Id, DocApproval.LegalApproval, "approve", comment: "تبصرهٔ تأیید حقوقی معاملات بزرگ درست آمده است.", ct: ct);
+        await ctx.At(-3, "14:15", ct);
         await ctx.CompleteTask("sec.head", financial.Id, DocApproval.Publish, null, new JsonObject
         {
-            ["docNumber"] = Papers.FinancialAuthority.Number, ["publishedOn"] = ctx.Day(0),
+            ["docNumber"] = Papers.FinancialAuthority.Number, ["publishedOn"] = ctx.StepDay(),
         }, ct: ct);
         await ctx.ExpectEnded(financial.Id, DocApproval.Published, ct);
 
-        // waiting: the project management method's second revision, in the reviewers' queue
+        // waiting: the project management method's second revision, sent this morning, in the reviewers' queue
         var method = Dated(ctx, Papers.ProjectMethod, 7) with { Revision = "۲" };
+        await ctx.Ago("PT3H", ct);
         var methodFile = await ctx.UploadFile("pm.hosseini", "روش-اجرایی-مدیریت-پروژه-ویرایش-۲.pdf", method.ToPdf(), DemoFiles.PdfType, ct);
         var waiting = await ctx.StartCase("pm.hosseini", ApprovalKey, new JsonObject
         {
@@ -544,29 +602,35 @@ public sealed partial class DemoEdms : IDemoWorkspace
     }
 
     /// <summary>The policies and the contract in their libraries, uploaded by the people who keep them (the secretariat
-    /// publishes what was approved; legal files its contracts).</summary>
+    /// publishes what was approved — the leave policy once its approval is published —, the older policies and the contract
+    /// filed when the libraries were set up, weeks ago; legal files its contracts).</summary>
     private static async Task LibraryDocuments(DemoContext ctx, CancellationToken ct)
     {
         var db = ctx.Service<Db>();
         var policies = await LibraryId(db, Libraries.PoliciesKey, ct);
-        (DemoPaper Paper, string File, string Folder, string Type, int Revision, string Unit, int Effective, string[] Tags)[] papers =
+        (DemoPaper Paper, string File, string Folder, string Type, int Revision, string Unit, int Effective, string[] Tags, int Day, string Clock)[] papers =
         [
-            (LeavePolicy(ctx), "آیین‌نامه-مرخصی-کارکنان.pdf", Libraries.RegulationsFolder, "regulation", 3, "hr-personnel", 7, ["مرخصی", "منابع انسانی"]),
+            (LeavePolicy(ctx), "آیین‌نامه-مرخصی-کارکنان.pdf", Libraries.RegulationsFolder, "regulation", 3, "hr-personnel", 7, ["مرخصی", "منابع انسانی"], -9, "10:30"),
             (Dated(ctx, Papers.SecurityPolicy, -45), "دستورالعمل-امنیت-اطلاعات.pdf", Libraries.InstructionsFolder, "instruction", 2, "it", -45,
-                ["امنیت اطلاعات", "فناوری اطلاعات"]),
-            (Dated(ctx, Papers.ProjectMethod, -170), "روش-اجرایی-مدیریت-پروژه.pdf", Libraries.ProceduresFolder, "procedure", 1, "it-pmo", -170, ["مدیریت پروژه"]),
+                ["امنیت اطلاعات", "فناوری اطلاعات"], -34, "09:15"),
+            (Dated(ctx, Papers.ProjectMethod, -170), "روش-اجرایی-مدیریت-پروژه.pdf", Libraries.ProceduresFolder, "procedure", 1, "it-pmo", -170, ["مدیریت پروژه"],
+                -38, "10:00"),
             (Dated(ctx, Papers.RecordsRetention, -140), "دستورالعمل-نگهداری-و-امحای-سوابق.pdf", Libraries.InstructionsFolder, "instruction", 1, "sec", -140,
-                ["بایگانی", "سوابق"]),
+                ["بایگانی", "سوابق"], -38, "10:20"),
         ];
         foreach (var p in papers)
+        {
+            await ctx.At(p.Day, p.Clock, ct);
             await ctx.UploadDocument("sec.head", policies, await FolderId(db, policies, p.Folder, ct), p.File, p.Paper.ToPdf(), DemoFiles.PdfType,
                 p.Paper.Title, metadata: new JsonObject
                 {
                     ["docType"] = p.Type, ["docNumber"] = p.Paper.Number, ["revision"] = p.Revision, ["ownerUnit"] = ctx.UnitValue(p.Unit),
                     ["effectiveFrom"] = ctx.Day(p.Effective),
                 }, tags: [.. p.Tags], ct: ct);
+        }
 
         var contract = Dated(ctx, Papers.SupportContract, -85);
+        await ctx.At(-37, "11:30", ct);
         await ctx.UploadDocument("legal.head", await LibraryId(db, Libraries.ContractsKey, ct), null, "قرارداد-پشتیبانی-همراه-بانک.pdf", contract.ToPdf(),
             DemoFiles.PdfType, contract.Title, metadata: new JsonObject
             {
@@ -585,74 +649,92 @@ public sealed partial class DemoEdms : IDemoWorkspace
 
     private static async Task LetterCases(DemoContext ctx, CancellationToken ct)
     {
-        // the auditor asks for documents: finance's deputy refers it to accounting, the answer is confirmed and sent
-        var auditScan = await ctx.UploadFile("sec.head", "نامهٔ-۴۱۲-حسابرسی.pdf", Dated(ctx, Papers.AuditRequest, -9).ToPdf(), DemoFiles.PdfType, ct);
+        // the auditor asks for documents: finance's deputy refers it to accounting the same morning, the answer is confirmed
+        // and sent three days later
+        await ctx.At(-7, "08:50", ct);
+        var auditScan = await ctx.UploadFile("sec.head", "نامهٔ-۴۱۲-حسابرسی.pdf", Dated(Papers.AuditRequest, ctx.StepWorkingDate(-2)).ToPdf(), DemoFiles.PdfType, ct);
         var audit = await ctx.StartCase("sec.head", LetterKey, new JsonObject
         {
-            ["registeredOn"] = ctx.Day(-7), ["senderOrg"] = Papers.AuditorName, ["senderLetterNo"] = Papers.AuditRequest.Number,
-            ["senderLetterDate"] = ctx.Day(-9), ["urgency"] = "urgent", ["subject"] = Papers.AuditRequest.Subject,
+            ["registeredOn"] = ctx.StepDay(), ["senderOrg"] = Papers.AuditorName, ["senderLetterNo"] = Papers.AuditRequest.Number,
+            ["senderLetterDate"] = ctx.StepWorkingDay(-2), ["urgency"] = "urgent", ["subject"] = Papers.AuditRequest.Subject,
             ["summary"] = "حسابرس مستقل تراز آزمایشی، صورت مغایرت حساب‌های بانکی، فهرست قراردادهای بزرگ و صورت‌جلسه‌های کمیتهٔ حسابرسی را ظرف ده روز کاری خواسته است.",
             ["classification"] = "normal", ["receivingUnit"] = ctx.UnitValue("fin"), ["letterScan"] = auditScan,
         }, ct);
+        await ctx.At(-7, "11:30", ct);
         await ctx.CompleteTask("fin.deputy", audit.Id, Letter.Referral, null, new JsonObject
         {
-            ["referTo"] = ctx.UserValue("fin.acc"), ["managerNote"] = "مستندات را آماده و پیش‌نویس پاسخ را تا سه روز دیگر ارائه کنید.", ["replyDeadline"] = ctx.Day(3),
+            ["referTo"] = ctx.UserValue("fin.acc"), ["managerNote"] = "مستندات را آماده و پیش‌نویس پاسخ را تا سه روز دیگر ارائه کنید.",
+            ["replyDeadline"] = ctx.StepWorkingDay(3),
         }, ct: ct);
-        var reply = Dated(ctx, Papers.AuditReply, -1);
+        var reply = Dated(Papers.AuditReply, ctx.WorkingDate(-4));
+        await ctx.At(-5, "14:10", ct);
         var replyFile = await ctx.UploadFile("fin.acc", "پیش‌نویس-پاسخ-حسابرسی.pdf", reply.ToPdf(), DemoFiles.PdfType, ct);
         await ctx.CompleteTask("fin.acc", audit.Id, Letter.Action, null, new JsonObject
         {
             ["draftReply"] = "مستندات چهارگانه آماده شد و نسخهٔ الکترونیکی آن‌ها پیوست پاسخ است؛ اصل اسناد برای بازدید حسابرس در بایگانی نگهداری می‌شود.",
             ["replyAttachment"] = replyFile, ["writtenReply"] = "yes",
         }, ct: ct);
+        await ctx.At(-4, "09:45", ct);
         await ctx.CompleteTask("fin.deputy", audit.Id, Letter.Confirm, "approve", ct: ct);
+        await ctx.At(-4, "13:30", ct);
         await ctx.CompleteTask("sec.head", audit.Id, Letter.Outgoing, null, new JsonObject
         {
-            ["outgoingNo"] = reply.Number, ["sentOn"] = ctx.Day(-1), ["sendMethod"] = "courier",
+            ["outgoingNo"] = reply.Number, ["sentOn"] = ctx.StepDay(), ["sendMethod"] = "courier",
         }, ct: ct);
         await ctx.ExpectEnded(audit.Id, Letter.Replied, ct);
         // the secretariat files the letter it sent
+        await ctx.At(-4, "14:20", ct);
         var letters = await LibraryId(ctx.Service<Db>(), Libraries.LettersKey, ct);
         await ctx.UploadDocument("sec.archive", letters, await FolderId(ctx.Service<Db>(), letters, Libraries.OutgoingFolder, ct), "نامهٔ-ص-۱۴۰۵-۲۳۱.pdf",
             reply.ToPdf(), DemoFiles.PdfType, reply.Subject, metadata: new JsonObject
             {
-                ["direction"] = "outgoing", ["letterNumber"] = reply.Number, ["letterDate"] = ctx.Day(-1), ["counterpart"] = Papers.AuditorName,
+                ["direction"] = "outgoing", ["letterNumber"] = reply.Number, ["letterDate"] = ctx.StepDay(), ["counterpart"] = Papers.AuditorName,
             }, tags: ["حسابرسی"], ct: ct);
 
         // the contractor announces a release: the PMO's head refers it to the project manager, sends the report back once,
-        // then confirms it; no written reply, so the case ends archived
-        var releaseScan = await ctx.UploadFile("sec.archive", "نامهٔ-۳۸۷-نوآوران-افق.pdf", Dated(ctx, Papers.ReleaseNotice, -5).ToPdf(), DemoFiles.PdfType, ct);
+        // then confirms it; no written reply, so the case ends archived; routed within hours, closed in three days
+        await ctx.At(-4, "10:15", ct);
+        var releaseScan = await ctx.UploadFile("sec.archive", "نامهٔ-۳۸۷-نوآوران-افق.pdf", Dated(Papers.ReleaseNotice, ctx.StepWorkingDate(-1)).ToPdf(),
+            DemoFiles.PdfType, ct);
         var release = await ctx.StartCase("sec.archive", LetterKey, new JsonObject
         {
-            ["registeredOn"] = ctx.Day(-4), ["senderOrg"] = Papers.ContractorName, ["senderLetterNo"] = Papers.ReleaseNotice.Number,
-            ["senderLetterDate"] = ctx.Day(-5), ["urgency"] = "normal", ["subject"] = Papers.ReleaseNotice.Subject,
+            ["registeredOn"] = ctx.StepDay(), ["senderOrg"] = Papers.ContractorName, ["senderLetterNo"] = Papers.ReleaseNotice.Number,
+            ["senderLetterDate"] = ctx.StepWorkingDay(-1), ["urgency"] = "normal", ["subject"] = Papers.ReleaseNotice.Subject,
             ["summary"] = "پیمانکار پشتیبانی آماده بودن نسخهٔ ۴٫۲ همراه‌بانک را اعلام کرده و استقرار در نخستین پنجشنبهٔ ماه آینده را پیشنهاد داده است.",
             ["classification"] = "normal", ["receivingUnit"] = ctx.UnitValue("it-pmo"), ["letterScan"] = releaseScan,
         }, ct);
+        await ctx.At(-4, "13:40", ct);
         await ctx.CompleteTask("pmo.head", release.Id, Letter.Referral, null, new JsonObject
         {
-            ["referTo"] = ctx.UserValue("pm.hosseini"), ["managerNote"] = "زمان استقرار را با برنامهٔ انتشار تطبیق دهید و نتیجه را گزارش کنید.", ["replyDeadline"] = ctx.Day(2),
+            ["referTo"] = ctx.UserValue("pm.hosseini"), ["managerNote"] = "زمان استقرار را با برنامهٔ انتشار تطبیق دهید و نتیجه را گزارش کنید.",
+            ["replyDeadline"] = ctx.StepWorkingDay(2),
         }, ct: ct);
+        await ctx.At(-3, "11:00", ct);
         await ctx.CompleteTask("pm.hosseini", release.Id, Letter.Action, null, new JsonObject
         {
             ["draftReply"] = "زمان پیشنهادی با برنامهٔ انتشار هم‌خوان است و استقرار در پنجرهٔ نگهداری انجام می‌شود.", ["writtenReply"] = "no",
         }, ct: ct);
+        await ctx.At(-3, "14:30", ct);
         await ctx.CompleteTask("pmo.head", release.Id, Letter.Confirm, Letter.Revise,
             comment: "نظر ادارهٔ زیرساخت دربارهٔ پنجرهٔ نگهداری و نسخهٔ پشتیبان را هم بگیرید و در گزارش بیاورید.", ct: ct);
+        await ctx.At(-2, "10:20", ct);
         await ctx.CompleteTask("pm.hosseini", release.Id, Letter.Action, null, new JsonObject
         {
             ["draftReply"] = "با ادارهٔ زیرساخت و شبکه هماهنگ شد: استقرار در نخستین پنجشنبهٔ ماه آینده از ساعت ۲۲ انجام می‌شود و نسخهٔ پشتیبان پیش از آن گرفته می‌شود. نتیجه تلفنی به شرکت اعلام شد و پاسخ کتبی لازم نیست.",
             ["writtenReply"] = "no",
         }, ct: ct);
+        await ctx.At(-2, "13:50", ct);
         await ctx.CompleteTask("pmo.head", release.Id, Letter.Confirm, "approve", ct: ct);
         await ctx.ExpectEnded(release.Id, Letter.Archived, ct);
 
-        // waiting: the insurer's letter at «بررسی و ارجاع» for the deputy of human capital
-        var insuranceScan = await ctx.UploadFile("sec.head", "نامهٔ-۱۲۵۴-بیمه.pdf", Dated(ctx, Papers.InsuranceRenewal, -2).ToPdf(), DemoFiles.PdfType, ct);
+        // waiting: the insurer's letter, registered two hours ago, at «بررسی و ارجاع» for the deputy of human capital
+        await ctx.Ago("PT2H", ct);
+        var insuranceScan = await ctx.UploadFile("sec.head", "نامهٔ-۱۲۵۴-بیمه.pdf", Dated(Papers.InsuranceRenewal, ctx.StepWorkingDate(-2)).ToPdf(),
+            DemoFiles.PdfType, ct);
         var waiting = await ctx.StartCase("sec.head", LetterKey, new JsonObject
         {
-            ["registeredOn"] = ctx.Day(0), ["senderOrg"] = Papers.InsurerName, ["senderLetterNo"] = Papers.InsuranceRenewal.Number,
-            ["senderLetterDate"] = ctx.Day(-2), ["urgency"] = "urgent", ["subject"] = Papers.InsuranceRenewal.Subject,
+            ["registeredOn"] = ctx.StepDay(), ["senderOrg"] = Papers.InsurerName, ["senderLetterNo"] = Papers.InsuranceRenewal.Number,
+            ["senderLetterDate"] = ctx.StepWorkingDay(-2), ["urgency"] = "urgent", ["subject"] = Papers.InsuranceRenewal.Subject,
             ["summary"] = "بیمه‌گر پیشنهاد تمدید یک‌سالهٔ بیمهٔ تکمیلی درمان کارکنان با افزایش پانزده درصدی حق بیمه را فرستاده و فهرست به‌روز کارکنان را خواسته است.",
             ["classification"] = "normal", ["receivingUnit"] = ctx.UnitValue("hr"), ["letterScan"] = insuranceScan,
         }, ct);
@@ -662,50 +744,64 @@ public sealed partial class DemoEdms : IDemoWorkspace
 
     private static async Task LoanCases(DemoContext ctx, CancellationToken ct)
     {
-        // an internal project file: the manager approves, the archive hands it over and takes it back
+        // an internal project file: the manager approves, the archive hands it over the next morning and takes it back days later
+        await ctx.At(-11, "09:00", ct);
         var project = await ctx.StartCase("pm.mohammadi", LoanKey, new JsonObject
         {
             ["documentTitle"] = "پروندهٔ پروژهٔ سامانهٔ همراه‌بانک - فاز یک", ["documentNumber"] = "پ/۱۴۰۳/۰۱۸", ["copyType"] = "physical",
-            ["neededOn"] = ctx.Day(-12), ["days"] = 7, ["reason"] = "بررسی درس‌آموخته‌های فاز یک برای برنامه‌ریزی فاز دو",
+            ["neededOn"] = ctx.StepWorkingDay(1), ["days"] = 7, ["reason"] = "بررسی درس‌آموخته‌های فاز یک برای برنامه‌ریزی فاز دو",
         }, ct);
+        await ctx.At(-11, "11:30", ct);
         await ctx.CompleteTask("pmo.head", project.Id, Loan.ManagerApproval, "approve", ct: ct);
+        await ctx.At(-11, "14:00", ct);
         await ctx.CompleteTask("sec.archive", project.Id, Loan.ArchiveReview, null, new JsonObject
         {
             ["available"] = "yes", ["docClassification"] = "internal", ["shelf"] = "قفسهٔ ۱۲، ردیف ۳", ["archiveNote"] = "پرونده کامل است: دو زونکن.",
         }, ct: ct);
-        await ctx.CompleteTask("sec.archive", project.Id, Loan.Handover, null, new JsonObject { ["handedOverOn"] = ctx.Day(-12) }, ct: ct);
+        await ctx.At(-10, "09:15", ct);
+        await ctx.CompleteTask("sec.archive", project.Id, Loan.Handover, null, new JsonObject { ["handedOverOn"] = ctx.StepDay() }, ct: ct);
+        await ctx.At(Within(ctx, -10, 3, 7), "12:30", ct);
         await ctx.CompleteTask("sec.archive", project.Id, Loan.Return, null, new JsonObject
         {
-            ["returnedOn"] = ctx.Day(-6), ["returnCondition"] = "intact",
+            ["returnedOn"] = ctx.StepDay(), ["returnCondition"] = "intact",
         }, ct: ct);
         await ctx.ExpectEnded(project.Id, Loan.Returned, ct);
 
-        // the original of a confidential contract for the auditor: legal approves too
+        // the original of a confidential contract for the auditor: legal approves too; the auditor reads it at the bank the
+        // next day and it comes back that afternoon
+        await ctx.At(-6, "08:40", ct);
         var contract = await ctx.StartCase("fin.acc", LoanKey, new JsonObject
         {
             ["documentTitle"] = "اصل " + Papers.SupportContract.Title, ["documentNumber"] = Papers.SupportContract.Number, ["copyType"] = "physical",
-            ["neededOn"] = ctx.Day(-3), ["days"] = 3, ["reason"] = "ارائه به حسابرس مستقل در رسیدگی به قراردادهای بیش از ده میلیارد ریال",
+            ["neededOn"] = ctx.StepWorkingDay(1), ["days"] = 3, ["reason"] = "ارائه به حسابرس مستقل در رسیدگی به قراردادهای بیش از ده میلیارد ریال",
         }, ct);
+        await ctx.At(-6, "10:10", ct);
         await ctx.CompleteTask("fin.deputy", contract.Id, Loan.ManagerApproval, "approve", ct: ct);
+        await ctx.At(-6, "11:30", ct);
         await ctx.CompleteTask("sec.archive", contract.Id, Loan.ArchiveReview, null, new JsonObject
         {
             ["available"] = "yes", ["docClassification"] = "confidential", ["shelf"] = "گاوصندوق اسناد محرمانه، ردیف ۱", ["archiveNote"] = "اصل قرارداد با دو پیوست.",
         }, ct: ct);
+        await ctx.At(-6, "14:20", ct);
         await ctx.CompleteTask("legal.head", contract.Id, Loan.LegalApproval, "approve",
             comment: "فقط برای ارائه به حسابرس و در محل بانک؛ از آن رونوشت گرفته نشود.", ct: ct);
-        await ctx.CompleteTask("sec.archive", contract.Id, Loan.Handover, null, new JsonObject { ["handedOverOn"] = ctx.Day(-3) }, ct: ct);
+        await ctx.At(-5, "08:30", ct);
+        await ctx.CompleteTask("sec.archive", contract.Id, Loan.Handover, null, new JsonObject { ["handedOverOn"] = ctx.StepDay() }, ct: ct);
+        await ctx.At(-5, "14:45", ct);
         await ctx.CompleteTask("sec.archive", contract.Id, Loan.Return, null, new JsonObject
         {
-            ["returnedOn"] = ctx.Day(-1), ["returnCondition"] = "intact",
+            ["returnedOn"] = ctx.StepDay(), ["returnCondition"] = "intact",
         }, ct: ct);
         await ctx.ExpectEnded(contract.Id, Loan.Returned, ct);
 
         // the reject path: the manager turns it down with a reason
+        await ctx.At(-2, "10:50", ct);
         var minutes = await ctx.StartCase("pm.hosseini", LoanKey, new JsonObject
         {
-            ["documentTitle"] = "صورت‌جلسه‌های هیئت‌مدیرهٔ سال ۱۴۰۴", ["copyType"] = "electronic", ["neededOn"] = ctx.Day(2), ["days"] = 5,
+            ["documentTitle"] = "صورت‌جلسه‌های هیئت‌مدیرهٔ سال ۱۴۰۴", ["copyType"] = "electronic", ["neededOn"] = ctx.StepWorkingDay(2), ["days"] = 5,
             ["reason"] = "آشنایی با مصوبات مربوط به پروژه‌های فناوری اطلاعات",
         }, ct);
+        await ctx.At(-2, "13:30", ct);
         await ctx.CompleteTask("pmo.head", minutes.Id, Loan.ManagerApproval, "reject",
             comment: "مصوبات مربوط به پروژه‌ها در گزارش ماهانهٔ دفتر آمده است؛ صورت‌جلسه‌های کامل لازم نیست.", ct: ct);
         await ctx.ExpectEnded(minutes.Id, Rejected, ct);

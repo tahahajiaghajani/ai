@@ -131,6 +131,10 @@ describe("the board", () => {
     expect(heads.map((h) => h.querySelector(".ant-tag")!.textContent)).toEqual(["۳ / ۲", "۱", "۰"]);
     expect(heads[0].classList.contains("rv-wip-over")).toBe(true);
     expect(heads[1].classList.contains("rv-wip-over")).toBe(false);
+    // every head as tall as one with the small «…» button, which a column with nowhere to move its cards has not
+    const tools = heads.map((h) => h.querySelector<HTMLElement>(".rv-col-tools")!.style.minHeight);
+    expect(tools[0]).toMatch(/^\d+px$/);
+    expect(new Set(tools).size).toBe(1);
     // a column holds more cards than it shows: the rest load on demand
     expect(page.div.textContent).toContain("۱ کارت دیگر");
     // card fields, and who may be dragged
@@ -555,6 +559,38 @@ describe("a board of a workflow's statuses", () => {
     const fields: FieldComponent[] = [{ type: "select", key: "status", label: "وضعیت", options: [{ value: "a", label: "الف" }] }, ...wfFields];
     expect(defaultOptions("board", fields).field).toBe("status");
     expect(defaultOptions("board", fields, "state").field).toBe("state");
+  });
+});
+
+// ------------------------------------------------------------------------------------------ the layout picker
+
+describe("the layout picker", () => {
+  /** A window this wide, as AntD's breakpoints ask it (matchMedia). */
+  const screenWidth = (width: number) => vi.stubGlobal("matchMedia", (media: string) => {
+    const min = /min-width:\s*(\d+)px/.exec(media);
+    const max = /max-width:\s*(\d+(?:\.\d+)?)px/.exec(media);
+    const matches = (!min || width >= Number(min[1])) && (!max || width <= Number(max[1]));
+    return { matches, media, onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false };
+  });
+
+  it("names the layouts beside their icons, and on a phone shows the icons alone with the names for screen readers", async () => {
+    const { LayoutBar } = await import("./LayoutSwitch");
+    const bar = <LayoutBar layout="board" onLayout={() => {}} options={{}} onOptions={() => {}} fields={fields} />;
+    const items = (div: HTMLElement) => [...div.querySelectorAll<HTMLElement>(".ant-segmented-item-label")];
+
+    screenWidth(1440);
+    let page = await render(bar);
+    expect(items(page.div).map((i) => i.textContent)).toEqual(["جدول", "بورد", "تقویم", "زمان‌بندی"]);
+    expect(page.div.querySelector(".ant-segmented .sr-only")).toBeNull();
+    await page.unmount();
+
+    // four names run off a phone's width
+    screenWidth(390);
+    page = await render(bar);
+    expect(items(page.div).map((i) => i.querySelector(".sr-only")?.textContent)).toEqual(["جدول", "بورد", "تقویم", "زمان‌بندی"]);
+    expect(items(page.div).map((i) => i.title)).toEqual(["جدول", "بورد", "تقویم", "زمان‌بندی"]);
+    expect(items(page.div).every((i) => !!i.querySelector(".anticon"))).toBe(true);
+    await page.unmount();
   });
 });
 

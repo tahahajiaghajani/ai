@@ -12,6 +12,7 @@ import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { JalaliDateInput } from "@/components/JalaliDateInput";
 import { faNum } from "@/lib/persian";
 import { formatJalali, tehranInstant } from "@/lib/jalali";
+import { PersonName } from "@/components/PersonAvatar";
 import { processApi, useKartable, useKartableCounts, useKartableLive, type BulkResult, type FollowUpItem, type Outcome, type TaskListItem } from "./api";
 import { CaseNumber, DateText, OutcomeTag, SlaRiskTag, SlaTag, StatusTag, TASK_KIND } from "./shared";
 
@@ -91,8 +92,9 @@ export function KartablePage() {
 
   const menuItems = useMemo(() => FOLDERS.map((f) => {
     const n = f.key === "current" ? c?.current : f.key === "group" ? c?.group : f.key === "followup" ? c?.followup : f.key === "drafts" ? c?.drafts : f.key === "cc" ? c?.cc : undefined;
+    // the count on the folder's line, at its middle (a flex row stretches the badge to the item's height otherwise)
     const label = (
-      <span style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+      <span className="kartable-folder" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
         {f.label}
         {!!n && <Badge count={faNum(n)} style={{ backgroundColor: f.key === "cc" ? token.purple : token.colorPrimary }} />}
       </span>
@@ -100,7 +102,7 @@ export function KartablePage() {
     if (f.key === "group" && (counts.data?.queues.length ?? 0) > 0)
       return {
         key: f.key, label, children: counts.data!.queues.map((qq) => ({
-          key: `group|${qq.key}`, label: <span style={{ display: "flex", justifyContent: "space-between" }}>{qq.name}<Badge count={faNum(qq.count)} /></span>,
+          key: `group|${qq.key}`, label: <span className="kartable-folder" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>{qq.name}<Badge count={faNum(qq.count)} /></span>,
         })),
       };
     return { key: f.key, label };
@@ -129,7 +131,7 @@ export function KartablePage() {
         </div>
       ),
     },
-    { title: "آغازگر", dataIndex: "initiatorName", key: "init" },
+    { title: "آغازگر", key: "init", render: (t: TaskListItem) => <PersonName name={t.initiatorName} /> },
     folder === "done"
       ? { title: "انجام", key: "done", render: (t: TaskListItem) => <><DateText value={t.completedAt} /> <OutcomeTag outcome={t.outcome} label={t.outcomeLabel} /></> }
       : { title: "مهلت", key: "due", render: (t: TaskListItem) => <><SlaTag status={t.slaStatus} dueAt={t.dueAt} /><SlaRiskTag risk={t.risk} /></> },
@@ -171,7 +173,7 @@ export function KartablePage() {
         }}>{r.taskName ?? r.title ?? <CaseNumber value={r.number} />}</a>
       ),
     },
-    { title: "از", dataIndex: "fromName", key: "f" },
+    { title: "از", key: "f", render: (r: any) => <PersonName name={r.fromName} /> },
     { title: "هامش", dataIndex: "note", key: "n" },
     { title: "پرونده", key: "c", render: (r: any) => <>{r.processName} · <CaseNumber value={r.number} /></> },
     { title: "زمان", key: "z", render: (r: any) => <DateText value={r.createdAt} /> },

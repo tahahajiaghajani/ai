@@ -118,6 +118,18 @@ public sealed class PackageServer : IAsyncDisposable
         await App.StartAsync();
     }
 
+    /// <summary>Stops the server, runs <paramref name="meanwhile"/> (a command of the installation that needs the service
+    /// stopped, as `raval restore`) and starts it again on the same options.</summary>
+    public async Task WhileStopped(Func<Task> meanwhile)
+    {
+        await App.StopAsync();
+        await App.DisposeAsync();
+        NpgsqlConnection.ClearAllPools();
+        await meanwhile();
+        App = Build();
+        await App.StartAsync();
+    }
+
     public RecordedRestart Restarts => (RecordedRestart)App.Services.GetRequiredService<ServerRestart>();
     public T Get<T>() where T : notnull => App.Services.GetRequiredService<T>();
 
@@ -245,6 +257,39 @@ public sealed class PackageServer : IAsyncDisposable
 public class PackageRestoreTests
 {
     private static string Temp(string name) => Path.Combine(Path.GetTempPath(), $"raval-pkg-{Guid.NewGuid():N}-{name}");
+
+    /// <summary>
+    /// A data folder given relative (<c>dev-init --data-dir ./data</c>, the way CLAUDE.md starts a server from the sources)
+    /// has the export job write its row's folder relative to the server's working folder: the download serves that export
+    /// as any other, while the row's name and size still keep it to an export.
+    /// </summary>
+    [Fact]
+    public void An_export_in_a_folder_written_relative_to_the_working_folder_is_served()
+    {
+        var data = $"raval-relative-{Guid.NewGuid():N}";
+        var folder = Path.Combine(data, "backups"); // RavalOptions.BackupsDir of DataDir = data
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var name = ExportService.FileName(DateTime.UtcNow);
+            File.WriteAllText(Path.Combine(folder, name), "package");
+            var full = Path.GetFullPath(Path.Combine(folder, name));
+            Assert.False(Path.IsPathFullyQualified(folder));
+            Assert.Equal(full, ExportService.Served(folder, name, 7));
+            Assert.Equal(full, ExportService.Served(Path.GetFullPath(folder), name, 7));
+            // another size, another file of the folder, a name that climbs out, no folder: nothing served
+            File.WriteAllText(Path.Combine(data, "raval.json"), "package");
+            Assert.Null(ExportService.Served(folder, name, 8));
+            Assert.Null(ExportService.Served(folder, "../raval.json", 7));
+            Assert.Null(ExportService.Served(data, "raval.json", 7));
+            Assert.Null(ExportService.Served(folder, "../backups/" + name, 7));
+            Assert.Null(ExportService.Served(" ", name, 7));
+        }
+        finally
+        {
+            Directory.Delete(data, recursive: true);
+        }
+    }
 
     [DbFact]
     public async Task Export_download_upload_and_restore_at_the_next_start()
@@ -480,6 +525,112 @@ public class PackageRestoreTests
         {
             File.Delete(export);
             File.Delete(demo);
+        }
+    }
+
+    /// <summary>
+    /// A package is another server's database, written as its author liked: nothing in it chooses a program this server
+    /// runs, nor a file of this server it serves. The antivirus command an upload runs is raval.json's (machine
+    /// configuration); one the package's storage settings name — as an earlier version kept it — is not run. A file row
+    /// that names a path outside the attachment store is pointed back at its content (and told of), one written «after»
+    /// the restore gives no day of access from now on, and nothing outside the store is served for them; an export row
+    /// serves only an export file of the size it recorded, never another file of the server.
+    /// </summary>
+    [DbFact]
+    public async Task A_package_chooses_no_program_the_server_runs_and_no_file_it_serves()
+    {
+        var export = Temp("crafted.ravbak");
+        var marker = Temp("antivirus-ran");
+        var command = OperatingSystem.IsWindows()
+            ? $"cmd.exe /c echo ran > \"{marker}\" & rem {{file}}"
+            : $"/bin/sh -c \"touch '{marker}'\" {{file}}";
+        await using var b = await PackageServer.Start();
+        // what the package's rows name on this server: a file of its data folder, and an export of it written before the
+        // restore (whose name a package could guess, not its size)
+        var secret = Path.Combine(b.Options.DataDir, "secret.txt");
+        File.WriteAllText(secret, "TOP-SECRET");
+        var earlier = Path.Combine(b.Options.DataDir, "raval-export-14040101-120000.ravbak");
+        File.WriteAllText(earlier, "TOP-SECRET export of this server");
+        var sha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData("x"u8));
+        Guid rooted = Uuid7.New(), climbing = Uuid7.New(), secretExport = Uuid7.New(), guessedExport = Uuid7.New();
+        await using (var a = await PackageServer.Start())
+        {
+            var authorId = await a.User("pkg_author", admin: true);
+            await using (var c = await a.Open())
+                await c.ExecuteAsync("""
+                    insert into core.settings (key, value) values ('storage', jsonb_build_object('antivirusCommand', @command::text))
+                    on conflict (key) do update set value = excluded.value;
+                    insert into core.blobs (id, sha256, size, content_type, file_name, storage_path, scan_status, created_by, created_at) values
+                      (@rooted, @sha, 10, 'text/plain', 'a.txt', @secret, 'clean', @authorId, now()),
+                      (@climbing, @sha, 10, 'text/plain', 'b.txt', '../secret.txt', 'clean', @authorId, now() + interval '10 years');
+                    insert into core.backups (id, kind, status, file_name, directory, size_bytes) values
+                      (@secretExport, 'export', 'ok', 'secret.txt', @dir, @secretSize),
+                      (@guessedExport, 'export', 'ok', 'raval-export-14040101-120000.ravbak', @dir, 1234);
+                    """, new
+                {
+                    command, rooted, climbing, sha, secret, authorId, secretExport, guessedExport, dir = b.Options.DataDir,
+                    secretSize = new FileInfo(secret).Length,
+                });
+            await BackupPackage.Write(a.Options, a.Options.Db.Database, a.Options.BlobsDir, export, "export", CancellationToken.None);
+        }
+        try
+        {
+            await b.User("dst_admin", admin: true);
+            var admin = await b.Login("dst_admin");
+            var (status, info) = await PackageServer.Upload(admin, export);
+            Assert.True(status == 200, info?.ToJsonString());
+            Assert.Equal(202, (await admin.Send(HttpMethod.Post, $"/api/admin/backups/import/{info!.Str("id")}/restore",
+                new { confirm = "بازگردانی", password = PackageServer.Password })).Status);
+            await b.Restart();
+            var last = StagedRestore.Last(b.Options)!;
+            Assert.True(last["ok"]!.GetValue<bool>(), last.ToJsonString());
+
+            // the package's own account uploads a file: the command its settings name is not run
+            var author = await b.Login("pkg_author");
+            using var content = new MultipartFormDataContent();
+            content.Add(new ByteArrayContent("hello"u8.ToArray()), "file", "note.txt");
+            using var r = await author.PostAsync("/api/files", content);
+            var uploaded = JsonNode.Parse(await r.Content.ReadAsStringAsync())!;
+            Assert.True(r.IsSuccessStatusCode, uploaded.ToJsonString());
+            Assert.Equal("skipped", await b.Scalar<string>("select scan_status from core.blobs where id = @id", new { id = Guid.Parse(uploaded[0]!.Str("id")) }));
+            Assert.False(File.Exists(marker), "the package's antivirus command ran");
+            // the administrators (the package's, now) are told it is there and not run
+            var shown = await author.GetJson("/api/admin/antivirus");
+            Assert.Equal(command, shown.Str("earlier"));
+
+            // the file rows name their content again, the one «written after» the restore no longer counts as just uploaded,
+            // and the person who restored is told
+            var store = $"{sha[..2]}/{sha[2..4]}/{sha}";
+            Assert.Equal(store, await b.Scalar<string>("select storage_path from core.blobs where id = @rooted", new { rooted }));
+            Assert.Equal(store, await b.Scalar<string>("select storage_path from core.blobs where id = @climbing", new { climbing }));
+            Assert.True(await b.Scalar<bool>("select created_at < now() - interval '23 hours' from core.blobs where id = @climbing", new { climbing }));
+            var warnings = last["warnings"]!.AsArray().Select(w => w!.GetValue<string>()).ToList();
+            Assert.Contains(warnings, w => w.StartsWith("۲ ردیف فایل") && w.Contains("مسیری بیرون از مخزن"));
+            Assert.Contains(warnings, w => w.StartsWith("۱ ردیف فایل") && w.Contains("زمانی پس از اکنون"));
+            // what the database's account could write after the restore serves nothing outside the store either
+            await b.Scalar<int>("update core.blobs set storage_path = @secret where id = @rooted returning 1", new { secret, rooted });
+            // (the rooted row is still its uploader's to read; the other is no longer «just uploaded»)
+            foreach (var (id, expected) in new[] { (rooted, HttpStatusCode.NotFound), (climbing, HttpStatusCode.Forbidden) })
+            {
+                using var got = await author.GetAsync($"/api/files/{id}");
+                var body = await got.Content.ReadAsStringAsync();
+                Assert.True(got.StatusCode == expected, $"{(int)got.StatusCode} {body}");
+                Assert.DoesNotContain("TOP-SECRET", body);
+            }
+            // an export row serves only an export file of the size it recorded
+            foreach (var id in new[] { secretExport, guessedExport })
+            {
+                using var got = await author.GetAsync($"/api/admin/backups/{id}/download");
+                var body = await got.Content.ReadAsStringAsync();
+                Assert.True(got.StatusCode == HttpStatusCode.NotFound, $"{(int)got.StatusCode} {body}");
+                Assert.DoesNotContain("TOP-SECRET", body);
+            }
+            Assert.True(File.Exists(secret) && File.Exists(earlier));
+        }
+        finally
+        {
+            File.Delete(export);
+            File.Delete(marker);
         }
     }
 
@@ -920,6 +1071,52 @@ public class PackageRestoreTests
             Assert.Equal(1, await s.Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
             Assert.Equal(0, await s.Scalar<long>("select count(*) from pg_database where datname = @d", new { d = s.Name + "__restore" }));
             Assert.Equal(1, await s.Scalar<long>("select count(*) from pg_database where datname = @d", new { d = before }));
+        }
+        finally { File.Delete(file); }
+    }
+
+    [DbFact]
+    public async Task A_restore_finished_at_the_next_start_still_tells_of_stored_secrets_the_key_does_not_open()
+    {
+        await using var s = await PackageServer.Start();
+        var adminId = await s.User("keys_admin", admin: true);
+        // a package of this server's key whose database holds a secret stored under another key (one changed by hand)
+        var stale = new SecretProtector(Convert.FromBase64String(SecretProtector.NewKey())).Protect("mail-password");
+        await using (var c = await s.Open())
+            await c.ExecuteAsync("insert into core.settings (key, value) values ('t_mail', jsonb_build_object('password', @stale))", new { stale });
+        var file = Temp("stale.ravbak");
+        await BackupPackage.Write(s.Options, s.Options.Db.Database, s.Options.BlobsDir, file, "export", CancellationToken.None);
+        try
+        {
+            Directory.CreateDirectory(StagedRestore.IncomingFolder(s.Options));
+            var id = Guid.NewGuid();
+            var staged = Path.Combine(StagedRestore.IncomingFolder(s.Options), $"{id:N}.ravbak");
+            File.Copy(file, staged);
+            var keyId = MasterKeyEscrow.KeyIdOf(s.Options.Security.MasterKey)!;
+            var request = new RestoreRequest(id, staged, "stale.ravbak", await BackupPackage.Sha256(staged, CancellationToken.None), DateTime.UtcNow,
+                new RestorePerson(adminId, "keys_admin", "keys_admin"), "same", keyId, keyId, "the same key");
+            // the server stopped once the databases were renamed: the run that prepared the restore (and said what it found
+            // of the secrets) is gone, the database before is under its new name, the next start finishes the restore
+            var before = s.Name + "__before_restore_14031001-000000";
+            await using (var c = await s.Open("postgres")) await c.ExecuteAsync($"create database \"{before}\" owner \"{s.Role}\"");
+            var state = JsonSerializer.SerializeToNode(request, StagedRestore.FileJson)!.AsObject();
+            state["phase"] = "swapping";
+            state["stamp"] = "14031001-000000";
+            state["before"] = before;
+            Directory.CreateDirectory(StagedRestore.Folder(s.Options));
+            File.WriteAllText(Path.Combine(StagedRestore.Folder(s.Options), "applying.json"), state.ToJsonString());
+            await s.Restart();
+
+            var resumed = StagedRestore.Last(s.Options)!;
+            Assert.True(resumed["ok"]!.GetValue<bool>(), resumed.ToJsonString());
+            Assert.Equal("same", resumed.Str("keyPlan"));
+            Assert.True(resumed["unreadableSecrets"]!.GetValue<bool>());
+            // the log of the run says it, as a run that prepared the restore says it
+            Assert.Contains($"stored secrets do not open with the master key {keyId}", File.ReadAllText(resumed.Str("log")));
+            // and the page is told (its notice reads unreadableSecrets, whatever the key plan)
+            var admin = await s.Login("keys_admin");
+            var shown = await admin.GetJson("/api/admin/backups/restore/last");
+            Assert.True(shown["last"]!["unreadableSecrets"]!.GetValue<bool>());
         }
         finally { File.Delete(file); }
     }

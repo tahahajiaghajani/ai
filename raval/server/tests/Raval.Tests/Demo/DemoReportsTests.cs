@@ -2,9 +2,17 @@ using System.Diagnostics;
 using System.Net;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Access;
+using Raval.Core.Auth;
+using Raval.Core.Persian;
+using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Demo;
+using Raval.Modules.Documents;
+using Raval.Modules.Forms.Services;
+using Raval.Modules.Reports;
 using Raval.Tests.Infrastructure;
 using Xunit.Abstractions;
+using PdfReader = UglyToad.PdfPig.PdfDocument;
 
 namespace Raval.Tests.Demo;
 
@@ -13,7 +21,9 @@ namespace Raval.Tests.Demo;
 /// themselves: each dashboard and every report on it runs for its owner and for a reader who reads its data — every widget
 /// answers, with rows — and is listed in its workspace's «گزارش‌ها» tab; someone outside the readers neither finds nor runs
 /// any of them; a reader outside the team sees only the rows their permissions give them; the leave requests by type are
-/// the seeded records; and the example alert told pmo.head in the app, without an e-mail.
+/// the seeded records; the recruitment funnel never widens and no chart draws an empty series; the example alert told
+/// pmo.head in the app, without an e-mail; no report hangs on the day the package is built or shown; and the series that
+/// mean something wear the colours of what they mean.
 /// </summary>
 public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output) : IClassFixture<DemoFixture>
 {
@@ -85,6 +95,64 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
         Assert.DoesNotContain("manage_reports", read);
     }
 
+    // ============================================================================================ above the PMO
+    /// <summary>
+    /// Those above the project office — the IT deputy and the CEO, readers of its dashboard — read its risks and invoices and
+    /// monitor its cases: the dashboard reads for them as for the PMO head, every widget with his rows (none of them «منبع
+    /// دادهٔ گزارش پیدا نشد.», nor a case's status masked), while the contractor's Sheba stays masked for them to its last
+    /// four digits, as for everyone outside the PMO and finance.
+    /// </summary>
+    [DbFact]
+    public async Task ThePmoDashboardReadsForThoseAboveThePmoAsForItsHead()
+    {
+        var id = await DashboardId(DemoReports.Pmo.Dashboard);
+        async Task<Dictionary<string, (string Title, string Rows)>> Widgets(string person)
+        {
+            // as the widgets read the data now (a run's result is otherwise kept a minute)
+            demo.App.Services.GetRequiredService<Raval.Modules.Reports.ReportCache>().Clear();
+            var run = await (await S.As(person)).PostJson($"/api/dashboards/{id}/run", new { });
+            return run["widgets"]!.AsArray().ToDictionary(w => w!["id"]!.GetValue<string>(), w => w!["ok"]?.GetValue<bool>() == true
+                ? (w["report"]!["title"]!.GetValue<string>(), w["output"]!["result"]!["rows"]!.ToJsonString())
+                : ("?", "not run: " + w.ToJsonString()));
+        }
+        var head = await Widgets(DemoReports.Pmo.Owner);
+        Assert.Equal(DemoReports.Pmo.Reports.Count, head.Count);
+        foreach (var person in DemoPmo.Overseers)
+        {
+            var theirs = await Widgets(person);
+            foreach (var (widget, (title, rows)) in head)
+            {
+                Assert.DoesNotContain("not run", rows);
+                var their = theirs.GetValueOrDefault(widget).Rows;
+                output.WriteLine($"{person} «{title}»: {their}");
+                Assert.True(their == rows, $"{person} reads «{title}» as {their}; the PMO head as {rows}");
+            }
+        }
+
+        // every invoice, its Sheba masked — in the list they open from «فضاهای کاری» ← «مدیریت پروژه» ← «فرم‌ها و فهرست‌ها»
+        var invoices = await Db.Scalar<Guid>("select id from forms.forms where key = @key and deleted_at is null", new { key = DemoPmo.InvoiceKey });
+        var risks = await Db.Scalar<Guid>("select id from forms.forms where key = @key and deleted_at is null", new { key = DemoPmo.RiskKey });
+        var workspace = await Db.Scalar<Guid>("select id from core.workspaces where key = @key", new { key = DemoPmo.WorkspaceKey });
+        foreach (var person in DemoPmo.Overseers)
+        {
+            var client = await S.As(person);
+            var spaces = (await client.GetJson("/api/workspaces")).AsArray().Select(w => w!["id"]!.GetValue<Guid>());
+            Assert.Contains(workspace, spaces);
+            var tab = (await client.GetJson($"/api/forms?workspaceId={workspace}")).AsArray().Select(f => f!["id"]!.GetValue<Guid>()).ToList();
+            Assert.Contains(invoices, tab);
+            Assert.Contains(risks, tab);
+        }
+        var count = await Db.Scalar<long>("select count(*) from forms.records where form_id = @invoices and deleted_at is null and status <> 'draft'", new { invoices });
+        Assert.True(count > 0);
+        foreach (var person in DemoPmo.Overseers)
+        {
+            var list = await (await S.As(person)).GetJson($"/api/forms/{invoices}/records?pageSize=100");
+            var shebas = list["items"]!.AsArray().Select(i => i!["data"]!["sheba"]!.GetValue<string>()).ToList();
+            Assert.Equal(count, shebas.Count);
+            Assert.All(shebas, s => Assert.Matches("^••••[0-9]{4}$", s));
+        }
+    }
+
     // ============================================================================================ outside the readers
     [DbFact]
     public async Task SomeoneOutsideTheReadersIsRefused()
@@ -148,6 +216,39 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
             select count(*) from forms.records r join forms.forms f on f.id = r.form_id
             where f.key = @key and r.deleted_at is null and r.status <> 'draft' and (r.data->>'attendanceRegistered')::boolean
             """, new { key = DemoHr.LeaveKey }), Number(row["m1"]));
+    }
+
+    /// <summary>The recruitment funnel never widens: its stages are the steps every request goes through, in their order, and
+    /// none counts more requests than the one before it (the CEO's approval, which only some requests need, is no stage).</summary>
+    [DbFact]
+    public async Task TheRecruitmentFunnelNeverWidens()
+    {
+        var run = await (await S.As(DemoReports.Hr.Owner)).PostJson($"/api/reports/{await ReportId(DemoReports.Hr.Recruitment)}/run", new { });
+        var counts = ByGroup(run);
+        var stages = Codes(run["result"]!["stages"]);
+        output.WriteLine(string.Join(" → ", stages.Select(s => $"{s} {counts.GetValueOrDefault(s)}")));
+        Assert.Equal(DemoReports.Hr.RecruitmentStages, stages);
+        Assert.DoesNotContain(DemoHr.Recruitment.CeoApproval, counts.Keys);
+        for (var i = 1; i < stages.Count; i++)
+            Assert.True(counts[stages[i]] <= counts[stages[i - 1]], $"«{stages[i]}» counts {counts[stages[i]]}, «{stages[i - 1]}» before it {counts[stages[i - 1]]}");
+        Assert.Equal(await Db.Scalar<long>("""
+            select count(*) from bpm.instances i join bpm.processes p on p.id = i.process_id where p.key = @key
+            """, new { key = DemoHr.RecruitmentKey }), counts[DemoHr.Recruitment.HrReview]);
+    }
+
+    /// <summary>No series of the HR dashboard's charts is drawn empty: the daily leave requests by month have a series for each
+    /// type there is, and only those.</summary>
+    [DbFact]
+    public async Task TheLeaveByMonthHasASeriesForEachTypeThereIs()
+    {
+        var run = await (await S.As(DemoReports.Hr.Owner)).PostJson($"/api/reports/{await ReportId(DemoReports.Hr.LeaveByMonth)}/run", new { });
+        var empty = EmptySeries(run["result"]!);
+        Assert.True(empty.Count == 0, $"«{DemoReports.Hr.LeaveByMonth}» draws empty series: {string.Join("، ", empty)}");
+        var types = await Db.Query<string>("""
+            select distinct r.data->>'leaveType' from forms.records r join forms.forms f on f.id = r.form_id
+            where f.key = @key and r.deleted_at is null and r.status <> 'draft' and r.data->>'leaveType' <> 'hourly'
+            """, new { key = DemoHr.LeaveKey });
+        Assert.Equal(types.Order(), run["result"]!["rows"]!.AsArray().Select(r => r!["d1"]!.ToString()).Distinct().Order());
     }
 
     [DbFact]
@@ -219,6 +320,154 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
         Assert.Equal(before, await Counts());
     }
 
+    // ============================================================================================ the day it is built and shown
+    /// <summary>
+    /// No tile, chart or alert of the demo hangs on the day the package is built or shown: seeded on 2 Farvardin by the
+    /// engine's clock (its approved invoices are then dated in Esfand, the year before) and shown that day and half a year
+    /// later, every report — the alert's too — draws what it draws with its period left out, and the approved invoices' tile
+    /// counts every invoice whose voucher is registered.
+    /// </summary>
+    [DbFact]
+    public async Task NoReportHangsOnTheDayThePackageIsBuiltOrShown()
+    {
+        var app = new TestApp();
+        await app.InitializeAsync();
+        try
+        {
+            // 2 Farvardin of the coming year, 10:00 in Tehran: ahead of the machine's clock, so nothing the engine plans
+            // (a step's deadline) comes due while the demo is built
+            var year = Jalali.Parts(DateTime.UtcNow).Year + 1;
+            var built = Jalali.FromTehran(Jalali.ToGregorian(year, 1, 2).AddHours(10));
+            var sp = app.Services;
+            sp.GetRequiredService<ProcessClock>().Frozen = built;
+            await DemoSeeder.Run(sp, new DemoSeedOptions(), CancellationToken.None);
+            var db = app.Database.Db;
+
+            var approved = (await db.Query<string>("""
+                select r.data->>'invoiceDate' from forms.records r join forms.forms f on f.id = r.form_id
+                where f.key = @key and r.deleted_at is null and r.status <> 'draft' and coalesce(r.data->>'voucherNumber', '') <> ''
+                """, new { key = DemoPmo.InvoiceKey })).ToList();
+            Assert.Contains(approved, date => Jalali.ToJalali(DateTime.Parse(date, System.Globalization.CultureInfo.InvariantCulture)).Year < year);
+
+            var reports = await db.Query<(Guid Id, string Title, string Spec, Guid Owner)>(
+                "select id, title, spec::text, created_by from rpt.reports where deleted_at is null order by title, id");
+            Assert.Equal(DemoReports.Hr.Reports.Concat(DemoReports.Pmo.Reports).Concat(DemoReports.Edms.Reports).Order(StringComparer.Ordinal),
+                reports.Select(r => r.Title).Order(StringComparer.Ordinal));
+            var alerted = await db.Query<Guid>("select report_id from rpt.alerts");
+            Assert.NotEmpty(alerted);
+            Assert.All(alerted, id => Assert.Contains(id, reports.Select(r => r.Id)));
+
+            var engine = sp.GetRequiredService<ReportEngine>();
+            foreach (var shown in new[] { built, built.AddDays(183) })
+                foreach (var (_, title, text, owner) in reports)
+                {
+                    var spec = QuerySpec.From(JsonNode.Parse(text))!;
+                    var whole = spec.Clone();
+                    whole.TimeRange = null;
+                    var person = await db.Query<(string Username, string DisplayName, Guid? OrgUnitId, bool IsSystemAdmin)>(
+                        "select username::text, display_name, org_unit_id, is_system_admin from iam.users where id = @owner", new { owner });
+                    var (username, name, unit, admin) = person.Single();
+                    ScopeContext Shown() => new(UserContext.For(new SessionUser(owner, username, name, unit, admin, true, false, "test")),
+                        sp.GetRequiredService<AccessService>(), db)
+                    {
+                        Documents = sp.GetRequiredService<DocAccess>(), Records = sp.GetRequiredService<RecordSecurity>(), NowUtc = shown,
+                    };
+                    var result = await engine.Run(Shown(), spec);
+                    var drawn = Drawn(result);
+                    var all = Drawn(await engine.Run(Shown(), whole));
+                    output.WriteLine($"{Jalali.Format(shown)} «{title}»: {drawn.Count} of {all.Count} rows drawn");
+                    Assert.True(all.SequenceEqual(drawn), $"«{title}» shown on {Jalali.Format(shown)} draws {drawn.Count} of its {all.Count} rows: "
+                        + string.Join(" | ", all.Except(drawn)));
+                    if (title == DemoReports.Pmo.ApprovedInvoices)
+                        Assert.Equal(approved.Count, (long)(ReportEngine.Num(result.Rows.Single()["m1"]) ?? 0));
+                }
+        }
+        finally
+        {
+            await app.DisposeAsync();
+        }
+    }
+
+    // ============================================================================================ colours
+    /// <summary>
+    /// The series and values that mean something wear the colour of what they mean: the risks' levels (critical an error, high a
+    /// warning, the calmer two calm), the contractors' invoices (paid done, under way calm, rejected an error), the projects by
+    /// their status, the letters by their case's and the documents published — each colour given to a measure that says so and
+    /// to a value the report groups by; the risks' file draws the levels in them, not in the palette's slots.
+    /// </summary>
+    [DbFact]
+    public async Task TheSeriesThatMeanSomethingWearTheColoursOfWhatTheyMean()
+    {
+        var pmo = await S.As(DemoReports.Pmo.Owner);
+        async Task<JsonNode> Saved(HttpClient client, string title) => await client.GetJson($"/api/reports/{await ReportId(title)}");
+        static List<string> Labels(JsonNode report) => [.. report["spec"]!["measures"]!.AsArray().Select(m => m!["label"]!.GetValue<string>())];
+        static Dictionary<string, string> Tokens(JsonNode? map) =>
+            map?.AsObject().ToDictionary(x => x.Key, x => x.Value!.GetValue<string>()) ?? [];
+
+        var risks = await Saved(pmo, DemoReports.Pmo.RisksByCategory);
+        Assert.Equal(["بحرانی", "بالا", "متوسط", "کم"], Labels(risks));
+        Assert.Equal(new() { ["m0"] = "error", ["m1"] = "warning", ["m2"] = "info", ["m3"] = "neutral" }, Tokens(risks["visual"]!["colors"]));
+        var invoices = await Saved(pmo, DemoReports.Pmo.InvoicesByContractor);
+        Assert.Equal(["پرداخت‌شده", "در جریان", "ردشده"], Labels(invoices));
+        Assert.Equal(new() { ["m0"] = "success", ["m1"] = "info", ["m2"] = "error" }, Tokens(invoices["visual"]!["colors"]));
+
+        // a value's colour is of a value the report groups by: the projects' statuses, the letters' case statuses; a run gives
+        // those of the values it draws
+        var projectColors = await StoredValueColors(DemoReports.Pmo.ProjectsByStatus);
+        Assert.Equal(new()
+        {
+            [DemoPmo.Projects.Proposed] = "neutral", [DemoPmo.Projects.Active] = "info", [DemoPmo.Projects.OnHold] = "warning", [DemoPmo.Projects.Closed] = "success",
+        }, projectColors);
+        var projects = await pmo.PostJson($"/api/reports/{await ReportId(DemoReports.Pmo.ProjectsByStatus)}/run", new { });
+        var statuses = ByGroup(projects).Keys;
+        Assert.Contains(DemoPmo.Projects.Active, statuses);
+        Assert.Subset(projectColors.Keys.ToHashSet(), statuses.ToHashSet());
+        Assert.Equal(statuses.Order(), Tokens(projects["extra"]!["visual"]!["categoryColors"]).Keys.Order());
+
+        var edms = await S.As(DemoReports.Edms.Owner);
+        var caseColors = await StoredValueColors(DemoReports.Edms.LettersByUnit);
+        Assert.Equal(new() { ["active"] = "info", ["suspended"] = "warning", ["completed"] = "success", ["cancelled"] = "neutral", ["failed"] = "error" }, caseColors);
+        var run = await edms.PostJson($"/api/reports/{await ReportId(DemoReports.Edms.LettersByUnit)}/run", new { });
+        var drawn = run["result"]!["rows"]!.AsArray().Select(r => r!["d1"]?.ToString()).OfType<string>().ToHashSet();
+        Assert.Contains("active", drawn);
+        Assert.Subset(caseColors.Keys.ToHashSet(), drawn);
+        Assert.Equal(drawn.Order(), Tokens(run["extra"]!["visual"]!["categoryColors"]).Keys.Order());
+        var approvals = await Saved(edms, DemoReports.Edms.ApprovalsByType);
+        Assert.Equal("منتشرشده", Labels(approvals)[1]);
+        Assert.Equal(new() { ["m1"] = "success" }, Tokens(approvals["visual"]!["colors"]));
+
+        // the dashboard's widget carries them, and the risks' file draws the levels in them, none in the palette's first slots
+        var dashboard = await pmo.PostJson($"/api/dashboards/{await DashboardId(DemoReports.Pmo.Dashboard)}/run", new { });
+        var widget = dashboard["widgets"]!.AsArray().First(w => w!["report"]?["title"]?.GetValue<string>() == DemoReports.Pmo.RisksByCategory)!;
+        Assert.Equal("error", widget["report"]!["visual"]!["colors"]!["m0"]!.GetValue<string>());
+        var file = await pmo.GetAsync($"/api/reports/{await ReportId(DemoReports.Pmo.RisksByCategory)}/pdf");
+        Assert.Equal(HttpStatusCode.OK, file.StatusCode);
+        using var pdf = PdfReader.Open(await file.Content.ReadAsByteArrayAsync());
+        int Filled(string hex) => pdf.GetPages().Sum(page => PdfText.Filled(page, hex).Count);
+        foreach (var token in new[] { "#dc3c3d", "#fbb315", "#1b64be", "#8c8c8c" }) Assert.True(Filled(token) > 0, $"no fill of {token}");
+        foreach (var slot in new[] { "#257de0", "#f47230", "#00b894", "#f2a600" }) Assert.Equal(0, Filled(slot));
+    }
+
+    /// <summary>
+    /// The HR dashboard's two charts of the types of leave give each type the same colour — chosen for the type, not the slot
+    /// each chart happens to give it (the donut's third slot, the stacked chart's second: «استعلاجی» green beside orange).
+    /// </summary>
+    [DbFact]
+    public async Task EachTypeOfLeaveWearsOneColourOnTheHrDashboard()
+    {
+        var hr = await S.As(DemoReports.Hr.Owner);
+        var byType = await StoredValueColors(DemoReports.Hr.LeaveByType);
+        Assert.Equal(byType, await StoredValueColors(DemoReports.Hr.LeaveByMonth));
+        Assert.Equal(byType.Count, byType.Values.Distinct().Count());
+
+        // every type the two charts draw has its colour
+        var drawn = ByGroup(await hr.PostJson($"/api/reports/{await ReportId(DemoReports.Hr.LeaveByType)}/run", new { })).Keys.ToHashSet();
+        var byMonth = await hr.PostJson($"/api/reports/{await ReportId(DemoReports.Hr.LeaveByMonth)}/run", new { });
+        drawn.UnionWith(byMonth["result"]!["rows"]!.AsArray().Select(r => r!["d1"]?.ToString()).OfType<string>());
+        Assert.True(drawn.Count >= 3, $"leave types drawn: {string.Join(", ", drawn)}");
+        Assert.Subset(byType.Keys.ToHashSet(), drawn);
+    }
+
     // ============================================================================================ helpers
     /// <summary>The leave requests per type of the seeded records — of one person's own, or all.</summary>
     private async Task<Dictionary<string, long>> LeaveTypes(string? ownedBy) =>
@@ -230,6 +479,27 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
             """, new { key = DemoHr.LeaveKey, owner = ownedBy })).ToDictionary(x => x.Type, x => x.Count);
 
     /// <summary>A one-grouping report's first measure by its groups' values.</summary>
+    /// <summary>The rows a chart of the result draws (those with a value), each as its JSON, in one order.</summary>
+    private static List<string> Drawn(QueryResult result) =>
+    [
+        .. result.Rows.Where(row => result.Measures.Any(m => (ReportEngine.Num(row[m.Key]) ?? 0) != 0))
+            .Select(row => row.ToJsonString()).Order(StringComparer.Ordinal),
+    ];
+
+    /// <summary>The series a chart of the result would draw with nothing in them: with two groupings each value of the second
+    /// (one measure), with one each measure.</summary>
+    private static List<string> EmptySeries(JsonNode result)
+    {
+        var columns = result["columns"]!.AsArray();
+        var dims = columns.Where(c => c!["role"]!.ToString() == "dimension").Select(c => c!["key"]!.ToString()).ToList();
+        var measures = columns.Where(c => c!["role"]!.ToString() == "measure").ToList();
+        var rows = result["rows"]!.AsArray();
+        if (dims.Count >= 2)
+            return [.. rows.GroupBy(r => r![dims[1] + "Label"]?.ToString() ?? r![dims[1]]?.ToString() ?? "")
+                .Where(g => g.Sum(r => Number(r![measures[0]!["key"]!.ToString()])) == 0).Select(g => g.Key)];
+        return [.. measures.Where(m => rows.All(r => Number(r![m!["key"]!.ToString()]) == 0)).Select(m => m!["label"]!.ToString())];
+    }
+
     private static Dictionary<string, long> ByGroup(JsonNode run) =>
         run["result"]!["rows"]!.AsArray().ToDictionary(r => r!["d0"]!.ToString(), r => Number(r!["m0"]));
 
@@ -244,6 +514,12 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
     private async Task<Guid> DashboardId(string title) =>
         await Db.Scalar<Guid?>("select id from rpt.dashboards where title = @title and deleted_at is null", new { title })
         ?? throw new Xunit.Sdk.XunitException($"no dashboard «{title}»");
+
+    /// <summary>The colours a saved report gives values, as saved: a viewer gets with a run those of the values their result
+    /// shows them (Visuals.ForResult), and a report's description none.</summary>
+    private async Task<Dictionary<string, string>> StoredValueColors(string title) =>
+        JsonNode.Parse(await Db.Scalar<string>("select coalesce(visual->'categoryColors', '{}')::text from rpt.reports where id = @id", new { id = await ReportId(title) }) ?? "{}")!
+            .AsObject().ToDictionary(x => x.Key, x => x.Value!.GetValue<string>());
 
     private async Task<Guid> ReportId(string title) =>
         await Db.Scalar<Guid?>("select id from rpt.reports where title = @title and deleted_at is null", new { title })

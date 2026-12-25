@@ -143,7 +143,7 @@ export function ActionLogView({ actions }: { actions: ActionLog[] }) {
 }
 
 function Preview({ type, preview: p }: { type: string; preview: Record<string, any> }) {
-  const box = { marginTop: 6, padding: "6px 10px", background: "rgba(0,0,0,0.03)", borderRadius: 6 } as const;
+  const box = { marginTop: 6, padding: "6px 10px", background: "var(--ant-color-fill-tertiary, rgba(0,0,0,0.04))", borderRadius: 6 } as const;
   switch (type) {
     case "setField":
       return <div style={box}>«{p.label}»: <Typography.Text delete type="secondary">{p.before || "خالی"}</Typography.Text> ← <strong>{p.after || "خالی"}</strong></div>;

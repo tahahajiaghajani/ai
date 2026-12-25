@@ -7,19 +7,25 @@ using Raval.Core.Data;
 using Raval.Core.Seed;
 using Raval.Core.Settings;
 using Raval.Modules.Identity;
+using Raval.Modules.Reports;
 
 namespace Raval.Modules.Demo;
 
 /// <summary>
 /// The seeder core (docs/spec/DEMO.md §4.1): refuses a database that already has demo accounts, builds the directory
 /// (§4.3) and the settings (§4.2) through the identity and settings services, then runs every <see cref="IDemoWorkspace"/>
-/// by <see cref="IDemoWorkspace.Order"/> — all Seed, then all SeedCases — and writes the people's demo hints.
+/// by <see cref="IDemoWorkspace.Order"/> — all Seed, then all SeedCases on the demo's clock (<see cref="DemoContext.At"/>; their
+/// times are given in <see cref="DemoTimes"/> once all are seeded) — and writes the people's demo hints.
 /// SQL only where no service exists: the demo flag (iam.users.demo has no API, by design).
 /// </summary>
 public static partial class DemoSeeder
 {
     /// <summary>The notice of demo mode (§4.2): the banner prints «نسخهٔ نمایشی» itself and this after it.</summary>
     public const string Notice = "همهٔ نام‌ها و داده‌ها ساختگی‌اند.";
+
+    /// <summary>How long the demo keeps a report's result (§4.2): seconds, not the minute of an installation, so a case moved on
+    /// in the presentation is in the dashboard's next run.</summary>
+    public const int ReportCacheSeconds = 5;
 
     /// <summary>The workspaces of the demo in the order they are seeded (every <see cref="IDemoWorkspace"/> in the assembly).</summary>
     public static IReadOnlyList<IDemoWorkspace> Workspaces() =>
@@ -44,7 +50,20 @@ public static partial class DemoSeeder
         var workspaces = Workspaces();
         foreach (var w in workspaces) await w.Seed(ctx, ct);
         if (options.SampleCases)
-            foreach (var w in workspaces) await w.SeedCases(ctx, ct);
+        {
+            // each workspace's cases on the demo's clock (DemoContext.At): the next starts on the real one again
+            await ctx.StartClock(ct);
+            try
+            {
+                foreach (var w in workspaces)
+                {
+                    await w.SeedCases(ctx, ct);
+                    await ctx.Present(ct);
+                }
+            }
+            finally { ctx.ReleaseClock(); }
+            await DemoTimes.Apply(ctx, ct);
+        }
         await WriteHints(ctx, ct);
         return new DemoSeedResult(ctx.Users, ctx.Workspaces, ctx.Forms, ctx.Processes, ctx.Cases, ctx.Records, ctx.Documents, ctx.Notes);
     }
@@ -142,6 +161,7 @@ public static partial class DemoSeeder
             s.SessionMaxHours = Math.Max(s.SessionMaxHours, 8);
             s.SessionIdleMinutes = Math.Max(s.SessionIdleMinutes, 8 * 60);
         }, ct);
+        await Save<ReportSettings>(ctx, "reports", s => s.CacheSeconds = Math.Min(s.CacheSeconds, ReportCacheSeconds), ct);
     }
 
     /// <summary>Saves a section as the administrator and audits it in the same transaction, as the settings page does.</summary>

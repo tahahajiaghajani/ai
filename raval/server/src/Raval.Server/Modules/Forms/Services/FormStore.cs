@@ -292,6 +292,8 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
             await audit.Write(who, "form.updated", "form", id.ToString(),
                 new { key = newKey ?? form.Key, title = input.Title, draft = input.Schema is not null, rev }, form.WorkspaceId, tx, ct);
         }, ct);
+        // a published form's dataset is called by its title
+        if (form.CurrentVersion is not null && input.Title is { } named && named.Trim() != form.Title) Changed(id);
         return rev;
     }
 
@@ -346,7 +348,14 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
             await audit.Write(who, "form.published", "form", id.ToString(), new { key = form.Key, version, note, resolvedAtRealigned = realigned },
                 form.WorkspaceId, tx, ct);
         }, ct);
+        Changed(id);
         return version;
+    }
+
+    /// <summary>Tells what keeps the published forms it read (<see cref="IFormChanges"/>: the report catalogue) that this one changed.</summary>
+    private void Changed(Guid id)
+    {
+        foreach (var listener in services.GetServices<IFormChanges>()) listener.Changed(id);
     }
 
     /// <summary>Copies a published version into the draft (the designer then publishes it as a new version).</summary>
@@ -381,6 +390,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
             await c.ExecuteAsync(tx.Cmd("update forms.forms set deleted_at = now(), status = 'archived', updated_at = now() where id = @id", new { id }, ct));
             await audit.Write(who, "form.deleted", "form", id.ToString(), new { key = form.Key, title = form.Title }, form.WorkspaceId, tx, ct);
         }, ct);
+        Changed(id);
     }
 
     /// <summary>Forms the person may see (BrowseStructure), with their permission codes. Forms of archived workspaces are
@@ -413,5 +423,14 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         f.CreatedAt, f.UpdatedAt, permissions = Raval.Core.Access.Perms.Codes(p),
         // read-only until the workspace is restored (RequireWritable)
         workspaceArchived = f.WorkspaceArchivedAt is not null,
+        canSubmit = Submittable(f, p),
     };
+
+    /// <summary>Whether the person adds records on the form's own page («ثبت»), as its fill page decides (by-key's canSubmit):
+    /// AddItems on a published form of a workspace in use — but not on a case form, whose records come only through its process
+    /// (itemLevel.edit «none»), unless they design it. AddItems alone (the «submit» level of a process's starters) is no
+    /// «ثبت» there.</summary>
+    public static bool Submittable(FormRow f, Perm p) =>
+        f.CurrentVersion is not null && f.WorkspaceArchivedAt is null && p.Has(Perm.AddItems)
+        && (f.LiveSettings.ItemEdit != "none" || p.Has(Perm.ManageLists));
 }

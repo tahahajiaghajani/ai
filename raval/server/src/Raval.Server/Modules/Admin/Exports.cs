@@ -42,7 +42,7 @@ internal static class PackageRights
 /// from its row (<c>GET /api/admin/backups/{id}/download</c>, audited <c>backup.downloaded</c>). Old exports go as old
 /// dumps do (<see cref="BackupService.Prune"/>), the newest always stays.
 /// </summary>
-public sealed class ExportService(Db db, RavalOptions options, SettingsService settings, AuditService audit, BackupService backups,
+public sealed partial class ExportService(Db db, RavalOptions options, SettingsService settings, AuditService audit, BackupService backups,
     IServiceScopeFactory scopes, ILogger<ExportService> log)
 {
     public const string Kind = "export";
@@ -132,18 +132,40 @@ public sealed class ExportService(Db db, RavalOptions options, SettingsService s
             AuditService audit, CancellationToken ct) =>
         {
             var u = await PackageRights.Demand(who, access, ct);
-            var b = await db.One<(Guid Id, string Kind, string Status, string? Directory, string? FileName)>(
-                "select id, kind, status, directory, file_name from core.backups where id = @id", new { id }, ct);
+            var b = await db.One<(Guid Id, string Kind, string Status, string? Directory, string? FileName, long? SizeBytes)>(
+                "select id, kind, status, directory, file_name, size_bytes from core.backups where id = @id", new { id }, ct);
             if (b.Id == Guid.Empty || b.Kind != Kind) throw ApiException.NotFound("این خروجی پیدا نشد.");
             if (b.Status != "ok") throw ApiException.Conflict("این خروجی آماده نیست.");
-            var path = Path.Combine(b.Directory ?? "", b.FileName ?? "");
-            if (b.FileName is null || !File.Exists(path)) throw ApiException.NotFound("فایل این خروجی دیگر در سرور نیست.");
+            // the row's folder and name are the database's, which a restored package wrote: only an export file this server
+            // could have written (its name) of the size the row recorded is served — never another file of the server, nor
+            // another export whose name and size the row only guessed
+            if (Served(b.Directory, b.FileName, b.SizeBytes) is not { } path) throw ApiException.NotFound("فایل این خروجی دیگر در سرور نیست.");
             var size = new FileInfo(path).Length;
+            var name = Path.GetFileName(path);
             // decided by what is sent, once the range, If-Range and the preconditions have been applied to the response
-            http.Response.OnStarting(() => AuditDownload(http, u, who, audit, db, id, b.FileName, size));
-            return TypedResults.PhysicalFile(path, "application/octet-stream", b.FileName, enableRangeProcessing: true);
+            http.Response.OnStarting(() => AuditDownload(http, u, who, audit, db, id, name, size));
+            return TypedResults.PhysicalFile(path, "application/octet-stream", name, enableRangeProcessing: true);
         }).RequireRateLimiting(HeavyWork.Files);
     }
+
+    /// <summary>The file of an export row to serve, or null: a name <see cref="FileName"/> writes (nothing but the name),
+    /// there now with the size the row recorded when it was written. The folder is the one the export was written to: in
+    /// full, or relative to the server's working folder as the job wrote it for a data folder given relative
+    /// (<c>dev-init --data-dir ./data</c>) — the name and the size, not the folder, keep the row to an export.</summary>
+    internal static string? Served(string? directory, string? fileName, long? size)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || fileName is null || size is null || !ExportName().IsMatch(fileName)) return null;
+        try
+        {
+            var path = Path.GetFullPath(Path.Combine(directory, fileName));
+            var file = new FileInfo(path);
+            return file.Exists && file.Length == size ? path : null;
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or NotSupportedException) { return null; } // no path at all
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"\Araval-export-[0-9]{8}-[0-9]{6}\.ravbak\z")]
+    private static partial System.Text.RegularExpressions.Regex ExportName();
 
     /// <summary>How long a part after the first byte counts as the rest of a download already audited.</summary>
     internal static readonly TimeSpan ResumeWindow = TimeSpan.FromDays(1);

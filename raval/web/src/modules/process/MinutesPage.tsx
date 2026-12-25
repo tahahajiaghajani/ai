@@ -10,11 +10,10 @@ import { faNum } from "@/lib/persian";
 import type { CommitteeMinutes } from "./api";
 import { CaseNumber } from "./shared";
 
-const cell: React.CSSProperties = { border: "1px solid #d9d9d9", padding: "6px 10px", verticalAlign: "top", textAlign: "start" };
-const head: React.CSSProperties = { ...cell, background: "#fafafa", fontWeight: 600 };
-
 export function MinutesPage() {
   const { token } = theme.useToken();
+  const cell: React.CSSProperties = { border: `1px solid ${token.colorBorder}`, padding: "6px 10px", verticalAlign: "top", textAlign: "start" };
+  const head: React.CSSProperties = { ...cell, background: token.colorFillQuaternary, fontWeight: 600 };
   const { id, mid } = useParams();
   const nav = useNavigate();
   const q = useQuery({ queryKey: ["minutes", id, mid], queryFn: () => api.get<CommitteeMinutes>(`/instances/${id}/minutes/${mid}`) });
@@ -32,7 +31,7 @@ export function MinutesPage() {
     ["تاریخ تصمیم", formatJalali(m.decidedAt, true)],
   ];
   return (
-    <div className="page print-page" style={{ maxWidth: 900, margin: "0 auto", background: "#fff" }}>
+    <div className="page print-page" style={{ maxWidth: 900, margin: "0 auto", background: token.colorBgContainer }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", borderBottom: `2px solid ${token.colorPrimary}`, paddingBottom: 8, marginBottom: 16 }}>
         <div>
           <div style={{ fontWeight: 700, fontSize: 18 }}>صورتجلسهٔ {m.title}</div>
@@ -77,7 +76,7 @@ export function MinutesPage() {
           ))}
         </tbody>
       </table>
-      <div style={{ border: "1px solid #d9d9d9", padding: "10px 12px", marginBottom: 16 }}>
+      <div style={{ border: `1px solid ${token.colorBorder}`, padding: "10px 12px", marginBottom: 16 }}>
         <b>تصمیم کمیته: </b>
         <Tag color={m.approved ? "green" : "red"}>{m.approved ? r.approveLabel ?? "تصویب" : r.rejectLabel ?? "رد"}</Tag>
         <span>{m.reason}</span>

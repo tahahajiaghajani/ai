@@ -190,6 +190,171 @@ public class ReportPdfTests
         Assert.Contains("تأیید  ۳۳۳  (۳۳٫۳٪)", page.Text);
     }
 
+    // ---- the colours a report's visual gives (ChartColors): the web's charts/options.ts draws them alike
+
+    private const string Error = "#dc3c3d", Warning = "#fbb315", Success = "#0aac23", Info = "#1b64be";
+
+    private static ExportSheet Coloured(QueryResult r, string chart, string visual) =>
+        new("نمودار", r, null, null, chart, ChartColors.Of(Visuals.Clean(JsonNode.Parse(visual))));
+
+    /// <summary>A measure's series wears the colour its visual gives it — its bars, its line and its square in the legend —;
+    /// another keeps the palette's slot it has without one.</summary>
+    [Fact]
+    public void A_measures_series_wears_the_colour_its_visual_gives()
+    {
+        var r = new QueryResult
+        {
+            Dataset = "form:risks", DatasetLabel = "ریسک‌ها",
+            Columns = [Dim("d0", "دسته"), Measure("m0", "بحرانی"), Measure("m1", "بالا"), Measure("m2", "متوسط")],
+            Rows = [.. Branches.Take(4).Select((b, i) => Row(("d0", b), ("d0Label", b), ("m0", i + 1), ("m1", 2 * i + 1), ("m2", 3)))],
+            Totals = Row(("m0", 10), ("m1", 16), ("m2", 12)),
+        };
+        foreach (var chart in new[] { "stacked", "bar", "hbar" })
+        {
+            using var pdf = PdfReader.Open(Pdf("ریسک‌ها", Coloured(r, chart, """{"colors":{"m0":"error","m1":"warning"}}""")));
+            var page = pdf.GetPage(1);
+            // a piece for each of the four categories and the square in the legend
+            Assert.Equal(5, PdfText.Filled(page, Error).Count);
+            Assert.Equal(5, PdfText.Filled(page, Warning).Count);
+            // the third keeps the palette's third; the first two slots are nobody's
+            Assert.Equal(5, PdfText.Filled(page, "#00b894").Count);
+            Assert.Empty(PdfText.Filled(page, Blue));
+            Assert.Empty(PdfText.Filled(page, "#f47230"));
+        }
+        using (var pdf = PdfReader.Open(Pdf("ریسک‌ها", Coloured(r, "line", """{"colors":{"m0":"error"}}"""))))
+        {
+            var page = pdf.GetPage(1);
+            Assert.True(PdfText.Stroked(page, Error) >= 1);
+            Assert.Equal(0, PdfText.Stroked(page, Blue));
+            Assert.True(PdfText.Stroked(page, "#f47230") >= 1);
+        }
+    }
+
+    /// <summary>The bars of a result of one measure each wear the colour its visual gives their category, the rest the series'
+    /// own; beside the previous period's, or of a result of more measures (even where the chart draws one of them), and on a
+    /// line, a series keeps one colour.</summary>
+    [Fact]
+    public void A_single_series_bars_wear_their_categories_colours()
+    {
+        const string visual = """{"colors":{"m0":"info"},"categoryColors":{"تهران":"error","اهواز":"warning"}}""";
+        foreach (var chart in new[] { "bar", "hbar" })
+        {
+            using var pdf = PdfReader.Open(Pdf("شعبه‌ها", Coloured(ByBranch(), chart, visual)));
+            var page = pdf.GetPage(1);
+            Assert.Single(PdfText.Filled(page, Error));
+            Assert.Single(PdfText.Filled(page, Warning));
+            Assert.Equal(Branches.Length - 2, PdfText.Filled(page, Info).Count);
+            Assert.Empty(PdfText.Filled(page, Blue));
+        }
+        // compared with the previous period, a bar's colour is its series' (beside the grey of the previous one)
+        var compared = ByBranch();
+        foreach (var row in compared.Rows) row["m0Prev"] = 5;
+        compared.ComparePeriod = new PeriodInfo(Nowruz.AddDays(-60), Nowruz.AddDays(-30), "۳۰ روز قبل");
+        using (var pdf = PdfReader.Open(Pdf("شعبه‌ها", Coloured(compared, "bar", visual))))
+        {
+            var page = pdf.GetPage(1);
+            Assert.Empty(PdfText.Filled(page, Error));
+            Assert.Equal(Branches.Length + 1, PdfText.Filled(page, Info).Count);
+        }
+        // of two measures of two units the file draws the first alone, its bars in its colour (the screen draws both)
+        var amounts = ByBranch();
+        amounts.Columns.Add(Measure("m1", "مجموع مبلغ", "currency", "sum"));
+        foreach (var row in amounts.Rows) row["m1"] = 1e9;
+        using (var pdf = PdfReader.Open(Pdf("شعبه‌ها", Coloured(amounts, "bar", visual))))
+        {
+            var page = pdf.GetPage(1);
+            Assert.Empty(PdfText.Filled(page, Error));
+            Assert.Empty(PdfText.Filled(page, Warning));
+            Assert.Equal(Branches.Length, PdfText.Filled(page, Info).Count);
+        }
+        using (var pdf = PdfReader.Open(Pdf("شعبه‌ها", Coloured(ByBranch(), "line", visual))))
+        {
+            var page = pdf.GetPage(1);
+            Assert.True(PdfText.Shapes(page, Info) >= Branches.Length);
+            Assert.Equal(0, PdfText.Shapes(page, Error));
+        }
+    }
+
+    /// <summary>Of two groupings, a series of the second wears the colour its visual gives its value — the raw value, whatever
+    /// the label says —, a value without one its slot; «سایر» stays grey.</summary>
+    [Fact]
+    public void A_second_groupings_series_wears_the_colour_of_its_value()
+    {
+        (string Raw, string Label)[] statuses = [("approved", "تأیید شده"), ("pending", "در انتظار"), ("rejected", "رد شده")];
+        var r = new QueryResult
+        {
+            Dataset = "form:loan", DatasetLabel = "درخواست وام",
+            Columns = [Dim("d0", "شعبه"), Dim("d1", "نتیجه"), Measure("m0", "تعداد")],
+            Rows = [.. Branches.Take(3).SelectMany((b, i) => statuses.Select((s, j) => Row(("d0", b), ("d0Label", b), ("d1", s.Raw), ("d1Label", s.Label), ("m0", 10 * (i + 1) + j))))],
+            Totals = Row(("m0", 189)),
+        };
+        using var pdf = PdfReader.Open(Pdf("نتیجه‌ها", Coloured(r, "stacked", """{"categoryColors":{"approved":"success","rejected":"error","تأیید شده":"info"}}""")));
+        var page = pdf.GetPage(1);
+        // one piece in each of the three bars and the square in the legend
+        Assert.Equal(4, PdfText.Filled(page, Success).Count);
+        Assert.Equal(4, PdfText.Filled(page, Error).Count);
+        // «در انتظار» is the second largest: the palette's second slot; the label names no colour
+        Assert.Equal(4, PdfText.Filled(page, "#f47230").Count);
+        Assert.Empty(PdfText.Filled(page, Blue));
+        Assert.Empty(PdfText.Filled(page, Info));
+    }
+
+    /// <summary>A part of a pie or a donut wears the colour its visual gives its value, its square in the legend too.</summary>
+    [Theory]
+    [InlineData("pie")]
+    [InlineData("donut")]
+    public void A_values_part_wears_the_colour_its_visual_gives(string chart)
+    {
+        (string Raw, string Label, int Count)[] statuses = [("active", "در حال اجرا", 12), ("onHold", "متوقف", 3), ("closed", "بسته شده", 7), ("proposed", "پیشنهادی", 5)];
+        var r = new QueryResult
+        {
+            Dataset = "form:projects", DatasetLabel = "پروژه‌ها",
+            Columns = [Dim("d0", "وضعیت"), Measure("m0", "تعداد")],
+            Rows = [.. statuses.Select(s => Row(("d0", s.Raw), ("d0Label", s.Label), ("m0", s.Count)))],
+            Totals = Row(("m0", 27)),
+        };
+        using var pdf = PdfReader.Open(Pdf("پروژه‌ها", Coloured(r, chart, """{"categoryColors":{"active":"info","onHold":"warning","closed":"success"}}""")));
+        var page = pdf.GetPage(1);
+        // its part and its square in the legend
+        Assert.Equal(2, PdfText.Shapes(page, Info));
+        Assert.Equal(2, PdfText.Shapes(page, Warning));
+        Assert.Equal(2, PdfText.Shapes(page, Success));
+        Assert.Single(PdfText.Filled(page, Info));
+        // the fourth keeps the palette's fourth slot; the first is nobody's
+        Assert.Equal(2, PdfText.Shapes(page, "#f2a600"));
+        Assert.Equal(0, PdfText.Shapes(page, Blue));
+        Assert.Contains("متوقف: ۳ (۱۱٫۱٪)", page.Text);
+    }
+
+    /// <summary>A funnel's stage wears the colour its visual gives its value, its text white or the ink, as reads on it; the
+    /// other stages keep the blues of their places.</summary>
+    [Fact]
+    public void A_funnels_stage_wears_the_colour_of_its_value_with_text_that_reads_on_it()
+    {
+        string[] stages = ["ثبت", "بررسی", "تأیید", "پرداخت"];
+        var r = new QueryResult
+        {
+            Dataset = "instances", DatasetLabel = "پرونده‌ها",
+            Columns = [Dim("d0", "مرحله"), Measure("m0", "تعداد")],
+            Rows = [.. stages.Select((s, i) => Row(("d0", $"s{i}"), ("d0Label", s), ("m0", 1000 / (i + 1))))],
+            Totals = Row(("m0", 2083)),
+        };
+        using var pdf = PdfReader.Open(Pdf("پرونده‌ها", Coloured(r, "funnel", """{"categoryColors":{"s2":"warning","s3":"error"}}""")));
+        var page = pdf.GetPage(1);
+        Assert.Single(PdfText.Filled(page, Warning));
+        Assert.Single(PdfText.Filled(page, Error));
+        Assert.Single(PdfText.Filled(page, FirstStage));
+        Assert.Single(PdfText.Filled(page, "#0f4a96"));
+        // the third place's blue is the heading's mark alone (no stage of the funnel's height)
+        Assert.DoesNotContain(PdfText.Filled(page, "#1757ac"), b => b.Height > 20);
+        // white on the blues and on error's red, the ink on warning's amber
+        var white = PdfText.Written(page, "#ffffff");
+        Assert.Contains("ثبت", white);
+        Assert.Contains("پرداخت", white);
+        Assert.DoesNotContain("تأیید", white);
+        Assert.Contains("تأیید  ۳۳۳  (۳۳٫۳٪)", PdfText.Written(page, "#1f2937"));
+    }
+
     [Fact]
     public void A_single_value_is_its_tiles_with_the_change_and_no_table()
     {

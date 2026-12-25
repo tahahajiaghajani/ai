@@ -110,7 +110,7 @@ function MappingEditor({ mapping, onChange, ctx, targets }: {
       {mapping.map((m, i) => {
         const targetField = targets?.find((f) => f.key === m.target);
         return (
-          <Space key={i} wrap align="start" style={{ paddingBottom: 6, borderBottom: "1px dashed rgba(0,0,0,0.08)" }}>
+          <Space key={i} wrap align="start" style={{ paddingBottom: 6, borderBottom: "1px dashed var(--ant-color-split, rgba(5,5,5,0.06))" }}>
             {targets ? (
               <Select style={{ width: 180 }} showSearch optionFilterProp="label" value={m.target || undefined} placeholder="فیلد مقصد"
                 options={settableFields(targets).map((f) => ({ value: f.key, label: f.label }))} onChange={(target) => update(i, { target, mode: "value", value: null })} />

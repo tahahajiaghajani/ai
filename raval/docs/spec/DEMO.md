@@ -173,7 +173,8 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
    5. Last:
       - audit `system.restored` in the new chain with the requester, file name, sha256, manifest summary, key plan,
         rows set aside and `unreadableSecrets` (whether it holds stored secrets the key in use cannot open, asked once
-        the key is settled; also in the outcome, so the Operations page asks for them again only then — not after a
+        the key is settled — also by a run finished at a later start, which prepared nothing; the log says it then too;
+        also in the outcome, so the Operations page asks for them again only then, whatever the key plan — not after a
         demo, which holds none);
       - write the restore log to `<data>/logs/restore-<stamp>.log`;
       - move the package to `<data>/restore/done/`.
@@ -184,7 +185,13 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
 4. **CLI.** `raval restore FILE.ravbak` restores a package as step 3 does, never as the superuser: with the service
    stopped it copies the package among the uploads, writes the request (`RestorePerson.CommandLine`, audited without
    an actor) and runs `StagedRestore.ApplyPending` at once; the key plan comes from `--key-file` / `--keep-key` as
-   for a backup folder. A refused package exits 1 and changes nothing; the copy is not kept.
+   for a backup folder. A refused package exits 1 and changes nothing; the copy is not kept. A backup (the folder of
+   `raval backup` or setup's `pre-upgrade-<time>`, a nightly `.dump` with its `.json`) takes the same path: its request
+   (`source: backup`) names the dump where it lies and the backup's `blobs` folder (none with `--no-blobs`), its
+   manifest is read in place of a package's (a newer version refused, its dump's digest checked when the manifest
+   names it), and its key is the manifest's — else, for a backup of an earlier version, the escrow's or that of its
+   copy of raval.json; when none is known (`--keep-key`), the plan is `foreign`. The run writes into the command's
+   log (`<data>/logs/restore.log`), and the backup stays where it is.
 5. **First run.** On a system with no forms or processes of its own, the home page shows system administrators one card
    «شروع سریع». It links to the import, and to the demo package when one is downloaded.
 
@@ -285,6 +292,8 @@ Forms are realistic, with 8–16 fields each:
 - Branding organisation «بانک نمونه», when a branding section exists.
 - No MFA requirement, no password expiry, no network rules.
 - A session lifetime of at least 8 hours.
+- Report results kept for at most 5 seconds (`reports.CacheSeconds`, `DemoSeeder.ReportCacheSeconds`; an installation keeps
+  them a minute), so a case moved on in the presentation is in the dashboard's next run.
 
 All demo accounts share the password `Raval-Demo-1405` (`DemoSeeder.DefaultPassword`). They are active, not required to
 change it, and have `demo = true`.
@@ -424,6 +433,9 @@ Permissions:
 - the IT units (subunits included) may report risks and change requests;
 - `project-manager` may start invoices;
 - `finance-team` sees invoices;
+- `it.deputy` and `ceo` read risks and invoices (the sheba masked) and monitor the four processes, so the PMO's
+  dashboard reads for them as for the PMO; they see the workspace (view only, granted last: of its lists only
+  «پیمانکاران», which inherits it, reads for them, its sheba masked), so they open those lists from «فضاهای کاری»;
 - `managers` may start charters.
 
 Processes:
@@ -451,7 +463,9 @@ Processes:
      - payment fields: payment date, tracking number.
    - Steps: start (project-manager) → «کنترل دفتر مدیریت پروژه» (pmo-manager: approve / «نیاز به اصلاح», which goes to
      «اصلاح صورتحساب» by the initiator and back) → if total > ۲٬۰۰۰٬۰۰۰٬۰۰۰ ریال, «تأیید معاون فناوری» (unitManager of
-     `it`) → «بررسی و ثبت سند مالی» (accountant) → «پرداخت» (treasurer) → notify the initiator → end.
+     `it`; «تأیید مدیرعامل», unitManager of the root, instead when the IT deputy did the control — the PMO's head's own
+     invoice, by the four-eyes rule) → «بررسی و ثبت سند مالی» (accountant) → «پرداخت» (treasurer) → notify the
+     initiator → end.
 3. **`change-request` «درخواست تغییر»**.
    - Fields: project (lookup → `projectManager`), title, type (دامنه/زمان/هزینه/فنی), description, justification,
      urgency, attachment.
@@ -464,7 +478,8 @@ Processes:
      stakeholders, initial risks.
    - Steps: start (managers) → «بررسی دفتر مدیریت پروژه» (pmo-manager: priority and assessment; approve / return for
      correction to the initiator) → «تأیید معاون فناوری» (unitManager `it`) → if budget > ۱۰٬۰۰۰٬۰۰۰٬۰۰۰ ریال,
-     «تأیید مدیرعامل» → «تعیین مدیر پروژه» (pmo-manager: a project manager user, required) → a project record created in
+     «تأیید مدیرعامل» (a charter the IT deputy reviewed in the PMO's place goes from the review to «تأیید مدیرعامل»,
+     whatever its budget) → «تعیین مدیر پروژه» (pmo-manager: a project manager user, required) → a project record created in
      `projects` (formRecord connector, if it can create; otherwise this step's task form) → notify the chosen manager
      and the initiator → end.
 
@@ -486,9 +501,10 @@ Processes:
    - Fields: title, type (آیین‌نامه/دستورالعمل/روش اجرایی/فرم/گزارش), revision, owner unit, confidentiality
      (عادی/داخلی/محرمانه), summary, file (required), valid until, keywords.
    - Steps: start (everyone) → «بازبینی کیفی» (candidates `doc-reviewers`: approve / «نیاز به اصلاح», which goes to
-     «اصلاح سند» by the initiator and back) → «تأیید مدیر واحد مالک» (unitManager, unitFrom variable = owner unit) →
-     if محرمانه, «تأیید حقوقی» (legal-expert) → «ثبت و انتشار» (secretariat: document number, publication date) →
-     notify → end.
+     «اصلاح سند» by the initiator and back) → «تأیید مدیر واحد مالک» (unitManager, unitFrom variable = owner unit; when
+     the reviewer manages that unit, the manager above the reviewer, previousAssigneeManager) → if محرمانه, «تأیید حقوقی»
+     (legal-expert; left out when legal's head reviewed or approved it, or sent it and the CEO approved it as its unit's
+     manager) → «ثبت و انتشار» (secretariat: document number, publication date) → notify → end.
 2. **`incoming-letter` «نامهٔ وارده و ارجاع»**.
    - Fields: registration date (default today), sender organisation, sender's letter number and date, subject, summary,
      urgency (عادی/فوری/آنی), classification, receiving unit (orgUnit), letter scan (file), attachments.
@@ -500,7 +516,8 @@ Processes:
 3. **`doc-loan` «درخواست امانت سند»**.
    - Fields: document title/number, physical or electronic, reason, days, needed on.
    - Steps: start (everyone) → «تأیید مدیر مستقیم» (initiatorManager) → «بررسی بایگانی» (archivist: available, the
-     document's classification, shelf) → if محرمانه, «تأیید حقوقی» (legal-expert) → «تحویل سند» (archivist: handed over
+     document's classification, shelf) → if محرمانه, «تأیید حقوقی» (legal-expert; not for legal's head's own request,
+     which the CEO approved as his manager) → «تحویل سند» (archivist: handed over
      on, return due calculated) → «بازگشت سند» (archivist: returned on, condition) → end.
 
 ### 4.7 Sample cases (each owner, in `SeedCases`)
@@ -512,10 +529,30 @@ Processes:
   - invoice at «پرداخت»;
   - a letter at «بررسی و ارجاع»;
   - a risk at the committee.
+- The risk register spans the four levels (two closed risks below the committee, «متوسط» and «کم», beside the «بالا»
+  and «بحرانی» ones), so «ریسک‌ها بر اساس دسته و سطح» draws each level in its colour.
+- The two charts of the HR dashboard that draw the types of leave give each type one colour (`categoryColors`: استحقاقی
+  blue, استعلاجی orange, ساعتی teal, بدون حقوق violet), not the slot each chart happens to give it.
 - A few records in the lists.
 
 Every case is driven through the engine as the people themselves (`StartCase` / `CompleteTask`), so seeding proves each
-path works. Durations stay short and no escalation reassigns anyone, because the package is imported weeks later.
+path works. Each step takes the time it would have happened, on the organisation's working days and hours in the weeks
+before the build (`DemoContext.At`, `OnLastWorkingDay`, `Ago`, `Later`; `DemoTimes` dates what it wrote once all cases are
+seeded), so durations, timelines and deadlines read like a bank's and the waiting steps came in a few working hours before
+the build; no escalation reassigns anyone, because the package is imported weeks later.
+
+What the process analysis and the dashboards measure of the samples is the same whatever day and hour the package is
+built, as docs/DEMO_FA.md quotes it:
+
+- `At` counts working days back from `DemoContext.HistoryEnd`, the first day of the last weekend before the build (whole
+  weeks earlier while an official holiday on a working weekday falls in the `CaseWeeks` = 4 weeks before it, which hold
+  every case step), so the history's days fall on the same weekdays and as many calendar days apart;
+- the waiting invoice and risk, whose earlier steps are measured, take them on the last working day whose hours had ended
+  (`OnLastWorkingDay`), as many hours apart, their open steps well within their two- and three-day deadlines;
+- the cases waiting at their first step come in a few working hours before the build (`Ago`), which nothing measures.
+
+`Demo/DemoTimesTests.cs` seeds the demo on a Sunday night, a Wednesday afternoon and after Nowruz with the clock pinned
+and reads the guide's process analysis table, the HR dashboard's clearance tile and the risk register's insight.
 
 ### 4.8 Scenario tests (each owner, own test file)
 
@@ -531,7 +568,16 @@ path works. Durations stay short and no escalation reassigns anyone, because the
 3. Check every form and process is published with no lint errors, and that a person outside a workspace cannot start
    its processes.
 
-B1 provides the shared helpers in `Demo/DemoScenario.cs`.
+B1 provides the shared helpers in `Demo/DemoScenario.cs`. `Demo/DemoPathsTests.cs` drives every published process to
+its end for everyone who may start it, on every branch, and checks that nobody approves a case twice: no person
+completes two approval steps of one case (a design that would ask them to sends the second to the manager above, or
+leaves it out when what it asks has been given).
+
+The demo dates its samples from `DemoContext.Today`, Tehran's day by the engine's clock (`ProcessClock`), and its reports
+and alerts take no calendar period (this year, this month …), only a rolling one (the last twelve months): a package
+built in Farvardin and shown then or months later draws all its sample data. `Demo/DemoReportsTests.cs` seeds the demo on
+2 Farvardin with the clock pinned and runs every report shown that day and half a year later.
+
 
 ## 5. UI/UX refresh (E) — central and cheap
 
@@ -597,7 +643,9 @@ accents.
 2. Build the host against them (`ServerHost.Build`, AI off, listening only on loopback or not at all), migrate and seed,
    and start the job workers.
 3. Run `DemoSeeder.Run`, then wait until the queue is idle: document ingestion and notifications.
-4. Stop. Empty the audit tables with the guard disabled: a demo needs no audit history.
+4. Stop. Empty the audit tables with the guard disabled: a demo needs no audit history. Drop the changes still waiting
+   for their watchers' digest (`forms.watch_events`): sent at the package's first start, a digest of changes made days
+   before the build would read in the bell as news of that moment.
 5. Write the package with `BackupPackage.Write(kind: "demo")`, then drop the database and the temp dir.
 
 It never touches the live database.

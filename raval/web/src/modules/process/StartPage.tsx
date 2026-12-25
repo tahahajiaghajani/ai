@@ -149,7 +149,9 @@ export function StartPage() {
           </Form>
         )}
         {schema ? (
-          <FormRenderer schema={schema} value={data} onChange={setData} fieldStates={f?.fieldStates ?? undefined} errors={errors} newRecord />
+          // the form's id and version: its lookups load their options (and fill fields) from the server, text fields suggest
+          <FormRenderer schema={schema} value={data} onChange={setData} fieldStates={f?.fieldStates ?? undefined} errors={errors} newRecord
+            formId={f?.formId} version={f?.version ?? fallback.data?.version} />
         ) : f?.formId && fallback.isLoading ? <Spin /> : (
           !formMissing && <div className="muted">این فرایند فرم شروع ندارد؛ با «ارسال» پرونده آغاز می‌شود.</div>
         )}

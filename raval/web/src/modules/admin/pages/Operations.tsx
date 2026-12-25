@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Alert, Button, Card, Checkbox, Col, Descriptions, Form, Input, InputNumber, Popconfirm, Radio, Row, Select, Space, Table, Tabs, Tag, Tooltip, Typography, Upload, message } from "antd";
+import { useState, type ReactNode } from "react";
+import { Alert, Button, Card, Checkbox, Col, Descriptions, Form, Input, InputNumber, Popconfirm, Radio, Row, Select, Space, Table, Tabs, Tag, Tooltip, Typography, Upload, message, theme } from "antd";
 import { ReloadOutlined, UploadOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router";
@@ -43,7 +43,18 @@ export default function OperationsPage() {
   );
 }
 
+/** A command or an address to copy, on the theme's fill; a long one scrolls inside its card. */
+function Command({ children, last }: { children: ReactNode; last?: boolean }) {
+  const { token } = theme.useToken();
+  return (
+    <pre className="ltr" style={{ background: token.colorFillTertiary, padding: 8, borderRadius: token.borderRadiusSM, overflowX: "auto", ...(last ? { marginBottom: 0 } : {}) }}>
+      {children}
+    </pre>
+  );
+}
+
 function Health() {
+  const { token } = theme.useToken();
   const q = useQuery({ queryKey: ["admin-health"], queryFn: () => api.get<any>("/admin/health"), refetchInterval: 30_000 });
   const d = q.data;
   return (
@@ -61,7 +72,7 @@ function Health() {
             {(d.checks as any[]).map((c) => (
               <Col key={c.key} xs={24} md={12} xl={8}>
                 <Card size="small" title={<Space>{c.name}<Tag color={HEALTH[c.status]?.color}>{HEALTH[c.status]?.label}</Tag></Space>}
-                  styles={{ header: { borderInlineStart: `4px solid ${c.status === "ok" ? "#52c41a" : c.status === "warning" ? "#faad14" : "#ff4d4f"}` } }}>
+                  styles={{ header: { borderInlineStart: `4px solid ${c.status === "ok" ? token.colorSuccess : c.status === "warning" ? token.colorWarning : token.colorError}` } }}>
                   <Typography.Paragraph style={{ marginBottom: 4 }}>{c.message}</Typography.Paragraph>
                   {c.key === "db" && c.data && <span className="muted">PostgreSQL <Ltr>{c.data.version}</Ltr> · {faNum(c.data.connections)} اتصال</span>}
                   {c.key === "queue" && c.data && (
@@ -123,11 +134,11 @@ function Monitoring() {
       <Col xs={24} xl={10}>
         <Card size="small" title="نشانی‌های ابزارهای پایش">
           <Typography.Paragraph style={{ marginBottom: 4 }}>زنده بودن سرور و پایگاه داده (بدون ورود):</Typography.Paragraph>
-          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6 }}>GET /api/health</pre>
+          <Command>GET /api/health</Command>
           <Typography.Paragraph style={{ marginBottom: 4 }}>آمادهٔ پذیرش درخواست (برای توزیع‌کنندهٔ بار، بدون ورود):</Typography.Paragraph>
-          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6 }}>GET /api/health/ready</pre>
+          <Command>GET /api/health/ready</Command>
           <Typography.Paragraph style={{ marginBottom: 4 }}>شاخص‌ها به قالب Prometheus، با توکن API یک حساب سرویس که «سلامت سامانه» دارد:</Typography.Paragraph>
-          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6, marginBottom: 0 }}>GET /api/admin/metrics{"\n"}Authorization: Bearer rv_…</pre>
+          <Command last>GET /api/admin/metrics{"\n"}Authorization: Bearer rv_…</Command>
         </Card>
       </Col>
     </Row>
@@ -165,11 +176,11 @@ function Backups() {
         )}
         <Card size="small" title="بازیابی">
           <Typography.Paragraph>بازیابی روی سرور و با خط فرمان انجام می‌شود (سرویس روال متوقف می‌شود):</Typography.Paragraph>
-          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6 }}>raval restore "&lt;backup.dump&gt;"</pre>
+          <Command>raval restore "&lt;backup.dump&gt;"</Command>
           <Typography.Paragraph>روی سرور دیگر، با نسخهٔ امانی کلید اصلی (زبانهٔ «کلید اصلی»):</Typography.Paragraph>
-          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6 }}>raval restore "&lt;backup.dump&gt;" --key-file "&lt;raval-master-key.json&gt;"</pre>
+          <Command>raval restore "&lt;backup.dump&gt;" --key-file "&lt;raval-master-key.json&gt;"</Command>
           <Typography.Paragraph>فایل خروجی کامل (<Ltr>.ravbak</Ltr>) هم با «بازگردانی از فایل» یا با خط فرمان بازگردانده می‌شود:</Typography.Paragraph>
-          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6 }}>raval export --out "&lt;file.ravbak&gt;"{"\n"}raval restore "&lt;file.ravbak&gt;"</pre>
+          <Command>raval export --out "&lt;file.ravbak&gt;"{"\n"}raval restore "&lt;file.ravbak&gt;"</Command>
           <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>کنار هر فایل پشتیبان یک فایل json با مشخصات آن است. فایل‌های پیوست در پوشهٔ blobs کنار پشتیبان‌ها نگهداری می‌شوند.</Typography.Paragraph>
         </Card>
       </Col>
@@ -293,10 +304,10 @@ function MasterKey() {
           <Alert type="info" showIcon style={{ marginBottom: 12 }} title="گرفتن و آزمودن نسخهٔ امانی فقط برای مدیر سامانه، با ورود از مرورگر، است." />
         )}
         <Card size="small" title="خط فرمان سرور">
-          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6, marginBottom: 0 }}>
+          <Command last>
             {"raval key export --out E:\\Vault\\raval-master-key.json\nraval key verify E:\\Vault\\raval-master-key.json\n"}
             {"raval restore <backup> --key-file E:\\Vault\\raval-master-key.json"}
-          </pre>
+          </Command>
         </Card>
       </Col>
     </Row>
@@ -475,9 +486,9 @@ function Hardware() {
           <Alert type="info" showIcon style={{ marginBottom: 12 }} title="تغییر رده فقط برای مدیر سامانه است." />
         )}
         <Card size="small" title="خط فرمان سرور">
-          <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6, marginBottom: 0 }}>
+          <Command last>
             {"raval hw\nraval hw --json\nraval setup --profile server"}
-          </pre>
+          </Command>
         </Card>
       </Col>
     </Row>
@@ -570,17 +581,37 @@ function Retention() {
 }
 
 function Storage() {
+  const refresh = useRefresh();
   return (
-    <SettingsForm section="storage" title="بارگذاری فایل"
+    <SettingsForm section="storage" title="بارگذاری فایل" onSaved={() => refresh("admin-antivirus")}
       transformIn={(v) => ({ ...v, blockedExtensions: v.blockedExtensions ?? [] })}>
       <Form.Item name="maxUploadMb" label="بیشترین حجم هر فایل (مگابایت)"><InputNumber min={1} max={10240} /></Form.Item>
       <Form.Item name="blockedExtensions" label="پسوندهای ممنوع">
         <Select mode="tags" tokenSeparators={[",", " ", "،"]} className="ltr" />
       </Form.Item>
-      <Form.Item name="antivirusCommand" label="فرمان ضدویروس ({file} جایگزین می‌شود؛ خروجی ۰ = پاک)">
-        <Input className="ltr" placeholder={'"C:\\Program Files\\Windows Defender\\MpCmdRun.exe" -Scan -ScanType 3 -File {file} -DisableRemediation'} />
-      </Form.Item>
+      <Antivirus />
     </SettingsForm>
+  );
+}
+
+/**
+ * The antivirus command of this server (server: AntivirusConfig): raval.json's storage.antivirusCommand, shown and never
+ * changed here — the program the service runs on every upload is the machine's to choose, not the browser's or the
+ * database's. One an earlier version stored in these settings is no longer run: shown until the section is saved.
+ */
+function Antivirus() {
+  const q = useQuery({ queryKey: ["admin-antivirus"], queryFn: () => api.get<{ command: string | null; machine: string; earlier: string | null }>("/admin/antivirus") });
+  const d = q.data;
+  return (
+    <Form.Item label={<>فرمان ضدویروس (<Ltr>storage.antivirusCommand</Ltr> در raval.json{d ? <> سرور <Ltr>{d.machine}</Ltr></> : null})</>}>
+      <ErrorAlert error={q.error} />
+      {d && (d.command ? <Command last>{d.command}</Command> : <Typography.Text type="secondary">تعیین نشده است؛ فایل‌ها بی اسکن پذیرفته می‌شوند.</Typography.Text>)}
+      {d?.earlier && (
+        <Alert type="warning" showIcon style={{ marginTop: 8 }}
+          title="این فرمان، که نسخهٔ پیشین در همین تنظیمات نگه می‌داشت، دیگر اجرا نمی‌شود. اگر لازم است آن را در raval.json هر سرور بنویسید؛ با ذخیرهٔ این بخش از تنظیمات پاک می‌شود."
+          description={<Command last>{d.earlier}</Command>} />
+      )}
+    </Form.Item>
   );
 }
 

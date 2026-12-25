@@ -35,6 +35,13 @@ public sealed class DemoReports : IDemoWorkspace
         public const string Processes = "پرونده‌های فرایندهای منابع انسانی";
         public static readonly IReadOnlyList<string> Reports = [LeaveAtAGlance, LeaveByType, LeaveByUnit, LeaveByMonth, Recruitment, Clearances, Processes];
         public static readonly IReadOnlyList<DemoPrincipal> Readers = [DemoPrincipal.Group("hr-team"), DemoPrincipal.Group("managers")];
+        /// <summary>The recruitment funnel's stages: the steps every request goes through, from HR's review to the contract (not
+        /// the CEO's approval, which only some requests need).</summary>
+        public static readonly IReadOnlyList<string> RecruitmentStages =
+        [
+            DemoHr.Recruitment.HrReview, DemoHr.Recruitment.DeputyApproval, DemoHr.Recruitment.Screening, DemoHr.Recruitment.Interview,
+            DemoHr.Recruitment.Contract,
+        ];
     }
 
     /// <summary>«داشبورد دفتر مدیریت پروژه» and «اینفوگرافیک سبد پروژه‌ها»: pmo.head's, read by the project office, the IT deputy
@@ -44,7 +51,7 @@ public sealed class DemoReports : IDemoWorkspace
         public const string Owner = "pmo.head";
         public const string Dashboard = "داشبورد دفتر مدیریت پروژه";
         public const string Infographic = "اینفوگرافیک سبد پروژه‌ها";
-        public const string ApprovedInvoices = "صورتحساب‌های تأییدشدهٔ امسال";
+        public const string ApprovedInvoices = "صورتحساب‌های تأییدشدهٔ دوازده ماه اخیر";
         public const string OpenRisks = "ریسک‌های باز";
         public const string RisksByCategory = "ریسک‌ها بر اساس دسته و سطح";
         public const string RiskMatrix = "ماتریس احتمال و اثر ریسک‌ها";
@@ -109,19 +116,22 @@ public sealed class DemoReports : IDemoWorkspace
                 Measure("avg", "days", "میانگین روز هر مرخصی", Cond("leaveType", "ne", "hourly")),
                 Measure("sum", "days", "روزهای مرخصی ثبت‌شده", Is("attendanceRegistered", true)),
             ]), Visual("kpi"), ct);
+        // each type of leave in one colour on both charts that draw the types, not in the slot each chart happens to give it
+        JsonObject TypeColors() => new() { ["annual"] = "blue", ["sick"] = "orange", ["hourly"] = "teal", ["unpaid"] = "violet" };
         var byType = await Report(ctx, Hr.Owner, ws, Hr.LeaveByType, "سهم هر نوع مرخصی از درخواست‌ها",
-            Spec(leave, [Dim("leaveType")], [Count("درخواست‌ها")]), Visual("donut"), ct);
+            Spec(leave, [Dim("leaveType")], [Count("درخواست‌ها")]), Visual("donut").With("categoryColors", TypeColors()), ct);
         var byUnit = await Report(ctx, Hr.Owner, ws, Hr.LeaveByUnit, "درخواست‌های مرخصی هر واحد و روزهای آن‌ها",
             Spec(leave, [Dim("orgUnit")], [Count("درخواست‌ها"), Measure("sum", "days", "روزهای مرخصی")]), Visual("hbar"), ct);
+        // the types as the second grouping: a series for each type there is, none drawn empty
         var byMonth = await Report(ctx, Hr.Owner, ws, Hr.LeaveByMonth, "مرخصی‌های روزانه بر اساس ماه شروع، به تفکیک نوع (مرخصی ساعتی تاریخ شروع ندارد)",
-            Spec(leave, [Dim("fromDate", "jalali_month")], [
-                Count("استحقاقی", Is("leaveType", "annual")),
-                Count("استعلاجی", Is("leaveType", "sick")),
-                Count("بدون حقوق", Is("leaveType", "unpaid")),
-            ], filters: Cond("fromDate", "notEmpty")), Visual("stacked"), ct);
-        var funnel = await Report(ctx, Hr.Owner, ws, Hr.Recruitment, "درخواست‌های جذب نیرو در هر مرحلهٔ فرایند، از بررسی کارشناسی تا صدور حکم",
+            Spec(leave, [Dim("fromDate", "jalali_month"), Dim("leaveType")], [Count("درخواست‌ها")],
+                filters: All(Cond("fromDate", "notEmpty"), Cond("leaveType", "ne", "hourly"))), Visual("stacked").With("categoryColors", TypeColors()), ct);
+        // the steps every request goes through, in their order: the CEO's approval, of some requests only, would widen it again
+        var funnel = await Report(ctx, Hr.Owner, ws, Hr.Recruitment,
+            "درخواست‌های جذب نیرو در هر مرحله‌ای که همهٔ درخواست‌ها از آن می‌گذرند، از بررسی کارشناسی تا صدور حکم (تأیید مدیرعامل فقط برای برخی درخواست‌هاست)",
             Spec("tasks", [Dim("step")], [Count("درخواست‌ها")],
-                filters: All(Is("process", recruitment.Id.ToString()), Cond("status", "ne", "cancelled"))), Visual("funnel"), ct);
+                filters: All(Is("process", recruitment.Id.ToString()), Cond("status", "ne", "cancelled"), Cond("step", "in", new JsonArray([.. Hr.RecruitmentStages.Select(step => (JsonNode?)step)])))),
+            Visual("funnel"), ct);
         var clearances = await Report(ctx, Hr.Owner, ws, Hr.Clearances, "پرونده‌های تسویه‌حساب در جریان و پایان‌یافته و میانگین زمان تسویه",
             Spec("instances", [], [
                 Count("در جریان", Is("status", "active")),
@@ -157,10 +167,13 @@ public sealed class DemoReports : IDemoWorkspace
         var critical = Cond("score", "gte", 15);
         JsonObject Band(int from, int below) => All(Cond("score", "gte", from), Cond("score", "lt", below));
 
-        // approved: the accounting voucher is registered (after the IT deputy's approval)
-        var approved = await Report(ctx, Pmo.Owner, ws, Pmo.ApprovedInvoices, "مبلغ پیش از مالیات صورتحساب‌هایی که سند حسابداری آن‌ها امسال ثبت شده است",
+        // approved: the accounting voucher is registered (after the IT deputy's approval); of the last twelve months, not of the
+        // calendar year — a package built or shown in Farvardin would leave out the invoices of Esfand —, so the tile reads the
+        // same whichever day the package is built and shown (no other demo report or alert has a period)
+        var approved = await Report(ctx, Pmo.Owner, ws, Pmo.ApprovedInvoices,
+            "مبلغ پیش از مالیات صورتحساب‌های دوازده ماه اخیر (به تاریخ صورتحساب) که سند حسابداری آن‌ها ثبت شده است",
             Spec(invoice, [], [Measure("sum", "amount", "مبلغ تأییدشده"), Count("صورتحساب‌های تأییدشده")],
-                filters: Cond("voucherNumber", "notEmpty"), timeRange: new JsonObject { ["field"] = "invoiceDate", ["preset"] = "this_year" }),
+                filters: Cond("voucherNumber", "notEmpty"), timeRange: new JsonObject { ["field"] = "invoiceDate", ["preset"] = "last_12_months" }),
             Visual("kpi"), ct);
         // open: its case still runs — until «ریسک بسته شد», with or without the closing date (the close step does not require
         // it), and a risk sent back to its owner stays open whatever date was written; whoever reads the risk but not its case
@@ -173,25 +186,32 @@ public sealed class DemoReports : IDemoWorkspace
                 Count("ریسک‌های باز", StillOpen()),
                 Count("همهٔ ریسک‌ها"),
             ]), Visual("kpi").With("goals", new JsonObject { ["m0"] = new JsonObject { ["better"] = "lower", ["target"] = 0, ["critical"] = 1 } }), ct);
+        // the levels in the colours of what they mean: critical an error, high a warning, the calmer two calm
         var byCategory = await Report(ctx, Pmo.Owner, ws, Pmo.RisksByCategory, "ریسک‌های هر دسته به تفکیک سطح (امتیاز احتمال × اثر)",
             Spec(risk, [Dim("category")], [
                 Count("بحرانی", critical),
                 Count("بالا", Band(8, 15)),
                 Count("متوسط", Band(4, 8)),
                 Count("کم", Band(1, 4)),
-            ]), Visual("stacked"), ct);
+            ]), Visual("stacked").With("colors", new JsonObject { ["m0"] = "error", ["m1"] = "warning", ["m2"] = "info", ["m3"] = "neutral" }), ct);
         var matrix = await Report(ctx, Pmo.Owner, ws, Pmo.RiskMatrix, "تعداد ریسک‌ها در هر خانهٔ احتمال وقوع و شدت اثر",
             Spec(risk, [Dim("probability"), Dim("impact")], [Count("ریسک‌ها")]), Visual("heatmap"), ct);
+        // paid in the colour of what is done, under way calm, rejected an error
         var byContractor = await Report(ctx, Pmo.Owner, ws, Pmo.InvoicesByContractor, "مبلغ پیش از مالیات صورتحساب‌های هر پیمانکار: پرداخت‌شده، در جریان و ردشده (ریال)",
             Spec(invoice, [Dim("contractor")], [
                 Measure("sum", "amount", "پرداخت‌شده", Cond("paymentDate", "notEmpty")),
                 Measure("sum", "amount", "در جریان", All(Cond("paymentDate", "empty"), Is("caseStatus", "active"))),
                 Measure("sum", "amount", "ردشده", All(Cond("voucherNumber", "empty"), Cond("caseStatus", "ne", "active"))),
-            ]), Visual("stacked"), ct);
+            ]), Visual("stacked").With("colors", new JsonObject { ["m0"] = "success", ["m1"] = "info", ["m2"] = "error" }), ct);
+        // a proposal grey, a running project calm, a stopped one a warning, a closed one done
         var projects = await Report(ctx, Pmo.Owner, ws, Pmo.ProjectsByStatus, "پروژه‌های سبد در هر وضعیت، بودجهٔ مصوب و میانگین پیشرفت آن‌ها",
             Spec("form:" + DemoPmo.ProjectsKey, [Dim("status")], [
                 Count("پروژه‌ها"), Measure("sum", "budget", "بودجهٔ مصوب"), Measure("avg", "progress", "میانگین پیشرفت"),
-            ]), Visual("donut", measure: "m0"), ct);
+            ]), Visual("donut", measure: "m0").With("categoryColors", new JsonObject
+            {
+                [DemoPmo.Projects.Proposed] = "neutral", [DemoPmo.Projects.Active] = "info", [DemoPmo.Projects.OnHold] = "warning",
+                [DemoPmo.Projects.Closed] = "success",
+            }), ct);
         var ccb = await Report(ctx, Pmo.Owner, ws, Pmo.CcbDecisions, "تصمیم‌های کمیته دربارهٔ درخواست‌های تغییر پروژه‌ها",
             Spec("tasks", [], [
                 Count("تصویب", Is("outcome", "approve")),
@@ -244,12 +264,17 @@ public sealed class DemoReports : IDemoWorkspace
                 Count("بازگشته", Cond("returnedOn", "notEmpty")),
                 Count("همهٔ درخواست‌های امانت"),
             ]), Visual("kpi"), ct);
-        // the case's status as a grouping, not a filter: readers who may see no case still read the chart (masked)
+        // the case's status as a grouping, not a filter: readers who may see no case still read the chart (masked); a running
+        // case calm, an ended one done, a suspended one a warning, a cancelled one grey, a failed one an error
         var letters = await Report(ctx, Edms.Owner, ws, Edms.LettersByUnit, "نامه‌های وارده‌ای که به هر واحد ارجاع شده، به تفکیک وضعیت پرونده",
-            Spec("form:" + DemoEdms.LetterKey, [Dim("receivingUnit"), Dim("caseStatus")], [Count("نامه‌ها")]), Visual("stacked"), ct);
+            Spec("form:" + DemoEdms.LetterKey, [Dim("receivingUnit"), Dim("caseStatus")], [Count("نامه‌ها")]), Visual("stacked").With("categoryColors", new JsonObject
+            {
+                ["active"] = "info", ["suspended"] = "warning", ["completed"] = "success", ["cancelled"] = "neutral", ["failed"] = "error",
+            }), ct);
         var approvals = await Report(ctx, Edms.Owner, ws, Edms.ApprovalsByType, "درخواست‌های تأیید سند و سندهای منتشرشدهٔ هر نوع",
             Spec("form:" + DemoEdms.ApprovalKey, [Dim("docType")], [Count("درخواست‌ها"), Count("منتشرشده", Cond("publishedOn", "notEmpty"))]),
-            Visual("bar"), ct);
+            // the documents published in the colour of what is done
+            Visual("bar").With("colors", new JsonObject { ["m1"] = "success" }), ct);
         var cases = await Report(ctx, Edms.Owner, ws, Edms.Processes, "پرونده‌های هر فرایند اسناد و مکاتبات و میانگین زمان چرخهٔ آن‌ها",
             ProcessView(processes), ProcessVisual(), ct);
 

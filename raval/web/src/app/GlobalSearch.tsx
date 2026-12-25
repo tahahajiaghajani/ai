@@ -90,9 +90,10 @@ function isShortcut(e: KeyboardEvent): boolean {
  * forms and workspaces — what the person may see, as the server trims it. Ctrl+K or «/» puts the cursor in it; Enter
  * opens the first result (an exact number first); results come grouped by kind. Only the results of the text in the box
  * are offered: Enter pressed before they come (a scanner, a quick typist) searches the text at once and opens its first
- * result when it comes — unless the person changes the text or leaves the box meanwhile.
+ * result when it comes — unless the person changes the text or leaves the box meanwhile. `compact` (a phone): the box
+ * takes the room the header leaves, with a short placeholder.
  */
-export function GlobalSearch() {
+export function GlobalSearch({ compact = false }: { compact?: boolean }) {
   const nav = useNavigate();
   const ref = useRef<RefSelectProps>(null);
   const [text, setText] = useState("");
@@ -179,7 +180,7 @@ export function GlobalSearch() {
     : <span className="muted">در حال جستجو…</span>;
 
   return (
-    <div style={{ flex: 1, minWidth: 140, maxWidth: 420 }}>
+    <div style={{ flex: 1, minWidth: compact ? 0 : 140, maxWidth: 420 }}>
       <AutoComplete
         ref={ref}
         value={text}
@@ -209,7 +210,7 @@ export function GlobalSearch() {
         virtual={false}
         allowClear
         prefix={<SearchOutlined className="muted" />}
-        placeholder="جستجو در همه‌جا (Ctrl+K)"
+        placeholder={compact ? "جستجو" : "جستجو در همه‌جا (Ctrl+K)"}
         aria-label="جستجو در همه‌جا"
         popupMatchSelectWidth={false}
         styles={{ popup: { root: { width: 400, maxWidth: "calc(100vw - 32px)" } } }}

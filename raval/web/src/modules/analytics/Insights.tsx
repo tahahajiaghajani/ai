@@ -5,6 +5,7 @@ import { Link } from "react-router";
 import { errorMessage } from "@/app/api";
 import { relativeTime } from "@/lib/jalali";
 import { STATUS } from "@/modules/reports/charts/options";
+import { WARNING_INK } from "./charts";
 import { analyticsApi, type Insight } from "./api";
 
 const KINDS: Record<string, string> = {
@@ -16,7 +17,7 @@ export const NO_INSIGHTS = "بینش تازه‌ای نیست؛ بینش‌ها 
 /** Severity is never colour alone: icon + word. */
 export function SeverityTag({ severity }: { severity: Insight["severity"] }) {
   if (severity === "critical") return <Tag icon={<ExclamationCircleOutlined />} color={STATUS.critical}>بحرانی</Tag>;
-  if (severity === "warning") return <Tag icon={<WarningOutlined />} color={STATUS.warning} style={{ color: "#5c3d00" }}>هشدار</Tag>;
+  if (severity === "warning") return <Tag icon={<WarningOutlined />} color={STATUS.warning} style={{ color: WARNING_INK }}>هشدار</Tag>;
   return <Tag icon={<InfoCircleOutlined />}>آگاهی</Tag>;
 }
 

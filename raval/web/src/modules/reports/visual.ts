@@ -1,7 +1,8 @@
-// A report's visual is of its spec's measures (server Visuals.Realign): what it keeps per measure column (m0 …) — goals, series
-// and the measure chosen — follows its measure when the measures change, and goes with a measure removed; never staying on the
-// column for whichever measure comes to hold it.
-import type { MeasureSpec, QuerySpec, Visual } from "./api";
+// A report's visual is of its spec's measures (server Visuals.Realign): what it keeps per measure column (m0 …) — goals, series,
+// colours and the measure chosen — follows its measure when the measures change, and goes with a measure removed; never staying
+// on the column for whichever measure comes to hold it. The colours of a grouping's values stay with their values.
+import type { MeasureSpec, QuerySpec, SavedVisual, Visual } from "./api";
+import type { ChartSettings } from "./charts/options";
 import { formulaRefs, formulaText, isFormula, renumber, tryParse } from "./formula";
 
 const emptyCondition = (c: any) =>
@@ -51,7 +52,7 @@ export function realignVisual(visual: Visual, from: QuerySpec, to: QuerySpec): V
     const kept = Object.entries(per ?? {}).flatMap(([k, v]) => (moves.has(k) ? [[moves.get(k)!, v] as const] : []));
     return kept.length ? Object.fromEntries(kept) : undefined;
   };
-  const { measure, goals, series, ...rest } = visual;
+  const { measure, goals, series, colors, ...rest } = visual;
   const next: Visual = { ...rest };
   const chosen = measure ? moves.get(measure) : undefined;
   if (chosen) next.measure = chosen;
@@ -59,9 +60,30 @@ export function realignVisual(visual: Visual, from: QuerySpec, to: QuerySpec): V
   if (g) next.goals = g;
   const s = follow(series);
   if (s) next.series = s;
+  const c = follow(colors);
+  if (c) next.colors = c;
   return next;
 }
+
+/** How a chart draws a report as its visual says: the measure chosen, stacked, goals, series and colours. */
+export const chartSettings = (visual: Visual | undefined): ChartSettings => ({
+  measure: visual?.measure,
+  stacked: visual?.stacked,
+  goals: visual?.goals,
+  series: visual?.series,
+  colors: visual?.colors,
+  categoryColors: visual?.categoryColors,
+});
 
 /** The measures a visual is of, as a key that changes with them (what each aggregates or works out, and the dataset). */
 export const measuresKey = (spec: QuerySpec) =>
   JSON.stringify([spec.dataset, spec.measures.map((m) => (isFormula(m) ? [m.agg, tryParse(m.formula) ? formulaText(tryParse(m.formula)!) : m.formula ?? ""] : identity(m)))]);
+
+/** A saved report's visual as its editor saves it over `saved` (the visual its run came with): the values' colours shown and
+ * taken back to their default go as null, so the server drops them and keeps those of values this person was not shown
+ * (server Visuals.KeepUnseenValueColors). */
+export function visualToSave(visual: Visual, saved: Visual): SavedVisual {
+  const gone = Object.keys(saved.categoryColors ?? {}).filter((key) => !visual.categoryColors?.[key]);
+  if (gone.length === 0) return visual;
+  return { ...visual, categoryColors: { ...visual.categoryColors, ...Object.fromEntries(gone.map((key) => [key, null])) } };
+}

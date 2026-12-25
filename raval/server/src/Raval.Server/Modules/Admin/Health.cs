@@ -180,6 +180,9 @@ public sealed class HealthService(
         // HTTPS certificate
         checks.Add(Certificate(monitoring));
 
+        // an antivirus command an earlier version kept in the database: no longer run (raval.json's is)
+        if (await AntivirusConfig.Check(db, options, ct) is { } antivirus) checks.Add(antivirus);
+
         // how clients reach the server: a reverse proxy on it that the network policy cannot tell from the console
         if (services.GetService<ProxyWatch>()?.Problems() is { Count: > 0 } proxy)
             checks.Add(new("clients", "نشانی کاربران", "warning", string.Join(" ", proxy)));

@@ -145,7 +145,10 @@ export function WorkspaceForms({ ws }: { ws: Workspace }) {
             render: (_, f) => (
               <Space>
                 {f.kind === "list" ? <DatabaseOutlined /> : <FormOutlined />}
-                <a onClick={() => nav(can(f, "view") || f.kind === "list" ? `/forms/${f.id}/records` : f.currentVersion ? `/forms/${f.key}/new` : `/forms/${f.id}/design`)}>{f.title}</a>
+                {/* its records for a reader, its fill page for whoever adds records there, their own records on a form they
+                    fill only through its process (a case form), the designer otherwise — as the header search opens it */}
+                <a onClick={() => nav(can(f, "view") || f.kind === "list" ? `/forms/${f.id}/records`
+                  : f.canSubmit ? `/forms/${f.key}/new` : f.currentVersion ? `/forms/${f.id}/records` : `/forms/${f.id}/design`)}>{f.title}</a>
                 {f.description && <span className="muted">{f.description}</span>}
               </Space>
             ),
@@ -161,7 +164,7 @@ export function WorkspaceForms({ ws }: { ws: Workspace }) {
             width: 360,
             render: (_, f) => (
               <Space wrap size={[8, 4]}>
-                {f.currentVersion && can(f, "add") && <Button size="small" onClick={() => nav(`/forms/${f.key}/new`)}>ثبت</Button>}
+                {f.canSubmit && <Button size="small" onClick={() => nav(`/forms/${f.key}/new`)}>ثبت</Button>}
                 {f.currentVersion && <Button size="small" onClick={() => nav(`/forms/${f.id}/records`)}>رکوردها</Button>}
                 {can(f, "manage_lists") && <Button size="small" icon={<EditOutlined />} onClick={() => nav(`/forms/${f.id}/design`)}>طراحی</Button>}
                 {(can(f, "manage_permissions") || can(f, "share")) && <PermissionsButton item={f.kind === "list" ? "list" : "form"} size="small" onClick={() => setPerm(f)} />}

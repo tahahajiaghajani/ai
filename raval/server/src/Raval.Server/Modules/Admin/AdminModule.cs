@@ -71,6 +71,7 @@ public sealed class AdminModule : IModule
         DeadLetterService.Map(api);
         KeyEscrowService.Map(api);
         HardwareTierService.Map(api);
+        AntivirusConfig.Map(api);
 
         var g = api.Group("/admin", "admin");
         g.MapGet("/health", async (UserContext who, AccessService access, HealthService health, CancellationToken ct) =>

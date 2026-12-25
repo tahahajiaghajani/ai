@@ -739,7 +739,27 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   the second unit's are lines on the second; a third unit has no axis until one is freed. «سری‌ها» sets each
   measure's mark (bars or a line), axis or hiding — kept in the saved visual as `visual.series` (per measure column:
   `type` bar|line, `axis` right|left, `hidden`); a measure asked onto an axis another unit holds is drawn on the free
-  one, and the tooltip gives every value in its own format. Other charts show one unit at a time. A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
+  one, and the tooltip gives every value in its own format. Other charts show one unit at a time. **Colours**
+  (`visual.colors` per measure column, `visual.categoryColors` per value of a grouping; set in «رنگ سری‌ها» by whoever
+  may change the report — a row for each series, bar, part, stage, block, polygon, bubble or node the chart draws now,
+  with the palette's tokens and «پیش‌فرض») are tokens, never a typed colour: the chart palette's eight hues in their
+  order (`blue`, `orange`, `teal`, `yellow`, `pink`, `green`, `violet`, `red`: the slots of series without one) and
+  `success`, `warning`, `error` (the goals' status colours), `info` (a calm blue) and `neutral` (a grey darker than
+  «سایر»'s), each with a step for a light surface and one for a dark one (`ChartPalette` ↔ web `charts/colors.ts`, both
+  reading `tests/Reports/chart-colors.json`, which names the text that reads inside each too). A value is named by its
+  raw value, never its label: text as it is, a number as JavaScript writes it, yes or no as `true`/`false`, none as the
+  empty text (`ChartColors.Key` ↔ `valueKey`). A measure's colour paints its series (bars, line, legend); a value's paints
+  a second grouping's series, a pie's or donut's part, a funnel's stage (its text white or the ink, whichever reads on
+  it), a treemap's block, a radar's polygon, a bubble and a sankey node, and the bars of a result of one measure drawn
+  alone (no previous period beside them) each take their category's. «سایر» and the previous period stay grey;
+  heatmaps, calendars, the map, gauges, tiles, tables and infographics keep their scales. The server refuses a word that
+  is no token, more than 100 values or a value longer than 200 characters (422 «رنگ سری‌های گزارش درست نیست.», each
+  error at `visual.colors.m0`, `visual.categoryColors.<value>`). A value's colour names the value, so it goes only with
+  a run, and only for the values that run's result shows its viewer (`Visuals.ForResult`: none of rows a filter keeps
+  from them, of a masked field or of data they cannot read); a report's or a dashboard's description has none (and a
+  dashboard's leaves out the reports whose data its viewer cannot read). An editor saves the colours they were shown —
+  one taken back to its default as `null` — and the server keeps those of the values they were not
+  (`Visuals.KeepUnseenValueColors`). A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
   a select's options, process steps (`FieldDef.StageSql`) by where in their cases they come — with the conversion
   from the first and the previous stage; it takes 2–10 stages of an uncut result. **Goals** (a saved report's
   `visual.goals`, per measure column `m0`…, set in «هدف» by whoever may change the report): a target (green when
@@ -749,7 +769,7 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   show «نسبت به هدف», gauges draw the red/amber/green track and a mark at the target, table cells their colours.
   The server keeps only what it knows of a visual (`Visuals.Clean`) and refuses a goal that contradicts itself
   (422; the same checks in `charts/goals.ts`). A visual is of its spec's measures: when they change, its goals,
-  series and chosen measure follow their measure (its aggregation of its field, the n-th of equal ones the n-th) to
+  series, colours and chosen measure follow their measure (its aggregation of its field, the n-th of equal ones the n-th) to
   its new column and go with a measure removed — the saved one when a spec is saved without a visual
   (`Visuals.Realign`), the one being edited when the report page previews an edited spec (`visual.ts`); a visual
   saved with a spec is that spec's. A **pivot** takes 2–3 groupings and any measures: the last
@@ -855,8 +875,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   title, period, unit and date (`.rpt-print-title`).
   A **PDF** («PDF» beside «چاپ» and «اکسل») is drawn by the server (`ReportPdf` on `Core/Pdf`: no browser, Office or
   library of others draws it; HarfBuzz shapes the Persian text, the bundled Vazirmatn is embedded, and the text reads
-  back — copied, searched, PdfPig — in its logical order): `POST /api/reports/pdf` (`{spec, title?}`, drawn as
-  `spec.chart`), `GET /api/reports/{id}/pdf?chart=` (the chart on screen, else the saved one) and
+  back — copied, searched, PdfPig — in its logical order): `POST /api/reports/pdf` (`{spec, title?, visual?}`, drawn
+  as `spec.chart`), `GET /api/reports/{id}/pdf?chart=` (the chart on screen, else the saved one), `POST
+  /api/reports/{id}/pdf` (`{chart?, visual?}`: in the colours of the visual on screen, saved or not) and
   `GET|POST /api/dashboards/{id}/pdf` (POST with the run's body: the period and unit the viewer chose; GET the saved
   ones), each by its Excel file's rule (403 «خروجی و چاپ», 404 for a report one may not open) and audited as it is
   (`report.exported` / `dashboard.exported` with `format: pdf`). It is what the reader may see — their rows, masks and
@@ -864,14 +885,22 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   title, «دوره:» and «تهیه‌شده در» with the Tehran time in Jalali, and ends with «تهیه‌شده برای» the reader and «صفحهٔ n
   از N»; numbers read as on screen (the web's formats, Persian digits). A report is its chart as the web draws it —
   bar/column (grouped or stacked), horizontal bar, line, area, pie and donut (eight slices, the rest «سایر»), funnel,
-  KPI tiles, gauge (its share as a bar); any other chart (treemap, map, …) as its table alone —, its rows with «جمع کل»
+  KPI tiles, gauge (its share as a bar); any other chart (treemap, map, …) as its table alone —, in the colours its
+  visual gives (the saved one's, else those the browser sends, checked as a saved one's are; light steps on paper), its rows with «جمع کل»
   (the database's totals; at most 1,000 rows, with a note that the Excel file has all; a page turned sideways for more
   than seven columns — a chart then takes at most what that page holds under its heading, a horizontal bar chart of many
   groups with thinner bars) and its summary; a dashboard is its description, its widgets in order (a KPI widget as its
-  tiles) and its text blocks. A **scheduled delivery** sends an Excel file or a PDF of each recipient's own result
+  tiles) and its text blocks. A widget that does not run for its viewer is in its place under its own title, as the
+  dashboard's page shows it: when they may not read its report or its data (the run answers 403/404 for it, security
+  trimming) a quiet «دادهٔ این ابزارک برای شما در دسترس نیست» — in the muted colour on the page and in the PDF, no
+  error colour —, any other failure its error: a widget broken for everyone among them (410 `widget_broken`,
+  `ReportStore.WidgetData`), a warning on the page and in its PDFs — its report deleted, to whoever views the dashboard,
+  or its form deleted, unpublished or not built, to whoever may change the dashboard (to a reader that data stays as
+  quiet as data they may not read). A **scheduled delivery** sends an Excel file or a PDF of each recipient's own result
   (`format` xlsx|pdf on the schedule, xlsx by default; «فایل ارسالی»): the very file that recipient takes from the
   report or dashboard themselves (`ReportStore.DashboardSheets` makes both for a dashboard: its saved filters, its text
-  blocks and KPI tiles; a dashboard of text blocks alone is delivered too), and its audit names the format.
+  blocks and KPI tiles; a dashboard of text blocks alone is delivered too, one with nothing its recipient may read is
+  not), and its audit names the format.
 - **Analytics (real data, no LLM needed):** process mining from `bpm.activity_log` (directly-follows graph with
   frequency/performance, variants, rework/loops, handovers between people/units, bottlenecks, conformance against
   the model's flows); forecasting (Holt-Winters/ETS with intervals) of case and task volumes; **SLA-breach risk**
@@ -971,8 +1000,10 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   start, recovery restart, depends on RavalDB), firewall rule, `setup-url.txt` with the first-run link, model
   files found next to the installer copied to `<data>\models`. `raval uninstall [--purge]`, `raval status`,
   `raval backup [--out]` (raval.json copied without its secrets: no backup holds the master key), `raval restore
-  <file>` (stops the service; keeps the server's key for a backup of it, adopts the escrowed key of `--key-file` on
-  other hardware, refuses before replacing anything otherwise unless `--keep-key`), `raval key status|export|verify`
+  <file>` (stops the service; a backup or a package restored as a package uploaded on the Operations page is, into
+  `<db>__restore` as the application's account and swapped, `docs/spec/DEMO.md` §2.3; keeps the server's key for a
+  backup of it, adopts the escrowed key of `--key-file` on other hardware, refuses before replacing anything otherwise
+  unless `--keep-key`), `raval key status|export|verify`
   (the master key's escrow), `raval models list|import`.
   Linux/macOS: the same verbs print what they would do or support a `--dev` mode where it makes sense.
 - `packaging/deps.json`: pinned URLs + SHA-256 of PostgreSQL 17 Windows binaries (EDB zip), pgvector tag +

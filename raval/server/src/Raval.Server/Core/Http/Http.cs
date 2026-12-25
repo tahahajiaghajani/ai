@@ -58,6 +58,8 @@ public class ApiException : Exception
     public static ApiException Forbidden(string message = "دسترسی لازم برای این کار را ندارید.") => new(403, "forbidden", message);
     public static ApiException NotFound(string message = "مورد خواسته‌شده پیدا نشد.") => new(404, "not_found", message);
     public static ApiException Conflict(string message, string code = "conflict") => new(409, code, message);
+    /// <summary>What was asked for is gone for good (a dashboard widget's report deleted): no refusal, so a page says so.</summary>
+    public static ApiException Gone(string message, string code = "gone") => new(410, code, message);
     public static ApiException TooMany(string message, int retryAfterSeconds) =>
         new(429, "too_many", message) { Extra = new { retryAfter = retryAfterSeconds } };
     public static ApiException Unavailable(string message, string code = "unavailable") => new(503, code, message);
@@ -135,6 +137,8 @@ public static class ErrorHandling
         BadHttpRequestException b => (b.StatusCode, "bad_request", "درخواست نادرست است.", null, null),
         JsonException => (400, "bad_json", "قالب داده‌های ارسالی درست نیست.", null, null),
         OperationCanceledException => (499, "cancelled", "درخواست لغو شد.", null, null),
+        // a blob's file gone from the store, or a row that names none of it (BlobStore.PathOf)
+        Raval.Core.Storage.BlobFileMissingException => (404, "file_missing", "فایل پیدا نشد.", null, null),
         PostgresException { SqlState: "23505" } => (409, "duplicate", "این مقدار تکراری است.", null, null),
         PostgresException { SqlState: "23503" } => (409, "in_use", "این مورد به داده‌های دیگری وابسته است.", null, null),
         PostgresException { SqlState: "40001" or "40P01" } => (409, "retry", "تداخل هم‌زمانی؛ دوباره تلاش کنید.", null, null),

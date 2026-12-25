@@ -5,7 +5,7 @@
 // starts again — the page waits on a full-screen state meanwhile and sends everyone to the sign-in page. Both are for a
 // system administrator who manages backups, in a session of their own.
 import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Card, Descriptions, Form, Input, Modal, Progress, Result, Space, Spin, Typography, Upload } from "antd";
+import { Alert, Button, Card, Descriptions, Form, Input, Modal, Progress, Result, Space, Spin, Typography, Upload, theme } from "antd";
 import { CloudDownloadOutlined, CloudUploadOutlined, DownloadOutlined, InboxOutlined, UploadOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api, apiError, errorMessage, networkError } from "@/app/api";
@@ -342,6 +342,7 @@ export async function checkRestore(id: string): Promise<RestoreCheck> {
 
 /** «در حال بازگردانی…» over the whole page until the server is back: then the sign-in page, or the error of a failed one. */
 export function RestoringScreen({ restoring, onBack }: { restoring: Restoring; onBack: () => void }) {
+  const { token } = theme.useToken();
   const [phase, setPhase] = useState<"stopping" | "down" | "failed">("stopping");
   const [error, setError] = useState("");
   useEffect(() => {
@@ -372,7 +373,7 @@ export function RestoringScreen({ restoring, onBack }: { restoring: Restoring; o
   }, [restoring.id]);
   return (
     <div role="dialog" aria-modal="true" aria-label="در حال بازگردانی"
-      style={{ position: "fixed", inset: 0, zIndex: 2000, background: "#fff", display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
+      style={{ position: "fixed", inset: 0, zIndex: 2000, background: token.colorBgContainer, display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
       {phase === "failed" ? (
         <Result status="error" title="بازگردانی انجام نشد" subTitle={<><div>{error}</div><div className="muted">پایگاه دادهٔ پیشین سر جای خود ماند.</div></>}
           extra={<Button type="primary" onClick={onBack}>بازگشت</Button>} />
@@ -393,11 +394,19 @@ export function RestoringScreen({ restoring, onBack }: { restoring: Restoring; o
 
 const recent = (at?: string | null) => !!at && Date.now() - new Date(at).getTime() < 7 * 24 * 3600 * 1000;
 
-/** Whether the last restore asks for the stored secrets again: a package of another master key whose database holds
- * secrets the key in use cannot open (the server's `unreadableSecrets`), so not one that holds none (a demo). Not known
- * (null, or a restore by an earlier version) is taken as so. */
-const asksForSecrets = (last: { keyPlan?: string; unreadableSecrets?: boolean | null }) =>
-  last.keyPlan === "foreign" && last.unreadableSecrets !== false;
+const SECRETS_UNREADABLE = "برخی رمزهای ذخیره‌شده با کلید اصلی باز نمی‌شوند و باید دوباره وارد شوند.";
+
+/** What the last restore says of the stored secrets: asked again when the restored database holds secrets the key in use
+ * cannot open (the server's `unreadableSecrets`, asked of the live database also when a restore cut off after the swap is
+ * finished at the next start), whatever the key plan — so not after a package that holds none (a demo). A package of
+ * another master key whose answer is not known (null, or a restore by an earlier version) is taken as so. */
+const secretsNotice = (last: { keyPlan?: string; unreadableSecrets?: boolean | null }) =>
+  last.keyPlan === "foreign"
+    ? last.unreadableSecrets !== false ? "با کلید اصلی دیگری نوشته شده بود: رمزهای ذخیره‌شده را دوباره وارد کنید." : null
+    : last.unreadableSecrets === true ? SECRETS_UNREADABLE : null;
+
+/** What the outcome restored: a backup (`raval restore` of a backup folder or dump) or a file (a package). */
+const restoreOf = (last: { source?: string }) => last.source === "backup" ? "بازگردانی پشتیبان" : "بازگردانی از فایل";
 
 /** The last restore from a file (the server keeps it in <data>/restore/last.json, the database being replaced) and one waiting. */
 export function LastRestore() {
@@ -411,7 +420,7 @@ export function LastRestore() {
           title={<>بازگردانی «<Ltr>{pending.fileName}</Ltr>» در انتظار راه‌اندازی دوبارهٔ سرور است.</>} />
       )}
       {last && !last.ok && (
-        <Alert type="error" showIcon style={{ marginBottom: 8 }} title="آخرین بازگردانی از فایل انجام نشد؛ پایگاه دادهٔ پیشین سر جای خود ماند."
+        <Alert type="error" showIcon style={{ marginBottom: 8 }} title={`آخرین ${restoreOf(last)} انجام نشد؛ پایگاه دادهٔ پیشین سر جای خود ماند.`}
           description={(
             <>
               <div>{last.error}</div>
@@ -425,11 +434,12 @@ export function LastRestore() {
       )}
       {last?.ok && recent(last.at) && (
         <Alert type="success" showIcon closable style={{ marginBottom: 8 }}
-          title={<>بازگردانی از فایل «<Ltr>{last.fileName}</Ltr>» در {formatJalali(last.at, true)} انجام شد.</>}
+          title={<>{restoreOf(last)} «<Ltr>{last.fileName}</Ltr>» در {formatJalali(last.at, true)} انجام شد.</>}
           description={(
             <>
-              {asksForSecrets(last) && <div>با کلید اصلی دیگری نوشته شده بود: رمزهای ذخیره‌شده را دوباره وارد کنید.</div>}
-              {((last.warnings ?? []) as string[]).map((w) => <div key={w}>{w}</div>)}
+              {secretsNotice(last) && <div>{secretsNotice(last)}</div>}
+              {/* earlier versions put the notice among the warnings */}
+              {((last.warnings ?? []) as string[]).filter((w) => w !== SECRETS_UNREADABLE).map((w) => <div key={w}>{w}</div>)}
               {last.before && <div className="muted">پایگاه دادهٔ پیشین: <Ltr>{last.before}</Ltr></div>}
             </>
           )} />
