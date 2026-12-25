@@ -500,12 +500,12 @@ public sealed class DemoHr : IDemoWorkspace
             comment: "این روزها هم‌زمان با بازرسی سالانهٔ بایگانی است؛ لطفاً برای هفتهٔ بعد از آن درخواست دهید.", ct: ct);
         await ctx.ExpectEnded(rejected.Id, Rejected, ct);
 
-        // ... and asked again the next morning for three days of the week after the inspection: approved, registered
+        // ... and asks the next morning for three days of the week after the inspection instead: approved, registered
         await ctx.At(-1, "08:45", ct);
         var again = await ctx.StartCase("sec.archive", LeaveKey, new JsonObject
         {
             ["leaveType"] = "annual", ["fromDate"] = ctx.StepDay(26), ["toDate"] = ctx.StepDay(28), ["contactMobile"] = "09121000117",
-            ["reason"] = "شرکت در مراسم عروسی برادر (پس از بازرسی سالانهٔ بایگانی)",
+            ["reason"] = "سفر خانوادگی، در هفتهٔ پس از بازرسی سالانهٔ بایگانی",
         }, ct);
         await ctx.At(-1, "10:20", ct);
         await ctx.CompleteTask("sec.head", again.Id, Leave.ManagerApproval, "approve", ct: ct);
