@@ -3,7 +3,7 @@ import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useLocation } from "react-router";
 import { fakeApi, renderRoutes, typeInto, waitFor, click } from "@/modules/process/testing";
-import { GlobalSearch, type SearchAnswer } from "./GlobalSearch";
+import { excerptPieces, GlobalSearch, type SearchAnswer, type SearchExcerpt } from "./GlobalSearch";
 
 let page: Awaited<ReturnType<typeof renderRoutes>> | null = null;
 
@@ -181,6 +181,93 @@ describe("GlobalSearch", () => {
     await waitFor(() => where() === "/forms/f9/records/r5", "the record page");
   });
 
+  it("shows under a result the piece of text it was found by, the words the server found marked", async () => {
+    const text = "شرح: پرداخت صورت‌حساب‌های معوق شعبهٔ مرکزی";
+    const at = (word: string): [number, number] => [text.indexOf(word), text.indexOf(word) + word.length];
+    const passage = "…ماده ۷: صدور ضمانت‌نامه‌های ارزی برای مشتریان";
+    fakeApi({
+      "GET /search": (): SearchAnswer => ({
+        q: "صورت‌حساب‌های معوق",
+        groups: [
+          {
+            kind: "records", label: "رکوردها", more: false, timedOut: false,
+            items: [
+              { id: "r1", link: "/forms/f1/records/r1", number: "EX-1405-0001", title: "پروندهٔ نمونه", formTitle: "پرونده‌ها",
+                excerpt: { text, marks: [at("صورت‌حساب‌های"), at("معوق")] } },
+              // its title shows the words: no excerpt
+              { id: "r2", link: "/forms/f1/records/r2", number: "EX-1405-0002", title: "صورت‌حساب‌های معوق" },
+            ],
+          },
+          {
+            kind: "documents", label: "اسناد", more: false, timedOut: false,
+            items: [{ id: "d1", link: "/documents/d1", name: "آیین-نامه.pdf", libraryName: "مقررات",
+              excerpt: { text: passage, marks: [[passage.indexOf("ضمانت"), passage.indexOf("ضمانت") + 14]] } }],
+          },
+        ],
+      }),
+    });
+    page = await renderRoutes(shell, "/");
+    await act(async () => { input().focus(); });
+    await act(async () => typeInto(input(), "صورت‌حساب‌های معوق"));
+    await waitFor(() => optionTexts().length === 3, "the results");
+    const [record, titled, doc] = document.querySelectorAll(".ant-select-item-option");
+    const line = record.querySelector(".search-excerpt")!;
+    expect(line.textContent).toBe(text);
+    expect([...line.querySelectorAll("mark")].map((m) => m.textContent)).toEqual(["صورت‌حساب‌های", "معوق"]);
+    // it wraps inside the option (whose text keeps to one line); a Latin excerpt would read left to right
+    expect((line as HTMLElement).style.whiteSpace).toBe("normal");
+    expect(line.getAttribute("dir")).toBe("auto");
+    // the result's own lines stay as they were
+    expect(record.textContent).toContain("پروندهٔ نمونه");
+    expect(record.textContent).toContain("EX-1405-0001");
+    expect(titled.querySelector(".search-excerpt")).toBeNull();
+    expect([...doc.querySelectorAll(".search-excerpt mark")].map((m) => m.textContent)).toEqual(["ضمانت‌نامه‌های"]);
+    // a chosen result opens as before
+    await click(record as HTMLElement);
+    await waitFor(() => where() === "/forms/f1/records/r1", "the record page");
+  });
+
+  it("keeps the list of results on a narrow screen, moved sideways when it is wider than the room beside the box", async () => {
+    // a screen 420 px wide whose box (233 px) ends 47 px before its right edge: the list (400 px) opened under the box
+    // from its right edge, as right to left pages open it, would begin 27 px before the screen does and cut the
+    // excerpts' first words
+    const screen = { width: 420, height: 844 };
+    const box = { x: 140, y: 20, width: 233, height: 32 };
+    const px = (v: string) => (v === "" || v === "auto" ? null : parseFloat(v));
+    const at = (x: number, y: number, width: number, height: number) =>
+      ({ x, y, left: x, top: y, width, height, right: x + width, bottom: y + height, toJSON: () => ({}) }) as DOMRect;
+    const html = document.documentElement;
+    Object.defineProperty(html, "clientWidth", { configurable: true, get: () => screen.width });
+    Object.defineProperty(html, "clientHeight", { configurable: true, get: () => screen.height });
+    // where things are drawn: the list where its style puts it, from the left or from the right edge of the screen
+    const rects = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this instanceof HTMLElement && this.classList.contains("ant-select-dropdown")) {
+        const { left, right, top, bottom, width } = this.style;
+        const w = px(width) ?? 0, h = 300;
+        const x = px(left) ?? (px(right) === null ? 0 : screen.width - px(right)! - w);
+        const y = px(top) ?? (px(bottom) === null ? 0 : screen.height - px(bottom)! - h);
+        return at(x, y, w, h);
+      }
+      return this.closest(".ant-select") ? at(box.x, box.y, box.width, box.height) : at(0, 0, 0, 0);
+    });
+    try {
+      fakeApi({ "GET /search": () => answer });
+      page = await renderRoutes(shell, "/");
+      await act(async () => { input().focus(); });
+      await act(async () => typeInto(input(), "SX-1405-0001"));
+      await waitFor(() => optionTexts().length > 0, "the results");
+      const list = document.querySelector<HTMLElement>(".ant-select-dropdown")!;
+      await waitFor(() => px(list.style.right) !== null, "the list placed");
+      const left = screen.width - px(list.style.right)! - 400;
+      // on the screen, as close to the box as it can be
+      expect(left).toBe(0);
+    } finally {
+      rects.mockRestore();
+      Reflect.deleteProperty(html, "clientWidth");
+      Reflect.deleteProperty(html, "clientHeight");
+    }
+  });
+
   it("says when nothing is found", async () => {
     fakeApi({ "GET /search": () => ({ q: "هیچ", groups: answer.groups.map((g) => ({ ...g, items: [], more: false, timedOut: false })) }) });
     page = await renderRoutes(shell, "/");
@@ -188,5 +275,25 @@ describe("GlobalSearch", () => {
     await act(async () => typeInto(input(), "هیچ"));
     await waitFor(() => document.body.textContent?.includes("چیزی پیدا نشد.") === true, "the empty answer");
     expect(optionTexts()).toEqual([]);
+  });
+});
+
+describe("excerptPieces", () => {
+  const pieces = (excerpt: SearchExcerpt) => excerptPieces(excerpt).map((p) => (p.marked ? `[${p.text}]` : p.text)).join("");
+
+  it("marks the server's ranges in UTF-16 positions, as JavaScript counts them", () => {
+    expect(pieces({ text: "شرح: صورت‌حساب معوق", marks: [[5, 14], [15, 19]] })).toBe("شرح: [صورت‌حساب] [معوق]");
+    // a character outside the basic plane is two positions
+    expect(pieces({ text: "😀 کهربا", marks: [[3, 8]] })).toBe("😀 [کهربا]");
+    expect(pieces({ text: "کهربا", marks: [[0, 5]] })).toBe("[کهربا]");
+    expect(pieces({ text: "بی‌نشان", marks: [] })).toBe("بی‌نشان");
+  });
+
+  it("leaves out a range out of order, empty, overlapping or outside the text", () => {
+    const text = "الف ب ج";
+    expect(pieces({ text, marks: [[4, 5], [0, 3]] })).toBe("الف [ب] ج");
+    expect(pieces({ text, marks: [[0, 3], [2, 5]] })).toBe("[الف] ب ج");
+    expect(pieces({ text, marks: [[2, 2], [6, 99], [-1, 1]] })).toBe(text);
+    expect(pieces({ text, marks: [[0.5, 3] as [number, number]] })).toBe(text);
   });
 });

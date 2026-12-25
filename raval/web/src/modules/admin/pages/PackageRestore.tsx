@@ -5,7 +5,7 @@
 // starts again — the page waits on a full-screen state meanwhile and sends everyone to the sign-in page. Both are for a
 // system administrator who manages backups, in a session of their own.
 import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Card, Descriptions, Form, Input, Modal, Progress, Result, Space, Spin, Typography, Upload, theme } from "antd";
+import { Alert, Button, Card, Descriptions, Form, Input, Modal, Progress, Result, Space, Spin, Tooltip, Typography, Upload, theme } from "antd";
 import { CloudDownloadOutlined, CloudUploadOutlined, DownloadOutlined, InboxOutlined, UploadOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api, apiError, errorMessage, networkError } from "@/app/api";
@@ -73,9 +73,13 @@ export function ExportButton() {
   );
 }
 
-/** «دریافت» of an export row. */
+/** «دریافت» of an export row: an icon in the backups table, its name in a tooltip and for screen readers. */
 export function DownloadButton({ id }: { id: string }) {
-  return <Button size="small" type="link" href={downloadUrl(id)} icon={<DownloadOutlined />}>دریافت</Button>;
+  return (
+    <Tooltip title="دریافت">
+      <Button size="small" type="link" href={downloadUrl(id)} icon={<DownloadOutlined />}><span className="sr-only">دریافت</span></Button>
+    </Tooltip>
+  );
 }
 
 /** Streams a package to the server (up to tens of gigabytes: XMLHttpRequest for the progress bar; the body is the file). */

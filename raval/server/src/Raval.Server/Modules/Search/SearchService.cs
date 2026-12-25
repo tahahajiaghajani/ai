@@ -7,6 +7,8 @@ using Raval.Core.Data;
 using Raval.Core.Persian;
 using Raval.Modules.Bpm.Api;
 using Raval.Modules.Documents;
+using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Print;
 using Raval.Modules.Forms.Services;
 
 namespace Raval.Modules.Search;
@@ -25,10 +27,13 @@ namespace Raval.Modules.Search;
 /// <item>forms and workspaces the person may browse, by name.</item>
 /// </list>
 /// Ranked (an exact number first, then the words' rank, then the latest) and capped (<c>limit</c> per group, and
-/// <c>more</c> when there are others). The statements do not grow with the number of forms — after a permission change
-/// too: the securables and ACLs of the forms are read at once (<see cref="AccessService.Warm"/>) — and every group runs
-/// within what is left of <see cref="SearchLimits.Budget"/> (at most <see cref="SearchLimits.GroupBudget"/>): a group that
-/// does not finish in time is answered empty with <c>timedOut</c>, the others still come.
+/// <c>more</c> when there are others). A record or document found by words its title does not show carries an
+/// <c>excerpt</c> (<see cref="Excerpt"/>): a short piece of the text it was found by, the words marked — taken only from
+/// what the search reads for the person (a record's values its search text holds, the texts of the document version they
+/// read). The statements do not grow with the number of forms — after a permission change too: the securables and ACLs of
+/// the forms are read at once (<see cref="AccessService.Warm"/>) — and every group runs within what is left of
+/// <see cref="SearchLimits.Budget"/> (at most <see cref="SearchLimits.GroupBudget"/>): a group that does not finish in time
+/// is answered empty with <c>timedOut</c>, the others still come.
 /// </summary>
 public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, RecordSecurity security, AccessService access,
     ProcessQueries processes, DocAccess documents, SearchLimits limits)
@@ -117,11 +122,13 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
     {
         public Guid Id { get; set; }
         public Guid FormId { get; set; }
+        public int FormVersion { get; set; }
         public string? Number { get; set; }
         public string? Title { get; set; }
         public string Status { get; set; } = "";
         public DateTime UpdatedAt { get; set; }
         public bool Exact { get; set; }
+        public JsonObject Data { get; set; } = [];
     }
 
     private async Task<Group> Records(UserContext who, string text, int size, List<(FormRow Form, Perm Perms)> visible, CancellationToken ct)
@@ -135,7 +142,7 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         args.Add("limit", size + 1);
         // the number: the records_number_norm_idx expression; the words: records_search_idx — then each form's own rules
         var hits = (await db.Query<RecordHit>($"""
-            select r.id, r.form_id, r.number, r.title, r.status, r.updated_at,
+            select r.id, r.form_id, r.form_version, r.number, r.title, r.status, r.updated_at, r.data,
                    (r.number is not null and core.fa_normalize(r.number) = core.fa_normalize(@q)) as exact
             from forms.records r {RecordSecurity.Join}
             where r.deleted_at is null
@@ -145,10 +152,15 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
             limit @limit
             """, args, ct)).ToList();
         var byId = visible.ToDictionary(v => v.Form.Id, v => v.Form);
-        return Cap(hits.Select(h =>
+        var shown = hits.Take(size).ToList();
+        // the excerpts: each record's values as its version and the form's current version let them be searched
+        var words = SearchWords.Of(text, SearchForm.Records);
+        var versions = words is null ? [] : await schemas.Versions(shown.Select(h => (h.FormId, h.FormVersion)), ct);
+        var currentOf = current.ToDictionary(c => c.Form.Id, c => c.Schema);
+        return new Group(shown.Select(h =>
         {
             var form = byId[h.FormId];
-            return new JsonObject
+            var item = new JsonObject
             {
                 ["id"] = h.Id,
                 ["formId"] = h.FormId,
@@ -161,8 +173,23 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
                 ["exact"] = h.Exact,
                 ["link"] = $"/forms/{h.FormId}/records/{h.Id}",
             };
-        }).ToList(), size);
+            if (words is not null && versions.TryGetValue((h.FormId, h.FormVersion), out var schema)
+                && RecordExcerpt(words, h, schema, currentOf[h.FormId]) is { } excerpt)
+                item["excerpt"] = excerpt.ToJson();
+            return item;
+        }).ToList(), hits.Count > size);
     }
+
+    /// <summary>
+    /// The excerpt of a record (<see cref="Excerpts.Of"/>) from the values its search text holds and nothing else
+    /// (<see cref="ValueText.SearchParts"/>: no sensitive value, masked or not, no field hidden from anyone, no comment),
+    /// read by the record's version and by the form's current version as it is now — a field made sensitive or hidden
+    /// since stays out also before the record's search text is rewritten — each value after its field's label.
+    /// </summary>
+    private static Excerpt? RecordExcerpt(SearchWords words, RecordHit h, ParsedSchema schema, ParsedSchema current) =>
+        Excerpts.Of(words, SearchForm.Records, $"{h.Title} {h.Number}", ValueText.SearchParts(schema, h.Data, current).Select(p =>
+            new ExcerptSource(p.Field.Label, p.Field.Type == "richtext" ? PrintText.Html(p.Text) : p.Text,
+                PersianDigits: p.Field.Type is "number" or "currency" or "percent" or "rating" or "slider" or "date" or "datetime")));
 
     // ------------------------------------------------------------------ cases
 
@@ -227,6 +254,12 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         public Guid LibraryId { get; set; }
         public string LibraryName { get; set; } = "";
         public DateTime UpdatedAt { get; set; }
+        /// <summary>The version the person reads (<see cref="ReadScope.Joins"/>), and the summary only when it is of that
+        /// version (<see cref="DocumentService.WordsSql"/>).</summary>
+        public Guid? Vid { get; set; }
+        public string? Summary { get; set; }
+        public string[]? Tags { get; set; }
+        public JsonObject? Metadata { get; set; }
     }
 
     private async Task<Group> Documents(UserContext who, string text, int size, CancellationToken ct)
@@ -240,7 +273,8 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         // the documents whose words or content hold the text (documents_search_idx, chunks_tsv_idx), then the read scope and
         // the list's own rule on the version the person reads; a part of a file name inside a word is left to the library page
         var hits = (await db.Query<DocumentHit>($"""
-            select d.id, d.name, d.title, d.library_id, l.name as library_name, d.updated_at
+            select d.id, d.name, d.title, d.library_id, l.name as library_name, d.updated_at, vis.vid,
+                   case when d.summary_version_id = vis.vid then d.summary end as summary, d.tags, d.metadata
             from docs.documents d {scope.Joins}
             where d.id in (select x.id from docs.documents x where x.deleted_at is null and x.search @@ core.fa_tsquery(@q)
                            union select c.document_id from docs.chunks c where c.tsv @@ core.fa_tsquery(@q))
@@ -248,17 +282,65 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
             order by coalesce(ts_rank({DocumentService.WordsSql}, core.fa_tsquery(@q)), 0) desc, d.updated_at desc, d.id
             limit @limit
             """, args, ct)).ToList();
-        return Cap(hits.Select(h => new JsonObject
+        var shown = hits.Take(size).ToList();
+        // the excerpts: of each document's content, the passage of the version the person reads that the search finds best
+        var words = SearchWords.Of(text, SearchForm.Documents);
+        var vids = shown.Where(h => h.Vid is not null).Select(h => h.Vid!.Value).Distinct().ToArray();
+        var passages = words is null || vids.Length == 0 ? [] : (await db.Query<(Guid VersionId, string? Heading, string Content)>("""
+            select distinct on (c.version_id) c.version_id, c.heading, c.content
+            from docs.chunks c
+            where c.version_id = any(@vids) and c.tsv @@ core.fa_tsquery(@q)
+            order by c.version_id, ts_rank(c.tsv, core.fa_tsquery(@q)) desc, c.ord
+            """, new { vids, q = DocText.IndexNormalize(text) }, ct)).ToDictionary(c => c.VersionId, c => (c.Heading, c.Content));
+        var libraryOf = libraries.ToDictionary(l => l.Id);
+        return new Group(shown.Select(h =>
         {
-            ["id"] = h.Id,
-            ["name"] = h.Name,
-            ["title"] = h.Title,
-            ["libraryId"] = h.LibraryId,
-            ["libraryName"] = h.LibraryName,
-            ["updatedAt"] = h.UpdatedAt,
-            ["link"] = $"/documents/{h.Id}",
-        }).ToList(), size);
+            var item = new JsonObject
+            {
+                ["id"] = h.Id,
+                ["name"] = h.Name,
+                ["title"] = h.Title,
+                ["libraryId"] = h.LibraryId,
+                ["libraryName"] = h.LibraryName,
+                ["updatedAt"] = h.UpdatedAt,
+                ["link"] = $"/documents/{h.Id}",
+            };
+            var passage = h.Vid is { } vid && passages.TryGetValue(vid, out var p) ? p : default((string? Heading, string Content)?);
+            if (words is not null && Excerpts.Of(words, SearchForm.Documents, string.IsNullOrWhiteSpace(h.Title) ? h.Name : h.Title,
+                    DocumentTexts(h, passage, libraryOf.GetValueOrDefault(h.LibraryId))) is { } excerpt)
+                item["excerpt"] = excerpt.ToJson();
+            return item;
+        }).ToList(), hits.Count > size);
     }
+
+    /// <summary>
+    /// The texts a document may be shown by, those the search reads for the person (<see cref="DocumentService.TextMatchSql"/>):
+    /// the summary when it is of the version they read, the passage of that version's content, its tags and metadata, and
+    /// its file name when a title is shown instead — never a newer draft's text or summary for a reader of the published version.
+    /// </summary>
+    private static IEnumerable<ExcerptSource> DocumentTexts(DocumentHit h, (string? Heading, string Content)? passage, LibraryRow? library)
+    {
+        if (!string.IsNullOrWhiteSpace(h.Summary)) yield return new("خلاصه", h.Summary);
+        if (passage is { } p)
+        {
+            yield return new(null, p.Content, Joined: true);
+            if (!string.IsNullOrWhiteSpace(p.Heading)) yield return new(null, p.Heading);
+        }
+        if (h.Tags is { Length: > 0 } tags) yield return new("برچسب‌ها", string.Join("، ", tags));
+        foreach (var (key, value) in h.Metadata ?? [])
+            if (MetadataText(value) is { Length: > 0 } t)
+                yield return new(library?.Parsed.Columns.FirstOrDefault(c => c.Key == key)?.Label, t);
+        if (!string.IsNullOrWhiteSpace(h.Title)) yield return new("نام فایل", h.Name, Joined: true);
+    }
+
+    /// <summary>A metadata value as text: a value as it is, a person or an option by its name, a list joined.</summary>
+    private static string? MetadataText(JsonNode? v) => v switch
+    {
+        JsonValue => J.Text(v),
+        JsonObject o => J.Str(o, "name") ?? J.Str(o, "label"),
+        JsonArray a => string.Join("، ", a.Select(MetadataText).Where(t => !string.IsNullOrEmpty(t))),
+        _ => null,
+    };
 
     // ------------------------------------------------------------------ forms and workspaces
 
