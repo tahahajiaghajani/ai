@@ -43,6 +43,9 @@ internal static partial class PlainText
     /// <summary>«۱- کارمند: … ۲- مدیر مستقیم: … ۳- …» written on in one line.</summary>
     [GeneratedRegex(@"(?<=^|[\s:؛;.،])(?<n>[0-9۰-۹]{1,2})\s?[-–.)ـ]\s*(?=\p{L})", RegexOptions.Multiline)] private static partial Regex Item();
 
+    /// <summary>«و و و و …»: a word that is only repeated says no more than once, and the rules go over what opens a sentence word by word.</summary>
+    [GeneratedRegex(@"(?<!\p{L})(?<w>\p{L}+)(?:[\s\u200c]+\k<w>(?!\p{L})){3,}")] private static partial Regex OnlyRepeated();
+
     /// <summary>A list numbered from one inside a line, a line for each.</summary>
     private static string Listed(string text)
     {
@@ -64,7 +67,7 @@ internal static partial class PlainText
     /// <summary>The plain text, and whether something was understood that is to be looked at; null when nothing was to be made plain.</summary>
     public static (string Text, bool Guessed)? Rewrite(string text)
     {
-        var plain = Listed(text);
+        var plain = Listed(OnlyRepeated().Replace(text, "${w}"));
         var guessed = false;
         var back = Withdraw(Longer().Replace(plain, m => m.Groups["b"].Value + m.Groups["mid"].Value));
         if (back != plain) { plain = back; guessed = true; }

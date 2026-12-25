@@ -745,6 +745,20 @@ public static partial class PlanParser
         plan.CaseDue ??= part.CaseDue;
     }
 
+    /// <summary>What the agents' JSON has no place for, kept in a plan a model revised: others who may do a step instead, and the named step a
+    /// refusal goes back to — of the steps it left as they were.</summary>
+    public static void Keep(IEnumerable<PlanStep> before, IReadOnlyList<PlanStep> now)
+    {
+        var steps = Flatten(now).GroupBy(s => s.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+        foreach (var was in Flatten(before))
+        {
+            if (!steps.TryGetValue(was.Id, out var step) || step.Kind != was.Kind) continue;
+            foreach (var (old, one) in new[] { (was.Actor, step.Actor), (was.Notice?.To, step.Notice?.To), (was.Escalation?.To, step.Escalation?.To) })
+                if (old?.Or is { Count: > 0 } or && one is { Or: null } && one.Kind == old.Kind && ComposerText.Norm(one.Name ?? one.Text) == ComposerText.Norm(old.Name ?? old.Text)) one.Or = or;
+            if (was.RejectTo is { } back && step is { OnReject: "previous", RejectTo: null } && steps.ContainsKey(back)) step.RejectTo = back;
+        }
+    }
+
     /// <summary>The words for who does a step, whoever else may included («رئیس شعبه یا معاون شعبه»).</summary>
     public static string? Said(PlanActor? who) => who?.Or is { Count: > 0 } or ? string.Join(" یا ", or.Prepend(who).Select(a => a.Text)) : who?.Text;
 

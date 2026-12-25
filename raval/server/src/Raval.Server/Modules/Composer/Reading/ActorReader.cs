@@ -920,8 +920,9 @@ internal sealed class ActorReader
     private bool Opened(Clause c, int to)
     {
         var k = 0;
-        while (k <= to)
+        for (var leads = 0; k <= to; leads++)
         {
+            if (leads == ProcessText.MaxLeads) return false;
             // (a lead may stand right before words that were taken out: «و | بعد از تأیید …»)
             var n = _text.Starts(c.At[k], Lexicon.Leads, Run(c, k, to));
             if (n > 0 && k + n - 1 <= to) { k += n; continue; }
@@ -952,8 +953,9 @@ internal sealed class ActorReader
     private bool OnlyLeads(Clause c, int from, int to)
     {
         var k = from;
-        while (k <= to)
+        for (var leads = 0; k <= to; leads++)
         {
+            if (leads == ProcessText.MaxLeads) return false;
             var n = _text.Starts(c.At[k], Lexicon.Leads, Run(c, k, to));
             if (n == 0 || k + n - 1 > to) return false;
             k += n;
@@ -964,7 +966,7 @@ internal sealed class ActorReader
     /// <summary>The end of the unbroken words of a clause from one of them on, up to another.</summary>
     private static int Run(Clause c, int k, int to)
     {
-        while (k < to && c.At[k + 1] == c.At[k] + 1) k++;
+        for (var last = k + ProcessText.MaxPhrase; k < Math.Min(to, last) && c.At[k + 1] == c.At[k] + 1;) k++;
         return c.At[k] + 1;
     }
 

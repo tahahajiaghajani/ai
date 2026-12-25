@@ -890,14 +890,20 @@ internal sealed class ProcessText
         Starts(Word(at) is "فقط" or "تنها" ? at + 1 : at, Lexicon.When) > 0 && !Compares(c) && !c.At.Any(i => Lexicon.Negative.Contains(Tokens[i].Word))
         && (c.At.Any(i => Lexicon.Finished.Contains(Tokens[i].Word)) || !(Word(c.At[^1]) is "است" or "باشد" or "بود" or "باشه" or "هست" or "دارد" or "داشت"));
 
+    /// <summary>Most openings one after another («و سپس در پایان …»); more of them open nothing, and are not gone over again for every word.</summary>
+    public const int MaxLeads = 12;
+    /// <summary>No phrase of the word lists is longer.</summary>
+    public const int MaxPhrase = 8;
+
     /// <summary>Only words a clause may start with («و»، «سپس»، «در نهایت»).</summary>
     public bool OnlyLeads(IReadOnlyList<int> at)
     {
         var k = 0;
-        while (k < at.Count)
+        for (var leads = 0; k < at.Count; leads++)
         {
+            if (leads == MaxLeads) return false;
             var run = k;
-            while (run + 1 < at.Count && at[run + 1] == at[run] + 1) run++;
+            while (run + 1 < at.Count && run < k + MaxPhrase && at[run + 1] == at[run] + 1) run++;
             var n = Starts(at[k], Lexicon.Leads, at[run] + 1);
             if (n == 0) return false;
             k += n;

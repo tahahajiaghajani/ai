@@ -164,4 +164,23 @@ public class PlanParserTests
         Assert.DoesNotContain("کریم کریمی", said, StringComparison.Ordinal);
         Assert.DoesNotContain("سلیم سلیمی", said, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void What_a_model_has_no_words_for_stays_in_a_plan_it_revised()
+    {
+        PlanStep Step(string id, string kind, string who, string? reject = null) => new() { Id = id, Name = id, Kind = kind, OnReject = reject, Actor = new PlanActor { Text = who, Kind = ActorKinds.Role, Name = who } };
+        var before = new ComposerPlan { Steps = { Step("s1", StepKinds.Approval, "رئیس شعبه"), Step("s2", StepKinds.Task, "کارشناس حقوقی"), Step("s3", StepKinds.Approval, "مدیر مالی", "previous") } };
+        before.Steps[0].Actor!.Or = [new PlanActor { Text = "معاون شعبه", Kind = ActorKinds.Role, Name = "معاون شعبه" }];
+        before.Steps[2].RejectTo = "s1";
+        // the model answers the same steps, and one more
+        var same = new ComposerPlan { Steps = { Step("s1", StepKinds.Approval, "رييس شعبه"), Step("s2", StepKinds.Task, "کارشناس حقوقی"), Step("s4", StepKinds.Task, "اداره مالی"), Step("s3", StepKinds.Approval, "مدیر مالی", "previous") } };
+        PlanParser.Keep(before.Steps, same.Steps);
+        Assert.Equal("معاون شعبه", Assert.Single(same.Steps[0].Actor!.Or!).Name);
+        Assert.Equal("s1", same.Steps[3].RejectTo);
+        // …and somebody else for the first, which a refusal ends now
+        var other = new ComposerPlan { Steps = { Step("s1", StepKinds.Approval, "مدیر امور شعب"), Step("s3", StepKinds.Approval, "مدیر مالی", "end") } };
+        PlanParser.Keep(before.Steps, other.Steps);
+        Assert.Null(other.Steps[0].Actor!.Or);
+        Assert.Null(other.Steps[1].RejectTo);
+    }
 }

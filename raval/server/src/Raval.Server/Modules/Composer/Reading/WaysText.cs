@@ -138,10 +138,14 @@ internal sealed class WaysText : IWayWords
 
     private bool Opens(int i) => i == 0 || _text.SentenceOf(i) != _text.SentenceOf(i - 1);
 
+    /// <summary>Most openings before what a sentence says («و سپس در پایان …»).</summary>
+    private const int MaxLeads = 6;
+
     public bool Begins(int i)
     {
-        while (!Opens(i))
+        for (var leads = 0; !Opens(i); leads++)
         {
+            if (leads == MaxLeads) return false;
             if (Enumerable.Range(1, 4).FirstOrDefault(n => i - n >= 0 && _text.SentenceOf(i - n) == _text.SentenceOf(i) && _text.Starts(i - n, Lexicon.Leads) == n) is not (> 0 and var lead)) return _text.Tokens[i - 1].Number && _text.Tokens[i].Before.AsSpan().IndexOfAny(".)-–:") >= 0 && Opens(i - 1);
             i -= lead;
         }
@@ -150,7 +154,7 @@ internal sealed class WaysText : IWayWords
 
     public int After(int i)
     {
-        while (i < Count && _text.Starts(i, Lexicon.Leads) is > 0 and var n && i + n < SentenceEnd(i)) i += n;
+        for (var leads = 0; leads < MaxLeads && i < Count && _text.Starts(i, Lexicon.Leads) is > 0 and var n && i + n < SentenceEnd(i); leads++) i += n;
         return i;
     }
 

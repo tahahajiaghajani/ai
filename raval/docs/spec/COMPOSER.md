@@ -132,6 +132,12 @@ Commit runs in the person's own request.
 1. **The text is put in order**, each step leaving a text it does not concern as it is:
    - `PlainText`: what a writer takes back («نه ببخشید»), asks themselves («چه کسی تأیید می‌کند؟ رئیس شعبه.») or explains («یعنی …»);
      a list numbered inside one line gets its lines.
+   - `WriterText`: what a writer says of themselves («من رئیس شعبه هستم»، «خودم تأیید می‌کنم»، «مدیرم») is said of whoever they are — the role the text
+     gives them, whoever starts when they do the first thing, else «من»: a person the directory knows by whose description it is, their name in no
+     plan and no prompt. Texts in speech are `SpokenText`'s.
+   - `WaysText`: common ways of saying a thing, rewritten to the plain one the rules read right («تا وقتی که رئیس شعبه تأیید نکرده، اداره مالی نباید پول
+     را پرداخت کند» → «رئیس شعبه تأیید می‌کند. سپس …»). A table of `WayPattern`s, one for descriptions and one for later instructions; what a plain
+     form cannot hold (a stand-in, a rule of the form) becomes a note.
    - `LadderText`: whose approval how much needs («تا ۵۰ میلیون … رئیس شعبه، تا ۲۰۰ میلیون … مدیر مالی و بالاتر از آن …»), in one
      sentence or as a list, becomes one whole sentence per rung.
    - `SpokenText`: a wish in speech («می‌خوام خودم بنویسم …، بعد مدیرم تأیید کنه»).
@@ -147,6 +153,11 @@ Commit runs in the person's own request.
      with conditions of their own; `ConditionRanges` tells which. A model's decision asks the narrower limit first.
    - A refusal or a deadline said after a choice is of whichever case it was.
    - A form the text names is the organisation's own form when the person may see it.
+   - Somebody neither the directory nor the word lists know, who must do the work of a person («پزشک بانک باید … را تأیید کند»), is a step of their own
+     and asked about — never the one before.
+5. **A second look** (`SecondLook`): words that always say something and changed nothing in the plan — an amount, «هم‌زمان», «در غیر این صورت», «لازم
+   نیست/معاف», «قبل از …» something the text does not say, a refusal that leads nowhere — and steps that make no sense together (whoever asks
+   approves it, the same person twice, a range that holds nothing) are doubts.
 
 **What it does not know, it says.** The plan comes with:
 - `Unread`: sentences in no step, and names, amounts or durations of the text the plan lacks;
@@ -223,6 +234,8 @@ and, when it cannot decide, a question `actor:<stepId>`.
 | unit «واحد حقوقی» | `{rule: "candidates", principals: [{type: "org_unit", id, name}]}` |
 | unitManager | named unit → `{rule: "unitManager", unitFrom: "fixed", unitId, unitName}`; a kind → `{rule: "unitManager", unitFrom: "initiator", unitKind}`; else the initiator's unit |
 | initiator / initiatorManager / managerChain(levels 1–5) / previousManager | `initiator` / `initiatorManager` / `managerChain` + levels / `previousAssigneeManager` |
+| one of several (`or`: «رئیس شعبه یا معاون شعبه») | people, groups, units and roles of one unit → one `candidates` rule of all of them: whoever takes the task first. Rules the engine cannot join (`initiatorRole`, somebody's manager), or one of them nobody was found for → the first that was found, a warning, and the question `actor:<stepId>`. A notice goes to each of them |
+| the writer («من») | `{rule: "user"}` of the person whose composition it is, also when they may not see the directory |
 | sameAs step | `{rule: "sameAs", nodeId}` of that step's node (an earlier user task, else an issue) |
 | skill | `{rule: "skill", skills: [{skillId, name, minLevel}]}` |
 
@@ -264,7 +277,7 @@ What a rejection does (`OnReject`):
 |---|---|
 | `end` (default) | an end event «رد شد» |
 | `initiator` | a rework task «اصلاح درخواست» for the initiator, with outcomes resubmit/withdraw, as `BpmnWriter.ApprovalChain` does |
-| `previous` | back to the previous step |
+| `previous` | back to the previous step, or to the earlier step the plan names (`RejectTo`: «اگر مدیر مالی رد کرد به رئیس شعبه برگردد») when every path passes it and it is in no other parallel branch |
 | `continue` | on to the next step |
 
 `OnlyIf` adds a gateway «نیاز به این مرحله؟». Yes goes to the step; the default skips it. `Outcomes` become the task's
@@ -326,6 +339,9 @@ partial answers. These are the minimum shapes; O may add optional properties.
 ```
 `COND = { "text": "…", "field": "…label…", "op": "gt|gte|lt|lte|eq|neq|in|empty|notEmpty|isTrue|isFalse|contains",
 "value": "…", "values": ["…"], "step": "s2", "outcome": "approve|reject|…", "all": [COND], "any": [COND] }`
+
+The reading may also say `"or": [ACTOR]` in an actor (others who may do it instead) and `"rejectTo": "s1"` beside `"onReject": "previous"`; the agents
+are not asked for them, and a plan a model revises keeps them for the steps it leaves as they were (`PlanParser.Keep`).
 
 Conditions are one level deep (`all`/`any` hold plain conditions).
 

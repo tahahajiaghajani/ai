@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Raval.Modules.Composer;
 using Raval.Modules.Composer.Model;
+using Raval.Modules.Composer.Pipeline;
 using Raval.Modules.Composer.Reading;
 using Xunit.Abstractions;
 
@@ -94,6 +95,24 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
             catch (Exception e) { failed.Add($"{e.GetType().Name}: {e.StackTrace!.Split('\n').First(l => l.Contains("Raval", StringComparison.Ordinal)).Trim()}\n{text}\n{string.Join("\n", said)}"); }
         }
         Assert.True(failed.Count == 0, string.Join("\n\n", failed.Take(3)));
+    }
+
+    /// <summary>The longest text the API takes, made of nothing but the words the rules look at most: read in a moment, not in minutes (a walk
+    /// over all the words before each word, or a way of saying with many free parts, would show here).</summary>
+    [Theory]
+    [InlineData("و یا ")]
+    [InlineData("و سپس ")]
+    [InlineData("که و ")]
+    [InlineData("تا سه روز و ")]
+    [InlineData("به رئیس شعبه و معاون شعبه یا مدیر مالی ")]
+    [InlineData("اگر مبلغ بیشتر از ۵ میلیون تومان باشد رئیس شعبه تأیید می‌کند. ")]
+    [InlineData("برای همه همان کسی که تأیید کرده باید قبل از بعد از آن را ")]
+    public void A_text_made_to_be_slow_is_not(string unit)
+    {
+        var text = string.Concat(Enumerable.Repeat(unit, ComposerService.MaxDescription / unit.Length));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        ReadingPlanner.Make(new ProcessReading(text, [text[..Math.Min(text.Length, ComposerService.MaxInstruction)]], Names));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(20), $"{watch.Elapsed.TotalSeconds:0.0} s for {text.Length} characters of «{unit}»");
     }
 
     private static string Spoil(string text, Random rnd)

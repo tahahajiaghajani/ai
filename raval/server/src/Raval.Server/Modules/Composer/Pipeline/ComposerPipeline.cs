@@ -222,7 +222,10 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
             var revised = await Ask(run, ComposerStages.Structure, false, revision, ct);
             if (revised.Wait is { } w) return Waiting(w);
             if (revised.Json is not null && PlanParser.Structure(revised.Json) is { Steps.Count: > 0 } parsed)
+            {
+                if (!revising && read is not null) PlanParser.Keep(read.Plan.Steps, parsed.Steps);
                 return await Weigh(run, parsed.Steps, parsed, ct);
+            }
             return await WithoutModel(run, read, Why(revised, ComposerStages.Structure), ct);
         }
 
