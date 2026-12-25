@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Raval.Modules.Demo;
 using Raval.Tests.Infrastructure;
 using Xunit.Abstractions;
+using PdfReader = UglyToad.PdfPig.PdfDocument;
 
 namespace Raval.Tests.Demo;
 
@@ -13,7 +14,8 @@ namespace Raval.Tests.Demo;
 /// themselves: each dashboard and every report on it runs for its owner and for a reader who reads its data — every widget
 /// answers, with rows — and is listed in its workspace's «گزارش‌ها» tab; someone outside the readers neither finds nor runs
 /// any of them; a reader outside the team sees only the rows their permissions give them; the leave requests by type are
-/// the seeded records; and the example alert told pmo.head in the app, without an e-mail.
+/// the seeded records; the example alert told pmo.head in the app, without an e-mail; and the series that mean something wear
+/// the colours of what they mean.
 /// </summary>
 public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output) : IClassFixture<DemoFixture>
 {
@@ -217,6 +219,63 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
             select r.data->>'closedOn' from forms.records r join bpm.instances i on i.record_id = r.id where i.number = @number
             """, new { number = c.Number }));
         Assert.Equal(before, await Counts());
+    }
+
+    // ============================================================================================ colours
+    /// <summary>
+    /// The series and values that mean something wear the colour of what they mean: the risks' levels (critical an error, high a
+    /// warning, the calmer two calm), the contractors' invoices (paid done, under way calm, rejected an error), the projects by
+    /// their status, the letters by their case's and the documents published — each colour given to a measure that says so and
+    /// to a value the report groups by; the risks' file draws the levels in them, not in the palette's slots.
+    /// </summary>
+    [DbFact]
+    public async Task TheSeriesThatMeanSomethingWearTheColoursOfWhatTheyMean()
+    {
+        var pmo = await S.As(DemoReports.Pmo.Owner);
+        async Task<JsonNode> Saved(HttpClient client, string title) => await client.GetJson($"/api/reports/{await ReportId(title)}");
+        static List<string> Labels(JsonNode report) => [.. report["spec"]!["measures"]!.AsArray().Select(m => m!["label"]!.GetValue<string>())];
+        static Dictionary<string, string> Tokens(JsonNode? map) =>
+            map?.AsObject().ToDictionary(x => x.Key, x => x.Value!.GetValue<string>()) ?? [];
+
+        var risks = await Saved(pmo, DemoReports.Pmo.RisksByCategory);
+        Assert.Equal(["بحرانی", "بالا", "متوسط", "کم"], Labels(risks));
+        Assert.Equal(new() { ["m0"] = "error", ["m1"] = "warning", ["m2"] = "info", ["m3"] = "neutral" }, Tokens(risks["visual"]!["colors"]));
+        var invoices = await Saved(pmo, DemoReports.Pmo.InvoicesByContractor);
+        Assert.Equal(["پرداخت‌شده", "در جریان", "ردشده"], Labels(invoices));
+        Assert.Equal(new() { ["m0"] = "success", ["m1"] = "info", ["m2"] = "error" }, Tokens(invoices["visual"]!["colors"]));
+
+        // a value's colour is of a value the report groups by: the projects' statuses, the letters' case statuses
+        var projects = await Saved(pmo, DemoReports.Pmo.ProjectsByStatus);
+        Assert.Equal(new()
+        {
+            [DemoPmo.Projects.Proposed] = "neutral", [DemoPmo.Projects.Active] = "info", [DemoPmo.Projects.OnHold] = "warning", [DemoPmo.Projects.Closed] = "success",
+        }, Tokens(projects["visual"]!["categoryColors"]));
+        var statuses = ByGroup(await pmo.PostJson($"/api/reports/{await ReportId(DemoReports.Pmo.ProjectsByStatus)}/run", new { })).Keys;
+        Assert.Contains(DemoPmo.Projects.Active, statuses);
+        Assert.Subset(Tokens(projects["visual"]!["categoryColors"]).Keys.ToHashSet(), statuses.ToHashSet());
+
+        var edms = await S.As(DemoReports.Edms.Owner);
+        var letters = await Saved(edms, DemoReports.Edms.LettersByUnit);
+        var caseColors = Tokens(letters["visual"]!["categoryColors"]);
+        Assert.Equal(new() { ["active"] = "info", ["suspended"] = "warning", ["completed"] = "success", ["cancelled"] = "neutral", ["failed"] = "error" }, caseColors);
+        var run = await edms.PostJson($"/api/reports/{await ReportId(DemoReports.Edms.LettersByUnit)}/run", new { });
+        var drawn = run["result"]!["rows"]!.AsArray().Select(r => r!["d1"]?.ToString()).OfType<string>().ToHashSet();
+        Assert.Contains("active", drawn);
+        Assert.Subset(caseColors.Keys.ToHashSet(), drawn);
+        var approvals = await Saved(edms, DemoReports.Edms.ApprovalsByType);
+        Assert.Equal("منتشرشده", Labels(approvals)[1]);
+        Assert.Equal(new() { ["m1"] = "success" }, Tokens(approvals["visual"]!["colors"]));
+
+        // the dashboard's widget carries them, and the risks' file draws the levels in them, none in the palette's first slots
+        var dashboard = await pmo.PostJson($"/api/dashboards/{await DashboardId(DemoReports.Pmo.Dashboard)}/run", new { });
+        var widget = dashboard["widgets"]!.AsArray().First(w => w!["report"]?["title"]?.GetValue<string>() == DemoReports.Pmo.RisksByCategory)!;
+        Assert.Equal("error", widget["report"]!["visual"]!["colors"]!["m0"]!.GetValue<string>());
+        var file = await pmo.GetAsync($"/api/reports/{await ReportId(DemoReports.Pmo.RisksByCategory)}/pdf");
+        Assert.Equal(HttpStatusCode.OK, file.StatusCode);
+        using var pdf = PdfReader.Open(await file.Content.ReadAsByteArrayAsync());
+        int Filled(string hex) => pdf.GetPages().Sum(page => PdfText.Filled(page, hex).Count);
+        foreach (var token in new[] { "#dc3c3d", "#fbb315", "#1b64be", "#8c8c8c" }) Assert.True(Filled(token) > 0, $"no fill of {token}");
+        foreach (var slot in new[] { "#257de0", "#f47230", "#00b894", "#f2a600" }) Assert.Equal(0, Filled(slot));
     }
 
     // ============================================================================================ helpers

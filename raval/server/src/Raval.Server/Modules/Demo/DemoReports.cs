@@ -173,25 +173,32 @@ public sealed class DemoReports : IDemoWorkspace
                 Count("ریسک‌های باز", StillOpen()),
                 Count("همهٔ ریسک‌ها"),
             ]), Visual("kpi").With("goals", new JsonObject { ["m0"] = new JsonObject { ["better"] = "lower", ["target"] = 0, ["critical"] = 1 } }), ct);
+        // the levels in the colours of what they mean: critical an error, high a warning, the calmer two calm
         var byCategory = await Report(ctx, Pmo.Owner, ws, Pmo.RisksByCategory, "ریسک‌های هر دسته به تفکیک سطح (امتیاز احتمال × اثر)",
             Spec(risk, [Dim("category")], [
                 Count("بحرانی", critical),
                 Count("بالا", Band(8, 15)),
                 Count("متوسط", Band(4, 8)),
                 Count("کم", Band(1, 4)),
-            ]), Visual("stacked"), ct);
+            ]), Visual("stacked").With("colors", new JsonObject { ["m0"] = "error", ["m1"] = "warning", ["m2"] = "info", ["m3"] = "neutral" }), ct);
         var matrix = await Report(ctx, Pmo.Owner, ws, Pmo.RiskMatrix, "تعداد ریسک‌ها در هر خانهٔ احتمال وقوع و شدت اثر",
             Spec(risk, [Dim("probability"), Dim("impact")], [Count("ریسک‌ها")]), Visual("heatmap"), ct);
+        // paid in the colour of what is done, under way calm, rejected an error
         var byContractor = await Report(ctx, Pmo.Owner, ws, Pmo.InvoicesByContractor, "مبلغ پیش از مالیات صورتحساب‌های هر پیمانکار: پرداخت‌شده، در جریان و ردشده (ریال)",
             Spec(invoice, [Dim("contractor")], [
                 Measure("sum", "amount", "پرداخت‌شده", Cond("paymentDate", "notEmpty")),
                 Measure("sum", "amount", "در جریان", All(Cond("paymentDate", "empty"), Is("caseStatus", "active"))),
                 Measure("sum", "amount", "ردشده", All(Cond("voucherNumber", "empty"), Cond("caseStatus", "ne", "active"))),
-            ]), Visual("stacked"), ct);
+            ]), Visual("stacked").With("colors", new JsonObject { ["m0"] = "success", ["m1"] = "info", ["m2"] = "error" }), ct);
+        // a proposal grey, a running project calm, a stopped one a warning, a closed one done
         var projects = await Report(ctx, Pmo.Owner, ws, Pmo.ProjectsByStatus, "پروژه‌های سبد در هر وضعیت، بودجهٔ مصوب و میانگین پیشرفت آن‌ها",
             Spec("form:" + DemoPmo.ProjectsKey, [Dim("status")], [
                 Count("پروژه‌ها"), Measure("sum", "budget", "بودجهٔ مصوب"), Measure("avg", "progress", "میانگین پیشرفت"),
-            ]), Visual("donut", measure: "m0"), ct);
+            ]), Visual("donut", measure: "m0").With("categoryColors", new JsonObject
+            {
+                [DemoPmo.Projects.Proposed] = "neutral", [DemoPmo.Projects.Active] = "info", [DemoPmo.Projects.OnHold] = "warning",
+                [DemoPmo.Projects.Closed] = "success",
+            }), ct);
         var ccb = await Report(ctx, Pmo.Owner, ws, Pmo.CcbDecisions, "تصمیم‌های کمیته دربارهٔ درخواست‌های تغییر پروژه‌ها",
             Spec("tasks", [], [
                 Count("تصویب", Is("outcome", "approve")),
@@ -244,12 +251,17 @@ public sealed class DemoReports : IDemoWorkspace
                 Count("بازگشته", Cond("returnedOn", "notEmpty")),
                 Count("همهٔ درخواست‌های امانت"),
             ]), Visual("kpi"), ct);
-        // the case's status as a grouping, not a filter: readers who may see no case still read the chart (masked)
+        // the case's status as a grouping, not a filter: readers who may see no case still read the chart (masked); a running
+        // case calm, an ended one done, a suspended one a warning, a cancelled one grey, a failed one an error
         var letters = await Report(ctx, Edms.Owner, ws, Edms.LettersByUnit, "نامه‌های وارده‌ای که به هر واحد ارجاع شده، به تفکیک وضعیت پرونده",
-            Spec("form:" + DemoEdms.LetterKey, [Dim("receivingUnit"), Dim("caseStatus")], [Count("نامه‌ها")]), Visual("stacked"), ct);
+            Spec("form:" + DemoEdms.LetterKey, [Dim("receivingUnit"), Dim("caseStatus")], [Count("نامه‌ها")]), Visual("stacked").With("categoryColors", new JsonObject
+            {
+                ["active"] = "info", ["suspended"] = "warning", ["completed"] = "success", ["cancelled"] = "neutral", ["failed"] = "error",
+            }), ct);
         var approvals = await Report(ctx, Edms.Owner, ws, Edms.ApprovalsByType, "درخواست‌های تأیید سند و سندهای منتشرشدهٔ هر نوع",
             Spec("form:" + DemoEdms.ApprovalKey, [Dim("docType")], [Count("درخواست‌ها"), Count("منتشرشده", Cond("publishedOn", "notEmpty"))]),
-            Visual("bar"), ct);
+            // the documents published in the colour of what is done
+            Visual("bar").With("colors", new JsonObject { ["m1"] = "success" }), ct);
         var cases = await Report(ctx, Edms.Owner, ws, Edms.Processes, "پرونده‌های هر فرایند اسناد و مکاتبات و میانگین زمان چرخهٔ آن‌ها",
             ProcessView(processes), ProcessVisual(), ct);
 
