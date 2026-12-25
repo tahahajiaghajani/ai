@@ -529,6 +529,8 @@ Processes:
   - invoice at «پرداخت»;
   - a letter at «بررسی و ارجاع»;
   - a risk at the committee.
+- The risk register spans the four levels (two closed risks below the committee, «متوسط» and «کم», beside the «بالا»
+  and «بحرانی» ones), so «ریسک‌ها بر اساس دسته و سطح» draws each level in its colour.
 - A few records in the lists.
 
 Every case is driven through the engine as the people themselves (`StartCase` / `CompleteTask`), so seeding proves each

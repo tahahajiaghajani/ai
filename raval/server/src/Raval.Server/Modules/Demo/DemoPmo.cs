@@ -808,6 +808,60 @@ public sealed class DemoPmo : IDemoWorkspace
         }, ct: ct);
         await ctx.ExpectEnded(power.Id, Risk.Closed, ct);
 
+        // 2 × 3 = 6 («متوسط») and 1 × 3 = 3 («کم»), below the committee: «ریسک‌ها بر اساس دسته و سطح» draws every level in its
+        // colour — most of a portfolio's risks are not critical
+        await ctx.At(-9, "09:40", ct);
+        var certificate = await ctx.StartCase("infra.head", RiskKey, new JsonObject
+        {
+            ["project"] = "PRJ-101", ["title"] = "تمدید نشدن به‌موقع گواهی امنیتی درگاه شرکای بانکداری باز", ["category"] = "security",
+            ["description"] = "گواهی TLS درگاه شرکا سالانه تمدید می‌شود و یادآوری آن به صندوق نامهٔ یک نفر می‌رود.",
+            ["causes"] = "تمدید دستی گواهی‌ها و نبود پایش تاریخ انقضا",
+            ["consequences"] = "قطع اتصال شرکا تا نصب گواهی تازه",
+        }, ct);
+        await ctx.At(-9, "14:20", ct);
+        await ctx.CompleteTask("pm.hosseini", certificate.Id, Risk.Assessment, null, new JsonObject
+        {
+            ["probability"] = 2, ["impact"] = 3, ["riskOwner"] = ctx.UserValue("infra.head"), ["strategy"] = "mitigate",
+            ["responseActions"] = "پایش خودکار تاریخ انقضای گواهی‌ها و هشدار یک ماه پیش از آن به گروه زیرساخت", ["deadline"] = ctx.StepDay(10),
+        }, ct: ct);
+        await ctx.At(-7, "10:15", ct);
+        await ctx.CompleteTask("infra.head", certificate.Id, Risk.Actions, null, new JsonObject
+        {
+            ["actionsTaken"] = "پایش انقضای همهٔ گواهی‌های درگاه‌ها به سامانهٔ پایش افزوده شد و هشدار به گروه زیرساخت می‌رود.",
+        }, ct: ct);
+        await ctx.At(-6, "13:30", ct);
+        await ctx.CompleteTask("pm.hosseini", certificate.Id, Risk.Close, "approve", new JsonObject
+        {
+            ["monitoringNotes"] = "هشدار آزمایشی انقضا به گروه زیرساخت رسید.", ["closedOn"] = ctx.StepDay(),
+        }, ct: ct);
+        await ctx.ExpectEnded(certificate.Id, Risk.Closed, ct);
+
+        await ctx.At(-7, "11:05", ct);
+        var manuals = await ctx.StartCase("dev.ghasemi", RiskKey, new JsonObject
+        {
+            ["project"] = "PRJ-102", ["title"] = "دیر رسیدن راهنمای کاربری صدور کارت به شعب", ["category"] = "schedule",
+            ["description"] = "راهنمای کاربری نسخهٔ تازهٔ صدور کارت ممکن است چند روز پس از استقرار به شعب برسد.",
+            ["causes"] = "نوشتن راهنما پس از پایان آزمون پذیرش",
+            ["consequences"] = "پرسش‌های بیشتر شعب از پشتیبانی در روزهای نخست",
+        }, ct);
+        await ctx.At(-6, "10:40", ct);
+        await ctx.CompleteTask("pm.mohammadi", manuals.Id, Risk.Assessment, null, new JsonObject
+        {
+            ["probability"] = 1, ["impact"] = 3, ["riskOwner"] = ctx.UserValue("dev.ghasemi"), ["strategy"] = "accept",
+            ["responseActions"] = "نوشتن راهنما هم‌زمان با آزمون پذیرش و فرستادن پیش‌نویس به دو شعبهٔ نمونه", ["deadline"] = ctx.StepDay(7),
+        }, ct: ct);
+        await ctx.At(-4, "09:20", ct);
+        await ctx.CompleteTask("dev.ghasemi", manuals.Id, Risk.Actions, null, new JsonObject
+        {
+            ["actionsTaken"] = "پیش‌نویس راهنما به دو شعبهٔ نمونه رفت و نسخهٔ نهایی پیش از استقرار آماده شد.",
+        }, ct: ct);
+        await ctx.At(-3, "14:00", ct);
+        await ctx.CompleteTask("pm.mohammadi", manuals.Id, Risk.Close, "approve", new JsonObject
+        {
+            ["monitoringNotes"] = "راهنما هم‌زمان با استقرار به همهٔ شعب رسید.", ["closedOn"] = ctx.StepDay(),
+        }, ct: ct);
+        await ctx.ExpectEnded(manuals.Id, Risk.Closed, ct);
+
         // waiting: 4 × 4 = 16, reported yesterday and assessed this morning, in the risk committee's queue
         await ctx.Ago("P1DT4H", ct);
         var legacy = await ctx.StartCase("dev.head", RiskKey, new JsonObject

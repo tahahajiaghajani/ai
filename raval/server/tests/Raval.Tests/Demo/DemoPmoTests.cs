@@ -119,8 +119,9 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
                 select u.username::text, i.status, i.end_reason from bpm.instances i join bpm.processes p on p.id = i.process_id
                 join iam.users u on u.id = i.initiator_id where p.key = @key order by i.started_at, i.id limit @n
                 """, new { key, n })];
-        Assert.Equal([("dev.ghasemi", "completed", Risk.Closed), ("infra.head", "completed", Risk.Closed), ("dev.head", "active", null)],
-            await First(DemoPmo.RiskKey, 3));
+        Assert.Equal([("dev.ghasemi", "completed", Risk.Closed), ("infra.head", "completed", Risk.Closed), ("infra.head", "completed", Risk.Closed),
+                      ("dev.ghasemi", "completed", Risk.Closed), ("dev.head", "active", null)],
+            await First(DemoPmo.RiskKey, 5));
         Assert.Equal(
             [("pm.hosseini", "completed", Invoice.Paid), ("pm.mohammadi", "completed", Invoice.Paid), ("pm.hosseini", "completed", DemoPmo.Rejected),
              ("pm.mohammadi", "active", null)],
@@ -133,6 +134,12 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         var risk = await FirstActive(DemoPmo.RiskKey, "dev.head");
         await S.ExpectQueue(risk, Risk.Committee, "it.deputy", "pmo.head", "fin.deputy", "legal.head");
         Assert.Equal((16.0, "بحرانی"), Score(await S.Variables(risk)));
+        // the sample risks span the four levels, so «ریسک‌ها بر اساس دسته و سطح» draws each in its colour
+        var levels = await Db.Query<string>("""
+            select distinct r.data->>'level' from forms.records r join forms.forms f on f.id = r.form_id
+            where f.key = @key and r.deleted_at is null and r.status <> 'draft'
+            """, new { key = DemoPmo.RiskKey });
+        Assert.Equal(new[] { "بحرانی", "بالا", "متوسط", "کم" }.Order(StringComparer.Ordinal), levels.Order(StringComparer.Ordinal));
         var invoice = await FirstActive(DemoPmo.InvoiceKey, "pm.mohammadi");
         await S.ExpectTask(invoice, Invoice.Payment, "fin.treasury");
         // the invoice corrected once: its amount, tax and total as the PMO accepted them
