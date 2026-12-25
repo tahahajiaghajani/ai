@@ -6,6 +6,7 @@ using Raval.Core.Ai;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Resources;
 using Raval.Core.Jobs;
@@ -46,6 +47,7 @@ public sealed class ReportsModule : IModule
     public void ConfigureServices(IServiceCollection services, RavalOptions options)
     {
         services.AddSingleton<Catalog>();
+        services.AddSingleton<IFormPublished>(sp => sp.GetRequiredService<Catalog>());
         services.AddSingleton<ReportCache>();
         services.AddSingleton<ReportEngine>();
         services.AddScoped<NlService>();

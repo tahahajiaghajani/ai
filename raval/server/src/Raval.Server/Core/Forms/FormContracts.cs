@@ -209,3 +209,14 @@ public interface IFormInquiries
 /// <summary>Why a connection may not be used, in Persian, and the connection's securable when it exists (a refusal that
 /// names it offers «درخواست دسترسی»).</summary>
 public sealed record InquiryRefusal(string Message, Guid? SecurableId);
+
+/// <summary>
+/// Told when a form version is published, once its transaction has committed (<c>FormStore.Publish</c>, the forms' single
+/// publish path): what keeps the published forms in memory forgets them, so the form or its new version is read at once —
+/// the reports' catalogue (<c>Catalog</c>), which keeps them for 30 seconds otherwise, so that a report on a form published
+/// a moment ago is not refused as of an unknown dataset.
+/// </summary>
+public interface IFormPublished
+{
+    void Published(Guid formId);
+}

@@ -346,6 +346,7 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
             await audit.Write(who, "form.published", "form", id.ToString(), new { key = form.Key, version, note, resolvedAtRealigned = realigned },
                 form.WorkspaceId, tx, ct);
         }, ct);
+        foreach (var published in services.GetServices<IFormPublished>()) published.Published(id);
         return version;
     }
 

@@ -438,6 +438,32 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Same("""{"type":"stacked","colors":{"m1":"error","m0":"warning"},"categoryColors":{"tehran":"success","":"neutral"}}""", (await analyst.GetJson($"/api/reports/{id}"))["visual"]);
     }
 
+    /// <summary>
+    /// A form is reportable the moment it is published, though someone read the catalogue a moment before (the report
+    /// builder as it opens, the daily insights at start): publishing makes the catalogue forget its forms instead of keeping
+    /// them for its 30 seconds — the demo's reports are made on forms it has just published.
+    /// </summary>
+    [DbFact]
+    public async Task AFormIsReportableTheMomentItIsPublished()
+    {
+        var admin = await fx.Client("rpt_admin");
+        static IEnumerable<string> Keys(JsonNode catalog) => catalog["datasets"]!.AsArray().Select(d => d!["key"]!.ToString());
+        var ws = await Raval.Tests.Forms.FormsKit.Workspace(admin, "rpt_fresh");
+        Assert.DoesNotContain("form:rpt_fresh_form", Keys(await admin.GetJson("/api/reports/catalog")));
+        await Raval.Tests.Forms.FormsKit.Form(admin, ws, "rpt_fresh_form", """
+            {"components":[{"type":"text","key":"customer","label":"مشتری"},{"type":"number","key":"amount","label":"مبلغ"}]}
+            """);
+
+        Assert.Contains("form:rpt_fresh_form", Keys(await admin.GetJson("/api/reports/catalog")));
+        var run = await admin.PostAsJsonAsync("/api/reports/query", new { spec = new { dataset = "form:rpt_fresh_form", measures = new[] { new { agg = "count" } } } });
+        Assert.Equal(HttpStatusCode.OK, run.StatusCode);
+        var saved = await admin.PostAsJsonAsync("/api/reports", new
+        {
+            workspaceId = ws, title = "فرم تازه", spec = new { dataset = "form:rpt_fresh_form", measures = new[] { new { agg = "sum", field = "amount" } } },
+        });
+        Assert.True(saved.IsSuccessStatusCode, await saved.Content.ReadAsStringAsync());
+    }
+
     [DbFact]
     public async Task AReportsGoalsAndSeriesFollowTheirMeasuresWhenItsSpecChanges()
     {
