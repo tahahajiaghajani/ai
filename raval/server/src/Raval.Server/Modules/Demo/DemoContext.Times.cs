@@ -1,0 +1,207 @@
+using System.Globalization;
+using Raval.Core.Data;
+using Raval.Core.Persian;
+using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Bpm.Engine;
+
+namespace Raval.Modules.Demo;
+
+/// <summary>A stretch of the seeding: what the server wrote from <see cref="From"/> (the database's clock) until the next stretch
+/// began happened at <see cref="Simulated"/> — null: at the moment it was written (<see cref="DemoTimes"/>).</summary>
+internal sealed record DemoTimeStretch(DateTime From, DateTime? Simulated);
+
+/// <summary>
+/// The demo's clock (docs/spec/DEMO.md §4.7). The sample cases are driven through the engine in a few seconds, as the people
+/// themselves; <see cref="At"/>, <see cref="Ago"/> and <see cref="Later"/> say when each step happened instead — days and weeks before the package
+/// was built, on the organisation's working days and hours (the «تقویم کاری» settings and core.holidays: Saturday to
+/// Wednesday, Tehran time) — and every row the step writes (the case and its tasks, history, comments, notifications, the
+/// record and its history, the files and documents uploaded with it) carries that time once all cases are seeded
+/// (<see cref="DemoTimes.Apply"/>). A step comes after its case's previous step and takes its time alone; a case starts
+/// after the previous case of its process and a list's records follow each other, so numbers follow time. Without a call
+/// to either (tests that drive cases themselves) everything keeps the moment it was written.
+/// </summary>
+public sealed partial class DemoContext
+{
+    private readonly List<DemoTimeStretch> _stretches = [];
+    private readonly Dictionary<Guid, DateTime> _caseTimes = [];
+    private readonly Dictionary<string, DateTime> _processStarts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTime> _formTimes = new(StringComparer.Ordinal);
+    private CalendarSnapshot? _calendar;
+    private DateTime? _simulated;
+    private string? _stepTaken;
+    private bool _holdsClock;
+    private DateTime? _frozenBefore;
+
+    internal IReadOnlyList<DemoTimeStretch> TimeStretches => _stretches;
+
+    /// <summary>When what is seeded now happened (UTC; null: now).</summary>
+    public DateTime? SimulatedNow => _simulated;
+
+    /// <summary>The day (Tehran) of what is seeded now: of the last <see cref="At"/> or <see cref="Ago"/>, else today.</summary>
+    public DateOnly StepDate => DateOnly.FromDateTime(Jalali.ToTehran(_simulated ?? DateTime.UtcNow));
+
+    /// <summary>A date <paramref name="days"/> calendar days from <see cref="StepDate"/>, as a form's date value (yyyy-MM-dd): what a
+    /// step records about itself (paid on, published on, closed on …).</summary>
+    public string StepDay(int days = 0) => Iso(StepDate.AddDays(days));
+
+    /// <summary>The <paramref name="workingDays"/>-th working day after <see cref="StepDate"/> (before it when negative; the day
+    /// itself for 0) as a form's date value: a letter's date, a reply's deadline.</summary>
+    public string StepWorkingDay(int workingDays) => Iso(StepWorkingDate(workingDays));
+
+    /// <summary><see cref="StepWorkingDay"/> as a date (a paper printed with it).</summary>
+    public DateOnly StepWorkingDate(int workingDays) => WorkingDayFrom(StepDate, workingDays);
+
+    /// <summary>The <paramref name="workingDay"/>-th working day before today (-1 the last one), the day <see cref="At"/> takes.</summary>
+    public DateOnly WorkingDate(int workingDay) =>
+        workingDay < 0 ? WorkingDayFrom(Today, workingDay) : throw new ArgumentOutOfRangeException(nameof(workingDay), "demo: a working day before today (-1, -2 …)");
+
+    private static string Iso(DateOnly d) => d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    /// <summary>Reads the organisation's working calendar for <see cref="At"/>, <see cref="Ago"/> and the dates above (the seeder
+    /// does before the sample cases; <see cref="At"/> and <see cref="Ago"/> do when it has not).</summary>
+    internal async Task StartClock(CancellationToken ct) => _calendar ??= await Service<BusinessCalendar>().Snapshot(ct);
+
+    private CalendarSnapshot Calendar => _calendar ?? throw new InvalidOperationException("demo: the clock has not started (At or Ago first)");
+
+    /// <summary>
+    /// What follows happened at <paramref name="clock"/> (Tehran, "HH:mm", within working hours) on the
+    /// <paramref name="workingDay"/>-th working day before today (-1 the last working day, -5 a week ago …) — until the next
+    /// call: the case step, its tasks and notifications, the record and the files uploaded with it.
+    /// </summary>
+    public async Task At(int workingDay, string clock, CancellationToken ct = default)
+    {
+        await StartClock(ct);
+        if (!TimeSpan.TryParseExact(clock, @"hh\:mm", CultureInfo.InvariantCulture, out var time))
+            throw new ArgumentException($"demo: «{clock}» is not a clock time (HH:mm)", nameof(clock));
+        var cal = Calendar;
+        if (!cal.Continuous && (time < cal.Start || time >= cal.End))
+            throw new InvalidOperationException($"demo: {clock} is outside the working hours ({cal.Start:hh\\:mm}–{cal.End:hh\\:mm})");
+        var day = WorkingDate(workingDay);
+        await Begin(Jalali.FromTehran(day.ToDateTime(TimeOnly.FromTimeSpan(time))), ct);
+    }
+
+    /// <summary>
+    /// What follows happened <paramref name="workingTime"/> of working time ago ("PT2H", "P1DT3H": a working day is the same
+    /// clock time on the working day before) — counted from now in working hours, else from the end of the last working day.
+    /// For the cases still waiting: their open steps came in a few hours ago, well within their deadlines whenever the
+    /// package is built.
+    /// </summary>
+    public async Task Ago(string workingTime, CancellationToken ct = default)
+    {
+        await StartClock(ct);
+        if (!IsoDuration.TryParse(workingTime, out var d) || d.Years != 0 || d.Months != 0 || d.Hours + d.Minutes == 0)
+            throw new ArgumentException($"demo: «{workingTime}» is not working days and hours (PT2H, P1DT3H)", nameof(workingTime));
+        var cal = Calendar;
+        var local = Jalali.ToTehran(DateTime.UtcNow);
+        if (!cal.Continuous)
+        {
+            // from the last working moment: now within working hours, else the end of the last working day
+            if (!cal.IsWorkingDay(local) || local.TimeOfDay < cal.Start) local = PreviousWorkingDay(local) + cal.End;
+            else if (local.TimeOfDay >= cal.End) local = local.Date + cal.End;
+            for (var i = 0; i < d.Weeks * cal.WorkDays.Count(x => x) + d.Days; i++) local = PreviousWorkingDay(local) + local.TimeOfDay;
+            var rest = TimeSpan.FromHours(d.Hours) + TimeSpan.FromMinutes(d.Minutes) + TimeSpan.FromSeconds(d.Seconds);
+            for (var guard = 0; rest > TimeSpan.Zero && guard < 10_000; guard++)
+            {
+                var available = local - (local.Date + cal.Start);
+                if (rest <= available) { local -= rest; rest = TimeSpan.Zero; }
+                else { rest -= available; local = PreviousWorkingDay(local) + cal.End; }
+            }
+        }
+        else local -= d.Approximate;
+        await Begin(Jalali.FromTehran(local), ct);
+    }
+
+    /// <summary>What follows happened <paramref name="workingTime"/> of working time after the last <see cref="At"/>,
+    /// <see cref="Ago"/> or <see cref="Later"/> ("PT15M", "P1DT2H": a working day is the same clock time on the next working
+    /// day): one record after another.</summary>
+    public async Task Later(string workingTime, CancellationToken ct = default)
+    {
+        if (_simulated is not { } from) throw new InvalidOperationException("demo: Later follows At or Ago");
+        if (!IsoDuration.TryParse(workingTime, out var d) || d.Years != 0 || d.Months != 0 || d.IsZero)
+            throw new ArgumentException($"demo: «{workingTime}» is not working days and hours (PT15M, P1DT2H)", nameof(workingTime));
+        await Begin(Calendar.Add(from, d, business: true), ct);
+    }
+
+    /// <summary>Back to the real clock: what follows keeps the moment it is written (the seeder, after each workspace's cases).</summary>
+    internal async Task Present(CancellationToken ct)
+    {
+        if (_simulated is not null) await Begin(null, ct);
+        ReleaseClock();
+    }
+
+    /// <summary>Hands the engine's clock back (also when seeding failed half-way).</summary>
+    internal void ReleaseClock()
+    {
+        if (!_holdsClock) return;
+        Service<ProcessClock>().Frozen = _frozenBefore;
+        _holdsClock = false;
+    }
+
+    private async Task Begin(DateTime? simulated, CancellationToken ct)
+    {
+        if (simulated is { } s && s >= DateTime.UtcNow)
+            throw new InvalidOperationException($"demo: {Describe(s)} is not in the past; sample cases happen before the package is built");
+        var mark = DateTime.SpecifyKind(await Service<Db>().Scalar<DateTime>("select clock_timestamp()", ct: ct), DateTimeKind.Utc);
+        // PostgreSQL keeps microseconds: two stretches never begin at the same moment
+        if (_stretches.Count > 0 && mark <= _stretches[^1].From) mark = _stretches[^1].From.AddTicks(10);
+        _stretches.Add(new DemoTimeStretch(mark, simulated));
+        _simulated = simulated;
+        _stepTaken = null;
+        // the engine's runs of a simulated stretch take the database's moment, so what the engine and SQL's now() write falls
+        // into the same stretch however the server's clock and the database's differ
+        if (simulated is null) return;
+        var clock = Service<ProcessClock>();
+        if (!_holdsClock)
+        {
+            _frozenBefore = clock.Frozen;
+            _holdsClock = true;
+        }
+        clock.Frozen = mark;
+    }
+
+    /// <summary>A case step (start or task) under a simulated time: it takes that time alone, after the case's previous step;
+    /// a case starts after the previous case of its process.</summary>
+    private async Task Stepping(string what, Guid? caseId, string? processKey, CancellationToken ct)
+    {
+        if (_simulated is not { } now) return;
+        if (_stepTaken is { } other)
+            throw new InvalidOperationException($"demo: {what} has no time of its own ({other} took {Describe(now)}): At or Ago before it");
+        if (caseId is { } id && _caseTimes.TryGetValue(id, out var last) && now <= last)
+            throw new InvalidOperationException($"demo: {what} at {Describe(now)} is not after the previous step of case {await NumberOf(id, ct)} ({Describe(last)})");
+        if (processKey is not null && _processStarts.TryGetValue(processKey, out var previous) && now < previous)
+            throw new InvalidOperationException($"demo: {what} at {Describe(now)} starts before the previous case of «{processKey}» ({Describe(previous)}); "
+                + "the cases of a process start in the order they are seeded, as their numbers do");
+        _stepTaken = what;
+    }
+
+    private void Stepped(Guid caseId, string? processKey)
+    {
+        if (_simulated is not { } now) return;
+        _caseTimes[caseId] = now;
+        if (processKey is not null) _processStarts[processKey] = now;
+    }
+
+    /// <summary>A list's records follow each other in time, as their numbers do.</summary>
+    private void Recording(string formKey)
+    {
+        if (_simulated is not { } now) return;
+        if (_formTimes.TryGetValue(formKey, out var last) && now < last)
+            throw new InvalidOperationException($"demo: a record of «{formKey}» at {Describe(now)} comes before the previous one ({Describe(last)})");
+        _formTimes[formKey] = now;
+    }
+
+    private DateTime PreviousWorkingDay(DateTime local) => WorkingDayFrom(DateOnly.FromDateTime(local), -1).ToDateTime(TimeOnly.MinValue);
+
+    private DateOnly WorkingDayFrom(DateOnly day, int workingDays)
+    {
+        var step = Math.Sign(workingDays);
+        for (int left = Math.Abs(workingDays), guard = 0; left > 0 && guard < 3700; guard++)
+        {
+            day = day.AddDays(step);
+            if (Calendar.Continuous || Calendar.IsWorkingDay(day.ToDateTime(TimeOnly.MinValue))) left--;
+        }
+        return day;
+    }
+
+    internal static string Describe(DateTime utc) => Jalali.ToTehran(utc).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+}

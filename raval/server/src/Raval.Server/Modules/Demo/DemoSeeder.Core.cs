@@ -13,7 +13,8 @@ namespace Raval.Modules.Demo;
 /// <summary>
 /// The seeder core (docs/spec/DEMO.md §4.1): refuses a database that already has demo accounts, builds the directory
 /// (§4.3) and the settings (§4.2) through the identity and settings services, then runs every <see cref="IDemoWorkspace"/>
-/// by <see cref="IDemoWorkspace.Order"/> — all Seed, then all SeedCases — and writes the people's demo hints.
+/// by <see cref="IDemoWorkspace.Order"/> — all Seed, then all SeedCases on the demo's clock (<see cref="DemoContext.At"/>; their
+/// times are given in <see cref="DemoTimes"/> once all are seeded) — and writes the people's demo hints.
 /// SQL only where no service exists: the demo flag (iam.users.demo has no API, by design).
 /// </summary>
 public static partial class DemoSeeder
@@ -44,7 +45,20 @@ public static partial class DemoSeeder
         var workspaces = Workspaces();
         foreach (var w in workspaces) await w.Seed(ctx, ct);
         if (options.SampleCases)
-            foreach (var w in workspaces) await w.SeedCases(ctx, ct);
+        {
+            // each workspace's cases on the demo's clock (DemoContext.At): the next starts on the real one again
+            await ctx.StartClock(ct);
+            try
+            {
+                foreach (var w in workspaces)
+                {
+                    await w.SeedCases(ctx, ct);
+                    await ctx.Present(ct);
+                }
+            }
+            finally { ctx.ReleaseClock(); }
+            await DemoTimes.Apply(ctx, ct);
+        }
         await WriteHints(ctx, ct);
         return new DemoSeedResult(ctx.Users, ctx.Workspaces, ctx.Forms, ctx.Processes, ctx.Cases, ctx.Records, ctx.Documents, ctx.Notes);
     }
