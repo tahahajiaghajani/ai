@@ -36,6 +36,9 @@ const DATA_COLOURS: Record<string, "all" | string[]> = {
   "modules/forms/workflow/model.ts": "all",
   // chart series, axes, the reports' status colours and the map's scale; the server's PDFs draw the same (ReportPdf.cs)
   "modules/reports/charts/options.ts": "all",
+  // the colour tokens a report's visual gives its series and values, and the inks on them: the server's ChartPalette
+  // (ChartColors.cs) has the same table, both read server/tests/Raval.Tests/Reports/chart-colors.json
+  "modules/reports/charts/colors.ts": "all",
   // KPI cards' status colours and inks, the infographic's themes and figures: the same on the screen, in PNG and in PDF
   "modules/reports/reports.css": [
     "#257de0", "#1f2937", "#374151", "#f1fbf3", "#fffaeb", "#fdf2f2", "#d4f2d9", "#fdebb3", "#f8cfcf", "#dc3c3d",
