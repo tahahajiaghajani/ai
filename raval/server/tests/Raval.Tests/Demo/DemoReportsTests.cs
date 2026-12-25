@@ -210,6 +210,18 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
             Assert.True(unit.Values.Sum() > (await LeaveTypes(manager)).Values.Sum(), $"{manager} counts {unit.Values.Sum()} leave requests, his own only");
             Assert.True(unit.Values.Sum() < all.Values.Sum(), $"{manager} counts {unit.Values.Sum()} of {all.Values.Sum()} leave requests");
         }
+        // ... through a read narrowed by a row filter that shows no sensitive value unmasked (the level «خواندن»)
+        var form = await Db.Scalar<Guid>("select securable_id from forms.forms where key = @key and deleted_at is null", new { key = DemoHr.LeaveKey });
+        using (var scope = demo.App.Services.CreateScope())
+        {
+            var access = scope.ServiceProvider.GetRequiredService<AccessService>();
+            foreach (var manager in new[] { "dev.head", "pmo.head", "sec.head" })
+            {
+                var who = Raval.Tests.Reports.ReportSeed.Who(await S.UserId(manager), manager);
+                Assert.False((await access.Effective(who, form)).Has(Perm.ViewSensitive), $"{manager} reads the leave form's sensitive values");
+                Assert.False((await access.Rows(who, form, Perm.ViewItems)).All, $"{manager} reads every leave request");
+            }
+        }
 
         // the dashboard's tiles: every request, and the ones registered in attendance
         var dashboard = await (await S.As(DemoReports.Hr.Owner)).PostJson($"/api/dashboards/{await DashboardId(DemoReports.Hr.Dashboard)}/run", new { });
@@ -303,9 +315,10 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
     }
 
     /// <summary>
-    /// «بینش‌های تازه» on the home (docs/DEMO_FA.md): the daily insights, made from the seeded history, show HR's head the
-    /// bottleneck of the leave requests, the secretariat's head that of the incoming letters and the project office's head
-    /// that of the risks, each among the six the home's card lists; someone who monitors no process reads none.
+    /// «بینش‌های تازه» on the home (docs/DEMO_FA.md): the daily insights, made from the seeded history, show HR's team the
+    /// bottleneck of the leave requests, the secretariat that of the incoming letters and the project office's head that of
+    /// the risks — the administrator all three — each among the six the home's card lists; someone who monitors no process
+    /// reads none.
     /// </summary>
     [DbFact]
     public async Task TheDailyInsightsShowEachHeadTheBottleneckOfAProcess()
@@ -322,8 +335,15 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
             output.WriteLine($"{person}: {string.Join(" | ", list.Select(i => $"{i["kind"]}: {i["title"]}"))}");
             return list;
         }
-        foreach (var (person, process) in new[] { ("hr.head", DemoHr.Leave.Name), ("sec.head", DemoEdms.Letter.Name), ("pmo.head", DemoPmo.Risk.Name) })
+        foreach (var (person, process) in new[]
+        {
+            ("hr.head", DemoHr.Leave.Name), ("hr.expert", DemoHr.Leave.Name), ("sec.head", DemoEdms.Letter.Name), ("sec.archive", DemoEdms.Letter.Name),
+            ("pmo.head", DemoPmo.Risk.Name),
+        })
             Assert.Contains(await Home(person), i => i["kind"]!.GetValue<string>() == "bottleneck" && i["title"]!.GetValue<string>().Contains($"«{process}»"));
+        var admin = await Home(DemoSeeder.AdminUsername);
+        foreach (var process in new[] { DemoHr.Leave.Name, DemoEdms.Letter.Name, DemoPmo.Risk.Name })
+            Assert.Contains(admin, i => i["kind"]!.GetValue<string>() == "bottleneck" && i["title"]!.GetValue<string>().Contains($"«{process}»"));
         Assert.Empty(await Home("dev.ghasemi"));
     }
 
