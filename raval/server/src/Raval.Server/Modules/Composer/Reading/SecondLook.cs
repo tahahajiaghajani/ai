@@ -50,8 +50,8 @@ internal static class SecondLook
         for (var i = 1; i < read.Plan.Steps.Count; i++)
             if (read.Plan.Steps[i - 1] is { Kind: StepKinds.Approval, OnlyIf: null, Actor: { } a } && read.Plan.Steps[i] is { Kind: StepKinds.Approval, OnlyIf: null, Fills.Count: 0, Actor: { Name: not null } b } again && a.Kind == b.Kind && a.Name == b.Name && a.Unit == b.Unit
                 && read.Steps.FirstOrDefault(s => s.Step == again)?.Passage.Clauses.FirstOrDefault() is { } twice) yield return Said(twice);
-        // (something compared, and nobody knows what)
-        foreach (var c in conditions.Where(c => c is { All.Count: 0, Any.Count: 0, Outcome: null, Step: null } && string.IsNullOrWhiteSpace(c.Field))) yield return c.Text ?? "";
+        // (something compared, and nobody knows what; «نشد» alone asks nothing)
+        foreach (var c in conditions.Where(c => c is { All.Count: 0, Any.Count: 0, Outcome: null, Step: null } && (string.IsNullOrWhiteSpace(c.Field) || c.Field.Contains('(') || ComposerText.Words(c.Field).Select(Lexicon.Read).ToArray() is [var one] && (Lexicon.Finite.Contains(one) || Lexicon.Negative.Contains(one))))) yield return c.Text ?? "";
         // «بیشتر از ۵۰ … و کمتر از ۵۰ …»: never
         foreach (var c in conditions.Where(c => c.All.Count == 2 && ConditionRanges.Of(c.All[0], c.All[1]) == ConditionRelation.Apart)) yield return c.Text ?? c.All[0].Text ?? "";
 
@@ -66,10 +66,13 @@ internal static class SecondLook
                 var from = compared > 0 ? compared : k;
                 if (Number(c, from) is not { } said) continue;
                 // (an amount of money, or a number something is compared with; a count of days is a deadline)
+                if (text.Tokens[i].InParens && Limited(said.Value)) { k = Math.Max(k, said.To); continue; }
                 if (!said.Money && compared < 0 || text.Tokens[i].Quoted || text.Tokens[i].InParens && !said.Money || Durations(c.At[from])) { k = Math.Max(k, said.To); continue; }
                 if (!Used(said.Value)) { yield return Said(c); break; }
                 k = Math.Max(k, said.To);
             }
+        // («مبلغ (حداکثر ۵۰۰ میلیون ریال)»: a limit of the field)
+        bool Limited(decimal v) => reading.Passages.SelectMany(p => p.Labels).Any(l => l.Min is not null || l.Max is not null ? new[] { l.Min, l.Max }.OfType<decimal>().Any(x => x == v || x == v * 10 || x % 1000 == 0 && v < 1000 && (x / 1_000 == v || x / 1_000_000 == v || x / 1_000_000_000 == v || x / 10_000 == v || x / 10_000_000 == v || x / 10_000_000_000 == v)) : false);
         bool Durations(int i) => text.Durations.Any(d => i >= d.From && i <= d.To);
         (decimal Value, bool Money, int To)? Number(Clause c, int from)
         {
@@ -132,7 +135,8 @@ internal static class SecondLook
             foreach (var c in p.Clauses.Where(c => c.HasVerb && !reading.SaysNothing(c) && reading.VerbNoun(c) is "مشخص" or "تعیین" or "بارگذاری" or "پیوست" or "درج" or "وارد"))
                 if (c.At.FindIndex(i => text.Word(i) == "را" && !text.Tokens[i].InParens) is > 0 and var ra1 && text.Word(c.At[ra1 - 1]) is not ("درخواست" or "فرم" or "پرونده" or "تکلیف" or "موضوع" or "ان" or "این" or "کار" or "تقاضا" or "نتیجه")) { yield return Said(c); break; }
         // «نام دوره و تاریخ مورد نظرش را انتخاب می‌کند»: each thing written down is some information of the plan
-        foreach (var c in clauses.Where(c => c.HasVerb && !reading.Changed(c) && Enters(c)))
+        // (without what only says when: «یک ماه قبل از انقضا»)
+        foreach (var c in clauses.Where(c => c.HasVerb && !reading.Changed(c) && Enters(c)).Select(c => reading.Passages.SelectMany(p => p.Clauses).FirstOrDefault(x => x.Index == c.Index && x.At.Count > 2) ?? c))
         {
             var ra2 = c.At.FindLastIndex(i => text.Word(i) == "را" && !text.Tokens[i].InParens);
             // («پیش‌نویس قرارداد را با موضوع، متن و … وارد می‌کند»: what it is entered with says it)

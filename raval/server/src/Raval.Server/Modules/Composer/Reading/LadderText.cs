@@ -96,7 +96,12 @@ internal sealed class LadderText
             var (from, to) = (sentences[s].From, sentences[last].To);
             // (the number of its line stays)
             while (from + 1 < rungs[0].From && _text.Tokens[from].Number && _text.Tokens[from + 1].Before.AsSpan().IndexOfAny(".)-–:") >= 0) from++;
-            if (!Split(rungs, from, to) || Said(rungs) || !Bound(rungs) || Sentence(rungs) is not { } written) continue;
+            if (!Split(rungs, from, to) || Said(rungs) || !Bound(rungs)) continue;
+            // («تصویب به همین مبلغ پیشنهادی بستگی دارد: …»: which amount)
+            if (rungs.All(r => r.What is null) && Enumerable.Range(from, rungs[0].Start - from).FirstOrDefault(i => W(i) is "مبلغ" or "هزینه" or "قیمت" or "ارزش" or "بها" or "وام" or "خسارت" or "جریمه", -1) is >= 0 and var about
+                && Enumerable.Range(about + 1, 4).TakeWhile(i => i < rungs[0].Start && !_text.Tokens[i].Comma && !_text.Tokens[i].Colon && !Wrapping.Contains(W(i)) && !Lexicon.Finite.Contains(W(i)) && !Lexicon.JoinedVerb(W(i)) && W(i) is not ("بستگی" or "وابسته" or "بسته" or "به" or "با" or "و" or "را" or "که" or "از" or "مشخص" or "تعیین" or "فرق" or "می")).ToList() is var goes)
+                rungs[0].What = _text.Raw(about, goes.Count > 0 ? goes[^1] : about);
+            if (Sentence(rungs) is not { } written) continue;
             var start = rungs[0].Start;
             // «بر اساس مبلغ:»، «سطح تأیید به این شکل است:»: only opens the ladder
             // («سپس اگر …»: what comes after what was said, not another case of it)
@@ -203,7 +208,14 @@ internal sealed class LadderText
                     return new Rung { Side = Side.Between, From = i, To = top.Next - 1, A = bottom, B = top, Above = side == Side.Over };
                 return Made(side, than.Next, than);
             }
-            if (side is Side.Below or Side.Over && At(i + n) is "ان" or "این") return Made(side == Side.Over ? Side.OverThat : Side.BelowThat, i + n + (At(i + n + 1) is "مبلغ" or "مقدار" or "حد" or "سقف" ? 2 : 1));
+            if (side is Side.Below or Side.Over && At(i + n) is "ان" or "این")
+            {
+                var that = i + n + (At(i + n + 1) is "مبلغ" or "مقدار" or "حد" or "سقف" ? 2 : 1);
+                // «بیشتر از آن و تا ۲۰۰ میلیون تومان»
+                var then = At(that) == "و" ? that + 1 : that;
+                if (side == Side.Over && _text.Starts(then, UpTo, end) is > 0 and var most && Read(then + most, end) is { } high && !Timed(high, i, end)) return new Rung { Side = Side.OverThat, From = i, To = high.Next - 1, B = high };
+                return Made(side == Side.Over ? Side.OverThat : Side.BelowThat, that);
+            }
         }
         if (_text.Starts(i, Rest, end) is > 0 and var rest) return Made(Side.Rest, i + rest);
         // «اگر بیشتر باشد»، «بیشتر بود»، «بالاترش»، «تا ۱۰۰ میلیون، بالاتر کمیته اعتباری»
@@ -403,7 +415,9 @@ internal sealed class LadderText
             while (from - 1 > past && W(from - 1) is "ظرف" or "حداکثر" or "طی" or "مدت" or "در" or "تا" or "عرض") from--;
             after.RemoveAll(i => i >= from && i <= limit.To);
         }
-        if (approves) r.Act = rest.Any(i => W(i) == "تصویب") ? "تصویب می‌کند" : "تأیید می‌کند";
+        // («… در کمیته استان و بیشتر از آن در کمیته مرکزی مطرح می‌شود»: whose amount it is decides it)
+        if (!approves && after.Any(i => W(i) is "مطرح" or "طرح")) r.Act = "تأیید می‌کند";
+        else if (approves) r.Act = rest.Any(i => W(i) == "تصویب") ? "تصویب می‌کند" : "تأیید می‌کند";
         else if (after.Count > 0 && (Lexicon.Finite.Contains(W(after[^1])) || Lexicon.JoinedVerb(W(after[^1]))) && W(after[^1]) is not ("است" or "باشد" or "هست")) r.Act = Joined(after);
         var what = rest.Where(i => i < r.From && !Wrapping.Contains(W(i)) && !Lexicon.Approve.Contains(W(i))).ToList();
         if (what.Count > 0) r.What = _text.Raw(what[0], what[^1]);
@@ -460,6 +474,7 @@ internal sealed class LadderText
                 case Side.OverThat:
                     if (before?.High is not { } over) return false;
                     (r.Low, r.LowIn) = (over, !before.HighIn);
+                    if (r.B is not null) (r.High, r.HighIn) = (r.B, true);
                     break;
                 case Side.BelowThat:
                     if (before?.Low is not { } below) return false;

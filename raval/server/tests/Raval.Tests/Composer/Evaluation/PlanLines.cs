@@ -9,17 +9,19 @@ internal static class PlanLines
     public static List<string> Of(ProcessReading reading, ReadingPlanner? read)
     {
         if (read is null) return ["nothing"];
-        // (a field that picks a person says so: whoever is chosen there does a later step)
-        var people = reading.Passages.SelectMany(p => p.Labels).Where(l => l.Person).Select(l => l.Label).ToHashSet();
+        // (a field that picks a person says so: whoever is chosen there does a later step; one with a limit says from where to where)
+        var people = reading.Passages.SelectMany(p => p.Labels).Where(l => More(l).Length > 0).GroupBy(l => l.Label).ToDictionary(g => g.Key, g => More(g.First()));
         var start = reading.Passages.FirstOrDefault(x => x.Act == Act.Start)?.Labels ?? [];
-        var lines = new List<string> { ("start: " + string.Join("، ", start.Select(l => l.Label + (l.Person ? " (شخص)" : "") + (l.Options.Count > 0 ? "[" + string.Join("/", l.Options) + "]" : "") + (l.Optional ? "?" : "")))).TrimEnd() };
+        var lines = new List<string> { ("start: " + string.Join("، ", start.Select(l => l.Label + More(l) + (l.Options.Count > 0 ? "[" + string.Join("/", l.Options) + "]" : "") + (l.Optional ? "?" : "")))).TrimEnd() };
         lines.AddRange(Of(read.Plan.Steps, people));
         if (read.Plan.CaseDue is { } due) lines.Add("case " + due);
         if (read.Doubts.Count > 0 || read.Unread.Count > 0 || reading.Changes.Any(c => c.Kind == SaidChange.Unread)) lines.Add("doubted");
         return lines;
     }
 
-    private static IEnumerable<string> Of(IEnumerable<PlanStep> steps, HashSet<string> people, string indent = "")
+    private static string More(SaidLabel l) => (l.Person ? " (شخص)" : "") + (l.Min is null && l.Max is null ? "" : string.Create(System.Globalization.CultureInfo.InvariantCulture, $" <{l.Min}..{l.Max}>"));
+
+    private static IEnumerable<string> Of(IEnumerable<PlanStep> steps, Dictionary<string, string> people, string indent = "")
     {
         foreach (var s in steps)
         {
@@ -32,12 +34,12 @@ internal static class PlanLines
         }
     }
 
-    private static string Line(PlanStep s, HashSet<string> people)
+    private static string Line(PlanStep s, Dictionary<string, string> people)
     {
         var parts = new List<string> { s.Kind };
         if (s.Kind == StepKinds.Notify) parts.Add("to " + Who(s.Notice?.To) + (s.Notice?.Channel is { } c && c != "inbox" ? " by " + c : ""));
         else if (s.Actor is { Kind: not ActorKinds.System }) parts.Add(Who(s.Actor));
-        if (s.Fills.Count > 0) parts.Add("{" + string.Join("، ", s.Fills.Select(f => people.Contains(f) ? f + " (شخص)" : f)) + "}");
+        if (s.Fills.Count > 0) parts.Add("{" + string.Join("، ", s.Fills.Select(f => f + people.GetValueOrDefault(f, ""))) + "}");
         if (s.Due is { } due) parts.Add("due " + due);
         if (s.Wait is { } wait) parts.Add(wait);
         if (s.OnlyIf is { } on) parts.Add("if " + Condition(on));

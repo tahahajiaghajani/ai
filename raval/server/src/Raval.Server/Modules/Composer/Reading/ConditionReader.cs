@@ -40,6 +40,9 @@ internal static partial class ConditionReader
     {
         var text = reading.Text;
         var said = text.Raw(c.At);
+        // («اگر بحرانی بود (کسی داخل گیر کرده)»: what it means, said beside it)
+        if (c.At.Any(i => text.Tokens[i].InParens) && c.At.Where(i => !text.Tokens[i].InParens).ToList() is { Count: >= 2 } bare && c.At.Where(i => text.Tokens[i].InParens).ToList() is var beside && !beside.Any(i => text.Tokens[i].Number || PersianAmount.TryParse(text.Word(i), out _)) && !beside.Any(i => text.Tokens[i].Comma || text.Word(i) == "یا")
+            && beside.Any(i => Lexicon.Finite.Contains(text.Word(i)) || Lexicon.Done.Contains(text.Word(i)) || Lexicon.JoinedVerb(text.Word(i)))) c = c.With(bare);
         var words = c.At.Select(text.Word).ToList();
         var negative = words.Any(Lexicon.Negative.Contains) || words.Contains("عدم");
         // «مگر این‌که …»، «به‌جز آن‌هایی که …»: the other way round
@@ -344,6 +347,12 @@ internal static partial class ConditionReader
     {
         var asked = labels.Where(l => l.YesNo).ToList();
         if (asked.Count == 0) return null;
+        // «یک تیک «موجودی کافی است». اگر این تیک نخورده بود …؛ اگر خورده بود …»
+        if (c.At.All(i => text.Word(i) is "تیک" or "خورده" or "نخورده" or "خورد" or "نخورد" or "زده" or "نزده" or "زد" or "نزد" or "این" or "ان" or "گزینه" or "را" or "اگر" or "چنانچه" or "بود" or "نبود" or "باشد" or "نباشد" or "شد" or "نشد" or "شده" or "نشده" or "بخورد" or "در" or "صورت" or "که" or "و" or "ولی" or "اما")
+            && c.At.Any(i => text.Word(i) is "تیک" or "خورده" or "نخورده" or "خورد" or "نخورد") && asked[^1].From < c.At[0]) return new PlanCondition { Text = said, Field = asked[^1].Label, Op = c.At.Any(i => text.Word(i) is "نخورده" or "نخورد" or "نزده" or "نزد" or "نبود" or "نباشد" or "نشد" or "نشده") ? ConditionOps.IsFalse : ConditionOps.IsTrue };
+        // «نظر می‌دهد که خسارت قابل پرداخت است یا خیر. در صورت مثبت بودن نظر …؛ اگر نظر منفی بود …»: the last question somebody answered
+        if (c.At.FindIndex(i => text.Word(i) is "مثبت" or "منفی") is >= 0 and var sign && c.At.All(i => text.Word(i) is "مثبت" or "منفی" or "نظر" or "نتیجه" or "پاسخ" or "جواب" or "بررسی" or "کارشناسی" or "بودن" or "در" or "صورت" or "اگر" or "چنانچه" or "که" or "و" or "ولی" or "اما" or "این" or "ان" or "او" || Lexicon.Finite.Contains(text.Word(i)) || Lexicon.Negative.Contains(text.Word(i)))
+            && !asked.Any(l => ComposerText.Words(l.Label).Any(w => w is "مثبت" or "منفی")) && asked[^1].From < c.At[0]) return new PlanCondition { Text = said, Field = asked[^1].Label, Op = text.Word(c.At[sign]) == "مثبت" ^ negative ? ConditionOps.IsTrue : ConditionOps.IsFalse };
         // «اگر معیوب بود» after «سالم است یا نه»: the question said no to by the word that denies it
         var own0 = c.At.Select(text.Word).Where(w => w.Length > 1 && !Noise.Contains(w) && !Lexicon.Filler.Contains(w) && !Lexicon.Finite.Contains(w) && !Lexicon.Continuous.Contains(w) && !Lexicon.Done.Contains(w)).ToList();
         // «اگر بدهی داشت» after «بدهی صفر است»: there is some

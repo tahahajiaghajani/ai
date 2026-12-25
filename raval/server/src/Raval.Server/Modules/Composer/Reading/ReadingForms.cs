@@ -69,9 +69,20 @@ internal static class ReadingForms
     {
         var steps = PlanParser.Flatten(read.Plan.Steps).Where(s => s.Kind is StepKinds.Task or StepKinds.Approval).ToList();
         var compared = TextEvidence.Conditions(PlanParser.Flatten(read.Plan.Steps)).Select(c => ComposerText.Norm(c.Field)).ToHashSet(StringComparer.Ordinal);
+        // (at the same time, or of one sentence: «اداره فناوری و اداره پشتیبانی هم‌زمان کار را انجام می‌دهند و هر کدام تاریخ پایان کار خود را ثبت می‌کند»)
+        var beside = PlanParser.Flatten(read.Plan.Steps).Where(s => s.Kind == StepKinds.Parallel).Select(p => p.Branches.Select(b => PlanParser.Flatten(b.Steps).Select(s => s.Id).ToHashSet(StringComparer.Ordinal)).ToList()).ToList();
+        var said = read.Steps.GroupBy(s => s.Step.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First().Passage, StringComparer.Ordinal);
+        bool Together(PlanStep a, PlanStep b) => beside.Any(p => p.FindIndex(x => x.Contains(a.Id)) is >= 0 and var one && p.FindIndex(x => x.Contains(b.Id)) is >= 0 and var other && one != other) || said.TryGetValue(a.Id, out var pa) && said.TryGetValue(b.Id, out var pb) && pa == pb;
         foreach (var same in steps.SelectMany(s => s.Fills.Select(f => (Step: s, Label: f))).GroupBy(x => ComposerText.Norm(x.Label), StringComparer.Ordinal).Where(g => g.Count() > 1).ToList())
         {
-            if (compared.Contains(same.Key) || same.Key.Contains(' ')) continue;
+            if (compared.Contains(same.Key)) continue;
+            if (same.Key.Contains(' '))
+            {
+                var by = same.Select(x => x.Step).ToList();
+                if (by.Select(s => s.Actor is { } a ? ReadingPlanner.Called(a) : "").Distinct(StringComparer.Ordinal).Count() < 2) continue;
+                if (!by.Any(a => by.Any(b => a != b && Together(a, b))) && ComposerText.Words(same.Key)[0] is not ("نظر" or "نتیجه" or "امتیاز" or "نمره" or "توضیح" or "توضیحات" or "پاسخ" or "ملاحظات")) continue;
+                if (by.Any(s => s.Actor is not { } a || ReadingPlanner.Called(a).Length == 0)) continue;
+            }
             foreach (var (step, label) in same)
                 if (step.Actor is { } who && ReadingPlanner.Called(who) is { Length: > 0 } called) step.Fills[step.Fills.IndexOf(label)] = label + " " + called;
         }
@@ -86,9 +97,11 @@ internal static class ReadingForms
         // «میزان اضافه‌کار (به ساعت)»، «سهم از درآمد به درصد»، «مدت قرارداد به ماه»: what it is counted in
         var unit = type is "checkbox" or "lookup" or "select" or "multiselect" ? null : l.Unit;
         if (unit is not null) type = ComposerText.Norm(unit) switch { "درصد" => "percent", "ریال" or "تومان" => "currency", _ => "number" };
+        // («کیفیت (۱ تا ۵)»: a number, whatever it is called)
+        if (l.Min is not null || l.Max is not null) type = type is "currency" or "percent" or "number" or "decimal" or "rating" ? type : "number";
         return new PlanField
         {
-            Label = l.Label, Type = type, Options = [.. l.Options], Lookup = l.List, Step = step, Help = unit is null || type is "percent" or "currency" ? null : "به " + unit,
+            Label = l.Label, Type = type, Min = l.Min, Max = l.Max, Options = [.. l.Options], Lookup = l.List, Step = step, Help = unit is null || type is "percent" or "currency" ? null : "به " + unit,
             // a yes/no left empty says «no»; papers are asked for when the text names them, not when it only leaves room for them; and nobody
             // must have a remark
             Required = !l.Optional && type is not ("checkbox" or "switch") && !(type is "file" or "files" && words.Any(w => w is "پیوست" or "ضمیمه" or "مستندات"))

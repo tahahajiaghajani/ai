@@ -199,7 +199,10 @@ internal sealed partial class WaysText : IWayWords
 
     public IEnumerable<int> WhoAt(int i, int limit)
     {
-        if (Someone(i) is { } to && to <= limit && _text.Starts(i, Lexicon.Applicants) == 0) yield return to;
+        if (Someone(i) is not { } to || to > limit || _text.Starts(i, Lexicon.Applicants) != 0) yield break;
+        yield return to;
+        // («کارشناس | ملک را ارزیابی»: what the work is done on)
+        if (to == i + 2 && to < limit && Word(to) is "را" or "رو" && Word(i) is "کارشناس" or "متصدی" or "کارمند" or "مسئول" or "بازرس" or "تکنسین" or "مدیر" or "رئیس") yield return to - 1;
     }
 
     public IEnumerable<int> ApplicantAt(int i, int limit)
@@ -304,12 +307,26 @@ internal sealed partial class WaysText : IWayWords
         public string Before => from > 0 && text._text.SentenceOf(from - 1) == text._text.SentenceOf(from) ? text.Word(from - 1) : "";
         /// <summary>A part is some information the text says is entered.</summary>
         public bool Labelled(string name) => text._labels.Contains(ComposerText.Norm(this[name]));
+        /// <summary>The same, in the description an instruction is about.</summary>
+        public bool Asked(string name) => There._labels.Contains(ComposerText.Norm(this[name]));
         /// <summary>Nobody did anything before this.</summary>
         public bool Early0 => text._text.SentenceOf(from) <= 2 && !text._text.Clauses.Any(c => c.At.Count > 0 && c.At[^1] < from && text._who.Performers(c).Count > 0);
         /// <summary>One of the first sentences, before anybody else does anything.</summary>
         public bool Early => text._text.SentenceOf(from) is > 0 and <= 2 && !text._text.Clauses.Where(c => c.At.Count > 0 && c.At[^1] < from).Any(c => text._who.Performers(c).Any(w => w.Actor.Kind != ActorKinds.Initiator));
         /// <summary>Somebody approved right before this (whose approval it is, is said already).</summary>
         public bool Approved => text._text.Clauses.LastOrDefault(c => c is { IsCondition: false, IsTime: false, HasVerb: true, At.Count: > 0 } && c.At[^1] < from) is { } last && last.At.Any(i => Lexicon.Approve.Contains(text.Word(i)));
+        /// <summary>Somebody approved somewhere before this.</summary>
+        public bool ApprovedBefore => Enumerable.Range(0, from).Any(i => Lexicon.Approve.Contains(text.Word(i)));
+        /// <summary>A title and a unit one after the other, each whole in the directory («مدیر مالی اداره مالی»): two of them; null when it is one name.</summary>
+        public (string One, string Two)? Split(string name)
+        {
+            if (!Part(name, out var s)) return null;
+            for (var i = s.From + 2; i < s.To; i++)
+                if (text.Word(i) is "اداره" or "واحد" or "کمیته" or "هیئت" or "هییت" or "دبیرخانه" or "حسابداری" or "خزانه" && text._who.Holds(text._text.Raw(s.From, i - 1)) && text._who.Holds(text._text.Raw(i, s.To - 1))) return (text._text.Raw(s.From, i - 1), text._text.Raw(i, s.To - 1));
+            return null;
+        }
+        /// <summary>A part is information whoever starts gives («علت»، «شعبه مقصد، دلیل و تاریخ»), said before anybody else does anything.</summary>
+        public bool Told(string name) => text._text.SentenceOf(from) <= 2 && !text._text.Clauses.Where(c => c.At.Count > 0 && c.At[^1] < from).Any(c => text._who.Performers(c).Any(w => w.Actor.Kind != ActorKinds.Initiator)) && ComposerText.Words(this[name]).Select(Lexicon.Read).ToList() is { Count: >= 1 and <= 14 } w && w.Any(x => x is "علت" or "دلیل" or "نام" or "تاریخ" or "مبلغ" or "شماره" or "نشانی" or "نوع" or "شرح" or "مدت" or "محل" or "زمان") && !w.Any(x => x is "به" or "که" || Lexicon.Finite.Contains(x));
         /// <summary>What comes after it waits for a decision («پس از تصویب، …»، «در صورت تأیید …»).</summary>
         public bool Decided => Enumerable.Range(to, Math.Max(0, Math.Min(text.Count, to + 40) - to)).Any(i => (Lexicon.Approve.Contains(text.Word(i)) || text.Word(i) is "رد") && Enumerable.Range(Math.Max(to, i - 3), i - Math.Max(to, i - 3)).Any(j => text.Word(j) is "پس" or "بعد" or "صورت" or "اگر" or "از"));
         /// <summary>A part compares with a number, or names a choice.</summary>
@@ -389,6 +406,9 @@ internal sealed partial class WaysText : IWayWords
 
         /// <summary>They approve elsewhere, beyond this place.</summary>
         public bool Approves(string name) => Who(name) is { } w && Doing(w.Actor).Any(x => x.Clause.At.Any(i => Lexicon.Approve.Contains(There.Word(i)) || Lexicon.Decide.Contains(There.Word(i))));
+
+        /// <summary>They do something elsewhere, whatever it is.</summary>
+        public bool Works(string name) => Who(name) is { } w && Doing(w.Actor).Any();
 
         /// <summary>The one who approves elsewhere whose name holds these words («امور شعب» → «مدیر امور شعب»), or the first but one of them.</summary>
         public string? Approver(string? name, string? but = null)
@@ -892,6 +912,8 @@ internal sealed partial class WaysText : IWayWords
     private static readonly Way[] LaterWays =
     [
         .. Amounts,
+        // «کدگذاری هم کار مسئول تدارکات نیست، کارشناس فناوری اطلاعات انجامش می‌دهد و باید ظرف دو روز کاری تمام شود»
+        On("{who} انجامش/انجام می? دهد/میدهد/بدهد/ده/میده/بده و باید? ظرف/تا/حداکثر/طی? {dur} تمام/انجام/اماده شود/بشود/بشه/شه/باشد/شده_باشد $", m => $"{m["who"]} انجامش می‌دهد. مهلت {m["who"]} {m["dur"]} باشد"),
         On("موقع/هنگام/زمان/وقت رد", _ => "در صورت رد"),
         On("<if> {who} دیر کرد/کردند/کند/کنند/بکند/کنه", m => $"اگر مهلت {m["who"]} گذشت"),
         On("<if> دیر شد/کرد/کردند/شود/کند/بکند/بشود/بشه", _ => "اگر مهلت گذشت"),

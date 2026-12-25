@@ -78,6 +78,24 @@ public class ReadingPipelineTests(ComposerTestApp app) : IClassFixture<ComposerT
 
     // ------------------------------------------------------------------------------------------ later instructions
 
+    /// <summary>«رئیس شعبه کارشناس را تعیین می‌کند»: the field picks a person, and the step after it is theirs by the field's own name; a limit in brackets is the
+    /// field's, in rials.</summary>
+    [DbFact]
+    public async Task Who_is_chosen_and_what_may_be_entered_are_settings_of_the_fields()
+    {
+        Start();
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace, "فرایند درخواست پاداش: کارمند مبلغ (حداکثر ۵۰ میلیون تومان)، امتیاز (۱ تا ۵) و دلیل را ثبت می‌کند. رئیس شعبه کارشناس مسئول را تعیین می‌کند. کارشناس مسئول نتیجه بررسی را می‌نویسد.");
+        await app.Drive(id);
+        Assert.Empty(app.Ai.Calls);
+
+        PlanField Of(string label) => PlanParser.FindField(Plan, label)!;
+        Assert.Equal(("currency", null, 500_000_000m), (Of("مبلغ").Type, Of("مبلغ").Min, Of("مبلغ").Max));
+        Assert.Equal(("number", 1m, 5m), (Of("امتیاز").Type, Of("امتیاز").Min, Of("امتیاز").Max));
+        Assert.Equal(("user", "s1"), (Of("کارشناس مسئول").Type, Of("کارشناس مسئول").Step));
+        Assert.Equal((ActorKinds.Role, "کارشناس مسئول"), (Plan.Steps[1].Actor!.Kind, Plan.Steps[1].Actor!.Name));
+    }
+
     [DbFact]
     public async Task An_instruction_changes_a_read_plan_in_place()
     {

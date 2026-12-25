@@ -130,8 +130,9 @@ Commit runs in the person's own request.
 `ComposerReader.Read` turns the description and the later instructions into a `ReadPlan`. It has no AI and asks nobody.
 
 1. **The text is put in order**, each step leaving a text it does not concern as it is:
-   - `PlainText`: what a writer takes back («نه ببخشید»), asks themselves («چه کسی تأیید می‌کند؟ رئیس شعبه.») or explains («یعنی …»);
-     a list numbered inside one line gets its lines.
+   - `PlainText`: letters written the same way; a title over the text becomes the process's name; what a writer takes back («نه ببخشید»), asks
+     themselves («چه کسی تأیید می‌کند؟ رئیس شعبه.») or explains («یعنی …»); a list numbered inside one line gets its lines; choices said in words
+     («ارز گواهی که یکی از یورو، دلار یا پوند است») stand in brackets.
    - `WriterText`: what a writer says of themselves («من رئیس شعبه هستم»، «خودم تأیید می‌کنم»، «مدیرم») is said of whoever they are — the role the text
      gives them, whoever starts when they do the first thing, else «من»: a person the directory knows by whose description it is, their name in no
      plan and no prompt. Texts in speech are `SpokenText`'s.
@@ -148,16 +149,29 @@ Commit runs in the person's own request.
    may see, managers, «همان …», people by name), what is entered (`LabelReader`), under what condition, by when, what a refusal
    does; work said twice is one step; «قبل از …» puts a step where it belongs. The later instructions are read the same way
    and change passages: removed, moved, given to someone else, renamed, limited, told.
+   - How things are before anything is wanted («مشتری می‌خواهد کارتش عوض شود. متصدی …»، «گاهی پیش می‌آید که …») is in no step.
+   - A person chosen in the start form or by a step («رئیس شعبه کارشناس مسئول را تعیین می‌کند») gets a field that picks a person (type `user`), and does the
+     step meant for them; «رئیس شعبه مقصد» is of the unit the case names (§3.3).
+   - A limit in brackets («مبلغ (حداکثر ۵۰۰ میلیون ریال)»، «امتیاز (۱ تا ۵)») is the field's `Min`/`Max`, money in rials; a list there is its choices.
+   - What something is decided by («با توجه به سابقه»، «طبق ضوابط»، «بر اساس امتیاز») is no information to enter.
+   - Whoever completes or corrects something they entered («مشتری مدارک را کامل می‌کند») has it on that step's form again.
+   - Whoever something is sent to and does nothing later is told. A refused case sent to somebody who had it before goes back to their step
+     (`RejectTo`), also by the work alone («برگردد به همان بررسی فنی»).
+   - What stands between «اگر … بود» and the «اگر … نبود» said after it is of the first; the person is told so.
 4. **The plan** (`ReadingPlanner`, `ReadingForms`, `KnownForms`): steps, decisions and parallel work, names, forms and fields.
    - A decision goes one way only. Conditions that can hold together («بیشتر از ۱۰ روز … هم»، «بیشتر از ۲۰ روز … هم») are steps
      with conditions of their own; `ConditionRanges` tells which. A model's decision asks the narrower limit first.
    - A refusal or a deadline said after a choice is of whichever case it was.
    - A form the text names is the organisation's own form when the person may see it.
    - Somebody neither the directory nor the word lists know, who must do the work of a person («پزشک بانک باید … را تأیید کند»), is a step of their own
-     and asked about — never the one before.
+     and asked about — never the one before. Work nobody is named for is asked about too; whoever approves is not taken for whoever then does the work.
+   - A condition inside a condition («اگر قطعه لازم داشت … و اگر در انبار نبود …») holds with it.
+   - Two people who enter the same thing («هر کدام نظر خود را می‌نویسند») have a field each, named with who gives it, unless a condition reads it.
+   - What no engine rule can say yet is told in a note, never dropped: work «هر ماه», a calendar day, «دو داور».
 5. **A second look** (`SecondLook`): words that always say something and changed nothing in the plan — an amount, «هم‌زمان», «در غیر این صورت», «لازم
-   نیست/معاف», «قبل از …» something the text does not say, a refusal that leads nowhere — and steps that make no sense together (whoever asks
-   approves it, the same person twice, a range that holds nothing) are doubts.
+   نیست/معاف», «قبل از …» something the text does not say, a refusal that leads nowhere, a message to nobody, a deadline of somebody in no step, a
+   condition about nothing that is entered, somebody named who does nothing — and steps that make no sense together (whoever asks approves it, the
+   same person twice, a range that holds nothing) are doubts.
 
 **What it does not know, it says.** The plan comes with:
 - `Unread`: sentences in no step, and names, amounts or durations of the text the plan lacks;
@@ -200,6 +214,7 @@ in another.
   - Otherwise it is built as `FormAi` builds fields: `FormAi.Suggest` for type and sensitivity, `FormAi.KeyFrom` for the
     key, keys unique within the composition, never `ExprRunner.Reserved`.
   - Options keep their order. An option's value is `FormAi`'s.
+  - `Min`/`Max` of the plan's field are the field's validation limits; an amount in tomans is kept in rials.
 - **Lookups.** A `lookup` field is made only when the plan names a list (`Lookup`) that matches exactly one published
   list in the snapshot. Otherwise the field is a `select` with the plan's options, and the preview gets an info note.
 - **Required.** `required: true` at the form level only for fields the initiator enters at the start. Fields entered
@@ -237,6 +252,8 @@ and, when it cannot decide, a question `actor:<stepId>`.
 | one of several (`or`: «رئیس شعبه یا معاون شعبه») | people, groups, units and roles of one unit → one `candidates` rule of all of them: whoever takes the task first. Rules the engine cannot join (`initiatorRole`, somebody's manager), or one of them nobody was found for → the first that was found, a warning, and the question `actor:<stepId>`. A notice goes to each of them |
 | the writer («من») | `{rule: "user"}` of the person whose composition it is, also when they may not see the directory |
 | sameAs step | `{rule: "sameAs", nodeId}` of that step's node (an earlier user task, else an issue) |
+| a role that is no role of the organisation but the label of a field of type `user` entered before («کارشناس مسئول») | `{rule: "variable", variable: <field key>}`: whoever was chosen there |
+| role or unitManager whose `Unit` is the label of a unit field («رئیس شعبه» of «شعبه مقصد») | `{rule: "roleInUnit" (or "unitManager"), unitFrom: "variable", unitVariable: <field key>}` |
 | skill | `{rule: "skill", skills: [{skillId, name, minLevel}]}` |
 
 Names are matched with `core.fa_normalize`:
@@ -481,17 +498,46 @@ Vitest covers each state with a mocked API. Roots are unmounted.
 
 ## 8. Evaluation
 
-`server/tests/Raval.Tests/Composer/scenarios/*.json` holds about 20 banking scenarios, such as loan, leave, purchase,
-account opening, guarantee, check return, expense claim, card issue, complaint, contract review, mission, training,
-asset transfer, credit limit, and a committee decision. Each scenario has:
-- the description;
-- a directory fixture;
-- existing forms;
-- the agents' answers as a good model gives them;
-- expectations (steps, rules, fields, conditions, no lint errors).
+Everything below is in `server/tests/Raval.Tests/Composer/Evaluation` and runs offline with the suite, except the live run.
 
-An offline test runs each scenario through the real pipeline with `FakeAiGateway`. A live run (`RAVAL_LIVE_AI`) scores a
-real model on the same descriptions and writes a report. It is never a gate.
+**Scenarios.** `scenarios/*.json` holds 20 banking scenarios (loan, leave, purchase, account opening, guarantee, returned check, expense claim,
+card issue, complaint, contract review, mission, training, asset transfer, credit limit, a committee decision, …), each with the description, a
+directory, existing forms, the agents' answers as a good model gives them and what is expected (steps, rules, fields, conditions, no lint errors).
+`ScenarioTests` runs them through the real pipeline with `FakeAiGateway`.
+
+**Texts and their plans.** `readings/<set>.json` holds nine sets of descriptions in many voices — managers and clerks, letters, procedures, tables,
+notes, speech, later instructions —, each with the plan a careful person made of it. Whoever wrote a set did not know the rules, and it was measured
+**once before the rules were changed for it**: that first number is the honest one. `ReadingEvaluationTests` holds the floors the rules reach now.
+`PlanDifference` counts a step as right only when its kind, who, what is entered, deadline, refusal, condition and recipient all are.
+
+| Set (texts) | First reading, steps right | Now |
+|---|---|---|
+| final (24) | 38 % | 108 of 119 |
+| last (24) | 59 % | 100 of 102 |
+| next (24) | 52 % | 107 of 108 |
+| after (24) | 70 % (80 of 114) | 113 of 114 |
+| later (24) | 63 % (71 of 113) | 112 of 113 |
+| newest (24) | 75 % (92 of 123); 6 texts whole, 2 wrong without a doubt | 121 of 123 |
+
+(The three older sets — heldout, unseen, fresh — were written while the rules were young.) So a text nobody has seen is read right in about three steps
+of four by the rules alone; most of the rest is doubted, which is when a model is asked and the person is told.
+
+**Rules.** `readings/rules.txt` holds a small case for every wording a rule was made for (`ReadingRuleTests`): the text, `>>` later instructions, and the
+plan in lines (`PlanLines`): `task role … {fields} if [condition] due P1D reject previous`, `label (شخص)` for a field that picks a person,
+`label <min..max>` for limits, `= doubted` and `= noted` where the reading says so.
+
+**Ordinary wordings.** `readings/wordings.txt` lists some 900 ways of saying each thing (approves, enters, if, over an amount, within, late, refused,
+told, …). `WordingReadingTests` puts each into short descriptions, by several people, with and without a lead, first and between other steps, and
+draws them at random into whole processes: a rule is usually right in one company of words and wrong in another.
+
+**Grammars.** `GrammarTexts` makes descriptions together with their plan — steps in order, structures, ladders of approval, later instructions — and
+`GrammarReadingTests` asks for every one of them right.
+
+**Texts nobody should write.** `No_text_makes_the_rules_throw` reads the sets cut off, shuffled, without their commas and run into each other;
+`A_text_made_to_be_slow_is_not` reads the longest text the API takes, made of the words the rules look at most.
+
+**Live run** (never a gate). `LiveScenarioTests` scores a real model on the scenarios through the pipeline and writes a report: `RAVAL_LIVE_AI` (an
+OpenAI-compatible address), `RAVAL_LIVE_MODEL`, `RAVAL_LIVE_SCENARIOS`, `RAVAL_LIVE_REPORT`, `RAVAL_LIVE_TIMEOUT` (seconds).
 
 ## 9. The form agent and the process agent by themselves
 

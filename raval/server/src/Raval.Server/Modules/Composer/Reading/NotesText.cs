@@ -139,8 +139,8 @@ internal static partial class NotesText
         private int _stage;
 
         /// <summary>The choices the text gives in parentheses, each with its label («نوع قفل (الکترونیکی، مکانیکی)»).</summary>
-        private readonly List<(string Label, string Option)> _options = [.. Regex.Matches(whole, @"(?<l>[\p{L}\u200c ]{2,40})\((?<o>[^()\n]{3,120})\)")
-            .SelectMany(m => m.Groups["o"].Value.Split(['،', ',', '/'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is { Length: >= 2 } o && Lexicon.IsData([.. ComposerText.Words(m.Groups["l"].Value).Select(Lexicon.Read)])
+        private readonly List<(string Label, string Option)> _options = [.. Regex.Matches(whole, @"(?<p>[،,:：→/+]\s*)?(?<l>[\p{L}\u200c ]{2,40})\((?<o>[^()\n]{3,120})\)")
+            .SelectMany(m => m.Groups["o"].Value.Split(['،', ',', '/'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is { Length: >= 2 } o && (Lexicon.IsData([.. ComposerText.Words(m.Groups["l"].Value).Select(Lexicon.Read)]) || m.Groups["p"].Success && ComposerText.Words(m.Groups["l"].Value).Length <= 3 && o.All(x => ComposerText.Words(x).Length <= 3))
                 ? o.Select(x => (m.Groups["l"].Value.Trim(), x)) : [])];
 
         private void Line(string line) => _made.Add(line);
@@ -441,8 +441,10 @@ internal static partial class NotesText
             // «نظر هر دو که آمد -> خود کارمند …»؛ «… اگر نخوند رد -> برمی‌گرده به کارمند»: one sentence
             if (Moment(a)) { Emit(Parse(b)); return; }
             if (Said(a) && ComposerText.Words(a).Select(Lexicon.Read).Any(w => w is "اگر" or "چنانچه")) { Line($"{a}، {b.TrimEnd('.')}."); return; }
-            if (Condition(a) is { } when)
+            if ((Choice(a) ?? Condition(a)) is { } when)
             {
+                // («محیط عملیاتی → … (برای تست لازم نیست)»: said twice)
+                b = Regex.Replace(b, @"\s*\((?:برای|در|واسه)\s+[^()]{1,30}\s+(?:لازم|نیاز|نیازی)\s+(?:نیست|ندارد|نداره)\)", "");
                 // «100 میلیون تومان و بالاتر => مزایده:» over its own bullets
                 if (opens) { _block = when; _blockIndent = indent; return; }
                 var then = Parse(b);
@@ -463,6 +465,15 @@ internal static partial class NotesText
             }
             Emit(first);
             Emit(second);
+        }
+
+        /// <summary>«محیط عملیاتی» after «محیط (تست / عملیاتی)»: some information and one of its choices; null for anything else.</summary>
+        private string? Choice(string text)
+        {
+            var said = ComposerText.Norm(text);
+            foreach (var (label, option) in _options)
+                if (ComposerText.Norm(option) is { Length: > 0 } o && said.EndsWith(" " + o, StringComparison.Ordinal) && ComposerText.Words(said[..^(o.Length + 1)]) is { Length: >= 1 and <= 4 } of && of.All(x => ComposerText.ContainsWords(label, x))) return $"{label} {option} باشد";
+            return null;
         }
 
         /// <summary>«رد = …»، «عدم تأیید = …»: what somebody decided, in one word.</summary>

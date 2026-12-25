@@ -221,6 +221,9 @@ internal sealed class ProcessText
         return n == 3;
     }
 
+    /// <summary>The second half of a word («پیش‌ | پرداخت»): written to the one before with a joiner.</summary>
+    public bool Joined(int i) => i > 0 && i < Tokens.Count && Tokens[i - 1].End < Source.Length && Source[Tokens[i - 1].End] == '\u200c';
+
     public string Word(int i) => i >= 0 && i < Tokens.Count ? Tokens[i].Word : "";
 
     /// <summary>Whether the words of <paramref name="phrase"/> start at <paramref name="at"/> (within <paramref name="end"/>).</summary>
@@ -952,6 +955,9 @@ internal sealed class ProcessText
     private bool Compares(Clause c)
     {
         if (c.At.Any(i => Tokens[i].Word is "نباید")) return false;
+        // («مبلغ درخواستی (حداکثر ۵۰۰ میلیون ریال) و علت را ثبت می‌کند»: what may be entered, not when it is)
+        // («کیفیت (۱ تا ۵) و قیمت (۱ تا ۵) را امتیاز می‌دهد»)
+        if (c.HasVerb && c.At.Any(i => Tokens[i].InParens) && (c.At.Any(i => Lexicon.Enter.Contains(Word(i)) && !Tokens[i].InParens) || c.At.Where(i => Tokens[i].InParens).All(i => Tokens[i].Number || IsNumberWord(Word(i)) || Word(i) is "تا" or "الی" or "از" or "بین" or "و")) && !c.At.Any(i => Lexicon.Approve.Contains(Word(i)))) c = c.With([.. c.At.Where(i => !Tokens[i].InParens)]);
         // «خبرهایی که جنبهٔ حقوقی دارند را خانم کریمی هم تأیید می‌کند»: only those
         if (c.At.Take(5).ToList().FindIndex(i => Word(i) == "که") is > 0 and var that && (Word(c.At[that - 1]) is "هایی" or "ی" || Word(c.At[that - 1]).EndsWith("هایی", StringComparison.Ordinal)) && !Lexicon.Jobs.Contains(Word(c.At[0])) && c.At.Any(i => Word(i) == "را")) return true;
         for (var k = 0; k < c.At.Count; k++)
@@ -963,6 +969,8 @@ internal sealed class ProcessText
                 && !c.At.Take(k).Any(i => Word(i) is "را" or "باید" or "به" or "تا" || Lexicon.Finite.Contains(Word(i)))) return true;
             if (Word(c.At[k]) == "از" && k + 1 < c.At.Count && (Tokens[c.At[k + 1]].Number || IsNumberWord(Word(c.At[k + 1]))) && c.At.Skip(k + 2).Take(6).ToList().FindIndex(i => Word(i) is "بیشتر" or "بالاتر" or "کمتر" or "پایینتر") is >= 0 and var said
                 && PersianAmount.TryParse(string.Join(' ', c.At.Skip(k + 1).Take(said + 1).Select(Word)), out _) && !c.At.Skip(k + 1 + said).Take(5).Any(i => Word(i) is "طول" or "وقت" or "نبرد" or "نکشد")) return true;
+            // («تا ۲۵ هر ماه»، «تا ۱۵ام»: a day)
+            if (Word(c.At[k]) == "تا" && k + 2 < c.At.Count && Tokens[c.At[k + 1]].Number && (Word(c.At[k + 2]) == "هر" || Word(c.At[k + 2]) is "ام" or "امین" or "فروردین" or "اردیبهشت" or "خرداد" or "تیر" or "مرداد" or "شهریور" or "مهر" or "ابان" or "اذر" or "دی" or "بهمن" or "اسفند")) return false;
             // «تا پنجاه میلیون تومان را مدیر مالی …»، «و بالاتر از آن را کمیته …»
             if (k <= 2 && ((n > 0 && k + n < c.At.Count && Word(c.At[k + n]) is "ان" or "این") || (Word(c.At[k]) == "تا" && k + 1 < c.At.Count && (Tokens[c.At[k + 1]].Number || IsNumberWord(Word(c.At[k + 1])))))
                 && c.At.Skip(k + 1).Take(7).Any(i => Word(i) == "را")) return true;
@@ -1104,6 +1112,8 @@ internal sealed class ProcessText
         if (InSentence(MustNot) && (Near(Lexicon.More, 3, 0) || Near(Past, 3, 3))) return (SaidDuration.Deadline, scope);
         if (Tokens[to].Word is "روزه" or "ساعته" && to + 2 < Tokens.Count && _sentence[to + 1] == s && Tokens[to + 1].Before.Length == 0 && !clause.IsCondition && Word(to + 1) is not ("را" or "و" or "به" or "از" or "در" or "که" or "با" or "است" or "ای" or "یا" or "هم") && !Lexicon.Finite.Contains(Word(to + 1)) && !Lexicon.JoinedVerb(Word(to + 1)) && !Lexicon.Continuous.Contains(Word(to + 1)) && !Lexicon.Data.Contains(Word(from - 1)) && Word(from - 1) is not ("مرخصی" or "ماموریت" or "دوره" or "سفر")) return (SaidDuration.Deadline, scope);
         if (Near(Lexicon.More, 3, 0) || Near(Lexicon.AtLeast, 2, 2)) return (SaidDuration.Value, scope);
+        // («کمتر از یک سال سابقه دارند»: how long they have been there)
+        if (Enumerable.Range(to + 1, Math.Max(0, Math.Min(Tokens.Count, to + 4) - to - 1)).Any(j => _sentence[j] == s && Tokens[j].Word is "سابقه" or "سن" or "تجربه")) return (SaidDuration.Value, scope);
         // «برای تعداد روز کمتر از ۵ روز»: compared with what is counted so
         if (Enumerable.Range(Math.Max(1, from - 4), Math.Max(0, Math.Min(4, from - 1))).Any(j => j < from && _sentence[j - 1] == s && Starts(j, Lexicon.Less) is > 0 and var n && j + n == from && (Word(j - 1) is "مدت" or "سابقه" or "مرخصی" or "ماموریت" or "سن" || Lexicon.Units.Contains(Word(j - 1)) && Word(j - 2) is "تعداد" or "مدت" or "میزان"))) return (SaidDuration.Value, scope);
         if (clause.IsCondition) return (Near(Waits, 3, 5) ? SaidDuration.Wait : SaidDuration.Value, scope);

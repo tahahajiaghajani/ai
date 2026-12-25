@@ -27,6 +27,7 @@ internal static partial class PlainText
     /// <summary>«اگه گفت نه»: refused.</summary>
     [GeneratedRegex(@"(?<=(?:اگر|اگه|وقتی)\s[^.،,؛\n]{0,40}?)(?<!\p{L})(?:گفت|بگه|بگوید|گفتن|گفتند)\s+نه(?!\p{L})")] private static partial Regex SaidNo();
     /// <summary>«صرفه‌جویی سالانه‌ای که فکر می‌کنه داره»: what they think of it says nothing.</summary>
+    [GeneratedRegex(@"(?<l>\p{L}[\p{L}\u200c]*)\s+که\s+(?:یکی|یک)\s+از\s+(?:این\s+(?:دو|سه|چهار|پنج|موارد)\s*(?:مورد|حالت|گزینه|مقدار)?\s*:?\s*)?(?<o>[^.؛:()\n]{3,110}?)\s+(?:است|هست|می[\s\u200c]?باشد|باشد)(?=\s*(?:[.،,؛\n]|$))")] private static partial Regex OneOf();
     [GeneratedRegex(@"(?<=\p{L})\u200c?(?:ای|ی)\s+که\s+(?:فکر|گمان|تصور|خیال)\s+می[\s\u200c]?کن\p{L}+\s+(?:دارد|داره|است|هست|لازم\s+است|لازمه)(?!\p{L})")] private static partial Regex AsTheyThink();
     /// <summary>«… که صرفه‌جویی‌شون بالای صد میلیون تومنه …»: is.</summary>
     [GeneratedRegex(@"(?<=(?:که|اگر|اگه)\s[^.؛\n]{3,60}\s)(?<u>تومن|تومان|ریال|درصد|نفر)ه(?=\s)")] private static partial Regex Is();
@@ -92,6 +93,8 @@ internal static partial class PlainText
 
     [GeneratedRegex(@"^\s*(?:(?:فرایند|فرآیند|پروسه|روال|گردش[\s\u200c]*کار)\s+(?!های))?")] private static partial Regex Flow();
 
+    [GeneratedRegex(@"^\s*\n\s*(?:[-–—•▪●*]|[0-9۰-۹]{1,2}\s*[.)\-–])")] private static partial Regex Bullets();
+
     /// <summary>
     /// «درخواست دسترسی به سامانه: کارمند نام سامانه و دلیل را می‌نویسد. …»: what stands before the colon, on the line of what somebody does, is the
     /// process's name; null when the text does not begin so («کارمند: …»، «شرح کار: …» are other headings).
@@ -101,7 +104,8 @@ internal static partial class PlainText
         var colon = text.IndexOf(':', StringComparison.Ordinal);
         if (colon is < 5 or > 90 || colon + 1 >= text.Length || text.AsSpan(0, colon).Trim().IndexOfAny("\n.؛;،,؟?!()«»") >= 0) return null;
         var line = text.IndexOf('\n', colon) is >= 0 and var ends ? ends : text.Length;
-        if (text[(colon + 1)..line].Trim().Length < 10) return null;
+        // («انتخاب پیمانکار نظافت:» over the lines of a list, too)
+        if (text[(colon + 1)..line].Trim() is { Length: < 10 } rest && !(rest.Length == 0 && Bullets().IsMatch(text[line..]))) return null;
         var title = text[..colon].Trim();
         var words = ComposerText.Words(title).Select(Lexicon.Read).ToList();
         if (words.Count is < 2 or > 9 || words.Any(w => Lexicon.Finite.Contains(w) && !Lexicon.NounVerbs.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || w is "که" or "اگر" or "را" or "باید" or "مرحله" or "گام" or "مراحل")) return null;
@@ -139,6 +143,12 @@ internal static partial class PlainText
             return m.Groups["w"].Value + (verb ? "، " : " ");
         });
         plain = OnlyThen().Replace(plain, "، فقط وقتی ${c}؛ ");
+        // «ارز گواهی که یکی از یورو، دلار یا پوند است»: its choices
+        plain = OneOf().Replace(plain, m =>
+        {
+            var ways = m.Groups["o"].Value.Split(['،', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).SelectMany(p => p.Split(" یا ", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)).ToList();
+            return ways.Count is < 2 or > 9 || ways.Any(w => ComposerText.Words(w) is not { Length: >= 1 and <= 4 } said || said.Any(x => Lexicon.Finite.Contains(x) || Lexicon.Continuous.Contains(x) || x is "را" or "که" or "به" or "از")) ? m.Value : $"{m.Groups["l"].Value} ({string.Join("، ", ways)})";
+        });
         plain = SaidNo().Replace(plain, "رد کرد");
         plain = AsTheyThink().Replace(plain, "");
         plain = Is().Replace(plain, "${u} باشد");

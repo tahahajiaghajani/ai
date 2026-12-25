@@ -79,7 +79,7 @@ internal sealed partial class ProcessReading
             {
                 var n = Changes.Count;
                 var before = Passages.Count;
-                if (Meaning(sentence, i > 0 ? parts[i - 1] : []) || Reorder(sentence)) continue;
+                if (Moved(sentence) || Meaning(sentence, i > 0 ? parts[i - 1] : []) || Reorder(sentence)) continue;
                 foreach (var c in sentence.Where(c => !c.IsCondition && !c.IsTime)) Edit(c, sentence);
                 // (words that went to a passage already there were heard too)
                 if (Changes.Count == n && Passages.Count == before) Changes.Add(new SaidChange(sentence[0].Part, Said(sentence), Passages.Any(p => p.Clauses.Any(x => sentence.Any(c => c.Index == x.Index))) ? SaidChange.Nothing : SaidChange.Unread));
@@ -284,6 +284,20 @@ internal sealed partial class ProcessReading
         // (conditions of the text still say it by its old name)
         field.In.Labels[field.At] = label with { Label = name, Was = label.Was ?? label.Label };
         did(SaidChange.FieldChanged, null, name);
+        return true;
+    }
+
+    /// <summary>«مهلت برای مسئول تدارکات بود نه رئیس شعبه»: a time limit given to the wrong one goes to the other.</summary>
+    private bool Moved(List<Clause> sentence)
+    {
+        var at = sentence.SelectMany(c => c.At).Order().ToList();
+        if (at.Count is < 4 or > 20 || sentence.Any(c => c.IsCondition) || !at.Any(i => W(i) is "مهلت" or "فرصت" or "زمان" or "وقت") || at.FindIndex(i => W(i) == "نه") is not (> 1 and var not) || Text.Durations.Any(d => at.Contains(d.From))) return false;
+        var who = _who.All(new Clause { At = at }, labelled: true);
+        if (who.LastOrDefault(w => w.To < at[not]) is not { } right || who.FirstOrDefault(w => w.From > at[not]) is not { } wrong) return false;
+        if (Passages.LastOrDefault(p => p.Person && p.Due is not null && p.Who.Any(w => SameWho(w.Actor, wrong.Actor))) is not { } had || Passages.LastOrDefault(p => p.Person && p.Who.Any(w => SameWho(w.Actor, right.Actor))) is not { } gets || had == gets) return false;
+        (gets.Due, had.Due) = (had.Due, null);
+        Changes.Add(new SaidChange(sentence[0].Part, Said(sentence), SaidChange.Amount, gets, gets.Due));
+        _spoken = gets;
         return true;
     }
 
