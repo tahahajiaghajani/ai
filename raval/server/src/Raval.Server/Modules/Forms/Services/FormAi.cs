@@ -242,6 +242,8 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
         if (Has("تاریخ و ساعت", "زمان دقیق")) return ("datetime", false, null);
         if (Has("تاریخ")) return ("date", false, null);
         if (Has("ساعت")) return ("time", false, null);
+        // «تعداد اقساط», «تعداد حقوق پرداختی»: a count, whatever is counted
+        if (s.StartsWith(" تعداد ", StringComparison.Ordinal)) return ("number", false, null);
         if (Has("مبلغ", "ریال", "تومان", "قیمت", "حقوق", "درآمد", "اقساط", "قسط", "هزینه", "بها")) return ("currency", false, null);
         if (Has("درصد", "نرخ")) return ("percent", false, null);
         if (Has("تعداد", "سن", "مدت", "تعداد ماه")) return ("number", false, null);

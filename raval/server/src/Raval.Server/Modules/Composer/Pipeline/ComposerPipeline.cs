@@ -60,6 +60,8 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
         $"شرح نمی‌گوید در آغاز چه اطلاعاتی وارد می‌شود؛ این فیلدها پیشنهاد هوش مصنوعی‌اند: {string.Join("، ", labels)}. هر کدام را نمی‌خواهید بگویید تا برداشته شود.";
     private static string NotInPlan(IEnumerable<string> sentences) =>
         $"این بخش از شرح در فرایند نیامده است؛ اگر کاری در آن هست، جداگانه و کوتاه بگویید: {string.Join("، ", sentences.Select(x => "«" + x + "»"))}";
+    private static string Uncertain(IReadOnlyCollection<string> words) =>
+        $"این بخش‌های شرح را با اطمینان نخواندم؛ طرح را در این‌جا بررسی کنید: {string.Join("، ", words.Take(4).Select(w => $"«{PlanParser.Short(w, 120)}»"))}";
     private static string NotFollowed(string instruction) => $"این خواسته اعمال نشد: «{instruction}». آن را کوتاه‌تر یا با نام مرحله بنویسید.";
     private static string LeftOut(IEnumerable<string> what) => $"هوش مصنوعی این‌ها را هم نوشته بود که در شرح نیست و کنار گذاشته شد: {string.Join("، ", what)}";
 
@@ -305,6 +307,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
         foreach (var done in read.Done) s.Note(done);
         foreach (var note in read.Notes) s.Note(note);
         if (read.Unread.Count > 0) s.Note(NotInPlan(read.Unread));
+        if (read.Doubts.Where(d => !read.Unread.Contains(d)).ToList() is { Count: > 0 } doubts) s.Note(Uncertain(doubts));
         foreach (var said in read.UnreadInstructions) s.Note(NotFollowed(said));
         return Continue(ComposerStages.Forms);
     }

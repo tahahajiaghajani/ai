@@ -13,6 +13,8 @@ public sealed class ReadPlan
     public List<string> Notes { get; init; } = [];
     /// <summary>Sentences of the description that are in no step, and names, durations or amounts of it the plan lacks.</summary>
     public List<string> Unread { get; init; } = [];
+    /// <summary>Words of the text it is not certain were understood: a model, where there is one, reads the text too.</summary>
+    public List<string> Doubts { get; init; } = [];
     /// <summary>Later instructions the rules could not follow.</summary>
     public List<string> UnreadInstructions { get; init; } = [];
     /// <summary>What was done with the later instructions, in the person's language.</summary>
@@ -23,8 +25,8 @@ public sealed class ReadPlan
     public Dictionary<string, string> StepIds { get; init; } = [];
     /// <summary>How well the plan fits the text (<see cref="TextEvidence.Score"/>).</summary>
     public double Fit { get; init; }
-    /// <summary>Everything the text says is in the plan: no model could add to it.</summary>
-    public bool Sure => Unread.Count == 0 && UnreadInstructions.Count == 0;
+    /// <summary>Everything the text says is in the plan, and nothing in it is a guess: no model could add to it.</summary>
+    public bool Sure => Unread.Count == 0 && UnreadInstructions.Count == 0 && Doubts.Count == 0;
 }
 
 /// <summary>What <see cref="IComposerReader.Hold"/> took out of a model's plan, and how well the rest fits the text.</summary>
@@ -90,7 +92,7 @@ public sealed class ComposerReader(IComposerDirectory directory) : IComposerRead
             read.Notes.Add($"شرح نمی‌گوید اگر {string.Join(" یا ", silent.Take(MaxQuoted))} رد شود چه شود؛ پرونده پایان می‌یابد. اگر باید برای اصلاح برگردد، بگویید.");
         return new ReadPlan
         {
-            Plan = plan, Notes = [.. read.Notes], Unread = unread, StepIds = read.Ids, Fit = evidence.Score(plan, start), NoStartFields = start.Count == 0 && !known,
+            Plan = plan, Notes = [.. read.Notes], Unread = unread, Doubts = [.. read.Doubts], StepIds = read.Ids, Fit = evidence.Score(plan, start), NoStartFields = start.Count == 0 && !known,
             UnreadInstructions = [.. reading.Changes.Where(c => c.Kind == SaidChange.Unread).Select(c => c.Said).Distinct()],
             Done = [.. reading.Changes.Select(c => Told(c, read)).OfType<string>().Distinct()],
         };

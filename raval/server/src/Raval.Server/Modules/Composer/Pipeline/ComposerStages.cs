@@ -55,7 +55,8 @@ public static class ComposerStages
             else if (finished) s = key switch
             {
                 Repair => state.RepairCalls > 0 ? "done" : "skipped",
-                Review => state.Reviewed ? "done" : "skipped",
+                // (a plan the rules read is checked by them: no critic reads it again)
+                Review => state.Reviewed && !state.FromText ? "done" : "skipped",
                 _ => "done",
             };
             else s = key switch
@@ -64,8 +65,8 @@ public static class ComposerStages
                 Gather or Structure or Forms => at > Array.IndexOf(Listed, key) ? "done" : "pending",
                 // compile runs again after each repair round and after the review: done while those run, pending before
                 Compile => current is Repair or Review ? "done" : "pending",
-                Repair => state.RepairCalls > 0 ? "done" : noAi ? "skipped" : "pending",
-                Review => state.Reviewed ? "done" : noAi ? "skipped" : "pending",
+                Repair => state.RepairCalls > 0 ? "done" : noAi || state.FromText ? "skipped" : "pending",
+                Review => state.FromText ? "skipped" : state.Reviewed ? "done" : noAi ? "skipped" : "pending",
                 _ => "pending",
             };
             list.Add(new { key, label = Label(key), state = s });

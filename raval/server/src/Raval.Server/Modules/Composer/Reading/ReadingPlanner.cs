@@ -25,6 +25,12 @@ internal sealed class ReadingPlanner
     public IReadOnlyList<ReadStep> Steps => _steps;
     /// <summary>What was decided where the text left something open, for the person.</summary>
     public List<string> Notes { get; } = [];
+    /// <summary>What makes it uncertain that the text was understood, in words of the text: work without a name, somebody nobody named, a
+    /// condition on something nobody was said to find out, words that changed nothing in the plan. Such a plan is shown, and a
+    /// model is asked too where there is one.</summary>
+    public List<string> Doubts { get; } = [];
+    private void Doubt(string? about) { if (about is { Length: > 0 } && !Doubts.Contains(about)) Doubts.Add(about); }
+
     private readonly List<Passage> _skipped = [];
     /// <summary>Clauses of the description that are in no step: missed by the reading, or a step too unclear to make.</summary>
     public List<Clause> Unread => [.. _reading.Unread().Concat(_skipped.SelectMany(p => p.Clauses).Where(c => c.At.Count >= 3)).DistinctBy(c => c.Index).OrderBy(c => c.Index)];
@@ -55,6 +61,8 @@ internal sealed class ReadingPlanner
         Halves();
         Amend();
         Renumber();
+        if (reading.Told) Doubt(reading.Text.Raw(0, Math.Min(reading.Text.Tokens.Count, 12) - 1));
+        foreach (var c in reading.Silent()) Doubt(reading.Text.Raw(c.At));
     }
 
     /// <summary>«حد ۳۰۰ میلیون تومان را بکن ۵۰۰ میلیون»: the amounts a later instruction replaced.</summary>
@@ -383,6 +391,8 @@ internal sealed class ReadingPlanner
     private PlanCondition Entered(SaidCondition when, PlanStep before)
     {
         if (when.Fact is not { } fact) return when.Condition;
+        // («اگر مدارک کامل نبود» is asked of whoever looked at them; a long one may be more than a condition)
+        if (ComposerText.Words(fact) is { Length: > 6 } long0 || ComposerText.Words(when.Condition.Text).Contains("را")) Doubt(when.Condition.Text);
         var key = when.Condition.Text ?? fact;
         if (_facts.TryGetValue(key, out var known)) return known;
         var clause = _reading.Text.Clauses.First(c => c.IsCondition && _reading.Text.Raw(c.At) == when.Condition.Text);
@@ -520,6 +530,7 @@ internal sealed class ReadingPlanner
             step.Name = StepName(p, step.Actor, false);
             made.Add(step);
             Track(step, p, null);
+            if (p.Labels.Count == 0) Doubt(p.Clauses.Count > 0 ? _reading.Text.Raw(p.Clauses[0].At) : step.Name);
             return made;
         }
         foreach (var who in p.Who)
@@ -651,9 +662,47 @@ internal sealed class ReadingPlanner
             return Named(verb.TrimEnd('ٔ') + (thing is null ? "" : (verb.EndsWith('ٔ') ? "ٔ" : "") + " " + thing), by);
         }
         if (p.Labels.Count > 0) return PlanParser.Short("ثبت " + p.Labels[0].Label, 80)!;
-        return p.Clauses.Select(c => _reading.VerbNoun(c)).FirstOrDefault(n => n == "پاسخ") is { } answer ? Named(answer, by) : PlanParser.Short("کار" + by, 80)!;
+        // «شماره را در همراه‌بانک عوض می‌کنند»، «صندلی اضافه بگذارد»: the verb itself
+        foreach (var clause in p.Clauses.Where(c => c.HasVerb))
+            if (Infinitive(clause) is { } deed) return Named(deed + (Object(p, clause) is { } o ? " " + o : ""), by);
+        if (p.Clauses.Select(c => _reading.VerbNoun(c)).FirstOrDefault(n => n == "پاسخ") is { } answer) return Named(answer, by);
+        // the work has no name the rules know
+        Doubt(p.Clauses.Count > 0 ? text.Raw(p.Clauses[0].At) : null);
+        return PlanParser.Short("کار" + by, 80)!;
 
         static string Named(string name, string by) => PlanParser.Short(name.Trim().Split(' ').Length == 1 && by.Length > 0 ? name + by : name, 80)!;
+    }
+
+    /// <summary>Present stems and their infinitives («گذار» → گذاشتن), spoken ones too.</summary>
+    private static readonly Dictionary<string, string> Infinitives = new[]
+    {
+        ("گذار ذار", "گذاشتن"), ("ده د", "دادن"), ("بر", "بردن"), ("اور ار", "آوردن"), ("گیر", "گرفتن"), ("فرست", "فرستادن"), ("نشان", "نشاندن"), ("ساز", "ساختن"), ("خر", "خریدن"), ("فروش", "فروختن"), ("شمار شمر", "شمردن"),
+        ("رسان", "رساندن"), ("سنج", "سنجیدن"), ("پرداز", "پرداختن"), ("کش", "کشیدن"), ("پرس", "پرسیدن"), ("بند", "بستن"), ("پذیر", "پذیرفتن"), ("چین", "چیدن"), ("شو شوی", "شستن"), ("ریز", "ریختن"), ("انداز", "انداختن"), ("دوز", "دوختن"),
+        ("گردان", "برگرداندن"), ("چسبان", "چسباندن"), ("خوان خون", "خواندن"), ("یاب", "یافتن"), ("سپار", "سپردن"), ("بین", "دیدن"), ("گو گوی گ", "گفتن"), ("نویس", "نوشتن"), ("پیچ", "پیچیدن"), ("اموز", "آموختن"), ("کوب", "کوبیدن"), ("تراش", "تراشیدن"), ("پوشان", "پوشاندن"),
+    }.SelectMany(x => x.Item1.Split(' ').Select(stem => (stem, x.Item2))).ToDictionary(x => x.stem, x => x.Item2, StringComparer.Ordinal);
+
+    /// <summary>The deed of a clause's verb: «عوض می‌کند» → عوض کردن، «بگذارد» → گذاشتن.</summary>
+    private string? Infinitive(Clause c)
+    {
+        var text = _reading.Text;
+        for (var k = c.At.Count - 1; k >= 0; k--)
+        {
+            var w = text.Word(c.At[k]);
+            if (text.Tokens[c.At[k]].InParens || !(Lexicon.Finite.Contains(w) || Lexicon.JoinedVerb(w) || k > 0 && Lexicon.Continuous.Contains(text.Word(c.At[k - 1])))) continue;
+            var stem = w;
+            foreach (var before in new[] { "نمی", "می", "بی", "ب" }) if (stem.Length > before.Length + 1 && stem.StartsWith(before, StringComparison.Ordinal) && !(before == "ب" && stem is "برد" or "برند")) { stem = stem[before.Length..]; break; }
+            foreach (var end in new[] { "ند", "ید", "یم", "د", "ن", "ه", "م" }) if (stem.Length > end.Length && stem.EndsWith(end, StringComparison.Ordinal)) { stem = stem[..^end.Length]; break; }
+            // «… عوض می‌کند»: its noun
+            if (stem is "کن" or "ک" or "نمای" or "نما")
+            {
+                var at = k - 1;
+                while (at >= 0 && Lexicon.Continuous.Contains(text.Word(c.At[at]))) at--;
+                if (at < 0 || text.Word(c.At[at]) is not { Length: > 2 } noun || noun is "را" or "هم" or "باید" or "کار" or "این" or "ان" || Lexicon.Finite.Contains(noun)) return null;
+                return text.Raw(c.At[at], c.At[at]) + " کردن";
+            }
+            return Infinitives.GetValueOrDefault(stem);
+        }
+        return null;
     }
 
     /// <summary>The noun of the work a clause says: the first of a joined pair («صادر و … ثبت می‌کند»), else its verb's.</summary>

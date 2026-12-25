@@ -562,6 +562,8 @@ internal sealed partial class ProcessReading
     /// <summary>Clauses that say nothing to do here (background, an introduction, a deadline read elsewhere): read, and left out.</summary>
     private readonly HashSet<int> _left = [];
     private void Left(Clause c) => _left.Add(c.Index);
+    /// <summary>Those of them that ask for nothing at all (thanks, the paper itself, how it used to be).</summary>
+    private readonly HashSet<int> _nothing = [];
 
     // ------------------------------------------------------------------ the facts of the text, for TextEvidence
 
@@ -586,14 +588,14 @@ internal sealed partial class ProcessReading
     {
         var changed = Changes.Any(c => c.Kind is SaidChange.Due or SaidChange.Case);
         return Text.Durations.Where(d => d.Kind is SaidDuration.Deadline or SaidDuration.Wait && !_left0(d) && !(changed && !Passages.Any(p => ProcessText.SameTime(p.Due, d.Iso) || ProcessText.SameTime(p.Pause, d.Iso))));
-        bool _left0(SaidDuration d) => Text.PartOf(d.From) == 0 && Passages.Count > 0 && _gonePassages.Any(p => p.Clauses.Any(c => c.At.Contains(d.From)));
+        bool _left0(SaidDuration d) => _nothing.Contains(Text.ClauseAt(d.From).Index) || Text.PartOf(d.From) == 0 && Passages.Count > 0 && _gonePassages.Any(p => p.Clauses.Any(c => c.At.Contains(d.From)));
     }
 
     private readonly List<Passage> _gonePassages = [];
 
     /// <summary>Numbers the text's conditions compare with.</summary>
     public IEnumerable<(decimal Value, Clause Clause)> ComparedAmounts() =>
-        Text.Clauses.Where(c => (c.IsCondition || c.Inline) && !_gonePassages.Any(p => p.When == c || p.Clauses.Contains(c)))
+        Text.Clauses.Where(c => (c.IsCondition || c.Inline) && Text.StagesAt(c.At).Count == 0 && !_gonePassages.Any(p => p.When == c || p.Clauses.Contains(c)))
             .SelectMany(c => AmountsIn(c).Where(a => a.Value > 3).Select(a => (Amounts.FirstOrDefault(x => x.Old == a.Value) is { New: { } now } && PersianAmount.TryParse(now, out var v) ? v.Value : a.Value, c)))
             .DistinctBy(x => x.Item1);
 
@@ -612,9 +614,33 @@ internal sealed partial class ProcessReading
             foreach (var c in p.Clauses) Use(c);
             Use(p.When);
         }
+        // («بیمه‌نامه‌های بانک نباید حتی یک روز بی‌اعتبار بمانند. …»: said before anybody does anything, naming nobody, no time and no amount)
+        var begins = Passages.Where(p => p.Person || p.Act == Act.Start).SelectMany(p => p.Clauses).Where(c => c.Part == 0).Select(c => c.Sentence).DefaultIfEmpty(0).Min();
+        foreach (var c in Text.Clauses.Where(c => c.Part == 0 && c.Sentence < begins && _who.All(c).Count == 0 && AmountsIn(c).Count == 0 && !Text.Durations.Any(d => d.Kind == SaidDuration.Deadline && c.At.Contains(d.From)))) used.Add(c.Index);
         // a second condition joined to the first, and a time («وقتی …») of a clause that was read
         return [.. Text.Clauses.Where(c => c.Part == 0 && !used.Contains(c.Index) && !c.IsTime && !(c.IsCondition && c.Under is { } first && used.Contains(first.Index))
             && Telling(c.At).Count() >= 2)];
+    }
+
+    /// <summary>
+    /// Sentences that went to a passage and changed nothing in it: no name, no information, no time, no condition — said in passing,
+    /// or misread.
+    /// </summary>
+    public IEnumerable<Clause> Silent()
+    {
+        foreach (var p in Passages.Where(p => p.Act is Act.Work or Act.Approve or Act.Start))
+            foreach (var c in p.Clauses.Skip(1).Where(c => c is { HasVerb: true, Part: 0, IsCondition: false, IsTime: false } && !_left.Contains(c.Index)))
+            {
+                if (p.Labels.Any(l => c.At.Contains(l.From) || c.At.Contains(l.To)) || p.Who.Any(w => c.At.Contains(w.From)) || Text.Durations.Any(d => c.At.Contains(d.From))) continue;
+                var words = Words(c.At);
+                // another verb of the same work («… را می‌خواند و تأیید می‌کند») says what kind of work it is
+                if (Approves(c, words) || _who.PickOf(c) is not null || Telling(c.At).Count() < 2) continue;
+                // what is not («پیشنهاد برنمی‌گردد»), why («چون …»), how it is («نوبت پرداخت است»), the form whose fields follow
+                if (words.Any(w => w is "نمی" or "برنمی" or "نباید") || words[^1].StartsWith("نمی", StringComparison.Ordinal) || Lexicon.Negative.Contains(words[^1]) || words.Any(Lexicon.Negative.Contains) && words.Any(w => w is "لازم" or "نیازی" or "نیاز" or "مهلتی")) continue;
+                if (words.SkipWhile(w => w is "و" or "هم").FirstOrDefault() is "که" or "تا" or "چون" or "یا" or "زیرا" or "بلکه" || words[^1] is "است" or "هست" or "باشد" or "باشه" or "باشند" || words.Contains("وقتی")) continue;
+                if (words.Any(w => w is "فرم" or "فرمی") && words.Any(w => w is "پر" or "تکمیل") && p.Labels.Count > 0) continue;
+                yield return c;
+            }
     }
 
     private void ReadBare(Clause c, int first, bool numbered, List<Aside> asides)
@@ -655,7 +681,7 @@ internal sealed partial class ProcessReading
             return;
         }
         // «با سلام و احترام»، «پیشاپیش سپاسگزارم»، «این بخشنامه جایگزین بخشنامهٔ سال گذشته است»، «نتایج مبنای پاداش خواهد بود»
-        if (Says(c, words, who)) { Left(c); return; }
+        if (Says(c, words, who)) { Left(c); _nothing.Add(c.Index); return; }
         // «صلاحیت پیمانکارها پیش‌تر تأیید شده است»، «شیوه‌نامه را اداره بازرسی نوشته است»: how things are, not what is done
         if (c.HasVerb && words.Count > 2 && words[^1] is "است" or "اند" or "بوده" && Lexicon.Done.Contains(words[^2]) && c.Under is null) { Left(c); return; }
         if (c.HasVerb && c.Under is null && words.Any(Lexicon.Background.Contains) && !words.Contains("باید")) { Left(c); return; }
