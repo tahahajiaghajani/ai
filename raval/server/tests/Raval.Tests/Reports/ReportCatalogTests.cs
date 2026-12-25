@@ -22,7 +22,6 @@ public sealed class ReportCatalogTests(TestApp app) : IClassFixture<TestApp>
         var catalog = app.Services.GetRequiredService<Catalog>();
         Assert.DoesNotContain(await catalog.All(), d => d.Key == "form:cat_loans");
         await FormsKit.Form(admin, ws, "cat_loans", """{"components": [{"type": "number", "key": "amount", "label": "مبلغ"}]}""");
-        await Task.Delay(TimeSpan.FromSeconds(1.2));
 
         var made = await admin.PostAsJsonAsync("/api/reports", new
         {
@@ -30,8 +29,11 @@ public sealed class ReportCatalogTests(TestApp app) : IClassFixture<TestApp>
         });
         Assert.True(made.IsSuccessStatusCode, $"{made.StatusCode}: {await made.Content.ReadAsStringAsync()}");
         Assert.NotNull(await catalog.Get("form:cat_loans"));
-        // an unknown form stays unknown
+        Assert.Contains(await catalog.All(), d => d.Key == "form:cat_loans");
+        // an unknown form stays unknown, and so does one not published
         Assert.Null(await catalog.Get("form:cat_nothing"));
+        await FormsKit.Form(admin, ws, "cat_draft", """{"components": [{"type": "number", "key": "amount", "label": "مبلغ"}]}""", publish: false);
+        Assert.Null(await catalog.Get("form:cat_draft"));
         Assert.Equal(HttpStatusCode.NotFound, (await admin.PostAsJsonAsync("/api/reports", new
         {
             workspaceId = ws, title = "هیچ", spec = new { dataset = "form:cat_nothing", measures = new[] { new { agg = "count" } } },
