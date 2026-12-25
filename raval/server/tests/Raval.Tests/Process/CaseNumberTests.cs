@@ -30,13 +30,13 @@ public class CaseNumberTests(TestApp app) : IClassFixture<TestApp>
 
     /// <summary>A form and a process whose case form it is (its start form, or with <paramref name="atAStep"/> the form of
     /// its first step), numbered with <paramref name="numbering"/> (none: the default, the form's own pattern).</summary>
-    private async Task<Setup> Make(string tag, object? numbering, bool atAStep = false)
+    private async Task<Setup> Make(string tag, object? numbering, bool atAStep = false, string schema = Schema)
     {
         await app.CreateUser(tag + "_admin", admin: true);
         var admin = await app.Login(tag + "_admin");
         var adminId = await app.Database.Db.Scalar<Guid>("select id from iam.users where username = @u", new { u = tag + "_admin" });
         var ws = await FormsKit.Workspace(admin, tag);
-        var form = await FormsKit.Form(admin, ws, tag + "-request", Schema);
+        var form = await FormsKit.Form(admin, ws, tag + "-request", schema);
         var process = (await admin.PostJson("/api/processes", new { workspaceId = ws, key = tag + "proc", name = "درخواست " + tag }))["id"]!.GetValue<Guid>();
         var formRef = new { key = tag + "-request" };
         var body = atAStep
@@ -122,6 +122,17 @@ public class CaseNumberTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(b.Number, (await RecordOf(b.Id)).Number);
         var numbers = (await app.Database.Db.Query<string>("select number from forms.records where form_id = @form", new { form = s.Form })).ToList();
         Assert.Equal(4, numbers.Distinct().Count());
+    }
+
+    /// <summary>A form that numbers none of its records still names the record of a case by its case's number.</summary>
+    [DbFact]
+    public async Task AFormThatNumbersNothingStillNamesACasesRecordByItsCase()
+    {
+        var s = await Make("cn5", new { prefix = "NN", digits = 3 }, schema: Schema.Replace("\"allowDraft\":true", "\"allowDraft\":true,\"numbering\":{\"enabled\":false}"));
+        var a = await Start(s, "پرونده");
+        Assert.Equal($"NN-{Year}-001", a.Number);
+        Assert.Equal(a.Number, (await RecordOf(a.Id)).Number);
+        Assert.Null((await Direct(s, "بیرون از فرایند")).Number);
     }
 
     /// <summary>Cases started and records saved in the form at the same moment, the cases numbered in the form's pattern: each
