@@ -52,6 +52,14 @@ public class ReviewFixTests
         Assert.Equal((decimal)value, r.Value);
     }
 
+    [Theory]
+    [InlineData("۵۰۰ و ۷۰۰")]
+    [InlineData("۵۰ و ۷۰ میلیون")]
+    [InlineData("پانصد و هفتصد")]
+    [InlineData("بیست و سی")]
+    [InlineData("پنج و شش")]
+    public void Two_numbers_joined_by_and_are_no_amount(string text) => Assert.False(PersianAmount.TryParse(text, out _));
+
     [Fact]
     public async Task A_negative_extra_outcome_of_an_approval_does_not_go_on_as_approved()
     {

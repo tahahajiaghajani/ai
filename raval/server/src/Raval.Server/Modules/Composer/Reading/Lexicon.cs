@@ -135,7 +135,7 @@ internal static class Lexicon
 
     /// <summary>Work named by a word that is information too («تغییر را برآورد می‌کند»): a step's name may hold it, nothing else
     /// turns on it.</summary>
-    public static readonly HashSet<string> WorkToo = Set("برآورد پیش‌بینی راه‌اندازی تحلیل چاپ باطل ابطال شارژ رزرو سفارش تعمیر حمل تخلیه اسکن تمدید تعویض پخش توزیع نظافت امحا معدوم بسته‌بندی ترخیص پلمب ترجمه جابجایی جابه‌جایی جمع‌آوری کالیبره طراحی مونتاژ تشکیل");
+    public static readonly HashSet<string> WorkToo = Set("برآورد پیش‌بینی راه‌اندازی تحلیل چاپ باطل ابطال شارژ رزرو سفارش تعمیر حمل تخلیه اسکن تمدید تعویض پخش توزیع نظافت امحا معدوم بسته‌بندی ترخیص پلمب ترجمه جابجایی جابه‌جایی جمع‌آوری کالیبره طراحی مونتاژ تشکیل حل رفع برطرف");
 
     /// <summary>What a thing is, and what it is when it is not («سالم» ↔ «معیوب»): each word with those that deny it.</summary>
     private static readonly Dictionary<string, HashSet<string>> Denied = new[]
@@ -167,12 +167,16 @@ internal static class Lexicon
     /// <summary>«هر سه ماه یک بار»، «ماهی یک بار»، «روزانه»: how often it is done, said before who does it.</summary>
     public static readonly string[][] Often = Phrases([
         .. from n in new[] { "", "دو ", "سه ", "چهار ", "پنج ", "شش ", "ده ", "پانزده ", "2 ", "3 ", "4 ", "5 ", "6 ", "10 ", "15 " } from unit in new[] { "روز", "هفته", "ماه", "سال", "فصل" } from times in new[] { "", " یک بار", " یکبار", " دو بار" } select $"هر {n}{unit}{times}",
+        .. from part in new[] { "صبح", "عصر", "شب", "ظهر", "اول وقت", "اخر وقت", "پایان وقت" } from every in new[] { "هر روز", "هر" } select $"{every} {part}",
         .. from unit in new[] { "روزی", "هفته‌ای", "ماهی", "سالی", "فصلی" } from times in new[] { "یک بار", "یکبار", "دو بار", "سه بار" } select $"{unit} {times}",
         .. from at in new[] { "اول", "ابتدای", "اخر", "پایان", "در پایان", "در ابتدای", "در اول", "در اخر" } from unit in new[] { "هفته", "ماه", "سال", "فصل" } select $"{at} هر {unit}",
         "روزانه", "هفتگی", "ماهانه", "ماهیانه", "سالانه", "سالیانه", "به صورت روزانه", "به صورت هفتگی", "به صورت ماهانه", "به صورت سالانه", "به طور ماهانه", "به طور هفتگی", "به طور روزانه"]);
 
+    /// <summary>A day of the calendar something is done on («آخر ماه»، «پایان سال»).</summary>
+    public static readonly string[][] Days = Phrases([.. from at in new[] { "اول", "ابتدای", "اخر", "پایان", "اواخر", "اوایل" } from every in new[] { "", "هر " } from unit in new[] { "هفته", "ماه", "سال", "فصل" } from before in new[] { "", "در " } select $"{before}{at} {every}{unit}"]);
+
     /// <summary>What a clause may start with before it says anything.</summary>
-    public static readonly string[][] Leads = [.. Often, .. Phrases("و سپس", "و بعد", "و", "سپس", "بعد", "بعدش", "انگاه", "ان گاه", "هم چنین", "و همچنین", "و نیز", "نیز", "همچنین", "ولی", "اما", "لیکن", "ضمنا",
+    public static readonly string[][] Leads = [.. Often, .. Days, .. Phrases("و سپس", "و بعد", "و", "سپس", "بعد", "بعدش", "انگاه", "ان گاه", "هم چنین", "و همچنین", "و نیز", "نیز", "همچنین", "ولی", "اما", "لیکن", "ضمنا",
         "در نهایت", "و در نهایت", "نهایتا", "سرانجام", "در پایان", "و در پایان", "در انتها", "در اخر", "در ادامه", "پس از ان", "بعد از ان", "پس از این", "بعد از این",
         "در این مرحله", "در مرحله بعد", "در مرحله بعدی", "مرحله بعد", "در گام بعد", "هم زمان", "همزمان", "به طور هم زمان", "به طور همزمان", "به صورت هم زمان", "به صورت همزمان",
         "به موازات", "به طور موازی", "به صورت موازی", "ابتدا", "نخست", "اول", "در ابتدا", "حالا", "حال", "اکنون", "هم اکنون", "الان", "در حال حاضر", "بلافاصله", "بلافاصله پس از ان", "که", "تا", "یا", "هم", "لازم است", "باید", "بعد هم",
@@ -229,10 +233,10 @@ internal static class Lexicon
 
     /// <summary>Whoever starts a case, in the words descriptions use.</summary>
     public static readonly string[][] Applicants = Phrases("متقاضی", "درخواست کننده", "درخواستکننده", "درخواست دهنده", "درخواستدهنده", "اغازکننده", "اغاز کننده", "اغازگر", "کارمند", "همکار",
-        "مشتری", "کاربر", "ثبت کننده", "صاحب حساب", "ارباب رجوع", "داوطلب", "پذیرنده", "گزارش دهنده", "پیشنهاد دهنده", "پیشنهاددهنده", "اعلام کننده", "شکایت کننده", "شاکی", "تقاضا کننده");
+        "مشتری", "کاربر", "ثبت کننده", "صاحب حساب", "ارباب رجوع", "داوطلب", "پذیرنده", "گزارش دهنده", "پیشنهاد دهنده", "پیشنهاددهنده", "اعلام کننده", "شکایت کننده", "شاکی", "تقاضا کننده", "دانشجو", "وراث", "ورثه", "سپرده گذار", "موجر", "مستاجر", "ذی نفع", "ذینفع");
 
     /// <summary>People the organisation serves, not its own.</summary>
-    public static readonly HashSet<string> Outside = Set("مشتری مشتریان پذیرنده ارباب داوطلب شاکی صاحب شرکت فروشنده پیمانکار تامینکننده میهمان مهمان خبرنگار");
+    public static readonly HashSet<string> Outside = Set("مشتری مشتریان پذیرنده ارباب داوطلب شاکی صاحب شرکت فروشنده پیمانکار تامینکننده میهمان مهمان خبرنگار دانشجو وراث ورثه سپرده موجر مستاجر ذینفع ذی");
 
     /// <summary>Whoever it is that starts, said before anyone is named («هر کسی کلید لازم دارد …»، «همکارمان شماره پرونده را …»).</summary>
     public static readonly string[][] Anyone = Phrases("هر کی", "هرکی", "هر کس", "هرکس", "هر کسی", "هرکسی", "هر همکاری", "هر نفر", "هر کارمندی", "هر یک از کارکنان", "هر یک از همکاران", "هریک از کارکنان", "همکارمان", "همکاران", "کارکنان", "پرسنل", "طرف", "شخص", "فرد", "یک نفر",
@@ -287,8 +291,20 @@ internal static class Lexicon
     /// <summary>What people are by their calling.</summary>
     private static readonly HashSet<string> Callings = Set("""
         مترجم ویراستار منشی مشاور وکیل پزشک مدرس سرایدار نگهبانی طراح نویسنده مدیرعامل مامور اپراتور تحویلدار معلم استاد معمار مربی پیک ممیز نقاش عکاس فیلمبردار خیاط آشپز پرستار بهیار داروساز روانشناس سردفتر سردبیر سرگروه سرشیفت
-        ذیحساب مجری گزارشگر دندانپزشک دامپزشک حسابرس کتابدار مدیرکل قائم‌مقام فرماندار بخشدار شهردار امدادگر آتش‌نشان متخصص نجار مکانیک
+        ذیحساب مجری گزارشگر دندانپزشک دامپزشک حسابرس کتابدار مدیرکل قائم‌مقام فرماندار بخشدار شهردار امدادگر آتش‌نشان متخصص نجار مکانیک داور جانشین مخترع ارزیاب
         """);
+
+    /// <summary>What is looked at in something: such a word after a title begins what is worked on («کارشناس کیفیت | صحت گزارش را»).</summary>
+    public static readonly HashSet<string> Qualities = Set("کارکرد عملکرد صحت اصالت سلامت کمیت درستی صلاحیت هویت مفاد محتوا محتوای مطابقت انطباق");
+
+    /// <summary>«… می‌فرستد»: something goes to somebody.</summary>
+    public static readonly HashSet<string> Sends = Set("فرستد میفرستد بفرستد فرستند میفرستند بفرستند فرسته میفرسته بفرسته");
+
+    /// <summary>Verbs of «ما».</summary>
+    public static readonly HashSet<string> Ours = Set("خواهیم میخواهیم خوایم میخوایم داریم کنیم بکنیم میکنیم نماییم مینماییم دهیم بدهیم میدهیم بدیم میدیم گیریم بگیریم میگیریم زنیم بزنیم میزنیم فرستیم بفرستیم میفرستیم گذاریم بگذاریم میگذاریم بذاریم میذاریم سازیم بسازیم میسازیم نویسیم بنویسیم مینویسیم خریم بخریم میخریم");
+
+    /// <summary>A calling by itself («مدیرعامل»), not only a word that is made like one.</summary>
+    public static bool Calling(string w) => Callings.Contains(w);
 
     /// <summary>What an engineer, a doctor is of («مهندس ناظر»، «دکتر درمانگاه»): their work, not their name.</summary>
     public static readonly HashSet<string> Fields = Set("ساختمان ناظر طراح برق عمران تاسیسات شبکه نرم‌افزار سخت‌افزار مکانیک صنایع معمار فروش پروژه درمانگاه بیمارستان بانک شرکت شعبه معتمد مقیم کشیک اداره واحد ایمنی بهداشت کارخانه کارگاه مرکز مجله نشریه روزنامه خبرنامه سایت پورتال کتابخانه موزه سالن باشگاه استخر رستوران مهدکودک");
@@ -296,6 +312,7 @@ internal static class Lexicon
     private static bool MadeOf(string w) => (w.EndsWith("دار", StringComparison.Ordinal) && w is not ("مقدار" or "دیدار" or "پایدار" or "ناپایدار" or "هشدار" or "سردار") || w.EndsWith("دهنده", StringComparison.Ordinal) || w.EndsWith("کننده", StringComparison.Ordinal) || w.EndsWith("گیرنده", StringComparison.Ordinal)
             || w.EndsWith("بان", StringComparison.Ordinal) && w is not ("خیابان" or "زبان" or "پشتیبان") || w.EndsWith("کار", StringComparison.Ordinal) && w is not ("اشکار" or "ابتکار" or "افکار" or "شکار" or "انکار" or "همکار" or "پیکار" or "بدهکار" or "بستانکار" or "خودکار" or "سروکار" or "دستکار")
             || w.EndsWith("گر", StringComparison.Ordinal) && w is not ("دیگر" or "یکدیگر" or "همدیگر" or "لشگر" or "نمایشگر") || w.EndsWith("چی", StringComparison.Ordinal) && w is not ("هیچی" or "سرپیچی") || w.EndsWith("نگار", StringComparison.Ordinal) || w.EndsWith("دبیر", StringComparison.Ordinal) && w != "تدبیر" || w.EndsWith("پرداز", StringComparison.Ordinal)
+            || w is "چاپخانه" or "نقلیه" or "ابدارخانه" or "انبارداری" or "داروخانه"
             );
 
     /// <summary>What a «گروه» of is information, not people («گروه خونی»، «گروه کالا»).</summary>

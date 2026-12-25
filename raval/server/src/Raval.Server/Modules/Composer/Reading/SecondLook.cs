@@ -44,10 +44,14 @@ internal static class SecondLook
                     || reading.Who(c).Count > 0 || Enumerable.Range(0, c.At[first]).Any(x => ProcessText.SameWord(text.Word(x), word))) continue;
                 yield return Said(c);
             }
+        // «… برای … ایمیل می‌شود»: a message to nobody
+        foreach (var s in read.Steps.Where(s => s.Step is { Kind: StepKinds.Notify, Notice.To: null } && s.Passage.Clauses.Count > 0)) yield return Said(s.Passage.Clauses[0]);
         // the same someone twice in a row, with nothing else said of it
         for (var i = 1; i < read.Plan.Steps.Count; i++)
             if (read.Plan.Steps[i - 1] is { Kind: StepKinds.Approval, OnlyIf: null, Actor: { } a } && read.Plan.Steps[i] is { Kind: StepKinds.Approval, OnlyIf: null, Fills.Count: 0, Actor: { Name: not null } b } again && a.Kind == b.Kind && a.Name == b.Name && a.Unit == b.Unit
                 && read.Steps.FirstOrDefault(s => s.Step == again)?.Passage.Clauses.FirstOrDefault() is { } twice) yield return Said(twice);
+        // (something compared, and nobody knows what)
+        foreach (var c in conditions.Where(c => c is { All.Count: 0, Any.Count: 0, Outcome: null, Step: null } && string.IsNullOrWhiteSpace(c.Field))) yield return c.Text ?? "";
         // «بیشتر از ۵۰ … و کمتر از ۵۰ …»: never
         foreach (var c in conditions.Where(c => c.All.Count == 2 && ConditionRanges.Of(c.All[0], c.All[1]) == ConditionRelation.Apart)) yield return c.Text ?? c.All[0].Text ?? "";
 
@@ -119,14 +123,37 @@ internal static class SecondLook
             var inside = c.At.Where(i => text.Tokens[i].InParens).ToList();
             if (inside.Count < 3 || !inside.Skip(1).Any(i => text.Tokens[i].Comma)) continue;
             var items = LabelReader.List(text, inside, within: true);
+            // «رأی صادر می‌کند (تبرئه، تذکر، توبیخ)»: choices of nothing the plan enters
+            if (c.HasVerb && LabelReader.Options(text, inside) is { Count: >= 3 } ways && ways.All(o => ComposerText.Words(o).Length <= 3) && !ways.Any(o => known.Contains(ComposerText.Norm(o)) || known.Any(k => ComposerText.ContainsWords(k, o)))) { yield return Said(c); continue; }
             if (items.Count >= 2 && items.Any(l => Lexicon.IsData([.. ComposerText.Words(l.Label).Select(Lexicon.Read)])) && !items.Any(l => known.Contains(ComposerText.Norm(l.Label)))) yield return Said(c);
         }
         // «خودرو و راننده را مشخص می‌کند»: something is written down there, and nothing is
         foreach (var p in reading.Passages.Where(p => p is { Act: Act.Work or Act.Start, Labels.Count: 0 } && p.Clauses.All(c => c.Part == 0 && !reading.Changed(c))))
             foreach (var c in p.Clauses.Where(c => c.HasVerb && !reading.SaysNothing(c) && reading.VerbNoun(c) is "مشخص" or "تعیین" or "بارگذاری" or "پیوست" or "درج" or "وارد"))
                 if (c.At.FindIndex(i => text.Word(i) == "را" && !text.Tokens[i].InParens) is > 0 and var ra1 && text.Word(c.At[ra1 - 1]) is not ("درخواست" or "فرم" or "پرونده" or "تکلیف" or "موضوع" or "ان" or "این" or "کار" or "تقاضا" or "نتیجه")) { yield return Said(c); break; }
-        // («رئیس شعبه» is no information, nor is what still holds a verb)
-        foreach (var l in reading.Passages.SelectMany(p => p.Labels).Where(l => !l.YesNo))
-            if (reading.IsSomebody(l.Label) || ComposerText.Words(l.Label) is { Length: > 1 } words && (words[0] is "که" or "باید" or "اگر" || words[0] == "تا" && words[1] is not ("تاریخ" or "ساعت") || words[^1] is "باید" or "که" or "تا" or "اگر" || words.Any(w => Lexicon.Continuous.Contains(w)))) yield return l.Label;
+        // «نام دوره و تاریخ مورد نظرش را انتخاب می‌کند»: each thing written down is some information of the plan
+        foreach (var c in clauses.Where(c => c.HasVerb && !reading.Changed(c) && Enters(c)))
+        {
+            var ra2 = c.At.FindLastIndex(i => text.Word(i) == "را" && !text.Tokens[i].InParens);
+            // («پیش‌نویس قرارداد را با موضوع، متن و … وارد می‌کند»: what it is entered with says it)
+            if (ra2 <= 0 || c.At.Skip(ra2 + 1).Take(3).Any(i => text.Word(i) == "با")) continue;
+            var said = reading.Who(c).Where(w => c.At.Contains(w.To) && c.At.IndexOf(w.To) < ra2).Select(w => c.At.IndexOf(w.To) + 1).DefaultIfEmpty(0).Max();
+            while (said < ra2 && text.Starts(c.At[said], Lexicon.Leads) is > 0 and var opens) said += opens;
+            // («سند را بررسی و | نظرش را ثبت می‌کند»)
+            if (Enumerable.Range(said, ra2 - said).LastOrDefault(k => text.Word(c.At[k]) == "را" && !text.Tokens[c.At[k]].InParens, -1) is >= 0 and var other && Enumerable.Range(other, ra2 - other).FirstOrDefault(k => text.Word(c.At[k]) == "و", -1) is > 0 and var past) said = past + 1;
+            foreach (var l in LabelReader.List(text, [.. c.At.Skip(said).Take(ra2 - said)]).Where(l => ComposerText.Words(l.Label).Select(Lexicon.Read).ToArray() is { Length: > 0 and <= 6 } w && Lexicon.IsData(w) && !(w.Length == 1 && Lexicon.Things.Contains(w[0])) && w[0] is not ("نتیجه" or "گزارش" or "مراتب" or "اطلاعات" or "مدارک" or "موارد") && w is not ["متن"]
+                // (why somebody refuses is asked of everybody who does; what a later instruction speaks of may have gone)
+                && !(w[0] is "علت" or "دلیل" && reading.Remarks.Contains(ProcessReading.ReasonAsked)) && !text.Clauses.Any(x => x.Part > 0 && x.At.Any(i => ProcessText.SameWord(text.Word(i), w[^1])))))
+                if (!Kept(l.Label)) { yield return Said(c); break; }
+        }
+        bool Enters(Clause c) => reading.VerbNoun(c) is "ثبت" or "وارد" or "درج" or "انتخاب" or "بارگذاری" or "پیوست" or "ضمیمه" or "مشخص" or "تعیین" || c.At.Any(i => text.Word(i) is "نویسد" or "مینویسد" or "بنویسد" or "نویسه" or "مینویسه" or "بنویسه" or "نویسند" or "مینویسند" or "بنویسند");
+        bool Kept(string label)
+        {
+            var telling = ComposerText.Words(label).Select(Lexicon.Read).Where(w => !Lexicon.Filler.Contains(w) && w.Length > 1).ToList();
+            return telling.Count == 0 || known.Any(k => ComposerText.Words(k).Select(Lexicon.Read).ToList() is var its && telling.Count(w => its.Any(x => ProcessText.SameWord(x, w))) * 2 >= telling.Count);
+        }
+        // («رئیس شعبه» is no information, nor is what still holds a verb, nor «صبح تحویلدار موجودی صندوق»، «پایان قرارداد مشخصات ملک»: words before the thing itself)
+        foreach (var l in reading.Passages.SelectMany(p => p.Labels).Where(l => l is { YesNo: false, Person: false }))
+            if (ComposerText.Words(l.Label).Select(Lexicon.Read).ToArray() is { Length: >= 3 } called && !Lexicon.IsData(called) && called.Skip(1).Any(w => w is "مشخصات" or "نام" or "تاریخ" or "مبلغ" or "شماره" or "موجودی" || Lexicon.TitleHeads.Contains(w) || w == "تحویلدار") && called[0] is not ("نظر" or "نتیجه" or "تایید" or "جمع" or "مجموع" or "کل" or "میزان" or "اخرین" or "اولین" or "حداقل" or "حداکثر") || reading.IsSomebody(l.Label) || ComposerText.Words(l.Label) is { Length: > 1 } words && (words[0] is "که" or "باید" or "اگر" || words[0] == "تا" && words[1] is not ("تاریخ" or "ساعت") || words[^1] is "باید" or "که" or "تا" or "اگر" || words.Any(w => Lexicon.Continuous.Contains(w)))) yield return l.Label;
     }
 }

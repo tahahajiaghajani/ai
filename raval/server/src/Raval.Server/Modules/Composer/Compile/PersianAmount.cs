@@ -65,9 +65,19 @@ internal static class PersianAmount
         if (tokens is null) return false;
         decimal total = 0, current = 0, lastScale = 0, justScale = 0;
         bool any = false, toman = false, negative = false, joined = false;
+        // what may still be added before the next scale: less than a hundred after hundreds, less than ten after tens («پانصد و هفتصد» and
+        // «۵۰۰ و ۷۰۰» are two numbers)
+        var room = decimal.MaxValue;
+        bool Add(decimal v)
+        {
+            if (Math.Abs(v) >= room) return false;
+            current += v;
+            room = Units.Values.Contains(v) || v == 100 ? v >= 100 ? 100 : v >= 20 ? 10 : 0 : 0;
+            return true;
+        }
         foreach (var (token, number) in tokens)
         {
-            if (number is { } n) { current += n; any = true; justScale = 0; continue; }
+            if (number is { } n) { if (current != 0 || !Add(n)) return false; room = 0; any = true; justScale = 0; continue; }
             var w = PersianText.Normalize(token);
             if (w == "و") { joined = true; continue; }
             if (Ignored.Contains(w)) continue;
@@ -85,11 +95,12 @@ internal static class PersianAmount
             if (w == "صد")
             {
                 // «سه صد» written apart is three hundred; «صد» alone a hundred
-                current = current is > 0 and < 10 ? current * 100 : current + 100;
+                if (current is > 0 and < 10) { current *= 100; room = 100; }
+                else if (!Add(100)) return false;
                 any = true;
                 continue;
             }
-            if (Units.TryGetValue(w, out var u)) { current += u; any = true; justScale = 0; continue; }
+            if (Units.TryGetValue(w, out var u)) { if (!Add(u)) return false; any = true; justScale = 0; continue; }
             if (Scales.TryGetValue(w, out var s))
             {
                 // («یک میلیون و هزار», «هزار میلیارد»; «میلیارد میلیارد» is a slip, not a number)
@@ -103,6 +114,7 @@ internal static class PersianAmount
                 lastScale = Math.Max(lastScale, s);
                 justScale = s;
                 current = 0;
+                room = decimal.MaxValue;
                 any = true;
                 continue;
             }

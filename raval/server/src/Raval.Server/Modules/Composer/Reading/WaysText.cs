@@ -214,7 +214,9 @@ internal sealed partial class WaysText : IWayWords
         for (var to = i + 1; to <= Math.Min(limit, i + 9); to++)
         {
             if (Word(to - 1) == "و" && !(to < limit && (_text.Tokens[to].Number || PersianAmount.TryParse(Word(to), out _)))) break;
-            if (PersianAmount.TryParse(_text.Raw(i, to - 1), out _)) last = to; else if (Word(to - 1) != "و") break;
+            // («بین ۵۰۰ و ۷۰۰»: the «و» between two numbers is no part of the first)
+            if (Word(to - 1) == "و") continue;
+            if (PersianAmount.TryParse(_text.Raw(i, to - 1), out _)) last = to; else break;
         }
         if (last > 0) yield return last;
     }
@@ -302,15 +304,35 @@ internal sealed partial class WaysText : IWayWords
         public string Before => from > 0 && text._text.SentenceOf(from - 1) == text._text.SentenceOf(from) ? text.Word(from - 1) : "";
         /// <summary>A part is some information the text says is entered.</summary>
         public bool Labelled(string name) => text._labels.Contains(ComposerText.Norm(this[name]));
+        /// <summary>Nobody did anything before this.</summary>
+        public bool Early0 => text._text.SentenceOf(from) <= 2 && !text._text.Clauses.Any(c => c.At.Count > 0 && c.At[^1] < from && text._who.Performers(c).Count > 0);
         /// <summary>One of the first sentences, before anybody else does anything.</summary>
         public bool Early => text._text.SentenceOf(from) is > 0 and <= 2 && !text._text.Clauses.Where(c => c.At.Count > 0 && c.At[^1] < from).Any(c => text._who.Performers(c).Any(w => w.Actor.Kind != ActorKinds.Initiator));
         /// <summary>Somebody approved right before this (whose approval it is, is said already).</summary>
         public bool Approved => text._text.Clauses.LastOrDefault(c => c is { IsCondition: false, IsTime: false, HasVerb: true, At.Count: > 0 } && c.At[^1] < from) is { } last && last.At.Any(i => Lexicon.Approve.Contains(text.Word(i)));
+        /// <summary>What comes after it waits for a decision («پس از تصویب، …»، «در صورت تأیید …»).</summary>
+        public bool Decided => Enumerable.Range(to, Math.Max(0, Math.Min(text.Count, to + 40) - to)).Any(i => (Lexicon.Approve.Contains(text.Word(i)) || text.Word(i) is "رد") && Enumerable.Range(Math.Max(to, i - 3), i - Math.Max(to, i - 3)).Any(j => text.Word(j) is "پس" or "بعد" or "صورت" or "اگر" or "از"));
         /// <summary>A part compares with a number, or names a choice.</summary>
         public bool Compares(string name) => Part(name, out var s) && Enumerable.Range(s.From, s.To - s.From).Any(i => text._text.Tokens[i].Number || text.Word(i) is "میلیون" or "میلیارد" or "تومان" or "ریال" || text.OptionAt(i, s.To).Any());
         /// <summary>One of these things was spoken of before («شماره سند» is no paper).</summary>
         public bool Earlier(params string[] words) => Enumerable.Range(0, to).Any(i => words.Contains(text.Word(i)) && text.Word(i - 1) is not ("شماره" or "تاریخ" or "کد" or "مبلغ"));
         public bool Sentence(params string[] words) => Enumerable.Range(0, text.Count).Any(i => text._text.SentenceOf(i) == text._text.SentenceOf(from) && words.Contains(text.Word(i)));
+        /// <summary>The sentence alone holds two amounts and one condition («اگر بین ۵۰۰ و ۷۰۰ باشد …»), whatever its neighbours say.</summary>
+        public bool AloneBetween
+        {
+            get
+            {
+                var (n, ifs) = (0, 0);
+                for (var i = 0; i < text.Count; i++)
+                    if (text._text.SentenceOf(i) == text._text.SentenceOf(from))
+                        if (text.NumberAt(i, text.SentenceEnd(i)).FirstOrDefault() is > 0 and var end) { n++; i = end - 1; }
+                        else if (text.Word(i) is "اگر" or "چنانچه") ifs++;
+                return n == 2 && ifs == 1;
+            }
+        }
+        /// <summary>An amount was said shortly before this.</summary>
+        public bool AmountBefore => Enumerable.Range(Math.Max(0, from - 24), Math.Min(24, from)).Any(i => text._text.SentenceOf(from) - text._text.SentenceOf(i) <= 1 && text.NumberAt(i, from).Any(end => Enumerable.Range(i, Math.Min(end + 1, from) - i).Any(j => text.Word(j) is "میلیون" or "میلیارد" or "هزار" or "تومان" or "ریال" or "درصد") || text._text.Tokens[i].Number && i > 0 && text.Word(i - 1) is "از" or "تا" or "زیر" or "بالای" or "حداکثر" or "حداقل" or "سقف" or "و" or "بین"));
+
         /// <summary>How many amounts are said around here: in the sentence, the one before it and the one after.</summary>
         public int Numbers
         {
@@ -694,7 +716,7 @@ internal sealed partial class WaysText : IWayWords
         On($"{Below} یا مساوی از/با/بر? {{num}}", m => $"حداکثر {m["num"]}"),
         On($"مساوی یا {Below} از? {{num}}", m => $"حداکثر {m["num"]}"),
         // (a ladder of several ranges is read by itself)
-        On("بین {num} تا/و/الی {num2}", m => m.Numbers == 2 && m.Sentence("اگر", "چنانچه", "برای", "مبالغ", "درصورتی") || m.Before is "های" or "ها" || m.Before.EndsWith("های", StringComparison.Ordinal) || m.Numbers == 2 && m.Words("num2").Any(w => w is "تومان" or "ریال") ? $"حداقل {m.Full("num", "num2")} و حداکثر {m["num2"]}" : null),
+        On("بین {num} تا/و/الی {num2}", m => m.AloneBetween || m.Numbers == 2 && m.Sentence("اگر", "چنانچه", "برای", "مبالغ", "درصورتی") || m.Before is "های" or "ها" || m.Before.EndsWith("های", StringComparison.Ordinal) || m.Numbers == 2 && m.Words("num2").Any(w => w is "تومان" or "ریال") ? $"حداقل {m.Full("num", "num2")} و حداکثر {m["num2"]}" : null),
         On("از? {num} به بالا/بالاتر/بیشتر", m => m.Before is "سطح" or "رتبه" or "درجه" || m.Numbers > 1 ? null : $"حداقل {m["num"]}"),
         On("از? {num} به پایین/پایین_تر/کمتر", m => m.Before is "سطح" or "رتبه" or "درجه" || m.Numbers > 1 ? null : $"حداکثر {m["num"]}"),
         On("<over> {num} <isnt>", m => $"حداکثر {m["num"]} باشد"),
@@ -806,7 +828,6 @@ internal sealed partial class WaysText : IWayWords
         On("^ اطلاعات/فیلدهای/فیلد_های/موارد/مشخصات لازم/مورد_نیاز/درخواست/فرم/ضروری? {x}? عبارتند_از/عبارت_است_از/عبارتست_از/عبارت_اند_از/عبارتند_از {list$}", m => $"فرم درخواست شامل {m["list"]} است."),
         On("^ {obj} را بعدا/سپس/نهایتا/بعد {who} {rest$}", m => m.Words("obj").Count() > 6 ? null : $"سپس {m["who"]} {m["obj"]} را {m["rest"]}"),
         On("^ در_نهایت/نهایتا/در_انتها/در_پایان/در_اخر {obj} را {who} {rest$}", m => m.Words("obj").Count() > 6 || m.Named("obj") is not null ? null : $"در پایان {m["who"]} {m["obj"]} را {m["rest"]}"),
-        On("{who} یک {who2} انتخاب/تعیین/معرفی/مشخص <do>", m => $"{m["who"]} نام {m["who2"]} را ثبت می‌کند"),
         On("^ {x}? به {who} داده/فرستاده/ارسال/ارجاع/سپرده/واگذار/تحویل <done> و/تا/که او/وی/ایشان/انها/ان_ها/انان {rest$}", Sent),
         // «فرم دوم، «مشخصات قرارداد»، مال کارشناس حقوقی است و شماره قرارداد، تاریخ شروع و فایل قرارداد دارد»
         On("^ فرم {x} مال/برای/با/به_عهده/بر_عهده {who} <is> و? {list} <has>", m => (m["list"].Contains('،') || m.Words("list").Contains("و")) && !m.Words("list").Any(w => Lexicon.Finite.Contains(w) || Lexicon.Continuous.Contains(w) || w is "وقت" or "مهلت" or "فرصت") ? $"فرم {m["x"]} را {m["who"]} پر می‌کند: {m["list"]}" : null),
@@ -818,7 +839,7 @@ internal sealed partial class WaysText : IWayWords
         // ------------------------------------------------------------- how long
         On("^ {who} و {who2} هر? کدام/یک/هرکدام/هریک? {dur} برای {w} وقت/فرصت/مهلت/زمان <has>", m => m.Does("who", "w") ? null : $"{m["who"]} ظرف {m["dur"]} {m["w"]} می‌کند. {m["who2"]} ظرف {m["dur"]} {m["w"]} می‌کند."),
         // «مدیر مستقیم او یک روز وقت دارد تأیید کند»
-        On("^ {who} {dur} وقت/فرصت/مهلت/زمان <has> که/تا? {rest$}", m => m.Word("rest") is "و" or "ولی" or "اما" or "اگر" || m.After("rest") || !m.Words("rest").Any(w => Lexicon.Approve.Contains(w) || Lexicon.Work.Contains(w) || Lexicon.Enter.Contains(w) || Lexicon.Review.Contains(w) || Lexicon.Decide.Contains(w)) && !ToDo(m.Words("rest")) || !m.Words("rest").Any(w => Lexicon.Finite.Contains(w)) ? null : $"{m["who"]} ظرف {m["dur"]} {m["rest"]}"),
+        On("{who} تا/حداکثر/فقط/نهایتا? {dur} وقت/فرصت/مهلت/زمان <has> که/تا? {rest$}", m => m.Word("rest") is "و" or "ولی" or "اما" or "اگر" || m.After("rest") || m.Words("rest").Any(Lexicon.Continuous.Contains) && m.Named("rest") is not null && !m.Words("rest").Any(w => Lexicon.Approve.Contains(w) || Lexicon.Work.Contains(w) || Lexicon.Enter.Contains(w) || Lexicon.Review.Contains(w) || Lexicon.Decide.Contains(w)) && !ToDo(m.Words("rest")) || !m.Words("rest").Any(w => Lexicon.Finite.Contains(w)) ? null : $"{m["who"]} ظرف {m["dur"]} {m["rest"]}"),
         On("^ {who} {dur} برای {w} وقت/فرصت/مهلت/زمان <has>", m => m.Does("who", "w") ? $"{m["who"]} {m["dur"]} وقت دارد" : $"{m["who"]} ظرف {m["dur"]} {m["w"]} می‌کند."),
         // «تأیید رئیس شعبه حداکثر ظرف ۲ روز و پرداخت حداکثر ظرف ۴۸ ساعت انجام شود»: of the steps said before
         On("^ {w} {who}? حداکثر/نهایتا? ظرف/طی/تا {dur} و {w2} {who2}? حداکثر/نهایتا? ظرف/طی/تا {dur2} {v$}", m => m.Holds("v", "شود", "بشود", "گیرد", "بگیرد", "پذیرد", "باشد", "شوند") && m.Words("v").Count() <= 4 && Whose(m, "w", "who") is { } a && Whose(m, "w2", "who2") is { } b ? $"{a} {m["dur"]} وقت دارد. {b} {m["dur2"]} وقت دارد." : null),

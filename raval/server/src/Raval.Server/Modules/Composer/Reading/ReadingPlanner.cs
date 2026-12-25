@@ -227,6 +227,8 @@ internal sealed partial class ReadingPlanner
             if (group is { When: null, Otherwise: false } || (g > 0 && group.Passages[0].Loose && groups[g - 1].When == group.When && Beyond(groups, g - 1))) { Add(Plan.Steps, group.Passages, null); continue; }
             // the conditions right after it over the same information (or «otherwise») are the other branches
             var branches = new List<Group> { group with { Condition = Condition(group.When) } };
+            // «اگر قطعه لازم داشت، انبار آن را تحویل می‌دهد و اگر در انبار نبود تدارکات می‌خرد»: asked only where it was needed
+            if (g > 0 && Within(groups[g - 1], branches[0]) is { } inner) branches[0] = branches[0] with { Condition = inner };
             while (g + 1 < groups.Count && (groups[g + 1].Otherwise || groups[g + 1].When is not null))
             {
                 var other = groups[g + 1];
@@ -258,6 +260,15 @@ internal sealed partial class ReadingPlanner
             if (branches.Count == 1 && branches[0].Passages.All(p => p.Act != Act.End)) Add(Plan.Steps, branches[0].Passages, branches[0].Condition);
             else Decision(branches);
         }
+    }
+
+    /// <summary>The condition of a group said in the same sentence as the one before it, about what was done there («و اگر در انبار نبود»): both hold.</summary>
+    private SaidCondition? Within(Group before, Group group)
+    {
+        if (before is not { When: { } when, Otherwise: false } || group is not { When: { } then, Condition: { Fact: { } fact, OnOutcome: false } own } || when.Sentence != then.Sentence || ComposerText.Words(fact).Length > 6
+            || !then.At.Select(_reading.Text.Word).SkipWhile(w => w is "و" or "ولی" or "اما" or "اگر" or "چنانچه").FirstOrDefault().Equals("در", StringComparison.Ordinal)) return null;
+        if (Condition(when) is not { OnOutcome: false, Fact: null, Condition: { } first }) return null;
+        return own with { Condition = new PlanCondition { Text = own.Condition.Text, All = [first, own.Condition] } };
     }
 
     /// <summary>
@@ -320,6 +331,9 @@ internal sealed partial class ReadingPlanner
         if (a.Negative == b.Negative) return false;
         HashSet<string> Telling(string fact) => [.. ComposerText.Words(fact).Select(Lexicon.Read).Where(w => !Lexicon.Filler.Contains(w) && !Lexicon.Finite.Contains(w) && !Lexicon.Done.Contains(w))];
         var (x, y) = (Telling(a.Fact), Telling(b.Fact));
+        // («اگر قطعه لازم داشت … و اگر در انبار نبود …»: where it is, is a question of its own)
+        var said = ComposerText.Words(b.Fact).Select(Lexicon.Read).ToList();
+        if (said.IndexOf("در") is >= 0 and var where && where + 1 < said.Count && y.Contains(said[where + 1]) && !x.Any(w => ProcessText.SameWord(w, said[where + 1]))) return false;
         return y.Count <= 1 || x.Any(w => y.Any(v => ProcessText.SameWord(w, v)));
     }
 
@@ -341,11 +355,12 @@ internal sealed partial class ReadingPlanner
     {
         for (var i = 0; i < Plan.Steps.Count; i++)
         {
-            bool Of(PlanStep s, string? field) => s.Kind is StepKinds.Task or StepKinds.Approval && s.OnlyIf is { Op: ConditionOps.Eq, Value: not null, Field: { } f } && (field is null || PlanParser.SameLabel(f, field));
+            bool Of(PlanStep s, string? field) => s.Kind is StepKinds.Task or StepKinds.Approval && s.OnlyIf is { Field: { } f } on && (on is { Op: ConditionOps.Eq, Value: not null } || on is { Op: ConditionOps.In, Values.Count: > 0 }) && (field is null || PlanParser.SameLabel(f, field));
             if (!Of(Plan.Steps[i], null)) continue;
             var label = Plan.Steps[i].OnlyIf!.Field!;
             var run = Plan.Steps.Skip(i).TakeWhile(s => Of(s, label)).ToList();
-            if (run.Count < 2 || run.Select(s => ComposerText.Norm(s.OnlyIf!.Value)).Distinct().Count() < run.Count) continue;
+            var values = run.SelectMany(s => s.OnlyIf!.Op == ConditionOps.In ? s.OnlyIf.Values : [s.OnlyIf.Value!]).Select(ComposerText.Norm).ToList();
+            if (run.Count < 2 || values.Distinct().Count() < values.Count) continue;
             var step = new PlanStep { Id = NextId(), Kind = StepKinds.Decision, Name = PlanParser.Short(label, 60) + "؟" };
             foreach (var s in run) { step.Branches.Add(new PlanBranch { When = s.OnlyIf, Name = BranchName(s.OnlyIf), Steps = [s] }); s.OnlyIf = null; }
             Plan.Steps.RemoveRange(i, run.Count);
@@ -564,6 +579,15 @@ internal sealed partial class ReadingPlanner
             Notes.Add($"شرح نمی‌گوید چه کسی «{fact}» را وارد می‌کند؛ در مرحلهٔ «{doing.Name}» به‌صورت بله/خیر پرسیده می‌شود.");
             return _facts[key] = when.Condition;
         }
+        // «تحویلدار … مغایرت را ثبت می‌کند. اگر مغایرت داشت …»: nobody worked on it yet, so whoever starts says so in the start form
+        if (last is null && !waited && _reading.Passages.FirstOrDefault(p => p.Act == Act.Start) is { } starts)
+        {
+            var asked = new SaidLabel(fact, [], null, false, clause.At[0], clause.At[^1], YesNo: true);
+            _labels.Add(asked);
+            starts.Labels.Add(asked);
+            Notes.Add($"شرح نمی‌گوید چه کسی «{fact}» را وارد می‌کند؛ در فرم شروع به‌صورت بله/خیر پرسیده می‌شود.");
+            return _facts[key] = when.Condition;
+        }
         var check = new PlanStep
         {
             Id = NextId(), Kind = StepKinds.Task, Name = PlanParser.Short("بررسی: " + fact, 100)!, Fills = [fact],
@@ -639,7 +663,14 @@ internal sealed partial class ReadingPlanner
     /// <summary>Takes back the step that was to enter a fact.</summary>
     private void Undo(string fact)
     {
-        if (_steps.LastOrDefault(s => s.Step.Fills.Contains(fact)) is not { } check) return;
+        if (_steps.LastOrDefault(s => s.Step.Fills.Contains(fact)) is not { } check)
+        {
+            // (asked in the start form)
+            if (_reading.Passages.FirstOrDefault(p => p.Act == Act.Start) is not { } starts || starts.Labels.RemoveAll(l => l.YesNo && l.Label == fact) == 0) return;
+            _labels.RemoveAll(l => l.YesNo && l.Label == fact);
+            Notes.RemoveAll(n => n.Contains("«" + fact + "»", StringComparison.Ordinal));
+            return;
+        }
         check.Step.Fills.Remove(fact);
         check.Passage.Labels.RemoveAll(l => l.YesNo && l.Label == fact);
         if (check.Step.Name.StartsWith("بررسی: ", StringComparison.Ordinal) && check.Step.Fills.Count == 0) { _steps.Remove(check); Plan.Steps.Remove(check.Step); }

@@ -9,33 +9,35 @@ internal static class PlanLines
     public static List<string> Of(ProcessReading reading, ReadingPlanner? read)
     {
         if (read is null) return ["nothing"];
+        // (a field that picks a person says so: whoever is chosen there does a later step)
+        var people = reading.Passages.SelectMany(p => p.Labels).Where(l => l.Person).Select(l => l.Label).ToHashSet();
         var start = reading.Passages.FirstOrDefault(x => x.Act == Act.Start)?.Labels ?? [];
-        var lines = new List<string> { ("start: " + string.Join("، ", start.Select(l => l.Label + (l.Options.Count > 0 ? "[" + string.Join("/", l.Options) + "]" : "") + (l.Optional ? "?" : "")))).TrimEnd() };
-        lines.AddRange(Of(read.Plan.Steps));
+        var lines = new List<string> { ("start: " + string.Join("، ", start.Select(l => l.Label + (l.Person ? " (شخص)" : "") + (l.Options.Count > 0 ? "[" + string.Join("/", l.Options) + "]" : "") + (l.Optional ? "?" : "")))).TrimEnd() };
+        lines.AddRange(Of(read.Plan.Steps, people));
         if (read.Plan.CaseDue is { } due) lines.Add("case " + due);
         if (read.Doubts.Count > 0 || read.Unread.Count > 0 || reading.Changes.Any(c => c.Kind == SaidChange.Unread)) lines.Add("doubted");
         return lines;
     }
 
-    private static IEnumerable<string> Of(IEnumerable<PlanStep> steps, string indent = "")
+    private static IEnumerable<string> Of(IEnumerable<PlanStep> steps, HashSet<string> people, string indent = "")
     {
         foreach (var s in steps)
         {
-            yield return (indent + Line(s)).TrimEnd();
+            yield return (indent + Line(s, people)).TrimEnd();
             foreach (var b in s.Branches)
             {
                 yield return indent + "  - " + (b.Otherwise ? "else" : b.When is { } w ? "if " + Condition(w) : "and");
-                foreach (var x in Of(b.Steps, indent + "    ")) yield return x;
+                foreach (var x in Of(b.Steps, people, indent + "    ")) yield return x;
             }
         }
     }
 
-    private static string Line(PlanStep s)
+    private static string Line(PlanStep s, HashSet<string> people)
     {
         var parts = new List<string> { s.Kind };
         if (s.Kind == StepKinds.Notify) parts.Add("to " + Who(s.Notice?.To) + (s.Notice?.Channel is { } c && c != "inbox" ? " by " + c : ""));
         else if (s.Actor is { Kind: not ActorKinds.System }) parts.Add(Who(s.Actor));
-        if (s.Fills.Count > 0) parts.Add("{" + string.Join("، ", s.Fills) + "}");
+        if (s.Fills.Count > 0) parts.Add("{" + string.Join("، ", s.Fills.Select(f => people.Contains(f) ? f + " (شخص)" : f)) + "}");
         if (s.Due is { } due) parts.Add("due " + due);
         if (s.Wait is { } wait) parts.Add(wait);
         if (s.OnlyIf is { } on) parts.Add("if " + Condition(on));

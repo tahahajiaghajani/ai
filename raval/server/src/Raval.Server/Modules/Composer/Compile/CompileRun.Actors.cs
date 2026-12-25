@@ -204,10 +204,13 @@ internal sealed partial class CompileRun
     private (JsonObject Rule, string Display)? OfField(StepInfo s, PlanActor actor)
     {
         if (_answers.ContainsKey("actor:" + s.Id) || !string.Equals((actor.Kind ?? "").Trim(), ActorKinds.Role, StringComparison.OrdinalIgnoreCase) || !string.IsNullOrWhiteSpace(actor.Unit)) return null;
-        var name = ComposerText.Norm(actor.Name ?? actor.Text);
+        var name = Person(actor.Name ?? actor.Text);
         return name.Length > 0 && _forms.SelectMany(f => f.Fields).Where(f => f.Type == "user" && !f.Sensitive && (f.EnteredBy is null || s.Before.Contains(f.EnteredBy))
-                && (ComposerText.Norm(f.Label) == name || f.Aliases.Any(a => ComposerText.Norm(a) == name))).ToList() is [var field]
+                && (Person(f.Label) == name || f.Aliases.Any(a => Person(a) == name))).ToList() is [var field]
             ? (new JsonObject { ["rule"] = "variable", ["variable"] = field.Key }, $"شخصی که در «{field.Label}» انتخاب شده") : null;
+
+        // («نام جانشین» picks «جانشین»)
+        static string Person(string? words) => ComposerText.Norm(words) is var w && new[] { "نام و نام خانوادگی ", "نام خانوادگی ", "نام " }.FirstOrDefault(x => w.StartsWith(x, StringComparison.Ordinal)) is { } called ? w[called.Length..] : w;
     }
 
     /// <summary>A sameAs rule must name a person step done before this one on every path: the engine takes whoever did it.</summary>

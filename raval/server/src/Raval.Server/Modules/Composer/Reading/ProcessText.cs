@@ -1018,11 +1018,16 @@ internal sealed class ProcessText
             if (Iso(n.Value, Tokens[i].Word) is not { } iso) continue;
             var to = i;
             while (to + 1 < Tokens.Count && Tokens[to + 1].Before.Length == 0 && Tokens[to + 1].Word is "کاری" or "اداری" or "ی") to++;
-            var (kind, scope) = Among(from) ? (SaidDuration.Value, SaidDuration.Step) : Kind(from, to);
+            var (kind, scope) = Among(from) || Lasts(from, to) ? (SaidDuration.Value, SaidDuration.Step) : Kind(from, to);
             found.Add(new SaidDuration(iso, kind, scope, from, to));
         }
         return found;
     }
+
+    /// <summary>«فیلم فقط ۷ روز در دسترس است»، «مجوز یک ماه اعتبار دارد»: how long a thing lasts, not how long somebody has.</summary>
+    private bool Lasts(int from, int to) =>
+        Enumerable.Range(to + 1, 4).Any(i => i < Tokens.Count && _sentence[i] == _sentence[to] && Word(i) is "دسترس" or "اعتبار" or "معتبر" or "نگهداری" or "نگه" or "ضمانت" or "گارانتی" && !Enumerable.Range(to + 1, i - to).Any(j => Tokens[j].Comma))
+        && !Enumerable.Range(Math.Max(0, from - 6), Math.Min(6, from)).Any(i => _sentence[i] == _sentence[from] && Word(i) is "مهلت" or "فرصت" or "وقت" or "ظرف" or "طی" or "تا");
 
     /// <summary>«نوع دورکاری (نصف روز، یک روز، یک هفته)»: one of several lengths of time in brackets is a choice, no deadline.</summary>
     private bool Among(int i)

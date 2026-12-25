@@ -16,6 +16,24 @@ internal sealed partial class WaysText
         On("می? فرستیم/میفرستیم/فرستند/میفرستند/فرستیمش/دهیم/میدهیم/دیم/میدیم برای/به/پیش/نزد {who} که/تا {ok} <do>", m => $"{m["who"]} تأیید می‌کند"),
         // «درخواست پس از تأیید مدیر مالی ادامه پیدا می‌کند»
         On("^ درخواست/پرونده/فرم/کار/فرایند پس/بعد از {ok} {who} ادامه/پیش/جلو پیدا? می? کند/یابد/رود/میکند/مییابد/میرود/کنه/ره/میره/میکنه {note$}?", m => m.Approves("who") ? null : Noted(m, $"{m["who"]} تأیید می‌کند")),
+        // «… و برای خود همکار می‌فرستد تا تأیید کند؛ اگر اصلاح خواست دوباره طرح می‌زند»
+        On("و? برای/به/نزد/پیش خود? {app} می? فرستد/میفرستد/بفرستد/فرستند/میفرستند/فرسته/میفرسته تا/که {ok} <do>", m => $". {m["app"]} تأیید می‌کند"),
+        On("^ <if> {x}? اصلاح/اصلاحات/تغییر/تغییرات/اصلاحی خواست/داشت/لازم_داشت/لازم_بود/خواستند/بخواهد ،? {y}? دوباره/مجددا/مجدد/از_نو {rest$}", m => m.Approved && m.Words("x").Count() <= 3 && m.Words("y").Count() <= 4 && m.Named("rest") is null ? "اگر رد کرد به مرحله قبل برمی‌گردد" : null),
+        // «کارشناس مالی گزارش را برای مدیر مالی ارسال می‌کند تا تأیید کند»: he sends it, the other approves
+        On("را برای/به/نزد/پیش {who} ارسال/ارجاع/ارایه/تحویل می? کند/دهد/میکند/میدهد/بکند/بدهد/نماید/کنه/ده/میکنه/میده تا/که {ok} <do>", m => $"را ارسال می‌کند. {m["who"]} تأیید می‌کند"),
+        On("را برای/به/نزد/پیش {who} می? فرستد/میفرستد/بفرستد/فرسته/میفرسته/بفرسته تا/که {ok} <do>", m => $"را ارسال می‌کند. {m["who"]} تأیید می‌کند"),
+        On("را برای/به/نزد/پیش {who} ارسال/ارجاع/ارایه/تحویل می? کند/دهد/میکند/میدهد/بکند/بدهد/نماید/کنه/ده/میکنه/میده تا/که {w} <do>", m => $"را ارسال می‌کند. {m["who"]} {m["w"]} می‌کند"),
+        On("را برای/به/نزد/پیش {who} می? فرستد/میفرستد/بفرستد/فرسته/میفرسته/بفرسته تا/که {w} <do>", m => $"را ارسال می‌کند. {m["who"]} {m["w"]} می‌کند"),
+        // «منابع انسانی هم باید موافق باشد»
+        On("{who} باید موافق باشد/باشه/باشند/باشن", m => m.Before is "اگر" or "چنانچه" or "وقتی" ? null : $"{m["who"]} تأیید می‌کند"),
+        On("{who} هم/نیز باید موافق باشد/باشه/باشند/باشن", m => m.Before is "اگر" or "چنانچه" or "وقتی" ? null : $"{m["who"]} هم تأیید می‌کند"),
+        // «تا ۵۰ میلیون … رئیس شعبه …؛ وام‌های بالاتر را مدیر مالی تأیید می‌کند»: than the amount just said
+        On("و/ولی/اما? مبالغ/ارقام/موارد/مبلغهای بالاتر/بیشتر/بزرگتر/بزرگ_تر را {who} {rest$}", Higher),
+        On("و/ولی/اما? {x} های/ها بالاتر/بیشتر/بزرگتر/بزرگ_تر را {who} {rest$}", m => m.Words("x").Count() == 1 && !Lexicon.Finite.Contains(m.Word("x")) ? Higher(m) : null),
+        On("و/ولی/اما? مبالغ/ارقام/موارد/مبلغهای بالاتر/بیشتر/بزرگتر/بزرگ_تر با/بر_عهده/به_عهده {who} <is>? $", Higher),
+        On("و/ولی/اما? {x} های/ها بالاتر/بیشتر/بزرگتر/بزرگ_تر با/بر_عهده/به_عهده {who} <is>? $", m => m.Words("x").Count() == 1 && !Lexicon.Finite.Contains(m.Word("x")) ? Higher(m) : null),
+        On("و/ولی/اما? مبالغ/ارقام/موارد/مبلغهای بالاتر/بیشتر/بزرگتر/بزرگ_تر به {who} ارجاع/ارسال/فرستاده/داده/سپرده/می_رود/میرود {v$}?", Higher),
+        On("و/ولی/اما? {x} های/ها بالاتر/بیشتر/بزرگتر/بزرگ_تر به {who} ارجاع/ارسال/فرستاده/داده/سپرده/می_رود/میرود {v$}?", m => m.Words("x").Count() == 1 && !Lexicon.Finite.Contains(m.Word("x")) ? Higher(m) : null),
         // «هر دو که تأیید کردند، …»
         On("^ هر_دو/هردو/هر_سه که {ok} کردند/کنند/کرده_باشند/دادند/بدهند ،? {rest$}", m => $"وقتی {(m.Sentence("سه") ? "هر سه" : "هر دو")} تأیید کردند، {m["rest"]}"),
         // «وگرنه مدیر مالی کافی است»
@@ -39,7 +57,31 @@ internal sealed partial class WaysText
         // «مدیر بازرسی گزارش را تأیید و پرونده را می‌بندد»: the second verb is no verb of the first
         On("{who} {x}? {ok} و {y} را {z}? می? بندد/ببندد/میبندد/بنده/ببنده/میبنده/نویسد/بنویسد/مینویسد/فرستد/بفرستد/میفرستد/گذارد/بگذارد/میگذارد $", m => m.Words("x").Count() <= 8 && m.Words("y").Count() <= 6 && m.Words("z").Count() <= 5 && !m.Holds("x", "و", "که", "از", "با") && !m.Holds("y", "و", "که") ? $"{m["who"]} {m["x"]} تأیید می‌کند و {m.Whole[(m.Whole.IndexOf(" و ", StringComparison.Ordinal) + 3)..]}" : null),
 
+        // «رئیس شعبه رفع سوء اثر را تأیید و به مشتری پیامک ارسال می‌شود»: they approve, and then it is sent
+        On("{who} {x}? {ok} و به {app} پیامک/ایمیل/پیام/اطلاع/خبر {v$}", m => m.Words("x").Count() <= 8 && !m.Holds("x", "و", "که", "از", "با", "به") && m.Words("v").Count() <= 5 && !m.Holds("v", "که", "اگر") ? $"{m["who"]} {m["x"]} تأیید می‌کند و به {m["app"]} {m.Channel} ارسال می‌شود" : null),
+        // «اگر تا ۳ روز جواب نداد خودکار تأیید شده حساب می‌شود»: nothing approves by itself
+        On("^ <if> {a} نداد/ندهد/نده/نکرد/نکند/نکنه/نرسید/نبود ،? {b}? {ok} شده? {c}? حساب/تلقی/محسوب/فرض/منظور می? شود/میشود/بشود/بشه/میشه/شه/گردد/میگردد $", Silence),
+        On("^ <if> {a} نداد/ندهد/نده/نکرد/نکند/نکنه/نرسید/نبود ،? خودکار/خودبه_خود/اتوماتیک/به_صورت_خودکار/به_طور_خودکار {ok} می? شود/میشود/بشود/بشه/میشه/شه/گردد/میگردد $", Silence),
+        On("^ عدم_پاسخ/سکوت/پاسخ_ندادن/جواب_ندادن {a}? به_منزله/به_منزله_ی/به_معنی/به_معنای/یعنی {ok} <is>? $", Silence),
+
         // ------------------------------------------------------------- work
+        // «کمیته اعتباری درباره پرداخت قسط بعدی تصمیم می‌گیرد: پرداخت، تعلیق یا فسخ»
+        On("^ {who} {x}? تصمیم می? گیرد/بگیرد/میگیرد/گیرند/میگیرند/بگیرند/گیره/میگیره ، {list$}", Decides),
+        // «۱۰ روز مهلت ارسال پیشنهاد است»: the case waits for them
+        On("و? {dur} مهلت/فرصت/زمان/وقت ارسال/دریافت/ارایه/تحویل پیشنهاد/پیشنهادها/پیشنهاد_ها/مدارک/رزومه/رزومهها/رزومه_ها/پاکت/پاکتها/پاکت_ها/قیمت/درخواست <is>", m => $". {m["dur"]} صبر می‌کنیم"),
+        // «موضوع در کمیته استان مطرح می‌شود. پس از تصویب، …»
+        On("{x}? در {who} مطرح/طرح <done>", m => m.Words("x").Count() <= 6 && m.Who("who")?.Actor.Kind == ActorKinds.Group ? $"{m["who"]} {(m.Decided ? "تأیید می‌کند" : "بررسی می‌کند")}" : null),
+        // «نامه نقص می‌زند»
+        On("نامه {x}? می? زند/میزند/بزند/زنند/میزنند/بزنند/زنه/میزنه/بزنه $", m => m.Words("x").Count() <= 3 && !m.Holds("x", "را", "به", "و") ? $"نامه {m["x"]} را ارسال می‌کند" : null),
+        // «صدور حکم و اطلاع به مدیر واحد»: a title of two
+        On("^ {w} {x}? و اطلاع/اطلاعرسانی/اطلاع_رسانی/ابلاغ به {app} $", m => m.Words("x").Count() <= 5 && !m.Holds("x", "و", "را", "توسط") ? $"{m["w"]} {m["x"]}. به {m["app"]} اطلاع داده می‌شود" : null),
+        On("^ {w} {x}? و اطلاع/اطلاعرسانی/اطلاع_رسانی/ابلاغ به {who} $", m => m.Words("x").Count() <= 5 && !m.Holds("x", "و", "را", "توسط") ? $"{m["w"]} {m["x"]}. به {m["who"]} اطلاع داده می‌شود" : null),
+        // «… نام پروژه را تعیین می‌کند و یک کارشناس فنی معرفی می‌شود»: by whoever does the rest
+        On("و یک {who} انتخاب/تعیین/معرفی/مشخص <done>", m => $"و {m["who"]} را تعیین می‌کند"),
+        // «… و نام کاربری را به کارمند اعلام می‌کند»: whoever tells it writes it down
+        On("و {l} را به {app} اعلام/اطلاع می? کند/دهد/میکند/میدهد/کنه/ده/میکنه/میده/کنند/دهند/میکنند/میدهند $", m => Value(m) ? $"و {m["l"]} را ثبت می‌کند. به {m["app"]} اطلاع داده می‌شود" : null),
+        On("^ {who} {l} را به {app} اعلام/اطلاع می? کند/دهد/میکند/میدهد/کنه/ده/میکنه/میده/کنند/دهند/میکنند/میدهند $", m => Value(m) ? $"{m["who"]} {m["l"]} را ثبت می‌کند. به {m["app"]} اطلاع داده می‌شود" : null),
+
         On("{who} {when}? پس/بعد از انجام کار/ان/این_کار/ان_کار/کارها/کارش ،? {rest$}", m => m.Has("when") && (m.Words("when").Count() > 6 || !m.Holds("when", "روز", "ساعت", "هفته", "ماه")) || m.Named("rest") is not null ? null : $"{m["who"]} {m["when"]} {m["rest"]}"),
 
         On("^ وارد/ثبت/درج/نوشتن/تکمیل/پر کردن? {l} با/بر_عهده/به_عهده/کار/وظیفه {who} <is> {note$}?", m => m.Named("l") is null && m.Words("l").Count() <= 8 ? Noted(m, $"{m["who"]} {m["l"]} را ثبت می‌کند") : null),
@@ -57,7 +99,22 @@ internal sealed partial class WaysText
         On("^ {n}? به {app} برمی_گردد/برمیگردد/برگردد/برمی_گرده/برمیگرده تا/که/و {rest$}", m => m.Words("n").Count() <= 2 && Again(m) ? $"سپس {m["app"]} {Done(Bare(m["rest"]))}." : null),
         On("^ وقتی/وقتی_که/بعد_از_این_که/بعد_از_اینکه {dur} گذشت/بگذرد/سپری_شد ،? {who} {rest$}", m => m.Words("rest").Any(Lexicon.Negative.Contains) ? null : $"{m["dur"]} بعد، {m["who"]} {m["rest"]}"),
 
+        // «از راننده توضیح خواسته می‌شود»
+        On("از {who} {x} خواسته/گرفته/پرسیده <done> $", m => m.Words("x").Count() <= 3 && (m.Holds("x", "توضیح", "توضیحات", "دلیل", "علت", "مدرک", "مدارک", "نظر") || Lexicon.IsData([.. m.Words("x")])) ? $"{m["who"]} {m["x"]} را ثبت می‌کند" : null),
+        On("از {app} {x} خواسته/گرفته/پرسیده <done> $", m => m.Words("x").Count() <= 3 && (m.Holds("x", "توضیح", "توضیحات", "دلیل", "علت", "مدرک", "مدارک", "نظر") || Lexicon.IsData([.. m.Words("x")])) ? $"{m["app"]} {m["x"]} را ثبت می‌کند" : null),
+        // «دبیرخانه پیشنهاد را به واحد مربوطه می‌فرستد. مدیر واحد مربوطه …»: which unit it is, whoever sends it says
+        On("{who} {x}? به واحد/شعبه/اداره/بخش مربوطه/مربوط/ذیربط/ذی_ربط ارسال/ارجاع/معرفی? می? کند/میکند/کنه/میکنه/دهد/میدهد/بده/میده/فرستد/میفرستد/بفرستد/میفرسته $", m => m.Words("x").Count() <= 7 && !m.Holds("x", "که", "اگر") ? $"واحد مربوطه را {m["who"]} مشخص می‌کند" : null),
+        // «مسئول املاک سه ماه مانده به پایان قرارداد مشخصات ملک و … را وارد می‌کند»: when it is begun
+        On("^ {who} {dur} مانده/باقی_مانده/قبل_از/پیش_از به? پایان/اتمام/انقضای/انقضا/سررسید قرارداد/مدت_قرارداد/اعتبار/بیمه_نامه/مدت/دوره/سال {rest$}", m => m.Word("rest") is "و" or "به" || !m.Early0 ? null : Begun(m)),
+
+        // «وگرنه کارمند در لیست انتظار قرار می‌گیرد»: whoever works on it puts them there
+        On("{app} در لیست/فهرست/صف/نوبت {x} قرار می? گیرد/میگیرد/بگیرد/گیره/میگیره $", m => m.Words("x").Count() <= 2 ? $"درخواست در {m.Whole[m.Whole.IndexOf(" در ", StringComparison.Ordinal)..][4..].Split(" قرار")[0]} ثبت می‌شود" : null),
+
         // ------------------------------------------------------------- what is entered, and its choices
+        // «مدیر واحد نام کارمند، سمت پیشنهادی و دلیل را پیشنهاد می‌دهد»
+        On("^ {who} {l} را پیشنهاد می? دهد/میدهد/بدهد/میده/کند/میکند $", m => m.Named("l") is null && (m["l"].Contains('،') || m.Holds("l", "و")) && Lexicon.IsData([.. m.Words("l")]) ? $"{m["who"]} {m["l"]} را ثبت می‌کند" : null),
+        // «امتیاز بالای ۷۰ پاداش دارد: اداره مالی …»
+        On("^ {l} <over> {num} {x} دارد/داره/می_گیرد/میگیرد ، {rest$}", m => m.Words("l").Count() <= 3 && m.Words("x").Count() <= 2 && m.Whole.Split(m["rest"])[0].Contains(':') && m.Words("rest").Any(w => Lexicon.Finite.Contains(w) || Lexicon.JoinedVerb(w)) ? $"اگر {m["l"]} بیشتر از {m["num"]} باشد، {m["rest"]}" : null),
         // «هر کسی می‌تواند گزارش بدهد. موضوع، شرح و تاریخ وقوع را می‌گیرد»: the form asks it of whoever starts
         On("^ {l} را می? گیرد/میگیرد/بگیرد/گیریم/میگیریم/گیرند/میگیرند/پرسد/میپرسد/بپرسد/پرسیم/میپرسیم/خواهد/میخواهد/خواهیم/میخواهیم $", m => m.Early && m["l"].Contains('،') && m.Named("l") is null && Lexicon.IsData([.. m.Words("l")]) ? $"متقاضی {m["l"]} را ثبت می‌کند" : null),
         On("^ {l} یکی/یک_مورد? از {a} است/باشد/می_باشد/هست $", m => m.Labelled("l") && Several(m, "a") is { } of ? $"{m["l"]} {of} است." : null),
@@ -107,6 +164,13 @@ internal sealed partial class WaysText
         On("^ <if> {cond} <is> ،? به {ok} {who} نیازی/نیاز/احتیاج نیست/ندارد $", m => $"اگر {m["cond"]} باشد نیازی به تأیید {m["who"]} نیست."),
         On("^ {who} {things} {cond} را نمی? بیند/نمیبیند/بینه/نمیبینه/بینند $", m => m.Approves("who") && m.Whole.Contains("نمی", StringComparison.Ordinal) ? $"{m["things"]} {m["cond"]} نیازی به تأیید {m["who"]} ندارند." : null),
 
+        // ------------------------------------------------------------- only some of them: «اقلامی که موجود است تحویل داده می‌شود»
+        On("^ برای? {x} که {cond} است/باشد/هست/هستند/باشند/می_باشد/باشه/دارد/دارند/داره ،? {rest$}", m => Some(m, false)),
+        On("^ برای? {x} که {cond} نیست/نباشد/نیستند/نباشند/نباشه/ندارد/ندارند/نداره ،? {rest$}", m => Some(m, true)),
+        // «سقف اعتبار کارمند ۲۰ میلیون تومان است؛ بیشتر از آن قبول نمی‌شود»
+        On("^ سقف/حداکثر {x}? {num} <is> . بیشتر/بالاتر/بیش از ان/این {y$}", m => m.Holds("y", "رد", "قبول", "پذیرفته", "مجاز") && m.Words("y").Count() <= 5 ? $"اگر {(m.Words("num").Any(w => w is "روز" or "ساعت" or "نفر") ? "" : "مبلغ ")}بیشتر از {m["num"]} باشد پرونده بسته می‌شود." : null),
+        On("با ذکر/نوشتن/اعلام/بیان دلیل/علت/دلایل ،? رد/مردود <done>", _ => "پرونده بسته می‌شود"),
+
         // ------------------------------------------------------------- which kind: «برای درخواست‌های فوری»
         On("^ برای {things} {opt} {who} ،? و برای? <rest> {more}? {who2} {rest$}", m => m.Words("more").Count() > 2 ? null : $"اگر {m.Label("opt")} {m.Option("opt")} باشد {m["who"]} {m["rest"]}، در غیر این صورت {m["who2"]} {m["rest"]}"),
         // «برای اسناد مالی، مدیر مالی و برای اسناد حقوقی، مدیر اداره حقوقی باید تأیید کند»
@@ -141,6 +205,9 @@ internal sealed partial class WaysText
         On("^ <if> {cond} <is> ،? {who} ،? و? <else> ،? {who2} {rest$}", m => m.Holds("cond", "اگر") || !m.Words("rest").Any(w => Lexicon.Finite.Contains(w) || Lexicon.JoinedVerb(w) || Lexicon.Continuous.Contains(w)) ? null : $"اگر {m["cond"]} باشد {m["who"]} {m["rest"]}، در غیر این صورت {m["who2"]} {m["rest"]}"),
 
         // ------------------------------------------------------------- notices
+        // «مدیر فناوری اطلاعات بلافاصله پیامک می‌گیرد و باید ظرف یک ساعت تصمیم بگیرد»
+        On("{who} {x}? پیامک/ایمیل/پیام/هشدار/اعلان می? گیرد/میگیرد/بگیرد/گیره/میگیره و باید {rest$}", m => m.Words("x").Count() <= 2 && !m.Holds("x", "از", "به") && m.Named("rest") is null ? $"به {m["who"]} {m.Channel} ارسال می‌شود و {m["who"]} باید {m["rest"]}" : null),
+        On("{who} {x}? پیامک/ایمیل/پیام/هشدار/اعلان می? گیرد/میگیرد/بگیرد/گیره/میگیره $", m => m.Words("x").Count() <= 2 && !m.Holds("x", "از", "به") ? $"به {m["who"]} {m.Channel} ارسال می‌شود" : null),
         On("اطلاع/اطلاعرسانی رسانی? <done>", m => m.Whole.Contains("رسان", StringComparison.Ordinal) ? "اطلاع داده می‌شود" : null),
         On("اطلاع/اطلاعرسانی رسانی? کن/کنید/کنیم/می_کنیم/میکنیم/بکنید", m => m.Whole.Contains("رسان", StringComparison.Ordinal) ? "اطلاع داده شود" : null),
         // «پول که واریز شد یه پیامک بهشون بره» («بهشون» is read as «به» with an ending)
@@ -183,7 +250,43 @@ internal sealed partial class WaysText
         return words.Any(w => w is "روز" or "ساعت" or "هفته" or "ماه") && words.Count <= 12 ? $"{plain}{(m.After("note") ? "،" : "")} {m["note"]}" : null;
     }
 
+    /// <summary>«اگر تا ۳ روز جواب نداد خودکار تأیید شده حساب می‌شود»: a reminder instead, and the person is told.</summary>
+    private static string? Silence(Said m)
+    {
+        m.Note($"شرح می‌گوید «{PersianText.Clean(m.Whole)}»؛ سامانه با گذشتن مهلت کسی را خودکار تأییدکننده حساب نمی‌کند. به‌جای آن در پایان مهلت یادآوری گذاشته شد.");
+        return "اگر مهلت گذشت به او یادآوری می‌شود";
+    }
+
+    private static string? Begun(Said m)
+    {
+        m.Note($"شرح می‌گوید این کار «{m["dur"]} مانده به پایان» شروع می‌شود. سامانه پرونده را خودش شروع نمی‌کند؛ «{m["who"]}» باید در آن زمان آن را شروع کند.");
+        return $"{m["who"]} {m["rest"]}";
+    }
+
+    /// <summary>«اقلامی که موجود است …»، «برای مواردی که مدارک ندارند …»: what is done with some of them, under what they are.</summary>
+    private static string? Some(Said m, bool no)
+    {
+        var x = m.Words("x").ToList();
+        if (m.First || x.Count is 0 or > 2 || !x[^1].EndsWith('ی') || x.Any(w => w is "کسی" or "فردی" or "شخصی" or "همکاری" or "کارمندی" or "کسانی" or "افرادی" or "زمانی" or "هنگامی" or "صورتی" or "حالتی" or "شرطی" or "وقتی" or "جایی" or "روزی" or "مرحلهای" or "نامهای" or "فرمی" or "اونی" or "انی" or "انهایی" or "یکی" or "در" or "تا" or "به" or "از" or "با") || m.Named("x") is not null) return null;
+        if (m.Words("cond").Count() > 5 || m.Words("cond").Any(w => Lexicon.Finite.Contains(w) || Lexicon.Continuous.Contains(w) || w is "را" or "باید" or "که") || !m.Words("rest").Any(w => Lexicon.Finite.Contains(w) || Lexicon.JoinedVerb(w)) || m.Word("rest") is "و" or "یا" or "را" or "،") return null;
+        var thing = Regex.Replace(m["x"].Trim(), @"(?:[\u200c\s]*(?:هایی|های|ها)|ی)$", "");
+        var verb = m.Whole.Contains("دار", StringComparison.Ordinal) && ComposerText.Words(m.Whole).Any(w => w is "دارد" or "دارند" or "داره" or "ندارد" or "ندارند" or "نداره") ? no ? "ندارد" : "دارد" : no ? "نباشد" : "باشد";
+        return $"اگر {thing} {m["cond"]} {verb} {m["rest"]}";
+    }
+
     /// <summary>«موجه»، «صلاح»، «مناسب»: only the judgment that approving is, no fact somebody enters.</summary>
+    /// <summary>A number, a name, a time …: whoever tells it is who knows it, so it is written down there («نتیجه را اعلام می‌کند» only tells).</summary>
+    private static bool Value(Said m) => m.Word("l") is "نام" or "شماره" or "کد" or "رمز" or "تاریخ" or "ساعت" or "زمان" or "مبلغ" or "قیمت" or "محل" or "نشانی" or "ادرس" or "لینک" or "شناسه" && m.Words("l").Count() <= 6 && !m.Holds("l", "را", "که", "به", "از");
+
+    private static string? Decides(Said m)
+    {
+        var ways = m["list"].Trim(' ', '،', ':', '.', '(', ')').Split(['،', '/'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).SelectMany(p => p.Split([" یا ", " و "], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)).ToList();
+        if (m.Words("x").Count() > 8 || m.Holds("x", "که", "را") || ways.Count is < 2 or > 6 || ways.Any(w => ComposerText.Words(w) is not { Length: >= 1 and <= 3 } said || said.Any(x => Lexicon.Finite.Contains(x) || Lexicon.Continuous.Contains(x) || Lexicon.Jobs.Contains(x)))) return null;
+        return $"{m["who"]} تصمیم ({string.Join("، ", ways)}) را ثبت می‌کند";
+    }
+
+    private static string? Higher(Said m) => !m.AmountBefore || m.Holds("v", "که", "تا", "و") ? null : $". اگر بیشتر باشد {m["who"]} {(m.Has("rest") ? m["rest"] : "تأیید می‌کند")}";
+
     private static bool Just(Said m) => m.Words("x").ToList() is { Count: >= 1 and <= 4 } x && x.All(w => w is "موجه" or "صلاح" or "مناسب" or "درست" or "لازم" or "منطقی" or "معقول" or "قابل" or "قبول" or "را" or "ان" or "درخواست" or "خوب" or "کافی" or "مدارک" or "همه" or "چیز" or "موافق" or "دلیل" or "علت");
 
     /// <summary>A verb of something still to be done («پاسخ بدهد»، «نظرش را بنویسد»).</summary>

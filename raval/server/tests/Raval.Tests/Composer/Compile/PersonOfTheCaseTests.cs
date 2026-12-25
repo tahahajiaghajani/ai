@@ -26,6 +26,20 @@ public class PersonOfTheCaseTests
     }
 
     [Fact]
+    public async Task Whoever_a_step_chooses_does_the_next_one()
+    {
+        // «رئیس اداره کارشناس مسئول را تعیین می‌کند. کارشناس مسئول …»، «… نام جانشین را ثبت می‌کند. جانشین …»
+        foreach (var (label, called) in new[] { ("کارشناس مسئول", "کارشناس مسئول"), ("نام جانشین", "جانشین") })
+        {
+            var c = await Compile(Plan("رسیدگی", [Task("s1", "تعیین " + called, Person("احمدی"), label), Task("s2", "رسیدگی", Role(called))], Score, Field(label, "user", true, "s1")));
+            Clean(c);
+            var rule = Model(c).Nodes["Activity_s2"].Config["assignment"]!.AsObject();
+            Assert.Equal(("variable", FieldOf(c, label).Key), (rule["rule"]!.GetValue<string>(), rule["variable"]!.GetValue<string>()));
+            Assert.Contains($"«{label}»", Step(c, "s2").Actor);
+        }
+    }
+
+    [Fact]
     public async Task Without_a_person_field_of_that_name_the_person_is_asked()
     {
         // a text of that name is nobody the engine can give work to
