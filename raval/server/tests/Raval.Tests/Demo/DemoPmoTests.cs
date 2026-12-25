@@ -361,13 +361,19 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         var ofogh = DemoPmo.Contractors.ByName("افق");
         // 1.9 billion rials before the tax, 2.09 billion with it: over the line
         var c = await S.Start("pm.mohammadi", DemoPmo.InvoiceKey, await InvoiceData("pm.mohammadi", "PRJ-102", "افق", "OFQ-2300", 1_900_000_000));
-        await S.Step(c, Invoice.PmoControl, "pmo.head", "approve");
+        // the project office and the finance team read the Sheba whole, the IT deputy its last four digits (docs/DEMO_FA.md)
+        string ShebaOn(JsonNode page) => page["form"]!["data"]!["sheba"]!.GetValue<string>();
+        var control = await S.ExpectTask(c, Invoice.PmoControl, "pmo.head");
+        Assert.Equal(ofogh.Sheba, ShebaOn(await S.TaskPage("pmo.head", control)));
+        await S.Complete("pmo.head", control, "approve");
         var deputy = await S.ExpectTask(c, Invoice.DeputyApproval, "it.deputy");
         var form = (await S.TaskPage("it.deputy", deputy))["form"]!;
         Assert.Equal("••••" + ofogh.Sheba[^4..], form["data"]!["sheba"]!.GetValue<string>());
         Assert.Equal(2_090_000_000, form["data"]!["total"]!.GetValue<double>());
         await S.Complete("it.deputy", deputy, "approve");
-        await S.Step(c, Invoice.Accounting, "fin.acc", data: new { accountCode = "520302", voucherNumber = "1404-2401" });
+        var booking = await S.ExpectTask(c, Invoice.Accounting, "fin.acc");
+        Assert.Equal(ofogh.Sheba, ShebaOn(await S.TaskPage("fin.acc", booking)));
+        await S.Complete("fin.acc", booking, data: new { accountCode = "520302", voucherNumber = "1404-2401" });
         // what the deputy read masked is kept whole
         var payment = await S.ExpectTask(c, Invoice.Payment, "fin.treasury");
         Assert.Equal(ofogh.Sheba, (await S.TaskPage("fin.treasury", payment))["form"]!["data"]!["sheba"]!.GetValue<string>());
