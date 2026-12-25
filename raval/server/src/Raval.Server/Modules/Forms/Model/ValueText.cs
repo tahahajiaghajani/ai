@@ -117,21 +117,37 @@ public static class ValueText
     }
 
     /// <summary>Text indexed for full-text search: number, title and every non-sensitive value (by the record's version
-    /// and by <paramref name="current"/>).</summary>
+    /// and by <paramref name="current"/>): <see cref="SearchParts"/>.</summary>
     public static string Search(ParsedSchema schema, JsonObject data, string? number, string? title, ParsedSchema? current = null)
     {
         var sb = new StringBuilder();
         if (number is not null) sb.Append(number).Append(' ');
         if (title is not null) sb.Append(title).Append(' ');
-        foreach (var f in schema.Fields)
+        string? last = null;
+        foreach (var (f, t) in SearchParts(schema, data, current))
         {
-            // sensitive values and fields hidden from some people are not searchable (search would reveal them)
-            if (SensitiveDef(f, current) is not null || f.Type is "hidden" || HiddenForSome(f, current)) continue;
-            var t = f.Type == "grid" ? GridText(f, data[f.Key], current?.Field(f.Key)) : Display(f, data[f.Key]);
-            if (t.Length > 0) sb.Append(t).Append(' ');
-            if (f.Type is "select" or "radio" && J.Text(data[f.Key]) is { } raw) sb.Append(raw).Append(' ');
-            if (sb.Length > 100_000) break;
+            // the parts of one field are written together: the text ends after a whole field
+            if (last is not null && last != f.Key && sb.Length > 100_000) break;
+            sb.Append(t).Append(' ');
+            last = f.Key;
         }
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// The values of a record its search text holds, field by field in the order of the schema: a field's text
+    /// (<see cref="Display"/>, a grid's <see cref="GridText"/>) and, for a select or radio, its stored value too. Sensitive
+    /// values and fields hidden from some people — by the record's version or by <paramref name="current"/> — are not
+    /// searchable (search would reveal them), nor are hidden fields: the header search's excerpts read the same.
+    /// </summary>
+    public static IEnumerable<(FieldDef Field, string Text)> SearchParts(ParsedSchema schema, JsonObject data, ParsedSchema? current = null)
+    {
+        foreach (var f in schema.Fields)
+        {
+            if (SensitiveDef(f, current) is not null || f.Type is "hidden" || HiddenForSome(f, current)) continue;
+            var t = f.Type == "grid" ? GridText(f, data[f.Key], current?.Field(f.Key)) : Display(f, data[f.Key]);
+            if (t.Length > 0) yield return (f, t);
+            if (f.Type is "select" or "radio" && J.Text(data[f.Key]) is { } raw) yield return (f, raw);
+        }
     }
 }
