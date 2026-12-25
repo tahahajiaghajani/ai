@@ -66,6 +66,60 @@ public class OneOfSeveralTests
         Assert.Equal(["role", "user"], Model(c).Nodes["Activity_n"].Config["connector"]!["to"]!.AsArray().Select(p => p!["type"]!.GetValue<string>()));
     }
 
+    /// <summary>An answer that names nobody is no answer: the question stands and says so, and nobody the text names is dropped.</summary>
+    [Fact]
+    public async Task An_answer_that_names_nobody_leaves_the_question_standing()
+    {
+        var plan = Plan("خرید", [Approval("s1", "تأیید", Either(Role("رئیس شعبه"), Role("معاون شعبه")))], Amount);
+        var c = await Compile(plan, directory: Bank(), answers: [Answer("actor:s1", "آقای ناشناس")]);
+        Assert.False(c.HasErrors, Describe(c));
+        var question = Assert.Single(c.Questions);
+        Assert.Contains("«آقای ناشناس» هم پیدا نشد", question.Text);
+        Assert.Contains("رئیس شعبه یا معاون شعبه", question.Text);
+        Assert.Contains(c.Issues, i => i.Severity == ComposerIssue.Warning && i.Ref == "s1" && i.Message.Contains("معاون شعبه"));
+    }
+
+    private static PlanStep Late(PlanStep step, string action, PlanActor to) { step.Due = "P2D"; step.Escalation = new PlanEscalation { Action = action, To = to }; return step; }
+
+    /// <summary>«اگر مهلت گذشت به کارمند و مدیر مالی اطلاع داده شود»: each of them hears.</summary>
+    [Fact]
+    public async Task A_late_step_is_told_to_each_of_those_named()
+    {
+        var c = await Compile(Plan("خرید", [Late(Approval("s1", "تأیید", Person("احمدی")), "notify", Either(Initiator(), Role("کارشناس اعتبارات")))], Amount));
+        Clean(c);
+        var levels = Model(c).Nodes["Activity_s1"].Config["escalations"]!.AsArray();
+        Assert.Equal(["initiator", "candidates"], levels.Select(l => l!["to"]!["rule"]!.GetValue<string>()));
+        Assert.All(levels, l => Assert.Equal(("notify", "deadline"), (l!["action"]!.GetValue<string>(), l["on"]!.GetValue<string>())));
+    }
+
+    [Fact]
+    public async Task A_late_step_is_handed_to_whoever_of_those_named_takes_it()
+    {
+        var c = await Compile(Plan("خرید", [Late(Approval("s1", "تأیید", Person("احمدی")), "reassign", Either(Role("کارشناس اعتبارات"), Person("احمدی")))], Amount));
+        Clean(c);
+        var to = Assert.Single(Model(c).Nodes["Activity_s1"].Config["escalations"]!.AsArray())!["to"]!;
+        Assert.Equal(["role", "user"], to["principals"]!.AsArray().Select(p => p!["type"]!.GetValue<string>()));
+        // two rules the engine cannot join: it is asked which, and nobody is lost silently
+        var asked = await Compile(Plan("خرید", [Late(Approval("s1", "تأیید", Person("احمدی")), "reassign", Either(Role("رئیس شعبه"), Role("معاون شعبه")))], Amount), directory: Bank());
+        Assert.Equal("actor:s1.escalation", Assert.Single(asked.Questions).Id);
+        Assert.Contains(asked.Issues, i => i.Severity == ComposerIssue.Warning && i.Message.Contains("معاون شعبه"));
+    }
+
+    /// <summary>Somebody only the case knows (whoever did an earlier step) beside a role: who is not reached is told, not lost.</summary>
+    [Fact]
+    public async Task A_notice_that_cannot_reach_all_of_those_named_says_so()
+    {
+        static PlanStep Tells(params PlanActor[] to) => new() { Id = "n", Name = "اطلاع", Kind = StepKinds.Notify, Notice = new PlanNotice { To = Either(to[0], to[1..]) } };
+        var c = await Compile(Plan("خرید", [Approval("s1", "تأیید", Manager()), Tells(Manager(), Role("کارشناس اعتبارات"))], Amount));
+        Assert.Contains(c.Issues, i => i.Severity == ComposerIssue.Warning && i.Ref == "n" && i.Message.Contains("مدیر آغازکننده") && i.Message.Contains("جدا"));
+        // one nobody was found for is asked about; the answer is theirs alone
+        var plan = Plan("خرید", [Approval("s1", "تأیید", Person("احمدی")), Tells(Role("کارشناس اعتبارات"), Role("دبیرخانهٔ ناشناس"))], Amount);
+        Assert.Equal("actor:n", Assert.Single((await Compile(plan)).Questions).Id);
+        var answered = await Compile(plan, answers: [Answer("actor:n", "user:" + Ahmadi)]);
+        Clean(answered);
+        Assert.Equal(["role", "user"], Model(answered).Nodes["Activity_n"].Config["connector"]!["to"]!.AsArray().Select(p => p!["type"]!.GetValue<string>()));
+    }
+
     private static ComposerPlan Three(string? to, PlanStep? between = null) => Plan("خرید",
         [Approval("s1", "تأیید رئیس", Person("احمدی")), between ?? Task("s2", "بررسی", Person("احمدی")), new PlanStep { Id = "s3", Name = "تأیید مالی", Kind = StepKinds.Approval, Actor = Person("احمدی"), OnReject = "previous", RejectTo = to }], Amount);
 

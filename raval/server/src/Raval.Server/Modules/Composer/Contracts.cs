@@ -86,6 +86,8 @@ public sealed class ActorResolution
     public bool Resolved => Rule is not null;
     public ComposerQuestion? Question { get; init; }
     public IReadOnlyList<ComposerIssue> Issues { get; init; } = [];
+    /// <summary>The person's answer named nobody they may see, in Persian: the words of the plan were resolved instead.</summary>
+    public string? Unanswered { get; init; }
 }
 
 /// <summary>A directory name worth telling the agents about.</summary>

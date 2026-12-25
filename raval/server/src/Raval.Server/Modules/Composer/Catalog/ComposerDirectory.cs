@@ -85,7 +85,7 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
         {
             var issues = _issues.Concat(r.Issues).ToList();
             if (r.Question is { } q && _answerNote is { } note) q.Text = note + " " + q.Text;
-            return new ActorResolution { Rule = r.Rule, Display = r.Display, Question = r.Question, Issues = issues };
+            return new ActorResolution { Rule = r.Rule, Display = r.Display, Question = r.Question, Issues = issues, Unanswered = _answerNote };
         }
 
         // ---------------------------------------------------------------- answers

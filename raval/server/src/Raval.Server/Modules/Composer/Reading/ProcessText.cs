@@ -992,14 +992,27 @@ internal sealed class ProcessText
             if (Iso(n.Value, Tokens[i].Word) is not { } iso) continue;
             var to = i;
             while (to + 1 < Tokens.Count && Tokens[to + 1].Before.Length == 0 && Tokens[to + 1].Word is "کاری" or "اداری" or "ی") to++;
-            var (kind, scope) = Kind(from, to);
+            var (kind, scope) = Among(from) ? (SaidDuration.Value, SaidDuration.Step) : Kind(from, to);
             found.Add(new SaidDuration(iso, kind, scope, from, to));
         }
         return found;
     }
 
+    /// <summary>«نوع دورکاری (نصف روز، یک روز، یک هفته)»: one of several lengths of time in brackets is a choice, no deadline.</summary>
+    private bool Among(int i)
+    {
+        if (!Tokens[i].InParens) return false;
+        var (from, to) = (i, i);
+        while (from > 0 && Tokens[from - 1].InParens && !Tokens[from].Opens) from--;
+        while (to + 1 < Tokens.Count && Tokens[to + 1].InParens && !Tokens[to + 1].Opens) to++;
+        return Enumerable.Range(from, to - from + 1).Count(k => Lexicon.Units.Contains(Tokens[k].Word)) >= 2 && Enumerable.Range(from + 1, to - from).Any(k => Tokens[k].Comma || Tokens[k].Before.Contains('/') || Tokens[k].Word == "یا")
+            && !Enumerable.Range(from, to - from + 1).Any(k => Tokens[k].Word is "مهلت" or "ظرف" or "حداکثر" or "وقت" or "طی");
+    }
+
     private static string? Iso(decimal n, string unit)
     {
+        // («۵ میلیارد … ماه»: no length of time)
+        if (n > 9999) return null;
         var whole = n == Math.Floor(n) ? (int)n : -1;
         if (unit.StartsWith("روز", StringComparison.Ordinal)) return whole > 0 ? $"P{whole}D" : null;
         if (unit.StartsWith("هفته", StringComparison.Ordinal)) return whole > 0 ? $"P{whole}W" : null;
@@ -1014,6 +1027,9 @@ internal sealed class ProcessText
     private static readonly string[][] EachStep = Lexicon.Phrases("هر مرحله", "هر یک از مراحل", "هر کدام از مراحل", "همه مراحل", "همه ی مراحل", "تمام مراحل", "تمامی مراحل", "کلیه مراحل", "هر گام", "هر نفر", "هر کس", "هر کار", "هر کدام", "هر یک", "هریک");
     private static readonly string[][] WholeCase = Lexicon.Phrases("کل فرایند", "کل فراینده", "کل پرونده", "کل درخواست", "کل کار", "کل مراحل", "در مجموع", "مجموعا", "از ابتدا تا انتها", "کل مدت", "سرجمع", "از زمان ثبت تا پایان", "از ثبت تا پایان", "از اغاز تا پایان", "از ابتدا تا پایان", "از شروع تا پایان", "از لحظه ثبت تا پایان", "از اول تا اخر", "از اول تا اخرش", "از ثبت تا", "از زمان ثبت تا", "از اغاز تا", "از شروع تا", "از ابتدا تا", "از لحظه ثبت تا", "سرتاسر", "کل این کار", "کل این فرایند", "کل این روال", "سر جمع", "همه کارها", "همه فرایند", "تمام فرایند", "کل روال", "کل ماجرا", "کل ماجرا", "کل قضیه", "کل داستان", "کل جریان", "کل گردش", "کل گردش کار");
 
+    private static readonly string[][] MustNot = Lexicon.Phrases("نباید"), MustNot3 = Lexicon.Phrases("نباید", "حداکثر", "ظرف"), Past = Lexicon.Phrases("تجاوز", "بیشتر", "فراتر"), Within = Lexicon.Phrases("حداکثر", "ظرف", "مهلت", "طی", "در مدت", "در عرض", "تا");
+    private readonly Dictionary<(int Sentence, string[][] Words), bool> _saidIn = [];
+
     private (string Kind, string Scope) Kind(int from, int to)
     {
         var clause = Clauses[_clause[from]];
@@ -1026,16 +1042,21 @@ internal sealed class ProcessText
                 if (_sentence[j] == s && Starts(j, words) > 0) return true;
             return false;
         }
+        // (asked once of each sentence: one of nothing but lengths of time would be gone through for every one of them)
         bool InSentence(string[][] words)
         {
-            for (var j = 0; j < Tokens.Count; j++)
-                if (_sentence[j] == s && Starts(j, words) > 0) return true;
-            return false;
+            if (_saidIn.TryGetValue((s, words), out var known)) return known;
+            var (first, last) = (from, from);
+            while (first > 0 && _sentence[first - 1] == s) first--;
+            while (last + 1 < Tokens.Count && _sentence[last + 1] == s) last++;
+            var found = false;
+            for (var j = first; j <= last && !found; j++) found = Starts(j, words) > 0;
+            return _saidIn[(s, words)] = found;
         }
         // «از ثبت نامه تا تحویل پاسخ نباید بیش از ده روز کاری بگذرد»: the whole of it
         var whole = Enumerable.Range(Math.Max(0, from - 16), Math.Min(16, from)).Where(j => _sentence[j] == s && Word(j) == "از" && Word(j + 1) is "ثبت" or "زمان" or "لحظه" or "اغاز" or "شروع" or "دریافت" or "وصول" or "اعلام" or "درخواست" or "ارسال" or "ابتدا" or "اول").ToList() is { Count: > 0 } since
             && Enumerable.Range(since[0] + 2, Math.Max(0, from - since[0] - 2)).Any(j => Word(j) == "تا" && !Tokens[j + 1].Number && !IsNumberWord(Word(j + 1)));
-        if (whole && (InSentence(Lexicon.Phrases("نباید", "حداکثر", "ظرف")) || Near(Lexicon.More, 3, 0))) return (SaidDuration.Deadline, SaidDuration.Case);
+        if (whole && (InSentence(MustNot3) || Near(Lexicon.More, 3, 0))) return (SaidDuration.Deadline, SaidDuration.Case);
         if (Word(from - 1) == "تا" && (Word(from - 2) is "های" or "هایی" || Word(from - 2).EndsWith("های", StringComparison.Ordinal))) return (SaidDuration.Value, SaidDuration.Step);
         var scope = InSentence(WholeCase) ? SaidDuration.Case : InSentence(EachStep) ? SaidDuration.Each : SaidDuration.Step;
         if (clause.Key == "due") return (SaidDuration.Deadline, scope);
@@ -1044,12 +1065,12 @@ internal sealed class ProcessText
         if (Near(Lexicon.More, 3, 0) && Enumerable.Range(to + 1, Math.Max(0, Math.Min(Tokens.Count, to + 6) - to - 1)).Any(j => _sentence[j] == s && Lexicon.Negative.Contains(Tokens[j].Word) || Tokens[j].Word is "نمی" or "نبرد")
             && Enumerable.Range(to + 1, Math.Max(0, Math.Min(Tokens.Count, to + 5) - to - 1)).Any(j => Tokens[j].Word is "طول" or "وقت" or "زمان" or "مهلت")) return (SaidDuration.Deadline, scope);
         // «نباید بیش از ۲۰ روز کاری طول بکشد»
-        if (InSentence(Lexicon.Phrases("نباید")) && (Near(Lexicon.More, 3, 0) || Near(Lexicon.Phrases("تجاوز", "بیشتر", "فراتر"), 3, 3))) return (SaidDuration.Deadline, scope);
+        if (InSentence(MustNot) && (Near(Lexicon.More, 3, 0) || Near(Past, 3, 3))) return (SaidDuration.Deadline, scope);
         if (Tokens[to].Word is "روزه" or "ساعته" && to + 2 < Tokens.Count && _sentence[to + 1] == s && Tokens[to + 1].Before.Length == 0 && !clause.IsCondition && Word(to + 1) is not ("را" or "و" or "به" or "از" or "در" or "که" or "با" or "است" or "ای" or "یا" or "هم") && !Lexicon.Finite.Contains(Word(to + 1)) && !Lexicon.JoinedVerb(Word(to + 1)) && !Lexicon.Continuous.Contains(Word(to + 1)) && !Lexicon.Data.Contains(Word(from - 1)) && Word(from - 1) is not ("مرخصی" or "ماموریت" or "دوره" or "سفر")) return (SaidDuration.Deadline, scope);
         if (Near(Lexicon.More, 3, 0) || Near(Lexicon.AtLeast, 2, 2)) return (SaidDuration.Value, scope);
         if (clause.IsCondition) return (Near(Waits, 3, 5) ? SaidDuration.Wait : SaidDuration.Value, scope);
         // «سی روز پس از …»، «۳ روز بعد»، «پس از ۱۰ روز»
-        if (Near(Waits, 3, 2) && !Near(Lexicon.Phrases("حداکثر", "ظرف", "مهلت", "طی", "در مدت", "در عرض", "تا"), 3, 0)) return (SaidDuration.Wait, scope);
+        if (Near(Waits, 3, 2) && !Near(Within, 3, 0)) return (SaidDuration.Wait, scope);
         // «مهلت مدیر اداره پشتیبانی و تدارکات ده روز است»: however long the name between
         if (Near(Deadlines, 3, 2) || !clause.IsCondition && clause.At.Count > 0 && Word(clause.At[^1]) is "است" or "هست" or "باشد" or "باشه" && clause.At.Any(i => i < from && Word(i) is "مهلت" or "فرصت")) return (SaidDuration.Deadline, scope);
         // «(۲ روز کاری)» after a step: working time is a deadline

@@ -438,8 +438,8 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
     {
         const string text = "کارمند درخواست مرخصی را ثبت می‌کند. مدیر مستقیم او تأیید می‌کند.";
         var (_, who) = await app.BankDesigner();
-        async Task<ReadPlan> Read(CatalogSnapshot catalog) =>
-            (await app.WithScope(sp => new ComposerReader(sp.GetRequiredService<IComposerDirectory>(), NullLogger<ComposerReader>.Instance).Read(who, text, [], null, null, catalog)))!;
+        async Task<ReadPlan> Read(CatalogSnapshot catalog, params string[] later) =>
+            (await app.WithScope(sp => new ComposerReader(sp.GetRequiredService<IComposerDirectory>(), NullLogger<ComposerReader>.Instance).Read(who, text, later, null, null, catalog)))!;
 
         var seen = await Snapshot(who);
         var read = await Read(seen);
@@ -447,6 +447,10 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         Assert.Equal("leave-request", form.Existing);
         Assert.Equal(["نوع مرخصی", "از تاریخ", "تا تاریخ", "تعداد روز", "توضیحات"], form.Sections[0].Fields.Select(f => f.Label));
         Assert.False(read.NoStartFields);
+        // one more thing asked for later is added to it (the compiler asks: that form without it, or a new one like it)
+        var more = Assert.Single((await Read(seen, "شماره تماس را هم از کارمند بپرس")).Plan.Forms);
+        Assert.Equal("leave-request", more.Existing);
+        Assert.Equal(["نوع مرخصی", "از تاریخ", "تا تاریخ", "تعداد روز", "توضیحات", "شماره تماس"], more.Sections.SelectMany(s => s.Fields).Select(f => f.Label));
 
         // without that form in what the person may see, the text says nothing of what is entered
         seen.Forms.RemoveAll(f => f.Key == "leave-request");

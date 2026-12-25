@@ -25,6 +25,11 @@ public class ConditionRangesTests
     [InlineData("مبلغ gt ۵۰ میلیون", "مبلغ gt ۲۰۰ میلیون تومان", "Wider")]
     [InlineData("مبلغ gt ۵۰ میلیون تومان و مبلغ lte ۲۰۰ میلیون تومان", "مبلغ gt ۲۰۰ میلیون تومان", "Apart")]
     [InlineData("مبلغ gt ۵۰ میلیون تومان و مبلغ lte ۲۰۰ میلیون تومان", "مبلغ gt ۱۰ میلیون تومان", "Narrower")]
+    // lengths of time in other units, and one without its unit
+    [InlineData("مدت gt یک سال", "مدت gt شش ماه", "Narrower")]
+    [InlineData("مدت gt ۱۲ ماه", "مدت gt یک سال", "Same")]
+    [InlineData("مدت gt ۱ ماه", "مدت lte ۱۰ روز", "Apart")]
+    [InlineData("مدت gt دو هفته", "مدت gt ۱۰", "Wider")]
     [InlineData("نوع eq ملکی", "نوع eq سفته", "Apart")]
     [InlineData("نوع eq ملکی", "نوع neq ملکی", "Apart")]
     [InlineData("نوع eq ملکی", "نوع neq سفته", "Narrower")]

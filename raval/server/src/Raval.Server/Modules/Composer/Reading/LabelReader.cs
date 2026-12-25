@@ -1,4 +1,5 @@
 using Raval.Core.Persian;
+using Raval.Modules.Composer.Compile;
 using Raval.Modules.Composer.Model;
 
 namespace Raval.Modules.Composer.Reading;
@@ -32,6 +33,8 @@ internal static class LabelReader
 
     public static IEnumerable<SaidLabel> Said(ProcessText text, Clause c, List<SaidActor> who)
     {
+        // («فایل پیدا شد یا نه (مهلت: ۴ ساعت کاری)»: the brackets are no part of the question)
+        if (c.At.FindLastIndex(i => !text.Tokens[i].InParens) is > 1 and var last0 && last0 < c.At.Count - 1 && text.Word(c.At[last0]) is "نه" or "خیر" && text.Word(c.At[last0 - 1]) == "یا") c = c.With([.. c.At.Take(last0 + 1)]);
         var at = c.At;
         string W(int k) => k >= 0 && k < at.Count ? text.Tokens[at[k]].Word : "";
         var found = new List<SaidLabel>();
@@ -54,11 +57,21 @@ internal static class LabelReader
             var said1 = at.Skip(gives).TakeWhile(i => !Lexicon.Continuous.Contains(text.Word(i)) && !Lexicon.Finite.Contains(text.Word(i)) && !Lexicon.JoinedVerb(text.Word(i))).ToList();
             if (said1.Count is >= 2 and <= 4 || said1 is [var opinion] && text.Word(opinion) == "نظر") return [new SaidLabel(text.Raw(said1), [], null, false, said1[0], said1[^1])];
         }
+        // «به هر درخواست یک کد پرونده می‌دهد»: what it is given is written down
+        if (c.HasVerb && !at.Any(i => text.Word(i) == "را") && W(close) is "دهد" or "دهند" or "بدهد" or "میده" or "بده" or "میدهد" or "دهیم" && at.FindIndex(i => text.Word(i) == "یک" && text.Word(i + 1) is "کد" or "شماره" or "شناسه" or "امتیاز" or "نمره" or "رتبه") is >= 0 and var one1)
+        {
+            var given1 = at.Skip(one1 + 1).TakeWhile(i => !Lexicon.Continuous.Contains(text.Word(i)) && !Lexicon.Finite.Contains(text.Word(i)) && !Lexicon.JoinedVerb(text.Word(i))).ToList();
+            if (given1.Count is >= 1 and <= 4) return [new SaidLabel(text.Raw(given1), [], null, false, given1[0], given1[^1])];
+        }
         // «خود کارمند مدارک تکمیلی را می‌فرستد»: papers given, to nobody in particular
         sends |= !at.Any(i => text.Word(i) is "به" or "برای" or "نزد") && Enumerable.Range(1, Math.Max(0, at.Count - 1)).FirstOrDefault(k => W(k) == "را", -1) is > 0 and var papers
             && Enumerable.Range(papers + 1, at.Count - papers - 1).Any(k => W(k) is "فرستد" or "میفرستد" or "بفرستد" or "میفرسته" or "بفرسته" or "ارسال" or "اورد" or "بیاورد" or "بیاره")
             && Enumerable.Range(0, papers).LastOrDefault(k => W(k) is "مدارک" or "مدرک" or "مستندات" or "تصویر" or "عکس" or "فایل" or "اسکن", -1) is >= 0 and var paper && papers - paper <= 4;
         var enters = writes || sends || (noun >= 0 && (Lexicon.Enter.Contains(W(noun)) || W(noun) is "ارسال" or "ایجاد" or "تنظیم" or "تهیه" or "درخواست" or "تدوین" or "گزارش" or "حساب" or "محاسبه" )) || !c.HasVerb;
+
+        // «هر شعبه درخواست خود را با تاریخ مراسم، … می‌فرستد»
+        enters |= at.Any(i => text.Word(i) is "بفرستد" or "فرستد" or "میفرستد" or "بفرسته" or "میفرسته" or "بفرستند" or "فرستند") && Enumerable.Range(1, at.Count - 1).FirstOrDefault(k => W(k) == "را", -1) is > 0 and var asked1
+            && Enumerable.Range(Math.Max(0, asked1 - 3), Math.Min(3, asked1)).Any(k => W(k) is "درخواست" or "فرم" or "تقاضا") && at.Skip(asked1 + 1).Any(i => text.Word(i) == "با");
 
         // «سطح خطر را تعیین می‌کند: کم، متوسط یا زیاد»: the choices of what is entered
         if (at.FindIndex(1, i => text.Tokens[i].Colon && !text.Tokens[i].InParens) is > 2 and var colon && enters && Enumerable.Range(0, colon).LastOrDefault(k => W(k) == "را", -1) is > 0 and var before && Choices(text, at.Skip(colon).ToList()) is { Count: >= 2 } said0
@@ -166,6 +179,12 @@ internal static class LabelReader
             if (held.Any(l => Lexicon.Data.Contains(ComposerText.Words(l.Label).FirstOrDefault() ?? ""))) return Distinct(held);
         }
 
+        // «تاریخ شروع، شرح کارهایی که انجام می‌دهد و شماره تماسش را بنویسد»: words about one of a list
+        if (c.HasVerb && Enumerable.Range(2, Math.Max(0, at.Count - 5)).FirstOrDefault(k => W(k) == "که" && W(k - 1) is { Length: > 3 } of1 && of1.EndsWith('ی') && !who.Any(w => at[k - 1] >= w.From && at[k - 1] <= w.To), -1) is > 0 and var aside1
+            && Enumerable.Range(aside1 + 1, at.Count - aside1 - 1).FirstOrDefault(k => Lexicon.Finite.Contains(W(k)) || Lexicon.JoinedVerb(W(k)) || Lexicon.Continuous.Contains(W(k - 1)), -1) is > 0 and var past1 && past1 < at.Count - 3
+            && (W(past1 + 1) == "و" || text.Tokens[at[past1 + 1]].Comma) && at.Skip(past1 + 1).Any(i => text.Word(i) == "را") && at.Take(aside1).Any(i => text.Tokens[i].Comma || text.Word(i) == "و"))
+            return Distinct([.. Said(text, c.With([.. at.Take(aside1), .. at.Skip(past1 + 1)]), who).Select(l => l.To == at[aside1 - 1] || l.Label.EndsWith("هایی", StringComparison.Ordinal) ? l with { Label = l.Label.TrimEnd('ی', '\u200c', ' ') } : l)]);
+
         // «شماره کمدی که وسیله را در آن گذاشته بنویسد»: the information before «که», without its «ی»
         if (c.HasVerb && (writes || noun > 0 && Lexicon.Enter.Contains(W(noun))) && Enumerable.Range(1, at.Count - 1).FirstOrDefault(k => W(k) == "که", -1) is > 0 and var rel && rel < at.Count - 2 && W(rel - 1) is { Length: > 2 } named && named.EndsWith('ی') && named is not ("کسی" or "شخصی" or "فردی" or "نفری" or "صورتی" or "حالتی"))
         {
@@ -263,6 +282,7 @@ internal static class LabelReader
                     && (W(put) == "وارد" || c.At.Count > 0 && who.Count + 1 > 0 && !Lexicon.Jobs.Contains(named0[0]))) { found.AddRange(said); continue; }
                 // («متن را می‌نویسد» names the work, not a piece of information)
                 // («نتیجه را در پروندهٔ پرسنلی درج …»: it is filed, not entered)
+                if (said is [{ Options.Count: >= 2 }]) { found.AddRange(said); continue; }
                 if (said is [{ } filed] && W(r + 1) == "در" && ComposerText.Norm(filed.Label) is "نتیجه" or "گزارش" or "نظر" or "پاسخ" or "مراتب" or "تصمیم") continue;
                 // («پرسش‌نامه را در سایت بارگذاری می‌کند»: it is put there)
                 if (W(r + 1) is "در" or "روی" && W(r + 2) is "سایت" or "وبسایت" or "وب" or "پورتال" or "درگاه" or "تارنما") continue;
@@ -351,12 +371,14 @@ internal static class LabelReader
     }
 
     /// <summary>The information a clause works on («شماره همراه و نام شعبه را از سامانه درمی‌آورد»), for a clause after it that writes it down.</summary>
-    public static List<SaidLabel> Object(ProcessText text, Clause c, List<SaidActor> who)
+    /// <param name="any">Also what no list of words says is information («مشکل کولر»).</param>
+    public static List<SaidLabel> Object(ProcessText text, Clause c, List<SaidActor> who, bool any = false)
     {
         var ra = c.At.FindIndex(i => text.Word(i) == "را" && !text.Tokens[i].InParens);
         if (ra < 1) return [];
         var from = Math.Max(0, who.Select(w => c.At.IndexOf(w.To)).Where(x => x >= 0 && x < ra).DefaultIfEmpty(-1).Max() + 1);
         while (from < ra && (text.Starts(c.At[from], Lexicon.Leads) > 0 || text.Word(c.At[from]) is "باید" or "هم" or "نیز")) from++;
+        if (any) return [.. List(text, c.At.Skip(from).Take(ra - from).ToList()).Where(l => ComposerText.Words(l.Label) is { Length: > 1 } w && !Lexicon.Things.Contains(w[0]))];
         return [.. List(text, c.At.Skip(from).Take(ra - from).ToList()).Where(l => Lexicon.IsData([.. ComposerText.Words(l.Label).Select(Lexicon.Read)]) && ComposerText.Words(l.Label).Length > 1)];
     }
 
@@ -539,6 +561,7 @@ internal static class LabelReader
             parts[^1].Add(i);
         }
         return parts.Where(p => p.Count is > 0 and <= 5).Select(p => text.Raw(p).Trim(' ', '،', ',', '«', '»')).Where(o => o.Length > 0)
-            .Where(o => !ComposerText.Words(o).All(w => TypeWords.Contains(w) || Optional.Contains(w) || Required.Contains(w))).Distinct().ToList();
+            // («یک روز»: a length of time among them)
+            .Where(o => ComposerText.Words(o) is [var many, var of] && (PersianAmount.TryParse(many, out _) || char.IsDigit(many[0])) && Measures.Contains(of) || !ComposerText.Words(o).All(w => TypeWords.Contains(w) || Optional.Contains(w) || Required.Contains(w))).Distinct().ToList();
     }
 }

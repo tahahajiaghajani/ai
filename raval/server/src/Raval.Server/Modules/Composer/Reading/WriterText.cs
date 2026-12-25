@@ -70,6 +70,8 @@ internal sealed class WriterText
         if (_text.Tokens[i].Quoted || Speech.Contains(w)) return null;
         // («می‌خواهم ثبت کنم»: a wish; «فکر می‌کنم»: an opinion)
         if (i > 0 && Telling.Contains(W(i - 1)) || i > 1 && Lexicon.Continuous.Contains(W(i - 1)) && Telling.Contains(W(i - 2))) return null;
+        // («کوتاه می‌نویسم»، «خلاصه می‌گویم»: nothing is written there)
+        if (w is "نویسم" or "مینویسم" or "بنویسم" or "نوشتم" && !Enumerable.Range(Math.Max(0, i - 14), Math.Min(14, i)).Any(j => Same(j, i) && (W(j) == "را" || Lexicon.Data.Contains(W(j))))) return null;
         if (Enumerable.Range(Math.Max(0, i - 6), Math.Min(6, i)).Any(j => Same(j, i) && W(j) is "خواهم" or "خواستم" or "خوام" or "میخواهم" or "میخوام")) return null;
         if (i > 0 && Lexicon.Continuous.Contains(W(i - 1)) && Same(i - 1, i)) return Third(w);
         if (Verbs.TryGetValue(w, out var third)) return third;

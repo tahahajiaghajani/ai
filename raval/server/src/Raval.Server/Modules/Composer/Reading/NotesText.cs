@@ -77,12 +77,16 @@ internal static partial class NotesText
     private static bool Over(string s) => ComposerText.Norm(s) is "تمام" or "پایان" or "تمام شد" or "تمومه" or "تموم" or "پایان کار" or "پایان فرایند" or "خاتمه";
 
     [GeneratedRegex(@"^(?<a>.{3,60}?)\s*[؟?]\s*(?<b>\S.+)$")] private static partial Regex Asked();
+    /// <summary>«فایل پیدا شد؟ بله/خیر»، «… سالم است یا نه (بله/خیر)»: a yes/no.</summary>
+    [GeneratedRegex(@"\s*[؟?]\s*\(?\s*(?:بله|بلی|آره)\s*(?:/|یا|،|-)\s*(?:خیر|نه)(?!\p{L})\s*\)?|(?<=یا\s+(?:نه|خیر))\s*\(\s*(?:بله|بلی)\s*(?:/|یا|،|-)\s*(?:خیر|نه)\s*\)")] private static partial Regex YesNo();
+    /// <summary>«پیدا نشد: به کاربر خبر بده + پایان»: only then.</summary>
+    [GeneratedRegex(@"^(?<a>[^:：|+،؛()]{3,40}?)\s*[:：]\s*(?<b>\S.*)$")] private static partial Regex OnlyThen();
 
     /// <summary>The text in stages, or null when it is not written as notes.</summary>
     public static string? Rewrite(string text, IReadOnlyList<(string Kind, string Name)> names)
     {
         // «فصل [تابستانی - زمستانی]»: choices
-        var plain = Brackets().Replace(text.Replace("\r", ""), m => "(" + Regex.Replace(m.Groups["i"].Value, @"\s+[-–/|]\s+", "، ") + ")");
+        var plain = Brackets().Replace(YesNo().Replace(text.Replace("\r", ""), m => m.Value.TrimStart()[0] is '؟' or '?' ? " یا نه " : ""), m => "(" + Regex.Replace(m.Groups["i"].Value, @"\s+[-–/|]\s+", "، ") + ")");
         List<string> written = [.. plain.Split('\n').Select(l => l.TrimEnd())];
         var lines = Pointed(written);
         var pointed = !ReferenceEquals(lines, written);
@@ -176,6 +180,19 @@ internal static partial class NotesText
                 if (DueOfThose().Match(body) is { Success: true } those && IsDuration(those.Groups["d"].Value.Trim(' ', '.')))
                 {
                     foreach (var x in _made.OfType<Item>().TakeLast(those.Groups["n"].Value == "سه" ? 3 : 2)) x.Due ??= those.Groups["d"].Value.Trim(' ', '.');
+                    continue;
+                }
+                // «کاربر: نام فایل + مسیر فایل + دلیل» over the lines of a flow: whoever starts, and what they enter
+                if (!bullet && !_made.OfType<Item>().Any() && Whose().Match(body) is { Success: true } first0 && IsActor(first0.Groups["a"].Value.Trim()) && IsFields(first0.Groups["r"].Value) && i + 1 < lines.Count && Arrow().IsMatch(lines[i + 1]))
+                {
+                    Emit(new Item { Actor = first0.Groups["a"].Value.Trim(), Fields = [first0.Groups["r"].Value.Trim(' ', '.')], Raw = body });
+                    continue;
+                }
+                // «پیدا نشد: به کاربر خبر بده + پایان»
+                if (OnlyThen().Match(body) is { Success: true } then0 && !Arrow().IsMatch(body) && !IsActor(then0.Groups["a"].Value.Trim()) && ComposerText.Words(then0.Groups["a"].Value) is { Length: >= 2 and <= 6 } said0
+                    && Lexicon.Read(said0[^1]) is "شد" or "نشد" or "بود" or "نبود" or "داشت" or "نداشت" or "کرد" or "نکرد" && (Said(then0.Groups["b"].Value) || Over(then0.Groups["b"].Value)))
+                {
+                    Line($"اگر {then0.Groups["a"].Value.Trim()}، {Regex.Replace(then0.Groups["b"].Value.TrimEnd('.', ' '), @"\s*\+\s*", " و ")}.");
                     continue;
                 }
                 // «بالای 60 ساعت؟ مدیر دو سطح بالاتر هم تأیید کنه»

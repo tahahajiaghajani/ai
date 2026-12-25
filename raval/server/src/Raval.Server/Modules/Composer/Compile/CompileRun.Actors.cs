@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Raval.Core.Persian;
 using Raval.Modules.Bpm.Calendar;
 using Raval.Modules.Composer.Model;
+using Raval.Modules.Composer.Pipeline;
 
 namespace Raval.Modules.Composer.Compile;
 
@@ -64,7 +65,7 @@ internal sealed partial class CompileRun
             (s.Assignment, s.ActorDisplay, s.ActorResolved) = (placed.Rule, placed.Display, true);
             return;
         }
-        var resolution = actor!.Or is { Count: > 0 } && !_answers.ContainsKey("actor:" + s.Id) ? await OneOf(actor, s) : await Resolve(actor, s.Id, s);
+        var resolution = actor!.Or is { Count: > 0 } ? await OneOf(actor, s.Id, s, $"شرح می‌گوید «{s.Name}» با «{{0}}» است. ", "انجام بدهد") : await Resolve(actor, s.Id, s);
         s.Assignment = resolution.Rule?.DeepClone() as JsonObject;
         s.ActorDisplay = resolution.Display is { Length: > 0 } d ? d : PersianText.Clean(actor!.Text);
         s.ActorResolved = resolution.Resolved;
@@ -81,13 +82,25 @@ internal sealed partial class CompileRun
     /// <summary>
     /// «رئیس شعبه یا معاون شعبه»: whoever of them takes the task first — people, groups, units and roles of one unit go in one rule. Rules the
     /// engine cannot join (a role near the initiator, somebody's manager) leave the first of them, and the person is asked which; so is
-    /// one of them nobody was found for.
+    /// one of them nobody was found for. Their answer decides alone; one that names nobody leaves the question standing, saying so.
     /// </summary>
-    private async Task<ActorResolution> OneOf(PlanActor actor, StepInfo s)
+    /// <param name="questionStep">What the question is about: the step, or its escalation.</param>
+    /// <param name="said">What the text says of them, for the question ({0}: their names).</param>
+    private async Task<ActorResolution> OneOf(PlanActor actor, string questionStep, StepInfo s, string said, string does)
     {
+        var note = "";
+        if (_answers.TryGetValue("actor:" + questionStep, out var answer) && answer.Length > 0)
+        {
+            var answered = await Find(Alone(actor), questionStep, s, answer);
+            if (answered is { Resolved: true, Unanswered: null })
+            {
+                foreach (var issue in answered.Issues) Add(issue with { Ref = issue.Ref ?? s.Id });
+                return answered;
+            }
+            note = answered.Unanswered is { } unknown ? unknown + " " : "";
+        }
         var all = new List<(PlanActor Said, ActorResolution Found)>();
-        foreach (var one in actor.Or!.Prepend(Alone(actor)))
-            all.Add((one, await directory.Resolve(who, one, new ResolveContext { StepId = s.Id, Earlier = [.. s.Before.Select(b => b.Ref())], Catalog = catalog }, ct)));
+        foreach (var one in actor.Or!.Prepend(Alone(actor))) all.Add((one, await Find(one, questionStep, s)));
         foreach (var issue in all.SelectMany(x => x.Found.Issues)) Add(issue with { Ref = issue.Ref ?? s.Id });
         string Called((PlanActor Said, ActorResolution Found) x) => x.Found is { Resolved: true, Display.Length: > 0 } ? x.Found.Display! : PersianText.Clean(x.Said.Text);
         var names = string.Join(" یا ", all.Select(Called));
@@ -100,14 +113,18 @@ internal sealed partial class CompileRun
         var missing = all.Where(x => !x.Found.Resolved).Select(x => $"«{PersianText.Clean(x.Said.Text)}»").ToList();
         Ask(new ComposerQuestion
         {
-            Id = "actor:" + s.Id, Kind = "actor", About = s.Id, AllowText = true, Required = found.Count == 0,
-            Text = $"شرح می‌گوید «{s.Name}» با «{names}» است. " + (missing.Count > 0 ? $"{string.Join(" و ", missing)} پیدا نشد؛ چه کسی انجام بدهد؟" : "این‌ها در یک مرحله با هم گذاشته نمی‌شوند؛ کدام انجام بدهد؟"),
+            Id = "actor:" + questionStep, Kind = "actor", About = s.Id, AllowText = true, Required = found.Count == 0,
+            Text = note + string.Format(System.Globalization.CultureInfo.InvariantCulture, said, names) + (missing.Count > 0 ? $"{string.Join(" و ", missing)} پیدا نشد؛ چه کسی {does}؟" : $"این‌ها در یک مرحله با هم گذاشته نمی‌شوند؛ کدام {does}؟"),
             Options = [.. all.SelectMany(x => x.Found.Resolved ? OptionOf(x.Found) is { } o ? [o] : [] : x.Found.Question?.Options ?? []).DistinctBy(o => o.Value).Take(8)],
         });
-        if (found.Count == 0) return new ActorResolution { Display = names, Question = new ComposerQuestion { Id = "actor:" + s.Id, Required = true } };
+        if (found.Count == 0) return new ActorResolution { Display = names, Question = new ComposerQuestion { Id = "actor:" + questionStep, Required = true } };
         Warning($"«{s.Name}» فعلاً به «{Called(found[0])}» سپرده شد؛ شرح {string.Join(" و ", all.Where(x => x != found[0]).Select(x => $"«{Called(x)}»"))} را هم گفته است.", s.Id);
         return new ActorResolution { Rule = found[0].Found.Rule, Display = Called(found[0]) };
     }
+
+    /// <summary>Asks the directory about one of several, telling nothing of it yet.</summary>
+    private Task<ActorResolution> Find(PlanActor one, string questionStep, StepInfo s, string? answer = null) =>
+        directory.Resolve(who, one, new ResolveContext { StepId = questionStep, Answer = answer, Earlier = [.. s.Before.Select(b => b.Ref())], Catalog = catalog }, ct);
 
     private static PlanActor Alone(PlanActor a) => new() { Text = a.Text, Kind = a.Kind, Name = a.Name, Unit = a.Unit, Levels = a.Levels, Pick = a.Pick, Step = a.Step, After = a.After };
 
@@ -257,18 +274,31 @@ internal sealed partial class CompileRun
             return;
         }
         // «به رئیس شعبه یا معاون شعبه خبر داده شود»: to each of them
-        if (actor.Or is { Count: > 0 } others && !_answers.ContainsKey("actor:" + s.Id))
+        if (actor.Or is { Count: > 0 } others)
         {
             var reached = new JsonArray();
+            var people = new List<string>();
             var names = new List<string>();
+            var asked = false;
             foreach (var one in others.Prepend(Alone(actor)))
             {
-                var r = await Resolve(one, s.Id, s);
-                if (r.Rule is null || Recipients(r.Rule, s) is not JsonArray some) continue;
-                foreach (var x in some) if (!reached.Any(y => JsonNode.DeepEquals(x, y))) reached.Add(x?.DeepClone());
-                names.Add(r.Display is { Length: > 0 } called ? called : PersianText.Clean(one.Text));
+                // (an answer is about the one nobody was found for: the others stay)
+                var r = await Each(one, s.Id, s, asked);
+                if (r.Rule is not { } its) { asked = true; continue; }
+                s.ActorDisplay = r.Display is { Length: > 0 } called ? called : PersianText.Clean(one.Text);
+                var to = Recipients(its, s);
+                if (to is JsonArray some) { foreach (var x in some) if (!reached.Any(y => JsonNode.DeepEquals(x, y))) reached.Add(x?.DeepClone()); }
+                else people.Add(to.GetValue<string>());
+                names.Add(s.ActorDisplay);
             }
-            if (reached.Count > 0) { s.NotifyTo = reached; s.ActorDisplay = string.Join(" و ", names); s.ActorResolved = true; return; }
+            // (people only the case knows go in one expression; beside names of the organisation the engine takes no such one)
+            if (reached.Count == 0 && people.Count > 0) s.NotifyTo = people.Count == 1 ? people[0] : "[" + string.Join(", ", people.Select(p => "(" + p + ")")) + "]";
+            else if (reached.Count > 0)
+            {
+                s.NotifyTo = reached;
+                if (people.Count > 0) Warning($"«{s.Name}» در یک پیام به همهٔ این‌ها نمی‌رسد ({string.Join("، ", names)})؛ برای کسی که پیش‌تر کاری در پرونده کرده است مرحلهٔ اطلاع‌رسانی جدا بگذارید.", s.Id);
+            }
+            if (names.Count > 0) { s.ActorDisplay = string.Join(" و ", names); s.ActorResolved = !asked; s.ActorReported = asked; return; }
         }
         var resolution = await Resolve(actor, s.Id, s);
         s.ActorDisplay = resolution.Display is { Length: > 0 } d ? d : PersianText.Clean(actor.Text);
@@ -283,6 +313,17 @@ internal sealed partial class CompileRun
         }
         s.ActorResolved = true;
         s.NotifyTo = Recipients(rule, s);
+    }
+
+    /// <summary>One of several who are told: by its own words; when nobody is found for them, by the person's answer, else it is asked about
+    /// (once for all of them: one question, one answer).</summary>
+    private async Task<ActorResolution> Each(PlanActor one, string questionStep, StepInfo s, bool asked)
+    {
+        var r = await Find(one, questionStep, s);
+        if (!r.Resolved && !asked) return await Resolve(one, questionStep, s);
+        foreach (var issue in r.Issues) Add(issue with { Ref = issue.Ref ?? s.Id });
+        if (!r.Resolved) Warning($"«{PersianText.Clean(one.Text)}» برای «{s.Name}» پیدا نشد و خبری به او نمی‌رسد.", s.Id);
+        return r;
     }
 
     private JsonNode Recipients(JsonObject rule, StepInfo s)
@@ -401,9 +442,26 @@ internal sealed partial class CompileRun
                 continue;
             }
             level["action"] = action;
+            // «به مدیر مالی و معاون شعبه خبر داده شود»: a level for each of them; handed over, whoever of them takes it
+            if (action == "notify" && e.To is { Or.Count: > 0 })
+            {
+                var levels = new JsonArray();
+                var asked = false;
+                foreach (var one in e.To.Or.Prepend(Alone(e.To)))
+                {
+                    var r = await Each(one, s.Id + ".escalation", s, asked);
+                    if (r.Rule is not { } its) { asked = true; continue; }
+                    var next = level.DeepClone().AsObject();
+                    next["to"] = its.DeepClone();
+                    levels.Add(next);
+                }
+                if (levels.Count == 0) Warning($"«{PlanParser.Said(e.To)}» برای پیگیری «{s.Name}» پیدا نشد؛ به مدیر انجام‌دهنده می‌رسد.", s.Id);
+                s.Escalations = levels.Count > 0 ? levels : [level];
+                continue;
+            }
             if (!IsSystemActor(e.To))
             {
-                var resolution = await Resolve(e.To!, s.Id + ".escalation", s);
+                var resolution = e.To!.Or is { Count: > 0 } ? await OneOf(e.To, s.Id + ".escalation", s, $"شرح می‌گوید اگر «{s.Name}» دیر شد به «{{0}}» سپرده شود. ", "کار را بگیرد") : await Resolve(e.To, s.Id + ".escalation", s);
                 if (resolution.Rule is { } to && Rule(to) == "sameAs" && s.Before.All(b => !b.Person || b.NodeId != (to["nodeId"] is JsonValue nv && nv.TryGetValue<string>(out var nid) ? nid : null)))
                     Warning($"پیگیری «{s.Name}» به انجام‌دهندهٔ مرحله‌ای سپرده شده که پیش از آن انجام نمی‌شود؛ به مدیر انجام‌دهنده می‌رسد.", s.Id);
                 else if (resolution.Rule is { } to2) level["to"] = to2.DeepClone();

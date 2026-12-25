@@ -30,7 +30,7 @@ public sealed class ProcessDrafts(IComposerCatalog catalog, IComposerDirectory d
         var name = string.IsNullOrWhiteSpace(request.Name) ? null : request.Name.Trim();
         var snapshot = await catalog.Load(who, request.WorkspaceId ?? Guid.Empty, ct);
         var notes = new List<string>();
-        var read = await reader.Read(who, text, [], name, null, snapshot, ct);
+        var read = await reader.Read(who, text, [], name, null, snapshot, ct: ct);
         var usedAi = false;
         ComposerPlan? plan = null;
         if (read is not { Sure: true })

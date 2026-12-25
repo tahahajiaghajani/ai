@@ -141,6 +141,10 @@ internal static class ConditionReader
             var field = found.Count > 0 && before.All(i => Noise.Contains(text.Word(i))) ? found[^1].Field : LabelFor(text, before, after, labels, money);
             // «مرخصی‌های بیش از یک هفته» where «تعداد روز» was entered: in what it is counted in
             if (field is null && !money) (field, value) = Counted(text, labels, value);
+            // «… بیشتر از یک ماه باشد …، اگر بیشتر از ۱۰ روز باشد …»: the length of time just compared, or the only one entered
+            if (field is null && !money && before.All(i => Noise.Contains(text.Word(i))) && TimeMeasure.Of(value) is not null)
+                field = (c.IsCondition ? text.Clauses.Where(x => x.IsCondition && x.Index < c.Index && x.Index >= c.Index - 8 && x.Part == c.Part) : []).Reverse().SelectMany(x => Comparisons(text, x, labels, said)).FirstOrDefault(x => x.Field is { Length: > 0 } && TimeMeasure.Of(x.Value) is not null)?.Field
+                    ?? (labels.Where(l => ComposerText.Words(l.Label) is ["مدت", ..] or ["طول", ..]).ToList() is [var lasts] ? lasts.Label : null);
             found.Add(new PlanCondition { Text = said, Field = field ?? Phrase(text, before), Op = op, Value = value });
             past = to;
             k = Math.Max(k, to - 1);

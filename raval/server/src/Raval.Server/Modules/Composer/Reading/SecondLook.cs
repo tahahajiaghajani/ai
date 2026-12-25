@@ -22,8 +22,6 @@ internal static class SecondLook
         var text = reading.Text;
         var steps = PlanParser.Flatten(read.Plan.Steps).ToList();
         var conditions = TextEvidence.Conditions(steps).ToList();
-        // (what the person said later changes what the description says)
-        var settled = reading.Changes.Count == 0;
         string Said(Clause c) => text.Raw(c.At);
         // a clause of the description that says something of the work
         var clauses = text.Clauses.Where(c => c is { Part: 0, Headed: false } && c.At.Count > 0 && !reading.SaysNothing(c)).ToList();
@@ -83,11 +81,16 @@ internal static class SecondLook
             // («یک میلیون تومان», not «یک میلیون را»: in «بین ۵۰ تا ۲۰۰ میلیون تومان» the first has no scale)
             return best is { } b ? (b.Value, Enumerable.Range(from, Math.Min(c.At.Count, to + 2) - from).Any(j => Money.Contains(text.Word(c.At[j]))), to) : null;
         }
-        if (!settled) yield break;
 
         // ------------------------------------------------------------- words that change how the work goes
         foreach (var c in clauses)
         {
+            // (what the person said later changes what the description says there)
+            if (reading.Changed(c)) continue;
+            // «… البته وقتی کارپردازان کالا را تحویل دادند»: somebody who is in no step
+            if (c is { IsTime: true, IsCondition: false } && reading.Who(c).Where(w => w.Actor.Kind is not (ActorKinds.Initiator or ActorKinds.SameAs or ActorKinds.System)).ToList() is { Count: > 0 } named && !named.Any(w => read.Steps.Any(s => s.Step.Actor is { } a && ReadingPlanner.Alike(a, w.Actor) || s.Step.Notice?.To is { } t && ReadingPlanner.Alike(t, w.Actor)))) { yield return Said(c); continue; }
+            // «… و بقیه را معاون شعبه»: another way of a decision
+            if (!c.IsCondition && !c.Otherwise && c.At.Count > 2 && c.At.FindIndex(i => text.Word(i) is "بقیه" or "مابقی" or "سایرین") is >= 0 and <= 2 and var rest && text.Word(c.At[Math.Min(rest + 1, c.At.Count - 1)]) is "را" or "هم" or "با" && !steps.Any(s => s.OnlyIf is not null || s.Branches.Count > 0)) { yield return Said(c); continue; }
             // «هم‌زمان …»
             if (c.At.Any(i => text.Starts(i, Lexicon.Together) > 0 && text.Word(i) is not "با") && steps.All(s => s.Kind != StepKinds.Parallel)) { yield return Said(c); continue; }
             // «در غیر این صورت …»: another way, or what is done past a refusal

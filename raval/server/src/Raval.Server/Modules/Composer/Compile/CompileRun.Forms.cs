@@ -350,6 +350,8 @@ internal sealed partial class CompileRun
             f.ReusedFromKey = known.Key;
             return f;
         }
+        // («مدت قرارداد» compared with «شش ماه»: whoever enters it is told what it is counted in)
+        if (help.Length == 0 && type is "number" or "integer" && !(ComposerText.Words(label) is ["تعداد" or "میزان" or "مدت", var of, ..] && TimeMeasure.Of(of) is not null) && TimeUnit(label, null, []) is { } unit) help = "به " + unit;
         var built = FormAi.Field(label, type, pf.Key, false, options, help.Length > 0 ? help : null, _keys);
         DistinctOptionValues(built);
         Range(built, pf, label, form);

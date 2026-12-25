@@ -33,7 +33,10 @@ internal sealed class FakeDirectory : IComposerDirectory
     public Task<ActorResolution> Resolve(UserContext who, PlanActor actor, ResolveContext context, CancellationToken ct = default)
     {
         Calls.Add((actor, context));
-        return Task.FromResult(Decide(actor, context));
+        var r = Decide(actor, context);
+        // (the real one says when the person's answer named nobody)
+        return Task.FromResult(context.Answer is { Length: > 0 } answer && !answer.StartsWith("user:", StringComparison.Ordinal)
+            ? new ActorResolution { Rule = r.Rule, Display = r.Display, Question = r.Question, Issues = r.Issues, Unanswered = $"«{answer}» هم پیدا نشد." } : r);
     }
 
     private ActorResolution Decide(PlanActor actor, ResolveContext context)

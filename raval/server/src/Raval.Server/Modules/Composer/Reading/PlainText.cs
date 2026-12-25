@@ -44,7 +44,7 @@ internal static partial class PlainText
     [GeneratedRegex(@"(?<=^|[\s:؛;.،])(?<n>[0-9۰-۹]{1,2})\s?[-–.)ـ]\s*(?=\p{L})", RegexOptions.Multiline)] private static partial Regex Item();
 
     /// <summary>«و و و و …»: a word that is only repeated says no more than once, and the rules go over what opens a sentence word by word.</summary>
-    [GeneratedRegex(@"(?<!\p{L})(?<w>\p{L}+)(?:[\s\u200c]+\k<w>(?!\p{L})){3,}")] private static partial Regex OnlyRepeated();
+    [GeneratedRegex(@"(?<!\p{L})(?<w>(?!(?:هزار|میلیون|میلیارد)(?!\p{L}))\p{L}+)(?:[\s\u200c]+\k<w>(?!\p{L})){3,}")] private static partial Regex OnlyRepeated();
 
     /// <summary>A list numbered from one inside a line, a line for each.</summary>
     private static string Listed(string text)
@@ -62,6 +62,32 @@ internal static partial class PlainText
             made.Add(line[from..].Trim());
         }
         return string.Join('\n', made);
+    }
+
+    /// <summary>«میکند»، «نمیشود»: a verb joined to its «می» in writing (spoken forms — «میکنه» — are known as they are).</summary>
+    [GeneratedRegex(@"(?<!\p{L})(?<m>ن?می|بر\u200c?ن?می|باز\u200c?ن?می|در\u200c?ن?می)(?=(?:کن(?:د|ند|یم|ید|م)|کرد(?:ند|یم)?|ش(?:ود|وند|ویم)|شد(?:ند)?|ده(?:د|ند|یم|ید|م)|داد(?:ند|یم)?|گیر(?:د|ند|یم)|گرفت(?:ند)?|رس(?:د|ند|یم)|رو(?:د|ند|یم)|رفت(?:ند)?|یاب(?:د|ند)|گرد(?:د|ند)|گردان(?:د|ند)|دار(?:د|ند)|خواه(?:د|ند|یم|م)|توان(?:د|ند|یم)|زن(?:د|ند|یم)|آی(?:د|ند)|ساز(?:د|ند)|نویس(?:د|ند|یم)|فرست(?:د|ند|یم)|پرداز(?:د|ند)|پذیر(?:د|ند)|گذار(?:د|ند|یم)|خر(?:د|ند|یم)|فروش(?:د|ند)|بند(?:د|ند)|بین(?:د|ند)|گوی(?:د|ند)|پرس(?:د|ند|یم)|آور(?:د|ند|یم)|خوان(?:د|ند)|دان(?:د|ند|یم)|مان(?:د|ند)|کش(?:د|ند)|بر(?:د|ند|یم)|سپار(?:د|ند|یم)|شمار(?:د|ند)|شمر(?:د|ند)|رسان(?:د|ند)|سنج(?:د|ند)|انداز(?:د|ند)|نمای(?:د|ند)|باش(?:د|ند)|انجام(?:د|ند)|افت(?:د|ند))(?!\p{L}))")] private static partial Regex Joined();
+
+    /// <summary>
+    /// The letters the rules are written in: the Arabic keyboard's yeh, kaf and digits as Persian ones, the shapes a PDF or an old program leaves
+    /// («ﻻ») as letters, a no-break space as a space, the marks of direction gone, Word's hidden hyphen as the half-space it stands for, and
+    /// «میکند» with its half-space. The person's own text stays as they wrote it.
+    /// </summary>
+    public static string Letters(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        foreach (var ch in text)
+            switch (ch)
+            {
+                case '\u064A' or '\u0649': sb.Append('ی'); break;
+                case '\u0643': sb.Append('ک'); break;
+                case >= '\u0660' and <= '\u0669': sb.Append((char)('۰' + (ch - '\u0660'))); break;
+                case '\u00A0' or '\u202F' or (>= '\u2000' and <= '\u200A') or '\u3000': sb.Append(' '); break;
+                case '\u200E' or '\u200F' or '\u061C' or '\uFEFF' or (>= '\u202A' and <= '\u202E') or (>= '\u2066' and <= '\u2069'): break;
+                case '\u00AC' or '\u00AD': sb.Append('\u200c'); break;
+                case >= '\uFB50' and <= '\uFDFB' or >= '\uFE70' and <= '\uFEFC': sb.Append(Letters(ch.ToString().Normalize(NormalizationForm.FormKC))); break;
+                default: sb.Append(ch); break;
+            }
+        return Joined().Replace(sb.ToString(), "${m}\u200c");
     }
 
     /// <summary>The plain text, and whether something was understood that is to be looked at; null when nothing was to be made plain.</summary>

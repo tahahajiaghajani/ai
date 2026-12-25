@@ -21,6 +21,8 @@ public sealed class ReadPlan
     public List<string> Done { get; init; } = [];
     /// <summary>The text says nothing about what whoever starts enters.</summary>
     public bool NoStartFields { get; init; }
+    /// <summary>Of what was proposed for the start, the labels that still stand there.</summary>
+    public List<string> Proposed { get; init; } = [];
     /// <summary>The ids of the steps by where the text says them, for the next reading: an instruction changes no step's id.</summary>
     public Dictionary<string, string> StepIds { get; init; } = [];
     /// <summary>How well the plan fits the text (<see cref="TextEvidence.Score"/>).</summary>
@@ -37,8 +39,9 @@ public interface IComposerReader
 {
     /// <summary>The plan the text gives, or null when it cannot be read well enough: the model (or, without one, the
     /// sentences) then makes it. <paramref name="ids"/>: the step ids of the earlier reading. <paramref name="catalog"/>: what the
-    /// person may see of the organisation's forms: one the text names is proposed as it is.</summary>
-    Task<ReadPlan?> Read(UserContext who, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids, CatalogSnapshot catalog, CancellationToken ct = default);
+    /// person may see of the organisation's forms: one the text names is proposed as it is. <paramref name="proposed"/>: the fields proposed for
+    /// the start of a description that names none.</summary>
+    Task<ReadPlan?> Read(UserContext who, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids, CatalogSnapshot catalog, IReadOnlyList<PlanField>? proposed = null, CancellationToken ct = default);
 
     /// <summary>Takes out of a model's plan what the text does not say (a deadline, an amount, a notification, a person nobody
     /// named), and says what the plan still lacks.</summary>
@@ -53,12 +56,12 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
     private Task<IReadOnlyList<DirectoryHint>> Names(UserContext who, string description, IReadOnlyList<string> instructions, CancellationToken ct) =>
         directory.Names(who, description + "\n" + string.Join("\n", instructions), ct);
 
-    private static ProcessReading Reading(IReadOnlyList<DirectoryHint> names, string description, IReadOnlyList<string> instructions) =>
-        new(description, instructions, names.Select(n => (n.Kind, n.Name)));
+    private static ProcessReading Reading(IReadOnlyList<DirectoryHint> names, string description, IReadOnlyList<string> instructions, IReadOnlyList<PlanField>? proposed = null) =>
+        new(description, instructions, names.Select(n => (n.Kind, n.Name)), proposed?.Select(f => new SaidLabel(f.Label, f.Options, f.Lookup, !f.Required, -1, -1)).ToList());
 
-    public async Task<ReadPlan?> Read(UserContext who, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids, CatalogSnapshot catalog, CancellationToken ct = default)
+    public async Task<ReadPlan?> Read(UserContext who, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids, CatalogSnapshot catalog, IReadOnlyList<PlanField>? proposed = null, CancellationToken ct = default)
     {
-        try { return Read(await Names(who, description, instructions, ct), description, instructions, name, ids, catalog); }
+        try { return Read(await Names(who, description, instructions, ct), description, instructions, name, ids, catalog, proposed ?? []); }
         catch (Exception e) when (Stumbled(e)) { return null; }
     }
 
@@ -72,9 +75,9 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
         return true;
     }
 
-    private static ReadPlan? Read(IReadOnlyList<DirectoryHint> names, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids, CatalogSnapshot catalog)
+    private static ReadPlan? Read(IReadOnlyList<DirectoryHint> names, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids, CatalogSnapshot catalog, IReadOnlyList<PlanField> proposed)
     {
-        var reading = Reading(names, description, instructions);
+        var reading = Reading(names, description, instructions, proposed);
         if (ReadingPlanner.Make(reading, ids) is not { } read) return null;
         var plan = read.Plan;
         if (!string.IsNullOrWhiteSpace(name)) plan.Name = name.Trim();
@@ -83,8 +86,13 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
         plan.Forms = ReadingForms.Make(read, reading, added);
         var starts = reading.Passages.FirstOrDefault(p => p.Act == Act.Start);
         var start = starts?.Labels.Select(l => l.Label).ToList() ?? [];
-        // «کارمند درخواست مرخصی را ثبت می‌کند»: the organisation has that form
-        var known = start.Count == 0 && KnownForms.AtStart(plan, catalog, starts is null ? "" : Said(reading, starts));
+        // what was proposed stands as it was proposed
+        var standing = proposed.Where(f => start.Contains(f.Label)).ToList();
+        foreach (var section in plan.Forms.Where(f => f.Role == FormRoles.Case).SelectMany(f => f.Sections))
+            for (var i = 0; i < section.Fields.Count; i++)
+                if (section.Fields[i] is { Step: null or "start" } field && standing.Find(f => f.Label == field.Label) is { } as0) section.Fields[i] = as0;
+        // «کارمند درخواست مرخصی را ثبت می‌کند»: the organisation has that form (what a later instruction asks for besides is added to it)
+        var known = proposed.Count == 0 && (starts is null || !starts.Labels.Any(l => l.From >= 0 && reading.Text.PartOf(l.From) == 0)) && KnownForms.AtStart(plan, catalog, starts is null ? "" : Said(reading, starts));
         if (known)
         {
             // (what the text does not name is not asked of a form that has no place for it)
@@ -108,7 +116,7 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
             read.Notes.Add($"شرح نمی‌گوید اگر {string.Join(" یا ", silent.Take(MaxQuoted))} رد شود چه شود؛ پرونده پایان می‌یابد. اگر باید برای اصلاح برگردد، بگویید.");
         return new ReadPlan
         {
-            Plan = plan, Notes = [.. read.Notes], Unread = unread, Doubts = [.. read.Doubts], StepIds = read.Ids, Fit = evidence.Score(plan, start), NoStartFields = start.Count == 0 && !known,
+            Plan = plan, Notes = [.. read.Notes], Unread = unread, Doubts = [.. read.Doubts], StepIds = read.Ids, Fit = evidence.Score(plan, start), NoStartFields = start.Count == 0 && !known, Proposed = [.. standing.Select(f => f.Label)],
             UnreadInstructions = [.. reading.Changes.Where(c => c.Kind == SaidChange.Unread).Select(c => c.Said).Distinct()],
             Done = [.. reading.Changes.Select(c => Told(c, read)).OfType<string>().Distinct()],
         };
@@ -134,9 +142,10 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
     {
         var evidence = new TextEvidence(reading);
         var dropped = Drop(plan, evidence);
-        var start = plan.Forms.SelectMany(f => f.Sections).SelectMany(s => s.Fields).Where(f => f.Step is null or "start").Select(f => f.Label).ToList();
-        // (its forms come later: what the start form will hold is not missed)
-        var missing = evidence.Missing(plan, plan.Forms.Count > 0 ? start : reading.Passages.FirstOrDefault(p => p.Act == Act.Start)?.Labels.Select(l => l.Label) ?? []);
+        // (its forms come later: what the start form will hold is neither missed nor counted against it)
+        var start = plan.Forms.Count > 0 ? plan.Forms.SelectMany(f => f.Sections).SelectMany(s => s.Fields).Where(f => f.Step is null or "start").Select(f => f.Label).ToList()
+            : reading.Passages.FirstOrDefault(p => p.Act == Act.Start)?.Labels.Select(l => l.Label).ToList() ?? [];
+        var missing = evidence.Missing(plan, start);
         return new HeldPlan(dropped, Quoted(missing.Select(m => m.Words)), evidence.Score(plan, start));
     }
 

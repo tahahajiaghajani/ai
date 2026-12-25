@@ -130,6 +130,12 @@ public sealed class ComposerState
     public bool FromText { get; set; }
     /// <summary>The description says nothing about what whoever starts enters: the forms stage proposes something.</summary>
     public bool NoStartFields { get; set; }
+    /// <summary>What was proposed where the description leaves something open (a name, what whoever starts enters): it is read with the later
+    /// instructions as if it had been said, so that they take fields of it away or add to it, and the model is not asked for it again.</summary>
+    public ProposedStart? Proposed { get; set; }
+    /// <summary>The model made one of the parts in <see cref="Draft"/>, and what is to be told of them if that plan is kept.</summary>
+    public bool PartsByModel { get; set; }
+    public List<string> PartNotes { get; set; } = [];
     /// <summary>The model was asked about the description and the rules' plan fitted it better: it is not asked again for later
     /// instructions the rules can follow.</summary>
     public bool Weighed { get; set; }
@@ -153,6 +159,15 @@ public sealed class ComposerState
     {
         if (!Notes.Contains(text)) Notes.Add(text);
     }
+}
+
+/// <summary>A name for the process and the fields of its start form that the text does not say.</summary>
+public sealed class ProposedStart
+{
+    public string? Name { get; set; }
+    public List<PlanField> Fields { get; set; } = [];
+    /// <summary>The model proposed them (else «شرح درخواست» alone stands there).</summary>
+    public bool ByModel { get; set; }
 }
 
 /// <summary>One agent call of a repair round: which agent, and the Persian issues (or, in the review's round, the critic's

@@ -40,7 +40,9 @@ internal static class ConditionRanges
         if (Field(a) is not { } f || Field(b) is not { } g || !PlanParser.SameLabel(f, g)) return ConditionRelation.Unknown;
         // an amount said without its currency is in the other's
         var toman = Tomans(a) ?? Tomans(b) ?? false;
-        if (Range(a, Tomans(a) ?? toman) is { } x && Range(b, Tomans(b) ?? toman) is { } y)
+        // («بیشتر از یک سال» lets through less than «بیشتر از شش ماه»; one said without its unit is in the other's)
+        var unit = Time(a) ?? Time(b);
+        if (Range(a, Tomans(a) ?? toman, unit) is { } x && Range(b, Tomans(b) ?? toman, unit) is { } y)
             return x == y ? ConditionRelation.Same : x.And(y) is var both && both.Empty ? ConditionRelation.Apart : both == x ? ConditionRelation.Narrower : both == y ? ConditionRelation.Wider : ConditionRelation.Across;
         if (Choices(a) is { } m && Choices(b) is { } n)
         {
@@ -71,13 +73,17 @@ internal static class ConditionRanges
         return null;
     }
 
-    private static Span? Range(PlanCondition c, bool toman)
+    /// <summary>The unit of time a condition names.</summary>
+    private static string? Time(PlanCondition c) => (c.All.Count > 0 ? c.All : [c]).Select(x => TimeMeasure.Of(x.Value)).FirstOrDefault(u => u is not null);
+
+    private static Span? Range(PlanCondition c, bool toman, string? unit)
     {
         var all = new Span(decimal.MinValue, true, decimal.MaxValue, true);
         foreach (var x in c.All.Count > 0 ? c.All : [c])
         {
             if (x.Value is not { } v || !PersianAmount.TryParse(v, out var n)) return null;
             var value = toman ? n.Value * 10 : n.Value;
+            if (unit is not null) value *= TimeMeasure.Minutes(TimeMeasure.Of(v) ?? Time(c) ?? unit);
             Span? part = x.Op switch
             {
                 ConditionOps.Gt => new(value, false, decimal.MaxValue, true), ConditionOps.Gte => new(value, true, decimal.MaxValue, true),

@@ -505,8 +505,8 @@ public static class Answers
 public sealed class SwitchedReader(ComposerReader inner, ComposerTestApp app) : IComposerReader
 {
     public Task<ReadPlan?> Read(UserContext who, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids,
-        CatalogSnapshot catalog, CancellationToken ct = default) =>
-        app.Rules ? inner.Read(who, description, instructions, name, ids, catalog, ct) : Task.FromResult<ReadPlan?>(null);
+        CatalogSnapshot catalog, IReadOnlyList<PlanField>? proposed = null, CancellationToken ct = default) =>
+        app.Rules ? inner.Read(who, description, instructions, name, ids, catalog, proposed, ct) : Task.FromResult<ReadPlan?>(null);
 
     public Task<HeldPlan> Hold(UserContext who, ComposerPlan plan, string description, IReadOnlyList<string> instructions, CancellationToken ct = default) =>
         inner.Hold(who, plan, description, instructions, ct);

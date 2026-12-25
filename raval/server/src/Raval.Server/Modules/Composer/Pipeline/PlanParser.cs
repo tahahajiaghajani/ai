@@ -1133,17 +1133,23 @@ public static partial class PlanParser
         return found;
     }
 
+    /// <summary>The one field of a start nobody said anything of.</summary>
+    public const string Subject = "شرح درخواست";
+
     /// <summary>What whoever starts enters when the text does not say: the proposed fields, none of them required, and
-    /// «شرح درخواست», which is.</summary>
-    public static void StartFields(ComposerPlan plan, List<PlanField> proposed)
+    /// «شرح درخواست», which is. Returned as they stand on the form.</summary>
+    public static List<PlanField> StartFields(ComposerPlan plan, List<PlanField> proposed)
     {
+        var added = new List<PlanField>();
         var form = plan.Forms.FirstOrDefault(f => f.Role == FormRoles.Case);
         if (form is null) plan.Forms.Insert(0, form = new PlanForm { Ref = "case", Title = CaseTitle(plan) });
         var section = form.Sections.FirstOrDefault(s => s.Title == Reading.ReadingForms.StartSection);
         if (section is null) form.Sections.Insert(0, section = new PlanSection { Title = Reading.ReadingForms.StartSection });
-        foreach (var f in proposed) if (FindField(plan, f.Label) is null) section.Fields.Add(f);
-        const string subject = "شرح درخواست";
-        if (FindField(plan, subject) is null) section.Fields.Add(new PlanField { Label = subject, Type = "textarea", Required = true, Step = "start" });
+        foreach (var f in proposed.Append(new PlanField { Label = Subject, Type = "textarea", Required = true, Step = "start" }))
+            if (FindField(plan, f.Label) is not { } there) { section.Fields.Add(f); added.Add(f); }
+            else if (f.Label == Subject) added.Add(there);
+        // (as they stand on the form)
+        return [.. form.Sections.SelectMany(s => s.Fields).Where(added.Contains)];
     }
 
     // ================================================================== review
