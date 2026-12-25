@@ -186,7 +186,10 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
     `record.comment_deleted`) and told to watchers in the digest («پیوست تازه»/«پیوستی برداشته شد», the comment line
     with «(n پیوست)»); automation rules do not react to them (no create/update/status event, and a dry run skips them).
 - **Links** (`forms.record_links`): relates to / blocks / is blocked by / duplicates / parent–child between records
-  of any forms; the other end is shown only when readable (otherwise «رکورد محرمانه» without title or number).
+  of any forms; the other end is shown only when readable (otherwise «رکورد محرمانه» without title or number). A link
+  is added or taken away by whoever may edit the record as its page allows (`RecordSecurity.CanEdit`, the links tab's
+  `canEdit`: on a process case's record ManageLists as well, and never the person an open step of the case is about —
+  `step_subject`, MODULES.md §2) and read the other end.
 - **Activity stream** on the record page: history, comments, links, automation runs and process steps of the
   record's case, merged by time, filterable.
 - **Acceptance:** a watcher gets one notification for three quick edits; a mention of an outsider is refused; a link to

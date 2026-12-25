@@ -267,6 +267,38 @@ public class StepSubjectTests(TestApp app) : IClassFixture<TestApp>
         Assert.NotNull(await Deleted(finding));
     }
 
+    /// <summary>
+    /// The person an open step of a case is about neither links its record nor takes a link of it away — the links tab
+    /// offers it as the record page offers an edit (on a case's record list design as well, never to that person), and
+    /// refuses with why. A case not about them they link; once the step is done, theirs too.
+    /// </summary>
+    [DbFact]
+    public async Task ThePersonAStepIsAboutNeitherLinksTheCasesRecordNorTakesItsLinksAway()
+    {
+        var w = await Make("sslnk");
+        var c = await Start(w, w.StaffId, "sslnk-1");
+        var other = await Start(w, w.ColleagueId, "sslnk-2");
+        var url = $"/api/forms/{w.Form}/records/{c.Record}";
+        var link = (await Ok(w.Admin.PostAsJsonAsync(url + "/links", new { kind = "relates", targetId = other.Record })))["id"]!.GetValue<Guid>();
+        Task<long> Links() => app.Database.Db.Scalar<long>(
+            "select count(*) from forms.record_links where (from_id = @r or to_id = @r) and removed_at is null", new { r = c.Record });
+
+        Assert.False((await w.Staff.GetJson(url + "/links"))["canEdit"]!.GetValue<bool>());
+        await Refused(w.Staff.DeleteAsync($"{url}/links/{link}"), "a link taken away");
+        await Refused(w.Staff.PostAsJsonAsync(url + "/links", new { kind = "blocks", targetId = other.Record }), "a link added");
+        Assert.Equal(1, await Links());
+        var otherUrl = $"/api/forms/{w.Form}/records/{other.Record}";
+        Assert.True((await w.Staff.GetJson(otherUrl + "/links"))["canEdit"]!.GetValue<bool>());
+        var third = await Start(w, w.ColleagueId, "sslnk-3");
+        await Ok(w.Staff.PostAsJsonAsync(otherUrl + "/links", new { kind = "duplicates", targetId = third.Record }));
+
+        await CompleteHandover(w, c);
+        Assert.True((await w.Staff.GetJson(url + "/links"))["canEdit"]!.GetValue<bool>());
+        await Ok(w.Staff.DeleteAsync($"{url}/links/{link}"));
+        await Ok(w.Staff.PostAsJsonAsync(url + "/links", new { kind = "blocks", targetId = third.Record }));
+        Assert.Equal(1, await Links());
+    }
+
     [DbFact]
     public async Task ThePersonAStepIsAboutDeliversNoMessageOrSignalToTheirCase()
     {
