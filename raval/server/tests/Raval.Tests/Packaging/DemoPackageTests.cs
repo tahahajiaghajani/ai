@@ -45,10 +45,15 @@ public class DemoPackageTests
             await using var c = new NpgsqlConnection(database);
             await c.ExecuteAsync(sql, args);
         }
-        async Task<HashSet<string>> DemoDatabases()
+        // the temporary databases of this installation's runs: those made for its account, which nothing else on the server
+        // uses, and the one its package names — what other runs on the server have going at the moment is theirs
+        async Task<List<string>> DemoDatabases(string? reported = null)
         {
             await using var c = new NpgsqlConnection(Server);
-            return [.. await c.QueryAsync<string>("select datname from pg_database where datname like 'raval\\_demo\\_%'")];
+            return [.. await c.QueryAsync<string>("""
+                select d.datname from pg_database d join pg_roles r on r.oid = d.datdba
+                where d.datname like 'raval\_demo\_%' and r.rolname = @role or d.datname = @reported
+                """, new { role, reported })];
         }
         try
         {
@@ -62,7 +67,6 @@ public class DemoPackageTests
             var keyId = MasterKeyEscrow.KeyIdOf(options.Security.MasterKey);
             await Exec("insert into core.settings (key, value) values ('live_marker', '{}'::jsonb)");
             var audited = await Scalar<long>("select count(*) from core.audit_log");
-            var demoDatabases = await DemoDatabases();
 
             // the demo on a database of its own, into <data>/demo, never over another file
             Assert.Equal(0, await Cli.Run("demo-package", ["--data-dir", dataDir, .. pgBin]));
@@ -83,7 +87,7 @@ public class DemoPackageTests
             Assert.Equal(1, await Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
             Assert.Equal(0, await Scalar<long>("select count(*) from iam.users where username = 'dev.ghasemi'"));
             Assert.Equal(audited, await Scalar<long>("select count(*) from core.audit_log"));
-            Assert.Equal(demoDatabases, await DemoDatabases());
+            Assert.Empty(await DemoDatabases(m.Database));
             Assert.False(Directory.Exists(options.TempDir) && Directory.EnumerateDirectories(options.TempDir, "demo-package-*").Any());
 
             // restored as the next start restores it: the demo, without the history of its making
@@ -144,7 +148,9 @@ public class DemoPackageTests
             NpgsqlConnection.ClearAllPools();
             await using var c = new NpgsqlConnection(Server);
             await c.OpenAsync();
-            foreach (var name in await c.QueryAsync<string>("select datname from pg_database where datname = @dbName or starts_with(datname, @p)", new { dbName, p = dbName + "__" }))
+            // a temporary database a failed run left is this installation's account's: dropped before the account is
+            foreach (var name in (await c.QueryAsync<string>("select datname from pg_database where datname = @dbName or starts_with(datname, @p)",
+                         new { dbName, p = dbName + "__" })).Concat(await DemoDatabases()))
                 await c.ExecuteAsync($"drop database if exists \"{name}\" with (force)");
             await c.ExecuteAsync($"drop role if exists {role}");
             try { Directory.Delete(dataDir, true); } catch { }
