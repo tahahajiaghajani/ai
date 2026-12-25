@@ -989,7 +989,9 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   `data.attachments`) are attached as the `notify_delivery` policy allows (see «Scheduled delivery by email», §5).
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
   blobs mirror, retention from `BackupSettings`; its manifest and `core.backups.key_id` name the master key the dump's
-  stored secrets need, never the key), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
+  stored secrets need, never the key; a backup that would leave under 2 GB free on its folder's disk — the dump taken as
+  large as the last one and the files the mirror lacks — writes nothing and fails with the reason, told as
+  `backup.failed`, naming a folder an earlier version kept in the settings as no longer used), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
   encrypted with a passphrase — PBKDF2-HMAC-SHA512 600 000, AES-256-GCM, `MasterKeyEscrow` — taken and tested by a
   system administrator in the browser, never by an API token, the file downloaded and never stored, audited
   `system.key_exported` / `system.key_escrow_verified` / `system.key_escrow_refused`, security officers told

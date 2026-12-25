@@ -37,7 +37,7 @@ public static class BackupFolderConfig
     }
 
     /// <summary>Whether the earlier value names the folder in use (as a path, without touching it).</summary>
-    private static bool Same(string earlier, string folder)
+    internal static bool Same(string earlier, string folder)
     {
         try
         {

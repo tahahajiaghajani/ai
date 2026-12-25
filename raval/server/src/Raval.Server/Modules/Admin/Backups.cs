@@ -7,6 +7,7 @@ using Raval.Core.Access;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Hosting;
 using Raval.Core.Http;
 using Raval.Core.Jobs;
 using Raval.Core.Modules;
@@ -79,6 +80,7 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         var sw = Stopwatch.StartNew();
         try
         {
+            await EnsureRoom(folder, ct);
             await Dump(partial, ct);
             File.Move(partial, path, overwrite: true);
             var size = new FileInfo(path).Length;
@@ -152,26 +154,70 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         }
     }
 
-    /// <summary>Copies files the mirror does not have yet (content-addressed: a file never changes once written).</summary>
-    private (int Copied, long Bytes, int Total) MirrorBlobs(string target, CancellationToken ct)
+    /// <summary>What a backup leaves free on its folder's disk at least: under 2 GB the health page calls a disk critical, and
+    /// the backups folder is in the data folder unless raval.json says otherwise — on the disk of the attachments, and often
+    /// of the database.</summary>
+    internal const long MinFreeLeft = 2L << 30;
+
+    /// <summary>The free and total bytes of the disk a folder is on, or null (<see cref="HealthRules.Volume"/>).</summary>
+    internal Func<string, (long Free, long Total)?> VolumeOf { get; set; } = HealthRules.Volume;
+
+    /// <summary>
+    /// Refuses, before anything is written, a backup that would leave less than <see cref="MinFreeLeft"/> free on its folder's
+    /// disk: the dump (taken as large as the last one) and the attachment files the mirror lacks. An install upgraded from a
+    /// version that kept its backups folder in the settings (on another disk, often) writes them in raval.json's folder — the
+    /// data folder's by default — and its first backup copies every attachment there; the refusal names the folder no longer
+    /// used. A disk whose room cannot be read is not checked.
+    /// </summary>
+    private async Task EnsureRoom(string folder, CancellationToken ct)
+    {
+        if (VolumeOf(folder) is not { } volume) return;
+        var lastDump = await db.Scalar<long?>("""
+            select size_bytes from core.backups where status = 'ok' and kind in ('manual', 'scheduled') and size_bytes is not null
+            order by started_at desc limit 1
+            """, ct: ct) ?? 0;
+        var needed = lastDump + Store(Path.Combine(folder, "blobs"), ct).Where(f => f.Lacking).Sum(f => f.Length);
+        if (volume.Free - needed >= MinFreeLeft) return;
+        static string Gb(long bytes) =>
+            PersianText.ToPersianDigits((Math.Max(0, bytes) / 1073741824.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture));
+        var earlier = await BackupFolderConfig.Earlier(db, ct);
+        throw new InvalidOperationException(
+            $"فضای دیسک پوشهٔ پشتیبان ({folder}) کافی نیست: پشتیبان و رونوشت پیوست‌ها حدود {Gb(needed)} گیگابایت می‌گیرد و {Gb(volume.Free)} گیگابایت آزاد است "
+            + $"و روال کمتر از {Gb(MinFreeLeft)} گیگابایت آزاد روی آن دیسک باقی نمی‌گذارد؛ چیزی نوشته نشد. "
+            + (earlier is not null && !BackupFolderConfig.Same(earlier, folder)
+                ? $"پوشهٔ «{earlier}» که در تنظیمات نسخهٔ پیشین مانده دیگر به کار نمی‌رود: اگر پشتیبان‌ها باید آن‌جا باشند، آن را در paths.backups در raval.json بنویسید و سرویس را دوباره راه‌اندازی کنید."
+                : "پوشهٔ paths.backups در raval.json را روی دیسکی با فضای کافی بگذارید و سرویس را دوباره راه‌اندازی کنید، یا روی این دیسک جا باز کنید."));
+    }
+
+    /// <summary>The attachment store's files with where the mirror keeps each, and whether it lacks it (content-addressed: a
+    /// file never changes once written, so one of the same length is the same).</summary>
+    private IEnumerable<(string From, string To, long Length, bool Lacking)> Store(string target, CancellationToken ct)
     {
         var source = options.BlobsDir;
-        if (!Directory.Exists(source)) return (0, 0, 0);
-        int copied = 0, total = 0;
-        long bytes = 0;
+        if (!Directory.Exists(source)) yield break;
         foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
         {
             ct.ThrowIfCancellationRequested();
+            var dest = Path.Combine(target, Path.GetRelativePath(source, file));
+            var length = new FileInfo(file).Length;
+            yield return (file, dest, length, !(File.Exists(dest) && new FileInfo(dest).Length == length));
+        }
+    }
+
+    /// <summary>Copies files the mirror does not have yet.</summary>
+    private (int Copied, long Bytes, int Total) MirrorBlobs(string target, CancellationToken ct)
+    {
+        int copied = 0, total = 0;
+        long bytes = 0;
+        foreach (var (from, dest, length, lacking) in Store(target, ct))
+        {
             total++;
-            var rel = Path.GetRelativePath(source, file);
-            var dest = Path.Combine(target, rel);
-            var info = new FileInfo(file);
-            if (File.Exists(dest) && new FileInfo(dest).Length == info.Length) continue;
+            if (!lacking) continue;
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-            File.Copy(file, dest + ".partial", overwrite: true);
+            File.Copy(from, dest + ".partial", overwrite: true);
             File.Move(dest + ".partial", dest, overwrite: true);
             copied++;
-            bytes += info.Length;
+            bytes += length;
         }
         return (copied, bytes, total);
     }
