@@ -498,7 +498,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   record has, its record with it; one already started leaves its record the form's own number. Records saved outside a
   process keep the form's own sequence, past the numbers its cases took. That highest number is read, under the form's
   lock, from an index of the numbers' heads and trailing sequences (`forms.number_head`/`forms.number_seq`, one entry),
-  not from every record of the form.
+  not from every record of the form — except after a head that ends in a digit (a prefix such as «R2» without yearly
+  numbering), which the index does not hold as a head: those numbers are read from the form's records, as before.
 - **AI:** generate a process from a Persian description (LLM → simplified JSON model → validated → BPMN XML
   with DI auto-layout, never auto-published), suggest the next assignee, summarise a case's history for the
   task page (only the case data the requester may read, never a sensitive field). A case's data is read through the
