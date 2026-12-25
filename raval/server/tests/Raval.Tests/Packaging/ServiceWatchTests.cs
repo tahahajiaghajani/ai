@@ -57,6 +57,112 @@ public class ServiceWatchTests
         Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, t.AddSeconds(1)));
     }
 
+    /// <summary>
+    /// The smoke test's crashes back to back (CI, 2026-12-25): Windows' recovery restarted RavalDB after 15 s, then 60 s,
+    /// and each run lasted a few seconds — between two looks — so the looks saw it stopped from one crash on and, at the
+    /// fourth, Raval started it a second after the crash, with Windows' 60 s restart still queued (and `raval service stop`
+    /// about to hold it). RavalDB's newest event in the Application log is its latest sign of life: the grace counts from it.
+    /// </summary>
+    [Fact]
+    public void A_run_between_two_looks_starts_the_grace_again_from_its_newest_event()
+    {
+        var w = new ServiceWatch();
+        Assert.Equal(Verdict.Watch, w.Next(Look.Running, stopping: false, T0));
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, T0.AddSeconds(10))); // a crash; the runs after it fall between looks
+        var crash = T0.AddSeconds(10) + Grace + TimeSpan.FromSeconds(1); // another crash, the moment before this look
+        var look = crash.AddSeconds(1);
+        // by the looks alone: stopped longer than the grace
+        Assert.Equal(Verdict.Start, w.Next(Look.Stopped, stopping: false, look));
+        // but RavalDB wrote its crash to the Application log a second ago: it ran after it was seen stopped
+        Assert.True(w.SeenAlive(crash, look));
+        Assert.Equal(crash, w.StoppedSince);
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, look.AddSeconds(10)));
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, crash + Grace - TimeSpan.FromSeconds(1)));
+        // Windows' restart never came: the same event is no news, and the watch starts it
+        Assert.Equal(Verdict.Start, w.Next(Look.Stopped, stopping: false, crash + Grace));
+        Assert.False(w.SeenAlive(crash, crash + Grace));
+        Assert.Equal(crash, w.StoppedSince);
+    }
+
+    [Fact]
+    public void Only_events_after_the_stop_and_after_the_watchs_own_try_are_signs_of_life()
+    {
+        var w = new ServiceWatch();
+        Assert.False(w.SeenAlive(T0, T0)); // never seen stopped: nothing to move
+        Assert.Null(w.StoppedSince);
+        w.Next(Look.Stopped, stopping: false, T0);
+        Assert.False(w.SeenAlive(T0.AddMilliseconds(-200), T0 + Grace)); // the crash it wrote just before it stopped
+        Assert.False(w.SeenAlive(T0, T0 + Grace));
+        Assert.Equal(T0, w.StoppedSince);
+        // the watch's own try started RavalDB, which wrote events and ended again: they are that run's, not Windows'
+        var t = T0 + Grace;
+        Assert.Equal(Verdict.Start, w.Next(Look.Stopped, stopping: false, t));
+        w.Started(StartOutcome.Failed, t.AddSeconds(6));
+        Assert.False(w.SeenAlive(t.AddSeconds(5), t.AddSeconds(16)));
+        Assert.Equal(Verdict.Start, w.Next(Look.Stopped, stopping: false, t.AddSeconds(16)));
+        // an event after that try is another start's (Windows' recovery): the grace runs again from it
+        Assert.True(w.SeenAlive(t.AddSeconds(20), t.AddSeconds(26)));
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, t.AddSeconds(36)));
+        // a sign of life longer ago than the grace: stopped long enough since then, the watch starts it now
+        var v = new ServiceWatch();
+        v.Next(Look.Stopped, stopping: false, T0);
+        Assert.False(v.SeenAlive(T0.AddSeconds(5), T0.AddSeconds(5) + Grace));
+        Assert.Equal(T0.AddSeconds(5), v.StoppedSince);
+        Assert.Equal(Verdict.Start, v.Next(Look.Stopped, stopping: false, T0.AddSeconds(5) + Grace));
+        // an event dated after the look (the clock was set back): the stop is now at the latest
+        var u = new ServiceWatch();
+        u.Next(Look.Stopped, stopping: false, T0);
+        Assert.True(u.SeenAlive(T0 + Grace + TimeSpan.FromSeconds(5), T0 + Grace));
+        Assert.Equal(T0 + Grace, u.StoppedSince);
+    }
+
+    [Fact]
+    public void Raval_that_may_not_start_its_database_service_does_not_end_while_Windows_restarts_it()
+    {
+        var w = new ServiceWatch();
+        w.Next(Look.Stopped, stopping: false, T0);
+        Assert.Equal(Verdict.Start, w.Next(Look.Stopped, stopping: false, T0 + Grace));
+        w.Started(StartOutcome.Denied, T0 + Grace);
+        // Windows' recovery started RavalDB meanwhile, between two looks, and PostgreSQL ended again
+        var crash = T0 + Grace + TimeSpan.FromSeconds(30);
+        Assert.Equal(Verdict.EndAsFailed, w.Next(Look.Stopped, stopping: false, crash.AddSeconds(1)));
+        Assert.True(w.SeenAlive(crash, crash.AddSeconds(1)));
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, crash.AddSeconds(11)));
+        Assert.Equal(Verdict.EndAsFailed, w.Next(Look.Stopped, stopping: false, crash + Grace));
+        Assert.False(w.SeenAlive(crash, crash + Grace));
+    }
+
+    [Fact]
+    public void The_event_query_names_the_source_in_whichever_quotes_it_does_not_hold()
+    {
+        Assert.Equal("*[System[Provider[@Name='RavalDB']]]", EventQuery("RavalDB"));
+        Assert.Equal("*[System[Provider[@Name=\"Raval's DB\"]]]", EventQuery("Raval's DB"));
+        Assert.Null(EventQuery("Raval's \"DB\""));
+    }
+
+    /// <summary>On Windows: RavalDB's writer and the watch's reader agree — an event written as RavalDB writes its own is
+    /// read back as the source's newest, in UTC — and a source that never wrote has none.</summary>
+    [WindowsFact]
+    public void The_watch_reads_the_newest_event_RavalDB_wrote_to_the_Application_log()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var source = $"RavalTest-{Guid.NewGuid():N}";
+        Assert.Null(WinEventLog.Newest(source));
+        var before = DateTime.UtcNow;
+        // no cluster folder: no db-service.log, only the event (an unregistered source writes to the Application log)
+        using (var log = DbServiceLog.Open(source, Path.Combine(Path.GetTempPath(), $"raval-no-cluster-{Guid.NewGuid():N}")))
+            log.Info("a sign of life of a test, written the way RavalDB writes its own", eventLog: true);
+        DateTime? seen = null;
+        for (var i = 0; i < 50 && seen is null; i++)
+        {
+            seen = WinEventLog.Newest(source);
+            if (seen is null) Thread.Sleep(200); // the event log service takes the event in shortly after
+        }
+        Assert.NotNull(seen);
+        Assert.Equal(DateTimeKind.Utc, seen.Value.Kind);
+        Assert.InRange(seen.Value, before.AddSeconds(-2), DateTime.UtcNow.AddSeconds(2));
+    }
+
     [Fact]
     public void A_cancelled_try_is_no_failure()
     {
@@ -131,5 +237,14 @@ public class ServiceWatchTests
         // the owner and group before the DACL are kept as they are
         Assert.StartsWith("O:SYG:SYD:", ServiceSddl.WithStart("O:SYG:SYD:(A;;LC;;;IU)", sid));
         Assert.Throws<FormatException>(() => ServiceSddl.WithStart("O:SYG:SY", sid));
+    }
+}
+
+/// <summary>A fact that runs on Windows only (it reads or writes what only Windows has).</summary>
+public sealed class WindowsFactAttribute : FactAttribute
+{
+    public WindowsFactAttribute()
+    {
+        if (!OperatingSystem.IsWindows()) Skip = "Windows only";
     }
 }

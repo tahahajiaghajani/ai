@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics.Eventing.Reader;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.ServiceProcess;
@@ -458,6 +459,17 @@ internal static class WinEventLog
         {
             log.Warn($"event log source {source} not registered ({e.Message}): its events show without their text formatting");
         }
+    }
+
+    /// <summary>When <paramref name="source"/> last wrote to the Application log (UTC), or null when it has no event there
+    /// (or a name no query can hold); throws when the log cannot be read. The log is read from its newest event back:
+    /// a source that wrote lately is found at once, one that never did costs a reading of the whole log.</summary>
+    public static DateTime? Newest(string source)
+    {
+        if (ServiceWatch.EventQuery(source) is not { } query) return null;
+        using var reader = new EventLogReader(new EventLogQuery("Application", PathType.LogName, query) { ReverseDirection = true });
+        using var newest = reader.ReadEvent();
+        return newest?.TimeCreated?.ToUniversalTime();
     }
 
     public static void Remove(string source, InstallLog log)
