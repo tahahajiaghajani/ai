@@ -5,7 +5,7 @@
 // starts again — the page waits on a full-screen state meanwhile and sends everyone to the sign-in page. Both are for a
 // system administrator who manages backups, in a session of their own.
 import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Card, Descriptions, Form, Input, Modal, Progress, Result, Space, Spin, Typography, Upload } from "antd";
+import { Alert, Button, Card, Descriptions, Form, Input, Modal, Progress, Result, Space, Spin, Typography, Upload, theme } from "antd";
 import { CloudDownloadOutlined, CloudUploadOutlined, DownloadOutlined, InboxOutlined, UploadOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api, apiError, errorMessage, networkError } from "@/app/api";
@@ -342,6 +342,7 @@ export async function checkRestore(id: string): Promise<RestoreCheck> {
 
 /** «در حال بازگردانی…» over the whole page until the server is back: then the sign-in page, or the error of a failed one. */
 export function RestoringScreen({ restoring, onBack }: { restoring: Restoring; onBack: () => void }) {
+  const { token } = theme.useToken();
   const [phase, setPhase] = useState<"stopping" | "down" | "failed">("stopping");
   const [error, setError] = useState("");
   useEffect(() => {
@@ -372,7 +373,7 @@ export function RestoringScreen({ restoring, onBack }: { restoring: Restoring; o
   }, [restoring.id]);
   return (
     <div role="dialog" aria-modal="true" aria-label="در حال بازگردانی"
-      style={{ position: "fixed", inset: 0, zIndex: 2000, background: "#fff", display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
+      style={{ position: "fixed", inset: 0, zIndex: 2000, background: token.colorBgContainer, display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
       {phase === "failed" ? (
         <Result status="error" title="بازگردانی انجام نشد" subTitle={<><div>{error}</div><div className="muted">پایگاه دادهٔ پیشین سر جای خود ماند.</div></>}
           extra={<Button type="primary" onClick={onBack}>بازگشت</Button>} />

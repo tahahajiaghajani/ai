@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Select, Tag } from "antd";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
+import { PersonAvatar } from "@/components/PersonAvatar";
 
 export interface Principal {
   type: "user" | "group" | "org_unit" | "role" | "everyone";
@@ -12,6 +13,18 @@ export interface Principal {
 
 export const PRINCIPAL_LABEL: Record<string, string> = { user: "کاربر", group: "گروه", org_unit: "واحد", role: "سمت", everyone: "همه" };
 const COLORS: Record<string, string> = { user: "blue", group: "purple", org_unit: "green", role: "orange", everyone: "default" };
+
+/** A principal as the picker shows it: its kind, (in the list, a person's avatar), its name and what tells it apart. */
+function optionLabel(o: Principal, avatar = false) {
+  return (
+    <span style={avatar ? { display: "inline-flex", alignItems: "center" } : undefined}>
+      <Tag color={COLORS[o.type]} style={{ marginInlineEnd: 6 }}>{PRINCIPAL_LABEL[o.type]}</Tag>
+      {avatar && o.type === "user" && <PersonAvatar name={o.name} size={20} style={{ marginInlineEnd: 6, fontSize: 10 }} />}
+      {o.name}
+      {o.detail && <span className="muted" style={{ marginInlineStart: 6, fontSize: 12 }}>{o.detail}</span>}
+    </span>
+  );
+}
 
 const key = (p: Principal) => `${p.type}:${p.id ?? ""}`;
 
@@ -46,16 +59,12 @@ export function PrincipalPicker({ value, onChange, types = ["user", "group", "or
         onChange?.(multiple ? (v as string[]).map(pick) : v ? pick(v) : null);
       }}
       allowClear
-      options={options.map((o) => ({
-        value: key(o),
-        label: (
-          <span>
-            <Tag color={COLORS[o.type]} style={{ marginInlineEnd: 6 }}>{PRINCIPAL_LABEL[o.type]}</Tag>
-            {o.name}
-            {o.detail && <span className="muted" style={{ marginInlineStart: 6, fontSize: 12 }}>{o.detail}</span>}
-          </span>
-        ),
-      }))}
+      options={options.map((o) => ({ value: key(o), label: optionLabel(o) }))}
+      // in the list a person has their avatar beside the name, as everywhere else; a chosen one stays a tag and a name
+      optionRender={(option) => {
+        const o = options.find((p) => key(p) === option.value);
+        return o ? optionLabel(o, true) : option.label;
+      }}
     />
   );
 }

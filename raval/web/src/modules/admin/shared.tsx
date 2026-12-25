@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Alert, Button, Card, Form, Input, Modal, Space, Spin, Tag, Tooltip, TreeSelect, Typography, message, type FormInstance } from "antd";
+import { Alert, Button, Card, Form, Input, Modal, Space, Spin, Tag, Tooltip, TreeSelect, Typography, message, theme, type FormInstance } from "antd";
 import { CopyOutlined, DownloadOutlined, SaveOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
@@ -52,7 +52,8 @@ export function ErrorAlert({ error }: { error: unknown }) {
 export const When = ({ value, time = true }: { value?: string | null; time?: boolean }) =>
   value ? (
     <Tooltip title={formatJalali(value, true)}>
-      <span>{time ? relativeTime(value) : formatJalali(value)}</span>
+      {/* «۳۸ دقیقه پیش» or a date is one piece: a narrow column breaks it into lines otherwise */}
+      <span style={{ whiteSpace: "nowrap" }}>{time ? relativeTime(value) : formatJalali(value)}</span>
     </Tooltip>
   ) : (
     <span className="muted">—</span>
@@ -75,8 +76,9 @@ export function bytes(n?: number | null): string {
 }
 
 export function JsonView({ value }: { value: unknown }) {
+  const { token } = theme.useToken();
   return (
-    <pre className="ltr" style={{ background: "#f7f7f9", padding: 8, borderRadius: 6, fontSize: 12, maxHeight: 360, overflow: "auto", margin: 0 }}>
+    <pre className="ltr" style={{ background: token.colorFillTertiary, padding: 8, borderRadius: token.borderRadiusSM, fontSize: 12, maxHeight: 360, overflow: "auto", margin: 0 }}>
       {JSON.stringify(value, null, 2)}
     </pre>
   );

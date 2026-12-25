@@ -1,6 +1,6 @@
 // Small editors of the properties panel. Inputs commit on blur (one undo step per edit, not per key).
 import { useEffect, useState, type ReactNode } from "react";
-import { Alert, Button, Checkbox, Col, Form, Input, InputNumber, Row, Select, Switch, Tooltip } from "antd";
+import { Alert, Button, Checkbox, Col, Form, Input, InputNumber, Row, Select, Switch, Tooltip, theme } from "antd";
 import { DeleteOutlined, PlusOutlined, QuestionCircleOutlined } from "@ant-design/icons";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import type { ConnectionRef } from "../api";
@@ -37,6 +37,7 @@ export function LazyInput({ value, onCommit, placeholder, ltr, textarea, rows = 
 }
 
 export function Field({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
+  const { token } = theme.useToken();
   return (
     <Form.Item
       label={
@@ -44,7 +45,7 @@ export function Field({ label, help, children }: { label: string; help?: string;
           {label}
           {help && (
             <Tooltip title={help}>
-              <QuestionCircleOutlined style={{ marginInlineStart: 4, color: "#999" }} />
+              <QuestionCircleOutlined style={{ marginInlineStart: 4, color: token.colorTextTertiary }} />
             </Tooltip>
           )}
         </span>

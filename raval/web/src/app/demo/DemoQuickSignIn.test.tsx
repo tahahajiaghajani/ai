@@ -2,6 +2,7 @@
 // answers 404); on, the demo accounts as cards — each person once, in the server's order, with tags of the workspaces they
 // show up in and filter chips above them —, and one click signs in.
 // Run: npx vitest run src/app/demo
+import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DemoQuickSignIn } from "./DemoQuickSignIn";
 import type { DemoAccount, DemoInfo } from "./demo";
@@ -26,8 +27,12 @@ const demo: DemoInfo = {
 const cards = (root: ParentNode, name?: string) =>
   [...root.querySelectorAll<HTMLButtonElement>("button.demo-account")].filter((b) => !name || b.textContent?.includes(name));
 const names = (root: ParentNode) => cards(root).map((b) => b.querySelector(".demo-account-name")!.textContent);
-const chips = (root: ParentNode) => [...root.querySelectorAll<HTMLElement>(".demo-workspace-chips .ant-tag-checkable")];
+const chips = (root: ParentNode) => [...root.querySelectorAll<HTMLElement>(".demo-workspace-chips [role=radio]")];
 const chip = (root: ParentNode, text: string) => chips(root).find((c) => c.textContent === text)!;
+/** A key pressed on an element, inside act. */
+const press = (el: HTMLElement, key: string) => act(async () => {
+  el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+});
 const tags = (card: Element) => [...card.querySelectorAll(".demo-workspace-tags .ant-tag")].map((t) => t.textContent);
 
 describe("the quick sign-in of demo mode", () => {
@@ -59,9 +64,11 @@ describe("the quick sign-in of demo mode", () => {
 
     // everyone once, as the server ordered them; no groups
     expect(names(page.div)).toEqual(["کامران رستگار", "مدیر سامانه", "سارا امینی", "رضا کریمی", "زهرا موسوی"]);
-    // the only group is the chips', named
-    expect([...page.div.querySelectorAll("[role=group]")].map((g) => g.getAttribute("aria-label"))).toEqual(["فضای کاری"]);
-    expect(page.div.querySelector('[role=group][aria-label="فضای کاری"] .demo-workspace-chips')).not.toBeNull();
+    // the only group is the chips', a radio group named «فضای کاری»
+    expect([...page.div.querySelectorAll("[role=group], [role=radiogroup]")].map((g) => `${g.getAttribute("role")}: ${g.getAttribute("aria-label")}`))
+      .toEqual(["radiogroup: فضای کاری"]);
+    expect(page.div.querySelector('[role=radiogroup][aria-label="فضای کاری"].demo-workspace-chips')).not.toBeNull();
+    expect(page.div.querySelector("[role=checkbox]")).toBeNull();
     const hr = cards(page.div, "رضا کریمی")[0];
     expect(hr.textContent).toContain("رئیس امور کارکنان");
     expect(hr.textContent).toContain("ادارهٔ امور کارکنان");
@@ -75,17 +82,33 @@ describe("the quick sign-in of demo mode", () => {
     expect(colour(hr, "منابع انسانی")).toBe(colour(cards(page.div, "کامران رستگار")[0], "منابع انسانی"));
     expect(colour(hr, "منابع انسانی")).not.toBe(colour(hr, "اسناد"));
 
-    // the chips: «همه» and the workspaces in the order the list brings them; one narrows the list, chosen again it lets go
+    // the chips: «همه» and the workspaces in the order the list brings them, one chosen at a time; one narrows the list,
+    // chosen again it stays, «همه» lets go
     expect(chips(page.div).map((c) => c.textContent)).toEqual(["همه", "منابع انسانی", "مدیریت پروژه", "اسناد"]);
     expect(chip(page.div, "همه").getAttribute("aria-checked")).toBe("true");
     await click(chip(page.div, "مدیریت پروژه"));
     expect(names(page.div)).toEqual(["کامران رستگار", "زهرا موسوی"]);
-    expect(chip(page.div, "همه").getAttribute("aria-checked")).toBe("false");
+    expect(chips(page.div).map((c) => c.getAttribute("aria-checked"))).toEqual(["false", "false", "true", "false"]);
     await click(chip(page.div, "اسناد"));
     expect(names(page.div)).toEqual(["رضا کریمی"]);
     await click(chip(page.div, "اسناد"));
+    expect(names(page.div)).toEqual(["رضا کریمی"]);
+    expect(chip(page.div, "اسناد").getAttribute("aria-checked")).toBe("true");
+    await click(chip(page.div, "همه"));
     expect(names(page.div)).toHaveLength(5);
     expect(chip(page.div, "همه").getAttribute("aria-checked")).toBe("true");
+
+    // from the keyboard: one tab stop, the chosen chip; Space on the chosen «همه» keeps it, ArrowLeft goes on to the next
+    // chip (right to left) and Space chooses it
+    expect(chips(page.div).filter((c) => c.tabIndex === 0)).toEqual([chip(page.div, "همه")]);
+    await act(async () => chip(page.div, "همه").focus());
+    await press(chip(page.div, "همه"), " ");
+    expect(chip(page.div, "همه").getAttribute("aria-checked")).toBe("true");
+    expect(names(page.div)).toHaveLength(5);
+    await press(chip(page.div, "همه"), "ArrowLeft");
+    expect(document.activeElement).toBe(chip(page.div, "منابع انسانی"));
+    await press(chip(page.div, "منابع انسانی"), " ");
+    expect(names(page.div)).toEqual(["کامران رستگار", "رضا کریمی"]);
     await click(chip(page.div, "مدیریت پروژه"));
 
     await click(cards(page.div, "زهرا موسوی")[0]);

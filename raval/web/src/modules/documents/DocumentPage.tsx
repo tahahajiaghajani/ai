@@ -1,7 +1,7 @@
 // A document: preview (PDF/image/text in the browser, extracted text otherwise), metadata, versions, summary,
 // «پرسش از این سند» and its activity, with check-out, approval and permissions.
 import { useEffect, useState } from "react";
-import { Alert, Button, Card, Descriptions, Divider, Dropdown, Empty, Form, Input, Popconfirm, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
+import { Alert, Button, Card, Descriptions, Divider, Dropdown, Empty, Form, Input, Popconfirm, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message, theme } from "antd";
 import type { MenuProps } from "antd";
 import { DownloadOutlined, EditOutlined, InboxOutlined, LockOutlined, MoreOutlined, TeamOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -24,6 +24,8 @@ import { label, VersionDialog } from "./LibraryPage";
 import { can, fileSize, type Conversation, type DocDetail, type VersionRow } from "./types";
 
 export function Preview({ doc, versionId, page }: { doc: DocDetail; versionId?: string; page?: string | null }) {
+  const { token } = theme.useToken();
+  const frame = { background: token.colorBgContainer, border: `1px solid ${token.colorBorderSecondary}`, borderRadius: token.borderRadiusSM };
   const v = versionId ?? doc.visibleVersionId;
   const src = `/api/documents/${doc.id}/preview?versionId=${v}`;
   const text = useQuery({
@@ -37,11 +39,11 @@ export function Preview({ doc, versionId, page }: { doc: DocDetail; versionId?: 
     enabled: doc.preview === "content",
     queryFn: () => api.get<{ indexStatus: string; indexError?: string; chunks: { ord: number; heading?: string; page?: number; content: string }[] }>(`/documents/${doc.id}/content`, { versionId: v }),
   });
-  if (doc.preview === "pdf") return <iframe title={doc.name} src={`${src}${page ? `#page=${page}` : ""}`} style={{ width: "100%", height: "78vh", border: "1px solid #eef0f3", borderRadius: 6 }} />;
+  if (doc.preview === "pdf") return <iframe title={doc.name} src={`${src}${page ? `#page=${page}` : ""}`} style={{ ...frame, width: "100%", height: "78vh" }} />;
   if (doc.preview === "image") return <div style={{ textAlign: "center" }}><img alt={doc.name} src={src} style={{ maxWidth: "100%", maxHeight: "78vh" }} /></div>;
   if (doc.preview === "text")
     return text.isLoading ? <Spin /> : text.error ? <Alert type="error" title={errorMessage(text.error)} /> : (
-      <pre dir="auto" style={{ whiteSpace: "pre-wrap", fontFamily: "inherit", background: "#fff", padding: 16, border: "1px solid #eef0f3", borderRadius: 6, maxHeight: "78vh", overflow: "auto" }}>{text.data}</pre>
+      <pre dir="auto" style={{ ...frame, whiteSpace: "pre-wrap", fontFamily: "inherit", padding: 16, maxHeight: "78vh", overflow: "auto" }}>{text.data}</pre>
     );
   if (content.isLoading) return <Spin />;
   const chunks = content.data?.chunks ?? [];
@@ -49,7 +51,7 @@ export function Preview({ doc, versionId, page }: { doc: DocDetail; versionId?: 
     return <Empty description={doc.previewRestricted ? "نمایش فایل اصلی دسترسی «خروجی و چاپ» می‌خواهد و متنی از این فایل استخراج نشده است."
       : content.data?.indexStatus === "indexed" ? "متنی در این فایل پیدا نشد" : "پیش‌نمایش این نوع فایل در مرورگر ممکن نیست؛ متن آن پس از نمایه‌سازی اینجا نمایش داده می‌شود."} />;
   return (
-    <div style={{ background: "#fff", padding: 16, border: "1px solid #eef0f3", borderRadius: 6, maxHeight: "78vh", overflow: "auto" }}>
+    <div style={{ ...frame, padding: 16, maxHeight: "78vh", overflow: "auto" }}>
       <Typography.Text type="secondary">
         {doc.previewRestricted ? "متن استخراج‌شده از فایل (نمایش فایل اصلی دسترسی «خروجی و چاپ» می‌خواهد)" : "متن استخراج‌شده از فایل (برای خواندن؛ قالب اصلی را با «دریافت فایل» ببینید)"}
       </Typography.Text>

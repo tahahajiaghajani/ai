@@ -107,11 +107,6 @@ export function demoMatches(a: DemoAccount, q: string): boolean {
   return normalize([a.displayName, a.username, a.title, a.unit, ...a.roles, ...a.hints].filter(Boolean).join(" ")).includes(term);
 }
 
-/** The initials an avatar shows: the first letters of the first two words of the name. */
-export function initials(name: string): string {
-  return name.trim().split(/\s+/).filter(Boolean).slice(0, 2).map((w) => [...w][0]).join("");
-}
-
 /** After a switch the app starts over at "/" as the new person: a full load, so caches, the live connection and the tab's
  *  per-person state (the assistant's conversation in sessionStorage, as at sign-out) begin anew. An object, so tests can
  *  watch it (jsdom navigates nowhere). */
