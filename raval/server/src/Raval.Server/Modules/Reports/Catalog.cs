@@ -5,28 +5,39 @@ using Raval.Core.Http;
 namespace Raval.Modules.Reports;
 
 /// <summary>
-/// The semantic layer's catalogue: built-in datasets plus one per published form (refreshed every 30 seconds or
-/// on <see cref="Invalidate"/>). <see cref="Visible"/> trims it to what a person may read.
+/// The semantic layer's catalogue: built-in datasets plus one per published form (refreshed every 30 seconds, and on
+/// <see cref="Invalidate"/> — which the forms module calls through <see cref="IFormChanges"/> when a form is published,
+/// renamed or deleted here). <see cref="Visible"/> trims it to what a person may read.
 /// </summary>
-public sealed class Catalog(Db db, IServiceScopeFactory scopes, ILogger<Catalog> log)
+public sealed class Catalog(Db db, IServiceScopeFactory scopes, ILogger<Catalog> log) : IFormChanges
 {
     private static readonly TimeSpan FormsTtl = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _lock = new(1, 1);
-    private (DateTime At, List<DatasetDef> Items)? _forms;
+    // what a load read before an Invalidate is not used after it (the generation it was read in has passed); one reference,
+    // so a reader outside the lock never sees half of a load
+    private sealed record Kept(DateTime At, int Generation, List<DatasetDef> Items);
+    private volatile Kept? _forms;
+    private int _generation;
 
-    public void Invalidate() => _forms = null;
+    public void Invalidate() => Interlocked.Increment(ref _generation);
+
+    void IFormChanges.Changed(Guid formId) => Invalidate();
 
     public async Task<IReadOnlyList<DatasetDef>> All(CancellationToken ct = default) => [.. SystemDatasets.All, .. await Forms(ct)];
 
     public async Task<DatasetDef?> Get(string key, CancellationToken ct = default) => (await All(ct)).FirstOrDefault(d => d.Key == key);
 
+    private List<DatasetDef>? Fresh() =>
+        _forms is { } kept && kept.Generation == Volatile.Read(ref _generation) && DateTime.UtcNow - kept.At < FormsTtl ? kept.Items : null;
+
     private async Task<List<DatasetDef>> Forms(CancellationToken ct)
     {
-        if (_forms is { } hit && DateTime.UtcNow - hit.At < FormsTtl) return hit.Items;
+        if (Fresh() is { } hit) return hit;
         await _lock.WaitAsync(ct);
         try
         {
-            if (_forms is { } again && DateTime.UtcNow - again.At < FormsTtl) return again.Items;
+            if (Fresh() is { } again) return again;
+            var generation = Volatile.Read(ref _generation);
             var rows = await FormDatasets.Load(db, ct);
             using var scope = scopes.CreateScope();
             IFormRecords? records = null;
@@ -37,7 +48,7 @@ public sealed class Catalog(Db db, IServiceScopeFactory scopes, ILogger<Catalog>
                 try { list.Add(FormDatasets.Build(r, records)); }
                 catch (Exception e) { log.LogWarning(e, "form {Form} could not be added to the report catalogue", r.Key); }
             }
-            _forms = (DateTime.UtcNow, list);
+            _forms = new Kept(DateTime.UtcNow, generation, list);
             return list;
         }
         finally { _lock.Release(); }
