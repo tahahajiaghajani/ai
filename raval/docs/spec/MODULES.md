@@ -520,7 +520,11 @@ Implements `IAiGateway` (register with `services.AddSingleton<IAiGateway, …>()
   `--parallel` slots = `HardwareProfile.AiSlots`, context = `AiContext × slots`, `--cont-batching`, mmap,
   bind 127.0.0.1 + random API key, health checks, restart with backoff, **idle unload** under memory pressure
   and lazy load on demand ("در حال بارگذاری مدل" state), Windows Job Object so children die with the service,
-  logs to `<data>\logs\llama-*.log`. Separate processes for chat, embeddings and reranker.
+  logs to `<data>\logs\llama-*.log`. Separate processes for chat, embeddings and reranker. A model's own args and the
+  settings' `extraArgs` (allow-listed, `LlamaServerArgs`) go after the planner's: an option they name, however spelt
+  (short or long name, a switch or its «no-» form), replaces the planner's, and each option goes once — the last given,
+  the settings' after the model's (`LlamaServerArgs.Once`); tensor overrides (`-ot`) and `--chat-template-kwargs`, which
+  llama-server adds up, go once with all of their values.
 - **Scheduler (the heart):** priority classes Interactive > Standard > Background > Bulk (`AiPriority`) with
   aging; weighted fair share between people inside a class (deficit round-robin); at least one slot reserved
   for Interactive; per-user concurrency (default 2) and daily token quota; queue limit with `AiBusyException`

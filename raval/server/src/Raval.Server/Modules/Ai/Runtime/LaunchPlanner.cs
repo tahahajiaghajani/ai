@@ -321,11 +321,12 @@ public static class LaunchPlanner
             warnings.Add($"برای حافظهٔ آزاد، طول متن هر slot به {ctx} و تعداد slot به {parallel} کاهش یافت.");
 
         // ---- the model's and the settings' own options (only tuning options: never another address, key, model or file, also
-        // when stored before they were checked): one the planner sets is theirs — the planner leaves its own out, and of theirs
-        // the last one goes (llama-server used the last value of a repeated option and now warns that repeating it is deprecated)
+        // when stored before they were checked): one the planner sets is theirs — the planner leaves its own out — and each of
+        // theirs goes once, however spelt, the last one (the settings' after the model's): llama-server used the last value of
+        // a repeated option and now warns that repeating it is deprecated
         var (named, refused) = LlamaServerArgs.Options([.. m.Args ?? [], .. o.ExtraArgs ?? []]);
         if (refused.Count > 0) warnings.Add($"آرگومان‌های نامجاز llama-server کنار گذاشته شد: {string.Join(" ", refused)}");
-        var extra = named.Where((x, i) => Planned(x.Option) is var p && (p < 0 || !named.Skip(i + 1).Any(y => Planned(y.Option) == p))).ToList();
+        var extra = LlamaServerArgs.Once(named);
         var theirs = extra.Select(x => Planned(x.Option)).Where(p => p >= 0).ToHashSet();
         bool Theirs(string option) => theirs.Contains(Planned(option));
 

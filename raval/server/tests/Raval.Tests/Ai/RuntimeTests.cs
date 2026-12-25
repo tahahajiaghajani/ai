@@ -268,6 +268,37 @@ public class LaunchPlannerTests
         Assert.Equal(["--temp", "0.2", "-fa", "on"], other.Args.SkipWhile(a => a != "--temp").ToArray());
         Assert.Equal("127.0.0.1", Arg(other, "--host"));
         Assert.Contains(other.Warnings, w => w.Contains("--host"));
+
+        // the model's options and the settings' alike, however spelt (a short or a long name, a switch or the one that turns
+        // it off): each once, the settings' (the later) kept
+        var tunedModel = Chat3B;
+        tunedModel.Args = ["--jinja", "--temp", "0.7", "-fa", "on", "-ctk", "q8_0", "--no-context-shift", "-s", "1", "--top-k", "20"];
+        var twice = Plan(ModelRoles.Chat, tunedModel, p, [Cpu], new RuntimeOverrides(ExtraArgs:
+            ["--jinja", "--temp", "0.2", "--flash_attn", "off", "--cache-type-k", "f16", "--context-shift", "--seed", "7"]));
+        Assert.Equal(1, Count(twice, "--jinja"));
+        Assert.Equal(1, Count(twice, "--temp"));
+        Assert.Equal("0.2", Arg(twice, "--temp"));
+        Assert.Equal(1, Count(twice, "-fa", "--flash-attn", "--flash_attn"));
+        Assert.Equal("off", Arg(twice, "--flash_attn"));
+        Assert.Equal(1, Count(twice, "-ctk", "--cache-type-k"));
+        Assert.Equal("f16", Arg(twice, "--cache-type-k"));
+        Assert.Equal(1, Count(twice, "--context-shift", "--no-context-shift"));
+        Assert.Contains("--context-shift", twice.Args);
+        Assert.Equal(1, Count(twice, "-s", "--seed"));
+        Assert.Equal("7", Arg(twice, "--seed"));
+        Assert.Equal("20", Arg(twice, "--top-k"));
+        // a model's -fa without a value (older builds) and the settings' with one: the settings'
+        tunedModel.Args = ["-fa"];
+        Assert.Equal(["-fa", "on"], Plan(ModelRoles.Chat, tunedModel, p, [Cpu], new RuntimeOverrides(ExtraArgs: ["-fa", "on"])).Args.SkipWhile(a => a != "-fa").ToArray());
+        // what llama-server adds up is given once with all of it: tensor overrides as one list (the later first, winning where
+        // both name a tensor), the template's arguments as one object (a later key over an earlier)
+        tunedModel.Args = ["-ot", "ffn_up=CPU", "--chat-template-kwargs", "{\"enable_thinking\":false,\"a\":1}"];
+        var summed = Plan(ModelRoles.Chat, tunedModel, p, [Cpu], new RuntimeOverrides(ExtraArgs:
+            ["--override-tensor", "ffn_down=CPU", "--chat-template-kwargs", "{\"a\":2}"]));
+        Assert.Equal(1, Count(summed, "-ot", "--override-tensor"));
+        Assert.Equal("ffn_down=CPU,ffn_up=CPU", Arg(summed, "--override-tensor"));
+        Assert.Equal(1, Count(summed, "--chat-template-kwargs"));
+        Assert.Equal("{\"enable_thinking\":false,\"a\":2}", Arg(summed, "--chat-template-kwargs"));
     }
 
     [Fact]

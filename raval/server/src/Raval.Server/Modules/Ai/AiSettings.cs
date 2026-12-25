@@ -243,6 +243,68 @@ public static class LlamaServerArgs
     /// <summary>The name llama.cpp reads an option by ("--cache_ram" is "--cache-ram").</summary>
     public static string NameOf(string option) => Canonical(option.Trim());
 
+    /// <summary>The spellings of one allowed option: its short and long names, and a switch with the one that turns it off.</summary>
+    private static readonly string[][] Spellings =
+    [
+        ["--jinja", "--no-jinja"], ["-cb", "--cont-batching", "-nocb", "--no-cont-batching"], ["--slots", "--no-slots"], ["-kvu", "--kv-unified"],
+        ["-nkvo", "--no-kv-offload"], ["-cmoe", "--cpu-moe"], ["--context-shift", "--no-context-shift"], ["-sp", "--special"], ["-fa", "--flash-attn"],
+        ["-ctk", "--cache-type-k"], ["-ctv", "--cache-type-v"], ["-b", "--batch-size"], ["-ub", "--ubatch-size"], ["-t", "--threads"],
+        ["-tb", "--threads-batch"], ["-ngl", "--gpu-layers", "--n-gpu-layers"], ["-sm", "--split-mode"], ["-ts", "--tensor-split"],
+        ["-mg", "--main-gpu"], ["-dev", "--device"], ["-ot", "--override-tensor"], ["-ncmoe", "--n-cpu-moe"], ["-C", "--cpu-mask"],
+        ["-Cr", "--cpu-range"], ["-dt", "--defrag-thold"], ["-cram", "--cache-ram"], ["-sps", "--slot-prompt-similarity"], ["-to", "--timeout"],
+        ["-s", "--seed"], ["-n", "--n-predict", "--predict"],
+    ];
+
+    private static readonly Dictionary<string, string> OptionKeys =
+        Spellings.SelectMany(g => g.Select(name => (name, key: g[0]))).ToDictionary(x => x.name, x => x.key, StringComparer.Ordinal);
+
+    /// <summary>One key for every spelling of an option (<see cref="NameOf"/>, a short or a long name, a switch or the one
+    /// that turns it off): "--flash_attn", "-fa" and "--flash-attn" are one option.</summary>
+    public static string KeyOf(string option)
+    {
+        var name = NameOf(option);
+        return OptionKeys.GetValueOrDefault(name, name);
+    }
+
+    /// <summary>
+    /// Each option once, as llama-server reads a repeated one (the last value counts; repeating it is deprecated and
+    /// warned about): of every option however spelt the last one is kept, where it stands. The two llama-server adds up
+    /// are given once with all of their values: tensor overrides (<c>-ot</c>) as one list, the later ones first, so that
+    /// where two name the same tensors the later wins as for any other option; the template's arguments
+    /// (<c>--chat-template-kwargs</c>) as one object, a later key over an earlier.
+    /// </summary>
+    public static List<(string Option, string? Value)> Once(IReadOnlyList<(string Option, string? Value)> options)
+    {
+        var last = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var i = 0; i < options.Count; i++) last[KeyOf(options[i].Option)] = i;
+        var kept = new List<(string Option, string? Value)>();
+        for (var i = 0; i < options.Count; i++)
+        {
+            var key = KeyOf(options[i].Option);
+            if (last[key] != i) continue;
+            var all = options.Where(o => KeyOf(o.Option) == key).Select(o => o.Value).OfType<string>().ToList();
+            var value = options[i].Value;
+            if (key == "-ot" && all.Count > 1) value = string.Join(",", Enumerable.Reverse(all));
+            else if (key == "--chat-template-kwargs" && all.Count > 1 && Merged(all) is { } merged) value = merged;
+            kept.Add((options[i].Option, value));
+        }
+        return kept;
+    }
+
+    private static string? Merged(List<string> objects)
+    {
+        var merged = new System.Text.Json.Nodes.JsonObject();
+        foreach (var text in objects)
+        {
+            System.Text.Json.Nodes.JsonNode? node;
+            try { node = System.Text.Json.Nodes.JsonNode.Parse(text); }
+            catch (System.Text.Json.JsonException) { return null; }
+            if (node is not System.Text.Json.Nodes.JsonObject o) return null;
+            foreach (var (k, v) in o) merged[k] = v?.DeepClone();
+        }
+        return merged.ToJsonString();
+    }
+
     /// <summary>Arguments outside the allow-list as validation errors (field → Persian message); empty when all are allowed.</summary>
     public static Dictionary<string, string[]> Errors(IEnumerable<string?>? args, string field)
     {
