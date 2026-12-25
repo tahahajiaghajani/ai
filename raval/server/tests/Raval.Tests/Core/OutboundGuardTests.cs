@@ -67,9 +67,14 @@ public class OutboundGuardTests(TestApp app) : IClassFixture<TestApp>
         public int Connections;
         public readonly List<string> Requests = [];
 
-        public Listener(Func<string, string> answer)
+        private readonly bool _hangUp;
+
+        /// <param name="hangUp">Close every connection at once (a stand-in for a server that speaks no HTTP: a client
+        /// that got through fails at once instead of waiting for an answer).</param>
+        public Listener(Func<string, string> answer, bool hangUp = false)
         {
             _answer = answer;
+            _hangUp = hangUp;
             _listener.Start();
             Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
             _ = Accept();
@@ -83,6 +88,11 @@ public class OutboundGuardTests(TestApp app) : IClassFixture<TestApp>
                 try { c = await _listener.AcceptTcpClientAsync(_stop.Token); }
                 catch { return; }
                 Interlocked.Increment(ref Connections);
+                if (_hangUp)
+                {
+                    c.Dispose();
+                    continue;
+                }
                 _ = Task.Run(async () =>
                 {
                     using (c)
@@ -175,7 +185,7 @@ public class OutboundGuardTests(TestApp app) : IClassFixture<TestApp>
         await new MailKitEmailSender(new OutboundGuard([$"127.0.0.1:{smtp.Port}"])).Send(settings, new NotificationDeliverySettings(), mail, CancellationToken.None);
         Assert.Single(smtp.Messages);
 
-        await using var directory = new Listener(_ => "");
+        await using var directory = new Listener(_ => "", hangUp: true);
         var ldap = new LdapGateway(NullLogger<LdapGateway>.Instance, new OutboundGuard([]));
         var e = Assert.Throws<LdapUnavailableException>(() =>
             ldap.Bind(new DirectorySettings { Host = "localhost", Port = directory.Port, Security = "none" }, new LdapServer("localhost", directory.Port), "svc", "pw"));
