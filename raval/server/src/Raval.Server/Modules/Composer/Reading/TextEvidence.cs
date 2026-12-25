@@ -26,9 +26,9 @@ internal sealed class TextEvidence(ProcessReading reading)
     {
         var gaps = new List<Gap>();
         var steps = PlanParser.Flatten(plan.Steps).ToList();
-        var actors = steps.SelectMany(s => new[] { s.Actor, s.Notice?.To, s.Escalation?.To }).OfType<PlanActor>().ToList();
+        var actors = steps.SelectMany(s => new[] { s.Actor, s.Notice?.To, s.Escalation?.To }).OfType<PlanActor>().SelectMany(Each).ToList();
         foreach (var (actor, clause) in reading.People())
-            if (!actors.Any(a => Covers(a, actor)) && gaps.All(g => g.Words != actor.Text)) gaps.Add(new Gap(Gap.Actor, _text.Raw(clause.At)));
+            if (!Each(actor).All(x => actors.Any(a => Covers(a, x))) && gaps.All(g => g.Words != actor.Text)) gaps.Add(new Gap(Gap.Actor, _text.Raw(clause.At)));
         var times = Times(plan, steps).ToList();
         foreach (var d in reading.Times())
             if (!times.Any(t => ProcessText.SameTime(t, d.Iso))) gaps.Add(new Gap(Gap.Duration, _text.Raw(_text.ClauseAt(d.From).At)));
@@ -96,6 +96,8 @@ internal sealed class TextEvidence(ProcessReading reading)
 
     public static IEnumerable<PlanCondition> Conditions(IEnumerable<PlanStep> steps) =>
         steps.SelectMany(s => s.Branches.Select(b => b.When).Append(s.OnlyIf)).OfType<PlanCondition>().SelectMany(c => c.All.Concat(c.Any).Append(c));
+
+    private static IEnumerable<PlanActor> Each(PlanActor a) => a.Or is { Count: > 0 } or ? or.Prepend(a) : [a];
 
     /// <summary>The plan's someone is the one the text names, whatever kind each was given.</summary>
     private static bool Covers(PlanActor plan, PlanActor said)

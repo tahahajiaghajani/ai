@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using Raval.Core.Persian;
+using Raval.Modules.Composer.Model;
 
 namespace Raval.Modules.Composer.Reading;
 
@@ -44,6 +45,8 @@ internal static partial class SpokenText
         var (from, to) = sentences[s];
         // where somebody else's part begins
         var people = new ActorReader(read, names);
+        // («من تاریخ برنامه و … را ثبت می‌کنم. اول خانم رضایی … . آخرش هم خودم گزارش را می‌نویسم»: a course of work, not a wish at its end)
+        if (read.Clauses.Any(c => c.HasVerb && c.At[^1] < from && !Lexicon.UsedTo.Contains(read.Word(c.At[^1])) && people.Performers(c).Any(a => a.Actor.Kind is not (ActorKinds.Initiator or ActorKinds.SameAs)))) return null;
         var stop = to + 1;
         for (var i = verb + 1; i <= to && stop > to; i++) if (Somebody(read, people, i) && (read.Tokens[i].Comma || !Asked.Contains(read.Word(i - 1)) && read.Word(i - 1) != "از")) stop = i;
         var labels = Objects(read, from, verb).Concat(Questions(read, verb + 1, stop - 1)).Distinct().ToList();

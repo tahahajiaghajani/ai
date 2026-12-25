@@ -538,7 +538,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
         const string escalation = ".escalation";
         var late = id.EndsWith(escalation, StringComparison.Ordinal);
         if (!steps.TryGetValue(late ? id[..^escalation.Length] : id, out var step)) return null;
-        return (late ? step.Escalation?.To : step.Kind == StepKinds.Notify ? step.Notice?.To : step.Actor)?.Text ?? "";
+        return PlanParser.Said(late ? step.Escalation?.To : step.Kind == StepKinds.Notify ? step.Notice?.To : step.Actor) ?? "";
     }
 
     /// <summary>

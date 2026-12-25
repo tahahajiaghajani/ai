@@ -212,7 +212,7 @@ public sealed class ComposerAgents(IAiGateway ai)
     public static string Summary(Composition c, ComposerPlan plan)
     {
         var words = PlanParser.Flatten(plan.Steps).GroupBy(s => s.Id, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.First() is { Kind: StepKinds.Notify } n ? Receiver(n.Notice?.To) : g.First().Actor?.Text, StringComparer.Ordinal);
+            .ToDictionary(g => g.Key, g => g.First() is { Kind: StepKinds.Notify } n ? Receiver(n.Notice?.To) : PlanParser.Said(g.First().Actor), StringComparer.Ordinal);
         var sb = new StringBuilder();
         sb.Append("نام: ").AppendLine(c.Name);
         sb.AppendLine("مراحل:");
@@ -242,7 +242,7 @@ public sealed class ComposerAgents(IAiGateway ai)
     }
 
     /// <summary>Whom a notice is for, in the plan's words: one with nobody named goes to whoever started.</summary>
-    private static string? Receiver(PlanActor? to) => to is null || to.Kind is ActorKinds.Initiator or ActorKinds.System ? "آغازکنندهٔ درخواست" : to.Text;
+    private static string? Receiver(PlanActor? to) => to is null || to.Kind is ActorKinds.Initiator or ActorKinds.System ? "آغازکنندهٔ درخواست" : PlanParser.Said(to);
 
     /// <summary>An assignment rule that names people of the directory (a user rule, or candidates that are users).</summary>
     private static bool NamesPerson(JsonObject? assignment) =>

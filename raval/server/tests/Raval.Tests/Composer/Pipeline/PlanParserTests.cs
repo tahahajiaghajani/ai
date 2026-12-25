@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Raval.Modules.Composer;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Composer.Pipeline;
 
@@ -146,5 +147,21 @@ public class PlanParserTests
         Assert.Equal("200000000 تومان", steps[0].OnlyIf!.Value);
         Assert.Equal("۵۰۰ میلیون ریال", steps[1].OnlyIf!.Value);
         Assert.Equal([2_000_000_000m / 10], PlanParser.TomanAmounts("بیش از دویست میلیون تومان"));
+    }
+
+    [Fact]
+    public void What_only_the_directory_reads_is_in_no_plan_a_model_gets()
+    {
+        // «مدیر مالی احمد احمدی»: the words after a role, of whoever of several does it
+        var plan = new ComposerPlan { Name = "وام" };
+        plan.Steps.Add(new PlanStep
+        {
+            Id = "s1", Name = "تأیید", Kind = StepKinds.Approval,
+            Actor = new PlanActor { Text = "رئیس شعبه", Kind = ActorKinds.Role, Name = "رئیس شعبه", After = "کریم کریمی", Or = [new PlanActor { Text = "معاون شعبه", Kind = ActorKinds.Role, Name = "معاون شعبه", After = "سلیم سلیمی" }] },
+        });
+        var said = PlanParser.StructureJson(plan).ToJsonString(ComposerJson.Options);
+        Assert.Contains("معاون شعبه", said, StringComparison.Ordinal);
+        Assert.DoesNotContain("کریم کریمی", said, StringComparison.Ordinal);
+        Assert.DoesNotContain("سلیم سلیمی", said, StringComparison.Ordinal);
     }
 }

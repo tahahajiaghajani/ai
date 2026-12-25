@@ -64,7 +64,7 @@ internal sealed partial class CompileRun
             (s.Assignment, s.ActorDisplay, s.ActorResolved) = (placed.Rule, placed.Display, true);
             return;
         }
-        var resolution = await Resolve(actor!, s.Id, s);
+        var resolution = actor!.Or is { Count: > 0 } && !_answers.ContainsKey("actor:" + s.Id) ? await OneOf(actor, s) : await Resolve(actor, s.Id, s);
         s.Assignment = resolution.Rule?.DeepClone() as JsonObject;
         s.ActorDisplay = resolution.Display is { Length: > 0 } d ? d : PersianText.Clean(actor!.Text);
         s.ActorResolved = resolution.Resolved;
@@ -76,6 +76,58 @@ internal sealed partial class CompileRun
             return;
         }
         if (Rule(s.Assignment) == "sameAs") CheckSameAs(s);
+    }
+
+    /// <summary>
+    /// «رئیس شعبه یا معاون شعبه»: whoever of them takes the task first — people, groups, units and roles of one unit go in one rule. Rules the
+    /// engine cannot join (a role near the initiator, somebody's manager) leave the first of them, and the person is asked which; so is
+    /// one of them nobody was found for.
+    /// </summary>
+    private async Task<ActorResolution> OneOf(PlanActor actor, StepInfo s)
+    {
+        var all = new List<(PlanActor Said, ActorResolution Found)>();
+        foreach (var one in actor.Or!.Prepend(Alone(actor)))
+            all.Add((one, await directory.Resolve(who, one, new ResolveContext { StepId = s.Id, Earlier = [.. s.Before.Select(b => b.Ref())], Catalog = catalog }, ct)));
+        foreach (var issue in all.SelectMany(x => x.Found.Issues)) Add(issue with { Ref = issue.Ref ?? s.Id });
+        string Called((PlanActor Said, ActorResolution Found) x) => x.Found is { Resolved: true, Display.Length: > 0 } ? x.Found.Display! : PersianText.Clean(x.Said.Text);
+        var names = string.Join(" یا ", all.Select(Called));
+        var found = all.Where(x => x.Found.Resolved).ToList();
+        if (found.Count == all.Count && found.All(x => Rule(x.Found.Rule) is "user" or "candidates" && x.Found.Rule!["includeSubUnits"] is null))
+        {
+            var principals = new JsonArray([.. found.SelectMany(x => x.Found.Rule!["principals"]!.AsArray()).DistinctBy(p => p!.ToJsonString()).Select(p => p!.DeepClone())]);
+            return new ActorResolution { Rule = new JsonObject { ["rule"] = "candidates", ["principals"] = principals }, Display = names };
+        }
+        var missing = all.Where(x => !x.Found.Resolved).Select(x => $"«{PersianText.Clean(x.Said.Text)}»").ToList();
+        Ask(new ComposerQuestion
+        {
+            Id = "actor:" + s.Id, Kind = "actor", About = s.Id, AllowText = true, Required = found.Count == 0,
+            Text = $"شرح می‌گوید «{s.Name}» با «{names}» است. " + (missing.Count > 0 ? $"{string.Join(" و ", missing)} پیدا نشد؛ چه کسی انجام بدهد؟" : "این‌ها در یک مرحله با هم گذاشته نمی‌شوند؛ کدام انجام بدهد؟"),
+            Options = [.. all.SelectMany(x => x.Found.Resolved ? OptionOf(x.Found) is { } o ? [o] : [] : x.Found.Question?.Options ?? []).DistinctBy(o => o.Value).Take(8)],
+        });
+        if (found.Count == 0) return new ActorResolution { Display = names, Question = new ComposerQuestion { Id = "actor:" + s.Id, Required = true } };
+        Warning($"«{s.Name}» فعلاً به «{Called(found[0])}» سپرده شد؛ شرح {string.Join(" و ", all.Where(x => x != found[0]).Select(x => $"«{Called(x)}»"))} را هم گفته است.", s.Id);
+        return new ActorResolution { Rule = found[0].Found.Rule, Display = Called(found[0]) };
+    }
+
+    private static PlanActor Alone(PlanActor a) => new() { Text = a.Text, Kind = a.Kind, Name = a.Name, Unit = a.Unit, Levels = a.Levels, Pick = a.Pick, Step = a.Step, After = a.After };
+
+    /// <summary>Whoever a rule names, as an answer to «who does it».</summary>
+    private QuestionOption? OptionOf(ActorResolution of)
+    {
+        string? Text(string key) => of.Rule?[key] is JsonValue v && v.TryGetValue<string>(out var x) && x.Length > 0 ? x : null;
+        var value = Rule(of.Rule) switch
+        {
+            "initiatorRole" or "roleInUnit" => "role:" + Text("roleId"),
+            "initiator" => "initiator",
+            "initiatorManager" => "initiatorManager",
+            "previousAssigneeManager" => "previousManager",
+            "managerChain" => "managerChain:" + of.Rule!["levels"],
+            "unitManager" => Text("unitId") is { } unit ? "unitManager:" + unit : "unitManager",
+            "sameAs" => _all.FirstOrDefault(x => x.NodeId == Text("nodeId")) is { } step ? "step:" + step.Id : null,
+            _ when of.Rule?["principals"] is JsonArray { Count: 1 } one && one[0] is JsonObject p && p["type"]?.GetValue<string>() is { } type => (type == "org_unit" ? "unit" : type) + ":" + p["id"],
+            _ => null,
+        };
+        return value is null ? null : new QuestionOption(value, of.Display ?? value);
     }
 
     /// <summary>The plan has no words for who does it (the description names nobody).</summary>
@@ -203,6 +255,20 @@ internal sealed partial class CompileRun
             s.ActorDisplay = InitiatorText;
             s.ActorResolved = true;
             return;
+        }
+        // «به رئیس شعبه یا معاون شعبه خبر داده شود»: to each of them
+        if (actor.Or is { Count: > 0 } others && !_answers.ContainsKey("actor:" + s.Id))
+        {
+            var reached = new JsonArray();
+            var names = new List<string>();
+            foreach (var one in others.Prepend(Alone(actor)))
+            {
+                var r = await Resolve(one, s.Id, s);
+                if (r.Rule is null || Recipients(r.Rule, s) is not JsonArray some) continue;
+                foreach (var x in some) if (!reached.Any(y => JsonNode.DeepEquals(x, y))) reached.Add(x?.DeepClone());
+                names.Add(r.Display is { Length: > 0 } called ? called : PersianText.Clean(one.Text));
+            }
+            if (reached.Count > 0) { s.NotifyTo = reached; s.ActorDisplay = string.Join(" و ", names); s.ActorResolved = true; return; }
         }
         var resolution = await Resolve(actor, s.Id, s);
         s.ActorDisplay = resolution.Display is { Length: > 0 } d ? d : PersianText.Clean(actor.Text);

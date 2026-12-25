@@ -734,6 +734,7 @@ public static partial class PlanParser
                 if (s.Actor is { } a) a.Step = To(a.Step);
                 if (s.Notice?.To is { } r) r.Step = To(r.Step);
                 if (s.Escalation?.To is { } e) e.Step = To(e.Step);
+                s.RejectTo = To(s.RejectTo);
                 Condition(s.OnlyIf);
                 foreach (var b in s.Branches) Condition(b.When);
             }
@@ -743,6 +744,9 @@ public static partial class PlanParser
         plan.Summary ??= part.Summary;
         plan.CaseDue ??= part.CaseDue;
     }
+
+    /// <summary>The words for who does a step, whoever else may included («رئیس شعبه یا معاون شعبه»).</summary>
+    public static string? Said(PlanActor? who) => who?.Or is { Count: > 0 } or ? string.Join(" یا ", or.Prepend(who).Select(a => a.Text)) : who?.Text;
 
     /// <summary>Every step of the plan, branch steps after the step that holds them.</summary>
     public static IEnumerable<PlanStep> Flatten(IEnumerable<PlanStep> steps)
@@ -1035,7 +1039,9 @@ public static partial class PlanParser
     {
         if (node is JsonArray list) foreach (var x in list) Private(x);
         if (node is not JsonObject o) return;
-        foreach (var key in new[] { "actor", "to" }) (o[key] as JsonObject)?.Remove("after");
+        foreach (var key in new[] { "actor", "to" })
+            if (o[key] is JsonObject who)
+                foreach (var one in (who["or"] as JsonArray ?? []).OfType<JsonObject>().Append(who)) one.Remove("after");
         foreach (var (_, value) in o.ToList()) Private(value);
     }
 

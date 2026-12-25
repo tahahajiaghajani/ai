@@ -242,6 +242,8 @@ internal sealed class ProcessText
     public static bool SameWord(string a, string b)
     {
         if (a == b || Lexicon.Singular(a) == Lexicon.Singular(b)) return true;
+        // («کارپردازها» for «کارپردازان»)
+        if (a.Length == b.Length && a.Length > 6 && a[..^2] == b[..^2] && a[^2..] is "ها" or "ان" && b[^2..] is "ها" or "ان") return true;
         var (longer, shorter) = a.Length >= b.Length ? (a, b) : (b, a);
         if (shorter.Length < 3 || !longer.StartsWith(shorter, StringComparison.Ordinal)) return false;
         return longer[shorter.Length..] is "ها" or "های" or "هایی" or "ی" or "یی" or "ش" or "اش" or "شان" or "ان" or "ات" or "ه";
@@ -826,7 +828,8 @@ internal sealed class ProcessText
         // «تاریخ رفت»: a past verb right after such a noun is its name, not what happened
         if (i > 0 && Lexicon.NounVerbs.Contains(w) && Tokens[i].Before.Length == 0 && Lexicon.Data.Contains(Tokens[i - 1].Word)) return false;
         // «… و رسید تحویل را»: such a verb with a word right after it is a noun
-        if (w == "رسید" && i > 0 && Word(i - 1) is "و" or "تصویر" or "شماره" && i + 1 < end && Tokens[i + 1].Before.Length == 0 && Word(i + 1) is not ("و" or "که" or "تا" or "یا")) return false;
+        if (w == "رسید" && i > 0 && (Word(i - 1) is "و" or "تصویر" or "شماره" || !Enumerable.Range(Math.Max(0, i - 5), Math.Min(5, i)).Any(j => _sentence[j] == _sentence[i] && Word(j) is "به" or "از" or "که" or "وقتی" or "تا")
+            && Enumerable.Range(i + 1, Math.Max(0, Math.Min(end, i + 6) - i - 1)).Any(j => Word(j) == "را")) && i + 1 < end && Tokens[i + 1].Before.Length == 0 && Word(i + 1) is not ("و" or "که" or "تا" or "یا")) return false;
         // «قرار شد به ستاد فرستاده شود»: what was decided follows
         if (i > 0 && Word(i - 1) == "قرار" && i + 2 < end && !Tokens[i + 1].Comma) return false;
         // «داده شده است»: the last of a run of verbs ends it; «ایراد داشت برگردد …» are two
@@ -923,6 +926,9 @@ internal sealed class ProcessText
         {
             var n = Math.Max(Starts(c.At[k], Lexicon.More), Starts(c.At[k], Lexicon.Less));
             if (n > 0 && c.At.Skip(k + n).Take(3).Any(i => Tokens[i].Number || IsNumberWord(Tokens[i].Word))) return true;
+            // «مبالغ حداقل ۵۰ میلیون تومان را …»: an amount of money, said of the things themselves (not «حداقل دو نفر»، «حداکثر سه روز»)
+            if (k is > 0 and <= 5 && Starts(c.At[k], Lexicon.Limits) is > 0 and var limit && k + limit < c.At.Count && (Tokens[c.At[k + limit]].Number || IsNumberWord(Word(c.At[k + limit]))) && c.At.Skip(k + limit + 1).Take(3).Any(i => Word(i) is "هزار" or "میلیون" or "میلیارد" or "تومان" or "ریال")
+                && !c.At.Take(k).Any(i => Word(i) is "را" or "باید" or "به" or "تا" || Lexicon.Finite.Contains(Word(i)))) return true;
             if (Word(c.At[k]) == "از" && k + 1 < c.At.Count && (Tokens[c.At[k + 1]].Number || IsNumberWord(Word(c.At[k + 1]))) && c.At.Skip(k + 2).Take(6).ToList().FindIndex(i => Word(i) is "بیشتر" or "بالاتر" or "کمتر" or "پایینتر") is >= 0 and var said
                 && PersianAmount.TryParse(string.Join(' ', c.At.Skip(k + 1).Take(said + 1).Select(Word)), out _) && !c.At.Skip(k + 1 + said).Take(5).Any(i => Word(i) is "طول" or "وقت" or "نبرد" or "نکشد")) return true;
             // «تا پنجاه میلیون تومان را مدیر مالی …»، «و بالاتر از آن را کمیته …»

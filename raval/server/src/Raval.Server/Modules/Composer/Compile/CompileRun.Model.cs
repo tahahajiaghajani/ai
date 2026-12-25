@@ -18,6 +18,8 @@ internal sealed partial class CompileRun
     private readonly Dictionary<StepInfo, string> _entry = [];
     /// <summary>What a rejection does at each approval (end | initiator | previous | continue).</summary>
     private readonly Dictionary<StepInfo, string> _onReject = [];
+    /// <summary>previous: the step a rejection goes back to.</summary>
+    private readonly Dictionary<StepInfo, StepInfo> _backTo = [];
     /// <summary>Blocks a rejection goes back to: a parallel split must not get a second incoming flow (it would be a join).</summary>
     private readonly HashSet<StepInfo> _loopTargets = [];
     private SimpleModel? _model;
@@ -43,7 +45,7 @@ internal sealed partial class CompileRun
                 wanted = "end";
             }
             _onReject[s] = wanted;
-            if (wanted == "previous" && PreviousOf(s) is { } target) _loopTargets.Add(target);
+            if (wanted == "previous" && (Named(s) ?? PreviousOf(s)) is { } target) { _backTo[s] = target; _loopTargets.Add(target); }
         }
 
         AddNode("StartEvent_1", "start", "ثبت درخواست", Shows(new JsonObject(), _case, _startStates, closed: false), null);
@@ -239,7 +241,7 @@ internal sealed partial class CompileRun
         var reject = new Exit(gate.Id, "رد", Default: true);
         switch (onReject)
         {
-            case "previous" when PreviousOf(s) is { } target && _entry.TryGetValue(target, out var back):
+            case "previous" when _backTo.TryGetValue(s, out var target) && _entry.TryGetValue(target, out var back):
                 Connect([reject], back);
                 break;
             case "previous" or "initiator":
@@ -276,6 +278,17 @@ internal sealed partial class CompileRun
     {
         if (inParallel) return _rejectedAll ??= AddNode(Fresh("EndEvent_RejectedAll"), "terminateEnd", "رد شد", null, null).Id;
         return _rejected ??= AddNode(Fresh("EndEvent_Rejected"), "end", "رد شد", null, null).Id;
+    }
+
+    /// <summary>The earlier step the plan names for a rejection (<see cref="PlanStep.RejectTo"/>), when every path here goes past it and
+    /// none out of a parallel branch.</summary>
+    private StepInfo? Named(StepInfo s)
+    {
+        if (string.IsNullOrWhiteSpace(s.Plan.RejectTo)) return null;
+        var named = StepById(s.Plan.RejectTo);
+        if (named is { Person: true } && s.Before.Contains(named) && s.Ancestors().TakeWhile(a => a != named.Parent).All(a => a.Kind == StepKinds.Decision)) return named;
+        Info($"رد «{s.Name}» نمی‌تواند به «{named?.Name ?? s.Plan.RejectTo}» برگردد؛ به مرحلهٔ پیش از آن برمی‌گردد.", s.Id);
+        return null;
     }
 
     /// <summary>

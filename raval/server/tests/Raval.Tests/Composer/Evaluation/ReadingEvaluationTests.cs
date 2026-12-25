@@ -39,6 +39,7 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
     [InlineData("fresh", 192, 1, 27)]
     [InlineData("final", 108, 3, 17)]
     [InlineData("last", 100, 0, 20)]
+    [InlineData("next", 106, 0, 22)]
     public void The_rules_read_a_set_of_texts_no_worse_than_before(string set, int exact, int extra, int perfect)
     {
         int steps = 0, right = 0, more = 0, whole = 0;
@@ -72,7 +73,7 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
     [InlineData(3)]
     public void No_text_makes_the_rules_throw(int part)
     {
-        var texts = new[] { "heldout", "unseen", "fresh", "final", "last" }.SelectMany(Set).ToList();
+        var texts = new[] { "heldout", "unseen", "fresh", "final", "last", "next" }.SelectMany(Set).ToList();
         var failed = new List<string>();
         for (var k = part; k < texts.Count * 6; k += 4)
         {

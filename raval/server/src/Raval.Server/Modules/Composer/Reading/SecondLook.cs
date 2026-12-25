@@ -1,0 +1,110 @@
+using Raval.Modules.Composer.Compile;
+using Raval.Modules.Composer.Model;
+using Raval.Modules.Composer.Pipeline;
+
+namespace Raval.Modules.Composer.Reading;
+
+/// <summary>
+/// The plan of the rules looked at again (docs/spec/COMPOSER.md §2.1): words of the text that say something and changed nothing in it, and
+/// steps that make no sense together. The rules are right where they know a wording and may be wrong without noticing where they do not; what
+/// is found here makes such a reading uncertain, so that the person is told and a model is asked too. Each check is of words that
+/// always mean something — an amount, «هم‌زمان», «در غیر این صورت», «لازم نیست», «قبل از …», a refusal.
+/// </summary>
+internal static class SecondLook
+{
+    private static readonly HashSet<string> Money = Lexicon.Set("هزار میلیون میلیارد تومان ریال");
+    private static readonly string[][] Compared = [.. Lexicon.More.Concat(Lexicon.Less).Concat(Lexicon.Limits).OrderByDescending(p => p.Length)];
+    private static readonly string[][] Needless = Lexicon.Phrases("لازم نیست", "نیازی نیست", "نیازی به", "نیاز به", "معاف", "بدون تایید", "بدون نیاز", "ضرورتی ندارد", "مستثنی", "مستثنا");
+
+    /// <summary>Words of the text it is not certain were understood.</summary>
+    public static IEnumerable<string> Doubts(ProcessReading reading, ReadingPlanner read)
+    {
+        var text = reading.Text;
+        var steps = PlanParser.Flatten(read.Plan.Steps).ToList();
+        var conditions = TextEvidence.Conditions(steps).ToList();
+        // (what the person said later changes what the description says)
+        var settled = reading.Changes.Count == 0;
+        string Said(Clause c) => text.Raw(c.At);
+        // a clause of the description that says something of the work
+        var clauses = text.Clauses.Where(c => c is { Part: 0, Headed: false } && c.At.Count > 0 && !reading.SaysNothing(c)).ToList();
+
+        // ------------------------------------------------------------- steps that make no sense together
+        // whoever asks approves nothing, unless the text says so
+        foreach (var s in read.Steps.Where(s => s.Step is { Kind: StepKinds.Approval, Actor.Kind: ActorKinds.Initiator } && s.Passage.Who.All(w => !Stands(w)) && s.Passage.Clauses.Count > 0)) yield return Said(s.Passage.Clauses[0]);
+        bool Stands(SaidActor w) => w.Actor.Kind is not ActorKinds.Initiator || Enumerable.Range(w.From, w.To - w.From + 1).Any(i => text.Starts(i, Lexicon.Applicants) > 0 || Lexicon.Self.Contains(text.Word(i)));
+        // «همسایهٔ بالایی نامه را تأیید می‌کند.»: a new sentence that begins with words for somebody no list knows, taken for the one before
+        foreach (var p in read.Steps.Select(s => s.Passage).Distinct())
+            for (var i = 1; i < p.Clauses.Count; i++)
+            {
+                var c = p.Clauses[i];
+                if (c is not { HasVerb: true, IsCondition: false, IsTime: false } || c.At.Count < 5 || c.Sentence == p.Clauses[i - 1].Sentence || c.At.FindIndex(x => text.Word(x) == "را" && !text.Tokens[x].InParens) is not (> 2 and var ra)) continue;
+                var first = 0;
+                while (first < ra && text.Starts(c.At[first], Lexicon.Leads) is > 0 and var n) first += n;
+                if (ra - first < 3 || text.Tokens[c.At[first]].Number || text.Tokens[c.At[first]].Quoted || Enumerable.Range(first, ra - first).Any(k => text.Word(c.At[k]) is "و" or "از" or "به" or "در" or "با" || text.Tokens[c.At[k]].Comma)) continue;
+                var word = text.Word(c.At[first]);
+                if (Lexicon.Data.Contains(word) || Lexicon.Things.Contains(word) || Lexicon.Work.Contains(word) || Lexicon.Approve.Contains(word) || Lexicon.Review.Contains(word) || Lexicon.Filler.Contains(word) || word is "کل" or "همه" or "تمام" or "تمامی" or "هر" or "این" or "ان" or "همان" or "همین" or "اصل" or "یک" or "باید" or "خود"
+                    || reading.Who(c).Count > 0 || Enumerable.Range(0, c.At[first]).Any(x => ProcessText.SameWord(text.Word(x), word))) continue;
+                yield return Said(c);
+            }
+        // the same someone twice in a row, with nothing else said of it
+        for (var i = 1; i < read.Plan.Steps.Count; i++)
+            if (read.Plan.Steps[i - 1] is { Kind: StepKinds.Approval, OnlyIf: null, Actor: { } a } && read.Plan.Steps[i] is { Kind: StepKinds.Approval, OnlyIf: null, Fills.Count: 0, Actor: { Name: not null } b } again && a.Kind == b.Kind && a.Name == b.Name && a.Unit == b.Unit
+                && read.Steps.FirstOrDefault(s => s.Step == again)?.Passage.Clauses.FirstOrDefault() is { } twice) yield return Said(twice);
+        // «بیشتر از ۵۰ … و کمتر از ۵۰ …»: never
+        foreach (var c in conditions.Where(c => c.All.Count == 2 && ConditionRanges.Of(c.All[0], c.All[1]) == ConditionRelation.Apart)) yield return c.Text ?? c.All[0].Text ?? "";
+
+        // ------------------------------------------------------------- amounts and comparisons
+        var values = conditions.Select(c => c.Value is { } v && PersianAmount.TryParse(v, out var n) ? n.Value : (decimal?)null).OfType<decimal>().ToHashSet();
+        bool Used(decimal v) => values.Contains(v) || values.Contains(v * 10) || values.Contains(v / 10) || reading.Amounts.Any(a => a.Old == v);
+        foreach (var c in clauses)
+            for (var k = 0; k < c.At.Count; k++)
+            {
+                var i = c.At[k];
+                var compared = text.Starts(i, Compared) is var n && n > 0 && k + n < c.At.Count ? k + n : -1;
+                var from = compared > 0 ? compared : k;
+                if (Number(c, from) is not { } said) continue;
+                // (an amount of money, or a number something is compared with; a count of days is a deadline)
+                if (!said.Money && compared < 0 || text.Tokens[i].Quoted || text.Tokens[i].InParens && !said.Money || Durations(c.At[from])) { k = Math.Max(k, said.To); continue; }
+                if (!Used(said.Value)) { yield return Said(c); break; }
+                k = Math.Max(k, said.To);
+            }
+        bool Durations(int i) => text.Durations.Any(d => i >= d.From && i <= d.To);
+        (decimal Value, bool Money, int To)? Number(Clause c, int from)
+        {
+            if (from >= c.At.Count || !(text.Tokens[c.At[from]].Number || text.Word(c.At[from]) is "نیم" or "صد" or "یک" or "دو" or "سه" or "چهار" or "پنج" or "شش" or "هفت" or "هشت" or "ده" or "بیست" or "سی" or "چهل" or "پنجاه" or "شصت" or "هفتاد" or "هشتاد" or "نود" or "دویست" or "سیصد" or "پانصد" or "هزار")) return null;
+            PersianAmount.Result? best = null;
+            var to = from;
+            for (var j = from; j < c.At.Count && j < from + 9; j++)
+            {
+                if (j > from && text.Tokens[c.At[j]].Comma) break;
+                if (!PersianAmount.TryParse(string.Join(' ', c.At.Skip(from).Take(j - from + 1).Select(text.Word)), out var r)) { if (text.Word(c.At[j]) != "و") break; continue; }
+                (best, to) = (r, j);
+            }
+            // («یک میلیون تومان», not «یک میلیون را»: in «بین ۵۰ تا ۲۰۰ میلیون تومان» the first has no scale)
+            return best is { } b ? (b.Value, Enumerable.Range(from, Math.Min(c.At.Count, to + 2) - from).Any(j => Money.Contains(text.Word(c.At[j]))), to) : null;
+        }
+        if (!settled) yield break;
+
+        // ------------------------------------------------------------- words that change how the work goes
+        foreach (var c in clauses)
+        {
+            // «هم‌زمان …»
+            if (c.At.Any(i => text.Starts(i, Lexicon.Together) > 0 && text.Word(i) is not "با") && steps.All(s => s.Kind != StepKinds.Parallel)) { yield return Said(c); continue; }
+            // «در غیر این صورت …»: another way, or what is done past a refusal
+            if (c.Otherwise && reading.Passages.Where(p => p.Clauses.Any(x => x.Index == c.Index)).ToList() is { Count: > 0 } other && !other.Any(p => p.Otherwise || p.Act is Act.Reject or Act.Exempt or Act.End) && !reading.AfterNo(c)) { yield return Said(c); continue; }
+            // «برای مبالغ کمتر از … لازم نیست»
+            if (c.At.FindIndex(i => text.Starts(i, Needless) > 0) is >= 0 and var need && (c.At.Skip(need).Any(i => Lexicon.Negative.Contains(text.Word(i))) || text.Word(c.At[need]) is "معاف" or "بدون" or "مستثنی" or "مستثنا")
+                && !steps.Any(s => s.OnlyIf is not null || s.Branches.Count > 0)) { yield return Said(c); continue; }
+            // «اگر رد شد …»: something becomes of it
+            if (c.IsCondition && reading.SaidNo(c) && !reading.Outsider(c) && !steps.Any(s => s.OnReject is not null) && !conditions.Any(x => x.Outcome is not null || x.Text == Said(c))) yield return Said(c);
+        }
+        foreach (var words in reading.Unplaced) yield return words;
+
+        // ------------------------------------------------------------- information
+        // «کارمند درخواست را با … ثبت می‌کند»: with what
+        if (reading.Passages.FirstOrDefault(p => p.Act == Act.Start || p.Person) is { Labels.Count: 0, Clauses.Count: > 0 } start && start.Clauses.FirstOrDefault(c => c.HasVerb && c.At.FindIndex(i => text.Word(i) == "را") is > 0 and var ra && c.At.FindIndex(ra, i => text.Word(i) == "با") is > 0 and var with && with + 2 < c.At.Count) is { } bare) yield return Said(bare);
+        // («رئیس شعبه» is no information, nor is what still holds a verb)
+        foreach (var l in reading.Passages.SelectMany(p => p.Labels).Where(l => !l.YesNo))
+            if (reading.IsSomebody(l.Label) || ComposerText.Words(l.Label) is { Length: > 1 } words && (words[0] is "که" or "باید" or "اگر" || words[0] == "تا" && words[1] is not ("تاریخ" or "ساعت") || words[^1] is "باید" or "که" or "تا" or "اگر" || words.Any(w => Lexicon.Continuous.Contains(w)))) yield return l.Label;
+    }
+}

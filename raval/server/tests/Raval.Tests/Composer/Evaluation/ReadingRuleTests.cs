@@ -30,7 +30,10 @@ public class ReadingRuleTests
     {
         var (text, instructions, plan) = Rules.Value[name];
         var reading = new ProcessReading(text, instructions, ReadingEvaluationTests.Names);
-        Assert.Equal(string.Join('\n', plan), string.Join('\n', PlanLines.Of(reading, ReadingPlanner.Make(reading))));
+        var read = ReadingPlanner.Make(reading);
+        // («noted»: what the plan cannot hold is told)
+        if (plan.Contains("noted")) Assert.NotEmpty(read!.Notes);
+        Assert.Equal(string.Join('\n', plan.Where(l => l != "noted")), string.Join('\n', PlanLines.Of(reading, read)));
     }
 
     /// <summary>What a step is called: the work and what it is done on; who does it only where the text names no more, and then so that it is not

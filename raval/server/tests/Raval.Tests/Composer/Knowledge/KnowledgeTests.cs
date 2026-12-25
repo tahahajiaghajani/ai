@@ -99,6 +99,22 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
     }
 
     [Fact]
+    public async Task The_writer_of_a_description_is_known_without_a_name_in_the_plan()
+    {
+        // «بعد من تأیید می‌کنم»: also for someone who may not see the directory
+        var other = await app.Workspace();
+        var name = ComposerTestAppNames.Name("writer");
+        var user = await app.CreateUser(name);
+        await app.Grant(other, user, Raval.Core.Access.BuiltinLevels.Design.Id);
+        await app.DenyDirectory(user);
+        var who = Pipeline.ComposerTestApp.Ctx(user, name);
+        var r = await Resolve(who, new PlanActor { Text = "من", Kind = ActorKinds.Person, Name = "من" });
+        Assert.True(r.Resolved);
+        Assert.Equal("user", (string?)r.Rule!["rule"]);
+        Assert.Equal(user.ToString(), (string?)r.Rule["principals"]![0]!["id"]);
+    }
+
+    [Fact]
     public async Task Catalog_leaves_out_an_archived_workspace()
     {
         var (ws, designerId, _, designer) = await app.Designer();

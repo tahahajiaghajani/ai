@@ -81,6 +81,7 @@ internal static class Lexicon
         کن بکن بکنید نکن نکنید کنین بده بدهید بگذار بگذارید بذار بذارید بگیر بگیرید بپرس بپرسید بزن بزنید بردار بردارید برداریم بنویس بنویسید ببر ببرید برسان برسانید بخواه بخواهید بگو بگویید بگذرید بگذریم بگذر بیاور بیاورید
         بساز بسازید بسازین نکنند نکنیم نکنین ندهید ندهند ندهیم ندید ندین ندن نفرست نفرستید نفرستند نفرستن نگذار نگذارید نگذارند نذار نذارید نذارن نزن نزنید نزنند نزنن ننویس ننویسید ننویسند ننویسد ننویسه ننوشت ننوشتند نروند نشوند نشن
         دانست ندانست دانستند ندانستند نداند ندانند دونست ندونست ندونه
+        ببینه جداست کجاست کیست چیست
         """);
 
     /// <summary>Verbs that say something did not happen.</summary>
@@ -134,13 +135,15 @@ internal static class Lexicon
 
     /// <summary>Work named by a word that is information too («تغییر را برآورد می‌کند»): a step's name may hold it, nothing else
     /// turns on it.</summary>
-    public static readonly HashSet<string> WorkToo = Set("برآورد پیش‌بینی راه‌اندازی");
+    public static readonly HashSet<string> WorkToo = Set("برآورد پیش‌بینی راه‌اندازی تحلیل");
 
     /// <summary>A noun of work and the noun half of its verb («صدور» ↔ «صادر»).</summary>
     private static readonly HashSet<(string, string)> Pairs = [.. new[]
     {
         ("صدور", "صادر"), ("انتشار", "منتشر"), ("برگزاری", "برگزار"), ("تعیین", "مشخص"), ("تکمیل", "پر"), ("انتقال", "منتقل"), ("نوشته", "نویسد"), ("نوشتن", "نویسد"), ("نوشته", "بنویسد"), ("ارسال", "فرستاده"), ("ارسال", "بفرستد"),
         ("معرفی", "پیمانکار"), ("شمارش", "شمارد"), ("راه اندازی", "بیندازد"), ("اجرا", "اجرای"), ("انعقاد", "منعقد"), ("بستن", "بسته"), ("واریز", "پرداخت"), ("تأیید", "موافقت"), ("وصول", "دریافت"),
+        ("خرید", "خرد"), ("خرید", "بخرد"), ("خرید", "می‌خره"), ("خرید", "بخره"), ("خرید", "خریداری"), ("فروش", "فروشد"), ("فروش", "بفروشد"), ("ساخت", "سازد"), ("ساخت", "بسازد"), ("ارسال", "فرستد"), ("پرداخت", "پردازد"), ("پرداخت", "بپردازد"),
+        ("مطالعه", "خواند"), ("مطالعه", "بخواند"), ("شمارش", "بشمارد"), ("انعقاد", "بندد"), ("انعقاد", "ببندد"),
     }.Select(p => (ComposerText.Norm(p.Item1), ComposerText.Norm(p.Item2)))];
 
     public static bool SameWork(string a, string b) => Pairs.Contains((a, b)) || Pairs.Contains((b, a));
@@ -201,12 +204,17 @@ internal static class Lexicon
     public static readonly string[][] AtLeast = Phrases("حداقل", "دست کم", "دستکم", "یا بیشتر", "یا بالاتر", "به بالا", "و بالاتر", "و بیشتر");
     public static readonly string[][] Less = Phrases("کمتر از", "کم تر از", "پایین تر از", "پایینتر از", "زیر", "کوچکتر از", "کوچک تر از");
     public static readonly string[][] AtMost = Phrases("حداکثر", "تا سقف", "یا کمتر", "به پایین", "و کمتر");
+    /// <summary>Those of them that stand before the number («مبالغ حداقل ۵۰ میلیون تومان»).</summary>
+    public static readonly string[][] Limits = Phrases("حداقل", "دست کم", "دستکم", "حداکثر", "تا سقف");
 
     // ------------------------------------------------------------------ who
 
     /// <summary>Whoever starts a case, in the words descriptions use.</summary>
     public static readonly string[][] Applicants = Phrases("متقاضی", "درخواست کننده", "درخواستکننده", "درخواست دهنده", "درخواستدهنده", "اغازکننده", "اغاز کننده", "اغازگر", "کارمند", "همکار",
         "مشتری", "کاربر", "ثبت کننده", "صاحب حساب", "ارباب رجوع", "داوطلب", "پذیرنده", "گزارش دهنده", "پیشنهاد دهنده", "پیشنهاددهنده", "اعلام کننده", "شکایت کننده", "شاکی", "تقاضا کننده");
+
+    /// <summary>People the organisation serves, not its own.</summary>
+    public static readonly HashSet<string> Outside = Set("مشتری مشتریان پذیرنده ارباب داوطلب شاکی صاحب");
 
     /// <summary>Whoever it is that starts, said before anyone is named («هر کسی کلید لازم دارد …»، «همکارمان شماره پرونده را …»).</summary>
     public static readonly string[][] Anyone = Phrases("هر کی", "هرکی", "هر کس", "هرکس", "هر کسی", "هرکسی", "هر همکاری", "هر نفر", "هر کارمندی", "هر یک از کارکنان", "هر یک از همکاران", "هریک از کارکنان", "همکارمان", "همکاران", "کارکنان", "پرسنل", "طرف", "شخص", "فرد", "یک نفر",
@@ -241,11 +249,28 @@ internal static class Lexicon
     public static bool People(string w) => w is "کارکنان" or "همکاران" or "اعضای" or "بچه" or "های" or "پرسنل" or "کارشناسان";
 
     /// <summary>A word made for somebody by what they do («انباردار»، «تحویل‌دهنده»، «نگهبان»).</summary>
-    public static bool Doer(string w) => w.Length >= 5 && !Work.Contains(w) && !Data.Contains(w) && !Finite.Contains(w)
-        && (w.EndsWith("دار", StringComparison.Ordinal) && w is not ("مقدار" or "دیدار" or "پایدار" or "ناپایدار" or "هشدار" or "سردار") || w.EndsWith("دهنده", StringComparison.Ordinal) || w.EndsWith("کننده", StringComparison.Ordinal) || w.EndsWith("گیرنده", StringComparison.Ordinal)
+    public static bool Doer(string w) => !Work.Contains(w) && !Data.Contains(w) && !Finite.Contains(w)
+        && (Callings.Contains(w) || w.Length >= 5 && MadeOf(w));
+
+    /// <summary>What people are by their calling.</summary>
+    private static readonly HashSet<string> Callings = Set("""
+        مترجم ویراستار منشی مشاور وکیل پزشک مدرس سرایدار نگهبانی طراح نویسنده مدیرعامل مامور اپراتور تحویلدار معلم استاد معمار مربی پیک ممیز نقاش عکاس فیلمبردار خیاط آشپز پرستار بهیار داروساز روانشناس سردفتر سردبیر سرگروه سرشیفت
+        ذیحساب مجری گزارشگر دندانپزشک دامپزشک حسابرس کتابدار مدیرکل قائم‌مقام فرماندار بخشدار شهردار امدادگر آتش‌نشان متخصص نجار مکانیک
+        """);
+
+    /// <summary>What an engineer, a doctor is of («مهندس ناظر»، «دکتر درمانگاه»): their work, not their name.</summary>
+    public static readonly HashSet<string> Fields = Set("ساختمان ناظر طراح برق عمران تاسیسات شبکه نرم‌افزار سخت‌افزار مکانیک صنایع معمار فروش پروژه درمانگاه بیمارستان بانک شرکت شعبه معتمد مقیم کشیک اداره واحد ایمنی بهداشت کارخانه کارگاه مرکز");
+
+    private static bool MadeOf(string w) => (w.EndsWith("دار", StringComparison.Ordinal) && w is not ("مقدار" or "دیدار" or "پایدار" or "ناپایدار" or "هشدار" or "سردار") || w.EndsWith("دهنده", StringComparison.Ordinal) || w.EndsWith("کننده", StringComparison.Ordinal) || w.EndsWith("گیرنده", StringComparison.Ordinal)
             || w.EndsWith("بان", StringComparison.Ordinal) && w is not ("خیابان" or "زبان" or "پشتیبان") || w.EndsWith("کار", StringComparison.Ordinal) && w is not ("اشکار" or "ابتکار" or "افکار" or "شکار" or "انکار" or "همکار" or "پیکار" or "بدهکار" or "بستانکار" or "خودکار" or "سروکار" or "دستکار")
             || w.EndsWith("گر", StringComparison.Ordinal) && w is not ("دیگر" or "یکدیگر" or "همدیگر" or "لشگر" or "نمایشگر") || w.EndsWith("چی", StringComparison.Ordinal) && w is not ("هیچی" or "سرپیچی") || w.EndsWith("نگار", StringComparison.Ordinal) || w.EndsWith("دبیر", StringComparison.Ordinal) && w != "تدبیر" || w.EndsWith("پرداز", StringComparison.Ordinal)
-            || w is "مترجم" or "ویراستار" or "منشی" or "مشاور" or "وکیل" or "پزشک" or "مدرس" or "سرایدار" or "نگهبانی" or "طراح" || w is "نویسنده" or "مدیرعامل" or "مامور" or "اپراتور" or "تحویلدار");
+            );
+
+    /// <summary>What a «گروه» of is information, not people («گروه خونی»، «گروه کالا»).</summary>
+    public static readonly HashSet<string> Grouped = Set("خونی سنی شغلی کالا کالایی کالاها حساب حسابها مشتری مشتریان هدف اصلی فرعی درآمدی دارایی تحصیلی محصول محصولات");
+
+    /// <summary>Which unit it is, by what the case says of it («رئیس شعبهٔ مقصد»: of the branch chosen in «شعبهٔ مقصد»).</summary>
+    public static readonly HashSet<string> WhichUnit = Set("مقصد مبدا جدید فعلی قبلی درخواستی انتخابی منتخب پذیرنده تحویل‌گیرنده");
 
     // ------------------------------------------------------------------ what
 
@@ -277,9 +302,14 @@ internal static class Lexicon
         ["ساعات"] = "ساعت", ["موارد"] = "مورد", ["مدارک"] = "مدرک", ["اسناد"] = "سند", ["وثایق"] = "وثیقه", ["مبالغ"] = "مبلغ", ["مراحل"] = "مرحله", ["نظرات"] = "نظر", ["اقلام"] = "قلم", ["وجوه"] = "وجه", ["املاک"] = "ملک",
         ["روسا"] = "رییس", ["روسای"] = "رییس", ["مدارس"] = "مدرسه", ["وظایف"] = "وظیفه", ["نواقص"] = "نقص", ["مشاغل"] = "شغل", ["مناطق"] = "منطقه", ["اعضا"] = "عضو", ["اعضای"] = "عضو",
         ["نتایج"] = "نتیجه", ["شعب"] = "شعبه", ["تصاویر"] = "تصویر", ["تواریخ"] = "تاریخ", ["علل"] = "علت", ["دلایل"] = "دلیل", ["ادارات"] = "اداره", ["قطعات"] = "قطعه", ["خدمات"] = "خدمت", ["امور"] = "امور", ["افراد"] = "فرد", ["ارقام"] = "رقم",
+        ["اقساط"] = "قسط", ["سوابق"] = "سابقه", ["انواع"] = "نوع", ["اجناس"] = "جنس", ["اشخاص"] = "شخص", ["شکایات"] = "شکایت", ["پیشنهادات"] = "پیشنهاد", ["گزارشات"] = "گزارش", ["دفاتر"] = "دفتر", ["تخلفات"] = "تخلف",
+        ["معاملات"] = "معامله", ["نقاط"] = "نقطه", ["اعداد"] = "عدد", ["مقادیر"] = "مقدار",
     };
 
     public static string Singular(string w) => Plurals.GetValueOrDefault(w, w);
+
+    /// <summary>What things are counted in: no amount of money.</summary>
+    public static readonly HashSet<string> Counted = Set("روز ساعت هفته ماه سال دقیقه قسط نفر درصد عدد مورد بار فقره دستگاه متر کیلومتر امتیاز برگ جلد");
 
     public static readonly HashSet<string> Units = Set("روز روزه ساعت ساعته هفته ماه ماهه دقیقه سال ساله روزی");
 

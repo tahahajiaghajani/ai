@@ -30,9 +30,13 @@ internal sealed class LadderText
         public int End { get; set; }
         public List<SaidActor> Who { get; } = [];
         public string? Act { get; set; }
+        /// <summary>«بیشتر از ۵ تا ۲۰»: without the first.</summary>
+        public bool Above { get; init; }
         /// <summary>«… هم»: besides those of the rungs below.</summary>
         public bool Also { get; set; }
         public string? What { get; set; }
+        /// <summary>How long it may take («ظرف سه روز»).</summary>
+        public string? Within { get; set; }
         public Amount? Low { get; set; }
         public bool LowIn { get; set; }
         public Amount? High { get; set; }
@@ -186,7 +190,14 @@ internal sealed class LadderText
         foreach (var (phrases, side) in new[] { (Lexicon.Less, Side.Below), (Lexicon.More, Side.Over), (UpTo, Side.UpTo), (AtLeast, Side.From) })
         {
             if (_text.Starts(i, phrases, end) is not (> 0 and var n)) continue;
-            if (Read(i + n, end) is { } than && !(side == Side.From && At(i) == "از") && !Timed(than, i, end)) return Made(side, than.Next, than);
+            if (Read(i + n, end) is { } than && !(side == Side.From && At(i) == "از") && !Timed(than, i, end))
+            {
+                // «بیشتر از ۵ میلیارد تا ۲۰ میلیارد تومان»، «بالای ۵ و تا ۲۰ میلیارد»
+                var to = At(than.Next) == "و" ? than.Next + 1 : than.Next;
+                if (side is Side.Over or Side.From && _text.Starts(to, UpTo, end) is > 0 and var upTo && Read(to + upTo, end) is { } top && Whole(than, top) is { } bottom && bottom.Value < top.Value && !Timed(top, i, end))
+                    return new Rung { Side = Side.Between, From = i, To = top.Next - 1, A = bottom, B = top, Above = side == Side.Over };
+                return Made(side, than.Next, than);
+            }
             if (side is Side.Below or Side.Over && At(i + n) is "ان" or "این") return Made(side == Side.Over ? Side.OverThat : Side.BelowThat, i + n + (At(i + n + 1) is "مبلغ" or "مقدار" or "حد" or "سقف" ? 2 : 1));
         }
         if (_text.Starts(i, Rest, end) is > 0 and var rest) return Made(Side.Rest, i + rest);
@@ -301,13 +312,35 @@ internal sealed class LadderText
         var past = Math.Max(r.To, r.Who[^1].To);
         var after = rest.Where(i => i > past).SkipWhile(i => W(i) is "را" or "رو" or "باید" or "هم" or "نیز" or "ان" or "انها").ToList();
         var limit = _text.Durations.FirstOrDefault(d => d.Kind == SaidDuration.Deadline && d.From > past && d.To < r.End);
-        if (approves) r.Act = (limit is null ? "" : "ظرف " + _text.Raw(limit.From, limit.To) + " ") + (rest.Any(i => W(i) == "تصویب") ? "تصویب می‌کند" : "تأیید می‌کند");
-        else if (after.Count > 0 && (Lexicon.Finite.Contains(W(after[^1])) || Lexicon.JoinedVerb(W(after[^1]))) && W(after[^1]) is not ("است" or "باشد" or "هست")) r.Act = _text.Raw(after[0], after[^1]);
+        if (limit is not null)
+        {
+            r.Within = "ظرف " + _text.Raw(limit.From, limit.To);
+            var from = limit.From;
+            while (from - 1 > past && W(from - 1) is "ظرف" or "حداکثر" or "طی" or "مدت" or "در" or "تا" or "عرض") from--;
+            after.RemoveAll(i => i >= from && i <= limit.To);
+        }
+        if (approves) r.Act = rest.Any(i => W(i) == "تصویب") ? "تصویب می‌کند" : "تأیید می‌کند";
+        else if (after.Count > 0 && (Lexicon.Finite.Contains(W(after[^1])) || Lexicon.JoinedVerb(W(after[^1]))) && W(after[^1]) is not ("است" or "باشد" or "هست")) r.Act = Joined(after);
         var what = rest.Where(i => i < r.From && !Wrapping.Contains(W(i)) && !Lexicon.Approve.Contains(W(i))).ToList();
         if (what.Count > 0) r.What = _text.Raw(what[0], what[^1]);
         // more than a rung says: something else happens here
         return what.Count <= 6 && !rest.Any(i => i < r.From && (Lexicon.Finite.Contains(W(i)) || Lexicon.JoinedVerb(W(i))) && W(i) is not ("است" or "باشد" or "باشه" or "بود" or "کند" or "کنند"))
             && (r.Act is not null || after.All(i => Wrapping.Contains(W(i)) || limit is not null));
+    }
+
+    /// <summary>Some words of the text, those between them left out.</summary>
+    private string Joined(List<int> at)
+    {
+        var said = new StringBuilder();
+        for (var k = 0; k < at.Count;)
+        {
+            var to = k;
+            while (to + 1 < at.Count && at[to + 1] == at[to] + 1) to++;
+            if (said.Length > 0) said.Append(' ');
+            said.Append(_text.Raw(at[k], at[to]));
+            k = to + 1;
+        }
+        return said.ToString();
     }
 
     // ================================================================== from where to where
@@ -338,7 +371,7 @@ internal sealed class LadderText
                     break;
                 case Side.Between:
                     (r.Low, r.High) = (r.A, r.B);
-                    (r.LowIn, r.HighIn) = (!(before is { HighIn: true, High: { } same } && same.Value == r.A!.Value), !(before is { LowIn: true, Low: { } top } && top.Value == r.B!.Value));
+                    (r.LowIn, r.HighIn) = (!r.Above && !(before is { HighIn: true, High: { } same } && same.Value == r.A!.Value), !(before is { LowIn: true, Low: { } top } && top.Value == r.B!.Value));
                     break;
                 case Side.OverThat:
                     if (before?.High is not { } over) return false;
@@ -381,7 +414,9 @@ internal sealed class LadderText
         for (var i = 0; i < rungs.Count; i++)
         {
             var r = rungs[i];
-            var act = r.Act ?? rungs.Skip(i + 1).Select(x => x.Act).FirstOrDefault(a => a is not null) ?? rungs.Take(i).Select(x => x.Act).LastOrDefault(a => a is not null) ?? "تأیید می‌کند";
+            // (the verb said once for all of them, with its time unless this one has its own)
+            var of = r.Act is not null ? r : rungs.Skip(i + 1).FirstOrDefault(x => x.Act is not null) ?? rungs.Take(i).LastOrDefault(x => x.Act is not null);
+            var act = ((r.Within ?? of?.Within) is { } within ? within + " " : "") + (of?.Act ?? "تأیید می‌کند");
             var who = _text.Raw(r.Who[0].From, r.Who[^1].To);
             var limit = (r.Low, r.High) switch
             {

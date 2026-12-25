@@ -67,6 +67,9 @@ public sealed class PlanStep
     /// <summary>approval: what a rejection does — end (default) | initiator (back to the initiator to correct, then this
     /// step again) | previous (back to the step before) | continue (on to the next step).</summary>
     public string? OnReject { get; set; }
+    /// <summary>approval, <see cref="OnReject"/> previous: the id of the earlier step it goes back to, when it is not the one right
+    /// before («اگر مدیر مالی رد کرد، به رئیس شعبه برگردد»).</summary>
+    public string? RejectTo { get; set; }
     /// <summary>The step happens only when this holds (else it is skipped).</summary>
     public PlanCondition? OnlyIf { get; set; }
     /// <summary>Outcomes besides approve/reject the step offers (Persian labels; the compiler makes the keys).</summary>
@@ -137,6 +140,8 @@ public sealed class PlanActor
     public string? Pick { get; set; }
     /// <summary>sameAs: the earlier step's id.</summary>
     public string? Step { get; set; }
+    /// <summary>Others who may do it instead («رئیس شعبه <em>یا</em> معاون شعبه»): whoever of them takes it first.</summary>
+    public List<PlanActor>? Or { get; set; }
     /// <summary>What the description says right after these words, when it may be a name («مدیر مالی | حسین موسوی»): only the
     /// directory reads it, to recognise a person it holds; it never reaches a model.</summary>
     public string? After { get; set; }

@@ -53,11 +53,11 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
 
     public async Task<ActorResolution> Resolve(UserContext who, PlanActor actor, ResolveContext context, CancellationToken ct = default)
     {
-        var run = new Run(db, actor, context, ct);
+        var run = new Run(db, who, actor, context, ct);
         return await run.Go();
     }
 
-    private sealed class Run(Db db, PlanActor actor, ResolveContext context, CancellationToken ct)
+    private sealed class Run(Db db, UserContext me, PlanActor actor, ResolveContext context, CancellationToken ct)
     {
         private CatalogSnapshot Catalog => context.Catalog;
         private bool Directory => Catalog.CanViewDirectory;
@@ -216,6 +216,8 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
         private async Task<ActorResolution> PersonByName(string name, string? unit)
         {
             var n = ComposerText.Name(name);
+            // «بعد من تأیید می‌کنم»: whoever writes the description, whom they may always name
+            if (ComposerText.Norm(name) == Reading.WriterText.Writer && await User(me.Id) is { } writer) return Person(writer);
             if (!Directory) return NoDirectory("شخص");
             if (n.Length == 0) return Ask($"«{Words}» کیست؟", [], allowText: true);
             var people = await Users(n);

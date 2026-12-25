@@ -39,7 +39,7 @@ internal static class PlanLines
         if (s.Due is { } due) parts.Add("due " + due);
         if (s.Wait is { } wait) parts.Add(wait);
         if (s.OnlyIf is { } on) parts.Add("if " + Condition(on));
-        if (s.OnReject is { } back) parts.Add("reject " + back);
+        if (s.OnReject is { } back) parts.Add("reject " + (s.RejectTo is { } where ? "to " + where : back));
         if (s.Escalation is { } late) parts.Add($"late {late.After} {late.Action}{(late.To is { } to ? " " + Who(to) : "")}");
         return string.Join(" ", parts);
     }
@@ -53,7 +53,7 @@ internal static class PlanLines
         ActorKinds.SameAs => "as " + a.Step,
         ActorKinds.Skill => $"skill {a.Name} {a.Levels}",
         _ => a.Kind + " " + (a.Name ?? a.Text) + (a.Unit is { } u ? " in " + u : ""),
-    } + (a.Pick is { } p ? " " + p : "");
+    } + (a.Pick is { } p ? " " + p : "") + string.Concat((a.Or ?? []).Select(x => "|" + Who(x)));
 
     private static string Condition(PlanCondition c)
     {
