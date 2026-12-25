@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Raval.Core.Persian;
 using static Raval.Modules.Demo.DemoBpmn;
 
 namespace Raval.Modules.Demo;
@@ -500,7 +501,7 @@ public sealed class DemoHr : IDemoWorkspace
             ["duties"] = "توسعه و نگهداری سامانه‌های بانکداری اینترنتی، بازبینی کد و همکاری در طراحی سرویس‌ها",
             ["skills"] = "C#، ASP.NET Core، PostgreSQL، آزمون‌نویسی خودکار", ["proposedSalary"] = 600_000_000, ["neededBy"] = ctx.StepDay(45),
         }, ct);
-        await Hire(ctx, dev, "dev.head", ceo: false, ["سعید مرادی", "نگار امینی", "پویا شفیعی"], "نگار امینی",
+        await Hire(ctx, dev, "dev.head", ceo: false, ["سعید مرادی", "نگار امینی", "پویا شفیعی"], "نگار امینی", contract: 118,
             [(-17, "10:30"), (-16, "11:15"), (-12, "14:20"), (-10, "10:00"), (-8, "12:30")], ct);
 
         // three project controllers: above two people, so the CEO approves as well
@@ -512,13 +513,13 @@ public sealed class DemoHr : IDemoWorkspace
             ["duties"] = "برنامه‌ریزی و کنترل زمان و هزینهٔ پروژه‌های فناوری، تهیهٔ گزارش‌های پیشرفت ماهانه",
             ["skills"] = "MSP، تحلیل ارزش کسب‌شده، گزارش‌نویسی", ["proposedSalary"] = 450_000_000, ["neededBy"] = ctx.StepDay(60),
         }, ct);
-        await Hire(ctx, pmo, "pmo.head", ceo: true, ["مهسا کرمانی", "علیرضا توکلی", "هانیه رسولی", "کاوه نادری"], "مهسا کرمانی",
+        await Hire(ctx, pmo, "pmo.head", ceo: true, ["مهسا کرمانی", "علیرضا توکلی", "هانیه رسولی", "کاوه نادری"], "مهسا کرمانی", contract: 119,
             [(-14, "09:30"), (-13, "13:10"), (-12, "10:40"), (-9, "11:00"), (-7, "14:00"), (-5, "10:20")], ct);
     }
 
     /// <summary>A recruitment case along its presentation path: review, approvals, screening with resumes, the initiator's
     /// interview and the contract, each step when <paramref name="at"/> says (<see cref="DemoContext.At"/>).</summary>
-    private static async Task Hire(DemoContext ctx, DemoCase c, string initiator, bool ceo, string[] candidates, string chosen,
+    private static async Task Hire(DemoContext ctx, DemoCase c, string initiator, bool ceo, string[] candidates, string chosen, int contract,
         (int Day, string Clock)[] at, CancellationToken ct)
     {
         var next = 0;
@@ -554,7 +555,7 @@ public sealed class DemoHr : IDemoWorkspace
         await Then();
         await ctx.CompleteTask("hr.expert", c.Id, Recruitment.Contract, null, new JsonObject
         {
-            ["startDate"] = ctx.StepDay(30), ["contractNumber"] = $"ق-{c.Number}",
+            ["startDate"] = ctx.StepDay(30), ["contractNumber"] = PaperNumber(ctx, "ق", contract),
         }, ct: ct);
         await ctx.ExpectEnded(c.Id, Recruitment.Hired, ct);
     }
@@ -568,7 +569,7 @@ public sealed class DemoHr : IDemoWorkspace
             ["employee"] = ctx.UserValue("ali.rezaei"), ["personnelNumber"] = "0950", ["unit"] = ctx.UnitValue("it-infra"),
             ["lastWorkingDay"] = ctx.StepWorkingDay(-1), ["reason"] = "resignation", ["notes"] = "استعفا برای ادامهٔ تحصیل در خارج از کشور",
         }, ct);
-        await Clear(ctx, ali, manager: "infra.head", handoverTo: "infra.head", loan: 45_000_000, advance: 0,
+        await Clear(ctx, ali, manager: "infra.head", handoverTo: "infra.head", loan: 45_000_000, advance: 0, certificate: 41,
             [(-14, "13:30"), (-13, "09:10"), (-13, "11:45"), (-12, "08:50"), (-12, "13:20")], ct);
 
         // an accountant who retired
@@ -578,13 +579,13 @@ public sealed class DemoHr : IDemoWorkspace
             ["employee"] = ctx.UserValue("mina.sadri"), ["personnelNumber"] = "0951", ["unit"] = ctx.UnitValue("fin-acc"),
             ["lastWorkingDay"] = ctx.StepDay(0), ["reason"] = "retirement", ["notes"] = "بازنشستگی پس از سی سال خدمت",
         }, ct);
-        await Clear(ctx, mina, manager: "fin.acc", handoverTo: "fin.acc", loan: 0, advance: 12_000_000,
+        await Clear(ctx, mina, manager: "fin.acc", handoverTo: "fin.acc", loan: 0, advance: 12_000_000, certificate: 42,
             [(-9, "11:00"), (-9, "14:10"), (-8, "10:30"), (-8, "13:00"), (-7, "09:30")], ct);
     }
 
     /// <summary>A clearance along its presentation path: the four parallel branches, then the final approval, each step when
     /// <paramref name="at"/> says (<see cref="DemoContext.At"/>).</summary>
-    private static async Task Clear(DemoContext ctx, DemoCase c, string manager, string handoverTo, long loan, long advance,
+    private static async Task Clear(DemoContext ctx, DemoCase c, string manager, string handoverTo, long loan, long advance, int certificate,
         (int Day, string Clock)[] at, CancellationToken ct)
     {
         await ctx.At(at[0].Day, at[0].Clock, ct);
@@ -602,9 +603,14 @@ public sealed class DemoHr : IDemoWorkspace
         await ctx.At(at[3].Day, at[3].Clock, ct);
         await ctx.CompleteTask("sec.archive", c.Id, Clearance.Documents, null, new JsonObject { ["documentsReturned"] = true }, ct: ct);
         await ctx.At(at[4].Day, at[4].Clock, ct);
-        await ctx.CompleteTask("hr.head", c.Id, Clearance.FinalApproval, "approve", new JsonObject { ["certificateNumber"] = $"ت-{c.Number}" }, ct: ct);
+        await ctx.CompleteTask("hr.head", c.Id, Clearance.FinalApproval, "approve", new JsonObject { ["certificateNumber"] = PaperNumber(ctx, "ت", certificate) }, ct: ct);
         await ctx.ExpectEnded(c.Id, Clearance.Done, ct);
     }
+
+    /// <summary>The number HR gives a paper it issues (a contract, a clearance certificate): its series, the Jalali year of the
+    /// step and a serial («ق/۱۴۰۵/۱۱۸») — not the case's number, which follows the year the case began in (DemoTimes).</summary>
+    private static string PaperNumber(DemoContext ctx, string series, int serial) =>
+        PersianText.ToPersianDigits($"{series}/{Jalali.ToJalali(ctx.StepDate.ToDateTime(TimeOnly.MinValue)).Year}/{serial}");
 
     private static async Task TrainingCourses(DemoContext ctx, CancellationToken ct)
     {

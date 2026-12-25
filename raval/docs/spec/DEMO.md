@@ -554,6 +554,14 @@ built, as docs/DEMO_FA.md quotes it:
 `Demo/DemoTimesTests.cs` seeds the demo on a Sunday night, a Wednesday afternoon and after Nowruz with the clock pinned
 and reads the guide's process analysis table, the HR dashboard's clearance tile and the risk register's insight.
 
+A history that reaches back across Nowruz keeps the year before's holidays and numbers: the seeder adds the fixed official
+holidays of the build's Jalali year, the year before and the year after (the server's start-up seeds only this and next
+year's), and `DemoTimes` numbers each process's cases again by the Jalali year each began in (a case begun in Esfand of a
+package built in Farvardin 1406 is `LV-1405-…`), leaving the counters at each year's last number so the presenter's next
+case takes its own year's; the notifications and the seeder's notes name the new numbers, and HR's contract and clearance
+certificate numbers are papers of their own, not the case's. `DemoTimesTests` seeds on 2 Farvardin on a server installed
+that year to check it.
+
 ### 4.8 Scenario tests (each owner, own test file)
 
 `server/tests/Raval.Tests/Demo/Demo<Workspace>Tests.cs` on `TestApp`:

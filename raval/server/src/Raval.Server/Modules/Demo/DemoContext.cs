@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
@@ -129,6 +130,17 @@ public sealed partial class DemoContext
 
     /// <summary>A note for the operator (shown by <c>raval demo-package</c> and kept in the package manifest).</summary>
     public void Note(string text) => _notes.Add(text);
+
+    /// <summary>The notes name the cases by the numbers <see cref="DemoTimes"/> gave them after their times (all at once: a
+    /// case may take the number another gave up).</summary>
+    internal void Renumbered(IReadOnlyCollection<DemoRenumbered> cases)
+    {
+        // a number two processes gave (no prefix) names neither for sure
+        var map = cases.GroupBy(x => x.From, StringComparer.Ordinal).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().To, StringComparer.Ordinal);
+        if (map.Count == 0) return;
+        var numbers = new Regex(string.Join("|", map.Keys.OrderByDescending(k => k.Length).Select(Regex.Escape)), RegexOptions.CultureInvariant);
+        for (var i = 0; i < _notes.Count; i++) _notes[i] = numbers.Replace(_notes[i], m => map[m.Value]);
+    }
 
     /// <summary>Adds a workspace name to <paramref name="username"/>'s <c>attributes.demoHint</c> (the quick sign-in shows where each
     /// person appears: «منابع انسانی»، «مدیریت پروژه»، «اسناد»). Written once at the end of seeding.</summary>
