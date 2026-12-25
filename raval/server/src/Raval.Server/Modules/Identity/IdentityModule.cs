@@ -43,7 +43,7 @@ public sealed class IdentityModule : IModule
         services.AddScoped<Core.Realtime.ILiveCredentialCheck, LiveCredentialCheck>();
         services.AddTransient<IStartupFilter, ApiTokenScopeStartupFilter>();
 
-        services.TryAddSingleton(sp => new Raval.Core.Security.OutboundGuard(sp.GetRequiredService<RavalOptions>()));
+        services.TryAddSingleton(_ => new Raval.Core.Security.OutboundGuard(options));
         services.AddSingleton<ILdapGateway, LdapGateway>();
         services.AddSingleton<LdapConnector>();
         services.AddSingleton<DirectoryService>();

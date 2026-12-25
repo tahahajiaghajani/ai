@@ -39,7 +39,7 @@ public sealed class AutomationModule : IModule
         // scoped: notifications and the process engine are per request/job
         services.AddScoped<RuleRunner>();
         // webhooks: no redirects (a redirect could leave the allow-list), 10-second budget enforced per call
-        services.TryAddSingleton(sp => new Raval.Core.Security.OutboundGuard(sp.GetRequiredService<RavalOptions>()));
+        services.TryAddSingleton(_ => new Raval.Core.Security.OutboundGuard(options));
         services.AddHttpClient(HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(AutomationSettings.WebhookTimeoutSeconds + 5))
             .ConfigurePrimaryHttpMessageHandler(sp => sp.GetRequiredService<Raval.Core.Security.OutboundGuard>().Handler());
         services.AddJobHandler<DispatchJob>();

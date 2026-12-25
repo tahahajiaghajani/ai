@@ -51,7 +51,7 @@ public sealed class AiModule : IModule
                 MaxConnectionsPerServer = 256,
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             });
-        services.TryAddSingleton(sp => new Raval.Core.Security.OutboundGuard(sp.GetRequiredService<RavalOptions>()));
+        services.TryAddSingleton(_ => new Raval.Core.Security.OutboundGuard(options));
         services.AddHttpClient(AiHttp.Direct, c => c.Timeout = Timeout.InfiniteTimeSpan)
             .ConfigurePrimaryHttpMessageHandler(sp => new SocketsHttpHandler
             {

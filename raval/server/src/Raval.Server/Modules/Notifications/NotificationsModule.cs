@@ -56,7 +56,7 @@ public sealed class NotificationsModule : IModule
 
     public void ConfigureServices(IServiceCollection services, RavalOptions options)
     {
-        services.TryAddSingleton(sp => new Raval.Core.Security.OutboundGuard(sp.GetRequiredService<RavalOptions>()));
+        services.TryAddSingleton(_ => new Raval.Core.Security.OutboundGuard(options));
         services.AddSingleton<IEmailSender, MailKitEmailSender>();
         services.AddSingleton<ISmsSender, HttpSmsSender>();
         // the gateway's redirects are followed, each hop only where OutboundGuard lets it

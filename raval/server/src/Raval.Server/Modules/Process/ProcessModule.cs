@@ -38,7 +38,7 @@ public sealed class ProcessModule : IModule
         services.AddSingleton<AiTaskCalls>();
         // redirects are followed by the connector itself, hop by hop, against the allowed hosts (never by the handler); every
         // hop's connection goes only where OutboundGuard lets it
-        services.TryAddSingleton(sp => new Raval.Core.Security.OutboundGuard(sp.GetRequiredService<RavalOptions>()));
+        services.TryAddSingleton(_ => new Raval.Core.Security.OutboundGuard(options));
         services.AddHttpClient(ExternalConnectors.HttpClientName, c => c.Timeout = Timeout.InfiniteTimeSpan)
             .ConfigurePrimaryHttpMessageHandler(sp => sp.GetRequiredService<Raval.Core.Security.OutboundGuard>().Handler());
         services.AddScoped<ProcessEngine>();
