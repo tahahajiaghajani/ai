@@ -101,6 +101,7 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         if (Windows) await WindowsDatabase();
         else await DevDatabase();
         await MigrateAndSeed();
+        await CheckOutboundHosts();
         FirstRun();
         Models();
         if (Windows) { AppService(); Integrate(); }
@@ -551,6 +552,33 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         await Seeder.Run(db, new InstallLogger(log));
         _usersExist = await db.Scalar<bool>("select exists(select 1 from iam.users where deleted_at is null)");
         NpgsqlConnection.ClearAllPools();
+    }
+
+    /// <summary>
+    /// The hosts the settings and rows of the database name (SMTP, the SMS gateway, the domain controllers, the AI servers)
+    /// that the outbound guard refuses as addresses of this server or link-local ones (<see cref="OutboundHosts"/>): an
+    /// upgrade from a version before the guard leaves a relay or a model server on this machine unreached without a word
+    /// until a notification is missed. Each is told with the outbound.allowLocal entries that would let the server reach
+    /// it; never written here: opening this machine's services is the operator's decision, not the database's.
+    /// </summary>
+    private async Task CheckOutboundHosts()
+    {
+        try
+        {
+            await using var c = new NpgsqlConnection(PgServer.ConnectionString(_cfg.Db.Host, _cfg.Db.Port, _cfg.Db.Database, _cfg.Db.Username, _cfg.Db.Password, 15));
+            await c.OpenAsync();
+            using var soon = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            foreach (var r in await Modules.Admin.OutboundHosts.Check(new OutboundGuard(_cfg), await Modules.Admin.OutboundHosts.Read(c, soon.Token), soon.Token))
+                log.Warn(r.Entries.Count > 0
+                    ? $"{r.Host.What} at {r.Host.Address} is this server or a link-local address, which Raval does not call unless raval.json allows it: "
+                      + $"if it is meant to be reached, add {string.Join(", ", r.Entries.Select(e => $"\"{e}\""))} to \"outbound\": {{ \"allowLocal\": [ ... ] }} in {ConfigFile} "
+                      + $"and restart the {_names.AppService} service"
+                    : $"{r.Host.What} at {r.Host.Address} is the database server's port, which Raval does not call: correct it in the settings");
+        }
+        catch (Exception e) when (e is NpgsqlException or OperationCanceledException or System.Text.Json.JsonException or InvalidOperationException or System.Net.Sockets.SocketException)
+        {
+            log.Warn($"the hosts the settings name were not checked against outbound.allowLocal ({e.Message})");
+        }
     }
 
     private void PreUpgradeBackup(int pending)

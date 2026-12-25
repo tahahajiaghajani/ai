@@ -59,6 +59,26 @@ public class OutboundGuardTests(TestApp app) : IClassFixture<TestApp>
         Assert.Null(db.Refusal(IPAddress.Parse("10.9.8.7"), 443));
     }
 
+    /// <summary>The entry of outbound.allowLocal that opens a refused address and port is named (what the health page, the
+    /// alert and <c>raval setup</c> tell), and none opens the database server's port.</summary>
+    [Fact]
+    public void The_entry_that_would_open_a_refused_address_is_named_but_never_for_the_database_port()
+    {
+        var guard = new OutboundGuard([], "127.0.0.1", 5432);
+        Assert.Equal("127.0.0.1:25", guard.EntryFor(IPAddress.Loopback, 25));
+        Assert.Equal("127.0.0.1:25", guard.EntryFor(IPAddress.Parse("::ffff:127.0.0.1"), 25));
+        Assert.Equal("[::1]:11434", guard.EntryFor(IPAddress.IPv6Loopback, 11434));
+        Assert.Equal("169.254.0.25:25", guard.EntryFor(IPAddress.Parse("169.254.0.25"), 25));
+        Assert.Null(guard.EntryFor(IPAddress.Loopback, 5432));
+        Assert.Null(guard.EntryFor(IPAddress.Parse("192.0.2.10"), 25));
+        // written into raval.json, the entry opens that address and port, and only them
+        var opened = new OutboundGuard(["127.0.0.1:25", "[::1]:11434"], "127.0.0.1", 5432);
+        Assert.Null(opened.Refusal(IPAddress.Loopback, 25));
+        Assert.Null(opened.Refusal(IPAddress.IPv6Loopback, 11434));
+        Assert.NotNull(opened.Refusal(IPAddress.Loopback, 26));
+        Assert.Null(opened.EntryFor(IPAddress.Loopback, 25));
+    }
+
     /// <summary>A tiny HTTP server on loopback (or <c>on</c>): counts its connections, answers what <paramref name="answer"/> writes.</summary>
     private sealed class Listener : IAsyncDisposable
     {

@@ -64,9 +64,23 @@ public class DevSetupTests
                 await PublicIsTheSuperusers(c, role);
             }
 
+            // hosts on this machine the settings name (a relay, a model server) that raval.json does not open: told by the
+            // upgrade with the entries that would open them, never written into raval.json
+            await using (var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString))
+                await c.ExecuteAsync("""
+                    insert into core.settings (key, value) values ('notifications', '{"emailEnabled": true, "smtpHost": "127.0.0.1", "smtpPort": 25}')
+                    on conflict (key) do update set value = excluded.value;
+                    insert into ai.providers (id, name, kind, base_url, enabled) values (gen_random_uuid(), 'Ollama', 'openai', 'http://[::1]:11434/v1', true);
+                    """);
+
             // a second run is an upgrade in place: same secrets, same ports, same first-run token
             var before = File.ReadAllText(config.ConfigFile);
             Assert.Equal(0, await Cli.Run("setup", ["--dev", "--data-dir", dataDir]));
+            var upgradeLog = File.ReadAllText(Path.Combine(dataDir, "logs", "setup.log"));
+            Assert.Contains("email (SMTP) at 127.0.0.1:25 is this server", upgradeLog);
+            Assert.Contains("add \"127.0.0.1:25\" to \"outbound\"", upgradeLog);
+            Assert.Contains("AI server \"Ollama\" at [::1]:11434", upgradeLog);
+            Assert.Contains("add \"[::1]:11434\"", upgradeLog);
             var again = RavalConfig.Load(dataDir);
             Assert.Equal(config.Security.MasterKey, again.Security.MasterKey);
             Assert.Equal(config.Db.Password, again.Db.Password);

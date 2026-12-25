@@ -1014,10 +1014,13 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   `system.key_exported` / `system.key_escrow_verified` / `system.key_escrow_refused`, security officers told
   `system.key_exported`; health check `key_escrow` warns until the key in use has one), retention cleanup job
   (`RetentionSettings`), audit verify weekly, health checks endpoint for the admin page (db, disk, queue, AI, backup
-  age, key escrow, certificate expiry),
+  age, key escrow, certificate expiry, email and SMS whose deliveries fail),
   health alerts (`HealthAlertService`: every server every minute, disk / stuck queue / jobs out of attempts / lasting
-  memory pressure / AI down / certificate expiry, throttled per key in `core.health_alerts`, notification kind
-  `system.alert`), the queue's dead-letter view (`DeadLetterService`: failed and dead jobs grouped by kind and error
+  memory pressure / AI down / certificate expiry / email or SMS failing for 15 minutes with none going — a delivery
+  that fails for good, such as a host `OutboundGuard` refuses, ends its job without a retry, so `DeliveryHealth` tells
+  it with the newest error and the outbound.allowLocal entries a refused host needs —, throttled per key in
+  `core.health_alerts`, notification kind `system.alert`; `raval setup` warns of the hosts the settings name that the
+  guard refuses, with those entries, `OutboundHosts`), the queue's dead-letter view (`DeadLetterService`: failed and dead jobs grouped by kind and error
   signature, audited bulk retry and discard, job data with secrets masked), metrics
   in Prometheus text (`/api/admin/metrics`), anonymous probes `/api/health` (database round trip) and
   `/api/health/ready`, backpressure (`Backlog`: work a person asks for is refused with 429 `queue_full` past the

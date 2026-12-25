@@ -241,6 +241,18 @@ UNC path — those are raval.json's (`RavalOptions`); hosts called by function s
 | LDAP (sign-in, sync) | settings `directory.host`, `fallbackHosts` | every address of the host passes `OutboundGuard.Check` before the library connects; bind is Basic with the settings' account or anonymous — never Negotiate with the service's Windows credentials | same test |
 | Restore confirmation | the person restoring | says in Persian that the file's accounts and passwords replace the server's, and to restore only a file from a trusted source | `PackageRestore.test.tsx`, `BackupRestoreTests.The_restore_prompt_says_that_the_files_accounts_replace_the_servers` |
 
+A refusal is not silent. An email or SMS the guard refuses fails for good (its job ends without a retry) and is told:
+the health page's check «اعلان‌ها (ایمیل و پیامک)» and the alerts `notify:email` / `notify:sms` (`DeliveryHealth`,
+`AlertRules.Delivery`, ManageSystem, after 15 minutes) name a channel that is on and whose deliveries failed with none
+going since — within a day and since the notification settings were saved —, quote the newest error and, for a refused
+host, the outbound.allowLocal entries it needs (`OutboundGuard.EntryFor`: never one for the database's port); one
+delivery that goes resolves it. An upgrade tells it before anyone misses a notice: `raval setup` resolves the hosts the
+settings and rows name (SMTP, the SMS gateway, the domain controllers, the enabled AI servers: `OutboundHosts`) and
+warns of each the guard refuses, with the entries that would open it — it never writes them into raval.json (proof:
+`HealthAlertTests.EmailsTheOutboundGuardRefusesAreToldWithTheEntryTheirHostNeeds`,
+`OutboundGuardTests.The_entry_that_would_open_a_refused_address_is_named_but_never_for_the_database_port`,
+`DevSetupTests.Setup_twice_then_status_backup_restore`).
+
 Known limits: the directory library resolves a controller's name again after the guard's check (an answer that changes
 in between is not caught); through a proxy the target is checked by name, and a name only the proxy resolves passes; a
 ManageAi administrator's model upload reaches llama.cpp's GGUF parser after `Gguf.Read` checked its header and metadata,
