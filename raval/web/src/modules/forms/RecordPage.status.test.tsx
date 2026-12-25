@@ -46,13 +46,18 @@ const view = (status: RecordView["record"]["status"], workflow: RecordView["work
   workflow,
 });
 
-async function headerTags(v: RecordView) {
+async function header(v: RecordView) {
   fakeApi({ [`GET ${R}`]: () => v });
   const page = await renderRoutes([{ path: "/forms/:id/records/:rid", element: <RecordPage /> }], R);
-  await waitFor(() => !!page.div.querySelector(".raval-page-header h4")?.textContent?.includes("چاپگر طبقهٔ سوم"), "the record");
-  const tags = [...page.div.querySelectorAll(".raval-page-header .ant-tag")].map((t) => t.textContent?.trim());
+  await waitFor(() => !!page.div.querySelector(".raval-page-header h4")?.textContent?.includes(v.record.title ?? ""), "the record");
+  const head = page.div.querySelector(".raval-page-header")!;
+  const tags = [...head.querySelectorAll(".ant-tag")].map((t) => ({ text: t.textContent?.trim(), ltr: t.classList.contains("ltr") }));
   await page.unmount();
   return tags;
+}
+
+async function headerTags(v: RecordView) {
+  return (await header(v)).map((t) => t.text);
 }
 
 describe("the record page's status", () => {
@@ -71,5 +76,16 @@ describe("the record page's status", () => {
   it("of a form without a workflow says it is submitted", async () => {
     const tags = await headerTags(view("submitted", null));
     expect(tags).toContain("ثبت‌شده");
+  }, 30_000);
+});
+
+describe("the record page of a case's record", () => {
+  // the record a case made carries the case's number (RecordStore.NumberFor): the header names it by that number, left to right
+  it("names it by its case's number, beside «متصل به پرونده»", async () => {
+    const v = view("submitted", null);
+    const record = { ...v, record: { ...v.record, number: "RK-1405-0005", title: "تأخیر تأمین‌کننده", processInstanceId: "i1" } };
+    const tags = await header(record);
+    expect(tags).toContainEqual({ text: "RK-1405-0005", ltr: true });
+    expect(tags.map((t) => t.text)).toContain("متصل به پرونده");
   }, 30_000);
 });
