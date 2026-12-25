@@ -424,6 +424,8 @@ Permissions:
 - the IT units (subunits included) may report risks and change requests;
 - `project-manager` may start invoices;
 - `finance-team` sees invoices;
+- `it.deputy` and `ceo` read risks and invoices (the sheba masked) and monitor the four processes, so the PMO's
+  dashboard reads for them as for the PMO;
 - `managers` may start charters.
 
 Processes:

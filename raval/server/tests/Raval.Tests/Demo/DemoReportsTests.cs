@@ -85,6 +85,53 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
         Assert.DoesNotContain("manage_reports", read);
     }
 
+    // ============================================================================================ above the PMO
+    /// <summary>
+    /// Those above the project office — the IT deputy and the CEO, readers of its dashboard — read its risks and invoices and
+    /// monitor its cases: the dashboard reads for them as for the PMO head, every widget with his rows (none of them «منبع
+    /// دادهٔ گزارش پیدا نشد.», nor a case's status masked), while the contractor's Sheba stays masked for them to its last
+    /// four digits, as for everyone outside the PMO and finance.
+    /// </summary>
+    [DbFact]
+    public async Task ThePmoDashboardReadsForThoseAboveThePmoAsForItsHead()
+    {
+        var id = await DashboardId(DemoReports.Pmo.Dashboard);
+        async Task<Dictionary<string, (string Title, string Rows)>> Widgets(string person)
+        {
+            // as the widgets read the data now (a run's result is otherwise kept a minute)
+            demo.App.Services.GetRequiredService<Raval.Modules.Reports.ReportCache>().Clear();
+            var run = await (await S.As(person)).PostJson($"/api/dashboards/{id}/run", new { });
+            return run["widgets"]!.AsArray().ToDictionary(w => w!["id"]!.GetValue<string>(), w => w!["ok"]?.GetValue<bool>() == true
+                ? (w["report"]!["title"]!.GetValue<string>(), w["output"]!["result"]!["rows"]!.ToJsonString())
+                : ("?", "not run: " + w.ToJsonString()));
+        }
+        var head = await Widgets(DemoReports.Pmo.Owner);
+        Assert.Equal(DemoReports.Pmo.Reports.Count, head.Count);
+        foreach (var person in DemoPmo.Overseers)
+        {
+            var theirs = await Widgets(person);
+            foreach (var (widget, (title, rows)) in head)
+            {
+                Assert.DoesNotContain("not run", rows);
+                var their = theirs.GetValueOrDefault(widget).Rows;
+                output.WriteLine($"{person} «{title}»: {their}");
+                Assert.True(their == rows, $"{person} reads «{title}» as {their}; the PMO head as {rows}");
+            }
+        }
+
+        // every invoice, its Sheba masked
+        var invoices = await Db.Scalar<Guid>("select id from forms.forms where key = @key and deleted_at is null", new { key = DemoPmo.InvoiceKey });
+        var count = await Db.Scalar<long>("select count(*) from forms.records where form_id = @invoices and deleted_at is null and status <> 'draft'", new { invoices });
+        Assert.True(count > 0);
+        foreach (var person in DemoPmo.Overseers)
+        {
+            var list = await (await S.As(person)).GetJson($"/api/forms/{invoices}/records?pageSize=100");
+            var shebas = list["items"]!.AsArray().Select(i => i!["data"]!["sheba"]!.GetValue<string>()).ToList();
+            Assert.Equal(count, shebas.Count);
+            Assert.All(shebas, s => Assert.Matches("^••••[0-9]{4}$", s));
+        }
+    }
+
     // ============================================================================================ outside the readers
     [DbFact]
     public async Task SomeoneOutsideTheReadersIsRefused()

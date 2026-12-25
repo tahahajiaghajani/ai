@@ -178,6 +178,10 @@ public sealed class DemoPmo : IDemoWorkspace
         "fin.treasury", "legal.head",
     ];
 
+    /// <summary>Who oversees the PMO from above it: they read its risks and invoices (the contractor's Sheba masked) and
+    /// monitor its four processes, so its dashboard reads for them as for the PMO (docs/DEMO_FA.md).</summary>
+    public static readonly string[] Overseers = ["it.deputy", DemoDirectory.RootManager];
+
     public int Order => 20;
     public string Key => WorkspaceKey;
 
@@ -208,6 +212,12 @@ public sealed class DemoPmo : IDemoWorkspace
         await ctx.EnsurePermissionLevel(ReadSensitiveLevel, "خواندن با داده‌های حساس",
             "دسترسی «خواندن» به‌علاوهٔ دیدن فیلدهای حساس بدون ماسک (مانند شمارهٔ شبا)", BuiltinLevels.ReadLevel.Perms | Perm.ViewSensitive, ct);
         await ctx.Grant(invoice.SecurableId, DemoPrincipal.Group("finance-team"), ReadSensitiveLevel, "تیم مالی صورتحساب‌ها را با شمارهٔ شبای کامل می‌بیند", ct: ct);
+        // the IT deputy and the CEO read the risks and the invoices (the PMO's dashboard is theirs as well); the Sheba stays
+        // masked for them as for everyone outside the PMO and finance
+        foreach (var person in Overseers)
+            foreach (var form in new[] { risk, invoice })
+                await ctx.Grant(form.SecurableId, DemoPrincipal.Person(person), "read",
+                    "معاون فناوری اطلاعات و مدیرعامل ریسک‌ها و صورتحساب‌ها را می‌خوانند (شبای پیمانکار پوشیده)", ct: ct);
 
         var riskProcess = await ctx.CreateProcess(WorkspaceKey, RiskKey, Risk.Name, RiskProcess(ctx), new DemoProcessOptions(
             "ریسک‌های پروژه از گزارش تا بستن: ارزیابی مدیر پروژه، کمیتهٔ ریسک برای امتیاز ۱۲ و بیشتر، اقدامات پاسخ و پایش", WorkspaceName, "warning",
@@ -233,6 +243,11 @@ public sealed class DemoPmo : IDemoWorkspace
         await ctx.Grant(invoiceProcess.SecurableId, DemoPrincipal.Group("finance-team"), "monitor", "تیم مالی پرونده‌های صورتحساب را دنبال می‌کند", ct: ct);
         await ctx.Grant(charterProcess.SecurableId, DemoPrincipal.Group("managers"), "submit", "مدیران منشور پروژهٔ تازه پیشنهاد می‌دهند", ct: ct);
         await ctx.Grant(charter.SecurableId, DemoPrincipal.Group("managers"), "submit", ct: ct);
+        // ... and follow the PMO's cases: their steps and status read in lists and reports as the PMO reads them
+        foreach (var person in Overseers)
+            foreach (var process in new[] { riskProcess, invoiceProcess, changeProcess, charterProcess })
+                await ctx.Grant(process.SecurableId, DemoPrincipal.Person(person), "monitor",
+                    "معاون فناوری اطلاعات و مدیرعامل پرونده‌های دفتر مدیریت پروژه را دنبال می‌کنند", ct: ct);
 
         foreach (var person in People) ctx.Hint(person, HintName);
     }
