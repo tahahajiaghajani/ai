@@ -1,0 +1,65 @@
+using Raval.Modules.Composer.Model;
+using Raval.Modules.Composer.Reading;
+
+namespace Raval.Tests.Composer.Evaluation;
+
+/// <summary>A plan in short lines a person can check at a glance (<c>readings/rules.txt</c>).</summary>
+internal static class PlanLines
+{
+    public static List<string> Of(ProcessReading reading, ReadingPlanner? read)
+    {
+        if (read is null) return ["nothing"];
+        var start = reading.Passages.FirstOrDefault(x => x.Act == Act.Start)?.Labels ?? [];
+        var lines = new List<string> { ("start: " + string.Join("، ", start.Select(l => l.Label + (l.Options.Count > 0 ? "[" + string.Join("/", l.Options) + "]" : "") + (l.Optional ? "?" : "")))).TrimEnd() };
+        lines.AddRange(Of(read.Plan.Steps));
+        if (read.Plan.CaseDue is { } due) lines.Add("case " + due);
+        if (read.Doubts.Count > 0 || read.Unread.Count > 0 || reading.Changes.Any(c => c.Kind == SaidChange.Unread)) lines.Add("doubted");
+        return lines;
+    }
+
+    private static IEnumerable<string> Of(IEnumerable<PlanStep> steps, string indent = "")
+    {
+        foreach (var s in steps)
+        {
+            yield return (indent + Line(s)).TrimEnd();
+            foreach (var b in s.Branches)
+            {
+                yield return indent + "  - " + (b.Otherwise ? "else" : b.When is { } w ? "if " + Condition(w) : "and");
+                foreach (var x in Of(b.Steps, indent + "    ")) yield return x;
+            }
+        }
+    }
+
+    private static string Line(PlanStep s)
+    {
+        var parts = new List<string> { s.Kind };
+        if (s.Kind == StepKinds.Notify) parts.Add("to " + Who(s.Notice?.To) + (s.Notice?.Channel is { } c && c != "inbox" ? " by " + c : ""));
+        else if (s.Actor is { Kind: not ActorKinds.System }) parts.Add(Who(s.Actor));
+        if (s.Fills.Count > 0) parts.Add("{" + string.Join("، ", s.Fills) + "}");
+        if (s.Due is { } due) parts.Add("due " + due);
+        if (s.Wait is { } wait) parts.Add(wait);
+        if (s.OnlyIf is { } on) parts.Add("if " + Condition(on));
+        if (s.OnReject is { } back) parts.Add("reject " + back);
+        if (s.Escalation is { } late) parts.Add($"late {late.After} {late.Action}{(late.To is { } to ? " " + Who(to) : "")}");
+        return string.Join(" ", parts);
+    }
+
+    private static string Who(PlanActor? a) => a is null ? "?" : a.Kind switch
+    {
+        ActorKinds.Initiator => "initiator",
+        ActorKinds.InitiatorManager => "their manager",
+        ActorKinds.ManagerChain => $"their manager {a.Levels} up",
+        ActorKinds.UnitManager => "manager of " + (a.Unit ?? a.Name ?? "their unit"),
+        ActorKinds.SameAs => "as " + a.Step,
+        ActorKinds.Skill => $"skill {a.Name} {a.Levels}",
+        _ => a.Kind + " " + (a.Name ?? a.Text) + (a.Unit is { } u ? " in " + u : ""),
+    } + (a.Pick is { } p ? " " + p : "");
+
+    private static string Condition(PlanCondition c)
+    {
+        if (c.All.Count > 0) return "(" + string.Join(" and ", c.All.Select(Condition)) + ")";
+        if (c.Any.Count > 0) return "(" + string.Join(" or ", c.Any.Select(Condition)) + ")";
+        if (c.Step is { } step) return $"{step} {c.Outcome}";
+        return $"[{c.Field} {c.Op}{(c.Value is { } v ? " " + v : "")}{(c.Values.Count > 0 ? " " + string.Join("/", c.Values) : "")}]";
+    }
+}

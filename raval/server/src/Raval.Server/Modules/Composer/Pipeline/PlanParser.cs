@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Raval.Core.Persian;
 using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Composer.Compile;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Forms.Services;
 
@@ -82,6 +83,7 @@ public static partial class PlanParser
         }
         Remap(result.Steps, ctx.Ids);
         LoneBranches(result);
+        Reachable(result.Steps);
         StartStep(result);
         Outcomes(result.Steps);
         if (ctx.Flattened) result.Notes.Add("شاخه‌های تودرتوی پاسخ هوش مصنوعی در یک سطح چیده شدند؛ شرط مراحل آن‌ها را بازبینی کنید.");
@@ -127,6 +129,25 @@ public static partial class PlanParser
             i += d.Branches[0].Steps.Count - 1;
             result.Notes.Add($"تصمیم «{d.Name}» یک مسیر داشت؛ مرحله‌های آن با همان شرط در مسیر اصلی آمدند.");
         }
+    }
+
+    /// <summary>
+    /// A decision goes the first way that holds, so a way behind one that lets through all it would («بیشتر از ۵۰» before «بیشتر از ۲۰۰»)
+    /// is never gone: the narrower is asked first. The same condition twice is one way.
+    /// </summary>
+    private static void Reachable(List<PlanStep> steps)
+    {
+        foreach (var branches in steps.Where(s => s.Kind == StepKinds.Decision).Select(s => s.Branches))
+            for (var j = 1; j < branches.Count; j++)
+            {
+                var way = branches[j];
+                if (way.When is not { } when || way.Otherwise) continue;
+                var i = branches.FindIndex(0, j, b => !b.Otherwise && b.When is { } before && ConditionRanges.Of(when, before) is ConditionRelation.Narrower or ConditionRelation.Same);
+                if (i < 0) continue;
+                branches.RemoveAt(j);
+                if (ConditionRanges.Of(when, branches[i].When!) == ConditionRelation.Same) { branches[i].Steps.AddRange(way.Steps); j--; }
+                else branches.Insert(i, way);
+            }
     }
 
     /// <summary>

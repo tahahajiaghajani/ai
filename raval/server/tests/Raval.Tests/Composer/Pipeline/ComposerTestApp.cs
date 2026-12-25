@@ -544,8 +544,17 @@ public sealed class FakeDirectory : IComposerDirectory
 {
     private int _hints;
     public int HintCalls => _hints;
+    /// <summary>The names the rules read a description by: roles, groups, units, skills and people (kind, name).</summary>
+    public List<(string Kind, string Name)> Named { get; } = [];
 
-    public void Reset() => _hints = 0;
+    public void Reset()
+    {
+        _hints = 0;
+        Named.Clear();
+    }
+
+    public Task<IReadOnlyList<DirectoryHint>> Names(UserContext who, string text, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<DirectoryHint>>([.. Named.Select(n => new DirectoryHint(n.Kind, n.Name))]);
 
     public Task<ActorResolution> Resolve(UserContext who, PlanActor actor, ResolveContext context, CancellationToken ct = default) =>
         Task.FromResult(new ActorResolution { Display = actor.Text, Rule = new JsonObject { ["rule"] = "initiator" } });

@@ -83,7 +83,9 @@ internal static partial class NotesText
     {
         // «فصل [تابستانی - زمستانی]»: choices
         var plain = Brackets().Replace(text.Replace("\r", ""), m => "(" + Regex.Replace(m.Groups["i"].Value, @"\s+[-–/|]\s+", "، ") + ")");
-        var lines = Pointed([.. plain.Split('\n').Select(l => l.TrimEnd())]);
+        List<string> written = [.. plain.Split('\n').Select(l => l.TrimEnd())];
+        var lines = Pointed(written);
+        var pointed = !ReferenceEquals(lines, written);
         var reader = new Reader(names, plain);
         var rows = lines.Count(l => l.Contains('|') && l.Split('|').Length >= 3);
         var flows = lines.Count(l => Arrow().IsMatch(l));
@@ -92,11 +94,22 @@ internal static partial class NotesText
         var forms = lines.Count(l => FormLine().IsMatch(l));
         if (forms >= 2) lines = [.. lines.SelectMany((l, k) => FormLine().Match(l) is { Success: true } m ? new[] { $"مرحله {lines.Take(k + 1).Count(x => FormLine().IsMatch(x))}: {m.Groups["t"].Value.Trim()}", m.Groups["r"].Value.Trim() } : [l])];
         if (forms >= 2 && rows < 2 && flows == 0 && dashed < 2 && headed < 2) return string.Join('\n', lines);
-        if (rows < 2 && flows == 0 && dashed < 2 && headed < 2 && lines.Count(reader.Short) < 2) return null;
+        // «۱- کارمند: شرح کالا، تعداد», «۲- مدیر مستقیم: تأیید»: someone and what they do, without a verb
+        bool Theirs(string l) => Whose().Match(l) is { Success: true } m && !Roles.Contains(ComposerText.Norm(m.Groups["a"].Value)) && reader.IsActor(m.Groups["a"].Value.Trim());
+        if (!pointed && lines.Count(l => Theirs(l) && !Reader.Said(Whose().Match(l).Groups["r"].Value)) >= 2)
+        {
+            pointed = true;
+            var n = 0;
+            if (!lines.Any(l => Numbered().IsMatch(l))) lines = [.. lines.Select(l => Theirs(l) ? $"{++n}. {l.Trim()}" : l)];
+        }
+        if (!pointed && rows < 2 && flows == 0 && dashed < 2 && headed < 2 && lines.Count(reader.Short) < 2) return null;
         return reader.Write(lines);
     }
 
     [GeneratedRegex(@"^\s*\(?[0-9۰-۹]{1,2}\s*[.)\-–]")] private static partial Regex Numbered();
+    /// <summary>«مسئول: …» names the line, nobody.</summary>
+    private static readonly HashSet<string> Roles = Lexicon.Set("مسوول مجری متولی عامل اقدامکننده انجامدهنده اقدام کننده شروع");
+    [GeneratedRegex(@"^\s*(?:\(?[0-9۰-۹]{1,2}\s*[.)\-–]\s*)?(?<a>[^:：|]{2,40})[:：]\s*(?<r>\S.*)$")] private static partial Regex Whose();
     [GeneratedRegex(@"(?<w>(?:مرحله|مرحلهٔ|مرحله‌ی|مرحلهی|گام|بند|ردیف)\s+)(?<n>[0-9۰-۹]{1,2})(?![0-9۰-۹])")] private static partial Regex StageNumber();
 
     /// <summary>«1) مدیر مستقیمش => تأیید ؛ رد => برمی‌گرده …»: an arrow in every numbered line says what is done there, not what comes next.</summary>
@@ -532,7 +545,7 @@ internal static partial class NotesText
         }
 
         /// <summary>Only somebody: «آقای محمدی»، «معاون شعبه»، «یکی از بچه‌های پشتیبانی و تدارکات».</summary>
-        private bool IsActor(string s)
+        public bool IsActor(string s)
         {
             if (ComposerText.Words(s).Length is 0 or > 9) return false;
             var (text, clause) = Read(s);
@@ -548,7 +561,7 @@ internal static partial class NotesText
         }
 
         /// <summary>It says something with a verb.</summary>
-        private static bool Said(string s) => new ProcessText(s).Clauses.Any(c => c.HasVerb);
+        public static bool Said(string s) => new ProcessText(s).Clauses.Any(c => c.HasVerb);
 
         private static bool IsFields(string s)
         {

@@ -294,6 +294,9 @@ internal sealed class ProcessText
 
     public Clause ClauseAt(int token) => Clauses[_clause[token]];
 
+    /// <summary>The sentence a token is in, words no clause holds («و» between two) included.</summary>
+    public int SentenceOf(int token) => _sentence[token];
+
     // ================================================================== sentences and stages
 
     private static readonly string[][] StageWords = Lexicon.Phrases("مرحله", "گام", "فاز", "قدم", "ماده", "بند", "تبصره", "قسمت");
@@ -522,7 +525,10 @@ internal sealed class ProcessText
         {
             // «میذاره تو سیستم»، «بیاد شعبه»: a place said after the verb is still the clause's
             var tail = Enumerable.Range(start, end - start).ToList();
-            if (pieces.Count > 0 && tail.Count <= 3 && !Tokens[start].Comma && Tokens[start].Before.Length == 0 && Word(start) is not ("و" or "ولی" or "اما" or "سپس" or "بعد" or "یا")) pieces[^1] = New(pieces[^1].At.Concat(tail), true);
+            // («اگر رد کرد | برگردد به کارمند»: a verb of its own, its place said after it)
+            var goes = tail.Any(k => Lexicon.Leads2.Contains(Word(k)) || Lexicon.Finite.Contains(Word(k)) && !Tokens[k].Quoted && !Tokens[k].InParens && !Lexicon.NounVerbs.Contains(Word(k)));
+            if (goes && pieces.Count > 0) pieces.Add(New(tail, true));
+            else if (pieces.Count > 0 && tail.Count <= 3 && !Tokens[start].Comma && Tokens[start].Before.Length == 0 && Word(start) is not ("و" or "ولی" or "اما" or "سپس" or "بعد" or "یا")) pieces[^1] = New(pieces[^1].At.Concat(tail), true);
             else pieces.Add(New(tail, false));
         }
         // «کد کارت را میزنه | تو سیستم و یه پیام …»: the place still belongs to the verb before it
@@ -640,7 +646,8 @@ internal sealed class ProcessText
         if (!c.HasVerb) return null;
         for (var k = 2; k + 3 < c.At.Count; k++)
         {
-            if (!Lexicon.Work.Contains(Word(c.At[k])) || Word(c.At[k + 1]) != "و" || Tokens[c.At[k]].InParens || Tokens[c.At[k]].Quoted) continue;
+            // («محل تحویل و شماره همراه توسط …»: a piece of information, not a verb left out)
+            if (!Lexicon.Work.Contains(Word(c.At[k])) || Word(c.At[k + 1]) != "و" || Tokens[c.At[k]].InParens || Tokens[c.At[k]].Quoted || Lexicon.Data.Contains(Word(c.At[k - 1]))) continue;
             var rest = c.At.Skip(k + 2).ToList();
             if (rest.Any(i => Word(i) == "توسط" || Starts(i, PassingApproval) > 0)) return k + 1;
         }
@@ -1030,12 +1037,25 @@ internal sealed class ProcessText
         if (Near(Lexicon.More, 3, 0) || Near(Lexicon.AtLeast, 2, 2)) return (SaidDuration.Value, scope);
         if (clause.IsCondition) return (Near(Waits, 3, 5) ? SaidDuration.Wait : SaidDuration.Value, scope);
         // «سی روز پس از …»، «۳ روز بعد»، «پس از ۱۰ روز»
-        if (Near(Waits, 3, 2) && !Near(Lexicon.Phrases("حداکثر", "ظرف", "مهلت"), 3, 0)) return (SaidDuration.Wait, scope);
-        if (Near(Deadlines, 3, 2)) return (SaidDuration.Deadline, scope);
+        if (Near(Waits, 3, 2) && !Near(Lexicon.Phrases("حداکثر", "ظرف", "مهلت", "طی", "در مدت", "در عرض", "تا"), 3, 0)) return (SaidDuration.Wait, scope);
+        // «مهلت مدیر اداره پشتیبانی و تدارکات ده روز است»: however long the name between
+        if (Near(Deadlines, 3, 2) || !clause.IsCondition && clause.At.Count > 0 && Word(clause.At[^1]) is "است" or "هست" or "باشد" or "باشه" && clause.At.Any(i => i < from && Word(i) is "مهلت" or "فرصت")) return (SaidDuration.Deadline, scope);
         // «(۲ روز کاری)» after a step: working time is a deadline
         if (Tokens[to].Word is "کاری" or "اداری" || Tokens[from].InParens) return (SaidDuration.Deadline, scope);
         return (SaidDuration.Value, scope);
     }
+
+    /// <summary>Whether a sentence begins with one of these openings right before or in this clause («سپس اگر …»).</summary>
+    public bool Opens(Clause c, string[][] phrases)
+    {
+        if (c.At.Count == 0) return false;
+        for (var i = c.At[0]; i < Tokens.Count && _sentence[i] == _sentence[c.At[0]] && Starts(i, Lexicon.Leads) is > 0 and var lead; i += lead) if (Starts(i, phrases) > 0) return true;
+        for (var i = c.At[0] - 1; i >= 0 && i > c.At[0] - 5 && _sentence[i] == _sentence[c.At[0]]; i--) if (Starts(i, phrases) > 0 && i + Starts(i, phrases) == c.At[0]) return true;
+        return false;
+    }
+
+    /// <summary>Whether a sentence says one of these words.</summary>
+    public bool Says(int sentence, string[][] phrases) => Enumerable.Range(0, Tokens.Count).Any(i => _sentence[i] == sentence && Starts(i, phrases) > 0);
 
     /// <summary>The same length of time, however written («P7D» and «P1W», «PT48H» and «P2D»).</summary>
     public static bool SameTime(string? a, string? b)

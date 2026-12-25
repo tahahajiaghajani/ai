@@ -11,7 +11,7 @@ internal static class LabelReader
 {
     private const int MaxWords = 7;
 
-    private static readonly string[][] Lists = Lexicon.Phrases("یعنی", "با ذکر", "با درج", "با این اطلاعات", "به شرح زیر", "از جمله", "شامل", "با فیلدهای", "با فیلد های", "با موارد", "با اطلاعات", "دارای", "حاوی", "با مشخصات", "شامل موارد", "شامل اطلاعات", "مشتمل بر", "متشکل از", "متضمن", "محتوی");
+    private static readonly string[][] Lists = Lexicon.Phrases("یعنی", "با ذکر", "با درج", "با وارد کردن", "با وارد نمودن", "با ارایه", "با ثبت", "با نوشتن", "با اعلام", "با این اطلاعات", "به شرح زیر", "از جمله", "شامل", "با فیلدهای", "با فیلد های", "با موارد", "با اطلاعات", "دارای", "حاوی", "با مشخصات", "شامل موارد", "شامل اطلاعات", "مشتمل بر", "متشکل از", "متضمن", "محتوی");
     private static readonly HashSet<string> Optional = Lexicon.Set("اختیاری دلخواه");
     private static readonly HashSet<string> Required = Lexicon.Set("الزامی اجباری ضروری");
     private static readonly HashSet<string> TypeWords = Lexicon.Set("چندانتخابی گزینه متن عدد تاریخ مبلغ فایل فایلی تصویر ریال تومان عددی متنی انتخابی کشویی فهرست لیست باکس تیک بله خیر کوتاه بلند چند ستاره ای یک به ماه سال روز");
@@ -79,7 +79,15 @@ internal static class LabelReader
                 return Distinct(found);
             }
         for (var k = 0; k < at.Count; k++)
-            if (text.Starts(at[k], Lists) is > 0 and var n) { found.AddRange(List(text, Until(text, at.Skip(k + n).ToList()))); if (found.Count > 0) return Distinct(found); }
+            if (text.Starts(at[k], Lists) is > 0 and var n)
+            {
+                var listed0 = Until(text, at.Skip(k + n).ToList());
+                // «با وارد کردن نام و شماره حساب | درخواست را ثبت می‌کند»، «شامل نام و تاریخ شروع | توسط مشتری تکمیل می‌شود»
+                if (listed0.FindIndex(i => text.Word(i) == "توسط") is > 0 and var by) listed0 = listed0.Take(by).ToList();
+                else if (listed0.Count > 2 && at.IndexOf(listed0[^1]) + 1 is var next && W(next) == "را" && text.Word(listed0[^1]) is "درخواست" or "فرم" or "خود" or "پرونده" or "تقاضا") { if (text.Word(listed0[^1]) == "خود") listed0.RemoveAt(listed0.Count - 1); listed0.RemoveAt(listed0.Count - 1); }
+                found.AddRange(List(text, listed0));
+                if (found.Count > 0) return Distinct(found);
+            }
 
         // «نگاه می‌کند چک برگشتی دارد یا نه»، «بررسی می‌کند که حساب باز است یا نه»: a yes/no
         // «… نگاه می‌کند | چک برگشتی دارد یا نه»: the question alone
@@ -120,6 +128,8 @@ internal static class LabelReader
         {
             // «توسط … تنظیم و فایل قرارداد بارگذاری می‌گردد»: after the first of two joined verbs
             var begin = Enumerable.Range(1, noun - 1).LastOrDefault(k => W(k) == "و" && Lexicon.Work.Contains(W(k - 1)) && !(k > 1 && Lexicon.Data.Contains(W(k - 2)) && !who.Any(w => at[k - 2] == w.To)), -1) + 1;
+            // («در گام بعد شماره پیگیری توسط … ثبت می‌شود»)
+            if (begin == 0) while (begin < noun && text.Starts(at[begin], Lexicon.Leads) is > 0 and var opens && begin + opens < noun) begin += opens;
             var stop = Enumerable.Range(begin, noun - begin).LastOrDefault(k => W(k) == "توسط", noun);
             if (stop == noun && noun - begin > 3 && W(noun - 2) == "در" && W(noun - 1) is "ان" or "این" or "سامانه" or "سیستم" or "فرم" or "پرونده" or "دفتر") stop = noun - 2;
             var from = stop;
@@ -136,6 +146,16 @@ internal static class LabelReader
         // «متن ویرایش‌شده در پرونده بیاید»
         if (c.HasVerb && !at.Any(i => text.Word(i) == "را") && W(at.Count - 1) is "بیاید" or "بیاد" or "اید" or "میاد" or "باشد" or "باشه" or "گیرد" or "بگیرد" && at.FindIndex(1, i => text.Word(i) == "در") is > 0 and var inside && W(inside + 1) is "پرونده" or "سامانه" or "سیستم" or "فرم" && at.Count - inside <= 5
             && List(text, at.Take(inside).ToList()).Where(l => Lexicon.IsData([.. ComposerText.Words(l.Label).Select(Lexicon.Read)])).ToList() is { Count: > 0 } kept0) return Distinct(kept0);
+
+        // «ثبت شماره سند با اداره مالی است»، «ورود تاریخ پرداخت بر عهدهٔ … است»
+        if (c.HasVerb && W(at.Count - 1) is "است" or "هست" or "باشد" or "باشه" or "میباشد" && who.FirstOrDefault(w => w.Part is SaidActor.With or SaidActor.By) is { } charged && Enumerable.Range(0, Math.Max(0, at.IndexOf(charged.From))).FirstOrDefault(k => Lexicon.Enter.Contains(W(k)) || W(k) == "ورود", -1) is >= 0 and var entering
+            && text.OnlyLeads(at.Take(entering).Where(i => text.Word(i) is not ("کار" or "مسوولیت" or "وظیفه")).ToList()))
+        {
+            var upto = at.IndexOf(charged.From);
+            while (upto > entering + 1 && W(upto - 1) is "با" or "عهده" or "بر" or "به" or "کار" or "وظیفه" or "دست") upto--;
+            var kept = List(text, at.Skip(entering + 1).Take(upto - entering - 1).ToList());
+            if (kept.Any(l => Lexicon.IsData([.. ComposerText.Words(l.Label).Select(Lexicon.Read)]))) return Distinct(kept);
+        }
 
         // «مسئولیت شمارش و درج موجودی خزانه بر عهدهٔ … است»
         if (at.FindIndex(i => text.Word(i) == "عهده") is > 2 and var duty && Enumerable.Range(0, duty).LastOrDefault(k => Lexicon.Enter.Contains(W(k)), -1) is >= 0 and var enter && duty - enter > 2)
@@ -194,6 +214,8 @@ internal static class LabelReader
                 for (var k = r - 1; k >= 0; k--)
                 {
                     if (who.Any(w => at[k] >= w.From && at[k] <= w.To)) break;
+                    // «ظرف یک هفته مبلغ مصوب و … را»: how long is no part of it
+                    if (text.Durations.Any(d => at[k] >= d.From && at[k] <= d.To && d.Kind == SaidDuration.Deadline)) break;
                     if (text.Tokens[at[k]].InParens) { from = k; continue; }
                     var w = W(k);
                     // «سهم هر یک از وراث»، «نسبت با کارمند»

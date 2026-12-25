@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using Raval.Core.Persian;
 
 namespace Raval.Modules.Composer.Reading;
 
@@ -39,10 +40,31 @@ internal static partial class PlainText
     [GeneratedRegex(@"^(?:لازم\s+نیست|نیازی\s+نیست|نیاز\s+نیست|نمی[\s\u200c]?خواهیم|نمی[\s\u200c]?خوایم|نداریم|ندارد|ندارند|نداره|ندارن|فرقی\s+ندارد|همین\s+کافی\s+است|کافی\s+است|همین)(?:\s|$)")] private static partial Regex NoMore();
     [GeneratedRegex(@"\s*[،,]?\s*(?:چه|چی|چطور|چه\s+(?:می[\s\u200c]?شود|میشه|کنیم|کار\s+کنیم|اتفاقی\s+می[\s\u200c]?افتد|باید\s+کرد))?\s*[؟?]\s*$")] private static partial Regex ThenWhat();
 
+    /// <summary>«۱- کارمند: … ۲- مدیر مستقیم: … ۳- …» written on in one line.</summary>
+    [GeneratedRegex(@"(?<=^|[\s:؛;.،])(?<n>[0-9۰-۹]{1,2})\s?[-–.)ـ]\s*(?=\p{L})", RegexOptions.Multiline)] private static partial Regex Item();
+
+    /// <summary>A list numbered from one inside a line, a line for each.</summary>
+    private static string Listed(string text)
+    {
+        var made = new List<string>();
+        foreach (var line in text.Split('\n'))
+        {
+            var from = 0;
+            var next = 1;
+            var at = new List<int>();
+            foreach (Match m in Item().Matches(line))
+                if (int.Parse(PersianText.ToLatinDigits(m.Groups["n"].Value), System.Globalization.CultureInfo.InvariantCulture) == next) { at.Add(m.Index); next++; }
+            if (at.Count < 3) { made.Add(line); continue; }
+            foreach (var i in at) { if (line[from..i].Trim().Length > 0) made.Add(line[from..i].Trim()); from = i; }
+            made.Add(line[from..].Trim());
+        }
+        return string.Join('\n', made);
+    }
+
     /// <summary>The plain text, and whether something was understood that is to be looked at; null when nothing was to be made plain.</summary>
     public static (string Text, bool Guessed)? Rewrite(string text)
     {
-        var plain = text;
+        var plain = Listed(text);
         var guessed = false;
         var back = Withdraw(Longer().Replace(plain, m => m.Groups["b"].Value + m.Groups["mid"].Value));
         if (back != plain) { plain = back; guessed = true; }

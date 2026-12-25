@@ -1,0 +1,252 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using Raval.Core.Ai;
+using Raval.Core.Auth;
+using Raval.Modules.Composer;
+using Raval.Modules.Composer.Model;
+using Raval.Modules.Composer.Pipeline;
+using Raval.Modules.Composer.Reading;
+using Raval.Tests.Infrastructure;
+
+namespace Raval.Tests.Composer.Pipeline;
+
+/// <summary>
+/// The composer reading by rules first (docs/spec/COMPOSER.md §2.1), driven one run at a time: what the rules read whole asks no
+/// model, what they are not certain of is read by the model too and the plan that fits the words better is kept, later
+/// instructions change a read plan in place, and a model adds nothing the person did not say.
+/// </summary>
+public class ReadingPipelineTests(ComposerTestApp app) : IClassFixture<ComposerTestApp>
+{
+    private const string Structure = "process.compose.structure";
+    private const string Forms = "process.compose.forms";
+
+    private void Start()
+    {
+        app.Reset();
+        foreach (var role in new[] { "رئیس شعبه", "کارشناس منابع انسانی", "مدیر منابع انسانی", "مدیر مالی", "کارشناس حقوقی" }) app.Directory.Named.Add(("role", role));
+        app.Directory.Named.Add(("unit", "اداره مالی"));
+    }
+
+    private ComposerPlan Plan => app.Compiler.Calls[^1].Plan;
+    private static List<string> Labels(ComposerPlan plan, string step = "start") =>
+        [.. plan.Forms.SelectMany(f => f.Sections).SelectMany(s => s.Fields).Where(f => (f.Step ?? "start") == step).Select(f => f.Label)];
+
+    // ------------------------------------------------------------------------------------------ without a model
+
+    [DbFact]
+    public async Task What_the_rules_read_whole_asks_no_model()
+    {
+        Start();
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace);
+        // gather, structure, forms, compile
+        Assert.Equal(4, await app.Drive(id));
+        Assert.Equal(("ready", "done"), await app.Row(id));
+        Assert.Empty(app.Ai.Calls);
+
+        Assert.Equal("درخواست مرخصی", Plan.Name);
+        Assert.Equal([("s1", "approval", "initiatorManager"), ("s2", "task", "role")], Plan.Steps.Select(s => (s.Id, s.Kind, s.Actor!.Kind)));
+        Assert.Equal("کارشناس منابع انسانی", Plan.Steps[1].Actor!.Name);
+        Assert.Equal(["تاریخ شروع", "تعداد روز"], Labels(Plan));
+        Assert.Equal(["شمارهٔ ثبت"], Labels(Plan, "s2"));
+        Assert.Equal(("date", "number"), (PlanParser.FindField(Plan, "تاریخ شروع")!.Type, PlanParser.FindField(Plan, "تعداد روز")!.Type));
+
+        var view = await d.Client.Read(id);
+        Assert.False(view["aiUsed"]?.GetValue<bool>() ?? false);
+        // no agent made it: nothing to repair, nothing for a critic
+        var stages = view.Stages();
+        Assert.Equal("skipped", stages["repair"]);
+        Assert.Equal("skipped", stages["review"]);
+        foreach (var done in new[] { "gather", "structure", "forms", "compile" }) Assert.Equal("done", stages[done]);
+        // it says what the text left open: what a refusal leads to
+        Assert.DoesNotContain(view.Notes(), n => n.Contains("هوش مصنوعی", StringComparison.Ordinal));
+    }
+
+    [DbFact]
+    public async Task Without_a_model_the_rules_still_read_what_they_are_not_certain_of()
+    {
+        Start();
+        app.Ai.Available = false;
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace, "کارمند درخواست وام را با مبلغ وام و علت وام ثبت می‌کند. مدیر مالی درخواست را تأیید می‌کند. حواسمان به آبروی همکار هم باشد و پرونده در راهرو نچرخد.");
+        await app.Drive(id);
+        Assert.Equal(("ready", "done"), await app.Row(id));
+        Assert.Equal(["مبلغ وام", "علت وام"], Labels(Plan));
+        Assert.Equal(("approval", "مدیر مالی"), (Plan.Steps[0].Kind, Plan.Steps[0].Actor!.Name));
+        // the last sentence changed nothing in the plan: the person is told
+        Assert.Contains((await d.Client.Read(id)).Notes(), n => n.Contains("آبروی همکار", StringComparison.Ordinal));
+    }
+
+    // ------------------------------------------------------------------------------------------ later instructions
+
+    [DbFact]
+    public async Task An_instruction_changes_a_read_plan_in_place()
+    {
+        Start();
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace);
+        await app.Drive(id);
+        Assert.Equal(200, (await d.Client.Answer(id, new { instruction = "پس از تأیید مدیر، کارشناس حقوقی هم درخواست را تأیید کند." })).Status);
+        await app.Drive(id);
+        Assert.Equal(("ready", "done"), await app.Row(id));
+        Assert.Empty(app.Ai.Calls);
+        // the steps that were there keep their ids: the answers given about them still are about them
+        Assert.Equal([("s1", "initiatorManager"), ("s3", "role"), ("s2", "role")], Plan.Steps.Select(s => (s.Id, s.Actor!.Kind)));
+        Assert.Equal("کارشناس حقوقی", Plan.Steps[1].Actor!.Name);
+        // …and one more, over the first
+        await d.Client.Answer(id, new { instruction = "مدیر مستقیم دو روز کاری وقت دارد. تعداد روز را هم نپرس." });
+        await app.Drive(id);
+        Assert.Empty(app.Ai.Calls);
+        Assert.Equal("P2D", Plan.Steps[0].Due);
+        Assert.Equal(3, Plan.Steps.Count);
+        Assert.Equal(["تاریخ شروع"], Labels(Plan));
+    }
+
+    [DbFact]
+    public async Task An_instruction_the_rules_cannot_follow_is_the_models_and_is_told_when_it_does_not_help()
+    {
+        Start();
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace);
+        await app.Drive(id);
+        const string instruction = "یک کاری کن که همه چیز جمع‌وجورتر و روان‌تر پیش برود";
+        await d.Client.Answer(id, new { instruction });
+        await app.Drive(id);
+        Assert.Equal(("ready", "done"), await app.Row(id));
+        // over the plan that was read, not from the beginning
+        var (asked, _) = Assert.Single(app.Ai.Calls, c => c.Caller.Feature == Structure);
+        Assert.Contains("پاسخ پیشین تو", Answers.UserText(asked));
+        Assert.Contains(instruction, Answers.UserText(asked));
+        // its answer (a deadline nobody said) fits the words no better: the read plan stays, and the person knows
+        Assert.Null(Plan.Steps[0].Due);
+        Assert.Contains((await d.Client.Read(id)).Notes(), n => n.Contains(instruction, StringComparison.Ordinal) && n.Contains("اعمال نشد", StringComparison.Ordinal));
+        Assert.DoesNotContain(Forms, app.Ai.Features);
+    }
+
+    [DbFact]
+    public async Task An_answer_about_who_does_a_step_ends_when_somebody_else_does_it()
+    {
+        Start();
+        app.Compiler.Questions = (plan, answers) =>
+            [.. PlanParser.Flatten(plan.Steps).Where(s => s.Id == "s2").Select(s => new ComposerQuestion { Id = "actor:s2", Kind = "actor", Text = "؟", About = s.Actor!.Text, AllowText = true, Answer = answers.FirstOrDefault(a => a.QuestionId == "actor:s2")?.Value })];
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace);
+        await app.Drive(id);
+        Assert.Equal(200, (await d.Client.Answer(id, new { answers = new[] { new { questionId = "actor:s2", value = "کارشناس کارگزینی" } } })).Status);
+        await app.Drive(id);
+        Assert.Equal(("ready", "done"), await app.Row(id));
+        Assert.Equal(1, app.Compiler.Calls[^1].Answers);
+        // the answer was about «کارشناس منابع انسانی»
+        await d.Client.Answer(id, new { instruction = "ثبت در سامانهٔ کارگزینی را مدیر مالی انجام بدهد." });
+        await app.Drive(id);
+        Assert.Equal("مدیر مالی", PlanParser.Flatten(Plan.Steps).Single(s => s.Id == "s2").Actor!.Name);
+        Assert.Equal(0, app.Compiler.Calls[^1].Answers);
+        Assert.Equal(("questions", "done"), await app.Row(id));
+        Assert.Empty(app.Ai.Calls);
+    }
+
+    // ------------------------------------------------------------------------------------------ the model beside the rules
+
+    private const string Uncertain = "کارمند درخواست وام را با مبلغ وام و علت وام ثبت می‌کند. مدیر مالی درخواست را ظرف دو روز کاری تأیید می‌کند. بعدش پرونده را یک جوری راست‌وریس می‌کنند.";
+
+    [DbFact]
+    public async Task Of_two_plans_the_one_that_fits_the_words_better_is_kept()
+    {
+        Start();
+        // the model forgets the deadline and what is entered, and adds a step
+        app.Ai.Responder = (r, c) => Answers.IsStructure(r)
+            ? """{"name":"وام","steps":[{"id":"s1","name":"تأیید مدیر عامل","kind":"approval","actor":{"text":"مدیر عامل","kind":"role","name":"مدیر عامل"}},{"id":"s2","name":"پرداخت","kind":"task","actor":{"text":"صندوق","kind":"unit","name":"صندوق"},"due":"P9D"}]}"""
+            : Answers.Default(r, c);
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace, Uncertain);
+        await app.Drive(id);
+        Assert.Equal(("ready", "done"), await app.Row(id));
+        Assert.Equal([Structure], app.Ai.Features);
+        Assert.Equal(("مدیر مالی", "P2D"), (Assert.Single(Plan.Steps).Actor!.Name, Plan.Steps[0].Due));
+        Assert.Contains((await d.Client.Read(id)).Notes(), n => n.Contains("راست‌وریس", StringComparison.Ordinal));
+        // weighed once: a later instruction the rules follow needs no model any more
+        await d.Client.Answer(id, new { instruction = "مدیر مالی سه روز کاری وقت دارد." });
+        await app.Drive(id);
+        Assert.Equal([Structure], app.Ai.Features);
+        Assert.Equal("P3D", Assert.Single(Plan.Steps).Due);
+    }
+
+    [DbFact]
+    public async Task What_the_person_did_not_say_is_taken_out_of_a_models_plan()
+    {
+        Start();
+        // a text the rules cannot read: the model's plan is used, held to the words
+        app.Rules = false;
+        app.Ai.Responder = (r, c) => Answers.IsStructure(r)
+            ? """
+              {"name":"درخواست مرخصی","caseDue":"P30D","steps":[
+                {"id":"s1","name":"تأیید مدیر مستقیم","kind":"approval","actor":{"text":"مدیر مستقیم","kind":"initiatorManager"},"due":"P2D"},
+                {"id":"s2","name":"ثبت در سامانهٔ کارگزینی","kind":"task","actor":{"text":"کارشناس منابع انسانی","kind":"role","name":"کارشناس منابع انسانی"},"fills":["شمارهٔ ثبت"],"onlyIf":{"field":"تعداد روز","op":"gt","value":"10"}},
+                {"id":"s3","name":"پیامک به کارمند","kind":"notify","notice":{"to":{"text":"کارمند","kind":"initiator"},"channel":"sms","message":"ثبت شد"}}
+              ]}
+              """
+            : Answers.Default(r, c);
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace);
+        await app.Drive(id);
+        Assert.Equal(("ready", "done"), await app.Row(id));
+        var steps = PlanParser.Flatten(Plan.Steps).ToList();
+        Assert.Equal(["s1", "s2"], steps.Select(s => s.Id));
+        Assert.All(steps, s => Assert.True(s.Due is null && s.OnlyIf is null));
+        Assert.Null(Plan.CaseDue);
+        Assert.Contains((await d.Client.Read(id)).Notes(), n => n.StartsWith("هوش مصنوعی این‌ها را هم نوشته بود", StringComparison.Ordinal));
+    }
+
+    [DbFact]
+    public async Task Only_what_the_text_leaves_open_is_asked_for_a_read_plan()
+    {
+        Start();
+        const string text = "مدیر مستقیم موافقت می‌کند. سپس کارشناس منابع انسانی کارت را صادر می‌کند.";
+        app.Ai.Responder = (r, c) => ReferenceEquals(r.JsonSchema, ComposerAgents.MissingSchema)
+            ? """{"name":"صدور کارت","fields":[{"label":"علت درخواست","type":"textarea"},{"label":"تاریخ درخواست","type":"date"}]}"""
+            : Answers.Default(r, c);
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace, text);
+        await app.Drive(id);
+        Assert.Equal(("ready", "done"), await app.Row(id));
+        var (asked, _) = Assert.Single(app.Ai.Calls);
+        Assert.Same(ComposerAgents.MissingSchema, asked.JsonSchema);
+        Assert.Equal("صدور کارت", Plan.Name);
+        Assert.Contains("علت درخواست", Labels(Plan));
+        Assert.Contains("شرح درخواست", Labels(Plan));
+        // what a model proposes is said to be a proposal, and asks nobody for anything
+        Assert.False(PlanParser.FindField(Plan, "علت درخواست")!.Required);
+        Assert.Contains((await d.Client.Read(id)).Notes(), n => n.Contains("علت درخواست", StringComparison.Ordinal));
+
+        // without a model: a plain name and a place to write
+        Start();
+        app.Ai.Available = false;
+        var alone = await d.Client.Compose(d.Workspace, text);
+        await app.Drive(alone);
+        Assert.Equal(("ready", "done"), await app.Row(alone));
+        Assert.Equal("فرایند پیشنهادی", Plan.Name);
+        Assert.Equal(["شرح درخواست"], Labels(Plan));
+        Assert.Contains(ComposerPipeline.NoStartNote, (await d.Client.Read(alone)).Notes());
+    }
+
+    // ------------------------------------------------------------------------------------------ whatever is written
+
+    /// <summary>A directory that fails while the text is read.</summary>
+    private sealed class Failing : IComposerDirectory
+    {
+        public Task<ActorResolution> Resolve(UserContext who, PlanActor actor, ResolveContext context, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<DirectoryHint>> Hints(UserContext who, string text, int max, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<DirectoryHint>> Names(UserContext who, string text, CancellationToken ct = default) => throw new InvalidOperationException("no element");
+    }
+
+    [Fact]
+    public async Task A_text_the_rules_stumble_over_is_one_they_do_not_read()
+    {
+        var reader = new ComposerReader(new Failing(), NullLogger<ComposerReader>.Instance);
+        var who = ComposerTestApp.Ctx(Guid.NewGuid(), "someone");
+        Assert.Null(await reader.Read(who, Answers.Description, [], null, null, new CatalogSnapshot()));
+        var plan = new ComposerPlan { Name = "الف", CaseDue = "P1D" };
+        var held = await reader.Hold(who, plan, Answers.Description, []);
+        Assert.Empty(held.Dropped);
+        Assert.Equal("P1D", plan.CaseDue);
+    }
+}

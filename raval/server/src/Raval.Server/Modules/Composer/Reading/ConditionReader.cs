@@ -16,7 +16,7 @@ internal sealed record SaidCondition(PlanCondition Condition, bool OnOutcome = f
 internal static class ConditionReader
 {
     private static readonly string[][] Equal = Lexicon.Phrases("برابر با", "برابر", "مساوی با", "مساوی", "معادل");
-    private static readonly HashSet<string> Noise = Lexicon.Set("اگر چنانچه فقط تنها ولی اما و که برای در صورتی صورت وقتی هرگاه درخواست درخواستهایی هایی ها های ان انها این اش البته مورد خصوص باشد بود است شد شود نیز هم را به از با همه تمام پرونده مگر جز بجز غیر اینکه یا وثایق مبالغ هنوز همچنان حالتی");
+    private static readonly HashSet<string> Noise = Lexicon.Set("پس بعد سپس انگاه حالا اگر چنانچه فقط تنها ولی اما و که برای در صورتی صورت وقتی هرگاه درخواست درخواستهایی هایی ها های ان انها این اش البته مورد خصوص باشد بود است شد شود نیز هم را به از با همه تمام پرونده مگر جز بجز غیر اینکه یا وثایق مبالغ هنوز همچنان حالتی");
     private static readonly HashSet<string> Money = Lexicon.Set("ریال تومان میلیون میلیارد هزار");
 
     /// <summary>A condition with the ones joined to it («اگر مبلغ … باشد یا مانده بدهی … بگذرد»).</summary>
@@ -130,6 +130,7 @@ internal static class ConditionReader
                 if (value is null) continue;
             }
             var before = c.At.Skip(past).Take(Math.Max(0, k - past)).ToList();
+            while (past == 0 && before.Count > 0 && text.Starts(before[0], Lexicon.Next) is > 0 and var opens) before.RemoveRange(0, Math.Min(opens, before.Count));
             var after = c.At.Skip(to).Take(3).Concat(c.At.Skip(from).Take(to - from)).ToList();
             var money = c.At.Skip(from).Take(to - from + 1).Any(i => Money.Contains(text.Word(i))) || ComposerText.Words(value).Any(Money.Contains);
             found.Add(new PlanCondition { Text = said, Field = found.Count > 0 && before.All(i => Noise.Contains(text.Word(i))) ? found[^1].Field : LabelFor(text, before, after, labels, money) ?? Phrase(text, before), Op = op, Value = value });
@@ -157,6 +158,8 @@ internal static class ConditionReader
         // («اصلاح اسناد بالاتر از ۵۰ میلیون تومان» is not about «شرح اصلاح»; «بیش از ۲۰ درصد» about what is said in percent)
         bool Fits(SaidLabel l) => l.Options.Count == 0 && !l.YesNo && !(money && LabelTypes.Of(l.Label) is "textarea" or "date" or "datetime" or "file" or "files" or "nationalCode" or "mobile" or "phone" or "orgUnit" or "email");
         if (!money && labels.Where(l => l.Unit is { } u && after.Any(i => ProcessText.SameWord(text.Word(i), u))).ToList() is { Count: > 0 } measured && (measured.Count == 1 || before.All(i => Noise.Contains(text.Word(i))))) return measured[^1].Label;
+        // «مبلغ درخواست» beside «مبلغ مصوب»: the one said by its whole name
+        if (labels.Where(l => Fits(l) && text.Find(l.Was ?? l.Label).Any(p => before.Contains(p.From) && before.Contains(p.To))).OrderByDescending(l => ComposerText.Words(l.Label).Length).FirstOrDefault() is { } named) return named.Label;
         var best = labels.Select((l, i) => (l, i, s: Fits(l) ? Score(l, before) : 0)).Where(x => x.s > 0).OrderByDescending(x => x.s).ThenByDescending(x => x.i).FirstOrDefault();
         var unit = labels.Select((l, i) => (l, i, s: Score(l, after))).Where(x => x.s >= 0.5).OrderByDescending(x => x.s).ThenByDescending(x => x.i).FirstOrDefault();
         // «تغییرات بالای ۳۰ نفر روز»: its unit names it better than «تغییر» does

@@ -70,6 +70,7 @@ internal static class PlanDifference
             var (a, b) = (x.OnReject ?? "end", y.OnReject ?? "end");
             if (x.Kind == StepKinds.Approval && a != b && !(before && new[] { a, b }.All(r => r is "initiator" or "previous"))) e.Add($"refusal {a} ≠ {b}");
             if (x.Escalation is null != y.Escalation is null) e.Add("escalation");
+            else if (x.Escalation is { } late && y.Escalation is { } too && (Key(late.To) != Key(too.To) || !SameTime(late.After, too.After))) e.Add($"late {late.After} {Who(late.To)} ≠ {too.After} {Who(too.To)}");
         }
         if (x.Kind == StepKinds.Notify)
         {
@@ -128,7 +129,7 @@ internal static class PlanDifference
 
     // ================================================================== who, labels, times
 
-    private static (string Kind, string Name) Key(PlanActor? a)
+    internal static (string Kind, string Name) Key(PlanActor? a)
     {
         if (a is null) return ("", "");
         if (a.Kind is ActorKinds.Initiator or ActorKinds.InitiatorManager or ActorKinds.ManagerChain or ActorKinds.PreviousManager or ActorKinds.SameAs or ActorKinds.System) return (a.Kind, "");

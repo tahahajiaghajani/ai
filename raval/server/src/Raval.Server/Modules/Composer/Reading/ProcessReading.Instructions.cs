@@ -232,6 +232,8 @@ internal sealed partial class ProcessReading
         List<int> old, now;
         var runs = new List<List<int>>();
         foreach (var i in c.At) if (Text.Tokens[i].Quoted) { if (runs.Count > 0 && runs[^1][^1] == i - 1 && !Text.Tokens[i].Before.Contains('«')) runs[^1].Add(i); else runs.Add([i]); }
+        // («به‌جای «علت» بنویس | «دلیل درخواست»»)
+        if (runs.Count == 1 && c.At[^1] > runs[0][^1] && Text.Clauses.FirstOrDefault(x => x.Index == c.Index + 1 && x.Sentence == c.Sentence && x.Part == c.Part) is { HasVerb: false } rest && rest.At.Count > 0 && rest.At.All(i => Text.Tokens[i].Quoted) && words.Contains("جای")) { runs.Add([.. rest.At]); Left(rest); _asked = rest.Index; }
         if (runs.Count == 2 && (words.Contains("به") || words.Contains("جای") || words.Contains("بجای")) && words.Any(w => w is "اصلاح" or "تغییر" or "تبدیل" or "عوض" or "بنویسید" or "بنویس" or "بگذارید" or "بگذار" or "شود" or "کنید" or "کن" or "باشد"))
             // «به‌جای «علت» بنویسید «دلیل»»، «به‌جای … «دلیل»، «علت»» name the old one first too
             (old, now) = (runs[0], runs[1]);
@@ -504,9 +506,13 @@ internal sealed partial class ProcessReading
             double Share(List<string> telling) => telling.Count == 0 ? 0 : (double)telling.Count(w => have.Any(x => Same(x, w))) / telling.Count;
             var named = who.Count > 0 && (p.Who.Any(w => who.Any(x => SameWho(x.Actor, w.Actor))) || (p.Toward is { } to && who.Any(x => SameWho(x.Actor, to) || (x.Actor.Kind == ActorKinds.Initiator && to.Kind == ActorKinds.Initiator))));
             var share = Share(bare);
-            var s = named ? 0.6 + (bare.Count == 0 ? 0.3 : share) : Math.Max(who.Count == 0 ? share : share * 0.6, Share(whole) - 0.1);
+            var s = named ? 0.6 + (bare.Count == 0 ? 0.4 : share) : Math.Max(who.Count == 0 ? share : share * 0.6, Share(whole) - 0.1);
             // the work itself («تأیید …») rather than something said in passing
             if (bare.Any(w => p.Clauses.Any(c => VerbNoun(c) is { } v && Same(v, w)))) s += 0.05;
+            // («اداره مالی» itself before «مدیر اداره مالی»)
+            if (named && p.Who.Any(w => who.Any(x => x.Actor.Kind == w.Actor.Kind && ComposerText.Norm(x.Actor.Name) == ComposerText.Norm(w.Actor.Name)))) s += 0.03;
+            // («ثبت نظر کارشناسی»: whose field that is, not the «کارشناس …»'s)
+            if (share > 0 && p.Labels.Any(l => ComposerText.Words(l.Label).Select(Lexicon.Read).ToList() is { Count: > 0 } label && label.All(w => at.Any(i => Same(W(i), w))))) s += 0.1;
             if (named && bare.Count > 0 && share == 0) s = 0.4;
             if (best is null || s > best.Value.S + 0.001 || (Math.Abs(s - best.Value.S) <= 0.001 && p != _spoken && best.Value.P != _spoken)) best = (p, s, i);
         }
@@ -548,8 +554,8 @@ internal sealed partial class ProcessReading
     private (Passage In, int At, double Score)? Field(IReadOnlyList<int> at)
     {
         // («ساعت»، «مبلغ»، «مدت» name information here)
-        var heard = Telling(at).ToList();
-        var said = heard.Where(w => !Telltale.Contains(w) && w is not ("پر" or "نوشتن" or "ورود") || Lexicon.Data.Contains(w)).ToList();
+        var heard = at.Select(W).ToList();
+        var said = Telling(at).Where(w => !Telltale.Contains(w) && w is not ("پر" or "نوشتن" or "ورود") || Lexicon.Data.Contains(w)).ToList();
         if (said.Count == 0) return null;
         (Passage, int, double)? best = null;
         foreach (var p in Passages)
@@ -583,8 +589,10 @@ internal sealed partial class ProcessReading
         var rest = c.At.Where((_, j) => j < k || j >= k + length).ToList();
         var who = _who.All(c.With(rest), labelled: true).Where(w => !w.Actor.Text.StartsWith("ان ", StringComparison.Ordinal)).ToList();
         var telling = About(rest);
+        // («مبلغ درخواست را نپرس»: a name of words instructions are full of)
+        var called = telling.Count == 0 && who.Count == 0 && rest.Count > 0 && Field(rest) is { Score: >= 0.99 };
         // «آن مرحله را بردار»، «حذفش کن»
-        if (telling.Count == 0 && who.Count == 0 && Numbered(rest) is null)
+        if (telling.Count == 0 && who.Count == 0 && !called && Numbered(rest) is null)
         {
             if (_spoken is not { } it)
             {
@@ -1019,6 +1027,8 @@ internal sealed partial class ProcessReading
             p.Everywhere = p.Of is null;
             // back to someone who does an earlier step right before it, not to whoever started
             var to = Passages.LastOrDefault(q => q.Act == Act.Approve);
+            // (what the description said of others before this step was there stays theirs)
+            if (p.Of is { } same) Passages.RemoveAll(q => q.Act == Act.Reject && (same.Clauses.Count == 0 || q.Clauses.Count == 0 || q.Clauses[0].Part >= same.Clauses[0].Part) && (q.Of == same || q.Of is null && !q.Everywhere && Passages.IndexOf(q) > Passages.IndexOf(same) && !Passages.Skip(Passages.IndexOf(same) + 1).Take(Passages.IndexOf(q) - Passages.IndexOf(same) - 1).Any(x => x.Person)));
             Passages.Insert(p.Of is { } of ? Passages.IndexOf(of) + 1 : to is null ? Passages.Count : Passages.IndexOf(to) + 1, p);
             did(SaidChange.Reject, p.Of, p.Back);
         }

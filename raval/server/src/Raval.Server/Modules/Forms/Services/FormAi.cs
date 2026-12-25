@@ -231,29 +231,43 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
         var s = " " + PersianText.Normalize(label).Replace("‌", " ") + " ";
         // short patterns («سن») match whole words only; longer ones also as a word prefix («توضیح» → «توضیحات»)
         bool Has(params string[] words) => words.Select(PersianText.Normalize).Any(w => w.Length <= 2 ? s.Contains(" " + w + " ") : s.Contains(" " + w));
+        bool First(params string[] words) => words.Select(w => PersianText.Normalize(w).Replace("\u200c", " ")).Any(w => s.StartsWith(" " + w + " ", StringComparison.Ordinal));
+        bool Whole(params string[] words) => words.Select(PersianText.Normalize).Any(w => s.Contains(" " + w + " ", StringComparison.Ordinal));
+        // the first word says what it is, whatever it is about: «تعداد همراهان» is a count, «تاریخ تماس» a day, «علت تغییر شماره همراه» a text
+        if (First("تعداد")) return ("number", false, null);
+        if (First("تاریخ") && !Has("تاریخ و ساعت")) return ("date", false, null);
+        if (First("علت", "دلیل", "شرح", "توضیح", "توضیحات", "نظر", "پاسخ", "ملاحظات", "گزارش", "متن", "یادداشت", "جمع‌بندی")) return ("textarea", false, null);
+        if (First("تصویر", "عکس")) return ("image", false, null);
+        if (First("نام", "عنوان", "نوع") && !First("نام شعبه", "نام واحد سازمانی")) return (null, false, null);
+        if (First("آخرین روز", "اولین روز") || First("روز") && s.Trim().Contains(' ') && !Has("هفته", "کاری")) return ("date", false, null);
+        if (First("زمان") && s.Trim().Contains(' ') && !Has("مورد نیاز", "لازم", "تقریبی", "انجام")) return ("datetime", false, null);
+        if (First("کیلومتر", "متراژ", "مساحت", "وزن", "سال", "ظرفیت") || First("مقدار", "میزان") && !Whole("درست", "صحیح", "نادرست", "جدید", "قبلی", "فعلی", "رضایت", "تحصیلات", "اهمیت")) return ("number", false, null);
+        if (First("نامه", "پیش‌نویس", "پیشنویس", "پیش‌فاکتور", "فاکتور", "رسید", "صورت‌جلسه", "صورتجلسه", "نسخه", "معرفی‌نامه", "گواهی")) return ("file", false, null);
         if (Has("کد ملی", "شماره ملی", "کدملی")) return ("nationalCode", true, null);
         if (Has("شناسه ملی", "شناسهٔ ملی")) return ("legalId", false, null);
         if (Has("شبا")) return ("sheba", true, null);
-        if (Has("شماره کارت", "کارت بانکی", "شمارهٔ کارت")) return ("card", true, null);
-        if (Has("موبایل", "تلفن همراه", "شماره همراه", "همراه")) return ("mobile", false, null);
+        // (a staff card, a guest's card or a parking card has a number of its own)
+        if ((Whole("شماره کارت") || Has("کارت بانکی")) && !Has("پرسنلی", "کارت ملی", "ورود", "تردد", "مهمان", "پارکینگ", "عضویت", "شناسایی", "گارانتی", "سوخت", "خودرو")) return ("card", true, null);
+        if (Has("موبایل", "تلفن همراه", "شماره همراه") || s.Contains(" همراه ", StringComparison.Ordinal)) return ("mobile", false, null);
         if (Has("کد پستی", "کدپستی")) return ("postalCode", false, null);
         if (Has("ایمیل", "پست الکترونیک", "رایانامه")) return ("email", false, null);
-        if (Has("تلفن", "تماس")) return ("phone", false, null);
+        if (Has("تلفن", "شماره تماس") || s == " تماس ") return ("phone", false, null);
         if (Has("تاریخ و ساعت", "زمان دقیق")) return ("datetime", false, null);
         if (Has("تاریخ")) return ("date", false, null);
-        if (Has("ساعت")) return ("time", false, null);
-        // «تعداد اقساط», «تعداد حقوق پرداختی»: a count, whatever is counted
-        if (s.StartsWith(" تعداد ", StringComparison.Ordinal)) return ("number", false, null);
-        if (Has("مبلغ", "ریال", "تومان", "قیمت", "حقوق", "درآمد", "اقساط", "قسط", "هزینه", "بها")) return ("currency", false, null);
+        // «ساعت شروع»; «میزان ساعت اضافه‌کار» is how many
+        if (Has("ساعت")) return (First("میزان", "مجموع", "مدت", "جمع") ? "number" : "time", false, null);
+        if (Has("نرخ ارز") || First("ارزش", "اجاره", "شهریه", "سرمایه", "خسارت", "سپرده", "صرفه‌جویی", "کرایه", "پاداش", "جریمه", "ودیعه", "کارمزد", "حق بیمه", "حق‌الزحمه", "دستمزد", "مساعده", "بدهی", "مانده", "بودجه", "اعتبار باقی‌مانده", "میانگین فروش", "موجودی حساب", "موجودی خزانه", "موجودی صندوق"))
+            return ("currency", false, null);
+        if (Has("مبلغ", "ریال", "تومان", "قیمت", "درآمد", "اقساط", "قسط", "هزینه", "بها") || Whole("حقوق")) return ("currency", false, null);
         if (Has("درصد", "نرخ")) return ("percent", false, null);
         if (Has("تعداد", "سن", "مدت", "تعداد ماه")) return ("number", false, null);
         if (Has("امضا")) return ("signature", false, null);
         if (Has("تصویر", "عکس")) return ("image", false, null);
-        if (Has("پیوست", "فایل", "مدرک", "اسکن")) return ("file", false, null);
+        if (Has("پیوست", "فایل", "مدرک") || Whole("اسکن")) return ("file", false, null);
         if (Has("توضیح", "شرح", "نشانی", "آدرس", "دلیل", "علت", "یادداشت")) return ("textarea", false, null);
         if (Has("جنسیت")) return (null, false, ["مرد", "زن"]);
         if (Has("وضعیت تاهل", "وضعیت تأهل")) return (null, false, ["مجرد", "متأهل"]);
-        if (Has("واحد سازمانی", "شعبه")) return ("orgUnit", false, null);
+        if (Has("واحد سازمانی") || First("شعبه", "نام شعبه")) return ("orgUnit", false, null);
         return (null, false, null);
     }
 
