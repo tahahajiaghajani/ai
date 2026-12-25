@@ -1,7 +1,7 @@
 // The layout switch of the records page: table, board, calendar or timeline, each with options a saved view keeps
 // (server: ViewStore validates them against the form's fields). Old views without a layout are tables.
 import { useState, type ReactNode } from "react";
-import { Button, Drawer, Form, Input, InputNumber, Segmented, Select, Space, Switch, Tooltip, Typography } from "antd";
+import { Button, Drawer, Form, Grid, Input, InputNumber, Segmented, Select, Space, Switch, Tooltip, Typography } from "antd";
 import { CalendarOutlined, DeleteOutlined, FieldTimeOutlined, PlusOutlined, ProjectOutlined, SettingOutlined, TableOutlined } from "@ant-design/icons";
 import { STATUS_LABELS, type FieldComponent } from "@/components/forms/schema";
 import type { SavedView } from "../api";
@@ -101,10 +101,15 @@ export function LayoutBar({ layout, onLayout, options, onOptions, fields, workfl
   disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  // a phone: the layouts' icons alone, their names in tooltips (the four names run off its width)
+  const iconsOnly = Grid.useBreakpoint().xs === true;
   return (
     <>
       <Segmented value={layout} disabled={disabled} onChange={(v) => onLayout(v as LayoutKind)}
-        options={(Object.keys(LAYOUT_LABELS) as LayoutKind[]).map((l) => ({ value: l, label: LAYOUT_LABELS[l], icon: LAYOUT_ICONS[l] }))} />
+        options={(Object.keys(LAYOUT_LABELS) as LayoutKind[]).map((l) => ({
+          value: l, icon: LAYOUT_ICONS[l], title: LAYOUT_LABELS[l],
+          label: iconsOnly ? <span className="sr-only">{LAYOUT_LABELS[l]}</span> : LAYOUT_LABELS[l],
+        }))} />
       {layout !== "table" && !disabled && (
         <Tooltip title={`تنظیم ${LAYOUT_LABELS[layout]}`}>
           <Button icon={<SettingOutlined />} aria-label={`تنظیم ${LAYOUT_LABELS[layout]}`} onClick={() => setOpen(true)} />

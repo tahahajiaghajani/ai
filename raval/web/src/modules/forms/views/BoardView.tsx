@@ -7,7 +7,7 @@
 // Server: RecordQuery.Grouped, RecordPatch, BulkOps, RecordWorkflow.
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Alert, App, Button, Checkbox, Dropdown, Empty, Space, Spin, Tag, Tooltip } from "antd";
+import { Alert, App, Button, Checkbox, Dropdown, Empty, Space, Spin, Tag, Tooltip, theme } from "antd";
 import { MoreOutlined, SwapOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import type { FieldComponent } from "@/components/forms/schema";
@@ -42,6 +42,7 @@ export function BoardView({ formId, query, options, fields, onOpen, bulk }: {
   onOpen: (r: LayoutRecord) => void;
   bulk?: BoardBulk;
 }) {
+  const { token } = theme.useToken();
   const fieldMap = useMemo(() => new Map(fields.map((f) => [f.key, f])), [fields]);
   const field = options.field;
   const lane = options.swimlane || null;
@@ -292,7 +293,8 @@ export function BoardView({ formId, query, options, fields, onOpen, bulk }: {
               {c.status
                 ? <Tooltip title={CATEGORY_LABELS[c.status.category]}><span className="rv-col-title">{c.label}</span></Tooltip>
                 : <span className="rv-col-title">{c.label}</span>}
-              <span className="rv-col-tools">
+              {/* as tall as the small «…» button, which a column with nowhere to move its cards has not: the heads line up */}
+              <span className="rv-col-tools" style={{ minHeight: token.controlHeightSM }}>
                 <Tooltip title={c.wip ? (c.over ? "بیش از سقف کار در جریان" : "سقف کار در جریان") : "تعداد رکوردها"}>
                   <Tag color={c.over ? "red" : undefined} className="num">{faNum(c.count)}{c.wip ? ` / ${faNum(c.wip)}` : ""}</Tag>
                 </Tooltip>

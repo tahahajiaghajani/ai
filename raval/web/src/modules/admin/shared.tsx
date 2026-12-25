@@ -52,7 +52,8 @@ export function ErrorAlert({ error }: { error: unknown }) {
 export const When = ({ value, time = true }: { value?: string | null; time?: boolean }) =>
   value ? (
     <Tooltip title={formatJalali(value, true)}>
-      <span>{time ? relativeTime(value) : formatJalali(value)}</span>
+      {/* «۳۸ دقیقه پیش» or a date is one piece: a narrow column breaks it into lines otherwise */}
+      <span style={{ whiteSpace: "nowrap" }}>{time ? relativeTime(value) : formatJalali(value)}</span>
     </Tooltip>
   ) : (
     <span className="muted">—</span>

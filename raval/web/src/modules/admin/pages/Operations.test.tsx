@@ -285,6 +285,10 @@ describe("master key escrow", () => {
     await waitFor(() => !!page.div.textContent?.includes("از کلید اصلی نسخهٔ امانی گرفته نشده است"), "the warning");
     expect(page.div.querySelector('a[href="/admin/ops?tab=key"]')).not.toBeNull();
     expect(page.div.textContent).toContain("--key-file");
+    // a command longer than its card scrolls inside it, on the theme's fill, instead of running out of the card
+    const command = [...page.div.querySelectorAll<HTMLElement>("pre")].find((p) => p.textContent!.includes("--key-file"))!;
+    expect(command.style.overflowX).toBe("auto");
+    expect(command.style.background).toBe("rgba(0, 0, 0, 0.04)");
     await page.unmount();
   });
 });
