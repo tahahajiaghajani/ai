@@ -25,7 +25,7 @@ internal static partial class NotesText
     /// <summary>«خروجی: …»، «ثبت شود: …»، «ورودی: …»: what is entered.</summary>
     [GeneratedRegex(@"^\s*(?:خروجی|خروجی‌ها|ورودی|ورودی‌ها|ثبت شود|ثبت شوند|ثبت می‌شود|فرم(?:\s+\p{L}+)?|فیلدها|فیلد|اطلاعات(?:\s+لازم)?|داده‌ها|چه ثبت شود)\s*[:：]\s*(?<r>.+)$")] private static partial Regex Entered();
     /// <summary>«رد کرد = برگردد دست …».</summary>
-    [GeneratedRegex(@"^(?<a>[^=<>]{3,40}?)\s+=\s+(?<b>[^=<>]{3,}?)$")] private static partial Regex Then();
+    [GeneratedRegex(@"^(?<a>[^=<>]{2,40}?)\s+=\s+(?<b>[^=<>]{3,}?)$")] private static partial Regex Then();
     /// <summary>«مهلت هر دو حالت: ۴ ساعت کاری»: of the last so many.</summary>
     [GeneratedRegex(@"^\s*مهلت\s+(?:هر\s+)?(?<n>دو|سه|هردو)\s*(?:حالت|مورد|کار|مرحله|تا)?\s*[:：]?\s*(?<d>.+)$")] private static partial Regex DueOfThose();
 
@@ -83,7 +83,7 @@ internal static partial class NotesText
     {
         // «فصل [تابستانی - زمستانی]»: choices
         var plain = Brackets().Replace(text.Replace("\r", ""), m => "(" + Regex.Replace(m.Groups["i"].Value, @"\s+[-–/|]\s+", "، ") + ")");
-        var lines = plain.Split('\n').Select(l => l.TrimEnd()).ToList();
+        var lines = Pointed([.. plain.Split('\n').Select(l => l.TrimEnd())]);
         var reader = new Reader(names, plain);
         var rows = lines.Count(l => l.Contains('|') && l.Split('|').Length >= 3);
         var flows = lines.Count(l => Arrow().IsMatch(l));
@@ -94,6 +94,17 @@ internal static partial class NotesText
         if (forms >= 2 && rows < 2 && flows == 0 && dashed < 2 && headed < 2) return string.Join('\n', lines);
         if (rows < 2 && flows == 0 && dashed < 2 && headed < 2 && lines.Count(reader.Short) < 2) return null;
         return reader.Write(lines);
+    }
+
+    [GeneratedRegex(@"^\s*\(?[0-9۰-۹]{1,2}\s*[.)\-–]")] private static partial Regex Numbered();
+    [GeneratedRegex(@"(?<w>(?:مرحله|مرحلهٔ|مرحله‌ی|مرحلهی|گام|بند|ردیف)\s+)(?<n>[0-9۰-۹]{1,2})(?![0-9۰-۹])")] private static partial Regex StageNumber();
+
+    /// <summary>«1) مدیر مستقیمش => تأیید ؛ رد => برمی‌گرده …»: an arrow in every numbered line says what is done there, not what comes next.</summary>
+    private static List<string> Pointed(List<string> lines)
+    {
+        var pointed = lines.Where(l => Numbered().IsMatch(l) && Arrow().IsMatch(l)).ToList();
+        if (pointed.Count < 3 || pointed.Any(l => Arrow().Count(l.Split('؛', ';')[0]) > 1)) return lines;
+        return [.. lines.Select(l => !pointed.Contains(l) ? l : string.Join("؛ ", l.Split('؛', ';').Select((part, k) => Arrow().Replace(part.Trim(), k == 0 ? ": " : " = ", 1))))];
     }
 
     private sealed class Reader(IReadOnlyList<(string Kind, string Name)> names, string whole)
@@ -139,6 +150,7 @@ internal static partial class NotesText
                 if (line.Contains('|') && line.Split('|').Length >= 3) { Row(line); continue; }
                 var part = PartNumber().Match(line);
                 var bullet = part.Success || Bullet().IsMatch(line);
+                _number = !part.Success && Numbered().Match(line) is { Success: true } at0 && int.TryParse(ComposerText.Norm(at0.Value).Trim(' ', '(', ')', '.', '-', '–'), out var own) ? own : null;
                 var body = (part.Success ? line[part.Length..] : Bullet().Replace(line, "", 1)).Trim();
                 if (_section is null && ComposerText.Words(body) is { Length: > 0 and <= 5 } heads && Lexicon.Aside.Concat(Lexicon.Heading).Any(h => h.SequenceEqual(heads))) { EndList(); Line(body.TrimEnd(':', ' ')); continue; }
                 if (_list is { } list) { if (bullet) { list.Items.Add(body.TrimEnd('.', '،', '؛')); continue; } EndList(); }
@@ -167,8 +179,17 @@ internal static partial class NotesText
             }
             EndList();
             EndSection();
+            // «رد => برمی‌گرده مرحلهٔ ۳»: by the writer's numbers, where another line came before them
+            if (_numbers.Any(n => n.Key != n.Value))
+                foreach (var item in _made.OfType<Item>())
+                    for (var s = 0; s < item.Said.Count; s++)
+                        item.Said[s] = StageNumber().Replace(item.Said[s], m => _numbers.TryGetValue(int.Parse(ComposerText.Norm(m.Groups["n"].Value), System.Globalization.CultureInfo.InvariantCulture), out var now) ? m.Groups["w"].Value + now.ToString(System.Globalization.CultureInfo.InvariantCulture) : m.Value);
             return string.Join("\n", _made.SelectMany(Lines));
         }
+
+        /// <summary>The number of the line that is read, and the stage each such number became.</summary>
+        private int? _number;
+        private readonly Dictionary<int, int> _numbers = [];
 
         /// <summary>The lines of a piece of work, as a labelled stage.</summary>
         private static IEnumerable<string> Lines(object made)
@@ -316,9 +337,9 @@ internal static partial class NotesText
         /// <summary>«فقط وقتی نقص دارد»، «فقط تعمیر اساسی»، «اگر سیار بود»: when alone, without what then happens.</summary>
         private static string? Only(string text)
         {
-            var match = Regex.Match(text.Trim(), @"^(?:فقط|تنها)?\s*(?:وقتی(?:\s+که)?|اگر|در صورتی که|برای|در صورت|شرط\s*[:：])\s+(?<c>.+)$|^(?:فقط|تنها)\s+(?<c>.+)$");
+            var match = Regex.Match(text.Trim(), @"^(?:فقط|تنها)?\s*(?:وقتی(?:\s+که)?|اگر|اگه|در صورتی که|برای|در صورت|شرط\s*[:：])\s+(?<c>.+)$|^(?:فقط|تنها)\s+(?<c>.+)$");
             if (!match.Success || text.Contains('،')) return null;
-            var c = match.Groups["c"].Value.Trim(' ', '.');
+            var c = Regex.Replace(match.Groups["c"].Value.Trim(' ', '.'), @"\s*=\s*", " ");
             if (ComposerText.Words(c) is not { Length: > 0 and <= 9 }) return null;
             var clauses = new ProcessText("اگر " + c).Clauses;
             if (clauses.Count > 1) return null;
@@ -399,6 +420,9 @@ internal static partial class NotesText
             Emit(second);
         }
 
+        /// <summary>«رد = …»، «عدم تأیید = …»: what somebody decided, in one word.</summary>
+        private static string? Outcome(string text) => ComposerText.Norm(text) switch { "رد" or "رد شدن" or "عدم تایید" or "مخالفت" => "رد شد", "تایید" or "موافقت" or "قبول" => "تأیید شد", _ => null };
+
         /// <summary>«شدت بحرانی»، «قیمت پایه زیر ۱۰۰ میلیون تومان»، «مدیر رد کرد»: when something happens; null for work.</summary>
         private static string? Condition(string text)
         {
@@ -433,6 +457,8 @@ internal static partial class NotesText
                 if (DueOf(inside) is { } due) { item.Due ??= due; return " "; }
                 if (ComposerText.Norm(inside) is "شروع" or "اغاز" or "پایان" or "اختتام") return " ";
                 if (Only(inside) is { } only) { item.When ??= only; return " "; }
+                // «(هر کی زودتر برداشت)»: whoever takes it first, as it always is
+                if (ComposerText.Words(inside) is { Length: <= 7 } first0 && first0.Contains("زودتر")) return " ";
                 if (ComposerText.Norm(inside) is "به نوبت" or "نوبتی" or "کم کارترین") { item.Actor = (item.Actor ?? "") + "|" + inside; return " "; }
                 if (Said(inside) || label || !several) return m.Value;
                 item.Fields.Add(inside);
@@ -448,6 +474,9 @@ internal static partial class NotesText
                 if (Moment(segment) || (segments.Count > 1 && new ProcessText(segment) is var lead && lead.OnlyLeads([.. Enumerable.Range(0, lead.Tokens.Count)]))) continue;
                 if (IsActor(segment)) { item.Actor ??= segment; continue; }
                 if (IsDuration(segment)) { item.Due ??= segment; continue; }
+                // «فقط اگه نوع داده = «با مشخصات مشتری»: مدیر اداره حقوقی هم تأیید کنه»، «رد = برمی‌گرده مرحلهٔ ۳»
+                if (k == 0 && segments.Count > 1 && Regex.IsMatch(segment, @"^\s*(?:فقط|تنها|اگر|اگه|وقتی)\s") && Only(segment) is { } only0) { item.When ??= only0; continue; }
+                if (k > 0 && Then().Match(segment) is { Success: true } equal && (Condition(equal.Groups["a"].Value) ?? Outcome(equal.Groups["a"].Value)) is { } if0) { item.Said.Add($"اگر {if0}، {equal.Groups["b"].Value}"); continue; }
                 if (Said(segment) && k > 0) { item.Said.Add(segment); continue; }
                 if (k > 0 && IsFields(segment)) { item.Fields.AddRange(segment.Split('+').Select(s => s.Trim())); continue; }
                 // «فروش مستقیم ، نام خریدار و قیمت فروش»
@@ -460,6 +489,7 @@ internal static partial class NotesText
             {
                 if (piece.Length == 0) continue;
                 var words = ComposerText.Words(piece).Select(Lexicon.Read).ToList();
+                if (words.Count == 0) continue;
                 if (Lexicon.Enter.Contains(words[0]) && Lexicon.IsData([.. words.Skip(1)]) && !(words.IndexOf("در") > 1 && words.IndexOf("و") > 0) && (k > 0 || item.Fields.Count == 0 && words.Count > 1)) { item.Fields.Add(piece[(piece.IndexOf(' ') + 1)..].Trim()); if (item.Work.Length == 0) item.Work = piece; continue; }
                 // «ارسال رول‌ها و ثبت شماره مرسوله»
                 var and = Regex.Match(piece, @"\s+و\s+(?:ثبت|درج|وارد کردن|اعلام)\s+(?<l>.+)$");
@@ -488,6 +518,7 @@ internal static partial class NotesText
             item.Work = title;
             item.When ??= _block;
             if (item.Part is null) item.Raw = (++_stage).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (_number is { } mine) { _numbers.TryAdd(mine, _stage); _number = null; }
             if (item.Row is { } row && int.TryParse(row, out var n) && n >= _stage) { _stage = n; item.Raw = row; }
             _made.Add(item);
         }

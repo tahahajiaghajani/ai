@@ -285,7 +285,7 @@ internal sealed class ProcessText
     }
 
     /// <summary>The text from one word to another, as written.</summary>
-    public string Raw(int from, int to) => PersianText.Clean(Source[Tokens[from].Start..Tokens[to].End]);
+    public string Raw(int from, int to) => PersianText.Clean(Source[Tokens[Math.Min(from, to)].Start..Tokens[Math.Max(from, to)].End]);
 
     public string Raw(IReadOnlyList<int> at) => at.Count == 0 ? "" : Raw(at[0], at[^1]);
 
@@ -577,9 +577,19 @@ internal sealed class ProcessText
         // «بالای ۲۰ میلیون تومن باشه مدیر مالی هم باید تأیید کنه»: a condition without «اگر»
         for (var r = 0; r + 1 < result.Count; r++)
             if (result[r] is { HasVerb: true, IsCondition: false, IsTime: false, Under: null } c && Word(c.At[^1]) is "باشد" or "باشه" or "بود" or "شد" or "شود" or "بشه" or "باشند" && Compares(c) && c.At.Count <= 14) c.IsCondition = true;
+        for (var r = 0; r + 1 < result.Count; r++)
+            if (result[r] is { HasVerb: true, IsCondition: false, IsTime: false, Under: null, Otherwise: false, At.Count: >= 2 and <= 6 } c && Supposed(c) && result[r + 1] is { HasVerb: true, IsCondition: false } then && Word(then.At[0]) != "و" && Orders(then)) c.IsCondition = true;
         Under(result, all, from, end, stage, sentence);
         all.AddRange(result.Where(c => c.At.Count > 0));
     }
+
+    /// <summary>«رد کرد»، «ایراد داشت»، «درج حقوق خواسته بود»: something that may have been, said before what is then to be done.</summary>
+    private bool Supposed(Clause c) => Starts(c.At[0], Lexicon.Leads) == 0 && !c.At.Any(i => Word(i) is "که" or "را" or "به" or "از" || Tokens[i].Number)
+        && (Word(c.At[^1]) is "کرد" or "نکرد" or "شد" or "نشد" or "داد" or "نداد" or "داشت" or "نداشت" or "بود" or "نبود" && c.At.Any(i => Lexicon.Refusal.Contains(Word(i)) || Lexicon.Findings.Contains(Word(i)) || Lexicon.Approve.Contains(Word(i)))
+            || Word(c.At[^1]) is "بود" && Word(c.At[^2]) is "خواسته" or "نخواسته" || Word(c.At[^1]) is "خواست" or "نخواست");
+
+    /// <summary>It says what is to be done («باید …»، «برگردد»، «تأیید کند»).</summary>
+    private bool Orders(Clause c) => c.At.Any(i => Word(i) is "باید" or "برگردد" or "برگرده" or "برمیگرده" or "برگرداند") || Word(c.At[^1]) is "کند" or "کنه" or "کنند" or "کنن" or "بکنه" or "شود" or "بشه" or "بشود" or "برود" or "بره" or "بدهد" or "بده" or "بنویسه" or "بنویسد" or "ببینه";
 
     private readonly HashSet<int> _either = [];
 
@@ -821,7 +831,8 @@ internal sealed class ProcessText
     private bool Participle(int i, int end)
     {
         var from = i;
-        while (from > 0 && _sentence[from - 1] == _sentence[i] && !(Lexicon.Finite.Contains(Word(from - 1)) && Tokens[from].Before.Length + (Word(from) is "و" ? 1 : 0) > 0)) from--;
+        while (from > 0 && _sentence[from - 1] == _sentence[i] && !(Lexicon.Finite.Contains(Word(from - 1)) && Tokens[from].Before.Length + (Word(from) is "و" ? 1 : 0) > 0)
+            && !(Word(from - 1) is "بود" or "بودند" && Lexicon.Done.Contains(Word(from - 2)))) from--;
         var said = Enumerable.Range(from, i - from).ToList();
         if (said.Any(j => Word(j) == "که") || said.Count < 3) return false;
         // the clause goes on to a verb of its own
@@ -887,6 +898,8 @@ internal sealed class ProcessText
     /// <summary>A second condition joined to the first with «و/یا»: a verb without «می» or «باید».</summary>
     private bool Joined(Clause c) =>
         c.At.Count > 1 && Word(c.At[0]) is "و" or "یا" && c.At.Count <= 4 && c.At.Any(i => Lexicon.Refusal.Contains(Tokens[i].Word) || Lexicon.Findings.Contains(Tokens[i].Word)) && !c.At.Any(i => Lexicon.Continuous.Contains(Tokens[i].Word) || Tokens[i].Word == "باید")
+        // «یک روز از مهلتش گذشت و ننوشت»
+        || c.At.Count is 2 or 3 && Word(c.At[0]) == "و" && Lexicon.Negative.Contains(Word(c.At[^1])) && Word(c.At[^1]) is not ("نکن" or "نکنید" or "نده" or "ندهید" or "نیست")
         || c.At.Count > 1 && Word(c.At[0]) is "و" or "یا" && !c.At.Any(i => Lexicon.Continuous.Contains(Tokens[i].Word) || Tokens[i].Word == "باید" || Lexicon.JoinedVerb(Tokens[i].Word))
         && Word(c.At[^1]) is "باشد" or "نباشد" or "بود" or "نبود" or "باشند" or "نشد" or "نشود" or "داشت" or "نداشت" or "دارد" or "ندارد" or "باشه" or "نباشه" or "بگذرد" or "بگذره";
 

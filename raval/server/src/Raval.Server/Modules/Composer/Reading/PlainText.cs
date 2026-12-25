@@ -1,0 +1,147 @@
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace Raval.Modules.Composer.Reading;
+
+/// <summary>
+/// What a writer takes back, asks themselves or explains, made plain before the rules read it: «بعد مسئول تدارکات، نه ببخشید، اول کارشناس …» loses
+/// what was taken back, «چه کسی شروع می‌کند؟ کارمند شعبه.» becomes a statement, «رئیس شعبه، یعنی خود من، …» keeps the first name. Words are
+/// dropped or put in order; what the text does not say is never added. A text that has none of this stays as it is.
+/// </summary>
+internal static partial class PlainText
+{
+    private const string Time = @"(?:[0-9۰-۹]+|یک|یه|دو|سه|چهار|پنج|شش|شیش|هفت|هشت|نه|ده|پانزده|بیست|سی)\s+(?:روز|ساعت|هفته|ماه|دقیقه)(?:\s+(?:کاری|اداری))?";
+    private const string Mistake = @"اشتباه\s+(?:گفتم|کردم|نوشتم)";
+
+    /// <summary>«…، نه ببخشید، …»، «…؛ نه، اشتباه گفتم، …»: what is right before is taken back.</summary>
+    [GeneratedRegex(@"(?<=[،,؛;.\s])(?:نه\s*[،,]?\s*(?:ببخشید|" + Mistake + @"|اشتباه\s+شد|صبر\s+کنید)|ببخشید\s*[،,]?\s*(?:" + Mistake + "|نه)|" + Mistake + @")(?!\p{L})\s*[،,؛:.]?\s*")] private static partial Regex TakenBack();
+    [GeneratedRegex(@"^\s*(?:و\s+)?(?:بعدش|بعد|سپس|در\s+آخر|آخرش|آخر|اول|ابتدا)\s+")] private static partial Regex Lead();
+    [GeneratedRegex(@"^(?:اول|ابتدا)\s+")] private static partial Regex First();
+    /// <summary>«سه روز است؛ نه، سه روز کم است، همان پنج روز کاری باشد».</summary>
+    [GeneratedRegex("(?<a>" + Time + @")(?<mid>[^.\n؛;،,]{0,40}?)\s*[؛;.،,]\s*نه\s*[،,]?\s*" + Time + @"\s+(?:خیلی\s+)?(?:کم|زیاد|کوتاه|طولانی)\s*(?:است|هست|ه)?\s*[،,؛]?\s*(?:همان|همون|پس|بهتر\s+است|بهتره|بگذارید|بگذار|بشود)?\s*(?<b>" + Time + @")(?:\s*(?:باشد|باشه|بشود|شود|بشه|بگذارید|بگذار|خوب\s+است|خوبه))?(?:\s*[،,]\s*[^.\n؛،,]{0,30}?" + Time + ")?")] private static partial Regex Longer();
+    /// <summary>«رئیس شعبه، یعنی خود من، …»: the same said again between two commas.</summary>
+    [GeneratedRegex(@"(?<w>[\p{L}\u200c]+)\s*[،,]\s*یعنی\s+(?<z>[^،,.؛:!؟?\n]{2,60}?)\s*[،,]\s*(?!و\s)")] private static partial Regex ThatIs();
+    /// <summary>«…؛ منظورم وقتی است که … باشد، که در آن صورت …»: only then.</summary>
+    [GeneratedRegex(@"\s*[؛،,.]\s*منظورم\s+(?:وقتی|زمانی|موقعی|حالتی)\s*(?:است|هست|ه)?\s*(?:که)?\s+(?<c>[^.؛\n]+?)(?:[،,]\s*(?:که\s+)?(?:در\s+آن\s+صورت|در\s+این\s+صورت|آن\s+وقت|اون\s+وقت)\s+|(?=[.؛\n]|$))")] private static partial Regex OnlyThen();
+    /// <summary>«اگه گفت نه»: refused.</summary>
+    [GeneratedRegex(@"(?<=(?:اگر|اگه|وقتی)\s[^.،,؛\n]{0,40}?)(?<!\p{L})(?:گفت|بگه|بگوید|گفتن|گفتند)\s+نه(?!\p{L})")] private static partial Regex SaidNo();
+    /// <summary>«صرفه‌جویی سالانه‌ای که فکر می‌کنه داره»: what they think of it says nothing.</summary>
+    [GeneratedRegex(@"(?<=\p{L})\u200c?(?:ای|ی)\s+که\s+(?:فکر|گمان|تصور|خیال)\s+می[\s\u200c]?کن\p{L}+\s+(?:دارد|داره|است|هست|لازم\s+است|لازمه)(?!\p{L})")] private static partial Regex AsTheyThink();
+    /// <summary>«… که صرفه‌جویی‌شون بالای صد میلیون تومنه …»: is.</summary>
+    [GeneratedRegex(@"(?<=(?:که|اگر|اگه)\s[^.؛\n]{3,60}\s)(?<u>تومن|تومان|ریال|درصد|نفر)ه(?=\s)")] private static partial Regex Is();
+    /// <summary>«بعد می‌رسه دست خانم رضایی که مبلغ را تعیین کنه»، «دست کیومرث شریفیه که …»: what they do with it.</summary>
+    [GeneratedRegex(@"(?:می[\s\u200c]?(?:ره|رسه|رود|رسد|دن|دهند|دیم|دهیم)\s+)دست\s+(?<n>[^،,.؛\n]{3,50}?)\s*(?:\s+که|[،,])\s+(?:(?:اون|آن|او|ایشون|ایشان)\s+(?:هم\s+)?)?(?=\p{L})")] private static partial Regex InHandsOf();
+    [GeneratedRegex(@"(?<!\p{L})دست\s+(?<n>(?:\p{L}+\s+){0,3}\p{L}+ی)ه\s+که\s+")] private static partial Regex IsInHandsOf();
+
+    [GeneratedRegex(@"(?<q>[^.!؟?\n]*[؟?])|(?<s>[^.!؟?\n]+[.!]?)|\n")] private static partial Regex Said();
+    [GeneratedRegex(@"^(?:نه|خیر|نخیر)(?!\p{L})\s*[،,؛]?\s*(?<r>.*)$", RegexOptions.Singleline)] private static partial Regex No();
+    [GeneratedRegex(@"^(?:بله|بلی|آره|اره)(?!\p{L})\s*[،,؛]?\s*(?<r>.*)$", RegexOptions.Singleline)] private static partial Regex Yes();
+    [GeneratedRegex(@"^(?:لازم\s+نیست|نیازی\s+نیست|نیاز\s+نیست|نمی[\s\u200c]?خواهیم|نمی[\s\u200c]?خوایم|نداریم|ندارد|ندارند|نداره|ندارن|فرقی\s+ندارد|همین\s+کافی\s+است|کافی\s+است|همین)(?:\s|$)")] private static partial Regex NoMore();
+    [GeneratedRegex(@"\s*[،,]?\s*(?:چه|چی|چطور|چه\s+(?:می[\s\u200c]?شود|میشه|کنیم|کار\s+کنیم|اتفاقی\s+می[\s\u200c]?افتد|باید\s+کرد))?\s*[؟?]\s*$")] private static partial Regex ThenWhat();
+
+    /// <summary>The plain text, and whether something was understood that is to be looked at; null when nothing was to be made plain.</summary>
+    public static (string Text, bool Guessed)? Rewrite(string text)
+    {
+        var plain = text;
+        var guessed = false;
+        var back = Withdraw(Longer().Replace(plain, m => m.Groups["b"].Value + m.Groups["mid"].Value));
+        if (back != plain) { plain = back; guessed = true; }
+        if (Answered(plain) is { } told) { plain = told; guessed = true; }
+        plain = ThatIs().Replace(plain, m =>
+        {
+            var again = m.Groups["z"].Value;
+            var verb = Verb(m.Groups["w"].Value);
+            // («اطلاعات حساب را ثبت می‌کند، یعنی شماره حساب، نام صاحب حساب، …»: what is entered)
+            if (again.Contains(" را ", StringComparison.Ordinal) || again.Contains(" رو ", StringComparison.Ordinal) || Lexicon.IsData([.. ComposerText.Words(again).Select(Lexicon.Read)]) || verb && !again.Contains(" که ", StringComparison.Ordinal)) return m.Value;
+            return m.Groups["w"].Value + (verb ? "، " : " ");
+        });
+        plain = OnlyThen().Replace(plain, "، فقط وقتی ${c}؛ ");
+        plain = SaidNo().Replace(plain, "رد کرد");
+        plain = AsTheyThink().Replace(plain, "");
+        plain = Is().Replace(plain, "${u} باشد");
+        plain = InHandsOf().Replace(plain, "${n} ");
+        plain = IsInHandsOf().Replace(plain, "${n} ");
+        return plain == text ? null : (plain, guessed);
+    }
+
+    private static bool Verb(string word) => ComposerText.Words(word) is { Length: > 0 } w && (Lexicon.Finite.Contains(w[^1]) || Lexicon.JoinedVerb(string.Concat(w)));
+
+    /// <summary>Without what is said to have been a mistake: the words up to the comma (or the sentence) before.</summary>
+    private static string Withdraw(string text)
+    {
+        for (var turn = 0; turn < 10 && TakenBack().Match(text) is { Success: true, Index: > 3 } m; turn++)
+        {
+            var before = text[..m.Index].TrimEnd(' ', '،', ',', '؛', ';', '.');
+            var from = before.LastIndexOfAny(['،', ',', '؛', ';', '.', '\n', '!', '؟', '?', ':']) + 1;
+            var after = text[(m.Index + m.Length)..];
+            if (after.Trim().Length == 0 || before.Length - from < 2) return text;
+            var lead = Lead().Match(before[from..]) is { Success: true } l ? l.Value.TrimEnd() : "";
+            text = before[..from] + (from > 0 && !lead.StartsWith(' ') ? " " : "") + lead + (lead.Length > 0 ? " " : "") + (lead.Length > 0 ? First().Replace(after, "", 1) : after);
+        }
+        return text;
+    }
+
+    /// <summary>A description told in questions and their answers, as statements; null when it is not.</summary>
+    private static string? Answered(string text)
+    {
+        if (text.Count(ch => ch is '؟' or '?') < 3) return null;
+        var said = Said().Matches(text).Select(m => (Question: m.Groups["q"].Success, Text: m.Value.Trim(), Line: m.Value == "\n")).Where(x => x.Text.Length > 0 || x.Line).ToList();
+        var made = new StringBuilder();
+        string? starter = null;
+        var answers = 0;
+        for (var i = 0; i < said.Count; i++)
+        {
+            if (!said[i].Question) { made.Append(said[i].Line ? "\n" : said[i].Text + " "); continue; }
+            // the first sentence after a question answers it; what is said after that stands by itself
+            var next = i + 1;
+            while (next < said.Count && said[next].Line) next++;
+            if (next >= said.Count || said[next].Question) continue;
+            answers++;
+            if (Statement(said[i].Text, said[next].Text.TrimEnd('.', '!', ' '), ref starter) is { Length: > 0 } statement) made.Append(statement.TrimEnd(' ', '.', '،')).Append(". ");
+            i = next;
+        }
+        return answers < 3 ? null : made.ToString().Trim();
+    }
+
+    /// <summary>A question and its answer as one statement; empty when they say nothing to do.</summary>
+    private static string Statement(string question, string answer, ref string? starter)
+    {
+        var asks = question.TrimEnd('؟', '?', ' ');
+        var words = ComposerText.Words(asks).Select(Lexicon.Read).ToList();
+        if (words.Count == 0) return answer;
+        if (No().Match(answer) is { Success: true } no) return NoMore().IsMatch(no.Groups["r"].Value) ? "" : no.Groups["r"].Value;
+        if (Yes().Match(answer) is { Success: true } yes) return Regex.Replace(asks, @"^آیا\s+", "") + (yes.Groups["r"].Value is { Length: > 0 } more ? ". " + more : "");
+        var who = words.IndexOf("کسی") > 0 || words.Any(w => w is "کی" or "کیست" or "کیه" or "کسانی");
+        var enters = words.Any(w => Lexicon.Enter.Contains(w) || w is "بپرسیم" or "میپرسیم" or "لازم");
+        // «چه چیزهایی وارد می‌کند؟ شماره مشتری، …»
+        if (words.Any(w => w is "چیزهایی" or "چیزی" or "چی" or "چیا" or "چیزها" or "اطلاعاتی" or "فیلدهایی" or "مواردی" or "فیلدها") && enters && !who) return $"{starter ?? "متقاضی"} {answer} را ثبت می‌کند";
+        // «چه کسی شروع می‌کند؟ کارمند شعبه، همان که مشتری پیشش آمده»
+        if (who && words.Any(w => w is "شروع" or "اغاز" or "درخواست") && !Named(answer).Contains(" را ", StringComparison.Ordinal)) { starter = Named(answer); return ""; }
+        // «خود اصلاح با کیست؟ با کارشناس …»
+        if (words[^1] is "کیست" or "کیه" && words.Count > 2 && words[^2] is "با" or "کار" or "عهده" or "دست")
+        {
+            var work = Regex.Replace(asks, @"\s+(?:با|کار|بر?\s*عهد\p{L}*|دست)\s+\S+$", "");
+            var (by, after) = answer.IndexOf('؛') is > 0 and var cut ? (answer[..cut], answer[cut..]) : (answer, "");
+            return $"{work} {(Regex.IsMatch(by, @"^با\s") ? by : "با " + by)} است{after}";
+        }
+        // «چه کسی اول می‌بیند؟ معاون شعبه، که باید تأیید کند»
+        if (who)
+        {
+            var one = Named(answer);
+            var does = Regex.Replace(answer[one.Length..].TrimStart('،', ',', ' '), @"^که\s+", "");
+            if (does.Length > 0) return $"{one} {does}";
+            var verb = Regex.Replace(asks, @"^.*?(?:چه\s+کسانی|چه\s+کسی|کی)\s+(?:(?:اول|بعد|سپس|آخر)\s+)?", "");
+            return $"{one} {Regex.Replace(verb, @"(?:آن\s+را\s+)?می[\s\u200c]?بین\p{L}+$", "بررسی می‌کند")}";
+        }
+        // «چقدر وقت دارد؟ یک روز کاری»
+        if (words.Any(w => w is "چقدر" or "چند" or "کی") && words.Any(w => w is "وقت" or "مهلت" or "فرصت" or "زمان" or "طول")) return answer + (ComposerText.Words(answer) is { Length: > 0 } a && Lexicon.Finite.Contains(a[^1]) ? "" : " مهلت دارد");
+        // «اگر تأیید نکرد چه؟ برمی‌گردد به …»
+        if (words[0] is "اگر" or "وقتی" || words[0] == "در" && words.Count > 1 && words[1] == "صورت") return ThenWhat().Replace(question, "") + "، " + answer;
+        // «این فرایند برای چیست؟»: why
+        if (words[^1] is "چیست" or "چیه" or "چی" or "چرا" || words.Contains("چرا") || words.Contains("هدف")) return "";
+        return answer;
+    }
+
+    /// <summary>Whom an answer names: up to its first comma.</summary>
+    private static string Named(string answer) => answer.IndexOfAny(['،', ',', '؛']) is > 0 and var cut ? answer[..cut].Trim() : answer.Trim();
+}

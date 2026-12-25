@@ -198,6 +198,9 @@ internal sealed class ActorReader
             if (Read(c, k) is not { } hit) continue;
             // «پیمانکار را انتخاب می‌کند»، «شعبه را از فهرست …»: what is worked on
             if (hit.Next < c.At.Count && W(c.At[hit.Next]) == "را" && !T(c.At[hit.Next]).Comma && hit.Actor.Kind is not (ActorKinds.SameAs or ActorKinds.Skill)) { k = hit.Next - 1; continue; }
+            // («مشتری‌های بزرگ را باید مدیر امور شعب هم ببیند»)
+            if (hit.Actor.Kind == ActorKinds.Initiator && hit.Next < c.At.Count && W(c.At[hit.Next]) is "ها" or "های" or "هایی" && c.At.FindIndex(hit.Next, i => W(i) == "را") is > 0 and var ra && ra - hit.Next <= 4
+                && !Enumerable.Range(hit.Next, ra - hit.Next).Any(j => Lexicon.Finite.Contains(W(c.At[j])) || W(c.At[j]) == "که" || T(c.At[j]).Comma)) { k = ra - 1; continue; }
             hit.Actor.Pick ??= hit.Actor.Kind is ActorKinds.Group or ActorKinds.Unit or ActorKinds.Role ? pick : null;
             var part = PartOf(c, k, found);
             // a word for a job the organisation has no name for is someone only where someone is named
@@ -280,6 +283,10 @@ internal sealed class ActorReader
         string Word(int j) => j < at.Count ? W(at[j]) : "";
         string Raw(int from, int next) => _text.Raw(at.Skip(from).Take(next - from).ToList());
 
+        // «خود شعبه‌ای که درخواست داده»: whoever asked
+        if (Word(k) == "خود" && Enumerable.Range(k + 2, 2).FirstOrDefault(j => Word(j) == "که", -1) is > 0 and var asked0 && Enumerable.Range(asked0 + 1, 3).Any(j => Word(j) == "درخواست") && Past(c, asked0 + 1) is { } since0)
+            return new Hit(new PlanActor { Text = Raw(k, asked0), Kind = ActorKinds.Initiator }, since0);
+
         // «کارشناسی که خبر را ثبت کرده بود»: whoever did an earlier step, «همان» or not
         if (Word(k) != "همان" && Word(k + 1) == "که" && (Lexicon.Jobs.Contains(Strip(Word(k))) || Word(k) is "کسی" or "شخصی" or "فردی") && Past(c, k + 2) is { } done)
             return Opening ? new Hit(new PlanActor { Text = Raw(k, k + 1), Kind = ActorKinds.Initiator }, done) : new Hit(new PlanActor { Text = Raw(k, done), Kind = ActorKinds.SameAs }, done);
@@ -329,7 +336,12 @@ internal sealed class ActorReader
         }
 
         // «خود کارشناس»: the one already named
-        if (Word(k) == "خود" && Lexicon.Jobs.Contains(Word(k + 1)) && Applicant(c, k + 1) == 0) return new Hit(new PlanActor { Text = Raw(k, k + 2), Kind = ActorKinds.SameAs }, k + 2);
+        if (Word(k) == "خود" && Lexicon.Jobs.Contains(Word(k + 1)) && Applicant(c, k + 1) == 0)
+        {
+            // («خود مسئول تدارکات»: by the whole of their name)
+            var end = k + 1 + Math.Max(1, Named(c, k + 1, "role")?.Length ?? 1);
+            return new Hit(new PlanActor { Text = Raw(k, end), Kind = ActorKinds.SameAs }, end);
+        }
 
         // «آقای محمدی از اداره مالی»
         if (Lexicon.Courtesy.Contains(Word(k)))
@@ -373,14 +385,23 @@ internal sealed class ActorReader
         }
 
         if (Named(c, k, "person") is { } person)
-            return new Hit(new PlanActor { Text = Raw(k, k + person.Length), Kind = ActorKinds.Person, Name = person.Name }, k + person.Length);
+        {
+            var past = k + person.Length;
+            var there = Word(past) is "از" or "در" ? Named(c, past + 1, "unit") ?? ShortUnit(c, past + 1, whose: true) : null;
+            return there is { } at0 ? new Hit(new PlanActor { Text = Raw(k, past + 1 + at0.Length), Kind = ActorKinds.Person, Name = person.Name, Unit = at0.Name }, past + 1 + at0.Length)
+                : new Hit(new PlanActor { Text = Raw(k, past), Kind = ActorKinds.Person, Name = person.Name }, past);
+        }
+
+        // «کیومرث شریفی پاداش را واریز می‌کند»: a full name nobody of the organisation has
+        if (Lexicon.FirstNames.Contains(Word(k)) && Lexicon.Surname(Word(k + 1)) && !T(at[Math.Min(k + 1, at.Count - 1)]).Comma && (k == 0 || W(at[k - 1]) is not ("نام" or "شهید" or "خیابان" or "بیمارستان" or "امام")))
+            return new Hit(new PlanActor { Text = Raw(k, k + 2), Kind = ActorKinds.Person, Name = Raw(k, k + 2) }, k + 2);
 
         if (Manager(c, k) is { } manager) return manager;
 
         // a skill: «مهارت حقوق قراردادها در سطح ۳ یا بالاتر»
-        if (Word(k) is "مهارت" or "تخصص" or "دارای")
+        if (Word(k) is "مهارت" or "تخصص" or "دارای" or "دارندگان" or "دارنده" or "صاحبان" or "واجدین")
         {
-            var j = Word(k) == "دارای" && Word(k + 1) is "مهارت" or "تخصص" ? k + 2 : k + 1;
+            var j = Word(k) is not ("مهارت" or "تخصص") && Word(k + 1) is "مهارت" or "تخصص" ? k + 2 : k + 1;
             if (Named(c, j, "skill") is { } skill)
             {
                 var next = j + skill.Length;
@@ -494,10 +515,10 @@ internal sealed class ActorReader
     }
 
     /// <summary>A unit said without what it is («مالی»، «تدارکات»، «منابع انسانی»): only as who acts or whom it goes to.</summary>
-    private (string Name, int Length)? ShortUnit(Clause c, int k)
+    private (string Name, int Length)? ShortUnit(Clause c, int k, bool whose = false)
     {
-        // right at the beginning, or after a word that asks for somebody
-        var opens = k == 0 || OnlyLeads(c, 0, k - 1);
+        // right at the beginning, or after a word that asks for somebody (or «احمد احمدی توی اعتبارات»)
+        var opens = whose || k == 0 || OnlyLeads(c, 0, k - 1);
         // «حقوقی و بازرسی با هم …»
         if (!opens && k == 2 && W(c.At[1]) is "و" or "،" && ShortUnit(c, 0) is { Length: 1 }) opens = true;
         if (!opens && !(W(c.At[k - 1]) is "توسط" or "به" or "سوی" or "طرف") && !Lexicon.People(W(c.At[k - 1]))) return null;
@@ -594,13 +615,13 @@ internal sealed class ActorReader
         if (next is "مستقیم" or "بلافصل") { var j = Own(k + 2); return new Hit(new PlanActor { Text = Raw(k, k + 2), Kind = ActorKinds.InitiatorManager }, j); }
         if (next is "بالادستی" or "بالادست" && LevelsUp(c, k + 2) is null && !_text.Tokens.Any(t => t.Word is "مستقیم" or "بلافصل"))
             return new Hit(new PlanActor { Text = Raw(k, k + 2), Kind = ActorKinds.InitiatorManager }, Own(k + 2));
-        if (next is "بالاتر" or "ارشد" or "بالادستی" or "بالادست" || (next is "مدیر" && Word(k + 2) is "مستقیم" or "او" or "وی" or "") || LevelsUp(c, k + 1) is not null)
+        if (next is "بالاتر" or "ارشد" or "بالادستی" or "بالادست" || (next is "مدیر" && (Word(k + 2) is "مستقیم" or "او" or "وی" or "" || Applicant(c, k + 2) > 0)) || LevelsUp(c, k + 1) is not null)
         {
             var levels = 2;
             var j = k + 2;
             if (LevelsUp(c, k + 1) is { } direct) { levels = direct.Levels; j = direct.Next; }
             else if (LevelsUp(c, k + 2) is { } said) { levels = said.Levels; j = said.Next; }
-            else if (next == "مدیر") j = Own(k + 3);
+            else if (next == "مدیر") j = Own(Applicant(c, k + 2) > 0 ? k + 2 : k + 3);
             var words = Raw(k, Math.Min(j, at.Count));
             return new Hit(new PlanActor { Text = words.IndexOf('(') is > 0 and var open ? words[..open].Trim() : words, Kind = ActorKinds.ManagerChain, Levels = levels }, Math.Min(j, at.Count));
         }
@@ -619,7 +640,7 @@ internal sealed class ActorReader
             {
                 // «مدیر واحد مبدأ»: the unit the words name
                 var end = k + 2;
-                while (end < at.Count && end < k + 5 && !Boundary(Word(end)) && !T(at[end]).Comma) end++;
+                while (end < at.Count && end < k + 5 && !Boundary(Word(end)) && !T(at[end]).Comma && !Lexicon.Heads.Contains(Word(end)) && Word(end) is not ("کارشناس" or "معاون" or "متصدی" or "دبیر")) end++;
                 if (end > k + 2) { var name = Raw(k + 1, end); return new Hit(new PlanActor { Text = Raw(k, end), Kind = ActorKinds.UnitManager, Name = name, Unit = name }, end); }
             }
             return new Hit(new PlanActor { Text = Raw(k, k + 2), Kind = ActorKinds.UnitManager }, j);
@@ -768,6 +789,8 @@ internal sealed class ActorReader
         if (w is "بین" or "میان") return SaidActor.Among;
         // «تغییرات بالای ۳۰ نفر روز را مدیر اداره فناوری اطلاعات تأیید می‌کند»: the object said first
         if (w == "را" || Enumerable.Range(0, b + 1).LastOrDefault(j => Word(j) == "را", -1) is >= 0 and var ra && (OnlyLeads(c, ra + 1, k - 1) || Word(k - 1) == "خود" && (ra + 1 == k - 1 || OnlyLeads(c, ra + 1, k - 2)))) return SaidActor.Subject;
+        // «پیشنهادهایی که … باشد بعدش مدیر مدیر کارمند تأیید کند»
+        if (w is "بعد" or "سپس" && b > 0 && (Lexicon.Finite.Contains(Word(b - 1)) || Lexicon.JoinedVerb(Word(b - 1)))) return SaidActor.Subject;
         // «هر دو که تمام شد رئیس شعبه …»: right after the verb of what came before
         if (Lexicon.Finite.Contains(w) || Lexicon.Done.Contains(w)) return SaidActor.Subject;
         if (Lexicon.Goes.Contains(w)) return SaidActor.Toward;

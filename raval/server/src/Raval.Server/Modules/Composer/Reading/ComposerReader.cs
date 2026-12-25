@@ -45,7 +45,7 @@ public interface IComposerReader
     Task<HeldPlan> Hold(UserContext who, ComposerPlan plan, string description, IReadOnlyList<string> instructions, CancellationToken ct = default);
 }
 
-public sealed class ComposerReader(IComposerDirectory directory) : IComposerReader
+public sealed class ComposerReader(IComposerDirectory directory, ILogger<ComposerReader> log) : IComposerReader
 {
     /// <summary>Most sentences quoted in a note.</summary>
     private const int MaxQuoted = 4;
@@ -58,8 +58,16 @@ public sealed class ComposerReader(IComposerDirectory directory) : IComposerRead
 
     public async Task<ReadPlan?> Read(UserContext who, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids, CatalogSnapshot catalog, CancellationToken ct = default)
     {
-        var reading = await Reading(who, description, instructions, ct);
-        if (ReadingPlanner.Make(reading, ids) is not { } read) return null;
+        // whatever a person writes: a text the rules stumble over is one they do not read (never logged: it is the person's own words)
+        ProcessReading reading;
+        ReadingPlanner? read;
+        try { reading = await Reading(who, description, instructions, ct); read = ReadingPlanner.Make(reading, ids); }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or IndexOutOfRangeException or NullReferenceException or KeyNotFoundException or System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            log.LogError("The rules failed on a description: {Kind} at {Where}", e.GetType().Name, e.StackTrace?.Split('\n').FirstOrDefault(l => l.Contains(nameof(Raval), StringComparison.Ordinal))?.Trim());
+            return null;
+        }
+        if (read is null) return null;
         var plan = read.Plan;
         if (!string.IsNullOrWhiteSpace(name)) plan.Name = name.Trim();
         plan.Summary = Summary(plan);
@@ -110,7 +118,13 @@ public sealed class ComposerReader(IComposerDirectory directory) : IComposerRead
 
     public async Task<HeldPlan> Hold(UserContext who, ComposerPlan plan, string description, IReadOnlyList<string> instructions, CancellationToken ct = default)
     {
-        var reading = await Reading(who, description, instructions, ct);
+        ProcessReading reading;
+        try { reading = await Reading(who, description, instructions, ct); }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or IndexOutOfRangeException or NullReferenceException or KeyNotFoundException)
+        {
+            log.LogError("The rules failed on a description: {Kind}", e.GetType().Name);
+            return new HeldPlan([], [], 0);
+        }
         var evidence = new TextEvidence(reading);
         var dropped = Drop(plan, evidence);
         var start = plan.Forms.SelectMany(f => f.Sections).SelectMany(s => s.Fields).Where(f => f.Step is null or "start").Select(f => f.Label).ToList();

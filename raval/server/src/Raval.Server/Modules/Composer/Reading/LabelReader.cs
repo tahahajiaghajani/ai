@@ -51,9 +51,13 @@ internal static class LabelReader
         if (c.HasVerb && !at.Any(i => text.Word(i) == "را") && close > 1 && W(close) is "دهد" or "دهند" or "بدهد" or "میده" or "بده" or "میدهد" && at.FindLastIndex(i => text.Word(i) is "نظر" or "گزارش" or "پاسخ") is >= 0 and var gives && close - gives is >= 1 and <= 4)
         {
             var said1 = at.Skip(gives).TakeWhile(i => !Lexicon.Continuous.Contains(text.Word(i)) && !Lexicon.Finite.Contains(text.Word(i)) && !Lexicon.JoinedVerb(text.Word(i))).ToList();
-            if (said1.Count is >= 2 and <= 4) return [new SaidLabel(text.Raw(said1), [], null, false, said1[0], said1[^1])];
+            if (said1.Count is >= 2 and <= 4 || said1 is [var opinion] && text.Word(opinion) == "نظر") return [new SaidLabel(text.Raw(said1), [], null, false, said1[0], said1[^1])];
         }
-        var enters = writes || sends || (noun >= 0 && (Lexicon.Enter.Contains(W(noun)) || W(noun) is "ارسال" or "ایجاد" or "تنظیم" or "تهیه" or "درخواست" or "تدوین" or "گزارش" )) || !c.HasVerb;
+        // «خود کارمند مدارک تکمیلی را می‌فرستد»: papers given, to nobody in particular
+        sends |= !at.Any(i => text.Word(i) is "به" or "برای" or "نزد") && Enumerable.Range(1, Math.Max(0, at.Count - 1)).FirstOrDefault(k => W(k) == "را", -1) is > 0 and var papers
+            && Enumerable.Range(papers + 1, at.Count - papers - 1).Any(k => W(k) is "فرستد" or "میفرستد" or "بفرستد" or "میفرسته" or "بفرسته" or "ارسال" or "اورد" or "بیاورد" or "بیاره")
+            && Enumerable.Range(0, papers).LastOrDefault(k => W(k) is "مدارک" or "مدرک" or "مستندات" or "تصویر" or "عکس" or "فایل" or "اسکن", -1) is >= 0 and var paper && papers - paper <= 4;
+        var enters = writes || sends || (noun >= 0 && (Lexicon.Enter.Contains(W(noun)) || W(noun) is "ارسال" or "ایجاد" or "تنظیم" or "تهیه" or "درخواست" or "تدوین" or "گزارش" or "حساب" or "محاسبه" )) || !c.HasVerb;
 
         // «سطح خطر را تعیین می‌کند: کم، متوسط یا زیاد»: the choices of what is entered
         if (at.FindIndex(1, i => text.Tokens[i].Colon && !text.Tokens[i].InParens) is > 2 and var colon && enters && Enumerable.Range(0, colon).LastOrDefault(k => W(k) == "را", -1) is > 0 and var before && Choices(text, at.Skip(colon).ToList()) is { Count: >= 2 } said0
@@ -182,7 +186,7 @@ internal static class LabelReader
             {
                 if (W(r) != "را" || text.Tokens[at[r]].InParens || who.Any(w => at[r] >= w.From && at[r] <= w.To)) continue;
                 var lastObject = !Enumerable.Range(r + 1, at.Count - r - 1).Any(k => W(k) == "را" && !text.Tokens[at[k]].InParens);
-                var entered = Enumerable.Range(r + 1, Math.Min(4, at.Count - r - 1)).Any(k => (Lexicon.Enter.Contains(W(k)) || W(k) == "گزارش") && Enumerable.Range(r + 1, k - r - 1).All(j => W(j) is not ("و" or "را")));
+                var entered = Enumerable.Range(r + 1, Math.Min(4, at.Count - r - 1)).Any(k => (Lexicon.Enter.Contains(W(k)) || W(k) == "گزارش" || (W(k) == "محاسبه" || W(k) == "حساب" && k == noun) && Lexicon.Data.Contains(W(Math.Max(0, r - 2))) | Lexicon.Data.Contains(W(r - 1))) && Enumerable.Range(r + 1, k - r - 1).All(j => W(j) is not ("و" or "را")));
                 // «متن تعهدنامه را تنظیم می‌نماید»: the paper it makes
                 var makes = Enumerable.Range(r + 1, Math.Min(4, at.Count - r - 1)).Any(k => W(k) is "تنظیم" or "تدوین" or "تهیه" or "اماده");
                 if (!entered && !makes && !(lastObject && (writes || sends || (noun > 0 && (Lexicon.Enter.Contains(W(noun)) || W(noun) == "گزارش"))))) continue;
@@ -218,6 +222,8 @@ internal static class LabelReader
                     said = [.. said.Where(l => ComposerText.Words(l.Label) is { Length: > 1 } w && w[0] is "متن" or "پیش" or "پیشنویس" or "فایل" or "صورتجلسه" or "فهرست" or "نقشه")];
                     if (said.Count == 0) continue;
                 }
+                // «وکالت‌نامه را در سامانه ثبت می‌کند»: it is filed there
+                if (said is [{ } paper0] && W(r + 1) == "در" && W(r + 2) is "سامانه" or "سیستم" or "دفتر" or "پرونده" or "بایگانی" && ComposerText.Words(paper0.Label) is { Length: > 0 } pw && !Lexicon.IsData([.. pw.Select(Lexicon.Read)]) && (Lexicon.Things.Contains(pw[^1]) || Lexicon.Things.Contains(pw[0]) || pw[^1] == "نامه")) continue;
                 // «کارکرد واقعی خود را وارد کند»، «اعتبار باقی‌ماندهٔ بودجه را حساب و ثبت می‌کند»: whatever is written down, but a deed or the case itself
                 var put = Enumerable.Range(r + 1, Math.Min(5, at.Count - r - 1)).FirstOrDefault(k => W(k) is "وارد" or "ثبت" or "درج" or "یادداشت", -1);
                 if (put > 0 && said is [{ } value] && ComposerText.Words(value.Label) is { Length: > 1 } named0 && !Lexicon.Things.Contains(named0[0]) && !Deed(named0[0]) && !named0.Any(w => w is "اطلاعات" or "مشخصات" or "موارد")
@@ -399,7 +405,8 @@ internal static class LabelReader
                 items.Add((w.GetRange(from, cut - from), [.. i.Where(x => x < w[cut] && x > w[from])]));
                 from = cut + 1;
             }
-            items.Add((w.GetRange(from, w.Count - from), [.. i.Where(x => x > w[from])]));
+            // («… و» with nothing after it)
+            if (from < w.Count) items.Add((w.GetRange(from, w.Count - from), [.. i.Where(x => x > w[from])]));
         }
         var found = new List<SaidLabel>();
         foreach (var (w, i) in items)

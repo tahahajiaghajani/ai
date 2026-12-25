@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Raval.Core.Persian;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Composer.Pipeline;
@@ -14,7 +15,7 @@ internal sealed record ReadStep(PlanStep Step, Passage Passage, SaidCondition? W
 /// added that the text does not say, except where a condition asks for a fact nobody is said to enter: then someone does,
 /// and a note says so.
 /// </summary>
-internal sealed class ReadingPlanner
+internal sealed partial class ReadingPlanner
 {
     private readonly ProcessReading _reading;
     private readonly List<SaidLabel> _labels = [];
@@ -395,7 +396,12 @@ internal sealed class ReadingPlanner
         if (ComposerText.Words(fact) is { Length: > 6 } long0 || ComposerText.Words(when.Condition.Text).Contains("را")) Doubt(when.Condition.Text);
         var key = when.Condition.Text ?? fact;
         if (_facts.TryGetValue(key, out var known)) return known;
-        var clause = _reading.Text.Clauses.First(c => c.IsCondition && _reading.Text.Raw(c.At) == when.Condition.Text);
+        // (a condition pieced together of several has no clause of its own: it is asked at the start)
+        if ((_reading.Text.Clauses.FirstOrDefault(c => c.IsCondition && c.At.Count > 0 && _reading.Text.Raw(c.At) == when.Condition.Text) ?? _reading.Text.Clauses.FirstOrDefault(c => c.IsCondition && c.At.Count > 0 && when.Condition.Text is { Length: > 3 } said && _reading.Text.Raw(c.At).Contains(said, StringComparison.Ordinal))) is not { } clause)
+        {
+            Doubt(when.Condition.Text);
+            return when.Condition;
+        }
         var about = clause.At.Any(i => _reading.Text.Starts(i, Lexicon.Applicants) > 0);
         var last = _steps.LastOrDefault(s => s.Step != before && s.Step.Kind is StepKinds.Task or StepKinds.Approval);
         var waited = _steps.LastOrDefault(s => s.Step != before)?.Step.Kind == StepKinds.Wait;
@@ -524,7 +530,7 @@ internal sealed class ReadingPlanner
             while (unknown is { Actor.Step: { } of } && _steps.FirstOrDefault(s => s.Step.Id == of)?.Step is { } first) unknown = first;
             var step = new PlanStep
             {
-                Id = NextId(), Kind = p.Act == Act.Approve ? StepKinds.Approval : StepKinds.Task, Due = p.Due ?? _reading.EachDue, Fills = [.. p.Labels.Select(l => l.Label)],
+                Id = NextId(), Kind = p.Act == Act.Approve ? StepKinds.Approval : StepKinds.Task, Due = p.NoDue ? null : p.Due ?? _reading.EachDue, Fills = [.. p.Labels.Select(l => l.Label)],
                 Actor = unknown is null ? new PlanActor { Text = "" } : new PlanActor { Text = "", Kind = ActorKinds.SameAs, Step = unknown.Id },
             };
             step.Name = StepName(p, step.Actor, false);
@@ -543,7 +549,7 @@ internal sealed class ReadingPlanner
             var step = new PlanStep
             {
                 Id = NextId(), Actor = actor, Kind = p.Act == Act.Approve && !Decided(p) ? StepKinds.Approval : StepKinds.Task,
-                Due = p.Dues.FirstOrDefault(d => d.Who.Kind == who.Actor.Kind && d.Who.Name == who.Actor.Name).Iso ?? p.Due ?? _reading.EachDue,
+                Due = p.NoDue ? null : p.Dues.FirstOrDefault(d => d.Who.Kind == who.Actor.Kind && d.Who.Name == who.Actor.Name).Iso ?? p.Due ?? _reading.EachDue,
                 // (and «نظر» alone says nothing more than «نظر حقوقی»)
                 Fills = [.. p.Labels.Where(l => !ComposerText.Words(l.Label).Any(others.Contains) && !(ComposerText.Words(l.Label).Length == 1 && p.Labels.Any(x => x != l && ComposerText.Words(x.Label) is { Length: > 1 } w && w[0] == ComposerText.Norm(l.Label)))).Select(l => l.Label)],
             };
@@ -837,7 +843,10 @@ internal sealed class ReadingPlanner
                 continue;
             }
             // «اگر تأمین‌کننده در ردیف ۵ یا ۶ تصویب نشود»: those stages
-            if (_reading.Text.StagesAt([.. p.When?.At ?? [], .. p.Words]) is { Count: > 0 } rows && _steps.Where(s => s.Step.Kind is StepKinds.Approval or StepKinds.Task && s.Passage.Clauses.Any(c => rows.Contains(c.Stage))).ToList() is { Count: > 0 } there)
+            // («رد شد، برمی‌گردد مرحلهٔ ۳»، «… به مرحلهٔ ۳ بازگردانده می‌شود»: where it goes, not where it is refused)
+            string Said(int i) => _reading.Text.Word(i);
+            bool Goal(int i) => Said(i - 1) is "به" or "همان" or "برگردد" or "برمیگردد" or "برگرده" or "برمیگرده" or "بازگردد" or "گردد" or "گرده" or "پیش" or "سر" or "برگرداند";
+            if (_reading.Text.StagesAt([.. p.When?.At ?? [], .. p.Words.Where(i => !Goal(i))]) is { Count: > 0 } rows && _steps.Where(s => s.Step.Kind is StepKinds.Approval or StepKinds.Task && s.Passage.Clauses.Any(c => rows.Contains(c.Stage))).ToList() is { Count: > 0 } there)
             {
                 foreach (var s in there) { s.Step.Kind = StepKinds.Approval; s.Step.OnReject = p.Back; }
                 continue;
@@ -916,12 +925,64 @@ internal sealed class ReadingPlanner
 
     // ================================================================== the process's name
 
+    private const string Flow = @"(?:فرایند|فرآیند|پروسه|روال|گردش[\s\u200c]*کار|جریان[\s\u200c]*کار)";
+    private const string NameEnds = @"(?=\s*[،,؛.:!؟\n]|\s+(?:یک|یه|این|دو|سه|چهار|پنج|به\s+شرح|به\s+ترتیب|به\s+این|بدین|از\s+تاریخ|از\s+این|درخواست|درخواستی|درخواستش|در\s+سامانه|گردش|روال|فرایند|فرآیند|نامه|باید|الان|می[\s\u200c]\p{L}+|میخوا\p{L}+|را|رو|فرم|مورد\s+نیاز|پیشنهاد\s+می|لازم)(?!\p{L}))";
+    /// <summary>«گردش کار رسیدگی به پیشنهاد کارکنان را بساز»، «یک روال برای بازدید مدرسه‌ها می‌خواهم».</summary>
+    [GeneratedRegex(@"(?<!\p{L})" + Flow + @"(?:\s+(?:ساده|کامل|جدید|مناسب|ما))*\s+(?:برای\s+|جهت\s+)?(?<n>[^،,؛.:!؟\n«»()]{4,70}?)" + NameEnds)] private static partial Regex FlowOf();
+    /// <summary>«برای رزرو ویلای بانک در شمال یک فرایند می‌خواهم»، «کارکنان برای اجارهٔ ویلا درخواست می‌دهند».</summary>
+    [GeneratedRegex(@"(?<!\p{L})(?:برای|واسه|جهت|به[\s\u200c]منظور)\s+(?<n>[^،,؛.:!؟\n«»()]{4,70}?)" + NameEnds)] private static partial Regex ForWhat();
+    /// <summary>«موضوع پیشنهادهای کارمندهاست»، «امحای کارتن‌های بایگانی به ترتیب زیر انجام می‌شود»، «می‌خواهم سوخت‌رسانی به ژنراتورها نظم بگیرد».</summary>
+    [GeneratedRegex(@"^\s*موضوع\s+(?<n>[^،,؛.:!؟\n«»()]{4,60}?)(?:ست|\s+است|ه)?\s*[.\n]|(?:^|[.\n؛،]\s*)(?<n>[^،,؛.:!؟\n«»()]{6,70}?)\s+(?:به\s+(?:شرح|ترتیب)\s+زیر|به\s+این\s+ترتیب)\s|می[\s\u200c]?خواهم\s+(?<n>[^،,؛.:!؟\n«»()]{6,60}?)\s+(?:نظم|سر\s+و\s+سامان|سامان)\s+بگیر")] private static partial Regex Subject();
+    /// <summary>«کارمندی که گواهی اشتغال به کار لازم دارد»: what they want.</summary>
+    [GeneratedRegex(@"(?<!\p{L})(?:کارمندی|کارمندانی|همکاری|همکارانی|مشتری|کسی|هرکی|هر\s+کی|هرکس|هر\s+کس|هر\s+کسی|شخصی|کارکنانی)[\s\u200c]+(?:که\s+)?(?<n>[^،,؛.:!؟\n«»()]{4,50}?)\s+(?:لازم\s+(?:دارد|دارند|داره|دارن|داشت)|می[\s\u200c]?خواهد|می[\s\u200c]?خواهند|می[\s\u200c]?خواد|می[\s\u200c]?خوان|نیاز\s+دار\p{L}+)(?!\p{L})")] private static partial Regex Wanted();
+    [GeneratedRegex(@"^(?:(?:راه[\s\u200c]?اندازی\s+)?(?:فرایند|فرآیند|روال|گردش[\s\u200c]*کار)|یکسان[\s\u200c]?سازی|ساماندهی|سامان[\s\u200c]?دادن\s+به|بهبود|تسریع(?:\s+در)?|انجام|ثبت\s+و\s+پیگیری)\s+")] private static partial Regex Purpose();
+
+    /// <summary>What the text asks the process for, in its opening words.</summary>
+    private string? AskedFor()
+    {
+        var text = _reading.Text;
+        // a sentence of its own that says only what it is («گواهی اشتغال به کار.»), before anybody does anything
+        var begins = _reading.Passages.Where(p => p.Person || p.Act == Act.Start).SelectMany(p => p.Clauses).Where(c => c.Part == 0).Select(c => c.Sentence).DefaultIfEmpty(0).Min();
+        if (text.Clauses.FirstOrDefault(c => c is { Part: 0, HasVerb: false, At.Count: >= 2 and <= 8 } && c.Sentence < begins && !text.Clauses.Any(x => x != c && x.Sentence == c.Sentence) && !c.At.Any(i => Lexicon.Polite.Contains(text.Word(i)) || text.Tokens[i].Comma) && _reading.Named(c).Count == 0) is { } alone && Fits(text.Raw(alone.At)) is { } said) return said;
+        // the opening: up to the end of the first sentence somebody does something in
+        var last = text.Clauses.LastOrDefault(c => c.Part == 0 && c.Sentence <= begins && c.At.Count > 0);
+        if (last is null) return null;
+        var opening = text.Raw(0, last.At[^1]);
+        if (opening.Length > 420) opening = opening[..420];
+        foreach (var match in new[] { FlowOf(), Subject(), ForWhat(), Wanted() }.SelectMany(r => r.Matches(opening)))
+            if (Fits(match.Groups["n"].Value) is { } name) return name;
+        return null;
+    }
+
+    /// <summary>The words as a name, or null when they cannot be one: somebody, a sentence, a pronoun.</summary>
+    private static string? Fits(string words)
+    {
+        var name = Purpose().Replace(PersianText.Clean(words).Trim(), "");
+        name = Regex.Replace(name, @"\s+(?:ما|خود|خودش|هم|نیز|زیر|یک|بانک\s+ما)$", "");
+        var said = ComposerText.Words(name).Select(Lexicon.Read).ToList();
+        if (said.Count(w => w is not ("ها" or "های" or "هایی" or "ی")) is < 2 or > 10) return null;
+        if (said[0] is "هر" or "همه" or "این" or "ان" or "من" or "ما" or "خود" or "کسی" or "بقیه" or "سایر" or "مرحله" or "تایید" or "بررسی" or "اطلاع" or "تک" or "وقتی" or "اگر" or "کار" or "کارها" or "چی" or "چه" or "چیست" or "همین" or "همان" or "مثال" or "اینکه" or "انکه" or "کارهای" or "از" or "به" or "در" or "با" or "تا" or "یک" or "برای" or "بین" or "نفر" or "زیر" or "ذیل" or "ان‌ها") return null;
+        // «نامه‌ای خطاب به …»، «حساب‌هایی که …»: one of them, not the name of all
+        if (Regex.IsMatch(name, @"^\p{L}+(?:\u200cای|\u200c?هایی)(?:\s|$)")) return null;
+        if (said.Any(w => Lexicon.Finite.Contains(w) && !Lexicon.NounVerbs.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || w is "را" or "که" or "باید")) return null;
+        if (said[^1] is "به" or "از" or "در" or "با" or "و" or "برای" or "تا" or "یا") return null;
+        // «برای مشتری …»: for whom
+        return Lexicon.Applicants.Concat(Lexicon.Anyone).Any(a => a.Length == said.Count && a.SequenceEqual(said)) || Lexicon.Jobs.Contains(said[0]) && said.Count <= 3 || Lexicon.Doer(said[0]) || said[0] is "تهیه" && said[1] is "کننده" ? null : PlanParser.Short(name, 120);
+    }
+
     /// <summary>«فرایند: …», a title line, or what the first sentence registers («درخواست خرید»).</summary>
     private string? Title()
     {
         var text = _reading.Text;
         if (text.Clauses.FirstOrDefault(c => c.Key == "name" && c.At.Count is > 0 and <= 12) is { } named) return PlanParser.Short(text.Raw(named.At), 120);
         if (text.Structured && text.Clauses.FirstOrDefault() is { Stage: 0, HasVerb: false, At.Count: >= 2 and <= 12 } line) return PlanParser.Short(text.Raw(line.At), 120);
+        return AskedFor() ?? (Registered() is { } registered ? Fits(registered) : null);
+    }
+
+    /// <summary>What the first sentence registers («درخواست خرید»).</summary>
+    private string? Registered()
+    {
+        var text = _reading.Text;
         var start = _reading.Passages.FirstOrDefault(p => p.Act == Act.Start);
         if (start is null) return null;
         var past = start.Who.Count > 0 ? start.Who[0].To : -1;
@@ -940,17 +1001,20 @@ internal sealed class ReadingPlanner
             {
                 var thing = c.At.Take(ra).Where(i => start.Who.All(w => i < w.From || i > w.To)).SkipWhile(i => text.Starts(i, Lexicon.Leads) > 0 || text.Word(i) is "فرم" or "یک").ToList();
                 while (thing.Count > 1 && text.Word(thing[^1]) is "خود" or "مربوطه") thing.RemoveAt(thing.Count - 1);
-                if (thing.Count is >= 2 and <= 7 && thing[^1] - thing[0] == thing.Count - 1 && !thing.Any(i => text.Word(i) is "که" or "به" or "از" or "با" or "در" or "و" || text.Tokens[i].Comma || Lexicon.JoinedVerb(text.Word(i)) || Lexicon.Finite.Contains(text.Word(i)) || start.Labels.Any(l => i >= l.From && i <= l.To)))
+                if (thing.Count is >= 2 and <= 7 && thing[^1] - thing[0] == thing.Count - 1 && !thing.Any(i => text.Word(i) is "که" or "به" or "از" or "با" or "در" or "و" || text.Tokens[i].Comma || Lexicon.Continuous.Contains(text.Word(i)) || Lexicon.JoinedVerb(text.Word(i)) || Lexicon.Finite.Contains(text.Word(i)) || start.Labels.Any(l => i >= l.From && i <= l.To)))
                     // «متقاضی اجاره صندوق امانات درخواست خود را …»: the request for it
                     return PlanParser.Short(text.Word(thing[^1]) == "درخواست" ? text.Raw(thing[^1], thing[^1]) + " " + text.Raw(thing.SkipLast(1).ToList()) : text.Raw(thing), 120);
             }
-            var from = c.At.FindIndex(i => i > past && Lexicon.Things.Contains(text.Word(i)) && !start.Labels.Any(l => i >= l.From && i <= l.To));
+            // («همکارانی که می‌خواهند از باشگاه‌های طرف قرارداد بانک استفاده کنند، درخواست عضویت را …»: past what is said about them)
+            var about = c.At.FindIndex(i => i > past && text.Word(i) == "که") is >= 0 and var that && that <= c.At.IndexOf(Math.Max(past, c.At[0])) + 3 ? c.At.Skip(that + 1).FirstOrDefault(i => (Lexicon.Finite.Contains(text.Word(i)) && !Lexicon.NounVerbs.Contains(text.Word(i)) || Lexicon.JoinedVerb(text.Word(i))) && (i == c.At[^1] || text.Tokens[i + 1].Comma), past) : past;
+            var from = c.At.FindIndex(i => i > about && Lexicon.Things.Contains(text.Word(i)) && !start.Labels.Any(l => i >= l.From && i <= l.To));
             if (from < 0) continue;
             if (text.Word(c.At[from]) == "فرم" && from + 1 < c.At.Count) from++;
             var words = c.At.Skip(from).TakeWhile((i, k) => (k == 0 || !text.Tokens[i].Comma) && !text.Tokens[i].InParens && text.Word(i) is not ("را" or "با" or "از" or "خود" or "به" or "توسط" or "که") && !Lexicon.Finite.Contains(text.Word(i)) && !Lexicon.Continuous.Contains(text.Word(i)) && !Lexicon.Work.Contains(text.Word(i)) || (Lexicon.Work.Contains(text.Word(i)) && i == c.At[from] + 1)).Take(7).ToList();
             if (words.Count >= 2) return PlanParser.Short(text.Raw(words), 120);
-            // «شکایت خود را»: whose it is
-            if (words.Count == 1 && start.Who.FirstOrDefault()?.Actor is { Kind: ActorKinds.Initiator } who) return PlanParser.Short(text.Raw(words) + " " + who.Text, 120);
+            // «شکایت خود را»: whose it is («درخواست متقاضی» says nothing)
+            if (words.Count == 1 && text.Word(words[0]) is not ("درخواست" or "فرم" or "تقاضا" or "اطلاعات") && start.Who.FirstOrDefault()?.Actor is { Kind: ActorKinds.Initiator } who)
+                return PlanParser.Short((text.Tokens[words[0]].Ending is { } own ? text.Source[text.Tokens[words[0]].Start..(text.Tokens[words[0]].End - own.Length)].TrimEnd('\u200c') : text.Raw(words)) + " " + Regex.Replace(who.Text, @"^(?:هر\s+یک\s+از|هریک\s+از|یکی\s+از|هر)\s+", ""), 120);
         }
         return null;
     }
