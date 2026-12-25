@@ -248,7 +248,8 @@ UNC path — those are raval.json's (`RavalOptions`); hosts called by function s
 A refusal is not silent. An email or SMS the guard refuses fails for good (its job ends without a retry) and is told:
 the health page's check «اعلان‌ها (ایمیل و پیامک)» and the alerts `notify:email` / `notify:sms` (`DeliveryHealth`,
 `AlertRules.Delivery`, ManageSystem, after 15 minutes) name a channel that is on and whose deliveries failed with none
-going since — within a day and since either notification settings section was saved —, quote the newest error and,
+going since — within a day and since a save changed one of that channel's settings (`DeliveryHealth.SettingsOf`) —,
+quote the newest error and,
 for a refused host, the outbound.allowLocal entries it needs (`OutboundGuard.EntryFor`: never one for the database's
 port); what shows the channel works again resolves it: a delivery that goes — a notification's, or «ارسال اعلان
 آزمایشی», which goes to the presser on every channel that is on whatever the templates and their preferences say, past

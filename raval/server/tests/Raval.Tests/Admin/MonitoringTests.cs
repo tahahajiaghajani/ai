@@ -618,6 +618,68 @@ public class HealthAlertTests(TestApp app) : IClassFixture<TestApp>
     }
 
     /// <summary>
+    /// A save of the notification settings starts a channel's count again only when it changed one of that channel's own
+    /// settings: a save that changes nothing, or only the other channel's (the email footer, the SMTP port) or the quiet
+    /// hours, leaves the SMS channel's failures told — no SMS went and the cause is still there, so it is not resolved —,
+    /// and an SMS setting changed in either section starts it again.
+    /// </summary>
+    [DbFact]
+    public async Task OnlyASaveOfAChannelsOwnSettingsStartsItsCountAgain()
+    {
+        await Quiet();
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var before = await settings.Get<NotificationSettings>();
+        var beforeDelivery = await settings.Get<Raval.Modules.Notifications.NotificationDeliverySettings>();
+        var person = await app.CreateUser("sms_saves");
+        var s = new MonitoringSettings();
+        async Task<AlertSignal> Sms() => (await Alerts.Signals(s, DateTime.UtcNow, default)).Single(x => x.Key == "notify:sms");
+        async Task Fails() => await Db.Exec("""
+            with n as (insert into core.notifications (id, user_id, kind, title) values (gen_random_uuid(), @person, 'test.sms_saves', 'نرفت') returning id)
+            insert into core.notification_deliveries (notification_id, channel, status, target, attempts, last_error, updated_at)
+            select id, 'sms', 'failed', '0912', 1, 'درگاه پیامک کلید را نپذیرفت (401).', clock_timestamp() from n
+            """, new { person });
+        async Task StillTold(string after)
+        {
+            var sms = await Sms();
+            Assert.True(sms.Severity == "warning", $"after {after}: {sms.Severity} — {sms.Message}");
+        }
+        try
+        {
+            await settings.Set(new NotificationSettings
+            {
+                EmailEnabled = true, SmtpHost = "127.0.0.1", SmtpPort = 25, FromAddress = "raval@bank.local",
+                SmsEnabled = true, SmsUrlTemplate = $"http://127.0.0.1:9/send?to={{mobile}}&text={{text}}&k={Guid.NewGuid():N}", SmsMethod = "GET",
+            }, null);
+            await Fails();
+            await StillTold("the failure");
+
+            // nothing of the SMS channel changed: still told
+            await settings.Update<Raval.Modules.Notifications.NotificationDeliverySettings>(d => d.EmailFooter = "بانک نمونه " + Guid.NewGuid().ToString("N")[..6], null);
+            await StillTold("a save of the email footer");
+            await settings.Update<NotificationSettings>(_ => { }, null);
+            await StillTold("a save that changes nothing");
+            await settings.Update<NotificationSettings>(n => n.SmtpPort = 587, null);
+            await StillTold("a save of the SMTP port");
+            await settings.Update<Raval.Modules.Notifications.NotificationDeliverySettings>(d => d.SmsQuietStart = "23:30", null);
+            await StillTold("a save of the quiet hours");
+
+            // an SMS setting changed, in either section, starts the count again
+            await settings.Update<Raval.Modules.Notifications.NotificationDeliverySettings>(d => d.SmsSuccessText = "OK", null);
+            Assert.Equal("ok", (await Sms()).Severity);
+            await Fails();
+            await StillTold("the next failure");
+            await settings.Update<NotificationSettings>(n => n.SmsApiKey = "کلید تازه", null);
+            Assert.Equal("ok", (await Sms()).Severity);
+        }
+        finally
+        {
+            await settings.Set(before, null);
+            await settings.Set(beforeDelivery, null);
+            await Db.Exec("delete from core.notifications where user_id = @person; delete from core.health_alerts where key like 'notify:%'", new { person });
+        }
+    }
+
+    /// <summary>
     /// A day of failures at a bank's volume is not read whole on every round of every server: the count stops past
     /// <see cref="DeliveryHealth.CountCap"/> («بیش از ۱۰۰۰»), the newest error (the latest, and of two at one moment the
     /// one written last) is read apart, and each read is a short range of the channel's entries of its index.

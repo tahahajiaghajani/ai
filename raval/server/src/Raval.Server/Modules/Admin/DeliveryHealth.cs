@@ -2,6 +2,7 @@ using Raval.Core.Data;
 using Raval.Core.Persian;
 using Raval.Core.Security;
 using Raval.Core.Settings;
+using Delivery = Raval.Modules.Notifications.NotificationDeliverySettings;
 
 namespace Raval.Modules.Admin;
 
@@ -41,8 +42,8 @@ public sealed record ChannelHealth(string Channel, bool On, int Failed, DateTime
 /// the mail server refuses — is recorded only in core.notification_deliveries and its job ends without a retry, so
 /// nothing else would tell of it: the health page's check «اعلان‌ها» and the alerts <c>notify:email</c> /
 /// <c>notify:sms</c> (<see cref="AlertRules.Delivery"/>) tell of a channel that is on and whose deliveries failed with
-/// none going since — within a day, and since the notification settings (either section: «notifications»,
-/// «notify_delivery») were last saved — quoting the newest error and, for a refused host, the entries
+/// none going since — within a day, and since one of the channel's own settings last changed (<see cref="SettingsOf"/>,
+/// in either section: «notifications», «notify_delivery») — quoting the newest error and, for a refused host, the entries
 /// outbound.allowLocal needs (<see cref="OutboundHosts"/>). What shows the channel works again resolves it: a delivery
 /// that goes (a real notification, or «ارسال اعلان آزمایشی», which goes on every channel that is on:
 /// <see cref="Raval.Modules.Notifications.NotificationsModule.TestKind"/>) or a direct test send that goes (its audit
@@ -71,7 +72,9 @@ public static class DeliveryHealth
              order by d.updated_at desc, d.notification_id desc limit 1),
             (select max(a.at) from core.audit_log a
              where a.action = @tested and a.at > now() - interval '1 day' and a.details->>'channel' = @channel and a.details->>'ok' = 'true'),
-            (select max(s.updated_at) from core.settings s where s.key in ('notifications', 'notify_delivery'))) as after)
+            (select max(h.changed_at) from core.settings_history h
+             where h.key in ('notifications', 'notify_delivery') and h.changed_at > now() - interval '1 day'
+               and exists (select 1 from jsonb_array_elements(coalesce(h.changes, '[]'::jsonb)) c where c->>'field' = any(@fields)))) as after)
         select (select count(*) from (select 1 from core.notification_deliveries d
                   where d.status = 'failed' and d.channel = @channel and d.updated_at > (select after from w)
                   order by d.updated_at desc, d.notification_id desc limit @cap + 1) x)::int as failed,
@@ -83,7 +86,30 @@ public static class DeliveryHealth
                 order by d.updated_at desc, d.notification_id desc limit 1) as error
         """;
 
-    internal static object Args(string channel) => new { channel, tested = Raval.Modules.Notifications.NotificationsModule.TestSentAction, cap = CountCap };
+    internal static object Args(string channel) =>
+        new { channel, tested = Raval.Modules.Notifications.NotificationsModule.TestSentAction, cap = CountCap, fields = SettingsOf(channel) };
+
+    /// <summary>
+    /// The settings of a channel, as core.settings_history names their fields: a save that changed one of them (a version
+    /// of the settings) starts the channel's count again. A save that changed none of them — nothing at all, the other
+    /// channel's settings, the email footer, the quiet hours — does not: nothing went, and the cause is still there.
+    /// </summary>
+    internal static string[] SettingsOf(string channel) => channel == "sms"
+        ?
+        [
+            F(nameof(NotificationSettings.SmsEnabled)), F(nameof(NotificationSettings.SmsUrlTemplate)), F(nameof(NotificationSettings.SmsMethod)),
+            F(nameof(NotificationSettings.SmsApiKey)), F(nameof(Delivery.SmsBodyTemplate)), F(nameof(Delivery.SmsContentType)),
+            F(nameof(Delivery.SmsApiKeyHeader)), F(nameof(Delivery.SmsSuccessText)), F(nameof(Delivery.SmsMaxLength)), F(nameof(Delivery.TimeoutSeconds)),
+        ]
+        :
+        [
+            F(nameof(NotificationSettings.EmailEnabled)), F(nameof(NotificationSettings.SmtpHost)), F(nameof(NotificationSettings.SmtpPort)),
+            F(nameof(NotificationSettings.SmtpSsl)), F(nameof(NotificationSettings.SmtpUser)), F(nameof(NotificationSettings.SmtpPassword)),
+            F(nameof(NotificationSettings.FromAddress)), F(nameof(NotificationSettings.FromName)), F(nameof(Delivery.EmailAttachments)),
+            F(nameof(Delivery.EmailAttachmentMaxMb)), F(nameof(Delivery.TimeoutSeconds)),
+        ];
+
+    private static string F(string property) => System.Text.Json.JsonNamingPolicy.CamelCase.ConvertName(property);
 
     public static async Task<List<ChannelHealth>> Of(Db db, NotificationSettings ns, OutboundGuard? guard, CancellationToken ct)
     {

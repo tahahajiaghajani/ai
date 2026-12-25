@@ -1050,7 +1050,9 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   it with the newest error and the outbound.allowLocal entries a refused host needs, counted up to a cap; resolved by a
   delivery that goes, «ارسال اعلان آزمایشی» (`TestKind`: every channel that is on, whatever the templates and
   preferences say, past the quiet hours; the answer says which channel cannot reach the presser) or a direct test send
-  that goes, and started again by a save of either notification settings section —, throttled per key in
+  that goes, and started again by a save that changes one of the channel's own settings in either notification
+  settings section (`DeliveryHealth.SettingsOf`, read from `core.settings_history`: a save that changes nothing, only
+  the other channel, the email footer or the quiet hours resolves nothing) —, throttled per key in
   `core.health_alerts`, notification kind `system.alert`; `raval setup` warns of the hosts the settings name that the
   guard refuses, with those entries, `OutboundHosts`), the queue's dead-letter view (`DeadLetterService`: failed and dead jobs grouped by kind and error
   signature, audited bulk retry and discard, job data with secrets masked), metrics
