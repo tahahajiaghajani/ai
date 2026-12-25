@@ -209,7 +209,15 @@ public static class LlamaServerArgs
     /// allowed option it belongs to; the value of a refused option is refused with it).</summary>
     public static (List<string> Allowed, List<string> Rejected) Split(IEnumerable<string?>? args)
     {
-        var allowed = new List<string>();
+        var (options, rejected) = Options(args);
+        return ([.. options.SelectMany(o => o.Value is null ? [o.Option] : new[] { o.Option, o.Value })], rejected);
+    }
+
+    /// <summary>The allowed options with their values (as <see cref="Split"/> passes them, in order) and the refused
+    /// arguments.</summary>
+    public static (List<(string Option, string? Value)> Allowed, List<string> Rejected) Options(IEnumerable<string?>? args)
+    {
+        var allowed = new List<(string, string?)>();
         var rejected = new List<string>();
         var list = (args ?? []).Select(a => a?.Trim() ?? "").Where(a => a.Length > 0).ToList();
         for (var i = 0; i < list.Count; i++)
@@ -219,8 +227,7 @@ public static class LlamaServerArgs
             var next = i + 1 < list.Count ? list[i + 1] : null;
             if (FlashAttention.Contains(name))
             {
-                allowed.Add(arg);
-                if (next is not null && FlashAttentionValues.Contains(next)) allowed.Add(list[++i]);
+                allowed.Add((arg, next is not null && FlashAttentionValues.Contains(next) ? list[++i] : null));
                 continue;
             }
             if (!Allowed.TryGetValue(name, out var takesValue))
@@ -228,11 +235,13 @@ public static class LlamaServerArgs
                 rejected.Add(arg);
                 continue;
             }
-            allowed.Add(arg);
-            if (takesValue && next is not null && IsValue(next)) allowed.Add(list[++i]);
+            allowed.Add((arg, takesValue && next is not null && IsValue(next) ? list[++i] : null));
         }
         return (allowed, rejected);
     }
+
+    /// <summary>The name llama.cpp reads an option by ("--cache_ram" is "--cache-ram").</summary>
+    public static string NameOf(string option) => Canonical(option.Trim());
 
     /// <summary>Arguments outside the allow-list as validation errors (field → Persian message); empty when all are allowed.</summary>
     public static Dictionary<string, string[]> Errors(IEnumerable<string?>? args, string field)
