@@ -51,7 +51,7 @@ public sealed class DemoReports : IDemoWorkspace
         public const string Owner = "pmo.head";
         public const string Dashboard = "داشبورد دفتر مدیریت پروژه";
         public const string Infographic = "اینفوگرافیک سبد پروژه‌ها";
-        public const string ApprovedInvoices = "صورتحساب‌های تأییدشدهٔ امسال";
+        public const string ApprovedInvoices = "صورتحساب‌های تأییدشدهٔ دوازده ماه اخیر";
         public const string OpenRisks = "ریسک‌های باز";
         public const string RisksByCategory = "ریسک‌ها بر اساس دسته و سطح";
         public const string RiskMatrix = "ماتریس احتمال و اثر ریسک‌ها";
@@ -165,10 +165,13 @@ public sealed class DemoReports : IDemoWorkspace
         var critical = Cond("score", "gte", 15);
         JsonObject Band(int from, int below) => All(Cond("score", "gte", from), Cond("score", "lt", below));
 
-        // approved: the accounting voucher is registered (after the IT deputy's approval)
-        var approved = await Report(ctx, Pmo.Owner, ws, Pmo.ApprovedInvoices, "مبلغ پیش از مالیات صورتحساب‌هایی که سند حسابداری آن‌ها امسال ثبت شده است",
+        // approved: the accounting voucher is registered (after the IT deputy's approval); of the last twelve months, not of the
+        // calendar year — a package built or shown in Farvardin would leave out the invoices of Esfand —, so the tile reads the
+        // same whichever day the package is built and shown (no other demo report or alert has a period)
+        var approved = await Report(ctx, Pmo.Owner, ws, Pmo.ApprovedInvoices,
+            "مبلغ پیش از مالیات صورتحساب‌های دوازده ماه اخیر (به تاریخ صورتحساب) که سند حسابداری آن‌ها ثبت شده است",
             Spec(invoice, [], [Measure("sum", "amount", "مبلغ تأییدشده"), Count("صورتحساب‌های تأییدشده")],
-                filters: Cond("voucherNumber", "notEmpty"), timeRange: new JsonObject { ["field"] = "invoiceDate", ["preset"] = "this_year" }),
+                filters: Cond("voucherNumber", "notEmpty"), timeRange: new JsonObject { ["field"] = "invoiceDate", ["preset"] = "last_12_months" }),
             Visual("kpi"), ct);
         // open: its case still runs — until «ریسک بسته شد», with or without the closing date (the close step does not require
         // it), and a risk sent back to its owner stays open whatever date was written; whoever reads the risk but not its case

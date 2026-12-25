@@ -98,7 +98,7 @@ public sealed class DemoContext
     {
         _root = root;
         Options = options;
-        Today = DateOnly.FromDateTime(Jalali.ToTehran(DateTime.UtcNow));
+        Today = DateOnly.FromDateTime(Jalali.ToTehran(root.GetRequiredService<ProcessClock>().UtcNow)); // the engine's clock: a test may pin it
     }
 
     private sealed record Person(Guid Id, string Username, string DisplayName, Guid? OrgUnitId, bool IsSystemAdmin, string Status);

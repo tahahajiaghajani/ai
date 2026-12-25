@@ -543,6 +543,11 @@ its end for everyone who may start it, on every branch, and checks that nobody a
 completes two approval steps of one case (a design that would ask them to sends the second to the manager above, or
 leaves it out when what it asks has been given).
 
+The demo dates its samples from `DemoContext.Today`, Tehran's day by the engine's clock (`ProcessClock`), and its reports
+and alerts take no calendar period (this year, this month …), only a rolling one (the last twelve months): a package
+built in Farvardin and shown then or months later draws all its sample data. `Demo/DemoReportsTests.cs` seeds the demo on
+2 Farvardin with the clock pinned and runs every report shown that day and half a year later.
+
 
 ## 5. UI/UX refresh (E) — central and cheap
 

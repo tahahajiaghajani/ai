@@ -2,7 +2,14 @@ using System.Diagnostics;
 using System.Net;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Access;
+using Raval.Core.Auth;
+using Raval.Core.Persian;
+using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Demo;
+using Raval.Modules.Documents;
+using Raval.Modules.Forms.Services;
+using Raval.Modules.Reports;
 using Raval.Tests.Infrastructure;
 using Xunit.Abstractions;
 
@@ -13,7 +20,8 @@ namespace Raval.Tests.Demo;
 /// themselves: each dashboard and every report on it runs for its owner and for a reader who reads its data — every widget
 /// answers, with rows — and is listed in its workspace's «گزارش‌ها» tab; someone outside the readers neither finds nor runs
 /// any of them; a reader outside the team sees only the rows their permissions give them; the leave requests by type are
-/// the seeded records; and the example alert told pmo.head in the app, without an e-mail.
+/// the seeded records; the recruitment funnel never widens and no chart draws an empty series; the example alert told
+/// pmo.head in the app, without an e-mail; and no report hangs on the day the package is built or shown.
 /// </summary>
 public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output) : IClassFixture<DemoFixture>
 {
@@ -299,6 +307,74 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
         Assert.Equal(before, await Counts());
     }
 
+    // ============================================================================================ the day it is built and shown
+    /// <summary>
+    /// No tile, chart or alert of the demo hangs on the day the package is built or shown: seeded on 2 Farvardin by the
+    /// engine's clock (its approved invoices are then dated in Esfand, the year before) and shown that day and half a year
+    /// later, every report — the alert's too — draws what it draws with its period left out, and the approved invoices' tile
+    /// counts every invoice whose voucher is registered.
+    /// </summary>
+    [DbFact]
+    public async Task NoReportHangsOnTheDayThePackageIsBuiltOrShown()
+    {
+        var app = new TestApp();
+        await app.InitializeAsync();
+        try
+        {
+            // 2 Farvardin of the coming year, 10:00 in Tehran: ahead of the machine's clock, so nothing the engine plans
+            // (a step's deadline) comes due while the demo is built
+            var year = Jalali.Parts(DateTime.UtcNow).Year + 1;
+            var built = Jalali.FromTehran(Jalali.ToGregorian(year, 1, 2).AddHours(10));
+            var sp = app.Services;
+            sp.GetRequiredService<ProcessClock>().Frozen = built;
+            await DemoSeeder.Run(sp, new DemoSeedOptions(), CancellationToken.None);
+            var db = app.Database.Db;
+
+            var approved = (await db.Query<string>("""
+                select r.data->>'invoiceDate' from forms.records r join forms.forms f on f.id = r.form_id
+                where f.key = @key and r.deleted_at is null and r.status <> 'draft' and coalesce(r.data->>'voucherNumber', '') <> ''
+                """, new { key = DemoPmo.InvoiceKey })).ToList();
+            Assert.Contains(approved, date => Jalali.ToJalali(DateTime.Parse(date, System.Globalization.CultureInfo.InvariantCulture)).Year < year);
+
+            var reports = await db.Query<(Guid Id, string Title, string Spec, Guid Owner)>(
+                "select id, title, spec::text, created_by from rpt.reports where deleted_at is null order by title, id");
+            Assert.Equal(DemoReports.Hr.Reports.Concat(DemoReports.Pmo.Reports).Concat(DemoReports.Edms.Reports).Order(StringComparer.Ordinal),
+                reports.Select(r => r.Title).Order(StringComparer.Ordinal));
+            var alerted = await db.Query<Guid>("select report_id from rpt.alerts");
+            Assert.NotEmpty(alerted);
+            Assert.All(alerted, id => Assert.Contains(id, reports.Select(r => r.Id)));
+
+            var engine = sp.GetRequiredService<ReportEngine>();
+            foreach (var shown in new[] { built, built.AddDays(183) })
+                foreach (var (_, title, text, owner) in reports)
+                {
+                    var spec = QuerySpec.From(JsonNode.Parse(text))!;
+                    var whole = spec.Clone();
+                    whole.TimeRange = null;
+                    var person = await db.Query<(string Username, string DisplayName, Guid? OrgUnitId, bool IsSystemAdmin)>(
+                        "select username::text, display_name, org_unit_id, is_system_admin from iam.users where id = @owner", new { owner });
+                    var (username, name, unit, admin) = person.Single();
+                    ScopeContext Shown() => new(UserContext.For(new SessionUser(owner, username, name, unit, admin, true, false, "test")),
+                        sp.GetRequiredService<AccessService>(), db)
+                    {
+                        Documents = sp.GetRequiredService<DocAccess>(), Records = sp.GetRequiredService<RecordSecurity>(), NowUtc = shown,
+                    };
+                    var result = await engine.Run(Shown(), spec);
+                    var drawn = Drawn(result);
+                    var all = Drawn(await engine.Run(Shown(), whole));
+                    output.WriteLine($"{Jalali.Format(shown)} «{title}»: {drawn.Count} of {all.Count} rows drawn");
+                    Assert.True(all.SequenceEqual(drawn), $"«{title}» shown on {Jalali.Format(shown)} draws {drawn.Count} of its {all.Count} rows: "
+                        + string.Join(" | ", all.Except(drawn)));
+                    if (title == DemoReports.Pmo.ApprovedInvoices)
+                        Assert.Equal(approved.Count, (long)(ReportEngine.Num(result.Rows.Single()["m1"]) ?? 0));
+                }
+        }
+        finally
+        {
+            await app.DisposeAsync();
+        }
+    }
+
     // ============================================================================================ helpers
     /// <summary>The leave requests per type of the seeded records — of one person's own, or all.</summary>
     private async Task<Dictionary<string, long>> LeaveTypes(string? ownedBy) =>
@@ -310,6 +386,13 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
             """, new { key = DemoHr.LeaveKey, owner = ownedBy })).ToDictionary(x => x.Type, x => x.Count);
 
     /// <summary>A one-grouping report's first measure by its groups' values.</summary>
+    /// <summary>The rows a chart of the result draws (those with a value), each as its JSON, in one order.</summary>
+    private static List<string> Drawn(QueryResult result) =>
+    [
+        .. result.Rows.Where(row => result.Measures.Any(m => (ReportEngine.Num(row[m.Key]) ?? 0) != 0))
+            .Select(row => row.ToJsonString()).Order(StringComparer.Ordinal),
+    ];
+
     /// <summary>The series a chart of the result would draw with nothing in them: with two groupings each value of the second
     /// (one measure), with one each measure.</summary>
     private static List<string> EmptySeries(JsonNode result)
