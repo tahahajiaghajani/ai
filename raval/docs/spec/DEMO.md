@@ -515,7 +515,10 @@ Processes:
 - A few records in the lists.
 
 Every case is driven through the engine as the people themselves (`StartCase` / `CompleteTask`), so seeding proves each
-path works. Durations stay short and no escalation reassigns anyone, because the package is imported weeks later.
+path works. Each step takes the time it would have happened, on the organisation's working days and hours in the weeks
+before the build (`DemoContext.At`, `Ago`, `Later`; `DemoTimes` dates what it wrote once all cases are seeded), so
+durations, timelines and deadlines read like a bank's and the waiting steps came in a few working hours before the build;
+no escalation reassigns anyone, because the package is imported weeks later.
 
 ### 4.8 Scenario tests (each owner, own test file)
 
