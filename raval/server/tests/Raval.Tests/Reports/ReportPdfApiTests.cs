@@ -207,6 +207,113 @@ public class ReportPdfApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
         Assert.Contains("last_n", audited[1]);
     }
 
+    /// <summary>
+    /// A widget that does not run for the one who takes the dashboard's PDF is in its place under its own title, as the page
+    /// shows it: «دادهٔ این ابزارک برای شما در دسترس نیست» in the muted ink when they may not read its report or its data (the
+    /// run still answers 404 for it), its error in the warning colour when its report is wrong; the report they may not read
+    /// is never named, and the widgets they read are drawn as before. A schedule sends nothing to someone who may read nothing
+    /// of a dashboard.
+    /// </summary>
+    [DbFact]
+    public async Task ADashboardPdfSaysQuietlyWhereItsViewerMayNotReadAWidget()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var count = await SavedReport(analyst, "شمار وام‌های داشبورد", new { dataset = ReportSeed.Dataset, measures = new[] { new { agg = "count" } } });
+        var own = await SavedReport(analyst, "یادداشت‌های خصوصی تحلیلگر", ByBranch());
+        var wrong = await SavedReport(analyst, "وام‌ها به تفکیک نوع", new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "loanType" } }, measures = new[] { new { agg = "count" } } });
+        // the analyst's own report, which nobody else reads; and one whose field is gone, wrong for everyone
+        await Db.Exec("""
+            update iam.securables set inherits = false, acl_id = id where id = (select securable_id from rpt.reports where id = @own);
+            insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id)
+              select gen_random_uuid(), securable_id, 'user', @analyst, @design from rpt.reports where id = @own;
+            update rpt.reports set spec = jsonb_set(spec, '{dimensions,0,field}', '"gone"') where id = @wrong;
+            """, new { own = Guid.Parse(own), wrong = Guid.Parse(wrong), analyst = S.Analyst, design = BuiltinLevels.Design.Id });
+        // someone who reads the workspace's dashboards and reports, not the loans
+        var boardOnly = await fx.App.CreateUser("rpt_pdf_board", orgUnitId: S.UnitTehran);
+        await Db.Exec("insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id) values (gen_random_uuid(), @ws, 'user', @id, @read)",
+            new { ws = S.WorkspaceSec, id = boardOnly, read = BuiltinLevels.ReadLevel.Id });
+        Fresh();
+        var layout = new object[]
+        {
+            new { type = "kpi", reportId = count, title = "وام‌ها", span = 8 },
+            new { type = "report", reportId = own, title = "بخش تحلیلگر", span = 8 },
+            new { type = "report", reportId = wrong, title = "بخش نوع وام", span = 8 },
+            new { type = "text", title = "یادداشت", text = "این داشبورد هر ماه بازبینی می‌شود.", span = 24 },
+        };
+        var d = (await analyst.PostJson("/api/dashboards", new { workspaceId = S.Workspace, title = "داشبورد خوانندگان", layout }))["id"]!.ToString();
+        const string unavailable = "دادهٔ این ابزارک برای شما در دسترس نیست";
+        const string error = "تعریف گزارش کامل یا درست نیست.";
+
+        // the run keeps its answers: 404 for what they may not read, 422 for the wrong report
+        var tehran = await fx.Client("rpt_tehran");
+        var run = (await tehran.PostJson($"/api/dashboards/{d}/run", new { }))["widgets"]!.AsArray();
+        Assert.Equal([200, 404, 422], run.Take(3).Select(w => w!["ok"]!.GetValue<bool>() ? 200 : w["status"]!.GetValue<int>()));
+        Assert.Equal("گزارش پیدا نشد.", run[1]!["error"]!.ToString());
+
+        // the Tehran reader: the loans of Tehran, the analyst's own report quietly, the wrong one as an error
+        var bytes = await Pdf(await tehran.GetAsync($"/api/dashboards/{d}/pdf"));
+        var all = PdfText.All(bytes);
+        using (var pdf = PdfReader.Open(bytes))
+        {
+            var pages = pdf.GetPages().ToList();
+            Assert.Contains(pages, p => p.Text.Contains("وام‌ها") && p.Text.Contains(Fa(S.Records.Count(x => x.Branch == "tehran" && !x.Shared))));
+            var quiet = pages.Single(p => p.Text.Contains(unavailable));
+            Assert.Equal(Ink2, ColourOf(quiet, unavailable));
+            Assert.Equal(Warn, ColourOf(pages.Single(p => p.Text.Contains(error)), error));
+        }
+        Assert.Equal(1, Occurrences(all, unavailable));
+        Assert.True(all.IndexOf("بخش تحلیلگر", StringComparison.Ordinal) < all.IndexOf(unavailable, StringComparison.Ordinal));
+        Assert.True(all.IndexOf("بخش نوع وام", StringComparison.Ordinal) < all.IndexOf(error, StringComparison.Ordinal));
+        Assert.DoesNotContain("یادداشت‌های خصوصی تحلیلگر", all);
+        Assert.Contains("این داشبورد هر ماه بازبینی می‌شود.", all);
+
+        // a reader of the dashboard alone: every widget quiet, the text block as ever
+        var board = await fx.Client("rpt_pdf_board");
+        all = PdfText.All(await Pdf(await board.GetAsync($"/api/dashboards/{d}/pdf")));
+        Assert.Equal(3, Occurrences(all, unavailable));
+        Assert.DoesNotContain(error, all);
+        Assert.Contains("این داشبورد هر ماه بازبینی می‌شود.", all);
+
+        // the analyst reads it all: his own report drawn, only the wrong one an error
+        all = PdfText.All(await Pdf(await analyst.GetAsync($"/api/dashboards/{d}/pdf")));
+        Assert.DoesNotContain(unavailable, all);
+        Assert.Equal(1, Occurrences(all, error));
+        Assert.Contains("جمع کل" + Fa(S.Records.Count(x => !x.Shared)), all.Replace("\n", ""));
+
+        // a schedule: the dashboard's text block is something to send, a dashboard of widgets none of which they read is not
+        var reports = (await analyst.PostJson("/api/dashboards", new { workspaceId = S.Workspace, title = "داشبورد بی‌یادداشت", layout = layout[..2] }))["id"]!.ToString();
+        foreach (var (dashboard, sent) in new[] { (d, 1), (reports, 0) })
+        {
+            var sid = (await analyst.PostJson($"/api/dashboards/{dashboard}/schedules", new
+            {
+                schedule = new { every = "day", at = "07:30" }, recipients = new object[] { new { type = "user", id = boardOnly } }, format = "pdf",
+            }))["id"]!.ToString();
+            var outcome = await RunSchedule(sid);
+            Assert.Equal((sent, 1 - sent), (outcome["sent"]!.GetValue<int>(), outcome["skipped"]!.GetValue<int>()));
+        }
+    }
+
+    private const string Ink2 = "#6b7280", Warn = "#b45309";
+
+    private static int Occurrences(string text, string part) => (text.Length - text.Replace(part, "").Length) / part.Length;
+
+    /// <summary>The colour (#rrggbb) <paramref name="text"/> is written in on the page.</summary>
+    private static string ColourOf(UglyToad.PdfPig.Content.Page page, string text)
+    {
+        var letters = page.Letters;
+        var starts = new int[letters.Count];
+        var all = new System.Text.StringBuilder();
+        for (var i = 0; i < letters.Count; i++)
+        {
+            starts[i] = all.Length;
+            all.Append(letters[i].Value);
+        }
+        var at = all.ToString().IndexOf(text, StringComparison.Ordinal);
+        Assert.True(at >= 0, $"«{text}» is not on the page");
+        var (r, g, b) = letters[Array.FindLastIndex(starts, s => s <= at)].Color.ToRGBValues();
+        return $"#{(int)Math.Round(r * 255):x2}{(int)Math.Round(g * 255):x2}{(int)Math.Round(b * 255):x2}";
+    }
+
     private async Task<JsonNode> RunSchedule(string sid)
     {
         using var scope = fx.App.Services.CreateScope();

@@ -431,6 +431,8 @@ Permissions:
 - the IT units (subunits included) may report risks and change requests;
 - `project-manager` may start invoices;
 - `finance-team` sees invoices;
+- `it.deputy` and `ceo` read risks and invoices (the sheba masked) and monitor the four processes, so the PMO's
+  dashboard reads for them as for the PMO;
 - `managers` may start charters.
 
 Processes:
@@ -458,7 +460,9 @@ Processes:
      - payment fields: payment date, tracking number.
    - Steps: start (project-manager) → «کنترل دفتر مدیریت پروژه» (pmo-manager: approve / «نیاز به اصلاح», which goes to
      «اصلاح صورتحساب» by the initiator and back) → if total > ۲٬۰۰۰٬۰۰۰٬۰۰۰ ریال, «تأیید معاون فناوری» (unitManager of
-     `it`) → «بررسی و ثبت سند مالی» (accountant) → «پرداخت» (treasurer) → notify the initiator → end.
+     `it`; «تأیید مدیرعامل», unitManager of the root, instead when the IT deputy did the control — the PMO's head's own
+     invoice, by the four-eyes rule) → «بررسی و ثبت سند مالی» (accountant) → «پرداخت» (treasurer) → notify the
+     initiator → end.
 3. **`change-request` «درخواست تغییر»**.
    - Fields: project (lookup → `projectManager`), title, type (دامنه/زمان/هزینه/فنی), description, justification,
      urgency, attachment.
@@ -471,7 +475,8 @@ Processes:
      stakeholders, initial risks.
    - Steps: start (managers) → «بررسی دفتر مدیریت پروژه» (pmo-manager: priority and assessment; approve / return for
      correction to the initiator) → «تأیید معاون فناوری» (unitManager `it`) → if budget > ۱۰٬۰۰۰٬۰۰۰٬۰۰۰ ریال,
-     «تأیید مدیرعامل» → «تعیین مدیر پروژه» (pmo-manager: a project manager user, required) → a project record created in
+     «تأیید مدیرعامل» (a charter the IT deputy reviewed in the PMO's place goes from the review to «تأیید مدیرعامل»,
+     whatever its budget) → «تعیین مدیر پروژه» (pmo-manager: a project manager user, required) → a project record created in
      `projects` (formRecord connector, if it can create; otherwise this step's task form) → notify the chosen manager
      and the initiator → end.
 
@@ -493,9 +498,10 @@ Processes:
    - Fields: title, type (آیین‌نامه/دستورالعمل/روش اجرایی/فرم/گزارش), revision, owner unit, confidentiality
      (عادی/داخلی/محرمانه), summary, file (required), valid until, keywords.
    - Steps: start (everyone) → «بازبینی کیفی» (candidates `doc-reviewers`: approve / «نیاز به اصلاح», which goes to
-     «اصلاح سند» by the initiator and back) → «تأیید مدیر واحد مالک» (unitManager, unitFrom variable = owner unit) →
-     if محرمانه, «تأیید حقوقی» (legal-expert) → «ثبت و انتشار» (secretariat: document number, publication date) →
-     notify → end.
+     «اصلاح سند» by the initiator and back) → «تأیید مدیر واحد مالک» (unitManager, unitFrom variable = owner unit; when
+     the reviewer manages that unit, the manager above the reviewer, previousAssigneeManager) → if محرمانه, «تأیید حقوقی»
+     (legal-expert; left out when legal's head reviewed or approved it, or sent it and the CEO approved it as its unit's
+     manager) → «ثبت و انتشار» (secretariat: document number, publication date) → notify → end.
 2. **`incoming-letter` «نامهٔ وارده و ارجاع»**.
    - Fields: registration date (default today), sender organisation, sender's letter number and date, subject, summary,
      urgency (عادی/فوری/آنی), classification, receiving unit (orgUnit), letter scan (file), attachments.
@@ -507,7 +513,8 @@ Processes:
 3. **`doc-loan` «درخواست امانت سند»**.
    - Fields: document title/number, physical or electronic, reason, days, needed on.
    - Steps: start (everyone) → «تأیید مدیر مستقیم» (initiatorManager) → «بررسی بایگانی» (archivist: available, the
-     document's classification, shelf) → if محرمانه, «تأیید حقوقی» (legal-expert) → «تحویل سند» (archivist: handed over
+     document's classification, shelf) → if محرمانه, «تأیید حقوقی» (legal-expert; not for legal's head's own request,
+     which the CEO approved as his manager) → «تحویل سند» (archivist: handed over
      on, return due calculated) → «بازگشت سند» (archivist: returned on, condition) → end.
 
 ### 4.7 Sample cases (each owner, in `SeedCases`)
@@ -541,7 +548,16 @@ no escalation reassigns anyone, because the package is imported weeks later.
 3. Check every form and process is published with no lint errors, and that a person outside a workspace cannot start
    its processes.
 
-B1 provides the shared helpers in `Demo/DemoScenario.cs`.
+B1 provides the shared helpers in `Demo/DemoScenario.cs`. `Demo/DemoPathsTests.cs` drives every published process to
+its end for everyone who may start it, on every branch, and checks that nobody approves a case twice: no person
+completes two approval steps of one case (a design that would ask them to sends the second to the manager above, or
+leaves it out when what it asks has been given).
+
+The demo dates its samples from `DemoContext.Today`, Tehran's day by the engine's clock (`ProcessClock`), and its reports
+and alerts take no calendar period (this year, this month …), only a rolling one (the last twelve months): a package
+built in Farvardin and shown then or months later draws all its sample data. `Demo/DemoReportsTests.cs` seeds the demo on
+2 Farvardin with the clock pinned and runs every report shown that day and half a year later.
+
 
 ## 5. UI/UX refresh (E) — central and cheap
 

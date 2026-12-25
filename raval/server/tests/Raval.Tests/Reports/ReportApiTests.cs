@@ -44,6 +44,38 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.Contains(values.AsArray(), v => v!["label"]!.ToString() == "اصفهان");
     }
 
+    /// <summary>A form published, renamed or deleted is the catalogue's at once, though the catalogue keeps what it read for
+    /// half a minute: the demo makes its reports seconds after publishing their forms, and a designer reports on a form just
+    /// published.</summary>
+    [DbFact]
+    public async Task AFormPublishedRenamedOrDeletedIsTheCataloguesAtOnce()
+    {
+        var admin = await fx.Client("rpt_admin");
+        async Task<JsonNode?> Dataset(string key) =>
+            (await admin.GetJson("/api/reports/catalog"))["datasets"]!.AsArray().SingleOrDefault(d => d!["key"]!.ToString() == "form:" + key);
+        var key = "catalogued_" + Guid.NewGuid().ToString("N")[..8];
+        Assert.Null(await Dataset(key)); // the catalogue is read, and kept, before the form exists
+        var ws = await Raval.Tests.Forms.FormsKit.Workspace(admin, "catalogued_" + Guid.NewGuid().ToString("N")[..6]);
+        var form = await Raval.Tests.Forms.FormsKit.Form(admin, ws, key, """
+            {"components":[{"type":"text","key":"customer","label":"مشتری"},{"type":"number","key":"amount","label":"مبلغ"}]}
+            """);
+        await Raval.Tests.Forms.FormsKit.Create(admin, form, new { customer = "رضایی", amount = 120 });
+
+        var published = await Dataset(key);
+        Assert.NotNull(published);
+        Assert.Equal("فرم " + key, published!["label"]!.ToString());
+        var summed = await admin.PostJson("/api/reports/query", new { spec = new { dataset = "form:" + key, measures = new object[] { new { agg = "sum", field = "amount" } } } });
+        Assert.Equal(120, N(summed["result"]!["totals"]!["m0"]));
+
+        await admin.PutJson($"/api/forms/{form}", new { title = "فرم بازنامیده" });
+        Assert.Equal("فرم بازنامیده", (await Dataset(key))?["label"]?.ToString());
+
+        Assert.True((await admin.DeleteAsync($"/api/forms/{form}")).IsSuccessStatusCode);
+        Assert.Null(await Dataset(key));
+        var gone = await admin.PostAsJsonAsync("/api/reports/query", new { spec = new { dataset = "form:" + key, measures = new[] { new { agg = "count" } } } });
+        Assert.Equal(HttpStatusCode.NotFound, gone.StatusCode);
+    }
+
     [DbFact]
     public async Task QueryReturnsRowsChartAndNarrative()
     {

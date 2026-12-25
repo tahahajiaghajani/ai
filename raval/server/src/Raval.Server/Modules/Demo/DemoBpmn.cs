@@ -163,6 +163,11 @@ public sealed class DemoAssignments
     /// <summary>The initiator's manager <paramref name="levels"/> levels up (2: the manager's manager).</summary>
     public JsonObject ManagerChain(int levels) => new() { ["rule"] = "managerChain", ["levels"] = levels };
 
+    /// <summary>The manager of whoever did the case's previous person's step (themselves or through whoever acted for them):
+    /// e.g. the approval one level above a reviewer who manages the unit whose approval would come to him next, so that
+    /// nobody approves one case twice.</summary>
+    public JsonObject PreviousAssigneeManager() => new() { ["rule"] = "previousAssigneeManager" };
+
     /// <summary>One person.</summary>
     public JsonObject Person(string username) => new()
     {

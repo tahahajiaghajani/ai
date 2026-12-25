@@ -1,4 +1,5 @@
-// The dashboard page: its period «همهٔ زمان‌ها», the file of a scheduled delivery, and the «افزودن بخش» dialog.
+// The dashboard page: its period «همهٔ زمان‌ها», a widget that does not run, the file of a scheduled delivery, and the
+// «افزودن بخش» dialog.
 // Run: npx vitest run src/modules/reports
 import { act } from "react";
 import { ConfigProvider } from "antd";
@@ -98,6 +99,45 @@ describe("a dashboard's period", () => {
     expect(exports[1].body.timeRange).toEqual({ preset: "all" });
     expect(saved).toEqual(["داشبورد.xlsx", "داشبورد.xlsx"]);
     anchorClick.mockRestore();
+    await page.unmount();
+  });
+});
+
+describe("a widget that does not run", () => {
+  it("is a quiet note when the viewer may not read its report or its data; any other error still shows as one", async () => {
+    fakeApi({
+      "GET /dashboards/d1": () => ({
+        ...dashboard(),
+        layout: [
+          { id: "w1", type: "report", reportId: "r1", title: "ریسک‌های باز", span: 12 },
+          { id: "w2", type: "kpi", reportId: "r2", title: "صورتحساب‌های تأییدشده", span: 12 },
+          { id: "w3", type: "report", reportId: "r3", title: "پرونده‌ها", span: 24 },
+        ],
+      }),
+      // the server's answers: data the viewer may not read (404), a report they may not read (403), a report that is wrong
+      "POST /dashboards/d1/run": () => ({
+        id: "d1", widgets: [
+          { id: "w1", ok: false, error: "منبع دادهٔ گزارش پیدا نشد.", status: 404 },
+          { id: "w2", ok: false, error: "به این گزارش دسترسی ندارید.", status: 403 },
+          { id: "w3", ok: false, error: "فیلد «مبلغ» در این منبع داده نیست.", status: 400 },
+        ],
+      }),
+    });
+    const page = await renderRoutes(routes, "/dashboards/d1");
+    const card = (title: string) =>
+      [...page.div.querySelectorAll<HTMLElement>(".rpt-widget")].find((c) => c.querySelector(".ant-card-head")?.textContent === title);
+    await waitFor(() => !!card("پرونده‌ها")?.querySelector(".ant-alert"), "the widgets' answers");
+
+    for (const title of ["ریسک‌های باز", "صورتحساب‌های تأییدشده"]) {
+      const quiet = card(title)!;
+      expect(quiet.querySelector(".ant-card-body")!.textContent).toBe("دادهٔ این ابزارک برای شما در دسترس نیست");
+      // neutral: secondary text, no alert and none of the error's colours
+      expect(quiet.querySelector(".ant-typography-secondary")).not.toBeNull();
+      expect(quiet.querySelector(".ant-alert, .ant-typography-danger, .ant-typography-warning")).toBeNull();
+    }
+    const broken = card("پرونده‌ها")!;
+    expect(broken.querySelector(".ant-alert-warning")!.textContent).toBe("فیلد «مبلغ» در این منبع داده نیست.");
+    expect(broken.textContent).not.toContain("دادهٔ این ابزارک");
     await page.unmount();
   });
 });

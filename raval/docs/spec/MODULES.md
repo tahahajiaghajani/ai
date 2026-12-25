@@ -868,10 +868,14 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   (the database's totals; at most 1,000 rows, with a note that the Excel file has all; a page turned sideways for more
   than seven columns — a chart then takes at most what that page holds under its heading, a horizontal bar chart of many
   groups with thinner bars) and its summary; a dashboard is its description, its widgets in order (a KPI widget as its
-  tiles) and its text blocks. A **scheduled delivery** sends an Excel file or a PDF of each recipient's own result
+  tiles) and its text blocks. A widget that does not run for its viewer is in its place under its own title, as the
+  dashboard's page shows it: when they may not read its report or its data (the run answers 403/404 for it, security
+  trimming) a quiet «دادهٔ این ابزارک برای شما در دسترس نیست» — in the muted colour on the page and in the PDF, no
+  error colour —, any other failure its error. A **scheduled delivery** sends an Excel file or a PDF of each recipient's own result
   (`format` xlsx|pdf on the schedule, xlsx by default; «فایل ارسالی»): the very file that recipient takes from the
   report or dashboard themselves (`ReportStore.DashboardSheets` makes both for a dashboard: its saved filters, its text
-  blocks and KPI tiles; a dashboard of text blocks alone is delivered too), and its audit names the format.
+  blocks and KPI tiles; a dashboard of text blocks alone is delivered too, one with nothing its recipient may read is
+  not), and its audit names the format.
 - **Analytics (real data, no LLM needed):** process mining from `bpm.activity_log` (directly-follows graph with
   frequency/performance, variants, rework/loops, handovers between people/units, bottlenecks, conformance against
   the model's flows); forecasting (Holt-Winters/ETS with intervals) of case and task volumes; **SLA-breach risk**
