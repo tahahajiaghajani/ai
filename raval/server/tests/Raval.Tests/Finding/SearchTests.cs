@@ -324,6 +324,17 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(["۱۵۰۰۰۰۰"], amount.Marked);
         // what the title shows needs no excerpt
         Assert.Null(Hit(await Search(s.Clerk, "پروندهٔ نمونه"), "records", rid)!["excerpt"]);
+
+        // a value of half a megabyte: the database sends its first characters, the excerpt is cut from them
+        var longer = Id(await FormsKit.Create(s.Admin, form, new
+        {
+            subject = "پروندهٔ بلند",
+            details = "گزارش فیروزه‌فام شعبه " + string.Concat(Enumerable.Repeat("متن پیوسته‌ی گزارش ", 30_000)),
+        }));
+        var cut = ExcerptOf(Hit(await Search(s.Clerk, "فیروزه‌فام"), "records", longer)!);
+        Assert.StartsWith("شرح: گزارش فیروزه‌فام شعبه", cut.Text);
+        Assert.Equal(["فیروزه‌فام"], cut.Marked);
+        Assert.True(cut.Text.Length < 200, cut.Text);
     }
 
     /// <summary>

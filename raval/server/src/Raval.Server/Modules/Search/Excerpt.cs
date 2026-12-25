@@ -138,7 +138,8 @@ public static partial class Excerpts
     /// <summary>
     /// The excerpt of a result: none when what the list shows of it (<paramref name="shown"/>: a record's title and number,
     /// a document's title or name) holds every word of the search, or when no text holds one it does not; otherwise the
-    /// text holding the most such words (then the most words, then the first given).
+    /// text holding the most such words (then the most words, then the first given). The texts are read as they are
+    /// given, and no further once one holds every word of the search (none after it can come before it).
     /// </summary>
     public static Excerpt? Of(SearchWords words, SearchForm form, string? shown, IEnumerable<ExcerptSource> sources)
     {
@@ -157,6 +158,7 @@ public static partial class Excerpts
             var fresh = found.Count(k => !seen[k]);
             if (fresh == 0) continue;
             if (best is not { } b || fresh > b.Fresh || (fresh == b.Fresh && found.Count > b.All)) best = (source, text, hits, fresh, found.Count);
+            if (found.Count == words.Count) break;
         }
         return best is { } x ? Cut(x.Source, x.Text, x.Hits, x.Hits.First(h => h.Words.Any(k => !seen[k]))) : null;
     }
