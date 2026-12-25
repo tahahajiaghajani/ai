@@ -17,6 +17,7 @@ public sealed class RavalOptions
     public AiRuntimeOptions Ai { get; set; } = new();
     public PathsOptions Paths { get; set; } = new();
     public ResourceOptions Resources { get; set; } = new();
+    public StorageOptions Storage { get; set; } = new();
 
     [JsonIgnore] public string ConfigFile { get; set; } = "";
 
@@ -97,6 +98,20 @@ public sealed class PathsOptions
     public string? Logs { get; set; }
     public string? Models { get; set; }
     public string? Temp { get; set; }
+}
+
+/// <summary>The attachment store's machine configuration.</summary>
+public sealed class StorageOptions
+{
+    /// <summary>
+    /// The bank's antivirus command line, run on every upload as the service's account (<c>BlobStore</c>): {file} is replaced
+    /// with the uploaded file, exit code 0 is clean; e.g. "C:\Program Files\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3
+    /// -File {file} -DisableRemediation. Machine configuration of each server, never a setting of the database: the program
+    /// the service runs is chosen by whoever configures this machine — this file, or a system administrator on the
+    /// Operations page, which writes it here (<c>AntivirusConfig</c>) — and never by what the database holds, which a
+    /// restored package or the application's own account writes.
+    /// </summary>
+    public string? AntivirusCommand { get; set; }
 }
 
 public sealed class ResourceOptions

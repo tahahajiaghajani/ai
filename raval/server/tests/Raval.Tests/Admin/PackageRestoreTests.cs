@@ -495,6 +495,62 @@ public class PackageRestoreTests
         }
     }
 
+    /// <summary>
+    /// A package is another server's database, written as its author liked: nothing in it chooses a program this server
+    /// runs. The antivirus command an upload runs is raval.json's (machine configuration); one the package's storage
+    /// settings name — as an earlier version kept it — is not run, as the service's account or at all.
+    /// </summary>
+    [DbFact]
+    public async Task A_package_chooses_no_program_the_server_runs()
+    {
+        var export = Temp("crafted.ravbak");
+        var marker = Temp("antivirus-ran");
+        var command = OperatingSystem.IsWindows()
+            ? $"cmd.exe /c echo ran > \"{marker}\" & rem {{file}}"
+            : $"/bin/sh -c \"touch '{marker}'\" {{file}}";
+        await using (var a = await PackageServer.Start())
+        {
+            await a.User("pkg_author", admin: true);
+            await using (var c = await a.Open())
+                await c.ExecuteAsync("""
+                    insert into core.settings (key, value) values ('storage', jsonb_build_object('antivirusCommand', @command::text))
+                    on conflict (key) do update set value = excluded.value
+                    """, new { command });
+            await BackupPackage.Write(a.Options, a.Options.Db.Database, a.Options.BlobsDir, export, "export", CancellationToken.None);
+        }
+        try
+        {
+            await using var b = await PackageServer.Start();
+            await b.User("dst_admin", admin: true);
+            var admin = await b.Login("dst_admin");
+            var (status, info) = await PackageServer.Upload(admin, export);
+            Assert.True(status == 200, info?.ToJsonString());
+            Assert.Equal(202, (await admin.Send(HttpMethod.Post, $"/api/admin/backups/import/{info!.Str("id")}/restore",
+                new { confirm = "بازگردانی", password = PackageServer.Password })).Status);
+            await b.Restart();
+            var last = StagedRestore.Last(b.Options)!;
+            Assert.True(last["ok"]!.GetValue<bool>(), last.ToJsonString());
+
+            // the package's own account uploads a file: the command its settings name is not run
+            var author = await b.Login("pkg_author");
+            using var content = new MultipartFormDataContent();
+            content.Add(new ByteArrayContent("hello"u8.ToArray()), "file", "note.txt");
+            using var r = await author.PostAsync("/api/files", content);
+            var uploaded = JsonNode.Parse(await r.Content.ReadAsStringAsync())!;
+            Assert.True(r.IsSuccessStatusCode, uploaded.ToJsonString());
+            Assert.Equal("skipped", await b.Scalar<string>("select scan_status from core.blobs where id = @id", new { id = Guid.Parse(uploaded[0]!.Str("id")) }));
+            Assert.False(File.Exists(marker), "the package's antivirus command ran");
+            // the administrators (the package's, now) are told it is there and not run
+            var shown = await author.GetJson("/api/admin/antivirus");
+            Assert.Equal(command, shown.Str("earlier"));
+        }
+        finally
+        {
+            File.Delete(export);
+            File.Delete(marker);
+        }
+    }
+
     [DbFact]
     public async Task A_package_that_holds_no_stored_secrets_asks_for_none_under_another_master_key()
     {

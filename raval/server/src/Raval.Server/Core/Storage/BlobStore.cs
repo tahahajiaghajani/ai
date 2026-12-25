@@ -44,8 +44,9 @@ public interface IBlobReadAudit
 /// <summary>
 /// Content-addressed files on disk (data\blobs\ab\cd\abcd…): identical content is stored once. Uploads stream to a
 /// temp file while hashing, are checked against the size limit and blocked extensions, optionally scanned by the
-/// bank's antivirus command line, then moved into place. The stored type comes from the file's extension
-/// (<see cref="Mime"/>), never from the uploader, so a file cannot pose as a page or a script of this site.
+/// bank's antivirus command line (raval.json's, <see cref="StorageOptions.AntivirusCommand"/>: never one the database
+/// names), then moved into place. The stored type comes from the file's extension (<see cref="Mime"/>), never from the
+/// uploader, so a file cannot pose as a page or a script of this site.
 /// </summary>
 public sealed class BlobStore(Db db, RavalOptions options, SettingsService settings, ILogger<BlobStore> log)
 {
@@ -222,17 +223,20 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
 
     /// <summary>
     /// Runs the bank's antivirus command on the uploaded file: exit code 0 is clean, anything else rejects the file.
+    /// The command is this machine's (raval.json, <see cref="StorageOptions.AntivirusCommand"/>), never the database's:
+    /// what a restored package or the application's account writes there must not choose a program the service runs.
     /// Its output is read while it runs (a scanner that fills the pipe would otherwise block forever), a scanner that
     /// overruns the timeout is killed with its child processes, and a scan that fails or times out refuses the upload:
     /// nothing is accepted unscanned.
     /// </summary>
     private async Task<string> Scan(StorageSettings s, string file, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(s.AntivirusCommand)) return "skipped";
+        var command = options.Storage.AntivirusCommand;
+        if (string.IsNullOrWhiteSpace(command)) return "skipped";
         Process? p = null;
         try
         {
-            var cmd = s.AntivirusCommand.Replace("{file}", "\"" + file + "\"");
+            var cmd = command.Replace("{file}", "\"" + file + "\"");
             var (exe, args) = SplitCommand(cmd);
             var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
             p = Process.Start(psi) ?? throw new InvalidOperationException($"antivirus command did not start: {exe}");
@@ -261,7 +265,8 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
         finally { p?.Dispose(); }
     }
 
-    private static (string, string) SplitCommand(string cmd)
+    /// <summary>The program of a command line and its arguments (a quoted program may hold spaces).</summary>
+    internal static (string, string) SplitCommand(string cmd)
     {
         cmd = cmd.Trim();
         if (cmd.StartsWith('"'))

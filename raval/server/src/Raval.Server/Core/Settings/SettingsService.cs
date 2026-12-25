@@ -491,9 +491,9 @@ public sealed class StorageSettings
 {
     public int MaxUploadMb { get; set; } = 100;
     public List<string> BlockedExtensions { get; set; } = [".exe", ".bat", ".cmd", ".com", ".scr", ".ps1", ".vbs", ".js", ".msi", ".dll", ".hta", ".jar"];
-    /// <summary>Command run on every upload; {file} is replaced. Exit code 0 = clean. E.g. the Defender CLI:
-    /// "C:\Program Files\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -File {file} -DisableRemediation</summary>
-    public string? AntivirusCommand { get; set; }
+    // the antivirus command is not a setting: it is machine configuration (raval.json storage.antivirusCommand,
+    // StorageOptions), so that nothing the database holds chooses a program the service runs. The key an earlier version
+    // stored here is never read (AntivirusConfig.Earlier tells the page and the health check it is there)
     /// <summary>A scan that takes longer is stopped and the upload refused (nothing is accepted unscanned).</summary>
     public int AntivirusTimeoutSeconds { get; set; } = 120;
 }

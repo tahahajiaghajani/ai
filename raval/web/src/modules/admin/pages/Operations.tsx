@@ -581,17 +581,37 @@ function Retention() {
 }
 
 function Storage() {
+  const refresh = useRefresh();
   return (
-    <SettingsForm section="storage" title="بارگذاری فایل"
+    <SettingsForm section="storage" title="بارگذاری فایل" onSaved={() => refresh("admin-antivirus")}
       transformIn={(v) => ({ ...v, blockedExtensions: v.blockedExtensions ?? [] })}>
       <Form.Item name="maxUploadMb" label="بیشترین حجم هر فایل (مگابایت)"><InputNumber min={1} max={10240} /></Form.Item>
       <Form.Item name="blockedExtensions" label="پسوندهای ممنوع">
         <Select mode="tags" tokenSeparators={[",", " ", "،"]} className="ltr" />
       </Form.Item>
-      <Form.Item name="antivirusCommand" label="فرمان ضدویروس ({file} جایگزین می‌شود؛ خروجی ۰ = پاک)">
-        <Input className="ltr" placeholder={'"C:\\Program Files\\Windows Defender\\MpCmdRun.exe" -Scan -ScanType 3 -File {file} -DisableRemediation'} />
-      </Form.Item>
+      <Antivirus />
     </SettingsForm>
+  );
+}
+
+/**
+ * The antivirus command of this server (server: AntivirusConfig): raval.json's storage.antivirusCommand, shown and never
+ * changed here — the program the service runs on every upload is the machine's to choose, not the browser's or the
+ * database's. One an earlier version stored in these settings is no longer run: shown until the section is saved.
+ */
+function Antivirus() {
+  const q = useQuery({ queryKey: ["admin-antivirus"], queryFn: () => api.get<{ command: string | null; machine: string; earlier: string | null }>("/admin/antivirus") });
+  const d = q.data;
+  return (
+    <Form.Item label={<>فرمان ضدویروس (<Ltr>storage.antivirusCommand</Ltr> در raval.json{d ? <> سرور <Ltr>{d.machine}</Ltr></> : null})</>}>
+      <ErrorAlert error={q.error} />
+      {d && (d.command ? <Command last>{d.command}</Command> : <Typography.Text type="secondary">تعیین نشده است؛ فایل‌ها بی اسکن پذیرفته می‌شوند.</Typography.Text>)}
+      {d?.earlier && (
+        <Alert type="warning" showIcon style={{ marginTop: 8 }}
+          title="این فرمان، که نسخهٔ پیشین در همین تنظیمات نگه می‌داشت، دیگر اجرا نمی‌شود. اگر لازم است آن را در raval.json هر سرور بنویسید؛ با ذخیرهٔ این بخش از تنظیمات پاک می‌شود."
+          description={<Command last>{d.earlier}</Command>} />
+      )}
+    </Form.Item>
   );
 }
 
