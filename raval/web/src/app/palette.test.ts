@@ -21,31 +21,98 @@ const sources = files(src).map((path) => ({ name: relative(src, path).split(sep)
 
 /** The first look's accent and its tints, and AntD's default blue, which the theme replaced. */
 const RETIRED = ["#1f4e8c", "#4a7bbf", "#e6f0ff", "#e8f0fb", "#eef4ff", "#f6f8fb", "#1677ff", "#e6f4ff"];
-/** Colours people choose for board columns and workflow statuses are data, not the app's accent. */
-const DATA_PALETTES = ["modules/forms/views/board.ts", "modules/forms/workflow/model.ts"];
+
+/** Where the look is defined: the theme's tokens and the one global stylesheet. */
+const LOOK = ["app/theme.ts", "app/brand.css"];
+
+/**
+ * Colours that are data, not the app's look: what a chart, a figure, a file type or a person's choice is drawn in does not
+ * follow the theme. Each file names the colours it may write in hex ("all": the file is a palette); any other colour a page
+ * writes fails, and so does a colour listed here that its file no longer writes, so that the list stays true.
+ */
+const DATA_COLOURS: Record<string, "all" | string[]> = {
+  // the colours people choose for board columns and workflow statuses
+  "modules/forms/views/board.ts": "all",
+  "modules/forms/workflow/model.ts": "all",
+  // chart series, axes, the reports' status colours and the map's scale; the server's PDFs draw the same (ReportPdf.cs)
+  "modules/reports/charts/options.ts": "all",
+  // KPI cards' status colours and inks, the infographic's themes and figures: the same on the screen, in PNG and in PDF
+  "modules/reports/reports.css": [
+    "#257de0", "#1f2937", "#374151", "#f1fbf3", "#fffaeb", "#fdf2f2", "#d4f2d9", "#fdebb3", "#f8cfcf", "#dc3c3d",
+    "#eef5fd", "#008a17", "#ecf7ee", "#6a4ce2", "#f1eefc", "#e76624", "#fdf1ea", "#475569", "#f1f5f9", "#d1d5db",
+  ],
+  // pictures people take away are drawn on white paper
+  "modules/reports/charts/png.ts": ["#fff"],
+  "modules/reports/charts/snapshot.ts": ["#ffffff"],
+  // the AI usage page's charts: inks, grid, series and the requests' statuses
+  "modules/ai/admin/UsageTab.tsx": ["#191919", "#666666", "#e7e7e7", "#c2c2c2", "#257de0", "#f47230", "#0aac23", "#dc3c3d", "#fbb315", "#9c9c9c", "#ffffff"],
+  // the process map's activities and arrows, and the ink readable on the reports' warning amber
+  "modules/analytics/charts.ts": ["#5c3d00", "#9aa4b2", "#eef5fd"],
+  // file types as people know them (a PDF red, a sheet green) and folders
+  "modules/documents/bits.tsx": ["#d4a017", "#c0392b", "#2b579a", "#217346", "#d24726", "#8e44ad"],
+  // the ink a signature is drawn in is part of the signature's picture
+  "components/forms/FormRenderer.tsx": ["#1a2b4c"],
+};
+
+/** The hex colours a source writes: comments aside, and AntD's CSS variables' fallbacks (the last test checks those). */
+function colours(text: string): string[] {
+  const code = text
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1")
+    .replace(/var\(--ant-[a-z0-9-]+,\s*#[0-9a-f]+\)/gi, "");
+  return [...new Set([...code.matchAll(/#[0-9a-f]{3,8}\b/gi)].map((m) => m[0].toLowerCase()))];
+}
+
+const allowed = (file: string, colour: string) => {
+  const data = DATA_COLOURS[file];
+  return data === "all" || !!data?.includes(colour);
+};
 
 const camel = (kebab: string) => kebab.replace(/-([a-z0-9])/g, (_, c: string) => c.toUpperCase());
 
 describe("the app's palette", () => {
   it("has no accents of the first look left", () => {
     expect(sources.length).toBeGreaterThan(100);
-    const found = sources
-      .filter((f) => !DATA_PALETTES.includes(f.name))
-      .flatMap((f) => RETIRED.filter((c) => f.text.toLowerCase().includes(c)).map((c) => `${f.name}: ${c}`));
+    const found = sources.flatMap((f) => RETIRED.filter((c) => f.text.toLowerCase().includes(c) && !allowed(f.name, c)).map((c) => `${f.name}: ${c}`));
     expect(found).toEqual([]);
+  });
+
+  it("gives pages no colours of their own: the theme's tokens, or data named in DATA_COLOURS", () => {
+    const found = sources
+      .filter((f) => !LOOK.includes(f.name))
+      .flatMap((f) => colours(f.text).filter((c) => !allowed(f.name, c)).map((c) => `${f.name}: ${c}`));
+    expect(found).toEqual([]);
+  });
+
+  it("names in DATA_COLOURS only colours their files still write", () => {
+    const stale = Object.entries(DATA_COLOURS).flatMap(([name, data]) => {
+      const f = sources.find((s) => s.name === name);
+      if (!f) return [`${name}: no such file`];
+      const written = colours(f.text);
+      if (data === "all") return written.length ? [] : [`${name}: writes no colours`];
+      return data.filter((c) => !written.includes(c)).map((c) => `${name}: ${c}`);
+    });
+    expect(stale).toEqual([]);
+  });
+
+  it("finds colours as a page writes them, not in comments or the CSS variables' fallbacks", () => {
+    expect(colours(`a { color: #ABC; background: var(--ant-color-bg-container, #ffffff); } /* not #123456 */`)).toEqual(["#abc"]);
+    expect(colours(`const x = { color: "#d9d9d9" }; // was #eee\nconst url = "https://x/#fff";`)).toEqual(["#d9d9d9", "#fff"]);
   });
 
   it("reads the theme's tokens in stylesheets, with the theme's values to fall back on", () => {
     const token = antdTheme.getDesignToken(theme) as unknown as Record<string, unknown>;
+    // a fallback may be a colour function: rgba(0,0,0,0.04)
     const uses = sources
-      .filter((f) => f.name.endsWith(".css"))
-      .flatMap((f) => [...f.text.matchAll(/var\(--ant-([a-z0-9-]+)(?:,\s*([^)]+))?\)/g)].map((m) => ({ file: f.name, key: camel(m[1]), fallback: m[2]?.trim() })));
+      .flatMap((f) => [...f.text.matchAll(/var\(--ant-([a-z0-9-]+)(?:,\s*((?:[^()]|\([^()]*\))+))?\)/g)].map((m) => ({ file: f.name, key: camel(m[1]), fallback: m[2]?.trim() })));
     // the diagrams' highlights and the records page's views use them
     expect(uses.filter((u) => u.file === "modules/process/process.css").length).toBeGreaterThan(5);
     expect(uses.filter((u) => u.file === "modules/forms/views/views.css").length).toBeGreaterThan(5);
     for (const u of uses) {
       expect(typeof token[u.key], `${u.file}: --ant-${u.key} is no token of the theme`).toBe("string");
-      expect(u.fallback?.toLowerCase(), `${u.file}: the fallback of ${u.key}`).toBe(String(token[u.key]).toLowerCase());
+      // a stylesheet can be read outside AntD's scope of variables (body, prints, exported pictures): it says the value
+      if (u.file.endsWith(".css") || u.fallback !== undefined)
+        expect(u.fallback?.toLowerCase(), `${u.file}: the fallback of ${u.key}`).toBe(String(token[u.key]).toLowerCase());
     }
   });
 });

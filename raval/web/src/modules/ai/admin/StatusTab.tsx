@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Alert, Button, Card, Col, Descriptions, Drawer, Empty, Popconfirm, Row, Space, Spin, Table, Tag, Tooltip, Typography, message } from "antd";
+import { Alert, Button, Card, Col, Descriptions, Drawer, Empty, Popconfirm, Row, Space, Spin, Table, Tag, Tooltip, Typography, message, theme } from "antd";
 import { CaretRightOutlined, FileTextOutlined, PauseOutlined, RedoOutlined, SyncOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
@@ -166,6 +166,7 @@ export function StatusTab() {
 }
 
 function RoleDetails({ role }: { role: RuntimeRole }) {
+  const { token } = theme.useToken();
   return (
     <Space orientation="vertical" style={{ width: "100%" }}>
       {role.warnings.map((w) => (
@@ -185,7 +186,7 @@ function RoleDetails({ role }: { role: RuntimeRole }) {
       />
       {role.commandLine && <Typography.Paragraph className="ltr" copyable code style={{ fontSize: 12, whiteSpace: "pre-wrap" }}>{role.commandLine}</Typography.Paragraph>}
       {role.recentOutput.length > 0 && (
-        <pre className="ltr" style={{ maxHeight: 200, overflow: "auto", fontSize: 11, background: "#fafafa", padding: 8, margin: 0 }}>{role.recentOutput.join("\n")}</pre>
+        <pre className="ltr" style={{ maxHeight: 200, overflow: "auto", fontSize: 11, background: token.colorFillQuaternary, padding: 8, margin: 0 }}>{role.recentOutput.join("\n")}</pre>
       )}
     </Space>
   );

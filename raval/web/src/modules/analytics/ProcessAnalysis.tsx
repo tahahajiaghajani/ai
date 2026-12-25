@@ -14,7 +14,7 @@ import { faPagination, fmt, fmtWorkHours } from "@/modules/reports/format";
 import { buildOption, STATUS } from "@/modules/reports/charts/options";
 import { KpiTiles, ResultTable } from "@/modules/reports/charts/ReportChart";
 import { analyticsApi, type CaseRef, type Mining, type TaskRisk } from "./api";
-import { dfgOption, forecastOption } from "./charts";
+import { dfgOption, forecastOption, WARNING_INK } from "./charts";
 import { InsightsList } from "./Insights";
 
 const PERIODS = [
@@ -44,7 +44,7 @@ const RISK: Record<TaskRisk["level"], { color: string; icon: React.ReactNode }> 
 
 export function RiskTag({ r }: { r: TaskRisk }) {
   const s = RISK[r.level];
-  return <Tag icon={s.icon} color={s.color} style={r.level === "medium" ? { color: "#5c3d00" } : undefined}>{r.levelLabel}</Tag>;
+  return <Tag icon={s.icon} color={s.color} style={r.level === "medium" ? { color: WARNING_INK } : undefined}>{r.levelLabel}</Tag>;
 }
 
 /** A case's link to its page: its number, else the start of its id. */
@@ -306,7 +306,7 @@ function AnomaliesTab({ processId }: { processId: string }) {
         <List.Item>
           <List.Item.Meta
             title={<Space><Tag icon={a.severity === "critical" ? <ExclamationCircleOutlined /> : <WarningOutlined />} color={a.severity === "critical" ? STATUS.critical : STATUS.warning}
-              style={a.severity === "warning" ? { color: "#5c3d00" } : undefined}>{a.severity === "critical" ? "بحرانی" : "هشدار"}</Tag>{a.metricLabel} · {a.dayLabel}</Space>}
+              style={a.severity === "warning" ? { color: WARNING_INK } : undefined}>{a.severity === "critical" ? "بحرانی" : "هشدار"}</Tag>{a.metricLabel} · {a.dayLabel}</Space>}
             description={a.text}
           />
         </List.Item>

@@ -4,6 +4,9 @@ import { fmt, fmtCompact } from "@/modules/reports/format";
 import { CONTAIN_LABELS, FONT, GRID, MUTED, SEQ, SERIES, SURFACE, TEXT, TEXT2 } from "@/modules/reports/charts/options";
 import type { Forecast, Mining, MiningEdge } from "./api";
 
+/** The text on a tag of the reports' warning amber (STATUS.warning), on which white cannot be read. */
+export const WARNING_INK = "#5c3d00";
+
 const START = "__start__";
 const END = "__end__";
 
