@@ -291,6 +291,31 @@ describe("master key escrow", () => {
     expect(command.style.background).toBe("rgba(0, 0, 0, 0.04)");
     await page.unmount();
   });
+
+  it("shows raval.json's backup folder read-only, and names one the settings kept until the section is saved", async () => {
+    auth.codes.add("backups");
+    const state = { earlierFolder: "\\\\nas\\backups" as string | null, saved: {} as Record<string, any> };
+    const calls = fakeApi({
+      "GET /admin/backups": () => ({ folder: "D:\\RavalData\\backups", machine: "SRV-APP1", earlierFolder: state.earlierFolder, freeBytes: 1e11, pgDump: "pg_dump", items: [] }),
+      "GET /admin/settings/backup": () => ({ enabled: true, at: "02:00", keepDays: 14, maxImportGb: 50 }),
+      "PUT /admin/settings/backup": (body) => { state.saved = body; state.earlierFolder = null; return body; },
+    });
+    const page = await renderRoutes([{ path: "/admin/ops", element: <OperationsPage /> }], "/admin/ops?tab=backup");
+    await waitFor(() => !!page.div.textContent?.includes("دیگر به کار نمی‌رود"), "the earlier folder");
+    // the folder is shown, never an input of the form
+    expect(page.div.querySelector("input#path")).toBeNull();
+    const shown = [...page.div.querySelectorAll<HTMLElement>("pre")].map((p) => p.textContent);
+    expect(shown).toEqual(expect.arrayContaining(["D:\\RavalData\\backups", "\\\\nas\\backups"]));
+    expect(page.div.textContent).toContain("paths.backups");
+    expect(page.div.textContent).toContain("SRV-APP1");
+    await click(button(page.div, "ذخیره"));
+    await waitFor(() => calls.some((c) => c.method === "PUT"), "the save");
+    expect(state.saved).not.toHaveProperty("path");
+    // the save drops it: the list is read again and the warning goes
+    await waitFor(() => !page.div.textContent?.includes("دیگر به کار نمی‌رود"), "the warning gone");
+    await closeMessages();
+    await page.unmount();
+  });
 });
 
 describe("health alerts and monitoring", () => {

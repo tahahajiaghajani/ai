@@ -108,7 +108,7 @@ public sealed class HealthService(
         }
         Disk("disk_data", "دیسک داده‌ها", options.DataDir);
         var backup = await settings.Get<BackupSettings>(ct);
-        Disk("disk_backup", "دیسک پشتیبان", string.IsNullOrWhiteSpace(backup.Path) ? options.BackupsDir : backup.Path!);
+        Disk("disk_backup", "دیسک پشتیبان", BackupService.FolderOf(options));
 
         // queue (the wait of bulk work, which waits for off-peak hours on purpose, aside)
         var queue = await db.Query<(string Lane, int Due, double? OldestSeconds, int Failed)>("""
@@ -182,6 +182,8 @@ public sealed class HealthService(
 
         // an antivirus command an earlier version kept in the database: no longer run (raval.json's is)
         if (await AntivirusConfig.Check(db, options, ct) is { } antivirus) checks.Add(antivirus);
+        // a backup folder an earlier version kept in the database: no longer used (raval.json's is)
+        if (await BackupFolderConfig.Check(db, options, ct) is { } backupFolder) checks.Add(backupFolder);
 
         // how clients reach the server: a reverse proxy on it that the network policy cannot tell from the console
         if (services.GetService<ProxyWatch>()?.Problems() is { Count: > 0 } proxy)

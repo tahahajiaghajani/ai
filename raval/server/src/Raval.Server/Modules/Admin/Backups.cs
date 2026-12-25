@@ -24,11 +24,38 @@ namespace Raval.Modules.Admin;
 /// Restore is the installer's `raval restore &lt;file&gt;` (it stops the service). A dump holds the stored secrets
 /// encrypted and never the master key: the manifest and the row name the key (<see cref="MasterKeyEscrow.KeyIdOf"/>),
 /// and on other hardware the restore needs that key's escrow (<see cref="KeyEscrowService"/>).
+/// The folder is raval.json's (<see cref="FolderOf"/>), and a row of <c>core.backups</c> stands for no more than its file's
+/// name in it (<see cref="FileOf"/>): the rows are the database's, which a restored package wrote.
 /// </summary>
-public sealed class BackupService(Db db, RavalOptions options, SettingsService settings, AuditService audit, PrincipalDirectory directory,
+public sealed partial class BackupService(Db db, RavalOptions options, SettingsService settings, AuditService audit, PrincipalDirectory directory,
     IServiceScopeFactory scopes, ILogger<BackupService> log)
 {
-    public string Folder(BackupSettings s) => string.IsNullOrWhiteSpace(s.Path) ? options.BackupsDir : s.Path!.Trim();
+    /// <summary>
+    /// The backups folder, in full: raval.json's paths.backups (<see cref="RavalOptions.BackupsDir"/>; by default «backups» in
+    /// the data folder, a folder given relative read from the server's working folder as the dumps and exports are written
+    /// there). Machine configuration, never a setting of the database: a folder the database named would have the service
+    /// write, list and delete files wherever a restored package (or the application's own account) chose, and touch a
+    /// network share with the service's Windows credentials. A network share belongs in raval.json. A folder an earlier
+    /// version kept in the backup settings is no longer used (<see cref="BackupFolderConfig"/>).
+    /// </summary>
+    public static string FolderOf(RavalOptions o) => Path.GetFullPath(o.BackupsDir);
+
+    /// <inheritdoc cref="FolderOf"/>
+    public string Folder() => FolderOf(options);
+
+    /// <summary>
+    /// The file a row of <c>core.backups</c> stands for, in <paramref name="folder"/> (<see cref="Folder"/>), or null: its
+    /// name must be one a nightly dump (<see cref="DumpName"/>) or an export (<see cref="ExportService.FileName"/>) is written
+    /// as — a name alone, so no folder, drive, share, device, stream, short name or climb out — and the folder is the one
+    /// this server writes to, never the one the row names. The row is the database's, which a restored package wrote: it
+    /// may only point at a dump or an export of this server's backups folder.
+    /// </summary>
+    public static string? FileOf(string folder, string? fileName) =>
+        fileName is not null && (DumpName().IsMatch(fileName) || ExportService.IsExportName(fileName)) ? Path.Combine(folder, fileName) : null;
+
+    /// <summary>The name of a nightly or manual dump: raval-&lt;jalali date&gt;-&lt;Tehran time&gt;.dump (<see cref="Run"/>).</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"\Araval-[0-9]{8}-[0-9]{6}\.dump\z")]
+    private static partial System.Text.RegularExpressions.Regex DumpName();
 
     public static string PgDumpPath(RavalOptions o) =>
         string.IsNullOrWhiteSpace(o.Db.PgBinDir) ? "pg_dump" : Path.Combine(o.Db.PgBinDir!, OperatingSystem.IsWindows() ? "pg_dump.exe" : "pg_dump");
@@ -36,7 +63,7 @@ public sealed class BackupService(Db db, RavalOptions options, SettingsService s
     public async Task<JsonObject> Run(string kind, Guid? by, Guid? jobId, CancellationToken ct)
     {
         var s = await settings.Get<BackupSettings>(ct);
-        var folder = Folder(s);
+        var folder = Folder();
         Directory.CreateDirectory(folder);
         var id = Uuid7.New();
         var local = Jalali.ToTehran(DateTime.UtcNow);
@@ -158,8 +185,8 @@ public sealed class BackupService(Db db, RavalOptions options, SettingsService s
         var newest = (await db.Query<Guid>("""
             select distinct on (kind = 'export') id from core.backups where status = 'ok' order by kind = 'export', started_at desc, id desc
             """, ct: ct)).ToArray();
-        var old = (await db.Query<(Guid Id, string? Directory, string? FileName)>("""
-            select id, directory, file_name from core.backups
+        var old = (await db.Query<(Guid Id, string? FileName)>("""
+            select id, file_name from core.backups
             where status = 'ok' and started_at < now() - make_interval(days => @days) and id <> all(@newest)
             """, new { days = s.KeepDays, newest }, ct)).ToList();
         var removed = 0;
@@ -167,10 +194,9 @@ public sealed class BackupService(Db db, RavalOptions options, SettingsService s
         {
             try
             {
-                var file = Path.Combine(b.Directory ?? folder, b.FileName ?? "");
-                if (File.Exists(file)) File.Delete(file);
-                var manifest = Path.ChangeExtension(file, ".json");
-                if (File.Exists(manifest)) File.Delete(manifest);
+                // the row's file in this server's folder, and nothing else (FileOf): a row that names another file is
+                // marked deleted with no file touched
+                DeleteFile(FileOf(folder, b.FileName));
                 await db.Exec("update core.backups set status = 'deleted' where id = @id", new { id = b.Id }, ct);
                 removed++;
             }
@@ -199,14 +225,21 @@ public sealed class BackupService(Db db, RavalOptions options, SettingsService s
         catch (Exception e) { log.LogWarning(e, "backup alert failed"); }
     }
 
+    /// <summary>A dump or an export (<see cref="FileOf"/>) and the manifest beside it.</summary>
+    private static void DeleteFile(string? file)
+    {
+        if (file is null) return;
+        if (File.Exists(file)) File.Delete(file);
+        var manifest = Path.ChangeExtension(file, ".json");
+        if (File.Exists(manifest)) File.Delete(manifest);
+    }
+
     public async Task Delete(UserContext who, Guid id, CancellationToken ct)
     {
-        var b = await db.One<(Guid Id, string? Directory, string? FileName, string Status)>("select id, directory, file_name, status from core.backups where id = @id", new { id }, ct);
+        var b = await db.One<(Guid Id, string? FileName, string Status)>("select id, file_name, status from core.backups where id = @id", new { id }, ct);
         if (b.Id == Guid.Empty) throw ApiException.NotFound();
         if (b.Status == "running") throw ApiException.Conflict("این پشتیبان در حال ساخت است.");
-        var file = Path.Combine(b.Directory ?? "", b.FileName ?? "");
-        if (b.FileName is not null && File.Exists(file)) File.Delete(file);
-        if (b.FileName is not null && File.Exists(Path.ChangeExtension(file, ".json"))) File.Delete(Path.ChangeExtension(file, ".json"));
+        DeleteFile(FileOf(Folder(), b.FileName));
         await db.Exec("update core.backups set status = 'deleted' where id = @id", new { id }, ct);
         await audit.Log(who, "backup.deleted", "backup", id.ToString(), new { b.FileName }, ct: ct);
     }
@@ -214,24 +247,25 @@ public sealed class BackupService(Db db, RavalOptions options, SettingsService s
     public static void Map(IEndpointRouteBuilder api)
     {
         var g = api.Group("/admin/backups", "admin");
-        g.MapGet("/", async (UserContext who, AccessService access, Db db, SettingsService settings, BackupService backups, RavalOptions options, CancellationToken ct) =>
+        g.MapGet("/", async (UserContext who, AccessService access, Db db, BackupService backups, RavalOptions options, CancellationToken ct) =>
         {
             await access.DemandAny(who, ct, Perm.ManageBackups, Perm.ViewSystemHealth);
-            var s = await settings.Get<BackupSettings>(ct);
-            var folder = backups.Folder(s);
+            var folder = backups.Folder();
             var items = await db.Rows("""
                 select b.id, b.kind, b.status, b.started_at, b.finished_at, b.file_name, b.directory, b.size_bytes, b.blobs_copied, b.blobs_bytes, b.duration_ms,
                        b.error, u.display_name as created_by_name
                 from core.backups b left join iam.users u on u.id = b.created_by order by b.started_at desc, b.id desc limit 200
                 """, ct: ct);
             foreach (var i in items)
-                i["exists"] = i["fileName"] is { } f && i["directory"] is { } d && File.Exists(Path.Combine(d.GetValue<string>(), f.GetValue<string>()));
+                i["exists"] = FileOf(folder, i["fileName"]?.GetValue<string>()) is { } f && File.Exists(f);
             long? free = null;
             try { Directory.CreateDirectory(folder); free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace; } catch { }
             // the key the backups need on other hardware, and whether it has an escrow
             var keyId = MasterKeyEscrow.KeyIdOf(options.Security.MasterKey);
             var keyEscrowed = keyId is not null && await db.Scalar<bool>("select exists(select 1 from core.key_escrows where key_id = @keyId)", new { keyId }, ct);
-            return Results.Ok(new { folder, freeBytes = free, pgDump = PgDumpPath(options), keyId, keyEscrowed, items });
+            // the folder an earlier version kept in the backup settings, no longer used (shown until the section is saved)
+            var earlierFolder = await BackupFolderConfig.Earlier(db, ct);
+            return Results.Ok(new { folder, earlierFolder, machine = Environment.MachineName, freeBytes = free, pgDump = PgDumpPath(options), keyId, keyEscrowed, items });
         });
         g.MapPost("/run", async (UserContext who, AccessService access, JobQueue queue, AuditService audit, CancellationToken ct) =>
         {

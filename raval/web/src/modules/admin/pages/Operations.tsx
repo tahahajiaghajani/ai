@@ -166,11 +166,11 @@ function Backups() {
     <Row gutter={16}>
       <Col xs={24} xl={9}>
         {can("backups") && (
-          <SettingsForm section="backup" title="زمان‌بندی">
+          <SettingsForm section="backup" title="زمان‌بندی" onSaved={() => refresh("admin-backups")}>
             <Form.Item name="enabled" valuePropName="checked"><Checkbox>پشتیبان‌گیری شبانهٔ خودکار</Checkbox></Form.Item>
             <Form.Item name="at" label="ساعت (به وقت تهران)" rules={[timeRule]}><TimeInput /></Form.Item>
             <Form.Item name="keepDays" label="نگهداری (روز)"><InputNumber min={1} max={3650} /></Form.Item>
-            <Form.Item name="path" label="پوشهٔ پشتیبان (خالی = پوشهٔ backups داده‌ها)" extra="بهتر است دیسک یا مسیر شبکهٔ دیگری باشد."><Input className="ltr" /></Form.Item>
+            <BackupFolder d={d} />
             <Form.Item name="maxImportGb" label="بیشترین اندازهٔ فایل بازگردانی (گیگابایت)"><InputNumber min={1} max={10240} /></Form.Item>
           </SettingsForm>
         )}
@@ -233,6 +233,25 @@ function Backups() {
         </Card>
       </Col>
     </Row>
+  );
+}
+
+/**
+ * The backups folder of this server (server: BackupService.FolderOf): raval.json's paths.backups, shown and never changed
+ * here — where the service writes, lists and deletes the dumps and exports (a network share too, with the service's
+ * Windows account) is the machine's to choose, not the browser's or the database's. One an earlier version stored in these
+ * settings is no longer used: shown until the section is saved.
+ */
+function BackupFolder({ d }: { d?: { folder?: string; machine?: string; earlierFolder?: string | null } }) {
+  return (
+    <Form.Item label={<>پوشهٔ پشتیبان (<Ltr>paths.backups</Ltr> در raval.json{d?.machine ? <> سرور <Ltr>{d.machine}</Ltr></> : null})</>}>
+      {d?.folder && <Command last>{d.folder}</Command>}
+      {d?.earlierFolder && (
+        <Alert type="warning" showIcon style={{ marginTop: 8 }}
+          title="این پوشه، که نسخهٔ پیشین در همین تنظیمات نگه می‌داشت، دیگر به کار نمی‌رود. اگر لازم است آن را در raval.json هر سرور بنویسید؛ با ذخیرهٔ این بخش از تنظیمات پاک می‌شود."
+          description={<Command last>{d.earlierFolder}</Command>} />
+      )}
+    </Form.Item>
   );
 }
 
