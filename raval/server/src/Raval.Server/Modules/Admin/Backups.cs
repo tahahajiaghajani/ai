@@ -80,14 +80,16 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         var sw = Stopwatch.StartNew();
         // the dump once it has its name: a run that fails after it takes it (and its manifest) away with it
         var named = false;
+        long size;
+        int copied;
         try
         {
             await EnsureRoom(folder, ct);
             await Dump(partial, ct);
             File.Move(partial, path, overwrite: true);
             named = true;
-            var size = new FileInfo(path).Length;
-            var (copied, bytes, total) = MirrorBlobs(Path.Combine(folder, "blobs"), ct);
+            size = new FileInfo(path).Length;
+            (copied, var bytes, var total) = MirrorBlobs(Path.Combine(folder, "blobs"), ct);
             var manifest = new JsonObject
             {
                 ["app"] = AppInfo.NameEn, ["version"] = AppInfo.Version, ["database"] = options.Db.Database, ["file"] = name, ["size"] = size,
@@ -100,9 +102,6 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             await db.Exec("""
                 update core.backups set status = 'ok', finished_at = now(), size_bytes = @size, blobs_copied = @copied, blobs_bytes = @bytes, duration_ms = @ms where id = @id
                 """, new { id, size, copied, bytes, ms = (int)sw.ElapsedMilliseconds }, ct);
-            var removed = await Prune(s, folder, ct);
-            await audit.Log(UserContext.System(), "backup.completed", "backup", id.ToString(), new { name, size, copied, kind, by, removed }, ct: ct);
-            return new JsonObject { ["id"] = id.ToString(), ["file"] = name, ["size"] = size, ["blobsCopied"] = copied, ["removed"] = removed, ["ms"] = sw.ElapsedMilliseconds };
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
@@ -120,6 +119,36 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = 'لغو شد.' where id = @id", new { id }, CancellationToken.None);
             throw;
         }
+        // the backup is made and recorded: what follows (retention, the sweep, the audit row) never fails it (Housekeep)
+        var ms = sw.ElapsedMilliseconds;
+        var removed = await Housekeep(s, folder, id, ct);
+        await Completed("backup.completed", id, new { name, size, copied, kind, by, removed });
+        return new JsonObject { ["id"] = id.ToString(), ["file"] = name, ["size"] = size, ["blobsCopied"] = copied, ["removed"] = removed, ["ms"] = ms };
+    }
+
+    /// <summary>
+    /// What follows a backup or an export once it is made and its row says so: retention (<see cref="Prune"/>, which never
+    /// takes the last earlier good one with it) and the sweep of what crashes left. Nothing of it fails the run: the run's
+    /// file is whole and recorded, and taking it away because an old file or a folder could not be looked at (a folder
+    /// locked to administrators, a share's snapshots, a volume's system folder) would leave the server without a backup
+    /// once its days pass — so whatever goes wrong is logged and the next run tries again.
+    /// </summary>
+    internal async Task<int> Housekeep(BackupSettings s, string folder, Guid current, CancellationToken ct)
+    {
+        try { return await Prune(s, folder, ct, current); }
+        catch (Exception e)
+        {
+            log.LogWarning(e, "the retention of the backups folder {Folder} did not finish; the backup it follows is kept", folder);
+            return 0;
+        }
+    }
+
+    /// <summary>The audit row of a backup or an export made: written whatever became of the run's token, and logged rather
+    /// than thrown when it cannot be (the file is made and its row says so).</summary>
+    internal async Task Completed(string action, Guid id, object details)
+    {
+        try { await audit.Log(UserContext.System(), action, "backup", id.ToString(), details, ct: CancellationToken.None); }
+        catch (Exception e) { log.LogWarning(e, "the audit row {Action} of backup {Id} was not written", action, id); }
     }
 
     /// <summary>What a failed run wrote: its partial dump, and its dump and manifest once named — a failed row stands for no
@@ -274,17 +303,20 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
 
     /// <summary>Removes dumps and full exports (<see cref="ExportService"/>) older than KeepDays; the newest successful dump
     /// and the newest export always stay (each kind its own: an export never pushes out the last dump, nor a dump the
-    /// last export).</summary>
-    internal async Task<int> Prune(BackupSettings s, string folder, CancellationToken ct)
+    /// last export) — the newest other than <paramref name="current"/>, the run that prunes: until another run succeeds,
+    /// the last earlier good one stays beside the one just written. Then the partial files crashes left go
+    /// (<see cref="SweepStrays"/>).</summary>
+    internal async Task<int> Prune(BackupSettings s, string folder, CancellationToken ct, Guid? current = null)
     {
         if (s.KeepDays <= 0) return 0;
         var newest = (await db.Query<Guid>("""
-            select distinct on (kind = 'export') id from core.backups where status = 'ok' order by kind = 'export', started_at desc, id desc
-            """, ct: ct)).ToArray();
+            select distinct on (kind = 'export') id from core.backups where status = 'ok' and id is distinct from @current
+            order by kind = 'export', started_at desc, id desc
+            """, new { current }, ct)).ToArray();
         var old = (await db.Query<(Guid Id, string? FileName)>("""
             select id, file_name from core.backups
-            where status = 'ok' and started_at < now() - make_interval(days => @days) and id <> all(@newest)
-            """, new { days = s.KeepDays, newest }, ct)).ToList();
+            where status = 'ok' and started_at < now() - make_interval(days => @days) and id <> all(@newest) and id is distinct from @current
+            """, new { days = s.KeepDays, newest, current }, ct)).ToList();
         var removed = 0;
         foreach (var b in old)
         {
@@ -298,13 +330,38 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             }
             catch (Exception e) { log.LogWarning(e, "could not remove old backup {File}", b.FileName); }
         }
-        // what a crash left a day ago or more: partial dumps and exports, partial copies of the mirror's files (blobs/**),
-        // an export's dump written beside its package
-        var strays = Directory.EnumerateFiles(folder, "*.partial", SearchOption.AllDirectories)
-            .Concat(Directory.EnumerateFiles(folder, ".raval-export-*.ravbak.*.dump"));
-        foreach (var stray in strays)
-            try { if (File.GetLastWriteTimeUtc(stray) < DateTime.UtcNow.AddDays(-1)) File.Delete(stray); } catch { }
+        SweepStrays(folder);
         return removed;
+    }
+
+    /// <summary>
+    /// What a crash left a day ago or more, of what this server writes in its backups folder: partial dumps and exports and
+    /// an export's dump written beside its package (in the folder itself), and partial copies of the mirror's files
+    /// (<c>blobs/**</c>). Nothing else is looked through — not a <c>raval backup</c> folder an administrator keeps there
+    /// (locked to administrators), the upgrades' or the audit archive's folders, nor a link or junction to elsewhere — and a
+    /// folder that cannot be read is passed over: the sweep never throws.
+    /// </summary>
+    private void SweepStrays(string folder)
+    {
+        var cutoff = DateTime.UtcNow.AddDays(-1);
+        Sweep(folder, "*.partial", recurse: false);
+        Sweep(folder, ".raval-export-*.ravbak.*.dump", recurse: false);
+        var mirror = Path.Combine(folder, "blobs");
+        if (Directory.Exists(mirror)) Sweep(mirror, "*.partial", recurse: true);
+
+        void Sweep(string root, string pattern, bool recurse)
+        {
+            // links and junctions are not followed (they lead out of the folder), and a folder the service may not list
+            // is skipped instead of ending the sweep
+            var options = new EnumerationOptions { RecurseSubdirectories = recurse, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+            try
+            {
+                foreach (var stray in Directory.EnumerateFiles(root, pattern, options))
+                    try { if (File.GetLastWriteTimeUtc(stray) < cutoff) File.Delete(stray); }
+                    catch (Exception e) { log.LogDebug(e, "could not remove the partial file {File}", stray); }
+            }
+            catch (Exception e) { log.LogWarning(e, "could not look through {Folder} for partial files", root); }
+        }
     }
 
     private async Task Alert(string error, CancellationToken ct)

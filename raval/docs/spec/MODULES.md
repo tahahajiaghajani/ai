@@ -1007,8 +1007,12 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   the dump twice, in the package and beside it while it is written, and every attachment the database names — told to
   whoever asked for it; the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
   share is measured as itself, never as its path's root), for the health page, the metrics and the alerts too; a run that
-  fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package — and each
-  backup removes partial files a crash left anywhere in the folder a day ago or more), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
+  fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package —; once a
+  run's file is made and its row says so, what follows never fails it (`BackupService.Housekeep`: retention, which keeps
+  the last earlier good dump and export beside the run's own however old, and the sweep, which removes the partial files
+  the server writes — in the folder itself and in `blobs/**` — that a crash left a day ago or more, follows no link or
+  junction, passes over a folder it may not list and never enters another folder there, such as a `raval backup` or
+  upgrade folder; what goes wrong is logged)), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
   encrypted with a passphrase — PBKDF2-HMAC-SHA512 600 000, AES-256-GCM, `MasterKeyEscrow` — taken and tested by a
   system administrator in the browser, never by an API token, the file downloaded and never stored, audited
   `system.key_exported` / `system.key_escrow_verified` / `system.key_escrow_refused`, security officers told

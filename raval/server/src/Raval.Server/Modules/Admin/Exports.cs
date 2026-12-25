@@ -69,26 +69,18 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
         var sw = Stopwatch.StartNew();
         // the package once written: a run that fails after it takes it away with it (a failed row stands for no file)
         var written = false;
+        long size;
+        PackageManifest manifest;
         try
         {
             await backups.EnsureExportRoom(folder, ct);
-            var manifest = await BackupPackage.Write(options, options.Db.Database, options.BlobsDir, path, Kind, ct);
+            manifest = await BackupPackage.Write(options, options.Db.Database, options.BlobsDir, path, Kind, ct);
             written = true;
-            var size = new FileInfo(path).Length;
+            size = new FileInfo(path).Length;
             await db.Exec("""
                 update core.backups set status = 'ok', finished_at = now(), size_bytes = @size, blobs_copied = @count, blobs_bytes = @bytes, duration_ms = @ms
                 where id = @id
                 """, new { id, size, count = manifest.Blobs.Count, bytes = manifest.Blobs.Bytes, ms = (int)sw.ElapsedMilliseconds }, ct);
-            var removed = await backups.Prune(s, folder, ct);
-            await audit.Log(UserContext.System(), "backup.exported", "backup", id.ToString(),
-                new { name, size, blobs = manifest.Blobs.Count, missing = manifest.Blobs.Missing, by, keyId, removed }, ct: ct);
-            if (by is { } person)
-                await Tell(person, "خروجی کامل آماده است", $"فایل {name} ({Size(size)}) آماده است؛ آن را از برگهٔ پشتیبان‌گیری دریافت کنید.", CancellationToken.None);
-            return new JsonObject
-            {
-                ["id"] = id.ToString(), ["file"] = name, ["size"] = size, ["blobs"] = manifest.Blobs.Count, ["missing"] = manifest.Blobs.Missing,
-                ["removed"] = removed, ["ms"] = sw.ElapsedMilliseconds,
-            };
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
@@ -97,7 +89,7 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = @error, duration_ms = @ms where id = @id",
                 new { id, error, ms = (int)sw.ElapsedMilliseconds }, CancellationToken.None);
             await audit.Log(UserContext.System(), "backup.export_failed", "backup", id.ToString(), new { error, by }, ct: CancellationToken.None);
-            if (by is { } person) await Tell(person, "خروجی کامل ساخته نشد", error.Length > 300 ? error[..300] : error, CancellationToken.None);
+            if (by is { } asker) await Tell(asker, "خروجی کامل ساخته نشد", error.Length > 300 ? error[..300] : error, CancellationToken.None);
             throw new BackupFailedException(error, e);
         }
         catch (OperationCanceledException)
@@ -106,6 +98,17 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = 'لغو شد.' where id = @id", new { id }, CancellationToken.None);
             throw;
         }
+        // the package is made and recorded: what follows (retention, the sweep, the audit row) never fails it (BackupService.Housekeep)
+        var ms = sw.ElapsedMilliseconds;
+        var removed = await backups.Housekeep(s, folder, id, ct);
+        await backups.Completed("backup.exported", id, new { name, size, blobs = manifest.Blobs.Count, missing = manifest.Blobs.Missing, by, keyId, removed });
+        if (by is { } person)
+            await Tell(person, "خروجی کامل آماده است", $"فایل {name} ({Size(size)}) آماده است؛ آن را از برگهٔ پشتیبان‌گیری دریافت کنید.", CancellationToken.None);
+        return new JsonObject
+        {
+            ["id"] = id.ToString(), ["file"] = name, ["size"] = size, ["blobs"] = manifest.Blobs.Count, ["missing"] = manifest.Blobs.Missing,
+            ["removed"] = removed, ["ms"] = ms,
+        };
     }
 
     private void Discard(string file)
