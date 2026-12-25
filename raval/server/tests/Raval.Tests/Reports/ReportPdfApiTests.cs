@@ -293,6 +293,74 @@ public class ReportPdfApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
         }
     }
 
+    /// <summary>
+    /// A widget broken for everyone is no refusal: its report deleted, the dashboard's run answers 410 <c>widget_broken</c> and
+    /// its page and its PDF warn of it to whoever views the dashboard; its data's form deleted, they warn whoever may change the
+    /// dashboard (and mend it), while to a reader the data stays as quiet as data they may not read. The quiet note stays for
+    /// a report the viewer may not read.
+    /// </summary>
+    [DbFact]
+    public async Task ADashboardWarnsOfABrokenWidgetAndKeepsQuietOnlyForWhatItsViewerMayNotRead()
+    {
+        var admin = await fx.Client("rpt_admin");
+        var analyst = await fx.Client("rpt_analyst");
+        var key = "broken_" + Guid.NewGuid().ToString("N")[..8];
+        // a form of the loans' workspace, which the Tehran reader reads as the analyst does (no permissions of its own)
+        var form = await Raval.Tests.Forms.FormsKit.Form(admin, S.Workspace, key, """{"components":[{"type":"number","key":"amount","label":"مبلغ"}]}""");
+        await Raval.Tests.Forms.FormsKit.Create(admin, form, new { amount = 5 });
+        Fresh();
+        var count = await SavedReport(analyst, "شمار وام‌های داشبورد شکسته", new { dataset = ReportSeed.Dataset, measures = new[] { new { agg = "count" } } });
+        var deleted = await SavedReport(analyst, "گزارشی که حذف می‌شود", ByBranch());
+        var ofForm = await SavedReport(analyst, "مبلغ فرم حذف‌شدنی", new { dataset = "form:" + key, measures = new[] { new { agg = "sum", field = "amount" } } });
+        var own = await SavedReport(analyst, "یادداشت‌های خصوصی تحلیلگر شکسته", ByBranch());
+        await Db.Exec("""
+            update iam.securables set inherits = false, acl_id = id where id = (select securable_id from rpt.reports where id = @own);
+            insert into iam.role_assignments (id, securable_id, principal_type, principal_id, permission_level_id)
+              select gen_random_uuid(), securable_id, 'user', @analyst, @design from rpt.reports where id = @own;
+            """, new { own = Guid.Parse(own), analyst = S.Analyst, design = BuiltinLevels.Design.Id });
+        Fresh();
+        var layout = new object[]
+        {
+            new { type = "kpi", reportId = count, title = "وام‌ها", span = 6 },
+            new { type = "report", reportId = deleted, title = "بخش گزارش حذف‌شده", span = 6 },
+            new { type = "report", reportId = ofForm, title = "بخش فرم حذف‌شده", span = 6 },
+            new { type = "report", reportId = own, title = "بخش خصوصی", span = 6 },
+        };
+        var d = (await analyst.PostJson("/api/dashboards", new { workspaceId = S.Workspace, title = "داشبورد ابزارک‌های شکسته", layout }))["id"]!.ToString();
+        Assert.Equal(HttpStatusCode.OK, (await analyst.DeleteAsync($"/api/reports/{deleted}")).StatusCode);
+        Assert.True((await admin.DeleteAsync($"/api/forms/{form}")).IsSuccessStatusCode);
+        Fresh();
+
+        const string reportGone = "گزارش این ابزارک حذف شده است";
+        const string dataGone = "دادهٔ گزارش این ابزارک دیگر نیست";
+        const string unavailable = "دادهٔ این ابزارک برای شما در دسترس نیست";
+        static string Answer(JsonNode w) => w["ok"]!.GetValue<bool>() ? "ok" : $"{w["status"]} {w["code"]}";
+
+        // the analyst may change the dashboard: both broken widgets are warnings, in the run and in the PDF
+        var run = (await analyst.PostJson($"/api/dashboards/{d}/run", new { }))["widgets"]!.AsArray();
+        Assert.Equal(["ok", "410 widget_broken", "410 widget_broken", "ok"], run.Select(w => Answer(w!)));
+        Assert.StartsWith(reportGone, run[1]!["error"]!.ToString());
+        Assert.StartsWith(dataGone, run[2]!["error"]!.ToString());
+        var bytes = await Pdf(await analyst.GetAsync($"/api/dashboards/{d}/pdf"));
+        using (var pdf = PdfReader.Open(bytes))
+        {
+            var pages = pdf.GetPages().ToList();
+            Assert.Equal(Warn, ColourOf(pages.Single(p => p.Text.Contains(reportGone)), reportGone));
+            Assert.Equal(Warn, ColourOf(pages.Single(p => p.Text.Contains(dataGone)), dataGone));
+        }
+        Assert.DoesNotContain(unavailable, PdfText.All(bytes));
+
+        // the Tehran reader: the deleted report a warning, the form gone as quiet as the analyst's own report
+        var tehran = await fx.Client("rpt_tehran");
+        run = (await tehran.PostJson($"/api/dashboards/{d}/run", new { }))["widgets"]!.AsArray();
+        Assert.Equal(["ok", "410 widget_broken", "404 not_found", "404 not_found"], run.Select(w => Answer(w!)));
+        var all = PdfText.All(await Pdf(await tehran.GetAsync($"/api/dashboards/{d}/pdf")));
+        Assert.Equal(1, Occurrences(all, reportGone));
+        Assert.Equal(2, Occurrences(all, unavailable));
+        Assert.DoesNotContain(dataGone, all);
+        Assert.True(all.IndexOf("بخش گزارش حذف‌شده", StringComparison.Ordinal) < all.IndexOf(reportGone, StringComparison.Ordinal));
+    }
+
     private const string Ink2 = "#6b7280", Warn = "#b45309";
 
     private static int Occurrences(string text, string part) => (text.Length - text.Replace(part, "").Length) / part.Length;

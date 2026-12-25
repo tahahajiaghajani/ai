@@ -404,6 +404,7 @@ public sealed class ReportsModule : IModule
             var sc = engine.Context(who);
             var (time, filters) = Globals(dash, input);
             var widgets = new List<object>();
+            var mayChange = dp.Has(Perm.ManageReports);
             foreach (var w in dash.Layout.OfType<JsonObject>())
             {
                 var wid = w.Str("id");
@@ -411,8 +412,8 @@ public sealed class ReportsModule : IModule
                 if (!Guid.TryParse(w.Str("reportId"), out var rid)) continue;
                 try
                 {
-                    var (r, _) = await store.ReportFor(who, rid, Perm.ViewReports, ct);
-                    var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
+                    // a report or data the viewer may not read is refused (403, 404); a widget broken for everyone is 410
+                    var (r, ds, scope) = await store.WidgetData(who, sc, rid, mayChange, ct);
                     var warnings = new List<string>();
                     var spec = ReportStore.Apply(r.Query, ds, time, filters, warnings);
                     // drawn as the widget draws it: its own chart, else its report's (a KPI widget as tiles, an infographic's
@@ -424,7 +425,7 @@ public sealed class ReportsModule : IModule
                     var output = Present(ds, spec, result, ReportStore.MayExport(dp, scope));
                     widgets.Add(new { id = wid, ok = true, report = new { r.Id, r.Title, visual = Visuals.ForResult(r.Visual, result) }, output });
                 }
-                catch (ApiException e) { widgets.Add(new { id = wid, ok = false, error = e.Message, status = e.Status }); }
+                catch (ApiException e) { widgets.Add(new { id = wid, ok = false, error = e.Message, status = e.Status, code = e.Code }); }
             }
             return Results.Ok(new { id, widgets, timeRange = time, canExport = dp.Has(Perm.ExportData) });
         }).RequireRateLimiting(HeavyWork.Reports);

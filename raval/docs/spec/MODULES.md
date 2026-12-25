@@ -893,7 +893,10 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   tiles) and its text blocks. A widget that does not run for its viewer is in its place under its own title, as the
   dashboard's page shows it: when they may not read its report or its data (the run answers 403/404 for it, security
   trimming) a quiet «دادهٔ این ابزارک برای شما در دسترس نیست» — in the muted colour on the page and in the PDF, no
-  error colour —, any other failure its error. A **scheduled delivery** sends an Excel file or a PDF of each recipient's own result
+  error colour —, any other failure its error: a widget broken for everyone among them (410 `widget_broken`,
+  `ReportStore.WidgetData`), a warning on the page and in its PDFs — its report deleted, to whoever views the dashboard,
+  or its form deleted, unpublished or not built, to whoever may change the dashboard (to a reader that data stays as
+  quiet as data they may not read). A **scheduled delivery** sends an Excel file or a PDF of each recipient's own result
   (`format` xlsx|pdf on the schedule, xlsx by default; «فایل ارسالی»): the very file that recipient takes from the
   report or dashboard themselves (`ReportStore.DashboardSheets` makes both for a dashboard: its saved filters, its text
   blocks and KPI tiles; a dashboard of text blocks alone is delivered too, one with nothing its recipient may read is

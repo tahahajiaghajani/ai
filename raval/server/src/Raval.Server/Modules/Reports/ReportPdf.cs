@@ -59,7 +59,8 @@ public static class ReportPdf
 
     /// <summary>A dashboard's widget that did not run for its viewer, in its place under its own title on the dashboard (never its
     /// report's, which they may not read): as its page shows it, <see cref="Unavailable"/> when they may not read its report or
-    /// its data (the run answers 403 or 404: security trimming), else its error.</summary>
+    /// its data (the run answers 403 or 404: security trimming), else its error — a widget broken for everyone (410
+    /// <see cref="ReportStore.WidgetBroken"/>: its report deleted) among them.</summary>
     public static ExportSheet NotRunSheet(string? title, ApiException error) => error.Status is 403 or 404
         ? new(title ?? "", new QueryResult(), null, Unavailable, UnavailableChart)
         : new(title ?? "", new QueryResult(), null, error.Message, FailedChart);

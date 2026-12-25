@@ -104,6 +104,32 @@ describe("a dashboard's period", () => {
 });
 
 describe("a widget that does not run", () => {
+  it("is a warning when it is broken for everyone: its report deleted or its form gone", async () => {
+    fakeApi({
+      "GET /dashboards/d1": () => ({
+        ...dashboard(),
+        layout: [
+          { id: "w1", type: "report", reportId: "r1", title: "ریسک‌های باز", span: 12 },
+          { id: "w2", type: "kpi", reportId: "r2", title: "صورتحساب‌های تأییدشده", span: 12 },
+        ],
+      }),
+      "POST /dashboards/d1/run": () => ({
+        id: "d1", widgets: [
+          { id: "w1", ok: false, error: "گزارش این ابزارک حذف شده است؛ گزارش دیگری برایش برگزینید یا آن را از داشبورد بردارید.", status: 410, code: "widget_broken" },
+          { id: "w2", ok: false, error: "دادهٔ گزارش این ابزارک دیگر نیست: فرم آن حذف یا از انتشار خارج شده یا ساخته نشده است.", status: 410, code: "widget_broken" },
+        ],
+      }),
+    });
+    const page = await renderRoutes(routes, "/dashboards/d1");
+    const card = (title: string) =>
+      [...page.div.querySelectorAll<HTMLElement>(".rpt-widget")].find((c) => c.querySelector(".ant-card-head")?.textContent === title);
+    await waitFor(() => !!card("ریسک‌های باز")?.querySelector(".ant-alert") && !!card("صورتحساب‌های تأییدشده")?.querySelector(".ant-alert"), "the warnings");
+    expect(card("ریسک‌های باز")!.querySelector(".ant-alert-warning")!.textContent).toContain("گزارش این ابزارک حذف شده است");
+    expect(card("صورتحساب‌های تأییدشده")!.querySelector(".ant-alert-warning")!.textContent).toContain("فرم آن حذف یا از انتشار خارج شده");
+    expect(page.div.textContent).not.toContain("دادهٔ این ابزارک برای شما در دسترس نیست");
+    await page.unmount();
+  });
+
   it("is a quiet note when the viewer may not read its report or its data; any other error still shows as one", async () => {
     fakeApi({
       "GET /dashboards/d1": () => ({

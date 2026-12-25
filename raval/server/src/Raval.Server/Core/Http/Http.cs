@@ -58,6 +58,8 @@ public class ApiException : Exception
     public static ApiException Forbidden(string message = "دسترسی لازم برای این کار را ندارید.") => new(403, "forbidden", message);
     public static ApiException NotFound(string message = "مورد خواسته‌شده پیدا نشد.") => new(404, "not_found", message);
     public static ApiException Conflict(string message, string code = "conflict") => new(409, code, message);
+    /// <summary>What was asked for is gone for good (a dashboard widget's report deleted): no refusal, so a page says so.</summary>
+    public static ApiException Gone(string message, string code = "gone") => new(410, code, message);
     public static ApiException TooMany(string message, int retryAfterSeconds) =>
         new(429, "too_many", message) { Extra = new { retryAfter = retryAfterSeconds } };
     public static ApiException Unavailable(string message, string code = "unavailable") => new(503, code, message);

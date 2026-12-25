@@ -126,7 +126,8 @@ export function DashboardList({ workspaceId, compact }: { workspaceId?: string; 
 const UNAVAILABLE = "دادهٔ این ابزارک برای شما در دسترس نیست";
 
 /** A widget refused for the viewer (403, or 404: the server answers so for a report or data they may not read) — not an
- * error of the dashboard; anything else that keeps it from running is one. */
+ * error of the dashboard; anything else that keeps it from running is one, a widget broken for everyone among them (410
+ * "widget_broken": its report deleted, or its form gone). */
 const unavailable = (run: WidgetRun) => run.status === 403 || run.status === 404;
 
 /** One widget. Its data leaves the screen (image, print) only as a sheet of the dashboard's Excel file would:

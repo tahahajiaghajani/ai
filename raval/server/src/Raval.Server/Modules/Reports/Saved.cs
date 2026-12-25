@@ -139,7 +139,7 @@ public static class ScheduleCalc
 /// Saved reports and dashboards: securables under their workspace (ManageReports to create/edit, ViewReports to
 /// open), audited changes, and their delivery schedules.
 /// </summary>
-public sealed class ReportStore(Db db, AccessService access, Securables securables, AuditService audit, ReportEngine engine, JobQueue queue)
+public sealed class ReportStore(Db db, AccessService access, Securables securables, AuditService audit, ReportEngine engine, JobQueue queue, Catalog catalog)
 {
     private const string ReportCols = "id, workspace_id, securable_id, title, description, spec, visual, source, prompt, created_by, created_at, updated_at";
     private const string DashboardCols = "id, workspace_id, securable_id, title, description, kind, layout, filters, settings, created_by, created_at, updated_at";
@@ -151,13 +151,45 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         db.One<DashboardRow>($"select {DashboardCols} from rpt.dashboards where id = @id and deleted_at is null", new { id }, ct);
 
     /// <summary>The report if the person may open it (404 otherwise, so ids do not leak existence).</summary>
-    public async Task<(ReportRow Report, Perm Perm)> ReportFor(UserContext who, Guid id, Perm required, CancellationToken ct)
+    public async Task<(ReportRow Report, Perm Perm)> ReportFor(UserContext who, Guid id, Perm required, CancellationToken ct) =>
+        await Checked(who, await Report(id, ct) ?? throw ApiException.NotFound("گزارش پیدا نشد."), required, ct);
+
+    private async Task<(ReportRow Report, Perm Perm)> Checked(UserContext who, ReportRow r, Perm required, CancellationToken ct)
     {
-        var r = await Report(id, ct) ?? throw ApiException.NotFound("گزارش پیدا نشد.");
         var p = await access.Effective(who, r.SecurableId, ct);
         if (!p.Has(Perm.ViewReports) && !p.Has(Perm.ManageReports)) throw ApiException.NotFound("گزارش پیدا نشد.");
         if (!p.Has(required)) throw AccessService.Refusal(r.SecurableId);
         return (r, p);
+    }
+
+    /// <summary>The code of a dashboard widget broken for everyone (<see cref="WidgetData"/>).</summary>
+    public const string WidgetBroken = "widget_broken";
+
+    /// <summary>
+    /// A dashboard widget's report and its data as the person finds them — the dashboard's run, its PDF, its Excel file and the
+    /// files a schedule sends alike. A report they may not read, or whose data they may not read, is not found (404, or 403 for
+    /// a report they may manage but not read: the quiet «دادهٔ این ابزارک برای شما در دسترس نیست», security trimming). A widget
+    /// broken for everyone says so instead (410 <see cref="WidgetBroken"/>, a warning on its page and in its files): its report
+    /// deleted, or — to whoever may change the dashboard (<paramref name="mayChange"/>), who can mend it — its data's form
+    /// deleted, taken out of publication or not built. To anyone else data that is gone stays as unreadable as data they may
+    /// not read: which forms exist is not theirs to learn.
+    /// </summary>
+    public async Task<(ReportRow Report, DatasetDef Dataset, Scope Scope)> WidgetData(UserContext who, ScopeContext sc, Guid reportId, bool mayChange,
+        CancellationToken ct)
+    {
+        var (r, _) = await Checked(who, await Report(reportId, ct)
+            ?? throw ApiException.Gone("گزارش این ابزارک حذف شده است؛ گزارش دیگری برایش برگزینید یا آن را از داشبورد بردارید.", WidgetBroken), Perm.ViewReports, ct);
+        try
+        {
+            var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
+            return (r, ds, scope);
+        }
+        catch (ApiException e) when (e.Status == 404 && mayChange)
+        {
+            if (await catalog.Get(r.Query.Dataset, ct) is null)
+                throw ApiException.Gone("دادهٔ گزارش این ابزارک دیگر نیست: فرم آن حذف یا از انتشار خارج شده یا ساخته نشده است.", WidgetBroken);
+            throw;
+        }
     }
 
     public async Task<(DashboardRow Dashboard, Perm Perm)> DashboardFor(UserContext who, Guid id, Perm required, CancellationToken ct)
@@ -204,7 +236,8 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     /// For its PDF also the text blocks in their places, each widget drawn as the dashboard draws it — its own chart, else its
     /// report's, a KPI widget as tiles, in the colours its report's visual gives —, and in the place of a widget that does not
     /// run for them what its page shows there (<see cref="ReportPdf.NotRunSheet"/>: quietly, when they may not read its report
-    /// or its data). <c>Reports</c> counts the widgets' sheets (a text block is none, nor a widget that did not run).
+    /// or its data; a warning when it is broken, <see cref="WidgetData"/>). <c>Reports</c> counts the widgets' sheets (a text
+    /// block is none, nor a widget that did not run).
     /// </summary>
     public async Task<(List<ExportSheet> Sheets, int Reports)> DashboardSheets(UserContext who, DashboardRow dash, RunInput? input, bool pdf, CancellationToken ct)
     {
@@ -212,6 +245,7 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
         var (time, filters) = DashboardFilters(dash, input);
         var sheets = new List<ExportSheet>();
         var reports = 0;
+        var mayChange = (await access.Effective(who, dash.SecurableId, ct)).Has(Perm.ManageReports);
         foreach (var w in dash.Layout.OfType<JsonObject>())
         {
             if (w.Str("type") == "text")
@@ -222,10 +256,8 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
             if (!Guid.TryParse(w.Str("reportId"), out var rid)) continue;
             try
             {
-                // as the dashboard's run finds it (ReportFor): a report gone, or one the person may not read, is not found
-                var r = await Report(rid, ct) is { } found && (await access.Effective(who, found.SecurableId, ct)).Has(Perm.ViewReports)
-                    ? found : throw ApiException.NotFound("گزارش پیدا نشد.");
-                var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
+                // as the dashboard's run finds it: one the person may not read is not found, one deleted is broken
+                var (r, ds, scope) = await WidgetData(who, sc, rid, mayChange, ct);
                 if (!scope.CanExport) continue;
                 var spec = Apply(r.Query, ds, time, filters, []);
                 // a KPI or an infographic's number is a tile in a PDF, as on the screen
