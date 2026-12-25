@@ -48,6 +48,8 @@ public sealed class ProcessModule : IModule
         services.AddScoped<IBlobAccess, ProcessBlobAccess>();
         services.AddScoped<IBlobAccess, CaseFileAccess>();
         services.AddSingleton<Raval.Core.Forms.ICaseSteps, CaseSteps>();
+        // a person an open step of a case is about changes the permissions of neither the case nor its records
+        services.AddSingleton<Raval.Core.Access.IAclChangeRule, CaseAclRule>();
         services.AddJobHandler<TimerJob>();
         services.AddJobHandler<AsyncContinuationJob>();
         services.AddJobHandler<ServiceTaskJob>();

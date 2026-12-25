@@ -174,6 +174,27 @@ public interface ICaseSteps
             if (await OpenFieldStates(c.Instance, c.Form, ct) is { } states) result[c] = states;
         return result;
     }
+
+    /// <summary>The cases among <paramref name="instances"/> that an open step — of the case, or of a case of its call tree —
+    /// is about the person (<see cref="StepSubject"/>): while it is open they change the case's record outside its steps no
+    /// more than they manage the case. Empty for the system.</summary>
+    Task<IReadOnlySet<Guid>> AboutThem(UserContext who, IReadOnlyCollection<Guid> instances, CancellationToken ct = default);
+}
+
+/// <summary>
+/// A person an open step of a case is about (a manager rule with skipSubject found them: the step decides on them) does not
+/// manage that case while the step is open: not its steps, its actions or its permissions, nor its record outside the steps
+/// — its managers are others until the step is done (docs/spec/MODULES.md, the process module). The refusal they get.
+/// </summary>
+public static class StepSubject
+{
+    /// <summary>The code of the refusal (403).</summary>
+    public const string Code = "step_subject";
+
+    /// <summary>Why a person an open step of a case is about does not manage that case.</summary>
+    public const string ManagedByOthers = "مرحلهٔ بازی از این پرونده دربارهٔ خودِ شماست؛ تا آن مرحله باز است، پرونده را دیگران مدیریت می‌کنند.";
+
+    public static ApiException Refusal() => new(403, Code, ManagedByOthers);
 }
 
 /// <summary>

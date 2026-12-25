@@ -375,13 +375,15 @@ public sealed class MyWork(Db db, FormStore forms, FormSchemas schemas, RecordSe
     {
         var hints = new Dictionary<Guid, JsonObject?>();
         var decide = new List<(WorkRow Row, FormRow Form, ParsedSchema Schema, ParsedSchema Current, Perm Perms)>();
+        // the cases an open step of which is about the person: their records change by the case's managers (RecordSecurity.AboutThem)
+        var about = await security.CasesAboutThem(who, rows.Where(r => r.Editable && r.ProcessInstanceId is not null).Select(r => r.ProcessInstanceId!.Value).ToList(), ct);
         foreach (var row in rows)
         {
             if (!row.Editable) continue;
             var (form, current) = byId[row.FormId];
             var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
             // a record of a process case changes from the kartable, unless the person designs the list (RecordStore.Save)
-            if (row.ProcessInstanceId is not null && !perms.Has(Perm.ManageLists)) continue;
+            if (row.ProcessInstanceId is { } instance && (!perms.Has(Perm.ManageLists) || about.Contains(instance))) continue;
             // none of the form's versions has a «مسئول» field (FormSchemas.ResponsibleKeys), or not this one: the owner
             if (!named.Schemas.TryGetValue((form.Id, row.FormVersion), out var schema) || Responsible(schema, current).Count == 0)
             {

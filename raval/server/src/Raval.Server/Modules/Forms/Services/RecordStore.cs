@@ -247,6 +247,8 @@ public sealed partial class RecordStore(
                     throw ApiException.Forbidden("اجازهٔ ویرایش این رکورد را ندارید.");
                 if (existing.ProcessInstanceId is not null && !perms.Has(Perm.ManageLists))
                     throw ApiException.Forbidden("این رکورد به یک پرونده متصل است و از کارتابل ویرایش می‌شود.");
+                // … and never by a person an open step of its case is about: its managers are others (StepSubject)
+                if (await security.AboutThem(who, existing, ct)) throw StepSubject.Refusal();
             }
         }
 
@@ -914,6 +916,7 @@ public sealed partial class RecordStore(
         if (!await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct)) throw ApiException.Forbidden("اجازهٔ حذف این رکورد را ندارید.");
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         if (row.ProcessInstanceId is not null && !perms.Has(Perm.ManageLists)) throw ApiException.Forbidden("این رکورد به یک پرونده متصل است و حذف نمی‌شود.");
+        if (await security.AboutThem(who, row, ct)) throw StepSubject.Refusal();
         return await db.Tx(async (c, tx) =>
         {
             await forms.RequireWritable(form, tx, ct);
@@ -941,6 +944,8 @@ public sealed partial class RecordStore(
         if (row.DeletedAt is null) return;
         var current = (await forms.Current(form, ct)).Parsed;
         if (!await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct)) throw ApiException.NotFound("رکورد پیدا نشد.");
+        // the record of a case an open step of which is about the person is restored by the case's managers (StepSubject)
+        if (await security.AboutThem(who, row, ct)) throw StepSubject.Refusal();
         await db.Tx(async (c, tx) =>
         {
             await forms.RequireWritable(form, tx, ct);
@@ -976,9 +981,12 @@ public sealed partial class RecordStore(
         // a record of an archived workspace is read-only until the workspace is restored (FormStore.RequireWritable)
         var frozen = form.WorkspaceArchivedAt is not null;
         var manage = perms.Has(Perm.ManageLists);
+        // the record of a case an open step of which is about the person: its managers change it, and its permissions (StepSubject)
+        var about = await security.AboutThem(who, row, ct);
         // EditItems on this record, and on a process case's record ManageLists as well (edited from the kartable)
         var canEdit = !frozen && await security.CanEdit(who, form, current, row, ct: ct);
-        var canDelete = !frozen && !deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct) && (row.ProcessInstanceId is null || manage);
+        var canDelete = !frozen && !deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct)
+                        && (row.ProcessInstanceId is null || manage && !about);
         var mine = who.User is { } u && row.OwnerId == u.Id;
         var staff = await security.CanReadInternal(who, form, current, recordId, ct: ct);
         // Comment on this record (its row filters applied), or owning it
@@ -1003,19 +1011,22 @@ public sealed partial class RecordStore(
             ["upgrade"] = await UpgradeInfo(who, form, row, schema, canEdit, ct),
             // the form's workflow: statuses, the record's status and the transitions this person may take now
             ["workflow"] = await RecordWorkflow.Describe(db, access, who, current, schema, row, canEdit, fieldAccess, step, validator, ct),
+            // why the person changes neither the record nor its permissions while a step of its case about them is open (to
+            // one who would: a reader is told nothing about the case's steps)
+            ["managedByOthers"] = about && (manage || perms.Has(Perm.ShareItems) || perms.Has(Perm.ManagePermissions)) ? StepSubject.ManagedByOthers : null,
             ["permissions"] = new JsonObject
             {
                 ["edit"] = canEdit,
                 ["delete"] = canDelete,
-                ["restore"] = !frozen && deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct),
+                ["restore"] = !frozen && deleted && !about && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct),
                 ["comment"] = comment,
                 // reads (and, with comment, writes) internal comments: reads the record through its permissions
                 ["internalComments"] = staff,
                 // attaches files to the record (its «پیوست‌ها» tab): what a comment needs, or editing it (edit above)
                 ["attach"] = attach,
                 ["history"] = perms.Has(Perm.ViewVersions) || mine,
-                ["share"] = perms.Has(Perm.ShareItems) || perms.Has(Perm.ManagePermissions),
-                ["managePermissions"] = perms.Has(Perm.ManagePermissions),
+                ["share"] = !about && (perms.Has(Perm.ShareItems) || perms.Has(Perm.ManagePermissions)),
+                ["managePermissions"] = !about && perms.Has(Perm.ManagePermissions),
                 ["export"] = perms.Has(Perm.ExportData),
                 ["viewSensitive"] = canSensitive,
                 ["design"] = manage,

@@ -175,7 +175,7 @@ export function RecordPage() {
                 </PrintMenu>
               )}
               {(p.share || p.managePermissions) && !deleted && <PermissionsButton item="record" onClick={openPermissions} />}
-              {!p.managePermissions && !deleted && <RequestAccessButton securableId={r.securableId ?? v.form.securableId} compact />}
+              {!p.managePermissions && !deleted && !v.managedByOthers && <RequestAccessButton securableId={r.securableId ?? v.form.securableId} compact />}
               {p.delete && (
                 <Popconfirm title="این رکورد حذف شود؟ (از سطل بازیافت برمی‌گردد)" onConfirm={async () => {
                   try { await api.del(`/forms/${id}/records/${rid}`); message.success("حذف شد."); refresh(); } catch (e) { message.error(errorMessage(e)); }
@@ -188,6 +188,7 @@ export function RecordPage() {
           )}
         </>}
       />
+      {v.managedByOthers && !deleted && <Alert type="info" showIcon style={{ marginBottom: 12 }} title={v.managedByOthers} />}
       <UpgradeNotice formId={id!} view={v} editing={editing} target={t} onMoved={refresh} onEditCurrent={() => { t.editOnCurrent(); setEditing(true); }} />
       <Tabs
         activeKey={tab}

@@ -63,8 +63,8 @@ public sealed partial class ProcessEngine
             : $"«{name}» در این کمیته رأی دیگری دارد و رأی این عضو به او سپرده نمی‌شود؛ هر نفر یک رأی دارد.");
     }
 
-    /// <summary>The code of the refusal to hand a step to a person it is about (403).</summary>
-    public const string SubjectRefused = "step_subject";
+    /// <summary>The code of the refusal to hand a step to a person it is about (403), and to let them manage its case.</summary>
+    public const string SubjectRefused = StepSubject.Code;
 
     /// <summary>A step is never handed — forwarded, delegated, reassigned — to a person it is about (<see cref="TaskRow.Subjects"/>:
     /// a manager rule with <c>skipSubject</c> found them).</summary>
@@ -76,19 +76,42 @@ public sealed partial class ProcessEngine
     internal static string SubjectMessage(string name) => $"این مرحله دربارهٔ «{name}» است و به خودِ او سپرده نمی‌شود.";
 
     /// <summary>Why a person an open step of a case is about does not manage that case (<see cref="SubjectRefused"/>).</summary>
-    public const string ManagedByOthers = "مرحلهٔ بازی از این پرونده دربارهٔ خودِ شماست؛ تا آن مرحله باز است، پرونده را دیگران مدیریت می‌کنند.";
+    public const string ManagedByOthers = StepSubject.ManagedByOthers;
 
     /// <summary>
     /// Whether an open step of the case — or of a case of its call tree — is about the person (<see cref="TaskRow.Subjects"/>).
     /// They manage that case no more than they hold the step: as one of its managers they would forward, copy or reassign the
-    /// step about them, or cancel, suspend, migrate the case or change its variables — so the case's managers are others
-    /// until the step is done (<see cref="ManagesCase"/>, <c>ProcessQueries.InstanceRights</c>).
+    /// step about them, cancel, suspend, migrate the case, change its variables or its permissions, deliver it a message or a
+    /// signal, or change its record outside the steps — so the case's managers are others until the step is done
+    /// (<see cref="ManagesCase"/>, <c>ProcessQueries.InstanceRights</c>, <see cref="StepSubject"/>).
     /// </summary>
-    public async Task<bool> AboutThem(UserContext who, InstanceRow i, CancellationToken ct) =>
-        who.User is { } u && await db.Scalar<bool>("""
+    public Task<bool> AboutThem(UserContext who, InstanceRow i, CancellationToken ct) => AboutThem(db, who, i, ct);
+
+    /// <inheritdoc cref="AboutThem(UserContext, InstanceRow, CancellationToken)"/>
+    internal static async Task<bool> AboutThem(Db db, UserContext who, InstanceRow i, CancellationToken ct) =>
+        !who.IsSystem && who.User is { } u && await db.Scalar<bool>("""
             select exists(select 1 from bpm.tasks t join bpm.instances x on x.id = t.instance_id
                           where (x.root_instance_id = @root or x.id = @root) and t.status in ('open', 'waiting') and @me = any(t.subjects))
             """, new { root = i.RootInstanceId ?? i.Id, me = u.Id }, ct);
+
+    /// <summary>The roots of the call trees in which an open step is about <c>@me</c> (read from the open steps, of which there
+    /// are far fewer than cases).</summary>
+    internal const string RootsAboutMe = """
+        select distinct coalesce(x.root_instance_id, x.id) as root
+        from bpm.tasks t join bpm.instances x on x.id = t.instance_id
+        where t.status in ('open', 'waiting') and @me = any(t.subjects)
+        """;
+
+    /// <summary>The cases among <paramref name="instances"/> an open step of which — or of a case of its call tree — is about the
+    /// person (<see cref="AboutThem(UserContext, InstanceRow, CancellationToken)"/> for many cases in one read); none for the system.</summary>
+    internal static async Task<IReadOnlySet<Guid>> AboutThem(Db db, UserContext who, IReadOnlyCollection<Guid> instances, CancellationToken ct)
+    {
+        if (who.IsSystem || who.User is not { } u || instances.Count == 0) return new HashSet<Guid>();
+        return (await db.Query<Guid>($"""
+            with roots as materialized ({RootsAboutMe})
+            select i.id from bpm.instances i join roots r on r.root = coalesce(i.root_instance_id, i.id) where i.id = any(@ids)
+            """, new { me = u.Id, ids = instances.Distinct().ToArray() }, ct)).ToHashSet();
+    }
 
     /// <summary>ManageInstances on the case, refused (<see cref="SubjectRefused"/>) to a person an open step of it is about
     /// (<see cref="AboutThem"/>).</summary>

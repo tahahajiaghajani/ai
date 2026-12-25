@@ -88,4 +88,19 @@ describe("the record page of a case's record", () => {
     expect(tags).toContainEqual({ text: "RK-1405-0005", ltr: true });
     expect(tags.map((t) => t.text)).toContain("متصل به پرونده");
   }, 30_000);
+
+  // a person an open step of the case is about changes its record outside the steps no more than they manage the case: the
+  // page says why, and offers neither an edit nor a request for permissions they could not use until the step is done
+  it("says why the person the case's open step is about does not change it", async () => {
+    const why = "مرحلهٔ بازی از این پرونده دربارهٔ خودِ شماست؛ تا آن مرحله باز است، پرونده را دیگران مدیریت می‌کنند.";
+    const v = view("submitted", null);
+    fakeApi({ [`GET ${R}`]: () => ({ ...v, record: { ...v.record, processInstanceId: "i1" }, managedByOthers: why }) });
+    const page = await renderRoutes([{ path: "/forms/:id/records/:rid", element: <RecordPage /> }], R);
+    await waitFor(() => !!page.div.querySelector(".ant-alert-info"), "the notice");
+    expect(page.div.querySelector(".ant-alert-info")!.textContent).toContain(why);
+    const head = page.div.querySelector(".raval-page-header")!;
+    expect([...head.querySelectorAll("button")].map((b) => b.textContent?.trim())).not.toContain("ویرایش");
+    expect(head.querySelector('button[aria-label="درخواست دسترسی"]')).toBeNull();
+    await page.unmount();
+  }, 30_000);
 });

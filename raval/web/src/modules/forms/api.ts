@@ -122,6 +122,9 @@ export interface RecordView {
   upgrade?: UpgradeInfo | null;
   /** the form's workflow: the record's status and the transitions the person may take now (null: the form has none) */
   workflow?: RecordWorkflowInfo | null;
+  /** a case's record: why the person, who would change it outside the case's steps, does not (an open step of the case is
+   *  about them; its managers are others until the step is done) */
+  managedByOthers?: string | null;
 }
 
 export interface FieldInfo {

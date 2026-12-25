@@ -45,13 +45,16 @@ public sealed class CoreModule : IModule
         g.MapGet("/{id:guid}/permissions", async (Guid id, UserContext who, AccessService access, Securables securables, Db db, CancellationToken ct) =>
         {
             var mine = await access.Effective(who, id, ct);
-            var canManage = Securables.CanManageAcl(mine, id);
             var s = await access.Securable(id, ct) ?? throw ApiException.NotFound();
+            // a module's rule may keep the person from changing these permissions now (a person an open step of a case is
+            // about, for that case: IAclChangeRule): they manage and share nothing here, and the page says why
+            var ruled = Securables.CanManageAcl(mine, id) || mine.Has(Perm.ShareItems) ? await securables.ChangeRefusal(who, s, ct) : null;
+            var canManage = ruled is null && Securables.CanManageAcl(mine, id);
             // a holder of «share» on an item (SharePoint «Share»): shares within their own rights under the sharing
             // policy, and sees and takes back the shares they made there (the item's own ACL), nothing else of the ACL
-            var sharer = !canManage && mine.Has(Perm.ShareItems) && Securables.ItemTypes.Contains(s.Type);
-            if (!mine.Has(Perm.BrowseStructure) && !canManage && !sharer) throw ApiException.Forbidden();
-            var refusal = sharer ? await securables.SharingRefusal(who, s, ct) : null;
+            var sharer = ruled is null && !canManage && mine.Has(Perm.ShareItems) && Securables.ItemTypes.Contains(s.Type);
+            if (!mine.Has(Perm.BrowseStructure) && !canManage && !sharer) throw ruled ?? ApiException.Forbidden();
+            var refusal = sharer ? await securables.SharingRefusal(who, s, ct) : ruled?.Message;
             return Results.Ok(new
             {
                 securable = new { s.Id, s.Type, s.Title, s.Inherits, s.AclId, s.ParentId, s.Sensitivity },

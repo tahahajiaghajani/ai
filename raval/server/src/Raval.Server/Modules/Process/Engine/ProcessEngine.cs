@@ -484,18 +484,23 @@ public sealed partial class ProcessEngine(
     // ====================================================================================== messages & signals
     public sealed record MessageResult(string Status, Guid? InstanceId);
 
-    /// <summary>Delivers a message to one waiting subscription (by name and correlation key) or starts a process with a matching message start event.</summary>
+    /// <summary>Delivers a message to one waiting subscription (by name and correlation key) or starts a process with a matching message start event.
+    /// A case an open step of which is about the person is not theirs to deliver to (<see cref="AboutThem(UserContext, InstanceRow, CancellationToken)"/>):
+    /// when such a case was all that waited for the message, they are refused with why (<see cref="SubjectRefused"/>) and no process starts with it.</summary>
     public async Task<MessageResult> CorrelateMessage(UserContext who, string name, string? correlationKey, JsonObject? vars, string? businessKey, CancellationToken ct)
     {
-        var subs = await db.Query<(Guid Id, Guid InstanceId, Guid TokenId, string NodeId, Guid ProcessId, Guid SecurableId)>("""
+        var subs = (await db.Query<(Guid Id, Guid InstanceId, Guid TokenId, string NodeId, Guid ProcessId, Guid SecurableId)>("""
             select s.id, s.instance_id, s.token_id, s.node_id, i.process_id, coalesce(i.securable_id, p.securable_id)
             from bpm.subscriptions s join bpm.instances i on i.id = s.instance_id join bpm.processes p on p.id = i.process_id
             where s.kind = 'message' and s.name = @name and s.correlation_key is not distinct from @correlationKey and i.status = 'active'
             order by s.created_at, s.id limit 20
-            """, new { name, correlationKey }, ct);
+            """, new { name, correlationKey }, ct)).ToList();
+        var about = await AboutThem(db, who, subs.Select(s => s.InstanceId).ToList(), ct);
+        var aboutThem = false;
         foreach (var s in subs)
         {
             if (!who.IsSystem && !await access.Has(who, s.SecurableId, Perm.ManageInstances, ct)) continue;
+            if (about.Contains(s.InstanceId)) { aboutThem = true; continue; }
             var delivered = await InRun(who, s.InstanceId, async run =>
             {
                 if (!await run.C.ExecuteScalarAsync<bool>(run.Tx.Cmd("select exists(select 1 from bpm.subscriptions where id = @id)", new { id = s.Id }, ct))) return false;
@@ -506,6 +511,8 @@ public sealed partial class ProcessEngine(
             }, ct);
             if (delivered) return new MessageResult("delivered", s.InstanceId);
         }
+        // the message was for their own case: it starts nothing else in its place
+        if (aboutThem) throw new ApiException(403, SubjectRefused, ManagedByOthers);
         foreach (var (p, nodeId) in await EventStarts("message", name, ct))
         {
             if (!who.IsSystem && !await access.Has(who, p.SecurableId, Perm.StartProcess, ct)) continue;
@@ -516,8 +523,15 @@ public sealed partial class ProcessEngine(
         return new MessageResult("none", null);
     }
 
-    /// <summary>Broadcasts a signal to every waiting subscription and starts processes with a matching signal start event.</summary>
-    public async Task<int> BroadcastSignal(UserContext who, string name, JsonObject? vars, CancellationToken ct) => (await Signal(who, name, vars, null, ct)).Count;
+    /// <summary>Broadcasts a signal to every waiting subscription and starts processes with a matching signal start event. The
+    /// cases an open step of which is about the person do not hear it from them (<see cref="AboutThem(UserContext, InstanceRow, CancellationToken)"/>);
+    /// when they were all it would reach, the person is refused with why (<see cref="SubjectRefused"/>).</summary>
+    public async Task<int> BroadcastSignal(UserContext who, string name, JsonObject? vars, CancellationToken ct)
+    {
+        var (count, _, aboutThem) = await Signal(who, name, vars, null, ct);
+        if (count == 0 && aboutThem) throw new ApiException(403, SubjectRefused, ManagedByOthers);
+        return count;
+    }
 
     /// <summary>
     /// The job of a signal a process threw: each process with a matching signal start starts on its own — its start is
@@ -527,13 +541,16 @@ public sealed partial class ProcessEngine(
     /// </summary>
     public async Task<JobOutcome> SignalJob(Guid jobId, JsonObject payload, CancellationToken ct)
     {
-        var (n, failed) = await Signal(UserContext.System(), payload["name"].S() ?? "", payload["variables"] as JsonObject, (jobId, payload), ct);
+        var (n, failed, _) = await Signal(UserContext.System(), payload["name"].S() ?? "", payload["variables"] as JsonObject, (jobId, payload), ct);
         return failed.Count == 0
             ? JobOutcome.Done(new JsonObject { ["delivered"] = n })
             : JobOutcome.Retry($"این فرایندها با سیگنال آغاز نشدند: {string.Join("؛ ", failed)}");
     }
 
-    private async Task<(int Count, List<string> Failed)> Signal(UserContext who, string name, JsonObject? vars, (Guid Id, JsonObject Payload)? job, CancellationToken ct)
+    /// <returns>How many subscriptions heard the signal and processes started with it, the processes that did not start (a
+    /// job's), and whether a case the person may manage was passed over because an open step of it is about them.</returns>
+    private async Task<(int Count, List<string> Failed, bool AboutThem)> Signal(UserContext who, string name, JsonObject? vars, (Guid Id, JsonObject Payload)? job,
+        CancellationToken ct)
     {
         var subs = (await db.Query<(Guid Id, Guid InstanceId, Guid TokenId, string NodeId, Guid SecurableId)>("""
             select s.id, s.instance_id, s.token_id, s.node_id, coalesce(i.securable_id, p.securable_id)
@@ -541,9 +558,13 @@ public sealed partial class ProcessEngine(
             where s.kind = 'signal' and s.name = @name and i.status = 'active' order by s.created_at, s.id limit 5000
             """, new { name }, ct)).ToList();
         var count = 0;
+        var about = await AboutThem(db, who, subs.Select(s => s.InstanceId).ToList(), ct);
+        var aboutThem = false;
         foreach (var g in subs.GroupBy(s => s.InstanceId))
         {
             if (!who.IsSystem && !await access.Has(who, g.First().SecurableId, Perm.ManageInstances, ct)) continue;
+            // a case an open step of which is about the person: its managers are others (ManagedByOthers)
+            if (about.Contains(g.Key)) { aboutThem = true; continue; }
             count += await InRun(who, g.Key, async run =>
             {
                 var inst = await run.Load(g.Key);
@@ -579,7 +600,7 @@ public sealed partial class ProcessEngine(
                 failed.Add($"«{p.Name}»: {e.Message}");
             }
         }
-        return (count, failed);
+        return (count, failed, aboutThem);
     }
 
     /// <summary>Published processes whose current version starts with a message/signal of that name (none of an archived

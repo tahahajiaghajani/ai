@@ -426,8 +426,16 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   person — by default the manager of the holder, or of the initiator while the step waits in a queue — reaches nobody,
   never their deputy). Nor do they manage a case while a step about them is open in it (or in a case of its call
   tree): holding ManageInstances on it (a team's full control) they forward, copy or reassign none of its steps, nor
-  cancel, suspend, resume, retry, migrate it or change its variables (`step_subject`, «مرحلهٔ بازی از این پرونده دربارهٔ
-  خودِ شماست…»; the task and case pages offer none of it); its other managers do, and once the step is done they manage
+  cancel, suspend, resume, retry, migrate it or change its variables, nor deliver it a message (refused when their case
+  was all that waited for it, and nothing starts in its place) or a signal (it passes their case over; refused when their
+  case was all it would reach); holding ManagePermissions or «share» they change no permissions of the case or of its
+  record — no grant or share, none taken back, inheritance neither broken nor restored, no classification (Core's
+  `IAclChangeRule`, which the process module's `CaseAclRule` fills: an access request they approve too); holding
+  ManageLists they change the case's record outside its steps no more — no edit, board move or bulk change, new
+  owner, delete or restore (the forms module asks `ICaseSteps.AboutThem`). Each is refused with `step_subject`
+  («مرحلهٔ بازی از این پرونده دربارهٔ خودِ شماست…», `StepSubject` in Core); the task, case and record pages and the
+  permissions panel offer none of it and say why (`managedByOthers`, `rights.subject`), and «خطاها» marks the case's
+  incidents `subject` and does not offer them. Its other managers do all of it, and once the step is done they manage
   the case again. A CC to them is not refused: it shows the step, never acts on it. The linter refuses the option on
   other rules and a variable name that is none. Expression or variable naming **people,
   groups, units or roles** (an id, a username, `group:نام`, `unit:کد`, `role:کد` or `role:کد@کد-واحد`, a picker's

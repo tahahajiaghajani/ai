@@ -105,11 +105,13 @@ export function InstancePage() {
             {d.rights.view && <Button onClick={() => setDialog("comment")}>نوشتن نظر</Button>}
             <Tooltip title="نسخهٔ چاپی پرونده"><Button icon={<PrinterOutlined />} aria-label="نسخهٔ چاپی پرونده" onClick={() => nav(`/instances/${i.id}/print`)} /></Tooltip>
             {adminItems.length > 0 && <Dropdown menu={{ items: adminItems }}><Button icon={<MoreOutlined />} loading={busy}>مدیریت</Button></Dropdown>}
-            {/* the case's own permissions, or its process's */}
-            {!d.rights.managePermissions && <RequestAccessButton securableId={i.securableId ?? i.process.securableId} compact />}
+            {/* the case's own permissions, or its process's (not while a step of the case about them is open: they would
+                get nothing to use until it is done) */}
+            {!d.rights.managePermissions && !d.rights.subject && <RequestAccessButton securableId={i.securableId ?? i.process.securableId} compact />}
           </>
         }
       />
+      {d.managedByOthers && <Alert type="info" showIcon style={{ marginBottom: 12 }} title={d.managedByOthers} />}
       {i.status === "suspended" && <Alert type="warning" showIcon style={{ marginBottom: 12 }} title={<>این پرونده از <DateText value={i.suspendedAt} /> معلق است؛ کارها و زمان‌سنج‌ها متوقف‌اند.</>} />}
       {openIncidents.length > 0 && d.rights.monitor && (
         <Alert type="error" showIcon style={{ marginBottom: 12 }} title={`${faNum(openIncidents.length)} خطای حل‌نشده در این پرونده هست.`} description={openIncidents[0].error} />
