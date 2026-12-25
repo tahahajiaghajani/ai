@@ -146,7 +146,9 @@ export function RecordPage() {
         title={<Space wrap><WithCode text={title} code={r.number} />{r.number && r.title && <Tag className="ltr">{r.number}</Tag>}</Space>}
         subtitle={<Space size={4} wrap>
           <a onClick={() => nav(`/forms/${id}/records`)}>{v.form.title}</a>
-          <Tag color={isDraft ? "default" : "blue"}>{STATUS_LABELS[r.status]}</Tag>
+          {/* a submitted record of a form with a workflow is where its workflow says (the help desk's «حل‌شده», not
+              «ثبت‌شده» beside it); a draft or an archived one says so too */}
+          {!(v.workflow?.status && r.status === "submitted") && <Tag color={isDraft ? "default" : "blue"}>{STATUS_LABELS[r.status]}</Tag>}
           {v.workflow && <StatusTag workflow={v.workflow} />}
           {deleted && <Tag color="red">حذف‌شده</Tag>}
           {r.uniquePermissions && <Tag icon={<LockOutlined />}>دسترسی اختصاصی</Tag>}

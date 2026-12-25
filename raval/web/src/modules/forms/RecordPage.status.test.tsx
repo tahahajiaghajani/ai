@@ -1,0 +1,75 @@
+// The record page's header says where a record is once: a submitted record of a form with a workflow by its workflow
+// status alone (the demo's help desk read «ثبت‌شده» beside «حل‌شده»), a draft as a draft, a record of a form without a
+// workflow as submitted. Run: npx vitest run src/modules/forms/RecordPage.status
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fakeApi, renderRoutes, waitFor } from "@/modules/process/testing";
+import type { RecordView } from "./api";
+import { RecordPage } from "./RecordPage";
+
+vi.mock("@/app/modules", () => ({ allRecordPanels: () => [] }));
+vi.mock("@/app/live", () => ({ useLiveEvent: () => {} }));
+vi.mock("@/app/auth", () => ({ useAuth: () => ({ me: { user: { id: "u1" } }, can: () => true, canAny: () => true }) }));
+vi.mock("@/components/PermissionsPanel", () => ({ PermissionsPanel: () => null }));
+vi.mock("./FillPage", () => ({ ExtractModal: () => null }));
+vi.mock("./collab", () => ({
+  ActivityStream: () => null, AttachmentsPanel: () => null, LinksPanel: () => null, WatchButton: () => null,
+  collabKeys: { watchers: (r: string) => ["record-watchers", r], attachments: (r: string) => ["record-attachments", r] },
+}));
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  document.body.innerHTML = "";
+});
+
+const R = "/forms/f1/records/r1";
+const SCHEMA = {
+  components: [
+    { type: "text", key: "subject", label: "موضوع" },
+    { type: "select", key: "status", label: "وضعیت", options: [{ value: "registered", label: "ثبت‌شده" }, { value: "resolved", label: "حل‌شده" }] },
+  ],
+};
+const WORKFLOW = {
+  field: "status", status: "resolved", transitions: [],
+  statuses: [{ value: "registered", label: "ثبت‌شده", category: "todo" as const, color: "blue" }, { value: "resolved", label: "حل‌شده", category: "done" as const, color: "green" }],
+};
+
+const view = (status: RecordView["record"]["status"], workflow: RecordView["workflow"]): RecordView => ({
+  record: {
+    id: "r1", formId: "f1", formVersion: 1, number: "IT1405-0006", title: "چاپگر طبقهٔ سوم", status, version: 2,
+    data: { subject: "چاپگر طبقهٔ سوم", status: "resolved" }, createdAt: "2026-12-25T04:00:00Z", updatedAt: "2026-12-25T05:00:00Z", uniquePermissions: false,
+  },
+  form: { id: "f1", key: "helpdesk", title: "درخواست پشتیبانی فناوری اطلاعات", kind: "list", securableId: "s1", currentVersion: 1 },
+  schema: SCHEMA as any,
+  masked: [],
+  fieldAccess: {},
+  permissions: { edit: false, delete: false, restore: false, comment: true, history: false, share: false, managePermissions: false, export: false, viewSensitive: false, design: false },
+  workflow,
+});
+
+async function headerTags(v: RecordView) {
+  fakeApi({ [`GET ${R}`]: () => v });
+  const page = await renderRoutes([{ path: "/forms/:id/records/:rid", element: <RecordPage /> }], R);
+  await waitFor(() => !!page.div.querySelector(".raval-page-header h4")?.textContent?.includes("چاپگر طبقهٔ سوم"), "the record");
+  const tags = [...page.div.querySelectorAll(".raval-page-header .ant-tag")].map((t) => t.textContent?.trim());
+  await page.unmount();
+  return tags;
+}
+
+describe("the record page's status", () => {
+  it("of a submitted record of a form with a workflow is its workflow status alone", async () => {
+    const tags = await headerTags(view("submitted", WORKFLOW));
+    expect(tags).toContain("حل‌شده");
+    expect(tags).not.toContain("ثبت‌شده");
+  }, 30_000);
+
+  it("of a draft says it is a draft, beside its workflow status", async () => {
+    const tags = await headerTags(view("draft", WORKFLOW));
+    expect(tags).toContain("پیش‌نویس");
+    expect(tags).toContain("حل‌شده");
+  }, 30_000);
+
+  it("of a form without a workflow says it is submitted", async () => {
+    const tags = await headerTags(view("submitted", null));
+    expect(tags).toContain("ثبت‌شده");
+  }, 30_000);
+});
