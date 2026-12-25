@@ -7,7 +7,7 @@ using PdfReader = UglyToad.PdfPig.PdfDocument;
 namespace Raval.Tests.Infrastructure;
 
 /// <summary>What a reader of a PDF the server made finds in it (PdfPig): its text as typed, the lines a label is on, the shapes
-/// of a colour.</summary>
+/// and the text of a colour.</summary>
 internal static class PdfText
 {
     /// <summary>A file's bytes are a PDF.</summary>
@@ -65,6 +65,14 @@ internal static class PdfText
         double Part(int at) => int.Parse(hex.AsSpan(at, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture) / 255.0;
         var (r, g, b) = (Part(1), Part(3), Part(5));
         return page.Paths.Count(p => p.IsStroked && p.StrokeColor is { } c && Near(c.ToRGBValues(), (r, g, b)));
+    }
+
+    /// <summary>The text the page writes in a colour, its letters in the order they are written.</summary>
+    public static string Written(Page page, string hex)
+    {
+        double Part(int at) => int.Parse(hex.AsSpan(at, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture) / 255.0;
+        var (r, g, b) = (Part(1), Part(3), Part(5));
+        return string.Concat(page.Letters.Where(l => l.Color is { } c && Near(c.ToRGBValues(), (r, g, b))).Select(l => l.Value));
     }
 
     private static bool Near((double R, double G, double B) a, (double R, double G, double B) b) =>

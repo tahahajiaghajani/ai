@@ -9,9 +9,11 @@ namespace Raval.Modules.Reports;
 /// its goal — a target and the red line beyond it (green when the target is met, amber between, red beyond the red line;
 /// higher or lower being better), the gauge's scale, and table cell rules (above or below a value → a status colour); and
 /// per measure column of a bar, line or area chart its series (<c>series</c>: bars or a line, the right — main — or left
-/// value axis, or hidden; the web keeps one unit per axis). Kept as written only where it is one of these; anything else is
-/// dropped, and a goal that contradicts itself is refused. A visual is of its spec's measures: when they change, what it keeps
-/// per measure column follows its measure (<see cref="Realign"/>).
+/// value axis, or hidden; the web keeps one unit per axis); and the colours of what its chart draws (<see cref="ChartColors"/>):
+/// per measure column its series' (<c>colors</c>), per value of a grouping its series', bar's, slice's or stage's
+/// (<c>categoryColors</c>), each a token of <see cref="ChartPalette"/>. Kept as written only where it is one of these;
+/// anything else is dropped, and a goal that contradicts itself or a colour that is no token is refused. A visual is of its
+/// spec's measures: when they change, what it keeps per measure column follows its measure (<see cref="Realign"/>).
 /// </summary>
 public static partial class Visuals
 {
@@ -22,6 +24,8 @@ public static partial class Visuals
     private static readonly string[] Marks = ["bar", "line"];
     private static readonly string[] Axes = ["right", "left"];
     public const int MaxRules = 10;
+    /// <summary>The most values a visual colours, and the longest value it names.</summary>
+    public const int MaxValueColors = 100, MaxValueLength = 200;
 
     public static JsonObject Clean(JsonNode? visual)
     {
@@ -59,14 +63,63 @@ public static partial class Visuals
             }
             if (clean.Count > 0) o["series"] = clean;
         }
+        CleanColors(v, o);
         return o;
     }
 
+    /// <summary>The visual's colours: per measure column (<c>colors</c>) and per value of a grouping (<c>categoryColors</c>),
+    /// each a token of the chart palette (none, or null, is the default). A typed colour or another word is refused, as are
+    /// more values or a longer one than a visual colours.</summary>
+    private static void CleanColors(JsonObject v, JsonObject o)
+    {
+        var errors = new Dictionary<string, string[]>();
+        string? Token(string at, JsonNode node)
+        {
+            if (node is JsonValue value && value.TryGetValue<string>(out var name))
+            {
+                if (ChartPalette.Known(name)) return name;
+                errors[at] = [$"رنگ «{(name.Length > 40 ? name[..40] + "…" : name)}» از رنگ‌های نمودار نیست؛ یکی از رنگ‌های فهرست را برگزینید."];
+            }
+            else errors[at] = ["رنگ باید یکی از رنگ‌های نمودار باشد."];
+            return null;
+        }
+        if (v["colors"] is JsonObject colors)
+        {
+            var clean = new JsonObject();
+            foreach (var (key, node) in colors)
+                if (MeasureKey().IsMatch(key) && node is not null && Token($"visual.colors.{key}", node) is { } token) clean[key] = token;
+            if (clean.Count > 0) o["colors"] = clean;
+        }
+        if (v["categoryColors"] is JsonObject values)
+        {
+            var clean = new JsonObject();
+            var named = values.Where(x => x.Value is not null).ToList();
+            if (named.Count > MaxValueColors)
+                errors["visual.categoryColors"] = [$"حداکثر {Periods.Fa(MaxValueColors)} مقدار رنگ جداگانه می‌گیرند."];
+            else if (named.Any(x => x.Key.Length > MaxValueLength))
+                errors["visual.categoryColors"] = [$"مقداری که رنگ می‌گیرد حداکثر {Periods.Fa(MaxValueLength)} نویسه است."];
+            else
+                foreach (var (key, node) in named)
+                    if (Token($"visual.categoryColors.{key}", node!) is { } token) clean[key] = token;
+            if (clean.Count > 0) o["categoryColors"] = clean;
+        }
+        if (errors.Count > 0) throw ApiException.Validation(errors, "رنگ سری‌های گزارش درست نیست.");
+    }
+
+    /// <summary>The colours a visual the browser sends gives (to draw a file as the screen draws it): checked as a saved one's
+    /// are, the rest of it left aside.</summary>
+    public static ChartColors ColorsOf(JsonNode? visual) =>
+        ChartColors.Of(Clean(new JsonObject
+        {
+            ["colors"] = visual?["colors"]?.DeepClone(),
+            ["categoryColors"] = visual?["categoryColors"]?.DeepClone(),
+        }));
+
     /// <summary>
     /// The visual of a report whose measures were <paramref name="from"/>'s, for <paramref name="to"/>'s: what it keeps per
-    /// measure column — goals, series and the measure chosen — moves with its measure to the column that measure has now, and
-    /// goes with a measure removed; the rest stays. A measure is its aggregation of its field (its label aside), the n-th of
-    /// equal ones the n-th; none is the same in another dataset.
+    /// measure column — goals, series, colours and the measure chosen — moves with its measure to the column that measure has
+    /// now, and goes with a measure removed; the rest (the values' colours too) stays. A measure is its aggregation of its
+    /// field (its label aside), the n-th of equal ones the n-th; none is the same in another dataset.
     /// </summary>
     public static JsonObject Realign(JsonObject visual, QuerySpec from, QuerySpec to)
     {
@@ -78,7 +131,7 @@ public static partial class Visuals
             {
                 if (node is JsonValue v && v.TryGetValue<string>(out var m) && moves.TryGetValue(m, out var now)) o[key] = now;
             }
-            else if (key is "goals" or "series" && node is JsonObject per)
+            else if (key is "goals" or "series" or "colors" && node is JsonObject per)
             {
                 var kept = new JsonObject();
                 foreach (var (k, n) in per)

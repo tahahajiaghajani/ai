@@ -202,7 +202,8 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     /// schedule sends it: each report widget whose report they read and whose data they may export, run with the dashboard's
     /// period and filters (with the run's choice, <paramref name="input"/>) and described as its own export describes it.
     /// For its PDF also the text blocks in their places, and each widget drawn as the dashboard draws it — its own chart,
-    /// else its report's, a KPI widget as tiles. <c>Reports</c> counts the widgets' sheets (a text block is none).
+    /// else its report's, a KPI widget as tiles, in the colours its report's visual gives. <c>Reports</c> counts the widgets'
+    /// sheets (a text block is none).
     /// </summary>
     public async Task<(List<ExportSheet> Sheets, int Reports)> DashboardSheets(UserContext who, DashboardRow dash, RunInput? input, bool pdf, CancellationToken ct)
     {
@@ -229,7 +230,8 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 var result = await engine.Run(sc, spec, ct, chart: wanted ?? "table");
                 // an infographic's number says its sentence, with the numbers of the one who takes the file
                 sheets.Add(new ExportSheet(w.Str("title") ?? r.Title, result, NlService.Describe(ds, spec),
-                    Infographic.Sentence(w, result) ?? Narrative.Text(Narrative.Facts(result, spec)), pdf ? ChartAdvisor.Drawn(wanted, spec, result) : wanted));
+                    Infographic.Sentence(w, result) ?? Narrative.Text(Narrative.Facts(result, spec)), pdf ? ChartAdvisor.Drawn(wanted, spec, result) : wanted,
+                    ChartColors.Of(r.Visual)));
                 reports++;
             }
             catch (ApiException) { /* a widget not available to this person */ }
@@ -704,7 +706,7 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                 var facts = Narrative.Facts(result, report.Query);
                 // described like the interactive export: what is measured, the period and the filters
                 var sheet = new ExportSheet(report.Title, result, NlService.Describe(ds, report.Query), Narrative.Text(facts),
-                    pdf ? ChartAdvisor.Drawn(report.Chart, report.Query, result) : report.Chart);
+                    pdf ? ChartAdvisor.Drawn(report.Chart, report.Query, result) : report.Chart, ChartColors.Of(report.Visual));
                 return new Delivered([sheet], report.Title, null, 1);
             };
         }
