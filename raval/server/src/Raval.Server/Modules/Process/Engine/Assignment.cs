@@ -11,7 +11,8 @@ namespace Raval.Modules.Bpm.Engine;
 
 /// <summary>Who a task goes to: one assignee, or candidates who claim it (users, groups, units, roles in units).</summary>
 /// <param name="Subjects">The people the step is about when its manager rule must not land on them (<c>skipSubject</c>):
-/// neither the maker-checker's move nor a delegation hands the step to one of them.</param>
+/// neither the maker-checker's move nor a delegation hands the step to one of them, and the task keeps them
+/// (<see cref="TaskRow.Subjects"/>) so that nothing later does either.</param>
 public sealed record AssignmentResult(Guid? Assignee, Guid[] Users, Guid[] Groups, Guid[] Units, JsonArray Roles, Guid? DelegatedFrom = null, string? Note = null,
     Guid[]? Subjects = null)
 {
@@ -32,6 +33,9 @@ public sealed class AssignmentContext
     public bool Approval { get; init; }
     public bool MakerChecker { get; init; }
     public IReadOnlyCollection<Guid> Excluded { get; init; } = [];
+    /// <summary>People the step is already known to be about (an escalation of a task: its <see cref="TaskRow.Subjects"/>),
+    /// besides those its rule finds: no delegation is followed to them.</summary>
+    public IReadOnlyCollection<Guid> Subjects { get; init; } = [];
     /// <summary>The engine's clock: whose working hours it is when a pool is narrowed to the people on duty.</summary>
     public DateTime Now { get; init; } = DateTime.UtcNow;
 }
@@ -210,6 +214,21 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
     }
 
     private static Guid[]? Listed(HashSet<Guid> subjects) => subjects.Count == 0 ? null : [.. subjects];
+
+    /// <summary>
+    /// The people a step is about (<see cref="Subjects"/>) by its assignment rule — the lane's when it has none — without
+    /// resolving whom it goes to: for a task given to someone the rule did not choose (the case going back to a step, to the
+    /// person who did it there), so that it keeps them as the rule's own assignment would. Null when the rule is no manager
+    /// rule with <c>skipSubject</c> or names nobody.
+    /// </summary>
+    public static async Task<Guid[]?> SubjectsOf(AssignmentContext ctx, JsonObject? rule, CancellationToken ct, int depth = 0)
+    {
+        if ((rule is null || rule["rule"].S() == "lane") && depth < 3 && ctx.Node.Lane is { } laneId
+            && ctx.Model.Lanes.TryGetValue(laneId, out var lane) && lane.Config["assignment"] is JsonObject laneRule && !ReferenceEquals(laneRule, rule))
+            return await SubjectsOf(ctx, laneRule, ct, depth + 1);
+        if (rule is null || !Linter.ManagerRules.Contains(rule["rule"].S() ?? "candidates")) return null;
+        return Listed(await Subjects(ctx, rule, ct));
+    }
 
     /// <summary>The manager a person-based rule found, or — when that is the person the step is about — the manager above
     /// them (<see cref="ManagerOf"/>), climbing while it is still one of them; nobody left is an assignment incident.</summary>
@@ -694,8 +713,8 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
     {
         if (r.Assignee is not { } assignee) return r;
         string? note = r.Note;
-        // the person the step is about (a manager rule with skipSubject) gets it neither way
-        var subjects = r.Subjects ?? [];
+        // the person the step is about (a manager rule with skipSubject, or a task's own) gets it neither way
+        HashSet<Guid> subjects = [.. r.Subjects ?? [], .. ctx.Subjects];
         // maker-checker: an excluded person never gets an approval step; it goes one level up (past the person it is about)
         if (ctx.Approval && ctx.MakerChecker && ctx.Excluded.Contains(assignee))
         {
@@ -707,15 +726,20 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
                 note = "به دلیل اصل چهار چشم به مدیر بالاتر سپرده شد.";
             }
         }
-        // out-of-office delegation
-        var (to, from) = await Delegate(ctx.Tx, assignee, ctx.Process, ct);
+        // out-of-office delegation: never followed to, nor through, the person the step is about (their own deputy would hold
+        // their step), nor from them (a target naming them is refused as it is: their deputy would act for them on it)
+        if (subjects.Contains(assignee)) return r with { Assignee = assignee, Note = note };
+        var (to, from) = await Delegate(ctx.Tx, assignee, ctx.Process, ct, subjects);
         if (to != assignee && !(ctx.Approval && ctx.MakerChecker && ctx.Excluded.Contains(to)) && !subjects.Contains(to))
             return r with { Assignee = to, DelegatedFrom = from, Note = note ?? "به جانشین سپرده شد." };
         return r with { Assignee = assignee, Note = note };
     }
 
-    /// <summary>Follows active delegations (at most three hops): the person who acts for <paramref name="user"/> now.</summary>
-    public static async Task<(Guid To, Guid? From)> Delegate(NpgsqlTransaction tx, Guid user, ProcessRow process, CancellationToken ct)
+    /// <summary>Follows active delegations (at most three hops): the person who acts for <paramref name="user"/> now. The
+    /// chain stops before anyone of <paramref name="stopAt"/> (the people a step is about): the last person before them
+    /// keeps it.</summary>
+    public static async Task<(Guid To, Guid? From)> Delegate(NpgsqlTransaction tx, Guid user, ProcessRow process, CancellationToken ct,
+        IReadOnlyCollection<Guid>? stopAt = null)
     {
         var current = user;
         Guid? from = null;
@@ -729,7 +753,7 @@ public sealed class AssignmentResolver(ExpressionEngine expressions, BusinessCal
                        or jsonb_exists(coalesce(d.scope->'processes', '[]'::jsonb), @key) or jsonb_exists(coalesce(d.scope->'processes', '[]'::jsonb), @pid))
                 order by d.created_at desc, d.id desc limit 1
                 """, new { current, key = process.Key, pid = process.Id.ToString() }, ct));
-            if (next is null || next == user) break;
+            if (next is null || next == user || stopAt?.Contains(next.Value) == true) break;
             from ??= current;
             current = next.Value;
         }

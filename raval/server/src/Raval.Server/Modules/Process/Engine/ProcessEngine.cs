@@ -200,15 +200,18 @@ public sealed partial class ProcessEngine(
 
     public static bool Covers(DelegationScope d, ProcessRow p) => d.All || d.Processes.Contains(p.Key) || d.Processes.Contains(p.Id.ToString());
 
-    /// <summary>Whether (and for whom) a person may work on a task: assignee, candidate, or delegate of either.</summary>
+    /// <summary>Whether (and for whom) a person may work on a task: assignee, candidate, or delegate of either — never one of
+    /// the people the step is about (<see cref="TaskRow.Subjects"/>), however it would reach them (a delegation of whoever
+    /// holds it, a queue they are in), nor anyone for one of them.</summary>
     public async Task<Acting?> ActingFor(UserContext who, TaskRow task, ProcessRow process, CancellationToken ct)
     {
         if (who.User is not { } u) return null;
+        if (task.Subjects.Contains(u.Id)) return null;
         if (task.AssigneeId == u.Id) return new Acting(u.Id, task.DelegatedFrom);
         if (task.AssigneeId is null && IsCandidate(task, await access.Principals(u.Id, ct))) return new Acting(u.Id, null);
         foreach (var d in await Delegations(u.Id, ct))
         {
-            if (!Covers(d, process)) continue;
+            if (!Covers(d, process) || task.Subjects.Contains(d.From)) continue;
             if (task.AssigneeId == d.From) return new Acting(u.Id, d.From);
             if (task.AssigneeId is null && IsCandidate(task, await access.Principals(d.From, ct))) return new Acting(u.Id, d.From);
         }
@@ -889,7 +892,8 @@ public sealed partial class ProcessEngine(
             var holder = task.AssigneeId ?? inst.Row.InitiatorId;
             if (holder is { } h && await AssignmentResolver.ManagerOf(run.Tx, h, ct) is { } m)
             {
-                var (deputy, away) = await AssignmentResolver.Delegate(run.Tx, m, inst.Process, ct);
+                // a delegation is not followed to, nor through, a person the step is about
+                var (deputy, away) = await AssignmentResolver.Delegate(run.Tx, m, inst.Process, ct, task.Subjects);
                 target = AssignmentResult.To(deputy) with { DelegatedFrom = deputy != m ? away : null };
             }
             else problem = "برای انجام‌دهندهٔ این کار مدیری تعریف نشده است.";
@@ -901,7 +905,7 @@ public sealed partial class ProcessEngine(
                 target = await assignment.Resolve(new AssignmentContext
                 {
                     Tx = run.Tx, Instance = inst.Row, Process = inst.Process, Model = inst.Model, Node = inst.Model.Node(task.NodeId), Vars = run.VarsFor(inst, null),
-                    Now = run.Now,
+                    Now = run.Now, Subjects = task.Subjects,
                 }, to, ct);
             }
             catch (EngineFault f)
@@ -916,13 +920,17 @@ public sealed partial class ProcessEngine(
         else if (target is { Empty: false } queue)
             people.AddRange(await AssignmentResolver.ExpandUsers(run.Tx, queue.Users, queue.Groups, queue.Units,
                 queue.Roles.Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList(), (await settings.Get<ProcessSettings>(ct)).LivePushLimit, ct));
+        // a step is escalated to no person it is about: neither handed to them nor told to them
+        var aboutTarget = target?.Assignee is { } named && task.Subjects.Contains(named);
+        people.RemoveAll(task.Subjects.Contains);
+        if (aboutTarget) problem = $"این مرحله دربارهٔ «{targetName}» است؛ به او سپرده یا اعلان نشد.";
         await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set escalation_level = greatest(escalation_level, @level), updated_at = now() where id = @id",
             new { id = task.Id, level }, ct));
 
         var caseText = ProcessText.Case(inst.Row.Number);
         var link = $"/tasks/{task.Id}";
         var handed = false;
-        if (action == "reassign" && target is { Empty: false } && round == 1)
+        if (action == "reassign" && target is { Empty: false } && round == 1 && !aboutTarget)
         {
             if (target.Assignee is { } person)
             {

@@ -415,7 +415,14 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   manager, climbing while it is still the same person, with the note «مدیرِ یافته‌شده خودِ شخصی بود …» on the task;
   nobody left is an assignment incident naming the person, an empty variable names nobody (the rule's own manager).
   Neither the maker-checker's move nor an out-of-office delegation hands such a step to that person (the move
-  climbs past them, the delegation is not followed). The linter refuses the option on other rules and a variable
+  climbs past them, the delegation is not followed — nor a chain of them through that person: the last person before
+  them keeps it). The task keeps whom it is about (`bpm.tasks.subjects`, also when the case goes back to the step:
+  the person who did it there gets it unless it is now about them, then the rule finds whom), and nothing later
+  reaches them: they do not see it in their kartable, queue counts or notices, claim it or act on it — not as the
+  holder's out-of-office deputy, nor through a queue it is sent to — and nobody acts on it for them; a forward, a
+  delegation of the task or a reassignment to them is refused (`step_subject`), an escalation is neither handed to
+  them nor told to them (it records why) and follows no delegation to or through them. A CC to them is not refused:
+  it shows the step, never acts on it. The linter refuses the option on other rules and a variable
   name that is none. Expression or variable naming **people,
   groups, units or roles** (an id, a username, `group:نام`, `unit:کد`, `role:کد` or `role:کد@کد-واحد`, a picker's
   {type, id}, or a list of them), lane default, round-robin, least-loaded, **skill** ({skills: [{skillId,

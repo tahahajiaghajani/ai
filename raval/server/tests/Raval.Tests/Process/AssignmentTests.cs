@@ -494,6 +494,14 @@ public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         var t = await app.OneTask((await app.Start(p, director, new { employee = Person(staff) })).InstanceId);
         Assert.Equal(boss, t.AssigneeId);
         Assert.Null(t.DelegatedFrom);
+        Assert.Equal([staff], t.Subjects);
+        // … nor does the deputy act on it for the manager: it is not in their kartable, and their completing it is refused
+        Assert.Equal(0, Total(await Kartable(staff)));
+        Assert.Equal(1, Total(await Kartable(boss)));
+        var refused = await Assert.ThrowsAsync<ApiException>(() => app.Complete(staff, t.Id));
+        Assert.Equal(403, refused.Status);
+        Assert.Equal("open", (await app.OneTask(t.InstanceId)).Status);
+        await app.Complete(boss, t.Id);
         // without the option the deputy acts for the manager, as for any step
         var off = await app.Deploy(OneStep(new { assignment = new { rule = "personManager", variable = "employee" } }));
         Assert.Equal(staff, (await app.OneTask((await app.Start(off, director, new { employee = Person(staff) })).InstanceId)).AssigneeId);
@@ -510,6 +518,127 @@ public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Contains("چهار چشم", a.Config!["note"]!.GetValue<string>());
         // … and to the manager one level up when that is not the person it is about
         Assert.Equal(boss, (await app.OneTask((await app.Start(approval, initiator, new { applicant = Person(applicant), employee = Person(staff) })).InstanceId)).AssigneeId);
+    }
+
+    [DbFact]
+    public async Task AStepAboutAPersonIsHandedToThemByNoOneAndToNoDeputyThroughThem()
+    {
+        var director = await app.CreateUser(Uniq("sh_director"));
+        var unit = await app.CreateUnit("ادارهٔ تدارکات", manager: director);
+        var boss = await app.CreateUser(Uniq("sh_boss"), orgUnitId: unit, managerId: director);
+        var staff = await app.CreateUser(Uniq("sh_staff"), orgUnitId: unit, managerId: boss, displayName: "کارمند مورد بررسی");
+        var colleague = await app.CreateUser(Uniq("sh_colleague"), orgUnitId: unit, managerId: boss);
+        var friend = await app.CreateUser(Uniq("sh_friend"));
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        var boss_ = ProcessTestApp.Ctx(boss);
+        var rule = new { rule = "personManager", variable = "employee", skipSubject = true, subjectVariable = "employee" };
+        var data = new { employee = Person(staff) };
+        var p = await app.Deploy(OneStep(new { assignment = rule }));
+
+        async Task Refused(Func<ProcessEngine, Task> action)
+        {
+            var e = await Assert.ThrowsAsync<ApiException>(() => app.Engine(action));
+            Assert.Equal(ProcessEngine.SubjectRefused, e.Code);
+            Assert.Contains("کارمند مورد بررسی", e.Message);
+        }
+        // the holder forwards it, or delegates it, to the person it is about no more than a case manager reassigns it to them
+        var t = await app.OneTask((await app.Start(p, director, data)).InstanceId);
+        Assert.Equal(boss, t.AssigneeId);
+        await Refused(e => e.Forward(boss_, t.Id, new ForwardInput(staff, "user", null), default));
+        await Refused(e => e.DelegateTask(boss_, t.Id, new ForwardInput(staff, "user", null), default));
+        await Refused(e => e.Reassign(admin, t.Id, new ReassignInput(staff, null, null, null), default));
+        Assert.Equal(boss, (await app.OneTask(t.InstanceId)).AssigneeId);
+        // sent to a group they are in, it is everyone's in the group but theirs: not listed, not counted, not claimed
+        var g = await app.CreateGroup(Uniq("sh_g"), staff, colleague);
+        await app.Engine(e => e.Forward(boss_, t.Id, new ForwardInput(g, "group", null), default));
+        Assert.Equal(0, Total(await Kartable(staff, "group")));
+        Assert.Equal(0, Total(await Kartable(staff)));
+        var counts = KartableTests.J(await app.WithScope<object>(async sp => await sp.GetRequiredService<ProcessQueries>().Counts(ProcessTestApp.Ctx(staff), default)));
+        Assert.Equal(0, counts["counts"]!["group"]!.GetValue<long>());
+        Assert.Empty(counts["queues"]!.AsArray());
+        Assert.Equal(1, Total(await Kartable(colleague, "group")));
+        // nor are they suggested to the others as someone to forward it to
+        var suggested = KartableTests.J(await app.WithScope<object>(async sp =>
+            await sp.GetRequiredService<ProcessAi>().SuggestAssignees(ProcessTestApp.Ctx(colleague), t.Id, default)))["items"]!.AsArray();
+        Assert.DoesNotContain(staff, suggested.Select(x => x!["userId"]!.GetValue<Guid>()));
+        Assert.Equal(403, (await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.Claim(ProcessTestApp.Ctx(staff), t.Id, default)))).Status);
+        await app.Engine(e => e.Claim(ProcessTestApp.Ctx(colleague), t.Id, default));
+        await app.Complete(colleague, t.Id);
+
+        // the manager is away and so is their deputy, the person the step is about: the chain of deputies stops before them
+        await app.Delegate(boss, staff);
+        await app.Delegate(staff, friend);
+        var chained = await app.OneTask((await app.Start(p, director, data)).InstanceId);
+        Assert.Equal(boss, chained.AssigneeId);
+        Assert.Null(chained.DelegatedFrom);
+        Assert.Equal(0, Total(await Kartable(friend)));
+        await app.Complete(boss, chained.Id);
+
+        // a step the case goes back to keeps the people it is about: the deputy acts on it no more than the first time
+        var twoSteps = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("check", new { assignment = rule })}}{{B.User("approve", B.UserTask(director))}}{{B.End()}}
+            {{B.Flows("start", "check", "approve", "end")}}
+            """));
+        var r = await app.Start(twoSteps, director, data);
+        await app.Complete(boss, (await app.OneTask(r.InstanceId, "check")).Id);
+        var approve = await app.OneTask(r.InstanceId, "approve");
+        await app.Engine(e => e.Return(ProcessTestApp.Ctx(director), approve.Id, new ReturnInput("previous", "مدارک کامل نیست"), default));
+        var back = await app.OneTask(r.InstanceId, "check");
+        Assert.Equal(boss, back.AssigneeId);
+        Assert.Equal([staff], back.Subjects);
+        Assert.Equal(0, Total(await Kartable(staff)));
+        Assert.Equal(403, (await Assert.ThrowsAsync<ApiException>(() => app.Complete(staff, back.Id))).Status);
+        await app.Complete(boss, back.Id);
+        // … and when the case now says it is about the person who did it there, the step's rule finds whom it goes to
+        var r2 = await app.Start(twoSteps, director, data);
+        await app.Complete(boss, (await app.OneTask(r2.InstanceId, "check")).Id);
+        await app.Engine(e => e.SetVariables(admin, r2.InstanceId, new JsonObject { ["employee"] = new JsonObject { ["type"] = "user", ["id"] = boss.ToString() } }, null, default));
+        var approve2 = await app.OneTask(r2.InstanceId, "approve");
+        await app.Engine(e => e.Return(ProcessTestApp.Ctx(director), approve2.Id, new ReturnInput("previous", "بازبینی دوباره"), default));
+        var again = await app.OneTask(r2.InstanceId, "check");
+        Assert.Equal(director, again.AssigneeId);
+        Assert.Equal([boss], again.Subjects);
+
+        // escalated to the holder's manager, who is away with the person the step is about as their deputy: to the manager;
+        // a level naming that person themself neither hands it to them nor tells them; one sending it to a queue they are
+        // in tells the others, and so do the step's reminders there
+        await app.Delegate(director, staff);
+        app.Clock.Frozen = DateTime.UtcNow;
+        try
+        {
+            var escalating = await app.Deploy(OneStep(new
+            {
+                assignment = rule,
+                due = new { duration = "PT2H", businessTime = false },
+                reminders = new[] { new { after = "PT4H30M", businessTime = false } },
+                escalations = new object[]
+                {
+                    new { on = "deadline", action = "reassign" },
+                    new { on = "pastDeadline", after = "PT1H", businessTime = false, action = "reassign", to = B.ToUser(staff) },
+                    new { on = "pastDeadline", after = "PT2H", businessTime = false, action = "reassign", to = B.ToGroup(g) },
+                },
+            }));
+            var e1 = await app.OneTask((await app.Start(escalating, friend, data)).InstanceId);
+            Assert.Equal(boss, e1.AssigneeId);
+            Task<long> Told(Guid u, string kind) => app.Database.Db.Scalar<long>(
+                "select count(*) from core.notifications where user_id = @u and kind = @kind and link = @link", new { u, kind, link = $"/tasks/{e1.Id}" });
+            await app.RunJobs(TimeSpan.FromHours(2) + TimeSpan.FromMinutes(1));
+            var escalated = await app.OneTask(e1.InstanceId);
+            Assert.Equal(director, escalated.AssigneeId);
+            Assert.Null(escalated.DelegatedFrom);
+            await app.RunJobs(TimeSpan.FromHours(1));
+            Assert.Equal(director, (await app.OneTask(e1.InstanceId)).AssigneeId);
+            Assert.Contains("کارمند مورد بررسی", await app.Database.Db.Scalar<string>(
+                "select note from bpm.task_actions where task_id = @id and action = 'escalate' order by id desc limit 1", new { id = e1.Id }));
+            await app.RunJobs(TimeSpan.FromHours(1));
+            Assert.Null((await app.OneTask(e1.InstanceId)).AssigneeId);
+            Assert.Equal(1, await Told(colleague, "task.escalated"));
+            await app.RunJobs(TimeSpan.FromMinutes(30));
+            Assert.Equal(1, await Told(colleague, "task.reminder"));
+            Assert.Equal(0, await Told(staff, "task.escalated"));
+            Assert.Equal(0, await Told(staff, "task.reminder"));
+        }
+        finally { app.Clock.Reset(); }
     }
 
     [DbFact]
