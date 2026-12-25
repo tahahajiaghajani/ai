@@ -194,6 +194,24 @@ public class LaunchPlannerTests
     }
 
     [Fact]
+    public void PromptsKeptInRamAreBoundByWhatTheModelLeaves()
+    {
+        // llama-server's own default is 8 GiB: on 16 GB it swaps the machine
+        var roomy = Plan(ModelRoles.Chat, Chat3B, Profile("server", 65_536, 16), [Cpu]);
+        Assert.Equal("2048", Arg(roomy, "--cache-ram"));
+        var small = Plan(ModelRoles.Chat, Chat3B, Profile("laptop", 8_192, 4), [Cpu]);
+        var kept = long.Parse(Arg(small, "--cache-ram"));
+        Assert.InRange(kept, 256, 2047);
+        Assert.True(small.EstimatedRamMb <= 8_192 * 3 / 4 * 85 / 100, $"{small.EstimatedRamMb} MB");
+        // nothing to spare, and inputs that never come back
+        Assert.Equal("0", Arg(Plan(ModelRoles.Chat, Chat3B, Profile("laptop", 8_192, 4), [Cpu], availableRam: 2_900), "--cache-ram"));
+        Assert.Equal("0", Arg(Plan(ModelRoles.Embed, BgeM3, Profile("server", 65_536, 16), [Cpu]), "--cache-ram"));
+        // an administrator's own bound comes last and wins
+        var own = Plan(ModelRoles.Chat, Chat3B, Profile("server", 65_536, 16), [Cpu], new RuntimeOverrides(ExtraArgs: ["--cache-ram", "512"]));
+        Assert.True(own.Args.ToList().LastIndexOf("512") > own.Args.ToList().IndexOf("--cache-ram"));
+    }
+
+    [Fact]
     public void MissingRuntimeOrTooBigModelIsAnError()
     {
         var p = Profile("laptop", 8_192, 4);

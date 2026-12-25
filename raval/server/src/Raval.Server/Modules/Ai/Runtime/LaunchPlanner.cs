@@ -152,12 +152,17 @@ public sealed record LaunchPlan(
 /// context = AiContext × slots capped by the model's trained context and by memory, --threads from AiThreads
 /// (fewer when the model runs fully on the GPU), --cont-batching, mmap (default), bind 127.0.0.1 with an API key;</item>
 /// <item>embeddings get --embedding and rerankers --reranking, with a batch that holds a whole input.</item>
+/// <item>--cache-ram bounds the prompts llama-server keeps in RAM by what the model leaves of its budget (an option of the
+/// model or the settings comes later on the command line and wins).</item>
 /// </list>
 /// </summary>
 public static class LaunchPlanner
 {
     private const long ReserveVramMb = 600;
     private const long ComputeOverheadMb = 450;
+    private const long MaxPromptCacheMb = 2048;
+    /// <summary>Less than this holds no prompt worth keeping.</summary>
+    private const long MinPromptCacheMb = 256;
 
     public static LaunchPlan Plan(PlanInput input)
     {
@@ -296,6 +301,12 @@ public static class LaunchPlanner
         else if (ctx < wanted && !embedLike)
             warnings.Add($"برای حافظهٔ آزاد، طول متن هر slot به {ctx} و تعداد slot به {parallel} کاهش یافت.");
 
+        // ---- prompts kept in RAM between requests (--cache-ram): left to itself llama-server keeps up to 8 GiB of them whatever the
+        // machine has, outside every estimate made here. Half of what the model leaves of its budget, at most 2 GiB; none for
+        // embeddings and the reranker, whose inputs do not come back.
+        var promptsMb = embedLike ? 0 : Math.Clamp((ramBudget - ramMb) / 2, 0, MaxPromptCacheMb);
+        if (promptsMb < MinPromptCacheMb) promptsMb = 0;
+
         // ---- threads
         var threads = Math.Max(1, o.Threads > 0 ? o.Threads : input.Profile.AiThreads);
         if (embedLike) threads = Math.Max(1, Math.Min(threads, Math.Max(2, threads / 2)));
@@ -315,6 +326,7 @@ public static class LaunchPlanner
             "-t", threads.ToString(),
             "-ngl", (full ? 999 : ngl).ToString(),
             "--cont-batching",
+            "--cache-ram", promptsMb.ToString(System.Globalization.CultureInfo.InvariantCulture),
             "--metrics",
         };
         if (role == ModelRoles.Embed) args.AddRange(["--embedding", "-b", ctx.ToString(), "-ub", ctx.ToString()]);
@@ -329,7 +341,7 @@ public static class LaunchPlanner
         if (refused.Count > 0) warnings.Add($"آرگومان‌های نامجاز llama-server کنار گذاشته شد: {string.Join(" ", refused)}");
 
         return new LaunchPlan(role, build.Backend, build.Executable, args, gpu is null ? 0 : ngl, full, threads, parallel, ctx, ctx * parallel,
-            input.Port, ramMb, vramMb, warnings);
+            input.Port, ramMb + promptsMb, vramMb, warnings);
     }
 
     /// <summary>Seconds a load usually takes (from the model size; refined by the measured load time).</summary>
