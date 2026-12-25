@@ -644,7 +644,7 @@ public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
-    public async Task AnEscalationToTheHoldersManagerWhoIsThePersonTheStepIsAboutReachesNeitherThemNorTheirDeputy()
+    public async Task AnEscalationToTheHoldersManagerWhoIsThePersonTheStepIsAboutGoesToTheManagerAboveThemNeverToThemOrTheirDeputy()
     {
         var director = await app.CreateUser(Uniq("se_director"));
         var unit = await app.CreateUnit("ادارهٔ امور اداری", manager: director);
@@ -666,12 +666,13 @@ public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
             "select count(*) from bpm.participants where instance_id = @instance and user_id = @u", new { u, instance });
         Task<string?> Note(Guid task) => app.Database.Db.Scalar<string?>(
             "select note from bpm.task_actions where task_id = @task and action = 'escalate' order by created_at desc, id desc limit 1", new { task });
+        const string Above = "تشدید به مدیر بالاتر از او رسید";
 
         app.Clock.Frozen = DateTime.UtcNow;
         try
         {
             // forwarded to someone who reports to the person it is about: the default level (the holder's manager) names that
-            // person — it is handed neither to them nor to their deputy for them, and says why
+            // person — it passes them over for the manager above them, never their deputy for them, and the history says why
             var reassign = await app.Deploy(OneStep(new
             {
                 assignment = rule,
@@ -683,17 +684,20 @@ public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
             await app.Engine(e => e.Forward(boss_, t.Id, new ForwardInput(report, "user", null), default));
             await app.RunJobs(TimeSpan.FromHours(2) + TimeSpan.FromMinutes(1));
             var after = await app.OneTask(t.InstanceId);
-            Assert.Equal(report, after.AssigneeId);
+            Assert.Equal(boss, after.AssigneeId);
             Assert.Null(after.DelegatedFrom);
+            Assert.Equal(1, await Told(boss, t.Id));
+            Assert.Equal(0, await Told(staff, t.Id));
             Assert.Equal(0, await Told(deputy, t.Id));
             Assert.Equal(0, await InCase(deputy, t.InstanceId));
             Assert.Equal(0, Total(await Kartable(deputy)));
-            Assert.Contains("کارمند مورد بررسی", await Note(t.Id));
-            await app.Complete(report, t.Id);
+            Assert.Equal($"این مرحله دربارهٔ «کارمند مورد بررسی» است؛ {Above}.", await Note(t.Id));
+            Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from bpm.incidents where instance_id = @id", new { id = t.InstanceId }));
+            await app.Complete(boss, t.Id);
             Assert.Null(await app.Database.Db.Scalar<Guid?>("select on_behalf_of from bpm.tasks where id = @id", new { id = t.Id }));
 
-            // waiting in a queue, the default level names the manager of the initiator — the person it is about: their deputy is
-            // neither told (notify) nor handed it (reassign)
+            // waiting in a queue, the default level names the manager of the initiator — the person it is about: the manager
+            // above them is told (notify), then handed it (reassign); their deputy neither
             var queued = await app.Deploy(OneStep(new
             {
                 assignment = rule,
@@ -708,15 +712,16 @@ public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
             Assert.Equal(boss, q.AssigneeId);
             await app.Engine(e => e.Forward(boss_, q.Id, new ForwardInput(g, "group", null), default));
             await app.RunJobs(TimeSpan.FromHours(2) + TimeSpan.FromMinutes(1));
+            Assert.Equal(1, await Told(boss, q.Id));
+            Assert.Null((await app.OneTask(q.InstanceId)).AssigneeId);
             Assert.Equal(0, await Told(deputy, q.Id));
             Assert.Equal(0, await Told(staff, q.Id));
             Assert.Equal(0, await InCase(deputy, q.InstanceId));
-            Assert.Contains("کارمند مورد بررسی", await Note(q.Id));
+            Assert.Contains(Above, await Note(q.Id));
             await app.RunJobs(TimeSpan.FromHours(1));
             var still = await app.OneTask(q.InstanceId);
-            Assert.Null(still.AssigneeId);
+            Assert.Equal(boss, still.AssigneeId);
             Assert.Null(still.DelegatedFrom);
-            Assert.Equal([g], still.CandidateGroups);
             Assert.Equal(0, await Told(deputy, q.Id));
             Assert.Equal(0, await InCase(deputy, q.InstanceId));
             Assert.Contains("کارمند مورد بررسی", await Note(q.Id));
@@ -730,6 +735,64 @@ public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
             var handed = await app.OneTask(o.InstanceId);
             Assert.Equal(deputy, handed.AssigneeId);
             Assert.Equal(staff, handed.DelegatedFrom);
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    [DbFact]
+    public async Task AnEscalationWithNobodyAboveThePersonTheStepIsAboutReachesNobodyAndIsAnIncidentOfTheCase()
+    {
+        // the person the step is about heads nobody's chain above them; a unit's head holds the step about them
+        var top = await app.CreateUser(Uniq("sn_top"), displayName: "مدیر بی‌مدیر");
+        var report = await app.CreateUser(Uniq("sn_report"), managerId: top);
+        var head = await app.CreateUser(Uniq("sn_head"));
+        var unit = await app.CreateUnit("ادارهٔ بازرسی", manager: head);
+        var monitor = await app.CreateUser(Uniq("sn_monitor"));
+        var p = await app.Deploy(OneStep(new
+        {
+            assignment = new { rule = "unitManager", unitId = unit, skipSubject = true, subjectVariable = "employee" },
+            due = new { duration = "PT2H", businessTime = false },
+            escalations = new object[]
+            {
+                new { on = "deadline", action = "reassign" },
+                new { on = "pastDeadline", after = "PT1H", businessTime = false, action = "notify" },
+            },
+        }));
+        await app.Grant(p.SecurableId, "user", monitor, BuiltinLevels.Monitor.Id);
+        Task<string?> Note(Guid task) => app.Database.Db.Scalar<string?>(
+            "select note from bpm.task_actions where task_id = @task and action = 'escalate' order by created_at desc, id desc limit 1", new { task });
+
+        app.Clock.Frozen = DateTime.UtcNow;
+        try
+        {
+            var t = await app.OneTask((await app.Start(p, head, new { employee = Person(top) })).InstanceId);
+            Assert.Equal(head, t.AssigneeId);
+            Assert.Equal([top], t.Subjects);
+            await app.Engine(e => e.Forward(ProcessTestApp.Ctx(head), t.Id, new ForwardInput(report, "user", null), default));
+            await app.RunJobs(TimeSpan.FromHours(2) + TimeSpan.FromMinutes(1));
+
+            // handed to nobody, told to nobody; the history says why, and the case has an incident at the step its monitors hear of
+            Assert.Equal(report, (await app.OneTask(t.InstanceId)).AssigneeId);
+            const string Why = "این مرحله دربارهٔ «مدیر بی‌مدیر» است و بالاتر از او مدیری نیست؛ تشدید به کسی نرسید.";
+            Assert.Equal(Why, await Note(t.Id));
+            Assert.Equal(0, await app.Database.Db.Scalar<long>(
+                "select count(*) from core.notifications where kind = 'task.escalated' and link = @link", new { link = $"/tasks/{t.Id}" }));
+            var incident = await app.Database.Db.One<(string Kind, string? NodeId, Guid? TokenId, string Error)>(
+                "select kind, node_id, token_id, error from bpm.incidents where instance_id = @id and resolved_at is null", new { id = t.InstanceId });
+            Assert.Equal(("assignment", "step", (Guid?)null, Why), incident);
+            Assert.Equal(1, await app.Database.Db.Scalar<long>(
+                "select count(*) from core.notifications where user_id = @monitor and kind = 'process.incident'", new { monitor }));
+
+            // the next level reaches nobody either: the history says so again, the open incident stays the one
+            await app.RunJobs(TimeSpan.FromHours(1));
+            Assert.Equal(2, await app.Database.Db.Scalar<long>(
+                "select count(*) from bpm.task_actions where task_id = @id and action = 'escalate' and note = @why", new { id = t.Id, why = Why }));
+            Assert.Equal(1, await app.Database.Db.Scalar<long>("select count(*) from bpm.incidents where instance_id = @id", new { id = t.InstanceId }));
+            // a retry marks it resolved: the step goes on as it was
+            var admin = ProcessTestApp.Ctx(await app.AdminId());
+            Assert.Equal(0, await app.Engine(e => e.RetryIncidents(admin, t.InstanceId, null, default)));
+            Assert.Equal(0, await app.Database.Db.Scalar<long>("select count(*) from bpm.incidents where instance_id = @id and resolved_at is null", new { id = t.InstanceId }));
+            await app.Complete(report, t.Id);
         }
         finally { app.Clock.Reset(); }
     }

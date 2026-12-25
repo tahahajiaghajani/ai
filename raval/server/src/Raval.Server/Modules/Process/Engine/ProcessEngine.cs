@@ -906,19 +906,35 @@ public sealed partial class ProcessEngine(
         var action = e["action"].S() == "reassign" ? "reassign" : "notify";
         string? problem = null;
         AssignmentResult? target = null;
+        // the person the step is about whom the default level passed over for the manager above them, and the case history's note
+        string? passedOver = null, passedNote = null;
+        var nobodyAbove = false;
         var to = e["to"] as JsonObject;
         if (to?["rule"].S() is null or "assigneeManager")
         {
             var holder = task.AssigneeId ?? inst.Row.InitiatorId;
             if (holder is { } h && await AssignmentResolver.ManagerOf(run.Tx, h, ct) is { } m)
             {
-                // a delegation is not followed to, nor through, a person the step is about — nor from them: the manager who is
-                // that person is the target as they are (refused below, with why), never their deputy acting for them on it
-                if (task.Subjects.Contains(m)) target = AssignmentResult.To(m);
+                // the manager who is a person the step is about is passed over for the manager above them, climbing while it is
+                // still one of them (as a manager rule with skipSubject climbs); a delegation is followed to, through or from
+                // none of them — never their deputy acting for them on it
+                Guid? found = m;
+                for (var i = 0; i < 20 && found is { } s && task.Subjects.Contains(s); i++) found = await AssignmentResolver.ManagerOf(run.Tx, s, ct);
+                if (found is { } above && !task.Subjects.Contains(above))
+                {
+                    var (deputy, away) = await AssignmentResolver.Delegate(run.Tx, above, inst.Process, ct, task.Subjects);
+                    target = AssignmentResult.To(deputy) with { DelegatedFrom = deputy != above ? away : null };
+                    if (above != m)
+                    {
+                        passedOver = await PersonName(run, m, ct);
+                        passedNote = $"این مرحله دربارهٔ «{passedOver}» است؛ تشدید به مدیر بالاتر از او رسید.";
+                    }
+                }
                 else
                 {
-                    var (deputy, away) = await AssignmentResolver.Delegate(run.Tx, m, inst.Process, ct, task.Subjects);
-                    target = AssignmentResult.To(deputy) with { DelegatedFrom = deputy != m ? away : null };
+                    // nobody above them: the escalation reaches nobody, and the case's monitors hear of it (an incident below)
+                    problem = $"این مرحله دربارهٔ «{await PersonName(run, m, ct)}» است و بالاتر از او مدیری نیست؛ تشدید به کسی نرسید.";
+                    nobodyAbove = true;
                 }
             }
             else problem = "برای انجام‌دهندهٔ این کار مدیری تعریف نشده است.";
@@ -998,13 +1014,17 @@ public sealed partial class ProcessEngine(
                 await run.Notify(u, "task.escalated", $"تشدید: {task.Name}", $"{caseText} — {label}: {why}.", link, inst.Row.Id, task.Id);
         }
         var effective = handed ? "reassign" : "notify";
-        await run.TaskAction(inst.Row.Id, task.Id, "escalate", null, null, target?.Assignee, problem, new JsonObject
+        await run.TaskAction(inst.Row.Id, task.Id, "escalate", null, null, target?.Assignee, problem ?? passedNote, new JsonObject
         {
             ["level"] = level, ["label"] = label, ["on"] = on, ["round"] = round, ["action"] = effective, ["targetName"] = targetName, ["reached"] = people.Count,
+            ["passedOver"] = passedOver,
         });
         await audit.Write(UserContext.System(), "process.task_escalated", "task", task.Id.ToString(),
-            new { instance = inst.Row.Number, step = task.Name, level, label, on, round, action = effective, to = targetName, reached = people.Count, problem },
+            new { instance = inst.Row.Number, step = task.Name, level, label, on, round, action = effective, to = targetName, reached = people.Count, problem, passedOver },
             inst.Process.WorkspaceId, run.Tx, ct);
+        // an escalation that has nobody left to reach above the person the step is about is a problem of the org chart the
+        // case's monitors must see: an incident of the case at the step (one while it is unresolved), which they hear of
+        if (nobodyAbove) await run.RaiseCaseIncident(inst, task.NodeId, problem!, "assignment", new JsonObject { ["phase"] = "escalation", ["taskId"] = task.Id.ToString() });
 
         // a repeating level (every day past the deadline …) plans its next round
         var times = Math.Clamp(e["times"].I() ?? 1, 1, 100);
@@ -1015,6 +1035,10 @@ public sealed partial class ProcessEngine(
                 cal.Add(run.Now, repeat, EngineRun.BusinessTime(task, "escalations", index)), $"bpm:sla:{task.Id}:esc{index}r{round + 1}", ct);
         }
     }
+
+    /// <summary>A person's name whatever their status (the person a clearance is about may have left).</summary>
+    private static async Task<string> PersonName(EngineRun run, Guid id, CancellationToken ct) =>
+        await run.C.ExecuteScalarAsync<string?>(run.Tx.Cmd("select display_name from iam.users where id = @id", new { id }, ct)) ?? id.ToString();
 
     /// <summary>Whether the task already sits in exactly this queue (nobody holds it and its candidates are the target's).</summary>
     private static bool SameQueue(TaskRow task, AssignmentResult target) =>

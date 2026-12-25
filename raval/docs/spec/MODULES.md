@@ -422,9 +422,12 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   reaches them: they do not see it in their kartable, queue counts or notices, claim it or act on it — not as the
   holder's out-of-office deputy, nor through a queue it is sent to — and nobody acts on it for them; a forward, a
   delegation of the task or a reassignment to them is refused (`step_subject`), an escalation is neither handed to
-  them nor told to them (it records why) and follows no delegation to, through or from them (a level whose target is that
-  person — by default the manager of the holder, or of the initiator while the step waits in a queue — reaches nobody,
-  never their deputy). Nor do they manage a case while a step about them is open in it (or in a case of its call
+  them nor told to them and follows no delegation to, through or from them: the default level (the manager of the
+  holder, or of the initiator while the step waits in a queue) passes that person over for the manager above them,
+  climbing while it is still one of them (as `skipSubject` does), and the case history says so («این مرحله دربارهٔ «…»
+  است؛ تشدید به مدیر بالاتر از او رسید.»); with nobody above them it reaches nobody, says why, and the case gets an
+  `assignment` incident at the step (one while it is unresolved; a retry marks it resolved) that the process's monitors
+  hear of; a level whose own rule names that person reaches nobody either, never their deputy (it records why). Nor do they manage a case while a step about them is open in it (or in a case of its call
   tree): holding ManageInstances on it (a team's full control) they forward, copy or reassign none of its steps, nor
   cancel, suspend, resume, retry, migrate it or change its variables, nor deliver it a message (refused when their case
   was all that waited for it, and nothing starts in its place) or a signal (it passes their case over; refused when their
