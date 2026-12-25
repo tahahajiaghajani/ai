@@ -40,6 +40,74 @@ public class BackupRestoreTests
         return code;
     }
 
+    /// <summary>
+    /// The attachment files a restore takes from a backup's folder (read where it lies) are only the store's own: a file at a
+    /// store path whose content is its name (SHA-256). A link — the file, one of its folders, the folder of attachments itself —
+    /// is left out before it is opened (followed, it would have the server read a file elsewhere, or reach a share with its
+    /// Windows credentials, and keep it as an attachment a row of the restored database serves), and so is a file of another
+    /// name or whose content is not its name; nothing half-copied is left behind, and a second run copies nothing again.
+    /// </summary>
+    [Fact]
+    public void Only_files_named_by_their_content_are_taken_from_a_backup_and_never_through_a_link()
+    {
+        var root = Temp("blob-copy");
+        var from = Path.Combine(root, "backup", "blobs");
+        var to = Path.Combine(root, "store");
+        var outside = Path.Combine(root, "outside");
+        static string Sha(string text) => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+        static string At(string sha) => Path.Combine(sha[..2], sha[2..4], sha);
+        static string Put(string dir, string rel, string text)
+        {
+            var p = Path.Combine(dir, rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(p)!);
+            File.WriteAllText(p, text);
+            return p;
+        }
+        try
+        {
+            var good = Sha("an attachment");
+            Put(from, At(good), "an attachment");
+            // named by another content, and a name no store path has
+            Put(from, At(Sha("what the name says")), "something else");
+            Put(from, Path.Combine("aa", "bb", "notes.txt"), "not an attachment");
+            Put(from, "raval.json", "{}");
+            // a link to a file elsewhere, named by that file's own content
+            var secret = Put(outside, "secret.txt", "TOP-SECRET");
+            var secretSha = Sha("TOP-SECRET");
+            Directory.CreateDirectory(Path.Combine(from, secretSha[..2], secretSha[2..4]));
+            Links.ToFile(Path.Combine(from, At(secretSha)), secret);
+            // links to folders elsewhere holding files named by their content: in place of a store path's second folder and
+            // of its first
+            var second = Sha("elsewhere, second folder");
+            Put(outside, Path.Combine("d2", second), "elsewhere, second folder");
+            Directory.CreateDirectory(Path.Combine(from, second[..2]));
+            Links.ToFolder(Path.Combine(from, second[..2], second[2..4]), Path.Combine(outside, "d2"));
+            var first = Sha("elsewhere, first folder");
+            Put(outside, Path.Combine("d1", first[2..4], first), "elsewhere, first folder");
+            Links.ToFolder(Path.Combine(from, first[..2]), Path.Combine(outside, "d1"));
+
+            Assert.Equal((1, (long)"an attachment".Length, 5), StagedRestore.CopyBlobs(from, to, CancellationToken.None));
+            var copied = Directory.GetFiles(to, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(to, f)).ToList();
+            Assert.Equal([At(good)], copied);
+            Assert.Equal("an attachment", File.ReadAllText(Path.Combine(to, At(good))));
+            Assert.Equal("TOP-SECRET", File.ReadAllText(secret));
+            Assert.Equal((0, 0L, 5), StagedRestore.CopyBlobs(from, to, CancellationToken.None));
+
+            // a folder of attachments that is a link is not read at all
+            var linked = Path.Combine(root, "linked-blobs");
+            Links.ToFolder(linked, from);
+            var elsewhere = Path.Combine(root, "store-2");
+            Assert.Equal((0, 0L, 1), StagedRestore.CopyBlobs(linked, elsewhere, CancellationToken.None));
+            Assert.False(Directory.Exists(elsewhere));
+            Directory.Delete(linked);
+        }
+        finally
+        {
+            // a recursive delete removes the links, never what they point to
+            try { Directory.Delete(root, true); } catch (DirectoryNotFoundException) { }
+        }
+    }
+
     [DbFact]
     public async Task A_backup_of_a_seeded_server_is_restored_as_the_application_account_and_works()
     {
