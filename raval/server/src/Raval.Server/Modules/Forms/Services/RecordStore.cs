@@ -473,6 +473,23 @@ public sealed partial class RecordStore(
         return changes;
     }
 
+    /// <summary>
+    /// The highest sequence a record of the form <c>@form</c> has after a pattern's head <c>@head</c> («1405-», «CL-1405-»):
+    /// read from the index of the numbers' heads and sequences (0193_forms_number_seq) — one entry, not every record of the
+    /// form, while the form's numbers wait on its lock. A head that ends in a digit (a prefix «R2», no year) is not a
+    /// number's head there: the records themselves are read (<c>@length</c>, <c>@from</c>: the head's length and the
+    /// position after it).
+    /// </summary>
+    internal static string HighestSql(string head) => head.Length > 0 && char.IsAsciiDigit(head[^1])
+        ? """
+          select max(substr(number, @from)::bigint) from forms.records
+          where form_id = @form and left(number, @length) = @head and substr(number, @from) ~ '^[0-9]{1,18}$'
+          """
+        : """
+          select max(forms.number_seq(number)) from forms.records
+          where form_id = @form and number is not null and forms.number_head(number) = @head and forms.number_seq(number) is not null
+          """;
+
     /// <summary>How many numbers a case may offer its record (<see cref="RecordSaveOptions.CaseNumber"/>) before the record
     /// takes the form's own: the second is past every number of the form in its pattern, so it is free.</summary>
     private const int CaseNumberOffers = 3;
@@ -499,11 +516,8 @@ public sealed partial class RecordStore(
         await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtextextended(@key, 0))", new { key = $"forms.numbers:{form.Id}" }, ct));
         Task<bool> Taken(string number) => c.ExecuteScalarAsync<bool>(tx.Cmd(
             "select exists(select 1 from forms.records where form_id = @form and number = @number)", new { form = form.Id, number }, ct));
-        // the highest sequence a record of the form has after a pattern's head («1405-», «CL-1405-»)
-        async Task<long> Highest(string head) => await c.ExecuteScalarAsync<long?>(tx.Cmd("""
-            select max(substr(number, @from)::bigint) from forms.records
-            where form_id = @form and left(number, @length) = @head and substr(number, @from) ~ '^[0-9]{1,18}$'
-            """, new { form = form.Id, head, length = head.Length, from = head.Length + 1 }, ct)) ?? 0;
+        async Task<long> Highest(string head) => await c.ExecuteScalarAsync<long?>(tx.Cmd(HighestSql(head),
+            new { form = form.Id, head, length = head.Length, from = head.Length + 1 }, ct)) ?? 0;
         if (caseNumber is not null)
         {
             long? past = null;
