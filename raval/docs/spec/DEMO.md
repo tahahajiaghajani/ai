@@ -206,6 +206,32 @@ Tests:
 - rights: an administrator without ManageBackups is refused, and an API token is refused with `session_required`;
 - the endpoints are in `ApiScopes` on purpose (scope admin).
 
+### 2.4 Restore trust boundary
+
+A restore (package or backup) replaces the whole database — settings, people, password hashes, rows, functions — so
+whoever made the file is in effect an administrator of the application: the confirmation says so in Persian on the page
+(`PackageRestore.tsx`) and in `raval restore` (`RestoreCommand.Trust`, also with `--yes`). What never follows from a
+restored file, nor from anything an administrator sets in the browser: the server running a program, a file read or
+written outside the data folder and its stores, a UNC path or anything sending the service's Windows credentials, a
+file of the database's choosing for a native parser, a connection to this machine, link-local or metadata addresses
+outside raval.json's allow-list. **Rule:** a database value never names a program, a folder outside the data folder or a
+UNC path — those are raval.json's (`RavalOptions`); hosts called by function stay settings, behind the checks below.
+
+| Sink | What feeds it | Rule | Proof |
+| --- | --- | --- | --- |
+| Process start: antivirus | raval.json `storage.antivirusCommand` | the key the settings once held is never read; health warns until saved | `FilesTests.TheAntivirusCommandComesFromRavalJsonNeverFromTheDatabase` |
+| Process start: `pg_dump`/`pg_restore`, `llama-server`, `nvidia-smi`, CLI tools | raval.json (`db.pgBinDir`, `ai.llamaDir`), PATH | no path or command from the database; `ai.extraArgs` and a model's args pass an allow-list (`LlamaServerArgs`) | `LlamaArgsTests` |
+| Files of attachment rows | `core.blobs.sha256`, `storage_path` | only `ab/cd/<sha>` under the store, in any Windows form (UNC, `\\?\`, devices, reserved names, trailing dots, streams, short names, case, separators, `..`, rooted); a symbolic link or junction in the store (file or folders) serves nothing | `FilesTests.AStoragePathInAnyWindowsFormNamesNoFileButTheStoresOwn`, `…ALinkInsideTheStoreServesNothing`, `…AFileRowNeverNamesAFileOutsideTheStore` |
+| Backup folder; files of backup and export rows | raval.json `paths.backups`; `core.backups.file_name` | the folder is never a setting (an earlier `backup.path` is named by the health check until saved); a row names only a dump or export name in that folder (`BackupService.FileOf`), for list, download, delete and prune | `BackupFolderTests` (3 tests), `PackageRestoreTests.An_export_in_a_folder_written_relative_to_the_working_folder_is_served` |
+| Attachment files a restore takes | a package (extracted and digest-checked by `BackupPackage`) or a backup's `blobs` folder read where it lies | `StagedRestore.CopyBlobs`: only a store path whose SHA-256 is its name, never through a link (file, folder or the folder itself) | `BackupRestoreTests.Only_files_named_by_their_content_are_taken_from_a_backup_and_never_through_a_link` |
+| Model files (`llama-server`, a native GGUF parser) | `models.json` and the files in raval.json's models folder (installer, `raval model import`, folder copy, or an upload by a ManageAi administrator) | the database names no model file; a model's path stays inside the folder (`ModelRegistry.IsInside`); `Gguf.Read` (managed) checks an upload's header and metadata — the upload itself is an administrator's file for a native parser (open issue) | `RuntimeTests`, `AiApiTests` |
+| Other parsers | uploads and blobs | PDF text (PdfPig), Office (OpenXml, ClosedXML), images in prints (`PdfImage`, ours, bounded), fonts (only the bundled Vazirmatn into HarfBuzz) — all managed except HarfBuzz, which never gets a file of the database | `PrintTests` (PNG bounds) |
+| PostgreSQL as the superuser | the restored database | a restore runs `pg_restore`, migrations and checks as the application's account; the superuser opens only `postgres` and the fresh, empty `<db>__restore` (extensions, before `pg_restore`); `raval backup` and setup's safety dump run `pg_dump` as the superuser (no SQL of the database runs: `search_path` empty, `restrict_nonsystem_relation_kind` on 16.4+/17), setup's `Bootstrap` updates extensions with public the superuser's and checked | `BackupRestoreTests.A_backup_whose_code_waits_for_the_superuser_runs_nothing_as_it`, `PublicSchemaTests` |
+| HTTP: process connections and connectors, webhooks, AI endpoints (direct and proxied), the SMS gateway | settings `process.connectorAllowedHosts`, rows of `bpm` connections, automation actions, `ai.providers`, `notifications.smsUrlTemplate` | `OutboundGuard` on every connection actually made (literal, name, DNS answer, redirect): never loopback, unspecified, link-local (metadata), multicast/broadcast, other clouds' metadata or the database's own port, unless raval.json `outbound.allowLocal` names the address (and port); through a proxy the target is checked by name; only http(s); no credentials of the service's account (no `UseDefaultCredentials`); connectors and webhooks follow no redirect themselves | `OutboundGuardTests` (5 tests) |
+| SMTP (notifications, report deliveries, the email connector) | settings `notifications.smtpHost`/`smtpPort` | connected by `OutboundGuard.Connect`, MailKit handed the socket; credentials only the settings' own | `OutboundGuardTests.Smtp_and_the_directory_reach_no_local_address_unless_raval_json_names_it` |
+| LDAP (sign-in, sync) | settings `directory.host`, `fallbackHosts` | every address of the host passes `OutboundGuard.Check` before the library connects; bind is Basic with the settings' account or anonymous — never Negotiate with the service's Windows credentials | same test |
+| Restore confirmation | the person restoring | says in Persian that the file's accounts and passwords replace the server's, and to restore only a file from a trusted source | `PackageRestore.test.tsx`, `BackupRestoreTests.The_restore_prompt_says_that_the_files_accounts_replace_the_servers` |
+
 ## 3. Demo mode and quick sign-in (B2)
 
 `DemoSettings` (section `demo`, ManageSecurity):
