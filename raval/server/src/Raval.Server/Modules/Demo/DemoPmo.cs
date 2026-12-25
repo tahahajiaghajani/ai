@@ -643,22 +643,30 @@ public sealed class DemoPmo : IDemoWorkspace
 
     private static async Task ContractorRecords(DemoContext ctx, CancellationToken ct)
     {
+        // entered one after another when the PMO set its lists up, weeks ago
+        await ctx.At(-42, "09:10", ct);
         foreach (var c in Contractors.Seeded)
+        {
             await ctx.AddRecord("pmo.head", ContractorsKey, new JsonObject
             {
                 ["name"] = c.Name, ["nationalId"] = c.NationalId, ["economicCode"] = c.EconomicCode, ["activity"] = c.Activity,
                 ["contactPerson"] = c.ContactPerson, ["mobile"] = c.Mobile, ["email"] = c.Email, ["sheba"] = c.Sheba,
                 ["contractNumber"] = c.ContractNumber, ["contractCeiling"] = c.ContractCeiling, ["contractEnd"] = ctx.Day(c.ContractEndsIn),
             }, ct: ct);
+            await ctx.Later("PT15M", ct);
+        }
     }
 
     /// <summary>The five projects, moved along their status workflow by the people allowed to: the PMO manager starts them,
-    /// a project's own manager holds it, the PMO manager closes the one at 100%.</summary>
+    /// a project's own manager holds it, the PMO manager closes the one at 100%. Entered one a day when the list was set up,
+    /// held and closed weeks later.</summary>
     private static async Task ProjectRecords(DemoContext ctx, CancellationToken ct)
     {
+        var entered = -40;
         foreach (var p in Projects.Seeded)
         {
             var closing = p.Status == Projects.Closed;
+            await ctx.At(entered++, "09:30", ct);
             var saved = await ctx.AddRecord("pmo.head", ProjectsKey, new JsonObject
             {
                 ["name"] = p.Name, ["code"] = p.Code, ["projectManager"] = ctx.UserValue(p.Manager), ["sponsor"] = ctx.UserValue(p.Sponsor),
@@ -666,15 +674,21 @@ public sealed class DemoPmo : IDemoWorkspace
                 ["progress"] = closing ? 90 : p.Progress, ["description"] = p.Description,
             }, ct: ct);
             if (p.Status == Projects.Proposed) continue;
+            await ctx.Later("PT20M", ct);
             var version = await ctx.ChangeRecord("pmo.head", ProjectsKey, saved.RecordId, saved.Version, new JsonObject { [Projects.StatusField] = Projects.Active }, ct);
             if (p.Status == Projects.OnHold)
+            {
+                await ctx.At(-18, "14:30", ct);
                 await ctx.ChangeRecord(p.Manager, ProjectsKey, saved.RecordId, version, new JsonObject
                 {
                     [Projects.StatusField] = Projects.OnHold, ["holdReason"] = p.HoldReason,
                 }, ct);
+            }
             else if (closing)
             {
+                await ctx.At(-11, "15:00", ct);
                 version = await ctx.ChangeRecord(p.Manager, ProjectsKey, saved.RecordId, version, new JsonObject { ["progress"] = p.Progress }, ct);
+                await ctx.At(-10, "10:15", ct);
                 await ctx.ChangeRecord("pmo.head", ProjectsKey, saved.RecordId, version, new JsonObject { [Projects.StatusField] = Projects.Closed }, ct);
             }
         }
@@ -683,6 +697,7 @@ public sealed class DemoPmo : IDemoWorkspace
     private static async Task RiskCases(DemoContext ctx, CancellationToken ct)
     {
         // 3 × 3 = 9 («بالا», below the committee): the project's manager assesses, the owner acts, the manager closes it
+        await ctx.At(-12, "10:30", ct);
         var token = await ctx.StartCase("dev.ghasemi", RiskKey, new JsonObject
         {
             ["project"] = "PRJ-101", ["title"] = "ناپایداری سرویس صدور توکن در بار بالا", ["category"] = "technical",
@@ -690,11 +705,13 @@ public sealed class DemoPmo : IDemoWorkspace
             ["causes"] = "پیکربندی پیش‌فرض استخر اتصال پایگاه داده و نبود حافظهٔ نهان برای توکن‌های معتبر",
             ["consequences"] = "قطع خدمت شرکای بانکداری باز در ساعات اوج و جریمهٔ سطح خدمت قراردادها",
         }, ct);
+        await ctx.At(-11, "09:15", ct);
         await ctx.CompleteTask("pm.hosseini", token.Id, Risk.Assessment, null, new JsonObject
         {
             ["probability"] = 3, ["impact"] = 3, ["riskOwner"] = ctx.UserValue("dev.head"), ["strategy"] = "mitigate",
-            ["responseActions"] = "افزودن حافظهٔ نهان توکن، تنظیم استخر اتصال و تکرار آزمون بار پیش از استقرار", ["deadline"] = ctx.Day(14),
+            ["responseActions"] = "افزودن حافظهٔ نهان توکن، تنظیم استخر اتصال و تکرار آزمون بار پیش از استقرار", ["deadline"] = ctx.StepDay(14),
         }, ct: ct);
+        await ctx.At(-10, "13:50", ct);
         var loadTest = await ctx.UploadFile("dev.head", "گزارش-آزمون-بار-توکن.pdf", DemoFiles.Pdf("گزارش آزمون بار سرویس صدور توکن",
             "آزمون پس از افزودن حافظهٔ نهان و تنظیم استخر اتصال: ۱۵۰۰ درخواست در ثانیه به مدت یک ساعت.",
             "میانگین زمان پاسخ ۴۲ میلی‌ثانیه و نرخ خطا صفر بود."), DemoFiles.PdfType, ct);
@@ -702,13 +719,15 @@ public sealed class DemoPmo : IDemoWorkspace
         {
             ["actionsTaken"] = "حافظهٔ نهان توکن افزوده و استخر اتصال تنظیم شد؛ آزمون بار با ۱۵۰۰ درخواست در ثانیه بی‌خطا گذشت.", ["evidence"] = loadTest,
         }, ct: ct);
+        await ctx.At(-8, "10:20", ct);
         await ctx.CompleteTask("pm.hosseini", token.Id, Risk.Close, "approve", new JsonObject
         {
-            ["monitoringNotes"] = "نرخ خطای سرویس توکن پس از استقرار دو هفته زیر یک دهم درصد ماند.", ["closedOn"] = ctx.Day(0),
+            ["monitoringNotes"] = "نرخ خطای سرویس توکن در روزهای پس از استقرار زیر یک دهم درصد ماند.", ["closedOn"] = ctx.StepDay(),
         }, ct: ct);
         await ctx.ExpectEnded(token.Id, Risk.Closed, ct);
 
         // 4 × 5 = 20 («بحرانی»): the risk committee approves a budget for the response
+        await ctx.At(-10, "08:50", ct);
         var power = await ctx.StartCase("infra.head", RiskKey, new JsonObject
         {
             ["project"] = "PRJ-103", ["title"] = "تأخیر پیمانکار در راه‌اندازی برق اضطراری مرکز دادهٔ تازه", ["category"] = "vendor",
@@ -716,17 +735,20 @@ public sealed class DemoPmo : IDemoWorkspace
             ["causes"] = "تأخیر در ترخیص تجهیزات وارداتی و کمبود نیروی متخصص پیمانکار",
             ["consequences"] = "توقف مهاجرت، تمدید اجارهٔ مرکز دادهٔ فعلی و خطر قطع خدمت هنگام خاموشی",
         }, ct);
+        await ctx.At(-10, "11:30", ct);
         await ctx.CompleteTask("pm.hosseini", power.Id, Risk.Assessment, null, new JsonObject
         {
             ["probability"] = 4, ["impact"] = 5, ["riskOwner"] = ctx.UserValue("infra.head"), ["strategy"] = "mitigate",
             ["responseActions"] = "اجارهٔ ژنراتور سیار تا پایان نصب، اعمال جریمهٔ تأخیر قرارداد و مهاجرت مرحله‌ای سامانه‌های کم‌اهمیت",
-            ["deadline"] = ctx.Day(21),
+            ["deadline"] = ctx.StepDay(21),
         }, ct: ct);
+        await ctx.At(-8, "14:10", ct);
         await ctx.CompleteTask("it.deputy", power.Id, Risk.Committee, null, new JsonObject
         {
             ["committeeDecision"] = "approved", ["committeeBudget"] = 1_500_000_000,
             ["committeeNote"] = "اجارهٔ ژنراتور سیار با بودجهٔ یک و نیم میلیارد ریال تصویب شد؛ گزارش پیشرفت هر هفته به کمیته برسد.",
         }, ct: ct);
+        await ctx.At(-6, "09:30", ct);
         var generator = await ctx.UploadFile("infra.head", "صورت‌جلسهٔ-نصب-ژنراتور.pdf", DemoFiles.Pdf("صورت‌جلسهٔ تحویل و آزمون ژنراتور سیار",
             "ژنراتور سیار ۵۰۰ کیلوولت‌آمپری در محل مرکز دادهٔ تازه نصب و با بار کامل دو ساعت آزموده شد.",
             "پیمانکار تحویل UPS را تا دو هفتهٔ دیگر تعهد کرد."), DemoFiles.PdfType, ct);
@@ -734,13 +756,15 @@ public sealed class DemoPmo : IDemoWorkspace
         {
             ["actionsTaken"] = "ژنراتور سیار نصب و آزمون شد و جریمهٔ تأخیر به پیمانکار ابلاغ شد؛ دو سامانهٔ کم‌اهمیت منتقل شدند.", ["evidence"] = generator,
         }, ct: ct);
+        await ctx.At(-5, "11:00", ct);
         await ctx.CompleteTask("pm.hosseini", power.Id, Risk.Close, "approve", new JsonObject
         {
-            ["monitoringNotes"] = "برق اضطراری پایدار است؛ تحویل UPS در جلسهٔ هفتگی پروژه پیگیری می‌شود.", ["closedOn"] = ctx.Day(0),
+            ["monitoringNotes"] = "برق اضطراری پایدار است؛ تحویل UPS در جلسهٔ هفتگی پروژه پیگیری می‌شود.", ["closedOn"] = ctx.StepDay(),
         }, ct: ct);
         await ctx.ExpectEnded(power.Id, Risk.Closed, ct);
 
-        // waiting: 4 × 4 = 16 in the risk committee's queue
+        // waiting: 4 × 4 = 16, reported yesterday and assessed this morning, in the risk committee's queue
+        await ctx.Ago("P1DT4H", ct);
         var legacy = await ctx.StartCase("dev.head", RiskKey, new JsonObject
         {
             ["project"] = "PRJ-102", ["title"] = "وابستگی به تنها کارشناس سامانهٔ کارت قدیمی", ["category"] = "resource",
@@ -748,10 +772,11 @@ public sealed class DemoPmo : IDemoWorkspace
             ["causes"] = "نبود مستندات فنی سامانهٔ قدیمی و جانشین‌پروری نشدن در سال‌های گذشته",
             ["consequences"] = "توقف مهاجرت داده‌ها، خطای تبدیل در حساب کارت‌ها و تأخیر در بهره‌برداری",
         }, ct);
+        await ctx.Ago("PT2H", ct);
         await ctx.CompleteTask("pm.mohammadi", legacy.Id, Risk.Assessment, null, new JsonObject
         {
             ["probability"] = 4, ["impact"] = 4, ["riskOwner"] = ctx.UserValue("dev.head"), ["strategy"] = "mitigate",
-            ["responseActions"] = "مستندسازی فرایندهای تبدیل، آموزش دو کارشناس جانشین و قرارداد مشاورهٔ پس از بازنشستگی", ["deadline"] = ctx.Day(30),
+            ["responseActions"] = "مستندسازی فرایندهای تبدیل، آموزش دو کارشناس جانشین و قرارداد مشاورهٔ پس از بازنشستگی", ["deadline"] = ctx.StepDay(30),
         }, ct: ct);
         await ctx.ExpectQueued(legacy.Id, Risk.Committee, ["it.deputy", "pmo.head", "fin.deputy", "legal.head"], ct);
         ctx.Note($"PMO: risk {legacy.Number} (score 16) waits at «{Risk.Committee}» in the risk committee's queue.");
@@ -759,51 +784,70 @@ public sealed class DemoPmo : IDemoWorkspace
 
     private static async Task InvoiceCases(DemoContext ctx, CancellationToken ct)
     {
-        // the PMO asks for a correction once, then it is paid (1.21 billion rials with VAT: no deputy)
-        var api = await ctx.StartCase("pm.hosseini", InvoiceKey, await InvoiceData(ctx, "pm.hosseini", "PRJ-101", "آرمان", "ARM-1404-112", -12,
+        // the PMO asks for a correction once, then it is paid (1.21 billion rials with VAT: no deputy); a week from the PMO
+        // to the treasury
+        await ctx.At(-14, "10:00", ct);
+        var api = await ctx.StartCase("pm.hosseini", InvoiceKey, await InvoiceData(ctx, "pm.hosseini", "PRJ-101", "آرمان", "ARM-1404-112", -3,
             "فاز دوم درگاه API", "توسعهٔ سرویس‌های حساب و تراکنش درگاه بانکداری باز و مستندات API برای شرکا", 1_200_000_000, 35, ct), ct);
+        await ctx.At(-13, "11:20", ct);
         await ctx.CompleteTask("pmo.head", api.Id, Invoice.PmoControl, "revise",
             comment: "پیشرفت تأییدشدهٔ این فاز در گزارش ماهانه ۳۰ درصد است؛ مبلغ را بر همین پایه اصلاح کنید.", ct: ct);
+        await ctx.At(-12, "09:10", ct);
         await ctx.CompleteTask("pm.hosseini", api.Id, Invoice.Fix, null, new JsonObject { ["amount"] = 1_100_000_000, ["acceptedProgress"] = 30 }, ct: ct);
+        await ctx.At(-11, "14:30", ct);
         await ctx.CompleteTask("pmo.head", api.Id, Invoice.PmoControl, "approve", ct: ct);
+        await ctx.At(-10, "10:40", ct);
         await ctx.CompleteTask("fin.acc", api.Id, Invoice.Accounting, null, new JsonObject { ["accountCode"] = "520301", ["voucherNumber"] = "1404-2231" }, ct: ct);
+        await ctx.At(-9, "13:15", ct);
         await ctx.CompleteTask("fin.treasury", api.Id, Invoice.Payment, null, new JsonObject
         {
-            ["paymentDate"] = ctx.Day(-2), ["trackingNumber"] = "PAYA-1404-778120",
+            ["paymentDate"] = ctx.StepDay(), ["trackingNumber"] = "PAYA-1404-778120",
         }, ct: ct);
         await ctx.ExpectEnded(api.Id, Invoice.Paid, ct);
 
         // 2.64 billion rials with VAT: the IT deputy approves as well
-        var cards = await ctx.StartCase("pm.mohammadi", InvoiceKey, await InvoiceData(ctx, "pm.mohammadi", "PRJ-102", "افق", "OFQ-2291", -9,
+        await ctx.At(-11, "09:30", ct);
+        var cards = await ctx.StartCase("pm.mohammadi", InvoiceKey, await InvoiceData(ctx, "pm.mohammadi", "PRJ-102", "افق", "OFQ-2291", -4,
             "مرحلهٔ سوم: مهاجرت کارت‌ها", "مهاجرت داده‌های دو میلیون کارت به سامانهٔ تازه و آزمون یکپارچگی با شاپرک", 2_400_000_000, 70, ct), ct);
+        await ctx.At(-10, "13:00", ct);
         await ctx.CompleteTask("pmo.head", cards.Id, Invoice.PmoControl, "approve", ct: ct);
+        await ctx.At(-9, "10:20", ct);
         await ctx.CompleteTask("it.deputy", cards.Id, Invoice.DeputyApproval, "approve", comment: "با گزارش پیشرفت مرحلهٔ سوم مطابقت دارد.", ct: ct);
+        await ctx.At(-8, "11:45", ct);
         await ctx.CompleteTask("fin.acc", cards.Id, Invoice.Accounting, null, new JsonObject { ["accountCode"] = "520302", ["voucherNumber"] = "1404-2307" }, ct: ct);
+        await ctx.At(-7, "10:30", ct);
         await ctx.CompleteTask("fin.treasury", cards.Id, Invoice.Payment, null, new JsonObject
         {
-            ["paymentDate"] = ctx.Day(-1), ["trackingNumber"] = "SATNA-1404-310245",
+            ["paymentDate"] = ctx.StepDay(), ["trackingNumber"] = "SATNA-1404-310245",
         }, ct: ct);
         await ctx.ExpectEnded(cards.Id, Invoice.Paid, ct);
 
         // the reject path: the deputy turns down an advance for a project on hold
-        var racks = await ctx.StartCase("pm.hosseini", InvoiceKey, await InvoiceData(ctx, "pm.hosseini", "PRJ-103", "پارس", "PNT-0457", -5,
+        await ctx.At(-7, "09:00", ct);
+        var racks = await ctx.StartCase("pm.hosseini", InvoiceKey, await InvoiceData(ctx, "pm.hosseini", "PRJ-103", "پارس", "PNT-0457", -1,
             "پیش‌پرداخت تجهیزات", "خرید و نصب رک‌ها و کابل‌کشی ساخت‌یافتهٔ مرکز دادهٔ تازه", 3_000_000_000, 20, ct), ct);
+        await ctx.At(-6, "10:40", ct);
         await ctx.CompleteTask("pmo.head", racks.Id, Invoice.PmoControl, "approve", ct: ct);
+        await ctx.At(-5, "15:00", ct);
         await ctx.CompleteTask("it.deputy", racks.Id, Invoice.DeputyApproval, "reject",
             comment: "پروژه متوقف است؛ تا امضای قرارداد اجارهٔ فضای مرکز داده، پیش‌پرداخت تجهیزات انجام نمی‌شود.", ct: ct);
         await ctx.ExpectEnded(racks.Id, Rejected, ct);
 
-        // waiting: a penetration test's invoice at the treasury
-        var pentest = await ctx.StartCase("pm.mohammadi", InvoiceKey, await InvoiceData(ctx, "pm.mohammadi", "PRJ-102", "سپهر", "SPH-1404-031", -3,
+        // waiting: a penetration test's invoice, sent two days ago, at the treasury
+        await ctx.Ago("P2DT2H", ct);
+        var pentest = await ctx.StartCase("pm.mohammadi", InvoiceKey, await InvoiceData(ctx, "pm.mohammadi", "PRJ-102", "سپهر", "SPH-1404-031", -2,
             "آزمون نفوذ سامانهٔ کارت", "آزمون نفوذ جعبه‌خاکستری سامانهٔ تازهٔ کارت و آزمون دوباره پس از رفع آسیب‌پذیری‌ها", 850_000_000, 100, ct), ct);
+        await ctx.Ago("P1DT3H", ct);
         await ctx.CompleteTask("pmo.head", pentest.Id, Invoice.PmoControl, "approve", ct: ct);
+        await ctx.Ago("PT2H", ct);
         await ctx.CompleteTask("fin.acc", pentest.Id, Invoice.Accounting, null, new JsonObject { ["accountCode"] = "520302", ["voucherNumber"] = "1404-2364" }, ct: ct);
         await ctx.ExpectWaiting(pentest.Id, Invoice.Payment, "fin.treasury", ct);
         ctx.Note($"PMO: invoice {pentest.Number} waits at «{Invoice.Payment}» in fin.treasury's kartable.");
     }
 
-    /// <summary>An invoice's start data, with the contractor's invoice as a PDF uploaded by the project manager.</summary>
-    private static async Task<JsonObject> InvoiceData(DemoContext ctx, string manager, string project, string contractor, string number, int daysAgo,
+    /// <summary>An invoice's start data, with the contractor's invoice as a PDF uploaded by the project manager; the invoice
+    /// is dated <paramref name="dated"/> days from the day it is sent (<see cref="DemoContext.StepDay"/>).</summary>
+    private static async Task<JsonObject> InvoiceData(DemoContext ctx, string manager, string project, string contractor, string number, int dated,
         string period, string services, long amount, int progress, CancellationToken ct)
     {
         var c = Contractors.ByName(contractor);
@@ -812,7 +856,7 @@ public sealed class DemoPmo : IDemoWorkspace
             $"مبلغ پیش از مالیات: {PersianText.FormatNumber(amount)} ریال؛ مالیات بر ارزش افزوده ۱۰ درصد: {PersianText.FormatNumber(Math.Round(amount * 0.1m))} ریال."), DemoFiles.PdfType, ct);
         return new JsonObject
         {
-            ["project"] = project, ["contractor"] = c.NationalId, ["invoiceNumber"] = number, ["invoiceDate"] = ctx.Day(daysAgo), ["period"] = period,
+            ["project"] = project, ["contractor"] = c.NationalId, ["invoiceNumber"] = number, ["invoiceDate"] = ctx.StepDay(dated), ["period"] = period,
             ["services"] = services, ["amount"] = amount, ["acceptedProgress"] = progress, ["invoiceFile"] = file,
         };
     }
@@ -820,55 +864,66 @@ public sealed class DemoPmo : IDemoWorkspace
     private static async Task ChangeCases(DemoContext ctx, CancellationToken ct)
     {
         // a scope change: approved by the committee, the project manager updates the plan
+        await ctx.At(-9, "09:40", ct);
         var balance = await ctx.StartCase("dev.ghasemi", ChangeKey, new JsonObject
         {
             ["project"] = "PRJ-101", ["title"] = "افزودن سرویس استعلام لحظه‌ای مانده به درگاه API", ["changeType"] = "scope",
             ["description"] = "شرکای بانکداری باز سرویس استعلام لحظه‌ای مانده را خواسته‌اند که در دامنهٔ فاز دوم نیست.",
             ["justification"] = "سه شرکت فناوری مالی امضای قرارداد همکاری را به این سرویس مشروط کرده‌اند.", ["urgency"] = "urgent",
         }, ct);
+        await ctx.At(-8, "11:00", ct);
         await ctx.CompleteTask("pm.hosseini", balance.Id, Change.Analysis, null, new JsonObject
         {
             ["timeImpactDays"] = 20, ["costImpact"] = 900_000_000, ["scopeImpact"] = "یک سرویس تازه با آزمون امنیتی آن به فاز دوم افزوده می‌شود.",
             ["changeRisks"] = "فشار بر تیم توسعه هم‌زمان با آزمون بار", ["recommendation"] = "approve",
         }, ct: ct);
+        await ctx.At(-6, "14:30", ct);
         await ctx.CompleteTask("pmo.head", balance.Id, Change.Ccb, "approve", new JsonObject
         {
             ["ccbResolution"] = "با افزایش بیست‌روزهٔ زمان و ۹۰۰ میلیون ریال بودجه تصویب شد.",
         }, ct: ct);
+        await ctx.At(-5, "10:15", ct);
         await ctx.CompleteTask("pm.hosseini", balance.Id, Change.Apply, null, new JsonObject { ["baselineUpdated"] = true, ["newEndDate"] = ctx.Day(260) }, ct: ct);
         await ctx.ExpectEnded(balance.Id, Change.Applied, ct);
 
         // a time change: the go-live moves past the new year's holidays
+        await ctx.At(-8, "10:20", ct);
         var golive = await ctx.StartCase("infra.head", ChangeKey, new JsonObject
         {
             ["project"] = "PRJ-102", ["title"] = "جابه‌جایی استقرار سامانهٔ کارت به پس از تعطیلات نوروز", ["changeType"] = "time",
             ["description"] = "استقرار نهایی سامانهٔ کارت با پنجرهٔ توقف تغییرات پایان سال هم‌زمان شده است.",
             ["justification"] = "در پنجرهٔ توقف پایان سال هیچ تغییری در زیرساخت پرداخت مجاز نیست.", ["urgency"] = "normal",
         }, ct);
+        await ctx.At(-7, "13:30", ct);
         await ctx.CompleteTask("pm.mohammadi", golive.Id, Change.Analysis, null, new JsonObject
         {
             ["timeImpactDays"] = 25, ["costImpact"] = 0, ["scopeImpact"] = "دامنه و کیفیت تغییری نمی‌کند.",
             ["changeRisks"] = "هم‌زمانی با پایان قرارداد پشتیبانی سامانهٔ قدیمی", ["recommendation"] = "approve",
         }, ct: ct);
+        await ctx.At(-5, "09:50", ct);
         await ctx.CompleteTask("it.deputy", golive.Id, Change.Ccb, "approve", new JsonObject
         {
             ["ccbResolution"] = "تصویب شد؛ قرارداد پشتیبانی سامانهٔ قدیمی یک ماه تمدید شود.",
         }, ct: ct);
+        await ctx.At(-4, "11:10", ct);
         await ctx.CompleteTask("pm.mohammadi", golive.Id, Change.Apply, null, new JsonObject { ["baselineUpdated"] = true, ["newEndDate"] = ctx.Day(85) }, ct: ct);
         await ctx.ExpectEnded(golive.Id, Change.Applied, ct);
 
         // deferred until the regulator's rules are out
+        await ctx.At(-6, "11:30", ct);
         var cloud = await ctx.StartCase("dev.ghasemi", ChangeKey, new JsonObject
         {
             ["project"] = "PRJ-104", ["title"] = "تطبیق چهره با سرویس ابری به جای استقرار داخلی", ["changeType"] = "technical",
             ["description"] = "به جای خرید و استقرار موتور تطبیق چهره، از سرویس ابری یک ارائه‌دهندهٔ داخلی استفاده شود.",
             ["justification"] = "هزینهٔ راه‌اندازی کمتر و بهره‌برداری زودتر", ["urgency"] = "normal",
         }, ct);
+        await ctx.At(-5, "14:00", ct);
         await ctx.CompleteTask("pm.mohammadi", cloud.Id, Change.Analysis, null, new JsonObject
         {
             ["timeImpactDays"] = -40, ["costImpact"] = -1_200_000_000, ["scopeImpact"] = "نگهداری داده‌های چهره به بیرون از بانک می‌رود.",
             ["changeRisks"] = "انطباق با ضوابط نگهداری داده‌های زیستی مشتریان", ["recommendation"] = "defer",
         }, ct: ct);
+        await ctx.At(-3, "10:45", ct);
         await ctx.CompleteTask("dev.head", cloud.Id, Change.Ccb, "defer",
             comment: "تا اعلام ضوابط بانک مرکزی دربارهٔ سرویس‌های ابری، تصمیم به تعویق می‌افتد.", ct: ct);
         await ctx.ExpectEnded(cloud.Id, Change.Deferred, ct);
@@ -877,6 +932,7 @@ public sealed class DemoPmo : IDemoWorkspace
     private static async Task CharterCases(DemoContext ctx, CancellationToken ct)
     {
         // 6.5 billion rials: the PMO and the IT deputy approve, the PMO names the manager, the project joins the list
+        await ctx.At(-17, "09:10", ct);
         var complaints = await ctx.StartCase("dev.head", CharterKey, new JsonObject
         {
             ["name"] = "سامانهٔ یکپارچهٔ رسیدگی به شکایات مشتریان", ["code"] = "PRJ-106", ["sponsor"] = ctx.UserValue("it.deputy"),
@@ -888,15 +944,19 @@ public sealed class DemoPmo : IDemoWorkspace
             ["stakeholders"] = "معاونت بانکداری خرد، شعب، مرکز تماس و ادارهٔ حقوقی",
             ["initialRisks"] = "مقاومت شعب در برابر ثبت الکترونیکی و یکپارچگی با مرکز تماس",
         }, ct);
+        await ctx.At(-16, "10:30", ct);
         await ctx.CompleteTask("pmo.head", complaints.Id, Charter.PmoReview, "approve", new JsonObject
         {
             ["priority"] = "medium", ["pmoAssessment"] = "با راهبرد تجربهٔ مشتری هم‌راستاست و برآورد هزینه واقع‌بینانه است.",
         }, ct: ct);
+        await ctx.At(-15, "12:00", ct);
         await ctx.CompleteTask("it.deputy", complaints.Id, Charter.DeputyApproval, "approve", ct: ct);
+        await ctx.At(-14, "09:20", ct);
         await ctx.CompleteTask("pmo.head", complaints.Id, Charter.AssignManager, null, new JsonObject { ["projectManager"] = ctx.UserValue("pm.mohammadi") }, ct: ct);
         await ctx.ExpectEnded(complaints.Id, Charter.Started, ct);
 
         // 16 billion rials: returned once for a clearer estimate, then the CEO approves as well
+        await ctx.At(-13, "10:10", ct);
         var soc = await ctx.StartCase("infra.head", CharterKey, new JsonObject
         {
             ["name"] = "مرکز عملیات امنیت (SOC)", ["code"] = "PRJ-107", ["sponsor"] = ctx.UserValue("it.deputy"),
@@ -908,21 +968,27 @@ public sealed class DemoPmo : IDemoWorkspace
             ["stakeholders"] = "معاونت فناوری اطلاعات، ادارهٔ حقوقی، مدیریت ریسک",
             ["initialRisks"] = "کمبود نیروی متخصص امنیت و هزینهٔ مجوزهای سالانه",
         }, ct);
+        await ctx.At(-12, "13:20", ct);
         await ctx.CompleteTask("pmo.head", soc.Id, Charter.PmoReview, "revise", new JsonObject
         {
             ["priority"] = "high", ["pmoAssessment"] = "ضروری است؛ هزینهٔ نیروی سه‌نوبته و مجوزهای سالانه جدا برآورد شود.",
         }, comment: "هزینهٔ نیروی انسانی سه‌نوبته و هزینهٔ سالانهٔ مجوزها را جدا برآورد و در بودجه بیاورید.", ct: ct);
+        await ctx.At(-10, "09:30", ct);
         await ctx.CompleteTask("infra.head", soc.Id, Charter.Fix, null, new JsonObject
         {
             ["budget"] = 16_000_000_000,
             ["deliverables"] = "SIEM راه‌اندازی‌شده، تیم سه‌نوبته (۹ نفر)، دستورالعمل‌های پاسخ به حادثه، مجوزهای سه‌ساله، گزارش‌های ماهانهٔ تهدیدها",
         }, ct: ct);
+        await ctx.At(-9, "11:40", ct);
         await ctx.CompleteTask("pmo.head", soc.Id, Charter.PmoReview, "approve", new JsonObject
         {
             ["priority"] = "high", ["pmoAssessment"] = "برآورد اصلاح شد؛ با الزامات امنیتی بانک مرکزی هم‌راستاست.",
         }, ct: ct);
+        await ctx.At(-8, "10:00", ct);
         await ctx.CompleteTask("it.deputy", soc.Id, Charter.DeputyApproval, "approve", ct: ct);
+        await ctx.At(-7, "12:15", ct);
         await ctx.CompleteTask("ceo", soc.Id, Charter.CeoApproval, "approve", comment: "با اولویت بالا آغاز شود.", ct: ct);
+        await ctx.At(-6, "10:30", ct);
         await ctx.CompleteTask("pmo.head", soc.Id, Charter.AssignManager, null, new JsonObject { ["projectManager"] = ctx.UserValue("pm.hosseini") }, ct: ct);
         await ctx.ExpectEnded(soc.Id, Charter.Started, ct);
     }

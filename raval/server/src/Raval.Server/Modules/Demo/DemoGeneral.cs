@@ -169,35 +169,46 @@ public sealed class DemoGeneral : IDemoWorkspace
         await Suggestions(ctx, ct);
     }
 
-    /// <summary>Requests by different people, moved along the workflow by the head of infrastructure (who holds the
-    /// it-support role): one in each status, one of them resolved straight from «ثبت‌شده».</summary>
+    /// <summary>Requests by different people over the last two weeks, moved along the workflow by the head of infrastructure
+    /// (who holds the it-support role) within hours or a day: one in each status, one of them resolved straight from
+    /// «ثبت‌شده».</summary>
     private static async Task HelpDeskRequests(DemoContext ctx, CancellationToken ct)
     {
         const string head = HelpDesk.Head;
+        await ctx.At(-9, "08:20", ct);
         var slow = await Request(ctx, "dev.ghasemi", "کندی شدید رایانه پس از به‌روزرسانی ویندوز", "hardware", "high", "2241", "PC-1404-0311",
             "از دیروز پس از نصب به‌روزرسانی‌ها، باز شدن محیط توسعه چند دقیقه طول می‌کشد و رایانه مدام هنگ می‌کند.", ct);
+        await ctx.At(-9, "09:05", ct);
         var v = await Move(ctx, head, slow, new JsonObject { ["expert"] = ctx.UserValue(head) }, HelpDesk.InProgress, ct);
+        await ctx.At(-8, "14:30", ct);
         await Move(ctx, head, slow with { Version = v }, new JsonObject
         {
             ["resolution"] = "دیسک سخت رایانه رو به خرابی بود؛ با دیسک SSD جایگزین و سیستم‌عامل و ابزارها دوباره نصب شد.",
         }, HelpDesk.Resolved, ct);
 
+        await ctx.At(-6, "10:40", ct);
         var share = await Request(ctx, "pm.hosseini", "دسترسی به پوشهٔ مشترک پروژهٔ بانکداری باز", "access", "normal", "2318", null,
             "برای دو کارشناس تازهٔ پروژه دسترسی خواندن و نوشتن به پوشهٔ مشترک پروژهٔ PRJ-101 لازم است.", ct);
+        await ctx.At(-6, "13:15", ct);
         await Move(ctx, head, share, new JsonObject { ["expert"] = ctx.UserValue(head) }, HelpDesk.InProgress, ct);
 
+        await ctx.At(-3, "11:20", ct);
         await Request(ctx, "hr.expert", "گیر کردن کاغذ در چاپگر طبقهٔ دوم", "printer", "normal", "2107", "PR-1402-0045",
             "چاپگر مشترک امور کارکنان در هر چاپ چندبرگی کاغذ را گیر می‌اندازد.", ct);
 
+        await ctx.At(-2, "09:30", ct);
         var software = await Request(ctx, "fin.acc", "نصب نرم‌افزار صورت‌های مالی روی رایانهٔ شخصی", "software", "low", "2412", null,
             "نسخهٔ آزمایشی یک نرم‌افزار تهیهٔ صورت‌های مالی برای مقایسه با سامانهٔ فعلی لازم است.", ct);
+        await ctx.At(-1, "10:10", ct);
         await Move(ctx, head, software, new JsonObject
         {
             ["resolution"] = "این نرم‌افزار در فهرست نرم‌افزارهای مجاز بانک نیست؛ درخواست ارزیابی آن از مسیر معاونت مالی به کمیتهٔ فناوری فرستاده شود.",
         }, HelpDesk.Closed, ct);
 
+        await ctx.At(-1, "08:15", ct);
         var scanner = await Request(ctx, "sec.archive", "قطع شدن اسکنر دبیرخانه از شبکه", "network", "critical", "2011", "SC-1401-0007",
             "اسکنر دبیرخانه هر چند دقیقه از شبکه جدا می‌شود و ثبت نامه‌های وارده متوقف شده است.", ct);
+        await ctx.At(-1, "09:40", ct);
         await Move(ctx, head, scanner, new JsonObject
         {
             ["expert"] = ctx.UserValue(head), ["resolution"] = "نشانی IP اسکنر با دستگاه دیگری تداخل داشت؛ نشانی ثابت تازه داده شد.",
@@ -226,8 +237,10 @@ public sealed class DemoGeneral : IDemoWorkspace
         return ctx.ChangeRecord(username, HelpDeskKey, request.Id, request.Version, set, ct);
     }
 
+    /// <summary>Three suggestions over the last three weeks.</summary>
     private static async Task Suggestions(DemoContext ctx, CancellationToken ct)
     {
+        await ctx.At(-15, "12:40", ct);
         await ctx.AddRecord("hr.training", SuggestionsKey, new JsonObject
         {
             ["title"] = "کلاس‌های کوتاه آنلاین پیش از شروع ساعت کاری", ["area"] = "workplace",
@@ -235,6 +248,7 @@ public sealed class DemoGeneral : IDemoWorkspace
             ["proposal"] = "دوره‌های کوتاه سی‌دقیقه‌ای به‌صورت آنلاین و پیش از شروع ساعت کاری برگزار شود و ضبط آن‌ها در دسترس بماند.",
             ["benefits"] = "پوشش آموزشی بیشتر بدون تعطیلی باجه‌ها و کاهش هزینهٔ رفت‌وآمد",
         }, ct: ct);
+        await ctx.At(-8, "10:05", ct);
         await ctx.AddRecord("dev.ghasemi", SuggestionsKey, new JsonObject
         {
             ["title"] = "نوبت‌دهی اینترنتی برای خدمات حضوری شعب", ["area"] = "customers",
@@ -242,6 +256,7 @@ public sealed class DemoGeneral : IDemoWorkspace
             ["proposal"] = "در همراه‌بانک نوبت حضوری با انتخاب شعبه و ساعت گرفته شود و پیامک یادآوری فرستاده شود.",
             ["benefits"] = "کاهش زمان انتظار، پخش بار شعب در طول روز و رضایت بیشتر مشتریان",
         }, ct: ct);
+        await ctx.At(-4, "13:45", ct);
         await ctx.AddRecord("fin.treasury", SuggestionsKey, new JsonObject
         {
             ["title"] = "حذف چاپ رسید کاغذی تراکنش‌های داخلی", ["area"] = "costs",
