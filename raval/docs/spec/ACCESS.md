@@ -107,7 +107,11 @@ adds ABAC conditions, item-level row filters, validity windows and separation of
   renewed, a grant, a revoke (taking back a deny), broken or restored inheritance on an ACL read on a level rule's
   securable or under it, a document or folder moved — or restored where its folder no longer is — with what has
   permissions of its own in it, which then hangs under (and, while it inherits, reads) its new parent's ACL
-  (`IAclChangeGuard`, run by `Securables`; `Securables.Reparenting` for moves), and what takes something away, since a deny it carried may have withheld a
+  (`IAclChangeGuard`, run by `Securables`; `Securables.Reparenting` for moves; before it every ACL change — a grant or
+  share, an approved access request, one taken back, inheritance broken or restored, a classification — is put to the
+  modules' `IAclChangeRule`s, whether the person may make it now: the process module's `CaseAclRule` refuses a person an
+  open step of a case is about, for the case and its records, with 403 `step_subject` (`StepSubject`, MODULES.md §2),
+  and code that writes an ACL itself — a case's own securable made on first use — checks the same first), and what takes something away, since a deny it carried may have withheld a
   level and a dynamic group may read it: a membership or a role holding removed or ended (also by a group's owner), a
   group taken out of another, a group or a role deleted, an access review's removals (completing it by hand is
   refused; a review that applies itself leaves the lines behind the conflict unapplied, noted, and applies the rest).
