@@ -230,8 +230,9 @@ public class ReportPdfTests
         }
     }
 
-    /// <summary>The bars of a single series each wear the colour its visual gives their category, the rest the series' own; a
-    /// line keeps one colour.</summary>
+    /// <summary>The bars of a result of one measure each wear the colour its visual gives their category, the rest the series'
+    /// own; beside the previous period's, or of a result of more measures (even where the chart draws one of them), and on a
+    /// line, a series keeps one colour.</summary>
     [Fact]
     public void A_single_series_bars_wear_their_categories_colours()
     {
@@ -247,7 +248,6 @@ public class ReportPdfTests
         }
         // compared with the previous period, a bar's colour is its series' (beside the grey of the previous one)
         var compared = ByBranch();
-        compared.Columns.Add(Measure("m0Prev", "دورهٔ قبل"));
         foreach (var row in compared.Rows) row["m0Prev"] = 5;
         compared.ComparePeriod = new PeriodInfo(Nowruz.AddDays(-60), Nowruz.AddDays(-30), "۳۰ روز قبل");
         using (var pdf = PdfReader.Open(Pdf("شعبه‌ها", Coloured(compared, "bar", visual))))
@@ -255,6 +255,17 @@ public class ReportPdfTests
             var page = pdf.GetPage(1);
             Assert.Empty(PdfText.Filled(page, Error));
             Assert.Equal(Branches.Length + 1, PdfText.Filled(page, Info).Count);
+        }
+        // of two measures of two units the file draws the first alone, its bars in its colour (the screen draws both)
+        var amounts = ByBranch();
+        amounts.Columns.Add(Measure("m1", "مجموع مبلغ", "currency", "sum"));
+        foreach (var row in amounts.Rows) row["m1"] = 1e9;
+        using (var pdf = PdfReader.Open(Pdf("شعبه‌ها", Coloured(amounts, "bar", visual))))
+        {
+            var page = pdf.GetPage(1);
+            Assert.Empty(PdfText.Filled(page, Error));
+            Assert.Empty(PdfText.Filled(page, Warning));
+            Assert.Equal(Branches.Length, PdfText.Filled(page, Info).Count);
         }
         using (var pdf = PdfReader.Open(Pdf("شعبه‌ها", Coloured(ByBranch(), "line", visual))))
         {

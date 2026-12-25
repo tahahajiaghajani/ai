@@ -432,7 +432,9 @@ public static class ReportPdf
         var prev = ms[0].Key + "Prev";
         if (r.ComparePeriod is not null && rows.Any(x => x.ContainsKey(prev)))
             list.Add(new Series($"{ms[0].Label} ({r.ComparePeriod.Label})", Muted, rows.Select(x => Num(x[prev])).ToArray()));
-        if (!line && list.Count == 1)
+        // the bars of a result of one measure, drawn alone: each in its category's colour, when the visual gives one (the web's
+        // ownBars: a result of more measures is coloured by its measures, whichever of them a chart draws)
+        if (!line && list.Count == 1 && r.Measures.Count(m => m.Type != "date") == 1)
             list[0] = list[0] with { Own = [.. rows.Select(x => colors.Value(x[d.Key]) is { } hex ? PdfColor.Hex(hex) : (PdfColor?)null)] };
         return (rows.Select(x => Label(x, d)).ToList(), list, ms[0]);
     }
