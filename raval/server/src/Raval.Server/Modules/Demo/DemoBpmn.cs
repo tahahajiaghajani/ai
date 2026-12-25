@@ -193,21 +193,33 @@ public sealed class DemoAssignments
         ["includeSubUnits"] = includeSubUnits,
     };
 
-    /// <summary>The manager of a fixed unit.</summary>
-    public JsonObject UnitManager(string unitKey) => new()
+    /// <summary>The manager of a fixed unit; with <paramref name="notAbout"/> (a user field of the case form, e.g.
+    /// "employee") never the person the step is about: when they head the unit, the head of the nearest unit above.</summary>
+    public JsonObject UnitManager(string unitKey, string? notAbout = null) => NotAbout(new()
     {
         ["rule"] = "unitManager",
         ["unitFrom"] = "fixed",
         ["unitId"] = _ctx.Unit(unitKey).ToString(),
-    };
+    }, notAbout);
 
-    /// <summary>The manager of the unit a case variable names (an orgUnit field of the case form, e.g. "unit").</summary>
-    public JsonObject UnitManagerOf(string variable) => new()
+    /// <summary>The manager of the unit a case variable names (an orgUnit field of the case form, e.g. "unit"); with
+    /// <paramref name="notAbout"/> never the person the step is about, as <see cref="UnitManager"/>.</summary>
+    public JsonObject UnitManagerOf(string variable, string? notAbout = null) => NotAbout(new()
     {
         ["rule"] = "unitManager",
         ["unitFrom"] = "variable",
         ["unitVariable"] = variable,
-    };
+    }, notAbout);
+
+    /// <summary>A manager rule that passes over the person the user field <paramref name="variable"/> names
+    /// (<c>skipSubject</c>, docs/spec/MODULES.md: assignment rules).</summary>
+    private static JsonObject NotAbout(JsonObject rule, string? variable)
+    {
+        if (variable is null) return rule;
+        rule["skipSubject"] = true;
+        rule["subjectVariable"] = variable;
+        return rule;
+    }
 
     /// <summary>The person a case variable names: a user field of the case form (e.g. "projectManager", filled by the
     /// starter or by a lookup's fill, or "referTo", filled at an earlier step). The field must hold a person by then.</summary>

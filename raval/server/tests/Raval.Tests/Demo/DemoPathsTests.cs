@@ -25,10 +25,11 @@ namespace Raval.Tests.Demo;
 /// start it — as GET /api/processes/startable answers that person —, with data taking each branch (both sides of every
 /// condition's boundary, every outcome of its decisions, its loops) is driven to its end, each step completed by whoever it
 /// lands with (its assignee, or someone of its queue). No step may be left without an assignee or candidates, with someone
-/// the four-eyes rule keeps from doing it, or with an incident; every case ends where its branches say; and nobody approves
-/// a case twice — no person completes two of its approval steps. The new routes of the CEO and his deputies (a gateway on
-/// who started the case, a deputy's long leave to the CEO alone …) and of those who would otherwise approve a case twice are
-/// checked step by step as well.
+/// the four-eyes rule keeps from doing it, or with an incident; every case ends where its branches say; nobody approves
+/// a case twice — no person completes two of its approval steps —; and no step goes to the person the case is about (the
+/// employee a clearance clears) but those that are theirs by design. The new routes of the CEO and his deputies (a gateway
+/// on who started the case, a deputy's long leave to the CEO alone …), of those who would otherwise approve a case twice and
+/// of a clearance of a unit's head are checked step by step as well.
 /// </summary>
 public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) : IClassFixture<DemoFixture>
 {
@@ -222,6 +223,44 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
         Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
 
+    /// <summary>The handover of a clearance goes to the head of the employee's unit, and its final approval to the head of
+    /// personnel — but never to the employee the clearance is about: the clearance of a unit's head goes to the head of the
+    /// unit above (the training head's handover to the HR deputy, personnel's head's handover and final approval too), and the
+    /// clearance of anyone else stays with their unit's head.</summary>
+    [DbFact]
+    public async Task AClearanceNeverGoesToTheEmployeeItClears()
+    {
+        var ct = CancellationToken.None;
+        var ctx = await Context(ct);
+        var numbers = await FreshNumbers(ct);
+        var failures = new List<string>();
+        Task Expect(string employee, string unit, string end, params (string Task, string Actor)[] route) =>
+            ExpectRoute(ctx, numbers, failures, DemoHr.ClearanceKey, "hr.expert",
+                new Variant($"{employee} of «{unit}»", r => ClearanceStart(r, unit, employee), _ => Clearance.Done), end, route);
+        (string, string)[] Branches(string handover) =>
+            [(Clearance.Handover, handover), (Clearance.Equipment, "infra.head"), (Clearance.Finance, "fin.acc"), (Clearance.Documents, "sec.archive")];
+
+        // the head of training (the reproduction): not her own handover, the HR deputy's
+        await Expect("hr.training", "hr-training", Clearance.Done, [.. Branches("hr.deputy"), (Clearance.FinalApproval, "hr.head")]);
+        // the head of personnel: the handover and the final approval go to the head above him
+        await Expect("hr.head", "hr-personnel", Clearance.Done, [.. Branches("hr.deputy"), (Clearance.FinalApproval, "hr.deputy")]);
+        // the head of software development: the IT deputy
+        await Expect("dev.head", "it-dev", Clearance.Done, [.. Branches("it.deputy"), (Clearance.FinalApproval, "hr.head")]);
+        // an expert of the unit, or a former one: the unit's head, as before
+        await Expect("dev.ghasemi", "it-dev", Clearance.Done, [.. Branches("dev.head"), (Clearance.FinalApproval, "hr.head")]);
+        await Expect("ali.rezaei", "hr-training", Clearance.Done, [.. Branches("hr.training"), (Clearance.FinalApproval, "hr.head")]);
+
+        // the step tells why it is not the unit's own head's
+        var c = await ctx.StartCase("hr.expert", DemoHr.ClearanceKey, await ClearanceStart(new Run(ctx, DemoHr.ClearanceKey, new Starter("hr.expert", 0, 1),
+            new Variant("note", _ => Task.FromResult(new JsonObject()), _ => Clearance.Done), numbers), "hr-training", "hr.training"), ct);
+        var handover = await Db.One<(Guid? Assignee, string? Note)>(
+            "select assignee_id, config->>'note' from bpm.tasks where instance_id = @id and name = @name", new { id = c.Id, name = Clearance.Handover }, ct);
+        Assert.Equal(ctx.User("hr.deputy"), handover.Assignee);
+        Assert.Equal(AssignmentResolver.AboveSubjectNote, handover.Note);
+
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
     /// <summary>Drives one case of <paramref name="process"/> by <paramref name="starter"/> (each queue's step to its first
     /// member, or the variant's taker) and adds a failure unless it went <paramref name="route"/> step by step and ended at
     /// <paramref name="end"/>.</summary>
@@ -326,11 +365,14 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
             _ => null,
         }),
 
-        // the units are shared among the starters, so that the manager of every unit takes a handover
+        // the units are shared among the starters, so that the manager of every unit takes a handover — and every head of a
+        // unit is cleared once, whose handover is the head above's
         [DemoHr.ClearanceKey] = new(s =>
         [
             .. UnitKeys.Where((_, i) => i % s.Count == s.Index)
                 .Select(u => new Variant($"an employee of «{u}», cleared", r => ClearanceStart(r, u), _ => Clearance.Done)),
+            .. DemoDirectory.Units.Where((_, i) => i % s.Count == s.Index)
+                .Select(u => new Variant($"the head of «{u.Key}», cleared", r => ClearanceStart(r, u.Key, u.Manager), _ => Clearance.Done)),
             new("rejected at the final approval", r => ClearanceStart(r, UnitKeys[(s.Index * 5 + 3) % UnitKeys.Length]), _ => DemoHr.Rejected,
                 Decide((Clearance.FinalApproval, ["reject"]))),
         ], (r, task, actor) => task switch
@@ -547,9 +589,10 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
         ["duties"] = "پشتیبانی و توسعهٔ سامانه‌های واحد", ["skills"] = "تحلیل و برنامه‌نویسی", ["proposedSalary"] = salary, ["neededBy"] = r.Ctx.Day(45),
     });
 
-    private static Task<JsonObject> ClearanceStart(Run r, string unit) => Task.FromResult(new JsonObject
+    /// <summary>A clearance of <paramref name="employee"/> (default: one of the two former employees) of <paramref name="unit"/>.</summary>
+    private static Task<JsonObject> ClearanceStart(Run r, string unit, string? employee = null) => Task.FromResult(new JsonObject
     {
-        ["employee"] = r.Ctx.UserValue(r.Number % 2 == 0 ? "ali.rezaei" : "mina.sadri"), ["personnelNumber"] = $"{2000 + r.Number}",
+        ["employee"] = r.Ctx.UserValue(employee ?? (r.Number % 2 == 0 ? "ali.rezaei" : "mina.sadri")), ["personnelNumber"] = $"{2000 + r.Number}",
         ["unit"] = r.Ctx.UnitValue(unit), ["lastWorkingDay"] = r.Ctx.Day(-3), ["reason"] = "resignation", ["notes"] = "آزمون مسیر تسویه",
     });
 
@@ -640,7 +683,7 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
 
     private const string Charters = "charter";
 
-    private sealed record Result(DemoCase Case, IReadOnlyList<Step> Trail, string End);
+    private sealed record Result(DemoCase Case, IReadOnlyList<Step> Trail, string End, JsonObject Start);
 
     /// <summary>Whom a queue's step goes to: its first member (in the directory's order) or, case by case, each in turn.</summary>
     private enum QueuePick { First, Rotate }
@@ -657,7 +700,8 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
     private async Task<Result> Drive(Run run, QueuePick pick, CancellationToken ct)
     {
         var ctx = run.Ctx;
-        var c = await ctx.StartCase(run.Starter.Username, run.Process, await run.Variant.Start(run), ct);
+        var start = await run.Variant.Start(run);
+        var c = await ctx.StartCase(run.Starter.Username, run.Process, (JsonObject)start.DeepClone(), ct);
         var trail = new List<Step>();
         var visits = new Dictionary<string, int>(StringComparer.Ordinal);
         while (true)
@@ -667,7 +711,7 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
             if (incidents.Count > 0)
                 throw new PathFailure($"case {c.Number}: incident {string.Join("; ", incidents.Select(i => $"[{i.Kind}] at {i.NodeId}: {i.Error}"))} after {Route(trail)}");
             var (status, end) = await Db.One<(string Status, string? End)>("select status, end_reason from bpm.instances where id = @id", new { id = c.Id }, ct);
-            if (status == "completed") return new Result(c, trail, end ?? "");
+            if (status == "completed") return new Result(c, trail, end ?? "", start);
             if (status != "active") throw new PathFailure($"case {c.Number} is {status} after {Route(trail)}");
             var open = (await Db.Query<TaskRow>($"select {TaskRow.Columns} from bpm.tasks where instance_id = @id and status in ('open', 'waiting') order by created_at, id",
                 new { id = c.Id }, ct)).ToList();
@@ -737,11 +781,16 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
     }
 
     /// <summary>What the case should have done: end where its variant says, through the steps it must take and past the
-    /// ones it must skip — and nobody approves it twice: no person completes two of its approval steps (one step decided
-    /// again after a correction is one approval).</summary>
+    /// ones it must skip — nobody approves it twice: no person completes two of its approval steps (one step decided
+    /// again after a correction is one approval) —, and none of its steps goes to the person it is about
+    /// (<see cref="About"/>) but those that are theirs by design (<see cref="Theirs"/>).</summary>
     private static List<string> Expected(Run run, Result result)
     {
         var problems = new List<string>();
+        if (About(run, result) is { } about)
+            foreach (var own in result.Trail.Where(s => s.Actor == about && !Theirs(run.Process).Contains(s.Task)).Select(s => s.Task).Distinct())
+                if (!OnlyHolderSteps.Contains((run.Process, own, about)))
+                    problems.Add($"«{own}» went to {about}, whom the case is about");
         var end = run.Variant.End(result.Trail);
         if (result.End != end) problems.Add($"ended at «{result.End}», not «{end}»");
         foreach (var step in run.Variant.Through ?? [])
@@ -753,6 +802,50 @@ public sealed class DemoPathsTests(DemoFixture demo, ITestOutputHelper output) :
                 problems.Add($"{twice.Key} approves it twice: {string.Join(" and ", steps.Select(s => $"«{s}»"))}");
         return problems;
     }
+
+    /// <summary>The person a case is about: the employee a clearance clears; whoever asked, for a request of their own
+    /// (leave, recruitment, an invoice, a charter, a document to publish, a loan); nobody for a project's risk or change and
+    /// an outside sender's letter.</summary>
+    private static string? About(Run run, Result result) => run.Process switch
+    {
+        DemoHr.ClearanceKey => result.Start["employee"]?["id"]?.GetValue<string>() is { } id ? run.Ctx.UsernameOf(Guid.Parse(id)) : null,
+        DemoPmo.RiskKey or DemoPmo.ChangeKey or DemoEdms.LetterKey => null,
+        _ => run.Starter.Username,
+    };
+
+    /// <summary>The steps of a process that are the person's it is about by design: filling or correcting their own request
+    /// (the manager who asked for a recruit interviews the candidates; a request sent back for correction).</summary>
+    private static string[] Theirs(string process) => process switch
+    {
+        DemoHr.RecruitmentKey => [Recruitment.Interview],
+        DemoPmo.InvoiceKey => [Invoice.Fix],
+        DemoPmo.CharterKey => [Charter.Fix],
+        DemoEdms.ApprovalKey => [DocApproval.Fix],
+        _ => [],
+    };
+
+    /// <summary>
+    /// Steps that still go to the person the case is about, known and left open: the only holder of a business role does
+    /// its step of their own case — HR's expert registers her own leave and reviews, screens and contracts for her own
+    /// recruitment request, the secretariat's head publishes his own document, the archivist handles his own loan, the
+    /// PMO's head names the manager of his own charter, and the clearance of the holder of IT support or of the accountant's
+    /// role clears her own equipment or finances. The option that keeps a manager rule off the person a step is about does
+    /// not reach a role's holders; any other step that goes to that person fails.
+    /// </summary>
+    private static readonly HashSet<(string Process, string Task, string Person)> OnlyHolderSteps =
+    [
+        (DemoHr.LeaveKey, Leave.Registration, "hr.expert"),
+        (DemoHr.RecruitmentKey, Recruitment.HrReview, "hr.expert"),
+        (DemoHr.RecruitmentKey, Recruitment.Screening, "hr.expert"),
+        (DemoHr.RecruitmentKey, Recruitment.Contract, "hr.expert"),
+        (DemoHr.ClearanceKey, Clearance.Equipment, "infra.head"),
+        (DemoHr.ClearanceKey, Clearance.Finance, "fin.acc"),
+        (DemoEdms.ApprovalKey, DocApproval.Publish, "sec.head"),
+        (DemoEdms.LoanKey, Loan.ArchiveReview, "sec.archive"),
+        (DemoEdms.LoanKey, Loan.Handover, "sec.archive"),
+        (DemoEdms.LoanKey, Loan.Return, "sec.archive"),
+        (DemoPmo.CharterKey, Charter.AssignManager, "pmo.head"),
+    ];
 
     private static string Route(IReadOnlyList<Step> trail) =>
         trail.Count == 0 ? "the start" : string.Join(" → ", trail.Select(s => $"{s.Task} ({s.Actor}{(s.Outcome is null ? "" : ": " + s.Outcome)})"));
