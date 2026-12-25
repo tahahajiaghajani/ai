@@ -9,9 +9,11 @@ using Raval.Core.Access;
 using Raval.Core.Ai;
 using Raval.Core.Data;
 using Raval.Core.Hosting;
+using Raval.Core.Realtime;
 using Raval.Core.Resources;
 using Raval.Core.Settings;
 using Raval.Modules.Admin;
+using Raval.Modules.Identity;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Admin;
@@ -424,6 +426,88 @@ public class HealthAlertTests(TestApp app) : IClassFixture<TestApp>
         {
             await Db.Exec("update core.jobs set status = 'cancelled', finished_at = now() where kind in ('test.mail', 'test.core_banking') and status = 'dead'");
             await Db.Exec("delete from core.health_alerts where key = 'jobs:dead'");
+        }
+    }
+
+    /// <summary>
+    /// An email whose host the outbound guard refuses (a relay on this server that raval.json's outbound.allowLocal does
+    /// not name, as after an upgrade) fails for good and its job ends without a retry: the health page's «notifications»
+    /// check and the alert notify:email tell it to the system's administrators, quoting the refusal and the entry the host
+    /// needs; one delivery that goes resolves it, and the alert's own failing email does not keep re-telling it.
+    /// </summary>
+    [DbFact]
+    public async Task EmailsTheOutboundGuardRefusesAreToldWithTheEntryTheirHostNeeds()
+    {
+        await Quiet();
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var before = await settings.Get<NotificationSettings>();
+        var person = await app.CreateUser("notify_refused");
+        await app.CreateUser("notify_admin", admin: true);
+        var admin = await app.Login("notify_admin");
+        await Db.Exec("update iam.users set email = 'notify_refused@bank.local' where id = @person", new { person });
+        try
+        {
+            await settings.Set(new NotificationSettings { EmailEnabled = true, SmtpHost = "169.254.0.25", SmtpPort = 25, FromAddress = "raval@bank.local" }, null);
+            var s = new MonitoringSettings();
+            var now = DateTime.UtcNow;
+            Assert.Equal("ok", (await Alerts.Signals(s, now, default)).Single(x => x.Key == "notify:email").Severity);
+
+            // a notification as every other: delivered through the queue, refused by the guard, its job done (no retry)
+            await app.Services.GetRequiredService<Notifier>().Send(Notice.Of(person, "system.test", "اعلان آزمایشی", "متن", "/me"));
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            while (await Db.Scalar<string?>("""
+                       select d.status from core.notification_deliveries d join core.notifications n on n.id = d.notification_id
+                       where n.user_id = @person and d.channel = 'email'
+                       """, new { person }) is null)
+            {
+                Assert.True(watch.Elapsed < TimeSpan.FromMinutes(1), "the email was not tried within a minute");
+                await Task.Delay(200);
+            }
+            Assert.Equal("failed", await Db.Scalar<string>("""
+                select d.status from core.notification_deliveries d join core.notifications n on n.id = d.notification_id where n.user_id = @person
+                """, new { person }));
+
+            var signal = (await Alerts.Signals(s, now, default)).Single(x => x.Key == "notify:email");
+            Assert.Equal("warning", signal.Severity);
+            Assert.Contains("outbound.allowLocal", signal.Message);
+            Assert.Contains("«169.254.0.25:25»", signal.Message);
+            Assert.Equal("ok", (await Alerts.Signals(s, now, default)).Single(x => x.Key == "notify:sms").Severity);
+            var check = (await admin.GetJson("/api/admin/health"))["checks"]!.AsArray().Single(c => c!.Str("key") == "notifications")!;
+            Assert.Equal("warning", check.Str("status"));
+            Assert.Contains("«169.254.0.25:25»", check.Str("message"));
+
+            // told after its delay, to the system's administrators, opening the delivery log
+            Assert.Equal(0, await Alerts.Apply([signal], s, now, default));
+            Assert.Equal(1, await Alerts.Apply([signal], s, now.AddMinutes(16), default));
+            var told = (await Notices("notify:email")).ToList();
+            Assert.NotEmpty(told);
+            Assert.All(told, n =>
+            {
+                Assert.Equal("هشدار: ارسال ایمیل ناموفق است", n.Title);
+                Assert.Contains("«169.254.0.25:25»", n.Body);
+                Assert.Equal("/admin/notifications?tab=log", n.Link);
+            });
+            // the alert's own emails fail too: the problem is the same, not news
+            await Db.Exec("update core.notification_deliveries set updated_at = now() where status = 'failed'");
+            Assert.Equal(0, await Alerts.Apply((await Alerts.Signals(s, now, default)).Where(x => x.Key == "notify:email").ToList(), s, now.AddMinutes(50), default));
+
+            // one email that goes: resolved after ten quiet minutes
+            var went = Guid.NewGuid();
+            await Db.Exec("""
+                insert into core.notifications (id, user_id, kind, title) values (@went, @person, 'system.test', 'رفت');
+                insert into core.notification_deliveries (notification_id, channel, status, target, attempts, sent_at, updated_at)
+                values (@went, 'email', 'sent', 'notify_refused@bank.local', 1, now(), now() + interval '1 second');
+                """, new { went, person });
+            var fine = (await Alerts.Signals(s, now, default)).Where(x => x.Key == "notify:email").ToList();
+            Assert.Equal("ok", Assert.Single(fine).Severity);
+            Assert.Equal(0, await Alerts.Apply(fine, s, now.AddMinutes(70), default));
+            Assert.Equal(1, await Alerts.Apply(fine, s, now.AddMinutes(81), default));
+            Assert.StartsWith("رفع شد: ", (await Notices("notify:email")).Last().Title);
+        }
+        finally
+        {
+            await settings.Set(before, null);
+            await Db.Exec("delete from core.health_alerts where key like 'notify:%'");
         }
     }
 

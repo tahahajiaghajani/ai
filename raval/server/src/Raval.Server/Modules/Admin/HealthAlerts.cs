@@ -155,6 +155,22 @@ public static class AlertRules
             Perm.ManageQueue, Link: "/admin/queue?tab=dead", Latest: total == 0 ? null : latest);
     }
 
+    /// <summary>How long deliveries on a channel must have failed, with none going, before it is told (a failure retried
+    /// in the meantime goes and is never told).</summary>
+    public static readonly TimeSpan DeliveryDelay = TimeSpan.FromMinutes(15);
+
+    /// <summary>
+    /// Email or SMS whose deliveries failed with none going since (<see cref="DeliveryHealth"/>: a refused host, a gateway
+    /// that answers 4xx …, which end their jobs without a retry and would be told nowhere else): told after
+    /// <see cref="DeliveryDelay"/>, with the newest error and the outbound.allowLocal entries a refused host needs; again
+    /// after the repeat hours; resolved once a delivery goes or the channel is switched off. Not told again for each
+    /// failure (no <see cref="AlertSignal.Latest"/>): the alert's own email fails on a broken channel too. The notice
+    /// opens the delivery log.
+    /// </summary>
+    public static AlertSignal Delivery(ChannelHealth c) =>
+        new($"notify:{c.Channel}", "notify", c.Failing ? HealthRules.Warning : HealthRules.Ok, $"ارسال {c.Name} ناموفق است", c.Message,
+            Perm.ManageSystem, DeliveryDelay, Link: "/admin/notifications?tab=log");
+
     /// <summary>Handlers of this server given up after their time limit that still run (<see cref="JobWorker.Abandoned"/>).</summary>
     public static AlertSignal Abandoned(IReadOnlyList<AbandonedRun> runs, string machine) =>
         new($"jobs:abandoned@{machine}", "jobs", runs.Count > 0 ? HealthRules.Warning : HealthRules.Ok, $"کارهای بی‌پاسخ روی {machine}",
@@ -166,8 +182,8 @@ public static class AlertRules
 
 /// <summary>
 /// Health alerts: every server checks its rules every minute (disks, memory, its AI runtime and the certificate it
-/// serves, its job handlers that did not stop, and the queue the servers share: lanes that do not move, jobs that ran
-/// out of attempts) and tells the people who can act on
+/// serves, its job handlers that did not stop, the queue the servers share: lanes that do not move, jobs that ran
+/// out of attempts, and email and SMS that fail) and tells the people who can act on
 /// a problem — in the app and, as the notification template «system.alert» and their preferences allow, by email —
 /// once, again when it gets worse or after the repeat hours, and when it is resolved (<see cref="AlertPolicy"/>). It
 /// runs beside the queue, not in it: a stuck queue must not silence the alert about it. The state of each key is one
@@ -221,7 +237,8 @@ public sealed class HealthAlertService(
     {
         var list = new List<AlertSignal>();
         var backupFolder = BackupService.FolderOf(options);
-        var sameVolume = string.Equals(Root(options.DataDir), Root(backupFolder), StringComparison.OrdinalIgnoreCase);
+        // the folders' own volumes (a backups folder may be a mounted disk, a junction or a link under the data folder's)
+        var sameVolume = Volumes.Same(options.DataDir, backupFolder);
         // one notice for one disk: the backups on the data disk are told with it, to both audiences
         list.Add(AlertRules.Disk("disk:data", "دیسک داده‌ها", options.DataDir, HealthRules.Volume(options.DataDir),
             sameVolume ? Perm.ManageSystem | Perm.ManageBackups : Perm.ManageSystem, s, _machine));
@@ -247,6 +264,10 @@ public sealed class HealthAlertService(
             """, ct: ct)).ToList();
         list.Add(AlertRules.DeadJobs(dead.Select(d => (d.Kind, d.Count, d.LastHour)).ToList(), dead.Max(d => d.Latest)));
 
+        var notifications = await settings.Get<NotificationSettings>(ct);
+        foreach (var channel in await DeliveryHealth.Of(db, notifications, services.GetService<Raval.Core.Security.OutboundGuard>(), ct))
+            list.Add(AlertRules.Delivery(channel));
+
         list.Add(AlertRules.Memory(governor.Current, s, _machine));
         list.Add(AlertRules.Ai(ai.Status(), s, _machine));
         list.Add(AlertRules.Certificate(ServedCertificateExpiry(), now, s, _machine));
@@ -260,11 +281,6 @@ public sealed class HealthAlertService(
         if (options.Server.HttpsPort <= 0) return null;
         try { return services.GetKeyedService<X509Certificate2>(ServerHost.CertificateKey)?.NotAfter.ToUniversalTime(); }
         catch (Exception e) { log.LogWarning(e, "health alerts: the HTTPS certificate could not be read"); return null; }
-    }
-
-    private static string? Root(string folder)
-    {
-        try { return Path.GetPathRoot(Path.GetFullPath(folder)); } catch { return null; }
     }
 
     /// <summary>Records the signals and sends the notices they call for (see <see cref="AlertPolicy"/>).</summary>

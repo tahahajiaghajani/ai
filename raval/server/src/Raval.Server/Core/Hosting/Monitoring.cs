@@ -76,14 +76,14 @@ public static class HealthRules
     public static string Certificate(double daysLeft, MonitoringSettings s) =>
         daysLeft < 7 ? Critical : daysLeft < s.CertificateWarnDays ? Warning : Ok;
 
-    /// <summary>Free and total bytes of the volume a folder is on (it is created when missing), or null.</summary>
+    /// <summary>Free and total bytes of the volume a folder is on (it is created when missing), or null: the folder's own
+    /// volume, not its path's root (<see cref="Volumes"/>).</summary>
     public static (long Free, long Total)? Volume(string folder)
     {
         try
         {
             Directory.CreateDirectory(folder);
-            var d = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!);
-            return (d.AvailableFreeSpace, d.TotalSize);
+            return Volumes.Measure(folder);
         }
         catch { return null; }
     }

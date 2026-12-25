@@ -150,6 +150,69 @@ public class CaseNumberTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(12, numbers.Distinct().Count());
     }
 
+    /// <summary>A form used on its own long before a process starts with it, numbered in the form's pattern: the first case
+    /// does not walk the form's numbers one by one (nor give up and keep a number another record has) — it moves past the
+    /// highest the form has and its record takes the same number.</summary>
+    [DbFact]
+    public async Task AFormWithManyRecordsBeforeItsFirstCaseGivesTheCaseANumberNoRecordHas()
+    {
+        var s = await Make("cn6", numbering: null);
+        for (var i = 1; i <= 25; i++) Assert.Equal($"{Year}-{i:D5}", (await Direct(s, $"درخواست مستقیم {i}")).Number);
+        var a = await Start(s, "پروندهٔ نخست");
+        Assert.Equal($"{Year}-00026", a.Number);
+        var record = await RecordOf(a.Id);
+        Assert.Equal((a.Number, a.Number), (record.Number, record.Tracking));
+        var b = await Start(s, "پروندهٔ دوم");
+        Assert.Equal($"{Year}-00027", b.Number);
+        Assert.Equal(b.Number, (await RecordOf(b.Id)).Number);
+        // the form's own numbering goes on after them, and no number names two records
+        Assert.Equal($"{Year}-00028", (await Direct(s, "پس از پرونده‌ها")).Number);
+        var numbers = (await app.Database.Db.Query<string>("select number from forms.records where form_id = @form", new { form = s.Form })).ToList();
+        Assert.Equal(28, numbers.Distinct().Count());
+        // the search of the case's number finds its own record, not another
+        var found = (await s.Admin.GetJson($"/api/search?q={Uri.EscapeDataString(a.Number)}"))["groups"]!.AsArray()
+            .Single(g => g!["kind"]!.GetValue<string>() == "records")!["items"]!.AsArray();
+        Assert.Equal(record.Id, Assert.Single(found)!["id"]!.GetValue<Guid>());
+    }
+
+    /// <summary>Two processes start with one form, both numbered in its pattern, one far ahead of the other: each case of
+    /// either takes a number no record of the form has, and its record the same.</summary>
+    [DbFact]
+    public async Task TwoProcessesOnOneFormOneFarAheadNeverGiveACaseAnotherRecordsNumber()
+    {
+        var s = await Make("cn7", numbering: null);
+        var adminId = await app.Database.Db.Scalar<Guid>("select id from iam.users where username = 'cn7_admin'");
+        var ws = await app.Database.Db.Scalar<Guid>("select workspace_id from forms.forms where id = @form", new { form = s.Form });
+        var other = (await s.Admin.PostJson("/api/processes", new { workspaceId = ws, key = "cn7other", name = "درخواست دیگر" }))["id"]!.GetValue<Guid>();
+        await s.Admin.PutJson($"/api/processes/{other}/draft", new
+        {
+            xml = B.Doc($$"""
+                {{B.Start("start", new { form = new { key = "cn7-request" } })}}
+                {{B.User("review", new { assignment = B.ToUser(adminId) }, "بررسی")}}
+                {{B.End()}}{{B.Flows("start", "review", "end")}}
+                """),
+        });
+        await s.Admin.PostJson($"/api/processes/{other}/publish", new { note = "نسخهٔ نخست" });
+        var second = s with { Process = other };
+
+        var ahead = new List<(Guid Id, string Number)>();
+        for (var i = 1; i <= 22; i++) ahead.Add(await Start(s, $"پروندهٔ پیشرو {i}"));
+        Assert.Equal($"{Year}-00022", ahead[^1].Number);
+        var behind = await Start(second, "نخستین پروندهٔ فرایند دیگر");
+        Assert.Equal($"{Year}-00023", behind.Number);
+        Assert.Equal(behind.Number, (await RecordOf(behind.Id)).Number);
+        var next = await Start(s, "پروندهٔ پیشرو پس از آن");
+        Assert.Equal($"{Year}-00024", next.Number);
+        Assert.Equal(next.Number, (await RecordOf(next.Id)).Number);
+
+        var cases = (await app.Database.Db.Query<(string Case, string Record)>("""
+            select i.number, r.number from bpm.instances i join forms.records r on r.id = i.record_id where r.form_id = @form
+            """, new { form = s.Form })).ToList();
+        Assert.Equal(24, cases.Count);
+        Assert.All(cases, c => Assert.Equal(c.Case, c.Record));
+        Assert.Equal(24, cases.Select(c => c.Case).Distinct().Count());
+    }
+
     /// <summary>The case's record made at its first step, not at its start: it takes the case's number too — unless the
     /// form has a record with it already, and then the form's own (a case already started keeps its number).</summary>
     [DbFact]

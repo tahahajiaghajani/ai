@@ -149,4 +149,47 @@ public class SearchExcerptTests
         Assert.Null(SearchWords.Of("«؟!»", SearchForm.Records));
         Assert.Null(SearchWords.Of("", SearchForm.Documents));
     }
+
+    /// <summary>The texts are read as they are asked for, and none after one that holds every word of the search: no text
+    /// after it could come before it.</summary>
+    [Fact]
+    public void NoTextIsReadAfterOneHoldingEveryWord()
+    {
+        static IEnumerable<ExcerptSource> Sources()
+        {
+            yield return new ExcerptSource("موضوع", "وام مسکن");
+            yield return new ExcerptSource("شرح", "درخواست وام مسکن کارکنان شعبه");
+            throw new InvalidOperationException("a text after one holding every word was read");
+        }
+        var e = Excerpts.Of(SearchWords.Of("مسکن کارکنان", SearchForm.Records)!, SearchForm.Records, null, Sources());
+        Assert.Equal("شرح: درخواست وام مسکن کارکنان شعبه", e!.Text);
+    }
+
+    /// <summary>
+    /// A record's excerpt reads the first <see cref="SearchService.ExcerptChars"/> characters of each value, and no further
+    /// value once that many are read (its search text ends after a whole field the same way): a value of megabytes costs
+    /// no more than its first hundred thousand characters.
+    /// </summary>
+    [Fact]
+    public void ARecordsExcerptReadsTheFirstOfEachValueAndNoFurtherOnceItHasReadEnough()
+    {
+        var schema = Raval.Modules.Forms.Model.ParsedSchema.Parse(System.Text.Json.Nodes.JsonNode.Parse("""
+            {"components":[
+              {"type":"textarea","key":"long","label":"شرح"},
+              {"type":"text","key":"next","label":"پیگیری"},
+              {"type":"text","key":"past","label":"پس از آن"}
+            ]}
+            """)!.AsObject());
+        var data = new System.Text.Json.Nodes.JsonObject
+        {
+            ["long"] = "آغاز " + new string('ب', 3 * SearchService.ExcerptChars),
+            ["next"] = "پیگیری شعبه",
+            ["past"] = "یادداشت پایانی",
+        };
+        var sources = SearchService.RecordSources(schema, data, schema).ToList();
+        Assert.Equal(["شرح", "پیگیری"], sources.Select(x => x.Label));
+        Assert.Equal(SearchService.ExcerptChars, sources[0].Text.Length);
+        Assert.StartsWith("آغاز ", sources[0].Text);
+        Assert.Equal("پیگیری شعبه", sources[1].Text);
+    }
 }

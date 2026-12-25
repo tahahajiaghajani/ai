@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dapper;
 using Npgsql;
+using Raval.Core.Hosting;
 
 namespace Raval.App.Install;
 
@@ -172,7 +173,7 @@ internal static class StatusCommand
         };
         try
         {
-            var free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(dataDir))!).AvailableFreeSpace;
+            var free = Volumes.Measure(dataDir).Free;
             disk["freeBytes"] = free;
             if (free < 5L * 1024 * 1024 * 1024) problems.Add($"only {ModelFiles.FormatSize(free)} free on the data disk");
         }

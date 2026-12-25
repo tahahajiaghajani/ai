@@ -1156,6 +1156,87 @@ public class PackageRestoreTests
         }
     }
 
+    /// <summary>
+    /// A package written by a newer PostgreSQL than this server's (the demo package of a release built on PostgreSQL 17,
+    /// uploaded to a server on 16) is refused when it is uploaded, in Persian and naming both versions — not after the
+    /// server has stopped for its restore, where pg_restore would fail on its archive's header — and nothing of it is kept.
+    /// </summary>
+    [DbFact]
+    public async Task A_package_of_a_newer_PostgreSQL_is_refused_at_the_upload()
+    {
+        await using var s = await PackageServer.Start();
+        await s.User("pgv_admin", admin: true);
+        var admin = await s.Login("pgv_admin");
+        var package = Temp("pg.ravbak");
+        var newer = Temp("pg-newer.ravbak");
+        try
+        {
+            await BackupPackage.Write(s.Options, s.Options.Db.Database, s.Options.BlobsDir, package, "export", CancellationToken.None);
+            Assert.Equal(await PgVersions.Server(s.Options, CancellationToken.None), PgVersions.Major(BackupPackage.Inspect(package).PgVersion));
+            await WithManifest(package, newer, m => m["pgVersion"] = "99.1 (Debian 99.1-1.pgdg120+1)");
+            var server = (await PgVersions.Server(s.Options, CancellationToken.None))!.Value;
+            var (status, body) = await PackageServer.Upload(admin, newer);
+            Assert.Equal((400, "newer_postgres"), (status, body.Str("code")));
+            Assert.Contains("PostgreSQL ۹۹", body.Str("title"));
+            Assert.Contains($"PostgreSQL {Raval.Core.Persian.PersianText.ToPersianDigits(server.ToString())}", body.Str("title"));
+            Assert.Empty(Directory.EnumerateFiles(StagedRestore.IncomingFolder(s.Options)));
+            // the package of this server's own PostgreSQL is taken
+            Assert.Equal(200, (await PackageServer.Upload(admin, package)).Status);
+        }
+        finally
+        {
+            BackupPackage.TryDelete(package);
+            BackupPackage.TryDelete(newer);
+        }
+    }
+
+    /// <summary>A copy of a package whose manifest is changed by <paramref name="change"/>.</summary>
+    internal static async Task WithManifest(string package, string to, Action<JsonObject> change)
+    {
+        using var from = System.IO.Compression.ZipFile.OpenRead(package);
+        using var into = System.IO.Compression.ZipFile.Open(to, System.IO.Compression.ZipArchiveMode.Create);
+        foreach (var e in from.Entries)
+        {
+            var n = into.CreateEntry(e.FullName, System.IO.Compression.CompressionLevel.NoCompression);
+            await using var w = n.Open();
+            await using var r = e.Open();
+            if (e.FullName == "manifest.json")
+            {
+                var m = JsonNode.Parse(r)!.AsObject();
+                change(m);
+                await w.WriteAsync(Encoding.UTF8.GetBytes(m.ToJsonString()));
+            }
+            else await r.CopyToAsync(w);
+        }
+    }
+
+    /// <summary>A dump whose archive format is newer than this server's pg_restore reads (a backup names no PostgreSQL):
+    /// pg_restore's refusal of its header is said in Persian, with the version of the pg_restore that refused it.</summary>
+    [DbFact]
+    public async Task A_dump_of_a_newer_PostgreSQL_is_refused_in_Persian()
+    {
+        var o = new RavalOptions { DataDir = Path.Combine(Path.GetTempPath(), $"raval-pgv-{Guid.NewGuid():N}") };
+        Directory.CreateDirectory(o.LogsDir);
+        var dump = Temp("newer.dump");
+        // a custom-format archive's header, of a format version no pg_restore of today reads
+        File.WriteAllBytes(dump, [.. "PGDMP"u8, 1, 99, 0, 4, 8, 8, 1, .. new byte[64]]);
+        try
+        {
+            using var log = new RestoreLog(o, "test", (ILogger?)null);
+            var refused = await Assert.ThrowsAsync<RestoreRefusedException>(() =>
+                RestoreToc.Plan(o, dump, Temp("restore.list"), new HashSet<string> { "core" }, log, CancellationToken.None));
+            Assert.Contains("pg_restore", refused.Message);
+            Assert.Contains("تازه‌تری", refused.Message);
+            var tools = (await PgVersions.Restore(o, CancellationToken.None))!.Value;
+            Assert.Contains($"PostgreSQL {Raval.Core.Persian.PersianText.ToPersianDigits(tools.ToString())}", refused.Message);
+        }
+        finally
+        {
+            BackupPackage.TryDelete(dump);
+            Directory.Delete(o.DataDir, true);
+        }
+    }
+
     [DbFact]
     public async Task A_package_of_a_newer_version_is_refused_at_the_upload()
     {

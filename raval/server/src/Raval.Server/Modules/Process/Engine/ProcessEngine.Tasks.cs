@@ -75,6 +75,30 @@ public sealed partial class ProcessEngine
 
     internal static string SubjectMessage(string name) => $"این مرحله دربارهٔ «{name}» است و به خودِ او سپرده نمی‌شود.";
 
+    /// <summary>Why a person an open step of a case is about does not manage that case (<see cref="SubjectRefused"/>).</summary>
+    public const string ManagedByOthers = "مرحلهٔ بازی از این پرونده دربارهٔ خودِ شماست؛ تا آن مرحله باز است، پرونده را دیگران مدیریت می‌کنند.";
+
+    /// <summary>
+    /// Whether an open step of the case — or of a case of its call tree — is about the person (<see cref="TaskRow.Subjects"/>).
+    /// They manage that case no more than they hold the step: as one of its managers they would forward, copy or reassign the
+    /// step about them, or cancel, suspend, migrate the case or change its variables — so the case's managers are others
+    /// until the step is done (<see cref="ManagesCase"/>, <c>ProcessQueries.InstanceRights</c>).
+    /// </summary>
+    public async Task<bool> AboutThem(UserContext who, InstanceRow i, CancellationToken ct) =>
+        who.User is { } u && await db.Scalar<bool>("""
+            select exists(select 1 from bpm.tasks t join bpm.instances x on x.id = t.instance_id
+                          where (x.root_instance_id = @root or x.id = @root) and t.status in ('open', 'waiting') and @me = any(t.subjects))
+            """, new { root = i.RootInstanceId ?? i.Id, me = u.Id }, ct);
+
+    /// <summary>ManageInstances on the case, refused (<see cref="SubjectRefused"/>) to a person an open step of it is about
+    /// (<see cref="AboutThem"/>).</summary>
+    private async Task<bool> ManagesCase(UserContext who, InstanceRow i, ProcessRow p, CancellationToken ct)
+    {
+        if (!await CanManage(who, i, p, ct)) return false;
+        if (await AboutThem(who, i, ct)) throw new ApiException(403, SubjectRefused, ManagedByOthers);
+        return true;
+    }
+
     /// <summary>The person holding the task (maker-checker applied: the excluded people of an approval step hold nothing). Acting
     /// on it, they have it open (<see cref="Opened"/>): a forward to them can no longer be recalled.</summary>
     private async Task<Acting> Holder(EngineRun run, UserContext who, TaskRow task, InstanceState inst, CancellationToken ct)
@@ -86,7 +110,7 @@ public sealed partial class ProcessEngine
     }
 
     /// <summary>Actions a case manager may take too (forward, CC): the holder (maker-checker applied; they have it open, as in
-    /// <see cref="Holder"/>), else a manager of the case (null).</summary>
+    /// <see cref="Holder"/>), else a manager of the case (null) — never a person an open step of it is about.</summary>
     private async Task<Acting?> HolderOrManager(EngineRun run, UserContext who, TaskRow task, InstanceState inst, CancellationToken ct)
     {
         var acting = await ActingFor(who, task, inst.Process, ct);
@@ -95,7 +119,7 @@ public sealed partial class ProcessEngine
             await Opened(run, acting, task, ct);
             return acting;
         }
-        if (await CanManage(who, inst.Row, inst.Process, ct)) return null;
+        if (await ManagesCase(who, inst.Row, inst.Process, ct)) return null;
         if (acting is not null) throw MakerCheckerError();
         throw ApiException.Forbidden("این کار در کارتابل شما نیست.");
     }
@@ -484,7 +508,7 @@ public sealed partial class ProcessEngine
     public Task Reassign(UserContext who, Guid taskId, ReassignInput input, CancellationToken ct) => TaskOp(who, taskId, async (run, inst, task) =>
     {
         if (!task.Open) throw ApiException.Conflict("این کار بسته شده است.");
-        if (!await CanManage(who, inst.Row, inst.Process, ct)) throw ApiException.Forbidden();
+        if (!await ManagesCase(who, inst.Row, inst.Process, ct)) throw ApiException.Forbidden();
         await AffectCandidates(run, task, ct);
         if (input.UserId is { } u)
         {

@@ -549,17 +549,25 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
     }
 
     // ====================================================================================== single case rights
-    public sealed record Rights(bool View, bool Monitor, bool Manage, bool Participant, bool ManagePermissions);
+    /// <param name="Subject">ManageInstances is granted, but an open step of the case is about the person
+    /// (<see cref="ProcessEngine.AboutThem"/>): until it is done the case's managers are others, so <paramref name="Manage"/> is false.</param>
+    public sealed record Rights(bool View, bool Monitor, bool Manage, bool Participant, bool ManagePermissions, bool Subject = false);
 
     public async Task<Rights> InstanceRights(UserContext who, InstanceRow i, ProcessRow p, CancellationToken ct)
     {
         if (who.IsSystem) return new Rights(true, true, true, true, true);
-        var manage = await engine.RowGrant(who, i, p, Perm.ManageInstances, ct);
-        var monitor = manage || await engine.RowGrant(who, i, p, Perm.MonitorInstances, ct);
+        var granted = await engine.RowGrant(who, i, p, Perm.ManageInstances, ct);
+        var monitor = granted || await engine.RowGrant(who, i, p, Perm.MonitorInstances, ct);
+        var subject = granted && await engine.AboutThem(who, i, ct);
         var participant = await engine.IsParticipant(who, i, p, ct);
         var managePerms = await access.Has(who, i.SecurableId ?? p.SecurableId, Perm.ManagePermissions, ct);
-        return new Rights(monitor || participant, monitor, manage, participant, managePerms);
+        return new Rights(monitor || participant, monitor, granted && !subject, participant, managePerms, subject);
     }
+
+    /// <summary>The refusal of a case action to someone whose <see cref="Rights"/> do not let them manage the case.</summary>
+    public static ApiException ManageRefusal(Rights rights) => rights.Subject
+        ? new ApiException(403, ProcessEngine.SubjectRefused, ProcessEngine.ManagedByOthers)
+        : ApiException.Forbidden("مدیریت پرونده‌های این فرایند در اختیار شما نیست.");
 
     public async Task<(InstanceRow Instance, ProcessRow Process, Rights Rights)> Instance(UserContext who, Guid id, CancellationToken ct)
     {

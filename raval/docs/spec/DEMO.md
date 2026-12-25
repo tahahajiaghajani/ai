@@ -105,6 +105,14 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
    - It needs ManageBackups and a system administrator.
    - The response is `BackupPackage.Inspect` plus the key situation (`sameKey` or `otherKey`) and the version check.
      A package of a **newer** version is refused: «ابتدا نسخهٔ … را نصب کنید».
+   - So is a package written by a **newer PostgreSQL** (its manifest's `pgVersion`) than this server's database
+     (`server_version_num`) or its `pg_restore` (db.pgBinDir's, else PATH's): `pg_dump` writes an archive format an
+     older `pg_restore` does not read («unsupported version (1.16) in file header»), so such a package could never be
+     restored here. It is refused at the upload (400 `newer_postgres`, «این بسته با PostgreSQL ۱۷ ساخته شده و پایگاه
+     دادهٔ این سرور PostgreSQL ۱۶ است؛ ابتدا PostgreSQL ۱۷ یا تازه‌تر را نصب کنید …») — a package of its own major
+     version or an older one is taken —, again when its restore is applied, and by `raval restore` before the service
+     is stopped (`PgVersions`). A backup's dump names no PostgreSQL: `pg_restore`'s refusal of its header is said in
+     Persian, with the version of the `pg_restore` that refused it.
 2. **Confirm.** `POST /api/admin/backups/import/{id}/restore` takes:
    - `{confirm: "بازگردانی"}`;
    - re-authentication (`AuthModule.Reauthenticate`: password, or the second factor's code when the person has one);
@@ -201,7 +209,7 @@ Tests:
 - the TOC filter refuses an event trigger or a foreign server;
 - zip slip and a size bomb are refused; so is a zip whose end record (or Zip64 record) declares more entries than the
   limit or than its length can hold, before .NET reads its central directory into memory;
-- a newer version is refused;
+- a newer version is refused; so is a package of a newer PostgreSQL, at the upload, and a dump of one in Persian;
 - same key versus other key: the audit chain verifies after the restore, and the foreign rows are kept;
 - rights: an administrator without ManageBackups is refused, and an API token is refused with `session_required`;
 - the endpoints are in `ApiScopes` on purpose (scope admin).
@@ -232,6 +240,18 @@ UNC path — those are raval.json's (`RavalOptions`); hosts called by function s
 | SMTP (notifications, report deliveries, the email connector) | settings `notifications.smtpHost`/`smtpPort` | connected by `OutboundGuard.Connect`, MailKit handed the socket; credentials only the settings' own | `OutboundGuardTests.Smtp_and_the_directory_reach_no_local_address_unless_raval_json_names_it` |
 | LDAP (sign-in, sync) | settings `directory.host`, `fallbackHosts` | every address of the host passes `OutboundGuard.Check` before the library connects; bind is Basic with the settings' account or anonymous — never Negotiate with the service's Windows credentials | same test |
 | Restore confirmation | the person restoring | says in Persian that the file's accounts and passwords replace the server's, and to restore only a file from a trusted source | `PackageRestore.test.tsx`, `BackupRestoreTests.The_restore_prompt_says_that_the_files_accounts_replace_the_servers` |
+
+A refusal is not silent. An email or SMS the guard refuses fails for good (its job ends without a retry) and is told:
+the health page's check «اعلان‌ها (ایمیل و پیامک)» and the alerts `notify:email` / `notify:sms` (`DeliveryHealth`,
+`AlertRules.Delivery`, ManageSystem, after 15 minutes) name a channel that is on and whose deliveries failed with none
+going since — within a day and since the notification settings were saved —, quote the newest error and, for a refused
+host, the outbound.allowLocal entries it needs (`OutboundGuard.EntryFor`: never one for the database's port); one
+delivery that goes resolves it. An upgrade tells it before anyone misses a notice: `raval setup` resolves the hosts the
+settings and rows name (SMTP, the SMS gateway, the domain controllers, the enabled AI servers: `OutboundHosts`) and
+warns of each the guard refuses, with the entries that would open it — it never writes them into raval.json (proof:
+`HealthAlertTests.EmailsTheOutboundGuardRefusesAreToldWithTheEntryTheirHostNeeds`,
+`OutboundGuardTests.The_entry_that_would_open_a_refused_address_is_named_but_never_for_the_database_port`,
+`DevSetupTests.Setup_twice_then_status_backup_restore`).
 
 Known limits: the directory library resolves a controller's name again after the guard's check (an answer that changes
 in between is not caught); through a proxy the target is checked by name, and a name only the proxy resolves passes; a

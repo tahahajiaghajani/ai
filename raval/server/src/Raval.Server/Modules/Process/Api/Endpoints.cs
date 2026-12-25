@@ -249,7 +249,7 @@ public static class InstanceEndpoints
     private static async Task<(InstanceRow I, ProcessRow P)> Managed(UserContext who, Guid id, ProcessQueries queries, CancellationToken ct)
     {
         var (i, p, rights) = await queries.Instance(who, id, ct);
-        if (!rights.Manage) throw ApiException.Forbidden("مدیریت پرونده‌های این فرایند در اختیار شما نیست.");
+        if (!rights.Manage) throw ProcessQueries.ManageRefusal(rights);
         return (i, p);
     }
 

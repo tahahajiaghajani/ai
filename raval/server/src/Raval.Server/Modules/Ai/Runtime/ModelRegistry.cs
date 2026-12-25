@@ -496,7 +496,7 @@ public sealed partial class ModelRegistry
         if (System.IO.File.Exists(target)) throw ApiException.Conflict("فایلی با همین نام در پوشهٔ مدل‌ها هست.");
         if (expectedLength is > 0)
         {
-            var free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(Dir))!).AvailableFreeSpace;
+            var free = Raval.Core.Hosting.Volumes.Measure(Dir).Free;
             if (free < expectedLength.Value + 512L * 1024 * 1024) throw ApiException.BadRequest("فضای خالی دیسک برای این مدل کافی نیست.");
         }
         var tmp = Path.Combine(Dir, "." + Guid.NewGuid().ToString("N") + ".part");

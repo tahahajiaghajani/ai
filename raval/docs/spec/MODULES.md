@@ -382,7 +382,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   either, else 503 `risk_unavailable` without the analytics module). The first time a held task turns high-risk
   (its due time still ahead) a job every 15 minutes (`analytics.sla-risk.alerts`, lane `reports`) tells its holder
   and the holder's manager (`task.sla_risk`, once per task: `bpm.task_risk_alerts`); the manager only when they
-  may read the case. A task waiting in a queue is told to whoever takes it, if it is still at high risk then.
+  may read the case, and never a person the step is about (`bpm.tasks.subjects`: the manager above them is told
+  instead). A task waiting in a queue is told to whoever takes it, if it is still at high risk then.
 - **Incidents across cases («خطاها»):** `GET /api/incidents` lists the incidents of the cases a person monitors
   (`MonitorInstances` on the process with its row filters, or on a case with unique permissions), filtered by process,
   step (of the chosen process), kind, age (`olderThanHours`), status (open, resolved, all) and a search over the case's
@@ -421,9 +422,14 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   reaches them: they do not see it in their kartable, queue counts or notices, claim it or act on it — not as the
   holder's out-of-office deputy, nor through a queue it is sent to — and nobody acts on it for them; a forward, a
   delegation of the task or a reassignment to them is refused (`step_subject`), an escalation is neither handed to
-  them nor told to them (it records why) and follows no delegation to or through them. A CC to them is not refused:
-  it shows the step, never acts on it. The linter refuses the option on other rules and a variable
-  name that is none. Expression or variable naming **people,
+  them nor told to them (it records why) and follows no delegation to, through or from them (a level whose target is that
+  person — by default the manager of the holder, or of the initiator while the step waits in a queue — reaches nobody,
+  never their deputy). Nor do they manage a case while a step about them is open in it (or in a case of its call
+  tree): holding ManageInstances on it (a team's full control) they forward, copy or reassign none of its steps, nor
+  cancel, suspend, resume, retry, migrate it or change its variables (`step_subject`, «مرحلهٔ بازی از این پرونده دربارهٔ
+  خودِ شماست…»; the task and case pages offer none of it); its other managers do, and once the step is done they manage
+  the case again. A CC to them is not refused: it shows the step, never acts on it. The linter refuses the option on
+  other rules and a variable name that is none. Expression or variable naming **people,
   groups, units or roles** (an id, a username, `group:نام`, `unit:کد`, `role:کد` or `role:کد@کد-واحد`, a picker's
   {type, id}, or a list of them), lane default, round-robin, least-loaded, **skill** ({skills: [{skillId,
   minLevel 1–5}], optional pool of principals, pick leastLoaded | queue}; skills in `iam.skills`/`iam.user_skills`,
@@ -469,8 +475,10 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
 - **Numbering:** case numbers with Jalali year (`core.counters`). The case's record takes its case's number when the
   case creates it (its start form, or the first save of its case form at a step), so one number names both wherever
   the record is listed, shown, searched or printed; a case being started whose number a record of the form already has
-  (two processes on one form, or numbering in the form's own pattern) moves on to its next, and one already started
-  leaves its record the form's own number. Records saved outside a process keep the form's own sequence.
+  (two processes on one form, or numbering in the form's own pattern — a form used on its own for a while may be
+  thousands ahead) moves its counter past the highest number the form has in its pattern and takes the next, which no
+  record has, its record with it; one already started leaves its record the form's own number. Records saved outside a
+  process keep the form's own sequence, past the numbers its cases took.
 - **AI:** generate a process from a Persian description (LLM → simplified JSON model → validated → BPMN XML
   with DI auto-layout, never auto-published), suggest the next assignee, summarise a case's history for the
   task page (only the case data the requester may read, never a sensitive field). A case's data is read through the
@@ -524,7 +532,11 @@ Implements `IAiGateway` (register with `services.AddSingleton<IAiGateway, …>()
   settings' `extraArgs` (allow-listed, `LlamaServerArgs`) go after the planner's: an option they name, however spelt
   (short or long name, a switch or its «no-» form), replaces the planner's, and each option goes once — the last given,
   the settings' after the model's (`LlamaServerArgs.Once`); tensor overrides (`-ot`) and `--chat-template-kwargs`, which
-  llama-server adds up, go once with all of their values.
+  llama-server adds up, go once with all of their values. The allow-list is the bundled build's (`packaging/deps.json`,
+  checked against its `--help`): an option it no longer knows would stop every role at start, so it is refused on save
+  and dropped at launch with a warning (`--mlock`, `--no-mmap` — its `-lm`/`--load-mode` now —, `--defrag-thold`,
+  `--attention`); flash attention (`-fa`) is saved only with its value (on, off, auto), and one stored without goes as
+  `-fa on`.
 - **Scheduler (the heart):** priority classes Interactive > Standard > Background > Bulk (`AiPriority`) with
   aging; weighted fair share between people inside a class (deficit round-robin); at least one slot reserved
   for Interactive; per-user concurrency (default 2) and daily token quota; queue limit with `AiBusyException`
@@ -991,16 +1003,24 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   blobs mirror, retention from `BackupSettings`; its manifest and `core.backups.key_id` name the master key the dump's
   stored secrets need, never the key; a backup that would leave under 2 GB free on its folder's disk — the dump taken as
   large as the last one and the files the mirror lacks — writes nothing and fails with the reason, told as
-  `backup.failed`, naming a folder an earlier version kept in the settings as no longer used), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
+  `backup.failed`, naming a folder an earlier version kept in the settings as no longer used; so does a full export —
+  the dump twice, in the package and beside it while it is written, and every attachment the database names — told to
+  whoever asked for it; the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
+  share is measured as itself, never as its path's root), for the health page, the metrics and the alerts too; a run that
+  fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package — and each
+  backup removes partial files a crash left anywhere in the folder a day ago or more), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
   encrypted with a passphrase — PBKDF2-HMAC-SHA512 600 000, AES-256-GCM, `MasterKeyEscrow` — taken and tested by a
   system administrator in the browser, never by an API token, the file downloaded and never stored, audited
   `system.key_exported` / `system.key_escrow_verified` / `system.key_escrow_refused`, security officers told
   `system.key_exported`; health check `key_escrow` warns until the key in use has one), retention cleanup job
   (`RetentionSettings`), audit verify weekly, health checks endpoint for the admin page (db, disk, queue, AI, backup
-  age, key escrow, certificate expiry),
+  age, key escrow, certificate expiry, email and SMS whose deliveries fail),
   health alerts (`HealthAlertService`: every server every minute, disk / stuck queue / jobs out of attempts / lasting
-  memory pressure / AI down / certificate expiry, throttled per key in `core.health_alerts`, notification kind
-  `system.alert`), the queue's dead-letter view (`DeadLetterService`: failed and dead jobs grouped by kind and error
+  memory pressure / AI down / certificate expiry / email or SMS failing for 15 minutes with none going — a delivery
+  that fails for good, such as a host `OutboundGuard` refuses, ends its job without a retry, so `DeliveryHealth` tells
+  it with the newest error and the outbound.allowLocal entries a refused host needs —, throttled per key in
+  `core.health_alerts`, notification kind `system.alert`; `raval setup` warns of the hosts the settings name that the
+  guard refuses, with those entries, `OutboundHosts`), the queue's dead-letter view (`DeadLetterService`: failed and dead jobs grouped by kind and error
   signature, audited bulk retry and discard, job data with secrets masked), metrics
   in Prometheus text (`/api/admin/metrics`), anonymous probes `/api/health` (database round trip) and
   `/api/health/ready`, backpressure (`Backlog`: work a person asks for is refused with 429 `queue_full` past the

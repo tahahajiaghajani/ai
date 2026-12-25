@@ -11,6 +11,7 @@ using Raval.App;
 using Raval.App.Install;
 using Raval.Core.Audit;
 using Raval.Core.Data;
+using Raval.Core.Hosting;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Resources;
@@ -467,6 +468,8 @@ public static partial class StagedRestore
             log.Info($"package: {manifest.Kind}, version {manifest.Version}, written {manifest.CreatedAt:O} on database {manifest.Database}, " +
                      $"key {manifest.KeyId ?? "(none)"}, {manifest.Blobs.Count} attachment files");
             if (Newer(manifest.Version)) throw new RestoreRefusedException($"این بسته از نسخهٔ {manifest.Version} روال است؛ ابتدا نسخهٔ {manifest.Version} را نصب کنید.");
+            if (PgVersions.Refusal(manifest.PgVersion, await PgVersions.Server(options, ct), await PgVersions.Restore(options, ct)) is { } newerPostgres)
+                throw new RestoreRefusedException(newerPostgres);
             return manifest;
         }
 
@@ -571,7 +574,7 @@ public static partial class StagedRestore
                 try
                 {
                     Directory.CreateDirectory(work);
-                    var free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(work))!).AvailableFreeSpace;
+                    var free = Volumes.Measure(work).Free;
                     if (free < need + (256L << 20))
                         throw new RestoreRefusedException($"فضای خالی دیسک پوشهٔ داده برای باز کردن بسته کافی نیست (دست‌کم {Math.Ceiling((need + (256L << 20)) / 1073741824.0).ToString(CultureInfo.InvariantCulture)} گیگابایت).");
                 }

@@ -472,21 +472,24 @@ public sealed partial class RecordStore(
     }
 
     /// <summary>How many numbers a case may offer its record (<see cref="RecordSaveOptions.CaseNumber"/>) before the record
-    /// takes the form's own.</summary>
-    private const int CaseNumberOffers = 20;
+    /// takes the form's own: the second is past every number of the form in its pattern, so it is free.</summary>
+    private const int CaseNumberOffers = 3;
 
     /// <summary>
     /// The number a record takes when it is first submitted. The record a case creates takes the case's number
     /// (<see cref="RecordSaveOptions.CaseNumber"/>), so that people see one number for the case and its record wherever the
     /// record is listed, shown, searched or printed — unless the form has a record with it (two processes on one form, or a
-    /// process numbered in the pattern of the form's own numbering): a case being started then moves on to its next number,
-    /// one already started offers none, and the record takes the form's own. Every other record (saved outside a process,
-    /// imported, a draft submitted, a step's own record) takes the form's next number as before, past any number a record of
-    /// the form has: its counter goes on after the highest of its pattern. The numbers of one form are given one transaction
-    /// at a time (a lock until commit), so a number found free is still free when the record is written; the unique index
-    /// of a form's numbers stays the guarantee. A form whose numbering is off gives none of its own.
+    /// process numbered in the pattern of the form's own numbering, whose records may be thousands ahead): a case being
+    /// started then moves its numbering past the highest number of the form in its pattern and offers the one after, which no
+    /// record has (so the case and its record keep one number, and no number of a record is a case's of another record); a
+    /// case already started offers its own once, and when a record has it the record takes the form's own. Every other
+    /// record (saved outside a process, imported, a draft submitted, a step's own record) takes the form's next number as
+    /// before, past any number a record of the form has: its counter goes on after the highest of its pattern. The numbers
+    /// of one form are given one transaction at a time (a lock until commit), so a number found free is still free when the
+    /// record is written; the unique index of a form's numbers stays the guarantee. A form whose numbering is off gives none
+    /// of its own.
     /// </summary>
-    private async Task<string?> NumberFor(NpgsqlTransaction tx, FormRow form, Func<Task<string?>>? caseNumber, CancellationToken ct)
+    private async Task<string?> NumberFor(NpgsqlTransaction tx, FormRow form, Func<long?, Task<string?>>? caseNumber, CancellationToken ct)
     {
         var n = form.LiveSettings.Numbering;
         if (caseNumber is null && !n.Enabled) return null;
@@ -494,9 +497,23 @@ public sealed partial class RecordStore(
         await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtextextended(@key, 0))", new { key = $"forms.numbers:{form.Id}" }, ct));
         Task<bool> Taken(string number) => c.ExecuteScalarAsync<bool>(tx.Cmd(
             "select exists(select 1 from forms.records where form_id = @form and number = @number)", new { form = form.Id, number }, ct));
+        // the highest sequence a record of the form has after a pattern's head («1405-», «CL-1405-»)
+        async Task<long> Highest(string head) => await c.ExecuteScalarAsync<long?>(tx.Cmd("""
+            select max(substr(number, @from)::bigint) from forms.records
+            where form_id = @form and left(number, @length) = @head and substr(number, @from) ~ '^[0-9]{1,18}$'
+            """, new { form = form.Id, head, length = head.Length, from = head.Length + 1 }, ct)) ?? 0;
         if (caseNumber is not null)
-            for (var i = 0; i < CaseNumberOffers && await caseNumber() is { } offered; i++)
+        {
+            long? past = null;
+            for (var i = 0; i < CaseNumberOffers && await caseNumber(past) is { } offered; i++)
+            {
                 if (!await Taken(offered)) return offered;
+                // a record has it: the case's next number is past the highest of the form in the pattern of the one offered
+                var digits = offered.Length - offered.TrimEnd("0123456789".ToCharArray()).Length;
+                if (digits is 0 or > 18) break;
+                past = await Highest(offered[..^digits]);
+            }
+        }
 
         if (!n.Enabled) return null;
         var (jy, _, _) = Jalali.Parts(DateTime.UtcNow);
@@ -511,10 +528,7 @@ public sealed partial class RecordStore(
         var next = Format(await Next());
         if (!await Taken(next)) return next;
         // cases took numbers of the form's own pattern: on after the highest a record of the form has
-        var highest = await c.ExecuteScalarAsync<long?>(tx.Cmd("""
-            select max(substr(number, @from)::bigint) from forms.records
-            where form_id = @form and left(number, @length) = @head and substr(number, @from) ~ '^[0-9]{1,18}$'
-            """, new { form = form.Id, head, length = head.Length, from = head.Length + 1 }, ct)) ?? 0;
+        var highest = await Highest(head);
         await c.ExecuteAsync(tx.Cmd("update core.counters set value = greatest(value, @highest) where scope = @scope", new { scope, highest }, ct));
         return Format(await Next());
     }

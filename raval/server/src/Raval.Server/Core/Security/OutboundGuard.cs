@@ -167,6 +167,20 @@ public sealed class OutboundGuard
         return null;
     }
 
+    /// <summary>
+    /// The outbound.allowLocal entry that would let the server reach <paramref name="ip"/> on <paramref name="port"/>
+    /// («127.0.0.1:25», «[::1]:11434») when it refuses it as an address of this server or a link-local one; null when it
+    /// does not refuse it, and when it is the database server's port (no entry is meant to open that).
+    /// </summary>
+    public string? EntryFor(IPAddress ip, int port)
+    {
+        ip = Unscoped(Plain(ip));
+        if (Refusal(ip, port) is null) return null;
+        if (_dbHost is not null && port == _dbPort && DatabaseAddresses().Any(a => a.Equals(ip))) return null;
+        if (!IsLocal(ip) && !OwnAddresses().Contains(ip)) return null;
+        return ip.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{ip}]:{port}" : $"{ip}:{port}";
+    }
+
     private IPAddress[] DatabaseAddresses()
     {
         var now = DateTime.UtcNow;

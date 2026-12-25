@@ -29,8 +29,9 @@ public sealed class AnalyticsTaskRisks(AnalyticsService analytics, ReportEngine 
 /// <summary>
 /// Every quarter of an hour: the open tasks that have just turned high-risk (predicted to miss a due time still ahead) are
 /// told to their holder and the holder's manager, once per task (<c>bpm.task_risk_alerts</c>). The manager hears of it only
-/// when they may read the case — a notice never reveals what a person cannot read. Tasks waiting in a queue are told to
-/// whoever takes them, if they are still at high risk then.
+/// when they may read the case — a notice never reveals what a person cannot read — and is never a person the step is
+/// about (<c>bpm.tasks.subjects</c>): the manager above them is told instead. Tasks waiting in a queue are told to whoever
+/// takes them, if they are still at high risk then.
 /// </summary>
 public sealed class SlaRiskAlertJob(Db db, AnalyticsService analytics, ReportEngine engine, ProcessQueries queries, Notifier notifier) : IJobHandler
 {
@@ -48,8 +49,15 @@ public sealed class SlaRiskAlertJob(Db db, AnalyticsService analytics, ReportEng
         foreach (var r in risks)
         {
             var holder = r.AssigneeId!.Value;
-            var manager = await db.Tx(async (_, tx) => await AssignmentResolver.ManagerOf(tx, holder, ct), ct);
-            if (manager == holder || manager is { } m && !await Reads(m, r.InstanceId, ct)) manager = null;
+            var (manager, about) = await db.Tx(async (c, tx) =>
+            {
+                var subjects = await c.ExecuteScalarAsync<Guid[]?>(tx.Cmd("select subjects from bpm.tasks where id = @TaskId", new { r.TaskId }, ct)) ?? [];
+                // a step about a person reaches them by no notice: the holder's manager who is that person hands it to the manager above
+                var boss = await AssignmentResolver.ManagerOf(tx, holder, ct);
+                for (var i = 0; i < 20 && boss is { } s && subjects.Contains(s); i++) boss = await AssignmentResolver.ManagerOf(tx, s, ct);
+                return (boss, subjects);
+            }, ct);
+            if (manager == holder || manager is { } m && (about.Contains(m) || !await Reads(m, r.InstanceId, ct))) manager = null;
             var body = Body(r);
             var data = new { taskId = r.TaskId, instanceId = r.InstanceId, risk = r.Risk, expectedFinish = r.ExpectedFinish, dueAt = r.DueAt };
             var first = await db.Tx(async (c, tx) =>
@@ -59,7 +67,8 @@ public sealed class SlaRiskAlertJob(Db db, AnalyticsService analytics, ReportEng
                     values (@TaskId, @Risk, @ExpectedFinish, @DueAt, @holder, @manager) on conflict (task_id) do nothing
                     """, new { r.TaskId, r.Risk, r.ExpectedFinish, r.DueAt, holder, manager }, ct));
                 if (added == 0) return false; // told already (another run got there first)
-                await notifier.Add(tx, new NotificationInput(holder, NotificationKind, $"احتمال گذشتن از مهلت: {r.Step}", body, $"/tasks/{r.TaskId}", data), ct);
+                if (!about.Contains(holder))
+                    await notifier.Add(tx, new NotificationInput(holder, NotificationKind, $"احتمال گذشتن از مهلت: {r.Step}", body, $"/tasks/{r.TaskId}", data), ct);
                 if (manager is { } boss)
                     await notifier.Add(tx, new NotificationInput(boss, NotificationKind, $"کار {r.HolderName} احتمالاً از مهلت می‌گذرد: {r.Step}", body, $"/tasks/{r.TaskId}", data), ct);
                 return true;

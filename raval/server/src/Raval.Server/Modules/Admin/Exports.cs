@@ -67,9 +67,13 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
             values (@id, 'export', 'running', @name, @folder, @by, @jobId, @keyId)
             """, new { id, name, folder, by, jobId, keyId }, ct);
         var sw = Stopwatch.StartNew();
+        // the package once written: a run that fails after it takes it away with it (a failed row stands for no file)
+        var written = false;
         try
         {
+            await backups.EnsureExportRoom(folder, ct);
             var manifest = await BackupPackage.Write(options, options.Db.Database, options.BlobsDir, path, Kind, ct);
+            written = true;
             var size = new FileInfo(path).Length;
             await db.Exec("""
                 update core.backups set status = 'ok', finished_at = now(), size_bytes = @size, blobs_copied = @count, blobs_bytes = @bytes, duration_ms = @ms
@@ -88,6 +92,7 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            if (written) Discard(path);
             var error = e.Message.Length > 2000 ? e.Message[^2000..] : e.Message;
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = @error, duration_ms = @ms where id = @id",
                 new { id, error, ms = (int)sw.ElapsedMilliseconds }, CancellationToken.None);
@@ -97,9 +102,15 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
         }
         catch (OperationCanceledException)
         {
+            if (written) Discard(path);
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = 'لغو شد.' where id = @id", new { id }, CancellationToken.None);
             throw;
         }
+    }
+
+    private void Discard(string file)
+    {
+        try { if (File.Exists(file)) File.Delete(file); } catch (Exception e) { log.LogWarning(e, "could not remove the package {File} of a failed export", file); }
     }
 
     private static string Size(long bytes) => PersianText.ToPersianDigits(bytes >= 1L << 30

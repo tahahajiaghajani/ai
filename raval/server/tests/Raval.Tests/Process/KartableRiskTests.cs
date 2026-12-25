@@ -181,6 +181,37 @@ public class KartableRiskTests(ProcessTestApp app) : IClassFixture<ProcessTestAp
     }
 
     [DbFact]
+    public async Task ThePersonAStepIsAboutIsNotToldAsTheHoldersManagerTheManagerAboveThemIs()
+    {
+        Freeze();
+        var top = await app.CreateUser(Uniq("rk_top"));
+        var staff = await app.CreateUser(Uniq("rk_staff"), managerId: top, displayName: "کارمند مورد بررسی");
+        var report = await app.CreateUser(Uniq("rk_report"), managerId: staff, displayName: "همکار زیردست");
+        // a step about the initiator (no person variable): to the manager of the initiator, who forwards it to someone who
+        // reports to the initiator — the holder's manager is then the person the step is about, who reads the case as its initiator
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("s", new { assignment = new { rule = "initiatorManager", skipSubject = true } }, "بررسی اعتبار")}}{{B.End()}}{{B.Flows("start", "s", "end")}}
+            """));
+        var r = await app.Start(p, staff);
+        var t = await app.OneTask(r.InstanceId, "s");
+        Assert.Equal(top, t.AssigneeId);
+        Assert.Equal([staff], t.Subjects);
+        await app.Engine(e => e.Forward(Ctx(top), t.Id, new ForwardInput(report, "user", null), default));
+        await app.Database.Db.Exec("update bpm.tasks set due_at = @due where id = @id", new { id = t.Id, due = app.Clock.UtcNow.AddMinutes(5) });
+
+        await RunAlerts();
+        Assert.Equal(t.Id, Assert.Single(await Notices(report)).TaskId);
+        Assert.Empty(await Notices(staff));
+        // the manager above them is told in their place (they hold the case's step before: they read it)
+        var above = Assert.Single(await Notices(top));
+        Assert.Equal(t.Id, above.TaskId);
+        Assert.Equal("کار همکار زیردست احتمالاً از مهلت می‌گذرد: بررسی اعتبار", above.Title);
+        var alert = await app.Database.Db.One<(Guid Holder, Guid? Manager)>("select holder_id, manager_id from bpm.task_risk_alerts where task_id = @id", new { id = t.Id });
+        Assert.Equal(report, alert.Holder);
+        Assert.Equal(top, alert.Manager);
+    }
+
+    [DbFact]
     public async Task ATaskWaitingInAQueueIsToldToWhoeverTakesIt()
     {
         Freeze();

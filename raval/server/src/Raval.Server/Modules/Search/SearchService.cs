@@ -128,8 +128,12 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         public string Status { get; set; } = "";
         public DateTime UpdatedAt { get; set; }
         public bool Exact { get; set; }
-        public JsonObject Data { get; set; } = [];
     }
+
+    /// <summary>At most this many characters of a record's values are read for its excerpt: the first of each value, and no
+    /// further value once that many are read (as its search text, <see cref="ValueText.Search"/>, ends after a whole field).
+    /// The database sends each text value cut there too, and only of the records shown.</summary>
+    internal const int ExcerptChars = 100_000;
 
     private async Task<Group> Records(UserContext who, string text, int size, List<(FormRow Form, Perm Perms)> visible, CancellationToken ct)
     {
@@ -142,7 +146,7 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         args.Add("limit", size + 1);
         // the number: the records_number_norm_idx expression; the words: records_search_idx — then each form's own rules
         var hits = (await db.Query<RecordHit>($"""
-            select r.id, r.form_id, r.form_version, r.number, r.title, r.status, r.updated_at, r.data,
+            select r.id, r.form_id, r.form_version, r.number, r.title, r.status, r.updated_at,
                    (r.number is not null and core.fa_normalize(r.number) = core.fa_normalize(@q)) as exact
             from forms.records r {RecordSecurity.Join}
             where r.deleted_at is null
@@ -157,8 +161,16 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         var words = SearchWords.Of(text, SearchForm.Records);
         var versions = words is null ? [] : await schemas.Versions(shown.Select(h => (h.FormId, h.FormVersion)), ct);
         var currentOf = current.ToDictionary(c => c.Form.Id, c => c.Schema);
+        // the values of the records shown only, each text cut at what an excerpt reads
+        var data = words is null || shown.Count == 0 ? [] : (await db.Query<(Guid Id, JsonObject Data)>("""
+            select r.id, coalesce((select jsonb_object_agg(e.key, case when jsonb_typeof(e.value) = 'string' and length(e.value #>> '{}') > @chars
+                                                                     then to_jsonb(left(e.value #>> '{}', @chars)) else e.value end)
+                                   from jsonb_each(r.data) e), '{}'::jsonb) as data
+            from forms.records r where r.id = any(@ids)
+            """, new { ids = shown.Select(h => h.Id).ToArray(), chars = ExcerptChars }, ct)).ToDictionary(x => x.Id, x => x.Data);
         return new Group(shown.Select(h =>
         {
+            ct.ThrowIfCancellationRequested();
             var form = byId[h.FormId];
             var item = new JsonObject
             {
@@ -173,23 +185,37 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
                 ["exact"] = h.Exact,
                 ["link"] = $"/forms/{h.FormId}/records/{h.Id}",
             };
-            if (words is not null && versions.TryGetValue((h.FormId, h.FormVersion), out var schema)
-                && RecordExcerpt(words, h, schema, currentOf[h.FormId]) is { } excerpt)
+            if (words is not null && versions.TryGetValue((h.FormId, h.FormVersion), out var schema) && data.TryGetValue(h.Id, out var values)
+                && Excerpts.Of(words, SearchForm.Records, $"{h.Title} {h.Number}", RecordSources(schema, values, currentOf[h.FormId])) is { } excerpt)
                 item["excerpt"] = excerpt.ToJson();
             return item;
         }).ToList(), hits.Count > size);
     }
 
     /// <summary>
-    /// The excerpt of a record (<see cref="Excerpts.Of"/>) from the values its search text holds and nothing else
-    /// (<see cref="ValueText.SearchParts"/>: no sensitive value, masked or not, no field hidden from anyone, no comment),
-    /// read by the record's version and by the form's current version as it is now — a field made sensitive or hidden
-    /// since stays out also before the record's search text is rewritten — each value after its field's label.
+    /// The texts a record's excerpt (<see cref="Excerpts.Of"/>) is taken from: the values its search text holds and nothing
+    /// else (<see cref="ValueText.SearchParts"/>: no sensitive value, masked or not, no field hidden from anyone, no
+    /// comment), read by the record's version and by the form's current version as it is now — a field made sensitive or
+    /// hidden since stays out also before the record's search text is rewritten — each value after its field's label, the
+    /// first <see cref="ExcerptChars"/> of each and none past that many in all (read as they are asked for: the excerpt
+    /// stops at a value holding every word of the search).
     /// </summary>
-    private static Excerpt? RecordExcerpt(SearchWords words, RecordHit h, ParsedSchema schema, ParsedSchema current) =>
-        Excerpts.Of(words, SearchForm.Records, $"{h.Title} {h.Number}", ValueText.SearchParts(schema, h.Data, current).Select(p =>
-            new ExcerptSource(p.Field.Label, p.Field.Type == "richtext" ? PrintText.Html(p.Text) : p.Text,
-                PersianDigits: p.Field.Type is "number" or "currency" or "percent" or "rating" or "slider" or "date" or "datetime")));
+    internal static IEnumerable<ExcerptSource> RecordSources(ParsedSchema schema, JsonObject data, ParsedSchema current)
+    {
+        var read = 0;
+        string? last = null;
+        foreach (var (field, value) in ValueText.SearchParts(schema, data, current))
+        {
+            if (last is not null && last != field.Key && read > ExcerptChars) yield break;
+            last = field.Key;
+            var text = field.Type == "richtext" ? PrintText.Html(Cut(value)) : value;
+            text = Cut(text);
+            read += text.Length;
+            yield return new ExcerptSource(field.Label, text,
+                PersianDigits: field.Type is "number" or "currency" or "percent" or "rating" or "slider" or "date" or "datetime");
+        }
+        static string Cut(string s) => s.Length > ExcerptChars ? s[..ExcerptChars] : s;
+    }
 
     // ------------------------------------------------------------------ cases
 
