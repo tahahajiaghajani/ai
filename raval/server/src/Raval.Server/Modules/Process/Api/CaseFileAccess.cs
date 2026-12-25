@@ -30,8 +30,8 @@ public sealed class CaseFileAccess(Db db, ProcessQueries queries, ProcessEngine 
     public async Task<bool> CanRead(UserContext who, Guid blobId, CancellationToken ct)
     {
         if (who.User is not { } me) return false;
-        var holders = await db.Query<(Guid RecordId, string FieldKey, Guid InstanceId)>("""
-            select rf.record_id, rf.field_key, r.process_instance_id
+        var holders = await db.Query<(Guid RecordId, Guid FormId, string FieldKey, Guid InstanceId)>("""
+            select rf.record_id, r.form_id, rf.field_key, r.process_instance_id
             from forms.record_files rf join forms.records r on r.id = rf.record_id join forms.forms f on f.id = r.form_id
             where rf.blob_id = @blobId and r.deleted_at is null and f.deleted_at is null and r.process_instance_id is not null
             limit 20
@@ -43,8 +43,10 @@ public sealed class CaseFileAccess(Db db, ProcessQueries queries, ProcessEngine 
             if (inst is null || p is null) continue;
             var rights = await queries.InstanceRights(who, inst, p, ct);
             if (!rights.View) continue;
-            // a page shows the file when it reads one of the records holding it and has the file in that record's field
-            bool Shown(TaskReading? page) => page is { RecordId: { } rid } && held.Any(h => h.RecordId == rid && Shows(page.Data, h.FieldKey, blobId));
+            // a page shows the file when it reads one of the records holding it, through that record's own form, and has the
+            // file in its field (a page of another form never reads the record: ProcessEngine.RecordOf)
+            bool Shown(TaskReading? page) => page is { RecordId: { } rid, FormId: { } fid }
+                && held.Any(h => h.RecordId == rid && h.FormId == fid && Shows(page.Data, h.FieldKey, blobId));
 
             // the task pages, the person's own steps first; the pages of one step over one record read alike (a loop's
             // rounds, a committee's votes) and are read once

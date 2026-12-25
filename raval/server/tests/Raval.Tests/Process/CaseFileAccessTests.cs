@@ -239,4 +239,123 @@ public class CaseFileAccessTests(TestApp app) : IClassFixture<TestApp>
             foreach (var blob in new[] { s.Doc, s.Note, s.Scan })
                 Assert.Equal(403, await Download(c, blob));
     }
+
+    /// <summary>Forms A (a title and a sensitive file) and B (a comment); «{tag}_y» holds no right on either.</summary>
+    private async Task<(HttpClient Admin, Guid Ws, Guid FormA, Guid FormB, Guid YId)> TwoForms(string tag)
+    {
+        await app.CreateUser(tag + "_admin", admin: true);
+        var admin = await app.Login(tag + "_admin");
+        var yId = await app.CreateUser(tag + "_y");
+        var ws = await FormsKit.Workspace(admin, tag);
+        var formA = await FormsKit.Form(admin, ws, tag + "-a", """
+            {"components":[
+              {"type":"text","key":"title","label":"عنوان"},
+              {"type":"file","key":"secret","label":"پیوست محرمانه","sensitive":true}
+            ]}
+            """);
+        var formB = await FormsKit.Form(admin, ws, tag + "-b", """{"components":[{"type":"text","key":"comment","label":"نظر"}]}""");
+        return (admin, ws, formA, formB, yId);
+    }
+
+    /// <summary>
+    /// Y's step of form B, of a case whose record is of form A: their page holds nothing of the case record (no file to
+    /// serve them), and doing the step saves a record of form B of its own — never the case record, which form B could
+    /// not save (the case would be stuck at the step) — and the case goes on.
+    /// </summary>
+    private async Task StepOfAnotherForm(Guid caseId, HttpClient y, Guid step, Guid formA, Guid formB, Guid secret)
+    {
+        var recordId = await app.Database.Db.Scalar<Guid>("select record_id from bpm.instances where id = @caseId", new { caseId });
+        Assert.Equal(formA, await app.Database.Db.Scalar<Guid>("select form_id from forms.records where id = @recordId", new { recordId }));
+        Assert.Equal(404, await y.GetAsync($"/api/forms/{formA}/records/{recordId}").Status());
+
+        var page = (await y.GetJson($"/api/tasks/{step}"))["form"]!;
+        Assert.DoesNotContain(secret.ToString(), page.ToJsonString());
+        Assert.DoesNotContain("secret", page["data"]!.AsObject().Select(kv => kv.Key));
+        Assert.Equal("task", page["mode"]!.GetValue<string>());
+        Assert.Null(page["recordId"]);
+        Assert.Equal(403, await Download(y, secret));
+
+        var completed = await y.PostAsJsonAsync($"/api/tasks/{step}/complete", new { data = new { comment = "نظر من" } });
+        Assert.True(completed.IsSuccessStatusCode, $"{(int)completed.StatusCode} {await completed.Content.ReadAsStringAsync()}");
+        var own = await app.Database.Db.Scalar<Guid>("select record_id from bpm.tasks where id = @step", new { step });
+        Assert.NotEqual(recordId, own);
+        Assert.Equal(formB, await app.Database.Db.Scalar<Guid>("select form_id from forms.records where id = @own", new { own }));
+        Assert.Equal("نظر من", await app.Database.Db.Scalar<string>("select data->>'comment' from forms.records where id = @own", new { own }));
+        // the case record is as its own step left it, and still the case's
+        Assert.Equal(recordId, await app.Database.Db.Scalar<Guid>("select record_id from bpm.instances where id = @caseId", new { caseId }));
+        Assert.Equal(secret.ToString(), await app.Database.Db.Scalar<string>("select data->'secret'->>'id' from forms.records where id = @recordId", new { recordId }));
+        // done, the page shows the step's own record, and still nothing of the case record
+        var done = (await y.GetJson($"/api/tasks/{step}"))["form"]!;
+        Assert.Equal(own.ToString(), done["recordId"]!.GetValue<string>());
+        Assert.DoesNotContain(secret.ToString(), done.ToJsonString());
+        Assert.Equal(403, await Download(y, secret));
+    }
+
+    [DbFact]
+    public async Task AParallelStepOfAnotherFormNeitherReadsNorServesTheCaseRecordAndIsDone()
+    {
+        var (admin, ws, formA, formB, yId) = await TwoForms("cfa8");
+        var initiatorId = await app.CreateUser("cfa8_ini");
+        var xId = await app.CreateUser("cfa8_x");
+        // no start form: both steps are made before the case has a record, the first to save one fixes its form
+        var processId = (await admin.PostJson("/api/processes", new { workspaceId = ws, key = "cfa8proc", name = "دو مرحلهٔ هم‌زمان" }))["id"]!.GetValue<Guid>();
+        await admin.PutJson($"/api/processes/{processId}/draft", new
+        {
+            xml = B.Doc($$"""
+                {{B.Start("start")}}{{B.And("split")}}
+                {{B.User("a", new { assignment = B.ToUser(xId), form = new { key = "cfa8-a" } }, "ثبت مدارک")}}
+                {{B.User("b", new { assignment = B.ToUser(yId), form = new { key = "cfa8-b" } }, "نظر")}}
+                {{B.And("join")}}{{B.End()}}
+                {{B.Flows("start", "split", "a", "join", "end")}}{{B.Flow("split", "b")}}{{B.Flow("b", "join")}}
+                """),
+        });
+        await admin.PostJson($"/api/processes/{processId}/publish", new { note = "نسخهٔ نخست" });
+        await FormsKit.Grant(admin, await ProcessSecurable(processId), initiatorId, BuiltinLevels.Submit.Id);
+        var initiator = await app.Login("cfa8_ini");
+        var caseId = (await initiator.PostJson($"/api/processes/{processId}/start", new { data = new JsonObject() }))["instanceId"]!.GetValue<Guid>();
+        var a = await app.Database.Db.Scalar<Guid>("select id from bpm.tasks where instance_id = @caseId and node_id = 'a'", new { caseId });
+        var b = await app.Database.Db.Scalar<Guid>("select id from bpm.tasks where instance_id = @caseId and node_id = 'b'", new { caseId });
+        Assert.Equal("case", await app.Database.Db.Scalar<string>("select config->>'formMode' from bpm.tasks where id = @b", new { b }));
+
+        // x fills in the case record (form A) with a sensitive file
+        var x = await app.Login("cfa8_x");
+        var secret = await FormsKit.Upload(x, "محرمانه.txt", Encoding.UTF8.GetBytes("متن محرمانه"), "text/plain");
+        await x.PostJson($"/api/tasks/{a}/complete", new
+        {
+            data = new JsonObject { ["title"] = "درخواست", ["secret"] = new JsonObject { ["id"] = secret.ToString(), ["name"] = "محرمانه.txt" } },
+        });
+        var y = await app.Login("cfa8_y");
+        // the page of step a masks the file for y, as form A's rule does
+        Assert.DoesNotContain(secret.ToString(), (await y.GetJson($"/api/tasks/{a}"))["form"]!.ToJsonString());
+        await StepOfAnotherForm(caseId, y, b, formA, formB, secret);
+        Assert.Equal("completed", await app.Database.Db.Scalar<string>("select status from bpm.instances where id = @caseId", new { caseId }));
+    }
+
+    [DbFact]
+    public async Task AStepGivenTheCaseRecordOnAnotherFormKeepsARecordOfItsOwnAndIsDone()
+    {
+        var (admin, ws, formA, formB, yId) = await TwoForms("cfa9");
+        var initiatorId = await app.CreateUser("cfa9_ini");
+        // the designer's «رکورد پرونده» on form B, where the start form A filled in the case record
+        var processId = (await admin.PostJson("/api/processes", new { workspaceId = ws, key = "cfa9proc", name = "نظر بر درخواست" }))["id"]!.GetValue<Guid>();
+        await admin.PutJson($"/api/processes/{processId}/draft", new
+        {
+            xml = B.Doc($$"""
+                {{B.Start("start", new { form = new { key = "cfa9-a" } })}}
+                {{B.User("c", new { assignment = B.ToUser(yId), form = new { key = "cfa9-b", mode = "case" } }, "نظر")}}
+                {{B.End()}}{{B.Flows("start", "c", "end")}}
+                """),
+        });
+        await admin.PostJson($"/api/processes/{processId}/publish", new { note = "نسخهٔ نخست" });
+        await FormsKit.Grant(admin, await ProcessSecurable(processId), initiatorId, BuiltinLevels.Submit.Id);
+        var initiator = await app.Login("cfa9_ini");
+        var secret = await FormsKit.Upload(initiator, "محرمانه.txt", Encoding.UTF8.GetBytes("متن محرمانه"), "text/plain");
+        var caseId = (await initiator.PostJson($"/api/processes/{processId}/start", new
+        {
+            data = new JsonObject { ["title"] = "درخواست", ["secret"] = new JsonObject { ["id"] = secret.ToString(), ["name"] = "محرمانه.txt" } },
+        }))["instanceId"]!.GetValue<Guid>();
+        var c = await app.Database.Db.Scalar<Guid>("select id from bpm.tasks where instance_id = @caseId and node_id = 'c'", new { caseId });
+        await StepOfAnotherForm(caseId, await app.Login("cfa9_y"), c, formA, formB, secret);
+        Assert.Equal("completed", await app.Database.Db.Scalar<string>("select status from bpm.instances where id = @caseId", new { caseId }));
+    }
 }

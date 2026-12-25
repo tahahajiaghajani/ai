@@ -53,10 +53,13 @@ public sealed partial class ProcessEngine
         foreach (var c in tree)
             if ((c.CaseFormKey ?? versions[c.VersionId].NoneStarts(null).FirstOrDefault()?.Obj("form")?["key"].S()) is { } caseKey)
                 reads.Add(new FormRead(null, caseKey, null, c.RecordId));
-        // the steps' forms, read as their task pages read the case data (ProcessQueries.TaskDetail)
+        // the steps' forms, read as their task pages read the case data (ProcessQueries.TaskDetail), each with the record it
+        // reads (RecordOf: the case record only for a step of its form)
         foreach (var t in await db.Query<(Guid? FormId, string? FormKey, int? Version, Guid? RecordId)>("""
                      select distinct t.form_id, t.form_key, t.form_version,
-                            case when coalesce(t.config->>'formMode', 'case') = 'case' then i.record_id else t.record_id end
+                            case when coalesce(t.config->>'formMode', 'case') = 'case'
+                                      and (i.record_id is null or i.case_form_key is null or i.case_form_key = t.form_key) then i.record_id
+                                 when t.record_id is distinct from i.record_id then t.record_id end
                      from bpm.tasks t join bpm.instances i on i.id = t.instance_id
                      where (i.root_instance_id = @root or i.id = @id) and (t.form_id is not null or t.form_key is not null)
                      """, new { root, id = inst.Id }, ct))

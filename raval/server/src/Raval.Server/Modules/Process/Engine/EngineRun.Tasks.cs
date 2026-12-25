@@ -41,6 +41,8 @@ public sealed partial class EngineRun
         if (key is null) return (null, null, null, "none");
         var caseKey = CaseFormKey(inst);
         var mode = formCfg!["mode"].S() ?? (caseKey is null || caseKey == key ? "case" : "task");
+        // the case has a record of another form already: the step keeps a record of its own (ProcessEngine.RecordOf)
+        if (mode == "case" && inst.Row.RecordId is not null && inst.Row.CaseFormKey is { } recordKey && recordKey != key) mode = "task";
         var version = formCfg["version"].I();
         Guid? formId = null;
         if (_e.Forms is { } forms)

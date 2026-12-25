@@ -465,7 +465,11 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   their draft: the step's hidden fields left out, the form's hidden fields too, sensitive values masked without
   `ViewSensitive`) — so whoever did a step keeps the files it showed them —, the start form's states to its initiator
   (`ProcessEngine.ReadStart`), the variables to its monitors (`ProcessEngine.ReadCase`); none of a record in the
-  recycle bin, or of a form there. It never widens the form's own rule (`FormBlobAccess`: readers of the record).
+  recycle bin, or of a form there, nor through a page of another form than the record's. It never widens the form's own
+  rule (`FormBlobAccess`: readers of the record). A step reads and saves the case record («رکورد پرونده») only when its
+  form is the case record's (`ProcessEngine.RecordOf`, also for the case data's rules, `CaseData.RulesOf`): a step of
+  another form — made before the case had a record (parallel steps of different forms: the first to save one fixes the
+  case's form) or given «رکورد پرونده» by the designer — keeps a record of its own, as in mode «رکورد جدا».
 - **Web:** workspace tab «فرایندها», designer (bpmn-js + properties), simple designer, start page, kartable
   (nav «کارتابل», group work, with counts, bulk actions on selected tasks, recall from the follow-up folder, the risk
   tag, «فقط پرریسک» and the sort «بیشترین ریسک مهلت»), task page (with «ریسک مهلت»), instance page (BPMN viewer with active/completed node highlight, timeline), the printable case file
