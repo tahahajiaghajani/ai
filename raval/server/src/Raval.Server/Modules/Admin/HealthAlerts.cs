@@ -221,7 +221,8 @@ public sealed class HealthAlertService(
     {
         var list = new List<AlertSignal>();
         var backupFolder = BackupService.FolderOf(options);
-        var sameVolume = string.Equals(Root(options.DataDir), Root(backupFolder), StringComparison.OrdinalIgnoreCase);
+        // the folders' own volumes (a backups folder may be a mounted disk, a junction or a link under the data folder's)
+        var sameVolume = Volumes.Same(options.DataDir, backupFolder);
         // one notice for one disk: the backups on the data disk are told with it, to both audiences
         list.Add(AlertRules.Disk("disk:data", "دیسک داده‌ها", options.DataDir, HealthRules.Volume(options.DataDir),
             sameVolume ? Perm.ManageSystem | Perm.ManageBackups : Perm.ManageSystem, s, _machine));
@@ -260,11 +261,6 @@ public sealed class HealthAlertService(
         if (options.Server.HttpsPort <= 0) return null;
         try { return services.GetKeyedService<X509Certificate2>(ServerHost.CertificateKey)?.NotAfter.ToUniversalTime(); }
         catch (Exception e) { log.LogWarning(e, "health alerts: the HTTPS certificate could not be read"); return null; }
-    }
-
-    private static string? Root(string folder)
-    {
-        try { return Path.GetPathRoot(Path.GetFullPath(folder)); } catch { return null; }
     }
 
     /// <summary>Records the signals and sends the notices they call for (see <see cref="AlertPolicy"/>).</summary>

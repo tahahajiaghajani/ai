@@ -98,11 +98,11 @@ public sealed class HealthService(
             try
             {
                 Directory.CreateDirectory(folder);
-                var d = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!);
-                var freeGb = d.AvailableFreeSpace / 1073741824.0;
-                var pct = d.TotalSize > 0 ? 100.0 * d.AvailableFreeSpace / d.TotalSize : 100;
-                var status = HealthRules.Disk(d.AvailableFreeSpace, d.TotalSize, monitoring);
-                checks.Add(new(key, name, status, $"{Fa(freeGb, 1)} گیگابایت آزاد ({Fa(pct)}٪)", new { folder, freeBytes = d.AvailableFreeSpace, totalBytes = d.TotalSize }));
+                var (free, total) = Volumes.Measure(folder);
+                var freeGb = free / 1073741824.0;
+                var pct = total > 0 ? 100.0 * free / total : 100;
+                var status = HealthRules.Disk(free, total, monitoring);
+                checks.Add(new(key, name, status, $"{Fa(freeGb, 1)} گیگابایت آزاد ({Fa(pct)}٪)", new { folder, freeBytes = free, totalBytes = total }));
             }
             catch (Exception e) { checks.Add(new(key, name, "warning", "فضای دیسک خوانده نشد: " + e.Message, new { folder })); }
         }

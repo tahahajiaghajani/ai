@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using Dapper;
 using Npgsql;
 using Raval.Core.Data;
+using Raval.Core.Hosting;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Security;
@@ -463,7 +464,7 @@ internal static class RestoreCommand
                 var incoming = StagedRestore.IncomingFolder(o);
                 Directory.CreateDirectory(incoming);
                 var size = new FileInfo(file).Length;
-                if (new DriveInfo(Path.GetPathRoot(Path.GetFullPath(incoming))!).AvailableFreeSpace < size + (256L << 20))
+                if (Volumes.Measure(incoming).Free < size + (256L << 20))
                     throw new SetupException($"not enough free space in {incoming} for a copy of the package ({ModelFiles.FormatSize(size)})");
                 staged = Path.Combine(incoming, $"{id:N}{BackupPackage.Extension}");
                 log.Step($"copying the package into {incoming}");

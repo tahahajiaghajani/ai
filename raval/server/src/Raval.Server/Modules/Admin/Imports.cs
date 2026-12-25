@@ -10,6 +10,7 @@ using Raval.Core.Access;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Hosting;
 using Raval.Core.Http;
 using Raval.Core.Modules;
 using Raval.Core.Persian;
@@ -119,7 +120,7 @@ public sealed class ImportService(RavalOptions options, SettingsService settings
 
     private static long? FreeBytes(string folder)
     {
-        try { return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace; }
+        try { return Volumes.Measure(folder).Free; }
         catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { return null; }
     }
 

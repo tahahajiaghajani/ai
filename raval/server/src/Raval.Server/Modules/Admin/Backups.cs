@@ -305,7 +305,7 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             foreach (var i in items)
                 i["exists"] = FileOf(folder, i["fileName"]?.GetValue<string>()) is { } f && File.Exists(f);
             long? free = null;
-            try { Directory.CreateDirectory(folder); free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace; } catch { }
+            try { Directory.CreateDirectory(folder); free = Volumes.Measure(folder).Free; } catch { }
             // the key the backups need on other hardware, and whether it has an escrow
             var keyId = MasterKeyEscrow.KeyIdOf(options.Security.MasterKey);
             var keyEscrowed = keyId is not null && await db.Scalar<bool>("select exists(select 1 from core.key_escrows where key_id = @keyId)", new { keyId }, ct);
