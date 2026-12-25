@@ -6,27 +6,40 @@ namespace Raval.Modules.Reports;
 
 /// <summary>
 /// The semantic layer's catalogue: built-in datasets plus one per published form (refreshed every 30 seconds or
-/// on <see cref="Invalidate"/>). <see cref="Visible"/> trims it to what a person may read.
+/// on <see cref="Invalidate"/>, and read again for a form it does not know, <see cref="Get"/>). <see cref="Visible"/> trims
+/// it to what a person may read.
 /// </summary>
 public sealed class Catalog(Db db, IServiceScopeFactory scopes, ILogger<Catalog> log)
 {
     private static readonly TimeSpan FormsTtl = TimeSpan.FromSeconds(30);
+    /// <summary>How old the catalogue must be before <see cref="Get"/> reads it again for a form it does not know: a run of
+    /// unknown keys reads it at most once a second.</summary>
+    private static readonly TimeSpan MissTtl = TimeSpan.FromSeconds(1);
     private readonly SemaphoreSlim _lock = new(1, 1);
     private (DateTime At, List<DatasetDef> Items)? _forms;
 
     public void Invalidate() => _forms = null;
 
-    public async Task<IReadOnlyList<DatasetDef>> All(CancellationToken ct = default) => [.. SystemDatasets.All, .. await Forms(ct)];
+    public async Task<IReadOnlyList<DatasetDef>> All(CancellationToken ct = default) => [.. SystemDatasets.All, .. await Forms(FormsTtl, ct)];
 
-    public async Task<DatasetDef?> Get(string key, CancellationToken ct = default) => (await All(ct)).FirstOrDefault(d => d.Key == key);
-
-    private async Task<List<DatasetDef>> Forms(CancellationToken ct)
+    /// <summary>A dataset by its key. A form published since the catalogue was read is one at once (a report made on it
+    /// right after its publication: the daily insights may have read the catalogue a moment before).</summary>
+    public async Task<DatasetDef?> Get(string key, CancellationToken ct = default)
     {
-        if (_forms is { } hit && DateTime.UtcNow - hit.At < FormsTtl) return hit.Items;
+        var found = (await All(ct)).FirstOrDefault(d => d.Key == key);
+        if (found is not null || !key.StartsWith(FormDatasets.Prefix, StringComparison.Ordinal)) return found;
+        return (await Forms(MissTtl, ct)).FirstOrDefault(d => d.Key == key);
+    }
+
+    private async Task<List<DatasetDef>> Forms(TimeSpan ttl, CancellationToken ct)
+    {
+        if (_forms is { } hit && DateTime.UtcNow - hit.At < ttl) return hit.Items;
         await _lock.WaitAsync(ct);
         try
         {
-            if (_forms is { } again && DateTime.UtcNow - again.At < FormsTtl) return again.Items;
+            if (_forms is { } again && DateTime.UtcNow - again.At < ttl) return again.Items;
+            // as old as what it read: a form published while it is built is not taken for known
+            var at = DateTime.UtcNow;
             var rows = await FormDatasets.Load(db, ct);
             using var scope = scopes.CreateScope();
             IFormRecords? records = null;
@@ -37,7 +50,7 @@ public sealed class Catalog(Db db, IServiceScopeFactory scopes, ILogger<Catalog>
                 try { list.Add(FormDatasets.Build(r, records)); }
                 catch (Exception e) { log.LogWarning(e, "form {Form} could not be added to the report catalogue", r.Key); }
             }
-            _forms = (DateTime.UtcNow, list);
+            _forms = (at, list);
             return list;
         }
         finally { _lock.Release(); }
