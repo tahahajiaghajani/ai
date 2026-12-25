@@ -67,21 +67,52 @@ public class ServiceWatchTests
     public void A_run_between_two_looks_starts_the_grace_again_from_its_newest_event()
     {
         var w = new ServiceWatch();
-        Assert.Equal(Verdict.Watch, w.Next(Look.Running, stopping: false, T0));
-        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, T0.AddSeconds(10))); // a crash; the runs after it fall between looks
-        var crash = T0.AddSeconds(10) + Grace + TimeSpan.FromSeconds(1); // another crash, the moment before this look
+        var log = new FakeLog();
+        Assert.Equal(Verdict.Watch, Turn(w, Look.Running, T0, log));
+        var stopped = T0.AddSeconds(10);
+        Assert.Equal(Verdict.Watch, Turn(w, Look.Stopped, stopped, log)); // a crash; the runs after it fall between looks
+        Assert.Equal(Verdict.Watch, Turn(w, Look.Stopped, stopped + Grace - TimeSpan.FromSeconds(1), log));
+        Assert.Empty(log.Asked); // within the grace the looks decide alone
+        var crash = stopped + Grace + TimeSpan.FromSeconds(1); // another crash, the moment before this look
         var look = crash.AddSeconds(1);
+        log.Events.Add(crash);
         // by the looks alone: stopped longer than the grace
-        Assert.Equal(Verdict.Start, w.Next(Look.Stopped, stopping: false, look));
+        var verdict = w.Next(Look.Stopped, stopping: false, look);
+        Assert.Equal(Verdict.Start, verdict);
         // but RavalDB wrote its crash to the Application log a second ago: it ran after it was seen stopped
-        Assert.True(w.SeenAlive(crash, look));
+        Assert.Equal(Verdict.Restarted, w.Confirm(verdict, log.Newest, NotStopping, look));
+        Assert.Equal(stopped, Assert.Single(log.Asked)); // read back to the stop the looks saw
         Assert.Equal(crash, w.StoppedSince);
-        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, look.AddSeconds(10)));
-        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, crash + Grace - TimeSpan.FromSeconds(1)));
+        Assert.Equal(1, w.Restarts);
+        Assert.Equal(Verdict.Watch, Turn(w, Look.Stopped, look.AddSeconds(10), log));
+        Assert.Equal(Verdict.Watch, Turn(w, Look.Stopped, crash + Grace - TimeSpan.FromSeconds(1), log));
         // Windows' restart never came: the same event is no news, and the watch starts it
-        Assert.Equal(Verdict.Start, w.Next(Look.Stopped, stopping: false, crash + Grace));
-        Assert.False(w.SeenAlive(crash, crash + Grace));
+        Assert.Equal(Verdict.Start, Turn(w, Look.Stopped, crash + Grace, log));
+        Assert.Equal(crash, log.Asked[^1]);
         Assert.Equal(crash, w.StoppedSince);
+    }
+
+    /// <summary>A try of the watch that ran nothing (StartService refused: RavalDB disabled, its account cannot log on)
+    /// leaves no event: every later reading goes back to the end of the last try, not to the stop — what came before the
+    /// try is no sign of life anyway, and on a server with a busy Application log each reading back to the stop would
+    /// read up to <see cref="WinEventLog.MaxRead"/> events a minute for as long as RavalDB stays down.</summary>
+    [Fact]
+    public void After_a_try_the_Application_log_is_read_back_only_to_its_end()
+    {
+        var w = new ServiceWatch();
+        var log = new FakeLog();
+        Assert.Equal(Verdict.Watch, Turn(w, Look.Stopped, T0, log));
+        var t = T0 + Grace;
+        Assert.Equal(Verdict.Start, Turn(w, Look.Stopped, t, log));
+        Assert.Equal(T0, log.Asked[^1]);
+        w.Started(StartOutcome.Failed, t.AddSeconds(1));
+        Assert.Equal(Verdict.Start, Turn(w, Look.Stopped, t.AddSeconds(11), log)); // after the first pause, 10 s
+        Assert.Equal(t.AddSeconds(1), log.Asked[^1]);
+        w.Started(StartOutcome.Failed, t.AddSeconds(12));
+        Assert.Equal(Verdict.Start, Turn(w, Look.Stopped, t.AddSeconds(32), log)); // after 20 s
+        Assert.Equal(t.AddSeconds(12), log.Asked[^1]);
+        Assert.Equal(T0, w.StoppedSince); // the stop still counts from the look that saw it
+        Assert.Equal(3, log.Asked.Count);
     }
 
     [Fact]
@@ -120,21 +151,107 @@ public class ServiceWatchTests
     public void Raval_that_may_not_start_its_database_service_does_not_end_while_Windows_restarts_it()
     {
         var w = new ServiceWatch();
-        w.Next(Look.Stopped, stopping: false, T0);
-        Assert.Equal(Verdict.Start, w.Next(Look.Stopped, stopping: false, T0 + Grace));
+        var log = new FakeLog();
+        Assert.Equal(Verdict.Watch, Turn(w, Look.Stopped, T0, log));
+        Assert.Equal(Verdict.Start, Turn(w, Look.Stopped, T0 + Grace, log));
         w.Started(StartOutcome.Denied, T0 + Grace);
         // Windows' recovery started RavalDB meanwhile, between two looks, and PostgreSQL ended again
         var crash = T0 + Grace + TimeSpan.FromSeconds(30);
-        Assert.Equal(Verdict.EndAsFailed, w.Next(Look.Stopped, stopping: false, crash.AddSeconds(1)));
-        Assert.True(w.SeenAlive(crash, crash.AddSeconds(1)));
-        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, crash.AddSeconds(11)));
-        Assert.Equal(Verdict.EndAsFailed, w.Next(Look.Stopped, stopping: false, crash + Grace));
-        Assert.False(w.SeenAlive(crash, crash + Grace));
+        log.Events.Add(crash);
+        var verdict = w.Next(Look.Stopped, stopping: false, crash.AddSeconds(1));
+        Assert.Equal(Verdict.EndAsFailed, verdict);
+        Assert.Equal(Verdict.Restarted, w.Confirm(verdict, log.Newest, NotStopping, crash.AddSeconds(1)));
+        Assert.Equal(crash, w.StoppedSince);
+        Assert.Equal(Verdict.Watch, Turn(w, Look.Stopped, crash.AddSeconds(11), log));
+        Assert.Equal(Verdict.EndAsFailed, Turn(w, Look.Stopped, crash + Grace, log));
+        Assert.Equal(crash, log.Asked[^1]);
     }
 
-    /// <summary>On Windows: RavalDB's writer and the watch's reader agree — an event written as RavalDB writes its own is
-    /// read back as the source's newest, in UTC — and the reading stops at the time it is given: a source with nothing
-    /// written since then has nothing.</summary>
+    /// <summary>`net stop Raval` or Windows' shutdown while the watch reads the Application log: whatever the reading
+    /// gives, the watch neither starts RavalDB nor ends Raval as failed (Windows' recovery would answer a Raval that fails
+    /// while it is asked to stop by starting it again).</summary>
+    [Fact]
+    public void A_stop_of_Raval_during_the_reading_starts_nothing_and_ends_nothing()
+    {
+        var w = new ServiceWatch();
+        var stopping = false;
+        DateTime? StopWhileReading(DateTime since)
+        {
+            stopping = true;
+            return null;
+        }
+        Assert.Equal(Verdict.Watch, w.Next(Look.Stopped, stopping: false, T0));
+        var verdict = w.Next(Look.Stopped, stopping: false, T0 + Grace);
+        Assert.Equal(Verdict.Start, verdict);
+        Assert.Equal(Verdict.Watch, w.Confirm(verdict, StopWhileReading, () => stopping, T0 + Grace));
+        // a Raval that may not start RavalDB does not end as failed either
+        w.Started(StartOutcome.Denied, T0 + Grace);
+        stopping = false;
+        var later = T0 + Grace + TimeSpan.FromSeconds(10);
+        verdict = w.Next(Look.Stopped, stopping: false, later);
+        Assert.Equal(Verdict.EndAsFailed, verdict);
+        Assert.Equal(Verdict.Watch, w.Confirm(verdict, StopWhileReading, () => stopping, later));
+        // without a stop the verdict stands
+        stopping = false;
+        Assert.Equal(Verdict.EndAsFailed, w.Confirm(verdict, _ => null, () => stopping, later));
+    }
+
+    /// <summary>PostgreSQL does not come up again: Windows' recovery starts RavalDB every minute (from its third failure of
+    /// the day on), and each run ends within seconds, between two looks. The watch never starts it — Windows is at it — but
+    /// counts the restarts until a look sees RavalDB running: from the third in a row Raval's log says, as after three
+    /// failed tries of its own, where to look (DatabaseServiceWatch).</summary>
+    [Fact]
+    public void Restarts_in_a_row_are_counted_until_the_database_service_runs()
+    {
+        var w = new ServiceWatch();
+        var log = new FakeLog();
+        var counted = new List<int>();
+        for (var t = T0; t <= T0.AddMinutes(5); t = t.AddSeconds(10))
+        {
+            // Windows' recovery started it a few seconds after the look at the top of the minute; it ended before this one
+            if (t > T0 && t.Second == 10) log.Events.Add(t.AddSeconds(-2));
+            var verdict = Turn(w, Look.Stopped, t, log);
+            Assert.True(verdict is Verdict.Watch or Verdict.Restarted, $"{verdict} at {t:O}");
+            if (verdict == Verdict.Restarted) counted.Add(w.Restarts);
+        }
+        Assert.Equal(new[] { 1, 2, 3, 4 }, counted);
+        Assert.Equal(0, w.FailedStarts);
+        // only a look that sees it running ends the row (starting is no sign that PostgreSQL comes up)
+        Assert.Equal(Verdict.Watch, Turn(w, Look.Starting, T0.AddMinutes(6), log));
+        Assert.Equal(4, w.Restarts);
+        Assert.Equal(Verdict.Watch, Turn(w, Look.Running, T0.AddMinutes(7), log));
+        Assert.Equal(0, w.Restarts);
+        // and so does a try of the watch that brought it back
+        Assert.Equal(Verdict.Watch, Turn(w, Look.Stopped, T0.AddMinutes(8), log));
+        log.Events.Add(T0.AddMinutes(8).AddSeconds(5));
+        Assert.Equal(Verdict.Restarted, Turn(w, Look.Stopped, T0.AddMinutes(8) + Grace, log));
+        Assert.Equal(1, w.Restarts);
+        Assert.Equal(Verdict.Start, Turn(w, Look.Stopped, T0.AddMinutes(8).AddSeconds(5) + Grace, log));
+        w.Started(StartOutcome.Running, T0.AddMinutes(10));
+        Assert.Equal(0, w.Restarts);
+    }
+
+    /// <summary>System.Diagnostics.EventLog raises an OperationCanceledException of its own for ERROR_CANCELLED and
+    /// RPC_S_CALL_CANCELED. While Raval runs that is a log that cannot be read — the looks decide — and not the end of the
+    /// watch, which would stop Raval with exit code 0 (a background service that fails stops the host), so that Windows'
+    /// recovery would not start it again. Only the reading that Raval's own stop cancelled ends the watch.</summary>
+    [Fact]
+    public void A_log_that_cannot_be_read_leaves_the_decision_to_the_looks_and_only_Ravals_stop_ends_the_watch()
+    {
+        Assert.True(Unreadable(new OperationCanceledException(), CancellationToken.None));
+        Assert.True(Unreadable(new UnauthorizedAccessException(), CancellationToken.None));
+        using var stop = new CancellationTokenSource();
+        Assert.True(Unreadable(new OperationCanceledException(), stop.Token));
+        stop.Cancel();
+        Assert.False(Unreadable(new OperationCanceledException(), stop.Token)); // Raval stops: the reading it cancelled ends the watch
+        Assert.False(Unreadable(new OperationCanceledException(stop.Token), stop.Token));
+        // a read that failed otherwise is no answer either: Confirm then leaves the verdict to the stop
+        Assert.True(Unreadable(new InvalidOperationException(), stop.Token));
+    }
+
+    /// <summary>On Windows: RavalDB's writer and the watch's reader agree (an event written as RavalDB writes its own is
+    /// read back as the source's newest, in UTC); a source with nothing written after the time given has nothing; and
+    /// Raval's stop cancels the reading.</summary>
     [WindowsFact]
     public void The_watch_reads_the_newest_event_RavalDB_wrote_to_the_Application_log()
     {
@@ -154,9 +271,16 @@ public class ServiceWatchTests
         Assert.NotNull(seen);
         Assert.Equal(DateTimeKind.Utc, seen.Value.Kind);
         Assert.InRange(seen.Value, before, DateTime.UtcNow.AddSeconds(2));
-        // nothing of it after the event: the reading stops there
+        // nothing of it after its newest event, and nothing of a source that wrote none
         Assert.Null(WinEventLog.Newest(source, seen.Value));
         Assert.Null(WinEventLog.Newest($"RavalTest-{Guid.NewGuid():N}", before));
+        // a token cancelled already runs the cancellation of the reading at once: it must end the reading, not throw itself
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        OperationCanceledException? cancelled = null;
+        try { WinEventLog.Newest(source, before.AddMinutes(-10), stop.Token); }
+        catch (OperationCanceledException e) { cancelled = e; }
+        Assert.NotNull(cancelled);
     }
 
     [Fact]
@@ -233,6 +357,26 @@ public class ServiceWatchTests
         // the owner and group before the DACL are kept as they are
         Assert.StartsWith("O:SYG:SYD:", ServiceSddl.WithStart("O:SYG:SYD:(A;;LC;;;IU)", sid));
         Assert.Throws<FormatException>(() => ServiceSddl.WithStart("O:SYG:SY", sid));
+    }
+
+    /// <summary>One turn of DatabaseServiceWatch's loop: a look, then RavalDB's newest event when the verdict asks for it.</summary>
+    private static Verdict Turn(ServiceWatch w, Look look, DateTime now, FakeLog log) =>
+        w.Confirm(w.Next(look, stopping: false, now), log.Newest, NotStopping, now);
+
+    private static bool NotStopping() => false;
+
+    /// <summary>RavalDB's events in the Application log, as <see cref="WinEventLog.Newest"/> gives them; notes how far back
+    /// each reading went.</summary>
+    private sealed class FakeLog
+    {
+        public List<DateTime> Events { get; } = [];
+        public List<DateTime> Asked { get; } = [];
+
+        public DateTime? Newest(DateTime since)
+        {
+            Asked.Add(since);
+            return Events.Where(e => e > since).Select(e => (DateTime?)e).Max();
+        }
     }
 }
 
