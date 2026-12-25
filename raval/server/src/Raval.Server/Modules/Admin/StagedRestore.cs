@@ -307,7 +307,9 @@ public static partial class StagedRestore
             return (user, password);
         }
 
-        private string AdminCs(string database) { var (u, p) = Admin(); return PgServer.ConnectionString(options.Db.Host, options.Db.Port, database, u, p, 15); }
+        /// <summary>The superuser of raval.json (else the application's account), searching pg_catalog alone: its sessions open
+        /// the live database, whose public the application's account may have held before, and the restored one.</summary>
+        private string AdminCs(string database) { var (u, p) = Admin(); return PgServer.AdminConnectionString(options.Db.Host, options.Db.Port, database, u, p, 15); }
         private string AppCs(string database) => PgServer.ConnectionString(options.Db.Host, options.Db.Port, database, options.Db.Username, options.Db.Password ?? "", 15);
 
         /// <summary>
@@ -382,11 +384,11 @@ public static partial class StagedRestore
             await using (var c = new NpgsqlConnection(AdminCs("postgres")))
             {
                 await c.OpenAsync(ct);
-                var (super, createdb) = await c.QuerySingleAsync<(bool, bool)>("select rolsuper, rolcreatedb from pg_roles where rolname = current_user");
+                var (super, createdb) = await c.QuerySingleAsync<(bool, bool)>("select rolsuper, rolcreatedb from pg_catalog.pg_roles where rolname = current_user");
                 _adminIsSuper = super;
                 if (!super && !createdb)
                     throw new RestoreRefusedException("حساب پایگاه دادهٔ raval.json اجازهٔ ساختن پایگاه داده ندارد؛ حساب مدیر PostgreSQL (db.adminUsername) را در raval.json بدهید.");
-                if (!await c.ExecuteScalarAsync<bool>("select exists(select 1 from pg_database where datname = @d)", new { d = _live }))
+                if (!await c.ExecuteScalarAsync<bool>("select exists(select 1 from pg_catalog.pg_database where datname = @d)", new { d = _live }))
                     throw new RestoreRefusedException($"پایگاه دادهٔ {_live} پیدا نشد.");
                 // the package's code runs as the application's account: never one that reaches past its own database
                 if (await RestoreToc.Powers(c, options.Db.Username, ct) is { Count: > 0 } powers)
@@ -424,7 +426,7 @@ public static partial class StagedRestore
             await using (var c = new NpgsqlConnection(AdminCs(_live)))
             {
                 await c.OpenAsync(ct);
-                extensions = (await c.QueryAsync<string>("select extname from pg_extension where extname <> 'plpgsql' order by extname")).ToArray();
+                extensions = (await c.QueryAsync<string>("select extname::text from pg_catalog.pg_extension where extname::text <> 'plpgsql' order by 1")).ToArray();
             }
             _extensions = extensions;
             await using (var c = new NpgsqlConnection(AdminCs("postgres")))
@@ -438,7 +440,7 @@ public static partial class StagedRestore
                 await c.OpenAsync(ct);
                 foreach (var ext in extensions)
                 {
-                    try { await c.ExecuteAsync($"create extension if not exists {Ident(ext)}"); }
+                    try { await c.ExecuteAsync($"create extension if not exists {Ident(ext)} schema public"); }
                     catch (PostgresException e)
                     {
                         throw new RestoreRefusedException($"افزونهٔ {ext} در پایگاه دادهٔ تازه ساخته نشد ({e.MessageText}); حساب مدیر PostgreSQL (db.adminUsername) را در raval.json بدهید.");
@@ -447,12 +449,14 @@ public static partial class StagedRestore
                 // public, where the extensions are, is searched by every session that keeps the default search_path — the
                 // superuser's too — and by default it is the database owner's: the application's account, as which the
                 // package's code runs. It becomes the superuser's and nobody else creates in it, before the package's code
-                // runs and for good (Raval keeps nothing of its own there)
+                // runs and for good (Raval keeps nothing of its own there), as setup leaves it
                 if (_adminIsSuper && !string.Equals(Admin().User, options.Db.Username, StringComparison.Ordinal))
                 {
-                    await c.ExecuteAsync("alter schema public owner to current_user; revoke create on schema public from public");
-                    if (await c.ExecuteScalarAsync<bool>("select pg_catalog.has_schema_privilege(@role::pg_catalog.name, 'public', 'CREATE')", new { role = options.Db.Username }))
+                    try { await PgServer.LockPublic(c, options.Db.Username, ct); }
+                    catch (SetupException)
+                    {
                         throw new RestoreRefusedException($"حساب برنامه ({options.Db.Username}) هنوز می‌تواند در شِمای public پایگاه دادهٔ تازه چیز بسازد؛ چیزی جایگزین نشد.");
+                    }
                     log.Info("schema public is the superuser's; the application's account creates nothing in it");
                 }
                 else log.Warn("schema public stays the database owner's (raval.json names no other superuser)");
@@ -621,7 +625,8 @@ public static partial class StagedRestore
             await using var c = new NpgsqlConnection(AdminCs("postgres"));
             await c.OpenAsync(ct);
             // the copy kept by the restore before is dropped: one copy is kept
-            foreach (var old in await c.QueryAsync<string>("select datname from pg_database where starts_with(datname, @p) order by datname", new { p = BeforePrefix }))
+            foreach (var old in await c.QueryAsync<string>("select datname::text from pg_catalog.pg_database where pg_catalog.starts_with(datname::text, @p) order by 1",
+                         new { p = BeforePrefix }))
             {
                 await c.ExecuteAsync($"drop database if exists {Ident(old)} with (force)");
                 log.Info($"database {old} (kept by an earlier restore) dropped");
@@ -632,8 +637,10 @@ public static partial class StagedRestore
             WriteJson(ApplyingFile(options), Request);
             for (var attempt = 1; ; attempt++)
             {
-                await c.ExecuteAsync("select pg_terminate_backend(pid) from pg_stat_activity where datname = any(@d) and pid <> pg_backend_pid()",
-                    new { d = new[] { _live, RestoreDb } });
+                await c.ExecuteAsync("""
+                    select pg_catalog.pg_terminate_backend(pid) from pg_catalog.pg_stat_activity
+                    where datname::text = any(@d) and pid <> pg_catalog.pg_backend_pid()
+                    """, new { d = new[] { _live, RestoreDb } });
                 try
                 {
                     await using var tx = await c.BeginTransactionAsync(ct);
@@ -662,7 +669,7 @@ public static partial class StagedRestore
             {
                 await using var c = new NpgsqlConnection(AdminCs("postgres"));
                 await c.OpenAsync();
-                return await c.ExecuteScalarAsync<bool>("select exists(select 1 from pg_database where datname = @d)", new { d = _before });
+                return await c.ExecuteScalarAsync<bool>("select exists(select 1 from pg_catalog.pg_database where datname = @d)", new { d = _before });
             }
             catch (Exception e) when (e is NpgsqlException or InvalidOperationException or SetupException or System.TimeoutException)
             {
@@ -852,7 +859,7 @@ public static partial class StagedRestore
                 if (string.Equals(user, options.Db.Username, StringComparison.Ordinal) || string.IsNullOrEmpty(options.Db.Password)) return;
                 await using var c = new NpgsqlConnection(AdminCs("postgres"));
                 await c.OpenAsync();
-                if (!await c.ExecuteScalarAsync<bool>("select rolsuper from pg_roles where rolname = current_user")) return;
+                if (!await c.ExecuteScalarAsync<bool>("select rolsuper from pg_catalog.pg_roles where rolname = current_user")) return;
                 await c.ExecuteAsync($"alter role {Ident(options.Db.Username)} with login password {Literal(options.Db.Password)}");
                 log.Info($"the password of {options.Db.Username} set from raval.json");
             }
@@ -872,11 +879,12 @@ public static partial class StagedRestore
                 if (string.Equals(user, options.Db.Username, StringComparison.Ordinal)) return;
                 await using var c = new NpgsqlConnection(AdminCs("postgres"));
                 await c.OpenAsync();
-                if (!await c.ExecuteScalarAsync<bool>("select rolsuper from pg_roles where rolname = current_user")) return;
+                if (!await c.ExecuteScalarAsync<bool>("select rolsuper from pg_catalog.pg_roles where rolname = current_user")) return;
                 await c.ExecuteAsync($"""
                     do $$ begin
-                      if exists (select 1 from pg_database where datname = {Literal(_live)} and pg_get_userbyid(datdba) <> {Literal(options.Db.Username)}) then
-                        execute format('alter database %I owner to %I', {Literal(_live)}, {Literal(options.Db.Username)});
+                      if exists (select 1 from pg_catalog.pg_database where datname::text = {Literal(_live)}
+                                 and pg_catalog.pg_get_userbyid(datdba)::text <> {Literal(options.Db.Username)}) then
+                        execute pg_catalog.format('alter database %I owner to %I', {Literal(_live)}, {Literal(options.Db.Username)});
                       end if;
                     end $$
                     """);
@@ -895,7 +903,7 @@ public static partial class StagedRestore
             {
                 await using var c = new NpgsqlConnection(AdminCs("postgres"));
                 await c.OpenAsync();
-                if (await c.ExecuteScalarAsync<bool>("select exists(select 1 from pg_database where datname = @d)", new { d = RestoreDb }))
+                if (await c.ExecuteScalarAsync<bool>("select exists(select 1 from pg_catalog.pg_database where datname = @d)", new { d = RestoreDb }))
                 {
                     await c.ExecuteAsync($"drop database if exists {Ident(RestoreDb)} with (force)");
                     log.Info($"{RestoreDb} dropped");

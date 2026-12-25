@@ -267,23 +267,27 @@ internal static partial class RestoreToc
     }
 
     /// <summary>What the restore may have changed in the database it went into (as its owner): settings of its own, a
-    /// connection limit, another owner. The database becomes the live one, so it must be as it was created.</summary>
+    /// connection limit, another owner. The database becomes the live one, so it must be as it was created. Asked on the
+    /// superuser's session (<see cref="Raval.App.Install.PgServer.AdminConnectionString"/>), naming the catalog's relations and functions.</summary>
     internal static async Task<List<string>> DatabaseProblems(NpgsqlConnection admin, string database, string owner, CancellationToken ct) =>
         (await admin.QueryAsync<string>(new CommandDefinition("""
-            select 'database setting ' || array_to_string(s.setconfig, ', ') from pg_db_role_setting s join pg_database d on d.oid = s.setdatabase where d.datname = @database
-            union all select 'database ' || datname || ' refuses connections' from pg_database where datname = @database and (not datallowconn or datconnlimit <> -1)
-            union all select 'database ' || datname || ' owned by ' || pg_get_userbyid(datdba) from pg_database where datname = @database and pg_get_userbyid(datdba) <> @owner
-            union all select 'database ' || @database || ' is gone' where not exists (select 1 from pg_database where datname = @database)
+            select 'database setting ' || pg_catalog.array_to_string(s.setconfig, ', ')
+              from pg_catalog.pg_db_role_setting s join pg_catalog.pg_database d on d.oid = s.setdatabase where d.datname::text = @database::text
+            union all select 'database ' || datname::text || ' refuses connections' from pg_catalog.pg_database
+              where datname::text = @database::text and (not datallowconn or datconnlimit <> -1)
+            union all select 'database ' || datname::text || ' owned by ' || pg_catalog.pg_get_userbyid(datdba)::text from pg_catalog.pg_database
+              where datname::text = @database::text and pg_catalog.pg_get_userbyid(datdba)::text <> @owner::text
+            union all select 'database ' || @database::text || ' is gone' where not exists (select 1 from pg_catalog.pg_database where datname::text = @database::text)
             """, new { database, owner }, cancellationToken: ct))).ToList();
 
     /// <summary>A database's settings, connection switches and owner in one text, to tell whether they changed (null: none
     /// of that name).</summary>
     internal static async Task<string?> DatabaseState(NpgsqlConnection admin, string database, CancellationToken ct) =>
         await admin.ExecuteScalarAsync<string?>(new CommandDefinition("""
-            select coalesce((select string_agg(s.setrole::text || '=' || array_to_string(s.setconfig, ','), ';' order by s.setrole)
-                             from pg_db_role_setting s where s.setdatabase = d.oid), '')
-                   || '|' || datallowconn::text || '|' || datconnlimit::text || '|' || pg_get_userbyid(datdba)
-            from pg_database d where datname = @database
+            select coalesce((select pg_catalog.string_agg(s.setrole::text || '=' || pg_catalog.array_to_string(s.setconfig, ','), ';' order by s.setrole)
+                             from pg_catalog.pg_db_role_setting s where s.setdatabase = d.oid), '')
+                   || '|' || datallowconn::text || '|' || datconnlimit::text || '|' || pg_catalog.pg_get_userbyid(datdba)::text
+            from pg_catalog.pg_database d where datname::text = @database::text
             """, new { database }, cancellationToken: ct));
 
     /// <summary>
@@ -296,16 +300,16 @@ internal static partial class RestoreToc
     /// Empty when the account has none (or does not exist).
     /// </summary>
     internal const string PowersSql = """
-        select case when r.rolsuper then 'superuser' when s.rolsuper then 'member of the superuser ' || s.rolname else s.rolname::text end
-        from pg_roles r join pg_roles s
+        select case when r.rolsuper then 'superuser' when s.rolsuper then 'member of the superuser ' || s.rolname::text else s.rolname::text end
+        from pg_catalog.pg_roles r join pg_catalog.pg_roles s
           on (r.rolsuper and s.oid = r.oid)
           or (not r.rolsuper and s.oid <> r.oid
-              and (s.rolsuper or s.rolname in ('pg_execute_server_program', 'pg_write_server_files', 'pg_read_server_files'))
-              and pg_has_role(r.oid, s.oid, 'MEMBER'))
-        where r.rolname = @role
+              and (s.rolsuper or s.rolname::text in ('pg_execute_server_program', 'pg_write_server_files', 'pg_read_server_files'))
+              and pg_catalog.pg_has_role(r.oid, s.oid, 'MEMBER'))
+        where r.rolname::text = @role::text
         union all
-        select 'createrole' from pg_roles
-        where rolname = @role and rolcreaterole and not rolsuper and current_setting('server_version_num')::int < 160000
+        select 'createrole' from pg_catalog.pg_roles
+        where rolname::text = @role::text and rolcreaterole and not rolsuper and pg_catalog.current_setting('server_version_num')::int < 160000
         order by 1
         """;
 
@@ -322,11 +326,12 @@ internal static partial class RestoreToc
     {
         string? password = null;
         if (superuser)
-            password = await admin.ExecuteScalarAsync<string?>(new CommandDefinition("select rolpassword from pg_authid where rolname = @role", new { role }, cancellationToken: ct));
+            password = await admin.ExecuteScalarAsync<string?>(new CommandDefinition("select rolpassword::text from pg_catalog.pg_authid where rolname::text = @role::text",
+                new { role }, cancellationToken: ct));
         var settings = (await admin.QueryAsync<string>(new CommandDefinition("""
-            select coalesce(d.datname, '*') || ':' || array_to_string(s.setconfig, chr(31))
-            from pg_db_role_setting s left join pg_database d on d.oid = s.setdatabase
-            where s.setrole = (select oid from pg_roles where rolname = @role) order by 1
+            select coalesce(d.datname::text, '*') || ':' || pg_catalog.array_to_string(s.setconfig, pg_catalog.chr(31))
+            from pg_catalog.pg_db_role_setting s left join pg_catalog.pg_database d on d.oid = s.setdatabase
+            where s.setrole = (select oid from pg_catalog.pg_roles where rolname::text = @role::text) order by 1
             """, new { role }, cancellationToken: ct))).ToArray();
         return new RoleState(role, password, superuser, settings);
     }
@@ -348,16 +353,18 @@ internal static partial class RestoreToc
         if (!now.Settings.SequenceEqual(before.Settings))
         {
             changes.Add($"settings of {before.Role}");
-            var oid = await admin.ExecuteScalarAsync<uint>(new CommandDefinition("select oid from pg_roles where rolname = @r", new { r = before.Role }, cancellationToken: ct));
+            var oid = await admin.ExecuteScalarAsync<uint>(new CommandDefinition("select oid from pg_catalog.pg_roles where rolname::text = @r::text",
+                new { r = before.Role }, cancellationToken: ct));
             await using var tx = await admin.BeginTransactionAsync(ct);
-            await admin.ExecuteAsync(new CommandDefinition("delete from pg_db_role_setting where setrole = @oid", new { oid }, tx, cancellationToken: ct));
+            await admin.ExecuteAsync(new CommandDefinition("delete from pg_catalog.pg_db_role_setting where setrole = @oid", new { oid }, tx, cancellationToken: ct));
             foreach (var row in before.Settings)
             {
                 var colon = row.IndexOf(':');
                 var db = row[..colon];
                 await admin.ExecuteAsync(new CommandDefinition("""
-                    insert into pg_db_role_setting (setdatabase, setrole, setconfig)
-                    values (case when @db = '*' then 0::oid else (select oid from pg_database where datname = @db) end, @oid, string_to_array(@config, chr(31)))
+                    insert into pg_catalog.pg_db_role_setting (setdatabase, setrole, setconfig)
+                    values (case when @db::text = '*' then 0::pg_catalog.oid else (select oid from pg_catalog.pg_database where datname::text = @db::text) end,
+                            @oid, pg_catalog.string_to_array(@config::text, pg_catalog.chr(31)))
                     """, new { db, oid, config = row[(colon + 1)..] }, tx, cancellationToken: ct));
             }
             await tx.CommitAsync(ct);
