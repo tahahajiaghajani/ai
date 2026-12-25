@@ -2,8 +2,9 @@
 // group — role="radiogroup" with a name, each chip role="radio" with aria-checked — with one tab stop: the chosen chip, or
 // the chip the arrows reached until focus leaves the row. The arrows go from chip to chip in the order they are seen
 // (under right-to-left ArrowLeft goes to the next one), ArrowDown/ArrowUp to the next and the previous, Home and End to
-// the ends; Space and Enter choose, as a click does. Choosing the chosen chip keeps it. The look is AntD's checkable tag
-// (choice-chips.css), whose own role is a checkbox's.
+// the ends, and choose the chip they reach, as a radio group's arrows do; Space and Enter choose the chip that has the
+// focus, as a click does. Choosing the chosen chip keeps it. The look is AntD's checkable tag (choice-chips.css), whose
+// own role is a checkbox's.
 import { useContext, useRef, useState, type KeyboardEvent } from "react";
 import { ConfigProvider } from "antd";
 import "./choice-chips.css";
@@ -30,6 +31,7 @@ export function ChoiceChips({ label, options, value, onChange, className }: {
     const i = (to + options.length) % options.length;
     setReached(i);
     chips.current[i]?.focus();
+    if (i !== chosen) onChange(options[i].value);
   };
   const keyDown = (e: KeyboardEvent<HTMLSpanElement>, i: number) => {
     const next = direction === "rtl" ? "ArrowLeft" : "ArrowRight";
