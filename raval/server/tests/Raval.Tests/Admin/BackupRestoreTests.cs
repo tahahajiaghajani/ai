@@ -41,6 +41,32 @@ public class BackupRestoreTests
     }
 
     /// <summary>
+    /// `raval restore` says what a restore hands over before anything is replaced, in Persian (and in English, for a console
+    /// that shows no Persian): the file's accounts and passwords replace the server's, whoever made the file signs in with
+    /// them, and only a file from a trusted source may be restored — with --yes too. Only YES typed at a console confirms.
+    /// </summary>
+    [Fact]
+    public void The_restore_prompt_says_that_the_files_accounts_replace_the_servers()
+    {
+        foreach (var (args, typed, redirected, confirms) in new (string[], string, bool, bool)[]
+                 {
+                     ([], "YES\n", false, true), ([], "yes please\n", false, false), (["--yes"], "", true, true), ([], "YES\n", true, false),
+                 })
+        {
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            Assert.Equal(confirms, Raval.App.Install.RestoreCommand.Confirmed(args, "This replaces the database 'raval'.", new StringReader(typed), output, error, redirected));
+            var said = output.ToString();
+            Assert.Contains("حساب‌ها و گذرواژه‌های این فایل جای حساب‌ها و گذرواژه‌های این سرور را می‌گیرد", said);
+            Assert.Contains("هر کس این فایل را ساخته، با آن‌ها وارد این سرور می‌شود", said);
+            Assert.Contains("فقط فایلی را بازگردانید که از منبعی مطمئن رسیده است.", said);
+            Assert.Contains("Restore only a file from a trusted source.", said);
+            if (args.Length == 0 && !redirected)
+                Assert.True(said.IndexOf("فقط فایلی", StringComparison.Ordinal) < said.IndexOf("Type YES", StringComparison.Ordinal), "the warning comes before the question");
+        }
+    }
+
+    /// <summary>
     /// The attachment files a restore takes from a backup's folder (read where it lies) are only the store's own: a file at a
     /// store path whose content is its name (SHA-256). A link — the file, one of its folders, the folder of attachments itself —
     /// is left out before it is opened (followed, it would have the server read a file elsewhere, or reach a share with its
