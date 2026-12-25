@@ -192,4 +192,27 @@ public class SearchExcerptTests
         Assert.StartsWith("آغاز ", sources[0].Text);
         Assert.Equal("پیگیری شعبه", sources[1].Text);
     }
+
+    /// <summary>A grid's text is cut as it is made: rows past what is asked for are not read.</summary>
+    [Fact]
+    public void AGridsTextIsCutAsItIsMade()
+    {
+        var schema = Raval.Modules.Forms.Model.ParsedSchema.Parse(System.Text.Json.Nodes.JsonNode.Parse("""
+            {"components":[{"type":"grid","key":"items","label":"اقلام","components":[
+              {"type":"text","key":"name","label":"کالا"},
+              {"type":"text","key":"code","label":"رمز","sensitive":true}
+            ]}]}
+            """)!.AsObject());
+        var grid = schema.Field("items")!;
+        var rows = new System.Text.Json.Nodes.JsonArray(Enumerable.Range(1, 50_000)
+            .Select(i => (System.Text.Json.Nodes.JsonNode?)new System.Text.Json.Nodes.JsonObject { ["name"] = "کالای " + i, ["code"] = "رمز" + i }).ToArray());
+        var text = Raval.Modules.Forms.Model.ValueText.GridText(grid, rows, null, 100);
+        Assert.Equal(100, text.Length);
+        Assert.StartsWith("کالای 1 کالای 2 ", text);
+        Assert.DoesNotContain("رمز", text);
+        // a record's excerpt reads a grid so
+        var source = Assert.Single(SearchService.RecordSources(schema, new System.Text.Json.Nodes.JsonObject { ["items"] = rows.DeepClone() }, schema));
+        Assert.Equal(SearchService.ExcerptChars, source.Text.Length);
+        Assert.StartsWith("کالای 1 کالای 2 ", source.Text);
+    }
 }
