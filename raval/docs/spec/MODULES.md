@@ -120,7 +120,8 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   "fill from document" (upload a PDF/DOCX/image text → LLM extracts values for the form's fields; sensitive
   fields excluded), "suggest values" from history (most frequent values, no LLM). All AI features degrade.
 - **Records (lists):** create/read/update/delete with optimistic concurrency (`version`), numbering
-  (`core.counters`, row-locked), history (`forms.record_history`, per-field from/to), comments, files
+  (`core.counters`, one transaction at a time per form; a record takes its number when first submitted, a draft none; a
+  number no other record of the form has — the form's counter goes on past the numbers its cases took), history (`forms.record_history`, per-field from/to), comments, files
   (`forms.record_files` + an `IBlobAccess`), item-level unique permissions (securable per record, PermissionsPanel),
   row-level security from `AccessService.Rows` + item-level setting, sensitive-field masking without the
   `ViewSensitive` permission, server validation identical to `validateForm` plus validators of Iranian types,
@@ -458,7 +459,11 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   shown with its label in the case's history; `escalation_level` keeps the highest level reached. «در انتظار
   اطلاعات» parks the task's jobs and the answer moves the goal, the deadline, the reminders and the levels by the
   paused time; a suspended case's jobs are parked too and what came due fires when it is resumed.
-- **Numbering:** case numbers with Jalali year (`core.counters`).
+- **Numbering:** case numbers with Jalali year (`core.counters`). The case's record takes its case's number when the
+  case creates it (its start form, or the first save of its case form at a step), so one number names both wherever
+  the record is listed, shown, searched or printed; a case being started whose number a record of the form already has
+  (two processes on one form, or numbering in the form's own pattern) moves on to its next, and one already started
+  leaves its record the form's own number. Records saved outside a process keep the form's own sequence.
 - **AI:** generate a process from a Persian description (LLM → simplified JSON model → validated → BPMN XML
   with DI auto-layout, never auto-published), suggest the next assignee, summarise a case's history for the
   task page (only the case data the requester may read, never a sensitive field). A case's data is read through the

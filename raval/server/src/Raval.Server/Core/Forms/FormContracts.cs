@@ -26,7 +26,11 @@ public sealed record RecordSaveOptions(
     // optimistic concurrency: the version the person edited
     int? ExpectedVersion = null,
     // the external inquiries of a person's save (FormInquiryRun): without it a save that needs one is refused
-    FormInquiryRun? Inquiries = null);
+    FormInquiryRun? Inquiries = null,
+    // the case that creates the record (the engine: a start form, or a step's first save of the case form): the number to
+    // offer it, called again for another while the form has a record with the one offered, null when there is none —
+    // the record then takes the form's own number (RecordStore.NumberFor)
+    Func<Task<string?>>? CaseNumber = null);
 
 /// <summary>
 /// The external inquiries (settings.inquiries: Shahkar, the civil registry … through <see cref="IFormInquiries"/>) of one

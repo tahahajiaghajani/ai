@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using Dapper;
 using Npgsql;
@@ -371,7 +372,7 @@ public sealed partial class RecordStore(
 
         // ---- number, title, search
         string? number = existing?.Number;
-        if (number is null && status != "draft" && mode == SaveMode.Write) number = await NextNumber(tx, form, ct);
+        if (number is null && status != "draft" && mode == SaveMode.Write) number = await NumberFor(tx, form, options.CaseNumber, ct);
         if (number is not null)
             foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) final[f.Key] = number;
         if (mode == SaveMode.Check)
@@ -470,18 +471,52 @@ public sealed partial class RecordStore(
         return changes;
     }
 
-    private async Task<string?> NextNumber(NpgsqlTransaction tx, FormRow form, CancellationToken ct)
+    /// <summary>How many numbers a case may offer its record (<see cref="RecordSaveOptions.CaseNumber"/>) before the record
+    /// takes the form's own.</summary>
+    private const int CaseNumberOffers = 20;
+
+    /// <summary>
+    /// The number a record takes when it is first submitted. The record a case creates takes the case's number
+    /// (<see cref="RecordSaveOptions.CaseNumber"/>), so that people see one number for the case and its record wherever the
+    /// record is listed, shown, searched or printed — unless the form has a record with it (two processes on one form, or a
+    /// process numbered in the pattern of the form's own numbering): a case being started then moves on to its next number,
+    /// one already started offers none, and the record takes the form's own. Every other record (saved outside a process,
+    /// imported, a draft submitted, a step's own record) takes the form's next number as before, past any number a record of
+    /// the form has: its counter goes on after the highest of its pattern. The numbers of one form are given one transaction
+    /// at a time (a lock until commit), so a number found free is still free when the record is written; the unique index
+    /// of a form's numbers stays the guarantee. A form whose numbering is off gives none of its own.
+    /// </summary>
+    private async Task<string?> NumberFor(NpgsqlTransaction tx, FormRow form, Func<Task<string?>>? caseNumber, CancellationToken ct)
     {
         var n = form.LiveSettings.Numbering;
+        if (caseNumber is null && !n.Enabled) return null;
+        var c = tx.Connection!;
+        await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtextextended(@key, 0))", new { key = $"forms.numbers:{form.Id}" }, ct));
+        Task<bool> Taken(string number) => c.ExecuteScalarAsync<bool>(tx.Cmd(
+            "select exists(select 1 from forms.records where form_id = @form and number = @number)", new { form = form.Id, number }, ct));
+        if (caseNumber is not null)
+            for (var i = 0; i < CaseNumberOffers && await caseNumber() is { } offered; i++)
+                if (!await Taken(offered)) return offered;
+
         if (!n.Enabled) return null;
         var (jy, _, _) = Jalali.Parts(DateTime.UtcNow);
         var scope = n.Yearly ? $"form:{form.Id}:{jy}" : $"form:{form.Id}";
-        var seq = await tx.Connection!.ExecuteScalarAsync<long>(tx.Cmd("""
+        var head = n.Prefix + (n.Yearly ? jy + "-" : "");
+        Task<long> Next() => c.ExecuteScalarAsync<long>(tx.Cmd("""
             insert into core.counters (scope, value) values (@scope, 1)
             on conflict (scope) do update set value = core.counters.value + 1
             returning value
             """, new { scope }, ct));
-        return n.Prefix + (n.Yearly ? jy + "-" : "") + seq.ToString().PadLeft(n.Digits, '0');
+        string Format(long seq) => head + seq.ToString(CultureInfo.InvariantCulture).PadLeft(n.Digits, '0');
+        var next = Format(await Next());
+        if (!await Taken(next)) return next;
+        // cases took numbers of the form's own pattern: on after the highest a record of the form has
+        var highest = await c.ExecuteScalarAsync<long?>(tx.Cmd("""
+            select max(substr(number, @from)::bigint) from forms.records
+            where form_id = @form and left(number, @length) = @head and substr(number, @from) ~ '^[0-9]{1,18}$'
+            """, new { form = form.Id, head, length = head.Length, from = head.Length + 1 }, ct)) ?? 0;
+        await c.ExecuteAsync(tx.Cmd("update core.counters set value = greatest(value, @highest) where scope = @scope", new { scope, highest }, ct));
+        return Format(await Next());
     }
 
     /// <summary>Text compared for uniqueness and lookups (ids of people, values of lookups).</summary>
