@@ -57,6 +57,10 @@ public sealed class DemoGeneralTests(DemoFixture demo, ITestOutputHelper output)
         Assert.Equal(HelpDesk.BoardName, board["name"]!.GetValue<string>());
         Assert.Equal("board", board["definition"]!["layout"]!.GetValue<string>());
         Assert.Equal(HelpDesk.StatusField, board["definition"]!["board"]!["field"]!.GetValue<string>());
+        // a card shows the request's number under its title (web CardBody), so its fields do not show it a second time
+        var cardFields = (board["definition"]!["board"]!["cardFields"] as JsonArray ?? []).Select(f => f!.GetValue<string>()).ToList();
+        Assert.NotEmpty(cardFields);
+        Assert.DoesNotContain("$number", cardFields);
         var page = await support.PostJson($"/api/forms/{form}/records/query", new { viewId = board["id"]!.GetValue<Guid>(), group = new { field = HelpDesk.StatusField } });
         var registered = Column(page, HelpDesk.Registered);
         var card = (registered["records"] as JsonArray ?? []).SingleOrDefault(c => c!["id"]!.GetValue<Guid>() == id)
