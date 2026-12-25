@@ -232,12 +232,13 @@ public class ReportAlertTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         dataset = ReportSeed.Dataset, dimensions = dimensions ?? [], measures = new[] { new { agg = "count" } }, timeRange,
     };
 
-    private async Task<JsonObject> Check(string alertId)
+    /// <param name="dueAt">the time of a scheduled check (the alert's next_check_at); none for a check now</param>
+    private async Task<JsonObject> Check(string alertId, DateTime? dueAt = null)
     {
         using var scope = fx.App.Services.CreateScope();
         var outcome = await scope.ServiceProvider.GetRequiredService<AlertCheckJob>().Handle(new JobContext
         {
-            Id = Guid.NewGuid(), Kind = AlertCheckJob.KindName, Lane = Lanes.Reports, Payload = new JsonObject { ["alertId"] = alertId },
+            Id = Guid.NewGuid(), Kind = AlertCheckJob.KindName, Lane = Lanes.Reports, Payload = new JsonObject { ["alertId"] = alertId, ["dueAt"] = dueAt },
             Attempt = 1, MaxAttempts = 3, Services = scope.ServiceProvider,
         }, CancellationToken.None);
         return outcome.Result!.AsObject();
@@ -597,6 +598,127 @@ public class ReportAlertTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         // a deleted report's alerts stop
         Assert.Equal(HttpStatusCode.OK, (await analyst.DeleteAsync($"/api/reports/{report}")).StatusCode);
         Assert.False((await State(onSum)).Enabled);
+    }
+
+    /// <summary>
+    /// A check that read its alert before the report changed and finishes after the change (which holds the report's alerts
+    /// until it is saved) keeps none of its outcome and tells nobody under it: the alert it checked is no more. What the change wrote stays — the alert
+    /// whose measure went is off with the reason —, and the alert whose measure moved is checked on: its scheduled check still
+    /// queues the next. (A check queued when an alert is made, run by the server's worker while the report is saved, is how
+    /// <see cref="AlertsFollowTheirMeasuresWhenTheReportChanges"/> found the reason overwritten.)
+    /// </summary>
+    [DbFact]
+    public async Task ACheckThatRanWhileItsReportChangedKeepsNothingOfTheAlertItChecked()
+    {
+        var ct = CancellationToken.None;
+        var analyst = await fx.Client("rpt_analyst");
+        var report = Guid.Parse(await Report(analyst, "تعداد و مبلغ در حین بررسی", new
+        {
+            dataset = ReportSeed.Dataset, measures = new object[] { new { agg = "count" }, new { agg = "sum", field = "amount" } },
+        }));
+        // made off, so that no check of theirs is queued, and turned on with a time past the next hour's (the reports tick queues
+        // none): the only checks are the two run here
+        async Task<Guid> Off(string measure) => Guid.Parse((await analyst.PostJson($"/api/reports/{report}/alerts",
+            new { measure, op = "gt", value = 1, enabled = false }))["id"]!.ToString());
+        var onCount = await Off("m0");
+        var onSum = await Off("m1");
+        var ids = new[] { onCount, onSum };
+        await Db.Exec("update rpt.alerts set enabled = true, next_check_at = now() + interval '2 hours' where id = any(@ids)", new { ids });
+        var due = (await Db.Query<(Guid Id, DateTime At)>("select id, next_check_at from rpt.alerts where id = any(@ids)", new { ids }))
+            .ToDictionary(x => x.Id, x => x.At);
+
+        // the report's change as its save makes it (ReportStore.Update), held open while both checks run
+        var from = (await fx.App.Services.GetRequiredService<ReportStore>().Report(report, ct))!.Query;
+        var to = ReportsFixture.Spec(ReportSeed.Dataset, agg: "sum", field: "amount");
+        await using (var c = await Db.OpenAsync(ct))
+        await using (var tx = await c.BeginTransactionAsync(ct))
+        {
+            var change = await c.ExecuteScalarAsync<int>("select pg_backend_pid()", transaction: tx);
+            await AlertStore.Realign(c, tx, report, from, to, ct);
+            var checks = Task.WhenAll(Check(onCount.ToString(), due[onCount]), Check(onSum.ToString(), due[onSum]));
+            // both have read their alert and wait for the change
+            for (var waited = 0; await Db.Scalar<long>("select count(*) from pg_stat_activity where @change = any(pg_blocking_pids(pid))", new { change }, ct) < 2; waited++)
+            {
+                Assert.True(waited < 600 && !checks.IsCompleted, "the checks do not wait for the report's change");
+                await Task.Delay(50, ct);
+            }
+            await tx.CommitAsync(ct);
+            var outcomes = await checks;
+            // the change came first: neither tells under the alert it read, nor claims anything of it
+            Assert.All(outcomes, o => Assert.Equal((0, "changed"), (o["told"]!.GetValue<int>(), o["skipped"]!.ToString())));
+        }
+        Assert.Empty(await Told(S.Analyst, onCount.ToString()));
+        Assert.Empty(await Told(S.Analyst, onSum.ToString()));
+        Assert.Null(await Seen(onSum.ToString(), S.Analyst));
+
+        Task<(string Condition, bool Enabled, DateTime? Next, DateTime? Checked, string? Status, string? Error)> State(Guid id) =>
+            Db.One<(string, bool, DateTime?, DateTime?, string?, string?)>(
+                "select condition::text, enabled, next_check_at, last_checked_at, last_status, last_error from rpt.alerts where id = @id", new { id }, ct);
+        Task<bool> Queued(Guid id) => Db.Scalar<bool>("""
+            select exists (select 1 from core.jobs where kind = 'reports.alert.check' and status = 'queued' and payload->>'alertId' = @id)
+            """, new { id = id.ToString() }, ct);
+
+        // the count went: off with the reason, and nothing more of it is checked
+        var count = await State(onCount);
+        Assert.Equal((false, null, null, "skipped", "سنجهٔ این هشدار از گزارش برداشته شد."), (count.Enabled, count.Next, count.Checked, count.Status, count.Error));
+        Assert.False(await Queued(onCount));
+        // the amount moved to the first column: what was found for the second is not its, and its next check is queued
+        var sum = await State(onSum);
+        Assert.Equal("m0", JsonNode.Parse(sum.Condition)!["measure"]!.ToString());
+        Assert.Equal((true, null, null, null), (sum.Enabled, sum.Checked, sum.Status, sum.Error));
+        Assert.NotNull(sum.Next);
+        Assert.NotEqual(due[onSum], sum.Next);
+        Assert.True(await Queued(onSum));
+    }
+
+    /// <summary>
+    /// A check that read its alert before an edit gave it another condition, and reaches a recipient after the edit was
+    /// saved (which wiped whom the old condition had told), tells nobody under the old one and records nothing of it: the
+    /// edited alert's first check tells as soon as its own condition holds, not a cooldown later.
+    /// </summary>
+    [DbFact]
+    public async Task ACheckThatReadAnAlertBeforeItsEditTellsNothingUnderTheOldCondition()
+    {
+        var ct = CancellationToken.None;
+        var analyst = await fx.Client("rpt_analyst");
+        var all = S.Records.Count(x => !x.Shared);
+        var report = await Report(analyst, "تعداد درخواست‌ها هنگام ویرایش هشدار", Count());
+        var id = (await analyst.PostJson($"/api/reports/{report}/alerts", new
+        {
+            measure = "m0", op = "gt", value = 1, cooldownMinutes = 60, enabled = false,
+            recipients = new[] { new { type = "user", id = S.Analyst } },
+        }))["id"]!.ToString();
+        await Db.Exec("update rpt.alerts set enabled = true, next_check_at = now() + interval '2 hours' where id = @id::uuid", new { id });
+        Assert.Equal(1, (await Check(id))["told"]!.GetValue<int>());
+
+        // the edit as its save makes it (AlertStore.Update: another condition, whom the old one told wiped), held open while
+        // a check that read the alert before it runs
+        var condition = new JsonObject { ["measure"] = "m0", ["op"] = "gt", ["value"] = all - 1, ["on"] = "total" };
+        await using (var c = await Db.OpenAsync(ct))
+        await using (var tx = await c.BeginTransactionAsync(ct))
+        {
+            var edit = await c.ExecuteScalarAsync<int>("select pg_backend_pid()", transaction: tx);
+            await c.ExecuteAsync("update rpt.alerts set condition = @condition::jsonb, updated_at = now() where id = @id::uuid",
+                new { id, condition = condition.ToJsonString() }, tx);
+            await c.ExecuteAsync("delete from rpt.alert_states where alert_id = @id::uuid", new { id }, tx);
+            var check = Check(id);
+            for (var waited = 0; await Db.Scalar<long>("select count(*) from pg_stat_activity where @edit = any(pg_blocking_pids(pid))", new { edit }, ct) < 1; waited++)
+            {
+                Assert.True(waited < 600 && !check.IsCompleted, "the check does not wait for the alert's edit");
+                await Task.Delay(50, ct);
+            }
+            await tx.CommitAsync(ct);
+            var stale = await check;
+            Assert.Equal((0, "changed"), (stale["told"]!.GetValue<int>(), stale["skipped"]!.ToString()));
+        }
+        Assert.Single(await Told(S.Analyst, id));
+        Assert.Null(await Seen(id, S.Analyst));
+
+        // the edited alert's own first check: it holds, and it tells now
+        Assert.Equal(1, (await Check(id))["told"]!.GetValue<int>());
+        var told = await Told(S.Analyst, id);
+        Assert.Equal(2, told.Count);
+        Assert.Contains($"بیشتر از {Fmt.Value(all - 1, "integer", null)}", told[1].Body);
     }
 
     /// <summary>A person with the report on screen only: «فقط مشاهده» on the workspace and the form, or (the second) «خواندن» on the

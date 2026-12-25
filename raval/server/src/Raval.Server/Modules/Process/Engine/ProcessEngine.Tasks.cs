@@ -63,6 +63,18 @@ public sealed partial class ProcessEngine
             : $"«{name}» در این کمیته رأی دیگری دارد و رأی این عضو به او سپرده نمی‌شود؛ هر نفر یک رأی دارد.");
     }
 
+    /// <summary>The code of the refusal to hand a step to a person it is about (403).</summary>
+    public const string SubjectRefused = "step_subject";
+
+    /// <summary>A step is never handed — forwarded, delegated, reassigned — to a person it is about (<see cref="TaskRow.Subjects"/>:
+    /// a manager rule with <c>skipSubject</c> found them).</summary>
+    internal static void DemandNotSubject(TaskRow task, Guid person, string name)
+    {
+        if (task.Subjects.Contains(person)) throw new ApiException(403, SubjectRefused, SubjectMessage(name));
+    }
+
+    internal static string SubjectMessage(string name) => $"این مرحله دربارهٔ «{name}» است و به خودِ او سپرده نمی‌شود.";
+
     /// <summary>The person holding the task (maker-checker applied: the excluded people of an approval step hold nothing). Acting
     /// on it, they have it open (<see cref="Opened"/>): a forward to them can no longer be recalled.</summary>
     private async Task<Acting> Holder(EngineRun run, UserContext who, TaskRow task, InstanceState inst, CancellationToken ct)
@@ -237,6 +249,7 @@ public sealed partial class ProcessEngine
             {
                 if (input.TargetId == me) throw ApiException.BadRequest("نمی‌توانید کار را به خودتان ارجاع دهید.");
                 targetName = await UserName(run, input.TargetId, ct);
+                DemandNotSubject(task, input.TargetId, targetName);
                 if (await MakerCheckerBlocks(run, inst, task, input.TargetId, ct))
                     throw new ApiException(403, "maker_checker", $"طبق اصل چهار چشم «{targetName}» نمی‌تواند این مرحله را انجام دهد.");
                 await DemandCommitteeSeat(run, inst, task, input.TargetId, targetName);
@@ -314,6 +327,7 @@ public sealed partial class ProcessEngine
         Allowed(task, "delegate", "تفویض");
         if (input.TargetId == me) throw ApiException.BadRequest("نمی‌توانید کار را به خودتان تفویض کنید.");
         var name = await UserName(run, input.TargetId, ct);
+        DemandNotSubject(task, input.TargetId, name);
         if (await MakerCheckerBlocks(run, inst, task, input.TargetId, ct))
             throw new ApiException(403, "maker_checker", $"طبق اصل چهار چشم «{name}» نمی‌تواند این مرحله را انجام دهد.");
         await DemandCommitteeSeat(run, inst, task, input.TargetId, name);
@@ -475,6 +489,7 @@ public sealed partial class ProcessEngine
         if (input.UserId is { } u)
         {
             var name = await UserName(run, u, ct);
+            DemandNotSubject(task, u, name);
             if (await MakerCheckerBlocks(run, inst, task, u, ct)) throw new ApiException(403, "maker_checker", $"طبق اصل چهار چشم «{name}» نمی‌تواند این مرحله را انجام دهد.");
             await DemandCommitteeSeat(run, inst, task, u, name);
             await run.C.ExecuteAsync(run.Tx.Cmd("""

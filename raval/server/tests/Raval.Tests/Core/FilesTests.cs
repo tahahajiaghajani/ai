@@ -221,6 +221,94 @@ public class FilesTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal("TOP-SECRET", File.ReadAllText(secret));
     }
 
+    /// <summary>
+    /// A file row's storage path in the Windows forms a restored package could write — a share, a device or extended-length
+    /// path, a reserved device name, a trailing dot or space (which Windows strips, reaching another file), an alternate data
+    /// stream, a short 8.3 name, another case, mixed separators, a climb, a drive — names no file of the store: only the
+    /// store's own path of the row's content does, with either separator. Path logic, the same on every platform.
+    /// </summary>
+    [Fact]
+    public void AStoragePathInAnyWindowsFormNamesNoFileButTheStoresOwn()
+    {
+        var blobs = app.Services.GetRequiredService<Raval.Core.Storage.BlobStore>();
+        var sha = new string('a', 60) + "0f9e";
+        var own = Raval.Core.Storage.BlobStore.StorePath(sha)!;
+        Assert.Equal($"aa/aa/{sha}", own);
+        string Of(string path) => blobs.PathOf(new Raval.Core.Storage.BlobInfo { Id = Guid.NewGuid(), Sha256 = sha, StoragePath = path });
+        Assert.Equal(Path.GetFullPath(Path.Combine(app.Options.BlobsDir, "aa", "aa", sha)), Of(own));
+        Assert.Equal(Of(own), Of(own.Replace('/', '\\')));
+        var w = own.Replace('/', '\\');
+        string[] refused =
+        [
+            "", sha, "aa/" + sha, $"\\\\nas\\share\\{w}", $"//nas/share/{own}", $"\\\\?\\C:\\blobs\\{w}", $"\\\\?\\UNC\\nas\\share\\{w}",
+            $"\\\\.\\C:\\{w}", @"\\.\pipe\raval", "CON", "NUL", "COM1", $"aa/aa/CON", $"aa/aa/{sha}.", $"aa/aa/{sha} ", $"aa/aa/{sha}::$DATA",
+            $"aa/aa/{sha}:hidden", "AA/AA/" + sha, own.ToUpperInvariant(), "aa/aa/AAAAAA~1", $"aa\\aa/{sha}/", $"aa//aa/{sha}", $"./aa/aa/{sha}",
+            $"aa/aa/../aa/{sha}", $"../blobs/{own}", $"/{own}", $"\\{w}", $"C:{w}", $"C:\\{w}", Path.Combine(app.Options.BlobsDir, own),
+        ];
+        foreach (var path in refused)
+            Assert.Throws<Raval.Core.Storage.BlobFileMissingException>(() => Of(path));
+        // a content that is no SHA-256 in lower-case hex has no store path at all
+        foreach (var bad in new[] { sha.ToUpperInvariant(), sha[..63], sha + "0", "../" + sha[3..], new string('g', 64), "۰" + sha[1..] })
+            Assert.Null(Raval.Core.Storage.BlobStore.StorePath(bad));
+    }
+
+    /// <summary>
+    /// A symbolic link (or, on Windows, a junction) inside the store — the file itself, or one of its two folders — is not the
+    /// row's content: following it would serve a file elsewhere on the server (or reach a share with the service's Windows
+    /// credentials). Such a file answers 404 and its target is left as it was; the content put back serves again.
+    /// </summary>
+    [DbFact]
+    public async Task ALinkInsideTheStoreServesNothing()
+    {
+        await app.CreateUser("link_user");
+        var c = await app.Login("link_user");
+        var outside = Path.Combine(app.Options.DataDir, "outside-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outside);
+        var secret = Path.Combine(outside, "secret.txt");
+        File.WriteAllText(secret, "TOP-SECRET");
+        var file = await Upload(c, "linked.txt", "linked own text", "text/plain");
+        var rel = (await app.Database.Db.Scalar<string>("select storage_path from core.blobs where id = @id", new { id = file.Id }))!.Replace('\\', '/');
+        var full = Path.Combine(app.Options.BlobsDir, rel.Replace('/', Path.DirectorySeparatorChar));
+        var folder = Path.GetDirectoryName(full)!;
+        var aside = folder + ".aside";
+        var kept = full + ".kept";
+        File.Move(full, kept);
+        async Task NotServed(string what)
+        {
+            using var r = await c.GetAsync($"/api/files/{file.Id}?download=true");
+            var body = await r.Content.ReadAsStringAsync();
+            Assert.True(r.StatusCode == HttpStatusCode.NotFound, $"{what}: {(int)r.StatusCode} {body}");
+            Assert.DoesNotContain("TOP-SECRET", body);
+        }
+        try
+        {
+            // the file a link to another file
+            Links.ToFile(full, secret);
+            await NotServed("a file link");
+            File.Delete(full);
+
+            // its folder a link to another folder that holds a file of its name
+            Directory.Move(folder, aside);
+            File.Copy(secret, Path.Combine(outside, Path.GetFileName(full)));
+            Links.ToFolder(folder, outside);
+            await NotServed("a folder link");
+            Directory.Delete(folder);
+            Directory.Move(aside, folder);
+            Assert.Equal("TOP-SECRET", File.ReadAllText(secret));
+        }
+        finally
+        {
+            if (new FileInfo(full).LinkTarget is not null) File.Delete(full);
+            if (new DirectoryInfo(folder).LinkTarget is not null) Directory.Delete(folder);
+            if (Directory.Exists(aside) && !Directory.Exists(folder)) Directory.Move(aside, folder);
+            if (File.Exists(kept) && !File.Exists(full)) File.Move(kept, full);
+        }
+        using var back = await c.GetAsync($"/api/files/{file.Id}");
+        Assert.Equal(HttpStatusCode.OK, back.StatusCode);
+        Assert.Equal("linked own text", await back.Content.ReadAsStringAsync());
+        Directory.Delete(outside, true);
+    }
+
     private static async Task<bool> Eventually(Func<bool> check)
     {
         for (var i = 0; i < 50; i++)

@@ -82,7 +82,7 @@ public class LaunchPlannerTests
         var thinking = Chat3B;
         thinking.Args = ["--reasoning-budget", "-1"];
         var plan = Plan(ModelRoles.Chat, thinking, p, [Cpu]);
-        // llama-server takes the last value: the model's own args come after the default
+        // the model's own value goes instead of the default
         Assert.Equal("-1", plan.Args[plan.Args.ToList().LastIndexOf("--reasoning-budget") + 1]);
     }
 
@@ -206,9 +206,99 @@ public class LaunchPlannerTests
         // nothing to spare, and inputs that never come back
         Assert.Equal("0", Arg(Plan(ModelRoles.Chat, Chat3B, Profile("laptop", 8_192, 4), [Cpu], availableRam: 2_900), "--cache-ram"));
         Assert.Equal("0", Arg(Plan(ModelRoles.Embed, BgeM3, Profile("server", 65_536, 16), [Cpu]), "--cache-ram"));
-        // an administrator's own bound comes last and wins
+        // an administrator's own bound wins
         var own = Plan(ModelRoles.Chat, Chat3B, Profile("server", 65_536, 16), [Cpu], new RuntimeOverrides(ExtraArgs: ["--cache-ram", "512"]));
         Assert.True(own.Args.ToList().LastIndexOf("512") > own.Args.ToList().IndexOf("--cache-ram"));
+    }
+
+    [Fact]
+    public void AnOptionTheModelOrTheSettingsNameIsTheirsAndNeverRepeated()
+    {
+        // llama-server b12870: «DEPRECATED: argument '--cache-ram' specified multiple times … (only last value will be used)»
+        var p = Profile("server", 65_536, 16);
+        var planned = Plan(ModelRoles.Chat, Chat3B, p, [Cpu]);
+        foreach (var option in new[] { "-m", "--host", "--port", "--api-key", "--alias", "-c", "-np", "-t", "-ngl", "--cont-batching", "--cache-ram", "--metrics", "--reasoning-budget" })
+            Assert.Single(planned.Args, a => a == option);
+        Assert.Equal("2048", Arg(planned, "--cache-ram"));
+        static int Count(LaunchPlan plan, params string[] spellings) => plan.Args.Count(spellings.Contains);
+
+        // an administrator's bound on the prompts kept in RAM, however spelt: the planner's own is left out, theirs counts
+        foreach (var spelling in new[] { "--cache-ram", "-cram", "--cache_ram" })
+        {
+            var own = Plan(ModelRoles.Chat, Chat3B, p, [Cpu], new RuntimeOverrides(ExtraArgs: [spelling, "512"]));
+            Assert.Equal(1, Count(own, "--cache-ram", "-cram", "--cache_ram"));
+            Assert.Equal("512", Arg(own, spelling));
+            Assert.Equal(planned.EstimatedRamMb - 2048 + 512, own.EstimatedRamMb);
+            Assert.DoesNotContain(own.Warnings, w => w.Contains("cache-ram"));
+        }
+        // no bound at all: nothing to count, and a warning that says so
+        var unbounded = Plan(ModelRoles.Chat, Chat3B, p, [Cpu], new RuntimeOverrides(ExtraArgs: ["--cache-ram", "-1"]));
+        Assert.Equal(1, Count(unbounded, "--cache-ram"));
+        Assert.Equal("-1", Arg(unbounded, "--cache-ram"));
+        Assert.Equal(planned.EstimatedRamMb - 2048, unbounded.EstimatedRamMb);
+        Assert.Contains(unbounded.Warnings, w => w.Contains("--cache-ram -1") && w.Contains("بی‌حد"));
+        // an embedding model keeps none of its own; an administrator's bound counts there too
+        var embed = Plan(ModelRoles.Embed, BgeM3, p, [Cpu]);
+        var embedOwn = Plan(ModelRoles.Embed, BgeM3, p, [Cpu], new RuntimeOverrides(ExtraArgs: ["-cram", "300"]));
+        Assert.Equal(0, Count(embedOwn, "--cache-ram"));
+        Assert.Equal(embed.EstimatedRamMb + 300, embedOwn.EstimatedRamMb);
+
+        // a reasoning model's own budget: the planner's «0» is left out
+        var thinking = Chat3B;
+        thinking.Args = ["--reasoning-budget", "-1"];
+        var think = Plan(ModelRoles.Chat, thinking, p, [Cpu]);
+        Assert.Equal(1, Count(think, "--reasoning-budget"));
+        Assert.Equal("-1", Arg(think, "--reasoning-budget"));
+        // the model's and the settings' both: the settings' come later and are the ones kept, once
+        var both = Plan(ModelRoles.Chat, thinking, p, [Cpu], new RuntimeOverrides(ExtraArgs: ["--reasoning_budget", "0", "--jinja"]));
+        Assert.Equal(1, Count(both, "--reasoning-budget", "--reasoning_budget"));
+        Assert.Equal("0", Arg(both, "--reasoning_budget"));
+        Assert.Contains("--jinja", both.Args);
+
+        // threads, layers on the GPU and continuous batching switched off: the administrator's, once
+        var tuned = Plan(ModelRoles.Chat, Chat8B, p, [Cuda(23_000), Cpu], new RuntimeOverrides(ExtraArgs: ["--threads", "3", "--n-gpu-layers", "20", "-nocb"]));
+        Assert.Equal(1, Count(tuned, "-t", "--threads"));
+        Assert.Equal("3", Arg(tuned, "--threads"));
+        Assert.Equal(1, Count(tuned, "-ngl", "--gpu-layers", "--n-gpu-layers"));
+        Assert.Equal("20", Arg(tuned, "--n-gpu-layers"));
+        Assert.DoesNotContain("--cont-batching", tuned.Args);
+        Assert.Contains("-nocb", tuned.Args);
+        // options the planner does not set stay as given, and refused ones are still refused
+        var other = Plan(ModelRoles.Chat, Chat3B, p, [Cpu], new RuntimeOverrides(ExtraArgs: ["--temp", "0.2", "--host", "0.0.0.0", "-fa", "on"]));
+        Assert.Equal(["--temp", "0.2", "-fa", "on"], other.Args.SkipWhile(a => a != "--temp").ToArray());
+        Assert.Equal("127.0.0.1", Arg(other, "--host"));
+        Assert.Contains(other.Warnings, w => w.Contains("--host"));
+
+        // the model's options and the settings' alike, however spelt (a short or a long name, a switch or the one that turns
+        // it off): each once, the settings' (the later) kept
+        var tunedModel = Chat3B;
+        tunedModel.Args = ["--jinja", "--temp", "0.7", "-fa", "on", "-ctk", "q8_0", "--no-context-shift", "-s", "1", "--top-k", "20"];
+        var twice = Plan(ModelRoles.Chat, tunedModel, p, [Cpu], new RuntimeOverrides(ExtraArgs:
+            ["--jinja", "--temp", "0.2", "--flash_attn", "off", "--cache-type-k", "f16", "--context-shift", "--seed", "7"]));
+        Assert.Equal(1, Count(twice, "--jinja"));
+        Assert.Equal(1, Count(twice, "--temp"));
+        Assert.Equal("0.2", Arg(twice, "--temp"));
+        Assert.Equal(1, Count(twice, "-fa", "--flash-attn", "--flash_attn"));
+        Assert.Equal("off", Arg(twice, "--flash_attn"));
+        Assert.Equal(1, Count(twice, "-ctk", "--cache-type-k"));
+        Assert.Equal("f16", Arg(twice, "--cache-type-k"));
+        Assert.Equal(1, Count(twice, "--context-shift", "--no-context-shift"));
+        Assert.Contains("--context-shift", twice.Args);
+        Assert.Equal(1, Count(twice, "-s", "--seed"));
+        Assert.Equal("7", Arg(twice, "--seed"));
+        Assert.Equal("20", Arg(twice, "--top-k"));
+        // a model's -fa without a value (older builds) and the settings' with one: the settings'
+        tunedModel.Args = ["-fa"];
+        Assert.Equal(["-fa", "on"], Plan(ModelRoles.Chat, tunedModel, p, [Cpu], new RuntimeOverrides(ExtraArgs: ["-fa", "on"])).Args.SkipWhile(a => a != "-fa").ToArray());
+        // what llama-server adds up is given once with all of it: tensor overrides as one list (the later first, winning where
+        // both name a tensor), the template's arguments as one object (a later key over an earlier)
+        tunedModel.Args = ["-ot", "ffn_up=CPU", "--chat-template-kwargs", "{\"enable_thinking\":false,\"a\":1}"];
+        var summed = Plan(ModelRoles.Chat, tunedModel, p, [Cpu], new RuntimeOverrides(ExtraArgs:
+            ["--override-tensor", "ffn_down=CPU", "--chat-template-kwargs", "{\"a\":2}"]));
+        Assert.Equal(1, Count(summed, "-ot", "--override-tensor"));
+        Assert.Equal("ffn_down=CPU,ffn_up=CPU", Arg(summed, "--override-tensor"));
+        Assert.Equal(1, Count(summed, "--chat-template-kwargs"));
+        Assert.Equal("{\"enable_thinking\":false,\"a\":2}", Arg(summed, "--chat-template-kwargs"));
     }
 
     [Fact]

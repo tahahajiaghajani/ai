@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Alert, Button, Card, Checkbox, Col, Descriptions, Form, Input, InputNumber, Popconfirm, Radio, Row, Select, Space, Table, Tabs, Tag, Tooltip, Typography, Upload, message, theme } from "antd";
-import { ReloadOutlined, UploadOutlined } from "@ant-design/icons";
+import { DeleteOutlined, ReloadOutlined, UploadOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router";
 import { api } from "@/app/api";
@@ -166,11 +166,11 @@ function Backups() {
     <Row gutter={16}>
       <Col xs={24} xl={9}>
         {can("backups") && (
-          <SettingsForm section="backup" title="زمان‌بندی">
+          <SettingsForm section="backup" title="زمان‌بندی" onSaved={() => refresh("admin-backups")}>
             <Form.Item name="enabled" valuePropName="checked"><Checkbox>پشتیبان‌گیری شبانهٔ خودکار</Checkbox></Form.Item>
             <Form.Item name="at" label="ساعت (به وقت تهران)" rules={[timeRule]}><TimeInput /></Form.Item>
             <Form.Item name="keepDays" label="نگهداری (روز)"><InputNumber min={1} max={3650} /></Form.Item>
-            <Form.Item name="path" label="پوشهٔ پشتیبان (خالی = پوشهٔ backups داده‌ها)" extra="بهتر است دیسک یا مسیر شبکهٔ دیگری باشد."><Input className="ltr" /></Form.Item>
+            <BackupFolder d={d} />
             <Form.Item name="maxImportGb" label="بیشترین اندازهٔ فایل بازگردانی (گیگابایت)"><InputNumber min={1} max={10240} /></Form.Item>
           </SettingsForm>
         )}
@@ -207,24 +207,42 @@ function Backups() {
               action={<Link to="/admin/ops?tab=key">کلید اصلی</Link>} />
           )}
           {jobId && <Alert type="info" showIcon closable onClose={() => setJobId(null)} title="پشتیبان‌گیری آغاز شد؛ وضعیت در فهرست زیر به‌روز می‌شود." style={{ marginBottom: 8 }} />}
+          {/* every column on one line, as wide as its values; the file's name takes what is left (cut in the middle, whole in a
+              tooltip), and the actions are icons as wide as they are */}
           <Table size="small" rowKey="id" loading={q.isLoading} dataSource={d?.items ?? []} pagination={{ pageSize: 15, hideOnSinglePage: true }}
-            expandable={{ rowExpandable: (b: any) => !!b.error, expandedRowRender: (b: any) => <Alert type="error" title={b.error} /> }}
+            // a failed backup's error opens under its row; with none, no column waits for one
+            expandable={(d?.items ?? []).some((b: any) => b.error) ? { rowExpandable: (b: any) => !!b.error, expandedRowRender: (b: any) => <Alert type="error" title={b.error} /> } : undefined}
             columns={[
-              { title: "زمان", render: (_, b: any) => <When value={b.startedAt} /> },
-              { title: "نوع", dataIndex: "kind", render: (k) => (k === "manual" ? "دستی" : k === "export" ? PACKAGE_KINDS.export : "شبانه") },
-              { title: "وضعیت", render: (_, b: any) => <Tag color={BACKUP_STATUS[b.status]?.color}>{BACKUP_STATUS[b.status]?.label}</Tag> },
-              { title: "حجم", render: (_, b: any) => bytes(b.sizeBytes) },
-              { title: "فایل‌های تازه", render: (_, b: any) => (b.blobsCopied === null ? "—" : `${faNum(b.blobsCopied)} (${bytes(b.blobsBytes)})`) },
-              { title: "مدت", render: (_, b: any) => (b.durationMs ? `${faNum(Math.round(b.durationMs / 1000))} ثانیه` : "—") },
-              { title: "فایل", render: (_, b: any) => b.fileName && <Ltr>{b.fileName}</Ltr> },
+              { title: "زمان", ...ONE_LINE, render: (_, b: any) => <When value={b.startedAt} /> },
+              { title: "نوع", ...ONE_LINE, dataIndex: "kind", render: (k) => (k === "manual" ? "دستی" : k === "export" ? PACKAGE_KINDS.export : "شبانه") },
+              { title: "وضعیت", ...ONE_LINE, render: (_, b: any) => <Tag color={BACKUP_STATUS[b.status]?.color}>{BACKUP_STATUS[b.status]?.label}</Tag> },
+              { title: "حجم", ...ONE_LINE, render: (_, b: any) => bytes(b.sizeBytes) },
+              // their size in a tooltip: «۱۲٬۳۴۵ (۴٫۳ گیگابایت)» would take the file's name's room
+              {
+                title: "فایل‌های تازه",
+                ...ONE_LINE,
+                render: (_, b: any) => (b.blobsCopied === null ? "—" : <Tooltip title={bytes(b.blobsBytes)}><span>{faNum(b.blobsCopied)}</span></Tooltip>),
+              },
+              { title: "مدت", ...ONE_LINE, render: (_, b: any) => (b.durationMs ? `${faNum(Math.round(b.durationMs / 1000))} ثانیه` : "—") },
+              {
+                title: "فایل",
+                // what is left of the table (a cell no wider than nothing grows to it, and its content is cut there), never so
+                // little that the time and the kind go out of sight: a narrower box scrolls the table instead
+                onCell: () => ({ style: { width: "100%", maxWidth: 0, minWidth: 120 } }),
+                render: (_, b: any) => b.fileName && <BackupFileName name={b.fileName} />,
+              },
               {
                 title: "",
-                width: 140,
+                ...ONE_LINE,
+                // at the line's end (its left), where every row's «حذف» falls in the same place
+                align: "left",
                 render: (_, b: any) => can("backups") && b.status === "ok" && (
                   <Space size={0}>
                     {mayRestore && b.kind === "export" && b.exists && <DownloadButton id={b.id} />}
                     <Popconfirm title="فایل این پشتیبان حذف شود؟" onConfirm={() => run(() => api.del(`/admin/backups/${b.id}`), "حذف شد.", () => refresh("admin-backups"))}>
-                      <Button size="small" type="link" danger>حذف</Button>
+                      <Tooltip title="حذف">
+                        <Button size="small" type="text" danger icon={<DeleteOutlined />}><span className="sr-only">حذف</span></Button>
+                      </Tooltip>
                     </Popconfirm>
                   </Space>
                 ),
@@ -233,6 +251,48 @@ function Backups() {
         </Card>
       </Col>
     </Row>
+  );
+}
+
+/**
+ * The backups folder of this server (server: BackupService.FolderOf): raval.json's paths.backups, shown and never changed
+ * here — where the service writes, lists and deletes the dumps and exports (a network share too, with the service's
+ * Windows account) is the machine's to choose, not the browser's or the database's. One an earlier version stored in these
+ * settings is no longer used: shown until the section is saved.
+ */
+function BackupFolder({ d }: { d?: { folder?: string; machine?: string; earlierFolder?: string | null } }) {
+  return (
+    <Form.Item label={<>پوشهٔ پشتیبان (<Ltr>paths.backups</Ltr> در raval.json{d?.machine ? <> سرور <Ltr>{d.machine}</Ltr></> : null})</>}>
+      {d?.folder && <Command last>{d.folder}</Command>}
+      {d?.earlierFolder && (
+        <Alert type="warning" showIcon style={{ marginTop: 8 }}
+          title="این پوشه، که نسخهٔ پیشین در همین تنظیمات نگه می‌داشت، دیگر به کار نمی‌رود. اگر لازم است آن را در raval.json هر سرور بنویسید؛ با ذخیرهٔ این بخش از تنظیمات پاک می‌شود."
+          description={<Command last>{d.earlierFolder}</Command>} />
+      )}
+    </Form.Item>
+  );
+}
+
+/** A table column kept on one line, its title too (as wide as its values). */
+const ONE_LINE = { onHeaderCell: () => ({ style: { whiteSpace: "nowrap" } }), onCell: () => ({ style: { whiteSpace: "nowrap" } }) } as const;
+
+/**
+ * A backup's file name on one line in the room its column has: cut in the middle, «raval-1405…142303.dump», so that its
+ * end (the time and the kind, after the last «-») stays in sight next to the start every name shares; the whole name in a
+ * tooltip.
+ */
+function BackupFileName({ name }: { name: string }) {
+  const dash = name.lastIndexOf("-");
+  const at = dash >= 0 ? dash + 1 : Math.max(name.lastIndexOf("."), 0);
+  return (
+    <Tooltip title={<span className="ltr">{name}</span>}>
+      <span className="ltr backup-file-name" style={{ display: "flex", justifyContent: "flex-end", minWidth: 0, overflow: "hidden" }}>
+        <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{name.slice(0, at)}</span>
+        {/* never gives way (shrunk by a fraction of a pixel it would show «…» too); in a box narrower than it, the box
+            hides its start */}
+        <span style={{ flexShrink: 0, whiteSpace: "nowrap" }}>{name.slice(at)}</span>
+      </span>
+    </Tooltip>
   );
 }
 

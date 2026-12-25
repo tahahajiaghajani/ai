@@ -215,6 +215,17 @@ Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyW
     content (whole words and the last one's beginning; a part of a file name inside a word is left to the library
     page). Lexical only: no model takes part.
   - **Forms and lists, workspaces** the person may browse, by name, key or description.
+  - **Excerpts:** a record or document found by words its title (and number) does not show carries `excerpt`
+    `{text, marks}` — the text that holds the most such words, after its label («شرح: …», «خلاصه: …»), cut at words to
+    about 120 characters around the first of them, every word of the search in it marked by `[start, end)` in UTF-16
+    positions; the browser only draws the marks (two lines under the result). The words are found as `core.fa_tsquery`
+    reads them (the search form of both texts — `PersianText.Normalize`, a document's `DocText.IndexNormalize` with its
+    ZWNJ words also joined —, every word whole but the last, a prefix) and marked as written: a ZWNJ word whole, a mark
+    or hamza after its last letter inside it (`Modules/Search/Excerpt.cs`). Only what the search reads for the person is
+    excerpted: a record's values its search text holds (`ValueText.SearchParts`: never a sensitive value, masked or not,
+    a field hidden from anyone or a comment), by its version and the form's current version as it is now; a document's
+    texts of the version they read (the summary only when it is of that version, the passage of that version the
+    search ranks first, tags, metadata, the file name).
 - **Bounded:** the statements do not grow with the number of forms — the forms' schemas, the unique ACLs of their
   records and, right after a permission change, their securables and ACLs are read at once (`FormSchemas`,
   `AccessService.Warm`) — and each of the records, cases and documents groups runs within what is left of 4 s, at most
@@ -223,7 +234,9 @@ Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyW
 - **Acceptance (search):** a record the person cannot read (row filter, unique permissions, a form they may not browse,
   own records only, deny) is never found, by words nor by number; one number finds its record in every form the person
   reads; a sensitive value or a field hidden from someone finds nothing; over 400 forms the search sends as many
-  statements as over 40 and answers within its bound.
+  statements as over 40 and answers within its bound; an excerpt never holds a sensitive or masked value, a field hidden
+  from anyone, a comment, a newer draft's text or summary for a reader of the published version, nor anything of a
+  document the person may not read.
 - **«کارهای من»** (`GET /api/me/work?tab=&page=&pageSize=` → `{ tab, page, pageSize, total, counts, items }`; page size
   20 by default, at most 100; menu «کار من» › «کارهای من» at `/my-work`, home widget «کارهای من در فرم‌ها»): one list,
   latest change first, of the records of every published form the person may browse that are theirs, with a tab and a

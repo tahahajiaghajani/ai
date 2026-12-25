@@ -8,8 +8,10 @@ namespace Raval.Modules.Reports;
 /// <summary>
 /// The semantic layer's catalogue: built-in datasets plus one per published form (refreshed every 30 seconds; at once on
 /// <see cref="Invalidate"/> — which the forms module calls through <see cref="IFormChanges"/> when a form is published,
-/// renamed or deleted here —, and for a form published since that it does not know, <see cref="Get"/>: one published on
-/// another server). <see cref="Visible"/> trims it to what a person may read.
+/// renamed or deleted here, and the database's announcement when it is on another server (migration 0192, heard by
+/// <see cref="Raval.Core.Auth.SessionListener"/>) —, and for a form published since that it does not know,
+/// <see cref="Get"/>: one whose announcement has not been heard yet). <see cref="Visible"/> trims it to what a person may
+/// read.
 /// </summary>
 public sealed class Catalog(Db db, IServiceScopeFactory scopes, ILogger<Catalog> log) : IFormChanges
 {

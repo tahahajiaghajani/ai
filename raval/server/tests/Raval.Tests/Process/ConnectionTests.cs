@@ -497,7 +497,7 @@ public class ConnectionTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
 
         // the handler offers the certificate to the connection's host only
         var resolved = (await app.Services.GetRequiredService<ConnectionResolver>().Resolve(name, default))!;
-        using var handler = ConnectionClients.Handler(resolved);
+        using var handler = ConnectionClients.Handler(resolved, app.Services.GetRequiredService<Raval.Core.Security.OutboundGuard>());
         var select = handler.SslOptions.LocalCertificateSelectionCallback!;
         Assert.NotNull(select(new object(), "127.0.0.1", [], null, []));
         Assert.Null(select(new object(), "collector.example.net", [], null, []));

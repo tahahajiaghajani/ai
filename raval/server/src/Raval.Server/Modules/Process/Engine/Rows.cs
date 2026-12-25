@@ -130,6 +130,10 @@ public sealed class TaskRow
     public JsonArray? CandidateRoles { get; set; }
     public string[] CandidateRoleKeys { get; set; } = [];
     public Guid[] ExcludedUsers { get; set; } = [];
+    /// <summary>The people the step is about when its manager rule must not land on them (<c>skipSubject</c>,
+    /// <see cref="AssignmentResult.Subjects"/>): none of them holds it, claims it, is handed it or acts on it for whoever
+    /// holds it (<see cref="ProcessEngine.ActingFor"/>, the kartable's <c>ProcessQueries.ActorSql</c>).</summary>
+    public Guid[] Subjects { get; set; } = [];
     /// <summary>open | waiting | completed | cancelled | returned</summary>
     public string Status { get; set; } = "open";
     public int Priority { get; set; }
@@ -161,7 +165,8 @@ public sealed class TaskRow
         id, instance_id, token_id, process_id, node_id, name, description, kind, form_id, form_version, form_key, record_id, assignee_id,
         candidate_users, candidate_groups, candidate_units, candidate_roles, candidate_role_keys, excluded_users, status, priority, due_at, warn_at,
         created_at, claimed_at, completed_at, completed_by, on_behalf_of, outcome, comment, data, delegated_from, escalation_level, sla_status,
-        field_states, config, draft_by, draft_saved_at, paused_at, sla_remaining_seconds, warn_remaining_seconds, parent_task_id, return_info, approval
+        field_states, config, draft_by, draft_saved_at, paused_at, sla_remaining_seconds, warn_remaining_seconds, parent_task_id, return_info, approval,
+        subjects
         """;
 
     public bool Open => Status is "open" or "waiting";

@@ -470,7 +470,7 @@ public sealed class ConnectionResolver(Db db, IServiceProvider services)
 /// gets its own handler (rebuilt when the connection changes): the certificate is offered only to the connection's
 /// host, the pin is accepted only for it; every other call uses the connectors' client (no redirects followed).
 /// </summary>
-public sealed class ConnectionClients(IHttpClientFactory http) : IDisposable
+public sealed class ConnectionClients(IHttpClientFactory http, Raval.Core.Security.OutboundGuard guard) : IDisposable
 {
     private readonly ConcurrentDictionary<Guid, (long Stamp, HttpClient Client)> _clients = new();
 
@@ -483,7 +483,7 @@ public sealed class ConnectionClients(IHttpClientFactory http) : IDisposable
         while (true)
         {
             if (_clients.TryGetValue(c.Id, out var e) && e.Stamp == c.Stamp) return e.Client;
-            var fresh = (c.Stamp, new HttpClient(Handler(c), disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan });
+            var fresh = (c.Stamp, new HttpClient(Handler(c, guard), disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan });
             if (e.Client is null ? _clients.TryAdd(c.Id, fresh) : _clients.TryUpdate(c.Id, fresh, e))
             {
                 // calls still running on the replaced client finish first
@@ -494,7 +494,7 @@ public sealed class ConnectionClients(IHttpClientFactory http) : IDisposable
         }
     }
 
-    public static SocketsHttpHandler Handler(ResolvedConnection c)
+    public static SocketsHttpHandler Handler(ResolvedConnection c, Raval.Core.Security.OutboundGuard guard)
     {
         var host = c.Base.IdnHost;
         var cert = c.Certificate is { } pfx ? Load(pfx, c.CertificatePassword) : null;
@@ -506,6 +506,7 @@ public sealed class ConnectionClients(IHttpClientFactory http) : IDisposable
             AllowAutoRedirect = false,
             UseCookies = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            ConnectCallback = guard.ConnectCallback,
             SslOptions = new SslClientAuthenticationOptions
             {
                 LocalCertificateSelectionCallback = cert is null ? null : (sender, targetHost, _, _, _) => Ours(sender, targetHost) ? cert : null!,

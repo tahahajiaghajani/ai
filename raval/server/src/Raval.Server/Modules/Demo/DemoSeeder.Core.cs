@@ -1,11 +1,14 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Persian;
 using Raval.Core.Seed;
 using Raval.Core.Settings;
+using Raval.Modules.Bpm.Calendar;
 using Raval.Modules.Identity;
 using Raval.Modules.Reports;
 
@@ -47,6 +50,7 @@ public static partial class DemoSeeder
         var ctx = new DemoContext(root, options);
         await BuildDirectory(ctx, options, ct);
         await ApplySettings(ctx, ct);
+        await AddHolidays(ctx, ct);
         var workspaces = Workspaces();
         foreach (var w in workspaces) await w.Seed(ctx, ct);
         if (options.SampleCases)
@@ -162,6 +166,27 @@ public static partial class DemoSeeder
             s.SessionIdleMinutes = Math.Max(s.SessionIdleMinutes, 8 * 60);
         }, ct);
         await Save<ReportSettings>(ctx, "reports", s => s.CacheSeconds = Math.Min(s.CacheSeconds, ReportCacheSeconds), ct);
+    }
+
+    /// <summary>
+    /// The fixed solar holidays of the build's Jalali year, the year before and the year after, as «تقویم کاری» adds a year's
+    /// (audited as the administrator): the server seeds only this and next year's at start-up, and the sample history — the
+    /// cases' weeks before <see cref="DemoContext.HistoryEnd"/>, the lists' records and the documents months back — reaches
+    /// into the year before when the package is built in its first months, across Nowruz. The cases' clock reads the calendar
+    /// after this (<see cref="DemoContext.StartClock"/>).
+    /// </summary>
+    private static async Task AddHolidays(DemoContext ctx, CancellationToken ct)
+    {
+        var (year, _, _) = Jalali.Parts(ctx.BuiltAt);
+        var audit = ctx.Service<AuditService>();
+        foreach (var y in new[] { year - 1, year, year + 1 })
+            await ctx.Service<Db>().Tx(async (_, tx) =>
+            {
+                var added = await Seeder.AddFixedHolidays(tx, y, ct);
+                if (added > 0)
+                    await audit.Log(ctx.Admin, "calendar.fixed_holidays_added", "holiday", y.ToString(CultureInfo.InvariantCulture), new { added }, tx: tx, ct: ct);
+            }, ct);
+        ctx.Service<BusinessCalendar>().Invalidate();
     }
 
     /// <summary>Saves a section as the administrator and audits it in the same transaction, as the settings page does.</summary>

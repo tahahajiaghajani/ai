@@ -200,15 +200,18 @@ public sealed partial class ProcessEngine(
 
     public static bool Covers(DelegationScope d, ProcessRow p) => d.All || d.Processes.Contains(p.Key) || d.Processes.Contains(p.Id.ToString());
 
-    /// <summary>Whether (and for whom) a person may work on a task: assignee, candidate, or delegate of either.</summary>
+    /// <summary>Whether (and for whom) a person may work on a task: assignee, candidate, or delegate of either — never one of
+    /// the people the step is about (<see cref="TaskRow.Subjects"/>), however it would reach them (a delegation of whoever
+    /// holds it, a queue they are in), nor anyone for one of them.</summary>
     public async Task<Acting?> ActingFor(UserContext who, TaskRow task, ProcessRow process, CancellationToken ct)
     {
         if (who.User is not { } u) return null;
+        if (task.Subjects.Contains(u.Id)) return null;
         if (task.AssigneeId == u.Id) return new Acting(u.Id, task.DelegatedFrom);
         if (task.AssigneeId is null && IsCandidate(task, await access.Principals(u.Id, ct))) return new Acting(u.Id, null);
         foreach (var d in await Delegations(u.Id, ct))
         {
-            if (!Covers(d, process)) continue;
+            if (!Covers(d, process) || task.Subjects.Contains(d.From)) continue;
             if (task.AssigneeId == d.From) return new Acting(u.Id, d.From);
             if (task.AssigneeId is null && IsCandidate(task, await access.Principals(d.From, ct))) return new Acting(u.Id, d.From);
         }
@@ -250,18 +253,23 @@ public sealed partial class ProcessEngine(
             await WorkspaceGuard.RequireWritable(run.Tx, p.WorkspaceId, ct);
             Guid? recordId = null;
             var vars = new JsonObject();
+            // the record of the start form takes the case's number, so that people see one number for both: the store asks for
+            // it once it holds the form's numbering (as before, the form's lock before the process's counter) and for the next
+            // while the form has a record with the one offered; the case keeps the last
+            string? number = null;
+            async Task<string?> CaseNumber() => number = await NextNumber(run.Tx, p, model, run.Now, ct);
             if (startForm is { } def && Forms is { } forms)
             {
                 var fields = forms.Fields(def.Schema);
                 var states = EffectiveStates(start.Obj("fieldStates"), start.Str("defaultFieldState"), fields);
                 var saved = await forms.Save(run.Tx, who, def.Id, def.Version, null, Writable(data, fields, states),
-                    new RecordSaveOptions(states, "submitted", instanceId, SkipPermissionCheck: true, Inquiries: inquiries), ct);
+                    new RecordSaveOptions(states, "submitted", instanceId, SkipPermissionCheck: true, Inquiries: inquiries, CaseNumber: CaseNumber), ct);
                 recordId = saved.RecordId;
                 foreach (var (k, v) in saved.Data) vars[k] = v?.DeepClone();
             }
             else foreach (var (k, v) in formKey is null ? data : Filter(data, start.Obj("fieldStates"), start.Str("defaultFieldState"), out _)) vars[k] = v?.DeepClone();
             var inst = await run.CreateInstance(p, versionId, model, userId, vars, string.IsNullOrWhiteSpace(input.BusinessKey) ? null : input.BusinessKey.Trim(),
-                null, null, recordId, userId, instanceId, input.Unattended);
+                null, null, recordId, userId, instanceId, input.Unattended, number);
             inst.Row.CaseFormKey = formKey;
             run.Enter(inst, run.NewToken(inst, start.Id, null));
             if (input.DraftId is { } draft && userId is { } me)
@@ -445,8 +453,21 @@ public sealed partial class ProcessEngine(
             var fields = forms.Fields(def.Schema);
             var states = EffectiveStates(task.FieldStates, defaultState, fields);
             data = await Unmasked(forms, who, def, target, inst, fields, data, ct);
+            // the case's record made at a step takes the case's number — offered once: a case already started keeps its own,
+            // and its record takes the form's number when the form has a record with the case's
+            Func<Task<string?>>? caseNumber = null;
+            if (mode == "case" && inst.Row.RecordId is null)
+            {
+                var offer = inst.Row.Number;
+                caseNumber = () =>
+                {
+                    var once = offer;
+                    offer = null;
+                    return Task.FromResult(once);
+                };
+            }
             var saved = await forms.Save(run.Tx, who, formId, def.Version, target, Writable(data, fields, states),
-                new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true, Inquiries: inquiries), ct);
+                new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true, Inquiries: inquiries, CaseNumber: caseNumber), ct);
             if (mode == "case" && inst.Row.RecordId is null)
             {
                 inst.Row.RecordId = saved.RecordId;
@@ -871,7 +892,8 @@ public sealed partial class ProcessEngine(
             var holder = task.AssigneeId ?? inst.Row.InitiatorId;
             if (holder is { } h && await AssignmentResolver.ManagerOf(run.Tx, h, ct) is { } m)
             {
-                var (deputy, away) = await AssignmentResolver.Delegate(run.Tx, m, inst.Process, ct);
+                // a delegation is not followed to, nor through, a person the step is about
+                var (deputy, away) = await AssignmentResolver.Delegate(run.Tx, m, inst.Process, ct, task.Subjects);
                 target = AssignmentResult.To(deputy) with { DelegatedFrom = deputy != m ? away : null };
             }
             else problem = "برای انجام‌دهندهٔ این کار مدیری تعریف نشده است.";
@@ -883,7 +905,7 @@ public sealed partial class ProcessEngine(
                 target = await assignment.Resolve(new AssignmentContext
                 {
                     Tx = run.Tx, Instance = inst.Row, Process = inst.Process, Model = inst.Model, Node = inst.Model.Node(task.NodeId), Vars = run.VarsFor(inst, null),
-                    Now = run.Now,
+                    Now = run.Now, Subjects = task.Subjects,
                 }, to, ct);
             }
             catch (EngineFault f)
@@ -898,13 +920,17 @@ public sealed partial class ProcessEngine(
         else if (target is { Empty: false } queue)
             people.AddRange(await AssignmentResolver.ExpandUsers(run.Tx, queue.Users, queue.Groups, queue.Units,
                 queue.Roles.Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList(), (await settings.Get<ProcessSettings>(ct)).LivePushLimit, ct));
+        // a step is escalated to no person it is about: neither handed to them nor told to them
+        var aboutTarget = target?.Assignee is { } named && task.Subjects.Contains(named);
+        people.RemoveAll(task.Subjects.Contains);
+        if (aboutTarget) problem = $"این مرحله دربارهٔ «{targetName}» است؛ به او سپرده یا اعلان نشد.";
         await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set escalation_level = greatest(escalation_level, @level), updated_at = now() where id = @id",
             new { id = task.Id, level }, ct));
 
         var caseText = ProcessText.Case(inst.Row.Number);
         var link = $"/tasks/{task.Id}";
         var handed = false;
-        if (action == "reassign" && target is { Empty: false } && round == 1)
+        if (action == "reassign" && target is { Empty: false } && round == 1 && !aboutTarget)
         {
             if (target.Assignee is { } person)
             {

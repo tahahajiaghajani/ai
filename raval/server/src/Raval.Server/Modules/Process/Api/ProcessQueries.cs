@@ -65,7 +65,9 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             p.Roles.Where(r => r.UnitId is null).Select(r => r.RoleId.ToString()).Distinct().ToArray(), procs);
     }
 
-    /// <summary>Tasks (alias <paramref name="t"/>) one of the actors may act on: assigned, or claimable through candidates.</summary>
+    /// <summary>Tasks (alias <paramref name="t"/>) one of the actors may act on: assigned, or claimable through candidates —
+    /// never a step about the person (<see cref="TaskRow.Subjects"/>), nor one through a delegation of someone it is about
+    /// (as <see cref="ProcessEngine.ActingFor"/>).</summary>
     public static string ActorSql(List<ActorScope> actors, DynamicParameters args, string t = "t", bool claimableOnly = false, string prefix = "x")
     {
         var parts = new List<string>();
@@ -91,6 +93,10 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             }
             // maker-checker: a substitute who is the initiator (or an exclusive performer) of the case does not get its approvals
             if (i > 0) body = $"({body} and not (@a{prefix}0 = any({t}.excluded_users)))";
+            // a step about a person: not theirs however it would reach them, nor anyone's for them
+            body = i > 0
+                ? $"({body} and not (@a{prefix}0 = any({t}.subjects)) and not (@a{n} = any({t}.subjects)))"
+                : $"({body} and not (@a{n} = any({t}.subjects)))";
             parts.Add(body);
         }
         return "(" + string.Join(" or ", parts) + ")";
@@ -337,19 +343,19 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         await db.Rows("""
             select 'group:' || g.id as key, 'group' as type, g.name, count(*) as count
             from bpm.tasks t cross join lateral unnest(t.candidate_groups) cg join iam.groups g on g.id = cg
-            where t.status = 'open' and t.assignee_id is null and cg = any(@groups) and not (@me = any(t.excluded_users))
+            where t.status = 'open' and t.assignee_id is null and cg = any(@groups) and not (@me = any(t.excluded_users)) and not (@me = any(t.subjects))
             group by g.id, g.name
             union all
             select 'unit:' || ou.id, 'unit', ou.name, count(*)
             from bpm.tasks t cross join lateral unnest(t.candidate_units) cu join iam.org_units ou on ou.id = cu
-            where t.status = 'open' and t.assignee_id is null and cu = any(@units) and not (@me = any(t.excluded_users))
+            where t.status = 'open' and t.assignee_id is null and cu = any(@units) and not (@me = any(t.excluded_users)) and not (@me = any(t.subjects))
             group by ou.id, ou.name
             union all
             select 'role:' || k, 'role', r.name || ' — ' || coalesce(ou.name, 'همهٔ واحدها'), count(*)
             from bpm.tasks t cross join lateral unnest(t.candidate_role_keys) k
             join iam.roles r on r.id::text = split_part(k, ':', 1)
             left join iam.org_units ou on ou.id::text = split_part(k, ':', 2)
-            where t.status = 'open' and t.assignee_id is null and (k = any(@roleKeys) or split_part(k, ':', 1) = any(@globalRoles)) and not (@me = any(t.excluded_users))
+            where t.status = 'open' and t.assignee_id is null and (k = any(@roleKeys) or split_part(k, ':', 1) = any(@globalRoles)) and not (@me = any(t.excluded_users)) and not (@me = any(t.subjects))
             group by k, r.name, ou.name
             order by 3
             """, new { groups = a.Groups, units = a.Units, roleKeys = a.RoleKeys, globalRoles = a.GlobalRoles, me }, ct);

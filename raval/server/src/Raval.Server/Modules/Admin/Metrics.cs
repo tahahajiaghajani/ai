@@ -24,7 +24,6 @@ public sealed class MetricsService(
     Db db,
     DatabaseProbe probe,
     RavalOptions options,
-    SettingsService settings,
     IAiGateway ai,
     ResourceGovernor governor,
     JobWorker worker,
@@ -122,9 +121,7 @@ public sealed class MetricsService(
         w.Gauge("raval_dotnet_threadpool_threads", "Thread-pool threads.", ThreadPool.ThreadCount);
         w.Gauge("raval_dotnet_threadpool_queue_length", "Work items waiting for a thread-pool thread.", ThreadPool.PendingWorkItemCount);
 
-        var backupSettings = database.Up ? await SafeBackup(ct) : null;
-        var folders = new List<(string Name, string Path)> { ("data", options.DataDir) };
-        folders.Add(("backups", string.IsNullOrWhiteSpace(backupSettings?.Path) ? options.BackupsDir : backupSettings!.Path!));
+        var folders = new List<(string Name, string Path)> { ("data", options.DataDir), ("backups", BackupService.FolderOf(options)) };
         foreach (var (name, path) in folders)
             if (HealthRules.Volume(path) is { } v)
             {
@@ -149,11 +146,6 @@ public sealed class MetricsService(
             catch { /* an unreadable certificate: the health page says why */ }
         }
         return w.ToString();
-    }
-
-    private async Task<BackupSettings?> SafeBackup(CancellationToken ct)
-    {
-        try { return await settings.Get<BackupSettings>(ct); } catch (Exception e) when (DbErrors.Transient(e)) { return null; }
     }
 
     public static void Map(IEndpointRouteBuilder api)

@@ -528,13 +528,15 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
         Assert.Equal(
             [("hr.expert", "completed", DemoEdms.DocApproval.Published), ("fin.acc", "completed", DemoEdms.DocApproval.Published), ("pm.hosseini", "active", null)],
             approvals.Select(x => (x.Initiator, x.Status, x.End)));
-        var letters = await First(DemoEdms.LetterKey, 3);
+        var letters = await First(DemoEdms.LetterKey, 5);
         Assert.Equal(
-            [("sec.head", "completed", DemoEdms.Letter.Replied), ("sec.archive", "completed", DemoEdms.Letter.Archived), ("sec.head", "active", null)],
+            [("sec.archive", "completed", DemoEdms.Letter.Replied), ("sec.head", "completed", DemoEdms.Letter.Replied), ("sec.archive", "completed", DemoEdms.Letter.Archived),
+             ("sec.head", "completed", DemoEdms.Letter.Archived), ("sec.head", "active", null)],
             letters.Select(x => (x.Initiator, x.Status, x.End)));
-        var loans = await First(DemoEdms.LoanKey, 3);
+        var loans = await First(DemoEdms.LoanKey, 4);
         Assert.Equal(
-            [("pm.mohammadi", "completed", DemoEdms.Loan.Returned), ("fin.acc", "completed", DemoEdms.Loan.Returned), ("pm.hosseini", "completed", DemoEdms.Rejected)],
+            [("pm.mohammadi", "completed", DemoEdms.Loan.Returned), ("fin.acc", "completed", DemoEdms.Loan.Returned), ("pm.hosseini", "completed", DemoEdms.Rejected),
+             ("infra.head", "active", null)],
             loans.Select(x => (x.Initiator, x.Status, x.End)));
 
         // who did what: the corrected confidential document went through legal, the answer was sent back once, the
@@ -552,28 +554,48 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
              ("legal", "legal.head", "approve"), ("publish", "sec.head", "done")],
             await Steps(approvals[1].Id));
         Assert.Equal(
-            [("referral", "fin.deputy", "done"), ("action", "fin.acc", "done"), ("confirm", "fin.deputy", "approve"), ("outgoing", "sec.head", "done")],
+            [("referral", "it.deputy", "done"), ("action", "infra.head", "done"), ("confirm", "it.deputy", "approve"), ("outgoing", "sec.head", "done")],
             await Steps(letters[0].Id));
+        Assert.Equal(
+            [("referral", "fin.deputy", "done"), ("action", "fin.acc", "done"), ("confirm", "fin.deputy", "approve"), ("outgoing", "sec.head", "done")],
+            await Steps(letters[1].Id));
         Assert.Equal(
             [("referral", "pmo.head", "done"), ("action", "pm.hosseini", "done"), ("confirm", "pmo.head", DemoEdms.Letter.Revise), ("action", "pm.hosseini", "done"),
              ("confirm", "pmo.head", "approve")],
-            await Steps(letters[1].Id));
+            await Steps(letters[2].Id));
+        Assert.Equal(
+            [("referral", "hr.deputy", "done"), ("action", "hr.training", "done"), ("confirm", "hr.deputy", "approve")],
+            await Steps(letters[3].Id));
         Assert.Equal(
             [("manager", "fin.deputy", "approve"), ("archive", "sec.archive", "done"), ("legal", "legal.head", "approve"), ("handover", "sec.archive", "done"),
              ("return", "sec.archive", "done")],
             await Steps(loans[1].Id));
 
-        // the waiting ones: a document at the reviewers', a letter at «بررسی و ارجاع» of the receiving unit's manager
+        // the waiting ones: a document at the reviewers', a letter at «بررسی و ارجاع» of the receiving unit's manager, and a
+        // physical loan handed over and not yet back — at «بازگشت سند» in the archivist's kartable, due back when it ends
         await S.ExpectQueue(new ScenarioCase(approvals[2].Id, approvals[2].Number, DemoEdms.ApprovalKey, "pm.hosseini"),
             DemoEdms.DocApproval.Review, "dev.head", "hr.head", "legal.head");
-        await S.ExpectTask(new ScenarioCase(letters[2].Id, letters[2].Number, DemoEdms.LetterKey, "sec.head"), DemoEdms.Letter.Referral, "hr.deputy");
+        await S.ExpectTask(new ScenarioCase(letters[4].Id, letters[4].Number, DemoEdms.LetterKey, "sec.head"), DemoEdms.Letter.Referral, "hr.deputy");
+        var outOnLoan = new ScenarioCase(loans[3].Id, loans[3].Number, DemoEdms.LoanKey, "infra.head");
+        await S.ExpectTask(outOnLoan, DemoEdms.Loan.Return, "sec.archive");
+        Assert.Equal(
+            [("manager", "it.deputy", "approve"), ("archive", "sec.archive", "done"), ("handover", "sec.archive", "done")],
+            await Steps(loans[3].Id));
+        var lent = await S.Variables(outOnLoan);
+        Assert.Equal("physical", lent["copyType"]!.GetValue<string>());
+        Assert.False(string.IsNullOrEmpty(lent["handedOverOn"]?.GetValue<string>()));
+        Assert.True(string.IsNullOrEmpty(lent["returnedOn"]?.GetValue<string>()));
+        var due = await Db.Scalar<DateTime>("""
+            select t.due_at from bpm.tasks t where t.instance_id = @id and t.status = 'open' and t.node_id = 'return'
+            """, new { id = loans[3].Id });
+        Assert.True(due > DateTime.UtcNow, $"the loan was due back {due:u}");
         // the letter's answer is filed in the archive of correspondence
         var reply = await Db.One<(string Folder, string? Number)>("""
             select f.name, d.metadata->>'letterNumber' from docs.documents d join docs.folders f on f.id = d.folder_id
             join docs.libraries l on l.id = d.library_id where l.key = @key and d.title = @title and d.deleted_at is null
             """, new { key = DemoEdms.Libraries.LettersKey, title = DemoEdms.Papers.AuditReply.Subject });
         Assert.Equal((DemoEdms.Libraries.OutgoingFolder, DemoEdms.Papers.AuditReply.Number), reply);
-        Assert.Equal(DemoEdms.Papers.AuditReply.Number, (await S.Variables(new ScenarioCase(letters[0].Id, letters[0].Number, DemoEdms.LetterKey, "sec.head")))
+        Assert.Equal(DemoEdms.Papers.AuditReply.Number, (await S.Variables(new ScenarioCase(letters[1].Id, letters[1].Number, DemoEdms.LetterKey, "sec.head")))
             ["outgoingNo"]!.GetValue<string>());
     }
 

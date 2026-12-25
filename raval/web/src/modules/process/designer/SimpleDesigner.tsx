@@ -10,7 +10,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { faNum } from "@/lib/persian";
 import { BpmnViewerView } from "../bpmn/bpmn";
 import { processApi, useReference, type ProcessDetail } from "../api";
-import { AssignmentEditor, DurationInput } from "./editors";
+import { AssignmentEditor, DurationInput, personVariablesOf } from "./editors";
 
 interface Step {
   name: string;
@@ -39,6 +39,9 @@ export function SimpleDesigner() {
   const [steps, setSteps] = useState<Step[]>([newStep("تأیید مدیر مستقیم", { assignment: { rule: "initiatorManager" } })]);
   const [preview, setPreview] = useState<string>();
   const [busy, setBusy] = useState(false);
+  // the start form's person fields: whose manager a step goes to, and whom it is about
+  const startFields = useQuery({ queryKey: ["form-fields", startForm], queryFn: () => processApi.formFields(startForm!), enabled: !!startForm, retry: false });
+  const personVariables = personVariablesOf([startFields.data]);
 
   if (proc.isLoading) return <div className="page"><Spin /></div>;
   if (!proc.data) return <div className="page"><Alert type="error" title={errorMessage(proc.error)} /></div>;
@@ -117,7 +120,8 @@ export function SimpleDesigner() {
                 <Form.Item label="عنوان مرحله"><Input value={s.name} onChange={(e) => setStep(i, { name: e.target.value })} /></Form.Item>
                 <Form.Item label="تأییدکننده">
                   <AssignmentEditor value={s.assignment} onChange={(assignment) => setStep(i, { assignment })} roles={ref.data?.roles ?? []}
-                    unitKinds={(ref.data?.unitKinds ?? []).map((u: any) => u.kind)} skills={ref.data?.skills ?? []} userTasks={userTasks.filter((_, j) => j < i)} />
+                    unitKinds={(ref.data?.unitKinds ?? []).map((u: any) => u.kind)} skills={ref.data?.skills ?? []} userTasks={userTasks.filter((_, j) => j < i)}
+                    personVariables={personVariables} />
                 </Form.Item>
                 <Row gutter={8}>
                   <Col span={12}><Form.Item label="مهلت"><DurationInput value={s.due} onChange={(d) => setStep(i, { due: d })} /></Form.Item></Col>

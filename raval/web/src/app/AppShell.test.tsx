@@ -1,13 +1,20 @@
 // The signed-in frame's header: the person's menu opens from their avatar — their initials on the brand's tint, the name
-// in its tooltip. Run: npx vitest run src/app/AppShell.test.tsx
+// in its tooltip; and the side menu, a drawer on a phone. Run: npx vitest run src/app/AppShell.test.tsx
 import { act } from "react";
 import { ConfigProvider } from "antd";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { click, fakeApi, problem, renderRoutes, waitFor } from "@/modules/process/testing";
-import { AppShell } from "./AppShell";
+import { AppShell, MENU_DRAWER_ID } from "./AppShell";
 import { appConfig } from "./theme";
 
-vi.mock("./modules", () => ({ allNav: () => [], NAV_GROUPS: [] }));
+vi.mock("./modules", () => ({
+  allNav: () => [
+    { key: "home", path: "/", label: "خانه", group: "work" },
+    { key: "kartable", path: "/kartable", label: "کارتابل", group: "work" },
+    { key: "users", path: "/admin/users", label: "کاربران", group: "admin" },
+  ],
+  NAV_GROUPS: [{ key: "work", label: "کار من" }, { key: "admin", label: "مدیریت" }],
+}));
 vi.mock("./live", () => ({ useLiveEvent: () => {} }));
 vi.mock("./GlobalSearch", () => ({ GlobalSearch: ({ compact }: { compact?: boolean }) => <div className="search-stub" data-compact={String(!!compact)} /> }));
 vi.mock("./auth", () => ({
@@ -106,6 +113,142 @@ describe("the header", () => {
     await waitFor(() => !!document.querySelector(".ant-popover .demo-switcher"), "the list of people");
     expect(document.querySelector(".ant-popover")!.className).toContain("ant-popover-placement-bottom");
     expect(document.querySelector(".ant-popover")!.className).not.toContain("ant-popover-placement-bottomLeft");
+    await page.unmount();
+  });
+});
+
+describe("the side menu", () => {
+  // jsdom lays nothing out, and AntD's focus trap brings the focus back only to elements it finds laid out (an offset
+  // parent or a size): here an element in the document is
+  const offsetParent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetParent")!;
+  beforeEach(() => {
+    Object.defineProperty(HTMLElement.prototype, "offsetParent", {
+      configurable: true,
+      get(this: HTMLElement) { return this.isConnected ? this.parentElement : null; },
+    });
+  });
+  afterEach(() => {
+    Object.defineProperty(HTMLElement.prototype, "offsetParent", offsetParent);
+    vi.unstubAllGlobals();
+  });
+
+  const menuButton = () => header().querySelector<HTMLButtonElement>("button[aria-label='منو']")!;
+  const drawer = () => document.querySelector<HTMLElement>(".raval-menu-drawer");
+  const dialog = () => document.querySelector<HTMLElement>(`#${MENU_DRAWER_ID}`);
+  const item = (root: ParentNode, text: string) =>
+    [...root.querySelectorAll<HTMLElement>(".ant-menu-item")].find((i) => i.textContent?.trim() === text)!;
+  const escape = () => act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+  });
+  // a Tab as the browser sends it, to the focused element; jsdom moves no focus for it, the page's own handling does
+  const tab = (shiftKey = false) => act(async () => {
+    (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", code: "Tab", shiftKey, bubbles: true, cancelable: true }));
+  });
+
+  it("on a wide screen stays beside the page, and the header's button narrows it to a rail and back", async () => {
+    screenWidth(1440);
+    api();
+    const page = await renderRoutes(shell, "/");
+    await waitFor(() => !!document.querySelector(".ant-layout-sider .ant-menu"), "the side menu");
+    const sider = document.querySelector<HTMLElement>(".ant-layout-sider")!;
+    expect(sider.className).not.toContain("ant-layout-sider-collapsed");
+    expect(sider.textContent).toContain("کارتابل");
+    expect(drawer()).toBeNull();
+    // the button toggles the rail: no dialog is behind it
+    expect(menuButton().getAttribute("aria-expanded")).toBeNull();
+    expect(menuButton().getAttribute("aria-haspopup")).toBeNull();
+    await click(menuButton());
+    expect(sider.className).toContain("ant-layout-sider-collapsed");
+    await click(menuButton());
+    expect(sider.className).not.toContain("ant-layout-sider-collapsed");
+    await click(item(sider, "کارتابل"));
+    expect(page.router.state.location.pathname).toBe("/kartable");
+    await page.unmount();
+  });
+
+  it("on a tablet is the rail of icons it was", async () => {
+    screenWidth(820);
+    api();
+    const page = await renderRoutes(shell, "/");
+    await waitFor(() => !!document.querySelector(".ant-layout-sider-collapsed"), "the rail");
+    expect(drawer()).toBeNull();
+    expect(menuButton().getAttribute("aria-expanded")).toBeNull();
+    await page.unmount();
+  });
+
+  it("on a phone is a drawer from the right that keeps the focus, closes with Escape and gives the focus back", async () => {
+    screenWidth(390);
+    api();
+    const page = await renderRoutes(shell, "/");
+    await waitFor(() => !!header()?.querySelector(".demo-switch-button"), "the header");
+    // no rail taking a fifth of the screen
+    expect(document.querySelector(".ant-layout-sider")).toBeNull();
+    const button = menuButton();
+    expect(button.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(drawer()).toBeNull();
+
+    await act(async () => { button.focus(); });
+    await click(button);
+    await waitFor(() => !!drawer()?.classList.contains("ant-drawer-open"), "the drawer");
+    // from the start side of a right-to-left page, named in Persian, with the menu's groups and pages
+    expect(drawer()!.className).toContain("ant-drawer-right");
+    expect(dialog()!.getAttribute("role")).toBe("dialog");
+    expect(dialog()!.getAttribute("aria-label")).toBe("منوی اصلی");
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(button.getAttribute("aria-controls")).toBe(MENU_DRAWER_ID);
+    expect(dialog()!.textContent).toContain("کار من");
+    expect(item(dialog()!, "کارتابل")).toBeTruthy();
+    expect(item(dialog()!, "خانه").className).toContain("ant-menu-item-selected");
+    expect(dialog()!.querySelector("button[aria-label='بستن منو']")).not.toBeNull();
+
+    // the focus goes to the page it is on, and stays in the drawer: moved outside, it comes back
+    await waitFor(() => document.activeElement === item(dialog()!, "خانه"), "the focus on the current page's item");
+    const bell = header().querySelector<HTMLButtonElement>("[aria-label='اعلان‌ها']")!;
+    await act(async () => { bell.focus(); });
+    expect(document.activeElement).not.toBe(bell);
+    expect(dialog()!.contains(document.activeElement)).toBe(true);
+    // Tab and Shift+Tab go round its two stops, the close button and the page it is on, past its end too (the drawer ends
+    // the page: the browser's own Tab would leave it)
+    const close = dialog()!.querySelector<HTMLButtonElement>("button[aria-label='بستن منو']")!;
+    await act(async () => { item(dialog()!, "کارتابل").focus(); });
+    await tab();
+    expect(document.activeElement).toBe(close);
+    await tab();
+    expect(document.activeElement).toBe(item(dialog()!, "خانه"));
+    await tab(true);
+    expect(document.activeElement).toBe(close);
+    await tab(true);
+    expect(document.activeElement).toBe(item(dialog()!, "خانه"));
+
+    await escape();
+    await waitFor(() => button.getAttribute("aria-expanded") === "false", "the drawer closed");
+    await waitFor(() => document.activeElement === button, "the focus back on the button");
+    expect(drawer()!.classList.contains("ant-drawer-open")).toBe(false);
+    await page.unmount();
+  });
+
+  it("on a phone closes when a page is chosen, and with its close button, the focus back on the header's button", async () => {
+    screenWidth(390);
+    api();
+    const page = await renderRoutes(shell, "/");
+    await waitFor(() => !!header()?.querySelector(".demo-switch-button"), "the header");
+    const button = menuButton();
+    // a tap: the button is not focused first
+    await click(button);
+    await waitFor(() => !!drawer()?.classList.contains("ant-drawer-open"), "the drawer");
+    await click(item(dialog()!, "کارتابل"));
+    expect(page.router.state.location.pathname).toBe("/kartable");
+    await waitFor(() => button.getAttribute("aria-expanded") === "false", "the drawer closed");
+    await waitFor(() => document.activeElement === button, "the focus back on the button");
+
+    await click(button);
+    await waitFor(() => !!drawer()?.classList.contains("ant-drawer-open"), "the drawer again");
+    expect(item(dialog()!, "کارتابل").className).toContain("ant-menu-item-selected");
+    await click(dialog()!.querySelector<HTMLButtonElement>("button[aria-label='بستن منو']")!);
+    await waitFor(() => button.getAttribute("aria-expanded") === "false", "the drawer closed by its button");
+    await waitFor(() => document.activeElement === button, "the focus back on the button");
+    expect(page.router.state.location.pathname).toBe("/kartable");
     await page.unmount();
   });
 });

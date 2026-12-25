@@ -384,6 +384,7 @@ public class AiTestApp : IAsyncLifetime
         App = ServerHost.Build([], Options, s =>
         {
             s.AddHttpClient(AiHttp.Local).ConfigurePrimaryHttpMessageHandler(() => Network.Handler());
+            s.AddHttpClient(AiHttp.Direct).ConfigurePrimaryHttpMessageHandler(() => Network.Handler());
             s.AddHttpClient(AiHttp.Proxied).ConfigurePrimaryHttpMessageHandler(() => Network.Handler());
             s.RemoveAll<IAiResources>();
             s.AddSingleton<IAiResources>(Resources);

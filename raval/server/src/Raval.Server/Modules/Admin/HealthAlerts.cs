@@ -220,8 +220,7 @@ public sealed class HealthAlertService(
     public async Task<List<AlertSignal>> Signals(MonitoringSettings s, DateTime now, CancellationToken ct)
     {
         var list = new List<AlertSignal>();
-        var backup = await settings.Get<BackupSettings>(ct);
-        var backupFolder = string.IsNullOrWhiteSpace(backup.Path) ? options.BackupsDir : backup.Path!;
+        var backupFolder = BackupService.FolderOf(options);
         var sameVolume = string.Equals(Root(options.DataDir), Root(backupFolder), StringComparison.OrdinalIgnoreCase);
         // one notice for one disk: the backups on the data disk are told with it, to both audiences
         list.Add(AlertRules.Disk("disk:data", "دیسک داده‌ها", options.DataDir, HealthRules.Volume(options.DataDir),

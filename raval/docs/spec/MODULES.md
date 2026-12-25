@@ -120,7 +120,8 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   "fill from document" (upload a PDF/DOCX/image text → LLM extracts values for the form's fields; sensitive
   fields excluded), "suggest values" from history (most frequent values, no LLM). All AI features degrade.
 - **Records (lists):** create/read/update/delete with optimistic concurrency (`version`), numbering
-  (`core.counters`, row-locked), history (`forms.record_history`, per-field from/to), comments, files
+  (`core.counters`, one transaction at a time per form; a record takes its number when first submitted, a draft none; a
+  number no other record of the form has — the form's counter goes on past the numbers its cases took), history (`forms.record_history`, per-field from/to), comments, files
   (`forms.record_files` + an `IBlobAccess`), item-level unique permissions (securable per record, PermissionsPanel),
   row-level security from `AccessService.Rows` + item-level setting, sensitive-field masking without the
   `ViewSensitive` permission, server validation identical to `validateForm` plus validators of Iranian types,
@@ -404,7 +405,25 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   pick queue | leastLoaded}; `initiatorRole` is the older spelling with the unit from the initiator) — «رئیس
   شعبهٔ آغازگر» and «رئیس شعبه‌ای که در فرم انتخاب شده», the **head of a unit** (`unitManager` with the same
   unit sources; {unitId} alone is a fixed unit, no climbing when the unit has no manager), direct manager of the
-  initiator / of the previous performer, manager chain up N levels, expression or variable naming **people,
+  initiator / of the previous performer / of a person a variable names (`personManager` {variable}: a picker's
+  value, an id or a username, whatever the person's status), manager chain up N levels. **Not to the person the
+  step is about:** a manager rule (`unitManager`, `initiatorManager`, `personManager`, `previousAssigneeManager`,
+  `managerChain`) with `skipSubject` (designer: «اگر مدیر، خودِ همین شخص بود، به مدیر بالاتر برسد») that finds the
+  person the step is about — whom the person variable `subjectVariable` names (a picker lists the person fields of
+  the process's forms), else the initiator — goes on to the manager above them: for a unit's head the head of the
+  nearest unit above that is someone else (units without a head passed), for a person's manager that person's
+  manager, climbing while it is still the same person, with the note «مدیرِ یافته‌شده خودِ شخصی بود …» on the task;
+  nobody left is an assignment incident naming the person, an empty variable names nobody (the rule's own manager).
+  Neither the maker-checker's move nor an out-of-office delegation hands such a step to that person (the move
+  climbs past them, the delegation is not followed — nor a chain of them through that person: the last person before
+  them keeps it). The task keeps whom it is about (`bpm.tasks.subjects`, also when the case goes back to the step:
+  the person who did it there gets it unless it is now about them, then the rule finds whom), and nothing later
+  reaches them: they do not see it in their kartable, queue counts or notices, claim it or act on it — not as the
+  holder's out-of-office deputy, nor through a queue it is sent to — and nobody acts on it for them; a forward, a
+  delegation of the task or a reassignment to them is refused (`step_subject`), an escalation is neither handed to
+  them nor told to them (it records why) and follows no delegation to or through them. A CC to them is not refused:
+  it shows the step, never acts on it. The linter refuses the option on other rules and a variable
+  name that is none. Expression or variable naming **people,
   groups, units or roles** (an id, a username, `group:نام`, `unit:کد`, `role:کد` or `role:کد@کد-واحد`, a picker's
   {type, id}, or a list of them), lane default, round-robin, least-loaded, **skill** ({skills: [{skillId,
   minLevel 1–5}], optional pool of principals, pick leastLoaded | queue}; skills in `iam.skills`/`iam.user_skills`,
@@ -447,7 +466,11 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   shown with its label in the case's history; `escalation_level` keeps the highest level reached. «در انتظار
   اطلاعات» parks the task's jobs and the answer moves the goal, the deadline, the reminders and the levels by the
   paused time; a suspended case's jobs are parked too and what came due fires when it is resumed.
-- **Numbering:** case numbers with Jalali year (`core.counters`).
+- **Numbering:** case numbers with Jalali year (`core.counters`). The case's record takes its case's number when the
+  case creates it (its start form, or the first save of its case form at a step), so one number names both wherever
+  the record is listed, shown, searched or printed; a case being started whose number a record of the form already has
+  (two processes on one form, or numbering in the form's own pattern) moves on to its next, and one already started
+  leaves its record the form's own number. Records saved outside a process keep the form's own sequence.
 - **AI:** generate a process from a Persian description (LLM → simplified JSON model → validated → BPMN XML
   with DI auto-layout, never auto-published), suggest the next assignee, summarise a case's history for the
   task page (only the case data the requester may read, never a sensitive field). A case's data is read through the
@@ -497,7 +520,11 @@ Implements `IAiGateway` (register with `services.AddSingleton<IAiGateway, …>()
   `--parallel` slots = `HardwareProfile.AiSlots`, context = `AiContext × slots`, `--cont-batching`, mmap,
   bind 127.0.0.1 + random API key, health checks, restart with backoff, **idle unload** under memory pressure
   and lazy load on demand ("در حال بارگذاری مدل" state), Windows Job Object so children die with the service,
-  logs to `<data>\logs\llama-*.log`. Separate processes for chat, embeddings and reranker.
+  logs to `<data>\logs\llama-*.log`. Separate processes for chat, embeddings and reranker. A model's own args and the
+  settings' `extraArgs` (allow-listed, `LlamaServerArgs`) go after the planner's: an option they name, however spelt
+  (short or long name, a switch or its «no-» form), replaces the planner's, and each option goes once — the last given,
+  the settings' after the model's (`LlamaServerArgs.Once`); tensor overrides (`-ot`) and `--chat-template-kwargs`, which
+  llama-server adds up, go once with all of their values.
 - **Scheduler (the heart):** priority classes Interactive > Standard > Background > Bulk (`AiPriority`) with
   aging; weighted fair share between people inside a class (deficit round-robin); at least one slot reserved
   for Interactive; per-user concurrency (default 2) and daily token quota; queue limit with `AiBusyException`
@@ -841,7 +868,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   are told that the condition holds, without numbers or rows, in the body and the data alike (`AlertRule.Plain`,
   `data.numbers: false`), and the alert's status names how many — at most once per
   cooldown (`rpt.alert_states`, one upsert per recipient, so concurrent checks tell once; a changed condition starts
-  again). Whoever opens a report may set one for themself; recipients other than oneself (users, groups, units)
+  again). A check tells a recipient only while the alert is the one it read (on, and its `updated_at` the same, read
+  `for share` with the claim): one edited, changed with its report, turned off or deleted while it ran stops and keeps
+  nothing — its next check tells. Whoever opens a report may set one for themself; recipients other than oneself (users, groups, units)
   need «مدیریت گزارش», as schedules do; an alert is changed by its creator or the report's managers, and the others
   do not see it. A change that names no recipients (`recipients` left out; an empty list is oneself) keeps whom the
   alert goes to, so a reader's edit keeps the people a manager added to their alert: whoever may not name others
@@ -960,7 +989,9 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   `data.attachments`) are attached as the `notify_delivery` policy allows (see «Scheduled delivery by email», §5).
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
   blobs mirror, retention from `BackupSettings`; its manifest and `core.backups.key_id` name the master key the dump's
-  stored secrets need, never the key), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
+  stored secrets need, never the key; a backup that would leave under 2 GB free on its folder's disk — the dump taken as
+  large as the last one and the files the mirror lacks — writes nothing and fails with the reason, told as
+  `backup.failed`, naming a folder an earlier version kept in the settings as no longer used), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
   encrypted with a passphrase — PBKDF2-HMAC-SHA512 600 000, AES-256-GCM, `MasterKeyEscrow` — taken and tested by a
   system administrator in the browser, never by an API token, the file downloaded and never stored, audited
   `system.key_exported` / `system.key_escrow_verified` / `system.key_escrow_refused`, security officers told

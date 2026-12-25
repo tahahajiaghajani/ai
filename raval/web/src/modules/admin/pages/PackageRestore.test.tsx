@@ -192,6 +192,10 @@ describe("the whole server in one file", () => {
     expect(text).toContain("۱۲۰ فایل");
     expect(text).toContain("با کلید اصلی دیگری");
     expect(text).toContain("k-other");
+    // what a restore hands over, said before it is confirmed: the file's accounts and passwords, to whoever made it
+    expect(text).toContain("حساب‌ها و گذرواژه‌های این فایل جای حساب‌ها و گذرواژه‌های این سرور را می‌گیرد");
+    expect(text).toContain("هر کس این فایل را ساخته، با آن‌ها وارد این سرور می‌شود");
+    expect(text).toContain("فقط فایلی را بازگردانید که از منبعی مطمئن رسیده است.");
 
     // nothing without the word
     await click(button(dialog(), "بازگردانی"));
@@ -384,6 +388,7 @@ describe("«شروع سریع»", () => {
     await waitFor(() => calls.some((c) => c.method === "POST" && c.path === "/admin/backups/import/demo"), "the demo package staged");
     await waitFor(() => dialog()?.textContent!.includes("بستهٔ نمایشی"), "its summary");
     expect(dialog().textContent).toContain("رویدادهای ممیزی بستهٔ نمایشی کنار گذاشته می‌شوند");
+    expect(dialog().textContent).toContain("حساب‌ها و گذرواژه‌های این فایل جای حساب‌ها و گذرواژه‌های این سرور را می‌گیرد");
     expect(page.router.state.location.search).toContain("restore=demo");
     // closing it takes the staged file away and the dialog off the address
     await click(button(dialog(), "انصراف"));

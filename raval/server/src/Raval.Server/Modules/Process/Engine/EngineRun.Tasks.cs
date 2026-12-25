@@ -61,14 +61,19 @@ public sealed partial class EngineRun
         var makerChecker = (await _e.Settings.Get<SecuritySettings>(Ct)).MakerChecker;
         var excluded = approval && makerChecker ? await ExcludedUsers(inst) : [];
         var vars = VarsFor(inst, t);
+        var context = new AssignmentContext
+        {
+            Tx = Tx, Instance = inst.Row, Process = inst.Process, Model = inst.Model, Node = node, Vars = vars,
+            Approval = approval, MakerChecker = makerChecker, Excluded = excluded, Now = Now,
+        };
         AssignmentResult assignment;
-        if (t.D["forceAssignee"].G() is { } forced) assignment = AssignmentResult.To(forced, t.D["forceNote"].S());
-        else
-            assignment = await _e.Assignment.Resolve(new AssignmentContext
-            {
-                Tx = Tx, Instance = inst.Row, Process = inst.Process, Model = inst.Model, Node = node, Vars = vars,
-                Approval = approval, MakerChecker = makerChecker, Excluded = excluded, Now = Now,
-            }, node.Obj("assignment"), Ct);
+        // a step the case goes back to goes to whoever did it there and keeps the people its rule says it is about, as the
+        // rule's own assignment does — unless it is now about that person: then the rule finds whom it goes to
+        var forced = t.D["forceAssignee"].G();
+        var forcedSubjects = forced is null ? null : await AssignmentResolver.SubjectsOf(context, node.Obj("assignment"), Ct);
+        if (forced is { } person && forcedSubjects?.Contains(person) != true)
+            assignment = AssignmentResult.To(person, t.D["forceNote"].S()) with { Subjects = forcedSubjects };
+        else assignment = await _e.Assignment.Resolve(context, node.Obj("assignment"), Ct);
         // a committee member's vote never reaches someone who has another vote in the committee
         assignment = await CommitteeRoute(inst, t, node, assignment);
         var (formId, formVersion, formKey, mode) = await ResolveTaskForm(inst, node, node.Obj("form"));
@@ -97,7 +102,7 @@ public sealed partial class EngineRun
             Description = description, Kind = kind, FormId = formId, FormVersion = formVersion, FormKey = formKey,
             RecordId = mode == "case" ? inst.Row.RecordId : null, AssigneeId = assignment.Assignee, CandidateUsers = assignment.Users,
             CandidateGroups = assignment.Groups, CandidateUnits = assignment.Units, CandidateRoles = assignment.Roles, CandidateRoleKeys = assignment.RoleKeys,
-            ExcludedUsers = [.. excluded], Priority = node.Config["priority"].I() ?? inst.Row.Priority, DueAt = due, WarnAt = warn, CreatedAt = Now,
+            ExcludedUsers = [.. excluded], Subjects = assignment.Subjects ?? [], Priority = node.Config["priority"].I() ?? inst.Row.Priority, DueAt = due, WarnAt = warn, CreatedAt = Now,
             DelegatedFrom = assignment.DelegatedFrom, FieldStates = node.Obj("fieldStates")?.DeepClone() as JsonObject, Config = config,
             ReturnInfo = t.D["returnInfo"]?.DeepClone() as JsonObject, Approval = approval,
         };
@@ -116,16 +121,16 @@ public sealed partial class EngineRun
     {
         await C.ExecuteAsync(Tx.Cmd("""
             insert into bpm.tasks (id, instance_id, token_id, process_id, node_id, name, description, kind, form_id, form_version, form_key, record_id,
-              assignee_id, candidate_users, candidate_groups, candidate_units, candidate_roles, candidate_role_keys, excluded_users, status, priority,
+              assignee_id, candidate_users, candidate_groups, candidate_units, candidate_roles, candidate_role_keys, excluded_users, subjects, status, priority,
               due_at, warn_at, created_at, claimed_at, delegated_from, field_states, config, return_info, approval, parent_task_id, sla_status, updated_at)
             values (@Id, @InstanceId, @TokenId, @ProcessId, @NodeId, @Name, @Description, @Kind, @FormId, @FormVersion, @FormKey, @RecordId,
-              @AssigneeId, @CandidateUsers, @CandidateGroups, @CandidateUnits, @roles, @CandidateRoleKeys, @ExcludedUsers, @Status, @Priority,
+              @AssigneeId, @CandidateUsers, @CandidateGroups, @CandidateUnits, @roles, @CandidateRoleKeys, @ExcludedUsers, @Subjects, @Status, @Priority,
               @DueAt, @WarnAt, @CreatedAt, @claimed, @DelegatedFrom, @states, @config, @ret, @Approval, @ParentTaskId, 'on_track', now())
             """, new
         {
             t.Id, t.InstanceId, t.TokenId, t.ProcessId, t.NodeId, t.Name, t.Description, t.Kind, t.FormId, t.FormVersion, t.FormKey, t.RecordId,
             t.AssigneeId, t.CandidateUsers, t.CandidateGroups, t.CandidateUnits, roles = new Jsonb(t.CandidateRoles), t.CandidateRoleKeys, t.ExcludedUsers,
-            t.Status, t.Priority, t.DueAt, t.WarnAt, t.CreatedAt, claimed = t.AssigneeId is null ? (DateTime?)null : t.CreatedAt, t.DelegatedFrom,
+            t.Subjects, t.Status, t.Priority, t.DueAt, t.WarnAt, t.CreatedAt, claimed = t.AssigneeId is null ? (DateTime?)null : t.CreatedAt, t.DelegatedFrom,
             states = new Jsonb(t.FieldStates), config = new Jsonb(t.Config), ret = new Jsonb(t.ReturnInfo), t.Approval, t.ParentTaskId,
         }, Ct));
         CreatedTasks.Add(t.Id);
@@ -175,9 +180,9 @@ public sealed partial class EngineRun
 
     /// <summary>Whom a notice about the task's progress (at risk, overdue, a reminder) is for: its assignee, else everyone
     /// in its queue (a group's, a unit's or a role's task is all of its members', not only its candidate users') but the
-    /// people maker-checker keeps from it.</summary>
+    /// people maker-checker keeps from it and the people it is about (<see cref="TaskRow.Subjects"/>).</summary>
     public async Task<List<Guid>> NoticeHolders(TaskRow task) =>
-        task.AssigneeId is { } a ? [a] : [.. (await QueueMembers(task)).Except(task.ExcludedUsers)];
+        task.AssigneeId is { } a ? [a] : [.. (await QueueMembers(task)).Except(task.ExcludedUsers).Except(task.Subjects)];
 
     // ------------------------------------------------------------------------------------------ SLA
     private static bool BusinessTime(TaskRow task) => task.Config?["businessTime"] is null || task.Config["businessTime"].B();

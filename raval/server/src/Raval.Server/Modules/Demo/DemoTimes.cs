@@ -6,6 +6,7 @@ using Npgsql;
 using Raval.Core.Data;
 using Raval.Modules.Bpm.Calendar;
 using Raval.Modules.Bpm.Engine;
+using Raval.Modules.Forms.Services;
 using Raval.Modules.Reports;
 
 namespace Raval.Modules.Demo;
@@ -20,8 +21,9 @@ namespace Raval.Modules.Demo;
 /// time for a 24/7 deadline) as the engine set them, so nothing a waiting case shows is overdue. Then what a presenter would
 /// see is checked — every step within its deadline and after the one before it, a case after the previous case of its
 /// process, a list's records and a record's history in order, no open deadline about to pass — and any of it off throws,
-/// the transaction undone. Definitions (forms, processes, libraries, reports) keep the moment they were built; what the
-/// server does on its own later (indexing, watch digests, job bookkeeping) and the sealed audit trail keep theirs.
+/// the transaction undone. The cases' numbers follow the year they now begin in (<see cref="Renumber"/>). Definitions (forms,
+/// processes, libraries, reports) keep the moment they were built; what the server does on its own later (indexing, watch
+/// digests, job bookkeeping) and the sealed audit trail keep theirs.
 /// </summary>
 internal static partial class DemoTimes
 {
@@ -75,6 +77,7 @@ internal static partial class DemoTimes
             if (stretches[i].Simulated is { } sim)
                 windows.Add(new Window(stretches[i].From, i + 1 < stretches.Count ? stretches[i + 1].From : end, sim));
 
+        List<DemoRenumbered> renumbered = [];
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
@@ -107,6 +110,10 @@ internal static partial class DemoTimes
             var jobs = (await c.QueryAsync<(Guid Id, string Key, DateTime RunAt)>(tx.Cmd("""
                 select id, dedupe_key, run_at from core.jobs where kind = 'bpm.sla' and status = 'queued' and dedupe_key is not null
                 """, ct: ct))).ToList();
+            // the cases begun in a simulated stretch: their numbers follow the year they now begin in
+            var moved = (await c.QueryAsync<Guid>(tx.Cmd("""
+                select i.id from bpm.instances i join demo_windows w on i.started_at >= w.from_at and i.started_at < w.to_at
+                """, ct: ct))).ToList();
 
             // every row a simulated stretch wrote takes its time
             foreach (var (table, columns, only) in Columns)
@@ -136,8 +143,10 @@ internal static partial class DemoTimes
             }
 
             await MoveJsonTimes(c, tx, windows, ct);
+            renumbered = await Renumber(c, tx, moved, ctx.Service<FormStore>(), ct);
             await Check(c, tx, end, ct);
         }, ct);
+        ctx.Renumbered(renumbered);
         ctx.Service<ReportCache>().Clear();
     }
 

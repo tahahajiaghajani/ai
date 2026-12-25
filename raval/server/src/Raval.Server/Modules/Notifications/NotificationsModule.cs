@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using System.Text.Json.Nodes;
 using Dapper;
 using Raval.App;
@@ -55,8 +56,12 @@ public sealed class NotificationsModule : IModule
 
     public void ConfigureServices(IServiceCollection services, RavalOptions options)
     {
+        services.TryAddSingleton(_ => new Raval.Core.Security.OutboundGuard(options));
         services.AddSingleton<IEmailSender, MailKitEmailSender>();
         services.AddSingleton<ISmsSender, HttpSmsSender>();
+        // the gateway's redirects are followed, each hop only where OutboundGuard lets it
+        services.AddHttpClient(HttpSmsSender.ClientName).ConfigurePrimaryHttpMessageHandler(sp =>
+            sp.GetRequiredService<Raval.Core.Security.OutboundGuard>().Handler(allowRedirects: true));
         services.AddJobHandler<NotificationDeliverJob>();
     }
 

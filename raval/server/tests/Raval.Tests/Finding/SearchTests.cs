@@ -231,6 +231,193 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
         Assert.DoesNotContain(rid, Ids(await Search(s.Clerk, number), "records"));
     }
 
+    // ------------------------------------------------------------------ excerpts
+
+    private static JsonNode? Hit(JsonNode result, string kind, string id) =>
+        Group(result, kind)["items"]!.AsArray().SingleOrDefault(i => i!["id"]!.GetValue<string>() == id);
+
+    /// <summary>An item's excerpt: its text and the words it marks.</summary>
+    private static (string Text, string[] Marked) ExcerptOf(JsonNode item)
+    {
+        var e = item["excerpt"] ?? throw new Xunit.Sdk.XunitException("no excerpt: " + Readable(item));
+        var text = e["text"]!.GetValue<string>();
+        return (text, e["marks"]!.AsArray().Select(m => text[m![0]!.GetValue<int>()..m[1]!.GetValue<int>()]).ToArray());
+    }
+
+    private static readonly System.Text.Json.JsonSerializerOptions ReadableJson =
+        new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>JSON with its Persian letters as they are (the default writer escapes them, so a search for a word in it
+    /// would find nothing whatever it holds).</summary>
+    private static string Readable(JsonNode n) => n.ToJsonString(ReadableJson);
+
+    /// <summary>What the groups of an answer hold, readable (the answer's <c>q</c> repeats the text searched).</summary>
+    private static string Groups(JsonNode result) => Readable(result["groups"]!);
+
+    private static async Task Republish(HttpClient admin, Guid formId, string schema)
+    {
+        var rev = (await admin.GetJson($"/api/forms/{formId}"))["draftRev"]!.GetValue<int>();
+        await admin.PutJson($"/api/forms/{formId}", new { schema = JsonNode.Parse(schema), rev });
+        await admin.PostJson($"/api/forms/{formId}/publish", new { note = "نسخهٔ تازه" });
+    }
+
+    /// <summary>
+    /// A record found by words its title does not show comes with an excerpt of the value that holds them, the words marked
+    /// as they are written (a ZWNJ phrase, a hamza, Persian digits) — taken only from what its search text holds: no
+    /// sensitive value, masked or not, no field hidden from anyone and no comment, internal or not, for anyone. The
+    /// sensitive and the hidden field come first and hold the same words, so an excerpt that read them would show them.
+    /// </summary>
+    [DbFact]
+    public async Task AnExcerptShowsTheWordsARecordWasFoundByAndNothingTheSearchDoesNotRead()
+    {
+        var s = await Init();
+        var form = await FormsKit.Form(s.Admin, s.Workspace, "xcp_records", $$$"""
+            {"components":[
+              {"type":"text","key":"subject","label":"موضوع","required":true},
+              {"type":"text","key":"secret","label":"رمز پرونده","sensitive":true,"mask":"all"},
+              {"type":"nationalCode","key":"nid","label":"کد ملی","sensitive":true,"mask":"last4"},
+              {"type":"textarea","key":"hiddenNote","label":"یادداشت محرمانه","access":{"hiddenFor":[{"type":"user","id":"{{{s.BranchId}}}","name":"branch"}]}},
+              {"type":"textarea","key":"details","label":"شرح"},
+              {"type":"number","key":"amount","label":"مبلغ"}
+            ],"settings":{"numbering":{"prefix":"EX-","digits":4},"titleTemplate":"{{subject}} {{nid}}"}}
+            """);
+        await FormsKit.Grant(s.Admin, await FormsKit.SecurableOf(s.Admin, form), s.ClerkId, BuiltinLevels.ReadLevel.Id);
+        var rid = Id(await FormsKit.Create(s.Admin, form, new
+        {
+            subject = "پروندهٔ نمونه",
+            secret = "یشم‌گون کلیدواژهٔ ۹۸۷۶",
+            nid = "0499370899",
+            hiddenNote = "یشم‌گون پنهانی‌ترین یادداشت",
+            details = "پرداخت صورت‌حساب‌های معوق شعبهٔ مرکزی با رنگ یشم‌گون",
+            amount = 1500000,
+        }));
+        await s.Admin.PostJson($"/api/forms/{form}/records/{rid}/comments", new { body = "یشم‌گون داخلی‌ترین نکته", visibility = "internal" });
+        await s.Admin.PostJson($"/api/forms/{form}/records/{rid}/comments", new { body = "یشم‌گون همگانی‌ترین نکته" });
+
+        // a ZWNJ phrase: the value it is in, after its label, the phrase marked as it is written
+        var phrase = ExcerptOf(Hit(await Search(s.Clerk, "صورت‌حساب‌های معوق"), "records", rid)!);
+        Assert.Equal("شرح: پرداخت صورت‌حساب‌های معوق شعبهٔ مرکزی با رنگ یشم‌گون", phrase.Text);
+        Assert.Equal(["صورت‌حساب‌های", "معوق"], phrase.Marked);
+        // typed otherwise: spaces for the ZWNJs, Arabic letters, no hamza
+        Assert.Equal(["صورت‌حساب‌های", "معوق", "شعبهٔ"], ExcerptOf(Hit(await Search(s.Clerk, "صورت حساب هاي معوق شعبه"), "records", rid)!).Marked);
+
+        foreach (var c in new[] { s.Admin, s.Clerk })
+        {
+            var result = await Search(c, "یشم‌گون");
+            var (text, marked) = ExcerptOf(Hit(result, "records", rid)!);
+            Assert.Equal("شرح: پرداخت صورت‌حساب‌های معوق شعبهٔ مرکزی با رنگ یشم‌گون", text);
+            Assert.Equal(["یشم‌گون"], marked);
+            // nothing of the sensitive, masked or hidden values nor of the comments, in the excerpt or anywhere else
+            var groups = Groups(result);
+            foreach (var never in new[] { "کلیدواژه", "۹۸۷۶", "0499370899", "پنهانی‌ترین", "داخلی‌ترین", "همگانی‌ترین" })
+                Assert.DoesNotContain(never, groups);
+            Assert.DoesNotContain("0899", text);
+            Assert.DoesNotContain("•", text);
+        }
+        // the comments' words find no record, the sensitive and the hidden values' neither
+        foreach (var word in new[] { "داخلی‌ترین", "همگانی‌ترین", "کلیدواژهٔ", "پنهانی‌ترین" })
+            Assert.Null(Hit(await Search(s.Admin, word), "records", rid));
+
+        // an amount reads in Persian digits, its digits marked
+        var amount = ExcerptOf(Hit(await Search(s.Clerk, "۱۵۰۰۰۰۰"), "records", rid)!);
+        Assert.Equal("مبلغ: ۱۵۰۰۰۰۰", amount.Text);
+        Assert.Equal(["۱۵۰۰۰۰۰"], amount.Marked);
+        // what the title shows needs no excerpt
+        Assert.Null(Hit(await Search(s.Clerk, "پروندهٔ نمونه"), "records", rid)!["excerpt"]);
+    }
+
+    /// <summary>
+    /// A record is excerpted by the form as it is now: a field a later version made sensitive stays out of the excerpts of
+    /// the records saved before — also while such a record's search text still holds it, before <c>forms.retitle</c>
+    /// rewrites it.
+    /// </summary>
+    [DbFact]
+    public async Task AnExcerptLeavesOutAFieldMadeSensitiveSinceTheRecordWasSaved()
+    {
+        var s = await Init();
+        string Schema(string later) => $$$"""
+            {"components":[
+              {"type":"text","key":"subject","label":"موضوع","required":true},
+              {"type":"textarea","key":"details","label":"شرح"{{{later}}}},
+              {"type":"textarea","key":"remarks","label":"ملاحظات"}
+            ],"settings":{"numbering":{"prefix":"EV-","digits":4},"titleTemplate":"{{subject}}"}}
+            """;
+        var form = await FormsKit.Form(s.Admin, s.Workspace, "xcp_versions", Schema(""));
+        await FormsKit.Grant(s.Admin, await FormsKit.SecurableOf(s.Admin, form), s.ClerkId, BuiltinLevels.ReadLevel.Id);
+        var rid = Id(await FormsKit.Create(s.Admin, form, new { subject = "پروندهٔ دگرگون", details = "لاجوردین نهفته در شرح", remarks = "لاجوردین پیدا در ملاحظات" }));
+        Assert.Equal("شرح: لاجوردین نهفته در شرح", ExcerptOf(Hit(await Search(s.Clerk, "لاجوردین"), "records", rid)!).Text);
+
+        await Republish(s.Admin, form, Schema(""","sensitive":true,"mask":"all" """));
+        await FormsKit.WaitJobs(app, "forms.retitle", TimeSpan.FromSeconds(60));
+        Assert.Null(Hit(await Search(s.Clerk, "نهفته"), "records", rid));
+        // the record's search text as it was before it was rewritten
+        await app.Database.Db.Exec("update forms.records set search = core.fa_tsv(@text) where id = @id",
+            new { text = "پروندهٔ دگرگون لاجوردین نهفته در شرح لاجوردین پیدا در ملاحظات", id = Guid.Parse(rid) });
+        foreach (var c in new[] { s.Admin, s.Clerk })
+        {
+            var (text, marked) = ExcerptOf(Hit(await Search(c, "لاجوردین"), "records", rid)!);
+            Assert.Equal("ملاحظات: لاجوردین پیدا در ملاحظات", text);
+            Assert.Equal(["لاجوردین"], marked);
+            // found by its old words, it shows none of them
+            var hit = Hit(await Search(c, "نهفته"), "records", rid)!;
+            Assert.Null(hit["excerpt"]);
+            Assert.DoesNotContain("نهفته", Groups(await Search(c, "لاجوردین")));
+        }
+    }
+
+    /// <summary>
+    /// A document's excerpt comes from the version the person reads: a reader of the published version sees its passage,
+    /// never the newer draft's text nor a summary made of the draft, which those who read the draft see; a document of a
+    /// library they may not read is neither found nor shown; a word written with a ZWNJ is marked whole when typed without it.
+    /// </summary>
+    [DbFact]
+    public async Task ADocumentsExcerptComesFromTheVersionThePersonReads()
+    {
+        var s = await Init();
+        var lib = await DocsApi.Library(s.Admin, s.Workspace, "xcp_lib", new { versioning = "major_minor" });
+        var closed = await DocsApi.Library(s.Admin, s.Workspace, "xcp_closed");
+        var lsid = (await s.Admin.GetJson($"/api/libraries/{lib}"))["securableId"]!.GetValue<Guid>();
+        await DocsApi.Grant(s.Admin, lsid, s.ClerkId, BuiltinLevels.ReadLevel.Id);
+        const string published = "متن مصوب: مصوبهٔ زرین‌فام هیئت مدیره دربارهٔ ضمانت‌نامه‌های ارزی";
+        const string drafted = "پیش‌نویس رازدار: مصوبهٔ زرین‌فام با بند پنهان";
+        var doc = (await DocsApi.Upload(s.Admin, lib, "مصوبه-هیئت.txt", TestFiles.Utf8(published), query: "&publish=true"))["documentId"]!.GetValue<Guid>();
+        (await DocsApi.NewVersion(s.Admin, doc, "مصوبه-هیئت.txt", TestFiles.Utf8(drafted))).EnsureSuccessStatusCode();
+        var other = await DocsApi.UploadId(s.Admin, closed, "یادداشت-بسته.txt", "زرین‌فام محرمانه‌ترین سطر");
+        await DocsApi.WaitJobs(app);
+        var id = doc.ToString();
+
+        var clerk = await Search(s.Clerk, "زرین‌فام");
+        Assert.Equal([id], Ids(clerk, "documents"));
+        var (text, marked) = ExcerptOf(Hit(clerk, "documents", id)!);
+        Assert.Equal(published, text);
+        Assert.Equal(["زرین‌فام"], marked);
+        foreach (var never in new[] { "رازدار", "پنهان", "محرمانه‌ترین" })
+            Assert.DoesNotContain(never, Groups(clerk));
+        Assert.Empty(Ids(await Search(s.Clerk, "رازدار"), "documents"));
+        // typed without its ZWNJs, the word is marked as it is written
+        Assert.Equal(["ضمانت‌نامه‌های"], ExcerptOf(Hit(await Search(s.Clerk, "ضمانتنامه"), "documents", id)!).Marked);
+
+        // the draft's reader sees the draft
+        var admin = await Search(s.Admin, "زرین‌فام");
+        Assert.Equal(new[] { id, other.ToString() }.Order(), Ids(admin, "documents").Order());
+        var ofDraft = ExcerptOf(Hit(admin, "documents", id)!);
+        Assert.Equal(drafted, ofDraft.Text);
+        Assert.Equal(["زرین‌فام"], ofDraft.Marked);
+        Assert.Equal(["رازدار"], ExcerptOf(Hit(await Search(s.Admin, "رازدار"), "documents", id)!).Marked);
+
+        // a summary made of the draft: for the draft's readers only
+        var draft = await DocsApi.CurrentVersion(s.Admin, doc);
+        await app.Database.Db.Exec("update docs.documents set summary = @summary, summary_version_id = @draft where id = @doc",
+            new { summary = "خلاصهٔ پیش‌نویس: زرین‌فام و شرط نهانی‌ترین", draft, doc });
+        clerk = await Search(s.Clerk, "زرین‌فام");
+        Assert.Equal(published, ExcerptOf(Hit(clerk, "documents", id)!).Text);
+        Assert.DoesNotContain("نهانی‌ترین", Groups(clerk));
+        Assert.Empty(Ids(await Search(s.Clerk, "نهانی‌ترین"), "documents"));
+        var summary = ExcerptOf(Hit(await Search(s.Admin, "زرین‌فام"), "documents", id)!);
+        Assert.Equal("خلاصه: خلاصهٔ پیش‌نویس: زرین‌فام و شرط نهانی‌ترین", summary.Text);
+        Assert.Equal(["زرین‌فام"], summary.Marked);
+    }
+
     // ------------------------------------------------------------------ cases, documents, forms, workspaces
 
     private async Task<(Guid Process, Guid Version)> Process(Setup s, string key)

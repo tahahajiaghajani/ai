@@ -217,8 +217,10 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
     /// (<c>ab/cd/abcd…</c> of its own SHA-256, either separator: <see cref="StorePath"/>). A row naming any other path — a
     /// rooted one, one that climbs out with <c>..</c>, another content's file — names no file: such a row, made up by a
     /// restored package or written by the database's account, must not have a file elsewhere on the server (raval.json,
-    /// the system's files) served, read or collected as an attachment. It reads as a missing file
-    /// (<see cref="BlobFileMissingException"/>; the API answers 404).
+    /// the system's files) served, read or collected as an attachment. Nor is a symbolic link or a junction in the store —
+    /// the file or either of its two folders — its content: followed, it would read a file elsewhere, or reach a share with
+    /// the service's Windows credentials. Each reads as a missing file (<see cref="BlobFileMissingException"/>; the API
+    /// answers 404).
     /// </summary>
     public string PathOf(BlobInfo b) =>
         FileOf(b) ?? throw new BlobFileMissingException($"blob {b.Id} names a path outside the attachment store ({b.StoragePath})");
@@ -229,7 +231,21 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
         if (StorePath(b.Sha256 ?? "") is not { } rel || (b.StoragePath ?? "").Replace('\\', '/') != rel) return null;
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.BlobsDir)) + Path.DirectorySeparatorChar;
         var full = Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
-        return full.StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ? full : null;
+        return full.StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) && !Linked(full, root) ? full : null;
+    }
+
+    /// <summary>Whether the file of a store path, or one of the folders between it and the store's root, is a symbolic link or
+    /// a junction (read from the entry itself, never followed); one that cannot be read counts as one.</summary>
+    internal static bool Linked(string full, string root)
+    {
+        try
+        {
+            if (new FileInfo(full).LinkTarget is not null) return true;
+            for (var dir = Path.GetDirectoryName(full); dir is not null && dir.Length >= root.Length; dir = Path.GetDirectoryName(dir))
+                if (new DirectoryInfo(dir).LinkTarget is not null) return true;
+            return false;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; }
     }
 
     /// <summary>Where the store keeps a content (<c>ab/cd/abcd…</c>, '/' separated), or null for what is not a SHA-256 in

@@ -134,14 +134,17 @@ public sealed class DemoGeneral : IDemoWorkspace
             """.Replace("__SUPPORT__", support, StringComparison.Ordinal));
     }
 
-    /// <summary>The help desk's default view: a board on the status (columns: its four statuses), cards coloured by urgency.</summary>
+    /// <summary>
+    /// The help desk's default view: a board on the status (columns: its four statuses), cards coloured by urgency. A card
+    /// shows the request's number under its title of itself, so its fields leave the number out.
+    /// </summary>
     private static JsonObject Board() => Json("""
         {
           "layout": "board",
           "columns": ["$number", "subject", "category", "priority", "status", "expert", "$createdBy", "$createdAt"],
           "sort": [{"field": "$createdAt", "dir": "desc"}],
           "pageSize": 50,
-          "board": {"field": "status", "cardFields": ["$number", "category", "$createdBy", "expert"], "colorField": "priority"}
+          "board": {"field": "status", "cardFields": ["category", "$createdBy", "expert"], "colorField": "priority"}
         }
         """);
 

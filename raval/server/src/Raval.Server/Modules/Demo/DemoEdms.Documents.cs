@@ -19,6 +19,8 @@ public sealed partial class DemoEdms
         public const string AuditorName = "مؤسسهٔ حسابرسی امین‌تراز";
         public const string ContractorName = "شرکت نرم‌افزاری نوآوران افق";
         public const string InsurerName = "شرکت بیمهٔ آسایش‌گستر";
+        public const string SupplierName = "شرکت پایاسامانهٔ البرز";
+        public const string InstituteName = "مؤسسهٔ آموزش بانکداری نوین پارسه";
 
         public static readonly DemoPaper LeavePolicy = new(
             "آیین‌نامهٔ مرخصی کارکنان", "آیین‌نامه", "آن/۱۴۰۵/۰۱۲", "۳", "ادارهٔ امور کارکنان", "۱۴۰۵/۰۷/۰۱", "داخلی",
@@ -328,6 +330,30 @@ public sealed partial class DemoEdms
                 "خواهشمند است دستور فرمایید هماهنگی‌های لازم با ادارهٔ زیرساخت و شبکه انجام و نتیجه به این شرکت اعلام شود.",
             ],
             "پرویز نیک‌پور", "مدیرعامل شرکت نرم‌افزاری نوآوران افق", []);
+
+        /// <summary>The server supplier's letter of the sample incoming letter IT answers in writing (its scan).</summary>
+        public static readonly DemoLetter SupportRenewal = new(
+            SupplierName, "۵۶۰/پ/۱۴۰۵", "", "یک برگ", "واحد پشتیبانی مشتریان",
+            ["معاونت محترم فناوری اطلاعات", "بانک نمونه"],
+            "پایان دورهٔ پشتیبانی سرورهای مرکز داده و پیشنهاد تمدید",
+            [
+                "به آگاهی می‌رساند دورهٔ پشتیبانی سخت‌افزاری شش دستگاه سرور مرکز دادهٔ آن بانک در پایان ماه آینده به سر می‌رسد.",
+                "پیشنهاد این شرکت برای تمدید دوساله با همان سطح خدمت (حضور کارشناس در محل حداکثر چهار ساعت پس از اعلام خرابی و تأمین قطعهٔ جایگزین) به پیوست تقدیم می‌شود.",
+                "خواهشمند است نظر آن معاونت را دربارهٔ تمدید، حداکثر تا دو هفتهٔ آینده، کتباً اعلام فرمایید تا پشتیبانی بی‌وقفه ادامه یابد.",
+            ],
+            "کامران شاکری", "مدیر فروش و پشتیبانی شرکت پایاسامانهٔ البرز", []);
+
+        /// <summary>The training institute's letter of the sample incoming letter HR acts on without a written answer (its scan).</summary>
+        public static readonly DemoLetter CourseOffer = new(
+            InstituteName, "۲۹۸/آ/۱۴۰۵", "", "دو برگ", "معاونت آموزش",
+            ["معاونت محترم سرمایهٔ انسانی و پشتیبانی", "بانک نمونه"],
+            "معرفی دورهٔ آموزشی امنیت سایبری در بانکداری الکترونیک",
+            [
+                "این مؤسسه دورهٔ تخصصی «امنیت سایبری در بانکداری الکترونیک» را در دو نوبت، هر نوبت سه روز و به صورت حضوری، برگزار می‌کند. سرفصل‌ها و برنامهٔ زمانی دوره به پیوست تقدیم می‌شود.",
+                "ظرفیت هر نوبت بیست نفر است و ثبت‌نام بانک‌ها تا پایان ماه جاری از سامانهٔ آموزشی مؤسسه انجام می‌شود.",
+                "خواهشمند است در صورت تمایل، کارکنان واحدهای فناوری اطلاعات را برای شرکت در دوره معرفی فرمایید.",
+            ],
+            "شهرام نیک‌نام", "معاون آموزش مؤسسهٔ آموزش بانکداری نوین پارسه", []);
 
         /// <summary>The insurer's letter of the waiting sample incoming letter (its scan).</summary>
         public static readonly DemoLetter InsuranceRenewal = new(
