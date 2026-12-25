@@ -356,6 +356,7 @@ public sealed partial class EngineRun
         inst.Row.EndReason = reason;
         inst.Dirty = true;
         await ProcessEngine.CancelJobs(Tx, $"bpm:isla:{inst.Row.Id}:%", Ct);
+        await EndIncidents(inst);
         if (parent is not null)
         {
             if (callToken is not null)
@@ -382,6 +383,7 @@ public sealed partial class EngineRun
         inst.Row.EndReason = reason;
         inst.Dirty = true;
         await ProcessEngine.CancelJobs(Tx, $"bpm:isla:{inst.Row.Id}:%", Ct);
+        await EndIncidents(inst);
         if (inst.Row.InitiatorId is { } init && inst.Row.ParentInstanceId is null)
             await Notify(init, "process.failed", $"{ProcessText.Case(inst.Row.Number)} با خطا پایان یافت", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}", inst.Row.Id);
     }
@@ -396,7 +398,32 @@ public sealed partial class EngineRun
         inst.Row.EndReason = reason;
         inst.Dirty = true;
         await ProcessEngine.CancelJobs(Tx, $"bpm:isla:{inst.Row.Id}:%", Ct);
-        await C.ExecuteAsync(Tx.Cmd("update bpm.incidents set resolved_at = @now where instance_id = @id and resolved_at is null", new { id = inst.Row.Id, now = Now }, Ct));
+        await EndIncidents(inst);
+    }
+
+    /// <summary>
+    /// A case that ends — completed, failed or cancelled — keeps no unresolved incident: nothing of it runs again, so none
+    /// could be retried, and its monitors would see it marked and listed among the open errors for good. Its tokens'
+    /// incidents end with them; this ends those that stop no token (<see cref="RaiseCaseIncident"/>, an event's start without
+    /// its own deadline).
+    /// </summary>
+    private Task EndIncidents(InstanceState inst) =>
+        C.ExecuteAsync(Tx.Cmd("update bpm.incidents set resolved_at = @now where instance_id = @id and resolved_at is null", new { id = inst.Row.Id, now = Now }, Ct));
+
+    /// <summary>
+    /// The incidents a step raised without stopping its token (<see cref="RaiseCaseIncident"/>: its escalation had nobody left
+    /// to reach) are over once the step is — done, returned or cancelled, also while the case goes on: its monitors are not
+    /// left the problem of a step that is no more. Only a step an escalation has reached can have one
+    /// (<see cref="TaskRow.EscalationLevel"/>, which the escalation raises before the incident).
+    /// </summary>
+    internal async Task EndStepIncidents(Guid instanceId, IEnumerable<TaskRow> tasks)
+    {
+        var ids = tasks.Where(t => t.EscalationLevel > 0).Select(t => t.Id.ToString()).ToArray();
+        if (ids.Length == 0) return;
+        await C.ExecuteAsync(Tx.Cmd("""
+            update bpm.incidents set resolved_at = @now
+            where instance_id = @instanceId and token_id is null and resolved_at is null and details->>'taskId' = any(@ids)
+            """, new { instanceId, ids, now = Now }, Ct));
     }
 
     /// <summary>Cancels a token, its children, its tasks, timers, subscriptions and called instance.</summary>
@@ -1194,7 +1221,8 @@ public sealed partial class EngineRun
     /// <summary>
     /// Raises an incident of the case that stops no token (as an event's start without its own deadline does): a problem its
     /// monitors must see and fix outside the case — an escalation with nobody left to reach. One per step while it is
-    /// unresolved (<paramref name="details"/>' taskId); a retry only marks it resolved. The process's monitors hear of it.
+    /// unresolved (<paramref name="details"/>' taskId); a retry only marks it resolved, and it is over once its step is
+    /// (<see cref="EndStepIncidents"/>) or the case ends (<see cref="EndIncidents"/>). The process's monitors hear of it.
     /// </summary>
     public async Task RaiseCaseIncident(InstanceState inst, string? nodeId, string message, string kind, JsonObject details)
     {

@@ -392,7 +392,9 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   `/api/incidents/cancel` (a reason required; each case cancelled once, and only for an incident still unresolved, checked
   in the cancel's transaction: a stale selection never cancels a case that went on) take up to 100 selected incidents, each through
   the engine call of the case page (`ManageInstances` on its case), with a result per incident; `process.incidents_bulk`
-  audits the whole. `incidents=true` on `/api/instances` keeps the cases with an unresolved incident. A raised incident
+  audits the whole. `incidents=true` on `/api/instances` keeps the cases with an unresolved incident. A case that ends
+  (completed, failed or cancelled) keeps none: nothing of it runs again, so its incidents are resolved with its end; one a
+  closed case kept from before is only marked resolved by a retry (a cancel of a closed case is refused). A raised incident
   queues its process's notice (`bpm.incident-notice`, lane `engine`, one per process; `bpm.incident-notice-sweep` every
   half hour queues what that missed): the people granted `MonitorInstances` on the process hear of the new incidents of
   the cases they monitor (`process.incident`) — every monitor is weighed (up to 1000) before the notice is limited to 50
@@ -426,7 +428,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   holder, or of the initiator while the step waits in a queue) passes that person over for the manager above them,
   climbing while it is still one of them (as `skipSubject` does), and the case history says so («این مرحله دربارهٔ «…»
   است؛ تشدید به مدیر بالاتر از او رسید.»); with nobody above them it reaches nobody, says why, and the case gets an
-  `assignment` incident at the step (one while it is unresolved; a retry marks it resolved) that the process's monitors
+  `assignment` incident at the step (one while it is unresolved; a retry marks it resolved, and it is over once the step
+  is — done, returned or cancelled — and goes with the step when the case moves to another version) that the process's monitors
   hear of; a level whose own rule names that person reaches nobody either, never their deputy (it records why). Nor do they manage a case while a step about them is open in it (or in a case of its call
   tree): holding ManageInstances on it (a team's full control) they forward, copy or reassign none of its steps, nor
   cancel, suspend, resume, retry, migrate it or change its variables, nor deliver it a message (refused when their case
@@ -469,7 +472,7 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   (kind `sla`, `expression` or `decision`) and refuses a person's start of the case (422 `sla`); an event's start
   (a timer, a signal, a message a process threw — `StartInput.Unattended`) has nobody to refuse, so the case starts on
   the fixed `duration` (no deadline without one) with an incident of the case itself (kind `sla`, no token; retrying
-  it closes it) — a timer's cycle goes on and the message is not lost. The linter and saving the process settings
+  it closes it, and so does the case's end) — a timer's cycle goes on and the message is not lost. The linter and saving the process settings
   check the sources. **Escalation levels** (`escalations[]`; the older single `escalation` is
   still read): {label, on goal | deadline | pastDeadline (`after` past the deadline, then every `repeat`, `times`
   in all, 1–100) | start (`after` from the task's start; a row without `on` is start when it has `after`, else
