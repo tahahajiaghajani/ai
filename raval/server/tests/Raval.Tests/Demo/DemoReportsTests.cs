@@ -411,24 +411,27 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
         Assert.Equal(["پرداخت‌شده", "در جریان", "ردشده"], Labels(invoices));
         Assert.Equal(new() { ["m0"] = "success", ["m1"] = "info", ["m2"] = "error" }, Tokens(invoices["visual"]!["colors"]));
 
-        // a value's colour is of a value the report groups by: the projects' statuses, the letters' case statuses
-        var projects = await Saved(pmo, DemoReports.Pmo.ProjectsByStatus);
+        // a value's colour is of a value the report groups by: the projects' statuses, the letters' case statuses; a run gives
+        // those of the values it draws
+        var projectColors = await StoredValueColors(DemoReports.Pmo.ProjectsByStatus);
         Assert.Equal(new()
         {
             [DemoPmo.Projects.Proposed] = "neutral", [DemoPmo.Projects.Active] = "info", [DemoPmo.Projects.OnHold] = "warning", [DemoPmo.Projects.Closed] = "success",
-        }, Tokens(projects["visual"]!["categoryColors"]));
-        var statuses = ByGroup(await pmo.PostJson($"/api/reports/{await ReportId(DemoReports.Pmo.ProjectsByStatus)}/run", new { })).Keys;
+        }, projectColors);
+        var projects = await pmo.PostJson($"/api/reports/{await ReportId(DemoReports.Pmo.ProjectsByStatus)}/run", new { });
+        var statuses = ByGroup(projects).Keys;
         Assert.Contains(DemoPmo.Projects.Active, statuses);
-        Assert.Subset(Tokens(projects["visual"]!["categoryColors"]).Keys.ToHashSet(), statuses.ToHashSet());
+        Assert.Subset(projectColors.Keys.ToHashSet(), statuses.ToHashSet());
+        Assert.Equal(statuses.Order(), Tokens(projects["extra"]!["visual"]!["categoryColors"]).Keys.Order());
 
         var edms = await S.As(DemoReports.Edms.Owner);
-        var letters = await Saved(edms, DemoReports.Edms.LettersByUnit);
-        var caseColors = Tokens(letters["visual"]!["categoryColors"]);
+        var caseColors = await StoredValueColors(DemoReports.Edms.LettersByUnit);
         Assert.Equal(new() { ["active"] = "info", ["suspended"] = "warning", ["completed"] = "success", ["cancelled"] = "neutral", ["failed"] = "error" }, caseColors);
         var run = await edms.PostJson($"/api/reports/{await ReportId(DemoReports.Edms.LettersByUnit)}/run", new { });
         var drawn = run["result"]!["rows"]!.AsArray().Select(r => r!["d1"]?.ToString()).OfType<string>().ToHashSet();
         Assert.Contains("active", drawn);
         Assert.Subset(caseColors.Keys.ToHashSet(), drawn);
+        Assert.Equal(drawn.Order(), Tokens(run["extra"]!["visual"]!["categoryColors"]).Keys.Order());
         var approvals = await Saved(edms, DemoReports.Edms.ApprovalsByType);
         Assert.Equal("منتشرشده", Labels(approvals)[1]);
         Assert.Equal(new() { ["m1"] = "success" }, Tokens(approvals["visual"]!["colors"]));
@@ -453,11 +456,8 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
     public async Task EachTypeOfLeaveWearsOneColourOnTheHrDashboard()
     {
         var hr = await S.As(DemoReports.Hr.Owner);
-        async Task<Dictionary<string, string>> Colors(string title) =>
-            (await hr.GetJson($"/api/reports/{await ReportId(title)}"))["visual"]?["categoryColors"]?.AsObject()
-                .ToDictionary(x => x.Key, x => x.Value!.GetValue<string>()) ?? [];
-        var byType = await Colors(DemoReports.Hr.LeaveByType);
-        Assert.Equal(byType, await Colors(DemoReports.Hr.LeaveByMonth));
+        var byType = await StoredValueColors(DemoReports.Hr.LeaveByType);
+        Assert.Equal(byType, await StoredValueColors(DemoReports.Hr.LeaveByMonth));
         Assert.Equal(byType.Count, byType.Values.Distinct().Count());
 
         // every type the two charts draw has its colour
@@ -514,6 +514,12 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
     private async Task<Guid> DashboardId(string title) =>
         await Db.Scalar<Guid?>("select id from rpt.dashboards where title = @title and deleted_at is null", new { title })
         ?? throw new Xunit.Sdk.XunitException($"no dashboard «{title}»");
+
+    /// <summary>The colours a saved report gives values, as saved: a viewer gets with a run those of the values their result
+    /// shows them (Visuals.ForResult), and a report's description none.</summary>
+    private async Task<Dictionary<string, string>> StoredValueColors(string title) =>
+        JsonNode.Parse(await Db.Scalar<string>("select coalesce(visual->'categoryColors', '{}')::text from rpt.reports where id = @id", new { id = await ReportId(title) }) ?? "{}")!
+            .AsObject().ToDictionary(x => x.Key, x => x.Value!.GetValue<string>());
 
     private async Task<Guid> ReportId(string title) =>
         await Db.Scalar<Guid?>("select id from rpt.reports where title = @title and deleted_at is null", new { title })

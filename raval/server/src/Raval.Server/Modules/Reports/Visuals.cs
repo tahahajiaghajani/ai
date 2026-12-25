@@ -106,6 +106,57 @@ public static partial class Visuals
         if (errors.Count > 0) throw ApiException.Validation(errors, "رنگ سری‌های گزارش درست نیست.");
     }
 
+    /// <summary>
+    /// A saved visual as a viewer gets it with their result: <c>categoryColors</c> is keyed by raw grouping values — a masked
+    /// field's, those of rows a filter keeps from this viewer, of a dataset they may not read at all —, so only the values the
+    /// groupings of their own result show them keep theirs (<see cref="ChartColors.Key"/>; a masked value shows its mask, never
+    /// the value): what their chart draws. The rest of the visual as saved.
+    /// </summary>
+    public static JsonObject? ForResult(JsonObject? visual, QueryResult result)
+    {
+        if (visual?["categoryColors"] is not JsonObject colors) return visual;
+        var shown = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var column in result.Columns.Where(c => c.Role == "dimension"))
+            foreach (var row in result.Rows)
+                if (ChartColors.Key(row[column.Key]) is { } key) shown.Add(key);
+        var kept = new JsonObject();
+        foreach (var (key, token) in colors)
+            if (token is not null && shown.Contains(key)) kept[key] = token.DeepClone();
+        var copy = (JsonObject)visual.DeepClone();
+        if (kept.Count > 0) copy["categoryColors"] = kept;
+        else copy.Remove("categoryColors");
+        return copy;
+    }
+
+    /// <summary>A saved visual read without a result (a report's or a dashboard's description): no values' colours, which
+    /// only a run gives (<see cref="ForResult"/>).</summary>
+    public static JsonObject? WithoutValueColors(JsonObject? visual)
+    {
+        if (visual?["categoryColors"] is null) return visual;
+        var copy = (JsonObject)visual.DeepClone();
+        copy.Remove("categoryColors");
+        return copy;
+    }
+
+    /// <summary>
+    /// The visual an editor saves over <paramref name="stored"/>: they were shown only the values' colours of their own result
+    /// (<see cref="ForResult"/>), so a stored value's colour they did not send stays; one they sent replaces it, and one sent as
+    /// null (taken back to its default) goes.
+    /// </summary>
+    public static JsonNode? KeepUnseenValueColors(JsonNode? sent, JsonObject? stored)
+    {
+        if (sent is not JsonObject incoming || stored?["categoryColors"] is not JsonObject before) return sent;
+        var merged = (JsonObject)before.DeepClone();
+        if (incoming["categoryColors"] is JsonObject now)
+            foreach (var (key, token) in now)
+                if (token is null) merged.Remove(key);
+                else merged[key] = token.DeepClone();
+        var copy = (JsonObject)incoming.DeepClone();
+        if (merged.Count > 0) copy["categoryColors"] = merged;
+        else copy.Remove("categoryColors");
+        return copy;
+    }
+
     /// <summary>The colours a visual the browser sends gives (to draw a file as the screen draws it): checked as a saved one's
     /// are, the rest of it left aside.</summary>
     public static ChartColors ColorsOf(JsonNode? visual) =>

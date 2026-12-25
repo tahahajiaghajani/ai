@@ -240,9 +240,14 @@ export interface Visual {
   series?: Record<string, SeriesSetting>;
   /** per measure column (m0 …): the colour token of its series (charts/colors.ts) */
   colors?: Record<string, string>;
-  /** per value of a grouping (its `valueKey`): the colour token of its series, bar, part, stage or node */
+  /** per value of a grouping (its `valueKey`): the colour token of its series, bar, part, stage or node. A saved report's
+   * come with its run, of the values in the viewer's own result only (the server's `Visuals.ForResult`). */
   categoryColors?: Record<string, string>;
 }
+
+/** A visual as an editor saves it: a value's colour they took back to its default goes as null; the server keeps the colours
+ * of values they were not shown (`Visuals.KeepUnseenValueColors`). */
+export type SavedVisual = Omit<Visual, "categoryColors"> & { categoryColors?: Record<string, string | null> };
 
 /** How a measure of a bar, line or area chart is drawn: as bars or a line, against the main value axis (on the right) or a
  * second one on the left — each axis holds one unit —, or not at all. */
@@ -470,7 +475,7 @@ export const reportsApi = {
   get: (id: string) => api.get<SavedReport>(`/reports/${id}`),
   create: (body: { workspaceId: string; title: string; description?: string; spec: QuerySpec; visual?: Visual; source?: string; prompt?: string }) =>
     api.post<{ id: string }>("/reports", body),
-  update: (id: string, body: { title: string; description?: string; spec?: QuerySpec; visual?: Visual }) => api.put(`/reports/${id}`, body),
+  update: (id: string, body: { title: string; description?: string; spec?: QuerySpec; visual?: SavedVisual }) => api.put(`/reports/${id}`, body),
   remove: (id: string) => api.del(`/reports/${id}`),
   /** `chart`: as it is drawn on screen when that is not as saved (a pivot's subtotals come with a result drawn as one); `offset`
    * and `pageSize`: the page of a list */

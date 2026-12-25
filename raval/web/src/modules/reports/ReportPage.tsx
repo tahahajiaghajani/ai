@@ -16,7 +16,7 @@ import { AlertsDrawer, byCategories, hasPeriod } from "./Alerts";
 import { Builder } from "./Builder";
 import { useCatalog } from "./ReportsPage";
 import { ReportView } from "./ReportView";
-import { realignVisual } from "./visual";
+import { realignVisual, visualToSave } from "./visual";
 
 const WEEKDAYS = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه"];
 const STATUS: Record<string, { label: string; color: string }> = { ok: { label: "ارسال شد", color: "green" }, failed: { label: "ناموفق", color: "red" }, skipped: { label: "رد شد", color: "default" } };
@@ -171,7 +171,9 @@ export function ReportPage() {
   const manage = r.permissions.includes("manage_reports");
   const output = preview ?? run.data;
   const dirty = !!preview || !!visual || (title !== null && title !== r.title);
-  const shown = visual ?? r.visual;
+  // the values' colours come with the run: those of the values in the viewer's own result (the server's Visuals.ForResult)
+  const saved: Visual = run.data?.extra?.visual?.categoryColors ? { ...r.visual, categoryColors: run.data.extra.visual.categoryColors } : r.visual;
+  const shown = visual ?? saved;
 
   const runSpec = async (spec: QuerySpec) => {
     setBusy(true);
@@ -179,7 +181,7 @@ export function ReportPage() {
       const next = await reportsApi.query(spec);
       // its goals, series and measure chosen follow their measures to the preview's columns (and go with a measure removed)
       const from = preview?.spec ?? r.spec;
-      setVisual((v) => realignVisual(v ?? r.visual, from, next.spec));
+      setVisual((v) => realignVisual(v ?? saved, from, next.spec));
       setPreview(next);
     } catch (e) {
       message.error(errorMessage(e));
@@ -189,7 +191,7 @@ export function ReportPage() {
   };
   const save = async () => {
     try {
-      await reportsApi.update(r.id, { title: title ?? r.title, description: r.description, spec: preview?.spec ?? r.spec, visual: shown });
+      await reportsApi.update(r.id, { title: title ?? r.title, description: r.description, spec: preview?.spec ?? r.spec, visual: visualToSave(shown, saved) });
       message.success("گزارش ذخیره شد.");
       setPreview(null);
       setVisual(null);

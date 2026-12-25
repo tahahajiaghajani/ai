@@ -244,7 +244,9 @@ public sealed class ReportsModule : IModule
             var ds = await catalog.Get(r.Query.Dataset, ct);
             return Results.Ok(new
             {
-                r.Id, r.WorkspaceId, r.SecurableId, r.Title, r.Description, spec = r.Spec, r.Visual, r.Source, r.Prompt, r.CreatedAt, r.UpdatedAt,
+                // the values' colours come with a run, as the viewer's result has them (Visuals.ForResult)
+                r.Id, r.WorkspaceId, r.SecurableId, r.Title, r.Description, spec = r.Spec, visual = Visuals.WithoutValueColors(r.Visual), r.Source, r.Prompt,
+                r.CreatedAt, r.UpdatedAt,
                 datasetLabel = ds?.Label, understood = ds is null ? null : NlService.Describe(ds, r.Query), permissions = Perms.Codes(p),
             });
         });
@@ -271,7 +273,7 @@ public sealed class ReportsModule : IModule
             // drawn as saved, or as the screen draws it (`chart`: a pivot's subtotals for a report switched to one); a list's page
             var result = await engine.Run(sc, spec, ct, chart: input?.Chart ?? r.Chart, page: Page(spec, input?.Offset, input?.PageSize));
             result.Warnings.AddRange(warnings);
-            return Results.Ok(Present(ds, spec, result, ReportStore.MayExport(p, scope), extra: new { r.Id, r.Title, r.Visual }));
+            return Results.Ok(Present(ds, spec, result, ReportStore.MayExport(p, scope), extra: new { r.Id, r.Title, visual = Visuals.ForResult(r.Visual, result) }));
         }).RequireRateLimiting(HeavyWork.Reports);
 
         // ?chart=: as it is drawn on the screen (a pivot keeps its layout), else as it was saved
@@ -365,15 +367,20 @@ public sealed class ReportsModule : IModule
             Results.Ok(await store.ListDashboards(who, workspaceId, ct)));
         d.MapPost("/", async (DashboardInput input, UserContext who, ReportStore store, CancellationToken ct) =>
             Results.Ok(new { id = await store.CreateDashboard(who, input, ct) }));
-        d.MapGet("/{id:guid}", async (Guid id, UserContext who, ReportStore store, AccessService access, CancellationToken ct) =>
+        d.MapGet("/{id:guid}", async (Guid id, UserContext who, ReportStore store, ReportEngine engine, AccessService access, CancellationToken ct) =>
         {
             var (dash, p) = await store.DashboardFor(who, id, Perm.ViewReports, ct);
             var reports = new List<object>();
+            var sc = engine.Context(who);
             foreach (var w in dash.Layout.OfType<JsonObject>())
                 if (Guid.TryParse(w.Str("reportId"), out var rid) && await store.Report(rid, ct) is { } r)
                 {
                     var rp = await access.Effective(who, r.SecurableId, ct);
-                    if (rp.Has(Perm.ViewReports)) reports.Add(new { r.Id, r.Title, r.Visual, dataset = r.Query.Dataset });
+                    if (!rp.Has(Perm.ViewReports)) continue;
+                    // a report whose data the viewer cannot read is not described to them; the values' colours come with a run
+                    try { await engine.Resolve(sc, r.Query.Dataset, ct); }
+                    catch (ApiException) { continue; }
+                    reports.Add(new { r.Id, r.Title, visual = Visuals.WithoutValueColors(r.Visual), dataset = r.Query.Dataset });
                 }
             return Results.Ok(new
             {
@@ -415,7 +422,7 @@ public sealed class ReportsModule : IModule
                     result.Warnings.AddRange(warnings);
                     // exactly when the dashboard's Excel file holds this widget's sheet
                     var output = Present(ds, spec, result, ReportStore.MayExport(dp, scope));
-                    widgets.Add(new { id = wid, ok = true, report = new { r.Id, r.Title, r.Visual }, output });
+                    widgets.Add(new { id = wid, ok = true, report = new { r.Id, r.Title, visual = Visuals.ForResult(r.Visual, result) }, output });
                 }
                 catch (ApiException e) { widgets.Add(new { id = wid, ok = false, error = e.Message, status = e.Status }); }
             }

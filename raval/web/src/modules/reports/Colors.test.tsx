@@ -4,11 +4,13 @@
 import { act, useState } from "react";
 import { ConfigProvider, theme as antTheme } from "antd";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { click, fakeApi, renderRoutes, waitFor } from "@/modules/process/testing";
+import { button, click, fakeApi, renderRoutes, waitFor } from "@/modules/process/testing";
 import type { QueryResult, ReportOutput, Visual } from "./api";
 import { DashboardPage } from "./Dashboards";
+import { ReportPage } from "./ReportPage";
 import { ReportView } from "./ReportView";
 import { SERIES } from "./charts/options";
+import { visualToSave } from "./visual";
 
 vi.mock("@/app/live", () => ({ useLiveEvent: () => {} }));
 // jsdom draws no canvas: the chart shows the colours it would draw — each series' and the bars' of their own
@@ -140,6 +142,39 @@ describe("a report's «رنگ سری‌ها»", () => {
     expect(drawn(page.div)).toEqual([["تعداد", INFO, [null, null, ERROR]]]);
     expect(hasButton(page.div, "رنگ سری‌ها")).toBe(false);
     await page.unmount();
+  });
+});
+
+describe("a saved report's values' colours", () => {
+  // the server gives a value's colour only with a run, of the values its viewer's result shows (Visuals.ForResult)
+  const described = {
+    id: "r1", workspaceId: "w1", securableId: "s1", title: "وام‌ها", spec: output.spec, source: "manual", visual: { type: "bar", colors: { m0: "info" } },
+    createdAt: "2026-11-20T08:00:00Z", updatedAt: "2026-11-20T08:00:00Z", permissions: ["view_reports", "manage_reports"],
+  };
+  const ran: ReportOutput = { ...output, extra: { id: "r1", title: "وام‌ها", visual: { type: "bar", colors: { m0: "info" }, categoryColors: { tehran: "error", isfahan: "success" } } } };
+
+  it("are drawn as the run gives them, and one taken back to its default is saved as none, the others as they are", async () => {
+    const calls = fakeApi({ "GET /reports/r1": () => described, "POST /reports/r1/run": () => ran, "GET /reports/catalog": () => ({ datasets: [] }), "PUT /reports/r1": () => null });
+    const page = await renderRoutes([{ path: "/reports/:id", element: theme(<ReportPage />) }], "/reports/r1");
+    await waitFor(() => !!page.div.querySelector(".fake-chart"), "the report's chart");
+    expect(drawn(page.div)).toEqual([["تعداد", INFO, [ERROR, SUCCESS, null]]]);
+
+    await click(colorButton(page.div));
+    await waitFor(() => rows().length > 0, "the series and categories");
+    await choose("value:tehran", "پیش‌فرض");
+    await waitFor(() => drawn(page.div)[0][2][0] === null, "Tehran's colour taken back");
+    await click(button(page.div, "ذخیرهٔ تغییرات"));
+    await waitFor(() => calls.some((c) => c.method === "PUT"), "the save");
+    // the server keeps the colours of values this person is not shown; Tehran's goes
+    expect(calls.find((c) => c.method === "PUT")!.body.visual).toEqual({ type: "bar", colors: { m0: "info" }, categoryColors: { isfahan: "success", tehran: null } });
+    await page.unmount();
+  });
+
+  it("go as none only when the run gave them and they were taken back", () => {
+    const saved: Visual = { type: "pie", categoryColors: { tehran: "error", isfahan: "success" } };
+    expect(visualToSave({ type: "pie", categoryColors: { tehran: "error", isfahan: "success" } }, saved)).toEqual(saved);
+    expect(visualToSave({ type: "bar", categoryColors: { ahvaz: "info" } }, saved)).toEqual({ type: "bar", categoryColors: { ahvaz: "info", tehran: null, isfahan: null } });
+    expect(visualToSave({ type: "bar" }, { type: "pie" })).toEqual({ type: "bar" });
   });
 });
 

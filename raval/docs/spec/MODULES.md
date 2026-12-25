@@ -754,7 +754,12 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   alone (no previous period beside them) each take their category's. «سایر» and the previous period stay grey;
   heatmaps, calendars, the map, gauges, tiles, tables and infographics keep their scales. The server refuses a word that
   is no token, more than 100 values or a value longer than 200 characters (422 «رنگ سری‌های گزارش درست نیست.», each
-  error at `visual.colors.m0`, `visual.categoryColors.<value>`). A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
+  error at `visual.colors.m0`, `visual.categoryColors.<value>`). A value's colour names the value, so it goes only with
+  a run, and only for the values that run's result shows its viewer (`Visuals.ForResult`: none of rows a filter keeps
+  from them, of a masked field or of data they cannot read); a report's or a dashboard's description has none (and a
+  dashboard's leaves out the reports whose data its viewer cannot read). An editor saves the colours they were shown —
+  one taken back to its default as `null` — and the server keeps those of the values they were not
+  (`Visuals.KeepUnseenValueColors`). A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
   a select's options, process steps (`FieldDef.StageSql`) by where in their cases they come — with the conversion
   from the first and the previous stage; it takes 2–10 stages of an uncut result. **Goals** (a saved report's
   `visual.goals`, per measure column `m0`…, set in «هدف» by whoever may change the report): a target (green when
