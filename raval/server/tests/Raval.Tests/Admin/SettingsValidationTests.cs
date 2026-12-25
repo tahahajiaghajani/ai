@@ -126,10 +126,12 @@ public class SettingsValidationTests(AdminApp app) : IClassFixture<AdminApp>
         await Refused(admin, "backup", "at", "25:99");
         await Refused(admin, "backup", "at", "2am");
         await Refused(admin, "backup", "keepDays", 0);
-        await Refused(admin, "backup", "path", "backups");
         Assert.Equal("02:00", (await Settings.Get<BackupSettings>()).At);
-        Assert.Equal(200, (await Save(admin, "backup", f => { f["at"] = "01:30"; f["path"] = Path.Combine(app.Options.DataDir, "nightly"); })).Status);
+        // the backups folder is raval.json's (paths.backups): a folder the browser sends is no field of the section and is
+        // not kept
+        Assert.Equal(200, (await Save(admin, "backup", f => { f["at"] = "01:30"; f["path"] = @"\\attacker\share"; })).Status);
         Assert.Equal("01:30", (await Settings.Get<BackupSettings>()).At);
+        Assert.Null(await Raval.Modules.Admin.BackupFolderConfig.Earlier(app.Database.Db, CancellationToken.None));
 
         // retention: a negative age fails the nightly clean-up
         await Refused(admin, "retention", "jobsDoneDays", -1);

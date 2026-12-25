@@ -91,8 +91,14 @@ public class DevSetupTests
                     await using var c = new NpgsqlConnection(database);
                     return await c.ExecuteScalarAsync<long>(sql);
                 }
+                // an attachment as the store keeps it (named by its content), and a file of the store's folder that is none
+                var attachment = "attachment"u8.ToArray();
+                var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(attachment)).ToLowerInvariant();
+                var blob = Path.Combine("blobs", sha[..2], sha[2..4], sha);
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(dataDir, blob))!);
+                File.WriteAllBytes(Path.Combine(dataDir, blob), attachment);
                 Directory.CreateDirectory(Path.Combine(dataDir, "blobs", "ab"));
-                File.WriteAllText(Path.Combine(dataDir, "blobs", "ab", "abc"), "attachment");
+                File.WriteAllText(Path.Combine(dataDir, "blobs", "ab", "abc"), "not an attachment");
                 // a secret stored in the database, encrypted with this installation's master key (as a mail password is)
                 await using (var c = new NpgsqlConnection(database))
                     await c.ExecuteAsync("insert into core.settings (key, value) values ('test_secret', jsonb_build_object('password', @secret::text))",
@@ -100,6 +106,7 @@ public class DevSetupTests
                 Assert.Equal(0, await Cli.Run("backup", ["--data-dir", dataDir, .. pgBin]));
                 var backup = Directory.GetDirectories(Path.Combine(dataDir, "backups"), "raval-backup-*").Single();
                 Assert.True(File.Exists(Path.Combine(backup, "raval.dump")));
+                Assert.True(File.Exists(Path.Combine(backup, blob)));
                 Assert.True(File.Exists(Path.Combine(backup, "blobs", "ab", "abc")));
                 // the backup holds none of raval.json's secrets (the master key's escrow is kept apart), and names the key
                 var copy = RavalConfig.Load(backup);
@@ -130,6 +137,7 @@ public class DevSetupTests
                 // the same server: its own key, no key file needed
                 await using (var c = new NpgsqlConnection(database))
                     await c.ExecuteAsync("insert into core.settings (key, value) values ('after_backup', '{}'::jsonb)");
+                File.Delete(Path.Combine(dataDir, blob));
                 File.Delete(Path.Combine(dataDir, "blobs", "ab", "abc"));
                 Assert.Equal(0, await Cli.Run("restore", [backup, "--yes", "--data-dir", dataDir, .. pgBin]));
                 NpgsqlConnection.ClearAllPools();
@@ -143,7 +151,9 @@ public class DevSetupTests
                     Assert.Equal(1, await c.ExecuteScalarAsync<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = dbName + "__before_restore_" }));
                     Assert.Equal(1, await c.ExecuteScalarAsync<long>("select count(*) from core.audit_log where action = 'system.restored' and actor_name = 'raval restore'"));
                 }
-                Assert.True(File.Exists(Path.Combine(dataDir, "blobs", "ab", "abc")));
+                Assert.True(File.Exists(Path.Combine(dataDir, blob)));
+                // a restore takes only the files named by their content (StagedRestore.CopyBlobs)
+                Assert.False(File.Exists(Path.Combine(dataDir, "blobs", "ab", "abc")));
                 Assert.Equal(config.Security.MasterKey, RavalConfig.Load(dataDir).Security.MasterKey);
                 Assert.Contains($"stored secrets open with the master key {keyId}", File.ReadAllText(Path.Combine(dataDir, "logs", "restore.log")));
 

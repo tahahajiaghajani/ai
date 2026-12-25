@@ -328,7 +328,8 @@ internal static class RestoreCommand
         raval restore <backup-folder | file.dump | file.ravbak> [--yes] [--key-file FILE [--passphrase-file FILE]] [--keep-key]
                       [--no-blobs] [--data-dir DIR] [--pg-bin DIR]
           Replaces the database with the backup (everything written since is lost), copies the backup's missing
-          attachment files and applies this version's migrations. A backup (the folder of `raval backup` or of setup's
+          attachment files and applies this version's migrations. The file's accounts and passwords replace this server's
+          (whoever made the file signs in with them, as an administrator): restore only a file from a trusted source. A backup (the folder of `raval backup` or of setup's
           safety backup, or a nightly .dump with its .json) and a package (.ravbak, written by `raval export`, `raval
           demo-package` or the «خروجی کامل» of the Operations page) are restored as the server restores a package uploaded
           on that page: into <db>__restore as the application's account (refused when that account is a superuser or
@@ -523,13 +524,33 @@ internal static class RestoreCommand
     }
 
     /// <summary>--yes, else YES typed at the prompt.</summary>
+    /// <summary>What a restore hands over, said before it is confirmed (the page «بازگردانی از فایل» says the same: web
+    /// PackageRestore.tsx): the file's accounts and passwords, to whoever made it — so only a file from a trusted source.</summary>
+    public const string Trust =
+        "حساب‌ها و گذرواژه‌های این فایل جای حساب‌ها و گذرواژه‌های این سرور را می‌گیرد: هر کس این فایل را ساخته، با آن‌ها وارد این سرور می‌شود و مدیر آن است. فقط فایلی را بازگردانید که از منبعی مطمئن رسیده است.";
+
+    /// <summary><see cref="Trust"/> for a console that shows no Persian.</summary>
+    public const string TrustEnglish =
+        "The file's accounts and passwords replace this server's: whoever made the file signs in with them, as an administrator. Restore only a file from a trusted source.";
+
     private static bool Confirmed(string[] args, string what)
     {
+        try { Console.OutputEncoding = Encoding.UTF8; }
+        catch (Exception e) when (e is IOException or PlatformNotSupportedException) { }
+        return Confirmed(args, what, Console.In, Console.Out, Console.Error, Console.IsInputRedirected);
+    }
+
+    /// <summary>The restore said and confirmed: <see cref="Trust"/> always (also with --yes, before the work starts), then
+    /// YES typed at the prompt unless --yes; input that is not a console confirms nothing.</summary>
+    internal static bool Confirmed(string[] args, string what, TextReader input, TextWriter output, TextWriter error, bool inputRedirected)
+    {
+        output.WriteLine(Trust);
+        output.WriteLine(TrustEnglish);
         if (Cli.Flag(args, "--yes")) return true;
-        if (Console.IsInputRedirected) { Console.Error.WriteLine("error: restore replaces the whole database: add --yes to confirm"); return false; }
-        Console.Write($"{what} Type YES to continue: ");
-        if (Console.ReadLine()?.Trim() == "YES") return true;
-        Console.WriteLine("cancelled");
+        if (inputRedirected) { error.WriteLine("error: restore replaces the whole database: add --yes to confirm"); return false; }
+        output.Write($"{what} Type YES to continue: ");
+        if (input.ReadLine()?.Trim() == "YES") return true;
+        output.WriteLine("cancelled");
         return false;
     }
 

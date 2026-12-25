@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Raval.App;
 using Raval.Core.Jobs;
 using Raval.Core.Modules;
@@ -35,9 +36,11 @@ public sealed class ProcessModule : IModule
         // after the core's start-up tasks (hosted services start in order): the schema is migrated by then
         services.AddHostedService<CredentialMoveAtStart>();
         services.AddSingleton<AiTaskCalls>();
-        // redirects are followed by the connector itself, hop by hop, against the allowed hosts (never by the handler)
+        // redirects are followed by the connector itself, hop by hop, against the allowed hosts (never by the handler); every
+        // hop's connection goes only where OutboundGuard lets it
+        services.TryAddSingleton(sp => new Raval.Core.Security.OutboundGuard(sp.GetRequiredService<RavalOptions>()));
         services.AddHttpClient(ExternalConnectors.HttpClientName, c => c.Timeout = Timeout.InfiniteTimeSpan)
-            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false });
+            .ConfigurePrimaryHttpMessageHandler(sp => sp.GetRequiredService<Raval.Core.Security.OutboundGuard>().Handler());
         services.AddScoped<ProcessEngine>();
         services.AddScoped<ProcessQueries>();
         services.AddScoped<ProcessDefinitions>();

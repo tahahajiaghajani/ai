@@ -63,7 +63,7 @@ public interface ISmsSender
 }
 
 /// <summary>SMTP through MailKit (the bank's Exchange or relay; SSL on 465, STARTTLS otherwise when "SSL" is on).</summary>
-public sealed class MailKitEmailSender : IEmailSender
+public sealed class MailKitEmailSender(Raval.Core.Security.OutboundGuard guard) : IEmailSender
 {
     public async Task Send(NotificationSettings s, NotificationDeliverySettings d, EmailMessage m, CancellationToken ct)
     {
@@ -86,7 +86,21 @@ public sealed class MailKitEmailSender : IEmailSender
         var secure = s.SmtpSsl ? (s.SmtpPort == 465 ? SecureSocketOptions.SslOnConnect : SecureSocketOptions.StartTls) : SecureSocketOptions.None;
         try
         {
-            await client.ConnectAsync(s.SmtpHost.Trim(), s.SmtpPort, secure, ct);
+            // connected by OutboundGuard (never this server's loopback or a link-local address unless raval.json allows it),
+            // MailKit given the socket and the name for its certificate check
+            using (var connect = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                connect.CancelAfter(client.Timeout);
+                Socket socket;
+                try { socket = await guard.Connect(s.SmtpHost.Trim(), s.SmtpPort, connect.Token); }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException("اتصال به سرور ایمیل در مهلت برقرار نشد."); }
+                try { await client.ConnectAsync(socket, s.SmtpHost.Trim(), s.SmtpPort, secure, ct); }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            }
             if (!string.IsNullOrEmpty(s.SmtpUser)) await client.AuthenticateAsync(s.SmtpUser, s.SmtpPassword ?? "", ct);
             await client.SendAsync(msg, ct);
             await client.DisconnectAsync(true, ct);
@@ -96,6 +110,7 @@ public sealed class MailKitEmailSender : IEmailSender
             throw new DeliveryException($"سرور ایمیل نپذیرفت: {e.Message}", e.ErrorCode is SmtpErrorCode.RecipientNotAccepted or SmtpErrorCode.SenderNotAccepted, e);
         }
         catch (AuthenticationException e) { throw new DeliveryException("ورود به سرور ایمیل ناموفق بود؛ نام کاربری و گذرواژهٔ SMTP را بررسی کنید.", false, e); }
+        catch (Raval.Core.Security.OutboundRefusedException e) { throw new DeliveryException($"ارسال ایمیل ناموفق بود: {e.Message}", true, e); }
         catch (Exception e) when (e is SmtpCommandException or SmtpProtocolException or SocketException or IOException or SslHandshakeException or ServiceNotConnectedException or TimeoutException)
         {
             throw new DeliveryException($"ارسال ایمیل ناموفق بود: {e.Message}", false, e);
@@ -106,6 +121,9 @@ public sealed class MailKitEmailSender : IEmailSender
 /// <summary>SMS through the bank's HTTP gateway (GET or POST template).</summary>
 public sealed partial class HttpSmsSender(IHttpClientFactory http) : ISmsSender
 {
+    /// <summary>The gateway's client (NotificationsModule: guarded by OutboundGuard).</summary>
+    public const string ClientName = "raval-sms";
+
     [GeneratedRegex(@"\{(mobile|text|apikey)\}")] private static partial Regex Placeholder();
 
     /// <summary>
@@ -133,12 +151,13 @@ public sealed partial class HttpSmsSender(IHttpClientFactory http) : ISmsSender
         }
         if (!string.IsNullOrWhiteSpace(d.SmsApiKeyHeader) && !string.IsNullOrEmpty(s.SmsApiKey))
             req.Headers.TryAddWithoutValidation(d.SmsApiKeyHeader.Trim(), s.SmsApiKey);
-        var client = http.CreateClient("raval-sms");
+        var client = http.CreateClient(ClientName);
         client.Timeout = TimeSpan.FromSeconds(Math.Clamp(d.TimeoutSeconds, 5, 120));
         HttpResponseMessage resp;
         try { resp = await client.SendAsync(req, ct); }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested)
         {
+            if (Raval.Core.Security.OutboundGuard.RefusalIn(e) is { } refused) throw new DeliveryException($"درگاه پیامک در دسترس نیست: {refused}", true, e);
             throw new DeliveryException($"درگاه پیامک در دسترس نیست: {e.Message}", false, e);
         }
         using (resp)

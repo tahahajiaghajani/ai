@@ -52,6 +52,8 @@ public class AdminApp : IAsyncLifetime
             Security = { MasterKey = SecretProtector.NewKey(), WindowsAuth = false },
             Server = { HttpPort = 0, HttpsPort = 0 },
             Ai = { Runtime = "off" },
+            // the tests' SMTP, SMS and service fakes listen on this machine's loopback, which only raval.json opens
+            Outbound = { AllowLocal = ["127.0.0.1", "::1"] },
         };
         Configure(Options);
         App = ServerHost.Build([], Options, s =>

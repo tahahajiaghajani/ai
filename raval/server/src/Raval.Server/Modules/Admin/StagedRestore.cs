@@ -304,6 +304,67 @@ public static partial class StagedRestore
         return last;
     }
 
+    /// <summary>
+    /// The attachment files the store lacks, copied in from <paramref name="from"/> (a package's extracted folder, whose names
+    /// and digests <see cref="BackupPackage"/> already checked, or a backup's own <c>blobs</c> folder, read where it lies):
+    /// only a file at a store path (<see cref="BackupPackage.IsBlobPath"/>: <c>ab/cd/</c> and 64 lower-case hex digits) whose
+    /// content is that digest (SHA-256, checked as it is copied), and never a symbolic link or a junction — a file or folder
+    /// that is one is left out before it is opened, so the folder never has the server read a file elsewhere (or reach a
+    /// share with its Windows credentials) and put it among the attachments, where a row of the restored database would
+    /// serve it; a folder of attachments that is itself a link is not read at all. Other reparse points (a deduplicated
+    /// volume's files) are read as files. Returns the files copied, their bytes and the files (or linked folders) left out.
+    /// </summary>
+    internal static (int Files, long Bytes, int Refused) CopyBlobs(string from, string to, CancellationToken ct)
+    {
+        var root = new DirectoryInfo(from);
+        if (root.LinkTarget is not null) return (0, 0, 1);
+        if (!root.Exists) return (0, 0, 0);
+        int files = 0, refused = 0;
+        long bytes = 0;
+        var buffer = new byte[1 << 20];
+        foreach (var d1 in root.EnumerateDirectories())
+        {
+            if (d1.LinkTarget is not null) { refused++; continue; }
+            foreach (var d2 in d1.EnumerateDirectories())
+            {
+                if (d2.LinkTarget is not null) { refused++; continue; }
+                foreach (var f in d2.EnumerateFiles())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var rel = $"{d1.Name}/{d2.Name}/{f.Name}";
+                    if (!BackupPackage.IsBlobPath(rel) || f.LinkTarget is not null) { refused++; continue; }
+                    var dest = Path.Combine(to, d1.Name, d2.Name, f.Name);
+                    if (File.Exists(dest) && new FileInfo(dest).Length == f.Length) continue;
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                    var partial = dest + ".partial";
+                    using var sha = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+                    long length = 0;
+                    using (var source = new FileStream(f.FullName, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan))
+                    using (var target = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None, 1))
+                    {
+                        int n;
+                        while ((n = source.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            sha.AppendData(buffer, 0, n);
+                            target.Write(buffer, 0, n);
+                            length += n;
+                        }
+                    }
+                    if (!string.Equals(Convert.ToHexStringLower(sha.GetHashAndReset()), f.Name, StringComparison.Ordinal))
+                    {
+                        File.Delete(partial);
+                        refused++;
+                        continue;
+                    }
+                    File.Move(partial, dest, overwrite: true);
+                    files++;
+                    bytes += length;
+                }
+            }
+        }
+        return (files, bytes, refused);
+    }
+
     internal static void WriteJson<T>(string file, T value)
     {
         var tmp = file + ".tmp";
@@ -685,8 +746,11 @@ public static partial class StagedRestore
 
             if (blobs is null) return;
             log.Step("attachment store (missing files only)");
-            _blobs = Backups.CopyTree(blobs, options.BlobsDir, onlyMissing: true);
+            var copied = CopyBlobs(blobs, options.BlobsDir, ct);
+            _blobs = (copied.Files, copied.Bytes);
             log.Info($"{_blobs.Files} missing files copied ({ModelFiles.FormatSize(_blobs.Bytes)})");
+            if (copied.Refused > 0)
+                log.Warn($"{copied.Refused} file(s) of the {Noun}'s attachment folder left out: not named by their content, or a link");
         }
 
         /// <summary>

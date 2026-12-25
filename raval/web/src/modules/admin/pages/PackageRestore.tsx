@@ -13,6 +13,10 @@ import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { Ltr, bytes, run, useRefresh } from "../shared";
 
+/** What a restore hands over, said before it is confirmed (the CLI's `raval restore` says the same: RestoreCommand.Trust). */
+const RESTORE_TRUST =
+  "حساب‌ها و گذرواژه‌های این فایل جای حساب‌ها و گذرواژه‌های این سرور را می‌گیرد: هر کس این فایل را ساخته، با آن‌ها وارد این سرور می‌شود و مدیر آن است. فقط فایلی را بازگردانید که از منبعی مطمئن رسیده است.";
+
 export interface PackageManifest {
   format: number;
   app: string;
@@ -219,7 +223,12 @@ function RestoreDialog({ demo, onClose, onRestoring }: { demo: boolean; onClose:
           <PackageSummary info={info} />
           <KeySituation info={info} />
           <Alert type="error" showIcon style={{ marginBottom: 12 }} title="همهٔ داده‌ها و فایل‌های این سرور با محتوای این فایل جایگزین می‌شود."
-            description="سرور دوباره راه‌اندازی می‌شود و همه باید دوباره وارد شوند. پایگاه دادهٔ کنونی با نام دیگری کنار نگه داشته می‌شود." />
+            description={(
+              <>
+                <div>{RESTORE_TRUST}</div>
+                <div>سرور دوباره راه‌اندازی می‌شود و همه باید دوباره وارد شوند. پایگاه دادهٔ کنونی با نام دیگری کنار نگه داشته می‌شود.</div>
+              </>
+            )} />
           <Form form={form} name="packageRestore" layout="vertical" onFinish={submit} disabled={busy}>
             {info.key.situation === "otherKey" && (
               <Card size="small" title="فایل امانی کلید اصلی بسته (اختیاری)" style={{ marginBottom: 12 }}>

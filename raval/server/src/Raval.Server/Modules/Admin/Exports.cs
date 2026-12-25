@@ -56,7 +56,7 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
     public async Task<JsonObject> Run(Guid? by, Guid? jobId, CancellationToken ct)
     {
         var s = await settings.Get<BackupSettings>(ct);
-        var folder = backups.Folder(s);
+        var folder = backups.Folder();
         Directory.CreateDirectory(folder);
         var id = Uuid7.New();
         var name = FileName(DateTime.UtcNow);
@@ -129,17 +129,17 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
             return Results.Ok(new { jobId = job });
         });
         g.MapGet("/{id:guid}/download", async Task<PhysicalFileHttpResult> (Guid id, HttpContext http, UserContext who, AccessService access, Db db,
-            AuditService audit, CancellationToken ct) =>
+            AuditService audit, BackupService backups, CancellationToken ct) =>
         {
             var u = await PackageRights.Demand(who, access, ct);
-            var b = await db.One<(Guid Id, string Kind, string Status, string? Directory, string? FileName, long? SizeBytes)>(
-                "select id, kind, status, directory, file_name, size_bytes from core.backups where id = @id", new { id }, ct);
+            var b = await db.One<(Guid Id, string Kind, string Status, string? FileName, long? SizeBytes)>(
+                "select id, kind, status, file_name, size_bytes from core.backups where id = @id", new { id }, ct);
             if (b.Id == Guid.Empty || b.Kind != Kind) throw ApiException.NotFound("این خروجی پیدا نشد.");
             if (b.Status != "ok") throw ApiException.Conflict("این خروجی آماده نیست.");
-            // the row's folder and name are the database's, which a restored package wrote: only an export file this server
-            // could have written (its name) of the size the row recorded is served — never another file of the server, nor
-            // another export whose name and size the row only guessed
-            if (Served(b.Directory, b.FileName, b.SizeBytes) is not { } path) throw ApiException.NotFound("فایل این خروجی دیگر در سرور نیست.");
+            // the row is the database's, which a restored package wrote: only an export file this server could have written
+            // (its name), in this server's backups folder (never the folder the row names), of the size the row recorded is
+            // served — never another file of the server, nor another export whose name and size the row only guessed
+            if (Served(backups.Folder(), b.FileName, b.SizeBytes) is not { } path) throw ApiException.NotFound("فایل این خروجی دیگر در سرور نیست.");
             var size = new FileInfo(path).Length;
             var name = Path.GetFileName(path);
             // decided by what is sent, once the range, If-Range and the preconditions have been applied to the response
@@ -148,21 +148,19 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
         }).RequireRateLimiting(HeavyWork.Files);
     }
 
-    /// <summary>The file of an export row to serve, or null: a name <see cref="FileName"/> writes (nothing but the name),
-    /// there now with the size the row recorded when it was written. The folder is the one the export was written to: in
-    /// full, or relative to the server's working folder as the job wrote it for a data folder given relative
-    /// (<c>dev-init --data-dir ./data</c>) — the name and the size, not the folder, keep the row to an export.</summary>
-    internal static string? Served(string? directory, string? fileName, long? size)
+    /// <summary>The file of an export row to serve, or null: a name <see cref="FileName"/> writes (nothing but the name), in
+    /// <paramref name="folder"/> — this server's backups folder (<see cref="BackupService.Folder"/>, in full also for a data
+    /// folder given relative, <c>dev-init --data-dir ./data</c>), never a folder the row names — there now with the size the
+    /// row recorded when it was written (<see cref="BackupService.FileOf"/>).</summary>
+    internal static string? Served(string folder, string? fileName, long? size)
     {
-        if (string.IsNullOrWhiteSpace(directory) || fileName is null || size is null || !ExportName().IsMatch(fileName)) return null;
-        try
-        {
-            var path = Path.GetFullPath(Path.Combine(directory, fileName));
-            var file = new FileInfo(path);
-            return file.Exists && file.Length == size ? path : null;
-        }
-        catch (Exception e) when (e is ArgumentException or IOException or NotSupportedException) { return null; } // no path at all
+        if (size is null || !IsExportName(fileName) || BackupService.FileOf(folder, fileName) is not { } path) return null;
+        var file = new FileInfo(path);
+        return file.Exists && file.Length == size ? path : null;
     }
+
+    /// <summary>A name <see cref="FileName"/> writes: raval-export-&lt;jalali date&gt;-&lt;Tehran time&gt;.ravbak, nothing else.</summary>
+    public static bool IsExportName([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] string? fileName) => fileName is not null && ExportName().IsMatch(fileName);
 
     [System.Text.RegularExpressions.GeneratedRegex(@"\Araval-export-[0-9]{8}-[0-9]{6}\.ravbak\z")]
     private static partial System.Text.RegularExpressions.Regex ExportName();

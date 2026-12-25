@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using System.Text.Json.Nodes;
 using Dapper;
 using Raval.App;
@@ -42,6 +43,7 @@ public sealed class IdentityModule : IModule
         services.AddScoped<Core.Realtime.ILiveCredentialCheck, LiveCredentialCheck>();
         services.AddTransient<IStartupFilter, ApiTokenScopeStartupFilter>();
 
+        services.TryAddSingleton(sp => new Raval.Core.Security.OutboundGuard(sp.GetRequiredService<RavalOptions>()));
         services.AddSingleton<ILdapGateway, LdapGateway>();
         services.AddSingleton<LdapConnector>();
         services.AddSingleton<DirectoryService>();

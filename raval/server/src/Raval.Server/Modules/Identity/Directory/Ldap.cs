@@ -338,12 +338,17 @@ public static class LdapText
 }
 
 /// <summary>System.DirectoryServices.Protocols implementation (wldap32 on Windows, OpenLDAP's libldap elsewhere).</summary>
-public sealed class LdapGateway(ILogger<LdapGateway> log) : ILdapGateway
+public sealed class LdapGateway(ILogger<LdapGateway> log, Raval.Core.Security.OutboundGuard guard) : ILdapGateway
 {
     public ILdapSession Bind(DirectorySettings s, LdapServer server, string user, string password)
     {
         // an empty password is an "unauthenticated bind" that Active Directory accepts: never let it through
         if (string.IsNullOrEmpty(password) && !string.IsNullOrEmpty(user)) throw new LdapBindException("گذرواژه خالی است.");
+        // the controller is never this server's loopback or a link-local address unless raval.json allows it (OutboundGuard);
+        // the library resolves the name again, so every address it has must pass
+        try { guard.Check(server.Address, server.Port, CancellationToken.None).GetAwaiter().GetResult(); }
+        catch (Raval.Core.Security.OutboundRefusedException e) { throw new LdapUnavailableException(e.Message, e); }
+        catch (System.Net.Sockets.SocketException e) { throw new LdapUnavailableException($"نشانی سرور دامنه «{server.Address}» پیدا نشد.", e); }
         LdapConnection? conn = null;
         try
         {
