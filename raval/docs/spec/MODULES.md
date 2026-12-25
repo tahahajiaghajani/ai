@@ -475,8 +475,10 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
 - **Numbering:** case numbers with Jalali year (`core.counters`). The case's record takes its case's number when the
   case creates it (its start form, or the first save of its case form at a step), so one number names both wherever
   the record is listed, shown, searched or printed; a case being started whose number a record of the form already has
-  (two processes on one form, or numbering in the form's own pattern) moves on to its next, and one already started
-  leaves its record the form's own number. Records saved outside a process keep the form's own sequence.
+  (two processes on one form, or numbering in the form's own pattern — a form used on its own for a while may be
+  thousands ahead) moves its counter past the highest number the form has in its pattern and takes the next, which no
+  record has, its record with it; one already started leaves its record the form's own number. Records saved outside a
+  process keep the form's own sequence, past the numbers its cases took.
 - **AI:** generate a process from a Persian description (LLM → simplified JSON model → validated → BPMN XML
   with DI auto-layout, never auto-published), suggest the next assignee, summarise a case's history for the
   task page (only the case data the requester may read, never a sensitive field). A case's data is read through the

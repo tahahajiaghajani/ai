@@ -90,13 +90,16 @@ public sealed partial class ProcessEngine(
         tx.Connection!.ExecuteAsync(tx.Cmd("update core.jobs set status = 'cancelled', finished_at = now() where status = 'queued' and dedupe_key like @p",
             new { p = dedupePattern }, ct));
 
-    /// <summary>Case number with the Jalali year: {prefix}-{1405}-{00042} (counter row-locked per process and year).</summary>
-    public static async Task<string> NextNumber(NpgsqlTransaction tx, ProcessRow p, ProcessModel? model, DateTime now, CancellationToken ct)
+    /// <summary>Case number with the Jalali year: {prefix}-{1405}-{00042} (counter row-locked per process and year);
+    /// <paramref name="past"/>: the sequence the number must come after (its start form has records numbered up to it in
+    /// this pattern, <see cref="RecordSaveOptions.CaseNumber"/>) — the counter moves on past it.</summary>
+    public static async Task<string> NextNumber(NpgsqlTransaction tx, ProcessRow p, ProcessModel? model, DateTime now, CancellationToken ct, long? past = null)
     {
         var (jy, _, _) = Jalali.Parts(now);
         var n = await tx.Connection!.ExecuteScalarAsync<long>(tx.Cmd("""
-            insert into core.counters (scope, value) values (@s, 1) on conflict (scope) do update set value = core.counters.value + 1 returning value
-            """, new { s = $"bpm:{p.Id}:{jy}" }, ct));
+            insert into core.counters (scope, value) values (@s, coalesce(@past, 0) + 1)
+            on conflict (scope) do update set value = greatest(core.counters.value, coalesce(@past, 0)) + 1 returning value
+            """, new { s = $"bpm:{p.Id}:{jy}", past }, ct));
         var cfg = p.Settings["numbering"] as JsonObject ?? model?.Config["numbering"] as JsonObject;
         var prefix = cfg?["prefix"].S()?.Trim();
         var digits = Math.Clamp(cfg?["digits"].I() ?? 5, 1, 12);
@@ -254,10 +257,11 @@ public sealed partial class ProcessEngine(
             Guid? recordId = null;
             var vars = new JsonObject();
             // the record of the start form takes the case's number, so that people see one number for both: the store asks for
-            // it once it holds the form's numbering (as before, the form's lock before the process's counter) and for the next
-            // while the form has a record with the one offered; the case keeps the last
+            // it once it holds the form's numbering (as before, the form's lock before the process's counter) and, while the
+            // form has a record with the one offered, for one past the highest the form has in its pattern; the case keeps the
+            // last, the one its record took
             string? number = null;
-            async Task<string?> CaseNumber() => number = await NextNumber(run.Tx, p, model, run.Now, ct);
+            async Task<string?> CaseNumber(long? past) => number = await NextNumber(run.Tx, p, model, run.Now, ct, past);
             if (startForm is { } def && Forms is { } forms)
             {
                 var fields = forms.Fields(def.Schema);
@@ -455,16 +459,11 @@ public sealed partial class ProcessEngine(
             data = await Unmasked(forms, who, def, target, inst, fields, data, ct);
             // the case's record made at a step takes the case's number — offered once: a case already started keeps its own,
             // and its record takes the form's number when the form has a record with the case's
-            Func<Task<string?>>? caseNumber = null;
+            Func<long?, Task<string?>>? caseNumber = null;
             if (mode == "case" && inst.Row.RecordId is null)
             {
                 var offer = inst.Row.Number;
-                caseNumber = () =>
-                {
-                    var once = offer;
-                    offer = null;
-                    return Task.FromResult(once);
-                };
+                caseNumber = past => Task.FromResult(past is null ? offer : null);
             }
             var saved = await forms.Save(run.Tx, who, formId, def.Version, target, Writable(data, fields, states),
                 new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true, Inquiries: inquiries, CaseNumber: caseNumber), ct);

@@ -28,9 +28,10 @@ public sealed record RecordSaveOptions(
     // the external inquiries of a person's save (FormInquiryRun): without it a save that needs one is refused
     FormInquiryRun? Inquiries = null,
     // the case that creates the record (the engine: a start form, or a step's first save of the case form): the number to
-    // offer it, called again for another while the form has a record with the one offered, null when there is none —
-    // the record then takes the form's own number (RecordStore.NumberFor)
-    Func<Task<string?>>? CaseNumber = null);
+    // offer it (called with null); while the form has a record with the one offered, called again with the highest sequence
+    // the form's numbers have in that number's pattern, for one past it. Null when there is none (a case already started
+    // offers its own number once) — the record then takes the form's own number (RecordStore.NumberFor)
+    Func<long?, Task<string?>>? CaseNumber = null);
 
 /// <summary>
 /// The external inquiries (settings.inquiries: Shahkar, the civil registry … through <see cref="IFormInquiries"/>) of one
