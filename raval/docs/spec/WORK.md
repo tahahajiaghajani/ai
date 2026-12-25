@@ -146,6 +146,9 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
     only people newly named are notified. What the comment named before stays named as it was written and is not
     checked again: a group or unit by the name it had then (`forms.comment_group_mentions.name`), though renamed or
     removed since, a person whose account was disabled since; naming them anew (in another comment) is checked as usual.
+  - *Deleting* (with the files the comment carries): its author, or someone with ManageLists on the record — on the
+    record of a process case never the person an open step of it is about, while it is open (`step_subject`,
+    MODULES.md §2: its managers moderate it); their own comments stay theirs to delete.
   - *Markdown subset* (web `collab/markdown.ts` → `Markdown.tsx`, rendered as React elements, never as HTML): bold,
     italics, inline and fenced code, lists, links to http/https only (new tab, `noopener noreferrer`). Notifications
     and e-mails carry the text without the marks (`Collaboration.Plain`).

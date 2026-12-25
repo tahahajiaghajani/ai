@@ -1310,8 +1310,9 @@ public sealed partial class RecordStore(
             """, new { commentId }, ct);
     }
 
-    /// <summary>Deletes a comment (its author, or ManageLists on the record) with the files it carries: they are no longer
-    /// listed nor served (removed by the deleter, kept for the audit).</summary>
+    /// <summary>Deletes a comment (its author, or ManageLists on the record — never the person an open step of the record's
+    /// case is about, while it is open) with the files it carries: they are no longer listed nor served (removed by the
+    /// deleter, kept for the audit).</summary>
     public async Task DeleteComment(UserContext who, FormRow form, Guid recordId, Guid commentId, CancellationToken ct = default)
     {
         var (row, _, _) = await Readable(who, form, recordId, ct: ct);
@@ -1323,6 +1324,8 @@ public sealed partial class RecordStore(
             throw ApiException.NotFound("نظر پیدا نشد.");
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         if (author != who.User?.Id && !perms.Has(Perm.ManageLists)) throw ApiException.Forbidden("فقط نویسندهٔ نظر می‌تواند آن را حذف کند.");
+        // someone else's comment on the record of a case an open step of which is about the person: its managers moderate it (StepSubject)
+        if (author != who.User?.Id && await security.AboutThem(who, row, ct)) throw StepSubject.Refusal();
         await db.Tx(async (c, tx) =>
         {
             await forms.RequireWritable(form, tx, ct);

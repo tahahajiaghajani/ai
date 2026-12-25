@@ -237,6 +237,36 @@ public class StepSubjectTests(TestApp app) : IClassFixture<TestApp>
         await Ok(w.Staff.PatchAsJsonAsync(url, new { set = new { title = "ssrec-1 (پایانی)" }, expectedVersion = await Version() }));
     }
 
+    /// <summary>
+    /// What the case's managers write on its record stays while a step about the person is open: holding list design on the
+    /// form they take no one else's comment away (nor the files it carries). Their own comment is theirs to take back, and
+    /// the comments of a case not about them are theirs to moderate.
+    /// </summary>
+    [DbFact]
+    public async Task ThePersonAStepIsAboutTakesNoOneElsesCommentOffTheCasesRecord()
+    {
+        var w = await Make("sscom");
+        var c = await Start(w, w.StaffId, "sscom-1");
+        var other = await Start(w, w.ColleagueId, "sscom-2");
+        var url = $"/api/forms/{w.Form}/records/{c.Record}";
+        var finding = (await Ok(w.Admin.PostAsJsonAsync(url + "/comments", new { body = "یافته‌های بازرسی" })))["id"]!.GetValue<Guid>();
+        var own = (await Ok(w.Staff.PostAsJsonAsync(url + "/comments", new { body = "توضیح من" })))["id"]!.GetValue<Guid>();
+        Task<DateTime?> Deleted(Guid id) => app.Database.Db.Scalar<DateTime?>("select deleted_at from forms.record_comments where id = @id", new { id });
+
+        await Refused(w.Staff.DeleteAsync($"{url}/comments/{finding}"), "someone else's comment taken away");
+        Assert.Null(await Deleted(finding));
+        await Ok(w.Staff.DeleteAsync($"{url}/comments/{own}"));
+        Assert.NotNull(await Deleted(own));
+        var otherUrl = $"/api/forms/{w.Form}/records/{other.Record}";
+        var note = (await Ok(w.Admin.PostAsJsonAsync(otherUrl + "/comments", new { body = "یادداشت" })))["id"]!.GetValue<Guid>();
+        await Ok(w.Staff.DeleteAsync($"{otherUrl}/comments/{note}"));
+
+        // once the step is done they moderate their case's comments again
+        await CompleteHandover(w, c);
+        await Ok(w.Staff.DeleteAsync($"{url}/comments/{finding}"));
+        Assert.NotNull(await Deleted(finding));
+    }
+
     [DbFact]
     public async Task ThePersonAStepIsAboutDeliversNoMessageOrSignalToTheirCase()
     {
