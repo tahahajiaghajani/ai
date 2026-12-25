@@ -1,0 +1,185 @@
+using Raval.Core.Auth;
+using Raval.Core.Persian;
+using Raval.Modules.Composer.Model;
+using Raval.Modules.Composer.Pipeline;
+
+namespace Raval.Modules.Composer.Reading;
+
+/// <summary>A plan read from the person's words, and what the reading knows about itself.</summary>
+public sealed class ReadPlan
+{
+    public required ComposerPlan Plan { get; init; }
+    /// <summary>What was decided where the text left something open, for the person.</summary>
+    public List<string> Notes { get; init; } = [];
+    /// <summary>Sentences of the description that are in no step, and names, durations or amounts of it the plan lacks.</summary>
+    public List<string> Unread { get; init; } = [];
+    /// <summary>Later instructions the rules could not follow.</summary>
+    public List<string> UnreadInstructions { get; init; } = [];
+    /// <summary>What was done with the later instructions, in the person's language.</summary>
+    public List<string> Done { get; init; } = [];
+    /// <summary>The text says nothing about what whoever starts enters.</summary>
+    public bool NoStartFields { get; init; }
+    /// <summary>The ids of the steps by where the text says them, for the next reading: an instruction changes no step's id.</summary>
+    public Dictionary<string, string> StepIds { get; init; } = [];
+    /// <summary>How well the plan fits the text (<see cref="TextEvidence.Score"/>).</summary>
+    public double Fit { get; init; }
+    /// <summary>Everything the text says is in the plan: no model could add to it.</summary>
+    public bool Sure => Unread.Count == 0 && UnreadInstructions.Count == 0;
+}
+
+/// <summary>What <see cref="IComposerReader.Hold"/> took out of a model's plan, and how well the rest fits the text.</summary>
+public sealed record HeldPlan(List<string> Dropped, List<string> Missing, double Fit);
+
+/// <summary>Reads a description (and the later instructions) into a plan by rules, and holds a model's plan to the text.</summary>
+public interface IComposerReader
+{
+    /// <summary>The plan the text gives, or null when it cannot be read well enough: the model (or, without one, the
+    /// sentences) then makes it. <paramref name="ids"/>: the step ids of the earlier reading. <paramref name="catalog"/>: what the
+    /// person may see of the organisation's forms: one the text names is proposed as it is.</summary>
+    Task<ReadPlan?> Read(UserContext who, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids, CatalogSnapshot catalog, CancellationToken ct = default);
+
+    /// <summary>Takes out of a model's plan what the text does not say (a deadline, an amount, a notification, a person nobody
+    /// named), and says what the plan still lacks.</summary>
+    Task<HeldPlan> Hold(UserContext who, ComposerPlan plan, string description, IReadOnlyList<string> instructions, CancellationToken ct = default);
+}
+
+public sealed class ComposerReader(IComposerDirectory directory) : IComposerReader
+{
+    /// <summary>Most sentences quoted in a note.</summary>
+    private const int MaxQuoted = 4;
+
+    private async Task<ProcessReading> Reading(UserContext who, string description, IReadOnlyList<string> instructions, CancellationToken ct)
+    {
+        var names = await directory.Names(who, description + "\n" + string.Join("\n", instructions), ct);
+        return new ProcessReading(description, instructions, names.Select(n => (n.Kind, n.Name)));
+    }
+
+    public async Task<ReadPlan?> Read(UserContext who, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids, CatalogSnapshot catalog, CancellationToken ct = default)
+    {
+        var reading = await Reading(who, description, instructions, ct);
+        if (ReadingPlanner.Make(reading, ids) is not { } read) return null;
+        var plan = read.Plan;
+        if (!string.IsNullOrWhiteSpace(name)) plan.Name = name.Trim();
+        plan.Summary = Summary(plan);
+        var added = new List<ReadingForms.Added>();
+        plan.Forms = ReadingForms.Make(read, reading, added);
+        var starts = reading.Passages.FirstOrDefault(p => p.Act == Act.Start);
+        var start = starts?.Labels.Select(l => l.Label).ToList() ?? [];
+        // «کارمند درخواست مرخصی را ثبت می‌کند»: the organisation has that form
+        var known = start.Count == 0 && KnownForms.AtStart(plan, catalog, starts is null ? "" : Said(reading, starts));
+        if (known)
+        {
+            // (what the text does not name is not asked of a form that has no place for it)
+            foreach (var s in plan.Forms[0].Sections) s.Fields.RemoveAll(f => added.Any(a => a.Label == f.Label));
+            plan.Forms[0].Sections.RemoveAll(s => s.Fields.Count == 0);
+            added.Clear();
+        }
+        KnownForms.InSteps(plan, catalog, read.Steps.GroupBy(s => s.Step.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => Said(reading, g.First().Passage), StringComparer.Ordinal));
+        added.RemoveAll(a => PlanParser.FindField(plan, a.Label) is null);
+        // what a condition compares and nobody is said to enter is entered at the start
+        foreach (var f in TextEvidence.Conditions(PlanParser.Flatten(plan.Steps)).Select(c => c.Field).OfType<string>().Distinct().ToList())
+            if (PlanParser.FindField(plan, f) is null) read.Notes.Add($"شرح نمی‌گوید چه کسی «{f}» را وارد می‌کند؛ در فرم آغاز پرسیده می‌شود.");
+        var evidence = new TextEvidence(reading);
+        var unread = Quoted(read.Unread.Where(c => c.Part == 0).GroupBy(c => c.Sentence).Select(g => reading.Text.Raw([.. g.SelectMany(c => c.At).Order()]))
+            .Concat(evidence.Missing(plan, start).Select(g => g.Words)));
+        PlanParser.EnsureForms(plan, fillGaps: true);
+        if (added.Count > 0) read.Notes.Add($"این فیلدهای اختیاری برای ثبت نتیجهٔ کارها گذاشته شدند و در شرح نیستند: {string.Join("، ", added.Select(a => $"«{a.Label}»").Distinct())}.");
+        if (read.Starter is { } starter) read.Notes.Add($"شرح می‌گوید «{starter}» درخواست را ثبت می‌کند؛ پس از ساخت، دسترسی «شروع فرایند» را به همان‌ها بدهید.");
+        // an approval the text does not say the refusal of ends the case
+        if (PlanParser.Flatten(plan.Steps).Where(s => s.Kind == StepKinds.Approval && s.OnReject is null).Select(s => $"«{s.Name}»").ToList() is { Count: > 0 } silent)
+            read.Notes.Add($"شرح نمی‌گوید اگر {string.Join(" یا ", silent.Take(MaxQuoted))} رد شود چه شود؛ پرونده پایان می‌یابد. اگر باید برای اصلاح برگردد، بگویید.");
+        return new ReadPlan
+        {
+            Plan = plan, Notes = [.. read.Notes], Unread = unread, StepIds = read.Ids, Fit = evidence.Score(plan, start), NoStartFields = start.Count == 0 && !known,
+            UnreadInstructions = [.. reading.Changes.Where(c => c.Kind == SaidChange.Unread).Select(c => c.Said).Distinct()],
+            Done = [.. reading.Changes.Select(c => Told(c, read)).OfType<string>().Distinct()],
+        };
+    }
+
+    /// <summary>What the text says about a passage, in its own words.</summary>
+    private static string Said(ProcessReading reading, Passage p) => string.Join(' ', p.Clauses.Where(c => c.At.Count > 0).Select(c => reading.Text.Raw(c.At)));
+
+    /// <summary>The steps in one line, as the preview's summary.</summary>
+    private static string? Summary(ComposerPlan plan)
+    {
+        var names = PlanParser.Flatten(plan.Steps).Where(s => s.Kind is not (StepKinds.Decision or StepKinds.Parallel or StepKinds.End)).Select(s => s.Name).Where(n => n.Length > 0).ToList();
+        return names.Count == 0 ? null : PlanParser.Short(string.Join(" ← ", names), 300);
+    }
+
+    public async Task<HeldPlan> Hold(UserContext who, ComposerPlan plan, string description, IReadOnlyList<string> instructions, CancellationToken ct = default)
+    {
+        var reading = await Reading(who, description, instructions, ct);
+        var evidence = new TextEvidence(reading);
+        var dropped = Drop(plan, evidence);
+        var start = plan.Forms.SelectMany(f => f.Sections).SelectMany(s => s.Fields).Where(f => f.Step is null or "start").Select(f => f.Label).ToList();
+        // (its forms come later: what the start form will hold is not missed)
+        var missing = evidence.Missing(plan, plan.Forms.Count > 0 ? start : reading.Passages.FirstOrDefault(p => p.Act == Act.Start)?.Labels.Select(l => l.Label) ?? []);
+        return new HeldPlan(dropped, Quoted(missing.Select(m => m.Words)), evidence.Score(plan, start));
+    }
+
+    /// <summary>What the text does not say, out of the plan: each named for the note.</summary>
+    private static List<string> Drop(ComposerPlan plan, TextEvidence evidence)
+    {
+        var dropped = new List<string>();
+        void Say(string what) { if (!dropped.Contains(what)) dropped.Add(what); }
+        if (plan.CaseDue is { } due && !evidence.SaysTime(due)) { plan.CaseDue = null; Say("مهلت پرونده"); }
+        PlanCondition? Held(PlanCondition? c, string of)
+        {
+            if (c is null) return null;
+            c.All.RemoveAll(x => Held(x, of) is null);
+            c.Any.RemoveAll(x => Held(x, of) is null);
+            if (evidence.SaysAmount(c)) return c;
+            Say($"شرط «{of}»");
+            return null;
+        }
+        void Walk(List<PlanStep> steps)
+        {
+            for (var i = steps.Count - 1; i >= 0; i--)
+            {
+                var s = steps[i];
+                if (s.Kind == StepKinds.Notify && !evidence.SaysNotices) { steps.RemoveAt(i); Say($"اطلاع‌رسانی «{s.Name}»"); continue; }
+                if (s.Due is not null && !evidence.SaysTime(s.Due)) { s.Due = null; Say($"مهلت «{s.Name}»"); }
+                if (s.Escalation is { } e && !evidence.SaysTime(e.After)) { s.Escalation = null; Say($"پیگیری «{s.Name}»"); }
+                if (s.OnlyIf is not null) s.OnlyIf = Held(s.OnlyIf, s.Name);
+                // somebody nobody named: the person is asked
+                if (s.Kind is StepKinds.Task or StepKinds.Approval && s.Actor is { } a && !evidence.SaysActor(a)) { s.Actor = new PlanActor { Text = "" }; Say($"انجام‌دهندهٔ «{s.Name}»"); }
+                s.Fills.RemoveAll(f => { var said = evidence.SaysLabel(f); if (!said) Say($"«{f}»"); return !said; });
+                foreach (var b in s.Branches) { b.When = Held(b.When, b.Name ?? s.Name); Walk(b.Steps); }
+            }
+        }
+        Walk(plan.Steps);
+        dropped.Reverse();
+        return dropped;
+    }
+
+    private static List<string> Quoted(IEnumerable<string> sentences) => [.. sentences.Select(s => PlanParser.Short(s, 160)).OfType<string>().Distinct().Take(MaxQuoted)];
+
+    /// <summary>A change of a later instruction, told in a few words.</summary>
+    private static string? Told(SaidChange c, ReadingPlanner read)
+    {
+        string? step = c.About is { } p ? read.Steps.FirstOrDefault(s => s.Passage == p)?.Step.Name : null;
+        string Duration() => Bpm.Calendar.IsoDuration.TryParse(c.Detail, out var d) ? Compile.CompileText.Duration(d, true) : c.Detail ?? "";
+        return c.Kind switch
+        {
+            SaidChange.Removed => $"برداشته شد: «{PlanParser.Short(c.Detail, 80)}»",
+            SaidChange.FieldRemoved => $"فیلد «{c.Detail}» از فرم برداشته شد.",
+            SaidChange.FieldAdded => $"فیلد «{c.Detail}» افزوده شد.",
+            SaidChange.FieldChanged => $"فیلد «{c.Detail}» تغییر کرد.",
+            SaidChange.Who when step is not null => $"«{step}» به «{c.Detail}» سپرده شد.",
+            SaidChange.Due when c.Detail is not null => step is null ? $"مهلت مراحل {Duration()} شد." : $"مهلت «{step}» {Duration()} شد.",
+            SaidChange.Due when step is not null => $"مهلت «{step}» برداشته شد.",
+            SaidChange.Case => $"مهلت کل پرونده {Duration()} شد.",
+            SaidChange.Amount => $"مبلغ شرط «{c.Detail}» شد.",
+            SaidChange.When when step is not null => $"شرط «{step}» تغییر کرد.",
+            SaidChange.Reject when step is not null => $"نتیجهٔ رد در «{step}» تغییر کرد.",
+            SaidChange.Reject => "نتیجهٔ رد در تأییدها تغییر کرد.",
+            SaidChange.Pick when step is not null => $"کارهای «{step}» {(c.Detail == "roundRobin" ? "به نوبت" : "به کم‌کارترین")} داده می‌شود.",
+            SaidChange.Moved when step is not null => $"جای «{step}» تغییر کرد.",
+            SaidChange.Added when step is not null => $"«{step}» افزوده شد.",
+            SaidChange.Together => "این کارها هم‌زمان شدند.",
+            SaidChange.Notice => $"اطلاع‌رسانی با {(c.Detail == "sms" ? "پیامک" : "ایمیل")} شد.",
+            SaidChange.Named => $"نام فرایند «{c.Detail}» شد.",
+            _ => null,
+        };
+    }
+}

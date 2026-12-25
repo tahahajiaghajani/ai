@@ -73,6 +73,8 @@ public sealed class StepExpectation
     public string? Group { get; set; }
     public string? Unit { get; set; }
     public string? UnitKind { get; set; }
+    /// <summary>The label of the form's field whose value is the unit («مدیر واحد مبدأ» → the field «واحد مبدأ»).</summary>
+    public string? UnitField { get; set; }
     public int? Levels { get; set; }
     public string? Skill { get; set; }
     /// <summary>The step's node in a sameAs.</summary>
@@ -261,6 +263,9 @@ public static class ScenarioRunner
         if (e.Group is not null) Is("گروه " + e.Group, Str(principal, "type") == "group" && Str(principal, "id") == bank.Groups[e.Group].ToString(), ruleText);
         if (e.Unit is not null) Is("واحد " + e.Unit, (Str(rule, "unitId") ?? Str(principal, "unitId") ?? (Str(principal, "type") == "org_unit" ? Str(principal, "id") : null)) == bank.Units[e.Unit].ToString(), ruleText);
         if (e.UnitKind is not null) Is("نوع واحد " + e.UnitKind, Str(rule, "unitKind") == e.UnitKind, ruleText);
+        if (e.UnitField is not null)
+            Is("واحد فیلد " + e.UnitField, Str(rule, "unitFrom") == "variable" && preview.Forms.SelectMany(f => f.Fields)
+                .Any(f => f.Key == Str(rule, "unitVariable") && ComposerText.Norm(f.Label) == ComposerText.Norm(e.UnitField)), ruleText);
         if (e.Levels is not null) Is("سطح " + e.Levels, rule?["levels"]?.GetValue<int>() == e.Levels, ruleText);
         if (e.Skill is not null) Is("مهارت " + e.Skill, (rule?["skills"] as JsonArray)?.Any(x => Str(x as JsonObject, "skillId") == bank.Skills[e.Skill].ToString()) == true, ruleText);
         if (e.SameAs is not null)

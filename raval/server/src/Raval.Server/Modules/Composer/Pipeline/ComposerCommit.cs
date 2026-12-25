@@ -196,7 +196,7 @@ public sealed partial class ComposerCommit(Db db, ComposerStore store, ComposerS
     private async Task<(Composition Composition, List<string> Notes)> Compile(UserContext who, CompositionRow row, ComposerState state,
         CatalogSnapshot snapshot, string? processName, string? processKey, bool existing, CancellationToken ct)
     {
-        var answers = row.ReadAnswers();
+        var answers = ComposerPipeline.Standing(row.ReadAnswers(), state.Plan!);
         var takenForms = new HashSet<string>(StringComparer.Ordinal);
         var takenProcesses = new HashSet<string>(StringComparer.Ordinal);
         Dictionary<string, string>? firstKeys = null;

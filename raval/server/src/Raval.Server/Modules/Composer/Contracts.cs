@@ -28,6 +28,13 @@ public interface IComposerDirectory
     /// <summary>Names of the directory (roles, groups, units, skills — never people) that the text mentions or comes
     /// close to, for the agents' prompts: «رئیس شعبه» (سمت) …, at most <paramref name="max"/>.</summary>
     Task<IReadOnlyList<DirectoryHint>> Hints(UserContext who, string text, int max, CancellationToken ct = default);
+
+    /// <summary>The names the rules read a description by (<c>Reading.ComposerReader</c>), each of kind role, group, unit, skill or
+    /// person: roles and skills, the groups and units a word of the text names, and people the text names in full — groups,
+    /// units and people only for someone who may browse the directory. They stay in the server: people's names of the
+    /// directory never reach a model. A directory without them reads the text by its own words alone.</summary>
+    Task<IReadOnlyList<DirectoryHint>> Names(UserContext who, string text, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<DirectoryHint>>([]);
 }
 
 /// <summary>Compiles a plan into forms and BPMN, deterministically (no AI): actors resolved, fields canonicalised against the

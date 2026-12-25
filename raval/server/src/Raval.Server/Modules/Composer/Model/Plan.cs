@@ -137,6 +137,9 @@ public sealed class PlanActor
     public string? Pick { get; set; }
     /// <summary>sameAs: the earlier step's id.</summary>
     public string? Step { get; set; }
+    /// <summary>What the description says right after these words, when it may be a name («مدیر مالی | حسین موسوی»): only the
+    /// directory reads it, to recognise a person it holds; it never reaches a model.</summary>
+    public string? After { get; set; }
 }
 
 public sealed class PlanEscalation
@@ -249,4 +252,7 @@ public sealed class ComposerAnswer
     public string QuestionId { get; set; } = "";
     /// <summary>An option's value, or the person's own text when the question allows it.</summary>
     public string Value { get; set; } = "";
+    /// <summary>The words the question was about when it was answered (who does the step): when an instruction changes them, the
+    /// answer no longer stands.</summary>
+    public string? About { get; set; }
 }

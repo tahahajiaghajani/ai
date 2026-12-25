@@ -390,6 +390,8 @@ internal sealed partial class CompileRun
         {
             var sim = ComposerText.Similarity(n, known);
             if (sim >= 0.75) return sim;
+            // «شماره حساب صادرکننده» is the organisation's «شماره حساب» of somebody
+            if (known.Contains(' ') && ComposerText.Norm(known) is var head && head.Contains(' ') && ComposerText.Norm(n).StartsWith(head + " ", StringComparison.Ordinal)) return Math.Max(sim, 0.6);
             return SpecificFamilies.Contains(family) && (ComposerText.ContainsWords(n, known) || ComposerText.ContainsWords(known, n)) ? Math.Max(sim, 0.5) : 0;
         }
         var best = catalog.Fields

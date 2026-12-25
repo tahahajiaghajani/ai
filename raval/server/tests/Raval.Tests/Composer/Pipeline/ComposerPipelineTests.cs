@@ -29,6 +29,7 @@ public class ComposerPipelineTests(ComposerTestApp app) : IClassFixture<Composer
     public async Task A_description_becomes_a_ready_composition_one_stage_per_run()
     {
         app.Reset();
+        app.Rules = false;
         var d = await app.Designer();
         var id = await d.Client.Compose(d.Workspace);
         Assert.Equal(("queued", "gather"), await app.Row(id));
@@ -119,6 +120,7 @@ public class ComposerPipelineTests(ComposerTestApp app) : IClassFixture<Composer
     public async Task An_instruction_makes_the_plan_again_from_the_agents_earlier_answers()
     {
         app.Reset();
+        app.Rules = false;
         var d = await app.Designer();
         var id = await d.Client.Compose(d.Workspace);
         await app.Drive(id);
@@ -149,6 +151,7 @@ public class ComposerPipelineTests(ComposerTestApp app) : IClassFixture<Composer
     public async Task Repair_rounds_are_bounded_and_what_is_left_stays_in_the_preview()
     {
         app.Reset();
+        app.Rules = false;
         const string message = "شرط مرحلهٔ «تأیید مدیر مستقیم» فیلد «مبلغ» را می‌خواند که در هیچ فرمی نیست.";
         app.Compiler.Issues = _ => [new ComposerIssue(ComposerIssue.Error, message, "s1", "unknown_field")];
         var d = await app.Designer();
@@ -178,6 +181,7 @@ public class ComposerPipelineTests(ComposerTestApp app) : IClassFixture<Composer
     public async Task A_high_issue_of_the_critic_gets_one_more_round_from_the_agent_it_is_about()
     {
         app.Reset();
+        app.Rules = false;
         var reviews = 0;
         app.Ai.Responder = (r, caller) => caller.Feature == Review
             ? ++reviews == 1
@@ -214,6 +218,7 @@ public class ComposerPipelineTests(ComposerTestApp app) : IClassFixture<Composer
     public async Task Without_a_model_the_composition_is_built_from_the_sentences()
     {
         app.Reset();
+        app.Rules = false;
         app.Ai.Available = false;
         var d = await app.Designer();
         var id = await d.Client.Compose(d.Workspace);
@@ -237,6 +242,7 @@ public class ComposerPipelineTests(ComposerTestApp app) : IClassFixture<Composer
     public async Task A_model_that_goes_away_midway_leaves_the_remaining_stages_to_the_sentences()
     {
         app.Reset();
+        app.Rules = false;
         app.Ai.Responder = (r, caller) => Answers.IsForms(r) ? throw new AiUnavailableException() : Answers.Default(r, caller);
         var d = await app.Designer();
         var id = await d.Client.Compose(d.Workspace);
@@ -256,6 +262,7 @@ public class ComposerPipelineTests(ComposerTestApp app) : IClassFixture<Composer
     public async Task A_busy_queue_waits_with_a_status_line_and_goes_on()
     {
         app.Reset();
+        app.Rules = false;
         var busy = 1;
         app.Ai.Responder = (r, caller) => Answers.IsStructure(r) && busy-- > 0 ? throw new AiBusyException(30) : Answers.Default(r, caller);
         var d = await app.Designer();
@@ -282,6 +289,7 @@ public class ComposerPipelineTests(ComposerTestApp app) : IClassFixture<Composer
     public async Task A_queue_busy_until_the_last_attempt_builds_that_stage_from_the_sentences()
     {
         app.Reset();
+        app.Rules = false;
         app.Ai.Responder = (r, caller) => Answers.IsStructure(r) ? throw new AiBusyException(10) : Answers.Default(r, caller);
         var d = await app.Designer();
         var id = await d.Client.Compose(d.Workspace);
@@ -300,6 +308,7 @@ public class ComposerPipelineTests(ComposerTestApp app) : IClassFixture<Composer
     public async Task An_unusable_answer_falls_back_for_that_stage_only()
     {
         app.Reset();
+        app.Rules = false;
         app.Ai.Responder = (r, caller) => Answers.IsStructure(r) ? "این پاسخ قالب درستی ندارد" : Answers.Default(r, caller);
         var d = await app.Designer();
         var id = await d.Client.Compose(d.Workspace);
@@ -344,6 +353,7 @@ public class ComposerPipelineTests(ComposerTestApp app) : IClassFixture<Composer
     public async Task A_composition_that_failed_resumes_where_it_stopped()
     {
         app.Reset();
+        app.Rules = false;
         app.Compiler.Throw = ApiException.BadRequest("طرح این فرایند ساخته نمی‌شود.", "plan_invalid");
         var d = await app.Designer();
         var id = await d.Client.Compose(d.Workspace);
@@ -450,6 +460,7 @@ public class ComposerPipelineTests(ComposerTestApp app) : IClassFixture<Composer
     public async Task The_setting_off_refuses_new_compositions_and_builds_those_running_without_a_model()
     {
         app.Reset();
+        app.Rules = false;
         var d = await app.Designer();
         var running = await d.Client.Compose(d.Workspace);
         try

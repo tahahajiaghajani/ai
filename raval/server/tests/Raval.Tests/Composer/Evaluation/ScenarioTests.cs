@@ -18,6 +18,7 @@ public class ScenarioTests(BankTestApp app, ITestOutputHelper output) : IClassFi
     {
         var s = Scenario.All().Single(x => x.Name == name);
         app.Reset();
+        app.Rules = false;
         app.Ai.Responder = ScenarioRunner.Recorded(s);
         var (_, who) = await app.BankDesigner();
         var r = await ScenarioRunner.Run(app, s, who);

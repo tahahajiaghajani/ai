@@ -77,7 +77,7 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         var s = await app.Knowledge((c, _) => c.Load(who, B.Workspace));
         Assert.False(s.CanViewDirectory);
         Assert.DoesNotContain(s.Forms, f => f.WorkspaceId == B.Workspace);
-        Assert.Empty(s.Fields.Where(f => f.Label == "کد ملی"));
+        Assert.DoesNotContain(s.Fields, f => f.Label == "کد ملی");
         Assert.DoesNotContain(s.Processes, p => p.Key == "qarz-loan");
         Assert.Empty(s.Decisions);
 

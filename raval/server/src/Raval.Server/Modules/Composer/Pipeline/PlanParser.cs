@@ -949,7 +949,8 @@ public static partial class PlanParser
         }
     }
 
-    private static string CaseTitle(ComposerPlan plan) => string.IsNullOrWhiteSpace(plan.Name) ? "فرم درخواست" : "فرم " + plan.Name.Trim();
+    /// <summary>The case form's title, after the process.</summary>
+    public static string CaseTitle(ComposerPlan plan) => string.IsNullOrWhiteSpace(plan.Name) ? "فرم درخواست" : "فرم " + plan.Name.Trim();
 
     /// <summary>The fields of <paramref name="from"/> that <paramref name="into"/> lacks, each into its section of the same
     /// title (a new section otherwise).</summary>
@@ -999,12 +1000,22 @@ public static partial class PlanParser
         {
             var node = (JsonObject)ComposerJson.ToNode(s)!;
             node.Remove("form");
+            Private(node);
             foreach (var b in node["branches"] as JsonArray ?? [])
                 foreach (var bs in (b?["steps"] as JsonArray ?? []).OfType<JsonObject>()) { bs.Remove("form"); bs.Remove("branches"); }
             steps.Add(Prune(node));
         }
         o["steps"] = steps;
         return o;
+    }
+
+    /// <summary>Takes out what only the directory reads: the words after an actor (<see cref="PlanActor.After"/>).</summary>
+    private static void Private(JsonNode? node)
+    {
+        if (node is JsonArray list) foreach (var x in list) Private(x);
+        if (node is not JsonObject o) return;
+        foreach (var key in new[] { "actor", "to" }) (o[key] as JsonObject)?.Remove("after");
+        foreach (var (_, value) in o.ToList()) Private(value);
     }
 
     /// <summary>The plan's forms as the form agent writes them (§4.2).</summary>
@@ -1039,6 +1050,49 @@ public static partial class PlanParser
             JsonValue v when v.GetValueKind() == JsonValueKind.False => true,
             _ => false,
         };
+    }
+
+    // ================================================================== what the text leaves open
+
+    /// <summary>Most fields the model may propose for the start form.</summary>
+    public const int MaxProposed = 6;
+
+    /// <summary>A name the model proposes for the process: short, and in the text's own words; null otherwise.</summary>
+    public static string? ProposedName(JsonNode? json, string description)
+    {
+        if (json is not JsonObject o || Short(Str(o["name"]), 80)?.Trim(' ', '.', '،', '«', '»') is not { Length: > 2 } name) return null;
+        var words = ComposerText.Words(name).Where(w => w is not ("فرایند" or "روال" or "فرم" or "و" or "به" or "از" or "برای" or "در" or "کار")).ToList();
+        var said = ComposerText.Words(description).ToHashSet(StringComparer.Ordinal);
+        return words.Count is >= 1 and <= 7 && words.Count(w => said.Contains(w) || said.Any(x => x.Length > 3 && w.Length > 3 && (x.StartsWith(w, StringComparison.Ordinal) || w.StartsWith(x, StringComparison.Ordinal)))) * 2 >= words.Count ? name : null;
+    }
+
+    /// <summary>Fields the model proposes for the start form: a few, each new, with a type its label allows and choices where it
+    /// is a choice.</summary>
+    public static List<PlanField> ProposedFields(JsonNode? json, ComposerPlan plan)
+    {
+        var found = new List<PlanField>();
+        foreach (var o in ((json as JsonObject)?["fields"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            if (found.Count >= MaxProposed) break;
+            if (Field(o, []) is not { } f || ComposerText.Words(f.Label).Length is 0 or > 6 || FindField(plan, f.Label) is not null || found.Any(x => SameLabel(x.Label, f.Label))) continue;
+            f.Type = Reading.LabelTypes.Settle(f.Label, f.Type, f.Options.Count);
+            if (f.Type is not ("select" or "radio" or "multiselect" or "checkboxes")) f.Options.Clear();
+            found.Add(new PlanField { Label = f.Label, Type = f.Type, Options = f.Options, Step = "start" });
+        }
+        return found;
+    }
+
+    /// <summary>What whoever starts enters when the text does not say: the proposed fields, none of them required, and
+    /// «شرح درخواست», which is.</summary>
+    public static void StartFields(ComposerPlan plan, List<PlanField> proposed)
+    {
+        var form = plan.Forms.FirstOrDefault(f => f.Role == FormRoles.Case);
+        if (form is null) plan.Forms.Insert(0, form = new PlanForm { Ref = "case", Title = CaseTitle(plan) });
+        var section = form.Sections.FirstOrDefault(s => s.Title == Reading.ReadingForms.StartSection);
+        if (section is null) form.Sections.Insert(0, section = new PlanSection { Title = Reading.ReadingForms.StartSection });
+        foreach (var f in proposed) if (FindField(plan, f.Label) is null) section.Fields.Add(f);
+        const string subject = "شرح درخواست";
+        if (FindField(plan, subject) is null) section.Fields.Add(new PlanField { Label = subject, Type = "textarea", Required = true, Step = "start" });
     }
 
     // ================================================================== review

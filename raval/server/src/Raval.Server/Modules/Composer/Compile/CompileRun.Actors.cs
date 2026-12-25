@@ -54,6 +54,16 @@ internal sealed partial class CompileRun
             s.ActorReported = true;
             return;
         }
+        if (Nameless(actor!) && !_answers.ContainsKey("actor:" + s.Id))
+        {
+            AskWho(s);
+            return;
+        }
+        if (await InUnitOfField(s, actor!) is { } placed)
+        {
+            (s.Assignment, s.ActorDisplay, s.ActorResolved) = (placed.Rule, placed.Display, true);
+            return;
+        }
         var resolution = await Resolve(actor!, s.Id, s);
         s.Assignment = resolution.Rule?.DeepClone() as JsonObject;
         s.ActorDisplay = resolution.Display is { Length: > 0 } d ? d : PersianText.Clean(actor!.Text);
@@ -66,6 +76,58 @@ internal sealed partial class CompileRun
             return;
         }
         if (Rule(s.Assignment) == "sameAs") CheckSameAs(s);
+    }
+
+    /// <summary>The plan has no words for who does it (the description names nobody).</summary>
+    private static bool Nameless(PlanActor a) =>
+        string.IsNullOrWhiteSpace(a.Text) && string.IsNullOrWhiteSpace(a.Name) && string.IsNullOrWhiteSpace(a.Unit) && string.IsNullOrWhiteSpace(a.Step)
+        && ((a.Kind ?? "").Trim() is var k && !new[] { ActorKinds.Initiator, ActorKinds.InitiatorManager, ActorKinds.PreviousManager, ActorKinds.ManagerChain, ActorKinds.UnitManager }.Contains(k, StringComparer.OrdinalIgnoreCase));
+
+    /// <summary>Most people of earlier steps offered for a step nobody was named for.</summary>
+    private const int MaxEarlier = 4;
+
+    /// <summary>«قرارداد امضا می‌شود»: nobody was named. Whoever did a step before it, whoever started or their manager may be picked,
+    /// or somebody named in the person's own words.</summary>
+    private void AskWho(StepInfo s)
+    {
+        s.ActorDisplay = "";
+        s.ActorReported = true;
+        var earlier = s.Before.Where(b => b is { Person: true, ActorResolved: true } && Unconditional(b) && Rule(b.Assignment) is not ("sameAs" or "initiator" or "initiatorManager"))
+            .DistinctBy(b => b.ActorDisplay).TakeLast(MaxEarlier).Reverse()
+            .Select(b => new QuestionOption("step:" + b.Id, b.ActorDisplay ?? b.Name, $"انجام‌دهندهٔ «{b.Name}»"));
+        Ask(new ComposerQuestion
+        {
+            Id = "actor:" + s.Id, Kind = "actor", About = s.Id, AllowText = true, Required = true,
+            Text = $"چه کسی «{s.Name}» را انجام می‌دهد؟ شرح کسی را برای آن نام نبرده است.",
+            Options = [.. earlier, new QuestionOption("initiator", InitiatorText), new QuestionOption("initiatorManager", "مدیر مستقیم آغازکننده")],
+        });
+    }
+
+    /// <summary>
+    /// «مدیر واحد مبدأ»، «کارشناس حقوقی واحد مقصد»: the unit is one the case names in a field («واحد مبدأ», entered before this step), not one of
+    /// the organisation by that name: the engine reads it from the case. Null when the words name no such field.
+    /// </summary>
+    private async Task<(JsonObject Rule, string Display)?> InUnitOfField(StepInfo s, PlanActor actor)
+    {
+        if (_answers.ContainsKey("actor:" + s.Id)) return null;
+        var kind = (actor.Kind ?? "").Trim();
+        var manager = string.Equals(kind, ActorKinds.UnitManager, StringComparison.OrdinalIgnoreCase);
+        if (!manager && !string.Equals(kind, ActorKinds.Role, StringComparison.OrdinalIgnoreCase)) return null;
+        var words = ComposerText.Norm(!string.IsNullOrWhiteSpace(actor.Unit) ? actor.Unit : manager ? actor.Name : null);
+        if (words.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length < 2) return null;
+        var fields = _forms.SelectMany(f => f.Fields).Where(f => f.Type == "orgUnit" && !f.Sensitive
+            && (f.EnteredBy is null || s.Before.Contains(f.EnteredBy)) && (ComposerText.Norm(f.Label) == words || f.Aliases.Any(a => ComposerText.Norm(a) == words))).ToList();
+        if (fields is not [var field]) return null;
+        if (manager)
+            return (new JsonObject { ["rule"] = "unitManager", ["unitFrom"] = "variable", ["unitVariable"] = field.Key }, $"مدیر «{field.Label}» (واحدی که در فرم انتخاب شده)");
+        // the role alone, then in that unit
+        var role = await directory.Resolve(who, new PlanActor { Text = actor.Name ?? actor.Text, Kind = ActorKinds.Role, Name = actor.Name ?? actor.Text },
+            new ResolveContext { StepId = s.Id, Earlier = [.. s.Before.Select(b => b.Ref())], Catalog = catalog }, ct);
+        var id = role.Rule?["roleId"] ?? (role.Rule?["principals"] is JsonArray { Count: 1 } one && one[0] is JsonObject p && p["type"]?.GetValue<string>() == "role" ? p["id"] : null);
+        if (id is null) return null;
+        var name = role.Rule?["roleName"]?.GetValue<string>() ?? (role.Rule?["principals"]?[0]?["name"]?.GetValue<string>()) ?? PersianText.Clean(actor.Name);
+        return (new JsonObject { ["rule"] = "roleInUnit", ["unitFrom"] = "variable", ["unitVariable"] = field.Key, ["roleId"] = id.DeepClone(), ["roleName"] = name },
+            $"سمت {name} در «{field.Label}» (واحدی که در فرم انتخاب شده)");
     }
 
     /// <summary>A sameAs rule must name a person step done before this one on every path: the engine takes whoever did it.</summary>

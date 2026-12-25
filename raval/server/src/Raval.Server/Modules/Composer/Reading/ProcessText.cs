@@ -1,0 +1,952 @@
+using System.Globalization;
+using System.Text;
+using Raval.Core.Persian;
+using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Composer.Compile;
+
+namespace Raval.Modules.Composer.Reading;
+
+/// <summary>A word of the text: how it is read (<see cref="Lexicon.Read"/> over the search form), where it stands, and the
+/// marks between it and the word before.</summary>
+internal sealed record Token(string Word, int Start, int End, string Before, bool InParens, bool Quoted, string? Ending = null)
+{
+    /// <summary>A pronoun ending was taken off it («مدیرش»): it is somebody's.</summary>
+    public bool Owned => Ending is not null;
+    public bool Comma => Before.Contains('،') || Before.Contains(',');
+    public bool Colon => Before.Contains(':') || Before.Contains('：');
+    public bool Opens => Before.Contains('(') || Before.Contains('[');
+    public bool Line => Before.Contains('\n');
+    public bool Dash => Before.AsSpan().IndexOfAny("-–—") >= 0;
+    public bool Bullet => Line && Before.AsSpan().IndexOfAny("-–—•▪●*") >= 0;
+    public bool Number => char.IsAsciiDigit(Word[0]);
+}
+
+/// <summary>
+/// A clause: what one verb says (Persian ends a clause with its verb), or a verbless phrase. A clause that only says when
+/// something happens («اگر مبلغ بیش از ۵۰۰ میلیون ریال باشد») is a condition; the clauses it decides stand under it.
+/// </summary>
+internal sealed class Clause
+{
+    public int Index { get; set; }
+    public int Sentence { get; init; }
+    /// <summary>0: the description; n: the person's n-th later instruction.</summary>
+    public int Part { get; init; }
+    /// <summary>The numbered or titled stage («مرحله ۲: …») it belongs to; 0 before the first one and in running text.</summary>
+    public int Stage { get; init; }
+    /// <summary>The first clause of its stage: the stage's title.</summary>
+    public bool Title { get; init; }
+    /// <summary>A line of a list («- شماره حساب»، «• …»).</summary>
+    public bool Bullet { get; init; }
+    public List<int> At { get; init; } = [];
+    public bool HasVerb { get; init; }
+
+    public bool IsCondition { get; set; }
+    /// <summary>It only says when, not whether («وقتی هر دو تمام شد»).</summary>
+    public bool IsTime { get; set; }
+    /// <summary>«در غیر این صورت …»: what happens when the condition before it does not hold.</summary>
+    public bool Otherwise { get; set; }
+    public Clause? Under { get; set; }
+    /// <summary>The condition may not reach this far («اگر … رئیس تأیید می‌کند و سپس مالی پرداخت می‌کند»).</summary>
+    public bool Loose { get; set; }
+    /// <summary>It holds a comparison itself («برای مبالغ بالای ۵۰۰ میلیون …»).</summary>
+    public bool Inline { get; set; }
+    /// <summary>Said together with the other clauses of its sentence («هم‌زمان …»).</summary>
+    public bool Together { get; set; }
+    /// <summary>What a labelled line gives («مسئول: …» → actor).</summary>
+    public string? Key { get; set; }
+    /// <summary>It names who decides what the condition after it says («رئیسش | اگه اجازه داد»).</summary>
+    public bool Decides { get; set; }
+    /// <summary>The condition says when it does not happen («مگر این‌که …»، «به‌جز آن‌هایی که …»).</summary>
+    public bool Negated { get; set; }
+
+    /// <summary>The clause with only some of its words.</summary>
+    public Clause With(List<int> at) => new()
+    {
+        Index = Index, Sentence = Sentence, Part = Part, Stage = Stage, Title = Title, Bullet = Bullet, At = at, HasVerb = HasVerb, IsCondition = IsCondition, IsTime = IsTime,
+        Otherwise = Otherwise, Under = Under, Loose = Loose, Inline = Inline, Together = Together, Key = Key, Negated = Negated, Decides = Decides,
+    };
+}
+
+/// <summary>A duration the text says, and what it is: a deadline, a wait, or a value that is compared.</summary>
+internal sealed record SaidDuration(string Iso, string Kind, string Scope, int From, int To)
+{
+    public const string Deadline = "deadline", Wait = "wait", Value = "value";
+    /// <summary>step: the clause's own; each: every step; case: the whole case.</summary>
+    public const string Step = "step", Each = "each", Case = "case";
+}
+
+/// <summary>
+/// The description of a process (and the person's later instructions) as words, sentences, stages and clauses — the evidence
+/// a plan is held to (docs/spec/COMPOSER.md §2.1). Reading is by rules, the same every time: the text is never rewritten and
+/// nothing is guessed about what it does not say.
+/// </summary>
+internal sealed class ProcessText
+{
+    public string Source { get; }
+    public IReadOnlyList<Token> Tokens { get; }
+    public IReadOnlyList<Clause> Clauses { get; }
+    /// <summary>Every number said, in figures or words; one said in tomans also in rials.</summary>
+    public IReadOnlySet<decimal> Numbers { get; }
+    public IReadOnlyList<SaidDuration> Durations { get; }
+    /// <summary>It is written in numbered or titled stages.</summary>
+    public bool Structured { get; }
+
+    /// <summary>Where each later instruction starts in <see cref="Source"/>.</summary>
+    private readonly List<int> _parts = [];
+    private readonly int[] _sentence;
+    private readonly int[] _stage;
+    private readonly int[] _clause;
+    /// <summary>Words that open a condition whatever they are («فقط | در صورتی لازم است | که …»).</summary>
+    private readonly HashSet<int> _forced = [];
+    /// <summary>Words a condition starts with before its «اگر» («مبلغ فاکتور اگر …»).</summary>
+    private readonly HashSet<int> _late = [];
+    /// <summary>Stages that say their parts happen together («مرحله دوم: دو کار هم‌زمان»).</summary>
+    private readonly HashSet<int> _parallelParts = [];
+
+    public ProcessText(string description, IReadOnlyList<string>? instructions = null)
+    {
+        var source = new StringBuilder(Expand(description));
+        foreach (var said in instructions ?? [])
+        {
+            if (source.Length > 0) source.Append('\n');
+            _parts.Add(source.Length);
+            source.Append(Expand(said));
+        }
+        Source = source.ToString();
+        Tokens = Tokenize(Source);
+        _clause = new int[Tokens.Count];
+        (_sentence, _stage) = Sentences();
+        Structured = _stage.Length > 0 && _stage.Max() >= 2;
+        Clauses = Split();
+        foreach (var c in Clauses)
+            foreach (var t in c.At) _clause[t] = c.Index;
+        Numbers = ReadNumbers();
+        Durations = ReadDurations();
+    }
+
+    // ================================================================== words
+
+    /// <summary>Latin abbreviations people mix in, in the words the organisation's names use.</summary>
+    private static readonly (string Pattern, string Word)[] Latin =
+        [(@"\bHR\b", "منابع انسانی"), (@"\bIT\b", "فناوری اطلاعات"), (@"\bSLA\b", "مهلت"), (@"\bOK\b", "تأیید"), (@"\be-?mail\b", "ایمیل"), (@"\bSMS\b", "پیامک")];
+
+    /// <summary>Signs of comparison before a number, in words.</summary>
+    private static readonly (string Pattern, string Word)[] Symbols =
+        [(@"\s*(?:>=|≥)\s*(?=[\d۰-۹])", " حداقل "), (@"\s*(?:<=|≤)\s*(?=[\d۰-۹])", " حداکثر "), (@"(?<![-=→>])\s*>\s*(?=[\d۰-۹])", " بیش از "), (@"(?<![-=<])\s*<\s*(?=[\d۰-۹])", " کمتر از ")];
+
+    private static string Expand(string text)
+    {
+        foreach (var (pattern, word) in Latin)
+            if (text.AsSpan().ContainsAnyInRange('A', 'z')) text = System.Text.RegularExpressions.Regex.Replace(text, pattern, word, System.Text.RegularExpressions.RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
+        // «هزینه تمدید > 50 میلیون تومان»
+        if (text.AsSpan().IndexOfAny("<>≥≤") >= 0)
+            foreach (var (pattern, word) in Symbols) text = System.Text.RegularExpressions.Regex.Replace(text, pattern, word, System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromSeconds(1));
+        return text;
+    }
+
+    private static List<Token> Tokenize(string text)
+    {
+        var list = new List<Token>();
+        var before = new StringBuilder();
+        var depth = 0;
+        var quoted = false;
+        var i = 0;
+        while (i < text.Length)
+        {
+            var ch = text[i];
+            if (char.IsLetterOrDigit(ch))
+            {
+                var start = i;
+                if (char.IsDigit(ch))
+                    while (i < text.Length && (char.IsDigit(text[i]) || InsideNumber(text, i))) i++;
+                else
+                    while (i < text.Length && (char.IsLetter(text[i]) || char.GetUnicodeCategory(text[i]) == UnicodeCategory.NonSpacingMark)) i++;
+                var raw = text[start..i];
+                // «ماده ۱ ـ کارمند …»: the stretching mark alone is a dash
+                if (raw.Trim('ـ').Length == 0) { before.Append('–'); continue; }
+                var norm = char.IsDigit(ch) ? "" : ComposerText.Norm(raw);
+                // «رئیس محترم شعبه»
+                if (norm is "محترم" or "گرامی" or "عزیز" or "بزرگوار") continue;
+                // «شماره پرسنلیشو میزنه»: the object marker is in the word
+                if (norm.Length > 3 && Lexicon.WithObject(norm) is { } bare)
+                {
+                    var cut = Math.Max(start + 1, i - (norm.Length - bare.Length));
+                    list.Add(new Token(Lexicon.Read(bare), start, cut, before.ToString(), depth > 0, quoted, norm.Length - bare.Length > 1 ? "ش" : null));
+                    list.Add(new Token("را", cut, i, "", depth > 0, quoted));
+                    before.Clear();
+                    continue;
+                }
+                var (word, ending) = char.IsDigit(ch) ? (PersianText.ToLatinDigits(raw).Replace("٬", "").Replace(",", "").Replace("،", ""), null) : Lexicon.ReadWord(norm);
+                // «گزارش بازدید به همراه برآورد هزینه»
+                if (word is "همراه" or "انضمام" && list.Count > 0 && list[^1].Word == "به" && before.Length == 0) { list[^1] = list[^1] with { Word = "و", End = i }; continue; }
+                if (word.Length > 0)
+                {
+                    list.Add(new Token(word, start, i, before.ToString(), depth > 0, quoted, ending));
+                    before.Clear();
+                }
+                continue;
+            }
+            if (ch is '(' or '[') depth++;
+            else if (ch is ')' or ']') depth = Math.Max(0, depth - 1);
+            // «…» is a name or a message, whatever words it holds
+            else if (ch == '«') quoted = text.IndexOf('»', i) is var close && close > i && close - i < 200;
+            else if (ch == '»') quoted = false;
+            // a half-space or a direction mark is no mark between words
+            if (ch == '\n' || (!char.IsWhiteSpace(ch) && char.GetUnicodeCategory(ch) != UnicodeCategory.Format)) before.Append(ch);
+            i++;
+        }
+        return list;
+    }
+
+    /// <summary>A mark inside a number: a decimal point, or a comma with three digits after it («۱، ۲» is two numbers).</summary>
+    private static bool InsideNumber(string text, int i)
+    {
+        if (i + 1 >= text.Length || !char.IsDigit(text[i + 1]) || !(text[i] is '٬' or ',' or '٫' or '.' or '/' or '،')) return false;
+        if (text[i] is '.' or '٫' or '/') return true;
+        var n = 0;
+        for (var j = i + 1; j < text.Length && char.IsDigit(text[j]); j++) n++;
+        return n == 3;
+    }
+
+    public string Word(int i) => i >= 0 && i < Tokens.Count ? Tokens[i].Word : "";
+
+    /// <summary>Whether the words of <paramref name="phrase"/> start at <paramref name="at"/> (within <paramref name="end"/>).</summary>
+    public bool Is(int at, string[] phrase, int end = int.MaxValue)
+    {
+        if (at < 0 || at + phrase.Length > Math.Min(Tokens.Count, end)) return false;
+        for (var k = 0; k < phrase.Length; k++)
+            if (Tokens[at + k].Word != phrase[k]) return false;
+        return true;
+    }
+
+    /// <summary>The length of the longest phrase that starts at <paramref name="at"/>, 0 for none.</summary>
+    public int Starts(int at, string[][] phrases, int end = int.MaxValue)
+    {
+        foreach (var p in phrases)
+            if (Is(at, p, end)) return p.Length;
+        return 0;
+    }
+
+    /// <summary>The same word, or one with a plural, ezafe or pronoun ending («فرم» ↔ «فرمها»).</summary>
+    public static bool SameWord(string a, string b)
+    {
+        if (a == b || Lexicon.Singular(a) == Lexicon.Singular(b)) return true;
+        var (longer, shorter) = a.Length >= b.Length ? (a, b) : (b, a);
+        if (shorter.Length < 3 || !longer.StartsWith(shorter, StringComparison.Ordinal)) return false;
+        return longer[shorter.Length..] is "ها" or "های" or "هایی" or "ی" or "یی" or "ش" or "اش" or "شان" or "ان" or "ات" or "ه";
+    }
+
+    private static readonly HashSet<string> Endings = Lexicon.Set("ها های هایی ی ای اش شان");
+
+    /// <summary>
+    /// Where the words of a phrase stand one after another (endings written apart — «پرونده‌ها» — may stand between them):
+    /// the first and last word of each place.
+    /// </summary>
+    public List<(int From, int To)> Find(string? phrase)
+    {
+        var words = ComposerText.Words(phrase).Select(Lexicon.Read).Where(w => !Endings.Contains(w)).ToArray();
+        var found = new List<(int, int)>();
+        if (words.Length == 0) return found;
+        for (var i = 0; i < Tokens.Count; i++)
+        {
+            var at = i;
+            var k = 0;
+            while (k < words.Length && at < Tokens.Count)
+            {
+                if (SameWord(Tokens[at].Word, words[k])) { k++; at++; continue; }
+                if (k > 0 && Endings.Contains(Tokens[at].Word)) { at++; continue; }
+                break;
+            }
+            if (k == words.Length) { found.Add((i, at - 1)); i = at - 1; }
+        }
+        return found;
+    }
+
+    public bool Says(string? phrase) => Find(phrase).Count > 0;
+
+    /// <summary>The share (0–1) of a label's telling words that the text, or some of its words, holds.</summary>
+    public double Covers(string? phrase, IEnumerable<int>? within = null)
+    {
+        var words = ComposerText.Words(phrase).Select(Lexicon.Read).Where(w => !Lexicon.Filler.Contains(w)).Distinct().ToList();
+        if (words.Count == 0) return 0;
+        var have = (within is null ? Tokens.Select(t => t.Word) : within.Select(i => Tokens[i].Word)).ToHashSet(StringComparer.Ordinal);
+        return (double)words.Count(w => have.Contains(w) || have.Any(t => SameWord(t, w))) / words.Count;
+    }
+
+    /// <summary>The text from one word to another, as written.</summary>
+    public string Raw(int from, int to) => PersianText.Clean(Source[Tokens[from].Start..Tokens[to].End]);
+
+    public string Raw(IReadOnlyList<int> at) => at.Count == 0 ? "" : Raw(at[0], at[^1]);
+
+    /// <summary>The part of the text a word is in: 0 the description, n the n-th later instruction.</summary>
+    public int PartOf(int token) => _parts.FindLastIndex(start => Tokens[token].Start >= start) + 1;
+
+    public Clause ClauseAt(int token) => Clauses[_clause[token]];
+
+    // ================================================================== sentences and stages
+
+    private static readonly string[][] StageWords = Lexicon.Phrases("مرحله", "گام", "فاز", "قدم", "ماده", "بند", "تبصره", "قسمت");
+    private static readonly HashSet<string> Letters = Lexicon.Set("الف ب پ ت ج د ه و ز");
+    /// <summary>Where each stage's number is («ماده ۳» → its stage), for what refers to it («مشمول ماده ۳ نیستند»).</summary>
+    private readonly Dictionary<(string Word, string Number), int> _stageOf = [];
+    private static readonly HashSet<string> Ordinals =
+        Lexicon.Set("اول دوم سوم چهارم پنجم ششم هفتم هشتم نهم دهم یازدهم دوازدهم یک دو سه چهار پنج شش هفت هشت نه ده نخست اخر پایانی");
+
+    private static bool Ends(string before) => before.AsSpan().IndexOfAny("\n.!?؟؛;•▪●") >= 0;
+
+    /// <summary>The sentence of each word, and its stage: a line that starts with «۱.»، «۲-۱)» or «مرحله ۲:» starts one.</summary>
+    private (int[] Sentence, int[] Stage) Sentences()
+    {
+        var sentence = new int[Tokens.Count];
+        var stage = new int[Tokens.Count];
+        int s = 0, n = 0, together = -1, numbered = -1;
+        for (var i = 0; i < Tokens.Count; i++)
+        {
+            // «۱. اعلام نیاز»: the mark after a stage's number ends nothing
+            var first = i == 0 || (Ends(Tokens[i].Before) && i != numbered);
+            if (i > 0 && first) s++;
+            // the stages are the description's: what is said later speaks of them
+            if (PartOf(i) > 0) { sentence[i] = s; stage[i] = 0; continue; }
+            if (first && Marker(i) is var (length, part) && length > 0)
+            {
+                n++;
+                numbered = i + length;
+                if (!Tokens[i].Number) _stageOf[(Tokens[i].Word, length > 1 ? Tokens[i + length - 1].Word : "")] = n;
+                else if (length == 1) foreach (var called in new[] { "بند", "مورد", "ردیف", "شماره", "مرحله", "گام", "قسمت" }) _stageOf.TryAdd((called, Tokens[i].Word), n);
+                if (part && together >= 0) _parallelParts.Add(n);
+                else
+                {
+                    // «مرحله دوم: دو کار هم‌زمان» and then its parts «۲-۱)»، «۲-۲)»
+                    together = -1;
+                    for (var j = i + length; j < Tokens.Count && (j == i + length || !Ends(Tokens[j].Before)); j++)
+                        if (Starts(j, Lexicon.Together) > 0) together = n;
+                }
+            }
+            // the words of the number itself belong to its line
+            sentence[i] = s;
+            stage[i] = n;
+        }
+        return (sentence, stage);
+    }
+
+    /// <summary>How many words at <paramref name="i"/> number a stage («۱)»، «مرحلهٔ دوم:»), and whether it numbers a part of
+    /// one («۲-۱)»); 0 for none.</summary>
+    private (int Length, bool Part) Marker(int i)
+    {
+        string Next(int j) => j < Tokens.Count ? Tokens[j].Before : "\n";
+        static bool Closes(string before) => before.AsSpan().IndexOfAny(".)-–—:：") >= 0;
+        if (i > 0 && !Tokens[i].Line) return (0, false);
+        var t = Tokens[i];
+        if (t.Number && t.Word.Length <= 2)
+        {
+            if (i + 1 < Tokens.Count && Tokens[i + 1].Number && Tokens[i + 1].Word.Length <= 2 && Next(i + 1) is "-" or "–" or "." && Closes(Next(i + 2))) return (2, true);
+            if (Closes(Next(i + 1))) return (1, false);
+        }
+        // «تبصره: …»
+        if (t.Word == "تبصره" && Closes(Next(i + 1))) return (1, false);
+        if (Starts(i, StageWords) is > 0 and var n && i + n < Tokens.Count && (Tokens[i + n].Number || Ordinals.Contains(Tokens[i + n].Word) || (t.Word is "بند" or "قسمت" && Letters.Contains(Tokens[i + n].Word))))
+            return Closes(Next(i + n + 1)) || Next(i + n + 1).Contains('(') || Next(i + n + 1).Contains('\n') ? (n + 1, false) : (0, false);
+        return (0, false);
+    }
+
+    /// <summary>The stage a reference in the text names («ماده ۳»، «بند ۲»), and how many words it takes.</summary>
+    public (int Stage, int Length)? StageAt(int i)
+    {
+        if (i + 1 >= Tokens.Count || Starts(i, StageWords) == 0 && Word(i) is not ("مورد" or "ردیف" or "شماره")) return null;
+        return _stageOf.TryGetValue((Tokens[i].Word, Tokens[i + 1].Word), out var n) && Tokens[i + 1].Before.Length == 0 ? (n, 2) : null;
+    }
+
+    // ================================================================== clauses
+
+    private List<Clause> Split()
+    {
+        var clauses = new List<Clause>();
+        Clause? block = null;
+        var otherwise = false;
+        var i = 0;
+        while (i < Tokens.Count)
+        {
+            var end = i;
+            while (end < Tokens.Count && _sentence[end] == _sentence[i]) end++;
+            var newStage = i == 0 || _stage[i] != _stage[i - 1];
+            var start = i;
+            if (PartOf(i) > 0)
+            {
+                // «۲. مهلت …»: a numbered list of instructions
+                if (i > 0 && (Tokens[i].Line || PartOf(i) != PartOf(i - 1)) && Marker(i) is { Length: 1 } && Tokens[i].Number) start++;
+                if (PartOf(i) != PartOf(Math.Max(0, i - 1)) || i == 0) { block = null; otherwise = false; }
+            }
+            else if (newStage) { start += Marker(i).Length; block = null; otherwise = false; }
+            // «الف)»، «ب)»: a part of a stage, its own condition ends the one before
+            else if (start + 1 < end && Tokens[start].Line && Tokens[start].Word is "الف" or "ب" or "ج" or "د" or "پ" && Tokens[start + 1].Before.AsSpan().IndexOfAny(")-–.:") >= 0) { start++; block = null; otherwise = false; }
+            var before = clauses.Count;
+            Sentence(start, end, newStage && PartOf(i) == 0, clauses, end < Tokens.Count && Tokens[end].Colon);
+            // a condition that ends with «:» decides the lines after it («اگر مغایر بود:»)
+            var opened = clauses.Count > before && clauses[^1].At.Count > 0 && end < Tokens.Count && Tokens[end].Colon && Tokens[end].Line;
+            if (opened && clauses[^1] is { IsCondition: true } condition && clauses.Skip(before).All(c => c.IsCondition)) { block = condition; otherwise = false; }
+            else if (opened && clauses.Count == before + 1 && clauses[^1] is { Otherwise: true, HasVerb: false }) { block = null; otherwise = true; clauses.RemoveAt(clauses.Count - 1); }
+            else
+                foreach (var c in clauses.Skip(before))
+                {
+                    if (block is not null && !c.IsCondition) c.Under ??= block;
+                    if (otherwise && !c.IsCondition && c.Under is null) c.Otherwise = true;
+                }
+            i = end;
+        }
+        for (var c = 0; c < clauses.Count; c++) clauses[c].Index = c;
+        return clauses;
+    }
+
+    /// <summary>The clauses of a sentence, its conditions, and what stands under each.</summary>
+    private void Sentence(int from, int end, bool title, List<Clause> all, bool opensLines)
+    {
+        if (from >= end)
+        {
+            return;
+        }
+        var sentence = _sentence[from];
+        var stage = _stage[from];
+        Clause New(IEnumerable<int> at, bool verb) => new()
+        {
+            Sentence = sentence, Part = PartOf(from), Stage = stage, At = [.. at], HasVerb = verb, Title = title && stage > 0, Bullet = Tokens[from].Bullet,
+            Together = _parallelParts.Contains(stage),
+        };
+
+        // a labelled line: «مسئول: رئیس شعبه»; «فرم:» with its fields on the lines after it
+        if (KeyOf(from, end, opensLines) is { } key)
+        {
+            var value = Enumerable.Range(key.Next, end - key.Next).ToList();
+            var labelled = New(value, value.Any(j => EndsClause(j, end)));
+            labelled.Key = key.Kind;
+            if (key.Kind == "when") labelled.IsCondition = true;
+            all.Add(labelled);
+            return;
+        }
+
+        // «برای حساب‌های راکد این کار را می‌کنیم: متصدی شعبه …»: what is before a colon only introduces what comes after
+        for (var j = from + 1; j < end; j++)
+            if (Tokens[j].Colon && !Tokens[j].InParens && Enumerable.Range(j, end - j).Any(k => EndsClause(k, end)) && (Enumerable.Range(from, j - from).Any(k => EndsClause(k, j)) || Opening(from, j) is ("if", _)))
+            {
+                if (Enters(from, j) && Listed(j, end))
+                {
+                    all.Add(New(Enumerable.Range(from, end - from), true));
+                    return;
+                }
+                var first = all.Count;
+                Sentence(from, j, title, all, false);
+                var said = all.Count;
+                Sentence(j, end, false, all, false);
+                // «اگر پذیرایی لازم است: کارپردازان …»: what is before the colon decides what is after it
+                if (all.Count > said && all.Skip(first).Take(said - first).All(c => c.IsCondition) && said > first)
+                    foreach (var c in all.Skip(said)) { if (!c.IsCondition) c.Under ??= all[said - 1]; }
+                // «دو کار هم‌زمان پیش می‌رود: …، و …»
+                if (all.Skip(first).Take(said - first).Any(c => c.Together)) foreach (var c in all.Skip(said)) c.Together = true;
+                return;
+            }
+
+        // by verbs
+        var pieces = new List<Clause>();
+        var start = from;
+        for (var j = from; j < end; j++)
+        {
+            if (!EndsClause(j, end)) continue;
+            var stop = j + 1;
+            // what follows the verb in parentheses, after a colon or «یعنی» is still this clause's («ثبت می‌کند: شماره چک، مبلغ»)
+            if (stop < end && (Tokens[stop].Opens || Tokens[stop].Colon || Tokens[stop].Word is "یعنی" or "شامل" || (Tokens[stop].Word == "با" && Word(stop + 1) is "این" or "اطلاعات")))
+            {
+                var last = stop;
+                if (Tokens[stop].Opens) while (last < end && Tokens[last].InParens) last++;
+                else last = end;
+                if (!Enumerable.Range(stop, last - stop).Any(k => EndsClause(k, end))) stop = last;
+            }
+            pieces.Add(New(Enumerable.Range(start, stop - start), true));
+            start = stop;
+            j = stop - 1;
+        }
+        if (start < end)
+        {
+            // «میذاره تو سیستم»، «بیاد شعبه»: a place said after the verb is still the clause's
+            var tail = Enumerable.Range(start, end - start).ToList();
+            if (pieces.Count > 0 && tail.Count <= 3 && !Tokens[start].Comma && Tokens[start].Before.Length == 0 && Word(start) is not ("و" or "ولی" or "اما" or "سپس" or "بعد" or "یا")) pieces[^1] = New(pieces[^1].At.Concat(tail), true);
+            else pieces.Add(New(tail, false));
+        }
+        // «کد کارت را میزنه | تو سیستم و یه پیام …»: the place still belongs to the verb before it
+        for (var p = 1; p < pieces.Count; p++)
+            if (pieces[p].At is { Count: > 4 } led && Word(led[0]) == "در" && Tokens[led[0]].Before.Length == 0 && Word(led[1]) is "سیستم" or "سامانه" or "پرونده" or "فرم" or "دفتر" or "کارتابل" && Word(led[2]) == "و")
+            {
+                pieces[p - 1] = New(pieces[p - 1].At.Concat(led.Take(2)), true);
+                pieces[p] = New(led.Skip(2), pieces[p].HasVerb);
+            }
+        // «این کار را کسی انجام می‌دهد که عضو میز خدمت است»
+        for (var p = 0; p + 1 < pieces.Count; p++)
+            if (pieces[p].At.Any(i => Word(i) is "کسی" or "شخصی" or "فردی") && !pieces[p].At.Any(i => Word(i) == "که") && Word(pieces[p + 1].At[0]) == "که" && pieces[p + 1].At.Count <= 9) { pieces[p] = New(pieces[p].At.Concat(pieces[p + 1].At), true); pieces.RemoveAt(p + 1); }
+        // «فرمی پر می‌کند که شماره کلید، … در آن است»
+        for (var p = 0; p + 1 < pieces.Count; p++)
+            if (pieces[p].At.Any(i => Word(i) is "فرمی" or "فرم") && pieces[p + 1].At is { Count: > 2 } held && Word(held[0]) == "که" && held.Any(i => Tokens[i].Comma)) { pieces[p] = New(pieces[p].At.Concat(held), true); pieces.RemoveAt(p + 1); }
+        for (var p = 0; p < pieces.Count; p++)
+            if (Gap(pieces[p]) is { } gap) { pieces.Insert(p + 1, New(pieces[p].At.Skip(gap), true)); pieces[p] = New(pieces[p].At.Take(gap), true); p++; }
+
+        // «این نامه فقط در صورتی لازم است که …»: the condition of what was said before
+        for (var p = 0; p + 1 < pieces.Count; p++)
+            if (OnlyWhen(pieces[p]) is { } cut && Word(pieces[p + 1].At[0]) == "که" && pieces[p + 1].At.Count > 1)
+            {
+                var about = pieces[p].At.Take(cut).ToList();
+                var opening = pieces[p].At.Skip(cut).Take(1);
+                _forced.Add(pieces[p].At[cut]);
+                pieces[p + 1] = New(opening.Concat(pieces[p + 1].At), true);
+                // («نامهٔ فک رهن فقط وقتی لازم است که …» of a later instruction names the step)
+                if (about.Count <= 4 && !about.Any(i => Lexicon.Work.Contains(Word(i)) || Lexicon.Jobs.Contains(Word(i))) && (PartOf(from) == 0 || about.Count == 0)) pieces.RemoveAt(p);
+                else pieces[p] = New(about, true);
+            }
+
+        // «همان مدیری که تأیید کرده بود گزارش را …»، «قبل از این‌که پیمانکار معرفی شود، …»: a relative clause goes with the one
+        // after it, once
+        var whole = new List<Clause>();
+        for (var p = 0; p < pieces.Count; p++)
+        {
+            if (p + 1 < pieces.Count && (Relative(pieces[p]) || EventOf(pieces[p])) && pieces[p + 1].HasVerb) { whole.Add(New(pieces[p].At.Concat(pieces[p + 1].At), true)); p++; }
+            else whole.Add(pieces[p]);
+        }
+
+        var result = Conditions(whole, end, New);
+        // «بالای ۲۰ میلیون تومن باشه مدیر مالی هم باید تأیید کنه»: a condition without «اگر»
+        for (var r = 0; r + 1 < result.Count; r++)
+            if (result[r] is { HasVerb: true, IsCondition: false, IsTime: false, Under: null } c && Word(c.At[^1]) is "باشد" or "باشه" or "بود" or "شد" or "شود" or "بشه" or "باشند" && Compares(c) && c.At.Count <= 14) c.IsCondition = true;
+        Under(result, all, from, end, stage, sentence);
+        all.AddRange(result.Where(c => c.At.Count > 0));
+    }
+
+    /// <summary>A list of short items: commas between them, none a sentence of its own.</summary>
+    private bool Listed(int from, int end)
+    {
+        var items = new List<int>();
+        var start = from;
+        for (var k = from + 1; k <= end; k++)
+            if (k == end || (Tokens[k].Comma && !Tokens[k].InParens)) { items.Add(Enumerable.Range(start, k - start).Count(x => !Tokens[x].InParens)); start = k; }
+        return items.Count >= 2 && items.All(n => n <= 8) && !Enumerable.Range(from, end - from).Any(k => Lexicon.Continuous.Contains(Word(k)));
+    }
+
+    /// <summary>The words up to a colon end with a verb that enters («این‌ها را بنویسد:», «ثبت می‌کند:»).</summary>
+    private bool Enters(int from, int colon) =>
+        Enumerable.Range(Math.Max(from, colon - 3), Math.Min(3, colon - from)).Any(k => Lexicon.Enter.Contains(Word(k)) || Word(k) is "بزنه" or "میزنه" or "بگوید" or "بگه");
+
+    private static readonly string[][] OnlyIf = Lexicon.Phrases("فقط در صورتی", "تنها در صورتی", "فقط وقتی", "تنها وقتی", "فقط زمانی", "تنها زمانی", "فقط برای وقتی", "تنها برای وقتی", "فقط در حالتی", "فقط برای زمانی", "فقط هنگامی", "در صورتی", "وقتی", "زمانی");
+
+    /// <summary>Where «فقط در صورتی … است» starts in a clause that goes on with «که …»; null when it does not say so.</summary>
+    private int? OnlyWhen(Clause c)
+    {
+        if (!c.HasVerb || Word(c.At[^1]) is not ("است" or "هست" or "شود" or "گردد" or "دارد" or "میشود" or "میشه")) return null;
+        for (var k = 0; k < c.At.Count; k++)
+            if (Starts(c.At[k], OnlyIf) is > 0 and var n && k + n < c.At.Count && Word(c.At[k + n]) != "که" && c.At.Count - k - n <= 3) return k;
+        return null;
+    }
+
+    /// <summary>«قبل از این‌که پیمانکار معرفی شود»: a clause that only places the next one.</summary>
+    private bool EventOf(Clause c)
+    {
+        var k = 0;
+        while (k < c.At.Count && Starts(c.At[k], Lexicon.Leads) is > 0 and var lead) k += lead;
+        if (k >= c.At.Count || Math.Max(Starts(c.At[k], Lexicon.BeforeThat), Starts(c.At[k], Lexicon.AfterThat)) is not (> 0 and var n) || k + n >= c.At.Count) return false;
+        return Word(c.At[k + n]) is "اینکه" or "انکه" || (Word(c.At[k + n]) is "این" or "ان" && k + n + 1 < c.At.Count && Word(c.At[k + n + 1]) == "که");
+    }
+
+    private static readonly string[][] PassingApproval = Lexicon.Phrases("پس از تایید", "بعد از تایید", "پس از موافقت", "پس از تصویب", "با تایید", "پس از اخذ تایید");
+
+    /// <summary>«درخواست توسط … ثبت و پس از تأیید … به … ارجاع می‌شود»: the first verb is left out, and someone else follows.
+    /// Where the second clause starts, or null.</summary>
+    private int? Gap(Clause c)
+    {
+        if (!c.HasVerb) return null;
+        for (var k = 2; k + 3 < c.At.Count; k++)
+        {
+            if (!Lexicon.Work.Contains(Word(c.At[k])) || Word(c.At[k + 1]) != "و" || Tokens[c.At[k]].InParens || Tokens[c.At[k]].Quoted) continue;
+            var rest = c.At.Skip(k + 2).ToList();
+            if (rest.Any(i => Word(i) == "توسط" || Starts(i, PassingApproval) > 0)) return k + 1;
+        }
+        return null;
+    }
+
+    /// <summary>Takes the conditions out of the clauses that hold them.</summary>
+    private List<Clause> Conditions(List<Clause> pieces, int end, Func<IEnumerable<int>, bool, Clause> make)
+    {
+        var result = new List<Clause>();
+        List<int>? pending = null;
+        foreach (var piece in pieces)
+        {
+            var at = pending is null ? piece.At : [.. pending, .. piece.At];
+            var verb = piece.HasVerb;
+            pending = null;
+            var open = -1;
+            for (var k = 0; k < at.Count && open < 0; k++) if (Opening(at[k], end) is not null) open = k;
+            if (open < 0) { result.Add(make(at, verb)); continue; }
+            var (kind, length) = Opening(at[open], end)!.Value;
+            var lead = at.Take(open).ToList();
+            // «… و اگر رد کرد …»: what is before «و» is a clause of its own, verb or not
+            if (lead.Count > 1 && Word(lead[^1]) is "و" or "ولی" or "اما" && !OnlyLeads(lead)) { result.Add(make(lead.SkipLast(1), false)); lead = []; }
+            var bare = OnlyLeads(lead);
+            var rest = at.Skip(open + length).ToList();
+            if (kind == "else")
+            {
+                var main = make((bare ? [] : lead).Concat(rest), verb);
+                if (main.At.Count == 0) main = make(at.Skip(open).Take(length), false);
+                main.Otherwise = true;
+                result.Add(main);
+                continue;
+            }
+            if (kind == "case")
+            {
+                // «در صورت تأیید، اداره مالی …»: the condition ends at the comma, else after its noun
+                var cut = Noun(rest);
+                var when = make(at.Skip(open).Take(length + cut), false);
+                when.IsCondition = true;
+                var after = rest.Skip(cut).ToList();
+                result.Add(when);
+                // in the middle («مدیر بالاتر در صورت نیاز تأیید می‌کند») or after what it decides
+                var main = (bare ? [] : lead).Concat(after).ToList();
+                if (main.Count == 0) continue;
+                var said = make(main, verb && after.Count > 0);
+                if (after.Count == 0) { said.Under = when; result.Insert(result.Count - 1, said); }
+                else result.Add(said);
+                continue;
+            }
+            // «مبلغ فاکتور اگر ده میلیون تومان یا بیشتر بود …»: what is compared comes first
+            if (kind == "if" && lead.Count is >= 1 and <= 5 && Lexicon.IsData([.. lead.SkipWhile(i => Starts(i, Lexicon.Leads) > 0).Select(i => Word(i))]) && !lead.Any(i => Word(i) is "را" or "به")
+                && at.Skip(open + length).Take(9).Any(i => Tokens[i].Number || IsNumberWord(Word(i)))) { open = 0; lead = []; bare = true; _late.Add(at[0]); }
+            // «اگر …»: the clause up to its verb is the condition; words before it belong to what it decides
+            var condition = make(at.Skip(open), verb);
+            condition.Negated = kind == "unless";
+            if (kind == "when" || (kind != "unless" && IsTimeOnly(condition, open < at.Count ? at[open] : at[0]))) condition.IsTime = true;
+            else condition.IsCondition = true;
+            // «رئیسش اگه اجازه داد …»، «کارشناس حقوقی اگه ایراد گرفت …»: whoever is before «اگر» decides that
+            if (!bare && kind == "if" && lead.Count <= 6 && Outcome(condition) && !lead.Any(i => Word(i) is "را" or "به"))
+            {
+                var decides = make(lead, false);
+                decides.Decides = true;
+                result.Add(decides);
+                result.Add(condition);
+                continue;
+            }
+            result.Add(condition);
+            if (!bare) pending = lead;
+        }
+        if (pending is not null)
+        {
+            // «رئیس شعبه تأیید می‌کند، اگر مبلغ …»: said before its condition
+            var said = make(pending, false);
+            var condition = result.FindLastIndex(c => c.IsCondition || c.IsTime);
+            if (result[condition].IsCondition) said.Under = result[condition];
+            result.Insert(condition, said);
+        }
+        return result;
+    }
+
+    /// <summary>A short condition on what somebody decides or finds («اجازه داد»، «رد کرد»، «ایراد گرفت»).</summary>
+    private bool Outcome(Clause c) => c.At.Count <= 6 && c.At.Any(i => Lexicon.Approve.Contains(Word(i)) || Lexicon.Refusal.Contains(Word(i)) || Lexicon.Findings.Contains(Word(i))) && !c.At.Any(i => Tokens[i].Number);
+
+    /// <summary>How many words the noun after «در صورت» takes: up to the comma, else the noun and what goes with it.</summary>
+    private int Noun(List<int> rest)
+    {
+        for (var k = 1; k < rest.Count && k <= 8; k++)
+            if (Tokens[rest[k]].Comma) return k;
+        var cut = Math.Min(1, rest.Count);
+        if (rest.Count > 1 && Word(rest[0]) is "عدم" or "وجود" or "بروز" or "داشتن" or "مشاهده") cut = 2;
+        while (cut < rest.Count && Word(rest[cut]) is "نهایی" or "اولیه" or "شدن" or "بودن" or "نبودن" or "درخواست" or "مدارک" or "ان" or "در" or "نقص") cut++;
+        return cut;
+    }
+
+    private void Under(List<Clause> result, List<Clause> all, int from, int end, int stage, int sentence)
+    {
+        Clause? current = null;
+        var decided = false;
+        var other = false;
+        var together = Enumerable.Range(from, end - from).Any(j => Starts(j, Lexicon.Together, end) > 0);
+        for (var r = 0; r < result.Count; r++)
+        {
+            var c = result[r];
+            c.Together |= together;
+            if (c.IsTime) continue;
+            if (c.IsCondition) { current = c; decided = false; other = false; continue; }
+            if (c.Otherwise) other = true;
+            if (c.Under is not null || c.Otherwise) { decided = true; continue; }
+            if (other && current is null) { c.Otherwise = true; continue; }
+            if (current is not null)
+            {
+                // «اگر … باشد و … نداشته باشد رئیس …»: a second condition joined to the first
+                if (!decided && c.HasVerb && (r + 1 >= result.Count || !result[r + 1].IsCondition) && Joined(c) && (r + 1 < result.Count || result.Take(r).Any(x => !x.IsCondition && !x.IsTime) || all.Count > 0)) { c.IsCondition = true; c.Under = current; continue; }
+                c.Under = current;
+                c.Loose = decided && Resumes(c);
+                decided = true;
+            }
+            c.Inline = Compares(c);
+        }
+        if (current is null || decided) return;
+        // a condition nothing follows decides what was said before it: in its sentence, else in its stage
+        var before = result.TakeWhile(c => c != current).LastOrDefault(c => !c.IsCondition && !c.IsTime);
+        if (before is null && !result.Any(c => !c.IsCondition && !c.IsTime))
+            before = all.LastOrDefault(c => !c.IsCondition && !c.IsTime && c.Key is null && !c.Bullet && c.Stage == stage && c.Part == PartOf(from) && (stage > 0 || c.Sentence == sentence - 1));
+        if (before is not null) before.Under ??= current;
+    }
+
+    /// <summary>«مسئول: …»: the kind of a labelled line and where its value starts.</summary>
+    private (string Kind, int Next)? KeyOf(int from, int end, bool opensLines)
+    {
+        foreach (var (kind, phrases) in Lexicon.Keys)
+            foreach (var w in phrases)
+            {
+                if (!Is(from, w, end)) continue;
+                // «موضوع: …» names the process only on top
+                if (kind == "name" && _stage[from] > 0) continue;
+                var next = from + w.Length;
+                if (next == end) { if (opensLines) return (kind, next); continue; }
+                if (Tokens[next].Colon || Tokens[next].Before.Contains('=')) return (kind, next);
+                // «فرم جداگانه «صورت‌جلسه مصاحبه» با این فیلدها: …»
+                if (kind == "fields" && Tokens[from].Line && Enumerable.Range(next, Math.Min(end - next, 9)).FirstOrDefault(j => Tokens[j].Colon, -1) is > 0 and var colon
+                    && !Enumerable.Range(from, colon - from).Any(j => EndsClause(j, end))) return (kind, colon);
+            }
+        return null;
+    }
+
+    /// <summary>The verb of a clause ends at this word.</summary>
+    private bool EndsClause(int i, int end)
+    {
+        var w = Tokens[i].Word;
+        if (Tokens[i].Quoted) return false;
+        // «نتیجهٔ احراز (احراز شد، احراز نشد)»: what is in parentheses says nothing of its own
+        if (Tokens[i].InParens && Enumerable.Range(Math.Max(0, i - 40), Math.Min(40, i)).LastOrDefault(j => _sentence[j] == _sentence[i] && !Tokens[j].InParens, -1) >= 0) return false;
+        // «جنبهٔ حقوقی دارد یا نه را ثبت می‌کند»: a question inside the clause; «نگاه می‌کنه چک برگشتی داره یا نه»: it ends with «نه»
+        if (Word(i + 1) == "یا" && Word(i + 2) is "نه" or "خیر") return false;
+        // (… and «… است یا نه ثبت می‌کند» goes on to its verb)
+        if (w is "نه" or "خیر" && Word(i - 1) == "یا" && i > 1 && (Lexicon.Finite.Contains(Word(i - 2)) || Lexicon.JoinedVerb(Word(i - 2))))
+            return i + 1 >= end || Word(i + 1) is not ("را" or "،") && !Tokens[i + 1].Comma && !(Lexicon.Work.Contains(Word(i + 1)) && (Lexicon.Continuous.Contains(Word(i + 2)) || Lexicon.Finite.Contains(Word(i + 2)) || Lexicon.JoinedVerb(Word(i + 2))));
+        // «برود برای تأیید مدیر امور شعب»، «برگردد دست خود کارمند»: where it goes is still said
+        if (Lexicon.Leads2.Contains(w) && i + 1 < end && Tokens[i + 1].Before.Length == 0 && Word(i + 1) is "به" or "برای" or "دست" or "نزد" or "پیش" or "سمت" or "سراغ") return false;
+        // «موضوع به اداره بازرسی اطلاع داده شده و رسیدگی خاتمه می‌یابد»، «مدارک را با اصل تطبیق داده و مانده را درج می‌کند»
+        if (Lexicon.Done.Contains(w) && i + 2 < end && (Word(i + 1) == "و" || Tokens[i + 1].Comma) && Participle(i, end)) return true;
+        // «میره اداره بازرسی»: where it goes comes after the spoken verb
+        if (Lexicon.Goes.Contains(w)) return i + 1 >= end || Tokens[i + 1].Before.Length > 0 || Word(i + 1) is "و" or "تا" or "که";
+        if (i > 0 && Lexicon.Continuous.Contains(Tokens[i - 1].Word) && _sentence[i] == _sentence[i - 1] && Tokens[i].Before.Length == 0)
+            return (!Lexicon.Modal.Contains(w) || Lexicon.Wants.Contains(w))
+                && !(i > 1 && i + 1 < end && w is "باشد" or "باشند" && Lexicon.Duty.Contains(Tokens[i - 2].Word));
+        // «… میخواد، بعد …»: nothing follows it that it could be the modal of
+        if (Lexicon.JoinedVerb(w)) return !(w.StartsWith("می", StringComparison.Ordinal) || w.StartsWith("نمی", StringComparison.Ordinal)) || w[(w[0] == 'ن' ? 3 : 2)..] is var stem && (!Lexicon.Modal.Contains(stem) || Lexicon.Wants.Contains(stem)) || i + 1 >= end || Tokens[i + 1].Comma;
+        if (!Lexicon.Finite.Contains(w)) return false;
+        // «موظف است گزارش را ثبت نماید»، «سه روز فرصت دارد که تأیید کند»: the real verb comes after
+        if (i > 0 && i + 1 < end && Lexicon.Duty.Contains(Tokens[i - 1].Word) && (w is "است" or "هست" or "هستند" or "نیست" or "نیستند" || (w is "دارد" or "دارند" or "داره" or "دارن" && Word(i + 1) is "که" or "تا"))) return false;
+        // «تاریخ رفت»: a past verb right after such a noun is its name, not what happened
+        if (i > 0 && Lexicon.NounVerbs.Contains(w) && Tokens[i].Before.Length == 0 && Lexicon.Data.Contains(Tokens[i - 1].Word)) return false;
+        // «… و رسید تحویل را»: such a verb with a word right after it is a noun
+        if (w == "رسید" && i > 0 && Word(i - 1) is "و" or "تصویر" or "شماره" && i + 1 < end && Tokens[i + 1].Before.Length == 0 && Word(i + 1) is not ("و" or "که" or "تا" or "یا")) return false;
+        // «قرار شد به ستاد فرستاده شود»: what was decided follows
+        if (i > 0 && Word(i - 1) == "قرار" && i + 2 < end && !Tokens[i + 1].Comma) return false;
+        // «داده شده است»: the last of a run of verbs ends it; «ایراد داشت برگردد …» are two
+        return i + 1 >= end || !(Lexicon.Finite.Contains(Tokens[i + 1].Word) && Tokens[i + 1].Before.Length == 0) || (w is not ("شده" or "کرده") && Word(i + 1) is "برگردد" or "برگردند" or "بازگردد" or "برگرده" or "برمیگرده" or "برمیگردد");
+    }
+
+    /// <summary>A participle that is this clause's verb («… را تطبیق داده و …»), not a word about a noun («اقدام انجام‌شده و تاریخ»)
+    /// nor of a clause about who does something («همان کسی که … بررسی نموده»).</summary>
+    private bool Participle(int i, int end)
+    {
+        var from = i;
+        while (from > 0 && _sentence[from - 1] == _sentence[i] && !(Lexicon.Finite.Contains(Word(from - 1)) && Tokens[from].Before.Length + (Word(from) is "و" ? 1 : 0) > 0)) from--;
+        var said = Enumerable.Range(from, i - from).ToList();
+        if (said.Any(j => Word(j) == "که") || said.Count < 3) return false;
+        // the clause goes on to a verb of its own
+        if (!Enumerable.Range(i + 2, Math.Max(0, end - i - 2)).Any(j => Lexicon.Continuous.Contains(Word(j)) || Lexicon.Finite.Contains(Word(j)) || Lexicon.JoinedVerb(Word(j)))) return false;
+        if (Word(i) == "شده") return Word(i - 1) is "داده" or "رسانده" or "فرستاده" or "گذاشته" or "سپرده" or "گرفته";
+        return said.Any(j => Word(j) == "را") && (i == 0 || Lexicon.Work.Contains(Word(i - 1)) || Word(i - 1) is "تطبیق" or "انجام" or "قرار") && Word(i) is "داده" or "کرده" or "نموده" or "گرفته";
+    }
+
+    /// <summary>«همان کسی که … بود»، «کارشناسی که خبر را ثبت کرده بود»: a clause about who does the next.</summary>
+    private bool Relative(Clause c)
+    {
+        for (var k = 0; k < c.At.Count; k++)
+        {
+            if (Opening(c.At[k], int.MaxValue) is not null) return false;
+            if (k == 0 || Word(c.At[k]) != "که") continue;
+            // «بعد میره روابط عمومی که متن نهایی را بنویسن»: what it goes there for
+            if (c.At.Take(k).Any(i => Lexicon.Goes.Contains(Word(i)) || Lexicon.Leads2.Contains(Word(i)))) return false;
+            if (c.At.Count - k > 3 && Lexicon.Done.Contains(Word(c.At[^2])) && Lexicon.Finite.Contains(Word(c.At[^1])) && Word(c.At[^1]) is not ("بود" or "بودند" or "است" or "باشد" or "باشند" or "شد" or "شود" or "شده")) return false;
+            if (Word(c.At[k - 1]) is "این" or "ان" or "کند" or "کنه" or "صورتی" || Tokens[c.At[k]].Before.Length > 0) return false;
+            // «همان کسی که برآورد کرده تغییر را اجرا می‌کند»: the relative clause ended before, and this is whole
+            return !Enumerable.Range(k + 1, Math.Max(0, c.At.Count - k - 3)).Any(j => IsVerb(Word(c.At[j])) && !Enumerable.Range(j + 1, c.At.Count - j - 1).All(x => IsVerb(Word(c.At[x]))));
+        }
+        return false;
+    }
+
+    private static bool IsVerb(string w) =>
+        Lexicon.Done.Contains(w) || Lexicon.Goes.Contains(w) || Lexicon.Finite.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w);
+
+    /// <summary>A condition opens at this word: «if» with a clause of its own, «case» with a noun, «else».</summary>
+    private (string Kind, int Length)? Opening(int i, int end)
+    {
+        if (_forced.Contains(i)) return ("if", 1);
+        if (Starts(i, Lexicon.Else, end) is > 0 and var e) return ("else", e);
+        if (Starts(i, Lexicon.Unless, end) is > 0 and var u && !(Word(i) == "غیر" && Word(i + 1) != "از")) return ("unless", u);
+        if (Starts(i, Lexicon.Whenever, end) is > 0 and var ever) return ("when", ever);
+        if (Starts(i, Lexicon.If, end) is > 0 and var f) return ("if", f);
+        // «به شرط تأیید مدیر مالی» needs his approval first: what it says is an order, not a condition
+        if (Starts(i, Lexicon.InCase, end) is > 0 and var c && i + c < Tokens.Count && !Lexicon.NotCase.Contains(Tokens[i + c].Word)
+            && !(Starts(i, Lexicon.Given, end) > 0 && Lexicon.Approve.Contains(Tokens[i + c].Word))) return ("case", c);
+        return null;
+    }
+
+    /// <summary>«وقتی هر دو تمام شد»: when, not whether.</summary>
+    private bool IsTimeOnly(Clause c, int at) =>
+        Starts(Word(at) is "فقط" or "تنها" ? at + 1 : at, Lexicon.When) > 0 && !Compares(c) && !c.At.Any(i => Lexicon.Negative.Contains(Tokens[i].Word))
+        && (c.At.Any(i => Lexicon.Finished.Contains(Tokens[i].Word)) || !(Word(c.At[^1]) is "است" or "باشد" or "بود" or "باشه" or "هست" or "دارد" or "داشت"));
+
+    /// <summary>Only words a clause may start with («و»، «سپس»، «در نهایت»).</summary>
+    public bool OnlyLeads(IReadOnlyList<int> at)
+    {
+        var k = 0;
+        while (k < at.Count)
+        {
+            var run = k;
+            while (run + 1 < at.Count && at[run + 1] == at[run] + 1) run++;
+            var n = Starts(at[k], Lexicon.Leads, at[run] + 1);
+            if (n == 0) return false;
+            k += n;
+        }
+        return true;
+    }
+
+    /// <summary>A second condition joined to the first with «و/یا»: a verb without «می» or «باید».</summary>
+    private bool Joined(Clause c) =>
+        c.At.Count > 1 && Word(c.At[0]) is "و" or "یا" && c.At.Count <= 4 && c.At.Any(i => Lexicon.Refusal.Contains(Tokens[i].Word) || Lexicon.Findings.Contains(Tokens[i].Word)) && !c.At.Any(i => Lexicon.Continuous.Contains(Tokens[i].Word) || Tokens[i].Word == "باید")
+        || c.At.Count > 1 && Word(c.At[0]) is "و" or "یا" && !c.At.Any(i => Lexicon.Continuous.Contains(Tokens[i].Word) || Tokens[i].Word == "باید" || Lexicon.JoinedVerb(Tokens[i].Word))
+        && Word(c.At[^1]) is "باشد" or "نباشد" or "بود" or "نبود" or "باشند" or "نشد" or "نشود" or "داشت" or "نداشت" or "دارد" or "ندارد" or "باشه" or "نباشه" or "بگذرد" or "بگذره";
+
+    /// <summary>«… و سپس»، «در پایان»: the text goes on, maybe past the condition.</summary>
+    private bool Resumes(Clause c) => c.At.Take(4).Any(i => Tokens[i].Word is "سپس" or "بعد" or "پایان" or "نهایت" or "انتها" or "ادامه" or "پس" or "نهایتا");
+
+    /// <summary>A comparison with a number that is no deadline, without a condition word.</summary>
+    private bool Compares(Clause c)
+    {
+        if (c.At.Any(i => Tokens[i].Word is "نباید")) return false;
+        // «خبرهایی که جنبهٔ حقوقی دارند را خانم کریمی هم تأیید می‌کند»: only those
+        if (c.At.Take(5).ToList().FindIndex(i => Word(i) == "که") is > 0 and var that && (Word(c.At[that - 1]) is "هایی" or "ی" || Word(c.At[that - 1]).EndsWith("هایی", StringComparison.Ordinal)) && !Lexicon.Jobs.Contains(Word(c.At[0])) && c.At.Any(i => Word(i) == "را")) return true;
+        for (var k = 0; k < c.At.Count; k++)
+        {
+            var n = Math.Max(Starts(c.At[k], Lexicon.More), Starts(c.At[k], Lexicon.Less));
+            if (n > 0 && c.At.Skip(k + n).Take(3).Any(i => Tokens[i].Number || IsNumberWord(Tokens[i].Word))) return true;
+            // «تا پنجاه میلیون تومان را مدیر مالی …»، «و بالاتر از آن را کمیته …»
+            if (k <= 2 && ((n > 0 && k + n < c.At.Count && Word(c.At[k + n]) is "ان" or "این") || (Word(c.At[k]) == "تا" && k + 1 < c.At.Count && (Tokens[c.At[k + 1]].Number || IsNumberWord(Word(c.At[k + 1])))))
+                && c.At.Skip(k + 1).Take(7).Any(i => Word(i) == "را")) return true;
+        }
+        return false;
+    }
+
+    // ================================================================== numbers and durations
+
+    private static readonly HashSet<string> NotNumbers = Lexicon.Set("ریال تومان روز ماه سال هفته ساعت دقیقه نفر بار مورد قسط عدد درصد مبلغ معادل و نه");
+
+    private static bool IsNumberWord(string w) => !NotNumbers.Contains(w) && PersianAmount.TryParse(w, out _);
+
+    private HashSet<decimal> ReadNumbers()
+    {
+        var found = new HashSet<decimal>();
+        for (var i = 0; i < Tokens.Count; i++)
+        {
+            if (!Tokens[i].Number && !IsNumberWord(Tokens[i].Word)) continue;
+            PersianAmount.Result? best = null;
+            var last = i;
+            for (var j = i; j < Tokens.Count && j < i + 10 && _sentence[j] == _sentence[i]; j++)
+            {
+                if (j > i && Tokens[j].Comma) break;
+                if (!PersianAmount.TryParse(string.Join(' ', Enumerable.Range(i, j - i + 1).Select(x => Tokens[x].Word)), out var r)) break;
+                best = r;
+                last = j;
+            }
+            if (best is not { } b) continue;
+            found.Add(b.Value);
+            if (b.Toman) found.Add(b.Value * 10);
+            i = last;
+        }
+        return found;
+    }
+
+    /// <summary>A number of a plan is one the text says: as it is, or as rials for tomans (and the other way).</summary>
+    public bool SaysNumber(decimal v) => Numbers.Contains(v) || Numbers.Contains(v * 10) || Numbers.Contains(v / 10);
+
+    private List<SaidDuration> ReadDurations()
+    {
+        var found = new List<SaidDuration>();
+        for (var i = 0; i < Tokens.Count; i++)
+        {
+            if (!Lexicon.Units.Contains(Tokens[i].Word)) continue;
+            // the number right before the unit («۲ روز»، «یک هفته»، «چهل و هشت ساعت»)
+            var from = i;
+            while (from > 0 && from > i - 5 && _sentence[from - 1] == _sentence[i] && Tokens[from].Before.Length == 0
+                   // («موضوع بند ۵ دو روز کاری»: the first is another number)
+                   && !(Tokens[from - 1].Number && from < i && (Tokens[from].Number || Tokens[from].Word is not ("هزار" or "میلیون" or "میلیارد" or "و")))
+                   && (Tokens[from - 1].Number || IsNumberWord(Tokens[from - 1].Word) || (Tokens[from - 1].Word == "و" && from > 1 && IsNumberWord(Tokens[from - 2].Word)))) from--;
+            if (from == i || !PersianAmount.TryParse(string.Join(' ', Enumerable.Range(from, i - from).Select(x => Tokens[x].Word)), out var n) || n.Value <= 0) continue;
+            if (Iso(n.Value, Tokens[i].Word) is not { } iso) continue;
+            var to = i;
+            while (to + 1 < Tokens.Count && Tokens[to + 1].Before.Length == 0 && Tokens[to + 1].Word is "کاری" or "اداری" or "ی") to++;
+            var (kind, scope) = Kind(from, to);
+            found.Add(new SaidDuration(iso, kind, scope, from, to));
+        }
+        return found;
+    }
+
+    private static string? Iso(decimal n, string unit)
+    {
+        var whole = n == Math.Floor(n) ? (int)n : -1;
+        if (unit.StartsWith("روز", StringComparison.Ordinal)) return whole > 0 ? $"P{whole}D" : null;
+        if (unit.StartsWith("هفته", StringComparison.Ordinal)) return whole > 0 ? $"P{whole}W" : null;
+        if (unit.StartsWith("ماه", StringComparison.Ordinal)) return whole > 0 ? $"P{whole}M" : null;
+        if (unit.StartsWith("سال", StringComparison.Ordinal)) return whole > 0 ? $"P{whole}Y" : null;
+        if (unit.StartsWith("ساعت", StringComparison.Ordinal)) return whole > 0 ? $"PT{whole}H" : $"PT{(int)(n * 60)}M";
+        return unit.StartsWith("دقیقه", StringComparison.Ordinal) && whole > 0 ? $"PT{whole}M" : null;
+    }
+
+    private static readonly string[][] Deadlines = Lexicon.Phrases("ظرف", "حداکثر", "مهلت", "طی", "در مدت", "فرصت", "تا", "در عرض", "کمتر از", "در کمتر از", "موعد", "وقت", "نباید", "در");
+    private static readonly string[][] Waits = Lexicon.Phrases("صبر", "منتظر", "انتظار", "پس از گذشت", "بعد از گذشت", "پس از", "بعد از", "مکث", "توقف", "گذشت", "بگذرد", "بعد", "پس از ان");
+    private static readonly string[][] EachStep = Lexicon.Phrases("هر مرحله", "هر یک از مراحل", "هر کدام از مراحل", "همه مراحل", "همه ی مراحل", "تمام مراحل", "تمامی مراحل", "کلیه مراحل", "هر گام", "هر نفر", "هر کس", "هر کار", "هر کدام", "هر یک", "هریک");
+    private static readonly string[][] WholeCase = Lexicon.Phrases("کل فرایند", "کل فراینده", "کل پرونده", "کل درخواست", "کل کار", "کل مراحل", "در مجموع", "مجموعا", "از ابتدا تا انتها", "کل مدت", "سرجمع", "از زمان ثبت تا پایان", "از ثبت تا پایان", "از اغاز تا پایان", "از ابتدا تا پایان", "از شروع تا پایان", "از لحظه ثبت تا پایان", "از اول تا اخر", "از اول تا اخرش", "از ثبت تا", "از زمان ثبت تا", "از اغاز تا", "از شروع تا", "از ابتدا تا", "از لحظه ثبت تا", "سرتاسر", "کل این کار", "کل این فرایند", "کل این روال", "سر جمع", "همه کارها", "همه فرایند", "تمام فرایند", "کل روال");
+
+    private (string Kind, string Scope) Kind(int from, int to)
+    {
+        var clause = Clauses[_clause[from]];
+        var s = _sentence[from];
+        bool Near(string[][] words, int before, int after)
+        {
+            for (var j = Math.Max(0, from - before); j < from; j++)
+                if (_sentence[j] == s && Starts(j, words, from) is > 0 and var n && j + n + (before - 1) >= from) return true;
+            for (var j = to + 1; j <= Math.Min(Tokens.Count - 1, to + after); j++)
+                if (_sentence[j] == s && Starts(j, words) > 0) return true;
+            return false;
+        }
+        bool InSentence(string[][] words)
+        {
+            for (var j = 0; j < Tokens.Count; j++)
+                if (_sentence[j] == s && Starts(j, words) > 0) return true;
+            return false;
+        }
+        var scope = InSentence(WholeCase) ? SaidDuration.Case : InSentence(EachStep) ? SaidDuration.Each : SaidDuration.Step;
+        if (clause.Key == "due") return (SaidDuration.Deadline, scope);
+        if (clause.Key == "escalation") return (SaidDuration.Wait, scope);
+        // «این کار بیشتر از سه روز کاری طول نکشد»، «بیشتر از … وقت نبرد»
+        if (Near(Lexicon.More, 3, 0) && Enumerable.Range(to + 1, Math.Max(0, Math.Min(Tokens.Count, to + 6) - to - 1)).Any(j => _sentence[j] == s && Lexicon.Negative.Contains(Tokens[j].Word) || Tokens[j].Word is "نمی" or "نبرد")
+            && Enumerable.Range(to + 1, Math.Max(0, Math.Min(Tokens.Count, to + 5) - to - 1)).Any(j => Tokens[j].Word is "طول" or "وقت" or "زمان" or "مهلت")) return (SaidDuration.Deadline, scope);
+        // «نباید بیش از ۲۰ روز کاری طول بکشد»
+        if (InSentence(Lexicon.Phrases("نباید")) && (Near(Lexicon.More, 3, 0) || Near(Lexicon.Phrases("تجاوز", "بیشتر", "فراتر"), 3, 3))) return (SaidDuration.Deadline, scope);
+        if (Near(Lexicon.More, 3, 0) || Near(Lexicon.AtLeast, 2, 2)) return (SaidDuration.Value, scope);
+        if (clause.IsCondition) return (Near(Waits, 3, 5) ? SaidDuration.Wait : SaidDuration.Value, scope);
+        // «سی روز پس از …»، «۳ روز بعد»، «پس از ۱۰ روز»
+        if (Near(Waits, 3, 2) && !Near(Lexicon.Phrases("حداکثر", "ظرف", "مهلت"), 3, 0)) return (SaidDuration.Wait, scope);
+        if (Near(Deadlines, 3, 2)) return (SaidDuration.Deadline, scope);
+        // «(۲ روز کاری)» after a step: working time is a deadline
+        if (Tokens[to].Word is "کاری" or "اداری" || Tokens[from].InParens) return (SaidDuration.Deadline, scope);
+        return (SaidDuration.Value, scope);
+    }
+
+    /// <summary>The same length of time, however written («P7D» and «P1W», «PT48H» and «P2D»).</summary>
+    public static bool SameTime(string? a, string? b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
+        if (string.Equals(a.Trim(), b.Trim(), StringComparison.OrdinalIgnoreCase)) return true;
+        return IsoDuration.TryParse(a, out var x) && IsoDuration.TryParse(b, out var y) && !x.IsZero && x.Approximate == y.Approximate;
+    }
+}

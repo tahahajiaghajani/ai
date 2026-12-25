@@ -125,6 +125,18 @@ public sealed class ComposerState
     /// repair it (no model, or no repair round left): done once per run of the pipeline.</summary>
     public bool GapsFilled { get; set; }
 
+    /// <summary>The plan is the one the rules read from the person's words (<c>Reading.ComposerReader</c>), with its forms: no
+    /// agent made it, and a new instruction is read with the description again.</summary>
+    public bool FromText { get; set; }
+    /// <summary>The description says nothing about what whoever starts enters: the forms stage proposes something.</summary>
+    public bool NoStartFields { get; set; }
+    /// <summary>The model was asked about the description and the rules' plan fitted it better: it is not asked again for later
+    /// instructions the rules can follow.</summary>
+    public bool Weighed { get; set; }
+    /// <summary>The ids of the steps by where the text says them: they stay when an instruction adds or removes others, so
+    /// the answers keep belonging to them.</summary>
+    public Dictionary<string, string> StepIds { get; set; } = [];
+
     /// <summary>The model cannot be used any more in this run of the pipeline (unavailable, or the setting turned off): the
     /// remaining stages use the sentences of the description and skip repair and review.</summary>
     public bool NoAi { get; set; }

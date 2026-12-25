@@ -166,16 +166,17 @@ public sealed class ComposerService(Db db, ComposerStore store, JobQueue queue, 
         var ws = await Workspace(who, row.WorkspaceId, ct);
 
         // the latest answer of each question; an empty one takes the earlier answer back
+        var state = row.ReadState();
+        var steps = PlanParser.Flatten(state.Plan?.Steps ?? []).GroupBy(x => x.Id, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
         var answers = row.ReadAnswers();
         foreach (var a in given)
         {
             var qid = a.QuestionId!.Trim();
             var value = (a.Value ?? "").Trim();
             answers.RemoveAll(x => x.QuestionId == qid);
-            if (value.Length > 0) answers.Add(new ComposerAnswer { QuestionId = qid, Value = value });
+            if (value.Length > 0) answers.Add(new ComposerAnswer { QuestionId = qid, Value = value, About = ComposerPipeline.Asked(qid, steps) });
         }
 
-        var state = row.ReadState();
         string stage;
         if (instruction is not null)
         {
