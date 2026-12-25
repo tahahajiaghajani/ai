@@ -153,7 +153,10 @@ public sealed class AiSettings : IValidatedSettings
 /// allow-list of tuning options. The bundled runtime must stay on 127.0.0.1 behind its random API key and keep the
 /// model, alias, context and slots Raval planned; options that bind other addresses, add keys, read, write or fetch
 /// files or reach other hosts would run with the service account's rights (--host, --api-key, --path, --log-file,
-/// -mu, -hf, --rpc, --chat-template-file …) and are refused on save and dropped at launch.
+/// -mu, -hf, --rpc, --chat-template-file …) and are refused on save and dropped at launch. So are options the bundled
+/// build (packaging/deps.json) no longer knows, which would stop it at start for every role (--mlock and --no-mmap are
+/// its -lm/--load-mode now; --defrag-thold and --attention are gone): the list is the build's, checked against its
+/// --help.
 /// </summary>
 public static class LlamaServerArgs
 {
@@ -161,7 +164,7 @@ public static class LlamaServerArgs
     private static readonly Dictionary<string, bool> Allowed = Build(
         flags:
         [
-            "--jinja", "--no-jinja", "--mlock", "--no-mmap", "-cb", "--cont-batching", "-nocb", "--no-cont-batching", "--metrics",
+            "--jinja", "--no-jinja", "-cb", "--cont-batching", "-nocb", "--no-cont-batching", "--metrics",
             "--slots", "--no-slots", "--no-webui", "--swa-full", "-kvu", "--kv-unified", "-nkvo", "--no-kv-offload", "-cmoe", "--cpu-moe",
             "--context-shift", "--no-context-shift", "--no-warmup", "--check-tensors", "--no-op-offload", "-sp", "--special", "--ignore-eos",
         ],
@@ -171,7 +174,7 @@ public static class LlamaServerArgs
             "-ctk", "--cache-type-k", "-ctv", "--cache-type-v", "-b", "--batch-size", "-ub", "--ubatch-size", "-t", "--threads",
             "-tb", "--threads-batch", "-ngl", "--gpu-layers", "--n-gpu-layers", "-sm", "--split-mode", "-ts", "--tensor-split",
             "-mg", "--main-gpu", "-dev", "--device", "-ot", "--override-tensor", "-ncmoe", "--n-cpu-moe", "--numa", "--prio", "--poll",
-            "-C", "--cpu-mask", "-Cr", "--cpu-range", "--cpu-strict", "-dt", "--defrag-thold", "-cram", "--cache-ram", "--cache-reuse",
+            "-C", "--cpu-mask", "-Cr", "--cpu-range", "--cpu-strict", "-cram", "--cache-ram", "--cache-reuse", "-lm", "--load-mode",
             "-sps", "--slot-prompt-similarity", "--keep", "-to", "--timeout", "--threads-http",
             // sampling defaults
             "--temp", "--top-k", "--top-p", "--min-p", "--top-nsigma", "--typical", "--xtc-probability", "--xtc-threshold",
@@ -182,10 +185,12 @@ public static class LlamaServerArgs
             "--reasoning-format", "--reasoning-budget", "--chat-template", "--chat-template-kwargs",
             // rope and pooling
             "--rope-scaling", "--rope-scale", "--rope-freq-base", "--rope-freq-scale", "--yarn-orig-ctx", "--yarn-ext-factor",
-            "--yarn-attn-factor", "--yarn-beta-slow", "--yarn-beta-fast", "--pooling", "--attention",
+            "--yarn-attn-factor", "--yarn-beta-slow", "--yarn-beta-fast", "--pooling",
         ]);
 
-    /// <summary>Flash attention takes on|off|auto in current builds and nothing in older ones.</summary>
+    /// <summary>Flash attention takes a value, in lower case (on|off|auto …): without one the bundled build reads the
+    /// next argument as its value and stops. Saving one without a value is refused; one stored so (older builds took
+    /// none, meaning on) is passed as «on».</summary>
     private static readonly HashSet<string> FlashAttention = new(["-fa", "--flash-attn"], StringComparer.Ordinal);
     private static readonly HashSet<string> FlashAttentionValues = new(["on", "off", "auto", "true", "false", "1", "0", "enabled", "disabled"], StringComparer.OrdinalIgnoreCase);
 
@@ -227,7 +232,7 @@ public static class LlamaServerArgs
             var next = i + 1 < list.Count ? list[i + 1] : null;
             if (FlashAttention.Contains(name))
             {
-                allowed.Add((arg, next is not null && FlashAttentionValues.Contains(next) ? list[++i] : null));
+                allowed.Add((arg, next is not null && FlashAttentionValues.Contains(next) ? list[++i].ToLowerInvariant() : "on"));
                 continue;
             }
             if (!Allowed.TryGetValue(name, out var takesValue))
@@ -251,7 +256,7 @@ public static class LlamaServerArgs
         ["-ctk", "--cache-type-k"], ["-ctv", "--cache-type-v"], ["-b", "--batch-size"], ["-ub", "--ubatch-size"], ["-t", "--threads"],
         ["-tb", "--threads-batch"], ["-ngl", "--gpu-layers", "--n-gpu-layers"], ["-sm", "--split-mode"], ["-ts", "--tensor-split"],
         ["-mg", "--main-gpu"], ["-dev", "--device"], ["-ot", "--override-tensor"], ["-ncmoe", "--n-cpu-moe"], ["-C", "--cpu-mask"],
-        ["-Cr", "--cpu-range"], ["-dt", "--defrag-thold"], ["-cram", "--cache-ram"], ["-sps", "--slot-prompt-similarity"], ["-to", "--timeout"],
+        ["-Cr", "--cpu-range"], ["-lm", "--load-mode"], ["-cram", "--cache-ram"], ["-sps", "--slot-prompt-similarity"], ["-to", "--timeout"],
         ["-s", "--seed"], ["-n", "--n-predict", "--predict"],
     ];
 
@@ -305,14 +310,23 @@ public static class LlamaServerArgs
         return merged.ToJsonString();
     }
 
-    /// <summary>Arguments outside the allow-list as validation errors (field → Persian message); empty when all are allowed.</summary>
+    /// <summary>Arguments outside the allow-list, and a flash attention without its value, as validation errors (field →
+    /// Persian messages); empty when all are allowed.</summary>
     public static Dictionary<string, string[]> Errors(IEnumerable<string?>? args, string field)
     {
-        var (_, rejected) = Split(args);
-        return rejected.Count == 0 ? [] : new Dictionary<string, string[]>
-        {
-            [field] = [$"این آرگومان‌ها برای llama-server مجاز نیست: {string.Join(" ", rejected)} — نشانی، درگاه، کلید، مسیر مدل و گزینه‌هایی که فایل یا میزبان دیگری را به کار می‌گیرند را خود روال تعیین می‌کند."],
-        };
+        var list = (args ?? []).Select(a => a?.Trim() ?? "").Where(a => a.Length > 0).ToList();
+        var (_, rejected) = Split(list);
+        var messages = new List<string>();
+        if (rejected.Count > 0)
+            messages.Add($"این آرگومان‌ها برای llama-server مجاز نیست: {string.Join(" ", rejected)} — نشانی، درگاه، کلید، مسیر مدل و گزینه‌هایی که فایل یا میزبان دیگری را به کار می‌گیرند را خود روال تعیین می‌کند، "
+                + "و گزینه‌ای که llama.cpp همراه روال نمی‌شناسد آن را از کار می‌اندازد (به جای ‎--mlock‎ و ‎--no-mmap‎ گزینهٔ ‎-lm‎ با mlock، mmap+mlock یا none را به کار ببرید).");
+        for (var i = 0; i < list.Count; i++)
+            if (FlashAttention.Contains(Canonical(list[i])) && (i + 1 >= list.Count || !FlashAttentionValues.Contains(list[i + 1])))
+            {
+                messages.Add($"‎{list[i]}‎ مقدار می‌خواهد: on، off یا auto (مثلاً «‎{list[i]} on‎»).");
+                break;
+            }
+        return messages.Count == 0 ? [] : new Dictionary<string, string[]> { [field] = [.. messages] };
     }
 
     /// <summary>Refuses arguments outside the allow-list (settings and model entries, on save).</summary>

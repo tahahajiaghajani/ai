@@ -532,7 +532,11 @@ Implements `IAiGateway` (register with `services.AddSingleton<IAiGateway, …>()
   settings' `extraArgs` (allow-listed, `LlamaServerArgs`) go after the planner's: an option they name, however spelt
   (short or long name, a switch or its «no-» form), replaces the planner's, and each option goes once — the last given,
   the settings' after the model's (`LlamaServerArgs.Once`); tensor overrides (`-ot`) and `--chat-template-kwargs`, which
-  llama-server adds up, go once with all of their values.
+  llama-server adds up, go once with all of their values. The allow-list is the bundled build's (`packaging/deps.json`,
+  checked against its `--help`): an option it no longer knows would stop every role at start, so it is refused on save
+  and dropped at launch with a warning (`--mlock`, `--no-mmap` — its `-lm`/`--load-mode` now —, `--defrag-thold`,
+  `--attention`); flash attention (`-fa`) is saved only with its value (on, off, auto), and one stored without goes as
+  `-fa on`.
 - **Scheduler (the heart):** priority classes Interactive > Standard > Background > Bulk (`AiPriority`) with
   aging; weighted fair share between people inside a class (deficit round-robin); at least one slot reserved
   for Interactive; per-user concurrency (default 2) and daily token quota; queue limit with `AiBusyException`

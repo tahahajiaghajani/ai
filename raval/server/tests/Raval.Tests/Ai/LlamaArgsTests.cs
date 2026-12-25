@@ -13,10 +13,72 @@ public class LlamaArgsTests
     [Fact]
     public void TuningOptionsPass()
     {
-        string[] args = ["--jinja", "-fa", "on", "--reasoning-budget", "-1", "-ctk", "q8_0", "--temp", "0.6", "-ot", "exps=CPU", "--mlock", "--no-mmap", "-fa"];
+        string[] args = ["--jinja", "-fa", "on", "--reasoning-budget", "-1", "-ctk", "q8_0", "--temp", "0.6", "-ot", "exps=CPU", "-lm", "mmap+mlock", "--load-mode", "none"];
         var (allowed, rejected) = LlamaServerArgs.Split(args);
         Assert.Equal(args, allowed);
         Assert.Empty(rejected);
+        Assert.Empty(LlamaServerArgs.Errors(args, "extraArgs"));
+    }
+
+    /// <summary>Options the bundled llama.cpp build (packaging/deps.json) no longer knows stop llama-server at start
+    /// («invalid argument»), and the settings' arguments go to every role: refused on save, dropped at launch.</summary>
+    [Theory]
+    [InlineData("--mlock", null)]
+    [InlineData("--no-mmap", null)]
+    [InlineData("-dt", "0.1")]
+    [InlineData("--defrag-thold", "0.1")]
+    [InlineData("--attention", "causal")]
+    public void OptionsTheBundledBuildDoesNotKnowAreRefused(string option, string? value)
+    {
+        string[] args = value is null ? ["--jinja", option] : ["--jinja", option, value];
+        var (allowed, rejected) = LlamaServerArgs.Split(args);
+        Assert.Equal(["--jinja"], allowed);
+        Assert.Equal(value is null ? [option] : [option, value], rejected);
+        var refused = Assert.Throws<ApiException>(() => LlamaServerArgs.Validate(args, "extraArgs"));
+        Assert.Contains(option, Assert.Single(refused.Errors!["extraArgs"]));
+    }
+
+    /// <summary>
+    /// Flash attention takes a value in the bundled build, in lower case: without one it reads the next argument as its
+    /// value and stops (or, last, finds none). Saving it without one is refused; one stored so — older builds took none,
+    /// meaning on — goes as «on», and a value in capitals in lower case.
+    /// </summary>
+    [Fact]
+    public void FlashAttentionGoesWithItsValue()
+    {
+        foreach (var bare in new[] { new[] { "-fa" }, ["--jinja", "--flash-attn"], ["--flash-attn", "--temp", "0.5"], ["--flash_attn", "yes"] })
+        {
+            var refused = Assert.Throws<ApiException>(() => LlamaServerArgs.Validate(bare, "extraArgs"));
+            Assert.Contains(refused.Errors!["extraArgs"], m => m.Contains("on، off یا auto"));
+        }
+        LlamaServerArgs.Validate(["-fa", "on"], "extraArgs");
+        LlamaServerArgs.Validate(["--flash-attn", "AUTO", "--jinja"], "extraArgs");
+
+        Assert.Equal(["-fa", "on"], LlamaServerArgs.Split(["-fa"]).Allowed);
+        Assert.Equal(["-fa", "on", "--jinja"], LlamaServerArgs.Split(["-fa", "--jinja"]).Allowed);
+        Assert.Equal(["--flash-attn", "auto"], LlamaServerArgs.Split(["--flash-attn", "AUTO"]).Allowed);
+        Assert.Equal(["--flash-attn", "off"], LlamaServerArgs.Split(["--flash-attn", "off"]).Allowed);
+    }
+
+    /// <summary>Settings saved by an earlier version with options the bundled build refuses still start every role: those
+    /// options are dropped (and said so), a bare flash attention goes with «on».</summary>
+    [Fact]
+    public void ArgumentsStoredEarlierStillStartTheRuntime()
+    {
+        var profile = HardwareProfile.From(new HardwareInfo("test", "host", 8, 4, true, false, 16_384, 12_000, 500_000, []),
+            new RavalOptions { Resources = { Profile = "medium" } });
+        var model = new ModelEntry
+        {
+            Name = "chat-q4", File = "chat.gguf", Role = ModelRoles.Chat, Size = 2_000L * 1024 * 1024, Layers = 28, TrainCtx = 32768,
+            KvBytesPerToken = 28L * 2 * 256 * 2, Args = ["--mlock", "-dt", "0.1"],
+        };
+        var plan = LaunchPlanner.Plan(new PlanInput(ModelRoles.Chat, model, "/data/models/chat.gguf", profile, [new LlamaBuild("cpu", "/opt/llama/cpu/llama-server", [])],
+            new RuntimeOverrides(ExtraArgs: ["--no-mmap", "--attention", "causal", "--jinja", "-fa"]), 18080, "secret-key", 12_000, 0));
+        Assert.True(plan.Ok, plan.Error);
+        foreach (var gone in new[] { "--mlock", "-dt", "0.1", "--no-mmap", "--attention", "causal" }) Assert.DoesNotContain(gone, plan.Args);
+        Assert.Contains("--jinja", plan.Args);
+        Assert.Equal("on", plan.Args[plan.Args.ToList().IndexOf("-fa") + 1]);
+        Assert.Contains(plan.Warnings, w => w.Contains("--mlock") && w.Contains("--no-mmap"));
     }
 
     [Theory]
