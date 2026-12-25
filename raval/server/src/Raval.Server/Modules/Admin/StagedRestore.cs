@@ -342,6 +342,9 @@ public static partial class StagedRestore
         private bool _created;
         private RestoreSourceInfo? _info;
         private string? _adoptKey;
+        /// <summary>The key Prepare said the stored secrets do not open with (Finish says it again for another key, or for
+        /// a run resumed after the swap, which prepared nothing).</summary>
+        private string? _toldUnreadable;
         private long _foreignRows;
         private (int Files, long Bytes) _blobs;
         private readonly List<string> _warnings = [];
@@ -667,7 +670,7 @@ public static partial class StagedRestore
                 else
                 {
                     log.Warn(SecretsUnreadable(p, keyId));
-                    if (r.Plan != "foreign") _warnings.Add("برخی رمزهای ذخیره‌شده با کلید اصلی باز نمی‌شوند و باید دوباره وارد شوند.");
+                    _toldUnreadable = keyId;
                 }
                 // the escrow given is known to open the key the restored server uses: recorded as tested
                 if (r.Escrow is { } e && keyInUse is not null && MasterKeyEscrow.KeyIdOf(keyInUse) == e.KeyId)
@@ -843,7 +846,12 @@ public static partial class StagedRestore
                     Warn($"the master key was not adopted: {e.Message}", $"کلید اصلی {Fa} در raval.json نوشته نشد؛ آن را با `raval key` یا بازگردانی دوباره با فایل امانی بدهید.");
                 }
             }
-            bool? unreadable = await ProbeLive() is { } p ? p.Opened < p.Samples : null;
+            // the stored secrets with the key now in use: a run resumed after the swap prepared nothing, and an adoption that
+            // failed left the server's own key, so the log says it here when Prepare did not say it of this key
+            var probe = await ProbeLive();
+            bool? unreadable = probe is { } p ? p.Opened < p.Samples : null;
+            var keyNow = MasterKeyEscrow.KeyIdOf(options.Security.MasterKey) ?? "(none)";
+            if (probe is { } q && q.Opened < q.Samples && _toldUnreadable != keyNow) log.Warn(SecretsUnreadable(q, keyNow));
             string? aside = null;
             try
             {

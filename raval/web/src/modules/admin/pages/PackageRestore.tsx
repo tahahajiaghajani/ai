@@ -393,11 +393,16 @@ export function RestoringScreen({ restoring, onBack }: { restoring: Restoring; o
 
 const recent = (at?: string | null) => !!at && Date.now() - new Date(at).getTime() < 7 * 24 * 3600 * 1000;
 
-/** Whether the last restore asks for the stored secrets again: a package of another master key whose database holds
- * secrets the key in use cannot open (the server's `unreadableSecrets`), so not one that holds none (a demo). Not known
- * (null, or a restore by an earlier version) is taken as so. */
-const asksForSecrets = (last: { keyPlan?: string; unreadableSecrets?: boolean | null }) =>
-  last.keyPlan === "foreign" && last.unreadableSecrets !== false;
+const SECRETS_UNREADABLE = "برخی رمزهای ذخیره‌شده با کلید اصلی باز نمی‌شوند و باید دوباره وارد شوند.";
+
+/** What the last restore says of the stored secrets: asked again when the restored database holds secrets the key in use
+ * cannot open (the server's `unreadableSecrets`, asked of the live database also when a restore cut off after the swap is
+ * finished at the next start), whatever the key plan — so not after a package that holds none (a demo). A package of
+ * another master key whose answer is not known (null, or a restore by an earlier version) is taken as so. */
+const secretsNotice = (last: { keyPlan?: string; unreadableSecrets?: boolean | null }) =>
+  last.keyPlan === "foreign"
+    ? last.unreadableSecrets !== false ? "با کلید اصلی دیگری نوشته شده بود: رمزهای ذخیره‌شده را دوباره وارد کنید." : null
+    : last.unreadableSecrets === true ? SECRETS_UNREADABLE : null;
 
 /** The last restore from a file (the server keeps it in <data>/restore/last.json, the database being replaced) and one waiting. */
 export function LastRestore() {
@@ -428,8 +433,9 @@ export function LastRestore() {
           title={<>بازگردانی از فایل «<Ltr>{last.fileName}</Ltr>» در {formatJalali(last.at, true)} انجام شد.</>}
           description={(
             <>
-              {asksForSecrets(last) && <div>با کلید اصلی دیگری نوشته شده بود: رمزهای ذخیره‌شده را دوباره وارد کنید.</div>}
-              {((last.warnings ?? []) as string[]).map((w) => <div key={w}>{w}</div>)}
+              {secretsNotice(last) && <div>{secretsNotice(last)}</div>}
+              {/* earlier versions put the notice among the warnings */}
+              {((last.warnings ?? []) as string[]).filter((w) => w !== SECRETS_UNREADABLE).map((w) => <div key={w}>{w}</div>)}
               {last.before && <div className="muted">پایگاه دادهٔ پیشین: <Ltr>{last.before}</Ltr></div>}
             </>
           )} />

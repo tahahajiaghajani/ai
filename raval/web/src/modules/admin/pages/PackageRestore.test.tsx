@@ -307,6 +307,39 @@ describe("the whole server in one file", () => {
     expect(page.div.textContent).toContain("با کلید اصلی دیگری نوشته شده بود: رمزهای ذخیره‌شده را دوباره وارد کنید.");
     await page.unmount();
   });
+
+  it("asks for the stored secrets again after a restore of this key too, also one finished at the next start", async () => {
+    auth.codes.add("health");
+    const unreadable = "برخی رمزهای ذخیره‌شده با کلید اصلی باز نمی‌شوند و باید دوباره وارد شوند.";
+    const restored = (over: Record<string, unknown>) => () => ({
+      last: { id: ID, ok: true, at: new Date().toISOString(), fileName: FILE, keyPlan: "same", warnings: [], ...over },
+      pending: null,
+    });
+    // a restore cut off after the swap and finished at the next start: its only word on the secrets is unreadableSecrets
+    fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": restored({ unreadableSecrets: true }) });
+    let page = await openOps();
+    await waitFor(() => page.div.textContent!.includes(FILE), "the restore");
+    expect(page.div.textContent).toContain(unreadable);
+    expect(page.div.textContent).not.toContain("با کلید اصلی دیگری");
+    await page.unmount();
+
+    // the outcome of an earlier version, which put it among the warnings: said once
+    fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": restored({ unreadableSecrets: true, warnings: [unreadable] }) });
+    page = await openOps();
+    await waitFor(() => page.div.textContent!.includes(FILE), "the restore");
+    expect(page.div.textContent!.split(unreadable).length).toBe(2);
+    await page.unmount();
+
+    // the secrets open, or none are stored: nothing to ask
+    for (const over of [{ unreadableSecrets: false }, { unreadableSecrets: null }, {}]) {
+      fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": restored(over) });
+      page = await openOps();
+      await waitFor(() => page.div.textContent!.includes(FILE), "the restore");
+      expect(page.div.textContent).toContain("انجام شد");
+      expect(page.div.textContent).not.toContain("رمزهای ذخیره‌شده");
+      await page.unmount();
+    }
+  });
 });
 
 describe("«شروع سریع»", () => {

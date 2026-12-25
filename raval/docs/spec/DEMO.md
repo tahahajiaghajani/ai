@@ -173,7 +173,8 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
    5. Last:
       - audit `system.restored` in the new chain with the requester, file name, sha256, manifest summary, key plan,
         rows set aside and `unreadableSecrets` (whether it holds stored secrets the key in use cannot open, asked once
-        the key is settled; also in the outcome, so the Operations page asks for them again only then — not after a
+        the key is settled — also by a run finished at a later start, which prepared nothing; the log says it then too;
+        also in the outcome, so the Operations page asks for them again only then, whatever the key plan — not after a
         demo, which holds none);
       - write the restore log to `<data>/logs/restore-<stamp>.log`;
       - move the package to `<data>/restore/done/`.
