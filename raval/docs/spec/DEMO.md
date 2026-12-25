@@ -132,7 +132,16 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
       - it uses a TOC list (`pg_restore -l`, filtered, `-L`) that keeps only allowed entry types in Raval's schemas and
         drops `EXTENSION`, `EVENT TRIGGER`, `FOREIGN DATA WRAPPER`, `SERVER`, `USER MAPPING`, `PUBLICATION`,
         `SUBSCRIPTION`, `PROCEDURAL LANGUAGE`, and functions in languages other than sql/plpgsql. Anything unexpected
-        refuses the restore.
+        refuses the restore;
+      - before it, schema `public` (where the extensions are; by default the database owner's, so the application's
+        role's) becomes the superuser's and nobody else may create in it, for good: an operator, function or type the
+        dump's code put there would be found by any session that keeps the default search_path, the superuser's too;
+      - after it, no superuser session opens the database: the catalog is checked (`RestoreToc.CatalogProblems`) as the
+        application's role on a connection that searches only `pg_catalog`, every name cast to text — once after
+        `pg_restore` and once more after the migrations and the clean-up of step 3, which fire the dump's triggers. It
+        refuses what reaches past the database, a schema not Raval's, any operator, operator class or family, cast,
+        collation, conversion, text search object or transform (Raval makes none), and anything in `public` but the
+        extensions'.
 
       A crafted dump must not run code as the superuser.
    2. On success:
@@ -162,8 +171,10 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
 
       With an escrow, the key is adopted as `raval restore --key-file` does.
    5. Last:
-      - audit `system.restored` in the new chain with the requester, file name, sha256, manifest summary, key plan and
-        rows set aside;
+      - audit `system.restored` in the new chain with the requester, file name, sha256, manifest summary, key plan,
+        rows set aside and `unreadableSecrets` (whether it holds stored secrets the key in use cannot open, asked once
+        the key is settled; also in the outcome, so the Operations page asks for them again only then — not after a
+        demo, which holds none);
       - write the restore log to `<data>/logs/restore-<stamp>.log`;
       - move the package to `<data>/restore/done/`.
 
@@ -200,7 +211,9 @@ Tests:
 When demo mode is on:
 
 - `GET /api/auth/demo` (anonymous) lists the active demo accounts with id, display name, title, unit, roles (names),
-  a colour, and the workspace hints the seeder stores in `attributes.demoHint`. When the mode is off it answers 404.
+  a colour, and the workspace hints the seeder stores in `attributes.demoHint`, in the org chart's order: units as its
+  tree shows them, in a unit its manager first and then by name, people without a unit last (so the CEO comes first).
+  When the mode is off it answers 404.
 - `POST /api/auth/demo/signin {userId}` (anonymous, CSRF header, rate-limited as the login is) signs in as that demo
   account.
   - It is the password sign-in without the password: the network policy, the status checks and `MfaPolicy.Demands` all
@@ -212,12 +225,13 @@ When demo mode is on:
 
 On the page:
 
-- The sign-in page gets a section «ورود سریع (نسخهٔ نمایشی)». Its cards are grouped by workspace hint and show the name,
-  title and unit; one click signs in.
-- The header gets a «تغییر کاربر» button with the current person's avatar. It opens a searchable popover of the demo
-  accounts, grouped by hint, with title and unit; one click switches. After a switch the page reloads to `/`, which drops
-  the query cache and the live connection.
-- A thin banner «نسخهٔ نمایشی» shows the notice.
+- The sign-in page gets a section «ورود سریع (نسخهٔ نمایشی)». Its cards, in two columns, list each person once in the
+  server's order and show the name, title, unit and small tags of the workspaces the person shows up in; filter chips
+  («همه» and each workspace hint) narrow them; one click signs in.
+- The header gets a «تغییر کاربر» button with the current person's avatar. It opens a popover of the same list (each
+  person once, with title, unit and workspace tags) with a search box and the same chips; one click switches. After a
+  switch the page reloads to `/`, which drops the query cache and the live connection.
+- A thin banner «نسخهٔ نمایشی» shows the notice (a notice that starts with the title does not repeat it).
 - The health page shows a warning «حالت نمایشی روشن است».
 - The users page shows a tag «نمایشی» on demo accounts.
 
@@ -267,7 +281,7 @@ Forms are realistic, with 8–16 fields each:
 
 ### 4.2 Settings the seeder sets
 
-- `demo.Enabled = true`, with the notice «نسخهٔ نمایشی — همهٔ نام‌ها و داده‌ها ساختگی‌اند».
+- `demo.Enabled = true`, with the notice «همهٔ نام‌ها و داده‌ها ساختگی‌اند.» (the banner prints «نسخهٔ نمایشی» before it).
 - Branding organisation «بانک نمونه», when a branding section exists.
 - No MFA requirement, no password expiry, no network rules.
 - A session lifetime of at least 8 hours.
@@ -555,6 +569,15 @@ Pages:
   sign-in of §3 goes under the card.
 
 Keep AntD components; change no page logic. The page tests must still pass.
+
+**One palette:** pages have no accent colours of their own. A page's inline style takes the theme's tokens
+(`theme.useToken()`: `colorPrimary`, `colorPrimaryBg`, `colorError`, `colorBorderSecondary` …) and a stylesheet AntD's
+CSS variables with the theme's value as fallback (`var(--ant-color-primary, #4263eb)`: the diagrams' highlights in
+`process.css` — done, current and failed steps in the success, primary and error colours —, the records page's board,
+calendar and timeline in `views.css`). `app/palette.test.ts` refuses the first look's accents (`#1f4e8c` and its tints)
+and AntD's default blue anywhere in `web/src`, and checks every fallback against the theme. Colours people choose
+(board columns, workflow statuses), the charts' series, the infographics' themes and file-type icons are data, not
+accents.
 
 **Permissions:** make them findable everywhere.
 

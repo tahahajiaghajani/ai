@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Alert, Badge, Button, Empty, Popconfirm, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message } from "antd";
+import { Alert, Badge, Button, Empty, Popconfirm, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message, theme } from "antd";
 import { DeleteOutlined, EditOutlined, HistoryOutlined, PlusOutlined, WarningOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
@@ -30,6 +30,7 @@ export function WorkspaceAutomation({ ws }: { ws: Workspace }) {
 }
 
 function RuleList({ ws, rules, loading, error, onLog }: { ws: Workspace; rules: RuleSummary[]; loading: boolean; error: unknown; onLog: (id: string) => void }) {
+  const { token } = theme.useToken();
   const nav = useNavigate();
   const qc = useQueryClient();
   const designer = ws.permissions.includes("manage_lists");
@@ -119,7 +120,7 @@ function RuleList({ ws, rules, loading, error, onLog }: { ws: Workspace; rules: 
             render: (_, r) => (
               <Space>
                 {r.stats ? <Badge count={countText(r.stats.failures ?? 0, 999)} color={(r.stats.failures ?? 0) > 0 ? "red" : "green"} /> : <span className="muted">—</span>}
-                {r.lastError && <Tooltip title={`${r.lastError} (${formatJalali(r.lastErrorAt ?? r.updatedAt, true)})`}><WarningOutlined style={{ color: "#d97706" }} /></Tooltip>}
+                {r.lastError && <Tooltip title={`${r.lastError} (${formatJalali(r.lastErrorAt ?? r.updatedAt, true)})`}><WarningOutlined style={{ color: token.colorWarningTextActive }} /></Tooltip>}
               </Space>
             ),
           },

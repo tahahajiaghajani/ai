@@ -1,4 +1,4 @@
-import { Button, Card, Empty, List, Space, Tag, Tooltip, Typography, message } from "antd";
+import { Button, Card, Empty, List, Space, Tag, Tooltip, Typography, message, theme } from "antd";
 import { BulbOutlined, CloseOutlined, ExclamationCircleOutlined, InfoCircleOutlined, WarningOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
@@ -11,6 +11,8 @@ const KINDS: Record<string, string> = {
   anomaly: "ناهنجاری", bottleneck: "گلوگاه", rework: "دوباره‌کاری", sla_risk: "ریسک موعد", forecast: "پیش‌بینی", workload: "بار کاری", recommendation: "پیشنهاد",
 };
 
+export const NO_INSIGHTS = "بینش تازه‌ای نیست؛ بینش‌ها هر روز از داده‌های فرایندها ساخته می‌شوند.";
+
 /** Severity is never colour alone: icon + word. */
 export function SeverityTag({ severity }: { severity: Insight["severity"] }) {
   if (severity === "critical") return <Tag icon={<ExclamationCircleOutlined />} color={STATUS.critical}>بحرانی</Tag>;
@@ -19,6 +21,7 @@ export function SeverityTag({ severity }: { severity: Insight["severity"] }) {
 }
 
 export function InsightsList({ processId, limit = 20, compact }: { processId?: string; limit?: number; compact?: boolean }) {
+  const { token } = theme.useToken();
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["insights", processId ?? "all", limit], queryFn: () => analyticsApi.insights(limit, processId) });
   const dismiss = async (id: string) => {
@@ -34,7 +37,8 @@ export function InsightsList({ processId, limit = 20, compact }: { processId?: s
       loading={q.isLoading}
       size={compact ? "small" : "default"}
       dataSource={q.data ?? []}
-      locale={{ emptyText: <Empty description="بینش تازه‌ای نیست" /> }}
+      // small, as the home page's other widgets: what insights are and when they come, not only that there are none
+      locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={NO_INSIGHTS} /> }}
       renderItem={(i) => (
         <List.Item
           actions={compact ? undefined : [
@@ -42,7 +46,7 @@ export function InsightsList({ processId, limit = 20, compact }: { processId?: s
           ]}
         >
           <List.Item.Meta
-            avatar={i.kind === "recommendation" ? <BulbOutlined style={{ fontSize: 18, color: "#6a4ce2" }} /> : undefined}
+            avatar={i.kind === "recommendation" ? <BulbOutlined style={{ fontSize: 18, color: token.purple }} /> : undefined}
             title={<Space size={4} wrap><SeverityTag severity={i.severity} /><Tag>{KINDS[i.kind] ?? i.kind}</Tag><span>{i.title}</span></Space>}
             description={
               <>

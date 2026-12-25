@@ -30,7 +30,7 @@ function Home() {
           <Card title="فضاهای کاری" size="small">
             <List
               dataSource={ws.data ?? []}
-              locale={{ emptyText: <Empty description="فضای کاری در دسترس نیست" /> }}
+              locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="فضای کاری در دسترس نیست" /> }}
               renderItem={(w) => (
                 <List.Item style={{ cursor: "pointer" }} onClick={() => nav(`/workspaces/${w.id}`)}>
                   <List.Item.Meta title={w.name} description={w.description} />

@@ -41,6 +41,8 @@ public sealed partial class EngineRun
         if (key is null) return (null, null, null, "none");
         var caseKey = CaseFormKey(inst);
         var mode = formCfg!["mode"].S() ?? (caseKey is null || caseKey == key ? "case" : "task");
+        // the case has a record of another form already: the step keeps a record of its own (ProcessEngine.RecordOf)
+        if (mode == "case" && inst.Row.RecordId is not null && inst.Row.CaseFormKey is { } recordKey && recordKey != key) mode = "task";
         var version = formCfg["version"].I();
         Guid? formId = null;
         if (_e.Forms is { } forms)
@@ -451,7 +453,7 @@ public sealed partial class EngineRun
     /// </summary>
     private async Task<(JsonObject? States, string? Default)> InitiatorStates(InstanceState inst, string caseKey)
     {
-        var node = inst.Model.NoneStarts(null).FirstOrDefault(n => n.Obj("form")?["key"].S() == caseKey);
+        var node = ProcessEngine.InitiatorStart(inst.Model, caseKey);
         if (node is null)
         {
             var nodeId = await C.ExecuteScalarAsync<string?>(Tx.Cmd("""

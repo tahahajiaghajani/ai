@@ -164,7 +164,8 @@ public sealed class DemoPmo : IDemoWorkspace
         public const string CeoApproval = "تأیید مدیرعامل";
         public const string AssignManager = "تعیین مدیر پروژه";
         public const string Started = "پروژه آغاز شد";
-        /// <summary>Above this budget (rials) the CEO approves as well.</summary>
+        /// <summary>Above this budget (rials) the CEO approves as well — unless he proposed the charter or approved it already
+        /// in the IT deputy's place (a charter of the IT deputy's own).</summary>
         public const long CeoBudget = 10_000_000_000;
         public static readonly string[] ReviewFields = ["priority", "pmoAssessment"];
         public static readonly string[] AssignFields = ["projectManager"];
@@ -559,9 +560,16 @@ public sealed class DemoPmo : IDemoWorkspace
         ]);
     }
 
+    /// <summary>
+    /// «منشور و شروع پروژه»: the PMO reviews (or sends it back to its author), the IT deputy approves (a charter of the IT
+    /// deputy's own goes to the CEO by the four-eyes rule), and more than ten billion rials needs the CEO too — unless the CEO
+    /// proposed it himself or has approved it already in the deputy's place: nobody approves his own charter, nor twice. Then
+    /// the PMO names the project's manager and the project joins «پروژه‌ها».
+    /// </summary>
     private static SimpleModel CharterProcess(DemoContext ctx)
     {
         var a = ctx.Assign;
+        var ceo = ctx.User(DemoDirectory.RootManager);
         var managerHidden = States(("hidden", Charter.AssignFields));
         return Model(
         [
@@ -575,6 +583,7 @@ public sealed class DemoPmo : IDemoWorkspace
             Approval("deputy", Charter.DeputyApproval, a.UnitManager("it"), CharterKey, "P2D", managerHidden),
             Xor("deputyResult", "نظر معاون فناوری؟"),
             Xor("bigBudget", "بودجه بیش از ۱۰ میلیارد ریال؟"),
+            Xor("ceoAlready", "پیشنهاد یا تأیید مدیرعامل؟"),
             Approval("ceo", Charter.CeoApproval, a.UnitManager(DemoDirectory.RootKey), CharterKey, "P2D", managerHidden),
             Xor("ceoResult", "نظر مدیرعامل؟"),
             Task("assign", Charter.AssignManager, a.Role("pmo-manager"), CharterKey, "P2D", States(("required", Charter.AssignFields))),
@@ -609,8 +618,10 @@ public sealed class DemoPmo : IDemoWorkspace
             Flow("deputy", "deputyResult"),
             Flow("deputyResult", "bigBudget", "تأیید", Approved("deputy")),
             Default("deputyResult", "notifyRejected", "رد"),
-            Flow("bigBudget", "ceo", "بیش از ۱۰ میلیارد ریال", $"budget > {Charter.CeoBudget}"),
+            Flow("bigBudget", "ceoAlready", "بیش از ۱۰ میلیارد ریال", $"budget > {Charter.CeoBudget}"),
             Default("bigBudget", "assign", "تا ۱۰ میلیارد ریال"),
+            Flow("ceoAlready", "assign", "بله؛ تأیید دوباره لازم نیست", $"{InitiatorIs(ceo)} || {DoneBy("deputy", ceo)}"),
+            Default("ceoAlready", "ceo", "خیر"),
             Flow("ceo", "ceoResult"),
             Flow("ceoResult", "assign", "تأیید", Approved("ceo")),
             Default("ceoResult", "notifyRejected", "رد"),

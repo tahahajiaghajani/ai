@@ -10,11 +10,14 @@ using Raval.Core.Data;
 using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Security;
+using Raval.Modules.Bpm.Model;
 
 namespace Raval.Modules.Bpm.Engine;
 
-/// <summary>A task's form as one person reads it (<see cref="ProcessEngine.ReadTask"/>).</summary>
-public sealed record TaskReading(JsonObject? Schema, Dictionary<string, string>? States, JsonObject Data, Guid? RecordId, string Mode, bool OwnDraft);
+/// <summary>A task's form as one person reads it (<see cref="ProcessEngine.ReadTask"/>): <see cref="RecordId"/> is a record
+/// of the form <see cref="FormId"/> (<see cref="ProcessEngine.RecordOf"/>).</summary>
+public sealed record TaskReading(JsonObject? Schema, Dictionary<string, string>? States, JsonObject Data, Guid? RecordId, string Mode, bool OwnDraft,
+    Guid? FormId = null);
 
 /// <summary>An initial («پاراف»): the seal of the case data the page showed (checked when given) and an optional note.</summary>
 public sealed record SealInput(string? Seal, string? Note);
@@ -40,8 +43,7 @@ public sealed partial class ProcessEngine
     public async Task<TaskReading?> ReadTask(UserContext who, TaskRow task, InstanceRow inst, bool withDraft, CancellationToken ct)
     {
         if (task.FormKey is null) return null;
-        var mode = task.Config?["formMode"].S() ?? "case";
-        var recordId = mode == "case" ? inst.RecordId : task.RecordId;
+        var (mode, recordId) = RecordOf(task, inst);
         JsonObject? schema = null;
         Dictionary<string, string>? states;
         IReadOnlyList<FormField>? fields = null;
@@ -67,7 +69,51 @@ public sealed partial class ProcessEngine
         if (states is not null)
             foreach (var (k, st) in states)
                 if (st == "hidden") data.Remove(k);
-        return new TaskReading(schema, states, data, recordId, mode, ownDraft);
+        return new TaskReading(schema, states, data, recordId, mode, ownDraft, task.FormId);
+    }
+
+    /// <summary>
+    /// The record a step's form reads and saves, with the mode it does so in: the case record when the step edits it
+    /// («پرونده»), else the step's own record («کار»; none before the step is done). Only a step of the case record's form
+    /// edits the case record — its form would read another form's record by its own rules (sensitive fields of the other
+    /// form unmasked, hidden ones shown) and could not save it. The engine makes steps of mode «پرونده» before the case has
+    /// a record (parallel steps of different forms, the first to save fixing the case's form), and the designer may give
+    /// «رکورد پرونده» to any form: such a step on another form keeps a record of its own, as in mode «کار».
+    /// </summary>
+    public static (string Mode, Guid? RecordId) RecordOf(TaskRow task, InstanceRow inst)
+    {
+        if ((task.Config?["formMode"].S() ?? "case") == "case"
+            && (inst.RecordId is null || inst.CaseFormKey is null || inst.CaseFormKey == task.FormKey))
+            return ("case", inst.RecordId);
+        // a step made in mode «پرونده» once the case had a record of another form was given that record: it is not its own
+        return ("task", task.RecordId is { } own && own != inst.RecordId ? own : null);
+    }
+
+    /// <summary>The start event where the initiator filled in the case record: the none start event with the case form (the
+    /// field states the initiator had there are theirs on the record, <see cref="ReadStart"/>, and when it comes back to them).</summary>
+    public static FlowNode? InitiatorStart(ProcessModel model, string caseKey) =>
+        model.NoneStarts(null).FirstOrDefault(n => n.Obj("form")?["key"].S() == caseKey);
+
+    /// <summary>
+    /// The case record as its initiator reads it through the start form they filled it in with (<see cref="InitiatorStart"/>):
+    /// the start form's field states over the record as it is now, read as a task page reads it (<see cref="ReadTask"/>,
+    /// never a draft). Null when no start form filled in the case record: a called case (started by its caller), a case
+    /// whose record a step saved first.
+    /// </summary>
+    public async Task<TaskReading?> ReadStart(UserContext who, InstanceRow inst, CancellationToken ct)
+    {
+        if (inst.ParentInstanceId is not null || inst.RecordId is null || inst.CaseFormKey is not { } caseKey || Forms is not { } forms) return null;
+        if (InitiatorStart(await models.Get(inst.VersionId, ct: ct), caseKey) is not { } start) return null;
+        // the start form as the start page serves it (the version the start event names, else the published one)
+        if (await forms.GetFormByKey(caseKey, start.Obj("form")?["version"].I(), ct) is not { } def) return null;
+        var page = new TaskRow
+        {
+            InstanceId = inst.Id, ProcessId = inst.ProcessId, NodeId = start.Id, Name = start.DisplayName, Kind = "start", Status = "completed",
+            FormId = def.Id, FormVersion = def.Version, FormKey = caseKey, RecordId = inst.RecordId,
+            FieldStates = start.Obj("fieldStates")?.DeepClone() as JsonObject,
+            Config = new JsonObject { ["formMode"] = "case", ["defaultFieldState"] = start.Str("defaultFieldState") },
+        };
+        return await ReadTask(who, page, inst, withDraft: false, ct);
     }
 
     private static readonly JsonSerializerOptions CanonicalText = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };

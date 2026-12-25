@@ -224,7 +224,9 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   `/api/forms/{id}/print-templates` (CRUD, `POST …/preview`), and `GET /api/verify/{token}` without sign-in.
 - **Web:** workspace tab «فرم‌ها و فهرست‌ها», designer page (tab «قالب‌های چاپ»), form fill page (`/forms/:key/new`),
   records list page with views, record page (data, history, comments, permissions, «چاپ» with the templates and
-  «چاپ‌های پیشین»), nav item «فرم‌های من» (work), and `/verify/:token` outside the sign-in and the shell (a module's
+  «چاپ‌های پیشین»), nav item «فرم‌های من» (work; `GET /api/forms/mine` lists the forms everyone fills on their page
+  first — an assignment in force lets everyone add records and `itemLevel.edit` is not `none` —, then by title: the
+  home page's widget shows the first six), and `/verify/:token` outside the sign-in and the shell (a module's
   `publicRoutes`).
 
 ## 2. Process engine & Kartable — owner: process
@@ -459,7 +461,17 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   (`/api/tasks/{id}/paraf|sign|recall`, `/api/tasks/bulk`), the case file (`/api/instances/{id}/print`),
   the incidents across cases with bulk retry and cancel (`/api/incidents`), decisions CRUD + test. The case page gives monitors the variables as the
   case's forms let them read them (hidden fields left out, sensitive ones masked: `maskedVariables`), and a manager
-  sets or removes only variables they read.
+  sets or removes only variables they read. The files in the fields of a case's records (grid cells too) are served
+  (`Api/CaseFileAccess.cs`) to whom a page of the case shows them in their field, as that page's own code reads it:
+  any task page of it to whoever may see the case (`ProcessQueries.InstanceRights`; `ProcessEngine.ReadTask` without
+  their draft: the step's hidden fields left out, the form's hidden fields too, sensitive values masked without
+  `ViewSensitive`) — so whoever did a step keeps the files it showed them —, the start form's states to its initiator
+  (`ProcessEngine.ReadStart`), the variables to its monitors (`ProcessEngine.ReadCase`); none of a record in the
+  recycle bin, or of a form there, nor through a page of another form than the record's. It never widens the form's own
+  rule (`FormBlobAccess`: readers of the record). A step reads and saves the case record («رکورد پرونده») only when its
+  form is the case record's (`ProcessEngine.RecordOf`, also for the case data's rules, `CaseData.RulesOf`): a step of
+  another form — made before the case had a record (parallel steps of different forms: the first to save one fixes the
+  case's form) or given «رکورد پرونده» by the designer — keeps a record of its own, as in mode «رکورد جدا».
 - **Web:** workspace tab «فرایندها», designer (bpmn-js + properties), simple designer, start page, kartable
   (nav «کارتابل», group work, with counts, bulk actions on selected tasks, recall from the follow-up folder, the risk
   tag, «فقط پرریسک» and the sort «بیشترین ریسک مهلت»), task page (with «ریسک مهلت»), instance page (BPMN viewer with active/completed node highlight, timeline), the printable case file

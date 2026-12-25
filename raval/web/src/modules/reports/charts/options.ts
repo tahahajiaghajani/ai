@@ -178,14 +178,24 @@ function foldTop<T extends { name: string; value: number }>(items: T[], max = MA
   return [...keep, { name: OTHER, value: rest }];
 }
 
-const valueAxis = (format: string | null | undefined, extra: Record<string, any> = {}) => ({
-  type: "value" as const,
-  splitLine: { lineStyle: { color: GRID } },
-  axisLine: { show: false },
-  axisTick: { show: false },
-  axisLabel: { color: TEXT2, fontFamily: FONT, formatter: (v: number) => fmtCompact(v, format) },
-  ...extra,
-});
+/** The finest step the labels of an axis of that format tell apart (`fmt` rounds counts to whole numbers, durations and
+ * sizes to tenths): finer ticks read «۰٫۲» of a count, or «۰ ساعت» seven times beside a line of cases that took seconds.
+ * A duration or size axis also spans five steps at least, so values below a step lie flat at its foot. */
+export const LABEL_STEP: Record<string, number> = { integer: 1, hours: 0.1, days: 0.1, seconds: 0.1, mb: 0.1 };
+
+const valueAxis = (format: string | null | undefined, extra: Record<string, any> = {}) => {
+  const step = format ? LABEL_STEP[format] : undefined;
+  return {
+    type: "value" as const,
+    ...(step ? { minInterval: step } : {}),
+    ...(step && format !== "integer" ? { max: (e: { max: number }) => Math.max(e.max, 5 * step) } : {}),
+    splitLine: { lineStyle: { color: GRID } },
+    axisLine: { show: false },
+    axisTick: { show: false },
+    axisLabel: { color: TEXT2, fontFamily: FONT, formatter: (v: number) => fmtCompact(v, format) },
+    ...extra,
+  };
+};
 
 const categoryAxis = (data: string[], extra: Record<string, any> = {}) => ({
   type: "category" as const,
@@ -314,7 +324,10 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
   const longLabels = categories.reduce((a, c) => a + c.length, 0) / Math.max(1, categories.length) > 8;
   const cat = categoryAxis(categories, horizontal
     ? { inverse: true, position: "right" }
-    : { inverse: true, axisLabel: { color: TEXT2, fontFamily: FONT, hideOverlap: true, rotate: !horizontal && categories.length > 8 && longLabels ? 35 : 0 } });
+    // up to eight upright labels each get theirs (ECharts' own spacing left out every other one when the longest was wider
+    // than its slot, though none touched); only labels that would run into each other are dropped
+    : { inverse: true, axisLabel: { color: TEXT2, fontFamily: FONT, hideOverlap: true, rotate: !horizontal && categories.length > 8 && longLabels ? 35 : 0,
+        ...(categories.length <= 8 ? { interval: 0 } : {}) } });
   // an axis of its side's unit; of two, the second's ticks at the first's lines (its own lines not drawn), and the legend
   // names the measures against it — names above the axes would run into each other on a narrow card
   const axisOf = (side: Side) =>
@@ -468,6 +481,9 @@ function treemap(result: QueryResult, s: ChartSettings): EChartsOption | null {
 }
 
 // ---------------------------------------------------------------------------------------------- two dimensions
+/** Room under a heatmap's x axis for its colour scale (a horizontal visual map at the foot) and the values its handles write. */
+export const SCALE_ROOM = 80;
+
 function heatmap(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const ds = dimsOf(result.columns);
   const m = chartMeasures(result, s.measure)[0];
@@ -478,7 +494,8 @@ function heatmap(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const values = data.map((d) => d[2] as number);
   return {
     ...base(),
-    grid: { left: 12, right: 12, top: 12, bottom: 56, ...CONTAIN_LABELS },
+    // the scale's handles write their values above it: a row of their own, or «۰» and «۱» read as more groups of the x axis
+    grid: { left: 12, right: 12, top: 12, bottom: SCALE_ROOM, ...CONTAIN_LABELS },
     tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${esc(xs[p.value[0]])} · ${esc(ys[p.value[1]])}: ${fmt(p.value[2], m.format, m.unit)}` },
     xAxis: categoryAxis(xs, { inverse: true, splitArea: { show: false } }),
     yAxis: categoryAxis(ys, { position: "right", splitArea: { show: false } }),
@@ -711,7 +728,7 @@ function calendar(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const values = data.map((d) => d[2] as number);
   return {
     ...base(),
-    grid: { left: 8, right: 8, top: 8, bottom: 52, ...CONTAIN_LABELS },
+    grid: { left: 8, right: 8, top: 8, bottom: SCALE_ROOM, ...CONTAIN_LABELS },
     tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${faDigits(String(p.data[3]).replace(/-/g, "/"))}: ${fmt(p.data[2], m.format, m.unit)}` },
     xAxis: {
       type: "category",

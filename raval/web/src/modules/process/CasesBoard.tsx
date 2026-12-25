@@ -4,7 +4,7 @@
 import type { KeyboardEvent } from "react";
 import { useNavigate } from "react-router";
 import { useQuery } from "@tanstack/react-query";
-import { Alert, Badge, Empty, Spin, Tag, Typography } from "antd";
+import { Alert, Badge, Empty, Spin, Tag, Typography, theme } from "antd";
 import { api, errorMessage, type Paged } from "@/app/api";
 import { faNum } from "@/lib/persian";
 import type { InstanceListItem } from "./CasesPage";
@@ -54,6 +54,7 @@ export interface BoardFilters {
 }
 
 export function CasesBoard({ filters, showProcess }: { filters: BoardFilters; showProcess?: boolean }) {
+  const { token } = theme.useToken();
   const nav = useNavigate();
   const open = useQuery({
     queryKey: ["instances", "board", "open", filters],
@@ -73,7 +74,7 @@ export function CasesBoard({ filters, showProcess }: { filters: BoardFilters; sh
   const go = (c: InstanceListItem) => nav(`/instances/${c.id}`);
   const card = (c: InstanceListItem, finished: boolean) => (
     <div key={c.id} role="link" tabIndex={0} className="raval-case-card"
-      style={{ background: "#fff", border: "1px solid #e5e7eb", borderRadius: 6, padding: "8px 10px", cursor: "pointer" }}
+      style={{ background: token.colorBgContainer, border: `1px solid ${token.colorBorderSecondary}`, borderRadius: 6, padding: "8px 10px", cursor: "pointer" }}
       onClick={() => go(c)} onKeyDown={(e: KeyboardEvent) => { if (e.key === "Enter") go(c); }}>
       <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
         <Typography.Text strong ellipsis style={{ maxWidth: 170 }}>{c.title ?? c.processName}</Typography.Text>
@@ -99,7 +100,7 @@ export function CasesBoard({ filters, showProcess }: { filters: BoardFilters; sh
       <div style={{ overflowX: "auto", paddingBottom: 8 }}>
         <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
           {columns.map((col) => (
-            <div key={col.key} className="raval-case-column" style={{ flex: "0 0 260px", background: "#eceff3", borderRadius: 8, padding: 6 }}>
+            <div key={col.key} className="raval-case-column" style={{ flex: "0 0 260px", background: token.colorFillTertiary, borderRadius: 8, padding: 6 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "4px 4px 8px" }}>
                 <Typography.Text strong ellipsis style={{ maxWidth: 180 }}>{col.label}</Typography.Text>
                 <Tag className="num" color={col.finished ? "success" : undefined}>

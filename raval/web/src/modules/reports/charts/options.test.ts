@@ -3,7 +3,8 @@
 import { describe, expect, it } from "vitest";
 import type { QueryResult, ResultColumn } from "../api";
 import {
-  axisFree, BUBBLE_MAX, BUBBLE_MIN, bubbleSize, buildOption, changeSeries, CONTAIN_LABELS, fittingTypes, MUTED, SERIES, seriesPlan, STATUS, STATUS_SOFT,
+  axisFree, BUBBLE_MAX, BUBBLE_MIN, bubbleSize, buildOption, changeSeries, CONTAIN_LABELS, fittingTypes, MUTED, SCALE_ROOM, SERIES, seriesPlan, STATUS,
+  STATUS_SOFT,
 } from "./options";
 
 const months = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر"];
@@ -24,6 +25,57 @@ describe("chart grids", () => {
     expect(o.xAxis.axisLabel.rotate).toBe(35);
     expect(o.grid).toMatchObject(CONTAIN_LABELS);
     expect(o.grid.containLabel).toBeUndefined();
+  });
+
+  it("show each of up to eight upright groups' labels (ECharts' spacing hid the middle one of three long unit names)", () => {
+    const units: any = buildOption({ ...monthly, rows: monthly.rows.slice(0, 3) }, "bar");
+    expect(units.xAxis.axisLabel).toMatchObject({ interval: 0, hideOverlap: true, rotate: 0 });
+    // more groups are turned and spaced as ECharts finds room
+    expect((buildOption(monthly, "bar") as any).xAxis.axisLabel.interval).toBeUndefined();
+  });
+
+  it("of a heatmap leave its colour scale a row under the x axis (its handles' «۰» and «۱» read as more impacts)", () => {
+    const risks: QueryResult = {
+      ...monthly,
+      columns: [
+        { key: "d0", label: "اثر", role: "dimension", type: "number", masked: false },
+        { key: "d1", label: "احتمال", role: "dimension", type: "number", masked: false },
+        monthly.columns[1],
+      ],
+      rows: [[4, 5], [4, 4], [3, 3]].map(([x, y]) => ({ d0: x, d0Label: String(x), d1: y, d1Label: String(y), m0: 1 })),
+    };
+    const o: any = buildOption(risks, "heatmap");
+    expect(o.visualMap).toMatchObject({ orient: "horizontal", bottom: 0, calculable: true });
+    expect(o.grid).toMatchObject({ bottom: SCALE_ROOM, ...CONTAIN_LABELS });
+    // in 56 pixels the handles' values stood in one row with the axis's labels
+    expect(SCALE_ROOM).toBeGreaterThan(56);
+  });
+});
+
+describe("value axes", () => {
+  const hours: ResultColumn = { key: "m0", label: "میانگین زمان چرخه", role: "measure", type: "number", agg: "avg", format: "hours", masked: false };
+
+  it("never tick between two whole numbers of a count (the demo's risks read «۰٫۲», «۰٫۴» … of a risk)", () => {
+    const one: any = buildOption({ ...monthly, rows: monthly.rows.map((r) => ({ ...r, m0: 1 })) }, "stacked");
+    expect(one.yAxis.minInterval).toBe(1);
+    expect(one.yAxis.max).toBeUndefined();
+    expect((buildOption(monthly, "hbar") as any).xAxis.minInterval).toBe(1);
+  });
+
+  it("of a duration tick at its labels' tenths and span half an hour at least: cases of seconds lie flat at the foot", () => {
+    // seven labels «۰ ساعت» stood beside a line that seemed to swing
+    const cycles: QueryResult = { ...monthly, columns: [monthly.columns[0], hours], rows: monthly.rows.map((r, i) => ({ ...r, m0: 0.0005 * (i + 1) })) };
+    const o: any = buildOption(cycles, "line");
+    expect(o.yAxis.minInterval).toBe(0.1);
+    expect(o.yAxis.max({ min: 0, max: 0.0045 })).toBe(0.5);
+    expect(o.yAxis.max({ min: 0, max: 30 })).toBe(30);
+    expect(o.yAxis.axisLabel.formatter(0.1)).toBe("۰٫۱ ساعت");
+  });
+
+  it("of amounts and decimals are ECharts' own", () => {
+    const amounts: any = buildOption({ ...monthly, columns: [monthly.columns[0], { ...hours, label: "مبلغ", agg: "sum", format: "currency" }] }, "bar");
+    expect(amounts.yAxis.minInterval).toBeUndefined();
+    expect(amounts.yAxis.max).toBeUndefined();
   });
 });
 

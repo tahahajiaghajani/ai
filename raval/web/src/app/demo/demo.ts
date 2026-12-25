@@ -50,27 +50,53 @@ export function useDemo() {
   });
 }
 
-/** The group of the people without a hint, shown last. */
-export const OTHERS = "سایر";
-
-export interface DemoGroup {
-  hint: string;
-  accounts: DemoAccount[];
+/** The workspaces the accounts show up in, for the filter chips: in the order the list brings them — the server lists the
+ *  people as the org chart orders them (the CEO first) and each person's workspaces in the order the seeder made them. */
+export function demoWorkspaces(accounts: DemoAccount[]): string[] {
+  const seen: string[] = [];
+  for (const a of accounts) for (const hint of a.hints) if (!seen.includes(hint)) seen.push(hint);
+  return seen;
 }
 
-/** The accounts grouped by the workspaces they show up in (a person with several hints is in each of their groups): the
- *  groups in alphabetical order, the people without a hint last, each group in the order the accounts came. */
-export function demoGroups(accounts: DemoAccount[]): DemoGroup[] {
-  const groups = new Map<string, DemoAccount[]>();
-  for (const a of accounts)
-    for (const hint of a.hints.length ? a.hints : [OTHERS]) {
-      const list = groups.get(hint) ?? [];
-      if (!list.includes(a)) list.push(a);
-      groups.set(hint, list);
-    }
-  return [...groups.entries()]
-    .sort(([a], [b]) => (a === b ? 0 : a === OTHERS ? 1 : b === OTHERS ? -1 : a.localeCompare(b, "fa")))
-    .map(([hint, list]) => ({ hint, accounts: list }));
+/** The filter chip that keeps everyone. */
+export const ALL = "";
+
+/** Whether a filter chip keeps the account: «همه» (ALL) everyone, a workspace the people who show up in it. */
+export function inWorkspace(a: DemoAccount, workspace: string): boolean {
+  return workspace === ALL || a.hints.includes(workspace);
+}
+
+/** The colours of the workspaces' tags and chips, by their place among them (AntD's preset colours): the demo's three
+ *  workspaces come green, indigo and orange, their own colours. */
+const WORKSPACE_COLORS = ["green", "geekblue", "orange", "cyan", "magenta", "gold", "purple", "volcano"] as const;
+
+export function workspaceColor(workspaces: string[], workspace: string): string | undefined {
+  const i = workspaces.indexOf(workspace);
+  return i < 0 ? undefined : WORKSPACE_COLORS[i % WORKSPACE_COLORS.length];
+}
+
+/** The banner's title. */
+export const DEMO_TITLE = "نسخهٔ نمایشی";
+
+/** The title however it is written, once normalized (ZWNJ a space, «ۀ» and «هٔ» «ه»): «نسخهٔ نمایشی», «نسخه نمایشی»,
+ *  «نسخه‌ی نمایشی». */
+const TITLE = /^نسخه(?: ?ی)? نمایشی$/;
+const SEPARATORS = /^[\s\-–—:،,.|]+/;
+
+/** The notice without the title it may start with (the seeder's «نسخهٔ نمایشی — همهٔ نام‌ها …»): what follows the title
+ *  and its dash, colon or comma; the notice as it is when it does not start with the title («نسخهٔ نمایشی‌ها …» does
+ *  not); null when nothing is left. */
+export function noticeAfterTitle(notice?: string | null): string | null {
+  const text = notice?.trim() ?? "";
+  if (!text) return null;
+  for (let i = 1; i <= Math.min(text.length, 24); i++) {
+    if (!TITLE.test(normalize(text.slice(0, i)).replace(/\s+/g, " ").trim())) continue;
+    // the title's last letter may carry marks the comparison leaves out (a hamza above, a kasra)
+    const rest = text.slice(i).replace(/^[\u0621\u0640\u064B-\u065F\u0670]+/, "");
+    if (rest && !SEPARATORS.test(rest)) return text;
+    return rest.replace(SEPARATORS, "") || null;
+  }
+  return text;
 }
 
 /** Whether the account answers a search: by its name, user name, title, unit, roles or workspaces, however the letters

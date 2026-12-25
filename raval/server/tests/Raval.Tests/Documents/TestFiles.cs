@@ -47,7 +47,12 @@ public static class TestFiles
         return string.Join(' ', visual);
     }
 
-    public static byte[] Pdf(params List<PdfLine>[] pages)
+    public static byte[] Pdf(params List<PdfLine>[] pages) => Write(null, pages);
+
+    /// <summary><see cref="Pdf"/> with an /Info dictionary naming <paramref name="producer"/> as the program that made it.</summary>
+    public static byte[] PdfBy(string producer, params List<PdfLine>[] pages) => Write(producer, pages);
+
+    private static byte[] Write(string? producer, List<PdfLine>[] pages)
     {
         var chars = pages.SelectMany(p => p).SelectMany(l => l.Visual).Where(c => c != ' ').Distinct().ToList();
         if (chars.Count > 220) throw new ArgumentException("too many distinct characters for a one-byte test font");
@@ -96,6 +101,7 @@ public static class TestFiles
         }
         objects[catalog - 1] = $"<< /Type /Catalog /Pages {pagesObj} 0 R >>";
         objects[pagesObj - 1] = $"<< /Type /Pages /Kids [{string.Join(" ", kids.Select(k => $"{k} 0 R"))}] /Count {kids.Count} >>";
+        var info = producer is null ? 0 : Add($"<< /Producer ({producer}) >>");
 
         var sb = new StringBuilder("%PDF-1.4\n");
         var offsets = new List<int>();
@@ -107,7 +113,8 @@ public static class TestFiles
         var xref = Encoding.ASCII.GetByteCount(sb.ToString());
         sb.Append("xref\n0 ").Append(objects.Count + 1).Append("\n0000000000 65535 f \n");
         foreach (var off in offsets) sb.Append(off.ToString("D10")).Append(" 00000 n \n");
-        sb.Append("trailer\n<< /Size ").Append(objects.Count + 1).Append(" /Root 1 0 R >>\nstartxref\n").Append(xref).Append("\n%%EOF\n");
+        sb.Append("trailer\n<< /Size ").Append(objects.Count + 1).Append(" /Root 1 0 R").Append(info == 0 ? "" : $" /Info {info} 0 R")
+            .Append(" >>\nstartxref\n").Append(xref).Append("\n%%EOF\n");
         return Encoding.ASCII.GetBytes(sb.ToString());
 
         static string Stream(string s) => $"<< /Length {Encoding.ASCII.GetByteCount(s)} >>\nstream\n{s}endstream";

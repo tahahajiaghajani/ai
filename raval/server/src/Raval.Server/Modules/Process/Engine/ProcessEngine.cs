@@ -436,14 +436,14 @@ public sealed partial class ProcessEngine(
         FormInquiryRun inquiries, CancellationToken ct)
     {
         if (task.FormKey is null) return ([], null);
-        var mode = task.Config?["formMode"].S() ?? "case";
+        // the case record only for a step of its form, else the step's own (RecordOf)
+        var (mode, target) = RecordOf(task, inst.Row);
         var defaultState = task.Config?["defaultFieldState"].S();
         if (Forms is { } forms && task.FormId is { } formId)
         {
             var def = await forms.GetForm(formId, task.FormVersion, ct) ?? throw ApiException.BadRequest("فرم این کار پیدا نشد.");
             var fields = forms.Fields(def.Schema);
             var states = EffectiveStates(task.FieldStates, defaultState, fields);
-            var target = mode == "case" ? inst.Row.RecordId : task.RecordId;
             data = await Unmasked(forms, who, def, target, inst, fields, data, ct);
             var saved = await forms.Save(run.Tx, who, formId, def.Version, target, Writable(data, fields, states),
                 new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true, Inquiries: inquiries), ct);

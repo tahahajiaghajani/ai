@@ -67,17 +67,32 @@ public static class DemoMode
     private static ApiException NotADemoAccount() => ApiException.NotFound("حساب نمایشی پیدا نشد.");
 
     /// <summary>GET /api/auth/demo (anonymous): the banner's notice and the active demo accounts with their title, unit,
-    /// business roles, colour and the workspaces the seeder hints they show up in (<c>attributes.demoHint</c>).</summary>
+    /// business roles, colour and the workspaces the seeder hints they show up in (<c>attributes.demoHint</c>) — in the
+    /// order of the org chart: units as its tree shows them (from the root down, each unit before its subunits, sister
+    /// units by their display order and name, as <c>OrgService.Tree</c>), in a unit its manager first and then the others
+    /// by name (as the unit's members), the people without a unit last. The root's manager (the demo's CEO) comes first.</summary>
     public static async Task<IResult> List(IServiceProvider sp, Db db, CancellationToken ct)
     {
         var demo = await On(sp, ct);
+        // chart.place: a unit's position in the tree as the numbers of it and its ancestors among their sisters, from the
+        // root; int arrays sort element by element and a unit's own before its subunits' (a prefix sorts first)
         var rows = await db.Query<ListRow>($"""
+            with recursive sisters as (
+              select o.id, o.parent_id, row_number() over (partition by o.parent_id order by o.sort, o.name, o.id)::int as n
+              from iam.org_units o where o.deleted_at is null
+            ), chart(id, place) as (
+              select s.id, array[s.n] from sisters s where s.parent_id is null
+              union all
+              select s.id, c.place || s.n from sisters s join chart c on c.id = s.parent_id where cardinality(c.place) < 64
+            )
             select u.id, u.username::text as username, u.display_name, u.title, ou.name as unit, u.is_system_admin, u.attributes->'demoHint' as hint,
                    array(select distinct r.name from iam.user_roles ur join iam.roles r on r.id = ur.role_id
                          where ur.user_id = u.id and (ur.valid_to is null or ur.valid_to > now()) order by r.name) as roles
-            from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
+            from iam.users u
+            left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
+            left join chart c on c.id = ou.id
             where {Demo} and u.status = 'active'
-            order by u.display_name, u.id
+            order by c.place nulls last, (ou.manager_id = u.id) is true desc, u.display_name, u.id
             limit 500
             """, ct: ct);
         return Results.Ok(new

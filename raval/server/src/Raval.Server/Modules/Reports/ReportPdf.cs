@@ -427,8 +427,18 @@ public static class ReportPdf
         return (rows.Select(x => Label(x, d)).ToList(), list, ms[0]);
     }
 
-    /// <summary>Round steps from the lowest value (or zero) to the highest (or zero).</summary>
-    private static double[] Ticks(double lo, double hi)
+    /// <summary>The finest step the labels of a format tell apart (<see cref="Compact"/>: whole numbers of a count, tenths of a
+    /// duration or a size; the web's <c>LABEL_STEP</c>), 0 for the rest.</summary>
+    private static double LabelStep(string? format) => format switch
+    {
+        "integer" => 1,
+        "hours" or "days" or "seconds" or "mb" => 0.1,
+        _ => 0,
+    };
+
+    /// <summary>Round steps from the lowest value (or zero) to the highest (or zero), never finer than the labels of the format
+    /// tell apart: a count of one read «۰٫۲ … ۰٫۸» beside its bars, cases of seconds «۰ ساعت» at every line.</summary>
+    private static double[] Ticks(double lo, double hi, string? format)
     {
         lo = Math.Min(lo, 0);
         hi = Math.Max(hi, 0);
@@ -436,7 +446,7 @@ public static class ReportPdf
         var raw = (hi - lo) / 5;
         var magnitude = Math.Pow(10, Math.Floor(Math.Log10(raw)));
         var norm = raw / magnitude;
-        var step = (norm < 1.5 ? 1 : norm < 3 ? 2 : norm < 7 ? 5 : 10) * magnitude;
+        var step = Math.Max((norm < 1.5 ? 1 : norm < 3 ? 2 : norm < 7 ? 5 : 10) * magnitude, LabelStep(format));
         var first = Math.Floor(lo / step + 1e-9);
         var last = Math.Ceiling(hi / step - 1e-9);
         return Enumerable.Range(0, (int)(last - first) + 1).Select(k => (first + k) * step).ToArray();
@@ -525,7 +535,7 @@ public static class ReportPdf
             hi = Math.Max(hi, up);
             lo = Math.Min(lo, down);
         }
-        var ticks = Ticks(lo, hi);
+        var ticks = Ticks(lo, hi, m.Format);
         (lo, hi) = (ticks[0], ticks[^1]);
         var tickLabels = ticks.Select(t => Compact(t, m.Format)).ToList();
         var labelHeight = PdfFlow.LineHeight(Regular, Small) + 2;

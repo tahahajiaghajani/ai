@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Button, Col, Input, Modal, Row, Segmented, Select, Space, Table, Tag, message } from "antd";
+import { Button, Col, Input, Modal, Row, Segmented, Select, Space, Table, Tag, message, theme } from "antd";
 import { RedoOutlined, StopOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
@@ -39,6 +39,7 @@ const BULK_LABEL: Record<BulkAction, string> = { retry: "تلاش دوباره",
 export const INCIDENT_BULK_LIMIT = 100;
 
 export function IncidentsPage() {
+  const { token } = theme.useToken();
   const nav = useNavigate();
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
@@ -124,7 +125,7 @@ export function IncidentsPage() {
       {selected.length > 0 && (
         <Space className="raval-bulk-bar" wrap>
           <span>{faNum(selected.length)} خطا انتخاب شده</span>
-          {selected.length > INCIDENT_BULK_LIMIT && <span style={{ color: "#cf1322" }}>در هر بار حداکثر {faNum(INCIDENT_BULK_LIMIT)} خطا</span>}
+          {selected.length > INCIDENT_BULK_LIMIT && <span style={{ color: token.colorError }}>در هر بار حداکثر {faNum(INCIDENT_BULK_LIMIT)} خطا</span>}
           <Button size="small" icon={<RedoOutlined />} loading={busy} disabled={selected.length > INCIDENT_BULK_LIMIT} onClick={() => bulk("retry").catch(() => {})}>
             {BULK_LABEL.retry}
           </Button>
