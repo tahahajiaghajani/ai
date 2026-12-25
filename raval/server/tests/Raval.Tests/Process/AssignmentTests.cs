@@ -1,6 +1,8 @@
+using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Access;
 using Raval.Core.Http;
 using Raval.Modules.Bpm.Api;
 using Raval.Modules.Bpm.Engine;
@@ -730,6 +732,85 @@ public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
             Assert.Equal(staff, handed.DelegatedFrom);
         }
         finally { app.Clock.Reset(); }
+    }
+
+    [DbFact]
+    public async Task APersonAStepIsAboutManagesNeitherTheStepNorItsCaseWhileItIsOpen()
+    {
+        var director = await app.CreateUser(Uniq("sm_director"));
+        var unit = await app.CreateUnit("ادارهٔ آموزش", manager: director);
+        var boss = await app.CreateUser(Uniq("sm_boss"), orgUnitId: unit, managerId: director);
+        var staffName = Uniq("sm_staff");
+        var staff = await app.CreateUser(staffName, orgUnitId: unit, managerId: boss, displayName: "کارمند مورد بررسی");
+        var colleague = await app.CreateUser(Uniq("sm_colleague"), orgUnitId: unit, managerId: boss);
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+        var staff_ = ProcessTestApp.Ctx(staff);
+        var rule = new { rule = "personManager", variable = "employee", skipSubject = true, subjectVariable = "employee" };
+        // the step about the person, then one that is not about anyone: the person manages the process's cases (a team's full control)
+        var p = await app.Deploy(B.Doc($$"""
+            {{B.Start()}}{{B.User("handover", new { assignment = rule })}}{{B.User("settle", B.UserTask(director))}}{{B.End()}}
+            {{B.Flows("start", "handover", "settle", "end")}}
+            """));
+        await app.Grant(p.SecurableId, "user", staff, BuiltinLevels.FullControl.Id);
+        var r = await app.Start(p, colleague, new { employee = Person(staff) });
+        var t = await app.OneTask(r.InstanceId, "handover");
+        Assert.Equal(boss, t.AssigneeId);
+        Assert.Equal([staff], t.Subjects);
+
+        async Task Refused(Func<ProcessEngine, Task> action)
+        {
+            var e = await Assert.ThrowsAsync<ApiException>(() => app.Engine(action));
+            Assert.Equal(403, e.Status);
+            Assert.Equal(ProcessEngine.SubjectRefused, e.Code);
+        }
+        // as a manager of the case they neither reassign, forward nor copy the step about them
+        await Refused(e => e.Reassign(staff_, t.Id, new ReassignInput(colleague, null, null, null), default));
+        var g = await app.CreateGroup(Uniq("sm_g"), colleague);
+        await Refused(e => e.Reassign(staff_, t.Id, new ReassignInput(null, [g], null, null), default));
+        await Refused(e => e.Forward(staff_, t.Id, new ForwardInput(colleague, "user", null), default));
+        await Refused(e => e.Cc(staff_, t.Id, new CcInput([colleague], null), default));
+        var still = await app.OneTask(r.InstanceId, "handover");
+        Assert.Equal(boss, still.AssigneeId);
+        Assert.Equal(0L, await app.Database.Db.Scalar<long>("select count(*) from bpm.task_cc where task_id = @id", new { id = t.Id }));
+        // … nor does the task page offer it: they see the step, and the case, but manage neither
+        var detail = KartableTests.J(await app.WithScope<object>(async sp => await sp.GetRequiredService<ProcessQueries>().TaskDetail(staff_, t.Id, default)));
+        var actions = detail["actions"]!;
+        Assert.False(actions["forward"]!.GetValue<bool>());
+        Assert.False(actions["cc"]!.GetValue<bool>());
+        Assert.False(actions["reassign"]!.GetValue<bool>());
+        Assert.False(actions["complete"]!.GetValue<bool>());
+        var rights = await app.WithScope(async sp => (await sp.GetRequiredService<ProcessQueries>().Instance(staff_, r.InstanceId, default)).Rights);
+        Assert.True(rights.Monitor);
+        Assert.False(rights.Manage);
+        Assert.True(rights.Subject);
+
+        // the case's own actions are refused to them, with why, in the browser's path
+        using var http = await app.Login(staffName);
+        foreach (var (method, url, body) in new (string, string, object?)[]
+        {
+            ("POST", $"/api/instances/{r.InstanceId}/cancel", new { reason = "انصراف" }),
+            ("POST", $"/api/instances/{r.InstanceId}/suspend", new { reason = "توقف" }),
+            ("PUT", $"/api/instances/{r.InstanceId}/variables", new { set = new { employee = Person(colleague) } }),
+            ("POST", $"/api/instances/{r.InstanceId}/migrate", new { targetVersion = 1, dryRun = true }),
+            ("POST", $"/api/tasks/{t.Id}/reassign", new { userId = colleague }),
+        })
+        {
+            var res = await http.SendAsync(new HttpRequestMessage(new HttpMethod(method), url) { Content = JsonContent.Create(body) });
+            var text = await res.Content.ReadAsStringAsync();
+            Assert.True(res.StatusCode == System.Net.HttpStatusCode.Forbidden, $"{method} {url}: {(int)res.StatusCode} {text}");
+            Assert.Contains(ProcessEngine.SubjectRefused, text);
+        }
+        Assert.Equal("active", (await app.Instance(r.InstanceId)).Status);
+        Assert.Equal(boss, (await app.OneTask(r.InstanceId, "handover")).AssigneeId);
+
+        // another manager of the case may, and once the step is done the person manages the case again
+        await app.Engine(e => e.Reassign(admin, t.Id, new ReassignInput(colleague, null, null, null), default));
+        Assert.Equal(colleague, (await app.OneTask(r.InstanceId, "handover")).AssigneeId);
+        await app.Complete(colleague, t.Id);
+        var settle = await app.OneTask(r.InstanceId, "settle");
+        Assert.True((await app.WithScope(async sp => (await sp.GetRequiredService<ProcessQueries>().Instance(staff_, r.InstanceId, default)).Rights)).Manage);
+        await app.Engine(e => e.Reassign(staff_, settle.Id, new ReassignInput(boss, null, null, null), default));
+        Assert.Equal(boss, (await app.OneTask(r.InstanceId, "settle")).AssigneeId);
     }
 
     [DbFact]

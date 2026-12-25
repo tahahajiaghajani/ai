@@ -423,8 +423,12 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   delegation of the task or a reassignment to them is refused (`step_subject`), an escalation is neither handed to
   them nor told to them (it records why) and follows no delegation to, through or from them (a level whose target is that
   person — by default the manager of the holder, or of the initiator while the step waits in a queue — reaches nobody,
-  never their deputy). A CC to them is not refused: it shows the step, never acts on it. The linter refuses the option on other rules and a variable
-  name that is none. Expression or variable naming **people,
+  never their deputy). Nor do they manage a case while a step about them is open in it (or in a case of its call
+  tree): holding ManageInstances on it (a team's full control) they forward, copy or reassign none of its steps, nor
+  cancel, suspend, resume, retry, migrate it or change its variables (`step_subject`, «مرحلهٔ بازی از این پرونده دربارهٔ
+  خودِ شماست…»; the task and case pages offer none of it); its other managers do, and once the step is done they manage
+  the case again. A CC to them is not refused: it shows the step, never acts on it. The linter refuses the option on
+  other rules and a variable name that is none. Expression or variable naming **people,
   groups, units or roles** (an id, a username, `group:نام`, `unit:کد`, `role:کد` or `role:کد@کد-واحد`, a picker's
   {type, id}, or a list of them), lane default, round-robin, least-loaded, **skill** ({skills: [{skillId,
   minLevel 1–5}], optional pool of principals, pick leastLoaded | queue}; skills in `iam.skills`/`iam.user_skills`,
