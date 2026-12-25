@@ -52,7 +52,7 @@ public static class DeliveryHealth
             with went as (
               select channel, max(updated_at) as at from core.notification_deliveries
               where status = 'sent' and updated_at > now() - interval '1 day' group by channel)
-            select d.channel, count(*)::int, min(d.updated_at), (array_agg(d.last_error order by d.updated_at desc))[1]
+            select d.channel, count(*)::int, min(d.updated_at), (array_agg(d.last_error order by d.updated_at desc, d.notification_id desc))[1]
             from core.notification_deliveries d left join went w on w.channel = d.channel
             where d.status = 'failed' and d.updated_at > now() - interval '1 day' and (w.at is null or d.updated_at > w.at)
               and d.updated_at > coalesce((select updated_at from core.settings where key = 'notifications'), '-infinity'::timestamptz)
