@@ -35,6 +35,13 @@ public sealed class DemoReports : IDemoWorkspace
         public const string Processes = "پرونده‌های فرایندهای منابع انسانی";
         public static readonly IReadOnlyList<string> Reports = [LeaveAtAGlance, LeaveByType, LeaveByUnit, LeaveByMonth, Recruitment, Clearances, Processes];
         public static readonly IReadOnlyList<DemoPrincipal> Readers = [DemoPrincipal.Group("hr-team"), DemoPrincipal.Group("managers")];
+        /// <summary>The recruitment funnel's stages: the steps every request goes through, from HR's review to the contract (not
+        /// the CEO's approval, which only some requests need).</summary>
+        public static readonly IReadOnlyList<string> RecruitmentStages =
+        [
+            DemoHr.Recruitment.HrReview, DemoHr.Recruitment.DeputyApproval, DemoHr.Recruitment.Screening, DemoHr.Recruitment.Interview,
+            DemoHr.Recruitment.Contract,
+        ];
     }
 
     /// <summary>«داشبورد دفتر مدیریت پروژه» and «اینفوگرافیک سبد پروژه‌ها»: pmo.head's, read by the project office, the IT deputy
@@ -113,15 +120,16 @@ public sealed class DemoReports : IDemoWorkspace
             Spec(leave, [Dim("leaveType")], [Count("درخواست‌ها")]), Visual("donut"), ct);
         var byUnit = await Report(ctx, Hr.Owner, ws, Hr.LeaveByUnit, "درخواست‌های مرخصی هر واحد و روزهای آن‌ها",
             Spec(leave, [Dim("orgUnit")], [Count("درخواست‌ها"), Measure("sum", "days", "روزهای مرخصی")]), Visual("hbar"), ct);
+        // the types as the second grouping: a series for each type there is, none drawn empty
         var byMonth = await Report(ctx, Hr.Owner, ws, Hr.LeaveByMonth, "مرخصی‌های روزانه بر اساس ماه شروع، به تفکیک نوع (مرخصی ساعتی تاریخ شروع ندارد)",
-            Spec(leave, [Dim("fromDate", "jalali_month")], [
-                Count("استحقاقی", Is("leaveType", "annual")),
-                Count("استعلاجی", Is("leaveType", "sick")),
-                Count("بدون حقوق", Is("leaveType", "unpaid")),
-            ], filters: Cond("fromDate", "notEmpty")), Visual("stacked"), ct);
-        var funnel = await Report(ctx, Hr.Owner, ws, Hr.Recruitment, "درخواست‌های جذب نیرو در هر مرحلهٔ فرایند، از بررسی کارشناسی تا صدور حکم",
+            Spec(leave, [Dim("fromDate", "jalali_month"), Dim("leaveType")], [Count("درخواست‌ها")],
+                filters: All(Cond("fromDate", "notEmpty"), Cond("leaveType", "ne", "hourly"))), Visual("stacked"), ct);
+        // the steps every request goes through, in their order: the CEO's approval, of some requests only, would widen it again
+        var funnel = await Report(ctx, Hr.Owner, ws, Hr.Recruitment,
+            "درخواست‌های جذب نیرو در هر مرحله‌ای که همهٔ درخواست‌ها از آن می‌گذرند، از بررسی کارشناسی تا صدور حکم (تأیید مدیرعامل فقط برای برخی درخواست‌هاست)",
             Spec("tasks", [Dim("step")], [Count("درخواست‌ها")],
-                filters: All(Is("process", recruitment.Id.ToString()), Cond("status", "ne", "cancelled"))), Visual("funnel"), ct);
+                filters: All(Is("process", recruitment.Id.ToString()), Cond("status", "ne", "cancelled"), Cond("step", "in", new JsonArray([.. Hr.RecruitmentStages.Select(step => (JsonNode?)step)])))),
+            Visual("funnel"), ct);
         var clearances = await Report(ctx, Hr.Owner, ws, Hr.Clearances, "پرونده‌های تسویه‌حساب در جریان و پایان‌یافته و میانگین زمان تسویه",
             Spec("instances", [], [
                 Count("در جریان", Is("status", "active")),

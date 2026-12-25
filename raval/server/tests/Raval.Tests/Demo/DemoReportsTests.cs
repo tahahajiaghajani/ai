@@ -197,6 +197,39 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
             """, new { key = DemoHr.LeaveKey }), Number(row["m1"]));
     }
 
+    /// <summary>The recruitment funnel never widens: its stages are the steps every request goes through, in their order, and
+    /// none counts more requests than the one before it (the CEO's approval, which only some requests need, is no stage).</summary>
+    [DbFact]
+    public async Task TheRecruitmentFunnelNeverWidens()
+    {
+        var run = await (await S.As(DemoReports.Hr.Owner)).PostJson($"/api/reports/{await ReportId(DemoReports.Hr.Recruitment)}/run", new { });
+        var counts = ByGroup(run);
+        var stages = Codes(run["result"]!["stages"]);
+        output.WriteLine(string.Join(" → ", stages.Select(s => $"{s} {counts.GetValueOrDefault(s)}")));
+        Assert.Equal(DemoReports.Hr.RecruitmentStages, stages);
+        Assert.DoesNotContain(DemoHr.Recruitment.CeoApproval, counts.Keys);
+        for (var i = 1; i < stages.Count; i++)
+            Assert.True(counts[stages[i]] <= counts[stages[i - 1]], $"«{stages[i]}» counts {counts[stages[i]]}, «{stages[i - 1]}» before it {counts[stages[i - 1]]}");
+        Assert.Equal(await Db.Scalar<long>("""
+            select count(*) from bpm.instances i join bpm.processes p on p.id = i.process_id where p.key = @key
+            """, new { key = DemoHr.RecruitmentKey }), counts[DemoHr.Recruitment.HrReview]);
+    }
+
+    /// <summary>No series of the HR dashboard's charts is drawn empty: the daily leave requests by month have a series for each
+    /// type there is, and only those.</summary>
+    [DbFact]
+    public async Task TheLeaveByMonthHasASeriesForEachTypeThereIs()
+    {
+        var run = await (await S.As(DemoReports.Hr.Owner)).PostJson($"/api/reports/{await ReportId(DemoReports.Hr.LeaveByMonth)}/run", new { });
+        var empty = EmptySeries(run["result"]!);
+        Assert.True(empty.Count == 0, $"«{DemoReports.Hr.LeaveByMonth}» draws empty series: {string.Join("، ", empty)}");
+        var types = await Db.Query<string>("""
+            select distinct r.data->>'leaveType' from forms.records r join forms.forms f on f.id = r.form_id
+            where f.key = @key and r.deleted_at is null and r.status <> 'draft' and r.data->>'leaveType' <> 'hourly'
+            """, new { key = DemoHr.LeaveKey });
+        Assert.Equal(types.Order(), run["result"]!["rows"]!.AsArray().Select(r => r!["d1"]!.ToString()).Distinct().Order());
+    }
+
     [DbFact]
     public async Task TheExampleAlertToldThePmoHeadInTheAppWithoutAnEmail()
     {
@@ -277,6 +310,20 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
             """, new { key = DemoHr.LeaveKey, owner = ownedBy })).ToDictionary(x => x.Type, x => x.Count);
 
     /// <summary>A one-grouping report's first measure by its groups' values.</summary>
+    /// <summary>The series a chart of the result would draw with nothing in them: with two groupings each value of the second
+    /// (one measure), with one each measure.</summary>
+    private static List<string> EmptySeries(JsonNode result)
+    {
+        var columns = result["columns"]!.AsArray();
+        var dims = columns.Where(c => c!["role"]!.ToString() == "dimension").Select(c => c!["key"]!.ToString()).ToList();
+        var measures = columns.Where(c => c!["role"]!.ToString() == "measure").ToList();
+        var rows = result["rows"]!.AsArray();
+        if (dims.Count >= 2)
+            return [.. rows.GroupBy(r => r![dims[1] + "Label"]?.ToString() ?? r![dims[1]]?.ToString() ?? "")
+                .Where(g => g.Sum(r => Number(r![measures[0]!["key"]!.ToString()])) == 0).Select(g => g.Key)];
+        return [.. measures.Where(m => rows.All(r => Number(r![m!["key"]!.ToString()]) == 0)).Select(m => m!["label"]!.ToString())];
+    }
+
     private static Dictionary<string, long> ByGroup(JsonNode run) =>
         run["result"]!["rows"]!.AsArray().ToDictionary(r => r!["d0"]!.ToString(), r => Number(r!["m0"]));
 
