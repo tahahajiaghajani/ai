@@ -126,7 +126,13 @@ internal static partial class RestoreToc
         string source = "بسته")
     {
         var tool = PgTools.Path(o, "pg_restore");
-        var output = await PgTools.Run(tool, ["--list", dump], null, "raval-restore", ct);
+        string output;
+        try { output = await PgTools.Run(tool, ["--list", dump], null, "raval-restore", ct); }
+        catch (InvalidOperationException e) when (PgVersions.Unreadable(e.Message, null) is not null)
+        {
+            // a dump of a newer PostgreSQL (a backup's names none): said as what it is, with this pg_restore's version
+            throw new RestoreRefusedException(PgVersions.Unreadable(e.Message, await PgVersions.Restore(o, ct))!);
+        }
         var entries = new List<Entry>();
         var problems = new List<string>();
         foreach (var raw in output.Split('\n'))

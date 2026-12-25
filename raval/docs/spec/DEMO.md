@@ -105,6 +105,14 @@ Import is the restore of a backup, from the browser. Same tab, button «بازگ
    - It needs ManageBackups and a system administrator.
    - The response is `BackupPackage.Inspect` plus the key situation (`sameKey` or `otherKey`) and the version check.
      A package of a **newer** version is refused: «ابتدا نسخهٔ … را نصب کنید».
+   - So is a package written by a **newer PostgreSQL** (its manifest's `pgVersion`) than this server's database
+     (`server_version_num`) or its `pg_restore` (db.pgBinDir's, else PATH's): `pg_dump` writes an archive format an
+     older `pg_restore` does not read («unsupported version (1.16) in file header»), so such a package could never be
+     restored here. It is refused at the upload (400 `newer_postgres`, «این بسته با PostgreSQL ۱۷ ساخته شده و پایگاه
+     دادهٔ این سرور PostgreSQL ۱۶ است؛ ابتدا PostgreSQL ۱۷ یا تازه‌تر را نصب کنید …») — a package of its own major
+     version or an older one is taken —, again when its restore is applied, and by `raval restore` before the service
+     is stopped (`PgVersions`). A backup's dump names no PostgreSQL: `pg_restore`'s refusal of its header is said in
+     Persian, with the version of the `pg_restore` that refused it.
 2. **Confirm.** `POST /api/admin/backups/import/{id}/restore` takes:
    - `{confirm: "بازگردانی"}`;
    - re-authentication (`AuthModule.Reauthenticate`: password, or the second factor's code when the person has one);
@@ -201,7 +209,7 @@ Tests:
 - the TOC filter refuses an event trigger or a foreign server;
 - zip slip and a size bomb are refused; so is a zip whose end record (or Zip64 record) declares more entries than the
   limit or than its length can hold, before .NET reads its central directory into memory;
-- a newer version is refused;
+- a newer version is refused; so is a package of a newer PostgreSQL, at the upload, and a dump of one in Persian;
 - same key versus other key: the audit chain verifies after the restore, and the foreign rows are kept;
 - rights: an administrator without ManageBackups is refused, and an API token is refused with `session_required`;
 - the endpoints are in `ApiScopes` on purpose (scope admin).

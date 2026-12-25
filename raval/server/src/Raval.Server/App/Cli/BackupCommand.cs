@@ -354,7 +354,7 @@ internal static class RestoreCommand
     /// <summary>What `raval restore` was given, read before anything is replaced: <paramref name="Source"/> (<c>package</c>
     /// or <c>backup</c>), the file restored (a backup's dump), its name for people, the key its manifest names, the key of
     /// an earlier version's copy of raval.json beside a backup, its version, and a backup's attachment files.</summary>
-    private sealed record Given(string Source, string File, string Name, string? KeyId, string? LegacyKey, string? Version, string? Blobs);
+    private sealed record Given(string Source, string File, string Name, string? KeyId, string? LegacyKey, string? Version, string? Blobs, string? PgVersion = null);
 
     public static async Task<int> Run(string[] args)
     {
@@ -386,7 +386,7 @@ internal static class RestoreCommand
         try { manifest = BackupPackage.Inspect(file); }
         catch (ApiException e) { throw new Refused(2, $"error: {file}: {e.Message}"); }
         catch (IOException e) { throw new Refused(1, $"error: {file}: {e.Message}"); }
-        return new Given("package", file, Path.GetFileName(file), manifest.KeyId, null, manifest.Version, null);
+        return new Given("package", file, Path.GetFileName(file), manifest.KeyId, null, manifest.Version, null, manifest.PgVersion);
     }
 
     /// <summary>A backup folder (its raval.dump) or a dump; its manifest when it has one (<see cref="RestoreSourceInfo.OfBackup"/>).</summary>
@@ -424,6 +424,14 @@ internal static class RestoreCommand
             throw new Refused(2, $"error: the {given.Source} comes from version {version}, newer than this one ({AppInfo.Version}): install that version first. Nothing was changed.");
         if (StagedRestore.HasPending(o))
             throw new Refused(2, $"error: a restore waits for the server's next start ({StagedRestore.Folder(o)}): start Raval to apply it first. Nothing was changed.");
+        // a package of a newer PostgreSQL than this server's or its pg_restore's (PgVersions), refused before the service stops
+        if (PgVersions.Major(given.PgVersion) is { } need)
+        {
+            if (await PgVersions.Server(o, CancellationToken.None) is { } server && server < need)
+                throw new Refused(2, $"error: the package was written by PostgreSQL {need} and this server's database is PostgreSQL {server}: install PostgreSQL {need} or newer first. Nothing was changed.");
+            if (await PgVersions.Restore(o, CancellationToken.None) is { } tools && tools < need)
+                throw new Refused(2, $"error: the package was written by PostgreSQL {need} and this server's pg_restore is PostgreSQL {tools}: install the tools of PostgreSQL {need} or newer and name their folder in db.pgBinDir of raval.json (or give --pg-bin). Nothing was changed.");
+        }
 
         // the master key, decided before anything is replaced
         var escrow = ReadEscrow(args, out var escrowError);

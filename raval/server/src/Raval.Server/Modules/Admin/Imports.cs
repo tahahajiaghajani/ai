@@ -110,6 +110,9 @@ public sealed class ImportService(RavalOptions options, SettingsService settings
         var manifest = await BackupPackage.Verify(file, ct);
         if (StagedRestore.Newer(manifest.Version))
             throw ApiException.BadRequest($"این بسته از نسخهٔ {manifest.Version} روال است و این سرور نسخهٔ {AppInfo.Version} را دارد؛ ابتدا نسخهٔ {manifest.Version} را نصب کنید.", "newer_version");
+        // a package of a newer PostgreSQL: refused now, not after the server has stopped for it
+        if (PgVersions.Refusal(manifest.PgVersion, await PgVersions.Server(options, ct), await PgVersions.Restore(options, ct)) is { } newerPostgres)
+            throw ApiException.BadRequest(newerPostgres, "newer_postgres");
         var info = new ImportedPackage(id, name, size, sha, DateTime.UtcNow, by, manifest, source);
         StagedRestore.WriteJson(InfoFile(id), info);
         return info;

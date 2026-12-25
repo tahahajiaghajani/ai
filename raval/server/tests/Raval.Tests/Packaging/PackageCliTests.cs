@@ -154,6 +154,19 @@ public class PackageCliTests
             }
             finally { File.Delete(trigger); }
 
+            // a package of a newer PostgreSQL than this server's is refused before the service is stopped
+            var newerPg = file + ".pg99.ravbak";
+            await Raval.Tests.Admin.PackageRestoreTests.WithManifest(file, newerPg, m => m["pgVersion"] = "99.1");
+            try
+            {
+                Assert.Equal(2, await Cli.Run("restore", [newerPg, "--yes", "--data-dir", dataDir, .. pgBin]));
+                NpgsqlConnection.ClearAllPools();
+                Assert.Equal(1, await Scalar<long>("select count(*) from core.settings where key = 'after_staged'"));
+                Assert.False(StagedRestore.HasPending(options));
+                Assert.Equal((incomingBefore, doneBefore), (Files(incoming), Files(done)));
+            }
+            finally { File.Delete(newerPg); }
+
             // a package written while an export and a backup ran and people were signed in: none of it goes on here
             var (exportJob, queuedExport, backupJob, backupRow) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
             await Exec("""

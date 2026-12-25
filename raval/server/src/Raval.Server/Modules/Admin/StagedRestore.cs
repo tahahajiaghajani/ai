@@ -468,6 +468,8 @@ public static partial class StagedRestore
             log.Info($"package: {manifest.Kind}, version {manifest.Version}, written {manifest.CreatedAt:O} on database {manifest.Database}, " +
                      $"key {manifest.KeyId ?? "(none)"}, {manifest.Blobs.Count} attachment files");
             if (Newer(manifest.Version)) throw new RestoreRefusedException($"این بسته از نسخهٔ {manifest.Version} روال است؛ ابتدا نسخهٔ {manifest.Version} را نصب کنید.");
+            if (PgVersions.Refusal(manifest.PgVersion, await PgVersions.Server(options, ct), await PgVersions.Restore(options, ct)) is { } newerPostgres)
+                throw new RestoreRefusedException(newerPostgres);
             return manifest;
         }
 
