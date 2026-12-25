@@ -1186,6 +1186,12 @@ internal sealed partial class ProcessReading
             Passages.Add(p);
             return;
         }
+        // «اگر امتیاز کمتر از ۳ بود | قرارداد تمدید نمی‌شود»: what the case is for does not happen
+        if (c is { HasVerb: true } && (c.Under is not null || c.Otherwise) && who.Count == 0 && words.Count is >= 2 and <= 7 && (words[^1] is "نمیشود" or "نشود" or "نمیگردد" or "نمیشه" or "نشه" || words[^2] == "نمی" && words[^1] is "شود" or "گردد" or "شه")
+            // (a step that is left out is no end: «این مرحله انجام نمی‌شود»)
+            && !words.Any(w => w is "مرحله" or "گام" or "بخش" or "کار" or "اقدام" or "فرم")
+            && words.FirstOrDefault(w => Lexicon.Work.Contains(w) || Lexicon.WorkToo.Contains(w) || Lexicon.Approve.Contains(w) || w is "تمدید" or "انجام" or "پذیرفته") is { } none
+            && (none is "انجام" or "پذیرفته" || Lexicon.Approve.Contains(none) || Text.Clauses.Any(x => x.Part == 0 && x.Sentence <= 2 && x.Index < c.Index && x.At.Any(i => ProcessText.SameWord(W(i), none))))) { Passages.Add(New(Act.End, c)); return; }
         // «و با رد او پرونده بسته می‌شود»
         if (who.Count == 0 && words.Any(Lexicon.Refusal.Contains) && !words.Contains("تایید") && Back(c.At) is { } back) { var p = New(Act.Reject, c); p.Back = back; Passages.Add(p); return; }
         // «اگر انجام نشد، در پایان مهلت به … یادآوری می‌شود»
@@ -1418,7 +1424,9 @@ internal sealed partial class ProcessReading
                 return;
             }
             // «… مشخص می‌کند که قابل تعمیر است یا نه. اگر قابل تعمیر بود | تعمیر می‌کند و هزینه تعمیر را ثبت می‌کند»: whoever found it
-            if (c.HasVerb && (c.Under is not null || c.Otherwise) && !Impersonal(c) && !words.Any(Lexicon.Negative.Contains) && (SaysWork(c) || Lexicon.Enter.Contains(VerbNoun(c) ?? "") || approve) && Passages.LastOrDefault(p => p.Person && p.Who.Count > 0 && p.Clauses.Count > 0) is { } finder && c.Sentence - finder.Clauses[^1].Sentence is 0 or 1 && Passages.LastOrDefault() == finder)
+            if (c.HasVerb && (c.Under is not null || c.Otherwise) && !Impersonal(c) && !words.Any(Lexicon.Negative.Contains) && (SaysWork(c) || Lexicon.Enter.Contains(VerbNoun(c) ?? "") || approve) && Passages.LastOrDefault(p => p.Person && p.Who.Count > 0 && p.Clauses.Count > 0) is { } finder && (c.Sentence - finder.Clauses[^1].Sentence is 0 or 1 && Passages.LastOrDefault() == finder
+                    // «… که بودجه هست یا نه. اگر نبود رد می‌شود. اگر بود | آگهی منتشر می‌کند»
+                    || c.Sentence - finder.Clauses[^1].Sentence is 1 or 2 && finder.Labels.Any(l => l.YesNo) && Passages.SkipWhile(p => p != finder).Skip(1).All(p => p.Act is Act.End or Act.Reject or Act.Notify && p.Conditional)))
             {
                 var goes = New(approve ? Act.Approve : Act.Work, c);
                 goes.Who.Add(new SaidActor(new PlanActor { Text = finder.Who[^1].Actor.Text, Kind = finder.Who[^1].Actor.Kind == ActorKinds.Initiator ? ActorKinds.Initiator : ActorKinds.SameAs }, finder.Who[^1].From, finder.Who[^1].To, SaidActor.Subject));
@@ -1451,7 +1459,8 @@ internal sealed partial class ProcessReading
         }
         // «… و سپس رئیس شعبه»، «بعد خانم رضایی»: only who, doing what was just said
         var elliptic = !c.HasVerb && last is { Person: true } && !words.Skip(words.LastIndexOf("را") + 1).Any(w => Lexicon.Work.Contains(w)) && c.At.Except(who.SelectMany(w => Enumerable.Range(w.From, w.To - w.From + 1))).ToList() is var others
-            && (Text.OnlyLeads(others) || others.Count > 1 && W(others[^1]) == "را" && last.Clauses.Count > 0 && last.Clauses[^1].Sentence == c.Sentence);
+            // («… اگر کاهش باشد | فقط رئیس شعبه»)
+            && (Text.OnlyLeads(others) || others.All(i => W(i) is "فقط" or "تنها" or "همان" or "خود") || others.Count > 1 && W(others[^1]) == "را" && last.Clauses.Count > 0 && last.Clauses[^1].Sentence == c.Sentence);
         // «تا پنجاه میلیون را مدیر مالی تصویب می‌کند و بالاتر از آن را کمیته اعتباری که … هم انجام می‌دهد»: what is after «که» only says who that is
         elliptic |= c.HasVerb && last is { Act: Act.Approve, Clauses.Count: > 0 } said0 && said0.Clauses[^1].Sentence == c.Sentence && who.Count == 1 && c.Inline && W(who[0].To + 1) == "که" && c.At.IndexOf(who[0].From) is > 0 and var them && W(c.At[them - 1]) == "را";
         // «به کمیتهٔ خرید می‌رود»: a committee decides
@@ -1965,7 +1974,8 @@ internal sealed partial class ProcessReading
             if (before is "از" or "بدون" || before is "بعد" or "پس" && !Text.OnlyLeads(c.At.Take(k).ToList()) || (before == "با" && Text.Tokens[c.At[k]].Before.Length == 0 && k < 3)) continue;
             // «به تأیید رئیس شعبه می‌رسد»، «جهت تأیید به … ارجاع می‌شود»، «تأیید نهایی می‌کند»، «تأیید یا رد می‌کند»، «تأیید … الزامی است»
             // «تأیید نهایی را انجام می‌دهد»، «تأیید درخواست با مدیر مالی است»
-            if (noun == "انجام" && c.At.FindIndex(k, i => W(i) == "را") is > 0 and var ra && ra - k <= 4 || Text.OnlyLeads(c.At.Take(k).ToList()) && W(c.At[^1]) is "است" or "هست" or "باشد" or "باشه" && c.At.Skip(k + 1).Any(i => W(i) is "با" or "عهده" or "دست" or "کار" or "وظیفه")) return true;
+            // («(مهلت: ۴ ساعت کاری)» after it is no part of it)
+            if (noun == "انجام" && c.At.FindIndex(k, i => W(i) == "را") is > 0 and var ra && ra - k <= 4 || Text.OnlyLeads(c.At.Take(k).ToList()) && W(c.At.LastOrDefault(i => !Text.Tokens[i].InParens, c.At[^1])) is "است" or "هست" or "باشد" or "باشه" && c.At.Skip(k + 1).Any(i => W(i) is "با" or "عهده" or "دست" or "کار" or "وظیفه")) return true;
             if (before is "به" or "باید" or "جهت" or "برای" or "مورد" || noun is "نهایی" or "لازم" or "الزامی" or "ضروری" or "ضرورت" or "کافی" or "رد" or "نیاز" or "گرفته" or "اقدام"
                 || c.At.Skip(k + 1).Take(3).Any(i => Lexicon.Finite.Contains(W(i)) || Lexicon.Continuous.Contains(W(i)) || Lexicon.JoinedVerb(W(i)))) return true;
         }
@@ -1973,6 +1983,9 @@ internal sealed partial class ProcessReading
     }
 
     // ================================================================== deadlines, the start
+
+    /// <summary>Words of a deadline that name no work («این مرحله نباید بیشتر از ۲ روز طول بکشد» is not about «برای مبلغ بیشتر از …»).</summary>
+    private static readonly HashSet<string> HowLong = Lexicon.Set("کار ظرف حداکثر حداقل مدت وقت مهلت فرصت زمان کاری طول صورت بیشتر بیش کمتر بالای بالاتر نباید باید نهایتا روز ساعت هفته تمام پایان انجام");
 
     private void Deadlines()
     {
@@ -2026,11 +2039,11 @@ internal sealed partial class ProcessReading
                 if (others.Count > 0)
                 {
                     var since = others.Where(x => x.To < d.From).Select(x => x.To).DefaultIfEmpty(-1).Max();
-                    var named = Telling(alone.Clause.At.Where(i => i > since && i < d.From)).Where(w => w is not ("کار" or "ظرف" or "حداکثر" or "مدت" or "وقت" or "مهلت" or "فرصت" or "کاری" or "طول" or "صورت")).ToList();
+                    var named = Telling(alone.Clause.At.Where(i => i > since && i < d.From)).Where(w => !HowLong.Contains(w)).ToList();
                     if (named.Count > 0 && before.Select((p, i) => (p, i, s: named.Count(w => p.Words.Any(x => Same(W(x), w))) / (double)named.Count)).Where(x => x.s >= 0.5).OrderByDescending(x => x.s).ThenByDescending(x => x.i).Select(x => x.p).FirstOrDefault() is { } of) { of.Due ??= d.Iso; continue; }
                 }
                 // of whoever it names, else of the work its words name, else of what was just said
-                var telling = Telling(alone.Clause.At.Where(i => i < d.From || i > d.To)).Where(w => w is not ("کار" or "ظرف" or "حداکثر" or "مدت" or "وقت" or "مهلت" or "فرصت" or "کاری" or "طول" or "صورت")).ToList();
+                var telling = Telling(alone.Clause.At.Where(i => i < d.From || i > d.To)).Where(w => !HowLong.Contains(w)).ToList();
                 // («مهلت مدیر مالی سه روز است» names whose it is)
                 var whom = alone.Who.Count > 0 ? alone.Who : [.. _who.All(alone.Clause, labelled: true).Where(w => W(w.From - 1) is "مهلت" or "فرصت" or "برای" or "وقت")];
                 owner = whom.Count > 0 && (before.LastOrDefault(p => p.Who.Any(w => SameWho(w.Actor, whom[0].Actor)))

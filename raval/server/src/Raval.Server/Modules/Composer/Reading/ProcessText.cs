@@ -321,7 +321,8 @@ internal sealed class ProcessText
         for (var i = 0; i < Tokens.Count; i++)
         {
             // «۱. اعلام نیاز»: the mark after a stage's number ends nothing
-            var first = i == 0 || (Ends(Tokens[i].Before) && i != numbered);
+            // («(نوع مرخصی: استحقاقی، استعلاجی؛ از تاریخ؛ تا تاریخ)»: nor do the semicolons inside brackets)
+            var first = i == 0 || (Ends(Tokens[i].Before) && i != numbered && !(Tokens[i].InParens && Tokens[i - 1].InParens && !Ends(Tokens[i].Before.Replace("؛", "").Replace(";", ""))));
             if (i > 0 && first) s++;
             // the stages are the description's: what is said later speaks of them
             if (PartOf(i) > 0) { sentence[i] = s; stage[i] = 0; continue; }
@@ -748,6 +749,9 @@ internal sealed class ProcessText
         return cut;
     }
 
+    /// <summary>Openings of what comes when the rest is over.</summary>
+    private static readonly string[][] AfterAll = Lexicon.Phrases("سپس", "بعد", "بعدش", "پس از ان", "بعد از ان", "در اخر", "در پایان", "در نهایت", "در انتها", "نهایتا", "اخر سر", "اخرش");
+
     private void Under(List<Clause> result, List<Clause> all, int from, int end, int stage, int sentence)
     {
         Clause? current = null;
@@ -757,6 +761,8 @@ internal sealed class ProcessText
         for (var r = 0; r < result.Count; r++)
         {
             var c = result[r];
+            // «… هم‌زمان نظر می‌دهند | و در آخر معاون شعبه تصمیم می‌گیرد»: what is said to come after it does
+            if (together && r > 0 && c.At.Count > 0 && !c.At.Any(i => Starts(i, Lexicon.Together) > 0) && Enumerable.Range(0, Math.Min(2, c.At.Count)).Any(k => (k == 0 || Word(c.At[0]) == "و") && Starts(c.At[k], AfterAll) > 0) && result.Take(r).Any(x => x.Together)) together = false;
             c.Together |= together;
             if (c.IsTime) continue;
             if (c.IsCondition) { current = c; decided = false; other = false; continue; }

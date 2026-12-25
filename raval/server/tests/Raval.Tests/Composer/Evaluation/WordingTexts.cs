@@ -47,6 +47,109 @@ internal sealed class WordingTexts(string file)
     private static PlanActor Actor(Someone p) => new() { Text = p.Said, Kind = p.Kind, Name = p.Name };
     private static PlanActor Initiator => new() { Text = "متقاضی", Kind = ActorKinds.Initiator };
 
+    // ================================================================== whole processes
+
+    private static readonly string[] Leads = ["", "بعد ", "سپس ", "پس از آن ", "در ادامه ", "در مرحله بعد "];
+    /// <summary>Openings that say themselves what they come after.</summary>
+    private static readonly string[] Opens = ["بعد", "پس", "اگر", "وقتی", "در ", "با ", "حالا", "سپس", "از ", "تا ", "برای", "نفر", "قدم", "مرحله", "حداکثر", "ظرف", "طی", "به جز"];
+
+    /// <summary>A whole process of wordings drawn from the list: a start, two to four steps, each perhaps under a condition, with a deadline, what
+    /// happens when it passes and what a refusal does, and what is told at the end.</summary>
+    /// <param name="used">The wordings it was put together from.</param>
+    public ReadingCase Mixed(Random random, List<Wording> used)
+    {
+        var made = 0;
+        T Pick<T>(IReadOnlyList<T> of) => of[random.Next(of.Count)];
+        bool Chance(double p) => random.NextDouble() < p;
+        Wording Say(string meaning, Func<Wording, bool>? but = null) { var w = Pick([.. All.Where(x => x.Meaning == meaning && (but is null || but(x)))]); used.Add(w); return w; }
+        PlanStep Step(string kind, PlanActor who, params string[] fills) => new() { Id = $"s{++made}", Kind = kind, Name = who.Text ?? "", Actor = who, Fills = [.. fills] };
+        PlanStep Notice(PlanActor to, string? channel) => new() { Id = $"s{++made}", Kind = StepKinds.Notify, Name = "اطلاع", Notice = new PlanNotice { To = to, Channel = channel } };
+
+        var people = People.ToArray();
+        random.Shuffle(people);
+        var free = new Queue<Someone>(people);
+        var entered = Entered.ToArray();
+        random.Shuffle(entered);
+        var s = Pick(Starters);
+        var (number, value) = Pick(Numbers);
+        var (choice, options) = Pick(Choices);
+        var fields = Fields.ToArray();
+        random.Shuffle(fields);
+        var (counts, chooses) = (Chance(0.5), Chance(0.3));
+        var start = fields.Take(random.Next(1, 3)).ToList();
+        if (counts) start.Insert(random.Next(start.Count + 1), number);
+        if (chooses) start.Insert(random.Next(start.Count + 1), choice);
+        var list = Join([.. start.Select(l => l == choice && chooses ? $"{l} ({string.Join("، ", options)})" : l)]);
+        var text = new List<string> { Say("begin").Said.Replace("{s}", s).Replace("{L}", list) };
+        var steps = new List<PlanStep>();
+        var each = Chance(0.12);
+        PlanStep? last = null;
+        for (int k = 0, n = random.Next(2, 5); k < n; k++)
+        {
+            var p = free.Dequeue();
+            var f = entered[k];
+            PlanStep step;
+            string body;
+            var condition = counts && Chance(0.25) ? "when more" : chooses && Chance(0.25) ? "when it is that kind" : null;
+            if (condition is not null)
+            {
+                step = Step(StepKinds.Approval, Actor(p));
+                var w = Say(condition);
+                step.OnlyIf = chooses && condition.Contains("kind", StringComparison.Ordinal) ? new PlanCondition { Text = w.Said, Field = choice, Op = ConditionOps.Eq, Value = options[1] } : new PlanCondition { Text = w.Said, Field = number, Op = ConditionOps.Gt, Value = value };
+                body = w.Said.Replace("{n}", number).Replace("{v}", value).Replace("{k}", choice).Replace("{o}", options[1]) + p.Said + (k == 0 ? " تأیید می‌کند" : " هم تأیید می‌کند");
+            }
+            else if (Chance(0.55)) { step = Step(StepKinds.Approval, Actor(p)); body = Say("approve").Said.Replace("{p}", p.Said); }
+            else if (last is { Kind: StepKinds.Approval, OnlyIf: null, Due: null, OnReject: null } && Chance(0.4)) { step = Step(StepKinds.Task, Actor(p), f); body = Say("work, handed over after an approval").Said.Replace("{p}", p.Said).Replace("{f}", f).TrimEnd('.'); }
+            else if (Chance(0.2)) { step = Step(StepKinds.Task, Actor(p), "نظر"); body = Say("an opinion").Said.Replace("{p}", p.Said); }
+            else { step = Step(StepKinds.Task, Actor(p), f); body = Say("work").Said.Replace("{p}", p.Said).Replace("{f}", f); }
+            var after = new List<string>();
+            if (!each && condition is null && Chance(0.35))
+            {
+                var (d, iso) = Pick(Times);
+                var way = Pick(["due front", "due in", "due end", "due own"]);
+                if (way is "due front" or "due in" && !body.StartsWith(p.Said + " ", StringComparison.Ordinal) || body.Contains(" باید ", StringComparison.Ordinal) || body.Contains(" هم ", StringComparison.Ordinal)) way = "due own";
+                var said = Say(way, w => !w.Said.StartsWith("باید", StringComparison.Ordinal)).Said.Replace("{d}", d).Replace("{p}", p.Said);
+                step.Due = iso;
+                if (way == "due front") body = said + body;
+                else if (way == "due in") body = $"{p.Said} {said} {body[(p.Said.Length + 1)..]}";
+                else if (way == "due end") body += said;
+                else after.Add(said);
+                if (Chance(0.35))
+                {
+                    var q = free.Dequeue();
+                    var late = Pick(["late notify, after the deadline", "late reassign, after the deadline", "late remind, after the deadline"]);
+                    after.Add(Say(late).Said.Replace("{q}", q.Said));
+                    step.Escalation = late.Contains("remind", StringComparison.Ordinal) ? new PlanEscalation { Action = "remind" } : new PlanEscalation { Action = late.Contains("reassign", StringComparison.Ordinal) ? "reassign" : "notify", To = Actor(q) };
+                }
+            }
+            if (step.Kind == StepKinds.Approval && step.Escalation is null && Chance(0.4))
+            {
+                var back = Pick(["refused, back to whoever started", "refused, over"]);
+                after.Add(Say(back).Said.Replace("{s}", s));
+                step.OnReject = back.EndsWith("over", StringComparison.Ordinal) ? "end" : "initiator";
+            }
+            text.Add((k > 0 && !Opens.Any(o => body.StartsWith(o, StringComparison.Ordinal)) ? Pick(Leads) : "") + body + ".");
+            text.AddRange(after);
+            steps.Add(step);
+            last = step;
+        }
+        string? whole = null;
+        if (each) { var (d, iso) = Pick(Times); text.Add(Say("every step").Said.Replace("{d}", d)); foreach (var x in steps) x.Due = iso; }
+        else if (Chance(0.12)) { (var d, whole) = Pick(Times); text.Add(Say("whole case").Said.Replace("{d}", d)); }
+        if (Chance(0.5))
+        {
+            var to = Pick(["notice to whoever started", "text message to whoever started", "notice to somebody"]);
+            var q = free.Dequeue();
+            text.Add(Say(to).Said.Replace("{s}", s).Replace("{q}", q.Said));
+            steps.Add(Notice(to.EndsWith("somebody", StringComparison.Ordinal) ? Actor(q) : Initiator, to.StartsWith("text", StringComparison.Ordinal) ? "sms" : null));
+        }
+        return new ReadingCase
+        {
+            Name = "mixed", Description = string.Join(' ', text), Plan = new ComposerPlan { Name = "mixed", Steps = steps, CaseDue = whole },
+            Start = [.. start.Select(l => new PlanField { Label = l, Options = chooses && l == choice ? [.. options] : [] })],
+        };
+    }
+
     /// <summary>How many texts each wording is put into.</summary>
     public const int Each = 6;
 

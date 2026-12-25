@@ -92,7 +92,8 @@ internal static class SecondLook
             // «… و بقیه را معاون شعبه»: another way of a decision
             if (!c.IsCondition && !c.Otherwise && c.At.Count > 2 && c.At.FindIndex(i => text.Word(i) is "بقیه" or "مابقی" or "سایرین") is >= 0 and <= 2 and var rest && text.Word(c.At[Math.Min(rest + 1, c.At.Count - 1)]) is "را" or "هم" or "با" && !steps.Any(s => s.OnlyIf is not null || s.Branches.Count > 0)) { yield return Said(c); continue; }
             // «هم‌زمان …»
-            if (c.At.Any(i => text.Starts(i, Lexicon.Together) > 0 && text.Word(i) is not "با") && steps.All(s => s.Kind != StepKinds.Parallel)) { yield return Said(c); continue; }
+            // (messages go out at once anyway)
+            if (c.At.Any(i => text.Starts(i, Lexicon.Together) > 0 && text.Word(i) is not "با") && !c.At.Any(i => Lexicon.Inform.Contains(text.Word(i))) && steps.All(s => s.Kind != StepKinds.Parallel)) { yield return Said(c); continue; }
             // «در غیر این صورت …»: another way, or what is done past a refusal
             if (c.Otherwise && reading.Passages.Where(p => p.Clauses.Any(x => x.Index == c.Index)).ToList() is { Count: > 0 } other && !other.Any(p => p.Otherwise || p.Act is Act.Reject or Act.Exempt or Act.End) && !reading.AfterNo(c)) { yield return Said(c); continue; }
             // «برای مبالغ کمتر از … لازم نیست»
@@ -111,6 +112,19 @@ internal static class SecondLook
         // ------------------------------------------------------------- information
         // «کارمند درخواست را با … ثبت می‌کند»: with what
         if (reading.Passages.FirstOrDefault(p => p.Act == Act.Start || p.Person) is { Labels.Count: 0, Clauses.Count: > 0 } start && start.Clauses.FirstOrDefault(c => c.HasVerb && c.At.FindIndex(i => text.Word(i) == "را") is > 0 and var ra && c.At.FindIndex(ra, i => text.Word(i) == "با") is > 0 and var with && with + 2 < c.At.Count) is { } bare) yield return Said(bare);
+        // «… (شماره دستگاه، نوع خرابی، شرح)»: a list of information of which nothing is entered, chosen from or asked
+        var known = reading.Passages.SelectMany(p => p.Labels).SelectMany(l => l.Options.Prepend(l.Label)).Concat(steps.SelectMany(s => s.Fills)).Select(ComposerText.Norm).ToHashSet(StringComparer.Ordinal);
+        foreach (var c in clauses.Where(c => !reading.Changed(c)))
+        {
+            var inside = c.At.Where(i => text.Tokens[i].InParens).ToList();
+            if (inside.Count < 3 || !inside.Skip(1).Any(i => text.Tokens[i].Comma)) continue;
+            var items = LabelReader.List(text, inside, within: true);
+            if (items.Count >= 2 && items.Any(l => Lexicon.IsData([.. ComposerText.Words(l.Label).Select(Lexicon.Read)])) && !items.Any(l => known.Contains(ComposerText.Norm(l.Label)))) yield return Said(c);
+        }
+        // «خودرو و راننده را مشخص می‌کند»: something is written down there, and nothing is
+        foreach (var p in reading.Passages.Where(p => p is { Act: Act.Work or Act.Start, Labels.Count: 0 } && p.Clauses.All(c => c.Part == 0 && !reading.Changed(c))))
+            foreach (var c in p.Clauses.Where(c => c.HasVerb && !reading.SaysNothing(c) && reading.VerbNoun(c) is "مشخص" or "تعیین" or "بارگذاری" or "پیوست" or "درج" or "وارد"))
+                if (c.At.FindIndex(i => text.Word(i) == "را" && !text.Tokens[i].InParens) is > 0 and var ra1 && text.Word(c.At[ra1 - 1]) is not ("درخواست" or "فرم" or "پرونده" or "تکلیف" or "موضوع" or "ان" or "این" or "کار" or "تقاضا" or "نتیجه")) { yield return Said(c); break; }
         // («رئیس شعبه» is no information, nor is what still holds a verb)
         foreach (var l in reading.Passages.SelectMany(p => p.Labels).Where(l => !l.YesNo))
             if (reading.IsSomebody(l.Label) || ComposerText.Words(l.Label) is { Length: > 1 } words && (words[0] is "که" or "باید" or "اگر" || words[0] == "تا" && words[1] is not ("تاریخ" or "ساعت") || words[^1] is "باید" or "که" or "تا" or "اگر" || words.Any(w => Lexicon.Continuous.Contains(w)))) yield return l.Label;

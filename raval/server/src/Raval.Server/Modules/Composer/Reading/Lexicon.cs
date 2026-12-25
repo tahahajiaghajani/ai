@@ -135,7 +135,7 @@ internal static class Lexicon
 
     /// <summary>Work named by a word that is information too («تغییر را برآورد می‌کند»): a step's name may hold it, nothing else
     /// turns on it.</summary>
-    public static readonly HashSet<string> WorkToo = Set("برآورد پیش‌بینی راه‌اندازی تحلیل چاپ باطل ابطال شارژ رزرو سفارش تعمیر حمل تخلیه اسکن تمدید تعویض پخش توزیع نظافت امحا معدوم بسته‌بندی ترخیص پلمب ترجمه جابجایی جابه‌جایی جمع‌آوری کالیبره طراحی مونتاژ");
+    public static readonly HashSet<string> WorkToo = Set("برآورد پیش‌بینی راه‌اندازی تحلیل چاپ باطل ابطال شارژ رزرو سفارش تعمیر حمل تخلیه اسکن تمدید تعویض پخش توزیع نظافت امحا معدوم بسته‌بندی ترخیص پلمب ترجمه جابجایی جابه‌جایی جمع‌آوری کالیبره طراحی مونتاژ تشکیل");
 
     /// <summary>A noun of work and the noun half of its verb («صدور» ↔ «صادر»).</summary>
     private static readonly HashSet<(string, string)> Pairs = [.. new[]
@@ -214,7 +214,7 @@ internal static class Lexicon
         "مشتری", "کاربر", "ثبت کننده", "صاحب حساب", "ارباب رجوع", "داوطلب", "پذیرنده", "گزارش دهنده", "پیشنهاد دهنده", "پیشنهاددهنده", "اعلام کننده", "شکایت کننده", "شاکی", "تقاضا کننده");
 
     /// <summary>People the organisation serves, not its own.</summary>
-    public static readonly HashSet<string> Outside = Set("مشتری مشتریان پذیرنده ارباب داوطلب شاکی صاحب");
+    public static readonly HashSet<string> Outside = Set("مشتری مشتریان پذیرنده ارباب داوطلب شاکی صاحب شرکت فروشنده پیمانکار تامینکننده میهمان مهمان خبرنگار");
 
     /// <summary>Whoever it is that starts, said before anyone is named («هر کسی کلید لازم دارد …»، «همکارمان شماره پرونده را …»).</summary>
     public static readonly string[][] Anyone = Phrases("هر کی", "هرکی", "هر کس", "هرکس", "هر کسی", "هرکسی", "هر همکاری", "هر نفر", "هر کارمندی", "هر یک از کارکنان", "هر یک از همکاران", "هریک از کارکنان", "همکارمان", "همکاران", "کارکنان", "پرسنل", "طرف", "شخص", "فرد", "یک نفر",
@@ -333,6 +333,9 @@ internal static class Lexicon
     /// <summary>What a case is about: such a word after an unknown job title is what is worked on, not part of the title
     /// («کارشناس شعبه اطلاعات چک …»).</summary>
     public static readonly HashSet<string> Things = Set("درخواست فرم شکایت پرونده پیش گزارش اطلاعات فهرست تقاضا یافته تغییر چک دستور خبر قرارداد نامه سند پیشنهاد");
+
+    /// <summary>What work is done on or with, handed over and made: never part of who does it («شعبه | کارت جدید صادر می‌کند»).</summary>
+    public static readonly HashSet<string> Goods = Set("کارت کارتها دستگاه کالا حساب کلید وسیله وسایل تجهیزات خودرو دسته چک دستهچک رمز توکن پول وجه وام تسهیلات بلیت بسته مشتری مرسوله ضمانتنامه گواهی حواله رسید سفته دسترسی قطعه لوازم اقلام صندوق قبض اسکناس");
 
     /// <summary>Nouns that name a piece of information by themselves («نظر», «رأی», «تاریخ …»).</summary>
     public static readonly HashSet<string> Data = Set("""

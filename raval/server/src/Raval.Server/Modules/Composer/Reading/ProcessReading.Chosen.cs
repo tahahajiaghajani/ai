@@ -23,6 +23,7 @@ internal sealed partial class ProcessReading
         var used = new List<(Passage In, int At, List<string> Values, Clause Last)>();
         (Passage In, int At)? about = null;
         Clause? before = null;
+        var spoken = new HashSet<int>();
         foreach (var c in Text.Clauses.Where(c => c is { IsCondition: true, At.Count: > 1 } && !_nothing.Contains(c.Index)))
         {
             if (Body(c) is not { Count: > 0 } body) { about = null; continue; }
@@ -33,6 +34,7 @@ internal sealed partial class ProcessReading
             if (found is not { } said) { about = null; continue; }
             about = (said.In, said.At);
             before = c;
+            spoken.Add(c.Index);
             var known = used.FindIndex(u => u.In == said.In && u.At == said.At);
             if (known < 0) used.Add((said.In, said.At, [.. said.Values], c));
             else
@@ -41,6 +43,22 @@ internal sealed partial class ProcessReading
                 used[known] = used[known] with { Last = c };
             }
         }
+        // «اگر افزایش باشد … و اگر کاهش باشد …»: one of two things nobody is said to enter; whoever starts knows which
+        var lone = Text.Clauses.Where(c => c is { IsCondition: true, Part: 0 } && !_nothing.Contains(c.Index) && !spoken.Contains(c.Index) && Body(c) is [var word] && Named(word)).ToList();
+        for (var k = 0; k + 1 < lone.Count; k++)
+        {
+            var (one, other) = (Body(lone[k])![0], Body(lone[k + 1])![0]);
+            if (lone[k + 1].Sentence - lone[k].Sentence is not (0 or 1) || W(one) == W(other) || Passages.FirstOrDefault(p => p.Act == Act.Start || p.Person && p.Who.Count > 0) is not { } starts || starts.Clauses.Count > 0 && starts.Clauses[0].Index > lone[k].Index) continue;
+            var label = Text.Clauses.Any(x => x.Index < lone[k].Index && x.At.Any(i => W(i) == "تغییر")) && W(one) is "افزایش" or "کاهش" ? "نوع تغییر" : "نوع درخواست";
+            if (Passages.SelectMany(p => p.Labels).Any(l => ComposerText.Norm(l.Label) == ComposerText.Norm(label))) continue;
+            starts.Labels.Add(new SaidLabel(label, [Text.Raw(one, one), Text.Raw(other, other)], null, false, one, one));
+            Remarks.Add($"شرح نمی‌گوید چه کسی «{Text.Raw(one, one)}» یا «{Text.Raw(other, other)}» بودن را وارد می‌کند؛ فیلد «{label}» به آنچه آغازکننده وارد می‌کند اضافه شد.");
+            k++;
+        }
+        // (a noun that is no finding, no result and no choice of something entered)
+        bool Named(int i) => W(i).Length > 2 && !Found.Contains(W(i)) && !Results.ContainsKey(W(i)) && !Lexicon.Findings.Contains(W(i)) && !Lexicon.Approve.Contains(W(i)) && !Lexicon.Refusal.Contains(W(i)) && !Lexicon.Data.Contains(W(i)) && !Lexicon.Negative.Contains(W(i)) && !Lexicon.Finite.Contains(W(i))
+            && W(i) is not ("چنین" or "اینطور" or "نیاز" or "ضروری" or "موافق" or "مخالف" or "خودش" or "او" or "کافی" or "ممکن")
+            && !Passages.SelectMany(p => p.Labels).Any(l => l.Options.Any(o => ComposerText.Words(o).Any(w => ProcessText.SameWord(w, W(i)))) || l.YesNo && ComposerText.Words(l.Label).Any(w => ProcessText.SameWord(w, W(i))));
         foreach (var (p, at, values, last) in used)
         {
             var label = p.Labels[at];

@@ -668,6 +668,8 @@ internal sealed partial class ReadingPlanner
                 if (to is { Kind: ActorKinds.SameAs }) Same(to, p);
                 // whoever started, named again by their job
                 else if (to is not null && (_reading.Again(to) || Starts(to))) to = new PlanActor { Text = to.Text, Kind = ActorKinds.Initiator };
+                // («به شرکت ایمیل می‌فرستد»: nor is the company it is for)
+                if (to is { Kind: ActorKinds.Role or ActorKinds.Unit, Name: { } name0 } && ComposerText.Words(name0) is [var alone0] && Lexicon.Outside.Contains(alone0) && StartedBy() is not null) to = new PlanActor { Text = to.Text, Kind = ActorKinds.Initiator };
                 // «کارمند شعبه درخواست مشتری را ثبت می‌کند. … به مشتری پیامک می‌شود»: the customer is nobody of the system
                 if (to is { Kind: ActorKinds.Initiator } && Lexicon.Outside.Contains(ComposerText.Words(to.Text).FirstOrDefault() ?? "") && StartedBy() is { } by && !ComposerText.Words(by).Any(Lexicon.Outside.Contains) && ComposerText.Words(by).Any(w => Lexicon.Jobs.Contains(w) || w is "همکار"))
                     Notes.Add($"«{PersianText.Clean(to.Text)}» آغازکنندهٔ این پرونده نیست («{PersianText.Clean(by)}» آن را ثبت می‌کند) و سامانه به کاربران خود پیام می‌دهد؛ «{NoticeName(p)}» به آغازکننده می‌رسد تا به او خبر بدهد.");
