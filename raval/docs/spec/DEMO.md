@@ -93,7 +93,11 @@ Rights:
   file holds every record;
 - the existing pruning keeps the newest export and removes older ones by `KeepDays`.
 
-`raval export [--out FILE] [--data-dir DIR] [--pg-bin DIR]` does the same from the command line.
+`raval export [--out FILE] [--force] [--data-dir DIR] [--pg-bin DIR]` does the same from the command line, with the
+same room rule (exit 2 and nothing written when the package would leave under 2 GB free on its folder's disk, unless
+`--force`; `raval backup` has the rule too, for its dump and the attachment files it copies). Where no good backup or
+export says how large the dump is (backups switched off, none succeeded yet), the dump is taken as the data of the
+database's tables without their indexes — more than a compressed dump of it, never nothing.
 
 ### 2.3 Import (restore from a file)
 

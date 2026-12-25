@@ -1002,7 +1002,8 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
   blobs mirror, retention from `BackupSettings`; its manifest and `core.backups.key_id` name the master key the dump's
   stored secrets need, never the key; a backup that would leave under 2 GB free on its folder's disk — the dump taken as
-  large as the last one and the files the mirror lacks — writes nothing and fails with the reason, told as
+  large as the last one (before there is one, as the data of the database's tables without their indexes:
+  `BackupService.DumpEstimate`) and the files the mirror lacks — writes nothing and fails with the reason, told as
   `backup.failed`, naming a folder an earlier version kept in the settings as no longer used; so does a full export —
   the dump twice, in the package and beside it while it is written, and every attachment the database names — told to
   whoever asked for it; the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
@@ -1054,7 +1055,8 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   self-signed certificate for the host name), app service `Raval` (`sc.exe`, virtual account, delayed auto
   start, recovery restart, depends on RavalDB), firewall rule, `setup-url.txt` with the first-run link, model
   files found next to the installer copied to `<data>\models`. `raval uninstall [--purge]`, `raval status`,
-  `raval backup [--out]` (raval.json copied without its secrets: no backup holds the master key), `raval restore
+  `raval backup [--out] [--force]` (raval.json copied without its secrets: no backup holds the master key; like
+  `raval export`, it writes nothing that would leave under 2 GB free on its folder's disk unless `--force`), `raval restore
   <file>` (stops the service; a backup or a package restored as a package uploaded on the Operations page is, into
   `<db>__restore` as the application's account and swapped, `docs/spec/DEMO.md` §2.3; keeps the server's key for a
   backup of it, adopts the escrowed key of `--key-file` on other hardware, refuses before replacing anything otherwise

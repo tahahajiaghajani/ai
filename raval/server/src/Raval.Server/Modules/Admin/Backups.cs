@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dapper;
+using Npgsql;
 using Raval.App;
 using Raval.Core.Access;
 using Raval.Core.Audit;
@@ -204,7 +205,7 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
 
     /// <summary>
     /// Refuses, before anything is written, a backup that would leave less than <see cref="MinFreeLeft"/> free on its folder's
-    /// disk: the dump (taken as large as the last one) and the attachment files the mirror lacks. An install upgraded from a
+    /// disk: the dump (<see cref="DumpEstimate"/>) and the attachment files the mirror lacks. An install upgraded from a
     /// version that kept its backups folder in the settings (on another disk, often) writes them in raval.json's folder — the
     /// data folder's by default — and its first backup copies every attachment there; the refusal names the folder no longer
     /// used. A disk whose room cannot be read is not checked.
@@ -212,24 +213,31 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
     private async Task EnsureRoom(string folder, CancellationToken ct)
     {
         if (VolumeOf(folder) is not { } volume) return;
-        var lastDump = await db.Scalar<long?>("""
-            select size_bytes from core.backups where status = 'ok' and kind in ('manual', 'scheduled') and size_bytes is not null
-            order by started_at desc, id desc limit 1
-            """, ct: ct) ?? 0;
-        var needed = lastDump + Store(Path.Combine(folder, "blobs"), ct).Where(f => f.Lacking).Sum(f => f.Length);
+        var dump = await db.Use(c => DumpEstimate(c, exports: false, ct), ct);
+        var needed = dump + Store(Path.Combine(folder, "blobs"), ct).Where(f => f.Lacking).Sum(f => f.Length);
         await Refuse(folder, volume, needed, "پشتیبان و رونوشت پیوست‌ها", ct);
     }
 
     /// <summary>
     /// Refuses, before anything is written, a full export (<see cref="ExportService"/>) that would leave less than
-    /// <see cref="MinFreeLeft"/> free on the backups folder's disk: the package holds the dump (taken as large as the newest
-    /// one, a backup's or an export's) and every attachment file the database names, and while it is written the dump lies
-    /// beside it once more. A disk whose room cannot be read is not checked.
+    /// <see cref="MinFreeLeft"/> free on the backups folder's disk (<see cref="ExportNeeds"/>). A disk whose room cannot be
+    /// read is not checked.
     /// </summary>
     internal async Task EnsureExportRoom(string folder, CancellationToken ct)
     {
         if (VolumeOf(folder) is not { } volume) return;
-        var dump = await db.Scalar<long?>("""
+        await Refuse(folder, volume, await db.Use(c => ExportNeeds(c, ct), ct), "خروجی کامل (پایگاه داده و همهٔ فایل‌های پیوست)", ct);
+    }
+
+    /// <summary>
+    /// The size a dump of the database is taken as: the newest good dump's — with <paramref name="exports"/> also a full
+    /// export's, its attachment files left out —; before there is one (backups switched off, none has succeeded yet, their
+    /// rows gone with a restore) the data of the database's tables without their indexes, more than a compressed dump of it
+    /// takes and never nothing.
+    /// </summary>
+    internal static async Task<long> DumpEstimate(NpgsqlConnection c, bool exports, CancellationToken ct)
+    {
+        var last = await c.ExecuteScalarAsync<long?>(new CommandDefinition(exports ? """
             select size from (
               select size_bytes as size, started_at, id from core.backups
               where status = 'ok' and kind in ('manual', 'scheduled') and size_bytes is not null
@@ -237,11 +245,42 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
               select greatest(size_bytes - coalesce(blobs_bytes, 0), 0), started_at, id from core.backups
               where status = 'ok' and kind = 'export' and size_bytes is not null
             ) x order by started_at desc, id desc limit 1
-            """, ct: ct) ?? 0;
-        var blobs = await db.Scalar<long>("""
+            """ : """
+            select size_bytes from core.backups where status = 'ok' and kind in ('manual', 'scheduled') and size_bytes is not null
+            order by started_at desc, id desc limit 1
+            """, cancellationToken: ct));
+        return last ?? await c.ExecuteScalarAsync<long>(new CommandDefinition("""
+            select coalesce(sum(pg_table_size(c.oid)), 0)::bigint from pg_class c join pg_namespace n on n.oid = c.relnamespace
+            where c.relkind in ('r', 'm') and n.nspname <> 'information_schema' and n.nspname not like 'pg\_%'
+            """, cancellationToken: ct));
+    }
+
+    /// <summary>What a full export takes on its disk: the package — the dump (<see cref="DumpEstimate"/>, a backup's or an
+    /// export's) and every attachment file the database names — and, while it is written, the dump beside it once more.</summary>
+    internal static async Task<long> ExportNeeds(NpgsqlConnection c, CancellationToken ct)
+    {
+        var dump = await DumpEstimate(c, exports: true, ct);
+        var blobs = await c.ExecuteScalarAsync<long>(new CommandDefinition("""
             select coalesce(sum(size), 0)::bigint from (select max(size) as size from core.blobs where storage_path is not null group by storage_path) x
-            """, ct: ct);
-        await Refuse(folder, volume, 2 * dump + blobs, "خروجی کامل (پایگاه داده و همهٔ فایل‌های پیوست)", ct);
+            """, cancellationToken: ct));
+        return 2 * dump + blobs;
+    }
+
+    /// <summary>
+    /// The refusal of `raval export` or `raval backup` (the command line's English) when <paramref name="needed"/> bytes would
+    /// leave less than <see cref="MinFreeLeft"/> free on the disk of <paramref name="folder"/> — the volume it is on
+    /// (<see cref="Volumes"/>), as the Operations page measures it — or null; a disk whose room cannot be read is not checked.
+    /// </summary>
+    internal static string? RoomRefusal(string folder, long needed, string what)
+    {
+        (long Free, long Total) volume;
+        try { volume = Volumes.Measure(folder); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+        if (volume.Free - needed >= MinFreeLeft) return null;
+        static string Gb(long bytes) => (Math.Max(0, bytes) / 1073741824.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+        return $"not enough room on the disk of {folder}: {what} takes about {Gb(needed)} GB and {Gb(volume.Free)} GB are free; " +
+               $"Raval leaves at least {Gb(MinFreeLeft)} GB free on that disk (the database and the attachments are often on it). Nothing was written. " +
+               "Give --out on a disk with room, free some room, or give --force to write it anyway.";
     }
 
     /// <summary>Throws, naming the folder and what to do, when <paramref name="needed"/> bytes would leave less than
