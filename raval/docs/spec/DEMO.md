@@ -434,7 +434,8 @@ Permissions:
 - `project-manager` may start invoices;
 - `finance-team` sees invoices;
 - `it.deputy` and `ceo` read risks and invoices (the sheba masked) and monitor the four processes, so the PMO's
-  dashboard reads for them as for the PMO;
+  dashboard reads for them as for the PMO; they see the workspace (view only, granted last: of its lists only
+  «پیمانکاران», which inherits it, reads for them, its sheba masked), so they open those lists from «فضاهای کاری»;
 - `managers` may start charters.
 
 Processes:

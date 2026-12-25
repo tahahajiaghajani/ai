@@ -129,8 +129,19 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
             }
         }
 
-        // every invoice, its Sheba masked
+        // every invoice, its Sheba masked — in the list they open from «فضاهای کاری» ← «مدیریت پروژه» ← «فرم‌ها و فهرست‌ها»
         var invoices = await Db.Scalar<Guid>("select id from forms.forms where key = @key and deleted_at is null", new { key = DemoPmo.InvoiceKey });
+        var risks = await Db.Scalar<Guid>("select id from forms.forms where key = @key and deleted_at is null", new { key = DemoPmo.RiskKey });
+        var workspace = await Db.Scalar<Guid>("select id from core.workspaces where key = @key", new { key = DemoPmo.WorkspaceKey });
+        foreach (var person in DemoPmo.Overseers)
+        {
+            var client = await S.As(person);
+            var spaces = (await client.GetJson("/api/workspaces")).AsArray().Select(w => w!["id"]!.GetValue<Guid>());
+            Assert.Contains(workspace, spaces);
+            var tab = (await client.GetJson($"/api/forms?workspaceId={workspace}")).AsArray().Select(f => f!["id"]!.GetValue<Guid>()).ToList();
+            Assert.Contains(invoices, tab);
+            Assert.Contains(risks, tab);
+        }
         var count = await Db.Scalar<long>("select count(*) from forms.records where form_id = @invoices and deleted_at is null and status <> 'draft'", new { invoices });
         Assert.True(count > 0);
         foreach (var person in DemoPmo.Overseers)

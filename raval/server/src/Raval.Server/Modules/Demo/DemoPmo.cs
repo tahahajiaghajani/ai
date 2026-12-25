@@ -252,6 +252,11 @@ public sealed class DemoPmo : IDemoWorkspace
             foreach (var process in new[] { riskProcess, invoiceProcess, changeProcess, charterProcess })
                 await ctx.Grant(process.SecurableId, DemoPrincipal.Person(person), "monitor",
                     "معاون فناوری اطلاعات و مدیرعامل پرونده‌های دفتر مدیریت پروژه را دنبال می‌کنند", ct: ct);
+        // ... and open the workspace from «فضاهای کاری», to reach the lists of risks and invoices: view only, last, so no form
+        // with permissions of its own copies it — only «پیمانکاران», which inherits the workspace's, reads for them (masked)
+        foreach (var person in Overseers)
+            await ctx.Grant(ws.SecurableId, DemoPrincipal.Person(person), "view_only",
+                "معاون فناوری اطلاعات و مدیرعامل فهرست ریسک‌ها و صورتحساب‌ها را از فضای کاری باز می‌کنند", ct: ct);
 
         foreach (var person in People) ctx.Hint(person, HintName);
     }
