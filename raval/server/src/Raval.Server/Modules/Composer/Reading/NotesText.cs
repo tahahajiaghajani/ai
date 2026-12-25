@@ -496,7 +496,8 @@ internal static partial class NotesText
                 if (inside.Length == 0) return " ";
                 // choices or a type belong to the word before them; more information than that is the form's
                 var before = text[..m.Index].TrimEnd();
-                var label = before.Length > 0 && Lexicon.IsData([.. ComposerText.Words(before[(before.LastIndexOfAny(['،', ',', ':', '-', '/', '+']) + 1)..]).Select(Lexicon.Read)]);
+                // («ثبت رتبه (الف، ب، ج)»: of «رتبه»)
+                var label = before.Length > 0 && Lexicon.IsData([.. ComposerText.Words(before[(before.LastIndexOfAny(['،', ',', ':', '-', '/', '+']) + 1)..]).Select(Lexicon.Read).SkipWhile(w => Lexicon.Enter.Contains(w) || w is "ورود" or "انتخاب")]);
                 var several = inside.Contains('،') || inside.Contains(',') || inside.Contains('/');
                 if (label && several) return m.Value;
                 if (IsActor(inside)) { item.Actor ??= inside; return " "; }
@@ -524,6 +525,7 @@ internal static partial class NotesText
                 if (k == 0 && segments.Count > 1 && Regex.IsMatch(segment, @"^\s*(?:فقط|تنها|اگر|اگه|وقتی)\s") && Only(segment) is { } only0) { item.When ??= only0; continue; }
                 if (k > 0 && Then().Match(segment) is { Success: true } equal && (Condition(equal.Groups["a"].Value) ?? Outcome(equal.Groups["a"].Value)) is { } if0) { item.Said.Add($"اگر {if0}، {equal.Groups["b"].Value}"); continue; }
                 if (Said(segment) && k > 0) { item.Said.Add(segment); continue; }
+                if (Works(item, segment) is { } does) { if (does.Length > 0) work.Add(does); continue; }
                 if (k > 0 && IsFields(segment)) { item.Fields.AddRange(segment.Split('+').Select(s => s.Trim())); continue; }
                 // «فروش مستقیم ، نام خریدار و قیمت فروش»
                 var comma = segment.IndexOf('،');
@@ -548,6 +550,24 @@ internal static partial class NotesText
             // «درخواست فروش - مسئول تدارکات: …» names who inside: «تأیید مدیر مستقیم» stays whole
             if (picked is not null) { item.Actor ??= item.Work; if (item.Actor == item.Work) item.Work = ""; item.Actor += "، به نوبت"; }
             return item;
+        }
+
+        /// <summary>«اعتبارسنجی، ثبت رتبه (الف، ب، ج)، مهلت ۲ روز»: some work, what is entered and by when, in one list; the work, or null when it is no such list.</summary>
+        private static string? Works(Item item, string segment)
+        {
+            var pieces = Regex.Split(segment, @"\s*[،,]\s*(?![^()]*\))").Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
+            if (pieces.Count < 2 || Said(segment)) return null;
+            string[] Read(string s) => [.. ComposerText.Words(Regex.Replace(s, @"\([^()]*\)", "")).Select(Lexicon.Read)];
+            bool Enters(string s) => Read(s) is { Length: > 1 } w && Lexicon.Enter.Contains(w[0]) && Lexicon.IsData(w[1..]);
+            if (!pieces.Any(Enters)) return null;
+            var work = new List<string>();
+            foreach (var p in pieces)
+                if (DueOf(p) is { } due) item.Due ??= due;
+                else if (Enters(p)) item.Fields.Add(p[(p.IndexOf(' ') + 1)..].Trim());
+                else if (Lexicon.IsData(Read(p))) item.Fields.Add(p);
+                else work.Add(p);
+            // (the information one enters names the work when nothing else does)
+            return work.Count > 0 ? string.Join(" و ", work) : "ثبت " + PersianText.Clean(Regex.Replace(item.Fields[0], @"\([^()]*\)", ""));
         }
 
         private void Emit(Item item)

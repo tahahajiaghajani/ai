@@ -61,6 +61,17 @@ internal sealed partial class WaysText : IWayWords
                 _labels.Add(ComposerText.Norm(l.Label));
                 if (l.Options.Count >= 2) foreach (var o in l.Options) if (_options.All(x => x.Option != o)) _options.Add((l.Label, o, ComposerText.Words(o)));
             }
+        // «ثبت رتبه (الف، ب، ج)» in a list of what somebody does: the choices of the information before them
+        for (var i = 1; i < Count; i++)
+        {
+            if (!_text.Tokens[i].Opens || _text.Tokens[i - 1].InParens) continue;
+            var from = i;
+            while (from > 0 && i - from < 4 && !(from < i && (_text.Tokens[from].Comma || _text.Tokens[from].Colon || _text.Tokens[from].Line)) && _text.SentenceOf(from - 1) == _text.SentenceOf(i) && !Lexicon.Enter.Contains(Word(from - 1)) && Word(from - 1) is not ("و" or "را" or "با" or "به" or "از" or "در" or "شامل" or "یا")) from--;
+            if (from == i || !Lexicon.IsData([.. Enumerable.Range(from, i - from).Select(Word)])) continue;
+            var to = i;
+            while (to < Count && _text.Tokens[to].InParens) to++;
+            foreach (var o in LabelReader.Options(_text, [.. Enumerable.Range(i, to - i)])) if (_options.All(x => x.Option != o)) _options.Add((_text.Raw(from, i - 1), o, ComposerText.Words(o)));
+        }
     }
 
     /// <summary>The description in the plain ways; null when it has none of the others. <paramref name="notes"/>: what they could not hold.</summary>
@@ -291,6 +302,8 @@ internal sealed partial class WaysText : IWayWords
         public string Before => from > 0 && text._text.SentenceOf(from - 1) == text._text.SentenceOf(from) ? text.Word(from - 1) : "";
         /// <summary>A part is some information the text says is entered.</summary>
         public bool Labelled(string name) => text._labels.Contains(ComposerText.Norm(this[name]));
+        /// <summary>One of the first sentences, before anybody else does anything.</summary>
+        public bool Early => text._text.SentenceOf(from) is > 0 and <= 2 && !text._text.Clauses.Where(c => c.At.Count > 0 && c.At[^1] < from).Any(c => text._who.Performers(c).Any(w => w.Actor.Kind != ActorKinds.Initiator));
         /// <summary>Somebody approved right before this (whose approval it is, is said already).</summary>
         public bool Approved => text._text.Clauses.LastOrDefault(c => c is { IsCondition: false, IsTime: false, HasVerb: true, At.Count: > 0 } && c.At[^1] < from) is { } last && last.At.Any(i => Lexicon.Approve.Contains(text.Word(i)));
         /// <summary>A part compares with a number, or names a choice.</summary>
@@ -805,7 +818,7 @@ internal sealed partial class WaysText : IWayWords
         // ------------------------------------------------------------- how long
         On("^ {who} و {who2} هر? کدام/یک/هرکدام/هریک? {dur} برای {w} وقت/فرصت/مهلت/زمان <has>", m => m.Does("who", "w") ? null : $"{m["who"]} ظرف {m["dur"]} {m["w"]} می‌کند. {m["who2"]} ظرف {m["dur"]} {m["w"]} می‌کند."),
         // «مدیر مستقیم او یک روز وقت دارد تأیید کند»
-        On("^ {who} {dur} وقت/فرصت/مهلت/زمان <has> که/تا? {rest$}", m => m.Word("rest") is "و" or "ولی" or "اما" or "اگر" || m.After("rest") || !m.Words("rest").Any(w => Lexicon.Approve.Contains(w) || Lexicon.Work.Contains(w) || Lexicon.Enter.Contains(w) || Lexicon.Review.Contains(w) || Lexicon.Decide.Contains(w)) || !m.Words("rest").Any(w => Lexicon.Finite.Contains(w)) ? null : $"{m["who"]} ظرف {m["dur"]} {m["rest"]}"),
+        On("^ {who} {dur} وقت/فرصت/مهلت/زمان <has> که/تا? {rest$}", m => m.Word("rest") is "و" or "ولی" or "اما" or "اگر" || m.After("rest") || !m.Words("rest").Any(w => Lexicon.Approve.Contains(w) || Lexicon.Work.Contains(w) || Lexicon.Enter.Contains(w) || Lexicon.Review.Contains(w) || Lexicon.Decide.Contains(w)) && !ToDo(m.Words("rest")) || !m.Words("rest").Any(w => Lexicon.Finite.Contains(w)) ? null : $"{m["who"]} ظرف {m["dur"]} {m["rest"]}"),
         On("^ {who} {dur} برای {w} وقت/فرصت/مهلت/زمان <has>", m => m.Does("who", "w") ? $"{m["who"]} {m["dur"]} وقت دارد" : $"{m["who"]} ظرف {m["dur"]} {m["w"]} می‌کند."),
         // «تأیید رئیس شعبه حداکثر ظرف ۲ روز و پرداخت حداکثر ظرف ۴۸ ساعت انجام شود»: of the steps said before
         On("^ {w} {who}? حداکثر/نهایتا? ظرف/طی/تا {dur} و {w2} {who2}? حداکثر/نهایتا? ظرف/طی/تا {dur2} {v$}", m => m.Holds("v", "شود", "بشود", "گیرد", "بگیرد", "پذیرد", "باشد", "شوند") && m.Words("v").Count() <= 4 && Whose(m, "w", "who") is { } a && Whose(m, "w2", "who2") is { } b ? $"{a} {m["dur"]} وقت دارد. {b} {m["dur2"]} وقت دارد." : null),

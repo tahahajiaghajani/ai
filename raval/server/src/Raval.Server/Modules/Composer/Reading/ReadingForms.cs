@@ -82,7 +82,7 @@ internal static class ReadingForms
         var words = ComposerText.Words(l.Label);
         // «رسانه‌های هدف (سایت، خبرگزاری، …)»: more than one of them
         var many = l.Options.Count >= 2 && (words.Length > 1 && words[1] is "ها" or "های" || words.Length > 0 && (words[0].EndsWith("های", StringComparison.Ordinal) || words[0].EndsWith("ها", StringComparison.Ordinal)));
-        var type = l.YesNo ? "checkbox" : l.List is not null ? "lookup" : LabelTypes.Settle(l.Label, many ? "multiselect" : null, l.Options.Count);
+        var type = l.Person ? "user" : l.YesNo ? "checkbox" : l.List is not null ? "lookup" : LabelTypes.Settle(l.Label, many ? "multiselect" : null, l.Options.Count);
         // «میزان اضافه‌کار (به ساعت)»، «سهم از درآمد به درصد»، «مدت قرارداد به ماه»: what it is counted in
         var unit = type is "checkbox" or "lookup" or "select" or "multiselect" ? null : l.Unit;
         if (unit is not null) type = ComposerText.Norm(unit) switch { "درصد" => "percent", "ریال" or "تومان" => "currency", _ => "number" };

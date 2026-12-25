@@ -147,7 +147,9 @@ internal static partial class ConditionReader
             // «… بیشتر از یک ماه باشد …، اگر بیشتر از ۱۰ روز باشد …»: the length of time just compared, or the only one entered
             if (field is null && !money && before.All(i => Noise.Contains(text.Word(i))) && TimeMeasure.Of(value) is not null)
                 field = (c.IsCondition ? text.Clauses.Where(x => x.IsCondition && x.Index < c.Index && x.Index >= c.Index - 8 && x.Part == c.Part) : []).Reverse().SelectMany(x => Comparisons(text, x, labels, said)).FirstOrDefault(x => x.Field is { Length: > 0 } && TimeMeasure.Of(x.Value) is not null)?.Field
-                    ?? (labels.Where(l => ComposerText.Words(l.Label) is ["مدت", ..] or ["طول", ..]).ToList() is [var lasts] ? lasts.Label : null);
+                    ?? (labels.Where(l => ComposerText.Words(l.Label) is ["مدت", ..] or ["طول", ..]).ToList() is [var lasts] ? lasts.Label : null)
+                    // («تعداد روز مرخصی»، «ساعات اضافه‌کار»: the one counted in it)
+                    ?? (labels.Where(l => Counting(l, ComposerText.Words(value).Append(to < c.At.Count ? text.Word(c.At[to]) : "").LastOrDefault(w => TimeMeasure.Of(w) is not null))).ToList() is [var many] ? many.Label : null);
             found.Add(new PlanCondition { Text = said, Field = field ?? Measured(Phrase(text, before) ?? Looked(text, c, money), [.. c.At.Skip(to).Take(1).Select(text.Word).Concat(ComposerText.Words(value))], money), Op = op, Value = value });
             past = to;
             k = Math.Max(k, to - 1);
@@ -157,6 +159,15 @@ internal static partial class ConditionReader
             && text.Clauses.LastOrDefault(x => x.Index < c.Index && (x.IsCondition || x.Inline) && x.Index >= c.Index - 6 && Comparisons(text, x, labels, said) is [{ Value: not null }]) is { } before0 && Comparisons(text, before0, labels, said) is [var other])
             found.Add(new PlanCondition { Text = said, Field = other.Field, Op = text.Word(c.At[bare]) is "بیشتر" or "بالاتر" ? (other.Op is ConditionOps.Lt ? ConditionOps.Gte : ConditionOps.Gt) : other.Op is ConditionOps.Gt ? ConditionOps.Lte : ConditionOps.Lt, Value = other.Value });
         return found;
+    }
+
+    /// <summary>Information that says how many of a unit of time: «تعداد روز مرخصی»، «میزان ساعت»، «ساعات اضافه‌کار»، but not «ساعت شروع».</summary>
+    private static bool Counting(SaidLabel l, string? unit)
+    {
+        if (unit is null || l.Options.Count > 0 || l.YesNo || LabelTypes.Of(l.Label) is "date" or "datetime" or "time") return false;
+        var words = ComposerText.Words(l.Label).Select(Lexicon.Read).ToArray();
+        bool Unit(string w) => w == unit || Lexicon.Singular(w) == unit || unit == "ساعت" && w == "ساعات" || unit == "روز" && w == "ایام";
+        return words.Length > 1 && (words[0] is "تعداد" or "میزان" or "مقدار" or "جمع" or "مجموع" or "کل" && words.Skip(1).Any(Unit) || Unit(words[0]) && words[0] != unit);
     }
 
     /// <summary>Weeks where days are entered, years where months are: the number in the unit of the one information counted so.</summary>
@@ -234,7 +245,7 @@ internal static partial class ConditionReader
         return money ? "مبلغ " + one : unit switch { "درصد" => "درصد " + one, _ when TimeMeasure.Of(unit) is not null => $"تعداد {unit} {one}", _ => "تعداد " + phrase };
     }
 
-    private static readonly HashSet<string> Measures = Lexicon.Set("مدت طول میزان مقدار سن سابقه سنوات فاصله زمان درصد سهم نرخ سود معدل حجم وزن متراژ مساحت حقوق درامد گردش تاخیر دیرکرد فروش سرمایه بدهی موجودی کسری مازاد مغایرت خسارت ضرر زیان تخفیف جریمه سقف");
+    private static readonly HashSet<string> Measures = Lexicon.Set("مدت طول میزان مقدار سن سابقه سنوات فاصله زمان درصد سهم نرخ سود معدل حجم وزن متراژ مساحت حقوق درامد گردش تاخیر دیرکرد فروش سرمایه بدهی موجودی کسری مازاد مغایرت خسارت ضرر زیان تخفیف جریمه سقف جمع مجموع");
     [GeneratedRegex(@"[\s\u200c]?(?:ها|های|هایی)$")] private static partial Regex Many();
 
     /// <summary>The words before a comparison, as a label («اگر برآورد قیمت» → «برآورد قیمت»).</summary>
@@ -322,6 +333,15 @@ internal static partial class ConditionReader
     {
         var asked = labels.Where(l => l.YesNo).ToList();
         if (asked.Count == 0) return null;
+        // «اگر معیوب بود» after «سالم است یا نه»: the question said no to by the word that denies it
+        var own0 = c.At.Select(text.Word).Where(w => w.Length > 1 && !Noise.Contains(w) && !Lexicon.Filler.Contains(w) && !Lexicon.Finite.Contains(w) && !Lexicon.Continuous.Contains(w) && !Lexicon.Done.Contains(w)).ToList();
+        if (own0.Count is >= 1 and <= 6)
+            foreach (var l in asked.AsEnumerable().Reverse())
+            {
+                var its = ComposerText.Words(l.Label).Select(Lexicon.Read).ToList();
+                if (own0.Where(w => !its.Any(x => ProcessText.SameWord(x, w))).ToList() is not [var no0] || !its.Any(x => Lexicon.Deny(x, no0) && !own0.Contains(x))) continue;
+                return new PlanCondition { Text = said, Field = l.Label, Op = negative ? ConditionOps.IsTrue : ConditionOps.IsFalse };
+            }
         // («نوع درخواست عادی» is not what «نوع درخواست فوری است» asks: each says something the other does not)
         bool Another(SaidLabel l)
         {

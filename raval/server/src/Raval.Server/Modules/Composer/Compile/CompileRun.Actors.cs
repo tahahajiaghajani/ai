@@ -60,7 +60,7 @@ internal sealed partial class CompileRun
             AskWho(s);
             return;
         }
-        if (await InUnitOfField(s, actor!) is { } placed)
+        if ((await InUnitOfField(s, actor!) ?? OfField(s, actor!)) is { } placed)
         {
             (s.Assignment, s.ActorDisplay, s.ActorResolved) = (placed.Rule, placed.Display, true);
             return;
@@ -199,6 +199,17 @@ internal sealed partial class CompileRun
             $"سمت {name} در «{field.Label}» (واحدی که در فرم انتخاب شده)");
     }
 
+    /// <summary>«کارمند» who is chosen in the case (a person field «کارمند», entered before this step): the engine reads them from the case. Null when no such field
+    /// has that name.</summary>
+    private (JsonObject Rule, string Display)? OfField(StepInfo s, PlanActor actor)
+    {
+        if (_answers.ContainsKey("actor:" + s.Id) || !string.Equals((actor.Kind ?? "").Trim(), ActorKinds.Role, StringComparison.OrdinalIgnoreCase) || !string.IsNullOrWhiteSpace(actor.Unit)) return null;
+        var name = ComposerText.Norm(actor.Name ?? actor.Text);
+        return name.Length > 0 && _forms.SelectMany(f => f.Fields).Where(f => f.Type == "user" && !f.Sensitive && (f.EnteredBy is null || s.Before.Contains(f.EnteredBy))
+                && (ComposerText.Norm(f.Label) == name || f.Aliases.Any(a => ComposerText.Norm(a) == name))).ToList() is [var field]
+            ? (new JsonObject { ["rule"] = "variable", ["variable"] = field.Key }, $"شخصی که در «{field.Label}» انتخاب شده") : null;
+    }
+
     /// <summary>A sameAs rule must name a person step done before this one on every path: the engine takes whoever did it.</summary>
     private void CheckSameAs(StepInfo s)
     {
@@ -299,6 +310,11 @@ internal sealed partial class CompileRun
                 if (people.Count > 0) Warning($"«{s.Name}» در یک پیام به همهٔ این‌ها نمی‌رسد ({string.Join("، ", names)})؛ برای کسی که پیش‌تر کاری در پرونده کرده است مرحلهٔ اطلاع‌رسانی جدا بگذارید.", s.Id);
             }
             if (names.Count > 0) { s.ActorDisplay = string.Join(" و ", names); s.ActorResolved = !asked; s.ActorReported = asked; return; }
+        }
+        if (OfField(s, actor) is { } chosen)
+        {
+            (s.NotifyTo, s.ActorDisplay, s.ActorResolved) = (Recipients(chosen.Rule, s), chosen.Display, true);
+            return;
         }
         var resolution = await Resolve(actor, s.Id, s);
         s.ActorDisplay = resolution.Display is { Length: > 0 } d ? d : PersianText.Clean(actor.Text);

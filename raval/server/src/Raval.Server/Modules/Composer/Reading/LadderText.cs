@@ -34,6 +34,10 @@ internal sealed class LadderText
         public bool Above { get; init; }
         /// <summary>«… هم»: besides those of the rungs below.</summary>
         public bool Also { get; set; }
+        /// <summary>«بالای ۸۰ ساعت مجاز نیست»: nobody's, refused.</summary>
+        public bool Refused { get; set; }
+        /// <summary>«کمتر از ۵۰۰ هزار تومان نیاز به تأیید ندارد»: nobody's, and nothing is done.</summary>
+        public bool Free { get; set; }
         public string? What { get; set; }
         /// <summary>How long it may take («ظرف سه روز»).</summary>
         public string? Within { get; set; }
@@ -284,6 +288,18 @@ internal sealed class LadderText
             var (gapFrom, gapTo) = gaps[i + 1];
             var here = who[i + 1];
             var r = rungs[i];
+            if (r.Who.Count == 0 && NoNeed(gapFrom, gapTo, to) is > 0 and var free)
+            {
+                (r.Free, r.Act, r.End) = (true, "", free);
+                if (i + 1 < rungs.Count) rungs[i + 1].Start = free;
+                continue;
+            }
+            if (r.Who.Count == 0 && here.Count == 0 && Refusing(gapFrom, gapTo, i == rungs.Count - 1) is > 0 and var refused)
+            {
+                (r.Refused, r.Act, r.End) = (true, "بسته می‌شود", refused);
+                if (i + 1 < rungs.Count) rungs[i + 1].Start = refused;
+                continue;
+            }
             if (r.Who.Count == 0)
             {
                 if (here.Count == 0) return false;
@@ -316,7 +332,48 @@ internal sealed class LadderText
             if (r.End == past) r.End = Enumerable.Range(past, to - past).FirstOrDefault(Breaks, to);
         }
         foreach (var r in rungs) if (!Words(r)) return false;
-        return true;
+        return !rungs.All(r => r.Refused || r.Free);
+    }
+
+    private static readonly string[][] Needless = Lexicon.Phrases("نیاز به تایید ندارد", "نیاز به تایید ندارند", "نیازی به تایید ندارد", "نیازی به تایید ندارند", "نیازی به تایید نیست", "احتیاج به تایید ندارد", "احتیاجی به تایید ندارد", "نیاز به تایید نداره", "نیازی به تایید نداره", "تایید لازم نیست", "تایید نمی خواهد", "تایید نمی خواهند", "تایید نمی خواد", "تایید لازم ندارد", "تایید لازم ندارند", "تایید نیاز ندارد", "بدون تایید", "بدون نیاز به تایید");
+
+    /// <summary>«کمتر از ۵۰۰ هزار تومان نیاز به تأیید ندارد (و مستقیم به حسابداری می‌رود)»: where the words that say only that end, else 0. Where it goes on to is
+    /// said again of whoever works next, else the words stay.</summary>
+    private int NoNeed(int from, int to, int end)
+    {
+        var at = from;
+        while (at < to && W(at) is "را" or "رو" or "باشد" or "باشه" or "بود" or "که" or "هیچ" or "اصلا") at++;
+        if (_text.Starts(at, Needless, to) is not (> 0 and var n)) return 0;
+        var past = at + n;
+        if (past >= to) return to;
+        if (W(past) is "و" && Enumerable.Range(past, to - past).Any(i => W(i) is "مستقیم" or "مستقیما" or "یکراست"))
+        {
+            var last = Enumerable.Range(past, to - past).FirstOrDefault(i => Lexicon.Finite.Contains(W(i)) || Lexicon.JoinedVerb(W(i)), -1);
+            var goes = _who.All(Clause([.. Enumerable.Range(past, to - past)]), labelled: true).FirstOrDefault();
+            // («… به حسابداری می‌رود. … حسابداری سند می‌زند»)
+            if (last > 0 && (last + 1 >= to || Breaks(last + 1) || last + 1 < _text.Tokens.Count && _text.SentenceOf(last + 1) != _text.SentenceOf(last)) && goes is not null && Enumerable.Range(end, Math.Max(0, _text.Tokens.Count - end)).Any(i => ProcessText.SameWord(W(i), W(goes.From)))) return last + 1;
+            return 0;
+        }
+        return Breaks(past) || _text.SentenceOf(past) != _text.SentenceOf(past - 1) ? past : 0;
+    }
+
+    private static readonly string[][] NotAllowed = Lexicon.Phrases("مجاز نیست", "مجاز نیستند", "مجاز نمی باشد", "قابل قبول نیست", "قابل پذیرش نیست", "پذیرفته نیست", "پذیرفته نمی شود", "قبول نمی شود", "امکان پذیر نیست", "ممکن نیست", "غیرمجاز است", "غیر مجاز است", "رد می شود", "رد شود", "رد بشود", "رد می گردد", "رد می شوند", "رد شوند", "رد می کنیم", "رد می شه", "رد بشه", "رد میشه", "رد میشود", "مجاز نمی شود", "انجام نمی شود");
+
+    /// <summary>«… مجاز نیست و رد می‌شود»: the words of a range that say only that it is refused; where they end, else 0.</summary>
+    private int Refusing(int from, int to, bool last)
+    {
+        var at = from;
+        while (at < to && W(at) is "را" or "رو" or "باشد" or "باشه" or "بود" or "درخواست" or "کلا" or "اصلا" or "هم" or "که" || at < to && at == from && _text.Tokens[at].Comma && _text.Starts(at, NotAllowed, to) == 0 && W(at) is "درخواست") at++;
+        var said = 0;
+        while (at < to && _text.Starts(at, NotAllowed, to) is > 0 and var n)
+        {
+            at += n;
+            said++;
+            if (at < to && W(at) is "و" or "پس" && Enumerable.Range(at + 1, 2).FirstOrDefault(k => k < to && _text.Starts(k, NotAllowed, to) > 0) is > 0 and var more) at = more;
+        }
+        if (said == 0) return 0;
+        // (what is said after it holds in that case alone)
+        return last ? at >= to ? to : 0 : at >= to || Breaks(at) ? at : 0;
     }
 
     /// <summary>What a rung says besides its range and who: the work, what is measured, whether it comes on top.</summary>
@@ -324,9 +381,17 @@ internal sealed class LadderText
     {
         var rest = Enumerable.Range(r.Start, r.End - r.Start).Where(i => (i < r.From || i > r.To) && !r.Who.Any(w => i >= w.From && i <= w.To)).ToList();
         while (rest.Count > 0 && rest[0] < r.From && _text.Starts(rest[0], Lexicon.Leads) is > 0 and var lead) rest.RemoveRange(0, Math.Min(lead, rest.Count));
+        if (r.Refused || r.Free)
+        {
+            var of = rest.Where(i => i < r.From && !Wrapping.Contains(W(i))).ToList();
+            if (of.Count > 0) r.What = _text.Raw(of[0], of[^1]);
+            return of.Count <= 4 && !of.Any(i => Lexicon.Finite.Contains(W(i)) || Lexicon.JoinedVerb(W(i)));
+        }
         // («… را کمیته اعتباری که در این موارد کار کمیتهٔ هزینه را هم انجام می‌دهد»: a remark on who that is)
         if (rest.FindIndex(i => i == r.Who[^1].To + 1 && W(i) == "که") is >= 0 and var remark) rest.RemoveRange(remark, rest.Count - remark);
-        r.Also = rest.Any(i => W(i) is "هم" or "نیز" or "علاوه") && !rest.Any(i => W(i) is "کافی" or "فقط" or "تنها");
+        // («هم مدیر مالی و هم معاون شعبه»: the two of them, none on top of the rungs before)
+        var both = r.Who.Count > 1 && rest.Count(i => W(i) == "هم") > 1 && rest.Any(i => W(i) == "هم" && i + 1 == r.Who[0].From);
+        r.Also = rest.Any(i => W(i) is "هم" or "نیز" or "علاوه") && !both && !rest.Any(i => W(i) is "کافی" or "فقط" or "تنها");
         var approves = rest.Any(i => Lexicon.Approve.Contains(W(i)) || W(i) is "اوکی");
         var past = Math.Max(r.To, r.Who[^1].To);
         var after = rest.Where(i => i > past).SkipWhile(i => W(i) is "را" or "رو" or "باید" or "هم" or "نیز" or "ان" or "انها").ToList();
@@ -428,15 +493,16 @@ internal sealed class LadderText
         var also = rungs.Any(r => r.Also);
         var money = rungs.Any(r => r.Low?.Currency is not null || r.High?.Currency is not null || r.Low?.Scaled is true || r.High?.Scaled is true);
         var what = rungs.Select(r => r.What).FirstOrDefault(w => w is not null && (!money || ComposerText.Words(w).Any(x => Money.Contains(x)))) ?? (money ? "مبالغ" : rungs.Select(r => r.What).FirstOrDefault(w => w is not null));
-        var closed = !also && (rungs[0].Low is null && rungs[^1].High is null || rungs[0].High is null && rungs[^1].Low is null) && rungs.Zip(rungs.Skip(1)).All(p => p.First.High is { } h && p.Second.Low is { } l && h.Value == l.Value || p.First.Low is { } x && p.Second.High is { } y && x.Value == y.Value);
+        var closed = !also && !rungs.Any(r => r.Free) && (rungs[0].Low is null && rungs[^1].High is null || rungs[0].High is null && rungs[^1].Low is null) && rungs.Zip(rungs.Skip(1)).All(p => p.First.High is { } h && p.Second.Low is { } l && h.Value == l.Value || p.First.Low is { } x && p.Second.High is { } y && x.Value == y.Value);
         var said = new StringBuilder();
         for (var i = 0; i < rungs.Count; i++)
         {
             var r = rungs[i];
+            if (r.Free) continue;
             // (the verb said once for all of them, with its time unless this one has its own)
-            var of = r.Act is not null ? r : rungs.Skip(i + 1).FirstOrDefault(x => x.Act is not null) ?? rungs.Take(i).LastOrDefault(x => x.Act is not null);
+            var of = r.Act is not null ? r : rungs.Skip(i + 1).FirstOrDefault(x => x is { Act: not null, Refused: false, Free: false }) ?? rungs.Take(i).LastOrDefault(x => x is { Act: not null, Refused: false, Free: false });
             var act = ((r.Within ?? of?.Within) is { } within ? within + " " : "") + (of?.Act ?? "تأیید می‌کند");
-            var who = _text.Raw(r.Who[0].From, r.Who[^1].To);
+            var who = r.Refused ? "پرونده" : _text.Raw(r.Who[0].From, r.Who[^1].To);
             var limit = (r.Low, r.High) switch
             {
                 (null, null) => null,

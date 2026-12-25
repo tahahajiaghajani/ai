@@ -73,7 +73,7 @@ internal sealed partial class ReadingPlanner
         foreach (var told in reading.Untold)
             Notes.Add($"شرح می‌گوید هنگام رد، {(told.Toward is { } whom ? $"به «{PersianText.Clean(whom.Text)}»" : "")} هم خبر داده شود. برای این حالت پیام جدا گذاشته نشد: پرونده برمی‌گردد و گیرندهٔ آن در کارتابل خود می‌بیند.".Replace("  ", " ", StringComparison.Ordinal));
         // «برای مبالغ بالای …» where two amounts were entered: which of them was taken is told
-        var amounts = _labels.Where(l => LabelTypes.Of(l.Label) == "currency").Select(l => l.Label).Distinct().ToList();
+        var amounts = _labels.Where(l => !l.YesNo && LabelTypes.Of(l.Label) == "currency").Select(l => l.Label).Distinct().ToList();
         if (amounts.Count > 1)
             foreach (var c in TextEvidence.Conditions(PlanParser.Flatten(Plan.Steps)).Where(c => c.Field is { } f && c.Text is not null && amounts.Any(a => PlanParser.SameLabel(a, f)) && !ComposerText.Words(f).Where(w => !Lexicon.Filler.Contains(w)).All(w => ComposerText.Words(c.Text).Any(x => ProcessText.SameWord(x, w)))).DistinctBy(c => c.Text))
                 Notes.Add($"شرح نمی‌گوید «{c.Text}» دربارهٔ کدام مبلغ است؛ «{c.Field}» گرفته شد.");
