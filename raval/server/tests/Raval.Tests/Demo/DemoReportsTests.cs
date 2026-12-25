@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
 using Raval.Modules.Demo;
 using Raval.Tests.Infrastructure;
 using Xunit.Abstractions;
@@ -168,6 +169,54 @@ public sealed class DemoReportsTests(DemoFixture demo, ITestOutputHelper output)
         // nobody else is told, nor twice: the alert goes to the one who made it, checked once a day
         Assert.Equal(1, await Db.Scalar<long>("select count(*) from core.notifications where kind = 'report.alert' and title = @title",
             new { title = "هشدار گزارش: " + DemoReports.Pmo.Alert }));
+    }
+
+    /// <summary>
+    /// «ریسک‌های باز» (and its alert, on the critical ones) counts a risk while its case runs: a critical risk counts from its
+    /// start, stays counted when its closing review sends it back with a closing date written, and is no longer counted once
+    /// the review closes it — without a closing date, which the close step does not require.
+    /// </summary>
+    [DbFact]
+    public async Task ARiskIsOpenWhileItsCaseRunsWhateverItsClosingDate()
+    {
+        var report = await ReportId(DemoReports.Pmo.OpenRisks);
+        async Task<(long Critical, long Open)> Counts()
+        {
+            // as the report reads the records now (a run's result is otherwise kept a minute)
+            demo.App.Services.GetRequiredService<Raval.Modules.Reports.ReportCache>().Clear();
+            var row = (await (await S.As(DemoReports.Pmo.Owner)).PostJson($"/api/reports/{report}/run", new { }))["result"]!["rows"]!.AsArray().Single()!;
+            return (Number(row["m0"]), Number(row["m1"]));
+        }
+        var before = await Counts();
+        Assert.True(before.Critical > 0, $"seeded critical open risks: {before}");
+        var c = await S.Start("infra.head", DemoPmo.RiskKey, new
+        {
+            project = "PRJ-103", title = "قطع هم‌زمان هر دو مسیر شبکهٔ مرکز داده", category = "technical",
+            description = "هر دو مسیر ارتباطی مرکز داده از یک کانال کابل می‌گذرند.", causes = "طراحی قدیمی کانال کابل",
+            consequences = "قطع همهٔ سامانه‌های شعب",
+        });
+        Assert.Equal((before.Critical, before.Open + 1), await Counts());
+        await S.Step(c, DemoPmo.Risk.Assessment, "pm.hosseini", data: new
+        {
+            probability = 4, impact = 4, riskOwner = await S.UserValue("infra.head"), strategy = "mitigate",
+            responseActions = "مسیر دوم از کانال جداگانه کشیده شود.", deadline = DemoScenario.Day(20),
+        });
+        // 4 × 4 = 16: critical
+        Assert.Equal((before.Critical + 1, before.Open + 1), await Counts());
+        await S.Complete("legal.head", await S.ExpectQueue(c, DemoPmo.Risk.Committee, "it.deputy", "pmo.head", "fin.deputy", "legal.head"),
+            data: new { committeeDecision = "approved", committeeNote = "مسیر دوم تصویب شد." });
+        await S.Step(c, DemoPmo.Risk.Actions, "infra.head", data: new { actionsTaken = "مسیر دوم از کانال شمالی کشیده شد." });
+        await S.Step(c, DemoPmo.Risk.Close, "pm.hosseini", "reject", new { monitoringNotes = "آزمون قطع مسیر انجام نشده است.", closedOn = DemoScenario.Day(0) },
+            "آزمون قطع مسیر اول را انجام دهید.");
+        Assert.Equal((before.Critical + 1, before.Open + 1), await Counts());
+        await S.Step(c, DemoPmo.Risk.Actions, "infra.head", data: new { actionsTaken = "آزمون قطع مسیر اول بی‌وقفه گذشت." });
+        // the review that closes it clears the date the earlier one wrote: closed without a closing date
+        await S.Step(c, DemoPmo.Risk.Close, "pm.hosseini", "approve", new { monitoringNotes = "دو هفته پایش شد.", closedOn = (string?)null });
+        await S.ExpectEnd(c, DemoPmo.Risk.Closed);
+        Assert.Null(await Db.Scalar<string?>("""
+            select r.data->>'closedOn' from forms.records r join bpm.instances i on i.record_id = r.id where i.number = @number
+            """, new { number = c.Number }));
+        Assert.Equal(before, await Counts());
     }
 
     // ============================================================================================ helpers

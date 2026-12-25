@@ -162,10 +162,15 @@ public sealed class DemoReports : IDemoWorkspace
             Spec(invoice, [], [Measure("sum", "amount", "مبلغ تأییدشده"), Count("صورتحساب‌های تأییدشده")],
                 filters: Cond("voucherNumber", "notEmpty"), timeRange: new JsonObject { ["field"] = "invoiceDate", ["preset"] = "this_year" }),
             Visual("kpi"), ct);
+        // open: its case still runs — until «ریسک بسته شد», with or without the closing date (the close step does not require
+        // it), and a risk sent back to its owner stays open whatever date was written; whoever reads the risk but not its case
+        // (its status reads empty to them) has the closing date alone
+        JsonObject StillOpen() => Any(Cond("caseStatus", "in", new JsonArray("active", "suspended")),
+            All(Cond("caseStatus", "empty"), Cond("closedOn", "empty")));
         var open = await Report(ctx, Pmo.Owner, ws, Pmo.OpenRisks, "ریسک‌هایی که هنوز بسته نشده‌اند و آن‌هایی که امتیازشان بحرانی است",
             Spec(risk, [], [
-                Count("ریسک‌های بحرانی باز", All(Cond("score", "gte", 15), Cond("closedOn", "empty"))),
-                Count("ریسک‌های باز", Cond("closedOn", "empty")),
+                Count("ریسک‌های بحرانی باز", All(Cond("score", "gte", 15), StillOpen())),
+                Count("ریسک‌های باز", StillOpen()),
                 Count("همهٔ ریسک‌ها"),
             ]), Visual("kpi").With("goals", new JsonObject { ["m0"] = new JsonObject { ["better"] = "lower", ["target"] = 0, ["critical"] = 1 } }), ct);
         var byCategory = await Report(ctx, Pmo.Owner, ws, Pmo.RisksByCategory, "ریسک‌های هر دسته به تفکیک سطح (امتیاز احتمال × اثر)",
@@ -351,6 +356,8 @@ public sealed class DemoReports : IDemoWorkspace
     }
 
     private static JsonObject All(params JsonObject[] conditions) => new() { ["all"] = new JsonArray([.. conditions]) };
+
+    private static JsonObject Any(params JsonObject[] conditions) => new() { ["any"] = new JsonArray([.. conditions]) };
 
     private static JsonObject Visual(string type, string? measure = null) =>
         measure is null ? new JsonObject { ["type"] = type } : new JsonObject { ["type"] = type, ["measure"] = measure };
