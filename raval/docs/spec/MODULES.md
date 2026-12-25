@@ -224,7 +224,9 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   `/api/forms/{id}/print-templates` (CRUD, `POST …/preview`), and `GET /api/verify/{token}` without sign-in.
 - **Web:** workspace tab «فرم‌ها و فهرست‌ها», designer page (tab «قالب‌های چاپ»), form fill page (`/forms/:key/new`),
   records list page with views, record page (data, history, comments, permissions, «چاپ» with the templates and
-  «چاپ‌های پیشین»), nav item «فرم‌های من» (work), and `/verify/:token` outside the sign-in and the shell (a module's
+  «چاپ‌های پیشین»), nav item «فرم‌های من» (work; `GET /api/forms/mine` lists the forms everyone fills on their page
+  first — an assignment in force lets everyone add records and `itemLevel.edit` is not `none` —, then by title: the
+  home page's widget shows the first six), and `/verify/:token` outside the sign-in and the shell (a module's
   `publicRoutes`).
 
 ## 2. Process engine & Kartable — owner: process

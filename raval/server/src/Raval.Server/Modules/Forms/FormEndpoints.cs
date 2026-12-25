@@ -64,6 +64,18 @@ public static class FormEndpoints
             var visible = await forms.Visible(who, null, null, null, false, ct);
             var submit = visible.Where(x => x.Form.CurrentVersion is not null && x.Perms.Has(Perm.AddItems)
                                             && (x.Form.LiveSettings.ItemEdit != "none" || x.Perms.Has(Perm.ManageLists))).ToList();
+            // the forms everyone fills here first (an assignment in force lets everyone add records, and they are added on the
+            // form's page, not only through a process: the organisation's own requests, suggestions …), then by title — the
+            // home page's widget shows the first few, also to whoever may fill or manage many more
+            var everyones = (await db.Query<Guid>("""
+                select s.id from iam.securables s
+                join iam.role_assignments ra on ra.securable_id = s.acl_id
+                join iam.permission_levels pl on pl.id = ra.permission_level_id
+                where s.id = any(@ids) and ra.principal_type = 'everyone' and ra.effect = 'allow' and ra.condition is null
+                  and (pl.permissions & @add) <> 0
+                  and (ra.valid_from is null or ra.valid_from <= now()) and (ra.valid_to is null or ra.valid_to > now())
+                """, new { ids = submit.Select(x => x.Form.SecurableId).ToArray(), add = (long)Perm.AddItems }, ct)).ToHashSet();
+            submit = [.. submit.OrderBy(x => everyones.Contains(x.Form.SecurableId) && x.Form.LiveSettings.ItemEdit != "none" ? 0 : 1)];
             var allowed = visible.ToDictionary(x => x.Form.Id, x => x.Form);
             var mine = await db.Rows("""
                 select r.id, r.form_id, f.key as form_key, f.title as form_title, f.kind as form_kind, r.number, r.title, r.status,

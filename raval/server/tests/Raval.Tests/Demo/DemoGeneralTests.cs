@@ -28,7 +28,9 @@ public sealed class DemoGeneralTests(DemoFixture demo, ITestOutputHelper output)
         {
             var mine = await (await S.As(account)).GetJson("/api/forms/mine");
             var keys = (mine["forms"] as JsonArray ?? []).Select(f => f!["key"]!.GetValue<string>()).ToList();
-            Assert.True(keys.Contains(DemoGeneral.HelpDeskKey) && keys.Contains(DemoGeneral.SuggestionsKey), $"{account}'s «فرم‌های من»: {string.Join(", ", keys)}");
+            // the home page's widget shows the first six (MyFormsWidget), also to whoever may fill many more
+            var shown = keys.Take(6).ToList();
+            Assert.True(shown.Contains(DemoGeneral.HelpDeskKey) && shown.Contains(DemoGeneral.SuggestionsKey), $"{account}'s «فرم‌های من»: {string.Join(", ", keys)}");
         }
     }
 
