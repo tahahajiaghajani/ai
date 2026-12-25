@@ -16,6 +16,7 @@ using Raval.Core.Persian;
 using Raval.Core.Resources;
 using Raval.Core.Seed;
 using Raval.Core.Security;
+using Raval.Core.Storage;
 
 namespace Raval.Modules.Admin;
 
@@ -659,6 +660,7 @@ public static partial class StagedRestore
                     where status = 'running'
                     """, new { error = $"در {FaThe} بازگردانده‌شده در جریان بود." });
                 if (stopped > 0) log.Info($"{stopped} export or backup job(s) the {Noun} was written during were cancelled");
+                await CheckBlobRows(c, ct);
                 // the stored secrets, with the key the restored server will use (the outcome's unreadableSecrets is asked of
                 // the live database once the key is settled, Finish)
                 var keyInUse = r.Plan == "adopt" ? _adoptKey : options.Security.MasterKey;
@@ -685,6 +687,35 @@ public static partial class StagedRestore
             log.Step("attachment store (missing files only)");
             _blobs = Backups.CopyTree(blobs, options.BlobsDir, onlyMissing: true);
             log.Info($"{_blobs.Files} missing files copied ({ModelFiles.FormatSize(_blobs.Bytes)})");
+        }
+
+        /// <summary>
+        /// The attachment rows name their content in the store (<c>ab/cd/&lt;sha256&gt;</c>, <see cref="BlobStore.StorePath"/>),
+        /// never a path of their own: a row of the package or backup that names another — a rooted path, one that climbs out
+        /// of the store — is pointed back at its content, and one written "after" now stops giving its uploader the day of access
+        /// to an unattached upload (<see cref="UploaderBlobAccess"/>) from now on. The store never serves, reads or
+        /// collects a file such a row names anyway (<see cref="BlobStore.PathOf"/>); the person who restored is told.
+        /// </summary>
+        private async Task CheckBlobRows(NpgsqlConnection c, CancellationToken ct)
+        {
+            const string Canonical = "substr(sha256, 1, 2) || '/' || substr(sha256, 3, 2) || '/' || sha256";
+            var named = await c.ExecuteScalarAsync<long>(new CommandDefinition(
+                $"select count(*) from core.blobs where sha256 !~ '^[0-9a-f]{{64}}$' or replace(storage_path, '\\', '/') <> {Canonical}", cancellationToken: ct));
+            if (named > 0)
+            {
+                await c.ExecuteAsync(new CommandDefinition($$"""
+                    update core.blobs set storage_path = {{Canonical}}
+                    where sha256 ~ '^[0-9a-f]{64}$' and replace(storage_path, '\', '/') <> {{Canonical}}
+                    """, cancellationToken: ct));
+                Warn($"{named} attachment row(s) of the {Noun} named a path outside the attachment store: pointed back at their content, never served",
+                    $"{PersianText.ToPersianDigits(named.ToString(CultureInfo.InvariantCulture))} ردیف فایل در {FaThe} بازگردانده‌شده مسیری بیرون از مخزن پیوست‌ها داشت؛ " +
+                    "هیچ فایلی از بیرون مخزن به جای آن داده نمی‌شود.");
+            }
+            var later = await c.ExecuteAsync(new CommandDefinition(
+                "update core.blobs set created_at = now() - interval '1 day' where created_at > now() + interval '5 minutes'", cancellationToken: ct));
+            if (later > 0)
+                Warn($"{later} attachment row(s) of the {Noun} were written after now: their time is put back",
+                    $"{PersianText.ToPersianDigits(later.ToString(CultureInfo.InvariantCulture))} ردیف فایل در {FaThe} بازگردانده‌شده زمانی پس از اکنون داشت؛ زمانش به گذشته برگردانده شد.");
         }
 
         /// <summary>The warning of stored secrets that do not open with the key in use (<see cref="Backups.ProbeSecrets"/>):

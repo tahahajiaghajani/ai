@@ -168,8 +168,9 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
                     await LockContent(tx, sha, ct);
                     var b = await c.QueryFirstOrDefaultAsync<BlobInfo>(tx.Cmd("delete from core.blobs where id = @id returning *", new { id }, ct));
                     if (b is null || await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from core.blobs where sha256 = @sha)", new { sha }, ct))) return;
-                    file = PathOf(b);
-                    if (!File.Exists(file)) return;
+                    // a row that names no file of the store (BlobStore.PathOf) goes without touching any file
+                    file = FileOf(b);
+                    if (file is null || !File.Exists(file)) return;
                     // set aside while the lock is held (an upload of the same content waits for it), deleted after the commit
                     aside = file + ".collected-" + Guid.NewGuid().ToString("N");
                     File.Move(file, aside);
@@ -211,15 +212,47 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
     public Task<BlobInfo?> Get(Guid id, CancellationToken ct = default) =>
         db.One<BlobInfo>("select * from core.blobs where id = @id", new { id }, ct);
 
-    public string PathOf(BlobInfo b) => Path.Combine(options.BlobsDir, b.StoragePath);
+    /// <summary>
+    /// The file of a blob, always inside the store: its storage path must be the one the store writes for its content
+    /// (<c>ab/cd/abcd…</c> of its own SHA-256, either separator: <see cref="StorePath"/>). A row naming any other path — a
+    /// rooted one, one that climbs out with <c>..</c>, another content's file — names no file: such a row, made up by a
+    /// restored package or written by the database's account, must not have a file elsewhere on the server (raval.json,
+    /// the system's files) served, read or collected as an attachment. It reads as a missing file
+    /// (<see cref="BlobFileMissingException"/>; the API answers 404).
+    /// </summary>
+    public string PathOf(BlobInfo b) =>
+        FileOf(b) ?? throw new BlobFileMissingException($"blob {b.Id} names a path outside the attachment store ({b.StoragePath})");
 
-    public Stream Open(BlobInfo b) => new FileStream(PathOf(b), FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+    /// <summary>The file of a blob inside the store (<see cref="PathOf"/>), or null when its row names no file of it.</summary>
+    private string? FileOf(BlobInfo b)
+    {
+        if (StorePath(b.Sha256 ?? "") is not { } rel || (b.StoragePath ?? "").Replace('\\', '/') != rel) return null;
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.BlobsDir)) + Path.DirectorySeparatorChar;
+        var full = Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
+        return full.StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ? full : null;
+    }
+
+    /// <summary>Where the store keeps a content (<c>ab/cd/abcd…</c>, '/' separated), or null for what is not a SHA-256 in
+    /// lower-case hex.</summary>
+    public static string? StorePath(string sha256) =>
+        sha256.Length == 64 && sha256.All(ch => ch is >= '0' and <= '9' or >= 'a' and <= 'f') ? $"{sha256[..2]}/{sha256[2..4]}/{sha256}" : null;
+
+    public Stream Open(BlobInfo b)
+    {
+        var path = PathOf(b);
+        try { return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { throw Missing(b); }
+    }
 
     public async Task<byte[]> ReadAll(Guid id, CancellationToken ct = default)
     {
         var b = await Get(id, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
-        return await File.ReadAllBytesAsync(PathOf(b), ct);
+        var path = PathOf(b);
+        try { return await File.ReadAllBytesAsync(path, ct); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { throw Missing(b); }
     }
+
+    private static BlobFileMissingException Missing(BlobInfo b) => new($"the file of blob {b.Id} is not in the attachment store");
 
     /// <summary>
     /// Runs the bank's antivirus command on the uploaded file: exit code 0 is clean, anything else rejects the file.
@@ -350,6 +383,10 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
     /// scripts, plugins, forms or same-origin access even when a browser shows the file.</summary>
     public const string SandboxPolicy = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox";
 }
+
+/// <summary>A blob's file is not in the store, or its row names a path outside it (<see cref="BlobStore.PathOf"/>): a
+/// missing file to every reader of the file (the API answers 404).</summary>
+public sealed class BlobFileMissingException(string message) : FileNotFoundException(message);
 
 public sealed class UploaderBlobAccess(Db db) : IBlobAccess
 {

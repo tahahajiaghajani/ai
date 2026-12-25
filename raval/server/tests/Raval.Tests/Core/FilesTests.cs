@@ -179,6 +179,48 @@ public class FilesTests(TestApp app) : IClassFixture<TestApp>
         }
     }
 
+    /// <summary>
+    /// A file row names its content in the store, never a path: a storage path that is rooted, climbs out of the store or
+    /// names another content's file — what a restored package or the database's account could write — serves nothing
+    /// (404, whoever may read the row) and its collection deletes no file but the store's. Its own path serves it, written
+    /// with either separator (Windows writes «\»).
+    /// </summary>
+    [DbFact]
+    public async Task AFileRowNeverNamesAFileOutsideTheStore()
+    {
+        await app.CreateUser("path_user");
+        var c = await app.Login("path_user");
+        var secret = Path.Combine(app.Options.DataDir, "secret-" + Guid.NewGuid().ToString("N") + ".txt");
+        File.WriteAllText(secret, "TOP-SECRET");
+        var file = await Upload(c, "mine.txt", "my own text", "text/plain");
+        var other = await Upload(c, "other.txt", "another text", "text/plain");
+        async Task<string> StoragePathOf(Guid id) => (await app.Database.Db.Scalar<string>("select storage_path from core.blobs where id = @id", new { id }))!;
+        var own = await StoragePathOf(file.Id);
+        foreach (var path in new[] { secret, Path.GetRelativePath(app.Options.BlobsDir, secret), await StoragePathOf(other.Id), "../../" + own })
+        {
+            await app.Database.Db.Exec("update core.blobs set storage_path = @path where id = @id", new { path, id = file.Id });
+            using var r = await c.GetAsync($"/api/files/{file.Id}");
+            var body = await r.Content.ReadAsStringAsync();
+            Assert.True(r.StatusCode == HttpStatusCode.NotFound, $"{path}: {(int)r.StatusCode} {body}");
+            Assert.DoesNotContain("TOP-SECRET", body);
+            Assert.DoesNotContain("another text", body);
+        }
+        foreach (var path in new[] { own.Replace('\\', '/'), own.Replace('/', '\\') })
+        {
+            await app.Database.Db.Exec("update core.blobs set storage_path = @path where id = @id", new { path, id = file.Id });
+            using var r = await c.GetAsync($"/api/files/{file.Id}");
+            Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+            Assert.Equal("my own text", await r.Content.ReadAsStringAsync());
+        }
+
+        // collecting a row that names a file outside the store deletes the row, not the file
+        var doomed = await Upload(c, "doomed.txt", "doomed text", "text/plain");
+        await app.Database.Db.Exec("update core.blobs set storage_path = @secret where id = @id", new { secret, id = doomed.Id });
+        await app.Services.GetRequiredService<Raval.Core.Storage.BlobStore>().Collect([doomed.Id]);
+        Assert.False(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.blobs where id = @id)", new { id = doomed.Id }));
+        Assert.Equal("TOP-SECRET", File.ReadAllText(secret));
+    }
+
     private static async Task<bool> Eventually(Func<bool> check)
     {
         for (var i = 0; i < 50; i++)

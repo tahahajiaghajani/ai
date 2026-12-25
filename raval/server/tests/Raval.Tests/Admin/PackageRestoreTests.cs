@@ -497,30 +497,51 @@ public class PackageRestoreTests
 
     /// <summary>
     /// A package is another server's database, written as its author liked: nothing in it chooses a program this server
-    /// runs. The antivirus command an upload runs is raval.json's (machine configuration); one the package's storage
-    /// settings name — as an earlier version kept it — is not run, as the service's account or at all.
+    /// runs, nor a file of this server it serves. The antivirus command an upload runs is raval.json's (machine
+    /// configuration); one the package's storage settings name — as an earlier version kept it — is not run. A file row
+    /// that names a path outside the attachment store is pointed back at its content (and told of), one written «after»
+    /// the restore gives no day of access from now on, and nothing outside the store is served for them; an export row
+    /// serves only an export file of the size it recorded, never another file of the server.
     /// </summary>
     [DbFact]
-    public async Task A_package_chooses_no_program_the_server_runs()
+    public async Task A_package_chooses_no_program_the_server_runs_and_no_file_it_serves()
     {
         var export = Temp("crafted.ravbak");
         var marker = Temp("antivirus-ran");
         var command = OperatingSystem.IsWindows()
             ? $"cmd.exe /c echo ran > \"{marker}\" & rem {{file}}"
             : $"/bin/sh -c \"touch '{marker}'\" {{file}}";
+        await using var b = await PackageServer.Start();
+        // what the package's rows name on this server: a file of its data folder, and an export of it written before the
+        // restore (whose name a package could guess, not its size)
+        var secret = Path.Combine(b.Options.DataDir, "secret.txt");
+        File.WriteAllText(secret, "TOP-SECRET");
+        var earlier = Path.Combine(b.Options.DataDir, "raval-export-14040101-120000.ravbak");
+        File.WriteAllText(earlier, "TOP-SECRET export of this server");
+        var sha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData("x"u8));
+        Guid rooted = Uuid7.New(), climbing = Uuid7.New(), secretExport = Uuid7.New(), guessedExport = Uuid7.New();
         await using (var a = await PackageServer.Start())
         {
-            await a.User("pkg_author", admin: true);
+            var authorId = await a.User("pkg_author", admin: true);
             await using (var c = await a.Open())
                 await c.ExecuteAsync("""
                     insert into core.settings (key, value) values ('storage', jsonb_build_object('antivirusCommand', @command::text))
-                    on conflict (key) do update set value = excluded.value
-                    """, new { command });
+                    on conflict (key) do update set value = excluded.value;
+                    insert into core.blobs (id, sha256, size, content_type, file_name, storage_path, scan_status, created_by, created_at) values
+                      (@rooted, @sha, 10, 'text/plain', 'a.txt', @secret, 'clean', @authorId, now()),
+                      (@climbing, @sha, 10, 'text/plain', 'b.txt', '../secret.txt', 'clean', @authorId, now() + interval '10 years');
+                    insert into core.backups (id, kind, status, file_name, directory, size_bytes) values
+                      (@secretExport, 'export', 'ok', 'secret.txt', @dir, @secretSize),
+                      (@guessedExport, 'export', 'ok', 'raval-export-14040101-120000.ravbak', @dir, 1234);
+                    """, new
+                {
+                    command, rooted, climbing, sha, secret, authorId, secretExport, guessedExport, dir = b.Options.DataDir,
+                    secretSize = new FileInfo(secret).Length,
+                });
             await BackupPackage.Write(a.Options, a.Options.Db.Database, a.Options.BlobsDir, export, "export", CancellationToken.None);
         }
         try
         {
-            await using var b = await PackageServer.Start();
             await b.User("dst_admin", admin: true);
             var admin = await b.Login("dst_admin");
             var (status, info) = await PackageServer.Upload(admin, export);
@@ -543,6 +564,35 @@ public class PackageRestoreTests
             // the administrators (the package's, now) are told it is there and not run
             var shown = await author.GetJson("/api/admin/antivirus");
             Assert.Equal(command, shown.Str("earlier"));
+
+            // the file rows name their content again, the one «written after» the restore no longer counts as just uploaded,
+            // and the person who restored is told
+            var store = $"{sha[..2]}/{sha[2..4]}/{sha}";
+            Assert.Equal(store, await b.Scalar<string>("select storage_path from core.blobs where id = @rooted", new { rooted }));
+            Assert.Equal(store, await b.Scalar<string>("select storage_path from core.blobs where id = @climbing", new { climbing }));
+            Assert.True(await b.Scalar<bool>("select created_at < now() - interval '23 hours' from core.blobs where id = @climbing", new { climbing }));
+            var warnings = last["warnings"]!.AsArray().Select(w => w!.GetValue<string>()).ToList();
+            Assert.Contains(warnings, w => w.StartsWith("۲ ردیف فایل") && w.Contains("مسیری بیرون از مخزن"));
+            Assert.Contains(warnings, w => w.StartsWith("۱ ردیف فایل") && w.Contains("زمانی پس از اکنون"));
+            // what the database's account could write after the restore serves nothing outside the store either
+            await b.Scalar<int>("update core.blobs set storage_path = @secret where id = @rooted returning 1", new { secret, rooted });
+            // (the rooted row is still its uploader's to read; the other is no longer «just uploaded»)
+            foreach (var (id, expected) in new[] { (rooted, HttpStatusCode.NotFound), (climbing, HttpStatusCode.Forbidden) })
+            {
+                using var got = await author.GetAsync($"/api/files/{id}");
+                var body = await got.Content.ReadAsStringAsync();
+                Assert.True(got.StatusCode == expected, $"{(int)got.StatusCode} {body}");
+                Assert.DoesNotContain("TOP-SECRET", body);
+            }
+            // an export row serves only an export file of the size it recorded
+            foreach (var id in new[] { secretExport, guessedExport })
+            {
+                using var got = await author.GetAsync($"/api/admin/backups/{id}/download");
+                var body = await got.Content.ReadAsStringAsync();
+                Assert.True(got.StatusCode == HttpStatusCode.NotFound, $"{(int)got.StatusCode} {body}");
+                Assert.DoesNotContain("TOP-SECRET", body);
+            }
+            Assert.True(File.Exists(secret) && File.Exists(earlier));
         }
         finally
         {

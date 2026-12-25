@@ -135,6 +135,8 @@ public static class ErrorHandling
         BadHttpRequestException b => (b.StatusCode, "bad_request", "درخواست نادرست است.", null, null),
         JsonException => (400, "bad_json", "قالب داده‌های ارسالی درست نیست.", null, null),
         OperationCanceledException => (499, "cancelled", "درخواست لغو شد.", null, null),
+        // a blob's file gone from the store, or a row that names none of it (BlobStore.PathOf)
+        Raval.Core.Storage.BlobFileMissingException => (404, "file_missing", "فایل پیدا نشد.", null, null),
         PostgresException { SqlState: "23505" } => (409, "duplicate", "این مقدار تکراری است.", null, null),
         PostgresException { SqlState: "23503" } => (409, "in_use", "این مورد به داده‌های دیگری وابسته است.", null, null),
         PostgresException { SqlState: "40001" or "40P01" } => (409, "retry", "تداخل هم‌زمانی؛ دوباره تلاش کنید.", null, null),
