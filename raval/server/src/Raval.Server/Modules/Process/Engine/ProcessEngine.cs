@@ -892,9 +892,14 @@ public sealed partial class ProcessEngine(
             var holder = task.AssigneeId ?? inst.Row.InitiatorId;
             if (holder is { } h && await AssignmentResolver.ManagerOf(run.Tx, h, ct) is { } m)
             {
-                // a delegation is not followed to, nor through, a person the step is about
-                var (deputy, away) = await AssignmentResolver.Delegate(run.Tx, m, inst.Process, ct, task.Subjects);
-                target = AssignmentResult.To(deputy) with { DelegatedFrom = deputy != m ? away : null };
+                // a delegation is not followed to, nor through, a person the step is about — nor from them: the manager who is
+                // that person is the target as they are (refused below, with why), never their deputy acting for them on it
+                if (task.Subjects.Contains(m)) target = AssignmentResult.To(m);
+                else
+                {
+                    var (deputy, away) = await AssignmentResolver.Delegate(run.Tx, m, inst.Process, ct, task.Subjects);
+                    target = AssignmentResult.To(deputy) with { DelegatedFrom = deputy != m ? away : null };
+                }
             }
             else problem = "برای انجام‌دهندهٔ این کار مدیری تعریف نشده است.";
         }

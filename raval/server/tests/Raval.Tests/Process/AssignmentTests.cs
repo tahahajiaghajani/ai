@@ -642,6 +642,97 @@ public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task AnEscalationToTheHoldersManagerWhoIsThePersonTheStepIsAboutReachesNeitherThemNorTheirDeputy()
+    {
+        var director = await app.CreateUser(Uniq("se_director"));
+        var unit = await app.CreateUnit("ادارهٔ امور اداری", manager: director);
+        var boss = await app.CreateUser(Uniq("se_boss"), orgUnitId: unit, managerId: director);
+        var staff = await app.CreateUser(Uniq("se_staff"), orgUnitId: unit, managerId: boss, displayName: "کارمند مورد بررسی");
+        // people who report to the person the step is about, and that person's own out-of-office deputy
+        var report = await app.CreateUser(Uniq("se_report"), orgUnitId: unit, managerId: staff);
+        var clerk = await app.CreateUser(Uniq("se_clerk"), orgUnitId: unit, managerId: staff);
+        var colleague = await app.CreateUser(Uniq("se_colleague"), orgUnitId: unit, managerId: boss);
+        var deputy = await app.CreateUser(Uniq("se_deputy"));
+        await app.Delegate(staff, deputy);
+        var g = await app.CreateGroup(Uniq("se_g"), colleague);
+        var rule = new { rule = "personManager", variable = "employee", skipSubject = true, subjectVariable = "employee" };
+        var data = new { employee = Person(staff) };
+        var boss_ = ProcessTestApp.Ctx(boss);
+        Task<long> Told(Guid u, Guid task) => app.Database.Db.Scalar<long>(
+            "select count(*) from core.notifications where user_id = @u and kind = 'task.escalated' and link = @link", new { u, link = $"/tasks/{task}" });
+        Task<long> InCase(Guid u, Guid instance) => app.Database.Db.Scalar<long>(
+            "select count(*) from bpm.participants where instance_id = @instance and user_id = @u", new { u, instance });
+        Task<string?> Note(Guid task) => app.Database.Db.Scalar<string?>(
+            "select note from bpm.task_actions where task_id = @task and action = 'escalate' order by created_at desc, id desc limit 1", new { task });
+
+        app.Clock.Frozen = DateTime.UtcNow;
+        try
+        {
+            // forwarded to someone who reports to the person it is about: the default level (the holder's manager) names that
+            // person — it is handed neither to them nor to their deputy for them, and says why
+            var reassign = await app.Deploy(OneStep(new
+            {
+                assignment = rule,
+                due = new { duration = "PT2H", businessTime = false },
+                escalations = new object[] { new { on = "deadline", action = "reassign" } },
+            }));
+            var t = await app.OneTask((await app.Start(reassign, director, data)).InstanceId);
+            Assert.Equal(boss, t.AssigneeId);
+            await app.Engine(e => e.Forward(boss_, t.Id, new ForwardInput(report, "user", null), default));
+            await app.RunJobs(TimeSpan.FromHours(2) + TimeSpan.FromMinutes(1));
+            var after = await app.OneTask(t.InstanceId);
+            Assert.Equal(report, after.AssigneeId);
+            Assert.Null(after.DelegatedFrom);
+            Assert.Equal(0, await Told(deputy, t.Id));
+            Assert.Equal(0, await InCase(deputy, t.InstanceId));
+            Assert.Equal(0, Total(await Kartable(deputy)));
+            Assert.Contains("کارمند مورد بررسی", await Note(t.Id));
+            await app.Complete(report, t.Id);
+            Assert.Null(await app.Database.Db.Scalar<Guid?>("select on_behalf_of from bpm.tasks where id = @id", new { id = t.Id }));
+
+            // waiting in a queue, the default level names the manager of the initiator — the person it is about: their deputy is
+            // neither told (notify) nor handed it (reassign)
+            var queued = await app.Deploy(OneStep(new
+            {
+                assignment = rule,
+                due = new { duration = "PT2H", businessTime = false },
+                escalations = new object[]
+                {
+                    new { on = "deadline", action = "notify" },
+                    new { on = "pastDeadline", after = "PT1H", businessTime = false, action = "reassign" },
+                },
+            }));
+            var q = await app.OneTask((await app.Start(queued, clerk, data)).InstanceId);
+            Assert.Equal(boss, q.AssigneeId);
+            await app.Engine(e => e.Forward(boss_, q.Id, new ForwardInput(g, "group", null), default));
+            await app.RunJobs(TimeSpan.FromHours(2) + TimeSpan.FromMinutes(1));
+            Assert.Equal(0, await Told(deputy, q.Id));
+            Assert.Equal(0, await Told(staff, q.Id));
+            Assert.Equal(0, await InCase(deputy, q.InstanceId));
+            Assert.Contains("کارمند مورد بررسی", await Note(q.Id));
+            await app.RunJobs(TimeSpan.FromHours(1));
+            var still = await app.OneTask(q.InstanceId);
+            Assert.Null(still.AssigneeId);
+            Assert.Null(still.DelegatedFrom);
+            Assert.Equal([g], still.CandidateGroups);
+            Assert.Equal(0, await Told(deputy, q.Id));
+            Assert.Equal(0, await InCase(deputy, q.InstanceId));
+            Assert.Contains("کارمند مورد بررسی", await Note(q.Id));
+
+            // the holder's manager away with a deputy who is someone else, and not the person it is about: to the deputy, as before
+            var other = await app.CreateUser(Uniq("se_other"), orgUnitId: unit, managerId: boss);
+            var o = await app.OneTask((await app.Start(reassign, director, new { employee = Person(other) })).InstanceId);
+            Assert.Equal(boss, o.AssigneeId);
+            await app.Engine(e => e.Forward(boss_, o.Id, new ForwardInput(report, "user", null), default));
+            await app.RunJobs(TimeSpan.FromHours(2) + TimeSpan.FromMinutes(1));
+            var handed = await app.OneTask(o.InstanceId);
+            Assert.Equal(deputy, handed.AssigneeId);
+            Assert.Equal(staff, handed.DelegatedFrom);
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    [DbFact]
     public async Task VariablesAndExpressionsNameGroupsUnitsAndRoles()
     {
         var a = await app.CreateUser(Uniq("fv_a"));
