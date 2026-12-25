@@ -55,8 +55,8 @@ internal sealed class DatabaseServiceWatch(IHostApplicationLifetime lifetime, IL
             // the looks saw RavalDB stopped long enough, but it may have run between two of them (Windows' recovery
             // restarted it and PostgreSQL ended again within one interval): it writes to the Application log whenever it
             // starts, crashes or stops, so its newest event there is its latest sign of life
-            if (verdict is ServiceWatch.Verdict.Start or ServiceWatch.Verdict.EndAsFailed
-                && await NewestEvent(names, ct) is { } alive && watch.SeenAlive(alive, DateTime.UtcNow))
+            if (verdict is ServiceWatch.Verdict.Start or ServiceWatch.Verdict.EndAsFailed && watch.StoppedSince is { } since
+                && await NewestEvent(names, since, ct) is { } alive && watch.SeenAlive(alive, DateTime.UtcNow))
             {
                 log.LogInformation("{DbService} ran again after {AppService} saw it stopped (its newest event in the Application log is from {Time}): " +
                                    "Windows' service recovery is at it, so {AppService} starts it only if it stays stopped {Grace} s from then.",
@@ -111,13 +111,13 @@ internal sealed class DatabaseServiceWatch(IHostApplicationLifetime lifetime, IL
         }
     }
 
-    /// <summary>When the database service last wrote to the Application log (UTC), or null when it has no event there or
-    /// the log cannot be read: the looks alone decide then (said once).</summary>
-    private async Task<DateTime?> NewestEvent(InstallNames names, CancellationToken ct)
+    /// <summary>When the database service last wrote to the Application log after <paramref name="since"/> (UTC), or null
+    /// when it has not or the log cannot be read: the looks alone decide then (said once).</summary>
+    private async Task<DateTime?> NewestEvent(InstallNames names, DateTime since, CancellationToken ct)
     {
         try
         {
-            return await Task.Run(() => WinEventLog.Newest(names.DbService), ct);
+            return await Task.Run(() => WinEventLog.Newest(names.DbService, since), ct);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -260,13 +260,6 @@ internal sealed class ServiceWatch
         StoppedSince = at < now ? at : now;
         return now - StoppedSince.Value < Grace;
     }
-
-    /// <summary>The XPath query for the events of the database service's event source (its service name) in the
-    /// Application log; null for a name no XPath literal can hold (one with both quote marks).</summary>
-    public static string? EventQuery(string source) =>
-        !source.Contains('\'') ? $"*[System[Provider[@Name='{source}']]]"
-        : !source.Contains('"') ? $"*[System[Provider[@Name=\"{source}\"]]]"
-        : null;
 
     /// <summary>What a try gave: a failed one pauses 10 s, then 20, 40 s and at most <see cref="MaxPause"/>; a cancelled
     /// one (Raval stops) changes nothing.</summary>

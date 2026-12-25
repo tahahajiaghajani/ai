@@ -132,35 +132,31 @@ public class ServiceWatchTests
         Assert.False(w.SeenAlive(crash, crash + Grace));
     }
 
-    [Fact]
-    public void The_event_query_names_the_source_in_whichever_quotes_it_does_not_hold()
-    {
-        Assert.Equal("*[System[Provider[@Name='RavalDB']]]", EventQuery("RavalDB"));
-        Assert.Equal("*[System[Provider[@Name=\"Raval's DB\"]]]", EventQuery("Raval's DB"));
-        Assert.Null(EventQuery("Raval's \"DB\""));
-    }
-
     /// <summary>On Windows: RavalDB's writer and the watch's reader agree — an event written as RavalDB writes its own is
-    /// read back as the source's newest, in UTC — and a source that never wrote has none.</summary>
+    /// read back as the source's newest, in UTC — and the reading stops at the time it is given: a source with nothing
+    /// written since then has nothing.</summary>
     [WindowsFact]
     public void The_watch_reads_the_newest_event_RavalDB_wrote_to_the_Application_log()
     {
         if (!OperatingSystem.IsWindows()) return;
         var source = $"RavalTest-{Guid.NewGuid():N}";
-        Assert.Null(WinEventLog.Newest(source));
-        var before = DateTime.UtcNow;
+        var before = DateTime.UtcNow.AddSeconds(-2);
+        Assert.Null(WinEventLog.Newest(source, before.AddMinutes(-10)));
         // no cluster folder: no db-service.log, only the event (an unregistered source writes to the Application log)
         using (var log = DbServiceLog.Open(source, Path.Combine(Path.GetTempPath(), $"raval-no-cluster-{Guid.NewGuid():N}")))
             log.Info("a sign of life of a test, written the way RavalDB writes its own", eventLog: true);
         DateTime? seen = null;
         for (var i = 0; i < 50 && seen is null; i++)
         {
-            seen = WinEventLog.Newest(source);
+            seen = WinEventLog.Newest(source, before);
             if (seen is null) Thread.Sleep(200); // the event log service takes the event in shortly after
         }
         Assert.NotNull(seen);
         Assert.Equal(DateTimeKind.Utc, seen.Value.Kind);
-        Assert.InRange(seen.Value, before.AddSeconds(-2), DateTime.UtcNow.AddSeconds(2));
+        Assert.InRange(seen.Value, before, DateTime.UtcNow.AddSeconds(2));
+        // nothing of it after the event: the reading stops there
+        Assert.Null(WinEventLog.Newest(source, seen.Value));
+        Assert.Null(WinEventLog.Newest($"RavalTest-{Guid.NewGuid():N}", before));
     }
 
     [Fact]

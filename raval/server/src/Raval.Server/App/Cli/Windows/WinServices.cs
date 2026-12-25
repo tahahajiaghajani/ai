@@ -461,16 +461,26 @@ internal static class WinEventLog
         }
     }
 
-    /// <summary>When <paramref name="source"/> last wrote to the Application log (UTC), or null when it has no event there
-    /// (or a name no query can hold); throws when the log cannot be read. The log is read from its newest event back:
-    /// a source that wrote lately is found at once, one that never did costs a reading of the whole log.</summary>
-    public static DateTime? Newest(string source)
+    /// <summary>When <paramref name="source"/> last wrote to the Application log after <paramref name="since"/> (UTC), or
+    /// null when it has not; throws when the log cannot be read. The log is read from its newest event back to
+    /// <paramref name="since"/> and no further (at most <see cref="MaxRead"/> events), so it costs the events written
+    /// since then, however long the log is kept.</summary>
+    public static DateTime? Newest(string source, DateTime since)
     {
-        if (ServiceWatch.EventQuery(source) is not { } query) return null;
-        using var reader = new EventLogReader(new EventLogQuery("Application", PathType.LogName, query) { ReverseDirection = true });
-        using var newest = reader.ReadEvent();
-        return newest?.TimeCreated?.ToUniversalTime();
+        using var reader = new EventLogReader(new EventLogQuery("Application", PathType.LogName) { ReverseDirection = true });
+        for (var read = 0; read < MaxRead; read++)
+        {
+            using var e = reader.ReadEvent();
+            if (e is null) return null; // the log's oldest event was read
+            if (e.TimeCreated?.ToUniversalTime() is not { } at) continue;
+            if (at <= since) return null;
+            if (string.Equals(e.ProviderName, source, StringComparison.OrdinalIgnoreCase)) return at;
+        }
+        return null;
     }
+
+    /// <summary>The most events <see cref="Newest"/> reads back.</summary>
+    public const int MaxRead = 20_000;
 
     public static void Remove(string source, InstallLog log)
     {
