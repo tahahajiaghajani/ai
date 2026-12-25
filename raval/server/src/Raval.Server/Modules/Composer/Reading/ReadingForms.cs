@@ -131,7 +131,11 @@ internal static class ReadingForms
     {
         if (!passage.Clauses.Any(c => c.HasVerb && c.At.Any(i => Lexicon.Review.Contains(reading.Text.Word(i)) && !reading.Text.Tokens[i].InParens))
             && !(passage.Title is { } title && ComposerText.Words(title).Any(Lexicon.Review.Contains))) return null;
-        return (step.Actor is { } who && ReadingPlanner.Called(who) is { Length: > 0 } called ? "نظر " + called : "نتیجهٔ " + step.Name, "textarea");
+        var called = step.Actor is { } who ? ReadingPlanner.Called(who) : "";
+        // «نظر حقوقی» is what a legal expert gives, whoever they are
+        if (ComposerText.Words(called).Contains("حقوقی")) return ("نظر حقوقی", "textarea");
+        var about = ComposerText.Words(step.Name).Length > 1 && !(called.Length > 0 && ComposerText.ContainsWords(step.Name, called));
+        return (about || called.Length == 0 ? "نتیجهٔ " + step.Name : "نظر " + called, "textarea");
     }
 
     /// <summary>The name the text gives a form of its own: quoted, or «صورت‌جلسهٔ کمیته».</summary>

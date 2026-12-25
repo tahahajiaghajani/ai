@@ -21,9 +21,12 @@ Nothing is guessed silently. Every name, key, duration and condition the model p
 The design goal is "no errors". That comes from deterministic resolution, compilation, the linters and the questions,
 not from the model.
 
-The model ships with the installer and is small (Qwen3-4B Q4, CPU). So the pipeline is many small, schema-constrained
-calls with code in between, never one free-form agent with tools. With a larger on-prem model, routed through an
-OpenAI-compatible provider, the same pipeline simply gives better plans.
+The model ships with the installer and is small (Qwen3-4B Q4, CPU). Measured on descriptions like the ones below, it
+invents deadlines, people and fields and leaves out stages, and it takes minutes. So the description is read **by rules
+first** (§2.1), as a person's words with their grammar, and a model is asked only for what the rules leave open — in
+small, schema-constrained calls with code in between, never one free-form agent with tools. What a model answers is held
+to the text again. With a larger on-prem model, routed through an OpenAI-compatible provider, the same pipeline simply
+gives better plans for the texts the rules are not sure of.
 
 ## 1. Parts and owners
 
@@ -38,6 +41,7 @@ are written before the build and are not changed by the workstreams:
 | `ComposerModule.cs` | shared | registers the three services above and calls `ComposerPipelineServices.Add/Map` |
 | `Catalog/*` | **K** (knowledge) | `ComposerCatalog` (forms, fields, lists, processes, decisions, connections, skills the person may see), `ComposerDirectory` (people, groups, roles, units, skills by Persian name → the engine's assignment rule), `CatalogHints` (compact, relevant hints for prompts) |
 | `Compile/*` | **C** (compiler) | `PlanCompiler` and helpers: field canonicalisation, form schemas, field states, conditions → expressions, amounts, block-structured steps → `SimpleModel` → BPMN, the linters, questions, the preview |
+| `Reading/*` | **O** | the description read by rules (§2.1): `ComposerReader` (the entry), the texts put in order (`PlainText`, `SpokenText`, `NotesText`, `LadderText`), `ProcessText` (words, sentences, clauses, durations), `ProcessReading` (what happens, who, when; later instructions), `ActorReader`, `ConditionReader`, `LabelReader`, `ReadingPlanner` (the plan), `ReadingForms`, `KnownForms` (forms of the organisation the text names), `TextEvidence` (does the text say it?), `Lexicon` (all word lists) |
 | `Pipeline/*`, `Store/*`, migration, settings, endpoints, job, commit | **O** (orchestration) | prompts and JSON schemas of the agents, the stage machine (a job in the `ai` lane), the no-AI path, repair and review loops, `bpm.compositions`, the API, commit (create forms + process), audit |
 | `web/src/modules/process/composer/*` | **W** (web) | the composer page: description → progress → questions → preview (diagram, steps, forms, issues) → create |
 
@@ -54,11 +58,17 @@ or a time limit loses at most one stage. The stages:
 1. **gather** (code). Load the person's `CatalogSnapshot` (`IComposerCatalog.Load`) and directory hints
    (`IComposerDirectory.Hints`). Store only what later stages need: the hints text and the snapshot's version stamp.
    The snapshot itself is loaded fresh by every stage that needs it, because it is cheap.
-2. **structure** (LLM, the process agent). Input: the description, the person's later instructions and the relevant
+2. **structure** (rules; LLM, the process agent, when they are not sure). The description and the later instructions are read
+   by rules (§2.1). A reading that is **sure** is the plan: no model is asked, there is no repair by a model and no critic,
+   and the forms come from the reading too. Otherwise the process agent answers; its plan is held to the text (what the
+   text does not say is taken out), both plans are weighed by how much of the text they hold, and the better one stays,
+   once per description. A later instruction the rules follow changes the plan in place (steps keep their ids); one they do
+   not follow goes to the model with the plan as it is, and is named in a note when nothing changed. The agent's input: the description, the person's later instructions and the relevant
    catalog hints (roles, groups, units, skills, unit kinds, existing processes). Output: the process structure, as the
    JSON schema in §4.1. Code parses it into `ComposerPlan.Steps`: ids made unique, unknown kinds mapped, lists clamped,
    branches only one level deep.
-3. **forms** (LLM, the form agent). Input: the description, the step list (id, name, kind, what each step enters) and
+3. **forms** (code for a plan that was read; one small call for the process's name or what is entered at the start, when the
+   text says neither; LLM, the form agent, for a model's plan). The agent's input: the description, the step list (id, name, kind, what each step enters) and
    the relevant catalog hints (known fields with their types, existing forms with their field labels, lists). Output:
    the forms of §4.2. Code parses them into `ComposerPlan.Forms`.
 4. **compile** (code). `IPlanCompiler.Compile(who, plan, snapshot, answers, options)` → `Composition`. Compile resolves:
@@ -82,9 +92,10 @@ or a time limit loses at most one stage. The stages:
    - The other issues become `info` notes in the preview.
 7. **done**. Status `questions` when a required question is unanswered, otherwise `ready`.
 
-**No model, or the setting is off.** A heuristic planner (O) builds the steps from the sentences, as
-`ProcessAi.Heuristic` does today (approval words → approval steps, «اطلاع/پیامک» → notify), and the fields from the
-description's lists, as `FormAi.FromRules` does. Compile is the same. The preview says
+**No model, or the setting is off.** The reading is used as it is, also when it is not sure: the notes say which words it is
+not certain of. Only a text the rules cannot read at all goes to the heuristic planner, which builds the steps from the
+sentences (approval words → approval steps, «اطلاع/پیامک» → notify) and the fields from the description's lists, as
+`FormAi.FromRules` does. Compile is the same. The preview then says
 «هوش مصنوعی در دسترس نبود؛ پیش‌نویس ساده‌ای از جمله‌های شرح ساخته شد.»
 
 How AI errors are handled:
@@ -113,6 +124,49 @@ What reaches the model:
 **Running as the person.** The job builds the owner's `UserContext`, as bulk operations do for the person who started
 them. Every catalog and directory read is trimmed as that person: if they lose a right mid-way, the next stage sees it.
 Commit runs in the person's own request.
+
+### 2.1 Reading by rules
+
+`ComposerReader.Read` turns the description and the later instructions into a `ReadPlan`. It has no AI and asks nobody.
+
+1. **The text is put in order**, each step leaving a text it does not concern as it is:
+   - `PlainText`: what a writer takes back («نه ببخشید»), asks themselves («چه کسی تأیید می‌کند؟ رئیس شعبه.») or explains («یعنی …»);
+     a list numbered inside one line gets its lines.
+   - `LadderText`: whose approval how much needs («تا ۵۰ میلیون … رئیس شعبه، تا ۲۰۰ میلیون … مدیر مالی و بالاتر از آن …»), in one
+     sentence or as a list, becomes one whole sentence per rung.
+   - `SpokenText`: a wish in speech («می‌خوام خودم بنویسم …، بعد مدیرم تأیید کنه»).
+   - `NotesText`: tables, arrows, «کارمند: …» lines, headings with keys.
+2. **Words, sentences, clauses** (`ProcessText`): Persian ends a clause with its verb. Each clause is a statement, a condition
+   (the clauses it decides stand under it), a time, or «otherwise». Durations are deadlines, waits or compared values.
+3. **What happens** (`ProcessReading`): passages in order, each with who does it (`ActorReader`: names of the directory the person
+   may see, managers, «همان …», people by name), what is entered (`LabelReader`), under what condition, by when, what a refusal
+   does; work said twice is one step; «قبل از …» puts a step where it belongs. The later instructions are read the same way
+   and change passages: removed, moved, given to someone else, renamed, limited, told.
+4. **The plan** (`ReadingPlanner`, `ReadingForms`, `KnownForms`): steps, decisions and parallel work, names, forms and fields.
+   - A decision goes one way only. Conditions that can hold together («بیشتر از ۱۰ روز … هم»، «بیشتر از ۲۰ روز … هم») are steps
+     with conditions of their own; `ConditionRanges` tells which. A model's decision asks the narrower limit first.
+   - A refusal or a deadline said after a choice is of whichever case it was.
+   - A form the text names is the organisation's own form when the person may see it.
+
+**What it does not know, it says.** The plan comes with:
+- `Unread`: sentences in no step, and names, amounts or durations of the text the plan lacks;
+- `Doubts`: words it is not certain it understood (nobody named for a work, a condition nobody enters, a text in speech);
+- `UnreadInstructions`: later instructions the rules could not follow;
+- `Notes`: decisions for the person to check (which of two amounts was meant, sentences that had no effect, information the text
+  does not say who enters, what happens on a refusal nobody spoke of).
+
+`Sure` is a reading without the first three. A text the rules stumble over is one they do not read: the kind of the
+exception is logged, never the text.
+
+**Holding a model to the text** (`ComposerReader.Hold`, `TextEvidence`): from a model's plan everything the text does not say is taken
+out — a deadline, an amount, a notice, a person nobody named — and the plan is scored by the share of the text it holds.
+
+Names of people in the directory are read only as far as the text says them (a first and last name, or a surname after
+«آقای/خانم»), are used on the server only and never reach a prompt.
+
+**Changing the rules.** Every wording has a small case in `readings/rules.txt` (a text, instructions, the plan in lines); add one
+for a new wording, and run the grammar tests (§8): most mistakes are a rule that is right in one company of words and wrong
+in another.
 
 ## 3. Compile (C) — the rules
 
