@@ -404,7 +404,18 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   pick queue | leastLoaded}; `initiatorRole` is the older spelling with the unit from the initiator) — «رئیس
   شعبهٔ آغازگر» and «رئیس شعبه‌ای که در فرم انتخاب شده», the **head of a unit** (`unitManager` with the same
   unit sources; {unitId} alone is a fixed unit, no climbing when the unit has no manager), direct manager of the
-  initiator / of the previous performer, manager chain up N levels, expression or variable naming **people,
+  initiator / of the previous performer / of a person a variable names (`personManager` {variable}: a picker's
+  value, an id or a username, whatever the person's status), manager chain up N levels. **Not to the person the
+  step is about:** a manager rule (`unitManager`, `initiatorManager`, `personManager`, `previousAssigneeManager`,
+  `managerChain`) with `skipSubject` (designer: «اگر مدیر، خودِ همین شخص بود، به مدیر بالاتر برسد») that finds the
+  person the step is about — whom the person variable `subjectVariable` names (a picker lists the person fields of
+  the process's forms), else the initiator — goes on to the manager above them: for a unit's head the head of the
+  nearest unit above that is someone else (units without a head passed), for a person's manager that person's
+  manager, climbing while it is still the same person, with the note «مدیرِ یافته‌شده خودِ شخصی بود …» on the task;
+  nobody left is an assignment incident naming the person, an empty variable names nobody (the rule's own manager).
+  Neither the maker-checker's move nor an out-of-office delegation hands such a step to that person (the move
+  climbs past them, the delegation is not followed). The linter refuses the option on other rules and a variable
+  name that is none. Expression or variable naming **people,
   groups, units or roles** (an id, a username, `group:نام`, `unit:کد`, `role:کد` or `role:کد@کد-واحد`, a picker's
   {type, id}, or a list of them), lane default, round-robin, least-loaded, **skill** ({skills: [{skillId,
   minLevel 1–5}], optional pool of principals, pick leastLoaded | queue}; skills in `iam.skills`/`iam.user_skills`,

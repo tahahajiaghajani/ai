@@ -348,6 +348,170 @@ public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         Assert.Equal(branchHead, (await app.OneTask((await app.Start(older, starter)).InstanceId)).AssigneeId);
     }
 
+    /// <summary>A unit without a unit above it (the root has none either, and is shared by every test).</summary>
+    private async Task<Guid> TopUnit(string name, Guid manager)
+    {
+        var id = Guid.CreateVersion7();
+        await app.Database.Db.Exec("insert into iam.org_units (id, parent_id, name, kind, manager_id, path) values (@id, null, @name, 'department', @manager, @path)",
+            new { id, name, manager, path = new[] { id } });
+        return id;
+    }
+
+    private static object Person(Guid id) => new { type = "user", id };
+    private static object Unit(Guid id) => new { type = "org_unit", id };
+
+    [DbFact]
+    public async Task AUnitHeadWhoIsThePersonTheStepIsAboutPassesItToTheHeadAbove()
+    {
+        var deputy = await app.CreateUser(Uniq("ss_deputy"));
+        var division = await app.CreateUnit("معاونت منابع انسانی", manager: deputy);
+        var head = await app.CreateUser(Uniq("ss_head"), displayName: "سارا نوری");
+        var training = await app.CreateUnit("آموزش و توسعه", division, manager: head);
+        await app.Database.Db.Exec("update iam.users set org_unit_id = @training where id = @head", new { training, head });
+        var clerk = await app.CreateUser(Uniq("ss_clerk"), orgUnitId: training);
+        var expert = await app.CreateUser(Uniq("ss_expert"));
+        var rule = new { rule = "unitManager", unitFrom = "variable", unitVariable = "unit", skipSubject = true, subjectVariable = "employee" };
+        var p = await app.Deploy(OneStep(new { assignment = rule }));
+
+        // the clearance of the unit's head: not to herself but to the head of the unit above, with a note saying why
+        var own = await app.OneTask((await app.Start(p, expert, new { employee = Person(head), unit = Unit(training) })).InstanceId);
+        Assert.Equal(deputy, own.AssigneeId);
+        Assert.Equal(AssignmentResolver.AboveSubjectNote, own.Config!["note"]!.GetValue<string>());
+        // anyone else of the unit: to its head, as before
+        var other = await app.OneTask((await app.Start(p, expert, new { employee = Person(clerk), unit = Unit(training) })).InstanceId);
+        Assert.Equal(head, other.AssigneeId);
+        Assert.Null(other.Config!["note"]);
+        // the person named by username or id, as a variable may hold them
+        var username = await app.Database.Db.Scalar<string>("select username::text from iam.users where id = @head", new { head });
+        Assert.Equal(deputy, (await app.OneTask((await app.Start(p, expert, new { employee = username, unit = Unit(training) })).InstanceId)).AssigneeId);
+        Assert.Equal(deputy, (await app.OneTask((await app.Start(p, expert, new { employee = head.ToString(), unit = Unit(training) })).InstanceId)).AssigneeId);
+
+        // the option off: the head gets her own clearance (what the option is for)
+        var off = await app.Deploy(OneStep(new { assignment = new { rule = "unitManager", unitFrom = "variable", unitVariable = "unit" } }));
+        Assert.Equal(head, (await app.OneTask((await app.Start(off, expert, new { employee = Person(head), unit = Unit(training) })).InstanceId)).AssigneeId);
+        // an empty person variable names nobody: the unit's head, as the rule finds them
+        Assert.Equal(head, (await app.OneTask((await app.Start(p, expert, new { unit = Unit(training) })).InstanceId)).AssigneeId);
+        Assert.Equal(head, (await app.OneTask((await app.Start(p, expert, new { employee = "", unit = Unit(training) })).InstanceId)).AssigneeId);
+
+        // the same person heading the unit above too: climbing on to the next head who is someone else, past a unit without a head
+        var board = await app.CreateUser(Uniq("ss_board"));
+        var top = await app.CreateUnit("هیئت مدیره", manager: board);
+        var empty = await app.CreateUnit("واحد بی‌رئیس", top);
+        var middle = await app.CreateUnit("معاونت", empty, manager: head);
+        var team = await app.CreateUnit("گروه", middle, manager: head);
+        Assert.Equal(board, (await app.OneTask((await app.Start(p, expert, new { employee = Person(head), unit = Unit(team) })).InstanceId)).AssigneeId);
+
+        // nobody above (a unit with no unit above it): an assignment incident naming the unit and the person
+        var alone = await TopUnit("واحد مستقل", head);
+        var none = await app.Start(p, expert, new { employee = Person(head), unit = Unit(alone) });
+        var incident = Assert.Single(await app.Incidents(none.InstanceId));
+        Assert.Contains("واحد مستقل", incident.Error);
+        Assert.Contains("سارا نوری", incident.Error);
+        Assert.Empty(await app.OpenTasks(none.InstanceId));
+    }
+
+    [DbFact]
+    public async Task TheUnitHeadOfTheInitiatorsOwnUnitSkipsTheInitiatorWithoutAVariable()
+    {
+        var boss = await app.CreateUser(Uniq("si_boss"));
+        var branch = await app.CreateUnit("شعبهٔ مرکزی", manager: boss);
+        var head = await app.CreateUser(Uniq("si_head"));
+        var dept = await app.CreateUnit("اعتبارات مرکزی", branch, manager: head);
+        await app.Database.Db.Exec("update iam.users set org_unit_id = @dept where id = @head", new { dept, head });
+        var clerk = await app.CreateUser(Uniq("si_clerk"), orgUnitId: dept);
+        // no person variable: the step is about the initiator
+        var p = await app.Deploy(OneStep(new { assignment = new { rule = "unitManager", unitFrom = "initiator", skipSubject = true } }));
+        Assert.Equal(boss, (await app.OneTask((await app.Start(p, head)).InstanceId)).AssigneeId);
+        Assert.Equal(head, (await app.OneTask((await app.Start(p, clerk)).InstanceId)).AssigneeId);
+    }
+
+    [DbFact]
+    public async Task ManagerRulesOfPeopleSkipThePersonTheStepIsAbout()
+    {
+        var director = await app.CreateUser(Uniq("sp_director"));
+        var unit = await app.CreateUnit("ادارهٔ حقوق", manager: director);
+        var boss = await app.CreateUser(Uniq("sp_boss"), orgUnitId: unit, displayName: "رئیس حقوق");
+        var staff = await app.CreateUser(Uniq("sp_staff"), orgUnitId: unit, managerId: boss);
+        var expert = await app.CreateUser(Uniq("sp_expert"), orgUnitId: unit, managerId: boss);
+        var data = new { employee = Person(boss) };
+
+        // the initiator's manager is the employee the case is about: the manager above them
+        var initiatorManager = await app.Deploy(OneStep(new { assignment = new { rule = "initiatorManager", skipSubject = true, subjectVariable = "employee" } }));
+        var up = await app.OneTask((await app.Start(initiatorManager, expert, data)).InstanceId);
+        Assert.Equal(director, up.AssigneeId);
+        Assert.Equal(AssignmentResolver.AboveSubjectNote, up.Config!["note"]!.GetValue<string>());
+        Assert.Equal(boss, (await app.OneTask((await app.Start(initiatorManager, expert, new { employee = Person(staff) })).InstanceId)).AssigneeId);
+        // the option off, and an empty variable: the initiator's manager as before
+        var off = await app.Deploy(OneStep(new { assignment = new { rule = "initiatorManager" } }));
+        Assert.Equal(boss, (await app.OneTask((await app.Start(off, expert, data)).InstanceId)).AssigneeId);
+        Assert.Equal(boss, (await app.OneTask((await app.Start(initiatorManager, expert)).InstanceId)).AssigneeId);
+
+        // the manager of a person a variable names
+        var personManager = await app.Deploy(OneStep(new { assignment = new { rule = "personManager", variable = "applicant" } }));
+        Assert.Equal(boss, (await app.OneTask((await app.Start(personManager, director, new { applicant = Person(staff) })).InstanceId)).AssigneeId);
+        Assert.Equal(director, (await app.OneTask((await app.Start(personManager, expert, new { applicant = Person(boss) })).InstanceId)).AssigneeId);
+        // … that is the person the step is about (the case's initiator): the manager above
+        var aboutInitiator = await app.Deploy(OneStep(new { assignment = new { rule = "personManager", variable = "applicant", skipSubject = true } }));
+        Assert.Equal(director, (await app.OneTask((await app.Start(aboutInitiator, boss, new { applicant = Person(staff) })).InstanceId)).AssigneeId);
+        Assert.Equal(boss, (await app.OneTask((await app.Start(aboutInitiator, expert, new { applicant = Person(staff) })).InstanceId)).AssigneeId);
+        // a variable naming nobody, or a person without a manager: an incident that says which
+        var nobody = await app.Start(personManager, expert);
+        Assert.Contains("applicant", Assert.Single(await app.Incidents(nobody.InstanceId)).Error);
+        var top = await app.CreateUser(Uniq("sp_top"));
+        var unmanaged = await app.Start(personManager, expert, new { applicant = Person(top) });
+        Assert.Contains("مدیری تعریف نشده", Assert.Single(await app.Incidents(unmanaged.InstanceId)).Error);
+
+        // the manager of the previous performer, and the chain of managers
+        var xml = B.Doc($$"""
+            {{B.Start()}}{{B.User("prepare", new { assignment = new { rule = "variable", variable = "preparer" } })}}
+            {{B.User("check", new { assignment = new { rule = "previousAssigneeManager", skipSubject = true, subjectVariable = "employee" } })}}{{B.End()}}
+            {{B.Flows("start", "prepare", "check", "end")}}
+            """);
+        var previous = await app.Deploy(xml);
+        var r = await app.Start(previous, director, new { employee = Person(boss), preparer = Person(expert) });
+        await app.Complete(expert, (await app.OneTask(r.InstanceId, "prepare")).Id);
+        Assert.Equal(director, (await app.OneTask(r.InstanceId, "check")).AssigneeId);
+        var chain = await app.Deploy(OneStep(new { assignment = new { rule = "managerChain", levels = 1, skipSubject = true, subjectVariable = "employee" } }));
+        Assert.Equal(director, (await app.OneTask((await app.Start(chain, staff, data)).InstanceId)).AssigneeId);
+
+        // nobody above the person: an incident naming them
+        var lonely = await app.CreateUser(Uniq("sp_lonely"), displayName: "مدیر تنها");
+        var worker = await app.CreateUser(Uniq("sp_worker"), managerId: lonely);
+        var stuck = await app.Start(initiatorManager, worker, new { employee = Person(lonely) });
+        Assert.Contains("مدیر تنها", Assert.Single(await app.Incidents(stuck.InstanceId)).Error);
+    }
+
+    [DbFact]
+    public async Task APersonTheStepIsAboutGetsItNeitherAsADeputyNorByTheFourEyesRule()
+    {
+        var director = await app.CreateUser(Uniq("sd_director"));
+        var unit = await app.CreateUnit("ادارهٔ پشتیبانی", manager: director);
+        var boss = await app.CreateUser(Uniq("sd_boss"), orgUnitId: unit);
+        var staff = await app.CreateUser(Uniq("sd_staff"), orgUnitId: unit, managerId: boss);
+        // the manager is away and their deputy is the person the step is about: it stays with the manager
+        await app.Delegate(boss, staff);
+        var p = await app.Deploy(OneStep(new { assignment = new { rule = "personManager", variable = "employee", skipSubject = true, subjectVariable = "employee" } }));
+        var t = await app.OneTask((await app.Start(p, director, new { employee = Person(staff) })).InstanceId);
+        Assert.Equal(boss, t.AssigneeId);
+        Assert.Null(t.DelegatedFrom);
+        // without the option the deputy acts for the manager, as for any step
+        var off = await app.Deploy(OneStep(new { assignment = new { rule = "personManager", variable = "employee" } }));
+        Assert.Equal(staff, (await app.OneTask((await app.Start(off, director, new { employee = Person(staff) })).InstanceId)).AssigneeId);
+
+        // an approval the rule gives the initiator moves up by the four-eyes rule — past the person it is about
+        var initiator = await app.CreateUser(Uniq("sd_initiator"), orgUnitId: unit, managerId: boss);
+        var applicant = await app.CreateUser(Uniq("sd_applicant"), managerId: initiator);
+        var approval = await app.Deploy(OneStep(new
+        {
+            assignment = new { rule = "personManager", variable = "applicant", skipSubject = true, subjectVariable = "employee" }, approval = true,
+        }));
+        var a = await app.OneTask((await app.Start(approval, initiator, new { applicant = Person(applicant), employee = Person(boss) })).InstanceId);
+        Assert.Equal(director, a.AssigneeId);
+        Assert.Contains("چهار چشم", a.Config!["note"]!.GetValue<string>());
+        // … and to the manager one level up when that is not the person it is about
+        Assert.Equal(boss, (await app.OneTask((await app.Start(approval, initiator, new { applicant = Person(applicant), employee = Person(staff) })).InstanceId)).AssigneeId);
+    }
+
     [DbFact]
     public async Task VariablesAndExpressionsNameGroupsUnitsAndRoles()
     {

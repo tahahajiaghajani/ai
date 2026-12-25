@@ -168,6 +168,33 @@ public class ModelTests
     }
 
     [Fact]
+    public async Task LintChecksTheOptionThatKeepsAManagerRuleOffThePersonTheStepIsAbout()
+    {
+        object Step(object assignment) => new { assignment, due = new { duration = "P1D" } };
+        var xml = B.Doc($$"""
+            {{B.Start()}}
+            {{B.User("notAManager", Step(new { rule = "initiator", skipSubject = true }))}}
+            {{B.User("badVariable", Step(new { rule = "unitManager", unitFrom = "initiator", skipSubject = true, subjectVariable = "1employee" }))}}
+            {{B.User("notOnOff", Step(new { rule = "initiatorManager", skipSubject = "always" }))}}
+            {{B.User("noPerson", Step(new { rule = "personManager" }))}}
+            {{B.User("badPerson", Step(new { rule = "personManager", variable = "applicant name" }))}}
+            {{B.User("ok1", Step(new { rule = "unitManager", unitFrom = "variable", unitVariable = "unit", skipSubject = true, subjectVariable = "employee" }))}}
+            {{B.User("ok2", Step(new { rule = "personManager", variable = "applicant.manager", skipSubject = true }))}}
+            {{B.User("ok3", Step(new { rule = "managerChain", levels = 2, skipSubject = false, subjectVariable = "" }))}}
+            {{B.User("ok4", Step(new { rule = "previousAssigneeManager", skipSubject = true, subjectVariable = "employee" }))}}
+            {{B.End()}}
+            {{B.Flows("start", "notAManager", "badVariable", "notOnOff", "noPerson", "badPerson", "ok1", "ok2", "ok3", "ok4", "end")}}
+            """);
+        var r = await Linter.Run(xml, Expr, new Refs());
+        var flagged = r.Issues.Where(i => i.Code == "assignment").Select(i => i.ElementId).ToHashSet();
+        Assert.Equal(new HashSet<string?> { "notAManager", "badVariable", "notOnOff", "noPerson", "badPerson" }, flagged);
+        Assert.Contains(r.Issues, i => i.ElementId == "notAManager" && i.Message.Contains("مدیری را می‌یابند"));
+        Assert.Contains(r.Issues, i => i.ElementId == "badVariable" && i.Message.Contains("1employee"));
+        Assert.Contains(r.Issues, i => i.ElementId == "noPerson" && i.Message.Contains("شخص را نام می‌برد"));
+        Assert.Contains("personManager", Linter.AssignmentRules);
+    }
+
+    [Fact]
     public async Task LintChecksDueSourcesAndEscalationLevels()
     {
         object Step(object due, params object[] escalations) => new { assignment = B.ToUser(U), due, escalations };
