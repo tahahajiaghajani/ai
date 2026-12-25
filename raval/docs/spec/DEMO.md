@@ -292,6 +292,8 @@ Forms are realistic, with 8–16 fields each:
 - Branding organisation «بانک نمونه», when a branding section exists.
 - No MFA requirement, no password expiry, no network rules.
 - A session lifetime of at least 8 hours.
+- Report results kept for at most 5 seconds (`reports.CacheSeconds`, `DemoSeeder.ReportCacheSeconds`; an installation keeps
+  them a minute), so a case moved on in the presentation is in the dashboard's next run.
 
 All demo accounts share the password `Raval-Demo-1405` (`DemoSeeder.DefaultPassword`). They are active, not required to
 change it, and have `demo = true`.

@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Settings;
 using Raval.Modules.Demo;
 using Raval.Modules.Identity;
+using Raval.Modules.Reports;
 using Raval.Tests.Infrastructure;
 using Xunit.Abstractions;
 using static Raval.Tests.Demo.DemoScenario;
@@ -121,12 +122,14 @@ public sealed class DemoHrTests(DemoFixture demo, ITestOutputHelper output) : IC
         Assert.Empty(s.IpAllowList);
         Assert.Empty(s.NetworkRules);
         Assert.True(s.SessionMaxHours >= 8 && s.SessionIdleMinutes >= 8 * 60, $"{s.SessionMaxHours} h / {s.SessionIdleMinutes} min");
+        // a case moved on in the presentation is in the dashboard's next run: report results are kept for seconds only
+        Assert.InRange((await settings.Get<ReportSettings>()).CacheSeconds, 0, DemoSeeder.ReportCacheSeconds);
         // saved as the administrator, each with its audit event and version
         var audited = (await Db.Query<string>("""
             select a.object_id from core.audit_log a join iam.users u on u.id = a.actor_id
             where a.action = 'settings.changed' and u.username = 'admin'
             """)).ToHashSet();
-        Assert.Superset(new HashSet<string> { "demo", "general", "security" }, audited);
+        Assert.Superset(new HashSet<string> { "demo", "general", "security", "reports" }, audited);
     }
 
     [DbFact]
