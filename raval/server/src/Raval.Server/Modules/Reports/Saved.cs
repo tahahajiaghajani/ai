@@ -201,8 +201,10 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
     /// What one person takes away of a dashboard (whose export they may make), the same whether they take it themselves or a
     /// schedule sends it: each report widget whose report they read and whose data they may export, run with the dashboard's
     /// period and filters (with the run's choice, <paramref name="input"/>) and described as its own export describes it.
-    /// For its PDF also the text blocks in their places, and each widget drawn as the dashboard draws it — its own chart,
-    /// else its report's, a KPI widget as tiles. <c>Reports</c> counts the widgets' sheets (a text block is none).
+    /// For its PDF also the text blocks in their places, each widget drawn as the dashboard draws it — its own chart, else its
+    /// report's, a KPI widget as tiles —, and in the place of a widget that does not run for them what its page shows there
+    /// (<see cref="ReportPdf.NotRunSheet"/>: quietly, when they may not read its report or its data). <c>Reports</c> counts the
+    /// widgets' sheets (a text block is none, nor a widget that did not run).
     /// </summary>
     public async Task<(List<ExportSheet> Sheets, int Reports)> DashboardSheets(UserContext who, DashboardRow dash, RunInput? input, bool pdf, CancellationToken ct)
     {
@@ -217,10 +219,12 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                 if (pdf && !string.IsNullOrWhiteSpace(w.Str("text"))) sheets.Add(ReportPdf.TextSheet(w.Str("title"), w.Str("text")!));
                 continue;
             }
-            if (!Guid.TryParse(w.Str("reportId"), out var rid) || await Report(rid, ct) is not { } r) continue;
-            if (!(await access.Effective(who, r.SecurableId, ct)).Has(Perm.ViewReports)) continue;
+            if (!Guid.TryParse(w.Str("reportId"), out var rid)) continue;
             try
             {
+                // as the dashboard's run finds it (ReportFor): a report gone, or one the person may not read, is not found
+                var r = await Report(rid, ct) is { } found && (await access.Effective(who, found.SecurableId, ct)).Has(Perm.ViewReports)
+                    ? found : throw ApiException.NotFound("گزارش پیدا نشد.");
                 var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
                 if (!scope.CanExport) continue;
                 var spec = Apply(r.Query, ds, time, filters, []);
@@ -232,7 +236,8 @@ public sealed class ReportStore(Db db, AccessService access, Securables securabl
                     Infographic.Sentence(w, result) ?? Narrative.Text(Narrative.Facts(result, spec)), pdf ? ChartAdvisor.Drawn(wanted, spec, result) : wanted));
                 reports++;
             }
-            catch (ApiException) { /* a widget not available to this person */ }
+            // a widget that does not run for this person is no sheet of the Excel file; its place in a PDF says why, as its page does
+            catch (ApiException e) { if (pdf) sheets.Add(ReportPdf.NotRunSheet(w.Str("title"), e)); }
         }
         return (sheets, reports);
     }
@@ -720,7 +725,9 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                 if (!MayExport(await access.Effective(who, dash.SecurableId, ct))) return null;
                 // as its own export or PDF makes it for them: the dashboard's filters, its text blocks and KPI tiles in a PDF
                 var (sheets, reports) = await store.DashboardSheets(who, dash, null, pdf, ct);
-                return sheets.Count == 0 ? null : new Delivered(sheets, dash.Title, dash.Description, reports);
+                // nothing for them in it (no text block, nothing they may read): nothing sent
+                return sheets.All(x => x.Chart is ReportPdf.UnavailableChart or ReportPdf.FailedChart) ? null
+                    : new Delivered(sheets, dash.Title, dash.Description, reports);
             };
         }
         else return JobOutcome.Done();
@@ -746,14 +753,14 @@ public sealed class ScheduleRunJob(Db db, ReportStore store, ReportEngine engine
                 var rows = built.Sheets.Sum(x => x.Result.Rows.Count);
                 await db.Tx(async (_, tx) =>
                 {
-                    // the email says what each result holds (a dashboard's text blocks are in its PDF, not results)
+                    // the email says what each result holds (a dashboard's text blocks and widgets that did not run are in its PDF, not results)
                     await notifier.Add(tx, new NotificationInput(u.Id, "report.scheduled", $"گزارش زمان‌بندی‌شده: {title}",
                         $"{PersianText.ToPersianDigits(rows.ToString(CultureInfo.InvariantCulture))} ردیف · {ScheduleCalc.Describe(s.Schedule)}",
                         $"{link}?file={blob.Id}",
                         new
                         {
                             blobId = blob.Id, fileName, reportId = s.ReportId, dashboardId = s.DashboardId, attachments = new[] { new { blobId = blob.Id, name = fileName } },
-                            attachToEmail = s.Attach, summary = Narrative.Summary(built.Sheets.Where(x => x.Chart != ReportPdf.TextChart)),
+                            attachToEmail = s.Attach, summary = Narrative.Summary(built.Sheets.Where(ReportPdf.IsResult)),
                         }), ct);
                     // the recipient received the data as a file: the same audit as their own export
                     await audit.Write(who, s.ReportId is not null ? "report.exported" : "dashboard.exported", s.ReportId is not null ? "report" : "dashboard",

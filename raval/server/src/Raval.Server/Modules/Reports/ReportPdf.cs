@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using Raval.Core.Http;
 using Raval.Core.Pdf;
 using Raval.Core.Persian;
 using Raval.Core.Storage;
@@ -28,6 +29,12 @@ public static class ReportPdf
     public const string ContentType = "application/pdf";
     /// <summary>The "chart" of a dashboard's text block among its sheets (<see cref="TextSheet"/>).</summary>
     public const string TextChart = "text";
+    /// <summary>The "charts" of a dashboard's widget that did not run for its viewer (<see cref="NotRunSheet"/>): one whose
+    /// report or data they may not read, and one that failed.</summary>
+    public const string UnavailableChart = "unavailable", FailedChart = "failed";
+    /// <summary>What a widget whose report or data the viewer may not read says, in a dashboard's PDF as on its page (web
+    /// modules/reports/Dashboards.tsx): no error of the dashboard, so said quietly.</summary>
+    public const string Unavailable = "دادهٔ این ابزارک برای شما در دسترس نیست";
     /// <summary>The most rows one table of a file lists; a note names the rest (its Excel file holds them all).</summary>
     public const int MaxTableRows = 1000;
 
@@ -51,6 +58,16 @@ public static class ReportPdf
     /// <summary>A dashboard's text block, in its place among the report sheets.</summary>
     public static ExportSheet TextSheet(string? title, string text) => new(title ?? "", new QueryResult(), null, text, TextChart);
 
+    /// <summary>A dashboard's widget that did not run for its viewer, in its place under its own title on the dashboard (never its
+    /// report's, which they may not read): as its page shows it, <see cref="Unavailable"/> when they may not read its report or
+    /// its data (the run answers 403 or 404: security trimming), else its error.</summary>
+    public static ExportSheet NotRunSheet(string? title, ApiException error) => error.Status is 403 or 404
+        ? new(title ?? "", new QueryResult(), null, Unavailable, UnavailableChart)
+        : new(title ?? "", new QueryResult(), null, error.Message, FailedChart);
+
+    /// <summary>Whether a sheet is a report's result (not a text block nor a widget that did not run).</summary>
+    public static bool IsResult(ExportSheet sheet) => sheet.Chart is not (TextChart or UnavailableChart or FailedChart);
+
     public static string FileName(string title) => BlobStore.SafeName($"{title} {Jalali.Format(DateTime.UtcNow).Replace('/', '-')}.pdf");
 
     public static byte[] Document(ReportPdfHeader header, IReadOnlyList<ExportSheet> sheets)
@@ -59,7 +76,7 @@ public static class ReportPdf
         var made = Jalali.Format(header.GeneratedAt, withTime: true, persianDigits: true);
         var period = header.Period ?? CommonPeriod(sheets);
         // a table of many columns reads on a page turned sideways
-        var wide = sheets.Any(s => s.Chart != TextChart && Headers(s.Result).Count > 7 && !TilesOnly(s.Result, Drawn(s)));
+        var wide = sheets.Any(s => IsResult(s) && Headers(s.Result).Count > 7 && !TilesOnly(s.Result, Drawn(s)));
         var flow = new PdfFlow(doc, Margin, f => Head(f, header, period, made), bottomMargin: 44, landscape: wide);
         if (!string.IsNullOrWhiteSpace(header.Subtitle))
         {
@@ -73,6 +90,7 @@ public static class ReportPdf
         {
             if (i > 0) flow.Space(18);
             if (sheets[i].Chart == TextChart) TextBlock(flow, sheets[i]);
+            else if (!IsResult(sheets[i])) NotRun(flow, sheets[i]);
             else Sheet(flow, sheets[i], titled);
         }
         flow.Footers((page, n, count) => Foot(page, n, count, header));
@@ -82,7 +100,7 @@ public static class ReportPdf
     /// <summary>The period every report of the file is of, when they share one.</summary>
     private static string? CommonPeriod(IReadOnlyList<ExportSheet> sheets)
     {
-        var labels = sheets.Where(s => s.Chart != TextChart).Select(s => s.Result.Period?.Label).Distinct().ToList();
+        var labels = sheets.Where(IsResult).Select(s => s.Result.Period?.Label).Distinct().ToList();
         return labels is [{ } one] ? one : null;
     }
 
@@ -143,6 +161,14 @@ public static class ReportPdf
     {
         if (!string.IsNullOrWhiteSpace(sheet.Title)) Heading(flow, sheet.Title);
         foreach (var para in (sheet.Narrative ?? "").Split('\n')) flow.Paragraph(para.TrimEnd('\r'), Regular, 10, Ink);
+    }
+
+    /// <summary>A widget that did not run: its title and one line — in the muted ink when its viewer may not read it (no error
+    /// colour: nothing is wrong with the dashboard), in the warning colour when it failed.</summary>
+    private static void NotRun(PdfFlow flow, ExportSheet sheet)
+    {
+        if (!string.IsNullOrWhiteSpace(sheet.Title)) Heading(flow, sheet.Title, PdfFlow.LineHeight(Regular, 10));
+        flow.Paragraph(sheet.Narrative ?? "", Regular, 10, sheet.Chart == FailedChart ? Warn : Ink2);
     }
 
     /// <summary>The chart a sheet is drawn as: its own when that fits the result, else the advisor's (the web's own fallback).</summary>

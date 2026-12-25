@@ -121,6 +121,13 @@ export function DashboardList({ workspaceId, compact }: { workspaceId?: string; 
   );
 }
 
+/** What a widget says when the viewer may not read its report or its data (the server's dashboard PDF says the same). */
+const UNAVAILABLE = "دادهٔ این ابزارک برای شما در دسترس نیست";
+
+/** A widget refused for the viewer (403, or 404: the server answers so for a report or data they may not read) — not an
+ * error of the dashboard; anything else that keeps it from running is one. */
+const unavailable = (run: WidgetRun) => run.status === 403 || run.status === 404;
+
 /** One widget. Its data leaves the screen (image, print) only as a sheet of the dashboard's Excel file would:
  * `output.canExport`; the image of its card (chart, table or pivot, with its title and narrative) is allowed and audited
  * by the server first (`logImage`). */
@@ -134,6 +141,8 @@ function WidgetView({ w, run, pending, infographic, height, logImage }: {
   // in the editor, a widget added or given another report shows once the dashboard is saved and run again (`pending`
   // otherwise: while its run comes)
   if (!run) return <Card className="rpt-widget" size="small" title={w.title}>{pending ? <Spin /> : <Typography.Text type="secondary">پس از «ذخیره» نشان داده می‌شود.</Typography.Text>}</Card>;
+  // a widget whose report or data the viewer may not read is no error of the dashboard: a quiet note, as in its PDF
+  if (!run.ok && unavailable(run)) return <Card className="rpt-widget" size="small" title={w.title}><Typography.Text type="secondary">{UNAVAILABLE}</Typography.Text></Card>;
   if (!run.ok || !run.output) return <Card className="rpt-widget" size="small" title={w.title}><Alert type="warning" showIcon title={run.error ?? "این بخش در دسترس نیست."} /></Card>;
   const out = run.output;
   const title = w.title || run.report?.title;

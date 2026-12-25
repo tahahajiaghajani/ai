@@ -359,6 +359,9 @@ export interface WidgetRun {
   id: string;
   ok: boolean;
   error?: string;
+  /** a widget that did not run: its answer's status — 403 or 404 when the viewer may not read its report or its data
+   * (security trimming: «گزارش پیدا نشد.»، «منبع دادهٔ گزارش پیدا نشد.»), anything else an error */
+  status?: number;
   report?: { id: string; title: string; visual: Visual };
   /** its canExport: the widget is a sheet of the dashboard's Excel file (export on the dashboard and on the widget's data) */
   output?: ReportOutput;
