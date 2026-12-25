@@ -862,8 +862,9 @@ public sealed class DemoPmo : IDemoWorkspace
         }, ct: ct);
         await ctx.ExpectEnded(manuals.Id, Risk.Closed, ct);
 
-        // waiting: 4 × 4 = 16, reported yesterday and assessed this morning, in the risk committee's queue
-        await ctx.Ago("P1DT4H", ct);
+        // waiting: 4 × 4 = 16, reported on the last working day in the morning and assessed after noon, in the risk
+        // committee's queue
+        await ctx.OnLastWorkingDay("08:40", ct);
         var legacy = await ctx.StartCase("dev.head", RiskKey, new JsonObject
         {
             ["project"] = "PRJ-102", ["title"] = "وابستگی به تنها کارشناس سامانهٔ کارت قدیمی", ["category"] = "resource",
@@ -871,7 +872,7 @@ public sealed class DemoPmo : IDemoWorkspace
             ["causes"] = "نبود مستندات فنی سامانهٔ قدیمی و جانشین‌پروری نشدن در سال‌های گذشته",
             ["consequences"] = "توقف مهاجرت داده‌ها، خطای تبدیل در حساب کارت‌ها و تأخیر در بهره‌برداری",
         }, ct);
-        await ctx.Ago("PT2H", ct);
+        await ctx.OnLastWorkingDay("13:10", ct);
         await ctx.CompleteTask("pm.mohammadi", legacy.Id, Risk.Assessment, null, new JsonObject
         {
             ["probability"] = 4, ["impact"] = 4, ["riskOwner"] = ctx.UserValue("dev.head"), ["strategy"] = "mitigate",
@@ -932,13 +933,14 @@ public sealed class DemoPmo : IDemoWorkspace
             comment: "پروژه متوقف است؛ تا امضای قرارداد اجارهٔ فضای مرکز داده، پیش‌پرداخت تجهیزات انجام نمی‌شود.", ct: ct);
         await ctx.ExpectEnded(racks.Id, Rejected, ct);
 
-        // waiting: a penetration test's invoice, sent two days ago, at the treasury
-        await ctx.Ago("P2DT2H", ct);
+        // waiting: a penetration test's invoice, sent on the last working day in the morning, checked by the PMO before noon
+        // and its voucher registered in the afternoon, at the treasury
+        await ctx.OnLastWorkingDay("08:15", ct);
         var pentest = await ctx.StartCase("pm.mohammadi", InvoiceKey, await InvoiceData(ctx, "pm.mohammadi", "PRJ-102", "سپهر", "SPH-1404-031", -2,
             "آزمون نفوذ سامانهٔ کارت", "آزمون نفوذ جعبه‌خاکستری سامانهٔ تازهٔ کارت و آزمون دوباره پس از رفع آسیب‌پذیری‌ها", 850_000_000, 100, ct), ct);
-        await ctx.Ago("P1DT3H", ct);
+        await ctx.OnLastWorkingDay("11:05", ct);
         await ctx.CompleteTask("pmo.head", pentest.Id, Invoice.PmoControl, "approve", ct: ct);
-        await ctx.Ago("PT2H", ct);
+        await ctx.OnLastWorkingDay("14:20", ct);
         await ctx.CompleteTask("fin.acc", pentest.Id, Invoice.Accounting, null, new JsonObject { ["accountCode"] = "520302", ["voucherNumber"] = "1404-2364" }, ct: ct);
         await ctx.ExpectWaiting(pentest.Id, Invoice.Payment, "fin.treasury", ct);
         ctx.Note($"PMO: invoice {pentest.Number} waits at «{Invoice.Payment}» in fin.treasury's kartable.");

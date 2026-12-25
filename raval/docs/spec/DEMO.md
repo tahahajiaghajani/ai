@@ -537,9 +537,22 @@ Processes:
 
 Every case is driven through the engine as the people themselves (`StartCase` / `CompleteTask`), so seeding proves each
 path works. Each step takes the time it would have happened, on the organisation's working days and hours in the weeks
-before the build (`DemoContext.At`, `Ago`, `Later`; `DemoTimes` dates what it wrote once all cases are seeded), so
-durations, timelines and deadlines read like a bank's and the waiting steps came in a few working hours before the build;
-no escalation reassigns anyone, because the package is imported weeks later.
+before the build (`DemoContext.At`, `OnLastWorkingDay`, `Ago`, `Later`; `DemoTimes` dates what it wrote once all cases are
+seeded), so durations, timelines and deadlines read like a bank's and the waiting steps came in a few working hours before
+the build; no escalation reassigns anyone, because the package is imported weeks later.
+
+What the process analysis and the dashboards measure of the samples is the same whatever day and hour the package is
+built, as docs/DEMO_FA.md quotes it:
+
+- `At` counts working days back from `DemoContext.HistoryEnd`, the first day of the last weekend before the build (whole
+  weeks earlier while an official holiday on a working weekday falls in the `CaseWeeks` = 4 weeks before it, which hold
+  every case step), so the history's days fall on the same weekdays and as many calendar days apart;
+- the waiting invoice and risk, whose earlier steps are measured, take them on the last working day whose hours had ended
+  (`OnLastWorkingDay`), as many hours apart, their open steps well within their two- and three-day deadlines;
+- the cases waiting at their first step come in a few working hours before the build (`Ago`), which nothing measures.
+
+`Demo/DemoTimesTests.cs` seeds the demo on a Sunday night, a Wednesday afternoon and after Nowruz with the clock pinned
+and reads the guide's process analysis table, the HR dashboard's clearance tile and the risk register's insight.
 
 ### 4.8 Scenario tests (each owner, own test file)
 

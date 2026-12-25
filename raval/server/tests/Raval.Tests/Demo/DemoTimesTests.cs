@@ -1,9 +1,12 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Persian;
 using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Demo;
+using Raval.Modules.Reports;
 using Raval.Tests.Infrastructure;
 using Xunit.Abstractions;
 
@@ -242,11 +245,103 @@ public sealed class DemoTimesTests(DemoFixture demo, ITestOutputHelper output) :
         }
     }
 
-    private async Task<JsonNode> Run(string owner, string dashboard)
+    private Task<JsonNode> Run(string owner, string dashboard) => Run(S, owner, dashboard);
+
+    private static async Task<JsonNode> Run(DemoScenario s, string owner, string dashboard)
     {
-        var id = await Db.Scalar<Guid?>("select id from rpt.dashboards where title = @dashboard and deleted_at is null", new { dashboard })
+        var id = await s.App.Database.Db.Scalar<Guid?>("select id from rpt.dashboards where title = @dashboard and deleted_at is null", new { dashboard })
                  ?? throw new Xunit.Sdk.XunitException($"no dashboard «{dashboard}»");
-        return await (await S.As(owner)).PostJson($"/api/dashboards/{id}/run", new { });
+        return await (await s.As(owner)).PostJson($"/api/dashboards/{id}/run", new { });
+    }
+
+    // ============================================================================================ the guide's numbers
+    /// <summary>
+    /// What docs/DEMO_FA.md quotes of the sample cases' times holds whatever day and hour the package is built: seeded with the
+    /// engine's clock pinned to a Sunday night, a Wednesday afternoon and the days after Nowruz (whose holidays the cases' weeks
+    /// keep clear of: <see cref="DemoContext.HistoryEnd"/>), «تحلیل فرایند» reads for each account and process of the guide's
+    /// table what the table says (the cases, the median of the completed, the cases with rework, the bottleneck and its share of
+    /// the time), the HR dashboard's tile the clearances' average the guide gives, and the risk register's bottleneck the step
+    /// and share of the guide's «بینش‌های تازه» — with as many cases and hours as the daily insights need to show it.
+    /// </summary>
+    [DbFact]
+    public async Task TheGuidesNumbersHoldWhicheverDayThePackageIsBuilt()
+    {
+        var guide = Guide();
+        var rows = Regex.Matches(guide, @"^\| `(?<who>[a-z.]+)` \| «(?<process>[^»]+)» \| (?<cases>[۰-۹]+) \| (?<median>[^|]+?) \| (?<rework>[^|]+?) \| "
+            + @"«(?<step>[^»]+)» \((?<share>[۰-۹]+٪)\) \|\r?$", RegexOptions.Multiline);
+        Assert.Equal(4, rows.Count);
+        var tile = Regex.Match(guide, @"«میانگین زمان تسویه» \((?<value>[^)]+)\)");
+        var insight = Regex.Match(guide, @"گلوگاه «(?<process>[^»]+)» را نشان می‌دهد \(مرحلهٔ «(?<step>[^»]+)»،\s+(?<share>[۰-۹٫]+٪) زمان پرونده‌ها\)");
+        Assert.True(tile.Success, "the guide gives the clearances' average on the HR dashboard");
+        Assert.True(insight.Success, "the guide gives the risk register's bottleneck in «بینش‌های تازه»");
+
+        // ahead of the machine's clock, so nothing the engine plans comes due while the demo is built; next year's holidays are seeded
+        var year = Jalali.Parts(DateTime.UtcNow).Year + 1;
+        DateTime On(DayOfWeek weekday, int hour)
+        {
+            var day = Jalali.ToGregorian(year, 7, 1);
+            while (day.DayOfWeek != weekday) day = day.AddDays(1);
+            return Jalali.FromTehran(day.AddHours(hour));
+        }
+        var problems = new List<string>();
+        foreach (var built in new[] { On(DayOfWeek.Sunday, 23), On(DayOfWeek.Wednesday, 15), Jalali.FromTehran(Jalali.ToGregorian(year, 1, 10).AddHours(10)) })
+        {
+            var app = new TestApp();
+            await app.InitializeAsync();
+            try
+            {
+                app.Services.GetRequiredService<ProcessClock>().Frozen = built;
+                await DemoSeeder.Run(app.Services, new DemoSeedOptions(), CancellationToken.None);
+                var s = new DemoScenario(app);
+                var when = Describe(built);
+                async Task<JsonNode> Mining(string who, string process)
+                {
+                    var id = await app.Database.Db.Scalar<Guid?>("select id from bpm.processes where name = @process and deleted_at is null", new { process })
+                             ?? throw new Xunit.Sdk.XunitException($"no process «{process}»");
+                    return await (await s.As(who)).GetJson($"/api/analytics/processes/{id}/mining?from=2000-01-01&to=2100-01-01");
+                }
+                void Check(string what, string says, string reads)
+                {
+                    output.WriteLine($"{when} {what}: {reads}");
+                    if (says != reads) problems.Add($"built {when}, {what} reads {reads}; the guide says {says}");
+                }
+
+                foreach (Match row in rows)
+                {
+                    var (who, process) = (row.Groups["who"].Value, row.Groups["process"].Value);
+                    var m = await Mining(who, process);
+                    var top = m["bottlenecks"]![0]!;
+                    Check($"«{process}» for {who}",
+                        $"{row.Groups["cases"]} | {row.Groups["median"]} | {row.Groups["rework"]} | «{row.Groups["step"]}» ({row.Groups["share"]})",
+                        $"{Fmt.Number(m["summary"]!["cases"]!.GetValue<int>(), 0)} | {Fmt.Value(m["summary"]!["medianHours"]!.GetValue<double>(), "hours", null)} | "
+                        + $"{Fmt.Percent(m["rework"]!["share"]!.GetValue<double>())} | «{top["name"]}» ({Fmt.Number(top["timeShare"]!.GetValue<double>() * 100, 0)}٪)");
+                }
+
+                var clearances = Rows(await Run(s, DemoReports.Hr.Owner, DemoReports.Hr.Dashboard), DemoReports.Hr.Clearances).Single()!;
+                Check("the clearances' tile", tile.Groups["value"].Value, Fmt.Value(clearances["m2"]!.GetValue<double>(), "hours", null));
+
+                // the daily insight: the bottleneck of the last 60 days, of a process with five cases or more, an 8-hour step or longer
+                var risk = await Mining("pmo.head", insight.Groups["process"].Value);
+                var b = risk["bottlenecks"]![0]!;
+                Check("the risk register's bottleneck", $"«{insight.Groups["step"]}» {insight.Groups["share"]}", $"«{b["name"]}» {Fmt.Percent(b["timeShare"]!.GetValue<double>())}");
+                Assert.True(risk["summary"]!["cases"]!.GetValue<int>() >= 5);
+                Assert.True((b["meanWaitHours"]?.GetValue<double>() ?? 0) + (b["meanProcessingHours"]?.GetValue<double>() ?? 0) >= 8);
+                Assert.True(risk["summary"]!["from"]!.GetValue<DateTime>() > built.AddDays(-59), $"the first risk began {risk["summary"]!["from"]}");
+            }
+            finally
+            {
+                await app.DisposeAsync();
+            }
+        }
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
+    }
+
+    /// <summary>docs/DEMO_FA.md of the checkout the tests run from.</summary>
+    private static string Guide()
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+            if (Path.Combine(dir.FullName, "docs", "DEMO_FA.md") is var path && File.Exists(path)) return File.ReadAllText(path);
+        throw new FileNotFoundException("docs/DEMO_FA.md not found above " + AppContext.BaseDirectory);
     }
 
     private static JsonArray Rows(JsonNode run, string report)

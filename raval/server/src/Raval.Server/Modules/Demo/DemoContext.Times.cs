@@ -12,13 +12,20 @@ internal sealed record DemoTimeStretch(DateTime From, DateTime? Simulated);
 
 /// <summary>
 /// The demo's clock (docs/spec/DEMO.md §4.7). The sample cases are driven through the engine in a few seconds, as the people
-/// themselves; <see cref="At"/>, <see cref="Ago"/> and <see cref="Later"/> say when each step happened instead — days and weeks before the package
-/// was built, on the organisation's working days and hours (the «تقویم کاری» settings and core.holidays: Saturday to
-/// Wednesday, Tehran time) — and every row the step writes (the case and its tasks, history, comments, notifications, the
-/// record and its history, the files and documents uploaded with it) carries that time once all cases are seeded
-/// (<see cref="DemoTimes.Apply"/>). A step comes after its case's previous step and takes its time alone; a case starts
-/// after the previous case of its process and a list's records follow each other, so numbers follow time. Without a call
-/// to either (tests that drive cases themselves) everything keeps the moment it was written.
+/// themselves; <see cref="At"/>, <see cref="OnLastWorkingDay"/>, <see cref="Ago"/> and <see cref="Later"/> say when each step
+/// happened instead — days and weeks before the package was built, on the organisation's working days and hours (the
+/// «تقویم کاری» settings and core.holidays: Saturday to Wednesday, Tehran time) — and every row the step writes (the case and
+/// its tasks, history, comments, notifications, the record and its history, the files and documents uploaded with it)
+/// carries that time once all cases are seeded (<see cref="DemoTimes.Apply"/>). A step comes after its case's previous step
+/// and takes its time alone; a case starts after the previous case of its process and a list's records follow each other,
+/// so numbers follow time. Without a call to either (tests that drive cases themselves) everything keeps the moment it was
+/// written.
+/// <para>What the process analysis and the dashboards measure of the sample cases is the same whatever day and hour the
+/// package is built (docs/DEMO_FA.md quotes it): the history <see cref="At"/> lays out ends on the last working day before a
+/// weekend (<see cref="HistoryEnd"/>), so its days fall on the same weekdays and as many calendar days apart, in weeks no
+/// official holiday falls in; a waiting case whose earlier steps are measured takes them on one working day
+/// (<see cref="OnLastWorkingDay"/>), as many hours apart; and a case waiting at its first step comes in a few working hours
+/// before the build (<see cref="Ago"/>), which nothing measures.</para>
 /// </summary>
 public sealed partial class DemoContext
 {
@@ -51,9 +58,45 @@ public sealed partial class DemoContext
     /// <summary><see cref="StepWorkingDay"/> as a date (a paper printed with it).</summary>
     public DateOnly StepWorkingDate(int workingDays) => WorkingDayFrom(StepDate, workingDays);
 
-    /// <summary>The <paramref name="workingDay"/>-th working day before today (-1 the last one), the day <see cref="At"/> takes.</summary>
+    /// <summary>The <paramref name="workingDay"/>-th working day before <see cref="HistoryEnd"/> (-1 the last one), the day
+    /// <see cref="At"/> takes.</summary>
     public DateOnly WorkingDate(int workingDay) =>
-        workingDay < 0 ? WorkingDayFrom(Today, workingDay) : throw new ArgumentOutOfRangeException(nameof(workingDay), "demo: a working day before today (-1, -2 …)");
+        workingDay < 0 ? WorkingDayFrom(HistoryEnd, workingDay) : throw new ArgumentOutOfRangeException(nameof(workingDay), "demo: a working day of the sample history (-1, -2 …)");
+
+    /// <summary>How many weeks before <see cref="HistoryEnd"/> the sample cases' steps lie in, kept clear of official holidays
+    /// (the deepest, <c>At(-18, …)</c>, is three weeks and a half back).</summary>
+    public const int CaseWeeks = 4;
+
+    /// <summary>
+    /// The day the sample history counts its working days back from (<see cref="At"/>, <see cref="WorkingDate"/>; the day after
+    /// its last): the first day of the last weekend that began by the build — today when it begins today — so the history ends
+    /// on the last working day of the last whole working week, and its days fall on the same weekdays, as many calendar days
+    /// apart, whatever day of the week the package is built. Whole weeks earlier while an official holiday on a working weekday
+    /// falls in the <see cref="CaseWeeks"/> weeks before it, so no case runs across one and the cases keep their durations
+    /// (a year without such weeks: the last weekend). Today itself when the calendar has no weekend (every day a working day,
+    /// or round the clock).
+    /// </summary>
+    public DateOnly HistoryEnd => _historyEnd ??= FindHistoryEnd();
+
+    private DateOnly? _historyEnd;
+
+    private DateOnly FindHistoryEnd()
+    {
+        var cal = Calendar;
+        if (cal.Continuous) return Today;
+        bool Works(DateOnly d) => cal.WorkDays[CalendarSnapshot.JalaliWeekday(d.ToDateTime(TimeOnly.MinValue))];
+        var weekend = Today;
+        var found = false;
+        for (var d = Today; d > Today.AddDays(-7) && !found; d = d.AddDays(-1))
+            if (!Works(d) && Works(d.AddDays(-1))) (weekend, found) = (d, true);
+        if (!found) return Today;
+        for (var end = weekend; end > weekend.AddDays(-7 * 53); end = end.AddDays(-7))
+        {
+            var from = end.AddDays(-7 * CaseWeeks);
+            if (!cal.Holidays.Any(h => h >= from && h < end && Works(h))) return end;
+        }
+        return weekend;
+    }
 
     private static string Iso(DateOnly d) => d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
@@ -65,27 +108,55 @@ public sealed partial class DemoContext
 
     /// <summary>
     /// What follows happened at <paramref name="clock"/> (Tehran, "HH:mm", within working hours) on the
-    /// <paramref name="workingDay"/>-th working day before today (-1 the last working day, -5 a week ago …) — until the next
-    /// call: the case step, its tasks and notifications, the record and the files uploaded with it.
+    /// <paramref name="workingDay"/>-th working day of the sample history (-1 its last day, the last working day before the
+    /// last weekend; -5 a week before …: <see cref="WorkingDate"/>) — until the next call: the case step, its tasks and
+    /// notifications, the record and the files uploaded with it. A case's steps lie within <see cref="CaseWeeks"/> weeks of
+    /// <see cref="HistoryEnd"/>.
     /// </summary>
     public async Task At(int workingDay, string clock, CancellationToken ct = default)
     {
         await StartClock(ct);
+        var time = WorkingClock(clock);
+        var day = WorkingDate(workingDay);
+        await Begin(Jalali.FromTehran(day.ToDateTime(TimeOnly.FromTimeSpan(time))), ct);
+    }
+
+    /// <summary>
+    /// What follows happened at <paramref name="clock"/> (Tehran, "HH:mm", within working hours) on the last working day whose
+    /// hours had ended when the package was built: the working day before the build's, or the build's own day when it is
+    /// built after hours. For a case still waiting whose earlier steps the process analysis measures: taken on one working
+    /// day, they lie as many hours apart whatever day and hour the package is built, and the step that waits came in that
+    /// day, within a deadline of two working days or more.
+    /// </summary>
+    public async Task OnLastWorkingDay(string clock, CancellationToken ct = default)
+    {
+        await StartClock(ct);
+        var time = WorkingClock(clock);
+        var cal = Calendar;
+        var local = Jalali.ToTehran(BuiltAt);
+        var day = DateOnly.FromDateTime(local);
+        if (cal.Continuous || !cal.IsWorkingDay(local) || local.TimeOfDay < cal.End) day = WorkingDayFrom(day, -1);
+        await Begin(Jalali.FromTehran(day.ToDateTime(TimeOnly.FromTimeSpan(time))), ct);
+    }
+
+    private TimeSpan WorkingClock(string clock)
+    {
         if (!TimeSpan.TryParseExact(clock, @"hh\:mm", CultureInfo.InvariantCulture, out var time))
             throw new ArgumentException($"demo: «{clock}» is not a clock time (HH:mm)", nameof(clock));
         var cal = Calendar;
         if (!cal.Continuous && (time < cal.Start || time >= cal.End))
             throw new InvalidOperationException($"demo: {clock} is outside the working hours ({cal.Start:hh\\:mm}–{cal.End:hh\\:mm})");
-        var day = WorkingDate(workingDay);
-        await Begin(Jalali.FromTehran(day.ToDateTime(TimeOnly.FromTimeSpan(time))), ct);
+        return time;
     }
 
     /// <summary>
     /// What follows happened <paramref name="workingTime"/> of working time ago ("PT2H", "P1DT3H": a working day is the same
     /// clock time on the working day before) — counted from the build (<see cref="BuiltAt"/>) in working hours, else from the
     /// end of the last working day.
-    /// For the cases still waiting: their open steps came in a few hours ago, well within their deadlines whenever the
-    /// package is built.
+    /// For the cases waiting at their first step: it came in a few hours ago, well within its deadline whenever the package
+    /// is built. Steps of one case taken this way lie more or fewer calendar hours apart as nights and weekends fall between
+    /// them, by the day and hour of the build: a case with steps the process analysis measures takes them
+    /// <see cref="OnLastWorkingDay"/>.
     /// </summary>
     public async Task Ago(string workingTime, CancellationToken ct = default)
     {
@@ -172,6 +243,9 @@ public sealed partial class DemoContext
         if (processKey is not null && _processStarts.TryGetValue(processKey, out var previous) && now < previous)
             throw new InvalidOperationException($"demo: {what} at {Describe(now)} starts before the previous case of «{processKey}» ({Describe(previous)}); "
                 + "the cases of a process start in the order they are seeded, as their numbers do");
+        if (DateOnly.FromDateTime(Jalali.ToTehran(now)) < HistoryEnd.AddDays(-7 * CaseWeeks))
+            throw new InvalidOperationException($"demo: {what} at {Describe(now)} is more than {CaseWeeks} weeks before the end of the sample history "
+                + $"({Iso(HistoryEnd)}): the weeks kept clear of official holidays (DemoContext.CaseWeeks)");
         _stepTaken = what;
     }
 
