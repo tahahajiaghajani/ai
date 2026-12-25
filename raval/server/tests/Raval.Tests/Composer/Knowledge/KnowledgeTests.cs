@@ -293,6 +293,26 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         Assert.Equal("initiatorRole", S((await Resolve(blind, new PlanActor { Text = "مدیر مالی حسین موسوی", Kind = ActorKinds.Role, Name = "مدیر مالی" })).Rule, "rule"));
     }
 
+    /// <summary>«مدیر منابع انسانی خانم رضایی» is found by what the directory shows of people (their title): who holds a role is the
+    /// organisation chart's to show, so a name that only holds it is not confirmed.</summary>
+    [Fact]
+    public async Task A_surname_after_a_role_is_found_by_the_title_and_never_tells_who_holds_the_role()
+    {
+        var (_, who) = await app.BankDesigner();
+        var titled = await Resolve(who, new PlanActor { Text = "مدیر منابع انسانی خانم رضایی", Kind = ActorKinds.Role, Name = "مدیر منابع انسانی خانم رضایی" });
+        Assert.Equal(("user", B.People["مریم رضایی"].ToString()), (S(titled.Rule, "rule"), S(titled.Rule!["principals"]![0] as JsonObject, "id")));
+
+        // she holds the role, but her title does not say so: the role, whoever holds it
+        await app.Db.Exec("update iam.users set title = 'کارشناس' where id = @id", new { id = B.People["مریم رضایی"] });
+        try
+        {
+            var held = await Resolve(who, new PlanActor { Text = "مدیر منابع انسانی خانم رضایی", Kind = ActorKinds.Role, Name = "مدیر منابع انسانی خانم رضایی" });
+            Assert.NotEqual("user", S(held.Rule, "rule"));
+            Assert.DoesNotContain("مریم", held.Display ?? "");
+        }
+        finally { await app.Db.Exec("update iam.users set title = 'مدیر منابع انسانی' where id = @id", new { id = B.People["مریم رضایی"] }); }
+    }
+
     [Fact]
     public async Task A_person_nobody_has_is_a_question_and_a_role_named_as_a_person_is_found_as_the_role()
     {

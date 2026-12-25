@@ -233,6 +233,10 @@ Names are matched with `core.fa_normalize`:
 
 Courtesy words («آقای», «خانم», «جناب», «سرکار») and suffixes («ِ شعبه», «ی») are dropped before matching.
 
+A surname after a role («مدیر منابع انسانی خانم رضایی») is found by what the directory shows everyone who may browse it: the one
+person of that surname whose title is the role's name. Who *holds* a role is the organisation chart's to show (manage_org_chart,
+manage_users), so a name that only holds it is not confirmed; the step goes to the role.
+
 An answer `user:<id>`, `group:<id>`, `role:<id>`, `unit:<id>` or `initiator` (and the like) to `actor:<stepId>` wins.
 Its id is checked to exist and to be visible.
 

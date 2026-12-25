@@ -211,7 +211,7 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
         var f = new JsonObject { ["type"] = type, ["key"] = UniqueKey(k, keys), ["label"] = label };
         if (required) f["required"] = true;
         if (!string.IsNullOrWhiteSpace(help)) f["help"] = PersianText.Clean(help);
-        if (sensitive) { f["sensitive"] = true; f["mask"] = "last4"; }
+        if (sensitive) { f["sensitive"] = true; f["mask"] = type is "image" or "file" or "files" ? "all" : "last4"; }
         if (type is "select" or "radio" or "multiselect" or "checkboxes")
             f["options"] = new JsonArray(options.Select((o, i) => (JsonNode?)new JsonObject { ["value"] = OptionValue(o, i), ["label"] = o }).ToArray());
         if (type == "currency") f["showWords"] = true;
@@ -228,47 +228,79 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
     /// <summary>Validators and types suggested by a field's Persian name («کد ملی» → nationalCode, sensitive).</summary>
     public static (string? Type, bool Sensitive, List<string>? Options) Suggest(string label)
     {
-        var s = " " + PersianText.Normalize(label).Replace("‌", " ") + " ";
+        var s = " " + PersianText.Normalize(label).Replace("\u200c", " ") + " ";
+        var (type, options) = Typed(s);
+        return (type, HoldsIdentifier(s), options);
+    }
+
+    /// <summary>Words that open one («شبا» → «شبای …»), and whole words.</summary>
+    private static string[] Opening(params string[] words) => [.. words.Select(w => " " + PersianText.Normalize(w).Replace("\u200c", " "))];
+    private static string[] Whole(params string[] words) => [.. Opening(words).Select(w => w + " ")];
+
+    private static readonly string[] NationalCode = Opening("کد ملی", "شماره ملی", "کدملی"), Sheba = Opening("شبا"),
+        BankCard = Opening("کارت بانکی", "کارت عابربانک", "عابر بانک"), CardNumber = Whole("شماره کارت"),
+        // a staff card, a guest's card or a parking card has a number of its own
+        OtherCards = Opening("پرسنلی", "کارت ملی", "ورود", "تردد", "مهمان", "پارکینگ", "عضویت", "شناسایی", "گارانتی", "سوخت", "خودرو"),
+        // about one, not one: a day, a count, a reason, a kind
+        About = Whole("تاریخ", "تعداد", "علت", "دلیل", "زمان", "ساعت", "وضعیت", "نوع", "نام بانک", "بانک");
+
+    private static bool SaysCard(string s) => BankCard.Any(s.Contains) || CardNumber.Any(s.Contains) && !OtherCards.Any(s.Contains);
+
+    /// <summary>
+    /// The value holds a person's national code, an IBAN or a bank card, whatever type it has and whatever else it holds («نام و کد ملی
+    /// ضامن»، «تصویر کارت بانکی»): such a field is sensitive. «تاریخ انقضای کارت بانکی» is about one, unless it is named beside
+    /// something («تاریخ تولد و کد ملی»).
+    /// </summary>
+    private static bool HoldsIdentifier(string s)
+    {
+        if (!NationalCode.Any(s.Contains) && !Sheba.Any(s.Contains) && !SaysCard(s)) return false;
+        if (!About.Any(w => s.StartsWith(w, StringComparison.Ordinal))) return true;
+        var beside = s.IndexOf(" و ", StringComparison.Ordinal);
+        return beside >= 0 && NationalCode.Concat(Sheba).Concat(BankCard).Concat(CardNumber).Any(s[(beside + 2)..].Contains);
+    }
+
+    /// <param name="s">The label normalised, with a space on both sides.</param>
+    private static (string? Type, List<string>? Options) Typed(string s)
+    {
         // short patterns («سن») match whole words only; longer ones also as a word prefix («توضیح» → «توضیحات»)
         bool Has(params string[] words) => words.Select(PersianText.Normalize).Any(w => w.Length <= 2 ? s.Contains(" " + w + " ") : s.Contains(" " + w));
         bool First(params string[] words) => words.Select(w => PersianText.Normalize(w).Replace("\u200c", " ")).Any(w => s.StartsWith(" " + w + " ", StringComparison.Ordinal));
-        bool Whole(params string[] words) => words.Select(PersianText.Normalize).Any(w => s.Contains(" " + w + " ", StringComparison.Ordinal));
+        bool Word(params string[] words) => words.Select(PersianText.Normalize).Any(w => s.Contains(" " + w + " ", StringComparison.Ordinal));
         // the first word says what it is, whatever it is about: «تعداد همراهان» is a count, «تاریخ تماس» a day, «علت تغییر شماره همراه» a text
-        if (First("تعداد")) return ("number", false, null);
-        if (First("تاریخ") && !Has("تاریخ و ساعت")) return ("date", false, null);
-        if (First("علت", "دلیل", "شرح", "توضیح", "توضیحات", "نظر", "پاسخ", "ملاحظات", "گزارش", "متن", "یادداشت", "جمع‌بندی")) return ("textarea", false, null);
-        if (First("تصویر", "عکس")) return ("image", false, null);
-        if (First("نام", "عنوان", "نوع") && !First("نام شعبه", "نام واحد سازمانی")) return (null, false, null);
-        if (First("آخرین روز", "اولین روز") || First("روز") && s.Trim().Contains(' ') && !Has("هفته", "کاری")) return ("date", false, null);
-        if (First("زمان") && s.Trim().Contains(' ') && !Has("مورد نیاز", "لازم", "تقریبی", "انجام")) return ("datetime", false, null);
-        if (First("کیلومتر", "متراژ", "مساحت", "وزن", "سال", "ظرفیت") || First("مقدار", "میزان") && !Whole("درست", "صحیح", "نادرست", "جدید", "قبلی", "فعلی", "رضایت", "تحصیلات", "اهمیت")) return ("number", false, null);
-        if (First("نامه", "پیش‌نویس", "پیشنویس", "پیش‌فاکتور", "فاکتور", "رسید", "صورت‌جلسه", "صورتجلسه", "نسخه", "معرفی‌نامه", "گواهی")) return ("file", false, null);
-        if (Has("کد ملی", "شماره ملی", "کدملی")) return ("nationalCode", true, null);
-        if (Has("شناسه ملی", "شناسهٔ ملی")) return ("legalId", false, null);
-        if (Has("شبا")) return ("sheba", true, null);
-        // (a staff card, a guest's card or a parking card has a number of its own)
-        if ((Whole("شماره کارت") || Has("کارت بانکی")) && !Has("پرسنلی", "کارت ملی", "ورود", "تردد", "مهمان", "پارکینگ", "عضویت", "شناسایی", "گارانتی", "سوخت", "خودرو")) return ("card", true, null);
-        if (Has("موبایل", "تلفن همراه", "شماره همراه") || s.Contains(" همراه ", StringComparison.Ordinal)) return ("mobile", false, null);
-        if (Has("کد پستی", "کدپستی")) return ("postalCode", false, null);
-        if (Has("ایمیل", "پست الکترونیک", "رایانامه")) return ("email", false, null);
-        if (Has("تلفن", "شماره تماس") || s == " تماس ") return ("phone", false, null);
-        if (Has("تاریخ و ساعت", "زمان دقیق")) return ("datetime", false, null);
-        if (Has("تاریخ")) return ("date", false, null);
+        if (First("تعداد")) return ("number", null);
+        if (First("تاریخ") && !Has("تاریخ و ساعت")) return ("date", null);
+        if (First("علت", "دلیل", "شرح", "توضیح", "توضیحات", "نظر", "پاسخ", "ملاحظات", "گزارش", "متن", "یادداشت", "جمع‌بندی")) return ("textarea", null);
+        if (First("تصویر", "عکس")) return ("image", null);
+        if (First("نام", "عنوان", "نوع") && !First("نام شعبه", "نام واحد سازمانی")) return (null, null);
+        if (First("آخرین روز", "اولین روز") || First("روز") && s.Trim().Contains(' ') && !Has("هفته", "کاری")) return ("date", null);
+        if (First("زمان") && s.Trim().Contains(' ') && !Has("مورد نیاز", "لازم", "تقریبی", "انجام")) return ("datetime", null);
+        if (First("کیلومتر", "متراژ", "مساحت", "وزن", "سال", "ظرفیت") || First("مقدار", "میزان") && !Word("درست", "صحیح", "نادرست", "جدید", "قبلی", "فعلی", "رضایت", "تحصیلات", "اهمیت")) return ("number", null);
+        if (First("نامه", "پیش‌نویس", "پیشنویس", "پیش‌فاکتور", "فاکتور", "رسید", "صورت‌جلسه", "صورتجلسه", "نسخه", "معرفی‌نامه", "گواهی")) return ("file", null);
+        if (NationalCode.Any(s.Contains)) return ("nationalCode", null);
+        if (Has("شناسه ملی", "شناسهٔ ملی")) return ("legalId", null);
+        if (Sheba.Any(s.Contains)) return ("sheba", null);
+        if (SaysCard(s)) return ("card", null);
+        if (Has("موبایل", "تلفن همراه", "شماره همراه") || s.Contains(" همراه ", StringComparison.Ordinal)) return ("mobile", null);
+        if (Has("کد پستی", "کدپستی")) return ("postalCode", null);
+        if (Has("ایمیل", "پست الکترونیک", "رایانامه")) return ("email", null);
+        if (Has("تلفن", "شماره تماس") || s == " تماس ") return ("phone", null);
+        if (Has("تاریخ و ساعت", "زمان دقیق")) return ("datetime", null);
+        if (Has("تاریخ")) return ("date", null);
         // «ساعت شروع»; «میزان ساعت اضافه‌کار» is how many
-        if (Has("ساعت")) return (First("میزان", "مجموع", "مدت", "جمع") ? "number" : "time", false, null);
+        if (Has("ساعت")) return (First("میزان", "مجموع", "مدت", "جمع") ? "number" : "time", null);
         if (Has("نرخ ارز") || First("ارزش", "اجاره", "شهریه", "سرمایه", "خسارت", "سپرده", "صرفه‌جویی", "کرایه", "پاداش", "جریمه", "ودیعه", "کارمزد", "حق بیمه", "حق‌الزحمه", "دستمزد", "مساعده", "بدهی", "مانده", "بودجه", "اعتبار باقی‌مانده", "میانگین فروش", "موجودی حساب", "موجودی خزانه", "موجودی صندوق"))
-            return ("currency", false, null);
-        if (Has("مبلغ", "ریال", "تومان", "قیمت", "درآمد", "اقساط", "قسط", "هزینه", "بها") || Whole("حقوق")) return ("currency", false, null);
-        if (Has("درصد", "نرخ")) return ("percent", false, null);
-        if (Has("تعداد", "سن", "مدت", "تعداد ماه")) return ("number", false, null);
-        if (Has("امضا")) return ("signature", false, null);
-        if (Has("تصویر", "عکس")) return ("image", false, null);
-        if (Has("پیوست", "فایل", "مدرک") || Whole("اسکن")) return ("file", false, null);
-        if (Has("توضیح", "شرح", "نشانی", "آدرس", "دلیل", "علت", "یادداشت")) return ("textarea", false, null);
-        if (Has("جنسیت")) return (null, false, ["مرد", "زن"]);
-        if (Has("وضعیت تاهل", "وضعیت تأهل")) return (null, false, ["مجرد", "متأهل"]);
-        if (Has("واحد سازمانی") || First("شعبه", "نام شعبه")) return ("orgUnit", false, null);
-        return (null, false, null);
+            return ("currency", null);
+        if (Has("مبلغ", "ریال", "تومان", "قیمت", "درآمد", "اقساط", "قسط", "هزینه", "بها") || Word("حقوق")) return ("currency", null);
+        if (Has("درصد", "نرخ")) return ("percent", null);
+        if (Has("تعداد", "سن", "مدت", "تعداد ماه")) return ("number", null);
+        if (Has("امضا")) return ("signature", null);
+        if (Has("تصویر", "عکس")) return ("image", null);
+        if (Has("پیوست", "فایل", "مدرک") || Word("اسکن")) return ("file", null);
+        if (Has("توضیح", "شرح", "نشانی", "آدرس", "دلیل", "علت", "یادداشت")) return ("textarea", null);
+        if (Has("جنسیت")) return (null, ["مرد", "زن"]);
+        if (Has("وضعیت تاهل", "وضعیت تأهل")) return (null, ["مجرد", "متأهل"]);
+        if (Has("واحد سازمانی") || First("شعبه", "نام شعبه")) return ("orgUnit", null);
+        return (null, null);
     }
 
     private static readonly Dictionary<string, string> KnownKeys = new()

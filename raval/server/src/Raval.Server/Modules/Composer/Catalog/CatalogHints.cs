@@ -61,7 +61,8 @@ public static class CatalogHints
         {
             var score = Relevance(text, f.Label);
             if (score <= 0) continue;
-            var options = f.Definition["options"] is System.Text.Json.Nodes.JsonArray o && o.Count > 0
+            // (what a sensitive field may hold is not told: «وضعیت پرونده کیفری [محکوم، …]»)
+            var options = !f.Sensitive && f.Definition["options"] is System.Text.Json.Nodes.JsonArray o && o.Count > 0
                 ? " [" + string.Join("، ", o.Take(8).Select(x => x?["label"]?.ToString() ?? x?.ToString() ?? "").Where(x => x.Length > 0)) + "]" : "";
             lines.Add(($"فیلد: {f.Label} ({f.Type}{(f.Sensitive ? "، حساس" : "")}){options}", score + Math.Min(f.Count, 5) * 0.02));
         }

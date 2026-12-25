@@ -383,6 +383,13 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         }, ct);
     }
 
+    /// <summary>
+    /// Takes away a form that work which then failed had just made (the composer's commit), outside the rights of whoever it was made for:
+    /// the workspace may have been archived, or their right taken away, since. False when it was gone already. The caller audits it.
+    /// </summary>
+    internal async Task<bool> Withdraw(Guid id, CancellationToken ct = default) =>
+        await db.Exec("update forms.forms set deleted_at = now(), status = 'archived', updated_at = now() where id = @id and deleted_at is null", new { id }, ct) > 0;
+
     /// <summary>Forms the person may see (BrowseStructure), with their permission codes. Forms of archived workspaces are
     /// left out, unless their workspace is the one asked for (its page in the archive: read-only).</summary>
     public async Task<List<(FormRow Form, Perm Perms)>> Visible(UserContext who, Guid? workspaceId, string? q, string? kind, bool publishedOnly, CancellationToken ct = default)

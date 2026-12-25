@@ -206,20 +206,21 @@ public sealed class ComposerAgents(IAiGateway ai)
 
     /// <summary>
     /// The composition in compact Persian for the critic: each step with its kind, who does it, what it enters, its deadline
-    /// and condition, then the forms with their fields' labels and types. A step the directory gave to a person reads with
-    /// the description's own words for that person: no other name of the directory reaches the model.
+    /// and condition, then the forms with their fields' labels and types. A step the directory gave to a person, and whoever
+    /// a notice is for, read with the description's own words: no other name of the directory reaches the model.
     /// </summary>
     public static string Summary(Composition c, ComposerPlan plan)
     {
         var words = PlanParser.Flatten(plan.Steps).GroupBy(s => s.Id, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.First().Actor?.Text, StringComparer.Ordinal);
+            .ToDictionary(g => g.Key, g => g.First() is { Kind: StepKinds.Notify } n ? Receiver(n.Notice?.To) : g.First().Actor?.Text, StringComparer.Ordinal);
         var sb = new StringBuilder();
         sb.Append("نام: ").AppendLine(c.Name);
         sb.AppendLine("مراحل:");
         foreach (var s in c.Steps)
         {
             var parts = new List<string>();
-            var who = NamesPerson(s.Assignment) ? words.GetValueOrDefault(s.Id) : s.Actor;
+            // (a composed notice has no rule that would tell a person from a role)
+            var who = s.Kind == StepKinds.Notify || NamesPerson(s.Assignment) ? words.GetValueOrDefault(s.Id) : s.Actor;
             if (!string.IsNullOrWhiteSpace(who)) parts.Add("انجام‌دهنده: " + who);
             var enters = s.Required.Concat(s.Editable).Distinct().ToList();
             if (enters.Count > 0) parts.Add("وارد می‌کند: " + string.Join("، ", enters));
@@ -239,6 +240,9 @@ public sealed class ComposerAgents(IAiGateway ai)
         }
         return sb.ToString().TrimEnd();
     }
+
+    /// <summary>Whom a notice is for, in the plan's words: one with nobody named goes to whoever started.</summary>
+    private static string? Receiver(PlanActor? to) => to is null || to.Kind is ActorKinds.Initiator or ActorKinds.System ? "آغازکنندهٔ درخواست" : to.Text;
 
     /// <summary>An assignment rule that names people of the directory (a user rule, or candidates that are users).</summary>
     private static bool NamesPerson(JsonObject? assignment) =>

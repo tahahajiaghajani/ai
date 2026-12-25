@@ -1041,7 +1041,17 @@ public static partial class PlanParser
 
     /// <summary>The plan's forms as the form agent writes them (§4.2).</summary>
     public static JsonObject FormsJson(ComposerPlan plan) =>
-        new() { ["forms"] = Prune(ComposerJson.ToNode(plan.Forms) ?? new JsonArray()) };
+        new() { ["forms"] = Prune(ComposerJson.ToNode(plan.Forms.Select(Told)) ?? new JsonArray()) };
+
+    /// <summary>A form as a model may read it: what a sensitive field may hold is not told, nor that it is one.</summary>
+    private static PlanForm Told(PlanForm f) => f.Sections.All(s => s.Fields.All(x => !x.Sensitive)) ? f : new PlanForm
+    {
+        Ref = f.Ref, Title = f.Title, Role = f.Role, Step = f.Step, Existing = f.Existing,
+        Sections = [.. f.Sections.Select(s => new PlanSection { Title = s.Title, Fields = [.. s.Fields.Select(x => !x.Sensitive ? x : new PlanField
+        {
+            Label = x.Label, Type = x.Type, Required = x.Required, Help = x.Help, Step = x.Step, Existing = x.Existing, Lookup = x.Lookup,
+        })] })],
+    };
 
     /// <summary>Drops what says nothing (null, "", false, [], {}) so a plan sent back to a model costs few tokens.</summary>
     private static JsonNode? Prune(JsonNode? node)

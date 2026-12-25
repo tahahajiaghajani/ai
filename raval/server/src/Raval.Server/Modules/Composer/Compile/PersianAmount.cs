@@ -46,19 +46,31 @@ internal static class PersianAmount
     private static Dictionary<string, decimal> Words(Dictionary<string, decimal> words) =>
         words.ToDictionary(kv => PersianText.Normalize(kv.Key), kv => kv.Value, StringComparer.Ordinal);
 
+    /// <summary>The largest number read: ten times it (tomans in rials) and its scales stay far within a decimal. Past it the text is no
+    /// amount (an account's digits, a slip of the finger).</summary>
+    private const decimal Most = 1_000_000_000_000_000_000_000m;
+
     public static bool TryParse(string? text, out Result result)
     {
         result = default;
         if (string.IsNullOrWhiteSpace(text)) return false;
+        try { return Parse(text, out result) && Math.Abs(result.Value) <= Most; }
+        catch (OverflowException) { result = default; return false; }
+    }
+
+    private static bool Parse(string text, out Result result)
+    {
+        result = default;
         var tokens = Tokens(PersianText.ToLatinDigits(text.Replace('\u200C', ' ')));
         if (tokens is null) return false;
         decimal total = 0, current = 0, lastScale = 0, justScale = 0;
-        bool any = false, toman = false, negative = false;
+        bool any = false, toman = false, negative = false, joined = false;
         foreach (var (token, number) in tokens)
         {
             if (number is { } n) { current += n; any = true; justScale = 0; continue; }
             var w = PersianText.Normalize(token);
-            if (w == "و" || Ignored.Contains(w)) continue;
+            if (w == "و") { joined = true; continue; }
+            if (Ignored.Contains(w)) continue;
             if (Toman.Contains(w)) { toman = true; continue; }
             if (w == "منفی" && !any) { negative = true; continue; }
             if (w == "نیم")
@@ -80,7 +92,10 @@ internal static class PersianAmount
             if (Units.TryGetValue(w, out var u)) { current += u; any = true; justScale = 0; continue; }
             if (Scales.TryGetValue(w, out var s))
             {
+                // («یک میلیون و هزار», «هزار میلیارد»; «میلیارد میلیارد» is a slip, not a number)
+                if (current == 0 && justScale >= s && !joined) return false;
                 if (current == 0) current = 1;
+                joined = false;
                 // a larger scale after a smaller one multiplies what came before («هزار میلیارد»), a smaller one adds
                 // («۲ میلیارد و ۵۰۰ میلیون»)
                 if (total > 0 && s > lastScale) total = (total + current) * s;

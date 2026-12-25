@@ -469,6 +469,12 @@ internal sealed partial class CompileRun
 
     private FieldInfo NewField(FormInfo form, PlanField? pf, JsonObject def, string label)
     {
+        // (the form it came from is gone or no longer theirs: the mark it had there stays)
+        if (pf?.Sensitive == true && !J.Bool(def, "sensitive"))
+        {
+            def["sensitive"] = true;
+            def["mask"] ??= "last4";
+        }
         var f = new FieldInfo
         {
             Form = form, Plan = pf, Key = J.Str(def, "key") ?? "", Label = label, Type = J.Str(def, "type") ?? "text",

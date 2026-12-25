@@ -109,6 +109,8 @@ internal static class ConditionReader
                 value = text.Raw(c.At[from], c.At[j]);
                 to = j + 1;
             }
+            // «۵ هزار میلیارد میلیارد میلیارد …»: cut anywhere it would be another amount
+            if (value is not null && to < c.At.Count && text.Word(c.At[to]) is "هزار" or "میلیون" or "میلیارد") return [];
             // «… و بالاتر از آن را کمیته …»: the amount just said
             if (value is null && from < c.At.Count && text.Word(c.At[from]) is "ان" or "این")
             {

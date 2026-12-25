@@ -65,5 +65,5 @@ internal static class KnownForms
     }
 
     private static PlanField Of(CatalogField f, string step) =>
-        new() { Label = f.Label, Type = f.Type, Required = f.Required, Options = [.. f.Options], Existing = f.Label, Step = step };
+        new() { Label = f.Label, Type = f.Type, Required = f.Required, Options = f.Sensitive ? [] : [.. f.Options], Existing = f.Label, Sensitive = f.Sensitive, Step = step };
 }

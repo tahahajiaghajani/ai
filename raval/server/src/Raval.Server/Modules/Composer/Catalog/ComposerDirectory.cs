@@ -399,8 +399,8 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             if (Directory && await NamedInFull(Words + " " + PersianText.Clean(actor.After)) is { } named) return Person(named);
             var n = ComposerText.Name(name);
             var (roles, rest) = FindRole(n);
-            // «مدیر منابع انسانی خانم رضایی»: the one who holds it and is called so
-            if (roles.Count == 1 && Directory && await HolderNamed(roles[0], rest + " " + actor.After) is { } holder) return Person(holder);
+            // «مدیر منابع انسانی خانم رضایی»: the one called so whose title is that
+            if (roles.Count == 1 && Directory && await Titled(roles[0], rest + " " + actor.After) is { } titled) return Person(titled);
             if (roles.Count == 1) return await RoleRule(roles[0], !string.IsNullOrWhiteSpace(unit) ? unit : rest);
             if (roles.Count > 1)
                 return Ask($"منظور از «{Words}» کدام سمت است؟", roles.Take(MaxOptions).Select(RoleOption).ToList(), allowText: true);
@@ -409,19 +409,24 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
                 Nearest(Catalog.Roles, r => r.Name, n).Select(RoleOption).ToList(), allowText: true);
         }
 
-        /// <summary>The one active holder of a role whose family name the words hold; null for none or several.</summary>
-        private async Task<UserRow?> HolderNamed(CatalogRole role, string words)
+        /// <summary>
+        /// The one active person whose family name the words hold and whose own title is the role's name; null for none or several. By what
+        /// the directory shows everyone who may browse it: who <em>holds</em> a role is the organisation chart's (ManageOrgChart,
+        /// ManageUsers), and finding a name here would confirm it to anybody.
+        /// </summary>
+        private async Task<UserRow?> Titled(CatalogRole role, string words)
         {
             var said = ComposerText.Norm(words);
             if (said.Length == 0) return null;
-            var holders = await db.Query<UserRow>("""
-                select distinct u.id, u.display_name, u.title, ou.name as unit_name
-                from iam.user_roles ur join iam.users u on u.id = ur.user_id and u.status = 'active' and u.deleted_at is null
-                left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
-                where ur.role_id = @id and (ur.valid_to is null or ur.valid_to > now())
+            var named = await db.Query<UserRow>("""
+                select u.id, u.display_name, u.title, ou.name as unit_name
+                from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
+                where u.deleted_at is null and u.status = 'active' and position(' ' in btrim(u.display_name)) > 0 and btrim(coalesce(u.title, '')) <> ''
+                  and (' ' || @said || ' ') like '% ' || core.fa_normalize(substring(btrim(u.display_name) from position(' ' in btrim(u.display_name)) + 1)) || ' %'
                 order by u.display_name, u.id limit 200
-                """, new { id = role.Id }, ct);
-            return holders.Where(u => ComposerText.Words(u.DisplayName) is { Length: > 1 } name && ComposerText.ContainsWords(said, string.Join(' ', name[1..]))).ToList() is [var one] ? one : null;
+                """, new { said }, ct);
+            return named.Where(u => ComposerText.Words(u.DisplayName) is { Length: > 1 } name && ComposerText.ContainsWords(said, string.Join(' ', name[1..]))
+                && (ComposerText.ContainsWords(u.Title, role.Name) || ComposerText.ContainsWords(role.Name, u.Title))).ToList() is [var one] ? one : null;
         }
 
         /// <summary>

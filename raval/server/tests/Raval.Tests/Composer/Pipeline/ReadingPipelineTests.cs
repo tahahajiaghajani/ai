@@ -238,6 +238,31 @@ public class ReadingPipelineTests(ComposerTestApp app) : IClassFixture<ComposerT
         public Task<IReadOnlyList<DirectoryHint>> Names(UserContext who, string text, CancellationToken ct = default) => throw new InvalidOperationException("no element");
     }
 
+    /// <summary>A directory that knows two roles.</summary>
+    private sealed class Two : IComposerDirectory
+    {
+        public Task<ActorResolution> Resolve(UserContext who, PlanActor actor, ResolveContext context, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<DirectoryHint>> Hints(UserContext who, string text, int max, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<DirectoryHint>> Names(UserContext who, string text, CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<DirectoryHint>>([new DirectoryHint("role", "رئیس شعبه", null), new DirectoryHint("role", "مدیر مالی", null)]);
+    }
+
+    /// <summary>A number no amount has — an account's digits after «بیش از», a scale said again and again — is no amount, never an error.</summary>
+    [Theory]
+    [InlineData("۷۹۲۲۸۱۶۲۵۱۴۲۶۴۳۳۷۵۹۳۵۴۳۹۵۰۳۳۵ تومان")]
+    [InlineData("۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹۹ تومان")]
+    [InlineData("۵ هزار میلیارد میلیارد میلیارد میلیارد میلیارد ریال")]
+    public async Task A_number_too_large_to_be_an_amount_breaks_nothing(string amount)
+    {
+        var reader = new ComposerReader(new Two(), NullLogger<ComposerReader>.Instance);
+        var who = ComposerTestApp.Ctx(Guid.NewGuid(), "someone");
+        var text = $"کارمند درخواست وام را با مبلغ وام ثبت می‌کند. رئیس شعبه تأیید می‌کند. اگر مبلغ وام بیش از {amount} باشد مدیر مالی هم تأیید می‌کند.";
+        var read = await reader.Read(who, text, [], null, null, new CatalogSnapshot());
+        Assert.NotNull(read);
+        Assert.False(read.Sure);
+        await reader.Hold(who, read.Plan, text, [$"اگر مبلغ وام بیش از {amount} بود مدیر مالی هم تأیید کند."]);
+    }
+
     [Fact]
     public async Task A_text_the_rules_stumble_over_is_one_they_do_not_read()
     {

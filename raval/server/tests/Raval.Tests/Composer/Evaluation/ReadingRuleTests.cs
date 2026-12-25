@@ -65,4 +65,30 @@ public class ReadingRuleTests
     [InlineData("کد ملی", "nationalCode")]
     [InlineData("شماره همراه", "mobile")]
     public void A_label_says_its_type(string label, string? type) => Assert.Equal(type, FormAi.Suggest(label).Type);
+
+    /// <summary>A field that holds a national code, an IBAN or a bank card is sensitive whatever its type and whatever else it holds; one
+    /// about it is not.</summary>
+    [Theory]
+    [InlineData("کد ملی", true)]
+    [InlineData("نام و کد ملی ضامن", true)]
+    [InlineData("نام و شماره شبای فروشنده", true)]
+    [InlineData("شماره‌شبا", true)]
+    [InlineData("تصویر کارت بانکی", true)]
+    [InlineData("شماره کارت", true)]
+    [InlineData("شماره کارت بانکی مهمان", true)]
+    [InlineData("تاریخ تولد و کد ملی", true)]
+    [InlineData("متن درخواست تغییر شماره شبا", true)]
+    [InlineData("تاریخ انقضای کارت بانکی", false)]
+    [InlineData("علت مسدودی شماره کارت", false)]
+    [InlineData("تعداد کارت بانکی", false)]
+    [InlineData("نوع کارت بانکی", false)]
+    [InlineData("شماره کارت پرسنلی", false)]
+    [InlineData("شناسه ملی شرکت", false)]
+    [InlineData("مبلغ وام", false)]
+    public void A_label_says_whether_it_holds_an_identifier(string label, bool sensitive)
+    {
+        Assert.Equal(sensitive, FormAi.Suggest(label).Sensitive);
+        var field = FormAi.Field(label, "text", null, false, [], null, []);
+        Assert.Equal((sensitive, sensitive), (field["sensitive"]?.GetValue<bool>() == true, field["mask"] is not null));
+    }
 }
