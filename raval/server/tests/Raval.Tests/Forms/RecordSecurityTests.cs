@@ -221,6 +221,35 @@ public class RecordSecurityTests(TestApp app) : IClassFixture<TestApp>
         Assert.False((await s.U1.GetJson($"/api/forms/{formId}/records/{a}"))["permissions"]!["edit"]!.GetValue<bool>());
     }
 
+    /// <summary>
+    /// A case form (itemLevel.edit «none»: its records come only through its process) is no «ثبت» for its starters, who hold
+    /// AddItems alone: the forms tab offers none (canSubmit, as its fill page decides) and the header search opens their own
+    /// records, not a fill page that refuses them; its designers keep both.
+    /// </summary>
+    [DbFact]
+    public async Task ACaseFormOffersItsStartersNoPageToSubmitOn()
+    {
+        var s = await Init();
+        // the default workspace gives everyone the «submit» level (AddItems without ViewItems)
+        var formId = await FormsKit.Form(s.Admin, Seeder.DefaultWorkspaceId, "sec_case", """
+            {"components":[{"type":"text","key":"subject","label":"موضوع"}],"settings":{"itemLevel":{"read":"own","edit":"none"}}}
+            """, kind: "form");
+        var open = await FormsKit.Form(s.Admin, Seeder.DefaultWorkspaceId, "sec_open", """
+            {"components":[{"type":"text","key":"subject","label":"موضوع"}],"settings":{"itemLevel":{"read":"own","edit":"own"}}}
+            """, kind: "form");
+        var tab = $"/api/forms?workspaceId={Seeder.DefaultWorkspaceId}";
+        bool CanSubmit(JsonNode list, Guid id) => list.AsArray().Single(f => f!["id"]!.GetValue<Guid>() == id)!["canSubmit"]!.GetValue<bool>();
+        string Link(JsonNode found, string key) => found["groups"]!.AsArray().Single(g => g!["kind"]!.GetValue<string>() == "forms")!["items"]!.AsArray()
+            .Single(f => f!["key"]!.GetValue<string>() == key)!["link"]!.GetValue<string>();
+        Assert.False((await s.Outsider.GetJson("/api/forms/by-key/sec_case"))["canSubmit"]!.GetValue<bool>());
+        Assert.False(CanSubmit(await s.Outsider.GetJson(tab), formId));
+        Assert.True(CanSubmit(await s.Admin.GetJson(tab), formId));
+        Assert.Equal($"/forms/{formId}/records", Link(await s.Outsider.GetJson("/api/search?q=sec_case"), "sec_case"));
+        // a form whose records are added on its page stays one
+        Assert.True(CanSubmit(await s.Outsider.GetJson(tab), open));
+        Assert.Equal("/forms/sec_open/new", Link(await s.Outsider.GetJson("/api/search?q=sec_open"), "sec_open"));
+    }
+
     [DbFact]
     public async Task SubmittersSeeTheirOwnItems()
     {

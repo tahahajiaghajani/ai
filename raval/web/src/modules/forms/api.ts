@@ -26,6 +26,9 @@ export interface FormSummary {
   permissions: string[];
   /** The form's workspace is archived: the form and its records are read-only until it is restored. */
   workspaceArchived?: boolean;
+  /** The person adds records on the form's own page («ثبت»), as its fill page decides: not on a case form, whose records
+   *  come only through its process, nor in an archived workspace (the server's FormStore.Submittable). */
+  canSubmit?: boolean;
 }
 
 export interface FormDetail {

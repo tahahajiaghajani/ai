@@ -192,7 +192,7 @@ export function RecordsPage() {
   const menu = [
     can(form, "export") && { key: "xlsx", icon: <DownloadOutlined />, label: "خروجی اکسل", onClick: () => window.open(exportUrl("xlsx"), "_blank") },
     can(form, "export") && { key: "csv", icon: <DownloadOutlined />, label: "خروجی CSV", onClick: () => window.open(exportUrl("csv"), "_blank") },
-    can(form, "add") && form.currentVersion && { key: "import", icon: <UploadOutlined />, label: "ورود از اکسل یا CSV", onClick: () => setImporting(true) },
+    form.canSubmit && { key: "import", icon: <UploadOutlined />, label: "ورود از اکسل یا CSV", onClick: () => setImporting(true) },
     can(form, "delete") && { key: "bin", icon: <RestOutlined />, label: deleted ? "بازگشت به فهرست" : "حذف‌شده‌ها", onClick: () => { setDeleted(!deleted); setPage(1); } },
     (can(form, "manage_permissions") || can(form, "share")) && { key: "perm", icon: <LockOutlined />, label: "دسترسی‌ها", onClick: () => setPerm(true) },
     !can(form, "manage_permissions") && requestAccessItem(form.securableId, nav),
@@ -213,7 +213,7 @@ export function RecordsPage() {
         title={form.title}
         subtitle={<Space size={4}>{form.workspaceName}{deleted && <Tag color="red">حذف‌شده‌ها</Tag>}</Space>}
         actions={<>
-          {form.currentVersion && can(form, "add") && <Button type="primary" icon={<PlusOutlined />} onClick={() => nav(`/forms/${form.key}/new`)}>ثبت جدید</Button>}
+          {form.canSubmit && <Button type="primary" icon={<PlusOutlined />} onClick={() => nav(`/forms/${form.key}/new`)}>ثبت جدید</Button>}
           {(can(form, "manage_permissions") || can(form, "share")) && <PermissionsButton item={form.kind === "list" ? "list" : "form"} onClick={() => setPerm(true)} />}
           {menu.length > 0 && <Dropdown menu={{ items: menu }}><Button icon={<MoreOutlined />} /></Dropdown>}
         </>}

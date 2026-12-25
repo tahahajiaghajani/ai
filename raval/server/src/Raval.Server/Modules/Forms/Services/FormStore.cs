@@ -423,5 +423,14 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
         f.CreatedAt, f.UpdatedAt, permissions = Raval.Core.Access.Perms.Codes(p),
         // read-only until the workspace is restored (RequireWritable)
         workspaceArchived = f.WorkspaceArchivedAt is not null,
+        canSubmit = Submittable(f, p),
     };
+
+    /// <summary>Whether the person adds records on the form's own page («ثبت»), as its fill page decides (by-key's canSubmit):
+    /// AddItems on a published form of a workspace in use — but not on a case form, whose records come only through its process
+    /// (itemLevel.edit «none»), unless they design it. AddItems alone (the «submit» level of a process's starters) is no
+    /// «ثبت» there.</summary>
+    public static bool Submittable(FormRow f, Perm p) =>
+        f.CurrentVersion is not null && f.WorkspaceArchivedAt is null && p.Has(Perm.AddItems)
+        && (f.LiveSettings.ItemEdit != "none" || p.Has(Perm.ManageLists));
 }
