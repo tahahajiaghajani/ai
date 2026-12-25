@@ -864,7 +864,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   are told that the condition holds, without numbers or rows, in the body and the data alike (`AlertRule.Plain`,
   `data.numbers: false`), and the alert's status names how many — at most once per
   cooldown (`rpt.alert_states`, one upsert per recipient, so concurrent checks tell once; a changed condition starts
-  again). Whoever opens a report may set one for themself; recipients other than oneself (users, groups, units)
+  again). A check tells a recipient only while the alert is the one it read (on, and its `updated_at` the same, read
+  `for share` with the claim): one edited, changed with its report, turned off or deleted while it ran stops and keeps
+  nothing — its next check tells. Whoever opens a report may set one for themself; recipients other than oneself (users, groups, units)
   need «مدیریت گزارش», as schedules do; an alert is changed by its creator or the report's managers, and the others
   do not see it. A change that names no recipients (`recipients` left out; an empty list is oneself) keeps whom the
   alert goes to, so a reader's edit keeps the people a manager added to their alert: whoever may not name others

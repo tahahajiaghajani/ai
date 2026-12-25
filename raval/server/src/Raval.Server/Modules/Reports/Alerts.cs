@@ -518,6 +518,7 @@ public sealed class AlertCheckJob(Db db, ReportStore reports, AlertStore alerts,
         var users = await ReportRecipients.Expand(db, a.Recipients, ct);
         int told = 0, holding = 0, refused = 0, failed = 0, plain = 0, blank = 0;
         string? lastProblem = null;
+        var changed = false;
         foreach (var u in users)
         {
             var who = UserContext.For(new SessionUser(u.Id, u.Username, u.DisplayName, u.OrgUnitId, u.IsSystemAdmin, true, false, "alert"));
@@ -539,6 +540,10 @@ public sealed class AlertCheckJob(Db db, ReportStore reports, AlertStore alerts,
                 if (!numbers) plain++;
                 var sent = await db.Tx(async (c, tx) =>
                 {
+                    // the alert as it is now, kept until this recipient is told: one edited since the check read it (another
+                    // condition is another alert, whose states the edit wiped), changed with its report, turned off or deleted
+                    // is not this check's to tell — it stops, and the alert's next check tells
+                    if (!await Unchanged(c, tx, a, ct)) return (bool?)null;
                     if (!await Claim(c, tx, a, u.Id, outcome, ct)) return false;
                     var m = result.Measures.First(x => x.Key == a.Condition.Str("measure"));
                     var link = $"/reports/{report.Id}";
@@ -554,7 +559,12 @@ public sealed class AlertCheckJob(Db db, ReportStore reports, AlertStore alerts,
                         new { alert = a.Id, title, value = outcome.Value, matches = outcome.Matches.Count, numbers }, report.WorkspaceId, tx, ct);
                     return true;
                 }, ct);
-                if (sent) told++;
+                if (sent is null)
+                {
+                    changed = true;
+                    break;
+                }
+                if (sent == true) told++;
             }
             catch (ApiException e)
             {
@@ -568,6 +578,12 @@ public sealed class AlertCheckJob(Db db, ReportStore reports, AlertStore alerts,
         {
             ["told"] = told, ["holding"] = holding, ["refused"] = refused, ["failed"] = failed, ["plain"] = plain, ["blank"] = blank,
         };
+        // its outcome is not the alert's: Finish keeps nothing of it (and queues no next check the change did not)
+        if (changed)
+        {
+            counts["skipped"] = "changed";
+            return await Finish(a, "skipped", null, scheduled, ct, counts);
+        }
         var notes = string.Join(" ", new[]
         {
             refused > 0 ? $"{Periods.Fa(refused)} گیرنده دسترسی دیدن این گزارش را نداشت." : null,
@@ -580,6 +596,17 @@ public sealed class AlertCheckJob(Db db, ReportStore reports, AlertStore alerts,
             : failed > 0 && told + holding == 0 ? ("failed", lastProblem)
             : (told > 0 ? "fired" : "ok", notes.Length > 0 ? notes : null);
         return await Finish(a, status, error, scheduled, ct, counts);
+    }
+
+    /// <summary>Whether the alert is still the one the check read (on, and not changed since: every change of an alert stamps
+    /// updated_at); its row is kept so (<c>for share</c>) until the recipient's claim and notice are written — an edit waits
+    /// for them, a check waits for an edit and then stops.</summary>
+    private static async Task<bool> Unchanged(NpgsqlConnection c, NpgsqlTransaction tx, AlertRow a, CancellationToken ct)
+    {
+        // no row (deleted) reads as off
+        var now = await c.QuerySingleOrDefaultAsync<(bool Enabled, DateTime UpdatedAt)>(tx.Cmd(
+            "select enabled, updated_at from rpt.alerts where id = @id for share", new { id = a.Id }, ct));
+        return now.Enabled && now.UpdatedAt == a.UpdatedAt;
     }
 
     /// <summary>Records one recipient's check; true when they are to be told now — it holds and they were not told within the
