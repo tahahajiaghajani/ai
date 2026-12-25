@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -57,10 +59,10 @@ public class OutboundGuardTests(TestApp app) : IClassFixture<TestApp>
         Assert.Null(db.Refusal(IPAddress.Parse("10.9.8.7"), 443));
     }
 
-    /// <summary>A tiny HTTP server on loopback: counts its connections, answers what <paramref name="answer"/> writes.</summary>
+    /// <summary>A tiny HTTP server on loopback (or <c>on</c>): counts its connections, answers what <paramref name="answer"/> writes.</summary>
     private sealed class Listener : IAsyncDisposable
     {
-        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly TcpListener _listener;
         private readonly CancellationTokenSource _stop = new();
         private readonly Func<string, string> _answer;
         public int Port { get; }
@@ -71,8 +73,10 @@ public class OutboundGuardTests(TestApp app) : IClassFixture<TestApp>
 
         /// <param name="hangUp">Close every connection at once (a stand-in for a server that speaks no HTTP: a client
         /// that got through fails at once instead of waiting for an answer).</param>
-        public Listener(Func<string, string> answer, bool hangUp = false)
+        /// <param name="on">The address it listens on (<see cref="IPAddress.Any"/>: every interface of this machine).</param>
+        public Listener(Func<string, string> answer, bool hangUp = false, IPAddress? on = null)
         {
+            _listener = new TcpListener(on ?? IPAddress.Loopback, 0);
             _answer = answer;
             _hangUp = hangUp;
             _listener.Start();
@@ -153,6 +157,62 @@ public class OutboundGuardTests(TestApp app) : IClassFixture<TestApp>
         using (var both = new HttpClient(new OutboundGuard([$"127.0.0.1:{redirect.Port}", $"127.0.0.1:{secret.Port}"]).Handler(allowRedirects: true, useProxy: false)))
             Assert.Equal("SECRET", await both.GetStringAsync($"http://localhost:{redirect.Port}/"));
         Assert.Equal(1, secret.Connections);
+    }
+
+    /// <summary>An IPv4 address of this machine other than loopback (its LAN address), of an interface that is up.</summary>
+    internal static IPAddress? OwnLanAddress()
+    {
+        try
+        {
+            return NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(u => u.Address)
+                .FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork && !OutboundGuard.IsLocal(a));
+        }
+        catch (NetworkInformationException) { return null; }
+    }
+
+    private static IPAddress V4(uint bits)
+    {
+        var b = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(b, bits);
+        return new IPAddress(b);
+    }
+
+    /// <summary>A service of this machine listening on every interface (a relay, a model server, raval itself) is reached
+    /// by none of its addresses — its LAN address as much as loopback — nor its subnets' broadcast addresses, unless
+    /// raval.json's outbound.allowLocal names the address; the other hosts of its network are not this machine.</summary>
+    [LanFact]
+    public async Task This_machines_own_addresses_are_refused_like_loopback_unless_raval_json_names_them()
+    {
+        await using var secret = new Listener(_ => Ok("SECRET"), on: IPAddress.Any);
+        var lan = OwnLanAddress()!;
+        var none = new OutboundGuard([]);
+        var neighbours = new List<IPAddress>();
+        foreach (var u in NetworkInterface.GetAllNetworkInterfaces().SelectMany(n => n.GetIPProperties().UnicastAddresses))
+        {
+            Assert.NotNull(none.Refusal(u.Address, secret.Port));
+            if (u.Address.AddressFamily != AddressFamily.InterNetwork || u.PrefixLength is <= 0 or >= 30 || OutboundGuard.IsLocal(u.Address)) continue;
+            var bits = BinaryPrimitives.ReadUInt32BigEndian(u.Address.GetAddressBytes());
+            var mask = uint.MaxValue << (32 - u.PrefixLength);
+            var (network, broadcast) = (bits & mask, bits | ~mask);
+            Assert.Contains("outbound.allowLocal", none.Refusal(V4(broadcast), 80));
+            var next = network | ((bits + 1) & ~mask);
+            neighbours.Add(V4(next != network && next != broadcast ? next : network | 1));
+        }
+        using (var http = new HttpClient(none.Handler(useProxy: false)))
+            Assert.Contains("outbound.allowLocal", await Refused(http, $"http://{lan}:{secret.Port}/"));
+        Assert.Contains("outbound.allowLocal", (await Assert.ThrowsAsync<OutboundRefusedException>(() => none.Connect(lan.ToString(), secret.Port, CancellationToken.None))).Message);
+        await Assert.ThrowsAsync<OutboundRefusedException>(() => none.Check(lan.ToString(), secret.Port, CancellationToken.None));
+        Assert.Equal(0, secret.Connections);
+
+        // named by raval.json, the same call goes through
+        using (var named = new HttpClient(new OutboundGuard([$"{lan}:{secret.Port}"]).Handler(useProxy: false)))
+            Assert.Equal("SECRET", await named.GetStringAsync($"http://{lan}:{secret.Port}/"));
+        Assert.Equal(1, secret.Connections);
+        // another host of the same network is not this machine
+        foreach (var n in neighbours.Where(n => !OutboundGuard.OwnAddresses().Contains(n)))
+            Assert.Null(none.Refusal(n, 80));
     }
 
     [Fact]
@@ -246,4 +306,10 @@ public class OutboundGuardTests(TestApp app) : IClassFixture<TestApp>
         Assert.False(Primary(ExternalConnectors.HttpClientName).AllowAutoRedirect);
         Assert.False(Primary(AutomationModule.HttpClientName).AllowAutoRedirect);
     }
+}
+
+/// <summary>A fact that needs an address of this machine other than loopback; skipped on a machine that has none.</summary>
+public sealed class LanFactAttribute : FactAttribute
+{
+    public LanFactAttribute() { if (OutboundGuardTests.OwnLanAddress() is null) Skip = "this machine has no address but loopback"; }
 }

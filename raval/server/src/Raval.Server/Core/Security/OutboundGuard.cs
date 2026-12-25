@@ -1,5 +1,7 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using Raval.App;
 
@@ -8,7 +10,8 @@ namespace Raval.Core.Security;
 /// <summary>
 /// Where the server's calls to the hosts a setting or a row of the database names never go — process connections and
 /// connectors, webhooks, AI endpoints, the SMS gateway, SMTP and the directory alike: this machine (loopback, the
-/// unspecified address), link-local addresses (the clouds' metadata service 169.254.169.254 among them), multicast and
+/// unspecified address, and every address of its own network interfaces with their subnets' broadcast addresses,
+/// <see cref="OwnAddresses"/>), link-local addresses (the clouds' metadata service 169.254.169.254 among them), multicast and
 /// broadcast, the metadata addresses of the clouds outside those ranges, and the database server's own port (raval.json
 /// db.host and db.port) — unless raval.json's <see cref="OutboundOptions.AllowLocal"/> names the address (or the address and
 /// port): a relay or a model server on this machine is the operator's to open, never a value of the database's, which a
@@ -82,6 +85,74 @@ public sealed class OutboundGuard
                || ip.Equals(IPAddress.Parse("fd00:ec2::254"));
     }
 
+    private sealed record OwnSnapshot(DateTime At, HashSet<IPAddress> Addresses);
+
+    private static volatile OwnSnapshot? _own;
+    private static volatile bool _ownChanged;
+    private static int _watching;
+
+    /// <summary>How long the addresses of this machine are kept before they are read again (a change of the network, which
+    /// the operating system announces, has them read at the next look).</summary>
+    private static readonly TimeSpan OwnAddressesKept = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// The addresses of this machine (its LAN, global and any other address): every unicast address of each of its network
+    /// interfaces, up or not, and the broadcast and network addresses of their IPv4 subnets — a service of this machine
+    /// listening on every interface is this machine on any of them. Read again when the operating system announces a
+    /// change of addresses, else at most every <see cref="OwnAddressesKept"/>; nothing when they cannot be read.
+    /// </summary>
+    public static IReadOnlySet<IPAddress> OwnAddresses()
+    {
+        if (Interlocked.Exchange(ref _watching, 1) == 0)
+            try { NetworkChange.NetworkAddressChanged += (_, _) => _ownChanged = true; }
+            catch (Exception e) when (e is NetworkInformationException or PlatformNotSupportedException or InvalidOperationException) { }
+        var now = DateTime.UtcNow;
+        if (_own is { } known && !_ownChanged && now - known.At < OwnAddressesKept && now >= known.At) return known.Addresses;
+        _ownChanged = false;
+        var read = new OwnSnapshot(now, ReadOwnAddresses());
+        _own = read;
+        return read.Addresses;
+    }
+
+    private static HashSet<IPAddress> ReadOwnAddresses()
+    {
+        var own = new HashSet<IPAddress>();
+        NetworkInterface[] interfaces;
+        try { interfaces = NetworkInterface.GetAllNetworkInterfaces(); }
+        catch (NetworkInformationException) { return own; }
+        foreach (var nic in interfaces)
+        {
+            UnicastIPAddressInformationCollection addresses;
+            try { addresses = nic.GetIPProperties().UnicastAddresses; }
+            catch (Exception e) when (e is NetworkInformationException or PlatformNotSupportedException) { continue; }
+            foreach (var u in addresses)
+            {
+                var a = Unscoped(Plain(u.Address));
+                own.Add(a);
+                int prefix;
+                try { prefix = u.PrefixLength; }
+                catch (Exception e) when (e is NetworkInformationException or PlatformNotSupportedException) { continue; }
+                if (a.AddressFamily != AddressFamily.InterNetwork || prefix is <= 0 or >= 31) continue;
+                var bits = BinaryPrimitives.ReadUInt32BigEndian(a.GetAddressBytes());
+                var mask = uint.MaxValue << (32 - prefix);
+                own.Add(V4(bits | ~mask));
+                own.Add(V4(bits & mask));
+            }
+        }
+        return own;
+    }
+
+    private static IPAddress V4(uint bits)
+    {
+        var b = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(b, bits);
+        return new IPAddress(b);
+    }
+
+    /// <summary>An IPv6 address without its scope (an interface's own address carries the interface's).</summary>
+    private static IPAddress Unscoped(IPAddress ip) =>
+        ip.AddressFamily == AddressFamily.InterNetworkV6 && ip.ScopeId != 0 ? new IPAddress(ip.GetAddressBytes()) : ip;
+
     /// <summary>Why the server may not connect to <paramref name="ip"/> on <paramref name="port"/> (Persian), or null.</summary>
     public string? Refusal(IPAddress ip, int port)
     {
@@ -89,6 +160,8 @@ public sealed class OutboundGuard
         if (_allowed.Any(a => a.Address.Equals(ip) && (a.Port is null || a.Port == port))) return null;
         if (IsLocal(ip))
             return $"نشانی {ip} از آنِ همین سرور یا شبکهٔ محلی پیوند (loopback، link-local یا سرویس متادیتا) است؛ روال به آن وصل نمی‌شود مگر raval.json آن را در outbound.allowLocal نام ببرد.";
+        if (OwnAddresses().Contains(Unscoped(ip)))
+            return $"نشانی {ip} نشانیِ خودِ همین سرور (یکی از کارت‌های شبکهٔ آن) است؛ روال به آن وصل نمی‌شود مگر raval.json آن را در outbound.allowLocal نام ببرد.";
         if (_dbHost is not null && port == _dbPort && DatabaseAddresses().Any(a => a.Equals(ip)))
             return $"نشانی {ip}:{port} درگاه سرور پایگاه دادهٔ روال است و فراخوانی بیرونی به آن نمی‌رسد.";
         return null;
