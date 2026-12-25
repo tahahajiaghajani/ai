@@ -22,7 +22,8 @@ import { imageAfter, printAfter, usePrintLog } from "./print";
 import { ReportChart, ResultTable, type OnPoint } from "./charts/ReportChart";
 import { GoalEditor } from "./GoalEditor";
 import { SeriesEditor } from "./SeriesEditor";
-import { measuresKey } from "./visual";
+import { ColorEditor } from "./ColorEditor";
+import { chartSettings, measuresKey } from "./visual";
 import { FilePdfOutlined } from "@ant-design/icons";
 
 /** The measure choice of a chart that draws every measure (on two axes for two units). */
@@ -267,9 +268,11 @@ const UNAVAILABLE = "جزئیات این گزارش در دسترس نیست.";
  * allowed and audited by the server first, and without the right the card prints as a notice only. The measures' goals
  * (`visual.goals`) colour the tiles, the gauge and the table's cells; whoever may change the visual sets them («هدف»). A
  * bar, line or area chart of one grouping draws every measure — two units on two value axes — each as bars or a line
- * («سری‌ها», `visual.series`), unless one measure is chosen. A list («فهرست») is read a page at a time: its table's pager
- * reads the page asked for again (the saved report's run, else the spec's query), and its Excel file has every row. `top`
- * opens the card (a drill's breadcrumb and actions), a click on a group goes to `onPoint`, `loading` dims the chart.
+ * («سری‌ها», `visual.series`), unless one measure is chosen. Whoever may change the visual gives the series and categories
+ * the chart draws colours of the palette («رنگ سری‌ها», `visual.colors` and `visual.categoryColors`), which its PDF keeps.
+ * A list («فهرست») is read a page at a time: its table's pager reads the page asked for again (the saved report's run, else
+ * the spec's query), and its Excel file has every row. `top` opens the card (a drill's breadcrumb and actions), a click on a
+ * group goes to `onPoint`, `loading` dims the chart.
  */
 function OutputView({ output, title, visual, onVisualChange, reportId, height, top, onPoint, loading }: {
   output: ReportOutput;
@@ -335,7 +338,7 @@ function OutputView({ output, title, visual, onVisualChange, reportId, height, t
   const ms = measuresOf(output.result.columns).filter((m) => m.type !== "date");
   const mixed = ms.some((m) => (m.format ?? "") !== (ms[0]?.format ?? ""));
   const change = (next: Visual) => onVisualChange?.({ ...visual, ...next });
-  const settings: ChartSettings = { measure, stacked: visual?.stacked, goals: visual?.goals, series };
+  const settings: ChartSettings = { ...chartSettings(visual), measure, series };
   // every measure drawn unless one is chosen
   const all = combines(output.result, type, { ...settings, measure: undefined });
 
@@ -373,8 +376,9 @@ function OutputView({ output, title, visual, onVisualChange, reportId, height, t
   // made on the server, as drawn here (its chart, rows, totals and summary)
   const exportPdf = async () => {
     try {
-      if (reportId) await reportsApi.reportPdf(reportId, type);
-      else await reportsApi.pdf({ ...output.spec, chart: type }, title);
+      // in the colours on the screen (the visual's, saved or not)
+      if (reportId) await reportsApi.reportPdf(reportId, type, visual);
+      else await reportsApi.pdf({ ...output.spec, chart: type }, title, visual);
     } catch (e) {
       message.error(errorMessage(e));
     }
@@ -422,6 +426,9 @@ function OutputView({ output, title, visual, onVisualChange, reportId, height, t
             )}
             {all && !measure && ms.length > 1 && (
               <SeriesEditor result={r} type={type} settings={settings} onChange={(next) => { setSeries(next); change({ series: next }); }} />
+            )}
+            {onVisualChange && (
+              <ColorEditor result={r} type={type} settings={settings} onChange={change} />
             )}
             {onVisualChange && ms.length > 0 && (
               <Button size="small" icon={<AimOutlined />} onClick={() => setGoalsOpen(true)}>هدف</Button>

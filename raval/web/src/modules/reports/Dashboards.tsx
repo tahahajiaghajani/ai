@@ -23,6 +23,7 @@ import { NarrativeBox, NOT_PRINTED, ReportView } from "./ReportView";
 import type { DrillPoint } from "./drill";
 import { imageAfter, printAfter, usePrintLog } from "./print";
 import { DeliveredFile, SchedulesDrawer } from "./ReportPage";
+import { chartSettings } from "./visual";
 import { useReportWorkspaces } from "./ReportsPage";
 import { FIGURE_ICONS, FigureView, ICON_COUNT_OPTIONS, ICON_OPTIONS, PLACEHOLDER_NAMES } from "./Infographic";
 import {
@@ -167,8 +168,7 @@ function WidgetView({ w, run, pending, infographic, height, logImage }: {
           <Button className="no-print" size="small" type="text" icon={<FileImageOutlined />} aria-label="تصویر این بخش" title="تصویر (PNG)" onClick={image} />
         )}>
         {out.result.warnings.map((x, i) => <Typography.Text key={i} type="secondary" style={{ fontSize: 12, display: "block" }}>{x}</Typography.Text>)}
-        <ReportChart result={out.result} type={type} height={height} onPoint={setDrill}
-          settings={{ measure: run.report?.visual?.measure, stacked: run.report?.visual?.stacked, goals: run.report?.visual?.goals, series: run.report?.visual?.series }} />
+        <ReportChart result={out.result} type={type} height={height} onPoint={setDrill} settings={chartSettings(run.report?.visual)} />
         {out.result.total != null && out.result.total > out.result.rows.length && run.report && (
           <Link className="no-print" to={`/reports/${run.report.id}`}>همهٔ ردیف‌ها</Link>
         )}
