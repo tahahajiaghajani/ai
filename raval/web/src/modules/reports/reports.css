@@ -23,6 +23,10 @@
 .rpt-series { display: flex; flex-direction: column; gap: 8px; }
 .rpt-series-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .rpt-series-label { width: 140px; }
+/* «رنگ سری‌ها»: a series' or category's colour as drawn, and the palette's tokens to choose from («پیش‌فرض» hollow) */
+.rpt-swatch { display: inline-block; flex: none; width: 12px; height: 12px; border-radius: 3px; vertical-align: middle; }
+.rpt-swatch-default { box-shadow: inset 0 0 0 1px var(--ant-color-border, #d9d9d9); }
+.rpt-color-option { display: inline-flex; align-items: center; gap: 6px; }
 .rpt-example { cursor: pointer; }
 /* drill («جزئیات»): a group that opens its details, the levels opened, and what a level offers */
 .rpt-clickable { cursor: pointer; }

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef } from "react";
 import ReactECharts from "echarts-for-react";
-import { Empty, Spin, Table, Typography } from "antd";
+import { Empty, Spin, Table, theme, Typography } from "antd";
 import { faNum } from "@/lib/persian";
 import type { Goal, ListPage, QueryResult, ResultColumn, Row } from "../api";
 import { cellLabel, dims as dimsOf, faPagination, fmt, fmtChange, fmtCompact, measures as measuresOf, num } from "../format";
@@ -10,6 +10,7 @@ import { cellStatus, goalStatus } from "./goals";
 import { useIranMap } from "./map";
 import { buildOption, CALENDAR_HEIGHT, FONT, MUTED, provinceValues, SERIES, STATUS, SURFACE, TEXT2, type ChartSettings } from "./options";
 import { pivotModel, type PivotLine } from "./pivot";
+import { isDark } from "./colors";
 
 /** Where a click on a group goes (drill.ts): the group it picked. */
 export type OnPoint = (point: DrillPoint) => void;
@@ -17,9 +18,9 @@ export type OnPoint = (point: DrillPoint) => void;
 /**
  * One report result drawn as KPI tiles, a table, a pivot or an ECharts chart (canvas: an image of the card it is in takes
  * the chart from its instance, charts/snapshot.ts). A list's table turns its pages with `onPage`; a click on a group (a mark, a
- * row, a pivot's line or cell, a tile) is given to `onPoint`.
+ * row, a pivot's line or cell, a tile) is given to `onPoint`. On a dark surface the visual's colours take their dark steps.
  */
-export function ReportChart({ result, type, settings, height = 340, onPage, onPoint }: {
+export function ReportChart({ result, type, settings: given, height = 340, onPage, onPoint }: {
   result: QueryResult;
   type: string;
   settings?: ChartSettings;
@@ -29,6 +30,8 @@ export function ReportChart({ result, type, settings, height = 340, onPage, onPo
 }) {
   // the map of Iran is fetched the first time one is drawn
   const map = useIranMap(type === "map");
+  const dark = isDark(theme.useToken().token.colorBgContainer);
+  const settings = useMemo(() => (dark ? { ...given, dark } : given), [given, dark]);
   const option = useMemo(
     () => (type === "kpi" || type === "table" || type === "pivot" || (type === "map" && !map.ready) ? null : buildOption(result, type, settings)),
     [result, type, settings, map.ready],

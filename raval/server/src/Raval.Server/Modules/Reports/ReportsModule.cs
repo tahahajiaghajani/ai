@@ -23,7 +23,12 @@ namespace Raval.Modules.Reports;
 public sealed record QueryRequest(JsonNode? Spec, string? Rql = null, int? Offset = null, int? PageSize = null);
 public sealed record NlRequest(string? Question, string? Dataset, bool? Ai);
 public sealed record NarrativeRequest(JsonNode? Spec, string? Title, bool? Polish);
-public sealed record ExportRequest(JsonNode? Spec, string? Title);
+/// <summary>A result to take away; its PDF draws the colours the visual on the screen gives (<c>Visual</c>: its
+/// <c>colors</c> and <c>categoryColors</c>).</summary>
+public sealed record ExportRequest(JsonNode? Spec, string? Title, JsonNode? Visual = null);
+/// <summary>A saved report's PDF as the screen draws it: its chart, and the colours of the visual on the screen (saved or
+/// not; none: its saved ones).</summary>
+public sealed record ReportPdfRequest(string? Chart, JsonNode? Visual = null);
 /// <summary>The rows behind a report (a drilled group's): the spec whose filters, RQL and period they meet.</summary>
 public sealed record DrillRequest(JsonNode? Spec);
 /// <summary>A print (the browser's print or PDF) or an image (PNG) of what the person sees: an ad-hoc result (<c>Spec</c>), a saved
@@ -197,7 +202,8 @@ public sealed class ReportsModule : IModule
             if (!scope.CanExport) throw ApiException.Forbidden(ReportStore.NoExport);
             var result = await engine.Run(sc, spec, ct, chart: spec.Chart ?? "table");
             var title = string.IsNullOrWhiteSpace(req.Title) ? NlService.Describe(ds, spec) : PersianText.Clean(req.Title);
-            var sheet = new ExportSheet(title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), ChartAdvisor.Drawn(spec.Chart, spec, result));
+            var sheet = new ExportSheet(title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), ChartAdvisor.Drawn(spec.Chart, spec, result),
+                Visuals.ColorsOf(req.Visual));
             var bytes = ReportPdf.Document(new ReportPdfHeader(title, await PdfBrand.Load(settings, blobs, ct), who.DisplayName), [sheet]);
             await audit.Write(who, "report.exported", "dataset", ds.Key, new { format = "pdf", title, rows = result.Rows.Count, spec = spec.ToJson() }, ds.WorkspaceId, ct: ct);
             return Results.File(bytes, ReportPdf.ContentType, ReportPdf.FileName(title));
@@ -279,17 +285,24 @@ public sealed class ReportsModule : IModule
             return Results.File(bytes, ExcelExport.ContentType, FileName(r.Title));
         }).RequireRateLimiting(HeavyWork.Files);
 
-        g.MapGet("/{id:guid}/pdf", async (Guid id, string? chart, UserContext who, ReportStore store, ReportEngine engine, AuditService audit, SettingsService settings,
-            BlobStore blobs, CancellationToken ct) =>
+        // ?chart= (or the body's chart and visual): as it is drawn on the screen, its colours too, else as it was saved
+        async Task<IResult> ReportPdfFile(Guid id, string? chart, JsonNode? visual, UserContext who, ReportStore store, ReportEngine engine, AuditService audit,
+            SettingsService settings, BlobStore blobs, CancellationToken ct)
         {
+            var colors = visual is null ? null : Visuals.ColorsOf(visual);
             var (r, sc, ds) = await store.ReportForExport(who, id, ct);
             var wanted = chart is not null && ChartAdvisor.Types.Contains(chart) ? chart : r.Chart;
             var result = await engine.Run(sc, r.Query, ct, chart: wanted ?? "table");
-            var sheet = new ExportSheet(r.Title, result, NlService.Describe(ds, r.Query), Narrative.Text(Narrative.Facts(result, r.Query)), ChartAdvisor.Drawn(wanted, r.Query, result));
+            var sheet = new ExportSheet(r.Title, result, NlService.Describe(ds, r.Query), Narrative.Text(Narrative.Facts(result, r.Query)), ChartAdvisor.Drawn(wanted, r.Query, result),
+                colors ?? ChartColors.Of(r.Visual));
             var bytes = ReportPdf.Document(new ReportPdfHeader(r.Title, await PdfBrand.Load(settings, blobs, ct), who.DisplayName), [sheet]);
             await audit.Write(who, "report.exported", "report", id.ToString(), new { format = "pdf", r.Title, rows = result.Rows.Count }, r.WorkspaceId, ct: ct);
             return Results.File(bytes, ReportPdf.ContentType, ReportPdf.FileName(r.Title));
-        }).RequireRateLimiting(HeavyWork.Files);
+        }
+        g.MapGet("/{id:guid}/pdf", (Guid id, string? chart, UserContext who, ReportStore store, ReportEngine engine, AuditService audit, SettingsService settings,
+            BlobStore blobs, CancellationToken ct) => ReportPdfFile(id, chart, null, who, store, engine, audit, settings, blobs, ct)).RequireRateLimiting(HeavyWork.Files);
+        g.MapPost("/{id:guid}/pdf", (Guid id, ReportPdfRequest? req, UserContext who, ReportStore store, ReportEngine engine, AuditService audit, SettingsService settings,
+            BlobStore blobs, CancellationToken ct) => ReportPdfFile(id, req?.Chart, req?.Visual, who, store, engine, audit, settings, blobs, ct)).RequireRateLimiting(HeavyWork.Files);
 
         g.MapPost("/{id:guid}/printed", async (Guid id, PrintRequest req, UserContext who, ReportStore store, AuditService audit, CancellationToken ct) =>
         {

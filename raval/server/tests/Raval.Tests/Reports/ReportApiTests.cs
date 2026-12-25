@@ -420,6 +420,82 @@ public class ReportApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture>
         Assert.Equal(1, await fx.App.Database.Db.Scalar<long>("select count(*) from core.audit_log where action = 'report.updated' and object_id = @id", new { id }));
     }
 
+    /// <summary>The colours a report's visual gives its series (per measure) and its values (per grouping's value) are tokens of
+    /// the chart palette: kept as sent, carried by every run and by its dashboards' widgets, refused in Persian when they are
+    /// none — a typed colour too.</summary>
+    [DbFact]
+    public async Task AReportsColoursAreTokensKeptAndChecked()
+    {
+        var analyst = await fx.Client("rpt_analyst");
+        var spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new object[] { new { agg = "count" }, new { agg = "sum", field = "amount" } } };
+        var visual = JsonNode.Parse("""
+            {"type":"stacked","colors":{"m0":"error","m1":"warning","m9":"info","d0":"blue","m2":null},
+             "categoryColors":{"tehran":"success","isfahan":null,"":"neutral"}}
+            """)!;
+        var id = (await analyst.PostJson("/api/reports", new { workspaceId = S.Workspace, title = "وام‌ها به رنگ وضعیت", spec, visual }))["id"]!.ToString();
+        var kept = """{"type":"stacked","colors":{"m0":"error","m1":"warning"},"categoryColors":{"tehran":"success","":"neutral"}}""";
+        Same(kept, (await analyst.GetJson($"/api/reports/{id}"))["visual"]);
+        Same(kept, (await analyst.PostJson($"/api/reports/{id}/run", new { }))["extra"]!["visual"]);
+        var d = (await analyst.PostJson("/api/dashboards", new
+        {
+            workspaceId = S.Workspace, title = "داشبورد رنگ وضعیت", layout = new object[] { new { id = "w1", type = "report", reportId = id, span = 12 } },
+        }))["id"]!.ToString();
+        var widget = (await analyst.PostJson($"/api/dashboards/{d}/run", new { }))["widgets"]!.AsArray().Single(w => w!["id"]!.ToString() == "w1")!;
+        Same(kept, widget["report"]!["visual"]);
+
+        // a colour that is no token of the palette is refused, and the saved ones stay
+        foreach (var (bad, key, message) in new (string, string, string)[]
+                 {
+                     ("""{"colors":{"m0":"#ff0000"}}""", "visual.colors.m0", "رنگ «#ff0000» از رنگ‌های نمودار نیست"),
+                     ("""{"categoryColors":{"tehran":"crimson"}}""", "visual.categoryColors.tehran", "رنگ «crimson» از رنگ‌های نمودار نیست"),
+                     ("""{"colors":{"m1":7}}""", "visual.colors.m1", "رنگ باید یکی از رنگ‌های نمودار باشد."),
+                 })
+        {
+            var refused = await analyst.PutAsJsonAsync($"/api/reports/{id}", new { title = "وام‌ها به رنگ وضعیت", visual = JsonNode.Parse(bad) });
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+            var problem = JsonNode.Parse(await refused.Content.ReadAsStringAsync())!;
+            Assert.Equal("رنگ سری‌های گزارش درست نیست.", problem["title"]!.ToString());
+            Assert.Contains(message, problem["errors"]![key]![0]!.ToString());
+        }
+        var refusedNew = await analyst.PostAsJsonAsync("/api/reports", new { workspaceId = S.Workspace, title = "رنگ نادرست", spec, visual = JsonNode.Parse("""{"colors":{"m0":"rgb(0,0,0)"}}""") });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refusedNew.StatusCode);
+        Same(kept, (await analyst.GetJson($"/api/reports/{id}"))["visual"]);
+
+        // the measures reordered: each keeps its colour, the values theirs
+        Assert.Equal(HttpStatusCode.OK, (await analyst.PutAsJsonAsync($"/api/reports/{id}", new
+        {
+            title = "وام‌ها به رنگ وضعیت",
+            spec = new { dataset = ReportSeed.Dataset, dimensions = new[] { new { field = "branch" } }, measures = new object[] { new { agg = "sum", field = "amount" }, new { agg = "count" } } },
+        })).StatusCode);
+        Same("""{"type":"stacked","colors":{"m1":"error","m0":"warning"},"categoryColors":{"tehran":"success","":"neutral"}}""", (await analyst.GetJson($"/api/reports/{id}"))["visual"]);
+    }
+
+    /// <summary>
+    /// A form is reportable the moment it is published, though someone read the catalogue a moment before (the report
+    /// builder as it opens, the daily insights at start): publishing makes the catalogue forget its forms instead of keeping
+    /// them for its 30 seconds — the demo's reports are made on forms it has just published.
+    /// </summary>
+    [DbFact]
+    public async Task AFormIsReportableTheMomentItIsPublished()
+    {
+        var admin = await fx.Client("rpt_admin");
+        static IEnumerable<string> Keys(JsonNode catalog) => catalog["datasets"]!.AsArray().Select(d => d!["key"]!.ToString());
+        var ws = await Raval.Tests.Forms.FormsKit.Workspace(admin, "rpt_fresh");
+        Assert.DoesNotContain("form:rpt_fresh_form", Keys(await admin.GetJson("/api/reports/catalog")));
+        await Raval.Tests.Forms.FormsKit.Form(admin, ws, "rpt_fresh_form", """
+            {"components":[{"type":"text","key":"customer","label":"مشتری"},{"type":"number","key":"amount","label":"مبلغ"}]}
+            """);
+
+        Assert.Contains("form:rpt_fresh_form", Keys(await admin.GetJson("/api/reports/catalog")));
+        var run = await admin.PostAsJsonAsync("/api/reports/query", new { spec = new { dataset = "form:rpt_fresh_form", measures = new[] { new { agg = "count" } } } });
+        Assert.Equal(HttpStatusCode.OK, run.StatusCode);
+        var saved = await admin.PostAsJsonAsync("/api/reports", new
+        {
+            workspaceId = ws, title = "فرم تازه", spec = new { dataset = "form:rpt_fresh_form", measures = new[] { new { agg = "sum", field = "amount" } } },
+        });
+        Assert.True(saved.IsSuccessStatusCode, await saved.Content.ReadAsStringAsync());
+    }
+
     [DbFact]
     public async Task AReportsGoalsAndSeriesFollowTheirMeasuresWhenItsSpecChanges()
     {

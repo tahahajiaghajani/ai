@@ -390,6 +390,74 @@ public class ReportPdfApiTests(ReportsFixture fx) : IClassFixture<ReportsFixture
         Assert.Equal(Undated(takenReport), Undated(await reportFile.Content.ReadAsByteArrayAsync()));
     }
 
+    /// <summary>The colours a report's visual gives are its file's wherever it is taken: its own PDF (as saved, or as the screen
+    /// shows it before it is saved), a question's, its dashboards' and a scheduled delivery's; a colour that is no token is
+    /// refused.</summary>
+    [DbFact]
+    public async Task APdfDrawsTheColoursItsVisualGives()
+    {
+        const string error = "#dc3c3d", success = "#0aac23", blue = "#257de0";
+        static int Bars(byte[] file, string hex)
+        {
+            using var pdf = PdfReader.Open(file);
+            return pdf.GetPages().Sum(p => PdfText.Filled(p, hex).Count);
+        }
+        var analyst = await fx.Client("rpt_analyst");
+        var id = (await analyst.PostJson("/api/reports", new
+        {
+            workspaceId = S.Workspace, title = "وام‌ها به رنگ هشدار", spec = ByBranch(), visual = new { type = "bar", colors = new { m0 = "error" } },
+        }))["id"]!.ToString();
+
+        // as saved: a bar per branch in error's colour, none in the palette's first
+        var saved = await Pdf(await analyst.GetAsync($"/api/reports/{id}/pdf"));
+        Assert.Equal(3, Bars(saved, error));
+        Assert.Equal(0, Bars(saved, blue));
+        // as the screen shows it, saved or not; a visual of no colours draws the defaults, none sent the saved ones
+        Assert.Equal(3, Bars(await Pdf(await analyst.PostAsJsonAsync($"/api/reports/{id}/pdf", new { chart = "bar", visual = new { colors = new { m0 = "success" } } })), success));
+        Assert.Equal(3, Bars(await Pdf(await analyst.PostAsJsonAsync($"/api/reports/{id}/pdf", new { chart = "bar", visual = new { type = "bar" } })), blue));
+        Assert.Equal(3, Bars(await Pdf(await analyst.PostAsJsonAsync($"/api/reports/{id}/pdf", new { chart = "bar" })), error));
+        var refused = await analyst.PostAsJsonAsync($"/api/reports/{id}/pdf", new { visual = new { colors = new { m0 = "#00ff00" } } });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+        Assert.Contains("رنگ سری‌های گزارش درست نیست.", await refused.Content.ReadAsStringAsync());
+
+        // a question's file, in the colours of the visual on the screen (asked by the administrator: the analyst's questions
+        // are counted elsewhere)
+        var admin = await fx.Client("rpt_admin");
+        var coloured = await Pdf(await admin.PostAsJsonAsync("/api/reports/pdf", new { spec = ByBranch(), title = "پرسش رنگی", visual = new { colors = new { m0 = "error" } } }));
+        Assert.True(Bars(coloured, error) >= 3);
+        Assert.Equal(0, Bars(coloured, blue));
+        var plain = await Pdf(await admin.PostAsJsonAsync("/api/reports/pdf", new { spec = ByBranch(), title = "پرسش بی‌رنگ" }));
+        Assert.Equal(Bars(coloured, error), Bars(plain, blue));
+        Assert.Equal(HttpStatusCode.UnprocessableEntity,
+            (await admin.PostAsJsonAsync("/api/reports/pdf", new { spec = ByBranch(), visual = new { categoryColors = new { tehran = "crimson" } } })).StatusCode);
+
+        // a dashboard's widget and a scheduled delivery draw the report's colours
+        var d = (await analyst.PostJson("/api/dashboards", new
+        {
+            workspaceId = S.Workspace, title = "داشبورد رنگ هشدار", layout = new object[] { new { type = "report", reportId = id, span = 12 } },
+        }))["id"]!.ToString();
+        Assert.Equal(3, Bars(await Pdf(await analyst.GetAsync($"/api/dashboards/{d}/pdf")), error));
+        var sid = (await analyst.PostJson($"/api/reports/{id}/schedules", new
+        {
+            schedule = new { every = "day", at = "07:30" }, recipients = new object[] { new { type = "user", id = S.Analyst } }, format = "pdf",
+        }))["id"]!.ToString();
+        Assert.Equal(1, (await RunSchedule(sid))["sent"]!.GetValue<int>());
+        var delivered = (await analyst.GetJson("/api/notifications"))["items"]!.AsArray()
+            .First(n => n!["kind"]!.ToString() == "report.scheduled" && n["data"]!["reportId"]?.ToString() == id)!;
+        var file = await analyst.GetAsync($"/api/files/{delivered["data"]!["blobId"]}?download=true");
+        Assert.Equal(HttpStatusCode.OK, file.StatusCode);
+        Assert.Equal(3, Bars(await file.Content.ReadAsByteArrayAsync(), error));
+        var dsid = (await analyst.PostJson($"/api/dashboards/{d}/schedules", new
+        {
+            schedule = new { every = "day", at = "07:30" }, recipients = new object[] { new { type = "user", id = S.Analyst } }, format = "pdf",
+        }))["id"]!.ToString();
+        Assert.Equal(1, (await RunSchedule(dsid))["sent"]!.GetValue<int>());
+        var dashboardDelivered = (await analyst.GetJson("/api/notifications"))["items"]!.AsArray()
+            .First(n => n!["kind"]!.ToString() == "report.scheduled" && n["data"]!["dashboardId"]?.ToString() == d)!;
+        var dashboardFile = await analyst.GetAsync($"/api/files/{dashboardDelivered["data"]!["blobId"]}?download=true");
+        Assert.Equal(3, Bars(await dashboardFile.Content.ReadAsByteArrayAsync(), error));
+    }
+
     [DbFact]
     public async Task SchedulesDeliverPdfFilesOfEachRecipientsRows()
     {

@@ -238,6 +238,10 @@ export interface Visual {
   goals?: Record<string, Goal>;
   /** per measure column (m0 …) of a bar, line or area chart of one grouping: bars or a line, and its value axis */
   series?: Record<string, SeriesSetting>;
+  /** per measure column (m0 …): the colour token of its series (charts/colors.ts) */
+  colors?: Record<string, string>;
+  /** per value of a grouping (its `valueKey`): the colour token of its series, bar, part, stage or node */
+  categoryColors?: Record<string, string>;
 }
 
 /** How a measure of a bar, line or area chart is drawn: as bars or a line, against the main value axis (on the right) or a
@@ -501,14 +505,20 @@ export const reportsApi = {
   reportPrinted: (id: string, format: PrintFormat) => api.post(`/reports/${id}/printed`, { format }),
   dashboardPrinted: (id: string, format: PrintFormat, widgetId?: string) => api.post(`/dashboards/${id}/printed`, { format, widgetId }),
   // PDF files made on the server (charts, rows, totals and summary), with the Excel file's right and audit
-  /** an ad-hoc result as drawn on the screen */
-  pdf: (spec: QuerySpec, title?: string) => downloadPost("/reports/pdf", { spec, title }, "report.pdf"),
-  /** a saved report, drawn as on the screen (`chart`), else as saved */
-  reportPdf: (id: string, chart?: string) =>
-    download("GET", `/reports/${id}/pdf${chart ? `?chart=${encodeURIComponent(chart)}` : ""}`, undefined, "report.pdf"),
+  /** an ad-hoc result as drawn on the screen, in the colours of its visual */
+  pdf: (spec: QuerySpec, title?: string, visual?: Visual) =>
+    downloadPost("/reports/pdf", { spec, title, visual: visual && colorsOnly(visual) }, "report.pdf"),
+  /** a saved report, drawn as on the screen (`chart`, the colours of the visual on it, saved or not), else as saved */
+  reportPdf: (id: string, chart?: string, visual?: Visual) =>
+    visual
+      ? downloadPost(`/reports/${id}/pdf`, { chart, visual: colorsOnly(visual) }, "report.pdf")
+      : download("GET", `/reports/${id}/pdf${chart ? `?chart=${encodeURIComponent(chart)}` : ""}`, undefined, "report.pdf"),
   /** a dashboard with the run-time period and filters the viewer sees, its text blocks in their places */
   dashboardPdf: (id: string, input?: DashboardInput) => downloadPost(`/dashboards/${id}/pdf`, input ?? {}, "dashboard.pdf"),
 };
+
+/** What a file takes of a visual: its colours. */
+const colorsOnly = (v: Visual): Visual => ({ colors: v.colors, categoryColors: v.categoryColors });
 
 /** Run-time choices of a dashboard's viewer (its period and global filters), for its run and its Excel file alike. */
 export interface DashboardInput {
