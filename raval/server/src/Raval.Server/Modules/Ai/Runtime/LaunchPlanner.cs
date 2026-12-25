@@ -325,7 +325,7 @@ public static class LaunchPlanner
         // theirs goes once, however spelt, the last one (the settings' after the model's): llama-server used the last value of
         // a repeated option and now warns that repeating it is deprecated
         var (named, refused) = LlamaServerArgs.Options([.. m.Args ?? [], .. o.ExtraArgs ?? []]);
-        if (refused.Count > 0) warnings.Add($"آرگومان‌های نامجاز llama-server کنار گذاشته شد: {string.Join(" ", refused)}");
+        if (refused.Count > 0) warnings.Add($"آرگومان‌های نامجاز یا نادرست llama-server کنار گذاشته شد: {string.Join(" ", refused)}");
         var extra = LlamaServerArgs.Once(named);
         var theirs = extra.Select(x => Planned(x.Option)).Where(p => p >= 0).ToHashSet();
         bool Theirs(string option) => theirs.Contains(Planned(option));

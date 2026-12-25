@@ -549,7 +549,9 @@ Implements `IAiGateway` (register with `services.AddSingleton<IAiGateway, …>()
   checked against its `--help`): an option it no longer knows would stop every role at start, so it is refused on save
   and dropped at launch with a warning (`--mlock`, `--no-mmap` — its `-lm`/`--load-mode` now —, `--defrag-thold`,
   `--attention`); flash attention (`-fa`) is saved only with its value (on, off, auto), and one stored without goes as
-  `-fa on`.
+  `-fa on`. The load mode (`-lm`) is one of the build's — auto, none, mmap, mlock, mmap+mlock or dio, one in capitals
+  passed in lower case — and an option that takes a value never goes without one (llama-server would take the next
+  argument as its value, or stop): either is refused on save with what it may be and dropped at launch with a warning.
 - **Scheduler (the heart):** priority classes Interactive > Standard > Background > Bulk (`AiPriority`) with
   aging; weighted fair share between people inside a class (deficit round-robin); at least one slot reserved
   for Interactive; per-user concurrency (default 2) and daily token quota; queue limit with `AiBusyException`
