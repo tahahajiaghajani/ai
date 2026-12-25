@@ -66,7 +66,8 @@ public sealed class OutboundGuard
         return nat64 || compatible ? new IPAddress(b[12..]) : ip;
     }
 
-    /// <summary>This machine, link-local, multicast, broadcast or a cloud's metadata address.</summary>
+    /// <summary>This machine, link-local, multicast, broadcast or a cloud's metadata address (Alibaba's 100.100.100.200,
+    /// Oracle's 192.0.0.192, Azure's platform address 168.63.129.16, AWS's fd00:ec2::254; the others' are link-local).</summary>
     public static bool IsLocal(IPAddress ip)
     {
         ip = Plain(ip);
@@ -74,7 +75,7 @@ public sealed class OutboundGuard
         {
             var b = ip.GetAddressBytes();
             return b[0] is 0 or 127 || b[0] == 169 && b[1] == 254 || b[0] >= 224
-                   || b is [100, 100, 100, 200] || b is [192, 0, 0, 192];
+                   || b is [100, 100, 100, 200] || b is [192, 0, 0, 192] || b is [168, 63, 129, 16];
         }
         if (ip.AddressFamily != AddressFamily.InterNetworkV6) return true;
         return IPAddress.IPv6Loopback.Equals(ip) || IPAddress.IPv6None.Equals(ip) || ip.IsIPv6LinkLocal || ip.IsIPv6Multicast || ip.IsIPv6SiteLocal
