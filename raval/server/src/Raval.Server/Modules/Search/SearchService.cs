@@ -139,15 +139,36 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
     internal const int ExcerptChars = 100_000;
 
     /// <summary>
-    /// The values of a record (<paramref name="data"/>, a jsonb expression) as an excerpt reads them: each sent only as far
-    /// as its first <c>@chars</c> characters, depth first (<c>forms.excerpt_cut</c>, migration 0194: a text cut there, a grid
-    /// or another list only its first rows or members, a row's long text cut too) — a value of megabytes is never sent
-    /// whole. A value whose stored form is no longer than that is sent as it is: it holds no more characters.
+    /// The values of a record (<paramref name="data"/>, a jsonb expression) as an excerpt reads them: only the fields
+    /// <paramref name="reads"/> names (a jsonb object: a field read whole → null, a grid → the columns its text reads;
+    /// <see cref="Reads"/>), each sent only as far as its first <c>@chars</c> characters. A grid is sent with only those
+    /// columns, as many rows as hold that many characters of their values (<c>forms.excerpt_grid</c>, migration 0195: not
+    /// its JSON's keys and punctuation, nor a column the excerpt never reads), another value depth first
+    /// (<c>forms.excerpt_cut</c>, migration 0194: a text cut there, a list only its first members) — a value of megabytes is
+    /// never sent whole. A value other than a grid whose stored form is no longer than that is sent as it is.
     /// </summary>
-    internal static string ExcerptValues(string data) => $$"""
-        (select coalesce(jsonb_object_agg(e.key, case when pg_column_size(e.value) <= @chars then e.value else forms.excerpt_cut(e.value, @chars) end), '{}'::jsonb)
-         from jsonb_each({{data}}) e)
+    internal static string ExcerptValues(string data, string reads) => $$"""
+        (select coalesce(jsonb_object_agg(e.key, case
+                  when jsonb_typeof(f.value) = 'array' then forms.excerpt_grid(e.value, array(select jsonb_array_elements_text(f.value)), @chars)
+                  when pg_column_size(e.value) <= @chars then e.value
+                  else forms.excerpt_cut(e.value, @chars) end), '{}'::jsonb)
+         from jsonb_each({{data}}) e join jsonb_each({{reads}}) f on f.key = e.key)
         """;
+
+    /// <summary>What an excerpt reads of a record of <paramref name="schema"/> (<see cref="ExcerptValues"/>): the fields its
+    /// search text holds (<see cref="ValueText.SearchFields"/>), of a grid the columns its text reads
+    /// (<see cref="ValueText.GridColumns"/>) — a grid none of whose columns it reads is not read at all.</summary>
+    internal static JsonObject Reads(ParsedSchema schema, ParsedSchema current)
+    {
+        var reads = new JsonObject();
+        foreach (var f in ValueText.SearchFields(schema, current))
+        {
+            if (f.Type != "grid") { reads[f.Key] = null; continue; }
+            var columns = ValueText.GridColumns(f, current.Field(f.Key)).Select(c => (JsonNode?)c.Key).ToArray();
+            if (columns.Length > 0) reads[f.Key] = new JsonArray(columns);
+        }
+        return reads;
+    }
 
     private async Task<Group> Records(UserContext who, string text, int size, List<(FormRow Form, Perm Perms)> visible, CancellationToken ct)
     {
@@ -193,9 +214,16 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
                     var wanted = hits.Take(size).Where(h => !Excerpts.Shows(words, SearchForm.Records, $"{h.Title} {h.Number}")).ToList();
                     if (wanted.Count == 0) return true;
                     versions = await schemas.Versions(wanted.Select(h => (h.FormId, h.FormVersion)), ct);
+                    var reads = new JsonObject();
+                    foreach (var h in wanted)
+                        if (versions.TryGetValue((h.FormId, h.FormVersion), out var schema))
+                            reads[h.Id.ToString()] = Reads(schema, currentOf[h.FormId]);
+                    if (reads.Count == 0) return true;
                     values = (await db.Query<(Guid Id, JsonObject Data)>($"""
-                        select r.id, {ExcerptValues("r.data")} as data from forms.records r where r.id = any(@ids)
-                        """, new { ids = wanted.Select(h => h.Id).ToArray(), chars = ExcerptChars }, ct))
+                        select r.id, {ExcerptValues("r.data", "s.value")} as data
+                        from forms.records r join jsonb_each(@reads) s on s.key = r.id::text
+                        where r.id = any(@ids)
+                        """, new { reads = new Jsonb(reads), ids = wanted.Select(h => h.Id).ToArray(), chars = ExcerptChars }, ct))
                         .ToDictionary(v => v.Id, v => v.Data);
                     return true;
                 }
