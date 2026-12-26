@@ -48,4 +48,29 @@ public class FormTextTests
     [InlineData("شامل شامل شامل را را را که که")]
     [InlineData("asdf qwer 123 ۴۵۶ ,,, ;;; «»")]
     public void No_text_breaks_the_reading(string text) => Assert.NotEmpty(FormText.Read(text).Title);
+
+    /// <summary>The fields of a bank's big form, for lists of any length.</summary>
+    private static readonly string[] Labels =
+    [
+        "نام", "نام خانوادگی", "نام پدر", "کد ملی", "شماره شناسنامه", "تاریخ تولد", "محل تولد", "جنسیت", "وضعیت تأهل", "شغل", "تحصیلات", "شماره همراه",
+        "تلفن ثابت", "نشانی", "کد پستی", "ایمیل", "نوع حساب", "مبلغ افتتاح", "شعبه", "معرف", "نام وکیل", "امضا", "تصویر کارت ملی", "توضیحات",
+        "نام شرکت", "شناسه ملی", "شماره ثبت", "تاریخ ثبت", "سرمایه", "نام مدیرعامل",
+    ];
+
+    /// <summary>
+    /// A big form listed in parentheses is read as a list of twelve is, also when more is said after the bracket or it is never closed: a
+    /// list of 22 fields was given up on after a second (its commas could be split in every way) and the form agent answered 500.
+    /// </summary>
+    [Theory]
+    [InlineData(30, ").")]
+    [InlineData(24, ") که مشتری در شعبه پر می‌کند.")]
+    [InlineData(28, "")]
+    public void A_long_list_in_parentheses_is_read_whatever_follows_it(int fields, string after)
+    {
+        string Text(int n) => $"فرم افتتاح حساب ({string.Join("، ", Labels.Take(n))}{after}";
+        var read = FormText.Read(Text(fields));
+        // a list that ends the text is the form's whole information
+        if (after == ").") Assert.Equal(("whole", "فرم افتتاح حساب", string.Join("، ", Labels.Take(fields))), (read.Whole ? "whole" : "part", read.Title, string.Join("، ", read.Fields.Select(f => f.Label))));
+        else Assert.Equal(Told(FormText.Read(Text(12))), Told(read));
+    }
 }

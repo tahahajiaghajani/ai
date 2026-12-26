@@ -18,7 +18,9 @@ namespace Raval.Tests.Finding;
 /// — right after a permission change neither — each form's row-level security is in its one WHERE clause, the answer
 /// comes within its time bound, and a group that outruns its budget is cut short while the others still come. Its own
 /// fixture: hundreds of forms would slow every other search test.
+/// Timed (the answer within its bound, no group cut short), so alone (<see cref="Timed"/>).
 /// </summary>
+[Collection(Timed.Name)]
 public class SearchScaleTests(TestApp app) : IClassFixture<TestApp>
 {
     private const int PerForm = 24, Base = 40, Grown = 400;

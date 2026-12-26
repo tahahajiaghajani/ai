@@ -152,6 +152,19 @@ public class ComposerApiTests(ComposerTestApp app) : IClassFixture<ComposerTestA
         Assert.NotNull(r.Body!["errors"]!["instruction"]);
         r = await d.Client.Answer(id, new { answers = new[] { new { questionId = "", value = "x" } } });
         Assert.NotNull(r.Body!["errors"]!["answers"]);
+        // so are the instructions, in number and in all: each reading reads every one of them
+        foreach (var earlier in new[]
+        {
+            Enumerable.Repeat("مرحلهٔ دیگری اضافه کن.", ComposerService.MaxInstructions).ToArray(),
+            Enumerable.Repeat(new string('ا', ComposerService.MaxInstruction), ComposerService.MaxInstructionsLength / ComposerService.MaxInstruction).ToArray(),
+        })
+        {
+            await app.Db.Exec("update bpm.compositions set state = jsonb_set(state, '{instructions}', @earlier::jsonb) where id = @id",
+                new { id, earlier = new JsonArray([.. earlier.Select(x => (JsonNode?)x)]).ToJsonString() });
+            r = await d.Client.Answer(id, new { instruction = "مرحلهٔ حقوقی را هم اضافه کن." });
+            Assert.Equal((422, "validation"), (r.Status, r.Body.Code()));
+            Assert.NotNull(r.Body!["errors"]!["instruction"]);
+        }
         Assert.Equal(("ready", "done"), await app.Row(id));
 
         // a name of the person's own is the composition's name

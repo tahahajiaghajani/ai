@@ -65,6 +65,10 @@ internal static class StatusCommand
         }
         report["services"] = services;
         report["mode"] = serviceMode ? "windows services" : OperatingSystem.IsWindows() ? "no services" : "development";
+        // an upgrade `raval setup` began and has not finished: the server does not start while it has migrations to apply
+        if (Raval.Core.Data.SetupPending.Exists(dataDir))
+            problems.Add($"`raval setup` has not finished on this installation ({Raval.Core.Data.SetupPending.PathIn(dataDir)}): run it again; until it has " +
+                         "migrated the database, the server does not start while this version has migrations to apply");
 
         // address and ports
         var url = o.Server.HttpsPort > 0 || o.Server.HttpPort > 0 ? SetupUrl.Base(o.Server.HostName, o.Server.HttpsPort, o.Server.HttpPort) : null;

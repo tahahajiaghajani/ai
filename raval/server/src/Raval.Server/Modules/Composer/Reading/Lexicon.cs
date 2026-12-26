@@ -5,8 +5,9 @@ namespace Raval.Modules.Composer.Reading;
 /// <summary>
 /// The words the composer reads a description by, in the search form (<see cref="ComposerText.Norm"/>): what ends a Persian
 /// clause (its verb), what opens a condition, who a phrase calls the applicant, and the words of approvals, notifications,
-/// waits, deadlines and rejections. Everything that decides how a text is read is here, so a wording the reader misses is
-/// added in one place.
+/// waits, deadlines and rejections — the words several readers share. A reader's own lists sit beside it in its file
+/// (<see cref="FormText"/>, <see cref="LabelReader"/>, <see cref="LadderText"/>, <see cref="ConditionReader"/> …), made with <see cref="Set"/>
+/// and <see cref="Phrases"/> too: a wording a reader misses goes into the list that reader uses.
 /// </summary>
 internal static class Lexicon
 {

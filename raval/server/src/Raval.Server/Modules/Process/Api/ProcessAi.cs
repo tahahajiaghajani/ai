@@ -1,7 +1,9 @@
 using System.Text;
 using System.Text.Json.Nodes;
 using Dapper;
+using Raval.Core.Access;
 using Raval.Core.Ai;
+using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Expressions;
@@ -20,23 +22,36 @@ namespace Raval.Modules.Bpm.Api;
 /// summary for the task page (no sensitive fields; without a
 /// model a factual summary from the database) and data-driven assignee suggestions.
 /// </summary>
-public sealed class ProcessAi(IAiGateway ai, Db db, SettingsService settings, ProcessQueries queries, ProcessEngine engine,
+public sealed class ProcessAi(IAiGateway ai, Db db, AccessService access, AuditService audit, SettingsService settings, ProcessQueries queries, ProcessEngine engine,
     ExpressionEngine expressions, ProcessDefinitions definitions, IProcessDrafts drafts)
 {
     /// <summary>Longest description of a draft, in characters; a longer one is refused, never cut.</summary>
     public const int MaxDescription = 8000;
 
     /// <summary>A draft for the designer from a Persian description (<see cref="IProcessDrafts"/>: who does each step found in the
-    /// directory, the organisation's forms used, what is left open told); nothing is saved or published.</summary>
-    /// <param name="workspaceId">The workspace of the process being designed, when there is one.</param>
-    public async Task<object> Generate(UserContext who, string? description, string? name, Guid? workspaceId, CancellationToken ct)
+    /// directory, the organisation's forms used, what is left open told); nothing is saved or published. It is for whoever may design
+    /// the process — the one being designed (<paramref name="processId"/>), else one made in the workspace (<paramref name="workspaceId"/>),
+    /// as <see cref="ProcessDefinitions.Create"/> asks — and audited without the words.</summary>
+    public async Task<object> Generate(UserContext who, string? description, string? name, Guid? workspaceId, Guid? processId, CancellationToken ct)
     {
+        Guid workspace;
+        if (processId is { } id) workspace = (await definitions.Visible(who, id, Perm.DesignProcess, ct)).WorkspaceId;
+        else if (workspaceId is { } wid)
+        {
+            var ws = await db.One<(Guid Id, Guid SecurableId)>("select id, securable_id from core.workspaces where id = @wid", new { wid }, ct);
+            if (ws.Id == Guid.Empty) throw ApiException.NotFound("فضای کاری پیدا نشد.");
+            await access.Demand(who, ws.SecurableId, Perm.DesignProcess, ct, "برای ساخت پیش‌نویس فرایند در این فضای کاری دسترسی طراحی فرایند لازم است.");
+            workspace = ws.Id;
+        }
+        else throw ApiException.Validation(new Dictionary<string, string[]> { ["workspaceId"] = ["فرایند یا فضای کاری‌ای را که پیش‌نویس برای آن است مشخص کنید."] });
         var text = description?.Trim() ?? "";
         if (text.Length < 10) throw ApiException.Validation(new Dictionary<string, string[]> { ["description"] = ["فرایند را دست‌کم در یک جمله شرح دهید."] });
         if (text.Length > MaxDescription) throw ApiException.Validation(new Dictionary<string, string[]> { ["description"] = ["شرح فرایند حداکثر ۸۰۰۰ نویسه است."] });
         var s = await settings.Get<ProcessSettings>(ct);
-        var draft = await drafts.Draft(who, new ProcessDraftRequest(text, name, workspaceId, s.AiProcessGeneration), ct);
+        var draft = await drafts.Draft(who, new ProcessDraftRequest(text, name, workspace, s.AiProcessGeneration, processId), ct);
         var lint = await Linter.Run(draft.Xml, expressions, definitions.References, ct);
+        await audit.Write(who, "process.ai_generate", processId is null ? "workspace" : "process", (processId ?? workspace).ToString(),
+            new { length = text.Length, ai = draft.Ai, notes = draft.Notes.Count }, workspace, ct: ct);
         return new { xml = draft.Xml, issues = lint.Issues, ai = draft.Ai, notes = draft.Notes, name = draft.Name, variables = draft.Variables, similar = draft.Similar };
     }
 

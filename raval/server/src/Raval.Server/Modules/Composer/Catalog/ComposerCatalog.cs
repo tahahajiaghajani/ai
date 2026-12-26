@@ -39,8 +39,7 @@ public sealed class ComposerCatalog(Db db, AccessService access, FormStore forms
         {
             WorkspaceId = workspaceId,
             WorkspaceName = workspace?.Name ?? "",
-            // (an API token reaches what its scope names, never the directory through a draft)
-            CanViewDirectory = who.IsSystem || global.Has(Perm.ViewDirectory) && who.User?.IsApiToken != true,
+            CanViewDirectory = ViewsDirectory(who, global),
             Roles = await Roles(ct),
             UnitKinds = [.. await db.Query<string>("select distinct kind from iam.org_units where deleted_at is null and kind is not null order by kind", ct: ct)],
             Forms = formList,
@@ -51,6 +50,11 @@ public sealed class ComposerCatalog(Db db, AccessService access, FormStore forms
             Skills = [.. await db.Query<CatalogSkill>("select id, code, name from iam.skills where deleted_at is null order by name, id", ct: ct)],
         };
     }
+
+    /// <summary>Whether people, groups and units are found by name for this person: ViewDirectory, as every picker — never for an API
+    /// token, which reaches what its scope names and never the directory through a draft (docs/spec/COMPOSER.md §9). The one rule of the
+    /// snapshot and of the directory's names and hints (<see cref="ComposerDirectory"/>).</summary>
+    internal static bool ViewsDirectory(UserContext who, Perm global) => who.IsSystem || global.Has(Perm.ViewDirectory) && who.User?.IsApiToken != true;
 
     private sealed class WorkspaceRow
     {

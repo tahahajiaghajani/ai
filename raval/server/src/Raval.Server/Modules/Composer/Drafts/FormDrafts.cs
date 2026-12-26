@@ -9,19 +9,27 @@ namespace Raval.Modules.Composer.Drafts;
 
 /// <summary>The form agent's knowledge of the organisation (docs/spec/COMPOSER.md §9): the catalog as this person may see it, the
 /// description read by rules, and the composer's own way of making a form's fields.</summary>
-public sealed class FormDrafts(IComposerCatalog catalog, IPlanCompiler compiler) : IFormDrafts
+public sealed class FormDrafts(IComposerCatalog catalog, IPlanCompiler compiler, ILogger<FormDrafts> log) : IFormDrafts
 {
     /// <summary>Characters of hints in the form agent's prompt.</summary>
     private const int HintChars = 1500;
 
     public async Task<IFormDraft> Open(UserContext who, Guid workspaceId, string description, CancellationToken ct = default) =>
-        new Draft(await catalog.Load(who, workspaceId, ct), compiler, who, description);
+        new Draft(await catalog.Load(who, workspaceId, ct), compiler, who, description, log);
 
-    private sealed class Draft(CatalogSnapshot catalog, IPlanCompiler compiler, UserContext who, string description) : IFormDraft
+    private sealed class Draft(CatalogSnapshot catalog, IPlanCompiler compiler, UserContext who, string description, ILogger log) : IFormDraft
     {
         public string Hints { get; } = CatalogHints.ForForms(catalog, description, HintChars);
 
-        public FormOutline Said { get; } = FormText.Read(description);
+        /// <summary>A text the rules stumble over is read as a form without fields (<see cref="ComposerReader.Stumbled"/>): a model reads
+        /// it, or the agent says that nothing was read, never an error.</summary>
+        public FormOutline Said { get; } = Read(description, log);
+
+        private static FormOutline Read(string description, ILogger log)
+        {
+            try { return FormText.Read(description); }
+            catch (Exception e) when (ComposerReader.Stumbled(e, log)) { return new FormOutline("فرم جدید", [], []); }
+        }
 
         /// <summary>A label of the model's is one the person said: the same, one holding the other, or nearly.</summary>
         private static bool Same(string a, string b) => PlanParser.SameLabel(a, b) || ComposerText.Similarity(a, b) >= 0.75;
@@ -47,8 +55,13 @@ public sealed class FormDrafts(IComposerCatalog catalog, IPlanCompiler compiler)
                 known.Add(said.Label);
             }
             List<OutlineField> Added() { sections.Add((null, [])); return sections[0].Fields; }
-            var text = new ProcessText(description);
-            var added = sections.SelectMany(s => s.Fields).Where(f => !known.Contains(f.Label) && text.Covers(f.Label) < 1).Select(f => f.Label).ToList();
+            List<string> added;
+            try
+            {
+                var text = new ProcessText(description);
+                added = sections.SelectMany(s => s.Fields).Where(f => !known.Contains(f.Label) && text.Covers(f.Label) < 1).Select(f => f.Label).ToList();
+            }
+            catch (Exception e) when (ComposerReader.Stumbled(e, log)) { added = []; }
             var title = ComposerText.Words(Said.Title).Length > 2 ? Said.Title : proposed.Title;
             return (new FormOutline(title, [.. sections.Select(s => new OutlineSection(s.Title, s.Fields))], Said.Unread), added);
         }

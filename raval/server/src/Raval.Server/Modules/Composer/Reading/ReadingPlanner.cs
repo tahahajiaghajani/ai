@@ -168,7 +168,42 @@ internal sealed partial class ReadingPlanner
         // passages nobody is named in are words the rules could not read, or work that is asked about
         if (known == 0 || said.Count(p => p.Who.Count == 0) > known + 1) return null;
         var planner = new ReadingPlanner(reading, ids);
+        planner.Clamp(PlanParser.MaxSteps);
         return planner._steps.Any(s => s.Step.Kind is StepKinds.Task or StepKinds.Approval) ? planner : null;
+    }
+
+    /// <summary>
+    /// A text of more steps than a plan holds (<see cref="PlanParser.MaxSteps"/>, as a model's answer): its first steps in the plan's order,
+    /// the passages of the others read as no step (unread: where there is a model it reads the text too), and a note. A decision or a
+    /// parallel step goes with the steps of its ways when none of them has room. Every step costs the compiler lookups in the directory.
+    /// </summary>
+    private void Clamp(int max)
+    {
+        if (PlanParser.Flatten(Plan.Steps).Count() <= max) return;
+        var dropped = new HashSet<PlanStep>(ReferenceEqualityComparer.Instance);
+        int Keep(List<PlanStep> steps, int room)
+        {
+            for (var i = 0; i < steps.Count; i++)
+            {
+                if (room == 0 || room == 1 && steps[i].Branches.Count > 0)
+                {
+                    dropped.UnionWith(PlanParser.Flatten(steps.Skip(i)));
+                    steps.RemoveRange(i, steps.Count - i);
+                    return 0;
+                }
+                room--;
+                foreach (var b in steps[i].Branches) room = Keep(b.Steps, room);
+            }
+            return room;
+        }
+        Keep(Plan.Steps, max);
+        foreach (var gone in _steps.Where(s => dropped.Contains(s.Step)).ToList())
+        {
+            _steps.Remove(gone);
+            if (!_steps.Any(s => s.Passage == gone.Passage) && !_skipped.Contains(gone.Passage)) _skipped.Add(gone.Passage);
+        }
+        var most = PersianText.ToPersianDigits(max.ToString(global::System.Globalization.CultureInfo.InvariantCulture));
+        Notes.Add($"شرح بیش از {most} مرحله دارد؛ فقط {most} مرحلهٔ نخست ساخته شد و بقیهٔ آن در فرایند نیامد. فرایند را در چند فرایند کوچک‌تر بسازید.");
     }
 
     private string NextId() => "s" + ++_n;

@@ -41,7 +41,7 @@ are written before the build and are not changed by the workstreams:
 | `ComposerModule.cs` | shared | registers the three services above and calls `ComposerPipelineServices.Add/Map` |
 | `Catalog/*` | **K** (knowledge) | `ComposerCatalog` (forms, fields, lists, processes, decisions, connections, skills the person may see), `ComposerDirectory` (people, groups, roles, units, skills by Persian name → the engine's assignment rule), `CatalogHints` (compact, relevant hints for prompts) |
 | `Compile/*` | **C** (compiler) | `PlanCompiler` and helpers: field canonicalisation, form schemas, field states, conditions → expressions, amounts, block-structured steps → `SimpleModel` → BPMN, the linters, questions, the preview |
-| `Reading/*` | **O** | the description read by rules (§2.1): `ComposerReader` (the entry), the texts put in order (`PlainText`, `SpokenText`, `NotesText`, `LadderText`), `ProcessText` (words, sentences, clauses, durations), `ProcessReading` (what happens, who, when; later instructions), `ActorReader`, `ConditionReader`, `LabelReader`, `ReadingPlanner` (the plan), `ReadingForms`, `KnownForms` (forms of the organisation the text names), `TextEvidence` (does the text say it?), `Lexicon` (all word lists) |
+| `Reading/*` | **O** | the description read by rules (§2.1): `ComposerReader` (the entry), the texts put in order (`PlainText`, `SpokenText`, `NotesText`, `LadderText`), `ProcessText` (words, sentences, clauses, durations), `ProcessReading` (what happens, who, when; later instructions), `ActorReader`, `ConditionReader`, `LabelReader`, `ReadingPlanner` (the plan), `ReadingForms`, `KnownForms` (forms of the organisation the text names), `TextEvidence` (does the text say it?), `Lexicon` (the word lists several readers share; a reader's own lists sit in its file, made with `Lexicon.Set`/`Phrases` too) |
 | `Pipeline/*`, `Store/*`, migration, settings, endpoints, job, commit | **O** (orchestration) | prompts and JSON schemas of the agents, the stage machine (a job in the `ai` lane), the no-AI path, repair and review loops, `bpm.compositions`, the API, commit (create forms + process), audit |
 | `web/src/modules/process/composer/*` | **W** (web) | the composer page: description → progress → questions → preview (diagram, steps, forms, issues) → create |
 
@@ -119,7 +119,9 @@ What reaches the model:
 **Answers.** `POST …/{id}/answers` takes answers to questions and optionally a free-text instruction («مرحلهٔ حقوقی را
 هم اضافه کن»):
 - answers alone restart at **compile**, with no AI;
-- an instruction is appended to `state.instructions` and restarts at **structure**.
+- an instruction is appended to `state.instructions` and restarts at **structure**. Every reading reads each instruction with the
+  description (which `WaysText.Later` reads once for all of them), so a composition keeps at most 20 (`MaxInstructions`) of at most 8000
+  characters in all (`MaxInstructionsLength`); past them the person is asked to write the description again with the changes (422).
 
 **Running as the person.** The job builds the owner's `UserContext`, as bulk operations do for the person who started
 them. Every catalog and directory read is trimmed as that person: if they lose a right mid-way, the next stage sees it.
@@ -205,6 +207,8 @@ Commit runs in the person's own request.
    - A condition inside a condition («اگر قطعه لازم داشت … و اگر در انبار نبود …») holds with it.
    - Two people who enter the same thing («هر کدام نظر خود را می‌نویسند») have a field each, named with who gives it, unless a condition reads it.
    - What no engine rule can say yet is told in a note, never dropped: work «هر ماه», a calendar day, «دو داور».
+   - A text of more steps than a plan holds (`PlanParser.MaxSteps`, 40, as a model's answer) gives its first 40 in the plan's order; the
+     passages of the rest are unread, and a note says so. Every step costs the compiler lookups in the directory (§3.3).
 5. **A second look** (`SecondLook`): words that always say something and changed nothing in the plan — an amount, «هم‌زمان», «در غیر این صورت», «لازم
    نیست/معاف», «قبل از …» something the text does not say, a refusal that leads nowhere, information that is given, estimated or added and stands in no form,
    a message to nobody, a deadline of somebody in no step, a
@@ -316,6 +320,13 @@ Courtesy words («آقای», «خانم», «جناب», «سرکار») and su
 A surname after a role («مدیر منابع انسانی خانم رضایی») is found by what the directory shows everyone who may browse it: the one
 person of that surname whose title is the role's name. Who *holds* a role is the organisation chart's to show (manage_org_chart,
 manage_users), so a name that only holds it is not confirmed; the step goes to the role.
+
+A whole name said in a role's words or after them («مدیر مالی حسین موسوی»), a surname after a role, and the people a description names in
+full (`Names`, what the rules read by) are looked up by the runs of the text's words (up to eight), each through an index on the names
+(migration 0261: the whole name and the part after its first word, in the search form); the person a step names («آقای محمدی») through the
+trigram index of the names (those holding a word of it, or near it; PostgreSQL takes it from some twenty thousand people on as the installer
+configures it, and reads fewer whole). A step costs a few lookups however many people the organisation has: no lookup is a pattern that
+every person must be read for.
 
 An answer `user:<id>`, `group:<id>`, `role:<id>`, `unit:<id>` or `initiator` (and the like) to `actor:<stepId>` wins.
 Its id is checked to exist and to be visible.
@@ -622,17 +633,23 @@ texts in the shape of `scenarios`).
 
 The composer makes a whole process. Two smaller agents make one half of it for a designer who already has the other: «ساخت از توصیف» of a form
 (`POST /api/forms/ai/generate`, the form designer's drawer and the new-form window) and «ساخت پیش‌نویس از شرح فارسی» of a process
-(`POST /api/processes/ai/generate`, the process designer). Neither saves anything. Both know what the organisation has through
+(`POST /api/processes/ai/generate`, the process designer). Neither saves anything. Each is for whoever may design what it drafts — a form:
+ManageLists on the workspace; a process: DesignProcess on the process being designed (`processId`, which is then not named as one like itself) or on
+the workspace it is to be made in (`workspaceId`) —, is audited without the words (`forms.ai_generate`, `process.ai_generate`: the length, what
+answered), and waits in the server's line of drafts (`HeavyWork.Drafts`, sized by the hardware, 429 `busy` past it): the rules read the whole text on a
+processor, for seconds when it is long, and a model may be asked. Both know what the organisation has through
 `Core/Ai/Drafts.cs` (`IFormDrafts`, `IProcessDrafts`), which `Modules/Composer/Drafts` implements over the same catalog, directory, rules and
 compiler as the composer — so a field, a list, a form or a process is used or named, not made twice, and everything is trimmed for the person asking.
-An API token may ask (these endpoints change nothing) but finds nobody by name: its scope is not the directory's.
+An API token may ask (these endpoints change nothing) but finds nobody, no group and no unit by name, and its prompt names none of them nor who holds a
+role: its scope is not the directory's (`ComposerCatalog.ViewsDirectory`, the one rule of the snapshot and of the directory's names and hints).
 
 **The form agent.** `FormText` reads the description by rules: its title, the information it lists (after «شامل», «با فیلدهای» or a colon, or a line
-each), choices, lists («از فهرست …»), headings («بخش …:»), the settings of each field and what is worked out (§2.1). When that is everything the text says, no model is asked. Otherwise the
+each), choices, lists («از فهرست …»), headings («بخش …:»), the settings of each field and what is worked out (§2.1); a text it stumbles over is read as
+§2.1 says, as a form without fields. When that is everything the text says, no model is asked. Otherwise the
 model answers an outline (its prompt has the names of known fields, forms and lists), and `Complete` puts everything the person listed into it, in
 their words; what the model added is told. Then `IPlanCompiler.Form` makes the fields as §3.1 makes them. The answer:
 `{ title, schema, source: "ai" | "rules", warnings, reused: [label], similar: [{ id, key, title, shared }] }`. The new-form window shows a form like it
-before a second one is made.
+before a second one is made, and every warning before the form is made when there is more than one (one is told as it is made).
 
 **The process agent.** The description is read as §2.1 reads it; a model is asked once, only when the rules are not sure, its plan held to the text and
 taken only when it fits better. The plan is compiled with `CompileOptions.ProcessOnly`: people, groups, roles and units are found as §3.3 says, a form

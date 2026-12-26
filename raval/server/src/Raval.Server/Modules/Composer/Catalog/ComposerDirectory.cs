@@ -14,7 +14,7 @@ namespace Raval.Modules.Composer.Catalog;
 /// - names match on the search form (<see cref="ComposerText.Norm"/> ↔ <c>core.fa_normalize</c>), courtesy words dropped:
 ///   an exact name, then a name containing the phrase or the phrase containing the name (whole words), then trigram
 ///   similarity above <see cref="Near"/>;
-/// - people, groups and units only for someone who may browse the directory (ViewDirectory, as every picker); roles, unit
+/// - people, groups and units only for someone who may browse the directory (ViewDirectory, as every picker; never an API token); roles, unit
 ///   kinds and skills are the designers' catalogue (the properties panel offers them to anyone designing);
 /// - an answer to actor:&lt;step&gt; (<c>user:&lt;id&gt;</c>, <c>group:</c>, <c>role:</c>, <c>unit:</c>, <c>skill:</c>,
 ///   <c>unitManager[:&lt;unit&gt;]</c>, <c>initiator</c>, <c>initiatorManager</c>, <c>previousManager</c>,
@@ -250,7 +250,8 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             new JsonObject { ["rule"] = "user", ["principals"] = new JsonArray(new JsonObject { ["type"] = "user", ["id"] = u.Id.ToString(), ["name"] = u.DisplayName }) },
             Detail(u) is { } d ? $"{u.DisplayName} ({d})" : u.DisplayName);
 
-        /// <summary>Active people whose name holds a word of the phrase, or comes near it.</summary>
+        /// <summary>Active people whose name holds a word of the phrase, or comes near it (through the trigram index of migration 0261:
+        /// <c>%</c> finds the near names there, the similarity keeps the threshold whatever pg_trgm's setting).</summary>
         private async Task<List<UserRow>> Users(string n)
         {
             var words = n.Split(' ', StringSplitOptions.RemoveEmptyEntries).Where(w => w.Length >= 2).ToArray();
@@ -258,24 +259,29 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
                 select u.id, u.display_name, u.title, ou.name as unit_name
                 from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
                 where u.deleted_at is null and u.status = 'active'
-                  and (core.fa_normalize(u.display_name) like any (@patterns) or similarity(core.fa_normalize(u.display_name), @n) > 0.3)
+                  and (core.fa_normalize(u.display_name) like any (@patterns)
+                       or core.fa_normalize(u.display_name) % @n and similarity(core.fa_normalize(u.display_name), @n) > 0.3)
                 order by u.display_name, u.id
                 limit 200
                 """, new { patterns = words.Select(w => "%" + Like(w) + "%").ToArray(), n }, ct)];
         }
 
-        /// <summary>The one active person whose whole name (two words at least) the words hold.</summary>
+        /// <summary>The one active person whose whole name (two words at least) the words hold: a run of them, through the index on names.</summary>
         private async Task<UserRow?> NamedInFull(string words)
         {
             var t = ComposerText.Norm(words);
             if (t.Split(' ').Length < 2) return null;
             var rows = await db.Query<UserRow>("""
                 select u.id, u.display_name, u.title, ou.name as unit_name
-                from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
-                where u.deleted_at is null and u.status = 'active' and position(' ' in btrim(u.display_name)) > 0
-                  and (' ' || @t || ' ') like '% ' || core.fa_normalize(btrim(u.display_name)) || ' %'
+                from unnest(@runs) r(said)
+                cross join lateral (
+                  select x.id, x.display_name, x.title, x.org_unit_id from iam.users x
+                  where core.fa_normalize(btrim(x.display_name)) = r.said and x.deleted_at is null and x.status = 'active'
+                    and position(' ' in btrim(x.display_name)) > 0
+                  limit 3) u
+                left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
                 limit 3
-                """, new { t }, ct);
+                """, new { runs = Runs(t, 2, NameWords) }, ct);
             return rows.Where(u => ComposerText.ContainsWords(t, u.DisplayName)).ToList() is [var one] ? one : null;
         }
 
@@ -420,13 +426,18 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
         {
             var said = ComposerText.Norm(words);
             if (said.Length == 0) return null;
+            // (a run of the words, through the index on family names)
             var named = await db.Query<UserRow>("""
                 select u.id, u.display_name, u.title, ou.name as unit_name
-                from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
-                where u.deleted_at is null and u.status = 'active' and position(' ' in btrim(u.display_name)) > 0 and btrim(coalesce(u.title, '')) <> ''
-                  and (' ' || @said || ' ') like '% ' || core.fa_normalize(substring(btrim(u.display_name) from position(' ' in btrim(u.display_name)) + 1)) || ' %'
+                from unnest(@runs) r(said)
+                cross join lateral (
+                  select x.id, x.display_name, x.title, x.org_unit_id from iam.users x
+                  where core.fa_normalize(substring(btrim(x.display_name) from position(' ' in btrim(x.display_name)) + 1)) = r.said
+                    and x.deleted_at is null and x.status = 'active' and position(' ' in btrim(x.display_name)) > 0 and btrim(coalesce(x.title, '')) <> ''
+                  limit 200) u
+                left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
                 order by u.display_name, u.id limit 200
-                """, new { said }, ct);
+                """, new { runs = Runs(said, 1, NameWords - 1) }, ct);
             return named.Where(u => ComposerText.Words(u.DisplayName) is { Length: > 1 } name && ComposerText.ContainsWords(said, string.Join(' ', name[1..]))
                 && (ComposerText.ContainsWords(u.Title, role.Name) || ComposerText.ContainsWords(role.Name, u.Title))).ToList() is [var one] ? one : null;
         }
@@ -664,7 +675,7 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
     public async Task<IReadOnlyList<DirectoryHint>> Hints(UserContext who, string text, int max, CancellationToken ct = default)
     {
         if (max <= 0 || string.IsNullOrWhiteSpace(text)) return [];
-        var directory = who.IsSystem || who.User is not null && (await access.Global(who, ct)).Has(Perm.ViewDirectory);
+        var directory = await ViewsDirectory(who, ct);
         var found = new List<(DirectoryHint Hint, double Score)>();
         var roles = await db.Query<CatalogRole>("""
             select r.id, r.code, r.name,
@@ -696,13 +707,18 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             .DistinctBy(f => (f.Hint.Kind, f.Hint.Name)).Take(max).Select(f => f.Hint)];
     }
 
+    /// <summary>Whether the person may find people, groups and units by name: the snapshot's rule (<see cref="ComposerCatalog.ViewsDirectory"/>),
+    /// so an API token learns nothing of the directory from what a draft reads or a prompt holds.</summary>
+    private async Task<bool> ViewsDirectory(UserContext who, CancellationToken ct) =>
+        ComposerCatalog.ViewsDirectory(who, who.User is null && !who.IsSystem ? Perm.None : await access.Global(who, ct));
+
     /// <summary>Most people named in full in one description.</summary>
     private const int MaxNamed = 50;
 
     public async Task<IReadOnlyList<DirectoryHint>> Names(UserContext who, string text, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(text)) return [];
-        var directory = who.IsSystem || who.User is not null && (await access.Global(who, ct)).Has(Perm.ViewDirectory);
+        var directory = await ViewsDirectory(who, ct);
         var found = new List<DirectoryHint>();
         foreach (var name in await db.Query<string>("select name from iam.roles order by name, id limit 2000", ct: ct)) found.Add(new DirectoryHint("role", name));
         foreach (var name in await db.Query<string>("select name from iam.skills where deleted_at is null order by name, id limit 2000", ct: ct)) found.Add(new DirectoryHint("skill", name));
@@ -715,15 +731,37 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             if (Said(name)) found.Add(new DirectoryHint("group", name));
         foreach (var name in await db.Query<string>("select name from iam.org_units where deleted_at is null order by name, id limit 5000", ct: ct))
             if (Said(name)) found.Add(new DirectoryHint("unit", name));
-        // (a shared name is one name: the directory asks which of them is meant)
+        // (a shared name is one name: the directory asks which of them is meant; each run of the text's words through the index on names)
         var t = ComposerText.Norm(text);
         found.AddRange((await db.Query<string>("""
-            select distinct btrim(u.display_name) from iam.users u
-            where u.deleted_at is null and u.status = 'active' and position(' ' in btrim(u.display_name)) > 0
-              and (' ' || @t || ' ') like '% ' || core.fa_normalize(btrim(u.display_name)) || ' %'
+            select distinct u.name from unnest(@runs) r(said)
+            cross join lateral (
+              select btrim(x.display_name) as name from iam.users x
+              where core.fa_normalize(btrim(x.display_name)) = r.said and x.deleted_at is null and x.status = 'active'
+                and position(' ' in btrim(x.display_name)) > 0
+              limit @max) u
             order by 1 limit @max
-            """, new { t, max = MaxNamed }, ct)).Where(n => ComposerText.ContainsWords(t, n)).Select(n => new DirectoryHint("person", n)));
+            """, new { runs = Runs(t, 2, NameWords), max = MaxNamed }, ct)).Where(n => ComposerText.ContainsWords(t, n)).Select(n => new DirectoryHint("person", n)));
         return found;
+    }
+
+    /// <summary>Most words of a name the directory finds said in a text (a person's whole name; a family name has one fewer).</summary>
+    private const int NameWords = 8;
+
+    /// <summary>
+    /// The runs of <paramref name="from"/> to <paramref name="to"/> words of a text in the search form, each once: what a name said in it can
+    /// be. A name is found by being one of them (a lookup per run, <c>cross join lateral</c> with <c>= r.said</c>, through the indexes of
+    /// migration 0261 — a plain <c>= any</c> of thousands of runs is planned as a read of every person), so a step or a text costs what its
+    /// words do, however many people the organisation has.
+    /// </summary>
+    private static string[] Runs(string norm, int from, int to)
+    {
+        var words = norm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var runs = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < words.Length; i++)
+            for (var n = from; n <= to && i + n <= words.Length; n++)
+                runs.Add(string.Join(' ', words, i, n));
+        return [.. runs];
     }
 
     /// <summary>Words units and groups have in common.</summary>

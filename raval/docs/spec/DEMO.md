@@ -106,7 +106,11 @@ upgraded from a version without the measures), the newest good nightly or manual
 without one either, it is a third of the tables' data (the tables of embeddings whole). Since that is an estimate, the export, the backups, `raval
 export` and `raval backup` — forced or not — also watch the disk while they write and stop before it falls under 2 GB,
 taking away what they wrote (`RoomWatch`); `raval backup --force --no-blobs` records its dump, so one run of the dump
-alone corrects an estimate that refused one (the folder it prints is not pruned: delete it unless it is kept).
+alone corrects an estimate that refused one (the folder it prints is not pruned: delete it unless it is kept). The
+safety dump `raval setup` takes before an upgrade's migrations is refused before it is written only on a measured size
+(a dump recorded or a backup of the last week) or a disk under 2 GB already: the third of the tables' data would hold
+the upgrade — the installer's exit code 10, its services stopped — on a disk the dump fits, and no `--force` is there
+to pass over it; the watch stops it as it does every other.
 
 ### 2.3 Import (restore from a file)
 

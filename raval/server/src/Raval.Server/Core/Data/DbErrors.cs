@@ -23,4 +23,26 @@ public static class DbErrors
         TimeoutException => true,
         _ => false,
     };
+
+    /// <summary>
+    /// What opening a connection threw says that the database refused it, as it would refuse the server's pool: any
+    /// error PostgreSQL answers a starting connection with (the account's login — a changed password, pg_hba —, the
+    /// CONNECT right, a database gone or not taking connections, a connection limit reached, a database starting or
+    /// stopping), or a connection the network refused or broke before it started. A connection that only took longer
+    /// than its time (busy starting backends for others) or was given up is not refused. Only for what
+    /// <c>OpenAsync</c> threw: a statement's errors say nothing of new connections.
+    /// </summary>
+    public static bool ConnectionRefused(Exception e) => e switch
+    {
+        PostgresException => true,
+        NpgsqlException n => !TimedOut(n),
+        _ => false,
+    };
+
+    private static bool TimedOut(Exception e)
+    {
+        for (Exception? x = e; x is not null; x = x.InnerException)
+            if (x is TimeoutException or OperationCanceledException) return true;
+        return false;
+    }
 }

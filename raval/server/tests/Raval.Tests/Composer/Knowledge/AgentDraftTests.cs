@@ -106,6 +106,30 @@ public class AgentDraftTests(BankTestApp app) : IClassFixture<BankTestApp>
         finally { app.Ai.Available = true; }
     }
 
+    /// <summary>A big form listed in parentheses with more said after them is still a form: the rules gave up on it after a second and the
+    /// agent answered 500.</summary>
+    [DbFact]
+    public async Task A_long_list_in_parentheses_with_more_after_it_is_a_form_not_an_error()
+    {
+        app.Reset();
+        app.Ai.Available = false;
+        try
+        {
+            var d = await app.Designer(B.Workspace);
+            string[] fields =
+            [
+                "نام", "نام خانوادگی", "نام پدر", "کد ملی", "شماره شناسنامه", "تاریخ تولد", "محل تولد", "جنسیت", "وضعیت تأهل", "شغل", "تحصیلات", "شماره همراه",
+                "تلفن ثابت", "نشانی", "کد پستی", "ایمیل", "نوع حساب", "مبلغ افتتاح", "شعبه", "معرف", "نام وکیل", "امضا", "تصویر کارت ملی", "توضیحات",
+            ];
+            var (status, form) = await d.Client.Call(HttpMethod.Post, "/api/forms/ai/generate",
+                new { workspaceId = B.Workspace, description = $"فرم افتتاح حساب ({string.Join("، ", fields)}) که مشتری در شعبه پر می‌کند." });
+            Assert.True(status == 200, $"{status}: {form?.ToJsonString()}");
+            Assert.Equal("rules", form!["source"]!.GetValue<string>());
+            Assert.NotEmpty(form["schema"]!["components"]!.AsArray());
+        }
+        finally { app.Ai.Available = true; }
+    }
+
     // ================================================================== the process agent
 
     [DbFact]
@@ -168,19 +192,93 @@ public class AgentDraftTests(BankTestApp app) : IClassFixture<BankTestApp>
         Assert.Contains("userTask", draft["xml"]!.GetValue<string>());
     }
 
+    /// <summary>A description of more steps than a plan holds is drafted to as many as a model's plan may have, and says that the rest is
+    /// not in it: every step costs the compiler lookups in the directory, and a sentence said over and over made hundreds of them.</summary>
+    [DbFact]
+    public async Task A_description_of_more_steps_than_a_plan_holds_is_drafted_to_that_many_and_says_so()
+    {
+        app.Reset();
+        app.Ai.Available = false;
+        try
+        {
+            var d = await app.Designer(B.Workspace);
+            var text = "کارمند درخواست را با شرح درخواست ثبت می‌کند. " + string.Concat(Enumerable.Repeat("رئیس شعبه تأیید می‌کند. ", 60));
+            var draft = await Process(d.Client, text, B.Workspace);
+            var tasks = draft["xml"]!.GetValue<string>().Split("<bpmn:userTask").Length - 1;
+            Assert.InRange(tasks, 30, Raval.Modules.Composer.Pipeline.PlanParser.MaxSteps);
+            Assert.Contains(Texts(draft["notes"]), n => n.Contains("فقط ۴۰ مرحلهٔ نخست ساخته شد", StringComparison.Ordinal));
+        }
+        finally { app.Ai.Available = true; }
+    }
+
     [DbFact]
     public async Task Without_the_directory_and_with_a_token_no_person_is_found()
     {
         app.Reset();
         const string text = "کارمند درخواست را با شرح درخواست ثبت می‌کند. سپس خانم سارا کریمی مدارک را بررسی می‌کند.";
         var d = await app.Designer(B.Workspace);
-        Assert.Contains(B.People["سارا کریمی"].ToString(), (await Process(d.Client, text))["xml"]!.GetValue<string>());
-        var token = await (await app.TokenClient(d.User)).Call(HttpMethod.Post, "/api/processes/ai/generate", new { description = text });
+        Assert.Contains(B.People["سارا کریمی"].ToString(), (await Process(d.Client, text, B.Workspace))["xml"]!.GetValue<string>());
+        var token = await (await app.TokenClient(d.User)).Call(HttpMethod.Post, "/api/processes/ai/generate", new { description = text, workspaceId = B.Workspace });
         Assert.Equal(200, token.Status);
         Assert.DoesNotContain(B.People["سارا کریمی"].ToString(), token.Body!.ToJsonString());
         var blind = await app.Designer(B.Workspace);
         await app.DenyDirectory(blind.User);
-        Assert.DoesNotContain(B.People["سارا کریمی"].ToString(), (await Process(blind.Client, text)).ToJsonString());
+        Assert.DoesNotContain(B.People["سارا کریمی"].ToString(), (await Process(blind.Client, text, B.Workspace)).ToJsonString());
+    }
+
+    /// <summary>
+    /// What a token is answered for a name of the directory is what it is answered for a name nobody has, as for a person without the
+    /// directory: a person named in full, a group, part of a group's name and a unit. Otherwise a service account would list the bank's
+    /// staff, groups and units one guess at a time, which its scope does not reach.
+    /// </summary>
+    [DbFact]
+    public async Task A_token_tells_a_name_of_the_directory_from_a_made_up_one_no_better_than_a_person_without_it()
+    {
+        app.Reset();
+        app.Ai.Available = false;
+        try
+        {
+            var d = await app.Designer(B.Workspace);
+            var token = await app.TokenClient(d.User);
+            var blind = await app.Designer(B.Workspace);
+            await app.DenyDirectory(blind.User);
+            static string Text(string name) => $"کارمند درخواست را با شرح درخواست ثبت می‌کند. سپس {name} مدارک را بررسی می‌کند.";
+            // the notes with the name taken out of them, and how many steps people do
+            async Task<string> Shape(HttpClient c, string name)
+            {
+                var (status, body) = await c.Call(HttpMethod.Post, "/api/processes/ai/generate", new { description = Text(name), workspaceId = B.Workspace });
+                Assert.True(status == 200, $"{status}: {body?.ToJsonString()}");
+                var tasks = body!["xml"]!.GetValue<string>().Split("<bpmn:userTask").Length - 1;
+                return $"{tasks} | {string.Join(" | ", Texts(body["notes"]).Select(n => n.Replace(name, "…")))}";
+            }
+            foreach (var (real, made) in new[] { ("سارا کریمی", "سارا کریمیان"), ("کارپردازان", "کارگزاران"), ("میز خدمت", "میز خبر"), ("کارکنان شعبه تجریش", "کارکنان شعبه تهرانپارس") })
+            {
+                // (whoever may browse the directory is answered otherwise for the name that is in it)
+                Assert.NotEqual(await Shape(d.Client, made), await Shape(d.Client, real));
+                Assert.Equal(await Shape(blind.Client, made), await Shape(blind.Client, real));
+                Assert.Equal(await Shape(token, made), await Shape(token, real));
+            }
+        }
+        finally { app.Ai.Available = true; }
+
+        // nor does the model's prompt tell a token the directory's groups and units, or who holds a role
+        app.Reset();
+        app.Ai.Responder = (_, _) => """{"name":"بازدید شعب","steps":[{"id":"s1","name":"بررسی گزارش","kind":"task","actor":{"text":"رئیس شعبه","kind":"role","name":"رئیس شعبه"}}]}""";
+        const string loose = "گزارش بازدید شعبه ونک که رسید، رئیس شعبه پای کار می‌آید و بعدش اگر حال و روزش خوب بود کمیته اعتبار نگاهی می‌اندازد و می‌رود زیر دست مدیر مالی که آخر خط است.";
+        var designer = await app.Designer(B.Workspace);
+        await Process(designer.Client, loose, B.Workspace);
+        var seen = string.Join('\n', Assert.Single(app.Ai.Calls).Request.Messages.Select(m => m.Content));
+        Assert.Contains("گروه: کمیته اعتباری", seen);
+        Assert.Contains("واحد: شعبه ونک", seen);
+        app.Reset();
+        app.Ai.Responder = (_, _) => """{"name":"بازدید شعب","steps":[{"id":"s1","name":"بررسی گزارش","kind":"task","actor":{"text":"رئیس شعبه","kind":"role","name":"رئیس شعبه"}}]}""";
+        var (status, _) = await (await app.TokenClient(designer.User)).Call(HttpMethod.Post, "/api/processes/ai/generate", new { description = loose, workspaceId = B.Workspace });
+        Assert.Equal(200, status);
+        var told = string.Join('\n', Assert.Single(app.Ai.Calls).Request.Messages.Select(m => m.Content));
+        Assert.Contains("سمت: رئیس شعبه", told);
+        Assert.DoesNotContain(told.Split('\n'), line => line.StartsWith("گروه:", StringComparison.Ordinal) || line.StartsWith("واحد:", StringComparison.Ordinal));
+        foreach (var directory in new[] { "در چند واحد", "در یک واحد", "کسی ندارد" })
+            Assert.DoesNotContain(directory, told);
     }
 
     [DbFact]
@@ -189,6 +287,59 @@ public class AgentDraftTests(BankTestApp app) : IClassFixture<BankTestApp>
         app.Reset();
         var d = await app.Designer(B.Workspace);
         foreach (var text in new[] { "تأیید", string.Concat(Enumerable.Repeat("رئیس شعبه درخواست را تأیید می‌کند. ", 300)) })
-            Assert.Equal(422, (await d.Client.Call(HttpMethod.Post, "/api/processes/ai/generate", new { description = text })).Status);
+        {
+            var (status, body) = await d.Client.Call(HttpMethod.Post, "/api/processes/ai/generate", new { description = text, workspaceId = B.Workspace });
+            Assert.Equal(422, status);
+            Assert.NotNull(body!["errors"]!["description"]);
+        }
+    }
+
+    /// <summary>
+    /// A draft is for whoever may design the process it is for — the one being designed, or one made in the workspace — as a form's is for
+    /// whoever may design forms there: nobody else has the bank's catalog and directory read for them, nor the server's processors kept
+    /// busy, and each draft is audited (its length and whether a model answered, never the words).
+    /// </summary>
+    [DbFact]
+    public async Task Only_whoever_may_design_the_process_has_it_drafted_and_each_draft_is_audited()
+    {
+        app.Reset();
+        const string text = "کارمند درخواست را با شرح درخواست ثبت می‌کند. سپس رئیس شعبه آن را تأیید می‌کند.";
+        var other = await app.Designer();
+        foreach (var (body, refused) in new (object, int)[]
+        {
+            (new { description = text, workspaceId = B.Workspace }, 403),
+            (new { description = text, processId = B.Process }, 404),
+            (new { description = text, workspaceId = other.Workspace, processId = B.Process }, 404),
+            (new { description = text }, 422),
+        })
+            Assert.Equal(refused, (await other.Client.Call(HttpMethod.Post, "/api/processes/ai/generate", body)).Status);
+        Assert.Equal(403, (await (await app.TokenClient(other.User)).Call(HttpMethod.Post, "/api/processes/ai/generate", new { description = text, workspaceId = B.Workspace })).Status);
+        Assert.Equal(0, await app.Db.Scalar<int>("select count(*)::int from core.audit_log where action = 'process.ai_generate' and actor_id = @u", new { u = other.User }));
+
+        var d = await app.Designer(B.Workspace);
+        Assert.Equal(200, (await d.Client.Call(HttpMethod.Post, "/api/processes/ai/generate", new { description = text, workspaceId = B.Workspace })).Status);
+        Assert.Equal(200, (await d.Client.Call(HttpMethod.Post, "/api/processes/ai/generate", new { description = text, processId = B.Process })).Status);
+        Assert.Equal(200, (await (await app.TokenClient(d.User)).Call(HttpMethod.Post, "/api/processes/ai/generate", new { description = text, workspaceId = B.Workspace })).Status);
+        var audited = await app.Db.Query<(string ObjectType, string ObjectId, string Details)>(
+            "select object_type, object_id, details::text from core.audit_log where action = 'process.ai_generate' and actor_id = @u order by id", new { u = d.User });
+        Assert.Equal([("workspace", B.Workspace.ToString()), ("process", B.Process.ToString()), ("workspace", B.Workspace.ToString())], audited.Select(a => (a.ObjectType, a.ObjectId)));
+        Assert.All(audited, a => Assert.Contains($"\"length\": {text.Length}", a.Details));
+        Assert.DoesNotContain(audited, a => a.Details.Contains("رئیس شعبه"));
+    }
+
+    /// <summary>The process being designed is not «a process like this one» in its own draft: it was named as one to look at before making
+    /// another.</summary>
+    [DbFact]
+    public async Task The_process_being_designed_is_not_one_like_itself()
+    {
+        app.Reset();
+        var d = await app.Designer(B.Workspace);
+        const string text = "کارمند درخواست وام قرض‌الحسنه را با مبلغ درخواستی و علت درخواست ثبت می‌کند. رئیس شعبه تأیید می‌کند.";
+        var made = await d.Client.PostJson("/api/processes/ai/generate", new { description = text, workspaceId = B.Workspace });
+        Assert.Contains(made["similar"]!.AsArray(), p => S(p!.AsObject(), "key") == "qarz-loan");
+        Assert.Contains(Texts(made["notes"]), n => n.Contains("فرایندی مانند این هست") && n.Contains("درخواست وام قرض‌الحسنه"));
+        var own = await d.Client.PostJson("/api/processes/ai/generate", new { description = text, workspaceId = B.Workspace, processId = B.Process });
+        Assert.DoesNotContain(own["similar"]!.AsArray(), p => S(p!.AsObject(), "key") == "qarz-loan");
+        Assert.DoesNotContain(Texts(own["notes"]), n => n.Contains("فرایندی مانند این هست"));
     }
 }

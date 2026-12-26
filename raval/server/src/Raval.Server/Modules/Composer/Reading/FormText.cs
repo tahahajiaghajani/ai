@@ -31,8 +31,9 @@ internal static partial class FormText
 
     private sealed class Section(string? title) { public string? Title = title; public List<SaidLabel> Labels = []; }
 
-    /// <summary>«فرم اعلام مفقودی کارت (شماره پرسنلی، تاریخ مفقودی، محل مفقودی)»: the list in parentheses.</summary>
-    [GeneratedRegex(@"^\s*([^()،:\n.]{4,80}?)\s*\(([^()]*(?:،[^()]*){2,})\)\s*\.?\s*$", RegexOptions.None, 1000)] private static partial Regex InParentheses();
+    /// <summary>«فرم اعلام مفقودی کارت (شماره پرسنلی، تاریخ مفقودی، محل مفقودی)»: the list in parentheses. An item holds no «،», so the commas
+    /// split the list one way only: a long list that is not closed, or is followed by more, is not tried in every split of them.</summary>
+    [GeneratedRegex(@"^\s*([^()،:\n.]{4,80}?)\s*\(([^()،]*(?:،[^()،]*){2,})\)\s*\.?\s*$", RegexOptions.None, 1000)] private static partial Regex InParentheses();
 
     public static FormOutline Read(string description)
     {

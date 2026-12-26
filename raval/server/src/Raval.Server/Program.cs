@@ -53,6 +53,12 @@ public static class Program
                     var options = RavalConfig.Load(Cli.Option(rest, "--data-dir"));
                     var profile = HardwareProfile.From(HardwareInfo.Detect(options.DataDir), options);
                     await using var db = new Db(options, profile);
+                    // an upgrade `raval setup` has not finished: its migrations are setup's, after its safety backup
+                    if (await SetupPending.Refusal(options.DataDir, db.Source, CancellationToken.None) is { } refused)
+                    {
+                        Console.Error.WriteLine($"error: {refused}");
+                        return 2;
+                    }
                     var applied = await Migrator.MigrateAsync(db.Source, Console.WriteLine);
                     Console.WriteLine($"{applied.Count} migration(s) applied.");
                     return 0;

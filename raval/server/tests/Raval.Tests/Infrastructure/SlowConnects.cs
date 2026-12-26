@@ -18,6 +18,7 @@ public sealed class SlowConnects : IAsyncDisposable
     private readonly string _host;
     private readonly int _port;
     private readonly Task _accepting;
+    private int _accepted;
 
     public SlowConnects(string connectionString)
     {
@@ -39,6 +40,9 @@ public sealed class SlowConnects : IAsyncDisposable
     /// <summary>How long a connection made from now on waits before it reaches the database.</summary>
     public TimeSpan Delay { get; set; }
 
+    /// <summary>How many connections were made through the proxy so far (held back or passed through).</summary>
+    public int Accepted => Volatile.Read(ref _accepted);
+
     private async Task Accept()
     {
         try
@@ -46,6 +50,7 @@ public sealed class SlowConnects : IAsyncDisposable
             while (true)
             {
                 var client = await _listener.AcceptTcpClientAsync(_stop.Token);
+                Interlocked.Increment(ref _accepted);
                 Track(client);
                 _ = Pass(client, Delay);
             }
