@@ -420,6 +420,83 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
         finally { Hooked.Value = false; }
     }
 
+    private static readonly AsyncLocal<Watched?> Watching = new();
+
+    /// <summary>What a search in this process ran (<see cref="SearchWatched"/>): its statements, Npgsql's activities of its
+    /// flow, and the cancellations thrown in its flow — the database's (57014) and the client's — in the order they came.</summary>
+    private sealed class Watched
+    {
+        public sealed record Ran(string Text, long From, long To, TimeSpan Start, TimeSpan Stop);
+
+        private readonly Stopwatch clock = Stopwatch.StartNew();
+        private long order;
+        private readonly ConcurrentDictionary<Activity, (long Order, TimeSpan At)> open = new();
+        private readonly ConcurrentQueue<Ran> ran = new();
+        private readonly ConcurrentQueue<(long Order, bool ByDatabase)> cancelled = new();
+
+        public void Started(Activity a) => open.TryAdd(a, (Interlocked.Increment(ref order), clock.Elapsed));
+
+        public void Stopped(Activity a)
+        {
+            if (!open.TryRemove(a, out var start)) return;
+            var text = (a.GetTagItem("db.query.text") ?? a.GetTagItem("db.statement"))?.ToString() ?? "";
+            ran.Enqueue(new Ran(text, start.Order, Interlocked.Increment(ref order), start.At, clock.Elapsed));
+        }
+
+        public void Thrown(Exception e)
+        {
+            if (e is Npgsql.PostgresException { SqlState: "57014" } or OperationCanceledException)
+                cancelled.Enqueue((Interlocked.Increment(ref order), e is Npgsql.PostgresException));
+        }
+
+        /// <summary>The statement whose text holds <paramref name="part"/>.</summary>
+        public Ran? Statement(string part) => ran.LastOrDefault(r => r.Text.Contains(part, StringComparison.Ordinal));
+
+        /// <summary>Whether <paramref name="statement"/> was cancelled while it ran: by the database (cut short as it ran
+        /// there), or else at all.</summary>
+        public bool Cancelled(Ran statement, bool byDatabase) =>
+            cancelled.Any(c => c.Order > statement.From && c.Order < statement.To && (c.ByDatabase || !byDatabase));
+
+        public override string ToString() => string.Join(", ", ran.Select(r =>
+            $"{r.Start.TotalMilliseconds:0}–{r.Stop.TotalMilliseconds:0} ms «{string.Join(' ', r.Text.Split((char[]?)null, 6, StringSplitOptions.RemoveEmptyEntries).Take(5))}…»"));
+    }
+
+    /// <summary>A search in this process as <paramref name="who"/> within <paramref name="limits"/>, of as many records as
+    /// it answers, watched (<see cref="Watched"/>); its answer as a client reads it.</summary>
+    private async Task<(JsonNode Result, Watched Ran)> SearchWatched(UserContext who, string q, SearchLimits limits)
+    {
+        var ran = new Watched();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == "Npgsql",
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => Watching.Value == ran ? ActivitySamplingResult.AllData : ActivitySamplingResult.None,
+            ActivityStarted = a =>
+            {
+                if (Watching.Value == ran) ran.Started(a);
+            },
+            ActivityStopped = ran.Stopped,
+        };
+        ActivitySource.AddActivityListener(listener);
+        void Thrown(object? sender, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e)
+        {
+            if (Watching.Value == ran) ran.Thrown(e.Exception);
+        }
+        AppDomain.CurrentDomain.FirstChanceException += Thrown;
+        using var scope = app.Services.CreateScope();
+        Watching.Value = ran;
+        try
+        {
+            var result = await ActivatorUtilities.CreateInstance<SearchService>(scope.ServiceProvider, limits)
+                .Search(who, q, SearchService.MaxLimit, CancellationToken.None);
+            return (JsonNode.Parse(result.ToJsonString())!, ran);
+        }
+        finally
+        {
+            Watching.Value = null;
+            AppDomain.CurrentDomain.FirstChanceException -= Thrown;
+        }
+    }
+
     private static UserContext As(Guid id, string username, bool admin = false) =>
         UserContext.For(new SessionUser(id, username, username, null, admin, true, false, "t"));
 
@@ -763,6 +840,15 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
     /// Before, they were read in the statement that found the records, which the time limit cancelled whole: records whose
     /// grids hold thousands of rows were never answered, however often searched again, though finding them takes
     /// milliseconds.
+    /// <para>
+    /// The group's time is a share of the time the values took in a search with time just before, and a try counts only when
+    /// the database cut that statement short (57014 in the search's own flow while it ran). A busy machine (the suite's
+    /// classes run together) may stall finding the records past the group's time, or the cut may come before the database
+    /// read the values or once it read them all: such a try proves nothing either way, and is made again, the times measured
+    /// afresh and the share widened or narrowed. Before, the time was only widened, while finding the records ran out of
+    /// it, up to half of what the whole search had taken — which the same stall had stretched — so once the stall passed,
+    /// the values were read within it and the test failed on every excerpt answered, though nothing was wrong.
+    /// </para>
     /// </summary>
     [DbFact]
     public async Task TheRecordsFoundAreAnsweredWhenReadingTheirExcerptsRunsOutOfTime()
@@ -789,37 +875,59 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
             where form_id = @form
             """, new { form });
         var who = As(s.AdminId, "sr_admin", admin: true);
-        async Task<(JsonNode Result, TimeSpan Took)> Run(SearchLimits limits)
+        var withTime = new SearchLimits(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
+        void Excerpted(JsonNode result)
         {
-            using var scope = app.Services.CreateScope();
-            var clock = Stopwatch.StartNew();
-            var result = await ActivatorUtilities.CreateInstance<SearchService>(scope.ServiceProvider, limits)
-                .Search(who, "فیروزه‌فام", SearchService.MaxLimit, CancellationToken.None);
-            return (JsonNode.Parse(result.ToJsonString())!, clock.Elapsed);
+            Assert.Equal(ids.Order(), Ids(result, "records").Order());
+            Assert.All(ids, id => Assert.StartsWith("شرح: صورت‌حساب فیروزه‌فام", ExcerptOf(Hit(result, "records", id)!).Text));
         }
-
-        // with time, every record with its excerpt
-        var (whole, took) = await Run(new SearchLimits(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60)));
-        Assert.Equal(ids.Order(), Ids(whole, "records").Order());
-        Assert.All(ids, id => Assert.StartsWith("شرح: صورت‌حساب فیروزه‌فام", ExcerptOf(Hit(whole, "records", id)!).Text));
-        // a group's time that the records are found within, and their values are not read within (they take most of it):
-        // 400 ms, doubled while finding the records alone ran out of it — the group's time also decides who may read what
-        // and opens a connection, which a busy machine (the suite's classes run together) may take longer for — as long as
-        // it stays under half the time the search with its excerpts took
-        var first = TimeSpan.FromMilliseconds(400);
-        JsonNode cut;
-        for (var budget = first; ; budget *= 2)
+        // the statement that reads the excerpts' values (the values of each record found, as the search asks for them)
+        var reading = SearchService.ExcerptValues("r.data", "s.value");
+        // the group's time: a share of the time the values took in the search with time just before — a third at first,
+        // more while finding the records runs out of it, less while the values are read within it
+        var share = 1.0 / 3;
+        const int tries = 8;
+        var tried = new List<string>();
+        for (var attempt = 1; ; attempt++)
         {
-            Assert.True(took > 2 * budget, budget == first
-                ? $"the search with its excerpts took {took.TotalMilliseconds:0} ms: its values are read too fast for this test"
-                : $"finding the records alone ran out of {budget.TotalMilliseconds / 2:0} ms, and the search with its excerpts took {took.TotalMilliseconds:0} ms: the machine is too busy for this test");
-            (cut, _) = await Run(new SearchLimits(TimeSpan.FromSeconds(60), budget));
-            if (!Group(cut, "records")["timedOut"]!.GetValue<bool>()) break;
+            // with time, every record with its excerpt, its values read by a statement of their own
+            var (whole, wholeRan) = await SearchWatched(who, "فیروزه‌فام", withTime);
+            Excerpted(whole);
+            var values = wholeRan.Statement(reading)
+                ?? throw new Xunit.Sdk.XunitException("no statement of their own read the excerpts' values: " + wholeRan);
+            var took = values.Stop - values.Start;
+            var budget = took * share;
+            var (cut, cutRan) = await SearchWatched(who, "فیروزه‌فام", new SearchLimits(TimeSpan.FromSeconds(60), budget));
+            var timedOut = Group(cut, "records")["timedOut"]!.GetValue<bool>();
+            var cutValues = cutRan.Statement(reading);
+            if (cutValues is not null)
+            {
+                // the records were found, and their values asked for: however reading them ended, every record found is answered
+                Assert.False(timedOut, $"the excerpts' values were asked for, and the records found were not answered: {Groups(cut)}");
+                Assert.Equal(ids.Order(), Ids(cut, "records").Order());
+                if (cutRan.Cancelled(cutValues, byDatabase: true))
+                {
+                    // reading the values ran out of the group's time: none with an excerpt
+                    Assert.All(ids, id => Assert.Null(Hit(cut, "records", id)!["excerpt"]));
+                    break;
+                }
+            }
+            // nothing proven either way: finding the records stalled past the group's time, or the cut came before the
+            // database read the values, or once it had read them all — tried again, the share widened or narrowed
+            var tooShort = cutValues is null || cutRan.Cancelled(cutValues, byDatabase: false);
+            tried.Add($"{budget.TotalMilliseconds:0} ms ({share:P0} of {took.TotalMilliseconds:0}): " + (
+                timedOut ? "finding the records ran out of it"
+                : cutValues is null ? "it ran out before the values were asked for"
+                : tooShort ? "it ran out as the values were asked for, before the database read them"
+                : $"the values were read whole in {(cutValues.Stop - cutValues.Start).TotalMilliseconds:0} ms, "
+                  + $"{Group(cut, "records")["items"]!.AsArray().Count(i => i!["excerpt"] is not null)} excerpts answered"));
+            share = tooShort ? Math.Min(share * 1.5, 0.75) : Math.Max(share / 2, 1.0 / 24);
+            Assert.True(attempt < tries, $"in none of {tries} tries did the group's time cut short reading the excerpts' "
+                + $"values of the records found — {string.Join("; ", tried)}: the machine is too busy for this test, or the "
+                + "values are no longer read within the group's time");
         }
-        Assert.Equal(ids.Order(), Ids(cut, "records").Order());
-        Assert.All(ids, id => Assert.Null(Hit(cut, "records", id)!["excerpt"]));
-        // the connection the cut statement ran on is whole again
-        Assert.Equal(ids.Order(), Ids(await Search(s.Admin, "فیروزه‌فام", SearchService.MaxLimit), "records").Order());
+        // the connection the cut statement ran on is whole again: searched with time, every record with its excerpt
+        Excerpted((await SearchWatched(who, "فیروزه‌فام", withTime)).Result);
     }
 
     /// <summary>
