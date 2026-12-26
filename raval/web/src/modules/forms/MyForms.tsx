@@ -191,11 +191,12 @@ const slug = (s: string) =>
   s.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
 
 /** New form: blank, or generated from a Persian description with the organisation's own fields. When it already has a form
- * like the one described, that form is shown first: a second one is made only when the person says so. */
+ * like the one described, that form is shown first: a second one is made only when the person says so — and so is a form the agent
+ * has more than one thing to say of (what of the description is not in it, fields a model added …): one line is told as it is made. */
 export function NewFormModal({ open, onClose, workspaceId, onCreated }: { open: boolean; onClose: () => void; workspaceId: string; onCreated: (id: string) => void }) {
   const [form] = Form.useForm();
   const [saving, setSaving] = useState(false);
-  /** Generated and waiting for the person's word, as there is a form like it (of the description it was made from). */
+  /** Generated and waiting for the person's word, as there is a form like it or more than one warning (of the description it was made from). */
   const [pending, setPending] = useState<{ of: string; gen: GeneratedForm } | null>(null);
   const start: "blank" | "ai" = Form.useWatch("start", form) ?? "blank";
   const submit = async (v: any) => {
@@ -206,13 +207,14 @@ export function NewFormModal({ open, onClose, workspaceId, onCreated }: { open: 
       if (v.start === "ai") {
         const confirmed = pending?.of === v.description ? pending!.gen : null;
         const gen = confirmed ?? (await api.post<GeneratedForm>("/forms/ai/generate", { workspaceId, description: v.description }));
-        if (!confirmed && (gen.similar ?? []).length > 0) {
+        if (!confirmed && ((gen.similar ?? []).length > 0 || gen.warnings.length > 1)) {
           setPending({ of: v.description, gen });
           return;
         }
         schema = gen.schema;
         title = title || gen.title;
-        if (gen.warnings.length > 0) message.warning(gen.warnings[0]);
+        // (what the person read in the window is not told again)
+        if (!confirmed) gen.warnings.forEach((w) => message.warning(w));
       }
       const r = await api.post<{ id: string }>("/forms", { workspaceId, key: v.key, title, description: v.start === "ai" ? undefined : v.description, kind: v.kind, schema });
       form.resetFields();

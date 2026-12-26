@@ -586,7 +586,7 @@ fields. When that is everything the text says, no model is asked. Otherwise the
 model answers an outline (its prompt has the names of known fields, forms and lists), and `Complete` puts everything the person listed into it, in
 their words; what the model added is told. Then `IPlanCompiler.Form` makes the fields as §3.1 makes them. The answer:
 `{ title, schema, source: "ai" | "rules", warnings, reused: [label], similar: [{ id, key, title, shared }] }`. The new-form window shows a form like it
-before a second one is made.
+before a second one is made, and every warning before the form is made when there is more than one (one is told as it is made).
 
 **The process agent.** The description is read as §2.1 reads it; a model is asked once, only when the rules are not sure, its plan held to the text and
 taken only when it fits better. The plan is compiled with `CompileOptions.ProcessOnly`: people, groups, roles and units are found as §3.3 says, a form
