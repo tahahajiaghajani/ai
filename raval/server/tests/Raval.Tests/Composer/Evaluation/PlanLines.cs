@@ -19,7 +19,9 @@ internal static class PlanLines
         return lines;
     }
 
-    private static string More(SaidLabel l) => (l.Person ? " (شخص)" : "") + (l.Min is null && l.Max is null ? "" : string.Create(System.Globalization.CultureInfo.InvariantCulture, $" <{l.Min}..{l.Max}>")) + (l.Formula is { } f ? " = " + f : "") + (l.Check is { } held ? " " + held : "");
+    private static string More(SaidLabel l) => (l.Person ? " (شخص)" : "") + (l.Min is null && l.Max is null ? "" : string.Create(System.Globalization.CultureInfo.InvariantCulture, $" <{l.Min}..{l.Max}>")) + (l.Formula is { } f ? " = " + f : "") + (l.Check is { } held ? " " + held : "")
+        // (a table: what each of its rows holds)
+        + (l.Columns is { Count: > 0 } columns ? " (" + string.Join(" | ", columns.Select(c => c.Label + More(c) + (c.Options.Count > 0 ? "[" + string.Join("/", c.Options) + "]" : "") + (c.Optional ? "?" : ""))) + ")" : "");
 
     private static IEnumerable<string> Of(IEnumerable<PlanStep> steps, Dictionary<string, string> people, string indent = "")
     {

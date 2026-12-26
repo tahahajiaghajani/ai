@@ -140,6 +140,8 @@ Commit runs in the person's own request.
      in one paragraph («در مرحله اول … در مرحله دوم …»); choices said in words («ارز گواهی که یکی از یورو، دلار یا پوند است») and what is said of
      information after its name («توضیحات که اختیاری است»، «فوریت با گزینه‌های عادی و فوری»، «درصد پیشرفت را از ۰ تا ۱۰۰ ثبت می‌کند») stand in brackets
      beside it.
+   - `TableText`: the ways a table is said («جدولی شامل نام کالا، تعداد و قیمت»، «برای هر قلم نام، تعداد و قیمت را وارد می‌کند»، «فهرست کالاها را با نام، تعداد و قیمت هر
+     کدام ثبت می‌کند») become its name with what each row holds in brackets («اقلام (نام کالا، تعداد، قیمت)»).
    - `WriterText`: what a writer says of themselves («من رئیس شعبه هستم»، «خودم تأیید می‌کنم»، «مدیرم») is said of whoever they are — the role the text
      gives them, whoever starts when they do the first thing, else «من»: a person the directory knows by whose description it is, their name in no
      plan and no prompt. Texts in speech are `SpokenText`'s.
@@ -147,7 +149,8 @@ Commit runs in the person's own request.
      را پرداخت کند» → «رئیس شعبه تأیید می‌کند. سپس …»). A table of `WayPattern`s, one for descriptions and one for later instructions; what a plain
      form cannot hold (a stand-in, a rule of the form) becomes a note.
    - `ChoiceText`: what becomes of each choice of something entered, case by case («برای رتبه A و B رئیس شعبه تأیید می‌کند. رتبه C به کمیته برود. رتبه D رد
-     می‌شود.»), becomes a sentence with its condition for each.
+     می‌شود.»), becomes a sentence with its condition for each — also where the verb, or what they do then, is said once for all of them («درخواست‌های فنی به مدیر
+     فناوری اطلاعات، مالی به مدیر مالی و اداری به مدیر منابع انسانی ارجاع می‌شود تا نظر بدهند»، «بسته به نوع خرابی: سخت‌افزاری به تکنسین، شبکه به کارشناس شبکه»).
    - `LadderText`: whose approval how much needs («تا ۵۰ میلیون … رئیس شعبه، تا ۲۰۰ میلیون … مدیر مالی و بالاتر از آن …»), in one
      sentence or as a list, becomes one whole sentence per rung. Lengths of time are compared in days.
    - `SpokenText`: a wish in speech («می‌خوام خودم بنویسم …، بعد مدیرم تأیید کنه»).
@@ -164,18 +167,26 @@ Commit runs in the person's own request.
    - What is said of information beside its name is its **settings** (`FieldRule`): how it is entered, whether it must be, from where to where (money in
      rials), how long a text, its choices or its list, what it is counted in, what stands there at first — in brackets («تعداد (عدد، حداقل ۱)»)، after the
      name, or in a sentence of its own that is no work of anybody («همهٔ فیلدها به جز توضیحات اجباری‌اند»، «مدت نباید بیشتر از ۱۲ باشد»). It may be held to other
-     information («تعداد تحویل‌شده نباید از تعداد درخواستی بیشتر باشد»، «تاریخ پایان نباید قبل از تاریخ شروع باشد»: `PlanField.Check`). «… را ثبت می‌کند، حداکثر تا
-     ۲ روز» is a deadline.
+     information («تعداد تحویل‌شده نباید از تعداد درخواستی بیشتر باشد»، «تاریخ پایان نباید قبل از تاریخ شروع باشد»: `PlanField.Check`), to a total that is worked out
+     («نباید از جمع هزینه‌ها بیشتر باشد»), and a date to the day it is entered («از امروز به بعد»، «نباید در گذشته باشد»: `>= [امروز]`); what the form does not have is told.
+     «… را ثبت می‌کند، حداکثر تا ۲ روز» is a deadline, «مدت (حداکثر ۱۲ ماه)» in brackets beside a name is how much may be written.
+   - Several things with what is told of each («جدول هزینه‌ها (تاریخ، شرح، مبلغ)»، «ضامن‌ها (نام، کد ملی، شغل)») are a **table** (`SaidLabel.Columns`, type `grid`): most of
+     what the brackets hold is information, not kinds of the thing («کالاها (خوراکی، پوشاک)» are choices). Its columns have settings as fields do.
    - What is **worked out** (`WorkedOut.Apply`) is read by nobody's hand: said to be, a total named beside its parts («هزینه بلیت، هزینه هتل و جمع کل»), or one
      only a condition names («اگر مجموع امتیاز بالای ۷۰ باشد»). It stands where the last of its parts is entered (`PlanField.Formula`); a total whoever comes
      later enters is theirs. Without a name for its parts it is guessed from its own («تعداد روز» of two dates, «مبلغ کل» of how many and the price of one,
      a total or an average of what shares its words); what cannot be is told and entered. An amount somebody speaks of without a name is not such a share.
      Days only a condition compares («اگر بیشتر از ده روز بود») are counted from the first and the last day where both are entered, and nobody is asked for
-     them (`WorkedOut.OfDates`).
+     them (`WorkedOut.OfDates`); so too by how much something rises («اگر افزایش اجاره بیش از ۲۵ درصد باشد») from what it is and what is asked for (`OfChange`).
+     A total of what a table holds («جمع کل هزینه‌ها»، «اگر جمع قیمت قطعات از … بیشتر شد») adds up its column of money; where a row holds how many and the price of one,
+     what each row comes to is a column of its own that is worked out («مبلغ ردیف»), and the total adds up those.
    - Two things joined in one condition are read each by its own words («اگر نوع مرخصی بدون حقوق باشد یا مدت آن بیشتر از ده روز باشد»: `ConditionReader.Halves`);
      what one of them says that nobody enters («… یا موضوع محرمانه باشد») is asked.
    - What whoever starts chooses («کارمند محصول را انتخاب می‌کند») is information of the form, unless it is written down by its name beside it.
-   - «هر کدام که بررسی کرد نتیجه را می‌نویسد» after two ways of a decision: it is written down in both.
+   - «هر کدام که بررسی کرد نتیجه را می‌نویسد»، «هر کدام باید ظرف ۴ ساعت مشکل را برطرف کنند و …» after the ways of a decision: it is of every one of them — the work, its
+     deadline and what is written down.
+   - An opinion that decides («رئیس شعبه نظر می‌دهد. اگر مخالف بود پرونده بسته می‌شود») is an approval.
+   - «برگردد به همان نفر» goes back to whoever did the work before the approval; «این کار نباید بیشتر از یک روز طول بکشد وگرنه به … اطلاع بده» is a deadline and what comes past it.
    - A form that is told by itself («فرم شروع این فیلدها را داشته باشد: …») is what whoever starts enters, or the step before it, or the stage it names.
    - A case about another employee: «مدیر مستقیم کارمند» is the manager of whoever is chosen in the case, not of whoever started it (`PlanActor.Of`, §3.3);
      «رئیس همان شعبه» heads the unit chosen there.
@@ -263,9 +274,15 @@ in another.
     becomes the field's `calc`, read-only wherever it is shown: nobody enters it, it is known where the last of its parts is entered (§3.2) and
     conditions read it like any number. A percentage counts as a hundredth, nothing is divided by nothing, a quotient is rounded, and what is worked out
     from a sensitive number is sensitive. A formula that names what the form does not have, or itself, is a warning, and the field is entered.
-  - `Check` («<= [تعداد درخواستی]») becomes `validation.expr` with its Persian message. Of two dates that begin and end one thing («تاریخ شروع مرخصی»،
-    «تاریخ پایان مرخصی») the end may not be before the beginning, said or not.
-  - A model that writes the forms anew keeps the settings the text says (`PlanParser.KeepSettings`), over the labels it used.
+  - `Check` («<= [تعداد درخواستی]») becomes `validation.expr` with its Persian message; «>= [امروز]» compares a date with `today()` (whoever enters it is asked: a later
+    step shows it read-only, and what is read-only is not checked again). Of two dates that begin and end one thing («تاریخ شروع مرخصی»، «تاریخ پایان مرخصی») the end may
+    not be before the beginning, said or not.
+  - A field with `Columns` is the form builder's repeating table (`grid`). Each column is made as a field is: the organisation's own where it has one by that name, else by its
+    label, with its settings; its key is none of the form's, so a row's formula reads its own row. A column's `Formula` is over the others of the row («[تعداد] * [قیمت واحد]»); the
+    form's formulas name all of a column together, «[اقلام › مبلغ ردیف]», which is their sum (`sumOf`). A required table has a row at least, its columns of money are added up
+    under it (not the price of one), and it is as sensitive as any of its columns. No condition compares a table: its total is a number of the form.
+  - A model that writes the forms anew keeps the settings the text says (`PlanParser.KeepSettings`), over the labels it used, and the text's tables: what it wrote as a line is a
+    table again, one it left out is put back, and the columns it asked for one by one beside it go.
 - **Lookups.** A `lookup` field is made only when the plan names a list (`Lookup`) that matches exactly one published
   list in the snapshot. Otherwise the field is a `select` with the plan's options, and the preview gets an info note.
 - **Required.** `required: true` at the form level only for fields the initiator enters at the start. Fields entered
@@ -435,7 +452,7 @@ Conditions are one level deep (`all`/`any` hold plain conditions).
         "options": ["…"], "help": "…", "step": "start|s2", "existing": "<known field label>", "lookup": "<list title>",
         "min": 0, "max": 0 } ] } ] } ] }
 ```
-A field may also carry `minLength`, `maxLength`, `default`, `formula` and `check` (§3.1): they are read when they are there, and shown to a model that
+A field may also carry `minLength`, `maxLength`, `default`, `formula`, `check` and `columns` (a table's, §3.1): they are read when they are there, and shown to a model that
 revises or repairs the forms.
 
 ### 4.3 review
@@ -601,6 +618,9 @@ what and by when, totals —, which is how the composer is meant to be used: 58,
 last two of them fourteen of twenty texts had a mistake; in nine of those the reading itself said what it was not sure of, in five it did not (a condition of two parts
 of which one was lost, an end that was not seen, a way of a decision without its condition).
 
+A seventh round, of eight dictated texts, was read 67 of a hundred steps right at first. What it found was general more than new: a case sent to somebody by its kind in one
+sentence was read as steps one after another, brackets with a length of time beside a field lost the fields before it, and the columns of a table became the choices of a list.
+
 Then twenty-seven short texts, each one decision told in a way made to be hard — what is there and what is not, a fault that sends the case back and the case without one,
 both at once, a vote and how many it takes, a deadline of each priority, whom an approval is not needed of —, were read only to find what is sure and wrong: eleven were right
 at first. All of them are cases of `rules.txt` now.
@@ -613,7 +633,8 @@ grammars; `RAVAL_COMPOSER_PLAYED` says how many of each.
 
 **Rules.** `readings/rules.txt` holds a small case for every wording a rule was made for (`ReadingRuleTests`): the text, `>>` later instructions, and the
 plan in lines (`PlanLines`): `task role … {fields} if [condition] due P1D reject previous`, `label (شخص)` for a field that picks a person,
-`label <min..max>` for limits, `label = [a] * [b]` for what is worked out, `label <= [other]` for what it is held to, `= doubted` and `= noted` where the reading says so.
+`label <min..max>` for limits, `label = [a] * [b]` for what is worked out, `label <= [other]` for what it is held to, `label (a | b)` for a table and its columns, `= doubted` and
+`= noted` where the reading says so.
 
 **Fields.** `readings/fields.txt` holds a sentence and the fields its step gets with their kinds (`FieldReadingTests`): from the words of the label, from
 what is said beside it (choices, limits, a unit, lengths, a first value, a formula), and from the verb. `readings/forms.txt` holds descriptions of one form as the

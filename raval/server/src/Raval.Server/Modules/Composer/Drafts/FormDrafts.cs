@@ -50,7 +50,7 @@ public sealed class FormDrafts(IComposerCatalog catalog, IPlanCompiler compiler,
                     Type = said.Options is { Count: > 0 } || said.List is not null || said.Type != "text" ? said.Type : field.Type,
                     Options = said.Options is { Count: > 0 } ? said.Options : field.Options,
                     Min = said.Min ?? field.Min, Max = said.Max ?? field.Max, MinLength = said.MinLength ?? field.MinLength, MaxLength = said.MaxLength ?? field.MaxLength, Default = said.Default ?? field.Default,
-                    Formula = said.Formula ?? field.Formula, Check = said.Check ?? field.Check,
+                    Formula = said.Formula ?? field.Formula, Check = said.Check ?? field.Check, Columns = said.Columns,
                 };
                 known.Add(said.Label);
             }
@@ -87,6 +87,7 @@ public sealed class FormDrafts(IComposerCatalog catalog, IPlanCompiler compiler,
         {
             Label = f.Label, Type = f.List is not null ? "lookup" : f.Type, Key = f.Key, Required = f.Required, Options = [.. f.Options ?? []], Help = f.Help, Lookup = f.List, Step = "start",
             Min = f.Min, Max = f.Max, MinLength = f.MinLength, MaxLength = f.MaxLength, Default = f.Default, Formula = f.Formula, Check = f.Check,
+            Columns = [.. (f.Columns ?? []).Select(Of)],
         };
     }
 }

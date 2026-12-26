@@ -101,6 +101,9 @@ internal sealed class FormInfo
 }
 
 /// <summary>A field of a composed form and who enters it.</summary>
+/// <summary>A column of a table: what the plan calls it, and its field.</summary>
+internal sealed record TableColumn(string Label, string Key, string Type, bool Sensitive);
+
 internal sealed class FieldInfo
 {
     public required FormInfo Form { get; init; }
@@ -112,6 +115,8 @@ internal sealed class FieldInfo
     public bool Required { get; set; }
     public bool Sensitive { get; set; }
     public List<(string Value, string Label)> Options { get; set; } = [];
+    /// <summary>grid: its columns, for the formulas that add one up.</summary>
+    public List<TableColumn> Columns { get; } = [];
     /// <summary>The schema node of a field of a new form.</summary>
     public JsonObject? Definition { get; set; }
     public string? ReusedFromForm { get; set; }

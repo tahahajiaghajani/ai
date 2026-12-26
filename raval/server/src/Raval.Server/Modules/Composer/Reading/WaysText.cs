@@ -549,6 +549,10 @@ internal sealed partial class WaysText : IWayWords
         public string Label(string option) => text._options.FirstOrDefault(o => o.Words.Length == Words(option).Count() && o.Words.Zip(Words(option)).All(x => OfKind(x.First, x.Second))).Label ?? "";
         public string Option(string option) => text._options.FirstOrDefault(o => o.Words.Length == Words(option).Count() && o.Words.Zip(Words(option)).All(x => OfKind(x.First, x.Second))).Option ?? this[option];
 
+        /// <summary>The sentence goes on with another choice of the same information («درخواست فنی به … ارجاع می‌شود، درخواست مالی به …»): its cases are read together (<see cref="ChoiceText"/>).</summary>
+        public bool OtherCase(string option) => Label(option) is { Length: > 0 } label && Option(option) is var said && Part(option, out var at) && Enumerable.Range(at.To, Math.Max(0, text.SentenceEnd(from) - at.To)).Any(i => !text._text.Tokens[i].InParens
+            && text._options.Any(o => o.Label == label && o.Option != said && i + o.Words.Length <= text.SentenceEnd(from) && Enumerable.Range(0, o.Words.Length).All(k => OfKind(o.Words[k], text.Word(i + k)))));
+
         public string Whole => text._text.Raw(from, to - 1);
 
         /// <summary>The channel the match names («پیامک»، «ایمیل»).</summary>
@@ -971,6 +975,12 @@ internal sealed partial class WaysText : IWayWords
         On("^ {w} {who}? حداکثر/نهایتا? ظرف/طی/تا {dur} {v$}", m => m.Holds("v", "شود", "بشود", "گیرد", "بگیرد", "پذیرد", "باشد") && m.Words("v").Count() <= 4 && Whose(m, "w", "who") is { } a ? $"{a} {m["dur"]} وقت دارد" : null),
         // («مهلت تأیید …» of several approvals is read by itself)
         On("^ مهلت {w} {dur} <is>", m => !Lexicon.Approve.Contains(m.Word("w")) && m.Doer("w") is { } who ? $"{who} {m["dur"]} وقت دارد" : null),
+        // «این کار نباید بیشتر از یک روز طول بکشد وگرنه به مدیر فناوری اطلاعات اطلاع بده»: the deadline of what was just said, and what comes past it
+        On("^ این/ان کار/مرحله/اقدام/بررسی/قسمت/مورد? {x}? نباید {y}? <over> {dur} {z}? ،? و? <else> {to$}", m => m.Words("x").Count() <= 4 && m.Words("z").Count() <= 4 && PastDue(m) is { } then ? $"این کار نباید بیشتر از {m["dur"]} طول بکشد. اگر تا {m["dur"]} انجام نشد {then}" : null),
+        On("^ این/ان کار/مرحله/اقدام/بررسی/قسمت/مورد? {x}? باید {y}? ظرف/طی/حداکثر_تا/حداکثر/تا/در {dur} {z}? ،? و? <else> {to$}", m => m.Words("x").Count() <= 4 && m.Words("z").Count() <= 4 && PastDue(m) is { } then ? $"این کار باید ظرف {m["dur"]} انجام شود. اگر تا {m["dur"]} انجام نشد {then}" : null),
+        On("^ {who} باید? ظرف/طی/حداکثر_تا/حداکثر/تا {dur} {x} ،? و? <else> {to$}", m => m.Words("x").ToList() is { Count: >= 2 } x && (Lexicon.Finite.Contains(x[^1]) || Lexicon.JoinedVerb(x[^1])) && PastDue(m) is { } then ? $"{m["who"]} ظرف {m["dur"]} {m["x"]}. اگر تا {m["dur"]} انجام نشد {then}" : null),
+        // «اگر تا دو روز انجام نشد کار به مدیر فناوری اطلاعات می‌رود»
+        On("^ <if> تا/ظرف/طی {dur} {x}? انجام/تایید/پاسخ/اقدام/جواب {y}? نشد/نکرد/نداد/نشود/نکند/ندهد/نشده_بود ،? {to$}", m => m.Words("x").Count() <= 3 && m.Words("y").Count() <= 2 && m.Word("to") is "کار" or "پرونده" or "درخواست" or "موضوع" && PastDue(m) is { } then ? $"اگر تا {m["dur"]} انجام نشد {then}" : null),
         On("^ {who} ظرف/طی/حداکثر_تا/حداکثر {dur} {x}? {w} <do> <else> {to$}", m => m.Holds("to", "اطلاع", "خبر", "یاداوری", "ارجاع", "هشدار") ? $"{m["who"]} ظرف {m["dur"]} {m["x"]} {m["w"]} می‌کند. اگر مهلت گذشت {m["to"]}" : null),
         On("^ <if> {who} ظرف/طی/تا {dur} {x}? {w} <didnt> {who2} {x2}? {w2} <do>", m => (m.Does("who", "w") ? $"{m["who"]} {m["dur"]} وقت دارد. " : $"{m["who"]} ظرف {m["dur"]} {m["x"]} {m["w"]} می‌کند. ") + $"اگر مهلت گذشت به {m["who2"]} ارجاع می‌شود."),
         On("^ هیچ مرحله/مرحله_ای/مرحله_ی/کاری/گامی/گام {x}? نباید <over> {dur} {rest$}", m => $"هر مرحله حداکثر {m["dur"]} مهلت دارد."),

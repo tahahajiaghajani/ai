@@ -412,6 +412,24 @@ public class ReadingPipelineTests(ComposerTestApp app) : IClassFixture<ComposerT
         Assert.Equal(label.Contains("روز") ? null : "خودکار حساب می‌شود، به روز", field.Help);
     }
 
+    /// <summary>«اگر افزایش اجاره بیش از ۲۵ درصد باشد» where what it is and what is asked for are entered: by how much is worked out.</summary>
+    [Theory]
+    [InlineData("اجاره فعلی و اجاره پیشنهادی مالک", "افزایش اجاره بیش از ۲۵ درصد", "درصد افزایش اجاره", "([اجاره پیشنهادی مالک] - [اجاره فعلی]) / [اجاره فعلی] * 100")]
+    [InlineData("قیمت قبلی و قیمت جدید", "کاهش قیمت بیش از ۱۰ درصد", "درصد کاهش قیمت", "([قیمت قبلی] - [قیمت جدید]) / [قیمت قبلی] * 100")]
+    [InlineData("سقف فعلی و سقف درخواستی", "سقف بیش از ۲۰ درصد افزایش داشته", "درصد افزایش سقف", "([سقف درخواستی] - [سقف فعلی]) / [سقف فعلی] * 100")]
+    [InlineData("قیمت قبلی و قیمت جدید", "قیمت جدید بیش از ۱۰ درصد گران‌تر شده", "درصد افزایش قیمت جدید", "([قیمت جدید] - [قیمت قبلی]) / [قیمت قبلی] * 100")]
+    [InlineData("اجاره فعلی و نام مالک", "افزایش اجاره بیش از ۲۵ درصد", "درصد افزایش اجاره", null)]
+    public async Task By_how_much_a_number_rises_is_worked_out_where_a_condition_compares_it(string entered, string when, string label, string? formula)
+    {
+        var reader = new ComposerReader(new Two(), NullLogger<ComposerReader>.Instance);
+        var read = await reader.Read(ComposerTestApp.Ctx(Guid.NewGuid(), "someone"), $"کارمند درخواست را با {entered} ثبت می‌کند. رئیس شعبه تأیید می‌کند. اگر {when} باشد مدیر مالی هم تأیید می‌کند.", [], null, null, new CatalogSnapshot());
+        Assert.NotNull(read);
+        Assert.Equal(label, read.Plan.Steps[1].OnlyIf!.Field);
+        Assert.Equal(formula, PlanParser.FindField(read.Plan, label)?.Formula);
+        Assert.Equal(formula is not null, read.Notes.Any(n => n.Contains($"«{label}» در شرح مقایسه می‌شود", StringComparison.Ordinal)));
+        Assert.Equal(formula is null, read.Notes.Any(n => n.Contains($"شرح نمی‌گوید چه کسی «{label}» را وارد می‌کند", StringComparison.Ordinal)));
+    }
+
     [Fact]
     public async Task A_text_the_rules_stumble_over_is_one_they_do_not_read()
     {

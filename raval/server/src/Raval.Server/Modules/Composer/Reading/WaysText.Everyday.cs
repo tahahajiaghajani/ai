@@ -45,7 +45,7 @@ internal sealed partial class WaysText
         // «هر زمان پرداخت کرد پرونده بسته می‌شود»: no rule of the engine watches for that
         On("^ هر_زمان/هر_وقت/هرگاه/هر_موقع/در_هر_زمان که? {x} ،? پرونده/درخواست/کار/فرایند بسته/مختومه/متوقف/تمام می? شود/میشود/بشود/شد/میشه/بشه $", m => m.Early ? null : Watched(m)),
         // «حوادث بحرانی بلافاصله به مدیرعامل اطلاع داده می‌شود»: only those
-        On("^ {things} {opt} ،? {rest$}", m => m.Words("things").Count() <= 2 && m.Label("opt").Length > 0 && (m.Holds("rest", "اطلاع", "خبر", "پیامک", "ایمیل", "گزارش", "ارجاع", "ارسال", "فرستاده") && !m.Holds("rest", "و") || m.Holds("rest", "فروخته", "گذاشته", "معدوم", "امحا", "منتقل", "واگذار", "بایگانی", "رد", "حذف", "برگزار") && m.Before.Length == 0) && !m.Holds("rest", "را", "رو", "اگر") ? $"اگر {m.Label("opt")} {m.Option("opt")} باشد، {m["rest"]}" : null),
+        On("^ {things} {opt} ،? {rest$}", m => m.Words("things").Count() <= 2 && m.Label("opt").Length > 0 && (m.Holds("rest", "اطلاع", "خبر", "پیامک", "ایمیل", "گزارش", "ارجاع", "ارسال", "فرستاده") && !m.Holds("rest", "و") || m.Holds("rest", "فروخته", "گذاشته", "معدوم", "امحا", "منتقل", "واگذار", "بایگانی", "رد", "حذف", "برگزار") && m.Before.Length == 0) && !m.Holds("rest", "را", "رو", "اگر") && !m.OtherCase("opt") ? $"اگر {m.Label("opt")} {m.Option("opt")} باشد، {m["rest"]}" : null),
         // «نقلیه ماشین و راننده تعیین می‌کند»: what is settled, without «را»
         On("^ {who} {x} تعیین/مشخص/معرفی می_کند/میکند/کند/بکند/می_کنه/میکنه/کنه/بکنه/می_کنند/میکنند/کنند", m => m.Words("x").Count() is >= 1 and <= 4 && !m.Holds("x", "را", "رو", "به", "از", "در", "با", "که", "برای", "توسط", "یک", "تکلیف", "هم", "باید", "ظرف", "تا") && m.Words("x").All(w => w == "و" || Lexicon.Goods.Contains(w) || Lexicon.Calling(w) || Lexicon.Data.Contains(w) || Lexicon.Things.Contains(w) || w is "ماشین" or "راننده" or "سالن" or "اتاق") ? $"{m["who"]} {m["x"]} را تعیین می‌کند" : null),
         // «نتیجه پیامک شود»: to whoever asked
@@ -433,7 +433,7 @@ internal sealed partial class WaysText
         On("^ برای/در {things} {opt} ،? {who} هم/نیز? {rest$}", m => Kind(m)),
         On("^ در/برای حالت/مورد/موارد/شرایط {opt} ،? {who} هم/نیز? {rest$}", m => Kind(m)),
         // «خرابی سخت‌افزاری به مسئول تدارکات می‌رود تا …» where «نوع خرابی» was asked
-        On("^ {x} {opt} به {who} {rest$}", m => m.Words("x").Count() <= 2 && m.Label("opt") is { Length: > 0 } of && m.Words("x").All(w => ComposerText.Words(of).Select(Lexicon.Read).Any(l => ProcessText.SameWord(l, w))) && !m.Holds("rest", "بقیه", "برای") ? $"اگر {of} {m.Option("opt")} باشد به {m["who"]} {m["rest"]}" : null),
+        On("^ {x} {opt} به {who} {rest$}", m => m.Words("x").Count() <= 2 && m.Label("opt") is { Length: > 0 } of && m.Words("x").All(w => ComposerText.Words(of).Select(Lexicon.Read).Any(l => ProcessText.SameWord(l, w))) && !m.Holds("rest", "بقیه", "برای") && !m.OtherCase("opt") ? $"اگر {of} {m.Option("opt")} باشد به {m["who"]} {m["rest"]}" : null),
         // «رتبه الف: رئیس شعبه تأیید کند» where «رتبه (الف، ب، ج)» was entered
         On("^ {x} {opt} ، {rest$}", m => m.Words("x").Count() <= 3 && m.Label("opt") is { Length: > 0 } of && m.Whole.Split(m["rest"])[0].Contains(':') && m.Words("x").All(w => w is "حالت" or "نوع" or "مورد" or "برای" or "در" || ComposerText.Words(of).Select(Lexicon.Read).Any(l => ProcessText.SameWord(l, w))) ? Case(m, of) : null),
         On("^ {opt} ، {rest$}", m => m.Label("opt") is { Length: > 0 } of && m.Whole.Split(m["rest"])[0].Contains(':') ? Case(m, of) : null),

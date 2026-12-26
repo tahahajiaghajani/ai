@@ -136,6 +136,34 @@ public class MadeProcessTests(BankTestApp app, ITestOutputHelper output) : IClas
         Assert.Equal([finance], await Run("بدون حقوق", "2026-03-20"));
     }
 
+    /// <summary>A table of the form: whoever asks fills its rows, the form works out what each comes to and what all of them do, and that decides where the case goes.</summary>
+    [DbFact]
+    public async Task The_total_of_a_table_whoever_asks_fills_decides_where_a_case_goes()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "کارمند موضوع و اقلام (نام کالا، تعداد، قیمت واحد) را ثبت می‌کند. جمع کل خودکار حساب شود. مدیر مستقیم او تأیید می‌کند. اگر جمع کل بیشتر از ۵۰ میلیون ریال بود مدیر مالی هم تأیید می‌کند.");
+        async Task<(List<Guid> By, JsonObject Data)> Run(params (int Many, int Price)[] rows)
+        {
+            var id = await p.Start(starter, f =>
+            {
+                if (f.Label != "اقلام") return (false, null);
+                string Key(string label) => f.Components!.Single(c => c.Label == label).Key;
+                return (true, new JsonArray([.. rows.Select(r => (JsonNode)new JsonObject { [Key("نام کالا")] = "کاغذ", [Key("تعداد")] = r.Many, [Key("قیمت واحد")] = r.Price })]));
+            });
+            var done = await p.Play(id);
+            Assert.Equal("completed", await p.Status(id));
+            var data = JsonNode.Parse((await app.Db.Scalar<string?>("select data::text from forms.records where id = (select record_id from bpm.instances where id = @id)", new { id }))!)!.AsObject();
+            return ([.. done.Skip(1).Select(d => d.By)], data);
+        }
+        var finance = app.Bank.People["حسین موسوی"];
+        var (small, kept) = await Run((2, 10_000_000), (3, 10_000_000));
+        Assert.Empty(small);
+        // (the record keeps what was worked out: 20 and 30 million, 50 in all)
+        Assert.Contains(kept, x => x.Value is JsonValue v && v.TryGetValue<double>(out var all) && all == 50_000_000);
+        Assert.Equal([20_000_000d, 30_000_000d], kept.Select(x => x.Value).OfType<JsonArray>().Single().Select(r => r!.AsObject().Select(c => c.Value).OfType<JsonValue>().Select(v => v.TryGetValue<double>(out var n) ? n : 0).Max()));
+        Assert.Equal([finance], (await Run((2, 10_000_000), (3, 10_000_001))).By);
+    }
+
     public static IEnumerable<object[]> Names() => Scenario.All().Select(s => new object[] { s.Name });
 
     /// <summary>Every process of the scenarios, made without a model, is played every way its plan can go (<see cref="MadeProcess.Compare"/>): each side of

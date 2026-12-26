@@ -344,6 +344,7 @@ internal sealed partial class CompileRun
         if (type.Length == 0) type = "text";
         var options = (pf.Options ?? []).Select(PersianText.Clean).Where(o => o.Length > 0).Distinct().ToList();
         var help = PersianText.Clean(pf.Help);
+        if (type == "grid" || pf.Columns.Count > 0) return BuildTable(form, pf, label, help);
         if (type == "lookup" || !string.IsNullOrWhiteSpace(pf.Lookup)) return BuildLookup(form, pf, label, options, help);
         if (!FormAi.GenTypes.Contains(type))
         {
@@ -377,6 +378,88 @@ internal sealed partial class CompileRun
         DistinctOptionValues(built);
         Settings(built, pf, label, form);
         return NewField(form, pf, built, label);
+    }
+
+    /// <summary>
+    /// A table (the form's «grid»): each of its columns is made as a field of the form is — of the organisation's own where it has one —, keyed apart from the form's
+    /// fields, so that a row's formula reads its own row. What is worked out of a row is read-only, and the columns of money are added up under the table.
+    /// </summary>
+    private FieldInfo? BuildTable(FormInfo form, PlanField pf, string label, string help)
+    {
+        var made = new List<(PlanField Plan, JsonObject Def, TableColumn Column)>();
+        var keys = new HashSet<string>(_keys, StringComparer.Ordinal);
+        foreach (var c in pf.Columns)
+        {
+            var name = PersianText.Clean(c.Label);
+            if (name.Length == 0 || made.Any(m => ComposerText.Norm(m.Column.Label) == ComposerText.Norm(name))) continue;
+            var type = (c.Type ?? "").Trim() is { Length: > 0 } t && FormAi.GenTypes.Contains(t) ? t : "text";
+            var options = (c.Options ?? []).Select(PersianText.Clean).Where(o => o.Length > 0).Distinct().ToList();
+            var hint = PersianText.Clean(c.Help);
+            JsonObject def;
+            if (string.IsNullOrWhiteSpace(c.Formula) && catalog.Fields.FirstOrDefault(k => ComposerText.Norm(k.Label) == ComposerText.Norm(name) && k.Type is not "lookup") is { } known && Portable(known.Definition, known.Type) is { } own)
+            {
+                if (known.Sensitive || FormAi.Suggest(name).Sensitive) { own["sensitive"] = true; own["mask"] ??= "last4"; }
+                var key = known.Key;
+                for (var i = 2; !keys.Add(key); i++) key = known.Key + i;
+                def = Keyed(own, key, name, hint);
+                if (c.Required) def["required"] = true;
+            }
+            else def = FormAi.Field(name, type, c.Key, c.Required, options, hint.Length > 0 ? hint : null, keys);
+            DistinctOptionValues(def);
+            Settings(def, c, name, form);
+            made.Add((c, def, new TableColumn(name, J.Str(def, "key")!, J.Str(def, "type")!, J.Bool(def, "sensitive"))));
+        }
+        if (made.Count == 0)
+        {
+            Warning($"ستون‌های جدول «{label}» گفته نشده است؛ متن بلند گذاشته شد.", form.Ref);
+            return NewField(form, pf, FormAi.Field(label, "textarea", pf.Key, false, [], help.Length > 0 ? help : null, _keys), label);
+        }
+        foreach (var (c, def, column) in made.Where(m => !string.IsNullOrWhiteSpace(m.Plan.Formula)).ToList()) RowFormula(form, label, c, def, column, made.Select(m => m.Column).ToList());
+        var table = new JsonObject
+        {
+            ["type"] = "grid", ["key"] = UniqueKey(pf.Key is { } k0 && FormLinter.KeyRe().IsMatch(k0) && !ExprRunner.Reserved.Contains(k0) ? k0 : FormAi.KeyFrom(label)), ["label"] = label,
+            ["components"] = new JsonArray([.. made.Select(m => (JsonNode)m.Def)]),
+        };
+        if (help.Length > 0) table["help"] = help;
+        if (pf.Required) table["minRows"] = 1;
+        if (made.Where(m => m.Column.Type == "currency" && !UnitPrice(m.Column.Label)).Select(m => (JsonNode)m.Column.Key).ToList() is { Count: > 0 } totals) table["totals"] = new JsonArray([.. totals]);
+        var f = NewField(form, pf, table, label);
+        f.Sensitive = made.Any(m => m.Column.Sensitive);
+        f.Columns.AddRange(made.Select(m => m.Column));
+        return f;
+    }
+
+    /// <summary>The price of one: nobody adds those up.</summary>
+    private static bool UnitPrice(string label) => ComposerText.Words(label).Any(w => w is "واحد" or "فی" or "نرخ");
+
+    /// <summary>What a column of a row is worked out from: the other columns of that row («مبلغ ردیف» = «تعداد» × «قیمت واحد»).</summary>
+    private void RowFormula(FormInfo form, string table, PlanField c, JsonObject def, TableColumn column, List<TableColumn> columns)
+    {
+        var said = c.Formula!.TrimEnd();
+        var js = new System.Text.StringBuilder();
+        string? wrong = null;
+        for (var at = 0; at < said.Length && wrong is null;)
+        {
+            var m = FormulaPart().Match(said, at);
+            if (!m.Success || m.Length == 0) { wrong = "فرمولش خوانا نیست"; break; }
+            at = m.Index + m.Length;
+            if (!m.Groups["l"].Success) { js.Append(m.Groups["o"].Success ? $" {m.Groups["o"].Value} " : m.Groups["n"].Value); continue; }
+            var name = ComposerText.Norm(m.Groups["l"].Value);
+            if (columns.FirstOrDefault(x => x != column && ComposerText.Norm(x.Label) == name) is not { } of) wrong = $"«{PersianText.Clean(m.Groups["l"].Value)}» ستون آن نیست";
+            else if (!FieldTypes.Numeric.Contains(of.Type)) wrong = $"«{of.Label}» عدد نیست";
+            else js.Append(of.Type == "percent" ? $"(coalesce({of.Key}, 0) / 100)" : $"coalesce({of.Key}, 0)");
+        }
+        if (wrong is null && expressions.SyntaxError(js.ToString()) is { } error) wrong = error.TrimEnd('.');
+        if (wrong is not null)
+        {
+            Warning($"ستون «{column.Label}» جدول «{table}» محاسباتی نشد و باید وارد شود: {wrong}.", form.Ref);
+            return;
+        }
+        def.Remove("required");
+        def.Remove("validation");
+        def["calc"] = js.ToString();
+        def["readOnlyIf"] = "true";
+        def["help"] ??= "خودکار حساب می‌شود: " + Shown(said);
     }
 
     /// <summary>A reference to a list: only when the plan names one list the person may browse. Otherwise a drop-down

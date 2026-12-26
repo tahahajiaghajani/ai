@@ -200,7 +200,7 @@ internal static partial class PlainText
     /// <summary>The plain text, and whether something was understood that is to be looked at; null when nothing was to be made plain.</summary>
     public static (string Text, bool Guessed)? Rewrite(string text)
     {
-        var plain = FieldRule.Beside(Staged(Listed(OnlyRepeated().Replace(text, "${w}"))));
+        var plain = FieldRule.Beside(Staged(Listed(TableText.Rewrite(OnlyRepeated().Replace(text, "${w}")))));
         var guessed = false;
         var back = Withdraw(Longer().Replace(plain, m => m.Groups["b"].Value + m.Groups["mid"].Value));
         if (back != plain) { plain = back; guessed = true; }

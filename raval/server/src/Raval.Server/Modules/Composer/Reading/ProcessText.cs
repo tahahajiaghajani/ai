@@ -592,7 +592,9 @@ internal sealed class ProcessText
         var result = Conditions(whole, end, New);
         // «بالای ۲۰ میلیون تومن باشه مدیر مالی هم باید تأیید کنه»: a condition without «اگر»
         for (var r = 0; r + 1 < result.Count; r++)
-            if (result[r] is { HasVerb: true, IsCondition: false, IsTime: false, Under: null } c && Word(c.At[^1]) is "باشد" or "باشه" or "بود" or "شد" or "شود" or "بشه" or "باشند" && Compares(c) && c.At.Count <= 14) c.IsCondition = true;
+            if (result[r] is { HasVerb: true, IsCondition: false, IsTime: false, Under: null } c && Word(c.At[^1]) is "باشد" or "باشه" or "بود" or "شد" or "شود" or "بشه" or "باشند" && Compares(c) && c.At.Count <= 14
+                // («تعداد باید بزرگ‌تر از صفر باشد و …»: how it must be, no case of it)
+                && !c.At.Any(i => Word(i) is "باید" or "نباید")) c.IsCondition = true;
         for (var r = 0; r + 1 < result.Count; r++)
             if (result[r] is { HasVerb: true, IsCondition: false, IsTime: false, Under: null, Otherwise: false, At.Count: >= 2 and <= 6 } c && Supposed(c) && result[r + 1] is { HasVerb: true, IsCondition: false } then && Word(then.At[0]) != "و" && Orders(then)) c.IsCondition = true;
         Under(result, all, from, end, stage, sentence);
@@ -1116,6 +1118,8 @@ internal sealed class ProcessText
         var scope = InSentence(WholeCase) ? SaidDuration.Case : InSentence(EachStep) && !theirs ? SaidDuration.Each : SaidDuration.Step;
         if (clause.Key == "due") return (SaidDuration.Deadline, scope);
         if (clause.Key == "escalation") return (SaidDuration.Wait, scope);
+        // «مدت مرخصی (حداکثر ۱۲ روز) و علت را وارد می‌کند»: how much may be written there, not by when
+        if (Limits(from, to)) return (SaidDuration.Value, scope);
         // «این کار بیشتر از سه روز کاری طول نکشد»، «بیشتر از … وقت نبرد»
         if (Near(Lexicon.More, 3, 0) && Enumerable.Range(to + 1, Math.Max(0, Math.Min(Tokens.Count, to + 6) - to - 1)).Any(j => _sentence[j] == s && Lexicon.Negative.Contains(Tokens[j].Word) || Tokens[j].Word is "نمی" or "نبرد")
             && Enumerable.Range(to + 1, Math.Max(0, Math.Min(Tokens.Count, to + 5) - to - 1)).Any(j => Tokens[j].Word is "طول" or "وقت" or "زمان" or "مهلت")) return (SaidDuration.Deadline, scope);
@@ -1138,6 +1142,25 @@ internal sealed class ProcessText
         // «(۲ روز کاری)» after a step: working time is a deadline
         if (Tokens[to].Word is "کاری" or "اداری" || Tokens[from].InParens) return (SaidDuration.Deadline, scope);
         return (SaidDuration.Value, scope);
+    }
+
+    /// <summary>A length of time in brackets beside a name of information that «را» follows, and not said to be a deadline.</summary>
+    private bool Limits(int from, int to)
+    {
+        if (!Tokens[from].InParens || Word(from - 1) is "ظرف" or "مهلت" or "طی" || Word(from - 2) is "ظرف" or "مهلت") return false;
+        var opens = from;
+        while (opens > 0 && Tokens[opens].InParens && !Tokens[opens].Opens && _sentence[opens - 1] == _sentence[from]) opens--;
+        var closes = to;
+        while (closes < Tokens.Count && Tokens[closes].InParens && !(closes > to && Tokens[closes].Opens) && _sentence[closes] == _sentence[from]) closes++;
+        if (!Tokens[opens].Opens || opens == 0) return false;
+        // (the name before it: «مدت»، «دوره بازپرداخت»)
+        var name = opens - 1;
+        while (name >= 0 && opens - name <= 4 && _sentence[name] == _sentence[from] && !Lexicon.Data.Contains(Word(name)) && !(name < opens - 1 && Tokens[name + 1].Comma) && Word(name) is not ("و" or "را" or "،")) name--;
+        if (name < 0 || opens - name > 4 || !Lexicon.Data.Contains(Word(name)) || _sentence[name] != _sentence[from]) return false;
+        for (var i = closes; i < Tokens.Count && _sentence[i] == _sentence[from]; i++)
+            if (Word(i) is "را" or "رو" && !Tokens[i].InParens) return true;
+            else if (Lexicon.Finite.Contains(Word(i)) || Lexicon.JoinedVerb(Word(i))) return false;
+        return false;
     }
 
     /// <summary>Whether a sentence begins with one of these openings right before or in this clause («سپس اگر …»).</summary>

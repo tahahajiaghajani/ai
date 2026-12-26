@@ -46,13 +46,15 @@ internal sealed class ChoiceText
             var to = i + 1;
             while (to < _text.Tokens.Count && _text.SentenceOf(to) == _text.SentenceOf(i)) to++;
             var cases = new List<Case>();
+            // «بسته به نوع خرابی کار به آدم متفاوتی می‌رسد: سخت‌افزاری به تکنسین، …»: the cases begin after it
+            var first = Past(Told(i, to), to);
             if (_text.PartOf(i) == 0)
-                for (var k = Past(i, to); k < to; k++)
+                for (var k = first; k < to; k++)
                 {
-                    if (k > i && k != Past(i, to) && !(W(k - 1) is "و" or "ولی" or "اما" || _text.Tokens[k].Comma) || _text.Tokens[k].InParens) continue;
+                    if (k > i && k != first && !(W(k - 1) is "و" or "ولی" or "اما" || _text.Tokens[k].Comma) || _text.Tokens[k].InParens) continue;
                     if (At(k, to) is not { } one || one.Rest >= to) continue;
                     // (the first of a sentence begins it; «اگر … باشد» over it says when already)
-                    if (cases.Count == 0 && k != Past(i, to)) break;
+                    if (cases.Count == 0 && k != first) break;
                     cases.Add(one);
                     k = one.Rest - 1;
                 }
@@ -72,6 +74,7 @@ internal sealed class ChoiceText
                 while (noun > cases[^1].Rest && Lexicon.Continuous.Contains(W(noun))) noun--;
                 verb = noun > cases[^1].Rest && (Lexicon.Approve.Contains(W(noun)) || Lexicon.Work.Contains(W(noun)) || W(noun) is "انجام" or "رسیدگی") ? _text.Raw(noun, ends) : null;
             }
+            var sent = Sent(cases, to);
             var said = new StringBuilder();
             var fits = !Enumerable.Range(from + 1, to - from - 1).Any(i => _text.Tokens[i].Before.AsSpan().IndexOfAny("→←=>") >= 0);
             foreach (var (c, n) in cases.Select((c, n) => (c, n)))
@@ -79,7 +82,7 @@ internal sealed class ChoiceText
                 var end = n + 1 < cases.Count ? cases[n + 1].From : to;
                 while (end > c.Rest && W(end - 1) is "و" or "ولی" or "اما") end--;
                 var others = all.Any(x => x != c && x.Label == c.Label && !x.Options.Any(c.Options.Contains));
-                var rest = Rest(c, end, ref verb, ref doer);
+                var rest = sent is { } all0 ? $"{_text.Raw(c.Rest + (all0.Does ? 1 : 0), Receiver(c.Rest, end)!.Value - 1)} {all0.What}" : Rest(c, end, ref verb, ref doer);
                 if (rest is null || !c.Named && !others || c.Options.Count == Of(c.Label)) { fits = false; break; }
                 if (said.Length > 0) said.Append(' ');
                 said.Append($"اگر {c.Label} {string.Join(" یا ", c.Options)} باشد، {rest}.");
@@ -87,13 +90,42 @@ internal sealed class ChoiceText
             if (!fits) continue;
             var start = _text.Tokens[from].Start;
             // («سپس برای …»: what it comes after)
-            var lead = cases[0].From > from ? _text.Raw(from, cases[0].From - 1) + " " : "";
+            var opens = Told(from, to);
+            var lead = cases[0].From > opens ? _text.Raw(opens, cases[0].From - 1) + " " : "";
             made.Append(_text.Source.AsSpan(done, start - done)).Append(lead).Append(said);
             done = _text.Tokens[to - 1].End;
             while (done < _text.Source.Length && _text.Source[done] is '.' or '؛' or '،') done++;
         }
         return made.Length == 0 ? null : made.Append(_text.Source.AsSpan(done)).ToString().Trim();
     }
+
+    /// <summary>Past «بسته به نوع خرابی کار به آدم متفاوتی می‌رسد:», which only says that it depends on the information the cases are of.</summary>
+    private int Told(int i, int to) => Enumerable.Range(i + 1, Math.Max(0, to - i - 1)).LastOrDefault(j => _text.Tokens[j].Colon && !_text.Tokens[j].InParens, -1) is > 0 and var colon && colon - i <= 16
+        && Enumerable.Range(i, colon - i).Any(j => W(j) is "بسته" or "اساس" or "براساس" or "حسب" or "برحسب" or "توجه" or "مبنای" or "طبق" or "مطابق") ? colon : i;
+
+    /// <summary>
+    /// «درخواست‌های فنی به مدیر فناوری اطلاعات، مالی به مدیر مالی و اداری به مدیر منابع انسانی ارجاع می‌شود تا نظر بدهند»: each case is sent to somebody, and what
+    /// is said once after the last is of every one of them — that they are sent, or what they do then —; null when the cases are told otherwise.
+    /// </summary>
+    private (string What, bool Does)? Sent(List<Case> cases, int to)
+    {
+        if (cases.Count < 2) return null;
+        foreach (var (c, n) in cases.Take(cases.Count - 1).Select((c, n) => (c, n)))
+        {
+            var end = cases[n + 1].From;
+            while (end > c.Rest && W(end - 1) is "و" or "ولی" or "اما") end--;
+            if (Receiver(c.Rest, end) != end) return null;
+        }
+        if (Receiver(cases[^1].Rest, to) is not { } last) return null;
+        if (last >= to) return ("ارجاع می‌شود", false);
+        var verb = Enumerable.Range(last, to - last).FirstOrDefault(i => (Lexicon.Finite.Contains(W(i)) || Lexicon.JoinedVerb(W(i))) && !_text.Tokens[i].InParens && !(i + 1 < to && Lexicon.Finite.Contains(W(i + 1)) && _text.Tokens[i + 1].Before.Length == 0), -1);
+        return verb > 0 && verb - last <= 4 && Enumerable.Range(last, verb - last + 1).Any(i => Lexicon.Route.Contains(W(i)) || Lexicon.Goes.Contains(W(i)) || W(i) is "رود" or "برود" or "میرود" or "رسد" or "میرسد" or "برسد")
+            // («… ارجاع می‌شود تا نظر بدهند»)
+            ? verb + 2 < to && W(verb + 1) is "تا" or "که" && !_text.Tokens[verb + 2].Number ? (_text.Raw(verb + 2, to - 1).Trim(' ', '،', '.'), true) : (_text.Raw(last, to - 1).Trim(' ', '،', '.'), false) : null;
+    }
+
+    /// <summary>Where «به مدیر مالی» ends that begins at this word; null when it names nobody.</summary>
+    private int? Receiver(int from, int to) => from + 1 < to && W(from) is "به" or "برای" or "نزد" or "پیش" && _who.NameAt(new Clause { At = [.. Enumerable.Range(from + 1, to - from - 1)] }, 0) is { } who && who.From == from + 1 ? who.To + 1 : null;
 
     private int Of(string label) => _choices.Count(c => c.Label == label);
 
@@ -122,7 +154,8 @@ internal sealed class ChoiceText
             {
                 if (!Is(q, to, words)) continue;
                 var of = ComposerText.Words(label).Select(Lexicon.Read).ToList();
-                if (Enumerable.Range(p, q - p).Any(k => !Cases.Contains(W(k)) && !of.Any(w => ProcessText.SameWord(w, W(k))))) continue;
+                // («پیشنهادهای فنی …»: the cases by their own name)
+                if (Enumerable.Range(p, q - p).Any(k => !Cases.Contains(W(k)) && !of.Any(w => ProcessText.SameWord(w, W(k))) && !Things(k, q))) continue;
                 var options = new List<string> { option };
                 var next = Many(q + words.Length);
                 // «A و B»، «A، B یا C»، «رتبه A و رتبه B»
@@ -140,10 +173,12 @@ internal sealed class ChoiceText
                 if (!named && !about && !ra && !(next < to && W(next) is "باید" or "به" or "رد" || next < to && _who.NameAt(new Clause { At = [.. Enumerable.Range(next, Math.Min(to, next + 12) - next)] }, 0) is not null)) continue;
                 return new Case(i, label, options, ra ? next + 1 : next, named || about, ra);
             }
-            if (!Cases.Contains(W(q)) && !_choices.Any(c => ComposerText.Words(c.Label).Select(Lexicon.Read).Any(w => ProcessText.SameWord(w, W(q))))) break;
+            if (!Cases.Contains(W(q)) && !Things(q, q + 1) && !Things(q, q + 2) && !_choices.Any(c => ComposerText.Words(c.Label).Select(Lexicon.Read).Any(w => ProcessText.SameWord(w, W(q))))) break;
         }
         return null;
 
+        // («پیشنهادهای |», «خرابی‌های |»: things in the plural right before the choice, nobody)
+        bool Things(int k, int before) => (k + 1 == before && Lexicon.Plural(W(k)) && W(k).EndsWith("های", StringComparison.Ordinal) || k + 2 == before && W(k + 1) == "های" && _text.Joined(k + 1) || k + 1 == before && W(k) == "های" && _text.Joined(k)) && !Lexicon.People(W(k == before - 1 && W(k) == "های" ? k - 1 : k)) && !_text.Tokens[k].InParens;
         // («خوش‌حساب‌ها را …»)
         int Many(int k) => k < to && W(k) is "ها" or "های" or "هایی" && _text.Joined(k) ? k + 1 : k;
         bool Is(int at, int end, string[] words) => at + words.Length <= end && Enumerable.Range(0, words.Length).All(k => !_text.Tokens[at + k].InParens && ProcessText.SameWord(W(at + k), words[k]));
@@ -166,7 +201,7 @@ internal sealed class ChoiceText
             // (what a gapped case after it leaves out: «تأیید می‌کند»)
             var noun = acts - 1;
             while (noun > from && Lexicon.Continuous.Contains(W(noun))) noun--;
-            verb = noun > from && (Lexicon.Approve.Contains(W(noun)) || Lexicon.Work.Contains(W(noun))) ? _text.Raw(noun, acts) : null;
+            verb = noun > from && (Lexicon.Approve.Contains(W(noun)) || Lexicon.Work.Contains(W(noun)) || Lexicon.Route.Contains(W(noun)) && Receiver(from, end) == noun) ? _text.Raw(noun, acts) : null;
             var own = _who.NameAt(new Clause { At = [.. Enumerable.Range(from, end - from)] }, 0);
             var by = own is null && doer is not null && Within(from, end) ? doer + " " : "";
             if (own is not null) doer = _text.Raw(own.From, own.To);
@@ -180,6 +215,8 @@ internal sealed class ChoiceText
             else return null;
             return $"{_text.Raw(from, end - 1).Trim(' ', '،', '.')} {verb}";
         }
+        // «درخواست فنی به … ارجاع می‌شود، | درخواست مالی به مدیر مالی»
+        if (verb is not null && Receiver(from, end) == end) return $"{_text.Raw(from, end - 1).Trim(' ', '،', '.')} {verb}";
         // «… و برای سپرده و ضامن رئیس شعبه»
         return verb is not null && _who.NameAt(new Clause { At = [.. Enumerable.Range(from, end - from)] }, 0) is { } who && who.To == end - 1 ? _text.Raw(from, end - 1).Trim(' ', '،', '.') + " " + verb : null;
     }

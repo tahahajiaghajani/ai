@@ -123,7 +123,7 @@ internal static class SecondLook
         // «کارمند درخواست را با … ثبت می‌کند»: with what
         if (reading.Passages.FirstOrDefault(p => p.Act == Act.Start || p.Person) is { Labels.Count: 0, Clauses.Count: > 0 } start && start.Clauses.FirstOrDefault(c => c.HasVerb && c.At.FindIndex(i => text.Word(i) == "را") is > 0 and var ra && c.At.FindIndex(ra, i => text.Word(i) == "با") is > 0 and var with && with + 2 < c.At.Count) is { } bare) yield return Said(bare);
         // «… (شماره دستگاه، نوع خرابی، شرح)»: a list of information of which nothing is entered, chosen from or asked
-        var known = reading.Passages.SelectMany(p => p.Labels).SelectMany(l => l.Options.Prepend(l.Label)).Concat(steps.SelectMany(s => s.Fills)).Select(ComposerText.Norm).ToHashSet(StringComparer.Ordinal);
+        var known = reading.Passages.SelectMany(p => p.Labels).SelectMany(l => l.Options.Prepend(l.Label).Concat((l.Columns ?? []).Select(x => x.Label))).Concat(steps.SelectMany(s => s.Fills)).Select(ComposerText.Norm).ToHashSet(StringComparer.Ordinal);
         foreach (var c in clauses.Where(c => !reading.Changed(c)))
         {
             var inside = c.At.Where(i => text.Tokens[i].InParens).ToList();

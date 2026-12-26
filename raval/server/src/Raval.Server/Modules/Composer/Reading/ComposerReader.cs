@@ -130,9 +130,20 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
         };
     }
 
-    /// <summary>«اگر بیشتر از ده روز شد» where the first and the last day are entered: a field that counts them, beside the last (<see cref="WorkedOut.OfDates"/>).</summary>
+    /// <summary>«اگر بیشتر از ده روز شد» where the first and the last day are entered: a field that counts them, beside the last (<see cref="WorkedOut.OfDates"/>);
+    /// so too by how much a number rises or falls (<see cref="WorkedOut.OfChange"/>).</summary>
     private static bool Counted(ComposerPlan plan, ProcessReading reading, List<string> notes, string label)
     {
+        // («اگر افزایش اجاره بیش از ۲۵ درصد باشد»: from what it is now and what is asked for)
+        if (WorkedOut.OfChange(label, [.. reading.Passages.SelectMany(p => p.Labels)]) is { } change && PlanParser.FindField(plan, change.First) is not null)
+            foreach (var section in plan.Forms.SelectMany(f => f.Sections))
+            {
+                var at = section.Fields.FindIndex(f => PlanParser.SameLabel(f.Label, change.Last));
+                if (at < 0) continue;
+                section.Fields.Insert(at + 1, new PlanField { Label = label, Type = ComposerText.Words(label).Contains("درصد") ? "percent" : section.Fields[at].Type, Step = section.Fields[at].Step, Formula = change.Formula });
+                notes.Add($"«{label}» در شرح مقایسه می‌شود و کسی آن را وارد نمی‌کند؛ از «{change.First}» و «{change.Last}» خودکار حساب می‌شود.");
+                return true;
+            }
         if (WorkedOut.OfDates(label, [.. reading.Passages.SelectMany(p => p.Labels)]) is not { } days || PlanParser.FindField(plan, days.First) is null) return false;
         foreach (var section in plan.Forms.SelectMany(f => f.Sections))
         {
