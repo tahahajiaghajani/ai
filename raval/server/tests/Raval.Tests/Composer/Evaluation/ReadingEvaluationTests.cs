@@ -119,6 +119,14 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
     [InlineData("مرحله ۱: ثبت درخواست. ")]
     [InlineData("تأیید: مدیر مستقیم. ")]
     [InlineData("بعد می‌رود پیش ")]
+    [InlineData("و، ")]
+    [InlineData("مبلغ و ")]
+    [InlineData("و تعداد روز ثبت ")]
+    [InlineData("در فرم درخواست مبلغ و ")]
+    [InlineData("فرم ارزیابی (امتیاز، نظر). ")]
+    [InlineData("کارشناس فرم ارزیابی را پر می‌کند. فرم ارزیابی: امتیاز، نظر. ")]
+    [InlineData("فرم اول «ثبت شکایت» که مشتری پر می‌کند و شامل موضوع و ")]
+    [InlineData("فرم مرحله ۲: نتیجه، مبلغ. ")]
     public void A_text_made_to_be_slow_is_not(string unit)
     {
         var text = string.Concat(Enumerable.Repeat(unit, ComposerService.MaxDescription / unit.Length));

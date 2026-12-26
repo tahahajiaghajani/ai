@@ -38,6 +38,10 @@ internal static class ConditionRanges
     public static ConditionRelation Of(PlanCondition a, PlanCondition b)
     {
         if (Field(a) is not { } f || Field(b) is not { } g || !PlanParser.SameLabel(f, g)) return ConditionRelation.Unknown;
+        // («بیشتر از سقف»، «کمتر از سقف»: the same two compared)
+        if (a.Against is not null || b.Against is not null)
+            return a.Against is not { } u || b.Against is not { } v || !PlanParser.SameLabel(u, v) || Sides(a) is not (> 0 and var s) || Sides(b) is not (> 0 and var t) ? ConditionRelation.Unknown
+                : s == t ? ConditionRelation.Same : (s & t) == 0 ? ConditionRelation.Apart : (s & t) == s ? ConditionRelation.Narrower : (s & t) == t ? ConditionRelation.Wider : ConditionRelation.Across;
         // an amount said without its currency is in the other's
         var toman = Tomans(a) ?? Tomans(b) ?? false;
         // («بیشتر از یک سال» lets through less than «بیشتر از شش ماه»; one said without its unit is in the other's)
@@ -58,6 +62,15 @@ internal static class ConditionRanges
         if (a.Op is ConditionOps.IsTrue or ConditionOps.IsFalse && b.Op is ConditionOps.IsTrue or ConditionOps.IsFalse) return a.Op == b.Op ? ConditionRelation.Same : ConditionRelation.Apart;
         return ConditionRelation.Unknown;
     }
+
+    /// <summary>Where one of two compared may stand to the other: 1 below, 2 level, 4 above; 0 where that is not what is compared.</summary>
+    private static int Sides(PlanCondition c) => c.All.Count + c.Any.Count > 0 ? 0 : c.Op switch
+    {
+        ConditionOps.Lt => 1, ConditionOps.Lte => 3, ConditionOps.Eq or null => 2, ConditionOps.Neq => 5, ConditionOps.Gte => 6, ConditionOps.Gt => 4, _ => 0,
+    };
+
+    /// <summary>Conditions over the same two pieces of information, one of which always holds.</summary>
+    public static bool AllSides(IReadOnlyList<PlanCondition> of) => of.Count > 1 && of.All(c => c.Against is { } a && Of(of[0], c) != ConditionRelation.Unknown && PlanParser.SameLabel(a, of[0].Against)) && of.Aggregate(0, (sum, c) => sum | Sides(c)) == 7;
 
     /// <summary>Numbers no condition says anything of, from one value to another as the conditions write them; no value on a side is no end there, and
     /// the same on both only that value itself («بیشتر از ۵۰ میلیون» and «کمتر از ۵۰ میلیون» say nothing of 50 million).</summary>

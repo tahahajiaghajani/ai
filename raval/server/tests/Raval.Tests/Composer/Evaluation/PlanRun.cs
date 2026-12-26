@@ -143,14 +143,21 @@ internal static class PlanRun
     private static IEnumerable<Dictionary<string, object>> Cases(List<PlanCondition> conditions)
     {
         IEnumerable<Dictionary<string, object>> cases = [[]];
+        // (two compared with one another: the second stands still, or at what it is compared with itself, and the first is below, level and above)
+        var still = conditions.Where(c => c.Against is not null).Select(c => ComposerText.Norm(c.Against)).Distinct().ToDictionary(k => k, k => conditions.Where(c => c.Against is null && ComposerText.Norm(c.Field) == k)
+            .SelectMany(c => c.Values.Append(c.Value ?? "")).Select(Number).OfType<decimal>().FirstOrDefault(Level), StringComparer.Ordinal);
+        foreach (var (key, at) in still) if (conditions.All(c => ComposerText.Norm(c.Field) != key)) cases = cases.Select(c => new Dictionary<string, object>(c) { [key] = at }).ToList();
         foreach (var of in conditions.Where(c => c.Field is not null).GroupBy(c => ComposerText.Norm(c.Field)))
         {
-            var tried = of.SelectMany(c => c.Values.Append(c.Value ?? "")).Where(v => v.Length > 0).Distinct().SelectMany(v => Number(v) is { } n ? new object[] { n - 1, n, n + 1 } : [ComposerText.Norm(v), Other]).Distinct().ToList();
+            var tried = of.SelectMany(c => c.Against is { } other ? [still[ComposerText.Norm(other)].ToString(System.Globalization.CultureInfo.InvariantCulture)] : c.Values.Append(c.Value ?? "")).Where(v => v.Length > 0).Distinct().SelectMany(v => Number(v) is { } n ? new object[] { n - 1, n, n + 1 } : [ComposerText.Norm(v), Other]).Distinct().ToList();
             if (tried.Count == 0) tried = [true, false];
             cases = cases.SelectMany(c => tried.Select(v => new Dictionary<string, object>(c) { [of.Key] = v })).Take(4000).ToList();
         }
         return cases;
     }
+
+    /// <summary>What stands on the other side of a comparison of two pieces of information; of days: so many after the first of the year.</summary>
+    public const decimal Level = 60;
 
     private static decimal? Number(string v) => PersianAmount.TryParse(v, out var n) ? n.Toman ? n.Value * 10 : n.Value : null;
 
@@ -161,6 +168,8 @@ internal static class PlanRun
         if (c.Any.Count > 0) return c.Any.Any(x => Holds(x, values, outcomes));
         if (c.Field is null || !values.TryGetValue(ComposerText.Norm(c.Field), out var has)) return c.Step is { } step && outcomes?.GetValueOrDefault(step) == "reject" ? c.Outcome == "reject" : c.Outcome != "reject";
         if (c.Op is ConditionOps.IsTrue or ConditionOps.IsFalse) return has is true == c.Op is ConditionOps.IsTrue;
+        if (c.Against is { } than)
+            return has is decimal one && values.GetValueOrDefault(ComposerText.Norm(than)) is decimal other && c.Op switch { ConditionOps.Gt => one > other, ConditionOps.Gte => one >= other, ConditionOps.Lt => one < other, ConditionOps.Lte => one <= other, ConditionOps.Neq => one != other, _ => one == other };
         var same = c.Values.Append(c.Value ?? "").Where(v => v.Length > 0).Any(v => has is decimal d ? Number(v) == d : has is string s && ComposerText.Norm(v) == s);
         if (c.Op is ConditionOps.Eq or ConditionOps.In or null) return same;
         if (c.Op is ConditionOps.Neq) return !same;

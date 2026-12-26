@@ -427,6 +427,7 @@ internal sealed partial class CompileRun
     private bool Every(List<PlanCondition> when)
     {
         if (when.Any(c => c.All.Count + c.Any.Count > 0)) return false;
+        if (when[0].Against is not null) return ConditionRanges.AllSides(when);
         // «تأیید شد … رد شد …»: every outcome of the step
         if (when.All(c => !string.IsNullOrWhiteSpace(c.Step)))
         {

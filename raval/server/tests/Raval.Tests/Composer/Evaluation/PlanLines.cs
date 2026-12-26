@@ -14,10 +14,16 @@ internal static class PlanLines
         var start = reading.Passages.FirstOrDefault(x => x.Act == Act.Start)?.Labels ?? [];
         var lines = new List<string> { ("start: " + string.Join("، ", start.Select(l => l.Label + More(l) + (l.Options.Count > 0 ? "[" + string.Join("/", l.Options) + "]" : "") + (l.Optional ? "?" : "")))).TrimEnd() };
         lines.AddRange(Of(read.Plan.Steps, people));
+        lines.AddRange(Forms(reading, read));
         if (read.Plan.CaseDue is { } due) lines.Add("case " + due);
         if (read.Doubts.Count > 0 || read.Unread.Count > 0 || reading.Changes.Any(c => c.Kind == SaidChange.Unread)) lines.Add("doubted");
         return lines;
     }
+
+    /// <summary>Which form the text names for the start and for each step («form s2 «استعلام قیمت»»; «own form …» where it is to stand apart).</summary>
+    private static IEnumerable<string> Forms(ProcessReading reading, ReadingPlanner read) =>
+        reading.Passages.Where(p => p.Act == Act.Start).Select(p => (At: "start", Of: p)).Concat(read.Steps.Where(s => s.Step.Fills.Count > 0).Select(s => (At: s.Step.Id, Of: s.Passage)))
+            .Select(x => (x.At, Own: x.At != "start" && (x.Of.OwnForm || reading.EachForm), Name: reading.FormOf(x.Of))).Where(x => x.Own || x.Name is not null).DistinctBy(x => x.At).Select(x => $"{(x.Own ? "own " : "")}form {x.At}{(x.Name is null ? "" : $" «{x.Name}»")}");
 
     private static string More(SaidLabel l) => (l.Person ? " (شخص)" : "") + (l.Min is null && l.Max is null ? "" : string.Create(System.Globalization.CultureInfo.InvariantCulture, $" <{l.Min}..{l.Max}>")) + (l.Formula is { } f ? " = " + f : "") + (l.Check is { } held ? " " + held : "") + (l.When is { } only ? " when " + only : "")
         // (a table: what each of its rows holds)

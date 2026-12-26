@@ -38,7 +38,7 @@ internal sealed partial class CompileRun
             return candidate;
         }
 
-        var planForms = (plan.Forms ?? []).Where(f => f is not null).ToList();
+        var planForms = Apart((plan.Forms ?? []).Where(f => f is not null).ToList());
         var caseForms = planForms.Where(f => !IsStepRole(f)).ToList();
         var primary = caseForms.FirstOrDefault();
         _case = new FormInfo
@@ -120,6 +120,45 @@ internal sealed partial class CompileRun
         Dependents();
         AssignFormKeys();
         foreach (var form in _forms.Where(f => f.IsNew)) FinishSchema(form);
+    }
+
+    /// <summary>The question whether the forms the text names are sections of the case form or forms of their own.</summary>
+    internal const string FormsQuestion = "forms", AsSections = "sections", AsForms = "apart";
+
+    /// <summary>
+    /// «کارشناس خرید فرم استعلام قیمت را پر می‌کند»: a form the text names for a step (<see cref="PlanSection.Form"/>) is a section of the case form, which the steps after it see;
+    /// where the person wants each to be a form of its own, it is one, filled in at its step alone. The plan itself stays as it is.
+    /// </summary>
+    private List<PlanForm> Apart(List<PlanForm> forms)
+    {
+        if (_alone || forms.FirstOrDefault(f => !IsStepRole(f)) is not { } main || !string.IsNullOrWhiteSpace(main.Existing)) return forms;
+        var steps = _all.Where(s => s.Person).ToDictionary(s => s.Id, StringComparer.OrdinalIgnoreCase);
+        string? Of(PlanSection s) => !string.IsNullOrWhiteSpace(s.Form) && s.Fields.Count > 0 && s.Fields.Select(f => f.Step).Distinct().ToList() is [{ Length: > 0 } one] && one != "start" && steps.ContainsKey(one) ? one : null;
+        var named = (main.Sections ?? []).Where(s => s is not null && Of(s) is not null).ToList();
+        // (a step has one form; what several steps fill in together stays where all of them see it)
+        named = [.. named.Where(s => named.Count(x => Of(x) == Of(s)) == 1 && forms.All(f => !IsStepRole(f) || !string.Equals(f.Step, Of(s), StringComparison.OrdinalIgnoreCase)))];
+        if (named.Count == 0) return forms;
+        var titles = named.Select(s => PersianText.Clean(s.Form)).ToList();
+        var answer = Ask(new ComposerQuestion
+        {
+            Id = FormsQuestion, Kind = "form", Required = false,
+            Text = named.Count == 1 ? $"شرح برای یک مرحله فرم «{titles[0]}» را نام برده است. بخشی از فرم پرونده باشد یا فرمی جدا؟" : $"شرح برای مرحله‌ها این فرم‌ها را نام برده است: {CompileText.Quoted(titles)}. بخش‌های یک فرم پرونده باشند یا فرم‌هایی جدا؟",
+            Options =
+            [
+                new QuestionOption(AsSections, named.Count == 1 ? "بخشی از فرم پرونده" : "بخش‌های یک فرم پرونده", "هر بخش فقط در مرحلهٔ خودش پر می‌شود و مرحله‌های بعد آن را می‌بینند. اکنون چنین است."),
+                new QuestionOption(AsForms, named.Count == 1 ? "فرم جدا" : "هر کدام یک فرم جدا", "فرم با همین نام ساخته می‌شود و فقط در مرحلهٔ خودش باز می‌شود؛ مرحله‌های بعد آن را در پرونده نمی‌بینند."),
+            ],
+            Answer = Answer(FormsQuestion, [AsSections, AsForms]),
+        });
+        if (answer != AsForms) return forms;
+        var start = main.Sections!.FirstOrDefault(s => s is not null && !string.IsNullOrWhiteSpace(s.Form) && s.Fields.All(f => f.Step is null or "start"))?.Form;
+        var rest = new PlanForm
+        {
+            Ref = main.Ref, Role = main.Role, Step = main.Step, Existing = main.Existing, Sections = [.. main.Sections!.Where(s => !named.Contains(s))],
+            // (what is left of it is the first form)
+            Title = start is null ? main.Title : "فرم " + PersianText.Clean(start),
+        };
+        return [.. forms.Select(f => f == main ? rest : f), .. named.Select(s => new PlanForm { Ref = "form_" + Of(s), Title = "فرم " + PersianText.Clean(s.Form), Role = FormRoles.Step, Step = Of(s), Sections = [new PlanSection { Title = s.Title, Fields = s.Fields }] })];
     }
 
     private static bool IsStepRole(PlanForm f) => string.Equals((f.Role ?? "").Trim(), FormRoles.Step, StringComparison.OrdinalIgnoreCase);
@@ -226,7 +265,7 @@ internal sealed partial class CompileRun
     {
         var n = ComposerText.Norm(label);
         var steps = Pipeline.PlanParser.Flatten(plan.Steps).ToList();
-        return Reading.TextEvidence.Conditions(steps).Any(c => ComposerText.Norm(c.Field) == n)
+        return Reading.TextEvidence.Compared(steps).Any(f => ComposerText.Norm(f) == n)
             || steps.SelectMany(x => new[] { x.Actor, x.Notice?.To, x.Escalation?.To }).OfType<PlanActor>().SelectMany(a => (a.Or ?? []).Append(a)).Any(a => a.Of is not null && ComposerText.Norm(a.Of) == n);
     }
 

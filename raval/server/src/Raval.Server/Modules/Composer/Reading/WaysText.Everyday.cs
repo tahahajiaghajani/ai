@@ -97,6 +97,9 @@ internal sealed partial class WaysText
         On("^ {x}? باید امضا/امضای {who} و {who2} را? هم/نیز? داشته_باشد/داشته_باشه/داشته_باشند/بگیرد/بگیره {y$}?", Signed),
         On("^ {x}? باید امضا/امضای {who} را? هم/نیز? داشته_باشد/داشته_باشه/داشته_باشند/بگیرد/بگیره/بخورد/بخوره {y$}?", Signed),
         On("^ {x}? باید تایید/تاییدیه/تصویب/موافقت/اجازه/مجوز {who} را? هم/نیز? داشته_باشد/داشته_باشه/داشته_باشند/بگیرد/بگیره {y$}?", m => m.Words("x").Count() <= 6 && !m.Holds("x", "را", "که", "اگر") && m.Words("y").Count() == 0 ? $"{m["who"]} {(m.Has("x") ? m["x"] + " را " : "")}تأیید می‌کند" : null),
+        // «کارشناس فنی امتیاز فنی و کارشناس مالی امتیاز مالی را ثبت می‌کند»: each their own, the verb said once
+        On("^ {who} {a} و {who2} {b} را ثبت/وارد/درج/مشخص/تعیین/اعلام/بارگذاری/پیوست/یادداشت <do>", m => EachTheirs(m)),
+        On("^ {who} {a} و {who2} {b} را می? نویسد/مینویسد/بنویسد/نویسند/مینویسند/بنویسند/مینویسه/بنویسه", m => EachTheirs(m)),
         // «رئیس شعبه درخواست را امضا می‌کند»: signing what was asked is approving it, a contract is work
         On("{who} هم/نیز باید? {when}? درخواست/فرم/ان/پرونده? را? امضا <do>", m => m.Words("when").Count() > 6 || m.Has("when") && !m.Holds("when", "روز", "ساعت", "هفته", "کاری") || m.Earlier("قرارداد", "حکم", "سند", "نامه", "چک", "صورتجلسه", "تعهدنامه", "گواهی", "ضمانتنامه", "توافقنامه", "ابلاغ", "صورتحساب", "رسید", "معرفینامه") || m.Before is "را" or "رو" && !m.Fronted("درخواست", "درخواستها", "فرم", "پرونده", "ان") ? null : $"{m["who"]} هم {m["when"]} تأیید می‌کند"),
         On("{who} باید? {when}? درخواست/فرم/ان/پرونده? را? امضا <do>", m => m.Words("when").Count() > 6 || m.Has("when") && !m.Holds("when", "روز", "ساعت", "هفته", "کاری") || m.Earlier("قرارداد", "حکم", "سند", "نامه", "چک", "صورتجلسه", "تعهدنامه", "گواهی", "ضمانتنامه", "توافقنامه", "ابلاغ", "صورتحساب", "رسید", "معرفینامه") || m.Before is "را" or "رو" && !m.Fronted("درخواست", "درخواستها", "فرم", "پرونده", "ان") ? null : $"{m["who"]} {m["when"]} تأیید می‌کند"),
@@ -679,6 +682,29 @@ internal sealed partial class WaysText
     private static string? Higher(Said m) => !m.AmountBefore || m.Holds("v", "که", "تا", "و") ? null : $". اگر بیشتر باشد {m["who"]} {(m.Has("rest") ? m["rest"] : "تأیید می‌کند")}";
 
     private static bool Just(Said m) => m.Words("x").ToList() is { Count: >= 1 and <= 4 } x && x.All(w => w is "موجه" or "صلاح" or "مناسب" or "درست" or "لازم" or "منطقی" or "معقول" or "قابل" or "قبول" or "را" or "ان" or "درخواست" or "خوب" or "کافی" or "مدارک" or "همه" or "چیز" or "موافق" or "دلیل" or "علت");
+
+    /// <summary>Two people, what each enters and one verb: a sentence for each.</summary>
+    private static string? EachTheirs(Said m)
+    {
+        static bool Of(IEnumerable<string> said) => said.Select(Lexicon.Read).ToArray() is { Length: >= 1 and <= 6 } w && Lexicon.IsData(w) && !w.Any(x => x is "را" or "با" or "به" or "از" or "که" or "اگر" or "رو");
+        if (!Of(m.Words("a")) || !Of(m.Words("b"))) return null;
+        var verb = m.Whole[(m.Whole.LastIndexOf(m["b"], StringComparison.Ordinal) + m["b"].Length)..].Trim();
+        return $"{m["who"]} {m["a"]} {verb}. {m["who2"]} {m["b"]} {verb}";
+    }
+
+    /// <summary>Whoever looks at it and approves it if they agree, with what they do else.</summary>
+    private static string? Agrees(Said m)
+    {
+        if (m.Has("x") && !Just(m) || m.Holds("rest", "اگر", "چنانچه")) return null;
+        // (what they do before it is only looking)
+        if (m.Has("z") && !(m.Words("z").Count() <= 5 && m.Words("z").Any(w => Lexicon.Review.Contains(w) || w is "نگاه" or "چک" or "رویت" or "ملاحظه") && m.Words("z").All(w => Lexicon.Review.Contains(w) || w is "نگاه" or "چک" or "رویت" or "ملاحظه" or "را" or "ان" or "درخواست" or "پرونده" or "مدارک" or "فرم" or "موضوع" or "هم" or "باید" or "به"))) return null;
+        if (m.Has("s") && !m.Words("s").All(w => w is "را" or "ان" or "درخواست" or "پرونده" or "مدارک" or "فرم" or "موضوع" or "هم" or "باید")) return null;
+        var no = Denies().Match(m["rest"]);
+        var then = (no.Success ? no.Groups["y"].Value : m["rest"]).Trim();
+        return $"{m["who"]} تأیید می‌کند. {(then.Length == 0 ? "در صورت رد پرونده بسته می‌شود" : "در صورت رد " + then)}";
+    }
+
+    [GeneratedRegex(@"^\s*(?:(?:آن|درخواست|پرونده)\s+(?:را\s+)?)?(?:رد|مخالفت)\s+(?:می[\s\u200c]?)?(?:کنن?د|بکنن?د|کنه|بکنه|کنن|نماید|شود|بشود|شه|بشه|گردد)\s*(?:[،,]\s*)?(?:و\s+)?(?<y>.*)$", RegexOptions.Singleline)] private static partial Regex Denies();
 
     /// <summary>«پرونده به اداره مالی می‌رود و آن‌جا بررسی می‌شود»: the office does it.</summary>
     private static string? There0(Said m)

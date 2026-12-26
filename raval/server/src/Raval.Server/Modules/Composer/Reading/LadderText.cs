@@ -436,6 +436,13 @@ internal sealed class LadderText
         else if (after.Count > 0 && (Lexicon.Finite.Contains(W(after[^1])) || Lexicon.JoinedVerb(W(after[^1]))) && W(after[^1]) is not ("است" or "باشد" or "هست")) r.Act = Joined(after);
         var what = rest.Where(i => i < r.From && !Wrapping.Contains(W(i)) && !Lexicon.Approve.Contains(W(i))).ToList();
         if (what.Count > 0) r.What = _text.Raw(what[0], what[^1]);
+        // («اگر سقف پیشنهادی بالای ۵۰ میلیون بود …»: the ceiling itself is what is compared)
+        if (rest.FindIndex(i => i + 1 < r.From && W(i) == "سقف" && rest.Contains(i + 1) && !_text.Tokens[i + 1].Comma && !_text.Tokens[i + 1].Number && (W(i + 1) == "مجاز" || !Wrapping.Contains(W(i + 1))) && !Times.Contains(W(i + 1))) is >= 0 and var ceiling)
+        {
+            var last = rest[ceiling] + 1;
+            while (last + 1 < r.From && last - rest[ceiling] < 4 && rest.Contains(last + 1) && !_text.Tokens[last + 1].Comma && !Wrapping.Contains(W(last + 1)) && !Scales.Contains(W(last + 1))) last++;
+            r.What = _text.Raw(rest[ceiling], last);
+        }
         // more than a rung says: something else happens here
         return what.Count <= 6 && !rest.Any(i => i < r.From && (Lexicon.Finite.Contains(W(i)) || Lexicon.JoinedVerb(W(i))) && W(i) is not ("است" or "باشد" or "باشه" or "بود" or "کند" or "کنند"))
             && (r.Act is not null || sent || after.All(i => Wrapping.Contains(W(i)) || limit is not null));

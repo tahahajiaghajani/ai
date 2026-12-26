@@ -58,10 +58,13 @@ internal static partial class ConditionReader
             else if (Written(text, c, labels, said, numbers) is { } written) parts.Add(written);
             // («بدون حقوق باشد یا مدت آن بیشتر از ده روز باشد»: the words of one side are none of the other's)
             if (Halves(text, c, labels, said) is { } two) return Turned(two);
+            // («اگر تعداد صفر نبود»)
+            if (parts is [{ Op: ConditionOps.Eq } level] && negative) level.Op = ConditionOps.Neq;
             if (parts.Count == 1) return Known(parts[0]);
             var either = c.At.Any(i => text.Word(i) == "یا" && i > 0 && !text.Tokens[i].InParens && !(i + 1 < text.Tokens.Count && text.Word(i + 1) is "بیشتر" or "بالاتر" or "کمتر" or "نه" or "خیر"));
             return Known(either ? new PlanCondition { Text = said, Any = parts } : new PlanCondition { Text = said, All = parts });
         }
+        if (Between(text, c, labels, said, negative) is { } two0) return Known(two0);
         // «اگر باز هم پرداخت نشد»: asked once more, not what was answered before
         var again = c.At.FindIndex(i => text.Word(i) is "باز" or "دوباره" or "مجددا" or "همچنان" or "هنوز" || text.Word(i) == "بازهم") is >= 0 and <= 3 and var once && text.Clauses.Any(x => x.IsCondition && x.Index < c.Index && x.Part == c.Part && c.At.Skip(once + 1).Select(text.Word).Count(w => Lexicon.Work.Contains(w) && x.At.Any(i => text.Word(i) == w)) > 0);
         if (again && !reading.Approved(c) && !reading.SaidNo(c))
@@ -113,7 +116,7 @@ internal static partial class ConditionReader
             var negative = at.Any(i => Lexicon.Negative.Contains(text.Word(i)) || text.Word(i) == "عدم");
             var numbers = Comparisons(text, half, labels, said);
             if (numbers.Count > 0) return numbers.All(n => n.Field is { Length: > 0 }) ? new(numbers.Count == 1 ? numbers[0] : new PlanCondition { Text = said, All = numbers }) : null;
-            if ((Choice(text, half, labels, said, negative) ?? YesNo(text, half, labels, said, negative)) is { } known) return new(known);
+            if ((Between(text, half, labels, said, negative) ?? Choice(text, half, labels, said, negative) ?? YesNo(text, half, labels, said, negative)) is { } known) return new(known);
             // (something is said of something: «مشتری جدید»، «موضوع محرمانه»)
             var telling = at.Where(i => !Noise.Contains(text.Word(i)) && !Lexicon.Finite.Contains(text.Word(i)) && !Lexicon.Negative.Contains(text.Word(i))).ToList();
             if (telling.Count is < 2 or > 5 || telling.Any(i => text.Tokens[i].Number)) return null;
@@ -233,6 +236,56 @@ internal static partial class ConditionReader
         return found;
     }
 
+    private static readonly string[][] Above = Lexicon.Phrases("بیشتر از", "بالاتر از", "بزرگتر از", "بزرگ‌تر از", "زیادتر از", "فراتر از", "بیش از", "بالای", "بعد از", "پس از", "دیرتر از");
+    private static readonly string[][] Below = Lexicon.Phrases("کمتر از", "پایین‌تر از", "پایینتر از", "کوچکتر از", "کوچک‌تر از", "زیر", "قبل از", "پیش از", "زودتر از");
+    private static readonly string[][] Level = Lexicon.Phrases("برابر با", "برابر", "مساوی با", "مساوی", "معادل", "منطبق با", "مطابق با", "مطابق", "یکسان با", "هم‌اندازه");
+    private static readonly HashSet<string> Over0 = Lexicon.Set("بیشتر بالاتر بزرگتر زیادتر فراتر بگذرد گذشت بگذره تجاوز عبور دیرتر بعد");
+    private static readonly HashSet<string> Under0 = Lexicon.Set("کمتر پایینتر پایین‌تر کوچکتر زودتر قبل");
+    private static readonly HashSet<string> Alike0 = Lexicon.Set("برابر مساوی یکی یکسان مطابق منطبق مطابقت تطابق همخوانی هم‌خوانی همخوان معادل");
+    private static readonly HashSet<string> Unlike0 = Lexicon.Set("مغایر مغایرت متفاوت تفاوت اختلاف فرق نابرابر ناهمخوان ناهمخوانی");
+
+    /// <summary>
+    /// «اگر مبلغ درخواستی بیشتر از سقف مجاز بود»، «اگر مبلغ فاکتور با مبلغ سفارش برابر نبود»، «اگر تاریخ تحویل بعد از تاریخ قرارداد بود»: two pieces of information the text says are
+    /// entered, both amounts, numbers or days, compared with one another.
+    /// </summary>
+    private static PlanCondition? Between(ProcessText text, Clause c, IReadOnlyList<SaidLabel> labels, string said, bool negative)
+    {
+        static string? Kind(SaidLabel l) => l.Options.Count > 0 || l.YesNo || l.Paper || l.Person ? null : l.Kind ?? LabelTypes.Of(l.Label) switch { "currency" => "currency", "date" => "date", { } t when LabelTypes.Counted(t) => "number", _ => null };
+        // (every name the clause says whole, the longest at each place)
+        var named = labels.DistinctBy(l => ComposerText.Norm(l.Label)).Where(l => Kind(l) is not null)
+            .SelectMany(l => text.Find(l.Label).Where(p => c.At.Contains(p.From) && c.At.Contains(p.To)).Select(p => (Label: l, p.From, p.To)))
+            .OrderByDescending(x => x.To - x.From).ThenBy(x => x.From).ToList();
+        for (var i = 0; i < named.Count; i++) named.RemoveAll(x => !ReferenceEquals(x.Label, named[i].Label) && x.From >= named[i].From && x.To <= named[i].To);
+        foreach (var other in named.OrderByDescending(x => x.From))
+        {
+            var at = c.At.IndexOf(other.From);
+            var past = c.At.IndexOf(other.To) + 1;
+            if (at < 2) continue;
+            string? op = null;
+            var before = at;
+            for (var k = Math.Max(0, at - 3); k < at && op is null; k++)
+            {
+                var (sign, length) = text.Starts(c.At[k], Above) is > 0 and var above ? (ConditionOps.Gt, above) : text.Starts(c.At[k], Below) is > 0 and var below ? (ConditionOps.Lt, below) : text.Starts(c.At[k], Level) is > 0 and var level ? (ConditionOps.Eq, level) : (null, 0);
+                if (sign is not null && k + length == at) (op, before) = (sign, k);
+            }
+            // «از سقف بیشتر بود»، «از سقف بگذرد»، «با مبلغ سفارش برابر نبود»، «و مبلغ سفارش یکی نبود»
+            var after = c.At.Skip(past).Take(3).Select(text.Word).ToList();
+            if (op is null && text.Word(c.At[at - 1]) == "از") (op, before) = (after.Any(Over0.Contains) ? ConditionOps.Gt : after.Any(Under0.Contains) ? ConditionOps.Lt : null, at - 1);
+            if (op is null && text.Word(c.At[at - 1]) is "با" or "و") (op, before) = (after.Any(Unlike0.Contains) ? ConditionOps.Neq : after.Any(Alike0.Contains) ? ConditionOps.Eq : null, at - 1);
+            if (op is null) continue;
+            var words = c.At.Take(before).ToList();
+            if (words.Count == 0) continue;
+            var kind = Kind(other.Label);
+            var first = named.Where(x => x.To < c.At[before] && Kind(x.Label) == kind && !PlanParser.SameLabel(x.Label.Label, other.Label.Label)).Select(x => x.Label.Label).FirstOrDefault()
+                // («اگر مبلغ بیشتر از سقف مجاز بود» where «مبلغ درخواستی» was entered)
+                ?? (kind == "date" ? null : LabelFor(text, words, [], [.. labels.Where(l => Kind(l) == kind && !PlanParser.SameLabel(l.Label, other.Label.Label))], kind == "currency"));
+            if (first is null) continue;
+            var condition = new PlanCondition { Text = said, Field = first, Op = op, Value = $"[{other.Label.Label}]" };
+            return negative ? Not(condition) : condition;
+        }
+        return null;
+    }
+
     /// <summary>Information that says how many of a unit of time: «تعداد روز مرخصی»، «میزان ساعت»، «ساعات اضافه‌کار»، but not «ساعت شروع».</summary>
     private static bool Counting(SaidLabel l, string? unit)
     {
@@ -273,7 +326,8 @@ internal static partial class ConditionReader
         // («اگر مرخصی بیشتر از ۵ روز باشد» is about neither «دلیل مرخصی» nor «تاریخ پایان مرخصی»)
         // («تعداد روزها» is not «روزهای مورد نظر»: how many, not which)
         var many = before.Any(i => text.Word(i) == "تعداد");
-        bool Fits(SaidLabel l) => l.Options.Count == 0 && !l.YesNo && !l.Paper && !(LabelTypes.Of(l.Label) is "textarea" or "file" or "files" or "image" && ComposerText.Words(l.Label)[0] is not "مشخصات") && !(many && LabelTypes.Of(l.Label) is null or "text" or "textarea") && !(counts && LabelTypes.Of(l.Label) == "currency") && !(money && ComposerText.Words(l.Label)[0] is "تعداد" or "مدت" or "زمان" or "ساعت" or "طول" or "سابقه" or "سن" or "درصد" or "امتیاز" or "نمره" or "رتبه" or "سطح" or "اولویت" or "ظرفیت")
+        // («اگر ساعت بیشتر از ۴ بود» is how long, not «ساعت پایان»)
+        bool Fits(SaidLabel l) => l.Options.Count == 0 && !l.YesNo && !l.Paper && (LabelTypes.Of(l.Label) != "time" || after.Any(i => text.Raw(i, i).Contains(':'))) && !(LabelTypes.Of(l.Label) is "textarea" or "file" or "files" or "image" && ComposerText.Words(l.Label)[0] is not "مشخصات") && !(many && LabelTypes.Of(l.Label) is null or "text" or "textarea") && !(counts && LabelTypes.Of(l.Label) == "currency") && !(money && ComposerText.Words(l.Label)[0] is "تعداد" or "مدت" or "زمان" or "ساعت" or "طول" or "سابقه" or "سن" or "درصد" or "امتیاز" or "نمره" or "رتبه" or "سطح" or "اولویت" or "ظرفیت")
             && !((money || counts) && (LabelTypes.Of(l.Label) is "textarea" or "date" or "datetime" or "file" or "files" or "nationalCode" or "mobile" or "phone" or "orgUnit" or "email" || ComposerText.Words(l.Label)[0] is "شماره" or "کد" or "شناسه" or "نام" or "عنوان" or "موضوع" or "سریال" or "دلیل" or "علت" or "نوع" or "محل" or "نشانی" or "ادرس" or "وضعیت"));
         // («جمع هزینه‌ها» is no «مبلغ هر هزینه»: a total is information of its own)
         if (before.Any(i => text.Word(i) is "جمع" or "مجموع" or "سرجمع") && !labels.Any(l => Fits(l) && ComposerText.Words(l.Label).Any(w => w is "جمع" or "مجموع" or "سرجمع" or "کل"))) return null;
@@ -322,6 +376,7 @@ internal static partial class ConditionReader
     private static string? Measured(string? phrase, string[] number, bool money)
     {
         var unit = money ? null : number.FirstOrDefault(Lexicon.Counted.Contains);
+        if (!money && phrase is not null && unit is null or "ساعت" && ComposerText.Words(phrase) is ["ساعت" or "ساعات" or "ساعتها"]) return "تعداد ساعت";
         if (phrase is null) return money ? "مبلغ" : unit switch { null => null, "درصد" => "درصد", "نفر" => "تعداد نفرات", _ => "تعداد " + unit };
         var words = ComposerText.Words(phrase);
         // («کاهش قیمت بیش از ۱۰ درصد»: by how much, in hundredths — no amount of money)

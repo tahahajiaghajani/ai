@@ -37,6 +37,14 @@ public class ConditionRangesTests
     [InlineData("کامل isTrue", "کامل isFalse", "Apart")]
     [InlineData("نوع eq ملکی", "مبلغ gt ۵۰ میلیون تومان", "Unknown")]
     [InlineData("نوع gt ملکی", "نوع eq ملکی", "Unknown")]
+    // two pieces of information compared with one another
+    [InlineData("مبلغ gt [سقف]", "مبلغ lte [سقف]", "Apart")]
+    [InlineData("مبلغ gt [سقف]", "مبلغ gte [سقف]", "Narrower")]
+    [InlineData("مبلغ neq [سقف]", "مبلغ lt [سقف]", "Wider")]
+    [InlineData("مبلغ lte [سقف]", "مبلغ gte [سقف]", "Across")]
+    [InlineData("مبلغ eq [سقف]", "مبلغ eq [سقف]", "Same")]
+    [InlineData("مبلغ gt [سقف]", "مبلغ gt [بودجه]", "Unknown")]
+    [InlineData("مبلغ gt [سقف]", "مبلغ gt ۵۰ میلیون تومان", "Unknown")]
     public void Two_conditions_lie_to_each_other_as_they_do(string one, string other, string relation)
     {
         Assert.Equal(relation, ConditionRanges.Of(When(one), When(other)).ToString());

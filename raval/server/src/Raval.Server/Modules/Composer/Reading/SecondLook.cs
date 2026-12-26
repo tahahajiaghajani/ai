@@ -44,6 +44,8 @@ internal static class SecondLook
                     || reading.Who(c).Count > 0 || Enumerable.Range(0, c.At[first]).Any(x => ProcessText.SameWord(text.Word(x), word))) continue;
                 yield return Said(c);
             }
+        // «صبر می‌کنیم»: for how long is not said
+        foreach (var s in read.Steps.Where(s => s.Step is { Kind: StepKinds.Wait } && string.IsNullOrWhiteSpace(s.Step.Wait) && s.Passage.Clauses.Count > 0)) yield return Said(s.Passage.Clauses[0]);
         // «… برای … ایمیل می‌شود»: a message to nobody
         foreach (var s in read.Steps.Where(s => s.Step is { Kind: StepKinds.Notify, Notice.To: null } && s.Passage.Clauses.Count > 0)) yield return Said(s.Passage.Clauses[0]);
         // the same someone twice in a row, with nothing else said of it

@@ -97,6 +97,9 @@ internal sealed class TextEvidence(ProcessReading reading)
     public static IEnumerable<PlanCondition> Conditions(IEnumerable<PlanStep> steps) =>
         steps.SelectMany(s => s.Branches.Select(b => b.When).Append(s.OnlyIf)).OfType<PlanCondition>().SelectMany(c => c.All.Concat(c.Any).Append(c));
 
+    /// <summary>Every information the conditions compare, also the one another is compared with («[سقف مجاز]»).</summary>
+    public static IEnumerable<string> Compared(IEnumerable<PlanStep> steps) => Conditions(steps).SelectMany(c => new[] { c.Field, c.Against }).Where(f => !string.IsNullOrWhiteSpace(f)).Select(f => f!);
+
     private static IEnumerable<PlanActor> Each(PlanActor a) => a.Or is { Count: > 0 } or ? or.Prepend(a) : [a];
 
     /// <summary>The plan's someone is the one the text names, whatever kind each was given.</summary>
