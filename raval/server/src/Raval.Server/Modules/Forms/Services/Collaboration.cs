@@ -48,7 +48,8 @@ public sealed record DigestResult(int Records, int Notifications, bool More);
 /// <item><b>Internal comments</b> (<see cref="RecordSecurity.InternalPredicate"/>): told — in the digest, by a mention,
 /// as the reason someone watches — only to people who read the record through its permissions.</item>
 /// <item><b>Links</b>: relates / blocks / duplicates / parent-child, created with edit permission on the record and
-/// read permission on the other one; the other end is described only to people who can read it.</item>
+/// read permission on the other one, never by the person an open step of the case of either record is about; the other
+/// end is described only to people who can read it.</item>
 /// </list>
 /// </summary>
 public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity security, RecordStore records, AccessService access, AuditService audit,
@@ -825,7 +826,9 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
     /// <summary>
     /// The links of a record (with <paramref name="removed"/> also those taken away, for the activity stream). The other
     /// end is described — form, number, title, status — only when the person can read it; otherwise the link is shown as
-    /// «رکورد محرمانه» with nothing about that record (not even its id).
+    /// «رکورد محرمانه» with nothing about that record (not even its id). <c>canRemove</c>: whether the person may take the
+    /// link away here — editing this record (<c>canEdit</c>), and the other end no record of a case an open step of which
+    /// is about them (<see cref="ManagedByOthers"/>).
     /// </summary>
     public async Task<JsonObject> Links(UserContext who, FormRow form, Guid recordId, bool removed, CancellationToken ct)
     {
@@ -842,13 +845,17 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
             where (l.from_id = @recordId or l.to_id = @recordId) and (@removed or l.removed_at is null)
             order by l.created_at, l.id
             """, new { recordId, removed }, ct)).ToList();
-        var readable = await ReadableRecords(who, links.Select(l => l.FromId == recordId ? l.ToId : l.FromId).Distinct().ToList(), ct);
+        var others = links.Select(l => l.FromId == recordId ? l.ToId : l.FromId).Distinct().ToList();
+        var readable = await ReadableRecords(who, others, ct);
+        // the links whose other end is a record of a case about them stay as its managers leave them
+        var managed = canEdit ? await ManagedByOthers(who, others, ct) : new HashSet<Guid>();
         var items = new JsonArray();
         foreach (var l in links)
         {
             var fromSide = l.FromId == recordId;
             var kind = Seen(l.Kind, fromSide);
-            var other = readable.GetValueOrDefault(fromSide ? l.ToId : l.FromId);
+            var otherId = fromSide ? l.ToId : l.FromId;
+            var other = readable.GetValueOrDefault(otherId);
             items.Add(new JsonObject
             {
                 ["id"] = l.Id,
@@ -858,6 +865,7 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
                 ["createdByName"] = l.CreatedByName,
                 ["removedAt"] = l.RemovedAt,
                 ["removedByName"] = l.RemovedByName,
+                ["canRemove"] = canEdit && l.RemovedAt is null && !managed.Contains(otherId),
                 ["confidential"] = other is null,
                 ["record"] = other is null ? null : new JsonObject
                 {
@@ -877,7 +885,8 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
     /// <summary>
     /// A record's links change as the record page's edit (<see cref="RecordSecurity.CanEdit"/>): EditItems on it, and on a
     /// process case's record ManageLists as well — never by the person an open step of the case is about, who is told why
-    /// (StepSubject: its managers link it).
+    /// (StepSubject: its managers link it). A link is part of both its records, so the other end is asked too
+    /// (<see cref="DemandOtherEnd"/>).
     /// </summary>
     private async Task DemandEdit(UserContext who, FormRow form, RecordRow row, string message, CancellationToken ct)
     {
@@ -885,6 +894,30 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
         if (await security.CanEdit(who, form, current, row, ct: ct)) return;
         if (await security.Can(who, form, current, row.Id, Perm.EditItems, ct: ct) && await security.AboutThem(who, row, ct)) throw StepSubject.Refusal();
         throw ApiException.Forbidden(message);
+    }
+
+    /// <summary>
+    /// Refuses (<see cref="StepSubject.Refusal"/>) a link added to or taken from <paramref name="otherEnd"/> — the record at
+    /// the far end of the one the request is sent to — when it is the record of a case an open step of which is about the
+    /// person: the link changes that record as much as the one it is sent to, and while the step is open its managers
+    /// link it (<see cref="RecordSecurity.AboutThem"/>), not the person from a record of theirs or a colleague's.
+    /// </summary>
+    private async Task DemandOtherEnd(UserContext who, Guid otherEnd, CancellationToken ct)
+    {
+        if ((await ManagedByOthers(who, [otherEnd], ct)).Count > 0) throw StepSubject.Refusal();
+    }
+
+    /// <summary>Of <paramref name="recordIds"/>, the records of a case an open step of which — or of a case of its call tree —
+    /// is about the person (<see cref="RecordSecurity.CasesAboutThem"/>, one read for them all); none for the system.</summary>
+    private async Task<IReadOnlySet<Guid>> ManagedByOthers(UserContext who, IReadOnlyCollection<Guid> recordIds, CancellationToken ct)
+    {
+        if (who.IsSystem || recordIds.Count == 0) return new HashSet<Guid>();
+        var cases = (await db.Query<(Guid Id, Guid Instance)>("""
+            select id, process_instance_id from forms.records where id = any(@ids) and process_instance_id is not null
+            """, new { ids = recordIds.ToArray() }, ct)).ToList();
+        if (cases.Count == 0) return new HashSet<Guid>();
+        var about = await security.CasesAboutThem(who, cases.Select(c => c.Instance).ToList(), ct);
+        return cases.Where(c => about.Contains(c.Instance)).Select(c => c.Id).ToHashSet();
     }
 
     /// <summary>Serialises link changes touching these records (duplicate and single-parent checks).</summary>
@@ -895,7 +928,8 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
     }
 
     /// <summary>Links the record to another one: editing it here (<see cref="DemandEdit"/>), read permission there (a record
-    /// the person cannot read is «not found», exactly like one that does not exist).</summary>
+    /// the person cannot read is «not found», exactly like one that does not exist), and there no record of a case about
+    /// them (<see cref="DemandOtherEnd"/>).</summary>
     public async Task<Guid> AddLink(UserContext who, FormRow form, Guid recordId, LinkInput input, CancellationToken ct)
     {
         who.Require();
@@ -907,6 +941,7 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
         var targetForm = target.FormId == Guid.Empty || target.DeletedAt is not null ? null : await forms.Get(target.FormId, ct);
         if (targetForm is null || !await CanRead(who, targetForm, (await forms.Current(targetForm, ct)).Parsed, input.TargetId, false, ct))
             throw ApiException.NotFound("رکورد مقصد پیدا نشد.");
+        await DemandOtherEnd(who, input.TargetId, ct);
         // a link is part of both records: neither may be in an archived workspace
         await forms.RequireWritable(form);
         await forms.RequireWritable(targetForm);
@@ -936,12 +971,19 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
         return id;
     }
 
-    /// <summary>Takes a link of the record away (editing the record, <see cref="DemandEdit"/>; the link is kept as removed for the stream).</summary>
+    /// <summary>Takes a link of the record away (editing the record, <see cref="DemandEdit"/>, and its other end no record of
+    /// a case about them, <see cref="DemandOtherEnd"/>; the link is kept as removed for the stream).</summary>
     public async Task RemoveLink(UserContext who, FormRow form, Guid recordId, Guid linkId, CancellationToken ct)
     {
         who.Require();
         var (row, _, _) = await records.Readable(who, form, recordId, ct: ct);
         await DemandEdit(who, form, row, "برای برداشتن پیوند اجازهٔ ویرایش این رکورد لازم است.", ct);
+        // a link's ends never change: its other end is asked before the change, whose transaction reads the link again
+        var otherEnd = await db.Scalar<Guid?>("""
+            select case when from_id = @recordId then to_id else from_id end from forms.record_links
+            where id = @linkId and removed_at is null and (from_id = @recordId or to_id = @recordId)
+            """, new { linkId, recordId }, ct) ?? throw ApiException.NotFound("پیوند پیدا نشد.");
+        await DemandOtherEnd(who, otherEnd, ct);
         await forms.RequireWritable(form);
         await db.Tx(async (c, tx) =>
         {

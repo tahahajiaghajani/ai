@@ -189,7 +189,9 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
   of any forms; the other end is shown only when readable (otherwise «رکورد محرمانه» without title or number). A link
   is added or taken away by whoever may edit the record as its page allows (`RecordSecurity.CanEdit`, the links tab's
   `canEdit`: on a process case's record ManageLists as well, and never the person an open step of the case is about —
-  `step_subject`, MODULES.md §2) and read the other end.
+  `step_subject`, MODULES.md §2) and read the other end. A link is part of both its records, so the rule of the step's
+  subject holds at its other end too: a link to the record of a case about them is neither added nor taken away by
+  that person from another record they edit (`step_subject`; the tab's `canRemove` is false for it).
 - **Activity stream** on the record page: history, comments, links, automation runs and process steps of the
   record's case, merged by time, filterable.
 - **Acceptance:** a watcher gets one notification for three quick edits; a mention of an outsider is refused; a link to

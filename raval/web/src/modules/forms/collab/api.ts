@@ -75,6 +75,9 @@ export interface LinkItem {
   createdByName?: string | null;
   removedAt?: string | null;
   removedByName?: string | null;
+  /** whether the person may take the link away here: they edit this record (Links.canEdit), and the other end is no
+   *  record of a case an open step of which is about them — its managers link that record (step_subject) */
+  canRemove: boolean;
   /** the other record exists but the person may not read it: shown as «رکورد محرمانه», nothing else */
   confidential: boolean;
   record: LinkedRecord | null;
