@@ -1,0 +1,34 @@
+The map of Iran's provinces is made by web/scripts/iran-map.py from two public-domain sources: Natural Earth's provinces,
+and NASA's SRTM elevations for the two islands of Hormozgan that Natural Earth leaves out (Greater and Lesser Tunb).
+
+Natural Earth - terms of use
+(LICENSE.md of https://github.com/nvkelso/natural-earth-vector; full terms: http://www.naturalearthdata.com/about/terms-of-use/)
+
+Everything here is public domain.
+
+All versions of Natural Earth raster + vector map data found on this website are in the public domain. You may use the
+maps in any manner, including modifying the content and design, electronic dissemination, and offset printing. The
+primary authors, Tom Patterson and Nathaniel Vaughn Kelso, and all other contributors renounce all financial claim to
+the maps and invites you to use them for personal, educational, and commercial purposes.
+
+No permission is needed to use Natural Earth. Crediting the authors is unnecessary.
+
+However, if you wish to cite the map data, simply use one of the following.
+
+    Short text: Made with Natural Earth.
+
+    Long text: Made with Natural Earth. Free vector and raster map data @ naturalearthdata.com.
+
+The authors provide Natural Earth as a public service and are not responsible for any problems relating to accuracy,
+content, design, and how it is used.
+
+Made with Natural Earth. Free vector and raster map data @ naturalearthdata.com.
+
+NASA Shuttle Radar Topography Mission Global 1 arc second, version 3 (SRTMGL1 v003) - the tile N26E055
+NASA JPL (2013). NASA Shuttle Radar Topography Mission Global 1 arc second. NASA EOSDIS Land Processes Distributed Active
+Archive Center. https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003
+
+The outlines of Greater and Lesser Tunb are traced from this tile's heights (the land above sea level around each
+island). NASA's catalogue gives the collection no access constraints and, as its terms of use, NASA's Earth science data
+use policy (https://earthdata.nasa.gov/earth-observation-data/data-use-policy): NASA shares its Earth science data fully
+and openly, without restrictions on their use. The SRTM elevations are in the public domain.

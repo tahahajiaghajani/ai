@@ -1,0 +1,42 @@
+{
+  "about": "The colour tokens a report's visual may give its series and categories (visual.colors per measure column, visual.categoryColors per value of a grouping), read by the server (Modules/Reports/ChartColors.cs, tests/Raval.Tests/Reports/ChartColorTests.cs) and the web (src/modules/reports/charts/colors.ts, colors.test.ts). The first eight are the chart palette's hues in their order; light is the step on a light surface (the screen, paper), dark the step on a dark one; textOnLight and textOnDark are the text that reads inside a fill of that step (white or the ink, by WCAG contrast). keys: a grouping's raw value in a result row and the key categoryColors names it by (null: never coloured).",
+  "hues": 8,
+  "tokens": [
+    { "name": "blue", "light": "#257de0", "dark": "#338ced", "textOnLight": "#ffffff", "textOnDark": "#1f2937" },
+    { "name": "orange", "light": "#f47230", "dark": "#e76624", "textOnLight": "#1f2937", "textOnDark": "#1f2937" },
+    { "name": "teal", "light": "#00b894", "dark": "#00a888", "textOnLight": "#1f2937", "textOnDark": "#1f2937" },
+    { "name": "yellow", "light": "#f2a600", "dark": "#d28e05", "textOnLight": "#1f2937", "textOnDark": "#1f2937" },
+    { "name": "pink", "light": "#ee7fac", "dark": "#e24d8b", "textOnLight": "#1f2937", "textOnDark": "#1f2937" },
+    { "name": "green", "light": "#008a17", "dark": "#0aac23", "textOnLight": "#ffffff", "textOnDark": "#1f2937" },
+    { "name": "violet", "light": "#6a4ce2", "dark": "#9887ef", "textOnLight": "#ffffff", "textOnDark": "#1f2937" },
+    { "name": "red", "light": "#ec4647", "dark": "#eb6263", "textOnLight": "#1f2937", "textOnDark": "#1f2937" },
+    { "name": "success", "light": "#0aac23", "dark": "#0aac23", "textOnLight": "#1f2937", "textOnDark": "#1f2937" },
+    { "name": "warning", "light": "#fbb315", "dark": "#fbb315", "textOnLight": "#1f2937", "textOnDark": "#1f2937" },
+    { "name": "error", "light": "#dc3c3d", "dark": "#dc3c3d", "textOnLight": "#ffffff", "textOnDark": "#ffffff" },
+    { "name": "info", "light": "#1b64be", "dark": "#338ced", "textOnLight": "#ffffff", "textOnDark": "#1f2937" },
+    { "name": "neutral", "light": "#8c8c8c", "dark": "#8c8c8c", "textOnLight": "#1f2937", "textOnDark": "#1f2937" }
+  ],
+  "keys": [
+    { "raw": "active", "key": "active" },
+    { "raw": "در جریان", "key": "در جریان" },
+    { "raw": "", "key": "" },
+    { "raw": null, "key": "" },
+    { "raw": true, "key": "true" },
+    { "raw": false, "key": "false" },
+    { "raw": 4, "key": "4" },
+    { "raw": -3, "key": "-3" },
+    { "raw": -0, "key": "0" },
+    { "raw": 4.50, "key": "4.5" },
+    { "raw": 0.5, "key": "0.5" },
+    { "raw": 123456789.125, "key": "123456789.125" },
+    { "raw": 1.5e-5, "key": "0.000015" },
+    { "raw": 0.000001, "key": "0.000001" },
+    { "raw": 1e-7, "key": "1e-7" },
+    { "raw": 2.5e-8, "key": "2.5e-8" },
+    { "raw": 1e20, "key": "100000000000000000000" },
+    { "raw": 1e21, "key": "1e+21" },
+    { "raw": 1.25e22, "key": "1.25e+22" },
+    { "raw": [1, 2], "key": null },
+    { "raw": { "a": 1 }, "key": null }
+  ]
+}
