@@ -176,8 +176,11 @@ export function GroupMembers({ group }: { group: any }) {
             width: 200,
             render: (_, m: any) => editable && m.direct && m.source !== "ldap" && (
               <Space>
-                <MemberExpiry saved={m.expiresAt ? String(m.expiresAt).slice(0, 10) : null}
-                  save={async (v) => !!(await run(async () => { await api.put(`/admin/groups/${group.id}/members/${m.userId}`, { expiresAt: v }); return true; }, "ذخیره شد.", after))} />
+                {/* saved once the date is chosen (the calendar closes, focus leaves the field, Enter), not each whole date
+                    typed on the way («۱۴۰۵/۱۱/۲» before «۱۴۰۵/۱۱/۲۸»), nor one the field refuses; a save refused shows the
+                    saved date again */}
+                <JalaliDateInput value={m.expiresAt ? String(m.expiresAt).slice(0, 10) : null} placeholder="تغییر انقضا"
+                  onCommit={async (v) => !!(await run(async () => { await api.put(`/admin/groups/${group.id}/members/${m.userId}`, { expiresAt: v }); return true; }, "ذخیره شد.", after))} />
                 <Popconfirm title="از گروه حذف شود؟" onConfirm={() => run(() => api.del(`/admin/groups/${group.id}/members/${m.userId}`), "حذف شد.", after)}>
                   <Button size="small" type="link" danger>حذف</Button>
                 </Popconfirm>
@@ -186,25 +189,6 @@ export function GroupMembers({ group }: { group: any }) {
           },
         ]} />
     </>
-  );
-}
-
-/**
- * A member's expiry in the members' table, saved once the date is chosen (the calendar closes, focus leaves the field,
- * Enter): saved on every change, each whole date typed on the way was saved («۱۴۰۵/۱۱/۲» before «۱۴۰۵/۱۱/۲۸»), and the
- * list read back after it wrote that date over the text still being typed. Until then the field keeps what is typed;
- * a save refused leaves the saved date in it, and a list read again shows the date saved.
- */
-function MemberExpiry({ saved, save }: { saved: string | null; save: (v: string | null) => Promise<boolean> }) {
-  const [draft, setDraft] = useState(saved);
-  const [shown, setShown] = useState(saved);
-  if (saved !== shown) {
-    setShown(saved);
-    setDraft(saved);
-  }
-  return (
-    <JalaliDateInput value={draft} onChange={setDraft} placeholder="تغییر انقضا"
-      onCommit={async (v) => { if (!(await save(v))) setDraft(saved); }} />
   );
 }
 

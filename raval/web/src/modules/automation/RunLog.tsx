@@ -36,8 +36,9 @@ export function RunLog({ workspaceId, rules, ruleId: initialRule }: { workspaceI
           options={rules.filter((r) => r.permissions.viewRuns).map((r) => ({ value: r.id, label: r.name }))} />
         <Select allowClear style={{ width: 150 }} placeholder="همهٔ نتیجه‌ها" value={status} onChange={(v) => { setStatus(v); reset(); }}
           options={(["ok", "failed", "skipped", "queued", "running"] as const).map((s) => ({ value: s, label: RUN_STATUS[s].label }))} />
-        <div style={{ width: 150 }}><JalaliDateInput value={from} onChange={(v) => { setFrom(v); reset(); }} placeholder="از تاریخ" /></div>
-        <div style={{ width: 150 }}><JalaliDateInput value={to} onChange={(v) => { setTo(v); reset(); }} placeholder="تا تاریخ" /></div>
+        {/* a date the person chose: not each whole date typed on the way, each of which read the runs again */}
+        <div style={{ width: 150 }}><JalaliDateInput value={from} onCommit={(v) => { setFrom(v); reset(); }} placeholder="از تاریخ" /></div>
+        <div style={{ width: 150 }}><JalaliDateInput value={to} onCommit={(v) => { setTo(v); reset(); }} placeholder="تا تاریخ" /></div>
         <Button icon={<ReloadOutlined />} onClick={() => runs.refetch()}>تازه‌سازی</Button>
       </Space>
       {runs.error && <Alert type="error" showIcon message={errorMessage(runs.error)} />}

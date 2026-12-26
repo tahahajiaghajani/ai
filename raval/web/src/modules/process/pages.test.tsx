@@ -1,6 +1,8 @@
 // Pages of the process module as people see them: case numbers, labels and filters. Run: npx vitest run src/modules/process
+import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FormSchema } from "@/components/forms/schema";
+import { faDigits } from "@/lib/persian";
 import type { TaskListItem, TimelineEntry } from "./api";
 import { draftTitle } from "./StartPage";
 import { CasesPage } from "./CasesPage";
@@ -22,6 +24,11 @@ const task = (extra: Partial<TaskListItem> = {}): TaskListItem => ({
   escalationLevel: 0, ...extra,
 });
 const counts = { counts: { current: 1, overdue: 0, unseen: 0, group: 0, followup: 0, cc: 0, drafts: 0 }, queues: [], delegations: 0 };
+/** The text a keystroke leaves in an input. */
+const typeKeystroke = (input: HTMLInputElement, text: string) => act(async () => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+});
 
 describe("case numbers in Persian text", () => {
   it("are isolated left-to-right, or the bidi algorithm shows 1405-00001 as 00001-1405", async () => {
@@ -113,6 +120,40 @@ describe("«پرونده‌ها» filters", () => {
     await waitFor(() => page.router.state.location.search.includes("status=all"), "the cleared filter in the address");
     await waitFor(() => lastStatus() === null, "a request without a status filter");
     expect(statusSelect.textContent).not.toContain("در جریان");
+    await page.unmount();
+  }, 30_000);
+
+  it("filters by a start date once it is chosen, not by each date typed on the way, nor by text the field refuses", async () => {
+    const calls = fakeApi({
+      "GET /instances": () => ({ items: [], total: 0, page: 1, pageSize: 30 }),
+      "GET /processes": () => [],
+      "GET /processes/startable": () => [],
+    });
+    const lists = () => calls.filter((c) => c.path === "/instances");
+    const page = await renderRoutes([{ path: "/cases", element: <CasesPage /> }], "/cases?scope=all");
+    await waitFor(() => lists().length > 0, "the list request");
+    const from = () => page.div.querySelector<HTMLInputElement>("input[placeholder='آغاز از']")!;
+    const search = () => page.div.querySelector<HTMLInputElement>(".ant-input-search input")!;
+    const before = lists().length;
+
+    await act(async () => { from().focus(); });
+    for (let i = 1; i <= "1405/11/28".length; i++) await typeKeystroke(from(), "1405/11/28".slice(0, i));
+    await act(async () => { await new Promise((r) => setTimeout(r, 100)); });
+    expect(lists()).toHaveLength(before);                          // nothing for «۱۴۰۵/۱۱/۲» on the way, nor yet
+    expect(page.router.state.location.search).not.toContain("from=");
+    await act(async () => { search().focus(); });                  // Tab
+    await waitFor(() => page.router.state.location.search.includes("from=2027-02-17"), "the date in the address");
+    await waitFor(() => lists().some((c) => c.query.get("from") === "2027-02-17"), "the list of the date");
+    expect(lists().map((c) => c.query.get("from")).filter(Boolean)).toEqual(["2027-02-17"]);
+
+    const chosen = lists().length;
+    await act(async () => { from().focus(); });
+    for (let i = 1; i <= "1405/12/30".length; i++) await typeKeystroke(from(), "1405/12/30".slice(0, i));   // Esfand has 29
+    await act(async () => { search().focus(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
+    expect(lists()).toHaveLength(chosen);
+    expect(page.router.state.location.search).toContain("from=2027-02-17");
+    expect(from().value).toBe(faDigits("1405/11/28"));
     await page.unmount();
   }, 30_000);
 });

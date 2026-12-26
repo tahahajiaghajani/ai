@@ -102,8 +102,9 @@ export default function AuditPage() {
             <PrincipalPicker types={["user"]} value={filters.actor ?? null} onChange={(p) => set({ actor: p })} placeholder="انجام‌دهنده" />
             <Input allowClear placeholder="نوع مورد" style={{ width: 120 }} className="ltr" onChange={(e) => set({ objectType: e.target.value || undefined })} />
             <Input allowClear placeholder="شناسهٔ مورد" style={{ width: 200 }} className="ltr" onChange={(e) => set({ objectId: e.target.value || undefined })} />
-            <JalaliDateInput value={filters.from ?? null} onChange={(v) => set({ from: v })} placeholder="از تاریخ" />
-            <JalaliDateInput value={filters.to ?? null} onChange={(v) => set({ to: v })} placeholder="تا تاریخ" />
+            {/* a date the person chose: not each whole date typed on the way, each of which searched the log */}
+            <JalaliDateInput value={filters.from ?? null} onCommit={(v) => set({ from: v })} placeholder="از تاریخ" />
+            <JalaliDateInput value={filters.to ?? null} onCommit={(v) => set({ to: v })} placeholder="تا تاریخ" />
           </Space>
           <ErrorAlert error={list.error} />
           <Table size="small" rowKey="id" loading={list.isLoading} dataSource={list.data?.items ?? []}

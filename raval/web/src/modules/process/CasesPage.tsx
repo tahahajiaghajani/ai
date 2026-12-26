@@ -118,8 +118,9 @@ export function CasesPage({ processId: fixedProcess, embedded }: { processId?: s
           <Select allowClear style={{ width: "100%" }} placeholder="مهلت" value={filters.sla} onChange={(v) => set("sla", v)}
             options={Object.entries(SLA).map(([value, s]) => ({ value, label: s.label }))} />
         </Col>
-        <Col flex="150px"><JalaliDateInput placeholder="آغاز از" value={filters.from} onChange={(v) => set("from", v)} /></Col>
-        <Col flex="150px"><JalaliDateInput placeholder="تا" value={params.get("to")} onChange={(v) => set("to", v)} /></Col>
+        {/* a date the person chose goes into the address and the list: not each whole date typed on the way */}
+        <Col flex="150px"><JalaliDateInput placeholder="آغاز از" value={filters.from} onCommit={(v) => set("from", v)} /></Col>
+        <Col flex="150px"><JalaliDateInput placeholder="تا" value={params.get("to")} onCommit={(v) => set("to", v)} /></Col>
         {!board && (
           <Col style={{ display: "flex", alignItems: "center" }}>
             <Checkbox checked={!!filters.incidents} onChange={(e) => set("incidents", e.target.checked ? "1" : null)}>فقط دارای خطا</Checkbox>
