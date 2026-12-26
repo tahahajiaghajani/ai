@@ -657,7 +657,10 @@ every open step is checked against that build too, so a layout that some hour wo
 every hour, naming the case, the step and the hours of the build it would be at hand for; `Demo/DemoTimesCheckTests.cs`
 lays out steps that only another hour of the build shows at hand and sees each refused.
 
-`Demo/DemoTimesTests.cs` seeds the demo on a Sunday night, a Wednesday afternoon and after Nowruz with the clock pinned
+`Demo/DemoTimesTests.cs` seeds the demo with the clock pinned to the builds nearest those goals — a minute before the end
+of a Wednesday's and of a Saturday's hours, a Thursday (the weekend's first day, on which the history ends), the first
+Saturday after the Nowruz holidays before its hours (the history moved back weeks; the same last working day and working
+moment as every build on the days off before it), and a minute after the hours of the last working day before Nowruz —
 and reads the guide's process analysis table, the HR dashboard's clearance tile, the insights of the risks, the leave
 requests and the incoming letters, and the case numbers the guide quotes.
 
