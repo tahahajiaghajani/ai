@@ -1073,8 +1073,11 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   `core.health_alerts`, notification kind `system.alert`; `raval setup` warns of the hosts the settings name that the
   guard refuses, with those entries, `OutboundHosts`), the queue's dead-letter view (`DeadLetterService`: failed and dead jobs grouped by kind and error
   signature, audited bulk retry and discard, job data with secrets masked), metrics
-  in Prometheus text (`/api/admin/metrics`), anonymous probes `/api/health` (database round trip) and
-  `/api/health/ready`, backpressure (`Backlog`: work a person asks for is refused with 429 `queue_full` past the
+  in Prometheus text (`/api/admin/metrics`), anonymous probes `/api/health` (database round trip on the probe's kept
+  connection, and every 30 seconds a new connection as the pool opens one: refused — a changed password, connections
+  switched off, the connection limit — the database is down, by its SQLSTATE; only slow, it is not) and
+  `/api/health/ready` (its own new connection refused: the database check critical, never an error of the probe; what
+  else it cannot read: a warning, logged once), backpressure (`Backlog`: work a person asks for is refused with 429 `queue_full` past the
   person's or the lane's backlog cap, automation runs wait in line; `HeavyWork`: server-wide lines for file
   imports/exports and report runs, 429 `busy`).
 - **Web (admin, group «مدیریت»):** users, groups, org chart, roles, skills and capacity («مهارت‌ها و ظرفیت»), permission levels editor (catalogue),
