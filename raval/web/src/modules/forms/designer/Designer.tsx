@@ -13,6 +13,7 @@ import {
 } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, errorMessage } from "@/app/api";
+import { useSaveShortcut } from "@/app/shortcuts";
 import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { PermissionsButton } from "@/components/PermissionsButton";
@@ -101,11 +102,9 @@ export function DesignerPage() {
     }
   }, [schema, rev, id, qc]);
 
-  useEffect(() => {
-    const h = (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); save(); } };
-    window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
-  }, [save]);
+  // Ctrl+S: the field being edited is left first (a default date's text the field refuses gives back the date it had),
+  // and the schema saved is the one after that
+  useSaveShortcut(save);
 
   // the workflow's checks join the designer's (key "workflow": picked, they open its tab)
   const issues = useMemo<LintIssue[]>(

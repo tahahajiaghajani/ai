@@ -323,8 +323,9 @@ export type JalaliDateInputProps = {
    * focus leaves it, or Enter — if it differs from the value they began with: for a page that acts on the date at once (a
    * save, a query), where onChange would act on each whole date typed on the way («۱۴۰۵/۱۱/۲» before «۱۴۰۵/۱۱/۲۸»).
    * Given without onChange, the field keeps the date being chosen itself and shows the page's value until then; a commit
-   * the page refuses (false, or a promise of false) shows the page's value again. Given with onChange, the page keeps
-   * the value as onChange gives it (the input shows the value).
+   * the page refuses (false, or a promise of false) shows the page's value again, at once, whether the person has left
+   * the field or is still in it. Given with onChange, the page keeps the value as onChange gives it (the input shows the
+   * value).
    */
   onCommit?: (v: string | null) => unknown;
   withTime?: boolean;
@@ -373,7 +374,10 @@ export type JalaliDateInputProps = {
  * an Arabic keyboard are read as the Persian ones.
  *
  * The picker is given a new date only for a value from outside: not on every render, nor for a value it sent coming back
- * (a page that saves it and reads it back), either of which it would write over the text being typed.
+ * (a page that saves it and reads it back), either of which it would write over the text being typed. A value from
+ * outside once the person is done with the date — a commit the page refuses — is shown at once, also to someone still in
+ * the field (a day picked with the keyboard, or Enter, right after typing: the picker, in the pause it gives each
+ * keystroke, would keep the date refused).
  *
  * A date-time calendar stays open once a day is picked, for its time (the picker closes it on every day picked); a click
  * elsewhere, Escape or focus leaving the field close it, as a date's. The input is a combobox whose popup is a dialog, as
@@ -428,6 +432,10 @@ function DateField({ value, onChange, onCommit, withTime, disabled, placeholder,
   const closing = useRef(false);
   // the value when the person began with the field, for onCommit and for text the field does not take
   const began = useRef<string | null | undefined>(undefined);
+  // the person is done with the date (a commit) and still in the field, nothing typed since: a value from outside now —
+  // the page refusing that commit, or keeping another date — is to be shown at once, which the picker, still in the
+  // pause it gives each keystroke, would not do (a day picked with the keyboard, or Enter, right after typing)
+  const committed = useRef(false);
   // a new picker shows the value's text: the picker has no other way to be told its text
   const [generation, setGeneration] = useState(0);
   const [layer, setLayer] = useState(token.zIndexPopupBase + 50);
@@ -444,10 +452,12 @@ function DateField({ value, onChange, onCommit, withTime, disabled, placeholder,
   const given = useRef<{ key: string; generation: number; date: any } | null>(null);
   const holds = useRef<{ key: string; value: string | null }>({ key, value: value ?? null });
   const outside = !!given.current && key !== given.current.key && key !== holds.current.key;
-  if (outside && given.current!.generation === generation && (!within.current || (!value && !given.current!.date))) {
+  if (outside && given.current!.generation === generation && (!within.current || committed.current || (!value && !given.current!.date))) {
     // A value from outside the picker would not show: in a field the person has left within the typing's pause (a save
-    // refused, a value read back), or no value where the picker was given none before either (it would go on showing
-    // the date typed into it). A new picker shows it; one the person is in keeps focus.
+    // refused, a value read back), in one they are still in after a commit with nothing typed since (a save refused after
+    // a day picked with the keyboard or Enter, right after typing), or no value where the picker was given none before
+    // either (it would go on showing the date typed into it). A new picker shows it; one the person is in keeps focus.
+    committed.current = false;
     open.current = false;
     setExpanded(false);
     setGeneration(generation + 1);
@@ -465,9 +475,10 @@ function DateField({ value, onChange, onCommit, withTime, disabled, placeholder,
   /** What the input's text is: the value (what a form sends), text the field refuses, or a date the page set meanwhile. */
   const text = () => readText(input()?.value ?? "", current.current, withTime, minDate, maxDate);
   const commit = () => {
-    const v = holds.current.value;
-    if (began.current !== undefined && shown(v, withTime) !== shown(began.current, withTime)) onCommit?.(v);
+    const [v, from] = [holds.current.value, began.current];
     began.current = within.current ? v : undefined;
+    committed.current = within.current;
+    if (from !== undefined && shown(v, withTime) !== shown(from, withTime)) onCommit?.(v);
   };
   /**
    * Text the field refuses, once the person is done with it: the value they began with again, in the input and for the
@@ -644,7 +655,7 @@ function DateField({ value, onChange, onCommit, withTime, disabled, placeholder,
           // a whole date the field refuses, typed into it: the input says so while it stays
           const warn = warns(shownText, value ?? null, withTime, minDate, maxDate);
           return (
-            <Input ref={ref} id={id} value={shownText} onChange={(e) => { persianDigits(e.target); typing(e); }}
+            <Input ref={ref} id={id} value={shownText} onChange={(e) => { committed.current = false; persianDigits(e.target); typing(e); }}
               disabled={disabled} placeholder={placeholder} status={warn ? "warning" : status} autoComplete="off"
               role="combobox" aria-haspopup="dialog" aria-expanded={expanded}
               aria-controls={expanded ? calendarId : undefined}

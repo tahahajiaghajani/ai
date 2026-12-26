@@ -1354,3 +1354,131 @@ describe("JalaliDateInput, digits typed on an Arabic keyboard", () => {
     expect(stored).toBe("2027-03-19");
   });
 });
+
+// ---- round 6: a commit the page refuses shows the page's date at once, also to someone still in the field — a day picked
+// with the keyboard, or Enter, right after typing: within the pause the picker gives each keystroke it shows no date it
+// is given, so the field kept the date refused (the day picked, the date typed) until the person left it
+describe("JalaliDateInput, a commit refused while the person is still in the field", () => {
+  const saved = "2026-12-03";                                        // ۱۴۰۵/۰۹/۱۲
+  // what is typed, then at once (no pause) how the date is chosen: Enter or Space on a day of the calendar, or Enter on
+  // the text; the date chosen
+  const cases: Array<{ what: string; text: string; how: "a click" | "Enter" | "Space" | "Enter on the text"; day?: number; chosen: string }> = [
+    { what: "half a date", text: "1405/1", how: "Enter", day: 20, chosen: "2026-12-11" },
+    { what: "half a date", text: "1405/1", how: "Space", day: 20, chosen: "2026-12-11" },
+    // the calendar on the picker's ۱۴۰۶/۰۱/۰۱
+    { what: "a day Esfand 1405 lacks", text: "1405/12/30", how: "Enter", day: 20, chosen: "2027-04-09" },
+    { what: "a day Esfand 1405 lacks", text: "1405/12/30", how: "Space", day: 20, chosen: "2027-04-09" },
+    // a whole date: the calendar on its month
+    { what: "a whole date", text: "1405/10/2", how: "Enter", day: 5, chosen: "2026-12-26" },
+    { what: "a whole date", text: "1405/10/20", how: "Enter on the text", chosen: "2027-01-10" },
+    // with the mouse the picker leaves the input as it closes: the field was left, and showed the saved date before too
+    { what: "half a date", text: "1405/1", how: "a click", day: 20, chosen: "2026-12-11" },
+  ];
+  async function choose(c: (typeof cases)[number], input: () => HTMLInputElement) {
+    await type(input(), c.text);
+    if (c.how === "Enter on the text") await press(input(), "Enter");
+    else if (c.how === "a click") await act(async () => {
+      dayOf(c.day!).dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      dayOf(c.day!).click();
+    });
+    else {
+      await press(input(), "ArrowDown");
+      await act(async () => { dayOf(c.day!).focus(); });
+      await press(dayOf(c.day!), c.how === "Enter" ? "Enter" : " ");
+    }
+  }
+  const name = (c: (typeof cases)[number]) => (c.how === "Enter on the text" ? "Enter" : `${c.how} on a day`) + ` right after ${c.what}`;
+
+  for (const c of cases)
+    it(`onCommit alone: ${name(c)}, refused: the page's date at once, focus kept; then a date taken as before`, async () => {
+      const commits: Array<string | null> = [];
+      let refuse = true;
+      function Host() {
+        const [v, setV] = useState<string | null>(saved);
+        return (
+          <>
+            <JalaliDateInput value={v} onCommit={async (x) => { commits.push(x); if (refuse) return false; setV(x); }} />
+            <Input id="next" />
+          </>
+        );
+      }
+      const div = await render(<Host />);
+      const input = () => div.querySelector<HTMLInputElement>("input:not(#next)")!;
+      const tab = async () => { await act(async () => { div.querySelector<HTMLInputElement>("#next")!.focus(); }); await settle(); };
+      await act(async () => { input().focus(); });
+      await choose(c, input);
+      await settle();
+      expect(commits).toEqual([c.chosen]);
+      expect(input().value).toBe(faDigits("1405/09/12"));            // the page's date, at once
+      if (c.how !== "a click") expect(document.activeElement).toBe(input());
+      await pause(900);                                              // past the picker's pause: still the page's
+      expect(input().value).toBe(faDigits("1405/09/12"));
+      expect(input().classList.contains("ant-input-status-warning")).toBe(false);
+      await tab();                                                   // leaving gives nothing more
+      expect(commits).toEqual([c.chosen]);
+      expect(input().value).toBe(faDigits("1405/09/12"));
+
+      // accepted, the same way: the date chosen is shown and given once
+      refuse = false;
+      await act(async () => { input().focus(); });
+      await choose(c, input);
+      await settle();
+      expect(commits).toEqual([c.chosen, c.chosen]);
+      expect(input().value).toBe(faDigits(jalaliOf(c.chosen)));
+      if (c.how !== "a click") expect(document.activeElement).toBe(input());
+      await pause(900);
+      expect(input().value).toBe(faDigits(jalaliOf(c.chosen)));
+      await tab();
+      expect(commits).toEqual([c.chosen, c.chosen]);
+    });
+
+  it("onChange and onCommit: a page that puts its saved date back as it refuses the commit has it shown at once", async () => {
+    const commits: Array<string | null> = [];
+    let stored: string | null = saved;
+    function Host() {
+      const [v, setV] = useState<string | null>(saved);
+      return (
+        <>
+          <JalaliDateInput value={v} onChange={(x) => { stored = x; setV(x); }} onCommit={(x) => { commits.push(x); stored = saved; setV(saved); }} />
+          <Input id="next" />
+        </>
+      );
+    }
+    const div = await render(<Host />);
+    const input = () => div.querySelector<HTMLInputElement>("input:not(#next)")!;
+    await act(async () => { input().focus(); });
+    await type(input(), "1405/10/20");
+    expect(stored).toBe("2027-01-10");
+    await press(input(), "Enter");
+    await settle();
+    expect(commits).toEqual(["2027-01-10"]);
+    expect(stored).toBe(saved);
+    expect(input().value).toBe(faDigits("1405/09/12"));
+    expect(document.activeElement).toBe(input());
+    await pause(900);
+    expect(input().value).toBe(faDigits("1405/09/12"));
+  });
+
+  it("still keeps the text being typed over a date the page sets meanwhile, after a commit too", async () => {
+    // typing again after a commit is no longer being done with the field: a date the page sets then is shown once the
+    // calendar closes, as before — not written over the text under the caret
+    let set = (_: string | null) => {};
+    const commits: Array<string | null> = [];
+    function Host() {
+      const [v, setV] = useState<string | null>(saved);
+      set = setV;
+      return <JalaliDateInput value={v} onChange={setV} onCommit={(x) => commits.push(x)} />;
+    }
+    const div = await render(<Host />);
+    const input = () => div.querySelector("input")!;
+    await act(async () => { input().focus(); });
+    await type(input(), "1405/10/20");
+    await press(input(), "Enter");
+    expect(commits).toEqual(["2027-01-10"]);
+    await edit(input(), faDigits("1405/10/2"));                    // typing again
+    await act(async () => { set("2027-03-01"); });                 // the page sets a date meanwhile
+    expect(input().value).toBe(faDigits("1405/10/2"));
+    await escape(input());
+    expect(input().value).toBe(faDigits("1405/12/10"));
+  });
+});

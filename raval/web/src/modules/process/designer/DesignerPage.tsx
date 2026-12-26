@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, Badge, Button, Dropdown, Input, List, Modal, Space, Spin, Tag, Typography, Upload, message } from "antd";
 import { CheckCircleOutlined, CloudUploadOutlined, DownloadOutlined, ExperimentOutlined, MoreOutlined, RedoOutlined, SaveOutlined, UndoOutlined, UploadOutlined } from "@ant-design/icons";
 import { api, ApiError, errorMessage } from "@/app/api";
+import { useSaveShortcut } from "@/app/shortcuts";
 import { PageHeader } from "@/components/PageHeader";
 import { PermissionsPanel } from "@/components/PermissionsPanel";
 import { PermissionsButton } from "@/components/PermissionsButton";
@@ -72,18 +73,9 @@ export function DesignerPage() {
     const t = setTimeout(() => setModeler(canvas.current?.modeler() ?? null), 0);
     return () => clearTimeout(t);
   }, [xml]);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // e.code: the same key on the Persian layout (where e.key is «س»)
-      if ((e.ctrlKey || e.metaKey) && (e.code === "KeyS" || e.key.toLowerCase() === "s")) { e.preventDefault(); save(); }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  });
-
   // edits made on the canvas so far: «ذخیره نشده» clears only if nothing changed while a save was on its way
   const edits = useRef(0);
-  /** The diagram as it stands, with the text still being typed in a field committed first (Ctrl+S keeps the focus there). */
+  /** The diagram as it stands, with the text still being typed in a field committed first (whatever left the focus there). */
   const snapshot = async () => {
     flushPendingEdits();
     return { xml: await canvas.current!.saveXml(), edits: edits.current };
@@ -113,6 +105,8 @@ export function DesignerPage() {
       setBusy(null);
     }
   };
+  // Ctrl+S (on the Persian layout too): the properties field being edited is left first, so what it was typing is saved
+  useSaveShortcut(save);
 
   const lint = async () => {
     if (!canvas.current || !xml) return;

@@ -2,7 +2,8 @@
 // not each whole date typed on the way (each was saved, and the list read back after it wrote that date over the text
 // still being typed); a save the server refuses leaves the saved date in the field, and text the field refuses (a day
 // its month lacks) saves nothing — not the whole date typed on the way to it. A day picked in the calendar after such
-// text, or after half a date, is saved, once.
+// text, or after half a date, is saved, once. A save refused right after typing (a day picked with the keyboard, Enter)
+// shows the saved date at once, to someone still in the field.
 // Run: npx vitest run src/modules/admin/pages/Groups.test.tsx
 import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -147,6 +148,84 @@ describe("a group's members", () => {
     await act(async () => { search().focus(); });
     await pause(300);
     expect(saves).toEqual(["2026-12-11", "2027-04-09"]);
+    await page.unmount();
+  });
+
+  it("shows the saved date at once when a save chosen with the keyboard right after typing is refused, focus kept", async () => {
+    // A day picked with Enter or Space, or Enter on a whole date, right after typing: within the pause the picker gives
+    // each keystroke it shows no date it is given, and the field, which the person had not left, kept the date refused
+    // (the day picked, the date typed) until they left it — as if it had been saved.
+    let expiresAt: string | null = "2026-12-03T00:00:00Z";
+    let refuse = true;
+    const saves: Array<string | null> = [];
+    fakeApi({
+      "GET /admin/groups/g1/members": () => ({
+        items: [{ userId: "u2", displayName: "سارا احمدی", username: "s.ahmadi", orgUnitName: "حسابداری", direct: true, source: "local", expiresAt, expired: false }],
+        total: 1,
+      }),
+      "PUT /admin/groups/g1/members/u2": (body) => {
+        saves.push(body.expiresAt);
+        if (refuse) return problem(409, "conflict", "عضویت در این فاصله تغییر کرده است.");
+        expiresAt = body.expiresAt ? `${body.expiresAt}T00:00:00Z` : null;
+        return {};
+      },
+    });
+    const page = await renderRoutes([{ path: "/", element: <GroupMembers group={group} /> }], "/");
+    const expiry = () => page.div.querySelector<HTMLInputElement>("input[placeholder='تغییر انقضا']")!;
+    const search = () => page.div.querySelector<HTMLInputElement>(".ant-input-search input")!;
+    const key = async (el: Element, k: string) => act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })); });
+    const day = (n: number) => [...document.querySelectorAll<HTMLElement>(".rmdp-wrapper [data-active='true'] .rmdp-day:not(.rmdp-day-hidden)")]
+      .find((d) => d.textContent === faDigits(n))!;
+    await waitFor(() => !!expiry(), "the member's row");
+
+    const ways: Array<[text: string, how: "Enter" | "Space" | "Enter on the text", chosen: string, shows: string]> = [
+      ["1405/1", "Enter", "2026-12-11", "1405/09/20"],               // half a date: the calendar on Azar 1405
+      ["1405/12/30", "Space", "2027-04-09", "1406/01/20"],           // refused: the calendar on the picker's ۱۴۰۶/۰۱/۰۱
+      ["1405/10/20", "Enter on the text", "2027-01-10", "1405/10/20"],
+    ];
+    for (const [text, how, chosen] of ways) {
+      const before = saves.length;
+      await act(async () => { expiry().focus(); });
+      await type(expiry(), text);
+      if (how === "Enter on the text") await key(expiry(), "Enter");
+      else {
+        await key(expiry(), "ArrowDown");
+        await act(async () => { day(20).focus(); });
+        await key(day(20), how === "Enter" ? "Enter" : " ");
+      }
+      await waitFor(() => saves.length > before, "the save");
+      expect(saves.slice(before)).toEqual([chosen]);
+      // the saved date, well within the picker's pause, and the person still in the field
+      await waitFor(() => expiry().value === faDigits("1405/09/12"), `the saved date back after ${how}`, 500);
+      expect(document.activeElement).toBe(expiry());
+      await pause(800);
+      expect(expiry().value).toBe(faDigits("1405/09/12"));
+      await act(async () => { search().focus(); });                // leaving saves nothing more
+      await pause(200);
+      expect(saves.slice(before)).toEqual([chosen]);
+    }
+
+    // accepted, the same ways: one save with the date chosen, which the field shows
+    refuse = false;
+    for (const [text, how, chosen, shows] of ways) {
+      const before = saves.length;
+      await act(async () => { expiry().focus(); });
+      await type(expiry(), text);
+      if (how === "Enter on the text") await key(expiry(), "Enter");
+      else {
+        await key(expiry(), "ArrowDown");
+        await act(async () => { day(20).focus(); });
+        await key(day(20), how === "Enter" ? "Enter" : " ");
+      }
+      await waitFor(() => saves.length > before, "the save");
+      await waitFor(() => !!page.div.textContent?.includes(faDigits(shows)), "the list read back");
+      expect(saves.slice(before)).toEqual([chosen]);
+      expect(expiry().value).toBe(faDigits(shows));
+      expect(document.activeElement).toBe(expiry());
+      await act(async () => { search().focus(); });
+      await pause(200);
+      expect(saves.slice(before)).toEqual([chosen]);
+    }
     await page.unmount();
   });
 });
