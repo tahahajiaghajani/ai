@@ -59,7 +59,7 @@ public sealed class MetricsService(
         w.Gauge("raval_process_start_time_seconds", "When this server process started (Unix time).", Unix(process.StartTime.ToUniversalTime()));
 
         var database = await probe.Check(ct);
-        w.Gauge("raval_database_up", "PostgreSQL answers this server (1) or not (0).", database.Up ? 1 : 0);
+        w.Gauge("raval_database_up", "PostgreSQL answers this server and takes its new connections (1) or not (0).", database.Up ? 1 : 0);
         w.Gauge("raval_database_latency_seconds", "Time of the last database probe (select 1 on the probe's own connection, and its connect when it opened one).", database.LatencyMs / 1000.0);
 
         IReadOnlyList<LaneState> states = [];

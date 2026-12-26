@@ -93,6 +93,9 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         PrepareDataDir();
         if (Windows) SecureProgramFolder();
         Load();
+        // an installation set up again — the installer has replaced the program by now: until this run has migrated the
+        // database, the server applies no migration of this version on its own (SetupPending), whatever step fails
+        if (_existing is not null) MarkPending();
         if (Windows) StopRunning();
         ChooseNetwork();
         BuildConfig();
@@ -546,9 +549,12 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             hadSchema = done.Count > 0;
             pending = [.. Migrator.Embedded().Select(m => m.Name).Where(n => !done.Contains(n))];
         }
+        // an upgrade of a database (a data folder new to this run too): its migrations are this run's, after its safety backup
+        if (pending.Count > 0 && hadSchema) MarkPending();
         var safety = pending.Count > 0 && hadSchema && !o.NoBackup ? await PreUpgradeBackup(pending.Count) : null;
         log.Step(pending.Count == 0 ? "database schema is up to date" : $"migrations: {pending.Count} to apply");
         await Migrator.MigrateAsync(db.Source, m => log.Info(m));
+        if (SetupPending.Exists(_dataDir)) SetupPending.Clear(_dataDir);
         // the safety backup's dump, recorded once the migrations made its table (core.dump_sizes): the next backup's room is
         // counted from it, not from a part of the tables' data
         if (safety is { } written) await Backups.Measured(_cfg, "pre-upgrade", written.Dump, written.Tables, log);
@@ -557,6 +563,9 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         _usersExist = await db.Scalar<bool>("select exists(select 1 from iam.users where deleted_at is null)");
         NpgsqlConnection.ClearAllPools();
     }
+
+    /// <summary>The data folder is marked until this run has migrated the database (<see cref="SetupPending"/>).</summary>
+    private void MarkPending() => SetupPending.Mark(_dataDir, AppInfo.Version, TehranClock.Format(DateTime.UtcNow));
 
     /// <summary>
     /// The hosts the settings and rows of the database name (SMTP, the SMS gateway, the domain controllers, the AI servers)
@@ -588,11 +597,11 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
     /// <summary>
     /// The safety backup before migrations: pg_dump of the database into <c>pre-upgrade-&lt;time&gt;</c> of the backups
     /// folder (the newest three kept), with raval.json without its secrets and a manifest. Like every backup it leaves
-    /// 2 GB free on its folder's disk: refused before it is written when the estimate says it would not
-    /// (<see cref="BackupService.DumpEstimate"/>, which reads a database of any version), stopped — pg_dump killed — when the
-    /// disk runs out while it is written (<see cref="RoomWatch"/>); a backup that fails takes its folder away. A development
-    /// setup goes on without it; an installation's stops before migrating anything. Returns the dump's size and the
-    /// tables' data as it began, which <see cref="MigrateAndSeed"/> records once migrated, or null when none was written.
+    /// 2 GB free on its folder's disk: refused before it is written when a measured size says it would not
+    /// (<see cref="SafetyRoom"/>), stopped — pg_dump killed — when the disk runs out while it is written
+    /// (<see cref="RoomWatch"/>); a backup that fails takes its folder away. A development setup goes on without it; an
+    /// installation's stops before migrating anything. Returns the dump's size and the tables' data as it began, which
+    /// <see cref="MigrateAndSeed"/> records once migrated, or null when none was written.
     /// </summary>
     private async Task<(long Dump, long? Tables)?> PreUpgradeBackup(int pending)
     {
@@ -647,24 +656,35 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         }
     }
 
-    /// <summary>Why the safety backup would not fit on the backups folder's disk (<see cref="BackupService.RoomRefusal"/>:
-    /// the dump as <see cref="BackupService.DumpEstimate"/> takes it), or null; a database that cannot be asked is not
-    /// checked (pg_dump then says why it cannot reach it).</summary>
+    /// <summary>
+    /// Why the safety backup would not fit on the backups folder's disk (<see cref="BackupService.RoomRefusal"/>), or null.
+    /// Only a measured size refuses it before it is written — a dump recorded, or a good backup of the last week
+    /// (<see cref="BackupService.NextDump"/>): a database no dump was measured of (an upgrade from a version before the
+    /// measures whose nightly backups are off) has only the guess from its tables' data, two or three times what pg_dump
+    /// writes, which would hold the upgrade and its stopped services on a disk the dump fits. Such a dump is refused before
+    /// it begins only when the disk is under 2 GB already; otherwise it is written while the watch stops it before less is
+    /// left (<see cref="RoomWatch"/>). A database that cannot be asked is not checked (pg_dump then says why it cannot reach
+    /// it).
+    /// </summary>
     private async Task<string?> SafetyRoom(string advice)
     {
-        long dump;
+        BackupService.DumpSize dump;
         try
         {
             await using var c = new NpgsqlConnection(PgServer.ConnectionString(_cfg.Db.Host, _cfg.Db.Port, _cfg.Db.Database, _cfg.Db.Username, _cfg.Db.Password ?? "", 15));
             await c.OpenAsync();
-            dump = await BackupService.DumpEstimate(c, CancellationToken.None);
+            dump = await BackupService.NextDump(c, CancellationToken.None);
         }
         catch (Exception e) when (e is NpgsqlException or InvalidOperationException)
         {
             log.Warn($"the room the safety backup needs was not checked: {e.Message}");
             return null;
         }
-        return BackupService.RoomRefusal(_cfg.BackupsDir, Backups.VolumeOf, dump, "the safety backup of the database", advice);
+        if (dump.Measured) return BackupService.RoomRefusal(_cfg.BackupsDir, Backups.VolumeOf, dump.Bytes, "the safety backup of the database", advice);
+        log.Info($"no dump of this database was measured yet (by its tables' data it might take up to {ModelFiles.FormatSize(dump.Bytes)}, usually a " +
+                 $"half or a third of that): the safety backup is written while its disk is watched, and stopped before less than " +
+                 $"{BackupService.MinFreeLeft >> 30} GB is left");
+        return BackupService.RoomRefusal(_cfg.BackupsDir, Backups.VolumeOf, 0, "the safety backup of the database", advice);
     }
 
     // ----- first run, models -----------------------------------------------------------------------------------------
@@ -869,9 +889,22 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         {
             if (_dataDir.Length > 0 && Directory.Exists(Path.Combine(_dataDir, "logs")))
             {
+                // the database not migrated yet by this run (SetupPending): a server of this version started now would migrate it
+                // without the safety backup, and so does not start while it has migrations to apply
+                var unmigrated = SetupPending.Exists(_dataDir);
                 var text = $"{_names.Product} setup failed ({TehranClock.Format(DateTime.UtcNow)}).\r\n\r\nReason: {log.Mask(reason)}\r\n\r\n" +
                            $"Log: {log.FilePath}\r\nFix the cause and run `raval setup` again (from an elevated prompt): it is safe to repeat.\r\n" +
-                           (stillHeld.Count > 0 ? $"Until then {string.Join(" and ", stillHeld)} stay stopped (held); `raval service start` starts them as they are.\r\n" : "");
+                           (unmigrated
+                               ? "The database was not migrated by this setup: until `raval setup` succeeds, the server of this version does not start while it has " +
+                                 "migrations to apply (they are applied by `raval setup`, after its safety backup), and `raval migrate` refuses them " +
+                                 $"({SetupPending.PathIn(_dataDir)}). Only after a backup of your own, `raval setup --no-backup` migrates without the safety backup.\r\n"
+                               : "") +
+                           (stillHeld.Count > 0
+                               ? $"Until then {string.Join(" and ", stillHeld)} stay stopped (held)" +
+                                 (unmigrated
+                                     ? $"; `raval service start` starts them, but {_names.AppService} does not start while this version has migrations to apply.\r\n"
+                                     : "; `raval service start` starts them as they are.\r\n")
+                               : "");
                 File.WriteAllText(Path.Combine(_dataDir, "logs", "setup-error.txt"), text, new UTF8Encoding(false));
             }
         }

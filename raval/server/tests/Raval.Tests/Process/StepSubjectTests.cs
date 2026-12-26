@@ -319,6 +319,63 @@ public class StepSubjectTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(2, await Links());
     }
 
+    /// <summary>
+    /// A link whose other end the person cannot read is answered alike whatever that record is: before, the other end was
+    /// asked whether it is the record of a case about them even when they could not read it, so of two confidential links
+    /// on a record they edit — one to a hidden case about them (a disciplinary review they hold no rights on), one to a
+    /// colleague's — only the first offered no removal and refused it with step_subject, and the person learnt that a case
+    /// about them exists and is open. Neither is now theirs to take away (they read neither end), both refused with the
+    /// same words; a link whose other end they read they take away as before.
+    /// </summary>
+    [DbFact]
+    public async Task ALinkToAHiddenCaseAboutThePersonIsAnsweredAsAnyConfidentialLink()
+    {
+        var w = await Make("sscnf");
+        // the person the case is about holds no rights on its form or its process, only «ویرایش» on a form of their own
+        var personId = await app.CreateUser("sscnf_person", displayName: "کارمند بی‌خبر");
+        await app.Database.Db.Exec("update iam.users set manager_id = @boss where id = @personId", new { boss = w.BossId, personId });
+        using var person = await app.Login("sscnf_person");
+        var mine = await Start(w, personId, "sscnf-1");
+        var colleagues = await Start(w, w.ColleagueId, "sscnf-2");
+        var space = await FormsKit.Workspace(w.Admin, "sscnfown");
+        var own = await FormsKit.Form(w.Admin, space, "sscnf-own", """{"components":[{"type":"text","key":"title","label":"عنوان"}]}""");
+        await Grant(w.Admin, await FormsKit.SecurableOf(w.Admin, own), personId, BuiltinLevels.Edit.Id);
+        var request = (await FormsKit.Create(w.Admin, own, new { title = "درخواست وام" }))["id"]!.GetValue<Guid>();
+        var readable = (await FormsKit.Create(w.Admin, own, new { title = "ضامن" }))["id"]!.GetValue<Guid>();
+        var url = $"/api/forms/{own}/records/{request}";
+        async Task<Guid> Link(Guid target) => (await Ok(w.Admin.PostAsJsonAsync(url + "/links", new { kind = "relates", targetId = target })))["id"]!.GetValue<Guid>();
+        var aboutThem = await Link(mine.Record);
+        var colleague = await Link(colleagues.Record);
+        var plain = await Link(readable);
+        Assert.Equal(HttpStatusCode.NotFound, (await person.GetAsync($"/api/forms/{w.Form}/records/{mine.Record}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await person.GetAsync($"/api/forms/{w.Form}/records/{colleagues.Record}")).StatusCode);
+
+        // the tab shows both as «رکورد محرمانه», neither removable: the same for both
+        var links = await person.GetJson(url + "/links");
+        Assert.True(links["canEdit"]!.GetValue<bool>());
+        JsonNode Item(Guid id) => links["items"]!.AsArray().Single(i => i!["id"]!.GetValue<Guid>() == id)!;
+        foreach (var id in new[] { aboutThem, colleague })
+        {
+            Assert.True(Item(id)["confidential"]!.GetValue<bool>());
+            Assert.False(Item(id)["canRemove"]!.GetValue<bool>(), "a link whose other end the person cannot read was offered for removal");
+        }
+        Assert.True(Item(plain)["canRemove"]!.GetValue<bool>());
+
+        // and taking either away is refused with the same answer, which is not step_subject
+        async Task<(HttpStatusCode Status, string Code, string Title)> Remove(Guid link)
+        {
+            var r = await person.DeleteAsync($"{url}/links/{link}");
+            var body = JsonNode.Parse(await r.Content.ReadAsStringAsync())!;
+            return (r.StatusCode, body["code"]!.GetValue<string>(), body["title"]!.GetValue<string>());
+        }
+        var hiddenCase = await Remove(aboutThem);
+        Assert.Equal((HttpStatusCode.Forbidden, "forbidden", Raval.Modules.Forms.Services.Collaboration.UnreadEndRefusal), hiddenCase);
+        Assert.Equal(hiddenCase, await Remove(colleague));
+        Assert.Equal(0, await app.Database.Db.Scalar<long>(
+            "select count(*) from forms.record_links where id = any(@ids) and removed_at is not null", new { ids = new[] { aboutThem, colleague } }));
+        await Ok(person.DeleteAsync($"{url}/links/{plain}"));
+    }
+
     [DbFact]
     public async Task ThePersonAStepIsAboutDeliversNoMessageOrSignalToTheirCase()
     {

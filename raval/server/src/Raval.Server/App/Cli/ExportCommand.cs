@@ -21,7 +21,8 @@ internal static class ExportCommand
           stored secrets. Like the Operations page's «خروجی کامل», it writes nothing when the estimate says it would leave
           under 2 GB free on its folder's disk (the database twice — in the package and beside it while it is written —
           and every attachment file), unless --force; either way it stops, removing what it wrote, before the disk falls
-          under 2 GB while it writes. The size of its dump is recorded for the next backup's or export's estimate.
+          under 2 GB while it writes. The size of its dump is recorded for the next backup's or export's estimate. A file
+          that is there — another run's of the same --out — is left as it is, and nothing is written (exit code 2).
         """;
 
     public static async Task<int> Run(string[] args)
@@ -37,6 +38,8 @@ internal static class ExportCommand
         if (File.Exists(outFile)) { Console.Error.WriteLine($"error: {outFile} exists"); return 2; }
         using var log = Backups.OpenLog(dataDir, "export", $"raval export {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}");
         RoomWatch? watch = null;
+        // whether the file is this run's (Claim): only then does a failure take it away
+        var claimed = false;
         try
         {
             log.Step($"export into {outFile}");
@@ -48,6 +51,13 @@ internal static class ExportCommand
                 log.Error(refused);
                 return 2;
             }
+            // claimed once the estimate is done: a run of the same --out (or of the same second) has its own package there
+            if (!Claim(outFile))
+            {
+                log.Error($"{outFile} exists: another export writes it or wrote it, and it is left as it is");
+                return 2;
+            }
+            claimed = true;
             var tables = await Backups.Tables(o, log);
             // the room left is watched while the package is written, as the Operations page's export does, --force or not
             // (the estimate before it is what --force passes over)
@@ -70,13 +80,26 @@ internal static class ExportCommand
         catch (Exception e)
         {
             log.Error("EXPORT FAILED: " + (watch?.RanOut == true ? watch.Message : e is SetupException or InvalidOperationException ? e.Message : e.ToString()));
-            BackupPackage.TryDelete(outFile);
+            if (claimed) BackupPackage.TryDelete(outFile);
             return 1;
         }
         finally
         {
             watch?.Dispose();
         }
+    }
+
+    /// <summary>Makes <paramref name="file"/> this run's before it writes: an empty file made in its place as a new file — one
+    /// step that of two runs only one takes — which the package replaces once whole (<see cref="BackupPackage.Write"/>);
+    /// false when the file is there, another run's, which this one then neither replaces nor takes away.</summary>
+    private static bool Claim(string file)
+    {
+        try
+        {
+            using (new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+            return true;
+        }
+        catch (IOException) when (File.Exists(file)) { return false; }
     }
 
     /// <summary>Why the package would not fit on its folder's disk (<see cref="BackupService.RoomRefusal"/>, measured as the

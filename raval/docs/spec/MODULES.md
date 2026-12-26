@@ -1073,8 +1073,11 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   `core.health_alerts`, notification kind `system.alert`; `raval setup` warns of the hosts the settings name that the
   guard refuses, with those entries, `OutboundHosts`), the queue's dead-letter view (`DeadLetterService`: failed and dead jobs grouped by kind and error
   signature, audited bulk retry and discard, job data with secrets masked), metrics
-  in Prometheus text (`/api/admin/metrics`), anonymous probes `/api/health` (database round trip) and
-  `/api/health/ready`, backpressure (`Backlog`: work a person asks for is refused with 429 `queue_full` past the
+  in Prometheus text (`/api/admin/metrics`), anonymous probes `/api/health` (database round trip on the probe's kept
+  connection, and every 30 seconds a new connection as the pool opens one: refused — a changed password, connections
+  switched off, the connection limit — the database is down, by its SQLSTATE; only slow, it is not) and
+  `/api/health/ready` (its own new connection refused: the database check critical, never an error of the probe; what
+  else it cannot read: a warning, logged once), backpressure (`Backlog`: work a person asks for is refused with 429 `queue_full` past the
   person's or the lane's backlog cap, automation runs wait in line; `HeavyWork`: server-wide lines for file
   imports/exports and report runs, 429 `busy`).
 - **Web (admin, group «مدیریت»):** users, groups, org chart, roles, skills and capacity («مهارت‌ها و ظرفیت»), permission levels editor (catalogue),
@@ -1098,8 +1101,15 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   the installation ended before each start, an error exit code when PostgreSQL ends so Windows' recovery actions
   restart it; virtual account `NT SERVICE\RavalDB`, ACLs on the data dir), database + app role
   + extensions (`vector`, `pg_trgm`, `citext`, `pgcrypto`), migrations (an upgrade's after a safety dump into the
-  backups folder's `pre-upgrade-<time>`, under the backups' room rule — refused when the estimate leaves under 2 GB,
-  watched while written, its folder taken away when it fails, its size recorded once migrated; `--no-backup` skips it),
+  backups folder's `pre-upgrade-<time>`, under the backups' room rule — refused before it is written when a measured
+  size (`BackupService.NextDump`: a dump recorded, or a good backup of the last week) leaves under 2 GB or the disk is
+  under 2 GB already (a database never measured is not refused on the guess from its tables' data, two or three times
+  the dump, which held upgrades on disks the dump fitted), watched while written, its folder taken away when it fails,
+  its size recorded once migrated; `--no-backup` skips it; until the run has migrated, the data folder holds
+  `setup-pending.txt` — written as setup starts on an existing installation, the installer having replaced the program
+  — and while it does neither the server's start nor `raval migrate` applies pending migrations (`SetupPending`: the
+  start fails and says why, `raval migrate` exits 2), so a server started after a failed setup never migrates without
+  the safety backup; setup-error.txt and `raval status` say so),
   TLS (bank PFX or a generated
   self-signed certificate for the host name), app service `Raval` (`sc.exe`, virtual account, delayed auto
   start, recovery restart, depends on RavalDB), firewall rule, `setup-url.txt` with the first-run link, model
@@ -1108,7 +1118,10 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   like `raval export`, it writes nothing the estimate says would leave under 2 GB free on its folder's disk unless
   `--force`, and forced or not it watches the disk while it writes — pg_dump killed, a file not copied — and takes its
   folder away once stopped; `--force --no-blobs`, the dump alone, records the dump's size when the estimate refused the
-  nightly backup), `raval restore
+  nightly backup; it names its folder once the estimate is done and claims it — `unfinished.txt` made in it as a new
+  file, until the folder is whole, and the folder holding nothing else — so a run of the same second with the same
+  `--out` and label, as `raval export` of the same `--out` whose file it claims the same way, leaves the other's work as
+  it is and writes nothing, exit code 2), `raval restore
   <file>` (stops the service; a backup or a package restored as a package uploaded on the Operations page is, into
   `<db>__restore` as the application's account and swapped, `docs/spec/DEMO.md` §2.3; keeps the server's key for a
   backup of it, adopts the escrowed key of `--key-file` on other hardware, refuses before replacing anything otherwise

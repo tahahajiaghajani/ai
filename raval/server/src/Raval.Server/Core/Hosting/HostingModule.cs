@@ -19,9 +19,13 @@ public sealed record ProbeCheck(string Key, string Status, string Message);
 /// time, its answer reused for 2 seconds, and what it reads from the database (the monitoring settings, the queue) it
 /// reads on a connection of its own outside the pool (<see cref="DatabaseProbe.Connection"/>) within
 /// <see cref="Budget"/>: a server whose pooled connections are all busy with requests is busy, not out of service, and
-/// still answers before a load balancer gives up on the probe.
+/// still answers before a load balancer gives up on the probe. A new connection the database refuses (a changed
+/// password of the application's account, connections switched off, the connection limit reached: the pool could not
+/// grow either) takes the server out of service like a database that is down; whatever else fails is reported as a
+/// check and logged once, never answered as an error of the probe.
 /// </summary>
-public sealed class ReadinessProbe(DatabaseProbe probe, Db db, RavalOptions options, SettingsService settings, IHostApplicationLifetime lifetime)
+public sealed class ReadinessProbe(DatabaseProbe probe, Db db, RavalOptions options, SettingsService settings, IHostApplicationLifetime lifetime,
+    ILogger<ReadinessProbe> log)
 {
     private static readonly TimeSpan Fresh = TimeSpan.FromSeconds(2);
     /// <summary>How long the reads of the database may take together (beside the probe of <see cref="DatabaseProbe"/>).</summary>
@@ -29,6 +33,8 @@ public sealed class ReadinessProbe(DatabaseProbe probe, Db db, RavalOptions opti
     private readonly Lock _sync = new();
     private (DateTime At, IReadOnlyList<ProbeCheck> Checks)? _last;
     private Task<IReadOnlyList<ProbeCheck>>? _running;
+    /// <summary>The problem of the reads last logged (one check runs at a time), so that a lasting one is logged once.</summary>
+    private string? _told;
 
     public async Task<IReadOnlyList<ProbeCheck>> Check(CancellationToken ct)
     {
@@ -64,7 +70,7 @@ public sealed class ReadinessProbe(DatabaseProbe probe, Db db, RavalOptions opti
         var database = await probe.Check();
         checks.Add(database.Up
             ? new("database", HealthRules.Ok, $"پایگاه داده در {PersianText.FormatNumber((decimal)database.LatencyMs, 1)} میلی‌ثانیه پاسخ داد.")
-            : new("database", HealthRules.Critical, "پایگاه داده در دسترس نیست."));
+            : new("database", HealthRules.Critical, database.Refusal ?? "پایگاه داده در دسترس نیست."));
         var s = new MonitoringSettings();
         ProbeCheck? queue = null;
         if (database.Up)
@@ -73,7 +79,17 @@ public sealed class ReadinessProbe(DatabaseProbe probe, Db db, RavalOptions opti
             try
             {
                 await using var c = probe.Connection();
-                await c.OpenAsync(budget.Token);
+                try
+                {
+                    await c.OpenAsync(budget.Token);
+                }
+                catch (Exception e) when (DbErrors.ConnectionRefused(e))
+                {
+                    // the probe's kept connection answers, but a new one is refused as the pool's would be
+                    checks[0] = new("database", HealthRules.Critical, DatabaseProbe.RefusalText(e));
+                    Tell("PostgreSQL refuses a new connection: " + e.Message);
+                    return Finish(checks, s, null);
+                }
                 s = await Settings(c, budget.Token);
                 var lanes = await c.QueryAsync<(string Lane, double Oldest)>(new CommandDefinition("""
                     select lane, extract(epoch from now() - min(run_at))::float8
@@ -89,7 +105,21 @@ public sealed class ReadinessProbe(DatabaseProbe probe, Db db, RavalOptions opti
             {
                 queue = new("queue", HealthRules.Warning, "وضعیت صف خوانده نشد.");
             }
+            catch (Exception e)
+            {
+                // not the database out of reach (a table or a right missing, a fault): a warning, and the log says why
+                queue = new("queue", HealthRules.Warning, "وضعیت صف خوانده نشد.");
+                Tell("the queue could not be read: " + e.Message, e);
+                return Finish(checks, s, queue);
+            }
+            Tell(null);
         }
+        return Finish(checks, s, queue);
+    }
+
+    /// <summary>The disk's check (by the thresholds read, or their defaults) and the queue's beside the database's.</summary>
+    private IReadOnlyList<ProbeCheck> Finish(List<ProbeCheck> checks, MonitoringSettings s, ProbeCheck? queue)
+    {
         if (HealthRules.Volume(options.DataDir) is { } v)
         {
             var status = HealthRules.Disk(v.Free, v.Total, s);
@@ -98,6 +128,14 @@ public sealed class ReadinessProbe(DatabaseProbe probe, Db db, RavalOptions opti
         }
         if (queue is not null) checks.Add(queue);
         return checks;
+    }
+
+    /// <summary>Logs a problem of the reads once while it lasts (null: the reads worked).</summary>
+    private void Tell(string? problem, Exception? e = null)
+    {
+        if (problem == _told) return;
+        _told = problem;
+        if (problem is not null) log.LogWarning(e, "readiness probe: {Problem}", problem);
     }
 
     /// <summary>The monitoring settings (the disk's and the queue's thresholds), their defaults when they cannot be read:
@@ -125,7 +163,7 @@ public sealed class ReadinessProbe(DatabaseProbe probe, Db db, RavalOptions opti
 /// The probes monitoring systems (Zabbix, PRTG, SCOM, a load balancer) poll without signing in:
 /// <list type="bullet">
 /// <item><c>GET /api/health</c>: the process answers and PostgreSQL answers it — 200 <c>{ok: true, version, database: "up"}</c>,
-/// or 503 with <c>database: "down"</c> while the database is down;</item>
+/// or 503 with <c>database: "down"</c> while the database is down or refuses the server's new connections;</item>
 /// <item><c>GET /api/health/ready</c>: whether the server can take traffic (<see cref="ReadinessProbe"/>), 200 or 503 with the
 /// checks.</item>
 /// </list>
@@ -153,7 +191,7 @@ public sealed class HostingModule : IModule
             var r = await probe.Check(ct);
             return r.Up
                 ? Results.Ok(new { ok = true, version = AppInfo.Version, database = "up", latencyMs = r.LatencyMs })
-                : Results.Json(new { ok = false, version = AppInfo.Version, database = "down", title = "پایگاه داده در دسترس نیست." }, statusCode: 503);
+                : Results.Json(new { ok = false, version = AppInfo.Version, database = "down", title = r.Refusal ?? "پایگاه داده در دسترس نیست." }, statusCode: 503);
         }).AllowAnonymous();
 
         api.MapGet("/health/ready", async (ReadinessProbe readiness, CancellationToken ct) =>

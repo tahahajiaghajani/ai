@@ -304,13 +304,20 @@ public static class ServerHost
     }
 }
 
-/// <summary>Migrations and seed data before the server takes traffic; background services start after it.</summary>
-public sealed class StartupTasks(Db db, AccessService access, HardwareProfile profile, ILogger<StartupTasks> log) : IHostedService
+/// <summary>Migrations and seed data before the server takes traffic; background services start after it. The migrations of
+/// an upgrade `raval setup` has not finished are its own (<see cref="SetupPending"/>): the server does not start with
+/// them pending.</summary>
+public sealed class StartupTasks(Db db, AccessService access, HardwareProfile profile, RavalOptions options, ILogger<StartupTasks> log) : IHostedService
 {
     public async Task StartAsync(CancellationToken ct)
     {
         // the sizing every capacity decision comes from (override: raval.json resources.profile, queue settings per lane)
         log.LogInformation("{Profile}", profile.Describe());
+        if (await SetupPending.Refusal(options.DataDir, db.Source, ct) is { } refused)
+        {
+            log.LogCritical("{Refusal}", refused);
+            throw new InvalidOperationException(refused);
+        }
         await Migrator.MigrateAsync(db.Source, m => log.LogInformation("{Message}", m), ct);
         await Seeder.Run(db, log, ct);
         access.InvalidateSecurables();

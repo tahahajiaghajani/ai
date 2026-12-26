@@ -827,8 +827,9 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
     /// The links of a record (with <paramref name="removed"/> also those taken away, for the activity stream). The other
     /// end is described — form, number, title, status — only when the person can read it; otherwise the link is shown as
     /// «رکورد محرمانه» with nothing about that record (not even its id). <c>canRemove</c>: whether the person may take the
-    /// link away here — editing this record (<c>canEdit</c>), and the other end no record of a case an open step of which
-    /// is about them (<see cref="ManagedByOthers"/>).
+    /// link away here — editing this record (<c>canEdit</c>), reading the other end (as <see cref="RemoveLink"/> asks:
+    /// false for every confidential link alike, so it tells nothing of that record), and the other end no record of a case
+    /// an open step of which is about them (<see cref="ManagedByOthers"/>, asked of the ends they read only).
     /// </summary>
     public async Task<JsonObject> Links(UserContext who, FormRow form, Guid recordId, bool removed, CancellationToken ct)
     {
@@ -847,8 +848,10 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
             """, new { recordId, removed }, ct)).ToList();
         var others = links.Select(l => l.FromId == recordId ? l.ToId : l.FromId).Distinct().ToList();
         var readable = await ReadableRecords(who, others, ct);
-        // the links whose other end is a record of a case about them stay as its managers leave them
-        var managed = canEdit ? await ManagedByOthers(who, others, ct) : new HashSet<Guid>();
+        // a link whose other end they do not read is not theirs to take away; of the others, those whose other end is a
+        // record of a case about them stay as its managers leave them — asked of the readable ends only, so that a
+        // confidential end's case tells nothing through the link
+        var managed = canEdit ? await ManagedByOthers(who, readable.Keys.ToList(), ct) : new HashSet<Guid>();
         var items = new JsonArray();
         foreach (var l in links)
         {
@@ -865,7 +868,7 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
                 ["createdByName"] = l.CreatedByName,
                 ["removedAt"] = l.RemovedAt,
                 ["removedByName"] = l.RemovedByName,
-                ["canRemove"] = canEdit && l.RemovedAt is null && !managed.Contains(otherId),
+                ["canRemove"] = canEdit && l.RemovedAt is null && other is not null && !managed.Contains(otherId),
                 ["confidential"] = other is null,
                 ["record"] = other is null ? null : new JsonObject
                 {
@@ -971,8 +974,14 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
         return id;
     }
 
-    /// <summary>Takes a link of the record away (editing the record, <see cref="DemandEdit"/>, and its other end no record of
-    /// a case about them, <see cref="DemandOtherEnd"/>; the link is kept as removed for the stream).</summary>
+    /// <summary>The refusal of a link whose other end the person cannot read: one answer for every such link, whatever that
+    /// record is (a case about them or a colleague's), so that it tells nothing of it.</summary>
+    internal const string UnreadEndRefusal = "پیوند به رکوردی که اجازهٔ دیدن آن را ندارید برداشته نمی‌شود؛ آن را کسی برمی‌دارد که هر دو رکورد را می‌بیند.";
+
+    /// <summary>Takes a link of the record away: editing the record (<see cref="DemandEdit"/>) and reading its other end, as
+    /// a link is added (a link is part of both its records: one to a record they do not read is refused alike, with
+    /// <see cref="UnreadEndRefusal"/>, before anything about that record is asked), and that end no record of a case about
+    /// them (<see cref="DemandOtherEnd"/>). The link is kept as removed for the stream.</summary>
     public async Task RemoveLink(UserContext who, FormRow form, Guid recordId, Guid linkId, CancellationToken ct)
     {
         who.Require();
@@ -983,6 +992,8 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
             select case when from_id = @recordId then to_id else from_id end from forms.record_links
             where id = @linkId and removed_at is null and (from_id = @recordId or to_id = @recordId)
             """, new { linkId, recordId }, ct) ?? throw ApiException.NotFound("پیوند پیدا نشد.");
+        // read as the links tab reads it (its canRemove): a confidential end is answered alike whatever it is
+        if (!(await ReadableRecords(who, [otherEnd], ct)).ContainsKey(otherEnd)) throw ApiException.Forbidden(UnreadEndRefusal);
         await DemandOtherEnd(who, otherEnd, ct);
         await forms.RequireWritable(form);
         await db.Tx(async (c, tx) =>
