@@ -8,10 +8,9 @@ import { Alert, Button, Space, Spin } from "antd";
 import { PrinterOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { useAuth } from "@/app/auth";
-import { exprScope, fieldMode } from "@/components/forms/FormRenderer";
+import { exprScope, fieldMode, showsAny } from "@/components/forms/FormRenderer";
 import { formatValue } from "@/components/forms/format";
 import { isContainer, type Component, type FieldComponent, type FieldStates } from "@/components/forms/schema";
-import { tryEval } from "@/lib/expr";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import type { CaseFile, TimelineEntry } from "./api";
@@ -200,9 +199,11 @@ function PrintFields({ list, data, scope, states }: { list: Component[]; data: R
       </table>,
     );
   };
+  // the server already left out what this step and the person may not read; a field the data no longer carries is not shown
+  const shown = (f: FieldComponent) => f.type !== "divider" && f.type !== "html" && fieldMode(f, scope, states, true).visible && f.key in data;
   for (const c of list) {
     if (isContainer(c)) {
-      if (c.visibleIf && c.visibleIf.trim() && !tryEval(c.visibleIf, scope, true)) continue;
+      if (!showsAny([c], scope, shown)) continue;
       flush();
       const children: Component[] = c.type === "section" ? c.components ?? [] : c.type === "columns" ? (c.columns ?? []).flatMap((col) => col.components ?? []) : (c.tabs ?? []).flatMap((t) => t.components ?? []);
       rows.push(
@@ -215,9 +216,7 @@ function PrintFields({ list, data, scope, states }: { list: Component[]; data: R
     }
     const f = c as FieldComponent;
     if (f.type === "divider" || f.type === "html") { flush(); continue; }
-    // the server already left out what this step and the person may not read; a field the data no longer carries is not shown
-    if (!fieldMode(f, scope, states, true).visible || !(f.key in data)) continue;
-    pending.push(f);
+    if (shown(f)) pending.push(f);
   }
   flush();
   return <>{rows}</>;
