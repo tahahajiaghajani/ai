@@ -168,6 +168,22 @@ const warns = (text: string, value: string | null, withTime: boolean | undefined
 const typedText = (el?: HTMLElement | null) => (el instanceof HTMLInputElement ? el : el?.querySelector("input"))?.value;
 
 /**
+ * Digits typed on an Arabic keyboard (٠–٩) as the Persian ones (۰–۹), in the text of a change before the picker reads
+ * it: the picker reads Persian and Latin digits only (and shows both as Persian), so a date typed in Arabic ones was no
+ * date to it. The caret stays where it was: the picker puts it back where the change's input says. AntD's Input gives a
+ * change a copy of its input, whose setSelectionRange is the input's own — so its selection is set as properties.
+ */
+function persianDigits(input: HTMLInputElement) {
+  const text = input.value.replace(/[٠-٩]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0x660 + 0x6f0));
+  if (text === input.value) return;
+  const [start, end] = [input.selectionStart, input.selectionEnd];
+  input.value = text;
+  if (start === null || end === null) return;
+  input.selectionStart = start;
+  input.selectionEnd = end;
+}
+
+/**
  * The calendar's z-index: above every layer the input is in — a dialog, a drawer, a popover, nested ones higher (AntD
  * raises a nested overlay's z-index) — and at least AntD's popups' (zIndexPopupBase + 50, its date picker's). The
  * calendar is drawn at the end of the page's body, so this alone stacks it.
@@ -353,6 +369,8 @@ export type JalaliDateInputProps = {
  * not kept. While such a whole date stays in the input, the input shows a warning's ring (half a date, still being typed,
  * none). Enter after such text submits nothing — the form around it would send the value and not the text — and brings
  * the value back; the next Enter is the form's. A value the page set while the person typed is the one shown and kept.
+ * A day picked in the calendar after such text, or after half a date, is the date chosen, and committed. Digits typed on
+ * an Arabic keyboard are read as the Persian ones.
  *
  * The picker is given a new date only for a value from outside: not on every render, nor for a value it sent coming back
  * (a page that saves it and reads it back), either of which it would write over the text being typed.
@@ -403,7 +421,8 @@ function DateField({ value, onChange, onCommit, withTime, disabled, placeholder,
   const byKey = useRef(false);
   const refocus = useRef(false);
   const quiet = useRef(false);
-  // a day picked in a date-time calendar, which the picker closes on every day picked
+  // a day or a time picked in the calendar just now: the picker closes the calendar on every day picked, in the same
+  // click or keystroke, before the input shows that day
   const picked = useRef(false);
   // the picker is closing its calendar: it blurs the input after onClose, which is not the person leaving the field
   const closing = useRef(false);
@@ -625,8 +644,9 @@ function DateField({ value, onChange, onCommit, withTime, disabled, placeholder,
           // a whole date the field refuses, typed into it: the input says so while it stays
           const warn = warns(shownText, value ?? null, withTime, minDate, maxDate);
           return (
-            <Input ref={ref} id={id} value={shownText} onChange={typing} disabled={disabled} placeholder={placeholder}
-              status={warn ? "warning" : status} autoComplete="off" role="combobox" aria-haspopup="dialog" aria-expanded={expanded}
+            <Input ref={ref} id={id} value={shownText} onChange={(e) => { persianDigits(e.target); typing(e); }}
+              disabled={disabled} placeholder={placeholder} status={warn ? "warning" : status} autoComplete="off"
+              role="combobox" aria-haspopup="dialog" aria-expanded={expanded}
               aria-controls={expanded ? calendarId : undefined}
               onFocus={() => { if (!quiet.current) openCalendar(); }}
               // a click on the input opens a calendar Escape closed, focus having stayed in the input
@@ -646,24 +666,28 @@ function DateField({ value, onChange, onCommit, withTime, disabled, placeholder,
         onClose={() => {
           closing.current = true;
           queueMicrotask(() => { closing.current = false; });
-          if (picked.current) {
-            // a day picked in a date-time calendar: it stays open for the time
-            picked.current = false;
-            return false;
-          }
+          const pick = picked.current;
+          picked.current = false;
+          // a day picked in a date-time calendar: it stays open for the time
+          if (pick && withTime) return false;
           open.current = false;
           setExpanded(false);
           if (byKey.current) refocus.current = true;
-          settle();
+          // A date's day picked is the date chosen: the picker shows it as it closes. The input still holds the text
+          // typed before the pick (text the field refuses, half a date) and the page's value is still the one from
+          // before it, so neither is read: as refused text it brought back the value the person began with over the day.
+          if (pick) commit();
+          else settle();
         }}
         onChange={(d: any, options?: { isTyping?: boolean; input?: HTMLElement }) => {
           const typed = options?.isTyping ? typedText(options.input) ?? "" : undefined;
-          if (withTime && typed === undefined) {
-            // picked in the calendar (a day or a time): the close that follows a day picked keeps it open
+          const next = pickedValue(d, withTime, typed);
+          if (typed === undefined && (withTime || (d && next !== undefined))) {
+            // picked in the calendar, a day or a time: the close that follows a day picked keeps a date-time calendar
+            // open (whatever the day), and commits a date's day — one the field takes, not the text cleared
             picked.current = true;
             queueMicrotask(() => { picked.current = false; });
           }
-          const next = pickedValue(d, withTime, typed);
           if (next === undefined) return;
           holds.current = { key: shown(next, withTime), value: next };
           if (next !== (value ?? null)) onChange?.(next);

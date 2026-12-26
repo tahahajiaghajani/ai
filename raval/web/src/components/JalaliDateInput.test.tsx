@@ -11,7 +11,8 @@
 // the person began with once they are done, for the page too: the whole dates typed on the way are not kept, committed
 // or submitted (a press on a submit button finds the value back already). ArrowDown waits for a calendar the popper keeps
 // hidden; a modifier's own keydown (Shift before Shift+Tab)
-// leaves focus on the day; the hour and the minute step round within the day and the hour.
+// leaves focus on the day; the hour and the minute step round within the day and the hour. A day picked in the calendar
+// after such text, or after half a date, is the date chosen (given once); digits typed on an Arabic keyboard are read.
 import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { ConfigProvider, Drawer, Form, Input, Modal, Table, theme as antdTheme, type FormInstance } from "antd";
@@ -666,6 +667,28 @@ describe("JalaliDateInput's date-time calendar", () => {
     expect(input.value).toBe(faDigits("1405/09/22 09:30"));
   });
 
+  it("stays open once a day it does not take is picked (past its last year), and gives nothing", async () => {
+    const calls: Array<string | null> = [];
+    function Host() {
+      const [v, setV] = useState<string | null>("2026-12-03T11:00:00.000Z");    // ۱۴۰۵/۰۹/۱۲ ۱۴:۳۰
+      return <><JalaliDateInput value={v} withTime onChange={(x) => { calls.push(x); setV(x); }} /><Input id="next" /></>;
+    }
+    const div = await render(<Host />);
+    const input = () => div.querySelector<HTMLInputElement>("input:not(#next)")!;
+    await act(async () => { input().focus(); });
+    await edit(input(), faDigits("1680/01/30 10:00"));             // the year 2301: the calendar shows its Farvardin
+    await act(async () => { dayOf(20).click(); });
+    expect(calendar()).not.toBeNull();                             // open, as for any day picked
+    expect(input().getAttribute("aria-expanded")).toBe("true");
+    expect(calls).toEqual([]);
+    await escape(input());
+    expect(calendar()).toBeNull();
+    await act(async () => { div.querySelector<HTMLInputElement>("#next")!.focus(); });
+    await settle();
+    expect(input().value).toBe(faDigits("1405/09/12 14:30"));      // once left, the value it began with
+    expect(calls).toEqual([]);
+  });
+
   it("takes an hour or a minute typed into the calendar, a digit repeated too, and steps them with the arrow keys", async () => {
     const calls: Array<string | null> = [];
     function Host() {
@@ -1201,5 +1224,133 @@ describe("JalaliDateInput's time, stepped", () => {
     shows("23:59");
     expect(calls.at(-1)).toBe("2026-12-03T20:29:00.000Z");
     expect(calendar()).not.toBeNull();
+  });
+});
+
+// ---- round 5: a day picked in the calendar after text the field refuses, or half a date, is the date chosen; digits
+// typed on an Arabic keyboard are read as Persian ones
+describe("JalaliDateInput, a day picked after text it refuses or half a date", () => {
+  // The picker takes the day picked and closes its calendar in the same click or keystroke, before the input shows that
+  // day: the field read the text still typed there as refused and put the value the person began with back over the day
+  // (a whole date typed on the way), or showed the day and committed nothing (none on the way) — a form kept the old day.
+  const before = "2026-12-03";                                       // ۱۴۰۵/۰۹/۱۲
+  const texts = [
+    // the calendar on the picker's ۱۴۰۶/۰۱/۰۱, «۱۴۰۵/۱۲/۳» typed on the way
+    { what: "a day Esfand 1405 lacks", text: "1405/12/30", onWay: "2027-02-22", day: 20, picked: "2027-04-09" },
+    // on «۱۴۰۶/۱۰/۲» typed on the way; the last day ۱۴۰۶/۱۰/۱۵
+    { what: "a day past maxDate", text: "1406/10/20", max: "2028-01-05", onWay: "2027-12-23", day: 10, picked: "2027-12-31" },
+    // on the month of the value the person began with
+    { what: "half a date", text: "1405/1", onWay: before, day: 20, picked: "2026-12-11" },
+  ];
+  const picks: Array<[how: string, pick: (day: () => HTMLElement, input: HTMLInputElement) => Promise<unknown>]> = [
+    // a press as the browser makes it: the field cancels the press, so focus stays in the input; then the click
+    ["a click", (day) => act(async () => {
+      day().dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      day().click();
+    })],
+    ["Enter", async (day, input) => { await press(input, "ArrowDown"); await act(async () => { day().focus(); }); await press(day(), "Enter"); }],
+    ["Space", async (day, input) => { await press(input, "ArrowDown"); await act(async () => { day().focus(); }); await press(day(), " "); }],
+  ];
+  const modes = ["a form", "onChange and onCommit", "onCommit alone"] as const;
+
+  for (const c of texts)
+    for (const [how, pick] of picks)
+      for (const mode of modes)
+        it(`${mode}: ${how} on a day after ${c.what} takes that day, given once`, async () => {
+          let stored: string | null = before;
+          const commits: Array<string | null> = [];
+          const finished: unknown[] = [];
+          let form: FormInstance | undefined;
+          function InForm() {
+            const [f] = Form.useForm();
+            form = f;
+            return (
+              <Form form={f} initialValues={{ until: before }} onFinish={(v) => finished.push(v)}>
+                <Form.Item name="until"><JalaliDateInput maxDate={c.max} /></Form.Item>
+                <Input id="next" />
+                <button type="submit">ثبت</button>
+              </Form>
+            );
+          }
+          function OnPage() {
+            const [v, setV] = useState<string | null>(before);
+            return (
+              <>
+                {mode === "onChange and onCommit"
+                  ? <JalaliDateInput value={v} maxDate={c.max} onChange={(x) => { stored = x; setV(x); }} onCommit={(x) => commits.push(x)} />
+                  : <JalaliDateInput value={v} maxDate={c.max} onCommit={(x) => { commits.push(x); stored = x; setV(x); }} />}
+                <Input id="next" />
+              </>
+            );
+          }
+          const value = () => (mode === "a form" ? form!.getFieldValue("until") : stored);
+          const div = await render(mode === "a form" ? <InForm /> : <OnPage />);
+          const input = () => div.querySelector<HTMLInputElement>("input:not(#next)")!;
+          await act(async () => { input().focus(); });
+          await type(input(), c.text);
+          expect(input().value).toBe(faDigits(c.text));
+          expect(value()).toBe(mode === "onCommit alone" ? before : c.onWay);
+          await pick(() => dayOf(c.day), input());
+          expect(calendar()).toBeNull();
+          expect(input().value).toBe(faDigits(jalaliOf(c.picked)));
+          expect(value()).toBe(c.picked);
+          if (mode !== "a form") expect(commits).toEqual([c.picked]);
+          if (how !== "a click") expect(document.activeElement).toBe(input());
+          // leaving the field afterwards keeps the day and gives nothing more
+          await act(async () => { div.querySelector<HTMLInputElement>("#next")!.focus(); });
+          await settle();
+          expect(input().value).toBe(faDigits(jalaliOf(c.picked)));
+          expect(value()).toBe(c.picked);
+          if (mode !== "a form") expect(commits).toEqual([c.picked]);
+          else {
+            await act(async () => { div.querySelector<HTMLButtonElement>("button[type=submit]")!.click(); });
+            await waitFor(() => finished.length === 1, "the form submitted");
+            expect(finished[0]).toEqual({ until: c.picked });
+          }
+        });
+});
+
+describe("JalaliDateInput, digits typed on an Arabic keyboard", () => {
+  it("reads them as Persian digits: a date typed in them is taken, one it refuses warned and refused, the caret kept", async () => {
+    // The picker reads Persian and Latin digits only: «١٤٠٥/١١/٢٨» was no date to it, while the field read it as one —
+    // no warning, and the text was gone once the person left the field.
+    const arabic = (s: string) => s.replace(/[0-9]/g, (d) => "٠١٢٣٤٥٦٧٨٩"[+d]);
+    let stored: string | null = "2026-12-03";
+    const commits: Array<string | null> = [];
+    function Host() {
+      const [v, setV] = useState<string | null>(stored);
+      return <><JalaliDateInput value={v} onChange={(x) => { stored = x; setV(x); }} onCommit={(x) => commits.push(x)} /><Input id="next" /></>;
+    }
+    const div = await render(<Host />);
+    const input = () => div.querySelector<HTMLInputElement>("input:not(#next)")!;
+    const tab = async () => { await act(async () => { div.querySelector<HTMLInputElement>("#next")!.focus(); }); await settle(); };
+    const warned = () => input().classList.contains("ant-input-status-warning");
+
+    await act(async () => { input().focus(); });
+    await type(input(), arabic("1405/11/28"));
+    expect(input().value).toBe(faDigits("1405/11/28"));             // in Persian digits, as Latin ones are shown
+    expect(stored).toBe("2027-02-17");
+    await tab();
+    expect(input().value).toBe(faDigits("1405/11/28"));
+    expect(commits).toEqual(["2027-02-17"]);
+
+    await act(async () => { input().focus(); });
+    await type(input(), arabic("1405/12/30"));                      // a day Esfand 1405 lacks
+    expect(warned()).toBe(true);
+    await tab();
+    expect(input().value).toBe(faDigits("1405/11/28"));
+    expect(stored).toBe("2027-02-17");
+    expect(commits).toEqual(["2027-02-17"]);
+
+    // one digit typed over the month's, the caret after it: it stays there
+    await act(async () => { input().focus(); });
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input(), faDigits("1405/1") + "٢" + faDigits("/28"));
+      input().setSelectionRange(7, 7);
+      input().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(input().value).toBe(faDigits("1405/12/28"));
+    expect(input().selectionStart).toBe(7);
+    expect(stored).toBe("2027-03-19");
   });
 });
