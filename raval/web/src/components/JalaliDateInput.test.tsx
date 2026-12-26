@@ -3,7 +3,10 @@
 // Its calendar is the 33-year arithmetic (lib/jalali, the server's and SQL's), its times Tehran's clock in any time zone.
 // Its input is AntD's: the theme's look and states, and inside a Form.Item the item's id, ref and error status. Once the
 // calendar closes the input shows the value, whatever was typed; the calendar is drawn over the page, out of the boxes
-// that clip (a table's cell), above the drawer or dialog it opens from, whose focus and clicks it keeps.
+// that clip (a table's cell), above the drawer or dialog it opens from, whose focus and clicks it keeps. The text being
+// typed is not written over (a render, a value read back); Enter after a date the picker refuses sends nothing; a
+// date-time calendar stays open once a day is picked, and its hour and minute take what is typed; the keyboard reaches
+// the days and the time (ArrowDown, Tab) and comes back to the input; onCommit gives the date once it is chosen.
 import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { ConfigProvider, Drawer, Form, Input, Modal, Table, theme as antdTheme, type FormInstance } from "antd";
@@ -508,5 +511,369 @@ describe("JalaliDateInput's calendar", () => {
     await settle();
     expect(calendar()).toBeNull();
     expect(input.value).toBe("");                                  // the time shown in the calendar is no value
+  });
+});
+
+// ---- round 3: what is typed is not written over, a refused date is not sent, a date-time calendar stays open for its
+// time, its hour and minute take what is typed, the keyboard reaches the calendar, and a page can save once
+const pause = (ms: number) => act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+/** A keystroke's event, dispatched; whether its own action (a form's submission, a move of focus) was cancelled. */
+const press = async (el: Element, key: string, init: KeyboardEventInit = {}) => {
+  const e = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
+  await act(async () => { el.dispatchEvent(e); });
+  return e.defaultPrevented;
+};
+/** Sets a field's text as one keystroke leaves it (the caret after it). */
+const edit = (el: HTMLInputElement, text: string) => act(async () => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(el, text);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+});
+const field = (name: "hour" | "minute") => calendar()!.querySelector<HTMLInputElement>(`.rmdp-time-picker input[name=${name}]`)!;
+/** A day of the month the calendar shows. */
+const dayOf = (n: number) =>
+  [...calendar()!.querySelectorAll<HTMLElement>("[data-active='true'] .rmdp-day:not(.rmdp-day-hidden)")].find((d) => d.textContent === faDigits(n))!;
+
+describe("JalaliDateInput while the person types", () => {
+  it("does not write over the text being typed when the page renders again after a pause, or reads the value back late", async () => {
+    let rerender = () => {};
+    const sent: string[] = [];
+    function Host({ late }: { late?: boolean }) {
+      const [v, setV] = useState<string | null>("2026-12-03");
+      const [, setTick] = useState(0);
+      rerender = () => setTick((t) => t + 1);
+      // a page that saves each date and reads it back later (as the members' table did), or keeps it at once
+      return <JalaliDateInput value={v} onChange={(x) => { sent.push(x!); if (late) setTimeout(() => setV(x), 800); else setV(x); }} />;
+    }
+    const div = await render(<><Host /><Host late /></>);
+    const [now, late] = [...div.querySelectorAll("input")];
+
+    await act(async () => { now.focus(); });
+    await type(now, "1405/09/1");                                   // «۱۴۰۵/۰۹/۱» is whole: the page has it
+    await pause(800);                                               // the person stops to look (past the picker's 700 ms)
+    await act(async () => { rerender(); });                         // and the page renders again (a query, a timer)
+    expect(now.value).toBe(faDigits("1405/09/1"));                 // not «۱۴۰۵/۰۹/۰۱» under the caret
+    await type(now, "1405/09/12");
+    expect(sent.at(-1)).toBe("2026-12-03");
+    expect(now.value).toBe(faDigits("1405/09/12"));
+    await escape(now);
+
+    sent.length = 0;
+    await act(async () => { late.focus(); });
+    await type(late, "1405/11/2");
+    expect(sent).toEqual(["2027-01-22"]);
+    await pause(900);                                               // the date read back, after the typing's pause
+    expect(late.value).toBe(faDigits("1405/11/2"));                // not «۱۴۰۵/۱۱/۰۲»
+    await type(late, "1405/11/28");
+    expect(sent.at(-1)).toBe("2027-02-17");
+    expect(late.value).toBe(faDigits("1405/11/28"));
+  });
+
+  it("shows a date the page set while the person typed once the calendar closes, and none once the page clears it", async () => {
+    let set = (_: string | null) => {};
+    function Host() {
+      const [v, setV] = useState<string | null>(null);
+      set = setV;
+      return <JalaliDateInput value={v} onChange={setV} />;
+    }
+    const div = await render(<Host />);
+    const input = () => div.querySelector("input")!;
+    await act(async () => { input().focus(); });
+    await type(input(), "1405/09/1");
+    await act(async () => { set("2027-01-01"); });                 // within the typing's pause: the text stays as typed
+    expect(input().value).toBe(faDigits("1405/09/1"));
+    await escape(input());
+    expect(input().value).toBe(faDigits("1405/10/11"));            // the value, not what was typed before it
+
+    // a date typed into a field the page gave none, then cleared by the page (a filter's «clear»)
+    await act(async () => { set(null); });
+    expect(input().value).toBe("");
+    await act(async () => { input().focus(); });
+    await type(input(), "1405/09/12");
+    await escape(input());
+    await act(async () => { set(null); });
+    expect(input().value).toBe("");
+    // and it still takes a date typed afterwards
+    await act(async () => { input().focus(); });
+    await type(input(), "1405/09/20");
+    await escape(input());
+    expect(input().value).toBe(faDigits("1405/09/20"));
+  });
+
+  it("does not let Enter submit the old value after a day outside minDate and maxDate edited in place", async () => {
+    // the separation-of-duties exception's «until»: no earlier than its first day; the month typed over in place
+    let finished = 0;
+    const div = await render(
+      <Form initialValues={{ until: "2027-02-22" }} onFinish={() => { finished++; }}>
+        <Form.Item name="until"><JalaliDateInput minDate="2027-02-20" maxDate="2027-03-10" /></Form.Item>
+        <button type="submit">ثبت</button>
+      </Form>,
+    );
+    const input = () => div.querySelector("input")!;
+    expect(input().value).toBe(faDigits("1405/12/03"));
+    await act(async () => { input().focus(); });
+    await edit(input(), faDigits("1405/11/03"));                   // a whole date the picker refuses: before the first day
+    expect(await press(input(), "Enter")).toBe(true);              // no submission of 2027-02-22 for what reads ۱۴۰۵/۱۱/۰۳
+    expect(calendar()).toBeNull();
+    expect(input().value).toBe(faDigits("1405/12/03"));
+    expect(finished).toBe(0);
+    await act(async () => { input().focus(); });
+    await edit(input(), faDigits("1406/01/03"));                   // and after the last day
+    expect(await press(input(), "Enter")).toBe(true);
+    expect(input().value).toBe(faDigits("1405/12/03"));
+  });
+});
+
+describe("JalaliDateInput's date-time calendar", () => {
+  it("stays open once a day is picked, for its time; a click elsewhere, Escape and focus leaving close it", async () => {
+    const calls: Array<string | null> = [];
+    function Host() {
+      const [v, setV] = useState<string | null>("2026-12-03T11:00:00.000Z");    // ۱۴۰۵/۰۹/۱۲ ۱۴:۳۰
+      return <><JalaliDateInput value={v} withTime onChange={(x) => { calls.push(x); setV(x); }} /><Input id="next" /></>;
+    }
+    const div = await render(<Host />);
+    const input = div.querySelector<HTMLInputElement>("input:not(#next)")!;
+    await act(async () => { input.focus(); });
+    await act(async () => { dayOf(20).click(); });
+    expect(calls).toEqual(["2026-12-11T11:00:00.000Z"]);           // ۱۴۰۵/۰۹/۲۰ ۱۴:۳۰
+    expect(calendar()).not.toBeNull();                             // open, for the time
+    expect(input.getAttribute("aria-expanded")).toBe("true");
+    await edit(field("hour"), "9");
+    expect(calls.at(-1)).toBe("2026-12-11T06:00:00.000Z");         // ۰۹:۳۰ the same opening
+    expect(input.value).toBe(faDigits("1405/09/20 09:30"));
+    await act(async () => { document.body.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    expect(calendar()).toBeNull();
+    expect(input.getAttribute("aria-expanded")).toBe("false");
+
+    await act(async () => { input.click(); });                     // focus stayed: a click opens it again
+    expect(calendar()).not.toBeNull();
+    await act(async () => { dayOf(21).click(); });
+    expect(calendar()).not.toBeNull();
+    await escape(input);
+    expect(calendar()).toBeNull();
+
+    await act(async () => { input.click(); });
+    await act(async () => { dayOf(22).click(); });
+    await act(async () => { div.querySelector<HTMLInputElement>("#next")!.focus(); });
+    await settle();
+    expect(calendar()).toBeNull();
+    expect(input.value).toBe(faDigits("1405/09/22 09:30"));
+  });
+
+  it("takes an hour or a minute typed into the calendar, a digit repeated too, and steps them with the arrow keys", async () => {
+    const calls: Array<string | null> = [];
+    function Host() {
+      const [v, setV] = useState<string | null>("2026-12-03T11:00:00.000Z");    // ۱۴۰۵/۰۹/۱۲ ۱۴:۳۰
+      return <JalaliDateInput value={v} withTime onChange={(x) => { calls.push(x); setV(x); }} />;
+    }
+    const div = await render(<Host />);
+    const input = div.querySelector("input")!;
+    await act(async () => { input.focus(); });
+    expect(field("hour").value).toBe(faDigits("14"));
+    // «0» typed over the hour, then «9» after the «۰۰» it shows: 09 (the plugin read «۰۰9» as no number)
+    await edit(field("hour"), "0");
+    expect(field("hour").value).toBe(faDigits("00"));
+    await edit(field("hour"), faDigits("00") + "9");
+    expect(field("hour").value).toBe(faDigits("09"));
+    expect(calls.at(-1)).toBe("2026-12-03T06:00:00.000Z");         // ۰۹:۳۰ Tehran
+    // Persian digits, and a digit that makes no hour starting it again
+    await edit(field("hour"), faDigits("09") + "۱");
+    expect(field("hour").value).toBe(faDigits("01"));               // «۹۱» is no hour: ۰۱
+    await edit(field("hour"), faDigits("01") + "۷");
+    expect(field("hour").value).toBe(faDigits("17"));
+    await edit(field("minute"), faDigits("30") + "5");
+    expect(field("minute").value).toBe(faDigits("05"));
+    await edit(field("minute"), faDigits("05") + "x");
+    expect(field("minute").value).toBe(faDigits("05"));             // no digit: unchanged
+    expect(input.value).toBe(faDigits("1405/09/12 17:05"));
+    expect(calls.at(-1)).toBe("2026-12-03T13:35:00.000Z");
+    // ArrowUp and ArrowDown on «۰۰» and «۲۲» (the plugin's own reading made them no number)
+    await edit(field("minute"), "0");
+    expect(await press(field("minute"), "ArrowUp")).toBe(true);
+    expect(field("minute").value).toBe(faDigits("01"));
+    await press(field("minute"), "ArrowDown");
+    await press(field("minute"), "ArrowDown");
+    expect(field("minute").value).toBe(faDigits("59"));
+    expect(field("hour").value).toBe(faDigits("16"));               // as its arrow buttons step it
+    await edit(field("hour"), "22");
+    await press(field("hour"), "ArrowUp");
+    expect(field("hour").value).toBe(faDigits("23"));
+    expect(input.value).toBe(faDigits("1405/09/12 23:59"));
+    expect(calendar()).not.toBeNull();
+  });
+
+  it("shows Tehran's clock when empty, whatever the browser's time zone; a time typed then is the next day's", async () => {
+    const zone = process.env.TZ;
+    process.env.TZ = "America/Los_Angeles";
+    try {
+      const calls: Array<string | null> = [];
+      function Host() {
+        const [v, setV] = useState<string | null>(null);
+        return <JalaliDateInput value={v} withTime onChange={(x) => { calls.push(x); setV(x); }} />;
+      }
+      const div = await render(<Host />);
+      const input = div.querySelector("input")!;
+      const before = valueObject(new Date(), true)!.format("HH");
+      await act(async () => { input.focus(); });
+      const after = valueObject(new Date(), true)!.format("HH");
+      expect([before, after]).toContain(field("hour").value);      // Tehran's hour, not Los Angeles'
+      await edit(field("hour"), "9");
+      await edit(field("minute"), "3");
+      await edit(field("minute"), faDigits("03") + "0");
+      expect([field("hour").value, field("minute").value]).toEqual([faDigits("09"), faDigits("30")]);
+      expect(input.value).toBe("");                                  // no day yet: nothing chosen, nothing filled in
+      expect(calls).toEqual([]);
+      const month = valueObject(new Date(), true)!;
+      await act(async () => { dayOf(10).click(); });
+      expect(calls).toHaveLength(1);
+      expect(input.value).toBe(`${month.format("YYYY/MM")}/${faDigits("10 09:30")}`);   // this month's 10th, Tehran's
+      expect(calendar()).not.toBeNull();
+    } finally {
+      process.env.TZ = zone;
+    }
+  });
+});
+
+describe("JalaliDateInput from the keyboard", () => {
+  it("is a combobox whose dialog ArrowDown enters: its days, then Tab to the hour and the minute and back", async () => {
+    const calls: Array<string | null> = [];
+    function Host() {
+      const [v, setV] = useState<string | null>("2026-12-03T11:00:00.000Z");
+      return <><JalaliDateInput value={v} withTime onChange={(x) => { calls.push(x); setV(x); }} /><Input id="next" /></>;
+    }
+    const div = await render(<Host />);
+    const input = div.querySelector<HTMLInputElement>("input:not(#next)")!;
+    expect(input.getAttribute("role")).toBe("combobox");
+    expect(input.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(input.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => { input.focus(); });
+    await settle();
+    expect(input.getAttribute("aria-expanded")).toBe("true");
+    const dialog = calendar()!;
+    expect(dialog.getAttribute("role")).toBe("dialog");
+    expect(input.getAttribute("aria-controls")).toBe(dialog.id);
+    expect(dialog.getAttribute("aria-label")).toBeTruthy();
+
+    expect(await press(input, "ArrowDown")).toBe(true);
+    expect(document.activeElement).toBe(dialog.querySelector(".rmdp-selected"));      // the chosen day
+    await press(document.activeElement!, "Tab");
+    expect(document.activeElement).toBe(field("hour"));
+    await press(document.activeElement!, "Tab");
+    expect(document.activeElement).toBe(field("minute"));
+    await press(document.activeElement!, "Tab");
+    expect(document.activeElement).toBe(input);                    // back to the input, not out of the page
+    expect(calendar()).not.toBeNull();
+    await press(input, "ArrowDown");
+    await press(document.activeElement!, "Tab", { shiftKey: true });
+    expect(calendar()!.querySelector(".rmdp-header")!.contains(document.activeElement)).toBe(true);
+
+    // a day picked with Enter: the calendar stays open (a date-time's), focus on the day; then the time, then Escape
+    await press(input, "ArrowDown");
+    await act(async () => { dayOf(20).focus(); });
+    await press(dayOf(20), "Enter");
+    expect(calls.at(-1)).toBe("2026-12-11T11:00:00.000Z");
+    expect(calendar()).not.toBeNull();
+    await press(document.activeElement!, "Tab");
+    expect(document.activeElement).toBe(field("hour"));
+    await edit(field("hour"), "8");
+    await press(field("hour"), "Enter");                           // Enter in the time: done
+    expect(calendar()).toBeNull();
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe(faDigits("1405/09/20 08:30"));
+    expect(input.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => { input.click(); });
+    expect(calendar()).not.toBeNull();
+    await press(input, "ArrowDown");
+    await press(document.activeElement!, "Escape");                // Escape in the calendar: closed, focus to the input
+    expect(calendar()).toBeNull();
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("picks a date's day with the keyboard and closes, focus back to the input; ArrowDown opens a closed calendar", async () => {
+    const calls: Array<string | null> = [];
+    function Host() {
+      const [v, setV] = useState<string | null>("2026-12-03");
+      return <JalaliDateInput value={v} onChange={(x) => { calls.push(x); setV(x); }} />;
+    }
+    const div = await render(<Host />);
+    const input = div.querySelector("input")!;
+    await act(async () => { input.focus(); });
+    await escape(input);
+    expect(calendar()).toBeNull();
+    expect(document.activeElement).toBe(input);                    // Escape leaves focus in the field
+    await press(input, "ArrowDown");
+    expect(calendar()).not.toBeNull();
+    await settle();
+    expect(document.activeElement).toBe(calendar()!.querySelector(".rmdp-selected"));
+    await act(async () => { dayOf(14).focus(); });
+    await press(dayOf(14), " ");
+    expect(calls).toEqual(["2026-12-05"]);
+    expect(calendar()).toBeNull();
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe(faDigits("1405/09/14"));
+  });
+
+  it("keeps focus in the field on a press in the calendar, so Escape closes the calendar and the next the dialog", async () => {
+    let cancelled = 0;
+    await render(
+      <Modal open title="مهلت" onCancel={() => { cancelled++; }}>
+        <JalaliDateInput value="2026-12-03T11:00:00.000Z" withTime />
+      </Modal>,
+    );
+    const input = document.querySelector<HTMLInputElement>(".ant-modal input")!;
+    await act(async () => { input.focus(); });
+    const pressOn = (el: Element) => {
+      const e = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+      el.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    // the weekdays' row, a day, an arrow, the time's arrow buttons: no focus taken from the input (to the page's body)
+    for (const part of [".rmdp-week-day", ".rmdp-day", ".rmdp-header .rmdp-arrow-container", ".rmdp-time-picker button", ".rmdp-calendar"])
+      expect(pressOn(calendar()!.querySelector(part)!), part).toBe(true);
+    expect(pressOn(calendar()!)).toBe(true);                       // its padding
+    expect(pressOn(field("hour"))).toBe(false);                    // the hour and minute take it, to be typed into
+    expect(pressOn(input)).toBe(false);
+    await escape(input);
+    expect(calendar()).toBeNull();
+    expect(cancelled).toBe(0);
+    await escape(input);
+    expect(cancelled).toBe(1);
+  });
+});
+
+describe("JalaliDateInput's onCommit", () => {
+  it("gives the date once the person is done with it, not each date typed on the way", async () => {
+    const commits: Array<string | null> = [];
+    function Host() {
+      const [v, setV] = useState<string | null>("2026-12-03");
+      return <><JalaliDateInput value={v} onChange={setV} onCommit={(x) => commits.push(x)} /><Input id="next" /></>;
+    }
+    const div = await render(<Host />);
+    const input = div.querySelector<HTMLInputElement>("input:not(#next)")!;
+    const next = div.querySelector<HTMLInputElement>("#next")!;
+    await act(async () => { input.focus(); });
+    await type(input, "1405/11/28");                               // «…/۱۱/۲» on the way is whole too
+    expect(commits).toEqual([]);
+    await act(async () => { next.focus(); });                      // Tab
+    await settle();
+    expect(commits).toEqual(["2027-02-17"]);
+
+    await act(async () => { input.focus(); });
+    await escape(input);                                           // nothing changed: nothing given
+    await act(async () => { next.focus(); });
+    await settle();
+    expect(commits).toHaveLength(1);
+
+    await act(async () => { input.focus(); });
+    await act(async () => { dayOf(20).click(); });                 // a day picked
+    expect(commits).toEqual(["2027-02-17", "2027-02-09"]);
+    await act(async () => { input.focus(); });
+    await type(input, "1405/11/25");
+    expect(await press(input, "Enter")).toBe(false);               // Enter: done (and the form's)
+    expect(commits.at(-1)).toBe("2027-02-14");
+    await edit(input, "");
+    await act(async () => { next.focus(); });
+    await settle();
+    expect(commits.at(-1)).toBeNull();                             // cleared
+    expect(commits).toHaveLength(4);
   });
 });
