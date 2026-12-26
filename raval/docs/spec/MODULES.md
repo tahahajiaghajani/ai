@@ -438,7 +438,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   record — no grant or share, none taken back, inheritance neither broken nor restored, no classification (Core's
   `IAclChangeRule`, which the process module's `CaseAclRule` fills: an access request they approve too); holding
   ManageLists they change the case's record outside its steps no more — no edit, board move or bulk change, new
-  owner, delete or restore, no one else's comment taken off it, no link added or taken away (the forms module asks
+  owner, delete or restore, no one else's comment taken off it, no link added or taken away — from neither of its ends:
+  a link sent through another record they edit is refused alike (the forms module asks
   `ICaseSteps.AboutThem`, answered — as every such question — from the person's own open steps through the index of the
   open steps' subjects, `tasks_subjects_idx`, never from every open step), and no
   rule of theirs does it for them (its field, status and owner changes fail, run as them or as the system). Each is
@@ -1027,14 +1028,21 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   stored secrets need, never the key; a backup that would leave under 2 GB free on its folder's disk — the dump taken as
   large as the newest one written, scaled by how much the tables' data has grown since (`core.dump_sizes`, migration
   0510: every backup, export, `raval backup` and `raval export` records its dump beside the tables' data as it began;
-  before any, a third of the tables' data and the tables of embeddings whole: `BackupService.DumpEstimate`) and the files
-  the mirror lacks — writes nothing and fails with the reason, told as
+  before any — an install upgraded from a version without the measures — the newest good nightly or manual backup of the
+  last week as its row says, and without one a third of the tables' data and the tables of embeddings whole:
+  `BackupService.DumpEstimate`, whose sizes
+  lock each table as the dump does and so are read without the jobs' lock timeout, waiting as the dump would for a table a
+  VACUUM FULL or an ALTER TABLE holds) and the files the mirror lacks — writes nothing and fails with the reason, told as
   `backup.failed`, naming a folder an earlier version kept in the settings as no longer used; so does a full export —
   the dump twice, in the package and beside it while it is written, and every attachment the database names — told to
   whoever asked for it; the room before a run being an estimate, the run also watches the disk while it writes
-  (`RoomWatch`: rounds as often as a gigabyte a second could take the room left, and a check at each write's end) and
+  (`RoomWatch`: rounds as often as a gigabyte a second, or twice the speed the disk was seen to fill, could take the room
+  left; before each attachment the mirror copies and each entry of a package, which the page cache writes faster than
+  any round, the room it takes is asked of the disk — `Reserve` — and one that would not leave 2 GB is not begun; and a
+  check at each write's end) and
   is stopped — pg_dump killed, the copy ended — failing with the reason and taking away what it wrote, before the room
-  falls under 2 GB (`raval export` too, unless `--force`); the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
+  falls under 2 GB (`raval export` and `raval backup` too, whose `--force` passes over the estimate and never over the
+  watch); the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
   share is measured as itself, never as its path's root; on Linux named by its mount, whose name the system lists with
   a space, a tab, a new line or a backslash escaped — read back), for the health page, the metrics and the alerts too; a run that
   fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package —; once a
@@ -1089,12 +1097,18 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   `RavalDB` (`raval.exe db-service`: PostgreSQL in a job object that ends all of it with the service, leftovers of
   the installation ended before each start, an error exit code when PostgreSQL ends so Windows' recovery actions
   restart it; virtual account `NT SERVICE\RavalDB`, ACLs on the data dir), database + app role
-  + extensions (`vector`, `pg_trgm`, `citext`, `pgcrypto`), migrations, TLS (bank PFX or a generated
+  + extensions (`vector`, `pg_trgm`, `citext`, `pgcrypto`), migrations (an upgrade's after a safety dump into the
+  backups folder's `pre-upgrade-<time>`, under the backups' room rule — refused when the estimate leaves under 2 GB,
+  watched while written, its folder taken away when it fails, its size recorded once migrated; `--no-backup` skips it),
+  TLS (bank PFX or a generated
   self-signed certificate for the host name), app service `Raval` (`sc.exe`, virtual account, delayed auto
   start, recovery restart, depends on RavalDB), firewall rule, `setup-url.txt` with the first-run link, model
   files found next to the installer copied to `<data>\models`. `raval uninstall [--purge]`, `raval status`,
-  `raval backup [--out] [--force]` (raval.json copied without its secrets: no backup holds the master key; like
-  `raval export`, it writes nothing that would leave under 2 GB free on its folder's disk unless `--force`), `raval restore
+  `raval backup [--out] [--no-blobs] [--force]` (raval.json copied without its secrets: no backup holds the master key;
+  like `raval export`, it writes nothing the estimate says would leave under 2 GB free on its folder's disk unless
+  `--force`, and forced or not it watches the disk while it writes — pg_dump killed, a file not copied — and takes its
+  folder away once stopped; `--force --no-blobs`, the dump alone, records the dump's size when the estimate refused the
+  nightly backup), `raval restore
   <file>` (stops the service; a backup or a package restored as a package uploaded on the Operations page is, into
   `<db>__restore` as the application's account and swapped, `docs/spec/DEMO.md` §2.3; keeps the server's key for a
   backup of it, adopts the escrowed key of `--key-file` on other hardware, refuses before replacing anything otherwise

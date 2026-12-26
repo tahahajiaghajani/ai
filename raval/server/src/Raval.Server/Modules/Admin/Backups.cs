@@ -83,19 +83,28 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         var named = false;
         long size;
         int copied;
-        // the room left on the folder's disk, watched while the run writes: the check before it is an estimate
-        using var watch = Watch(folder, "پشتیبان و رونوشت پیوست‌ها", ct);
+        // the room left on the folder's disk, watched while the run writes: the check before it is an estimate. Watched once
+        // the check passed, so a disk already short is refused with the check's reason (nothing written, the folder an
+        // earlier version kept), never as a run stopped while writing
+        RoomWatch? watch = null;
         try
         {
-            await EnsureRoom(folder, ct);
-            // the tables' data as the dump begins, which the next one's room is scaled by (DumpEstimate)
-            var tables = await db.Use(c => Tables(c, ct), ct);
+            TableData tables;
+            // the room and the tables' sizes read a lock of each table (pg_table_size), as the dump does: without the job's
+            // lock timeout they wait as the dump would for a VACUUM FULL or an ALTER TABLE, not fail the backup it would make
+            using (DbLimits.For(DbPath.Maintenance))
+            {
+                await EnsureRoom(folder, ct);
+                // the tables' data as the dump begins, which the next one's room is scaled by (DumpEstimate)
+                tables = await db.Use(c => Tables(c, ct), ct);
+            }
+            watch = Watch(folder, "پشتیبان و رونوشت پیوست‌ها", ct);
             await Dump(partial, watch.Token);
             watch.Check();
             File.Move(partial, path, overwrite: true);
             named = true;
             size = new FileInfo(path).Length;
-            (copied, var bytes, var total) = MirrorBlobs(Path.Combine(folder, "blobs"), watch.Token);
+            (copied, var bytes, var total) = MirrorBlobs(Path.Combine(folder, "blobs"), watch, watch.Token);
             watch.Check();
             watch.Dispose();
             var manifest = new JsonObject
@@ -118,7 +127,7 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         {
             Discard(partial, named ? path : null);
             // stopped because the disk filled up meanwhile (RoomWatch): said as such, whatever the cancellation said
-            var reason = watch.RanOut ? watch.Message : e.Message;
+            var reason = watch is { RanOut: true } ? watch.Message : e.Message;
             var error = reason.Length > 2000 ? reason[^2000..] : reason;
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = @error, duration_ms = @ms where id = @id",
                 new { id, error, ms = (int)sw.ElapsedMilliseconds }, CancellationToken.None);
@@ -131,6 +140,10 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             Discard(partial, named ? path : null);
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = 'لغو شد.' where id = @id", new { id }, CancellationToken.None);
             throw;
+        }
+        finally
+        {
+            watch?.Dispose();
         }
         // the backup is made and recorded: what follows (retention, the sweep, the audit row) never fails it (Housekeep)
         var ms = sw.ElapsedMilliseconds;
@@ -250,19 +263,40 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
 
     /// <summary>
     /// The size the next dump of the database is taken as. The newest dump written — a nightly or manual backup's, a full
-    /// export's, `raval backup`'s or `raval export`'s (<c>core.dump_sizes</c>, migration 0510) — scaled by how much the
-    /// tables' data has grown since it was taken (<see cref="Scaled"/>, never less than it): a size measured in the first
-    /// week of an installation whose nightly backups were then switched off is not the size of a dump two years later.
-    /// Before any (none has succeeded yet, the measures gone with a restore of a database from before them),
-    /// <see cref="FirstDump"/>. An estimate either way: the run watches its disk as it writes (<see cref="RoomWatch"/>).
+    /// export's, `raval backup`'s, `raval export`'s or the one `raval setup` takes before an upgrade (<c>core.dump_sizes</c>,
+    /// migration 0510) — scaled by how much the tables' data has grown since it was taken (<see cref="Scaled"/>, never less
+    /// than it): a size measured in the first week of an installation whose nightly backups were then switched off is not
+    /// the size of a dump two years later. Before any — an install upgraded from a version without the measures, a restore
+    /// of a database from before them — the newest good nightly or manual backup of the last
+    /// <see cref="RecentBackupDays"/> days (its dump, as its row says), and only without one <see cref="FirstDump"/>: two or
+    /// three times what pg_dump writes, it refused on a disk the backups of the nights before fitted, and a refused backup
+    /// measures nothing. An estimate either way: the run watches its disk as it writes (<see cref="RoomWatch"/>). Reads a
+    /// database of any version (<c>raval setup</c> asks before it migrates one).
     /// </summary>
     internal static async Task<long> DumpEstimate(NpgsqlConnection c, CancellationToken ct)
     {
         var now = await Tables(c, ct);
-        var last = await c.QueryFirstOrDefaultAsync<(long Dump, long Tables)>(new CommandDefinition(
-            "select dump_bytes, table_bytes from core.dump_sizes order by measured_at desc, id desc limit 1", cancellationToken: ct));
-        return last.Dump > 0 ? Scaled(last.Dump, last.Tables, now.Total) : FirstDump(now);
+        var (measures, rows) = await c.QuerySingleAsync<(bool, bool)>(new CommandDefinition(
+            "select to_regclass('core.dump_sizes') is not null, to_regclass('core.backups') is not null", cancellationToken: ct));
+        if (measures)
+        {
+            var last = await c.QueryFirstOrDefaultAsync<(long Dump, long Tables)>(new CommandDefinition(
+                "select dump_bytes, table_bytes from core.dump_sizes order by measured_at desc, id desc limit 1", cancellationToken: ct));
+            if (last.Dump > 0) return Scaled(last.Dump, last.Tables, now.Total);
+        }
+        if (rows && await c.ExecuteScalarAsync<long?>(new CommandDefinition("""
+                select size_bytes from core.backups
+                where kind in ('scheduled', 'manual') and status = 'ok' and size_bytes > 0
+                  and finished_at > now() - make_interval(days => @days)
+                order by finished_at desc, id desc limit 1
+                """, new { days = RecentBackupDays }, cancellationToken: ct)) is { } recent)
+            return recent;
+        return FirstDump(now);
     }
+
+    /// <summary>How old a backup may be to stand for the dump when none was measured (<see cref="DumpEstimate"/>): a week,
+    /// in which the tables hardly grow, while the nightly backups write one a night.</summary>
+    internal const int RecentBackupDays = 7;
 
     /// <summary>A dump of <paramref name="dump"/> bytes taken when the tables held <paramref name="then"/> bytes, as large as
     /// it would be with <paramref name="now"/>: in proportion, never smaller (nor past what the room's sums can hold).</summary>
@@ -330,19 +364,19 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
 
     /// <summary>
     /// The refusal of `raval export` or `raval backup` (the command line's English) when <paramref name="needed"/> bytes would
-    /// leave less than <see cref="MinFreeLeft"/> free on the disk of <paramref name="folder"/> — the volume it is on
-    /// (<see cref="Volumes"/>), as the Operations page measures it — or null; a disk whose room cannot be read is not checked.
+    /// leave less than <see cref="MinFreeLeft"/> free on the disk of <paramref name="folder"/> — the volume it is on, as
+    /// <paramref name="measure"/> reads it (<see cref="Volumes"/>, as the Operations page measures it) — or null; a disk whose
+    /// room cannot be read is not checked.
     /// </summary>
-    internal static string? RoomRefusal(string folder, long needed, string what)
+    internal static string? RoomRefusal(string folder, Func<string, (long Free, long Total)?> measure, long needed, string what, string? advice = null)
     {
-        (long Free, long Total) volume;
-        try { volume = Volumes.Measure(folder); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+        if (measure(folder) is not { } volume) return null;
         if (volume.Free - needed >= MinFreeLeft) return null;
         static string Gb(long bytes) => (Math.Max(0, bytes) / 1073741824.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
         return $"not enough room on the disk of {folder}: {what} takes about {Gb(needed)} GB and {Gb(volume.Free)} GB are free; " +
                $"Raval leaves at least {Gb(MinFreeLeft)} GB free on that disk (the database and the attachments are often on it). Nothing was written. " +
-               "Give --out on a disk with room, free some room, or give --force to write it anyway.";
+               (advice ?? "Give --out on a disk with room, free some room, or give --force to pass over this estimate (the disk is still watched while it is " +
+                   $"written, and the run stopped before less than {Gb(MinFreeLeft)} GB is left).");
     }
 
     /// <summary>Throws, naming the folder and what to do, when <paramref name="needed"/> bytes would leave less than
@@ -376,8 +410,9 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         }
     }
 
-    /// <summary>Copies files the mirror does not have yet.</summary>
-    private (int Copied, long Bytes, int Total) MirrorBlobs(string target, CancellationToken ct)
+    /// <summary>Copies files the mirror does not have yet, each once the watch of the disk (<see cref="RoomWatch.Reserve"/>)
+    /// let it: a copy runs at the speed of the page cache, faster than the watch's rounds.</summary>
+    private (int Copied, long Bytes, int Total) MirrorBlobs(string target, RoomWatch watch, CancellationToken ct)
     {
         int copied = 0, total = 0;
         long bytes = 0;
@@ -385,6 +420,7 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         {
             total++;
             if (!lacking) continue;
+            watch.Reserve(length);
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
             try
             {

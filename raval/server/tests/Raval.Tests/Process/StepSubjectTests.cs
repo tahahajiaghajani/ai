@@ -271,7 +271,9 @@ public class StepSubjectTests(TestApp app) : IClassFixture<TestApp>
     /// <summary>
     /// The person an open step of a case is about neither links its record nor takes a link of it away — the links tab
     /// offers it as the record page offers an edit (on a case's record list design as well, never to that person), and
-    /// refuses with why. A case not about them they link; once the step is done, theirs too.
+    /// refuses with why. A link touches both its records, so neither from another record they edit: before, the request
+    /// was asked of the record it was sent to alone, and from a colleague's case they took the managers' link off their own
+    /// case's record and linked it as they chose. A case not about them they link; once the step is done, theirs too.
     /// </summary>
     [DbFact]
     public async Task ThePersonAStepIsAboutNeitherLinksTheCasesRecordNorTakesItsLinksAway()
@@ -289,15 +291,32 @@ public class StepSubjectTests(TestApp app) : IClassFixture<TestApp>
         await Refused(w.Staff.PostAsJsonAsync(url + "/links", new { kind = "blocks", targetId = other.Record }), "a link added");
         Assert.Equal(1, await Links());
         var otherUrl = $"/api/forms/{w.Form}/records/{other.Record}";
-        Assert.True((await w.Staff.GetJson(otherUrl + "/links"))["canEdit"]!.GetValue<bool>());
+        var fromOther = await w.Staff.GetJson(otherUrl + "/links");
+        Assert.True(fromOther["canEdit"]!.GetValue<bool>());
         var third = await Start(w, w.ColleagueId, "sslnk-3");
-        await Ok(w.Staff.PostAsJsonAsync(otherUrl + "/links", new { kind = "duplicates", targetId = third.Record }));
+        var theirs = (await Ok(w.Staff.PostAsJsonAsync(otherUrl + "/links", new { kind = "duplicates", targetId = third.Record })))["id"]!.GetValue<Guid>();
+        // the other end of the managers' link is a record they edit: the tab there offers no removal of it, and neither the
+        // removal nor a link to their case's record made from there goes through
+        bool CanRemove(JsonNode links, Guid id) => links["items"]!.AsArray().Single(i => i!["id"]!.GetValue<Guid>() == id)!["canRemove"]!.GetValue<bool>();
+        Assert.False(CanRemove(fromOther, link));
+        Assert.True(CanRemove(await w.Staff.GetJson(otherUrl + "/links"), theirs));
+        await Refused(w.Staff.DeleteAsync($"{otherUrl}/links/{link}"), "a link taken away from the other end");
+        await Refused(w.Staff.PostAsJsonAsync(otherUrl + "/links", new { kind = "blocks", targetId = c.Record }), "a link added from the other end");
+        await Refused(w.Staff.PostAsJsonAsync(otherUrl + "/links", new { kind = "parent", targetId = c.Record }), "a parent given from the other end");
+        Assert.Equal(1, await Links());
+        Assert.Null(await app.Database.Db.Scalar<DateTime?>("select removed_at from forms.record_links where id = @link", new { link }));
+        // the managers' own links stay theirs to make and take away, from either end
+        var managers = (await Ok(w.Admin.PostAsJsonAsync(otherUrl + "/links", new { kind = "blocks", targetId = c.Record })))["id"]!.GetValue<Guid>();
+        await Ok(w.Admin.DeleteAsync($"{otherUrl}/links/{managers}"));
+        Assert.Equal(1, await Links());
 
         await CompleteHandover(w, c);
         Assert.True((await w.Staff.GetJson(url + "/links"))["canEdit"]!.GetValue<bool>());
-        await Ok(w.Staff.DeleteAsync($"{url}/links/{link}"));
+        Assert.True(CanRemove(await w.Staff.GetJson(otherUrl + "/links"), link));
+        await Ok(w.Staff.DeleteAsync($"{otherUrl}/links/{link}"));
         await Ok(w.Staff.PostAsJsonAsync(url + "/links", new { kind = "blocks", targetId = third.Record }));
-        Assert.Equal(1, await Links());
+        await Ok(w.Staff.PostAsJsonAsync(otherUrl + "/links", new { kind = "parent", targetId = c.Record }));
+        Assert.Equal(2, await Links());
     }
 
     [DbFact]

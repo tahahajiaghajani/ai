@@ -13,7 +13,7 @@ const history = (id: number, at: string, action: HistoryEntry["action"] = "updat
   ({ id, version: id, action, changes: {}, changedByName: "مریم", changedAt: at });
 const link = (id: string, at: string, removedAt?: string): LinkItem => ({
   id, kind: "blocks", label: "مسدودکنندهٔ", createdAt: at, createdByName: "رضا", removedAt: removedAt ?? null, removedByName: removedAt ? "سارا" : null,
-  confidential: true, record: null,
+  confidential: true, record: null, canRemove: !removedAt,
 });
 const run = (id: string, at: string): RunItem =>
   ({ id, ruleId: "r1", ruleName: "قاعده", trigger: "record.updated", depth: 1, status: "ok", actions: [], createdAt: at, actorName: "مریم" });

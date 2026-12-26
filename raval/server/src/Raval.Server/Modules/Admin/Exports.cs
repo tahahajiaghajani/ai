@@ -72,14 +72,21 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
         var written = false;
         long size;
         PackageManifest manifest;
-        // the room left on the folder's disk, watched while the package and the dump beside it are written
-        using var watch = backups.Watch(folder, "خروجی کامل", ct);
+        // the room left on the folder's disk, watched while the package and the dump beside it are written — once the check
+        // before it passed, so a disk already short is refused with the check's reason, never as a run stopped while writing
+        RoomWatch? watch = null;
         try
         {
-            await backups.EnsureExportRoom(folder, ct);
-            // the tables' data as the dump begins, which the next one's room is scaled by (BackupService.DumpEstimate)
-            var tables = await db.Use(c => BackupService.Tables(c, ct), ct);
-            manifest = await BackupPackage.Write(options, options.Db.Database, options.BlobsDir, path, Kind, watch.Token);
+            BackupService.TableData tables;
+            // read without the job's lock timeout, as the dump waits for a table another transaction locks (BackupService.Run)
+            using (DbLimits.For(DbPath.Maintenance))
+            {
+                await backups.EnsureExportRoom(folder, ct);
+                // the tables' data as the dump begins, which the next one's room is scaled by (BackupService.DumpEstimate)
+                tables = await db.Use(c => BackupService.Tables(c, ct), ct);
+            }
+            watch = backups.Watch(folder, "خروجی کامل", ct);
+            manifest = await BackupPackage.Write(options, options.Db.Database, options.BlobsDir, path, Kind, watch.Token, watch.Reserve);
             written = true;
             watch.Check();
             watch.Dispose();
@@ -97,7 +104,7 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
         {
             if (written) Discard(path);
             // stopped because the disk filled up meanwhile (RoomWatch): said as such, whatever the cancellation said
-            var reason = watch.RanOut ? watch.Message : e.Message;
+            var reason = watch is { RanOut: true } ? watch.Message : e.Message;
             var error = reason.Length > 2000 ? reason[^2000..] : reason;
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = @error, duration_ms = @ms where id = @id",
                 new { id, error, ms = (int)sw.ElapsedMilliseconds }, CancellationToken.None);
@@ -110,6 +117,10 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
             if (written) Discard(path);
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = 'لغو شد.' where id = @id", new { id }, CancellationToken.None);
             throw;
+        }
+        finally
+        {
+            watch?.Dispose();
         }
         // the package is made and recorded: what follows (retention, the sweep, the audit row) never fails it (BackupService.Housekeep)
         var ms = sw.ElapsedMilliseconds;

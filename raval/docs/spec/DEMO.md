@@ -96,14 +96,17 @@ Rights:
   and two of them would leave the next export no room).
 
 `raval export [--out FILE] [--force] [--data-dir DIR] [--pg-bin DIR]` does the same from the command line, with the
-same room rule (exit 2 and nothing written when the package would leave under 2 GB free on its folder's disk, unless
-`--force`; `raval backup` has the rule too, for its dump and the attachment files it copies). The dump is taken as the
+same room rule (exit 2 and nothing written when the estimate says the package would leave under 2 GB free on its
+folder's disk, unless `--force`, which passes over the estimate and never over the watch below; `raval backup` has the
+rule too, for its dump and the attachment files it copies). The dump is taken as the
 newest one written — a backup's, an export's, `raval backup`'s or `raval export`'s, recorded with the tables' data as it
 began (`core.dump_sizes`) — scaled by how much the tables have grown since, never less: a dump of an installation's
-first week does not stand for it two years later, after its nightly backups were switched off. Before any, it is a third
-of the tables' data (the tables of embeddings whole). Since that is an estimate, the export, the backups and `raval
-export` without `--force` also watch the disk while they write and stop before it falls under 2 GB, taking away what
-they wrote (`RoomWatch`); a forced `raval backup` records its dump, so one run corrects an estimate that refused one.
+first week does not stand for it two years later, after its nightly backups were switched off. Before any (an install
+upgraded from a version without the measures), the newest good nightly or manual backup of the last week stands for it;
+without one either, it is a third of the tables' data (the tables of embeddings whole). Since that is an estimate, the export, the backups, `raval
+export` and `raval backup` — forced or not — also watch the disk while they write and stop before it falls under 2 GB,
+taking away what they wrote (`RoomWatch`); `raval backup --force --no-blobs` records its dump, so one run of the dump
+alone corrects an estimate that refused one (the folder it prints is not pruned: delete it unless it is kept).
 
 ### 2.3 Import (restore from a file)
 

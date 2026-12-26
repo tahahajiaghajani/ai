@@ -12,7 +12,8 @@ import { RecordPicker } from "./RecordPicker";
 
 /**
  * The record's links to records of any forms, grouped by kind (the other end of a link made there shows the inverse kind).
- * A record the person cannot read is «رکورد محرمانه» — the server sends nothing else about it.
+ * A record the person cannot read is «رکورد محرمانه» — the server sends nothing else about it. A link is taken away only
+ * where the server says it may be (`canRemove`): never one whose other end is the record of a case about the person.
  */
 export function LinksPanel({ formId, recordId }: { formId: string; recordId: string }) {
   const qc = useQueryClient();
@@ -48,7 +49,7 @@ export function LinksPanel({ formId, recordId }: { formId: string; recordId: str
             dataSource={g.items}
             renderItem={(l) => (
               <List.Item
-                actions={canEdit ? [
+                actions={canEdit && l.canRemove ? [
                   <Popconfirm key="r" title="این پیوند برداشته شود؟" okText="بردار" cancelText="انصراف" onConfirm={() => remove(l)}>
                     <Tooltip title="برداشتن پیوند"><Button size="small" type="text" danger icon={<DisconnectOutlined />} /></Tooltip>
                   </Popconfirm>,

@@ -93,7 +93,11 @@ public static class BackupPackage
     /// counts and the list of files come from one snapshot of the database (pg_dump --snapshot), so they agree with each
     /// other while the server keeps working. pg_dump is db.pgBinDir's, else the one on PATH; it signs in as the application.
     /// </summary>
-    public static async Task<PackageManifest> Write(RavalOptions options, string database, string blobsDir, string outFile, string kind, CancellationToken ct)
+    /// <param name="reserve">asked for the bytes of each entry before it is written — the dump's, each file's — by the watch
+    /// of the disk the package is written to (<see cref="RoomWatch.Reserve"/>): entries are stored, not compressed, and
+    /// written faster than its rounds</param>
+    public static async Task<PackageManifest> Write(RavalOptions options, string database, string blobsDir, string outFile, string kind, CancellationToken ct,
+        Action<long>? reserve = null)
     {
         if (!Kinds.Contains(kind)) throw new ArgumentException($"unknown package kind '{kind}'", nameof(kind));
         var target = Path.GetFullPath(outFile);
@@ -166,13 +170,15 @@ public static class BackupPackage
             {
                 var m = zip.CreateEntry(ManifestEntry, CompressionLevel.Optimal);
                 await using (var s = m.Open()) await JsonSerializer.SerializeAsync(s, manifest, ManifestJson, ct);
+                reserve?.Invoke(dumpInfo.Length);
                 var d = zip.CreateEntry(DumpEntry, CompressionLevel.NoCompression);
                 await using (var s = d.Open())
                 await using (var src = File.OpenRead(tempDump))
                     await src.CopyToAsync(s, 1 << 20, ct);
-                foreach (var (rel, full, _) in present)
+                foreach (var (rel, full, bytes) in present)
                 {
                     ct.ThrowIfCancellationRequested();
+                    reserve?.Invoke(bytes);
                     var e = zip.CreateEntry(BlobsPrefix + rel, CompressionLevel.NoCompression);
                     await using var s = e.Open();
                     await using var src = File.OpenRead(full);

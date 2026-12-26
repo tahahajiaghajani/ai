@@ -49,6 +49,29 @@ public static class ValueText
     }
 
     /// <summary>
+    /// How the database reads the text <see cref="Display"/> makes of a value of <paramref name="f"/>, for the header
+    /// search's excerpts (<c>forms.excerpt_grid</c> and <c>forms.excerpt_list</c>, migration 0196: what it sends of a value
+    /// and how long its text is, never counted longer than this text): "option" (a choice's label, by its value),
+    /// "options" (several), "flag" («بله»/«خیر»), "date", "datetime", "number", "name" (a person, a group, a unit or a file
+    /// by its name), "names" (a list of them), "lookup", "grid", else "text" (the value as it is). A change to
+    /// <see cref="Display"/> is a change to this and to those functions.
+    /// </summary>
+    public static string TextKind(FieldDef f) => f.Type switch
+    {
+        "select" or "radio" => "option",
+        "multiselect" or "checkboxes" => "options",
+        "checkbox" or "switch" => "flag",
+        "date" => "date",
+        "datetime" => "datetime",
+        "number" or "currency" or "percent" or "rating" or "slider" => "number",
+        "user" or "group" or "orgUnit" or "file" or "image" or "signature" => "name",
+        "users" or "files" => "names",
+        "lookup" => "lookup",
+        "grid" => "grid",
+        _ => "text",
+    };
+
+    /// <summary>
     /// A value as people read it in a title (twin of the web's formatValue): Persian digits with «٬» thousands, «ریال» for
     /// amounts, «٪» for percentages, Jalali dates in Persian digits. <see cref="Display"/> stays plain for search, Excel
     /// and history.

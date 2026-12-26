@@ -140,34 +140,61 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
 
     /// <summary>
     /// The values of a record (<paramref name="data"/>, a jsonb expression) as an excerpt reads them: only the fields
-    /// <paramref name="reads"/> names (a jsonb object: a field read whole → null, a grid → the columns its text reads;
-    /// <see cref="Reads"/>), each sent only as far as its first <c>@chars</c> characters. A grid is sent with only those
-    /// columns, as many rows as hold that many characters of their values (<c>forms.excerpt_grid</c>, migration 0195: not
-    /// its JSON's keys and punctuation, nor a column the excerpt never reads), another value depth first
-    /// (<c>forms.excerpt_cut</c>, migration 0194: a text cut there, a list only its first members) — a value of megabytes is
-    /// never sent whole. A value other than a grid whose stored form is no longer than that is sent as it is.
+    /// <paramref name="reads"/> names (a jsonb object of how each reads, <see cref="Reads"/>), each sent only as far as its
+    /// first <c>@chars</c> characters of the text the excerpt reads of it, counted by that text, never by its JSON: a grid
+    /// with only the columns its text reads, as many rows as hold that many characters, each cell only what its text is
+    /// made of — a person's or a file's name, not its id (<c>forms.excerpt_grid</c>, migration 0196); a list of people,
+    /// files, records or options as far as its text holds them, people and files by their names (<c>forms.excerpt_list</c>);
+    /// another value depth first (<c>forms.excerpt_cut</c>, migration 0194: a text cut there, a list only its first members)
+    /// — a value of megabytes is never sent whole. A value other than a grid whose stored form is no longer than that is sent
+    /// as it is.
     /// </summary>
     internal static string ExcerptValues(string data, string reads) => $$"""
         (select coalesce(jsonb_object_agg(e.key, case
-                  when jsonb_typeof(f.value) = 'array' then forms.excerpt_grid(e.value, array(select jsonb_array_elements_text(f.value)), @chars)
+                  when f.value ->> 't' = 'grid' then forms.excerpt_grid(e.value, f.value -> 'c', @chars)
                   when pg_column_size(e.value) <= @chars then e.value
+                  when f.value ->> 't' in ('names', 'lookup', 'options') and jsonb_typeof(e.value) = 'array'
+                    then (forms.excerpt_list(e.value, f.value, @chars)).kept
                   else forms.excerpt_cut(e.value, @chars) end), '{}'::jsonb)
          from jsonb_each({{data}}) e join jsonb_each({{reads}}) f on f.key = e.key)
         """;
 
     /// <summary>What an excerpt reads of a record of <paramref name="schema"/> (<see cref="ExcerptValues"/>): the fields its
-    /// search text holds (<see cref="ValueText.SearchFields"/>), of a grid the columns its text reads
-    /// (<see cref="ValueText.GridColumns"/>) — a grid none of whose columns it reads is not read at all.</summary>
+    /// search text holds (<see cref="ValueText.SearchFields"/>), each as <see cref="How"/> says it reads, of a grid the
+    /// columns its text reads (<see cref="ValueText.GridColumns"/>) — a grid none of whose columns it reads is not read at
+    /// all.</summary>
     internal static JsonObject Reads(ParsedSchema schema, ParsedSchema current)
     {
         var reads = new JsonObject();
         foreach (var f in ValueText.SearchFields(schema, current))
         {
-            if (f.Type != "grid") { reads[f.Key] = null; continue; }
-            var columns = ValueText.GridColumns(f, current.Field(f.Key)).Select(c => (JsonNode?)c.Key).ToArray();
-            if (columns.Length > 0) reads[f.Key] = new JsonArray(columns);
+            if (f.Type != "grid") { reads[f.Key] = How(f); continue; }
+            var columns = ValueText.GridColumns(f, current.Field(f.Key)).Select(c =>
+            {
+                var how = How(c);
+                how["k"] = c.Key;
+                return (JsonNode?)how;
+            }).ToArray();
+            if (columns.Length > 0) reads[f.Key] = new JsonObject { ["t"] = "grid", ["c"] = new JsonArray(columns) };
         }
         return reads;
+    }
+
+    /// <summary>How the database reads the text of a value of <paramref name="f"/> (<see cref="ValueText.TextKind"/>), and
+    /// of a choice the length of its options' labels by their values (<see cref="FieldDef.OptionLabel"/>: the first option
+    /// of a value; a value of none is read as it is).</summary>
+    internal static JsonObject How(FieldDef f)
+    {
+        var how = new JsonObject { ["t"] = ValueText.TextKind(f) };
+        if (FieldTypes.Choice.Contains(f.Type) && f.Options is { Count: > 0 } options)
+        {
+            var labels = new JsonObject();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var o in options)
+                if (o.Value is not null && seen.Add(o.Value) && o.Label is not null) labels[o.Value] = o.Label.Length;
+            how["o"] = labels;
+        }
+        return how;
     }
 
     private async Task<Group> Records(UserContext who, string text, int size, List<(FormRow Form, Perm Perms)> visible, CancellationToken ct)

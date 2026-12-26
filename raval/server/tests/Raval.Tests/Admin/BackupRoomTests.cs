@@ -1,6 +1,9 @@
+using Dapper;
 using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 using Raval.Core.Data;
 using Raval.Core.Hosting;
+using Raval.Core.Settings;
 using Raval.Modules.Admin;
 using Raval.Tests.Infrastructure;
 
@@ -243,6 +246,240 @@ public class BackupRoomTests(TestApp app) : IClassFixture<TestApp>
         }
     }
 
+    /// <summary>
+    /// A copy quicker than the watch's rounds — the attachments' mirror, a package's entries, written at the speed of the
+    /// page cache — is stopped before it would take the disk under 2 GB, not found out once the phase ended. Before, the
+    /// watch measured as often as a gigabyte a second could take the room left (every fifth of a second at best) and at the
+    /// end of each phase: a run whose dump outgrew its estimate, or with another program writing to the disk, copied all
+    /// the attachments under the floor before it was stopped. Here another program takes half the attachments' room once
+    /// the check has passed: the backup and the export write what fits and stop, the disk never under the floor.
+    /// </summary>
+    [DbFact]
+    public async Task A_copy_quicker_than_the_rounds_is_stopped_before_it_takes_the_disk_under_the_floor()
+    {
+        app.Options.Db.PgBinDir = TestDb.PgBin;
+        var ct = CancellationToken.None;
+        var db = app.Database.Db;
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var exports = app.Services.GetRequiredService<ExportService>();
+        var store = app.Services.GetRequiredService<Raval.Core.Storage.BlobStore>();
+        var folder = backups.Folder();
+        Directory.CreateDirectory(folder);
+        var person = await app.CreateUser("bkr_fast", admin: true);
+        var saved = new List<string>();
+        long Bytes() => Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).Sum(f =>
+        {
+            try { return new FileInfo(f).Length; }
+            catch (IOException) { return 0; }
+        });
+        try
+        {
+            // a backup with room: the mirror has the attachments there are, and the dump is measured
+            backups.VolumeOf = _ => (100L << 30, 200L << 30);
+            await backups.Run("manual", null, null, ct);
+            // eight attachments of 4 MB the mirror lacks and the database names
+            var random = new Random(42);
+            for (var i = 0; i < 8; i++)
+            {
+                var content = new byte[4 << 20];
+                random.NextBytes(content);
+                saved.Add((await store.Save(new MemoryStream(content), $"scan-{i}.bin", "application/octet-stream", person, ct)).StoragePath!);
+            }
+            const long Attachments = 32L << 20;
+            foreach (var (run, needed) in new (Func<Task<System.Text.Json.Nodes.JsonObject>>, long)[]
+                     {
+                         (() => backups.Run("manual", null, null, ct), await db.Use(c => BackupService.DumpEstimate(c, ct), ct) + Attachments),
+                         (() => exports.Run(null, null, ct), await db.Use(c => BackupService.ExportNeeds(c, ct), ct)),
+                     })
+            {
+                // room for the run and a megabyte above the floor, of which another program takes half the attachments' once
+                // the check has passed: the dump fits, half the attachments do not
+                var start = BackupService.MinFreeLeft + needed + (1 << 20);
+                var used = Bytes();
+                var lowest = long.MaxValue;
+                var calls = 0;
+                backups.VolumeOf = _ =>
+                {
+                    var free = Interlocked.Increment(ref calls) == 1 ? start : start - Attachments / 2 - (Bytes() - used);
+                    lock (saved) lowest = Math.Min(lowest, free);
+                    return (free, 100L << 30);
+                };
+                var stopped = await Assert.ThrowsAsync<BackupFailedException>(run);
+                Assert.Contains("متوقف کرد", stopped.Message);
+                Assert.True(lowest >= BackupService.MinFreeLeft, $"the disk fell to {BackupService.MinFreeLeft - lowest} bytes under the floor");
+            }
+            // the backup copied what fitted before it stopped
+            var mirrored = saved.Count(p => File.Exists(Path.Combine(folder, "blobs", p.Replace('/', Path.DirectorySeparatorChar))));
+            Assert.InRange(mirrored, 1, 7);
+        }
+        finally
+        {
+            backups.VolumeOf = HealthRules.Volume;
+            // the other tests of the class count the attachments there are
+            await db.Exec("delete from core.blobs where storage_path = any(@saved)", new { saved = saved.ToArray() });
+            foreach (var file in saved.Select(p => p.Replace('/', Path.DirectorySeparatorChar))
+                         .SelectMany(p => new[] { Path.Combine(app.Options.BlobsDir, p), Path.Combine(folder, "blobs", p) }))
+                if (File.Exists(file)) File.Delete(file);
+        }
+    }
+
+    /// <summary>
+    /// An install upgraded from a version before the measures (migration 0510) has none: its first nightly backup took the
+    /// dump as a third of the tables' data — two or three times what its backups of the nights before wrote — and was
+    /// refused on a disk they fitted; refused, it measured nothing, and so every night after. The newest good backup of the
+    /// last week now stands for the dump until one is measured; an older one, an export's package or a failed run does not.
+    /// </summary>
+    [DbFact]
+    public async Task After_an_upgrade_the_newest_backup_of_the_week_stands_for_the_dump_until_one_is_measured()
+    {
+        app.Options.Db.PgBinDir = TestDb.PgBin;
+        var ct = CancellationToken.None;
+        var db = app.Database.Db;
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var folder = backups.Folder();
+        Directory.CreateDirectory(folder);
+        Task<long> Estimate() => db.Use(c => BackupService.DumpEstimate(c, ct), ct);
+        long Lacking() => !Directory.Exists(app.Options.BlobsDir) ? 0 : Directory.EnumerateFiles(app.Options.BlobsDir, "*", SearchOption.AllDirectories)
+            .Select(f => (Length: new FileInfo(f).Length, Mirror: Path.Combine(folder, "blobs", Path.GetRelativePath(app.Options.BlobsDir, f))))
+            .Where(f => !(File.Exists(f.Mirror) && new FileInfo(f.Mirror).Length == f.Length)).Sum(f => f.Length);
+        // as an upgrade leaves it: the backups of the nights before, no measure
+        await db.Exec("update core.backups set status = 'deleted' where status = 'ok'; delete from core.dump_sizes");
+        var first = BackupService.FirstDump(await db.Use(c => BackupService.Tables(c, ct), ct));
+        var lastNight = first / 2;
+        Assert.True(lastNight > 0, $"the tables' data counts as a dump of {first} bytes");
+        await db.Exec("""
+            insert into core.backups (id, kind, status, file_name, started_at, finished_at, size_bytes) values
+              (@old, 'scheduled', 'ok', 'raval-14040101-020000.dump', now() - interval '8 days', now() - interval '8 days', @lastNight)
+            """, new { old = Uuid7.New(), lastNight });
+        // a backup older than a week says nothing of the dump now
+        Close(first, await Estimate());
+        await db.Exec("""
+            insert into core.backups (id, kind, status, file_name, started_at, finished_at, size_bytes) values
+              (@night, 'scheduled', 'ok', 'raval-14040108-020000.dump', now() - interval '1 day', now() - interval '1 day', @lastNight),
+              (@export, 'export', 'ok', 'raval-export-14040108-100000.ravbak', now() - interval '2 hours', now() - interval '2 hours', @package),
+              (@failed, 'manual', 'failed', 'raval-14040108-110000.dump', now() - interval '1 hour', now() - interval '1 hour', @package)
+            """, new { night = Uuid7.New(), export = Uuid7.New(), failed = Uuid7.New(), lastNight, package = 5 * first });
+        Assert.Equal(lastNight, await Estimate());
+        try
+        {
+            // room for last night's dump, the files the mirror lacks and the 2 GB left, not for a third of the tables' data:
+            // the nightly backup is made, and the dump it measured is what the next one counts
+            var lacking = Lacking();
+            backups.VolumeOf = _ => (BackupService.MinFreeLeft + lastNight + lacking + (first - lastNight) / 2, 100L << 30);
+            var made = await backups.Run("scheduled", null, null, ct);
+            var dump = made["size"]!.GetValue<long>();
+            Assert.Equal(dump, await db.Scalar<long>("select dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 1"));
+            Assert.True(await Estimate() >= dump);
+        }
+        finally
+        {
+            backups.VolumeOf = HealthRules.Volume;
+            await db.Exec("delete from core.dump_sizes");
+        }
+    }
+
+    /// <summary>
+    /// A disk already under 2 GB when a backup or an export starts is refused by the check before the run, with its reason:
+    /// what the run takes, what is free, that nothing was written, and the folder an earlier version kept in the settings.
+    /// Before, the watch of the run's writes was made first, found the disk short at once, and its message took the
+    /// refusal's place — saying the run had been stopped while writing and had removed what it wrote, of a run that wrote
+    /// nothing, without the folder no longer used.
+    /// </summary>
+    [DbFact]
+    public async Task A_disk_short_of_room_before_the_run_is_refused_with_the_reason_of_the_check()
+    {
+        app.Options.Db.PgBinDir = TestDb.PgBin;
+        var ct = CancellationToken.None;
+        var db = app.Database.Db;
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var exports = app.Services.GetRequiredService<ExportService>();
+        var folder = backups.Folder();
+        Directory.CreateDirectory(folder);
+        var earlier = Path.Combine(Path.GetTempPath(), $"raval-earlier-backups-{Guid.NewGuid():N}");
+        var before = Directory.GetFiles(folder).Order().ToArray();
+        try
+        {
+            await db.Exec("insert into core.settings (key, value) values ('backup', jsonb_build_object('path', @earlier, 'keepDays', 14)) " +
+                          "on conflict (key) do update set value = excluded.value", new { earlier });
+            settings.Invalidate();
+            backups.VolumeOf = _ => (BackupService.MinFreeLeft - (1 << 20), 100L << 30);
+            var backup = await Assert.ThrowsAsync<BackupFailedException>(() => backups.Run("manual", null, null, ct));
+            var export = await Assert.ThrowsAsync<BackupFailedException>(() => exports.Run(null, null, ct));
+            foreach (var said in new[] { folder, "کافی نیست", "چیزی نوشته نشد", earlier })
+                Assert.Contains(said, backup.Message);
+            foreach (var said in new[] { folder, "خروجی کامل", "کافی نیست", "چیزی نوشته نشد" })
+                Assert.Contains(said, export.Message);
+            foreach (var refusal in new[] { backup, export })
+                Assert.DoesNotContain("متوقف کرد", refusal.Message);
+            var rows = await db.Query<string?>("select error from core.backups order by started_at desc, id desc limit 2");
+            Assert.All(rows, error => Assert.Contains("چیزی نوشته نشد", error));
+            Assert.Equal(before, Directory.GetFiles(folder).Order().ToArray());
+        }
+        finally
+        {
+            backups.VolumeOf = HealthRules.Volume;
+            await settings.Set(new BackupSettings(), null);
+        }
+    }
+
+    /// <summary>
+    /// The room a backup and a full export take is read from the tables' sizes, which take a lock of each table
+    /// (pg_table_size) as the dump does: while a VACUUM FULL, an ALTER TABLE or a LOCK TABLE holds one, the check waits as
+    /// the dump would. Before, it ran under the jobs' lock timeout (30 s by default, a second here) and failed the backup
+    /// (55P03) the dump itself would have made once the lock was let go.
+    /// </summary>
+    [DbFact]
+    public async Task The_check_of_the_room_waits_for_a_locked_table_as_the_dump_does()
+    {
+        app.Options.Db.PgBinDir = TestDb.PgBin;
+        var ct = CancellationToken.None;
+        var db = app.Database.Db;
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var refresher = app.Services.GetRequiredService<DbLimitsRefresher>();
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var exports = app.Services.GetRequiredService<ExportService>();
+        await db.Exec("create table if not exists public.bkr_locked (id int)");
+        try
+        {
+            await settings.Set(new DatabaseSettings { BackgroundLockSeconds = 1 }, null);
+            await refresher.Refresh();
+            backups.VolumeOf = _ => (100L << 30, 200L << 30);
+            foreach (var run in new Func<Task<System.Text.Json.Nodes.JsonObject>>[] { () => backups.Run("manual", null, null, ct), () => exports.Run(null, null, ct) })
+            {
+                await using var holder = new NpgsqlConnection(app.Database.ConnectionString);
+                await holder.OpenAsync();
+                await using var tx = await holder.BeginTransactionAsync();
+                await holder.ExecuteAsync("lock table public.bkr_locked in access exclusive mode", transaction: tx);
+                // run as the job queue runs it
+                var made = Task.Run(async () =>
+                {
+                    using var path = DbLimits.For(DbPath.Job);
+                    return await run();
+                });
+                // the lock is let go once the run waited for it three times the jobs' lock timeout
+                var until = DateTime.UtcNow.AddMinutes(2);
+                while (!made.IsCompleted && await db.Scalar<long>("""
+                    select count(*) from pg_locks where relation = to_regclass('public.bkr_locked') and not granted
+                      and database = (select oid from pg_database where datname = current_database())
+                    """) == 0 && DateTime.UtcNow < until)
+                    await Task.Delay(50);
+                await Task.WhenAny(made, Task.Delay(3000));
+                Assert.False(made.IsCompleted, made.IsFaulted ? made.Exception!.InnerException!.Message : "the run did not wait for the lock");
+                await tx.RollbackAsync();
+                var file = (await made)["file"]!.GetValue<string>();
+                Assert.True(File.Exists(Path.Combine(backups.Folder(), file)));
+            }
+        }
+        finally
+        {
+            backups.VolumeOf = HealthRules.Volume;
+            await settings.Set(new DatabaseSettings(), null);
+            await refresher.Refresh();
+            await db.Exec("drop table if exists public.bkr_locked");
+        }
+    }
+
     /// <summary>Two reads of the tables' sizes a moment apart: the live worker's own rows may have added a page between them.</summary>
     private static void Close(long expected, long actual) =>
         Assert.True(Math.Abs(expected - actual) <= Math.Max(256 << 10, expected / 20), $"{actual} is not close to {expected}");
@@ -271,6 +508,39 @@ public class RoomWatchTests
         Assert.Equal(TimeSpan.FromMilliseconds(200), RoomWatch.Interval(10 << 20));
         Assert.Equal(TimeSpan.FromMilliseconds(1024), RoomWatch.Interval(1L << 30));
         Assert.Equal(TimeSpan.FromSeconds(5), RoomWatch.Interval(100L << 30));
+        // a disk seen to fill faster than a gigabyte a second is watched as often as twice that speed could take the room left
+        Assert.Equal(TimeSpan.FromMilliseconds(1024), RoomWatch.Interval(1L << 30, 1 << 20));
+        Assert.Equal(TimeSpan.FromMilliseconds(500), RoomWatch.Interval(4L << 30, 4.0 * (1L << 30)));
+        Assert.Equal(TimeSpan.FromMilliseconds(200), RoomWatch.Interval(4L << 30, 64.0 * (1L << 30)));
+    }
+
+    /// <summary>
+    /// A write the run makes itself — a copied file, a package's entry, at the speed of the page cache — is asked before it
+    /// begins: one the room holds goes ahead, one that would take the disk under the floor stops the run before a byte of it
+    /// is written. Between reads of the disk the watch counts down what the run said it wrote and decides a stop on a fresh
+    /// read only, so writes that took less than they said (a compressed folder) go on.
+    /// </summary>
+    [Fact]
+    public void A_write_that_would_take_the_disk_under_the_floor_is_stopped_before_it_begins()
+    {
+        long written = 0;
+        using var watch = new RoomWatch("folder", _ => (BackupService.MinFreeLeft + (10L << 20) - Interlocked.Read(ref written), 100L << 30),
+            "فضا تمام شد", CancellationToken.None);
+        watch.Reserve(4 << 20);
+        Interlocked.Add(ref written, 4 << 20);
+        watch.Reserve(4 << 20);
+        Interlocked.Add(ref written, 4 << 20);
+        Assert.Equal("فضا تمام شد", Assert.Throws<InvalidOperationException>(() => watch.Reserve(4 << 20)).Message);
+        Assert.True(watch.RanOut);
+        Assert.True(watch.Token.IsCancellationRequested);
+        Assert.Throws<InvalidOperationException>(watch.Check);
+        Assert.Throws<InvalidOperationException>(() => watch.Reserve(1));
+
+        // the count says the room is gone, the disk says it is not: the writes go on
+        using var compressed = new RoomWatch("folder", _ => (BackupService.MinFreeLeft + (10L << 20), 100L << 30), "x", CancellationToken.None);
+        for (var i = 0; i < 6; i++) compressed.Reserve(4 << 20);
+        Assert.False(compressed.RanOut);
+        compressed.Check();
     }
 
     /// <summary>A disk whose room cannot be read is not watched, as the check before the run does not check it.</summary>
@@ -283,6 +553,7 @@ public class RoomWatchTests
         foreach (var watch in new[] { unreadable, unknown })
         {
             watch.Check();
+            watch.Reserve(1L << 40);
             Assert.False(watch.RanOut);
             Assert.False(watch.Token.IsCancellationRequested);
         }

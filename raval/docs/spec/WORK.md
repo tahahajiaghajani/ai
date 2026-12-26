@@ -189,7 +189,9 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
   of any forms; the other end is shown only when readable (otherwise «رکورد محرمانه» without title or number). A link
   is added or taken away by whoever may edit the record as its page allows (`RecordSecurity.CanEdit`, the links tab's
   `canEdit`: on a process case's record ManageLists as well, and never the person an open step of the case is about —
-  `step_subject`, MODULES.md §2) and read the other end.
+  `step_subject`, MODULES.md §2) and read the other end. A link is part of both its records, so the rule of the step's
+  subject holds at its other end too: a link to the record of a case about them is neither added nor taken away by
+  that person from another record they edit (`step_subject`; the tab's `canRemove` is false for it).
 - **Activity stream** on the record page: history, comments, links, automation runs and process steps of the
   record's case, merged by time, filterable.
 - **Acceptance:** a watcher gets one notification for three quick edits; a mention of an outsider is refused; a link to
@@ -240,13 +242,19 @@ Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyW
     group's time limit passes, while they are read too, the records found come without their excerpts — never dropped
     for them. What an excerpt reads is bounded: a record's values are read only for the records shown whose title and
     number do not hold every word of the search, only the fields its search text holds (`SearchService.Reads`), each
-    sent only as far as its first 100 000 characters of what the excerpt reads — a grid with only the columns its text
-    holds, as many rows as hold that many characters of their values, a space after each (`forms.excerpt_grid`,
-    migration 0195: not its JSON's keys and punctuation, nor a sensitive column; never more than four times that of
-    JSON), another value depth first (`forms.excerpt_cut`, migration 0194: a text cut there, a list only its first
-    members, a long text in it cut too) —, the first 100 000 of each value read (a grid's text made only so far) and none
-    past that many in all (`SearchService.ExcerptChars`, as the search text ends after a whole field); no text is read
-    after one holding every word of the search.
+    sent only as far as its first 100 000 characters of the text the excerpt reads of it, counted by that text and never
+    by its JSON, and only what that text is made of (`SearchService.Reads` says how each field reads,
+    `ValueText.TextKind`) — a grid with only the columns its text holds (never a sensitive one), as many rows as hold that
+    many characters, a space after each cell, each cell as its text reads it: a person, a group, a unit, a file, an image
+    or a signature by its name alone (not its id, size or type), a choice by its label, a list by its members' names or
+    labels (`forms.excerpt_grid`, migration 0196; a value is counted never longer than its text — a day as its Jalali
+    date, a number by its whole part, a check box as «بله» —, and the JSON sent is never more than four times that many
+    characters, so a grid of one-letter values under long keys is sent only as far as that); a list of people, files,
+    records or options outside a grid as far as its text holds them, people and files by their names
+    (`forms.excerpt_list`); another value depth first (`forms.excerpt_cut`, migration 0194: a text cut there, a list
+    only its first members, a long text in it cut too) —, the first 100 000 of each value read (a grid's text made
+    only so far) and none past that many in all (`SearchService.ExcerptChars`, as the search text ends after a whole
+    field); no text is read after one holding every word of the search.
 - **Bounded:** the statements do not grow with the number of forms — the forms' schemas, the unique ACLs of their
   records and, right after a permission change, their securables and ACLs are read at once (`FormSchemas`,
   `AccessService.Warm`) — and each of the records, cases and documents groups runs within what is left of 4 s, at most

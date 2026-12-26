@@ -18,10 +18,10 @@ internal static class ExportCommand
           database (pg_dump, one consistent snapshot; the server keeps running), the attachment files and a manifest.
           It holds all the data: keep it as safe as the server. It holds no master key: elsewhere `raval restore
           FILE.ravbak --key-file` (or «بازگردانی از فایل» on the Operations page, with the key's escrow) reads its
-          stored secrets. Like the Operations page's «خروجی کامل», it writes nothing when it would leave under 2 GB free
-          on its folder's disk (the database twice — in the package and beside it while it is written — and every
-          attachment file), and stops, removing what it wrote, if the disk falls under 2 GB while it writes, unless
-          --force. The size of its dump is recorded for the next backup's or export's estimate.
+          stored secrets. Like the Operations page's «خروجی کامل», it writes nothing when the estimate says it would leave
+          under 2 GB free on its folder's disk (the database twice — in the package and beside it while it is written —
+          and every attachment file), unless --force; either way it stops, removing what it wrote, before the disk falls
+          under 2 GB while it writes. The size of its dump is recorded for the next backup's or export's estimate.
         """;
 
     public static async Task<int> Run(string[] args)
@@ -49,14 +49,12 @@ internal static class ExportCommand
                 return 2;
             }
             var tables = await Backups.Tables(o, log);
-            // the room left is watched while the package is written, as the Operations page's export does (unless --force)
-            if (!force)
-                watch = new RoomWatch(folder, Measure,
-                    $"the free room on the disk of {folder} fell under {BackupService.MinFreeLeft >> 30} GB while the package was written: the export was stopped and " +
-                    "what it wrote removed. Give --out on a disk with room, free some room, or give --force to write it anyway.", CancellationToken.None);
-            var m = await BackupPackage.Write(o, o.Db.Database, o.BlobsDir, outFile, ExportService.Kind, watch?.Token ?? CancellationToken.None);
-            watch?.Check();
-            watch?.Dispose();
+            // the room left is watched while the package is written, as the Operations page's export does, --force or not
+            // (the estimate before it is what --force passes over)
+            watch = Backups.Watch(folder, "the package");
+            var m = await BackupPackage.Write(o, o.Db.Database, o.BlobsDir, outFile, ExportService.Kind, watch.Token, watch.Reserve);
+            watch.Check();
+            watch.Dispose();
             await Backups.Measured(o, "raval export", m.Dump.Bytes, tables, log);
             var size = new FileInfo(outFile).Length;
             log.Info($"{m.Counts.Users} people, {m.Counts.Forms} forms, {m.Counts.Processes} processes, {m.Counts.Records} records, " +
@@ -81,13 +79,6 @@ internal static class ExportCommand
         }
     }
 
-    /// <summary>The disk's room as <see cref="BackupService.RoomRefusal"/> measures it, or null when it cannot be read.</summary>
-    private static (long Free, long Total)? Measure(string folder)
-    {
-        try { return Volumes.Measure(folder); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
-    }
-
     /// <summary>Why the package would not fit on its folder's disk (<see cref="BackupService.RoomRefusal"/>, measured as the
     /// page's export measures it: <see cref="BackupService.ExportNeeds"/>), or null; a database that cannot be asked is not
     /// checked (pg_dump then says why it cannot reach it).</summary>
@@ -105,7 +96,7 @@ internal static class ExportCommand
             log.Warn($"the room the package needs was not checked: {e.Message}");
             return null;
         }
-        return BackupService.RoomRefusal(folder, needed, "the package (the database twice and every attachment file)");
+        return BackupService.RoomRefusal(folder, Backups.VolumeOf, needed, "the package (the database twice and every attachment file)");
     }
 
     /// <summary>Taking everything away is audited as the page's export is (the sealer chains the row).</summary>

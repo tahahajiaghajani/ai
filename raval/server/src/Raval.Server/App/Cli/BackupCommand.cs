@@ -37,16 +37,42 @@ internal static class Backups
 
     public static Dictionary<string, string?> PgEnv(string password) => new() { ["PGPASSWORD"] = password, ["PGCONNECT_TIMEOUT"] = "15" };
 
-    /// <summary>pg_dump -Fc of the application database into <paramref name="file"/>.</summary>
-    public static void Dump(RavalOptions o, string? pgBin, string file, InstallLog log)
+    /// <summary>The free and total bytes of the disk a folder is on, as the command line's room rules read it
+    /// (<see cref="Volumes.Measure"/>: the volume the folder is on), or null when they cannot be read; a test puts a disk of
+    /// its own in its place.</summary>
+    internal static Func<string, (long Free, long Total)?> VolumeOf { get; set; } = Volume;
+
+    private static (long Free, long Total)? Volume(string folder)
+    {
+        try { return Volumes.Measure(folder); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+    }
+
+    /// <summary>pg_dump -Fc of the application database into <paramref name="file"/>; killed when <paramref name="ct"/> is
+    /// cancelled (a watch of the disk that ran out of room, <see cref="RoomWatch"/>).</summary>
+    public static void Dump(RavalOptions o, string? pgBin, string file, InstallLog log, CancellationToken ct = default)
     {
         var (user, password, _) = Credentials(o);
         log.Secret(password);
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         Proc.Run(Tool(o, pgBin, "pg_dump"),
             ["-h", o.Db.Host, "-p", o.Db.Port.ToString(CultureInfo.InvariantCulture), "-U", user, "-d", o.Db.Database, "-Fc", "-Z", "6", "--no-password", "-f", file],
-            log, new ProcOptions { Env = PgEnv(password), Timeout = TimeSpan.FromHours(12) });
+            log, new ProcOptions { Env = PgEnv(password), Timeout = TimeSpan.FromHours(12), Cancel = ct });
         log.Info($"database dump: {file} ({ModelFiles.FormatSize(new FileInfo(file).Length)})");
+    }
+
+    /// <summary>The watch of the room a command leaves on the disk of <paramref name="folder"/> while it writes there
+    /// (<see cref="RoomWatch"/>, read as <see cref="VolumeOf"/> reads it), whatever --force says: --force passes over the
+    /// estimate before a run, never over the disk itself.</summary>
+    public static RoomWatch Watch(string folder, string what, string advice = "Give --out on a disk with room, or free some room.") => new(folder, VolumeOf,
+        $"the free room on the disk of {folder} fell under {BackupService.MinFreeLeft >> 30} GB while {what} was written, or would have with the next " +
+        $"file: it was stopped and what it wrote removed. {advice}", CancellationToken.None);
+
+    /// <summary>Removes a folder a failed run created (the folder alone: never one that was there before it).</summary>
+    public static void Discard(string folder, InstallLog log)
+    {
+        try { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log.Warn($"{folder} was not removed: {e.Message}"); }
     }
 
     /// <summary>The data of the database's tables now (<see cref="BackupService.Tables"/>), or null when the database cannot be
@@ -67,8 +93,9 @@ internal static class Backups
     }
 
     /// <summary>Records a dump written (<see cref="BackupService.MeasuredSql"/>), so that the next backup or export — the
-    /// nightly one and the Operations page's too — counts its room from it: one run with --force corrects an estimate that
-    /// refused it. Nothing when the tables were not read; a failure only warns (the dump is written).</summary>
+    /// nightly one and the Operations page's too — counts its room from it: one run of `raval backup --force --no-blobs`
+    /// corrects an estimate that refused it. Nothing when the tables were not read; a failure only warns (the dump is
+    /// written).</summary>
     public static async Task Measured(RavalOptions o, string source, long dump, long? tables, InstallLog log)
     {
         if (tables is not { } t) return;
@@ -84,8 +111,10 @@ internal static class Backups
         }
     }
 
-    /// <summary>Copies a folder tree; with <paramref name="onlyMissing"/> files already present (same name and size) are skipped.</summary>
-    public static (int Files, long Bytes) CopyTree(string from, string to, bool onlyMissing)
+    /// <summary>Copies a folder tree; with <paramref name="onlyMissing"/> files already present (same name and size) are
+    /// skipped. With a <paramref name="watch"/> of the disk each file is asked of it before it is copied
+    /// (<see cref="RoomWatch.Reserve"/>): a copy runs faster than the watch's rounds.</summary>
+    public static (int Files, long Bytes) CopyTree(string from, string to, bool onlyMissing, RoomWatch? watch = null)
     {
         if (!Directory.Exists(from)) return (0, 0);
         int files = 0;
@@ -96,6 +125,7 @@ internal static class Backups
             var dest = Path.Combine(to, rel);
             var info = new FileInfo(f);
             if (onlyMissing && File.Exists(dest) && new FileInfo(dest).Length == info.Length) continue;
+            watch?.Reserve(info.Length);
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
             File.Copy(f, dest, overwrite: true);
             files++;
@@ -304,9 +334,11 @@ internal static class BackupCommand
           Writes <out>\raval-backup-<label>-<time>\ (default <data>\backups): raval.dump (pg_dump -Fc), blobs\, raval.json
           without its secrets, keys\ and manifest.json. The folder holds all the data: keep it as safe as the server. It
           holds no master key: to restore on other hardware keep the key's escrow (raval key export) apart from it. It
-          writes nothing when it would leave under 2 GB free on the disk of <out> (the dump and the attachment files it
-          copies), unless --force. The size of its dump is recorded for the next backup's or export's estimate (the
-          nightly one's too): one run with --force corrects an estimate that refused it.
+          writes nothing when the estimate says it would leave under 2 GB free on the disk of <out> (the dump and the
+          attachment files it copies), unless --force; either way it watches the disk while it writes and stops, removing
+          its folder, before less than 2 GB is left. The size of its dump is recorded for the next backup's or export's
+          estimate (the nightly one's too): when an estimate refused the nightly backup, `raval backup --force --no-blobs`
+          (the dump alone) records the size; delete the folder it prints if it is not kept as a backup.
         """;
 
     public static async Task<int> Run(string[] args)
@@ -317,39 +349,50 @@ internal static class BackupCommand
         var o = RavalConfig.Load(dataDir);
         if (!File.Exists(o.ConfigFile)) { Console.Error.WriteLine($"error: {o.ConfigFile} not found (is Raval installed? give --data-dir)"); return 1; }
         using var log = Backups.OpenLog(dataDir, "backup", $"raval backup {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}");
+        // the folder once this run made it: a run that fails takes it away, a backup it is not
+        string? made = null;
+        RoomWatch? watch = null;
         try
         {
             var label = Cli.Option(args, "--label") is { Length: > 0 } l ? "-" + string.Concat(l.Where(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_')) : "";
             var outDir = Cli.Option(args, "--out") is { Length: > 0 } od ? InstallPaths.Normalize(od) : o.BackupsDir;
             var folder = Path.Combine(outDir, $"raval-backup{label}-{Backups.Stamp()}");
+            if (Directory.Exists(folder)) { log.Error($"{folder} exists"); return 2; }
             if (!Cli.Flag(args, "--force") && await Room(o, outDir, !Cli.Flag(args, "--no-blobs"), log) is { } refused)
             {
                 log.Error(refused);
                 return 2;
             }
             Directory.CreateDirectory(folder);
+            made = folder;
             if (OperatingSystem.IsWindows() && !folder.StartsWith(dataDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             {
                 // outside the data folder: the dump holds all the data, for administrators only
                 try { WinAcl.LockFolder(folder, log); } catch (SetupException e) { log.Warn($"permissions of {folder} not restricted: {e.Message}"); }
             }
             log.Step($"backup into {folder}");
+            // the room left is watched while the backup is written, --force or not (the estimate before it is what --force
+            // passes over): pg_dump is killed, a copy is not begun, once it would leave under 2 GB
+            watch = Backups.Watch(folder, "the backup");
             var dump = Path.Combine(folder, Backups.DumpFile);
             var tables = await Backups.Tables(o, log);
-            Backups.Dump(o, Cli.Option(args, "--pg-bin"), dump, log);
+            Backups.Dump(o, Cli.Option(args, "--pg-bin"), dump, log, watch.Token);
+            watch.Check();
             await Backups.Measured(o, "raval backup", new FileInfo(dump).Length, tables, log);
             (int Files, long Bytes) blobs = (0, 0);
             if (!Cli.Flag(args, "--no-blobs"))
             {
                 log.Step("attachment store (blobs)");
-                blobs = Backups.CopyTree(o.BlobsDir, Path.Combine(folder, "blobs"), onlyMissing: false);
+                blobs = Backups.CopyTree(o.BlobsDir, Path.Combine(folder, "blobs"), onlyMissing: false, watch);
                 log.Info($"{blobs.Files} files, {ModelFiles.FormatSize(blobs.Bytes)}");
             }
             Backups.CopyConfigWithoutSecrets(o.ConfigFile, Path.Combine(folder, names.ConfigFile));
-            Backups.CopyTree(Path.Combine(dataDir, "keys"), Path.Combine(folder, "keys"), onlyMissing: false);
+            Backups.CopyTree(Path.Combine(dataDir, "keys"), Path.Combine(folder, "keys"), onlyMissing: false, watch);
             var manifest = Backups.Manifest(o, names, "manual", dump);
             manifest["blobs"] = new JsonObject { ["files"] = blobs.Files, ["bytes"] = blobs.Bytes, ["included"] = !Cli.Flag(args, "--no-blobs") };
             Backups.WriteManifest(folder, manifest);
+            watch.Check();
+            watch.Dispose();
             log.Step($"backup written: {folder} ({ModelFiles.FormatSize(Backups.Size(folder))})");
             if (MasterKeyEscrow.KeyIdOf(o.Security.MasterKey) is { } keyId)
                 log.Info($"the backup holds no master key: on other hardware `raval restore` needs the escrow of master key {keyId} (raval key export)");
@@ -358,8 +401,13 @@ internal static class BackupCommand
         }
         catch (Exception e)
         {
-            log.Error("BACKUP FAILED: " + (e is SetupException ? e.Message : e.ToString()));
+            log.Error("BACKUP FAILED: " + (watch?.RanOut == true ? watch.Message : e is SetupException ? e.Message : e.ToString()));
+            if (made is not null) Backups.Discard(made, log);
             return 1;
+        }
+        finally
+        {
+            watch?.Dispose();
         }
     }
 
@@ -381,7 +429,7 @@ internal static class BackupCommand
             return null;
         }
         var needed = dump + (blobs ? Backups.Size(o.BlobsDir) : 0);
-        return BackupService.RoomRefusal(outDir, needed, blobs ? "the backup (the database and every attachment file)" : "the backup of the database");
+        return BackupService.RoomRefusal(outDir, Backups.VolumeOf, needed, blobs ? "the backup (the database and every attachment file)" : "the backup of the database");
     }
 }
 
