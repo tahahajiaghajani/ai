@@ -257,17 +257,19 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             Detail(u) is { } d ? $"{u.DisplayName} ({d})" : u.DisplayName);
 
         /// <summary>Active people whose name holds a word of the phrase, or comes near it (through the trigram index of migration 0261:
-        /// <c>%</c> finds the near names there, the similarity keeps the threshold whatever pg_trgm's setting).</summary>
+        /// <c>%</c> finds the near names there, the similarity keeps the threshold whatever pg_trgm's setting), the nearest first. A word
+        /// of three letters at least: a shorter one gives the index no trigram to look up, so every person was read, and it is a part of
+        /// many names (the «به» of «به‌روزی» in every «بهرام»), which filled the two hundred kept.</summary>
         private async Task<List<UserRow>> Users(string n)
         {
-            var words = n.Split(' ', StringSplitOptions.RemoveEmptyEntries).Where(w => w.Length >= 2).ToArray();
+            var words = n.Split(' ', StringSplitOptions.RemoveEmptyEntries).Where(w => w.Length >= 3).ToArray();
             return [.. await db.Query<UserRow>("""
                 select u.id, u.display_name, u.title, ou.name as unit_name
                 from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
                 where u.deleted_at is null and u.status = 'active'
                   and (core.fa_normalize(u.display_name) like any (@patterns)
                        or core.fa_normalize(u.display_name) % @n and similarity(core.fa_normalize(u.display_name), @n) > 0.3)
-                order by u.display_name, u.id
+                order by similarity(core.fa_normalize(u.display_name), @n) desc, u.display_name, u.id
                 limit 200
                 """, new { patterns = words.Select(w => "%" + Like(w) + "%").ToArray(), n }, ct)];
         }
@@ -690,6 +692,7 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
         if (max <= 0 || string.IsNullOrWhiteSpace(text)) return [];
         var directory = await ViewsDirectory(who, ct);
         var found = new List<(DirectoryHint Hint, double Score)>();
+        var said = new Mentions(text);
         var roles = await db.Query<CatalogRole>("""
             select r.id, r.code, r.name,
                    count(distinct u.id)::int as holders,
@@ -700,21 +703,21 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             group by r.id, r.code, r.name
             """, ct: ct);
         foreach (var r in roles)
-            if (Mention(text, r.Name) is var s and > 0)
+            if (said.Of(r.Name) is var s and > 0)
                 found.Add((new DirectoryHint("role", r.Name, !directory ? null : r.Holders == 0 ? "کسی ندارد" : r.Units > 1 ? "در چند واحد" : "در یک واحد"), s + 0.02));
         foreach (var s in await db.Query<NamedRow>("select id, name, category as detail from iam.skills where deleted_at is null", ct: ct))
-            if (Mention(text, s.Name) is var sc and > 0) found.Add((new DirectoryHint("skill", s.Name), sc));
+            if (said.Of(s.Name) is var sc and > 0) found.Add((new DirectoryHint("skill", s.Name), sc));
         foreach (var k in await db.Query<string>("select distinct kind from iam.org_units where deleted_at is null and kind is not null", ct: ct))
         {
             var label = KindLabel(k);
-            if (Mention(text, label) is var sc and > 0) found.Add((new DirectoryHint("unitKind", label, k), sc));
+            if (said.Of(label) is var sc and > 0) found.Add((new DirectoryHint("unitKind", label, k), sc));
         }
         if (directory)
         {
             foreach (var g in await db.Query<NamedRow>("select id, name, description as detail from iam.groups where deleted_at is null limit 2000", ct: ct))
-                if (Mention(text, g.Name) is var sc and > 0) found.Add((new DirectoryHint("group", g.Name), sc));
+                if (said.Of(g.Name) is var sc and > 0) found.Add((new DirectoryHint("group", g.Name), sc));
             foreach (var u in await db.Query<UnitRow>("select id, name, kind, manager_id from iam.org_units where deleted_at is null limit 5000", ct: ct))
-                if (Mention(text, u.Name) is var sc and > 0) found.Add((new DirectoryHint("unit", u.Name, KindLabel(u.Kind)), sc));
+                if (said.Of(u.Name) is var sc and > 0) found.Add((new DirectoryHint("unit", u.Name, KindLabel(u.Kind)), sc));
         }
         return [.. found.OrderByDescending(f => f.Score).ThenBy(f => f.Hint.Name, StringComparer.Ordinal)
             .DistinctBy(f => (f.Hint.Kind, f.Hint.Name)).Take(max).Select(f => f.Hint)];
@@ -787,22 +790,83 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
 
     /// <summary>How strongly a text mentions a name: 1 when it holds the name's words (also without a leading «گروه/واحد»),
     /// else the best similarity of the name to a run of as many words of the text, when near; 0 when not mentioned.</summary>
-    public static double Mention(string text, string name)
+    public static double Mention(string text, string name) => new Mentions(text).Of(name);
+
+    /// <summary>
+    /// A text read once for the names <see cref="Hints"/> looks for in it, thousands of units and groups: its search form, and the trigrams
+    /// of it (<see cref="ComposerText.Similarity"/>'s) by number. Each name read the whole text again, and the trigrams of every run of its
+    /// words were made again for each name, so three thousand units took eighteen seconds on a long description; a name now costs one pass
+    /// over the text's trigrams at most, and none when the text lacks too many of the name's own. The same scores as before.
+    /// </summary>
+    private sealed class Mentions
     {
-        var n = ComposerText.Norm(name);
-        if (n.Length < 2) return 0;
-        if (ComposerText.ContainsWords(text, n)) return 1;
-        var bare = Strip(n, Leading);
-        if (bare.Length >= 3 && bare != n && ComposerText.ContainsWords(text, bare)) return 0.95;
-        var words = ComposerText.Words(text);
-        var size = n.Split(' ').Length;
-        var best = 0.0;
-        for (var i = 0; i + size <= words.Length; i++)
+        private readonly string _padded;
+        private readonly int[] _starts, _ends;
+        private readonly Dictionary<string, int> _numbers = new(StringComparer.Ordinal);
+        /// <summary>The number of the trigram at each place of <see cref="_padded"/>.</summary>
+        private readonly int[] _at;
+        /// <summary>By trigram number: how often the name holds it, and how often the run of words it is compared with.</summary>
+        private readonly int[] _want, _have;
+
+        public Mentions(string text)
         {
-            var window = string.Join(' ', words[i..(i + size)]);
-            best = Math.Max(best, ComposerText.Similarity(window, n));
+            _padded = " " + ComposerText.Norm(text) + " ";
+            var (starts, ends) = (new List<int>(), new List<int>());
+            for (var i = 1; i < _padded.Length - 1; i++)
+            {
+                if (_padded[i] == ' ') continue;
+                if (_padded[i - 1] == ' ') starts.Add(i);
+                if (_padded[i + 1] == ' ') ends.Add(i + 1);
+            }
+            (_starts, _ends) = ([.. starts], [.. ends]);
+            _at = new int[Math.Max(0, _padded.Length - 2)];
+            for (var p = 0; p < _at.Length; p++)
+            {
+                var t = _padded.Substring(p, 3);
+                if (!_numbers.TryGetValue(t, out var number)) _numbers[t] = number = _numbers.Count;
+                _at[p] = number;
+            }
+            (_want, _have) = (new int[_numbers.Count], new int[_numbers.Count]);
         }
-        return best >= 0.7 ? best * 0.9 : 0;
+
+        private bool Holds(string words) => _padded.Contains(" " + words + " ", StringComparison.Ordinal);
+
+        public double Of(string name)
+        {
+            var n = ComposerText.Norm(name);
+            if (n.Length < 2) return 0;
+            var whole = ComposerText.Norm(n);
+            if (whole.Length > 0 && Holds(whole)) return 1;
+            var bare = Strip(n, Leading);
+            if (bare.Length >= 3 && bare != n && ComposerText.Norm(bare) is { Length: > 0 } b && Holds(b)) return 0.95;
+            var size = n.Split(' ').Length;
+            // the name's trigrams, as Similarity makes them, and how many of them the text has
+            var p = " " + whole + " ";
+            var m = p.Length - 2;
+            var mine = new List<int>(m);
+            var present = 0;
+            for (var i = 0; i < m; i++)
+                if (_numbers.TryGetValue(p.Substring(i, 3), out var number)) { if (_want[number]++ == 0) mine.Add(number); present++; }
+            var best = 0.0;
+            // a run as near as 0.7 holds c of them with 2c ≥ 0.7·(its trigrams + m) and c ≤ its trigrams, so 13c ≥ 7m; and c ≤ present
+            if (13 * present >= 7 * m)
+            {
+                // each run of as many words as the name has, its trigrams [lo, hi) of the text's, the common ones counted as they come and go
+                var (lo, hi, common) = (0, 0, 0);
+                for (var i = 0; i + size <= _starts.Length; i++)
+                {
+                    var (from, to) = (_starts[i] - 1, _ends[i + size - 1] - 1);
+                    for (; lo < Math.Min(from, hi); lo++)
+                        if (_want[_at[lo]] > 0 && _have[_at[lo]]-- <= _want[_at[lo]]) common--;
+                    if (lo < from) lo = hi = from;
+                    for (hi = Math.Max(hi, from); hi < to; hi++)
+                        if (_want[_at[hi]] > 0 && ++_have[_at[hi]] <= _want[_at[hi]]) common++;
+                    best = Math.Max(best, 2.0 * common / (to - from + m));
+                }
+            }
+            foreach (var number in mine) (_want[number], _have[number]) = (0, 0);
+            return best >= 0.7 ? best * 0.9 : 0;
+        }
     }
 
     // ================================================================== shared

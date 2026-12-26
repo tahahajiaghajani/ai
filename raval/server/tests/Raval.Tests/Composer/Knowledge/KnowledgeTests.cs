@@ -333,7 +333,9 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
     /// <summary>
     /// A name in a role's words, a family name after a role, the person a step names and the names a description says are looked up
     /// through the indexes on names (migration 0261): a step costs a few lookups however many people the organisation has. Each once read
-    /// every active person, for every step, so a description repeating a role or a person kept the database busy for minutes.
+    /// every active person, for every step, so a description repeating a role or a person kept the database busy for minutes; a name with a
+    /// word of two letters («خانم به‌روزی») did until its words of three letters at least were the ones looked up (a shorter one gives the
+    /// trigram index nothing to look up).
     /// </summary>
     [Fact]
     public async Task Names_said_are_looked_up_without_reading_every_person()
@@ -348,10 +350,12 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
             var person = await app.Knowledge((_, d) => d.Resolve(who, new PlanActor { Text = "آقای احمدی", Kind = ActorKinds.Person, Name = "احمدی" },
                 new ResolveContext { StepId = "s3", Catalog = snapshot }));
             var names = await app.Knowledge((_, d) => d.Names(who, "بعد خانم سارا کریمی از اداره حقوقی تأیید می‌کند و آقای حسین موسوی باخبر می‌شود."));
+            var part = await app.Knowledge((_, d) => d.Resolve(who, new PlanActor { Text = "خانم به‌روزی", Kind = ActorKinds.Person, Name = "به‌روزی" },
+                new ResolveContext { StepId = "s4", Catalog = snapshot }));
             return string.Join(" | ", S(named.Rule!["principals"]![0] as JsonObject, "id"), S(titled.Rule!["principals"]![0] as JsonObject, "id"),
-                S(person.Rule!["principals"]![0] as JsonObject, "id"), string.Join("، ", names.Where(n => n.Kind == "person").Select(n => n.Name).Order(StringComparer.Ordinal)));
+                S(person.Rule!["principals"]![0] as JsonObject, "id"), string.Join("، ", names.Where(n => n.Kind == "person").Select(n => n.Name).Order(StringComparer.Ordinal)), part.Resolved);
         }
-        var expected = string.Join(" | ", B.People["حسین موسوی"], B.People["مریم رضایی"], B.People["احمد احمدی"], "حسین موسوی، سارا کریمی");
+        var expected = string.Join(" | ", B.People["حسین موسوی"], B.People["مریم رضایی"], B.People["احمد احمدی"], "حسین موسوی، سارا کریمی", false);
         Assert.Equal(expected, await Found());
 
         // the same in an organisation of thirty thousand more, each statement on one transaction that is undone at the end, planned as the
@@ -372,6 +376,32 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         await tx.RollbackAsync();
         Assert.Equal(expected, found);
         Assert.True(after == before, $"the users were read whole {after - before} times");
+    }
+
+    /// <summary>
+    /// «خانم به‌روزی» among five hundred whose names hold «به» or «روزی» and come before hers by name: the first two hundred by name were
+    /// kept, none of them her (the «به» of her name is a part of every «بهرام»). Names are looked up by their words of three letters at
+    /// least, and the nearest are kept.
+    /// </summary>
+    [Fact]
+    public async Task A_name_among_many_that_hold_its_words_is_found()
+    {
+        var (_, who) = await app.BankDesigner();
+        var snapshot = await Snapshot(who);
+        var db = app.Services.GetRequiredService<Raval.Core.Data.Db>();
+        await using var c = await db.Source.OpenConnectionAsync();
+        await using var tx = await c.BeginTransactionAsync();
+        var her = Guid.NewGuid();
+        await c.ExecuteAsync("""
+            insert into iam.users (id, username, display_name)
+            select gen_random_uuid(), 'zzpart' || g, case when g % 2 = 0 then 'بهرام کارمند' else 'اکرم فیروزی' end || g from generate_series(1, 500) g;
+            insert into iam.users (id, username, display_name) values (@her, 'zzbehroozi', 'یاسمن به‌روزی');
+            """, new { her }, transaction: tx);
+        var found = await db.Within(tx, () => app.Knowledge((_, d) => d.Resolve(who, new PlanActor { Text = "خانم به‌روزی", Kind = ActorKinds.Person, Name = "به‌روزی" },
+            new ResolveContext { StepId = "s1", Catalog = snapshot })));
+        await tx.RollbackAsync();
+        Assert.True(found.Resolved, found.Question?.Text);
+        Assert.Equal(her.ToString(), S(found.Rule!["principals"]![0] as JsonObject, "id"));
     }
 
     [Fact]
@@ -551,6 +581,33 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         Assert.Contains("فیلد: کد ملی (nationalCode، حساس)", forms);
         Assert.Contains("فیلد: مبلغ وام (currency)", forms);
         Assert.DoesNotContain("نوع مرخصی", forms.Split('\n').FirstOrDefault() ?? "");
+    }
+
+    /// <summary>
+    /// The hints of the longest description in an organisation of five thousand units and two thousand groups (as many as are read), each
+    /// name near a run of its words: each name read the whole text again, and the trigrams of every run of its words, so three thousand
+    /// units took eighteen seconds before a model was asked. The text is read once.
+    /// </summary>
+    [Fact]
+    public async Task Hints_of_a_long_text_among_thousands_of_units_and_groups_take_a_moment()
+    {
+        var (_, who) = await app.BankDesigner();
+        const string sentence = "متقاضی درخواست را در شعبه ونک ثبت می‌کند، رئیس شعبه تأیید می‌کند، اگر مبلغ بیش از ۵۰۰ میلیون ریال بود کمیته اعتباری تصمیم می‌گیرد و اداره امور شعب منطقه سه تهران باخبر می‌شود. ";
+        var text = string.Concat(Enumerable.Repeat(sentence, 8000 / sentence.Length + 1))[..8000];
+        var db = app.Services.GetRequiredService<Raval.Core.Data.Db>();
+        await using var c = await db.Source.OpenConnectionAsync();
+        await using var tx = await c.BeginTransactionAsync();
+        await c.ExecuteAsync("""
+            insert into iam.org_units (id, name, kind) select gen_random_uuid(), 'اداره امور شعب منطقه ' || g, 'department' from generate_series(1, 5000) g;
+            insert into iam.groups (id, name) select gen_random_uuid(), 'کمیته اعتباری منطقه ' || g from generate_series(1, 2000) g;
+            """, transaction: tx);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var hints = await db.Within(tx, () => app.Knowledge((_, d) => d.Hints(who, text, 30)));
+        clock.Stop();
+        await tx.RollbackAsync();
+        Assert.Contains(hints, h => h.Kind == "group" && h.Name == "کمیته اعتباری");
+        Assert.Contains(hints, h => h.Kind == "unit" && h.Name.StartsWith("اداره امور شعب منطقه ", StringComparison.Ordinal));
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), $"the hints took {clock.Elapsed}");
     }
 }
 

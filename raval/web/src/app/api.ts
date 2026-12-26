@@ -99,7 +99,8 @@ async function request<T>(method: string, path: string, body?: unknown, query?: 
 
 export const api = {
   get: <T = any>(path: string, query?: Query, signal?: AbortSignal) => request<T>("GET", path, undefined, query, signal),
-  post: <T = any>(path: string, body?: unknown, query?: Query) => request<T>("POST", path, body ?? {}, query),
+  /** With a signal: a request the person cancels (a window closed while it is answered) is an AbortError, and the server stops its work. */
+  post: <T = any>(path: string, body?: unknown, query?: Query, signal?: AbortSignal) => request<T>("POST", path, body ?? {}, query, signal),
   put: <T = any>(path: string, body?: unknown, query?: Query) => request<T>("PUT", path, body ?? {}, query),
   patch: <T = any>(path: string, body?: unknown, query?: Query) => request<T>("PATCH", path, body ?? {}, query),
   del: <T = any>(path: string, query?: Query) => request<T>("DELETE", path, undefined, query),

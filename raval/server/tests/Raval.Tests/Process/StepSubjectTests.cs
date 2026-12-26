@@ -420,11 +420,15 @@ public class StepSubjectTests(TestApp app) : IClassFixture<TestApp>
         var w = await Make("ssidx");
         var mine = await Start(w, w.StaffId, "ssidx-1");
         var theirs = await Start(w, w.ColleagueId, "ssidx-2");
-        // a busy bank: thousands of open steps about no one (copies of the other case's step)
+        // a busy bank: thousands of open steps about no one (copies of the other case's step). Each copy is made once, through
+        // lateral, and names its number (a key that is no column) so that it is made again for every number: «(f(t)).*» in
+        // a select list calls f once for every column of the row, which made this one statement outlast the client's 30
+        // seconds on the Windows runner while the other tests ran.
         await app.Database.Db.Exec("""
             insert into bpm.tasks
-            select (jsonb_populate_record(t, jsonb_build_object('id', gen_random_uuid(), 'subjects', '[]'::jsonb))).*
-            from bpm.tasks t cross join generate_series(1, 30000) where t.id = @task;
+            select copy.* from bpm.tasks t cross join generate_series(1, 30000) n
+              cross join lateral jsonb_populate_record(t, jsonb_build_object('id', gen_random_uuid(), 'subjects', '[]'::jsonb, 'copy', n)) copy
+            where t.id = @task;
             analyze bpm.tasks;
             """, new { task = theirs.Handover });
 

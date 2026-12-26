@@ -634,11 +634,66 @@ built, as docs/DEMO_FA.md quotes it:
   weeks earlier while an official holiday on a working weekday falls in the `CaseWeeks` = 4 weeks before it, which hold
   every case step), so the history's days fall on the same weekdays and as many calendar days apart;
 - the waiting invoice, risk, clearance and loan, whose earlier steps are measured, take them on the last working day whose
-  hours had ended (`OnLastWorkingDay`), as many hours apart, their open steps well within their deadlines (two and three
-  days; the loan's two weeks);
+  hours had ended (`OnLastWorkingDay`), as many hours apart;
 - the cases waiting at their first step come in a few working hours before the build (`Ago`), which nothing measures.
 
-`Demo/DemoTimesTests.cs` seeds the demo on a Sunday night, a Wednesday afternoon and after Nowruz with the clock pinned
+Nor may a step that still waits be within an hour of its goal or deadline (`DemoTimes.Ahead`) whatever the day and hour
+the package is built. `OnLastWorkingDay` takes the same day until the end of the next working day's hours, so a step
+waiting since `clock` on it needs its goal (80 % of the deadline) more working time ahead than the rest of that day's hours
+and a whole working day, (15:30 − clock) + 8 hours: the invoice's payment (since 14:20, two working days: the goal 12.8
+hours on) and the risk committee (since 13:10, three) hold, and the clearance's finance step, waiting since the case began
+at 08:30, has three working days — two would put its goal at 13:18 of the next working day, at hand for a package built
+from 12:18 until the end of that day's hours. A deadline in calendar time (the loan's return: the days asked for, 24/7) lies
+as far after its step whatever day the step took, so the build that takes the working day before the longest break between
+working days sees it nearest: ten days, from Wednesday 26 Esfand to Saturday 7 Farvardin, in a year whose last day,
+29 Esfand, is a Saturday (1405, 1411, 1422 …: 6, 11 or 17 years apart). The loan's two weeks hold even then — its goal,
+eleven days and 4 h 48 min after 13:10, lies a day and 2 h 28 min past the end of that Saturday's hours —, where one week's
+would have passed before those hours begin. A step of `Ago` lies as much working time before the build's working moment
+(now, or the end of the last working day) at every hour, so what it waits for must lie an hour and a quarter of working
+time or more after that moment (an hour after the build's end, which the check puts a quarter of an hour after its start,
+below): the leave (an hour and a half in, one working day: its goal 4 h 54 min after it), the letter (two hours in, one day:
+4 h 24 min, the nearest of all) and the document under review (three hours in, two days: 9 h 48 min) hold. A step of `At`
+keeps its time until the history moves on, a week or, after a holiday, weeks later; no waiting step is laid there.
+
+`DemoTimes` holds every layout to that, whatever the day and hour the demo is seeded at, and fails the seeding at every
+build otherwise, naming the case, the step and the builds it would be at hand for; `Demo/DemoTimesCheckTests.cs` lays out
+steps that only another build shows at hand and sees each refused, and the same steps with deadlines long enough taken.
+Of each step still waiting it checks:
+
+- its goal and deadline an hour or more after this build's end (the later of the database's clock and the engine's);
+- the same at the end of the build that would lay it out nearest them, which comes `DemoTimes.Seeding` — a quarter of an
+  hour — after that build's start, or this seeding's own time when it took longer (the demo seeds in 15–20 s on four
+  shared cores, and in 12 s, draining in 7 more, on the Windows runner of CI): so the check of a build's own end refuses
+  nothing this one takes, and a layout fails at every hour or at none (a slower seeding asks its own time of every
+  layout). That build is, for a step of (or of `Later` after one, which goes as the stretch it follows: after
+  `OnLastWorkingDay` it stays on that day, which a build takes from the end of its hours)
+  - `OnLastWorkingDay` with a deadline in working time: the latest build that takes the same day
+    (`DemoTimeStretch.Latest`); the goal lies as much working time past the latest build that takes any other day, so a
+    night (16 hours) or more past it once past it at all;
+  - `OnLastWorkingDay` with a deadline in calendar time: the latest build that takes the working day before the longest
+    break between working days;
+  - `Ago` with a deadline in working time: a build at the start of a working day (`DemoTimeStretch.Anchor`);
+  - `Ago` with a deadline in calendar time: a build after the longest nights in a row that its working time back can reach
+    over — one for each day's hours it reaches into, as `Ago`'s time begins a day's hours, never ends the day before's;
+    after `Later`, whose time may end them, one for each whole day's hours and one more (no waiting step has either);
+  - the seeding's own clock (a step written outside `At`, `OnLastWorkingDay` and `Ago`; none waits): as `Ago` with no
+    working time back — for a deadline in calendar time, the build it came in;
+- that it does not wait since an `At`: such a step is refused if it has a goal or a deadline, however far off (one with
+  neither is never at hand).
+
+The breaks and nights between working days are those of the build's weekly days off and hours («تقویم کاری»: a demo
+build's are the defaults, Saturday to Wednesday, 7:30–15:30), its holidays and the fixed holidays of every year. The
+database knows the fixed holidays of a few years: the server's start-up seeds this and next Jalali year's by the machine's
+clock, the demo's seeding the build's year, the year before and the year after; past them it knows none, so the check takes
+the fixed holidays of every year from the code (`Seeder.FixedHolidaysOf`) over the 231 years in which their weekdays
+recur, the year before the build's first. No lunar holiday is seeded anywhere — an administrator adds them in «تقویم کاری»
+each year —, so a demo build, made in a fresh database, has none, and the check knows of them only what the build's own
+calendar holds.
+
+`Demo/DemoTimesTests.cs` seeds the demo with the clock pinned to the builds nearest those goals — a minute before the end
+of a Wednesday's and of a Saturday's hours, a Thursday (the weekend's first day, on which the history ends), the first
+Saturday after the Nowruz holidays before its hours (the history moved back weeks; the same last working day and working
+moment as every build on the days off before it), and a minute after the hours of the last working day before Nowruz —
 and reads the guide's process analysis table, the HR dashboard's clearance tile, the insights of the risks, the leave
 requests and the incoming letters, and the case numbers the guide quotes.
 

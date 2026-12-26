@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Raval.Core.Ai;
 using Raval.Core.Auth;
 using Raval.Core.Http;
+using Raval.Core.Resources;
 using Raval.Core.Settings;
 using Raval.Modules.Ai;
 using Raval.Modules.Composer.Catalog;
@@ -15,8 +16,10 @@ namespace Raval.Modules.Composer.Drafts;
 /// The process agent's draft (docs/spec/COMPOSER.md §9): the description read by rules, a model asked once for what they are not sure of
 /// and its plan held to the person's words, then compiled as the composer compiles — people, groups, roles and units found in the
 /// directory, the organisation's own forms where the text names one — but without making any form: what no form holds yet is told.
+/// The reading and the compiling take a place in the server's line of drafts (<see cref="DraftLine"/>); the model is waited for without one.
 /// </summary>
-public sealed class ProcessDrafts(IComposerCatalog catalog, IComposerDirectory directory, IComposerReader reader, IPlanCompiler compiler, IAiGateway ai, SettingsService settings, ILogger<ProcessDrafts> log)
+public sealed class ProcessDrafts(IComposerCatalog catalog, IComposerDirectory directory, IComposerReader reader, IPlanCompiler compiler, IAiGateway ai, SettingsService settings,
+    DraftLine line, ILogger<ProcessDrafts> log)
     : IProcessDrafts
 {
     public const string NoModel = "هوش مصنوعی در دسترس نیست؛ پیش‌نویس با قواعد از متن خوانده شد.";
@@ -28,6 +31,7 @@ public sealed class ProcessDrafts(IComposerCatalog catalog, IComposerDirectory d
     {
         var text = request.Description.Trim();
         var name = string.IsNullOrWhiteSpace(request.Name) ? null : request.Name.Trim();
+        using var turn = await line.Enter(who, ct);
         var snapshot = await catalog.Load(who, request.WorkspaceId ?? Guid.Empty, ct);
         var notes = new List<string>();
         var read = await reader.Read(who, text, [], name, null, snapshot, ct: ct);
@@ -35,7 +39,7 @@ public sealed class ProcessDrafts(IComposerCatalog catalog, IComposerDirectory d
         ComposerPlan? plan = null;
         if (read is not { Sure: true })
         {
-            var (made, note) = await FromModel(who, request, text, name, snapshot, read, ct);
+            var (made, note) = await FromModel(who, request, text, name, snapshot, read, turn, ct);
             plan = made;
             usedAi = made is not null;
             if (note is not null) notes.Add(note);
@@ -48,7 +52,7 @@ public sealed class ProcessDrafts(IComposerCatalog catalog, IComposerDirectory d
             if (read.Doubts.Where(d => !read.Unread.Contains(d)).Take(4).ToList() is { Count: > 0 } doubts)
                 notes.Add($"این بخش‌های شرح را با اطمینان نخواندم؛ طرح را در این‌جا بررسی کنید: {string.Join("، ", doubts.Select(w => $"«{PlanParser.Short(w, 120)}»"))}");
         }
-        plan ??= HeuristicPlanner.Plan(text, [], snapshot, name);
+        plan ??= HeuristicPlanner.Plan(text, [], snapshot, name, ct);
         PlanParser.EnsureForms(plan, fillGaps: true);
         if (plan.Name.Length == 0) plan.Name = "فرایند پیشنهادی";
         var composition = await compiler.Compile(who, plan, snapshot, [], new CompileOptions { ProcessName = name, ProcessOnly = true }, ct);
@@ -70,15 +74,19 @@ public sealed class ProcessDrafts(IComposerCatalog catalog, IComposerDirectory d
     }
 
     /// <summary>The model's plan when it fits the person's words better than what the rules read, else why there is none.</summary>
-    private async Task<(ComposerPlan? Plan, string? Note)> FromModel(UserContext who, ProcessDraftRequest request, string text, string? name, CatalogSnapshot snapshot, ReadPlan? read, CancellationToken ct)
+    private async Task<(ComposerPlan? Plan, string? Note)> FromModel(UserContext who, ProcessDraftRequest request, string text, string? name, CatalogSnapshot snapshot, ReadPlan? read,
+        DraftTurn turn, CancellationToken ct)
     {
         if (!request.UseAi || !ai.IsAvailable(AiCapability.Chat)) return (null, NoModel);
+        // (a description too long for one question is known before the hints are looked for: they are cut to the room left)
+        var budget = ComposerAgents.Budget(await settings.Get<AiSettings>(ct));
+        if (ComposerAgents.Structure(text, [], null, null, budget) is null) return (null, TooLong);
         var hints = CatalogHints.ForStructure(snapshot, await directory.Hints(who, text, 30, ct), text, ComposerAgents.HintChars);
-        if (ComposerAgents.Structure(text, [], null, hints, ComposerAgents.Budget(await settings.Get<AiSettings>(ct))) is not { } messages) return (null, TooLong);
+        if (ComposerAgents.Structure(text, [], null, hints, budget) is not { } messages) return (null, TooLong);
         PlanParser.StructureResult answer;
         try
         {
-            answer = PlanParser.Structure(await ai.ChatJson(messages, ComposerAgents.StructureSchema, new AiCaller(who.User?.Id, "process.generate", AiPriority.Standard), ComposerAgents.PlanAnswerTokens, ct: ct));
+            answer = PlanParser.Structure(await turn.Outside(() => ai.ChatJson(messages, ComposerAgents.StructureSchema, new AiCaller(who.User?.Id, "process.generate", AiPriority.Standard), ComposerAgents.PlanAnswerTokens, ct: ct), ct));
         }
         catch (Exception e) when (e is AiUnavailableException or AiBusyException or ApiException { Code: "ai_bad_output" })
         {

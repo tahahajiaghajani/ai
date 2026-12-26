@@ -4,6 +4,8 @@ using System.Text.RegularExpressions;
 using Dapper;
 using Npgsql;
 using Raval.Core.Data;
+using Raval.Core.Persian;
+using Raval.Core.Seed;
 using Raval.Modules.Bpm.Calendar;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Forms.Services;
@@ -20,10 +22,11 @@ namespace Raval.Modules.Demo;
 /// their steps: an open step's deadline, goal and queued bpm.sla jobs stay as far from its start in working time (calendar
 /// time for a 24/7 deadline) as the engine set them, so nothing a waiting case shows is overdue. Then what a presenter would
 /// see is checked — every step within its deadline and after the one before it, a case after the previous case of its
-/// process, a list's records and a record's history in order, no open deadline about to pass — and any of it off throws,
-/// the transaction undone. The cases' numbers follow the year they now begin in (<see cref="Renumber"/>). Definitions (forms,
-/// processes, libraries, reports) keep the moment they were built; what the server does on its own later (indexing, watch
-/// digests, job bookkeeping) and the sealed audit trail keep theirs.
+/// process, a list's records and a record's history in order, no open step's goal or deadline about to pass at this build
+/// nor at any other that would lay it out nearer (<see cref="Check"/> says which builds that follows) — and any of it off
+/// throws, the transaction undone. The cases' numbers follow the year they now begin in (<see cref="Renumber"/>).
+/// Definitions (forms, processes, libraries, reports) keep the moment they were built; what the server does on its own
+/// later (indexing, watch digests, job bookkeeping) and the sealed audit trail keep theirs.
 /// </summary>
 internal static partial class DemoTimes
 {
@@ -60,7 +63,25 @@ internal static partial class DemoTimes
     /// within a minute, and nothing the presentation shows waiting may turn «در خطر» while it is built.</summary>
     internal static readonly TimeSpan Ahead = TimeSpan.FromHours(1);
 
-    private sealed record Window(DateTime From, DateTime To, DateTime Sim);
+    /// <summary>
+    /// The time a seeding is allowed from its start (<see cref="DemoContext.BuiltAt"/>, which the stretches' times count from)
+    /// to its check of the build's own moment, at its end. The check of every other build (<see cref="AtHand"/>) holds a step
+    /// that waits to <see cref="Ahead"/> and this — or the seeding's own time, when it took longer — past the start of the build
+    /// that would lay it out nearest its goal or deadline, so no build that seeds as quickly ends within the hour of it: what
+    /// that check takes the build's own check takes too, and a layout fails at every hour or at none. The demo seeds in
+    /// 15–20 s on four cores shared with other work and in 12 s (draining its background work in 7 more) on the Windows
+    /// runner of CI: a quarter of an hour leaves a slower server forty-five times that, and costs a layout a quarter of an
+    /// hour of the margins its waiting steps keep (docs/spec/DEMO.md §4.7).
+    /// </summary>
+    internal static readonly TimeSpan Seeding = TimeSpan.FromMinutes(15);
+
+    /// <summary>A simulated stretch's rows (by the database's clock) and their time, and how long a build gives it that time
+    /// (<see cref="DemoTimeStretch.Latest"/>, <see cref="DemoTimeStretch.Anchor"/>, <see cref="DemoTimeStretch.Later"/>).</summary>
+    private sealed record Window(DateTime From, DateTime To, DateTime Sim, DateTime? Latest, DateTime? Anchor, bool Later);
+
+    /// <summary>A step that waits: the stretch it came in, and whether its goal and deadline count working time (else calendar
+    /// time: 24/7).</summary>
+    private sealed record Waiting(Window Window, bool Business);
 
     private sealed record Moved(Guid Id, DateTime Real, DateTime Sim, DateTime? DueAt, DateTime? WarnAt, bool Business);
 
@@ -75,15 +96,20 @@ internal static partial class DemoTimes
         var windows = new List<Window>();
         for (var i = 0; i < stretches.Count; i++)
             if (stretches[i].Simulated is { } sim)
-                windows.Add(new Window(stretches[i].From, i + 1 < stretches.Count ? stretches[i + 1].From : end, sim));
+                windows.Add(new Window(stretches[i].From, i + 1 < stretches.Count ? stretches[i + 1].From : end, sim, stretches[i].Latest, stretches[i].Anchor,
+                    stretches[i].Later));
 
         List<DemoRenumbered> renumbered = [];
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
-                create temp table demo_windows (from_at timestamptz not null, to_at timestamptz not null, sim timestamptz not null) on commit drop;
-                insert into demo_windows select * from unnest(@froms, @tos, @sims);
-                """, new { froms = windows.Select(w => w.From).ToArray(), tos = windows.Select(w => w.To).ToArray(), sims = windows.Select(w => w.Sim).ToArray() }, ct));
+                create temp table demo_windows (n int not null, from_at timestamptz not null, to_at timestamptz not null, sim timestamptz not null) on commit drop;
+                insert into demo_windows select * from unnest(@ns, @froms, @tos, @sims);
+                """, new
+            {
+                ns = Enumerable.Range(0, windows.Count).ToArray(), froms = windows.Select(w => w.From).ToArray(), tos = windows.Select(w => w.To).ToArray(),
+                sims = windows.Select(w => w.Sim).ToArray(),
+            }, ct));
             if (await c.ExecuteScalarAsync<bool>(tx.Cmd("""
                     select exists(select 1 from bpm.timers x join demo_windows w on x.created_at >= w.from_at and x.created_at < w.to_at)
                     """, ct: ct)))
@@ -110,6 +136,14 @@ internal static partial class DemoTimes
             var jobs = (await c.QueryAsync<(Guid Id, string Key, DateTime RunAt)>(tx.Cmd("""
                 select id, dedupe_key, run_at from core.jobs where kind = 'bpm.sla' and status = 'queued' and dedupe_key is not null
                 """, ct: ct))).ToList();
+            // the steps that wait, by the stretch each came in (checked against every build, Check); one written on the real
+            // clock came in during its build, and lies as far after the moment it came in, whenever that is
+            var waiting = (await c.QueryAsync<(Guid Id, int? Window, DateTime Created, bool Business)>(tx.Cmd("""
+                select t.id, w.n, t.created_at, coalesce((t.config->>'businessTime')::boolean, true)
+                from bpm.tasks t left join demo_windows w on t.created_at >= w.from_at and t.created_at < w.to_at
+                where t.status in ('open', 'waiting')
+                """, ct: ct))).ToDictionary(x => x.Id,
+                x => new Waiting(x.Window is { } n ? windows[n] : new Window(x.Created, x.Created, x.Created, null, x.Created, false), x.Business));
             // the cases begun in a simulated stretch: their numbers follow the year they now begin in
             var moved = (await c.QueryAsync<Guid>(tx.Cmd("""
                 select i.id from bpm.instances i join demo_windows w on i.started_at >= w.from_at and i.started_at < w.to_at
@@ -144,7 +178,13 @@ internal static partial class DemoTimes
 
             await MoveJsonTimes(c, tx, windows, ct);
             renumbered = await Renumber(c, tx, moved, ctx.Service<FormStore>(), ct);
-            await Check(c, tx, end, ct);
+            // the build's moment as the engine sees it — a test pins the engine's clock, and the sample history lies before
+            // that moment, not before the database's — while the stretches' windows end at the database's clock
+            var built = ctx.Service<ProcessClock>().UtcNow;
+            var now = built > end ? built : end;
+            // the seeding's own time, from the moment the stretches count from to this check: what Seeding allows, or more
+            var seeding = now - ctx.BuiltAt > Seeding ? now - ctx.BuiltAt : Seeding;
+            await Check(c, tx, now, seeding, ctx.BuiltAt, cal, waiting, ct);
         }, ct);
         ctx.Renumbered(renumbered);
         ctx.Service<ReportCache>().Clear();
@@ -198,10 +238,17 @@ internal static partial class DemoTimes
     private static partial Regex RoundTrip();
 
     // ------------------------------------------------------------------------------------------ what a presenter sees
-    /// <summary>Throws when the times are off: a step done after its deadline, before the one before it or before its case
-    /// began; a case started before the previous case of its process; a list's records or a record's history out of order;
-    /// an open step's goal or deadline within <see cref="Ahead"/> of the build.</summary>
-    private static async Task Check(NpgsqlConnection c, NpgsqlTransaction tx, DateTime end, CancellationToken ct)
+    /// <summary>
+    /// Throws when the times are off: a step done after its deadline, before the one before it or before its case began; a
+    /// case started before the previous case of its process; a list's records or a record's history out of order; an open
+    /// step's goal or deadline within <see cref="Ahead"/> of this build's end (<paramref name="now"/>: the later of the
+    /// database's clock and the engine's) — or of another build's, at another hour or on another day, that would lay it out
+    /// nearer (<see cref="AtHand"/>, with <paramref name="seeding"/> from that build's start to its end) —, or one that waits
+    /// since a day of the sample history (<see cref="DemoContext.At"/>), whose deadline the check does not follow from build
+    /// to build. So a layout that some build would show at hand fails every build.
+    /// </summary>
+    private static async Task Check(NpgsqlConnection c, NpgsqlTransaction tx, DateTime now, TimeSpan seeding, DateTime builtAt, CalendarSnapshot cal,
+        Dictionary<Guid, Waiting> waiting, CancellationToken ct)
     {
         var problems = new List<string>();
         async Task Expect(string what, string sql, object? args = null)
@@ -216,7 +263,7 @@ internal static partial class DemoTimes
         await Expect("open with its goal or deadline at hand", """
             select i.number || ' «' || t.name || '»' from bpm.tasks t join bpm.instances i on i.id = t.instance_id
             where t.status in ('open', 'waiting') and (t.warn_at < @soon or t.due_at < @soon)
-            """, new { soon = end + Ahead });
+            """, new { soon = now + Ahead });
         await Expect("a step before the one before it", """
             select number || ' «' || name || '»' from (
               select i.number, t.name, t.created_at, t.claimed_at, t.completed_at,
@@ -249,7 +296,168 @@ internal static partial class DemoTimes
               from forms.record_history h) s join forms.records r on r.id = s.record_id
             where s.changed_at < s.before
             """);
+        // the nights between working days of every build, for a deadline in calendar time
+        var nights = new Lazy<Nights>(() => new Nights(cal, builtAt));
+        if (waiting.Count > 0)
+            foreach (var (id, number, name, warn, due) in await c.QueryAsync<(Guid, string, string, DateTime?, DateTime?)>(tx.Cmd("""
+                         select t.id, i.number, t.name, t.warn_at, t.due_at from bpm.tasks t join bpm.instances i on i.id = t.instance_id
+                         where t.id = any(@ids) and t.status in ('open', 'waiting') order by i.number, t.id
+                         """, new { ids = waiting.Keys.ToArray() }, ct)))
+            {
+                var w = waiting[id].Window;
+                if (w.Latest is null && w.Anchor is null && (warn ?? due) is not null)
+                    problems.Add($"waiting since a day of the sample history (DemoContext.At), which builds keep a week or weeks as the holidays fall: {number} «{name}»; "
+                        + "a step that waits comes in on DemoContext.OnLastWorkingDay or Ago");
+                else if (AtHand(cal, nights, waiting[id], warn, due, Ahead + seeding) is { } when)
+                    problems.Add($"open with its goal or deadline at hand for some build (within {Ahead:h\\:mm} of its end, at most {seeding:h\\:mm} after it begins): "
+                        + $"{number} «{name}» ({when})");
+            }
         if (problems.Count > 0)
             throw new InvalidOperationException("demo: the sample cases' times are off — " + string.Join("; ", problems.Distinct()));
     }
+
+    /// <summary>
+    /// The builds, if any, that would show the goal or deadline of the step <paramref name="s"/> within
+    /// <paramref name="within"/> of their start (<see cref="Ahead"/> and the seeding's time) — said for the message, null when
+    /// none would. Each layout is held to the build that lays the step out nearest its goal and deadline:
+    /// <list type="bullet">
+    /// <item><see cref="DemoContext.OnLastWorkingDay"/> (and <see cref="DemoContext.Later"/> after it, the same day): every build
+    /// until <see cref="DemoTimeStretch.Latest"/> takes the step's day. A goal or deadline in working time lies as much working
+    /// time past that latest build whatever day the builds take, so at least a night past it once past it at all — 16 hours
+    /// with the demo's calendar, more than <paramref name="within"/> —: held to that build, it is held to every one. One in
+    /// calendar time (24/7) lies as far after the step whatever day it took, so it is held to the latest build that takes the
+    /// day before the longest break between working days (<see cref="Nights"/>).</item>
+    /// <item><see cref="DemoContext.Ago"/> (and Later after it), and a step written on the seeding's own clock, which came in
+    /// during its build: a goal or deadline in working time lies as much working time after the build's working moment
+    /// (<see cref="DemoTimeStretch.Anchor"/>; the moment it came in) at every hour, and so nearest, in calendar time, a build
+    /// at the start of a working day, where it lies that much. One in calendar time lies as far from the step at every hour,
+    /// which a build lays out as much working time back from its working moment: it is held to the most calendar time that
+    /// working time spans, across the longest nights in a row it reaches over: ⌈that working time ÷ a day's hours⌉ of them
+    /// after Ago, whose time begins a day's hours rather than ending the day before's, ⌊that working time ÷ a day's hours⌋ + 1
+    /// after Later, whose time may end them, and none on the seeding's own clock.</item>
+    /// <item><see cref="DemoContext.At"/>: <see cref="Check"/> refuses a step that waits since then with a goal or a deadline,
+    /// however far off (one with neither is never at hand).</item>
+    /// </list>
+    /// What the rules for calendar time know of the breaks between working days is <see cref="Nights"/>': the weekly days off
+    /// and this calendar's holidays, and the fixed holidays of every year. A break that other holidays would lengthen — lunar
+    /// ones, which nothing seeds and no demo build has, or any this build's calendar lacks — is not followed.
+    /// </summary>
+    private static string? AtHand(CalendarSnapshot cal, Lazy<Nights> nights, Waiting s, DateTime? warn, DateTime? due, TimeSpan within)
+    {
+        var w = s.Window;
+        foreach (var (what, at) in new[] { ("goal", warn), ("deadline", due) })
+        {
+            if (at is not { } x) continue;
+            if (w.Latest is { } latest)
+            {
+                // the builds that take the step's day: from the end of its hours (round the clock: the next day) until latest
+                var day = Jalali.ToTehran(w.Sim).Date;
+                var first = cal.Continuous ? latest.AddDays(-1) : Jalali.FromTehran(day + cal.End);
+                if (s.Business || nights.Value.Longest(1) is not { } longest)
+                {
+                    if (x < latest + within)
+                        return $"its {what} {When(x)} is at hand for a build begun from {When(Max(first, x - within))} until {When(latest)}, Tehran";
+                }
+                else
+                {
+                    // the same step laid out by the builds that take the day before the longest break: as many days later
+                    var before = longest.From.Date;
+                    var x2 = Jalali.FromTehran(Jalali.ToTehran(x) + (before - day));
+                    var latest2 = Jalali.FromTehran(longest.To.Date + cal.End);
+                    if (x2 < latest2 + within)
+                        return $"in calendar time, laid out by a build that takes {Day(before)}, the working day before the longest break between working days, "
+                            + $"its {what} {When(x2)} is at hand for a build begun from {When(Max(Jalali.FromTehran(longest.From), x2 - within))} until {When(latest2)}, Tehran";
+                }
+            }
+            else if (w.Anchor is { } anchor)
+            {
+                if (s.Business)
+                {
+                    var margin = cal.Between(anchor, x);
+                    if (margin < within)
+                        return $"its {what} {margin:h\\:mm} of working time after {(w.Sim == anchor ? "it came in" : "the build's working moment")} is at hand for a build begun "
+                            + (cal.Continuous ? "at any hour" : $"at {cal.Start:hh\\:mm} of a working day, Tehran");
+                }
+                else
+                {
+                    // the working time it came in before the build's working moment (none on the seeding's own clock), and the
+                    // nights in a row that much working time back reaches over: the most calendar time it spans before a build.
+                    // Ago's time begins a day's hours rather than ending the day before's; Later's may end them, a night earlier
+                    var back = cal.Between(w.Sim, anchor);
+                    var hours = cal.End - cal.Start;
+                    var count = cal.Continuous ? 0
+                        : w.Later ? (int)(back / hours) + 1
+                        : back <= TimeSpan.Zero ? 0 : (int)Math.Ceiling(back / hours);
+                    var across = count > 0 ? nights.Value.Longest(count) : null;
+                    var span = back + (across?.Length ?? TimeSpan.Zero);
+                    if (x - w.Sim - span < within)
+                        return $"its {what} {Span(x - w.Sim)} after it came in, in calendar time, is at hand for "
+                            + (across is { } a ? $"a build begun at {When(Jalali.FromTehran(a.To))}, Tehran, which lays it out {Span(span)} before"
+                                : back > TimeSpan.Zero ? $"a build at any hour, which lays it out {Span(span)} before" : "the build it came in");
+                }
+            }
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------------------------------------ the nights between working days
+    /// <summary>
+    /// The nights between working days a build may meet — from the end of one working day's hours to the start of the next
+    /// one's, the days off between them included —: by the weekly days off and hours of this build's calendar, its holidays,
+    /// and the fixed holidays of every year (<see cref="Seeder.FixedHolidaysOf"/>), which the server's start-up and the demo's
+    /// seeding give every build's calendar for its year and the years beside it — so a break of a later year counts though
+    /// this calendar does not know it yet. Over the 231 years from the year before the build: in 7 × 33 years (84 371 days,
+    /// whole weeks) the 33-year arithmetic brings every date back to its weekday and its year's leap, so every break the
+    /// fixed holidays make is among them. None round the clock.
+    /// </summary>
+    private sealed class Nights
+    {
+        private const int Years = 231;
+        private readonly List<(DateTime End, DateTime Start)> _nights = []; // Tehran's wall clock, in order
+
+        public Nights(CalendarSnapshot cal, DateTime built)
+        {
+            if (cal.Continuous) return;
+            var (year, _, _) = Jalali.Parts(built);
+            var holidays = new HashSet<DateOnly>(cal.Holidays);
+            for (var y = year - 1; y <= year + Years; y++)
+                foreach (var (day, _) in Seeder.FixedHolidaysOf(y)) holidays.Add(day);
+            var every = new CalendarSnapshot { WorkDays = cal.WorkDays, Start = cal.Start, End = cal.End, Holidays = holidays };
+            DateTime? before = null;
+            for (DateTime d = Jalali.ToGregorian(year - 1, 1, 1), last = Jalali.ToGregorian(year + Years, 1, 1); d < last; d = d.AddDays(1))
+            {
+                if (!every.IsWorkingDay(d)) continue;
+                if (before is { } b) _nights.Add((b + cal.End, d + cal.Start));
+                before = d;
+            }
+        }
+
+        /// <summary>The <paramref name="count"/> nights in a row that are longest together, the first such: from the end of the
+        /// hours before the first of them to the start of the hours after the last (Tehran's wall clock), and their length
+        /// (the working days between them aside); null for none.</summary>
+        public (DateTime From, DateTime To, TimeSpan Length)? Longest(int count)
+        {
+            if (count < 1 || _nights.Count < count) return null;
+            TimeSpan Night(int i) => _nights[i].Start - _nights[i].End;
+            var sum = TimeSpan.Zero;
+            for (var i = 0; i < count; i++) sum += Night(i);
+            var (best, at) = (sum, 0);
+            for (var i = count; i < _nights.Count; i++)
+            {
+                sum += Night(i) - Night(i - count);
+                if (sum > best) (best, at) = (sum, i - count + 1);
+            }
+            return (_nights[at].End, _nights[at + count - 1].Start, best);
+        }
+    }
+
+    private static DateTime Max(DateTime a, DateTime b) => a > b ? a : b;
+
+    /// <summary>A length of time: days, hours and minutes.</summary>
+    private static string Span(TimeSpan t) => t.Days > 0 ? $"{t.Days} d {t:hh\\:mm}" : $"{t:h\\:mm}";
+
+    /// <summary>A day of Tehran's wall clock.</summary>
+    private static string Day(DateTime local) => local.ToString("ddd yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    private static string When(DateTime utc) => TehranClock.Format(utc, "ddd yyyy-MM-dd HH:mm");
 }

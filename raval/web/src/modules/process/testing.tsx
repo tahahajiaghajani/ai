@@ -33,7 +33,8 @@ export function setupDom() {
 export const appQueryClient = () => new QueryClient({ defaultOptions: { queries: { staleTime: 15_000, refetchOnWindowFocus: false, retry: false } } });
 
 export interface ApiCall { method: string; path: string; query: URLSearchParams; body?: any }
-type Handler = (body: any, query: URLSearchParams) => unknown;
+/** A route's answer; <signal> is the request's, aborted when the page cancels it. */
+type Handler = (body: any, query: URLSearchParams, signal?: AbortSignal) => unknown;
 
 /** A handler's answer with a status of its own (a refusal: 403, 409 …) instead of 200. */
 export class FakeReply {
@@ -55,7 +56,7 @@ export function fakeApi(routes: Record<string, Handler>): ApiCall[] {
     const handler = routes[`${method} ${path}`];
     const reply = (status: number, data: unknown) => ({ ok: status < 400, status, text: async () => JSON.stringify(data ?? null) });
     if (!handler) return reply(404, { status: 404, code: "not_found", title: "پیدا نشد." });
-    const out = await handler(body, url.searchParams);
+    const out = await handler(body, url.searchParams, init?.signal ?? undefined);
     return out instanceof FakeReply ? reply(out.status, out.data) : reply(200, out);
   }));
   return calls;

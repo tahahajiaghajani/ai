@@ -56,7 +56,9 @@ Each run of the job does **one stage**, saves the state and returns `Continue`, 
 or a time limit loses at most one stage. The stages:
 
 1. **gather** (code). Load the person's `CatalogSnapshot` (`IComposerCatalog.Load`) and directory hints
-   (`IComposerDirectory.Hints`). Store only what later stages need: the hints text and the snapshot's version stamp.
+   (`IComposerDirectory.Hints`: the roles, skills, unit kinds, groups and units the text names or comes near, up to five thousand units and two
+   thousand groups; the text is read once for all of them, a name costing one pass over its trigrams at most). Store only what later stages need:
+   the hints text and the snapshot's version stamp.
    The snapshot itself is loaded fresh by every stage that needs it, because it is cheap.
 2. **structure** (rules; LLM, the process agent, when they are not sure). The description and the later instructions are read
    by rules (§2.1). A reading that is **sure** is the plan: no model is asked, there is no repair by a model and no critic,
@@ -342,7 +344,7 @@ and, when it cannot decide, a question `actor:<stepId>`.
 | initiatorManager with `Of` («مدیر مستقیم کارمند» of a case about somebody else) | `{rule: "personManager", variable: <field key>, skipSubject: true, subjectVariable: <field key>}`: the manager of whoever was chosen in the case, never that person |
 | role or unitManager with `Of` («رئیس همان شعبه») | as a unit that is the label of a unit field (below) |
 | initiator / initiatorManager / managerChain(levels 1–5) / previousManager | `initiator` / `initiatorManager` / `managerChain` + levels / `previousAssigneeManager` |
-| one of several (`or`: «رئیس شعبه یا معاون شعبه») | people, groups, units and roles of one unit → one `candidates` rule of all of them: whoever takes the task first. Rules the engine cannot join (`initiatorRole`, somebody's manager), or one of them nobody was found for → the first that was found, a warning, and the question `actor:<stepId>`. A notice goes to each of them |
+| one of several (`or`: «رئیس شعبه یا معاون شعبه») | people, groups, units and roles of one unit → one `candidates` rule of all of them: whoever takes the task first. Rules the engine cannot join (`initiatorRole`, somebody's manager), or one of them nobody was found for → the first that was found, a warning, and the question `actor:<stepId>`. A notice goes to each of them. Each of them is looked up once (the same name said twice is one) and eight at most — a step's, a notice's and a late step's alike; the rest are left out with a warning: each costs lookups, and the cap of steps does not bound how many one sentence names |
 | the writer («من») | `{rule: "user"}` of the person whose composition it is, also when they may not see the directory |
 | sameAs step | `{rule: "sameAs", nodeId}` of that step's node (an earlier user task, else an issue) |
 | a role that is no role of the organisation but the label of a field of type `user` entered before («کارشناس مسئول») | `{rule: "variable", variable: <field key>}`: whoever was chosen there |
@@ -364,9 +366,10 @@ manage_users), so a name that only holds it is not confirmed; the step goes to t
 A whole name said in a role's words or after them («مدیر مالی حسین موسوی»), a surname after a role, and the people a description names in
 full (`Names`, what the rules read by) are looked up by the runs of the text's words (up to eight), each through an index on the names
 (migration 0261: the whole name and the part after its first word, in the search form); the person a step names («آقای محمدی») through the
-trigram index of the names (those holding a word of it, or near it; PostgreSQL takes it from some twenty thousand people on as the installer
-configures it, and reads fewer whole). A step costs a few lookups however many people the organisation has: no lookup is a pattern that
-every person must be read for.
+trigram index of the names (those holding a word of it of three letters at least, or near it; PostgreSQL takes it from some twenty thousand
+people on as the installer configures it, and reads fewer whole), the nearest two hundred kept. A step costs a few lookups however many people
+the organisation has: no lookup is a pattern that every person must be read for — a word of two letters (the «به» of «به‌روزی») gives the
+trigram index nothing to look up, and is a part of many names.
 
 An answer `user:<id>`, `group:<id>`, `role:<id>`, `unit:<id>` or `initiator` (and the like) to `actor:<stepId>` wins.
 Its id is checked to exist and to be visible.
@@ -692,7 +695,9 @@ step is theirs, by their whole name and no word more. Before it was made several
 `GrammarReadingTests` asks for every one of them right.
 
 **Texts nobody should write.** `No_text_makes_the_rules_throw` reads the sets cut off, shuffled, without their commas and run into each other;
-`A_text_made_to_be_slow_is_not` reads the longest text the API takes, made of the words the rules look at most.
+`A_text_made_to_be_slow_is_not` reads the longest text the API takes, made of the words the rules look at most, and
+`HeuristicPlannerTests` gives the heuristic planner the same length of spaces after «اگر» (its amount condition reads a field of up to twelve words
+between runs of space, so a run is read once).
 
 **Live run** (never a gate). `LiveScenarioTests` scores a real model on the scenarios through the pipeline and writes a report: `RAVAL_LIVE_AI` (an
 OpenAI-compatible address), `RAVAL_LIVE_MODEL`, `RAVAL_LIVE_SCENARIOS`, `RAVAL_LIVE_REPORT`, `RAVAL_LIVE_TIMEOUT` (seconds), `RAVAL_LIVE_FOLDER` (other
@@ -705,8 +710,12 @@ The composer makes a whole process. Two smaller agents make one half of it for a
 (`POST /api/processes/ai/generate`, the process designer). Neither saves anything. Each is for whoever may design what it drafts — a form:
 ManageLists on the workspace; a process: DesignProcess on the process being designed (`processId`, which is then not named as one like itself) or on
 the workspace it is to be made in (`workspaceId`) —, is audited without the words (`forms.ai_generate`, `process.ai_generate`: the length, what
-answered), and waits in the server's line of drafts (`HeavyWork.Drafts`, sized by the hardware, 429 `busy` past it): the rules read the whole text on a
-processor, for seconds when it is long, and a model may be asked. Both know what the organisation has through
+answered), and takes a place in the server's line of drafts (`Core/Resources/DraftLine.cs`: as many at once as the hardware's heavy requests, four
+times as many waiting, 429 `busy` past them) for what it does on the server's processors — the rules read the whole text, for seconds when it is long,
+and the draft is compiled. A model's answer is waited for without the place (`DraftTurn.Outside`), which the next draft takes meanwhile, and a draft
+back from a model waits its turn again without being refused; a person has two drafts in hand at most, their sessions and tokens together (a third is
+refused at once, 429 `busy`), so that one person's drafts waiting for a model hold up nobody else's, and nobody signed out reaches the line. The
+designer's window cancels its request when closed, which stops the server's work and the wait for the model. Both know what the organisation has through
 `Core/Ai/Drafts.cs` (`IFormDrafts`, `IProcessDrafts`), which `Modules/Composer/Drafts` implements over the same catalog, directory, rules and
 compiler as the composer — so a field, a list, a form or a process is used or named, not made twice, and everything is trimmed for the person asking.
 An API token may ask (these endpoints change nothing) but finds nobody, no group and no unit by name, and its prompt names none of them nor who holds a
@@ -721,7 +730,8 @@ their words; what the model added is told. Then `IPlanCompiler.Form` makes the f
 before a second one is made, and every warning before the form is made when there is more than one (one is told as it is made).
 
 **The process agent.** The description is read as §2.1 reads it; a model is asked once, only when the rules are not sure, its plan held to the text and
-taken only when it fits better. The plan is compiled with `CompileOptions.ProcessOnly`: people, groups, roles and units are found as §3.3 says, a form
+taken only when it fits better; a description too long for one question is drafted by the rules, saying so, and known to be before the directory's hints
+are looked for. The plan is compiled with `CompileOptions.ProcessOnly`: people, groups, roles and units are found as §3.3 says, a form
 of the organisation the text names is shown by the steps, and a form that does not exist yet is not referred to. The answer:
 `{ xml, issues, ai, name, notes: [text], variables: [{ key, label, type }], similar: [{ id, key, name }] }`; the notes say what is left to the designer —
 who could not be settled, the information no form holds yet, processes like this one — and stay beside the diagram until closed.

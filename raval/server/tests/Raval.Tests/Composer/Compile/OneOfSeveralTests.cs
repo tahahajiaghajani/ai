@@ -120,6 +120,33 @@ public class OneOfSeveralTests
         Assert.Equal(["role", "user"], Model(answered).Nodes["Activity_n"].Config["connector"]!["to"]!.AsArray().Select(p => p!["type"]!.GetValue<string>()));
     }
 
+    /// <summary>
+    /// «الف یا ب یا …» of more than eight, for a step, a notice and a late step: each costs lookups in the directory, and the plan's cap of
+    /// steps does not bound how many one sentence names (four hundred took a minute in an organisation of thirty thousand). Eight are asked
+    /// about, each once, and the rest are told.
+    /// </summary>
+    [Fact]
+    public async Task Of_many_named_the_directory_is_asked_about_eight_each_once_and_the_rest_are_told()
+    {
+        static PlanActor Many() => Either(Person("احمدی"), [Role("کارشناس اعتبارات"), Person("احمدی"), new PlanActor { Text = "احمدی", Kind = ActorKinds.Person, Name = "احمدی" },
+            .. Enumerable.Range(1, 40).Select(i => Person("ناشناس " + i))]);
+        var notice = new PlanStep { Id = "n", Name = "اطلاع", Kind = StepKinds.Notify, Notice = new PlanNotice { To = Many() } };
+        var directory = Directory();
+        var c = await Compile(Plan("خرید", [Approval("s1", "تأیید", Many()), notice, Late(Approval("s2", "تأیید مالی", Person("احمدی")), "notify", Many()),
+            Late(Approval("s3", "تأیید نهایی", Person("احمدی")), "reassign", Many())], Amount), directory: directory);
+        Assert.False(c.HasErrors, Describe(c));
+        List<string> Asked(string step) => [.. directory.Calls.Where(x => x.Context.StepId == step && x.Context.Answer is null).Select(x => x.Actor.Name ?? x.Actor.Text)];
+        string[] eight = ["احمدی", "کارشناس اعتبارات", .. Enumerable.Range(1, 6).Select(i => "ناشناس " + i)];
+        Assert.Equal(eight, Asked("s1"));
+        Assert.Equal(eight, Asked("s3.escalation"));
+        // (a notice asks again about the first nobody was found for, to put its question)
+        Assert.Equal(eight, Asked("n").Distinct());
+        Assert.Equal(eight, Asked("s2.escalation").Distinct());
+        foreach (var (step, name) in new[] { ("s1", "تأیید"), ("n", "اطلاع"), ("s2", "تأیید مالی"), ("s3", "تأیید نهایی") })
+            Assert.Contains(c.Issues, i => i.Severity == ComposerIssue.Warning && i.Ref == step && i.Message.Contains($"«{name}» ۴۲ نفر") && i.Message.Contains("۸ نفرِ نخست"));
+        Assert.Equal("احمد احمدی", Model(c).Nodes["Activity_s1"].Config["assignment"]!["principals"]![0]!["name"]!.GetValue<string>());
+    }
+
     private static ComposerPlan Three(string? to, PlanStep? between = null) => Plan("خرید",
         [Approval("s1", "تأیید رئیس", Person("احمدی")), between ?? Task("s2", "بررسی", Person("احمدی")), new PlanStep { Id = "s3", Name = "تأیید مالی", Kind = StepKinds.Approval, Actor = Person("احمدی"), OnReject = "previous", RejectTo = to }], Amount);
 

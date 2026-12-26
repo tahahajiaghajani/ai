@@ -1,8 +1,9 @@
 // The AntD configuration of the app (App.tsx's ConfigProvider; a page test renders inside it to see what the app shows).
 //
 // Look (docs/spec/DEMO.md §5): the brand's tokens here, and what tokens cannot say — the gradient of primary buttons, the
-// dark indigo side menu with its selected pill, the page header's icon badge, the sign-in page — in one global file,
-// brand.css. Cards are borderless with a soft shadow (Card's variant below, its shadow token here).
+// dark indigo side menu with its selected pill, the page header's icon badge, the Jalali calendar's colours and text
+// (drawn over the page, outside AntD's text style), the sign-in page — in one global file, brand.css. Cards are
+// borderless with a soft shadow (Card's variant below, its shadow token here).
 //
 // Page numbers: AntD's pager writes them itself («1 2 3»; there is no app-wide itemRender, and React 19 has no
 // defaultProps for function components), so the pager — and the page-size select inside it (digits.css) — use the

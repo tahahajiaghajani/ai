@@ -100,7 +100,7 @@ internal sealed partial class CompileRun
             note = answered.Unanswered is { } unknown ? unknown + " " : "";
         }
         var all = new List<(PlanActor Said, ActorResolution Found)>();
-        foreach (var one in actor.Or!.Prepend(Alone(actor))) all.Add((one, await Find(one, questionStep, s)));
+        foreach (var one in Alternatives(actor, s)) all.Add((one, await Find(one, questionStep, s)));
         foreach (var issue in all.SelectMany(x => x.Found.Issues)) Add(issue with { Ref = issue.Ref ?? s.Id });
         string Called((PlanActor Said, ActorResolution Found) x) => x.Found is { Resolved: true, Display.Length: > 0 } ? x.Found.Display! : PersianText.Clean(x.Said.Text);
         var names = string.Join(" یا ", all.Select(Called));
@@ -115,7 +115,7 @@ internal sealed partial class CompileRun
         {
             Id = "actor:" + questionStep, Kind = "actor", About = s.Id, AllowText = true, Required = found.Count == 0,
             Text = note + string.Format(System.Globalization.CultureInfo.InvariantCulture, said, names) + (missing.Count > 0 ? $"{string.Join(" و ", missing)} پیدا نشد؛ چه کسی {does}؟" : $"این‌ها در یک مرحله با هم گذاشته نمی‌شوند؛ کدام {does}؟"),
-            Options = [.. all.SelectMany(x => x.Found.Resolved ? OptionOf(x.Found) is { } o ? [o] : [] : x.Found.Question?.Options ?? []).DistinctBy(o => o.Value).Take(8)],
+            Options = [.. all.SelectMany(x => x.Found.Resolved ? OptionOf(x.Found) is { } o ? [o] : [] : x.Found.Question?.Options ?? []).DistinctBy(o => o.Value).Take(MostOfOneOf)],
         });
         if (found.Count == 0) return new ActorResolution { Display = names, Question = new ComposerQuestion { Id = "actor:" + questionStep, Required = true } };
         Warning($"«{s.Name}» فعلاً به «{Called(found[0])}» سپرده شد؛ شرح {string.Join(" و ", all.Where(x => x != found[0]).Select(x => $"«{Called(x)}»"))} را هم گفته است.", s.Id);
@@ -127,6 +127,24 @@ internal sealed partial class CompileRun
         ManagerOfField(s, one, questionStep) is { } manager ? Task.FromResult(new ActorResolution { Rule = manager.Rule, Display = manager.Display }) : directory.Resolve(who, one, new ResolveContext { StepId = questionStep, Answer = answer, Earlier = [.. s.Before.Select(b => b.Ref())], Catalog = catalog }, ct);
 
     private static PlanActor Alone(PlanActor a) => new() { Text = a.Text, Kind = a.Kind, Name = a.Name, Unit = a.Unit, Levels = a.Levels, Of = a.Of, Pick = a.Pick, Step = a.Step, After = a.After };
+
+    /// <summary>Most of «الف یا ب یا …» the directory is asked about: as many as a question offers.</summary>
+    private const int MostOfOneOf = 8;
+
+    /// <summary>
+    /// «الف یا ب یا …» as the directory is asked about them: each once (by what it looks up of them) and <see cref="MostOfOneOf"/> at most,
+    /// the rest left out, saying so. Each costs lookups in the directory, and the plan's cap of steps does not bound how many one sentence
+    /// names: four hundred of them took a minute in an organisation of thirty thousand.
+    /// </summary>
+    private List<PlanActor> Alternatives(PlanActor actor, StepInfo s)
+    {
+        var all = actor.Or!.Prepend(Alone(actor))
+            .DistinctBy(a => ((a.Kind ?? "").Trim().ToLowerInvariant(), ComposerText.Norm(string.IsNullOrWhiteSpace(a.Name) ? a.Text : a.Name), ComposerText.Norm(a.Unit), a.Levels, a.Pick, a.Step))
+            .ToList();
+        if (all.Count <= MostOfOneOf) return all;
+        Warning($"شرح برای «{s.Name}» {CompileText.Digits(all.Count)} نفر را نام برده است؛ {CompileText.Digits(MostOfOneOf)} نفرِ نخست گذاشته شد و بقیه کنار ماند.", s.Id);
+        return all[..MostOfOneOf];
+    }
 
     /// <summary>Whoever a rule names, as an answer to «who does it».</summary>
     private QuestionOption? OptionOf(ActorResolution of)
@@ -335,13 +353,13 @@ internal sealed partial class CompileRun
             return;
         }
         // «به رئیس شعبه یا معاون شعبه خبر داده شود»: to each of them
-        if (actor.Or is { Count: > 0 } others)
+        if (actor.Or is { Count: > 0 })
         {
             var reached = new JsonArray();
             var people = new List<string>();
             var names = new List<string>();
             var asked = false;
-            foreach (var one in others.Prepend(Alone(actor)))
+            foreach (var one in Alternatives(actor, s))
             {
                 // (an answer is about the one nobody was found for: the others stay)
                 var r = await Each(one, s.Id, s, asked);
@@ -514,7 +532,7 @@ internal sealed partial class CompileRun
             {
                 var levels = new JsonArray();
                 var asked = false;
-                foreach (var one in e.To.Or.Prepend(Alone(e.To)))
+                foreach (var one in Alternatives(e.To, s))
                 {
                     var r = await Each(one, s.Id + ".escalation", s, asked);
                     if (r.Rule is not { } its) { asked = true; continue; }

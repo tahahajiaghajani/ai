@@ -429,6 +429,8 @@ public sealed class ComposerAi : IAiGateway
 {
     public bool Available { get; set; } = true;
     public Func<ChatRequest, AiCaller, string>? Responder { get; set; }
+    /// <summary>What a call waits for before it is answered (a model that takes its time); null: answered at once.</summary>
+    public Func<AiCaller, CancellationToken, Task>? Delay { get; set; }
     private readonly List<(ChatRequest Request, AiCaller Caller)> _calls = [];
 
     public List<(ChatRequest Request, AiCaller Caller)> Calls
@@ -442,18 +444,20 @@ public sealed class ComposerAi : IAiGateway
     {
         Available = true;
         Responder = Answers.Default;
+        Delay = null;
         lock (_calls) _calls.Clear();
     }
 
     public bool IsAvailable(AiCapability capability) => Available && capability == AiCapability.Chat;
     public AiStatus Status() => new(Available, [], 0, 0, "normal");
 
-    public Task<ChatResult> Chat(ChatRequest request, AiCaller caller, CancellationToken ct = default)
+    public async Task<ChatResult> Chat(ChatRequest request, AiCaller caller, CancellationToken ct = default)
     {
         lock (_calls) _calls.Add((request, caller));
         if (!Available) throw new AiUnavailableException();
+        if (Delay is { } delay) await delay(caller, ct);
         var text = (Responder ?? Answers.Default)(request, caller);
-        return Task.FromResult(new ChatResult(text, 10, text.Length / 4, "fake", "fake", TimeSpan.Zero, TimeSpan.FromMilliseconds(1)));
+        return new ChatResult(text, 10, text.Length / 4, "fake", "fake", TimeSpan.Zero, TimeSpan.FromMilliseconds(1));
     }
 
     public async IAsyncEnumerable<AiDelta> ChatStream(ChatRequest request, AiCaller caller, [EnumeratorCancellation] CancellationToken ct = default)

@@ -400,7 +400,10 @@ public sealed class DemoHr : IDemoWorkspace
             // the head of the employee's unit, or the head above when the employee heads it: nobody hands over to themselves
             Task("handover", Clearance.Handover, a.UnitManagerOf("unit", notAbout: "employee"), ClearanceKey, "P2D", Branch(Clearance.HandoverFields, "workHandedOver")),
             Task("equipment", Clearance.Equipment, a.Role("it-support"), ClearanceKey, "P2D", Branch(Clearance.EquipmentFields, "laptopReturned,accountsDisabled")),
-            Task("finance", Clearance.Finance, a.Role("accountant"), ClearanceKey, "P2D", Branch(Clearance.FinanceFields, "financeSettled")),
+            // three working days: the sample clearance waits here since the morning of the last working day, and its goal
+            // (80 %) must stay past the end of the next one's hours, the latest the package can be built with that day
+            // (DemoContext.OnLastWorkingDay; two days would put it at 13:18 of that day)
+            Task("finance", Clearance.Finance, a.Role("accountant"), ClearanceKey, "P3D", Branch(Clearance.FinanceFields, "financeSettled")),
             Task("documents", Clearance.Documents, a.Role("archivist"), ClearanceKey, "P2D", Branch(Clearance.DocumentFields, "documentsReturned")),
             And("join", "پایان تسویه‌ها"),
             Approval("final", Clearance.FinalApproval, a.UnitManager("hr-personnel", notAbout: "employee"), ClearanceKey, "P1D", States(("editable", Clearance.FinalFields))),
