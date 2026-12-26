@@ -651,6 +651,12 @@ leave (an hour and a half in, one working day), the letter (two hours in, one da
 hours in, two days) hold. A step of `At` keeps its time until the history moves on, a week or, after a holiday, weeks
 later; no waiting step is laid there.
 
+`DemoTimes` holds every layout to that, whatever the hour the demo is seeded at: each stretch of the clock knows the
+latest build that gives it the same time, or for `Ago` the working moment it counts back from (`DemoTimeStretch`), and
+every open step is checked against that build too, so a layout that some hour would show at hand fails the seeding at
+every hour, naming the case, the step and the hours of the build it would be at hand for; `Demo/DemoTimesCheckTests.cs`
+lays out steps that only another hour of the build shows at hand and sees each refused.
+
 `Demo/DemoTimesTests.cs` seeds the demo on a Sunday night, a Wednesday afternoon and after Nowruz with the clock pinned
 and reads the guide's process analysis table, the HR dashboard's clearance tile, the insights of the risks, the leave
 requests and the incoming letters, and the case numbers the guide quotes.
