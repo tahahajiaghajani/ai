@@ -13,13 +13,16 @@
 // hidden; a modifier's own keydown (Shift before Shift+Tab)
 // leaves focus on the day; the hour and the minute step round within the day and the hour. A day picked in the calendar
 // after such text, or after half a date, is the date chosen (given once); digits typed on an Arabic keyboard are read.
+// A date the page refuses once the person is done with it is shown at once, in the same keystroke too, the calendar as
+// it was; today is Tehran's day; a page's Ctrl+S has the field settle in place, focus kept.
 import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { ConfigProvider, Drawer, Form, Input, Modal, Table, theme as antdTheme, type FormInstance } from "antd";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as DateObjectModule from "react-date-object";
 import * as GregorianModule from "react-date-object/calendars/gregorian";
 import * as PersianFaModule from "react-date-object/locales/persian_fa";
+import { useSaveShortcut } from "@/app/shortcuts";
 import { appConfig, theme } from "@/app/theme";
 import { tehranDay, toGregorian, toJalaali } from "@/lib/jalali";
 import { faDigits } from "@/lib/persian";
@@ -1482,3 +1485,213 @@ describe("JalaliDateInput, a commit refused while the person is still in the fie
     expect(input().value).toBe(faDigits("1405/12/10"));
   });
 });
+
+// ---- round 6: the page's date is shown at once when it refuses one, in the keystroke that picked it too, the calendar
+// left as it was; Tehran's today; a page's Ctrl+S settles the field in place
+describe("JalaliDateInput, a date the page refuses, round 6", () => {
+  const saved = "2026-12-03";                                        // ۱۴۰۵/۰۹/۱۲
+  /** AntD's drawer locks focus inside it; jsdom lays nothing out, and the lock counts only elements with a layout. */
+  async function laidOut(run: () => Promise<void>) {
+    const offsetParent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetParent")!;
+    Object.defineProperty(HTMLElement.prototype, "offsetParent", { configurable: true, get() { return document.body; } });
+    try {
+      await run();
+    } finally {
+      Object.defineProperty(HTMLElement.prototype, "offsetParent", offsetParent);
+    }
+  }
+
+  it("onCommit alone, in a drawer: Enter on a date the page refuses leaves the calendar open as one it takes; Escape closes it, the next the drawer", () =>
+    laidOut(async () => {
+      let closed = 0;
+      let refuse = false;
+      const commits: Array<string | null> = [];
+      function Host() {
+        const [v, setV] = useState<string | null>(saved);
+        return <JalaliDateInput value={v} onCommit={async (x) => { commits.push(x); if (refuse) return false; setV(x); }} />;
+      }
+      await render(<Drawer open title="جانشین" onClose={() => { closed++; }}><Host /></Drawer>);
+      await settle();
+      const input = () => document.querySelector<HTMLInputElement>(".ant-drawer .ant-input")!;
+      for (const [text, chosen, shows] of [["1405/10/18", "2027-01-08", "1405/10/18"], ["1405/10/20", "2027-01-10", "1405/10/18"]]) {
+        refuse = text === "1405/10/20";
+        await act(async () => { input().focus(); input().click(); });
+        await settle();
+        expect(calendar()).not.toBeNull();
+        await type(input(), text);
+        await press(input(), "Enter");
+        await settle();
+        expect(commits.at(-1)).toBe(chosen);
+        expect(input().value, text).toBe(faDigits(shows));          // refused: the page's date at once
+        expect(calendar(), `the calendar after Enter on ${text}`).not.toBeNull();
+        expect(document.activeElement).toBe(input());
+        await escape(input());
+        expect(calendar()).toBeNull();
+        expect(closed, "Escape closes the calendar, not the drawer").toBe(0);
+      }
+      await escape(input());
+      expect(closed).toBe(1);                                      // with the calendar closed, Escape is the drawer's again
+      expect(commits).toEqual(["2027-01-08", "2027-01-10"]);
+    }));
+
+  for (const how of ["Enter", "Space"] as const)
+    it(`onChange and onCommit: a day picked with ${how} that the page refuses in that same keystroke is not shown; then one taken is`, async () => {
+      const commits: Array<string | null> = [];
+      let refuse = true;
+      function Host() {
+        const [v, setV] = useState<string | null>(saved);
+        // refused at once (no await): the picker's onChange and the refusal are one update, the date picked never rendered
+        return <JalaliDateInput value={v} onChange={setV} onCommit={(x) => { commits.push(x); if (refuse) setV(saved); }} />;
+      }
+      const div = await render(<Host />);
+      const input = () => div.querySelector<HTMLInputElement>("input")!;
+      const pick = async (day: number) => {
+        await press(input(), "ArrowDown");
+        await act(async () => { dayOf(day).focus(); });
+        await press(dayOf(day), how === "Enter" ? "Enter" : " ");
+        await settle();
+      };
+      await act(async () => { input().focus(); });
+      await type(input(), "1405/1");                               // half a date, then a day at once
+      await pick(20);
+      expect(commits).toEqual(["2026-12-11"]);
+      expect(input().value).toBe(faDigits("1405/09/12"));          // the page's date, at once
+      expect(document.activeElement).toBe(input());
+      await pause(900);                                            // past the picker's pause: still the page's
+      expect(input().value).toBe(faDigits("1405/09/12"));
+
+      refuse = false;
+      await pick(20);
+      expect(commits).toEqual(["2026-12-11", "2026-12-11"]);
+      expect(input().value).toBe(faDigits("1405/09/20"));
+      expect(document.activeElement).toBe(input());
+    });
+
+  it("onChange alone: a day picked with the keyboard that the page does not take is not shown; one it takes is", async () => {
+    function Host() {
+      const [v, setV] = useState<string | null>(saved);
+      // a page that takes no date before its own
+      return <JalaliDateInput value={v} onChange={(x) => { if (!x || x >= saved) setV(x); }} />;
+    }
+    const div = await render(<Host />);
+    const input = () => div.querySelector<HTMLInputElement>("input")!;
+    const pick = async (day: number) => {
+      await press(input(), "ArrowDown");
+      await act(async () => { dayOf(day).focus(); });
+      await press(dayOf(day), "Enter");
+      await settle();
+    };
+    await act(async () => { input().focus(); });
+    await pick(5);
+    expect(input().value).toBe(faDigits("1405/09/12"));
+    expect(document.activeElement).toBe(input());
+    await pause(900);
+    expect(input().value).toBe(faDigits("1405/09/12"));
+    await pick(20);
+    expect(input().value).toBe(faDigits("1405/09/20"));
+  });
+
+  it("marks Tehran's today, the day ArrowDown goes to with no date chosen, east or west of Tehran near midnight", async () => {
+    const zone = process.env.TZ;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      for (const c of [
+        // 22:00 in Tehran on ۱۴۰۵/۱۰/۰۵, already 08:30 the next day on Kiritimati (UTC+14)
+        { zone: "Pacific/Kiritimati", at: "2026-12-26T18:30:00Z", today: 5 },
+        // 00:30 in Tehran on ۱۴۰۵/۱۰/۰۶, still 13:00 the day before in Los Angeles
+        { zone: "America/Los_Angeles", at: "2026-12-26T21:00:00Z", today: 6 },
+      ]) {
+        process.env.TZ = c.zone;
+        vi.setSystemTime(new Date(c.at));
+        for (const withTime of [false, true]) {
+          const div = await render(<JalaliDateInput value={null} withTime={withTime} />);
+          const input = div.querySelector<HTMLInputElement>("input")!;
+          await act(async () => { input.focus(); });
+          await settle();
+          const marked = [...calendar()!.querySelectorAll("[data-active='true'] .rmdp-today")].map((d) => d.textContent);
+          expect(marked, `${c.zone}${withTime ? ", with time" : ""}`).toEqual([faDigits(c.today)]);
+          await press(input, "ArrowDown");
+          await waitFor(() => !!document.activeElement?.classList.contains("rmdp-day"), "focus on a day");
+          expect(document.activeElement!.textContent).toBe(faDigits(c.today));
+          expect(input.value).toBe("");                            // nothing chosen
+          for (const done of cleanups.splice(0)) await done();
+          document.body.innerHTML = "";
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
+  });
+
+  it("settles in place on a page's Ctrl+S, from the input, a day or the hour: the calendar closed, focus in the input", async () => {
+    const saves: Array<string | null> = [];
+    function Host() {
+      const [v, setV] = useState<string | null>("2026-12-03T11:00:00.000Z");   // ۱۴۰۵/۰۹/۱۲ ۱۴:۳۰
+      useSaveShortcut(() => { saves.push(v); });
+      return <JalaliDateInput value={v} onChange={setV} withTime />;
+    }
+    const div = await render(<Host />);
+    const input = () => div.querySelector<HTMLInputElement>("input")!;
+    const ctrlS = async () => {
+      await press(document.activeElement ?? document.body, "s", { code: "KeyS", ctrlKey: true });
+      await settle();
+    };
+    for (const where of ["the input", "a day", "the hour"]) {
+      await act(async () => { input().focus(); input().click(); });
+      await settle();
+      expect(calendar()).not.toBeNull();
+      if (where === "a day") {
+        await press(input(), "ArrowDown");
+        await waitFor(() => !!document.activeElement?.classList.contains("rmdp-day"), "focus on a day");
+      } else if (where === "the hour") await act(async () => { field("hour").focus(); });
+      await ctrlS();
+      expect(calendar(), where).toBeNull();
+      expect(document.activeElement, where).toBe(input());
+      expect(input().value).toBe(faDigits("1405/09/12 14:30"));
+    }
+    // text the field refuses (Esfand 1405 has 29 days), the calendar closed: the date it had, for the save too
+    await escape(input());
+    await type(input(), "1405/12/30 10:00");
+    expect(calendar()).toBeNull();
+    await ctrlS();
+    expect(saves.at(-1)).toBe("2026-12-03T11:00:00.000Z");
+    expect(input().value).toBe(faDigits("1405/09/12 14:30"));
+    expect(document.activeElement).toBe(input());
+    expect(calendar()).toBeNull();
+    await pause(900);
+    expect(input().value).toBe(faDigits("1405/09/12 14:30"));
+    expect(saves).toHaveLength(4);
+    expect(new Set(saves)).toEqual(new Set(["2026-12-03T11:00:00.000Z"]));
+  });
+
+  it("after a commit, a date-time day picked is a choice still being made: focus stays in the calendar for its time; the page's date once it closes", async () => {
+    // a page that takes no date-time after its limit: a later one is its limit
+    const limit = "2026-12-10T11:00:00.000Z";                            // ۱۴۰۵/۰۹/۱۹ ۱۴:۳۰
+    const commits: Array<string | null> = [];
+    function Host() {
+      const [v, setV] = useState<string | null>("2026-12-03T11:00:00.000Z");
+      return <JalaliDateInput value={v} onChange={(x) => setV(x && x > limit ? limit : x)} onCommit={(x) => commits.push(x)} withTime />;
+    }
+    const div = await render(<Host />);
+    const input = () => div.querySelector<HTMLInputElement>("input")!;
+    await act(async () => { input().focus(); });
+    await type(input(), "1405/09/14 10:00");
+    await press(input(), "Enter");                                       // done with it: a commit, the calendar open
+    expect(commits).toEqual(["2026-12-05T06:30:00.000Z"]);
+    await press(input(), "ArrowDown");
+    await waitFor(() => !!document.activeElement?.classList.contains("rmdp-day"), "focus on a day");
+    await act(async () => { dayOf(25).focus(); });
+    await press(dayOf(25), "Enter");                                     // choosing again, its time next
+    await settle();
+    expect(calendar()).not.toBeNull();
+    expect(calendar()!.contains(document.activeElement), "focus still in the calendar").toBe(true);
+    await escape(document.activeElement!);
+    expect(calendar()).toBeNull();
+    expect(input().value).toBe(faDigits("1405/09/19 14:30"));            // the page's date
+    expect(document.activeElement).toBe(input());
+    expect(commits).toEqual(["2026-12-05T06:30:00.000Z"]);            // the page's own date is not one the person chose
+  });
+});
+

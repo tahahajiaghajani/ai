@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBlocker, useNavigate, useParams } from "react-router";
 import {
   DndContext, DragOverlay, PointerSensor, closestCenter, pointerWithin, useSensor, useSensors,
@@ -41,7 +41,13 @@ export function DesignerPage() {
   const qc = useQueryClient();
   const detail = useFormDetail(id);
   const [schema, setSchema] = useState<FormSchema | null>(null);
-  const [rev, setRev] = useState<number>();
+  // the draft's revision as the page last got it (loaded, or answered to a save): a save sends it as it is then, not as a
+  // render had it — one right after another (Ctrl+S twice) sends the revision that one got
+  const rev = useRef<number | undefined>(undefined);
+  // a save on its way: «ذخیره» is off meanwhile
+  const busy = useRef(false);
+  // changes made to the design so far: a save clears «ذخیره‌نشده» only if none was made while it was on its way
+  const edits = useRef(0);
   const [dirty, setDirty] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [tab, setTab] = useState("design");
@@ -54,7 +60,7 @@ export function DesignerPage() {
   useEffect(() => {
     if (detail.data && schema === null) {
       setSchema(detail.data.draftSchema ?? { components: [] });
-      setRev(detail.data.draftRev ?? undefined);
+      rev.current = detail.data.draftRev ?? undefined;
     }
   }, [detail.data, schema]);
 
@@ -70,18 +76,20 @@ export function DesignerPage() {
       Modal.confirm({ title: "تغییرهای ذخیره‌نشده", content: "طرح ذخیره نشده است. بدون ذخیره خارج می‌شوید؟", okText: "خروج", cancelText: "ماندن", onOk: () => blocker.proceed(), onCancel: () => blocker.reset() });
   }, [blocker]);
 
-  const change = useCallback((next: FormSchema) => { setSchema(next); setDirty(true); }, []);
+  const change = useCallback((next: FormSchema) => { edits.current++; setSchema(next); setDirty(true); }, []);
 
   const save = useCallback(async (quiet = false): Promise<boolean> => {
     if (!schema) return false;
+    busy.current = true;
     setSaving(true);
     try {
       // statuses of options the status field no longer has are not kept
       const saved = syncWorkflow(schema);
       if (saved !== schema) setSchema(saved);
-      const r = await api.put<{ rev: number }>(`/forms/${id}`, { schema: saved, rev });
-      setRev(r.rev);
-      setDirty(false);
+      const at = edits.current;
+      const r = await api.put<{ rev: number }>(`/forms/${id}`, { schema: saved, rev: rev.current });
+      rev.current = r.rev;
+      if (edits.current === at) setDirty(false);
       const lint = await api.post<{ issues: LintIssue[] }>("/forms/lint", { schema: saved, formId: id });
       setServerIssues(lint.issues);
       if (!quiet) message.success("پیش‌نویس ذخیره شد.");
@@ -98,13 +106,15 @@ export function DesignerPage() {
       else message.error(errorMessage(e));
       return false;
     } finally {
+      busy.current = false;
       setSaving(false);
     }
-  }, [schema, rev, id, qc]);
+  }, [schema, id, qc]);
 
-  // Ctrl+S: the field being edited is left first (a default date's text the field refuses gives back the date it had),
-  // and the schema saved is the one after that
-  useSaveShortcut(save);
+  // Ctrl+S, as «ذخیره»: the field being edited settles first (a default date's text the field refuses gives back the date
+  // it had) and the schema saved is the one after that. Nothing while the button's save is on its way, as the button is
+  // off then (what is changed meanwhile stays unsaved, for the next); pressed during its own, it saves once more after it.
+  useSaveShortcut(() => (busy.current ? false : save()));
 
   // the workflow's checks join the designer's (key "workflow": picked, they open its tab)
   const issues = useMemo<LintIssue[]>(

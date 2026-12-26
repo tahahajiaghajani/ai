@@ -1,9 +1,11 @@
-import { useId, useLayoutEffect, useRef, useState, type AriaAttributes, type ChangeEvent, type Ref } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type AriaAttributes, type ChangeEvent, type Ref } from "react";
+import { flushSync } from "react-dom";
 import { Input, theme, type InputProps, type InputRef } from "antd";
 import * as PickerModule from "react-multi-date-picker";
 import * as TimePickerModule from "react-multi-date-picker/plugins/time_picker";
 import * as DateObjectModule from "react-date-object";
 import * as PersianFaModule from "react-date-object/locales/persian_fa";
+import { SETTLE_EVENT } from "@/app/shortcuts";
 import { parseInstant, tehranInstant, tehranOffset, toGregorian, toJalaali } from "@/lib/jalali";
 import { enDigits } from "@/lib/persian";
 
@@ -311,6 +313,24 @@ function CalendarName({ id }: { id: string }) {
   return <span ref={mark} hidden />;
 }
 
+/**
+ * The calendar's today — its mark, and the day the keys go to in a month with no date chosen (ArrowDown, Tab) — is
+ * Tehran's day. The picker takes its own once, from the browser's clock and zone: east or west of Tehran near midnight it
+ * marked tomorrow or yesterday. A plugin of the picker's own «mapDays» kind is handed the calendar's state while the
+ * calendar renders: it sets its today to Tehran's day whenever that is another, and gives the days nothing — it draws
+ * nothing (a plugin that draws, even nothing, has the calendar draw a border for it).
+ */
+const TEHRAN_TODAY = {
+  type: "mapDays",
+  fn({ state, setState }: { state: any; setState: (next: (s: any) => any) => void }) {
+    const today = valueObject(new Date(), false);
+    const now = state.today;
+    if (today && !(now && now.year === today.year && now.monthIndex === today.monthIndex && now.day === today.day))
+      setState((s) => ({ ...s, today }));
+    return () => undefined;
+  },
+};
+
 /** A modifier's own keydown, which comes before the key it modifies (Shift before Shift+Tab). */
 const MODIFIERS = ["Shift", "Control", "Alt", "AltGraph", "Meta", "OS", "CapsLock"];
 
@@ -325,7 +345,7 @@ export type JalaliDateInputProps = {
    * Given without onChange, the field keeps the date being chosen itself and shows the page's value until then; a commit
    * the page refuses (false, or a promise of false) shows the page's value again, at once, whether the person has left
    * the field or is still in it. Given with onChange, the page keeps the value as onChange gives it (the input shows the
-   * value).
+   * value): a date the page puts back as it refuses the commit, in the same keystroke as the day picked too, is shown.
    */
   onCommit?: (v: string | null) => unknown;
   withTime?: boolean;
@@ -377,7 +397,15 @@ export type JalaliDateInputProps = {
  * (a page that saves it and reads it back), either of which it would write over the text being typed. A value from
  * outside once the person is done with the date — a commit the page refuses — is shown at once, also to someone still in
  * the field (a day picked with the keyboard, or Enter, right after typing: the picker, in the pause it gives each
- * keystroke, would keep the date refused).
+ * keystroke, would keep the date refused); so is the page's value when, once the person is done, it does not hold the
+ * date the field sent it, which it may never have rendered (refused in the keystroke that picked the day, or not taken in
+ * onChange). The calendar stays as it was: open, it opens again, as after an Enter the page takes, so the next Escape
+ * still closes only the calendar.
+ *
+ * A page's Ctrl+S (app/shortcuts) has the field settle as on being left, focus kept in its input: the calendar closes, as
+ * Escape closes it, or the input shows the value again (the one the person began with after text the field refuses), and
+ * the page saves what that leaves. The calendar's today (its mark, and the day the keys go to with no date chosen) is
+ * Tehran's day.
  *
  * A date-time calendar stays open once a day is picked, for its time (the picker closes it on every day picked); a click
  * elsewhere, Escape or focus leaving the field close it, as a date's. The input is a combobox whose popup is a dialog, as
@@ -432,10 +460,13 @@ function DateField({ value, onChange, onCommit, withTime, disabled, placeholder,
   const closing = useRef(false);
   // the value when the person began with the field, for onCommit and for text the field does not take
   const began = useRef<string | null | undefined>(undefined);
-  // the person is done with the date (a commit) and still in the field, nothing typed since: a value from outside now —
+  // the person is done with the date (a commit) and still in the field, nothing changed since: a value from outside now —
   // the page refusing that commit, or keeping another date — is to be shown at once, which the picker, still in the
   // pause it gives each keystroke, would not do (a day picked with the keyboard, or Enter, right after typing)
   const committed = useRef(false);
+  // the calendar was open as a new picker took the old one's place for a value from outside, the person still in the
+  // field: the new picker opens it again — the field as it was, an Enter the page refuses as one it takes
+  const reopen = useRef(false);
   // a new picker shows the value's text: the picker has no other way to be told its text
   const [generation, setGeneration] = useState(0);
   const [layer, setLayer] = useState(token.zIndexPopupBase + 50);
@@ -452,11 +483,17 @@ function DateField({ value, onChange, onCommit, withTime, disabled, placeholder,
   const given = useRef<{ key: string; generation: number; date: any } | null>(null);
   const holds = useRef<{ key: string; value: string | null }>({ key, value: value ?? null });
   const outside = !!given.current && key !== given.current.key && key !== holds.current.key;
-  if (outside && given.current!.generation === generation && (!within.current || committed.current || (!value && !given.current!.date))) {
+  // Once the person is done with the date, a page that does not hold what the picker sent it refused it, though the page
+  // may never have rendered that date: a commit refused in the same event as the day picked that it answers (onChange
+  // and the refusal in one update), a date not taken in onChange.
+  const refused = !!given.current && committed.current && key !== holds.current.key;
+  if (given.current?.generation === generation && (refused || (outside && (!within.current || committed.current || (!value && !given.current.date))))) {
     // A value from outside the picker would not show: in a field the person has left within the typing's pause (a save
-    // refused, a value read back), in one they are still in after a commit with nothing typed since (a save refused after
-    // a day picked with the keyboard or Enter, right after typing), or no value where the picker was given none before
-    // either (it would go on showing the date typed into it). A new picker shows it; one the person is in keeps focus.
+    // refused, a value read back), in one they are still in after a commit with nothing changed since (a save refused
+    // after a day picked with the keyboard or Enter, right after typing), or no value where the picker was given none
+    // before either (it would go on showing the date typed into it). A new picker shows it; one the person is in keeps
+    // focus, and its calendar if it was open.
+    reopen.current = open.current && within.current;
     committed.current = false;
     open.current = false;
     setExpanded(false);
@@ -529,11 +566,35 @@ function DateField({ value, onChange, onCommit, withTime, disabled, placeholder,
     attempt();
   };
 
-  // after a close made with the keyboard, and the new picker after one: focus back to the input
+  // after a close made with the keyboard, and the new picker after one: focus back to the input; a new picker for a value
+  // from outside opens the calendar the old one had open
   useLayoutEffect(() => {
+    if (reopen.current) {
+      reopen.current = false;
+      opener.current();
+    }
     if (!refocus.current) return;
     refocus.current = false;
     if (document.activeElement !== input()) focusInput();
+  });
+
+  // A page's shortcut (Ctrl+S, app/shortcuts) asks the field the person is in to settle as on being left, focus kept in
+  // it: the calendar closes, as Escape closes it, or the input shows the value again (the one they began with after text
+  // the field refuses). Rendered at once, so the save that follows reads the page as the field left it.
+  useEffect(() => {
+    const onSettle = (e: Event) => {
+      const at = e.target as Node;
+      if (!box.current?.contains(at) && !calendar()?.contains(at)) return;
+      e.preventDefault();
+      flushSync(() => {
+        if (open.current) return closeByKey();
+        // a new picker for the value (refused text, a date the page set): focus to its input
+        refocus.current = text() !== "value";
+        settle();
+      });
+    };
+    document.addEventListener(SETTLE_EVENT, onSettle);
+    return () => document.removeEventListener(SETTLE_EVENT, onSettle);
   });
 
   return (
@@ -648,7 +709,8 @@ function DateField({ value, onChange, onCommit, withTime, disabled, placeholder,
         // the picker opens no calendar while disabled; the input says so itself
         disabled={disabled}
         format={withTime ? DATE_TIME : DATE}
-        plugins={withTime ? [<TimeFields key="t" position="bottom" hideSeconds />] : []}
+        // today is Tehran's day (TEHRAN_TODAY, a plugin that draws nothing); a date-time's hour and minute below the days
+        plugins={(withTime ? [TEHRAN_TODAY, <TimeFields key="t" position="bottom" hideSeconds />] : [TEHRAN_TODAY]) as any}
         // the picker's text (Persian digits as it shows them), its opening and its parsing of what is typed
         render={(shownText: string, openCalendar: () => void, typing: (e: ChangeEvent) => void) => {
           opener.current = openCalendar;
@@ -691,6 +753,8 @@ function DateField({ value, onChange, onCommit, withTime, disabled, placeholder,
           else settle();
         }}
         onChange={(d: any, options?: { isTyping?: boolean; input?: HTMLElement }) => {
+          // the person changes the date again (typing, a day or a time picked): not done with it until the next commit
+          committed.current = false;
           const typed = options?.isTyping ? typedText(options.input) ?? "" : undefined;
           const next = pickedValue(d, withTime, typed);
           if (typed === undefined && (withTime || (d && next !== undefined))) {
