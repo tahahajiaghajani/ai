@@ -80,11 +80,12 @@ internal sealed partial class WaysText : IWayWords
     /// <summary>The description in the plain ways; null when it has none of the others. <paramref name="notes"/>: what they could not hold.</summary>
     public static string? Rewrite(string text, IReadOnlyList<(string Kind, string Name)> names, List<string> notes) => Written(text, names, notes, null, Ways);
 
-    /// <summary>A later instruction in the plain ways, over the description it is about.</summary>
-    public static string Later(string instruction, string description, IReadOnlyList<(string Kind, string Name)> names, List<string> notes)
+    /// <summary>The later instructions in the plain ways, one after the other, over the description they are about: it is read once for all
+    /// of them (it is the same for each, and reading it writes no note), not once for each.</summary>
+    public static IEnumerable<string> Later(IReadOnlyList<string> instructions, string description, IReadOnlyList<(string Kind, string Name)> names, List<string> notes)
     {
         var of = new WaysText(description, names, notes, null);
-        return Written(instruction, names, notes, of, LaterWays) ?? instruction;
+        foreach (var instruction in instructions) yield return Written(instruction, names, notes, of, LaterWays) ?? instruction;
     }
 
     private static string? Written(string text, IReadOnlyList<(string Kind, string Name)> names, List<string> notes, WaysText? of, Way[] ways)

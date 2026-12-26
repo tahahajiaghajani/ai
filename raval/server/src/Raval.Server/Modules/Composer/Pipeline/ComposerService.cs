@@ -34,6 +34,9 @@ public sealed class ComposerService(Db db, ComposerStore store, JobQueue queue, 
     public const int MaxDescription = 8000;
     public const int MaxName = 200;
     public const int MaxInstruction = 2000;
+    /// <summary>Most instructions a composition keeps, and their characters in all: every reading reads each of them with the description.</summary>
+    public const int MaxInstructions = 20;
+    public const int MaxInstructionsLength = 8000;
     public const int MaxAnswers = 100;
     public const int MaxAnswer = 1000;
     public const int MaxQuestionId = 200;
@@ -167,6 +170,11 @@ public sealed class ComposerService(Db db, ComposerStore store, JobQueue queue, 
 
         // the latest answer of each question; an empty one takes the earlier answer back
         var state = row.ReadState();
+        if (instruction is not null && (state.Instructions.Count >= MaxInstructions || state.Instructions.Sum(x => x.Length) + instruction.Length > MaxInstructionsLength))
+            throw ApiException.Validation(new Dictionary<string, string[]>
+            {
+                ["instruction"] = [$"بیش از {Fa(MaxInstructions)} توضیح یا روی هم بیش از {Fa(MaxInstructionsLength)} نویسه توضیح پذیرفته نمی‌شود؛ شرح را با این اصلاح‌ها از نو بنویسید و فرایند را دوباره بسازید."],
+            });
         var steps = PlanParser.Flatten(state.Plan?.Steps ?? []).GroupBy(x => x.Id, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
         var answers = row.ReadAnswers();
         foreach (var a in given)

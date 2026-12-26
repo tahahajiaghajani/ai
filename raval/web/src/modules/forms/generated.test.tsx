@@ -55,6 +55,22 @@ describe("a new form from a description", () => {
     // the draft already shown is used: it is not generated again
     expect(calls.filter((c) => c.path === "/forms/ai/generate")).toHaveLength(1);
   });
+
+  it("shows everything the agent has to say before making it, not only its first line", async () => {
+    const warnings = ["هوش مصنوعی راه‌اندازی نشده است؛ فرم با قواعد از توصیف ساخته شد.", "این بخش از توصیف در فرم نیامده است: «وقتی مشتری ویژه بود معرف هم پرسیده شود»."];
+    const calls = fakeApi({ "POST /forms/ai/generate": () => generated({ warnings }), "POST /forms": () => ({ id: "new3" }) });
+    const created = vi.fn();
+    await renderRoutes([{ path: "/", element: <NewFormModal open onClose={() => {}} workspaceId="w1" onCreated={created} /> }], "/");
+    await fill();
+    await click(button(document.body, "ساخت"));
+    await waitFor(() => document.body.textContent!.includes("در فرم نیامده است"), "what the form leaves out");
+    expect(document.body.textContent).toContain("هوش مصنوعی راه‌اندازی نشده است");
+    expect(calls.some((c) => c.path === "/forms")).toBe(false);
+    await click(button(document.body, "با این حال ساخته شود"));
+    await waitFor(() => created.mock.calls.length > 0, "the new form");
+    expect(created).toHaveBeenCalledWith("new3");
+    expect(calls.filter((c) => c.path === "/forms/ai/generate")).toHaveLength(1);
+  });
 });
 
 describe("the form designer's drawer", () => {

@@ -8,6 +8,7 @@ using Raval.Core.Expressions;
 using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Modules;
+using Raval.Core.Resources;
 using Raval.Modules.Bpm.Dmn;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Bpm.Model;
@@ -16,7 +17,8 @@ using Raval.Modules.Workspaces;
 namespace Raval.Modules.Bpm.Api;
 
 public sealed record StartRequest(JsonObject? Data, string? BusinessKey, Guid? DraftId);
-public sealed record GenerateRequest(string? Description, string? Name, Guid? WorkspaceId = null);
+/// <param name="ProcessId">The process being designed; else <paramref name="WorkspaceId"/>, the workspace it is to be made in.</param>
+public sealed record GenerateRequest(string? Description, string? Name, Guid? WorkspaceId = null, Guid? ProcessId = null);
 public sealed record MessageRequest(string Name, string? CorrelationKey, string? BusinessKey, JsonObject? Variables);
 public sealed record SignalRequest(string Name, JsonObject? Variables);
 public sealed record ReasonRequest(string? Reason);
@@ -175,7 +177,7 @@ public static class ProcessEndpoints
         });
 
         g.MapPost("/ai/generate", async (GenerateRequest input, UserContext who, ProcessAi ai, CancellationToken ct) =>
-            Results.Ok(await ai.Generate(who, input.Description, input.Name, input.WorkspaceId, ct)));
+            Results.Ok(await ai.Generate(who, input.Description, input.Name, input.WorkspaceId, input.ProcessId, ct))).RequireRateLimiting(HeavyWork.Drafts);
 
         g.MapPost("/messages", async (MessageRequest input, UserContext who, ProcessEngine engine, CancellationToken ct) =>
         {

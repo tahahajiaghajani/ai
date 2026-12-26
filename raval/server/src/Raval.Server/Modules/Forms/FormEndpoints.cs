@@ -115,7 +115,7 @@ public static class FormEndpoints
         });
 
         g.MapPost("/ai/generate", async (GenerateInput input, UserContext who, FormAi ai, CancellationToken ct) =>
-            Results.Ok(await ai.Generate(who, input, ct)));
+            Results.Ok(await ai.Generate(who, input, ct))).RequireRateLimiting(HeavyWork.Drafts);
 
         g.MapGet("/by-key/{key}", async (string key, int? version, UserContext who, FormStore forms, RecordSecurity security, CancellationToken ct) =>
         {

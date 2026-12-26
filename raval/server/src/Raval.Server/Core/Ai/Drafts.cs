@@ -64,7 +64,8 @@ public interface IProcessDrafts
 
 /// <param name="WorkspaceId">Whose decision tables and references count; null when the draft is of no workspace yet.</param>
 /// <param name="UseAi">A model may be asked for what the rules cannot read.</param>
-public sealed record ProcessDraftRequest(string Description, string? Name, Guid? WorkspaceId, bool UseAi);
+/// <param name="ProcessId">The process being designed, when there is one: it is not one like itself.</param>
+public sealed record ProcessDraftRequest(string Description, string? Name, Guid? WorkspaceId, bool UseAi, Guid? ProcessId = null);
 
 /// <param name="Ai">A model's answer is in it.</param>
 /// <param name="Notes">What was decided or left open, for the person: whom it could not find, the information no form holds yet, the

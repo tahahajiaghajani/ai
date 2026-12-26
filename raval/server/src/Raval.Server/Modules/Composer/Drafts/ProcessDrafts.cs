@@ -60,11 +60,13 @@ public sealed class ProcessDrafts(IComposerCatalog catalog, IComposerDirectory d
         if (composition.Forms.Where(f => f.Status != "new").Select(f => $"«{f.Title}»").ToList() is { Count: > 0 } own) notes.Add($"فرم‌های موجود سازمان به کار رفتند: {string.Join("، ", own)}.");
         if (open.Count > 0)
             notes.Add($"این اطلاعات هنوز در فرمی نیست: {string.Join("، ", open.Take(12).Select(f => $"«{f.Label}»"))}{(open.Count > 12 ? " و …" : "")}. «ساخت کامل با هوش مصنوعی» فرم‌ها را هم می‌سازد.");
-        if (composition.SimilarProcesses is [{ Score: >= 0.6 }, ..])
-            notes.Add($"فرایندی مانند این هست: {string.Join("، ", composition.SimilarProcesses.Where(p => p.Score >= 0.6).Select(p => $"«{p.Name}»"))}. پیش از ساختن یکی دیگر، آن را ببینید.");
+        // (the process being designed is not one like itself)
+        var similar = composition.SimilarProcesses.Where(p => p.Id != request.ProcessId).ToList();
+        if (similar is [{ Score: >= 0.6 }, ..])
+            notes.Add($"فرایندی مانند این هست: {string.Join("، ", similar.Where(p => p.Score >= 0.6).Select(p => $"«{p.Name}»"))}. پیش از ساختن یکی دیگر، آن را ببینید.");
         return new ProcessDraft(composition.Xml, composition.Name, usedAi, [.. notes.Distinct().Take(MaxNotes)],
             new JsonArray([.. open.Select(f => (JsonNode?)new JsonObject { ["key"] = f.Key, ["label"] = f.Label, ["type"] = f.Type })]),
-            [.. composition.SimilarProcesses.Select(p => new SimilarProcessDraft(p.Id, p.Key, p.Name))]);
+            [.. similar.Select(p => new SimilarProcessDraft(p.Id, p.Key, p.Name))]);
     }
 
     /// <summary>The model's plan when it fits the person's words better than what the rules read, else why there is none.</summary>

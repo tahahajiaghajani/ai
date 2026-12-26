@@ -67,9 +67,11 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
         catch (Exception e) when (Stumbled(e)) { return null; }
     }
 
+    private bool Stumbled(Exception e) => Stumbled(e, log);
+
     /// <summary>Whatever a person writes: a text the rules stumble over is one they do not read (the words are never logged: they are the
-    /// person's own).</summary>
-    private bool Stumbled(Exception e)
+    /// person's own). The form agent's reading (<see cref="Drafts.FormDrafts"/>) goes by it too.</summary>
+    internal static bool Stumbled(Exception e, ILogger log)
     {
         if (e is not (ArgumentException or InvalidOperationException or IndexOutOfRangeException or NullReferenceException or KeyNotFoundException or ArithmeticException or System.Text.RegularExpressions.RegexMatchTimeoutException))
             return false;
