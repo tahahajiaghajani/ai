@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using Dapper;
 using Npgsql;
 using Raval.Core.Data;
+using Raval.Core.Persian;
 using Raval.Modules.Bpm.Calendar;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Forms.Services;
@@ -20,10 +21,10 @@ namespace Raval.Modules.Demo;
 /// their steps: an open step's deadline, goal and queued bpm.sla jobs stay as far from its start in working time (calendar
 /// time for a 24/7 deadline) as the engine set them, so nothing a waiting case shows is overdue. Then what a presenter would
 /// see is checked — every step within its deadline and after the one before it, a case after the previous case of its
-/// process, a list's records and a record's history in order, no open deadline about to pass — and any of it off throws,
-/// the transaction undone. The cases' numbers follow the year they now begin in (<see cref="Renumber"/>). Definitions (forms,
-/// processes, libraries, reports) keep the moment they were built; what the server does on its own later (indexing, watch
-/// digests, job bookkeeping) and the sealed audit trail keep theirs.
+/// process, a list's records and a record's history in order, no open goal or deadline about to pass, whatever the hour the
+/// package is built — and any of it off throws, the transaction undone. The cases' numbers follow the year they now begin
+/// in (<see cref="Renumber"/>). Definitions (forms, processes, libraries, reports) keep the moment they were built; what the
+/// server does on its own later (indexing, watch digests, job bookkeeping) and the sealed audit trail keep theirs.
 /// </summary>
 internal static partial class DemoTimes
 {
@@ -60,7 +61,9 @@ internal static partial class DemoTimes
     /// within a minute, and nothing the presentation shows waiting may turn «در خطر» while it is built.</summary>
     internal static readonly TimeSpan Ahead = TimeSpan.FromHours(1);
 
-    private sealed record Window(DateTime From, DateTime To, DateTime Sim);
+    /// <summary>A simulated stretch's rows (by the database's clock) and their time, and how long a build gives it that time
+    /// (<see cref="DemoTimeStretch.Latest"/>, <see cref="DemoTimeStretch.Anchor"/>).</summary>
+    private sealed record Window(DateTime From, DateTime To, DateTime Sim, DateTime? Latest, DateTime? Anchor);
 
     private sealed record Moved(Guid Id, DateTime Real, DateTime Sim, DateTime? DueAt, DateTime? WarnAt, bool Business);
 
@@ -75,15 +78,19 @@ internal static partial class DemoTimes
         var windows = new List<Window>();
         for (var i = 0; i < stretches.Count; i++)
             if (stretches[i].Simulated is { } sim)
-                windows.Add(new Window(stretches[i].From, i + 1 < stretches.Count ? stretches[i + 1].From : end, sim));
+                windows.Add(new Window(stretches[i].From, i + 1 < stretches.Count ? stretches[i + 1].From : end, sim, stretches[i].Latest, stretches[i].Anchor));
 
         List<DemoRenumbered> renumbered = [];
         await db.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("""
-                create temp table demo_windows (from_at timestamptz not null, to_at timestamptz not null, sim timestamptz not null) on commit drop;
-                insert into demo_windows select * from unnest(@froms, @tos, @sims);
-                """, new { froms = windows.Select(w => w.From).ToArray(), tos = windows.Select(w => w.To).ToArray(), sims = windows.Select(w => w.Sim).ToArray() }, ct));
+                create temp table demo_windows (n int not null, from_at timestamptz not null, to_at timestamptz not null, sim timestamptz not null) on commit drop;
+                insert into demo_windows select * from unnest(@ns, @froms, @tos, @sims);
+                """, new
+            {
+                ns = Enumerable.Range(0, windows.Count).ToArray(), froms = windows.Select(w => w.From).ToArray(), tos = windows.Select(w => w.To).ToArray(),
+                sims = windows.Select(w => w.Sim).ToArray(),
+            }, ct));
             if (await c.ExecuteScalarAsync<bool>(tx.Cmd("""
                     select exists(select 1 from bpm.timers x join demo_windows w on x.created_at >= w.from_at and x.created_at < w.to_at)
                     """, ct: ct)))
@@ -110,6 +117,12 @@ internal static partial class DemoTimes
             var jobs = (await c.QueryAsync<(Guid Id, string Key, DateTime RunAt)>(tx.Cmd("""
                 select id, dedupe_key, run_at from core.jobs where kind = 'bpm.sla' and status = 'queued' and dedupe_key is not null
                 """, ct: ct))).ToList();
+            // the steps that wait, by the stretch each came in (checked at every hour of the build, Check); one written on the
+            // real clock lies as much working time after the moment it came in, whenever that is
+            var waiting = (await c.QueryAsync<(Guid Id, int? Window, DateTime Created)>(tx.Cmd("""
+                select t.id, w.n, t.created_at from bpm.tasks t left join demo_windows w on t.created_at >= w.from_at and t.created_at < w.to_at
+                where t.status in ('open', 'waiting')
+                """, ct: ct))).ToDictionary(x => x.Id, x => x.Window is { } n ? windows[n] : new Window(x.Created, x.Created, x.Created, null, x.Created));
             // the cases begun in a simulated stretch: their numbers follow the year they now begin in
             var moved = (await c.QueryAsync<Guid>(tx.Cmd("""
                 select i.id from bpm.instances i join demo_windows w on i.started_at >= w.from_at and i.started_at < w.to_at
@@ -144,7 +157,10 @@ internal static partial class DemoTimes
 
             await MoveJsonTimes(c, tx, windows, ct);
             renumbered = await Renumber(c, tx, moved, ctx.Service<FormStore>(), ct);
-            await Check(c, tx, end, ct);
+            // the build's moment as the engine sees it — a test pins the engine's clock, and the sample history lies before
+            // that moment, not before the database's — while the stretches' windows end at the database's clock
+            var built = ctx.Service<ProcessClock>().UtcNow;
+            await Check(c, tx, built > end ? built : end, cal, waiting, ct);
         }, ct);
         ctx.Renumbered(renumbered);
         ctx.Service<ReportCache>().Clear();
@@ -200,8 +216,12 @@ internal static partial class DemoTimes
     // ------------------------------------------------------------------------------------------ what a presenter sees
     /// <summary>Throws when the times are off: a step done after its deadline, before the one before it or before its case
     /// began; a case started before the previous case of its process; a list's records or a record's history out of order;
-    /// an open step's goal or deadline within <see cref="Ahead"/> of the build.</summary>
-    private static async Task Check(NpgsqlConnection c, NpgsqlTransaction tx, DateTime end, CancellationToken ct)
+    /// an open step's goal or deadline within <see cref="Ahead"/> of the build (<paramref name="end"/>: the later of the
+    /// database's clock and the engine's) — or of a build at another hour that would give the stretch it came in
+    /// (<paramref name="waiting"/>) the same time (<see cref="AtHand"/>), so a layout that only some hours of the day would show
+    /// at hand is refused at every hour.</summary>
+    private static async Task Check(NpgsqlConnection c, NpgsqlTransaction tx, DateTime end, CalendarSnapshot cal, Dictionary<Guid, Window> waiting,
+        CancellationToken ct)
     {
         var problems = new List<string>();
         async Task Expect(string what, string sql, object? args = null)
@@ -249,7 +269,42 @@ internal static partial class DemoTimes
               from forms.record_history h) s join forms.records r on r.id = s.record_id
             where s.changed_at < s.before
             """);
+        if (waiting.Count > 0)
+            foreach (var (id, number, name, warn, due) in await c.QueryAsync<(Guid, string, string, DateTime?, DateTime?)>(tx.Cmd("""
+                         select t.id, i.number, t.name, t.warn_at, t.due_at from bpm.tasks t join bpm.instances i on i.id = t.instance_id
+                         where t.id = any(@ids) and t.status in ('open', 'waiting') order by i.number, t.id
+                         """, new { ids = waiting.Keys.ToArray() }, ct)))
+                if (AtHand(cal, waiting[id], warn, due) is { } when)
+                    problems.Add($"open with its goal or deadline at hand at some hour of the build: {number} «{name}» ({when})");
         if (problems.Count > 0)
             throw new InvalidOperationException("demo: the sample cases' times are off — " + string.Join("; ", problems.Distinct()));
     }
+
+    /// <summary>
+    /// Whether a step that waits since the stretch <paramref name="w"/> would have its goal or deadline within <see cref="Ahead"/>
+    /// of some build that gives the stretch the same time — said for the message (which, and from which hour of the build
+    /// on), null when no build would. A stretch of <see cref="DemoContext.At"/> or <see cref="DemoContext.OnLastWorkingDay"/>
+    /// keeps its time for every build before <see cref="DemoTimeStretch.Latest"/>: the step must be ahead of that moment.
+    /// One of <see cref="DemoContext.Ago"/> lies as much working time before the build's working moment
+    /// (<see cref="DemoTimeStretch.Anchor"/>) at every hour, so its goal and deadline lie as much working time after it — a
+    /// build at the start of a working day sees no more of it, in calendar time, than that.
+    /// </summary>
+    private static string? AtHand(CalendarSnapshot cal, Window w, DateTime? warn, DateTime? due)
+    {
+        foreach (var (what, at) in new[] { ("goal", warn), ("deadline", due) })
+        {
+            if (at is not { } x) continue;
+            if (w.Latest is { } latest)
+            {
+                if (x < latest + Ahead)
+                    return $"its {what} {When(x)} is at hand for a build from {When(x - Ahead)} until {When(latest)}, Tehran";
+            }
+            else if (w.Anchor is { } anchor && cal.Between(anchor, x) is var margin && margin < Ahead)
+                return $"its {what} {margin:h\\:mm} of working time after the build's working moment is at hand for a build "
+                    + (cal.Continuous ? "at any hour" : $"at {cal.Start:hh\\:mm} of a working day, Tehran");
+        }
+        return null;
+    }
+
+    private static string When(DateTime utc) => TehranClock.Format(utc, "ddd yyyy-MM-dd HH:mm");
 }

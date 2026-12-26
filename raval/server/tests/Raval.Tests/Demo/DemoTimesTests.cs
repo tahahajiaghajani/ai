@@ -256,9 +256,15 @@ public sealed class DemoTimesTests(DemoFixture demo, ITestOutputHelper output) :
 
     // ============================================================================================ the guide's numbers
     /// <summary>
-    /// What docs/DEMO_FA.md quotes of the sample cases' times holds whatever day and hour the package is built: seeded with the
-    /// engine's clock pinned to a Sunday night, a Wednesday afternoon and the days after Nowruz (whose holidays the cases' weeks
-    /// keep clear of: <see cref="DemoContext.HistoryEnd"/>), «تحلیل فرایند» reads for each account and process of the guide's
+    /// What docs/DEMO_FA.md quotes of the sample cases' times holds whatever day and hour the package is built, and the seeding
+    /// takes the moments nearest the waiting steps' goals: seeded with the engine's clock pinned a minute before the end of the
+    /// hours of a Wednesday (the last working day the day before) and of a Saturday (the Wednesday before the weekend); on a
+    /// Thursday, the weekend's first day, where the history ends; before the hours of the first Saturday after the Nowruz
+    /// holidays (what <see cref="DemoContext.Ago"/> lays out counts back from the end of the last working day, as on the days
+    /// off before it, and the history moves back weeks, whose holidays the cases' weeks keep clear of:
+    /// <see cref="DemoContext.HistoryEnd"/>); and a minute after the hours of the last working day before Nowruz, the day the
+    /// waiting cases take until the end of the first working day after the holidays (<see cref="DemoContext.OnLastWorkingDay"/>).
+    /// «تحلیل فرایند» reads for each account and process of the guide's
     /// table what the table says (the cases, the median of the completed, the cases with rework, the bottleneck and its share of
     /// the time), the HR dashboard's tile the clearances' average the guide gives, and each bottleneck of the guide's
     /// «بینش‌های تازه» — the risks' on pmo.head's home, the leave requests' on hr.head's, the incoming letters' on sec.head's —
@@ -281,16 +287,27 @@ public sealed class DemoTimesTests(DemoFixture demo, ITestOutputHelper output) :
         var quoted = Regex.Matches(guide, @"`(?<prefix>[A-Z]+)-\d{4}-(?<seq>\d{4})`").Select(m => (m.Groups["prefix"].Value, m.Groups["seq"].Value)).Distinct().ToList();
         Assert.NotEmpty(quoted);
 
-        // ahead of the machine's clock, so nothing the engine plans comes due while the demo is built; next year's holidays are seeded
+        // ahead of the machine's clock, so nothing the engine plans comes due while the demo is built (the seeding adds the fixed
+        // holidays of the build's year and the years beside it); the demo's calendar works Saturday to Wednesday, 7:30 to 15:30,
+        // but on the fixed holidays (as Core/Seed/Seeder.cs lists them)
         var year = Jalali.Parts(DateTime.UtcNow).Year + 1;
-        DateTime On(DayOfWeek weekday, int hour)
+        static DateTime Tehran(DateTime day, int hour, int minute) => Jalali.FromTehran(day + new TimeSpan(hour, minute, 0));
+        DateTime First(DayOfWeek weekday, int month, int day)
         {
-            var day = Jalali.ToGregorian(year, 7, 1);
-            while (day.DayOfWeek != weekday) day = day.AddDays(1);
-            return Jalali.FromTehran(day.AddHours(hour));
+            var d = Jalali.ToGregorian(year, month, day);
+            while (d.DayOfWeek != weekday) d = d.AddDays(1);
+            return d;
         }
+        (int M, int D)[] fixedDays = [(1, 1), (1, 2), (1, 3), (1, 4), (1, 12), (1, 13), (3, 14), (3, 15), (11, 22), (12, 29)];
+        var holidays = new[] { year, year + 1 }.SelectMany(y => fixedDays.Select(d => Jalali.ToGregorian(y, d.M, d.D))).ToHashSet();
+        var eve = Jalali.ToGregorian(year + 1, 1, 1).AddDays(-1);
+        while (eve.DayOfWeek is DayOfWeek.Thursday or DayOfWeek.Friday || holidays.Contains(eve)) eve = eve.AddDays(-1);
         var problems = new List<string>();
-        foreach (var built in new[] { On(DayOfWeek.Sunday, 23), On(DayOfWeek.Wednesday, 15), Jalali.FromTehran(Jalali.ToGregorian(year, 1, 10).AddHours(10)) })
+        foreach (var built in new[]
+                 {
+                     Tehran(First(DayOfWeek.Wednesday, 7, 1), 15, 29), Tehran(First(DayOfWeek.Saturday, 7, 1), 15, 29),
+                     Tehran(First(DayOfWeek.Thursday, 7, 1), 12, 0), Tehran(First(DayOfWeek.Saturday, 1, 5), 7, 29), Tehran(eve, 15, 31),
+                 })
         {
             var app = new TestApp();
             await app.InitializeAsync();

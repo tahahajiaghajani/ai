@@ -634,11 +634,33 @@ built, as docs/DEMO_FA.md quotes it:
   weeks earlier while an official holiday on a working weekday falls in the `CaseWeeks` = 4 weeks before it, which hold
   every case step), so the history's days fall on the same weekdays and as many calendar days apart;
 - the waiting invoice, risk, clearance and loan, whose earlier steps are measured, take them on the last working day whose
-  hours had ended (`OnLastWorkingDay`), as many hours apart, their open steps well within their deadlines (two and three
-  days; the loan's two weeks);
+  hours had ended (`OnLastWorkingDay`), as many hours apart;
 - the cases waiting at their first step come in a few working hours before the build (`Ago`), which nothing measures.
 
-`Demo/DemoTimesTests.cs` seeds the demo on a Sunday night, a Wednesday afternoon and after Nowruz with the clock pinned
+Nor is a step that still waits within an hour of its goal or deadline (`DemoTimes.Ahead`) at any hour the package is
+built. `OnLastWorkingDay` takes the same day until the end of the next working day's hours, so a step waiting since
+`clock` on it needs its goal (80 % of the deadline) more working time ahead than the rest of that day's hours and a whole
+working day, (15:30 − clock) + 8 hours: the invoice's payment (since 14:20, two working days: the goal 12.8 hours on) and
+the risk committee (since 13:10, three) hold, and the clearance's finance step, waiting since the case began at 08:30,
+has three working days — two would put its goal at 13:18 of the next working day, at hand for a package built from 12:18
+until the end of that day's hours. The loan's two weeks of calendar time hold across the longest break of the fixed
+holidays (ten days from the last working day to the next at Nowruz when 29 Esfand, the year's last day, is a Saturday)
+with a day to spare. A step of `Ago` lies as much working time before the build's working moment (now, or the end of the
+last working day) at every hour, so what it waits for must be an hour or more of working time after that moment: the
+leave (an hour and a half in, one working day), the letter (two hours in, one day) and the document under review (three
+hours in, two days) hold. A step of `At` keeps its time until the history moves on, a week or, after a holiday, weeks
+later; no waiting step is laid there.
+
+`DemoTimes` holds every layout to that, whatever the hour the demo is seeded at: each stretch of the clock knows the
+latest build that gives it the same time, or for `Ago` the working moment it counts back from (`DemoTimeStretch`), and
+every open step is checked against that build too, so a layout that some hour would show at hand fails the seeding at
+every hour, naming the case, the step and the hours of the build it would be at hand for; `Demo/DemoTimesCheckTests.cs`
+lays out steps that only another hour of the build shows at hand and sees each refused.
+
+`Demo/DemoTimesTests.cs` seeds the demo with the clock pinned to the builds nearest those goals — a minute before the end
+of a Wednesday's and of a Saturday's hours, a Thursday (the weekend's first day, on which the history ends), the first
+Saturday after the Nowruz holidays before its hours (the history moved back weeks; the same last working day and working
+moment as every build on the days off before it), and a minute after the hours of the last working day before Nowruz —
 and reads the guide's process analysis table, the HR dashboard's clearance tile, the insights of the risks, the leave
 requests and the incoming letters, and the case numbers the guide quotes.
 
