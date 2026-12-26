@@ -17,17 +17,32 @@ internal static class LabelTypes
         if (words.Length == 0) return null;
         if (words[0] is "تعداد") return "number";
         if (words[0] is "امتیاز" or "نمره") return "number";
-        if (words[0] is "مدت") return "number";
+        if (words[0] is "ساعت" or "ساعات" && words.Length > 1 && words[1] is "اضافه" or "اضافهکار" or "اضافهکاری" or "کارکرد" or "تدریس" or "کار" or "مرخصی") return "number";
+        if (words[0] is "مدت" or "معدل" or "میانگین") return "number";
+        // («میزان خسارت»: an amount of money; «میزان رضایت» is none)
+        if (words[0] is "میزان" or "مقدار" && words.Length > 1 && words[1] is "خسارت" or "بدهی" or "هزینه" or "وام" or "درامد" or "سود" or "جریمه" or "حقوق" or "تسهیلات" or "کسری" or "مازاد" or "پاداش" or "کارمزد") return "currency";
+        if (words[0] == "موجودی" && words.Length > 1) return words.Skip(1).Any(w => w is "نقد" or "نقدی" or "صندوق" or "حساب" or "ریالی" or "خزانه") ? "currency" : words.Skip(1).Any(w => w is "انبار" or "کالا" or "قطعه") ? "number" : null;
+        // («نسخهٔ نرم‌افزار»: which one, no paper)
+        if (words[0] == "نسخه" && words.Any(w => w is "نرم" or "افزار" or "نرمافزار" or "سامانه" or "سیستم" or "برنامه" or "اپلیکیشن")) return "text";
+        if (words[0] == "سند" && words.Length > 1) return "file";
+        if (words[0] == "مدرک" && words.Length > 1 && words[1] == "تحصیلی") return "text";
+        if (words[0] is "لینک" || words[0] == "ادرس" && words.Any(w => w is "اینترنتی" or "سایت" or "وب" or "وبسایت")) return "text";
         if (words[0] == "واحد" && words.Length > 1) return "orgUnit";
-        if (words[0] is "نظر" or "پاسخ" or "گزارش" or "توضیح" or "توضیحات" or "شرح" or "متن" or "ملاحظات" or "برنامه" or "مشخصات" or "پیشنهاد" || (words[0] == "اقدام" && words.Length > 1)) return "textarea";
-        if (words[0] is "مانده" or "برآورد" or "براورد" or "ودیعه" or "کارمزد") return "currency";
+        if (words[0] is "نظر" or "پاسخ" or "گزارش" or "توضیح" or "توضیحات" or "شرح" or "متن" or "ملاحظات" or "برنامه" or "مشخصات" or "پیشنهاد" or "دستور" or "یادداشت" or "پیشنهادها" or "پیشنهادات" or "نظرات" or "اظهارات" or "خلاصه" or "جمع‌بندی" || (words[0] == "اقدام" && words.Length > 1)) return "textarea";
+        if (words[0] is "مانده" or "برآورد" or "براورد" or "ودیعه" or "کارمزد" or "سود" or "بدهی" or "طلب" or "جریمه" or "دستمزد" or "کسری" or "مازاد" or "مالیات" or "عوارض" or "حقوق" or "مزایا" or "قسط" or "بها" or "بهای"
+            || words.Length > 1 && words[0] == "حق" && Lexicon.Paired(words[0], words[1])) return "currency";
+        // («تضمین لازم»، «وثیقه»: what they give, in words; «سررسید چک»: a day)
+        if (words[0] == "سررسید") return "date";
+        if (words[0] is "یافته" or "توصیه" or "نقاط" || words.Length > 1 && words[0] == "راه" && words[1] == "حل") return "textarea";
         if (words[0] is "سقف" && !words.Any(w => w is "روز" or "تعداد" or "ماه")) return "currency";
+        if (words[0] is "اسکن" or "کپی" or "نقشه" or "رزومه") return "file";
         if (words[0] == "فایل" || words[0] is "پیوست" or "مستندات" or "مدارک") return words[0] is "مستندات" or "مدارک" ? "files" : "file";
         if (words[0] == "تصویر" && words.Any(w => w.EndsWith("ها", StringComparison.Ordinal) || w == "ها")) return "files";
         // «فهرست حقوق» is a list, «رسید قیمت» a paper: only what the label starts with is its kind
         var suggested = FormAi.Suggest(label).Type;
         if (suggested is "currency" && words[0] is "فهرست" or "نوع" or "وضعیت" or "علت" or "دلیل" or "نتیجه" or "عنوان" or "شماره" or "نام") return null;
-        return suggested;
+        // («فیش حقوقی»، «شناسنامه»: papers, by their own names)
+        return suggested ?? (Lexicon.Paper(words[0], words.Length > 1 ? words[1] : "") ? "file" : null);
     }
 
     /// <summary>The type of a field: the label's own when it leaves no doubt, else the proposed one, else what the label

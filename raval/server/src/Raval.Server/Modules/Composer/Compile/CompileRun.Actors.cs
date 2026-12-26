@@ -176,16 +176,17 @@ internal sealed partial class CompileRun
     /// «مدیر واحد مبدأ»، «کارشناس حقوقی واحد مقصد»: the unit is one the case names in a field («واحد مبدأ», entered before this step), not one of
     /// the organisation by that name: the engine reads it from the case. Null when the words name no such field.
     /// </summary>
-    private async Task<(JsonObject Rule, string Display)?> InUnitOfField(StepInfo s, PlanActor actor)
+    /// <param name="question">What the person may have answered about instead: the step, or its escalation.</param>
+    private async Task<(JsonObject Rule, string Display)?> InUnitOfField(StepInfo s, PlanActor actor, string? question = null)
     {
-        if (_answers.ContainsKey("actor:" + s.Id)) return null;
+        if (_answers.ContainsKey("actor:" + (question ?? s.Id))) return null;
         var kind = (actor.Kind ?? "").Trim();
         var manager = string.Equals(kind, ActorKinds.UnitManager, StringComparison.OrdinalIgnoreCase);
         if (!manager && !string.Equals(kind, ActorKinds.Role, StringComparison.OrdinalIgnoreCase)) return null;
-        var words = ComposerText.Norm(!string.IsNullOrWhiteSpace(actor.Unit) ? actor.Unit : manager ? actor.Name : null);
+        var words = Concerned(!string.IsNullOrWhiteSpace(actor.Unit) ? actor.Unit : manager ? actor.Name : null);
         if (words.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length < 2) return null;
         var fields = _forms.SelectMany(f => f.Fields).Where(f => f.Type == "orgUnit" && !f.Sensitive
-            && (f.EnteredBy is null || s.Before.Contains(f.EnteredBy)) && (ComposerText.Norm(f.Label) == words || f.Aliases.Any(a => ComposerText.Norm(a) == words))).ToList();
+            && (f.EnteredBy is null || s.Before.Contains(f.EnteredBy)) && (Concerned(f.Label) == words || f.Aliases.Any(a => Concerned(a) == words))).ToList();
         if (fields is not [var field]) return null;
         if (manager)
             return (new JsonObject { ["rule"] = "unitManager", ["unitFrom"] = "variable", ["unitVariable"] = field.Key }, $"مدیر «{field.Label}» (واحدی که در فرم انتخاب شده)");
@@ -199,11 +200,28 @@ internal sealed partial class CompileRun
             $"سمت {name} در «{field.Label}» (واحدی که در فرم انتخاب شده)");
     }
 
-    /// <summary>«کارمند» who is chosen in the case (a person field «کارمند», entered before this step): the engine reads them from the case. Null when no such field
-    /// has that name.</summary>
-    private (JsonObject Rule, string Display)? OfField(StepInfo s, PlanActor actor)
+    /// <summary>«واحد مربوط»، «واحد مذکور»، «واحد منتخب»: the unit the case is about, said one way.</summary>
+    private static string Concerned(string? words)
     {
-        if (_answers.ContainsKey("actor:" + s.Id) || !string.Equals((actor.Kind ?? "").Trim(), ActorKinds.Role, StringComparison.OrdinalIgnoreCase) || !string.IsNullOrWhiteSpace(actor.Unit)) return null;
+        var said = ComposerText.Norm(words);
+        foreach (var end in new[] { " مربوط", " ذیربط", " ذی ربط", " مذکور", " منتخب", " انتخابی", " انتخاب شده", " مورد نظر" })
+            if (said.EndsWith(end, StringComparison.Ordinal)) return said[..^end.Length] + " مربوطه";
+        return said;
+    }
+
+    /// <summary>«کارمند» who is chosen in the case (a person field «کارمند», entered before this step), «واحد مربوطه» (a field of a unit): the engine reads them from
+    /// the case, a unit as its people. Null when no such field has that name.</summary>
+    private (JsonObject Rule, string Display)? OfField(StepInfo s, PlanActor actor, string? question = null)
+    {
+        if (_answers.ContainsKey("actor:" + (question ?? s.Id)) || !string.IsNullOrWhiteSpace(actor.Unit)) return null;
+        if (string.Equals((actor.Kind ?? "").Trim(), ActorKinds.Unit, StringComparison.OrdinalIgnoreCase))
+        {
+            var unit = Concerned(actor.Name ?? actor.Text);
+            return unit.Contains(' ') && _forms.SelectMany(f => f.Fields).Where(f => f.Type == "orgUnit" && !f.Sensitive && (f.EnteredBy is null || s.Before.Contains(f.EnteredBy))
+                    && (Concerned(f.Label) == unit || f.Aliases.Any(a => Concerned(a) == unit))).ToList() is [var chosen]
+                ? (new JsonObject { ["rule"] = "variable", ["variable"] = chosen.Key }, $"کارکنان واحدی که در «{chosen.Label}» انتخاب شده") : null;
+        }
+        if (!string.Equals((actor.Kind ?? "").Trim(), ActorKinds.Role, StringComparison.OrdinalIgnoreCase)) return null;
         var name = Person(actor.Name ?? actor.Text);
         return name.Length > 0 && _forms.SelectMany(f => f.Fields).Where(f => f.Type == "user" && !f.Sensitive && (f.EnteredBy is null || s.Before.Contains(f.EnteredBy))
                 && (Person(f.Label) == name || f.Aliases.Any(a => Person(a) == name))).ToList() is [var field]
@@ -376,7 +394,8 @@ internal sealed partial class CompileRun
                 return Performer(nodeId);
             case "expression" when Text("expression") is { } expression:
                 return JsonValue.Create(expression);
-            case "variable" when Text("variable") is { } variable:
+            // (a unit chosen in the case is no person a notice could be sent to)
+            case "variable" when Text("variable") is { } variable && !_forms.SelectMany(f => f.Fields).Any(f => f.Key == variable && f.Type == "orgUnit"):
                 return JsonValue.Create(variable);
         }
         // the closest the connector can say: whoever did an earlier step that had this same rule
@@ -478,7 +497,9 @@ internal sealed partial class CompileRun
                 s.Escalations = levels.Count > 0 ? levels : [level];
                 continue;
             }
-            if (!IsSystemActor(e.To))
+            // «اگر پاسخ نداد به مدیر آن واحد هشدار داده شود»: of the unit the case names
+            if (!IsSystemActor(e.To) && e.To!.Or is not { Count: > 0 } && (await InUnitOfField(s, e.To, s.Id + ".escalation") ?? OfField(s, e.To, s.Id + ".escalation")) is { } ofCase) level["to"] = ofCase.Rule;
+            else if (!IsSystemActor(e.To))
             {
                 var resolution = e.To!.Or is { Count: > 0 } ? await OneOf(e.To, s.Id + ".escalation", s, $"شرح می‌گوید اگر «{s.Name}» دیر شد به «{{0}}» سپرده شود. ", "کار را بگیرد") : await Resolve(e.To, s.Id + ".escalation", s);
                 if (resolution.Rule is { } to && Rule(to) == "sameAs" && s.Before.All(b => !b.Person || b.NodeId != (to["nodeId"] is JsonValue nv && nv.TryGetValue<string>(out var nid) ? nid : null)))

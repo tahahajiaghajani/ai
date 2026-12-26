@@ -110,11 +110,16 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
     [InlineData("به رئیس شعبه و معاون شعبه یا مدیر مالی ")]
     [InlineData("اگر مبلغ بیشتر از ۵ میلیون تومان باشد رئیس شعبه تأیید می‌کند. ")]
     [InlineData("برای همه همان کسی که تأیید کرده باید قبل از بعد از آن را ")]
+    [InlineData("چک‌لیست (نظافت، امنیت) را تکمیل می‌کند و به هر کدام از ")]
+    [InlineData("رئیس شعبه تأیید می‌کند، ")]
     public void A_text_made_to_be_slow_is_not(string unit)
     {
         var text = string.Concat(Enumerable.Repeat(unit, ComposerService.MaxDescription / unit.Length));
         var watch = System.Diagnostics.Stopwatch.StartNew();
-        ReadingPlanner.Make(new ProcessReading(text, [text[..Math.Min(text.Length, ComposerService.MaxInstruction)]], Names));
+        string[] later = [text[..Math.Min(text.Length, ComposerService.MaxInstruction)]];
+        var read = ReadingPlanner.Make(new ProcessReading(text, later, Names));
+        // (the person's own words beside each step are looked for in it too)
+        if (read is not null) SaidIn.Of(read.Plan, text, later, read.Plan.Steps.ToDictionary(s => s.Id, _ => text));
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(20), $"{watch.Elapsed.TotalSeconds:0.0} s for {text.Length} characters of «{unit}»");
     }
 

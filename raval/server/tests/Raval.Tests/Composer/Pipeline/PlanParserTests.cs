@@ -183,4 +183,17 @@ public class PlanParserTests
         Assert.Null(other.Steps[0].Actor!.Or);
         Assert.Null(other.Steps[1].RejectTo);
     }
+
+    /// <summary>What only a condition names is entered at the start, in a type it can be compared in.</summary>
+    [Theory]
+    [InlineData("میانگین نمره", ConditionOps.Lt, "۳", "number")]
+    [InlineData("جمع سفارش", ConditionOps.Gte, "۲ میلیون تومان", "currency")]
+    [InlineData("حال پرونده", ConditionOps.Eq, "باز", "text")]
+    public void A_field_only_a_condition_names_can_be_compared(string field, string op, string value, string type)
+    {
+        var plan = new ComposerPlan { Name = "نمونه", Steps = [new PlanStep { Id = "s1", Name = "تأیید", Kind = StepKinds.Approval, OnlyIf = new PlanCondition { Field = field, Op = op, Value = value } }] };
+        PlanParser.EnsureForms(plan, fillGaps: true);
+        var made = PlanParser.FindField(plan, field)!;
+        Assert.Equal((type, "start", true), (made.Type, made.Step, made.Required));
+    }
 }

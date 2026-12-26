@@ -88,12 +88,15 @@ internal static class ReadingForms
         }
     }
 
+    /// <summary>More than one paper («مدارک ثبتی»، «پیش‌فاکتورها»).</summary>
+    private static bool Several(string[] words) => words.Any(w => w is "ها" or "های" or "مدارک" or "مستندات" or "تصاویر" or "اسناد" or "ضمایم" or "پیوست‌ها" || w.EndsWith("های", StringComparison.Ordinal) || w.Length > 4 && w.EndsWith("ها", StringComparison.Ordinal));
+
     internal static PlanField Field(SaidLabel l, string step)
     {
         var words = ComposerText.Words(l.Label);
         // «رسانه‌های هدف (سایت، خبرگزاری، …)»: more than one of them
         var many = l.Options.Count >= 2 && (words.Length > 1 && words[1] is "ها" or "های" || words.Length > 0 && (words[0].EndsWith("های", StringComparison.Ordinal) || words[0].EndsWith("ها", StringComparison.Ordinal)));
-        var type = l.Person ? "user" : l.YesNo ? "checkbox" : l.List is not null ? "lookup" : LabelTypes.Settle(l.Label, many ? "multiselect" : null, l.Options.Count);
+        var type = l.Person ? "user" : l.YesNo ? "checkbox" : l.List is not null ? "lookup" : l.Paper ? (Several(words) ? "files" : "file") : LabelTypes.Settle(l.Label, many ? "multiselect" : null, l.Options.Count);
         // «میزان اضافه‌کار (به ساعت)»، «سهم از درآمد به درصد»، «مدت قرارداد به ماه»: what it is counted in
         var unit = type is "checkbox" or "lookup" or "select" or "multiselect" ? null : l.Unit;
         if (unit is not null) type = ComposerText.Norm(unit) switch { "درصد" => "percent", "ریال" or "تومان" => "currency", _ => "number" };
@@ -117,7 +120,7 @@ internal static class ReadingForms
     }.ToDictionary(x => ComposerText.Norm(x.Item1), x => x.Item2, StringComparer.Ordinal);
 
     /// <summary>Papers: what is issued or prepared is the paper itself.</summary>
-    private static readonly HashSet<string> Papers = Lexicon.Set("حکم نامه گواهی قرارداد ابلاغ مجوز فاکتور گزارش پیش‌نویس تعهدنامه رسید صورتجلسه حواله");
+    private static readonly HashSet<string> Papers = Lexicon.Set("حکم نامه گواهی قرارداد ابلاغ مجوز فاکتور گزارش پیش‌نویس تعهدنامه رسید صورتجلسه حواله معرفینامه رضایتنامه وکالتنامه ضمانتنامه صورتحساب قبض فیش مدرک مدارک مستندات بخشنامه آگهی");
 
     /// <summary>What a step that enters nothing leaves behind, by its work: the answer it gives, the paper it issues, what an inquiry
     /// found, the day it was done; null when the work says nothing of the kind.</summary>
@@ -131,7 +134,7 @@ internal static class ReadingForms
         if (words.Contains("استعلام") || name.Contains("استعلام"))
             return words.Contains("قیمت") ? ("قیمت استعلام‌شده", "currency") : ("نتیجهٔ استعلام", "textarea");
         // «صدور حکم مأموریت»، «تهیهٔ گزارش بازدید»: the paper
-        if (name.Length is > 1 and <= 6 && name[0] is "صدور" or "تهیه" or "تنظیم" or "تدوین" or "نوشتن" && Papers.Contains(name[1]) && step.Name.IndexOf(' ') is > 0 and var space)
+        if (name.Length is > 1 and <= 6 && name[0] is "صدور" or "تهیه" or "تنظیم" or "تدوین" or "نوشتن" or "اوردن" or "ارایه" or "اخذ" or "گرفتن" && Papers.Contains(name[1]) && step.Name.IndexOf(' ') is > 0 and var space)
             return (step.Name[(space + 1)..].Trim(), "file");
         if (words.Any(w => w is "ثبتنام") || words.Zip(words.Skip(1)).Any(w => w is ("ثبت", "نام"))) return ("وضعیت ثبت‌نام", "text");
         foreach (var c in clauses)
@@ -144,7 +147,7 @@ internal static class ReadingForms
     /// opinion («نظر کارشناس اعتبارات»); null when it does something else.</summary>
     private static (string Label, string Type)? Opinion(PlanStep step, Passage passage, ProcessReading reading)
     {
-        if (!passage.Clauses.Any(c => c.HasVerb && c.At.Any(i => Lexicon.Review.Contains(reading.Text.Word(i)) && !reading.Text.Tokens[i].InParens))
+        if (!passage.Clauses.Any(c => c.HasVerb && c.At.Any(i => Lexicon.Review.Contains(reading.Text.Word(i)) && !reading.Text.Tokens[i].InParens && reading.Text.Word(i - 1) is not ("فرم" or "برگه" or "کاربرگ")))
             && !(passage.Title is { } title && ComposerText.Words(title).Any(Lexicon.Review.Contains))) return null;
         var called = step.Actor is { } who ? ReadingPlanner.Called(who) : "";
         // «نظر حقوقی» is what a legal expert gives, whoever they are

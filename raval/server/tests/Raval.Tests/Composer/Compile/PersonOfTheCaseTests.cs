@@ -68,4 +68,51 @@ public class PersonOfTheCaseTests
         Clean(c);
         Assert.Equal("user", Model(c).Nodes["Activity_s1"].Config["assignment"]!["rule"]!.GetValue<string>());
     }
+
+    [Fact]
+    public async Task The_people_of_the_unit_chosen_in_the_case_do_the_step()
+    {
+        // «مسئول رسیدگی … به واحد مربوطه ارجاع می‌دهد. واحد مربوط پاسخ می‌دهد»: said one way or another, it is the unit of the field
+        foreach (var called in new[] { "واحد مربوطه", "واحد مربوط", "واحد مذکور", "واحد منتخب" })
+        {
+            var c = await Compile(Plan("رسیدگی", [Task("s1", "تعیین واحد مربوطه", Person("احمدی"), "واحد مربوطه"), Task("s2", "پاسخ", new PlanActor { Text = called, Kind = ActorKinds.Unit, Name = called })],
+                Score, Field("واحد مربوطه", "orgUnit", true, "s1")));
+            Clean(c);
+            var rule = Model(c).Nodes["Activity_s2"].Config["assignment"]!.AsObject();
+            Assert.Equal(("variable", FieldOf(c, "واحد مربوطه").Key), (rule["rule"]!.GetValue<string>(), rule["variable"]!.GetValue<string>()));
+            Assert.Contains("«واحد مربوطه»", Step(c, "s2").Actor);
+        }
+    }
+
+    [Fact]
+    public async Task A_unit_that_is_chosen_later_or_only_written_does_no_step()
+    {
+        foreach (var field in new[] { Field("واحد مربوطه", "text", true, "start"), Field("واحد مربوطه", "orgUnit", true, "s2") })
+        {
+            var c = await Compile(Plan("رسیدگی", [Task("s1", "پاسخ", new PlanActor { Text = "واحد مربوط", Kind = ActorKinds.Unit, Name = "واحد مربوط" }), Task("s2", "بایگانی", Person("احمدی"), "واحد مربوطه")], field, Score));
+            Assert.Contains(c.Questions, q => q.Id == "actor:s1");
+        }
+    }
+
+    [Fact]
+    public async Task A_notice_to_the_unit_of_the_case_reaches_whoever_did_its_step_and_says_so()
+    {
+        var unit = new PlanActor { Text = "واحد مربوطه", Kind = ActorKinds.Unit, Name = "واحد مربوطه" };
+        var c = await Compile(Plan("رسیدگی", [Task("s1", "پاسخ", unit), Told("n", unit)], Score, Field("واحد مربوطه", "orgUnit", true, "start")));
+        var to = Model(c).Nodes["Activity_n"].Config["connector"]!["to"]!.GetValue<string>();
+        Assert.Contains("Activity_s1", to);
+        Assert.Contains(c.Issues, i => i.Severity == ComposerIssue.Warning && i.Ref == "n");
+    }
+
+    [Fact]
+    public async Task What_is_late_is_told_to_the_manager_of_the_unit_of_the_case()
+    {
+        var late = Task("s1", "پاسخ", new PlanActor { Text = "واحد مربوطه", Kind = ActorKinds.Unit, Name = "واحد مربوطه" });
+        late.Due = "P3D";
+        late.Escalation = new PlanEscalation { Action = "notify", To = new PlanActor { Text = "مدیر آن واحد", Kind = ActorKinds.UnitManager, Name = "واحد مربوط" } };
+        var c = await Compile(Plan("رسیدگی", [late], Score, Field("واحد مربوطه", "orgUnit", true, "start")));
+        Clean(c);
+        var to = Model(c).Nodes["Activity_s1"].Config["sla"]?["escalations"]?[0]?["to"] ?? Model(c).Nodes["Activity_s1"].Config["escalations"]?[0]?["to"];
+        Assert.Equal(("unitManager", "variable", FieldOf(c, "واحد مربوطه").Key), (to!["rule"]!.GetValue<string>(), to["unitFrom"]!.GetValue<string>(), to["unitVariable"]!.GetValue<string>()));
+    }
 }

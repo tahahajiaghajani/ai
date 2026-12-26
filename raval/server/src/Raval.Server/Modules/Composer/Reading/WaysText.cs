@@ -74,6 +74,9 @@ internal sealed partial class WaysText : IWayWords
         }
     }
 
+    /// <summary>The choices a text gives, each with its information and its words.</summary>
+    internal static List<(string Label, string Option, string[] Words)> ChoicesOf(string text, IReadOnlyList<(string Kind, string Name)> names) => new WaysText(text, names, [], null)._options;
+
     /// <summary>The description in the plain ways; null when it has none of the others. <paramref name="notes"/>: what they could not hold.</summary>
     public static string? Rewrite(string text, IReadOnlyList<(string Kind, string Name)> names, List<string> notes) => Written(text, names, notes, null, Ways);
 
@@ -305,6 +308,10 @@ internal sealed partial class WaysText : IWayWords
         public bool More => to < text.SentenceEnd(from) && (text.Word(to) is "و" or "یا" ? to + 1 < text.SentenceEnd(from) && text.Someone(to + 1) is not null : text.Pause(to) && text.Someone(to) is not null);
         /// <summary>The first of the places, for what stands before it.</summary>
         public string Before => from > 0 && text._text.SentenceOf(from - 1) == text._text.SentenceOf(from) ? text.Word(from - 1) : "";
+        /// <summary>Whoever starts, as they were last called before this in the sentence («نتیجه را به مشتری اعلام می‌کند و از او می‌پرسد …»); empty when they were not.</summary>
+        public string Applicant => Enumerable.Range(0, from).Reverse().TakeWhile(i => text._text.SentenceOf(i) == text._text.SentenceOf(from)).FirstOrDefault(i => text._text.Starts(i, Lexicon.Applicants) > 0, -1) is >= 0 and var at0 ? text._text.Raw(at0, at0 + text._text.Starts(at0, Lexicon.Applicants) - 1) : "";
+        /// <summary>What is said before «را» in front of the match is one of these («درخواست را | رئیس شعبه امضا می‌کند»).</summary>
+        public bool Fronted(params string[] words) => from > 1 && words.Contains(text.Word(from - 2));
         /// <summary>A part is some information the text says is entered.</summary>
         public bool Labelled(string name) => text._labels.Contains(ComposerText.Norm(this[name]));
         /// <summary>The same, in the description an instruction is about.</summary>
@@ -315,6 +322,10 @@ internal sealed partial class WaysText : IWayWords
         public bool Early => text._text.SentenceOf(from) is > 0 and <= 2 && !text._text.Clauses.Where(c => c.At.Count > 0 && c.At[^1] < from).Any(c => text._who.Performers(c).Any(w => w.Actor.Kind != ActorKinds.Initiator));
         /// <summary>Somebody approved right before this (whose approval it is, is said already).</summary>
         public bool Approved => text._text.Clauses.LastOrDefault(c => c is { IsCondition: false, IsTime: false, HasVerb: true, At.Count: > 0 } && c.At[^1] < from) is { } last && last.At.Any(i => Lexicon.Approve.Contains(text.Word(i)));
+        /// <summary>A part begins with what only opens a sentence («سپس»، «۳-»).</summary>
+        public bool Opens(string name) => Part(name, out var s) && (text._text.Starts(s.From, Lexicon.Leads) > 0 || text._text.Tokens[s.From].Number);
+        /// <summary>Somebody had to agree before this («رئیس شعبه مقصد هم باید موافق باشد»).</summary>
+        public bool Agreed => Enumerable.Range(0, from).Any(i => text.Word(i) is "موافق" or "موافقت");
         /// <summary>Somebody approved somewhere before this.</summary>
         public bool ApprovedBefore => Enumerable.Range(0, from).Any(i => Lexicon.Approve.Contains(text.Word(i)));
         /// <summary>A title and a unit one after the other, each whole in the directory («مدیر مالی اداره مالی»): two of them; null when it is one name.</summary>
@@ -407,6 +418,11 @@ internal sealed partial class WaysText : IWayWords
         /// <summary>They approve elsewhere, beyond this place.</summary>
         public bool Approves(string name) => Who(name) is { } w && Doing(w.Actor).Any(x => x.Clause.At.Any(i => Lexicon.Approve.Contains(There.Word(i)) || Lexicon.Decide.Contains(There.Word(i))));
 
+        /// <summary>Somebody other than whoever starts does this work somewhere before («اداره مالی … پرداخت می‌کند»).</summary>
+        public bool Somebody(string noun) => There._text.Clauses.Any(c => c is { IsCondition: false, IsTime: false, At.Count: > 0 } && c.At.Any(i => There.Word(i) == noun) && There._who.Performers(c).Any(a => a.Actor.Kind != ActorKinds.Initiator));
+        /// <summary>A part, where there is one, names somebody.</summary>
+        public bool Named2(string name) => Has(name) && Named(name) is not null;
+
         /// <summary>They do something elsewhere, whatever it is.</summary>
         public bool Works(string name) => Who(name) is { } w && Doing(w.Actor).Any();
 
@@ -425,6 +441,13 @@ internal sealed partial class WaysText : IWayWords
         /// <summary>They do something elsewhere.</summary>
         public bool Acts(string name) => Who(name) is { } w && Doing(w.Actor).Any();
         public bool Acts(SaidActor? who) => who is not null && Doing(who.Actor).Any();
+        /// <summary>They do some work of their own elsewhere: more than that something goes to them.</summary>
+        public bool Labours(string name) => Who(name) is { } w && Doing(w.Actor).Any(x => x.Clause.HasVerb && x.Who.Part is SaidActor.Subject or SaidActor.By && !x.Clause.At.Any(i => There.Word(i) is "مهلت" or "فرصت" or "وقت"));
+        /// <summary>One of these words is in the match.</summary>
+        public bool Holds0(params string[] words) => Enumerable.Range(from, to - from).Any(i => words.Contains(text.Word(i)));
+        /// <summary>«واحد مربوطه» (or «آن واحد»، «مدیر واحد مربوطه») begins a clause after this: what the unit concerned does is said there.</summary>
+        public bool Concerned => text._text.Clauses.Any(c => c is { IsCondition: false, HasVerb: true, At.Count: > 2 } && c.At[0] >= to && Enumerable.Range(0, Math.Min(5, c.At.Count - 1)).Any(k =>
+            text.Word(c.At[k]) is "واحد" or "شعبه" or "اداره" or "بخش" && (text.Word(c.At[k + 1]) is "مربوط" or "مربوطه" or "ذیربط" or "مذکور" || k > 0 && text.Word(c.At[k - 1]) is "ان" or "این" or "همان") && !(k > 0 && text.Word(c.At[k - 1]) is "به" or "از" or "در")));
         /// <summary>They do something in the matched words themselves.</summary>
         public bool Acts(SaidActor who, bool inside) => inside && text._text.Clauses.Any(c => c is { IsCondition: false, IsTime: false, At.Count: > 0 } && c.At[0] >= from && c.At[^1] < to && text._who.Performers(c).Any(a => Alike(a.Actor, who.Actor)));
         /// <summary>Whoever does the first work of the text, after whoever starts it.</summary>
@@ -736,6 +759,8 @@ internal sealed partial class WaysText : IWayWords
         On($"{Below} یا مساوی از/با/بر? {{num}}", m => $"حداکثر {m["num"]}"),
         On($"مساوی یا {Below} از? {{num}}", m => $"حداکثر {m["num"]}"),
         // (a ladder of several ranges is read by itself)
+        // («اگر کمتر از ۲۰ باشد …، اگر بین ۲۰ تا ۱۰۰ باشد …»: a whole condition, whatever its neighbours say)
+        On("<if> {x}? بین/مابین/از {num} تا/و/الی {num2} <is>", m => m.Words("x").Count() <= 6 && !m.Holds("x", "اگر", "که", "از") ? $"اگر {m["x"]} حداقل {m.Full("num", "num2")} و حداکثر {m["num2"]} باشد" : null),
         On("بین {num} تا/و/الی {num2}", m => m.AloneBetween || m.Numbers == 2 && m.Sentence("اگر", "چنانچه", "برای", "مبالغ", "درصورتی") || m.Before is "های" or "ها" || m.Before.EndsWith("های", StringComparison.Ordinal) || m.Numbers == 2 && m.Words("num2").Any(w => w is "تومان" or "ریال") ? $"حداقل {m.Full("num", "num2")} و حداکثر {m["num2"]}" : null),
         On("از? {num} به بالا/بالاتر/بیشتر", m => m.Before is "سطح" or "رتبه" or "درجه" || m.Numbers > 1 ? null : $"حداقل {m["num"]}"),
         On("از? {num} به پایین/پایین_تر/کمتر", m => m.Before is "سطح" or "رتبه" or "درجه" || m.Numbers > 1 ? null : $"حداکثر {m["num"]}"),
@@ -824,6 +849,9 @@ internal sealed partial class WaysText : IWayWords
         On("رد می_شود/میشود/می_گردد/میگردد/میشه/خواهد_شد", m => m.Sentence("اگر", "چنانچه", "اگه") && m.Before is "بود" or "باشد" or "باشه" or "نبود" or "نباشد" or "داشت" or "نداشت" or "نباشه" ? "پرونده بسته می‌شود" : null),
         On("غیرقابل/غیر_قابل قبول/پذیرش <is>", _ => "رد شد"),
         On("همان_جا/همانجا رد می_شود/میشود/شود/بشود/میشه/بشه", _ => "پرونده بسته می‌شود"),
+        // «اگر … درخواست رد و دلیل به مشتری پیامک می‌شود»: refused, whatever else is done then
+        On("پرونده/درخواست/تقاضا/وام/ان خودکار/به_طور_خودکار/بلافاصله/همان_جا/همانجا? رد/ابطال/باطل/منتفی و {rest$}", m => m.Sentence("اگر", "چنانچه", "صورت", "وگرنه") && m.Before is not "اگر" && m.Sentence("شود", "میشود", "گردد", "میگردد", "بشود", "میشه", "بشه")
+            && !m.Sentence("برمی", "برگردد", "برگردند", "برمیگردد", "بازگردد", "بازگردانده", "برگردانده", "برگشت", "عودت", "اصلاح", "برگرده", "برمیگرده") ? $"پرونده بسته می‌شود و {m["rest"]}" : null),
         On("پرونده/درخواست/تقاضا/کار/فرایند همان_جا/همانجا/در_همان_جا? بسته/مختومه/متوقف/لغو و {rest$}", m => m.Sentence("شود", "میشود", "گردد", "بشود") ? $"پرونده بسته می‌شود و {m["rest"]}" : null),
         On("در_صورت {x}", m => m.InParentheses("x") && m.Word("x") is "نیاز" or "وجود" or "لزوم" or "تمایل" or "امکان" or "داشتن" ? "اختیاری" : null),
         On("موقع/هنگام/زمان/وقت رد", _ => "در صورت رد"),
@@ -833,7 +861,7 @@ internal sealed partial class WaysText : IWayWords
         // «هر کی خواست از خونه کار کنه، تاریخ شروع و … رو بنویسه»
         On("هر_کی/هرکی/هر_کس/هرکس/هر_کسی/هرکسی که? خواست/بخواد/بخواهد/می_خواهد/میخواد/می_خواد {x} ، {rest$}", m => m.Words("rest").Any(w => Lexicon.Enter.Contains(w) || w is "بنویسه" or "بنویسد" or "مینویسه" or "نویسد" or "بنویسند" or "بفرستد" or "بفرسته") && !m.Words("x").Any(w => w is "را" or "باید") ? $"متقاضی {m["rest"]}" : null),
         On("^ {app}? {who}? {obj}? {w} و {who2} {rest$}", Shared),
-        On("^ {who} {obj}? {w} و به {who2} ارسال/ارجاع/تحویل/فرستاده/منتقل {v$}", m => m.Holds("obj", "و", "که") && m.Words("obj").Count() > 8 ? null : $"{m["who"]} {m["obj"]} {m["w"]} می‌کند." + (m.Acts("who2") ? "" : $" سپس به {m["who2"]} ارجاع می‌شود.")),
+        On("^ {who} {obj}? {w} و به {who2} ارسال/ارجاع/تحویل/فرستاده/منتقل {v$}", m => m.Holds("obj", "و", "که") && m.Words("obj").Count() > 8 ? null : $"{m["who"]} {m["obj"]} {m["w"]} می‌کند." + (m.Acts("who2") || m.Words("who2").ToList() is ["شعبه" or "واحد" or "بخش" or "اداره" or "دفتر" or "باجه" or "محل"] ? "" : $" سپس به {m["who2"]} ارجاع می‌شود.")),
         On("^ <if> {cond} <is> {obj}? به {who} ارسال/ارجاع/فرستاده/داده/سپرده/واگذار <done> . {who2} {rest$}", m => m.SameWho("who", "who2") && !m.Holds("rest", "مهلت", "فرصت", "وقت") ? $"اگر {m["cond"]} باشد {m["who2"]} {m["rest"]}" : null),
         On("^ {w} {o}? توسط/با/بر_عهده/به_عهده {who} و {w2} {o2}? توسط/با/بر_عهده/به_عهده {who2} {end$}", m => m.Words("o").Count() > 4 || m.Words("o2").Count() > 4 || !(m.Holds("end", "است", "باشد", "انجام", "صورت", "بود")) ? null : $"{m["who"]} {Object(m["o"])} {m["w"]} می‌کند. {m["who2"]} {Object(m["o2"])} {m["w2"]} می‌کند."),
         On("^ مسوول/متولی {w} {obj}? {who} <is> $", m => m.Words("obj").Count() > 4 ? null : $"{m["who"]} {Object(m["obj"])} {m["w"]} می‌کند."),

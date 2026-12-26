@@ -39,6 +39,7 @@ internal static class Lexicon
         // «بهش خبر بدن»: to them
         if (w is "بهش" or "بهشون" or "براش" or "براشون") return (w.StartsWith("به", StringComparison.Ordinal) ? "به" : "برای", "ش");
         if (Spoken.TryGetValue(w, out var written)) return (written, w == "خودش" ? "ش" : null);
+        if (w == "بخشش") return (w, null);
         // «می‌فرستتش»، «می‌بندنش»: the verb without «it»
         if (w.Length > 6 && w.StartsWith("می", StringComparison.Ordinal) && w.EndsWith("تش", StringComparison.Ordinal)) return (w[..^2] + "ه", null);
         if (w.Length > 6 && w.StartsWith("می", StringComparison.Ordinal) && w.EndsWith("نش", StringComparison.Ordinal)) return (w[..^1], null);
@@ -183,6 +184,7 @@ internal static class Lexicon
     /// <summary>What a clause may start with before it says anything.</summary>
     public static readonly string[][] Leads = [.. Often, .. Days, .. Phrases("و سپس", "و بعد", "و", "سپس", "بعد", "بعدش", "انگاه", "ان گاه", "هم چنین", "و همچنین", "و نیز", "نیز", "همچنین", "ولی", "اما", "لیکن", "ضمنا",
         "در نهایت", "و در نهایت", "نهایتا", "سرانجام", "در پایان", "و در پایان", "در انتها", "در اخر", "در ادامه", "پس از ان", "بعد از ان", "پس از این", "بعد از این",
+        "روز جلسه", "روز مصاحبه", "روز بازدید", "روز مراسم", "در روز جلسه", "در روز مصاحبه", "در پایان دوره", "در پایان جلسه", "در پایان کار", "در پایان پروژه", "در پایان ماموریت", "در پایان مراسم", "در پایان بازدید", "در پایان کلاس", "در انتهای دوره", "در انتهای کار", "در انتهای جلسه", "در طول دوره", "در طول ماموریت", "در شروع کار", "در اغاز کار", "در ابتدای کار", "در شروع دوره", "در ابتدای دوره",
         "در این مرحله", "در مرحله بعد", "در مرحله بعدی", "مرحله بعد", "در گام بعد", "هم زمان", "همزمان", "به طور هم زمان", "به طور همزمان", "به صورت هم زمان", "به صورت همزمان",
         "به موازات", "به طور موازی", "به صورت موازی", "ابتدا", "نخست", "اول", "در ابتدا", "حالا", "حال", "اکنون", "هم اکنون", "الان", "در حال حاضر", "بلافاصله", "بلافاصله پس از ان", "که", "تا", "یا", "هم", "لازم است", "باید", "بعد هم",
         "یکی این که", "یکی اینکه", "یکی هم این که", "یکی هم اینکه", "دیگری این که", "دیگری اینکه", "دوم این که", "دوم اینکه", "اول این که", "اول اینکه", "در کنار ان", "دوم", "سوم", "و دوم", "و سوم", "بعد از همه", "همچنین در پایان", "بعد از این همه", "از ان به بعد", "از این به بعد", "از اینجا به بعد", "از این جا به بعد", "از ان پس", "از این پس",
@@ -277,27 +279,51 @@ internal static class Lexicon
 
     /// <summary>Offices, by words that name nothing else.</summary>
     public static readonly string[][] Offices = Phrases("باجه", "شبکه", "جذب", "جذب و استخدام", "استخدام", "انبار", "امنیت", "امنیت اطلاعات", "امنیت شبکه", "ایمنی", "ایمنی و بهداشت", "بهداشت", "برنامه‌ریزی", "برنامه‌ریزی و بودجه", "بودجه", "بودجه و برنامه", "بازرگانی",
-        "اعتبارات", "اعتباری", "ارزی", "ریالی", "حقوقی", "مالی", "اداری", "فنی", "اداری و مالی", "مالی و اداری", "فنی و مهندسی", "پشتیبانی", "حسابداری", "رفاه", "رفاهی", "بازاریابی", "بازاریابی و فروش", "حراست", "خزانه", "خزانه‌داری", "دبیرخانه", "تدارکات", "تسهیلات",
+        "اعتبارات", "اعتباری", "ارزی", "ریالی", "حقوقی", "مالی", "اداری", "فنی", "اداری و مالی", "مالی و اداری", "فنی و مهندسی", "اداری مالی", "مالی اداری", "فنی مهندسی", "فنی و اجرایی", "فنی اجرایی", "توسعه و منابع", "توسعه مدیریت و منابع", "پشتیبانی", "حسابداری", "رفاه", "رفاهی", "بازاریابی", "بازاریابی و فروش", "حراست", "خزانه", "خزانه‌داری", "دبیرخانه", "تدارکات", "تسهیلات",
         "مطالبات", "وصول مطالبات", "تشریفات", "ترابری", "نقلیه", "حمل و نقل", "روابط عمومی", "روابط بین‌الملل", "امور بین‌الملل", "بین‌الملل", "منابع انسانی", "فناوری اطلاعات", "امور اداری", "امور مالی", "امور مشتریان", "امور رفاهی", "امور قراردادها", "امور ارزی", "امور حقوقی",
         "ارتباط با مشتری", "ارتباط با مشتریان", "بانکداری الکترونیک", "بانکداری اختصاصی", "بانکداری شرکتی", "بانکداری دیجیتال", "مبارزه با پولشویی", "پولشویی", "تطبیق مقررات", "کشف تقلب", "کنترل کیفیت", "تضمین کیفیت", "مدیریت ریسک", "نگهداری و تعمیرات", "نگهداری",
         "خدمات بانکی", "خدمات مشتریان", "خدمات الکترونیک", "خدمات اداری", "صدور کارت", "صدور چک", "صدور ضمانت‌نامه", "حقوق و دستمزد", "حضور و غیاب", "رسیدگی به شکایات", "ارزیابی عملکرد", "سرمایه‌گذاری", "اتاق سرور", "مرکز داده", "زیرساخت", "شعب", "صندوق امانات", "تأسیسات");
 
     /// <summary>Offices whose names are work or things too («خرید»، «کارت»).</summary>
-    public static readonly string[][] OfficeWords = Phrases("خرید", "فروش", "پرداخت", "پرداخت‌ها", "وصول", "آموزش", "خدمات", "آمار", "قراردادها", "ضمانت‌نامه", "ضمانت‌نامه‌ها", "اعتبار اسنادی", "چک", "کارت", "صندوق", "بایگانی", "وثایق", "املاک", "ساختمان", "تعمیرات", "پذیرایی", "ریسک", "تطبیق", "تقلب",
+    public static readonly string[][] OfficeWords = Phrases("رسیدگی", "پاسخگویی", "مالیات", "کارمزد", "تجهیزات", "تضمینات", "خرید", "فروش", "پرداخت", "پرداخت‌ها", "وصول", "آموزش", "خدمات", "آمار", "قراردادها", "ضمانت‌نامه", "ضمانت‌نامه‌ها", "اعتبار اسنادی", "چک", "کارت", "صندوق", "بایگانی", "وثایق", "املاک", "ساختمان", "تعمیرات", "پذیرایی", "ریسک", "تطبیق", "تقلب",
         "کیفیت", "پروژه", "پروژه‌ها", "طراحی", "توسعه", "تولید", "نرم‌افزار", "سخت‌افزار", "سامانه", "سامانه‌ها", "داده", "صدور", "ارزیابی", "حسابرسی", "بازرسی", "پذیرش", "انتشارات", "چاپ", "تبلیغات", "رسانه", "محتوا", "بیمه", "کنترل", "پیگیری", "ثبت", "ارسال", "مراسلات", "تحویل", "رزرو", "شکایات", "سفارش", "سفارش‌ها");
 
     /// <summary>Words before a unit's name that mean its people («بچه‌های تدارکات»).</summary>
     public static bool People(string w) => w is "کارکنان" or "همکاران" or "اعضای" or "بچه" or "های" or "پرسنل" or "کارشناسان";
 
+    /// <summary>A word for several things («مطالب»، «درخواست‌های»).</summary>
+    public static bool Plural(string w) => Plurals.ContainsKey(w) || w is "ها" or "های" or "هایی" or "مطالب" or "محتوای" or "محتواهای" or "اخبار" || w.Length > 4 && (w.EndsWith("های", StringComparison.Ordinal) || w.EndsWith("ها", StringComparison.Ordinal) || w.EndsWith("ات", StringComparison.Ordinal));
+
+    /// <summary>Words of a question that do not tell what is looked for («سابقه چک برگشتی دارد»: the cheques do).</summary>
+    public static readonly HashSet<string> Loose = Set("سابقه سوابق مورد موردی موارد وضعیت وضع گذشته قبلی");
+
     /// <summary>A word made for somebody by what they do («انباردار»، «تحویل‌دهنده»، «نگهبان»).</summary>
     public static bool Doer(string w) => !Work.Contains(w) && !Data.Contains(w) && !Finite.Contains(w)
         && (Callings.Contains(w) || w.Length >= 5 && MadeOf(w));
 
+    /// <summary>Second halves of the names of callings («تنخواه‌گردان»، «بایگانی‌دار»).</summary>
+    public static readonly HashSet<string> Makes = Set("گردان دار گذار بان پرداز یار گیر رسان کار ور");
+
     /// <summary>What people are by their calling.</summary>
     private static readonly HashSet<string> Callings = Set("""
         مترجم ویراستار منشی مشاور وکیل پزشک مدرس سرایدار نگهبانی طراح نویسنده مدیرعامل مامور اپراتور تحویلدار معلم استاد معمار مربی پیک ممیز نقاش عکاس فیلمبردار خیاط آشپز پرستار بهیار داروساز روانشناس سردفتر سردبیر سرگروه سرشیفت
-        ذیحساب مجری گزارشگر دندانپزشک دامپزشک حسابرس کتابدار مدیرکل قائم‌مقام فرماندار بخشدار شهردار امدادگر آتش‌نشان متخصص نجار مکانیک داور جانشین مخترع ارزیاب
+        ذیحساب مجری گزارشگر دندانپزشک دامپزشک حسابرس کتابدار مدیرکل دستیار فرماندار بخشدار شهردار امدادگر آتش‌نشان متخصص نجار مکانیک داور جانشین مخترع ارزیاب
         """);
+
+    /// <summary>Callings that are a post, wherever they stand («پاسخ را مدیرعامل امضا می‌کند»، «نامه به امضای مدیرعامل می‌رسد»).</summary>
+    public static readonly HashSet<string> Chiefs = Set("مدیرعامل مدیرکل ذیحساب شهردار فرماندار بخشدار سردفتر سردبیر");
+
+    /// <summary>Callings of two words: how many words a calling that begins with these is of; 0 for none.</summary>
+    public static int Twofold(string first, string second) => (first, second) is ("قایم", "مقام") or ("اتش", "نشان") or ("دست", "یار") ? 2 : 0;
+
+    /// <summary>Whoever works for somebody: whose they are is a part of what they are called («منشی مدیرعامل»، «جانشین مدیر شعبه»).</summary>
+    public static readonly HashSet<string> Seconds = Set("منشی دستیار جانشین مشاور راننده");
+
+    /// <summary>Words that only press («حتماً»، «شخصاً»): they say nothing of who does what, and stand between the words that do.</summary>
+    public static readonly HashSet<string> Pressing = Set("حتما شخصا قطعا لزوما الزاما راسا ضرورتا اجبارا یقینا کاملا");
+
+    /// <summary>How something is done, between the thing and who does it («نامه را فوراً مدیر مالی تأیید می‌کند»).</summary>
+    public static readonly HashSet<string> Manner = Set("فورا سریعا بلافاصله مستقیما حضوری تلفنی کتبا مستقلا جداگانه صرفا سریع فوری مجددا");
 
     /// <summary>What is looked at in something: such a word after a title begins what is worked on («کارشناس کیفیت | صحت گزارش را»).</summary>
     public static readonly HashSet<string> Qualities = Set("کارکرد عملکرد صحت اصالت سلامت کمیت درستی صلاحیت هویت مفاد محتوا محتوای مطابقت انطباق");
@@ -368,11 +394,49 @@ internal static class Lexicon
     public static readonly HashSet<string> Units = Set("روز روزه ساعت ساعته هفته ماه ماهه دقیقه سال ساله روزی");
 
     /// <summary>The first words of a label that is information («پیش‌نویس نامه» too).</summary>
-    public static bool IsData(IReadOnlyList<string> words) => words.Count > 0 && (Data.Contains(words[0]) || Data.Contains(Singular(words[0])) || Data.Any(d => words[0] == d + "ها" || words[0] == d + "های") || (words.Count > 1 && words[0] == "پیش" && words[1] == "نویس"));
+    public static bool IsData(IReadOnlyList<string> words) => words.Count > 0 && (Data.Contains(words[0]) || Data.Contains(Singular(words[0])) || Data.Any(d => words[0] == d + "ها" || words[0] == d + "های") || words.Count > 1 && Paired(words[0], words[1]));
+
+    /// <summary>Information named by two words, the first of which names none («پیش‌نویس»، «راه‌حل»، «حق بیمه»، «گروه شغلی»، «سال ساخت»).</summary>
+    public static bool Paired(string first, string second) => (first, second) is ("پیش", "نویس") or ("راه", "حل") or ("شیفت", "کاری")
+        || first == "حق" && second is "بیمه" or "ماموریت" or "عضویت" or "الزحمه" or "حضور" or "السعی" or "تالیف" or "مشاوره" or "داوری" or "مسکن" or "اولاد" or "کارشناسی" or "شارژ" or "الوکاله" or "ثبت"
+        || first == "گروه" && Grouped.Contains(second) || first == "سال" && second is "ساخت" or "تولید" or "تولد" or "تاسیس" or "مالی" or "خرید" or "نصب";
 
     /// <summary>What a case is about: such a word after an unknown job title is what is worked on, not part of the title
     /// («کارشناس شعبه اطلاعات چک …»).</summary>
     public static readonly HashSet<string> Things = Set("درخواست فرم شکایت پرونده پیش گزارش اطلاعات فهرست تقاضا یافته تغییر چک دستور خبر قرارداد نامه سند پیشنهاد");
+
+    /// <summary>The office somebody is of by their calling («بازرس» of «بازرسی»).</summary>
+    public static string? Office(string calling) => calling switch
+    {
+        "بازرس" => "بازرسی", "حسابرس" => "حسابرسی", "حسابدار" => "حسابداری", "انباردار" => "انبار", "صندوقدار" => "صندوق", "بایگان" => "بایگانی", "نگهبان" => "نگهبانی", "کارپرداز" => "کارپردازی", "دبیر" => "دبیرخانه", _ => null,
+    };
+
+    /// <summary>Two ends of one thing, the kind said once for both («تاریخ شروع و پایان»، «ساعت ورود و خروج»).</summary>
+    public static bool Pair(string first, string second) => first switch
+    {
+        "شروع" or "اغاز" or "ابتدا" or "ابتدای" => second is "پایان" or "خاتمه" or "اتمام" or "انتها" or "انتهای",
+        "اولین" or "نخستین" => second == "اخرین",
+        "اول" or "ابتدایی" => second is "اخر" or "انتهایی" or "دوم",
+        "ورود" => second == "خروج",
+        "خروج" => second is "ورود" or "بازگشت" or "برگشت",
+        "رفت" or "اعزام" or "حرکت" => second is "برگشت" or "بازگشت" or "رسیدن" or "ورود",
+        "تحویل" or "دریافت" => second is "برگشت" or "بازگشت" or "عودت" or "تحویل" or "پرداخت",
+        "مبدا" => second == "مقصد",
+        "قبلی" or "فعلی" or "قدیم" or "قدیمی" => second is "جدید" or "پیشنهادی" or "درخواستی",
+        "صدور" => second is "انقضا" or "انقضای" or "اعتبار" or "سررسید",
+        "تولد" => second is "وفات" or "فوت",
+        "پدر" => second == "مادر",
+        "خرید" => second == "فروش",
+        "واریز" => second == "برداشت",
+        "اولیه" => second == "نهایی",
+        "حداقل" => second == "حداکثر",
+        _ => false,
+    };
+
+    /// <summary>Papers people hand in: such a word after a title is what is handed in («کارشناس | گواهی پزشک را …»، «متصدی | کارت ملی را …»).</summary>
+    public static bool Paper(string word, string next) => Papery.Contains(word) || word == "کارت" && next is "ملی" or "بانکی" or "شناسایی" or "ورود" or "پرسنلی" or "اعتباری" or "هدیه" or "سوخت" or "پایان";
+
+    private static readonly HashSet<string> Papery = Set("گواهی شناسنامه گذرنامه پاسپورت اساسنامه فیش قبض مجوز حکم رزومه بارنامه وکالتنامه رضایتنامه معرفینامه تعهدنامه اگهی مدرک مدارک مستندات تصویر عکس اسکن کپی");
 
     /// <summary>What work is done on or with, handed over and made: never part of who does it («شعبه | کارت جدید صادر می‌کند»).</summary>
     public static readonly HashSet<string> Goods = Set("کارت کارتها دستگاه کالا حساب کلید وسیله وسایل تجهیزات خودرو دسته چک دستهچک رمز توکن پول وجه وام تسهیلات بلیت بسته مشتری مرسوله ضمانتنامه گواهی حواله رسید سفته دسترسی قطعه لوازم اقلام صندوق قبض اسکناس");
@@ -381,8 +445,9 @@ internal static class Lexicon
     public static readonly HashSet<string> Data = Set("""
         نظر نتیجه مبلغ تاریخ شماره علت دلیل توضیح توضیحات گزارش امتیاز رای وضعیت کد نام نشانی ادرس پیشنهاد براورد قیمت هزینه درصد نرخ میزان تعداد مدت شرح متن فایل
         تصویر عکس پیوست سقف نوع عنوان موضوع شناسه تلفن موبایل ایمیل زمان ساعت محل مقصد مبدا سمت صورتجلسه نمره رتبه سطح اولویت سابقه مشخصات فهرست لیست
+        ساعات مبالغ دلایل نظرات نتایج مقادیر
         اقدام برنامه لینک تصمیم مانده ریسک لاگ اسامی مستندات مدارک اندازه مدت سند حقوق پاسخ سریال ودیعه رزومه
-        بودجه کیلومتر ارزش موجودی حوزه ظرفیت وزن ابعاد مساحت متراژ مقدار سهم طبقه فوریت شدت هدف مسیر پلاک مشخصات اجاره بها نسخه جواب اسم ماه وضعیت هویت ملاحظات قیمتها رسید موقعیت رمز بارنامه اظهارات نظرات شرایط پیوند امار ارقام مفاد خلاصه جزییات اظهارنظر جمع‌بندی دستور نقشه تاییدیه رسید فاکتور دلیل ساعت بازه حجم رنگ مدل درآمد معادل خسارت وضع نسبت برند تیراژ متراژ سن تحصیلات تخصص کرایه حواله سنوات میانگین معدل پرسش‌های پرسش جنس محدوده نیازهای
+        بودجه کیلومتر ارزش موجودی حوزه ظرفیت وزن ابعاد مساحت متراژ مقدار سهم طبقه فوریت شدت هدف مسیر پلاک مشخصات اجاره بها نسخه جواب اسم ماه وضعیت هویت ملاحظات قیمتها رسید موقعیت رمز بارنامه اظهارات نظرات شرایط پیوند امار ارقام مفاد خلاصه جزییات اظهارنظر جمع‌بندی دستور نقشه تاییدیه رسید فاکتور دلیل ساعت بازه حجم رنگ مدل درآمد معادل کارکرد درجه بهای بدهی طلب جریمه کارمزد سود دستمزد کسری مازاد اقساط قسط سررسید مالیات عوارض مدرک رشته شغل ملیت جنسیت تجهیزات قطعه وسیله تضمین وثیقه یافته توصیه نقاط مزایا کسورات خسارت وضع نسبت برند تیراژ متراژ سن تحصیلات تخصص کرایه حواله سنوات میانگین معدل پرسش‌های پرسش جنس محدوده نیازهای
         """);
 
     /// <summary>Words of a label that name nothing alone, left out when it is compared with the text.</summary>

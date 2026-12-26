@@ -33,9 +33,10 @@ public sealed class Scenario
 
     public static string Folder([CallerFilePath] string source = "") => Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(source))!, "scenarios");
 
-    public static List<Scenario> All() =>
+    /// <param name="folder">Another folder of texts in the same shape (the live run on descriptions of one's own).</param>
+    public static List<Scenario> All(string? folder = null) =>
     [
-        .. Directory.GetFiles(Folder(), "*.json").Order(StringComparer.Ordinal)
+        .. Directory.GetFiles(string.IsNullOrEmpty(folder) ? Folder() : folder, "*.json").Order(StringComparer.Ordinal)
             .Select(f => JsonSerializer.Deserialize<Scenario>(File.ReadAllText(f), ComposerJson.Options)!),
     ];
 }

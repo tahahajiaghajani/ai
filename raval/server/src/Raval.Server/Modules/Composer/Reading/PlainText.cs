@@ -41,6 +41,8 @@ internal static partial class PlainText
     [GeneratedRegex(@"^(?:لازم\s+نیست|نیازی\s+نیست|نیاز\s+نیست|نمی[\s\u200c]?خواهیم|نمی[\s\u200c]?خوایم|نداریم|ندارد|ندارند|نداره|ندارن|فرقی\s+ندارد|همین\s+کافی\s+است|کافی\s+است|همین)(?:\s|$)")] private static partial Regex NoMore();
     [GeneratedRegex(@"\s*[،,]?\s*(?:چه|چی|چطور|چه\s+(?:می[\s\u200c]?شود|میشه|کنیم|کار\s+کنیم|اتفاقی\s+می[\s\u200c]?افتد|باید\s+کرد))?\s*[؟?]\s*$")] private static partial Regex ThenWhat();
 
+    [GeneratedRegex(@"(?<and>\s{1,3}و\s{1,3}|\s{0,3}،\s{0,3}|(?<!\s)\s{1,3})(?:چک[\s\u200c]*لیست|فهرست\s+کنترل|معیارها|معیارهای\s+\p{L}+|شاخص[\s\u200c]?ها|شاخص[\s\u200c]?های\s+\p{L}+|موارد|فرم\s+ارزیابی|جدول\s+ارزیابی|سؤالات|سوالات)\s*\((?<o>[^()\n]{5,250})\)\s*(?:را|رو)\s+(?<verb>(?:تکمیل|پر|ثبت|بررسی|ارزیابی|کنترل|وارد)\s+می[\s\u200c]?کن(?:د|ند))\s+و\s+(?:به\s+هر\s*[\u200c]?(?:کدام|یک|مورد)|هر\s*[\u200c]?(?:کدام|یک|مورد)\s+را)\s+(?:از\s+|بین\s+)?(?<lo>[0-9۰-۹]{1,3})\s*(?:تا|و|الی)\s*(?<hi>[0-9۰-۹]{1,3})\s+(?<what>نمره|امتیاز)\s+(?:می[\s\u200c]?ده(?:د|ند)|می[\s\u200c]?کن(?:د|ند))")] private static partial Regex EachMarked();
+
     /// <summary>«۱- کارمند: … ۲- مدیر مستقیم: … ۳- …» written on in one line.</summary>
     [GeneratedRegex(@"(?<=^|[\s:؛;.،])(?<n>[0-9۰-۹]{1,2})\s?[-–.)ـ]\s*(?=\p{L})", RegexOptions.Multiline)] private static partial Regex Item();
 
@@ -91,7 +93,7 @@ internal static partial class PlainText
         return Joined().Replace(sb.ToString(), "${m}\u200c");
     }
 
-    [GeneratedRegex(@"^\s*(?:(?:فرایند|فرآیند|پروسه|روال|گردش[\s\u200c]*کار)\s+(?!های))?")] private static partial Regex Flow();
+    [GeneratedRegex(@"^\s*(?:(?:برای|جهت|به[\s\u200c]منظور)\s+(?=\p{L}))?(?:(?:فرایند|فرآیند|پروسه|روال|گردش[\s\u200c]*کار)\s+(?!های))?")] private static partial Regex Flow();
 
     [GeneratedRegex(@"^\s*\n\s*(?:[-–—•▪●*]|[0-9۰-۹]{1,2}\s*[.)\-–])")] private static partial Regex Bullets();
 
@@ -121,7 +123,9 @@ internal static partial class PlainText
         // (somebody begins: «کارمند …»، «مدیر مالی …»)
         var after = first;
         while (after < read.Tokens.Count && read.Starts(after, Lexicon.Leads) is > 0 and var lead) after += lead;
-        if (after >= read.Tokens.Count || read.Starts(after, Lexicon.Applicants) == 0 && who.NameAt(new Clause { At = [.. Enumerable.Range(after, Math.Min(read.Tokens.Count, after + 12) - after)] }, 0) is null) return null;
+        // («هر کاربر …»)
+        if (after + 1 < read.Tokens.Count && read.Word(after) is "هر" or "یک") after++;
+        if (after >= read.Tokens.Count || read.Starts(after, Lexicon.Applicants) == 0 && !(read.Joined(after + 1) && Lexicon.Makes.Contains(read.Word(after + 1))) && who.NameAt(new Clause { At = [.. Enumerable.Range(after, Math.Min(read.Tokens.Count, after + 12) - after)] }, 0) is null) return null;
         var name = Flow().Replace(title, "", 1).Trim();
         return $"نام فرایند: {(name.Length < 3 ? title : name)}\n{text[(colon + 1)..].TrimStart()}";
     }
@@ -143,6 +147,15 @@ internal static partial class PlainText
             return m.Groups["w"].Value + (verb ? "، " : " ");
         });
         plain = OnlyThen().Replace(plain, "، فقط وقتی ${c}؛ ");
+        // «چک‌لیست (نظافت، امنیت، نظم) را تکمیل می‌کند و به هر کدام از ۱ تا ۵ نمره می‌دهد»: a mark for each
+        plain = EachMarked().Replace(plain, m =>
+        {
+            var each = m.Groups["o"].Value.Split(['،', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).SelectMany(p => p.Split(" و ", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)).ToList();
+            if (each.Count is < 2 or > 15 || each.Any(w => ComposerText.Words(w).Length is 0 or > 5)) return m.Value;
+            var marks = each.Select(w => $"{m.Groups["what"].Value} {w} ({m.Groups["lo"].Value} تا {m.Groups["hi"].Value})").ToList();
+            var before = m.Groups["and"].Value.Trim();
+            return (before is "و" or "،" ? "، " : " ") + string.Join("، ", marks.SkipLast(1)) + " و " + marks[^1] + " را " + m.Groups["verb"].Value;
+        });
         // «ارز گواهی که یکی از یورو، دلار یا پوند است»: its choices
         plain = OneOf().Replace(plain, m =>
         {

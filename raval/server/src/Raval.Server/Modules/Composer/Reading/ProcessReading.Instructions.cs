@@ -609,6 +609,8 @@ internal sealed partial class ProcessReading
             if (bare.Any(w => p.Clauses.Any(c => VerbNoun(c) is { } v && Same(v, w)))) s += 0.05;
             // («اداره مالی» itself before «مدیر اداره مالی»)
             if (named && p.Who.Any(w => who.Any(x => x.Actor.Kind == w.Actor.Kind && ComposerText.Norm(x.Actor.Name) == ComposerText.Norm(w.Actor.Name)))) s += 0.03;
+            // («تأیید اداره مالی را بردار»: the office's own approval, not its head's)
+            if (who.Count == 0 && p.Who.Any(w => ComposerText.Words(w.Actor.Text) is { Length: > 0 } theirs && theirs.Select(Lexicon.Read).All(x => at.Any(i => Same(W(i), x))))) s += 0.03;
             // («ثبت نظر کارشناسی»: whose field that is, not the «کارشناس …»'s)
             if (share > 0 && p.Labels.Any(l => ComposerText.Words(l.Label).Select(Lexicon.Read).ToList() is { Count: > 0 } label && label.All(w => at.Any(i => Same(W(i), w))))) s += 0.1;
             if (named && bare.Count > 0 && share == 0) s = 0.4;

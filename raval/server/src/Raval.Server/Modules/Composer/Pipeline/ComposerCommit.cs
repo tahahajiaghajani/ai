@@ -206,6 +206,7 @@ public sealed partial class ComposerCommit(Db db, ComposerStore store, ComposerS
             {
                 ProcessName = processName, ProcessKey = processKey, TakenFormKeys = takenForms, TakenProcessKeys = takenProcesses,
             }, ct);
+            ComposerPipeline.Quote(composition, state, row.Description);
             var newForms = composition.Forms.Where(f => f.Status != "existing").ToList();
             firstKeys ??= newForms.GroupBy(f => f.Ref).ToDictionary(g => g.Key, g => g.First().Key);
             var formKeys = newForms.Select(f => f.Key).Distinct().ToArray();

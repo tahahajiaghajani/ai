@@ -59,6 +59,14 @@ internal static partial class ConditionReader
             var either = c.At.Any(i => text.Word(i) == "یا" && i > 0 && !text.Tokens[i].InParens && !(i + 1 < text.Tokens.Count && text.Word(i + 1) is "بیشتر" or "بالاتر" or "کمتر" or "نه" or "خیر"));
             return Known(either ? new PlanCondition { Text = said, Any = parts } : new PlanCondition { Text = said, All = parts });
         }
+        // «اگر باز هم پرداخت نشد»: asked once more, not what was answered before
+        var again = c.At.FindIndex(i => text.Word(i) is "باز" or "دوباره" or "مجددا" or "همچنان" or "هنوز" || text.Word(i) == "بازهم") is >= 0 and <= 3 and var once && text.Clauses.Any(x => x.IsCondition && x.Index < c.Index && x.Part == c.Part && c.At.Skip(once + 1).Select(text.Word).Count(w => Lexicon.Work.Contains(w) && x.At.Any(i => text.Word(i) == w)) > 0);
+        if (again && !reading.Approved(c) && !reading.SaidNo(c))
+        {
+            var fact1 = "این بار " + Fact(text, c.With([.. c.At.Where(i => text.Word(i) is not ("باز" or "بازهم" or "دوباره" or "مجددا" or "همچنان" or "هنوز" or "هم"))]));
+            if (ComposerText.Words(fact1).Length == 3) fact1 += " شد";
+            return new SaidCondition(new PlanCondition { Text = said, Field = fact1, Op = negative ^ c.Negated ? ConditionOps.IsFalse : ConditionOps.IsTrue }, Fact: fact1, Negative: negative);
+        }
         if (Choice(text, c, labels, said, negative) is { } choice) return Known(choice);
         if (YesNo(text, c, labels, said, negative) is { } yes) return Known(yes);
         if (reading.Outsider(c)) { }
@@ -145,6 +153,8 @@ internal static partial class ConditionReader
                 && !Lexicon.Finite.Contains(of0) && !Lexicon.Continuous.Contains(of0) && !text.Tokens[c.At[share]].Comma && of0 is not ("بیشتر" or "کمتر" or "بالاتر" or "افزایش" or "کاهش" or "باشد" or "تخفیف" or "بود" or "رشد" or "را" or "یا")) return [];
             var before = c.At.Skip(past).Take(Math.Max(0, k - past)).ToList();
             while (past == 0 && before.Count > 0 && text.Starts(before[0], Lexicon.Next) is > 0 and var opens) before.RemoveRange(0, Math.Min(opens, before.Count));
+            // («در کلاس مبتدی، بین ۵۰ تا ۸۰ در متوسط و بالای ۸۰ در پیشرفته»: ways of a list, no information they are compared with)
+            if (!c.IsCondition && found.Count == 0 && before.Count > 1 && text.Word(before[0]) is "در" or "به" or "با" && (text.Tokens[c.At[k]].Comma || before.Skip(1).Any(i => text.Tokens[i].Comma && !text.Tokens[i].InParens))) return [];
             var after = c.At.Skip(to).Take(3).Concat(c.At.Skip(from).Take(to - from)).ToList();
             var money = c.At.Skip(from).Take(to - from + 1).Any(i => Money.Contains(text.Word(i))) || ComposerText.Words(value).Any(Money.Contains);
             var field = found.Count > 0 && before.All(i => Noise.Contains(text.Word(i))) ? found[^1].Field : LabelFor(text, before, after, labels, money);
@@ -214,6 +224,12 @@ internal static partial class ConditionReader
         var many = before.Any(i => text.Word(i) == "تعداد");
         bool Fits(SaidLabel l) => l.Options.Count == 0 && !l.YesNo && !(many && LabelTypes.Of(l.Label) is null or "text" or "textarea") && !(counts && LabelTypes.Of(l.Label) == "currency") && !(money && ComposerText.Words(l.Label)[0] is "تعداد")
             && !((money || counts) && (LabelTypes.Of(l.Label) is "textarea" or "date" or "datetime" or "file" or "files" or "nationalCode" or "mobile" or "phone" or "orgUnit" or "email" || ComposerText.Words(l.Label)[0] is "شماره" or "کد" or "شناسه" or "نام" or "عنوان" or "موضوع" or "سریال" or "دلیل" or "علت" or "نوع" or "محل" or "نشانی" or "ادرس" or "وضعیت"));
+        // («جمع هزینه‌ها» is no «مبلغ هر هزینه»: a total is information of its own)
+        if (before.Any(i => text.Word(i) is "جمع" or "مجموع" or "سرجمع") && !labels.Any(l => Fits(l) && ComposerText.Words(l.Label).Any(w => w is "جمع" or "مجموع" or "سرجمع" or "کل"))) return null;
+        // («اگر میانگین نمره کمتر از ۳ شد»: none of the marks themselves)
+        if (before.FirstOrDefault(i => text.Word(i) is "اختلاف" or "تفاوت" or "تفاضل" or "میانگین" or "معدل", -1) is >= 0 and var apart
+            // («هر کدام نمره می‌دهند. اگر میانگین نمره بالای ۷۰ بود»: of the one mark there is)
+            && !(text.Word(apart) is "میانگین" or "معدل" && labels.Any(l => ComposerText.Words(l.Label) is [var mark] && before.Contains(apart + 1) && ProcessText.SameWord(Lexicon.Read(mark), text.Word(apart + 1)))) && !labels.Any(l => Fits(l) && ComposerText.Words(l.Label).Contains(text.Word(apart)))) return null;
         if (!money && labels.Where(l => l.Unit is { } u && after.Any(i => ProcessText.SameWord(text.Word(i), u))).ToList() is { Count: > 0 } measured && (measured.Count == 1 || before.All(i => Noise.Contains(text.Word(i))))) return measured[^1].Label;
         // «مبلغ درخواست» beside «مبلغ مصوب»: the one said by its whole name
         if (labels.Where(l => Fits(l) && text.Find(l.Was ?? l.Label).Any(p => before.Contains(p.From) && before.Contains(p.To))).OrderByDescending(l => ComposerText.Words(l.Label).Length).FirstOrDefault() is { } named) return named.Label;
@@ -285,7 +301,8 @@ internal static partial class ConditionReader
             // «وثیقه بیشتر» holds «بیشتر»: the longest choice only
             // («انسداد و رفع انسداد»: both, each in words of its own)
             hits = hits.Where(o => !hits.Any(other => other != o && ComposerText.ContainsWords(other, o)) || text.Find(o).Any(p => c.At.Contains(p.From) && !named.Any(n => p.From >= n.From && p.To <= n.To) && !hits.Where(other => other != o && ComposerText.ContainsWords(other, o)).SelectMany(other => text.Find(other)).Any(x => p.From >= x.From && p.To <= x.To))).ToList();
-            if (hits.Count == 0) continue;
+            // («در کلاس مبتدی، بین ۵۰ تا ۸۰ در متوسط و بالای ۸۰ در پیشرفته»: every one of them is no condition)
+            if (hits.Count == 0 || hits.Count > 2 && hits.Count == l.Options.Count && !named.Any()) continue;
             var score = text.Covers(l.Label, c.At) + i * 0.001;
             if (best is null || score > best.Value.Named) best = (l, hits, score);
         }
@@ -429,10 +446,10 @@ internal static partial class ConditionReader
         var raw = at.Count == 0 ? "" : string.Join(' ', Runs(at).Select(r => text.Raw(r)));
         // «مشتری از پاسخ راضی» → «رضایت مشتری از پاسخ»
         if (at.Count > 1 && text.Word(at[^1]) == "راضی") raw = "رضایت " + text.Raw(at.SkipLast(1).ToList());
-        else if (at.Count > 1 && state) raw += " است";
+        else if (state && (at.Count > 1 || at.Count == 1 && text.Word(at[0]) is var said0 && (Lexicon.State(said0) || said0.Length > 4 && said0.EndsWith('ی') || said0 is "موجود" or "معتبر" or "خالی" or "ازاد" or "فعال" or "سالم" or "ممکن" or "مجاز"))) raw += " است";
         else if (at.Count > 1 && last is "شد" or "نشد" or "شود" or "نشود") raw += " شد";
         // the fact in the affirmative, whatever the condition asks
-        foreach (var (no, yes) in new[] { ("نشده", "شده"), ("نکرده", "کرده"), ("نداده", "داده"), ("نرسیده", "رسیده"), ("نداشت", "دارد"), ("ندارد", "دارد"), ("نداره", "دارد"), ("نکرد", "کرد"), ("نداد", "داد"), ("نپذیرفت", "پذیرفت"), ("داشت", "دارد") })
+        foreach (var (no, yes) in new[] { ("نداشته است", "دارد"), ("داشته است", "دارد"), ("نشده", "شده"), ("نکرده", "کرده"), ("نداده", "داده"), ("نرسیده", "رسیده"), ("نداشت", "دارد"), ("ندارد", "دارد"), ("نداره", "دارد"), ("نکرد", "کرد"), ("نداد", "داد"), ("نپذیرفت", "پذیرفت"), ("داشت", "دارد") })
             raw = System.Text.RegularExpressions.Regex.Replace(raw, $@"(?<!\p{{L}}){no}(?!\p{{L}})", yes);
         // «انبار قطعه را تحویل می‌دهد و اگر در انبار نبود …»: what was just spoken of
         if (at.Count > 1 && text.Word(at[0]) == "در" && state && text.Clauses.LastOrDefault(x => x.Index < c.Index && x.Sentence == c.Sentence && x.HasVerb) is { } before && before.At.FindIndex(i => text.Word(i) == "را") is > 0 and var ra

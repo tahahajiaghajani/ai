@@ -109,6 +109,9 @@ internal static class SecondLook
             // «اگر رد شد …»: something becomes of it
             if (c.IsCondition && reading.SaidNo(c) && !reading.Outsider(c) && !(steps.Any(s => s.Escalation is not null) && text.Clauses.Any(x => x.IsCondition && x.Sentence == c.Sentence && reading.Late(x))) && !steps.Any(s => s.OnReject is not null) && !conditions.Any(x => x.Outcome is not null || x.Text == Said(c))) yield return Said(c);
         }
+        // «… درخواست رد و دلیلش پیامک می‌شود»: it is refused there, and nothing of the plan ends or goes back
+        if (!steps.Any(s => s.Kind == StepKinds.End || s.OnReject is not null) && !conditions.Any(x => x.Outcome is not null)
+            && clauses.FirstOrDefault(c => !c.IsCondition && !reading.Changed(c) && c.At.Any(i => text.Word(i) is "رد" or "مردود" or "مختومه" or "منتفی") && !c.At.Any(i => Lexicon.Approve.Contains(text.Word(i))) && text.Word(c.At[^1]) is "شود" or "میشود" or "گردد" or "میگردد" or "بشود" or "میشه" or "بشه" or "شد" or "است") is { } refused) yield return Said(refused);
         foreach (var words in reading.Unplaced) yield return words;
         // «رئیس شعبه تأیید می‌کند، بیشتر از ۵ روز | مدیر منابع انسانی»: somebody of the organisation who does something and is in no step
         List<PlanActor> people = [.. steps.SelectMany(s => new[] { s.Actor, s.Notice?.To, s.Escalation?.To }).OfType<PlanActor>().Concat(reading.Passages.Where(p => p.Act == Act.Start).SelectMany(p => p.Who).Select(w => w.Actor)).SelectMany(a => (a.Or ?? []).Prepend(a))];
@@ -150,7 +153,7 @@ internal static class SecondLook
                 && !(w[0] is "علت" or "دلیل" && reading.Remarks.Contains(ProcessReading.ReasonAsked)) && !text.Clauses.Any(x => x.Part > 0 && x.At.Any(i => ProcessText.SameWord(text.Word(i), w[^1])))))
                 if (!Kept(l.Label)) { yield return Said(c); break; }
         }
-        bool Enters(Clause c) => reading.VerbNoun(c) is "ثبت" or "وارد" or "درج" or "انتخاب" or "بارگذاری" or "پیوست" or "ضمیمه" or "مشخص" or "تعیین" || c.At.Any(i => text.Word(i) is "نویسد" or "مینویسد" or "بنویسد" or "نویسه" or "مینویسه" or "بنویسه" or "نویسند" or "مینویسند" or "بنویسند");
+        bool Enters(Clause c) => reading.VerbNoun(c) is "ثبت" or "وارد" or "درج" or "انتخاب" or "بارگذاری" or "پیوست" or "ضمیمه" or "مشخص" or "تعیین" or "اضافه" or "براورد" or "تخمین" or "اعلام" or "محاسبه" or "یادداشت" || c.At.Any(i => text.Word(i) is "نویسد" or "مینویسد" or "بنویسد" or "نویسه" or "مینویسه" or "بنویسه" or "نویسند" or "مینویسند" or "بنویسند");
         bool Kept(string label)
         {
             var telling = ComposerText.Words(label).Select(Lexicon.Read).Where(w => !Lexicon.Filler.Contains(w) && w.Length > 1).ToList();

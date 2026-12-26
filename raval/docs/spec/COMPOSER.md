@@ -139,8 +139,10 @@ Commit runs in the person's own request.
    - `WaysText`: common ways of saying a thing, rewritten to the plain one the rules read right («تا وقتی که رئیس شعبه تأیید نکرده، اداره مالی نباید پول
      را پرداخت کند» → «رئیس شعبه تأیید می‌کند. سپس …»). A table of `WayPattern`s, one for descriptions and one for later instructions; what a plain
      form cannot hold (a stand-in, a rule of the form) becomes a note.
+   - `ChoiceText`: what becomes of each choice of something entered, case by case («برای رتبه A و B رئیس شعبه تأیید می‌کند. رتبه C به کمیته برود. رتبه D رد
+     می‌شود.»), becomes a sentence with its condition for each.
    - `LadderText`: whose approval how much needs («تا ۵۰ میلیون … رئیس شعبه، تا ۲۰۰ میلیون … مدیر مالی و بالاتر از آن …»), in one
-     sentence or as a list, becomes one whole sentence per rung.
+     sentence or as a list, becomes one whole sentence per rung. Lengths of time are compared in days.
    - `SpokenText`: a wish in speech («می‌خوام خودم بنویسم …، بعد مدیرم تأیید کنه»).
    - `NotesText`: tables, arrows, «کارمند: …» lines, headings with keys.
 2. **Words, sentences, clauses** (`ProcessText`): Persian ends a clause with its verb. Each clause is a statement, a condition
@@ -155,6 +157,14 @@ Commit runs in the person's own request.
    - A limit in brackets («مبلغ (حداکثر ۵۰۰ میلیون ریال)»، «امتیاز (۱ تا ۵)») is the field's `Min`/`Max`, money in rials; a list there is its choices.
    - What something is decided by («با توجه به سابقه»، «طبق ضوابط»، «بر اساس امتیاز») is no information to enter.
    - Whoever completes or corrects something they entered («مشتری مدارک را کامل می‌کند») has it on that step's form again.
+   - Words that only press («حتماً»، «شخصاً») are no words of the plan: they stand between what is done and who does it.
+   - What is uploaded, attached or scanned is a paper, whatever it is called; «تاریخ شروع و پایان» are two days, «امتیاز ۱ تا ۱۰» one mark with limits.
+   - «… به واحد مربوطه ارجاع می‌دهد»: which unit is chosen there, and that unit does what the text says of it, else sees to the case (§3.3).
+   - A refusal said in one verb with something else («درخواست رد و دلیل آن پیامک می‌شود») ends the case as one with a verb of its own does.
+   - What is made only under a condition is approved only under it («اگر میانگین کمتر از ۳ شد … برنامه اصلاحی می‌فرستد. مدیر بازرسی برنامه را تأیید می‌کند»).
+   - What somebody outside the system answers («کارشناس با مشتری تماس می‌گیرد. اگر مشتری تأیید کرد …») is a yes/no of whoever asked them.
+   - «مطالب مربوط به نرخ سود را باید اداره حقوقی هم تأیید کند» is of some cases only: whether this is one is asked.
+   - What a refusal leads to ends the case, also after several approvals in a row: each has it, and what «در صورت تأیید …» says is simply what comes next.
    - Whoever something is sent to and does nothing later is told. A refused case sent to somebody who had it before goes back to their step
      (`RejectTo`), also by the work alone («برگردد به همان بررسی فنی»).
    - What stands between «اگر … بود» and the «اگر … نبود» said after it is of the first; the person is told so.
@@ -169,7 +179,8 @@ Commit runs in the person's own request.
    - Two people who enter the same thing («هر کدام نظر خود را می‌نویسند») have a field each, named with who gives it, unless a condition reads it.
    - What no engine rule can say yet is told in a note, never dropped: work «هر ماه», a calendar day, «دو داور».
 5. **A second look** (`SecondLook`): words that always say something and changed nothing in the plan — an amount, «هم‌زمان», «در غیر این صورت», «لازم
-   نیست/معاف», «قبل از …» something the text does not say, a refusal that leads nowhere, a message to nobody, a deadline of somebody in no step, a
+   نیست/معاف», «قبل از …» something the text does not say, a refusal that leads nowhere, information that is given, estimated or added and stands in no form,
+   a message to nobody, a deadline of somebody in no step, a
    condition about nothing that is entered, somebody named who does nothing — and steps that make no sense together (whoever asks approves it, the
    same person twice, a range that holds nothing) are doubts.
 
@@ -253,7 +264,8 @@ and, when it cannot decide, a question `actor:<stepId>`.
 | the writer («من») | `{rule: "user"}` of the person whose composition it is, also when they may not see the directory |
 | sameAs step | `{rule: "sameAs", nodeId}` of that step's node (an earlier user task, else an issue) |
 | a role that is no role of the organisation but the label of a field of type `user` entered before («کارشناس مسئول») | `{rule: "variable", variable: <field key>}`: whoever was chosen there |
-| role or unitManager whose `Unit` is the label of a unit field («رئیس شعبه» of «شعبه مقصد») | `{rule: "roleInUnit" (or "unitManager"), unitFrom: "variable", unitVariable: <field key>}` |
+| a unit that is the label of a unit field entered before («واحد مربوطه»؛ «واحد مربوط»، «واحد مذکور» are the same) | `{rule: "variable", variable: <field key>}`: the people of the unit chosen there. A notice cannot be sent so: it goes to whoever did that unit's step, and says so |
+| role or unitManager whose `Unit` is the label of a unit field («رئیس شعبه» of «شعبه مقصد») | `{rule: "roleInUnit" (or "unitManager"), unitFrom: "variable", unitVariable: <field key>}`, also as whom a delay is told («به مدیر آن واحد هشدار داده شود») |
 | skill | `{rule: "skill", skills: [{skillId, name, minLevel}]}` |
 
 Names are matched with `core.fa_normalize`:
@@ -336,6 +348,11 @@ Linter errors become `error` issues (code `lint:<code>`), and warnings stay warn
 
 The `Composition` is the preview: name, summary, suggested key, the XML, steps, forms, issues, questions, similar
 processes and reuse counts. It holds everything commit needs.
+
+Each step carries `said`: the person's own words it comes from, as they wrote them (`Reading/SaidIn`). What the rules read a step from is in plain words of
+their own, so it is looked for in the description and the later instructions by the words they share; a step of a model's plan is looked for by its name,
+who does it and what is entered. Of a long sentence only the part that says it is shown, and nothing where too few words are shared. Nothing else reads it: it
+is there so that whoever checks the draft compares each step with what they said.
 
 ## 4. The agents' JSON (O)
 
@@ -485,8 +502,8 @@ settings page.
 
 The preview has four tabs and a footer:
 - **«نمودار»**: the XML in bpmn-js's read-only viewer, as the module already loads it.
-- **«مراحل»**: a table of name, kind, who (`Display`, a warning tag when unresolved), form and fields (editable / required
-  / read-only), deadline and condition.
+- **«مراحل»**: a table of name (under it «از شرح: «…»»: `said`, §3.6), kind, who (`Display`, a warning tag when unresolved), form and fields
+  (editable / required / read-only), deadline and condition.
 - **«فرم‌ها»**: one card per form, tagged new or existing, with a table of label, type label, required, sensitive and
   «از فرم X».
 - **«بررسی»**: errors, warnings and notes; similar processes, with the choice of a new process or a new draft of the
@@ -522,9 +539,16 @@ notes, speech, later instructions —, each with the plan a careful person made 
 (The three older sets — heldout, unseen, fresh — were written while the rules were young.) So a text nobody has seen is read right in about three steps
 of four by the rules alone; most of the rest is doubted, which is when a model is asked and the person is told.
 
+Between the sets, rounds of ten ordinary descriptions (a few sentences, as a clerk or a manager would type them) were read by eye as they came. Of a round, one
+to four were read whole at first, about two steps of three right; of the latest round five, about four steps of five. Every mistake became a rule with a case in
+`rules.txt`. This is why the preview shows the person's own words beside every step (§3.6): the draft is good, and it is to be looked at.
+
 **Rules.** `readings/rules.txt` holds a small case for every wording a rule was made for (`ReadingRuleTests`): the text, `>>` later instructions, and the
 plan in lines (`PlanLines`): `task role … {fields} if [condition] due P1D reject previous`, `label (شخص)` for a field that picks a person,
 `label <min..max>` for limits, `= doubted` and `= noted` where the reading says so.
+
+**Fields.** `readings/fields.txt` holds a sentence and the fields its step gets with their kinds (`FieldReadingTests`): from the words of the label, from
+what is said beside it (choices, limits, a unit), and from the verb.
 
 **Ordinary wordings.** `readings/wordings.txt` lists some 900 ways of saying each thing (approves, enters, if, over an amount, within, late, refused,
 told, …). `WordingReadingTests` puts each into short descriptions, by several people, with and without a lead, first and between other steps, and
@@ -537,7 +561,8 @@ draws them at random into whole processes: a rule is usually right in one compan
 `A_text_made_to_be_slow_is_not` reads the longest text the API takes, made of the words the rules look at most.
 
 **Live run** (never a gate). `LiveScenarioTests` scores a real model on the scenarios through the pipeline and writes a report: `RAVAL_LIVE_AI` (an
-OpenAI-compatible address), `RAVAL_LIVE_MODEL`, `RAVAL_LIVE_SCENARIOS`, `RAVAL_LIVE_REPORT`, `RAVAL_LIVE_TIMEOUT` (seconds).
+OpenAI-compatible address), `RAVAL_LIVE_MODEL`, `RAVAL_LIVE_SCENARIOS`, `RAVAL_LIVE_REPORT`, `RAVAL_LIVE_TIMEOUT` (seconds), `RAVAL_LIVE_FOLDER` (other
+texts in the shape of `scenarios`).
 
 ## 9. The form agent and the process agent by themselves
 

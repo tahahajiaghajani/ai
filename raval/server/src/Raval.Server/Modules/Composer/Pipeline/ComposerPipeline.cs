@@ -325,6 +325,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
         s.FromText = true;
         s.NoStartFields = read.NoStartFields;
         s.StepIds = read.StepIds;
+        s.Quotes = read.Quotes;
         s.StructureJson = PlanParser.StructureJson(read.Plan);
         s.FormsJson = PlanParser.FormsJson(read.Plan);
         s.Parts = [];
@@ -555,7 +556,15 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
         var composition = await compiler.Compile(run.Who, run.State.Plan!, snapshot, Standing(run.Row.ReadAnswers(), run.State.Plan!),
             new CompileOptions { ProcessName = string.IsNullOrWhiteSpace(run.Row.Name) ? null : run.Row.Name.Trim() }, ct);
         composition.Issues.AddRange(run.State.ReviewNotes);
+        Quote(composition, run.State, run.Row.Description);
         return composition;
+    }
+
+    /// <summary>Each step of the preview with the person's own words it comes from.</summary>
+    public static void Quote(Composition composition, ComposerState state, string description)
+    {
+        var quotes = state is { FromText: true, Quotes.Count: > 0 } || state.Plan is null ? state.Quotes : SaidIn.Of(state.Plan, description, state.Instructions);
+        foreach (var step in composition.Steps) step.Said = quotes.GetValueOrDefault(step.Id);
     }
 
     /// <summary>The answers that still belong to the plan: one about who does a step was about the words of then («دبیرخانه») —

@@ -96,6 +96,26 @@ public class ReadingPipelineTests(ComposerTestApp app) : IClassFixture<ComposerT
         Assert.Equal((ActorKinds.Role, "کارشناس مسئول"), (Plan.Steps[1].Actor!.Kind, Plan.Steps[1].Actor!.Name));
     }
 
+    /// <summary>The preview shows the person's own words beside each step — not the plain words the rules read them in — and a later instruction's beside what it added.</summary>
+    [DbFact]
+    public async Task Each_step_of_the_preview_is_beside_the_words_it_comes_from()
+    {
+        Start();
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace, "فرایند درخواست پاداش: کارمند مبلغ و دلیل را ثبت می‌کند. تا ۱۰ میلیون تومان را رئیس شعبه تأیید می‌کند و بیشتر از آن را مدیر مالی. اداره مالی مبلغ را پرداخت می‌کند.");
+        await app.Drive(id);
+        Assert.Empty(app.Ai.Calls);
+        async Task<Dictionary<string, string?>> Said() => (await d.Client.Read(id))["preview"]!["steps"]!.AsArray().ToDictionary(s => s!["name"]!.GetValue<string>(), s => s!["said"]?.GetValue<string>());
+        var said = await Said();
+        Assert.Equal("تا ۱۰ میلیون تومان را رئیس شعبه تأیید می‌کند و بیشتر از آن را مدیر مالی", said["تأیید مدیر مالی"]);
+        Assert.Equal("اداره مالی مبلغ را پرداخت می‌کند", said["پرداخت مبلغ"]);
+
+        await d.Client.Answer(id, new { instruction = "پس از پرداخت، کارشناس حقوقی نتیجه را بررسی کند." });
+        await app.Drive(id);
+        Assert.Empty(app.Ai.Calls);
+        Assert.Contains("پس از پرداخت، کارشناس حقوقی نتیجه را بررسی کند", (await Said()).Values);
+    }
+
     [DbFact]
     public async Task An_instruction_changes_a_read_plan_in_place()
     {

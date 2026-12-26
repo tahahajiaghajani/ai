@@ -963,9 +963,17 @@ public static partial class PlanParser
         foreach (var c in steps.SelectMany(s => s.Branches.Select(b => b.When).Append(s.OnlyIf)).OfType<PlanCondition>()
                      .SelectMany(c => c.All.Concat(c.Any).Append(c)))
             if (c.Field is { } label && HasPersian(label) && FindField(plan, label) is null)
-                Add(caseForm, "اطلاعات درخواست", new PlanField { Label = label, Type = FieldType(null, label), Required = true, Step = "start" });
+                Add(caseForm, "اطلاعات درخواست", new PlanField { Label = label, Type = ComparedType(c, label), Required = true, Step = "start" });
         if (!caseForm.Sections.Any(x => x.Fields.Count > 0) && caseForm.Existing is null)
             Add(caseForm, "اطلاعات درخواست", new PlanField { Label = "شرح درخواست", Type = "textarea", Required = true, Step = "start" });
+    }
+
+    /// <summary>The type of a field only a condition names: its label's, but what is compared by size is a number («میانگین نمره کمتر از ۳»), or money.</summary>
+    private static string ComparedType(PlanCondition c, string label)
+    {
+        var type = FieldType(null, label);
+        if (type != "text" || c.Op is not (ConditionOps.Gt or ConditionOps.Gte or ConditionOps.Lt or ConditionOps.Lte) || !PersianAmount.TryParse(c.Value ?? "", out _)) return type;
+        return ComposerText.Words(c.Value).Any(w => w is "تومان" or "تومن" or "ریال" or "میلیون" or "میلیارد") ? "currency" : "number";
     }
 
     /// <summary>The forms of a later part of a long description into the plan's: the case form into the case form, a step

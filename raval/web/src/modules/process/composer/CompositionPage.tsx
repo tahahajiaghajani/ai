@@ -254,6 +254,7 @@ function StepsTable({ preview }: { preview: Composition }) {
               {s.parentId && <span className="muted">↳ </span>}
               {s.name}
               {s.parentId && s.branch && <div className="muted" style={{ fontSize: 12 }}>در شاخهٔ «{s.branch}» از «{names.get(s.parentId) ?? s.parentId}»</div>}
+              {s.said && <div className="muted" style={{ fontSize: 12 }} title="جمله‌ای از شرح شما که این مرحله از آن ساخته شده است">از شرح: «{s.said}»</div>}
             </span>
           ),
         },

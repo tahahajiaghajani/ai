@@ -177,7 +177,7 @@ internal static partial class SpokenText
                 case "چندتا" or "چندتاست" or "چندتاس": label = noun.Count > 0 ? read.Word(noun[0]) == "تعداد" ? Bare(read, noun) : "تعداد " + read.Raw(noun) : "تعداد"; break;
                 case "کی" when noun.Count > 0 && Lexicon.Data.Contains(read.Word(noun[0])): label = Bare(read, [.. before.Where(j => !Leads.Contains(read.Word(j)))]); break;
                 case "چند" or "چقدر" or "چقدره" or "چقد" or "چنده": label = noun.Count > 0 ? Worth(Bare(read, noun)) : "مبلغ"; break;
-                case "چه" when Next() is "روزی" or "تاریخی" or "زمانی" or "وقتی" or "موقعی": label = "تاریخ"; skip = 1; break;
+                case "چه" when Next() is "روزی" or "تاریخی" or "زمانی" or "وقتی" or "موقعی": label = Next(2) is "لازم" or "نیاز" or "میخواهد" or "میخواد" or "لازمش" ? "تاریخ مورد نیاز" : "تاریخ"; skip = 1; break;
                 case "چه" when Next() is "ساعتی": label = "ساعت"; skip = 1; break;
                 case "چه" when Next() is "کاری" or "منظوری" or "دلیلی" or "علتی": label = "علت"; skip = 1; break;
                 case "چه" when Next() is "کسی" or "شخصی": label = prior is "برای" or "به" ? "گیرنده" : "نام شخص"; skip = 1; break;
@@ -190,6 +190,8 @@ internal static partial class SpokenText
                     skip = 1;
                     break;
                 }
+                case "کجا" or "کجاست" or "کجاس" when prior == "برای" && noun.Count > 0: label = "مقصد " + Bare(read, noun); break;
+                case "کجا" or "کجاست" or "کجاس" when noun.Count > 0 && !Lexicon.IsData([read.Word(noun[0])]) && w != "کجا": label = "محل " + Bare(read, noun); break;
                 case "کجا" or "کجاست" or "کجاس": label = noun.Count > 0 ? Bare(read, noun) : Next() is "میره" or "میرم" or "برم" or "بره" ? "مقصد" : "محل"; break;
                 case "چیه" or "چیست": label = noun.Count > 0 ? Bare(read, noun) : null; break;
                 case "چی" or "چیا" when prior is "برای": label = "علت"; break;

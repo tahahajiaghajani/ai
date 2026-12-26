@@ -139,6 +139,9 @@ public sealed class ComposerState
     /// <summary>The model was asked about the description and the rules' plan fitted it better: it is not asked again for later
     /// instructions the rules can follow.</summary>
     public bool Weighed { get; set; }
+    /// <summary>The person's own words each step of a plan the rules read comes from (<c>Reading.SaidIn</c>); empty for a model's plan, whose steps are looked for
+    /// in the text when it is compiled.</summary>
+    public Dictionary<string, string> Quotes { get; set; } = [];
     /// <summary>The ids of the steps by where the text says them: they stay when an instruction adds or removes others, so
     /// the answers keep belonging to them.</summary>
     public Dictionary<string, string> StepIds { get; set; } = [];

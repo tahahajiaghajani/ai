@@ -21,6 +21,8 @@ export interface ComposedStep {
   id: string; nodeId: string; name: string; kind: string; kindLabel: string; parentId?: string | null; branch?: string | null;
   actor?: string | null; actorResolved: boolean; formRef?: string | null; formMode?: string | null;
   editable: string[]; required: string[]; readOnly: string[]; hidden: string[]; due?: string | null; condition?: string | null; expression?: string | null;
+  /** The person's own words the step comes from, beside it for whoever checks the draft. */
+  said?: string | null;
 }
 export interface SimilarProcess { id: string; key: string; name: string; score: number; canReplaceDraft: boolean }
 export interface Composition {

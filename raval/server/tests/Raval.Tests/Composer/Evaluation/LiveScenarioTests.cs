@@ -12,7 +12,8 @@ namespace Raval.Tests.Composer.Evaluation;
 /// as an OpenAI-compatible provider (a llama.cpp server with the bundled model, or a larger on-prem model). Never a gate:
 /// it runs only with <c>RAVAL_LIVE_AI</c> (the provider's base URL, e.g. http://127.0.0.1:18080/v1) and writes a report
 /// (<c>RAVAL_LIVE_REPORT</c>, else composer-live-report.md in the test output). <c>RAVAL_LIVE_MODEL</c> names the model,
-/// <c>RAVAL_LIVE_SCENARIOS</c> (comma-separated name prefixes) runs some only, <c>RAVAL_LIVE_TIMEOUT</c> (seconds) gives a
+/// <c>RAVAL_LIVE_SCENARIOS</c> (comma-separated name prefixes) runs some only, <c>RAVAL_LIVE_FOLDER</c> other texts in the same shape,
+/// <c>RAVAL_LIVE_TIMEOUT</c> (seconds) gives a
 /// slow CPU more than the interactive time limit.
 /// </summary>
 public class LiveScenarioTests(LiveBankTestApp app, ITestOutputHelper output) : IClassFixture<LiveBankTestApp>
@@ -23,7 +24,7 @@ public class LiveScenarioTests(LiveBankTestApp app, ITestOutputHelper output) : 
         var only = (Environment.GetEnvironmentVariable("RAVAL_LIVE_SCENARIOS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var results = new List<ScenarioResult>();
         var report = Environment.GetEnvironmentVariable("RAVAL_LIVE_REPORT") is { Length: > 0 } r ? r : Path.Combine(AppContext.BaseDirectory, "composer-live-report.md");
-        foreach (var s in Scenario.All().Where(s => only.Length == 0 || only.Any(o => s.Name.StartsWith(o, StringComparison.Ordinal))))
+        foreach (var s in Scenario.All(Environment.GetEnvironmentVariable("RAVAL_LIVE_FOLDER")).Where(s => only.Length == 0 || only.Any(o => s.Name.StartsWith(o, StringComparison.Ordinal))))
         {
             var (_, who) = await app.BankDesigner();
             ScenarioResult result;

@@ -96,7 +96,7 @@ internal sealed class LadderText
             var (from, to) = (sentences[s].From, sentences[last].To);
             // (the number of its line stays)
             while (from + 1 < rungs[0].From && _text.Tokens[from].Number && _text.Tokens[from + 1].Before.AsSpan().IndexOfAny(".)-–:") >= 0) from++;
-            if (!Split(rungs, from, to) || Said(rungs) || !Bound(rungs)) continue;
+            if (!Split(rungs, from, to) || Said(rungs) || !Bound(rungs) || Allowed(rungs)) continue;
             // («تصویب به همین مبلغ پیشنهادی بستگی دارد: …»: which amount)
             if (rungs.All(r => r.What is null) && Enumerable.Range(from, rungs[0].Start - from).FirstOrDefault(i => W(i) is "مبلغ" or "هزینه" or "قیمت" or "ارزش" or "بها" or "وام" or "خسارت" or "جریمه", -1) is >= 0 and var about
                 && Enumerable.Range(about + 1, 4).TakeWhile(i => i < rungs[0].Start && !_text.Tokens[i].Comma && !_text.Tokens[i].Colon && !Wrapping.Contains(W(i)) && !Lexicon.Finite.Contains(W(i)) && !Lexicon.JoinedVerb(W(i)) && W(i) is not ("بستگی" or "وابسته" or "بسته" or "به" or "با" or "و" or "را" or "که" or "از" or "مشخص" or "تعیین" or "فرق" or "می")).ToList() is var goes)
@@ -236,15 +236,19 @@ internal sealed class LadderText
         }
         if (last < 0 || !PersianAmount.TryParse(string.Join(' ', Enumerable.Range(i, last - i + 1).Select(W)), out var n)) return null;
         var words = Enumerable.Range(i, last - i + 1).Select(W).ToList();
-        return new Amount(_text.Raw(i, last), n.Value, words.Any(Scales.Contains), words.FirstOrDefault(Currencies.Contains) is { } c ? c == "ریال" ? "ریال" : "تومان" : null, words.Any(Times.Contains) || i + 1 < end && Times.Contains(W(last + 1)), last + 1);
+        var time = words.LastOrDefault(Times.Contains) ?? (last + 1 < end && Times.Contains(W(last + 1)) ? W(last + 1) : null);
+        return new Amount(_text.Raw(i, last), n.Value * Days(time), words.Any(Scales.Contains), words.FirstOrDefault(Currencies.Contains) is { } c ? c == "ریال" ? "ریال" : "تومان" : null, words.Any(Times.Contains) || i + 1 < end && Times.Contains(W(last + 1)), last + 1);
     }
+
+    /// <summary>Lengths of time are compared in days («یک هفته» is longer than «۵ روز»).</summary>
+    private static decimal Days(string? unit) => unit switch { "دقیقه" => 1m / 1440, "ساعت" => 1m / 24, "هفته" => 7, "ماه" => 30, "سال" => 365, _ => 1 };
 
     /// <summary>«۵۰ تا ۲۰۰ میلیون تومان»: the first number is in what the second is said in.</summary>
     private static Amount? Whole(Amount a, Amount b)
     {
         if (a.Time != b.Time && a.Time) return null;
         // «از ۴ تا ۱۰ روز»
-        if (b.Time && !a.Time && ComposerText.Words(b.Said).LastOrDefault(Times.Contains) is { } counted) return a with { Said = a.Said + " " + counted, Time = true };
+        if (b.Time && !a.Time && ComposerText.Words(b.Said).LastOrDefault(Times.Contains) is { } counted) return a with { Said = a.Said + " " + counted, Value = a.Value * Days(counted), Time = true };
         var unit = ComposerText.Words(b.Said).SkipWhile(w => !Scales.Contains(w) && !Currencies.Contains(w) && !Times.Contains(w)).ToList();
         if (a.Scaled || unit.Count == 0 || !b.Scaled) return a.Currency is null && b.Currency is not null ? a with { Said = a.Said + " " + b.Currency, Currency = b.Currency } : a;
         var said = a.Said + " " + string.Join(' ', unit);
@@ -404,6 +408,8 @@ internal sealed class LadderText
         // («هم مدیر مالی و هم معاون شعبه»: the two of them, none on top of the rungs before)
         var both = r.Who.Count > 1 && rest.Count(i => W(i) == "هم") > 1 && rest.Any(i => W(i) == "هم" && i + 1 == r.Who[0].From);
         r.Also = rest.Any(i => W(i) is "هم" or "نیز" or "علاوه") && !both && !rest.Any(i => W(i) is "کافی" or "فقط" or "تنها");
+        // («اگر بیشتر بود علاوه بر رئیس شعبه، مدیر مالی هم تأیید کند»: whoever it comes on top of was named before)
+        if (r.Also && r.Who.Count > 1 && r.Who[0].From > 1 && W(r.Who[0].From - 1) == "بر" && W(r.Who[0].From - 2) == "علاوه") r.Who.RemoveAt(0);
         var approves = rest.Any(i => Lexicon.Approve.Contains(W(i)) || W(i) is "اوکی");
         var past = Math.Max(r.To, r.Who[^1].To);
         var after = rest.Where(i => i > past).SkipWhile(i => W(i) is "را" or "رو" or "باید" or "هم" or "نیز" or "ان" or "انها").ToList();
@@ -415,15 +421,18 @@ internal sealed class LadderText
             while (from - 1 > past && W(from - 1) is "ظرف" or "حداکثر" or "طی" or "مدت" or "در" or "تا" or "عرض") from--;
             after.RemoveAll(i => i >= from && i <= limit.To);
         }
+        var sent = after.Count is > 0 and <= 3 && r.Who[0].From > 0 && W(r.Who[0].From - 1) is "به" or "پیش" or "نزد" && after.All(i => W(i) is "می" or "رود" or "میرود" or "برود" or "بره" or "میره" or "ره" or "شود" or "میشود" or "بشود" or "ارسال" or "ارجاع" or "فرستاده" or "داده" or "شوند");
         // («… در کمیته استان و بیشتر از آن در کمیته مرکزی مطرح می‌شود»: whose amount it is decides it)
         if (!approves && after.Any(i => W(i) is "مطرح" or "طرح")) r.Act = "تأیید می‌کند";
         else if (approves) r.Act = rest.Any(i => W(i) == "تصویب") ? "تصویب می‌کند" : "تأیید می‌کند";
+        // («… تصویب می‌کند و بیشتر از آن به کمیته اعتباری می‌رود»: to be approved there, as the others are)
+        else if (sent) r.Act = null;
         else if (after.Count > 0 && (Lexicon.Finite.Contains(W(after[^1])) || Lexicon.JoinedVerb(W(after[^1]))) && W(after[^1]) is not ("است" or "باشد" or "هست")) r.Act = Joined(after);
         var what = rest.Where(i => i < r.From && !Wrapping.Contains(W(i)) && !Lexicon.Approve.Contains(W(i))).ToList();
         if (what.Count > 0) r.What = _text.Raw(what[0], what[^1]);
         // more than a rung says: something else happens here
         return what.Count <= 6 && !rest.Any(i => i < r.From && (Lexicon.Finite.Contains(W(i)) || Lexicon.JoinedVerb(W(i))) && W(i) is not ("است" or "باشد" or "باشه" or "بود" or "کند" or "کنند"))
-            && (r.Act is not null || after.All(i => Wrapping.Contains(W(i)) || limit is not null));
+            && (r.Act is not null || sent || after.All(i => Wrapping.Contains(W(i)) || limit is not null));
     }
 
     /// <summary>Some words of the text, those between them left out.</summary>
@@ -442,6 +451,12 @@ internal sealed class LadderText
     }
 
     // ================================================================== from where to where
+
+    /// <summary>«کارشناس تا ۲ روز تأیید یا رد می‌کند. چنانچه تعداد روز از ۵ روز بیشتر باشد …»: the first is how long he may take — a rung would leave nobody for what
+    /// lies between them.</summary>
+    // («خانم رضایی حداکثر ۴۸ ساعت فرصت دارد»)
+    private bool Allowed(List<Rung> rungs) => rungs.Any(r => r.A is { Time: true } && r.To + 1 < _text.Tokens.Count && W(r.To + 1) is "فرصت" or "مهلت" or "وقت" or "زمان") || Enumerable.Range(1, rungs.Count - 1).Any(k => rungs[k - 1] is { Side: Side.UpTo, A: { Time: true } most } first && rungs[k] is { Side: Side.Over or Side.From, A: { Time: true } least } && least.Value > most.Value
+        && first.To + 1 < _text.Tokens.Count && W(first.To + 1) is not ("را" or "رو" or "باشد" or "باشه" or "بود" or "است" or "با" or "به" or "بر"));
 
     /// <summary>Finds the whole range of every rung from the ones around it.</summary>
     private static bool Bound(List<Rung> rungs)
@@ -507,7 +522,7 @@ internal sealed class LadderText
             if (rungs[i + 1].Also && rungs[i].High is { } top && rungs[i + 1].Low is { } from && top.Value == from.Value) (rungs[i].High, rungs[i].HighIn) = (rungs[i + 1].High, rungs[i + 1].HighIn);
         var also = rungs.Any(r => r.Also);
         var money = rungs.Any(r => r.Low?.Currency is not null || r.High?.Currency is not null || r.Low?.Scaled is true || r.High?.Scaled is true);
-        var what = rungs.Select(r => r.What).FirstOrDefault(w => w is not null && (!money || ComposerText.Words(w).Any(x => Money.Contains(x)))) ?? (money ? "مبالغ" : rungs.Select(r => r.What).FirstOrDefault(w => w is not null));
+        var what = rungs.Select(r => r.What).FirstOrDefault(w => w is not null && (!money || ComposerText.Words(w).Any(x => Money.Contains(x)) || LabelTypes.Of(w) == "currency" || Lexicon.Read(ComposerText.Words(w)[0]) is "اجاره" or "ودیعه" or "وام" or "تسهیلات" or "قسط" or "مساعده" or "رهن" or "سپرده" or "تنخواه")) ?? (money ? "مبالغ" : rungs.Select(r => r.What).FirstOrDefault(w => w is not null));
         var closed = !also && !rungs.Any(r => r.Free) && (rungs[0].Low is null && rungs[^1].High is null || rungs[0].High is null && rungs[^1].Low is null) && rungs.Zip(rungs.Skip(1)).All(p => p.First.High is { } h && p.Second.Low is { } l && h.Value == l.Value || p.First.Low is { } x && p.Second.High is { } y && x.Value == y.Value);
         var said = new StringBuilder();
         for (var i = 0; i < rungs.Count; i++)

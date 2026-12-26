@@ -170,6 +170,8 @@ internal sealed class ProcessText
                 var norm = char.IsDigit(ch) ? "" : ComposerText.Norm(raw);
                 // «رئیس محترم شعبه»
                 if (norm is "محترم" or "گرامی" or "عزیز" or "بزرگوار") continue;
+                // «نامه را حتماً مدیر مالی تأیید می‌کند»: words that only press
+                if (Lexicon.Pressing.Contains(norm)) continue;
                 // «شماره پرسنلیشو میزنه»: the object marker is in the word
                 if (norm.Length > 3 && Lexicon.WithObject(norm) is { } bare)
                 {
@@ -1067,6 +1069,7 @@ internal sealed class ProcessText
     private static readonly string[][] EachOfThem = Lexicon.Phrases("هر کدام", "هر یک", "هریک", "هرکدام", "هر دو", "هردو");
     private static readonly string[][] WholeCase = Lexicon.Phrases("کل فرایند", "کل فراینده", "کل پرونده", "کل درخواست", "کل کار", "کل مراحل", "در مجموع", "مجموعا", "از ابتدا تا انتها", "کل مدت", "سرجمع", "از زمان ثبت تا پایان", "از ثبت تا پایان", "از اغاز تا پایان", "از ابتدا تا پایان", "از شروع تا پایان", "از لحظه ثبت تا پایان", "از اول تا اخر", "از اول تا اخرش", "از ثبت تا", "از زمان ثبت تا", "از اغاز تا", "از شروع تا", "از ابتدا تا", "از لحظه ثبت تا", "سرتاسر", "کل این کار", "کل این فرایند", "کل این روال", "سر جمع", "همه کارها", "همه فرایند", "تمام فرایند", "کل روال", "کل ماجرا", "کل ماجرا", "کل قضیه", "کل داستان", "کل جریان", "کل گردش", "کل گردش کار");
 
+    private static readonly string[][] Lengths = Lexicon.Phrases("طول", "وقت", "مهلت", "زمان ببرد", "نکشد", "نبرد");
     private static readonly string[][] MustNot = Lexicon.Phrases("نباید"), MustNot3 = Lexicon.Phrases("نباید", "حداکثر", "ظرف"), Past = Lexicon.Phrases("تجاوز", "بیشتر", "فراتر"), Within = Lexicon.Phrases("حداکثر", "ظرف", "مهلت", "طی", "در مدت", "در عرض", "تا");
     private readonly Dictionary<(int Sentence, string[][] Words), bool> _saidIn = [];
 
@@ -1108,6 +1111,9 @@ internal sealed class ProcessText
         // «این کار بیشتر از سه روز کاری طول نکشد»، «بیشتر از … وقت نبرد»
         if (Near(Lexicon.More, 3, 0) && Enumerable.Range(to + 1, Math.Max(0, Math.Min(Tokens.Count, to + 6) - to - 1)).Any(j => _sentence[j] == s && Lexicon.Negative.Contains(Tokens[j].Word) || Tokens[j].Word is "نمی" or "نبرد")
             && Enumerable.Range(to + 1, Math.Max(0, Math.Min(Tokens.Count, to + 5) - to - 1)).Any(j => Tokens[j].Word is "طول" or "وقت" or "زمان" or "مهلت")) return (SaidDuration.Deadline, scope);
+        // «کنترل می‌کند که از ۸۰ ساعت بیشتر نباشد»: what is looked at, no time for it
+        if (Word(from - 1) is "از" or "حداکثر" or "حداقل" && Enumerable.Range(Math.Max(1, from - 5), Math.Min(5, Math.Max(0, from - 1))).LastOrDefault(j => Word(j) == "که" && _sentence[j] == s, -1) is > 0 and var looked && Enumerable.Range(Math.Max(0, looked - 4), Math.Min(4, looked)).Any(j => _sentence[j] == s && (Lexicon.Review.Contains(Word(j)) || Word(j) is "چک" or "دقت" or "مراقب" or "مواظب" or "مطمئن"))
+            && Enumerable.Range(to + 1, Math.Max(0, Math.Min(Tokens.Count, to + 4) - to - 1)).Any(j => _sentence[j] == s && Word(j) is "بیشتر" or "بالاتر" or "کمتر" or "فراتر" or "تجاوز" or "باشد" or "باشند" or "باشه" or "است") && !InSentence(Lengths)) return (SaidDuration.Value, scope);
         // «نباید بیش از ۲۰ روز کاری طول بکشد»
         if (InSentence(MustNot) && (Near(Lexicon.More, 3, 0) || Near(Past, 3, 3))) return (SaidDuration.Deadline, scope);
         if (Tokens[to].Word is "روزه" or "ساعته" && to + 2 < Tokens.Count && _sentence[to + 1] == s && Tokens[to + 1].Before.Length == 0 && !clause.IsCondition && Word(to + 1) is not ("را" or "و" or "به" or "از" or "در" or "که" or "با" or "است" or "ای" or "یا" or "هم") && !Lexicon.Finite.Contains(Word(to + 1)) && !Lexicon.JoinedVerb(Word(to + 1)) && !Lexicon.Continuous.Contains(Word(to + 1)) && !Lexicon.Data.Contains(Word(from - 1)) && Word(from - 1) is not ("مرخصی" or "ماموریت" or "دوره" or "سفر")) return (SaidDuration.Deadline, scope);

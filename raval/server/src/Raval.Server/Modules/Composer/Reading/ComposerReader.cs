@@ -23,6 +23,8 @@ public sealed class ReadPlan
     public bool NoStartFields { get; init; }
     /// <summary>Of what was proposed for the start, the labels that still stand there.</summary>
     public List<string> Proposed { get; init; } = [];
+    /// <summary>The person's own words each step comes from, by its id («start» is whoever starts), for the preview (<see cref="SaidIn"/>).</summary>
+    public Dictionary<string, string> Quotes { get; init; } = [];
     /// <summary>The ids of the steps by where the text says them, for the next reading: an instruction changes no step's id.</summary>
     public Dictionary<string, string> StepIds { get; init; } = [];
     /// <summary>How well the plan fits the text (<see cref="TextEvidence.Score"/>).</summary>
@@ -114,8 +116,12 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
         // an approval the text does not say the refusal of ends the case
         if (PlanParser.Flatten(plan.Steps).Where(s => s.Kind == StepKinds.Approval && s.OnReject is null).Select(s => $"«{s.Name}»").ToList() is { Count: > 0 } silent)
             read.Notes.Add($"شرح نمی‌گوید اگر {string.Join(" یا ", silent.Take(MaxQuoted))} رد شود چه شود؛ پرونده پایان می‌یابد. اگر باید برای اصلاح برگردد، بگویید.");
+        // (a step's words with the condition it stands under)
+        var words = read.Steps.GroupBy(s => s.Step.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => (g.First().Passage.When is { At.Count: > 0 } when ? reading.Text.Raw(when.At) + " " : "") + Said(reading, g.First().Passage), StringComparer.Ordinal);
+        if (starts is not null) words[SaidIn.Start] = Said(reading, starts);
         return new ReadPlan
         {
+            Quotes = SaidIn.Of(plan, description, instructions, words),
             Plan = plan, Notes = [.. read.Notes], Unread = unread, Doubts = [.. read.Doubts], StepIds = read.Ids, Fit = evidence.Score(plan, start), NoStartFields = start.Count == 0 && !known, Proposed = [.. standing.Select(f => f.Label)],
             UnreadInstructions = [.. reading.Changes.Where(c => c.Kind == SaidChange.Unread).Select(c => c.Said).Distinct()],
             Done = [.. reading.Changes.Select(c => Told(c, read)).OfType<string>().Distinct()],
