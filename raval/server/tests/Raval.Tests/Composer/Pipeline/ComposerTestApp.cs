@@ -89,7 +89,7 @@ public class ComposerTestApp : IAsyncLifetime
             s.AddSingleton<RecordingHubLifetimeManager>();
             s.AddSingleton<Microsoft.AspNetCore.SignalR.HubLifetimeManager<Raval.Core.Realtime.LiveHub>>(sp => sp.GetRequiredService<RecordingHubLifetimeManager>());
         }, b => b.WebHost.UseTestServer());
-        await App.StartAsync();
+        await App.StartPatiently();
         // only the tests run the composer's jobs, one run at a time
         var settings = Services.GetRequiredService<SettingsService>();
         var q = await settings.Get<QueueSettings>();
@@ -111,13 +111,7 @@ public class ComposerTestApp : IAsyncLifetime
     /// <summary>What a derived fixture puts in the database once the server runs.</summary>
     protected virtual Task Seed() => Task.CompletedTask;
 
-    public async Task DisposeAsync()
-    {
-        await App.StopAsync();
-        await App.DisposeAsync();
-        await Database.DisposeAsync();
-        try { System.IO.Directory.Delete(Options.DataDir, true); } catch { }
-    }
+    public Task DisposeAsync() => FixtureServer.End(App, Database, Options);
 
     /// <summary>The fakes as a test starts: a model that answers every agent well, a catalog, a compiler without issues.</summary>
     public void Reset()

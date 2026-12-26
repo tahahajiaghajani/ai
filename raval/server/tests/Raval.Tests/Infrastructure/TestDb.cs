@@ -10,7 +10,8 @@ namespace Raval.Tests.Infrastructure;
 /// A fresh, migrated and seeded database per test class (xUnit IClassFixture&lt;TestDb&gt;), dropped afterwards.
 /// Server: RAVAL_TEST_PG (default "Host=127.0.0.1;Username=raval;Password=raval"). Without a reachable server,
 /// tests that need the database are skipped through <see cref="DbFactAttribute"/>, unless RAVAL_TEST_PG_REQUIRED=1
-/// (<see cref="Required"/>).
+/// (<see cref="Required"/>): a server that does not answer then fails every class within bounds
+/// (<see cref="PatientConnects"/>).
 /// </summary>
 public sealed class TestDb : IAsyncLifetime
 {
@@ -20,26 +21,40 @@ public sealed class TestDb : IAsyncLifetime
     public string Name { get; } = "raval_t_" + Guid.NewGuid().ToString("N")[..12];
     public Db Db { get; private set; } = null!;
     public string ConnectionString { get; private set; } = "";
+    /// <summary>The create was sent: the database may exist, and the drop is owed.</summary>
+    private bool _created;
 
+    /// <summary>
+    /// Every connection of the setup waits for a busy machine (<see cref="PatientConnects"/>): the first connection to the
+    /// database just made — the slowest, PostgreSQL builds the catalog cache it keeps for the database — migrates and seeds
+    /// in a pool of its own with a longer time to connect, and the tests' pool, which keeps Npgsql's fifteen seconds and
+    /// its size, has its first connection (and its loading of the database's types) made here, tried again while it times out.
+    /// </summary>
     public async Task InitializeAsync()
     {
-        await using (var c = new NpgsqlConnection(ServerConnection))
+        await using (var c = await PatientConnects.Open(ServerConnection))
         {
-            await c.OpenAsync();
+            _created = true;
             await c.ExecuteAsync($"create database {Name}");
         }
         ConnectionString = new NpgsqlConnectionStringBuilder(ServerConnection) { Database = Name, MaxPoolSize = 20 }.ConnectionString;
+        await using (var setup = new Db(PatientConnects.Waiting(ConnectionString)))
+        {
+            await PatientConnects.Warm(setup, 1);
+            await Migrator.MigrateAsync(setup.Source);
+            await Seeder.Run(setup, NullLogger.Instance);
+        }
         Db = new Db(ConnectionString);
-        await Migrator.MigrateAsync(Db.Source);
-        await Seeder.Run(Db, NullLogger.Instance);
+        await PatientConnects.Warm(Db, 1);
     }
 
+    /// <summary>Drops the database, also after a setup that failed part way (and none was made if the create was never sent).</summary>
     public async Task DisposeAsync()
     {
-        await Db.DisposeAsync();
+        if (Db is not null) await Db.DisposeAsync();
         NpgsqlConnection.ClearAllPools();
-        await using var c = new NpgsqlConnection(ServerConnection);
-        await c.OpenAsync();
+        if (!_created) return;
+        await using var c = await PatientConnects.Open(ServerConnection);
         await c.ExecuteAsync($"drop database if exists {Name} with (force)");
     }
 

@@ -64,7 +64,7 @@ public class AdminApp : IAsyncLifetime
             s.AddSingleton<ILdapGateway>(Ldap);
             ConfigureServices(s);
         }, b => b.WebHost.UseTestServer());
-        await App.StartAsync();
+        await App.StartPatiently();
     }
 
     /// <summary>What a fixture changes in raval.json before the server is built (nothing here).</summary>
@@ -73,13 +73,7 @@ public class AdminApp : IAsyncLifetime
     /// <summary>Services a fixture adds or replaces (none here).</summary>
     protected virtual void ConfigureServices(IServiceCollection services) { }
 
-    public async Task DisposeAsync()
-    {
-        await App.StopAsync();
-        await App.DisposeAsync();
-        await Database.DisposeAsync();
-        try { Directory.Delete(Options.DataDir, true); } catch { }
-    }
+    public Task DisposeAsync() => FixtureServer.End(App, Database, Options);
 
     public T Get<T>() where T : notnull => Services.GetRequiredService<T>();
 

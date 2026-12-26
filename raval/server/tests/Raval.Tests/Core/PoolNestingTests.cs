@@ -147,16 +147,10 @@ public sealed class SmallPoolApp : IAsyncLifetime
             s.RemoveAll<IAiGateway>();
             s.AddSingleton<IAiGateway>(new FakeAiGateway());
         }, b => b.WebHost.UseTestServer());
-        await App.StartAsync();
+        await App.StartPatiently();
     }
 
-    public async Task DisposeAsync()
-    {
-        await App.StopAsync();
-        await App.DisposeAsync();
-        await Database.DisposeAsync();
-        try { Directory.Delete(Options.DataDir, true); } catch { }
-    }
+    public Task DisposeAsync() => FixtureServer.End(App, Database, Options);
 
     public async Task<HttpClient> Admin()
     {
