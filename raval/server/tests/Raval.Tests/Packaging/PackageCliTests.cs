@@ -371,6 +371,95 @@ public class PackageCliTests
         }
     }
 
+    /// <summary>
+    /// The safety backup `raval setup` takes before it migrates keeps the backups' room rule: before, it wrote a whole dump
+    /// into the backups folder without a look at the room, nothing watching the disk, and left its folder behind when it
+    /// failed. It is now refused before it is written when the estimate says it would leave under 2 GB on the folder's
+    /// disk, stopped when the disk runs out while it is written, and takes its folder away either way (a development setup
+    /// goes on without it, as before; an installation's stops before migrating anything); the dump it writes is recorded
+    /// for the next backup's estimate once the migrations made the table. The disk of the backups folder is one the test
+    /// makes: its free room is what is left once the files written there are counted.
+    /// </summary>
+    [DbFact]
+    public async Task The_safety_backup_before_an_upgrade_keeps_2_GB_free_and_leaves_nothing_when_it_fails()
+    {
+        if (!await PgDumpFitsServer()) return; // DevSetupTests tells when the programs given do not fit the server
+        var id = Guid.NewGuid().ToString("N")[..10];
+        var dbName = "raval_t_safety_" + id;
+        var role = "raval_t_safetyapp_" + id;
+        var dataDir = Path.Combine(Path.GetTempPath(), "raval-safety-cli-" + id);
+        var su = new NpgsqlConnectionStringBuilder(Server);
+        var database = new NpgsqlConnectionStringBuilder(Server) { Database = dbName, Pooling = false }.ConnectionString;
+        var real = Backups.VolumeOf;
+        try
+        {
+            Assert.Equal(0, await Cli.Run("setup",
+            [
+                "--dev", "--data-dir", dataDir, "--db-host", su.Host!, "--db-port", su.Port.ToString(), "--db-name", dbName, "--db-user", role,
+                "--admin-user", su.Username!, "--admin-password", su.Password!, "--host", "raval.test.local",
+            ]));
+            var config = RavalConfig.Load(dataDir);
+            if (TestDb.PgBin is { } bin) { config.Db.PgBinDir = bin; RavalConfig.Save(config); }
+            var folder = config.BackupsDir;
+            Directory.CreateDirectory(folder);
+            var setupLog = Path.Combine(dataDir, "logs", "setup.log");
+            // an upgrade: the newest migration not applied yet (each is idempotent)
+            async Task<string> Upgrade()
+            {
+                await using (var c = new NpgsqlConnection(database))
+                    await c.ExecuteAsync("delete from core.migrations where name = (select max(name) from core.migrations)");
+                var logged = File.Exists(setupLog) ? File.ReadAllText(setupLog).Length : 0;
+                Assert.Equal(0, await Cli.Run("setup", ["--dev", "--data-dir", dataDir]));
+                await using (var c = new NpgsqlConnection(database))
+                    Assert.Equal(Raval.Core.Data.Migrator.Embedded().Count(), await c.ExecuteScalarAsync<long>("select count(*) from core.migrations"));
+                return File.ReadAllText(setupLog)[logged..];
+            }
+            string[] Safety() => Directory.GetDirectories(folder, "pre-upgrade-*");
+            long Bytes() => Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).Sum(f =>
+            {
+                try { return new FileInfo(f).Length; }
+                catch (IOException) { return 0; }
+            });
+            long start = 0;
+            Backups.VolumeOf = path => Path.GetFullPath(path).StartsWith(folder, StringComparison.OrdinalIgnoreCase)
+                ? (Interlocked.Read(ref start) - Bytes(), 100L << 30)
+                : real(path);
+
+            // a disk the dump's estimate does not fit: refused, nothing written
+            Interlocked.Exchange(ref start, BackupService.MinFreeLeft + 1024);
+            var refused = await Upgrade();
+            Assert.Contains("no safety backup (not enough room on the disk of", refused);
+            Assert.Empty(Safety());
+
+            // a dump larger than its estimate on a disk 64 KB above the floor: stopped while it is written, its folder taken away
+            await using (var c = new NpgsqlConnection(database))
+                await c.ExecuteAsync("insert into core.dump_sizes (id, source, dump_bytes, table_bytes) values (gen_random_uuid(), 'manual', 1024, @tables)",
+                    new { tables = (await BackupService.Tables(c, CancellationToken.None)).Total });
+            Interlocked.Exchange(ref start, BackupService.MinFreeLeft + (64 << 10));
+            var stopped = await Upgrade();
+            Assert.Contains("no safety backup (the free room on the disk of", stopped);
+            Assert.Empty(Safety());
+
+            // with room: written, and recorded for the next backup's estimate once migrated
+            Interlocked.Exchange(ref start, 100L << 30);
+            await Upgrade();
+            var dump = Path.Combine(Assert.Single(Safety()), "raval.dump");
+            await using (var c = new NpgsqlConnection(database))
+                Assert.Equal(("pre-upgrade", new FileInfo(dump).Length), await c.QuerySingleAsync<(string, long)>(
+                    "select source, dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 1"));
+        }
+        finally
+        {
+            Backups.VolumeOf = real;
+            NpgsqlConnection.ClearAllPools();
+            await using var c = new NpgsqlConnection(Server);
+            await c.OpenAsync();
+            await c.ExecuteAsync($"drop database if exists \"{dbName}\" with (force)");
+            await c.ExecuteAsync($"drop role if exists {role}");
+            try { Directory.Delete(dataDir, true); } catch { }
+        }
+    }
+
     /// <summary>The package staged as the server's page stages it, then applied as the next start applies it.</summary>
     internal static async Task<System.Text.Json.Nodes.JsonObject> Stage(RavalOptions options, string package, Guid person, string? keyId)
     {

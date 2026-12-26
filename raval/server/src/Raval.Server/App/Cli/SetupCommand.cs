@@ -13,6 +13,7 @@ using Raval.Core.Persian;
 using Raval.Core.Resources;
 using Raval.Core.Security;
 using Raval.Core.Seed;
+using Raval.Modules.Admin;
 
 namespace Raval.App.Install;
 
@@ -545,9 +546,12 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             hadSchema = done.Count > 0;
             pending = [.. Migrator.Embedded().Select(m => m.Name).Where(n => !done.Contains(n))];
         }
-        if (pending.Count > 0 && hadSchema && !o.NoBackup) PreUpgradeBackup(pending.Count);
+        var safety = pending.Count > 0 && hadSchema && !o.NoBackup ? await PreUpgradeBackup(pending.Count) : null;
         log.Step(pending.Count == 0 ? "database schema is up to date" : $"migrations: {pending.Count} to apply");
         await Migrator.MigrateAsync(db.Source, m => log.Info(m));
+        // the safety backup's dump, recorded once the migrations made its table (core.dump_sizes): the next backup's room is
+        // counted from it, not from a part of the tables' data
+        if (safety is { } written) await Backups.Measured(_cfg, "pre-upgrade", written.Dump, written.Tables, log);
         log.Step("seed data");
         await Seeder.Run(db, new InstallLogger(log));
         _usersExist = await db.Scalar<bool>("select exists(select 1 from iam.users where deleted_at is null)");
@@ -581,28 +585,86 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         }
     }
 
-    private void PreUpgradeBackup(int pending)
+    /// <summary>
+    /// The safety backup before migrations: pg_dump of the database into <c>pre-upgrade-&lt;time&gt;</c> of the backups
+    /// folder (the newest three kept), with raval.json without its secrets and a manifest. Like every backup it leaves
+    /// 2 GB free on its folder's disk: refused before it is written when the estimate says it would not
+    /// (<see cref="BackupService.DumpEstimate"/>, which reads a database of any version), stopped — pg_dump killed — when the
+    /// disk runs out while it is written (<see cref="RoomWatch"/>); a backup that fails takes its folder away. A development
+    /// setup goes on without it; an installation's stops before migrating anything. Returns the dump's size and the
+    /// tables' data as it began, which <see cref="MigrateAndSeed"/> records once migrated, or null when none was written.
+    /// </summary>
+    private async Task<(long Dump, long? Tables)?> PreUpgradeBackup(int pending)
     {
+        const string Advice = "Free some room on that disk, give paths.backups in raval.json a disk with room, or run setup with --no-backup after a backup of your own.";
         var folder = Path.Combine(_cfg.BackupsDir, $"pre-upgrade-{Backups.Stamp()}");
         log.Step($"safety backup before {pending} migration(s): {folder}");
+        // the folder once this run made it, the watch of its disk, and whether the room was what stopped it
+        string? made = null;
+        RoomWatch? watch = null;
+        var room = false;
         try
         {
+            if (await SafetyRoom(Advice) is { } refused)
+            {
+                room = true;
+                throw new SetupException(refused);
+            }
+            if (Directory.Exists(folder)) throw new SetupException($"{folder} exists");
+            Directory.CreateDirectory(folder);
+            made = folder;
+            watch = Backups.Watch(folder, "the safety backup", Advice);
+            var tables = await Backups.Tables(_cfg, log);
             var dump = Path.Combine(folder, Backups.DumpFile);
-            Backups.Dump(_cfg, null, dump, log);
+            Backups.Dump(_cfg, null, dump, log, watch.Token);
+            watch.Check();
             // like every backup: raval.json without its secrets, and a manifest naming the master key (`raval restore`
             // keeps the server's key for it without a key file)
             Backups.CopyConfigWithoutSecrets(ConfigFile, Path.Combine(folder, _names.ConfigFile));
             Backups.WriteManifest(folder, Backups.Manifest(_cfg, _names, "pre-upgrade", dump));
+            watch.Check();
+            watch.Dispose();
             Backups.Prune(_cfg.BackupsDir, "pre-upgrade-", 3, log);
+            return (new FileInfo(dump).Length, tables);
         }
-        catch (SetupException e) when (o.Dev)
+        catch (Exception e) when (e is SetupException or OperationCanceledException or InvalidOperationException or IOException or UnauthorizedAccessException)
         {
-            log.Warn($"no safety backup ({e.Message})");
+            if (made is not null) Backups.Discard(made, log);
+            room |= watch?.RanOut == true;
+            var reason = watch?.RanOut == true ? watch.Message : e.Message;
+            if (o.Dev)
+            {
+                log.Warn($"no safety backup ({reason})");
+                return null;
+            }
+            throw new SetupException(room
+                ? $"the safety backup before the upgrade was not written, nothing was migrated: {reason}"
+                : $"the safety backup before the upgrade failed, nothing was migrated ({reason}); fix it, or run setup with --no-backup after a backup of your own");
         }
-        catch (SetupException e)
+        finally
         {
-            throw new SetupException($"the safety backup before the upgrade failed, nothing was migrated ({e.Message}); fix it, or run setup with --no-backup after a backup of your own");
+            watch?.Dispose();
         }
+    }
+
+    /// <summary>Why the safety backup would not fit on the backups folder's disk (<see cref="BackupService.RoomRefusal"/>:
+    /// the dump as <see cref="BackupService.DumpEstimate"/> takes it), or null; a database that cannot be asked is not
+    /// checked (pg_dump then says why it cannot reach it).</summary>
+    private async Task<string?> SafetyRoom(string advice)
+    {
+        long dump;
+        try
+        {
+            await using var c = new NpgsqlConnection(PgServer.ConnectionString(_cfg.Db.Host, _cfg.Db.Port, _cfg.Db.Database, _cfg.Db.Username, _cfg.Db.Password ?? "", 15));
+            await c.OpenAsync();
+            dump = await BackupService.DumpEstimate(c, CancellationToken.None);
+        }
+        catch (Exception e) when (e is NpgsqlException or InvalidOperationException)
+        {
+            log.Warn($"the room the safety backup needs was not checked: {e.Message}");
+            return null;
+        }
+        return BackupService.RoomRefusal(_cfg.BackupsDir, Backups.VolumeOf, dump, "the safety backup of the database", advice);
     }
 
     // ----- first run, models -----------------------------------------------------------------------------------------

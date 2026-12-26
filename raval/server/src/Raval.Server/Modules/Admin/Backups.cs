@@ -368,15 +368,15 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
     /// <paramref name="measure"/> reads it (<see cref="Volumes"/>, as the Operations page measures it) — or null; a disk whose
     /// room cannot be read is not checked.
     /// </summary>
-    internal static string? RoomRefusal(string folder, Func<string, (long Free, long Total)?> measure, long needed, string what)
+    internal static string? RoomRefusal(string folder, Func<string, (long Free, long Total)?> measure, long needed, string what, string? advice = null)
     {
         if (measure(folder) is not { } volume) return null;
         if (volume.Free - needed >= MinFreeLeft) return null;
         static string Gb(long bytes) => (Math.Max(0, bytes) / 1073741824.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
         return $"not enough room on the disk of {folder}: {what} takes about {Gb(needed)} GB and {Gb(volume.Free)} GB are free; " +
                $"Raval leaves at least {Gb(MinFreeLeft)} GB free on that disk (the database and the attachments are often on it). Nothing was written. " +
-               "Give --out on a disk with room, free some room, or give --force to pass over this estimate (the disk is still watched while it is written, " +
-               $"and the run stopped before less than {Gb(MinFreeLeft)} GB is left).";
+               (advice ?? "Give --out on a disk with room, free some room, or give --force to pass over this estimate (the disk is still watched while it is " +
+                   $"written, and the run stopped before less than {Gb(MinFreeLeft)} GB is left).");
     }
 
     /// <summary>Throws, naming the folder and what to do, when <paramref name="needed"/> bytes would leave less than

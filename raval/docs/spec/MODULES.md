@@ -1097,7 +1097,10 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   `RavalDB` (`raval.exe db-service`: PostgreSQL in a job object that ends all of it with the service, leftovers of
   the installation ended before each start, an error exit code when PostgreSQL ends so Windows' recovery actions
   restart it; virtual account `NT SERVICE\RavalDB`, ACLs on the data dir), database + app role
-  + extensions (`vector`, `pg_trgm`, `citext`, `pgcrypto`), migrations, TLS (bank PFX or a generated
+  + extensions (`vector`, `pg_trgm`, `citext`, `pgcrypto`), migrations (an upgrade's after a safety dump into the
+  backups folder's `pre-upgrade-<time>`, under the backups' room rule — refused when the estimate leaves under 2 GB,
+  watched while written, its folder taken away when it fails, its size recorded once migrated; `--no-backup` skips it),
+  TLS (bank PFX or a generated
   self-signed certificate for the host name), app service `Raval` (`sc.exe`, virtual account, delayed auto
   start, recovery restart, depends on RavalDB), firewall rule, `setup-url.txt` with the first-run link, model
   files found next to the installer copied to `<data>\models`. `raval uninstall [--purge]`, `raval status`,

@@ -64,9 +64,9 @@ internal static class Backups
     /// <summary>The watch of the room a command leaves on the disk of <paramref name="folder"/> while it writes there
     /// (<see cref="RoomWatch"/>, read as <see cref="VolumeOf"/> reads it), whatever --force says: --force passes over the
     /// estimate before a run, never over the disk itself.</summary>
-    public static RoomWatch Watch(string folder, string what) => new(folder, VolumeOf,
+    public static RoomWatch Watch(string folder, string what, string advice = "Give --out on a disk with room, or free some room.") => new(folder, VolumeOf,
         $"the free room on the disk of {folder} fell under {BackupService.MinFreeLeft >> 30} GB while {what} was written, or would have with the next " +
-        "file: it was stopped and what it wrote removed. Give --out on a disk with room, or free some room.", CancellationToken.None);
+        $"file: it was stopped and what it wrote removed. {advice}", CancellationToken.None);
 
     /// <summary>Removes a folder a failed run created (the folder alone: never one that was there before it).</summary>
     public static void Discard(string folder, InstallLog log)
