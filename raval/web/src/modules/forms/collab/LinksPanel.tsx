@@ -13,7 +13,8 @@ import { RecordPicker } from "./RecordPicker";
 /**
  * The record's links to records of any forms, grouped by kind (the other end of a link made there shows the inverse kind).
  * A record the person cannot read is «رکورد محرمانه» — the server sends nothing else about it. A link is taken away only
- * where the server says it may be (`canRemove`): never one whose other end is the record of a case about the person.
+ * where the server says it may be (`canRemove`): never one whose other end the person cannot read (every such link
+ * alike), nor one whose other end is the record of a case about them.
  */
 export function LinksPanel({ formId, recordId }: { formId: string; recordId: string }) {
   const qc = useQueryClient();

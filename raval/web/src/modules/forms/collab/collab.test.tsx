@@ -36,7 +36,7 @@ const view = (extra: Partial<RecordView["record"]> = {}): RecordView => ({
 const links = {
   canEdit: true,
   items: [
-    { id: "l1", kind: "blocked_by", label: "مسدودشده با", createdAt: "2026-11-03T08:00:00Z", createdByName: "مدیر", canRemove: true, confidential: true, record: null },
+    { id: "l1", kind: "blocked_by", label: "مسدودشده با", createdAt: "2026-11-03T08:00:00Z", createdByName: "مدیر", canRemove: false, confidential: true, record: null },
     {
       id: "l2", kind: "relates", label: "مرتبط با", createdAt: "2026-11-01T09:00:00Z", createdByName: "علی", removedAt: "2026-11-04T08:00:00Z", removedByName: "سارا",
       canRemove: false, confidential: false,
@@ -523,7 +523,8 @@ describe("links panel", () => {
     expect(page.div.textContent).toContain("مسدودشده با");
     expect(page.div.textContent).not.toContain("قرارداد پشتیبانی"); // removed links are for the stream only
     expect(button(page.div, "افزودن پیوند")).toBeTruthy();
-    expect(page.div.querySelectorAll(".anticon-disconnect")).toHaveLength(1);
+    // a link to a record the person cannot read is not theirs to take away (the server's canRemove)
+    expect(page.div.querySelectorAll(".anticon-disconnect")).toHaveLength(0);
     await page.unmount();
   }, 30_000);
 
