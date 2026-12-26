@@ -531,6 +531,63 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
     }
 
     /// <summary>
+    /// The records found are answered when reading their excerpts' values is what runs out of the group's time: the values
+    /// are read by a statement of their own (in the snapshot of the one that found the records), and only it is cut short.
+    /// Before, they were read in the statement that found the records, which the time limit cancelled whole: records whose
+    /// grids hold thousands of rows were never answered, however often searched again, though finding them takes
+    /// milliseconds.
+    /// </summary>
+    [DbFact]
+    public async Task TheRecordsFoundAreAnsweredWhenReadingTheirExcerptsRunsOutOfTime()
+    {
+        var s = await Init();
+        var form = await FormsKit.Form(s.Admin, s.Workspace, "xcp_slow", """
+            {"components":[
+              {"type":"text","key":"subject","label":"موضوع","required":true},
+              {"type":"textarea","key":"details","label":"شرح"},
+              {"type":"grid","key":"lines","label":"گردش حساب","components":[
+                {"type":"text","key":"a","label":"شرح ردیف"},
+                {"type":"number","key":"b","label":"مبلغ"}
+              ]}
+            ],"settings":{"numbering":{"prefix":"EW-","digits":4},"titleTemplate":"{{subject}}"}}
+            """);
+        var ids = new List<string>();
+        for (var i = 1; i <= SearchService.MaxLimit; i++)
+            ids.Add(Id(await FormsKit.Create(s.Admin, form, new { subject = $"صورت‌حساب {i}", details = $"صورت‌حساب فیروزه‌فام شمارهٔ {i}" })));
+        // statements of account imported into their grids: tens of thousands of short rows each, so an excerpt reads
+        // twenty thousand of them (its 100 000 characters)
+        await app.Database.Db.Exec("""
+            update forms.records set data = jsonb_set(data, '{lines}', (
+              select jsonb_agg(jsonb_build_object('a', 'ر', 'b', i % 10) order by i) from generate_series(1, 25000) i))
+            where form_id = @form
+            """, new { form });
+        var who = As(s.AdminId, "sr_admin", admin: true);
+        async Task<(JsonNode Result, TimeSpan Took)> Run(SearchLimits limits)
+        {
+            using var scope = app.Services.CreateScope();
+            var clock = Stopwatch.StartNew();
+            var result = await ActivatorUtilities.CreateInstance<SearchService>(scope.ServiceProvider, limits)
+                .Search(who, "فیروزه‌فام", SearchService.MaxLimit, CancellationToken.None);
+            return (JsonNode.Parse(result.ToJsonString())!, clock.Elapsed);
+        }
+
+        // with time, every record with its excerpt
+        var (whole, took) = await Run(new SearchLimits(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60)));
+        Assert.Equal(ids.Order(), Ids(whole, "records").Order());
+        Assert.All(ids, id => Assert.StartsWith("شرح: صورت‌حساب فیروزه‌فام", ExcerptOf(Hit(whole, "records", id)!).Text));
+        // a group's time that the records are found within, and their values are not read within (they take most of it)
+        var budget = TimeSpan.FromMilliseconds(400);
+        Assert.True(took > 2 * budget, $"the excerpts' values were read in {took.TotalMilliseconds:0} ms: too fast for this test");
+        var (cut, _) = await Run(new SearchLimits(TimeSpan.FromSeconds(60), budget));
+        var records = Group(cut, "records");
+        Assert.False(records["timedOut"]!.GetValue<bool>(), Groups(cut));
+        Assert.Equal(ids.Order(), Ids(cut, "records").Order());
+        Assert.All(ids, id => Assert.Null(Hit(cut, "records", id)!["excerpt"]));
+        // the connection the cut statement ran on is whole again
+        Assert.Equal(ids.Order(), Ids(await Search(s.Admin, "فیروزه‌فام", SearchService.MaxLimit), "records").Order());
+    }
+
+    /// <summary>
     /// A document's excerpt comes from the version the person reads: a reader of the published version sees its passage,
     /// never the newer draft's text nor a summary made of the draft, which those who read the draft see; a document of a
     /// library they may not read is neither found nor shown; a word written with a ZWNJ is marked whole when typed without it.

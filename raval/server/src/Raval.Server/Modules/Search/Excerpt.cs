@@ -143,10 +143,7 @@ public static partial class Excerpts
     /// </summary>
     public static Excerpt? Of(SearchWords words, SearchForm form, string? shown, IEnumerable<ExcerptSource> sources)
     {
-        var seen = new bool[words.Count];
-        if (!string.IsNullOrWhiteSpace(shown))
-            foreach (var hit in words.Find(Collapse(shown), form, joined: form == SearchForm.Documents))
-                foreach (var k in hit.Words) seen[k] = true;
+        var seen = Seen(words, form, shown);
         if (Array.TrueForAll(seen, x => x)) return null;
         (ExcerptSource Source, string Text, List<SearchWords.Hit> Hits, int Fresh, int All)? best = null;
         foreach (var source in sources)
@@ -161,6 +158,20 @@ public static partial class Excerpts
             if (found.Count == words.Count) break;
         }
         return best is { } x ? Cut(x.Source, x.Text, x.Hits, x.Hits.First(h => h.Words.Any(k => !seen[k]))) : null;
+    }
+
+    /// <summary>Whether what the list shows of a result holds every word of the search: it then has no excerpt
+    /// (<see cref="Of"/>), and none of its texts need be read.</summary>
+    public static bool Shows(SearchWords words, SearchForm form, string? shown) => Array.TrueForAll(Seen(words, form, shown), x => x);
+
+    /// <summary>The words of the search that <paramref name="shown"/> holds.</summary>
+    private static bool[] Seen(SearchWords words, SearchForm form, string? shown)
+    {
+        var seen = new bool[words.Count];
+        if (!string.IsNullOrWhiteSpace(shown))
+            foreach (var hit in words.Find(Collapse(shown), form, joined: form == SearchForm.Documents))
+                foreach (var k in hit.Words) seen[k] = true;
+        return seen;
     }
 
     /// <summary>The text on one line: every run of spaces and line breaks one space.</summary>
