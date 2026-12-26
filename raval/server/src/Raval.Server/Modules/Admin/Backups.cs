@@ -263,19 +263,40 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
 
     /// <summary>
     /// The size the next dump of the database is taken as. The newest dump written — a nightly or manual backup's, a full
-    /// export's, `raval backup`'s or `raval export`'s (<c>core.dump_sizes</c>, migration 0510) — scaled by how much the
-    /// tables' data has grown since it was taken (<see cref="Scaled"/>, never less than it): a size measured in the first
-    /// week of an installation whose nightly backups were then switched off is not the size of a dump two years later.
-    /// Before any (none has succeeded yet, the measures gone with a restore of a database from before them),
-    /// <see cref="FirstDump"/>. An estimate either way: the run watches its disk as it writes (<see cref="RoomWatch"/>).
+    /// export's, `raval backup`'s, `raval export`'s or the one `raval setup` takes before an upgrade (<c>core.dump_sizes</c>,
+    /// migration 0510) — scaled by how much the tables' data has grown since it was taken (<see cref="Scaled"/>, never less
+    /// than it): a size measured in the first week of an installation whose nightly backups were then switched off is not
+    /// the size of a dump two years later. Before any — an install upgraded from a version without the measures, a restore
+    /// of a database from before them — the newest good nightly or manual backup of the last
+    /// <see cref="RecentBackupDays"/> days (its dump, as its row says), and only without one <see cref="FirstDump"/>: two or
+    /// three times what pg_dump writes, it refused on a disk the backups of the nights before fitted, and a refused backup
+    /// measures nothing. An estimate either way: the run watches its disk as it writes (<see cref="RoomWatch"/>). Reads a
+    /// database of any version (<c>raval setup</c> asks before it migrates one).
     /// </summary>
     internal static async Task<long> DumpEstimate(NpgsqlConnection c, CancellationToken ct)
     {
         var now = await Tables(c, ct);
-        var last = await c.QueryFirstOrDefaultAsync<(long Dump, long Tables)>(new CommandDefinition(
-            "select dump_bytes, table_bytes from core.dump_sizes order by measured_at desc, id desc limit 1", cancellationToken: ct));
-        return last.Dump > 0 ? Scaled(last.Dump, last.Tables, now.Total) : FirstDump(now);
+        var (measures, rows) = await c.QuerySingleAsync<(bool, bool)>(new CommandDefinition(
+            "select to_regclass('core.dump_sizes') is not null, to_regclass('core.backups') is not null", cancellationToken: ct));
+        if (measures)
+        {
+            var last = await c.QueryFirstOrDefaultAsync<(long Dump, long Tables)>(new CommandDefinition(
+                "select dump_bytes, table_bytes from core.dump_sizes order by measured_at desc, id desc limit 1", cancellationToken: ct));
+            if (last.Dump > 0) return Scaled(last.Dump, last.Tables, now.Total);
+        }
+        if (rows && await c.ExecuteScalarAsync<long?>(new CommandDefinition("""
+                select size_bytes from core.backups
+                where kind in ('scheduled', 'manual') and status = 'ok' and size_bytes > 0
+                  and finished_at > now() - make_interval(days => @days)
+                order by finished_at desc, id desc limit 1
+                """, new { days = RecentBackupDays }, cancellationToken: ct)) is { } recent)
+            return recent;
+        return FirstDump(now);
     }
+
+    /// <summary>How old a backup may be to stand for the dump when none was measured (<see cref="DumpEstimate"/>): a week,
+    /// in which the tables hardly grow, while the nightly backups write one a night.</summary>
+    internal const int RecentBackupDays = 7;
 
     /// <summary>A dump of <paramref name="dump"/> bytes taken when the tables held <paramref name="then"/> bytes, as large as
     /// it would be with <paramref name="now"/>: in proportion, never smaller (nor past what the room's sums can hold).</summary>

@@ -100,8 +100,9 @@ same room rule (exit 2 and nothing written when the package would leave under 2 
 `--force`; `raval backup` has the rule too, for its dump and the attachment files it copies). The dump is taken as the
 newest one written — a backup's, an export's, `raval backup`'s or `raval export`'s, recorded with the tables' data as it
 began (`core.dump_sizes`) — scaled by how much the tables have grown since, never less: a dump of an installation's
-first week does not stand for it two years later, after its nightly backups were switched off. Before any, it is a third
-of the tables' data (the tables of embeddings whole). Since that is an estimate, the export, the backups and `raval
+first week does not stand for it two years later, after its nightly backups were switched off. Before any (an install
+upgraded from a version without the measures), the newest good nightly or manual backup of the last week stands for it;
+without one either, it is a third of the tables' data (the tables of embeddings whole). Since that is an estimate, the export, the backups and `raval
 export` without `--force` also watch the disk while they write and stop before it falls under 2 GB, taking away what
 they wrote (`RoomWatch`); a forced `raval backup` records its dump, so one run corrects an estimate that refused one.
 

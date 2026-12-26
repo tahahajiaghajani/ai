@@ -247,6 +247,61 @@ public class BackupRoomTests(TestApp app) : IClassFixture<TestApp>
     }
 
     /// <summary>
+    /// An install upgraded from a version before the measures (migration 0510) has none: its first nightly backup took the
+    /// dump as a third of the tables' data — two or three times what its backups of the nights before wrote — and was
+    /// refused on a disk they fitted; refused, it measured nothing, and so every night after. The newest good backup of the
+    /// last week now stands for the dump until one is measured; an older one, an export's package or a failed run does not.
+    /// </summary>
+    [DbFact]
+    public async Task After_an_upgrade_the_newest_backup_of_the_week_stands_for_the_dump_until_one_is_measured()
+    {
+        app.Options.Db.PgBinDir = TestDb.PgBin;
+        var ct = CancellationToken.None;
+        var db = app.Database.Db;
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var folder = backups.Folder();
+        Directory.CreateDirectory(folder);
+        Task<long> Estimate() => db.Use(c => BackupService.DumpEstimate(c, ct), ct);
+        long Lacking() => !Directory.Exists(app.Options.BlobsDir) ? 0 : Directory.EnumerateFiles(app.Options.BlobsDir, "*", SearchOption.AllDirectories)
+            .Select(f => (Length: new FileInfo(f).Length, Mirror: Path.Combine(folder, "blobs", Path.GetRelativePath(app.Options.BlobsDir, f))))
+            .Where(f => !(File.Exists(f.Mirror) && new FileInfo(f.Mirror).Length == f.Length)).Sum(f => f.Length);
+        // as an upgrade leaves it: the backups of the nights before, no measure
+        await db.Exec("update core.backups set status = 'deleted' where status = 'ok'; delete from core.dump_sizes");
+        var first = BackupService.FirstDump(await db.Use(c => BackupService.Tables(c, ct), ct));
+        var lastNight = first / 2;
+        Assert.True(lastNight > 0, $"the tables' data counts as a dump of {first} bytes");
+        await db.Exec("""
+            insert into core.backups (id, kind, status, file_name, started_at, finished_at, size_bytes) values
+              (@old, 'scheduled', 'ok', 'raval-14040101-020000.dump', now() - interval '8 days', now() - interval '8 days', @lastNight)
+            """, new { old = Uuid7.New(), lastNight });
+        // a backup older than a week says nothing of the dump now
+        Close(first, await Estimate());
+        await db.Exec("""
+            insert into core.backups (id, kind, status, file_name, started_at, finished_at, size_bytes) values
+              (@night, 'scheduled', 'ok', 'raval-14040108-020000.dump', now() - interval '1 day', now() - interval '1 day', @lastNight),
+              (@export, 'export', 'ok', 'raval-export-14040108-100000.ravbak', now() - interval '2 hours', now() - interval '2 hours', @package),
+              (@failed, 'manual', 'failed', 'raval-14040108-110000.dump', now() - interval '1 hour', now() - interval '1 hour', @package)
+            """, new { night = Uuid7.New(), export = Uuid7.New(), failed = Uuid7.New(), lastNight, package = 5 * first });
+        Assert.Equal(lastNight, await Estimate());
+        try
+        {
+            // room for last night's dump, the files the mirror lacks and the 2 GB left, not for a third of the tables' data:
+            // the nightly backup is made, and the dump it measured is what the next one counts
+            var lacking = Lacking();
+            backups.VolumeOf = _ => (BackupService.MinFreeLeft + lastNight + lacking + (first - lastNight) / 2, 100L << 30);
+            var made = await backups.Run("scheduled", null, null, ct);
+            var dump = made["size"]!.GetValue<long>();
+            Assert.Equal(dump, await db.Scalar<long>("select dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 1"));
+            Assert.True(await Estimate() >= dump);
+        }
+        finally
+        {
+            backups.VolumeOf = HealthRules.Volume;
+            await db.Exec("delete from core.dump_sizes");
+        }
+    }
+
+    /// <summary>
     /// A disk already under 2 GB when a backup or an export starts is refused by the check before the run, with its reason:
     /// what the run takes, what is free, that nothing was written, and the folder an earlier version kept in the settings.
     /// Before, the watch of the run's writes was made first, found the disk short at once, and its message took the
