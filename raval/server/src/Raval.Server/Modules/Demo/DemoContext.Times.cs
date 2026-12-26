@@ -125,8 +125,13 @@ public sealed partial class DemoContext
     /// What follows happened at <paramref name="clock"/> (Tehran, "HH:mm", within working hours) on the last working day whose
     /// hours had ended when the package was built: the working day before the build's, or the build's own day when it is
     /// built after hours. For a case still waiting whose earlier steps the process analysis measures: taken on one working
-    /// day, they lie as many hours apart whatever day and hour the package is built, and the step that waits came in that
-    /// day, within a deadline of two working days or more.
+    /// day, they lie as many hours apart whatever day and hour the package is built.
+    /// <para>The same day is taken until the end of the next working day's hours, so a step that waits since
+    /// <paramref name="clock"/> sees a build that late: its goal (80 % of its deadline unless it has its own) and its deadline
+    /// must lie more working time ahead than the rest of that day's hours and one whole working day — (15:30 − clock) and
+    /// eight hours with the demo's calendar —, or a package built in the hour before they pass would show it at hand
+    /// (<see cref="DemoTimes.Ahead"/>). Two working days (16 hours, the goal at 12.8) hold for a step that came in
+    /// after 10:42; one that waits since earlier in the morning needs three (the goal at 19.2).</para>
     /// </summary>
     public async Task OnLastWorkingDay(string clock, CancellationToken ct = default)
     {
