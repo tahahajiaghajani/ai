@@ -399,9 +399,9 @@ public sealed partial class FormStore(Db db, AccessService access, Securables se
     /// </summary>
     internal async Task<bool> Withdraw(Guid id, CancellationToken ct = default)
     {
-        var gone = await db.Exec("update forms.forms set deleted_at = now(), status = 'archived', updated_at = now() where id = @id and deleted_at is null", new { id }, ct) > 0;
-        if (gone) Changed(id);
-        return gone;
+        if (await db.Exec("update forms.forms set deleted_at = now(), status = 'archived', updated_at = now() where id = @id and deleted_at is null", new { id }, ct) == 0) return false;
+        Changed(id);
+        return true;
     }
 
     /// <summary>Forms the person may see (BrowseStructure), with their permission codes. Forms of archived workspaces are
