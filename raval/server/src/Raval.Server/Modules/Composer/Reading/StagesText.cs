@@ -121,7 +121,7 @@ internal static partial class StagesText
     /// <summary>Somebody's name between two arrows: words, taken whole.</summary>
     private const string Hands = @"(?>[\p{L}\u200c]+(?:[ ]+[\p{L}\u200c]+){0,8})";
 
-    [GeneratedRegex(@"(?<=^|\n|:[ \t]*)[ \t]*(?<c>" + Hands + @"(?:\s*(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*" + Hands + @"){2,12})[ \t]*(?=[.؛\n]|$)")] private static partial Regex Chain();
+    [GeneratedRegex(@"(?=[\p{L}\u200c])(?<=^[ \t]*|\n[ \t]*|:[ \t]*)(?<c>" + Hands + @"(?:\s*(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*" + Hands + @"){2,12})[ \t]*(?=[.؛\n]|$)")] private static partial Regex Chain();
     [GeneratedRegex(@"\s*(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*")] private static partial Regex Forward();
 
     /// <summary>«مرحله ۱: … . مرحله ۲: …» in one paragraph: each on its line.</summary>
@@ -234,7 +234,7 @@ internal static partial class StagesText
         });
     }
 
-    [GeneratedRegex(@"(?<=^|\n|[.؛;]\s*)(?<b>[ \t]*(?:[-–—•▪●*]|\(?[0-9۰-۹]{1,2}[ \t]*[.)\-–])?[ \t]*)(?<w>\p{L}[\p{L}\u200c ]{2,40}?)[ \t]*[:：][ \t]*(?<p>\p{L}[\p{L}\u200c ٔ]{2,60}?)[ \t]*(?<r>\([^()\n]{2,120}\))?[ \t]*(?=[.؛;\n]|$)")] private static partial Regex Whose();
+    [GeneratedRegex(@"(?<=^|[\n.؛;])(?<b>(?:[ \t]*(?:[-–—•▪●*]|\(?[0-9۰-۹]{1,2}[ \t]*[.)\-–]))?[ \t]*)(?<w>\p{L}[\p{L}\u200c ]{2,40}?)[ \t]*[:：][ \t]*(?<p>\p{L}[\p{L}\u200c ٔ]{2,60}?)[ \t]*(?<r>\([^()\n]{2,120}\))?[ \t]*(?=[.؛;\n]|$)")] private static partial Regex Whose();
 
     /// <summary>The words are somebody's name, whole.</summary>
     internal static bool Whole(string words, IReadOnlyList<(string Kind, string Name)> names) => Named(words, names) is not null;

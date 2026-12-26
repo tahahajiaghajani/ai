@@ -74,7 +74,7 @@ internal static partial class FormsText
     [GeneratedRegex(@"^\s*(?:[،,]\s*)?(?:که|و)\s+(?<f>\S[^.\n]{2,600}?)\s+(?:(?:را|رو)\s+)?(?:باید\s+)?(?:در|توی?|داخل)\s+(?:آن|اون)\s+(?:باید\s+)?" + Stands + @"(?<t>[\s\S]*)$")] private static partial Regex Therein();
     [GeneratedRegex(@"^\s*(?:[،,]\s*)?(?:که\s+)?(?:باید\s+)?" + Heads + @"?(?<f>\S[\s\S]{2,600}?)\s+(?:(?:را|رو)\s+)?(?:دارن?د|داشته\s+باشن?د|داره|دارا\s+(?:است|باشد))(?<t>[\s\S]*)$")] private static partial Regex Having();
     /// <summary>«در این فرم | نام تجهیز، تعداد و فوریت باشد».</summary>
-    [GeneratedRegex(@"^\s*(?:[،,]\s*)?(?:باید\s+)?" + Heads + @"?(?<f>\S[\s\S]{2,600}?)\s+(?:(?:را|رو)\s+)?(?:باید\s+)?" + Stands + @"(?<t>[\s\S]*)$")] private static partial Regex Standing();
+    [GeneratedRegex(@"^\s*(?:[،,]\s*)?(?:باید\s+)?" + Heads + @"?(?<f>\S[\s\S]{2,600}?)(?<!\s)\s+(?:(?:را|رو)\s+)?(?:باید\s+)?" + Stands + @"(?<t>[\s\S]*)$")] private static partial Regex Standing();
     [GeneratedRegex(@"^\s*(?:این|دارای\s+این)?\s*(?:فیلد|مورد|موارد|اطلاعات)(?:[\s\u200c]?ها)?(?:ی?\s+زیر)?\s*(?:(?:را|رو)\s+)?(?:دارد|داشته\s+باشد|داره|لازم\s+(?:دارد|است)|می[\s\u200c]?خواهد|باشد|باشه|هست|است|بیاید|وجود\s+(?:دارد|داشته\s+باشد)|(?:وارد|ثبت|پرسیده|نوشته|پر|تکمیل)\s+(?:می[\s\u200c]?شود|شود|بشود|می[\s\u200c]?شه|بشه))\s*[:：]\s*(?<f>[\s\S]+)$")] private static partial Regex These();
 
     /// <summary>«فیلدهای فرم ارزیابی: …»، «در فرم ارزیابی، … ثبت می‌شود»، «این فرم …»: what a form holds, said by itself.</summary>
