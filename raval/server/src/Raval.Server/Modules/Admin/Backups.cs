@@ -342,14 +342,15 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
 
     /// <summary>Removes dumps and full exports (<see cref="ExportService"/>) older than KeepDays; the newest successful dump
     /// and the newest export always stay (each kind its own: an export never pushes out the last dump, nor a dump the
-    /// last export) — the newest other than <paramref name="current"/>, the run that prunes: until another run succeeds,
-    /// the last earlier good one stays beside the one just written. Then the partial files crashes left go
-    /// (<see cref="SweepStrays"/>).</summary>
+    /// last export). Of dumps, the newest other than <paramref name="current"/>, the backup that prunes: until another
+    /// backup succeeds, the last earlier good dump stays beside the one just written. Not of exports: a package holds the
+    /// whole database and every attachment, so an export past its days goes once a newer one is made — two of them would
+    /// leave the next export no room. Then the partial files crashes left go (<see cref="SweepStrays"/>).</summary>
     internal async Task<int> Prune(BackupSettings s, string folder, CancellationToken ct, Guid? current = null)
     {
         if (s.KeepDays <= 0) return 0;
         var newest = (await db.Query<Guid>("""
-            select distinct on (kind = 'export') id from core.backups where status = 'ok' and id is distinct from @current
+            select distinct on (kind = 'export') id from core.backups where status = 'ok' and (kind = 'export' or id is distinct from @current)
             order by kind = 'export', started_at desc, id desc
             """, new { current }, ct)).ToArray();
         var old = (await db.Query<(Guid Id, string? FileName)>("""

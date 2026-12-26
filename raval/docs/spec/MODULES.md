@@ -1034,7 +1034,9 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   a space, a tab, a new line or a backslash escaped — read back), for the health page, the metrics and the alerts too; a run that
   fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package —; once a
   run's file is made and its row says so, what follows never fails it (`BackupService.Housekeep`: retention, which keeps
-  the last earlier good dump and export beside the run's own however old, and the sweep, which removes the partial files
+  the last earlier good dump beside a backup's own however old, and of exports the newest only — the one before goes
+  with a new export once past its days: a package holds the whole database and every attachment, and two of them would
+  leave the next export no room —, and the sweep, which removes the partial files
   the server writes — in the folder itself by the names it writes them under (`BackupService.Stray`: a dump's and an
   export's `.partial` and an export's dump beside its package, never another program's or an administrator's `*.partial`
   there), and in `blobs/**` — that a crash left a day ago or more, follows no link or

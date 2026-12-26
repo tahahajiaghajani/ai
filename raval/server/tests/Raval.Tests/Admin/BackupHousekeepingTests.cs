@@ -148,5 +148,60 @@ public class BackupHousekeepingTests(TestApp app) : IClassFixture<TestApp>
         }
     }
 
+    /// <summary>
+    /// A package holds the whole database and every attachment: the export made keeps no earlier one beside it past its
+    /// days — before, the previous export stayed however old, two full packages on the backups disk until the next export,
+    /// whose room rule then found no room beside both, month after month. A backup still keeps the last earlier good dump
+    /// beside its own (a dump is small next to a package).
+    /// </summary>
+    [DbFact]
+    public async Task An_export_past_its_days_goes_once_a_newer_one_is_made_and_a_backup_keeps_the_last_earlier_dump()
+    {
+        var ct = CancellationToken.None;
+        var db = app.Database.Db;
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var folder = backups.Folder();
+        Directory.CreateDirectory(folder);
+        var s = new BackupSettings { Enabled = false, KeepDays = 14 };
+        await db.Exec("update core.backups set status = 'deleted' where status = 'ok'");
+        async Task<(Guid Id, string File)> Made(string kind, string name, int daysAgo)
+        {
+            var id = Uuid7.New();
+            var file = Path.Combine(folder, name);
+            File.WriteAllText(file, kind);
+            await db.Exec("""
+                insert into core.backups (id, kind, status, file_name, started_at, finished_at, size_bytes)
+                values (@id, @kind, 'ok', @name, now() - make_interval(days => @daysAgo), now() - make_interval(days => @daysAgo), 6)
+                """, new { id, kind, name, daysAgo });
+            return (id, file);
+        }
+        var lastMonth = await Made("export", "raval-export-14040801-020000.ravbak", 30);
+        var thisMonth = await Made("export", "raval-export-14040901-020000.ravbak", 0);
+        try
+        {
+            // the new export's housekeeping: last month's package goes
+            await backups.Housekeep(s, folder, thisMonth.Id, ct);
+            Assert.Equal("deleted", await Status(lastMonth.Id));
+            Assert.False(File.Exists(lastMonth.File));
+            Assert.Equal("ok", await Status(thisMonth.Id));
+            Assert.True(File.Exists(thisMonth.File));
+
+            // a backup's housekeeping keeps the last earlier good dump beside its own, however old
+            var earlier = await Made("scheduled", "raval-14040801-020000.dump", 30);
+            var tonight = await Made("scheduled", "raval-14040901-020000.dump", 0);
+            await backups.Housekeep(s, folder, tonight.Id, ct);
+            Assert.Equal("ok", await Status(earlier.Id));
+            Assert.True(File.Exists(earlier.File));
+            // and the newest export with it
+            Assert.Equal("ok", await Status(thisMonth.Id));
+            foreach (var f in new[] { earlier.File, tonight.File }) File.Delete(f);
+        }
+        finally
+        {
+            foreach (var f in new[] { lastMonth.File, thisMonth.File }) if (File.Exists(f)) File.Delete(f);
+            await db.Exec("update core.backups set status = 'deleted' where status = 'ok' and size_bytes = 6");
+        }
+    }
+
     private async Task<string?> Status(Guid id) => await app.Database.Db.Scalar<string>("select status from core.backups where id = @id", new { id });
 }

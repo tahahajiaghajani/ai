@@ -91,7 +91,9 @@ Rights:
 
 - export and download need ManageBackups **and** being a system administrator (`Administrators.Is`), because the
   file holds every record;
-- the existing pruning keeps the newest export and removes older ones by `KeepDays`.
+- the existing pruning keeps the newest export and removes older ones by `KeepDays`: the export before a new one goes
+  with it once past its days (a backup keeps the last earlier good dump beside its own, but a package holds everything,
+  and two of them would leave the next export no room).
 
 `raval export [--out FILE] [--force] [--data-dir DIR] [--pg-bin DIR]` does the same from the command line, with the
 same room rule (exit 2 and nothing written when the package would leave under 2 GB free on its folder's disk, unless

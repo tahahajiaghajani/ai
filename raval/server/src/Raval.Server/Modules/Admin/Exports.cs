@@ -40,7 +40,8 @@ internal static class PackageRights
 /// written by the job <c>admin.export</c> into the backups folder as <c>raval-export-&lt;jalali&gt;-&lt;time&gt;.ravbak</c>
 /// with a row of kind <c>export</c> in <c>core.backups</c>; the person who asked is told when it is ready and downloads it
 /// from its row (<c>GET /api/admin/backups/{id}/download</c>, audited <c>backup.downloaded</c>). Old exports go as old
-/// dumps do (<see cref="BackupService.Prune"/>), the newest always stays.
+/// dumps do (<see cref="BackupService.Prune"/>), the newest always stays — the one before it goes with it once past its
+/// days.
 /// </summary>
 public sealed partial class ExportService(Db db, RavalOptions options, SettingsService settings, AuditService audit, BackupService backups,
     IServiceScopeFactory scopes, ILogger<ExportService> log)
