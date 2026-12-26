@@ -9,6 +9,7 @@ using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Http;
 using Raval.Core.Persian;
+using Raval.Core.Resources;
 using Raval.Core.Storage;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Validation;
@@ -24,13 +25,14 @@ public sealed record ExtractInput(Guid? BlobId, string? Text);
 /// <item>generate a form from a Persian description — read by rules first: a description that lists its fields needs no model;
 /// for the rest the model answers a JSON schema-constrained outline, completed by what the description lists. The fields are
 /// made with what the organisation already has (<see cref="IFormDrafts"/>: a field it knows is that field, a list it has is
-/// pointed to, a form like it is named), its keys, types, options and validators suggested from the names otherwise;</item>
+/// pointed to, a form like it is named), its keys, types, options and validators suggested from the names otherwise. The reading and the
+/// making take a place in the server's line of drafts (<see cref="DraftLine"/>); the model is waited for without one;</item>
 /// <item>fill a form from a document — rules find Iranian identifiers, e-mails and dates; the model (when available)
 /// reads the text for the other fields. Fields marked sensitive are never described to the model, and identifiers of
 /// sensitive types are removed from the text it gets.</item>
 /// </list>
 /// </summary>
-public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, AuditService audit, BlobStore blobs, FormStore forms, IFormDrafts drafts)
+public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, AuditService audit, BlobStore blobs, FormStore forms, IFormDrafts drafts, DraftLine line)
 {
     // ================================================================== generate
 
@@ -100,6 +102,7 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
         if (description.Length > 4000) throw ApiException.Validation(new Dictionary<string, string[]> { ["description"] = ["توصیف حداکثر ۴۰۰۰ نویسه است."] });
 
         var warnings = new List<string>();
+        using var turn = await line.Enter(who, ct);
         var draft = await drafts.Open(who, ws.Id, description, ct);
         // «فرم … شامل نام، کد ملی و مبلغ»: everything is said, a model could only guess at more
         var outline = draft.Said is { Whole: true } said ? said : null;
@@ -108,8 +111,8 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
         {
             try
             {
-                var json = await ai.ChatJson([ChatMessage.System(GenPrompt), ChatMessage.User(draft.Hints.Length == 0 ? description : $"{description}\n\n{HintsTitle}\n{draft.Hints}")], GenSchema(),
-                    new AiCaller(who.Id, "forms.generate", AiPriority.Interactive), maxTokens: 3000, ct: ct);
+                var json = await turn.Outside(() => ai.ChatJson([ChatMessage.System(GenPrompt), ChatMessage.User(draft.Hints.Length == 0 ? description : $"{description}\n\n{HintsTitle}\n{draft.Hints}")], GenSchema(),
+                    new AiCaller(who.Id, "forms.generate", AiPriority.Interactive), maxTokens: 3000, ct: ct), ct);
                 if (json is JsonObject o && Outline(o) is { } proposed)
                 {
                     (outline, var added) = draft.Complete(proposed);

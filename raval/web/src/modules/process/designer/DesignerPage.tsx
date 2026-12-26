@@ -266,24 +266,38 @@ function DraftNotes({ draft, self, onClose }: { draft: ProcessDraft; self: strin
 }
 
 /** «ساخت پیش‌نویس از شرح فارسی»: the result opens in the designer and is never published automatically. The draft is of the process being
- * designed (`processId`: the server asks for the right to design it, and does not name it as one like itself), else of one made in the workspace. */
+ * designed (`processId`: the server asks for the right to design it, and does not name it as one like itself), else of one made in the workspace.
+ * «انصراف» while it is made cancels the request (so the window has no confirmLoading, which would ignore it): the server stops and waits no
+ * more for a model, and no draft replaces the diagram later. */
 export function AiDraftModal({ open, workspaceId, processId, onClose, onDraft }: { open: boolean; workspaceId?: string; processId?: string; onClose: () => void; onDraft: (draft: ProcessDraft) => void }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const asking = useRef<AbortController | null>(null);
+  useEffect(() => () => asking.current?.abort(), []);
+  const stop = () => {
+    asking.current?.abort();
+    asking.current = null;
+  };
   const generate = async () => {
+    stop();
+    const ask = new AbortController();
+    asking.current = ask;
     setBusy(true);
     try {
-      onDraft(await api.post<ProcessDraft>("/processes/ai/generate", { description: text, workspaceId, processId }));
+      const draft = await api.post<ProcessDraft>("/processes/ai/generate", { description: text, workspaceId, processId }, undefined, ask.signal);
+      if (ask.signal.aborted) return;
+      onDraft(draft);
       setText("");
     } catch (e) {
-      message.error(errorMessage(e));
+      if (!ask.signal.aborted) message.error(errorMessage(e));
     } finally {
+      if (asking.current === ask) asking.current = null;
       setBusy(false);
     }
   };
   return (
-    <Modal title="ساخت پیش‌نویس فرایند از شرح فارسی" open={open} onCancel={onClose} onOk={generate} okText="ساخت پیش‌نویس" cancelText="انصراف"
-      confirmLoading={busy} okButtonProps={{ disabled: text.trim().length < 10 }} destroyOnHidden width={640}>
+    <Modal title="ساخت پیش‌نویس فرایند از شرح فارسی" open={open} onCancel={() => { stop(); onClose(); }} onOk={generate} okText="ساخت پیش‌نویس" cancelText="انصراف"
+      okButtonProps={{ disabled: text.trim().length < 10, loading: busy }} destroyOnHidden width={640}>
       <Alert type="info" showIcon style={{ marginBottom: 12 }}
         title="پیش‌نویس جای نمودار فعلی را در طراح می‌گیرد؛ تا «ذخیره» نزنید چیزی ذخیره نمی‌شود و هرگز خودکار منتشر نمی‌شود." />
       <Input.TextArea rows={8} value={text} onChange={(e) => setText(e.target.value)}

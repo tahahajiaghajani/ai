@@ -65,6 +65,31 @@ describe("a draft from a description", () => {
     expect(page.div.querySelector('a[href="/processes/p7"]')!.textContent).toBe("مرخصی ساعتی");
     expect(page.div.querySelector('a[href="/processes/p1"]')).toBeNull();
   });
+
+  it("«انصراف» while it is made cancels the request, and the diagram stays as it was", async () => {
+    let asked: AbortSignal | undefined;
+    fakeApi({
+      "GET /processes/p1": () => process(START_END),
+      "GET /processes/reference": () => reference,
+      // (a model takes its time: the answer comes only if the request is not cancelled)
+      "POST /processes/ai/generate": (_body, _query, signal) => new Promise((_, reject) => {
+        asked = signal;
+        signal?.addEventListener("abort", () => reject(new DOMException("cancelled", "AbortError")));
+      }),
+    });
+    await renderRoutes(routes, "/processes/p1/design?ai=1");
+    await waitFor(() => document.querySelector("textarea") !== null, "the description");
+    await act(async () => typeInto(document.querySelector("textarea")!, "کارمند درخواست می‌دهد و آقای محمدی تأیید می‌کند."));
+    await click(button(document.body, "ساخت پیش‌نویس"));
+    await waitFor(() => asked !== undefined, "the draft to be asked for");
+    expect(asked!.aborted).toBe(false);
+    await click(button(document.body, "انصراف"));
+    await waitFor(() => asked!.aborted, "the request to be cancelled");
+    // (what the page does once the request has failed)
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    expect(canvas.loaded).toEqual([START_END]);
+    expect(document.querySelector(".ant-message-error")).toBeNull();
+  });
 });
 
 describe("lint markers", () => {

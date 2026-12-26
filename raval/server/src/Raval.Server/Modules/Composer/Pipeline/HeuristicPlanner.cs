@@ -29,7 +29,9 @@ public static partial class HeuristicPlanner
     [GeneratedRegex(@"^\s*(?:و\s+)?(?:اگر|در\s+صورتی\s*که|درصورتی[\u200c ]?که|چنانچه|هرگاه|در\s+صورت|در\s+غیر\s+این\s+صورت)(?=\s|$)")]
     private static partial Regex ConditionLead();
 
-    [GeneratedRegex(@"(?:^|\s)(?:اگر|در\s+صورتی\s*که|درصورتی[\u200c ]?که|چنانچه|هرگاه)\s+(?<field>[^،,]+?)\s+(?<op>بیش\s+از|بیشتر\s+از|بالاتر\s+از|بالای|فراتر\s+از|کم[\u200c ]?تر\s+از|پایین[\u200c ]?تر\s+از|زیر|حداقل|دست[\u200c ]?کم|حداکثر|برابر\s+با|برابر|مساوی\s+با|مساوی)\s+(?<value>[0-9۰-۹][0-9۰-۹٬,\.]*(?:\s*(?:هزار|میلیون|میلیارد))*(?:\s*(?:ریال|تومان|روز|ماه|سال|درصد))?)(?:\s+(?:بود|باشد|شد|است|بشود|گردد|باشند))?")]
+    // (the field is words — up to twelve — between runs of space, so a run is read once: a field of any letters, spaces
+    // included, had the text tried every way of cutting a run of spaces in three, minutes for one long run after «اگر»)
+    [GeneratedRegex(@"(?:^|\s)(?:اگر|در\s+صورتی\s*که|درصورتی[\u200c ]?که|چنانچه|هرگاه)\s+(?<field>[^\s،,]+(?:\s+[^\s،,]+){0,11}?)\s+(?<op>بیش\s+از|بیشتر\s+از|بالاتر\s+از|بالای|فراتر\s+از|کم[\u200c ]?تر\s+از|پایین[\u200c ]?تر\s+از|زیر|حداقل|دست[\u200c ]?کم|حداکثر|برابر\s+با|برابر|مساوی\s+با|مساوی)\s+(?<value>[0-9۰-۹][0-9۰-۹٬,\.]*(?:\s*(?:هزار|میلیون|میلیارد))*(?:\s*(?:ریال|تومان|روز|ماه|سال|درصد))?)(?:\s+(?:بود|باشد|شد|است|بشود|گردد|باشند))?")]
     private static partial Regex AmountCondition();
 
     [GeneratedRegex(@"^\s*(?:و\s+)?(?:در\s+صورت\s+(?:تأیید|تایید|موافقت)|اگر\s+(?:تأیید|تایید|موافقت)\s+(?:شد|کرد|کند|شود))(?=\s|$|،|,)")]
@@ -61,7 +63,7 @@ public static partial class HeuristicPlanner
 
     /// <summary>The steps (and a name) from the description and the person's later instructions, which are read as more
     /// sentences.</summary>
-    public static ComposerPlan Plan(string description, IReadOnlyList<string> instructions, CatalogSnapshot? catalog, string? name)
+    public static ComposerPlan Plan(string description, IReadOnlyList<string> instructions, CatalogSnapshot? catalog, string? name, CancellationToken ct = default)
     {
         var (title, body) = Title(description);
         var text = string.Join("\n", new[] { body }.Concat(instructions));
@@ -72,6 +74,7 @@ public static partial class HeuristicPlanner
         PlanStep? lastApproval = null;
         for (var i = 0; i < parts.Count; i++)
         {
+            ct.ThrowIfCancellationRequested();
             var part = parts[i];
             PlanCondition? onlyIf = null;
             var rest = part;
