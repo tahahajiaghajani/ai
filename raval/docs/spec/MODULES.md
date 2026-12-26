@@ -1076,7 +1076,7 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   in Prometheus text (`/api/admin/metrics`), anonymous probes `/api/health` (database round trip) and
   `/api/health/ready`, backpressure (`Backlog`: work a person asks for is refused with 429 `queue_full` past the
   person's or the lane's backlog cap, automation runs wait in line; `HeavyWork`: server-wide lines for file
-  imports/exports and report runs, 429 `busy`).
+  imports/exports, report runs and drafts made from a description, 429 `busy`).
 - **Web (admin, group «مدیریت»):** users, groups, org chart, roles, skills and capacity («مهارت‌ها و ظرفیت»), permission levels editor (catalogue),
   system root permissions (global levels) via PermissionsPanel on the system securable
   (`00000000-0000-0000-0000-000000000001`), security policy, directory, notifications, calendar & holidays,

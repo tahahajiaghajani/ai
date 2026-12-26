@@ -570,7 +570,11 @@ texts in the shape of `scenarios`).
 
 The composer makes a whole process. Two smaller agents make one half of it for a designer who already has the other: «ساخت از توصیف» of a form
 (`POST /api/forms/ai/generate`, the form designer's drawer and the new-form window) and «ساخت پیش‌نویس از شرح فارسی» of a process
-(`POST /api/processes/ai/generate`, the process designer). Neither saves anything. Both know what the organisation has through
+(`POST /api/processes/ai/generate`, the process designer). Neither saves anything. Each is for whoever may design what it drafts — a form:
+ManageLists on the workspace; a process: DesignProcess on the process being designed (`processId`, which is then not named as one like itself) or on
+the workspace it is to be made in (`workspaceId`) —, is audited without the words (`forms.ai_generate`, `process.ai_generate`: the length, what
+answered), and waits in the server's line of drafts (`HeavyWork.Drafts`, sized by the hardware, 429 `busy` past it): the rules read the whole text on a
+processor, for seconds when it is long, and a model may be asked. Both know what the organisation has through
 `Core/Ai/Drafts.cs` (`IFormDrafts`, `IProcessDrafts`), which `Modules/Composer/Drafts` implements over the same catalog, directory, rules and
 compiler as the composer — so a field, a list, a form or a process is used or named, not made twice, and everything is trimmed for the person asking.
 An API token may ask (these endpoints change nothing) but finds nobody, no group and no unit by name, and its prompt names none of them nor who holds a

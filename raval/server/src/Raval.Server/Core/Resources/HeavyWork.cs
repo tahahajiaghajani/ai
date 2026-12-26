@@ -14,6 +14,9 @@ namespace Raval.Core.Resources;
 /// <item><see cref="Reports"/>: report and dashboard runs and ad-hoc queries, the pages people look at. Up to a third of the
 /// database pool at once, so the rest of the application always has connections; many may wait (a morning's dashboards
 /// open a moment later rather than fail).</item>
+/// <item><see cref="Drafts"/>: a form or a process drafted from a Persian description (the agents of docs/spec/COMPOSER.md §9): the rules
+/// read the whole text on one processor, for seconds when it is long, and a model may be asked. As many at once as files, four
+/// times as many waiting.</item>
 /// </list>
 /// Waiting requests go oldest first and leave the line when their caller goes away; past the line they are refused with
 /// 429, a Persian title and Retry-After (<see cref="Refusal"/>).
@@ -22,6 +25,7 @@ public static class HeavyWork
 {
     public const string Files = "heavy";
     public const string Reports = "reports";
+    public const string Drafts = "drafts";
 
     /// <summary>The wait a refused request is told (the work in the line ahead of it takes about this long).</summary>
     public const int RetryAfterSeconds = 30;
@@ -40,11 +44,21 @@ public static class HeavyWork
         QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
     };
 
+    public static ConcurrencyLimiterOptions DraftsLine(HardwareProfile profile) => new()
+    {
+        PermitLimit = profile.HeavyRequests,
+        QueueLimit = profile.HeavyRequests * 4,
+        QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+    };
+
     /// <summary>Whether a policy is one of these lines.</summary>
-    public static bool IsLine(string? policy) => policy is Files or Reports;
+    public static bool IsLine(string? policy) => policy is Files or Reports or Drafts;
 
     /// <summary>The title of a refusal of a request of the line.</summary>
-    public static string Refusal(string policy, int retryAfterSeconds) => policy == Reports
-        ? $"گزارش‌های زیادی هم‌زمان در حال اجراست؛ {Backlog.Wait(retryAfterSeconds)} دوباره تلاش کنید."
-        : $"سرور هم‌اکنون سرگرم چند کار سنگین دیگر (ساخت یا خواندن فایل) است؛ {Backlog.Wait(retryAfterSeconds)} دوباره تلاش کنید.";
+    public static string Refusal(string policy, int retryAfterSeconds) => policy switch
+    {
+        Reports => $"گزارش‌های زیادی هم‌زمان در حال اجراست؛ {Backlog.Wait(retryAfterSeconds)} دوباره تلاش کنید.",
+        Drafts => $"سرور هم‌اکنون چند پیش‌نویس دیگر را از شرح فارسی می‌سازد؛ {Backlog.Wait(retryAfterSeconds)} دوباره تلاش کنید.",
+        _ => $"سرور هم‌اکنون سرگرم چند کار سنگین دیگر (ساخت یا خواندن فایل) است؛ {Backlog.Wait(retryAfterSeconds)} دوباره تلاش کنید.",
+    };
 }

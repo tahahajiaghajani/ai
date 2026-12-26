@@ -119,6 +119,7 @@ public static class ServerHost
             // server-wide lines for requests that hold the CPU and the database for long (HeavyWork), sized by the profile
             o.AddPolicy(HeavyWork.Files, _ => RateLimitPartition.GetConcurrencyLimiter(HeavyWork.Files, _ => HeavyWork.FilesLine(profile)));
             o.AddPolicy(HeavyWork.Reports, _ => RateLimitPartition.GetConcurrencyLimiter(HeavyWork.Reports, _ => HeavyWork.ReportsLine(profile)));
+            o.AddPolicy(HeavyWork.Drafts, _ => RateLimitPartition.GetConcurrencyLimiter(HeavyWork.Drafts, _ => HeavyWork.DraftsLine(profile)));
             // per person: generous bursts, protects the server from runaway scripts (the live hub's requests too: each
             // connection that opens is checked against the database)
             o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>

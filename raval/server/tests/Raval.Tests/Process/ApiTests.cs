@@ -363,20 +363,20 @@ public class ApiTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
               """
             : "پرونده در مرحلهٔ بررسی است.";
         // a description the rules are not sure of goes to the model …
-        var gen = await c.PostJson("/api/processes/ai/generate", new { description = "تسهیلات از دست مدیر مستقیم متقاضی رد می‌شود و هرچه او گفت همان است." });
+        var gen = await c.PostJson("/api/processes/ai/generate", new { description = "تسهیلات از دست مدیر مستقیم متقاضی رد می‌شود و هرچه او گفت همان است.", workspaceId = Seeder.DefaultWorkspaceId });
         Assert.Contains("bpmn:userTask", gen["xml"]!.GetValue<string>());
         Assert.DoesNotContain(gen["issues"]!.AsArray(), i => i!["severity"]!.GetValue<string>() == "error");
         // the prompt never carries data beyond the description
         Assert.Contains(app.Ai.Requests, r => r.JsonSchema is not null);
         // … and one they read whole does not
         app.Ai.Requests.Clear();
-        var read = await c.PostJson("/api/processes/ai/generate", new { description = "کارمند درخواست تسهیلات را با مبلغ ثبت می‌کند. مدیر مستقیم او تأیید یا رد می‌کند." });
+        var read = await c.PostJson("/api/processes/ai/generate", new { description = "کارمند درخواست تسهیلات را با مبلغ ثبت می‌کند. مدیر مستقیم او تأیید یا رد می‌کند.", workspaceId = Seeder.DefaultWorkspaceId });
         Assert.False(read["ai"]!.GetValue<bool>());
         Assert.Contains("initiatorManager", read["xml"]!.GetValue<string>());
         Assert.DoesNotContain(app.Ai.Requests, r => r.JsonSchema is not null);
 
         app.Ai.Available = false;
-        var fallback = await c.PostJson("/api/processes/ai/generate", new { description = "ابتدا کارشناس شعبه بررسی می‌کند. سپس مدیر تأیید می‌کند. در نهایت بایگانی می‌شود." });
+        var fallback = await c.PostJson("/api/processes/ai/generate", new { description = "ابتدا کارشناس شعبه بررسی می‌کند. سپس مدیر تأیید می‌کند. در نهایت بایگانی می‌شود.", workspaceId = Seeder.DefaultWorkspaceId });
         Assert.False(fallback["ai"]!.GetValue<bool>());
         Assert.NotEmpty(fallback["notes"]!.AsArray());
         Assert.Contains("bpmn:userTask", fallback["xml"]!.GetValue<string>());

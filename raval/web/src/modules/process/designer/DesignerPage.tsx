@@ -227,7 +227,7 @@ export function DesignerPage() {
         </Typography.Paragraph>
         <Input.TextArea rows={3} placeholder="شرح تغییرات این نسخه" value={note} onChange={(e) => setNote(e.target.value)} />
       </Modal>
-      <AiDraftModal open={aiOpen} workspaceId={p.workspaceId} onClose={() => setAiOpen(false)}
+      <AiDraftModal open={aiOpen} workspaceId={p.workspaceId} processId={p.id} onClose={() => setAiOpen(false)}
         onDraft={(d) => { setXml(d.xml); setDirty(true); setIssues(d.issues); setDrafted(d); setAiOpen(false); }} />
       {perm && <PermissionsPanel securableId={p.securableId} open onClose={() => setPerm(false)} title={`دسترسی‌های «${p.name}»`} rowFields={INSTANCE_ROW_FIELDS} />}
     </div>
@@ -265,14 +265,15 @@ function DraftNotes({ draft, self, onClose }: { draft: ProcessDraft; self: strin
   );
 }
 
-/** «ساخت پیش‌نویس از شرح فارسی»: the result opens in the designer and is never published automatically. */
-export function AiDraftModal({ open, workspaceId, onClose, onDraft }: { open: boolean; workspaceId?: string; onClose: () => void; onDraft: (draft: ProcessDraft) => void }) {
+/** «ساخت پیش‌نویس از شرح فارسی»: the result opens in the designer and is never published automatically. The draft is of the process being
+ * designed (`processId`: the server asks for the right to design it, and does not name it as one like itself), else of one made in the workspace. */
+export function AiDraftModal({ open, workspaceId, processId, onClose, onDraft }: { open: boolean; workspaceId?: string; processId?: string; onClose: () => void; onDraft: (draft: ProcessDraft) => void }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const generate = async () => {
     setBusy(true);
     try {
-      onDraft(await api.post<ProcessDraft>("/processes/ai/generate", { description: text, workspaceId }));
+      onDraft(await api.post<ProcessDraft>("/processes/ai/generate", { description: text, workspaceId, processId }));
       setText("");
     } catch (e) {
       message.error(errorMessage(e));

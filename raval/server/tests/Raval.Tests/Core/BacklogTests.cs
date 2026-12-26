@@ -311,6 +311,9 @@ public class BacklogTests(TestApp app) : IClassFixture<TestApp>
             ("POST", "/api/reports/query"), ("POST", "/api/reports/nl"), ("POST", "/api/reports/{id:guid}/run"), ("POST", "/api/dashboards/{id:guid}/run"),
         })
             Assert.True(Line(method, route) == HeavyWork.Reports, $"{method} {route} is not in the line of report runs");
+        // a draft made from a description: the whole text read by rules on a processor, maybe a model asked (docs/spec/COMPOSER.md §9)
+        foreach (var route in new[] { "/api/forms/ai/generate", "/api/processes/ai/generate" })
+            Assert.True(Line("POST", route) == HeavyWork.Drafts, $"POST {route} is not in the line of drafts");
         // a plain read stays out of both
         Assert.Null(Line("GET", "/api/forms/{id:guid}/import/template"));
 
@@ -320,6 +323,10 @@ public class BacklogTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal((2, 8), (HeavyWork.FilesLine(laptop).PermitLimit, HeavyWork.FilesLine(laptop).QueueLimit));
         Assert.Equal((6, 24), (HeavyWork.FilesLine(large).PermitLimit, HeavyWork.FilesLine(large).QueueLimit));
         Assert.Equal(laptop.DbPoolSize / 3, HeavyWork.ReportsLine(laptop).PermitLimit);
+        Assert.Equal((2, 8), (HeavyWork.DraftsLine(laptop).PermitLimit, HeavyWork.DraftsLine(laptop).QueueLimit));
+        Assert.Equal((6, 24), (HeavyWork.DraftsLine(large).PermitLimit, HeavyWork.DraftsLine(large).QueueLimit));
+        Assert.True(HeavyWork.IsLine(HeavyWork.Drafts));
+        Assert.Contains("پیش‌نویس", HeavyWork.Refusal(HeavyWork.Drafts, 30));
         Assert.Contains("کار سنگین", HeavyWork.Refusal(HeavyWork.Files, 30));
         Assert.Contains("۳۰ ثانیهٔ دیگر", HeavyWork.Refusal(HeavyWork.Reports, 30));
         Assert.Equal("۴ دقیقهٔ دیگر", Backlog.Wait(200));
