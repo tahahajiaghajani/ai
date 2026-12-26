@@ -290,6 +290,20 @@ internal sealed partial class CompileRun
             return new(text, null);
         }
 
+        // «مبلغ درخواستی بیشتر از سقف مجاز»: with other information of the case (a model names it without the brackets)
+        if ((c.Against ?? (FieldTypes.Numeric.Contains(f.Type) && value.Length > 0 && !value.Any(char.IsDigit) && !PersianAmount.TryParse(value, out _) ? _forms.SelectMany(x => x.Fields).FirstOrDefault(x => x != f && x.Aliases.Any(a => ComposerText.Norm(a) == ComposerText.Norm(value)))?.Label : null)) is { Length: > 0 } other)
+        {
+            if (ConditionField(other, what, reference) is not { } g) return new(text, null);
+            if (op is not (ConditionOps.Gt or ConditionOps.Gte or ConditionOps.Lt or ConditionOps.Lte or ConditionOps.Eq or ConditionOps.Neq) || g == f) return Bad($"«{f.Label}» با «{g.Label}» به این شکل سنجیده نمی‌شود؛ با «بیشتر، کمتر، برابر یا نابرابر» بسنجید.");
+            // (rials with rials, days with days, a number with a number)
+            if (!(f.Type == "date" && g.Type == "date" || FieldTypes.Numeric.Contains(f.Type) && FieldTypes.Numeric.Contains(g.Type) && (f.Type == "currency") == (g.Type == "currency")))
+                return Bad($"«{f.Label}» و «{g.Label}» از یک جنس نیستند (مثلاً یکی مبلغ و دیگری متن) و با هم سنجیده نمی‌شوند.");
+            string There(FieldInfo x) => at is null ? $"!isEmpty({x.Key})" : Guaranteed(x, at) ? "" : $"typeof {x.Key} !== \"undefined\" && !isEmpty({x.Key})";
+            var there = string.Join(" && ", new[] { There(f), There(g) }.Where(x => x.Length > 0));
+            var cmp = $"{k} {JsOp(op)} {g.Key}";
+            return new(text, there.Length == 0 ? cmp : op == ConditionOps.Neq ? $"!{Paren(there)} || {cmp}" : $"{there} && {cmp}");
+        }
+
         // «none of these» is a neq over several values
         var many = op == ConditionOps.In || (op == ConditionOps.Neq && values.Count > 0 && string.IsNullOrWhiteSpace(value));
         if (FieldTypes.Numeric.Contains(f.Type))

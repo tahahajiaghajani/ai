@@ -1042,8 +1042,9 @@ public static partial class PlanParser
         // what the conditions compare, entered at the start unless a step enters it
         foreach (var c in steps.SelectMany(s => s.Branches.Select(b => b.When).Append(s.OnlyIf)).OfType<PlanCondition>()
                      .SelectMany(c => c.All.Concat(c.Any).Append(c)))
-            if (c.Field is { } label && HasPersian(label) && FindField(plan, label) is null)
-                Add(caseForm, "اطلاعات درخواست", new PlanField { Label = label, Type = ComparedType(c, label), Required = true, Step = "start" });
+            foreach (var label in new[] { c.Field, c.Against }.OfType<string>())
+                if (HasPersian(label) && FindField(plan, label) is null)
+                    Add(caseForm, "اطلاعات درخواست", new PlanField { Label = label, Type = ComparedType(c, label), Required = true, Step = "start" });
         if (!caseForm.Sections.Any(x => x.Fields.Count > 0) && caseForm.Existing is null)
             Add(caseForm, "اطلاعات درخواست", new PlanField { Label = "شرح درخواست", Type = "textarea", Required = true, Step = "start" });
     }

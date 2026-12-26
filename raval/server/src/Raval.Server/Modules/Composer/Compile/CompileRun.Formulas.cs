@@ -51,7 +51,7 @@ internal sealed partial class CompileRun
             if (source is null) { wrong = $"«{label}» در فرم «{form.Title}» نیست"; break; }
             if (source == f || above.Contains(source)) { wrong = "فرمولش به خودش برمی‌گردد"; break; }
             if (!string.IsNullOrWhiteSpace(source.Plan?.Formula)) WorkOut(form, source, done, [.. above, f]);
-            if (!FieldTypes.Numeric.Contains(source.Type) && source.Type is not ("date" or "datetime")) { wrong = $"«{source.Label}» عدد نیست"; break; }
+            if (!FieldTypes.Numeric.Contains(source.Type) && source.Type is not ("date" or "datetime" or "time")) { wrong = $"«{source.Label}» عدد نیست"; break; }
             if (!of.Contains(source)) of.Add(source);
             // (a percentage is entered as «۹», not «۰٫۰۹»)
             expr.Append(source.Type == "percent" ? $"(coalesce({source.Key}, 0) / 100)" : $"coalesce({source.Key}, 0)");
@@ -64,6 +64,14 @@ internal sealed partial class CompileRun
                 && (parts.Count == 3 || parts.Count == 5 && parts[3].Groups["o"].Value == "+" && parts[4].Groups["n"].Success))
                 js = $"iif(isEmpty({of[0].Key}) || isEmpty({of[1].Key}), 0, diffDays({of[0].Key}, {of[1].Key}){(parts.Count == 5 ? " + " + parts[4].Groups["n"].Value : "")})";
             else wrong = "از تاریخ‌ها فقط فاصلهٔ دو تاریخ حساب می‌شود";
+        }
+        else if (wrong is null && of.Any(x => x.Type == "time"))
+        {
+            // «[ساعت پایان] - [ساعت شروع]»: the hours between them, over midnight too («۲۲:۳۰» to «۰۶:۰۰»); a time is kept as «HH:mm»
+            static string Minutes(string key) => $"(toNumber({key}[0] + {key}[1]) * 60 + toNumber({key}[3] + {key}[4]))";
+            if (parts is [{ Groups: var last }, { Groups: var minus }, { Groups: var first }] && last["l"].Success && minus["o"].Value == "-" && first["l"].Success && of.Count == 2 && of.All(x => x.Type == "time"))
+                js = $"iif(isEmpty({of[0].Key}) || isEmpty({of[1].Key}), 0, round((({Minutes(of[0].Key)} - {Minutes(of[1].Key)} + 1440) % 1440) / 60, 2))";
+            else wrong = "از ساعت‌ها فقط فاصلهٔ دو ساعت حساب می‌شود";
         }
         else if (wrong is null && of.Count > 0)
         {
@@ -171,7 +179,7 @@ internal sealed partial class CompileRun
     }
 
     /// <summary>One comparison of what a field is asked under («[نوع مرخصی] = استعلاجی یا زایمان»).</summary>
-    [GeneratedRegex(@"\G\s*(?:و\s+)?\[(?<l>[^\[\]]{1,200})\]\s*(?<o><=|>=|!=|=|<|>)\s*(?<v>[^\[\]]{1,200}?)\s*(?=\s+و\s+\[|$)")] private static partial Regex WhenPart();
+    [GeneratedRegex(@"\G\s*(?:و\s+)?\[(?<l>[^\[\]]{1,200})\]\s*(?<o><=|>=|!=|=|<|>)\s*(?<v>\[[^\[\]]{1,200}\]|[^\[\]]{1,200}?)\s*(?=\s+و\s+\[|$)")] private static partial Regex WhenPart();
 
     /// <summary>
     /// What is asked only in one case (<see cref="PlanField.When"/>: «گواهی پزشک» only for «[نوع مرخصی] = استعلاجی»), as the form's own condition: shown then, and required then if it
@@ -213,6 +221,8 @@ internal sealed partial class CompileRun
             var op = m.Groups["o"].Value switch { "=" => values.Length > 1 ? ConditionOps.In : ConditionOps.Eq, "!=" => ConditionOps.Neq, ">" => ConditionOps.Gt, ">=" => ConditionOps.Gte, "<" => ConditionOps.Lt, _ => ConditionOps.Lte };
             var yes = FieldTypes.Boolean.Contains(source.Type) && values is [var one] && op == ConditionOps.Eq ? IsWord(one, YesWords) ? ConditionOps.IsTrue : IsWord(one, NoWords) ? ConditionOps.IsFalse : op : op;
             var over = new PlanCondition { Field = source.Label, Op = yes, Value = yes is ConditionOps.IsTrue or ConditionOps.IsFalse || values.Length > 1 ? null : values.FirstOrDefault(), Values = values.Length > 1 ? [.. values] : [] };
+            if (over.Against is { } against && !form.Fields.Any(x => x != f && x.Aliases.Any(a => ComposerText.Norm(a) == ComposerText.Norm(against)) && !(x.EnteredBy is not null && (f.AtStart || f.EnteredBy is null || !f.FilledBy.All(s => x.FilledBy.Any(y => y == s || Precedes(y, s)))))))
+                return (null, "", $"«{against}» در فرم «{form.Title}» نیست یا هنوز وارد نشده است");
             // (what is wrong with it is no error of the plan: the field is asked all the same)
             var before = _issues.Count;
             var made = FieldCondition(over, null, $"شرط «{f.Label}»", form.Ref);

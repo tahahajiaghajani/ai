@@ -194,8 +194,12 @@ public sealed class PlanCondition
     public string? Field { get; set; }
     /// <summary>One of <see cref="ConditionOps"/>.</summary>
     public string? Op { get; set; }
-    /// <summary>The value as written: Persian digits, «هزار/میلیون/میلیارد», «ریال/تومان», an option's label.</summary>
+    /// <summary>The value as written: Persian digits, «هزار/میلیون/میلیارد», «ریال/تومان», an option's label — or other information of the case in brackets
+    /// («مبلغ درخواستی بیشتر از سقف مجاز»: «[سقف مجاز]»).</summary>
     public string? Value { get; set; }
+    /// <summary>The information the field is compared with, where the value names it («[سقف مجاز]»); null for a value.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? Against => Value?.Trim() is ['[', _, .., ']'] v && v.IndexOf(']') == v.Length - 1 ? v[1..^1].Trim() : null;
     /// <summary>in: the values.</summary>
     public List<string> Values { get; set; } = [];
     /// <summary>On a step's outcome: the step's id …</summary>
@@ -233,6 +237,9 @@ public sealed class PlanForm
 public sealed class PlanSection
 {
     public string? Title { get; set; }
+    /// <summary>The form the text wants these in, by its name («کارشناس خرید فرم استعلام قیمت را پر می‌کند»): this section of the case form, or a form of its own where the person
+    /// says so (docs/spec/COMPOSER.md §3.1).</summary>
+    public string? Form { get; set; }
     public List<PlanField> Fields { get; set; } = [];
 }
 

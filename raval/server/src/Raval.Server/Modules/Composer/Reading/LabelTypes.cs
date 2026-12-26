@@ -31,6 +31,8 @@ internal static class LabelTypes
         if (words[0] is "امتیاز" or "نمره") return "number";
         // («جمع کل»، «مجموع هزینه‌ها»; «جمع روزها»، «مجموع امتیاز»)
         if (words[0] is "جمع" or "مجموع") return words.Any(w => w is "روز" or "روزها" or "ساعت" or "ساعات" or "امتیاز" or "امتیازات" or "نمره" or "نمرات" or "تعداد" or "نفر" or "نفرات") ? "number" : "currency";
+        // («مانده مرخصی»، «سقف مرخصی»، «کسری کارکرد»: how many days or hours, no money)
+        if (words.Length > 1 && words[0] is "مانده" or "سقف" or "کسری" or "مازاد" or "جمع" or "مجموع" or "سهمیه" && words.Skip(1).Any(w => w is "مرخصی" or "کارکرد" or "سهمیه" or "حضور" or "غیبت" or "تاخیر" or "ماموریت" or "روز" or "روزها" or "ساعت" or "ساعات" or "کالا" or "اقساط") && !words.Any(w => w is "مبلغ" or "حقوق" or "هزینه" or "ریال" or "تومان")) return "number";
         if (words[0] is "ساعت" or "ساعات" && words.Length > 1 && words[1] is "اضافه" or "اضافهکار" or "اضافهکاری" or "کارکرد" or "تدریس" or "کار" or "مرخصی") return "number";
         if (words[0] is "مدت" or "معدل" or "میانگین") return "number";
         // («زمان تخمینی»، «زمان لازم»: how long, in the person's own words; «زمان خرابی» is a moment)
@@ -54,8 +56,10 @@ internal static class LabelTypes
         if (words[0] == "مدرک" && words.Length > 1 && words[1] == "تحصیلی") return "text";
         if (words[0] is "لینک" || words[0] == "ادرس" && words.Any(w => w is "اینترنتی" or "سایت" or "وب" or "وبسایت")) return "text";
         if (words[0] == "واحد" && words.Length > 1) return "orgUnit";
+        // («نام همکار جایگزین»، «جانشین»: somebody of the organisation)
+        if (words.SkipWhile(w => w is "نام" or "اسم").ToArray() is ["همکار" or "جانشین" or "جایگزین", ..] and { Length: <= 3 } whom && !whom.Any(w => w is "شماره" or "سمت" or "کد" or "موبایل" or "تلفن" or "امضا" or "نظر")) return "user";
         if (words[0] is "نظر" or "پاسخ" or "گزارش" or "توضیح" or "توضیحات" or "شرح" or "متن" or "ملاحظات" or "برنامه" or "مشخصات" or "پیشنهاد" or "دستور" or "یادداشت" or "پیشنهادها" or "پیشنهادات" or "نظرات" or "اظهارات" or "خلاصه" or "جمع‌بندی" || (words[0] == "اقدام" && words.Length > 1)
-            || words[0] is "اقدامات" or "دلایل" or "علل" or "نکات" or "ایرادات" or "اشکالات" or "نواقص" or "اهداف" or "دستاوردها" or "انتظارات" or "سوابق" or "جزییات") return "textarea";
+            || words[0] is "اقدامات" or "دلایل" or "علل" or "نکات" or "ایرادات" or "اشکالات" or "نواقص" or "اهداف" or "دستاوردها" or "انتظارات" or "سوابق" or "جزییات" or "دفاعیه" or "دفاعیات") return "textarea";
         if (words[0] is "مانده" or "برآورد" or "براورد" or "ودیعه" or "کارمزد" or "سود" or "بدهی" or "طلب" or "جریمه" or "دستمزد" or "کسری" or "مازاد" or "مالیات" or "عوارض" or "حقوق" or "مزایا" or "قسط" or "بها" or "بهای"
             || words.Length > 1 && words[0] == "حق" && Lexicon.Paired(words[0], words[1])) return "currency";
         // («تضمین لازم»، «وثیقه»: what they give, in words; «سررسید چک»: a day)

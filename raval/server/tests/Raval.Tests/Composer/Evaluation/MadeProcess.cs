@@ -298,6 +298,8 @@ internal sealed class MadeProcess
         var options = f.Options ?? [];
         return (true, v switch
         {
+            // (a day compared with another: so many from today on)
+            decimal n when f.Type == "date" => JsonValue.Create(DateOnly.FromDateTime(DateTime.UtcNow).AddDays((int)n).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)),
             decimal n => JsonValue.Create((double)n),
             bool b => JsonValue.Create(b),
             PlanRun.Other => options.FirstOrDefault(o => !PlanRun.Named(Plan, f.Label).Contains(ComposerText.Norm(o.Label)))?.Value is { } other ? JsonValue.Create(other)

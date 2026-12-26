@@ -70,6 +70,30 @@ public class FormulaTests
         Assert.Equal(70, Works(c, "مجموع امتیاز", ("امتیاز فنی", 40), ("امتیاز مالی", 30)));
     }
 
+    /// <summary>«اگر بیشتر از ۴ ساعت بود»: from one time to another, over midnight too.</summary>
+    [Theory]
+    [InlineData("08:30", "13:00", 4.5)]
+    [InlineData("08:00", "12:00", 4)]
+    [InlineData("22:30", "06:00", 7.5)]
+    [InlineData("08:00", null, 0)]
+    public async Task Hours_between_two_times(string from, string? to, double hours)
+    {
+        var more = Approval("b", "تأیید مدیر", Person("احمدی"));
+        more.OnlyIf = When("تعداد ساعت", "gt", "۴ ساعت");
+        var c = await Compile(Plan("اضافه‌کار", [more, Task("a", "محاسبه", Person("احمدی"))], Field("ساعت شروع", "time", true, "start"), Field("ساعت پایان", "time", true, "start"), Made("تعداد ساعت", "[ساعت پایان] - [ساعت شروع]", step: "start")));
+        Clean(c);
+        Assert.Equal(hours, Works(c, "تعداد ساعت", ("ساعت شروع", from), ("ساعت پایان", to)));
+        var flow = Model(c).Flows.Values.Single(f => f.Expression?.Contains(FieldOf(c, "تعداد ساعت").Key) == true).Expression!;
+        Assert.Equal(hours > 4, Holds(flow, new Dictionary<string, object> { [FieldOf(c, "تعداد ساعت").Key] = hours }));
+    }
+
+    [Fact]
+    public async Task Times_are_only_taken_from_one_another()
+    {
+        var c = await Compile(Plan("اضافه‌کار", [Task("a", "محاسبه", Person("احمدی"))], Field("ساعت شروع", "time", true, "start"), Field("ساعت پایان", "time", true, "start"), Made("تعداد ساعت", "[ساعت پایان] * [ساعت شروع]", step: "start")));
+        Assert.Contains(c.Issues, i => i.Severity == ComposerIssue.Warning && i.Message.Contains("«تعداد ساعت» محاسباتی نشد"));
+    }
+
     [Theory]
     [InlineData("[تاریخ پایان] - [تاریخ شروع] + 1", 5)]
     [InlineData("[تاریخ پایان] - [تاریخ شروع]", 4)]

@@ -201,8 +201,35 @@ internal static partial class PlainText
         return $"نام فرایند: {(name.Length < 3 ? title : name)}\n{text[(colon + 1)..].TrimStart()}";
     }
 
+    /// <summary>«تیک بزنه که انجام شد»، «تیک «انجام شد» را می‌زند»، «تیک انجام کار را می‌زند»: a yes or a no that is marked there.</summary>
+    private static string Ticks(string text) => !text.Contains("تیک", StringComparison.Ordinal) ? text : Ticked().Replace(TickThat().Replace(text, m => $"مشخص می‌کند که {Marked(m.Groups["x"].Value)} یا نه"), m => $"مشخص می‌کند که {Marked(m.Groups["x"].Value)} یا نه");
+
+    private static string Marked(string what)
+    {
+        var x = what.Trim(' ', '«', '»', '"', '،');
+        if (x is "انجام" or "انجام شد" or "انجام کار" or "انجام شدن" or "انجام شده" or "انجام‌شده" or "انجام شده است") return "کار انجام شد";
+        var words = ComposerText.Words(x);
+        // («تیک موجودی کافی است»: said whole; «تیک تحویل کالا»: that it was done)
+        return words.Length > 0 && Lexicon.Read(words[^1]) is var last && (Lexicon.Finite.Contains(last) || Lexicon.JoinedVerb(last)) ? x : x.StartsWith("انجام ", StringComparison.Ordinal) ? $"{x[6..]} انجام شد" : $"{x} انجام شد";
+    }
+
+    [GeneratedRegex(@"(?<![\p{L}\u200c])تیک\s+(?:را\s+|رو\s+)?(?:می[\s\u200c]?|ب)?(?:زند|زنند|زنه|زنن)\s+که\s+(?<x>[^\s.،؛\n][^.،؛\n]{2,60}?)(?=\s*(?:[.،؛\n]|$|\sو\s))")] private static partial Regex TickThat();
+    [GeneratedRegex(@"(?<![\p{L}\u200c])تیک\s+(?<x>«[^«»\n]{2,60}»|(?!با\s|عنوان\s|«)[^\s.،؛:\n«»][^.،؛:\n«»]{1,50}?)\s+(?:را|رو)\s+(?:هم\s+)?(?:می[\s\u200c]?|ب)?(?:زند|زنند|زنه|زنن)(?![\p{L}\u200c])")] private static partial Regex Ticked();
+
+    [GeneratedRegex(@"(?<![\p{L}\u200c])اس[\s\u200c]?ام[\s\u200c]?اس(?![\p{L}\u200c])")] private static partial Regex Sms();
+
     /// <summary>«(بله یا خیر)» and «تحویل به موقع» written the way the labels are read.</summary>
-    public static string YesNo(string text) => CountedIn().Replace(OpinionOn().Replace(AskedIf().Replace(AskedAfter().Replace(OnTime().Replace(YesOrNo().Replace(text, "(بله/خیر)"), "به\u200c${w}"), " (بله/خیر) ${ra}"), "${c}"), m => $"نظر درباره {m.Groups["x"].Value.Trim()}{(m.Groups["o"].Success ? $" ({m.Groups["o"].Value})" : "")} را ثبت می‌کند"), " (به ${u}) ${ra} ");
+    /// <summary>«اگر تعداد چک برگشتی صفر بود»، «اگر بدهی ۰ نبود»: a number it is, or is not («رتبه ۱ بود» is a choice).</summary>
+    [GeneratedRegex(@"(?<=(?<!\p{L})(?:اگر|اگه|چنانچه|در\s+صورتی[\s\u200c]*که|وقتی)\s(?:[^.،؛\n]{1,40}?\s)?(?:تعداد|مبلغ|امتیاز|مانده|جمع|مجموع|نمره|موجودی|میزان|درصد|مقدار|ظرفیت|کسری|مغایرت|هزینه|قیمت)(?:\s[^.،؛\n]{1,40}?)?(?<!\s(?:از|تا|بالای|زیر|حداقل|حداکثر|هر|شماره|سطح|گروه|نوع|رتبه|درجه|اولویت|طبقه|فاز|کد|مرحله|برابر|با|یا|و|به|بیش|کم|گرید|پایه|کلاس|شعبه|ساعت|سال))\s)(?<n>صفر|[0-9۰-۹]{1,12})(?=\s+(?:بود|باشد|باشه|شد|شود|بشه|نبود|نباشد|نباشه|نشد|نشود)(?!\p{L}))")] private static partial Regex IsNumber();
+
+    public static string YesNo(string said) => YesNo0(OutOf().Replace(Aside().Replace(Ticks(Sms().Replace(said, "پیامک")), "موازی است"), "${x} (۰ تا ${n})"));
+
+    /// <summary>«این دو ارزیابی موازی‌اند».</summary>
+    [GeneratedRegex(@"(?<![\p{L}\u200c])موازی[\s\u200c]*(?:اند|هستند|هستن|ان|می[\s\u200c]?باشند|باشند|باشن)(?![\p{L}\u200c])")] private static partial Regex Aside();
+    /// <summary>«امتیاز فنی از ۱۰۰ و توضیحات»: a mark out of so many, as from where to where.</summary>
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<x>(?:امتیاز|نمره|نمرهٔ)(?:\s(?!کمتر|بیشتر|بالاتر|پایین|بیش|کم\s|حداقل|حداکثر|را\s|رو\s|هر|و\s|که\s|به\s|از\s|یا\s)[\p{L}\u200c]+){0,3})\s+از\s+(?<n>۵|۱۰|۲۰|۵۰|۱۰۰|۱۰۰۰|5|10|20|50|100|1000|صد|ده|بیست|پنج)(?=\s*(?:[،,.)؛:\n]|$)|\s+(?:و|را|رو|می|بدهد|بده|ثبت|وارد)\s)")] private static partial Regex OutOf();
+
+    private static string YesNo0(string text) => IsNumber().Replace(CountedIn().Replace(OpinionOn().Replace(AskedIf().Replace(AskedAfter().Replace(OnTime().Replace(YesOrNo().Replace(text, "(بله/خیر)"), "به\u200c${w}"), " (بله/خیر) ${ra}"), "${c}"), m => $"نظر درباره {m.Groups["x"].Value.Trim()}{(m.Groups["o"].Success ? $" ({m.Groups["o"].Value})" : "")} را ثبت می‌کند"), " (به ${u}) ${ra} "), "برابر ${n}");
 
     /// <summary>«مبلغ حواله را به یورو ثبت می‌کند»: what it is counted in, as «مبلغ حواله (به یورو) را …».</summary>
     [GeneratedRegex(@"(?<!\))\s+(?<ra>را|رو)\s+به\s+(?<u>دلار|یورو|درهم|یوان|پوند|لیر|روبل|فرانک|ماه|روز|ساعت|دقیقه|درصد|متر|کیلومتر|کیلوگرم|تن|لیتر|نفر)\s+(?=(?:ثبت|وارد|اعلام|درج|مشخص|تعیین|یادداشت|می[\s\u200c]?نویسد|بنویسد)(?!\p{L}))")] private static partial Regex CountedIn();
@@ -215,6 +242,20 @@ internal static partial class PlainText
 
     /// <summary>«رضایت مشتری را (بله/خیر) ثبت می‌کند»: the bracket is of what stands before «را».</summary>
     [GeneratedRegex(@"\s+(?<ra>را|رو)\s+\(بله/خیر\)(?=\s)")] private static partial Regex AskedAfter();
+
+    private const string UnitWord = "(?:واحد|اداره|بخش|شعبه|دایره)";
+    /// <summary>«واحد مسئول و اولویت را مشخص می‌کند»، «فرم را پر می‌کند: واحد متولی، اولویت»: a unit that is chosen in the case, and what it is called.</summary>
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<n>" + UnitWord + @"\s(?:مسئول|مسوول|متولی|مربوطه|مقصد|پذیرنده|میزبان))(?=\s*(?:[،,]|\sو\s)[^.\n]{2,200}?\s(?:را|رو)\s[^.\n]{0,40}?(?:مشخص|تعیین|انتخاب|وارد|ثبت)|\s(?:را|رو)\s[^.\n]{0,60}?(?:مشخص|تعیین|انتخاب|وارد|ثبت))|(?<=(?:پر|تکمیل)\s+می[\s\u200c]?کن[^.\n:]{1,4}:[^.\n]{0,300}?[\s،,])(?<n>" + UnitWord + @"\s(?:مسئول|مسوول|متولی|مقصد|پذیرنده|میزبان))(?=\s*(?:[،,.(\n]|\sو\s|$))")] private static partial Regex ChosenUnit();
+    /// <summary>«آن واحد»، «واحد مربوطه»، «- واحد پاسخ می‌دهد»: that one again.</summary>
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?:(?:آن|همان|این|همین)\s(?<u>" + UnitWord + @")(?![\p{L}\u200c])|(?<u>" + UnitWord + @")\s(?:مربوطه|مربوط|مذکور|ذی[\s\u200c]?ربط)(?![\p{L}\u200c])(?!\sبه\s)|(?<=(?:^|\n|\.\s)\s*(?:[-–•]\s*|[0-9۰-۹]{1,2}\s*[-–.)]\s*)?)(?<u>واحد|بخش|اداره)(?=\s(?:پاسخ|نظر|نتیجه|گزارش|اقدام|رسیدگی|بررسی)\s))", RegexOptions.None)] private static partial Regex UnitAgain();
+
+    /// <summary>The unit that is chosen in the case by one name, wherever it is spoken of («به واحد مربوطه ارجاع می‌دهد. آن واحد …»).</summary>
+    public static string OneUnit(string text)
+    {
+        if (ChosenUnit().Match(text) is not { Success: true } chosen) return text;
+        var name = chosen.Groups["n"].Value;
+        return UnitAgain().Replace(text, m => m.Index != chosen.Index && name.StartsWith(m.Groups["u"].Value + " ", StringComparison.Ordinal) ? name : m.Value);
+    }
 
     /// <summary>The plain text, and whether something was understood that is to be looked at; null when nothing was to be made plain.</summary>
     public static (string Text, bool Guessed)? Rewrite(string text)

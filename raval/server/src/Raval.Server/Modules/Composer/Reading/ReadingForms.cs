@@ -29,6 +29,12 @@ internal static class ReadingForms
         var start = new PlanSection { Title = StartSection };
         foreach (var l in reading.Passages.FirstOrDefault(p => p.Act == Act.Start)?.Labels ?? [])
             if (!Known(l.Label) && start.Fields.All(f => !PlanParser.SameLabel(f.Label, l.Label))) start.Fields.Add(Field(l, "start"));
+        if (reading.Passages.FirstOrDefault(p => p.Act == Act.Start) is { } begun && reading.FormOf(begun) is { } first)
+        {
+            start.Form = first;
+            // (what the process is called says it already)
+            if (ComposerText.Norm(first) != ComposerText.Norm(plan.Name)) start.Title = first;
+        }
         if (start.Fields.Count > 0) main.Sections.Add(start);
 
         Distinguish(read);
@@ -50,8 +56,10 @@ internal static class ReadingForms
                 added.Add(new Added(result.Label, step.Name));
             }
             if (section.Fields.Count == 0) continue;
-            if (passage is not { OwnForm: true } || step.Fills.Count == 0) { main.Sections.Add(section); continue; }
+            if (passage is not null && step.Fills.Count > 0 && reading.FormOf(passage) is { } named) section.Title = section.Form = named;
+            if (passage is null || !(passage.OwnForm || reading.EachForm) || step.Fills.Count == 0) { main.Sections.Add(section); continue; }
             var title = OwnTitle(passage, reading) ?? "فرم " + step.Name;
+            section.Form = null;
             section.Title = title;
             forms.Add(new PlanForm { Ref = "form_" + step.Id, Title = title, Role = FormRoles.Step, Step = step.Id, Sections = [section] });
         }
@@ -68,7 +76,7 @@ internal static class ReadingForms
     private static void Distinguish(ReadingPlanner read)
     {
         var steps = PlanParser.Flatten(read.Plan.Steps).Where(s => s.Kind is StepKinds.Task or StepKinds.Approval).ToList();
-        var compared = TextEvidence.Conditions(PlanParser.Flatten(read.Plan.Steps)).Select(c => ComposerText.Norm(c.Field)).ToHashSet(StringComparer.Ordinal);
+        var compared = TextEvidence.Compared(PlanParser.Flatten(read.Plan.Steps)).Select(ComposerText.Norm).ToHashSet(StringComparer.Ordinal);
         // (at the same time, or of one sentence: «اداره فناوری و اداره پشتیبانی هم‌زمان کار را انجام می‌دهند و هر کدام تاریخ پایان کار خود را ثبت می‌کند»)
         var beside = PlanParser.Flatten(read.Plan.Steps).Where(s => s.Kind == StepKinds.Parallel).Select(p => p.Branches.Select(b => PlanParser.Flatten(b.Steps).Select(s => s.Id).ToHashSet(StringComparer.Ordinal)).ToList()).ToList();
         var said = read.Steps.GroupBy(s => s.Step.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First().Passage, StringComparer.Ordinal);
@@ -137,6 +145,8 @@ internal static class ReadingForms
         var own = LabelTypes.Settle(l.Label, null, l.Options.Count >= 2 ? l.Options.Count : 0);
         return kind switch
         {
+            // (a number on another card than a bank's: digits nobody can check)
+            ProcessReading.OtherCard => "text",
             "select" or "radio" or "multiselect" => l.Options.Count >= 2 ? kind : null,
             "number" => LabelTypes.Counted(own) || LabelTypes.Sure(own) && own is not ("date" or "datetime") ? own : "number",
             "text" => own is "textarea" || LabelTypes.Sure(own) && own is not ("date" or "datetime") ? own : "text",
@@ -170,6 +180,9 @@ internal static class ReadingForms
         // «صدور حکم مأموریت»، «تهیهٔ گزارش بازدید»: the paper
         if (name.Length is > 1 and <= 6 && name[0] is "صدور" or "تهیه" or "تنظیم" or "تدوین" or "نوشتن" or "اوردن" or "ارایه" or "اخذ" or "گرفتن" && Papers.Contains(name[1]) && step.Name.IndexOf(' ') is > 0 and var space)
             return (step.Name[(space + 1)..].Trim(), "file");
+        // («رئیس اداره شرکت را انتخاب می‌کند»: which one it was)
+        if (name.Length is > 1 and <= 5 && name[0] == "انتخاب" && name[1] is not ("توسط" or "یکی" or "یک" or "و") && step.Name.IndexOf(' ') is > 0 and var chosen && (step.Actor is null || !ComposerText.ContainsWords(step.Name, ReadingPlanner.Called(step.Actor) is { Length: > 0 } whose ? whose : "\0")))
+            return (step.Name[(chosen + 1)..].Trim() + " انتخاب‌شده", "text");
         if (words.Any(w => w is "ثبتنام") || words.Zip(words.Skip(1)).Any(w => w is ("ثبت", "نام"))) return ("وضعیت ثبت‌نام", "text");
         foreach (var c in clauses)
             if (reading.VerbNoun(c) is { } noun && Dated.TryGetValue(noun, out var date)) return (date, "date");

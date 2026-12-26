@@ -317,18 +317,24 @@ internal sealed class ProcessText
 
     private static bool Ends(string before) => before.AsSpan().IndexOfAny("\n.!?؟؛;•▪●") >= 0;
 
+    /// <summary>How many words one sentence has at most: some three times the longest a person writes. What is read of a sentence is held against its other words, so one of
+    /// thousands of words would take minutes.</summary>
+    private const int LongestSentence = 400;
+
     /// <summary>The sentence of each word, and its stage: a line that starts with «۱.»، «۲-۱)» or «مرحله ۲:» starts one.</summary>
     private (int[] Sentence, int[] Stage) Sentences()
     {
         var sentence = new int[Tokens.Count];
         var stage = new int[Tokens.Count];
-        int s = 0, n = 0, together = -1, numbered = -1;
+        int s = 0, n = 0, together = -1, numbered = -1, began = 0;
         for (var i = 0; i < Tokens.Count; i++)
         {
             // «۱. اعلام نیاز»: the mark after a stage's number ends nothing
             // («(نوع مرخصی: استحقاقی، استعلاجی؛ از تاریخ؛ تا تاریخ)»: nor do the semicolons inside brackets)
             var first = i == 0 || (Ends(Tokens[i].Before) && i != numbered && !(Tokens[i].InParens && Tokens[i - 1].InParens && !Ends(Tokens[i].Before.Replace("؛", "").Replace(";", ""))));
-            if (i > 0 && first) s++;
+            // (words without any end: what is told is over long before; at the next «و» or comma, or right there)
+            var long0 = !first && i - began >= LongestSentence && (Tokens[i].Comma || Tokens[i].Word == "و" || i - began >= LongestSentence + 40);
+            if (i > 0 && first || long0) (s, began) = (s + 1, i);
             // the stages are the description's: what is said later speaks of them
             if (PartOf(i) > 0) { sentence[i] = s; stage[i] = 0; continue; }
             if (first && Marker(i) is var (length, part) && length > 0)
@@ -864,7 +870,7 @@ internal sealed class ProcessText
         // «قرار شد به ستاد فرستاده شود»: what was decided follows
         if (i > 0 && Word(i - 1) == "قرار" && i + 2 < end && !Tokens[i + 1].Comma) return false;
         // «داده شده است»: the last of a run of verbs ends it; «ایراد داشت برگردد …» are two
-        return i + 1 >= end || !(Lexicon.Finite.Contains(Tokens[i + 1].Word) && Tokens[i + 1].Before.Length == 0) || Receipt(i + 1, end) || (w is not ("شده" or "کرده") && Word(i + 1) is "تمومه" or "تمامه" or "برگردد" or "برگردند" or "بازگردد" or "برگرده" or "برمیگرده" or "برمیگردد");
+        return i + 1 >= end || !(Lexicon.Finite.Contains(Tokens[i + 1].Word) && Tokens[i + 1].Before.Length == 0) || Receipt(i + 1, end) || (w is not ("شده" or "کرده") && (Word(i + 1) is "تمومه" or "تمامه" or "برگردد" or "برگردند" or "بازگردد" or "برگرده" or "برمیگرده" or "برمیگردد" || Lexicon.Does(Word(i + 1)) && w is "بود" or "بودند" or "نبود" or "نبودند" or "باشد" or "باشند" or "نباشد" or "نباشند" or "باشه" or "نباشه" or "داشت" or "داشتند" or "نداشت" or "نداشتند" or "دارد" or "ندارد" or "داره" or "نداره" or "است" or "هست" or "نیست" or "شد" or "نشد" or "شود" or "نشود" or "بشود" or "بشه" or "نشه" or "کرد" or "نکرد"));
     }
 
     /// <summary>«رسید» right after a verb and before what is done with it is a receipt («اگر کالا سالم بود رسید صادر می‌شود»), not a verb.</summary>
@@ -877,7 +883,9 @@ internal sealed class ProcessText
         var from = i;
         while (from > 0 && i - from < 10 && _sentence[from - 1] == _sentence[i] && !Tokens[from].Comma) from--;
         while (from < i && Word(from) is "و" or "ولی" or "اما" or "حالا" or "حال") from++;
-        return Starts(from, Lexicon.If, i) > 0;
+        // («می‌خوام | وقتی یکی رمزش رو فراموش کرده، متصدی باجه …»)
+        while (from < i && (Lexicon.JoinedVerb(Word(from)) || Lexicon.Continuous.Contains(Word(from)) || Word(from) is "خوام" or "خواهم" or "خوایم" or "خواهیم" or "که" or "سلام")) from++;
+        return Starts(from, Lexicon.If, i) > 0 || Word(from) is "وقتی" && Tokens[i + 1].Comma;
     }
 
     /// <summary>A participle that is this clause's verb («… را تطبیق داده و …»), not a word about a noun («اقدام انجام‌شده و تاریخ»)

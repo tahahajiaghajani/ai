@@ -344,6 +344,16 @@ internal static partial class WorkedOut
         return (Days([first, last], label), first.Label.Label, last.Label.Label);
     }
 
+    /// <summary>«اگر بیشتر از ۴ ساعت بود» where «ساعت شروع» and «ساعت پایان» are entered: the hours from one to the other; null where there is no such pair.</summary>
+    public static (string Formula, string First, string Last)? OfTimes(string label, IReadOnlyList<SaidLabel> labels)
+    {
+        var words = ComposerText.Words(label).Select(Lexicon.Read).ToArray();
+        if (words.Length is 0 or > 4 || !(words[0] is "مدت" or "طول" || words[0] is "تعداد" or "میزان" && words.Length > 1 && words[1] is "ساعت" or "ساعات" or "ساعتها") || words.Any(Totals.Contains)) return null;
+        var times = labels.Select((l, at) => new Entered(l, ReadingForms.Field(l, "start").Type, at)).Where(e => e.Type == "time").ToList();
+        if (times.Where(d => d.Words.Any(Starts.Contains)).ToList() is not [var first] || times.Where(d => d.Words.Any(Ends.Contains)).ToList() is not [var last] || first == last) return null;
+        return ($"[{last.Label.Label}] - [{first.Label.Label}]", first.Label.Label, last.Label.Label);
+    }
+
     private static readonly HashSet<string> Old = Lexicon.Set("فعلی قبلی قدیم قدیمی جاری پیشین سابق پایه اولیه کنونی"), New = Lexicon.Set("جدید پیشنهادی درخواستی توافقی توافق نهایی تازه آتی");
 
     /// <summary>«اگر افزایش اجاره بیش از ۲۵ درصد باشد» where «اجاره فعلی» and «اجاره پیشنهادی» are entered and nobody enters by how much they differ: the

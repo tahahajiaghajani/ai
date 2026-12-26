@@ -50,7 +50,7 @@ internal sealed partial class ReadingPlanner
         if (start is not null)
         {
             _labels.AddRange(start.Labels);
-            if (start.Who.FirstOrDefault()?.Actor is { Kind: not (ActorKinds.Initiator or ActorKinds.Unit) } who) Starter = who.Unit is null ? who.Name ?? who.Text : who.Text;
+            if (start.Who.FirstOrDefault()?.Actor is { Kind: not ActorKinds.Initiator } who) Starter = who.Unit is null ? who.Name ?? who.Text : who.Text;
         }
         Plan.Name = ProcessName.Clean(reading.GivenName ?? Title()) ?? "";
         Plan.CaseDue = reading.CaseDue;
@@ -73,7 +73,7 @@ internal sealed partial class ReadingPlanner
         Renumber();
         Notes.AddRange(reading.Remarks);
         if (reading.Told) Doubt(reading.Text.Raw(0, Math.Min(reading.Text.Tokens.Count, 12) - 1));
-        foreach (var c in reading.Silent()) Doubt(reading.Text.Raw(c.At));
+        foreach (var c in reading.Silent().Where(c => !_sayers.Contains(c.Index))) Doubt(reading.Text.Raw(c.At));
         foreach (var words in SecondLook.Doubts(reading, this)) Doubt(words);
         foreach (var told in reading.Untold)
             Notes.Add($"شرح می‌گوید هنگام رد، {(told.Toward is { } whom ? $"به «{PersianText.Clean(whom.Text)}»" : "")} هم خبر داده شود. برای این حالت پیام جدا گذاشته نشد: پرونده برمی‌گردد و گیرندهٔ آن در کارتابل خود می‌بیند.".Replace("  ", " ", StringComparison.Ordinal));
@@ -97,7 +97,7 @@ internal sealed partial class ReadingPlanner
                 if (passage.Clauses.FindIndex(c => c.At.Contains(l.From)) is not (>= 0 and var k) || k + 1 >= passage.Clauses.Count || passage.Clauses[k + 1] is not { IsCondition: false } next || next.Sentence != passage.Clauses[k].Sentence || !next.At.Any(i => Lexicon.Approve.Contains(_reading.Text.Word(i)))) continue;
                 // («مشخص می‌کند که …»، «ثبت می‌کند …»: written down)
                 if (passage.Clauses.Take(k + 1).Where(c => c.Sentence == next.Sentence).Any(c => c.At.Any(i => Lexicon.Enter.Contains(_reading.Text.Word(i)) || _reading.Text.Word(i) is "نویسد" or "بنویسد" or "مینویسه" or "تیک"))) continue;
-                if (TextEvidence.Conditions(PlanParser.Flatten(Plan.Steps)).Any(c => c.Field is { } f && PlanParser.SameLabel(f, l.Label))) continue;
+                if (TextEvidence.Compared(PlanParser.Flatten(Plan.Steps)).Any(f => PlanParser.SameLabel(f, l.Label))) continue;
                 step.Fills.Remove(l.Label);
                 _labels.RemoveAll(x => x.YesNo && x.Label == l.Label);
             }
@@ -1009,12 +1009,12 @@ internal sealed partial class ReadingPlanner
     {
         ["صادر"] = "صدور", ["پر"] = "تکمیل", ["برطرف"] = "رفع", ["داده"] = "ارائه", ["فرستاده"] = "ارسال", ["منتشر"] = "انتشار", ["اماده"] = "آماده‌سازی", ["برگزار"] = "برگزاری", ["مشخص"] = "تعیین", ["وارد"] = "ثبت",
         ["تایید"] = "تأیید", ["ارایه"] = "ارائه", ["گرفته"] = "گرفتن", ["مستقر"] = "استقرار", ["نگاه"] = "بررسی", ["منتقل"] = "انتقال", ["چک"] = "کنترل", ["معرفی"] = "معرفی", ["اجرا"] = "اجرای", ["امضا"] = "امضای",
-        ["هماهنگ"] = "هماهنگی", ["مسدود"] = "مسدودسازی", ["بسته"] = "بستن", ["باز"] = "باز کردن", ["باطل"] = "ابطال", ["منعقد"] = "انعقاد", ["نهایی"] = "نهایی‌سازی", ["فعال"] = "فعال‌سازی", ["ابلاغ"] = "ابلاغ", ["جمع"] = "جمع‌آوری", ["مطابقت"] = "تطبیق", ["حذف"] = "حذف", ["ثبتنام"] = "ثبت‌نام",
+        ["هماهنگ"] = "هماهنگی", ["برگشت"] = "برگشت", ["عودت"] = "عودت", ["مرجوع"] = "عودت", ["مسترد"] = "استرداد", ["برگردانده"] = "برگشت", ["بازگردانده"] = "برگشت", ["مسدود"] = "مسدودسازی", ["بسته"] = "بستن", ["باز"] = "باز کردن", ["باطل"] = "ابطال", ["منعقد"] = "انعقاد", ["نهایی"] = "نهایی‌سازی", ["فعال"] = "فعال‌سازی", ["ابلاغ"] = "ابلاغ", ["جمع"] = "جمع‌آوری", ["مطابقت"] = "تطبیق", ["حذف"] = "حذف", ["ثبتنام"] = "ثبت‌نام", ["رای"] = "رأی", ["حساب"] = "محاسبه", ["عوض"] = "تعویض",
     };
 
     /// <summary>Work that is said to be of whoever does it («بررسی اداره حقوقی»); other work is done by them («نصب توسط …»: «نصب میز خدمت» would
     /// be to install them).</summary>
-    private static readonly HashSet<string> Theirs = Lexicon.Set("تایید تصویب موافقت تصمیم نظر اظهارنظر بررسی امضا امضای مطالعه ارزیابی رسیدگی بازبینی بازدید کنترل پیگیری پاسخ نظارت کار انتخاب گزارش جمعبندی حضور مصاحبه");
+    private static readonly HashSet<string> Theirs = Lexicon.Set("تایید تصویب موافقت تصمیم نظر اظهارنظر بررسی امضا امضای مطالعه ارزیابی رسیدگی بازبینی بازدید کنترل پیگیری پاسخ نظارت کار انتخاب گزارش جمعبندی حضور مصاحبه رای");
 
     /// <summary>Verbs without a noun of work, as one.</summary>
     private static readonly Dictionary<string, string> Verbs = new()
@@ -1042,9 +1042,24 @@ internal sealed partial class ReadingPlanner
     /// («بررسی مدارک»), or the information it enters («ثبت نظر حقوقی»).</summary>
     private string StepName(Passage p, PlanActor who, bool several)
     {
+        _sayer = -1;
+        var name = NameFrom(p, who, several);
+        if (_sayer >= 0) _sayers.Add(_sayer);
+        return name;
+    }
+
+    /// <summary>The clauses the names of steps came from: they are in the plan, though they gave it nothing else.</summary>
+    private readonly HashSet<int> _sayers = [];
+    private int _sayer = -1;
+
+    private string NameFrom(Passage p, PlanActor who, bool several)
+    {
         // («کارشناس IT: …» in notes names no work)
-        if (p.Title is { Length: > 0 } title && !several && title != "کار")
+        // («مرحله ۲ (مدیر مستقیم): تأیید»: whose it is, not what it is called)
+        if (p.Title is { Length: > 0 } title && !several && title != "کار" && ComposerText.Norm(title) != ComposerText.Norm(who.Text) && ComposerText.Norm(title) != ComposerText.Norm(Called(who)))
         {
+            // («تأیید»، «خرید»: whose it is too)
+            if (StagesText.Work(title) is not null && ComposerText.Words(title).Length == 1 && Called(who) is { Length: > 0 } whose) return Named(title.Trim(' ', ':', '.'), " " + whose);
             // «پس از پایان هر دو کار، تأیید نهایی»
             var comma = title.IndexOf('،');
             return PlanParser.Short(comma > 0 && ComposerText.Words(title)[0] is "پس" or "بعد" ? title[(comma + 1)..] : title, 60)!;
@@ -1058,7 +1073,8 @@ internal sealed partial class ReadingPlanner
             var before = theirs.At.TakeWhile(i => i < with.From).ToList();
             while (before.Count > 0 && (text.Starts(before[0], Lexicon.Leads) > 0 || text.Word(before[0]) is "این")) before.RemoveAt(0);
             while (before.Count > 0 && text.Word(before[^1]) is "با" or "هم" or "نیز" or "فقط" or "یکی" or "از" or "کارکنان") before.RemoveAt(before.Count - 1);
-            if (before.Count is >= 1 and <= 6 && text.Word(before[0]) is not ("کار" or "ان" or "مسوولیت") && !before.Any(i => text.Word(i) is "که" or "را" || text.Tokens[i].Comma)) return Named(text.Raw(before), by);
+            // («مرحله آخر با خانم رضایی است که …»: which stage, not what is done)
+            if (before.Count is >= 1 and <= 6 && text.Word(before[0]) is not ("کار" or "ان" or "مسوولیت" or "مرحله" or "گام" or "قدم") && !before.Any(i => text.Word(i) is "که" or "را" || text.Tokens[i].Comma)) return Named(text.Raw(before), by);
         }
         if (p.Act == Act.Approve || Decided(p))
         {
@@ -1067,14 +1083,30 @@ internal sealed partial class ReadingPlanner
             if (by.Length == 0 && Object(p) is { } itself && ComposerText.Words(itself) is [var approves, ..] && Lexicon.Approve.Contains(Lexicon.Read(approves))) return PlanParser.Short(itself, 80)!;
             return PlanParser.Short((noun == "تصمیم" ? "تصمیم" : noun == "امضا" ? "امضای" : "تأیید") + (by.Length > 0 ? by : Object(p) is { } o ? " " + o : who.Kind == ActorKinds.Initiator ? " " + (Lexicon.Applicants.Any(a => a.SequenceEqual(ComposerText.Words(who.Text).Select(Lexicon.Read))) ? PersianText.Clean(who.Text) : "آغازکننده") : ""), 80)!;
         }
+        // («کارشناس خرید فرم «استعلام قیمت» را پر می‌کند»)
+        // (but «صندوق وام را پرداخت می‌کند و فرم «پرداخت» را پر می‌کند»: what is done there)
+        if (_reading.FormOf(p) is { } form && p.Clauses.FirstOrDefault(c => c.HasVerb) is { } does && _reading.FormOf(does) is not null) return PlanParser.Short("تکمیل " + (ComposerText.Words(form)[0] == "فرم" ? form : "فرم " + form), 80)!;
         // «به نوبت بین … تقسیم می‌شود و … پاسخ داده شود»: the work, not how it is handed out
         // («خودرو را تخصیص می‌دهد»: whoever does it does just that)
         var worked = p.Clauses.Where(c => c.HasVerb && !(WorkNoun(c, p) is { } w && Lexicon.Route.Contains(w)
-            && !(w is "تخصیص" or "تحویل" or "ارسال" && p.Who.Any(x => x.Part is SaidActor.Subject or SaidActor.By && c.At.Contains(x.From)) && Object(p, c) is not null))).ToList();
+            && !(w is "تخصیص" or "تحویل" or "ارسال" && Object(p, c) is { } handed && p.Who.Any(x => x.Part is SaidActor.Subject or SaidActor.By && (c.At.Contains(x.From) || Lexicon.Goods.Contains(Lexicon.Read(ComposerText.Words(handed).FirstOrDefault() ?? ""))))))).ToList();
+        // («پاسخ می‌دهد و فرم را پر می‌کند: پاسخ، تاریخ پاسخ»: a form without a name tells nothing of the work)
+        if (p.Clauses.Count(c => c.HasVerb) > 1 || p.Labels.Count > 0) worked.RemoveAll(c => _reading.VerbNoun(c) is "پر" or "تکمیل" && c.At.FindIndex(i => text.Word(i) == "فرم") is >= 0 and var form0 && form0 + 1 < c.At.Count && text.Word(c.At[form0 + 1]) is "را" or "رو");
+        bool Done(Clause c) => text.Word(c.At[^1]) is "شود" or "میشود" or "گردد" or "میگردد" or "بشود" or "بشه" or "میشه" or "شه";
         // («کلید را بهش تحویل بدهند»: nothing else is said of it)
         if (worked.Count == 0 && p.Labels.Count == 0) worked = [.. p.Clauses.Where(c => c.HasVerb)];
+        // («شماره حواله را ثبت می‌کند و کالا را تحویل می‌دهد»: the work, not what is written down of it)
+        bool Writes(Clause c) => p.Labels.Any(l => l.From >= 0 && c.At.Contains(l.From)) && (_reading.VerbNoun(c) is "ثبت" or "وارد" or "درج" || c.At.Any(i => text.Word(i) is "نویسد" or "بنویسد" or "مینویسد" or "نویسند" or "مینویسند" or "نویسه" or "بنویسه" or "مینویسه"));
+        if (worked.Count > 1 && worked.Any(Writes)) worked = [.. worked.OrderBy(c => Writes(c) ? 1 : 0)];
         foreach (var clause in worked)
         {
+            // («و دوباره بازدید انجام شود»: not theirs)
+            _sayer = Done(clause) ? -1 : clause.Index;
+            if (Done(clause) && worked.Any(c => !Done(c) && c.Sentence == clause.Sentence && c.Index < clause.Index)) continue;
+            // («پیمانکار باید رفع نقص کند»)
+            if (clause.At.FindIndex(i => text.Word(i) == "رفع") is >= 0 and var mends && clause.At.Skip(mends).TakeWhile(i => !Lexicon.Finite.Contains(text.Word(i)) && !Lexicon.Continuous.Contains(text.Word(i)) && !Lexicon.JoinedVerb(text.Word(i))).ToList() is { Count: 2 or 3 } mended) return PlanParser.Short(text.Raw(mended), 80)!;
+            // («نقاط قوت را می‌نویسد و فرم «ارزیابی مدیر» را پر می‌کند»)
+            if (_reading.VerbNoun(clause) is "پر" or "تکمیل" && _reading.FormOf(clause) is { } filled) return PlanParser.Short("تکمیل " + (ComposerText.Words(filled)[0] == "فرم" ? filled : "فرم " + filled), 80)!;
             // («متصدی باجه احراز هویت می‌کند»: two words of one work)
             if (clause.At.Any(i => text.Word(i) == "احراز" && text.Word(i + 1) == "هویت") && p.Labels.Count == 0) return Named("احراز هویت", several ? by : "");
             var noun = WorkNoun(clause, p);
@@ -1091,7 +1123,14 @@ internal sealed partial class ReadingPlanner
             // «مصاحبه با همان کارشناس است»: the work itself
             if (thing is not null && Lexicon.Work.Contains(ComposerText.Norm(thing))) return Named(thing, by);
             var verb = noun is not null && (Lexicon.Work.Contains(noun) || Lexicon.WorkToo.Contains(noun) || Nominal.ContainsKey(noun)) ? Nominal.GetValueOrDefault(noun, Written(clause, noun)) : clause.At.Select(text.Word).Select(w => Verbs.GetValueOrDefault(w)).LastOrDefault(v => v is not null);
-            if (noun == "انجام" && thing is not null) return Named(thing, by);
+            // («گزارش را می‌بندد»: a contract alone is «منعقد»)
+            if (verb == "عقد" && !clause.At.Any(i => text.Word(i) is "قرارداد" or "قراردادها" or "تفاهم" or "تفاهمنامه" or "پیمان" or "موافقتنامه" or "عقد")) verb = "بستن";
+            // («پیمانکار کار را انجام می‌دهد»)
+            // («تیک می‌زند که کالا تحویل شد»: what is marked, not that something is settled)
+            if (noun is "مشخص" or "تعیین" or "اعلام" && thing is null && enters is null && p.Labels.Any(l => l.YesNo)) continue;
+            if (noun == "انجام" && thing is not null) return ComposerText.Norm(thing) == "کار" ? PlanParser.Short("انجام کار" + (by.Length > 0 ? " توسط" + by : ""), 80)! : Named(thing, by);
+            // («شماره بیمه‌نامه و تاریخ شروع پوشش را می‌نویسد»: what they write says more)
+            if (verb == "نوشتن" && thing is null && p.Labels.Count > 0) continue;
             if (verb is null || (noun is "ثبت" or "وارد" or "درج" && thing is null)) continue;
             // «اجرای تغییر», but «اجرا»
             if (thing is null && noun is "اجرا" or "امضا") verb = verb.TrimEnd('ی');
@@ -1099,6 +1138,10 @@ internal sealed partial class ReadingPlanner
             if (thing is not null && ComposerText.Norm(thing) is var called0 && (called0.StartsWith(ComposerText.Norm(verb) + " ", StringComparison.Ordinal) || called0.StartsWith(noun + " ", StringComparison.Ordinal))) return Named(thing, by);
             return Named(verb.TrimEnd('ٔ') + (thing is null ? "" : (verb.EndsWith('ٔ') ? "ٔ" : "") + " " + thing), by);
         }
+        _sayer = -1;
+        // («درصد و مدت کسر را ثبت می‌کند»: one word alone tells little)
+        if (p.Labels is [{ } one0, { } two0] && ComposerText.Words(one0.Label).Length == 1 && one0.Label.Length + two0.Label.Length <= 40) return PlanParser.Short($"ثبت {one0.Label} و {two0.Label}", 80)!;
+        if (p.Labels is [{ YesNo: true } mark]) return PlanParser.Short(ComposerText.Norm(mark.Label) == "کار انجام شد" ? "انجام کار" + (by.Length > 0 ? " توسط" + by : "") : "بررسی: " + mark.Label, 80)!;
         if (p.Labels.Count > 0) return PlanParser.Short("ثبت " + p.Labels[0].Label, 80)!;
         // («آن را به مشتری تحویل دهد و امضای مشتری را بگیرد»: the first of them)
         if (p.Clauses.FirstOrDefault(c => c.HasVerb && _reading.VerbNoun(c) == "تحویل") is { } hands) return Named("تحویل" + (Object(p, hands) is { } o1 ? " " + o1 : ""), by);
@@ -1178,7 +1221,7 @@ internal sealed partial class ReadingPlanner
         for (var k = ra; k + 1 < c.At.Count; k++)
             if (Lexicon.Work.Contains(text.Word(c.At[k])) && text.Word(c.At[k + 1]) == "و" && !text.Tokens[c.At[k]].InParens && !Who(c.At[k])) return text.Word(c.At[k]);
         // («کتاب تحویل داده می‌شود»)
-        if (_reading.VerbNoun(c) is "داده" or "گرفته" && c.At.FindLastIndex(i => text.Word(i) is "داده" or "گرفته") is > 0 and var given && (Lexicon.Work.Contains(text.Word(c.At[given - 1])) || Lexicon.WorkToo.Contains(text.Word(c.At[given - 1]))) && !Who(c.At[given - 1])) return text.Word(c.At[given - 1]);
+        if (_reading.VerbNoun(c) is "داده" or "گرفته" && c.At.FindLastIndex(i => text.Word(i) is "داده" or "گرفته") is > 0 and var given && (Lexicon.Work.Contains(text.Word(c.At[given - 1])) || Lexicon.WorkToo.Contains(text.Word(c.At[given - 1])) || text.Word(c.At[given - 1]) is "برگشت" or "عودت" or "اعاده") && !Who(c.At[given - 1])) return text.Word(c.At[given - 1]);
         if (_reading.VerbNoun(c) is { } verb && (Lexicon.Work.Contains(verb) || Lexicon.WorkToo.Contains(verb) || Nominal.ContainsKey(verb) || verb == "پاسخ")) return verb;
         for (var k = ra; k < c.At.Count; k++)
             if (Lexicon.Work.Contains(text.Word(c.At[k])) && !text.Tokens[c.At[k]].InParens && !Who(c.At[k])
@@ -1240,7 +1283,14 @@ internal sealed partial class ReadingPlanner
         string? Thing(IEnumerable<int> at)
         {
             // (neither how long it may take, nor whose duty it is)
-            var words = at.Where(i => !text.Durations.Any(d => i >= d.From && i <= d.To) && text.Word(i) is not ("ظرف" or "حداکثر" or "طی" or "مدت" or "میبایست" or "بایست" or "بایستی" or "باید" or "می")).SkipWhile(i => text.Starts(i, Lexicon.Leads) > 0 || text.Word(i) is "پس" or "از" or "ان" or "مسوولیت" or "وظیفه").ToList();
+            var words = at.Where(i => !text.Durations.Any(d => i >= d.From && i <= d.To) && text.Word(i) is not ("ظرف" or "حداکثر" or "طی" or "مدت" or "میبایست" or "بایست" or "بایستی" or "باید" or "می")).SkipWhile(i => text.Starts(i, Lexicon.Leads) > 0 || text.Word(i) is "پس" or "از" or "ان" or "مسوولیت" or "وظیفه" or "انتها").ToList();
+            // («بر اساس تعداد مهمان | پذیرایی را سفارش می‌دهد»: by what, not what)
+            if (words.FindIndex(i => text.Word(i) is "اساس" or "براساس" or "مبنای") is >= 0 and <= 1 and var by0)
+            {
+                var after = words.Skip(by0 + 1).ToList();
+                var known = Enumerable.Range(1, Math.Max(0, after.Count - 1)).Reverse().FirstOrDefault(n => _labels.Any(l => PlanParser.SameLabel(l.Label, text.Raw([.. after.Take(n)]))));
+                words = [.. after.Skip(known > 0 ? known : after.Count)];
+            }
             // («ماهی یک بار | پیشرفت پروژه»، «بعد از جلسه | کارت را …»: when; «فوراً | حساب»: how)
             words = [.. words.Where(i => !p.Asides.Any(x => i >= x.From && i <= x.To) && !Lexicon.Manner.Contains(text.Word(i)))];
             while (words.Count > 1 && text.Word(words[0]) is "بار" or "نوبت" or "دفعه") words.RemoveAt(0);
@@ -1248,6 +1298,8 @@ internal sealed partial class ReadingPlanner
             if (words.Count > 2 && text.Word(words[0]) is "بین" or "میان" && words.FindIndex(i => text.Word(i) is "ها" or "های" || text.Word(i).EndsWith("ها", StringComparison.Ordinal)) is > 0 and var among && among + 1 < words.Count) words.RemoveRange(0, among + 1);
             while (words.Count > 1 && text.Word(words[^1]) is "ابتدا" or "مذکور" or "واصله" or "فوق" or "مربوطه" or "خود" or "نیز" or "سپس") words.RemoveAt(words.Count - 1);
             while (words.Count > 1 && text.Word(words[^1]) is "بر" or "عهده" or "با" or "هم") words.RemoveAt(words.Count - 1);
+            // («دفاعیه‌اش»: whose it is)
+            while (words.Count > 1 && text.Word(words[^1]) is "اش" or "شان" or "شون") words.RemoveAt(words.Count - 1);
             // «آخر کار هم | برگهٔ تسویه صادر بشه»، «او باید | پایانه را …»
             words = [.. words.Skip(words.FindLastIndex(i => text.Word(i) is "هم" or "نیز" or "او" or "وی" or "ایشان") + 1)];
             // («یک نفر … را بارگذاری می‌کند»، «ایشان …»: who, not what)
@@ -1447,13 +1499,21 @@ internal sealed partial class ReadingPlanner
         for (var i = 2; i < Plan.Steps.Count; i++)
         {
             if (Plan.Steps[i] is not { Kind: StepKinds.Decision, OnlyIf: null } asks || asks.Branches.Where(b => b.Steps.Count > 0).ToList() is not [{ When: { } when, Steps: [.., { Kind: StepKinds.End }] } ends] || ends.Steps.Any(s => s.Kind is not (StepKinds.Notify or StepKinds.End))) continue;
-            var fields = TextEvidence.Conditions([asks]).Select(c => c.Field).ToList();
-            if (fields.Count == 0 || fields.Any(string.IsNullOrWhiteSpace)) continue;
-            var found = Plan.Steps.FindLastIndex(i - 1, i, s => s is { OnlyIf: null, Kind: StepKinds.Task or StepKinds.Approval } && fields.All(f => s.Fills.Any(x => PlanParser.SameLabel(x, f!))));
-            if (found < 0 || i - found < 2 || Plan.Steps.Skip(found + 1).Take(i - found - 1).Any(s => s is not { Kind: StepKinds.Approval, OnlyIf: null, Fills.Count: 0 })) continue;
+            if (TextEvidence.Conditions([asks]).Any(c => c.All.Count + c.Any.Count == 0 && string.IsNullOrWhiteSpace(c.Field))) continue;
+            var fields = TextEvidence.Compared([asks]).ToList();
+            if (fields.Count == 0) continue;
+            // (what whoever starts entered is there already)
+            bool Entered(int by, string f) => Plan.Steps.Take(by + 1).Any(s => s is { OnlyIf: null, Kind: StepKinds.Task or StepKinds.Approval } && s.Fills.Any(x => PlanParser.SameLabel(x, f)));
+            var later = fields.Where(f => Entered(i - 1, f)).ToList();
+            if (later.Count == 0 || fields.Count != later.Count && fields.Except(later).Any(f => !_labels.Any(l => PlanParser.SameLabel(l.Label, f)))) continue;
+            var found = Plan.Steps.FindLastIndex(i - 1, i, s => s is { OnlyIf: null, Kind: StepKinds.Task or StepKinds.Approval } && later.Any(f => s.Fills.Any(x => PlanParser.SameLabel(x, f))));
+            if (found >= 0 && !later.All(f => Entered(found, f))) continue;
+            // («فرم نظر …، فرم حکم …. اگر رئیس شعبه مخالف بود درخواست رد می‌شود»: after the last of them it would end what is at its end anyway)
+            var last = i == Plan.Steps.Count - 1 && asks.Branches.All(b => b.Steps.Count == 0 || b == ends);
+            if (found < 0 || i - found < 2 || !last && Plan.Steps.Skip(found + 1).Take(i - found - 1).Any(s => s is not { Kind: StepKinds.Approval, OnlyIf: null, Fills.Count: 0 })) continue;
             Plan.Steps.RemoveAt(i);
             Plan.Steps.Insert(found + 1, asks);
-            Notes.Add($"«{when.Text}» همان‌جا که «{fields[0]}» ثبت می‌شود (پس از «{Plan.Steps[found].Name}») سنجیده می‌شود، تا درخواستی که رد می‌شود برای تأیید پیش دیگران نرود.");
+            Notes.Add($"«{when.Text}» همان‌جا که «{fields[0]}» ثبت می‌شود (پس از «{Plan.Steps[found].Name}») سنجیده می‌شود، تا درخواستی که رد می‌شود به مرحله‌های بعد نرود.");
         }
     }
 
@@ -1617,6 +1677,8 @@ internal sealed partial class ReadingPlanner
     {
         var name = Purpose().Replace(PersianText.Clean(words).Trim(), "");
         name = Regex.Replace(name, @"\s+(?:ما|خود|خودش|هم|نیز|زیر|یک|بانک\s+ما)$", "");
+        // («هزینه‌هایش»: whose they are is no name)
+        name = Regex.Replace(name, @"(?<=\p{L}[\u200c]?ها)(?:ی?(?:ش|شان|شون))$", "");
         var said = ComposerText.Words(name).Select(Lexicon.Read).ToList();
         if (said.Count(w => w is not ("ها" or "های" or "هایی" or "ی")) is < 2 or > 10) return null;
         // («تأیید پوستر تبلیغاتی شعبه‌ها», but not «تأیید مدیر مالی»)
@@ -1636,7 +1698,7 @@ internal sealed partial class ReadingPlanner
         var text = _reading.Text;
         if (text.Clauses.FirstOrDefault(c => c.Key == "name" && c.At.Count is > 0 and <= 12) is { } named) return PlanParser.Short(text.Raw(named.At), 120);
         if (text.Structured && text.Clauses.FirstOrDefault() is { Stage: 0, HasVerb: false, At.Count: >= 2 and <= 12 } line) return PlanParser.Short(text.Raw(line.At), 120);
-        return AskedFor() ?? (Registered() is { } registered ? Fits(registered) : null);
+        return AskedFor() ?? (_reading.RequestedThing is { } asked ? Fits(asked) : null) ?? (Registered() is { } registered ? Fits(registered) : null);
     }
 
     /// <summary>What the first sentence registers («درخواست خرید»).</summary>
@@ -1673,6 +1735,8 @@ internal sealed partial class ReadingPlanner
             // («فرم دوم «داوری» است»: another form of it)
             if (text.Word(c.At[from]) is "دوم" or "سوم" or "چهارم" or "بعدی" or "دیگر" || text.Tokens[c.At[from]].Quoted) continue;
             var words = c.At.Skip(from).TakeWhile((i, k) => (k == 0 || !text.Tokens[i].Comma) && !text.Tokens[i].InParens && text.Word(i) is not ("را" or "با" or "از" or "خود" or "به" or "توسط" or "که") && !Lexicon.Finite.Contains(text.Word(i)) && !Lexicon.Continuous.Contains(text.Word(i)) && !Lexicon.Work.Contains(text.Word(i)) || (Lexicon.Work.Contains(text.Word(i)) && i == c.At[from] + 1 && !(Lexicon.Continuous.Contains(text.Word(i + 1)) || Lexicon.Finite.Contains(text.Word(i + 1)) || Lexicon.JoinedVerb(text.Word(i + 1))))).Take(7).ToList();
+            // («پرونده تشکیل می‌دهد»: what is done to it)
+            if (words.Count >= 2 && text.Word(words[^1]) is "تشکیل" or "باز" or "ایجاد" or "تهیه" or "ارایه" or "تکمیل" && words[^1] + 1 < text.Tokens.Count && (Lexicon.Continuous.Contains(text.Word(words[^1] + 1)) || Lexicon.JoinedVerb(text.Word(words[^1] + 1)))) words.RemoveAt(words.Count - 1);
             if (words.Count >= 2) return PlanParser.Short(text.Raw(words), 120);
             // «شکایت خود را»: whose it is («درخواست متقاضی» says nothing)
             if (words.Count == 1 && text.Word(words[0]) is not ("درخواست" or "فرم" or "تقاضا" or "اطلاعات") && start.Who.FirstOrDefault()?.Actor is { Kind: ActorKinds.Initiator } who)

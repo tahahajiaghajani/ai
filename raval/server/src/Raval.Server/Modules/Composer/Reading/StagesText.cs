@@ -47,7 +47,7 @@ internal static partial class StagesText
     /// <summary>The list with its stages on lines and every one of them said of somebody or of something; null when the text is no such list.</summary>
     public static string? Rewrite(string text, IReadOnlyList<(string Kind, string Name)> names, List<string>? remarks = null)
     {
-        var now = text;
+        var now = Relay(text, names, remarks);
         if (Backward().Matches(now).Count > 0 && !now.Contains('→')) now = Backward().Replace(now, " → ");
         now = People(now, names, remarks);
         now = Lines(now);
@@ -89,19 +89,39 @@ internal static partial class StagesText
         if (silent.Count > 0) Say([hands[0], .. silent]);
         return text[..chain.Index] + "\n" + string.Join('\n', told.Select((x, i) => $"{i + 1}- {x}")) + "\n" + after.Trim();
 
-        string Hand(string who, int at) => at == 0 && Named(who, names) is { Kind: ActorKinds.Initiator } ? $"{who} درخواست را ثبت می‌کند" : Over(who) ? $"{who} تأیید می‌کند" : $"{who} رسیدگی می‌کند";
-        static bool Over(string who) => ComposerText.Words(who).Select(Lexicon.Read).FirstOrDefault() is "مدیر" or "رییس" or "معاون" or "سرپرست" or "مدیرعامل" or "کمیته" or "کمیسیون" or "هیات" or "شورا" or "شورای" or "مدیران";
-        void Say(List<string> hands)
-        {
-            var (over, others) = (hands.Where(Over).ToList(), hands.Skip(1).Where(x => !Over(x)).ToList());
-            remarks?.Add($"شرح فقط می‌گوید پرونده به ترتیب به چه کسانی می‌رسد. {(over.Count > 0 ? $"برای {string.Join("، ", over.Select(x => $"«{x}»"))} «تأیید» گذاشته شد" : "")}{(over.Count > 0 && others.Count > 0 ? " و " : "")}{(others.Count > 0 ? $"برای {string.Join("، ", others.Select(x => $"«{x}»"))} «رسیدگی»" : "")}؛ اگر کار دیگری دارند، بگویید.");
-        }
+        string Hand(string who, int at) => StagesText.Hand(who, at, names);
+        void Say(List<string> hands) => Assumed(hands, remarks);
+    }
+
+    /// <summary>What somebody does who is only named: the first asks, whoever heads others approves, the rest see to it.</summary>
+    private static string Hand(string who, int at, IReadOnlyList<(string Kind, string Name)> names) =>
+        at == 0 && Named(who, names) is { Kind: ActorKinds.Initiator } ? $"{who} درخواست را ثبت می‌کند" : Over(who) ? $"{who} تأیید می‌کند" : $"{who} رسیدگی می‌کند";
+
+    /// <summary>
+    /// «متصدی باجه شروع می‌کند، بعد کارشناس اعتبارات و بعد رئیس شعبه»: whose hands it goes through, told in a sentence; each does it in a sentence of their own.
+    /// </summary>
+    internal static string Relay(string text, IReadOnlyList<(string Kind, string Name)> names, List<string>? remarks) => InTurn().Replace(text, m =>
+    {
+        var hands = m.Groups["b"].Captures.Select(c => c.Value.Trim()).Prepend(m.Groups["a"].Value.Trim()).ToList();
+        if (!hands.All(x => Whole(x, names))) return m.Value;
+        Assumed(hands, remarks);
+        return $"{hands[0]} درخواست را ثبت می‌کند. {string.Join(". ", hands.Skip(1).Select((x, i) => Hand(x, i + 1, names)))}{(m.Groups["e"].Value.Length > 0 ? m.Groups["e"].Value : ".")}";
+    });
+
+    [GeneratedRegex(@"(?<=^|[.\n؛]\s*)(?<a>[^\s.،,؛:()«»][^.،,؛:()«»\n]{1,50}?)\s+(?:(?:کار|درخواست|فرایند|پرونده|آن)\s+را\s+)?(?:شروع|آغاز|ثبت)\s+می[\s\u200c]?(?:کنن?د|کنه)(?:\s*(?:[،,]|\sو)\s*(?:بعد(?:\s+از\s+آن)?|سپس|بعدش|پس\s+از\s+آن|و\s+بعد|و\s+سپس|در\s+(?:آخر|نهایت|پایان)|آخر)\s+(?<b>[^\s.،,؛:()«»](?:(?!\sو\s(?:بعد|سپس|در\s))[^.،,؛:()«»\n]){1,50})){2,8}\s*(?<e>[.\n]|$)")] private static partial Regex InTurn();
+
+    private static bool Over(string who) => ComposerText.Words(who).Select(Lexicon.Read).FirstOrDefault() is "مدیر" or "رییس" or "معاون" or "سرپرست" or "مدیرعامل" or "کمیته" or "کمیسیون" or "هیات" or "شورا" or "شورای" or "مدیران";
+
+    private static void Assumed(List<string> hands, List<string>? remarks)
+    {
+        var (over, others) = (hands.Where(Over).ToList(), hands.Skip(1).Where(x => !Over(x)).ToList());
+        remarks?.Add($"شرح فقط می‌گوید پرونده به ترتیب به چه کسانی می‌رسد. {(over.Count > 0 ? $"برای {string.Join("، ", over.Select(x => $"«{x}»"))} «تأیید» گذاشته شد" : "")}{(over.Count > 0 && others.Count > 0 ? " و " : "")}{(others.Count > 0 ? $"برای {string.Join("، ", others.Select(x => $"«{x}»"))} «رسیدگی»" : "")}؛ اگر کار دیگری دارند، بگویید.");
     }
 
     /// <summary>Somebody's name between two arrows: words, taken whole.</summary>
     private const string Hands = @"(?>[\p{L}\u200c]+(?:[ ]+[\p{L}\u200c]+){0,8})";
 
-    [GeneratedRegex(@"(?<=^|\n|:[ \t]*)[ \t]*(?<c>" + Hands + @"(?:\s*(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*" + Hands + @"){2,12})[ \t]*(?=[.؛\n]|$)")] private static partial Regex Chain();
+    [GeneratedRegex(@"(?=[\p{L}\u200c])(?<=^[ \t]*|\n[ \t]*|:[ \t]*)(?<c>" + Hands + @"(?:\s*(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*" + Hands + @"){2,12})[ \t]*(?=[.؛\n]|$)")] private static partial Regex Chain();
     [GeneratedRegex(@"\s*(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*")] private static partial Regex Forward();
 
     /// <summary>«مرحله ۱: … . مرحله ۲: …» in one paragraph: each on its line.</summary>
@@ -166,7 +186,7 @@ internal static partial class StagesText
     [GeneratedRegex(@"^(?:(?<i>[^:\n→]{2,80}):[ \t]*)?(?<f>[^\n:→]{3,160}(?:→[^\n:→]{2,160}){2,20})$", RegexOptions.Multiline)] private static partial Regex Flow();
 
     /// <summary>The parts of a list between its commas, none of them inside brackets.</summary>
-    private static List<string> Split(string list)
+    internal static List<string> Split(string list)
     {
         var parts = new List<string>();
         var (depth, from) = (0, 0);
@@ -188,7 +208,7 @@ internal static partial class StagesText
     [GeneratedRegex(@"^(?:و\s+)?(?:سپس|بعد(?:\s+از\s+آن)?|پس\s+از\s+آن|در\s+نهایت|نهایتاً|در\s+پایان|ابتدا|اول)?\s+(?=\p{L})|^و\s+")] private static partial Regex Then();
 
     /// <summary>The work an item begins with («ثبت»، «تأیید نهایی»): its noun, and where what it is done to begins; null for anything else, a sentence too.</summary>
-    private static (string Noun, int Words)? Work(string item)
+    internal static (string Noun, int Words)? Work(string item)
     {
         var words = ComposerText.Words(Rest().Replace(item, "", 1)).Select(Lexicon.Read).ToArray();
         if (words.Length is 0 or > 14 || words.Any(w => Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || Lexicon.Finite.Contains(w) && !Lexicon.NounVerbs.Contains(w) && w is not ("رسید" or "شد")) || words.Contains("را")) return null;
@@ -214,10 +234,10 @@ internal static partial class StagesText
         });
     }
 
-    [GeneratedRegex(@"(?<=^|\n|[.؛;]\s*)(?<b>[ \t]*(?:[-–—•▪●*]|\(?[0-9۰-۹]{1,2}[ \t]*[.)\-–])?[ \t]*)(?<w>\p{L}[\p{L}\u200c ]{2,40}?)[ \t]*[:：][ \t]*(?<p>\p{L}[\p{L}\u200c ٔ]{2,60}?)[ \t]*(?<r>\([^()\n]{2,120}\))?[ \t]*(?=[.؛;\n]|$)")] private static partial Regex Whose();
+    [GeneratedRegex(@"(?<=^|[\n.؛;])(?<b>(?:[ \t]*(?:[-–—•▪●*]|\(?[0-9۰-۹]{1,2}[ \t]*[.)\-–]))?[ \t]*)(?<w>\p{L}[\p{L}\u200c ]{2,40}?)[ \t]*[:：][ \t]*(?<p>\p{L}[\p{L}\u200c ٔ]{2,60}?)[ \t]*(?<r>\([^()\n]{2,120}\))?[ \t]*(?=[.؛;\n]|$)")] private static partial Regex Whose();
 
     /// <summary>The words are somebody's name, whole.</summary>
-    private static bool Whole(string words, IReadOnlyList<(string Kind, string Name)> names) => Named(words, names) is not null;
+    internal static bool Whole(string words, IReadOnlyList<(string Kind, string Name)> names) => Named(words, names) is not null;
 
     private static PlanActor? Named(string words, IReadOnlyList<(string Kind, string Name)> names)
     {
@@ -276,8 +296,11 @@ internal static partial class StagesText
     }
 
     /// <summary>«ثبت مبلغ توسط انباردار» → «انباردار مبلغ را ثبت می‌کند»، «تأیید نهایی مدیرعامل» → «مدیرعامل تأیید نهایی می‌کند»; null where nobody is named so.</summary>
-    private static string? ByWhom(string item, IReadOnlyList<(string Kind, string Name)> names)
+    internal static string? ByWhom(string item, IReadOnlyList<(string Kind, string Name)> names)
     {
+        // («خرید توسط گروه کارپردازان با فرم شامل شماره فاکتور و مبلغ نهایی»: what they enter there)
+        if (WithForm().Match(item) is { Success: true } with && ByWhom(with.Groups["i"].Value, names) is { } fills)
+            return $"{fills} و فرم{(with.Groups["n"].Success ? $" «{with.Groups["n"].Value.Trim()}»" : "")} را پر می‌کند: {with.Groups["f"].Value.Trim()}";
         var rest = Rest().Match(item) is { Success: true } r ? r.Groups["r"].Value : "";
         var said = rest.Length > 0 ? item[..^rest.Length].TrimEnd() : item;
         // («ثبت درخواست (نام کالا، تعداد) توسط کارمند»)
@@ -288,7 +311,9 @@ internal static partial class StagesText
         if (Hand0().Match(rest) is { Success: true } hand && Whole(hand.Groups["p"].Value.Trim(), names) && Work(said) is not null)
             // (what else is said after it is read as it stands: «سفارش (رئیس شعبه): تعداد نفرات، فصل …»)
             return rest[hand.Length..].Trim() is var more && (more.Length == 0 || Rest().Match(more) is { Success: true, Index: 0 }) ? Told(hand.Groups["p"].Value.Trim(), said, more) : null;
-        if (By().Match(said) is { Success: true } by && Whole(by.Groups["p"].Value.Trim(), names) && Work(by.Groups["w"].Value) is not null) return Told(by.Groups["p"].Value.Trim(), by.Groups["w"].Value.Trim(), rest);
+        if (By().Match(said) is { Success: true } by && (Whole(by.Groups["p"].Value.Trim(), names) || Titled(by.Groups["p"].Value)) && Work(by.Groups["w"].Value) is not null) return Told(by.Groups["p"].Value.Trim(), by.Groups["w"].Value.Trim(), rest);
+        // («نظرسنجی از مشتری»: he is who says it)
+        if (Polls().Match(said) is { Success: true } polls && (Whole(polls.Groups["p"].Value.Trim(), names) || Titled(polls.Groups["p"].Value))) return $"{polls.Groups["p"].Value.Trim()} نظر خود را ثبت می‌کند{(rest.Length > 0 ? " " + rest : "")}";
         // (the work, and then a name whole: «تأیید مدیر مستقیم»)
         if (Work(said) is not { } work) return null;
         var words = said.Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -298,14 +323,20 @@ internal static partial class StagesText
         return Told(string.Join(' ', words.Skip(work.Words)), string.Join(' ', words.Take(work.Words)), rest);
     }
 
-    private static string Told(string who, string work, string rest)
+    internal static string Told(string who, string work, string rest)
     {
         var done = Done(rest.Length > 0 ? work + " " + rest : work, active: true);
         // («در صورتی که … باشد، …»: whoever it is comes after it)
         return If().IsMatch(done) && done.LastIndexOf('،') is > 0 and var comma ? $"{done[..(comma + 1)]} {who}{done[(comma + 1)..]}" : $"{who} {done}";
     }
 
+    [GeneratedRegex(@"^(?<i>[^()«»:]{3,100}?)\s+(?:با|به\s+همراه|از\s+طریق)\s+(?:یک\s+)?فرم(?:ی)?\s+(?:«(?<n>[^«»\n]{2,60})»\s*)?(?:که\s+)?(?:شامل|دارای|حاوی|با\s+فیلد(?:های)?|با)\s*:?\s+(?<f>\S[^\n]{2,400})$")] private static partial Regex WithForm();
     [GeneratedRegex(@"^(?<w>.+?)\s+توسط\s+(?<p>.+)$")] private static partial Regex By();
+    [GeneratedRegex(@"^(?:نظرسنجی|نظرخواهی|رضایت[\s\u200c]*سنجی|نظر[\s\u200c]سنجی)\s+از\s+(?<p>[^()]{2,60})$")] private static partial Regex Polls();
+
+    /// <summary>What stands after «توسط» is a title, also one no list has («اپراتور تماس»).</summary>
+    internal static bool Titled(string who) => ComposerText.Words(who).Select(Lexicon.Read).ToArray() is { Length: >= 1 and <= 5 } words && (Lexicon.Jobs.Contains(words[0]) || Lexicon.Professions.Contains(words[0]) || Lexicon.Doer(words[0]))
+        && !words.Any(w => w is "و" or "یا" or "در" or "به" or "از" or "با" or "را" or "که" or "برای" || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || Lexicon.Finite.Contains(w) && !Lexicon.NounVerbs.Contains(w));
     [GeneratedRegex(@"^\((?<p>[\p{L}\u200c ]{2,60})\)")] private static partial Regex Hand0();
     [GeneratedRegex(@"^(?<w>[^()]{3,80}?)\s*(?<b>\([^()]{3,300}\))\s*توسط\s+(?<p>[^()]{2,60})$")] private static partial Regex Between();
     [GeneratedRegex(@"^(?<w>[^()]{2,60}?)\s+در\s+(?<p>[^()]{3,40})$")] private static partial Regex At();
@@ -358,7 +389,9 @@ internal static partial class StagesText
         var parts = new List<string>();
         var from = 0;
         foreach (Match and in And().Matches(said))
-            if (Work(said[from..and.Index]) is { } before && before.Words < ComposerText.Words(said[from..and.Index]).Length && Work(said[(and.Index + and.Length)..]) is not null) { parts.Add(said[from..and.Index]); from = and.Index + and.Length; }
+            // («پرداخت و ثبت شماره حواله»: what is written down is not what is paid)
+            if (Work(said[from..and.Index]) is { } before && Work(said[(and.Index + and.Length)..]) is { } after && (before.Words < ComposerText.Words(said[from..and.Index]).Length
+                || Writes.Contains(after.Noun) && !Writes.Contains(before.Noun) && !Lexicon.Approve.Contains(before.Noun) && !Lexicon.Review.Contains(before.Noun) && ComposerText.Words(said[(and.Index + and.Length)..]).Select(Lexicon.Read).Skip(after.Words).FirstOrDefault() is { } thing && Lexicon.Data.Contains(thing) && before.Noun != "محاسبه")) { parts.Add(said[from..and.Index]); from = and.Index + and.Length; }
         parts.Add(said[from..]);
         return parts;
     }
@@ -380,7 +413,7 @@ internal static partial class StagesText
         var gives = active && Becomes.GetValueOrDefault(Lexicon.Read(ComposerText.Norm(words[nouns - 1])))?.EndsWith(" داده", StringComparison.Ordinal) == true;
         if (gives) does = "می‌دهد";
         // («تأیید نهایی»، «پرداخت»: the work alone)
-        if (thing.Length == 0) return active ? $"{noun} {does}" : $"{string.Join(' ', words.Take(nouns))} انجام می‌شود";
+        if (thing.Length == 0) return active ? words is [var alone] && ComposerText.Norm(alone) == "خرید" ? "خرید را انجام می‌دهد" : $"{noun} {does}" : $"{string.Join(' ', words.Take(nouns))} انجام می‌شود";
         // («بازدید از محل»، «مصاحبه با متقاضی»، «اطلاع به مشتری»)
         if (ComposerText.Norm(words[nouns]) is "از" or "با" or "به" or "بر" or "در") return $"{thing} {noun} {(ComposerText.Norm(noun) is "اطلاع" ? active ? "می‌دهد" : "داده می‌شود" : does)}";
         return active ? $"{thing} را {noun} {does}" : $"{thing} {noun} {does}";

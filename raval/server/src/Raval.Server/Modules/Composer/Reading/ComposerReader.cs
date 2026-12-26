@@ -84,9 +84,7 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
         var reading = Reading(names, description, instructions, proposed);
         if (ReadingPlanner.Make(reading, ids) is not { } read) return null;
         var plan = read.Plan;
-        if (!string.IsNullOrWhiteSpace(name)) plan.Name = name.Trim();
-        // («یه فرم ضمانت‌نامه می‌خوام با گردش کارش. …»: how it was asked for)
-        else if (string.IsNullOrWhiteSpace(plan.Name) || ComposerText.Words(plan.Name)[0] is "یک" or "یه") plan.Name = ProcessName.Of(description) ?? plan.Name;
+        plan.Name = ProcessName.Settle(plan.Name, name, description, reading);
         plan.Summary = Summary(plan);
         var added = new List<ReadingForms.Added>();
         plan.Forms = ReadingForms.Make(read, reading, added);
@@ -109,7 +107,7 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
         KnownForms.InSteps(plan, catalog, read.Steps.GroupBy(s => s.Step.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => Said(reading, g.First().Passage), StringComparer.Ordinal));
         added.RemoveAll(a => PlanParser.FindField(plan, a.Label) is null);
         // what a condition compares and nobody is said to enter is entered at the start — but the days between two dates are counted from them
-        foreach (var f in TextEvidence.Conditions(PlanParser.Flatten(plan.Steps)).Select(c => c.Field).OfType<string>().Distinct().ToList())
+        foreach (var f in TextEvidence.Compared(PlanParser.Flatten(plan.Steps)).Distinct().ToList())
             if (PlanParser.FindField(plan, f) is null && !Counted(plan, reading, read.Notes, f)) read.Notes.Add($"شرح نمی‌گوید چه کسی «{f}» را وارد می‌کند؛ در فرم آغاز پرسیده می‌شود.");
         var evidence = new TextEvidence(reading);
         var unread = Quoted(read.Unread.Where(c => c.Part == 0).GroupBy(c => c.Sentence).Select(g => reading.Text.Raw([.. g.SelectMany(c => c.At).Order()]))
@@ -146,12 +144,15 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
                 notes.Add($"«{label}» در شرح مقایسه می‌شود و کسی آن را وارد نمی‌کند؛ از «{change.First}» و «{change.Last}» خودکار حساب می‌شود.");
                 return true;
             }
-        if (WorkedOut.OfDates(label, [.. reading.Passages.SelectMany(p => p.Labels)]) is not { } days || PlanParser.FindField(plan, days.First) is null) return false;
+        // («اگر بیشتر از ۴ ساعت بود»: from when to when; minutes are asked for)
+        var hours = !TextEvidence.Conditions(PlanParser.Flatten(plan.Steps)).Any(c => c.Field is { } f && PlanParser.SameLabel(f, label) && c.Value?.Contains("دقیقه", StringComparison.Ordinal) == true)
+            ? WorkedOut.OfTimes(label, [.. reading.Passages.SelectMany(p => p.Labels)]) : null;
+        if ((WorkedOut.OfDates(label, [.. reading.Passages.SelectMany(p => p.Labels)]) ?? hours) is not { } days || PlanParser.FindField(plan, days.First) is null) return false;
         foreach (var section in plan.Forms.SelectMany(f => f.Sections))
         {
             var at = section.Fields.FindIndex(f => PlanParser.SameLabel(f.Label, days.Last));
             if (at < 0) continue;
-            section.Fields.Insert(at + 1, new PlanField { Label = label, Type = "number", Step = section.Fields[at].Step, Formula = days.Formula, Help = ComposerText.Words(label).Contains("روز") ? null : "خودکار حساب می‌شود، به روز" });
+            section.Fields.Insert(at + 1, new PlanField { Label = label, Type = "number", Step = section.Fields[at].Step, Formula = days.Formula, Help = ComposerText.Words(label).Any(w => w is "روز" or "ساعت") ? null : $"خودکار حساب می‌شود، به {(days == hours ? "ساعت" : "روز")}" });
             notes.Add($"«{label}» در شرح مقایسه می‌شود و کسی آن را وارد نمی‌کند؛ از «{days.First}» تا «{days.Last}» خودکار شمرده می‌شود.");
             return true;
         }
