@@ -1098,8 +1098,11 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   the installation ended before each start, an error exit code when PostgreSQL ends so Windows' recovery actions
   restart it; virtual account `NT SERVICE\RavalDB`, ACLs on the data dir), database + app role
   + extensions (`vector`, `pg_trgm`, `citext`, `pgcrypto`), migrations (an upgrade's after a safety dump into the
-  backups folder's `pre-upgrade-<time>`, under the backups' room rule — refused when the estimate leaves under 2 GB,
-  watched while written, its folder taken away when it fails, its size recorded once migrated; `--no-backup` skips it),
+  backups folder's `pre-upgrade-<time>`, under the backups' room rule — refused before it is written when a measured
+  size (`BackupService.NextDump`: a dump recorded, or a good backup of the last week) leaves under 2 GB or the disk is
+  under 2 GB already (a database never measured is not refused on the guess from its tables' data, two or three times
+  the dump, which held upgrades on disks the dump fitted), watched while written, its folder taken away when it fails,
+  its size recorded once migrated; `--no-backup` skips it),
   TLS (bank PFX or a generated
   self-signed certificate for the host name), app service `Raval` (`sc.exe`, virtual account, delayed auto
   start, recovery restart, depends on RavalDB), firewall rule, `setup-url.txt` with the first-run link, model

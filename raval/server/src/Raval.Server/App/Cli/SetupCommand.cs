@@ -588,11 +588,11 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
     /// <summary>
     /// The safety backup before migrations: pg_dump of the database into <c>pre-upgrade-&lt;time&gt;</c> of the backups
     /// folder (the newest three kept), with raval.json without its secrets and a manifest. Like every backup it leaves
-    /// 2 GB free on its folder's disk: refused before it is written when the estimate says it would not
-    /// (<see cref="BackupService.DumpEstimate"/>, which reads a database of any version), stopped — pg_dump killed — when the
-    /// disk runs out while it is written (<see cref="RoomWatch"/>); a backup that fails takes its folder away. A development
-    /// setup goes on without it; an installation's stops before migrating anything. Returns the dump's size and the
-    /// tables' data as it began, which <see cref="MigrateAndSeed"/> records once migrated, or null when none was written.
+    /// 2 GB free on its folder's disk: refused before it is written when a measured size says it would not
+    /// (<see cref="SafetyRoom"/>), stopped — pg_dump killed — when the disk runs out while it is written
+    /// (<see cref="RoomWatch"/>); a backup that fails takes its folder away. A development setup goes on without it; an
+    /// installation's stops before migrating anything. Returns the dump's size and the tables' data as it began, which
+    /// <see cref="MigrateAndSeed"/> records once migrated, or null when none was written.
     /// </summary>
     private async Task<(long Dump, long? Tables)?> PreUpgradeBackup(int pending)
     {
@@ -647,24 +647,35 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         }
     }
 
-    /// <summary>Why the safety backup would not fit on the backups folder's disk (<see cref="BackupService.RoomRefusal"/>:
-    /// the dump as <see cref="BackupService.DumpEstimate"/> takes it), or null; a database that cannot be asked is not
-    /// checked (pg_dump then says why it cannot reach it).</summary>
+    /// <summary>
+    /// Why the safety backup would not fit on the backups folder's disk (<see cref="BackupService.RoomRefusal"/>), or null.
+    /// Only a measured size refuses it before it is written — a dump recorded, or a good backup of the last week
+    /// (<see cref="BackupService.NextDump"/>): a database no dump was measured of (an upgrade from a version before the
+    /// measures whose nightly backups are off) has only the guess from its tables' data, two or three times what pg_dump
+    /// writes, which would hold the upgrade and its stopped services on a disk the dump fits. Such a dump is refused before
+    /// it begins only when the disk is under 2 GB already; otherwise it is written while the watch stops it before less is
+    /// left (<see cref="RoomWatch"/>). A database that cannot be asked is not checked (pg_dump then says why it cannot reach
+    /// it).
+    /// </summary>
     private async Task<string?> SafetyRoom(string advice)
     {
-        long dump;
+        BackupService.DumpSize dump;
         try
         {
             await using var c = new NpgsqlConnection(PgServer.ConnectionString(_cfg.Db.Host, _cfg.Db.Port, _cfg.Db.Database, _cfg.Db.Username, _cfg.Db.Password ?? "", 15));
             await c.OpenAsync();
-            dump = await BackupService.DumpEstimate(c, CancellationToken.None);
+            dump = await BackupService.NextDump(c, CancellationToken.None);
         }
         catch (Exception e) when (e is NpgsqlException or InvalidOperationException)
         {
             log.Warn($"the room the safety backup needs was not checked: {e.Message}");
             return null;
         }
-        return BackupService.RoomRefusal(_cfg.BackupsDir, Backups.VolumeOf, dump, "the safety backup of the database", advice);
+        if (dump.Measured) return BackupService.RoomRefusal(_cfg.BackupsDir, Backups.VolumeOf, dump.Bytes, "the safety backup of the database", advice);
+        log.Info($"no dump of this database was measured yet (by its tables' data it might take up to {ModelFiles.FormatSize(dump.Bytes)}, usually a " +
+                 $"half or a third of that): the safety backup is written while its disk is watched, and stopped before less than " +
+                 $"{BackupService.MinFreeLeft >> 30} GB is left");
+        return BackupService.RoomRefusal(_cfg.BackupsDir, Backups.VolumeOf, 0, "the safety backup of the database", advice);
     }
 
     // ----- first run, models -----------------------------------------------------------------------------------------

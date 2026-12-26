@@ -512,11 +512,14 @@ public class PackageCliTests
     /// <summary>
     /// The safety backup `raval setup` takes before it migrates keeps the backups' room rule: before, it wrote a whole dump
     /// into the backups folder without a look at the room, nothing watching the disk, and left its folder behind when it
-    /// failed. It is now refused before it is written when the estimate says it would leave under 2 GB on the folder's
+    /// failed. It is now refused before it is written when a measured size says it would leave under 2 GB on the folder's
     /// disk, stopped when the disk runs out while it is written, and takes its folder away either way (a development setup
     /// goes on without it, as before; an installation's stops before migrating anything); the dump it writes is recorded
-    /// for the next backup's estimate once the migrations made the table. The disk of the backups folder is one the test
-    /// makes: its free room is what is left once the files written there are counted.
+    /// for the next backup's estimate once the migrations made the table. A database no dump was measured of (an upgrade
+    /// from a version before the measures, its nightly backups off) is refused before it is written only on a disk under
+    /// 2 GB already: the guess from its tables' data (a third of it) is two or three times the dump, and refused the upgrade
+    /// — the installer's exit code 10, its services held — on a disk the dump fitted. The disk of the backups folder is one
+    /// the test makes: its free room is what is left once the files written there are counted.
     /// </summary>
     [DbFact]
     public async Task The_safety_backup_before_an_upgrade_keeps_2_GB_free_and_leaves_nothing_when_it_fails()
@@ -563,10 +566,37 @@ public class PackageCliTests
                 ? (Interlocked.Read(ref start) - Bytes(), 100L << 30)
                 : real(path);
 
-            // a disk the dump's estimate does not fit: refused, nothing written
+            // nothing measured, a disk under the floor already: refused, nothing written
+            Interlocked.Exchange(ref start, BackupService.MinFreeLeft - 1);
+            var under = await Upgrade();
+            Assert.Contains("no safety backup (not enough room on the disk of", under);
+            Assert.Contains("GB are free before the safety backup of the database is written", under);
+            Assert.Empty(Safety());
+
+            // nothing measured, and rows that pg_dump compresses far below the third of their pages the guess takes: a disk the
+            // dump fits and the guess does not — before, refused; written now, its disk watched
+            await using (var c = new NpgsqlConnection(database))
+            {
+                await c.ExecuteAsync("create table core.zz_safety_rows as select repeat('x', 1000) as t from generate_series(1, 60000)");
+                var guess = await BackupService.NextDump(c, CancellationToken.None);
+                Assert.False(guess.Measured);
+                Assert.True(guess.Bytes > 16 << 20, $"the guess is {guess.Bytes} bytes");
+            }
+            Interlocked.Exchange(ref start, BackupService.MinFreeLeft + (16 << 20));
+            var guessed = await Upgrade();
+            Assert.DoesNotContain("no safety backup", guessed);
+            var first = Assert.Single(Safety());
+            Assert.Contains("no dump of this database was measured yet", guessed);
+            await using (var c = new NpgsqlConnection(database))
+                Assert.Equal(("pre-upgrade", new FileInfo(Path.Combine(first, "raval.dump")).Length), await c.QuerySingleAsync<(string, long)>(
+                    "select source, dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 1"));
+            Directory.Delete(first, true);
+
+            // a disk the measured dump does not fit: refused, nothing written
             Interlocked.Exchange(ref start, BackupService.MinFreeLeft + 1024);
             var refused = await Upgrade();
             Assert.Contains("no safety backup (not enough room on the disk of", refused);
+            Assert.Contains("the safety backup of the database takes about", refused);
             Assert.Empty(Safety());
 
             // a dump larger than its estimate on a disk 64 KB above the floor: stopped while it is written, its folder taken away

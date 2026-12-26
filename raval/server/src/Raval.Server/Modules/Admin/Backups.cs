@@ -273,7 +273,12 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
     /// measures nothing. An estimate either way: the run watches its disk as it writes (<see cref="RoomWatch"/>). Reads a
     /// database of any version (<c>raval setup</c> asks before it migrates one).
     /// </summary>
-    internal static async Task<long> DumpEstimate(NpgsqlConnection c, CancellationToken ct)
+    internal static async Task<long> DumpEstimate(NpgsqlConnection c, CancellationToken ct) => (await NextDump(c, ct)).Bytes;
+
+    /// <summary>The next dump's size as <see cref="DumpEstimate"/> takes it, and whether a dump written stands for it
+    /// (<see cref="DumpSize.Measured"/>: the newest measure, or a good backup of the last <see cref="RecentBackupDays"/> days)
+    /// or only the tables' data (<see cref="FirstDump"/>, two or three times what pg_dump writes).</summary>
+    internal static async Task<DumpSize> NextDump(NpgsqlConnection c, CancellationToken ct)
     {
         var now = await Tables(c, ct);
         var (measures, rows) = await c.QuerySingleAsync<(bool, bool)>(new CommandDefinition(
@@ -282,7 +287,7 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         {
             var last = await c.QueryFirstOrDefaultAsync<(long Dump, long Tables)>(new CommandDefinition(
                 "select dump_bytes, table_bytes from core.dump_sizes order by measured_at desc, id desc limit 1", cancellationToken: ct));
-            if (last.Dump > 0) return Scaled(last.Dump, last.Tables, now.Total);
+            if (last.Dump > 0) return new(Scaled(last.Dump, last.Tables, now.Total), true);
         }
         if (rows && await c.ExecuteScalarAsync<long?>(new CommandDefinition("""
                 select size_bytes from core.backups
@@ -290,9 +295,13 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
                   and finished_at > now() - make_interval(days => @days)
                 order by finished_at desc, id desc limit 1
                 """, new { days = RecentBackupDays }, cancellationToken: ct)) is { } recent)
-            return recent;
-        return FirstDump(now);
+            return new(recent, true);
+        return new(FirstDump(now), false);
     }
+
+    /// <summary>The next dump's size (<see cref="NextDump"/>): <paramref name="Measured"/> when a dump written stands for it,
+    /// not only the tables' data.</summary>
+    internal readonly record struct DumpSize(long Bytes, bool Measured);
 
     /// <summary>How old a backup may be to stand for the dump when none was measured (<see cref="DumpEstimate"/>): a week,
     /// in which the tables hardly grow, while the nightly backups write one a night.</summary>
@@ -373,7 +382,8 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         if (measure(folder) is not { } volume) return null;
         if (volume.Free - needed >= MinFreeLeft) return null;
         static string Gb(long bytes) => (Math.Max(0, bytes) / 1073741824.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
-        return $"not enough room on the disk of {folder}: {what} takes about {Gb(needed)} GB and {Gb(volume.Free)} GB are free; " +
+        return $"not enough room on the disk of {folder}: " +
+               (needed > 0 ? $"{what} takes about {Gb(needed)} GB and {Gb(volume.Free)} GB are free; " : $"{Gb(volume.Free)} GB are free before {what} is written; ") +
                $"Raval leaves at least {Gb(MinFreeLeft)} GB free on that disk (the database and the attachments are often on it). Nothing was written. " +
                (advice ?? "Give --out on a disk with room, free some room, or give --force to pass over this estimate (the disk is still watched while it is " +
                    $"written, and the run stopped before less than {Gb(MinFreeLeft)} GB is left).");
