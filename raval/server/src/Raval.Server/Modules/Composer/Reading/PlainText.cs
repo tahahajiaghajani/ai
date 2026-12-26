@@ -15,6 +15,11 @@ internal static partial class PlainText
     private const string Mistake = @"اشتباه\s+(?:گفتم|کردم|نوشتم)";
 
     /// <summary>«…، نه ببخشید، …»، «…؛ نه، اشتباه گفتم، …»: what is right before is taken back.</summary>
+    /// <summary>«به موقع»، «به روز»، «به صرفه»: one word written in two.</summary>
+    [GeneratedRegex(@"(?<!\p{L})به (?<w>موقع|صرفه)(?!\p{L})")] private static partial Regex OnTime();
+    /// <summary>«(بله یا خیر)»، «(آره/نه)»: one way of writing it.</summary>
+    [GeneratedRegex(@"\(\s*(?:بله|بلی|آری|آره|اره)\s*(?:یا|/|،|-|و)\s*(?:خیر|نه)\s*\)")] private static partial Regex YesOrNo();
+
     [GeneratedRegex(@"(?<=[،,؛;.\s])(?:نه\s*[،,]?\s*(?:ببخشید|" + Mistake + @"|اشتباه\s+شد|صبر\s+کنید)|ببخشید\s*[،,]?\s*(?:" + Mistake + "|نه)|" + Mistake + @")(?!\p{L})\s*[،,؛:.]?\s*")] private static partial Regex TakenBack();
     [GeneratedRegex(@"^\s*(?:و\s+)?(?:بعدش|بعد|سپس|در\s+آخر|آخرش|آخر|اول|ابتدا)\s+")] private static partial Regex Lead();
     [GeneratedRegex(@"^(?:اول|ابتدا)\s+")] private static partial Regex First();
@@ -123,12 +128,20 @@ internal static partial class PlainText
         // (somebody begins: «کارمند …»، «مدیر مالی …»)
         var after = first;
         while (after < read.Tokens.Count && read.Starts(after, Lexicon.Leads) is > 0 and var lead) after += lead;
+        // («هر روز تا ساعت ۹ کارمند …»)
+        if (after + 2 < read.Tokens.Count && (read.Word(after) == "هر" && read.Word(after + 1) is "روز" or "هفته" or "ماه" or "شب" or "صبح" or "سال" || after > first && read.Word(after - 1) == "تا" && read.Word(after) is "ساعت" or "پایان" or "اخر" or "ظهر"))
+            after = Enumerable.Range(after + 1, Math.Min(6, read.Tokens.Count - after - 1)).FirstOrDefault(i => read.Starts(i, Lexicon.Applicants) > 0 || Lexicon.TitleHeads.Contains(read.Word(i)) || Lexicon.Calling(read.Word(i)), after);
+        // («در پایان هر قرارداد، واحد خرید …»)
+        if (after > first && after < read.Tokens.Count && read.Word(after - 1) is "پایان" or "ابتدای" or "اخر" or "شروع" or "اغاز") after = Enumerable.Range(after, Math.Min(6, read.Tokens.Count - after)).FirstOrDefault(i => i > after && read.Tokens[i].Comma, after);
         // («هر کاربر …»)
         if (after + 1 < read.Tokens.Count && read.Word(after) is "هر" or "یک") after++;
         if (after >= read.Tokens.Count || read.Starts(after, Lexicon.Applicants) == 0 && !(read.Joined(after + 1) && Lexicon.Makes.Contains(read.Word(after + 1))) && who.NameAt(new Clause { At = [.. Enumerable.Range(after, Math.Min(read.Tokens.Count, after + 12) - after)] }, 0) is null) return null;
         var name = Flow().Replace(title, "", 1).Trim();
         return $"نام فرایند: {(name.Length < 3 ? title : name)}\n{text[(colon + 1)..].TrimStart()}";
     }
+
+    /// <summary>«(بله یا خیر)» and «تحویل به موقع» written the way the labels are read.</summary>
+    public static string YesNo(string text) => OnTime().Replace(YesOrNo().Replace(text, "(بله/خیر)"), "به\u200c${w}");
 
     /// <summary>The plain text, and whether something was understood that is to be looked at; null when nothing was to be made plain.</summary>
     public static (string Text, bool Guessed)? Rewrite(string text)

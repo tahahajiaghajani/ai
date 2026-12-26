@@ -749,7 +749,9 @@ internal sealed class ProcessText
         for (var k = 1; k < rest.Count && k <= 8; k++)
             if (Tokens[rest[k]].Comma) return k;
         var cut = Math.Min(1, rest.Count);
-        if (rest.Count > 1 && Word(rest[0]) is "عدم" or "وجود" or "بروز" or "داشتن" or "مشاهده") cut = 2;
+        if (rest.Count > 1 && Word(rest[0]) is "عدم" or "وجود" or "بروز" or "داشتن" or "مشاهده" or "نبود" or "کمبود" or "کسری") cut = 2;
+        // («در صورت تأمین بودجه | کارمند را …»)
+        if (rest.Count > 2 && Word(rest[0]) == "تامین" && Word(rest[1]) is "بودجه" or "اعتبار" or "منابع" or "وجه" or "مالی") cut = 2;
         while (cut < rest.Count && Word(rest[cut]) is "نهایی" or "اولیه" or "شدن" or "بودن" or "نبودن" or "درخواست" or "مدارک" or "ان" or "در" or "نقص") cut++;
         return cut;
     }

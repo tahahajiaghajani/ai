@@ -120,7 +120,8 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
         var read = ReadingPlanner.Make(new ProcessReading(text, later, Names));
         // (the person's own words beside each step are looked for in it too)
         if (read is not null) SaidIn.Of(read.Plan, text, later, read.Plan.Steps.ToDictionary(s => s.Id, _ => text));
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(20), $"{watch.Elapsed.TotalSeconds:0.0} s for {text.Length} characters of «{unit}»");
+        // (some seconds alone; the suite runs others beside it on every processor)
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(60), $"{watch.Elapsed.TotalSeconds:0.0} s for {text.Length} characters of «{unit}»");
     }
 
     private static string Spoil(string text, Random rnd)

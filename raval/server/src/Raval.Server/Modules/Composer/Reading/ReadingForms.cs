@@ -104,7 +104,7 @@ internal static class ReadingForms
         if (l.Min is not null || l.Max is not null) type = type is "currency" or "percent" or "number" or "decimal" or "rating" ? type : "number";
         return new PlanField
         {
-            Label = l.Label, Type = type, Min = l.Min, Max = l.Max, Options = [.. l.Options], Lookup = l.List, Step = step, Help = unit is null || type is "percent" or "currency" ? null : "به " + unit,
+            Label = l.Label, Type = type, Min = l.Min, Max = l.Max, Options = [.. l.Options], Lookup = l.List, Step = step, Help = unit is null or "عدد" || type is "percent" or "currency" ? null : "به " + unit,
             // a yes/no left empty says «no»; papers are asked for when the text names them, not when it only leaves room for them; and nobody
             // must have a remark
             Required = !l.Optional && type is not ("checkbox" or "switch") && !(type is "file" or "files" && words.Any(w => w is "پیوست" or "ضمیمه" or "مستندات"))

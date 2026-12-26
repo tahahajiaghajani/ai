@@ -65,6 +65,7 @@ internal sealed partial class ReadingPlanner
         Halves();
         Answered();
         Amend();
+        Found();
         Renumber();
         Notes.AddRange(reading.Remarks);
         if (reading.Told) Doubt(reading.Text.Raw(0, Math.Min(reading.Text.Tokens.Count, 12) - 1));
@@ -95,6 +96,31 @@ internal sealed partial class ReadingPlanner
                 if (TextEvidence.Conditions(PlanParser.Flatten(Plan.Steps)).Any(c => c.Field is { } f && PlanParser.SameLabel(f, l.Label))) continue;
                 step.Fills.Remove(l.Label);
                 _labels.RemoveAll(x => x.YesNo && x.Label == l.Label);
+            }
+    }
+
+    /// <summary>
+    /// «کمیسیون برنده را انتخاب می‌کند. اگر مبلغ قرارداد بالای یک میلیارد بود …»: a number the text compares and nobody is said to enter is known to whoever
+    /// just found such things out (asked for prices, estimated, chose). What was asked for («مبلغ وام» of a loan) and any other is asked at the start
+    /// (<see cref="ComposerReader"/>).
+    /// </summary>
+    private void Found()
+    {
+        var entered = PlanParser.Flatten(Plan.Steps).SelectMany(s => s.Fills).Concat(_reading.Passages.Where(p => p.Act == Act.Start).SelectMany(p => p.Labels).Select(l => l.Label)).ToList();
+        for (var i = 1; i < Plan.Steps.Count; i++)
+            foreach (var c in TextEvidence.Conditions(PlanParser.Flatten([Plan.Steps[i]])).ToList())
+            {
+                if (c is not { Field: { } field, Op: ConditionOps.Gt or ConditionOps.Gte or ConditionOps.Lt or ConditionOps.Lte } || entered.Any(e => PlanParser.SameLabel(e, field))) continue;
+                if (field.Any(char.IsDigit) || ComposerText.Words(field).Any(w => w is "تومان" or "ریال" or "میلیون" or "میلیارد")) continue;
+                var telling = ComposerText.Words(field).Where(w => !Lexicon.Filler.Contains(w) && !Lexicon.Data.Contains(w)).ToList();
+                if (telling.Count == 0 && ComposerText.Words(field) is not ["مبلغ" or "قیمت" or "هزینه"] || telling.Any(w => ComposerText.Words(Plan.Name).Any(x => ProcessText.SameWord(x, w)))) continue;
+                if (Plan.Steps.Take(i).Select(s => _steps.Find(x => x.Step == s)).LastOrDefault(s => s is { Step: { Kind: StepKinds.Task, OnlyIf: null } } && s.Passage.Words.Any(w => Lexicon.Finds.Contains(_reading.Text.Word(w)))) is not { } finder) continue;
+                var value = ComposerText.Words(c.Value);
+                finder.Step.Fills.Add(field);
+                finder.Passage.Labels.Add(new SaidLabel(field, [], null, false, -1, -1, Unit: value.Any(w => w is "تومان" or "تومن" or "ریال" or "میلیون" or "میلیارد") ? "تومان" : value.FirstOrDefault(Lexicon.Counted.Contains) ?? "عدد"));
+                _labels.Add(finder.Passage.Labels[^1]);
+                entered.Add(field);
+                Notes.Add($"شرح نمی‌گوید چه کسی «{field}» را وارد می‌کند؛ در مرحلهٔ «{finder.Step.Name}» پرسیده می‌شود.");
             }
     }
 
@@ -455,6 +481,9 @@ internal sealed partial class ReadingPlanner
         PlanCondition? own = null;
         if (p is { Inline: true, Act: not Act.Exempt } && p.Clauses.FirstOrDefault(c => c.Inline) is { } clause && ConditionReader.Read(_reading, clause, _labels) is { OnOutcome: false, Fact: null } said) own = said.Condition;
         else if (p is not null) own = Among(p);
+        // «برای سپرده‌های بالای یک میلیارد رئیس شعبه نرخ ترجیحی پیشنهاد می‌کند و مدیریت شعب آن را تأیید می‌کند»: what there is only then
+        if (own is null && when is null && p is { When: null, Otherwise: false, Inline: false, Clauses: [{ } it, ..] } && it.At.FindIndex(i => _reading.Text.Word(i) is "ان" or "انها") is >= 0 and var that && that + 1 < it.At.Count && _reading.Text.Word(it.At[that + 1]) == "را"
+            && _steps.LastOrDefault(s => s.Step != step) is { Step.OnlyIf: { Step: null } only, Passage: { Inline: true, Clauses.Count: > 0 } made } && made.Clauses[^1].Sentence == it.Sentence) own = only;
         if (own is not null) step.OnlyIf = step.OnlyIf is { } both ? (both.Field == own.Field && both.Op == own.Op && both.Value == own.Value && both.All.Count + both.Any.Count == 0 ? both : new PlanCondition { All = [both, own] }) : own;
         return step;
     }
@@ -513,7 +542,14 @@ internal sealed partial class ReadingPlanner
         if (_outcomes.TryGetValue(when.Condition, out var same)) return Any(same);
         var approval = LastApproval();
         // «بررسی می‌کند و اگر ایراد داشت، پرونده بسته می‌شود»، «آن را بررسی می‌کند. در صورت تأیید …»: whoever looked at it last decides
-        if (Placed().LastOrDefault(s => s.Step != step && s.Step.Kind is StepKinds.Task or StepKinds.Approval) is { Step.Kind: StepKinds.Task } decides && (Looks(decides) || approval is null && when.Condition.Outcome == "reject")) { decides.Step.Kind = StepKinds.Approval; approval = decides.Step; }
+        if (Placed().LastOrDefault(s => s.Step != step && s.Step.Kind is StepKinds.Task or StepKinds.Approval) is { Step.Kind: StepKinds.Task } decides && (Looks(decides) || Answers(decides) || approval is null && when.Condition.Outcome == "reject"))
+        {
+            // («سرپرست ظرف یک روز پاسخ می‌دهد. در صورت موافقت، …»: the answer is that itself)
+            decides.Step.Fills.RemoveAll(f => ComposerText.Norm(f) is "پاسخ" or "جواب");
+            decides.Passage.Labels.RemoveAll(l => ComposerText.Norm(l.Label) is "پاسخ" or "جواب");
+            decides.Step.Kind = StepKinds.Approval;
+            approval = decides.Step;
+        }
         if (approval is null) { Doubt(when.Condition.Text); return null; }
         // after an approval the case only goes on when it was given; the condition says something only where a rejection goes on too
         var of = Deciders(approval);
@@ -544,6 +580,9 @@ internal sealed partial class ReadingPlanner
 
     /// <summary>A step that only looks at the case («آن را بررسی می‌کند»): what comes of it is a yes or a no, unless it writes down what it found.</summary>
     private bool Looks(ReadStep s) => s.Step.Fills.Count == 0 && s.Step.Actor is { Kind: not ActorKinds.Initiator } && Reviews(s);
+
+    /// <summary>A step that only gives an answer or an opinion («پاسخ می‌دهد»، «نظرش را اعلام می‌کند»).</summary>
+    private static bool Answers(ReadStep s) => s.Step.Actor is { Kind: not ActorKinds.Initiator } && s.Step.Fills.Count > 0 && s.Step.Fills.All(f => ComposerText.Norm(f) is "پاسخ" or "جواب" or "نظر" or "نظر خود");
 
     private bool Reviews(ReadStep s) => s.Passage.Clauses.Count > 0 && s.Passage.Clauses.Any(c => c.HasVerb && _reading.VerbNoun(c) is { } noun && Lexicon.Review.Contains(noun));
 
@@ -582,7 +621,13 @@ internal sealed partial class ReadingPlanner
         bool Sought(ReadStep s) => clause.At.Where(i => _reading.Text.Starts(i, Lexicon.Applicants) == 0).Select(_reading.Text.Word).Where(w => w.Length > 2 && !Lexicon.Filler.Contains(w) && !Lexicon.Finite.Contains(w) && !Lexicon.Loose.Contains(w) && !Lexicon.Done.Contains(w) && w is not ("اگر" or "چنانچه" or "داشته" or "نداشته")).ToList() is { Count: > 0 } telling && telling.All(w => s.Passage.Words.Any(i => ProcessText.SameWord(_reading.Text.Word(i), w)));
         // («کارشناس با مشتری تماس می‌گیرد. اگر مشتری تأیید کرد …»: heard by whoever asked them)
         bool Asks(ReadStep s) => s.Step.Kind == StepKinds.Task && s.Passage.Words.Any(i => _reading.Text.Word(i) is "تماس" or "مذاکره" or "صحبت" or "جلسه" or "مصاحبه" or "گفتگو" or "پرسد" or "میپرسد" or "بپرسد" or "نظرخواهی" or "نظرسنجی") && s.Passage.Words.Any(i => clause.At.Any(k => _reading.Text.Starts(k, Lexicon.Applicants) > 0 && ProcessText.SameWord(_reading.Text.Word(k), _reading.Text.Word(i))));
-        var about = clause.At.Any(i => _reading.Text.Starts(i, Lexicon.Applicants) > 0) && !(last is not null && (Reviews(last) || Sought(last) || Asks(last)) && clause.Sentence - last.Passage.Clauses[^1].Sentence is 0 or 1);
+        // («بررسی می‌کند. اگر جزئی بود خودش انجام می‌دهد. اگر نیاز به شرکت بود …»: known to whoever looked, not only when the first was so)
+        // (what is in stock is known to whoever keeps it)
+        bool Keeps(ReadStep s) => s.Passage.Who.Any(w => ComposerText.Words(w.Actor.Text).Select(Lexicon.Read).Any(x => Lexicon.Office(x) is { } office && clause.At.Any(i => _reading.Text.Word(i) == office)));
+        if (last is { Step.OnlyIf: { Step: null } } && !Reviews(last) && !Sought(last) && !Asks(last) && !Keeps(last) && clause.Sentence != last.Passage.Clauses[^1].Sentence && placed.LastOrDefault(s => s.Step != before && s.Step is { OnlyIf: null, Kind: StepKinds.Task } && Plan.Steps.Contains(s.Step) && Reviews(s)) is { } looked) last = looked;
+        var about = clause.At.Any(i => _reading.Text.Starts(i, Lexicon.Applicants) > 0) && !(last is not null && (Reviews(last) || Sought(last) || Asks(last)) && (clause.Sentence - last.Passage.Clauses[^1].Sentence is 0 or 1 || Reviews(last) && _reading.Earlier.Contains(clause)
+            // («… را بررسی می‌کند. گواهی باید مهر داشته باشد. اگر مشتری قسط معوق داشته باشد …»: only something nobody does between them)
+            || clause.Sentence - last.Passage.Clauses[^1].Sentence == 2 && _reading.Text.Clauses.Where(c => c.Sentence == clause.Sentence - 1).All(_reading.SaysNothing)));
         // («این بار …»: known only later)
         var waited = placed.LastOrDefault(s => s.Step != before)?.Step.Kind == StepKinds.Wait || fact.StartsWith("این بار ", StringComparison.Ordinal);
         // «معاون شعبه مدارک را کنترل می‌کند و اگر مدارک کامل نبود …»: whoever did that work says it there
@@ -719,10 +764,18 @@ internal sealed partial class ReadingPlanner
                 // whoever started, named again by their job
                 else if (to is not null && (_reading.Again(to) || Starts(to))) to = new PlanActor { Text = to.Text, Kind = ActorKinds.Initiator };
                 // («به شرکت ایمیل می‌فرستد»: nor is the company it is for)
-                if (to is { Kind: ActorKinds.Role or ActorKinds.Unit, Name: { } name0 } && ComposerText.Words(name0) is [var alone0] && Lexicon.Outside.Contains(alone0) && StartedBy() is not null) to = new PlanActor { Text = to.Text, Kind = ActorKinds.Initiator };
+                if (to is { Kind: ActorKinds.Role or ActorKinds.Unit, Name: { } name0 } && (ComposerText.Words(name0) is [var alone0] && Lexicon.Outside.Contains(alone0) || ComposerText.Words(name0) is ["تامین", "کننده"]) && StartedBy() is not null) to = new PlanActor { Text = to.Text, Kind = ActorKinds.Initiator };
                 // «کارمند شعبه درخواست مشتری را ثبت می‌کند. … به مشتری پیامک می‌شود»: the customer is nobody of the system
-                if (to is { Kind: ActorKinds.Initiator } && Lexicon.Outside.Contains(ComposerText.Words(to.Text).FirstOrDefault() ?? "") && StartedBy() is { } by && !ComposerText.Words(by).Any(Lexicon.Outside.Contains) && ComposerText.Words(by).Any(w => Lexicon.Jobs.Contains(w) || w is "همکار"))
-                    Notes.Add($"«{PersianText.Clean(to.Text)}» آغازکنندهٔ این پرونده نیست («{PersianText.Clean(by)}» آن را ثبت می‌کند) و سامانه به کاربران خود پیام می‌دهد؛ «{NoticeName(p)}» به آغازکننده می‌رسد تا به او خبر بدهد.");
+                if (to is { Kind: ActorKinds.Initiator } && (Lexicon.Outside.Contains(ComposerText.Words(to.Text).FirstOrDefault() ?? "") || Lexicon.Supplier(to.Text)) && StartedBy() is { } by && !ComposerText.Words(by).Any(Lexicon.Outside.Contains) && ComposerText.Words(by).Any(w => Lexicon.Jobs.Contains(w) || w is "همکار"))
+                {
+                    // («مسئول رستوران سفارش‌ها را جمع می‌زند و به پیمانکار اعلام می‌کند»: no customer of whoever started, so whoever works with them tells them)
+                    if (Lexicon.Supplier(to.Text) && p.Clauses.Count > 0 && _steps.LastOrDefault(s => s.Passage.Person && s.Passage.Index < p.Index && s.Passage.Clauses.Count > 0) is { Step: { Kind: StepKinds.Task or StepKinds.Approval, Actor.Kind: not (ActorKinds.Initiator or ActorKinds.SameAs) } } doer && doer.Passage.Clauses[^1].Sentence == p.Clauses[0].Sentence)
+                    {
+                        Notes.Add($"«{PersianText.Clean(to.Text)}» کاربر سامانه نیست؛ «{NoticeName(p)}» به انجام‌دهندهٔ «{doer.Step.Name}» می‌رسد تا به او خبر بدهد.");
+                        to = new PlanActor { Text = to.Text, Kind = ActorKinds.SameAs, Step = doer.Step.Id };
+                    }
+                    else Notes.Add($"«{PersianText.Clean(to.Text)}» آغازکنندهٔ این پرونده نیست («{PersianText.Clean(by)}» آن را ثبت می‌کند) و سامانه به کاربران خود پیام می‌دهد؛ «{NoticeName(p)}» به آغازکننده می‌رسد تا به او خبر بدهد.");
+                }
                 return [new PlanStep { Id = NextId(), Kind = StepKinds.Notify, Name = NoticeName(p), Notice = new PlanNotice { To = to, Channel = p.Channel ?? "inbox", Message = Message(p) } }];
             }
             case Act.Wait:
@@ -1159,6 +1212,13 @@ internal sealed partial class ReadingPlanner
             var target = before[^1];
             // «در صورت تأیید اداره مالی پرداخت می‌کند و در صورت رد به متقاضی برمی‌گردد»: the «no» of the same approval, not of what its «yes» leads to
             if (target.Step.Kind == StepKinds.Task && target.Passage.When is { } yes && _reading.Approved(yes) && before.LastOrDefault(s => s.Passage.Index < target.Passage.Index && s.Step.Kind == StepKinds.Approval) is { } decided) target = decided;
+            // «مدیر مالی تأیید می‌کند و حسابداری واریز می‌کند. اگر فاکتور ناخوانا بود به کارمند برگردانده شود»: whoever looked at it, not whoever pays at the end
+            if (target.Step.Kind == StepKinds.Task && p.When is { At.Count: > 0 } fault && target.Passage.Clauses.Count > 0 && fault.Sentence != target.Passage.Clauses[^1].Sentence && target.Passage.Clauses.Any(c => _reading.VerbNoun(c) is { } deed && ProcessReading.Fulfils.Contains(deed)))
+            {
+                var things = fault.At.Select(_reading.Text.Word).Where(w => w.Length > 2 && !Lexicon.Filler.Contains(w) && !Lexicon.Finite.Contains(w) && !Lexicon.Flaws.Contains(w) && !Lexicon.Findings.Contains(w) && w is not ("اگر" or "چنانچه" or "صورت")).ToList();
+                target = before.LastOrDefault(s => s != target && (Reviews(s) || s.Passage.Words.Any(i => _reading.Text.Word(i) is "تطبیق" or "کنترل" or "مقایسه")) && things.Any(w => s.Passage.Words.Any(i => ProcessText.SameWord(_reading.Text.Word(i), w))))
+                    ?? before.LastOrDefault(s => s != target && s.Step.Kind == StepKinds.Approval) ?? target;
+            }
             // «اگر مدیر مستقیم موافقت نکرد، …»: that approval
             if ((p.When ?? p.Clauses.FirstOrDefault()) is { } said && _reading.Named(said) is { Count: > 0 } named && before.LastOrDefault(s => named.Any(n => n.Kind == s.Step.Actor?.Kind && n.Name == s.Step.Actor?.Name)) is { } theirs) target = theirs;
             // «مدیر مالی و معاون شعبه هم‌زمان تأیید می‌کنند. اگر یکی از آن‌ها رد کند …»: either of them

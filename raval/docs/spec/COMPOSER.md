@@ -539,9 +539,11 @@ notes, speech, later instructions —, each with the plan a careful person made 
 (The three older sets — heldout, unseen, fresh — were written while the rules were young.) So a text nobody has seen is read right in about three steps
 of four by the rules alone; most of the rest is doubted, which is when a model is asked and the person is told.
 
-Between the sets, rounds of ten ordinary descriptions (a few sentences, as a clerk or a manager would type them) were read by eye as they came. Of a round, one
-to four were read whole at first, about two steps of three right; of the latest round five, about four steps of five. Every mistake became a rule with a case in
-`rules.txt`. This is why the preview shows the person's own words beside every step (§3.6): the draft is good, and it is to be looked at.
+Between the sets, rounds of ten ordinary descriptions (a few sentences, as a clerk or a manager would type them) were read by eye as they came; every mistake became
+a rule with a case in `rules.txt`. How a round is read **before** its rules are made is what a new description may expect. The last five rounds (60 texts, by the rules
+alone): two thirds of the steps right (between 59 and 70 of a hundred), 14 texts whole, 39 texts with a doubt — there a model is asked and the person is told —, and 13
+wrong without one: a name cut short, a condition that reached too far or not far enough, work given to whoever was named before. This is why the preview shows the
+person's own words beside every step (§3.6): the draft saves the work of making the forms and the diagram, and it is to be looked at.
 
 **Rules.** `readings/rules.txt` holds a small case for every wording a rule was made for (`ReadingRuleTests`): the text, `>>` later instructions, and the
 plan in lines (`PlanLines`): `task role … {fields} if [condition] due P1D reject previous`, `label (شخص)` for a field that picks a person,
