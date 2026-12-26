@@ -189,10 +189,12 @@ internal sealed partial class CompileRun
     {
         var c = new JsonObject();
         if (s.Assignment is { } a) c["assignment"] = a.DeepClone();
-        if (s.Kind == StepKinds.Approval) c["approval"] = true;
+        // («درخواست‌دهنده تأیید می‌کند که مشکل حل شده»: whoever started says so themselves — an approval of the engine's would go to their manager, by the four-eyes rule)
+        var own = s.Kind == StepKinds.Approval && Rule(s.Assignment) == "initiator";
+        if (s.Kind == StepKinds.Approval && !own) c["approval"] = true;
         Shows(c, s.StepForm ?? _case, s.States);
         if (s.Due is { } due) c["due"] = new JsonObject { ["duration"] = due.ToString(), ["businessTime"] = true };
-        if (s.Outcomes is { } outcomes) c["outcomes"] = outcomes.DeepClone();
+        if ((s.Outcomes ?? (own ? EngineDefaults(true) : null)) is { } outcomes) c["outcomes"] = outcomes.DeepClone();
         if (s.Reminders is { } reminders) c["reminders"] = reminders.DeepClone();
         if (s.Escalations is { } escalations) c["escalations"] = escalations.DeepClone();
         return c;

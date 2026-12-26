@@ -430,6 +430,31 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         var mine = await Resolve(who, new PlanActor { Text = "مدیر واحد", Kind = ActorKinds.UnitManager, Name = "مدیر واحد" });
         Assert.Equal("initiator", S(mine.Rule, "unitFrom"));
         Assert.Null(S(mine.Rule, "unitKind"));
+
+        // «سرپرست واحدش»: whoever heads it, by whatever title
+        var head = await Resolve(who, new PlanActor { Text = "سرپرست واحد", Kind = ActorKinds.UnitManager });
+        Assert.Equal("initiator", S(head.Rule, "unitFrom"));
+        Assert.Null(S(head.Rule, "unitKind"));
+    }
+
+    /// <summary>«مدیر بخش»، «رئیس اداره» in a bank with no job of that name: the head of the unit whoever starts works in — and it is told.</summary>
+    [Theory]
+    [InlineData("مدیر بخش", null)]
+    [InlineData("سرپرست قسمت", null)]
+    [InlineData("مدیر اداره", "اداره")]
+    public async Task A_head_no_job_is_named_after_is_that_of_the_requesters_own_unit(string said, string? kind)
+    {
+        var (_, who) = await app.BankDesigner();
+        var r = await Resolve(who, new PlanActor { Text = said, Kind = ActorKinds.Role, Name = said });
+        Assert.True(r.Resolved);
+        Assert.Equal("unitManager", S(r.Rule, "rule"));
+        Assert.Equal("initiator", S(r.Rule, "unitFrom"));
+        Assert.Equal(kind, S(r.Rule, "unitKind"));
+        Assert.Contains(r.Issues, i => i.Severity == ComposerIssue.Info && i.Message.Contains($"«{said}» تعریف نشده است"));
+        // (of a kind of unit this bank has none of: asked, as any other name)
+        var unknown = await Resolve(who, new PlanActor { Text = "مدیر کارخانه", Kind = ActorKinds.Role, Name = "مدیر کارخانه" });
+        Assert.False(unknown.Resolved);
+        Assert.NotNull(unknown.Question);
     }
 
     [Fact]

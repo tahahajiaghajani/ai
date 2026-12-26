@@ -795,6 +795,7 @@ public static partial class PlanParser
             if (f.MinLength is null && f.MaxLength is null) (f.MinLength, f.MaxLength) = (was.MinLength, was.MaxLength);
             f.Default ??= was.Default;
             f.Check ??= Over(was.Check);
+            f.When ??= Over(was.When);
             if (f.Formula is not null || Over(was.Formula) is not { } formula) continue;
             f.Formula = formula;
             f.Required = false;
@@ -923,6 +924,7 @@ public static partial class PlanParser
             Default = Short(Str(o["default"]), LabelLength),
             Formula = Short(Str(o["formula"]) ?? Str(o["calc"]), TextLength),
             Check = Short(Str(o["check"]), TextLength),
+            When = nested ? null : Short(Str(o["when"]), TextLength),
         };
         if (field.Type == "lookup" && field.Lookup is null) field.Type = field.Options.Count > 0 ? "select" : "text";
         // (a table and what each of its rows holds; a row holds no table)

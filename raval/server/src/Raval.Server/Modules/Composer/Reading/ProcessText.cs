@@ -858,6 +858,9 @@ internal sealed class ProcessText
             && Enumerable.Range(i + 1, Math.Max(0, Math.Min(end, i + 6) - i - 1)).Any(j => Word(j) == "را")) && i + 1 < end && Tokens[i + 1].Before.Length == 0 && Word(i + 1) is not ("و" or "که" or "تا" or "یا")) return false;
         // «اگر کالا سالم بود رسید صادر می‌شود»: a receipt that is issued, after the verb of the condition
         if (Receipt(i, end)) return false;
+        // «کارشناس خرید رسید پیوست می‌کند»: a receipt that is handed in, said without «را» («… به انبار رسید» came there)
+        if (w == "رسید" && i > 0 && i + 2 < end && Tokens[i].Before.Length == 0 && Tokens[i + 1].Before.Length == 0 && Word(i + 1) is "پیوست" or "بارگذاری" or "ضمیمه" or "اسکن" or "صادر"
+            && !Enumerable.Range(Math.Max(0, i - 5), Math.Min(5, i)).Any(j => _sentence[j] == _sentence[i] && Word(j) is "به" or "وقتی" or "که" or "اگر")) return false;
         // «قرار شد به ستاد فرستاده شود»: what was decided follows
         if (i > 0 && Word(i - 1) == "قرار" && i + 2 < end && !Tokens[i + 1].Comma) return false;
         // «داده شده است»: the last of a run of verbs ends it; «ایراد داشت برگردد …» are two

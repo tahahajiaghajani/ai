@@ -133,8 +133,18 @@ internal static partial class PlainText
                 case >= '\uFB50' and <= '\uFDFB' or >= '\uFE70' and <= '\uFEFC': sb.Append(Letters(ch.ToString().Normalize(NormalizationForm.FormKC))); break;
                 default: sb.Append(ch); break;
             }
-        return Too().Replace(Joined().Replace(sb.ToString(), "${m}\u200c"), "${w}ش هم");
+        var now = UpToDate().Replace(Compound().Replace(Too().Replace(Joined().Replace(sb.ToString(), "${m}\u200c"), "${w}ش هم"), "${a}\u200c${b}"), "به\u200cروز");
+        return TheirUnit().Replace(now, m => $"{m.Groups["h"].Value} {(m.Groups["u"].Success ? m.Groups["u"].Value : m.Groups["s"].Value[..^1] + "ه")} خودش");
     }
+
+    /// <summary>«مدیر واحدش»، «رئیس اداره‌اش»، «مدیر بخششان»: the head of their own unit, as «مدیر واحد خودش».</summary>
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<h>مدیر|رئیس|رییس|سرپرست|معاون|مسئول|مسوول)[ \u00A0]+(?:(?<u>واحد|بخش|اداره|شعبه|دایره|قسمت|دفتر)(?:[\s\u200c]?(?:اش|شان|شون)|ش)|(?<s>ادارش|شعبش))(?![\p{L}\u200c])")] private static partial Regex TheirUnit();
+
+    /// <summary>«پیاده سازی»، «بسته بندی»، «راه اندازی» typed without the half-space: one word.</summary>
+    [GeneratedRegex(@"(?<!\p{L})(?<a>پیاده|آماده|مستند|شبیه|بهینه|یکسان|فعال|غیرفعال|ذخیره|شخصی|مسدود|جمع|دسته|بسته|رتبه|طبقه|زمان|قالب|راه|بار|سرمایه|قیمت|علامت|شماره|هدف|نشانه|کد|به[\s\u200c]?روز|اطلاع) (?<b>سازی|بندی|اندازی|گذاری|رسانی)(?!\p{L})")] private static partial Regex Compound();
+
+    /// <summary>«سیستم را به روز می‌کند»: brought up to date.</summary>
+    [GeneratedRegex(@"(?<!\p{L})به\s+روز(?=\s*(?:\u200c?رسانی|می[\s\u200c]|کن(?:د|ند|یم)|شود|بشود|بشه|نمای|شد))")] private static partial Regex UpToDate();
 
     /// <summary>«بعدشم»، «آخرشم»، «خودشم» of speech: «بعدش هم».</summary>
     [GeneratedRegex(@"(?<![\p{L}\u200c])(?<w>بعد|آخر|اخر|اول|خود)شم(?![\p{L}\u200c])")] private static partial Regex Too();
@@ -192,7 +202,16 @@ internal static partial class PlainText
     }
 
     /// <summary>«(بله یا خیر)» and «تحویل به موقع» written the way the labels are read.</summary>
-    public static string YesNo(string text) => AskedAfter().Replace(OnTime().Replace(YesOrNo().Replace(text, "(بله/خیر)"), "به\u200c${w}"), " (بله/خیر) ${ra}");
+    public static string YesNo(string text) => CountedIn().Replace(OpinionOn().Replace(AskedIf().Replace(AskedAfter().Replace(OnTime().Replace(YesOrNo().Replace(text, "(بله/خیر)"), "به\u200c${w}"), " (بله/خیر) ${ra}"), "${c}"), m => $"نظر درباره {m.Groups["x"].Value.Trim()}{(m.Groups["o"].Success ? $" ({m.Groups["o"].Value})" : "")} را ثبت می‌کند"), " (به ${u}) ${ra} ");
+
+    /// <summary>«مبلغ حواله را به یورو ثبت می‌کند»: what it is counted in, as «مبلغ حواله (به یورو) را …».</summary>
+    [GeneratedRegex(@"(?<!\))\s+(?<ra>را|رو)\s+به\s+(?<u>دلار|یورو|درهم|یوان|پوند|لیر|روبل|فرانک|ماه|روز|ساعت|دقیقه|درصد|متر|کیلومتر|کیلوگرم|تن|لیتر|نفر)\s+(?=(?:ثبت|وارد|اعلام|درج|مشخص|تعیین|یادداشت|می[\s\u200c]?نویسد|بنویسد)(?!\p{L}))")] private static partial Regex CountedIn();
+
+    /// <summary>«نظر خود را درباره تمدید می‌دهد (تمدید، عدم تمدید)»: what is written down, and from what.</summary>
+    [GeneratedRegex(@"(?<!\p{L})نظر(?:\s+(?:خود|خودش|نهایی|خویش))?(?:\s+را)?\s+(?:درباره[ٔ]?|درباره[\s\u200c]?ی|در\s+مورد|راجع\s+به|در\s+خصوص|نسبت\s+به)\s+(?<x>[^.،,؛;:()\n]{2,40}?)\s+(?:را\s+)?(?:(?:اعلام|ثبت|ارائه|ارایه)\s+)?(?:می[\s\u200c]?(?:دهد|کند|نویسد)|بدهد|بنویسد|دهد|کند)(?:\s*\((?<o>[^()\n]{3,80})\))?(?!\p{L})")] private static partial Regex OpinionOn();
+
+    /// <summary>«اگر خسارت مالی داشت (بله/خیر) واحد بیمه …»: a condition is a yes or a no anyway.</summary>
+    [GeneratedRegex(@"(?<c>(?<!\p{L})(?:اگر|اگه|چنانچه|در\s+صورتی[\s\u200c]*که)\s[^.،,؛;:\n()]{1,70}?(?<!\p{L})(?:داشت|دارد|داره|داشته\s+باش\p{L}+|بود|باشد|باشه|است|هست|شد|شود|بشود|شده\s+باشد|کرد|کند))\s*\(بله/خیر\)")] private static partial Regex AskedIf();
 
     /// <summary>«رضایت مشتری را (بله/خیر) ثبت می‌کند»: the bracket is of what stands before «را».</summary>
     [GeneratedRegex(@"\s+(?<ra>را|رو)\s+\(بله/خیر\)(?=\s)")] private static partial Regex AskedAfter();

@@ -29,7 +29,7 @@ public class FormTextTests
         + (f.Columns is { Count: > 0 } columns ? "{{" + string.Join("؛ ", columns.Select(Field)) + "}}" : "");
 
     /// <summary>From where to where, how long, what stands there at first, how it is worked out, and what it is held to.</summary>
-    private static string Settings(OutlineField f) => string.Create(CultureInfo.InvariantCulture, $"{(f.Min is null && f.Max is null ? "" : $"<{f.Min}..{f.Max}>")}{(f.MinLength is null && f.MaxLength is null ? "" : $"#{f.MinLength}..{f.MaxLength}")}{(f.Default is { } first ? ":=" + first : "")}{(f.Formula is { } made ? " = " + made : "")}{(f.Check is { } held ? " " + held : "")}");
+    private static string Settings(OutlineField f) => string.Create(CultureInfo.InvariantCulture, $"{(f.Min is null && f.Max is null ? "" : $"<{f.Min}..{f.Max}>")}{(f.MinLength is null && f.MaxLength is null ? "" : $"#{f.MinLength}..{f.MaxLength}")}{(f.Default is { } first ? ":=" + first : "")}{(f.Formula is { } made ? " = " + made : "")}{(f.Check is { } held ? " " + held : "")}{(f.When is { } only ? " when " + only : "")}");
 
     [Fact]
     public void Every_description_of_a_form_is_read_as_it_says()

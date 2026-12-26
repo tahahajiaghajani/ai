@@ -49,8 +49,9 @@ internal sealed record Aside(bool Before, int From, int To, IReadOnlyList<int> E
 /// <param name="Formula">Nobody enters it: it is worked out so (<see cref="WorkedOut"/>).</param>
 /// <param name="Check">How it must stand to other information («&lt;= [تعداد درخواستی]»).</param>
 /// <param name="Columns">It is a table: what each of its rows holds («جدول هزینه‌ها (تاریخ، شرح، مبلغ)»).</param>
+/// <param name="When">It is asked only when this holds of other information («[نوع مرخصی] = استعلاجی»).</param>
 internal sealed record SaidLabel(string Label, IReadOnlyList<string> Options, string? List, bool Optional, int From, int To, bool YesNo = false, string? Unit = null, string? Was = null, bool Person = false, decimal? Min = null, decimal? Max = null, bool Paper = false,
-    string? Kind = null, bool Must = false, int? Least = null, int? Most = null, string? Given = null, string? Formula = null, string? Check = null, IReadOnlyList<SaidLabel>? Columns = null);
+    string? Kind = null, bool Must = false, int? Least = null, int? Most = null, string? Given = null, string? Formula = null, string? Check = null, IReadOnlyList<SaidLabel>? Columns = null, string? When = null);
 
 /// <summary>What the text says about one thing that happens: the clauses about it, who, when, and what is entered.</summary>
 internal sealed class Passage
@@ -124,6 +125,8 @@ internal sealed partial class ProcessReading
     /// <summary>The description was a wish in speech, written out (<see cref="SpokenText"/>), or took something back or answered its own
     /// questions (<see cref="PlainText"/>): how it was understood is to be looked at.</summary>
     public bool Told { get; }
+    /// <summary>The description was a list of works without verbs (<see cref="StagesText"/>): every line of it is a stage, whoever does it.</summary>
+    public bool Stages { get; }
     /// <summary>What the plain ways (<see cref="WaysText"/>) could not hold, for the person.</summary>
     public List<string> Remarks { get; } = [];
     /// <summary>A deadline said for every step.</summary>
@@ -142,6 +145,7 @@ internal sealed partial class ProcessReading
         var known = names.ToList();
         (description, var worked) = WorkedOut.Take(PlainText.Letters(description));
         instructions = instructions?.Select(x => { var (rest, more) = WorkedOut.Take(PlainText.Letters(x)); worked.AddRange(more); return rest; }).ToList();
+        if (StagesText.Rewrite(description, known, Remarks) is { } stages) (description, Stages) = (stages, true);
         description = PlainText.Titled(description, known) ?? description;
         description = PlainText.YesNo(description);
         var plain = PlainText.Rewrite(description);
@@ -177,6 +181,7 @@ internal sealed partial class ProcessReading
         Deadlines();
         InFull();
         Whichever();
+        Concerned();
         First();
         ByRules();
         FromUnit();
@@ -190,6 +195,7 @@ internal sealed partial class ProcessReading
         Mends();
         Once();
         Order();
+        AtOnce();
         Routed();
         SentTo();
         ChosenByUse();
@@ -197,6 +203,7 @@ internal sealed partial class ProcessReading
         Instruct();
         Refusals(later: true);
         if (instructions is { Count: > 0 }) ChosenByUse();
+        AskedOnly();
         AfterRefusal();
         EachOfThem();
         Worked(worked);
@@ -225,6 +232,31 @@ internal sealed partial class ProcessReading
             }
     }
 
+    /// <summary>
+    /// «اگر کمبود پول بود به واحد خزانه ارجاع شود و در بقیه موارد به پشتیبانی. واحد مربوطه باید ظرف ۳ ساعت مشکل را حل کند و اقدامات را بنویسد»: what the one it was sent to does,
+    /// told once for all the ways it may have gone.
+    /// </summary>
+    private void Concerned()
+    {
+        foreach (var p in Passages.Where(p => p is { Person: true, Conditional: false, Who.Count: 1, Clauses.Count: > 0 }).ToList())
+        {
+            var i = Passages.IndexOf(p);
+            if (p.Clauses[0].At.SkipWhile(x => Text.Starts(x, Lexicon.Leads) > 0).Take(2).Select(W).ToList() is not (["واحد" or "اداره" or "بخش" or "گروه" or "تیم" or "کارشناس" or "مسوول", "مربوطه" or "مربوط" or "ذیربط"] or ["ان" or "این" or "همان", "واحد" or "اداره" or "بخش" or "گروه" or "تیم"])) continue;
+            var ways = new List<Passage>();
+            for (var k = i - 1; k >= 0 && Passages[k] is { Person: true, Conditional: true, Labels.Count: 0, Who: [{ Actor.Kind: ActorKinds.Unit or ActorKinds.Group or ActorKinds.Role }] } way && p.Clauses[0].Sentence - way.Clauses[^1].Sentence <= 2; k--) ways.Add(way);
+            // (sent there and nothing else said of what they do)
+            if (ways.Count < 2 || ways.Any(w => !w.Clauses.Any(x => x.At.Any(j => Lexicon.Route.Contains(W(j)) || Lexicon.Sends.Contains(W(j)) || W(j) is "رود" or "میرود" or "برود" or "بره" or "میره")) && w.Clauses.Any(x => x.HasVerb))) continue;
+            foreach (var way in ways)
+            {
+                way.Labels.AddRange(p.Labels);
+                way.Due ??= p.Due;
+                way.Clauses.AddRange(p.Clauses);
+                if (p.Act == Act.Approve) way.Act = Act.Approve;
+            }
+            Passages.RemoveAt(i);
+        }
+    }
+
     /// <summary>«هر رئیس شعبه باید ظرف یک هفته … اعلام کند»: one task that any of them does; that the text wants it of each is told.</summary>
     private void EachOfThem()
     {
@@ -246,7 +278,7 @@ internal sealed partial class ProcessReading
             var from = c.At.FindIndex(i => WorkedOut.Total(W(i)) || W(i + 1) == "کل" && WorkedOut.Total(W(i) + " کل"));
             if (from < 0) return null;
             var words = c.At.Skip(from).TakeWhile(i => !Text.Tokens[i].Number && Text.Starts(i, Lexicon.More) == 0 && Text.Starts(i, Lexicon.Less) == 0 && Text.Starts(i, Lexicon.AtLeast) == 0 && Text.Starts(i, Lexicon.AtMost) == 0 && W(i) is not ("از" or "را" or "باشد" or "به" or "بین" or "برابر" or "حداقل" or "حداکثر")).ToList();
-            return words.Count is > 1 and <= 8 ? Text.Raw(words) : null;
+            return words.Count is > 1 and <= 8 || words is [var alone] && W(alone) is "میانگین" or "معدل" ? Text.Raw(words) : null;
         }).OfType<string>();
         WorkedOut.Apply(said, [.. Passages.Where(p => p.Act is Act.Start or Act.Work or Act.Approve).Select(p => p.Labels)], compared,
             (s, name, why, entered) => Remarks.Add($"شرح می‌گوید «{name}» حساب شود («{Pipeline.PlanParser.Short(s.Text, 90)}»)، ولی {why}؛ برای همین فرمولی برایش گذاشته نشد{(entered ? " و وارد می‌شود" : "")}. اگر بگویید از چه حساب می‌شود (مثلاً «تعداد × قیمت واحد»)، گذاشته می‌شود."),
@@ -294,6 +326,8 @@ internal sealed partial class ProcessReading
         foreach (var (of, said) in _rules)
         {
             var all = Passages.SelectMany(p => p.Labels.Select((_, i) => (In: p, At: i))).ToList();
+            // («سقف مساعده ۵ میلیون تومان است»: of the amount, not of «مساعدهٔ تسویه‌نشده دارد»)
+            if (said.Rule.Min is not null || said.Rule.Max is not null) all = [.. all.Where(x => x.In.Labels[x.At] is { YesNo: false, Person: false, Options.Count: 0 })];
             string? Check() => said.Rule.Against is { } held && Named([.. all.Select(x => ComposerText.Words(x.In.Labels[x.At].Label).Select(Lexicon.Read).ToArray())], held.Than) is { } other ? $"{held.Op} [{all[other].In.Labels[all[other].At].Label}]" : null;
             void Put((Passage In, int At) x) => x.In.Labels[x.At] = said.Rule.On(x.In.Labels[x.At]) is var l && Check() is { } check && !check.EndsWith($"[{l.Label}]", StringComparison.Ordinal) ? l with { Check = check } : l;
             if (said.All)
@@ -566,7 +600,7 @@ internal sealed partial class ProcessReading
                     else if (Chosen(to) is { } told) p.Toward = told;
             }
             foreach (var l in p.Labels.Where(l => l is { Options.Count: 0, YesNo: false, List: null }))
-                if (Called(l.Label) is { Length: > 0 and <= 4 } words && !Lexicon.Outside.Contains(words[0]) && (l.Person || (Lexicon.TitleHeads.Contains(words[0]) || Lexicon.Calling(words[0]) || words[0] is "راننده" or "کارپرداز" or "گیرنده" || words.Length > 1 && Lexicon.Twofold(words[0], words[1]) == words.Length || words.Length > 1 && words[0] is "کارمند" or "همکار" or "شخص" or "فرد") && !_who.Holds(string.Join(' ', words)))) known.Add((p, l, words));
+                if (Called(l.Label) is { Length: > 0 and <= 4 } words && !Lexicon.Outside.Contains(words[0]) && (l.Person || l.Kind == "user" || (Lexicon.TitleHeads.Contains(words[0]) || Lexicon.Calling(words[0]) || words[0] is "راننده" or "کارپرداز" or "گیرنده" || words.Length > 1 && Lexicon.Twofold(words[0], words[1]) == words.Length || words.Length > 1 && words[0] is "کارمند" or "همکار" or "شخص" or "فرد") && !_who.Holds(string.Join(' ', words)))) known.Add((p, l, words));
         }
 
         bool Stands(string[] words, int from) => from + words.Length <= Text.Tokens.Count && words.Select((w, x) => W(from + x) == w).All(same => same);
@@ -977,7 +1011,7 @@ internal sealed partial class ProcessReading
             {
                 // (what another refusal was said of has its own)
                 var free = ways.Where(w => !Passages.Any(q => q.Act == Act.Reject && (w.Contains(q.Of!) || q.Of is null && Passages.IndexOf(q) == Passages.IndexOf(w[^1]) + 1))).ToList();
-                ways = !Words(no.At).Any(w => w is "هر" or "همه" or "کدام") && no.Part == 0 && near == approvals[^1] ? [ways[^1]] : free.Count > 0 ? free : ways;
+                ways = !Words(no.At).Any(w => w is "هر" or "همه" or "کدام" or "یکی" or "یکیشان") && no.Part == 0 && near == approvals[^1] ? [ways[^1]] : free.Count > 0 ? free : ways;
             }
             // («مدیر مستقیم تأیید می‌کند. مدیر منابع انسانی هم …. در صورت رد به کارمند پیامک شود»: whichever of them it was, when nothing else is done between)
             if (ways is [var only] && named.Count == 0 && no.Part == 0 && told.All(p => p.Act == Act.Notify))
@@ -1043,7 +1077,8 @@ internal sealed partial class ProcessReading
             }
 
             // («در پایان پرونده بایگانی می‌شود»: of whatever became of it)
-            bool Closing(Passage p) => p.Clauses[0].At.Take(3).Any(i => W(i) is "پایان" or "نهایت" or "اخر" or "انتها" or "سرانجام" or "نهایتا" or "خاتمه") || p.Words.Any(i => W(i) is "بایگانی" or "نتیجه" or "پرونده" or "ارشیو");
+            // («در پایان دوره مدیر واحد نمره را وارد می‌کند»: of the course, not of the case)
+            bool Closing(Passage p) => p.Clauses[0].At.Take(3).Any(i => W(i) is "پایان" or "نهایت" or "اخر" or "انتها" or "سرانجام" or "نهایتا" or "خاتمه" && W(i + 1) is not ("دوره" or "ماموریت" or "پروژه" or "قرارداد" or "جلسه" or "مراسم" or "سفر" or "کلاس" or "کاراموزی" or "اموزش" or "مدت" or "بازدید" or "نمایشگاه" or "همایش" or "ماه" or "هفته" or "سال" or "روز")) || p.Words.Any(i => W(i) is "بایگانی" or "نتیجه" or "پرونده" or "ارشیو");
         }
 
         // «تا ۵۰ میلیون … رئیس شعبه، در غیر این صورت کمیته»، «الف و ب هم‌زمان»: approvals of which each is another's way, or that are given together
@@ -1145,6 +1180,10 @@ internal sealed partial class ProcessReading
             var files = p.Labels.Where(l => Of(l) is ["فایل", _, ..]).Select(l => Of(l)[1..]).ToList();
             if (files.Count > 0) p.Labels.RemoveAll(l => l.Options.Count == 0 && !l.YesNo && Of(l) is var w && files.Any(f => f.SequenceEqual(w) || w is ["متن" or "پیشنویس" or "نسخه", ..] && f.SequenceEqual(w[1..]) || w is ["پیش", "نویس", ..] && f.SequenceEqual(w[2..])));
         }
+        // «حسابداری سند را ثبت می‌کند و شماره سند را وارد می‌کند»: the paper is what the work is on, its number is what is entered
+        foreach (var p in Passages)
+            p.Labels.RemoveAll(l => l is { Options.Count: 0, YesNo: false, Person: false, Paper: false, Columns: null } && ComposerText.Words(l.Label) is [var paper] && paper is "سند" or "فاکتور" or "نامه" or "قرارداد" or "حواله" or "رسید" or "چک" or "حکم"
+                && p.Labels.Any(x => x != l && ComposerText.Words(x.Label) is ["شماره" or "تاریخ" or "کد" or "تصویر" or "فایل" or "اسکن", var of] && of == paper));
         foreach (var p in Passages)
             for (var i = 0; i < p.Labels.Count; i++)
                 for (var j = p.Labels.Count - 1; j > i; j--)
@@ -1154,6 +1193,37 @@ internal sealed partial class ProcessReading
                     p.Labels[i] = a with { Options = a.Options.Count > 0 ? a.Options : b.Options, Columns = a.Columns ?? b.Columns, List = a.List ?? b.List, Unit = a.Unit ?? b.Unit, Optional = a.Optional && b.Optional, YesNo = a.YesNo || b.YesNo };
                     p.Labels.RemoveAt(j);
                 }
+    }
+
+    /// <summary>«اگر سطح اهمیت بحرانی بود در زمان ثبت به مدیرعامل هم اطلاع داده شود»، «همان ابتدا …», said after everything else: a message that goes out when the case is
+    /// started goes out right after the start.</summary>
+    private void AtOnce()
+    {
+        var start = Passages.FindIndex(p => p.Act == Act.Start || p.Person);
+        if (start < 0 || Passages[start].Clauses.Count == 0) return;
+        var first = Passages[start].Clauses.SelectMany(c => c.At).Select(W).ToHashSet(StringComparer.Ordinal);
+        var to = start + 1;
+        foreach (var p in Passages.Skip(start + 1).Where(p => p is { Act: Act.Notify, Otherwise: false } && p.Clauses.Any(c => c.Part == 0 && (Enumerable.Range(0, c.At.Count).Any(k => Then(p, c.At, k)) || p.Asides.Any(a => !a.Before && Then(p, [.. Enumerable.Range(a.From, a.To - a.From + 1)], 0))))).ToList())
+        {
+            var i = Passages.IndexOf(p);
+            // (the other way of the same decision stays beside it; what is only known later is told later)
+            if (i + 1 < Passages.Count && Passages[i + 1].Otherwise || p.When is { } when && !when.At.Any(x => W(x).Length > 2 && Lexicon.Data.Contains(W(x)) && first.Contains(W(x)))) continue;
+            if (i > to) { Passages.RemoveAt(i); Passages.Insert(to, p); }
+            to++;
+        }
+
+        bool Then(Passage p, List<int> at, int k)
+        {
+            string Word(int j) => j >= 0 && j < at.Count ? W(at[j]) : "";
+            if (Word(k) == "همان" && Word(k + 1) is "ابتدا" or "اول" && Word(k + 2) is not ("که" or "مرحله" or "روز")) return true;
+            if (Word(k) == "همان" && Word(k + 1) is "لحظه" or "زمان" or "موقع") return Word(k + 2) is "ثبت" or "شروع" && Of(k + 3);
+            return (Word(k) is "زمان" or "هنگام" or "موقع" or "لحظه" or "محض" && Word(k - 1) is "در" or "به" or "" or "هم" || Word(k) is "بعد" or "پس" or "قبل" && Word(k + 1) == "از" && Word(k) != "قبل" && k++ >= 0) && Word(k + 1) is "ثبت" or "شروع" or "ایجاد" && Of(k + 2);
+
+            // («بعد از ثبت سند»: a document somebody else enters later; «… شماره را ثبت می‌کند. بعد از ثبت، به مدیر …»: what was just entered)
+            bool Of(int j) => Word(j) is "درخواست" or "پرونده" or "فرم" || first.Contains(Word(j)) && Word(j) is not ("به" or "برای" or "هم")
+                || (Word(j) is "" or "به" or "برای" or "ان" or "هم" or "نیز" || j < at.Count && Text.Tokens[at[j]].Comma)
+                    && Passages.Where(x => x != p && x.Person && x.Clauses.Count > 0 && x.Clauses[^1].Index < p.Clauses[0].Index).MaxBy(x => x.Clauses[^1].Index) is var before && (before is null || !before.Clauses.Any(x => x.At.Any(i => W(i) is "ثبت" or "وارد")));
+        }
     }
 
     /// <summary>«این کار را … انجام می‌دهد»، «مسئولیت آن با … است».</summary>
@@ -1266,7 +1336,8 @@ internal sealed partial class ProcessReading
             // «پس از تأیید مدیر، …» after «مدیر مستقیم او … را تأیید می‌کند»: whoever was called so in full
             if (theirs.Count == 0 && ComposerText.Words(who.Actor.Name ?? who.Actor.Text) is [var head] && head is "مدیر" or "رییس" or "معاون" or "کارشناس" or "مسوول" or "متصدی" or "کمیته" or "بازرس")
                 theirs = [.. others.Where(q => q.Who.Any(w => ComposerText.Words(w.Actor.Name ?? w.Actor.Text).FirstOrDefault() == head || head == "مدیر" && w.Actor.Kind is ActorKinds.InitiatorManager or ActorKinds.UnitManager or ActorKinds.ManagerChain))];
-            if (Approval(a)) return One(theirs.Where(q => q.Act == Act.Approve));
+            // («… را برای امضا به مدیرعامل می‌فرستد. بعد از امضای مدیرعامل …»: he signed it there)
+            if (Approval(a)) return One(theirs.Where(q => q.Act == Act.Approve) is var gave && gave.Any() ? gave : theirs.Where(q => words.Any(w => w is "امضا" or "امضای") && q.Words.Any(x => W(x) is "امضا" or "امضای")));
             var by = theirs.Where(q => words.Any(w => q.Words.Any(x => Same(W(x), w)))).ToList();
             return One(by.Count > 0 ? by : theirs);
         }
@@ -1510,7 +1581,7 @@ internal sealed partial class ProcessReading
     }
 
     /// <summary>It tells of something to do: work by its noun, or whatever is ordered done («مطلب ویرایش شود»).</summary>
-    private bool SaysWork(Clause c) => c.HasVerb && PaysBack(Words(c.At)) || c.HasVerb && W(c.At[^1]) is "شود" or "شوند" or "گردد" or "گردند" or "بشود" or "بشه" or "بشن" && c.At.Count > 2 && !W(c.At[^2]).EndsWith("می", StringComparison.Ordinal) && VerbNoun(c) is { Length: > 3 } done && !States.Contains(done) && !Lexicon.Data.Contains(done) || c.At.Any(i => (Lexicon.Work.Contains(W(i)) || Lexicon.WorkToo.Contains(W(i))) && !Text.Tokens[i].InParens && !Text.Tokens[i].Quoted && !(W(i + 1) == "شده" && c.At.Contains(i + 1) && i + 1 != c.At[^1] && !(i + 2 == c.At[^1] && Lexicon.Finite.Contains(W(i + 2)))));
+    private bool SaysWork(Clause c) => c.HasVerb && PaysBack(Words(c.At)) || c.HasVerb && W(c.At[^1]) is "شود" or "شوند" or "گردد" or "گردند" or "بشود" or "بشه" or "بشن" && c.At.Count > 2 && (!W(c.At[^2]).EndsWith("می", StringComparison.Ordinal) || Sequel(c)) && VerbNoun(c) is { Length: > 3 } done && !States.Contains(done) && !Lexicon.Data.Contains(done) || c.At.Any(i => (Lexicon.Work.Contains(W(i)) || Lexicon.WorkToo.Contains(W(i))) && !Text.Tokens[i].InParens && !Text.Tokens[i].Quoted && !(W(i + 1) == "شده" && c.At.Contains(i + 1) && i + 1 != c.At[^1] && !(i + 2 == c.At[^1] && Lexicon.Finite.Contains(W(i + 2)))));
 
     /// <summary>«مبلغ به حساب مشتری برگردانده می‌شود»: money given back, which is work — the case goes nowhere.</summary>
     private static bool PaysBack(List<string> words) => words.FindIndex(w => w is "مبلغ" or "وجه" or "پول" or "کارمزد" or "ودیعه" or "سپرده" or "وثیقه" or "مابهالتفاوت") is >= 0 and var money && !words.Take(money).Any(w => Lexicon.Things.Contains(w) || w is "کار" or "مدارک") && !words.Contains("پرونده")
@@ -1892,6 +1963,14 @@ internal sealed partial class ProcessReading
             && !words.Any(w => w is "مرحله" or "گام" or "بخش" or "کار" or "اقدام" or "فرم")
             && words.FirstOrDefault(w => Lexicon.Work.Contains(w) || Lexicon.WorkToo.Contains(w) || Lexicon.Approve.Contains(w) || w is "تمدید" or "انجام" or "پذیرفته") is { } none
             && (none is "انجام" or "پذیرفته" || Lexicon.Approve.Contains(none) || Text.Clauses.Any(x => x.Part == 0 && x.Sentence <= 2 && x.Index < c.Index && x.At.Any(i => ProcessText.SameWord(W(i), none))))) { Passages.Add(New(Act.End, c)); return; }
+        // «تأیید نهایی می‌کند | یا برای اصلاح برمی‌گرداند»: that approval's «no»
+        if (c is { HasVerb: true, Under: null, Otherwise: false } && who.All(w => w.Part is SaidActor.Toward) && W(c.At[0]) == "یا" && last is { Act: Act.Approve, Clauses.Count: > 0 } either && either.Clauses[^1].Sentence == c.Sentence && words.Any(w => w is "برمیگرداند" or "برگرداند" or "برمیگردد" or "برگردد" or "برمیگرده" or "برگرده" or "برمیگردونه" or "برگردونه" or "برمی" or "عودت" or "بازگرداند"))
+        {
+            var no0 = New(Act.Reject, c);
+            no0.Back = Back(c.At) == "previous" ? "previous" : "initiator";
+            Passages.Add(no0);
+            return;
+        }
         // «و با رد او پرونده بسته می‌شود»
         if (who.Count == 0 && words.Any(Lexicon.Refusal.Contains) && !words.Contains("تایید") && Back(c.At) is { } back) { var p = New(Act.Reject, c); p.Back = back; Passages.Add(p); return; }
         // «اگر انجام نشد، در پایان مهلت به … یادآوری می‌شود»
@@ -2010,6 +2089,8 @@ internal sealed partial class ProcessReading
                 Left(any0);
                 return;
             }
+            // «اگر علت سرقت بود، | تصویر گزارش پلیس هم الزامی باشد»، «برای سفر خارجی شماره پاسپورت هم لازم است»
+            if (Demanded(c, words)) return;
             // «اگر مرخصی استعلاجی بود | گواهی پزشک را هم پیوست می‌کند»: more of what the request says, then only
             if (last is { Clauses.Count: > 0, Conditional: false } asks1 && Passages.FirstOrDefault(p => p.Person || p.Act == Act.Start) == asks1 && c is { HasVerb: true, Under: { } only1 } && !c.Otherwise && !Refused(only1) && !Approved(only1) && !Late(only1) && c.Sentence - asks1.Clauses[^1].Sentence is 0 or 1 && !Impersonal(c)
                 && Lexicon.Enter.Contains(VerbNoun(c) ?? "") && words.Any(w => w is "هم" or "نیز" or "پیوست" or "ضمیمه" or "بارگذاری") && LabelReader.Said(Text, c, asks1.Who).ToList() is { Count: > 0 } then1)
@@ -2017,7 +2098,19 @@ internal sealed partial class ProcessReading
                 asks1.Labels.AddRange(then1.Where(l => !asks1.Labels.Any(x => ComposerText.Norm(x.Label) == ComposerText.Norm(l.Label))).Select(l => l with { Optional = true }));
                 asks1.Clauses.Add(c);
                 Left(only1);
-                foreach (var l in then1) Remarks.Add($"شرح «{l.Label}» را فقط در این حالت می‌خواهد: «{Text.Raw(only1.At)}». این فیلد اختیاری گذاشته شد؛ شرط نمایش آن را در طراح فرم بگذارید.");
+                foreach (var l in then1) _only.Add((asks1, l.Label, only1));
+                return;
+            }
+            // «نتیجه (مناسب، نامناسب) را ثبت می‌کند و اگر نامناسب بود | دلیل آن را می‌نویسد»: more of the same form, then only
+            if (last is { Act: Act.Start or Act.Work, Clauses.Count: > 0, Labels.Count: > 0 } same1 && c is { HasVerb: true, Otherwise: false, Under: { } when2 } && c.Sentence - same1.Clauses[^1].Sentence is 0 or 1 && !Impersonal(c)
+                && (Lexicon.Enter.Contains(VerbNoun(c) ?? "") || c.At.Any(i => W(i) is "نویسد" or "بنویسد" or "مینویسد" or "نویسه" or "بنویسه" or "مینویسه")) && Compared(when2, same1.Labels) is not null && LabelReader.Said(Text, c, same1.Who).ToList() is { Count: > 0 } asked2
+                // (what comes otherwise is another way of a decision)
+                && !Text.Clauses.Any(x => x.Index > c.Index && x.Sentence - c.Sentence <= 1 && (x.Otherwise || x.IsCondition && Compared(x, same1.Labels)?.Field == Compared(when2, same1.Labels)?.Field)))
+            {
+                same1.Labels.AddRange(asked2.Where(l => !same1.Labels.Any(x => ComposerText.Norm(x.Label) == ComposerText.Norm(l.Label))));
+                same1.Clauses.Add(c);
+                Left(when2);
+                foreach (var l in asked2) _only.Add((same1, l.Label, when2));
                 return;
             }
             // «… و بنویسه | کدوم رستوران بود | و چقدر شد»: what is asked is what is written
@@ -2077,6 +2170,14 @@ internal sealed partial class ProcessReading
             {
                 request.Labels.AddRange(more.Where(l => !request.Labels.Any(x => ComposerText.Norm(x.Label) == ComposerText.Norm(l.Label))));
                 request.Clauses.Add(c);
+                return;
+            }
+            // «۱. کارشناس شعبه اطلاعات شرکت را ثبت می‌کند … ۲. مدارک شامل اساسنامه و آگهی تأسیس پیوست شود»: papers, before anybody else has done anything
+            if (Passages.LastOrDefault() is { Clauses.Count: > 0, Conditional: false } opens1 && Passages.FirstOrDefault(p => p.Person || p.Act == Act.Start) == opens1 && opens1.Who.Count > 0 && c is { Under: null, Otherwise: false } && asides.Count == 0 && Impersonal(c) && Attaches(c)
+                && LabelReader.Said(Text, c, who).ToList() is { Count: > 0 } papers0)
+            {
+                opens1.Labels.AddRange(papers0.Where(l => !opens1.Labels.Any(x => ComposerText.Norm(x.Label) == ComposerText.Norm(l.Label))));
+                opens1.Clauses.Add(c);
                 return;
             }
             // («کارشناس استعلام را می‌گیرد و نتیجهٔ استعلام را وارد می‌کند»: whoever is doing it goes on)
@@ -2256,6 +2357,9 @@ internal sealed partial class ProcessReading
         c.At.TakeWhile(i => Text.Starts(i, Lexicon.Leads) > 0 || W(i) is "بعد" or "سپس" or "اخر" or "پایان" or "نهایت").Any(i => W(i) is "بعد" or "سپس" or "اخر" or "پایان" or "نهایت" or "نهایتا" or "سرانجام")
         && (VerbNoun(c) is { } done && !Lexicon.Route.Contains(done) && !(done is "داده" or "گرفته") || c.At.Any(i => W(i) == "تحویل") && (_who.All(c).Any(a => a.Actor.Kind == ActorKinds.Initiator) || Impersonal(c) && c.At.Take(4).Any(i => W(i) is "اخر" or "پایان" or "نهایت" or "نهایتا" or "سرانجام")))
         && !c.At.Any(i => W(i) is "پرونده" or "درخواست" && c.At.IndexOf(i) <= 3);
+
+    /// <summary>«مدارک پیوست شود»، «تصویر کارت ملی بارگذاری شود».</summary>
+    private bool Attaches(Clause c) => VerbNoun(c) is "پیوست" or "بارگذاری" or "ضمیمه" or "اپلود" or "الصاق" or "اسکن";
 
     /// <summary>«بعد خودش …»، «سپس خود او …».</summary>
     private bool HimselfNext(Clause c)
@@ -2577,7 +2681,7 @@ internal sealed partial class ProcessReading
         return WorkOf(c.At);
     }
 
-    private static readonly string[][] Passed = Lexicon.Phrases("مهلت", "موعد", "زمان مقرر", "وقت", "فرصت", "سررسید", "این مدت", "ان مدت");
+    private static readonly string[][] Passed = Lexicon.Phrases("مهلت", "موعد", "زمان مقرر", "وقت", "فرصت", "سررسید", "این مدت", "ان مدت", "این زمان", "ان زمان", "زمان تعیین شده", "زمان مشخص شده", "زمان گفته شده", "این بازه");
     private static readonly HashSet<string> Over = Lexicon.Set("گذشت گذشته بگذرد سپری تمام پایان منقضی تجاوز رسید تاخیر دیر رد");
 
     /// <summary>A condition that a deadline passed or something was not done in time.</summary>
@@ -2746,7 +2850,7 @@ internal sealed partial class ProcessReading
     }
 
     private static bool IsSystem(Clause c, List<string> words) =>
-        c.HasVerb && (words.Any(w => w is "خودکار" or "اتوماتیک" or "استعلام" or "سیستمی") || (words.Contains("جدول") && words.Contains("تصمیم"))
+        c.HasVerb && (words.Any(w => w is "خودکار" or "اتوماتیک" or "سیستمی" || w == "استعلام" && !words.Any(x => x is "قیمت" or "قیمتها" or "بها" or "هزینه" or "پیشفاکتور" or "موجودی" or "فروشنده")) || (words.Contains("جدول") && words.Contains("تصمیم"))
             || (words.Where((w, i) => w is "سامانه" or "سیستم" && (i == 0 || words[i - 1] is "توسط" or "خود" or "،") && i < 6).Any() && words.Any(w => w is "انجام" or "محاسبه" or "صادر" or "ایجاد" or "ثبت") && !words.Contains("میخوام"))
             || (words.Contains("ثبت") && words.Any(w => w is "فهرست" or "لیست" or "دفتر" or "بانک") && !words.Contains("را")));
 
@@ -2967,7 +3071,7 @@ internal sealed partial class ProcessReading
         var words = Words(first.Words).ToHashSet(StringComparer.Ordinal);
         // («… را شروع می‌کند و کارمند را انتخاب می‌کند»)
         var enters = first.Labels.Count >= 2 || first.Labels.Count > 0 && words.Any(w => w is "شروع" or "اغاز") || words.Any(w => Lexicon.Enter.Contains(w) || w is "درخواست" or "ارسال" or "ارایه" or "تقاضا" or "اعلام" || w == "تحویل" && first.Labels.Count > 0 && first.Who.Any(x => x.Actor.Kind == ActorKinds.Initiator));
-        var about = first.Labels.Count > 0 || words.Any(w => w is "فرم" or "درخواست" or "اطلاعات" or "پرونده" or "شکایت" or "گزارش" or "نامه" or "تقاضا" or "پیش");
+        var about = first.Labels.Count > 0 || words.Any(w => w is "فرم" or "درخواست" or "اطلاعات" or "پرونده" or "شکایت" or "گزارش" or "نامه" or "تقاضا" or "پیش" or "نیاز" or "نیازها" or "کمبود");
         // «گزارش تقلب را ثبت می‌کند و شماره حساب، … را می‌نویسد»: the thing itself is not one of its details
         // («فهرست ملزومات را با تعداد ثبت می‌کند»: the list is what they write, unless all that is told of it follows)
         // («پیش‌نویس تغییرات را با ذکر دلیل بارگذاری می‌کند»: the paper is uploaded)
