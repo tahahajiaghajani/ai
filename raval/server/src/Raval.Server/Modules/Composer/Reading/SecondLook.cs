@@ -57,6 +57,11 @@ internal static class SecondLook
 
         // ------------------------------------------------------------- amounts and comparisons
         var values = conditions.Select(c => c.Value is { } v && PersianAmount.TryParse(v, out var n) ? n.Value : (decimal?)null).OfType<decimal>().ToHashSet();
+        // («برای مبالغ بالای ۵۰ میلیون تومان پیش‌فاکتور هم لازم است»: what a field is asked under)
+        foreach (var part in reading.Passages.SelectMany(p => p.Labels).Select(l => l.When).OfType<string>().SelectMany(w => w.Split(" و [")))
+            if (part.LastIndexOfAny(['=', '<', '>']) is > 0 and var op && PersianAmount.TryParse(part[(op + 1)..].Trim(), out var asked)) values.Add(asked.Value);
+        // («حداقل سه پیش‌فاکتور»: how many papers)
+        values.UnionWith(reading.Passages.SelectMany(p => p.Labels).Where(l => l.Paper).Select(l => l.Min).OfType<decimal>());
         bool Used(decimal v) => values.Contains(v) || values.Contains(v * 10) || values.Contains(v / 10) || reading.Amounts.Any(a => a.Old == v);
         foreach (var c in clauses)
             for (var k = 0; k < c.At.Count; k++)

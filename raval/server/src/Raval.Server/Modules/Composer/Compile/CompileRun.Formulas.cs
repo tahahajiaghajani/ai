@@ -170,6 +170,60 @@ internal sealed partial class CompileRun
         f.Definition["validation"] = validation;
     }
 
+    /// <summary>One comparison of what a field is asked under («[نوع مرخصی] = استعلاجی یا زایمان»).</summary>
+    [GeneratedRegex(@"\G\s*(?:و\s+)?\[(?<l>[^\[\]]{1,200})\]\s*(?<o><=|>=|!=|=|<|>)\s*(?<v>[^\[\]]{1,200}?)\s*(?=\s+و\s+\[|$)")] private static partial Regex WhenPart();
+
+    /// <summary>
+    /// What is asked only in one case (<see cref="PlanField.When"/>: «گواهی پزشک» only for «[نوع مرخصی] = استعلاجی»), as the form's own condition: shown then, and required then if it
+    /// is. A condition over what the form does not have, or what is entered later, is told, and the field may be left empty.
+    /// </summary>
+    private void Dependents()
+    {
+        foreach (var form in _forms.Where(f => f.IsNew))
+            foreach (var f in form.Fields.Where(f => !f.Worked && f.Definition is not null && !string.IsNullOrWhiteSpace(f.Plan?.When)).ToList())
+            {
+                var (expr, text, wrong) = Asked(form, f, f.Plan!.When!);
+                if (wrong is not null)
+                {
+                    f.Required = false;
+                    Warning($"«{f.Label}» همیشه پرسیده می‌شود و اختیاری است: {wrong}. شرط نمایش آن را در طراح فرم بگذارید.", form.Ref);
+                    continue;
+                }
+                f.Definition!["visibleIf"] = expr;
+                f.Conditional = true;
+                f.When = text;
+            }
+    }
+
+    private (string? Expr, string Text, string? Wrong) Asked(FormInfo form, FieldInfo f, string when)
+    {
+        var said = PersianText.Clean(when);
+        var parts = new List<Compiled>();
+        for (var at = 0; at < said.Length;)
+        {
+            var m = WhenPart().Match(said, at);
+            if (!m.Success || m.Length == 0) return (null, "", $"شرط «{said}» خوانا نیست");
+            at = m.Index + m.Length;
+            var label = PersianText.Clean(m.Groups["l"].Value);
+            var n = ComposerText.Norm(label);
+            if (form.Fields.FirstOrDefault(x => x != f && x.Aliases.Any(a => ComposerText.Norm(a) == n)) is not { } source) return (null, "", $"«{label}» در فرم «{form.Title}» نیست");
+            // (known by the time it is asked)
+            if (source.EnteredBy is not null && (f.AtStart || f.EnteredBy is null || !f.FilledBy.All(s => source.FilledBy.Any(x => x == s || Precedes(x, s))))) return (null, "", $"«{source.Label}» هنوز وارد نشده است");
+            var values = m.Groups["v"].Value.Split(" یا ", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            var op = m.Groups["o"].Value switch { "=" => values.Length > 1 ? ConditionOps.In : ConditionOps.Eq, "!=" => ConditionOps.Neq, ">" => ConditionOps.Gt, ">=" => ConditionOps.Gte, "<" => ConditionOps.Lt, _ => ConditionOps.Lte };
+            var yes = FieldTypes.Boolean.Contains(source.Type) && values is [var one] && op == ConditionOps.Eq ? IsWord(one, YesWords) ? ConditionOps.IsTrue : IsWord(one, NoWords) ? ConditionOps.IsFalse : op : op;
+            var over = new PlanCondition { Field = source.Label, Op = yes, Value = yes is ConditionOps.IsTrue or ConditionOps.IsFalse || values.Length > 1 ? null : values.FirstOrDefault(), Values = values.Length > 1 ? [.. values] : [] };
+            // (what is wrong with it is no error of the plan: the field is asked all the same)
+            var before = _issues.Count;
+            var made = FieldCondition(over, null, $"شرط «{f.Label}»", form.Ref);
+            var errors = _issues.Skip(before).Where(i => i.Severity == ComposerIssue.Error).ToList();
+            foreach (var e in errors) { _issues.Remove(e); _issueKeys.Remove((e.Severity, e.Message, e.Ref, e.Code)); }
+            if (made.Expr is null || expressions.SyntaxError(made.Expr) is not null) return (null, "", errors.Count > 0 ? errors[0].Message.TrimEnd('.') : $"شرط «{said}» سنجیده نمی‌شود");
+            parts.Add(made);
+        }
+        return parts.Count == 0 ? (null, "", "شرطش خالی است") : (parts.Count == 1 ? parts[0].Expr : string.Join(" && ", parts.Select(p => Paren(p.Expr!))), string.Join(" و ", parts.Select(p => p.Text)), null);
+    }
+
     /// <summary>What is set on a field of a new form, for whoever checks the draft.</summary>
     private static List<string> InWords(FieldInfo f)
     {
@@ -189,10 +243,11 @@ internal sealed partial class CompileRun
             else if (least is { } from) said.Add($"دست‌کم {CompileText.Number(from)}{unit}");
             else if (most is { } to) said.Add($"حداکثر {CompileText.Number(to)}{unit}");
         }
-        Between(Of("min"), Of("max"), f.Type switch { "currency" => " ریال", "percent" => " درصد", _ => "" });
+        Between(Of("min"), Of("max"), f.Type switch { "currency" => " ریال", "percent" => " درصد", "files" => " فایل", "users" => " نفر", "multiselect" or "checkboxes" => " گزینه", _ => "" });
         Between(Of("minLength"), Of("maxLength"), " نویسه");
         if ((def["default"] ?? def["defaultExpr"]) is not null && PersianText.Clean(f.Plan?.Default) is { Length: > 0 } first) said.Add("در آغاز: " + first);
         if (f.Plan is not null && J.Str(rules ?? [], "exprMessage") is { } held) said.Add(held.TrimEnd('.'));
+        if (f.When is { } when) said.Add("فقط وقتی " + when);
         return said;
     }
 

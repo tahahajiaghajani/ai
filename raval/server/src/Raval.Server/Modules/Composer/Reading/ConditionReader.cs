@@ -286,16 +286,18 @@ internal static partial class ConditionReader
         if (labels.Where(l => Fits(l) && text.Find(l.Was ?? l.Label).Any(p => before.Contains(p.From) && before.Contains(p.To))).OrderByDescending(l => ComposerText.Words(l.Label).Length).FirstOrDefault() is { } named) return named.Label;
         // («مأموریت‌های بیشتر از ۳ روز» is not «هدف مأموریت»: what a label is about, or a measure, must be said)
         bool Head(SaidLabel l) => money || !counts || ComposerText.Words(l.Was ?? l.Label).Select(Lexicon.Read).FirstOrDefault(w => !Lexicon.Filler.Contains(w)) is { } head && (before.Any(i => ProcessText.SameWord(text.Word(i), head)) || Measures.Contains(head) || head is "تعداد" or "روز" or "روزهای" or "ساعت" or "ساعات" or "ماه" or "سال" or "تاریخ" || l.Unit is not null || LabelTypes.Of(l.Label) is "number" or "percent");
-        var best = labels.Select((l, i) => (l, i, s: Fits(l) && Head(l) ? Score(l, before) : 0)).Where(x => x.s > 0).OrderByDescending(x => x.s).ThenByDescending(x => money && LabelTypes.Of(x.l.Label) == "currency").ThenByDescending(x => x.i).FirstOrDefault();
+        var best = labels.Select((l, i) => (l, i, s: Fits(l) && Head(l) ? Score(l, before) : 0)).Where(x => x.s > 0).OrderByDescending(x => x.s).ThenByDescending(x => money && LabelTypes.Amount(x.l.Label)).ThenByDescending(x => x.i).FirstOrDefault();
         var unit = labels.Select((l, i) => (l, i, s: Fits(l) ? Score(l, after) : 0)).Where(x => x.s >= 0.5).OrderByDescending(x => x.s).ThenByDescending(x => x.i).FirstOrDefault();
         // «بیشتر از ۲۰۰ مهمان»: what is counted, right after the number
         if (!money && after.SkipWhile(i => text.Tokens[i].Number || PersianAmount.TryParse(text.Word(i), out _) || text.Word(i) == "از").FirstOrDefault(-1) is >= 0 and var counted && text.Word(counted).Length > 2 && labels.LastOrDefault(l => Fits(l) && ComposerText.Words(l.Was ?? l.Label) is { Length: >= 2 } w && w[0] is "تعداد" or "میزان" or "مقدار" && w.Skip(1).Any(x => ProcessText.SameWord(x, text.Word(counted)))) is { } of) return of.Label;
         // «تغییرات بالای ۳۰ نفر روز»: its unit names it better than «تغییر» does
         if (unit.l is not null && !money && (best.l is null || unit.s > best.s)) return unit.l.Label;
         if (best.l is not null && (best.s >= 0.5 || labels.Count(l => Score(l, before) > 0) == 1)) return best.l.Label;
+        // «تا ۲۰ درصد رئیس شعبه، تا ۵۰ درصد مدیر منطقه»: of the one share there is («درصد بخشودگی پیشنهادی»)
+        if (!money && after.Any(i => text.Word(i) == "درصد") && before.All(i => Noise.Contains(text.Word(i)) || Lexicon.Finite.Contains(text.Word(i)) || text.Word(i) == "درصد") && labels.Where(l => Fits(l) && (LabelTypes.Of(l.Label) == "percent" || l.Unit == "درصد")).ToList() is [var share]) return share.Label;
         if (!money) return null;
         // «تا پنجاه میلیون تومان را مدیر مالی …» without a word about which amount: the last one entered
-        var amounts = labels.Where(l => LabelTypes.Of(l.Label) == "currency").ToList();
+        var amounts = labels.Where(l => LabelTypes.Amount(l.Label)).ToList();
         // («مبلغ سپرده = مبلغ ضمانت‌نامه × درصد سپرده»: a share of what is asked for, not that itself)
         if (amounts.Where(l => l.Formula is null || WorkedOut.Total(l.Label)).ToList() is { Count: > 0 } asked0) amounts = asked0;
         // («مبلغ وام» rather than «مانده بدهی»: the amount that is asked for)
@@ -311,7 +313,7 @@ internal static partial class ConditionReader
         while (from > 0 && ra - from < 4 && !text.Tokens[x0.At[from]].Comma && text.Word(x0.At[from - 1]) is not ("و" or "به" or "از" or "در" or "با" or "باید" or "سپس" or "بعد")) from--;
         // (the words of who looks at it stand before it)
         for (var k = from; k < ra; k++)
-            if (ComposerText.Words(text.Raw(x0.At[k], x0.At[ra - 1])) is { Length: > 0 and <= 3 } w && (money ? LabelTypes.Of(string.Join(' ', w)) == "currency" : Measures.Contains(w[0]) || w[0] is "تعداد" or "مدت")) return text.Raw(x0.At[k], x0.At[ra - 1]);
+            if (ComposerText.Words(text.Raw(x0.At[k], x0.At[ra - 1])) is { Length: > 0 and <= 3 } w && (money ? LabelTypes.Amount(string.Join(' ', w)) : Measures.Contains(w[0]) || w[0] is "تعداد" or "مدت")) return text.Raw(x0.At[k], x0.At[ra - 1]);
         return null;
     }
 

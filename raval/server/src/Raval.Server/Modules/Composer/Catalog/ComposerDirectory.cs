@@ -46,6 +46,12 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
         [.. new[] { "متقاضی", "آغازکننده", "آغازگر", "درخواست کننده", "درخواست‌کننده", "درخواستکننده", "کارمند", "مربوط", "مربوطه",
             "مستقیم", "خود", "او", "initiator" }.Select(ComposerText.Norm)];
 
+    /// <summary>Whoever heads a unit («رئیس اداره»، «سرپرست واحد»).</summary>
+    private static readonly string[] Chiefs = ["مدیر", "رئیس", "سرپرست", "مسئول"];
+
+    /// <summary>Words for a unit that say nothing of its kind («مدیر واحد»، «مدیر بخش»).</summary>
+    private static readonly string[] OfNoKind = ["واحد", "قسمت", "بخش"];
+
     /// <summary>Leading words of a group's or a unit's name that people leave out («گروه کمیته اعتباری» ↔ «کمیته اعتباری»).</summary>
     private static readonly string[] Leading = [.. new[] { "گروه", "واحد", "اعضای", "اعضا", "یکی از", "کارکنان", "همکاران" }.Select(ComposerText.Norm)];
 
@@ -355,8 +361,8 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
         {
             // «مدیر واحد» alone, «مدیر واحد متقاضی»: the initiator's unit; a kind: the nearest unit of that kind above them
             var text = !string.IsNullOrWhiteSpace(unit) ? unit! : name;
-            var n = Strip(ComposerText.Name(text), ["مدیر", "رئیس", "مسئول"]);
-            n = Strip(n, ["واحد"]);
+            var n = Strip(ComposerText.Name(text), Chiefs);
+            n = Strip(n, OfNoKind);
             if (n.Length == 0 || InitiatorWords.Contains(n) || n.Split(' ').All(InitiatorWords.Contains))
                 return Fixed(new JsonObject { ["rule"] = "unitManager", ["unitFrom"] = "initiator" }, "مدیر واحد آغازکننده");
             if (KindOf(n) is { } kind)
@@ -415,6 +421,13 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             if (roles.Count > 1)
                 return Ask($"منظور از «{Words}» کدام سمت است؟", roles.Take(MaxOptions).Select(RoleOption).ToList(), allowText: true);
             if (await Other(n, unit, skip: ActorKinds.Role) is { } other) return other;
+            // «مدیر بخش»، «رئیس اداره» where no job is called so: whoever heads the unit the one who started works in
+            if (string.IsNullOrWhiteSpace(unit) && n.Split(' ') is [var chief, var place] && Strip(chief, Chiefs).Length == 0 && (Strip(place, OfNoKind).Length == 0 || KindOf(place) is not null))
+            {
+                var head = await UnitManagerByName(n, null);
+                _issues.Add(new ComposerIssue(ComposerIssue.Info, $"سمتی به نام «{Words}» تعریف نشده است؛ «{head.Display}» گرفته شد.", context.StepId));
+                return head;
+            }
             return Ask($"سمتی به نام «{Words}» پیدا نشد؛ منظور کدام سمت است؟",
                 Nearest(Catalog.Roles, r => r.Name, n).Select(RoleOption).ToList(), allowText: true);
         }

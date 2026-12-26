@@ -1,0 +1,110 @@
+using Raval.Modules.Composer.Compile;
+using Raval.Modules.Composer.Model;
+
+namespace Raval.Modules.Composer.Reading;
+
+/// <summary>
+/// What a form asks only in one case (docs/spec/COMPOSER.md §2.1): «اگر مرخصی استعلاجی بود گواهی پزشک را هم پیوست می‌کند»، «اگر علت سرقت بود، تصویر گزارش پلیس هم الزامی
+/// باشد»، «برای سفر خارجی شماره پاسپورت هم لازم است»، «گواهی پزشک (فقط برای مرخصی استعلاجی)». The condition is over what the same form holds; one that is not is told, and the
+/// field may be left empty.
+/// </summary>
+internal sealed partial class ProcessReading
+{
+    /// <summary>Information said to be asked under a condition, until all that it may speak of is read.</summary>
+    private readonly List<(Passage In, string Label, Clause Only)> _only = [];
+
+    private static readonly HashSet<string> Demands = Lexicon.Set("الزامی اجباری لازم ضروری نیاز");
+    private static readonly string[][] OnlyFor = Lexicon.Phrases("برای", "در صورت", "درصورت", "اگر", "در صورتی که", "در صورتیکه", "ویژه", "مخصوص", "در مورد", "وقتی", "وقتی که");
+
+    /// <summary>A comparison as a field's condition is written («[نوع مرخصی] = استعلاجی»); null for what is no comparison of information.</summary>
+    internal static string? Written(PlanCondition c)
+    {
+        if (c.Any.Count > 0 || c.Step is not null) return null;
+        var parts = (c.Field is null ? c.All : c.All.Prepend(c)).Select(One).ToList();
+        return parts.Count > 0 && parts.All(x => x is not null) ? string.Join(" و ", parts) : null;
+
+        static string? One(PlanCondition x) => x is not { Field: { } f, Any.Count: 0, Step: null } ? null : x.Op switch
+        {
+            ConditionOps.In when x.Values.Count > 0 => $"[{f}] = {string.Join(" یا ", x.Values)}",
+            ConditionOps.IsTrue => $"[{f}] = بله", ConditionOps.IsFalse => $"[{f}] = خیر",
+            _ when x.Value is null => null,
+            null or ConditionOps.Eq => $"[{f}] = {x.Value}", ConditionOps.Neq => $"[{f}] != {x.Value}",
+            ConditionOps.Gt => $"[{f}] > {x.Value}", ConditionOps.Gte => $"[{f}] >= {x.Value}", ConditionOps.Lt => $"[{f}] < {x.Value}", ConditionOps.Lte => $"[{f}] <= {x.Value}",
+            _ => null,
+        };
+    }
+
+    /// <summary>The information a condition compares, among these, and how it is written; null when it is of something else.</summary>
+    private (string Field, string When)? Compared(Clause only, IReadOnlyList<SaidLabel> among)
+    {
+        if (among.Count == 0 || Refused(only) || Approved(only) || Late(only)) return null;
+        return ConditionReader.Read(this, only, among) is { OnOutcome: false, Fact: null } said && Written(said.Condition) is { } when && (said.Condition.Field ?? said.Condition.All.FirstOrDefault()?.Field) is { } field
+            && among.Any(l => Pipeline.PlanParser.SameLabel(l.Label, field)) ? (field, when) : null;
+    }
+
+    /// <summary>«… تصویر گزارش پلیس هم الزامی باشد»: what is asked then, by whoever enters what the condition is of. False: it says something else.</summary>
+    private bool Demanded(Clause c, List<string> words)
+    {
+        if (c.Part > 0 || c.At.Count < 3) return false;
+        var to = words.Count;
+        while (to > 0 && (Lexicon.Finite.Contains(words[to - 1]) || Lexicon.Continuous.Contains(words[to - 1]) || Lexicon.JoinedVerb(words[to - 1]))) to--;
+        if (to < 2 || to == words.Count && c.HasVerb || !Demands.Contains(words[to - 1]) || words.Any(Lexicon.Negative.Contains) || words.Any(w => w.StartsWith("نمی", StringComparison.Ordinal) || w.StartsWith("نیست", StringComparison.Ordinal))) return false;
+        to--;
+        if (to > 0 && words[to - 1] is "مورد") to--;
+        while (to > 0 && words[to - 1] is "هم" or "نیز") to--;
+        var from = 0;
+        while (from < to && Text.Starts(c.At[from], Lexicon.Leads) is > 0 and var lead && Text.Starts(c.At[from], OnlyFor) == 0) from += lead;
+        var only = c.Under;
+        var all = Passages.SelectMany(p => p.Labels).ToList();
+        // («برای سفر خارجی | شماره پاسپورت هم لازم است»: up to the choice)
+        if (from < to && Text.Starts(c.At[from], OnlyFor) is > 0 and var opens)
+        {
+            only = null;
+            for (var end = Math.Min(to - 1, from + opens + 6); end > from + opens && only is null; end--)
+                if (new Clause { Index = c.Index, Sentence = c.Sentence, At = [.. c.At.Skip(from).Take(end - from)] } is var head && Compared(head, all) is not null && (end - from - opens < 2 || Compared(new Clause { Index = c.Index, Sentence = c.Sentence, At = [.. c.At.Skip(from).Take(end - from - 1)] }, all) is null)) { only = head; from = end; }
+            if (only is null) return false;
+            // («برای مبالغ بالای ۵۰ میلیون تومان | پیش‌فاکتور هم …»: with the whole of the amount)
+            var past = from;
+            while (past < to - 1 && (words[past] is "هزار" or "میلیون" or "میلیارد" or "تومان" or "ریال" or "درصد" or "به" or "بالا" || Lexicon.Units.Contains(words[past]))) past++;
+            if (past > from) (only, from) = (new Clause { Index = c.Index, Sentence = c.Sentence, At = [.. c.At.Take(past)] }, past);
+        }
+        if (only is null || c.Otherwise || Compared(only, all) is not { } of) return false;
+        var thing = c.At.Skip(from).Take(to - from).ToList();
+        if (thing.Count is 0 or > 24 || thing.Any(i => Lexicon.Approve.Contains(W(i)) || Lexicon.Review.Contains(W(i)) || Lexicon.Jobs.Contains(W(i)) && W(i) != "کارت")) return false;
+        var labels = LabelReader.List(Text, thing);
+        if (labels.Count == 0 || !labels.All(l => ComposerText.Words(l.Label) is { Length: > 0 and <= 6 } w && (Lexicon.IsData([.. w.Select(Lexicon.Read)]) || Lexicon.Paper(w[0], w.Length > 1 ? w[1] : "") || LabelTypes.Of(l.Label) is not null))) return false;
+        var asks = Passages.First(p => p.Labels.Any(l => Pipeline.PlanParser.SameLabel(l.Label, of.Field)));
+        foreach (var l in labels)
+        {
+            if (!asks.Labels.Any(x => ComposerText.Norm(x.Label) == ComposerText.Norm(l.Label))) asks.Labels.Add(l);
+            _only.Add((asks, l.Label, only));
+        }
+        Left(c);
+        if (c.Under is { } said) Left(said);
+        return true;
+    }
+
+    /// <summary>Those that were said to be asked in one case, once everything they may be compared with is read.</summary>
+    private void AskedOnly()
+    {
+        // «… و گواهی پزشک (فقط برای مرخصی استعلاجی)»: said beside it
+        foreach (var p in Passages)
+            foreach (var l in p.Labels.Where(l => l is { When: null, Options.Count: 0, Columns: null } && l.From >= 0 && l.To + 1 < Text.Tokens.Count && Text.Tokens[l.To + 1].Opens).ToList())
+            {
+                var inside = Enumerable.Range(l.To + 1, Text.Tokens.Count - l.To - 1).TakeWhile((i, k) => Text.Tokens[i].InParens && (k == 0 || !Text.Tokens[i].Opens)).SkipWhile(i => W(i) is "فقط" or "تنها" or "صرفا").ToList();
+                if (inside.Count is >= 2 and <= 12 && Text.Starts(inside[0], OnlyFor) > 0) _only.Add((p, l.Label, new Clause { Index = -1, At = inside }));
+            }
+        foreach (var (p, label, only) in _only)
+        {
+            if (p.Labels.FindIndex(l => ComposerText.Norm(l.Label) == ComposerText.Norm(label)) is not (>= 0 and var k) || p.Labels[k].When is not null) continue;
+            var before = Passages.TakeWhile(x => x != p).Append(p).SelectMany(x => x.Labels).Where(l => l != p.Labels[k]).ToList();
+            if (Compared(only, before) is { } of) p.Labels[k] = p.Labels[k] with { When = of.When, Optional = false };
+            else
+            {
+                p.Labels[k] = p.Labels[k] with { Optional = true };
+                Remarks.Add($"شرح «{label}» را فقط در این حالت می‌خواهد: «{Text.Raw(only.At)}». این فیلد اختیاری گذاشته شد؛ شرط نمایش آن را در طراح فرم بگذارید.");
+            }
+        }
+        _only.Clear();
+    }
+}

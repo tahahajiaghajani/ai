@@ -92,6 +92,8 @@ internal sealed partial class WaysText : IWayWords
     {
         var now = of is null ? new WaysText(text, names, notes, of).Whose() ?? text : text;
         if (of is null) now = new WaysText(now, names, notes, of).Formed() ?? now;
+        now = new WaysText(now, names, notes, of).Each() ?? now;
+        now = new WaysText(now, names, notes, of).EachMarks() ?? now;
         now = new WaysText(now, names, notes, of).Listed() ?? now;
         for (var pass = 0; pass < MaxPasses; pass++)
         {
@@ -302,6 +304,12 @@ internal sealed partial class WaysText : IWayWords
         public bool Has(string name) => Part(name, out var s) && s.To > s.From;
         public IEnumerable<string> Words(string name) => Part(name, out var s) ? Enumerable.Range(s.From, s.To - s.From).Select(text.Word) : [];
         public string Word(string name) => Words(name).FirstOrDefault() ?? "";
+        /// <summary>The word right after the match, whatever parts them.</summary>
+        public string Next => to < text.Count ? text.Word(to) : "";
+        /// <summary>Brackets follow it («نمره می‌دهند (۱ تا ۱۰)»).</summary>
+        public bool Bracketed => to < text.Count && text._text.Tokens[to].Opens;
+        /// <summary>The verb right after a part («ناقص | بود»، «ایراد | داشت»), as it was said.</summary>
+        public string WasOf(string name) => Part(name, out var s) && s.To < text.SentenceEnd(from) ? text._text.Raw(s.To, s.To + (s.To + 1 < text.SentenceEnd(from) && text.Word(s.To) is "داشته" or "نداشته" ? 1 : 0)) : "";
         public bool Holds(string name, params string[] words) => Words(name).Any(words.Contains);
         /// <summary>A part without the words at its end that are left out.</summary>
         public string Lead(string name, Func<string, bool> but)
@@ -335,6 +343,44 @@ internal sealed partial class WaysText : IWayWords
         public bool Early0 => text._text.SentenceOf(from) <= 2 && !text._text.Clauses.Any(c => c.At.Count > 0 && c.At[^1] < from && text._who.Performers(c).Count > 0);
         /// <summary>One of the first sentences, before anybody else does anything.</summary>
         public bool Early => text._text.SentenceOf(from) is > 0 and <= 2 && !text._text.Clauses.Where(c => c.At.Count > 0 && c.At[^1] < from).Any(c => text._who.Performers(c).Any(w => w.Actor.Kind != ActorKinds.Initiator));
+        /// <summary>The sentence before gives somebody a time for something, and a part says they did not do it («… باید تا پایان مدت سند را برگرداند. اگر برنگرداند …»).</summary>
+        public bool Undone(string name)
+        {
+            if (!Part(name, out var s) || s.To - s.From is < 1 or > 4) return false;
+            // («ظرف سه روز تأیید کند. اگر تأیید نکرد …»: a refusal, not a time that passed)
+            if (Words(name).Any(Lexicon.Approve.Contains)) return false;
+            var before = Enumerable.Range(0, from).Where(i => text._text.SentenceOf(i) == text._text.SentenceOf(from) - 1 && !text._text.Tokens[i].InParens).ToList();
+            if (before.Count < 4 || !before.Any(i => text.Word(i) is "ظرف" or "حداکثر" or "نهایتا" or "مهلت" or "طی" || text.Word(i) == "تا" && text.Word(i + 1) is not ("از" or "به"))) return false;
+            var (did, no) = (text.Word(before[^1]), text.Word(s.To - 1));
+            // («… تحویل دهد. اگر تحویل نداد»: the same work)
+            return Lexicon.Negates(did, no) && Enumerable.Range(s.From, s.To - s.From - 1).Select(text.Word).Where(w => !Lexicon.Filler.Contains(w)).All(w => before.Any(i => ProcessText.SameWord(text.Word(i), w)));
+        }
+
+        /// <summary>The same words stand somewhere else in the text too (whoever a part names does something there).</summary>
+        public bool Elsewhere(string name)
+        {
+            if (!Part(name, out var s) || s.To <= s.From) return false;
+            var said = Enumerable.Range(s.From, s.To - s.From).Select(text.Word).ToList();
+            return Enumerable.Range(0, text.Count).Any(i => i != s.From && i + said.Count <= text.Count && Enumerable.Range(0, said.Count).All(k => text.Word(i + k) == said[k]));
+        }
+
+        /// <summary>The marks the text named before this, each with what it goes from and to («امتیاز نظم، امتیاز همکاری هر کدام از ۱ تا ۱۰»).</summary>
+        public List<(string What, string Limits)> MarksBefore()
+        {
+            var found = new List<(string What, string Limits)>();
+            for (var i = 0; i < from; i++)
+            {
+                if (text.Word(i) is not ("امتیاز" or "نمره") || text._text.Tokens[i].Quoted) continue;
+                var (end, to) = (text.SentenceEnd(i), i + 1);
+                while (to < Math.Min(end, from) && to - i <= 5 && !text.Pause(to) && !text._text.Tokens[to].Opens && !text._text.Tokens[to].Number && text.Word(to) is not ("و" or "را" or "رو" or "هر" or "هرکدام" or "هریک" or "همگی" or "از" or "بین" or "می" or "باید") && !Lexicon.Continuous.Contains(text.Word(to)) && !Lexicon.Finite.Contains(text.Word(to))) to++;
+                if (to == i + 1) continue;
+                var numbers = Enumerable.Range(to, Math.Max(0, end - to)).Where(x => text._text.Tokens[x].Number).Take(2).ToList();
+                var limits = numbers is [var low, var high] && high == low + 2 && text.Word(low + 1) is "تا" or "الی" ? $" ({text._text.Raw(low, low)} تا {text._text.Raw(high, high)})" : "";
+                if (text._text.Raw(i, to - 1) is var what && !found.Any(x => ComposerText.Norm(x.What) == ComposerText.Norm(what))) found.Add((what, limits));
+            }
+            return found;
+        }
+
         /// <summary>Somebody approved right before this (whose approval it is, is said already).</summary>
         public bool Approved => text._text.Clauses.LastOrDefault(c => c is { IsCondition: false, IsTime: false, HasVerb: true, At.Count: > 0 } && c.At[^1] < from) is { } last && last.At.Any(i => Lexicon.Approve.Contains(text.Word(i)));
         /// <summary>A part begins with what only opens a sentence («سپس»، «۳-»).</summary>
@@ -751,7 +797,8 @@ internal sealed partial class WaysText : IWayWords
     private static string? Sent(Said m)
     {
         var words = m.Words("x").ToList();
-        if (words.Any(w => w is "اگر" or "پیامک" or "ایمیل") || words.Count > 12) return null;
+        // («بر اساس حوزه پیشنهاد (مالی، فناوری) به کارشناس مربوطه ارجاع می‌شود تا …»: by what it goes is said nowhere else)
+        if (words.Any(w => w is "اگر" or "پیامک" or "ایمیل" or "اساس" or "براساس" or "بسته" or "حسب" or "برحسب" or "تفکیک" or "مبنای") || words.Count > 12) return null;
         if (!words.Any(w => w is "صورت" or "برای" or "بعد" or "ظرف" or "پس" or "قبل" or "پیش" or "وقتی" or "زمانی" or "هنگامی" or "حداکثر" or "حداقل" or "طی" or "روز" or "ساعت" or "هفته" or "ماه" or "فقط" or "تنها" or "بیشتر" or "کمتر" or "بالای" or "زیر" or "چنانچه" or "همزمان" or "زمان" || char.IsDigit(w[0])))
             return words.Count > 6 ? null : $"{m["who"]} {m["rest"]}";
         // (without the thing that is sent; «پس از ثبت درخواست»، «در صورت کسری مدارک» are whole)
@@ -1019,6 +1066,7 @@ internal sealed partial class WaysText : IWayWords
         On("^ {app} {x}? پیامک/ایمیل/پیام/اعلان می? گیرد/میگیرد/دریافت_می_کند/دریافت_میکند/گیره/میگیره {w1} و {w2$}", m => m.Holds("w1", "بعد", "پس", "قبل", "پیش", "هنگام") && m.Holds("w2", "بعد", "پس", "قبل", "پیش", "هنگام") ? $"{m["w1"]} به {m["app"]} {m.Channel} زده می‌شود. {m["w2"]} به {m["app"]} {m.Channel} زده می‌شود." : null),
         On("{x} با/از_طریق پیامک و ایمیل {rest$}", m => $"{m["x"]} با پیامک {m["rest"]}. {m["x"]} با ایمیل {m["rest"]}"),
         On("{x} با/از_طریق ایمیل و پیامک {rest$}", m => $"{m["x"]} با ایمیل {m["rest"]}. {m["x"]} با پیامک {m["rest"]}"),
+        .. Typed(),
         .. Openings(),
         .. Everyday(),
     ];

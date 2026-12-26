@@ -661,8 +661,13 @@ internal sealed partial class WaysText
     private static string? Chosen(Said m)
     {
         var ways = m["list"].Trim(' ', '،', ':', '.', '(', ')').Split(['،', '/'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).SelectMany(p => p.Split([" یا ", " و "], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)).ToList();
-        return ways.Count is < 2 or > 8 || ways.Any(w => ComposerText.Words(w) is not { Length: >= 1 and <= 4 } said || said.Any(x => Lexicon.Finite.Contains(x) || Lexicon.Continuous.Contains(x) || x is "را" or "که")) ? null : string.Join("، ", ways);
+        // («فاکتور را ثبت می‌کند: شماره فاکتور، مبلغ، تاریخ سررسید»: what it holds, no kinds of it)
+        // («سطح اهمیت (کم، متوسط، زیاد)»: a list whose things have choices of their own)
+        return ways.Count is < 2 or > 8 || Informed(ways) && m.Word("l") is not ("مشخصات" or "اطلاعات" or "جزییات") || ways.Any(w => w.Contains('(')) || ways.Any(w => ComposerText.Words(w) is not { Length: >= 1 and <= 4 } said || said.Any(x => Lexicon.Finite.Contains(x) || Lexicon.Continuous.Contains(x) || x is "را" or "که")) ? null : string.Join("، ", ways);
     }
+
+    /// <summary>What is listed is mostly information itself («شماره فاکتور، نام فروشنده، مبلغ»).</summary>
+    private static bool Informed(List<string> ways) => ways.Count(w => Lexicon.IsData([.. ComposerText.Words(w).Select(Lexicon.Read)])) is >= 2 and var data && data * 2 > ways.Count;
 
     private static string? Decides(Said m)
     {

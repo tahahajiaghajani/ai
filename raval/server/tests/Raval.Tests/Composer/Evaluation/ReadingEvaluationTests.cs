@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -112,6 +113,12 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
     [InlineData("برای همه همان کسی که تأیید کرده باید قبل از بعد از آن را ")]
     [InlineData("چک‌لیست (نظافت، امنیت) را تکمیل می‌کند و به هر کدام از ")]
     [InlineData("رئیس شعبه تأیید می‌کند، ")]
+    [InlineData("مدیر مستقیم → ")]
+    [InlineData("ثبت درخواست (کارمند) ← ")]
+    [InlineData("۱- ثبت درخواست\n")]
+    [InlineData("مرحله ۱: ثبت درخواست. ")]
+    [InlineData("تأیید: مدیر مستقیم. ")]
+    [InlineData("بعد می‌رود پیش ")]
     public void A_text_made_to_be_slow_is_not(string unit)
     {
         var text = string.Concat(Enumerable.Repeat(unit, ComposerService.MaxDescription / unit.Length));
@@ -122,6 +129,31 @@ public class ReadingEvaluationTests(ITestOutputHelper output)
         if (read is not null) SaidIn.Of(read.Plan, text, later, read.Plan.Steps.ToDictionary(s => s.Id, _ => text));
         // (some seconds alone; the suite runs others beside it on every processor)
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(60), $"{watch.Elapsed.TotalSeconds:0.0} s for {text.Length} characters of «{unit}»");
+    }
+
+    /// <summary>Every pattern of the composer on the longest text, of its own words over and over and of runs of what it skips (spaces, digits, letters without a
+    /// space, arrows): none may try every way of cutting a run in parts, which took a minute and a half for a run of spaces before a «؟».</summary>
+    [Fact]
+    public void No_pattern_tries_a_long_run_every_way()
+    {
+        var patterns = typeof(StagesText).Assembly.GetTypes().Where(t => t.Namespace?.StartsWith("Raval.Modules.Composer", StringComparison.Ordinal) == true)
+            .SelectMany(t => t.GetMethods(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.DeclaredOnly)
+                .Where(m => m.ReturnType == typeof(System.Text.RegularExpressions.Regex) && m.GetParameters().Length == 0)
+                .Select(m => (Name: $"{t.Name}.{m.Name}", Made: (System.Text.RegularExpressions.Regex)m.Invoke(null, null)!))).ToList();
+        Assert.True(patterns.Count > 150, $"{patterns.Count}");
+        const int most = ComposerService.MaxDescription;
+        string[] runs = [new(' ', most), new('\t', most), new('\u00a0', most), new('ا', most), new('۱', most), new('\u200c', most), .. new[] { "ثبت درخواست", "کارمند، ", "مبلغ (", "" }.Select(x => x + new string(' ', most - 20) + "تأیید")];
+        var slow = new ConcurrentBag<string>();
+        Parallel.ForEach(patterns, x =>
+        {
+            var own = System.Text.RegularExpressions.Regex.Matches(x.Made.ToString(), @"\p{L}+").Select(m => m.Value).Where(w => w.Length > 1 && w[0] > 0x600).Concat(["می‌شود", "→", "۵ و", "کلمه‌ها", ":", "(", "- "]).Distinct();
+            // (the pattern itself with a limit of time: some seconds are the suite's other tests on every processor)
+            var limited = new System.Text.RegularExpressions.Regex(x.Made.ToString(), x.Made.Options, TimeSpan.FromSeconds(20));
+            foreach (var text in runs.Concat(own.Select(w => string.Concat(Enumerable.Repeat(w + " ", most / (w.Length + 1))))))
+                try { _ = limited.Matches(text).Count; }
+                catch (System.Text.RegularExpressions.RegexMatchTimeoutException) { slow.Add($"{x.Name} on «{text[..Math.Min(40, text.Length)]}…»"); break; }
+        });
+        Assert.True(slow.IsEmpty, string.Join("\n", slow));
     }
 
     private static string Spoil(string text, Random rnd)

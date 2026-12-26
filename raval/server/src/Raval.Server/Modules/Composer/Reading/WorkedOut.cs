@@ -398,7 +398,8 @@ internal static partial class WorkedOut
             var two = first is [var a] && last is [var b] ? [a, b] : dates.Count == 2 ? dates : null;
             return two is null ? (null, []) : (Days(two, label), two);
         }
-        if (Means.Contains(words[0]) && Several(string.Join(' ', own), all) is { Count: >= 2 } marks) return ($"({string.Join(" + ", marks.Select(e => $"[{e.Label.Label}]"))}) / {marks.Count}", marks);
+        // («اگر میانگین زیر ۳ بود»: of all the marks)
+        if (Means.Contains(words[0]) && Several(own.Count == 0 ? "امتیاز" : string.Join(' ', own), all) is { Count: >= 2 } marks) return ($"({string.Join(" + ", marks.Select(e => $"[{e.Label.Label}]"))}) / {marks.Count}", marks);
         var whole = words.Contains("کل") || words.Any(Totals.Contains) || words.Contains("نهایی");
         if (!whole) return (null, []);
         // «تعداد، قیمت واحد و مبلغ کل»: how many, times the price of one

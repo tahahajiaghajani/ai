@@ -269,6 +269,9 @@ public sealed class PlanField
     public string? Formula { get; set; }
     /// <summary>How it must stand to another of the form: «&gt;= [تاریخ شروع]»، «&lt;= [تعداد درخواستی]»; a date also to the day it is entered: «&gt;= [امروز]».</summary>
     public string? Check { get; set; }
+    /// <summary>Asked only when this holds of others of its form: «[نوع مرخصی] = استعلاجی», «[مبلغ] &gt; ۵۰ میلیون تومان», several values with «یا», several of them with
+    /// «و»: shown then, and required then if it is; null: always.</summary>
+    public string? When { get; set; }
     /// <summary>grid: what each of its rows holds («جدول هزینه‌ها (تاریخ، شرح، مبلغ)»). A column's own <see cref="Formula"/> is over the others of its row; the form's
     /// formulas name all of a column together («[جدول هزینه‌ها › مبلغ]»: their sum).</summary>
     public List<PlanField> Columns { get; set; } = [];

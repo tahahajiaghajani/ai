@@ -249,8 +249,9 @@ internal sealed partial class CompileRun
             sure ? eq : $"typeof tasks !== \"undefined\" && !!tasks.{node} && {eq}");
     }
 
-    /// <summary>A field compared with a value, by the field's kind of value (§3.5).</summary>
-    private Compiled FieldCondition(PlanCondition c, StepInfo at, string what, string reference)
+    /// <summary>A field compared with a value, by the field's kind of value (§3.5); without a place in the process (<paramref name="at"/>): on its own form, where every field
+    /// is there, empty or not.</summary>
+    private Compiled FieldCondition(PlanCondition c, StepInfo? at, string what, string reference)
     {
         var label = PersianText.Clean(c.Field);
         var value = PersianText.Clean(c.Value);
@@ -275,9 +276,11 @@ internal sealed partial class CompileRun
         var shown = op == ConditionOps.In ? string.Join("، ", values) : value;
         var text = PersianText.Clean(c.Text) is { Length: > 0 } t ? t : Describe(f.Label, op, shown);
         var k = f.Key;
-        var sure = Guaranteed(f, at);
-        string Present(string cmp) => sure ? cmp : $"typeof {k} !== \"undefined\" && {k} != null && {cmp}";
+        var sure = at is null || Guaranteed(f, at);
+        // (an empty number or day of a form is no less than another)
+        string Present(string cmp) => at is null ? FieldTypes.Numeric.Contains(f.Type) ? $"!isEmpty({k}) && {cmp}" : cmp : sure ? cmp : $"typeof {k} !== \"undefined\" && {k} != null && {cmp}";
         string Absent(string cmp) => sure ? cmp : $"typeof {k} === \"undefined\" || {k} == null || {cmp}";
+        if (at is null && op is ConditionOps.Empty or ConditionOps.NotEmpty) return new(text, op == ConditionOps.Empty ? $"isEmpty({k})" : $"!isEmpty({k})");
         if (op is ConditionOps.Empty or ConditionOps.NotEmpty)
             return new(text, op == ConditionOps.Empty ? $"typeof {k} === \"undefined\" || isEmpty({k})" : $"typeof {k} !== \"undefined\" && !isEmpty({k})");
 
@@ -366,7 +369,7 @@ internal sealed partial class CompileRun
             var literal = Js(day);
             return op == ConditionOps.Neq
                 ? new(text, sure ? $"{k} != {literal}" : $"typeof {k} === \"undefined\" || isEmpty({k}) || {k} != {literal}")
-                : new(text, sure ? $"{k} {JsOp(op)} {literal}" : $"typeof {k} !== \"undefined\" && !isEmpty({k}) && {k} {JsOp(op)} {literal}");
+                : new(text, at is null ? $"!isEmpty({k}) && {k} {JsOp(op)} {literal}" : sure ? $"{k} {JsOp(op)} {literal}" : $"typeof {k} !== \"undefined\" && !isEmpty({k}) && {k} {JsOp(op)} {literal}");
         }
         if (TextTypes.Contains(f.Type))
         {

@@ -100,19 +100,20 @@ internal static class ReadingForms
         // «رسانه‌های هدف (سایت، خبرگزاری، …)»: more than one of them
         var many = l.Options.Count >= 2 && (words.Length > 1 && words[1] is "ها" or "های" || words.Length > 0 && (words[0].EndsWith("های", StringComparison.Ordinal) || words[0].EndsWith("ها", StringComparison.Ordinal)));
         var type = l.Person ? "user" : l.YesNo ? l.Kind is "switch" ? "switch" : "checkbox" : l.List is not null ? "lookup" : l.Kind is { } said && Told(said, l) is { } entered ? entered
-            : l.Paper ? (Several(words) ? "files" : "file") : LabelTypes.Settle(l.Label, many ? "multiselect" : null, l.Options.Count);
+            : l.Paper ? (Several(words) || l.Min > 1 ? "files" : "file") : LabelTypes.Settle(l.Label, many ? "multiselect" : null, l.Options.Count);
         // «میزان اضافه‌کار (به ساعت)»، «سهم از درآمد به درصد»، «مدت قرارداد به ماه»: what it is counted in
         var unit = type is "checkbox" or "switch" or "lookup" or "select" or "radio" or "multiselect" ? null : l.Unit;
         if (unit is not null) type = ComposerText.Norm(unit) switch { "درصد" => "percent", "ریال" or "تومان" => "currency", _ => "number" };
         // («کیفیت (۱ تا ۵)»: a number, whatever it is called)
-        if (l.Min is not null || l.Max is not null) type = type is "currency" or "percent" or "number" or "decimal" or "rating" ? type : "number";
+        // («سه پیش‌فاکتور»: so many files)
+        if ((l.Min is not null || l.Max is not null) && !(l.Paper && type == "files")) type = type is "currency" or "percent" or "number" or "decimal" or "rating" ? type : "number";
         // («کد پرسنلی (۶ رقمی)»: its digits are counted, not its amount)
         var letters = l.Least is not null || l.Most is not null;
         if (letters && LabelTypes.Counted(type)) type = "text";
         return new PlanField
         {
             Label = l.Label, Type = type, Min = l.Min, Max = l.Max, Options = [.. l.Options], Lookup = l.List, Step = step, Help = unit is null or "عدد" || type is "percent" or "currency" ? null : "به " + unit,
-            MinLength = LabelTypes.Sure(type) ? null : l.Least, MaxLength = LabelTypes.Sure(type) ? null : l.Most, Default = l.Given, Formula = l.Formula, Check = l.Check,
+            MinLength = LabelTypes.Sure(type) ? null : l.Least, MaxLength = LabelTypes.Sure(type) ? null : l.Most, Default = l.Given, Formula = l.Formula, Check = l.Check, When = l.When,
             // a yes/no left empty says «no»; papers are asked for when the text names them, not when it only leaves room for them; and nobody
             // must have a remark — unless the text says so
             Required = l.Formula is null && type is not ("checkbox" or "switch") && (l.Must || !l.Optional && !(type is "file" or "files" && words.Any(w => w is "پیوست" or "ضمیمه" or "مستندات"))
@@ -124,7 +125,7 @@ internal static class ReadingForms
     private static PlanField Column(PlanField f)
     {
         if (f.Type == "lookup") (f.Type, f.Lookup) = (f.Options.Count > 0 ? "select" : "text", null);
-        f.Check = null;
+        f.Check = f.When = null;
         if (f.Type is "file" or "files" or "image") f.Required = false;
         return f;
     }

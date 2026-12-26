@@ -25,15 +25,24 @@ internal sealed partial class CompileRun
         var result = await Linter.Run(xml, expressions, new CompositionReferences(references, newForms), ct);
         // flows are numbered as the writer numbers them (Flow_1 …): a flow's issue is about the step it leaves
         List<SimpleFlow> flows = _model is null ? [] : BpmnWriter.Normalize(_model).Flows;
+        var timeless = new List<string>();
         foreach (var issue in result.Issues)
         {
             var step = StepOf(issue.ElementId, flows);
             if (issue.Code == "no_assignment" && step is { ActorReported: true }) continue;
+            // (a line for each step would hide what matters)
+            if (issue.Code == "no_due" && step is not null) { if (!timeless.Contains(step.Name)) timeless.Add(step.Name); continue; }
             var reference = step?.Id ?? issue.ElementId;
             if (issue.IsError) Error("lint:" + issue.Code, issue.Message, reference);
             else Warning(issue.Message, reference, "lint:" + issue.Code);
         }
+        if (timeless.Count > 0)
+            Add(new ComposerIssue(ComposerIssue.Info, (timeless.Count == _all.Count(x => x.Person) ? "برای هیچ مرحله‌ای مهلت گفته نشده است" : $"برای {string.Join("، ", timeless.Take(MaxTimeless).Select(x => $"«{x}»"))}{(timeless.Count > MaxTimeless ? " و …" : "")} مهلت گفته نشده است")
+                + "؛ اگر مهلتی دارند، بگویید (مثلاً «تأیید مدیر ظرف ۲ روز»).", null, "lint:no_due"));
     }
+
+    /// <summary>Most steps without a deadline that are named.</summary>
+    private const int MaxTimeless = 6;
 
     private StepInfo? StepOf(string? elementId, List<SimpleFlow> flows)
     {

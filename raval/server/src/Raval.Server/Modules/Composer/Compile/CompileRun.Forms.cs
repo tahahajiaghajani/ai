@@ -117,6 +117,7 @@ internal sealed partial class CompileRun
         AttachFields();
         Formulas();
         Checks();
+        Dependents();
         AssignFormKeys();
         foreach (var form in _forms.Where(f => f.IsNew)) FinishSchema(form);
     }
@@ -697,13 +698,14 @@ internal sealed partial class CompileRun
         else def["default"] = value;
     }
 
-    /// <summary>The plan's lower and upper bounds, for numbers only.</summary>
+    /// <summary>The plan's lower and upper bounds: of a number, or of how many a field that takes several holds («سه پیش‌فاکتور»).</summary>
     private void Range(JsonObject def, PlanField pf, string label, FormInfo form)
     {
         if (pf.Min is null && pf.Max is null) return;
-        if (!FieldTypes.Numeric.Contains(J.Str(def, "type") ?? ""))
+        var type = J.Str(def, "type") ?? "";
+        if (!FieldTypes.Numeric.Contains(type) && !(FieldTypes.Multiple.Contains(type) && (pf.Min ?? 0) >= 0 && (pf.Min ?? 0) % 1 == 0 && (pf.Max ?? 1) >= 1 && (pf.Max ?? 1) % 1 == 0))
         {
-            Warning($"کمینه و بیشینهٔ «{label}» نادیده گرفته شد: فقط برای عدد و مبلغ است.", form.Ref);
+            Warning($"کمینه و بیشینهٔ «{label}» نادیده گرفته شد: فقط برای عدد، مبلغ و فیلدهای چندتایی است.", form.Ref);
             return;
         }
         if (pf.Min > pf.Max)

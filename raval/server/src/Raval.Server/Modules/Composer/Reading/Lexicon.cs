@@ -25,7 +25,7 @@ internal static class Lexicon
     {
         ["رو"] = "را", ["اگه"] = "اگر", ["یه"] = "یک", ["همون"] = "همان", ["اون"] = "ان", ["اونی"] = "کسی", ["همونی"] = "کسی", ["همانی"] = "کسی", ["بعدش"] = "بعد", ["تومن"] = "تومان", ["دیگه"] = "دیگر", ["واسه"] = "برای",
         ["تو"] = "در", ["بهش"] = "به", ["کدوم"] = "کدام", ["میشه"] = "میشود", ["دوتا"] = "دو", ["خودش"] = "خود", ["اوکی"] = "تایید", ["اکی"] = "تایید", ["ok"] = "تایید",
-        ["تموم"] = "تمام", ["خبرم"] = "خبر", ["پیامم"] = "پیام", ["خرج"] = "هزینه", ["خرجش"] = "هزینه", ["بعدم"] = "بعد", ["دونه"] = "دانه", ["میبایست"] = "باید", ["دبیرخونه"] = "دبیرخانه", ["همکارا"] = "همکاران", ["همکارمون"] = "همکارمان", ["میخوام"] = "میخواهم", ["باهاش"] = "با", ["ایشون"] = "ایشان", ["مسیول"] = "مسوول", ["کارشناسه"] = "کارشناس", ["شاید"] = "شاید",
+        ["تموم"] = "تمام", ["خبرم"] = "خبر", ["پیامم"] = "پیام", ["خرج"] = "هزینه", ["خرجش"] = "هزینه", ["بعدم"] = "بعد", ["دونه"] = "دانه", ["میبایست"] = "باید", ["دبیرخونه"] = "دبیرخانه", ["همکارا"] = "همکاران", ["همکارمون"] = "همکارمان", ["میخوام"] = "میخواهم", ["باهاش"] = "با", ["ایشون"] = "ایشان", ["مسیول"] = "مسوول", ["بلیط"] = "بلیت", ["بلیطها"] = "بلیتها", ["اطاق"] = "اتاق", ["کارشناسه"] = "کارشناس", ["شاید"] = "شاید",
         // (words of offices that speak half English)
         ["اپلود"] = "بارگذاری", ["اتچ"] = "پیوست", ["سیو"] = "ثبت", ["سابمیت"] = "ثبت", ["ریجکت"] = "رد", ["اپروو"] = "تایید", ["اپرو"] = "تایید", ["کانفرم"] = "تایید", ["فوروارد"] = "ارسال", ["پرینت"] = "چاپ", ["کنسل"] = "لغو", ["نوتیف"] = "اطلاع", ["ناتیف"] = "اطلاع", ["نوتیفیکیشن"] = "اطلاع", ["ناتیفیکیشن"] = "اطلاع", ["توی"] = "در", ["داخل"] = "در",
     };
@@ -124,6 +124,27 @@ internal static class Lexicon
         میوه مینا میرزا میلی میخ میثم میانگین میزان
         """);
 
+    /// <summary>What was done, as what is to be done («داد» of «دهد»).</summary>
+    private static readonly Dictionary<string, string> Present = new(StringComparer.Ordinal)
+    {
+        ["داد"] = "دهد", ["کرد"] = "کند", ["اورد"] = "اورد", ["فرستاد"] = "فرستد", ["گرفت"] = "گیرد", ["شد"] = "شود", ["زد"] = "زند", ["نوشت"] = "نویسد", ["پرداخت"] = "پردازد", ["گذاشت"] = "گذارد", ["دادند"] = "دهند", ["کردند"] = "کنند", ["ده"] = "دهد", ["کنه"] = "کند", ["بره"] = "برد",
+    };
+
+    /// <summary>«برگرداند» ↔ «برنگرداند»، «بدهد» ↔ «نداد»: the one says that the other was not done.</summary>
+    public static bool Negates(string does, string not)
+    {
+        string? Base(string w, bool denied)
+        {
+            foreach (var part in new[] { "بر", "باز", "در" })
+                if (w.Length > part.Length + 3 && w.StartsWith(part, StringComparison.Ordinal)) return denied ? w[part.Length..].StartsWith("نمی", StringComparison.Ordinal) ? part + w[(part.Length + 3)..] : w[part.Length] == 'ن' ? part + w[(part.Length + 1)..] : null : part + (w[part.Length..].StartsWith("می", StringComparison.Ordinal) ? w[(part.Length + 2)..] : w[part.Length..]);
+            var bare = denied ? w.StartsWith("نمی", StringComparison.Ordinal) ? w[3..] : w.Length > 2 && w[0] == 'ن' ? w[1..] : null : w.StartsWith("می", StringComparison.Ordinal) && w.Length > 4 ? w[2..] : w.Length > 3 && w[0] == 'ب' ? w[1..] : w;
+            // («نیاورد» of «بیاورد»)
+            if (bare is { Length: > 3 } && bare[0] == 'ی' && bare[1] == 'ا') bare = bare[1..];
+            return bare is null ? null : Present.GetValueOrDefault(bare, bare);
+        }
+        return Base(does, false) is { Length: > 1 } a && Base(not, true) is { } b && a == b;
+    }
+
     /// <summary>A verb with «می» written in one word («میکند», «میره»).</summary>
     public static bool JoinedVerb(string w) =>
         w.Length >= 4 && (w.StartsWith("می", StringComparison.Ordinal) || w.StartsWith("نمی", StringComparison.Ordinal) || (w.Length >= 6 && (w.StartsWith("درمی", StringComparison.Ordinal) || w.StartsWith("برمی", StringComparison.Ordinal) || w.StartsWith("بازمی", StringComparison.Ordinal))))
@@ -139,7 +160,7 @@ internal static class Lexicon
 
     /// <summary>Work named by a word that is information too («تغییر را برآورد می‌کند»): a step's name may hold it, nothing else
     /// turns on it.</summary>
-    public static readonly HashSet<string> WorkToo = Set("برآورد پیش‌بینی راه‌اندازی تحلیل چاپ باطل ابطال شارژ رزرو سفارش تعمیر حمل تخلیه اسکن تمدید تعویض پخش توزیع نظافت امحا معدوم بسته‌بندی ترخیص پلمب برچسب پلاک تفکیک ترجمه جابجایی جابه‌جایی جمع‌آوری کالیبره طراحی مونتاژ تشکیل حل رفع برطرف");
+    public static readonly HashSet<string> WorkToo = Set("برآورد پیش‌بینی راه‌اندازی تحلیل چاپ باطل ابطال شارژ رزرو سفارش تعمیر حمل تخلیه اسکن تمدید تعویض پخش توزیع نظافت امحا معدوم بسته‌بندی ترخیص پلمب برچسب پلاک تفکیک ترجمه جابجایی جابه‌جایی جمع‌آوری کالیبره طراحی مونتاژ تشکیل حل رفع برطرف گشایش افتتاح تسویه کسر فسخ فک بازسازی ویرایش تایپ پیاده‌سازی به‌روزرسانی خریداری اعتبارسنجی احراز رتبه‌بندی صلاحیت‌سنجی مصاحبه");
 
     /// <summary>What a thing is, and what it is when it is not («سالم» ↔ «معیوب»): each word with those that deny it.</summary>
     private static readonly Dictionary<string, HashSet<string>> Denied = new[]
@@ -249,7 +270,7 @@ internal static class Lexicon
 
     /// <summary>Whoever starts a case, in the words descriptions use.</summary>
     public static readonly string[][] Applicants = Phrases("متقاضی", "درخواست کننده", "درخواستکننده", "درخواست دهنده", "درخواستدهنده", "اغازکننده", "اغاز کننده", "اغازگر", "کارمند", "همکار",
-        "مشتری", "کاربر", "ثبت کننده", "صاحب حساب", "ارباب رجوع", "داوطلب", "پذیرنده", "گزارش دهنده", "پیشنهاد دهنده", "پیشنهاددهنده", "اعلام کننده", "شکایت کننده", "شاکی", "تقاضا کننده", "دانشجو", "وراث", "ورثه", "سپرده گذار", "موجر", "مستاجر", "ذی نفع", "ذینفع");
+        "مشتری", "کاربر", "ثبت کننده", "صاحب حساب", "ارباب رجوع", "داوطلب", "پذیرنده", "گزارش دهنده", "پیشنهاد دهنده", "پیشنهاددهنده", "اعلام کننده", "شکایت کننده", "شاکی", "تقاضا کننده", "دانشجو", "کاراموز", "وراث", "ورثه", "سپرده گذار", "موجر", "مستاجر", "ذی نفع", "ذینفع");
 
     /// <summary>People the organisation serves, not its own.</summary>
     public static readonly HashSet<string> Outside = Set("مشتری مشتریان پذیرنده ارباب داوطلب شاکی صاحب شرکت فروشنده پیمانکار تامینکننده میهمان مهمان خبرنگار دانشجو وراث ورثه سپرده موجر مستاجر ذینفع ذی");
@@ -295,11 +316,14 @@ internal static class Lexicon
     public static readonly HashSet<string> Jobs = Set("""
         کارشناس کارشناسان مسوول مسوولین متصدی متصدیان مدیر مدیران رییس روسا معاون معاونت سرپرست دبیر دبیرخانه عضو اعضا اعضای کمیته کمیسیون هیات هیئت شورا شورای کارگروه مدیریت سرپرستی
         اداره واحد بخش دایره گروه تیم شعبه دفتر حسابدار حسابداری حسابرس حسابرسی بازرس بازرسی کارمند کارکنان نماینده مشتری متقاضی بایگان بایگانی کارپرداز کارپردازی
-        ناظر تحلیلگر پشتیبان پشتیبانی امین تحویلدار صندوقدار کارگزینی خزانه حراست روابط امور منابع راننده تکنسین نصاب داور ارزیاب کارفرما پیمانکار فروشنده
+        ناظر تحلیلگر پشتیبان پشتیبانی امین تحویلدار صندوقدار کارگزینی خزانه حراست روابط امور منابع راننده تکنسین نصاب داور ارزیاب کارفرما پیمانکار فروشنده ادمین راهبر
         """);
 
+    /// <summary>Jobs that are whole by their one word: what follows is what they work on («بایگان | کالا را تحویل می‌گیرد»).</summary>
+    public static readonly HashSet<string> Professions = Set("حسابدار حسابرس بایگان کارپرداز تحویلدار صندوقدار راننده ارزیاب داور");
+
     /// <summary>Heads of a title that say of what office somebody is («مسئول باجه»، «کارشناس خرید»).</summary>
-    public static readonly HashSet<string> TitleHeads = Set("مسوول متصدی مدیر سرپرست رییس معاون دبیر ناظر اپراتور تحلیلگر کارشناس نماینده مامور تکنسین مشاور بازرس مسوولین متصدیان مدیران کارشناسان");
+    public static readonly HashSet<string> TitleHeads = Set("مسوول متصدی مدیر سرپرست رییس معاون دبیر ناظر اپراتور تحلیلگر کارشناس نماینده مامور تکنسین مشاور بازرس ادمین راهبر مسوولین متصدیان مدیران کارشناسان");
 
     /// <summary>Offices, by words that name nothing else.</summary>
     public static readonly string[][] Offices = Phrases("باجه", "شبکه", "جذب", "جذب و استخدام", "استخدام", "انبار", "امنیت", "امنیت اطلاعات", "امنیت شبکه", "ایمنی", "ایمنی و بهداشت", "بهداشت", "برنامه‌ریزی", "برنامه‌ریزی و بودجه", "بودجه", "بودجه و برنامه", "بازرگانی",
@@ -331,7 +355,7 @@ internal static class Lexicon
     /// <summary>What people are by their calling.</summary>
     private static readonly HashSet<string> Callings = Set("""
         مترجم ویراستار منشی مشاور وکیل پزشک مدرس سرایدار نگهبانی طراح نویسنده مدیرعامل مامور اپراتور تحویلدار معلم استاد معمار مربی پیک ممیز نقاش عکاس فیلمبردار خیاط آشپز پرستار بهیار داروساز روانشناس سردفتر سردبیر سرگروه سرشیفت
-        ذیحساب مجری گزارشگر دندانپزشک دامپزشک حسابرس کتابدار مدیرکل دستیار فرماندار بخشدار شهردار امدادگر آتش‌نشان متخصص نجار مکانیک داور جانشین مخترع ارزیاب
+        ذیحساب مجری گزارشگر دندانپزشک دامپزشک حسابرس کتابدار مدیرکل دستیار فرماندار بخشدار شهردار امدادگر آتش‌نشان متخصص نجار مکانیک داور جانشین مخترع ارزیاب ضامن شاهد
         """);
 
     /// <summary>Callings that are a post, wherever they stand («پاسخ را مدیرعامل امضا می‌کند»، «نامه به امضای مدیرعامل می‌رسد»).</summary>
@@ -411,7 +435,7 @@ internal static class Lexicon
     public static readonly HashSet<string> Kinds = Set("هویتی شغلی مالی محتوایی فنی اداری حقوقی تحصیلی پزشکی بانکی ثبتی مالیاتی شخصی ریالی ارزی کمی کیفی عملیاتی اجرایی علمی عملی کتبی شفاهی داخلی خارجی رسمی عمومی تخصصی");
 
     /// <summary>What is looked at in a thing («اصالت چک»): of what is worked on, never of who works.</summary>
-    public static readonly HashSet<string> Aspects = Set("اصالت کیفیت صحت کفایت درستی سلامت تطابق سازگاری اصل موجودی مانده ارتباط انطباق تناسب ضرورت لزوم");
+    public static readonly HashSet<string> Aspects = Set("اصالت کیفیت صحت کفایت درستی سلامت تطابق سازگاری اصل موجودی مانده ارتباط انطباق تناسب ضرورت لزوم حضور غیبت صلاحیت اهلیت هویت مالکیت مشارکت");
 
     /// <summary>What is wrong with a thing, said as its quality («پیشنهادهای تکراری»), and what the others are called.</summary>
     public static readonly HashSet<string> Flaws = Set("معیوب تکراری ناقص نامعتبر نامرتبط بیربط غیرمرتبط غیرمجاز نادرست غلط اشتباه مخدوش جعلی نامناسب مبهم ناخوانا منقضی مشکوک");

@@ -18,8 +18,28 @@ internal sealed partial class ProcessReading
 
     private const string Other = "سایر";
 
+    private static readonly string[][] GoesBy = Lexicon.Phrases("بر اساس", "براساس", "بسته به", "با توجه به", "بر حسب", "برحسب", "به تفکیک", "بر مبنای");
+
+    /// <summary>«بر اساس حوزه پیشنهاد (مالی، فناوری، عملیات) به کارشناس مربوطه ارجاع می‌شود»: what it goes by, its choices beside it, and nobody said to enter it: whoever
+    /// starts knows it.</summary>
+    private void ChosenAhead()
+    {
+        if (Passages.FirstOrDefault(p => p.Act == Act.Start || p.Person && p.Who.Count > 0) is not { } starts) return;
+        foreach (var c in Text.Clauses.Where(c => c is { Part: 0, HasVerb: true, IsCondition: false } && !_nothing.Contains(c.Index)))
+            for (var k = 0; k + 3 < c.At.Count; k++)
+            {
+                if (Text.Starts(c.At[k], GoesBy) is not (> 0 and var n)) continue;
+                var about = c.At.Skip(k + n).TakeWhile((i, x) => Text.Tokens[i].InParens || x < 6 && !Text.Tokens[i].Comma && W(i) is not ("به" or "را" or "که" or "از" or "و")).ToList();
+                if (about.Count < 3 || starts.Clauses.Count > 0 && starts.Clauses[0].Index >= c.Index || LabelReader.List(Text, about) is not [{ Options.Count: >= 2 } of] || Passages.SelectMany(p => p.Labels).Any(l => Pipeline.PlanParser.SameLabel(l.Label, of.Label))) continue;
+                starts.Labels.Add(of);
+                Remarks.Add($"شرح نمی‌گوید چه کسی «{of.Label}» را وارد می‌کند؛ به آنچه آغازکننده وارد می‌کند اضافه شد.");
+                break;
+            }
+    }
+
     private void ChosenByUse()
     {
+        ChosenAhead();
         var used = new List<(Passage In, int At, List<string> Values, Clause Last)>();
         (Passage In, int At)? about = null;
         Clause? before = null;

@@ -85,6 +85,8 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
         if (ReadingPlanner.Make(reading, ids) is not { } read) return null;
         var plan = read.Plan;
         if (!string.IsNullOrWhiteSpace(name)) plan.Name = name.Trim();
+        // («یه فرم ضمانت‌نامه می‌خوام با گردش کارش. …»: how it was asked for)
+        else if (string.IsNullOrWhiteSpace(plan.Name) || ComposerText.Words(plan.Name)[0] is "یک" or "یه") plan.Name = ProcessName.Of(description) ?? plan.Name;
         plan.Summary = Summary(plan);
         var added = new List<ReadingForms.Added>();
         plan.Forms = ReadingForms.Make(read, reading, added);

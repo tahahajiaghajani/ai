@@ -45,7 +45,7 @@ internal sealed partial record FieldRule
         ("checkbox", "تیک|چک باکس|تیک زدنی|تیکی|بله خیر|بله یا خیر|بلی خیر|بله و خیر|بله نه|آره یا نه|دو حالته"), ("switch", "روشن خاموش|کلید"),
         ("multiselect", "چندانتخابی|چندگزینه ای|چندتایی|انتخاب چندتایی|انتخاب چندگانه|انتخاب چند مورد|چند مورد|چند گزینه"), ("radio", "رادیویی|رادیو|دکمه رادیویی"),
         ("select", "کشویی|فهرست کشویی|لیست کشویی|منوی کشویی|منو|انتخابی|تک انتخابی|تک گزینه ای|گزینه ای|لیستی|فهرست|لیست|کمبو|کومبو|از لیست|از فهرست"),
-        ("user", "شخص|کاربر|انتخاب کاربر|انتخاب شخص|انتخاب همکار|انتخاب کارمند|از کاربران|از بین کاربران|از همکاران|از بین همکاران|از کارکنان|از بین کارکنان"),
+        ("user", "شخص|کاربر|انتخاب کاربر|انتخاب شخص|انتخاب همکار|انتخاب کارمند|از کاربران|از بین کاربران|از همکاران|از بین همکاران|از کارکنان|از بین کارکنان|یکی از همکاران|یکی از کارکنان|یکی از پرسنل|یکی از کارمندان|یکی از کاربران|یک نفر از همکاران|یک نفر از کارکنان|از پرسنل|از کارمندان|یک همکار"),
         ("orgUnit", "واحد سازمانی|انتخاب واحد|از واحدهای سازمانی|از بین واحدهای سازمانی|از چارت سازمانی"), ("mobile", "موبایل|شماره موبایل|تلفن همراه|شماره همراه"), ("nationalCode", "کد ملی"), ("email", "ایمیل"),
         ("signature", "امضا"), ("rating", "ستاره|ستاره ای|امتیاز ستاره ای"));
 
@@ -67,6 +67,8 @@ internal sealed partial record FieldRule
         var known = 0;
         var rest = new List<int>();
         var pieces = Pieces(text, at);
+        // («مبلغ حواله (به یورو)»; «(یورو، دلار)» are choices)
+        if (pieces is [var only] && only.Select(text.Word).SkipWhile(w => w is "به" or "بر" or "حسب").ToList() is [var coin] && LabelReader.Currencies.Contains(coin)) return new() { Unit = coin };
         // («(۴ تا ۶ سال، ۷ تا ۹ سال)»، «(زیر ۵ سال، بالای ۵ سال)»: what there is to choose from, not from where to where it may be)
         var spans = pieces.Where(p => Piece(text, p) is { } r && (r.Min ?? r.Max) is not null).ToList();
         var bands = spans.Count > 1 && (spans.Skip(1).Aggregate(Piece(text, spans[0]), (all, p) => all?.And(Piece(text, p)!)) is not { } joined || joined.Min >= joined.Max)
@@ -234,7 +236,7 @@ internal sealed partial record FieldRule
 
     [GeneratedRegex(@"(\s*،\s*(?:و\s+)?|\s+و\s+)")] private static partial Regex Items();
     /// <summary>«امتیاز سرعت، امتیاز برخورد و امتیاز کیفیت را هر کدام از ۱ تا ۵ می‌دهد»: each of them.</summary>
-    [GeneratedRegex(@"(?<l>(?:[^\s.؛:()\n]+[ \u200c]+){1,40}?[^\s.؛:()\n]+)\s+(?:را|رو)\s+(?:هر[\s\u200c]?(?:کدام|یک|کدوم)|همگی|همه)\s+(?<r>(?:از|بین)\s+[0-9۰-۹]+\s+(?:تا|و)\s+[0-9۰-۹]+)\s+(?<v>(?:می[\s\u200c]?|ب)(?:دهد|دهند|ده|دن)(?!\p{L}))?")] private static partial Regex EachRanged();
+    [GeneratedRegex(@"(?<![^\s.؛:()])(?<l>(?:[^\s.؛:()\n]+[ ]+){1,40}?[^\s.؛:()\n]+)\s+(?:را|رو)\s+(?:هر[\s\u200c]?(?:کدام|یک|کدوم)|همگی|همه)\s+(?<r>(?:از|بین)\s+[0-9۰-۹]+\s+(?:تا|و)\s+[0-9۰-۹]+)\s+(?<v>(?:می[\s\u200c]?|ب)(?:دهد|دهند|ده|دن)(?!\p{L}))?")] private static partial Regex EachRanged();
     /// <summary>«نمره عملکرد را از ۲۰ وارد می‌کند»: out of so many.</summary>
     [GeneratedRegex(@"(?<=(?:نمره|نمرهٔ|نمره‌ی|امتیاز)(?:\s+(?!را(?!\p{L}))[\p{L}\u200c]+){0,3})\s+(?:را|رو)\s+از\s+(?<n>[0-9۰-۹]+)\s+(?=(?:ثبت|وارد|مشخص|تعیین|اعلام|می[\s\u200c]?(?:نویس|ده)|بنویس|بده))")] private static partial Regex OutOf();
     /// <summary>«درصد سپرده را تعیین می‌کند (حداقل ۱۰ درصد)»: the brackets after the verb are of what was entered (a length of time there is by when).</summary>

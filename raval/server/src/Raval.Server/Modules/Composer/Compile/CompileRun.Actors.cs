@@ -291,20 +291,33 @@ internal sealed partial class CompileRun
     private static string? Rule(JsonObject? assignment) =>
         assignment?["rule"] is JsonValue v && v.TryGetValue<string>(out var r) ? r : null;
 
+    /// <summary>The question that was asked about each name, by the words for whom: «واحد آموزش» of three steps is asked once, and the answer is for all three.</summary>
+    private readonly Dictionary<string, string> _askedFor = new(StringComparer.Ordinal);
+
+    /// <summary>What was said of whom, where it means the same in every step; null for whoever depends on the step («انجام‌دهندهٔ همان مرحله»، «مدیر او»).</summary>
+    private static string? SaidOf(PlanActor a) => (a.Kind ?? "").Trim() is var kind && new[] { ActorKinds.Role, ActorKinds.Unit, ActorKinds.UnitManager, ActorKinds.Group, ActorKinds.Person, ActorKinds.Skill, "" }.Contains(kind, StringComparer.OrdinalIgnoreCase)
+        && a.Of is null && a.Step is null && ComposerText.Norm(a.Name ?? a.Text) is { Length: > 0 } name ? $"{kind.ToLowerInvariant()}|{name}|{ComposerText.Norm(a.Unit)}|{a.Levels}|{ComposerText.Norm(a.After)}" : null;
+
     /// <summary>Asks the directory, and keeps its question and issues (about this step unless they say otherwise).</summary>
     private async Task<ActorResolution> Resolve(PlanActor actor, string questionStep, StepInfo s)
     {
+        var own = "actor:" + questionStep;
+        var said = SaidOf(actor);
+        // (what the person answered about one of them is told of the next)
+        if (said is not null && _answers.ContainsKey(own)) _askedFor.TryAdd(said, own);
+        var asked = said is null || _answers.ContainsKey(own) ? null : _askedFor.GetValueOrDefault(said);
         var resolution = await directory.Resolve(who, actor, new ResolveContext
         {
             StepId = questionStep,
-            Answer = _answers.TryGetValue("actor:" + questionStep, out var a) && a.Length > 0 ? a : null,
+            Answer = _answers.TryGetValue(asked ?? own, out var a) && a.Length > 0 ? a : null,
             Earlier = [.. s.Before.Select(b => b.Ref())],
             Catalog = catalog,
         }, ct);
-        if (resolution.Question is { } q)
+        if (resolution.Question is { } q && asked is null)
         {
             q.About ??= s.Id;
             Ask(q);
+            if (said is not null) _askedFor.TryAdd(said, q.Id);
         }
         foreach (var issue in resolution.Issues) Add(issue with { Ref = issue.Ref ?? s.Id });
         return resolution;
