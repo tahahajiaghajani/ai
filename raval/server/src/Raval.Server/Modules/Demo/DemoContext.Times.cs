@@ -7,14 +7,17 @@ using Raval.Modules.Bpm.Engine;
 namespace Raval.Modules.Demo;
 
 /// <summary>A stretch of the seeding: what the server wrote from <see cref="From"/> (the database's clock) until the next stretch
-/// began happened at <see cref="Simulated"/> — null: at the moment it was written (<see cref="DemoTimes"/>). How long that time
-/// holds, whatever the hour of the build (<see cref="DemoTimes.Ahead"/> is checked against it): <see cref="Latest"/>, the moment
-/// up to which (not included) a build gives the stretch the same time — of <see cref="DemoContext.At"/> the next day with
-/// another <see cref="DemoContext.HistoryEnd"/>, of <see cref="DemoContext.OnLastWorkingDay"/> the end of the hours of the
-/// working day after its own —; or <see cref="Anchor"/>, the working moment <see cref="DemoContext.Ago"/> counted back from
-/// (the build, or the end of the last working day), after which the goals and deadlines of what the stretch began lie as
-/// much working time whenever the package is built. <see cref="DemoContext.Later"/> keeps those of the stretch it follows.</summary>
-internal sealed record DemoTimeStretch(DateTime From, DateTime? Simulated, DateTime? Latest = null, DateTime? Anchor = null);
+/// began happened at <see cref="Simulated"/> — null: at the moment it was written (<see cref="DemoTimes"/>). What a build at
+/// another hour or on another day makes of that time, to which <see cref="DemoTimes"/> holds a step that still waits since
+/// then: <see cref="Latest"/>, of <see cref="DemoContext.OnLastWorkingDay"/>, the moment up to which (not included) a build
+/// takes the same day — the end of the hours of the working day after it; or <see cref="Anchor"/>, of
+/// <see cref="DemoContext.Ago"/>, the working moment it counted back from (the build, or the end of the last working day),
+/// which a build at any hour lays the stretch as much working time before. <see cref="DemoContext.At"/> gives neither: its
+/// day holds until the sample history moves on, a week or weeks later as the holidays fall, and the check refuses a step
+/// that waits since then. <see cref="DemoContext.Later"/> keeps those of the stretch it follows, and says it laid the stretch
+/// out (<see cref="Later"/>): counted forward, its time may be the end of a working day's hours, where Ago, counting back,
+/// takes the same working moment at the start of the next day's, a night later.</summary>
+internal sealed record DemoTimeStretch(DateTime From, DateTime? Simulated, DateTime? Latest = null, DateTime? Anchor = null, bool Later = false);
 
 /// <summary>
 /// The demo's clock (docs/spec/DEMO.md §4.7). The sample cases are driven through the engine in a few seconds, as the people
@@ -32,9 +35,16 @@ internal sealed record DemoTimeStretch(DateTime From, DateTime? Simulated, DateT
 /// official holiday falls in; a waiting case whose earlier steps are measured takes them on one working day
 /// (<see cref="OnLastWorkingDay"/>), as many hours apart; and a case waiting at its first step comes in a few working hours
 /// before the build (<see cref="Ago"/>), which nothing measures.</para>
-/// <para>Nor does a step that still waits come near its goal or deadline at any hour of the build: each stretch knows how long
-/// a build gives it the same time (<see cref="DemoTimeStretch"/>), and <see cref="DemoTimes"/> checks every open step against the
-/// latest such build, so a layout that would be at hand at some hour fails whenever the demo is seeded.</para>
+/// <para>Nor may a step that still waits come within <see cref="DemoTimes.Ahead"/> of its goal or deadline whatever the day
+/// and hour of the build: each stretch knows what a build at another hour or on another day makes of its time
+/// (<see cref="DemoTimeStretch"/>), and <see cref="DemoTimes"/> holds every open step to the worst such build, with the time
+/// the seeding itself takes (<see cref="DemoTimes.Seeding"/>), so a layout that some build would show at hand fails whenever
+/// the demo is seeded. That is exact for a step that came in <see cref="OnLastWorkingDay"/> or <see cref="Ago"/>, or
+/// <see cref="Later"/> after either, with a deadline in working time or in calendar time (24/7) — one in calendar time is
+/// held to the longest break between working days that the weekly days off, the calendar's holidays and the fixed holidays
+/// of every year make; a break lunar holidays would lengthen is not followed: only an administrator adds them, and no demo
+/// build has them —, and a step that still waits since an <see cref="At"/> is refused if it has a goal or a deadline,
+/// however far off (<see cref="DemoTimes.Check"/> says what is checked).</para>
 /// </summary>
 public sealed partial class DemoContext
 {
@@ -89,20 +99,6 @@ public sealed partial class DemoContext
 
     private DateOnly? _historyEnd;
 
-    /// <summary>The first day (Tehran) after <see cref="Today"/> whose build would end the sample history elsewhere: a build
-    /// before it gives what <see cref="At"/> lays out the same time (the end of this week's working days, or weeks later
-    /// while an official holiday keeps the history where it is).</summary>
-    internal DateOnly HistoryMovesOn => _historyMovesOn ??= FindHistoryMovesOn();
-
-    private DateOnly? _historyMovesOn;
-
-    private DateOnly FindHistoryMovesOn()
-    {
-        var day = Today.AddDays(1);
-        for (var guard = 0; guard < 7 * 60 && HistoryEndOf(day) == HistoryEnd; guard++) day = day.AddDays(1);
-        return day;
-    }
-
     /// <summary><see cref="HistoryEnd"/> of a package built on <paramref name="today"/>.</summary>
     private DateOnly HistoryEndOf(DateOnly today)
     {
@@ -136,13 +132,16 @@ public sealed partial class DemoContext
     /// last weekend; -5 a week before …: <see cref="WorkingDate"/>) — until the next call: the case step, its tasks and
     /// notifications, the record and the files uploaded with it. A case's steps lie within <see cref="CaseWeeks"/> weeks of
     /// <see cref="HistoryEnd"/>.
+    /// <para>For what is done: every build until the history moves on — a week later, or weeks while an official holiday keeps
+    /// it where it is — takes the same day, and <see cref="DemoTimes"/> refuses a step that still waits since then with
+    /// a goal or a deadline, however far off; one that waits comes in <see cref="OnLastWorkingDay"/> or <see cref="Ago"/>.</para>
     /// </summary>
     public async Task At(int workingDay, string clock, CancellationToken ct = default)
     {
         await StartClock(ct);
         var time = WorkingClock(clock);
         var day = WorkingDate(workingDay);
-        await Begin(Jalali.FromTehran(day.ToDateTime(TimeOnly.FromTimeSpan(time))), latest: Jalali.FromTehran(HistoryMovesOn.ToDateTime(TimeOnly.MinValue)), ct: ct);
+        await Begin(Jalali.FromTehran(day.ToDateTime(TimeOnly.FromTimeSpan(time))), ct: ct);
     }
 
     /// <summary>
@@ -153,10 +152,15 @@ public sealed partial class DemoContext
     /// <para>The same day is taken until the end of the next working day's hours, so a step that waits since
     /// <paramref name="clock"/> sees a build that late: its goal (80 % of its deadline unless it has its own) and its deadline
     /// must lie more working time ahead than the rest of that day's hours and one whole working day — (15:30 − clock) and
-    /// eight hours with the demo's calendar —, or a package built in the hour before they pass would show it at hand
-    /// (<see cref="DemoTimes.Ahead"/>): the seeding refuses such a layout whatever the hour it runs at
-    /// (<see cref="DemoTimeStretch.Latest"/>). Two working days (16 hours, the goal at 12.8) hold for a step that came in
-    /// after 10:42; one that waits since earlier in the morning needs three (the goal at 19.2).</para>
+    /// eight hours with the demo's calendar —, or a package built in the hour before they pass, and the time its seeding takes,
+    /// would show it at hand (<see cref="DemoTimes.Ahead"/>, <see cref="DemoTimes.Seeding"/>): the seeding refuses such a
+    /// layout whatever the hour it runs at (<see cref="DemoTimeStretch.Latest"/>). Two working days (16 hours, the goal at
+    /// 12.8) hold for a step that came in after 10:42; one that waits since earlier in the morning needs three (the goal at
+    /// 19.2). A deadline in calendar time (24/7) lies as many days and hours after the step whatever day it took, so the
+    /// build that takes the day before the longest break between working days sees it nearest: it must lie at least that
+    /// break and (15:30 − clock) after the step, and the hour and the seeding's time besides — ten days with the demo's
+    /// calendar, from the last working day before Nowruz to the first after it in a year whose last day, 29 Esfand, is a
+    /// Saturday.</para>
     /// </summary>
     public async Task OnLastWorkingDay(string clock, CancellationToken ct = default)
     {
@@ -188,7 +192,11 @@ public sealed partial class DemoContext
     /// end of the last working day.
     /// For the cases waiting at their first step: it came in a few hours ago, well within its deadline whenever the package
     /// is built — what it waits for lies as much working time after the build's working moment (now, or the end of the last
-    /// working day) at every hour, which must be <see cref="DemoTimes.Ahead"/> or more (<see cref="DemoTimeStretch.Anchor"/>).
+    /// working day) at every hour, which must be <see cref="DemoTimes.Ahead"/> and the seeding's time
+    /// (<see cref="DemoTimes.Seeding"/>) or more (<see cref="DemoTimeStretch.Anchor"/>). A deadline in calendar time (24/7)
+    /// lies as far from the step whatever the hour, so it must lie that much past the most calendar time
+    /// <paramref name="workingTime"/> spans before a build: across the longest nights between working days it reaches back
+    /// over — at the start of the first working day after Nowruz, the step came in more than nine days before.
     /// Steps of one case taken this way lie more or fewer calendar hours apart as nights and weekends fall between
     /// them, by the day and hour of the build: a case with steps the process analysis measures takes them
     /// <see cref="OnLastWorkingDay"/>.
@@ -230,7 +238,7 @@ public sealed partial class DemoContext
             throw new ArgumentException($"demo: «{workingTime}» is not working days and hours (PT15M, P1DT2H)", nameof(workingTime));
         // as long as the time it follows: the same build gives both theirs
         var after = _stretches[^1];
-        await Begin(Calendar.Add(from, d, business: true), after.Latest, after.Anchor, ct);
+        await Begin(Calendar.Add(from, d, business: true), after.Latest, after.Anchor, later: true, ct: ct);
     }
 
     /// <summary>Back to the real clock: what follows keeps the moment it is written (the seeder, after each workspace's cases).</summary>
@@ -248,14 +256,14 @@ public sealed partial class DemoContext
         _holdsClock = false;
     }
 
-    private async Task Begin(DateTime? simulated, DateTime? latest = null, DateTime? anchor = null, CancellationToken ct = default)
+    private async Task Begin(DateTime? simulated, DateTime? latest = null, DateTime? anchor = null, bool later = false, CancellationToken ct = default)
     {
         if (simulated is { } s && s >= BuiltAt)
             throw new InvalidOperationException($"demo: {Describe(s)} is not in the past; sample cases happen before the package is built");
         var mark = DateTime.SpecifyKind(await Service<Db>().Scalar<DateTime>("select clock_timestamp()", ct: ct), DateTimeKind.Utc);
         // PostgreSQL keeps microseconds: two stretches never begin at the same moment
         if (_stretches.Count > 0 && mark <= _stretches[^1].From) mark = _stretches[^1].From.AddTicks(10);
-        _stretches.Add(new DemoTimeStretch(mark, simulated, latest, anchor));
+        _stretches.Add(new DemoTimeStretch(mark, simulated, latest, anchor, later));
         _simulated = simulated;
         _stepTaken = null;
         // the engine's runs of a simulated stretch take the database's moment, so what the engine and SQL's now() write falls
