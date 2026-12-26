@@ -7,6 +7,7 @@ using Raval.Core.Access;
 using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Persian;
+using Raval.Modules.Forms.Model;
 using Raval.Modules.Search;
 using Raval.Tests.Documents;
 using Raval.Tests.Forms;
@@ -509,7 +510,7 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
             where id = @rid
             """, new { rid });
 
-        var reads = new Jsonb("""{"subject": null, "items": ["name", "note"]}""");
+        var reads = new Jsonb("""{"subject": {"t": "text"}, "items": {"t": "grid", "c": [{"k": "name", "t": "text"}, {"k": "note", "t": "text"}]}}""");
         var sent = await app.Database.Db.Scalar<string>($"select {SearchService.ExcerptValues("r.data", "@reads")}::text from forms.records r where r.id = @rid",
             new { rid, reads, chars = SearchService.ExcerptChars });
         Assert.InRange(sent!.Length, SearchService.ExcerptChars / 2, 2 * SearchService.ExcerptChars);
@@ -569,10 +570,191 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
         // what the database sends of the grid: its names, to the thousandth row and past it, and no note
         var sent = JsonNode.Parse((await app.Database.Db.Scalar<string>(
             $"select {SearchService.ExcerptValues("r.data", "@reads")}::text from forms.records r where r.id = @rid",
-            new { rid = Guid.Parse(rid), reads = new Jsonb("""{"subject": null, "items": ["name"]}"""), chars = SearchService.ExcerptChars }))!)!;
+            new { rid = Guid.Parse(rid), reads = new Jsonb("""{"subject": {"t": "text"}, "items": {"t": "grid", "c": [{"k": "name", "t": "text"}]}}"""),
+                chars = SearchService.ExcerptChars }))!)!;
         var rows = sent["items"]!.AsArray();
         Assert.Equal(2000, rows.Count);
         Assert.All(rows, r => Assert.Equal(["name"], r!.AsObject().Select(p => p.Key)));
+    }
+
+    /// <summary>
+    /// A name deep in a grid of people, files and choices has its excerpt, and so has one deep in a list of people: the
+    /// database counts what the excerpt reads of each value — a person's or a file's name, a choice's label, a check box's
+    /// «بله», the names of a list — and sends only that, not its JSON. Before, forms.excerpt_grid counted a person's cell by
+    /// its {type, id, name}, a file's by its id, size and type too, a choice's by its stored code, and a list of people
+    /// outside a grid was cut by its JSON: of 1 500 attendees the 1 400th, well inside the characters an excerpt reads, was
+    /// found and shown with no excerpt.
+    /// </summary>
+    [DbFact]
+    public async Task ANameDeepInAGridOfPeopleAndFilesOrInAListOfPeopleHasItsExcerpt()
+    {
+        var s = await Init();
+        var member = await app.CreateUser("xg_member", displayName: "عضو هیئت");
+        var rare = await app.CreateUser("xg_rare", displayName: "بهرام یگانه‌تبار");
+        var listed = await app.CreateUser("xg_listed", displayName: "کاوه نیک‌سرشت");
+        var minutes = await FormsKit.Upload(s.Admin, "صورتجلسه.txt", "صورتجلسه"u8.ToArray(), "text/plain");
+        var rareMinutes = await FormsKit.Upload(s.Admin, "پیوست ارغوانی نهایی.txt", "پیوست"u8.ToArray(), "text/plain");
+        var form = await FormsKit.Form(s.Admin, s.Workspace, "xcp_members", """
+            {"components":[
+              {"type":"text","key":"subject","label":"موضوع","required":true},
+              {"type":"users","key":"invited","label":"دعوت‌شدگان"},
+              {"type":"grid","key":"members","label":"اعضا","components":[
+                {"type":"user","key":"who","label":"عضو"},
+                {"type":"select","key":"role","label":"نقش","options":[
+                  {"value":"member-of-the-board-of-directors","label":"عضو"},
+                  {"value":"chair-of-the-board-of-directors","label":"رئیس"}]},
+                {"type":"file","key":"minutes","label":"پیوست"},
+                {"type":"checkbox","key":"present","label":"حاضر"}
+              ]}
+            ],"settings":{"numbering":{"prefix":"EM-","digits":4},"titleTemplate":"{{subject}}"}}
+            """);
+        static object Person(Guid id) => new { type = "user", id };
+        var rid = Id(await FormsKit.Create(s.Admin, form, new
+        {
+            subject = "فهرست حاضران جلسه",
+            invited = Enumerable.Range(1, 2000).Select(i => Person(i == 1900 ? listed : member)).ToArray(),
+            members = Enumerable.Range(1, 1500).Select(i => new
+            {
+                who = Person(i == 1400 ? rare : member),
+                role = i == 1 ? "chair-of-the-board-of-directors" : "member-of-the-board-of-directors",
+                minutes = new { id = i == 1400 ? rareMinutes : minutes },
+                present = true,
+            }).ToArray(),
+        }));
+
+        foreach (var (word, shown, field) in new[]
+        {
+            ("یگانه‌تبار", "صورتجلسه.txt بله بهرام یگانه‌تبار عضو پیوست ارغوانی نهایی.txt بله", "اعضا"),
+            ("ارغوانی", "بهرام یگانه‌تبار عضو پیوست ارغوانی نهایی.txt بله", "اعضا"),
+            ("نیک‌سرشت", "عضو هیئت، کاوه نیک‌سرشت، عضو هیئت", "دعوت‌شدگان"),
+        })
+        {
+            var hit = Hit(await Search(s.Admin, word), "records", rid) ?? throw new Xunit.Sdk.XunitException($"{word}: not found");
+            var (text, marked) = ExcerptOf(hit);
+            Assert.StartsWith($"{field}: …", text);
+            Assert.Contains(shown, text);
+            Assert.Equal([word], marked);
+        }
+        // what the database sends: every row of the grid and every member of the list, each person and file by its name
+        // alone, a choice by its code, the check box as it is
+        var sent = JsonNode.Parse((await app.Database.Db.Scalar<string>(
+            $"select {SearchService.ExcerptValues("r.data", "@reads")}::text from forms.records r where r.id = @rid",
+            new
+            {
+                rid = Guid.Parse(rid),
+                reads = new Jsonb("""
+                    {"subject": {"t": "text"}, "invited": {"t": "names"},
+                     "members": {"t": "grid", "c": [{"k": "who", "t": "name"},
+                       {"k": "role", "t": "option", "o": {"member-of-the-board-of-directors": 3, "chair-of-the-board-of-directors": 4}},
+                       {"k": "minutes", "t": "name"}, {"k": "present", "t": "flag"}]}}
+                    """),
+                chars = SearchService.ExcerptChars,
+            }))!)!;
+        var rows = sent["members"]!.AsArray();
+        Assert.Equal(1500, rows.Count);
+        var row = rows[1399]!.AsObject();
+        Assert.Equal(["who", "role", "minutes", "present"], row.Select(p => p.Key));
+        Assert.Equal("بهرام یگانه‌تبار", row["who"]!.GetValue<string>());
+        Assert.Equal("member-of-the-board-of-directors", row["role"]!.GetValue<string>());
+        Assert.Equal("پیوست ارغوانی نهایی.txt", row["minutes"]!.GetValue<string>());
+        Assert.True(row["present"]!.GetValue<bool>());
+        var invited = sent["invited"]!.AsArray();
+        Assert.Equal(2000, invited.Count);
+        Assert.Equal("کاوه نیک‌سرشت", invited[1899]!.GetValue<string>());
+        Assert.DoesNotContain(minutes.ToString(), sent.ToJsonString());
+        Assert.DoesNotContain(member.ToString(), sent.ToJsonString());
+    }
+
+    /// <summary>
+    /// What the database sends of a grid or a list reads as the whole value reads, as far as the characters asked for,
+    /// whatever its cells hold: each kind of value — a text, a number, a check box, a date, a time, a choice and several,
+    /// a person and people, a file and files — is counted never longer than its text (forms.excerpt_grid,
+    /// forms.excerpt_list, by what <see cref="SearchService.Reads"/> says of each), also a blank text, a code of no option,
+    /// a number with a long fraction, a person without a name or a list in a text column.
+    /// </summary>
+    [DbFact]
+    public async Task AGridOrAListIsSentAsFarAsItsTextIsReadWhateverItsCellsHold()
+    {
+        var schema = Raval.Modules.Forms.Model.ParsedSchema.Parse(JsonNode.Parse("""
+            {"components":[
+              {"type":"users","key":"people","label":"افراد"},
+              {"type":"checkboxes","key":"tags","label":"برچسب‌ها","options":[{"value":"a","label":"الف"},{"value":"b","label":"بِ بلند"}]},
+              {"type":"grid","key":"g","label":"جدول","components":[
+                {"type":"text","key":"l","label":"شرح"},
+                {"type":"text","key":"t","label":"متن"},
+                {"type":"currency","key":"n","label":"مبلغ"},
+                {"type":"checkbox","key":"c","label":"تیک"},
+                {"type":"date","key":"d","label":"روز"},
+                {"type":"datetime","key":"dt","label":"زمان"},
+                {"type":"select","key":"s","label":"گزینه","options":[{"value":"a","label":"الف"},{"value":"b","label":"بِ بلند"},{"value":"a","label":"دوباره"}]},
+                {"type":"multiselect","key":"m","label":"گزینه‌ها","options":[{"value":"a","label":"الف"},{"value":"b","label":"بِ بلند"}]},
+                {"type":"user","key":"u","label":"شخص"},
+                {"type":"users","key":"us","label":"اشخاص"},
+                {"type":"file","key":"f","label":"فایل"},
+                {"type":"files","key":"fs","label":"فایل‌ها"}
+              ]}
+            ]}
+            """)!.AsObject());
+        var grid = schema.Field("g")!;
+        var reads = SearchService.Reads(schema, schema);
+        var cols = reads["g"]!["c"]!.ToJsonString();
+        var variants = new Dictionary<string, string[]>
+        {
+            ["t"] = ["\"متن کوتاه\"", "\"   \"", "\"\"", "12", "true", """{"label": "برچسب"}""", """{"a": 1, "b": "دو"}""", """[1, "دو"]"""],
+            ["n"] = ["12.50", "-0.5", "0.30000000000000004", "1234567890123", "1e20", "\"1,000\"", "\"0012\"", "true", "-7"],
+            ["c"] = ["true", "false", "1", "0", "\"yes\"", "\"1\"", "\"شاید\""],
+            ["d"] = ["\"2024-03-20\"", "\"1403/01/01\"", "\"bad\"", "20240320"],
+            ["dt"] = ["\"2024-03-20T10:30:00Z\"", "\"2024-03-20T10:30\"", "\"nope\""],
+            ["s"] = ["\"a\"", "\"b\"", "\"unknown-code\"", "5", """{"x": 1}"""],
+            ["m"] = ["""["a", "b"]""", """["a", "zz"]""", "\"a\"", """[{"x": 1}, "b"]""", "[]"],
+            ["u"] = ["""{"type": "user", "id": "0198f0a8-0000-7000-8000-000000000001", "name": "علی رضایی"}""", """{"id": "x"}""", "\"نام\"", "7", """[{"name": "علی"}]""", """{"name": 5}"""],
+            ["us"] = ["""[{"type": "user", "id": "x", "name": "علی"}, {"id": "y"}, {"name": "رضا"}]""", """["متن"]""", "\"تنها\"", """{"name": "یک"}"""],
+            ["f"] = ["""{"id": "x", "name": "نامه.pdf", "size": 10, "contentType": "application/pdf"}""", """{"id": "y"}"""],
+            ["fs"] = ["""[{"id": "x", "name": "a.pdf"}, {"id": "y", "name": "ب.pdf"}]""", """[{"id": "z"}]"""],
+        };
+        // a line of text in every row: the JSON of a row stays within four times its text (the cut's bound of JSON)
+        var line = "شرح ردیف برای سنجش آنچه خوانده می‌شود ۱۲";
+        async Task<JsonNode> Db(string sql, object args) => JsonNode.Parse((await app.Database.Db.Scalar<string>(sql, args))!)!;
+        async Task Same(string rows, params int[] rooms)
+        {
+            // the grid as the database holds it (its keys in jsonb's order), and what it sends
+            var whole = await Db("select @v::jsonb::text", new { v = rows });
+            foreach (var room in rooms)
+            {
+                var sent = await Db("select forms.excerpt_grid(@v::jsonb, @cols::jsonb, @room)::text", new { v = rows, cols, room });
+                Assert.True(ValueText.GridText(grid, whole, null, room) == ValueText.GridText(grid, sent, null, room),
+                    $"{room} characters of {rows[..Math.Min(rows.Length, 300)]}: {Readable(sent)[..Math.Min(Readable(sent).Length, 600)]}");
+            }
+        }
+        // each kind of cell beside the line, in every row
+        foreach (var (key, values) in variants)
+            foreach (var value in values)
+                await Same("[" + string.Join(", ", Enumerable.Repeat($$"""{"l": "{{line}}", "{{key}}": {{value}}}""", 300)) + "]", 1, 13, 100, 1000, 5000);
+        // all of them in each row, a different mix from row to row
+        await Same("[" + string.Join(", ", Enumerable.Range(0, 400).Select(i => "{" + string.Join(", ",
+            variants.Select((v, k) => $"\"{v.Key}\": {v.Value[(i + k) % v.Value.Length]}").Prepend($"\"l\": \"{line}\"")) + "}")) + "]",
+            50, 500, 5000, 20000, 100_000);
+
+        // a list outside a grid: people by their names, options by their labels
+        var lists = new (string Field, string Members)[]
+        {
+            ("people", """{"type": "user", "id": "x", "name": "علی رضایی"}, {"id": "y"}, "متن", {"name": 5}, {"type": "user", "id": "z", "name": "کاوه نیک‌سرشت"}"""),
+            ("tags", "\"a\", \"b\", \"zz\", {\"x\": 1}, 5"),
+        };
+        foreach (var (field, members) in lists)
+        {
+            var f = schema.Field(field)!;
+            var v = "[" + string.Join(", ", Enumerable.Repeat(members, 300)) + "]";
+            var whole = await Db("select @v::jsonb::text", new { v });
+            var text = ValueText.Display(f, whole);
+            foreach (var room in new[] { 1, 10, 100, 1000, 100_000 })
+            {
+                var sent = await Db("select row_to_json(forms.excerpt_list(@v::jsonb, @how::jsonb, @room))::text", new { v, how = reads[field]!.ToJsonString(), room });
+                var shown = ValueText.Display(f, sent["kept"]);
+                Assert.Equal(text[..Math.Min(room, text.Length)], shown[..Math.Min(room, shown.Length)]);
+                Assert.InRange(sent["chars"]!.GetValue<int>(), Math.Min(room, text.Length), text.Length);
+            }
+        }
     }
 
     /// <summary>
@@ -600,7 +782,7 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
         for (var i = 1; i <= SearchService.MaxLimit; i++)
             ids.Add(Id(await FormsKit.Create(s.Admin, form, new { subject = $"صورت‌حساب {i}", details = $"صورت‌حساب فیروزه‌فام شمارهٔ {i}" })));
         // statements of account imported into their grids: tens of thousands of short rows each, so an excerpt reads
-        // twenty thousand of them (its 100 000 characters)
+        // over twenty thousand of them (its 100 000 characters, as far as four times that of JSON)
         await app.Database.Db.Exec("""
             update forms.records set data = jsonb_set(data, '{lines}', (
               select jsonb_agg(jsonb_build_object('a', 'ر', 'b', i % 10) order by i) from generate_series(1, 25000) i))
