@@ -1102,7 +1102,11 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   size (`BackupService.NextDump`: a dump recorded, or a good backup of the last week) leaves under 2 GB or the disk is
   under 2 GB already (a database never measured is not refused on the guess from its tables' data, two or three times
   the dump, which held upgrades on disks the dump fitted), watched while written, its folder taken away when it fails,
-  its size recorded once migrated; `--no-backup` skips it),
+  its size recorded once migrated; `--no-backup` skips it; until the run has migrated, the data folder holds
+  `setup-pending.txt` — written as setup starts on an existing installation, the installer having replaced the program
+  — and while it does neither the server's start nor `raval migrate` applies pending migrations (`SetupPending`: the
+  start fails and says why, `raval migrate` exits 2), so a server started after a failed setup never migrates without
+  the safety backup; setup-error.txt and `raval status` say so),
   TLS (bank PFX or a generated
   self-signed certificate for the host name), app service `Raval` (`sc.exe`, virtual account, delayed auto
   start, recovery restart, depends on RavalDB), firewall rule, `setup-url.txt` with the first-run link, model

@@ -45,6 +45,16 @@ public static class Migrator
             .ToList();
     }
 
+    /// <summary>The embedded migrations a database that has some applied has not had yet; null for a database with none
+    /// applied (a new one).</summary>
+    public static async Task<List<string>?> PendingAsync(NpgsqlDataSource ds, CancellationToken ct = default)
+    {
+        await using var c = await ds.OpenConnectionAsync(ct);
+        if (!await c.ExecuteScalarAsync<bool>(new CommandDefinition("select to_regclass('core.migrations') is not null", cancellationToken: ct))) return null;
+        var done = (await c.QueryAsync<string>(new CommandDefinition("select name from core.migrations", cancellationToken: ct))).ToHashSet();
+        return done.Count == 0 ? null : [.. Embedded().Select(m => m.Name).Where(n => !done.Contains(n))];
+    }
+
     public static async Task<List<string>> MigrateAsync(NpgsqlDataSource ds, Action<string>? log = null, CancellationToken ct = default)
     {
         var applied = new List<string>();

@@ -93,6 +93,9 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         PrepareDataDir();
         if (Windows) SecureProgramFolder();
         Load();
+        // an installation set up again — the installer has replaced the program by now: until this run has migrated the
+        // database, the server applies no migration of this version on its own (SetupPending), whatever step fails
+        if (_existing is not null) MarkPending();
         if (Windows) StopRunning();
         ChooseNetwork();
         BuildConfig();
@@ -546,9 +549,12 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
             hadSchema = done.Count > 0;
             pending = [.. Migrator.Embedded().Select(m => m.Name).Where(n => !done.Contains(n))];
         }
+        // an upgrade of a database (a data folder new to this run too): its migrations are this run's, after its safety backup
+        if (pending.Count > 0 && hadSchema) MarkPending();
         var safety = pending.Count > 0 && hadSchema && !o.NoBackup ? await PreUpgradeBackup(pending.Count) : null;
         log.Step(pending.Count == 0 ? "database schema is up to date" : $"migrations: {pending.Count} to apply");
         await Migrator.MigrateAsync(db.Source, m => log.Info(m));
+        if (SetupPending.Exists(_dataDir)) SetupPending.Clear(_dataDir);
         // the safety backup's dump, recorded once the migrations made its table (core.dump_sizes): the next backup's room is
         // counted from it, not from a part of the tables' data
         if (safety is { } written) await Backups.Measured(_cfg, "pre-upgrade", written.Dump, written.Tables, log);
@@ -557,6 +563,9 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         _usersExist = await db.Scalar<bool>("select exists(select 1 from iam.users where deleted_at is null)");
         NpgsqlConnection.ClearAllPools();
     }
+
+    /// <summary>The data folder is marked until this run has migrated the database (<see cref="SetupPending"/>).</summary>
+    private void MarkPending() => SetupPending.Mark(_dataDir, AppInfo.Version, TehranClock.Format(DateTime.UtcNow));
 
     /// <summary>
     /// The hosts the settings and rows of the database name (SMTP, the SMS gateway, the domain controllers, the AI servers)
@@ -880,9 +889,22 @@ internal sealed class SetupRun(SetupOptions o, InstallLog log)
         {
             if (_dataDir.Length > 0 && Directory.Exists(Path.Combine(_dataDir, "logs")))
             {
+                // the database not migrated yet by this run (SetupPending): a server of this version started now would migrate it
+                // without the safety backup, and so does not start while it has migrations to apply
+                var unmigrated = SetupPending.Exists(_dataDir);
                 var text = $"{_names.Product} setup failed ({TehranClock.Format(DateTime.UtcNow)}).\r\n\r\nReason: {log.Mask(reason)}\r\n\r\n" +
                            $"Log: {log.FilePath}\r\nFix the cause and run `raval setup` again (from an elevated prompt): it is safe to repeat.\r\n" +
-                           (stillHeld.Count > 0 ? $"Until then {string.Join(" and ", stillHeld)} stay stopped (held); `raval service start` starts them as they are.\r\n" : "");
+                           (unmigrated
+                               ? "The database was not migrated by this setup: until `raval setup` succeeds, the server of this version does not start while it has " +
+                                 "migrations to apply (they are applied by `raval setup`, after its safety backup), and `raval migrate` refuses them " +
+                                 $"({SetupPending.PathIn(_dataDir)}). Only after a backup of your own, `raval setup --no-backup` migrates without the safety backup.\r\n"
+                               : "") +
+                           (stillHeld.Count > 0
+                               ? $"Until then {string.Join(" and ", stillHeld)} stay stopped (held)" +
+                                 (unmigrated
+                                     ? $"; `raval service start` starts them, but {_names.AppService} does not start while this version has migrations to apply.\r\n"
+                                     : "; `raval service start` starts them as they are.\r\n")
+                               : "");
                 File.WriteAllText(Path.Combine(_dataDir, "logs", "setup-error.txt"), text, new UTF8Encoding(false));
             }
         }
