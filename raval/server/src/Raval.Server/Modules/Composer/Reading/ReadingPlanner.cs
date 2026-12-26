@@ -303,7 +303,7 @@ internal sealed partial class ReadingPlanner
     private SaidCondition? Within(Group before, Group group)
     {
         if (before is not { When: { } when, Otherwise: false } || group is not { When: { } then, Condition: { Fact: { } fact, OnOutcome: false } own } || when.Sentence != then.Sentence || ComposerText.Words(fact).Length > 6
-            || !then.At.Select(_reading.Text.Word).SkipWhile(w => w is "و" or "ولی" or "اما" or "اگر" or "چنانچه").FirstOrDefault().Equals("در", StringComparison.Ordinal)) return null;
+            || then.At.Select(_reading.Text.Word).SkipWhile(w => w is "و" or "ولی" or "اما" or "اگر" or "چنانچه").FirstOrDefault() is not "در") return null;
         if (Condition(when) is not { OnOutcome: false, Fact: null, Condition: { } first }) return null;
         return own with { Condition = new PlanCondition { Text = own.Condition.Text, All = [first, own.Condition] } };
     }

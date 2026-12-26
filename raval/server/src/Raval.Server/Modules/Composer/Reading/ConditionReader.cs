@@ -149,7 +149,7 @@ internal static partial class ConditionReader
                 if (value is null) continue;
             }
             // «مبلغ قسط بیش از ۳۰ درصد حقوق»: a share of something else is no number to compare with, but a question
-            if (value is not null && (ComposerText.Words(value).Contains("درصد") || to < c.At.Count && text.Word(c.At[to]) == "درصد") && Math.Max(to, c.At.Skip(from).ToList().FindIndex(i => text.Word(i) == "درصد") + from + 1) is var share && share < c.At.Count && text.Word(c.At[share]) is { Length: > 2 } of0
+            if ((ComposerText.Words(value).Contains("درصد") || to < c.At.Count && text.Word(c.At[to]) == "درصد") && Math.Max(to, c.At.Skip(from).ToList().FindIndex(i => text.Word(i) == "درصد") + from + 1) is var share && share < c.At.Count && text.Word(c.At[share]) is { Length: > 2 } of0
                 && !Lexicon.Finite.Contains(of0) && !Lexicon.Continuous.Contains(of0) && !text.Tokens[c.At[share]].Comma && of0 is not ("بیشتر" or "کمتر" or "بالاتر" or "افزایش" or "کاهش" or "باشد" or "تخفیف" or "بود" or "رشد" or "را" or "یا")) return [];
             var before = c.At.Skip(past).Take(Math.Max(0, k - past)).ToList();
             while (past == 0 && before.Count > 0 && text.Starts(before[0], Lexicon.Next) is > 0 and var opens) before.RemoveRange(0, Math.Min(opens, before.Count));
