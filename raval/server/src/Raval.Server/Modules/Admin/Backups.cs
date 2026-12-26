@@ -83,11 +83,14 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         var named = false;
         long size;
         int copied;
-        // the room left on the folder's disk, watched while the run writes: the check before it is an estimate
-        using var watch = Watch(folder, "پشتیبان و رونوشت پیوست‌ها", ct);
+        // the room left on the folder's disk, watched while the run writes: the check before it is an estimate. Watched once
+        // the check passed, so a disk already short is refused with the check's reason (nothing written, the folder an
+        // earlier version kept), never as a run stopped while writing
+        RoomWatch? watch = null;
         try
         {
             await EnsureRoom(folder, ct);
+            watch = Watch(folder, "پشتیبان و رونوشت پیوست‌ها", ct);
             // the tables' data as the dump begins, which the next one's room is scaled by (DumpEstimate)
             var tables = await db.Use(c => Tables(c, ct), ct);
             await Dump(partial, watch.Token);
@@ -118,7 +121,7 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         {
             Discard(partial, named ? path : null);
             // stopped because the disk filled up meanwhile (RoomWatch): said as such, whatever the cancellation said
-            var reason = watch.RanOut ? watch.Message : e.Message;
+            var reason = watch is { RanOut: true } ? watch.Message : e.Message;
             var error = reason.Length > 2000 ? reason[^2000..] : reason;
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = @error, duration_ms = @ms where id = @id",
                 new { id, error, ms = (int)sw.ElapsedMilliseconds }, CancellationToken.None);
@@ -131,6 +134,10 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             Discard(partial, named ? path : null);
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = 'لغو شد.' where id = @id", new { id }, CancellationToken.None);
             throw;
+        }
+        finally
+        {
+            watch?.Dispose();
         }
         // the backup is made and recorded: what follows (retention, the sweep, the audit row) never fails it (Housekeep)
         var ms = sw.ElapsedMilliseconds;

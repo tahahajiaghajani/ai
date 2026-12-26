@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Data;
 using Raval.Core.Hosting;
+using Raval.Core.Settings;
 using Raval.Modules.Admin;
 using Raval.Tests.Infrastructure;
 
@@ -240,6 +241,51 @@ public class BackupRoomTests(TestApp app) : IClassFixture<TestApp>
         {
             backups.VolumeOf = HealthRules.Volume;
             await db.Exec("delete from core.dump_sizes");
+        }
+    }
+
+    /// <summary>
+    /// A disk already under 2 GB when a backup or an export starts is refused by the check before the run, with its reason:
+    /// what the run takes, what is free, that nothing was written, and the folder an earlier version kept in the settings.
+    /// Before, the watch of the run's writes was made first, found the disk short at once, and its message took the
+    /// refusal's place — saying the run had been stopped while writing and had removed what it wrote, of a run that wrote
+    /// nothing, without the folder no longer used.
+    /// </summary>
+    [DbFact]
+    public async Task A_disk_short_of_room_before_the_run_is_refused_with_the_reason_of_the_check()
+    {
+        app.Options.Db.PgBinDir = TestDb.PgBin;
+        var ct = CancellationToken.None;
+        var db = app.Database.Db;
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var exports = app.Services.GetRequiredService<ExportService>();
+        var folder = backups.Folder();
+        Directory.CreateDirectory(folder);
+        var earlier = Path.Combine(Path.GetTempPath(), $"raval-earlier-backups-{Guid.NewGuid():N}");
+        var before = Directory.GetFiles(folder).Order().ToArray();
+        try
+        {
+            await db.Exec("insert into core.settings (key, value) values ('backup', jsonb_build_object('path', @earlier, 'keepDays', 14)) " +
+                          "on conflict (key) do update set value = excluded.value", new { earlier });
+            settings.Invalidate();
+            backups.VolumeOf = _ => (BackupService.MinFreeLeft - (1 << 20), 100L << 30);
+            var backup = await Assert.ThrowsAsync<BackupFailedException>(() => backups.Run("manual", null, null, ct));
+            var export = await Assert.ThrowsAsync<BackupFailedException>(() => exports.Run(null, null, ct));
+            foreach (var said in new[] { folder, "کافی نیست", "چیزی نوشته نشد", earlier })
+                Assert.Contains(said, backup.Message);
+            foreach (var said in new[] { folder, "خروجی کامل", "کافی نیست", "چیزی نوشته نشد" })
+                Assert.Contains(said, export.Message);
+            foreach (var refusal in new[] { backup, export })
+                Assert.DoesNotContain("متوقف کرد", refusal.Message);
+            var rows = await db.Query<string?>("select error from core.backups order by started_at desc, id desc limit 2");
+            Assert.All(rows, error => Assert.Contains("چیزی نوشته نشد", error));
+            Assert.Equal(before, Directory.GetFiles(folder).Order().ToArray());
+        }
+        finally
+        {
+            backups.VolumeOf = HealthRules.Volume;
+            await settings.Set(new BackupSettings(), null);
         }
     }
 
