@@ -183,6 +183,61 @@ public class AgentDraftTests(BankTestApp app) : IClassFixture<BankTestApp>
         Assert.DoesNotContain(B.People["سارا کریمی"].ToString(), (await Process(blind.Client, text)).ToJsonString());
     }
 
+    /// <summary>
+    /// What a token is answered for a name of the directory is what it is answered for a name nobody has, as for a person without the
+    /// directory: a person named in full, a group, part of a group's name and a unit. Otherwise a service account would list the bank's
+    /// staff, groups and units one guess at a time, which its scope does not reach.
+    /// </summary>
+    [DbFact]
+    public async Task A_token_tells_a_name_of_the_directory_from_a_made_up_one_no_better_than_a_person_without_it()
+    {
+        app.Reset();
+        app.Ai.Available = false;
+        try
+        {
+            var d = await app.Designer(B.Workspace);
+            var token = await app.TokenClient(d.User);
+            var blind = await app.Designer(B.Workspace);
+            await app.DenyDirectory(blind.User);
+            static string Text(string name) => $"کارمند درخواست را با شرح درخواست ثبت می‌کند. سپس {name} مدارک را بررسی می‌کند.";
+            // the notes with the name taken out of them, and how many steps people do
+            async Task<string> Shape(HttpClient c, string name)
+            {
+                var (status, body) = await c.Call(HttpMethod.Post, "/api/processes/ai/generate", new { description = Text(name), workspaceId = B.Workspace });
+                Assert.True(status == 200, $"{status}: {body?.ToJsonString()}");
+                var tasks = body!["xml"]!.GetValue<string>().Split("<bpmn:userTask").Length - 1;
+                return $"{tasks} | {string.Join(" | ", Texts(body["notes"]).Select(n => n.Replace(name, "…")))}";
+            }
+            foreach (var (real, made) in new[] { ("سارا کریمی", "سارا کریمیان"), ("کارپردازان", "کارگزاران"), ("میز خدمت", "میز خبر"), ("کارکنان شعبه تجریش", "کارکنان شعبه تهرانپارس") })
+            {
+                // (whoever may browse the directory is answered otherwise for the name that is in it)
+                Assert.NotEqual(await Shape(d.Client, made), await Shape(d.Client, real));
+                Assert.Equal(await Shape(blind.Client, made), await Shape(blind.Client, real));
+                Assert.Equal(await Shape(token, made), await Shape(token, real));
+            }
+        }
+        finally { app.Ai.Available = true; }
+
+        // nor does the model's prompt tell a token the directory's groups and units, or who holds a role
+        app.Reset();
+        app.Ai.Responder = (_, _) => """{"name":"بازدید شعب","steps":[{"id":"s1","name":"بررسی گزارش","kind":"task","actor":{"text":"رئیس شعبه","kind":"role","name":"رئیس شعبه"}}]}""";
+        const string loose = "گزارش بازدید شعبه ونک که رسید، رئیس شعبه پای کار می‌آید و بعدش اگر حال و روزش خوب بود کمیته اعتبار نگاهی می‌اندازد و می‌رود زیر دست مدیر مالی که آخر خط است.";
+        var designer = await app.Designer(B.Workspace);
+        await Process(designer.Client, loose, B.Workspace);
+        var seen = string.Join('\n', Assert.Single(app.Ai.Calls).Request.Messages.Select(m => m.Content));
+        Assert.Contains("گروه: کمیته اعتباری", seen);
+        Assert.Contains("واحد: شعبه ونک", seen);
+        app.Reset();
+        app.Ai.Responder = (_, _) => """{"name":"بازدید شعب","steps":[{"id":"s1","name":"بررسی گزارش","kind":"task","actor":{"text":"رئیس شعبه","kind":"role","name":"رئیس شعبه"}}]}""";
+        var (status, _) = await (await app.TokenClient(designer.User)).Call(HttpMethod.Post, "/api/processes/ai/generate", new { description = loose, workspaceId = B.Workspace });
+        Assert.Equal(200, status);
+        var told = string.Join('\n', Assert.Single(app.Ai.Calls).Request.Messages.Select(m => m.Content));
+        Assert.Contains("سمت: رئیس شعبه", told);
+        Assert.DoesNotContain(told.Split('\n'), line => line.StartsWith("گروه:", StringComparison.Ordinal) || line.StartsWith("واحد:", StringComparison.Ordinal));
+        foreach (var directory in new[] { "در چند واحد", "در یک واحد", "کسی ندارد" })
+            Assert.DoesNotContain(directory, told);
+    }
+
     [DbFact]
     public async Task A_description_too_short_or_too_long_is_refused_not_cut()
     {

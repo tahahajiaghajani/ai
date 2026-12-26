@@ -573,7 +573,8 @@ The composer makes a whole process. Two smaller agents make one half of it for a
 (`POST /api/processes/ai/generate`, the process designer). Neither saves anything. Both know what the organisation has through
 `Core/Ai/Drafts.cs` (`IFormDrafts`, `IProcessDrafts`), which `Modules/Composer/Drafts` implements over the same catalog, directory, rules and
 compiler as the composer — so a field, a list, a form or a process is used or named, not made twice, and everything is trimmed for the person asking.
-An API token may ask (these endpoints change nothing) but finds nobody by name: its scope is not the directory's.
+An API token may ask (these endpoints change nothing) but finds nobody, no group and no unit by name, and its prompt names none of them nor who holds a
+role: its scope is not the directory's (`ComposerCatalog.ViewsDirectory`, the one rule of the snapshot and of the directory's names and hints).
 
 **The form agent.** `FormText` reads the description by rules: its title, the information it lists (after «شامل», «با فیلدهای» or a colon, or a line
 each), choices, lists («از فهرست …»), headings («بخش …:») and what is optional. When that is everything the text says, no model is asked. Otherwise the

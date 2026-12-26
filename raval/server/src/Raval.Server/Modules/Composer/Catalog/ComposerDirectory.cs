@@ -14,7 +14,7 @@ namespace Raval.Modules.Composer.Catalog;
 /// - names match on the search form (<see cref="ComposerText.Norm"/> ↔ <c>core.fa_normalize</c>), courtesy words dropped:
 ///   an exact name, then a name containing the phrase or the phrase containing the name (whole words), then trigram
 ///   similarity above <see cref="Near"/>;
-/// - people, groups and units only for someone who may browse the directory (ViewDirectory, as every picker); roles, unit
+/// - people, groups and units only for someone who may browse the directory (ViewDirectory, as every picker; never an API token); roles, unit
 ///   kinds and skills are the designers' catalogue (the properties panel offers them to anyone designing);
 /// - an answer to actor:&lt;step&gt; (<c>user:&lt;id&gt;</c>, <c>group:</c>, <c>role:</c>, <c>unit:</c>, <c>skill:</c>,
 ///   <c>unitManager[:&lt;unit&gt;]</c>, <c>initiator</c>, <c>initiatorManager</c>, <c>previousManager</c>,
@@ -664,7 +664,7 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
     public async Task<IReadOnlyList<DirectoryHint>> Hints(UserContext who, string text, int max, CancellationToken ct = default)
     {
         if (max <= 0 || string.IsNullOrWhiteSpace(text)) return [];
-        var directory = who.IsSystem || who.User is not null && (await access.Global(who, ct)).Has(Perm.ViewDirectory);
+        var directory = await ViewsDirectory(who, ct);
         var found = new List<(DirectoryHint Hint, double Score)>();
         var roles = await db.Query<CatalogRole>("""
             select r.id, r.code, r.name,
@@ -696,13 +696,18 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             .DistinctBy(f => (f.Hint.Kind, f.Hint.Name)).Take(max).Select(f => f.Hint)];
     }
 
+    /// <summary>Whether the person may find people, groups and units by name: the snapshot's rule (<see cref="ComposerCatalog.ViewsDirectory"/>),
+    /// so an API token learns nothing of the directory from what a draft reads or a prompt holds.</summary>
+    private async Task<bool> ViewsDirectory(UserContext who, CancellationToken ct) =>
+        ComposerCatalog.ViewsDirectory(who, who.User is null && !who.IsSystem ? Perm.None : await access.Global(who, ct));
+
     /// <summary>Most people named in full in one description.</summary>
     private const int MaxNamed = 50;
 
     public async Task<IReadOnlyList<DirectoryHint>> Names(UserContext who, string text, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(text)) return [];
-        var directory = who.IsSystem || who.User is not null && (await access.Global(who, ct)).Has(Perm.ViewDirectory);
+        var directory = await ViewsDirectory(who, ct);
         var found = new List<DirectoryHint>();
         foreach (var name in await db.Query<string>("select name from iam.roles order by name, id limit 2000", ct: ct)) found.Add(new DirectoryHint("role", name));
         foreach (var name in await db.Query<string>("select name from iam.skills where deleted_at is null order by name, id limit 2000", ct: ct)) found.Add(new DirectoryHint("skill", name));
