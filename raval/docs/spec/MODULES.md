@@ -1108,7 +1108,10 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   like `raval export`, it writes nothing the estimate says would leave under 2 GB free on its folder's disk unless
   `--force`, and forced or not it watches the disk while it writes — pg_dump killed, a file not copied — and takes its
   folder away once stopped; `--force --no-blobs`, the dump alone, records the dump's size when the estimate refused the
-  nightly backup), `raval restore
+  nightly backup; it names its folder once the estimate is done and claims it — `unfinished.txt` made in it as a new
+  file, until the folder is whole, and the folder holding nothing else — so a run of the same second with the same
+  `--out` and label, as `raval export` of the same `--out` whose file it claims the same way, leaves the other's work as
+  it is and writes nothing, exit code 2), `raval restore
   <file>` (stops the service; a backup or a package restored as a package uploaded on the Operations page is, into
   `<db>__restore` as the application's account and swapped, `docs/spec/DEMO.md` §2.3; keeps the server's key for a
   backup of it, adopts the escrowed key of `--key-file` on other hardware, refuses before replacing anything otherwise

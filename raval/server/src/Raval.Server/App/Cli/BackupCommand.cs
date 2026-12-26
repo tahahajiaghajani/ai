@@ -68,6 +68,56 @@ internal static class Backups
         $"the free room on the disk of {folder} fell under {BackupService.MinFreeLeft >> 30} GB while {what} was written, or would have with the next " +
         $"file: it was stopped and what it wrote removed. {advice}", CancellationToken.None);
 
+    /// <summary>The file a run keeps in the folder it writes (<see cref="Claim"/>) until the folder is whole
+    /// (<see cref="Finished"/>): a folder that still holds it is not a whole backup — its run was stopped or killed.</summary>
+    public const string UnfinishedFile = "unfinished.txt";
+
+    /// <summary>
+    /// Makes <paramref name="folder"/> this run's before it writes there: the folder is created, <see cref="UnfinishedFile"/>
+    /// made in it as a new file — one step that of two runs only one takes, on every file system — and the folder holds
+    /// nothing else. False when it is another run's — one of the same second (scheduled tasks of the same minute, the same
+    /// --out and label) writes it or wrote it —, whose backup this one then neither writes into nor takes away
+    /// (<see cref="Discard"/> takes only a folder its run claimed).
+    /// </summary>
+    public static bool Claim(string folder, string by)
+    {
+        Directory.CreateDirectory(folder);
+        var unfinished = Path.Combine(folder, UnfinishedFile);
+        FileStream marker;
+        try { marker = new FileStream(unfinished, FileMode.CreateNew, FileAccess.Write, FileShare.None); }
+        // another run's file, or its folder taken away meanwhile (a run of the same second that failed)
+        catch (IOException) when (File.Exists(unfinished) || !Directory.Exists(folder)) { return false; }
+        var mine = false;
+        try
+        {
+            using (marker)
+            {
+                // a backup another run finished there
+                if (Directory.EnumerateFileSystemEntries(folder).Any(e => !Path.GetFileName(e).Equals(UnfinishedFile, StringComparison.OrdinalIgnoreCase)))
+                    return false;
+                marker.Write(Encoding.UTF8.GetBytes($"{by} (process {Environment.ProcessId}) writes this folder since {TehranClock.Format(DateTime.UtcNow)}; " +
+                                                    "it is not a whole backup while this file is here.\r\n"));
+            }
+            mine = true;
+            return true;
+        }
+        finally
+        {
+            // not this run's after all (or its file could not be written): the file it made goes, and the folder if that
+            // leaves it empty
+            if (!mine)
+                try
+                {
+                    File.Delete(unfinished);
+                    if (!Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    /// <summary>The folder a run claimed (<see cref="Claim"/>) is whole: its <see cref="UnfinishedFile"/> is taken away.</summary>
+    public static void Finished(string folder) => File.Delete(Path.Combine(folder, UnfinishedFile));
+
     /// <summary>Removes a folder a failed run created (the folder alone: never one that was there before it).</summary>
     public static void Discard(string folder, InstallLog log)
     {
@@ -338,7 +388,9 @@ internal static class BackupCommand
           attachment files it copies), unless --force; either way it watches the disk while it writes and stops, removing
           its folder, before less than 2 GB is left. The size of its dump is recorded for the next backup's or export's
           estimate (the nightly one's too): when an estimate refused the nightly backup, `raval backup --force --no-blobs`
-          (the dump alone) records the size; delete the folder it prints if it is not kept as a backup.
+          (the dump alone) records the size; delete the folder it prints if it is not kept as a backup. A run of the same
+          second with the same --out and label leaves the other's folder as it is and writes nothing (exit code 2); a
+          folder that still holds unfinished.txt is not a whole backup (its run was stopped).
         """;
 
     public static async Task<int> Run(string[] args)
@@ -349,21 +401,26 @@ internal static class BackupCommand
         var o = RavalConfig.Load(dataDir);
         if (!File.Exists(o.ConfigFile)) { Console.Error.WriteLine($"error: {o.ConfigFile} not found (is Raval installed? give --data-dir)"); return 1; }
         using var log = Backups.OpenLog(dataDir, "backup", $"raval backup {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}");
-        // the folder once this run made it: a run that fails takes it away, a backup it is not
+        // the folder once this run claimed it: a run that fails takes it away, a backup it is not
         string? made = null;
         RoomWatch? watch = null;
         try
         {
             var label = Cli.Option(args, "--label") is { Length: > 0 } l ? "-" + string.Concat(l.Where(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_')) : "";
             var outDir = Cli.Option(args, "--out") is { Length: > 0 } od ? InstallPaths.Normalize(od) : o.BackupsDir;
-            var folder = Path.Combine(outDir, $"raval-backup{label}-{Backups.Stamp()}");
-            if (Directory.Exists(folder)) { log.Error($"{folder} exists"); return 2; }
             if (!Cli.Flag(args, "--force") && await Room(o, outDir, !Cli.Flag(args, "--no-blobs"), log) is { } refused)
             {
                 log.Error(refused);
                 return 2;
             }
-            Directory.CreateDirectory(folder);
+            // named as it begins to write (the estimate walks the attachment store, minutes at a bank), and claimed: a run of
+            // the same second with the same --out and label has its own backup there, which this one leaves as it is
+            var folder = Path.Combine(outDir, $"raval-backup{label}-{Backups.Stamp()}");
+            if (!Backups.Claim(folder, "raval backup"))
+            {
+                log.Error($"{folder} exists: another backup of the same second writes it or wrote it, and it is left as it is; run this one again");
+                return 2;
+            }
             made = folder;
             if (OperatingSystem.IsWindows() && !folder.StartsWith(dataDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             {
@@ -393,6 +450,7 @@ internal static class BackupCommand
             Backups.WriteManifest(folder, manifest);
             watch.Check();
             watch.Dispose();
+            Backups.Finished(folder);
             log.Step($"backup written: {folder} ({ModelFiles.FormatSize(Backups.Size(folder))})");
             if (MasterKeyEscrow.KeyIdOf(o.Security.MasterKey) is { } keyId)
                 log.Info($"the backup holds no master key: on other hardware `raval restore` needs the escrow of master key {keyId} (raval key export)");

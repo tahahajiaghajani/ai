@@ -372,6 +372,144 @@ public class PackageCliTests
     }
 
     /// <summary>
+    /// Two `raval backup` runs of the same second with the same --out and label (scheduled tasks of the same minute), and
+    /// two `raval export` runs of the same --out, never take each other's work away nor write into it: before, a backup
+    /// named its folder before the estimate of the room (minutes at a bank: it walks the attachment store), asked only
+    /// whether it existed then and took it as its own afterwards — a run that failed later took the other's finished backup
+    /// away with it, one that succeeded wrote into it and both printed the same folder — and an export asked whether its
+    /// file existed before the estimate and took it away when it failed. A backup now names its folder once the estimate is
+    /// done and claims it (a file made as new in it, the folder holding nothing else), an export claims its file the same
+    /// way, and a folder or file that is another run's is left as it is: the run writes nothing, exit code 2. The other run
+    /// here finishes while this one measures its disk (of this second or of one around it, whenever this one names its
+    /// folder).
+    /// </summary>
+    [DbFact]
+    public async Task Backups_and_exports_of_the_same_second_leave_each_others_work_as_it_is()
+    {
+        if (!await PgDumpFitsServer()) return; // DevSetupTests tells when the programs given do not fit the server
+        var id = Guid.NewGuid().ToString("N")[..10];
+        var dbName = "raval_t_same_" + id;
+        var role = "raval_t_sameapp_" + id;
+        var dataDir = Path.Combine(Path.GetTempPath(), "raval-same-cli-" + id);
+        var su = new NpgsqlConnectionStringBuilder(Server);
+        string[] pgBin = TestDb.PgBin is { } bin ? ["--pg-bin", bin] : [];
+        var real = Backups.VolumeOf;
+        try
+        {
+            Assert.Equal(0, await Cli.Run("setup",
+            [
+                "--dev", "--data-dir", dataDir, "--db-host", su.Host!, "--db-port", su.Port.ToString(), "--db-name", dbName, "--db-user", role,
+                "--admin-user", su.Username!, "--admin-password", su.Password!, "--host", "raval.test.local",
+            ]));
+            var outDir = Path.Combine(dataDir, "out");
+            Directory.CreateDirectory(outDir);
+            var package = Path.Combine(outDir, "whole.ravbak");
+            var others = new HashSet<string>();
+            var export = false;
+            var measures = 0;
+            long room = 0;
+            Backups.VolumeOf = folder =>
+            {
+                if (!Path.GetFullPath(folder).StartsWith(outDir, StringComparison.OrdinalIgnoreCase)) return real(folder);
+                // after the estimate: the room the test gives the run's writes
+                if (Interlocked.Increment(ref measures) > 1) return (Interlocked.Read(ref room), 100L << 30);
+                // the estimate: meanwhile the other run finishes its package, or its backup
+                if (export) File.WriteAllText(package, "the other run's package");
+                else
+                    for (var s = -20; s <= 10; s++)
+                    {
+                        var other = Path.Combine(outDir, $"raval-backup-same-{Raval.Core.Persian.TehranClock.Format(DateTime.UtcNow.AddSeconds(s), "yyyyMMdd-HHmmss")}");
+                        Directory.CreateDirectory(other);
+                        File.WriteAllText(Path.Combine(other, "raval.dump"), "the other run's dump");
+                        File.WriteAllText(Path.Combine(other, Backups.ManifestFile), "{}");
+                        lock (others) others.Add(other);
+                    }
+                return (100L << 30, 200L << 30);
+            };
+            void Intact()
+            {
+                foreach (var other in others)
+                {
+                    Assert.True(Directory.Exists(other), $"the other run's backup {other} was taken away");
+                    Assert.Equal("the other run's dump", File.ReadAllText(Path.Combine(other, "raval.dump")));
+                    Assert.Equal([Backups.ManifestFile, "raval.dump"], Directory.EnumerateFileSystemEntries(other).Select(Path.GetFileName).Order());
+                }
+                // and nothing of this run's left beside them
+                Assert.Equal(others.Order(), Directory.GetDirectories(outDir).Order());
+            }
+
+            // a run whose disk runs out once it writes: it failed, and took the other's backup away with its own folder
+            (measures, room) = (0, BackupService.MinFreeLeft - 1);
+            var code = await Cli.Run("backup", ["--out", outDir, "--label", "same", "--data-dir", dataDir, .. pgBin]);
+            Intact();
+            Assert.Equal(2, code);
+
+            // a run with room: it succeeded, writing its backup into the other's folder
+            (measures, room) = (0, 100L << 30);
+            code = await Cli.Run("backup", ["--out", outDir, "--label", "same", "--data-dir", dataDir, .. pgBin]);
+            Intact();
+            Assert.Equal(2, code);
+
+            // an export of the same --out whose disk runs out: it failed, and took the other's package away
+            (export, measures, room) = (true, 0, BackupService.MinFreeLeft - 1);
+            code = await Cli.Run("export", ["--out", package, "--data-dir", dataDir, .. pgBin]);
+            Assert.True(File.Exists(package), "the other run's package was taken away");
+            Assert.Equal("the other run's package", File.ReadAllText(package));
+            Assert.False(File.Exists(package + ".partial"));
+            Assert.Equal(2, code);
+
+            // a backup with nobody else's work in its way is written as before, its folder whole
+            (export, measures, room) = (false, 2, 100L << 30);
+            Assert.Equal(0, await Cli.Run("backup", ["--out", outDir, "--label", "alone", "--no-blobs", "--data-dir", dataDir, .. pgBin]));
+            var alone = Assert.Single(Directory.GetDirectories(outDir, "raval-backup-alone-*"));
+            Assert.True(File.Exists(Path.Combine(alone, Backups.ManifestFile)));
+            Assert.False(File.Exists(Path.Combine(alone, Backups.UnfinishedFile)));
+        }
+        finally
+        {
+            Backups.VolumeOf = real;
+            NpgsqlConnection.ClearAllPools();
+            await using var c = new NpgsqlConnection(Server);
+            await c.OpenAsync();
+            await c.ExecuteAsync($"drop database if exists \"{dbName}\" with (force)");
+            await c.ExecuteAsync($"drop role if exists {role}");
+            try { Directory.Delete(dataDir, true); } catch { }
+        }
+    }
+
+    /// <summary>Of runs that claim one folder at once (<see cref="Backups.Claim"/>) one gets it; a folder that holds a whole
+    /// backup is nobody's, and a claim that does not get a folder leaves nothing in it.</summary>
+    [Fact]
+    public void Of_runs_that_claim_one_backup_folder_at_once_one_gets_it()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "raval-claim-" + Guid.NewGuid().ToString("N")[..10]);
+        try
+        {
+            for (var i = 0; i < 40; i++)
+            {
+                var folder = Path.Combine(root, $"raval-backup-{i}");
+                var got = 0;
+                Parallel.For(0, 4, new ParallelOptions { MaxDegreeOfParallelism = 4 }, _ =>
+                {
+                    if (Backups.Claim(folder, "test")) Interlocked.Increment(ref got);
+                });
+                Assert.Equal(1, got);
+                Assert.Equal([Backups.UnfinishedFile], Directory.EnumerateFileSystemEntries(folder).Select(Path.GetFileName));
+                Assert.False(Backups.Claim(folder, "test"));
+                // the run writes its backup and finishes it: a whole backup, which no later run claims nor changes
+                File.WriteAllText(Path.Combine(folder, Backups.ManifestFile), "{}");
+                Backups.Finished(folder);
+                Assert.False(Backups.Claim(folder, "test"));
+                Assert.Equal([Backups.ManifestFile], Directory.EnumerateFileSystemEntries(folder).Select(Path.GetFileName));
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    /// <summary>
     /// The safety backup `raval setup` takes before it migrates keeps the backups' room rule: before, it wrote a whole dump
     /// into the backups folder without a look at the room, nothing watching the disk, and left its folder behind when it
     /// failed. It is now refused before it is written when the estimate says it would leave under 2 GB on the folder's
