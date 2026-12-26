@@ -509,8 +509,9 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
             where id = @rid
             """, new { rid });
 
-        var sent = await app.Database.Db.Scalar<string>($"select {SearchService.ExcerptValues("r.data")}::text from forms.records r where r.id = @rid",
-            new { rid, chars = SearchService.ExcerptChars });
+        var reads = new Jsonb("""{"subject": null, "items": ["name", "note"]}""");
+        var sent = await app.Database.Db.Scalar<string>($"select {SearchService.ExcerptValues("r.data", "@reads")}::text from forms.records r where r.id = @rid",
+            new { rid, reads, chars = SearchService.ExcerptChars });
         Assert.InRange(sent!.Length, SearchService.ExcerptChars / 2, 2 * SearchService.ExcerptChars);
         var items = JsonNode.Parse(sent)!["items"]!.AsArray();
         Assert.Equal("کالای سرخابی نخست", items[0]!["name"]!.GetValue<string>());
@@ -520,14 +521,115 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
             update forms.records set data = jsonb_set(data, '{items}', jsonb_build_array(jsonb_build_object('name', 'کالای سرخابی نخست', 'note', repeat('ح', 1000000))))
             where id = @rid
             """, new { rid });
-        sent = await app.Database.Db.Scalar<string>($"select {SearchService.ExcerptValues("r.data")}::text from forms.records r where r.id = @rid",
-            new { rid, chars = SearchService.ExcerptChars });
+        sent = await app.Database.Db.Scalar<string>($"select {SearchService.ExcerptValues("r.data", "@reads")}::text from forms.records r where r.id = @rid",
+            new { rid, reads, chars = SearchService.ExcerptChars });
         Assert.InRange(sent!.Length, SearchService.ExcerptChars / 2, 2 * SearchService.ExcerptChars);
 
         // the search finds it by its first row, the excerpt from there
         var (text, marked) = ExcerptOf(Hit(await Search(s.Admin, "سرخابی"), "records", rid.ToString())!);
         Assert.StartsWith("اقلام: کالای سرخابی نخست", text);
         Assert.Equal(["سرخابی"], marked);
+    }
+
+    /// <summary>
+    /// A grid is sent to an excerpt as far as the characters of the columns its text reads: not its JSON's keys and
+    /// punctuation, nor a sensitive column, which the excerpt never reads. Before, the cut counted those, and of a grid of
+    /// 2 000 items beside notes of 300 characters only the first 300 or so rows were sent: a word in the thousandth item's
+    /// name found the record and showed no excerpt.
+    /// </summary>
+    [DbFact]
+    public async Task AWordDeepInAGridBesideLongSensitiveNotesHasItsExcerpt()
+    {
+        var s = await Init();
+        var form = await FormsKit.Form(s.Admin, s.Workspace, "xcp_grid_notes", """
+            {"components":[
+              {"type":"text","key":"subject","label":"موضوع","required":true},
+              {"type":"grid","key":"items","label":"اقلام","components":[
+                {"type":"text","key":"name","label":"کالا"},
+                {"type":"textarea","key":"note","label":"یادداشت محرمانه","sensitive":true}
+              ]}
+            ],"settings":{"numbering":{"prefix":"EN-","digits":4},"titleTemplate":"{{subject}}"}}
+            """);
+        var rid = Id(await FormsKit.Create(s.Admin, form, new
+        {
+            subject = "سیاههٔ انبار",
+            items = Enumerable.Range(1, 2000).Select(i => new
+            {
+                name = i == 1000 ? "کالای شنگرفی ویژه" : $"کالای {i}",
+                note = "یادداشت‌پنهان " + new string('ن', 286),
+            }).ToArray(),
+        }));
+
+        var hit = Hit(await Search(s.Admin, "شنگرفی"), "records", rid) ?? throw new Xunit.Sdk.XunitException("not found");
+        var (text, marked) = ExcerptOf(hit);
+        Assert.StartsWith("اقلام: …", text);
+        Assert.Contains("کالای شنگرفی ویژه", text);
+        Assert.Equal(["شنگرفی"], marked);
+        Assert.DoesNotContain("یادداشت‌پنهان", hit.ToJsonString());
+        // what the database sends of the grid: its names, to the thousandth row and past it, and no note
+        var sent = JsonNode.Parse((await app.Database.Db.Scalar<string>(
+            $"select {SearchService.ExcerptValues("r.data", "@reads")}::text from forms.records r where r.id = @rid",
+            new { rid = Guid.Parse(rid), reads = new Jsonb("""{"subject": null, "items": ["name"]}"""), chars = SearchService.ExcerptChars }))!)!;
+        var rows = sent["items"]!.AsArray();
+        Assert.Equal(2000, rows.Count);
+        Assert.All(rows, r => Assert.Equal(["name"], r!.AsObject().Select(p => p.Key)));
+    }
+
+    /// <summary>
+    /// The records found are answered when reading their excerpts' values is what runs out of the group's time: the values
+    /// are read by a statement of their own (in the snapshot of the one that found the records), and only it is cut short.
+    /// Before, they were read in the statement that found the records, which the time limit cancelled whole: records whose
+    /// grids hold thousands of rows were never answered, however often searched again, though finding them takes
+    /// milliseconds.
+    /// </summary>
+    [DbFact]
+    public async Task TheRecordsFoundAreAnsweredWhenReadingTheirExcerptsRunsOutOfTime()
+    {
+        var s = await Init();
+        var form = await FormsKit.Form(s.Admin, s.Workspace, "xcp_slow", """
+            {"components":[
+              {"type":"text","key":"subject","label":"موضوع","required":true},
+              {"type":"textarea","key":"details","label":"شرح"},
+              {"type":"grid","key":"lines","label":"گردش حساب","components":[
+                {"type":"text","key":"a","label":"شرح ردیف"},
+                {"type":"number","key":"b","label":"مبلغ"}
+              ]}
+            ],"settings":{"numbering":{"prefix":"EW-","digits":4},"titleTemplate":"{{subject}}"}}
+            """);
+        var ids = new List<string>();
+        for (var i = 1; i <= SearchService.MaxLimit; i++)
+            ids.Add(Id(await FormsKit.Create(s.Admin, form, new { subject = $"صورت‌حساب {i}", details = $"صورت‌حساب فیروزه‌فام شمارهٔ {i}" })));
+        // statements of account imported into their grids: tens of thousands of short rows each, so an excerpt reads
+        // twenty thousand of them (its 100 000 characters)
+        await app.Database.Db.Exec("""
+            update forms.records set data = jsonb_set(data, '{lines}', (
+              select jsonb_agg(jsonb_build_object('a', 'ر', 'b', i % 10) order by i) from generate_series(1, 25000) i))
+            where form_id = @form
+            """, new { form });
+        var who = As(s.AdminId, "sr_admin", admin: true);
+        async Task<(JsonNode Result, TimeSpan Took)> Run(SearchLimits limits)
+        {
+            using var scope = app.Services.CreateScope();
+            var clock = Stopwatch.StartNew();
+            var result = await ActivatorUtilities.CreateInstance<SearchService>(scope.ServiceProvider, limits)
+                .Search(who, "فیروزه‌فام", SearchService.MaxLimit, CancellationToken.None);
+            return (JsonNode.Parse(result.ToJsonString())!, clock.Elapsed);
+        }
+
+        // with time, every record with its excerpt
+        var (whole, took) = await Run(new SearchLimits(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60)));
+        Assert.Equal(ids.Order(), Ids(whole, "records").Order());
+        Assert.All(ids, id => Assert.StartsWith("شرح: صورت‌حساب فیروزه‌فام", ExcerptOf(Hit(whole, "records", id)!).Text));
+        // a group's time that the records are found within, and their values are not read within (they take most of it)
+        var budget = TimeSpan.FromMilliseconds(400);
+        Assert.True(took > 2 * budget, $"the excerpts' values were read in {took.TotalMilliseconds:0} ms: too fast for this test");
+        var (cut, _) = await Run(new SearchLimits(TimeSpan.FromSeconds(60), budget));
+        var records = Group(cut, "records");
+        Assert.False(records["timedOut"]!.GetValue<bool>(), Groups(cut));
+        Assert.Equal(ids.Order(), Ids(cut, "records").Order());
+        Assert.All(ids, id => Assert.Null(Hit(cut, "records", id)!["excerpt"]));
+        // the connection the cut statement ran on is whole again
+        Assert.Equal(ids.Order(), Ids(await Search(s.Admin, "فیروزه‌فام", SearchService.MaxLimit), "records").Order());
     }
 
     /// <summary>

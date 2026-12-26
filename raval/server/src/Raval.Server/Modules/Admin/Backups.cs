@@ -83,14 +83,21 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         var named = false;
         long size;
         int copied;
+        // the room left on the folder's disk, watched while the run writes: the check before it is an estimate
+        using var watch = Watch(folder, "پشتیبان و رونوشت پیوست‌ها", ct);
         try
         {
             await EnsureRoom(folder, ct);
-            await Dump(partial, ct);
+            // the tables' data as the dump begins, which the next one's room is scaled by (DumpEstimate)
+            var tables = await db.Use(c => Tables(c, ct), ct);
+            await Dump(partial, watch.Token);
+            watch.Check();
             File.Move(partial, path, overwrite: true);
             named = true;
             size = new FileInfo(path).Length;
-            (copied, var bytes, var total) = MirrorBlobs(Path.Combine(folder, "blobs"), ct);
+            (copied, var bytes, var total) = MirrorBlobs(Path.Combine(folder, "blobs"), watch.Token);
+            watch.Check();
+            watch.Dispose();
             var manifest = new JsonObject
             {
                 ["app"] = AppInfo.NameEn, ["version"] = AppInfo.Version, ["database"] = options.Db.Database, ["file"] = name, ["size"] = size,
@@ -101,13 +108,18 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             };
             await File.WriteAllTextAsync(Path.ChangeExtension(path, ".json"), manifest.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), ct);
             await db.Exec("""
-                update core.backups set status = 'ok', finished_at = now(), size_bytes = @size, blobs_copied = @copied, blobs_bytes = @bytes, duration_ms = @ms where id = @id
-                """, new { id, size, copied, bytes, ms = (int)sw.ElapsedMilliseconds }, ct);
+                update core.backups set status = 'ok', finished_at = now(), size_bytes = @size, blobs_copied = @copied, blobs_bytes = @bytes, duration_ms = @ms where id = @id;
+                """ + MeasuredSql, new
+            {
+                id, size, copied, bytes, ms = (int)sw.ElapsedMilliseconds, measure = Uuid7.New(), source = kind, dump = size, tables = tables.Total,
+            }, ct);
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             Discard(partial, named ? path : null);
-            var error = e.Message.Length > 2000 ? e.Message[^2000..] : e.Message;
+            // stopped because the disk filled up meanwhile (RoomWatch): said as such, whatever the cancellation said
+            var reason = watch.RanOut ? watch.Message : e.Message;
+            var error = reason.Length > 2000 ? reason[^2000..] : reason;
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = @error, duration_ms = @ms where id = @id",
                 new { id, error, ms = (int)sw.ElapsedMilliseconds }, CancellationToken.None);
             await audit.Log(UserContext.System(), "backup.failed", "backup", id.ToString(), new { error, kind }, ct: CancellationToken.None);
@@ -186,7 +198,14 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             try { await process.WaitForExitAsync(ct); }
             catch (OperationCanceledException)
             {
-                try { process.Kill(entireProcessTree: true); } catch { }
+                // gone before the run takes its partial dump away: Windows keeps a dying program's files open, and refuses
+                // to delete them meanwhile
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit(TimeSpan.FromSeconds(10));
+                }
+                catch { }
                 throw;
             }
             var err = (await stderr).Trim();
@@ -213,7 +232,7 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
     private async Task EnsureRoom(string folder, CancellationToken ct)
     {
         if (VolumeOf(folder) is not { } volume) return;
-        var dump = await db.Use(c => DumpEstimate(c, exports: false, ct), ct);
+        var dump = await db.Use(c => DumpEstimate(c, ct), ct);
         var needed = dump + Store(Path.Combine(folder, "blobs"), ct).Where(f => f.Lacking).Sum(f => f.Length);
         await Refuse(folder, volume, needed, "پشتیبان و رونوشت پیوست‌ها", ct);
     }
@@ -230,36 +249,79 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
     }
 
     /// <summary>
-    /// The size a dump of the database is taken as: the newest good dump's — with <paramref name="exports"/> also a full
-    /// export's, its attachment files left out —; before there is one (backups switched off, none has succeeded yet, their
-    /// rows gone with a restore) the data of the database's tables without their indexes, more than a compressed dump of it
-    /// takes and never nothing.
+    /// The size the next dump of the database is taken as. The newest dump written — a nightly or manual backup's, a full
+    /// export's, `raval backup`'s or `raval export`'s (<c>core.dump_sizes</c>, migration 0510) — scaled by how much the
+    /// tables' data has grown since it was taken (<see cref="Scaled"/>, never less than it): a size measured in the first
+    /// week of an installation whose nightly backups were then switched off is not the size of a dump two years later.
+    /// Before any (none has succeeded yet, the measures gone with a restore of a database from before them),
+    /// <see cref="FirstDump"/>. An estimate either way: the run watches its disk as it writes (<see cref="RoomWatch"/>).
     /// </summary>
-    internal static async Task<long> DumpEstimate(NpgsqlConnection c, bool exports, CancellationToken ct)
+    internal static async Task<long> DumpEstimate(NpgsqlConnection c, CancellationToken ct)
     {
-        var last = await c.ExecuteScalarAsync<long?>(new CommandDefinition(exports ? """
-            select size from (
-              select size_bytes as size, started_at, id from core.backups
-              where status = 'ok' and kind in ('manual', 'scheduled') and size_bytes is not null
-              union all
-              select greatest(size_bytes - coalesce(blobs_bytes, 0), 0), started_at, id from core.backups
-              where status = 'ok' and kind = 'export' and size_bytes is not null
-            ) x order by started_at desc, id desc limit 1
-            """ : """
-            select size_bytes from core.backups where status = 'ok' and kind in ('manual', 'scheduled') and size_bytes is not null
-            order by started_at desc, id desc limit 1
-            """, cancellationToken: ct));
-        return last ?? await c.ExecuteScalarAsync<long>(new CommandDefinition("""
-            select coalesce(sum(pg_table_size(c.oid)), 0)::bigint from pg_class c join pg_namespace n on n.oid = c.relnamespace
-            where c.relkind in ('r', 'm') and n.nspname <> 'information_schema' and n.nspname not like 'pg\_%'
-            """, cancellationToken: ct));
+        var now = await Tables(c, ct);
+        var last = await c.QueryFirstOrDefaultAsync<(long Dump, long Tables)>(new CommandDefinition(
+            "select dump_bytes, table_bytes from core.dump_sizes order by measured_at desc, id desc limit 1", cancellationToken: ct));
+        return last.Dump > 0 ? Scaled(last.Dump, last.Tables, now.Total) : FirstDump(now);
     }
 
-    /// <summary>What a full export takes on its disk: the package — the dump (<see cref="DumpEstimate"/>, a backup's or an
-    /// export's) and every attachment file the database names — and, while it is written, the dump beside it once more.</summary>
+    /// <summary>A dump of <paramref name="dump"/> bytes taken when the tables held <paramref name="then"/> bytes, as large as
+    /// it would be with <paramref name="now"/>: in proportion, never smaller (nor past what the room's sums can hold).</summary>
+    internal static long Scaled(long dump, long then, long now)
+    {
+        if (then <= 0 || now <= then) return dump;
+        var scaled = Math.Ceiling((decimal)dump * now / then);
+        return scaled >= long.MaxValue / 4 ? long.MaxValue / 4 : (long)scaled;
+    }
+
+    /// <summary>The dump of a database no dump was measured of: a third of the tables' data — pg_dump compresses Raval's rows
+    /// (JSON, Persian text, numbers, hashes) to a fifth or a quarter of the pages they take — and the tables of embeddings
+    /// whole, which hardly compress.</summary>
+    internal static long FirstDump(TableData tables) => tables.Data / 3 + tables.Embeddings;
+
+    /// <summary>The data of the database's tables (their pages without indexes, TOAST included: pg_table_size), apart for the
+    /// tables with embeddings (a vector column).</summary>
+    internal readonly record struct TableData(long Data, long Embeddings)
+    {
+        public long Total => Data + Embeddings;
+    }
+
+    /// <inheritdoc cref="TableData"/>
+    internal static async Task<TableData> Tables(NpgsqlConnection c, CancellationToken ct)
+    {
+        var (data, embeddings) = await c.QuerySingleAsync<(long, long)>(new CommandDefinition("""
+            select coalesce(sum(s.bytes) filter (where not s.embeddings), 0)::bigint, coalesce(sum(s.bytes) filter (where s.embeddings), 0)::bigint
+            from (
+              select pg_table_size(c.oid) as bytes,
+                     exists (select 1 from pg_attribute a join pg_type t on t.oid = a.atttypid
+                             where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped and t.typname in ('vector', 'halfvec', 'sparsevec')) as embeddings
+              from pg_class c join pg_namespace n on n.oid = c.relnamespace
+              where c.relkind in ('r', 'm') and n.nspname <> 'information_schema' and n.nspname not like 'pg\_%'
+            ) s
+            """, cancellationToken: ct));
+        return new(data, embeddings);
+    }
+
+    /// <summary>
+    /// Records a dump written (<c>@measure</c> a new id, <c>@source</c> what wrote it, <c>@dump</c> its bytes, <c>@tables</c>
+    /// the tables' data as it began: <see cref="Tables"/>), keeping the newest ten: what <see cref="DumpEstimate"/> scales.
+    /// </summary>
+    internal const string MeasuredSql = """
+        insert into core.dump_sizes (id, source, dump_bytes, table_bytes) values (@measure, @source, @dump, @tables);
+        delete from core.dump_sizes where id not in (select id from core.dump_sizes order by measured_at desc, id desc limit 10);
+        """;
+
+    /// <summary>The watch of the room a run leaves on the disk of <paramref name="folder"/> while it writes
+    /// (<see cref="RoomWatch"/>, measured as <see cref="VolumeOf"/>), and what the run fails with when it runs out.</summary>
+    internal RoomWatch Watch(string folder, string what, CancellationToken ct) => new(folder, VolumeOf,
+        $"فضای آزاد دیسک پوشهٔ پشتیبان ({folder}) هنگام نوشتن {what} به کمتر از {PersianText.ToPersianDigits((MinFreeLeft >> 30).ToString(System.Globalization.CultureInfo.InvariantCulture))} گیگابایت رسید؛ "
+        + "روال آن را متوقف کرد و آنچه نوشته بود پاک کرد. پوشهٔ paths.backups در raval.json را روی دیسکی با فضای کافی بگذارید و سرویس را دوباره راه‌اندازی کنید، "
+        + "یا روی این دیسک جا باز کنید.", ct);
+
+    /// <summary>What a full export takes on its disk: the package — the dump (<see cref="DumpEstimate"/>) and every attachment
+    /// file the database names — and, while it is written, the dump beside it once more.</summary>
     internal static async Task<long> ExportNeeds(NpgsqlConnection c, CancellationToken ct)
     {
-        var dump = await DumpEstimate(c, exports: true, ct);
+        var dump = await DumpEstimate(c, ct);
         var blobs = await c.ExecuteScalarAsync<long>(new CommandDefinition("""
             select coalesce(sum(size), 0)::bigint from (select max(size) as size from core.blobs where storage_path is not null group by storage_path) x
             """, cancellationToken: ct));
@@ -342,14 +404,15 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
 
     /// <summary>Removes dumps and full exports (<see cref="ExportService"/>) older than KeepDays; the newest successful dump
     /// and the newest export always stay (each kind its own: an export never pushes out the last dump, nor a dump the
-    /// last export) — the newest other than <paramref name="current"/>, the run that prunes: until another run succeeds,
-    /// the last earlier good one stays beside the one just written. Then the partial files crashes left go
-    /// (<see cref="SweepStrays"/>).</summary>
+    /// last export). Of dumps, the newest other than <paramref name="current"/>, the backup that prunes: until another
+    /// backup succeeds, the last earlier good dump stays beside the one just written. Not of exports: a package holds the
+    /// whole database and every attachment, so an export past its days goes once a newer one is made — two of them would
+    /// leave the next export no room. Then the partial files crashes left go (<see cref="SweepStrays"/>).</summary>
     internal async Task<int> Prune(BackupSettings s, string folder, CancellationToken ct, Guid? current = null)
     {
         if (s.KeepDays <= 0) return 0;
         var newest = (await db.Query<Guid>("""
-            select distinct on (kind = 'export') id from core.backups where status = 'ok' and id is distinct from @current
+            select distinct on (kind = 'export') id from core.backups where status = 'ok' and (kind = 'export' or id is distinct from @current)
             order by kind = 'export', started_at desc, id desc
             """, new { current }, ct)).ToArray();
         var old = (await db.Query<(Guid Id, string? FileName)>("""
@@ -374,21 +437,22 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
     }
 
     /// <summary>
-    /// What a crash left a day ago or more, of what this server writes in its backups folder: partial dumps and exports and
-    /// an export's dump written beside its package (in the folder itself), and partial copies of the mirror's files
-    /// (<c>blobs/**</c>). Nothing else is looked through — not a <c>raval backup</c> folder an administrator keeps there
-    /// (locked to administrators), the upgrades' or the audit archive's folders, nor a link or junction to elsewhere — and a
-    /// folder that cannot be read is passed over: the sweep never throws.
+    /// What a crash left a day ago or more, of what this server writes in its backups folder: in the folder itself the
+    /// partial dumps and exports and an export's dump written beside its package, by the names it writes them under
+    /// (<see cref="Stray"/>), and partial copies of the mirror's files (<c>blobs/**</c>, the mirror being the server's
+    /// alone). Nothing else is touched — not another program's or an administrator's <c>*.partial</c> in the folder (a
+    /// disk's root or a share other systems write to), not a <c>raval backup</c> folder an administrator keeps there
+    /// (locked to administrators), the upgrades' or the audit archive's folders, nor a link or junction to elsewhere — and
+    /// a folder that cannot be read is passed over: the sweep never throws.
     /// </summary>
     private void SweepStrays(string folder)
     {
         var cutoff = DateTime.UtcNow.AddDays(-1);
-        Sweep(folder, "*.partial", recurse: false);
-        Sweep(folder, ".raval-export-*.ravbak.*.dump", recurse: false);
+        Sweep(folder, "*", recurse: false, Stray);
         var mirror = Path.Combine(folder, "blobs");
-        if (Directory.Exists(mirror)) Sweep(mirror, "*.partial", recurse: true);
+        if (Directory.Exists(mirror)) Sweep(mirror, "*.partial", recurse: true, _ => true);
 
-        void Sweep(string root, string pattern, bool recurse)
+        void Sweep(string root, string pattern, bool recurse, Func<string, bool> ours)
         {
             // links and junctions are not followed (they lead out of the folder), and a folder the service may not list
             // is skipped instead of ending the sweep
@@ -396,12 +460,22 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             try
             {
                 foreach (var stray in Directory.EnumerateFiles(root, pattern, options))
-                    try { if (File.GetLastWriteTimeUtc(stray) < cutoff) File.Delete(stray); }
+                    try { if (ours(Path.GetFileName(stray)) && File.GetLastWriteTimeUtc(stray) < cutoff) File.Delete(stray); }
                     catch (Exception e) { log.LogDebug(e, "could not remove the partial file {File}", stray); }
             }
             catch (Exception e) { log.LogWarning(e, "could not look through {Folder} for partial files", root); }
         }
     }
+
+    /// <summary>A name the server writes a file under in its backups folder until the file is whole: a dump's
+    /// (<c>raval-&lt;date&gt;-&lt;time&gt;.dump.partial</c>), an export's package
+    /// (<c>raval-export-&lt;date&gt;-&lt;time&gt;.ravbak.partial</c>) and the dump written beside it
+    /// (<c>.raval-export-&lt;date&gt;-&lt;time&gt;.ravbak.&lt;32 hex digits&gt;.dump</c>, <see cref="BackupPackage.Write"/>).</summary>
+    internal static bool Stray(string name) => StrayName().IsMatch(name);
+
+    [System.Text.RegularExpressions.GeneratedRegex(
+        @"\A(?:raval-[0-9]{8}-[0-9]{6}\.dump\.partial|raval-export-[0-9]{8}-[0-9]{6}\.ravbak\.partial|\.raval-export-[0-9]{8}-[0-9]{6}\.ravbak\.[0-9a-f]{32}\.dump)\z")]
+    private static partial System.Text.RegularExpressions.Regex StrayName();
 
     private async Task Alert(string error, CancellationToken ct)
     {

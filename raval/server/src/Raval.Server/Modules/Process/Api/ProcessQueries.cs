@@ -522,7 +522,7 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         const string AboutMe = """
             exists(select 1 from bpm.tasks st join bpm.instances sx on sx.id = st.instance_id
                    where (sx.root_instance_id = coalesce(i.root_instance_id, i.id) or sx.id = coalesce(i.root_instance_id, i.id))
-                     and st.status in ('open', 'waiting') and @subjectMe = any(st.subjects))
+                     and st.status in ('open', 'waiting') and st.subjects @> array[@subjectMe]::uuid[])
             """;
         var about = who.IsSystem ? "false" : AboutMe;
         args.Add("size", page.SafeSize);

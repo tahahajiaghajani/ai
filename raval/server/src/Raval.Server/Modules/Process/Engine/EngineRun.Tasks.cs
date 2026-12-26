@@ -319,6 +319,7 @@ public sealed partial class EngineRun
             await AffectHolders(r);
             await ProcessEngine.CancelJobs(Tx, $"bpm:sla:{r.Id}:%", Ct);
         }
+        await EndStepIncidents(t.InstanceId, rows);
         if (rows.Count > 0)
             foreach (var info in await C.QueryAsync<(Guid Id, Guid? AssigneeId)>(Tx.Cmd("""
                 update bpm.tasks set status = 'cancelled', completed_at = @now, updated_at = now() where parent_task_id = any(@ids) and status in ('open', 'waiting') returning id, assignee_id
@@ -337,6 +338,7 @@ public sealed partial class EngineRun
             where id = @id
             """, new { id = task.Id, now = Now, actor, behalf = onBehalfOf, outcome, comment, data = new Jsonb(data), recordId }, Ct));
         await ProcessEngine.CancelJobs(Tx, $"bpm:sla:{task.Id}:%", Ct);
+        await EndStepIncidents(inst.Row.Id, [task]);
         if (task.Kind is not ("info" or "rework"))
         {
             Merge(inst, data);
@@ -505,6 +507,7 @@ public sealed partial class EngineRun
             where id = @id
             """, new { id = task.Id, now = Now, actor, reason, to }, Ct));
         await ProcessEngine.CancelJobs(Tx, $"bpm:sla:{task.Id}:%", Ct);
+        await EndStepIncidents(inst.Row.Id, [task]);
         await C.ExecuteAsync(Tx.Cmd("update bpm.tasks set status = 'cancelled', completed_at = @now where parent_task_id = @id and status in ('open', 'waiting')", new { id = task.Id, now = Now }, Ct));
         await AddComment(inst.Row.Id, task.Id, actor, "برگشت: " + reason);
         var data = target ?? [];

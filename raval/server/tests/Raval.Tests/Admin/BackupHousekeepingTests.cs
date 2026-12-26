@@ -83,9 +83,11 @@ public class BackupHousekeepingTests(TestApp app) : IClassFixture<TestApp>
 
     /// <summary>
     /// The sweep takes the partial files this server writes and a crash left a day ago or more — a dump's or an export's in
-    /// the folder itself, an export's dump beside its package, a mirror copy's anywhere in blobs/ — and nothing else: not the
-    /// files of a `raval backup` or an upgrade's folder, nor what a link or junction in the folder leads to (another disk, a
-    /// share, another tool's unfinished transfers), nor a partial file younger than a day.
+    /// the folder itself, an export's dump beside its package, by the names the server writes them under, and a mirror
+    /// copy's anywhere in blobs/ — and nothing else: not another program's or an administrator's <c>*.partial</c> in the
+    /// folder (it may be a disk's root or a share other systems write their backups to), not the files of a `raval backup`
+    /// or an upgrade's folder, nor what a link or junction in the folder leads to (another disk, a share, another tool's
+    /// unfinished transfers), nor a partial file of the server's younger than a day.
     /// </summary>
     [DbFact]
     public async Task The_sweep_takes_only_the_partial_files_the_server_writes_in_its_folder()
@@ -110,18 +112,23 @@ public class BackupHousekeepingTests(TestApp app) : IClassFixture<TestApp>
         }
         var gone = new[]
         {
-            Old(Path.Combine(folder, $"raval-14050101-020000-{stamp}.dump.partial")),
-            Old(Path.Combine(folder, $"raval-export-14050101-020000-{stamp}.ravbak.partial")),
-            Old(Path.Combine(folder, $".raval-export-14050101-020000.ravbak.{stamp}.dump")),
+            Old(Path.Combine(folder, "raval-14050101-020000.dump.partial")),
+            Old(Path.Combine(folder, "raval-export-14050101-020000.ravbak.partial")),
+            Old(Path.Combine(folder, $".raval-export-14050101-020000.ravbak.{Guid.NewGuid():N}.dump")),
             Old(Path.Combine(folder, "blobs", $"s{stamp}", "ab", $"{stamp}.partial")),
         };
         var kept = new[]
         {
+            // an administrator's copy and other tools' unfinished transfers in the folder itself
+            Old(Path.Combine(folder, $"quarterly-copy-for-audit-{stamp}.zip.partial")),
+            Old(Path.Combine(folder, $"core-banking-{stamp}.bak.{stamp}.partial")),
+            Old(Path.Combine(folder, $"raval-14050101-020000-{stamp}.dump.partial")),
+            Old(Path.Combine(folder, $".raval-export-14050101-020000.ravbak.{stamp}.dump")),
             Old(Path.Combine(folder, $"raval-backup-before-change-{stamp}", "database.dump.partial")),
             Old(Path.Combine(folder, $"pre-upgrade-{stamp}", "raval.dump.partial")),
             Old(Path.Combine(elsewhere, "transfer.partial")),
         };
-        var fresh = Path.Combine(folder, $"fresh-{stamp}.partial");
+        var fresh = Path.Combine(folder, "raval-14050102-030000.dump.partial");
         File.WriteAllText(fresh, "partial");
         try
         {
@@ -137,7 +144,62 @@ public class BackupHousekeepingTests(TestApp app) : IClassFixture<TestApp>
             foreach (var dir in new[] { $"raval-backup-before-change-{stamp}", $"pre-upgrade-{stamp}", Path.Combine("blobs", $"s{stamp}") })
                 if (Directory.Exists(Path.Combine(folder, dir))) Directory.Delete(Path.Combine(folder, dir), true);
             Directory.Delete(elsewhere, true);
-            foreach (var f in gone.Append(fresh)) if (File.Exists(f)) File.Delete(f);
+            foreach (var f in gone.Concat(kept).Append(fresh)) if (File.Exists(f)) File.Delete(f);
+        }
+    }
+
+    /// <summary>
+    /// A package holds the whole database and every attachment: the export made keeps no earlier one beside it past its
+    /// days — before, the previous export stayed however old, two full packages on the backups disk until the next export,
+    /// whose room rule then found no room beside both, month after month. A backup still keeps the last earlier good dump
+    /// beside its own (a dump is small next to a package).
+    /// </summary>
+    [DbFact]
+    public async Task An_export_past_its_days_goes_once_a_newer_one_is_made_and_a_backup_keeps_the_last_earlier_dump()
+    {
+        var ct = CancellationToken.None;
+        var db = app.Database.Db;
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var folder = backups.Folder();
+        Directory.CreateDirectory(folder);
+        var s = new BackupSettings { Enabled = false, KeepDays = 14 };
+        await db.Exec("update core.backups set status = 'deleted' where status = 'ok'");
+        async Task<(Guid Id, string File)> Made(string kind, string name, int daysAgo)
+        {
+            var id = Uuid7.New();
+            var file = Path.Combine(folder, name);
+            File.WriteAllText(file, kind);
+            await db.Exec("""
+                insert into core.backups (id, kind, status, file_name, started_at, finished_at, size_bytes)
+                values (@id, @kind, 'ok', @name, now() - make_interval(days => @daysAgo), now() - make_interval(days => @daysAgo), 6)
+                """, new { id, kind, name, daysAgo });
+            return (id, file);
+        }
+        var lastMonth = await Made("export", "raval-export-14040801-020000.ravbak", 30);
+        var thisMonth = await Made("export", "raval-export-14040901-020000.ravbak", 0);
+        try
+        {
+            // the new export's housekeeping: last month's package goes
+            await backups.Housekeep(s, folder, thisMonth.Id, ct);
+            Assert.Equal("deleted", await Status(lastMonth.Id));
+            Assert.False(File.Exists(lastMonth.File));
+            Assert.Equal("ok", await Status(thisMonth.Id));
+            Assert.True(File.Exists(thisMonth.File));
+
+            // a backup's housekeeping keeps the last earlier good dump beside its own, however old
+            var earlier = await Made("scheduled", "raval-14040801-020000.dump", 30);
+            var tonight = await Made("scheduled", "raval-14040901-020000.dump", 0);
+            await backups.Housekeep(s, folder, tonight.Id, ct);
+            Assert.Equal("ok", await Status(earlier.Id));
+            Assert.True(File.Exists(earlier.File));
+            // and the newest export with it
+            Assert.Equal("ok", await Status(thisMonth.Id));
+            foreach (var f in new[] { earlier.File, tonight.File }) File.Delete(f);
+        }
+        finally
+        {
+            foreach (var f in new[] { lastMonth.File, thisMonth.File }) if (File.Exists(f)) File.Delete(f);
+            await db.Exec("update core.backups set status = 'deleted' where status = 'ok' and size_bytes = 6");
         }
     }
 

@@ -266,12 +266,14 @@ public sealed class RecordSecurity(Db db, AccessService access, IEnumerable<Rava
     /// EditItems on it through the same predicate as every list and, for a record of a process case, ManageLists as well —
     /// such a record is edited from the kartable — and no open step of its case about them (<see cref="AboutThem"/>). What
     /// the record page grants its editors (attaching as one, removing files others attached) follows it, never EditItems alone.
+    /// <paramref name="about"/>: <see cref="AboutThem"/> when the caller has asked it already (the record page).
     /// </summary>
-    public async Task<bool> CanEdit(UserContext who, FormRow form, ParsedSchema schema, RecordRow row, NpgsqlTransaction? tx = null, CancellationToken ct = default)
+    public async Task<bool> CanEdit(UserContext who, FormRow form, ParsedSchema schema, RecordRow row, NpgsqlTransaction? tx = null, CancellationToken ct = default,
+        bool? about = null)
     {
         if (row.DeletedAt is not null || !await Can(who, form, schema, row.Id, Perm.EditItems, tx, ct)) return false;
         if (row.ProcessInstanceId is null || who.IsSystem) return true;
-        return (await RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ManageLists) && !await AboutThem(who, row, ct);
+        return (await RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ManageLists) && !(about ?? await AboutThem(who, row, ct));
     }
 
     /// <summary>

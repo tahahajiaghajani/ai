@@ -85,7 +85,10 @@ module's public `ProcessEngine.Start(who, process, StartInput)` and the connecto
 - **Rule** (`auto.rules`): workspace, optional form, name, enabled, `trigger`, `condition` (Condition JSON or RQL
   text), `actions` (ordered), `runAs` (`owner` = the rule's author, permission-checked when saved and at every run;
   `system` only for system administrators), rate limit, securable (inherits the workspace's ACL; managing rules
-  needs `ManageLists` on the workspace or form, reading the run log `ViewItems`).
+  needs `ManageLists` on the workspace or form, reading the run log `ViewItems`). Either way the rule is its
+  author's: while an open step of a case is about them (MODULES.md §2, `step_subject`) it changes the case's record
+  — its fields, its status, its owner — no more than they do by hand; the action fails with why, even run as the
+  system.
 - **Triggers:** `record.created`, `record.updated` (optional: only when one of `fields` changed; `changed(field)`
   and `previous.field` available to conditions and templates), `record.status` (from → to), `record.commented`,
   `schedule` (daily/weekly at a Tehran time, over the records matching the condition — e.g. due date passed),
@@ -143,6 +146,9 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
     only people newly named are notified. What the comment named before stays named as it was written and is not
     checked again: a group or unit by the name it had then (`forms.comment_group_mentions.name`), though renamed or
     removed since, a person whose account was disabled since; naming them anew (in another comment) is checked as usual.
+  - *Deleting* (with the files the comment carries): its author, or someone with ManageLists on the record — on the
+    record of a process case never the person an open step of it is about, while it is open (`step_subject`,
+    MODULES.md §2: its managers moderate it); their own comments stay theirs to delete.
   - *Markdown subset* (web `collab/markdown.ts` → `Markdown.tsx`, rendered as React elements, never as HTML): bold,
     italics, inline and fenced code, lists, links to http/https only (new tab, `noopener noreferrer`). Notifications
     and e-mails carry the text without the marks (`Collaboration.Plain`).
@@ -180,7 +186,10 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
     `record.comment_deleted`) and told to watchers in the digest («پیوست تازه»/«پیوستی برداشته شد», the comment line
     with «(n پیوست)»); automation rules do not react to them (no create/update/status event, and a dry run skips them).
 - **Links** (`forms.record_links`): relates to / blocks / is blocked by / duplicates / parent–child between records
-  of any forms; the other end is shown only when readable (otherwise «رکورد محرمانه» without title or number).
+  of any forms; the other end is shown only when readable (otherwise «رکورد محرمانه» without title or number). A link
+  is added or taken away by whoever may edit the record as its page allows (`RecordSecurity.CanEdit`, the links tab's
+  `canEdit`: on a process case's record ManageLists as well, and never the person an open step of the case is about —
+  `step_subject`, MODULES.md §2) and read the other end.
 - **Activity stream** on the record page: history, comments, links, automation runs and process steps of the
   record's case, merged by time, filterable.
 - **Acceptance:** a watcher gets one notification for three quick edits; a mention of an outsider is refused; a link to
@@ -225,14 +234,19 @@ Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyW
     excerpted: a record's values its search text holds (`ValueText.SearchParts`: never a sensitive value, masked or not,
     a field hidden from anyone or a comment), by its version and the form's current version as it is now; a document's
     texts of the version they read (the summary only when it is of that version, the passage of that version the
-    search ranks first, tags, metadata, the file name). A record's values are read in the statement that finds it, of
-    the very row it found and admitted (one snapshot: a change committed since, a record moved where the person may not
-    read it, never shows in its excerpt). What an excerpt reads is bounded: a record's values are read only for the
-    records shown, each value sent only as far as its first 100 000 characters (`forms.excerpt_cut`, migration 0194:
-    a text cut there, a grid or another list only its first rows or members, a long text in a row cut too), the first
-    100 000 of each value read (a grid's text made only so far) and none past that many in all
-    (`SearchService.ExcerptChars`, as the search text ends after a whole field); no text is read after one holding every
-    word of the search, and once the group's time limit passes the records found come without their excerpts.
+    search ranks first, tags, metadata, the file name). A record's values are read in the snapshot of the statement
+    that finds it (one REPEATABLE READ transaction), of the very row it found and admitted (a change committed since, a
+    record moved where the person may not read it, never shows in its excerpt), by a statement of their own: once the
+    group's time limit passes, while they are read too, the records found come without their excerpts — never dropped
+    for them. What an excerpt reads is bounded: a record's values are read only for the records shown whose title and
+    number do not hold every word of the search, only the fields its search text holds (`SearchService.Reads`), each
+    sent only as far as its first 100 000 characters of what the excerpt reads — a grid with only the columns its text
+    holds, as many rows as hold that many characters of their values, a space after each (`forms.excerpt_grid`,
+    migration 0195: not its JSON's keys and punctuation, nor a sensitive column; never more than four times that of
+    JSON), another value depth first (`forms.excerpt_cut`, migration 0194: a text cut there, a list only its first
+    members, a long text in it cut too) —, the first 100 000 of each value read (a grid's text made only so far) and none
+    past that many in all (`SearchService.ExcerptChars`, as the search text ends after a whole field); no text is read
+    after one holding every word of the search.
 - **Bounded:** the statements do not grow with the number of forms — the forms' schemas, the unique ACLs of their
   records and, right after a permission change, their securables and ACLs are read at once (`FormSchemas`,
   `AccessService.Warm`) — and each of the records, cases and documents groups runs within what is left of 4 s, at most

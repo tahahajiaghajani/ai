@@ -6,6 +6,7 @@ using Raval.Core.Access;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Jobs;
 using Raval.Core.Persian;
@@ -830,8 +831,9 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
     {
         var (row, _, _) = await records.Readable(who, form, recordId, includeDeleted: true, ct);
         var current = (await forms.Current(form, ct)).Parsed;
-        // a record of an archived workspace keeps its links as they are until the workspace is restored
-        var canEdit = form.WorkspaceArchivedAt is null && row.DeletedAt is null && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct);
+        // a record of an archived workspace keeps its links as they are until the workspace is restored; they change as the
+        // record page's edit (DemandEdit)
+        var canEdit = form.WorkspaceArchivedAt is null && await security.CanEdit(who, form, current, row, ct: ct);
         var links = (await db.Query<LinkRow>("""
             select l.id, l.from_id, l.to_id, l.kind, l.created_at, cu.display_name as created_by_name, l.removed_at, ru.display_name as removed_by_name
             from forms.record_links l
@@ -872,10 +874,17 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
         return new JsonObject { ["canEdit"] = canEdit, ["items"] = items };
     }
 
-    private async Task DemandEdit(UserContext who, FormRow form, Guid recordId, string message, CancellationToken ct)
+    /// <summary>
+    /// A record's links change as the record page's edit (<see cref="RecordSecurity.CanEdit"/>): EditItems on it, and on a
+    /// process case's record ManageLists as well — never by the person an open step of the case is about, who is told why
+    /// (StepSubject: its managers link it).
+    /// </summary>
+    private async Task DemandEdit(UserContext who, FormRow form, RecordRow row, string message, CancellationToken ct)
     {
         var current = (await forms.Current(form, ct)).Parsed;
-        if (!await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct)) throw ApiException.Forbidden(message);
+        if (await security.CanEdit(who, form, current, row, ct: ct)) return;
+        if (await security.Can(who, form, current, row.Id, Perm.EditItems, ct: ct) && await security.AboutThem(who, row, ct)) throw StepSubject.Refusal();
+        throw ApiException.Forbidden(message);
     }
 
     /// <summary>Serialises link changes touching these records (duplicate and single-parent checks).</summary>
@@ -885,13 +894,13 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
             await tx.Connection!.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtextextended(@k, 0))", new { k = "forms.links:" + id }, ct));
     }
 
-    /// <summary>Links the record to another one: edit permission here, read permission there (a record the person cannot
-    /// read is «not found», exactly like one that does not exist).</summary>
+    /// <summary>Links the record to another one: editing it here (<see cref="DemandEdit"/>), read permission there (a record
+    /// the person cannot read is «not found», exactly like one that does not exist).</summary>
     public async Task<Guid> AddLink(UserContext who, FormRow form, Guid recordId, LinkInput input, CancellationToken ct)
     {
         who.Require();
         var (row, _, _) = await records.Readable(who, form, recordId, ct: ct);
-        await DemandEdit(who, form, recordId, "برای پیوند دادن این رکورد اجازهٔ ویرایش آن لازم است.", ct);
+        await DemandEdit(who, form, row, "برای پیوند دادن این رکورد اجازهٔ ویرایش آن لازم است.", ct);
         if (Stored(input.Kind, recordId, input.TargetId) is not { } link) throw Invalid("kind", "نوع پیوند درست نیست.");
         if (input.TargetId == recordId) throw Invalid("targetId", "رکورد را نمی‌توان به خودش پیوند داد.");
         var target = await db.One<(Guid FormId, DateTime? DeletedAt)>("select form_id, deleted_at from forms.records where id = @id", new { id = input.TargetId }, ct);
@@ -927,12 +936,12 @@ public sealed partial class Collaboration(Db db, FormStore forms, RecordSecurity
         return id;
     }
 
-    /// <summary>Takes a link of the record away (edit permission on the record; the link is kept as removed for the stream).</summary>
+    /// <summary>Takes a link of the record away (editing the record, <see cref="DemandEdit"/>; the link is kept as removed for the stream).</summary>
     public async Task RemoveLink(UserContext who, FormRow form, Guid recordId, Guid linkId, CancellationToken ct)
     {
         who.Require();
         var (row, _, _) = await records.Readable(who, form, recordId, ct: ct);
-        await DemandEdit(who, form, recordId, "برای برداشتن پیوند اجازهٔ ویرایش این رکورد لازم است.", ct);
+        await DemandEdit(who, form, row, "برای برداشتن پیوند اجازهٔ ویرایش این رکورد لازم است.", ct);
         await forms.RequireWritable(form);
         await db.Tx(async (c, tx) =>
         {

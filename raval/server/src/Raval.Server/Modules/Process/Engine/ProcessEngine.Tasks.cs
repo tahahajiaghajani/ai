@@ -89,17 +89,30 @@ public sealed partial class ProcessEngine
 
     /// <inheritdoc cref="AboutThem(UserContext, InstanceRow, CancellationToken)"/>
     internal static async Task<bool> AboutThem(Db db, UserContext who, InstanceRow i, CancellationToken ct) =>
-        !who.IsSystem && who.User is { } u && await db.Scalar<bool>("""
-            select exists(select 1 from bpm.tasks t join bpm.instances x on x.id = t.instance_id
-                          where (x.root_instance_id = @root or x.id = @root) and t.status in ('open', 'waiting') and @me = any(t.subjects))
-            """, new { root = i.RootInstanceId ?? i.Id, me = u.Id }, ct);
+        !who.IsSystem && who.User is { } u && await db.Scalar<bool>(AboutCaseSql, new { root = i.RootInstanceId ?? i.Id, me = u.Id }, ct);
 
-    /// <summary>The roots of the call trees in which an open step is about <c>@me</c> (read from the open steps, of which there
-    /// are far fewer than cases).</summary>
-    internal const string RootsAboutMe = """
+    /// <summary>Whether an open step of the call tree rooted at <c>@root</c> is about <c>@me</c> (<see cref="AboutMe"/>).</summary>
+    internal const string AboutCaseSql = $"""
+        select exists(select 1 from bpm.tasks t join bpm.instances x on x.id = t.instance_id
+                      where (x.root_instance_id = @root or x.id = @root) and {AboutMe})
+        """;
+
+    /// <summary>An open step <c>t</c> is about <c>@me</c>: written so the open steps' index of subjects answers it
+    /// (<c>tasks_subjects_idx</c>, migration 0254) — <c>@me = any(t.subjects)</c> no index answers.</summary>
+    internal const string AboutMe = "t.status in ('open', 'waiting') and t.subjects @> array[@me]::uuid[]";
+
+    /// <summary>The roots of the call trees in which an open step is about <c>@me</c> (read from that person's open steps
+    /// through the index of subjects).</summary>
+    internal const string RootsAboutMe = $"""
         select distinct coalesce(x.root_instance_id, x.id) as root
         from bpm.tasks t join bpm.instances x on x.id = t.instance_id
-        where t.status in ('open', 'waiting') and @me = any(t.subjects)
+        where {AboutMe}
+        """;
+
+    /// <summary>The cases among <c>@ids</c> an open step of which — or of a case of their call tree — is about <c>@me</c>.</summary>
+    internal const string AboutCasesSql = $"""
+        with roots as materialized ({RootsAboutMe})
+        select i.id from bpm.instances i join roots r on r.root = coalesce(i.root_instance_id, i.id) where i.id = any(@ids)
         """;
 
     /// <summary>The cases among <paramref name="instances"/> an open step of which — or of a case of its call tree — is about the
@@ -107,10 +120,7 @@ public sealed partial class ProcessEngine
     internal static async Task<IReadOnlySet<Guid>> AboutThem(Db db, UserContext who, IReadOnlyCollection<Guid> instances, CancellationToken ct)
     {
         if (who.IsSystem || who.User is not { } u || instances.Count == 0) return new HashSet<Guid>();
-        return (await db.Query<Guid>($"""
-            with roots as materialized ({RootsAboutMe})
-            select i.id from bpm.instances i join roots r on r.root = coalesce(i.root_instance_id, i.id) where i.id = any(@ids)
-            """, new { me = u.Id, ids = instances.Distinct().ToArray() }, ct)).ToHashSet();
+        return (await db.Query<Guid>(AboutCasesSql, new { me = u.Id, ids = instances.Distinct().ToArray() }, ct)).ToHashSet();
     }
 
     /// <summary>ManageInstances on the case, refused (<see cref="SubjectRefused"/>) to a person an open step of it is about

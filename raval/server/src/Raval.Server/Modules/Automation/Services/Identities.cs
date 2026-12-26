@@ -17,7 +17,8 @@ public sealed record RunIdentity(UserContext? Who, string? SkipCode, string? Err
 /// Run-as identities. «owner» is the rule's author (the person who last saved it) acting with their own permissions —
 /// the same UserContext the scheduled reports build for a person outside a request; it must still be active and still
 /// manage the rule. «system» (no permission checks) is only for an author who is still a system administrator, and
-/// never while separation of duties keeps administrators away from business data.
+/// never while separation of duties keeps administrators away from business data; it still changes no record of a case
+/// an open step of which is about its author (RuleRunner, StepSubject).
 /// </summary>
 public sealed class Identities(Db db, AccessService access, SettingsService settings)
 {

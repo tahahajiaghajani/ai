@@ -1,5 +1,6 @@
 using Npgsql;
 using Raval.Core.Data;
+using Raval.Core.Hosting;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Security;
@@ -19,7 +20,8 @@ internal static class ExportCommand
           FILE.ravbak --key-file` (or «بازگردانی از فایل» on the Operations page, with the key's escrow) reads its
           stored secrets. Like the Operations page's «خروجی کامل», it writes nothing when it would leave under 2 GB free
           on its folder's disk (the database twice — in the package and beside it while it is written — and every
-          attachment file), unless --force.
+          attachment file), and stops, removing what it wrote, if the disk falls under 2 GB while it writes, unless
+          --force. The size of its dump is recorded for the next backup's or export's estimate.
         """;
 
     public static async Task<int> Run(string[] args)
@@ -34,16 +36,28 @@ internal static class ExportCommand
         if (!outFile.EndsWith(BackupPackage.Extension, StringComparison.OrdinalIgnoreCase)) outFile += BackupPackage.Extension;
         if (File.Exists(outFile)) { Console.Error.WriteLine($"error: {outFile} exists"); return 2; }
         using var log = Backups.OpenLog(dataDir, "export", $"raval export {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}");
+        RoomWatch? watch = null;
         try
         {
             log.Step($"export into {outFile}");
-            Directory.CreateDirectory(Path.GetDirectoryName(outFile)!);
-            if (!Cli.Flag(args, "--force") && await Room(o, Path.GetDirectoryName(outFile)!, log) is { } refused)
+            var folder = Path.GetDirectoryName(outFile)!;
+            Directory.CreateDirectory(folder);
+            var force = Cli.Flag(args, "--force");
+            if (!force && await Room(o, folder, log) is { } refused)
             {
                 log.Error(refused);
                 return 2;
             }
-            var m = await BackupPackage.Write(o, o.Db.Database, o.BlobsDir, outFile, ExportService.Kind, CancellationToken.None);
+            var tables = await Backups.Tables(o, log);
+            // the room left is watched while the package is written, as the Operations page's export does (unless --force)
+            if (!force)
+                watch = new RoomWatch(folder, Measure,
+                    $"the free room on the disk of {folder} fell under {BackupService.MinFreeLeft >> 30} GB while the package was written: the export was stopped and " +
+                    "what it wrote removed. Give --out on a disk with room, free some room, or give --force to write it anyway.", CancellationToken.None);
+            var m = await BackupPackage.Write(o, o.Db.Database, o.BlobsDir, outFile, ExportService.Kind, watch?.Token ?? CancellationToken.None);
+            watch?.Check();
+            watch?.Dispose();
+            await Backups.Measured(o, "raval export", m.Dump.Bytes, tables, log);
             var size = new FileInfo(outFile).Length;
             log.Info($"{m.Counts.Users} people, {m.Counts.Forms} forms, {m.Counts.Processes} processes, {m.Counts.Records} records, " +
                      $"{m.Counts.Documents} documents; {m.Blobs.Count} attachment files ({ModelFiles.FormatSize(m.Blobs.Bytes)})" +
@@ -57,10 +71,21 @@ internal static class ExportCommand
         }
         catch (Exception e)
         {
-            log.Error("EXPORT FAILED: " + (e is SetupException or InvalidOperationException ? e.Message : e.ToString()));
+            log.Error("EXPORT FAILED: " + (watch?.RanOut == true ? watch.Message : e is SetupException or InvalidOperationException ? e.Message : e.ToString()));
             BackupPackage.TryDelete(outFile);
             return 1;
         }
+        finally
+        {
+            watch?.Dispose();
+        }
+    }
+
+    /// <summary>The disk's room as <see cref="BackupService.RoomRefusal"/> measures it, or null when it cannot be read.</summary>
+    private static (long Free, long Total)? Measure(string folder)
+    {
+        try { return Volumes.Measure(folder); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
     }
 
     /// <summary>Why the package would not fit on its folder's disk (<see cref="BackupService.RoomRefusal"/>, measured as the

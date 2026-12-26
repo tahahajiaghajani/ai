@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
 using Raval.Core.Forms;
 using Raval.Core.Jobs;
+using Raval.Modules.Bpm.Engine;
 using Raval.Tests.Forms;
 using Raval.Tests.Infrastructure;
 
@@ -237,6 +238,68 @@ public class StepSubjectTests(TestApp app) : IClassFixture<TestApp>
         await Ok(w.Staff.PatchAsJsonAsync(url, new { set = new { title = "ssrec-1 (پایانی)" }, expectedVersion = await Version() }));
     }
 
+    /// <summary>
+    /// What the case's managers write on its record stays while a step about the person is open: holding list design on the
+    /// form they take no one else's comment away (nor the files it carries). Their own comment is theirs to take back, and
+    /// the comments of a case not about them are theirs to moderate.
+    /// </summary>
+    [DbFact]
+    public async Task ThePersonAStepIsAboutTakesNoOneElsesCommentOffTheCasesRecord()
+    {
+        var w = await Make("sscom");
+        var c = await Start(w, w.StaffId, "sscom-1");
+        var other = await Start(w, w.ColleagueId, "sscom-2");
+        var url = $"/api/forms/{w.Form}/records/{c.Record}";
+        var finding = (await Ok(w.Admin.PostAsJsonAsync(url + "/comments", new { body = "یافته‌های بازرسی" })))["id"]!.GetValue<Guid>();
+        var own = (await Ok(w.Staff.PostAsJsonAsync(url + "/comments", new { body = "توضیح من" })))["id"]!.GetValue<Guid>();
+        Task<DateTime?> Deleted(Guid id) => app.Database.Db.Scalar<DateTime?>("select deleted_at from forms.record_comments where id = @id", new { id });
+
+        await Refused(w.Staff.DeleteAsync($"{url}/comments/{finding}"), "someone else's comment taken away");
+        Assert.Null(await Deleted(finding));
+        await Ok(w.Staff.DeleteAsync($"{url}/comments/{own}"));
+        Assert.NotNull(await Deleted(own));
+        var otherUrl = $"/api/forms/{w.Form}/records/{other.Record}";
+        var note = (await Ok(w.Admin.PostAsJsonAsync(otherUrl + "/comments", new { body = "یادداشت" })))["id"]!.GetValue<Guid>();
+        await Ok(w.Staff.DeleteAsync($"{otherUrl}/comments/{note}"));
+
+        // once the step is done they moderate their case's comments again
+        await CompleteHandover(w, c);
+        await Ok(w.Staff.DeleteAsync($"{url}/comments/{finding}"));
+        Assert.NotNull(await Deleted(finding));
+    }
+
+    /// <summary>
+    /// The person an open step of a case is about neither links its record nor takes a link of it away — the links tab
+    /// offers it as the record page offers an edit (on a case's record list design as well, never to that person), and
+    /// refuses with why. A case not about them they link; once the step is done, theirs too.
+    /// </summary>
+    [DbFact]
+    public async Task ThePersonAStepIsAboutNeitherLinksTheCasesRecordNorTakesItsLinksAway()
+    {
+        var w = await Make("sslnk");
+        var c = await Start(w, w.StaffId, "sslnk-1");
+        var other = await Start(w, w.ColleagueId, "sslnk-2");
+        var url = $"/api/forms/{w.Form}/records/{c.Record}";
+        var link = (await Ok(w.Admin.PostAsJsonAsync(url + "/links", new { kind = "relates", targetId = other.Record })))["id"]!.GetValue<Guid>();
+        Task<long> Links() => app.Database.Db.Scalar<long>(
+            "select count(*) from forms.record_links where (from_id = @r or to_id = @r) and removed_at is null", new { r = c.Record });
+
+        Assert.False((await w.Staff.GetJson(url + "/links"))["canEdit"]!.GetValue<bool>());
+        await Refused(w.Staff.DeleteAsync($"{url}/links/{link}"), "a link taken away");
+        await Refused(w.Staff.PostAsJsonAsync(url + "/links", new { kind = "blocks", targetId = other.Record }), "a link added");
+        Assert.Equal(1, await Links());
+        var otherUrl = $"/api/forms/{w.Form}/records/{other.Record}";
+        Assert.True((await w.Staff.GetJson(otherUrl + "/links"))["canEdit"]!.GetValue<bool>());
+        var third = await Start(w, w.ColleagueId, "sslnk-3");
+        await Ok(w.Staff.PostAsJsonAsync(otherUrl + "/links", new { kind = "duplicates", targetId = third.Record }));
+
+        await CompleteHandover(w, c);
+        Assert.True((await w.Staff.GetJson(url + "/links"))["canEdit"]!.GetValue<bool>());
+        await Ok(w.Staff.DeleteAsync($"{url}/links/{link}"));
+        await Ok(w.Staff.PostAsJsonAsync(url + "/links", new { kind = "blocks", targetId = third.Record }));
+        Assert.Equal(1, await Links());
+    }
+
     [DbFact]
     public async Task ThePersonAStepIsAboutDeliversNoMessageOrSignalToTheirCase()
     {
@@ -267,6 +330,53 @@ public class StepSubjectTests(TestApp app) : IClassFixture<TestApp>
         await CompleteHandover(w, mine);
         Assert.Equal(1, (await Ok(w.Staff.PostAsJsonAsync("/api/processes/signals", new { name = w.Signal })))["delivered"]!.GetValue<int>());
         Assert.Equal("completed", await app.Database.Db.Scalar<string>("select status from bpm.instances where id = @id", new { id = mine.Id }));
+    }
+
+    /// <summary>
+    /// Whether an open step of a case is about a person is asked at every view, save and change of a case's record and of the
+    /// case, its permissions and its incidents: it is read from an index of the open steps' subjects — the person's own few —
+    /// never from every open step of the bank. With many open steps about no one the answers are the same, and the plan
+    /// reads the steps through that index alone.
+    /// </summary>
+    [DbFact]
+    public async Task WhetherAStepIsAboutAPersonIsReadFromAnIndexNotFromEveryOpenStep()
+    {
+        var w = await Make("ssidx");
+        var mine = await Start(w, w.StaffId, "ssidx-1");
+        var theirs = await Start(w, w.ColleagueId, "ssidx-2");
+        // a busy bank: thousands of open steps about no one (copies of the other case's step)
+        await app.Database.Db.Exec("""
+            insert into bpm.tasks
+            select (jsonb_populate_record(t, jsonb_build_object('id', gen_random_uuid(), 'subjects', '[]'::jsonb))).*
+            from bpm.tasks t cross join generate_series(1, 30000) where t.id = @task;
+            analyze bpm.tasks;
+            """, new { task = theirs.Handover });
+
+        Assert.True(await app.Database.Db.Scalar<bool>(ProcessEngine.AboutCaseSql, new { root = mine.Id, me = w.StaffId }));
+        Assert.False(await app.Database.Db.Scalar<bool>(ProcessEngine.AboutCaseSql, new { root = theirs.Id, me = w.StaffId }));
+        var cases = new { me = w.StaffId, ids = new[] { mine.Id, theirs.Id } };
+        Assert.Equal([mine.Id], await app.Database.Db.Query<Guid>(ProcessEngine.AboutCasesSql, cases));
+        Assert.Equal(StepSubject.ManagedByOthers, (await w.Staff.GetJson($"/api/forms/{w.Form}/records/{mine.Record}"))["managedByOthers"]!.GetValue<string>());
+        Assert.Null((await w.Staff.GetJson($"/api/forms/{w.Form}/records/{theirs.Record}"))["managedByOthers"]);
+
+        foreach (var (sql, args) in new (string, object)[] { (ProcessEngine.AboutCasesSql, cases), (ProcessEngine.AboutCaseSql, new { root = mine.Id, me = w.StaffId }) })
+        {
+            var plan = JsonNode.Parse(await app.Database.Db.Scalar<string>("explain (format json) " + sql, args) ?? "[]")!;
+            var nodes = new List<JsonObject>();
+            void Walk(JsonNode? n)
+            {
+                if (n is not JsonObject o) return;
+                nodes.Add(o);
+                foreach (var child in o["Plans"]?.AsArray() ?? []) Walk(child);
+            }
+            Walk(plan[0]!["Plan"]);
+            // the steps are read through the subjects' index or, from one case, through its own steps — never scanned
+            var reads = nodes.Where(n => n["Relation Name"]?.GetValue<string>() == "tasks" || n["Index Name"]?.GetValue<string>()?.StartsWith("tasks_") == true)
+                .Select(n => n["Index Name"]?.GetValue<string>() ?? n["Node Type"]!.GetValue<string>()).ToList();
+            Assert.True(reads.Count > 0 && reads.All(r => r is "tasks_subjects_idx" or "tasks_instance_idx" or "Bitmap Heap Scan")
+                        && (sql != ProcessEngine.AboutCasesSql || reads.Contains("tasks_subjects_idx")),
+                $"the steps are read by {string.Join(", ", reads)}: {plan.ToJsonString()}");
+        }
     }
 
     [DbFact]

@@ -798,6 +798,89 @@ public class AssignmentTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
     }
 
     [DbFact]
+    public async Task AnEscalationsIncidentIsOverWithItsStepAndNoIncidentOutlivesItsCase()
+    {
+        // as above: the escalation of a step about a person with nobody above them reaches nobody and is an incident of the case
+        var top = await app.CreateUser(Uniq("se_top"), displayName: "مدیر بی‌مدیر");
+        var report = await app.CreateUser(Uniq("se_report"), managerId: top);
+        var head = await app.CreateUser(Uniq("se_head"));
+        var unit = await app.CreateUnit("ادارهٔ بازرسی", manager: head);
+        var closer = await app.CreateUser(Uniq("se_closer"));
+        var step = new
+        {
+            assignment = new { rule = "unitManager", unitId = unit, skipSubject = true, subjectVariable = "employee" },
+            due = new { duration = "PT2H", businessTime = false },
+            escalations = new object[] { new { on = "deadline", action = "reassign" } },
+        };
+        // a step left past three hours is cancelled by its boundary timer, and the case goes on
+        string Xml(string id) => B.Doc($$"""
+            {{B.Start()}}{{B.User(id, step)}}{{B.BoundaryTimer("late", id, "PT3H")}}{{B.User("close", B.UserTask(closer))}}{{B.End()}}
+            {{B.Flows("start", id, "close", "end")}}{{B.Flow("late", "close")}}
+            """);
+        var p = await app.Deploy(Xml("step"));
+        Task<long> Unresolved(Guid instance) => app.Database.Db.Scalar<long>(
+            "select count(*) from bpm.incidents where instance_id = @instance and resolved_at is null", new { instance });
+        // an incident raised without a token (an event's start without its own deadline raises one), or kept from before
+        Task Raise(Guid instance) => app.Database.Db.Exec("""
+            insert into bpm.incidents (id, instance_id, token_id, node_id, error, details, kind)
+            values (gen_random_uuid(), @instance, null, null, 'مهلت پرونده خوانده نشد؛ پرونده بدون مهلت آغاز شد.', '{"phase":"start"}'::jsonb, 'sla')
+            """, new { instance });
+        var admin = ProcessTestApp.Ctx(await app.AdminId());
+
+        app.Clock.Frozen = DateTime.UtcNow;
+        try
+        {
+            var t = await app.OneTask((await app.Start(p, head, new { employee = Person(top) })).InstanceId, "step");
+            await app.Engine(e => e.Forward(ProcessTestApp.Ctx(head), t.Id, new ForwardInput(report, "user", null), default));
+            await app.RunJobs(TimeSpan.FromHours(2) + TimeSpan.FromMinutes(1));
+            Assert.Equal(1, await Unresolved(t.InstanceId));
+
+            // the holder does the step: the incident it raised is over with it, while the case goes on — the case page marks no
+            // step and the open incidents list it no more
+            await app.Complete(report, t.Id);
+            Assert.Equal("active", (await app.Instance(t.InstanceId)).Status);
+            Assert.Equal(0, await Unresolved(t.InstanceId));
+            Assert.Equal(1, await app.Database.Db.Scalar<long>(
+                "select count(*) from bpm.incidents where instance_id = @id and kind = 'assignment' and resolved_at is not null and resolved_by is null", new { id = t.InstanceId }));
+
+            // a case's incident that stops no token ends with the case: a completed case keeps none unresolved
+            await Raise(t.InstanceId);
+            await app.Complete(closer, (await app.OneTask(t.InstanceId, "close")).Id);
+            Assert.Equal("completed", (await app.Instance(t.InstanceId)).Status);
+            Assert.Equal(0, await Unresolved(t.InstanceId));
+
+            // one a closed case kept from before: a retry marks it resolved (nothing of the case runs again); with nothing left
+            // to resolve, a closed case is refused as before
+            await Raise(t.InstanceId);
+            Assert.Equal(0, await app.Engine(e => e.RetryIncidents(admin, t.InstanceId, null, default)));
+            Assert.Equal(0, await Unresolved(t.InstanceId));
+            var refused = await Assert.ThrowsAsync<ApiException>(() => app.Engine(e => e.RetryIncidents(admin, t.InstanceId, null, default)));
+            Assert.Equal(409, refused.Status);
+
+            // a case moved to a version whose step has another id: the step's incident goes with it
+            var again = await app.OneTask((await app.Start(p, head, new { employee = Person(top) })).InstanceId, "step");
+            await app.Engine(e => e.Forward(ProcessTestApp.Ctx(head), again.Id, new ForwardInput(report, "user", null), default));
+            await app.RunJobs(TimeSpan.FromHours(2) + TimeSpan.FromMinutes(1));
+            Assert.Equal(1, await Unresolved(again.InstanceId));
+            await app.WithScope(async sp =>
+            {
+                await sp.GetRequiredService<ProcessDefinitions>().Publish(admin, p.Id, new PublishInput(Xml("check"), null), default);
+                return true;
+            });
+            Assert.True((await app.Engine(e => e.Migrate(admin, again.InstanceId, new MigrationInput(2, new() { ["step"] = "check" }, false), default))).Applied);
+            Assert.Equal("check", await app.Database.Db.Scalar<string>(
+                "select node_id from bpm.incidents where instance_id = @id and resolved_at is null", new { id = again.InstanceId }));
+
+            // a step cancelled while its case goes on (its boundary timer, armed again by the move) ends its incident too
+            await app.RunJobs(TimeSpan.FromHours(3) + TimeSpan.FromMinutes(1));
+            Assert.Equal("cancelled", await app.Database.Db.Scalar<string>("select status from bpm.tasks where id = @id", new { id = again.Id }));
+            Assert.Equal("active", (await app.Instance(again.InstanceId)).Status);
+            Assert.Equal(0, await Unresolved(again.InstanceId));
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    [DbFact]
     public async Task APersonAStepIsAboutManagesNeitherTheStepNorItsCaseWhileItIsOpen()
     {
         var director = await app.CreateUser(Uniq("sm_director"));

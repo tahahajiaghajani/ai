@@ -100,14 +100,19 @@ public sealed partial class ProcessEngine
             return true;
         }, ct);
 
+    /// <summary>
+    /// Retries the case's unresolved incidents (or one of them): each is marked resolved, and a token stopped by one runs its
+    /// step again. A closed case runs nothing again: an incident it kept unresolved from before its end resolved them (an
+    /// escalation's, an event's start without its own deadline) is only marked resolved; with none, it is refused.
+    /// </summary>
     public async Task<int> RetryIncidents(UserContext who, Guid instanceId, Guid? incidentId, CancellationToken ct) =>
         await InRun(who, instanceId, async run =>
         {
             var inst = await run.Load(instanceId);
-            if (inst.Row.Ended) throw ApiException.Conflict("این پرونده بسته شده است.");
             var incidents = (await run.C.QueryAsync<(Guid Id, Guid? TokenId, string? Kind)>(run.Tx.Cmd("""
                 select id, token_id, kind from bpm.incidents where instance_id = @instanceId and resolved_at is null and (@incidentId::uuid is null or id = @incidentId)
                 """, new { instanceId, incidentId }, ct))).ToList();
+            if (inst.Row.Ended && incidents.Count == 0) throw ApiException.Conflict("این پرونده بسته شده است.");
             if (incidentId is not null && incidents.Count == 0) throw ApiException.NotFound("رخداد پیدا نشد یا پیش‌تر برطرف شده است.");
             var n = 0;
             foreach (var i in incidents)
@@ -240,6 +245,12 @@ public sealed partial class EngineRun
             if (jobs.Length > 0) await C.ExecuteAsync(Tx.Cmd("update core.jobs set status = 'cancelled', finished_at = now() where id = any(@jobs) and status = 'queued'", new { jobs }, Ct));
             await C.ExecuteAsync(Tx.Cmd("delete from bpm.subscriptions where token_id = @id and node_id <> @to", new { id = t.Id, to }, Ct));
             await C.ExecuteAsync(Tx.Cmd("update bpm.tasks set node_id = @to where token_id = @id and status in ('open', 'waiting')", new { id = t.Id, to }, Ct));
+            // the incident a step raised without stopping its token (an escalation that reached nobody) stays at the step
+            await C.ExecuteAsync(Tx.Cmd("""
+                update bpm.incidents x set node_id = @to from bpm.tasks k
+                where x.instance_id = @instance and x.token_id is null and x.resolved_at is null and x.details->>'taskId' = k.id::text
+                  and k.token_id = @id and k.status in ('open', 'waiting')
+                """, new { id = t.Id, to, instance = inst.Row.Id }, Ct));
             t.NodeId = to;
             t.Dirty = true;
             // the same arming as a new activity: message boundaries listen on their correlationKey, not the business key

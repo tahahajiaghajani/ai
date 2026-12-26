@@ -392,7 +392,9 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   `/api/incidents/cancel` (a reason required; each case cancelled once, and only for an incident still unresolved, checked
   in the cancel's transaction: a stale selection never cancels a case that went on) take up to 100 selected incidents, each through
   the engine call of the case page (`ManageInstances` on its case), with a result per incident; `process.incidents_bulk`
-  audits the whole. `incidents=true` on `/api/instances` keeps the cases with an unresolved incident. A raised incident
+  audits the whole. `incidents=true` on `/api/instances` keeps the cases with an unresolved incident. A case that ends
+  (completed, failed or cancelled) keeps none: nothing of it runs again, so its incidents are resolved with its end; one a
+  closed case kept from before is only marked resolved by a retry (a cancel of a closed case is refused). A raised incident
   queues its process's notice (`bpm.incident-notice`, lane `engine`, one per process; `bpm.incident-notice-sweep` every
   half hour queues what that missed): the people granted `MonitorInstances` on the process hear of the new incidents of
   the cases they monitor (`process.incident`) — every monitor is weighed (up to 1000) before the notice is limited to 50
@@ -426,7 +428,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   holder, or of the initiator while the step waits in a queue) passes that person over for the manager above them,
   climbing while it is still one of them (as `skipSubject` does), and the case history says so («این مرحله دربارهٔ «…»
   است؛ تشدید به مدیر بالاتر از او رسید.»); with nobody above them it reaches nobody, says why, and the case gets an
-  `assignment` incident at the step (one while it is unresolved; a retry marks it resolved) that the process's monitors
+  `assignment` incident at the step (one while it is unresolved; a retry marks it resolved, and it is over once the step
+  is — done, returned or cancelled — and goes with the step when the case moves to another version) that the process's monitors
   hear of; a level whose own rule names that person reaches nobody either, never their deputy (it records why). Nor do they manage a case while a step about them is open in it (or in a case of its call
   tree): holding ManageInstances on it (a team's full control) they forward, copy or reassign none of its steps, nor
   cancel, suspend, resume, retry, migrate it or change its variables, nor deliver it a message (refused when their case
@@ -435,7 +438,11 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   record — no grant or share, none taken back, inheritance neither broken nor restored, no classification (Core's
   `IAclChangeRule`, which the process module's `CaseAclRule` fills: an access request they approve too); holding
   ManageLists they change the case's record outside its steps no more — no edit, board move or bulk change, new
-  owner, delete or restore (the forms module asks `ICaseSteps.AboutThem`). Each is refused with `step_subject`
+  owner, delete or restore, no one else's comment taken off it, no link added or taken away (the forms module asks
+  `ICaseSteps.AboutThem`, answered — as every such question — from the person's own open steps through the index of the
+  open steps' subjects, `tasks_subjects_idx`, never from every open step), and no
+  rule of theirs does it for them (its field, status and owner changes fail, run as them or as the system). Each is
+  refused with `step_subject`
   («مرحلهٔ بازی از این پرونده دربارهٔ خودِ شماست…», `StepSubject` in Core); the task, case and record pages and the
   permissions panel offer none of it and say why (`managedByOthers`, `rights.subject`), and «خطاها» marks the case's
   incidents `subject` and does not offer them. Its other managers do all of it, and once the step is done they manage
@@ -469,7 +476,7 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   (kind `sla`, `expression` or `decision`) and refuses a person's start of the case (422 `sla`); an event's start
   (a timer, a signal, a message a process threw — `StartInput.Unattended`) has nobody to refuse, so the case starts on
   the fixed `duration` (no deadline without one) with an incident of the case itself (kind `sla`, no token; retrying
-  it closes it) — a timer's cycle goes on and the message is not lost. The linter and saving the process settings
+  it closes it, and so does the case's end) — a timer's cycle goes on and the message is not lost. The linter and saving the process settings
   check the sources. **Escalation levels** (`escalations[]`; the older single `escalation` is
   still read): {label, on goal | deadline | pastDeadline (`after` past the deadline, then every `repeat`, `times`
   in all, 1–100) | start (`after` from the task's start; a row without `on` is start when it has `after`, else
@@ -491,7 +498,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   record has, its record with it; one already started leaves its record the form's own number. Records saved outside a
   process keep the form's own sequence, past the numbers its cases took. That highest number is read, under the form's
   lock, from an index of the numbers' heads and trailing sequences (`forms.number_head`/`forms.number_seq`, one entry),
-  not from every record of the form.
+  not from every record of the form — except after a head that ends in a digit (a prefix such as «R2» without yearly
+  numbering), which the index does not hold as a head: those numbers are read from the form's records, as before.
 - **AI:** generate a process from a Persian description (LLM → simplified JSON model → validated → BPMN XML
   with DI auto-layout, never auto-published), suggest the next assignee, summarise a case's history for the
   task page (only the case data the requester may read, never a sensitive field). A case's data is read through the
@@ -1017,17 +1025,26 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
   blobs mirror, retention from `BackupSettings`; its manifest and `core.backups.key_id` name the master key the dump's
   stored secrets need, never the key; a backup that would leave under 2 GB free on its folder's disk — the dump taken as
-  large as the last one (before there is one, as the data of the database's tables without their indexes:
-  `BackupService.DumpEstimate`) and the files the mirror lacks — writes nothing and fails with the reason, told as
+  large as the newest one written, scaled by how much the tables' data has grown since (`core.dump_sizes`, migration
+  0510: every backup, export, `raval backup` and `raval export` records its dump beside the tables' data as it began;
+  before any, a third of the tables' data and the tables of embeddings whole: `BackupService.DumpEstimate`) and the files
+  the mirror lacks — writes nothing and fails with the reason, told as
   `backup.failed`, naming a folder an earlier version kept in the settings as no longer used; so does a full export —
   the dump twice, in the package and beside it while it is written, and every attachment the database names — told to
-  whoever asked for it; the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
+  whoever asked for it; the room before a run being an estimate, the run also watches the disk while it writes
+  (`RoomWatch`: rounds as often as a gigabyte a second could take the room left, and a check at each write's end) and
+  is stopped — pg_dump killed, the copy ended — failing with the reason and taking away what it wrote, before the room
+  falls under 2 GB (`raval export` too, unless `--force`); the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
   share is measured as itself, never as its path's root; on Linux named by its mount, whose name the system lists with
   a space, a tab, a new line or a backslash escaped — read back), for the health page, the metrics and the alerts too; a run that
   fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package —; once a
   run's file is made and its row says so, what follows never fails it (`BackupService.Housekeep`: retention, which keeps
-  the last earlier good dump and export beside the run's own however old, and the sweep, which removes the partial files
-  the server writes — in the folder itself and in `blobs/**` — that a crash left a day ago or more, follows no link or
+  the last earlier good dump beside a backup's own however old, and of exports the newest only — the one before goes
+  with a new export once past its days: a package holds the whole database and every attachment, and two of them would
+  leave the next export no room —, and the sweep, which removes the partial files
+  the server writes — in the folder itself by the names it writes them under (`BackupService.Stray`: a dump's and an
+  export's `.partial` and an export's dump beside its package, never another program's or an administrator's `*.partial`
+  there), and in `blobs/**` — that a crash left a day ago or more, follows no link or
   junction, passes over a folder it may not list and never enters another folder there, such as a `raval backup` or
   upgrade folder; what goes wrong is logged)), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
   encrypted with a passphrase — PBKDF2-HMAC-SHA512 600 000, AES-256-GCM, `MasterKeyEscrow` — taken and tested by a
@@ -1042,7 +1059,9 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   it with the newest error and the outbound.allowLocal entries a refused host needs, counted up to a cap; resolved by a
   delivery that goes, «ارسال اعلان آزمایشی» (`TestKind`: every channel that is on, whatever the templates and
   preferences say, past the quiet hours; the answer says which channel cannot reach the presser) or a direct test send
-  that goes, and started again by a save of either notification settings section —, throttled per key in
+  that goes, and started again by a save that changes one of the channel's own settings in either notification
+  settings section (`DeliveryHealth.SettingsOf`, read from `core.settings_history`: a save that changes nothing, only
+  the other channel, the email footer or the quiet hours resolves nothing) —, throttled per key in
   `core.health_alerts`, notification kind `system.alert`; `raval setup` warns of the hosts the settings name that the
   guard refuses, with those entries, `OutboundHosts`), the queue's dead-letter view (`DeadLetterService`: failed and dead jobs grouped by kind and error
   signature, audited bulk retry and discard, job data with secrets masked), metrics

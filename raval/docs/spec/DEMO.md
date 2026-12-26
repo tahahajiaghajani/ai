@@ -91,13 +91,19 @@ Rights:
 
 - export and download need ManageBackups **and** being a system administrator (`Administrators.Is`), because the
   file holds every record;
-- the existing pruning keeps the newest export and removes older ones by `KeepDays`.
+- the existing pruning keeps the newest export and removes older ones by `KeepDays`: the export before a new one goes
+  with it once past its days (a backup keeps the last earlier good dump beside its own, but a package holds everything,
+  and two of them would leave the next export no room).
 
 `raval export [--out FILE] [--force] [--data-dir DIR] [--pg-bin DIR]` does the same from the command line, with the
 same room rule (exit 2 and nothing written when the package would leave under 2 GB free on its folder's disk, unless
-`--force`; `raval backup` has the rule too, for its dump and the attachment files it copies). Where no good backup or
-export says how large the dump is (backups switched off, none succeeded yet), the dump is taken as the data of the
-database's tables without their indexes — more than a compressed dump of it, never nothing.
+`--force`; `raval backup` has the rule too, for its dump and the attachment files it copies). The dump is taken as the
+newest one written — a backup's, an export's, `raval backup`'s or `raval export`'s, recorded with the tables' data as it
+began (`core.dump_sizes`) — scaled by how much the tables have grown since, never less: a dump of an installation's
+first week does not stand for it two years later, after its nightly backups were switched off. Before any, it is a third
+of the tables' data (the tables of embeddings whole). Since that is an estimate, the export, the backups and `raval
+export` without `--force` also watch the disk while they write and stop before it falls under 2 GB, taking away what
+they wrote (`RoomWatch`); a forced `raval backup` records its dump, so one run corrects an estimate that refused one.
 
 ### 2.3 Import (restore from a file)
 
@@ -248,7 +254,8 @@ UNC path — those are raval.json's (`RavalOptions`); hosts called by function s
 A refusal is not silent. An email or SMS the guard refuses fails for good (its job ends without a retry) and is told:
 the health page's check «اعلان‌ها (ایمیل و پیامک)» and the alerts `notify:email` / `notify:sms` (`DeliveryHealth`,
 `AlertRules.Delivery`, ManageSystem, after 15 minutes) name a channel that is on and whose deliveries failed with none
-going since — within a day and since either notification settings section was saved —, quote the newest error and,
+going since — within a day and since a save changed one of that channel's settings (`DeliveryHealth.SettingsOf`) —,
+quote the newest error and,
 for a refused host, the outbound.allowLocal entries it needs (`OutboundGuard.EntryFor`: never one for the database's
 port); what shows the channel works again resolves it: a delivery that goes — a notification's, or «ارسال اعلان
 آزمایشی», which goes to the presser on every channel that is on whatever the templates and their preferences say, past

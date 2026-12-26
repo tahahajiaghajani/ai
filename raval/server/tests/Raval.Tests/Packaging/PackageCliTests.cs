@@ -217,7 +217,9 @@ public class PackageCliTests
     /// `raval export` and `raval backup` write nothing that would leave under 2 GB free on their folder's disk, as the
     /// Operations page's «خروجی کامل» and backups do: before, the command line had no such rule, and an export into the
     /// data folder (its default) while the server ran could fill the disk of the attachments and the database. Here the
-    /// newest good dump is as large as the disk's free room. --force writes them anyway.
+    /// newest dump measured is as large as the disk's free room. --force writes them anyway, and the dumps they write are
+    /// what the next backup or export counts — the nightly one and the Operations page's too: one forced run corrects an
+    /// estimate that refused them.
     /// </summary>
     [DbFact]
     public async Task Export_and_backup_on_the_command_line_write_nothing_that_would_fill_their_disk()
@@ -241,9 +243,8 @@ public class PackageCliTests
             var package = Path.Combine(outDir, "whole.ravbak");
             await using (var c = new NpgsqlConnection(database))
                 await c.ExecuteAsync("""
-                    insert into core.backups (id, kind, status, file_name, started_at, finished_at, size_bytes)
-                    values (gen_random_uuid(), 'scheduled', 'ok', 'raval-14050101-020000.dump', now(), now(), @free)
-                    """, new { free = Raval.Core.Hosting.Volumes.Measure(dataDir).Free });
+                    insert into core.dump_sizes (id, source, dump_bytes, table_bytes) values (gen_random_uuid(), 'scheduled', @free, @tables)
+                    """, new { free = Raval.Core.Hosting.Volumes.Measure(dataDir).Free, tables = (await BackupService.Tables(c, CancellationToken.None)).Total });
 
             Assert.Equal(2, await Cli.Run("export", ["--out", package, "--data-dir", dataDir, .. pgBin]));
             Assert.False(File.Exists(package));
@@ -253,7 +254,17 @@ public class PackageCliTests
             Assert.Equal(0, await Cli.Run("export", ["--out", package, "--force", "--data-dir", dataDir, .. pgBin]));
             Assert.True(File.Exists(package));
             Assert.Equal(0, await Cli.Run("backup", ["--out", outDir, "--label", "room", "--force", "--data-dir", dataDir, .. pgBin]));
-            Assert.True(File.Exists(Path.Combine(Assert.Single(Directory.GetDirectories(outDir, "raval-backup-room-*")), "raval.dump")));
+            var dump = Path.Combine(Assert.Single(Directory.GetDirectories(outDir, "raval-backup-room-*")), "raval.dump");
+            Assert.True(File.Exists(dump));
+            await using (var c = new NpgsqlConnection(database))
+            {
+                var measured = (await c.QueryAsync<(string Source, long Dump)>(
+                    "select source, dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 2")).ToList();
+                Assert.Equal([("raval backup", new FileInfo(dump).Length), ("raval export", BackupPackage.Inspect(package).Dump.Bytes)], measured);
+                Assert.True(await BackupService.DumpEstimate(c, CancellationToken.None) < Raval.Core.Hosting.Volumes.Measure(dataDir).Free);
+            }
+            // the room is counted from them: no --force needed now
+            Assert.Equal(0, await Cli.Run("export", ["--out", Path.Combine(outDir, "again.ravbak"), "--data-dir", dataDir, .. pgBin]));
         }
         finally
         {

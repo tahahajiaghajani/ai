@@ -215,11 +215,12 @@ public class SearchScaleTests(TestApp app) : IClassFixture<TestApp>
         Assert.All(await Found(largeWarm.Result), x => Assert.True(Readable(x.G, x.N), $"record {x.N} of form {x.G} is not the reader's"));
         // a number of branch B: the forms read for branch B only count too, the forms not read at all never
         Assert.All(await Found((await Search(s, "SC-1405-0002")).Result), x => Assert.True(Readable(x.G, x.N), $"record {x.N} of form {x.G} is not the reader's"));
-        // words found in every record: the same
+        // words found in every record: the same, and the values the excerpts read in one statement more (of their own, in
+        // the snapshot of the one that found the records; a number shows every word of its search, so none is read for it)
         var words = await Search(s, "کالای همگانی");
         Assert.Equal(SearchService.MaxLimit, Group(words.Result, "records")["items"]!.AsArray().Count);
         Assert.All(await Found(words.Result), x => Assert.True(Readable(x.G, x.N), $"record {x.N} of form {x.G} is not the reader's"));
-        Assert.Equal(largeWarm.Statements, words.Statements);
+        Assert.Equal(largeWarm.Statements + 1, words.Statements);
     }
 
     [DbFact]

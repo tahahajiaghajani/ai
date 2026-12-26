@@ -69,6 +69,10 @@ public sealed class FormsBridge(Db db, FormStore forms, RecordSecurity security,
     public Task<Perm> RecordPerms(UserContext who, FormRow form, Guid? recordSecurableId, CancellationToken ct) =>
         security.RecordPerms(who, form, recordSecurableId, ct);
 
+    /// <summary>Whether an open step of the record's case is about the person (<see cref="RecordSecurity.AboutThem"/>): while
+    /// it is open the case's managers change the record, not they.</summary>
+    public Task<bool> AboutThem(UserContext who, RecordRow row, CancellationToken ct) => security.AboutThem(who, row, ct);
+
     /// <summary>The record's watchers who can read it, as far as the identity may know them (the forms module's
     /// collaboration; inside the run's transaction).</summary>
     public Task<List<(Guid Id, string Name)>> Watchers(NpgsqlTransaction tx, UserContext who, FormRow form, Guid recordId, CancellationToken ct) =>

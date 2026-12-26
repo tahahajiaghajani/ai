@@ -179,11 +179,11 @@ public class BackupFolderTests(TestApp app) : IClassFixture<TestApp>
     }
 
     /// <summary>
-    /// A backup that would leave less than 2 GB free on its folder's disk — the dump (as large as the last one) and the
-    /// attachment files its mirror lacks — writes nothing and fails, and whoever manages backups is told why, with the folder an
-    /// earlier version kept in the settings named as no longer used: an install upgraded from a version whose backups went to
-    /// another disk would otherwise copy every attachment to the data folder's disk, whatever room was left there. With room,
-    /// the same backup is made and its mirror has the file.
+    /// A backup that would leave less than 2 GB free on its folder's disk — the dump (as large as the newest one, scaled by
+    /// the tables' growth) and the attachment files its mirror lacks — writes nothing and fails, and whoever manages backups
+    /// is told why, with the folder an earlier version kept in the settings named as no longer used: an install upgraded
+    /// from a version whose backups went to another disk would otherwise copy every attachment to the data folder's disk,
+    /// whatever room was left there. With room, the same backup is made and its mirror has the file.
     /// </summary>
     [DbFact]
     public async Task A_backup_that_would_leave_its_disk_nearly_full_writes_nothing_and_says_why()
@@ -207,10 +207,8 @@ public class BackupFolderTests(TestApp app) : IClassFixture<TestApp>
             await db.Exec("insert into core.settings (key, value) values ('backup', jsonb_build_object('path', @earlier, 'keepDays', 14)) " +
                           "on conflict (key) do update set value = excluded.value", new { earlier });
             settings.Invalidate();
-            var lastDump = await db.Scalar<long?>("""
-                select size_bytes from core.backups where status = 'ok' and kind in ('manual', 'scheduled') and size_bytes is not null
-                order by started_at desc, id desc limit 1
-                """) ?? 0;
+            // the dump as large as the newest one, scaled by the tables' growth (else a part of the tables' data, BackupRoomTests)
+            var lastDump = await db.Use(c => BackupService.DumpEstimate(c, ct), ct);
             Directory.CreateDirectory(folder);
             var before = Directory.GetFiles(folder).Order().ToArray();
 
@@ -264,11 +262,12 @@ public class BackupFolderTests(TestApp app) : IClassFixture<TestApp>
             .Save(new MemoryStream(new byte[2 << 20]), "attachment.bin", "application/octet-stream", person, ct);
         try
         {
-            // the dump as large as the newest (else the data of the tables, BackupRoomTests), twice, and the attachments
+            // the dump as large as the newest, scaled by the tables' growth (else a part of the tables' data, BackupRoomTests),
+            // twice, and the attachments
             var blobs = await db.Scalar<long>("select coalesce(sum(size), 0)::bigint from (select max(size) as size from core.blobs where storage_path is not null group by storage_path) x");
             Assert.True(blobs >= 2 << 20);
             var needed = await db.Use(c => BackupService.ExportNeeds(c, ct), ct);
-            Assert.Equal(2 * await db.Use(c => BackupService.DumpEstimate(c, exports: true, ct), ct) + blobs, needed);
+            Assert.Equal(2 * await db.Use(c => BackupService.DumpEstimate(c, ct), ct) + blobs, needed);
             var before = Directory.GetFiles(folder).Order().ToArray();
 
             // a byte short of the package, the dump beside it and the 2 GB left
