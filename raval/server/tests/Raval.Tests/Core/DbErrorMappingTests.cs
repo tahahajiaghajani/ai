@@ -83,12 +83,10 @@ public class DbErrorMappingTests(TestApp app) : IClassFixture<TestApp>
     [DbFact]
     public async Task ABusyOrUnreachableDatabaseIsAnswered503()
     {
-        // no pooled connection free in time: a pool of one whose wait is a second. Its one connection is a real one, and a
-        // busy machine may take longer than that second to open it (the suite's classes start together, and PostgreSQL on
-        // Windows starts a process for each connection), so that open is tried until it succeeds: only the wait for a
-        // second connection must fail
-        await using var tiny = new Db(new NpgsqlConnectionStringBuilder(app.Database.ConnectionString) { MaxPoolSize = 1, Timeout = 1 }.ConnectionString);
-        await using var held = await OpenWithin(tiny, TimeSpan.FromMinutes(1));
+        // no pooled connection free in time: a pool of one whose wait is a second (its connection opened beforehand,
+        // however long that takes: only the wait for a second connection must fail), its one connection held here
+        await using var tiny = await SmallPool.Of(app.Database.ConnectionString, 1, 1);
+        await using var held = await tiny.OpenAsync();
         var exhausted = await Assert.ThrowsAnyAsync<NpgsqlException>(() => tiny.Scalar<int>("select 1"));
         Assert.Equal((503, "db_unavailable"), (Status(exhausted), Code(exhausted)));
         // nobody listens where the database should be
@@ -98,17 +96,5 @@ public class DbErrorMappingTests(TestApp app) : IClassFixture<TestApp>
         // the server is shutting down, or has no connection slot left
         foreach (var state in new[] { "57P01", "57P03", "53300", "08006" })
             Assert.Equal((503, "db_unavailable"), (Status(new PostgresException("busy", "FATAL", "FATAL", state)), Code(new PostgresException("busy", "FATAL", "FATAL", state))));
-    }
-
-    /// <summary>A connection of <paramref name="db"/>, tried again while a try times out, until <paramref name="within"/>
-    /// has passed.</summary>
-    private static async Task<NpgsqlConnection> OpenWithin(Db db, TimeSpan within)
-    {
-        var until = DateTime.UtcNow + within;
-        while (true)
-        {
-            try { return await db.OpenAsync(); }
-            catch (NpgsqlException e) when (e.InnerException is TimeoutException && DateTime.UtcNow < until) { }
-        }
     }
 }

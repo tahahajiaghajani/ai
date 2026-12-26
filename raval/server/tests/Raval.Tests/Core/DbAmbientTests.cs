@@ -1,6 +1,5 @@
 using System.Data;
 using Dapper;
-using Npgsql;
 using Raval.Core.Data;
 using Raval.Tests.Infrastructure;
 
@@ -13,14 +12,14 @@ namespace Raval.Tests.Core;
 /// </summary>
 public class DbTurnTests(TestDb db) : IClassFixture<TestDb>
 {
-    private Db Pool(int size) => new(new NpgsqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = size, Timeout = 3 }.ConnectionString);
+    private Task<Db> Pool(int size) => SmallPool.Of(db.ConnectionString, size, 3);
 
     /// <summary>Between two statements of a Db.Use callback (AccessService.LoadPrincipals lends the connection to five)
     /// the connection is idle: a forked helper must wait until the callback returns, not run its statement in between.</summary>
     [DbFact]
     public async Task WorkForkedInsideATransactionDoesNotCollideWithTheTransactionsOwnStatements()
     {
-        await using var pool = Pool(4);
+        await using var pool = await Pool(4);
         var between = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var e = await Record.ExceptionAsync(() => pool.Tx(async (_, _) =>
@@ -50,7 +49,7 @@ public class DbTurnTests(TestDb db) : IClassFixture<TestDb>
     [DbFact]
     public async Task ParallelHelpersInsideATransactionRunOnItsConnection()
     {
-        await using var pool = Pool(1);
+        await using var pool = await Pool(1);
         var seen = await pool.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("create temp table turn_probe (v int) on commit drop; insert into turn_probe values (7)"));
@@ -66,7 +65,7 @@ public class DbTurnTests(TestDb db) : IClassFixture<TestDb>
     [DbFact]
     public async Task ParallelHelpersInsideAUseCallbackRunOnTheLentConnection()
     {
-        await using var pool = Pool(1);
+        await using var pool = await Pool(1);
         var seen = await pool.Tx(async (c, tx) =>
         {
             await c.ExecuteAsync(tx.Cmd("create temp table lent_probe (v int) on commit drop; insert into lent_probe values (1)"));
@@ -87,7 +86,7 @@ public class DbTurnTests(TestDb db) : IClassFixture<TestDb>
     [DbFact]
     public async Task AForkedStatementStillRunningFinishesBeforeTheTransactionCommits()
     {
-        await using var pool = Pool(2);
+        await using var pool = await Pool(2);
         await pool.Exec("create table if not exists turn_commit_probe (v int)");
         Task? forked = null;
         await pool.Tx(async (c, _) =>
@@ -107,7 +106,7 @@ public class DbTurnTests(TestDb db) : IClassFixture<TestDb>
     [DbFact]
     public async Task WorkAfterCommitDeferredByForkedWorkFollowsTheTransactionsOutcome()
     {
-        await using var pool = Pool(2);
+        await using var pool = await Pool(2);
         foreach (var commit in new[] { true, false })
         {
             var ran = 0;
@@ -137,14 +136,14 @@ public class DbTurnTests(TestDb db) : IClassFixture<TestDb>
 /// <summary>Db.Within: a transaction opened by hand as the flow's transaction, and the work AfterCommit defers in it.</summary>
 public class DbWithinTests(TestDb db) : IClassFixture<TestDb>
 {
-    private Db Pool(int size) => new(new NpgsqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = size, Timeout = 3 }.ConnectionString);
+    private Task<Db> Pool(int size) => SmallPool.Of(db.ConnectionString, size, 3);
 
     /// <summary>AfterCommit: "after the commit of the open one — never after a rollback". Inside Db.Within the work is
     /// handed to the caller, which runs it once its transaction committed (the Excel import with commit).</summary>
     [DbFact]
     public async Task WorkAfterCommitRegisteredInsideWithinRunsWhenTheTransactionCommits()
     {
-        await using var pool = Pool(2);
+        await using var pool = await Pool(2);
         var ran = 0;
         var afterCommit = new AfterCommitWork();
         await using (var c = await pool.OpenAsync())
@@ -171,7 +170,7 @@ public class DbWithinTests(TestDb db) : IClassFixture<TestDb>
     [DbFact]
     public async Task WorkAfterCommitOfAFailedOrRolledBackWithinNeverRuns()
     {
-        await using var pool = Pool(2);
+        await using var pool = await Pool(2);
         var ran = new List<string>();
         var afterCommit = new AfterCommitWork();
         await using (var c = await pool.OpenAsync())
@@ -208,7 +207,7 @@ public class DbWithinTests(TestDb db) : IClassFixture<TestDb>
     [DbFact]
     public async Task WithinTheFlowsOwnTransactionDefersToItsCommit()
     {
-        await using var pool = Pool(1);
+        await using var pool = await Pool(1);
         var ran = 0;
         await pool.Tx(async (_, tx) =>
         {
