@@ -1,6 +1,7 @@
 using System.Text.RegularExpressions;
 using Raval.Core.Ai;
 using Raval.Core.Persian;
+using Raval.Modules.Composer.Model;
 using Raval.Modules.Composer.Pipeline;
 
 namespace Raval.Modules.Composer.Reading;
@@ -38,7 +39,7 @@ internal static partial class FormText
     public static FormOutline Read(string description)
     {
         (description, var worked) = WorkedOut.Take(description);
-        var text = new ProcessText(FieldRule.Beside(InParentheses().Replace(description, "$1: $2")));
+        var text = new ProcessText(FieldRule.Beside(TableText.Rewrite(InParentheses().Replace(description, "$1: $2"))));
         var sections = new List<Section> { new(null) };
         string? title = null;
         var unread = new List<string>();
@@ -136,8 +137,8 @@ internal static partial class FormText
 
     private static OutlineField Field(SaidLabel l)
     {
-        var f = ReadingForms.Field(l, "start");
-        return new OutlineField(f.Label, f.Type, f.Required, f.Options, f.Help, f.Lookup, null, f.Min, f.Max, f.MinLength, f.MaxLength, f.Default, f.Formula, f.Check);
+        return Of(ReadingForms.Field(l, "start"));
+        static OutlineField Of(PlanField f) => new(f.Label, f.Type, f.Required, f.Options, f.Help, f.Lookup, null, f.Min, f.Max, f.MinLength, f.MaxLength, f.Default, f.Formula, f.Check, f.Columns.Count > 0 ? [.. f.Columns.Select(Of)] : null);
     }
 
     private static void Replace(List<Section> sections, SaidLabel old, SaidLabel now)

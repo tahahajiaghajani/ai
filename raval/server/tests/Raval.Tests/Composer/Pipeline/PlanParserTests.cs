@@ -222,6 +222,45 @@ public class PlanParserTests
         Assert.Equal((null, true), (f["مالیات"].Formula, f["مالیات"].Required));
     }
 
+    /// <summary>The text's table outlives a model's forms: what it wrote as a line is a table again, one it left out is put back, and the columns it asked for one by one beside it go.</summary>
+    [Fact]
+    public void A_table_of_the_text_outlives_a_models_forms()
+    {
+        static PlanForm Form(params PlanField[] fields) => new() { Ref = "case", Title = "فرم", Role = FormRoles.Case, Sections = [new PlanSection { Fields = [.. fields] }] };
+        static PlanField Table(string label, params string[] columns) => new() { Label = label, Type = "grid", Step = "start", Columns = [.. columns.Select(c => new PlanField { Label = c, Type = c is "مبلغ" ? "currency" : "text" })] };
+        var told = Form(new PlanField { Label = "شهر مقصد", Step = "start" }, Table("جدول هزینه‌ها", "تاریخ", "شرح هزینه", "مبلغ"), Table("همراهان", "نام", "نسبت"),
+            new PlanField { Label = "جمع کل هزینه‌ها", Type = "currency", Step = "start", Formula = "[جدول هزینه‌ها › مبلغ]" });
+        var now = Form(new PlanField { Label = "شهر مقصد", Step = "start" }, new PlanField { Label = "جدول  هزینه‌ها", Type = "textarea", Step = "start" }, new PlanField { Label = "شرح هزینه", Step = "start" }, new PlanField { Label = "مبلغ", Type = "currency", Step = "start" },
+            new PlanField { Label = "جمع کل هزینه‌ها", Type = "currency", Required = true, Step = "start" });
+        PlanParser.KeepSettings([told], [now]);
+        var f = now.Sections[0].Fields;
+        Assert.Equal(["شهر مقصد", "جدول  هزینه‌ها", "جمع کل هزینه‌ها", "همراهان"], f.Select(x => x.Label));
+        Assert.Equal(("grid", 3), (f[1].Type, f[1].Columns.Count));
+        Assert.Equal(("[جدول  هزینه‌ها › مبلغ]", false), (f[2].Formula, f[2].Required));
+        Assert.Equal(["نام", "نسبت"], f[3].Columns.Select(c => c.Label));
+    }
+
+    [Fact]
+    public void A_table_is_read_from_a_models_answer_and_one_without_columns_is_a_long_text()
+    {
+        var plan = new ComposerPlan();
+        plan.Forms = PlanParser.Forms(JsonNode.Parse("""
+            {"forms":[{"ref":"case","title":"فرم","role":"case","sections":[{"fields":[
+              {"label":"اقلام","type":"grid","columns":[{"label":"نام کالا","type":"text","required":true},{"label":"تعداد","type":"number","min":1},{"label":"تعداد","type":"number"},
+                {"label":"زیر","type":"grid","columns":[{"label":"الف"}]},{"label":"مبلغ ردیف","type":"currency","formula":"[تعداد] * [قیمت]"}]},
+              {"label":"قطعات","type":"table"}]}]}]}
+            """), plan);
+        foreach (var read in new[] { plan.Forms, PlanParser.Forms(PlanParser.FormsJson(plan), plan) })
+        {
+            var f = read[0].Sections[0].Fields;
+            Assert.Equal("grid", f[0].Type);
+            // (each column once; a row holds no table of its own)
+            Assert.Equal(["نام کالا:text", "تعداد:number", "زیر:textarea", "مبلغ ردیف:currency"], f[0].Columns.Select(c => $"{c.Label}:{c.Type}"));
+            Assert.Equal((1m, "[تعداد] * [قیمت]", true), (f[0].Columns[1].Min, f[0].Columns[3].Formula, f[0].Columns[0].Required));
+            Assert.Equal(("textarea", 0), (f[1].Type, f[1].Columns.Count));
+        }
+    }
+
     /// <summary>The settings of a field pass through the plan's own JSON, which a model reads and answers with.</summary>
     [Fact]
     public void The_settings_of_a_field_are_read_from_a_models_answer()

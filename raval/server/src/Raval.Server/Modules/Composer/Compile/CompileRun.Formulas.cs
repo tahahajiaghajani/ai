@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Raval.Core.Persian;
+using Raval.Modules.Composer.Model;
 using Raval.Modules.Forms.Model;
 
 namespace Raval.Modules.Composer.Compile;
@@ -46,7 +47,7 @@ internal sealed partial class CompileRun
             if (!m.Groups["l"].Success) { expr.Append(m.Groups["o"].Success ? $" {m.Groups["o"].Value} " : m.Groups["n"].Value); continue; }
             var label = PersianText.Clean(m.Groups["l"].Value);
             var n = ComposerText.Norm(label);
-            var source = form.Fields.FirstOrDefault(x => x.Aliases.Any(a => ComposerText.Norm(a) == n));
+            var source = form.Fields.FirstOrDefault(x => x.Aliases.Any(a => ComposerText.Norm(a) == n)) ?? Added(form, label);
             if (source is null) { wrong = $"«{label}» در فرم «{form.Title}» نیست"; break; }
             if (source == f || above.Contains(source)) { wrong = "فرمولش به خودش برمی‌گردد"; break; }
             if (!string.IsNullOrWhiteSpace(source.Plan?.Formula)) WorkOut(form, source, done, [.. above, f]);
@@ -102,6 +103,18 @@ internal sealed partial class CompileRun
         Info($"«{f.Label}» را کسی وارد نمی‌کند؛ خودکار حساب می‌شود: {Shown(said)}.", form.Ref);
     }
 
+    /// <summary>All of a table's column together («[جدول هزینه‌ها › مبلغ]»): a number entered where the table is; null when the form has no such column.</summary>
+    private static FieldInfo? Added(FormInfo form, string label)
+    {
+        var parts = label.Split(PlanField.OfTable);
+        if (parts.Length != 2) return null;
+        var (table, column) = (ComposerText.Norm(parts[0]), ComposerText.Norm(parts[1]));
+        if (form.Fields.FirstOrDefault(x => x.Columns.Count > 0 && x.Aliases.Any(a => ComposerText.Norm(a) == table)) is not { } t || t.Columns.FirstOrDefault(c => ComposerText.Norm(c.Label) == column) is not { } of) return null;
+        var sum = new FieldInfo { Form = form, Key = $"sumOf({t.Key}, \"{of.Key}\")", Label = $"{of.Label} {t.Label}", Type = of.Type, Sensitive = of.Sensitive, AtStart = t.AtStart };
+        sum.FilledBy.AddRange(t.FilledBy);
+        return sum;
+    }
+
     [GeneratedRegex(@"^\s*(?<o>[<>]=?)\s*\[(?<l>[^\[\]]{1,200})\]\s*$")] private static partial Regex CheckParts();
 
     /// <summary>
@@ -117,6 +130,8 @@ internal sealed partial class CompileRun
                 var m = CheckParts().Match(f.Plan!.Check!);
                 var n = ComposerText.Norm(PersianText.Clean(m.Groups["l"].Value));
                 var other = m.Success ? form.Fields.FirstOrDefault(x => x != f && x.Aliases.Any(a => ComposerText.Norm(a) == n)) : null;
+                // («از امروز به بعد»: the day it is entered)
+                if (other is null && n == ComposerText.Norm(Reading.FieldRule.Today) && f.Type is "date" or "datetime") { HoldToday(f, m.Groups["o"].Value); continue; }
                 if (other is null || !Hold(f, m.Groups["o"].Value, other)) Warning($"«{f.Label}» با «{PersianText.Clean(m.Success ? m.Groups["l"].Value : f.Plan.Check)}» سنجیده نمی‌شود: {(other is null ? $"چنین اطلاعاتی در فرم «{form.Title}» نیست" : "از یک جنس نیستند")}.", form.Ref);
             }
             foreach (var f in form.Fields.Where(f => !f.Worked && f.Type is "date" or "datetime" && (f.Definition?["validation"] as JsonObject)?["expr"] is null && f.Definition is not null))
@@ -142,12 +157,30 @@ internal sealed partial class CompileRun
         return true;
     }
 
+    /// <summary>A date held to the day it is entered. (Whoever enters it is asked: a later step shows it read-only, and what is read-only is not checked again.)</summary>
+    private static void HoldToday(FieldInfo f, string op)
+    {
+        var validation = f.Definition!["validation"] as JsonObject ?? new JsonObject();
+        validation["expr"] = $"diffDays(value, today()) {op} 0";
+        validation["exprMessage"] = op switch
+        {
+            ">=" => $"«{f.Label}» نباید پیش از امروز باشد.", "<=" => $"«{f.Label}» نباید پس از امروز باشد.",
+            ">" => $"«{f.Label}» باید پس از امروز باشد.", _ => $"«{f.Label}» باید پیش از امروز باشد.",
+        };
+        f.Definition["validation"] = validation;
+    }
+
     /// <summary>What is set on a field of a new form, for whoever checks the draft.</summary>
     private static List<string> InWords(FieldInfo f)
     {
         var said = new List<string>();
         if (f.Definition is not { } def) return said;
         if (f.Worked) said.Add("خودکار: " + Shown(f.Plan!.Formula!));
+        if (f.Columns.Count > 0)
+        {
+            var worked = (f.Plan?.Columns ?? []).Where(c => !string.IsNullOrWhiteSpace(c.Formula)).ToDictionary(c => ComposerText.Norm(c.Label), c => c.Formula!, StringComparer.Ordinal);
+            said.Add("ستون‌ها: " + string.Join("، ", f.Columns.Select(c => worked.TryGetValue(ComposerText.Norm(c.Label), out var made) ? $"{c.Label} (خودکار: {Shown(made)})" : $"{c.Label} ({TypeLabel(c.Type).Split(" (")[0]})")));
+        }
         var rules = def["validation"] as JsonObject;
         decimal? Of(string key) => rules?[key] is JsonValue v && decimal.TryParse(v.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var n) ? n : null;
         void Between(decimal? least, decimal? most, string unit)
@@ -163,8 +196,8 @@ internal sealed partial class CompileRun
         return said;
     }
 
-    /// <summary>A formula for people: «تعداد» × «قیمت واحد».</summary>
+    /// <summary>A formula for people: «تعداد» × «قیمت واحد», «جمع «مبلغ» در «جدول هزینه‌ها»».</summary>
     internal static string Shown(string formula) => string.Concat(FormulaPart().Matches(formula).Select(m =>
-        m.Groups["l"].Success ? $"«{PersianText.Clean(m.Groups["l"].Value)}»" : m.Groups["n"].Success ? PersianText.ToPersianDigits(decimal.Parse(m.Groups["n"].Value, CultureInfo.InvariantCulture).ToString("0.######", CultureInfo.InvariantCulture)).Replace('.', '٫')
+        m.Groups["l"].Success ? m.Groups["l"].Value.Split(PlanField.OfTable) is [var table, var column] ? $"جمع «{PersianText.Clean(column)}» در «{PersianText.Clean(table)}»" : $"«{PersianText.Clean(m.Groups["l"].Value)}»" : m.Groups["n"].Success ? PersianText.ToPersianDigits(decimal.Parse(m.Groups["n"].Value, CultureInfo.InvariantCulture).ToString("0.######", CultureInfo.InvariantCulture)).Replace('.', '٫')
         : m.Groups["o"].Value switch { "*" => " × ", "/" => " ÷ ", "-" => " − ", "+" => " + ", var bracket => bracket }));
 }

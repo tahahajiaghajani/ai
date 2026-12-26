@@ -322,6 +322,8 @@ internal static partial class ConditionReader
         var unit = money ? null : number.FirstOrDefault(Lexicon.Counted.Contains);
         if (phrase is null) return money ? "مبلغ" : unit switch { null => null, "درصد" => "درصد", "نفر" => "تعداد نفرات", _ => "تعداد " + unit };
         var words = ComposerText.Words(phrase);
+        // («کاهش قیمت بیش از ۱۰ درصد»: by how much, in hundredths — no amount of money)
+        if (unit == "درصد" && words.Length is > 1 and <= 4 && Lexicon.Read(words[0]) is "افزایش" or "کاهش" or "رشد" or "تغییر" or "تفاوت" or "اختلاف" or "نوسان") return "درصد " + phrase;
         if (!money && unit is null || words.Length > 3 || Measures.Contains(words[0]) || LabelTypes.Of(phrase) is "number" or "currency" or "percent" or "date" or "datetime") return phrase;
         var one = Many().Replace(phrase, "");
         return money ? "مبلغ " + one : unit switch { "درصد" => "درصد " + one, _ when TimeMeasure.Of(unit) is not null => $"تعداد {unit} {one}", _ => "تعداد " + phrase };

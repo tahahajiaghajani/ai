@@ -74,6 +74,8 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   content, any other tag unwrapped): the server cleans it when a schema is created, saved, restored and published
   and serves older versions cleaned (`Model/StaticHtml.cs`); the browser cleans it again before it shows it
   (`sanitizeHtml` in `FormRenderer.tsx`, the same lists).
+  A section or a tab that shows nothing now — its fields wait for a later step of the process or for a condition — is
+  left out with its title, on the page and on paper alike (`showsAny` in `FormRenderer.tsx`, `RecordPdf`).
 - **Context and defaults:** expressions (conditions, calculations, rules, defaults) read who fills the form and when:
   `$me`, `$myUnit`, `$myRoles`, `$today`, `currentUser()`, `currentUnit()`, `hasRole('code')`, `today()`, `age(date)`
   (whole Jalali years), and helpers by Persian names (`امروز()`, `من()`, `واحد_من()`, `نقش_دارد()`, `سن()`, `جمع()` …).

@@ -93,6 +93,9 @@ internal static class ReadingForms
 
     internal static PlanField Field(SaidLabel l, string step)
     {
+        // («جدول هزینه‌ها (تاریخ، شرح، مبلغ)»: rows of these)
+        if (l.Columns is { Count: > 0 } columns)
+            return new PlanField { Label = l.Label, Type = "grid", Step = step, Required = !l.Optional, Columns = [.. columns.Select(c => Column(Field(c, step)))] };
         var words = ComposerText.Words(l.Label);
         // «رسانه‌های هدف (سایت، خبرگزاری، …)»: more than one of them
         var many = l.Options.Count >= 2 && (words.Length > 1 && words[1] is "ها" or "های" || words.Length > 0 && (words[0].EndsWith("های", StringComparison.Ordinal) || words[0].EndsWith("ها", StringComparison.Ordinal)));
@@ -115,6 +118,15 @@ internal static class ReadingForms
             Required = l.Formula is null && type is not ("checkbox" or "switch") && (l.Must || !l.Optional && !(type is "file" or "files" && words.Any(w => w is "پیوست" or "ضمیمه" or "مستندات"))
                 && words is not (["توضیحات"] or ["توضیح"] or ["ملاحظات"] or ["یادداشت"] or [_, "تکمیلی"] or ["سایر", "توضیحات"])),
         };
+    }
+
+    /// <summary>A column of a table: a row holds no table and takes nothing from another list; whoever leaves a remark or a paper out may.</summary>
+    private static PlanField Column(PlanField f)
+    {
+        if (f.Type == "lookup") (f.Type, f.Lookup) = (f.Options.Count > 0 ? "select" : "text", null);
+        f.Check = null;
+        if (f.Type is "file" or "files" or "image") f.Required = false;
+        return f;
     }
 
     /// <summary>The type the text gives a field, held to what its name leaves no doubt of: «برآورد قیمت (عدد)» is money, «کد ملی (عدد)» a national code,

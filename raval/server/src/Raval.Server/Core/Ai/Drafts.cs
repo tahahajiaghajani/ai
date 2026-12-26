@@ -51,8 +51,9 @@ public sealed record OutlineSection(string? Title, IReadOnlyList<OutlineField> F
 /// <param name="Default">What stands there at first, as the person says it (a choice, a number, «بله», «امروز»).</param>
 /// <param name="Formula">How it is worked out from the other fields, their labels in brackets («[تعداد] * [قیمت واحد]»): nobody enters it.</param>
 /// <param name="Check">How it must stand to another field («&gt;= [تاریخ شروع]»).</param>
+/// <param name="Columns">grid: what each of its rows holds («جدول هزینه‌ها (تاریخ، شرح، مبلغ)»).</param>
 public sealed record OutlineField(string Label, string Type = "text", bool Required = false, IReadOnlyList<string>? Options = null, string? Help = null, string? List = null, string? Key = null,
-    decimal? Min = null, decimal? Max = null, int? MinLength = null, int? MaxLength = null, string? Default = null, string? Formula = null, string? Check = null);
+    decimal? Min = null, decimal? Max = null, int? MinLength = null, int? MaxLength = null, string? Default = null, string? Formula = null, string? Check = null, IReadOnlyList<OutlineField>? Columns = null);
 
 /// <param name="Reused">Labels of the fields taken from the organisation's own.</param>
 /// <param name="Similar">Its published forms like this one, the likest first.</param>

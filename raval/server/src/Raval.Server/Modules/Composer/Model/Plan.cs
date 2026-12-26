@@ -267,8 +267,14 @@ public sealed class PlanField
     /// <summary>A number nobody enters: how it is worked out from other information of the form, their labels in brackets («[تعداد] * [قیمت واحد]»,
     /// «([امتیاز فنی] + [امتیاز مالی]) / 2», the days from one date to another «[تاریخ پایان] - [تاریخ شروع] + 1»).</summary>
     public string? Formula { get; set; }
-    /// <summary>How it must stand to another of the form: «&gt;= [تاریخ شروع]»، «&lt;= [تعداد درخواستی]».</summary>
+    /// <summary>How it must stand to another of the form: «&gt;= [تاریخ شروع]»، «&lt;= [تعداد درخواستی]»; a date also to the day it is entered: «&gt;= [امروز]».</summary>
     public string? Check { get; set; }
+    /// <summary>grid: what each of its rows holds («جدول هزینه‌ها (تاریخ، شرح، مبلغ)»). A column's own <see cref="Formula"/> is over the others of its row; the form's
+    /// formulas name all of a column together («[جدول هزینه‌ها › مبلغ]»: their sum).</summary>
+    public List<PlanField> Columns { get; set; } = [];
+
+    /// <summary>What stands between a table and its column in a formula.</summary>
+    public const char OfTable = '›';
 }
 
 /// <summary>The person's answer to a <see cref="ComposerQuestion"/>.</summary>

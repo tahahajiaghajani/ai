@@ -769,6 +769,7 @@ public static partial class PlanParser
     public static void KeepSettings(IEnumerable<PlanForm> before, IEnumerable<PlanForm> now)
     {
         var told = before.SelectMany(f => f.Sections).SelectMany(s => s.Fields).ToList();
+        KeepTables(told, [.. now]);
         var here = now.SelectMany(f => f.Sections).SelectMany(s => s.Fields).ToList();
         // (over the labels these forms have; what names another is not kept)
         string? Over(string? said)
@@ -778,6 +779,9 @@ public static partial class PlanParser
             var over = InBrackets().Replace(said, m =>
             {
                 if (here.Find(x => SameLabel(x.Label, m.Groups[1].Value)) is { } x) return $"[{x.Label}]";
+                // («[جدول هزینه‌ها › مبلغ]»: a column of a table; and the day)
+                if (m.Groups[1].Value.Split(PlanField.OfTable) is [var table, var column] && here.Find(x => SameLabel(x.Label, table)) is { } t && t.Columns.Find(c => SameLabel(c.Label, column)) is { } of) return $"[{t.Label} {PlanField.OfTable} {of.Label}]";
+                if (SameLabel(m.Groups[1].Value, Reading.FieldRule.Today)) return m.Value;
                 whole = false;
                 return m.Value;
             });
@@ -794,6 +798,27 @@ public static partial class PlanParser
             if (f.Formula is not null || Over(was.Formula) is not { } formula) continue;
             f.Formula = formula;
             f.Required = false;
+        }
+    }
+
+    /// <summary>
+    /// The tables the text has («جدول هزینه‌ها (تاریخ، شرح، مبلغ)»), where a model wrote the forms anew: one it wrote as a line or a list is a table again, one it left out is put back,
+    /// and what it made of a table's columns beside it — which the text names nowhere else — goes.
+    /// </summary>
+    private static void KeepTables(List<PlanField> told, List<PlanForm> now)
+    {
+        foreach (var was in told.Where(f => f.Columns.Count > 0))
+        {
+            var sections = now.SelectMany(f => f.Sections).ToList();
+            if (sections.Count == 0) return;
+            if (sections.SelectMany(s => s.Fields).FirstOrDefault(f => SameLabel(f.Label, was.Label)) is not { } here)
+            {
+                var into = sections.MaxBy(s => s.Fields.Count(f => (f.Step ?? "start") == (was.Step ?? "start")))!;
+                into.Fields.Add(was);
+            }
+            else if (!ReferenceEquals(here, was) && here.Columns.Count == 0) (here.Type, here.Columns, here.Options, here.Lookup) = ("grid", was.Columns, [], null);
+            foreach (var s in sections)
+                s.Fields.RemoveAll(f => f.Columns.Count == 0 && was.Columns.Any(c => SameLabel(c.Label, f.Label)) && !told.Any(t => SameLabel(t.Label, f.Label)));
         }
     }
 
@@ -877,7 +902,7 @@ public static partial class PlanParser
         }
     }
 
-    private static PlanField? Field(JsonObject o, HashSet<string> steps)
+    private static PlanField? Field(JsonObject o, HashSet<string> steps, bool nested = false)
     {
         var label = Short(Str(o["label"]) ?? Str(o["title"]) ?? Str(o["name"]), LabelLength);
         if (label is null) return null;
@@ -900,8 +925,16 @@ public static partial class PlanParser
             Check = Short(Str(o["check"]), TextLength),
         };
         if (field.Type == "lookup" && field.Lookup is null) field.Type = field.Options.Count > 0 ? "select" : "text";
+        // (a table and what each of its rows holds; a row holds no table)
+        if ((o["columns"] ?? o["components"]) is JsonArray columns && !nested)
+            field.Columns = [.. columns.OfType<JsonObject>().Select(c => Field(c, steps, nested: true)).OfType<PlanField>().DistinctBy(c => ComposerText.Norm(c.Label)).Take(MaxColumns)];
+        if (field.Columns.Count > 0) (field.Type, field.Options, field.Lookup) = ("grid", [], null);
+        else if (Str(o["type"]) is { } wanted && wanted.Trim().ToLowerInvariant() is "grid" or "table" or "repeater" or "list of rows") field.Type = "textarea";
         return field;
     }
+
+    /// <summary>The most columns of a table.</summary>
+    private const int MaxColumns = 15;
 
     private static int? Letters(JsonNode? of) => Num(of) is >= 0 and <= 100_000 and var n ? (int)n : null;
 

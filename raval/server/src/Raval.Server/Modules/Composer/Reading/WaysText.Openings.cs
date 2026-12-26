@@ -79,6 +79,16 @@ internal sealed partial class WaysText
         // «هم مسئول تدارکات استعلام می‌گیرد و هم کارشناس حقوقی قرارداد را آماده می‌کند»: at the same time
         On("^ {lead} ، هم {who} {a} و هم {who2} {b$}", m => m.Word("lead") is "بعد" or "پس" or "با" or "در" or "وقتی" && m.Words("lead").Count() <= 6 && Done(m, "a") && Done(m, "b") ? $"{m["lead"]}، {m["who"]} {m["a"]} و هم‌زمان {m["who2"]} {m["b"]}" : null),
         On("^ هم {who} {a} و هم {who2} {b$}", m => Done(m, "a") && Done(m, "b") ? $"{m["who"]} {m["a"]} و هم‌زمان {m["who2"]} {m["b"]}" : null),
+        // «اگر قیمت بیش از ۱۰ درصد افزایش داشته باشد»: by how much it rose, no price of ten hundredths
+        On("^ <if> {x} <over> {num} درصد? افزایش/کاهش/رشد/تغییر/تفاوت/اختلاف داشته_باشد/داشته_باشه/داشت/دارد/یابد/بیابد/یافت/یافته_باشد/پیدا_کند/پیدا_کرد/کند/کرد/بکند/کرده_باشد ،?", Rose),
+        On("^ <if> {x} <over> {num} درصد? گران_تر/گرانتر/بیشتر/ارزان_تر/ارزانتر/کمتر شد/شود/شده_باشد/بشود/بشه/باشد/باشه/بود ،?", Rose),
+        // «… به کارمند خبر بده و تمام شود»: said as an order
+        On("به {app} خبر/اطلاع بده/بدید/بدین/بدهید/دهید/بدهند/بدن/بدهد ،? و پرونده/درخواست/کار/فرایند? تمام/تموم/بسته/مختومه/خاتمه می? شود/بشود/شه/بشه/میشود/میشه/یابد/پیدا_کند", m => $"به {m["app"]} اطلاع داده و پرونده بسته می‌شود"),
+        // «رئیس شعبه نظر می‌دهد، بعد رئیس شعبه مقصد. اگر هر کدام مخالفت کردند … تمام شود»: an opinion that decides is an approval
+        On("^ {x} نظر می? دهد/دهند/ده/دن/میدهد/میدهند/میده/میدن/بدهد/بدهند/بده/بدن . <if> {z}? مخالف بود/باشد/باشه/بودند/باشند/بودن/باشن ،? {rest$}", Opposed),
+        On("^ {x} نظر می? دهد/دهند/ده/دن/میدهد/میدهند/میده/میدن/بدهد/بدهند/بده/بدن . <if> {z}? مخالفت کرد/کردند/کند/کنند/کردن/کنن/کنه/داشت/داشتند/داشتن/داشته_باشند ،? {rest$}", Opposed),
+        On("^ {x} نظر می? دهد/دهند/ده/دن/میدهد/میدهند/میده/میدن/بدهد/بدهند/بده/بدن ،? و? {y$} . <if> {z}? مخالف بود/باشد/باشه/بودند/باشند/بودن/باشن ،? {rest$}", Opposed),
+        On("^ {x} نظر می? دهد/دهند/ده/دن/میدهد/میدهند/میده/میدن/بدهد/بدهند/بده/بدن ،? و? {y$} . <if> {z}? مخالفت کرد/کردند/کند/کنند/کردن/کنن/کنه/داشت/داشتند/داشتن/داشته_باشند ،? {rest$}", Opposed),
         // «سه نفر رأی می‌دهند. اگر حداقل دو نفر موافق بودند …»: how many of them it takes is a rule of the vote
         On("^ <if> {x} موافق/موافقت بودند/باشند/بود/باشد/بودن/باشن/کردند/کنند/داشتند ،? {rest$}", m => m.Words("x").Count() <= 6 && m.Holds("x", "نفر", "نفرشان", "عضو", "اعضا", "رای", "اکثریت", "بیشتر", "بیشترشان", "نصف", "نیمی") && !m.Holds("x", "هر", "همه") && (m.ApprovedBefore || m.VotedBefore) ? Voted(m) : null),
         // «اگر کارمند مدیر واحد باشد تأیید مدیر مستقیم لازم نیست و مستقیم به مدیر مالی می‌رود. در غیر این صورت …»: what is not needed is said by the other way
@@ -127,6 +137,35 @@ internal sealed partial class WaysText
         // «عملکرد او را با نمره ۱ تا ۱۰ ارزیابی می‌کند»
         On("{who} {x} را با? نمره/امتیاز از? {num} تا {num2} ارزیابی/بررسی/داوری/سنجش <do>", m => m.Words("x").Count() <= 6 ? $"{m["who"]} {m["x"]} را ارزیابی می‌کند و نمره ({m["num"]} تا {m["num2"]}) را ثبت می‌کند" : null),
     ];
+
+    /// <summary>What is said to happen when the time is over: somebody is told, or gets the work («کار به مدیر فناوری اطلاعات می‌رود»); null when it is something else.</summary>
+    private static string? PastDue(Said m)
+    {
+        if (m.Holds("to", "اگر", "وگرنه")) return null;
+        var w = m.Words("to").ToList();
+        if (w.Count > 3 && !w.Any(x => Lexicon.Inform.Contains(x) || Lexicon.Remind.Contains(x) || x is "گزارش" or "هشدار" or "تذکر") && w[0] is "کار" or "پرونده" or "درخواست" or "موضوع" && w[1] is "به" or "برای" or "پیش" or "نزد" && w[^1] is "رود" or "میرود" or "برود" or "بره" or "میره" or "شود" or "میشود" or "بشود" or "یابد"
+            && m.Lead("to", x => x is "رود" or "میرود" or "برود" or "بره" or "میره" or "می" or "شود" or "میشود" or "بشود" or "سپرده" or "داده" or "منتقل" or "ارجاع" or "واگذار" or "محول" or "انتقال" or "یابد" or "ارسال" or "فرستاده") is { Length: > 0 } whom && whom.IndexOf(' ') is > 0 and var space)
+            return $"{whom[(space + 1)..].Trim()} ارجاع می‌شود";
+        return w.Count <= 16 && w.Any(x => Lexicon.Inform.Contains(x) || Lexicon.Remind.Contains(x) || x is "ارجاع" or "هشدار" or "تذکر" or "گزارش") ? m["to"] : null;
+    }
+
+    /// <summary>By how much something rose or fell, compared: «افزایش قیمت بیشتر از ۱۰ درصد باشد»; null where no percentage is said.</summary>
+    private static string? Rose(Said m)
+    {
+        if (!m.Holds0("درصد") || m.Words("x").Count() is 0 or > 4 || m.Holds("x", "اگر", "که", "را", "از")) return null;
+        var how = m.Holds0("کاهش", "ارزان", "ارزانتر", "کمتر") ? "کاهش" : m.Holds0("تفاوت", "اختلاف") ? "تفاوت" : m.Holds0("تغییر") ? "تغییر" : "افزایش";
+        return $"اگر {how} {m["x"]} بیشتر از {m["num"].Replace("درصد", "", StringComparison.Ordinal).Trim()} درصد باشد، ";
+    }
+
+    /// <summary>What whoever gives an opinion decides: against it, and the case is refused. Whoever comes after them («بعد رئیس شعبه مقصد») does the same.</summary>
+    private static string? Opposed(Said m)
+    {
+        if (m.Words("z").Count() > 5 || m.Holds("x", "اگر", "که", "را") || m.Words("x").Count() > 12 || m.Holds("rest", "اگر") && m.Word("rest") == "و") return null;
+        // («…، بعدش رئیس شعبه مقصد»: only who comes next)
+        if (m.Has("y") && (m.Words("y").Count() > 7 || m.Words("y").Any(w => Lexicon.Finite.Contains(w) || Lexicon.JoinedVerb(w)))) return null;
+        var several = m.Has("y") || m.Holds("z", "کدام", "یکی", "هرکدام", "یک", "هریک", "یکیشان") || m.Holds("x", "و");
+        return $"{m["x"]} تأیید می‌کند{(m.Has("y") ? $" و {m["y"].TrimStart('و', ' ', '،')}" : "")}. اگر {(several ? "یکی از آن‌ها رد کرد" : "رد کرد")}، {m["rest"]}";
+    }
 
     /// <summary>A fault that sends the case back or ends it, then the case without one.</summary>
     private static bool BackElseOn(Said m) => m.Words("c").ToList() is { Count: <= 5 } c && c.Any(Lexicon.Findings.Contains) && (!m.Has("c2") || m.Words("c2").ToList() is { Count: <= 4 } other && other.Any(Lexicon.Findings.Contains))

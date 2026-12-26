@@ -44,7 +44,7 @@ internal static class LabelTypes
             || words.Length > 1 && words[0] == "حق" && Lexicon.Paired(words[0], words[1])) return "currency";
         // («تضمین لازم»، «وثیقه»: what they give, in words; «سررسید چک»: a day)
         if (words[0] == "سررسید") return "date";
-        if (words[0] is "یافته" or "توصیه" or "نقاط" || words.Length > 1 && words[0] == "راه" && words[1] == "حل") return "textarea";
+        if (words[0] is "یافته" or "توصیه" or "نقاط" or "توجیه" or "توجیهات" or "استدلال" || words.Length > 1 && words[0] == "راه" && words[1] == "حل") return "textarea";
         if (words[0] is "سقف" && !words.Any(w => w is "روز" or "تعداد" or "ماه")) return "currency";
         if (words[0] is "اسکن" or "کپی" or "نقشه" or "رزومه") return "file";
         if (words[0] == "فایل" || words[0] is "پیوست" or "مستندات" or "مدارک") return words[0] is "مستندات" or "مدارک" ? "files" : "file";

@@ -31,7 +31,7 @@ public class FieldReadingTests
     }
 
     private static string Written(PlanField f) =>
-        $"{f.Label}: {f.Type}{(f.Options.Count > 0 ? $" [{string.Join('/', f.Options)}]" : "")}{(f.Help is { Length: > 0 } help ? $" ({help})" : "")}{(f.Required ? "" : "?")}{Settings(f)}";
+        $"{f.Label}: {f.Type}{(f.Options.Count > 0 ? $" [{string.Join('/', f.Options)}]" : "")}{(f.Help is { Length: > 0 } help ? $" ({help})" : "")}{(f.Required ? "" : "?")}{Settings(f)}{(f.Columns.Count > 0 ? " {" + string.Join("; ", f.Columns.Select(Written)) + "}" : "")}";
 
     /// <summary>From where to where, how long, what stands there at first, how it is worked out, and what it is held to.</summary>
     private static string Settings(PlanField f) => string.Create(CultureInfo.InvariantCulture, $"{(f.Min is null && f.Max is null ? "" : $" <{f.Min}..{f.Max}>")}{(f.MinLength is null && f.MaxLength is null ? "" : $" #{f.MinLength}..{f.MaxLength}")}{(f.Default is { } first ? " :=" + first : "")}{(f.Formula is { } made ? " = " + made : "")}{(f.Check is { } held ? " " + held : "")}");

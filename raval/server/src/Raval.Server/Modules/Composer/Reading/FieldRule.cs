@@ -25,8 +25,12 @@ internal sealed partial record FieldRule
     public string? Given { get; init; }
     public IReadOnlyList<string> Options { get; init; } = [];
     public string? List { get; init; }
-    /// <summary>How it must stand to other information, and the words that name that («نباید از تعداد درخواستی بیشتر باشد»: at most as much).</summary>
+    /// <summary>How it must stand to other information, and the words that name that («نباید از تعداد درخواستی بیشتر باشد»: at most as much); no words: to
+    /// the day it is entered («از امروز به بعد»: <see cref="Day"/>).</summary>
     public (string Op, IReadOnlyList<int> Than)? Against { get; init; }
+
+    /// <summary>What a check names the day something is entered by («&gt;= [امروز]»).</summary>
+    public const string Today = "امروز";
 
     private static readonly HashSet<string> Musts = Lexicon.Set("اجباری الزامی ضروری"), Mays = Lexicon.Set("اختیاری دلخواه غیراجباری غیرالزامی غیرضروری");
     private static readonly HashSet<string> Letters = Lexicon.Set("کاراکتر کارکتر نویسه حرف رقم رقمی کلمه");
@@ -148,12 +152,34 @@ internal sealed partial record FieldRule
             if (w.Count == 2 && PersianAmount.TryParse(w[0], out var exact) && exact.Value is >= 1 and <= 4000) return new() { Least = (int)exact.Value, Most = (int)exact.Value };
             return LabelReader.Limits(text, at.SkipLast(1).ToList()) is { } length && (length.Max ?? 1) is >= 1 and <= 4000 && (length.Min ?? 1) is >= 0 and <= 4000 ? new() { Least = (int?)length.Min, Most = (int?)length.Max } : null;
         }
+        if (Day(w) is { } day) return new() { Against = (day, []) };
         if (LabelReader.Limits(text, at) is { } limits)
             // («بیشتر از صفر»: one at least)
-            return new() { Min = limits.Min == 0 && w[0] is "بیشتر" or "بزرگتر" ? 1 : limits.Min, Max = limits.Max, Unit = LabelReader.Measures.Contains(w[^1]) && !(w[^1] is "عدد") ? w[^1] : null };
+            return new() { Min = limits.Min == 0 && w[0] is "بیشتر" or "بیش" or "بزرگتر" or "بزرگ" or "بالاتر" or "بالای" ? 1 : limits.Min, Max = limits.Max, Unit = LabelReader.Measures.Contains(w[^1]) && !(w[^1] is "عدد") ? w[^1] : null };
         // «به ماه»، «ساعت»
         if (w is [var alone] && LabelReader.Measures.Contains(alone) || w is ["به" or "بر" or "حسب", var measure] && LabelReader.Measures.Contains(measure) || w is ["بر", "حسب", var by] && LabelReader.Measures.Contains(by)) return new() { Unit = w[^1] };
         return null;
+    }
+
+    /// <summary>«از امروز به بعد»، «نباید قبل از امروز باشد»، «نباید در گذشته باشد»، «تا امروز»: how a date stands to the day it is entered; null for anything else.</summary>
+    private static string? Day(IReadOnlyList<string> said)
+    {
+        var w = said.Where(x => !Is.Contains(x) && x is not ("تاریخ" or "حتما" or "فقط" or "باید" or "ان" or "روز")).ToList();
+        var not = w.Count > 0 && w[0] is "نباید" or "نمیتواند" or "نمیتونه" ? 1 : w.Count > 1 && w[0] == "نمی" && w[1] is "تواند" or "تونه" ? 2 : 0;
+        w = [.. w.Skip(not)];
+        if (w.Count > 1 && w[^1] == "تر") w = [.. w.SkipLast(2), w[^2] + "تر"];
+        return (not > 0, w) switch
+        {
+            (true, ["قبل" or "پیش" or "زودتر" or "کمتر", "از", "امروز"] or ["از", "امروز", "قبلتر" or "عقبتر" or "زودتر" or "کمتر" or "قبل" or "گذشته"]) => ">=",
+            (true, ["بعد" or "پس" or "دیرتر" or "بیشتر", "از", "امروز"] or ["از", "امروز", "جلوتر" or "بعدتر" or "دیرتر" or "بیشتر"]) => "<=",
+            (true, ["گذشته"] or ["در" or "برای" or "از", "گذشته"] or ["مربوط", "به", "گذشته"] or ["گذشته", "ها"]) => ">=",
+            (true, ["اینده"] or ["در" or "برای" or "از", "اینده"] or ["مربوط", "به", "اینده"]) => "<=",
+            (false, ["از", "امروز", "به", "بعد"] or ["امروز", "به", "بعد"] or ["امروز", "یا", "بعد", ..] or ["حداقل", "امروز"]) => ">=",
+            (false, ["از", "فردا", "به", "بعد"] or ["فردا", "به", "بعد"] or ["بعد" or "پس" or "دیرتر", "از", "امروز"] or ["حداقل", "فردا"] or ["در", "اینده"] or ["اینده"]) => ">",
+            (false, ["تا", "امروز"] or ["حداکثر", "امروز"] or ["حداکثر", "تا", "امروز"] or ["امروز", "یا", "قبل", ..] or ["در", "گذشته"] or ["گذشته"]) => "<=",
+            (false, ["قبل" or "پیش" or "زودتر", "از", "امروز"]) => "<",
+            _ => null,
+        };
     }
 
     /// <summary>Both; null when they say two different things of one.</summary>
@@ -173,7 +199,7 @@ internal sealed partial record FieldRule
     public SaidLabel On(SaidLabel l) => l with
     {
         Optional = Must is { } must ? !must : l.Optional, Must = Must ?? l.Must, Kind = Kind ?? (Options.Count > 0 && l.Kind is not null && !Chooses(l.Kind) ? null : l.Kind), Min = Min ?? l.Min, Max = Max ?? l.Max, Least = Least ?? l.Least, Most = Most ?? l.Most,
-        Unit = Unit ?? l.Unit, Given = Given ?? l.Given, List = List ?? l.List, Options = Options.Count > 0 ? Options : l.Options, YesNo = Kind is "checkbox" or "switch" || Kind is null && Options.Count == 0 && l.YesNo,
+        Unit = Unit ?? l.Unit, Given = Given ?? l.Given, List = List ?? l.List, Check = Against is { Than.Count: 0 } day ? $"{day.Op} [{Today}]" : l.Check, Options = Options.Count > 0 ? Options : l.Options, YesNo = Kind is "checkbox" or "switch" || Kind is null && Options.Count == 0 && l.YesNo,
     };
 
     // ================================================================== after the name
@@ -192,6 +218,13 @@ internal sealed partial record FieldRule
     [GeneratedRegex(@"(?<close>\))?\s+که\s+(?:پر\s*کردن(?:ش|\s+آن)?\s+)?(?<k>اختیاری|اجباری|الزامی|ضروری|دلخواه)(?<is>\s*(?:است|هست|باشد|باشه|نیست|نباشد)|[\s\u200c]?ه)(?!\p{L})")] private static partial Regex Asked();
     /// <summary>«مدت که حداکثر ۱۲ ماه است».</summary>
     [GeneratedRegex(@"(?<=(?<w>[\p{L}\u200c]+))\s+که\s+(?:باید\s+)?(?<l>(?:حداقل|حداکثر|بین|از)\s+[^،,.؛;()\n]{1,40}?)\s+(?:باشد|باشه|است)(?!\p{L})")] private static partial Regex Bounded();
+    /// <summary>«مدت که بیشتر از ۱۲ نشود»، «تعداد که نباید از ۵ کمتر باشد».</summary>
+    [GeneratedRegex(@"(?<=(?<w>[\p{L}\u200c]+))\s+که\s+(?:(?<not>نباید)\s+)?(?:(?<m>بیشتر|بالاتر|فراتر|بزرگ[\s\u200c]?تر|کمتر|پایین[\s\u200c]?تر|کوچک[\s\u200c]?تر)\s+از\s+(?<n>" + Amount + @")|از\s+(?<n>" + Amount + @")\s+(?<m>بیشتر|بالاتر|فراتر|بزرگ[\s\u200c]?تر|کمتر|پایین[\s\u200c]?تر|کوچک[\s\u200c]?تر))\s+(?<is>نباشد|نباشه|نشود|نشه|باشد|باشه|شود|بشود|بشه)(?!\p{L})")] private static partial Regex NotOver();
+    /// <summary>«تاریخ نیاز که نباید قبل از امروز باشد».</summary>
+    [GeneratedRegex(@"(?<=(?<w>[\p{L}\u200c]+))\s+که\s+(?<r>(?:(?:باید|نباید)\s+)?(?:(?:حداقل|حداکثر|از|تا|قبل|بعد|پس|پیش|در|مربوط|به|دیرتر|زودتر|تاریخ)\s+){0,4}(?:امروز|فردا|گذشته|آینده)(?:\s+(?:به\s+بعد|[\p{L}\u200c]+تر))?)\s+(?:باشد|باشه)(?!\p{L})")] private static partial Regex OfDay();
+    /// <summary>«تعداد که نباید صفر باشد»، «مبلغ که باید بزرگ‌تر از صفر باشد».</summary>
+    [GeneratedRegex(@"(?<=(?<w>[\p{L}\u200c]+))\s+که\s+(?:نباید\s+(?:صفر|۰|0)|(?:باید\s+)?(?:بیشتر|بزرگ[\s\u200c]?تر|بالاتر)\s+از\s+(?:صفر|۰|0))\s+(?:باشد|باشه)(?!\p{L})")] private static partial Regex OfZero();
+    private const string Amount = @"(?:[0-9۰-۹]|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|بیست|سی|چهل|پنجاه|شصت|هفتاد|هشتاد|نود|صد|هزار|دوازده|پانزده|بیست)(?:[^،,.؛;()\n]{0,40}?)";
 
     /// <summary>«نتیجه مصاحبه را قبول یا رد ثبت کند»، «سطح ریسک را کم، متوسط یا زیاد مشخص می‌کند».</summary>
     [GeneratedRegex(@"(?<l>(?<!\p{L})(?:نتیجه|نتیجهٔ|نتیجه‌ی|وضعیت|سطح|نوع|درجه|رتبه|اولویت|فوریت|شدت|رأی|رای|نظر)(?:\s+(?!را(?!\p{L})|و(?!\p{L}))[\p{L}\u200c]+){0,3}?)\s+(?:را|رو)\s+(?:به[\s\u200c]*صورت\s+)?(?<x>" + Item + @")(?:\s*[،,]\s*(?<x>" + Item + @"))*\s*(?:[،,]\s*)?\s(?:یا|و\s+یا)\s+(?<x>" + Item + @")\s+(?<v>ثبت|وارد|مشخص|تعیین|اعلام|انتخاب|می[\s\u200c]?نویسد|می[\s\u200c]?نویسه|بنویسد|بنویسه)(?!\p{L})")] private static partial Regex Either();
@@ -245,7 +278,12 @@ internal sealed partial record FieldRule
         });
         text = OfKind().Replace(text, m => $" ({m.Groups["k"].Value}{(m.Groups["in"].Success ? "، " + m.Groups["in"].Value : "")}){m.Groups["ra"].Value}");
         text = Asked().Replace(text, m => $"{(m.Groups["close"].Success ? "، " : " (")}{(m.Groups["is"].Value.Contains("نیست", StringComparison.Ordinal) || m.Groups["is"].Value.Contains("نباشد", StringComparison.Ordinal) ? "اختیاری" : m.Groups["k"].Value)})");
-        return Bounded().Replace(text, m => ComposerText.Words(m.Groups["w"].Value) is [.., var before] && (Lexicon.Finite.Contains(Lexicon.Read(before)) || Lexicon.JoinedVerb(Lexicon.Read(before))) ? m.Value : $" ({m.Groups["l"].Value})");
+        text = OfDay().Replace(text, m => Verb(m.Groups["w"].Value) ? m.Value : $" ({m.Groups["r"].Value})");
+        text = OfZero().Replace(text, m => Verb(m.Groups["w"].Value) ? m.Value : " (بیشتر از ۰)");
+        // («مدت که بیشتر از ۱۲ نشود»: one «نه» of the two makes it a limit)
+        text = NotOver().Replace(text, m => m.Groups["not"].Success == m.Groups["is"].Value.StartsWith('ن') || Verb(m.Groups["w"].Value) ? m.Value : $" ({(m.Groups["m"].Value[0] is 'ک' or 'پ' ? "حداقل" : "حداکثر")} {m.Groups["n"].Value})");
+        return Bounded().Replace(text, m => Verb(m.Groups["w"].Value) ? m.Value : $" ({m.Groups["l"].Value})");
+        static bool Verb(string words) => ComposerText.Words(words) is [.., var before] && (Lexicon.Finite.Contains(Lexicon.Read(before)) || Lexicon.JoinedVerb(Lexicon.Read(before)));
         static bool Names(string words) => ComposerText.Words(words) is [var first, ..] && Lexicon.Data.Contains(Lexicon.Read(first));
     }
 
@@ -306,7 +344,7 @@ internal sealed partial record FieldRule
         return null;
 
         bool Opens(int k) => Musts.Contains(W(k)) || Mays.Contains(W(k)) || W(k) is "غیر" or "باید" or "نباید" or "حداقل" or "حداکثر" or "بین" or "بصورت" or "کشویی" or "چندانتخابی" or "چند" or "عدد" or "عددی" or "متن" or "متنی" or "تاریخ" or "فایل" or "پیشفرض" or "نمیتواند" or "میتواند" or "فقط" or "رادیویی" or "خالی" or "نمیشود" or "نمیتونه" or "میتونه"
-            || W(k) == "از" && W(k + 1) is "نوع" or "فهرست" or "لیست" || W(k) is "دست" && W(k + 1) == "کم" || W(k) == "به" && W(k + 1) is "صورت" or "شکل" or "طور" || W(k) is "می" or "نمی" && W(k + 1) is "تواند" or "توانند" or "شود" or "تونه" || W(k) == "پیش" && W(k + 1) == "فرض" || text.Tokens[at[k]].Number;
+            || W(k) is "از" or "تا" && W(k + 1) is "امروز" or "فردا" || W(k) == "از" && W(k + 1) is "نوع" or "فهرست" or "لیست" || W(k) is "دست" && W(k + 1) == "کم" || W(k) == "به" && W(k + 1) is "صورت" or "شکل" or "طور" || W(k) is "می" or "نمی" && W(k + 1) is "تواند" or "توانند" or "شود" or "تونه" || W(k) == "پیش" && W(k + 1) == "فرض" || text.Tokens[at[k]].Number;
         List<List<int>> Apart(List<int> words)
         {
             var parts = new List<List<int>> { new() };
@@ -331,7 +369,8 @@ internal sealed partial record FieldRule
         static int Side(string w) => w switch { "بیشتر" or "بیش" or "بزرگتر" or "بالاتر" or "بعد" or "پس" or "دیرتر" => 1, "کمتر" or "کوچکتر" or "پایینتر" or "قبل" or "پیش" or "زودتر" => -1, _ => 0 };
         var (first, last) = (Side(text.Word(rest[0])), Side(text.Word(rest[^1])));
         var than = first != 0 && text.Word(rest[1]) == "از" ? rest[2..] : last != 0 && text.Word(rest[0]) == "از" ? rest[1..^1] : [];
-        if (than.Count is 0 or > 6 || than.Any(i => text.Tokens[i].Number) || !known(than)) return null;
+        // (a total is made of the others later; what the text does not have at all is told: ProcessReading.HeldToTotals)
+        if (than.Count is 0 or > 6 || than.Any(i => text.Tokens[i].Number) || !known(than) && !(text.Word(than[0]) is "جمع" or "مجموع" or "سقف" || Lexicon.Data.Contains(text.Word(than[0])) && than.Count > 1)) return null;
         var more = (first != 0 && text.Word(rest[1]) == "از" ? first : last) > 0;
         return new() { Against = (not > 0 ? more ? "<=" : ">=" : more ? ">" : "<", than) };
     }
@@ -341,13 +380,15 @@ internal sealed partial record FieldRule
     {
         string W(int k) => k >= 0 && k < at.Count ? text.Word(at[k]) : "";
         if (Held(text, at, known) is { } held) return held;
+        if (Day([.. at.Select(text.Word)]) is { } day) return new() { Against = (day, []) };
         var not = W(0) is "نباید" or "نمیتواند" or "نمیشود" or "نمیتونه" ? 1 : W(0) == "نمی" && W(1) is "تواند" or "توانند" or "شود" or "تونه" ? 2 : 0;
         if (not == 0) return at.Count == 0 ? null : Of(text, W(0) == "باید" ? [at[0], .. Turned(at[1..])] : at);
         var rest = Turned(at[not..]);
         if (rest.Count > 0 && text.Word(rest[0]) == "خالی" && rest.Count <= 2) return new() { Must = true };
         if (rest.Count == 1 && text.Word(rest[0]) == "منفی") return new() { Min = 0 };
+        if (rest.Count == 1 && text.Word(rest[0]) is "صفر" or "0") return new() { Min = 1 };
         // «نباید بیشتر از ۱۲ باشد» is «حداکثر ۱۲»
-        return rest.Count > 1 && Piece(text, rest) is { } limit && (limit.Min is null) != (limit.Max is null) && text.Word(rest[0]) is "بیشتر" or "بیش" or "کمتر" or "بالای" or "زیر"
+        return rest.Count > 1 && Piece(text, rest) is { } limit && (limit.Min is null) != (limit.Max is null) && text.Word(rest[0]) is "بیشتر" or "بیش" or "کمتر" or "بالای" or "زیر" or "بزرگتر" or "بزرگ" or "کوچکتر" or "کوچک" or "بالاتر" or "پایینتر" or "پایین"
             ? limit with { Min = limit.Max, Max = limit.Min } : null;
 
         // «از ۵۰ میلیون تومان بیشتر» is «بیشتر از ۵۰ میلیون تومان»

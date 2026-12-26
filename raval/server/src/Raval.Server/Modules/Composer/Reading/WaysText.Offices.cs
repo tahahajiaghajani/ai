@@ -26,8 +26,8 @@ internal sealed partial class WaysText
                 if (to >= SentenceEnd(i)) break;
                 if (Word(to) == "و") next = to + 1; else if (Pause(to)) next = to; else break;
             }
-            // (what «را» follows is worked on; a list of those who do it has a verb of several)
-            if (offices.Count > 0 && count > 1 && (others > 0 || offices.Count > 1) && (to >= SentenceEnd(i) || Word(to) is not ("را" or "رو")) && (given || Enumerable.Range(to, SentenceEnd(i) - to).Any(x => Several(Word(x))))) at.AddRange(offices);
+            // (what «را» follows is worked on; a list of those who do it has a verb of several; «… به مدیر مالی و اداری به مدیر منابع انسانی»: those are sent there)
+            if (offices.Count > 0 && count > 1 && (others > 0 || offices.Count > 1) && (to >= SentenceEnd(i) || Word(to) is not ("را" or "رو") && !(given && Word(to) == "به")) && (given || Enumerable.Range(to, SentenceEnd(i) - to).Any(x => Several(Word(x))))) at.AddRange(offices);
             i = Math.Max(i + 1, to);
         }
         if (at.Count == 0) return null;

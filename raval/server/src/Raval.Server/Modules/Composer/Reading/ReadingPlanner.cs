@@ -975,7 +975,7 @@ internal sealed partial class ReadingPlanner
 
     private static readonly Dictionary<string, string> Nominal = new()
     {
-        ["صادر"] = "صدور", ["پر"] = "تکمیل", ["داده"] = "ارائه", ["فرستاده"] = "ارسال", ["منتشر"] = "انتشار", ["اماده"] = "آماده‌سازی", ["برگزار"] = "برگزاری", ["مشخص"] = "تعیین", ["وارد"] = "ثبت",
+        ["صادر"] = "صدور", ["پر"] = "تکمیل", ["برطرف"] = "رفع", ["داده"] = "ارائه", ["فرستاده"] = "ارسال", ["منتشر"] = "انتشار", ["اماده"] = "آماده‌سازی", ["برگزار"] = "برگزاری", ["مشخص"] = "تعیین", ["وارد"] = "ثبت",
         ["تایید"] = "تأیید", ["ارایه"] = "ارائه", ["گرفته"] = "گرفتن", ["مستقر"] = "استقرار", ["نگاه"] = "بررسی", ["منتقل"] = "انتقال", ["چک"] = "کنترل", ["معرفی"] = "معرفی", ["اجرا"] = "اجرای", ["امضا"] = "امضای",
         ["هماهنگ"] = "هماهنگی", ["مسدود"] = "مسدودسازی", ["بسته"] = "بستن", ["باز"] = "باز کردن", ["باطل"] = "ابطال", ["منعقد"] = "انعقاد", ["نهایی"] = "نهایی‌سازی", ["فعال"] = "فعال‌سازی", ["ابلاغ"] = "ابلاغ", ["جمع"] = "جمع‌آوری",
     };
@@ -1179,7 +1179,7 @@ internal sealed partial class ReadingPlanner
                 if (noun is not null) { var at = c.At.FindIndex(from, i => text.Word(i) == noun); if (at >= 0) { if (at + 1 < to && !(at + 2 == to && text.Word(c.At[at + 1]) is "داده" or "گرفته")) { from = at + 1; } else to = at; } }
             }
             while (to > from && text.Word(c.At[to - 1]) is "خود" or "مربوطه") to--;
-            while (from < to && (text.Starts(c.At[from], Lexicon.Leads) > 0 || text.Word(c.At[from]) is "نیز" or "هم" or "باید" or "یک" || text.Tokens[c.At[from]].Number || Lexicon.Units.Contains(text.Word(c.At[from])) || text.Word(c.At[from]) is "ظرف" or "کاری" or "حداکثر" or "موظف" or "مکلف" or "ملزم" or "متعهد" or "است" or "اند" or "هستند")) from += Math.Max(1, text.Starts(c.At[from], Lexicon.Leads));
+            while (from < to && (text.Starts(c.At[from], Lexicon.Leads) > 0 || text.Word(c.At[from]) is "نیز" or "هم" or "باید" or "یک" or "هر" or "کدام" or "هرکدام" or "هریک" || text.Tokens[c.At[from]].Number || Lexicon.Units.Contains(text.Word(c.At[from])) || text.Word(c.At[from]) is "ظرف" or "کاری" or "حداکثر" or "موظف" or "مکلف" or "ملزم" or "متعهد" or "است" or "اند" or "هستند")) from += Math.Max(1, text.Starts(c.At[from], Lexicon.Leads));
             if (Thing(c.At.Skip(from).Take(Math.Max(0, to - from))) is { } thing) return thing;
             if (ra >= 0) return null;
         }

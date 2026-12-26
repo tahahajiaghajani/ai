@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Raval.Core.Persian;
 using Raval.Modules.Composer.Compile;
+using Raval.Modules.Composer.Model;
 using Raval.Modules.Composer.Pipeline;
 
 namespace Raval.Modules.Composer.Reading;
@@ -343,6 +344,24 @@ internal static partial class WorkedOut
         return (Days([first, last], label), first.Label.Label, last.Label.Label);
     }
 
+    private static readonly HashSet<string> Old = Lexicon.Set("فعلی قبلی قدیم قدیمی جاری پیشین سابق پایه اولیه کنونی"), New = Lexicon.Set("جدید پیشنهادی درخواستی توافقی توافق نهایی تازه آتی");
+
+    /// <summary>«اگر افزایش اجاره بیش از ۲۵ درصد باشد» where «اجاره فعلی» and «اجاره پیشنهادی» are entered and nobody enters by how much they differ: the
+    /// difference, in hundredths of the first where a percentage is meant; null where there is no such pair, or more than one.</summary>
+    public static (string Formula, string First, string Last)? OfChange(string label, IReadOnlyList<SaidLabel> labels)
+    {
+        var words = ComposerText.Words(label).Select(Lexicon.Read).ToList();
+        var falls = words.Contains("کاهش");
+        if (!falls && !words.Any(w => w is "افزایش" or "رشد" or "تغییر" or "اختلاف" or "تفاوت")) return null;
+        var about = words.Where(w => w is not ("درصد" or "میزان" or "مقدار" or "مبلغ" or "افزایش" or "کاهش" or "رشد" or "تغییر" or "اختلاف" or "تفاوت" or "نرخ" or "دو") && !Lexicon.Filler.Contains(w) && !Old.Contains(w) && !New.Contains(w)).ToList();
+        if (about.Count is 0 or > 3) return null;
+        var numbers = labels.Select((l, at) => new Entered(l, ReadingForms.Field(l, "start").Type, at)).Where(e => e.Number && about.All(w => e.Words.Any(x => ProcessText.SameWord(x, w)))).ToList();
+        if (numbers.Where(e => e.Words.Any(Old.Contains)).ToList() is not [var was] || numbers.Where(e => e.Words.Any(New.Contains)).ToList() is not [var now] || was == now) return null;
+        var (more, less) = falls ? (was, now) : (now, was);
+        var by = $"[{more.Label.Label}] - [{less.Label.Label}]";
+        return (words.Contains("درصد") ? $"({by}) / [{was.Label.Label}] * 100" : by, was.Label.Label, now.Label.Label);
+    }
+
     /// <summary>The days from the earlier of two dates to the later, both counted (nights are one fewer).</summary>
     private static string Days(List<Entered> two, string label)
     {
@@ -416,8 +435,21 @@ internal static partial class WorkedOut
             foreach (var g in groups) if (old is not null) g.Remove(old);
             to.Add(one);
         }
+        // (a total of what a table holds: its column added up — of what each row comes to where it holds how many and the price of one)
+        (string Formula, List<Entered> Of)? OfTable(string label)
+        {
+            if (Added(label, [.. groups.SelectMany((g, at) => g.Where(l => l.Columns is { Count: > 0 }).Select(l => (Table: l, At: at)))]) is not { } sum) return null;
+            if (sum.Row is { } row)
+                foreach (var g in groups)
+                    for (var i = 0; i < g.Count; i++)
+                        if (g[i].Columns is { } columns && g[i].Label == sum.Table.Label && !columns.Any(c => c.Label == row.Label)) g[i] = g[i] with { Columns = [.. columns, row] };
+            var one = new SaidLabel($"{sum.Table.Label} {PlanField.OfTable} {sum.Column}", [], null, false, sum.Table.From, sum.Table.To);
+            return ($"[{one.Label}]", [new Entered(one, sum.Money ? "currency" : "number", sum.At)]);
+        }
         foreach (var s in said)
         {
+            // («مبلغ هر ردیف = تعداد × قیمت واحد»: over the columns of one table)
+            if (s.Kind == 'x' && s.Of.Count > 1 && Row(s, groups)) continue;
             var all = All();
             // (the brackets stand after the last words before them)
             var words = ComposerText.Words(s.Label);
@@ -426,6 +458,7 @@ internal static partial class WorkedOut
             if (s.Kind is null && old?.Label.Formula is not null) continue;
             var name = old?.Label.Label ?? s.Label;
             var (formula, of, why) = Make(s, name, all);
+            if (formula is null && s.Of.Count <= 1 && OfTable(s.Of.Count == 1 ? $"جمع {s.Of[0].Words}" : name) is { } rows) (formula, of) = (rows.Formula, rows.Of);
             // («موجودی اول دوره + ورودی − خروجی»: what is added up is a number, whatever its name)
             if (formula is not null)
                 foreach (var e in of.Where(e => !e.Number && !e.Date))
@@ -433,10 +466,20 @@ internal static partial class WorkedOut
             if (formula is null) cannot?.Invoke(s, name, why ?? "شرح نمی‌گوید از چه حساب می‌شود", old is not null);
             else Put(name, old?.Label, formula, of);
         }
+        // («اقلام (نام کالا، تعداد، قیمت واحد، مبلغ کل)»: what each row comes to)
+        foreach (var g in groups)
+            for (var i = 0; i < g.Count; i++)
+                if (g[i].Columns is { } columns && columns.FirstOrDefault(c => c.Formula is null && Total(c.Label)) is { } comes
+                    && Derive(comes.Label, [.. columns.Where(c => c != comes).Select((c, at) => new Entered(c, ReadingForms.Field(c, "start").Type, at))]) is { Formula: { } made } && made.Contains('*'))
+                {
+                    g[i] = g[i] with { Columns = [.. columns.Select(c => c == comes ? c with { Formula = made, Kind = "currency", Must = false, Optional = false, Min = null, Max = null } : c)] };
+                    totalled?.Invoke(comes.Label);
+                }
         foreach (var total in All().Where(e => e.Label.Formula is null && e.Number && Total(e.Label.Label)).ToList())
         {
             // (whoever enters it after others gave its parts was asked to: it stays theirs)
             var (formula, of) = Derive(total.Label.Label, [.. All().Where(e => e.At <= total.At && e.Label != total.Label)]);
+            if (formula is null && OfTable(total.Label.Label) is { } rows) (formula, of) = (rows.Formula, rows.Of);
             if (formula is null || of.Max(e => e.At) != total.At) continue;
             Put(total.Label.Label, total.Label, formula, of);
             totalled?.Invoke(total.Label.Label);
@@ -446,8 +489,64 @@ internal static partial class WorkedOut
             var all = All();
             if (!Total(label) || all.Any(e => Total(e.Label.Label) && Telling(ComposerText.Words(label).Select(Lexicon.Read)).All(w => e.Words.Any(x => ProcessText.SameWord(x, w))))) continue;
             var (formula, of) = Derive(label, all);
+            if (formula is null && OfTable(label) is { } rows) (formula, of) = (rows.Formula, rows.Of);
             if (formula is not null) Put(label, null, formula, of);
         }
+    }
+
+    /// <summary>What each row of a table comes to, where it holds how many and the price of one.</summary>
+    private const string OfRow = "مبلغ ردیف";
+
+    /// <summary>
+    /// The column a total adds up («جمع کل هزینه‌ها» of «جدول هزینه‌ها (تاریخ، شرح، مبلغ)»، «جمع قیمت قطعات» of «قطعات (نام، تعداد، قیمت)»), and the column to be made for it where
+    /// each row comes to how many times the price of one; null where no table, or more than one, can be meant.
+    /// </summary>
+    private static (SaidLabel Table, int At, string Column, bool Money, SaidLabel? Row)? Added(string label, IReadOnlyList<(SaidLabel Table, int At)> tables)
+    {
+        static bool Same(string a, string b) => ProcessText.SameWord(a, b) || ProcessText.SameWord(Lexicon.Singular(a), Lexicon.Singular(b));
+        static string[] Of(string l) => [.. ComposerText.Words(l).Select(Lexicon.Read).Where(w => !Lexicon.Filler.Contains(w) && w is not ("جدول" or "جدولی" or "فهرست" or "لیست" or "ریز" or "ها" or "های" or "ی"))];
+        var words = Of(label).Where(w => !Totals.Contains(w) && w is not ("کل" or "نهایی" or "تمام" or "همه" or "این" or "ان")).ToList();
+        var found = new List<(SaidLabel Table, int At, string Column, bool Money, SaidLabel? Row)>();
+        foreach (var (table, at) in tables.DistinctBy(t => t.Table.Label))
+        {
+            var its = Of(table.Label);
+            var columns = table.Columns!.Select(c => (Said: c, Words: Of(c.Label), Field: ReadingForms.Field(c, "start"))).Where(c => LabelTypes.Counted(c.Field.Type)).ToList();
+            var counts = columns.Where(c => c.Field.Type != "currency" && c.Field.Type != "percent" && c.Words.Length > 0 && c.Words[0] is "تعداد" or "مقدار" or "متراژ" or "وزن" or "حجم").ToList();
+            var money = columns.Where(c => c.Field.Type == "currency").ToList();
+            // the words name the table, a column of it, or both; «مبلغ»، «هزینه» are any money
+            var named = columns.Where(c => words.Any(w => c.Words.Any(x => Same(x, w)))).ToList();
+            if (!words.All(w => its.Any(x => Same(x, w)) || named.Any(c => c.Words.Any(x => Same(x, w))) || money.Count > 0 && w is "مبلغ" or "مبالغ" or "هزینه" or "قیمت" or "ریالی")) continue;
+            var priced = counts.Count == 1 ? money.Where(c => c.Words.Any(w => w is "واحد" or "فی" or "نرخ") || c.Words is ["قیمت", ..] or ["بها", ..] or ["بهای", ..]).ToList() : [];
+            // («مبلغ کل» of each row is there already)
+            var whole = money.Where(c => !priced.Contains(c)).ToList();
+            var one = named.Count == 1 && !priced.Contains(named[0]) ? named[0] : whole.Count == 1 && (named.Count == 0 || named.All(money.Contains)) ? whole[0] : default;
+            if (one.Said is not null) found.Add((table, at, one.Said.Label, one.Field.Type == "currency", null));
+            else if (priced.Count == 1 && whole.Count == 0)
+                found.Add((table, at, OfRow, true, new SaidLabel(OfRow, [], null, false, -1, -1, Kind: "currency", Formula: $"[{counts[0].Said.Label}] * [{priced[0].Said.Label}]")));
+            else if (money.Count == 1) found.Add((table, at, money[0].Said.Label, true, null));
+            else if (money.Count == 0 && counts.Count == 1 && columns.Count == 1) found.Add((table, at, counts[0].Said.Label, false, null));
+        }
+        return found is [var only] ? only : null;
+    }
+
+    /// <summary>«مبلغ هر ردیف از ضرب تعداد در قیمت واحد به دست می‌آید» where these are columns of one table: a column worked out so; false when they are not.</summary>
+    private static bool Row(Said s, IReadOnlyList<List<SaidLabel>> groups)
+    {
+        foreach (var g in groups)
+            for (var i = 0; i < g.Count; i++)
+            {
+                if (g[i].Columns is not { Count: > 1 } columns) continue;
+                var all = columns.Select((c, at) => new Entered(c, ReadingForms.Field(c, "start").Type, at)).ToList();
+                var of = s.Of.Select(o => Named(o.Words, all)).ToList();
+                if (of.Any(e => e is null || !e.Number)) continue;
+                var name = ComposerText.Words(s.Label).Where(w => w is not ("هر" or "ردیف" or "سطر" or "قلم" or "کالا" or "مورد")).ToList() is { Count: > 0 } said && columns.FirstOrDefault(c => PlanParser.SameLabel(c.Label, string.Join(' ', said))) is { } there ? there.Label
+                    : columns.FirstOrDefault(c => PlanParser.SameLabel(c.Label, s.Label))?.Label ?? (ComposerText.Words(s.Label).Any(w => w is "ردیف" or "سطر" or "قلم" or "هر") ? OfRow : s.Label);
+                var formula = string.Concat(of.Select((e, n) => (n == 0 ? "" : $" {s.Of[n].Sign} ") + $"[{e!.Label.Label}]"));
+                var made = new SaidLabel(name, [], null, false, -1, -1, Kind: of.Any(e => e!.Money) ? "currency" : "number", Formula: formula);
+                g[i] = g[i] with { Columns = columns.Any(c => c.Label == name) ? [.. columns.Select(c => c.Label == name ? made : c)] : [.. columns, made] };
+                return true;
+            }
+        return false;
     }
 
     /// <summary>A total by its own name, which a text that names its parts too means to be worked out («جمع کل»، «مجموع امتیاز»، «مبلغ کل»).</summary>

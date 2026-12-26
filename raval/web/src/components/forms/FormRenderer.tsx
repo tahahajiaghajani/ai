@@ -467,13 +467,27 @@ export function FormRenderer({ schema, value, onChange, fieldStates, readOnly, e
 /** Keys of value fields inside a list of components (errors shown on tabs that hide them). */
 const keysIn = (list: Component[]) => new Set(flattenFields(list).map((f) => f.key));
 
+/** Whether something inside a list of components is shown (`shown` tells a field's), containers by their condition too: a
+ *  section or a tab whose fields all wait for a later step or a condition is left out, title and all, as in the server's
+ *  print (`RecordPdf.Fields`). `scope` should be exprScope(schema, data). */
+export function showsAny(list: Component[] | undefined, scope: Record<string, any>, shown: (f: FieldComponent) => boolean): boolean {
+  return (list ?? []).some((c) => {
+    if (!isContainer(c)) return shown(c as FieldComponent);
+    if (!blank(c.visibleIf) && !tryEval(c.visibleIf, scope, true)) return false;
+    const inner = c.type === "section" ? [c.components] : c.type === "columns" ? (c.columns ?? []).map((x) => x.components) : (c.tabs ?? []).map((x) => x.components);
+    return inner.some((l) => showsAny(l, scope, shown));
+  });
+}
+
 function Nodes({ list }: { list: Component[] }) {
-  const { scope, errors } = useCtx();
+  const { schema, scope, states, readOnly, errors } = useCtx();
+  const shows = (inside: Component[] | undefined) => showsAny(inside, scope, (f) =>
+    f.type === "html" || (f.type !== "divider" && fieldMode(f, scope, states, readOnly, true, filledBy(schema).has(f.key)).visible));
   return (
     <Row gutter={12}>
       {list.map((c) => {
         if (isContainer(c)) {
-          if (!blank(c.visibleIf) && !tryEval(c.visibleIf, scope, true)) return null;
+          if (!shows([c])) return null;
           let body: ReactNode;
           if (c.type === "section") {
             const inner = <Nodes list={c.components ?? []} />;
@@ -496,7 +510,7 @@ function Nodes({ list }: { list: Component[] }) {
             body = (
               <Tabs
                 style={{ marginBottom: 12 }}
-                items={(c.tabs ?? []).map((t) => {
+                items={(c.tabs ?? []).filter((t) => shows(t.components)).map((t) => {
                   const hasError = !!errors && Object.keys(errors).some((k) => keysIn(t.components ?? []).has(k));
                   return { key: t.key, label: hasError ? <Badge dot>{t.label}</Badge> : t.label, children: <Nodes list={t.components ?? []} />, forceRender: true };
                 })}

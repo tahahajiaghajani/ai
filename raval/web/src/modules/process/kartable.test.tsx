@@ -512,10 +512,12 @@ describe("the printable case file", () => {
           { type: "currency", key: "amount", label: "مبلغ" },
           { type: "text", key: "internal", label: "یادداشت داخلی" },
           { type: "nationalCode", key: "nid", label: "کد ملی" },
+          { type: "section", key: "review", label: "بررسی کارشناس", components: [{ type: "text", key: "opinion", label: "نظر کارشناس" }] },
+          { type: "section", key: "pay", label: "پرداخت", components: [{ type: "text", key: "receipt", label: "شمارهٔ رسید" }] },   // a later step's
         ],
       },
-      fieldStates: { internal: "hidden" },
-      data: { customer: "شرکت گاما", amount: 1500000000, nid: "••••5678" },
+      fieldStates: { internal: "hidden", receipt: "hidden" },
+      data: { customer: "شرکت گاما", amount: 1500000000, nid: "••••5678", opinion: "مناسب است" },
     },
     tasks: [
       { id: "t0", name: "بررسی کارشناس", kind: "user", status: "completed", nodeId: "review", createdAt: "2026-12-01T07:00:00Z", completedAt: "2026-12-01T07:30:00Z", slaStatus: "on_track", outcome: "done", completedByName: "سارا محمدی" },
@@ -545,7 +547,8 @@ describe("the printable case file", () => {
     expect([...page.div.querySelectorAll("bdi")].find((b) => b.textContent === "1405-00007")?.getAttribute("dir")).toBe("ltr");
 
     const fields = [...page.div.querySelectorAll("section")[0].querySelectorAll("tr")].map((r) => r.textContent!);
-    expect(fields).toEqual(["مشتریشرکت گاما", "مبلغ۱٬۵۰۰٬۰۰۰٬۰۰۰ ریال", "کد ملی••••5678"]);
+    expect(fields).toEqual(["مشتریشرکت گاما", "مبلغ۱٬۵۰۰٬۰۰۰٬۰۰۰ ریال", "کد ملی••••5678", "نظر کارشناسمناسب است"]);
+    expect([...page.div.querySelectorAll("section h5")].map((h) => h.textContent)).toEqual(["بررسی کارشناس"]);   // no title over nothing
 
     const signatures = [...page.div.querySelectorAll(".raval-signatures tbody tr")];
     expect(signatures).toHaveLength(2);
