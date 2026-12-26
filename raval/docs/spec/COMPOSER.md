@@ -571,7 +571,9 @@ draws them at random into whole processes: a rule is usually right in one compan
 `GrammarReadingTests` asks for every one of them right.
 
 **Texts nobody should write.** `No_text_makes_the_rules_throw` reads the sets cut off, shuffled, without their commas and run into each other;
-`A_text_made_to_be_slow_is_not` reads the longest text the API takes, made of the words the rules look at most.
+`A_text_made_to_be_slow_is_not` reads the longest text the API takes, made of the words the rules look at most, and
+`HeuristicPlannerTests` gives the heuristic planner the same length of spaces after «اگر» (its amount condition reads a field of up to twelve words
+between runs of space, so a run is read once).
 
 **Live run** (never a gate). `LiveScenarioTests` scores a real model on the scenarios through the pipeline and writes a report: `RAVAL_LIVE_AI` (an
 OpenAI-compatible address), `RAVAL_LIVE_MODEL`, `RAVAL_LIVE_SCENARIOS`, `RAVAL_LIVE_REPORT`, `RAVAL_LIVE_TIMEOUT` (seconds), `RAVAL_LIVE_FOLDER` (other

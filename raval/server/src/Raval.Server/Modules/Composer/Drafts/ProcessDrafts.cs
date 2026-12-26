@@ -52,7 +52,7 @@ public sealed class ProcessDrafts(IComposerCatalog catalog, IComposerDirectory d
             if (read.Doubts.Where(d => !read.Unread.Contains(d)).Take(4).ToList() is { Count: > 0 } doubts)
                 notes.Add($"این بخش‌های شرح را با اطمینان نخواندم؛ طرح را در این‌جا بررسی کنید: {string.Join("، ", doubts.Select(w => $"«{PlanParser.Short(w, 120)}»"))}");
         }
-        plan ??= HeuristicPlanner.Plan(text, [], snapshot, name);
+        plan ??= HeuristicPlanner.Plan(text, [], snapshot, name, ct);
         PlanParser.EnsureForms(plan, fillGaps: true);
         if (plan.Name.Length == 0) plan.Name = "فرایند پیشنهادی";
         var composition = await compiler.Compile(who, plan, snapshot, [], new CompileOptions { ProcessName = name, ProcessOnly = true }, ct);
