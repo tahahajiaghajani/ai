@@ -83,9 +83,11 @@ public class BackupHousekeepingTests(TestApp app) : IClassFixture<TestApp>
 
     /// <summary>
     /// The sweep takes the partial files this server writes and a crash left a day ago or more — a dump's or an export's in
-    /// the folder itself, an export's dump beside its package, a mirror copy's anywhere in blobs/ — and nothing else: not the
-    /// files of a `raval backup` or an upgrade's folder, nor what a link or junction in the folder leads to (another disk, a
-    /// share, another tool's unfinished transfers), nor a partial file younger than a day.
+    /// the folder itself, an export's dump beside its package, by the names the server writes them under, and a mirror
+    /// copy's anywhere in blobs/ — and nothing else: not another program's or an administrator's <c>*.partial</c> in the
+    /// folder (it may be a disk's root or a share other systems write their backups to), not the files of a `raval backup`
+    /// or an upgrade's folder, nor what a link or junction in the folder leads to (another disk, a share, another tool's
+    /// unfinished transfers), nor a partial file of the server's younger than a day.
     /// </summary>
     [DbFact]
     public async Task The_sweep_takes_only_the_partial_files_the_server_writes_in_its_folder()
@@ -110,18 +112,23 @@ public class BackupHousekeepingTests(TestApp app) : IClassFixture<TestApp>
         }
         var gone = new[]
         {
-            Old(Path.Combine(folder, $"raval-14050101-020000-{stamp}.dump.partial")),
-            Old(Path.Combine(folder, $"raval-export-14050101-020000-{stamp}.ravbak.partial")),
-            Old(Path.Combine(folder, $".raval-export-14050101-020000.ravbak.{stamp}.dump")),
+            Old(Path.Combine(folder, "raval-14050101-020000.dump.partial")),
+            Old(Path.Combine(folder, "raval-export-14050101-020000.ravbak.partial")),
+            Old(Path.Combine(folder, $".raval-export-14050101-020000.ravbak.{Guid.NewGuid():N}.dump")),
             Old(Path.Combine(folder, "blobs", $"s{stamp}", "ab", $"{stamp}.partial")),
         };
         var kept = new[]
         {
+            // an administrator's copy and other tools' unfinished transfers in the folder itself
+            Old(Path.Combine(folder, $"quarterly-copy-for-audit-{stamp}.zip.partial")),
+            Old(Path.Combine(folder, $"core-banking-{stamp}.bak.{stamp}.partial")),
+            Old(Path.Combine(folder, $"raval-14050101-020000-{stamp}.dump.partial")),
+            Old(Path.Combine(folder, $".raval-export-14050101-020000.ravbak.{stamp}.dump")),
             Old(Path.Combine(folder, $"raval-backup-before-change-{stamp}", "database.dump.partial")),
             Old(Path.Combine(folder, $"pre-upgrade-{stamp}", "raval.dump.partial")),
             Old(Path.Combine(elsewhere, "transfer.partial")),
         };
-        var fresh = Path.Combine(folder, $"fresh-{stamp}.partial");
+        var fresh = Path.Combine(folder, "raval-14050102-030000.dump.partial");
         File.WriteAllText(fresh, "partial");
         try
         {
@@ -137,7 +144,7 @@ public class BackupHousekeepingTests(TestApp app) : IClassFixture<TestApp>
             foreach (var dir in new[] { $"raval-backup-before-change-{stamp}", $"pre-upgrade-{stamp}", Path.Combine("blobs", $"s{stamp}") })
                 if (Directory.Exists(Path.Combine(folder, dir))) Directory.Delete(Path.Combine(folder, dir), true);
             Directory.Delete(elsewhere, true);
-            foreach (var f in gone.Append(fresh)) if (File.Exists(f)) File.Delete(f);
+            foreach (var f in gone.Concat(kept).Append(fresh)) if (File.Exists(f)) File.Delete(f);
         }
     }
 

@@ -1035,7 +1035,9 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package —; once a
   run's file is made and its row says so, what follows never fails it (`BackupService.Housekeep`: retention, which keeps
   the last earlier good dump and export beside the run's own however old, and the sweep, which removes the partial files
-  the server writes — in the folder itself and in `blobs/**` — that a crash left a day ago or more, follows no link or
+  the server writes — in the folder itself by the names it writes them under (`BackupService.Stray`: a dump's and an
+  export's `.partial` and an export's dump beside its package, never another program's or an administrator's `*.partial`
+  there), and in `blobs/**` — that a crash left a day ago or more, follows no link or
   junction, passes over a folder it may not list and never enters another folder there, such as a `raval backup` or
   upgrade folder; what goes wrong is logged)), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
   encrypted with a passphrase — PBKDF2-HMAC-SHA512 600 000, AES-256-GCM, `MasterKeyEscrow` — taken and tested by a

@@ -374,21 +374,22 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
     }
 
     /// <summary>
-    /// What a crash left a day ago or more, of what this server writes in its backups folder: partial dumps and exports and
-    /// an export's dump written beside its package (in the folder itself), and partial copies of the mirror's files
-    /// (<c>blobs/**</c>). Nothing else is looked through — not a <c>raval backup</c> folder an administrator keeps there
-    /// (locked to administrators), the upgrades' or the audit archive's folders, nor a link or junction to elsewhere — and a
-    /// folder that cannot be read is passed over: the sweep never throws.
+    /// What a crash left a day ago or more, of what this server writes in its backups folder: in the folder itself the
+    /// partial dumps and exports and an export's dump written beside its package, by the names it writes them under
+    /// (<see cref="Stray"/>), and partial copies of the mirror's files (<c>blobs/**</c>, the mirror being the server's
+    /// alone). Nothing else is touched — not another program's or an administrator's <c>*.partial</c> in the folder (a
+    /// disk's root or a share other systems write to), not a <c>raval backup</c> folder an administrator keeps there
+    /// (locked to administrators), the upgrades' or the audit archive's folders, nor a link or junction to elsewhere — and
+    /// a folder that cannot be read is passed over: the sweep never throws.
     /// </summary>
     private void SweepStrays(string folder)
     {
         var cutoff = DateTime.UtcNow.AddDays(-1);
-        Sweep(folder, "*.partial", recurse: false);
-        Sweep(folder, ".raval-export-*.ravbak.*.dump", recurse: false);
+        Sweep(folder, "*", recurse: false, Stray);
         var mirror = Path.Combine(folder, "blobs");
-        if (Directory.Exists(mirror)) Sweep(mirror, "*.partial", recurse: true);
+        if (Directory.Exists(mirror)) Sweep(mirror, "*.partial", recurse: true, _ => true);
 
-        void Sweep(string root, string pattern, bool recurse)
+        void Sweep(string root, string pattern, bool recurse, Func<string, bool> ours)
         {
             // links and junctions are not followed (they lead out of the folder), and a folder the service may not list
             // is skipped instead of ending the sweep
@@ -396,12 +397,22 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             try
             {
                 foreach (var stray in Directory.EnumerateFiles(root, pattern, options))
-                    try { if (File.GetLastWriteTimeUtc(stray) < cutoff) File.Delete(stray); }
+                    try { if (ours(Path.GetFileName(stray)) && File.GetLastWriteTimeUtc(stray) < cutoff) File.Delete(stray); }
                     catch (Exception e) { log.LogDebug(e, "could not remove the partial file {File}", stray); }
             }
             catch (Exception e) { log.LogWarning(e, "could not look through {Folder} for partial files", root); }
         }
     }
+
+    /// <summary>A name the server writes a file under in its backups folder until the file is whole: a dump's
+    /// (<c>raval-&lt;date&gt;-&lt;time&gt;.dump.partial</c>), an export's package
+    /// (<c>raval-export-&lt;date&gt;-&lt;time&gt;.ravbak.partial</c>) and the dump written beside it
+    /// (<c>.raval-export-&lt;date&gt;-&lt;time&gt;.ravbak.&lt;32 hex digits&gt;.dump</c>, <see cref="BackupPackage.Write"/>).</summary>
+    internal static bool Stray(string name) => StrayName().IsMatch(name);
+
+    [System.Text.RegularExpressions.GeneratedRegex(
+        @"\A(?:raval-[0-9]{8}-[0-9]{6}\.dump\.partial|raval-export-[0-9]{8}-[0-9]{6}\.ravbak\.partial|\.raval-export-[0-9]{8}-[0-9]{6}\.ravbak\.[0-9a-f]{32}\.dump)\z")]
+    private static partial System.Text.RegularExpressions.Regex StrayName();
 
     private async Task Alert(string error, CancellationToken ct)
     {
