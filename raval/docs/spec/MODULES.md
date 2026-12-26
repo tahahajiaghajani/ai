@@ -1041,7 +1041,8 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   any round, the room it takes is asked of the disk — `Reserve` — and one that would not leave 2 GB is not begun; and a
   check at each write's end) and
   is stopped — pg_dump killed, the copy ended — failing with the reason and taking away what it wrote, before the room
-  falls under 2 GB (`raval export` too, unless `--force`); the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
+  falls under 2 GB (`raval export` and `raval backup` too, whose `--force` passes over the estimate and never over the
+  watch); the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
   share is measured as itself, never as its path's root; on Linux named by its mount, whose name the system lists with
   a space, a tab, a new line or a backslash escaped — read back), for the health page, the metrics and the alerts too; a run that
   fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package —; once a
@@ -1100,8 +1101,11 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   self-signed certificate for the host name), app service `Raval` (`sc.exe`, virtual account, delayed auto
   start, recovery restart, depends on RavalDB), firewall rule, `setup-url.txt` with the first-run link, model
   files found next to the installer copied to `<data>\models`. `raval uninstall [--purge]`, `raval status`,
-  `raval backup [--out] [--force]` (raval.json copied without its secrets: no backup holds the master key; like
-  `raval export`, it writes nothing that would leave under 2 GB free on its folder's disk unless `--force`), `raval restore
+  `raval backup [--out] [--no-blobs] [--force]` (raval.json copied without its secrets: no backup holds the master key;
+  like `raval export`, it writes nothing the estimate says would leave under 2 GB free on its folder's disk unless
+  `--force`, and forced or not it watches the disk while it writes — pg_dump killed, a file not copied — and takes its
+  folder away once stopped; `--force --no-blobs`, the dump alone, records the dump's size when the estimate refused the
+  nightly backup), `raval restore
   <file>` (stops the service; a backup or a package restored as a package uploaded on the Operations page is, into
   `<db>__restore` as the application's account and swapped, `docs/spec/DEMO.md` §2.3; keeps the server's key for a
   backup of it, adopts the escrowed key of `--key-file` on other hardware, refuses before replacing anything otherwise

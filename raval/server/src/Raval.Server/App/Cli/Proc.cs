@@ -23,6 +23,9 @@ internal sealed class ProcOptions
     /// <summary>The program leaves a child running that inherited its output (pg_ctl start): do not wait for the
     /// output to end, only for the program to exit.</summary>
     public bool DetachedChildren { get; init; }
+    /// <summary>Kills the program and its children when cancelled (a watch of the disk that ran out of room): the run then
+    /// throws <see cref="OperationCanceledException"/>.</summary>
+    public CancellationToken Cancel { get; init; }
 }
 
 /// <summary>Runs a program with an argument list (no shell, no quoting by hand), logs its command line (secrets
@@ -80,13 +83,20 @@ internal static class Proc
         p.StandardInput.Close();
         p.BeginOutputReadLine();
         p.BeginErrorReadLine();
-        if (!p.WaitForExit(options.Timeout))
+        using (options.Cancel.Register(() =>
+               {
+                   try { p.Kill(entireProcessTree: true); } catch { /* already gone */ }
+               }))
         {
-            try { p.Kill(entireProcessTree: true); } catch { /* already gone */ }
-            throw new SetupException($"{name} did not finish within {options.Timeout.TotalSeconds:0} s");
+            if (!p.WaitForExit(options.Timeout))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { /* already gone */ }
+                throw new SetupException($"{name} did not finish within {options.Timeout.TotalSeconds:0} s");
+            }
+            if (options.DetachedChildren) Thread.Sleep(500); // the output that is there; the child keeps the pipe open
+            else p.WaitForExit(); // the asynchronous output readers finish
         }
-        if (options.DetachedChildren) Thread.Sleep(500); // the output that is there; the child keeps the pipe open
-        else p.WaitForExit(); // the asynchronous output readers finish
+        options.Cancel.ThrowIfCancellationRequested();
         List<string> copy;
         lock (gate) copy = [.. lines];
         var ok = options.OkCodes.Contains(p.ExitCode);
