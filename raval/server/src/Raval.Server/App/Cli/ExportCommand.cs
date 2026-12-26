@@ -54,7 +54,7 @@ internal static class ExportCommand
                 watch = new RoomWatch(folder, Measure,
                     $"the free room on the disk of {folder} fell under {BackupService.MinFreeLeft >> 30} GB while the package was written: the export was stopped and " +
                     "what it wrote removed. Give --out on a disk with room, free some room, or give --force to write it anyway.", CancellationToken.None);
-            var m = await BackupPackage.Write(o, o.Db.Database, o.BlobsDir, outFile, ExportService.Kind, watch?.Token ?? CancellationToken.None);
+            var m = await BackupPackage.Write(o, o.Db.Database, o.BlobsDir, outFile, ExportService.Kind, watch?.Token ?? CancellationToken.None, watch is null ? null : watch.Reserve);
             watch?.Check();
             watch?.Dispose();
             await Backups.Measured(o, "raval export", m.Dump.Bytes, tables, log);

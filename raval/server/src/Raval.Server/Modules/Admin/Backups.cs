@@ -104,7 +104,7 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
             File.Move(partial, path, overwrite: true);
             named = true;
             size = new FileInfo(path).Length;
-            (copied, var bytes, var total) = MirrorBlobs(Path.Combine(folder, "blobs"), watch.Token);
+            (copied, var bytes, var total) = MirrorBlobs(Path.Combine(folder, "blobs"), watch, watch.Token);
             watch.Check();
             watch.Dispose();
             var manifest = new JsonObject
@@ -410,8 +410,9 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         }
     }
 
-    /// <summary>Copies files the mirror does not have yet.</summary>
-    private (int Copied, long Bytes, int Total) MirrorBlobs(string target, CancellationToken ct)
+    /// <summary>Copies files the mirror does not have yet, each once the watch of the disk (<see cref="RoomWatch.Reserve"/>)
+    /// let it: a copy runs at the speed of the page cache, faster than the watch's rounds.</summary>
+    private (int Copied, long Bytes, int Total) MirrorBlobs(string target, RoomWatch watch, CancellationToken ct)
     {
         int copied = 0, total = 0;
         long bytes = 0;
@@ -419,6 +420,7 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         {
             total++;
             if (!lacking) continue;
+            watch.Reserve(length);
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
             try
             {

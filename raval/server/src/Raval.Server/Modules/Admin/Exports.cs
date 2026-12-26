@@ -86,7 +86,7 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
                 tables = await db.Use(c => BackupService.Tables(c, ct), ct);
             }
             watch = backups.Watch(folder, "خروجی کامل", ct);
-            manifest = await BackupPackage.Write(options, options.Db.Database, options.BlobsDir, path, Kind, watch.Token);
+            manifest = await BackupPackage.Write(options, options.Db.Database, options.BlobsDir, path, Kind, watch.Token, watch.Reserve);
             written = true;
             watch.Check();
             watch.Dispose();

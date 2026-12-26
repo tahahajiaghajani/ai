@@ -1036,7 +1036,10 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   `backup.failed`, naming a folder an earlier version kept in the settings as no longer used; so does a full export —
   the dump twice, in the package and beside it while it is written, and every attachment the database names — told to
   whoever asked for it; the room before a run being an estimate, the run also watches the disk while it writes
-  (`RoomWatch`: rounds as often as a gigabyte a second could take the room left, and a check at each write's end) and
+  (`RoomWatch`: rounds as often as a gigabyte a second, or twice the speed the disk was seen to fill, could take the room
+  left; before each attachment the mirror copies and each entry of a package, which the page cache writes faster than
+  any round, the room it takes is asked of the disk — `Reserve` — and one that would not leave 2 GB is not begun; and a
+  check at each write's end) and
   is stopped — pg_dump killed, the copy ended — failing with the reason and taking away what it wrote, before the room
   falls under 2 GB (`raval export` too, unless `--force`); the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
   share is measured as itself, never as its path's root; on Linux named by its mount, whose name the system lists with

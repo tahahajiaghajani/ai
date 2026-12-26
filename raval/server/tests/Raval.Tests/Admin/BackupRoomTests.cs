@@ -247,6 +247,83 @@ public class BackupRoomTests(TestApp app) : IClassFixture<TestApp>
     }
 
     /// <summary>
+    /// A copy quicker than the watch's rounds — the attachments' mirror, a package's entries, written at the speed of the
+    /// page cache — is stopped before it would take the disk under 2 GB, not found out once the phase ended. Before, the
+    /// watch measured as often as a gigabyte a second could take the room left (every fifth of a second at best) and at the
+    /// end of each phase: a run whose dump outgrew its estimate, or with another program writing to the disk, copied all
+    /// the attachments under the floor before it was stopped. Here another program takes half the attachments' room once
+    /// the check has passed: the backup and the export write what fits and stop, the disk never under the floor.
+    /// </summary>
+    [DbFact]
+    public async Task A_copy_quicker_than_the_rounds_is_stopped_before_it_takes_the_disk_under_the_floor()
+    {
+        app.Options.Db.PgBinDir = TestDb.PgBin;
+        var ct = CancellationToken.None;
+        var db = app.Database.Db;
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var exports = app.Services.GetRequiredService<ExportService>();
+        var store = app.Services.GetRequiredService<Raval.Core.Storage.BlobStore>();
+        var folder = backups.Folder();
+        Directory.CreateDirectory(folder);
+        var person = await app.CreateUser("bkr_fast", admin: true);
+        var saved = new List<string>();
+        long Bytes() => Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).Sum(f =>
+        {
+            try { return new FileInfo(f).Length; }
+            catch (IOException) { return 0; }
+        });
+        try
+        {
+            // a backup with room: the mirror has the attachments there are, and the dump is measured
+            backups.VolumeOf = _ => (100L << 30, 200L << 30);
+            await backups.Run("manual", null, null, ct);
+            // eight attachments of 4 MB the mirror lacks and the database names
+            var random = new Random(42);
+            for (var i = 0; i < 8; i++)
+            {
+                var content = new byte[4 << 20];
+                random.NextBytes(content);
+                saved.Add((await store.Save(new MemoryStream(content), $"scan-{i}.bin", "application/octet-stream", person, ct)).StoragePath!);
+            }
+            const long Attachments = 32L << 20;
+            foreach (var (run, needed) in new (Func<Task<System.Text.Json.Nodes.JsonObject>>, long)[]
+                     {
+                         (() => backups.Run("manual", null, null, ct), await db.Use(c => BackupService.DumpEstimate(c, ct), ct) + Attachments),
+                         (() => exports.Run(null, null, ct), await db.Use(c => BackupService.ExportNeeds(c, ct), ct)),
+                     })
+            {
+                // room for the run and a megabyte above the floor, of which another program takes half the attachments' once
+                // the check has passed: the dump fits, half the attachments do not
+                var start = BackupService.MinFreeLeft + needed + (1 << 20);
+                var used = Bytes();
+                var lowest = long.MaxValue;
+                var calls = 0;
+                backups.VolumeOf = _ =>
+                {
+                    var free = Interlocked.Increment(ref calls) == 1 ? start : start - Attachments / 2 - (Bytes() - used);
+                    lock (saved) lowest = Math.Min(lowest, free);
+                    return (free, 100L << 30);
+                };
+                var stopped = await Assert.ThrowsAsync<BackupFailedException>(run);
+                Assert.Contains("متوقف کرد", stopped.Message);
+                Assert.True(lowest >= BackupService.MinFreeLeft, $"the disk fell to {BackupService.MinFreeLeft - lowest} bytes under the floor");
+            }
+            // the backup copied what fitted before it stopped
+            var mirrored = saved.Count(p => File.Exists(Path.Combine(folder, "blobs", p.Replace('/', Path.DirectorySeparatorChar))));
+            Assert.InRange(mirrored, 1, 7);
+        }
+        finally
+        {
+            backups.VolumeOf = HealthRules.Volume;
+            // the other tests of the class count the attachments there are
+            await db.Exec("delete from core.blobs where storage_path = any(@saved)", new { saved = saved.ToArray() });
+            foreach (var file in saved.Select(p => p.Replace('/', Path.DirectorySeparatorChar))
+                         .SelectMany(p => new[] { Path.Combine(app.Options.BlobsDir, p), Path.Combine(folder, "blobs", p) }))
+                if (File.Exists(file)) File.Delete(file);
+        }
+    }
+
+    /// <summary>
     /// An install upgraded from a version before the measures (migration 0510) has none: its first nightly backup took the
     /// dump as a third of the tables' data — two or three times what its backups of the nights before wrote — and was
     /// refused on a disk they fitted; refused, it measured nothing, and so every night after. The newest good backup of the
@@ -431,6 +508,39 @@ public class RoomWatchTests
         Assert.Equal(TimeSpan.FromMilliseconds(200), RoomWatch.Interval(10 << 20));
         Assert.Equal(TimeSpan.FromMilliseconds(1024), RoomWatch.Interval(1L << 30));
         Assert.Equal(TimeSpan.FromSeconds(5), RoomWatch.Interval(100L << 30));
+        // a disk seen to fill faster than a gigabyte a second is watched as often as twice that speed could take the room left
+        Assert.Equal(TimeSpan.FromMilliseconds(1024), RoomWatch.Interval(1L << 30, 1 << 20));
+        Assert.Equal(TimeSpan.FromMilliseconds(500), RoomWatch.Interval(4L << 30, 4.0 * (1L << 30)));
+        Assert.Equal(TimeSpan.FromMilliseconds(200), RoomWatch.Interval(4L << 30, 64.0 * (1L << 30)));
+    }
+
+    /// <summary>
+    /// A write the run makes itself — a copied file, a package's entry, at the speed of the page cache — is asked before it
+    /// begins: one the room holds goes ahead, one that would take the disk under the floor stops the run before a byte of it
+    /// is written. Between reads of the disk the watch counts down what the run said it wrote and decides a stop on a fresh
+    /// read only, so writes that took less than they said (a compressed folder) go on.
+    /// </summary>
+    [Fact]
+    public void A_write_that_would_take_the_disk_under_the_floor_is_stopped_before_it_begins()
+    {
+        long written = 0;
+        using var watch = new RoomWatch("folder", _ => (BackupService.MinFreeLeft + (10L << 20) - Interlocked.Read(ref written), 100L << 30),
+            "فضا تمام شد", CancellationToken.None);
+        watch.Reserve(4 << 20);
+        Interlocked.Add(ref written, 4 << 20);
+        watch.Reserve(4 << 20);
+        Interlocked.Add(ref written, 4 << 20);
+        Assert.Equal("فضا تمام شد", Assert.Throws<InvalidOperationException>(() => watch.Reserve(4 << 20)).Message);
+        Assert.True(watch.RanOut);
+        Assert.True(watch.Token.IsCancellationRequested);
+        Assert.Throws<InvalidOperationException>(watch.Check);
+        Assert.Throws<InvalidOperationException>(() => watch.Reserve(1));
+
+        // the count says the room is gone, the disk says it is not: the writes go on
+        using var compressed = new RoomWatch("folder", _ => (BackupService.MinFreeLeft + (10L << 20), 100L << 30), "x", CancellationToken.None);
+        for (var i = 0; i < 6; i++) compressed.Reserve(4 << 20);
+        Assert.False(compressed.RanOut);
+        compressed.Check();
     }
 
     /// <summary>A disk whose room cannot be read is not watched, as the check before the run does not check it.</summary>
@@ -443,6 +553,7 @@ public class RoomWatchTests
         foreach (var watch in new[] { unreadable, unknown })
         {
             watch.Check();
+            watch.Reserve(1L << 40);
             Assert.False(watch.RanOut);
             Assert.False(watch.Token.IsCancellationRequested);
         }
