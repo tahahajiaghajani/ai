@@ -311,9 +311,10 @@ public class BacklogTests(TestApp app) : IClassFixture<TestApp>
             ("POST", "/api/reports/query"), ("POST", "/api/reports/nl"), ("POST", "/api/reports/{id:guid}/run"), ("POST", "/api/dashboards/{id:guid}/run"),
         })
             Assert.True(Line(method, route) == HeavyWork.Reports, $"{method} {route} is not in the line of report runs");
-        // a draft made from a description: the whole text read by rules on a processor, maybe a model asked (docs/spec/COMPOSER.md §9)
+        // a draft made from a description takes the line of drafts in its handler (DraftLine), not for the whole request: a model's answer,
+        // minutes of it, takes none of the processors the line is for (docs/spec/COMPOSER.md §9)
         foreach (var route in new[] { "/api/forms/ai/generate", "/api/processes/ai/generate" })
-            Assert.True(Line("POST", route) == HeavyWork.Drafts, $"POST {route} is not in the line of drafts");
+            Assert.True(Line("POST", route) is null, $"POST {route} holds a line while a model answers");
         // a plain read stays out of both
         Assert.Null(Line("GET", "/api/forms/{id:guid}/import/template"));
 
@@ -325,11 +326,55 @@ public class BacklogTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(laptop.DbPoolSize / 3, HeavyWork.ReportsLine(laptop).PermitLimit);
         Assert.Equal((2, 8), (HeavyWork.DraftsLine(laptop).PermitLimit, HeavyWork.DraftsLine(laptop).QueueLimit));
         Assert.Equal((6, 24), (HeavyWork.DraftsLine(large).PermitLimit, HeavyWork.DraftsLine(large).QueueLimit));
-        Assert.True(HeavyWork.IsLine(HeavyWork.Drafts));
+        Assert.False(HeavyWork.IsLine(HeavyWork.Drafts));
         Assert.Contains("پیش‌نویس", HeavyWork.Refusal(HeavyWork.Drafts, 30));
         Assert.Contains("کار سنگین", HeavyWork.Refusal(HeavyWork.Files, 30));
         Assert.Contains("۳۰ ثانیهٔ دیگر", HeavyWork.Refusal(HeavyWork.Reports, 30));
         Assert.Equal("۴ دقیقهٔ دیگر", Backlog.Wait(200));
+    }
+
+    /// <summary>
+    /// The line of drafts: a person has two in hand at most, the server works on the profile's number at once and lets four times as many
+    /// wait, and a draft waiting for a model gives its place to the next one, then waits its turn again — never refused once let in.
+    /// </summary>
+    [Fact]
+    public async Task DraftsTakeAPlaceOnlyForTheirOwnWorkAndAPersonHasTwoInHand()
+    {
+        var laptop = HardwareProfile.From(new HardwareInfo("test", "h", 8, 4, true, false, 16_384, 12_000, 100_000, []), new RavalOptions { Resources = { Profile = "laptop" } });
+        using var line = new DraftLine(laptop);
+        static Raval.Core.Auth.UserContext Person() => Raval.Core.Auth.UserContext.For(new Raval.Core.Auth.SessionUser(Guid.NewGuid(), "p", "p", null, false, true, false, "test"));
+        static async Task Busy(Task<DraftTurn> entering, string title)
+        {
+            var e = await Assert.ThrowsAsync<Raval.Core.Http.ApiException>(() => entering);
+            Assert.Equal((429, "busy", title), (e.Status, e.Code, e.Message));
+        }
+        var wait = TimeSpan.FromSeconds(30);
+        var (a, b) = (Person(), Person());
+        var a1 = await line.Enter(a);
+        var a2 = await line.Enter(a);
+        await Busy(line.Enter(a), DraftLine.Yours);
+        // both places are taken: the next person waits for one
+        var b1 = line.Enter(b);
+        Assert.False(b1.IsCompleted);
+        // a draft waiting for a model gives its place to them
+        var answer = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var model = a1.Outside(() => answer.Task);
+        var b1Turn = await b1.WaitAsync(wait);
+        // the waiting room is four times the places: past it a new draft is refused
+        var room = Enumerable.Range(0, HeavyWork.DraftsLine(laptop).QueueLimit).Select(_ => line.Enter(Person())).ToList();
+        Assert.DoesNotContain(room, r => r.IsCompleted);
+        await Busy(line.Enter(Person()), HeavyWork.Refusal(HeavyWork.Drafts, HeavyWork.RetryAfterSeconds));
+        // but one back from a model is not: it waits its turn behind them
+        answer.SetResult(7);
+        await Task.Delay(100);
+        Assert.False(model.IsCompleted);
+        b1Turn.Dispose();
+        a2.Dispose();
+        foreach (var r in room) (await r.WaitAsync(wait)).Dispose();
+        Assert.Equal(7, await model.WaitAsync(wait));
+        a1.Dispose();
+        // and once a person's drafts are made, their hands are free
+        (await line.Enter(a)).Dispose();
     }
 
     [Fact]

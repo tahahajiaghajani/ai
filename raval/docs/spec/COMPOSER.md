@@ -584,8 +584,12 @@ The composer makes a whole process. Two smaller agents make one half of it for a
 (`POST /api/processes/ai/generate`, the process designer). Neither saves anything. Each is for whoever may design what it drafts — a form:
 ManageLists on the workspace; a process: DesignProcess on the process being designed (`processId`, which is then not named as one like itself) or on
 the workspace it is to be made in (`workspaceId`) —, is audited without the words (`forms.ai_generate`, `process.ai_generate`: the length, what
-answered), and waits in the server's line of drafts (`HeavyWork.Drafts`, sized by the hardware, 429 `busy` past it): the rules read the whole text on a
-processor, for seconds when it is long, and a model may be asked. Both know what the organisation has through
+answered), and takes a place in the server's line of drafts (`Core/Resources/DraftLine.cs`: as many at once as the hardware's heavy requests, four
+times as many waiting, 429 `busy` past them) for what it does on the server's processors — the rules read the whole text, for seconds when it is long,
+and the draft is compiled. A model's answer is waited for without the place (`DraftTurn.Outside`), which the next draft takes meanwhile, and a draft
+back from a model waits its turn again without being refused; a person has two drafts in hand at most, their sessions and tokens together (a third is
+refused at once, 429 `busy`), so that one person's drafts waiting for a model hold up nobody else's, and nobody signed out reaches the line. The
+designer's window cancels its request when closed, which stops the server's work and the wait for the model. Both know what the organisation has through
 `Core/Ai/Drafts.cs` (`IFormDrafts`, `IProcessDrafts`), which `Modules/Composer/Drafts` implements over the same catalog, directory, rules and
 compiler as the composer — so a field, a list, a form or a process is used or named, not made twice, and everything is trimmed for the person asking.
 An API token may ask (these endpoints change nothing) but finds nobody, no group and no unit by name, and its prompt names none of them nor who holds a

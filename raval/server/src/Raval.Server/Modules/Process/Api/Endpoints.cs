@@ -8,7 +8,6 @@ using Raval.Core.Expressions;
 using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Modules;
-using Raval.Core.Resources;
 using Raval.Modules.Bpm.Dmn;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Bpm.Model;
@@ -177,7 +176,7 @@ public static class ProcessEndpoints
         });
 
         g.MapPost("/ai/generate", async (GenerateRequest input, UserContext who, ProcessAi ai, CancellationToken ct) =>
-            Results.Ok(await ai.Generate(who, input.Description, input.Name, input.WorkspaceId, input.ProcessId, ct))).RequireRateLimiting(HeavyWork.Drafts);
+            Results.Ok(await ai.Generate(who, input.Description, input.Name, input.WorkspaceId, input.ProcessId, ct)));
 
         g.MapPost("/messages", async (MessageRequest input, UserContext who, ProcessEngine engine, CancellationToken ct) =>
         {

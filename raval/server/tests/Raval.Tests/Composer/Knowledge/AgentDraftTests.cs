@@ -1,4 +1,7 @@
 using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Raval.Core.Resources;
 using Raval.Tests.Composer.Pipeline;
 using Raval.Tests.Infrastructure;
 
@@ -341,5 +344,64 @@ public class AgentDraftTests(BankTestApp app) : IClassFixture<BankTestApp>
         var own = await d.Client.PostJson("/api/processes/ai/generate", new { description = text, workspaceId = B.Workspace, processId = B.Process });
         Assert.DoesNotContain(own["similar"]!.AsArray(), p => S(p!.AsObject(), "key") == "qarz-loan");
         Assert.DoesNotContain(Texts(own["notes"]), n => n.Contains("فرایندی مانند این هست"));
+    }
+
+    /// <summary>
+    /// A draft waiting for a model keeps no place in the server's line of drafts, and one person has two drafts in hand at most (their
+    /// sessions and tokens together): as many people as the line works on at once, each waiting for the model, hold up neither a form the
+    /// rules read whole nor a third person, and one person's third draft is refused at once. Nobody signed out takes a place to wait in.
+    /// </summary>
+    [DbFact]
+    public async Task A_draft_waiting_for_a_model_keeps_no_place_in_the_line_and_one_person_has_two_in_hand_at_most()
+    {
+        app.Reset();
+        app.Rules = false;
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.Ai.Delay = (caller, ct) => caller.Feature == "process.generate" ? answer.Task.WaitAsync(ct) : Task.CompletedTask;
+        var limit = TimeSpan.FromSeconds(60);
+        int Asked() => app.Ai.Calls.Count(c => c.Caller.Feature == "process.generate");
+        async Task Until(int asked)
+        {
+            for (var i = 0; i < 1200 && Asked() < asked; i++) await Task.Delay(50);
+            Assert.Equal(asked, Asked());
+        }
+        Task<(int Status, JsonNode? Body)> Draft(HttpClient c) =>
+            c.Call(HttpMethod.Post, "/api/processes/ai/generate", new { description = Answers.Description, workspaceId = B.Workspace });
+        var waiting = new List<Task<(int Status, JsonNode? Body)>>();
+        var one = await app.Designer(B.Workspace);
+        try
+        {
+            var places = app.Services.GetRequiredService<HardwareProfile>().HeavyRequests;
+            for (var i = 0; i < places; i++) waiting.Add(Draft((await app.Designer(B.Workspace)).Client));
+            await Until(places);
+            // a form the rules read whole is made all the same, without a model
+            var maker = await app.Designer(B.Workspace);
+            var form = await Form(maker.Client, "فرم درخواست وام مسکن شامل نام متقاضی، کد ملی، مبلغ وام، شماره حساب و شماره همراه.").WaitAsync(limit);
+            Assert.Equal("rules", form["source"]!.GetValue<string>());
+            // nobody signed out waits in the line
+            var anonymous = app.App.GetTestClient();
+            anonymous.DefaultRequestHeaders.Add("X-Raval-Request", "1");
+            Assert.Equal(401, (await Draft(anonymous).WaitAsync(limit)).Status);
+
+            // one person: their second draft waits for the model as well, a third is refused at once, from a token of theirs too
+            for (var i = 0; i < DraftLine.PerPerson; i++) waiting.Add(Draft(one.Client));
+            await Until(places + DraftLine.PerPerson);
+            foreach (var c in new[] { one.Client, await app.TokenClient(one.User) })
+            {
+                var (status, body) = await Draft(c).WaitAsync(limit);
+                Assert.Equal((429, "busy"), (status, body.Code()));
+                Assert.Equal(DraftLine.Yours, body!["title"]!.GetValue<string>());
+            }
+            Assert.Equal(429, (await one.Client.Call(HttpMethod.Post, "/api/forms/ai/generate", new { workspaceId = B.Workspace, description = "فرم مرخصی شامل تاریخ شروع و تعداد روز" }).WaitAsync(limit)).Status);
+        }
+        finally
+        {
+            answer.TrySetResult();
+            app.Rules = true;
+        }
+        foreach (var (status, body) in await Task.WhenAll(waiting).WaitAsync(limit))
+            Assert.True(status == 200, $"{status}: {body?.ToJsonString()}");
+        // and once they are made, the person's hands are free
+        Assert.Equal(200, (await Draft(one.Client)).Status);
     }
 }
