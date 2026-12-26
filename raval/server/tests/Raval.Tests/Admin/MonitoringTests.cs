@@ -9,9 +9,11 @@ using Raval.Core.Access;
 using Raval.Core.Ai;
 using Raval.Core.Data;
 using Raval.Core.Hosting;
+using Raval.Core.Realtime;
 using Raval.Core.Resources;
 using Raval.Core.Settings;
 using Raval.Modules.Admin;
+using Raval.Modules.Identity;
 using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Admin;
@@ -424,6 +426,319 @@ public class HealthAlertTests(TestApp app) : IClassFixture<TestApp>
         {
             await Db.Exec("update core.jobs set status = 'cancelled', finished_at = now() where kind in ('test.mail', 'test.core_banking') and status = 'dead'");
             await Db.Exec("delete from core.health_alerts where key = 'jobs:dead'");
+        }
+    }
+
+    /// <summary>
+    /// An email whose host the outbound guard refuses (a relay on this server that raval.json's outbound.allowLocal does
+    /// not name, as after an upgrade) fails for good and its job ends without a retry: the health page's «notifications»
+    /// check and the alert notify:email tell it to the system's administrators, quoting the refusal and the entry the host
+    /// needs; one delivery that goes resolves it, and the alert's own failing email does not keep re-telling it.
+    /// </summary>
+    [DbFact]
+    public async Task EmailsTheOutboundGuardRefusesAreToldWithTheEntryTheirHostNeeds()
+    {
+        await Quiet();
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var before = await settings.Get<NotificationSettings>();
+        var person = await app.CreateUser("notify_refused");
+        await app.CreateUser("notify_admin", admin: true);
+        var admin = await app.Login("notify_admin");
+        await Db.Exec("update iam.users set email = 'notify_refused@bank.local' where id = @person", new { person });
+        try
+        {
+            await settings.Set(new NotificationSettings { EmailEnabled = true, SmtpHost = "169.254.0.25", SmtpPort = 25, FromAddress = "raval@bank.local" }, null);
+            var s = new MonitoringSettings();
+            var now = DateTime.UtcNow;
+            Assert.Equal("ok", (await Alerts.Signals(s, now, default)).Single(x => x.Key == "notify:email").Severity);
+
+            // a notification as every other: delivered through the queue, refused by the guard, its job done (no retry)
+            await app.Services.GetRequiredService<Notifier>().Send(Notice.Of(person, "system.test", "اعلان آزمایشی", "متن", "/me"));
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            while (await Db.Scalar<string?>("""
+                       select d.status from core.notification_deliveries d join core.notifications n on n.id = d.notification_id
+                       where n.user_id = @person and d.channel = 'email'
+                       """, new { person }) is null)
+            {
+                Assert.True(watch.Elapsed < TimeSpan.FromMinutes(1), "the email was not tried within a minute");
+                await Task.Delay(200);
+            }
+            Assert.Equal("failed", await Db.Scalar<string>("""
+                select d.status from core.notification_deliveries d join core.notifications n on n.id = d.notification_id where n.user_id = @person
+                """, new { person }));
+
+            var signal = (await Alerts.Signals(s, now, default)).Single(x => x.Key == "notify:email");
+            Assert.Equal("warning", signal.Severity);
+            Assert.Contains("outbound.allowLocal", signal.Message);
+            Assert.Contains("«169.254.0.25:25»", signal.Message);
+            Assert.Equal("ok", (await Alerts.Signals(s, now, default)).Single(x => x.Key == "notify:sms").Severity);
+            var check = (await admin.GetJson("/api/admin/health"))["checks"]!.AsArray().Single(c => c!.Str("key") == "notifications")!;
+            Assert.Equal("warning", check.Str("status"));
+            Assert.Contains("«169.254.0.25:25»", check.Str("message"));
+
+            // told after its delay, to the system's administrators, opening the delivery log
+            Assert.Equal(0, await Alerts.Apply([signal], s, now, default));
+            Assert.Equal(1, await Alerts.Apply([signal], s, now.AddMinutes(16), default));
+            var told = (await Notices("notify:email")).ToList();
+            Assert.NotEmpty(told);
+            Assert.All(told, n =>
+            {
+                Assert.Equal("هشدار: ارسال ایمیل ناموفق است", n.Title);
+                Assert.Contains("«169.254.0.25:25»", n.Body);
+                Assert.Equal("/admin/notifications?tab=log", n.Link);
+            });
+            // the alert's own emails fail too: the problem is the same, not news
+            await Db.Exec("update core.notification_deliveries set updated_at = now() where status = 'failed'");
+            Assert.Equal(0, await Alerts.Apply((await Alerts.Signals(s, now, default)).Where(x => x.Key == "notify:email").ToList(), s, now.AddMinutes(50), default));
+
+            // one email that goes: resolved after ten quiet minutes
+            var went = Guid.NewGuid();
+            await Db.Exec("""
+                insert into core.notifications (id, user_id, kind, title) values (@went, @person, 'system.test', 'رفت');
+                insert into core.notification_deliveries (notification_id, channel, status, target, attempts, sent_at, updated_at)
+                values (@went, 'email', 'sent', 'notify_refused@bank.local', 1, now(), now() + interval '1 second');
+                """, new { went, person });
+            var fine = (await Alerts.Signals(s, now, default)).Where(x => x.Key == "notify:email").ToList();
+            Assert.Equal("ok", Assert.Single(fine).Severity);
+            Assert.Equal(0, await Alerts.Apply(fine, s, now.AddMinutes(70), default));
+            Assert.Equal(1, await Alerts.Apply(fine, s, now.AddMinutes(81), default));
+            Assert.StartsWith("رفع شد: ", (await Notices("notify:email")).Last().Title);
+        }
+        finally
+        {
+            await settings.Set(before, null);
+            await Db.Exec("delete from core.health_alerts where key like 'notify:%'");
+        }
+    }
+
+    /// <summary>The SMS deliveries of a person, newest last.</summary>
+    private Task<IEnumerable<string>> SmsOf(Guid person, string kind) =>
+        Db.Query<string>("""
+            select d.status from core.notification_deliveries d join core.notifications n on n.id = d.notification_id
+            where n.user_id = @person and n.kind = @kind and d.channel = 'sms' order by d.updated_at, d.notification_id
+            """, new { person, kind });
+
+    /// <summary>Waits (a minute at most) until the person has <paramref name="count"/> SMS deliveries of the kind, and
+    /// returns the newest one's status.</summary>
+    private async Task<string> SmsTried(Guid person, string kind, int count)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while ((await SmsOf(person, kind)).Count() < count)
+        {
+            Assert.True(watch.Elapsed < TimeSpan.FromMinutes(1), $"the SMS ({kind}) was not tried within a minute");
+            await Task.Delay(200);
+        }
+        return (await SmsOf(person, kind)).Last();
+    }
+
+    /// <summary>
+    /// The step the health check, the alert and the installation guide give for a channel repaired — «ارسال اعلان
+    /// آزمایشی» — resolves it: the test goes on every channel that is on, whatever the template (the default one sends no
+    /// SMS) and the presser's preferences (none) say, and past the quiet hours; the answer says which channel cannot reach
+    /// the presser (no email address). So does a direct test send that goes, and a save of the delivery settings (the
+    /// success text, the body …) starts the count again, as one of the gateway's settings does.
+    /// </summary>
+    [DbFact]
+    public async Task AnSmsChannelRepairedIsResolvedByTheTestNotificationADirectTestOrASaveOfItsSettings()
+    {
+        await Quiet();
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var before = await settings.Get<NotificationSettings>();
+        var beforeDelivery = await settings.Get<Raval.Modules.Notifications.NotificationDeliverySettings>();
+        await using var gateway = new FakeSmsGateway { StatusCode = 400 };
+        var person = await app.CreateUser("sms_person");
+        var presser = await app.CreateUser("sms_presser", admin: true);
+        var admin = await app.Login("sms_presser");
+        await Db.Exec("""
+            update iam.users set mobile = '09120000001' where id = @person;
+            update iam.users set mobile = '09120000002', email = null where id = @presser;
+            insert into core.notification_prefs (user_id, kind, email, sms) values (@presser, '*', true, false) on conflict (user_id, kind) do update set sms = false;
+            insert into core.notification_templates (kind, name, email, sms, mandatory) values ('test.sms_kind', 'پیامک آزمون', false, true, true)
+            on conflict (kind) do update set email = false, sms = true, mandatory = true;
+            """, new { person, presser });
+        var notifier = app.Services.GetRequiredService<Notifier>();
+        var s = new MonitoringSettings();
+        async Task<AlertSignal> Sms() => (await Alerts.Signals(s, DateTime.UtcNow, default)).Single(x => x.Key == "notify:sms");
+        async Task Fails(int count)
+        {
+            gateway.StatusCode = 400;
+            await notifier.Send(Notice.Of(person, "test.sms_kind", "پیامک آزمون", "متن", "/me"));
+            Assert.Equal("failed", await SmsTried(person, "test.sms_kind", count));
+            Assert.Equal("warning", (await Sms()).Severity);
+            gateway.StatusCode = 200;
+        }
+        try
+        {
+            // the quiet hours are now: an SMS that is not mandatory waits
+            var tehran = Raval.Core.Persian.Jalali.ToTehran(DateTime.UtcNow);
+            await settings.Set(new Raval.Modules.Notifications.NotificationDeliverySettings
+            {
+                SmsQuietStart = tehran.AddHours(-1).ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture),
+                SmsQuietEnd = tehran.AddHours(2).ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture),
+            }, null);
+            await settings.Set(new NotificationSettings
+            {
+                EmailEnabled = true, SmtpHost = "127.0.0.1", SmtpPort = 25, FromAddress = "raval@bank.local",
+                SmsEnabled = true, SmsUrlTemplate = $"http://127.0.0.1:{gateway.Port}/send?to={{mobile}}&text={{text}}", SmsMethod = "GET",
+            }, null);
+
+            // the gateway refuses (a 4xx fails for good): told, with the step that resolves it
+            await Fails(1);
+            var told = (await Sms()).Message;
+            Assert.Contains("«ارسال اعلان آزمایشی»", told);
+            Assert.Contains("«ارسال مستقیم به یک نشانی»", told);
+            Assert.Contains("نخستین پیامکی که برود این هشدار را برطرف می‌کند", told);
+
+            // repaired (no setting saved), and the step taken: the test goes by SMS, and says why no email goes
+            var answer = await admin.PostJson("/api/admin/notifications/test-me", new { });
+            Assert.False(answer["complete"]!.GetValue<bool>());
+            Assert.Contains("پیامک آن به «09120000002» می‌رود", answer.Str("message"));
+            Assert.Contains("نشانی ایمیلی در نمایهٔ شما نیست", answer.Str("message"));
+            Assert.Equal("sent", await SmsTried(presser, "system.test", 1));
+            Assert.Contains(gateway.Requests, r => r.RequestLine.Contains("09120000002"));
+            Assert.Equal("ok", (await Sms()).Severity);
+
+            // failing again: a direct test that goes resolves it too
+            await Fails(2);
+            var direct = await admin.PostJson("/api/admin/notifications/test", new { channel = "sms", to = "09120000003" });
+            Assert.True(direct["ok"]!.GetValue<bool>());
+            Assert.Equal("ok", (await Sms()).Severity);
+
+            // and a save of the delivery settings starts the count again
+            await Fails(3);
+            await settings.Update<Raval.Modules.Notifications.NotificationDeliverySettings>(d => d.SmsSuccessText = "OK", null);
+            Assert.Equal("ok", (await Sms()).Severity);
+        }
+        finally
+        {
+            await settings.Set(before, null);
+            await settings.Set(beforeDelivery, null);
+            await Db.Exec("delete from core.notification_templates where kind = 'test.sms_kind'; delete from core.health_alerts where key like 'notify:%'");
+        }
+    }
+
+    /// <summary>
+    /// A save of the notification settings starts a channel's count again only when it changed one of that channel's own
+    /// settings: a save that changes nothing, or only the other channel's (the email footer, the SMTP port) or the quiet
+    /// hours, leaves the SMS channel's failures told — no SMS went and the cause is still there, so it is not resolved —,
+    /// and an SMS setting changed in either section starts it again.
+    /// </summary>
+    [DbFact]
+    public async Task OnlyASaveOfAChannelsOwnSettingsStartsItsCountAgain()
+    {
+        await Quiet();
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var before = await settings.Get<NotificationSettings>();
+        var beforeDelivery = await settings.Get<Raval.Modules.Notifications.NotificationDeliverySettings>();
+        var person = await app.CreateUser("sms_saves");
+        var s = new MonitoringSettings();
+        async Task<AlertSignal> Sms() => (await Alerts.Signals(s, DateTime.UtcNow, default)).Single(x => x.Key == "notify:sms");
+        async Task Fails() => await Db.Exec("""
+            with n as (insert into core.notifications (id, user_id, kind, title) values (gen_random_uuid(), @person, 'test.sms_saves', 'نرفت') returning id)
+            insert into core.notification_deliveries (notification_id, channel, status, target, attempts, last_error, updated_at)
+            select id, 'sms', 'failed', '0912', 1, 'درگاه پیامک کلید را نپذیرفت (401).', clock_timestamp() from n
+            """, new { person });
+        async Task StillTold(string after)
+        {
+            var sms = await Sms();
+            Assert.True(sms.Severity == "warning", $"after {after}: {sms.Severity} — {sms.Message}");
+        }
+        try
+        {
+            await settings.Set(new NotificationSettings
+            {
+                EmailEnabled = true, SmtpHost = "127.0.0.1", SmtpPort = 25, FromAddress = "raval@bank.local",
+                SmsEnabled = true, SmsUrlTemplate = $"http://127.0.0.1:9/send?to={{mobile}}&text={{text}}&k={Guid.NewGuid():N}", SmsMethod = "GET",
+            }, null);
+            await Fails();
+            await StillTold("the failure");
+
+            // nothing of the SMS channel changed: still told
+            await settings.Update<Raval.Modules.Notifications.NotificationDeliverySettings>(d => d.EmailFooter = "بانک نمونه " + Guid.NewGuid().ToString("N")[..6], null);
+            await StillTold("a save of the email footer");
+            await settings.Update<NotificationSettings>(_ => { }, null);
+            await StillTold("a save that changes nothing");
+            await settings.Update<NotificationSettings>(n => n.SmtpPort = 587, null);
+            await StillTold("a save of the SMTP port");
+            await settings.Update<Raval.Modules.Notifications.NotificationDeliverySettings>(d => d.SmsQuietStart = "23:30", null);
+            await StillTold("a save of the quiet hours");
+
+            // an SMS setting changed, in either section, starts the count again
+            await settings.Update<Raval.Modules.Notifications.NotificationDeliverySettings>(d => d.SmsSuccessText = "OK", null);
+            Assert.Equal("ok", (await Sms()).Severity);
+            await Fails();
+            await StillTold("the next failure");
+            await settings.Update<NotificationSettings>(n => n.SmsApiKey = "کلید تازه", null);
+            Assert.Equal("ok", (await Sms()).Severity);
+        }
+        finally
+        {
+            await settings.Set(before, null);
+            await settings.Set(beforeDelivery, null);
+            await Db.Exec("delete from core.notifications where user_id = @person; delete from core.health_alerts where key like 'notify:%'", new { person });
+        }
+    }
+
+    /// <summary>
+    /// A day of failures at a bank's volume is not read whole on every round of every server: the count stops past
+    /// <see cref="DeliveryHealth.CountCap"/> («بیش از ۱۰۰۰»), the newest error (the latest, and of two at one moment the
+    /// one written last) is read apart, and each read is a short range of the channel's entries of its index.
+    /// </summary>
+    [DbFact]
+    public async Task ADayOfFailuresIsCountedUpToItsCapAndReadFromItsIndex()
+    {
+        await Quiet();
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var before = await settings.Get<NotificationSettings>();
+        var person = await app.CreateUser("sms_load");
+        try
+        {
+            await settings.Set(new NotificationSettings { SmsEnabled = true, SmsUrlTemplate = "http://127.0.0.1:9/send?to={mobile}&text={text}" }, null);
+            // a busy day: deliveries that went by email, then 1 200 SMS that failed, each at its own moment
+            await Db.Exec("""
+                insert into core.notifications (id, user_id, kind, title) select gen_random_uuid(), @person, 'test.load', 'رفت' from generate_series(1, 20000);
+                insert into core.notification_deliveries (notification_id, channel, status, target, attempts, sent_at, updated_at)
+                select id, 'email', 'sent', 'a@bank.local', 1, now() - interval '2 hours', now() - interval '2 hours' from core.notifications where user_id = @person;
+                insert into core.notifications (id, user_id, kind, title) select gen_random_uuid(), @person, 'test.load_sms', 'نرفت' from generate_series(1, 1200);
+                """, new { person });
+            await Db.Exec("""
+                insert into core.notification_deliveries (notification_id, channel, status, target, attempts, last_error, updated_at)
+                select id, 'sms', 'failed', '0912', 1, 'خطای پیشین', clock_timestamp() from core.notifications where user_id = @person and kind = 'test.load_sms'
+                """, new { person });
+            Guid smaller = Guid.Parse("00000000-0000-0000-0000-00000000000a"), larger = Guid.Parse("ffffffff-ffff-ffff-ffff-fffffffffff0");
+            await Db.Exec("""
+                insert into core.notifications (id, user_id, kind, title) values (@smaller, @person, 'test.load_sms', 'نرفت'), (@larger, @person, 'test.load_sms', 'نرفت');
+                insert into core.notification_deliveries (notification_id, channel, status, target, attempts, last_error, updated_at)
+                values (@smaller, 'sms', 'failed', '0912', 1, 'خطای هم‌زمان', now()), (@larger, 'sms', 'failed', '0912', 1, 'خطای تازه‌ترین', now());
+                analyze core.notification_deliveries;
+                """, new { person, smaller, larger });
+
+            // counted up to one past the cap, not every failure of the day
+            var health = (await DeliveryHealth.Of(Db, await settings.Get<NotificationSettings>(), null, default)).Single(c => c.Channel == "sms");
+            Assert.Equal(DeliveryHealth.CountCap + 1, health.Failed);
+            var sms = (await Alerts.Signals(new MonitoringSettings(), DateTime.UtcNow, default)).Single(x => x.Key == "notify:sms");
+            Assert.Equal("warning", sms.Severity);
+            Assert.Contains("بیش از ۱۰۰۰ پیامک فرستاده نشد", sms.Message);
+            Assert.Contains("آخرین خطا: خطای تازه‌ترین", sms.Message);
+
+            // each read of the channel's deliveries walks its index in order (no bitmap of the whole range, no sort)
+            var plan = JsonNode.Parse(await Db.Scalar<string>("explain (format json) " + DeliveryHealth.FailingSql, DeliveryHealth.Args("sms")) ?? "[]")!;
+            var nodes = new List<JsonObject>();
+            void Walk(JsonNode? n)
+            {
+                if (n is not JsonObject o) return;
+                nodes.Add(o);
+                foreach (var child in o["Plans"]?.AsArray() ?? []) Walk(child);
+            }
+            Walk(plan[0]!["Plan"]);
+            var deliveries = nodes.Where(n => n["Relation Name"]?.GetValue<string>() == "notification_deliveries").ToList();
+            Assert.NotEmpty(deliveries);
+            Assert.All(deliveries, n => Assert.Equal("notification_deliveries_channel_idx", n["Index Name"]?.GetValue<string>()));
+        }
+        finally
+        {
+            await settings.Set(before, null);
+            await Db.Exec("delete from core.notifications where user_id = @person; delete from core.health_alerts where key like 'notify:%'", new { person });
         }
     }
 

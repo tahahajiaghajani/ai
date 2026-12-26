@@ -34,8 +34,10 @@ export function fmt(v: unknown, format?: string | null, unit?: string | null): s
 
 /** Compact numbers for axes, tiles and labels: «۱۲٫۵ میلیارد», «۳۴۰ هزار». */
 export function fmtCompact(v: unknown, format?: string | null): string {
+  // no value (an average of no rows) is «—», as fmt and the PDF's tiles write it — never Number(null)'s «۰ ساعت»
+  if (v === null || v === undefined || v === "") return "—";
   const n = typeof v === "number" ? v : Number(v);
-  if (!isFinite(n)) return v === null || v === undefined ? "" : String(v);
+  if (!isFinite(n)) return String(v);
   if (format === "percent") return faNum(round(n * 100, Math.abs(n) < 1 ? 1 : 0)) + "٪";
   if (format === "hours" || format === "days" || format === "seconds" || format === "mb") return fmt(n, format);
   const a = Math.abs(n);

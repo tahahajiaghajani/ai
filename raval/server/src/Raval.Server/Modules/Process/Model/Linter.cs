@@ -33,9 +33,13 @@ public static class Linter
 {
     public static readonly string[] AssignmentRules =
     [
-        "user", "candidates", "initiator", "initiatorRole", "roleInUnit", "initiatorManager", "previousAssigneeManager", "managerChain",
-        "unitManager", "expression", "variable", "lane", "roundRobin", "leastLoaded", "skill", "sameAs",
+        "user", "candidates", "initiator", "initiatorRole", "roleInUnit", "initiatorManager", "previousAssigneeManager", "personManager",
+        "managerChain", "unitManager", "expression", "variable", "lane", "roundRobin", "leastLoaded", "skill", "sameAs",
     ];
+
+    /// <summary>Rules that find a manager: with <c>skipSubject</c> one that would land on the person the step is about
+    /// (whom the person variable <c>subjectVariable</c> names, else the initiator) goes to the manager above them.</summary>
+    public static readonly string[] ManagerRules = ["unitManager", "initiatorManager", "personManager", "previousAssigneeManager", "managerChain"];
 
     /// <summary>Where a role-in-unit or unit-manager rule finds its unit.</summary>
     public static readonly string[] UnitSources = ["initiator", "fixed", "variable", "expression"];
@@ -388,13 +392,34 @@ public static class Linter
             "expression" when Missing("expression") => "عبارت خالی است",
             "expression" when expr.SyntaxError(a["expression"]!.GetValue<string>()) is { } se => "عبارت: " + se,
             "variable" when Missing("variable") => "نام متغیر خالی است",
+            "personManager" when Missing("variable") => "متغیری که شخص را نام می‌برد مشخص نیست",
+            "personManager" when !VariablePath(Text("variable")) => $"«{Text("variable")}» نام متغیر نیست",
             "sameAs" when Missing("nodeId") => "مرحلهٔ مرجع انتخاب نشده است",
             "sameAs" when !m.Nodes.TryGetValue(a["nodeId"]!.GetValue<string>(), out var target) || target.Type is not (NodeTypes.UserTask or NodeTypes.ManualTask) => "مرحلهٔ مرجع یک کار کاربر نیست",
             "lane" when n.Lane is null || !m.Lanes.TryGetValue(n.Lane, out var ln) || ln.Config["assignment"] is not JsonObject => "این کار در خطی (lane) با قاعدهٔ تخصیص نیست",
             _ => null,
         };
+        problem ??= SubjectProblem(a, rule);
         if (problem is not null) issues.Add(LintIssue.Error("assignment", $"تخصیص «{name}»: {problem}.", n.Id));
     }
+
+    /// <summary>The option that keeps a manager rule off the person the step is about: on or off, only on a rule that finds
+    /// a manager, and its person variable (none: the initiator) a variable's name.</summary>
+    private static string? SubjectProblem(JsonObject a, string rule)
+    {
+        var skip = a["skipSubject"];
+        if (skip is not null && (skip is not JsonValue sv || !sv.TryGetValue<bool>(out _)))
+            return "گزینهٔ «اگر مدیر، خودِ همین شخص بود، به مدیر بالاتر برسد» باید روشن یا خاموش باشد";
+        if (skip.B() && !ManagerRules.Contains(rule))
+            return "گزینهٔ «اگر مدیر، خودِ همین شخص بود، به مدیر بالاتر برسد» فقط برای قاعده‌هایی است که مدیری را می‌یابند";
+        if (a["subjectVariable"] is { } subject && (subject is not JsonValue v || !v.TryGetValue<string>(out var variable) || !VariablePath(variable, allowEmpty: true)))
+            return $"«{(subject is JsonValue t && t.TryGetValue<string>(out var text) ? text : subject.ToJsonString())}» نام متغیرِ شخصی که این مرحله دربارهٔ اوست نیست";
+        return null;
+    }
+
+    /// <summary>A variable or a dotted path into one (employee, applicant.id).</summary>
+    private static bool VariablePath(string? s, bool allowEmpty = false) =>
+        string.IsNullOrWhiteSpace(s) ? allowEmpty : s.Trim().Split('.').All(JsonVars.IsIdentifier);
 
     private static void CheckConnector(FlowNode n, JsonObject c, ExpressionEngine expr, List<LintIssue> issues)
     {

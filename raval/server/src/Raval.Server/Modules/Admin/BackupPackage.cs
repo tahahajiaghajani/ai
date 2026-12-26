@@ -93,7 +93,11 @@ public static class BackupPackage
     /// counts and the list of files come from one snapshot of the database (pg_dump --snapshot), so they agree with each
     /// other while the server keeps working. pg_dump is db.pgBinDir's, else the one on PATH; it signs in as the application.
     /// </summary>
-    public static async Task<PackageManifest> Write(RavalOptions options, string database, string blobsDir, string outFile, string kind, CancellationToken ct)
+    /// <param name="reserve">asked for the bytes of each entry before it is written — the dump's, each file's — by the watch
+    /// of the disk the package is written to (<see cref="RoomWatch.Reserve"/>): entries are stored, not compressed, and
+    /// written faster than its rounds</param>
+    public static async Task<PackageManifest> Write(RavalOptions options, string database, string blobsDir, string outFile, string kind, CancellationToken ct,
+        Action<long>? reserve = null)
     {
         if (!Kinds.Contains(kind)) throw new ArgumentException($"unknown package kind '{kind}'", nameof(kind));
         var target = Path.GetFullPath(outFile);
@@ -166,13 +170,15 @@ public static class BackupPackage
             {
                 var m = zip.CreateEntry(ManifestEntry, CompressionLevel.Optimal);
                 await using (var s = m.Open()) await JsonSerializer.SerializeAsync(s, manifest, ManifestJson, ct);
+                reserve?.Invoke(dumpInfo.Length);
                 var d = zip.CreateEntry(DumpEntry, CompressionLevel.NoCompression);
                 await using (var s = d.Open())
                 await using (var src = File.OpenRead(tempDump))
                     await src.CopyToAsync(s, 1 << 20, ct);
-                foreach (var (rel, full, _) in present)
+                foreach (var (rel, full, bytes) in present)
                 {
                     ct.ThrowIfCancellationRequested();
+                    reserve?.Invoke(bytes);
                     var e = zip.CreateEntry(BlobsPrefix + rel, CompressionLevel.NoCompression);
                     await using var s = e.Open();
                     await using var src = File.OpenRead(full);
@@ -460,7 +466,14 @@ internal static class PgTools
             try { await process.WaitForExitAsync(ct); }
             catch (OperationCanceledException)
             {
-                try { process.Kill(entireProcessTree: true); } catch { }
+                // gone before the caller takes its files away: Windows keeps a dying program's files open, and refuses
+                // to delete them meanwhile
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit(TimeSpan.FromSeconds(10));
+                }
+                catch { }
                 throw;
             }
             var err = (await stderr).Trim();
@@ -473,4 +486,71 @@ internal static class PgTools
             return output;
         }
     }
+}
+
+/// <summary>
+/// The PostgreSQL a package or a backup needs: a dump is read only by a pg_restore of its own major version or a newer one
+/// (pg_dump writes an archive format the older pg_restore does not know: «unsupported version (1.16) in file header»), and
+/// is loaded into a server of that version or newer. A package names the PostgreSQL that wrote it
+/// (<see cref="PackageManifest.PgVersion"/>), which is compared with this server's and its pg_restore's when it is
+/// uploaded or put among the uploads, when its restore is applied and by <c>raval restore</c> — before anything is
+/// stopped or replaced; a backup's dump names none, and pg_restore's refusal of it is said in Persian.
+/// </summary>
+internal static partial class PgVersions
+{
+    /// <summary>The major version a version text names («17.11 (Debian 17.11-1.pgdg120+1)» → 17, «pg_restore (PostgreSQL)
+    /// 16.9» → 16), or null.</summary>
+    public static int? Major(string? text) =>
+        text is not null && Number().Match(text) is { Success: true } m && int.TryParse(m.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var v) ? v : null;
+
+    /// <summary>The major version of the PostgreSQL server of raval.json's database (server_version_num), or null when it
+    /// cannot be asked.</summary>
+    public static async Task<int?> Server(RavalOptions o, CancellationToken ct)
+    {
+        try
+        {
+            await using var c = new NpgsqlConnection(PgServer.ConnectionString(o.Db.Host, o.Db.Port, o.Db.Database, o.Db.Username, o.Db.Password ?? "", 10));
+            await c.OpenAsync(ct);
+            var num = await c.ExecuteScalarAsync<string>(new CommandDefinition("show server_version_num", cancellationToken: ct));
+            return int.TryParse(num, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n / 10000 : null;
+        }
+        catch (Exception e) when (e is NpgsqlException or InvalidOperationException or TimeoutException) { return null; }
+    }
+
+    /// <summary>The major version of the pg_restore this server runs (db.pgBinDir's, else the one on PATH), or null.</summary>
+    public static async Task<int?> Restore(RavalOptions o, CancellationToken ct)
+    {
+        try { return Major(await PgTools.Run(PgTools.Path(o, "pg_restore"), ["--version"], null, "raval-restore", ct)); }
+        catch (InvalidOperationException) { return null; }
+    }
+
+    /// <summary>The Persian refusal of a package written by a PostgreSQL newer than this server's
+    /// (<paramref name="server"/>) or its pg_restore's (<paramref name="restore"/>), or null when they can restore it (or
+    /// it names no version, or neither could be asked).</summary>
+    public static string? Refusal(string? packageVersion, int? server, int? restore)
+    {
+        if (Major(packageVersion) is not { } need) return null;
+        static string Fa(int v) => PersianText.ToPersianDigits(v.ToString(CultureInfo.InvariantCulture));
+        if (server is { } s && s < need)
+            return $"این بسته با PostgreSQL {Fa(need)} ساخته شده و پایگاه دادهٔ این سرور PostgreSQL {Fa(s)} است؛ "
+                + $"ابتدا PostgreSQL {Fa(need)} یا تازه‌تر را نصب کنید (بسته‌ای فقط روی PostgreSQL هم‌نسخهٔ خود یا تازه‌تر بازگردانده می‌شود). چیزی جایگزین نشد.";
+        if (restore is { } r && r < need)
+            return $"این بسته با PostgreSQL {Fa(need)} ساخته شده و pg_restore این سرور از PostgreSQL {Fa(r)} است؛ "
+                + $"ابزارهای PostgreSQL {Fa(need)} یا تازه‌تر را نصب کنید و پوشهٔ آن‌ها را در db.pgBinDir در raval.json بنویسید. چیزی جایگزین نشد.";
+        return null;
+    }
+
+    /// <summary>pg_restore's refusal of a dump whose archive format is newer than it reads, said in Persian (with the
+    /// version of the pg_restore that refused, when known); null for any other error.</summary>
+    public static string? Unreadable(string error, int? restore)
+    {
+        if (!error.Contains("unsupported version", StringComparison.OrdinalIgnoreCase) || !error.Contains("file header", StringComparison.OrdinalIgnoreCase))
+            return null;
+        var which = restore is { } r ? $" (PostgreSQL {PersianText.ToPersianDigits(r.ToString(CultureInfo.InvariantCulture))})" : "";
+        return $"نسخهٔ پایگاه دادهٔ این فایل را PostgreSQL تازه‌تری از pg_restore این سرور{which} نوشته است و pg_restore آن را نمی‌خواند؛ "
+            + "PostgreSQL هم‌نسخهٔ آن یا تازه‌تر را نصب کنید (و پوشهٔ ابزارهایش را در db.pgBinDir در raval.json بنویسید). چیزی جایگزین نشد.";
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"\d+")]
+    private static partial System.Text.RegularExpressions.Regex Number();
 }

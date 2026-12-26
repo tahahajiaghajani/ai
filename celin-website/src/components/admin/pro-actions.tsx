@@ -10,6 +10,26 @@ import { useAction } from "@/components/admin/toast";
 
 type Size = "sm" | "md";
 
+/**
+ * The answer of an issuing dialog's action when it fails: shown in the dialog, above its buttons — except a code that
+ * another issue replaced at that very moment (`superseded`; the action has drawn the page again): this dialog closes
+ * and the page-level notice says so, with no button to issue once more (it would replace the code just sent).
+ */
+function useDialogError(setOpen: (open: boolean) => void, superseded: (text: string) => void) {
+  const [error, setError] = useState("");
+  const close = () => {
+    setOpen(false);
+    setError("");
+  };
+  const failed = (text: string, r?: { ok: false; error: string; superseded?: true }) => {
+    if (r?.superseded) {
+      close();
+      superseded(text);
+    } else setError(text);
+  };
+  return { error, close, failed };
+}
+
 export function ApproveRequestButton({
   id,
   name,
@@ -29,7 +49,8 @@ export function ApproveRequestButton({
 }) {
   const [open, setOpen] = useState(false);
   const { pending, run } = useAction();
-  const { show } = useProCode();
+  const { show, superseded } = useProCode();
+  const { error, close, failed } = useDialogError(setOpen, superseded);
   return (
     <>
       <Button variant="gold" size={size} icon="check" onClick={() => setOpen(true)}>
@@ -37,18 +58,21 @@ export function ApproveRequestButton({
       </Button>
       <DaysDialog
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={close}
         title="تأیید درخواست عضویت"
         confirmLabel="تأیید و صدور کد"
         defaultDays={defaultDays}
         pending={pending}
+        error={error}
         onConfirm={(days) =>
           run(() => adminApproveRequest({ id, days }), {
             silent: true,
+            inline: true,
             onOk: (r) => {
-              setOpen(false);
+              close();
               show({ code: r.code, name: r.name || name, phone: r.phone || phone, note: r.note, warn: r.warn, href: `/admin/users/${userId}`, fresh: true });
             },
+            onError: failed,
           })
         }
       >
@@ -97,6 +121,7 @@ export function IssueCodeButton({
   phone,
   defaultDays,
   replaces,
+  pro,
   size = "sm",
   variant = "secondary",
   label = "صدور کد تازه",
@@ -107,13 +132,16 @@ export function IssueCodeButton({
   defaultDays: number;
   /** the member already has an open code (it will be revoked) */
   replaces?: boolean;
+  /** the account is Pro: it gets a Pro code, which never expires (issueForMember) */
+  pro?: boolean;
   size?: Size;
   variant?: "secondary" | "gold" | "primary";
   label?: string;
 }) {
   const [open, setOpen] = useState(false);
   const { pending, run } = useAction();
-  const { show } = useProCode();
+  const { show, superseded } = useProCode();
+  const { error, close, failed } = useDialogError(setOpen, superseded);
   return (
     <>
       <Button variant={variant} size={size} icon="plus" onClick={() => setOpen(true)}>
@@ -121,23 +149,28 @@ export function IssueCodeButton({
       </Button>
       <DaysDialog
         open={open}
-        onClose={() => setOpen(false)}
-        title="صدور کد عضویت"
+        onClose={close}
+        title={pro ? "صدور کد Pro" : "صدور کد عضویت"}
         confirmLabel="صدور کد"
         defaultDays={defaultDays}
+        noDays={pro}
         pending={pending}
+        error={error}
         onConfirm={(days) =>
           run(() => adminIssueCode({ userId, days }), {
             silent: true,
+            inline: true,
             onOk: (r) => {
-              setOpen(false);
-              show({ code: r.code, name, phone, note: r.note, warn: r.warn, href: `/admin/users/${userId}`, fresh: true });
+              close();
+              // the server's answer says which code it issued (the account may have become Pro or stopped being Pro since)
+              show({ code: r.code, name, phone, note: r.note, warn: r.warn, href: `/admin/users/${userId}`, fresh: true, pro: r.pro });
             },
+            onError: failed,
           })
         }
       >
         <p className="text-sm leading-7 text-ink-2">
-          کد عضویت تازه برای <span className="font-medium">{name || "این حساب"}</span> صادر می‌شود.
+          {pro ? "کد Pro تازه" : "کد عضویت تازه"} برای <span className="font-medium">{name || "این حساب"}</span> صادر می‌شود{pro ? " (بدون انقضا)" : ""}.
           {replaces && <span className="mt-1 block text-warning">کد فعلی این حساب باطل می‌شود.</span>}
         </p>
       </DaysDialog>

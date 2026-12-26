@@ -153,7 +153,11 @@ public sealed class AiSettings : IValidatedSettings
 /// allow-list of tuning options. The bundled runtime must stay on 127.0.0.1 behind its random API key and keep the
 /// model, alias, context and slots Raval planned; options that bind other addresses, add keys, read, write or fetch
 /// files or reach other hosts would run with the service account's rights (--host, --api-key, --path, --log-file,
-/// -mu, -hf, --rpc, --chat-template-file …) and are refused on save and dropped at launch.
+/// -mu, -hf, --rpc, --chat-template-file …) and are refused on save and dropped at launch. So are options the bundled
+/// build (packaging/deps.json) no longer knows, which would stop it at start for every role (--mlock and --no-mmap are
+/// its -lm/--load-mode now; --defrag-thold and --attention are gone): the list is the build's, checked against its
+/// --help. For the same reason an option that takes a value is never passed without one (llama-server would take the
+/// next argument as its value, or stop), nor a load mode the build does not know.
 /// </summary>
 public static class LlamaServerArgs
 {
@@ -161,7 +165,7 @@ public static class LlamaServerArgs
     private static readonly Dictionary<string, bool> Allowed = Build(
         flags:
         [
-            "--jinja", "--no-jinja", "--mlock", "--no-mmap", "-cb", "--cont-batching", "-nocb", "--no-cont-batching", "--metrics",
+            "--jinja", "--no-jinja", "-cb", "--cont-batching", "-nocb", "--no-cont-batching", "--metrics",
             "--slots", "--no-slots", "--no-webui", "--swa-full", "-kvu", "--kv-unified", "-nkvo", "--no-kv-offload", "-cmoe", "--cpu-moe",
             "--context-shift", "--no-context-shift", "--no-warmup", "--check-tensors", "--no-op-offload", "-sp", "--special", "--ignore-eos",
         ],
@@ -171,7 +175,7 @@ public static class LlamaServerArgs
             "-ctk", "--cache-type-k", "-ctv", "--cache-type-v", "-b", "--batch-size", "-ub", "--ubatch-size", "-t", "--threads",
             "-tb", "--threads-batch", "-ngl", "--gpu-layers", "--n-gpu-layers", "-sm", "--split-mode", "-ts", "--tensor-split",
             "-mg", "--main-gpu", "-dev", "--device", "-ot", "--override-tensor", "-ncmoe", "--n-cpu-moe", "--numa", "--prio", "--poll",
-            "-C", "--cpu-mask", "-Cr", "--cpu-range", "--cpu-strict", "-dt", "--defrag-thold", "-cram", "--cache-ram", "--cache-reuse",
+            "-C", "--cpu-mask", "-Cr", "--cpu-range", "--cpu-strict", "-cram", "--cache-ram", "--cache-reuse", "-lm", "--load-mode",
             "-sps", "--slot-prompt-similarity", "--keep", "-to", "--timeout", "--threads-http",
             // sampling defaults
             "--temp", "--top-k", "--top-p", "--min-p", "--top-nsigma", "--typical", "--xtc-probability", "--xtc-threshold",
@@ -182,12 +186,20 @@ public static class LlamaServerArgs
             "--reasoning-format", "--reasoning-budget", "--chat-template", "--chat-template-kwargs",
             // rope and pooling
             "--rope-scaling", "--rope-scale", "--rope-freq-base", "--rope-freq-scale", "--yarn-orig-ctx", "--yarn-ext-factor",
-            "--yarn-attn-factor", "--yarn-beta-slow", "--yarn-beta-fast", "--pooling", "--attention",
+            "--yarn-attn-factor", "--yarn-beta-slow", "--yarn-beta-fast", "--pooling",
         ]);
 
-    /// <summary>Flash attention takes on|off|auto in current builds and nothing in older ones.</summary>
+    /// <summary>Flash attention takes a value, in lower case (on|off|auto …): without one the bundled build reads the
+    /// next argument as its value and stops. Saving one without a value is refused; one stored so (older builds took
+    /// none, meaning on) is passed as «on».</summary>
     private static readonly HashSet<string> FlashAttention = new(["-fa", "--flash-attn"], StringComparer.Ordinal);
     private static readonly HashSet<string> FlashAttentionValues = new(["on", "off", "auto", "true", "false", "1", "0", "enabled", "disabled"], StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>How the model file is loaded (it replaced --mlock and --no-mmap): one of the bundled build's modes, in lower
+    /// case — another value, a mode in capitals or none at all stops llama-server at start. A mode in capitals is passed in
+    /// lower case; another value, or none, is refused on save and dropped at launch.</summary>
+    private static readonly HashSet<string> LoadMode = new(["-lm", "--load-mode"], StringComparer.Ordinal);
+    private static readonly string[] LoadModeValues = ["auto", "none", "mmap", "mlock", "mmap+mlock", "dio"];
 
     private static Dictionary<string, bool> Build(string[] flags, string[] withValue)
     {
@@ -209,8 +221,19 @@ public static class LlamaServerArgs
     /// allowed option it belongs to; the value of a refused option is refused with it).</summary>
     public static (List<string> Allowed, List<string> Rejected) Split(IEnumerable<string?>? args)
     {
-        var allowed = new List<string>();
-        var rejected = new List<string>();
+        var (options, rejected) = Options(args);
+        return ([.. options.SelectMany(o => o.Value is null ? [o.Option] : new[] { o.Option, o.Value })], rejected);
+    }
+
+    /// <summary>What an argument is: an allowed option (with its value), one outside the allow-list (or a stray value), an
+    /// option that takes a value given none, or one whose value the bundled build refuses.</summary>
+    private enum Kind { Allowed, Refused, NoValue, BadValue }
+
+    private sealed record Item(Kind Kind, string Option, string? Value);
+
+    private static List<Item> Parse(IEnumerable<string?>? args)
+    {
+        var items = new List<Item>();
         var list = (args ?? []).Select(a => a?.Trim() ?? "").Where(a => a.Length > 0).ToList();
         for (var i = 0; i < list.Count; i++)
         {
@@ -219,29 +242,132 @@ public static class LlamaServerArgs
             var next = i + 1 < list.Count ? list[i + 1] : null;
             if (FlashAttention.Contains(name))
             {
-                allowed.Add(arg);
-                if (next is not null && FlashAttentionValues.Contains(next)) allowed.Add(list[++i]);
+                items.Add(new(Kind.Allowed, arg, next is not null && FlashAttentionValues.Contains(next) ? list[++i].ToLowerInvariant() : "on"));
                 continue;
             }
             if (!Allowed.TryGetValue(name, out var takesValue))
             {
-                rejected.Add(arg);
+                items.Add(new(Kind.Refused, arg, null));
                 continue;
             }
-            allowed.Add(arg);
-            if (takesValue && next is not null && IsValue(next)) allowed.Add(list[++i]);
+            if (!takesValue)
+            {
+                items.Add(new(Kind.Allowed, arg, null));
+                continue;
+            }
+            // llama-server takes the next argument as the value whatever it is, or stops when there is none: an option
+            // without its value is never passed
+            if (next is null || !IsValue(next))
+            {
+                items.Add(new(Kind.NoValue, arg, null));
+                continue;
+            }
+            var value = list[++i];
+            if (!LoadMode.Contains(name)) items.Add(new(Kind.Allowed, arg, value));
+            else if (LoadModeValues.FirstOrDefault(m => string.Equals(m, value, StringComparison.OrdinalIgnoreCase)) is { } mode) items.Add(new(Kind.Allowed, arg, mode));
+            else items.Add(new(Kind.BadValue, arg, value));
         }
-        return (allowed, rejected);
+        return items;
     }
 
-    /// <summary>Arguments outside the allow-list as validation errors (field → Persian message); empty when all are allowed.</summary>
+    /// <summary>The allowed options with their values (as <see cref="Split"/> passes them, in order) and the refused
+    /// arguments: those outside the allow-list, an option that takes a value given none, a load mode the bundled build
+    /// does not know (with its value).</summary>
+    public static (List<(string Option, string? Value)> Allowed, List<string> Rejected) Options(IEnumerable<string?>? args)
+    {
+        var items = Parse(args);
+        return ([.. items.Where(x => x.Kind == Kind.Allowed).Select(x => (x.Option, x.Value))],
+            [.. items.Where(x => x.Kind != Kind.Allowed).SelectMany(x => x.Value is null ? [x.Option] : new[] { x.Option, x.Value })]);
+    }
+
+    /// <summary>The name llama.cpp reads an option by ("--cache_ram" is "--cache-ram").</summary>
+    public static string NameOf(string option) => Canonical(option.Trim());
+
+    /// <summary>The spellings of one allowed option: its short and long names, and a switch with the one that turns it off.</summary>
+    private static readonly string[][] Spellings =
+    [
+        ["--jinja", "--no-jinja"], ["-cb", "--cont-batching", "-nocb", "--no-cont-batching"], ["--slots", "--no-slots"], ["-kvu", "--kv-unified"],
+        ["-nkvo", "--no-kv-offload"], ["-cmoe", "--cpu-moe"], ["--context-shift", "--no-context-shift"], ["-sp", "--special"], ["-fa", "--flash-attn"],
+        ["-ctk", "--cache-type-k"], ["-ctv", "--cache-type-v"], ["-b", "--batch-size"], ["-ub", "--ubatch-size"], ["-t", "--threads"],
+        ["-tb", "--threads-batch"], ["-ngl", "--gpu-layers", "--n-gpu-layers"], ["-sm", "--split-mode"], ["-ts", "--tensor-split"],
+        ["-mg", "--main-gpu"], ["-dev", "--device"], ["-ot", "--override-tensor"], ["-ncmoe", "--n-cpu-moe"], ["-C", "--cpu-mask"],
+        ["-Cr", "--cpu-range"], ["-lm", "--load-mode"], ["-cram", "--cache-ram"], ["-sps", "--slot-prompt-similarity"], ["-to", "--timeout"],
+        ["-s", "--seed"], ["-n", "--n-predict", "--predict"],
+    ];
+
+    private static readonly Dictionary<string, string> OptionKeys =
+        Spellings.SelectMany(g => g.Select(name => (name, key: g[0]))).ToDictionary(x => x.name, x => x.key, StringComparer.Ordinal);
+
+    /// <summary>One key for every spelling of an option (<see cref="NameOf"/>, a short or a long name, a switch or the one
+    /// that turns it off): "--flash_attn", "-fa" and "--flash-attn" are one option.</summary>
+    public static string KeyOf(string option)
+    {
+        var name = NameOf(option);
+        return OptionKeys.GetValueOrDefault(name, name);
+    }
+
+    /// <summary>
+    /// Each option once, as llama-server reads a repeated one (the last value counts; repeating it is deprecated and
+    /// warned about): of every option however spelt the last one is kept, where it stands. The two llama-server adds up
+    /// are given once with all of their values: tensor overrides (<c>-ot</c>) as one list, the later ones first, so that
+    /// where two name the same tensors the later wins as for any other option; the template's arguments
+    /// (<c>--chat-template-kwargs</c>) as one object, a later key over an earlier.
+    /// </summary>
+    public static List<(string Option, string? Value)> Once(IReadOnlyList<(string Option, string? Value)> options)
+    {
+        var last = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var i = 0; i < options.Count; i++) last[KeyOf(options[i].Option)] = i;
+        var kept = new List<(string Option, string? Value)>();
+        for (var i = 0; i < options.Count; i++)
+        {
+            var key = KeyOf(options[i].Option);
+            if (last[key] != i) continue;
+            var all = options.Where(o => KeyOf(o.Option) == key).Select(o => o.Value).OfType<string>().ToList();
+            var value = options[i].Value;
+            if (key == "-ot" && all.Count > 1) value = string.Join(",", Enumerable.Reverse(all));
+            else if (key == "--chat-template-kwargs" && all.Count > 1 && Merged(all) is { } merged) value = merged;
+            kept.Add((options[i].Option, value));
+        }
+        return kept;
+    }
+
+    private static string? Merged(List<string> objects)
+    {
+        var merged = new System.Text.Json.Nodes.JsonObject();
+        foreach (var text in objects)
+        {
+            System.Text.Json.Nodes.JsonNode? node;
+            try { node = System.Text.Json.Nodes.JsonNode.Parse(text); }
+            catch (System.Text.Json.JsonException) { return null; }
+            if (node is not System.Text.Json.Nodes.JsonObject o) return null;
+            foreach (var (k, v) in o) merged[k] = v?.DeepClone();
+        }
+        return merged.ToJsonString();
+    }
+
+    /// <summary>Arguments outside the allow-list, an option that takes a value given none (flash attention too), and a
+    /// load mode the bundled build does not know, as validation errors (field → Persian messages); empty when all go.</summary>
     public static Dictionary<string, string[]> Errors(IEnumerable<string?>? args, string field)
     {
-        var (_, rejected) = Split(args);
-        return rejected.Count == 0 ? [] : new Dictionary<string, string[]>
-        {
-            [field] = [$"این آرگومان‌ها برای llama-server مجاز نیست: {string.Join(" ", rejected)} — نشانی، درگاه، کلید، مسیر مدل و گزینه‌هایی که فایل یا میزبان دیگری را به کار می‌گیرند را خود روال تعیین می‌کند."],
-        };
+        var list = (args ?? []).Select(a => a?.Trim() ?? "").Where(a => a.Length > 0).ToList();
+        var items = Parse(list);
+        var rejected = items.Where(x => x.Kind == Kind.Refused).Select(x => x.Option).ToList();
+        var messages = new List<string>();
+        if (rejected.Count > 0)
+            messages.Add($"این آرگومان‌ها برای llama-server مجاز نیست: {string.Join(" ", rejected)} — نشانی، درگاه، کلید، مسیر مدل و گزینه‌هایی که فایل یا میزبان دیگری را به کار می‌گیرند را خود روال تعیین می‌کند، "
+                + "و گزینه‌ای که llama.cpp همراه روال نمی‌شناسد آن را از کار می‌اندازد (به جای ‎--mlock‎ و ‎--no-mmap‎ گزینهٔ ‎-lm‎ با mlock، mmap+mlock یا none را به کار ببرید).");
+        for (var i = 0; i < list.Count; i++)
+            if (FlashAttention.Contains(Canonical(list[i])) && (i + 1 >= list.Count || !FlashAttentionValues.Contains(list[i + 1])))
+            {
+                messages.Add($"‎{list[i]}‎ مقدار می‌خواهد: on، off یا auto (مثلاً «‎{list[i]} on‎»).");
+                break;
+            }
+        var modes = $"{string.Join("، ", LoadModeValues.SkipLast(1))} یا {LoadModeValues[^1]}";
+        foreach (var x in items.Where(x => x.Kind is Kind.NoValue or Kind.BadValue))
+            messages.Add(!LoadMode.Contains(Canonical(x.Option)) ? $"‎{x.Option}‎ مقدار می‌خواهد: llama-server بی مقدار آن آغاز نمی‌شود."
+                : x.Value is null ? $"‎{x.Option}‎ مقدار می‌خواهد: یکی از {modes} (مثلاً «‎{x.Option} mlock‎»)."
+                : $"llama.cpp همراه روال ‎{x.Option} {x.Value}‎ را نمی‌پذیرد: مقدار آن یکی از {modes} است (مثلاً «‎{x.Option} mlock‎»).");
+        return messages.Count == 0 ? [] : new Dictionary<string, string[]> { [field] = [.. messages] };
     }
 
     /// <summary>Refuses arguments outside the allow-list (settings and model entries, on save).</summary>

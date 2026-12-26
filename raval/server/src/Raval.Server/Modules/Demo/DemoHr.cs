@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Raval.Core.Persian;
 using static Raval.Modules.Demo.DemoBpmn;
 
 namespace Raval.Modules.Demo;
@@ -31,8 +32,14 @@ public sealed class DemoHr : IDemoWorkspace
     public static class Leave
     {
         public const string Name = "درخواست مرخصی";
+        /// <summary>The direct manager's approval (everyone but the CEO, who has no manager above him).</summary>
         public const string ManagerApproval = "تأیید مدیر مستقیم";
+        /// <summary>The second level for more than three days: the manager of the direct manager — unless the direct manager is
+        /// the CEO (a deputy's leave, or the leave of a unit directly under the CEO), whose approval is the last level.</summary>
         public const string DeputyApproval = "تأیید معاون";
+        /// <summary>The CEO's own leave: the HR deputy arranges his substitute and the notice to the board (nobody above him
+        /// approves it), then امور کارکنان registers it.</summary>
+        public const string CeoLeave = "هماهنگی معاون سرمایهٔ انسانی";
         public const string Registration = "ثبت در امور کارکنان";
         public const string Done = "تأیید و ثبت شد";
         /// <summary>The fields only امور کارکنان fills (hidden before its step).</summary>
@@ -52,7 +59,7 @@ public sealed class DemoHr : IDemoWorkspace
         public const string Hired = "استخدام انجام شد";
         public const string NotHired = "بدون استخدام";
         /// <summary>Above these the CEO approves too: more than <see cref="CeoHeadcount"/> people or a monthly salary above
-        /// <see cref="CeoSalary"/> rials.</summary>
+        /// <see cref="CeoSalary"/> rials — unless he asked for them himself or approved already in the HR deputy's place.</summary>
         public const int CeoHeadcount = 2;
         public const long CeoSalary = 800_000_000;
         public static readonly string[] ReviewFields = ["budgetLine", "hrOpinion"];
@@ -96,14 +103,18 @@ public sealed class DemoHr : IDemoWorkspace
         await ctx.Grant(ws.SecurableId, DemoPrincipal.Everyone, "submit", "همهٔ کارکنان درخواست مرخصی ثبت می‌کنند", ct: ct);
         await ctx.Grant(ws.SecurableId, DemoPrincipal.Group("hr-team"), "full_control", "تیم سرمایهٔ انسانی فضای کاری را اداره می‌کند", ct: ct);
 
-        await ctx.CreateForm(WorkspaceKey, LeaveKey, Leave.Name, LeaveForm(), description: "فرم درخواست مرخصی استحقاقی، استعلاجی، بدون حقوق و ساعتی", icon: "calendar", ct: ct);
+        var leave = await ctx.CreateForm(WorkspaceKey, LeaveKey, Leave.Name, LeaveForm(), description: "فرم درخواست مرخصی استحقاقی، استعلاجی، بدون حقوق و ساعتی", icon: "calendar", ct: ct);
+        // a unit's manager reads the leave of its people and of the units under it (the unit the request was made in), as
+        // the HR dashboard counts it for them; the HR team reads all of it, everyone else their own
+        await ctx.Grant(leave.SecurableId, DemoPrincipal.Group("managers"), "read", "مدیر هر واحد مرخصی‌های کارکنان واحد خود و زیرمجموعه‌اش را می‌بیند",
+            rowFilter: new JsonObject { ["field"] = "$orgUnit", ["op"] = "inMyUnitTree" }, ct: ct);
         await ctx.CreateForm(WorkspaceKey, RecruitmentKey, Recruitment.Name, RecruitmentForm(), description: "درخواست نیرو، بررسی، گزینش و قرارداد", icon: "user-add", ct: ct);
         await ctx.CreateForm(WorkspaceKey, ClearanceKey, Clearance.Name, ClearanceForm(), description: "تسویهٔ کار، تجهیزات، مالی و اسناد کارمندی که می‌رود", icon: "logout", ct: ct);
         var training = await ctx.CreateForm(WorkspaceKey, TrainingKey, "دوره‌های آموزشی", TrainingList(), kind: "list", description: "تقویم دوره‌های آموزشی کارکنان", icon: "read", ct: ct);
         await ctx.Grant(training.SecurableId, DemoPrincipal.Everyone, "read", "همه تقویم آموزشی را می‌بینند", ct: ct);
 
         await ctx.CreateProcess(WorkspaceKey, LeaveKey, Leave.Name, LeaveProcess(ctx), new DemoProcessOptions(
-            "مرخصی با تأیید مدیر، تأیید معاون برای بیش از سه روز و ثبت در امور کارکنان", WorkspaceName, "calendar",
+            "مرخصی با تأیید مدیر، تأیید معاون برای بیش از سه روز و ثبت در امور کارکنان؛ مرخصی مدیرعامل با هماهنگی معاون سرمایهٔ انسانی", WorkspaceName, "calendar",
             Settings: Settings("LV", "{{leaveType == 'hourly' ? 'مرخصی ساعتی' : 'مرخصی ' + faDigits(days) + ' روزه'}}")), ct);
         var recruitment = await ctx.CreateProcess(WorkspaceKey, RecruitmentKey, Recruitment.Name, RecruitmentProcess(ctx), new DemoProcessOptions(
             "درخواست نیروی تازه از سوی مدیران تا صدور حکم", WorkspaceName, "user-add", Settings: Settings("RC", "جذب {{jobTitle}}")), ct);
@@ -260,16 +271,26 @@ public sealed class DemoHr : IDemoWorkspace
         """);
 
     // -------------------------------------------------------------------------------------------- processes
+    /// <summary>
+    /// «درخواست مرخصی»: the direct manager approves; more than three days goes one level higher (the manager's manager)
+    /// unless the direct manager who approved is the CEO — a deputy's leave, or that of a unit directly under the CEO, is the
+    /// CEO's to approve and nobody's above him. The CEO's own leave has no approver above him: the HR deputy arranges it
+    /// (his substitute, the notice to the board) and امور کارکنان registers it like every other.
+    /// </summary>
     private static Raval.Modules.Bpm.Model.SimpleModel LeaveProcess(DemoContext ctx)
     {
         var a = ctx.Assign;
+        var ceo = ctx.User(DemoDirectory.RootManager);
         var hrHidden = States(("hidden", Leave.HrFields));
         return Model(
         [
             Start("start", "ثبت درخواست مرخصی", LeaveKey, hrHidden),
+            Xor("byCeo", "مرخصی مدیرعامل؟"),
+            Task("ceoLeave", Leave.CeoLeave, a.UnitManager("hr"), LeaveKey, "P1D", hrHidden),
             Approval("manager", Leave.ManagerApproval, a.InitiatorManager(), LeaveKey, "P1D", hrHidden),
             Xor("managerResult", "نظر مدیر؟"),
             Xor("longLeave", "بیش از سه روز؟"),
+            Xor("ceoApproved", "مدیر مستقیم، مدیرعامل است؟"),
             Approval("deputy", Leave.DeputyApproval, a.ManagerChain(2), LeaveKey, "P1D", hrHidden),
             Xor("deputyResult", "نظر معاون؟"),
             Task("register", Leave.Registration, a.Role("hr-expert"), LeaveKey, "P2D",
@@ -280,12 +301,17 @@ public sealed class DemoHr : IDemoWorkspace
             End("rejected", Rejected),
         ],
         [
-            Flow("start", "manager"),
+            Flow("start", "byCeo"),
+            Flow("byCeo", "ceoLeave", "بله", InitiatorIs(ceo)),
+            Default("byCeo", "manager", "خیر"),
+            Flow("ceoLeave", "register"),
             Flow("manager", "managerResult"),
             Flow("managerResult", "longLeave", "تأیید", Approved("manager")),
             Default("managerResult", "notifyRejected", "رد"),
-            Flow("longLeave", "deputy", "بیش از ۳ روز", "days > 3"),
+            Flow("longLeave", "ceoApproved", "بیش از ۳ روز", "days > 3"),
             Default("longLeave", "register", "تا ۳ روز"),
+            Flow("ceoApproved", "register", "بله؛ تأیید مدیرعامل بس است", DoneBy("manager", ceo)),
+            Default("ceoApproved", "deputy", "خیر"),
             Flow("deputy", "deputyResult"),
             Flow("deputyResult", "register", "تأیید", Approved("deputy")),
             Default("deputyResult", "notifyRejected", "رد"),
@@ -295,9 +321,15 @@ public sealed class DemoHr : IDemoWorkspace
         ]);
     }
 
+    /// <summary>
+    /// «درخواست جذب و استخدام نیرو»: HR reviews, the HR deputy approves (a request of the HR deputy's own goes to the CEO by
+    /// the four-eyes rule), and more than two people or a high salary needs the CEO too — unless the CEO asked for them himself
+    /// or has approved already in the deputy's place: nobody approves his own request, nor twice.
+    /// </summary>
     private static Raval.Modules.Bpm.Model.SimpleModel RecruitmentProcess(DemoContext ctx)
     {
         var a = ctx.Assign;
+        var ceo = ctx.User(DemoDirectory.RootManager);
         static string[] Fields(params string[][] groups) => [.. groups.SelectMany(g => g)];
         return Model(
         [
@@ -309,6 +341,7 @@ public sealed class DemoHr : IDemoWorkspace
                 States(("hidden", Fields(Recruitment.ScreeningFields, Recruitment.InterviewFields, Recruitment.ContractFields)))),
             Xor("deputyResult", "نظر معاون؟"),
             Xor("needsCeo", "نیاز به تأیید مدیرعامل؟"),
+            Xor("ceoAlready", "درخواست یا تأیید مدیرعامل؟"),
             Approval("ceo", Recruitment.CeoApproval, a.UnitManager(DemoDirectory.RootKey), RecruitmentKey, "P2D",
                 States(("hidden", Fields(Recruitment.ScreeningFields, Recruitment.InterviewFields, Recruitment.ContractFields)))),
             Xor("ceoResult", "نظر مدیرعامل؟"),
@@ -330,8 +363,10 @@ public sealed class DemoHr : IDemoWorkspace
             .. Chain("start", "review", "deputy", "deputyResult"),
             Flow("deputyResult", "needsCeo", "تأیید", Approved("deputy")),
             Default("deputyResult", "notifyRejected", "رد"),
-            Flow("needsCeo", "ceo", "بیش از دو نفر یا حقوق بالا", $"headcount > {Recruitment.CeoHeadcount} || proposedSalary > {Recruitment.CeoSalary}"),
+            Flow("needsCeo", "ceoAlready", "بیش از دو نفر یا حقوق بالا", $"headcount > {Recruitment.CeoHeadcount} || proposedSalary > {Recruitment.CeoSalary}"),
             Default("needsCeo", "screening", "خیر"),
+            Flow("ceoAlready", "screening", "بله؛ تأیید دوباره لازم نیست", $"{InitiatorIs(ceo)} || {DoneBy("deputy", ceo)}"),
+            Default("ceoAlready", "ceo", "خیر"),
             Flow("ceo", "ceoResult"),
             Flow("ceoResult", "screening", "تأیید", Approved("ceo")),
             Default("ceoResult", "notifyRejected", "رد"),
@@ -362,12 +397,13 @@ public sealed class DemoHr : IDemoWorkspace
             Start("start", "ثبت تسویه‌حساب", ClearanceKey,
                 States(("hidden", [.. Clearance.HandoverFields, .. Clearance.EquipmentFields, .. Clearance.FinanceFields, .. Clearance.DocumentFields, .. Clearance.FinalFields]))),
             And("split", "تسویه‌های هم‌زمان"),
-            Task("handover", Clearance.Handover, a.UnitManagerOf("unit"), ClearanceKey, "P2D", Branch(Clearance.HandoverFields, "workHandedOver")),
+            // the head of the employee's unit, or the head above when the employee heads it: nobody hands over to themselves
+            Task("handover", Clearance.Handover, a.UnitManagerOf("unit", notAbout: "employee"), ClearanceKey, "P2D", Branch(Clearance.HandoverFields, "workHandedOver")),
             Task("equipment", Clearance.Equipment, a.Role("it-support"), ClearanceKey, "P2D", Branch(Clearance.EquipmentFields, "laptopReturned,accountsDisabled")),
             Task("finance", Clearance.Finance, a.Role("accountant"), ClearanceKey, "P2D", Branch(Clearance.FinanceFields, "financeSettled")),
             Task("documents", Clearance.Documents, a.Role("archivist"), ClearanceKey, "P2D", Branch(Clearance.DocumentFields, "documentsReturned")),
             And("join", "پایان تسویه‌ها"),
-            Approval("final", Clearance.FinalApproval, a.UnitManager("hr-personnel"), ClearanceKey, "P1D", States(("editable", Clearance.FinalFields))),
+            Approval("final", Clearance.FinalApproval, a.UnitManager("hr-personnel", notAbout: "employee"), ClearanceKey, "P1D", States(("editable", Clearance.FinalFields))),
             Xor("finalResult", "نظر رئیس امور کارکنان؟"),
             Notify("notifyDone", "اطلاع به همهٔ دست‌اندرکاران", "برگ تسویه‌حساب {{employee.name}} صادر شد", null, "participants"),
             End("done", Clearance.Done),
@@ -398,50 +434,94 @@ public sealed class DemoHr : IDemoWorkspace
 
     private static async Task LeaveCases(DemoContext ctx, CancellationToken ct)
     {
-        // two days of annual leave: the manager approves, HR registers it
+        // three days of annual leave of a developer, three weeks ahead: his manager approves the next morning, HR registers it
+        // before noon
+        await ctx.At(-9, "13:40", ct);
+        var developer = await ctx.StartCase("dev.ghasemi", LeaveKey, new JsonObject
+        {
+            ["leaveType"] = "annual", ["fromDate"] = ctx.StepDay(22), ["toDate"] = ctx.StepDay(24), ["contactMobile"] = "09121000111",
+            ["reason"] = "سفر به زادگاه",
+        }, ct);
+        await ctx.At(-8, "09:10", ct);
+        await ctx.CompleteTask("dev.head", developer.Id, Leave.ManagerApproval, "approve", comment: "کارهای انتشار نسخه پیش از آن تمام می‌شود؛ موافقم.", ct: ct);
+        await ctx.At(-8, "11:25", ct);
+        await ctx.CompleteTask("hr.expert", developer.Id, Leave.Registration, null, new JsonObject
+        {
+            ["attendanceRegistered"] = true, ["remainingBalance"] = 21, ["hrNote"] = "در سامانهٔ حضور و غیاب ثبت شد.",
+        }, ct: ct);
+        await ctx.ExpectEnded(developer.Id, Leave.Done, ct);
+
+        // two days of annual leave: the manager approves the next morning, HR registers it
+        await ctx.At(-6, "09:20", ct);
         var short1 = await ctx.StartCase("pm.hosseini", LeaveKey, new JsonObject
         {
-            ["leaveType"] = "annual", ["fromDate"] = ctx.Day(7), ["toDate"] = ctx.Day(8), ["substitute"] = ctx.UserValue("pm.mohammadi"),
+            ["leaveType"] = "annual", ["fromDate"] = ctx.StepDay(14), ["toDate"] = ctx.StepDay(15), ["substitute"] = ctx.UserValue("pm.mohammadi"),
             ["contactMobile"] = "09121000108", ["reason"] = "سفر خانوادگی",
         }, ct);
+        await ctx.At(-5, "08:50", ct);
         await ctx.CompleteTask("pmo.head", short1.Id, Leave.ManagerApproval, "approve", comment: "با هماهنگی خانم محمدی موافقم.", ct: ct);
+        await ctx.At(-5, "11:35", ct);
         await ctx.CompleteTask("hr.expert", short1.Id, Leave.Registration, null, new JsonObject
         {
             ["attendanceRegistered"] = true, ["remainingBalance"] = 18, ["hrNote"] = "در سامانهٔ حضور و غیاب ثبت شد.",
         }, ct: ct);
         await ctx.ExpectEnded(short1.Id, Leave.Done, ct);
 
-        // five days of sick leave with the doctor's certificate: more than three days, so the deputy approves too
+        // five days of sick leave with the doctor's certificate, asked for on the way back: more than three days, so the
+        // deputy approves too
+        await ctx.At(-3, "08:40", ct);
         var certificate = await ctx.UploadFile("pm.mohammadi", "گواهی-پزشک.pdf", DemoFiles.Pdf("گواهی استراحت پزشکی",
             "بیمار خانم لیلا محمدی به علت عفونت حاد تنفسی از تاریخ مراجعه به مدت پنج روز به استراحت در منزل نیاز دارد.",
             "مهر و امضای پزشک معالج — درمانگاه نمونه"), DemoFiles.PdfType, ct);
         var sick = await ctx.StartCase("pm.mohammadi", LeaveKey, new JsonObject
         {
-            ["leaveType"] = "sick", ["fromDate"] = ctx.Day(-6), ["toDate"] = ctx.Day(-2), ["medicalCertificate"] = certificate,
+            ["leaveType"] = "sick", ["fromDate"] = ctx.StepDay(-6), ["toDate"] = ctx.StepDay(-2), ["medicalCertificate"] = certificate,
             ["substitute"] = ctx.UserValue("pm.hosseini"), ["contactMobile"] = "09121000109", ["reason"] = "استراحت پزشکی به تجویز پزشک",
         }, ct);
+        await ctx.At(-3, "10:15", ct);
         await ctx.CompleteTask("pmo.head", sick.Id, Leave.ManagerApproval, "approve", ct: ct);
+        await ctx.At(-2, "09:05", ct);
         await ctx.CompleteTask("it.deputy", sick.Id, Leave.DeputyApproval, "approve", comment: "سلامت باشند.", ct: ct);
+        await ctx.At(-2, "13:40", ct);
         await ctx.CompleteTask("hr.expert", sick.Id, Leave.Registration, null, new JsonObject
         {
             ["attendanceRegistered"] = true, ["remainingBalance"] = 24, ["hrNote"] = "گواهی پزشک بررسی و مرخصی استعلاجی ثبت شد.",
         }, ct: ct);
         await ctx.ExpectEnded(sick.Id, Leave.Done, ct);
 
-        // the reject path: the manager turns it down with a reason
+        // the reject path: the manager turns it down with a reason the same afternoon
+        await ctx.At(-2, "10:30", ct);
         var rejected = await ctx.StartCase("sec.archive", LeaveKey, new JsonObject
         {
-            ["leaveType"] = "annual", ["fromDate"] = ctx.Day(20), ["toDate"] = ctx.Day(23), ["contactMobile"] = "09121000117",
+            ["leaveType"] = "annual", ["fromDate"] = ctx.StepDay(20), ["toDate"] = ctx.StepDay(23), ["contactMobile"] = "09121000117",
             ["reason"] = "شرکت در مراسم عروسی برادر",
         }, ct);
+        await ctx.At(-2, "14:05", ct);
         await ctx.CompleteTask("sec.head", rejected.Id, Leave.ManagerApproval, "reject",
             comment: "این روزها هم‌زمان با بازرسی سالانهٔ بایگانی است؛ لطفاً برای هفتهٔ بعد از آن درخواست دهید.", ct: ct);
         await ctx.ExpectEnded(rejected.Id, Rejected, ct);
 
-        // waiting: two hours of leave, in the manager's kartable
+        // ... and asks the next morning for three days of the week after the inspection instead: approved, registered
+        await ctx.At(-1, "08:45", ct);
+        var again = await ctx.StartCase("sec.archive", LeaveKey, new JsonObject
+        {
+            ["leaveType"] = "annual", ["fromDate"] = ctx.StepDay(26), ["toDate"] = ctx.StepDay(28), ["contactMobile"] = "09121000117",
+            ["reason"] = "سفر خانوادگی، در هفتهٔ پس از بازرسی سالانهٔ بایگانی",
+        }, ct);
+        await ctx.At(-1, "10:20", ct);
+        await ctx.CompleteTask("sec.head", again.Id, Leave.ManagerApproval, "approve", ct: ct);
+        await ctx.At(-1, "13:30", ct);
+        await ctx.CompleteTask("hr.expert", again.Id, Leave.Registration, null, new JsonObject
+        {
+            ["attendanceRegistered"] = true, ["remainingBalance"] = 15, ["hrNote"] = "در سامانهٔ حضور و غیاب ثبت شد.",
+        }, ct: ct);
+        await ctx.ExpectEnded(again.Id, Leave.Done, ct);
+
+        // waiting: two hours of leave, asked for an hour and a half ago, in the manager's kartable
+        await ctx.Ago("PT1H30M", ct);
         var waiting = await ctx.StartCase("dev.ghasemi", LeaveKey, new JsonObject
         {
-            ["leaveType"] = "hourly", ["leaveDate"] = ctx.Day(2), ["fromTime"] = "14:00", ["toTime"] = "16:00", ["contactMobile"] = "09121000111",
+            ["leaveType"] = "hourly", ["leaveDate"] = ctx.StepWorkingDay(2), ["fromTime"] = "14:00", ["toTime"] = "16:00", ["contactMobile"] = "09121000111",
             ["reason"] = "انجام کار اداری شخصی",
         }, ct);
         await ctx.ExpectWaiting(waiting.Id, Leave.ManagerApproval, "dev.head", ct);
@@ -450,37 +530,53 @@ public sealed class DemoHr : IDemoWorkspace
 
     private static async Task RecruitmentCases(DemoContext ctx, CancellationToken ct)
     {
-        // one developer: HR and its deputy approve, no CEO
+        // one developer: HR and its deputy approve, no CEO; about two weeks from the request to the contract
+        await ctx.At(-18, "09:00", ct);
         var dev = await ctx.StartCase("dev.head", RecruitmentKey, new JsonObject
         {
             ["jobTitle"] = "کارشناس ارشد توسعهٔ نرم‌افزار", ["headcount"] = 1, ["contractType"] = "contract", ["reason"] = "expansion",
             ["minDegree"] = "bachelor", ["fieldsOfStudy"] = "مهندسی کامپیوتر، فناوری اطلاعات", ["yearsExperience"] = 5,
             ["duties"] = "توسعه و نگهداری سامانه‌های بانکداری اینترنتی، بازبینی کد و همکاری در طراحی سرویس‌ها",
-            ["skills"] = "C#، ASP.NET Core، PostgreSQL، آزمون‌نویسی خودکار", ["proposedSalary"] = 600_000_000, ["neededBy"] = ctx.Day(45),
+            ["skills"] = "C#، ASP.NET Core، PostgreSQL، آزمون‌نویسی خودکار", ["proposedSalary"] = 600_000_000, ["neededBy"] = ctx.StepDay(45),
         }, ct);
-        await Hire(ctx, dev, "dev.head", ceo: false, ["سعید مرادی", "نگار امینی", "پویا شفیعی"], "نگار امینی", ct);
+        await Hire(ctx, dev, "dev.head", ceo: false, ["سعید مرادی", "نگار امینی", "پویا شفیعی"], "نگار امینی", contract: 118,
+            [(-17, "10:30"), (-16, "11:15"), (-12, "14:20"), (-10, "10:00"), (-8, "12:30")], ct);
 
-        // three project controllers: above two people, so the CEO approves as well
+        // three project controllers: above two people, so the CEO approves as well; the interviews find none of the
+        // candidates ready for the bank's projects, so it ends without hiring (the funnel narrows at the contract)
+        await ctx.At(-15, "08:45", ct);
         var pmo = await ctx.StartCase("pmo.head", RecruitmentKey, new JsonObject
         {
             ["jobTitle"] = "کارشناس کنترل پروژه", ["headcount"] = 3, ["contractType"] = "project", ["reason"] = "expansion",
             ["minDegree"] = "bachelor", ["fieldsOfStudy"] = "مهندسی صنایع، مدیریت پروژه", ["yearsExperience"] = 2,
             ["duties"] = "برنامه‌ریزی و کنترل زمان و هزینهٔ پروژه‌های فناوری، تهیهٔ گزارش‌های پیشرفت ماهانه",
-            ["skills"] = "MSP، تحلیل ارزش کسب‌شده، گزارش‌نویسی", ["proposedSalary"] = 450_000_000, ["neededBy"] = ctx.Day(60),
+            ["skills"] = "MSP، تحلیل ارزش کسب‌شده، گزارش‌نویسی", ["proposedSalary"] = 450_000_000, ["neededBy"] = ctx.StepDay(60),
         }, ct);
-        await Hire(ctx, pmo, "pmo.head", ceo: true, ["مهسا کرمانی", "علیرضا توکلی", "هانیه رسولی", "کاوه نادری"], "مهسا کرمانی", ct);
+        await Hire(ctx, pmo, "pmo.head", ceo: true, ["مهسا کرمانی", "علیرضا توکلی", "هانیه رسولی", "کاوه نادری"], chosen: null, contract: null,
+            [(-14, "09:30"), (-13, "13:10"), (-12, "10:40"), (-9, "11:00"), (-7, "14:00")], ct);
     }
 
     /// <summary>A recruitment case along its presentation path: review, approvals, screening with resumes, the initiator's
-    /// interview and the contract.</summary>
-    private static async Task Hire(DemoContext ctx, DemoCase c, string initiator, bool ceo, string[] candidates, string chosen, CancellationToken ct)
+    /// interview and — when it chooses someone (<paramref name="chosen"/>) — the contract, each step when <paramref name="at"/>
+    /// says (<see cref="DemoContext.At"/>); without one it ends there, without hiring.</summary>
+    private static async Task Hire(DemoContext ctx, DemoCase c, string initiator, bool ceo, string[] candidates, string? chosen, int? contract,
+        (int Day, string Clock)[] at, CancellationToken ct)
     {
+        var next = 0;
+        Task Then() => ctx.At(at[next].Day, at[next++].Clock, ct);
+        await Then();
         await ctx.CompleteTask("hr.expert", c.Id, Recruitment.HrReview, null, new JsonObject
         {
             ["budgetLine"] = "yes", ["hrOpinion"] = "نیاز با چارت سازمانی واحد هم‌خوان است و ردیف بودجهٔ آن در برنامهٔ امسال پیش‌بینی شده است.",
         }, ct: ct);
+        await Then();
         await ctx.CompleteTask("hr.deputy", c.Id, Recruitment.DeputyApproval, "approve", ct: ct);
-        if (ceo) await ctx.CompleteTask("ceo", c.Id, Recruitment.CeoApproval, "approve", comment: "با جذب موافقم؛ از نیروهای بومی استفاده شود.", ct: ct);
+        if (ceo)
+        {
+            await Then();
+            await ctx.CompleteTask("ceo", c.Id, Recruitment.CeoApproval, "approve", comment: "با جذب موافقم؛ از نیروهای بومی استفاده شود.", ct: ct);
+        }
+        await Then();
         var rows = new JsonArray();
         var resumes = new JsonArray();
         for (var i = 0; i < candidates.Length; i++)
@@ -491,74 +587,127 @@ public sealed class DemoHr : IDemoWorkspace
                     $"نام: {candidates[i]}", "سوابق کاری، مهارت‌ها و دوره‌های گذرانده در این برگه آمده است."), DemoFiles.PdfType, ct));
         }
         await ctx.CompleteTask("hr.expert", c.Id, Recruitment.Screening, null, new JsonObject { ["candidates"] = rows, ["resumes"] = resumes }, ct: ct);
+        await Then();
+        if (chosen is null || contract is not { } serial)
+        {
+            await ctx.CompleteTask(initiator, c.Id, Recruitment.Interview, null, new JsonObject
+            {
+                ["selectedCandidate"] = candidates[0], ["interviewScore"] = 58, ["recommendation"] = "reject",
+            }, comment: "هیچ‌یک از نامزدها تجربهٔ کنترل پروژه‌های بانکی را نداشت؛ پس از بازنگری شرح شغل دوباره درخواست می‌دهیم.", ct: ct);
+            await ctx.ExpectEnded(c.Id, Recruitment.NotHired, ct);
+            return;
+        }
         await ctx.CompleteTask(initiator, c.Id, Recruitment.Interview, null, new JsonObject
         {
             ["selectedCandidate"] = chosen, ["interviewScore"] = 86, ["recommendation"] = "hire",
         }, ct: ct);
+        await Then();
         await ctx.CompleteTask("hr.expert", c.Id, Recruitment.Contract, null, new JsonObject
         {
-            ["startDate"] = ctx.Day(30), ["contractNumber"] = $"ق-{c.Number}",
+            ["startDate"] = ctx.StepDay(30), ["contractNumber"] = PaperNumber(ctx, "ق", serial),
         }, ct: ct);
         await ctx.ExpectEnded(c.Id, Recruitment.Hired, ct);
     }
 
     private static async Task ClearanceCases(DemoContext ctx, CancellationToken ct)
     {
-        // a network expert who resigned: their manager is also the one who takes back the equipment
+        // a network expert who resigned: their manager is also the one who takes back the equipment; two working days
+        await ctx.At(-14, "10:00", ct);
         var ali = await ctx.StartCase("hr.expert", ClearanceKey, new JsonObject
         {
             ["employee"] = ctx.UserValue("ali.rezaei"), ["personnelNumber"] = "0950", ["unit"] = ctx.UnitValue("it-infra"),
-            ["lastWorkingDay"] = ctx.Day(-5), ["reason"] = "resignation", ["notes"] = "استعفا برای ادامهٔ تحصیل در خارج از کشور",
+            ["lastWorkingDay"] = ctx.StepWorkingDay(-1), ["reason"] = "resignation", ["notes"] = "استعفا برای ادامهٔ تحصیل در خارج از کشور",
         }, ct);
-        await Clear(ctx, ali, manager: "infra.head", handoverTo: "infra.head", loan: 45_000_000, advance: 0, ct);
+        await Clear(ctx, ali, manager: "infra.head", handoverTo: "infra.head", loan: 45_000_000, advance: 0, certificate: 41,
+            [(-14, "13:30"), (-13, "09:10"), (-13, "11:45"), (-12, "08:50"), (-12, "13:20")], ct);
 
         // an accountant who retired
+        await ctx.At(-9, "09:15", ct);
         var mina = await ctx.StartCase("hr.expert", ClearanceKey, new JsonObject
         {
             ["employee"] = ctx.UserValue("mina.sadri"), ["personnelNumber"] = "0951", ["unit"] = ctx.UnitValue("fin-acc"),
-            ["lastWorkingDay"] = ctx.Day(-10), ["reason"] = "retirement", ["notes"] = "بازنشستگی پس از سی سال خدمت",
+            ["lastWorkingDay"] = ctx.StepDay(0), ["reason"] = "retirement", ["notes"] = "بازنشستگی پس از سی سال خدمت",
         }, ct);
-        await Clear(ctx, mina, manager: "fin.acc", handoverTo: "fin.acc", loan: 0, advance: 12_000_000, ct);
+        await Clear(ctx, mina, manager: "fin.acc", handoverTo: "fin.acc", loan: 0, advance: 12_000_000, certificate: 42,
+            [(-9, "11:00"), (-9, "14:10"), (-8, "10:30"), (-8, "13:00"), (-7, "09:30")], ct);
+
+        // in progress: a training expert whose contract has ended (she heads no unit: her unit's manager takes her work back);
+        // her work, laptop and documents were handed over the same day, and accounting has yet to settle her accounts
+        await ctx.OnLastWorkingDay("08:30", ct);
+        var negin = await ctx.StartCase("hr.expert", ClearanceKey, new JsonObject
+        {
+            ["employee"] = ctx.UserValue("negin.soltani"), ["personnelNumber"] = "0952", ["unit"] = ctx.UnitValue("hr-training"),
+            ["lastWorkingDay"] = ctx.StepWorkingDay(-1), ["reason"] = "contractEnd", ["notes"] = "پایان قرارداد سه‌ساله؛ تمدید نشد",
+        }, ct);
+        await ctx.OnLastWorkingDay("10:15", ct);
+        await ctx.CompleteTask("hr.training", negin.Id, Clearance.Handover, null, new JsonObject
+        {
+            ["workHandedOver"] = true, ["handoverTo"] = ctx.UserValue("hr.training"),
+        }, ct: ct);
+        await ctx.OnLastWorkingDay("11:40", ct);
+        await ctx.CompleteTask("infra.head", negin.Id, Clearance.Equipment, null, new JsonObject { ["laptopReturned"] = true, ["accountsDisabled"] = true }, ct: ct);
+        await ctx.OnLastWorkingDay("13:05", ct);
+        await ctx.CompleteTask("sec.archive", negin.Id, Clearance.Documents, null, new JsonObject { ["documentsReturned"] = true }, ct: ct);
+        await ctx.ExpectWaiting(negin.Id, Clearance.Finance, "fin.acc", ct);
+        ctx.Note($"HR: clearance {negin.Number} of negin.soltani waits at «{Clearance.Finance}» in fin.acc's kartable.");
     }
 
-    /// <summary>A clearance along its presentation path: the four parallel branches, then the final approval.</summary>
-    private static async Task Clear(DemoContext ctx, DemoCase c, string manager, string handoverTo, long loan, long advance, CancellationToken ct)
+    /// <summary>A clearance along its presentation path: the four parallel branches, then the final approval, each step when
+    /// <paramref name="at"/> says (<see cref="DemoContext.At"/>).</summary>
+    private static async Task Clear(DemoContext ctx, DemoCase c, string manager, string handoverTo, long loan, long advance, int certificate,
+        (int Day, string Clock)[] at, CancellationToken ct)
     {
+        await ctx.At(at[0].Day, at[0].Clock, ct);
         await ctx.CompleteTask(manager, c.Id, Clearance.Handover, null, new JsonObject
         {
             ["workHandedOver"] = true, ["handoverTo"] = ctx.UserValue(handoverTo),
         }, ct: ct);
+        await ctx.At(at[1].Day, at[1].Clock, ct);
         await ctx.CompleteTask("infra.head", c.Id, Clearance.Equipment, null, new JsonObject { ["laptopReturned"] = true, ["accountsDisabled"] = true }, ct: ct);
+        await ctx.At(at[2].Day, at[2].Clock, ct);
         await ctx.CompleteTask("fin.acc", c.Id, Clearance.Finance, null, new JsonObject
         {
             ["loanBalance"] = loan, ["advanceBalance"] = advance, ["financeSettled"] = true,
         }, comment: loan + advance > 0 ? "بدهی از آخرین حقوق کسر شد." : null, ct: ct);
+        await ctx.At(at[3].Day, at[3].Clock, ct);
         await ctx.CompleteTask("sec.archive", c.Id, Clearance.Documents, null, new JsonObject { ["documentsReturned"] = true }, ct: ct);
-        await ctx.CompleteTask("hr.head", c.Id, Clearance.FinalApproval, "approve", new JsonObject { ["certificateNumber"] = $"ت-{c.Number}" }, ct: ct);
+        await ctx.At(at[4].Day, at[4].Clock, ct);
+        await ctx.CompleteTask("hr.head", c.Id, Clearance.FinalApproval, "approve", new JsonObject { ["certificateNumber"] = PaperNumber(ctx, "ت", certificate) }, ct: ct);
         await ctx.ExpectEnded(c.Id, Clearance.Done, ct);
     }
 
+    /// <summary>The number HR gives a paper it issues (a contract, a clearance certificate): its series, the Jalali year of the
+    /// step and a serial («ق/۱۴۰۵/۱۱۸») — not the case's number, which follows the year the case began in (DemoTimes).</summary>
+    private static string PaperNumber(DemoContext ctx, string series, int serial) =>
+        PersianText.ToPersianDigits($"{series}/{Jalali.ToJalali(ctx.StepDate.ToDateTime(TimeOnly.MinValue)).Year}/{serial}");
+
     private static async Task TrainingCourses(DemoContext ctx, CancellationToken ct)
     {
-        (string Title, string Category, string Provider, string Mode, int Start, int Hours, int Capacity, long Cost, string Unit, string Status, string About)[] courses =
+        // each listed weeks before it starts (Listed: the working day and time; the course's dates stay from today, as its
+        // status says where it is now)
+        (string Title, string Category, string Provider, string Mode, int Start, int Hours, int Capacity, long Cost, string Unit, string Status, string About,
+            (int Day, string Clock) Listed)[] courses =
         [
             ("آشنایی با مقررات مبارزه با پولشویی", "banking", "پژوهشکدهٔ پولی و بانکی", "online", -40, 8, 120, 1_500_000, DemoDirectory.RootKey, "done",
-                "قوانین و آیین‌نامه‌ها، شناسایی مشتری و گزارش معاملات مشکوک"),
+                "قوانین و آیین‌نامه‌ها، شناسایی مشتری و گزارش معاملات مشکوک", (-45, "10:00")),
             ("امنیت اطلاعات برای همهٔ کارکنان", "security", "ادارهٔ زیرساخت و شبکه", "blended", -10, 6, 200, 0, DemoDirectory.RootKey, "running",
-                "گذرواژه‌ها، فیشینگ، طبقه‌بندی اطلاعات و گزارش رخداد"),
+                "گذرواژه‌ها، فیشینگ، طبقه‌بندی اطلاعات و گزارش رخداد", (-25, "09:30")),
             ("معماری سرویس‌گرا با دات‌نت", "technical", "ادارهٔ آموزش و توسعه", "inPerson", 14, 24, 15, 9_000_000, "it-dev", "open",
-                "طراحی سرویس‌ها، صف‌ها، آزمون‌پذیری و استقرار"),
+                "طراحی سرویس‌ها، صف‌ها، آزمون‌پذیری و استقرار", (-12, "11:00")),
             ("مدیریت پروژه به روش PMBOK", "managerial", "انجمن مدیریت پروژه", "inPerson", 30, 32, 20, 12_000_000, "it-pmo", "planned",
-                "برنامه‌ریزی، کنترل هزینه و زمان، مدیریت ریسک و ذی‌نفعان"),
+                "برنامه‌ریزی، کنترل هزینه و زمان، مدیریت ریسک و ذی‌نفعان", (-8, "13:15")),
             ("نگارش مکاتبات اداری", "general", "ادارهٔ دبیرخانه و اسناد", "online", 45, 4, 60, 500_000, DemoDirectory.RootKey, "planned",
-                "ساختار نامه، آیین نگارش فارسی و طبقه‌بندی مکاتبات"),
+                "ساختار نامه، آیین نگارش فارسی و طبقه‌بندی مکاتبات", (-4, "10:40")),
         ];
         foreach (var c in courses)
+        {
+            await ctx.At(c.Listed.Day, c.Listed.Clock, ct);
             await ctx.AddRecord("hr.training", TrainingKey, new JsonObject
             {
                 ["title"] = c.Title, ["category"] = c.Category, ["provider"] = c.Provider, ["deliveryMode"] = c.Mode, ["startDate"] = ctx.Day(c.Start),
                 ["durationHours"] = c.Hours, ["capacity"] = c.Capacity, ["costPerPerson"] = c.Cost, ["audience"] = ctx.UnitValue(c.Unit),
                 ["courseStatus"] = c.Status, ["description"] = c.About,
             }, ct: ct);
+        }
     }
 }

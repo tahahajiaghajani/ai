@@ -2,6 +2,7 @@ using System.Runtime.Versioning;
 using System.ServiceProcess;
 using Microsoft.Extensions.Hosting.WindowsServices;
 using Raval.Core.Modules;
+using Raval.Core.Persian;
 
 namespace Raval.App.Install;
 
@@ -25,7 +26,10 @@ public sealed class InstallationModule : IModule
 /// actions someone removed) does Raval start it itself (setup lets Raval's service account start RavalDB,
 /// <see cref="WinServices.AllowStart"/>), retrying with a growing pause. Without that right Raval ends as failed, so
 /// that Windows' recovery for Raval starts RavalDB with it. A stop asked of the services stops Raval first (RavalDB is
-/// its dependency), so this never fights an administrator.
+/// its dependency), so this never fights an administrator. How long RavalDB has been stopped is told by the looks (every
+/// 10 s) and by RavalDB's newest event in the Application log: a run between two looks — PostgreSQL ending again within
+/// seconds of Windows' restart, as crashes back to back do — leaves the looks seeing it stopped throughout, and would
+/// otherwise have Raval start it while Windows' restart is still queued (<see cref="ServiceWatch.Confirm"/>).
 /// </summary>
 [SupportedOSPlatform("windows")]
 internal sealed class DatabaseServiceWatch(IHostApplicationLifetime lifetime, ILogger<DatabaseServiceWatch> log) : BackgroundService
@@ -46,8 +50,12 @@ internal sealed class DatabaseServiceWatch(IHostApplicationLifetime lifetime, IL
         while (await timer.WaitForNextTickAsync(ct))
         {
             var look = WinServices.Look(names.DbService);
-            var stopping = ct.IsCancellationRequested || lifetime.ApplicationStopping.IsCancellationRequested;
-            switch (watch.Next(ServiceWatch.Classify((int?)look.Status, look.Error), stopping, DateTime.UtcNow))
+            var verdict = watch.Next(ServiceWatch.Classify((int?)look.Status, look.Error), Stopping(), DateTime.UtcNow);
+            // the looks saw RavalDB stopped long enough, but it may have run between two of them (Windows' recovery
+            // restarted it and PostgreSQL ended again within one interval): its newest event in the Application log tells
+            DateTime? newest = null;
+            verdict = watch.Confirm(verdict, since => newest = NewestEvent(names, since, ct), Stopping, DateTime.UtcNow);
+            switch (verdict)
             {
                 case ServiceWatch.Verdict.Done:
                     log.LogInformation("{DbService} does not exist: {AppService} no longer watches it.", names.DbService, names.AppService);
@@ -56,6 +64,19 @@ internal sealed class DatabaseServiceWatch(IHostApplicationLifetime lifetime, IL
                     log.LogWarning("The state of {DbService} cannot be read ({Reason}); {AppService} keeps looking.", names.DbService, look.Reason, names.AppService);
                     continue;
                 case ServiceWatch.Verdict.Watch:
+                    continue;
+                case ServiceWatch.Verdict.Restarted:
+                    // started by Windows' recovery (or by someone) and stopped again: not Raval's to start yet, but each is a
+                    // failure of RavalDB, and from the third in a row Raval's log says where to look, as after three failed
+                    // tries of its own
+                    log.LogWarning("{DbService} was started again after {AppService} saw it stopped, and has stopped again (its newest event in the " +
+                                   "Application log is from {Time}): {AppService} starts it only if it stays stopped {Grace} s from then.",
+                        names.DbService, names.AppService, TehranClock.Format(newest!.Value, "HH:mm:ss"), names.AppService,
+                        (int)ServiceWatch.Grace.TotalSeconds);
+                    if (watch.Restarts == 3)
+                        log.LogCritical("{DbService} has stopped again {Times} times in a row after being started: why is in the cluster's log folder " +
+                                        "(db-service.log and PostgreSQL's own log) and the Application event log (source {DbService}). {AppService} keeps watching it.",
+                            names.DbService, watch.Restarts, names.DbService, names.AppService);
                     continue;
                 case ServiceWatch.Verdict.Start:
                     if (watch.FailedStarts == 0)
@@ -93,7 +114,30 @@ internal sealed class DatabaseServiceWatch(IHostApplicationLifetime lifetime, IL
                     return;
             }
         }
+
+        bool Stopping() => ct.IsCancellationRequested || lifetime.ApplicationStopping.IsCancellationRequested;
     }
+
+    /// <summary>When the database service last wrote to the Application log after <paramref name="since"/> (UTC), or null
+    /// when it has not or the log cannot be read: the looks alone decide then (said once). Raval's stop cancels the
+    /// reading, and only that cancellation goes through (<see cref="ServiceWatch.Unreadable"/>).</summary>
+    private DateTime? NewestEvent(InstallNames names, DateTime since, CancellationToken ct)
+    {
+        try
+        {
+            return WinEventLog.Newest(names.DbService, since, ct);
+        }
+        catch (Exception e) when (ServiceWatch.Unreadable(e, ct))
+        {
+            if (!_eventLogUnread)
+                log.LogWarning("The Application event log cannot be read ({Reason}): {AppService} cannot tell whether {DbService} ran between two of its looks, " +
+                               "and may start it before Windows' service recovery does.", e.Message, names.AppService, names.DbService);
+            _eventLogUnread = true;
+            return null;
+        }
+    }
+
+    private bool _eventLogUnread;
 
     /// <summary>Asks the service control manager to start the database service and waits until it runs or stops again.
     /// Start is only asked of a stopped service: one that is stopping is waited for, one that starts (Windows' recovery
@@ -112,6 +156,7 @@ internal sealed class DatabaseServiceWatch(IHostApplicationLifetime lifetime, IL
             if (look.Status == ServiceControllerStatus.Running) return (ServiceWatch.StartOutcome.Running, null);
             if (look.Status == ServiceControllerStatus.Stopped)
             {
+                ct.ThrowIfCancellationRequested(); // Raval stops: nothing is started
                 var (result, reason) = WinServices.RequestStart(name);
                 switch (result)
                 {
@@ -145,7 +190,7 @@ internal sealed class DatabaseServiceWatch(IHostApplicationLifetime lifetime, IL
 internal sealed class ServiceWatch
 {
     public enum Look { Running, Starting, Stopping, Stopped, Missing, Unknown }
-    public enum Verdict { Watch, Start, EndAsFailed, Done, Warn }
+    public enum Verdict { Watch, Start, EndAsFailed, Done, Warn, Restarted }
     public enum StartOutcome { Running, Failed, Denied, Cancelled }
 
     /// <summary>How long RavalDB must stay stopped before Raval starts it itself: longer than Windows' longest restart
@@ -158,12 +203,19 @@ internal sealed class ServiceWatch
 
     /// <summary>Tries in a row that did not bring the database service back.</summary>
     public int FailedStarts { get; private set; }
+    /// <summary>Times in a row the database service was found started again (by Windows' recovery, or by someone) after
+    /// the looks saw it stopped, and stopped again before a look saw it running (<see cref="Verdict.Restarted"/>).</summary>
+    public int Restarts { get; private set; }
     /// <summary>No new try before this time (UTC).</summary>
     public DateTime NotBefore { get; private set; } = DateTime.MinValue;
-    /// <summary>Since when the database service has been seen stopped (UTC), without a look in between that showed otherwise.</summary>
+    /// <summary>Since when the database service counts as stopped (UTC): the look that first saw it stopped, or its newest
+    /// event in the Application log after that (<see cref="SeenAlive"/>); null while the looks see it otherwise.</summary>
     public DateTime? StoppedSince { get; private set; }
     private bool _denied;
     private DateTime? _lastWarning;
+    /// <summary>The end of the watch's own last try (UTC): the database service's events until then belong to the run
+    /// that try started, not to a run of Windows' recovery.</summary>
+    private DateTime _triedAt = DateTime.MinValue;
 
     /// <summary>A service state as the service control manager gives it (1 stopped, 2 start pending, 3 stop pending,
     /// 4 running, 5 continue pending, 6 pause pending, 7 paused), or the error of the query: only
@@ -197,6 +249,7 @@ internal sealed class ServiceWatch
             if (look == Look.Running)
             {
                 FailedStarts = 0;
+                Restarts = 0;
                 NotBefore = DateTime.MinValue;
             }
             return Verdict.Watch;
@@ -205,6 +258,48 @@ internal sealed class ServiceWatch
         if (now - StoppedSince.Value < Grace) return Verdict.Watch;
         if (_denied) return Verdict.EndAsFailed;
         return now < NotBefore ? Verdict.Watch : Verdict.Start;
+    }
+
+    /// <summary>
+    /// A verdict of <see cref="Next"/> once the database service's newest sign of life is read: a start, or an end as
+    /// failed, only stands when it has not run since the looks saw it stopped (<see cref="SeenAlive"/>), else the verdict
+    /// is <see cref="Verdict.Restarted"/> and the grace runs again from its newest event. <paramref name="newestEvent"/>
+    /// gives its newest event in the Application log after a time (null: none, or the log cannot be read — the looks
+    /// decide then); it is asked from the stop the looks saw or, when later, the end of the watch's own last try (what
+    /// came before either is no sign of life, so the log is never read further back than that again). The reading takes a
+    /// while: a stop of Raval that began meanwhile (<paramref name="stopping"/>, asked after it) leaves both undone.
+    /// </summary>
+    public Verdict Confirm(Verdict verdict, Func<DateTime, DateTime?> newestEvent, Func<bool> stopping, DateTime now)
+    {
+        if (verdict is not (Verdict.Start or Verdict.EndAsFailed) || StoppedSince is not { } since) return verdict;
+        var newest = newestEvent(since > _triedAt ? since : _triedAt);
+        if (stopping()) return Verdict.Watch;
+        if (newest is not { } at || !SeenAlive(at, now)) return verdict;
+        Restarts++;
+        return Verdict.Restarted;
+    }
+
+    /// <summary>Whether a reading of the Application log that failed with <paramref name="e"/> leaves the decision to the
+    /// looks: every failure does but the cancellation of Raval's own stop (<paramref name="ct"/>), which ends the watch.
+    /// System.Diagnostics.EventLog raises an OperationCanceledException of its own for any reading that ends with
+    /// ERROR_CANCELLED or RPC_S_CALL_CANCELED, whoever cancelled it; ending the watch for that while Raval runs would stop
+    /// Raval cleanly (the host stops when a background service fails), with exit code 0, which Windows' recovery does not
+    /// restart.</summary>
+    public static bool Unreadable(Exception e, CancellationToken ct) => e is not OperationCanceledException || !ct.IsCancellationRequested;
+
+    /// <summary>
+    /// The database service's newest sign of life (UTC): its newest event in the Application log, which it writes whenever
+    /// it starts, crashes or stops. A run between two looks — Windows' recovery restarted it and PostgreSQL ended again
+    /// within one interval, as crashes back to back do — leaves every look seeing it stopped, so by the looks alone the
+    /// stop dates from before that run, and the watch would start it while Windows' restart is still queued. An event
+    /// after the stop the looks saw (and after the watch's own last try, whose run writes events too) moves the stop to
+    /// it; true when the service is then within <see cref="Grace"/> again: no start, nor an end as failed, yet.
+    /// </summary>
+    public bool SeenAlive(DateTime at, DateTime now)
+    {
+        if (StoppedSince is not { } since || at <= since || at <= _triedAt) return false;
+        StoppedSince = at < now ? at : now;
+        return now - StoppedSince.Value < Grace;
     }
 
     /// <summary>What a try gave: a failed one pauses 10 s, then 20, 40 s and at most <see cref="MaxPause"/>; a cancelled
@@ -217,8 +312,10 @@ internal sealed class ServiceWatch
                 break;
             case StartOutcome.Running:
                 FailedStarts = 0;
+                Restarts = 0;
                 NotBefore = DateTime.MinValue;
                 StoppedSince = null;
+                _triedAt = now;
                 break;
             case StartOutcome.Denied:
                 _denied = true;
@@ -227,6 +324,7 @@ internal sealed class ServiceWatch
                 FailedStarts++;
                 var pause = TimeSpan.FromSeconds(10 * Math.Pow(2, Math.Min(FailedStarts - 1, 10)));
                 NotBefore = now + (pause < MaxPause ? pause : MaxPause);
+                _triedAt = now;
                 break;
         }
     }

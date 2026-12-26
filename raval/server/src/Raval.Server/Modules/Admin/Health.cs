@@ -98,17 +98,17 @@ public sealed class HealthService(
             try
             {
                 Directory.CreateDirectory(folder);
-                var d = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!);
-                var freeGb = d.AvailableFreeSpace / 1073741824.0;
-                var pct = d.TotalSize > 0 ? 100.0 * d.AvailableFreeSpace / d.TotalSize : 100;
-                var status = HealthRules.Disk(d.AvailableFreeSpace, d.TotalSize, monitoring);
-                checks.Add(new(key, name, status, $"{Fa(freeGb, 1)} گیگابایت آزاد ({Fa(pct)}٪)", new { folder, freeBytes = d.AvailableFreeSpace, totalBytes = d.TotalSize }));
+                var (free, total) = Volumes.Measure(folder);
+                var freeGb = free / 1073741824.0;
+                var pct = total > 0 ? 100.0 * free / total : 100;
+                var status = HealthRules.Disk(free, total, monitoring);
+                checks.Add(new(key, name, status, $"{Fa(freeGb, 1)} گیگابایت آزاد ({Fa(pct)}٪)", new { folder, freeBytes = free, totalBytes = total }));
             }
             catch (Exception e) { checks.Add(new(key, name, "warning", "فضای دیسک خوانده نشد: " + e.Message, new { folder })); }
         }
         Disk("disk_data", "دیسک داده‌ها", options.DataDir);
         var backup = await settings.Get<BackupSettings>(ct);
-        Disk("disk_backup", "دیسک پشتیبان", string.IsNullOrWhiteSpace(backup.Path) ? options.BackupsDir : backup.Path!);
+        Disk("disk_backup", "دیسک پشتیبان", BackupService.FolderOf(options));
 
         // queue (the wait of bulk work, which waits for off-peak hours on purpose, aside)
         var queue = await db.Query<(string Lane, int Due, double? OldestSeconds, int Failed)>("""
@@ -177,8 +177,20 @@ public sealed class HealthService(
                 new { lastAt = run.At, run.Status }));
         }
 
+        // email and SMS: deliveries that failed for good with none going since (a host the outbound guard refuses …)
+        var channels = await DeliveryHealth.Of(db, await settings.Get<NotificationSettings>(ct), services.GetService<OutboundGuard>(), ct);
+        if (channels.Any(c => c.On))
+            checks.Add(new("notifications", "اعلان‌ها (ایمیل و پیامک)", channels.Any(c => c.Failing) ? HealthRules.Warning : HealthRules.Ok,
+                string.Join(" ", channels.Where(c => c.On).Select(c => c.Message)),
+                channels.Select(c => new { c.Channel, c.On, c.Failed, since = c.Since, error = c.Error, entries = c.Entries })));
+
         // HTTPS certificate
         checks.Add(Certificate(monitoring));
+
+        // an antivirus command an earlier version kept in the database: no longer run (raval.json's is)
+        if (await AntivirusConfig.Check(db, options, ct) is { } antivirus) checks.Add(antivirus);
+        // a backup folder an earlier version kept in the database: no longer used (raval.json's is)
+        if (await BackupFolderConfig.Check(db, options, ct) is { } backupFolder) checks.Add(backupFolder);
 
         // how clients reach the server: a reverse proxy on it that the network policy cannot tell from the console
         if (services.GetService<ProxyWatch>()?.Problems() is { Count: > 0 } proxy)

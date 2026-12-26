@@ -95,14 +95,16 @@ public class FilesTests(TestApp app) : IClassFixture<TestApp>
         try
         {
             // a scanner that reports a lot (one line per archive member) finishes and its verdict counts
-            await settings.Set(new StorageSettings { AntivirusCommand = Scanner(noisy: true), AntivirusTimeoutSeconds = 30 }, null);
+            app.Options.Storage.AntivirusCommand = Scanner(noisy: true);
+            await settings.Set(new StorageSettings { AntivirusTimeoutSeconds = 30 }, null);
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var clean = await Upload(c, "archive.txt", "many members", "text/plain");
             Assert.True(sw.Elapsed < TimeSpan.FromSeconds(25), $"scan took {sw.Elapsed}");
             Assert.Equal("clean", await app.Database.Db.Scalar<string>("select scan_status from core.blobs where id = @id", new { id = clean.Id }));
 
             // a scanner that does not answer in time: the upload is refused (not accepted unscanned) and nothing is left behind
-            await settings.Set(new StorageSettings { AntivirusCommand = Scanner(noisy: false), AntivirusTimeoutSeconds = 2 }, null);
+            app.Options.Storage.AntivirusCommand = Scanner(noisy: false);
+            await settings.Set(new StorageSettings { AntivirusTimeoutSeconds = 2 }, null);
             using var content = new MultipartFormDataContent();
             content.Add(new ByteArrayContent(Encoding.UTF8.GetBytes("payload")), "file", "late.txt");
             sw.Restart();
@@ -114,8 +116,197 @@ public class FilesTests(TestApp app) : IClassFixture<TestApp>
         }
         finally
         {
+            app.Options.Storage.AntivirusCommand = null;
             await settings.Set(new StorageSettings(), null);
         }
+    }
+
+    /// <summary>
+    /// The program the service runs on every upload is raval.json's (machine configuration), never one the database
+    /// names: the database is what a restored package and the application's own account write, and an antivirus command
+    /// stored there would run anything as the service's account. A command an earlier version stored in the settings is
+    /// not run; the Operations page and the health check tell the administrators it is there until the section is saved.
+    /// </summary>
+    [DbFact]
+    public async Task TheAntivirusCommandComesFromRavalJsonNeverFromTheDatabase()
+    {
+        await app.CreateUser("av_db_user");
+        await app.CreateUser("av_db_admin", admin: true);
+        var c = await app.Login("av_db_user");
+        var admin = await app.Login("av_db_admin");
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var marker = Path.Combine(app.Options.DataDir, "scanners", "ran-from-the-database");
+        Directory.CreateDirectory(Path.GetDirectoryName(marker)!);
+        var command = OperatingSystem.IsWindows()
+            ? $"cmd.exe /c echo ran > \"{marker}\" & rem {{file}}"
+            : $"/bin/sh -c \"touch '{marker}'\" {{file}}";
+        try
+        {
+            // what an earlier version (or a package) left in the storage settings, in either spelling of the key
+            foreach (var key in new[] { "antivirusCommand", "AntivirusCommand" })
+            {
+                await app.Database.Db.Exec("insert into core.settings (key, value) values ('storage', jsonb_build_object(@key, @command)) " +
+                                           "on conflict (key) do update set value = excluded.value", new { key, command });
+                settings.Invalidate();
+                var file = await Upload(c, $"note-{key}.txt", "hello", "text/plain");
+                Assert.Equal("skipped", await app.Database.Db.Scalar<string>("select scan_status from core.blobs where id = @id", new { id = file.Id }));
+                Assert.False(File.Exists(marker), "a command stored in the database ran");
+            }
+
+            // the administrators are told it is no longer run
+            var shown = await (await admin.GetAsync("/api/admin/antivirus")).Json();
+            Assert.Null(shown["command"]);
+            Assert.Equal(command, shown["earlier"]!.GetValue<string>());
+            var health = await (await admin.GetAsync("/api/admin/health")).Json();
+            Assert.Contains(health["checks"]!.AsArray(), x => x!["key"]!.GetValue<string>() == "antivirus" && x["status"]!.GetValue<string>() == "warning");
+            Assert.Equal(403, (int)(await c.GetAsync("/api/admin/antivirus")).StatusCode);
+
+            // raval.json's command runs; saving the section leaves the earlier one behind
+            app.Options.Storage.AntivirusCommand = Scanner(noisy: true);
+            var scanned = await Upload(c, "scanned.txt", "hello", "text/plain");
+            Assert.Equal("clean", await app.Database.Db.Scalar<string>("select scan_status from core.blobs where id = @id", new { id = scanned.Id }));
+            await settings.Update<StorageSettings>(s => s.MaxUploadMb = 50, null);
+            shown = await (await admin.GetAsync("/api/admin/antivirus")).Json();
+            Assert.Null(shown["earlier"]);
+            Assert.Equal(app.Options.Storage.AntivirusCommand, shown["command"]!.GetValue<string>());
+            health = await (await admin.GetAsync("/api/admin/health")).Json();
+            Assert.DoesNotContain(health["checks"]!.AsArray(), x => x!["key"]!.GetValue<string>() == "antivirus");
+        }
+        finally
+        {
+            app.Options.Storage.AntivirusCommand = null;
+            await settings.Set(new StorageSettings(), null);
+        }
+    }
+
+    /// <summary>
+    /// A file row names its content in the store, never a path: a storage path that is rooted, climbs out of the store or
+    /// names another content's file — what a restored package or the database's account could write — serves nothing
+    /// (404, whoever may read the row) and its collection deletes no file but the store's. Its own path serves it, written
+    /// with either separator (Windows writes «\»).
+    /// </summary>
+    [DbFact]
+    public async Task AFileRowNeverNamesAFileOutsideTheStore()
+    {
+        await app.CreateUser("path_user");
+        var c = await app.Login("path_user");
+        var secret = Path.Combine(app.Options.DataDir, "secret-" + Guid.NewGuid().ToString("N") + ".txt");
+        File.WriteAllText(secret, "TOP-SECRET");
+        var file = await Upload(c, "mine.txt", "my own text", "text/plain");
+        var other = await Upload(c, "other.txt", "another text", "text/plain");
+        async Task<string> StoragePathOf(Guid id) => (await app.Database.Db.Scalar<string>("select storage_path from core.blobs where id = @id", new { id }))!;
+        var own = await StoragePathOf(file.Id);
+        foreach (var path in new[] { secret, Path.GetRelativePath(app.Options.BlobsDir, secret), await StoragePathOf(other.Id), "../../" + own })
+        {
+            await app.Database.Db.Exec("update core.blobs set storage_path = @path where id = @id", new { path, id = file.Id });
+            using var r = await c.GetAsync($"/api/files/{file.Id}");
+            var body = await r.Content.ReadAsStringAsync();
+            Assert.True(r.StatusCode == HttpStatusCode.NotFound, $"{path}: {(int)r.StatusCode} {body}");
+            Assert.DoesNotContain("TOP-SECRET", body);
+            Assert.DoesNotContain("another text", body);
+        }
+        foreach (var path in new[] { own.Replace('\\', '/'), own.Replace('/', '\\') })
+        {
+            await app.Database.Db.Exec("update core.blobs set storage_path = @path where id = @id", new { path, id = file.Id });
+            using var r = await c.GetAsync($"/api/files/{file.Id}");
+            Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+            Assert.Equal("my own text", await r.Content.ReadAsStringAsync());
+        }
+
+        // collecting a row that names a file outside the store deletes the row, not the file
+        var doomed = await Upload(c, "doomed.txt", "doomed text", "text/plain");
+        await app.Database.Db.Exec("update core.blobs set storage_path = @secret where id = @id", new { secret, id = doomed.Id });
+        await app.Services.GetRequiredService<Raval.Core.Storage.BlobStore>().Collect([doomed.Id]);
+        Assert.False(await app.Database.Db.Scalar<bool>("select exists(select 1 from core.blobs where id = @id)", new { id = doomed.Id }));
+        Assert.Equal("TOP-SECRET", File.ReadAllText(secret));
+    }
+
+    /// <summary>
+    /// A file row's storage path in the Windows forms a restored package could write — a share, a device or extended-length
+    /// path, a reserved device name, a trailing dot or space (which Windows strips, reaching another file), an alternate data
+    /// stream, a short 8.3 name, another case, mixed separators, a climb, a drive — names no file of the store: only the
+    /// store's own path of the row's content does, with either separator. Path logic, the same on every platform.
+    /// </summary>
+    [Fact]
+    public void AStoragePathInAnyWindowsFormNamesNoFileButTheStoresOwn()
+    {
+        var blobs = app.Services.GetRequiredService<Raval.Core.Storage.BlobStore>();
+        var sha = new string('a', 60) + "0f9e";
+        var own = Raval.Core.Storage.BlobStore.StorePath(sha)!;
+        Assert.Equal($"aa/aa/{sha}", own);
+        string Of(string path) => blobs.PathOf(new Raval.Core.Storage.BlobInfo { Id = Guid.NewGuid(), Sha256 = sha, StoragePath = path });
+        Assert.Equal(Path.GetFullPath(Path.Combine(app.Options.BlobsDir, "aa", "aa", sha)), Of(own));
+        Assert.Equal(Of(own), Of(own.Replace('/', '\\')));
+        var w = own.Replace('/', '\\');
+        string[] refused =
+        [
+            "", sha, "aa/" + sha, $"\\\\nas\\share\\{w}", $"//nas/share/{own}", $"\\\\?\\C:\\blobs\\{w}", $"\\\\?\\UNC\\nas\\share\\{w}",
+            $"\\\\.\\C:\\{w}", @"\\.\pipe\raval", "CON", "NUL", "COM1", $"aa/aa/CON", $"aa/aa/{sha}.", $"aa/aa/{sha} ", $"aa/aa/{sha}::$DATA",
+            $"aa/aa/{sha}:hidden", "AA/AA/" + sha, own.ToUpperInvariant(), "aa/aa/AAAAAA~1", $"aa\\aa/{sha}/", $"aa//aa/{sha}", $"./aa/aa/{sha}",
+            $"aa/aa/../aa/{sha}", $"../blobs/{own}", $"/{own}", $"\\{w}", $"C:{w}", $"C:\\{w}", Path.Combine(app.Options.BlobsDir, own),
+        ];
+        foreach (var path in refused)
+            Assert.Throws<Raval.Core.Storage.BlobFileMissingException>(() => Of(path));
+        // a content that is no SHA-256 in lower-case hex has no store path at all
+        foreach (var bad in new[] { sha.ToUpperInvariant(), sha[..63], sha + "0", "../" + sha[3..], new string('g', 64), "۰" + sha[1..] })
+            Assert.Null(Raval.Core.Storage.BlobStore.StorePath(bad));
+    }
+
+    /// <summary>
+    /// A symbolic link (or, on Windows, a junction) inside the store — the file itself, or one of its two folders — is not the
+    /// row's content: following it would serve a file elsewhere on the server (or reach a share with the service's Windows
+    /// credentials). Such a file answers 404 and its target is left as it was; the content put back serves again.
+    /// </summary>
+    [DbFact]
+    public async Task ALinkInsideTheStoreServesNothing()
+    {
+        await app.CreateUser("link_user");
+        var c = await app.Login("link_user");
+        var outside = Path.Combine(app.Options.DataDir, "outside-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outside);
+        var secret = Path.Combine(outside, "secret.txt");
+        File.WriteAllText(secret, "TOP-SECRET");
+        var file = await Upload(c, "linked.txt", "linked own text", "text/plain");
+        var rel = (await app.Database.Db.Scalar<string>("select storage_path from core.blobs where id = @id", new { id = file.Id }))!.Replace('\\', '/');
+        var full = Path.Combine(app.Options.BlobsDir, rel.Replace('/', Path.DirectorySeparatorChar));
+        var folder = Path.GetDirectoryName(full)!;
+        var aside = folder + ".aside";
+        var kept = full + ".kept";
+        File.Move(full, kept);
+        async Task NotServed(string what)
+        {
+            using var r = await c.GetAsync($"/api/files/{file.Id}?download=true");
+            var body = await r.Content.ReadAsStringAsync();
+            Assert.True(r.StatusCode == HttpStatusCode.NotFound, $"{what}: {(int)r.StatusCode} {body}");
+            Assert.DoesNotContain("TOP-SECRET", body);
+        }
+        try
+        {
+            // the file a link to another file
+            Links.ToFile(full, secret);
+            await NotServed("a file link");
+            File.Delete(full);
+
+            // its folder a link to another folder that holds a file of its name
+            Directory.Move(folder, aside);
+            File.Copy(secret, Path.Combine(outside, Path.GetFileName(full)));
+            Links.ToFolder(folder, outside);
+            await NotServed("a folder link");
+            Directory.Delete(folder);
+            Directory.Move(aside, folder);
+            Assert.Equal("TOP-SECRET", File.ReadAllText(secret));
+        }
+        finally
+        {
+            if (new FileInfo(full).LinkTarget is not null) File.Delete(full);
+            if (new DirectoryInfo(folder).LinkTarget is not null) Directory.Delete(folder);
+            if (Directory.Exists(aside) && !Directory.Exists(folder)) Directory.Move(aside, folder);
+            if (File.Exists(kept) && !File.Exists(full)) File.Move(kept, full);
+        }
+        using var back = await c.GetAsync($"/api/files/{file.Id}");
+        Assert.Equal(HttpStatusCode.OK, back.StatusCode);
+        Assert.Equal("linked own text", await back.Content.ReadAsStringAsync());
+        Directory.Delete(outside, true);
     }
 
     private static async Task<bool> Eventually(Func<bool> check)

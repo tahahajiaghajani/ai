@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics.Eventing.Reader;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.ServiceProcess;
@@ -459,6 +460,50 @@ internal static class WinEventLog
             log.Warn($"event log source {source} not registered ({e.Message}): its events show without their text formatting");
         }
     }
+
+    /// <summary>When <paramref name="source"/> last wrote to the Application log after <paramref name="since"/> (UTC), or
+    /// null when it has not; throws when the log cannot be read, and when <paramref name="ct"/> cancels the reading. The
+    /// log is read from its newest event back to <see cref="Slack"/> before <paramref name="since"/> and no further (at most
+    /// <see cref="MaxRead"/> events), so it costs the events written since about then, however long the log is kept. The
+    /// log keeps its events in the order they arrived, not in the order of their times: another source's event dated
+    /// before <paramref name="since"/> can arrive after this source's newer one (a manifest provider's events reach the
+    /// log when their trace session flushes its buffers, and buffers of different processors may come out of order), so
+    /// such an event does not end the reading. A source that reports its events one at a time, as RavalDB does
+    /// (<see cref="DbServiceLog"/>), has them in their order: the call that reports one returns once it is stored, with
+    /// the time it was made (MS-EVEN, ElfrReportEventW). So the first of its events read is its newest.</summary>
+    public static DateTime? Newest(string source, DateTime since, CancellationToken ct = default)
+    {
+        var oldest = since > DateTime.MinValue + Slack ? since - Slack : DateTime.MinValue;
+        using var reader = new EventLogReader(new EventLogQuery("Application", PathType.LogName) { ReverseDirection = true });
+        // a log service that stops answering must hold neither the watch nor Raval's stop: ReadEvent() waits for ever (EvtNext
+        // with INFINITE), so each read has a limit (ERROR_TIMEOUT throws), and a cancelled query ends the pending read with
+        // ERROR_CANCELLED (an OperationCanceledException); a callback that threw would fail the cancellation, Raval's stop
+        using var cancel = ct.Register(() =>
+        {
+            try { reader.CancelReading(); }
+            catch (Exception) { /* the pending read ends at its limit */ }
+        });
+        for (var read = 0; read < MaxRead; read++)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var e = reader.ReadEvent(ReadTimeout);
+            if (e is null) return null; // the log's oldest event was read
+            if (e.TimeCreated?.ToUniversalTime() is not { } at) continue;
+            if (string.Equals(e.ProviderName, source, StringComparison.OrdinalIgnoreCase)) return at > since ? at : null;
+            if (at <= oldest) return null;
+        }
+        return null;
+    }
+
+    /// <summary>The most events <see cref="Newest"/> reads back.</summary>
+    public const int MaxRead = 20_000;
+
+    /// <summary>How far before the time it is given <see cref="Newest"/> reads on: far longer than an event takes to reach
+    /// the log (a trace session flushes its buffers every second or few).</summary>
+    public static readonly TimeSpan Slack = TimeSpan.FromMinutes(2);
+
+    /// <summary>The longest <see cref="Newest"/> waits for the log service's next events.</summary>
+    private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(10);
 
     public static void Remove(string source, InstallLog log)
     {

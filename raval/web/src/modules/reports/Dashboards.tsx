@@ -23,6 +23,7 @@ import { NarrativeBox, NOT_PRINTED, ReportView } from "./ReportView";
 import type { DrillPoint } from "./drill";
 import { imageAfter, printAfter, usePrintLog } from "./print";
 import { DeliveredFile, SchedulesDrawer } from "./ReportPage";
+import { chartSettings } from "./visual";
 import { useReportWorkspaces } from "./ReportsPage";
 import { FIGURE_ICONS, FigureView, ICON_COUNT_OPTIONS, ICON_OPTIONS, PLACEHOLDER_NAMES } from "./Infographic";
 import {
@@ -121,6 +122,14 @@ export function DashboardList({ workspaceId, compact }: { workspaceId?: string; 
   );
 }
 
+/** What a widget says when the viewer may not read its report or its data (the server's dashboard PDF says the same). */
+const UNAVAILABLE = "دادهٔ این ابزارک برای شما در دسترس نیست";
+
+/** A widget refused for the viewer (403, or 404: the server answers so for a report or data they may not read) — not an
+ * error of the dashboard; anything else that keeps it from running is one, a widget broken for everyone among them (410
+ * "widget_broken": its report deleted, or its form gone). */
+const unavailable = (run: WidgetRun) => run.status === 403 || run.status === 404;
+
 /** One widget. Its data leaves the screen (image, print) only as a sheet of the dashboard's Excel file would:
  * `output.canExport`; the image of its card (chart, table or pivot, with its title and narrative) is allowed and audited
  * by the server first (`logImage`). */
@@ -134,6 +143,8 @@ function WidgetView({ w, run, pending, infographic, height, logImage }: {
   // in the editor, a widget added or given another report shows once the dashboard is saved and run again (`pending`
   // otherwise: while its run comes)
   if (!run) return <Card className="rpt-widget" size="small" title={w.title}>{pending ? <Spin /> : <Typography.Text type="secondary">پس از «ذخیره» نشان داده می‌شود.</Typography.Text>}</Card>;
+  // a widget whose report or data the viewer may not read is no error of the dashboard: a quiet note, as in its PDF
+  if (!run.ok && unavailable(run)) return <Card className="rpt-widget" size="small" title={w.title}><Typography.Text type="secondary">{UNAVAILABLE}</Typography.Text></Card>;
   if (!run.ok || !run.output) return <Card className="rpt-widget" size="small" title={w.title}><Alert type="warning" showIcon title={run.error ?? "این بخش در دسترس نیست."} /></Card>;
   const out = run.output;
   const title = w.title || run.report?.title;
@@ -167,8 +178,7 @@ function WidgetView({ w, run, pending, infographic, height, logImage }: {
           <Button className="no-print" size="small" type="text" icon={<FileImageOutlined />} aria-label="تصویر این بخش" title="تصویر (PNG)" onClick={image} />
         )}>
         {out.result.warnings.map((x, i) => <Typography.Text key={i} type="secondary" style={{ fontSize: 12, display: "block" }}>{x}</Typography.Text>)}
-        <ReportChart result={out.result} type={type} height={height} onPoint={setDrill}
-          settings={{ measure: run.report?.visual?.measure, stacked: run.report?.visual?.stacked, goals: run.report?.visual?.goals, series: run.report?.visual?.series }} />
+        <ReportChart result={out.result} type={type} height={height} onPoint={setDrill} settings={chartSettings(run.report?.visual)} />
         {out.result.total != null && out.result.total > out.result.rows.length && run.report && (
           <Link className="no-print" to={`/reports/${run.report.id}`}>همهٔ ردیف‌ها</Link>
         )}

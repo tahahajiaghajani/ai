@@ -64,6 +64,8 @@ public class ComposerTestApp : IAsyncLifetime
             Security = { MasterKey = SecretProtector.NewKey(), WindowsAuth = false },
             Server = { HttpPort = 0, HttpsPort = 0 },
             Ai = { Runtime = "off" },
+            // (a live run's model server is on this machine)
+            Outbound = { AllowLocal = ["127.0.0.1", "::1"] },
         };
         App = ServerHost.Build([], Options, s =>
         {

@@ -26,6 +26,9 @@ export interface FormSummary {
   permissions: string[];
   /** The form's workspace is archived: the form and its records are read-only until it is restored. */
   workspaceArchived?: boolean;
+  /** The person adds records on the form's own page («ثبت»), as its fill page decides: not on a case form, whose records
+   *  come only through its process, nor in an archived workspace (the server's FormStore.Submittable). */
+  canSubmit?: boolean;
 }
 
 export interface FormDetail {
@@ -119,6 +122,9 @@ export interface RecordView {
   upgrade?: UpgradeInfo | null;
   /** the form's workflow: the record's status and the transitions the person may take now (null: the form has none) */
   workflow?: RecordWorkflowInfo | null;
+  /** a case's record: why the person, who would change it outside the case's steps, does not (an open step of the case is
+   *  about them; its managers are others until the step is done) */
+  managedByOthers?: string | null;
 }
 
 export interface FieldInfo {

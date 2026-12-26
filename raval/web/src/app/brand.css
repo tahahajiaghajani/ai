@@ -36,6 +36,13 @@
 }
 .raval-sider .ant-menu-item-selected { font-weight: 600; }
 .raval-shell .ant-layout-header { position: relative; z-index: 2; box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05); }
+/* a phone's menu: a drawer from the start side with the side menu's look (its section is a .raval-sider too) and a close
+   button beside the name */
+.raval-menu-drawer .ant-drawer-section { background: linear-gradient(180deg, #1b2559, #2b3a8c); }
+.raval-menu-drawer-head { display: flex; align-items: center; gap: 4px; padding-inline-end: 12px; }
+.raval-menu-drawer-head .raval-brand { flex: 1; min-width: 0; }
+.raval-menu-drawer .raval-menu-close.ant-btn { flex: none; color: rgba(255, 255, 255, 0.78); }
+.raval-menu-drawer .raval-menu-close.ant-btn:not(:disabled):not(.ant-btn-disabled):hover { color: #fff; background: rgba(255, 255, 255, 0.08); }
 
 /* ---- the page header: a 20px/600 title, the section's icon in a soft badge, actions at the end */
 .raval-page-header { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }

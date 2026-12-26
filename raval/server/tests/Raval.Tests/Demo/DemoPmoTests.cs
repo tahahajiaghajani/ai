@@ -119,8 +119,9 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
                 select u.username::text, i.status, i.end_reason from bpm.instances i join bpm.processes p on p.id = i.process_id
                 join iam.users u on u.id = i.initiator_id where p.key = @key order by i.started_at, i.id limit @n
                 """, new { key, n })];
-        Assert.Equal([("dev.ghasemi", "completed", Risk.Closed), ("infra.head", "completed", Risk.Closed), ("dev.head", "active", null)],
-            await First(DemoPmo.RiskKey, 3));
+        Assert.Equal([("dev.ghasemi", "completed", Risk.Closed), ("infra.head", "completed", Risk.Closed), ("infra.head", "completed", Risk.Closed),
+                      ("dev.ghasemi", "completed", Risk.Closed), ("dev.head", "active", null)],
+            await First(DemoPmo.RiskKey, 5));
         Assert.Equal(
             [("pm.hosseini", "completed", Invoice.Paid), ("pm.mohammadi", "completed", Invoice.Paid), ("pm.hosseini", "completed", DemoPmo.Rejected),
              ("pm.mohammadi", "active", null)],
@@ -133,6 +134,12 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         var risk = await FirstActive(DemoPmo.RiskKey, "dev.head");
         await S.ExpectQueue(risk, Risk.Committee, "it.deputy", "pmo.head", "fin.deputy", "legal.head");
         Assert.Equal((16.0, "بحرانی"), Score(await S.Variables(risk)));
+        // the sample risks span the four levels, so «ریسک‌ها بر اساس دسته و سطح» draws each in its colour
+        var levels = await Db.Query<string>("""
+            select distinct r.data->>'level' from forms.records r join forms.forms f on f.id = r.form_id
+            where f.key = @key and r.deleted_at is null and r.status <> 'draft'
+            """, new { key = DemoPmo.RiskKey });
+        Assert.Equal(new[] { "بحرانی", "بالا", "متوسط", "کم" }.Order(StringComparer.Ordinal), levels.Order(StringComparer.Ordinal));
         var invoice = await FirstActive(DemoPmo.InvoiceKey, "pm.mohammadi");
         await S.ExpectTask(invoice, Invoice.Payment, "fin.treasury");
         // the invoice corrected once: its amount, tax and total as the PMO accepted them
@@ -197,6 +204,16 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
             probability = 5, impact = 5,
         });
         Assert.StartsWith("RK-", c.Number);
+        // the risk register lists the case's record under the case's number, as every seeded risk (docs/DEMO_FA.md)
+        var db = S.App.Database.Db;
+        Assert.Equal(c.Number, await db.Scalar<string>("select r.number from bpm.instances i join forms.records r on r.id = i.record_id where i.id = @id", new { id = c.Id }));
+        var (risks, apart) = await db.One<(long, long)>("""
+            select count(*), count(*) filter (where r.number is distinct from i.number)
+            from bpm.instances i join bpm.processes p on p.id = i.process_id join forms.records r on r.id = i.record_id
+            where p.key = @key
+            """, new { key = DemoPmo.RiskKey });
+        Assert.True(risks > 1, $"{risks} risk cases with a record");
+        Assert.Equal(0L, apart);
         Assert.Equal("ریسک: کندی پاسخ سرویس استعلام شبا", (await S.CasePage(c))["instance"]!["title"]!.GetValue<string>());
         // the project's manager comes with the project and assesses it
         var vars = await S.Variables(c);
@@ -361,13 +378,19 @@ public sealed class DemoPmoTests(DemoFixture demo, ITestOutputHelper output) : I
         var ofogh = DemoPmo.Contractors.ByName("افق");
         // 1.9 billion rials before the tax, 2.09 billion with it: over the line
         var c = await S.Start("pm.mohammadi", DemoPmo.InvoiceKey, await InvoiceData("pm.mohammadi", "PRJ-102", "افق", "OFQ-2300", 1_900_000_000));
-        await S.Step(c, Invoice.PmoControl, "pmo.head", "approve");
+        // the project office and the finance team read the Sheba whole, the IT deputy its last four digits (docs/DEMO_FA.md)
+        string ShebaOn(JsonNode page) => page["form"]!["data"]!["sheba"]!.GetValue<string>();
+        var control = await S.ExpectTask(c, Invoice.PmoControl, "pmo.head");
+        Assert.Equal(ofogh.Sheba, ShebaOn(await S.TaskPage("pmo.head", control)));
+        await S.Complete("pmo.head", control, "approve");
         var deputy = await S.ExpectTask(c, Invoice.DeputyApproval, "it.deputy");
         var form = (await S.TaskPage("it.deputy", deputy))["form"]!;
         Assert.Equal("••••" + ofogh.Sheba[^4..], form["data"]!["sheba"]!.GetValue<string>());
         Assert.Equal(2_090_000_000, form["data"]!["total"]!.GetValue<double>());
         await S.Complete("it.deputy", deputy, "approve");
-        await S.Step(c, Invoice.Accounting, "fin.acc", data: new { accountCode = "520302", voucherNumber = "1404-2401" });
+        var booking = await S.ExpectTask(c, Invoice.Accounting, "fin.acc");
+        Assert.Equal(ofogh.Sheba, ShebaOn(await S.TaskPage("fin.acc", booking)));
+        await S.Complete("fin.acc", booking, data: new { accountCode = "520302", voucherNumber = "1404-2401" });
         // what the deputy read masked is kept whole
         var payment = await S.ExpectTask(c, Invoice.Payment, "fin.treasury");
         Assert.Equal(ofogh.Sheba, (await S.TaskPage("fin.treasury", payment))["form"]!["data"]!["sheba"]!.GetValue<string>());

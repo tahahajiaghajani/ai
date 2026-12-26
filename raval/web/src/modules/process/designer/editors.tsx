@@ -1,6 +1,6 @@
 // Small editors of the properties panel. Inputs commit on blur (one undo step per edit, not per key).
 import { useEffect, useState, type ReactNode } from "react";
-import { Alert, Button, Checkbox, Col, Form, Input, InputNumber, Row, Select, Switch, Tooltip } from "antd";
+import { Alert, Button, Checkbox, Col, Form, Input, InputNumber, Row, Select, Switch, Tooltip, theme } from "antd";
 import { DeleteOutlined, PlusOutlined, QuestionCircleOutlined } from "@ant-design/icons";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import type { ConnectionRef } from "../api";
@@ -37,6 +37,7 @@ export function LazyInput({ value, onCommit, placeholder, ltr, textarea, rows = 
 }
 
 export function Field({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
+  const { token } = theme.useToken();
   return (
     <Form.Item
       label={
@@ -44,7 +45,7 @@ export function Field({ label, help, children }: { label: string; help?: string;
           {label}
           {help && (
             <Tooltip title={help}>
-              <QuestionCircleOutlined style={{ marginInlineStart: 4, color: "#999" }} />
+              <QuestionCircleOutlined style={{ marginInlineStart: 4, color: token.colorTextTertiary }} />
             </Tooltip>
           )}
         </span>
@@ -129,6 +130,7 @@ export const RULES: { value: string; label: string }[] = [
   { value: "initiator", label: "آغازگر پرونده" },
   { value: "roleInUnit", label: "سمت در یک واحد (شعبهٔ آغازگر یا شعبهٔ پرونده)" },
   { value: "initiatorManager", label: "مدیر مستقیم آغازگر" },
+  { value: "personManager", label: "مدیر شخصی که در فرم یا یک متغیر آمده" },
   { value: "previousAssigneeManager", label: "مدیر انجام‌دهندهٔ مرحلهٔ قبل" },
   { value: "managerChain", label: "زنجیرهٔ مدیران (چند سطح بالاتر)" },
   { value: "unitManager", label: "رئیس یک واحد" },
@@ -140,6 +142,32 @@ export const RULES: { value: string; label: string }[] = [
   { value: "variable", label: "از یک متغیر یا فیلد فرم" },
   { value: "lane", label: "قاعدهٔ خط (lane)" },
 ];
+
+/** Rules that find a manager (server: Linter.ManagerRules): they may pass over the person the step is about. */
+export const MANAGER_RULES = ["unitManager", "initiatorManager", "personManager", "previousAssigneeManager", "managerChain"];
+
+/** A variable of the case that holds a person: a person field of one of the process's forms. */
+export interface PersonVariable { value: string; label: string }
+
+/** The person fields of the process's forms as variables (each key once, the first form's label). */
+export function personVariablesOf(forms: ({ fields: { key: string; label: string; type: string }[] } | undefined)[]): PersonVariable[] {
+  const seen = new Map<string, PersonVariable>();
+  for (const f of forms)
+    for (const field of f?.fields ?? [])
+      if (field.type === "user" && !seen.has(field.key)) seen.set(field.key, { value: field.key, label: `${field.label} (${field.key})` });
+  return [...seen.values()];
+}
+
+/** A pick among the person variables; a name the forms do not have (set by a script, an older model) stays listed. */
+function PersonVariableSelect({ value, onChange, options, placeholder, label }: {
+  value?: string; onChange: (v: string | undefined) => void; options: PersonVariable[]; placeholder: string; label: string;
+}) {
+  const all = value && !options.some((o) => o.value === value) ? [...options, { value, label: value }] : options;
+  return (
+    <Select style={{ width: "100%" }} allowClear showSearch optionFilterProp="label" value={value || undefined} placeholder={placeholder} aria-label={label}
+      options={all} notFoundContent="فرم‌های این فرایند فیلد شخص ندارند" onChange={(v) => onChange(v || undefined)} />
+  );
+}
 
 /** Where a role-in-unit or unit-manager rule finds its unit. */
 export const UNIT_SOURCES: { value: string; label: string }[] = [
@@ -195,7 +223,7 @@ function UnitSourceEditor({ v, set, unitKinds }: { v: Record<string, any>; set: 
 }
 
 /** Who does a task: the assignment rule and its parameters. */
-export function AssignmentEditor({ value, onChange, roles, unitKinds, userTasks, allowNone, skills = [] }: {
+export function AssignmentEditor({ value, onChange, roles, unitKinds, userTasks, allowNone, skills = [], personVariables = [] }: {
   value?: Record<string, any> | null;
   onChange: (v: Record<string, any> | undefined) => void;
   roles: { id: string; name: string }[];
@@ -203,6 +231,8 @@ export function AssignmentEditor({ value, onChange, roles, unitKinds, userTasks,
   userTasks: { id: string; name: string }[];
   allowNone?: boolean;
   skills?: { id: string; name: string; category?: string | null }[];
+  /** The case's variables that hold a person (personVariablesOf): whose manager, and whom the step is about. */
+  personVariables?: PersonVariable[];
 }) {
   const v = normalizeAssignment(value);
   const rule: string | undefined = v.rule;
@@ -258,6 +288,24 @@ export function AssignmentEditor({ value, onChange, roles, unitKinds, userTasks,
         <InputNumber min={1} max={10} value={v.levels ?? 1} onChange={(levels) => set({ levels })} prefix="سطح" style={{ width: "100%" }} />
       )}
       {rule === "unitManager" && <UnitSourceEditor v={v} set={set} unitKinds={unitKinds} />}
+      {rule === "personManager" && (
+        <PersonVariableSelect value={v.variable} onChange={(variable) => set({ variable })} options={personVariables}
+          placeholder="شخص (فیلد شخص فرم)" label="شخصی که مدیرش کار را می‌گیرد" />
+      )}
+      {rule && MANAGER_RULES.includes(rule) && (
+        <div style={{ marginTop: 6 }}>
+          <Checkbox checked={!!v.skipSubject} onChange={(e) => set(e.target.checked ? { skipSubject: true } : { skipSubject: undefined, subjectVariable: undefined })}>
+            اگر مدیر، خودِ همین شخص بود، به مدیر بالاتر برسد
+          </Checkbox>
+          {v.skipSubject && (
+            <div style={{ marginTop: 6 }}>
+              <PersonVariableSelect value={v.subjectVariable} onChange={(subjectVariable) => set({ subjectVariable })} options={personVariables}
+                placeholder="آغازگر پرونده" label="شخصی که این مرحله دربارهٔ اوست" />
+              <div className="muted" style={{ fontSize: 12 }}>شخصی که این مرحله دربارهٔ اوست؛ خالی یعنی آغازگر پرونده.</div>
+            </div>
+          )}
+        </div>
+      )}
       {rule === "skill" && (
         <>
           <ListEditor

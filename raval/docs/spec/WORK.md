@@ -85,7 +85,10 @@ module's public `ProcessEngine.Start(who, process, StartInput)` and the connecto
 - **Rule** (`auto.rules`): workspace, optional form, name, enabled, `trigger`, `condition` (Condition JSON or RQL
   text), `actions` (ordered), `runAs` (`owner` = the rule's author, permission-checked when saved and at every run;
   `system` only for system administrators), rate limit, securable (inherits the workspace's ACL; managing rules
-  needs `ManageLists` on the workspace or form, reading the run log `ViewItems`).
+  needs `ManageLists` on the workspace or form, reading the run log `ViewItems`). Either way the rule is its
+  author's: while an open step of a case is about them (MODULES.md §2, `step_subject`) it changes the case's record
+  — its fields, its status, its owner — no more than they do by hand; the action fails with why, even run as the
+  system.
 - **Triggers:** `record.created`, `record.updated` (optional: only when one of `fields` changed; `changed(field)`
   and `previous.field` available to conditions and templates), `record.status` (from → to), `record.commented`,
   `schedule` (daily/weekly at a Tehran time, over the records matching the condition — e.g. due date passed),
@@ -143,6 +146,9 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
     only people newly named are notified. What the comment named before stays named as it was written and is not
     checked again: a group or unit by the name it had then (`forms.comment_group_mentions.name`), though renamed or
     removed since, a person whose account was disabled since; naming them anew (in another comment) is checked as usual.
+  - *Deleting* (with the files the comment carries): its author, or someone with ManageLists on the record — on the
+    record of a process case never the person an open step of it is about, while it is open (`step_subject`,
+    MODULES.md §2: its managers moderate it); their own comments stay theirs to delete.
   - *Markdown subset* (web `collab/markdown.ts` → `Markdown.tsx`, rendered as React elements, never as HTML): bold,
     italics, inline and fenced code, lists, links to http/https only (new tab, `noopener noreferrer`). Notifications
     and e-mails carry the text without the marks (`Collaboration.Plain`).
@@ -180,7 +186,12 @@ migration `01xx` (next free number); web `web/src/modules/forms/collab/**` (new)
     `record.comment_deleted`) and told to watchers in the digest («پیوست تازه»/«پیوستی برداشته شد», the comment line
     with «(n پیوست)»); automation rules do not react to them (no create/update/status event, and a dry run skips them).
 - **Links** (`forms.record_links`): relates to / blocks / is blocked by / duplicates / parent–child between records
-  of any forms; the other end is shown only when readable (otherwise «رکورد محرمانه» without title or number).
+  of any forms; the other end is shown only when readable (otherwise «رکورد محرمانه» without title or number). A link
+  is added or taken away by whoever may edit the record as its page allows (`RecordSecurity.CanEdit`, the links tab's
+  `canEdit`: on a process case's record ManageLists as well, and never the person an open step of the case is about —
+  `step_subject`, MODULES.md §2) and read the other end. A link is part of both its records, so the rule of the step's
+  subject holds at its other end too: a link to the record of a case about them is neither added nor taken away by
+  that person from another record they edit (`step_subject`; the tab's `canRemove` is false for it).
 - **Activity stream** on the record page: history, comments, links, automation runs and process steps of the
   record's case, merged by time, filterable.
 - **Acceptance:** a watcher gets one notification for three quick edits; a mention of an outsider is refused; a link to
@@ -215,6 +226,35 @@ Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyW
     content (whole words and the last one's beginning; a part of a file name inside a word is left to the library
     page). Lexical only: no model takes part.
   - **Forms and lists, workspaces** the person may browse, by name, key or description.
+  - **Excerpts:** a record or document found by words its title (and number) does not show carries `excerpt`
+    `{text, marks}` — the text that holds the most such words, after its label («شرح: …», «خلاصه: …»), cut at words to
+    about 120 characters around the first of them, every word of the search in it marked by `[start, end)` in UTF-16
+    positions; the browser only draws the marks (two lines under the result). The words are found as `core.fa_tsquery`
+    reads them (the search form of both texts — `PersianText.Normalize`, a document's `DocText.IndexNormalize` with its
+    ZWNJ words also joined —, every word whole but the last, a prefix) and marked as written: a ZWNJ word whole, a mark
+    or hamza after its last letter inside it (`Modules/Search/Excerpt.cs`). Only what the search reads for the person is
+    excerpted: a record's values its search text holds (`ValueText.SearchParts`: never a sensitive value, masked or not,
+    a field hidden from anyone or a comment), by its version and the form's current version as it is now; a document's
+    texts of the version they read (the summary only when it is of that version, the passage of that version the
+    search ranks first, tags, metadata, the file name). A record's values are read in the snapshot of the statement
+    that finds it (one REPEATABLE READ transaction), of the very row it found and admitted (a change committed since, a
+    record moved where the person may not read it, never shows in its excerpt), by a statement of their own: once the
+    group's time limit passes, while they are read too, the records found come without their excerpts — never dropped
+    for them. What an excerpt reads is bounded: a record's values are read only for the records shown whose title and
+    number do not hold every word of the search, only the fields its search text holds (`SearchService.Reads`), each
+    sent only as far as its first 100 000 characters of the text the excerpt reads of it, counted by that text and never
+    by its JSON, and only what that text is made of (`SearchService.Reads` says how each field reads,
+    `ValueText.TextKind`) — a grid with only the columns its text holds (never a sensitive one), as many rows as hold that
+    many characters, a space after each cell, each cell as its text reads it: a person, a group, a unit, a file, an image
+    or a signature by its name alone (not its id, size or type), a choice by its label, a list by its members' names or
+    labels (`forms.excerpt_grid`, migration 0196; a value is counted never longer than its text — a day as its Jalali
+    date, a number by its whole part, a check box as «بله» —, and the JSON sent is never more than four times that many
+    characters, so a grid of one-letter values under long keys is sent only as far as that); a list of people, files,
+    records or options outside a grid as far as its text holds them, people and files by their names
+    (`forms.excerpt_list`); another value depth first (`forms.excerpt_cut`, migration 0194: a text cut there, a list
+    only its first members, a long text in it cut too) —, the first 100 000 of each value read (a grid's text made
+    only so far) and none past that many in all (`SearchService.ExcerptChars`, as the search text ends after a whole
+    field); no text is read after one holding every word of the search.
 - **Bounded:** the statements do not grow with the number of forms — the forms' schemas, the unique ACLs of their
   records and, right after a permission change, their securables and ACLs are read at once (`FormSchemas`,
   `AccessService.Warm`) — and each of the records, cases and documents groups runs within what is left of 4 s, at most
@@ -223,7 +263,9 @@ Server `Modules/Search/**` (`SearchService`, `SearchLimits`, `FormSchemas`, `MyW
 - **Acceptance (search):** a record the person cannot read (row filter, unique permissions, a form they may not browse,
   own records only, deny) is never found, by words nor by number; one number finds its record in every form the person
   reads; a sensitive value or a field hidden from someone finds nothing; over 400 forms the search sends as many
-  statements as over 40 and answers within its bound.
+  statements as over 40 and answers within its bound; an excerpt never holds a sensitive or masked value, a field hidden
+  from anyone, a comment, a newer draft's text or summary for a reader of the published version, nor anything of a
+  document the person may not read.
 - **«کارهای من»** (`GET /api/me/work?tab=&page=&pageSize=` → `{ tab, page, pageSize, total, counts, items }`; page size
   20 by default, at most 100; menu «کار من» › «کارهای من» at `/my-work`, home widget «کارهای من در فرم‌ها»): one list,
   latest change first, of the records of every published form the person may browse that are theirs, with a tab and a

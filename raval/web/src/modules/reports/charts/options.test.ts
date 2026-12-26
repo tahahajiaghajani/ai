@@ -1,10 +1,12 @@
 // Chart options: axis labels stay inside the card, funnels keep their stages, gauges show their goals, bubbles their sizes,
-// two units their two value axes. Run: npx vitest run src/modules/reports
+// two units their two value axes, series and categories the colours their visual gives. Run: npx vitest run src/modules/reports
 import { describe, expect, it } from "vitest";
 import type { QueryResult, ResultColumn } from "../api";
 import {
-  axisFree, BUBBLE_MAX, BUBBLE_MIN, bubbleSize, buildOption, changeSeries, CONTAIN_LABELS, fittingTypes, MUTED, SERIES, seriesPlan, STATUS, STATUS_SOFT,
+  axisFree, BUBBLE_MAX, BUBBLE_MIN, bubbleSize, buildOption, changeSeries, colorTargets, CONTAIN_LABELS, fittingTypes, MUTED, ORDINAL, SCALE_ROOM, SERIES,
+  seriesPlan, STATUS, STATUS_SOFT, TEXT,
 } from "./options";
+import { INK, WHITE } from "./colors";
 
 const months = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر"];
 const monthly: QueryResult = {
@@ -24,6 +26,57 @@ describe("chart grids", () => {
     expect(o.xAxis.axisLabel.rotate).toBe(35);
     expect(o.grid).toMatchObject(CONTAIN_LABELS);
     expect(o.grid.containLabel).toBeUndefined();
+  });
+
+  it("show each of up to eight upright groups' labels (ECharts' spacing hid the middle one of three long unit names)", () => {
+    const units: any = buildOption({ ...monthly, rows: monthly.rows.slice(0, 3) }, "bar");
+    expect(units.xAxis.axisLabel).toMatchObject({ interval: 0, hideOverlap: true, rotate: 0 });
+    // more groups are turned and spaced as ECharts finds room
+    expect((buildOption(monthly, "bar") as any).xAxis.axisLabel.interval).toBeUndefined();
+  });
+
+  it("of a heatmap leave its colour scale a row under the x axis (its handles' «۰» and «۱» read as more impacts)", () => {
+    const risks: QueryResult = {
+      ...monthly,
+      columns: [
+        { key: "d0", label: "اثر", role: "dimension", type: "number", masked: false },
+        { key: "d1", label: "احتمال", role: "dimension", type: "number", masked: false },
+        monthly.columns[1],
+      ],
+      rows: [[4, 5], [4, 4], [3, 3]].map(([x, y]) => ({ d0: x, d0Label: String(x), d1: y, d1Label: String(y), m0: 1 })),
+    };
+    const o: any = buildOption(risks, "heatmap");
+    expect(o.visualMap).toMatchObject({ orient: "horizontal", bottom: 0, calculable: true });
+    expect(o.grid).toMatchObject({ bottom: SCALE_ROOM, ...CONTAIN_LABELS });
+    // in 56 pixels the handles' values stood in one row with the axis's labels
+    expect(SCALE_ROOM).toBeGreaterThan(56);
+  });
+});
+
+describe("value axes", () => {
+  const hours: ResultColumn = { key: "m0", label: "میانگین زمان چرخه", role: "measure", type: "number", agg: "avg", format: "hours", masked: false };
+
+  it("never tick between two whole numbers of a count (the demo's risks read «۰٫۲», «۰٫۴» … of a risk)", () => {
+    const one: any = buildOption({ ...monthly, rows: monthly.rows.map((r) => ({ ...r, m0: 1 })) }, "stacked");
+    expect(one.yAxis.minInterval).toBe(1);
+    expect(one.yAxis.max).toBeUndefined();
+    expect((buildOption(monthly, "hbar") as any).xAxis.minInterval).toBe(1);
+  });
+
+  it("of a duration tick at its labels' tenths and span half an hour at least: cases of seconds lie flat at the foot", () => {
+    // seven labels «۰ ساعت» stood beside a line that seemed to swing
+    const cycles: QueryResult = { ...monthly, columns: [monthly.columns[0], hours], rows: monthly.rows.map((r, i) => ({ ...r, m0: 0.0005 * (i + 1) })) };
+    const o: any = buildOption(cycles, "line");
+    expect(o.yAxis.minInterval).toBe(0.1);
+    expect(o.yAxis.max({ min: 0, max: 0.0045 })).toBe(0.5);
+    expect(o.yAxis.max({ min: 0, max: 30 })).toBe(30);
+    expect(o.yAxis.axisLabel.formatter(0.1)).toBe("۰٫۱ ساعت");
+  });
+
+  it("of amounts and decimals are ECharts' own", () => {
+    const amounts: any = buildOption({ ...monthly, columns: [monthly.columns[0], { ...hours, label: "مبلغ", agg: "sum", format: "currency" }] }, "bar");
+    expect(amounts.yAxis.minInterval).toBeUndefined();
+    expect(amounts.yAxis.max).toBeUndefined();
   });
 });
 
@@ -309,5 +362,207 @@ describe("a bar, line or area chart of two units", () => {
     expect(drawn(flat)).toEqual([["مجموع مبلغ", "bar", 0]]);
     const twice: QueryResult = { ...loans(), columns: [{ key: "d1", label: "نوع", role: "dimension", type: "select", masked: false }, ...loans().columns] };
     expect(Array.isArray((buildOption(twice, "bar") as any).yAxis)).toBe(false);
+  });
+});
+
+// the colours of the tokens on a light surface, and of those that change on a dark one
+const C = { error: "#dc3c3d", warning: "#fbb315", success: "#0aac23", info: "#1b64be", neutral: "#8c8c8c", violet: "#6a4ce2" };
+const DARK = { info: "#338ced", violet: "#9887ef", slots: ["#338ced", "#e76624", "#00a888"] };
+
+const count = (key: string, label: string): ResultColumn => ({ key, label, role: "measure", type: "number", agg: "count", format: "integer", masked: false });
+// risks of three categories by level, a measure per level (the demo's project dashboard)
+const risks: QueryResult = {
+  dataset: "form:risk", datasetLabel: "ثبت و پایش ریسک", noun: "ریسک",
+  columns: [{ key: "d0", label: "دسته", role: "dimension", type: "select", masked: false }, count("m0", "بحرانی"), count("m1", "بالا"), count("m2", "متوسط")],
+  rows: ["فنی", "مالی", "حقوقی"].map((c, i) => ({ d0: `c${i}`, d0Label: c, m0: i + 1, m1: 2, m2: 3 })),
+  truncated: false, cached: false, elapsedMs: 1, warnings: [],
+};
+// loans of three branches, one measure
+const byBranch = (rows = [["tehran", "تهران", 12], ["isfahan", "اصفهان", 7], ["ahvaz", "اهواز", 3]] as [string | null, string, number][]): QueryResult => ({
+  dataset: "form:loan", datasetLabel: "درخواست وام", noun: "درخواست",
+  columns: [{ key: "d0", label: "شعبه", role: "dimension", type: "select", masked: false }, count("m0", "تعداد")],
+  rows: rows.map(([d0, label, m0]) => ({ d0, d0Label: label, m0, ...(label === "سایر" ? { isOther: true } : {}) })),
+  truncated: false, cached: false, elapsedMs: 1, warnings: [],
+});
+// loans of two branches by status (a second grouping): its values' raw keys, not their labels
+const STATUSES = [["approved", "تأیید شده"], ["pending", "در انتظار"], ["rejected", "رد شده"]];
+const byStatus = (statuses = STATUSES): QueryResult => ({
+  dataset: "form:loan", datasetLabel: "درخواست وام", noun: "درخواست",
+  columns: [
+    { key: "d0", label: "شعبه", role: "dimension", type: "select", masked: false },
+    { key: "d1", label: "وضعیت", role: "dimension", type: "select", masked: false },
+    count("m0", "تعداد"),
+  ],
+  rows: ["تهران", "اصفهان"].flatMap((b) => statuses.map(([d1, label], i) => ({ d0: b, d0Label: b, d1, d1Label: label, m0: 20 - i }))),
+  truncated: false, cached: false, elapsedMs: 1, warnings: [],
+});
+const colorOf = (o: any, name: string) => o.series.find((s: any) => s.name === name)?.itemStyle?.color;
+const own = (data: any[]) => data.map((d) => (d && typeof d === "object" ? d.itemStyle?.color ?? null : null));
+
+describe("a visual's colours", () => {
+  it("give a measure's series its token — its bars, its line and points (which the legend shows) —, the rest their slots", () => {
+    for (const type of ["bar", "stacked", "hbar"]) {
+      const o: any = buildOption(risks, type, { colors: { m0: "error", m1: "warning" } });
+      expect(o.series.map((s: any) => s.itemStyle.color), type).toEqual([C.error, C.warning, SERIES[2]]);
+    }
+    const line: any = buildOption(risks, "line", { colors: { m2: "info" } });
+    expect(line.series.map((s: any) => [s.lineStyle.color, s.itemStyle.color])).toEqual([[SERIES[0], SERIES[0]], [SERIES[1], SERIES[1]], [C.info, C.info]]);
+    // a measure keeps its colour whichever measures are drawn beside it (the others take the slots of their places)
+    const alone: any = buildOption(risks, "bar", { colors: { m2: "info" }, series: { m0: { hidden: true } } });
+    expect(alone.series.map((s: any) => [s.name, s.itemStyle.color])).toEqual([["بالا", SERIES[0]], ["متوسط", C.info]]);
+  });
+
+  it("take their dark steps on a dark surface, the slots too", () => {
+    const o: any = buildOption(risks, "bar", { colors: { m0: "info" }, dark: true });
+    expect(o.series.map((s: any) => s.itemStyle.color)).toEqual([DARK.info, ...DARK.slots.slice(1)]);
+    const pie: any = buildOption(byBranch(), "pie", { categoryColors: { isfahan: "violet" }, dark: true });
+    expect(pie.series[0].data.map((d: any) => d.itemStyle.color)).toEqual([DARK.slots[0], DARK.violet, DARK.slots[2]]);
+  });
+
+  it("give a second grouping's series the colour of its value — the raw value, whatever its label —, «سایر» staying grey", () => {
+    const o: any = buildOption(byStatus(), "stacked", { colors: { m0: "info" }, categoryColors: { approved: "success", rejected: "error" } });
+    expect([colorOf(o, "تأیید شده"), colorOf(o, "رد شده")]).toEqual([C.success, C.error]);
+    const at = o.series.findIndex((s: any) => s.name === "در انتظار");
+    expect(colorOf(o, "در انتظار")).toBe(SERIES[at]);
+    // the measure's colour is not a series' here, nor is a label a value's key
+    expect(o.series.map((s: any) => s.itemStyle.color)).not.toContain(C.info);
+    expect(colorOf(buildOption(byStatus(), "bar", { categoryColors: { "تأیید شده": "success" } }), "تأیید شده")).not.toBe(C.success);
+    // of nine values the smallest two are «سایر», grey whatever colour they have
+    const many = byStatus(Array.from({ length: 9 }, (_, i) => [`s${i}`, `وضعیت ${i}`]));
+    const folded: any = buildOption(many, "bar", { categoryColors: { s0: "error", s8: "success" } });
+    expect(folded.series).toHaveLength(8);
+    expect([colorOf(folded, "وضعیت 0"), colorOf(folded, "سایر")]).toEqual([C.error, MUTED]);
+    expect(folded.series.map((s: any) => s.itemStyle.color)).not.toContain(C.success);
+  });
+
+  it("give each bar of a result of one measure its category's colour, as the PDF does; never beside another series or on a line", () => {
+    const visual = { colors: { m0: "info" }, categoryColors: { tehran: "error", ahvaz: "warning", "": "neutral" } };
+    for (const type of ["bar", "hbar"]) {
+      const o: any = buildOption(byBranch(), type, visual);
+      expect(o.series).toHaveLength(1);
+      expect(o.series[0].itemStyle.color).toBe(C.info);
+      expect(own(o.series[0].data), type).toEqual([C.error, null, C.warning]);
+      expect(o.series[0].data[0].value).toBe(12);
+    }
+    // «سایر» stays grey (its value is none, which the visual colours)
+    const folded: any = buildOption(byBranch([["tehran", "تهران", 12], [null, "سایر", 5]]), "bar", visual);
+    expect(own(folded.series[0].data)).toEqual([C.error, MUTED]);
+    // beside the previous period: the series' colour
+    const compared: QueryResult = { ...byBranch(), rows: byBranch().rows.map((r) => ({ ...r, m0Prev: 5 })), comparePeriod: { from: "", to: "", label: "ماه قبل" } as any };
+    const prev: any = buildOption(compared, "bar", visual);
+    expect(prev.series).toHaveLength(2);
+    expect(own(prev.series[0].data)).toEqual([null, null, null]);
+    // of more measures, whichever a chart draws: theirs
+    const two: QueryResult = { ...byBranch(), columns: [...byBranch().columns, count("m1", "تعداد اقساط")], rows: byBranch().rows.map((r) => ({ ...r, m1: 1 })) };
+    const chosen: any = buildOption(two, "bar", { ...visual, measure: "m0" });
+    expect(chosen.series).toHaveLength(1);
+    expect(own(chosen.series[0].data)).toEqual([null, null, null]);
+    const line: any = buildOption(byBranch(), "line", visual);
+    expect(own(line.series[0].data)).toEqual([null, null, null]);
+    expect(line.series[0].lineStyle.color).toBe(C.info);
+  });
+
+  it("give a part of a pie or a donut the colour of its value, the rest their slots and «سایر» grey (the legend draws theirs)", () => {
+    for (const type of ["pie", "donut"]) {
+      const o: any = buildOption(byBranch(), type, { categoryColors: { isfahan: "success", ahvaz: "error" } });
+      expect(o.series[0].data.map((d: any) => [d.name, d.itemStyle.color]), type).toEqual([["تهران", SERIES[0]], ["اصفهان", C.success], ["اهواز", C.error]]);
+    }
+    const rows = Array.from({ length: 10 }, (_, i) => [`b${i}`, `شعبهٔ ${i}`, 20 - i] as [string, string, number]);
+    const folded: any = buildOption(byBranch(rows), "pie", { categoryColors: { b0: "info", b9: "error" } });
+    const colors = folded.series[0].data.map((d: any) => d.itemStyle.color);
+    expect([colors[0], colors.at(-1), folded.series[0].data.at(-1).name]).toEqual([C.info, MUTED, "سایر"]);
+    expect(colors).not.toContain(C.error);
+  });
+
+  it("give a funnel's stage the colour of its value, its text white or the ink as reads on it; the others their blues", () => {
+    const o: any = buildOption(stagesResult(["register", "review", "approve", "fix", "pay"]), "funnel", { categoryColors: { approve: "warning", pay: "error" } });
+    const data = o.series[0].data;
+    expect(data.map((d: any) => d.name)).toEqual(["ثبت", "بررسی", "تأیید", "اصلاح مدارک", "پرداخت"]);
+    expect(data.map((d: any) => d.itemStyle.color)).toEqual([ORDINAL[0], ORDINAL[1], C.warning, ORDINAL[3], C.error]);
+    expect(data.map((d: any) => d.label.color)).toEqual([WHITE, WHITE, INK, WHITE, WHITE]);
+    // a light stage of its place keeps the ink, as before
+    const ten: any = buildOption(stagesResult(null, 9), "funnel");
+    expect(ten.series[0].data.at(-1).label.color).toBe(TEXT);
+  });
+
+  it("give a treemap's block, a radar's polygon, a bubble and a flow's node the colour of their value", () => {
+    const blocks: any = buildOption(byBranch(), "treemap", { categoryColors: { tehran: "warning", isfahan: "info" } });
+    const tiles = blocks.series[0].data;
+    expect(tiles.map((d: any) => d.itemStyle.color)).toEqual([C.warning, C.info, SERIES[0]]);
+    expect([tiles[0].label.color, tiles[1].label.color, tiles[2].label]).toEqual([INK, WHITE, undefined]);
+    const nested: any = buildOption(byStatus(), "treemap", { categoryColors: { "تهران": "error" } });
+    const tehran = nested.series[0].data.find((d: any) => d.name === "تهران");
+    expect(tehran.itemStyle.color).toBe(C.error);
+    expect(tehran.upperLabel.color).toBe(WHITE);
+    expect(tehran.children.every((c: any) => c.label.color === WHITE)).toBe(true);
+    expect(nested.series[0].data.find((d: any) => d.name === "اصفهان").itemStyle.color).toBe(SERIES[1]);
+
+    const radar: any = buildOption(byStatus(), "radar", { categoryColors: { "اصفهان": "violet" } });
+    expect(radar.series[0].data.map((d: any) => [d.name, d.itemStyle.color, d.lineStyle.color])).toEqual([["تهران", SERIES[0], SERIES[0]], ["اصفهان", C.violet, C.violet]]);
+
+    const bubbles: any = buildOption(branches(5), "bubble", { categoryColors: { b1: "error" } });
+    expect(bubbles.series.map((s: any) => s.itemStyle.color)).toEqual([SERIES[0], C.error, SERIES[2], SERIES[3], SERIES[4]]);
+
+    const flow: any = buildOption(byStatus(), "sankey", { categoryColors: { "تهران": "info", rejected: "error" } });
+    const nodes = Object.fromEntries(flow.series[0].data.map((n: any) => [n.name, n.itemStyle.color]));
+    expect(nodes).toEqual({ "تهران": C.info, "اصفهان": SERIES[0], "تأیید شده": SERIES[1], "در انتظار": SERIES[1], "رد شده": C.error });
+  });
+
+  it("leave scales as they are: a heatmap's, a gauge's and a calendar's", () => {
+    const visual = { colors: { m0: "error" }, categoryColors: { "1": "error", "1405-01-01": "error", c0: "error" } };
+    const heat: QueryResult = {
+      ...monthly,
+      columns: [
+        { key: "d0", label: "اثر", role: "dimension", type: "number", masked: false },
+        { key: "d1", label: "احتمال", role: "dimension", type: "number", masked: false },
+        monthly.columns[1],
+      ],
+      rows: [[1, 5], [4, 4], [3, 3]].map(([x, y]) => ({ d0: x, d0Label: String(x), d1: y, d1Label: String(y), m0: 1 })),
+    };
+    const days: QueryResult = {
+      ...monthly,
+      columns: [{ key: "d0", label: "روز", role: "dimension", type: "date", bucket: "day", masked: false }, monthly.columns[1]],
+      rows: ["1405-01-01", "1405-01-02"].map((d, i) => ({ d0: d, d0Label: d, m0: i + 1 })),
+    };
+    for (const [result, type] of [[heat, "heatmap"], [monthly, "gauge"], [days, "calendar"], [risks, "kpi"]] as const) {
+      expect(JSON.stringify(buildOption(result, type, visual)), type).toBe(JSON.stringify(buildOption(result, type)));
+      expect(colorTargets(result, type, visual), type).toEqual([]);
+    }
+  });
+});
+
+describe("what a visual can colour", () => {
+  it("is each measure drawn of one grouping, with the colour it is drawn in", () => {
+    expect(colorTargets(risks, "stacked", { colors: { m1: "warning" } })).toEqual([
+      { kind: "measure", key: "m0", label: "بحرانی", color: SERIES[0] },
+      { kind: "measure", key: "m1", label: "بالا", color: C.warning },
+      { kind: "measure", key: "m2", label: "متوسط", color: SERIES[2] },
+    ]);
+    // a measure hidden is not drawn; a line's colour is its line's
+    expect(colorTargets(risks, "line", { series: { m1: { hidden: true } } }).map((t) => `${t.key}:${t.color}`)).toEqual([`m0:${SERIES[0]}`, `m2:${SERIES[1]}`]);
+  });
+
+  it("is, for the bars of a result of one measure, each bar's category too — but not «سایر»", () => {
+    const targets = colorTargets(byBranch([["tehran", "تهران", 12], ["isfahan", "اصفهان", 7], [null, "سایر", 5]]), "bar", { categoryColors: { isfahan: "success" } });
+    expect(targets).toEqual([
+      { kind: "measure", key: "m0", label: "تعداد", color: SERIES[0] },
+      { kind: "value", key: "tehran", label: "تهران", color: SERIES[0] },
+      { kind: "value", key: "isfahan", label: "اصفهان", color: C.success },
+    ]);
+    expect(colorTargets(byBranch(), "line").map((t) => t.kind)).toEqual(["measure"]);
+  });
+
+  it("is a second grouping's values, keyed by the value, and the parts, stages, blocks, polygons, bubbles and nodes drawn", () => {
+    expect(colorTargets(byStatus(), "stacked", { categoryColors: { rejected: "error" } }).map((t) => [t.key, t.label, t.color])).toEqual(
+      byStatus().rows.slice(0, 3).map((r) => [r.d1, r.d1Label, r.d1 === "rejected" ? C.error : expect.any(String)]),
+    );
+    const numbers: QueryResult = { ...byBranch(), columns: [{ key: "d0", label: "سال", role: "dimension", type: "number", masked: false }, count("m0", "تعداد")], rows: [{ d0: 1404, d0Label: "۱۴۰۴", m0: 3 }, { d0: 1405, d0Label: "۱۴۰۵", m0: 4 }] };
+    expect(colorTargets(numbers, "pie").map((t) => t.key)).toEqual(["1404", "1405"]);
+    expect(colorTargets(stagesResult(null), "funnel").map((t) => t.key)).toEqual(["review", "fix", "register", "approve", "pay"]);
+    expect(colorTargets(byBranch(), "treemap").map((t) => t.key)).toEqual(["tehran", "isfahan", "ahvaz"]);
+    expect(colorTargets(byStatus(), "radar").map((t) => t.key)).toEqual(["تهران", "اصفهان"]);
+    expect(colorTargets(branches(3), "bubble").map((t) => t.key)).toEqual(["b0", "b1", "b2"]);
+    expect(colorTargets(byStatus(), "sankey").map((t) => t.key)).toEqual(["تهران", "اصفهان", "approved", "pending", "rejected"]);
+    expect(colorTargets(byBranch(), "table")).toEqual([]);
   });
 });

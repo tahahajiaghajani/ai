@@ -186,9 +186,9 @@ public sealed class ProcessAi(IAiGateway ai, Db db, SettingsService settings, Pr
                   and completed_at > now() - interval '180 days' and completed_by is not null
                 group by 1 order by count(*) desc limit 20
                 """, new { p = task.ProcessId, n = task.NodeId }, ct)).ToList();
-        // never the person asking, the current holder (or the one they act for) nor anyone maker-checker keeps off this step:
-        // a forward to any of them is refused
-        var excluded = task.ExcludedUsers.ToHashSet();
+        // never the person asking, the current holder (or the one they act for), anyone maker-checker keeps off this step nor
+        // a person it is about: a forward to any of them is refused
+        var excluded = task.ExcludedUsers.Concat(task.Subjects).ToHashSet();
         excluded.UnionWith(await engine.MakerCheckerExcluded(task, inst, ct));
         foreach (var x in new[] { who.User?.Id, task.AssigneeId, task.DelegatedFrom }) if (x is { } id) excluded.Add(id);
         var rows = await db.Rows("""

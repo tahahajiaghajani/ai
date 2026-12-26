@@ -18,7 +18,7 @@ describe("settingsBody", () => {
   });
 
   it("reads the arguments typed as one line, and clears them when emptied", () => {
-    expect(settingsBody(saved, { extraArgs: " --jinja   --mlock " }).extraArgs).toEqual(["--jinja", "--mlock"]);
+    expect(settingsBody(saved, { extraArgs: " --jinja   -lm  mlock " }).extraArgs).toEqual(["--jinja", "-lm", "mlock"]);
     expect(settingsBody(saved, { extraArgs: "" }).extraArgs).toEqual([]);
   });
 

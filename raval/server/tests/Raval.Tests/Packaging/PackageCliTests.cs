@@ -154,6 +154,19 @@ public class PackageCliTests
             }
             finally { File.Delete(trigger); }
 
+            // a package of a newer PostgreSQL than this server's is refused before the service is stopped
+            var newerPg = file + ".pg99.ravbak";
+            await Raval.Tests.Admin.PackageRestoreTests.WithManifest(file, newerPg, m => m["pgVersion"] = "99.1");
+            try
+            {
+                Assert.Equal(2, await Cli.Run("restore", [newerPg, "--yes", "--data-dir", dataDir, .. pgBin]));
+                NpgsqlConnection.ClearAllPools();
+                Assert.Equal(1, await Scalar<long>("select count(*) from core.settings where key = 'after_staged'"));
+                Assert.False(StagedRestore.HasPending(options));
+                Assert.Equal((incomingBefore, doneBefore), (Files(incoming), Files(done)));
+            }
+            finally { File.Delete(newerPg); }
+
             // a package written while an export and a backup ran and people were signed in: none of it goes on here
             var (exportJob, queuedExport, backupJob, backupRow) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
             await Exec("""
@@ -197,6 +210,253 @@ public class PackageCliTests
             await c.ExecuteAsync($"drop role if exists {role}");
             try { Directory.Delete(dataDir, true); } catch { }
             try { File.Delete(file); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// `raval export` and `raval backup` write nothing that would leave under 2 GB free on their folder's disk, as the
+    /// Operations page's «خروجی کامل» and backups do: before, the command line had no such rule, and an export into the
+    /// data folder (its default) while the server ran could fill the disk of the attachments and the database. Here the
+    /// newest dump measured is as large as the disk's free room. --force passes over that estimate (the disk, here with
+    /// room, still watched), and the dumps they write are what the next backup or export counts — the nightly one and the
+    /// Operations page's too: one forced run corrects an estimate that refused them.
+    /// </summary>
+    [DbFact]
+    public async Task Export_and_backup_on_the_command_line_write_nothing_that_would_fill_their_disk()
+    {
+        if (!await PgDumpFitsServer()) return; // DevSetupTests tells when the programs given do not fit the server
+        var id = Guid.NewGuid().ToString("N")[..10];
+        var dbName = "raval_t_room_" + id;
+        var role = "raval_t_roomapp_" + id;
+        var dataDir = Path.Combine(Path.GetTempPath(), "raval-room-cli-" + id);
+        var su = new NpgsqlConnectionStringBuilder(Server);
+        string[] pgBin = TestDb.PgBin is { } bin ? ["--pg-bin", bin] : [];
+        var database = new NpgsqlConnectionStringBuilder(Server) { Database = dbName, Pooling = false }.ConnectionString;
+        try
+        {
+            Assert.Equal(0, await Cli.Run("setup",
+            [
+                "--dev", "--data-dir", dataDir, "--db-host", su.Host!, "--db-port", su.Port.ToString(), "--db-name", dbName, "--db-user", role,
+                "--admin-user", su.Username!, "--admin-password", su.Password!, "--host", "raval.test.local",
+            ]));
+            var outDir = Path.Combine(dataDir, "out");
+            var package = Path.Combine(outDir, "whole.ravbak");
+            await using (var c = new NpgsqlConnection(database))
+                await c.ExecuteAsync("""
+                    insert into core.dump_sizes (id, source, dump_bytes, table_bytes) values (gen_random_uuid(), 'scheduled', @free, @tables)
+                    """, new { free = Raval.Core.Hosting.Volumes.Measure(dataDir).Free, tables = (await BackupService.Tables(c, CancellationToken.None)).Total });
+
+            Assert.Equal(2, await Cli.Run("export", ["--out", package, "--data-dir", dataDir, .. pgBin]));
+            Assert.False(File.Exists(package));
+            Assert.Equal(2, await Cli.Run("backup", ["--out", outDir, "--label", "room", "--data-dir", dataDir, .. pgBin]));
+            Assert.Empty(Directory.Exists(outDir) ? Directory.EnumerateFileSystemEntries(outDir) : []);
+
+            Assert.Equal(0, await Cli.Run("export", ["--out", package, "--force", "--data-dir", dataDir, .. pgBin]));
+            Assert.True(File.Exists(package));
+            Assert.Equal(0, await Cli.Run("backup", ["--out", outDir, "--label", "room", "--force", "--data-dir", dataDir, .. pgBin]));
+            var dump = Path.Combine(Assert.Single(Directory.GetDirectories(outDir, "raval-backup-room-*")), "raval.dump");
+            Assert.True(File.Exists(dump));
+            await using (var c = new NpgsqlConnection(database))
+            {
+                var measured = (await c.QueryAsync<(string Source, long Dump)>(
+                    "select source, dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 2")).ToList();
+                Assert.Equal([("raval backup", new FileInfo(dump).Length), ("raval export", BackupPackage.Inspect(package).Dump.Bytes)], measured);
+                Assert.True(await BackupService.DumpEstimate(c, CancellationToken.None) < Raval.Core.Hosting.Volumes.Measure(dataDir).Free);
+            }
+            // the room is counted from them: no --force needed now
+            Assert.Equal(0, await Cli.Run("export", ["--out", Path.Combine(outDir, "again.ravbak"), "--data-dir", dataDir, .. pgBin]));
+        }
+        finally
+        {
+            NpgsqlConnection.ClearAllPools();
+            await using var c = new NpgsqlConnection(Server);
+            await c.OpenAsync();
+            await c.ExecuteAsync($"drop database if exists \"{dbName}\" with (force)");
+            await c.ExecuteAsync($"drop role if exists {role}");
+            try { Directory.Delete(dataDir, true); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// `raval backup --force` and `raval export --force` pass over the estimate of the room, never over the watch of the
+    /// disk: before, a forced backup — the documented remedy for an estimate that refused the nightly one — wrote a whole
+    /// dump and a copy of every attachment file into the backups folder with nothing measuring the disk, the disk the
+    /// nightly backup had just been refused on, and a forced export wrote unwatched as well. They now stop, removing what
+    /// they wrote, before the disk falls under 2 GB (the files a backup copies asked before each is begun); and
+    /// `raval backup --force --no-blobs`, the dump alone, records its size where the room holds it. The disk of the
+    /// folder written to is one the test makes: its free room is what is left once the runs' files are counted.
+    /// </summary>
+    [DbFact]
+    public async Task A_forced_backup_or_export_on_the_command_line_stops_before_its_disk_falls_under_2_GB()
+    {
+        if (!await PgDumpFitsServer()) return; // DevSetupTests tells when the programs given do not fit the server
+        var id = Guid.NewGuid().ToString("N")[..10];
+        var dbName = "raval_t_force_" + id;
+        var role = "raval_t_forceapp_" + id;
+        var dataDir = Path.Combine(Path.GetTempPath(), "raval-force-cli-" + id);
+        var su = new NpgsqlConnectionStringBuilder(Server);
+        string[] pgBin = TestDb.PgBin is { } bin ? ["--pg-bin", bin] : [];
+        var database = new NpgsqlConnectionStringBuilder(Server) { Database = dbName, Pooling = false }.ConnectionString;
+        var real = Backups.VolumeOf;
+        try
+        {
+            Assert.Equal(0, await Cli.Run("setup",
+            [
+                "--dev", "--data-dir", dataDir, "--db-host", su.Host!, "--db-port", su.Port.ToString(), "--db-name", dbName, "--db-user", role,
+                "--admin-user", su.Username!, "--admin-password", su.Password!, "--host", "raval.test.local",
+            ]));
+            // eight attachment files of 4 MB in the store
+            var store = Path.Combine(RavalConfig.Load(dataDir).BlobsDir, "ab", "cd");
+            Directory.CreateDirectory(store);
+            var random = new Random(7);
+            for (var i = 0; i < 8; i++)
+            {
+                var content = new byte[4 << 20];
+                random.NextBytes(content);
+                File.WriteAllBytes(Path.Combine(store, $"{i:x2}{Guid.NewGuid():N}"), content);
+            }
+            // the dump measured where the disk has room
+            Assert.Equal(0, await Cli.Run("backup", ["--out", Path.Combine(dataDir, "measure"), "--no-blobs", "--data-dir", dataDir, .. pgBin]));
+            async Task<long> Measured()
+            {
+                await using var c = new NpgsqlConnection(database);
+                return await c.ExecuteScalarAsync<long>("select dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 1");
+            }
+            var dump = await Measured();
+
+            var outDir = Path.Combine(dataDir, "out");
+            Directory.CreateDirectory(outDir);
+            long Bytes() => Directory.EnumerateFiles(outDir, "*", SearchOption.AllDirectories).Sum(f =>
+            {
+                try { return new FileInfo(f).Length; }
+                catch (IOException) { return 0; }
+            });
+            long start = 0, lowest = long.MaxValue;
+            var gate = new object();
+            Backups.VolumeOf = folder =>
+            {
+                if (!Path.GetFullPath(folder).StartsWith(outDir, StringComparison.OrdinalIgnoreCase)) return real(folder);
+                var free = Interlocked.Read(ref start) - Bytes();
+                lock (gate) lowest = Math.Min(lowest, free);
+                return (free, 100L << 30);
+            };
+
+            // room for the dump and half the attachments above the floor: the dump is written, half the files copied, and
+            // the backup stopped before the next would take the disk under it — its folder taken away
+            Interlocked.Exchange(ref start, BackupService.MinFreeLeft + dump + (17 << 20));
+            Assert.Equal(1, await Cli.Run("backup", ["--out", outDir, "--force", "--data-dir", dataDir, .. pgBin]));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(outDir));
+            Assert.True(lowest >= BackupService.MinFreeLeft, $"the disk fell to {BackupService.MinFreeLeft - lowest} bytes under the floor");
+
+            // room for half the dump: the package is stopped and removed
+            Interlocked.Exchange(ref start, BackupService.MinFreeLeft + dump / 2);
+            Assert.Equal(1, await Cli.Run("export", ["--out", Path.Combine(outDir, "whole.ravbak"), "--force", "--data-dir", dataDir, .. pgBin]));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(outDir));
+
+            // the dump alone, where the room holds it: written, and what the next estimate counts
+            Interlocked.Exchange(ref start, BackupService.MinFreeLeft + dump + (4 << 20));
+            Assert.Equal(0, await Cli.Run("backup", ["--out", outDir, "--force", "--no-blobs", "--data-dir", dataDir, .. pgBin]));
+            var written = Path.Combine(Assert.Single(Directory.GetDirectories(outDir, "raval-backup-*")), "raval.dump");
+            Assert.Equal(new FileInfo(written).Length, await Measured());
+        }
+        finally
+        {
+            Backups.VolumeOf = real;
+            NpgsqlConnection.ClearAllPools();
+            await using var c = new NpgsqlConnection(Server);
+            await c.OpenAsync();
+            await c.ExecuteAsync($"drop database if exists \"{dbName}\" with (force)");
+            await c.ExecuteAsync($"drop role if exists {role}");
+            try { Directory.Delete(dataDir, true); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// The safety backup `raval setup` takes before it migrates keeps the backups' room rule: before, it wrote a whole dump
+    /// into the backups folder without a look at the room, nothing watching the disk, and left its folder behind when it
+    /// failed. It is now refused before it is written when the estimate says it would leave under 2 GB on the folder's
+    /// disk, stopped when the disk runs out while it is written, and takes its folder away either way (a development setup
+    /// goes on without it, as before; an installation's stops before migrating anything); the dump it writes is recorded
+    /// for the next backup's estimate once the migrations made the table. The disk of the backups folder is one the test
+    /// makes: its free room is what is left once the files written there are counted.
+    /// </summary>
+    [DbFact]
+    public async Task The_safety_backup_before_an_upgrade_keeps_2_GB_free_and_leaves_nothing_when_it_fails()
+    {
+        if (!await PgDumpFitsServer()) return; // DevSetupTests tells when the programs given do not fit the server
+        var id = Guid.NewGuid().ToString("N")[..10];
+        var dbName = "raval_t_safety_" + id;
+        var role = "raval_t_safetyapp_" + id;
+        var dataDir = Path.Combine(Path.GetTempPath(), "raval-safety-cli-" + id);
+        var su = new NpgsqlConnectionStringBuilder(Server);
+        var database = new NpgsqlConnectionStringBuilder(Server) { Database = dbName, Pooling = false }.ConnectionString;
+        var real = Backups.VolumeOf;
+        try
+        {
+            Assert.Equal(0, await Cli.Run("setup",
+            [
+                "--dev", "--data-dir", dataDir, "--db-host", su.Host!, "--db-port", su.Port.ToString(), "--db-name", dbName, "--db-user", role,
+                "--admin-user", su.Username!, "--admin-password", su.Password!, "--host", "raval.test.local",
+            ]));
+            var config = RavalConfig.Load(dataDir);
+            if (TestDb.PgBin is { } bin) { config.Db.PgBinDir = bin; RavalConfig.Save(config); }
+            var folder = config.BackupsDir;
+            Directory.CreateDirectory(folder);
+            var setupLog = Path.Combine(dataDir, "logs", "setup.log");
+            // an upgrade: the newest migration not applied yet (each is idempotent)
+            async Task<string> Upgrade()
+            {
+                await using (var c = new NpgsqlConnection(database))
+                    await c.ExecuteAsync("delete from core.migrations where name = (select max(name) from core.migrations)");
+                var logged = File.Exists(setupLog) ? File.ReadAllText(setupLog).Length : 0;
+                Assert.Equal(0, await Cli.Run("setup", ["--dev", "--data-dir", dataDir]));
+                await using (var c = new NpgsqlConnection(database))
+                    Assert.Equal(Raval.Core.Data.Migrator.Embedded().Count(), await c.ExecuteScalarAsync<long>("select count(*) from core.migrations"));
+                return File.ReadAllText(setupLog)[logged..];
+            }
+            string[] Safety() => Directory.GetDirectories(folder, "pre-upgrade-*");
+            long Bytes() => Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).Sum(f =>
+            {
+                try { return new FileInfo(f).Length; }
+                catch (IOException) { return 0; }
+            });
+            long start = 0;
+            Backups.VolumeOf = path => Path.GetFullPath(path).StartsWith(folder, StringComparison.OrdinalIgnoreCase)
+                ? (Interlocked.Read(ref start) - Bytes(), 100L << 30)
+                : real(path);
+
+            // a disk the dump's estimate does not fit: refused, nothing written
+            Interlocked.Exchange(ref start, BackupService.MinFreeLeft + 1024);
+            var refused = await Upgrade();
+            Assert.Contains("no safety backup (not enough room on the disk of", refused);
+            Assert.Empty(Safety());
+
+            // a dump larger than its estimate on a disk 64 KB above the floor: stopped while it is written, its folder taken away
+            await using (var c = new NpgsqlConnection(database))
+                await c.ExecuteAsync("insert into core.dump_sizes (id, source, dump_bytes, table_bytes) values (gen_random_uuid(), 'manual', 1024, @tables)",
+                    new { tables = (await BackupService.Tables(c, CancellationToken.None)).Total });
+            Interlocked.Exchange(ref start, BackupService.MinFreeLeft + (64 << 10));
+            var stopped = await Upgrade();
+            Assert.Contains("no safety backup (the free room on the disk of", stopped);
+            Assert.Empty(Safety());
+
+            // with room: written, and recorded for the next backup's estimate once migrated
+            Interlocked.Exchange(ref start, 100L << 30);
+            await Upgrade();
+            var dump = Path.Combine(Assert.Single(Safety()), "raval.dump");
+            await using (var c = new NpgsqlConnection(database))
+                Assert.Equal(("pre-upgrade", new FileInfo(dump).Length), await c.QuerySingleAsync<(string, long)>(
+                    "select source, dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 1"));
+        }
+        finally
+        {
+            Backups.VolumeOf = real;
+            NpgsqlConnection.ClearAllPools();
+            await using var c = new NpgsqlConnection(Server);
+            await c.OpenAsync();
+            await c.ExecuteAsync($"drop database if exists \"{dbName}\" with (force)");
+            await c.ExecuteAsync($"drop role if exists {role}");
+            try { Directory.Delete(dataDir, true); } catch { }
         }
     }
 

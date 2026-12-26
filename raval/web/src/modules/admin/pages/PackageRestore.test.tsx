@@ -192,6 +192,10 @@ describe("the whole server in one file", () => {
     expect(text).toContain("۱۲۰ فایل");
     expect(text).toContain("با کلید اصلی دیگری");
     expect(text).toContain("k-other");
+    // what a restore hands over, said before it is confirmed: the file's accounts and passwords, to whoever made it
+    expect(text).toContain("حساب‌ها و گذرواژه‌های این فایل جای حساب‌ها و گذرواژه‌های این سرور را می‌گیرد");
+    expect(text).toContain("هر کس این فایل را ساخته، با آن‌ها وارد این سرور می‌شود");
+    expect(text).toContain("فقط فایلی را بازگردانید که از منبعی مطمئن رسیده است.");
 
     // nothing without the word
     await click(button(dialog(), "بازگردانی"));
@@ -286,6 +290,84 @@ describe("the whole server in one file", () => {
     expect(page.div.textContent).toContain("raval__before_restore_14050914101500");
     await page.unmount();
   });
+
+  it("asks for the stored secrets again only when the package of another key holds some this key cannot open", async () => {
+    auth.codes.add("health");
+    const restored = (fileName: string, over: Record<string, unknown>) => () => ({
+      last: { id: ID, ok: true, at: new Date().toISOString(), fileName, keyPlan: "foreign", warnings: [], ...over },
+      pending: null,
+    });
+    // a demo package holds none
+    fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": restored("raval-demo.ravbak", { kind: "demo", unreadableSecrets: false }) });
+    let page = await openOps();
+    await waitFor(() => page.div.textContent!.includes("raval-demo.ravbak"), "the demo's restore");
+    expect(page.div.textContent).toContain("انجام شد");
+    expect(page.div.textContent).not.toContain("رمزهای ذخیره‌شده");
+    await page.unmount();
+
+    fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": restored(FILE, { kind: "export", unreadableSecrets: true }) });
+    page = await openOps();
+    await waitFor(() => page.div.textContent!.includes(FILE), "the export's restore");
+    expect(page.div.textContent).toContain("با کلید اصلی دیگری نوشته شده بود: رمزهای ذخیره‌شده را دوباره وارد کنید.");
+    await page.unmount();
+  });
+
+  it("names a backup restored by raval restore as a backup", async () => {
+    auth.codes.add("health");
+    const folder = "raval-backup-20261201-020000";
+    fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": () => ({
+      last: { id: ID, ok: true, at: new Date().toISOString(), fileName: folder, source: "backup", keyPlan: "same", warnings: [] },
+      pending: null,
+    }) });
+    let page = await openOps();
+    await waitFor(() => page.div.textContent!.includes(folder), "the restore");
+    expect(page.div.textContent).toContain(`بازگردانی پشتیبان «${folder}»`);
+    expect(page.div.textContent).not.toContain(`بازگردانی از فایل «${folder}»`);
+    await page.unmount();
+
+    fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": () => ({
+      last: { id: ID, ok: false, at: new Date().toISOString(), fileName: folder, source: "backup", error: "پشتیبان پذیرفته نشد." },
+      pending: null,
+    }) });
+    page = await openOps();
+    await waitFor(() => page.div.textContent!.includes("پشتیبان پذیرفته نشد."), "the failure");
+    expect(page.div.textContent).toContain("آخرین بازگردانی پشتیبان انجام نشد");
+    expect(page.div.textContent).not.toContain("آخرین بازگردانی از فایل انجام نشد");
+    await page.unmount();
+  });
+
+  it("asks for the stored secrets again after a restore of this key too, also one finished at the next start", async () => {
+    auth.codes.add("health");
+    const unreadable = "برخی رمزهای ذخیره‌شده با کلید اصلی باز نمی‌شوند و باید دوباره وارد شوند.";
+    const restored = (over: Record<string, unknown>) => () => ({
+      last: { id: ID, ok: true, at: new Date().toISOString(), fileName: FILE, keyPlan: "same", warnings: [], ...over },
+      pending: null,
+    });
+    // a restore cut off after the swap and finished at the next start: its only word on the secrets is unreadableSecrets
+    fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": restored({ unreadableSecrets: true }) });
+    let page = await openOps();
+    await waitFor(() => page.div.textContent!.includes(FILE), "the restore");
+    expect(page.div.textContent).toContain(unreadable);
+    expect(page.div.textContent).not.toContain("با کلید اصلی دیگری");
+    await page.unmount();
+
+    // the outcome of an earlier version, which put it among the warnings: said once
+    fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": restored({ unreadableSecrets: true, warnings: [unreadable] }) });
+    page = await openOps();
+    await waitFor(() => page.div.textContent!.includes(FILE), "the restore");
+    expect(page.div.textContent!.split(unreadable).length).toBe(2);
+    await page.unmount();
+
+    // the secrets open, or none are stored: nothing to ask
+    for (const over of [{ unreadableSecrets: false }, { unreadableSecrets: null }, {}]) {
+      fakeApi({ "GET /admin/backups": backups, "GET /admin/backups/restore/last": restored(over) });
+      page = await openOps();
+      await waitFor(() => page.div.textContent!.includes(FILE), "the restore");
+      expect(page.div.textContent).toContain("انجام شد");
+      expect(page.div.textContent).not.toContain("رمزهای ذخیره‌شده");
+      await page.unmount();
+    }
+  });
 });
 
 describe("«شروع سریع»", () => {
@@ -306,6 +388,7 @@ describe("«شروع سریع»", () => {
     await waitFor(() => calls.some((c) => c.method === "POST" && c.path === "/admin/backups/import/demo"), "the demo package staged");
     await waitFor(() => dialog()?.textContent!.includes("بستهٔ نمایشی"), "its summary");
     expect(dialog().textContent).toContain("رویدادهای ممیزی بستهٔ نمایشی کنار گذاشته می‌شوند");
+    expect(dialog().textContent).toContain("حساب‌ها و گذرواژه‌های این فایل جای حساب‌ها و گذرواژه‌های این سرور را می‌گیرد");
     expect(page.router.state.location.search).toContain("restore=demo");
     // closing it takes the staged file away and the dialog off the address
     await click(button(dialog(), "انصراف"));

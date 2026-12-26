@@ -52,7 +52,7 @@ public sealed record HardwareInfo(
     {
         var (total, avail) = Memory.Read();
         long diskFree = 0;
-        try { if (dataDir is not null) diskFree = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(dataDir))!).AvailableFreeSpace / (1024 * 1024); } catch { }
+        try { if (dataDir is not null) diskFree = Raval.Core.Hosting.Volumes.Measure(dataDir).Free / (1024 * 1024); } catch { }
         var facts = MachineFacts.Detect();
         return new HardwareInfo(
             RuntimeInformation.OSDescription,

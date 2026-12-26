@@ -181,7 +181,7 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
         var item = RecordStore.RecordJson(row, data);
         item["masked"] = new JsonArray(masked.Select(m => (JsonNode?)m).ToArray());
         var editable = form.WorkspaceArchivedAt is null && await security.Can(who, form, current, recordId, Perm.EditItems, ct: ct)
-                       && (row.ProcessInstanceId is null || perms.Has(Perm.ManageLists));
+                       && (row.ProcessInstanceId is null || perms.Has(Perm.ManageLists) && !await security.AboutThem(who, row, ct));
         item["editable"] = editable;
         // the workflow's transitions the person may take from the record's new status (the card's next moves), decided as
         // the next patch will be: with the open step of the record's case
@@ -205,6 +205,8 @@ public sealed class RecordPatch(Db db, FormStore forms, RecordStore records, Rec
     {
         var perms = who.IsSystem ? Perms.All : await security.RecordPerms(who, form, row.SecurableId, ct);
         if (!perms.Has(Perm.ManageLists)) throw ApiException.Forbidden("تغییر مالک رکورد دسترسی طراحی فهرست می‌خواهد.");
+        // the record of a case an open step of which is about the person changes hands by the case's managers (StepSubject)
+        if (await security.AboutThem(who, row, ct)) throw StepSubject.Refusal();
         Guid? owner = value is JsonObject o ? (Guid.TryParse(J.Str(o, "id"), out var g) ? g : null) : Guid.TryParse(J.Text(value), out var g2) ? g2 : null;
         if (owner is null) throw Invalid("$owner", "مالک تازه را انتخاب کنید؛ رکورد بی‌مالک نمی‌ماند.");
         await db.Tx(async (c, tx) =>

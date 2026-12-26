@@ -1,4 +1,5 @@
 using Dapper;
+using Npgsql;
 using Raval.Core.Access;
 using Raval.Core.Data;
 using Raval.Core.Persian;
@@ -66,15 +67,24 @@ public static class Seeder
             // fixed solar holidays of this and next Jalali year (lunar ones are added each year by the administrator)
             var (jy, _, _) = Jalali.Parts(DateTime.UtcNow);
             foreach (var y in new[] { jy, jy + 1 })
-                foreach (var (m, d, title) in FixedHolidays)
-                {
-                    if (d > Jalali.DaysInMonth(y, m)) continue;
-                    var day = Jalali.ToTehran(Jalali.ToUtc(y, m, d)).Date;
-                    await c.ExecuteAsync(tx.Cmd("insert into core.holidays (day, title, kind) values (@day, @title, 'official') on conflict (day) do nothing",
-                        new { day = DateOnly.FromDateTime(day), title }, ct));
-                }
+                await AddFixedHolidays(tx, y, ct);
         }, ct);
         log.LogInformation("seed data ensured");
+    }
+
+    /// <summary>The fixed solar holidays of Jalali <paramref name="year"/> as official holidays, each a day of Tehran; a day
+    /// core.holidays has already is kept as it is. Returns how many were added.</summary>
+    public static async Task<int> AddFixedHolidays(NpgsqlTransaction tx, int year, CancellationToken ct)
+    {
+        var added = 0;
+        foreach (var (m, d, title) in FixedHolidays)
+        {
+            if (d > Jalali.DaysInMonth(year, m)) continue;
+            var day = Jalali.ToTehran(Jalali.ToUtc(year, m, d)).Date;
+            added += await tx.Connection!.ExecuteAsync(tx.Cmd("insert into core.holidays (day, title, kind) values (@day, @title, 'official') on conflict (day) do nothing",
+                new { day = DateOnly.FromDateTime(day), title }, ct));
+        }
+        return added;
     }
 
     private static readonly (int M, int D, string Title)[] FixedHolidays =

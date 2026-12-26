@@ -35,9 +35,12 @@ public sealed record DemoPaper(string Title, string Kind, string Number, string 
     /// <summary>The words a reader is told the document is not real with (every page's foot).</summary>
     public const string Fictional = "سند ساختگی — نسخهٔ نمایشی";
 
-    public byte[] ToPdf()
+    /// <summary>The paper as a PDF file, made at <paramref name="made"/> (now when not given): the seeding gives its build's
+    /// moment, so a paper it makes twice — the file a request carries and the one published from it — is the same file,
+    /// one in the store, however many seconds apart it was made.</summary>
+    public byte[] ToPdf(DateTime? made = null)
     {
-        var doc = new PdfDocument { Title = Title, Author = DemoDirectory.OrganisationName, Subject = Kind, Keywords = Number };
+        var doc = new PdfDocument { Title = Title, Author = DemoDirectory.OrganisationName, Subject = Kind, Keywords = Number, CreatedUtc = made ?? DateTime.UtcNow };
         var flow = new PdfFlow(doc, Margin, Head, bottomMargin: 58);
         flow.Paragraph(Kind, PdfFont.Bold, 11, Accent);
         flow.Space(2);
@@ -142,9 +145,10 @@ public sealed record DemoPaper(string Title, string Kind, string Number, string 
 public sealed record DemoLetter(string Organisation, string Number, string Date, string Attachments, string From, IReadOnlyList<string> To,
     string Subject, IReadOnlyList<string> Body, string SignedBy, string SignerTitle, IReadOnlyList<string> Copies)
 {
-    public byte[] ToPdf()
+    /// <summary>The letter as a PDF file, made at <paramref name="made"/> (now when not given), as <see cref="DemoPaper.ToPdf"/>.</summary>
+    public byte[] ToPdf(DateTime? made = null)
     {
-        var doc = new PdfDocument { Title = Subject, Author = Organisation, Subject = "نامهٔ اداری", Keywords = Number };
+        var doc = new PdfDocument { Title = Subject, Author = Organisation, Subject = "نامهٔ اداری", Keywords = Number, CreatedUtc = made ?? DateTime.UtcNow };
         var flow = new PdfFlow(doc, DemoPaper.Margin, bottomMargin: 58);
         var page = flow.Page;
         var top = flow.Y;

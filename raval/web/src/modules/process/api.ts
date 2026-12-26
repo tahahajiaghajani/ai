@@ -94,7 +94,8 @@ export interface TaskListItem {
   risk?: TaskRiskTag | null;
 }
 
-/** An incident of a case the person monitors (GET /api/incidents); canManage: they may retry it or cancel its case. */
+/** An incident of a case the person monitors (GET /api/incidents); canManage: they may retry it or cancel its case;
+ *  subject: they would, but an open step of the case is about them, so its managers are others until the step is done. */
 export interface IncidentItem {
   id: string;
   instanceId: string;
@@ -112,12 +113,15 @@ export interface IncidentItem {
   processId: string;
   processName: string;
   canManage: boolean;
+  subject?: boolean;
 }
 
 /** The incidents list, with what its filters offer (the person's open incidents; the steps of the chosen process). */
 export interface IncidentList {
   items: IncidentItem[];
   total: number;
+  /** Why a row marked subject is not the person's to retry or cancel. */
+  managedByOthers?: string;
   page: number;
   pageSize: number;
   facets: {
@@ -288,6 +292,8 @@ export interface TaskDetail {
     boolean
   >;
   makerChecker?: string | null;
+  /** Why the person, who would manage the case, does not: an open step of it is about them (until it is done). */
+  managedByOthers?: string | null;
   canAct: boolean;
   /** The SLA-breach risk of the open task (null when it is not open or cannot be read). */
   risk?: TaskRiskTag | null;
@@ -324,7 +330,10 @@ export interface InstanceDetail {
     version: number;
     process: { id: string; key: string; name: string; securableId: string; currentVersion?: number };
   };
-  rights: { view: boolean; monitor: boolean; manage: boolean; participant: boolean; managePermissions: boolean };
+  /** subject: an open step of the case is about the person, so they manage neither it nor its permissions until it is done. */
+  rights: { view: boolean; monitor: boolean; manage: boolean; participant: boolean; managePermissions: boolean; subject?: boolean };
+  /** Why (subject): shown on the case page. */
+  managedByOthers?: string | null;
   xml: string;
   activeNodes: string[];
   completedNodes: string[];

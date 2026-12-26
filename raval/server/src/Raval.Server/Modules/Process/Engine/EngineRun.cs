@@ -356,6 +356,7 @@ public sealed partial class EngineRun
         inst.Row.EndReason = reason;
         inst.Dirty = true;
         await ProcessEngine.CancelJobs(Tx, $"bpm:isla:{inst.Row.Id}:%", Ct);
+        await EndIncidents(inst);
         if (parent is not null)
         {
             if (callToken is not null)
@@ -382,6 +383,7 @@ public sealed partial class EngineRun
         inst.Row.EndReason = reason;
         inst.Dirty = true;
         await ProcessEngine.CancelJobs(Tx, $"bpm:isla:{inst.Row.Id}:%", Ct);
+        await EndIncidents(inst);
         if (inst.Row.InitiatorId is { } init && inst.Row.ParentInstanceId is null)
             await Notify(init, "process.failed", $"{ProcessText.Case(inst.Row.Number)} با خطا پایان یافت", Join(inst.Process.Name, reason), $"/instances/{inst.Row.Id}", inst.Row.Id);
     }
@@ -396,7 +398,32 @@ public sealed partial class EngineRun
         inst.Row.EndReason = reason;
         inst.Dirty = true;
         await ProcessEngine.CancelJobs(Tx, $"bpm:isla:{inst.Row.Id}:%", Ct);
-        await C.ExecuteAsync(Tx.Cmd("update bpm.incidents set resolved_at = @now where instance_id = @id and resolved_at is null", new { id = inst.Row.Id, now = Now }, Ct));
+        await EndIncidents(inst);
+    }
+
+    /// <summary>
+    /// A case that ends — completed, failed or cancelled — keeps no unresolved incident: nothing of it runs again, so none
+    /// could be retried, and its monitors would see it marked and listed among the open errors for good. Its tokens'
+    /// incidents end with them; this ends those that stop no token (<see cref="RaiseCaseIncident"/>, an event's start without
+    /// its own deadline).
+    /// </summary>
+    private Task EndIncidents(InstanceState inst) =>
+        C.ExecuteAsync(Tx.Cmd("update bpm.incidents set resolved_at = @now where instance_id = @id and resolved_at is null", new { id = inst.Row.Id, now = Now }, Ct));
+
+    /// <summary>
+    /// The incidents a step raised without stopping its token (<see cref="RaiseCaseIncident"/>: its escalation had nobody left
+    /// to reach) are over once the step is — done, returned or cancelled, also while the case goes on: its monitors are not
+    /// left the problem of a step that is no more. Only a step an escalation has reached can have one
+    /// (<see cref="TaskRow.EscalationLevel"/>, which the escalation raises before the incident).
+    /// </summary>
+    internal async Task EndStepIncidents(Guid instanceId, IEnumerable<TaskRow> tasks)
+    {
+        var ids = tasks.Where(t => t.EscalationLevel > 0).Select(t => t.Id.ToString()).ToArray();
+        if (ids.Length == 0) return;
+        await C.ExecuteAsync(Tx.Cmd("""
+            update bpm.incidents set resolved_at = @now
+            where instance_id = @instanceId and token_id is null and resolved_at is null and details->>'taskId' = any(@ids)
+            """, new { instanceId, ids, now = Now }, Ct));
     }
 
     /// <summary>Cancels a token, its children, its tasks, timers, subscriptions and called instance.</summary>
@@ -912,11 +939,12 @@ public sealed partial class EngineRun
     // ====================================================================================== instances
     /// <param name="unattended">An event's start (<see cref="StartInput.Unattended"/>): a case deadline that cannot be read
     /// does not refuse it — the case starts with the fixed duration (or no deadline) and an incident naming the problem.</param>
+    /// <param name="number">the case's number, taken already (its start form's record took it); none: the next</param>
     public async Task<InstanceState> CreateInstance(ProcessRow p, Guid versionId, ProcessModel model, Guid? initiator, JsonObject vars, string? businessKey,
-        InstanceState? parent, TokenRow? parentToken, Guid? recordId, Guid? startedBy, Guid? instanceId = null, bool unattended = false)
+        InstanceState? parent, TokenRow? parentToken, Guid? recordId, Guid? startedBy, Guid? instanceId = null, bool unattended = false, string? number = null)
     {
         var id = instanceId ?? Uuid7.New();
-        var number = await ProcessEngine.NextNumber(Tx, p, model, Now, Ct);
+        number ??= await ProcessEngine.NextNumber(Tx, p, model, Now, Ct);
         Guid? unit = initiator is { } u ? await C.ExecuteScalarAsync<Guid?>(Tx.Cmd("select org_unit_id from iam.users where id = @u", new { u }, Ct)) : null;
         var row = new InstanceRow
         {
@@ -1187,6 +1215,26 @@ public sealed partial class EngineRun
         }, Ct));
         _e.Log.LogWarning("process incident {Instance} at {Node}: {Error}", inst.Row.Number, t.NodeId, ex.Message);
         // the process's monitors hear of it: one notice job queued per process (it waits out the half hour since the last notice)
+        await _e.Enqueue(Tx, IncidentNoticeKind, new { processId = inst.Row.ProcessId }, Now, IncidentNoticeKey(inst.Row.ProcessId), Ct, maxAttempts: 3);
+    }
+
+    /// <summary>
+    /// Raises an incident of the case that stops no token (as an event's start without its own deadline does): a problem its
+    /// monitors must see and fix outside the case — an escalation with nobody left to reach. One per step while it is
+    /// unresolved (<paramref name="details"/>' taskId); a retry only marks it resolved, and it is over once its step is
+    /// (<see cref="EndStepIncidents"/>) or the case ends (<see cref="EndIncidents"/>). The process's monitors hear of it.
+    /// </summary>
+    public async Task RaiseCaseIncident(InstanceState inst, string? nodeId, string message, string kind, JsonObject details)
+    {
+        if (await C.ExecuteScalarAsync<bool>(Tx.Cmd("""
+                select exists(select 1 from bpm.incidents where instance_id = @inst and token_id is null and resolved_at is null and kind = @kind
+                              and details->>'taskId' is not distinct from @task)
+                """, new { inst = inst.Row.Id, kind, task = details["taskId"].S() }, Ct)))
+            return;
+        await C.ExecuteAsync(Tx.Cmd("""
+            insert into bpm.incidents (id, instance_id, token_id, node_id, error, details, kind) values (@id, @inst, null, @node, @error, @details, @kind)
+            """, new { id = Uuid7.New(), inst = inst.Row.Id, node = nodeId, error = message, details = new Jsonb(details), kind }, Ct));
+        _e.Log.LogWarning("process incident {Instance} at {Node}: {Error}", inst.Row.Number, nodeId, message);
         await _e.Enqueue(Tx, IncidentNoticeKind, new { processId = inst.Row.ProcessId }, Now, IncidentNoticeKey(inst.Row.ProcessId), Ct, maxAttempts: 3);
     }
 

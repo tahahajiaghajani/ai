@@ -146,7 +146,9 @@ export function RecordPage() {
         title={<Space wrap><WithCode text={title} code={r.number} />{r.number && r.title && <Tag className="ltr">{r.number}</Tag>}</Space>}
         subtitle={<Space size={4} wrap>
           <a onClick={() => nav(`/forms/${id}/records`)}>{v.form.title}</a>
-          <Tag color={isDraft ? "default" : "blue"}>{STATUS_LABELS[r.status]}</Tag>
+          {/* a submitted record of a form with a workflow is where its workflow says (the help desk's «حل‌شده», not
+              «ثبت‌شده» beside it); a draft or an archived one says so too */}
+          {!(v.workflow?.status && r.status === "submitted") && <Tag color={isDraft ? "default" : "blue"}>{STATUS_LABELS[r.status]}</Tag>}
           {v.workflow && <StatusTag workflow={v.workflow} />}
           {deleted && <Tag color="red">حذف‌شده</Tag>}
           {r.uniquePermissions && <Tag icon={<LockOutlined />}>دسترسی اختصاصی</Tag>}
@@ -173,7 +175,7 @@ export function RecordPage() {
                 </PrintMenu>
               )}
               {(p.share || p.managePermissions) && !deleted && <PermissionsButton item="record" onClick={openPermissions} />}
-              {!p.managePermissions && !deleted && <RequestAccessButton securableId={r.securableId ?? v.form.securableId} compact />}
+              {!p.managePermissions && !deleted && !v.managedByOthers && <RequestAccessButton securableId={r.securableId ?? v.form.securableId} compact />}
               {p.delete && (
                 <Popconfirm title="این رکورد حذف شود؟ (از سطل بازیافت برمی‌گردد)" onConfirm={async () => {
                   try { await api.del(`/forms/${id}/records/${rid}`); message.success("حذف شد."); refresh(); } catch (e) { message.error(errorMessage(e)); }
@@ -186,6 +188,7 @@ export function RecordPage() {
           )}
         </>}
       />
+      {v.managedByOthers && !deleted && <Alert type="info" showIcon style={{ marginBottom: 12 }} title={v.managedByOthers} />}
       <UpgradeNotice formId={id!} view={v} editing={editing} target={t} onMoved={refresh} onEditCurrent={() => { t.editOnCurrent(); setEditing(true); }} />
       <Tabs
         activeKey={tab}

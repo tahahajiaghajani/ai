@@ -44,8 +44,9 @@ public interface IBlobReadAudit
 /// <summary>
 /// Content-addressed files on disk (data\blobs\ab\cd\abcd…): identical content is stored once. Uploads stream to a
 /// temp file while hashing, are checked against the size limit and blocked extensions, optionally scanned by the
-/// bank's antivirus command line, then moved into place. The stored type comes from the file's extension
-/// (<see cref="Mime"/>), never from the uploader, so a file cannot pose as a page or a script of this site.
+/// bank's antivirus command line (raval.json's, <see cref="StorageOptions.AntivirusCommand"/>: never one the database
+/// names), then moved into place. The stored type comes from the file's extension (<see cref="Mime"/>), never from the
+/// uploader, so a file cannot pose as a page or a script of this site.
 /// </summary>
 public sealed class BlobStore(Db db, RavalOptions options, SettingsService settings, ILogger<BlobStore> log)
 {
@@ -167,8 +168,9 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
                     await LockContent(tx, sha, ct);
                     var b = await c.QueryFirstOrDefaultAsync<BlobInfo>(tx.Cmd("delete from core.blobs where id = @id returning *", new { id }, ct));
                     if (b is null || await c.ExecuteScalarAsync<bool>(tx.Cmd("select exists(select 1 from core.blobs where sha256 = @sha)", new { sha }, ct))) return;
-                    file = PathOf(b);
-                    if (!File.Exists(file)) return;
+                    // a row that names no file of the store (BlobStore.PathOf) goes without touching any file
+                    file = FileOf(b);
+                    if (file is null || !File.Exists(file)) return;
                     // set aside while the lock is held (an upload of the same content waits for it), deleted after the commit
                     aside = file + ".collected-" + Guid.NewGuid().ToString("N");
                     File.Move(file, aside);
@@ -210,29 +212,80 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
     public Task<BlobInfo?> Get(Guid id, CancellationToken ct = default) =>
         db.One<BlobInfo>("select * from core.blobs where id = @id", new { id }, ct);
 
-    public string PathOf(BlobInfo b) => Path.Combine(options.BlobsDir, b.StoragePath);
+    /// <summary>
+    /// The file of a blob, always inside the store: its storage path must be the one the store writes for its content
+    /// (<c>ab/cd/abcd…</c> of its own SHA-256, either separator: <see cref="StorePath"/>). A row naming any other path — a
+    /// rooted one, one that climbs out with <c>..</c>, another content's file — names no file: such a row, made up by a
+    /// restored package or written by the database's account, must not have a file elsewhere on the server (raval.json,
+    /// the system's files) served, read or collected as an attachment. Nor is a symbolic link or a junction in the store —
+    /// the file or either of its two folders — its content: followed, it would read a file elsewhere, or reach a share with
+    /// the service's Windows credentials. Each reads as a missing file (<see cref="BlobFileMissingException"/>; the API
+    /// answers 404).
+    /// </summary>
+    public string PathOf(BlobInfo b) =>
+        FileOf(b) ?? throw new BlobFileMissingException($"blob {b.Id} names a path outside the attachment store ({b.StoragePath})");
 
-    public Stream Open(BlobInfo b) => new FileStream(PathOf(b), FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+    /// <summary>The file of a blob inside the store (<see cref="PathOf"/>), or null when its row names no file of it.</summary>
+    private string? FileOf(BlobInfo b)
+    {
+        if (StorePath(b.Sha256 ?? "") is not { } rel || (b.StoragePath ?? "").Replace('\\', '/') != rel) return null;
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.BlobsDir)) + Path.DirectorySeparatorChar;
+        var full = Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
+        return full.StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) && !Linked(full, root) ? full : null;
+    }
+
+    /// <summary>Whether the file of a store path, or one of the folders between it and the store's root, is a symbolic link or
+    /// a junction (read from the entry itself, never followed); one that cannot be read counts as one.</summary>
+    internal static bool Linked(string full, string root)
+    {
+        try
+        {
+            if (new FileInfo(full).LinkTarget is not null) return true;
+            for (var dir = Path.GetDirectoryName(full); dir is not null && dir.Length >= root.Length; dir = Path.GetDirectoryName(dir))
+                if (new DirectoryInfo(dir).LinkTarget is not null) return true;
+            return false;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; }
+    }
+
+    /// <summary>Where the store keeps a content (<c>ab/cd/abcd…</c>, '/' separated), or null for what is not a SHA-256 in
+    /// lower-case hex.</summary>
+    public static string? StorePath(string sha256) =>
+        sha256.Length == 64 && sha256.All(ch => ch is >= '0' and <= '9' or >= 'a' and <= 'f') ? $"{sha256[..2]}/{sha256[2..4]}/{sha256}" : null;
+
+    public Stream Open(BlobInfo b)
+    {
+        var path = PathOf(b);
+        try { return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { throw Missing(b); }
+    }
 
     public async Task<byte[]> ReadAll(Guid id, CancellationToken ct = default)
     {
         var b = await Get(id, ct) ?? throw ApiException.NotFound("فایل پیدا نشد.");
-        return await File.ReadAllBytesAsync(PathOf(b), ct);
+        var path = PathOf(b);
+        try { return await File.ReadAllBytesAsync(path, ct); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { throw Missing(b); }
     }
+
+    private static BlobFileMissingException Missing(BlobInfo b) => new($"the file of blob {b.Id} is not in the attachment store");
 
     /// <summary>
     /// Runs the bank's antivirus command on the uploaded file: exit code 0 is clean, anything else rejects the file.
+    /// The command is this machine's (raval.json, <see cref="StorageOptions.AntivirusCommand"/>), never the database's:
+    /// what a restored package or the application's account writes there must not choose a program the service runs.
     /// Its output is read while it runs (a scanner that fills the pipe would otherwise block forever), a scanner that
     /// overruns the timeout is killed with its child processes, and a scan that fails or times out refuses the upload:
     /// nothing is accepted unscanned.
     /// </summary>
     private async Task<string> Scan(StorageSettings s, string file, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(s.AntivirusCommand)) return "skipped";
+        var command = options.Storage.AntivirusCommand;
+        if (string.IsNullOrWhiteSpace(command)) return "skipped";
         Process? p = null;
         try
         {
-            var cmd = s.AntivirusCommand.Replace("{file}", "\"" + file + "\"");
+            var cmd = command.Replace("{file}", "\"" + file + "\"");
             var (exe, args) = SplitCommand(cmd);
             var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
             p = Process.Start(psi) ?? throw new InvalidOperationException($"antivirus command did not start: {exe}");
@@ -261,7 +314,8 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
         finally { p?.Dispose(); }
     }
 
-    private static (string, string) SplitCommand(string cmd)
+    /// <summary>The program of a command line and its arguments (a quoted program may hold spaces).</summary>
+    internal static (string, string) SplitCommand(string cmd)
     {
         cmd = cmd.Trim();
         if (cmd.StartsWith('"'))
@@ -345,6 +399,10 @@ public sealed class BlobStore(Db db, RavalOptions options, SettingsService setti
     /// scripts, plugins, forms or same-origin access even when a browser shows the file.</summary>
     public const string SandboxPolicy = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox";
 }
+
+/// <summary>A blob's file is not in the store, or its row names a path outside it (<see cref="BlobStore.PathOf"/>): a
+/// missing file to every reader of the file (the API answers 404).</summary>
+public sealed class BlobFileMissingException(string message) : FileNotFoundException(message);
 
 public sealed class UploaderBlobAccess(Db db) : IBlobAccess
 {

@@ -6,6 +6,7 @@ using Raval.Core.Ai;
 using Raval.Core.Audit;
 using Raval.Core.Auth;
 using Raval.Core.Data;
+using Raval.Core.Forms;
 using Raval.Core.Http;
 using Raval.Core.Resources;
 using Raval.Core.Jobs;
@@ -22,7 +23,12 @@ namespace Raval.Modules.Reports;
 public sealed record QueryRequest(JsonNode? Spec, string? Rql = null, int? Offset = null, int? PageSize = null);
 public sealed record NlRequest(string? Question, string? Dataset, bool? Ai);
 public sealed record NarrativeRequest(JsonNode? Spec, string? Title, bool? Polish);
-public sealed record ExportRequest(JsonNode? Spec, string? Title);
+/// <summary>A result to take away; its PDF draws the colours the visual on the screen gives (<c>Visual</c>: its
+/// <c>colors</c> and <c>categoryColors</c>).</summary>
+public sealed record ExportRequest(JsonNode? Spec, string? Title, JsonNode? Visual = null);
+/// <summary>A saved report's PDF as the screen draws it: its chart, and the colours of the visual on the screen (saved or
+/// not; none: its saved ones).</summary>
+public sealed record ReportPdfRequest(string? Chart, JsonNode? Visual = null);
 /// <summary>The rows behind a report (a drilled group's): the spec whose filters, RQL and period they meet.</summary>
 public sealed record DrillRequest(JsonNode? Spec);
 /// <summary>A print (the browser's print or PDF) or an image (PNG) of what the person sees: an ad-hoc result (<c>Spec</c>), a saved
@@ -41,6 +47,7 @@ public sealed class ReportsModule : IModule
     public void ConfigureServices(IServiceCollection services, RavalOptions options)
     {
         services.AddSingleton<Catalog>();
+        services.AddSingleton<IFormChanges>(sp => sp.GetRequiredService<Catalog>());
         services.AddSingleton<ReportCache>();
         services.AddSingleton<ReportEngine>();
         services.AddScoped<NlService>();
@@ -195,7 +202,8 @@ public sealed class ReportsModule : IModule
             if (!scope.CanExport) throw ApiException.Forbidden(ReportStore.NoExport);
             var result = await engine.Run(sc, spec, ct, chart: spec.Chart ?? "table");
             var title = string.IsNullOrWhiteSpace(req.Title) ? NlService.Describe(ds, spec) : PersianText.Clean(req.Title);
-            var sheet = new ExportSheet(title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), ChartAdvisor.Drawn(spec.Chart, spec, result));
+            var sheet = new ExportSheet(title, result, NlService.Describe(ds, spec), Narrative.Text(Narrative.Facts(result, spec)), ChartAdvisor.Drawn(spec.Chart, spec, result),
+                Visuals.ColorsOf(req.Visual));
             var bytes = ReportPdf.Document(new ReportPdfHeader(title, await PdfBrand.Load(settings, blobs, ct), who.DisplayName), [sheet]);
             await audit.Write(who, "report.exported", "dataset", ds.Key, new { format = "pdf", title, rows = result.Rows.Count, spec = spec.ToJson() }, ds.WorkspaceId, ct: ct);
             return Results.File(bytes, ReportPdf.ContentType, ReportPdf.FileName(title));
@@ -236,7 +244,9 @@ public sealed class ReportsModule : IModule
             var ds = await catalog.Get(r.Query.Dataset, ct);
             return Results.Ok(new
             {
-                r.Id, r.WorkspaceId, r.SecurableId, r.Title, r.Description, spec = r.Spec, r.Visual, r.Source, r.Prompt, r.CreatedAt, r.UpdatedAt,
+                // the values' colours come with a run, as the viewer's result has them (Visuals.ForResult)
+                r.Id, r.WorkspaceId, r.SecurableId, r.Title, r.Description, spec = r.Spec, visual = Visuals.WithoutValueColors(r.Visual), r.Source, r.Prompt,
+                r.CreatedAt, r.UpdatedAt,
                 datasetLabel = ds?.Label, understood = ds is null ? null : NlService.Describe(ds, r.Query), permissions = Perms.Codes(p),
             });
         });
@@ -263,7 +273,7 @@ public sealed class ReportsModule : IModule
             // drawn as saved, or as the screen draws it (`chart`: a pivot's subtotals for a report switched to one); a list's page
             var result = await engine.Run(sc, spec, ct, chart: input?.Chart ?? r.Chart, page: Page(spec, input?.Offset, input?.PageSize));
             result.Warnings.AddRange(warnings);
-            return Results.Ok(Present(ds, spec, result, ReportStore.MayExport(p, scope), extra: new { r.Id, r.Title, r.Visual }));
+            return Results.Ok(Present(ds, spec, result, ReportStore.MayExport(p, scope), extra: new { r.Id, r.Title, visual = Visuals.ForResult(r.Visual, result) }));
         }).RequireRateLimiting(HeavyWork.Reports);
 
         // ?chart=: as it is drawn on the screen (a pivot keeps its layout), else as it was saved
@@ -277,17 +287,24 @@ public sealed class ReportsModule : IModule
             return Results.File(bytes, ExcelExport.ContentType, FileName(r.Title));
         }).RequireRateLimiting(HeavyWork.Files);
 
-        g.MapGet("/{id:guid}/pdf", async (Guid id, string? chart, UserContext who, ReportStore store, ReportEngine engine, AuditService audit, SettingsService settings,
-            BlobStore blobs, CancellationToken ct) =>
+        // ?chart= (or the body's chart and visual): as it is drawn on the screen, its colours too, else as it was saved
+        async Task<IResult> ReportPdfFile(Guid id, string? chart, JsonNode? visual, UserContext who, ReportStore store, ReportEngine engine, AuditService audit,
+            SettingsService settings, BlobStore blobs, CancellationToken ct)
         {
+            var colors = visual is null ? null : Visuals.ColorsOf(visual);
             var (r, sc, ds) = await store.ReportForExport(who, id, ct);
             var wanted = chart is not null && ChartAdvisor.Types.Contains(chart) ? chart : r.Chart;
             var result = await engine.Run(sc, r.Query, ct, chart: wanted ?? "table");
-            var sheet = new ExportSheet(r.Title, result, NlService.Describe(ds, r.Query), Narrative.Text(Narrative.Facts(result, r.Query)), ChartAdvisor.Drawn(wanted, r.Query, result));
+            var sheet = new ExportSheet(r.Title, result, NlService.Describe(ds, r.Query), Narrative.Text(Narrative.Facts(result, r.Query)), ChartAdvisor.Drawn(wanted, r.Query, result),
+                colors ?? ChartColors.Of(r.Visual));
             var bytes = ReportPdf.Document(new ReportPdfHeader(r.Title, await PdfBrand.Load(settings, blobs, ct), who.DisplayName), [sheet]);
             await audit.Write(who, "report.exported", "report", id.ToString(), new { format = "pdf", r.Title, rows = result.Rows.Count }, r.WorkspaceId, ct: ct);
             return Results.File(bytes, ReportPdf.ContentType, ReportPdf.FileName(r.Title));
-        }).RequireRateLimiting(HeavyWork.Files);
+        }
+        g.MapGet("/{id:guid}/pdf", (Guid id, string? chart, UserContext who, ReportStore store, ReportEngine engine, AuditService audit, SettingsService settings,
+            BlobStore blobs, CancellationToken ct) => ReportPdfFile(id, chart, null, who, store, engine, audit, settings, blobs, ct)).RequireRateLimiting(HeavyWork.Files);
+        g.MapPost("/{id:guid}/pdf", (Guid id, ReportPdfRequest? req, UserContext who, ReportStore store, ReportEngine engine, AuditService audit, SettingsService settings,
+            BlobStore blobs, CancellationToken ct) => ReportPdfFile(id, req?.Chart, req?.Visual, who, store, engine, audit, settings, blobs, ct)).RequireRateLimiting(HeavyWork.Files);
 
         g.MapPost("/{id:guid}/printed", async (Guid id, PrintRequest req, UserContext who, ReportStore store, AuditService audit, CancellationToken ct) =>
         {
@@ -350,15 +367,20 @@ public sealed class ReportsModule : IModule
             Results.Ok(await store.ListDashboards(who, workspaceId, ct)));
         d.MapPost("/", async (DashboardInput input, UserContext who, ReportStore store, CancellationToken ct) =>
             Results.Ok(new { id = await store.CreateDashboard(who, input, ct) }));
-        d.MapGet("/{id:guid}", async (Guid id, UserContext who, ReportStore store, AccessService access, CancellationToken ct) =>
+        d.MapGet("/{id:guid}", async (Guid id, UserContext who, ReportStore store, ReportEngine engine, AccessService access, CancellationToken ct) =>
         {
             var (dash, p) = await store.DashboardFor(who, id, Perm.ViewReports, ct);
             var reports = new List<object>();
+            var sc = engine.Context(who);
             foreach (var w in dash.Layout.OfType<JsonObject>())
                 if (Guid.TryParse(w.Str("reportId"), out var rid) && await store.Report(rid, ct) is { } r)
                 {
                     var rp = await access.Effective(who, r.SecurableId, ct);
-                    if (rp.Has(Perm.ViewReports)) reports.Add(new { r.Id, r.Title, r.Visual, dataset = r.Query.Dataset });
+                    if (!rp.Has(Perm.ViewReports)) continue;
+                    // a report whose data the viewer cannot read is not described to them; the values' colours come with a run
+                    try { await engine.Resolve(sc, r.Query.Dataset, ct); }
+                    catch (ApiException) { continue; }
+                    reports.Add(new { r.Id, r.Title, visual = Visuals.WithoutValueColors(r.Visual), dataset = r.Query.Dataset });
                 }
             return Results.Ok(new
             {
@@ -382,6 +404,7 @@ public sealed class ReportsModule : IModule
             var sc = engine.Context(who);
             var (time, filters) = Globals(dash, input);
             var widgets = new List<object>();
+            var mayChange = dp.Has(Perm.ManageReports);
             foreach (var w in dash.Layout.OfType<JsonObject>())
             {
                 var wid = w.Str("id");
@@ -389,8 +412,8 @@ public sealed class ReportsModule : IModule
                 if (!Guid.TryParse(w.Str("reportId"), out var rid)) continue;
                 try
                 {
-                    var (r, _) = await store.ReportFor(who, rid, Perm.ViewReports, ct);
-                    var (ds, scope) = await engine.Resolve(sc, r.Query.Dataset, ct);
+                    // a report or data the viewer may not read is refused (403, 404); a widget broken for everyone is 410
+                    var (r, ds, scope) = await store.WidgetData(who, sc, rid, mayChange, ct);
                     var warnings = new List<string>();
                     var spec = ReportStore.Apply(r.Query, ds, time, filters, warnings);
                     // drawn as the widget draws it: its own chart, else its report's (a KPI widget as tiles, an infographic's
@@ -400,9 +423,9 @@ public sealed class ReportsModule : IModule
                     result.Warnings.AddRange(warnings);
                     // exactly when the dashboard's Excel file holds this widget's sheet
                     var output = Present(ds, spec, result, ReportStore.MayExport(dp, scope));
-                    widgets.Add(new { id = wid, ok = true, report = new { r.Id, r.Title, r.Visual }, output });
+                    widgets.Add(new { id = wid, ok = true, report = new { r.Id, r.Title, visual = Visuals.ForResult(r.Visual, result) }, output });
                 }
-                catch (ApiException e) { widgets.Add(new { id = wid, ok = false, error = e.Message, status = e.Status }); }
+                catch (ApiException e) { widgets.Add(new { id = wid, ok = false, error = e.Message, status = e.Status, code = e.Code }); }
             }
             return Results.Ok(new { id, widgets, timeRange = time, canExport = dp.Has(Perm.ExportData) });
         }).RequireRateLimiting(HeavyWork.Reports);

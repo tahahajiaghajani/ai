@@ -58,7 +58,7 @@ describe("the round-six SQL file", () => {
 
 describe("the owner's note on the round-six file (docs/SETUP_FA.md)", () => {
   const lines = readFileSync(path.resolve(__dirname, "../docs/SETUP_FA.md"), "utf8").split("\n");
-  const at = lines.findIndex((l) => l.startsWith("- **به‌روزرسانی آذر ۱۴۰۵"));
+  const at = lines.findIndex((l) => l.startsWith("- **به‌روزرسانی آذر ۱۴۰۵ (تخفیف روزهای خاص"));
   // the entry and the sub-items under it
   const rest = lines.slice(at + 1);
   const entry = [lines[at], ...rest.slice(0, rest.findIndex((l) => !l.startsWith("  ")))].join("\n");

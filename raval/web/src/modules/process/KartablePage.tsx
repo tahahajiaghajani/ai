@@ -4,7 +4,7 @@
 import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Alert, App, Badge, Button, Col, Dropdown, Empty, Input, List, Menu, Modal, Radio, Row, Select, Space, Switch, Table, Tag, Tooltip, message } from "antd";
+import { Alert, App, Badge, Button, Col, Dropdown, Empty, Input, List, Menu, Modal, Radio, Row, Select, Space, Switch, Table, Tag, Tooltip, message, theme } from "antd";
 import { InboxOutlined, PlayCircleOutlined, TeamOutlined, UndoOutlined, UserSwitchOutlined } from "@ant-design/icons";
 import { api, errorMessage } from "@/app/api";
 import { PageHeader } from "@/components/PageHeader";
@@ -12,6 +12,7 @@ import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { JalaliDateInput } from "@/components/JalaliDateInput";
 import { faNum } from "@/lib/persian";
 import { formatJalali, tehranInstant } from "@/lib/jalali";
+import { PersonName } from "@/components/PersonAvatar";
 import { processApi, useKartable, useKartableCounts, useKartableLive, type BulkResult, type FollowUpItem, type Outcome, type TaskListItem } from "./api";
 import { CaseNumber, DateText, OutcomeTag, SlaRiskTag, SlaTag, StatusTag, TASK_KIND } from "./shared";
 
@@ -42,6 +43,7 @@ export function StartMenu({ size }: { size?: "small" | "middle" }) {
 
 export function KartablePage() {
   const nav = useNavigate();
+  const { token } = theme.useToken();
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
   const folder = params.get("folder") ?? "current";
@@ -90,20 +92,21 @@ export function KartablePage() {
 
   const menuItems = useMemo(() => FOLDERS.map((f) => {
     const n = f.key === "current" ? c?.current : f.key === "group" ? c?.group : f.key === "followup" ? c?.followup : f.key === "drafts" ? c?.drafts : f.key === "cc" ? c?.cc : undefined;
+    // the count on the folder's line, at its middle (a flex row stretches the badge to the item's height otherwise)
     const label = (
-      <span style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+      <span className="kartable-folder" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
         {f.label}
-        {!!n && <Badge count={faNum(n)} style={{ backgroundColor: f.key === "cc" ? "#722ed1" : "#1677ff" }} />}
+        {!!n && <Badge count={faNum(n)} style={{ backgroundColor: f.key === "cc" ? token.purple : token.colorPrimary }} />}
       </span>
     );
     if (f.key === "group" && (counts.data?.queues.length ?? 0) > 0)
       return {
         key: f.key, label, children: counts.data!.queues.map((qq) => ({
-          key: `group|${qq.key}`, label: <span style={{ display: "flex", justifyContent: "space-between" }}>{qq.name}<Badge count={faNum(qq.count)} /></span>,
+          key: `group|${qq.key}`, label: <span className="kartable-folder" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>{qq.name}<Badge count={faNum(qq.count)} /></span>,
         })),
       };
     return { key: f.key, label };
-  }), [c, counts.data]);
+  }), [c, counts.data, token]);
 
   const taskColumns = [
     {
@@ -128,7 +131,7 @@ export function KartablePage() {
         </div>
       ),
     },
-    { title: "آغازگر", dataIndex: "initiatorName", key: "init" },
+    { title: "آغازگر", key: "init", render: (t: TaskListItem) => <PersonName name={t.initiatorName} /> },
     folder === "done"
       ? { title: "انجام", key: "done", render: (t: TaskListItem) => <><DateText value={t.completedAt} /> <OutcomeTag outcome={t.outcome} label={t.outcomeLabel} /></> }
       : { title: "مهلت", key: "due", render: (t: TaskListItem) => <><SlaTag status={t.slaStatus} dueAt={t.dueAt} /><SlaRiskTag risk={t.risk} /></> },
@@ -170,7 +173,7 @@ export function KartablePage() {
         }}>{r.taskName ?? r.title ?? <CaseNumber value={r.number} />}</a>
       ),
     },
-    { title: "از", dataIndex: "fromName", key: "f" },
+    { title: "از", key: "f", render: (r: any) => <PersonName name={r.fromName} /> },
     { title: "هامش", dataIndex: "note", key: "n" },
     { title: "پرونده", key: "c", render: (r: any) => <>{r.processName} · <CaseNumber value={r.number} /></> },
     { title: "زمان", key: "z", render: (r: any) => <DateText value={r.createdAt} /> },
@@ -181,7 +184,7 @@ export function KartablePage() {
     <div className="page">
       <PageHeader
         title="کارتابل"
-        subtitle={c ? <>کارهای جاری: {faNum(c.current)}{c.overdue ? <> · <span style={{ color: "#cf1322" }}>گذشته از مهلت: {faNum(c.overdue)}</span></> : null}{counts.data?.delegations ? <> · کار جانشینی برای {faNum(counts.data.delegations)} نفر</> : null}</> : undefined}
+        subtitle={c ? <>کارهای جاری: {faNum(c.current)}{c.overdue ? <> · <span style={{ color: token.colorError }}>گذشته از مهلت: {faNum(c.overdue)}</span></> : null}{counts.data?.delegations ? <> · کار جانشینی برای {faNum(counts.data.delegations)} نفر</> : null}</> : undefined}
         actions={<><Button icon={<UserSwitchOutlined />} onClick={() => setDelegOpen(true)}>جانشین</Button><StartMenu /></>}
       />
       <Row gutter={16}>
@@ -205,7 +208,7 @@ export function KartablePage() {
           {selectable && selected.length > 0 && (
             <Space className="raval-bulk-bar" wrap>
               <span>{faNum(selected.length)} کار انتخاب شده</span>
-              {selected.length > BULK_LIMIT && <span style={{ color: "#cf1322" }}>در هر بار حداکثر {faNum(BULK_LIMIT)} کار</span>}
+              {selected.length > BULK_LIMIT && <span style={{ color: token.colorError }}>در هر بار حداکثر {faNum(BULK_LIMIT)} کار</span>}
               {(Object.keys(BULK_LABEL) as BulkAction[]).map((a) => (
                 <Button key={a} size="small" disabled={selected.length > BULK_LIMIT} onClick={() => setBulk(a)}>{BULK_LABEL[a]}</Button>
               ))}
@@ -222,7 +225,7 @@ export function KartablePage() {
             loading={list.isLoading}
             dataSource={list.data?.items ?? []}
             columns={columns}
-            locale={{ emptyText: <Empty image={<InboxOutlined style={{ fontSize: 48, color: "#ccc" }} />} description={folder === "current" ? "کاری در کارتابل شما نیست" : "موردی نیست"} /> }}
+            locale={{ emptyText: <Empty image={<InboxOutlined style={{ fontSize: 48, color: token.colorTextQuaternary }} />} description={folder === "current" ? "کاری در کارتابل شما نیست" : "موردی نیست"} /> }}
             rowClassName={(r: any) => (r.slaStatus === "breached" && (folder === "current" || folder === "group") ? "raval-task-row-overdue" : !r.claimedAt && folder === "current" && !r.claimable ? "raval-task-row-unseen" : "")}
             onRow={(r: any) => ({ onDoubleClick: () => r.id && folder !== "drafts" && folder !== "cc" && folder !== "followup" && nav(`/tasks/${r.id}`) })}
             pagination={{ current: page, pageSize: 20, total: list.data?.total ?? 0, onChange: setPage, showTotal: (t) => `${faNum(t)} مورد`, hideOnSinglePage: true }}
@@ -345,6 +348,7 @@ function BulkResults({ value, onClose }: { value: { action: BulkAction; result: 
 /** Personal out-of-office delegations («جانشین»): my work goes to a colleague for a period. */
 function DelegationsModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const qc = useQueryClient();
+  const { token } = theme.useToken();
   const list = useQuery({ queryKey: ["delegations"], queryFn: () => api.get<any[]>("/kartable/delegations"), enabled: open });
   const startable = useQuery({ queryKey: ["processes", "startable"], queryFn: processApi.startable, enabled: open });
   const [to, setTo] = useState<Principal | null>(null);
@@ -385,7 +389,7 @@ function DelegationsModal({ open, onClose }: { open: boolean; onClose: () => voi
           </List.Item>
         )}
       />
-      <div style={{ borderTop: "1px solid #f0f0f0", paddingTop: 12, marginTop: 8, display: "grid", gap: 8 }}>
+      <div style={{ borderTop: `1px solid ${token.colorBorderSecondary}`, paddingTop: 12, marginTop: 8, display: "grid", gap: 8 }}>
         <PrincipalPicker types={["user"]} value={to} onChange={setTo} placeholder="جانشین" style={{ width: "100%" }} />
         <Space wrap>
           <span>از</span><div style={{ width: 160 }}><JalaliDateInput value={from} onChange={setFrom} withTime /></div>

@@ -5,12 +5,13 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Alert, AutoComplete, Badge, Button, Card, Checkbox, Col, Collapse, Divider, Form, Image, Input, InputNumber, Radio, Rate, Row, Select,
-  Slider, Space, Switch, Table, Tabs, Tag, Typography, Upload, message,
+  Slider, Space, Switch, Table, Tabs, Tag, Typography, Upload, message, theme,
 } from "antd";
 import { DeleteOutlined, EditOutlined, PaperClipOutlined, PlusOutlined, UploadOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
 import { JalaliInput } from "./JalaliInput";
+import { TimeInput } from "@/components/TimeInput";
 import { PrincipalPicker, type Principal } from "@/components/PrincipalPicker";
 import { contextVars, tryEval, type ExprContext } from "@/lib/expr";
 import { jalaliDate } from "@/lib/conditions";
@@ -585,7 +586,7 @@ export function FieldInput({ f, v, onChange, disabled, path, row }: { f: FieldCo
       );
     case "date": return <JalaliInput value={v} onChange={onChange} disabled={disabled} placeholder={f.placeholder} />;
     case "datetime": return <JalaliInput value={v} onChange={onChange} disabled={disabled} withTime placeholder={f.placeholder} />;
-    case "time": return <Input style={ltr} type="time" value={v ?? ""} onChange={(e) => onChange(e.target.value || null)} disabled={disabled} />;
+    case "time": return <TimeInput value={v} onChange={onChange} disabled={disabled} placeholder={f.placeholder} />;
     case "select": case "radio": case "multiselect": case "checkboxes":
       if (f.optionsSource) return <RemoteChoice f={f} v={v} onChange={onChange} disabled={disabled} path={path} row={row} />;
       if (f.type === "select") return <Select value={v ?? undefined} onChange={(x) => onChange(x ?? null)} disabled={disabled} options={options} allowClear showSearch optionFilterProp="label" placeholder={f.placeholder} style={{ width: "100%" }} />;
@@ -820,7 +821,11 @@ function FilesInput({ f, value, onChange, disabled }: { f: FieldComponent; value
 }
 
 /** Handwritten signature on a canvas, stored as a PNG upload (or an uploaded image). */
+/** The ink a signature is drawn in: part of the signature's picture, whatever the screen's theme. */
+const SIGNATURE_INK = "#1a2b4c";
+
 function SignatureInput({ value, onChange, disabled }: { value: any; onChange: (v: unknown) => void; disabled: boolean }) {
+  const { token } = theme.useToken();
   const canvas = useRef<HTMLCanvasElement>(null);
   const drawing = useRef(false);
   const [dirty, setDirty] = useState(false);
@@ -829,7 +834,7 @@ function SignatureInput({ value, onChange, disabled }: { value: any; onChange: (
   if (current || disabled)
     return current ? (
       <Space orientation="vertical">
-        <Image src={api.fileUrl(current.id)} alt="امضا" width={240} style={{ background: "#fff", border: "1px solid #eee" }} />
+        <Image src={api.fileUrl(current.id)} alt="امضا" width={240} style={{ background: token.colorBgContainer, border: `1px solid ${token.colorBorderSecondary}` }} />
         {!disabled && <Button size="small" onClick={() => onChange(null)}>امضای دوباره</Button>}
       </Space>
     ) : <Typography.Text type="secondary">—</Typography.Text>;
@@ -858,7 +863,7 @@ function SignatureInput({ value, onChange, disabled }: { value: any; onChange: (
         ref={canvas}
         width={480}
         height={160}
-        style={{ width: "100%", maxWidth: 480, height: 160, background: "#fff", border: "1px dashed #c9cdd4", borderRadius: 6, touchAction: "none", cursor: "crosshair" }}
+        style={{ width: "100%", maxWidth: 480, height: 160, background: token.colorBgContainer, border: `1px dashed ${token.colorBorder}`, borderRadius: token.borderRadiusSM, touchAction: "none", cursor: "crosshair" }}
         onPointerDown={(e) => {
           drawing.current = true;
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -866,7 +871,7 @@ function SignatureInput({ value, onChange, disabled }: { value: any; onChange: (
           const p = point(e);
           ctx.lineWidth = 2.2;
           ctx.lineCap = "round";
-          ctx.strokeStyle = "#1a2b4c";
+          ctx.strokeStyle = SIGNATURE_INK;
           ctx.beginPath();
           ctx.moveTo(p.x, p.y);
         }}

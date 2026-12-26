@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
@@ -80,7 +81,7 @@ public sealed record DemoPrincipal(string Type, string? Key = null, string? Unit
 /// by their directory key (<see cref="DemoDirectory.Groups"/>), workspaces, forms and processes by key. See DemoHr.cs for a
 /// worked example of every call.</para>
 /// </summary>
-public sealed class DemoContext
+public sealed partial class DemoContext
 {
     private readonly IServiceProvider _root;
     private readonly Dictionary<string, Person> _people = new(StringComparer.Ordinal);
@@ -98,14 +99,20 @@ public sealed class DemoContext
     {
         _root = root;
         Options = options;
-        Today = DateOnly.FromDateTime(Jalali.ToTehran(DateTime.UtcNow));
+        BuiltAt = root.GetRequiredService<ProcessClock>().UtcNow; // the engine's clock: a test may pin it
+        Today = DateOnly.FromDateTime(Jalali.ToTehran(BuiltAt));
     }
 
     private sealed record Person(Guid Id, string Username, string DisplayName, Guid? OrgUnitId, bool IsSystemAdmin, string Status);
 
     public DemoSeedOptions Options { get; }
 
-    /// <summary>Today in Tehran: sample cases date themselves from it, so the package looks recent wherever it is imported.</summary>
+    /// <summary>When the package is built (UTC): the engine's clock as the seeding began — the machine's, or the instant a test
+    /// pinned it to. The sample cases happen before it (<see cref="At"/>, <see cref="Ago"/>).</summary>
+    public DateTime BuiltAt { get; }
+
+    /// <summary>Today in Tehran (of <see cref="BuiltAt"/>): sample cases date themselves from it, so the package looks recent
+    /// wherever it is imported.</summary>
     public DateOnly Today { get; }
 
     /// <summary>A date <paramref name="days"/> from <see cref="Today"/> as a form's date value (yyyy-MM-dd).</summary>
@@ -123,6 +130,17 @@ public sealed class DemoContext
 
     /// <summary>A note for the operator (shown by <c>raval demo-package</c> and kept in the package manifest).</summary>
     public void Note(string text) => _notes.Add(text);
+
+    /// <summary>The notes name the cases by the numbers <see cref="DemoTimes"/> gave them after their times (all at once: a
+    /// case may take the number another gave up).</summary>
+    internal void Renumbered(IReadOnlyCollection<DemoRenumbered> cases)
+    {
+        // a number two processes gave (no prefix) names neither for sure
+        var map = cases.GroupBy(x => x.From, StringComparer.Ordinal).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().To, StringComparer.Ordinal);
+        if (map.Count == 0) return;
+        var numbers = new Regex(string.Join("|", map.Keys.OrderByDescending(k => k.Length).Select(Regex.Escape)), RegexOptions.CultureInvariant);
+        for (var i = 0; i < _notes.Count; i++) _notes[i] = numbers.Replace(_notes[i], m => map[m.Value]);
+    }
 
     /// <summary>Adds a workspace name to <paramref name="username"/>'s <c>attributes.demoHint</c> (the quick sign-in shows where each
     /// person appears: «منابع انسانی»، «مدیریت پروژه»، «اسناد»). Written once at the end of seeding.</summary>
@@ -348,12 +366,13 @@ public sealed class DemoContext
     // ------------------------------------------------------------------------------------------ permissions
     /// <summary>
     /// Gives <paramref name="principal"/> a permission level (by code: full_control, design, edit, approve, contribute, read,
-    /// submit, view_only, monitor, or a custom level's code) on a securable, through the path the «دسترسی‌ها» panel uses. A
-    /// securable that still inherits gets its own ACL first, copied from its parent (see <see cref="BreakInheritance"/> to
-    /// start from nothing instead).
+    /// submit, view_only, monitor, or a custom level's code) on a securable, through the path the «دسترسی‌ها» panel uses —
+    /// on a form's records that <paramref name="rowFilter"/> holds for only, when given (a condition on the record:
+    /// <c>{"field": "$orgUnit", "op": "inMyUnitTree"}</c>). A securable that still inherits gets its own ACL first, copied
+    /// from its parent (see <see cref="BreakInheritance"/> to start from nothing instead).
     /// </summary>
     public async Task<Guid> Grant(Guid securableId, DemoPrincipal principal, string levelCode, string? reason = null, string? by = null,
-        CancellationToken ct = default)
+        JsonNode? rowFilter = null, CancellationToken ct = default)
     {
         var level = BuiltinLevels.All.FirstOrDefault(l => l.Code == levelCode)?.Id
             ?? await Db.Scalar<Guid?>("select id from iam.permission_levels where code = @levelCode", new { levelCode }, ct)
@@ -368,7 +387,8 @@ public sealed class DemoContext
             _ => throw new InvalidOperationException($"demo: unknown principal type «{principal.Type}»"),
         };
         var scope = principal.Type == "role" && principal.UnitKey is { } uk ? Unit(uk) : (Guid?)null;
-        var input = new AssignmentInput(principal.Type, id, level, ScopeUnitId: scope, IncludeDescendants: principal.IncludeSubUnits, Reason: reason ?? "نسخهٔ نمایشی");
+        var input = new AssignmentInput(principal.Type, id, level, ScopeUnitId: scope, IncludeDescendants: principal.IncludeSubUnits, RowFilter: rowFilter,
+            Reason: reason ?? "نسخهٔ نمایشی");
         return await With(by ?? DemoSeeder.AdminUsername, (sp, who) => sp.GetRequiredService<Securables>().AddAssignment(who, securableId, input, ct));
     }
 
@@ -382,6 +402,7 @@ public sealed class DemoContext
     /// validation, numbering and automation apply). Returns the saved record with its calculated fields.</summary>
     public async Task<RecordSaveResult> AddRecord(string username, string formKey, JsonObject data, string? status = null, CancellationToken ct = default)
     {
+        Recording(formKey);
         var r = await With(username, async (sp, who) =>
         {
             var forms = sp.GetRequiredService<FormStore>();
@@ -445,11 +466,13 @@ public sealed class DemoContext
     public async Task<DemoCase> StartCase(string username, string processKey, JsonObject data, CancellationToken ct = default)
     {
         var p = await Process(processKey, ct);
+        await Stepping($"a case of «{processKey}» by {username}", null, processKey, ct);
         var r = await With(username, async (sp, who) =>
         {
             var row = await sp.GetRequiredService<ProcessDefinitions>().Visible(who, p.Id, Perm.StartProcess, ct);
             return await sp.GetRequiredService<ProcessEngine>().Start(who, row, new StartInput(data), ct);
         });
+        Stepped(r.InstanceId, processKey);
         Cases++;
         return new DemoCase(r.InstanceId, r.Number ?? "", processKey);
     }
@@ -469,6 +492,7 @@ public sealed class DemoContext
         if (named.Count == 0)
             throw new InvalidOperationException($"demo: case {await NumberOf(caseId, ct)} has no open task «{taskName}»; open: "
                 + (open.Count == 0 ? "none" : string.Join("، ", open.Select(t => $"«{t.Name}» ({Who(t)})"))));
+        await Stepping($"«{taskName}» by {username}", caseId, null, ct);
         var r = await With(username, async (sp, who) =>
         {
             var engine = sp.GetRequiredService<ProcessEngine>();
@@ -481,6 +505,7 @@ public sealed class DemoContext
             var done = await engine.Complete(who, mine.Id, new CompleteInput(outcome, data, comment), ct);
             return new DemoTaskDone(mine.Id, done.InstanceId, done.NextTaskId);
         });
+        Stepped(caseId, null);
         return r;
     }
 

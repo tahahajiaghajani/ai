@@ -103,7 +103,7 @@ function inline(text: string): ReactNode[] {
   while ((m = re.exec(text))) {
     if (m.index > last) parts.push(text.slice(last, m.index));
     const t = m[0];
-    parts.push(t.startsWith("**") ? <strong key={k++}>{t.slice(2, -2)}</strong> : <code key={k++} className="ltr" style={{ background: "rgba(0,0,0,0.05)", padding: "0 4px", borderRadius: 4 }}>{t.slice(1, -1)}</code>);
+    parts.push(t.startsWith("**") ? <strong key={k++}>{t.slice(2, -2)}</strong> : <code key={k++} className="ltr" style={{ background: "var(--ant-color-fill-secondary, rgba(0,0,0,0.06))", padding: "0 4px", borderRadius: 4 }}>{t.slice(1, -1)}</code>);
     last = m.index + t.length;
   }
   if (last < text.length) parts.push(text.slice(last));
@@ -136,7 +136,7 @@ function render(b: Block, cursor: boolean): ReactNode {
     }
     case "code":
       return (
-        <pre className="ltr" style={{ background: "rgba(0,0,0,0.04)", padding: 8, borderRadius: 6, overflowX: "auto", margin: "6px 0", fontSize: 13 }}>
+        <pre className="ltr" style={{ background: "var(--ant-color-fill-tertiary, rgba(0,0,0,0.04))", padding: 8, borderRadius: 6, overflowX: "auto", margin: "6px 0", fontSize: 13 }}>
           {b.text}
           {tail}
         </pre>

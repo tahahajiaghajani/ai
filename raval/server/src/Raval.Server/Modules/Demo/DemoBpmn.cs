@@ -65,6 +65,16 @@ public static class DemoBpmn
     /// (the engine keeps each step's outcome under tasks.&lt;node id&gt;).</summary>
     public static string OutcomeIs(string taskId, string key) => $"tasks.{taskId}.outcome == \"{key}\"";
 
+    /// <summary>The condition «the case was started by <paramref name="person"/>» (<c>initiator == "id"</c>: the engine gives
+    /// every condition the initiator's id), e.g. the CEO, whom no manager above approves: a gateway on it sends the CEO's own
+    /// request another way instead of to a manager the organisation does not have.</summary>
+    public static string InitiatorIs(Guid person) => $"initiator == \"{person}\"";
+
+    /// <summary>The condition «<paramref name="person"/> did this step» — themselves or through whoever acted for them (the
+    /// engine keeps who completed each step under tasks.&lt;id&gt;.by, and for whom under onBehalfOf): e.g. the CEO already
+    /// approved, as the direct manager or in place of a deputy who started the case, so no second approval of theirs follows.</summary>
+    public static string DoneBy(string taskId, Guid person) => $"(tasks.{taskId}.onBehalfOf || tasks.{taskId}.by) == \"{person}\"";
+
     /// <summary>A step's buttons for <see cref="Task"/> or <see cref="Approval"/>: <c>Outcomes(new("approve", "تأیید"),
     /// new("revise", "نیاز به اصلاح", "negative", RequireComment: true))</c>. A rework loop is a flow from the step's gateway on
     /// <c>OutcomeIs(step, "revise")</c> to a task of <see cref="DemoAssignments.Initiator"/> that flows back to the step.</summary>
@@ -153,6 +163,11 @@ public sealed class DemoAssignments
     /// <summary>The initiator's manager <paramref name="levels"/> levels up (2: the manager's manager).</summary>
     public JsonObject ManagerChain(int levels) => new() { ["rule"] = "managerChain", ["levels"] = levels };
 
+    /// <summary>The manager of whoever did the case's previous person's step (themselves or through whoever acted for them):
+    /// e.g. the approval one level above a reviewer who manages the unit whose approval would come to him next, so that
+    /// nobody approves one case twice.</summary>
+    public JsonObject PreviousAssigneeManager() => new() { ["rule"] = "previousAssigneeManager" };
+
     /// <summary>One person.</summary>
     public JsonObject Person(string username) => new()
     {
@@ -178,21 +193,33 @@ public sealed class DemoAssignments
         ["includeSubUnits"] = includeSubUnits,
     };
 
-    /// <summary>The manager of a fixed unit.</summary>
-    public JsonObject UnitManager(string unitKey) => new()
+    /// <summary>The manager of a fixed unit; with <paramref name="notAbout"/> (a user field of the case form, e.g.
+    /// "employee") never the person the step is about: when they head the unit, the head of the nearest unit above.</summary>
+    public JsonObject UnitManager(string unitKey, string? notAbout = null) => NotAbout(new()
     {
         ["rule"] = "unitManager",
         ["unitFrom"] = "fixed",
         ["unitId"] = _ctx.Unit(unitKey).ToString(),
-    };
+    }, notAbout);
 
-    /// <summary>The manager of the unit a case variable names (an orgUnit field of the case form, e.g. "unit").</summary>
-    public JsonObject UnitManagerOf(string variable) => new()
+    /// <summary>The manager of the unit a case variable names (an orgUnit field of the case form, e.g. "unit"); with
+    /// <paramref name="notAbout"/> never the person the step is about, as <see cref="UnitManager"/>.</summary>
+    public JsonObject UnitManagerOf(string variable, string? notAbout = null) => NotAbout(new()
     {
         ["rule"] = "unitManager",
         ["unitFrom"] = "variable",
         ["unitVariable"] = variable,
-    };
+    }, notAbout);
+
+    /// <summary>A manager rule that passes over the person the user field <paramref name="variable"/> names
+    /// (<c>skipSubject</c>, docs/spec/MODULES.md: assignment rules).</summary>
+    private static JsonObject NotAbout(JsonObject rule, string? variable)
+    {
+        if (variable is null) return rule;
+        rule["skipSubject"] = true;
+        rule["subjectVariable"] = variable;
+        return rule;
+    }
 
     /// <summary>The person a case variable names: a user field of the case form (e.g. "projectManager", filled by the
     /// starter or by a lookup's fill, or "referTo", filled at an earlier step). The field must hold a person by then.</summary>

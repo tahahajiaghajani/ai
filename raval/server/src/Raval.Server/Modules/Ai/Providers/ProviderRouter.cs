@@ -31,6 +31,7 @@ internal sealed class ProviderRouter
     private readonly TimeProvider _time;
     private readonly ILogger _log;
     private readonly Func<HttpClient> _local;
+    private readonly Func<HttpClient> _direct;
     private readonly Func<HttpClient> _proxied;
     private readonly ConcurrentDictionary<string, CircuitBreaker> _breakers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Guid, ProviderCaps> _caps = new();
@@ -61,6 +62,7 @@ internal sealed class ProviderRouter
         _time = time;
         _log = log;
         _local = () => http.CreateClient(AiHttp.Local);
+        _direct = () => http.CreateClient(AiHttp.Direct);
         _proxied = () => http.CreateClient(AiHttp.Proxied);
         _runtime.Changed += Rebuild;
         _settings.Changed += Rebuild;
@@ -215,7 +217,7 @@ internal sealed class ProviderRouter
         var model = p.Models.For(spec.Role);
         if (model is null || p.BaseUrl is null) return null;
         OpenAiClient client;
-        try { client = new OpenAiClient(p.Options.UseProxy ? _proxied : _local, p.BaseUrl, p.ApiKey, ProviderFlavor.OpenAi); }
+        try { client = new OpenAiClient(p.Options.UseProxy ? _proxied : _direct, p.BaseUrl, p.ApiKey, ProviderFlavor.OpenAi); }
         catch (ProviderException) { return null; }
         var caps = Caps(p.Id);
         caps.Mode = p.Options.JsonSchema is "on" or "off" ? p.Options.JsonSchema : "auto";
@@ -226,7 +228,7 @@ internal sealed class ProviderRouter
     public OpenAiClient? ClientFor(ProviderConfig p)
     {
         if (p.IsManaged) return null;
-        try { return new OpenAiClient(p.Options.UseProxy ? _proxied : _local, p.BaseUrl ?? "", p.ApiKey, ProviderFlavor.OpenAi); }
+        try { return new OpenAiClient(p.Options.UseProxy ? _proxied : _direct, p.BaseUrl ?? "", p.ApiKey, ProviderFlavor.OpenAi); }
         catch (ProviderException) { return null; }
     }
 

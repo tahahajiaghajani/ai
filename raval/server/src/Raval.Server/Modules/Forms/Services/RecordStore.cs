@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using Dapper;
 using Npgsql;
@@ -246,6 +247,8 @@ public sealed partial class RecordStore(
                     throw ApiException.Forbidden("اجازهٔ ویرایش این رکورد را ندارید.");
                 if (existing.ProcessInstanceId is not null && !perms.Has(Perm.ManageLists))
                     throw ApiException.Forbidden("این رکورد به یک پرونده متصل است و از کارتابل ویرایش می‌شود.");
+                // … and never by a person an open step of its case is about: its managers are others (StepSubject)
+                if (await security.AboutThem(who, existing, ct)) throw StepSubject.Refusal();
             }
         }
 
@@ -371,7 +374,7 @@ public sealed partial class RecordStore(
 
         // ---- number, title, search
         string? number = existing?.Number;
-        if (number is null && status != "draft" && mode == SaveMode.Write) number = await NextNumber(tx, form, ct);
+        if (number is null && status != "draft" && mode == SaveMode.Write) number = await NumberFor(tx, form, options.CaseNumber, ct);
         if (number is not null)
             foreach (var f in schema.Fields.Where(f => f.Type == "autonumber")) final[f.Key] = number;
         if (mode == SaveMode.Check)
@@ -470,18 +473,80 @@ public sealed partial class RecordStore(
         return changes;
     }
 
-    private async Task<string?> NextNumber(NpgsqlTransaction tx, FormRow form, CancellationToken ct)
+    /// <summary>
+    /// The highest sequence a record of the form <c>@form</c> has after a pattern's head <c>@head</c> («1405-», «CL-1405-»):
+    /// read from the index of the numbers' heads and sequences (0193_forms_number_seq) — one entry, not every record of the
+    /// form, while the form's numbers wait on its lock. A head that ends in a digit (a prefix «R2», no year) is not a
+    /// number's head there: the records themselves are read (<c>@length</c>, <c>@from</c>: the head's length and the
+    /// position after it).
+    /// </summary>
+    internal static string HighestSql(string head) => head.Length > 0 && char.IsAsciiDigit(head[^1])
+        ? """
+          select max(substr(number, @from)::bigint) from forms.records
+          where form_id = @form and left(number, @length) = @head and substr(number, @from) ~ '^[0-9]{1,18}$'
+          """
+        : """
+          select max(forms.number_seq(number)) from forms.records
+          where form_id = @form and number is not null and forms.number_head(number) = @head and forms.number_seq(number) is not null
+          """;
+
+    /// <summary>How many numbers a case may offer its record (<see cref="RecordSaveOptions.CaseNumber"/>) before the record
+    /// takes the form's own: the second is past every number of the form in its pattern, so it is free.</summary>
+    private const int CaseNumberOffers = 3;
+
+    /// <summary>
+    /// The number a record takes when it is first submitted. The record a case creates takes the case's number
+    /// (<see cref="RecordSaveOptions.CaseNumber"/>), so that people see one number for the case and its record wherever the
+    /// record is listed, shown, searched or printed — unless the form has a record with it (two processes on one form, or a
+    /// process numbered in the pattern of the form's own numbering, whose records may be thousands ahead): a case being
+    /// started then moves its numbering past the highest number of the form in its pattern and offers the one after, which no
+    /// record has (so the case and its record keep one number, and no number of a record is a case's of another record); a
+    /// case already started offers its own once, and when a record has it the record takes the form's own. Every other
+    /// record (saved outside a process, imported, a draft submitted, a step's own record) takes the form's next number as
+    /// before, past any number a record of the form has: its counter goes on after the highest of its pattern. The numbers
+    /// of one form are given one transaction at a time (a lock until commit), so a number found free is still free when the
+    /// record is written; the unique index of a form's numbers stays the guarantee. A form whose numbering is off gives none
+    /// of its own.
+    /// </summary>
+    private async Task<string?> NumberFor(NpgsqlTransaction tx, FormRow form, Func<long?, Task<string?>>? caseNumber, CancellationToken ct)
     {
         var n = form.LiveSettings.Numbering;
+        if (caseNumber is null && !n.Enabled) return null;
+        var c = tx.Connection!;
+        await c.ExecuteAsync(tx.Cmd("select pg_advisory_xact_lock(hashtextextended(@key, 0))", new { key = $"forms.numbers:{form.Id}" }, ct));
+        Task<bool> Taken(string number) => c.ExecuteScalarAsync<bool>(tx.Cmd(
+            "select exists(select 1 from forms.records where form_id = @form and number = @number)", new { form = form.Id, number }, ct));
+        async Task<long> Highest(string head) => await c.ExecuteScalarAsync<long?>(tx.Cmd(HighestSql(head),
+            new { form = form.Id, head, length = head.Length, from = head.Length + 1 }, ct)) ?? 0;
+        if (caseNumber is not null)
+        {
+            long? past = null;
+            for (var i = 0; i < CaseNumberOffers && await caseNumber(past) is { } offered; i++)
+            {
+                if (!await Taken(offered)) return offered;
+                // a record has it: the case's next number is past the highest of the form in the pattern of the one offered
+                var digits = offered.Length - offered.TrimEnd("0123456789".ToCharArray()).Length;
+                if (digits is 0 or > 18) break;
+                past = await Highest(offered[..^digits]);
+            }
+        }
+
         if (!n.Enabled) return null;
         var (jy, _, _) = Jalali.Parts(DateTime.UtcNow);
         var scope = n.Yearly ? $"form:{form.Id}:{jy}" : $"form:{form.Id}";
-        var seq = await tx.Connection!.ExecuteScalarAsync<long>(tx.Cmd("""
+        var head = n.Prefix + (n.Yearly ? jy + "-" : "");
+        Task<long> Next() => c.ExecuteScalarAsync<long>(tx.Cmd("""
             insert into core.counters (scope, value) values (@scope, 1)
             on conflict (scope) do update set value = core.counters.value + 1
             returning value
             """, new { scope }, ct));
-        return n.Prefix + (n.Yearly ? jy + "-" : "") + seq.ToString().PadLeft(n.Digits, '0');
+        string Format(long seq) => head + seq.ToString(CultureInfo.InvariantCulture).PadLeft(n.Digits, '0');
+        var next = Format(await Next());
+        if (!await Taken(next)) return next;
+        // cases took numbers of the form's own pattern: on after the highest a record of the form has
+        var highest = await Highest(head);
+        await c.ExecuteAsync(tx.Cmd("update core.counters set value = greatest(value, @highest) where scope = @scope", new { scope, highest }, ct));
+        return Format(await Next());
     }
 
     /// <summary>Text compared for uniqueness and lookups (ids of people, values of lookups).</summary>
@@ -865,6 +930,7 @@ public sealed partial class RecordStore(
         if (!await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct)) throw ApiException.Forbidden("اجازهٔ حذف این رکورد را ندارید.");
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         if (row.ProcessInstanceId is not null && !perms.Has(Perm.ManageLists)) throw ApiException.Forbidden("این رکورد به یک پرونده متصل است و حذف نمی‌شود.");
+        if (await security.AboutThem(who, row, ct)) throw StepSubject.Refusal();
         return await db.Tx(async (c, tx) =>
         {
             await forms.RequireWritable(form, tx, ct);
@@ -892,6 +958,8 @@ public sealed partial class RecordStore(
         if (row.DeletedAt is null) return;
         var current = (await forms.Current(form, ct)).Parsed;
         if (!await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct)) throw ApiException.NotFound("رکورد پیدا نشد.");
+        // the record of a case an open step of which is about the person is restored by the case's managers (StepSubject)
+        if (await security.AboutThem(who, row, ct)) throw StepSubject.Refusal();
         await db.Tx(async (c, tx) =>
         {
             await forms.RequireWritable(form, tx, ct);
@@ -927,9 +995,16 @@ public sealed partial class RecordStore(
         // a record of an archived workspace is read-only until the workspace is restored (FormStore.RequireWritable)
         var frozen = form.WorkspaceArchivedAt is not null;
         var manage = perms.Has(Perm.ManageLists);
+        // the record of a case an open step of which is about the person: its managers change it, restore it and its
+        // permissions (StepSubject) — asked only when the person could do any of that (a reader is told nothing about the
+        // case's steps, and no question is asked for them)
+        var about = row.ProcessInstanceId is not null
+                    && (deleted || manage || perms.Has(Perm.ShareItems) || perms.Has(Perm.ManagePermissions))
+                    && await security.AboutThem(who, row, ct);
         // EditItems on this record, and on a process case's record ManageLists as well (edited from the kartable)
-        var canEdit = !frozen && await security.CanEdit(who, form, current, row, ct: ct);
-        var canDelete = !frozen && !deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct) && (row.ProcessInstanceId is null || manage);
+        var canEdit = !frozen && await security.CanEdit(who, form, current, row, ct: ct, about: about);
+        var canDelete = !frozen && !deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct)
+                        && (row.ProcessInstanceId is null || manage && !about);
         var mine = who.User is { } u && row.OwnerId == u.Id;
         var staff = await security.CanReadInternal(who, form, current, recordId, ct: ct);
         // Comment on this record (its row filters applied), or owning it
@@ -954,19 +1029,22 @@ public sealed partial class RecordStore(
             ["upgrade"] = await UpgradeInfo(who, form, row, schema, canEdit, ct),
             // the form's workflow: statuses, the record's status and the transitions this person may take now
             ["workflow"] = await RecordWorkflow.Describe(db, access, who, current, schema, row, canEdit, fieldAccess, step, validator, ct),
+            // why the person changes neither the record nor its permissions while a step of its case about them is open (to
+            // one who would: a reader is told nothing about the case's steps)
+            ["managedByOthers"] = about && (manage || perms.Has(Perm.ShareItems) || perms.Has(Perm.ManagePermissions)) ? StepSubject.ManagedByOthers : null,
             ["permissions"] = new JsonObject
             {
                 ["edit"] = canEdit,
                 ["delete"] = canDelete,
-                ["restore"] = !frozen && deleted && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct),
+                ["restore"] = !frozen && deleted && !about && await security.Can(who, form, current, recordId, Perm.DeleteItems, ct: ct),
                 ["comment"] = comment,
                 // reads (and, with comment, writes) internal comments: reads the record through its permissions
                 ["internalComments"] = staff,
                 // attaches files to the record (its «پیوست‌ها» tab): what a comment needs, or editing it (edit above)
                 ["attach"] = attach,
                 ["history"] = perms.Has(Perm.ViewVersions) || mine,
-                ["share"] = perms.Has(Perm.ShareItems) || perms.Has(Perm.ManagePermissions),
-                ["managePermissions"] = perms.Has(Perm.ManagePermissions),
+                ["share"] = !about && (perms.Has(Perm.ShareItems) || perms.Has(Perm.ManagePermissions)),
+                ["managePermissions"] = !about && perms.Has(Perm.ManagePermissions),
                 ["export"] = perms.Has(Perm.ExportData),
                 ["viewSensitive"] = canSensitive,
                 ["design"] = manage,
@@ -1236,8 +1314,9 @@ public sealed partial class RecordStore(
             """, new { commentId }, ct);
     }
 
-    /// <summary>Deletes a comment (its author, or ManageLists on the record) with the files it carries: they are no longer
-    /// listed nor served (removed by the deleter, kept for the audit).</summary>
+    /// <summary>Deletes a comment (its author, or ManageLists on the record — never the person an open step of the record's
+    /// case is about, while it is open) with the files it carries: they are no longer listed nor served (removed by the
+    /// deleter, kept for the audit).</summary>
     public async Task DeleteComment(UserContext who, FormRow form, Guid recordId, Guid commentId, CancellationToken ct = default)
     {
         var (row, _, _) = await Readable(who, form, recordId, ct: ct);
@@ -1249,6 +1328,8 @@ public sealed partial class RecordStore(
             throw ApiException.NotFound("نظر پیدا نشد.");
         var perms = await security.RecordPerms(who, form, row.SecurableId, ct);
         if (author != who.User?.Id && !perms.Has(Perm.ManageLists)) throw ApiException.Forbidden("فقط نویسندهٔ نظر می‌تواند آن را حذف کند.");
+        // someone else's comment on the record of a case an open step of which is about the person: its managers moderate it (StepSubject)
+        if (author != who.User?.Id && await security.AboutThem(who, row, ct)) throw StepSubject.Refusal();
         await db.Tx(async (c, tx) =>
         {
             await forms.RequireWritable(form, tx, ct);

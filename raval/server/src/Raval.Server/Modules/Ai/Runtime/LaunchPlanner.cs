@@ -152,8 +152,10 @@ public sealed record LaunchPlan(
 /// context = AiContext × slots capped by the model's trained context and by memory, --threads from AiThreads
 /// (fewer when the model runs fully on the GPU), --cont-batching, mmap (default), bind 127.0.0.1 with an API key;</item>
 /// <item>embeddings get --embedding and rerankers --reranking, with a batch that holds a whole input.</item>
-/// <item>--cache-ram bounds the prompts llama-server keeps in RAM by what the model leaves of its budget (an option of the
-/// model or the settings comes later on the command line and wins).</item>
+/// <item>--cache-ram bounds the prompts llama-server keeps in RAM by what the model leaves of its budget.</item>
+/// <item>an option the model's or the settings' arguments name (any of its spellings) is theirs: the planner leaves its own
+/// out — llama-server takes the last of a repeated option and warns that the repetition is deprecated (b12870) — and of
+/// theirs the last one goes; an administrator's --cache-ram counts in the estimate of RAM.</item>
 /// </list>
 /// </summary>
 public static class LaunchPlanner
@@ -163,6 +165,23 @@ public static class LaunchPlanner
     private const long MaxPromptCacheMb = 2048;
     /// <summary>Less than this holds no prompt worth keeping.</summary>
     private const long MinPromptCacheMb = 256;
+
+    /// <summary>The options the planner sets, each with every spelling llama-server reads it by (a switch with the one that
+    /// turns it off).</summary>
+    private static readonly string[][] PlannedOptions =
+    [
+        ["-m", "--model"], ["--host"], ["--port"], ["--api-key"], ["-a", "--alias"], ["-c", "--ctx-size"], ["-np", "--parallel"],
+        ["-t", "--threads"], ["-ngl", "--gpu-layers", "--n-gpu-layers"], ["-cb", "--cont-batching", "-nocb", "--no-cont-batching"],
+        ["-cram", "--cache-ram"], ["--metrics"], ["--embedding", "--embeddings"], ["--reranking", "--rerank"], ["-b", "--batch-size"],
+        ["-ub", "--ubatch-size"], ["--reasoning-budget"],
+    ];
+
+    /// <summary>Which of <see cref="PlannedOptions"/> an argument is (-1: none of them).</summary>
+    private static int Planned(string arg)
+    {
+        var name = LlamaServerArgs.NameOf(arg);
+        return Array.FindIndex(PlannedOptions, spellings => spellings.Contains(name, StringComparer.Ordinal));
+    }
 
     public static LaunchPlan Plan(PlanInput input)
     {
@@ -301,11 +320,36 @@ public static class LaunchPlanner
         else if (ctx < wanted && !embedLike)
             warnings.Add($"برای حافظهٔ آزاد، طول متن هر slot به {ctx} و تعداد slot به {parallel} کاهش یافت.");
 
+        // ---- the model's and the settings' own options (only tuning options: never another address, key, model or file, also
+        // when stored before they were checked): one the planner sets is theirs — the planner leaves its own out — and each of
+        // theirs goes once, however spelt, the last one (the settings' after the model's): llama-server used the last value of
+        // a repeated option and now warns that repeating it is deprecated
+        var (named, refused) = LlamaServerArgs.Options([.. m.Args ?? [], .. o.ExtraArgs ?? []]);
+        if (refused.Count > 0) warnings.Add($"آرگومان‌های نامجاز یا نادرست llama-server کنار گذاشته شد: {string.Join(" ", refused)}");
+        var extra = LlamaServerArgs.Once(named);
+        var theirs = extra.Select(x => Planned(x.Option)).Where(p => p >= 0).ToHashSet();
+        bool Theirs(string option) => theirs.Contains(Planned(option));
+
         // ---- prompts kept in RAM between requests (--cache-ram): left to itself llama-server keeps up to 8 GiB of them whatever the
         // machine has, outside every estimate made here. Half of what the model leaves of its budget, at most 2 GiB; none for
-        // embeddings and the reranker, whose inputs do not come back.
-        var promptsMb = embedLike ? 0 : Math.Clamp((ramBudget - ramMb) / 2, 0, MaxPromptCacheMb);
-        if (promptsMb < MinPromptCacheMb) promptsMb = 0;
+        // embeddings and the reranker, whose inputs do not come back. An administrator's bound is the one kept: counted when
+        // it is one, a warning when there is none (-1).
+        long promptsMb;
+        if (Theirs("--cache-ram"))
+        {
+            var bound = extra.Last(x => Planned(x.Option) == Planned("--cache-ram")).Value;
+            promptsMb = long.TryParse(bound, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var mb) ? mb : 0;
+            if (promptsMb < 0)
+            {
+                promptsMb = 0;
+                warnings.Add("آرگومان ‎--cache-ram -1‎ حافظهٔ پرامپت‌های نگه‌داشته را بی‌حد می‌کند: llama-server تا هر اندازه که بخواهد از حافظه برمی‌دارد و برآورد حافظهٔ این مدل آن را در بر نمی‌گیرد؛ بهتر است حدی به مگابایت بدهید.");
+            }
+        }
+        else
+        {
+            promptsMb = embedLike ? 0 : Math.Clamp((ramBudget - ramMb) / 2, 0, MaxPromptCacheMb);
+            if (promptsMb < MinPromptCacheMb) promptsMb = 0;
+        }
 
         // ---- threads
         var threads = Math.Max(1, o.Threads > 0 ? o.Threads : input.Profile.AiThreads);
@@ -314,31 +358,46 @@ public static class LaunchPlanner
 
         // ---- arguments
         var build = gpu ?? cpu!;
-        var args = new List<string>
+        var args = new List<string>();
+        void Add(string option, params string[] values)
         {
-            "-m", input.ModelPath,
-            "--host", "127.0.0.1",
-            "--port", input.Port.ToString(),
-            "--api-key", input.ApiKey,
-            "--alias", m.Name,
-            "-c", (ctx * parallel).ToString(),
-            "-np", parallel.ToString(),
-            "-t", threads.ToString(),
-            "-ngl", (full ? 999 : ngl).ToString(),
-            "--cont-batching",
-            "--cache-ram", promptsMb.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            "--metrics",
-        };
-        if (role == ModelRoles.Embed) args.AddRange(["--embedding", "-b", ctx.ToString(), "-ub", ctx.ToString()]);
-        if (role == ModelRoles.Rerank) args.AddRange(["--reranking", "-b", ctx.ToString(), "-ub", ctx.ToString()]);
+            if (Theirs(option)) return;
+            args.Add(option);
+            args.AddRange(values);
+        }
+        Add("-m", input.ModelPath);
+        Add("--host", "127.0.0.1");
+        Add("--port", input.Port.ToString());
+        Add("--api-key", input.ApiKey);
+        Add("--alias", m.Name);
+        Add("-c", (ctx * parallel).ToString());
+        Add("-np", parallel.ToString());
+        Add("-t", threads.ToString());
+        Add("-ngl", (full ? 999 : ngl).ToString());
+        Add("--cont-batching");
+        Add("--cache-ram", promptsMb.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Add("--metrics");
+        if (role == ModelRoles.Embed)
+        {
+            Add("--embedding");
+            Add("-b", ctx.ToString());
+            Add("-ub", ctx.ToString());
+        }
+        if (role == ModelRoles.Rerank)
+        {
+            Add("--reranking");
+            Add("-b", ctx.ToString());
+            Add("-ub", ctx.ToString());
+        }
         // chat answers come without "thinking": a reasoning model (Qwen3 of the laptop pack, R1 distills…) would otherwise
         // spend most of a CPU's time and of max_tokens on hidden reasoning before the first visible word. A model's own
-        // args (["--reasoning-budget", "-1"]) come later on the command line and turn it back on.
-        if (role is ModelRoles.Chat or ModelRoles.ChatLarge) args.AddRange(["--reasoning-budget", "0"]);
-        // only tuning options: never another address, key, model or file (also when stored before they were checked)
-        var (extraArgs, refused) = LlamaServerArgs.Split([.. m.Args ?? [], .. o.ExtraArgs ?? []]);
-        args.AddRange(extraArgs);
-        if (refused.Count > 0) warnings.Add($"آرگومان‌های نامجاز llama-server کنار گذاشته شد: {string.Join(" ", refused)}");
+        // args (["--reasoning-budget", "-1"]) turn it back on.
+        if (role is ModelRoles.Chat or ModelRoles.ChatLarge) Add("--reasoning-budget", "0");
+        foreach (var (option, value) in extra)
+        {
+            args.Add(option);
+            if (value is not null) args.Add(value);
+        }
 
         return new LaunchPlan(role, build.Backend, build.Executable, args, gpu is null ? 0 : ngl, full, threads, parallel, ctx, ctx * parallel,
             input.Port, ramMb + promptsMb, vramMb, warnings);

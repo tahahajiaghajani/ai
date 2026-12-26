@@ -288,7 +288,7 @@ P=$VERCEL_GIT_PREVIOUS_SHA; [ "$P" = "$VERCEL_GIT_COMMIT_SHA" ] && exit 1; [ -z 
 پروژه‌ای که ریشهٔ مخزن را می‌سازد (Task Flow) دستور مشابهی را (بی دو بخش نخست) در `vercel.json` ریشه دارد، با کنار گذاشتن پوشهٔ همهٔ پروژه‌های جدا، از جمله `itsm`. `':!itsm'` شکل کوتاه `':(exclude)itsm'` است؛ Vercel این دستور را به ۲۵۶ نویسه محدود می‌کند:
 
 ```bash
-git cat-file -e "${VERCEL_GIT_PREVIOUS_SHA:-HEAD^}^{commit}" 2>/dev/null && git diff --quiet "${VERCEL_GIT_PREVIOUS_SHA:-HEAD^}" HEAD -- . ':!siraf' ':!itsm' ':!pars-website' ':!celin-website' ':!portfolio' || exit 1
+git cat-file -e "${VERCEL_GIT_PREVIOUS_SHA:-HEAD^}^{commit}" 2>/dev/null && git diff --quiet "${VERCEL_GIT_PREVIOUS_SHA:-HEAD^}" HEAD -- . ':!siraf' ':!itsm' ':!pars-website' ':!celin-website' ':!portfolio' ':!sinanegar' ':!raval' || exit 1
 ```
 
 اگر قبلاً در داشبورد یکی از این پروژه‌ها دستوری گذاشته‌اید، آن را با همین دستور عوض یا پاک کنید: فقط برای شاخه‌هایی به کار می‌رود که این `vercel.json` را هنوز ندارند.

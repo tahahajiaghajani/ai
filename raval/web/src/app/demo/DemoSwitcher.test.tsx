@@ -1,5 +1,6 @@
 // «تغییر کاربر» in the header (docs/spec/DEMO.md §3): nothing while demo mode is off; on, the current person's avatar
-// opens a searchable list of the demo accounts grouped by workspace, and one click switches and starts the app over at "/".
+// opens the list of the demo accounts — each person once, in the server's order, with their workspaces' tags —, narrowed
+// by a search box and filter chips, and one click switches and starts the app over at "/".
 // Run: npx vitest run src/app/demo
 import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -27,6 +28,9 @@ const demo: DemoInfo = {
 /** Types into the search box inside act, so the list it filters is applied before the test looks. */
 const search = (text: string) => act(async () => typeInto(document.querySelector<HTMLInputElement>(".demo-switcher input")!, text));
 
+const chip = (text: string) => [...document.querySelectorAll<HTMLElement>(".demo-switcher .demo-workspace-chips [role=radio]")].find((c) => c.textContent === text)!;
+const names = () => rows().map((b) => b.querySelector(".demo-account-name")!.firstChild!.textContent);
+
 const opener = (root: ParentNode) => [...root.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("تغییر کاربر"));
 const rows = (name?: string) =>
   [...document.querySelectorAll<HTMLButtonElement>(".demo-switcher button.demo-account")].filter((b) => !name || b.textContent?.includes(name));
@@ -48,22 +52,34 @@ describe("switching between demo accounts", () => {
     await page.unmount();
   });
 
-  it("lists the accounts by workspace, finds them however written, and switches with one click", async () => {
+  it("lists each person once, finds them however written or by workspace, and switches with one click", async () => {
     const startOver = vi.spyOn(demoNavigation, "startOver").mockImplementation(() => {});
     const calls = fakeApi({ "GET /auth/demo": () => demo, "POST /auth/demo/switch": () => ({ status: "ok" }) });
     const page = await renderRoutes([{ path: "*", element: <DemoSwitcher /> }], "/");
     await waitFor(() => !!opener(page.div), "the button");
-    // the current person's avatar, in their colour
+    // the current person's avatar, as the app shows people everywhere (components/PersonAvatar): the brand's tint, not
+    // the demo account's colour, and the name in its tooltip
     const avatar = opener(page.div)!.querySelector<HTMLElement>(".ant-avatar")!;
     expect(avatar.textContent).toBe("رک");
-    expect(avatar.style.background).toContain("rgb(194, 37, 92)");
+    expect(avatar.classList).toContain("raval-person-avatar");
+    expect(avatar.style.background).not.toContain("rgb(194, 37, 92)");
+    await act(async () => {
+      avatar.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    });
+    await waitFor(() => !!document.querySelector(".ant-tooltip"), "the tooltip");
+    expect(document.querySelector(".ant-tooltip")!.textContent).toBe("رضا کریمی");
 
     await click(opener(page.div)!);
     await waitFor(() => rows().length > 0, "the list");
-    const groups = [...document.querySelectorAll<HTMLElement>(".demo-switcher [role=group]")];
-    expect(groups.map((g) => g.getAttribute("aria-label"))).toEqual(["اسناد", "مدیریت پروژه", "منابع انسانی"]);
-    expect(rows("زهرا موسوی")).toHaveLength(2);
+    // everyone once, in the server's order; no groups
+    expect(names()).toEqual(["رضا کریمی", "علی رئیسی", "زهرا موسوی"]);
+    // the only group is the chips', a radio group named «فضای کاری»
+    expect([...document.querySelectorAll(".demo-switcher [role=group], .demo-switcher [role=radiogroup]")].map((g) => `${g.getAttribute("role")}: ${g.getAttribute("aria-label")}`))
+      .toEqual(["radiogroup: فضای کاری"]);
+    expect(document.querySelector('.demo-switcher [role=radiogroup][aria-label="فضای کاری"].demo-workspace-chips')).not.toBeNull();
     expect(rows("علی رئیسی")[0].textContent).toContain("مسئول بایگانی · ادارهٔ اسناد");
+    // her workspaces in the chips' order
+    expect([...rows("زهرا موسوی")[0].querySelectorAll(".demo-workspace-tags .ant-tag")].map((t) => t.textContent)).toEqual(["اسناد", "مدیریت پروژه"]);
     // the current person is marked and cannot be chosen
     expect(rows("رضا کریمی")[0].textContent).toContain("شما");
     expect(rows("رضا کریمی")[0].disabled).toBe(true);
@@ -76,7 +92,27 @@ describe("switching between demo accounts", () => {
     await waitFor(() => rows().length === 0, "no one");
     expect(document.querySelector(".demo-switcher")!.textContent).toContain("کسی پیدا نشد.");
     await search("پروژه");
-    await waitFor(() => rows().length === 2, "the project people");
+    await waitFor(() => rows().length === 1, "the project people");
+    expect(names()).toEqual(["زهرا موسوی"]);
+
+    // the chips beside the search: a workspace narrows the list, and the search still applies within it
+    await search("");
+    await waitFor(() => rows().length === 3, "everyone again");
+    expect([...document.querySelectorAll(".demo-switcher .demo-workspace-chips [role=radio]")].map((c) => c.textContent))
+      .toEqual(["همه", "منابع انسانی", "اسناد", "مدیریت پروژه"]);
+    await click(chip("اسناد"));
+    expect(names()).toEqual(["علی رئیسی", "زهرا موسوی"]);
+    // chosen again, it stays chosen
+    await click(chip("اسناد"));
+    expect(chip("اسناد").getAttribute("aria-checked")).toBe("true");
+    expect(names()).toEqual(["علی رئیسی", "زهرا موسوی"]);
+    await search("زهرا");
+    await waitFor(() => rows().length === 1, "the search within the workspace");
+    await search("رضا");
+    await waitFor(() => rows().length === 0, "no one of that workspace");
+    await search("");
+    await click(chip("همه"));
+    await waitFor(() => rows().length === 3, "everyone");
 
     await click(rows("زهرا موسوی")[0]);
     await waitFor(() => startOver.mock.calls.length === 1, "the new start");

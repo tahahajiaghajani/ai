@@ -120,7 +120,8 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   "fill from document" (upload a PDF/DOCX/image text → LLM extracts values for the form's fields; sensitive
   fields excluded), "suggest values" from history (most frequent values, no LLM). All AI features degrade.
 - **Records (lists):** create/read/update/delete with optimistic concurrency (`version`), numbering
-  (`core.counters`, row-locked), history (`forms.record_history`, per-field from/to), comments, files
+  (`core.counters`, one transaction at a time per form; a record takes its number when first submitted, a draft none; a
+  number no other record of the form has — the form's counter goes on past the numbers its cases took), history (`forms.record_history`, per-field from/to), comments, files
   (`forms.record_files` + an `IBlobAccess`), item-level unique permissions (securable per record, PermissionsPanel),
   row-level security from `AccessService.Rows` + item-level setting, sensitive-field masking without the
   `ViewSensitive` permission, server validation identical to `validateForm` plus validators of Iranian types,
@@ -224,7 +225,9 @@ Implements `IFormRecords` (`Core/Forms/FormContracts.cs`) and registers it as a 
   `/api/forms/{id}/print-templates` (CRUD, `POST …/preview`), and `GET /api/verify/{token}` without sign-in.
 - **Web:** workspace tab «فرم‌ها و فهرست‌ها», designer page (tab «قالب‌های چاپ»), form fill page (`/forms/:key/new`),
   records list page with views, record page (data, history, comments, permissions, «چاپ» with the templates and
-  «چاپ‌های پیشین»), nav item «فرم‌های من» (work), and `/verify/:token` outside the sign-in and the shell (a module's
+  «چاپ‌های پیشین»), nav item «فرم‌های من» (work; `GET /api/forms/mine` lists the forms everyone fills on their page
+  first — an assignment in force lets everyone add records and `itemLevel.edit` is not `none` —, then by title: the
+  home page's widget shows the first six), and `/verify/:token` outside the sign-in and the shell (a module's
   `publicRoutes`).
 
 ## 2. Process engine & Kartable — owner: process
@@ -379,7 +382,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   either, else 503 `risk_unavailable` without the analytics module). The first time a held task turns high-risk
   (its due time still ahead) a job every 15 minutes (`analytics.sla-risk.alerts`, lane `reports`) tells its holder
   and the holder's manager (`task.sla_risk`, once per task: `bpm.task_risk_alerts`); the manager only when they
-  may read the case. A task waiting in a queue is told to whoever takes it, if it is still at high risk then.
+  may read the case, and never a person the step is about (`bpm.tasks.subjects`: the manager above them is told
+  instead). A task waiting in a queue is told to whoever takes it, if it is still at high risk then.
 - **Incidents across cases («خطاها»):** `GET /api/incidents` lists the incidents of the cases a person monitors
   (`MonitorInstances` on the process with its row filters, or on a case with unique permissions), filtered by process,
   step (of the chosen process), kind, age (`olderThanHours`), status (open, resolved, all) and a search over the case's
@@ -388,7 +392,9 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   `/api/incidents/cancel` (a reason required; each case cancelled once, and only for an incident still unresolved, checked
   in the cancel's transaction: a stale selection never cancels a case that went on) take up to 100 selected incidents, each through
   the engine call of the case page (`ManageInstances` on its case), with a result per incident; `process.incidents_bulk`
-  audits the whole. `incidents=true` on `/api/instances` keeps the cases with an unresolved incident. A raised incident
+  audits the whole. `incidents=true` on `/api/instances` keeps the cases with an unresolved incident. A case that ends
+  (completed, failed or cancelled) keeps none: nothing of it runs again, so its incidents are resolved with its end; one a
+  closed case kept from before is only marked resolved by a retry (a cancel of a closed case is refused). A raised incident
   queues its process's notice (`bpm.incident-notice`, lane `engine`, one per process; `bpm.incident-notice-sweep` every
   half hour queues what that missed): the people granted `MonitorInstances` on the process hear of the new incidents of
   the cases they monitor (`process.incident`) — every monitor is weighed (up to 1000) before the notice is limited to 50
@@ -402,7 +408,47 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   pick queue | leastLoaded}; `initiatorRole` is the older spelling with the unit from the initiator) — «رئیس
   شعبهٔ آغازگر» and «رئیس شعبه‌ای که در فرم انتخاب شده», the **head of a unit** (`unitManager` with the same
   unit sources; {unitId} alone is a fixed unit, no climbing when the unit has no manager), direct manager of the
-  initiator / of the previous performer, manager chain up N levels, expression or variable naming **people,
+  initiator / of the previous performer / of a person a variable names (`personManager` {variable}: a picker's
+  value, an id or a username, whatever the person's status), manager chain up N levels. **Not to the person the
+  step is about:** a manager rule (`unitManager`, `initiatorManager`, `personManager`, `previousAssigneeManager`,
+  `managerChain`) with `skipSubject` (designer: «اگر مدیر، خودِ همین شخص بود، به مدیر بالاتر برسد») that finds the
+  person the step is about — whom the person variable `subjectVariable` names (a picker lists the person fields of
+  the process's forms), else the initiator — goes on to the manager above them: for a unit's head the head of the
+  nearest unit above that is someone else (units without a head passed), for a person's manager that person's
+  manager, climbing while it is still the same person, with the note «مدیرِ یافته‌شده خودِ شخصی بود …» on the task;
+  nobody left is an assignment incident naming the person, an empty variable names nobody (the rule's own manager).
+  Neither the maker-checker's move nor an out-of-office delegation hands such a step to that person (the move
+  climbs past them, the delegation is not followed — nor a chain of them through that person: the last person before
+  them keeps it). The task keeps whom it is about (`bpm.tasks.subjects`, also when the case goes back to the step:
+  the person who did it there gets it unless it is now about them, then the rule finds whom), and nothing later
+  reaches them: they do not see it in their kartable, queue counts or notices, claim it or act on it — not as the
+  holder's out-of-office deputy, nor through a queue it is sent to — and nobody acts on it for them; a forward, a
+  delegation of the task or a reassignment to them is refused (`step_subject`), an escalation is neither handed to
+  them nor told to them and follows no delegation to, through or from them: the default level (the manager of the
+  holder, or of the initiator while the step waits in a queue) passes that person over for the manager above them,
+  climbing while it is still one of them (as `skipSubject` does), and the case history says so («این مرحله دربارهٔ «…»
+  است؛ تشدید به مدیر بالاتر از او رسید.»); with nobody above them it reaches nobody, says why, and the case gets an
+  `assignment` incident at the step (one while it is unresolved; a retry marks it resolved, and it is over once the step
+  is — done, returned or cancelled — and goes with the step when the case moves to another version) that the process's monitors
+  hear of; a level whose own rule names that person reaches nobody either, never their deputy (it records why). Nor do they manage a case while a step about them is open in it (or in a case of its call
+  tree): holding ManageInstances on it (a team's full control) they forward, copy or reassign none of its steps, nor
+  cancel, suspend, resume, retry, migrate it or change its variables, nor deliver it a message (refused when their case
+  was all that waited for it, and nothing starts in its place) or a signal (it passes their case over; refused when their
+  case was all it would reach); holding ManagePermissions or «share» they change no permissions of the case or of its
+  record — no grant or share, none taken back, inheritance neither broken nor restored, no classification (Core's
+  `IAclChangeRule`, which the process module's `CaseAclRule` fills: an access request they approve too); holding
+  ManageLists they change the case's record outside its steps no more — no edit, board move or bulk change, new
+  owner, delete or restore, no one else's comment taken off it, no link added or taken away — from neither of its ends:
+  a link sent through another record they edit is refused alike (the forms module asks
+  `ICaseSteps.AboutThem`, answered — as every such question — from the person's own open steps through the index of the
+  open steps' subjects, `tasks_subjects_idx`, never from every open step), and no
+  rule of theirs does it for them (its field, status and owner changes fail, run as them or as the system). Each is
+  refused with `step_subject`
+  («مرحلهٔ بازی از این پرونده دربارهٔ خودِ شماست…», `StepSubject` in Core); the task, case and record pages and the
+  permissions panel offer none of it and say why (`managedByOthers`, `rights.subject`), and «خطاها» marks the case's
+  incidents `subject` and does not offer them. Its other managers do all of it, and once the step is done they manage
+  the case again. A CC to them is not refused: it shows the step, never acts on it. The linter refuses the option on
+  other rules and a variable name that is none. Expression or variable naming **people,
   groups, units or roles** (an id, a username, `group:نام`, `unit:کد`, `role:کد` or `role:کد@کد-واحد`, a picker's
   {type, id}, or a list of them), lane default, round-robin, least-loaded, **skill** ({skills: [{skillId,
   minLevel 1–5}], optional pool of principals, pick leastLoaded | queue}; skills in `iam.skills`/`iam.user_skills`,
@@ -431,7 +477,7 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   (kind `sla`, `expression` or `decision`) and refuses a person's start of the case (422 `sla`); an event's start
   (a timer, a signal, a message a process threw — `StartInput.Unattended`) has nobody to refuse, so the case starts on
   the fixed `duration` (no deadline without one) with an incident of the case itself (kind `sla`, no token; retrying
-  it closes it) — a timer's cycle goes on and the message is not lost. The linter and saving the process settings
+  it closes it, and so does the case's end) — a timer's cycle goes on and the message is not lost. The linter and saving the process settings
   check the sources. **Escalation levels** (`escalations[]`; the older single `escalation` is
   still read): {label, on goal | deadline | pastDeadline (`after` past the deadline, then every `repeat`, `times`
   in all, 1–100) | start (`after` from the task's start; a row without `on` is start when it has `after`, else
@@ -445,7 +491,16 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   shown with its label in the case's history; `escalation_level` keeps the highest level reached. «در انتظار
   اطلاعات» parks the task's jobs and the answer moves the goal, the deadline, the reminders and the levels by the
   paused time; a suspended case's jobs are parked too and what came due fires when it is resumed.
-- **Numbering:** case numbers with Jalali year (`core.counters`).
+- **Numbering:** case numbers with Jalali year (`core.counters`). The case's record takes its case's number when the
+  case creates it (its start form, or the first save of its case form at a step), so one number names both wherever
+  the record is listed, shown, searched or printed; a case being started whose number a record of the form already has
+  (two processes on one form, or numbering in the form's own pattern — a form used on its own for a while may be
+  thousands ahead) moves its counter past the highest number the form has in its pattern and takes the next, which no
+  record has, its record with it; one already started leaves its record the form's own number. Records saved outside a
+  process keep the form's own sequence, past the numbers its cases took. That highest number is read, under the form's
+  lock, from an index of the numbers' heads and trailing sequences (`forms.number_head`/`forms.number_seq`, one entry),
+  not from every record of the form — except after a head that ends in a digit (a prefix such as «R2» without yearly
+  numbering), which the index does not hold as a head: those numbers are read from the form's records, as before.
 - **AI:** generate a process from a Persian description (LLM → simplified JSON model → validated → BPMN XML
   with DI auto-layout, never auto-published), suggest the next assignee, summarise a case's history for the
   task page (only the case data the requester may read, never a sensitive field). A case's data is read through the
@@ -459,7 +514,17 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   (`/api/tasks/{id}/paraf|sign|recall`, `/api/tasks/bulk`), the case file (`/api/instances/{id}/print`),
   the incidents across cases with bulk retry and cancel (`/api/incidents`), decisions CRUD + test. The case page gives monitors the variables as the
   case's forms let them read them (hidden fields left out, sensitive ones masked: `maskedVariables`), and a manager
-  sets or removes only variables they read.
+  sets or removes only variables they read. The files in the fields of a case's records (grid cells too) are served
+  (`Api/CaseFileAccess.cs`) to whom a page of the case shows them in their field, as that page's own code reads it:
+  any task page of it to whoever may see the case (`ProcessQueries.InstanceRights`; `ProcessEngine.ReadTask` without
+  their draft: the step's hidden fields left out, the form's hidden fields too, sensitive values masked without
+  `ViewSensitive`) — so whoever did a step keeps the files it showed them —, the start form's states to its initiator
+  (`ProcessEngine.ReadStart`), the variables to its monitors (`ProcessEngine.ReadCase`); none of a record in the
+  recycle bin, or of a form there, nor through a page of another form than the record's. It never widens the form's own
+  rule (`FormBlobAccess`: readers of the record). A step reads and saves the case record («رکورد پرونده») only when its
+  form is the case record's (`ProcessEngine.RecordOf`, also for the case data's rules, `CaseData.RulesOf`): a step of
+  another form — made before the case had a record (parallel steps of different forms: the first to save one fixes the
+  case's form) or given «رکورد پرونده» by the designer — keeps a record of its own, as in mode «رکورد جدا».
 - **Web:** workspace tab «فرایندها», designer (bpmn-js + properties), simple designer, start page, kartable
   (nav «کارتابل», group work, with counts, bulk actions on selected tasks, recall from the follow-up folder, the risk
   tag, «فقط پرریسک» and the sort «بیشترین ریسک مهلت»), task page (with «ریسک مهلت»), instance page (BPMN viewer with active/completed node highlight, timeline), the printable case file
@@ -485,7 +550,17 @@ Implements `IAiGateway` (register with `services.AddSingleton<IAiGateway, …>()
   `--parallel` slots = `HardwareProfile.AiSlots`, context = `AiContext × slots`, `--cont-batching`, mmap,
   bind 127.0.0.1 + random API key, health checks, restart with backoff, **idle unload** under memory pressure
   and lazy load on demand ("در حال بارگذاری مدل" state), Windows Job Object so children die with the service,
-  logs to `<data>\logs\llama-*.log`. Separate processes for chat, embeddings and reranker.
+  logs to `<data>\logs\llama-*.log`. Separate processes for chat, embeddings and reranker. A model's own args and the
+  settings' `extraArgs` (allow-listed, `LlamaServerArgs`) go after the planner's: an option they name, however spelt
+  (short or long name, a switch or its «no-» form), replaces the planner's, and each option goes once — the last given,
+  the settings' after the model's (`LlamaServerArgs.Once`); tensor overrides (`-ot`) and `--chat-template-kwargs`, which
+  llama-server adds up, go once with all of their values. The allow-list is the bundled build's (`packaging/deps.json`,
+  checked against its `--help`): an option it no longer knows would stop every role at start, so it is refused on save
+  and dropped at launch with a warning (`--mlock`, `--no-mmap` — its `-lm`/`--load-mode` now —, `--defrag-thold`,
+  `--attention`); flash attention (`-fa`) is saved only with its value (on, off, auto), and one stored without goes as
+  `-fa on`. The load mode (`-lm`) is one of the build's — auto, none, mmap, mlock, mmap+mlock or dio, one in capitals
+  passed in lower case — and an option that takes a value never goes without one (llama-server would take the next
+  argument as its value, or stop): either is refused on save with what it may be and dropped at launch with a warning.
 - **Scheduler (the heart):** priority classes Interactive > Standard > Background > Bulk (`AiPriority`) with
   aging; weighted fair share between people inside a class (deficit round-robin); at least one slot reserved
   for Interactive; per-user concurrency (default 2) and daily token quota; queue limit with `AiBusyException`
@@ -727,7 +802,27 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   the second unit's are lines on the second; a third unit has no axis until one is freed. «سری‌ها» sets each
   measure's mark (bars or a line), axis or hiding — kept in the saved visual as `visual.series` (per measure column:
   `type` bar|line, `axis` right|left, `hidden`); a measure asked onto an axis another unit holds is drawn on the free
-  one, and the tooltip gives every value in its own format. Other charts show one unit at a time. A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
+  one, and the tooltip gives every value in its own format. Other charts show one unit at a time. **Colours**
+  (`visual.colors` per measure column, `visual.categoryColors` per value of a grouping; set in «رنگ سری‌ها» by whoever
+  may change the report — a row for each series, bar, part, stage, block, polygon, bubble or node the chart draws now,
+  with the palette's tokens and «پیش‌فرض») are tokens, never a typed colour: the chart palette's eight hues in their
+  order (`blue`, `orange`, `teal`, `yellow`, `pink`, `green`, `violet`, `red`: the slots of series without one) and
+  `success`, `warning`, `error` (the goals' status colours), `info` (a calm blue) and `neutral` (a grey darker than
+  «سایر»'s), each with a step for a light surface and one for a dark one (`ChartPalette` ↔ web `charts/colors.ts`, both
+  reading `tests/Reports/chart-colors.json`, which names the text that reads inside each too). A value is named by its
+  raw value, never its label: text as it is, a number as JavaScript writes it, yes or no as `true`/`false`, none as the
+  empty text (`ChartColors.Key` ↔ `valueKey`). A measure's colour paints its series (bars, line, legend); a value's paints
+  a second grouping's series, a pie's or donut's part, a funnel's stage (its text white or the ink, whichever reads on
+  it), a treemap's block, a radar's polygon, a bubble and a sankey node, and the bars of a result of one measure drawn
+  alone (no previous period beside them) each take their category's. «سایر» and the previous period stay grey;
+  heatmaps, calendars, the map, gauges, tiles, tables and infographics keep their scales. The server refuses a word that
+  is no token, more than 100 values or a value longer than 200 characters (422 «رنگ سری‌های گزارش درست نیست.», each
+  error at `visual.colors.m0`, `visual.categoryColors.<value>`). A value's colour names the value, so it goes only with
+  a run, and only for the values that run's result shows its viewer (`Visuals.ForResult`: none of rows a filter keeps
+  from them, of a masked field or of data they cannot read); a report's or a dashboard's description has none (and a
+  dashboard's leaves out the reports whose data its viewer cannot read). An editor saves the colours they were shown —
+  one taken back to its default as `null` — and the server keeps those of the values they were not
+  (`Visuals.KeepUnseenValueColors`). A **funnel** draws a single grouping's stages in their order, never by size — the result's `stages`:
   a select's options, process steps (`FieldDef.StageSql`) by where in their cases they come — with the conversion
   from the first and the previous stage; it takes 2–10 stages of an uncut result. **Goals** (a saved report's
   `visual.goals`, per measure column `m0`…, set in «هدف» by whoever may change the report): a target (green when
@@ -737,7 +832,7 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   show «نسبت به هدف», gauges draw the red/amber/green track and a mark at the target, table cells their colours.
   The server keeps only what it knows of a visual (`Visuals.Clean`) and refuses a goal that contradicts itself
   (422; the same checks in `charts/goals.ts`). A visual is of its spec's measures: when they change, its goals,
-  series and chosen measure follow their measure (its aggregation of its field, the n-th of equal ones the n-th) to
+  series, colours and chosen measure follow their measure (its aggregation of its field, the n-th of equal ones the n-th) to
   its new column and go with a measure removed — the saved one when a spec is saved without a visual
   (`Visuals.Realign`), the one being edited when the report page previews an edited spec (`visual.ts`); a visual
   saved with a spec is that spec's. A **pivot** takes 2–3 groupings and any measures: the last
@@ -809,7 +904,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   are told that the condition holds, without numbers or rows, in the body and the data alike (`AlertRule.Plain`,
   `data.numbers: false`), and the alert's status names how many — at most once per
   cooldown (`rpt.alert_states`, one upsert per recipient, so concurrent checks tell once; a changed condition starts
-  again). Whoever opens a report may set one for themself; recipients other than oneself (users, groups, units)
+  again). A check tells a recipient only while the alert is the one it read (on, and its `updated_at` the same, read
+  `for share` with the claim): one edited, changed with its report, turned off or deleted while it ran stops and keeps
+  nothing — its next check tells. Whoever opens a report may set one for themself; recipients other than oneself (users, groups, units)
   need «مدیریت گزارش», as schedules do; an alert is changed by its creator or the report's managers, and the others
   do not see it. A change that names no recipients (`recipients` left out; an empty list is oneself) keeps whom the
   alert goes to, so a reader's edit keeps the people a manager added to their alert: whoever may not name others
@@ -843,8 +940,9 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   title, period, unit and date (`.rpt-print-title`).
   A **PDF** («PDF» beside «چاپ» and «اکسل») is drawn by the server (`ReportPdf` on `Core/Pdf`: no browser, Office or
   library of others draws it; HarfBuzz shapes the Persian text, the bundled Vazirmatn is embedded, and the text reads
-  back — copied, searched, PdfPig — in its logical order): `POST /api/reports/pdf` (`{spec, title?}`, drawn as
-  `spec.chart`), `GET /api/reports/{id}/pdf?chart=` (the chart on screen, else the saved one) and
+  back — copied, searched, PdfPig — in its logical order): `POST /api/reports/pdf` (`{spec, title?, visual?}`, drawn
+  as `spec.chart`), `GET /api/reports/{id}/pdf?chart=` (the chart on screen, else the saved one), `POST
+  /api/reports/{id}/pdf` (`{chart?, visual?}`: in the colours of the visual on screen, saved or not) and
   `GET|POST /api/dashboards/{id}/pdf` (POST with the run's body: the period and unit the viewer chose; GET the saved
   ones), each by its Excel file's rule (403 «خروجی و چاپ», 404 for a report one may not open) and audited as it is
   (`report.exported` / `dashboard.exported` with `format: pdf`). It is what the reader may see — their rows, masks and
@@ -852,14 +950,22 @@ Server `Modules/Reports/**` and `Modules/Analytics/**`, web `web/src/modules/rep
   title, «دوره:» and «تهیه‌شده در» with the Tehran time in Jalali, and ends with «تهیه‌شده برای» the reader and «صفحهٔ n
   از N»; numbers read as on screen (the web's formats, Persian digits). A report is its chart as the web draws it —
   bar/column (grouped or stacked), horizontal bar, line, area, pie and donut (eight slices, the rest «سایر»), funnel,
-  KPI tiles, gauge (its share as a bar); any other chart (treemap, map, …) as its table alone —, its rows with «جمع کل»
+  KPI tiles, gauge (its share as a bar); any other chart (treemap, map, …) as its table alone —, in the colours its
+  visual gives (the saved one's, else those the browser sends, checked as a saved one's are; light steps on paper), its rows with «جمع کل»
   (the database's totals; at most 1,000 rows, with a note that the Excel file has all; a page turned sideways for more
   than seven columns — a chart then takes at most what that page holds under its heading, a horizontal bar chart of many
   groups with thinner bars) and its summary; a dashboard is its description, its widgets in order (a KPI widget as its
-  tiles) and its text blocks. A **scheduled delivery** sends an Excel file or a PDF of each recipient's own result
+  tiles) and its text blocks. A widget that does not run for its viewer is in its place under its own title, as the
+  dashboard's page shows it: when they may not read its report or its data (the run answers 403/404 for it, security
+  trimming) a quiet «دادهٔ این ابزارک برای شما در دسترس نیست» — in the muted colour on the page and in the PDF, no
+  error colour —, any other failure its error: a widget broken for everyone among them (410 `widget_broken`,
+  `ReportStore.WidgetData`), a warning on the page and in its PDFs — its report deleted, to whoever views the dashboard,
+  or its form deleted, unpublished or not built, to whoever may change the dashboard (to a reader that data stays as
+  quiet as data they may not read). A **scheduled delivery** sends an Excel file or a PDF of each recipient's own result
   (`format` xlsx|pdf on the schedule, xlsx by default; «فایل ارسالی»): the very file that recipient takes from the
   report or dashboard themselves (`ReportStore.DashboardSheets` makes both for a dashboard: its saved filters, its text
-  blocks and KPI tiles; a dashboard of text blocks alone is delivered too), and its audit names the format.
+  blocks and KPI tiles; a dashboard of text blocks alone is delivered too, one with nothing its recipient may read is
+  not), and its audit names the format.
 - **Analytics (real data, no LLM needed):** process mining from `bpm.activity_log` (directly-follows graph with
   frequency/performance, variants, rework/loops, handovers between people/units, bottlenecks, conformance against
   the model's flows); forecasting (Holt-Winters/ETS with intervals) of case and task volumes; **SLA-breach risk**
@@ -919,16 +1025,53 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   `data.attachments`) are attached as the `notify_delivery` policy allows (see «Scheduled delivery by email», §5).
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
   blobs mirror, retention from `BackupSettings`; its manifest and `core.backups.key_id` name the master key the dump's
-  stored secrets need, never the key), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
+  stored secrets need, never the key; a backup that would leave under 2 GB free on its folder's disk — the dump taken as
+  large as the newest one written, scaled by how much the tables' data has grown since (`core.dump_sizes`, migration
+  0510: every backup, export, `raval backup` and `raval export` records its dump beside the tables' data as it began;
+  before any — an install upgraded from a version without the measures — the newest good nightly or manual backup of the
+  last week as its row says, and without one a third of the tables' data and the tables of embeddings whole:
+  `BackupService.DumpEstimate`, whose sizes
+  lock each table as the dump does and so are read without the jobs' lock timeout, waiting as the dump would for a table a
+  VACUUM FULL or an ALTER TABLE holds) and the files the mirror lacks — writes nothing and fails with the reason, told as
+  `backup.failed`, naming a folder an earlier version kept in the settings as no longer used; so does a full export —
+  the dump twice, in the package and beside it while it is written, and every attachment the database names — told to
+  whoever asked for it; the room before a run being an estimate, the run also watches the disk while it writes
+  (`RoomWatch`: rounds as often as a gigabyte a second, or twice the speed the disk was seen to fill, could take the room
+  left; before each attachment the mirror copies and each entry of a package, which the page cache writes faster than
+  any round, the room it takes is asked of the disk — `Reserve` — and one that would not leave 2 GB is not begun; and a
+  check at each write's end) and
+  is stopped — pg_dump killed, the copy ended — failing with the reason and taking away what it wrote, before the room
+  falls under 2 GB (`raval export` and `raval backup` too, whose `--force` passes over the estimate and never over the
+  watch); the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
+  share is measured as itself, never as its path's root; on Linux named by its mount, whose name the system lists with
+  a space, a tab, a new line or a backslash escaped — read back), for the health page, the metrics and the alerts too; a run that
+  fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package —; once a
+  run's file is made and its row says so, what follows never fails it (`BackupService.Housekeep`: retention, which keeps
+  the last earlier good dump beside a backup's own however old, and of exports the newest only — the one before goes
+  with a new export once past its days: a package holds the whole database and every attachment, and two of them would
+  leave the next export no room —, and the sweep, which removes the partial files
+  the server writes — in the folder itself by the names it writes them under (`BackupService.Stray`: a dump's and an
+  export's `.partial` and an export's dump beside its package, never another program's or an administrator's `*.partial`
+  there), and in `blobs/**` — that a crash left a day ago or more, follows no link or
+  junction, passes over a folder it may not list and never enters another folder there, such as a `raval backup` or
+  upgrade folder; what goes wrong is logged)), the master key's escrow (`KeyEscrowService`, migration `0601`: the key
   encrypted with a passphrase — PBKDF2-HMAC-SHA512 600 000, AES-256-GCM, `MasterKeyEscrow` — taken and tested by a
   system administrator in the browser, never by an API token, the file downloaded and never stored, audited
   `system.key_exported` / `system.key_escrow_verified` / `system.key_escrow_refused`, security officers told
   `system.key_exported`; health check `key_escrow` warns until the key in use has one), retention cleanup job
   (`RetentionSettings`), audit verify weekly, health checks endpoint for the admin page (db, disk, queue, AI, backup
-  age, key escrow, certificate expiry),
+  age, key escrow, certificate expiry, email and SMS whose deliveries fail),
   health alerts (`HealthAlertService`: every server every minute, disk / stuck queue / jobs out of attempts / lasting
-  memory pressure / AI down / certificate expiry, throttled per key in `core.health_alerts`, notification kind
-  `system.alert`), the queue's dead-letter view (`DeadLetterService`: failed and dead jobs grouped by kind and error
+  memory pressure / AI down / certificate expiry / email or SMS failing for 15 minutes with none going — a delivery
+  that fails for good, such as a host `OutboundGuard` refuses, ends its job without a retry, so `DeliveryHealth` tells
+  it with the newest error and the outbound.allowLocal entries a refused host needs, counted up to a cap; resolved by a
+  delivery that goes, «ارسال اعلان آزمایشی» (`TestKind`: every channel that is on, whatever the templates and
+  preferences say, past the quiet hours; the answer says which channel cannot reach the presser) or a direct test send
+  that goes, and started again by a save that changes one of the channel's own settings in either notification
+  settings section (`DeliveryHealth.SettingsOf`, read from `core.settings_history`: a save that changes nothing, only
+  the other channel, the email footer or the quiet hours resolves nothing) —, throttled per key in
+  `core.health_alerts`, notification kind `system.alert`; `raval setup` warns of the hosts the settings name that the
+  guard refuses, with those entries, `OutboundHosts`), the queue's dead-letter view (`DeadLetterService`: failed and dead jobs grouped by kind and error
   signature, audited bulk retry and discard, job data with secrets masked), metrics
   in Prometheus text (`/api/admin/metrics`), anonymous probes `/api/health` (database round trip) and
   `/api/health/ready`, backpressure (`Backlog`: work a person asks for is refused with 429 `queue_full` past the
@@ -954,13 +1097,22 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   `RavalDB` (`raval.exe db-service`: PostgreSQL in a job object that ends all of it with the service, leftovers of
   the installation ended before each start, an error exit code when PostgreSQL ends so Windows' recovery actions
   restart it; virtual account `NT SERVICE\RavalDB`, ACLs on the data dir), database + app role
-  + extensions (`vector`, `pg_trgm`, `citext`, `pgcrypto`), migrations, TLS (bank PFX or a generated
+  + extensions (`vector`, `pg_trgm`, `citext`, `pgcrypto`), migrations (an upgrade's after a safety dump into the
+  backups folder's `pre-upgrade-<time>`, under the backups' room rule — refused when the estimate leaves under 2 GB,
+  watched while written, its folder taken away when it fails, its size recorded once migrated; `--no-backup` skips it),
+  TLS (bank PFX or a generated
   self-signed certificate for the host name), app service `Raval` (`sc.exe`, virtual account, delayed auto
   start, recovery restart, depends on RavalDB), firewall rule, `setup-url.txt` with the first-run link, model
   files found next to the installer copied to `<data>\models`. `raval uninstall [--purge]`, `raval status`,
-  `raval backup [--out]` (raval.json copied without its secrets: no backup holds the master key), `raval restore
-  <file>` (stops the service; keeps the server's key for a backup of it, adopts the escrowed key of `--key-file` on
-  other hardware, refuses before replacing anything otherwise unless `--keep-key`), `raval key status|export|verify`
+  `raval backup [--out] [--no-blobs] [--force]` (raval.json copied without its secrets: no backup holds the master key;
+  like `raval export`, it writes nothing the estimate says would leave under 2 GB free on its folder's disk unless
+  `--force`, and forced or not it watches the disk while it writes — pg_dump killed, a file not copied — and takes its
+  folder away once stopped; `--force --no-blobs`, the dump alone, records the dump's size when the estimate refused the
+  nightly backup), `raval restore
+  <file>` (stops the service; a backup or a package restored as a package uploaded on the Operations page is, into
+  `<db>__restore` as the application's account and swapped, `docs/spec/DEMO.md` §2.3; keeps the server's key for a
+  backup of it, adopts the escrowed key of `--key-file` on other hardware, refuses before replacing anything otherwise
+  unless `--keep-key`), `raval key status|export|verify`
   (the master key's escrow), `raval models list|import`.
   Linux/macOS: the same verbs print what they would do or support a `--dev` mode where it makes sense.
 - `packaging/deps.json`: pinned URLs + SHA-256 of PostgreSQL 17 Windows binaries (EDB zip), pgvector tag +

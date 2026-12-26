@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using Raval.Core.Http;
 using Raval.Core.Pdf;
 using Raval.Core.Persian;
 using Raval.Core.Storage;
@@ -17,23 +18,28 @@ public sealed record ReportPdfHeader(string Title, PdfBrand Brand, string? Gener
 /// Reports and dashboards as PDF files, made on the server (Core/Pdf: no browser, no Office). Every page is headed with the
 /// title, the organisation (and its logo), the period and the Jalali date and numbered «صفحهٔ ۱ از ۳»; each report shows
 /// its chart as the web draws it — KPI tiles (a gauge's share as a bar), bars, horizontal bars, stacked bars, lines, areas,
-/// pies, donuts and funnels in the web's colours and right-to-left axes (a chart the file does not draw shows its table
-/// alone) —, then its rows as its Excel sheet lists them (the previous period and the change when compared, «جمع کل» from
-/// the database's totals), its notes and its summary. Values read as on the screen (the web's <c>fmt</c>), dates in
-/// Jalali, digits Persian; the numbers are the result's, never computed here (a chart folds groups beyond its eighth into
-/// «سایر» as the web's does).
+/// pies, donuts and funnels in the web's colours, or those its visual gives a measure or a value (<see cref="ChartColors"/>),
+/// and right-to-left axes (a chart the file does not draw shows its table alone) —, then its rows as its Excel sheet lists
+/// them (the previous period and the change when compared, «جمع کل» from the database's totals), its notes and its summary.
+/// Values read as on the screen (the web's <c>fmt</c>), dates in Jalali, digits Persian; the numbers are the result's, never
+/// computed here (a chart folds groups beyond its eighth into «سایر» as the web's does).
 /// </summary>
 public static class ReportPdf
 {
     public const string ContentType = "application/pdf";
     /// <summary>The "chart" of a dashboard's text block among its sheets (<see cref="TextSheet"/>).</summary>
     public const string TextChart = "text";
+    /// <summary>The "charts" of a dashboard's widget that did not run for its viewer (<see cref="NotRunSheet"/>): one whose
+    /// report or data they may not read, and one that failed.</summary>
+    public const string UnavailableChart = "unavailable", FailedChart = "failed";
+    /// <summary>What a widget whose report or data the viewer may not read says, in a dashboard's PDF as on its page (web
+    /// modules/reports/Dashboards.tsx): no error of the dashboard, so said quietly.</summary>
+    public const string Unavailable = "دادهٔ این ابزارک برای شما در دسترس نیست";
     /// <summary>The most rows one table of a file lists; a note names the rest (its Excel file holds them all).</summary>
     public const int MaxTableRows = 1000;
 
-    // the web's colours (charts/options.ts)
-    private static readonly PdfColor[] Palette =
-        [.. new[] { "#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647" }.Select(PdfColor.Hex)];
+    // the web's colours (charts/options.ts): the palette's hues on paper, in their order
+    private static readonly PdfColor[] Palette = [.. ChartPalette.Tokens.Take(ChartPalette.Hues).Select(t => PdfColor.Hex(t.Light))];
     private static readonly PdfColor[] Stages =
         [.. new[] { "#0e3d7e", "#0f4a96", "#1757ac", "#1b64be", "#2370cd", "#257de0", "#338ced", "#519ced", "#6aabf1", "#84b9f3" }.Select(PdfColor.Hex)];
     private static readonly PdfColor Ink = PdfColor.Hex("#1f2937"), Ink2 = PdfColor.Hex("#6b7280"), Grid = PdfColor.Hex("#e9ecf1"),
@@ -51,6 +57,17 @@ public static class ReportPdf
     /// <summary>A dashboard's text block, in its place among the report sheets.</summary>
     public static ExportSheet TextSheet(string? title, string text) => new(title ?? "", new QueryResult(), null, text, TextChart);
 
+    /// <summary>A dashboard's widget that did not run for its viewer, in its place under its own title on the dashboard (never its
+    /// report's, which they may not read): as its page shows it, <see cref="Unavailable"/> when they may not read its report or
+    /// its data (the run answers 403 or 404: security trimming), else its error — a widget broken for everyone (410
+    /// <see cref="ReportStore.WidgetBroken"/>: its report deleted) among them.</summary>
+    public static ExportSheet NotRunSheet(string? title, ApiException error) => error.Status is 403 or 404
+        ? new(title ?? "", new QueryResult(), null, Unavailable, UnavailableChart)
+        : new(title ?? "", new QueryResult(), null, error.Message, FailedChart);
+
+    /// <summary>Whether a sheet is a report's result (not a text block nor a widget that did not run).</summary>
+    public static bool IsResult(ExportSheet sheet) => sheet.Chart is not (TextChart or UnavailableChart or FailedChart);
+
     public static string FileName(string title) => BlobStore.SafeName($"{title} {Jalali.Format(DateTime.UtcNow).Replace('/', '-')}.pdf");
 
     public static byte[] Document(ReportPdfHeader header, IReadOnlyList<ExportSheet> sheets)
@@ -59,7 +76,7 @@ public static class ReportPdf
         var made = Jalali.Format(header.GeneratedAt, withTime: true, persianDigits: true);
         var period = header.Period ?? CommonPeriod(sheets);
         // a table of many columns reads on a page turned sideways
-        var wide = sheets.Any(s => s.Chart != TextChart && Headers(s.Result).Count > 7 && !TilesOnly(s.Result, Drawn(s)));
+        var wide = sheets.Any(s => IsResult(s) && Headers(s.Result).Count > 7 && !TilesOnly(s.Result, Drawn(s)));
         var flow = new PdfFlow(doc, Margin, f => Head(f, header, period, made), bottomMargin: 44, landscape: wide);
         if (!string.IsNullOrWhiteSpace(header.Subtitle))
         {
@@ -73,6 +90,7 @@ public static class ReportPdf
         {
             if (i > 0) flow.Space(18);
             if (sheets[i].Chart == TextChart) TextBlock(flow, sheets[i]);
+            else if (!IsResult(sheets[i])) NotRun(flow, sheets[i]);
             else Sheet(flow, sheets[i], titled);
         }
         flow.Footers((page, n, count) => Foot(page, n, count, header));
@@ -82,7 +100,7 @@ public static class ReportPdf
     /// <summary>The period every report of the file is of, when they share one.</summary>
     private static string? CommonPeriod(IReadOnlyList<ExportSheet> sheets)
     {
-        var labels = sheets.Where(s => s.Chart != TextChart).Select(s => s.Result.Period?.Label).Distinct().ToList();
+        var labels = sheets.Where(IsResult).Select(s => s.Result.Period?.Label).Distinct().ToList();
         return labels is [{ } one] ? one : null;
     }
 
@@ -145,6 +163,14 @@ public static class ReportPdf
         foreach (var para in (sheet.Narrative ?? "").Split('\n')) flow.Paragraph(para.TrimEnd('\r'), Regular, 10, Ink);
     }
 
+    /// <summary>A widget that did not run: its title and one line — in the muted ink when its viewer may not read it (no error
+    /// colour: nothing is wrong with the dashboard), in the warning colour when it failed.</summary>
+    private static void NotRun(PdfFlow flow, ExportSheet sheet)
+    {
+        if (!string.IsNullOrWhiteSpace(sheet.Title)) Heading(flow, sheet.Title, PdfFlow.LineHeight(Regular, 10));
+        flow.Paragraph(sheet.Narrative ?? "", Regular, 10, sheet.Chart == FailedChart ? Warn : Ink2);
+    }
+
     /// <summary>The chart a sheet is drawn as: its own when that fits the result, else the advisor's (the web's own fallback).</summary>
     private static string Drawn(ExportSheet sheet) => ChartAdvisor.Drawn(sheet.Chart, new QuerySpec { Dataset = sheet.Result.Dataset }, sheet.Result);
 
@@ -187,7 +213,7 @@ public static class ReportPdf
         foreach (var w in r.Warnings) flow.Paragraph(w, Regular, 8.5f, Warn);
         flow.Space(8);
 
-        var drawn = (r.Rows.Count > 0 || r.Totals is not null) && Chart(flow, r, chart, room);
+        var drawn = (r.Rows.Count > 0 || r.Totals is not null) && Chart(flow, r, chart, room, sheet.Colors ?? ChartColors.None);
         if (drawn) flow.Space(12);
         // any result but a single value's tiles lists its rows under its chart
         if (!(drawn && TilesOnly(r, chart))) Table(flow, r);
@@ -314,16 +340,20 @@ public static class ReportPdf
 
     // ------------------------------------------------------------------------------------------------ charts
 
-    /// <summary>Draws the chart within <paramref name="room"/> points of height (its legend included) where it can grow.</summary>
-    private static bool Chart(PdfFlow flow, QueryResult r, string chart, float room) => chart switch
+    /// <summary>Draws the chart within <paramref name="room"/> points of height (its legend included) where it can grow, its
+    /// series and categories in the colours its visual gives them.</summary>
+    private static bool Chart(PdfFlow flow, QueryResult r, string chart, float room, ChartColors colors) => chart switch
     {
         "kpi" => Tiles(flow, r, gauge: false),
         "gauge" => Tiles(flow, r, gauge: true),
-        "bar" or "hbar" or "stacked" or "line" or "area" => Cartesian(flow, r, chart, room),
-        "pie" or "donut" => Pie(flow, r, donut: chart == "donut"),
-        "funnel" => Funnel(flow, r),
+        "bar" or "hbar" or "stacked" or "line" or "area" => Cartesian(flow, r, chart, room, colors),
+        "pie" or "donut" => Pie(flow, r, donut: chart == "donut", colors),
+        "funnel" => Funnel(flow, r, colors),
         _ => false,
     };
+
+    /// <summary>A colour the visual gives, else the default.</summary>
+    private static PdfColor Or(string? hex, PdfColor fallback) => hex is null ? fallback : PdfColor.Hex(hex);
 
     /// <summary>The measures a chart draws on its one value axis: the first that is no date, and those of its format and unit.</summary>
     private static List<ResultColumn> ChartMeasures(QueryResult r)
@@ -380,12 +410,15 @@ public static class ReportPdf
 
     // ---- bars, lines and areas
 
-    private sealed record Series(string Name, PdfColor Color, double?[] Values, bool[]? Others = null);
+    /// <summary>A series of a bar, line or area chart: its points' values, those of «سایر» (grey) and, of the one series of bars,
+    /// the colours the visual gives their categories.</summary>
+    private sealed record Series(string Name, PdfColor Color, double?[] Values, bool[]? Others = null, PdfColor?[]? Own = null);
 
     /// <summary>The categories and series a bar, line or area chart draws (the web's <c>cartesian</c>): of two groupings the first
-    /// along the axis and the second as series (its seven largest and «سایر»), of one each measure of the first one's unit and,
-    /// when compared, the first one's previous period.</summary>
-    private static (List<string> Categories, List<Series> Series, ResultColumn Measure)? Plot(QueryResult r, bool line)
+    /// along the axis and the second as series (its seven largest and «سایر»), each in its value's colour; of one each measure
+    /// of the first one's unit in its own and, when compared, the first one's previous period in grey — bars of a single
+    /// series each in its category's colour, when the visual gives one.</summary>
+    private static (List<string> Categories, List<Series> Series, ResultColumn Measure)? Plot(QueryResult r, bool line, ChartColors colors)
     {
         var ds = r.Dimensions.ToList();
         var ms = ChartMeasures(r);
@@ -397,10 +430,12 @@ public static class ReportPdf
             var categories = rows.Select(x => Label(x, d0)).Distinct().ToList();
             var order = new List<string>();
             var totals = new Dictionary<string, double>();
+            // each series' value (the first of its label), which its colour is of
+            var values = new Dictionary<string, JsonNode?>();
             foreach (var x in rows)
             {
                 var g = Label(x, d1);
-                if (!totals.ContainsKey(g)) { totals[g] = 0; order.Add(g); }
+                if (!totals.ContainsKey(g)) { totals[g] = 0; order.Add(g); values[g] = x[d1.Key]; }
                 totals[g] += Num(x[m.Key]) ?? 0;
             }
             var ordered = order.OrderByDescending(g => totals[g]).ToList();
@@ -414,21 +449,35 @@ public static class ReportPdf
                 var key = (Label(x, d0), shown.Contains(g) ? g : Other);
                 cells[key] = cells.GetValueOrDefault(key) + (Num(x[m.Key]) ?? 0);
             }
-            var series = names.Select((name, i) => new Series(name, folded && name == Other ? Muted : Palette[i % Palette.Length],
+            var series = names.Select((name, i) => new Series(name, folded && name == Other ? Muted : Or(colors.Value(values.GetValueOrDefault(name)), Palette[i % Palette.Length]),
                 categories.Select(c => cells.TryGetValue((c, name), out var v) ? v : line ? (double?)null : 0).ToArray())).ToList();
             return (categories, series, m);
         }
         var d = ds[0];
-        var list = ms.Select((m, i) => new Series(m.Label, Palette[i % Palette.Length], rows.Select(x => Num(x[m.Key])).ToArray(),
+        var list = ms.Select((m, i) => new Series(m.Label, Or(colors.Measure(m.Key), Palette[i % Palette.Length]), rows.Select(x => Num(x[m.Key])).ToArray(),
             rows.Select(x => x["isOther"] is not null).ToArray())).ToList();
         var prev = ms[0].Key + "Prev";
         if (r.ComparePeriod is not null && rows.Any(x => x.ContainsKey(prev)))
             list.Add(new Series($"{ms[0].Label} ({r.ComparePeriod.Label})", Muted, rows.Select(x => Num(x[prev])).ToArray()));
+        // the bars of a result of one measure, drawn alone: each in its category's colour, when the visual gives one (the web's
+        // ownBars: a result of more measures is coloured by its measures, whichever of them a chart draws)
+        if (!line && list.Count == 1 && r.Measures.Count(m => m.Type != "date") == 1)
+            list[0] = list[0] with { Own = [.. rows.Select(x => colors.Value(x[d.Key]) is { } hex ? PdfColor.Hex(hex) : (PdfColor?)null)] };
         return (rows.Select(x => Label(x, d)).ToList(), list, ms[0]);
     }
 
-    /// <summary>Round steps from the lowest value (or zero) to the highest (or zero).</summary>
-    private static double[] Ticks(double lo, double hi)
+    /// <summary>The finest step the labels of a format tell apart (<see cref="Compact"/>: whole numbers of a count, tenths of a
+    /// duration or a size; the web's <c>LABEL_STEP</c>), 0 for the rest.</summary>
+    private static double LabelStep(string? format) => format switch
+    {
+        "integer" => 1,
+        "hours" or "days" or "seconds" or "mb" => 0.1,
+        _ => 0,
+    };
+
+    /// <summary>Round steps from the lowest value (or zero) to the highest (or zero), never finer than the labels of the format
+    /// tell apart: a count of one read «۰٫۲ … ۰٫۸» beside its bars, cases of seconds «۰ ساعت» at every line.</summary>
+    private static double[] Ticks(double lo, double hi, string? format)
     {
         lo = Math.Min(lo, 0);
         hi = Math.Max(hi, 0);
@@ -436,7 +485,7 @@ public static class ReportPdf
         var raw = (hi - lo) / 5;
         var magnitude = Math.Pow(10, Math.Floor(Math.Log10(raw)));
         var norm = raw / magnitude;
-        var step = (norm < 1.5 ? 1 : norm < 3 ? 2 : norm < 7 ? 5 : 10) * magnitude;
+        var step = Math.Max((norm < 1.5 ? 1 : norm < 3 ? 2 : norm < 7 ? 5 : 10) * magnitude, LabelStep(format));
         var first = Math.Floor(lo / step + 1e-9);
         var last = Math.Ceiling(hi / step - 1e-9);
         return Enumerable.Range(0, (int)(last - first) + 1).Select(k => (first + k) * step).ToArray();
@@ -484,10 +533,10 @@ public static class ReportPdf
         }
     }
 
-    private static bool Cartesian(PdfFlow flow, QueryResult r, string type, float room)
+    private static bool Cartesian(PdfFlow flow, QueryResult r, string type, float room, ChartColors colors)
     {
         var line = type is "line" or "area";
-        if (Plot(r, line) is not { } plot || plot.Categories.Count == 0) return false;
+        if (Plot(r, line, colors) is not { } plot || plot.Categories.Count == 0) return false;
         var (cats, series, m) = plot;
         if (!series.Any(s => s.Values.Any(v => v is not null))) return false;
         var horizontal = type == "hbar";
@@ -525,7 +574,7 @@ public static class ReportPdf
             hi = Math.Max(hi, up);
             lo = Math.Min(lo, down);
         }
-        var ticks = Ticks(lo, hi);
+        var ticks = Ticks(lo, hi, m.Format);
         (lo, hi) = (ticks[0], ticks[^1]);
         var tickLabels = ticks.Select(t => Compact(t, m.Format)).ToList();
         var labelHeight = PdfFlow.LineHeight(Regular, Small) + 2;
@@ -564,7 +613,7 @@ public static class ReportPdf
                 for (var s = 0; s < k; s++)
                 {
                     if (series[s].Values[i] is not { } v) continue;
-                    var color = series[s].Others?[i] == true ? Muted : series[s].Color;
+                    var color = series[s].Others?[i] == true ? Muted : series[s].Own?[i] ?? series[s].Color;
                     var y = Cy(i) - group / 2 + s * bar;
                     var (x0, x1) = (X(0), X(v));
                     page.FillRect(Math.Min(x0, x1), y + bar * 0.06f, Math.Abs(x1 - x0), bar * 0.88f, color);
@@ -645,7 +694,7 @@ public static class ReportPdf
                     for (var s = 0; s < series.Count; s++)
                     {
                         if (series[s].Values[i] is not { } v) continue;
-                        var color = series[s].Others?[i] == true ? Muted : series[s].Color;
+                        var color = series[s].Others?[i] == true ? Muted : series[s].Own?[i] ?? series[s].Color;
                         if (stacked)
                         {
                             var from = v >= 0 ? up : down;
@@ -679,19 +728,21 @@ public static class ReportPdf
     // ---- part to whole
 
     /// <summary>Groups beyond the eighth folded into «سایر», largest first (the web's foldTop).</summary>
-    private static List<(string Name, double Value)> FoldTop(List<(string Name, double Value)> items)
+    private static List<(string Name, double Value, JsonNode? Raw)> FoldTop(List<(string Name, double Value, JsonNode? Raw)> items)
     {
         if (items.Count <= MaxSlots) return items;
         var sorted = items.OrderByDescending(x => x.Value).ToList();
-        return [.. sorted.Take(MaxSlots - 1), (Other, sorted.Skip(MaxSlots - 1).Sum(x => x.Value))];
+        return [.. sorted.Take(MaxSlots - 1), (Other, sorted.Skip(MaxSlots - 1).Sum(x => x.Value), null)];
     }
 
-    private static bool Pie(PdfFlow flow, QueryResult r, bool donut)
+    private static bool Pie(PdfFlow flow, QueryResult r, bool donut, ChartColors colors)
     {
         var d = r.Dimensions.FirstOrDefault();
         var m = ChartMeasures(r).FirstOrDefault();
         if (d is null || m is null) return false;
-        var items = FoldTop(r.Rows.Select(x => (Name: Label(x, d), Value: Math.Max(0, Num(x[m.Key]) ?? 0))).ToList());
+        var items = FoldTop(r.Rows.Select(x => (Name: Label(x, d), Value: Math.Max(0, Num(x[m.Key]) ?? 0), Raw: x[d.Key])).ToList());
+        // each part in its value's colour, «سایر» grey
+        var fills = items.Select((x, i) => x.Name == Other ? Muted : Or(colors.Value(x.Raw), Palette[i % Palette.Length])).ToList();
         var total = items.Sum(x => x.Value);
         if (total <= 0) return false;
         const float row = 15;
@@ -705,8 +756,7 @@ public static class ReportPdf
         for (var i = 0; i < items.Count; i++)
         {
             var sweep = (float)(items[i].Value / total * 360);
-            var color = items[i].Name == Other ? Muted : Palette[i % Palette.Length];
-            page.Sector(cx, cy, radius, donut ? radius * 0.62f : 0, start, sweep, color, PdfColor.White, 1.2f);
+            page.Sector(cx, cy, radius, donut ? radius * 0.62f : 0, start, sweep, fills[i], PdfColor.White, 1.2f);
             start += sweep;
         }
         // the legend at the right: colour, name, value and share
@@ -714,8 +764,7 @@ public static class ReportPdf
         var y = cy - items.Count * row / 2;
         for (var i = 0; i < items.Count; i++)
         {
-            var color = items[i].Name == Other ? Muted : Palette[i % Palette.Length];
-            page.FillRect(flow.Right - 8, y + (row - 8) / 2, 8, 8, color);
+            page.FillRect(flow.Right - 8, y + (row - 8) / 2, 8, 8, fills[i]);
             var text = $"{items[i].Name}: {Compact(items[i].Value, m.Format)} ({Share(items[i].Value, total)})";
             page.Text(text, legendLeft, y + 2 + Regular.AscentAt(8.5f), flow.Right - 13 - legendLeft, Regular, 8.5f, Ink);
             y += row;
@@ -725,8 +774,9 @@ public static class ReportPdf
     }
 
     /// <summary>Stages top to bottom in their order (the result's stages, else as listed), each as wide as its value, with its
-    /// share of the first stage (the web's funnel).</summary>
-    private static bool Funnel(PdfFlow flow, QueryResult r)
+    /// share of the first stage (the web's funnel): in the ordinal blues, or the colour the visual gives its value, the text
+    /// inside it white or ink as reads on it.</summary>
+    private static bool Funnel(PdfFlow flow, QueryResult r, ChartColors colors)
     {
         var d = r.Dimensions.FirstOrDefault();
         var m = ChartMeasures(r).FirstOrDefault();
@@ -747,11 +797,13 @@ public static class ReportPdf
         {
             var w = Math.Max(0.1f, (float)(items[i].Value / max)) * full;
             var x = flow.Left + (flow.Width - w) / 2;
-            page.FillRect(x, y, w, bar, Stages[i % Stages.Length]);
+            var own = colors.Value(rows[i][d.Key]);
+            page.FillRect(x, y, w, bar, Or(own, Stages[i % Stages.Length]));
             var text = $"{items[i].Name}  {Compact(items[i].Value, m.Format)}" + (i > 0 ? $"  ({(items[0].Value > 0 ? Fmt.Percent(items[i].Value / items[0].Value) : "—")})" : "");
             var line = TextLayout.Line(text, Regular, 8.5f);
             var baseline = y + bar / 2 + 8.5f * 0.35f;
-            if (line.Width <= w - 8) page.Text(line, x + (w - line.Width) / 2, baseline, i < 7 ? PdfColor.White : Ink);
+            var ink = own is null ? i < 7 ? PdfColor.White : Ink : PdfColor.Hex(ChartPalette.TextOn(own));
+            if (line.Width <= w - 8) page.Text(line, x + (w - line.Width) / 2, baseline, ink);
             else page.Text(text, flow.Left, baseline, x - 4 - flow.Left, Regular, 8.5f, Ink);
             y += bar + gap;
         }

@@ -184,6 +184,11 @@ public class PdfTests
     }
 
     /// <summary>Rasterises rectangles (PDF coordinates) inside the square at (x, y) of side size and decodes the QR code.</summary>
+    /// <remarks>The picture is the code alone, upright, with its quiet zone, so it is read as a pure barcode: ZXing's general
+    /// detector, which looks for the three finder patterns in a photograph, misses about one valid code in a hundred
+    /// (measured over 30 000 random print addresses, ZXing's own encoder's codes as well), and a print's address carries a random
+    /// token, so a test reading it that way failed now and then. Read as a pure barcode, every one of them decoded; the
+    /// general detector is still tried after it.</remarks>
     internal static string? Decode(IEnumerable<UglyToad.PdfPig.Core.PdfRectangle> squares, double x, double y, double size)
     {
         const int px = 480;
@@ -194,10 +199,18 @@ public class PdfTests
             for (var yy = (int)Math.Round((y + size - r.Top) * scale); yy < (int)Math.Round((y + size - r.Bottom) * scale); yy++)
                 for (var xx = (int)Math.Round((r.Left - x) * scale); xx < (int)Math.Round((r.Right - x) * scale); xx++)
                     if (xx is >= 0 and < px && yy is >= 0 and < px) lum[yy * px + xx] = 0;
-        var source = new RGBLuminanceSource(lum, px, px, RGBLuminanceSource.BitmapFormat.Gray8);
-        var result = new MultiFormatReader().decode(new BinaryBitmap(new HybridBinarizer(source)),
-            new Dictionary<DecodeHintType, object> { [DecodeHintType.POSSIBLE_FORMATS] = new List<BarcodeFormat> { BarcodeFormat.QR_CODE }, [DecodeHintType.TRY_HARDER] = true });
-        return result?.Text;
+        string? Read(bool pure)
+        {
+            var hints = new Dictionary<DecodeHintType, object>
+            {
+                [DecodeHintType.POSSIBLE_FORMATS] = new List<BarcodeFormat> { BarcodeFormat.QR_CODE },
+                [DecodeHintType.TRY_HARDER] = true,
+            };
+            if (pure) hints[DecodeHintType.PURE_BARCODE] = true;
+            var source = new RGBLuminanceSource(lum, px, px, RGBLuminanceSource.BitmapFormat.Gray8);
+            return new MultiFormatReader().decode(new BinaryBitmap(new HybridBinarizer(source)), hints)?.Text;
+        }
+        return Read(pure: true) ?? Read(pure: false);
     }
 
     private static uint Crc32(byte[] data)

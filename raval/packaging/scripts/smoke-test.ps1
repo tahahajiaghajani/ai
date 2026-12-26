@@ -521,6 +521,7 @@ function Test-StopHoldsQueuedRestart {
     $svc = Get-CimInstance Win32_Service -Filter "Name='$dbService'"
     $postmaster = Get-CimInstance Win32_Process -Filter "ParentProcessId=$([int]$svc.ProcessId)" | Where-Object { $_.Name -eq 'postgres.exe' } | Select-Object -First 1
     if (-not $postmaster) { Show-RecoveryDiagnostics (Get-Date).AddMinutes(-5); Fail "$dbService (process $($svc.ProcessId)) runs no PostgreSQL server process" }
+    $watchBefore = Get-WatchStarts
     $killedAt = Get-Date
     Invoke-Native -File (Join-Path $env:SystemRoot 'System32\taskkill.exe') -Arguments @('/PID', "$($postmaster.ProcessId)", '/F') | Out-Null
     $deadline = (Get-Date).AddSeconds(30)
@@ -530,7 +531,10 @@ function Test-StopHoldsQueuedRestart {
     } while ($db.State -ne 'Stopped' -and (Get-Date) -lt $deadline)
     if ($db.State -ne 'Stopped' -or [int]$db.ExitCode -ne 1067) {
         Show-RecoveryDiagnostics $killedAt
-        Fail "$dbService is $($db.State) (exit code $($db.ExitCode)) after its server process ended, expected Stopped with exit code 1067 (so that Windows' recovery restarts it)"
+        # the crashes above come back to back: RavalDB runs only seconds between them, which Raval's watch must not take
+        # for a stop of minutes (it counts from RavalDB's newest event in the Application log, not from its looks alone)
+        $who = if ((Get-WatchStarts) -gt $watchBefore) { "; Raval's watch started it, before Windows' queued restart" } else { '' }
+        Fail "$dbService is $($db.State) (exit code $($db.ExitCode)) after its server process ended, expected Stopped with exit code 1067 (so that Windows' recovery restarts it)$who"
     }
     Write-Log "$dbService stopped with exit code $($db.ExitCode) $([int]((Get-Date) - $killedAt).TotalSeconds) s after the kill: Windows' recovery has its restart queued"
     Invoke-Raval @('service', 'stop') | Out-Null

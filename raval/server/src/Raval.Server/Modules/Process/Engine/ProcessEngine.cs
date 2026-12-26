@@ -90,13 +90,16 @@ public sealed partial class ProcessEngine(
         tx.Connection!.ExecuteAsync(tx.Cmd("update core.jobs set status = 'cancelled', finished_at = now() where status = 'queued' and dedupe_key like @p",
             new { p = dedupePattern }, ct));
 
-    /// <summary>Case number with the Jalali year: {prefix}-{1405}-{00042} (counter row-locked per process and year).</summary>
-    public static async Task<string> NextNumber(NpgsqlTransaction tx, ProcessRow p, ProcessModel? model, DateTime now, CancellationToken ct)
+    /// <summary>Case number with the Jalali year: {prefix}-{1405}-{00042} (counter row-locked per process and year);
+    /// <paramref name="past"/>: the sequence the number must come after (its start form has records numbered up to it in
+    /// this pattern, <see cref="RecordSaveOptions.CaseNumber"/>) — the counter moves on past it.</summary>
+    public static async Task<string> NextNumber(NpgsqlTransaction tx, ProcessRow p, ProcessModel? model, DateTime now, CancellationToken ct, long? past = null)
     {
         var (jy, _, _) = Jalali.Parts(now);
         var n = await tx.Connection!.ExecuteScalarAsync<long>(tx.Cmd("""
-            insert into core.counters (scope, value) values (@s, 1) on conflict (scope) do update set value = core.counters.value + 1 returning value
-            """, new { s = $"bpm:{p.Id}:{jy}" }, ct));
+            insert into core.counters (scope, value) values (@s, coalesce(@past, 0) + 1)
+            on conflict (scope) do update set value = greatest(core.counters.value, coalesce(@past, 0)) + 1 returning value
+            """, new { s = $"bpm:{p.Id}:{jy}", past }, ct));
         var cfg = p.Settings["numbering"] as JsonObject ?? model?.Config["numbering"] as JsonObject;
         var prefix = cfg?["prefix"].S()?.Trim();
         var digits = Math.Clamp(cfg?["digits"].I() ?? 5, 1, 12);
@@ -200,15 +203,18 @@ public sealed partial class ProcessEngine(
 
     public static bool Covers(DelegationScope d, ProcessRow p) => d.All || d.Processes.Contains(p.Key) || d.Processes.Contains(p.Id.ToString());
 
-    /// <summary>Whether (and for whom) a person may work on a task: assignee, candidate, or delegate of either.</summary>
+    /// <summary>Whether (and for whom) a person may work on a task: assignee, candidate, or delegate of either — never one of
+    /// the people the step is about (<see cref="TaskRow.Subjects"/>), however it would reach them (a delegation of whoever
+    /// holds it, a queue they are in), nor anyone for one of them.</summary>
     public async Task<Acting?> ActingFor(UserContext who, TaskRow task, ProcessRow process, CancellationToken ct)
     {
         if (who.User is not { } u) return null;
+        if (task.Subjects.Contains(u.Id)) return null;
         if (task.AssigneeId == u.Id) return new Acting(u.Id, task.DelegatedFrom);
         if (task.AssigneeId is null && IsCandidate(task, await access.Principals(u.Id, ct))) return new Acting(u.Id, null);
         foreach (var d in await Delegations(u.Id, ct))
         {
-            if (!Covers(d, process)) continue;
+            if (!Covers(d, process) || task.Subjects.Contains(d.From)) continue;
             if (task.AssigneeId == d.From) return new Acting(u.Id, d.From);
             if (task.AssigneeId is null && IsCandidate(task, await access.Principals(d.From, ct))) return new Acting(u.Id, d.From);
         }
@@ -250,18 +256,24 @@ public sealed partial class ProcessEngine(
             await WorkspaceGuard.RequireWritable(run.Tx, p.WorkspaceId, ct);
             Guid? recordId = null;
             var vars = new JsonObject();
+            // the record of the start form takes the case's number, so that people see one number for both: the store asks for
+            // it once it holds the form's numbering (as before, the form's lock before the process's counter) and, while the
+            // form has a record with the one offered, for one past the highest the form has in its pattern; the case keeps the
+            // last, the one its record took
+            string? number = null;
+            async Task<string?> CaseNumber(long? past) => number = await NextNumber(run.Tx, p, model, run.Now, ct, past);
             if (startForm is { } def && Forms is { } forms)
             {
                 var fields = forms.Fields(def.Schema);
                 var states = EffectiveStates(start.Obj("fieldStates"), start.Str("defaultFieldState"), fields);
                 var saved = await forms.Save(run.Tx, who, def.Id, def.Version, null, Writable(data, fields, states),
-                    new RecordSaveOptions(states, "submitted", instanceId, SkipPermissionCheck: true, Inquiries: inquiries), ct);
+                    new RecordSaveOptions(states, "submitted", instanceId, SkipPermissionCheck: true, Inquiries: inquiries, CaseNumber: CaseNumber), ct);
                 recordId = saved.RecordId;
                 foreach (var (k, v) in saved.Data) vars[k] = v?.DeepClone();
             }
             else foreach (var (k, v) in formKey is null ? data : Filter(data, start.Obj("fieldStates"), start.Str("defaultFieldState"), out _)) vars[k] = v?.DeepClone();
             var inst = await run.CreateInstance(p, versionId, model, userId, vars, string.IsNullOrWhiteSpace(input.BusinessKey) ? null : input.BusinessKey.Trim(),
-                null, null, recordId, userId, instanceId, input.Unattended);
+                null, null, recordId, userId, instanceId, input.Unattended, number);
             inst.Row.CaseFormKey = formKey;
             run.Enter(inst, run.NewToken(inst, start.Id, null));
             if (input.DraftId is { } draft && userId is { } me)
@@ -436,17 +448,25 @@ public sealed partial class ProcessEngine(
         FormInquiryRun inquiries, CancellationToken ct)
     {
         if (task.FormKey is null) return ([], null);
-        var mode = task.Config?["formMode"].S() ?? "case";
+        // the case record only for a step of its form, else the step's own (RecordOf)
+        var (mode, target) = RecordOf(task, inst.Row);
         var defaultState = task.Config?["defaultFieldState"].S();
         if (Forms is { } forms && task.FormId is { } formId)
         {
             var def = await forms.GetForm(formId, task.FormVersion, ct) ?? throw ApiException.BadRequest("فرم این کار پیدا نشد.");
             var fields = forms.Fields(def.Schema);
             var states = EffectiveStates(task.FieldStates, defaultState, fields);
-            var target = mode == "case" ? inst.Row.RecordId : task.RecordId;
             data = await Unmasked(forms, who, def, target, inst, fields, data, ct);
+            // the case's record made at a step takes the case's number — offered once: a case already started keeps its own,
+            // and its record takes the form's number when the form has a record with the case's
+            Func<long?, Task<string?>>? caseNumber = null;
+            if (mode == "case" && inst.Row.RecordId is null)
+            {
+                var offer = inst.Row.Number;
+                caseNumber = past => Task.FromResult(past is null ? offer : null);
+            }
             var saved = await forms.Save(run.Tx, who, formId, def.Version, target, Writable(data, fields, states),
-                new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true, Inquiries: inquiries), ct);
+                new RecordSaveOptions(states, "submitted", inst.Row.Id, SkipPermissionCheck: true, Inquiries: inquiries, CaseNumber: caseNumber), ct);
             if (mode == "case" && inst.Row.RecordId is null)
             {
                 inst.Row.RecordId = saved.RecordId;
@@ -464,18 +484,23 @@ public sealed partial class ProcessEngine(
     // ====================================================================================== messages & signals
     public sealed record MessageResult(string Status, Guid? InstanceId);
 
-    /// <summary>Delivers a message to one waiting subscription (by name and correlation key) or starts a process with a matching message start event.</summary>
+    /// <summary>Delivers a message to one waiting subscription (by name and correlation key) or starts a process with a matching message start event.
+    /// A case an open step of which is about the person is not theirs to deliver to (<see cref="AboutThem(UserContext, InstanceRow, CancellationToken)"/>):
+    /// when such a case was all that waited for the message, they are refused with why (<see cref="SubjectRefused"/>) and no process starts with it.</summary>
     public async Task<MessageResult> CorrelateMessage(UserContext who, string name, string? correlationKey, JsonObject? vars, string? businessKey, CancellationToken ct)
     {
-        var subs = await db.Query<(Guid Id, Guid InstanceId, Guid TokenId, string NodeId, Guid ProcessId, Guid SecurableId)>("""
+        var subs = (await db.Query<(Guid Id, Guid InstanceId, Guid TokenId, string NodeId, Guid ProcessId, Guid SecurableId)>("""
             select s.id, s.instance_id, s.token_id, s.node_id, i.process_id, coalesce(i.securable_id, p.securable_id)
             from bpm.subscriptions s join bpm.instances i on i.id = s.instance_id join bpm.processes p on p.id = i.process_id
             where s.kind = 'message' and s.name = @name and s.correlation_key is not distinct from @correlationKey and i.status = 'active'
             order by s.created_at, s.id limit 20
-            """, new { name, correlationKey }, ct);
+            """, new { name, correlationKey }, ct)).ToList();
+        var about = await AboutThem(db, who, subs.Select(s => s.InstanceId).ToList(), ct);
+        var aboutThem = false;
         foreach (var s in subs)
         {
             if (!who.IsSystem && !await access.Has(who, s.SecurableId, Perm.ManageInstances, ct)) continue;
+            if (about.Contains(s.InstanceId)) { aboutThem = true; continue; }
             var delivered = await InRun(who, s.InstanceId, async run =>
             {
                 if (!await run.C.ExecuteScalarAsync<bool>(run.Tx.Cmd("select exists(select 1 from bpm.subscriptions where id = @id)", new { id = s.Id }, ct))) return false;
@@ -486,6 +511,8 @@ public sealed partial class ProcessEngine(
             }, ct);
             if (delivered) return new MessageResult("delivered", s.InstanceId);
         }
+        // the message was for their own case: it starts nothing else in its place
+        if (aboutThem) throw new ApiException(403, SubjectRefused, ManagedByOthers);
         foreach (var (p, nodeId) in await EventStarts("message", name, ct))
         {
             if (!who.IsSystem && !await access.Has(who, p.SecurableId, Perm.StartProcess, ct)) continue;
@@ -496,8 +523,15 @@ public sealed partial class ProcessEngine(
         return new MessageResult("none", null);
     }
 
-    /// <summary>Broadcasts a signal to every waiting subscription and starts processes with a matching signal start event.</summary>
-    public async Task<int> BroadcastSignal(UserContext who, string name, JsonObject? vars, CancellationToken ct) => (await Signal(who, name, vars, null, ct)).Count;
+    /// <summary>Broadcasts a signal to every waiting subscription and starts processes with a matching signal start event. The
+    /// cases an open step of which is about the person do not hear it from them (<see cref="AboutThem(UserContext, InstanceRow, CancellationToken)"/>);
+    /// when they were all it would reach, the person is refused with why (<see cref="SubjectRefused"/>).</summary>
+    public async Task<int> BroadcastSignal(UserContext who, string name, JsonObject? vars, CancellationToken ct)
+    {
+        var (count, _, aboutThem) = await Signal(who, name, vars, null, ct);
+        if (count == 0 && aboutThem) throw new ApiException(403, SubjectRefused, ManagedByOthers);
+        return count;
+    }
 
     /// <summary>
     /// The job of a signal a process threw: each process with a matching signal start starts on its own — its start is
@@ -507,13 +541,16 @@ public sealed partial class ProcessEngine(
     /// </summary>
     public async Task<JobOutcome> SignalJob(Guid jobId, JsonObject payload, CancellationToken ct)
     {
-        var (n, failed) = await Signal(UserContext.System(), payload["name"].S() ?? "", payload["variables"] as JsonObject, (jobId, payload), ct);
+        var (n, failed, _) = await Signal(UserContext.System(), payload["name"].S() ?? "", payload["variables"] as JsonObject, (jobId, payload), ct);
         return failed.Count == 0
             ? JobOutcome.Done(new JsonObject { ["delivered"] = n })
             : JobOutcome.Retry($"این فرایندها با سیگنال آغاز نشدند: {string.Join("؛ ", failed)}");
     }
 
-    private async Task<(int Count, List<string> Failed)> Signal(UserContext who, string name, JsonObject? vars, (Guid Id, JsonObject Payload)? job, CancellationToken ct)
+    /// <returns>How many subscriptions heard the signal and processes started with it, the processes that did not start (a
+    /// job's), and whether a case the person may manage was passed over because an open step of it is about them.</returns>
+    private async Task<(int Count, List<string> Failed, bool AboutThem)> Signal(UserContext who, string name, JsonObject? vars, (Guid Id, JsonObject Payload)? job,
+        CancellationToken ct)
     {
         var subs = (await db.Query<(Guid Id, Guid InstanceId, Guid TokenId, string NodeId, Guid SecurableId)>("""
             select s.id, s.instance_id, s.token_id, s.node_id, coalesce(i.securable_id, p.securable_id)
@@ -521,9 +558,13 @@ public sealed partial class ProcessEngine(
             where s.kind = 'signal' and s.name = @name and i.status = 'active' order by s.created_at, s.id limit 5000
             """, new { name }, ct)).ToList();
         var count = 0;
+        var about = await AboutThem(db, who, subs.Select(s => s.InstanceId).ToList(), ct);
+        var aboutThem = false;
         foreach (var g in subs.GroupBy(s => s.InstanceId))
         {
             if (!who.IsSystem && !await access.Has(who, g.First().SecurableId, Perm.ManageInstances, ct)) continue;
+            // a case an open step of which is about the person: its managers are others (ManagedByOthers)
+            if (about.Contains(g.Key)) { aboutThem = true; continue; }
             count += await InRun(who, g.Key, async run =>
             {
                 var inst = await run.Load(g.Key);
@@ -559,7 +600,7 @@ public sealed partial class ProcessEngine(
                 failed.Add($"«{p.Name}»: {e.Message}");
             }
         }
-        return (count, failed);
+        return (count, failed, aboutThem);
     }
 
     /// <summary>Published processes whose current version starts with a message/signal of that name (none of an archived
@@ -865,14 +906,36 @@ public sealed partial class ProcessEngine(
         var action = e["action"].S() == "reassign" ? "reassign" : "notify";
         string? problem = null;
         AssignmentResult? target = null;
+        // the person the step is about whom the default level passed over for the manager above them, and the case history's note
+        string? passedOver = null, passedNote = null;
+        var nobodyAbove = false;
         var to = e["to"] as JsonObject;
         if (to?["rule"].S() is null or "assigneeManager")
         {
             var holder = task.AssigneeId ?? inst.Row.InitiatorId;
             if (holder is { } h && await AssignmentResolver.ManagerOf(run.Tx, h, ct) is { } m)
             {
-                var (deputy, away) = await AssignmentResolver.Delegate(run.Tx, m, inst.Process, ct);
-                target = AssignmentResult.To(deputy) with { DelegatedFrom = deputy != m ? away : null };
+                // the manager who is a person the step is about is passed over for the manager above them, climbing while it is
+                // still one of them (as a manager rule with skipSubject climbs); a delegation is followed to, through or from
+                // none of them — never their deputy acting for them on it
+                Guid? found = m;
+                for (var i = 0; i < 20 && found is { } s && task.Subjects.Contains(s); i++) found = await AssignmentResolver.ManagerOf(run.Tx, s, ct);
+                if (found is { } above && !task.Subjects.Contains(above))
+                {
+                    var (deputy, away) = await AssignmentResolver.Delegate(run.Tx, above, inst.Process, ct, task.Subjects);
+                    target = AssignmentResult.To(deputy) with { DelegatedFrom = deputy != above ? away : null };
+                    if (above != m)
+                    {
+                        passedOver = await PersonName(run, m, ct);
+                        passedNote = $"این مرحله دربارهٔ «{passedOver}» است؛ تشدید به مدیر بالاتر از او رسید.";
+                    }
+                }
+                else
+                {
+                    // nobody above them: the escalation reaches nobody, and the case's monitors hear of it (an incident below)
+                    problem = $"این مرحله دربارهٔ «{await PersonName(run, m, ct)}» است و بالاتر از او مدیری نیست؛ تشدید به کسی نرسید.";
+                    nobodyAbove = true;
+                }
             }
             else problem = "برای انجام‌دهندهٔ این کار مدیری تعریف نشده است.";
         }
@@ -883,7 +946,7 @@ public sealed partial class ProcessEngine(
                 target = await assignment.Resolve(new AssignmentContext
                 {
                     Tx = run.Tx, Instance = inst.Row, Process = inst.Process, Model = inst.Model, Node = inst.Model.Node(task.NodeId), Vars = run.VarsFor(inst, null),
-                    Now = run.Now,
+                    Now = run.Now, Subjects = task.Subjects,
                 }, to, ct);
             }
             catch (EngineFault f)
@@ -898,13 +961,17 @@ public sealed partial class ProcessEngine(
         else if (target is { Empty: false } queue)
             people.AddRange(await AssignmentResolver.ExpandUsers(run.Tx, queue.Users, queue.Groups, queue.Units,
                 queue.Roles.Select(r => (r?["roleId"].G() ?? Guid.Empty, r?["unitId"].G())).ToList(), (await settings.Get<ProcessSettings>(ct)).LivePushLimit, ct));
+        // a step is escalated to no person it is about: neither handed to them nor told to them
+        var aboutTarget = target?.Assignee is { } named && task.Subjects.Contains(named);
+        people.RemoveAll(task.Subjects.Contains);
+        if (aboutTarget) problem = $"این مرحله دربارهٔ «{targetName}» است؛ به او سپرده یا اعلان نشد.";
         await run.C.ExecuteAsync(run.Tx.Cmd("update bpm.tasks set escalation_level = greatest(escalation_level, @level), updated_at = now() where id = @id",
             new { id = task.Id, level }, ct));
 
         var caseText = ProcessText.Case(inst.Row.Number);
         var link = $"/tasks/{task.Id}";
         var handed = false;
-        if (action == "reassign" && target is { Empty: false } && round == 1)
+        if (action == "reassign" && target is { Empty: false } && round == 1 && !aboutTarget)
         {
             if (target.Assignee is { } person)
             {
@@ -947,13 +1014,17 @@ public sealed partial class ProcessEngine(
                 await run.Notify(u, "task.escalated", $"تشدید: {task.Name}", $"{caseText} — {label}: {why}.", link, inst.Row.Id, task.Id);
         }
         var effective = handed ? "reassign" : "notify";
-        await run.TaskAction(inst.Row.Id, task.Id, "escalate", null, null, target?.Assignee, problem, new JsonObject
+        await run.TaskAction(inst.Row.Id, task.Id, "escalate", null, null, target?.Assignee, problem ?? passedNote, new JsonObject
         {
             ["level"] = level, ["label"] = label, ["on"] = on, ["round"] = round, ["action"] = effective, ["targetName"] = targetName, ["reached"] = people.Count,
+            ["passedOver"] = passedOver,
         });
         await audit.Write(UserContext.System(), "process.task_escalated", "task", task.Id.ToString(),
-            new { instance = inst.Row.Number, step = task.Name, level, label, on, round, action = effective, to = targetName, reached = people.Count, problem },
+            new { instance = inst.Row.Number, step = task.Name, level, label, on, round, action = effective, to = targetName, reached = people.Count, problem, passedOver },
             inst.Process.WorkspaceId, run.Tx, ct);
+        // an escalation that has nobody left to reach above the person the step is about is a problem of the org chart the
+        // case's monitors must see: an incident of the case at the step (one while it is unresolved), which they hear of
+        if (nobodyAbove) await run.RaiseCaseIncident(inst, task.NodeId, problem!, "assignment", new JsonObject { ["phase"] = "escalation", ["taskId"] = task.Id.ToString() });
 
         // a repeating level (every day past the deadline …) plans its next round
         var times = Math.Clamp(e["times"].I() ?? 1, 1, 100);
@@ -964,6 +1035,10 @@ public sealed partial class ProcessEngine(
                 cal.Add(run.Now, repeat, EngineRun.BusinessTime(task, "escalations", index)), $"bpm:sla:{task.Id}:esc{index}r{round + 1}", ct);
         }
     }
+
+    /// <summary>A person's name whatever their status (the person a clearance is about may have left).</summary>
+    private static async Task<string> PersonName(EngineRun run, Guid id, CancellationToken ct) =>
+        await run.C.ExecuteScalarAsync<string?>(run.Tx.Cmd("select display_name from iam.users where id = @id", new { id }, ct)) ?? id.ToString();
 
     /// <summary>Whether the task already sits in exactly this queue (nobody holds it and its candidates are the target's).</summary>
     private static bool SameQueue(TaskRow task, AssignmentResult target) =>

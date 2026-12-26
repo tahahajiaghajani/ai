@@ -28,12 +28,12 @@ namespace Raval.Tests.Core;
 public class DbNestingTests(TestDb db) : IClassFixture<TestDb>
 {
     /// <summary>A pool of one connection with a short timeout: a nested connection cannot be had at all.</summary>
-    private Db Tiny() => new(new NpgsqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = 1, Timeout = 3 }.ConnectionString);
+    private Task<Db> Tiny() => SmallPool.Of(db.ConnectionString, 1, 3);
 
     [DbFact]
     public async Task StatementsInsideATransactionRunOnItsConnection()
     {
-        await using var tiny = Tiny();
+        await using var tiny = await Tiny();
         var watch = Stopwatch.StartNew();
         var seen = await tiny.Tx(async (c, tx) =>
         {
@@ -54,7 +54,7 @@ public class DbNestingTests(TestDb db) : IClassFixture<TestDb>
     [DbFact]
     public async Task ASecondConnectionInsideATransactionIsRefusedAtOnce()
     {
-        await using var tiny = Tiny();
+        await using var tiny = await Tiny();
         var watch = Stopwatch.StartNew();
         var e = await Assert.ThrowsAsync<InvalidOperationException>(() => tiny.Tx(async (_, _) =>
         {
@@ -70,7 +70,7 @@ public class DbNestingTests(TestDb db) : IClassFixture<TestDb>
     [DbFact]
     public async Task WorkAfterCommitRunsOnlyForCommittedTransactions()
     {
-        await using var tiny = Tiny();
+        await using var tiny = await Tiny();
         var log = new List<string>();
         tiny.AfterCommit(() => log.Add("outside"));
         await tiny.Tx(async (_, _) =>

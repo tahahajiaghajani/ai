@@ -36,10 +36,11 @@ const view = (extra: Partial<RecordView["record"]> = {}): RecordView => ({
 const links = {
   canEdit: true,
   items: [
-    { id: "l1", kind: "blocked_by", label: "مسدودشده با", createdAt: "2026-11-03T08:00:00Z", createdByName: "مدیر", confidential: true, record: null },
+    { id: "l1", kind: "blocked_by", label: "مسدودشده با", createdAt: "2026-11-03T08:00:00Z", createdByName: "مدیر", canRemove: true, confidential: true, record: null },
     {
       id: "l2", kind: "relates", label: "مرتبط با", createdAt: "2026-11-01T09:00:00Z", createdByName: "علی", removedAt: "2026-11-04T08:00:00Z", removedByName: "سارا",
-      confidential: false, record: { id: "r2", formId: "f2", formTitle: "قراردادها", number: "CT-7", title: "قرارداد پشتیبانی", status: "submitted", deleted: false },
+      canRemove: false, confidential: false,
+      record: { id: "r2", formId: "f2", formTitle: "قراردادها", number: "CT-7", title: "قرارداد پشتیبانی", status: "submitted", deleted: false },
     },
   ],
 };
@@ -521,6 +522,29 @@ describe("links panel", () => {
     await waitFor(() => page.div.textContent!.includes("رکورد محرمانه"), "the links");
     expect(page.div.textContent).toContain("مسدودشده با");
     expect(page.div.textContent).not.toContain("قرارداد پشتیبانی"); // removed links are for the stream only
+    expect(button(page.div, "افزودن پیوند")).toBeTruthy();
+    expect(page.div.querySelectorAll(".anticon-disconnect")).toHaveLength(1);
+    await page.unmount();
+  }, 30_000);
+
+  it("offers no removal of a link whose other end is the record of a case about the person, though they edit this record", async () => {
+    fakeApi({
+      [`GET ${R}/links`]: () => ({
+        canEdit: true,
+        items: [
+          { id: "l3", kind: "relates", label: "مرتبط با", createdAt: "2026-11-03T08:00:00Z", createdByName: "مدیر منابع انسانی", canRemove: false, confidential: false,
+            record: { id: "r3", formId: "f3", formTitle: "تسویه‌حساب", number: "TS-4", title: "تسویه‌حساب کارمند", status: "submitted", deleted: false } },
+          { id: "l4", kind: "duplicates", label: "تکراریِ", createdAt: "2026-11-03T09:00:00Z", createdByName: "علی", canRemove: true, confidential: false,
+            record: { id: "r4", formId: "f1", formTitle: "وام‌ها", number: "LN-9", title: "وام شرکت ب", status: "submitted", deleted: false } },
+        ],
+      }),
+    });
+    const page = await renderRoutes([{ path: "/r", element: <LinksPanel formId="f1" recordId="r1" /> }], "/r");
+    await waitFor(() => page.div.textContent!.includes("تسویه‌حساب کارمند"), "the links");
+    const items = [...page.div.querySelectorAll(".ant-list-item")];
+    const of = (title: string) => items.find((i) => i.textContent!.includes(title))!;
+    expect(of("تسویه‌حساب کارمند").querySelector(".anticon-disconnect")).toBeNull();
+    expect(of("وام شرکت ب").querySelector(".anticon-disconnect")).not.toBeNull();
     expect(button(page.div, "افزودن پیوند")).toBeTruthy();
     await page.unmount();
   }, 30_000);

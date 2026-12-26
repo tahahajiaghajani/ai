@@ -83,8 +83,9 @@ public class DbErrorMappingTests(TestApp app) : IClassFixture<TestApp>
     [DbFact]
     public async Task ABusyOrUnreachableDatabaseIsAnswered503()
     {
-        // no pooled connection free in time
-        await using var tiny = new Db(new NpgsqlConnectionStringBuilder(app.Database.ConnectionString) { MaxPoolSize = 1, Timeout = 1 }.ConnectionString);
+        // no pooled connection free in time: a pool of one whose wait is a second (its connection opened beforehand,
+        // however long that takes: only the wait for a second connection must fail), its one connection held here
+        await using var tiny = await SmallPool.Of(app.Database.ConnectionString, 1, 1);
         await using var held = await tiny.OpenAsync();
         var exhausted = await Assert.ThrowsAnyAsync<NpgsqlException>(() => tiny.Scalar<int>("select 1"));
         Assert.Equal((503, "db_unavailable"), (Status(exhausted), Code(exhausted)));

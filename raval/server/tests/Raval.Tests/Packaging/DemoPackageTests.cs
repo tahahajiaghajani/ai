@@ -45,10 +45,15 @@ public class DemoPackageTests
             await using var c = new NpgsqlConnection(database);
             await c.ExecuteAsync(sql, args);
         }
-        async Task<HashSet<string>> DemoDatabases()
+        // the temporary databases of this installation's runs: those made for its account, which nothing else on the server
+        // uses, and the one its package names — what other runs on the server have going at the moment is theirs
+        async Task<List<string>> DemoDatabases(string? reported = null)
         {
             await using var c = new NpgsqlConnection(Server);
-            return [.. await c.QueryAsync<string>("select datname from pg_database where datname like 'raval\\_demo\\_%'")];
+            return [.. await c.QueryAsync<string>("""
+                select d.datname from pg_database d join pg_roles r on r.oid = d.datdba
+                where d.datname like 'raval\_demo\_%' and r.rolname = @role or d.datname = @reported
+                """, new { role, reported })];
         }
         try
         {
@@ -62,7 +67,6 @@ public class DemoPackageTests
             var keyId = MasterKeyEscrow.KeyIdOf(options.Security.MasterKey);
             await Exec("insert into core.settings (key, value) values ('live_marker', '{}'::jsonb)");
             var audited = await Scalar<long>("select count(*) from core.audit_log");
-            var demoDatabases = await DemoDatabases();
 
             // the demo on a database of its own, into <data>/demo, never over another file
             Assert.Equal(0, await Cli.Run("demo-package", ["--data-dir", dataDir, .. pgBin]));
@@ -83,14 +87,21 @@ public class DemoPackageTests
             Assert.Equal(1, await Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
             Assert.Equal(0, await Scalar<long>("select count(*) from iam.users where username = 'dev.ghasemi'"));
             Assert.Equal(audited, await Scalar<long>("select count(*) from core.audit_log"));
-            Assert.Equal(demoDatabases, await DemoDatabases());
+            Assert.Empty(await DemoDatabases(m.Database));
             Assert.False(Directory.Exists(options.TempDir) && Directory.EnumerateDirectories(options.TempDir, "demo-package-*").Any());
 
             // restored as the next start restores it: the demo, without the history of its making
             var started = await Scalar<DateTime>("select now()");
             var outcome = await PackageCliTests.Stage(options, file, Guid.NewGuid(), keyId);
             Assert.True(outcome["ok"]!.GetValue<bool>(), outcome.ToJsonString());
+            Assert.False(outcome["unreadableSecrets"]!.GetValue<bool>());
             NpgsqlConnection.ClearAllPools();
+            // nor does it hold any stored secret: restored under another master key, it asks for none again
+            await using (var c = new NpgsqlConnection(database))
+            {
+                await c.OpenAsync();
+                Assert.Equal(0, (await Backups.ProbeSecrets(c, SecretProtector.NewKey()))!.Value.Samples);
+            }
             Assert.Equal(0, await Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
             Assert.True(await Scalar<bool>("select (value ->> 'enabled')::boolean from core.settings where key = 'demo'"));
             Assert.Equal(0, await Scalar<long>("select count(*) from core.audit_log where at < @started", new { started }));
@@ -98,6 +109,8 @@ public class DemoPackageTests
             Assert.Equal(0, await Scalar<long>("select count(*) from iam.sessions"));
             Assert.Equal(0, await Scalar<long>("select count(*) from core.jobs where status <> 'queued' or dedupe_key like 'recurring:%'"));
             Assert.Equal(0, await Scalar<long>("select count(*) from core.health_alerts"));
+            // no change of the seeding waits for its watchers' digest, which the first start would send as news of the moment
+            Assert.Equal(0, await Scalar<long>("select count(*) from forms.watch_events"));
             // the documents were indexed before the package was written, and the people's notifications made
             Assert.Equal(0, await Scalar<long>("select count(*) from docs.document_versions where index_status <> 'indexed'"));
             Assert.True(await Scalar<long>("select count(*) from docs.chunks") > 0);
@@ -137,7 +150,9 @@ public class DemoPackageTests
             NpgsqlConnection.ClearAllPools();
             await using var c = new NpgsqlConnection(Server);
             await c.OpenAsync();
-            foreach (var name in await c.QueryAsync<string>("select datname from pg_database where datname = @dbName or starts_with(datname, @p)", new { dbName, p = dbName + "__" }))
+            // a temporary database a failed run left is this installation's account's: dropped before the account is
+            foreach (var name in (await c.QueryAsync<string>("select datname from pg_database where datname = @dbName or starts_with(datname, @p)",
+                         new { dbName, p = dbName + "__" })).Concat(await DemoDatabases()))
                 await c.ExecuteAsync($"drop database if exists \"{name}\" with (force)");
             await c.ExecuteAsync($"drop role if exists {role}");
             try { Directory.Delete(dataDir, true); } catch { }

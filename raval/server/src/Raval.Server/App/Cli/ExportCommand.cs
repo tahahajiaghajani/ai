@@ -1,5 +1,6 @@
 using Npgsql;
 using Raval.Core.Data;
+using Raval.Core.Hosting;
 using Raval.Core.Http;
 using Raval.Core.Persian;
 using Raval.Core.Security;
@@ -12,12 +13,15 @@ namespace Raval.App.Install;
 internal static class ExportCommand
 {
     public const string Usage = """
-        raval export [--out FILE] [--data-dir DIR] [--pg-bin DIR]
+        raval export [--out FILE] [--force] [--data-dir DIR] [--pg-bin DIR]
           Writes the whole server into one package (default <data>\backups\raval-export-<date>-<time>.ravbak): the
           database (pg_dump, one consistent snapshot; the server keeps running), the attachment files and a manifest.
           It holds all the data: keep it as safe as the server. It holds no master key: elsewhere `raval restore
           FILE.ravbak --key-file` (or «بازگردانی از فایل» on the Operations page, with the key's escrow) reads its
-          stored secrets.
+          stored secrets. Like the Operations page's «خروجی کامل», it writes nothing when the estimate says it would leave
+          under 2 GB free on its folder's disk (the database twice — in the package and beside it while it is written —
+          and every attachment file), unless --force; either way it stops, removing what it wrote, before the disk falls
+          under 2 GB while it writes. The size of its dump is recorded for the next backup's or export's estimate.
         """;
 
     public static async Task<int> Run(string[] args)
@@ -32,11 +36,26 @@ internal static class ExportCommand
         if (!outFile.EndsWith(BackupPackage.Extension, StringComparison.OrdinalIgnoreCase)) outFile += BackupPackage.Extension;
         if (File.Exists(outFile)) { Console.Error.WriteLine($"error: {outFile} exists"); return 2; }
         using var log = Backups.OpenLog(dataDir, "export", $"raval export {AppInfo.Version} {TehranClock.Format(DateTime.UtcNow)}");
+        RoomWatch? watch = null;
         try
         {
             log.Step($"export into {outFile}");
-            Directory.CreateDirectory(Path.GetDirectoryName(outFile)!);
-            var m = await BackupPackage.Write(o, o.Db.Database, o.BlobsDir, outFile, ExportService.Kind, CancellationToken.None);
+            var folder = Path.GetDirectoryName(outFile)!;
+            Directory.CreateDirectory(folder);
+            var force = Cli.Flag(args, "--force");
+            if (!force && await Room(o, folder, log) is { } refused)
+            {
+                log.Error(refused);
+                return 2;
+            }
+            var tables = await Backups.Tables(o, log);
+            // the room left is watched while the package is written, as the Operations page's export does, --force or not
+            // (the estimate before it is what --force passes over)
+            watch = Backups.Watch(folder, "the package");
+            var m = await BackupPackage.Write(o, o.Db.Database, o.BlobsDir, outFile, ExportService.Kind, watch.Token, watch.Reserve);
+            watch.Check();
+            watch.Dispose();
+            await Backups.Measured(o, "raval export", m.Dump.Bytes, tables, log);
             var size = new FileInfo(outFile).Length;
             log.Info($"{m.Counts.Users} people, {m.Counts.Forms} forms, {m.Counts.Processes} processes, {m.Counts.Records} records, " +
                      $"{m.Counts.Documents} documents; {m.Blobs.Count} attachment files ({ModelFiles.FormatSize(m.Blobs.Bytes)})" +
@@ -50,10 +69,34 @@ internal static class ExportCommand
         }
         catch (Exception e)
         {
-            log.Error("EXPORT FAILED: " + (e is SetupException or InvalidOperationException ? e.Message : e.ToString()));
+            log.Error("EXPORT FAILED: " + (watch?.RanOut == true ? watch.Message : e is SetupException or InvalidOperationException ? e.Message : e.ToString()));
             BackupPackage.TryDelete(outFile);
             return 1;
         }
+        finally
+        {
+            watch?.Dispose();
+        }
+    }
+
+    /// <summary>Why the package would not fit on its folder's disk (<see cref="BackupService.RoomRefusal"/>, measured as the
+    /// page's export measures it: <see cref="BackupService.ExportNeeds"/>), or null; a database that cannot be asked is not
+    /// checked (pg_dump then says why it cannot reach it).</summary>
+    private static async Task<string?> Room(RavalOptions o, string folder, InstallLog log)
+    {
+        long needed;
+        try
+        {
+            await using var c = new NpgsqlConnection(PgServer.ConnectionString(o.Db.Host, o.Db.Port, o.Db.Database, o.Db.Username, o.Db.Password ?? ""));
+            await c.OpenAsync();
+            needed = await BackupService.ExportNeeds(c, CancellationToken.None);
+        }
+        catch (Exception e) when (e is NpgsqlException or InvalidOperationException)
+        {
+            log.Warn($"the room the package needs was not checked: {e.Message}");
+            return null;
+        }
+        return BackupService.RoomRefusal(folder, Backups.VolumeOf, needed, "the package (the database twice and every attachment file)");
     }
 
     /// <summary>Taking everything away is audited as the page's export is (the sealer chains the row).</summary>

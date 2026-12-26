@@ -1,6 +1,6 @@
 // «پرسش از اسناد»: conversations on the side, the chat with streamed answers and citations, a library filter.
 import { useState } from "react";
-import { Button, Card, Col, Empty, Input, List, Modal, Popconfirm, Row, Select, Space, Spin, Tooltip, Typography, message } from "antd";
+import { Button, Card, Col, Empty, Input, List, Modal, Popconfirm, Row, Select, Space, Spin, Tooltip, Typography, message, theme } from "antd";
 import { DeleteOutlined, EditOutlined, PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useParams } from "react-router";
@@ -11,6 +11,7 @@ import { DocChat } from "./DocChat";
 import type { Conversation, Library } from "./types";
 
 export function AskPage() {
+  const { token } = theme.useToken();
   const { conversationId } = useParams();
   const nav = useNavigate();
   const convs = useQuery({ queryKey: ["rag-conversations"], queryFn: () => api.get<Conversation[]>("/rag/conversations") });
@@ -44,7 +45,7 @@ export function AskPage() {
                 locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="هنوز پرسشی نپرسیده‌اید" /> }}
                 renderItem={(c) => (
                   <List.Item
-                    style={{ cursor: "pointer", paddingInline: 12, background: c.id === conversationId ? "#e8f0fb" : undefined }}
+                    style={{ cursor: "pointer", paddingInline: 12, background: c.id === conversationId ? token.controlItemBgActive : undefined }}
                     onClick={() => nav(`/ask/${c.id}`)}
                     actions={[
                       <Tooltip key="r" title="تغییر عنوان"><Button type="text" size="small" icon={<EditOutlined />} onClick={(e) => { e.stopPropagation(); setRenaming({ id: c.id, title: c.title ?? "" }); }} /></Tooltip>,

@@ -249,7 +249,7 @@ public static class InstanceEndpoints
     private static async Task<(InstanceRow I, ProcessRow P)> Managed(UserContext who, Guid id, ProcessQueries queries, CancellationToken ct)
     {
         var (i, p, rights) = await queries.Instance(who, id, ct);
-        if (!rights.Manage) throw ApiException.Forbidden("مدیریت پرونده‌های این فرایند در اختیار شما نیست.");
+        if (!rights.Manage) throw ProcessQueries.ManageRefusal(rights);
         return (i, p);
     }
 
@@ -327,7 +327,9 @@ public static class InstanceEndpoints
         // unique permissions for one case: creates its securable (child of the process) on first use
         g.MapPost("/{id:guid}/securable", async (Guid id, UserContext who, ProcessQueries queries, AccessService access, Securables securables, Db db, AuditService audit, CancellationToken ct) =>
         {
-            var (i, p, _) = await queries.Instance(who, id, ct);
+            var (i, p, rights) = await queries.Instance(who, id, ct);
+            // a person an open step of the case is about manages its permissions no more than the case (Rights.Subject)
+            if (rights.Subject) throw ProcessQueries.ManageRefusal(rights);
             if (i.SecurableId is { } existing) return Results.Ok(new { securableId = existing });
             await access.Demand(who, p.SecurableId, Perm.ManagePermissions, ct);
             Guid sid = default;

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router";
-import { Button, Card, Col, Empty, Form, Input, List, Modal, Radio, Row, Space, Spin, Table, Tag, Typography, message } from "antd";
+import { Button, Card, Col, Empty, Form, Input, List, Modal, Radio, Row, Space, Spin, Table, Tag, Typography, message, theme } from "antd";
 import { DatabaseOutlined, EditOutlined, FormOutlined, PlusOutlined, RobotOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "@/app/api";
@@ -26,6 +26,7 @@ const useMine = () => useQuery({ queryKey: ["forms-mine"], queryFn: () => api.ge
 /** «فرم‌های من»: forms the person may fill, their drafts and latest submissions. */
 export function MyForms() {
   const nav = useNavigate();
+  const { token } = theme.useToken();
   const mine = useMine();
   const [q, setQ] = useState("");
   if (mine.isLoading) return <div className="page"><Spin /></div>;
@@ -43,7 +44,7 @@ export function MyForms() {
                   <Col key={f.id} xs={24} md={12}>
                     <Card size="small" hoverable onClick={() => nav(`/forms/${f.key}/new`)}>
                       <Card.Meta
-                        avatar={f.kind === "list" ? <DatabaseOutlined style={{ fontSize: 20, color: "#1f4e8c" }} /> : <FormOutlined style={{ fontSize: 20, color: "#1f4e8c" }} />}
+                        avatar={f.kind === "list" ? <DatabaseOutlined style={{ fontSize: 20, color: token.colorPrimary }} /> : <FormOutlined style={{ fontSize: 20, color: token.colorPrimary }} />}
                         title={f.title}
                         description={<Space orientation="vertical" size={0}>{f.description && <span>{f.description}</span>}<span className="muted">{f.workspaceName}</span></Space>}
                       />
@@ -105,7 +106,7 @@ export function MyFormsWidget() {
         <List
           size="small"
           dataSource={forms}
-          locale={{ emptyText: "فرمی در دسترس نیست" }}
+          locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="فرمی در دسترس نیست" /> }}
           renderItem={(f) => (
             <List.Item style={{ cursor: "pointer" }} onClick={() => nav(`/forms/${f.key}/new`)}>
               <List.Item.Meta title={f.title} description={<span className="muted">{f.workspaceName}</span>} />
@@ -145,7 +146,10 @@ export function WorkspaceForms({ ws }: { ws: Workspace }) {
             render: (_, f) => (
               <Space>
                 {f.kind === "list" ? <DatabaseOutlined /> : <FormOutlined />}
-                <a onClick={() => nav(can(f, "view") || f.kind === "list" ? `/forms/${f.id}/records` : f.currentVersion ? `/forms/${f.key}/new` : `/forms/${f.id}/design`)}>{f.title}</a>
+                {/* its records for a reader, its fill page for whoever adds records there, their own records on a form they
+                    fill only through its process (a case form), the designer otherwise — as the header search opens it */}
+                <a onClick={() => nav(can(f, "view") || f.kind === "list" ? `/forms/${f.id}/records`
+                  : f.canSubmit ? `/forms/${f.key}/new` : f.currentVersion ? `/forms/${f.id}/records` : `/forms/${f.id}/design`)}>{f.title}</a>
                 {f.description && <span className="muted">{f.description}</span>}
               </Space>
             ),
@@ -161,7 +165,7 @@ export function WorkspaceForms({ ws }: { ws: Workspace }) {
             width: 360,
             render: (_, f) => (
               <Space wrap size={[8, 4]}>
-                {f.currentVersion && can(f, "add") && <Button size="small" onClick={() => nav(`/forms/${f.key}/new`)}>ثبت</Button>}
+                {f.canSubmit && <Button size="small" onClick={() => nav(`/forms/${f.key}/new`)}>ثبت</Button>}
                 {f.currentVersion && <Button size="small" onClick={() => nav(`/forms/${f.id}/records`)}>رکوردها</Button>}
                 {can(f, "manage_lists") && <Button size="small" icon={<EditOutlined />} onClick={() => nav(`/forms/${f.id}/design`)}>طراحی</Button>}
                 {(can(f, "manage_permissions") || can(f, "share")) && <PermissionsButton item={f.kind === "list" ? "list" : "form"} size="small" onClick={() => setPerm(f)} />}

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router";
-import { AutoComplete, Typography, type RefSelectProps } from "antd";
+import { AutoComplete, Typography, theme, type RefSelectProps } from "antd";
 import { SearchOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiError } from "./api";
@@ -20,6 +20,17 @@ export interface SearchItem {
   workspaceName?: string;
   processName?: string;
   libraryName?: string;
+  /** Records and documents found by words their title does not show: the piece of text they were found by. */
+  excerpt?: SearchExcerpt | null;
+}
+
+/**
+ * A short piece of the text a result was found by, as the server cut it from what the search reads for the person, and
+ * the words it found there: [start, end) in UTF-16 positions of the text (JavaScript's own). The browser only marks them.
+ */
+export interface SearchExcerpt {
+  text: string;
+  marks: [number, number][];
 }
 
 export interface SearchGroup {
@@ -34,6 +45,9 @@ export interface SearchAnswer {
   q: string;
   groups: SearchGroup[];
 }
+
+/** Where the list of results may go: flipped or moved, sideways too, to stay on the screen. */
+const POPUP_ALIGN = { overflow: { adjustX: true, adjustY: true, shiftX: true, shiftY: true } };
 
 /** As the server: shorter texts are not searched. */
 export const SEARCH_MIN_LENGTH = 2;
@@ -55,6 +69,39 @@ function describe(kind: SearchGroup["kind"], i: SearchItem): { title: string; su
   }
 }
 
+/** The pieces of an excerpt in order, plain and marked; a mark out of order, empty or outside the text is left out. */
+export function excerptPieces(excerpt: SearchExcerpt): { text: string; marked: boolean }[] {
+  const pieces: { text: string; marked: boolean }[] = [];
+  let at = 0;
+  for (const [start, end] of excerpt.marks) {
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < at || end <= start || end > excerpt.text.length) continue;
+    if (start > at) pieces.push({ text: excerpt.text.slice(at, start), marked: false });
+    pieces.push({ text: excerpt.text.slice(start, end), marked: true });
+    at = end;
+  }
+  if (at < excerpt.text.length) pieces.push({ text: excerpt.text.slice(at), marked: false });
+  return pieces;
+}
+
+/** The excerpt under a result, at most two lines, the words the server found marked. */
+function ExcerptLine({ excerpt }: { excerpt: SearchExcerpt }) {
+  const { token } = theme.useToken();
+  return (
+    <div
+      className="search-excerpt"
+      dir="auto"
+      style={{
+        fontSize: 12, color: token.colorTextSecondary, whiteSpace: "normal",
+        display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden",
+      }}
+    >
+      {excerptPieces(excerpt).map((p, i) => p.marked
+        ? <mark key={i} style={{ background: token.colorWarningBg, color: token.colorText, padding: 0, borderRadius: 2 }}>{p.text}</mark>
+        : <Fragment key={i}>{p.text}</Fragment>)}
+    </div>
+  );
+}
+
 function ItemLabel({ kind, item }: { kind: SearchGroup["kind"]; item: SearchItem }) {
   const d = describe(kind, item);
   return (
@@ -64,6 +111,7 @@ function ItemLabel({ kind, item }: { kind: SearchGroup["kind"]; item: SearchItem
         {d.number && d.number !== d.title && <span className="ltr muted" style={{ flexShrink: 0, fontSize: 12 }}>{d.number}</span>}
       </div>
       {d.sub && <Typography.Text type="secondary" ellipsis style={{ fontSize: 12, display: "block" }}>{d.sub}</Typography.Text>}
+      {item.excerpt?.text && <ExcerptLine excerpt={item.excerpt} />}
     </div>
   );
 }
@@ -87,12 +135,14 @@ function isShortcut(e: KeyboardEvent): boolean {
 
 /**
  * The header search («جستجو در همه‌جا»): one box for records (an exact number in any form, or words), cases, documents,
- * forms and workspaces — what the person may see, as the server trims it. Ctrl+K or «/» puts the cursor in it; Enter
+ * forms and workspaces — what the person may see, as the server trims it; a record or document found by words its title
+ * does not show comes with the piece of text they are in, marked (`excerpt`). Ctrl+K or «/» puts the cursor in it; Enter
  * opens the first result (an exact number first); results come grouped by kind. Only the results of the text in the box
  * are offered: Enter pressed before they come (a scanner, a quick typist) searches the text at once and opens its first
- * result when it comes — unless the person changes the text or leaves the box meanwhile.
+ * result when it comes — unless the person changes the text or leaves the box meanwhile. `compact` (a phone): the box
+ * takes the room the header leaves, with a short placeholder.
  */
-export function GlobalSearch() {
+export function GlobalSearch({ compact = false }: { compact?: boolean }) {
   const nav = useNavigate();
   const ref = useRef<RefSelectProps>(null);
   const [text, setText] = useState("");
@@ -179,7 +229,7 @@ export function GlobalSearch() {
     : <span className="muted">در حال جستجو…</span>;
 
   return (
-    <div style={{ flex: 1, minWidth: 140, maxWidth: 420 }}>
+    <div style={{ flex: 1, minWidth: compact ? 0 : 140, maxWidth: 420 }}>
       <AutoComplete
         ref={ref}
         value={text}
@@ -209,9 +259,12 @@ export function GlobalSearch() {
         virtual={false}
         allowClear
         prefix={<SearchOutlined className="muted" />}
-        placeholder="جستجو در همه‌جا (Ctrl+K)"
+        placeholder={compact ? "جستجو" : "جستجو در همه‌جا (Ctrl+K)"}
         aria-label="جستجو در همه‌جا"
         popupMatchSelectWidth={false}
+        // the list is wider than the box: on a narrow screen it moves sideways to stay on it (the select's own placements
+        // only flip it, which leaves it cut at the screen's edge)
+        popupAlign={POPUP_ALIGN}
         styles={{ popup: { root: { width: 400, maxWidth: "calc(100vw - 32px)" } } }}
         style={{ width: "100%" }}
       />

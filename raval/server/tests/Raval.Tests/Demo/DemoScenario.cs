@@ -22,6 +22,9 @@ public sealed class DemoFixture : IAsyncLifetime
     /// <summary>How long <see cref="DemoSeeder.Run"/> took.</summary>
     public TimeSpan SeedTime { get; private set; }
     public DemoScenario Scenario { get; private set; } = null!;
+    /// <summary>What a package of the demo counts of it (the manifest's counts of BackupPackage, and the attachment files the
+    /// database names), read as the seeding ends — before the class's tests add cases, records or files of their own.</summary>
+    public DemoCounts Counts { get; private set; } = null!;
 
     public async Task InitializeAsync()
     {
@@ -30,10 +33,24 @@ public sealed class DemoFixture : IAsyncLifetime
         Result = await DemoSeeder.Run(App.Services, new DemoSeedOptions(), CancellationToken.None);
         SeedTime = watch.Elapsed;
         Scenario = new DemoScenario(App);
+        var c = await App.Database.Db.One<(long Users, long Workspaces, long Forms, long Processes, long Cases, long Records, long Documents, long Files)>("""
+            select (select count(*) from iam.users where deleted_at is null),
+                   (select count(*) from core.workspaces where archived_at is null),
+                   (select count(*) from forms.forms where deleted_at is null),
+                   (select count(*) from bpm.processes where deleted_at is null),
+                   (select count(*) from bpm.instances),
+                   (select count(*) from forms.records where deleted_at is null),
+                   (select count(*) from docs.documents where deleted_at is null),
+                   (select count(distinct storage_path) from core.blobs where storage_path is not null)
+            """);
+        Counts = new DemoCounts(c.Users, c.Workspaces, c.Forms, c.Processes, c.Cases, c.Records, c.Documents, c.Files);
     }
 
     public Task DisposeAsync() => App.DisposeAsync();
 }
+
+/// <summary>The demo as a package of it counts it (<see cref="DemoFixture.Counts"/>).</summary>
+public sealed record DemoCounts(long Users, long Workspaces, long Forms, long Processes, long Cases, long Records, long Documents, long Files);
 
 /// <summary>A case a scenario started: its id and number (the kartable searches by the number).</summary>
 public sealed record ScenarioCase(Guid Id, string Number, string ProcessKey, string Initiator);

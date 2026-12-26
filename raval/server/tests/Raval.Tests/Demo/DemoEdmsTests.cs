@@ -148,11 +148,12 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
             Assert.True(l["uniquePermissions"]!.GetValue<bool>(), key);
             Assert.Equal(key == DemoEdms.Libraries.ContractsKey ? "confidential" : "internal", l["settings"]!["sensitivity"]!.GetValue<string>());
         }
-        // the sample documents, each in its own place
+        // the sample documents, each in its own place, in the order they were filed (ids grow in it; their dates are the
+        // sample's own, weeks apart: DemoTimes)
         var documents = await Db.Query<(string Library, string Folder, string Title)>("""
             select l.key, coalesce(f.name, ''), d.title from docs.documents d join docs.libraries l on l.id = d.library_id
             left join docs.folders f on f.id = d.folder_id
-            where l.key like 'edms-%' and d.deleted_at is null order by d.created_at, d.id
+            where l.key like 'edms-%' and d.deleted_at is null order by d.id
             """);
         Assert.Equal(
             [(DemoEdms.Libraries.PoliciesKey, DemoEdms.Libraries.RegulationsFolder, DemoEdms.Papers.LeavePolicy.Title),
@@ -527,13 +528,15 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
         Assert.Equal(
             [("hr.expert", "completed", DemoEdms.DocApproval.Published), ("fin.acc", "completed", DemoEdms.DocApproval.Published), ("pm.hosseini", "active", null)],
             approvals.Select(x => (x.Initiator, x.Status, x.End)));
-        var letters = await First(DemoEdms.LetterKey, 3);
+        var letters = await First(DemoEdms.LetterKey, 5);
         Assert.Equal(
-            [("sec.head", "completed", DemoEdms.Letter.Replied), ("sec.archive", "completed", DemoEdms.Letter.Archived), ("sec.head", "active", null)],
+            [("sec.archive", "completed", DemoEdms.Letter.Replied), ("sec.head", "completed", DemoEdms.Letter.Replied), ("sec.archive", "completed", DemoEdms.Letter.Archived),
+             ("sec.head", "completed", DemoEdms.Letter.Archived), ("sec.head", "active", null)],
             letters.Select(x => (x.Initiator, x.Status, x.End)));
-        var loans = await First(DemoEdms.LoanKey, 3);
+        var loans = await First(DemoEdms.LoanKey, 4);
         Assert.Equal(
-            [("pm.mohammadi", "completed", DemoEdms.Loan.Returned), ("fin.acc", "completed", DemoEdms.Loan.Returned), ("pm.hosseini", "completed", DemoEdms.Rejected)],
+            [("pm.mohammadi", "completed", DemoEdms.Loan.Returned), ("fin.acc", "completed", DemoEdms.Loan.Returned), ("pm.hosseini", "completed", DemoEdms.Rejected),
+             ("infra.head", "active", null)],
             loans.Select(x => (x.Initiator, x.Status, x.End)));
 
         // who did what: the corrected confidential document went through legal, the answer was sent back once, the
@@ -551,28 +554,88 @@ public sealed class DemoEdmsTests(DemoFixture demo, ITestOutputHelper output) : 
              ("legal", "legal.head", "approve"), ("publish", "sec.head", "done")],
             await Steps(approvals[1].Id));
         Assert.Equal(
-            [("referral", "fin.deputy", "done"), ("action", "fin.acc", "done"), ("confirm", "fin.deputy", "approve"), ("outgoing", "sec.head", "done")],
+            [("referral", "it.deputy", "done"), ("action", "infra.head", "done"), ("confirm", "it.deputy", "approve"), ("outgoing", "sec.head", "done")],
             await Steps(letters[0].Id));
+        Assert.Equal(
+            [("referral", "fin.deputy", "done"), ("action", "fin.acc", "done"), ("confirm", "fin.deputy", "approve"), ("outgoing", "sec.head", "done")],
+            await Steps(letters[1].Id));
         Assert.Equal(
             [("referral", "pmo.head", "done"), ("action", "pm.hosseini", "done"), ("confirm", "pmo.head", DemoEdms.Letter.Revise), ("action", "pm.hosseini", "done"),
              ("confirm", "pmo.head", "approve")],
-            await Steps(letters[1].Id));
+            await Steps(letters[2].Id));
+        Assert.Equal(
+            [("referral", "hr.deputy", "done"), ("action", "hr.training", "done"), ("confirm", "hr.deputy", "approve")],
+            await Steps(letters[3].Id));
         Assert.Equal(
             [("manager", "fin.deputy", "approve"), ("archive", "sec.archive", "done"), ("legal", "legal.head", "approve"), ("handover", "sec.archive", "done"),
              ("return", "sec.archive", "done")],
             await Steps(loans[1].Id));
 
-        // the waiting ones: a document at the reviewers', a letter at «بررسی و ارجاع» of the receiving unit's manager
+        // the waiting ones: a document at the reviewers', a letter at «بررسی و ارجاع» of the receiving unit's manager, and a
+        // physical loan handed over and not yet back — at «بازگشت سند» in the archivist's kartable, due back when it ends
         await S.ExpectQueue(new ScenarioCase(approvals[2].Id, approvals[2].Number, DemoEdms.ApprovalKey, "pm.hosseini"),
             DemoEdms.DocApproval.Review, "dev.head", "hr.head", "legal.head");
-        await S.ExpectTask(new ScenarioCase(letters[2].Id, letters[2].Number, DemoEdms.LetterKey, "sec.head"), DemoEdms.Letter.Referral, "hr.deputy");
+        await S.ExpectTask(new ScenarioCase(letters[4].Id, letters[4].Number, DemoEdms.LetterKey, "sec.head"), DemoEdms.Letter.Referral, "hr.deputy");
+        var outOnLoan = new ScenarioCase(loans[3].Id, loans[3].Number, DemoEdms.LoanKey, "infra.head");
+        await S.ExpectTask(outOnLoan, DemoEdms.Loan.Return, "sec.archive");
+        Assert.Equal(
+            [("manager", "it.deputy", "approve"), ("archive", "sec.archive", "done"), ("handover", "sec.archive", "done")],
+            await Steps(loans[3].Id));
+        var lent = await S.Variables(outOnLoan);
+        Assert.Equal("physical", lent["copyType"]!.GetValue<string>());
+        Assert.False(string.IsNullOrEmpty(lent["handedOverOn"]?.GetValue<string>()));
+        Assert.True(string.IsNullOrEmpty(lent["returnedOn"]?.GetValue<string>()));
+        var due = await Db.Scalar<DateTime>("""
+            select t.due_at from bpm.tasks t where t.instance_id = @id and t.status = 'open' and t.node_id = 'return'
+            """, new { id = loans[3].Id });
+        Assert.True(due > DateTime.UtcNow, $"the loan was due back {due:u}");
         // the letter's answer is filed in the archive of correspondence
         var reply = await Db.One<(string Folder, string? Number)>("""
             select f.name, d.metadata->>'letterNumber' from docs.documents d join docs.folders f on f.id = d.folder_id
             join docs.libraries l on l.id = d.library_id where l.key = @key and d.title = @title and d.deleted_at is null
             """, new { key = DemoEdms.Libraries.LettersKey, title = DemoEdms.Papers.AuditReply.Subject });
         Assert.Equal((DemoEdms.Libraries.OutgoingFolder, DemoEdms.Papers.AuditReply.Number), reply);
-        Assert.Equal(DemoEdms.Papers.AuditReply.Number, (await S.Variables(new ScenarioCase(letters[0].Id, letters[0].Number, DemoEdms.LetterKey, "sec.head")))
+        Assert.Equal(DemoEdms.Papers.AuditReply.Number, (await S.Variables(new ScenarioCase(letters[1].Id, letters[1].Number, DemoEdms.LetterKey, "sec.head")))
             ["outgoingNo"]!.GetValue<string>());
+    }
+
+    [DbFact]
+    public async Task TheReviewersOfTheWaitingSampleDocumentDownloadItAndNobodyOutsideItsCaseDoes()
+    {
+        // the sample document of pm.hosseini waiting in the reviewers' queue (docs/DEMO_FA.md, «تأیید و انتشار سند»): none of
+        // the reviewers reads the form's records through its permissions, yet the review step shows them the document — so
+        // they open it, as the presentation does
+        var waiting = await Db.One<(Guid Id, string Number)>("""
+            select i.id, i.number from bpm.instances i join bpm.processes p on p.id = i.process_id join iam.users u on u.id = i.initiator_id
+            where p.key = @key and u.username = 'pm.hosseini' and i.status = 'active' order by i.started_at, i.id limit 1
+            """, new { key = DemoEdms.ApprovalKey });
+        var c = new ScenarioCase(waiting.Id, waiting.Number, DemoEdms.ApprovalKey, "pm.hosseini");
+        var review = await S.ExpectQueue(c, DemoEdms.DocApproval.Review, "dev.head", "hr.head", "legal.head");
+        var fileId = "";
+        foreach (var reviewer in new[] { "legal.head", "hr.head", "dev.head" })
+        {
+            var page = await S.TaskPage(reviewer, review);
+            Assert.Equal("readonly", States(page)["docFile"]!.GetValue<string>());
+            var file = page["form"]!["data"]!["docFile"]!;
+            fileId = file["id"]!.GetValue<string>();
+            var r = await (await S.As(reviewer)).GetAsync($"/api/files/{fileId}?download=true");
+            Assert.True(r.StatusCode == HttpStatusCode.OK, $"{reviewer} could not download the document: {(int)r.StatusCode} {await r.Content.ReadAsStringAsync()}");
+            Assert.Equal(DemoFiles.PdfType, r.Content.Headers.ContentType?.MediaType);
+            var bytes = await r.Content.ReadAsByteArrayAsync();
+            Assert.Equal(file["size"]!.GetValue<long>(), bytes.Length);
+            Assert.Equal("%PDF", System.Text.Encoding.ASCII.GetString(bytes, 0, 4));
+            // the download is audited as every download is
+            Assert.True(await Db.Scalar<bool>("""
+                select exists(select 1 from core.audit_log a join iam.users u on u.id = a.actor_id
+                              where a.action = 'file.downloaded' and a.object_id = @fileId and u.username = @reviewer)
+                """, new { fileId, reviewer }), $"{reviewer}'s download was not audited");
+        }
+        // a person outside the case reads neither the case nor its document
+        foreach (var outsider in new[] { "pm.mohammadi", "fin.treasury" })
+        {
+            var client = await S.As(outsider);
+            Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync($"/api/instances/{c.Id}")).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync($"/api/files/{fileId}")).StatusCode);
+        }
     }
 }

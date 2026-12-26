@@ -27,7 +27,7 @@ namespace Raval.Modules.Forms.Services;
 /// The same SQL predicate serves lists, counts, search, exports, suggestions and single-record checks, so a record is
 /// never visible in one place and hidden in another. Queries join <c>iam.securables rs on rs.id = r.securable_id</c>.
 /// </summary>
-public sealed class RecordSecurity(Db db, AccessService access)
+public sealed class RecordSecurity(Db db, AccessService access, IEnumerable<Raval.Core.Forms.ICaseSteps> caseSteps)
 {
     public const string Join = "left join iam.securables rs on rs.id = r.securable_id";
 
@@ -264,14 +264,29 @@ public sealed class RecordSecurity(Db db, AccessService access)
     /// <summary>
     /// Whether the person may edit one record as the record page decides it (permissions.edit): not in the recycle bin,
     /// EditItems on it through the same predicate as every list and, for a record of a process case, ManageLists as well —
-    /// such a record is edited from the kartable. What the record page grants its editors (attaching as one, removing
-    /// files others attached) follows it, never EditItems alone.
+    /// such a record is edited from the kartable — and no open step of its case about them (<see cref="AboutThem"/>). What
+    /// the record page grants its editors (attaching as one, removing files others attached) follows it, never EditItems alone.
+    /// <paramref name="about"/>: <see cref="AboutThem"/> when the caller has asked it already (the record page).
     /// </summary>
-    public async Task<bool> CanEdit(UserContext who, FormRow form, ParsedSchema schema, RecordRow row, NpgsqlTransaction? tx = null, CancellationToken ct = default)
+    public async Task<bool> CanEdit(UserContext who, FormRow form, ParsedSchema schema, RecordRow row, NpgsqlTransaction? tx = null, CancellationToken ct = default,
+        bool? about = null)
     {
         if (row.DeletedAt is not null || !await Can(who, form, schema, row.Id, Perm.EditItems, tx, ct)) return false;
-        return row.ProcessInstanceId is null || who.IsSystem || (await RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ManageLists);
+        if (row.ProcessInstanceId is null || who.IsSystem) return true;
+        return (await RecordPerms(who, form, row.SecurableId, ct)).Has(Perm.ManageLists) && !(about ?? await AboutThem(who, row, ct));
     }
+
+    /// <summary>
+    /// Whether an open step of the record's case — or of a case of its call tree — is about the person (<see cref="Raval.Core.Forms.StepSubject"/>):
+    /// while it is open they change the case's record outside its steps no more than they manage the case — not by an edit,
+    /// a board's move, a bulk change, a new owner, a delete or a restore. Its managers do. Never for the system or a record of no case.
+    /// </summary>
+    public async Task<bool> AboutThem(UserContext who, RecordRow row, CancellationToken ct = default) =>
+        row.ProcessInstanceId is { } instance && (await CasesAboutThem(who, [instance], ct)).Count > 0;
+
+    /// <summary>The cases among <paramref name="instances"/> an open step of which is about the person (<see cref="AboutThem"/>, for a page of records).</summary>
+    public async Task<IReadOnlySet<Guid>> CasesAboutThem(UserContext who, IReadOnlyCollection<Guid> instances, CancellationToken ct = default) =>
+        who.IsSystem || instances.Count == 0 || caseSteps.FirstOrDefault() is not { } steps ? new HashSet<Guid>() : await steps.AboutThem(who, instances, ct);
 
     /// <summary>Whether the person reads one record through its permissions (<see cref="InternalPredicate"/>): reads and
     /// writes its internal comments.</summary>

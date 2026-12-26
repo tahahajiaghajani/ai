@@ -63,7 +63,9 @@ describe("pickedValue", () => {
 describe("the picker's calendar", () => {
   const iso = (g: { gy: number; gm: number; gd: number }) => `${g.gy}-${String(g.gm).padStart(2, "0")}-${String(g.gd).padStart(2, "0")}`;
 
-  it("is the 33-year arithmetic every day from 1200/01/01 to 1700/12/29, weekdays included", () => {
+  // some 183,000 days, each through react-date-object: a few seconds on a quiet machine, 25 s and more on a busy one —
+  // its own timeout (the file's other tests keep the config's)
+  it("is the 33-year arithmetic every day from 1200/01/01 to 1700/12/29, weekdays included", { timeout: 120_000 }, () => {
     const wrong: string[] = [];
     let jdn = new DateObject({ calendar: JALALI_CALENDAR, year: 1200, month: 1, day: 1 }).toJulianDay();
     for (let jy = 1200; jy <= 1700; jy++)

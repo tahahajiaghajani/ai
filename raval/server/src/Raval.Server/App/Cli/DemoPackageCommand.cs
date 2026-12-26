@@ -85,28 +85,30 @@ internal static class DemoPackageCommand
         var (user, password, _) = Backups.Credentials(live);
         log.Secret(password);
         log.Secret(live.Db.Password);
-        string Cs(string db, string u, string? p) => PgServer.ConnectionString(live.Db.Host, live.Db.Port, db, u, p ?? "", 15);
+        // the superuser (the account that creates databases) searches pg_catalog alone, the application's account as it runs
+        string AdminCs(string db) => PgServer.AdminConnectionString(live.Db.Host, live.Db.Port, db, user, password, 15);
+        string AppCs(string db) => PgServer.ConnectionString(live.Db.Host, live.Db.Port, db, live.Db.Username, live.Db.Password ?? "", 15);
         var created = false;
         try
         {
             log.Step($"temporary database {database}");
-            await using (var c = new NpgsqlConnection(Cs("postgres", user, password)))
+            await using (var c = new NpgsqlConnection(AdminCs("postgres")))
             {
                 await c.OpenAsync(ct);
-                var (super, createdb) = await c.QuerySingleAsync<(bool, bool)>("select rolsuper, rolcreatedb from pg_roles where rolname = current_user");
+                var (super, createdb) = await c.QuerySingleAsync<(bool, bool)>("select rolsuper, rolcreatedb from pg_catalog.pg_roles where rolname = current_user");
                 if (!super && !createdb)
                     throw new SetupException($"the account {user} may not create databases: give the PostgreSQL superuser in raval.json (db.adminUsername)");
-                var leftovers = (await c.QueryAsync<string>("select datname from pg_database where datname like 'raval\\_demo\\_%' order by datname")).ToList();
+                var leftovers = (await c.QueryAsync<string>("select datname::text from pg_catalog.pg_database where datname::text like 'raval\\_demo\\_%' order by 1")).ToList();
                 if (leftovers.Count > 0) log.Warn($"temporary databases of earlier runs are still there: {string.Join(", ", leftovers)} (drop them when no run uses them)");
                 await c.ExecuteAsync($"create database {Ident(database)} owner {Ident(live.Db.Username)} encoding 'UTF8' template template0");
                 created = true;
             }
-            await using (var c = new NpgsqlConnection(Cs(database, user, password)))
+            await using (var c = new NpgsqlConnection(AdminCs(database)))
             {
                 await c.OpenAsync(ct);
                 foreach (var ext in InstallNames.Current.Extensions)
                 {
-                    try { await c.ExecuteAsync($"create extension if not exists {Ident(ext)}"); }
+                    try { await c.ExecuteAsync($"create extension if not exists {Ident(ext)} schema public"); }
                     catch (PostgresException e) { log.Warn($"extension {ext}: {e.MessageText}"); }
                 }
             }
@@ -140,7 +142,7 @@ internal static class DemoPackageCommand
             }
 
             log.Step("emptying the audit history and the temporary server's own traces");
-            await using (var c = new NpgsqlConnection(Cs(database, live.Db.Username, live.Db.Password)))
+            await using (var c = new NpgsqlConnection(AppCs(database)))
             {
                 await c.OpenAsync(ct);
                 await Clean(c, ct);
@@ -157,7 +159,7 @@ internal static class DemoPackageCommand
             {
                 try
                 {
-                    await using var c = new NpgsqlConnection(Cs("postgres", user, password));
+                    await using var c = new NpgsqlConnection(AdminCs("postgres"));
                     await c.OpenAsync(CancellationToken.None);
                     await c.ExecuteAsync($"drop database if exists {Ident(database)} with (force)");
                     log.Info($"temporary database {database} dropped");
@@ -247,7 +249,9 @@ internal static class DemoPackageCommand
     /// <summary>
     /// The temporary server's history, which the demo does not need: the audit tables (append-only for the application:
     /// their guards are disabled around the deletion, as a migration that rewrites audit rows does), finished and
-    /// recurring jobs, sessions, the health alerts it raised for itself and their notices, and backups (none run).
+    /// recurring jobs, sessions, the health alerts it raised for itself and their notices, and backups (none run) — and the
+    /// changes still waiting for their watchers' digest: they happened days before the build, and a digest sent at the
+    /// package's first start would read in the bell as news of that moment.
     /// What the people did — cases, records, comments, notifications — stays.
     /// </summary>
     internal static async Task Clean(NpgsqlConnection c, CancellationToken ct)
@@ -271,6 +275,7 @@ internal static class DemoPackageCommand
             delete from core.notifications where kind = 'system.alert';
             delete from core.health_alerts;
             delete from core.backups;
+            delete from forms.watch_events;
             """, transaction: tx, cancellationToken: ct));
         await tx.CommitAsync(ct);
     }

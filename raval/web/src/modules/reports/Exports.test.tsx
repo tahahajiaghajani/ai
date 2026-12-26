@@ -221,6 +221,26 @@ describe("a report's PDF", () => {
     await asked.unmount();
   });
 
+  it("is drawn in the colours on the screen, saved or not: the visual's colours go with the saved report's and the question's", async () => {
+    fakeApi({});
+    const files = pdfFiles("وام‌ها.pdf");
+    const visual = { type: "bar", colors: { m0: "error" }, categoryColors: { "تهران": "success" }, goals: { m0: { target: 5 } } };
+    const saved = await renderRoutes([{ path: "/", element: theme(<ReportView output={output(true)} title="وام‌ها" reportId="r1" visual={visual} />) }], "/");
+    await waitFor(() => !!saved.div.querySelector(".rpt-chart-card"), "the report");
+    await exportItem(saved.div, "PDF");
+    await waitFor(() => files.length === 1, "the saved report's PDF");
+    const colors = { colors: { m0: "error" }, categoryColors: { "تهران": "success" } };
+    expect(files[0]).toEqual({ method: "POST", path: "/reports/r1/pdf", query: "", body: { chart: "bar", visual: colors } });
+    await saved.unmount();
+
+    const asked = await renderRoutes([{ path: "/", element: theme(<ReportView output={output(true)} title="پرسش من" visual={visual} />) }], "/");
+    await waitFor(() => !!asked.div.querySelector(".rpt-chart-card"), "the question");
+    await exportItem(asked.div, "PDF");
+    await waitFor(() => files.length === 2, "the question's PDF");
+    expect(files[1]).toEqual({ method: "POST", path: "/reports/pdf", query: "", body: { spec: { ...output(true).spec, chart: "bar" }, title: "پرسش من", visual: colors } });
+    await asked.unmount();
+  });
+
   it("refused, is a message and nothing is saved", async () => {
     fakeApi({});
     const files = pdfFiles("وام‌ها.pdf", true);

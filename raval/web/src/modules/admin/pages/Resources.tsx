@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Card, Col, Descriptions, Progress, Row, Space, Table, Tag, Tooltip, Typography } from "antd";
+import { Card, Col, Descriptions, Progress, Row, Space, Table, Tag, Tooltip, Typography, theme } from "antd";
 import ReactECharts from "echarts-for-react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/app/api";
@@ -20,6 +20,7 @@ interface Sample { t: number; cpu: number; mem: number }
 
 /** Live CPU, memory, pressure, queue lanes and AI status (polled every 3 seconds). */
 export default function ResourcesPage() {
+  const { token } = theme.useToken();
   const q = useQuery({ queryKey: ["admin-resources"], queryFn: () => api.get<any>("/admin/resources"), refetchInterval: 3000 });
   const [history, setHistory] = useState<Sample[]>([]);
   const last = useRef<string>("");
@@ -62,7 +63,7 @@ export default function ResourcesPage() {
               <Card size="small" title="حافظه">
                 <Space align="center" size="large">
                   <Progress type="dashboard" percent={Math.round(s.memoryLoadPercent)} format={(p) => `${faNum(p ?? 0)}٪`}
-                    status={pressure === "critical" ? "exception" : undefined} strokeColor={pressure === "high" ? "#faad14" : undefined} />
+                    status={pressure === "critical" ? "exception" : undefined} strokeColor={pressure === "high" ? token.colorWarning : undefined} />
                   <div>
                     <div>آزاد: {faNum(s.availableRamMb)} از {faNum(s.totalRamMb)} مگابایت</div>
                     <div className="muted">روال: {faNum(s.processWorkingSetMb)} مگابایت (GC {faNum(s.gcHeapMb)})</div>

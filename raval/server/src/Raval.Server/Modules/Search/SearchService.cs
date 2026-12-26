@@ -1,3 +1,4 @@
+using System.Data;
 using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Dapper;
@@ -7,6 +8,8 @@ using Raval.Core.Data;
 using Raval.Core.Persian;
 using Raval.Modules.Bpm.Api;
 using Raval.Modules.Documents;
+using Raval.Modules.Forms.Model;
+using Raval.Modules.Forms.Print;
 using Raval.Modules.Forms.Services;
 
 namespace Raval.Modules.Search;
@@ -25,10 +28,15 @@ namespace Raval.Modules.Search;
 /// <item>forms and workspaces the person may browse, by name.</item>
 /// </list>
 /// Ranked (an exact number first, then the words' rank, then the latest) and capped (<c>limit</c> per group, and
-/// <c>more</c> when there are others). The statements do not grow with the number of forms — after a permission change
-/// too: the securables and ACLs of the forms are read at once (<see cref="AccessService.Warm"/>) — and every group runs
-/// within what is left of <see cref="SearchLimits.Budget"/> (at most <see cref="SearchLimits.GroupBudget"/>): a group that
-/// does not finish in time is answered empty with <c>timedOut</c>, the others still come.
+/// <c>more</c> when there are others). A record or document found by words its title does not show carries an
+/// <c>excerpt</c> (<see cref="Excerpt"/>): a short piece of the text it was found by, the words marked — taken only from
+/// what the search reads for the person (a record's values its search text holds, read in the snapshot of the statement
+/// that found it; the texts of the document version they read). The statements do not grow with the number of forms —
+/// after a permission change too: the securables and ACLs of the forms are read at once (<see cref="AccessService.Warm"/>)
+/// — and every group runs within what is left of <see cref="SearchLimits.Budget"/> (at most
+/// <see cref="SearchLimits.GroupBudget"/>): a group that does not finish in time is answered empty with <c>timedOut</c>,
+/// the others still come; records found before the time ran out — reading their excerpts' values included — come
+/// without their excerpts.
 /// </summary>
 public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, RecordSecurity security, AccessService access,
     ProcessQueries processes, DocAccess documents, SearchLimits limits)
@@ -117,11 +125,76 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
     {
         public Guid Id { get; set; }
         public Guid FormId { get; set; }
+        public int FormVersion { get; set; }
         public string? Number { get; set; }
         public string? Title { get; set; }
         public string Status { get; set; } = "";
         public DateTime UpdatedAt { get; set; }
         public bool Exact { get; set; }
+    }
+
+    /// <summary>At most this many characters of a record's values are read for its excerpt: the first of each value, and no
+    /// further value once that many are read (as its search text, <see cref="ValueText.Search"/>, ends after a whole field).
+    /// The database sends each value cut there too (<see cref="ExcerptValues"/>), and only of the records shown.</summary>
+    internal const int ExcerptChars = 100_000;
+
+    /// <summary>
+    /// The values of a record (<paramref name="data"/>, a jsonb expression) as an excerpt reads them: only the fields
+    /// <paramref name="reads"/> names (a jsonb object of how each reads, <see cref="Reads"/>), each sent only as far as its
+    /// first <c>@chars</c> characters of the text the excerpt reads of it, counted by that text, never by its JSON: a grid
+    /// with only the columns its text reads, as many rows as hold that many characters, each cell only what its text is
+    /// made of — a person's or a file's name, not its id (<c>forms.excerpt_grid</c>, migration 0196); a list of people,
+    /// files, records or options as far as its text holds them, people and files by their names (<c>forms.excerpt_list</c>);
+    /// another value depth first (<c>forms.excerpt_cut</c>, migration 0194: a text cut there, a list only its first members)
+    /// — a value of megabytes is never sent whole. A value other than a grid whose stored form is no longer than that is sent
+    /// as it is.
+    /// </summary>
+    internal static string ExcerptValues(string data, string reads) => $$"""
+        (select coalesce(jsonb_object_agg(e.key, case
+                  when f.value ->> 't' = 'grid' then forms.excerpt_grid(e.value, f.value -> 'c', @chars)
+                  when pg_column_size(e.value) <= @chars then e.value
+                  when f.value ->> 't' in ('names', 'lookup', 'options') and jsonb_typeof(e.value) = 'array'
+                    then (forms.excerpt_list(e.value, f.value, @chars)).kept
+                  else forms.excerpt_cut(e.value, @chars) end), '{}'::jsonb)
+         from jsonb_each({{data}}) e join jsonb_each({{reads}}) f on f.key = e.key)
+        """;
+
+    /// <summary>What an excerpt reads of a record of <paramref name="schema"/> (<see cref="ExcerptValues"/>): the fields its
+    /// search text holds (<see cref="ValueText.SearchFields"/>), each as <see cref="How"/> says it reads, of a grid the
+    /// columns its text reads (<see cref="ValueText.GridColumns"/>) — a grid none of whose columns it reads is not read at
+    /// all.</summary>
+    internal static JsonObject Reads(ParsedSchema schema, ParsedSchema current)
+    {
+        var reads = new JsonObject();
+        foreach (var f in ValueText.SearchFields(schema, current))
+        {
+            if (f.Type != "grid") { reads[f.Key] = How(f); continue; }
+            var columns = ValueText.GridColumns(f, current.Field(f.Key)).Select(c =>
+            {
+                var how = How(c);
+                how["k"] = c.Key;
+                return (JsonNode?)how;
+            }).ToArray();
+            if (columns.Length > 0) reads[f.Key] = new JsonObject { ["t"] = "grid", ["c"] = new JsonArray(columns) };
+        }
+        return reads;
+    }
+
+    /// <summary>How the database reads the text of a value of <paramref name="f"/> (<see cref="ValueText.TextKind"/>), and
+    /// of a choice the length of its options' labels by their values (<see cref="FieldDef.OptionLabel"/>: the first option
+    /// of a value; a value of none is read as it is).</summary>
+    internal static JsonObject How(FieldDef f)
+    {
+        var how = new JsonObject { ["t"] = ValueText.TextKind(f) };
+        if (FieldTypes.Choice.Contains(f.Type) && f.Options is { Count: > 0 } options)
+        {
+            var labels = new JsonObject();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var o in options)
+                if (o.Value is not null && seen.Add(o.Value) && o.Label is not null) labels[o.Value] = o.Label.Length;
+            how["o"] = labels;
+        }
+        return how;
     }
 
     private async Task<Group> Records(UserContext who, string text, int size, List<(FormRow Form, Perm Perms)> visible, CancellationToken ct)
@@ -131,24 +204,71 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         var args = new DynamicParameters();
         var readable = await security.AcrossForms(who, current, Perm.ViewItems, args, ct);
         if (readable == "false") return Group.Empty;
+        // the excerpts' words: none, no excerpts and no values read
+        var words = SearchWords.Of(text, SearchForm.Records);
         args.Add("q", text);
         args.Add("limit", size + 1);
-        // the number: the records_number_norm_idx expression; the words: records_search_idx — then each form's own rules
-        var hits = (await db.Query<RecordHit>($"""
-            select r.id, r.form_id, r.number, r.title, r.status, r.updated_at,
-                   (r.number is not null and core.fa_normalize(r.number) = core.fa_normalize(@q)) as exact
-            from forms.records r {RecordSecurity.Join}
-            where r.deleted_at is null
-              and ((r.number is not null and core.fa_normalize(r.number) = core.fa_normalize(@q)) or r.search @@ core.fa_tsquery(@q))
-              and {readable}
-            order by exact desc, coalesce(ts_rank(r.search, core.fa_tsquery(@q)), 0) desc, r.updated_at desc, r.id
-            limit @limit
-            """, args, ct)).ToList();
+        var currentOf = current.ToDictionary(c => c.Form.Id, c => c.Schema);
+        // one snapshot (REPEATABLE READ) for the records found and the values their excerpts read: the values are of the
+        // very rows found and admitted — a change committed since, a record moved where the person may not read it, is
+        // never read — yet read by a statement of their own, which the group's time may cut short without the records found
+        List<RecordHit> hits = [];
+        Dictionary<Guid, JsonObject> values = [];
+        Dictionary<(Guid, int), ParsedSchema> versions = [];
+        await using (var c = await db.OpenAsync(ct))
+        await using (var tx = await c.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct))
+        {
+            var committed = new AfterCommitWork();
+            var whole = await db.Within(tx, async () =>
+            {
+                // the number: the records_number_norm_idx expression; the words: records_search_idx — then each form's own rules
+                hits = (await db.Query<RecordHit>($"""
+                    select r.id, r.form_id, r.form_version, r.number, r.title, r.status, r.updated_at,
+                           (r.number is not null and core.fa_normalize(r.number) = core.fa_normalize(@q)) as exact
+                    from forms.records r {RecordSecurity.Join}
+                    where r.deleted_at is null
+                      and ((r.number is not null and core.fa_normalize(r.number) = core.fa_normalize(@q)) or r.search @@ core.fa_tsquery(@q))
+                      and {readable}
+                    order by exact desc, coalesce(ts_rank(r.search, core.fa_tsquery(@q)), 0) desc, r.updated_at desc, r.id
+                    limit @limit
+                    """, args, ct)).ToList();
+                // the excerpts: of the records shown whose title and number do not hold every word, the values their search
+                // text holds as their version and the form's current version let them be searched — past the group's time,
+                // the records found without them
+                if (words is null) return true;
+                try
+                {
+                    var wanted = hits.Take(size).Where(h => !Excerpts.Shows(words, SearchForm.Records, $"{h.Title} {h.Number}")).ToList();
+                    if (wanted.Count == 0) return true;
+                    versions = await schemas.Versions(wanted.Select(h => (h.FormId, h.FormVersion)), ct);
+                    var reads = new JsonObject();
+                    foreach (var h in wanted)
+                        if (versions.TryGetValue((h.FormId, h.FormVersion), out var schema))
+                            reads[h.Id.ToString()] = Reads(schema, currentOf[h.FormId]);
+                    if (reads.Count == 0) return true;
+                    values = (await db.Query<(Guid Id, JsonObject Data)>($"""
+                        select r.id, {ExcerptValues("r.data", "s.value")} as data
+                        from forms.records r join jsonb_each(@reads) s on s.key = r.id::text
+                        where r.id = any(@ids)
+                        """, new { reads = new Jsonb(reads), ids = wanted.Select(h => h.Id).ToArray(), chars = ExcerptChars }, ct))
+                        .ToDictionary(v => v.Id, v => v.Data);
+                    return true;
+                }
+                catch (Exception e) when (ct.IsCancellationRequested && IsCancel(e)) { return false; }
+            }, committed);
+            // a statement cut short ended the transaction: nothing to commit
+            if (whole)
+            {
+                await tx.CommitAsync(CancellationToken.None);
+                committed.Run();
+            }
+        }
         var byId = visible.ToDictionary(v => v.Form.Id, v => v.Form);
-        return Cap(hits.Select(h =>
+        var shown = hits.Take(size).ToList();
+        return new Group(shown.Select(h =>
         {
             var form = byId[h.FormId];
-            return new JsonObject
+            var item = new JsonObject
             {
                 ["id"] = h.Id,
                 ["formId"] = h.FormId,
@@ -161,7 +281,37 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
                 ["exact"] = h.Exact,
                 ["link"] = $"/forms/{h.FormId}/records/{h.Id}",
             };
-        }).ToList(), size);
+            if (words is not null && !ct.IsCancellationRequested && versions.TryGetValue((h.FormId, h.FormVersion), out var schema)
+                && values.TryGetValue(h.Id, out var data)
+                && Excerpts.Of(words, SearchForm.Records, $"{h.Title} {h.Number}", RecordSources(schema, data, currentOf[h.FormId])) is { } excerpt)
+                item["excerpt"] = excerpt.ToJson();
+            return item;
+        }).ToList(), hits.Count > size);
+    }
+
+    /// <summary>
+    /// The texts a record's excerpt (<see cref="Excerpts.Of"/>) is taken from: the values its search text holds and nothing
+    /// else (<see cref="ValueText.SearchParts"/>: no sensitive value, masked or not, no field hidden from anyone, no
+    /// comment), read by the record's version and by the form's current version as it is now — a field made sensitive or
+    /// hidden since stays out also before the record's search text is rewritten — each value after its field's label, the
+    /// first <see cref="ExcerptChars"/> of each (a grid's text made only so far) and none past that many in all (read as
+    /// they are asked for: the excerpt stops at a value holding every word of the search).
+    /// </summary>
+    internal static IEnumerable<ExcerptSource> RecordSources(ParsedSchema schema, JsonObject data, ParsedSchema current)
+    {
+        var read = 0;
+        string? last = null;
+        foreach (var (field, value) in ValueText.SearchParts(schema, data, current, ExcerptChars))
+        {
+            if (last is not null && last != field.Key && read > ExcerptChars) yield break;
+            last = field.Key;
+            var text = field.Type == "richtext" ? PrintText.Html(Cut(value)) : value;
+            text = Cut(text);
+            read += text.Length;
+            yield return new ExcerptSource(field.Label, text,
+                PersianDigits: field.Type is "number" or "currency" or "percent" or "rating" or "slider" or "date" or "datetime");
+        }
+        static string Cut(string s) => s.Length > ExcerptChars ? s[..ExcerptChars] : s;
     }
 
     // ------------------------------------------------------------------ cases
@@ -227,6 +377,12 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         public Guid LibraryId { get; set; }
         public string LibraryName { get; set; } = "";
         public DateTime UpdatedAt { get; set; }
+        /// <summary>The version the person reads (<see cref="ReadScope.Joins"/>), and the summary only when it is of that
+        /// version (<see cref="DocumentService.WordsSql"/>).</summary>
+        public Guid? Vid { get; set; }
+        public string? Summary { get; set; }
+        public string[]? Tags { get; set; }
+        public JsonObject? Metadata { get; set; }
     }
 
     private async Task<Group> Documents(UserContext who, string text, int size, CancellationToken ct)
@@ -240,7 +396,8 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         // the documents whose words or content hold the text (documents_search_idx, chunks_tsv_idx), then the read scope and
         // the list's own rule on the version the person reads; a part of a file name inside a word is left to the library page
         var hits = (await db.Query<DocumentHit>($"""
-            select d.id, d.name, d.title, d.library_id, l.name as library_name, d.updated_at
+            select d.id, d.name, d.title, d.library_id, l.name as library_name, d.updated_at, vis.vid,
+                   case when d.summary_version_id = vis.vid then d.summary end as summary, d.tags, d.metadata
             from docs.documents d {scope.Joins}
             where d.id in (select x.id from docs.documents x where x.deleted_at is null and x.search @@ core.fa_tsquery(@q)
                            union select c.document_id from docs.chunks c where c.tsv @@ core.fa_tsquery(@q))
@@ -248,17 +405,65 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
             order by coalesce(ts_rank({DocumentService.WordsSql}, core.fa_tsquery(@q)), 0) desc, d.updated_at desc, d.id
             limit @limit
             """, args, ct)).ToList();
-        return Cap(hits.Select(h => new JsonObject
+        var shown = hits.Take(size).ToList();
+        // the excerpts: of each document's content, the passage of the version the person reads that the search finds best
+        var words = SearchWords.Of(text, SearchForm.Documents);
+        var vids = shown.Where(h => h.Vid is not null).Select(h => h.Vid!.Value).Distinct().ToArray();
+        var passages = words is null || vids.Length == 0 ? [] : (await db.Query<(Guid VersionId, string? Heading, string Content)>("""
+            select distinct on (c.version_id) c.version_id, c.heading, c.content
+            from docs.chunks c
+            where c.version_id = any(@vids) and c.tsv @@ core.fa_tsquery(@q)
+            order by c.version_id, ts_rank(c.tsv, core.fa_tsquery(@q)) desc, c.ord
+            """, new { vids, q = DocText.IndexNormalize(text) }, ct)).ToDictionary(c => c.VersionId, c => (c.Heading, c.Content));
+        var libraryOf = libraries.ToDictionary(l => l.Id);
+        return new Group(shown.Select(h =>
         {
-            ["id"] = h.Id,
-            ["name"] = h.Name,
-            ["title"] = h.Title,
-            ["libraryId"] = h.LibraryId,
-            ["libraryName"] = h.LibraryName,
-            ["updatedAt"] = h.UpdatedAt,
-            ["link"] = $"/documents/{h.Id}",
-        }).ToList(), size);
+            var item = new JsonObject
+            {
+                ["id"] = h.Id,
+                ["name"] = h.Name,
+                ["title"] = h.Title,
+                ["libraryId"] = h.LibraryId,
+                ["libraryName"] = h.LibraryName,
+                ["updatedAt"] = h.UpdatedAt,
+                ["link"] = $"/documents/{h.Id}",
+            };
+            var passage = h.Vid is { } vid && passages.TryGetValue(vid, out var p) ? p : default((string? Heading, string Content)?);
+            if (words is not null && Excerpts.Of(words, SearchForm.Documents, string.IsNullOrWhiteSpace(h.Title) ? h.Name : h.Title,
+                    DocumentTexts(h, passage, libraryOf.GetValueOrDefault(h.LibraryId))) is { } excerpt)
+                item["excerpt"] = excerpt.ToJson();
+            return item;
+        }).ToList(), hits.Count > size);
     }
+
+    /// <summary>
+    /// The texts a document may be shown by, those the search reads for the person (<see cref="DocumentService.TextMatchSql"/>):
+    /// the summary when it is of the version they read, the passage of that version's content, its tags and metadata, and
+    /// its file name when a title is shown instead — never a newer draft's text or summary for a reader of the published version.
+    /// </summary>
+    private static IEnumerable<ExcerptSource> DocumentTexts(DocumentHit h, (string? Heading, string Content)? passage, LibraryRow? library)
+    {
+        if (!string.IsNullOrWhiteSpace(h.Summary)) yield return new("خلاصه", h.Summary);
+        if (passage is { } p)
+        {
+            yield return new(null, p.Content, Joined: true);
+            if (!string.IsNullOrWhiteSpace(p.Heading)) yield return new(null, p.Heading);
+        }
+        if (h.Tags is { Length: > 0 } tags) yield return new("برچسب‌ها", string.Join("، ", tags));
+        foreach (var (key, value) in h.Metadata ?? [])
+            if (MetadataText(value) is { Length: > 0 } t)
+                yield return new(library?.Parsed.Columns.FirstOrDefault(c => c.Key == key)?.Label, t);
+        if (!string.IsNullOrWhiteSpace(h.Title)) yield return new("نام فایل", h.Name, Joined: true);
+    }
+
+    /// <summary>A metadata value as text: a value as it is, a person or an option by its name, a list joined.</summary>
+    private static string? MetadataText(JsonNode? v) => v switch
+    {
+        JsonValue => J.Text(v),
+        JsonObject o => J.Str(o, "name") ?? J.Str(o, "label"),
+        JsonArray a => string.Join("، ", a.Select(MetadataText).Where(t => !string.IsNullOrEmpty(t))),
+        _ => null,
+    };
 
     // ------------------------------------------------------------------ forms and workspaces
 
@@ -286,10 +491,13 @@ public sealed class SearchService(Db db, FormStore forms, FormSchemas schemas, R
         }).ToList(), size);
     }
 
-    /// <summary>Where a form opens for the person, as the workspace's forms tab opens it.</summary>
+    /// <summary>Where a form opens for the person, as the workspace's forms tab opens it: its records for a reader, its fill
+    /// page for whoever adds records there (<see cref="FormStore.Submittable"/>), their own records on a published form they
+    /// fill only through its process, the designer otherwise.</summary>
     public static string FormLink(FormRow f, Perm p) =>
         p.Has(Perm.ViewItems) || f.Kind == "list" ? $"/forms/{f.Id}/records"
-        : f.CurrentVersion is not null ? $"/forms/{f.Key}/new"
+        : FormStore.Submittable(f, p) ? $"/forms/{f.Key}/new"
+        : f.CurrentVersion is not null ? $"/forms/{f.Id}/records"
         : $"/forms/{f.Id}/design";
 
     private sealed class WorkspaceHit

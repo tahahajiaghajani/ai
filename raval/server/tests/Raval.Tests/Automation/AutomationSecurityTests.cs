@@ -2,8 +2,10 @@ using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Raval.Core.Access;
+using Raval.Core.Forms;
 using Raval.Modules.Automation.Model;
 using Raval.Modules.Automation.Services;
+using Raval.Tests.Bpm;
 using Raval.Tests.Forms;
 using Raval.Tests.Infrastructure;
 using static Raval.Tests.Automation.Rules;
@@ -312,6 +314,142 @@ public class AutomationSecurityTests(AutomationTestApp app) : IClassFixture<Auto
         var check = await w.Designer.PostJson("/api/automation/rules/validate", new { rule = Rule(new { type = "setField", field = "nope", value = 1 }) });
         Assert.False(check["valid"]!.GetValue<bool>());
         Assert.Contains("در فرم نیست", Str(check["errors"]!["actions.0"]![0]));
+    }
+
+    // ------------------------------------------------------------------------------------------ the person a case is about
+
+    private static async Task<JsonNode> Ok(Task<HttpResponseMessage> call)
+    {
+        var r = await call;
+        var text = await r.Content.ReadAsStringAsync();
+        Assert.True(r.IsSuccessStatusCode, $"{r.RequestMessage?.Method} {r.RequestMessage?.RequestUri}: {(int)r.StatusCode} {text}");
+        return string.IsNullOrEmpty(text) ? new JsonObject() : JsonNode.Parse(text)!;
+    }
+
+    /// <summary>A workspace of its own whose loan form starts a case: the case's step «تحویل کار» goes to the manager of the
+    /// person in «کارشناس» and is about that person (a manager rule with skipSubject: StepSubject).</summary>
+    private async Task<(Guid Workspace, Guid Securable, Guid Form, Guid Process)> Clearance(AutomationWorld w, string tag)
+    {
+        var ws = await FormsKit.Workspace(w.Admin, tag);
+        var securable = Guid.Parse(Str((await w.Admin.GetJson($"/api/workspaces/{ws}"))["securableId"]));
+        var form = await FormsKit.Form(w.Admin, ws, tag + "-case", AutomationWorld.LoanSchema);
+        var process = (await w.Admin.PostJson("/api/processes", new { workspaceId = ws, key = tag + "proc", name = "تسویه‌حساب " + tag }))["id"]!.GetValue<Guid>();
+        var rule = new { rule = "personManager", variable = "reviewer", skipSubject = true, subjectVariable = "reviewer" };
+        var xml = B.Doc($$"""
+            {{B.Start("start", new { form = new { key = tag + "-case" } })}}{{B.User("handover", new { assignment = rule }, "تحویل کار")}}{{B.End()}}
+            {{B.Flows("start", "handover", "end")}}
+            """);
+        await Ok(w.Admin.PutAsJsonAsync($"/api/processes/{process}/draft", new { xml }));
+        await Ok(w.Admin.PostAsJsonAsync($"/api/processes/{process}/publish", new { note = "نسخهٔ نخست" }));
+        return (ws, securable, form, process);
+    }
+
+    /// <summary>A case about <paramref name="subject"/>, started by the administrator: its record and its open step (the
+    /// branch manager's: the subject's manager).</summary>
+    private async Task<(Guid Record, Guid Task)> CaseAbout(AutomationWorld w, Guid process, Guid subject)
+    {
+        var id = (await w.Admin.PostJson($"/api/processes/{process}/start", new { data = new { customer = "تسویه‌حساب", reviewer = subject.ToString() } }))["instanceId"]!.GetValue<Guid>();
+        var record = await app.Database.Db.Scalar<Guid>("select record_id from bpm.instances where id = @id", new { id });
+        var task = await app.Database.Db.One<(Guid Id, Guid? AssigneeId, Guid[] Subjects)>(
+            "select id, assignee_id, subjects from bpm.tasks where instance_id = @id and status = 'open'", new { id });
+        Assert.Equal(w.ManagerId, task.AssigneeId);
+        Assert.Equal([subject], task.Subjects);
+        return (record, task.Id);
+    }
+
+    /// <summary>
+    /// The person an open step of a case is about gives the case's record no new owner through a rule of theirs, as the
+    /// record's own PATCH refuses them (StepSubject): the rule runs as them, and the owner it would choose gets what an owner
+    /// has of the record. Its run fails with why and changes nothing; once the step is done the rule gives the record its owner.
+    /// </summary>
+    [DbFact]
+    public async Task ARuleOfThePersonACaseIsAboutGivesItsRecordNoNewOwner()
+    {
+        var w = await World();
+        var (ws, securable, form, process) = await Clearance(w, "subjown");
+        var subject = await app.CreateUser("subjown_staff", managerId: w.ManagerId, displayName: "کارمند مورد بررسی");
+        await app.Grant(securable, subject, BuiltinLevels.Design.Id);
+        using var staff = await app.Login("subjown_staff");
+        var (rec, task) = await CaseAbout(w, process, subject);
+        var before = await app.RecordMeta(rec);
+        var patch = await staff.PatchAsJsonAsync($"/api/forms/{form}/records/{rec}",
+            new { set = new JsonObject { ["$owner"] = w.OutsiderId.ToString() }, expectedVersion = before.Version });
+        Assert.Equal(403, (int)patch.StatusCode);
+        Assert.Contains(StepSubject.Code, await patch.Text());
+
+        var rule = await Create(staff, new
+        {
+            workspaceId = ws, formId = form, name = "واگذاری", trigger = new { type = "manual", label = "واگذاری" },
+            actions = new object[] { new { type = "setOwner", source = "user", user = new { id = w.OutsiderId } } },
+        });
+        await Ok(w.Admin.PostAsJsonAsync($"/api/automation/rules/{rule}/run", new { recordId = rec }));
+        await app.RunJobs();
+        var run = Assert.Single(await app.Runs(rule));
+        Assert.True(run.Status == "failed" && run.Error == StepSubject.ManagedByOthers,
+            $"the run: {run.Status} «{run.Error}»; the record's owner was {before.Owner}, is now {(await app.RecordMeta(rec)).Owner}");
+        Assert.Equal(before, await app.RecordMeta(rec));
+        // the rule's dry run says the same
+        var dry = await staff.PostJson("/api/automation/dry-run", new
+        {
+            rule = new { workspaceId = ws, formId = form, name = "واگذاری", trigger = new { type = "manual", label = "واگذاری" },
+                actions = new object[] { new { type = "setOwner", source = "user", user = new { id = w.OutsiderId } } } },
+            recordId = rec,
+        });
+        Assert.Equal(StepSubject.ManagedByOthers, Str(dry["actions"]![0]!["message"]));
+
+        // once the step is done the record is theirs to give again
+        await Ok(w.Manager.PostAsJsonAsync($"/api/tasks/{task}/complete", new { }));
+        await Ok(w.Admin.PostAsJsonAsync($"/api/automation/rules/{rule}/run", new { recordId = rec }));
+        await app.RunJobs();
+        Assert.Equal("ok", (await app.Runs(rule)).Last().Status);
+        Assert.Equal(w.OutsiderId, (await app.RecordMeta(rec)).Owner);
+    }
+
+    /// <summary>
+    /// A system administrator an open step of a case is about changes the case's record through a rule of theirs no more
+    /// than by hand: a rule run as the system skips the record's permissions, not its author's being the person the case
+    /// is about — its changes of the record's fields and owner fail with why while the step is open.
+    /// </summary>
+    [DbFact]
+    public async Task ASystemRuleOfAnAdministratorACaseIsAboutChangesNotTheCasesRecord()
+    {
+        var w = await World();
+        var (ws, _, form, process) = await Clearance(w, "subjsys");
+        var subject = await app.CreateUser("subjsys_admin", admin: true, managerId: w.ManagerId, displayName: "مدیر فناوری");
+        using var it = await app.Login("subjsys_admin");
+        var (rec, task) = await CaseAbout(w, process, subject);
+        var put = await it.PutAsJsonAsync($"/api/forms/{form}/records/{rec}", new { data = new { customer = "عوض‌شده", reviewer = subject.ToString() } });
+        Assert.Equal(403, (int)put.StatusCode);
+        Assert.Contains(StepSubject.Code, await put.Text());
+
+        var fields = await Create(it, new
+        {
+            workspaceId = ws, formId = form, name = "یادداشت", runAs = "system", trigger = new { type = "manual", label = "یادداشت" },
+            actions = new object[] { new { type = "setField", field = "note", mode = "value", value = "با قاعدهٔ سامانه" } },
+        });
+        var owner = await Create(it, new
+        {
+            workspaceId = ws, formId = form, name = "واگذاری", runAs = "system", trigger = new { type = "manual", label = "واگذاری" },
+            actions = new object[] { new { type = "setOwner", source = "user", user = new { id = w.OutsiderId } } },
+        });
+        var before = await app.RecordMeta(rec);
+        foreach (var rule in new[] { fields, owner }) await Ok(w.Admin.PostAsJsonAsync($"/api/automation/rules/{rule}/run", new { recordId = rec }));
+        await app.RunJobs();
+        foreach (var rule in new[] { fields, owner })
+        {
+            var run = Assert.Single(await app.Runs(rule));
+            Assert.True(run.Status == "failed" && run.Error == StepSubject.ManagedByOthers,
+                $"the run: {run.Status} «{run.Error}»; the record's note is now «{Str((await app.Record(rec))["note"])}», its owner {(await app.RecordMeta(rec)).Owner}");
+        }
+        Assert.Equal(before, await app.RecordMeta(rec));
+
+        // once the step is done their rules change the record
+        await Ok(w.Manager.PostAsJsonAsync($"/api/tasks/{task}/complete", new { }));
+        foreach (var rule in new[] { fields, owner }) await Ok(w.Admin.PostAsJsonAsync($"/api/automation/rules/{rule}/run", new { recordId = rec }));
+        await app.RunJobs();
+        foreach (var rule in new[] { fields, owner }) Assert.Equal("ok", (await app.Runs(rule)).Last().Status);
+        Assert.Equal("با قاعدهٔ سامانه", Str((await app.Record(rec))["note"]));
+        Assert.Equal(w.OutsiderId, (await app.RecordMeta(rec)).Owner);
     }
 
     // ------------------------------------------------------------------------------------------ dry run

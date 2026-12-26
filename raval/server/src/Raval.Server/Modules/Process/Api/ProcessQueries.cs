@@ -65,7 +65,9 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             p.Roles.Where(r => r.UnitId is null).Select(r => r.RoleId.ToString()).Distinct().ToArray(), procs);
     }
 
-    /// <summary>Tasks (alias <paramref name="t"/>) one of the actors may act on: assigned, or claimable through candidates.</summary>
+    /// <summary>Tasks (alias <paramref name="t"/>) one of the actors may act on: assigned, or claimable through candidates —
+    /// never a step about the person (<see cref="TaskRow.Subjects"/>), nor one through a delegation of someone it is about
+    /// (as <see cref="ProcessEngine.ActingFor"/>).</summary>
     public static string ActorSql(List<ActorScope> actors, DynamicParameters args, string t = "t", bool claimableOnly = false, string prefix = "x")
     {
         var parts = new List<string>();
@@ -91,6 +93,10 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             }
             // maker-checker: a substitute who is the initiator (or an exclusive performer) of the case does not get its approvals
             if (i > 0) body = $"({body} and not (@a{prefix}0 = any({t}.excluded_users)))";
+            // a step about a person: not theirs however it would reach them, nor anyone's for them
+            body = i > 0
+                ? $"({body} and not (@a{prefix}0 = any({t}.subjects)) and not (@a{n} = any({t}.subjects)))"
+                : $"({body} and not (@a{n} = any({t}.subjects)))";
             parts.Add(body);
         }
         return "(" + string.Join(" or ", parts) + ")";
@@ -337,19 +343,19 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         await db.Rows("""
             select 'group:' || g.id as key, 'group' as type, g.name, count(*) as count
             from bpm.tasks t cross join lateral unnest(t.candidate_groups) cg join iam.groups g on g.id = cg
-            where t.status = 'open' and t.assignee_id is null and cg = any(@groups) and not (@me = any(t.excluded_users))
+            where t.status = 'open' and t.assignee_id is null and cg = any(@groups) and not (@me = any(t.excluded_users)) and not (@me = any(t.subjects))
             group by g.id, g.name
             union all
             select 'unit:' || ou.id, 'unit', ou.name, count(*)
             from bpm.tasks t cross join lateral unnest(t.candidate_units) cu join iam.org_units ou on ou.id = cu
-            where t.status = 'open' and t.assignee_id is null and cu = any(@units) and not (@me = any(t.excluded_users))
+            where t.status = 'open' and t.assignee_id is null and cu = any(@units) and not (@me = any(t.excluded_users)) and not (@me = any(t.subjects))
             group by ou.id, ou.name
             union all
             select 'role:' || k, 'role', r.name || ' — ' || coalesce(ou.name, 'همهٔ واحدها'), count(*)
             from bpm.tasks t cross join lateral unnest(t.candidate_role_keys) k
             join iam.roles r on r.id::text = split_part(k, ':', 1)
             left join iam.org_units ou on ou.id::text = split_part(k, ':', 2)
-            where t.status = 'open' and t.assignee_id is null and (k = any(@roleKeys) or split_part(k, ':', 1) = any(@globalRoles)) and not (@me = any(t.excluded_users))
+            where t.status = 'open' and t.assignee_id is null and (k = any(@roleKeys) or split_part(k, ':', 1) = any(@globalRoles)) and not (@me = any(t.excluded_users)) and not (@me = any(t.subjects))
             group by k, r.name, ou.name
             order by 3
             """, new { groups = a.Groups, units = a.Units, roleKeys = a.RoleKeys, globalRoles = a.GlobalRoles, me }, ct);
@@ -511,6 +517,14 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             where.Add("core.fa_normalize(coalesce(i.number, '') || ' ' || coalesce(i.title, '') || ' ' || x.error) like @q");
         }
         var manage = await GrantedInstancesSql(who, args, "i", q.ProcessId, Perm.ManageInstances, "g", ct);
+        // a case an open step of which (or of a case of its call tree) is about the person is managed by others (Rights.Subject)
+        args.Add("subjectMe", who.User?.Id ?? Guid.Empty);
+        const string AboutMe = """
+            exists(select 1 from bpm.tasks st join bpm.instances sx on sx.id = st.instance_id
+                   where (sx.root_instance_id = coalesce(i.root_instance_id, i.id) or sx.id = coalesce(i.root_instance_id, i.id))
+                     and st.status in ('open', 'waiting') and st.subjects @> array[@subjectMe]::uuid[])
+            """;
+        var about = who.IsSystem ? "false" : AboutMe;
         args.Add("size", page.SafeSize);
         args.Add("offset", page.Offset);
         var sql = string.Join(" and ", where);
@@ -519,8 +533,9 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             select x.id, x.instance_id, x.node_id, coalesce(x.kind, 'node') as kind, x.error, x.attempts, x.created_at, x.resolved_at,
                    ru.display_name as resolved_by_name, i.number, i.title, i.status as instance_status, p.id as process_id, p.name as process_name,
                    (select a.node_name from bpm.activity_log a where a.instance_id = x.instance_id and a.node_id = x.node_id order by a.id desc limit 1) as node_name,
-                   {manage} as can_manage
+                   g.manage and not g.about as can_manage, g.manage and g.about as subject
             from {From} left join iam.users ru on ru.id = x.resolved_by
+            cross join lateral (select {manage} as manage, {about} as about) g
             where {sql} order by x.created_at desc, x.id desc limit @size offset @offset
             """, args, ct);
         var total = await db.Scalar<long>($"select count(*) from {From} where {sql}", args, ct);
@@ -539,21 +554,34 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
         var kinds = await db.Rows($"""
             select coalesce(x.kind, 'node') as kind, count(*) filter (where {status}) as count from {From} where {chosen} group by 1 order by 1
             """, args, ct);
-        return new { items, total, page = page.SafePage, pageSize = page.SafeSize, facets = new { processes, nodes, kinds } };
+        // why a row marked subject is not theirs to retry or cancel (the page says it on the row)
+        return new { items, total, page = page.SafePage, pageSize = page.SafeSize, facets = new { processes, nodes, kinds }, managedByOthers = ProcessEngine.ManagedByOthers };
     }
 
     // ====================================================================================== single case rights
-    public sealed record Rights(bool View, bool Monitor, bool Manage, bool Participant, bool ManagePermissions);
+    /// <param name="Subject">ManageInstances or ManagePermissions is granted, but an open step of the case is about the person
+    /// (<see cref="ProcessEngine.AboutThem(UserContext, InstanceRow, CancellationToken)"/>): until it is done the case's
+    /// managers are others, so <paramref name="Manage"/> and <paramref name="ManagePermissions"/> are false
+    /// (<see cref="StepSubject"/>).</param>
+    public sealed record Rights(bool View, bool Monitor, bool Manage, bool Participant, bool ManagePermissions, bool Subject = false);
 
     public async Task<Rights> InstanceRights(UserContext who, InstanceRow i, ProcessRow p, CancellationToken ct)
     {
         if (who.IsSystem) return new Rights(true, true, true, true, true);
-        var manage = await engine.RowGrant(who, i, p, Perm.ManageInstances, ct);
-        var monitor = manage || await engine.RowGrant(who, i, p, Perm.MonitorInstances, ct);
+        var granted = await engine.RowGrant(who, i, p, Perm.ManageInstances, ct);
+        var monitor = granted || await engine.RowGrant(who, i, p, Perm.MonitorInstances, ct);
         var participant = await engine.IsParticipant(who, i, p, ct);
         var managePerms = await access.Has(who, i.SecurableId ?? p.SecurableId, Perm.ManagePermissions, ct);
-        return new Rights(monitor || participant, monitor, manage, participant, managePerms);
+        // neither the case nor its permissions: as one who manages its permissions they would give the case to a colleague of
+        // their choosing to manage, or take it from its managers
+        var subject = (granted || managePerms) && await engine.AboutThem(who, i, ct);
+        return new Rights(monitor || participant, monitor, granted && !subject, participant, managePerms && !subject, subject);
     }
+
+    /// <summary>The refusal of a case action to someone whose <see cref="Rights"/> do not let them manage the case.</summary>
+    public static ApiException ManageRefusal(Rights rights) => rights.Subject
+        ? new ApiException(403, ProcessEngine.SubjectRefused, ProcessEngine.ManagedByOthers)
+        : ApiException.Forbidden("مدیریت پرونده‌های این فرایند در اختیار شما نیست.");
 
     public async Task<(InstanceRow Instance, ProcessRow Process, Rights Rights)> Instance(UserContext who, Guid id, CancellationToken ct)
     {
@@ -729,6 +757,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
             form,
             actions,
             makerChecker = committeeRefusal ?? (blocked ? ProcessEngine.MakerCheckerMessage : null),
+            // why a manager of the case manages it no more while a step of it about them is open (Rights.Subject)
+            managedByOthers = rights.Subject ? ProcessEngine.ManagedByOthers : null,
             canAct = holder,
             risk = await RiskOf(who, task, ct),
             seal,
@@ -851,6 +881,8 @@ public sealed class ProcessQueries(Db db, AccessService access, ProcessEngine en
                 process = new { p.Id, p.Key, p.Name, p.SecurableId, p.CurrentVersion },
             },
             rights,
+            // why a manager of the case manages it no more while a step of it about them is open (Rights.Subject)
+            managedByOthers = rights.Subject ? ProcessEngine.ManagedByOthers : null,
             xml = version.Xml,
             activeNodes = inst.CurrentNodes,
             completedNodes = activity.Where(a => a.Ended && a.Outcome != "cancelled").Select(a => a.NodeId).Distinct(),

@@ -2,7 +2,8 @@
 // legends with the swatch after the text), Persian digits everywhere, the validated categorical palette in fixed
 // order (never cycled: extra categories fold into «سایر»), a value axis per unit (a bar, line or area chart of one
 // grouping draws two units on two axes, each measure as bars or a line; other charts show one unit at a time), thin
-// marks with a surface gap, selective labels.
+// marks with a surface gap, selective labels. A series or a category takes the colour the report's visual gives it
+// (charts/colors.ts: a measure's by its column, a grouping's value by the value), as the server's PDF draws it.
 import type { EChartsOption } from "echarts";
 import { toGregorian, toJalaali, MONTHS } from "@/lib/jalali";
 import { faDigits, faNum } from "@/lib/persian";
@@ -11,10 +12,12 @@ import type { Goal, SeriesSetting } from "../api";
 import { cellLabel, dims as dimsOf, fmt, fmtCompact, measures as measuresOf, num } from "../format";
 import { gaugeBands, gaugeScale, goalStatus, type GoalStatus } from "./goals";
 import { provinceGrouping } from "@/lib/provinces";
+import { COLOR_TOKENS, colorsOf, HUES, textOn, valueKey } from "./colors";
 
 export const FONT = "Vazirmatn, Tahoma, sans-serif";
-/** Categorical slots (validated: adjacent CVD ΔE ≥ 11.8, normal-vision ≥ 20.5 on white). */
-export const SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"];
+/** Categorical slots (validated: adjacent CVD ΔE ≥ 11.8, normal-vision ≥ 20.5 on white): the palette's hues on a light
+ * surface (charts/colors.ts). */
+export const SERIES = COLOR_TOKENS.slice(0, HUES).map((t) => t.light);
 /** Sequential blue, light → dark (heatmaps, calendar). */
 export const SEQ = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"];
 /** Ordinal steps (funnel stages): the lightest still clears 2:1 on white. */
@@ -43,6 +46,12 @@ export interface ChartSettings {
   goals?: Record<string, Goal>;
   /** per measure column of a bar, line or area chart of one grouping: its mark and value axis (the saved Visual's) */
   series?: Record<string, SeriesSetting>;
+  /** per measure column: the colour token of its series (the saved Visual's) */
+  colors?: Record<string, string>;
+  /** per value of a grouping (`valueKey`): the colour token of its series, part, stage or node (the saved Visual's) */
+  categoryColors?: Record<string, string>;
+  /** drawn on a dark surface: the tokens' and slots' dark steps */
+  dark?: boolean;
 }
 
 const round = (v: number, d = 1) => Math.round(v * 10 ** d) / 10 ** d;
@@ -69,6 +78,19 @@ export function currentBucketKey(bucket?: string | null): string | null {
   }
 }
 const uniq = (xs: string[]) => Array.from(new Set(xs));
+/** Whether a result has one measure (no date): the bars of its chart of one grouping, drawn alone (no previous period beside
+ * them), wear their categories' colours — as the server's PDF decides (ReportPdf.Plot); a result of more measures is coloured
+ * by its measures, whichever of them a chart draws. */
+const oneMeasure = (result: QueryResult) => measuresOf(result.columns).filter((m) => m.type !== "date").length === 1;
+/** Each label of a grouping and its value (the first row's): what a colour of the value is found by. */
+function firstValues(rows: Row[], key: string): Map<string, unknown> {
+  const out = new Map<string, unknown>();
+  for (const r of rows) {
+    const label = cellLabel(r, key);
+    if (!out.has(label)) out.set(label, r[key]);
+  }
+  return out;
+}
 
 function base(): EChartsOption {
   return {
@@ -170,7 +192,7 @@ export function axisFree(plan: PlannedSeries[], side: Side, m: ResultColumn): bo
 }
 
 /** Groups beyond the eighth slot fold into «سایر» (largest first). */
-function foldTop<T extends { name: string; value: number }>(items: T[], max = MAX_SLOTS): { name: string; value: number }[] {
+function foldTop<T extends { name: string; value: number }>(items: T[], max = MAX_SLOTS): (T | { name: string; value: number; raw?: undefined })[] {
   if (items.length <= max) return items;
   const sorted = [...items].sort((a, b) => b.value - a.value);
   const keep = sorted.slice(0, max - 1);
@@ -178,14 +200,24 @@ function foldTop<T extends { name: string; value: number }>(items: T[], max = MA
   return [...keep, { name: OTHER, value: rest }];
 }
 
-const valueAxis = (format: string | null | undefined, extra: Record<string, any> = {}) => ({
-  type: "value" as const,
-  splitLine: { lineStyle: { color: GRID } },
-  axisLine: { show: false },
-  axisTick: { show: false },
-  axisLabel: { color: TEXT2, fontFamily: FONT, formatter: (v: number) => fmtCompact(v, format) },
-  ...extra,
-});
+/** The finest step the labels of an axis of that format tell apart (`fmt` rounds counts to whole numbers, durations and
+ * sizes to tenths): finer ticks read «۰٫۲» of a count, or «۰ ساعت» seven times beside a line of cases that took seconds.
+ * A duration or size axis also spans five steps at least, so values below a step lie flat at its foot. */
+export const LABEL_STEP: Record<string, number> = { integer: 1, hours: 0.1, days: 0.1, seconds: 0.1, mb: 0.1 };
+
+const valueAxis = (format: string | null | undefined, extra: Record<string, any> = {}) => {
+  const step = format ? LABEL_STEP[format] : undefined;
+  return {
+    type: "value" as const,
+    ...(step ? { minInterval: step } : {}),
+    ...(step && format !== "integer" ? { max: (e: { max: number }) => Math.max(e.max, 5 * step) } : {}),
+    splitLine: { lineStyle: { color: GRID } },
+    axisLine: { show: false },
+    axisTick: { show: false },
+    axisLabel: { color: TEXT2, fontFamily: FONT, formatter: (v: number) => fmtCompact(v, format) },
+    ...extra,
+  };
+};
 
 const categoryAxis = (data: string[], extra: Record<string, any> = {}) => ({
   type: "category" as const,
@@ -205,6 +237,7 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
   if (ds.length === 0 || plan.length === 0) return null;
   const ms = plan.map((p) => p.measure);
   const rows = result.rows;
+  const colors = colorsOf(s);
   const horizontal = type === "hbar";
   const isLine = type === "line" || type === "area";
   const stacked = type === "stacked" || !!s.stacked;
@@ -233,10 +266,12 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
       const k = cellLabel(r, d0.key) + "\u001f" + group(cellLabel(r, d1.key));
       cell.set(k, (cell.get(k) ?? 0) + (num(r[m.key]) ?? 0));
     }
+    // each series in its value's colour (the first value of its label), else its slot
+    const raw = firstValues(rows, d1.key);
     series = names.map((name, i) => ({
       name,
       data: categories.map((c) => cell.get(c + "\u001f" + name) ?? (isLine ? null : 0)),
-      itemStyle: name === OTHER ? { color: MUTED } : { color: SERIES[i] },
+      itemStyle: name === OTHER ? { color: MUTED } : { color: colors.value(raw.get(name)) ?? colors.slot(i) },
       mark: plan[0].type, axis: plan[0].axis, measure: m,
     }));
   } else {
@@ -245,7 +280,7 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
     series = plan.map((p, i) => ({
       name: p.measure.label,
       data: rows.map((r) => (r.isOther ? { value: num(r[p.measure.key]), itemStyle: { color: MUTED } } : num(r[p.measure.key]))),
-      itemStyle: { color: SERIES[i] },
+      itemStyle: { color: colors.measure(p.measure.key) ?? colors.slot(i) },
       mark: p.type, axis: p.axis, measure: p.measure,
     }));
     const prevKey = ms[0].key + "Prev";
@@ -253,6 +288,14 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
       series.push({
         name: `${ms[0].label} (${result.comparePeriod.label})`, data: rows.map((r) => num(r[prevKey])), itemStyle: { color: MUTED },
         mark: plan[0].type, axis: plan[0].axis, measure: ms[0],
+      });
+    }
+    // the bars of a result of one measure, drawn alone: each in its category's colour, when the visual gives one
+    if (series.length === 1 && series[0].mark === "bar" && oneMeasure(result)) {
+      const only = series[0];
+      only.data = rows.map((r, i) => {
+        const own = r.isOther ? undefined : colors.value(r[d0.key]);
+        return own ? { value: num(r[only.measure.key]), itemStyle: { color: own } } : only.data[i];
       });
     }
   }
@@ -314,7 +357,10 @@ function cartesian(result: QueryResult, type: string, s: ChartSettings): ECharts
   const longLabels = categories.reduce((a, c) => a + c.length, 0) / Math.max(1, categories.length) > 8;
   const cat = categoryAxis(categories, horizontal
     ? { inverse: true, position: "right" }
-    : { inverse: true, axisLabel: { color: TEXT2, fontFamily: FONT, hideOverlap: true, rotate: !horizontal && categories.length > 8 && longLabels ? 35 : 0 } });
+    // up to eight upright labels each get theirs (ECharts' own spacing left out every other one when the longest was wider
+    // than its slot, though none touched); only labels that would run into each other are dropped
+    : { inverse: true, axisLabel: { color: TEXT2, fontFamily: FONT, hideOverlap: true, rotate: !horizontal && categories.length > 8 && longLabels ? 35 : 0,
+        ...(categories.length <= 8 ? { interval: 0 } : {}) } });
   // an axis of its side's unit; of two, the second's ticks at the first's lines (its own lines not drawn), and the legend
   // names the measures against it — names above the axes would run into each other on a narrow card
   const axisOf = (side: Side) =>
@@ -343,7 +389,8 @@ function pie(result: QueryResult, donut: boolean, s: ChartSettings): EChartsOpti
   const d0 = dimsOf(result.columns)[0];
   const m = chartMeasures(result, s.measure)[0];
   if (!d0 || !m) return null;
-  const items = foldTop(result.rows.map((r) => ({ name: cellLabel(r, d0.key), value: Math.max(0, num(r[m.key]) ?? 0) })));
+  const items = foldTop(result.rows.map((r) => ({ name: cellLabel(r, d0.key), value: Math.max(0, num(r[m.key]) ?? 0), raw: r[d0.key] })));
+  const colors = colorsOf(s);
   return {
     ...base(),
     legend: { type: "scroll", bottom: 0, left: "center", align: "right", itemWidth: 12, itemHeight: 8, textStyle: { color: TEXT2, fontFamily: FONT } },
@@ -360,7 +407,10 @@ function pie(result: QueryResult, donut: boolean, s: ChartSettings): EChartsOpti
       itemStyle: { borderColor: SURFACE, borderWidth: 2, borderRadius: 4 },
       label: { color: TEXT2, fontFamily: FONT, formatter: (p: any) => `${p.name}\n${faNum(round(p.percent))}٪` },
       labelLine: { length: 8, length2: 8, lineStyle: { color: MUTED } },
-      data: items.map((it, i) => ({ ...it, itemStyle: { color: it.name === OTHER ? MUTED : SERIES[i] } })),
+      data: items.map((it, i) => ({
+        name: it.name, value: it.value,
+        itemStyle: { color: it.name === OTHER ? MUTED : colors.value(it.raw) ?? colors.slot(i) },
+      })),
     }],
   } as EChartsOption;
 }
@@ -388,6 +438,9 @@ function funnel(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const rows = funnelRows(result);
   if (!d0 || !m || !rows) return null;
   const items = rows.map((r) => ({ name: cellLabel(r, d0.key), value: Math.max(0, num(r[m.key]) ?? 0) }));
+  // a stage in its value's colour, else the blues of its place; its text white or the ink, as reads on it
+  const colors = colorsOf(s);
+  const own = rows.map((r) => colors.value(r[d0.key]));
   const share = (i: number, of: number) => (items[of].value > 0 ? fmt(items[i].value / items[of].value, "percent") : "—");
   return {
     ...base(),
@@ -419,7 +472,11 @@ function funnel(result: QueryResult, s: ChartSettings): EChartsOption | null {
         formatter: (p: any) => `${p.name}  ${fmtCompact(p.value, m.format)}${p.dataIndex ? `  (${share(p.dataIndex, 0)})` : ""}`,
       },
       itemStyle: { borderColor: SURFACE, borderWidth: 1 },
-      data: items.map((it, i) => ({ ...it, itemStyle: { color: ORDINAL[i] }, label: { color: i < 7 ? "#ffffff" : TEXT } })),
+      data: items.map((it, i) => ({
+        ...it,
+        itemStyle: { color: own[i] ?? ORDINAL[i] },
+        label: { color: own[i] ? textOn(own[i]!) : i < 7 ? "#ffffff" : TEXT },
+      })),
     }],
   } as EChartsOption;
 }
@@ -428,23 +485,35 @@ function treemap(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const ds = dimsOf(result.columns);
   const m = chartMeasures(result, s.measure)[0];
   if (ds.length === 0 || !m) return null;
+  const colors = colorsOf(s);
+  // a block in its value's colour (its text white or the ink, as reads on it)
+  const painted = (color: string | undefined) => (color ? { itemStyle: { color }, label: { color: textOn(color) }, upperLabel: { color: textOn(color) } } : null);
   let data: any[];
   if (ds.length === 1) {
-    data = result.rows.map((r) => ({ name: cellLabel(r, ds[0].key), value: Math.max(0, num(r[m.key]) ?? 0), itemStyle: { color: SERIES[0] } }));
+    data = result.rows.map((r) => ({
+      name: cellLabel(r, ds[0].key), value: Math.max(0, num(r[m.key]) ?? 0), itemStyle: { color: colors.slot(0) },
+      ...painted(colors.value(r[ds[0].key])),
+    }));
   } else {
     const parents = new Map<string, { name: string; value: number }[]>();
+    const raw = firstValues(result.rows, ds[0].key);
     for (const r of result.rows) {
       const p = cellLabel(r, ds[0].key);
       if (!parents.has(p)) parents.set(p, []);
       parents.get(p)!.push({ name: cellLabel(r, ds[1].key), value: Math.max(0, num(r[m.key]) ?? 0) });
     }
     const groups = foldTop([...parents.entries()].map(([name, children]) => ({ name, value: children.reduce((a, c) => a + c.value, 0), children })));
-    data = groups.map((g, i) => ({
-      name: g.name,
-      value: g.value,
-      children: (g as any).children,
-      itemStyle: { color: g.name === OTHER ? MUTED : SERIES[i] },
-    }));
+    data = groups.map((g, i) => {
+      const own = g.name === OTHER ? undefined : colors.value(raw.get(g.name));
+      const ink = own ? { label: { color: textOn(own) } } : null;
+      return {
+        name: g.name,
+        value: g.value,
+        children: (g as any).children?.map((c: any) => ({ ...c, ...ink })),
+        itemStyle: { color: g.name === OTHER ? MUTED : own ?? colors.slot(i) },
+        ...(own ? { upperLabel: { color: textOn(own) } } : null),
+      };
+    });
   }
   return {
     ...base(),
@@ -468,6 +537,9 @@ function treemap(result: QueryResult, s: ChartSettings): EChartsOption | null {
 }
 
 // ---------------------------------------------------------------------------------------------- two dimensions
+/** Room under a heatmap's x axis for its colour scale (a horizontal visual map at the foot) and the values its handles write. */
+export const SCALE_ROOM = 80;
+
 function heatmap(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const ds = dimsOf(result.columns);
   const m = chartMeasures(result, s.measure)[0];
@@ -478,7 +550,8 @@ function heatmap(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const values = data.map((d) => d[2] as number);
   return {
     ...base(),
-    grid: { left: 12, right: 12, top: 12, bottom: 56, ...CONTAIN_LABELS },
+    // the scale's handles write their values above it: a row of their own, or «۰» and «۱» read as more groups of the x axis
+    grid: { left: 12, right: 12, top: 12, bottom: SCALE_ROOM, ...CONTAIN_LABELS },
     tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${esc(xs[p.value[0]])} · ${esc(ys[p.value[1]])}: ${fmt(p.value[2], m.format, m.unit)}` },
     xAxis: categoryAxis(xs, { inverse: true, splitArea: { show: false } }),
     yAxis: categoryAxis(ys, { position: "right", splitArea: { show: false } }),
@@ -511,6 +584,10 @@ function sankey(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const m = chartMeasures(result, s.measure)[0];
   if (ds.length < 2 || !m) return null;
   const sources = uniq(result.rows.map((r) => cellLabel(r, ds[0].key)));
+  // a node in its value's colour, else its side's
+  const colors = colorsOf(s);
+  const fromRaw = firstValues(result.rows, ds[0].key);
+  const toRaw = firstValues(result.rows, ds[1].key);
   // the same label on both sides would make a cycle: targets get an invisible mark
   const target = (label: string) => (sources.includes(label) ? label + "‌" : label);
   const targets = uniq(result.rows.map((r) => target(cellLabel(r, ds[1].key))));
@@ -532,18 +609,24 @@ function sankey(result: QueryResult, s: ChartSettings): EChartsOption | null {
       emphasis: { focus: "adjacency" },
       lineStyle: { color: "gradient", opacity: 0.3, curveness: 0.5 },
       label: { color: TEXT, fontFamily: FONT },
-      data: [...sources.map((n) => ({ name: n, itemStyle: { color: SERIES[0], borderWidth: 0 } })), ...targets.map((n) => ({ name: n, itemStyle: { color: SERIES[1], borderWidth: 0 } }))],
+      data: [
+        ...sources.map((n) => ({ name: n, itemStyle: { color: colors.value(fromRaw.get(n)) ?? colors.slot(0), borderWidth: 0 } })),
+        ...targets.map((n) => ({ name: n, itemStyle: { color: colors.value(toRaw.get(n.replace(/‌$/, ""))) ?? colors.slot(1), borderWidth: 0 } })),
+      ],
       links,
     }],
   } as EChartsOption;
 }
 
-function radar(result: QueryResult): EChartsOption | null {
+function radar(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const ds = dimsOf(result.columns);
   const ms = measuresOf(result.columns).filter((m) => m.type !== "date");
   if (ds.length === 0 || ms.length === 0) return null;
   let indicator: { name: string; max: number }[];
   let data: { name: string; value: number[] }[];
+  // a group's polygon in its value's colour
+  const colors = colorsOf(s);
+  const raw = firstValues(result.rows, ds[0].key);
   const nice = (v: number) => (v <= 0 ? 1 : v * 1.1);
   if (ds.length === 1) {
     if (ms.length < 3) return null;
@@ -568,7 +651,10 @@ function radar(result: QueryResult): EChartsOption | null {
       symbolSize: 6,
       lineStyle: { width: 2 },
       areaStyle: { opacity: 0.1 },
-      data: data.map((d, i) => ({ ...d, itemStyle: { color: SERIES[i] }, lineStyle: { color: SERIES[i], width: 2 } })),
+      data: data.map((d, i) => {
+        const color = colors.value(raw.get(d.name)) ?? colors.slot(i);
+        return { ...d, itemStyle: { color }, lineStyle: { color, width: 2 } };
+      }),
     }],
   } as EChartsOption;
 }
@@ -585,10 +671,12 @@ export function bubbleSize(value: number | null, largest: number): number {
 /** One point per group, the first two measures on the axes. A bubble chart takes the third as the point's size and colours
  * its groups (of more than eight the seven largest, the rest grey as «سایر»), the largest drawn first so that none hides a
  * smaller one. The tooltip gives every value in its own format. */
-function scatter(result: QueryResult, bubble: boolean): EChartsOption | null {
+function scatter(result: QueryResult, bubble: boolean, s: ChartSettings = {}): EChartsOption | null {
   const ds = dimsOf(result.columns);
   const ms = measuresOf(result.columns).filter((m) => m.type !== "date");
   if (ms.length < (bubble ? 3 : 2)) return null;
+  const colors = colorsOf(s);
+  const raw = ds[0] ? firstValues(result.rows, ds[0].key) : new Map<string, unknown>();
   const shown = ms.slice(0, bubble ? 3 : 2);
   const [mx, my, mz] = shown;
   const points = result.rows.filter((r) => !r.isOther).map((r) => ({ name: ds[0] ? cellLabel(r, ds[0].key) : "", value: shown.map((m) => num(r[m.key])) }));
@@ -604,7 +692,7 @@ function scatter(result: QueryResult, bubble: boolean): EChartsOption | null {
     if (!ds.length) series = [{ type: "scatter", data: sized, itemStyle: { color: SERIES[0], ...bubbles } }];
     else {
       const keep = sized.length > MAX_SLOTS ? MAX_SLOTS - 1 : sized.length;
-      series = sized.slice(0, keep).map((p, i) => ({ type: "scatter", name: p.name, data: [p], itemStyle: { color: SERIES[i], ...bubbles } }));
+      series = sized.slice(0, keep).map((p, i) => ({ type: "scatter", name: p.name, data: [p], itemStyle: { color: colors.value(raw.get(p.name)) ?? colors.slot(i), ...bubbles } }));
       if (sized.length > keep) series.push({ type: "scatter", name: OTHER, data: sized.slice(keep), z: 1, itemStyle: { color: MUTED, ...bubbles } });
     }
     series = series.map((x) => ({ ...x, emphasis: { focus: "series" } }));
@@ -711,7 +799,7 @@ function calendar(result: QueryResult, s: ChartSettings): EChartsOption | null {
   const values = data.map((d) => d[2] as number);
   return {
     ...base(),
-    grid: { left: 8, right: 8, top: 8, bottom: 52, ...CONTAIN_LABELS },
+    grid: { left: 8, right: 8, top: 8, bottom: SCALE_ROOM, ...CONTAIN_LABELS },
     tooltip: { ...(base().tooltip as object), trigger: "item", formatter: (p: any) => `${faDigits(String(p.data[3]).replace(/-/g, "/"))}: ${fmt(p.data[2], m.format, m.unit)}` },
     xAxis: {
       type: "category",
@@ -825,6 +913,76 @@ function provinceMap(result: QueryResult, s: ChartSettings): EChartsOption | nul
   } as EChartsOption;
 }
 
+// ---------------------------------------------------------------------------------------------- colours
+/** What a colour of the visual can be given to as the chart draws this result: a measure's series (by its column) or a value of
+ * a grouping the chart draws as a series, a bar of a single series, a part, a stage, a block, a group or a node (by its
+ * `valueKey`), with the colour it is drawn in now. «سایر» and the previous period are nobody's (they stay grey); charts of
+ * scales (a heatmap, a calendar, the map, a gauge), tiles and tables have none. */
+export interface ColorTarget {
+  kind: "measure" | "value";
+  /** the measure column (m0 …), or the value's key */
+  key: string;
+  label: string;
+  /** the colour it is drawn in now */
+  color: string;
+}
+
+export function colorTargets(result: QueryResult, type: string, s: ChartSettings = {}): ColorTarget[] {
+  const option = buildOption(result, type, s) as any;
+  const ds = dimsOf(result.columns);
+  if (!option || ds.length === 0) return [];
+  const all: any[] = Array.isArray(option.series) ? option.series : option.series ? [option.series] : [];
+  const drawn = (items: any[]) => items.map((x) => ({ name: String(x.name), color: x.itemStyle?.color as string | undefined }));
+  const values = (key: string, items: { name: string; color?: string }[]): ColorTarget[] => {
+    const raw = firstValues(result.rows, key);
+    const seen = new Set<string>();
+    return items.flatMap(({ name, color }) => {
+      const k = name === OTHER || !raw.has(name) ? null : valueKey(raw.get(name));
+      if (k === null || !color || seen.has(k)) return [];
+      seen.add(k);
+      return [{ kind: "value" as const, key: k, label: name, color }];
+    });
+  };
+  switch (type) {
+    case "bar":
+    case "hbar":
+    case "line":
+    case "area":
+    case "stacked": {
+      if (ds.length >= 2) return values(ds[1].key, drawn(all));
+      const plan = seriesPlan(result, type, s);
+      const measures = plan.map((p, i) => ({ kind: "measure" as const, key: p.measure.key, label: p.measure.label, color: all[i]?.lineStyle?.color ?? all[i]?.itemStyle?.color }));
+      // the bars of a result of one measure, drawn alone: each bar too
+      const bars = all.length === 1 && all[0].type === "bar" && oneMeasure(result)
+        ? values(ds[0].key, result.rows.flatMap((r, i) => {
+          if (r.isOther) return [];
+          const d = all[0].data[i];
+          return [{ name: cellLabel(r, ds[0].key), color: (d && typeof d === "object" && d.itemStyle?.color) || all[0].itemStyle?.color }];
+        }))
+        : [];
+      return [...measures, ...bars];
+    }
+    case "pie":
+    case "donut":
+    case "funnel":
+    case "treemap":
+    case "radar":
+      return values(ds[0].key, drawn(all[0]?.data ?? []));
+    case "bubble":
+      return values(ds[0].key, drawn(all));
+    case "sankey": {
+      const nodes = drawn(all[0]?.data ?? []);
+      const sources = new Set(result.rows.map((r) => cellLabel(r, ds[0].key)));
+      const from = values(ds[0].key, nodes.filter((n) => sources.has(n.name)));
+      const to = values(ds[1].key, nodes.filter((n) => !sources.has(n.name)).map((n) => ({ ...n, name: n.name.replace(/‌$/, "") })));
+      const keys = new Set(from.map((t) => t.key));
+      return [...from, ...to.filter((t) => !keys.has(t.key))];
+    }
+    default:
+      return [];
+  }
+}
+
 // ---------------------------------------------------------------------------------------------- entry point
 export function buildOption(result: QueryResult, type: string, s: ChartSettings = {}): EChartsOption | null {
   if (!result.rows.length) return null;
@@ -848,11 +1006,11 @@ export function buildOption(result: QueryResult, type: string, s: ChartSettings 
     case "sankey":
       return sankey(result, s);
     case "radar":
-      return radar(result);
+      return radar(result, s);
     case "scatter":
-      return scatter(result, false);
+      return scatter(result, false, s);
     case "bubble":
-      return scatter(result, true);
+      return scatter(result, true, s);
     case "gauge":
       return gauge(result, s);
     case "calendar":

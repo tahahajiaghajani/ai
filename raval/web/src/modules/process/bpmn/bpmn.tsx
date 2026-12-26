@@ -1,7 +1,10 @@
 // bpmn-js wrappers: a modeler for the designer and a viewer for case pages. The raval moddle extension keeps
 // each element's settings as JSON in <raval:config> (read by the server's BpmnParser). The bpmn.io watermark
-// stays visible as its licence requires.
-import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
+// stays visible as its licence requires. Both open a diagram at a size its labels can be read (readableViewbox) and
+// carry zoom buttons; a drag moves the canvas, Ctrl with the wheel zooms.
+import { forwardRef, useEffect, useImperativeHandle, useRef, type CSSProperties, type RefObject } from "react";
+import { Button, Tooltip } from "antd";
+import { CompressOutlined, ZoomInOutlined, ZoomOutOutlined } from "@ant-design/icons";
 import BpmnModeler from "bpmn-js/lib/Modeler";
 import NavigatedViewer from "bpmn-js/lib/NavigatedViewer";
 import "bpmn-js/dist/assets/diagram-js.css";
@@ -91,36 +94,115 @@ function applyMarkers(instance: any, markers: Record<string, string[]>) {
     for (const id of ids) if (registry.get(id)) canvas.addMarker(id, marker);
 }
 
-/** The designer's canvas. */
+/** The smallest zoom a diagram opens at: below it its labels cannot be read. */
+export const READABLE_ZOOM = 0.8;
+
+interface Size { width: number; height: number }
+export interface ViewBox extends Size { x: number; y: number }
+
+/** Room kept between the diagram and the canvas's edges, in pixels. */
+const MARGIN_X = 12;
+const MARGIN_Y = 24;
+
 /**
- * The diagram fitted to the canvas beside bpmn-js's palette, in the middle of the room the palette leaves: "fit-viewport"
- * alone uses the whole canvas, and the palette over its side then hides the start of a wide process. Never above 100%,
- * as "fit-viewport"; without a palette or a laid-out canvas (a hidden tab) the plain fit stays.
+ * Where a canvas of `outer` pixels looks at a diagram drawn over `inner` (diagram units), with `room` pixels on its left or
+ * right taken by tools (the modeler's palette): the whole diagram in the middle of the free room, at 100% at most — or,
+ * when the whole would be smaller than `min` (READABLE_ZOOM), at that zoom from the start of the flow: the side of the
+ * diagram its start event is on (the left without one) and, when it is taller than the canvas too, the height of the start
+ * event (the top without one). The rest is a drag, a scroll or a zoom away. `min` 0 fits the whole diagram however small.
  */
-function fitBesidePalette(m: any) {
-  const canvas = m.get("canvas");
-  canvas.zoom("fit-viewport", "auto");
-  const container: HTMLElement | undefined = canvas.getContainer?.();
-  const palette = container?.querySelector<HTMLElement>(".djs-palette");
-  const { inner, outer } = canvas.viewbox();
-  if (!container || !palette || !inner?.width || !inner?.height || !outer?.width || !outer?.height) return;
-  const box = container.getBoundingClientRect();
-  const p = palette.getBoundingClientRect();
-  if (!p.width) return;
-  const onLeft = p.left - box.left <= box.right - p.right;
-  const reserved = (onLeft ? p.right - box.left : box.right - p.left) + 16;
-  const scale = Math.min(1, (outer.width - reserved - 24) / inner.width, (outer.height - 48) / inner.height);
-  if (!(scale > 0)) return;
-  const free = (outer.width - reserved) / scale;
+export function readableViewbox(inner: ViewBox, outer: Size, room: { left?: number; right?: number } = {},
+  start?: { x: number; y: number }, min = READABLE_ZOOM): ViewBox {
+  const left = room.left ?? 0;
+  const right = room.right ?? 0;
+  const free = outer.width - left - right;
+  const ratio = (space: number, size: number) => (size > 0 ? space / size : Infinity);
+  const fit = Math.min(1, ratio(free - 2 * MARGIN_X, inner.width), ratio(outer.height - 2 * MARGIN_Y, inner.height));
+  const scale = Math.max(fit, Math.min(1, min), 0.05);
+  const width = outer.width / scale;
   const height = outer.height / scale;
-  canvas.viewbox({
-    x: inner.x - (onLeft ? reserved / scale : 0) - (free - inner.width) / 2,
-    y: inner.y - (height - inner.height) / 2,
-    width: outer.width / scale,
-    height,
-  });
+  const freeUnits = free / scale;
+  let x: number;
+  if (inner.width + (2 * MARGIN_X) / scale <= freeUnits + 1e-6) x = inner.x - left / scale - (freeUnits - inner.width) / 2;
+  else if (start && start.x > inner.x + inner.width / 2) x = inner.x + inner.width + (MARGIN_X + right) / scale - width;
+  else x = inner.x - (MARGIN_X + left) / scale;
+  let y: number;
+  if (inner.height + (2 * MARGIN_Y) / scale <= height + 1e-6) y = inner.y - (height - inner.height) / 2;
+  else {
+    const top = inner.y - MARGIN_Y / scale;
+    const bottom = inner.y + inner.height + MARGIN_Y / scale - height;
+    y = start ? Math.min(Math.max(start.y - height / 2, top), bottom) : top;
+  }
+  return { x, y, width, height };
 }
 
+/** The centre of the flow's start: the leftmost start event outside sub-processes. */
+function flowStart(instance: any): { x: number; y: number } | undefined {
+  const starts = (instance.get("elementRegistry").filter((e: any) => e.type === "bpmn:StartEvent" && !e.labelTarget && !/SubProcess$/.test(e.parent?.type ?? "")) as any[])
+    .sort((a, b) => a.x - b.x);
+  const s = starts[0];
+  return s ? { x: s.x + s.width / 2, y: s.y + s.height / 2 } : undefined;
+}
+
+/** The canvas's side the modeler's palette takes (none in the viewer, or before the canvas is laid out). */
+function paletteRoom(container: HTMLElement | undefined): { left?: number; right?: number } {
+  const palette = container?.querySelector<HTMLElement>(".djs-palette");
+  if (!container || !palette) return {};
+  const box = container.getBoundingClientRect();
+  const p = palette.getBoundingClientRect();
+  if (!p.width) return {};
+  return p.left - box.left <= box.right - p.right ? { left: p.right - box.left + 16 } : { right: box.right - p.left + 16 };
+}
+
+/** Shows the diagram as readableViewbox decides (`min` 0: the whole of it). A canvas not laid out (a hidden tab) keeps
+ *  bpmn-js's own fit. */
+function showDiagram(instance: any, min = READABLE_ZOOM) {
+  const canvas = instance.get("canvas");
+  canvas.zoom("fit-viewport", "auto");
+  const { inner, outer } = canvas.viewbox();
+  if (!inner || !(outer?.width > 0) || !(outer?.height > 0)) return;
+  canvas.viewbox(readableViewbox(inner, outer, paletteRoom(canvas.getContainer?.()), flowStart(instance), min));
+}
+
+/** Zoom in, zoom out and the whole diagram, at the canvas's top right (the palette is at its left, bpmn.io's mark at its
+ *  bottom right). */
+function ZoomButtons({ instance }: { instance: () => any }) {
+  const run = (f: (i: any) => void) => () => {
+    const i = instance();
+    if (!i) return;
+    try {
+      f(i);
+    } catch {
+      /* nothing imported yet */
+    }
+  };
+  const buttons = [
+    { title: "بزرگ‌نمایی", icon: <ZoomInOutlined />, onClick: run((i) => i.get("zoomScroll").stepZoom(1)) },
+    { title: "کوچک‌نمایی", icon: <ZoomOutOutlined />, onClick: run((i) => i.get("zoomScroll").stepZoom(-1)) },
+    { title: "نمایش کل نمودار", icon: <CompressOutlined />, onClick: run((i) => showDiagram(i, 0)) },
+  ];
+  return (
+    <div className="raval-zoom" style={{ position: "absolute", top: 8, right: 8, zIndex: 10, display: "flex", flexDirection: "column", gap: 4 }}>
+      {buttons.map((b) => (
+        <Tooltip key={b.title} title={b.title} placement="left">
+          <Button size="small" icon={b.icon} aria-label={b.title} onClick={b.onClick} />
+        </Tooltip>
+      ))}
+    </div>
+  );
+}
+
+/** The frame of a diagram: bpmn-js draws into its own element, the zoom buttons float over it. */
+function Frame({ canvas, instance, style }: { canvas: RefObject<HTMLDivElement | null>; instance: () => any; style?: CSSProperties }) {
+  return (
+    <div className="bpmn-host" style={{ position: "relative", ...style }}>
+      <div ref={canvas} className="bpmn-canvas" style={{ position: "absolute", inset: 0 }} />
+      <ZoomButtons instance={instance} />
+    </div>
+  );
+}
+
+/** The designer's canvas. */
 export const BpmnModelerView = forwardRef<ModelerHandle, { xml: string; onSelect?: (e: BpmnElement | null) => void; onChange?: () => void; onError?: (msg: string) => void }>(
   function BpmnModelerView({ xml, onSelect, onChange, onError }, ref) {
     const host = useRef<HTMLDivElement>(null);
@@ -140,7 +222,7 @@ export const BpmnModelerView = forwardRef<ModelerHandle, { xml: string; onSelect
       const m = modeler.current;
       if (!m || !xml) return;
       m.importXML(xml)
-        .then(() => fitBesidePalette(m))
+        .then(() => showDiagram(m))
         .catch((e: any) => {
           console.warn("bpmn import:", e); // the parser's own text, for support
           callbacks.current.onError?.(`نمودار باز نشد: ${importErrorMessage(e)}`);
@@ -157,7 +239,7 @@ export const BpmnModelerView = forwardRef<ModelerHandle, { xml: string; onSelect
       },
       importXml: async (x: string) => {
         await modeler.current.importXML(x);
-        fitBesidePalette(modeler.current);
+        showDiagram(modeler.current);
       },
       select: (id: string) => {
         const el = modeler.current.get("elementRegistry").get(id);
@@ -168,11 +250,11 @@ export const BpmnModelerView = forwardRef<ModelerHandle, { xml: string; onSelect
       mark: (markers) => applyMarkers(modeler.current, markers),
     }));
 
-    return <div ref={host} className="bpmn-host" />;
+    return <Frame canvas={host} instance={() => modeler.current} />;
   },
 );
 
-/** Read-only diagram of a case with highlighted steps (done, active, incident). */
+/** Read-only diagram of a case with highlighted steps (done, active, incident), opened as the designer opens it. */
 export function BpmnViewerView({ xml, done = [], active = [], incident = [], onClick, height = 460 }: {
   xml: string;
   done?: string[];
@@ -198,11 +280,11 @@ export function BpmnViewerView({ xml, done = [], active = [], incident = [], onC
     if (!v || !xml) return;
     v.importXML(xml)
       .then(() => {
-        v.get("canvas").zoom("fit-viewport", "auto");
+        showDiagram(v);
         applyMarkers(v, { "raval-done": done.filter((x) => !active.includes(x)), "raval-active": active, "raval-incident": incident });
       })
       .catch(() => { /* a broken diagram leaves the area empty; the timeline still shows the case */ });
   }, [xml, done.join(), active.join(), incident.join()]);
 
-  return <div ref={host} className="bpmn-host" style={{ height, minHeight: height }} />;
+  return <Frame canvas={host} instance={() => viewer.current} style={{ height, minHeight: height }} />;
 }

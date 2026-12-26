@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Dapper;
@@ -124,12 +125,20 @@ public class SearchScaleTests(TestApp app) : IClassFixture<TestApp>
     private async Task<Run> Counted(Func<IServiceProvider, Task<JsonObject>> call)
     {
         var sql = new List<string>();
+        // a listener beside this one (a test running in parallel: PredicateNamesTests) may have Npgsql make activities for
+        // every flow, and every listener is told of them: only those started in this flow count
+        var started = new ConcurrentDictionary<Activity, bool>();
         using var listener = new ActivityListener
         {
             ShouldListenTo = source => source.Name == "Npgsql",
             Sample = (ref ActivityCreationOptions<ActivityContext> _) => Counting.Value ? ActivitySamplingResult.AllData : ActivitySamplingResult.None,
+            ActivityStarted = a =>
+            {
+                if (Counting.Value) started.TryAdd(a, true);
+            },
             ActivityStopped = a =>
             {
+                if (!started.TryRemove(a, out _)) return;
                 var text = a.GetTagItem("db.query.text") ?? a.GetTagItem("db.statement");
                 if (text is not null) lock (sql) sql.Add(text.ToString()!);
             },
@@ -206,11 +215,12 @@ public class SearchScaleTests(TestApp app) : IClassFixture<TestApp>
         Assert.All(await Found(largeWarm.Result), x => Assert.True(Readable(x.G, x.N), $"record {x.N} of form {x.G} is not the reader's"));
         // a number of branch B: the forms read for branch B only count too, the forms not read at all never
         Assert.All(await Found((await Search(s, "SC-1405-0002")).Result), x => Assert.True(Readable(x.G, x.N), $"record {x.N} of form {x.G} is not the reader's"));
-        // words found in every record: the same
+        // words found in every record: the same, and the values the excerpts read in one statement more (of their own, in
+        // the snapshot of the one that found the records; a number shows every word of its search, so none is read for it)
         var words = await Search(s, "کالای همگانی");
         Assert.Equal(SearchService.MaxLimit, Group(words.Result, "records")["items"]!.AsArray().Count);
         Assert.All(await Found(words.Result), x => Assert.True(Readable(x.G, x.N), $"record {x.N} of form {x.G} is not the reader's"));
-        Assert.Equal(largeWarm.Statements, words.Statements);
+        Assert.Equal(largeWarm.Statements + 1, words.Statements);
     }
 
     [DbFact]
@@ -263,6 +273,40 @@ public class SearchScaleTests(TestApp app) : IClassFixture<TestApp>
             Assert.True(Group(spent.Result, kind)["timedOut"]!.GetValue<bool>(), kind);
         // and with time, the records come again
         Assert.NotEmpty(Group((await Search(s, "فهرست")).Result, "records")["items"]!.AsArray());
+    }
+
+    [DbFact]
+    public async Task OnlyTheStatementsOfTheCountedFlowAreCounted()
+    {
+        var s = await Init();
+        // a test running beside this one may listen to every flow's statements (PredicateNamesTests does): Npgsql then makes
+        // activities for them all and tells every listener — the count must still hold this flow's statements alone
+        using var other = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == "Npgsql",
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+        };
+        ActivitySource.AddActivityListener(other);
+        using var stop = new CancellationTokenSource();
+        Task elsewhere;
+        // another flow's statements all along
+        using (ExecutionContext.SuppressFlow())
+            elsewhere = Task.Run(async () =>
+            {
+                while (!stop.IsCancellationRequested) await app.Database.Db.Scalar<int>("select 1 as another_flow");
+            });
+        try
+        {
+            await Task.Delay(100);
+            var run = await Mine(s);
+            Assert.NotEmpty(run.Sql);
+            Assert.DoesNotContain(run.Sql, q => q.Contains("another_flow", StringComparison.Ordinal));
+        }
+        finally
+        {
+            stop.Cancel();
+            await elsewhere;
+        }
     }
 
     [DbFact]

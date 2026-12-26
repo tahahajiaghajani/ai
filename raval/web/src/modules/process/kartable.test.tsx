@@ -451,6 +451,26 @@ describe("bulk kartable actions", () => {
   }, 30_000);
 });
 
+describe("the kartable's look", () => {
+  it("puts each folder's count at the middle of its line and the initiator beside their avatar", async () => {
+    fakeApi({
+      "GET /kartable/counts": () => counts,
+      "GET /kartable": () => ({ items: [row({ initiatorName: "دکتر کامران رستگار" })], total: 1, page: 1, pageSize: 20 }),
+      "GET /processes/startable": () => [],
+    });
+    const page = await renderRoutes(kartableRoutes, "/kartable");
+    await waitFor(() => page.div.textContent!.includes("1405-00001"), "the rows");
+    // a flex row stretches what it holds to its height: the badge would sit at the top of the item
+    const folder = [...page.div.querySelectorAll<HTMLElement>(".kartable-folder")].find((f) => f.textContent!.includes("کارتابل جاری"))!;
+    expect(folder.querySelector(".ant-badge")?.textContent).toBe("۳");
+    expect(folder.style.alignItems).toBe("center");
+    const person = page.div.querySelector<HTMLElement>("tbody tr .raval-person")!;
+    expect(person.querySelector(".raval-person-avatar")!.textContent).toBe("کر");
+    expect(person.textContent).toBe("کردکتر کامران رستگار");
+    await page.unmount();
+  });
+});
+
 describe("the follow-up folder", () => {
   it("takes back a forward its receiver has not opened yet", async () => {
     const calls = fakeApi({

@@ -19,14 +19,14 @@ namespace Raval.Tests.Core;
 /// connections at once cannot finish (the pool times out after three seconds).</summary>
 public class HandOpenedConnectionTests(TestDb db) : IClassFixture<TestDb>
 {
-    private Db Tiny() => new(new NpgsqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = 1, Timeout = 3 }.ConnectionString);
+    private Task<Db> Tiny() => SmallPool.Of(db.ConnectionString, 1, 3);
 
     /// <summary>The daily SLA-risk insight (InsightsJob, also the "insights now" button) counts a process's open tasks and
     /// then reads the tasks and their risks.</summary>
     [DbFact]
     public async Task SlaRiskCountsOfTheDailyInsightsNeedOneConnectionAtATime()
     {
-        await using var tiny = Tiny();
+        await using var tiny = await Tiny();
         var settings = new SettingsService(tiny, new ServiceCollection().BuildServiceProvider());
         var access = new AccessService(tiny, settings, NullLogger<AccessService>.Instance);
         var analytics = new AnalyticsService(tiny, settings, new Raval.Modules.Bpm.Engine.ProcessClock());
@@ -41,7 +41,7 @@ public class HandOpenedConnectionTests(TestDb db) : IClassFixture<TestDb>
     [DbFact]
     public async Task AuditChainVerificationNeedsOneConnectionAtATime()
     {
-        await using var tiny = Tiny();
+        await using var tiny = await Tiny();
         var chain = new AuditChainService(tiny, null!, new Raval.Core.Audit.AuditService(tiny), null!, null!, NullLogger<AuditChainService>.Instance);
         var watch = Stopwatch.StartNew();
         var e = await Record.ExceptionAsync(() => chain.Verify(CancellationToken.None));

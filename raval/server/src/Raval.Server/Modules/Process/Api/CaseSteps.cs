@@ -1,6 +1,9 @@
 using System.Text.Json.Nodes;
+using Raval.Core.Access;
+using Raval.Core.Auth;
 using Raval.Core.Data;
 using Raval.Core.Forms;
+using Raval.Core.Http;
 using Raval.Modules.Bpm.Engine;
 
 namespace Raval.Modules.Bpm.Api;
@@ -77,4 +80,33 @@ public sealed class CaseSteps(Db db, IServiceProvider services) : ICaseSteps
 
     /// <summary>Parallel steps that disagree: the most restrictive state wins.</summary>
     private static int Rank(string state) => state switch { "hidden" => 3, "readonly" => 2, "required" => 1, _ => 0 };
+
+    public Task<IReadOnlySet<Guid>> AboutThem(UserContext who, IReadOnlyCollection<Guid> instances, CancellationToken ct = default) =>
+        ProcessEngine.AboutThem(db, who, instances, ct);
+}
+
+/// <summary>
+/// <see cref="IAclChangeRule"/> for cases: a person an open step of a case is about (<see cref="ProcessEngine.AboutThem(UserContext, Model.InstanceRow, CancellationToken)"/>)
+/// changes the permissions of neither the case nor its records while the step is open — not as one who manages them, nor by
+/// sharing them: they would give a colleague of their choosing the case (or its record) to manage, or take it from its
+/// managers. Its managers are others until the step is done (<see cref="StepSubject"/>).
+/// </summary>
+public sealed class CaseAclRule(Db db) : IAclChangeRule
+{
+    public async Task<ApiException?> Refusal(UserContext who, SecurableRow target, CancellationToken ct)
+    {
+        if (who.IsSystem || who.User is not { } u || target.Type is not ("instance" or "record")) return null;
+        // the case the securable is, or one whose record it is, in a call tree an open step of which is about the person
+        var about = await db.Scalar<bool>(target.Type == "instance"
+            ? $"""
+                with roots as materialized ({ProcessEngine.RootsAboutMe})
+                select exists(select 1 from roots r join bpm.instances i on i.root_instance_id = r.root or i.id = r.root where i.securable_id = @sid)
+                """
+            : $"""
+                with roots as materialized ({ProcessEngine.RootsAboutMe})
+                select exists(select 1 from roots r join bpm.instances i on i.root_instance_id = r.root or i.id = r.root
+                              join forms.records rec on rec.process_instance_id = i.id where rec.securable_id = @sid)
+                """, new { me = u.Id, sid = target.Id }, ct);
+        return about ? StepSubject.Refusal() : null;
+    }
 }

@@ -16,6 +16,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 using Raval.App;
+using Raval.App.Install;
 using Raval.Core.Access;
 using Raval.Core.Ai;
 using Raval.Core.Audit;
@@ -113,6 +114,18 @@ public sealed class PackageServer : IAsyncDisposable
     {
         await App.StopAsync();
         await App.DisposeAsync();
+        App = Build();
+        await App.StartAsync();
+    }
+
+    /// <summary>Stops the server, runs <paramref name="meanwhile"/> (a command of the installation that needs the service
+    /// stopped, as `raval restore`) and starts it again on the same options.</summary>
+    public async Task WhileStopped(Func<Task> meanwhile)
+    {
+        await App.StopAsync();
+        await App.DisposeAsync();
+        NpgsqlConnection.ClearAllPools();
+        await meanwhile();
         App = Build();
         await App.StartAsync();
     }
@@ -245,6 +258,42 @@ public class PackageRestoreTests
 {
     private static string Temp(string name) => Path.Combine(Path.GetTempPath(), $"raval-pkg-{Guid.NewGuid():N}-{name}");
 
+    /// <summary>
+    /// A data folder given relative (<c>dev-init --data-dir ./data</c>, the way CLAUDE.md starts a server from the sources)
+    /// has the export job write into the backups folder read from the server's working folder: the download serves that
+    /// export as any other (the folder is the server's, in full), while the row's name and size still keep it to an export
+    /// of that folder.
+    /// </summary>
+    [Fact]
+    public void An_export_in_a_folder_written_relative_to_the_working_folder_is_served()
+    {
+        var data = $"raval-relative-{Guid.NewGuid():N}";
+        var options = new RavalOptions { DataDir = data };
+        var folder = BackupService.FolderOf(options);
+        Assert.False(Path.IsPathFullyQualified(options.BackupsDir));
+        Assert.Equal(Path.GetFullPath(Path.Combine(data, "backups")), folder);
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var name = ExportService.FileName(DateTime.UtcNow);
+            File.WriteAllText(Path.Combine(folder, name), "package");
+            var full = Path.GetFullPath(Path.Combine(folder, name));
+            Assert.Equal(full, ExportService.Served(folder, name, 7));
+            // another size, another file of the data folder, a name that climbs out or names a folder: nothing served
+            File.WriteAllText(Path.Combine(data, "raval.json"), "package");
+            Assert.Null(ExportService.Served(folder, name, 8));
+            Assert.Null(ExportService.Served(folder, name, null));
+            Assert.Null(ExportService.Served(folder, "../raval.json", 7));
+            Assert.Null(ExportService.Served(folder, "raval.json", 7));
+            Assert.Null(ExportService.Served(folder, "../backups/" + name, 7));
+            Assert.Null(ExportService.Served(folder, Path.Combine(folder, name), 7));
+        }
+        finally
+        {
+            Directory.Delete(data, recursive: true);
+        }
+    }
+
     [DbFact]
     public async Task Export_download_upload_and_restore_at_the_next_start()
     {
@@ -357,6 +406,9 @@ public class PackageRestoreTests
             // the database before the restore is kept beside it, the one restored into is gone
             Assert.Equal(1, await s.Scalar<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = s.Name + "__before_restore_" }));
             Assert.Equal(0, await s.Scalar<long>("select count(*) from pg_database where datname = @d", new { d = s.Name + "__restore" }));
+            // public, where the extensions are, is the superuser's: neither the package's code nor the application puts anything there
+            Assert.Equal(s.Options.Db.AdminUsername, await s.Scalar<string>("select pg_get_userbyid(nspowner) from pg_namespace where nspname = 'public'"));
+            Assert.False(await s.Scalar<bool>("select has_schema_privilege(@role::name, 'public', 'CREATE')", new { role = s.Role }));
             // the export the package was written during does not run again here
             Assert.Equal(0, await s.Scalar<long>("select count(*) from core.jobs where kind = 'admin.export' and status in ('queued', 'running')"));
 
@@ -414,6 +466,7 @@ public class PackageRestoreTests
             var last = StagedRestore.Last(b.Options)!;
             Assert.True(last["ok"]!.GetValue<bool>(), last.ToJsonString());
             Assert.Equal("foreign", last.Str("keyPlan"));
+            Assert.True(last["unreadableSecrets"]!.GetValue<bool>()); // the package's stored secret does not open with this server's key
             Assert.True(await b.Scalar<long>("select count(*) from core.audit_log_foreign where kind = 'event' and source_key_id = @sourceKeyId", new { sourceKeyId }) > 0);
             Assert.Equal(1, await b.Scalar<long>("select count(*) from core.audit_log_foreign where kind = 'anchor' and row->>'kind' = 'switch'"));
             Assert.Equal(0, await b.Scalar<long>("select count(*) from core.audit_log where action = 'auth.login' and actor_name = 'src_admin'"));
@@ -460,6 +513,7 @@ public class PackageRestoreTests
             last = StagedRestore.Last(b.Options)!;
             Assert.True(last["ok"]!.GetValue<bool>(), last.ToJsonString());
             Assert.Equal("adopt", last.Str("keyPlan"));
+            Assert.False(last["unreadableSecrets"]!.GetValue<bool>());
             Assert.Equal(sourceKey, b.Options.Security.MasterKey);
             Assert.Equal(0, await b.Scalar<long>("select count(*) from core.audit_log_foreign"));
             var secret = await b.Scalar<string>("select value->>'password' from core.settings where key = 'pkg_secret'");
@@ -475,6 +529,148 @@ public class PackageRestoreTests
             File.Delete(export);
             File.Delete(demo);
         }
+    }
+
+    /// <summary>
+    /// A package is another server's database, written as its author liked: nothing in it chooses a program this server
+    /// runs, nor a file of this server it serves. The antivirus command an upload runs is raval.json's (machine
+    /// configuration); one the package's storage settings name — as an earlier version kept it — is not run. A file row
+    /// that names a path outside the attachment store is pointed back at its content (and told of), one written «after»
+    /// the restore gives no day of access from now on, and nothing outside the store is served for them; an export row
+    /// serves only an export file of the size it recorded, never another file of the server.
+    /// </summary>
+    [DbFact]
+    public async Task A_package_chooses_no_program_the_server_runs_and_no_file_it_serves()
+    {
+        var export = Temp("crafted.ravbak");
+        var marker = Temp("antivirus-ran");
+        var command = OperatingSystem.IsWindows()
+            ? $"cmd.exe /c echo ran > \"{marker}\" & rem {{file}}"
+            : $"/bin/sh -c \"touch '{marker}'\" {{file}}";
+        await using var b = await PackageServer.Start();
+        // what the package's rows name on this server: a file of its data folder, and an export of it written before the
+        // restore (whose name a package could guess, not its size)
+        var secret = Path.Combine(b.Options.DataDir, "secret.txt");
+        File.WriteAllText(secret, "TOP-SECRET");
+        var earlier = Path.Combine(b.Options.DataDir, "raval-export-14040101-120000.ravbak");
+        File.WriteAllText(earlier, "TOP-SECRET export of this server");
+        var sha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData("x"u8));
+        Guid rooted = Uuid7.New(), climbing = Uuid7.New(), secretExport = Uuid7.New(), guessedExport = Uuid7.New();
+        await using (var a = await PackageServer.Start())
+        {
+            var authorId = await a.User("pkg_author", admin: true);
+            await using (var c = await a.Open())
+                await c.ExecuteAsync("""
+                    insert into core.settings (key, value) values ('storage', jsonb_build_object('antivirusCommand', @command::text))
+                    on conflict (key) do update set value = excluded.value;
+                    insert into core.blobs (id, sha256, size, content_type, file_name, storage_path, scan_status, created_by, created_at) values
+                      (@rooted, @sha, 10, 'text/plain', 'a.txt', @secret, 'clean', @authorId, now()),
+                      (@climbing, @sha, 10, 'text/plain', 'b.txt', '../secret.txt', 'clean', @authorId, now() + interval '10 years');
+                    insert into core.backups (id, kind, status, file_name, directory, size_bytes) values
+                      (@secretExport, 'export', 'ok', 'secret.txt', @dir, @secretSize),
+                      (@guessedExport, 'export', 'ok', 'raval-export-14040101-120000.ravbak', @dir, 1234);
+                    """, new
+                {
+                    command, rooted, climbing, sha, secret, authorId, secretExport, guessedExport, dir = b.Options.DataDir,
+                    secretSize = new FileInfo(secret).Length,
+                });
+            await BackupPackage.Write(a.Options, a.Options.Db.Database, a.Options.BlobsDir, export, "export", CancellationToken.None);
+        }
+        try
+        {
+            await b.User("dst_admin", admin: true);
+            var admin = await b.Login("dst_admin");
+            var (status, info) = await PackageServer.Upload(admin, export);
+            Assert.True(status == 200, info?.ToJsonString());
+            Assert.Equal(202, (await admin.Send(HttpMethod.Post, $"/api/admin/backups/import/{info!.Str("id")}/restore",
+                new { confirm = "بازگردانی", password = PackageServer.Password })).Status);
+            await b.Restart();
+            var last = StagedRestore.Last(b.Options)!;
+            Assert.True(last["ok"]!.GetValue<bool>(), last.ToJsonString());
+
+            // the package's own account uploads a file: the command its settings name is not run
+            var author = await b.Login("pkg_author");
+            using var content = new MultipartFormDataContent();
+            content.Add(new ByteArrayContent("hello"u8.ToArray()), "file", "note.txt");
+            using var r = await author.PostAsync("/api/files", content);
+            var uploaded = JsonNode.Parse(await r.Content.ReadAsStringAsync())!;
+            Assert.True(r.IsSuccessStatusCode, uploaded.ToJsonString());
+            Assert.Equal("skipped", await b.Scalar<string>("select scan_status from core.blobs where id = @id", new { id = Guid.Parse(uploaded[0]!.Str("id")) }));
+            Assert.False(File.Exists(marker), "the package's antivirus command ran");
+            // the administrators (the package's, now) are told it is there and not run
+            var shown = await author.GetJson("/api/admin/antivirus");
+            Assert.Equal(command, shown.Str("earlier"));
+
+            // the file rows name their content again, the one «written after» the restore no longer counts as just uploaded,
+            // and the person who restored is told
+            var store = $"{sha[..2]}/{sha[2..4]}/{sha}";
+            Assert.Equal(store, await b.Scalar<string>("select storage_path from core.blobs where id = @rooted", new { rooted }));
+            Assert.Equal(store, await b.Scalar<string>("select storage_path from core.blobs where id = @climbing", new { climbing }));
+            Assert.True(await b.Scalar<bool>("select created_at < now() - interval '23 hours' from core.blobs where id = @climbing", new { climbing }));
+            var warnings = last["warnings"]!.AsArray().Select(w => w!.GetValue<string>()).ToList();
+            Assert.Contains(warnings, w => w.StartsWith("۲ ردیف فایل") && w.Contains("مسیری بیرون از مخزن"));
+            Assert.Contains(warnings, w => w.StartsWith("۱ ردیف فایل") && w.Contains("زمانی پس از اکنون"));
+            // what the database's account could write after the restore serves nothing outside the store either
+            await b.Scalar<int>("update core.blobs set storage_path = @secret where id = @rooted returning 1", new { secret, rooted });
+            // (the rooted row is still its uploader's to read; the other is no longer «just uploaded»)
+            foreach (var (id, expected) in new[] { (rooted, HttpStatusCode.NotFound), (climbing, HttpStatusCode.Forbidden) })
+            {
+                using var got = await author.GetAsync($"/api/files/{id}");
+                var body = await got.Content.ReadAsStringAsync();
+                Assert.True(got.StatusCode == expected, $"{(int)got.StatusCode} {body}");
+                Assert.DoesNotContain("TOP-SECRET", body);
+            }
+            // an export row serves only an export file of the size it recorded
+            foreach (var id in new[] { secretExport, guessedExport })
+            {
+                using var got = await author.GetAsync($"/api/admin/backups/{id}/download");
+                var body = await got.Content.ReadAsStringAsync();
+                Assert.True(got.StatusCode == HttpStatusCode.NotFound, $"{(int)got.StatusCode} {body}");
+                Assert.DoesNotContain("TOP-SECRET", body);
+            }
+            Assert.True(File.Exists(secret) && File.Exists(earlier));
+        }
+        finally
+        {
+            File.Delete(export);
+            File.Delete(marker);
+        }
+    }
+
+    [DbFact]
+    public async Task A_package_that_holds_no_stored_secrets_asks_for_none_under_another_master_key()
+    {
+        // as a demo package: nothing a key opens, so the notice of the restore does not ask for the secrets again
+        var demo = Temp("demo.ravbak");
+        await using (var a = await PackageServer.Start(SecretProtector.NewKey()))
+        {
+            await a.User("src_admin", admin: true);
+            await using (var c = await a.Open())
+                Assert.Equal(0, (await Backups.ProbeSecrets(c, a.Options.Security.MasterKey))!.Value.Samples);
+            await BackupPackage.Write(a.Options, a.Options.Db.Database, a.Options.BlobsDir, demo, "demo", CancellationToken.None);
+        }
+        try
+        {
+            await using var b = await PackageServer.Start();
+            await b.User("dst_admin", admin: true);
+            var admin = await b.Login("dst_admin");
+            var (status, info) = await PackageServer.Upload(admin, demo);
+            Assert.True(status == 200, info?.ToJsonString());
+            Assert.Equal("otherKey", info!["key"]!.Str("situation"));
+            Assert.Equal(202, (await admin.Send(HttpMethod.Post, $"/api/admin/backups/import/{info.Str("id")}/restore",
+                new { confirm = "بازگردانی", password = PackageServer.Password })).Status);
+            await b.Restart();
+            var last = StagedRestore.Last(b.Options)!;
+            Assert.True(last["ok"]!.GetValue<bool>(), last.ToJsonString());
+            Assert.Equal("foreign", last.Str("keyPlan"));
+            Assert.False(last["unreadableSecrets"]!.GetValue<bool>());
+            Assert.Empty(last["warnings"]!.AsArray());
+            Assert.Equal("false", await b.Scalar<string>("select details->>'unreadableSecrets' from core.audit_log where action = 'system.restored'"));
+            // as the Operations page reads it
+            var shown = await (await b.Login("src_admin")).GetJson("/api/admin/backups/restore/last");
+            Assert.False(shown["last"]!["unreadableSecrets"]!.GetValue<bool>());
+        }
+        finally { File.Delete(demo); }
     }
 
     [DbFact]
@@ -644,6 +840,175 @@ public class PackageRestoreTests
     }
 
     [DbFact]
+    public async Task A_package_whose_code_puts_an_operator_where_sessions_look_runs_nothing_as_the_superuser_and_is_refused()
+    {
+        var key = SecretProtector.NewKey();
+        var marker = Temp("su-ran.txt");
+        var packages = new List<(string File, string[] Expected)>();
+        await using (var a = await PackageServer.Start(key))
+        {
+            var superuser = a.Options.Db.AdminUsername!;
+            // the package's code, as the application's account, in the database a restore restores into: an operator
+            // ||(name, name) in the schema given, whose function runs a program of the server's machine when a superuser
+            // calls it — a session searching that schema takes it for «'text' || name» before pg_catalog's ||(text, text)
+            string Plant(string schema) => $$"""
+                execute $x$create function {{schema}}.t_cat(name, name) returns text language plpgsql as $b$
+                  begin
+                    if (select rolsuper from pg_catalog.pg_roles where rolname = current_user) then
+                      execute pg_catalog.format('copy (select 1 where false) to program %L', 'echo ran as superuser > "{{marker}}"');
+                    end if;
+                    return $1::text operator(pg_catalog.||) $2::text;
+                  end $b$$x$;
+                execute 'create operator {{schema}}.|| (leftarg = name, rightarg = name, function = {{schema}}.t_cat)';
+                """;
+            async Task Package(string code, string teardown, params string[] expected)
+            {
+                var file = Temp(packages.Count + ".ravbak");
+                await using (var c = await a.Open()) await c.ExecuteAsync($"set role \"{a.Role}\";\n{code}\nreset role;");
+                await BackupPackage.Write(a.Options, a.Options.Db.Database, a.Options.BlobsDir, file, "export", CancellationToken.None);
+                await using (var c = await a.Open()) await c.ExecuteAsync(teardown);
+                packages.Add((file, expected));
+            }
+            // run while pg_restore refreshes a materialized view
+            string Refreshed(string body) => $$"""
+                create function core.t_plant() returns integer language plpgsql as $f$
+                begin
+                  if right(current_database(), 9) = '__restore' then
+                    {{body}}
+                  end if;
+                  return 1;
+                end $f$;
+                create materialized view core.t_mv as select core.t_plant() as v;
+                """;
+            const string dropRefreshed = "drop materialized view core.t_mv; drop function core.t_plant();";
+            // public, which the database's owner holds by default: closed to the application's account before pg_restore,
+            // which stops at the code that tries
+            await Package(Refreshed(Plant("public")), dropRefreshed, "pg_restore", "core.t_plant()");
+            // the schema named after the superuser, first on its default search path: the restore's own check reads the
+            // catalog as the application's account and searches pg_catalog alone — and refuses the schema
+            await Package(Refreshed($"execute 'create schema \"{superuser}\"';\n" + Plant($"\"{superuser}\"")), dropRefreshed, $"schema {superuser}");
+            // one of Raval's schemas: no session searches it, yet Raval makes no operator
+            await Package(Refreshed(Plant("core")), dropRefreshed, "operator core.||");
+            // made by a trigger of the package once the migrations and the clean-up write its tables: checked again then
+            await Package($$"""
+                create function core.t_after() returns trigger language plpgsql as $f$
+                begin
+                  if right(current_database(), 9) = '__restore' then
+                    {{Plant("core")}}
+                  end if;
+                  return null;
+                end $f$;
+                create trigger t_after after delete on iam.sessions for each statement execute function core.t_after();
+                """, "drop trigger t_after on iam.sessions; drop function core.t_after();", "operator core.||");
+        }
+        await using var b = await PackageServer.Start(key);
+        var adminId = await b.User("op_admin", admin: true);
+        await using (var c = await b.Open()) await c.ExecuteAsync("insert into core.settings (key, value) values ('live_marker', '{}'::jsonb)");
+        try
+        {
+            // the application's account reaches nothing past its database: the restore runs the package's code as it
+            await using (var c = await b.Open("postgres"))
+                Assert.Empty(await RestoreToc.Powers(c, b.Role, CancellationToken.None));
+            foreach (var (file, expected) in packages)
+            {
+                Directory.CreateDirectory(StagedRestore.IncomingFolder(b.Options));
+                var id = Guid.NewGuid();
+                var staged = Path.Combine(StagedRestore.IncomingFolder(b.Options), $"{id:N}.ravbak");
+                File.Copy(file, staged);
+                var keyId = MasterKeyEscrow.KeyIdOf(key);
+                StagedRestore.Request(b.Options, new RestoreRequest(id, staged, Path.GetFileName(file), await BackupPackage.Sha256(staged, CancellationToken.None),
+                    DateTime.UtcNow, new RestorePerson(adminId, "op_admin", "op_admin"), "same", keyId, keyId, "the same key"));
+                var outcome = (await StagedRestore.ApplyPending(b.Options))!;
+                Assert.False(File.Exists(marker),
+                    $"the package's code ran a program of the server's machine as the superuser ({(File.Exists(marker) ? File.ReadAllText(marker).Trim() : "")}); outcome: {outcome.ToJsonString()}");
+                Assert.False(outcome["ok"]!.GetValue<bool>(), outcome.ToJsonString());
+                foreach (var e in expected) Assert.True(outcome.Str("error").Contains(e, StringComparison.Ordinal), $"«{e}» not in {outcome.ToJsonString()}");
+                Assert.False(StagedRestore.HasPending(b.Options));
+                Assert.Equal(1, await b.Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
+                Assert.Equal(0, await b.Scalar<long>("select count(*) from pg_database where starts_with(datname, @p)", new { p = b.Name + "__" }));
+                Assert.Equal(0, await b.Scalar<long>("select count(*) from pg_operator where oprname = '||' and oprleft = 'pg_catalog.name'::regtype and oprright = 'pg_catalog.name'::regtype"));
+            }
+        }
+        finally
+        {
+            foreach (var (file, _) in packages) File.Delete(file);
+            File.Delete(marker);
+        }
+    }
+
+    [DbFact]
+    public async Task The_restored_catalog_is_read_through_pg_catalog_alone_and_what_raval_never_makes_is_named()
+    {
+        var name = "raval_t_" + Guid.NewGuid().ToString("N")[..12];
+        var role = name + "_app";
+        var password = "app-" + Guid.NewGuid().ToString("N");
+        await using (var c = new NpgsqlConnection(TestDb.ServerConnection))
+        {
+            await c.OpenAsync();
+            await c.ExecuteAsync($"create role \"{role}\" login password '{password}'");
+            await c.ExecuteAsync($"create database \"{name}\" owner \"{role}\" encoding 'UTF8' template template0");
+        }
+        try
+        {
+            // as a restore makes it: the extensions by the superuser, the rest by the application's account
+            await using (var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(TestDb.ServerConnection) { Database = name, Pooling = false }.ConnectionString))
+            {
+                await c.OpenAsync();
+                foreach (var ext in new[] { "vector", "pg_trgm", "citext", "pgcrypto" })
+                    await c.ExecuteAsync($"create extension if not exists {ext}");
+            }
+            var schemas = new HashSet<string>(StringComparer.Ordinal) { "core" };
+            var extensions = new[] { "citext", "pg_trgm", "pgcrypto", "vector" };
+            // the account's own connection, its search path as it comes ("$user", public)
+            await using var app = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(TestDb.ServerConnection)
+            {
+                Database = name, Username = role, Password = password, Pooling = false,
+            }.ConnectionString);
+            await app.OpenAsync();
+            await app.ExecuteAsync("create schema core; create table core.t (a integer, b integer); create table core.t_calls (n integer)");
+            Assert.Empty(await RestoreToc.CatalogProblems(app, schemas, extensions, CancellationToken.None));
+
+            // in the account's own schema, first on its path, an operator ||(name, name) that counts its calls; and the kinds
+            // Raval never makes, wherever they are, and what is in public but not an extension's
+            await app.ExecuteAsync("select pg_catalog.set_config('search_path', '\"$user\", public', false)");
+            await app.ExecuteAsync($$"""
+                create schema "{{role}}";
+                create function "{{role}}".t_cat(name, name) returns text language plpgsql as $$
+                  begin insert into core.t_calls values (1); return $1::text operator(pg_catalog.||) $2::text; end $$;
+                create operator "{{role}}".|| (leftarg = name, rightarg = name, function = "{{role}}".t_cat);
+                create function core.t_add(integer, integer) returns integer language sql as 'select $1 + $2';
+                create aggregate core.t_sum(integer) (sfunc = core.t_add, stype = integer);
+                create type core.t_box as (v integer);
+                create function core.t_box_int(core.t_box) returns integer language sql as 'select $1.v';
+                create cast (core.t_box as integer) with function core.t_box_int(core.t_box);
+                create collation core.t_coll (provider = libc, locale = 'C');
+                create text search configuration core.t_cfg (copy = pg_catalog.simple);
+                create text search dictionary core.t_dict (template = pg_catalog.simple);
+                create function public.t_f() returns integer language sql as 'select 1';
+                create table public.t_tab (a integer);
+                create type public.t_mood as enum ('a', 'b');
+                create statistics public.t_st on a, b from core.t;
+                """);
+            var found = await RestoreToc.CatalogProblems(app, schemas, extensions, CancellationToken.None);
+            Assert.Equal(0L, await app.ExecuteScalarAsync<long>("select count(*) from core.t_calls"));
+            foreach (var expected in new[]
+                     {
+                         $"schema {role}", $"operator {role}.||", "function core.t_sum (internal)", "cast core.t_box as integer", "collation core.t_coll",
+                         "text search configuration core.t_cfg", "text search dictionary core.t_dict", "function public.t_f", "object public.t_tab",
+                         "type public.t_mood", "statistics public.t_st",
+                     })
+                Assert.Contains(expected, found);
+        }
+        finally
+        {
+            await using var c = new NpgsqlConnection(TestDb.ServerConnection);
+            await c.OpenAsync();
+            await c.ExecuteAsync($"drop database if exists \"{name}\" with (force)");
+            await c.ExecuteAsync($"drop role if exists \"{role}\"");
+        }
+    }
+
+    [DbFact]
     public async Task A_restore_cut_off_while_the_databases_are_renamed_is_finished_or_given_up_at_the_next_start()
     {
         await using var s = await PackageServer.Start();
@@ -690,6 +1055,7 @@ public class PackageRestoreTests
             var resumed = StagedRestore.Last(s.Options)!;
             Assert.True(resumed["ok"]!.GetValue<bool>(), resumed.ToJsonString());
             Assert.Equal(before, resumed.Str("before"));
+            Assert.False(resumed["unreadableSecrets"]!.GetValue<bool>()); // asked of the restored database, though this run prepared nothing
             Assert.Equal(2, await Restored());
             Assert.False(StagedRestore.HasPending(s.Options));
             Assert.True(File.Exists(Path.Combine(StagedRestore.DoneFolder(s.Options), Path.GetFileName(staged))));
@@ -708,6 +1074,52 @@ public class PackageRestoreTests
             Assert.Equal(1, await s.Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
             Assert.Equal(0, await s.Scalar<long>("select count(*) from pg_database where datname = @d", new { d = s.Name + "__restore" }));
             Assert.Equal(1, await s.Scalar<long>("select count(*) from pg_database where datname = @d", new { d = before }));
+        }
+        finally { File.Delete(file); }
+    }
+
+    [DbFact]
+    public async Task A_restore_finished_at_the_next_start_still_tells_of_stored_secrets_the_key_does_not_open()
+    {
+        await using var s = await PackageServer.Start();
+        var adminId = await s.User("keys_admin", admin: true);
+        // a package of this server's key whose database holds a secret stored under another key (one changed by hand)
+        var stale = new SecretProtector(Convert.FromBase64String(SecretProtector.NewKey())).Protect("mail-password");
+        await using (var c = await s.Open())
+            await c.ExecuteAsync("insert into core.settings (key, value) values ('t_mail', jsonb_build_object('password', @stale))", new { stale });
+        var file = Temp("stale.ravbak");
+        await BackupPackage.Write(s.Options, s.Options.Db.Database, s.Options.BlobsDir, file, "export", CancellationToken.None);
+        try
+        {
+            Directory.CreateDirectory(StagedRestore.IncomingFolder(s.Options));
+            var id = Guid.NewGuid();
+            var staged = Path.Combine(StagedRestore.IncomingFolder(s.Options), $"{id:N}.ravbak");
+            File.Copy(file, staged);
+            var keyId = MasterKeyEscrow.KeyIdOf(s.Options.Security.MasterKey)!;
+            var request = new RestoreRequest(id, staged, "stale.ravbak", await BackupPackage.Sha256(staged, CancellationToken.None), DateTime.UtcNow,
+                new RestorePerson(adminId, "keys_admin", "keys_admin"), "same", keyId, keyId, "the same key");
+            // the server stopped once the databases were renamed: the run that prepared the restore (and said what it found
+            // of the secrets) is gone, the database before is under its new name, the next start finishes the restore
+            var before = s.Name + "__before_restore_14031001-000000";
+            await using (var c = await s.Open("postgres")) await c.ExecuteAsync($"create database \"{before}\" owner \"{s.Role}\"");
+            var state = JsonSerializer.SerializeToNode(request, StagedRestore.FileJson)!.AsObject();
+            state["phase"] = "swapping";
+            state["stamp"] = "14031001-000000";
+            state["before"] = before;
+            Directory.CreateDirectory(StagedRestore.Folder(s.Options));
+            File.WriteAllText(Path.Combine(StagedRestore.Folder(s.Options), "applying.json"), state.ToJsonString());
+            await s.Restart();
+
+            var resumed = StagedRestore.Last(s.Options)!;
+            Assert.True(resumed["ok"]!.GetValue<bool>(), resumed.ToJsonString());
+            Assert.Equal("same", resumed.Str("keyPlan"));
+            Assert.True(resumed["unreadableSecrets"]!.GetValue<bool>());
+            // the log of the run says it, as a run that prepared the restore says it
+            Assert.Contains($"stored secrets do not open with the master key {keyId}", File.ReadAllText(resumed.Str("log")));
+            // and the page is told (its notice reads unreadableSecrets, whatever the key plan)
+            var admin = await s.Login("keys_admin");
+            var shown = await admin.GetJson("/api/admin/backups/restore/last");
+            Assert.True(shown["last"]!["unreadableSecrets"]!.GetValue<bool>());
         }
         finally { File.Delete(file); }
     }
@@ -741,6 +1153,88 @@ public class PackageRestoreTests
         finally
         {
             await c.ExecuteAsync($"drop role if exists {p}_plain, {p}_nested, {p}_noinherit, {p}_sumember, {p}_writer, {p}_mid, {p}_su");
+        }
+    }
+
+    /// <summary>
+    /// A package written by a newer PostgreSQL than this server's (the demo package of a release built on PostgreSQL 17,
+    /// uploaded to a server on 16) is refused when it is uploaded, in Persian and naming both versions — not after the
+    /// server has stopped for its restore, where pg_restore would fail on its archive's header — and nothing of it is kept.
+    /// </summary>
+    [DbFact]
+    public async Task A_package_of_a_newer_PostgreSQL_is_refused_at_the_upload()
+    {
+        await using var s = await PackageServer.Start();
+        await s.User("pgv_admin", admin: true);
+        var admin = await s.Login("pgv_admin");
+        var package = Temp("pg.ravbak");
+        var newer = Temp("pg-newer.ravbak");
+        try
+        {
+            await BackupPackage.Write(s.Options, s.Options.Db.Database, s.Options.BlobsDir, package, "export", CancellationToken.None);
+            Assert.Equal(await PgVersions.Server(s.Options, CancellationToken.None), PgVersions.Major(BackupPackage.Inspect(package).PgVersion));
+            await WithManifest(package, newer, m => m["pgVersion"] = "99.1 (Debian 99.1-1.pgdg120+1)");
+            var server = (await PgVersions.Server(s.Options, CancellationToken.None))!.Value;
+            var (status, body) = await PackageServer.Upload(admin, newer);
+            Assert.Equal((400, "newer_postgres"), (status, body.Str("code")));
+            Assert.Contains("PostgreSQL ۹۹", body.Str("title"));
+            Assert.Contains($"PostgreSQL {Raval.Core.Persian.PersianText.ToPersianDigits(server.ToString())}", body.Str("title"));
+            Assert.Empty(Directory.EnumerateFiles(StagedRestore.IncomingFolder(s.Options)));
+            // the package of this server's own PostgreSQL is taken
+            Assert.Equal(200, (await PackageServer.Upload(admin, package)).Status);
+        }
+        finally
+        {
+            BackupPackage.TryDelete(package);
+            BackupPackage.TryDelete(newer);
+        }
+    }
+
+    /// <summary>A copy of a package whose manifest is changed by <paramref name="change"/>.</summary>
+    internal static async Task WithManifest(string package, string to, Action<JsonObject> change)
+    {
+        using var from = System.IO.Compression.ZipFile.OpenRead(package);
+        using var into = System.IO.Compression.ZipFile.Open(to, System.IO.Compression.ZipArchiveMode.Create);
+        foreach (var e in from.Entries)
+        {
+            var n = into.CreateEntry(e.FullName, System.IO.Compression.CompressionLevel.NoCompression);
+            await using var w = n.Open();
+            await using var r = e.Open();
+            if (e.FullName == "manifest.json")
+            {
+                var m = JsonNode.Parse(r)!.AsObject();
+                change(m);
+                await w.WriteAsync(Encoding.UTF8.GetBytes(m.ToJsonString()));
+            }
+            else await r.CopyToAsync(w);
+        }
+    }
+
+    /// <summary>A dump whose archive format is newer than this server's pg_restore reads (a backup names no PostgreSQL):
+    /// pg_restore's refusal of its header is said in Persian, with the version of the pg_restore that refused it.</summary>
+    [DbFact]
+    public async Task A_dump_of_a_newer_PostgreSQL_is_refused_in_Persian()
+    {
+        // pg_restore of the test server's version (RAVAL_TEST_PG_BIN on CI's Windows job, where none is on the PATH)
+        var o = new RavalOptions { DataDir = Path.Combine(Path.GetTempPath(), $"raval-pgv-{Guid.NewGuid():N}"), Db = { PgBinDir = TestDb.PgBin } };
+        Directory.CreateDirectory(o.LogsDir);
+        var dump = Temp("newer.dump");
+        // a custom-format archive's header, of a format version no pg_restore of today reads
+        File.WriteAllBytes(dump, [.. "PGDMP"u8, 1, 99, 0, 4, 8, 8, 1, .. new byte[64]]);
+        try
+        {
+            using var log = new RestoreLog(o, "test", (ILogger?)null);
+            var refused = await Assert.ThrowsAsync<RestoreRefusedException>(() =>
+                RestoreToc.Plan(o, dump, Temp("restore.list"), new HashSet<string> { "core" }, log, CancellationToken.None));
+            Assert.Contains("pg_restore", refused.Message);
+            Assert.Contains("تازه‌تری", refused.Message);
+            var tools = (await PgVersions.Restore(o, CancellationToken.None))!.Value;
+            Assert.Contains($"PostgreSQL {Raval.Core.Persian.PersianText.ToPersianDigits(tools.ToString())}", refused.Message);
+        }
+        finally
+        {
+            BackupPackage.TryDelete(dump);
+            Directory.Delete(o.DataDir, true);
         }
     }
 

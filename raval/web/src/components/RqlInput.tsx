@@ -105,8 +105,8 @@ export function RqlInput({ value, onChange, onSubmit, fields: given, source, pla
 
   const dir = direction(value);
   const colours: Record<RqlTokenKind, string> = {
-    field: token.colorPrimary, keyword: token.purple ?? "#722ed1", operator: token.colorTextSecondary, string: token.green ?? "#389e0d",
-    number: token.orange ?? "#d46b08", date: token.orange ?? "#d46b08", function: token.cyan ?? "#08979c", ref: token.cyan ?? "#08979c",
+    field: token.colorPrimary, keyword: token.purple, operator: token.colorTextSecondary, string: token.green,
+    number: token.orange, date: token.orange, function: token.cyan, ref: token.cyan,
     value: token.colorText, paren: token.colorTextSecondary, comma: token.colorTextSecondary, error: token.colorError,
   };
 
@@ -220,7 +220,7 @@ export function RqlInput({ value, onChange, onSubmit, fields: given, source, pla
                   onMouseEnter={() => setActive(i)}
                   style={{ display: "flex", gap: 8, justifyContent: "space-between", padding: "4px 8px", borderRadius: token.borderRadiusSM, cursor: "pointer",
                     background: i === active ? token.controlItemBgActive : undefined }}>
-                  <span style={{ color: s.kind === "field" ? token.colorPrimary : s.kind === "operator" || s.kind === "keyword" ? (token.purple ?? "#722ed1") : undefined }}>{s.label}</span>
+                  <span style={{ color: s.kind === "field" ? token.colorPrimary : s.kind === "operator" || s.kind === "keyword" ? token.purple : undefined }}>{s.label}</span>
                   {s.detail && <span className="ltr" style={{ color: token.colorTextTertiary, fontSize: 12 }}>{s.detail}</span>}
                 </div>
               ))}

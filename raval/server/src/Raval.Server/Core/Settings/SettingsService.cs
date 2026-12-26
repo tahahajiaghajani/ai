@@ -491,9 +491,9 @@ public sealed class StorageSettings
 {
     public int MaxUploadMb { get; set; } = 100;
     public List<string> BlockedExtensions { get; set; } = [".exe", ".bat", ".cmd", ".com", ".scr", ".ps1", ".vbs", ".js", ".msi", ".dll", ".hta", ".jar"];
-    /// <summary>Command run on every upload; {file} is replaced. Exit code 0 = clean. E.g. the Defender CLI:
-    /// "C:\Program Files\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -File {file} -DisableRemediation</summary>
-    public string? AntivirusCommand { get; set; }
+    // the antivirus command is not a setting: it is machine configuration (raval.json storage.antivirusCommand,
+    // StorageOptions), so that nothing the database holds chooses a program the service runs. The key an earlier version
+    // stored here is never read (AntivirusConfig.Earlier tells the page and the health check it is there)
     /// <summary>A scan that takes longer is stopped and the upload refused (nothing is accepted unscanned).</summary>
     public int AntivirusTimeoutSeconds { get; set; } = 120;
 }
@@ -501,24 +501,23 @@ public sealed class StorageSettings
 [SettingsSection("backup", Perm.ManageBackups)]
 public sealed class BackupSettings : IValidatedSettings
 {
-    /// <summary>A time the scheduler cannot read skips every nightly backup without a word (JobWorker), a folder that is
-    /// not a full path lands wherever the service happens to start (on Windows: System32), and keeping no day of dumps
-    /// is not a choice the page offers (web: Operations.tsx).</summary>
+    /// <summary>A time the scheduler cannot read skips every nightly backup without a word (JobWorker), and keeping no day
+    /// of dumps is not a choice the page offers (web: Operations.tsx).</summary>
     public Dictionary<string, string[]> Validate()
     {
         var errors = new Dictionary<string, string[]>();
         if (!SettingsRules.IsClockTime(At)) SettingsRules.Add(errors, "at", "ساعت پشتیبان‌گیری را به شکل ۰۲:۰۰ (ساعت:دقیقه) بنویسید.");
         SettingsRules.Range(errors, "keepDays", KeepDays, 1, 3650, "نگهداری پشتیبان‌ها", "روز");
         SettingsRules.Range(errors, "maxImportGb", MaxImportGb, 1, 10240, "بیشترین اندازهٔ فایل بازگردانی", "گیگابایت");
-        if (!string.IsNullOrWhiteSpace(Path) && !System.IO.Path.IsPathFullyQualified(Path.Trim()))
-            SettingsRules.Add(errors, "path", @"پوشهٔ پشتیبان باید مسیر کامل باشد (مثل D:\RavalBackups یا \\nas\backups).");
         return errors;
     }
 
     public bool Enabled { get; set; } = true;
     public string At { get; set; } = "02:00";
     public int KeepDays { get; set; } = 14;
-    public string? Path { get; set; }
+    // The folder of the dumps and exports is raval.json's paths.backups (BackupService.FolderOf), never a setting of the
+    // database: a folder an earlier version kept here («path») is no longer used, and saving the section drops it
+    // (BackupFolderConfig tells the administrators until then).
     /// <summary>The largest package (.ravbak) «بازگردانی از فایل» takes, in GB: the upload streams to disk and stops there.</summary>
     public int MaxImportGb { get; set; } = 50;
 }

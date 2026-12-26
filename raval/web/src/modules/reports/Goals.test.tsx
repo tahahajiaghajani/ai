@@ -220,6 +220,18 @@ describe("a report's goals and series", () => {
     expect([...measureMoves(of({ agg: "count" }, { agg: "count" }), of({ agg: "sum", field: "x" }, { agg: "count" }, { agg: "count" }))]).toEqual([["m0", "m1"], ["m1", "m2"]]);
   });
 
+  it("take their colours with them, and the values' colours stay", () => {
+    const coloured: Visual = { ...visual, colors: { m0: "success", m1: "info" }, categoryColors: { thr: "error" } };
+    // swapped: each keeps its own colour
+    expect(realignVisual(coloured, both, of({ agg: "count" }, { agg: "avg", field: "onTime" }))).toMatchObject(
+      { colors: { m1: "success", m0: "info" }, categoryColors: { thr: "error" } });
+    // the ratio removed: its colour goes, the count's moves to m0
+    const left = realignVisual(coloured, both, of({ agg: "count" }));
+    expect([left.colors, left.categoryColors]).toEqual([{ m0: "info" }, { thr: "error" }]);
+    // of another dataset no measure's colour stays
+    expect(realignVisual(coloured, both, { ...both, dataset: "system:cases" })).toEqual({ type: "bar", categoryColors: { thr: "error" } });
+  });
+
   it("are saved with the measures the report page previewed, each on its own", async () => {
     const catalog = {
       datasets: [{

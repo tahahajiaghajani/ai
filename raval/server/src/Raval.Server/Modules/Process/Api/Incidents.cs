@@ -82,7 +82,11 @@ public static class IncidentEndpoints
                 try { rights = (await queries.Instance(who, instanceId, ct)).Rights; }
                 catch (ApiException e) when (e.Status == 404) { }
                 if (rights is not { Monitor: true }) item = new IncidentBulkItem(id, false, "خطا پیدا نشد.", "not_found");
-                else if (!rights.Manage) item = new IncidentBulkItem(id, false, "مدیریت پرونده‌های این فرایند در اختیار شما نیست.", "forbidden");
+                else if (!rights.Manage)
+                {
+                    var refusal = ProcessQueries.ManageRefusal(rights);
+                    item = new IncidentBulkItem(id, false, refusal.Message, rights.Subject ? refusal.Code : "forbidden");
+                }
                 else
                 {
                     if (action == "retry") await engine.RetryIncidents(who, instanceId, id, ct);

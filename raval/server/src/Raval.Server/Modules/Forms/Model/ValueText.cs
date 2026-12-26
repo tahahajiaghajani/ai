@@ -49,6 +49,29 @@ public static class ValueText
     }
 
     /// <summary>
+    /// How the database reads the text <see cref="Display"/> makes of a value of <paramref name="f"/>, for the header
+    /// search's excerpts (<c>forms.excerpt_grid</c> and <c>forms.excerpt_list</c>, migration 0196: what it sends of a value
+    /// and how long its text is, never counted longer than this text): "option" (a choice's label, by its value),
+    /// "options" (several), "flag" («بله»/«خیر»), "date", "datetime", "number", "name" (a person, a group, a unit or a file
+    /// by its name), "names" (a list of them), "lookup", "grid", else "text" (the value as it is). A change to
+    /// <see cref="Display"/> is a change to this and to those functions.
+    /// </summary>
+    public static string TextKind(FieldDef f) => f.Type switch
+    {
+        "select" or "radio" => "option",
+        "multiselect" or "checkboxes" => "options",
+        "checkbox" or "switch" => "flag",
+        "date" => "date",
+        "datetime" => "datetime",
+        "number" or "currency" or "percent" or "rating" or "slider" => "number",
+        "user" or "group" or "orgUnit" or "file" or "image" or "signature" => "name",
+        "users" or "files" => "names",
+        "lookup" => "lookup",
+        "grid" => "grid",
+        _ => "text",
+    };
+
+    /// <summary>
     /// A value as people read it in a title (twin of the web's formatValue): Persian digits with «٬» thousands, «ریال» for
     /// amounts, «٪» for percentages, Jalali dates in Persian digits. <see cref="Display"/> stays plain for search, Excel
     /// and history.
@@ -75,17 +98,28 @@ public static class ValueText
         return PersianText.ToPersianDigits(n.ToString(format, CultureInfo.InvariantCulture)).Replace(",", "٬").Replace(".", "٫");
     }
 
-    /// <summary>Text of a grid for search and history: "column: value" of each row; sensitive columns (of this grid or of
-    /// its <paramref name="current"/> definition) left out.</summary>
-    public static string GridText(FieldDef grid, JsonNode? v, FieldDef? current = null)
+    /// <summary>Text of a grid for search and history: the values of each row, of the columns <see cref="GridColumns"/>
+    /// reads. At most <paramref name="max"/> characters: the rows after them are not read.</summary>
+    public static string GridText(FieldDef grid, JsonNode? v, FieldDef? current = null, int max = int.MaxValue)
     {
         if (v is not JsonArray rows) return "";
-        var secret = (current?.Components ?? []).Where(c => c.Sensitive).Select(c => c.Key).ToHashSet(StringComparer.Ordinal);
+        var columns = GridColumns(grid, current).ToList();
         var sb = new StringBuilder();
         foreach (var row in rows.OfType<JsonObject>())
-            foreach (var c in grid.Components ?? [])
-                if (!c.Sensitive && !secret.Contains(c.Key) && Display(c, row[c.Key]) is { Length: > 0 } t) sb.Append(t).Append(' ');
+        {
+            foreach (var c in columns)
+                if (Display(c, row[c.Key]) is { Length: > 0 } t) sb.Append(t).Append(' ');
+            if (sb.Length >= max) return sb.ToString(0, max);
+        }
         return sb.ToString();
+    }
+
+    /// <summary>The columns of a grid its text reads (<see cref="GridText"/>), in their order: none sensitive in this grid or
+    /// in its <paramref name="current"/> definition.</summary>
+    public static IEnumerable<FieldDef> GridColumns(FieldDef grid, FieldDef? current = null)
+    {
+        var secret = (current?.Components ?? []).Where(c => c.Sensitive).Select(c => c.Key).ToHashSet(StringComparer.Ordinal);
+        return (grid.Components ?? []).Where(c => !c.Sensitive && !secret.Contains(c.Key));
     }
 
     private static readonly Regex Template = new(@"\{\{\s*([A-Za-z$][A-Za-z0-9_]*)\s*\}\}", RegexOptions.Compiled);
@@ -117,21 +151,44 @@ public static class ValueText
     }
 
     /// <summary>Text indexed for full-text search: number, title and every non-sensitive value (by the record's version
-    /// and by <paramref name="current"/>).</summary>
+    /// and by <paramref name="current"/>): <see cref="SearchParts"/>.</summary>
     public static string Search(ParsedSchema schema, JsonObject data, string? number, string? title, ParsedSchema? current = null)
     {
         var sb = new StringBuilder();
         if (number is not null) sb.Append(number).Append(' ');
         if (title is not null) sb.Append(title).Append(' ');
-        foreach (var f in schema.Fields)
+        string? last = null;
+        foreach (var (f, t) in SearchParts(schema, data, current))
         {
-            // sensitive values and fields hidden from some people are not searchable (search would reveal them)
-            if (SensitiveDef(f, current) is not null || f.Type is "hidden" || HiddenForSome(f, current)) continue;
-            var t = f.Type == "grid" ? GridText(f, data[f.Key], current?.Field(f.Key)) : Display(f, data[f.Key]);
-            if (t.Length > 0) sb.Append(t).Append(' ');
-            if (f.Type is "select" or "radio" && J.Text(data[f.Key]) is { } raw) sb.Append(raw).Append(' ');
-            if (sb.Length > 100_000) break;
+            // the parts of one field are written together: the text ends after a whole field
+            if (last is not null && last != f.Key && sb.Length > 100_000) break;
+            sb.Append(t).Append(' ');
+            last = f.Key;
         }
         return sb.ToString();
     }
+
+    /// <summary>
+    /// The values of a record its search text holds, field by field in the order of the schema: a field's text
+    /// (<see cref="Display"/>, a grid's <see cref="GridText"/>) and, for a select or radio, its stored value too. Sensitive
+    /// values and fields hidden from some people — by the record's version or by <paramref name="current"/> — are not
+    /// searchable (search would reveal them), nor are hidden fields: the header search's excerpts read the same, a grid's
+    /// text made only as far as <paramref name="max"/> characters.
+    /// </summary>
+    public static IEnumerable<(FieldDef Field, string Text)> SearchParts(ParsedSchema schema, JsonObject data, ParsedSchema? current = null, int max = int.MaxValue)
+    {
+        foreach (var f in SearchFields(schema, current))
+        {
+            var t = f.Type == "grid" ? GridText(f, data[f.Key], current?.Field(f.Key), max) : Display(f, data[f.Key]);
+            if (t.Length > 0) yield return (f, t);
+            if (f.Type is "select" or "radio" && J.Text(data[f.Key]) is { } raw) yield return (f, raw);
+        }
+    }
+
+    /// <summary>The fields whose values a record's search text holds (<see cref="SearchParts"/>), in the order of the schema:
+    /// none sensitive, of type hidden or hidden from some people, by the record's version or by <paramref name="current"/>
+    /// (of a grid, the columns <see cref="GridColumns"/> reads). What the header search's excerpts read of a record, and
+    /// all the database sends them.</summary>
+    public static IEnumerable<FieldDef> SearchFields(ParsedSchema schema, ParsedSchema? current = null) =>
+        schema.Fields.Where(f => SensitiveDef(f, current) is null && f.Type is not "hidden" && !HiddenForSome(f, current));
 }

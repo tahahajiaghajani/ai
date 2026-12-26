@@ -16,7 +16,8 @@ public enum DbPath
     Export,
     /// <summary>A handler of the job queue (<see cref="Jobs.JobWorker"/> runs each one under it).</summary>
     Job,
-    /// <summary>Migrations and index builds: no limit.</summary>
+    /// <summary>Migrations, index builds and the reads before a dump that take a lock of each table as the dump does (the
+    /// room a backup or a full export takes): no limit.</summary>
     Maintenance,
 }
 
