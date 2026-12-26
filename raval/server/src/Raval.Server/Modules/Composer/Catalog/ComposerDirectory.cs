@@ -251,17 +251,19 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
             Detail(u) is { } d ? $"{u.DisplayName} ({d})" : u.DisplayName);
 
         /// <summary>Active people whose name holds a word of the phrase, or comes near it (through the trigram index of migration 0261:
-        /// <c>%</c> finds the near names there, the similarity keeps the threshold whatever pg_trgm's setting).</summary>
+        /// <c>%</c> finds the near names there, the similarity keeps the threshold whatever pg_trgm's setting), the nearest first. A word
+        /// of three letters at least: a shorter one gives the index no trigram to look up, so every person was read, and it is a part of
+        /// many names (the «به» of «به‌روزی» in every «بهرام»), which filled the two hundred kept.</summary>
         private async Task<List<UserRow>> Users(string n)
         {
-            var words = n.Split(' ', StringSplitOptions.RemoveEmptyEntries).Where(w => w.Length >= 2).ToArray();
+            var words = n.Split(' ', StringSplitOptions.RemoveEmptyEntries).Where(w => w.Length >= 3).ToArray();
             return [.. await db.Query<UserRow>("""
                 select u.id, u.display_name, u.title, ou.name as unit_name
                 from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
                 where u.deleted_at is null and u.status = 'active'
                   and (core.fa_normalize(u.display_name) like any (@patterns)
                        or core.fa_normalize(u.display_name) % @n and similarity(core.fa_normalize(u.display_name), @n) > 0.3)
-                order by u.display_name, u.id
+                order by similarity(core.fa_normalize(u.display_name), @n) desc, u.display_name, u.id
                 limit 200
                 """, new { patterns = words.Select(w => "%" + Like(w) + "%").ToArray(), n }, ct)];
         }

@@ -286,9 +286,10 @@ manage_users), so a name that only holds it is not confirmed; the step goes to t
 A whole name said in a role's words or after them («مدیر مالی حسین موسوی»), a surname after a role, and the people a description names in
 full (`Names`, what the rules read by) are looked up by the runs of the text's words (up to eight), each through an index on the names
 (migration 0261: the whole name and the part after its first word, in the search form); the person a step names («آقای محمدی») through the
-trigram index of the names (those holding a word of it, or near it; PostgreSQL takes it from some twenty thousand people on as the installer
-configures it, and reads fewer whole). A step costs a few lookups however many people the organisation has: no lookup is a pattern that
-every person must be read for.
+trigram index of the names (those holding a word of it of three letters at least, or near it; PostgreSQL takes it from some twenty thousand
+people on as the installer configures it, and reads fewer whole), the nearest two hundred kept. A step costs a few lookups however many people
+the organisation has: no lookup is a pattern that every person must be read for — a word of two letters (the «به» of «به‌روزی») gives the
+trigram index nothing to look up, and is a part of many names.
 
 An answer `user:<id>`, `group:<id>`, `role:<id>`, `unit:<id>` or `initiator` (and the like) to `actor:<stepId>` wins.
 Its id is checked to exist and to be visible.
