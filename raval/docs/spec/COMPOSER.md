@@ -180,6 +180,8 @@ Commit runs in the person's own request.
    - A condition inside a condition («اگر قطعه لازم داشت … و اگر در انبار نبود …») holds with it.
    - Two people who enter the same thing («هر کدام نظر خود را می‌نویسند») have a field each, named with who gives it, unless a condition reads it.
    - What no engine rule can say yet is told in a note, never dropped: work «هر ماه», a calendar day, «دو داور».
+   - A text of more steps than a plan holds (`PlanParser.MaxSteps`, 40, as a model's answer) gives its first 40 in the plan's order; the
+     passages of the rest are unread, and a note says so. Every step costs the compiler lookups in the directory (§3.3).
 5. **A second look** (`SecondLook`): words that always say something and changed nothing in the plan — an amount, «هم‌زمان», «در غیر این صورت», «لازم
    نیست/معاف», «قبل از …» something the text does not say, a refusal that leads nowhere, information that is given, estimated or added and stands in no form,
    a message to nobody, a deadline of somebody in no step, a
@@ -280,6 +282,13 @@ Courtesy words («آقای», «خانم», «جناب», «سرکار») and su
 A surname after a role («مدیر منابع انسانی خانم رضایی») is found by what the directory shows everyone who may browse it: the one
 person of that surname whose title is the role's name. Who *holds* a role is the organisation chart's to show (manage_org_chart,
 manage_users), so a name that only holds it is not confirmed; the step goes to the role.
+
+A whole name said in a role's words or after them («مدیر مالی حسین موسوی»), a surname after a role, and the people a description names in
+full (`Names`, what the rules read by) are looked up by the runs of the text's words (up to eight), each through an index on the names
+(migration 0261: the whole name and the part after its first word, in the search form); the person a step names («آقای محمدی») through the
+trigram index of the names (those holding a word of it, or near it; PostgreSQL takes it from some twenty thousand people on as the installer
+configures it, and reads fewer whole). A step costs a few lookups however many people the organisation has: no lookup is a pattern that
+every person must be read for.
 
 An answer `user:<id>`, `group:<id>`, `role:<id>`, `unit:<id>` or `initiator` (and the like) to `actor:<stepId>` wins.
 Its id is checked to exist and to be visible.

@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Raval.Core.Auth;
@@ -327,6 +328,50 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
             Assert.DoesNotContain("مریم", held.Display ?? "");
         }
         finally { await app.Db.Exec("update iam.users set title = 'مدیر منابع انسانی' where id = @id", new { id = B.People["مریم رضایی"] }); }
+    }
+
+    /// <summary>
+    /// A name in a role's words, a family name after a role, the person a step names and the names a description says are looked up
+    /// through the indexes on names (migration 0261): a step costs a few lookups however many people the organisation has. Each once read
+    /// every active person, for every step, so a description repeating a role or a person kept the database busy for minutes.
+    /// </summary>
+    [Fact]
+    public async Task Names_said_are_looked_up_without_reading_every_person()
+    {
+        var (_, who) = await app.BankDesigner();
+        var snapshot = await Snapshot(who);
+        static PlanActor Role(string words) => new() { Text = words, Kind = ActorKinds.Role, Name = words };
+        async Task<string> Found()
+        {
+            var named = await app.Knowledge((_, d) => d.Resolve(who, Role("مدیر مالی حسین موسوی"), new ResolveContext { StepId = "s1", Catalog = snapshot }));
+            var titled = await app.Knowledge((_, d) => d.Resolve(who, Role("مدیر منابع انسانی خانم رضایی"), new ResolveContext { StepId = "s2", Catalog = snapshot }));
+            var person = await app.Knowledge((_, d) => d.Resolve(who, new PlanActor { Text = "آقای احمدی", Kind = ActorKinds.Person, Name = "احمدی" },
+                new ResolveContext { StepId = "s3", Catalog = snapshot }));
+            var names = await app.Knowledge((_, d) => d.Names(who, "بعد خانم سارا کریمی از اداره حقوقی تأیید می‌کند و آقای حسین موسوی باخبر می‌شود."));
+            return string.Join(" | ", S(named.Rule!["principals"]![0] as JsonObject, "id"), S(titled.Rule!["principals"]![0] as JsonObject, "id"),
+                S(person.Rule!["principals"]![0] as JsonObject, "id"), string.Join("، ", names.Where(n => n.Kind == "person").Select(n => n.Name).Order(StringComparer.Ordinal)));
+        }
+        var expected = string.Join(" | ", B.People["حسین موسوی"], B.People["مریم رضایی"], B.People["احمد احمدی"], "حسین موسوی، سارا کریمی");
+        Assert.Equal(expected, await Found());
+
+        // the same in an organisation of thirty thousand more, each statement on one transaction that is undone at the end, planned as the
+        // installer's PostgreSQL plans (PgConfig: random_page_cost 1.1): the near names of a person are read through their index from about
+        // twenty thousand people on (fewer are read whole, which costs less); the other lookups are made by their index however many there are
+        var db = app.Services.GetRequiredService<Raval.Core.Data.Db>();
+        await using var c = await db.Source.OpenConnectionAsync();
+        await using var tx = await c.BeginTransactionAsync();
+        await c.ExecuteAsync("""
+            insert into iam.users (id, username, display_name, title)
+            select gen_random_uuid(), 'zzmany' || g, (array['علی', 'زهرا', 'سید محمد', 'مریم'])[1 + g % 4] || ' کارمند' || g, case when g % 3 = 0 then 'کارشناس' end
+            from generate_series(1, 30000) g;
+            analyze iam.users;
+            set local random_page_cost = 1.1;
+            """, transaction: tx);
+        const string scans = "select seq_scan from pg_stat_xact_user_tables where relid = 'iam.users'::regclass";
+        var (before, found, after) = await db.Within(tx, async () => (await db.Scalar<long>(scans), await Found(), await db.Scalar<long>(scans)));
+        await tx.RollbackAsync();
+        Assert.Equal(expected, found);
+        Assert.True(after == before, $"the users were read whole {after - before} times");
     }
 
     [Fact]

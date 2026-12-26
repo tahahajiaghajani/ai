@@ -192,6 +192,25 @@ public class AgentDraftTests(BankTestApp app) : IClassFixture<BankTestApp>
         Assert.Contains("userTask", draft["xml"]!.GetValue<string>());
     }
 
+    /// <summary>A description of more steps than a plan holds is drafted to as many as a model's plan may have, and says that the rest is
+    /// not in it: every step costs the compiler lookups in the directory, and a sentence said over and over made hundreds of them.</summary>
+    [DbFact]
+    public async Task A_description_of_more_steps_than_a_plan_holds_is_drafted_to_that_many_and_says_so()
+    {
+        app.Reset();
+        app.Ai.Available = false;
+        try
+        {
+            var d = await app.Designer(B.Workspace);
+            var text = "کارمند درخواست را با شرح درخواست ثبت می‌کند. " + string.Concat(Enumerable.Repeat("رئیس شعبه تأیید می‌کند. ", 60));
+            var draft = await Process(d.Client, text, B.Workspace);
+            var tasks = draft["xml"]!.GetValue<string>().Split("<bpmn:userTask").Length - 1;
+            Assert.InRange(tasks, 30, Raval.Modules.Composer.Pipeline.PlanParser.MaxSteps);
+            Assert.Contains(Texts(draft["notes"]), n => n.Contains("فقط ۴۰ مرحلهٔ نخست ساخته شد", StringComparison.Ordinal));
+        }
+        finally { app.Ai.Available = true; }
+    }
+
     [DbFact]
     public async Task Without_the_directory_and_with_a_token_no_person_is_found()
     {
