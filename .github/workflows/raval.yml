@@ -37,7 +37,8 @@ jobs:
     # a pull request from this repository is already built by the push of its branch
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # the server's tests alone take 19-23 minutes since the composer's readings (4 600 tests)
+    timeout-minutes: 45
     services:
       postgres:
         image: pgvector/pgvector:pg17
@@ -91,7 +92,8 @@ jobs:
   windows-tests:
     needs: [linux]
     runs-on: windows-latest
-    timeout-minutes: 60
+    # more than 40 minutes of tests since the composer's readings (4 600 tests)
+    timeout-minutes: 90
     defaults:
       run:
         shell: pwsh

@@ -83,7 +83,9 @@ public sealed class ProxiedApp : IAsyncLifetime
 /// <summary>
 /// Checking a password costs about 130 ms of CPU (PBKDF2-SHA512, 210 000 iterations), on purpose. A hundred people
 /// signing in at the same second from their own machines must not stall everyone else's requests behind their hashes.
+/// Timed, so alone (<see cref="Timed"/>).
 /// </summary>
+[Collection(Timed.Name)]
 public class SignInStormTests(ProxiedApp app, Xunit.Abstractions.ITestOutputHelper output) : IClassFixture<ProxiedApp>
 {
     [DbFact]
@@ -110,8 +112,8 @@ public class SignInStormTests(ProxiedApp app, Xunit.Abstractions.ITestOutputHelp
         Assert.All(await all, r => Assert.Equal(HttpStatusCode.OK, r.StatusCode));
         output.WriteLine($"{probes} probes during the storm, slowest {slowest.TotalMilliseconds:0} ms");
         Assert.True(probes >= 3, $"only {probes} probes");
-        // requests stalled behind the hashes would wait seconds (a hundred of them, 130 ms each, over the machine's cores); a
-        // shared CI machine running the rest of the suite beside the storm answers a probe in up to about 200 ms now and then
+        // requests stalled behind the hashes would wait seconds (a hundred of them, 130 ms each, over the machine's cores);
+        // alone on a shared CI machine a probe is answered in a few milliseconds, the slowest of them now and then in 200
         Assert.True(slowest < TimeSpan.FromMilliseconds(500), $"/api/health took up to {slowest.TotalMilliseconds:0} ms during the storm");
     }
 
