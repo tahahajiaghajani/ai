@@ -81,6 +81,10 @@ export function valueObject(v: string | Date, withTime: boolean | undefined) {
     : wallObject(w.getUTCFullYear(), w.getUTCMonth() + 1, w.getUTCDate());
 }
 
+/** Text in the field's format, whatever day it names: a date («1405/9/12»), or a date and a whole time («… 14:30»). */
+const wholeText = (text: string, withTime: boolean | undefined) =>
+  (withTime ? /^(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})\s+(\d{1,2}):(\d{2})$/ : /^(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})$/).exec(text);
+
 /**
  * The value to store for what the picker reports, or undefined to keep the current value. `typed` is the input's text
  * while the person types: only a whole date in the field's format («۱۴۰۵/۰۹/۱۲», «1405/9/12 14:30») that the calendar
@@ -94,7 +98,7 @@ export function pickedValue(d: any, withTime: boolean | undefined, typed?: strin
   if (!d.isValid) return undefined;
   if (d.calendar?.name !== JALALI_CALENDAR.name) d = new DateObject(d).convert(JALALI_CALENDAR as any);
   if (text !== undefined) {
-    const m = (withTime ? /^(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})\s+(\d{1,2}):(\d{2})$/ : /^(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})$/).exec(text);
+    const m = wholeText(text, withTime);
     if (!m) return undefined;
     const [y, mo, day, h, mi] = m.slice(1).map(Number);
     if (d.year !== y || d.month?.number !== mo || d.day !== day) return undefined;
@@ -125,6 +129,37 @@ function typedValue(text: string, withTime: boolean | undefined): string | null 
   if (!t) return null;
   return pickedValue(new DateObject({ calendar: JALALI_CALENDAR as any, locale: persian_fa, format: withTime ? DATE_TIME : DATE, date: t }), withTime, t);
 }
+
+/**
+ * Whether a value lies within the field's minDate and maxDate as the picker reads them — a date's bounds are its Tehran
+ * days, a date-time's their Tehran minutes — which it refuses to take outside them.
+ */
+function inBounds(v: string, withTime: boolean | undefined, minDate?: string | Date, maxDate?: string | Date) {
+  const bound = (b?: string | Date) => (b ? pickedValue(valueObject(b, withTime), withTime) : null);
+  const at = (x: string) => (withTime ? Date.parse(x) : x);
+  const [lo, hi] = [bound(minDate), bound(maxDate)];
+  return !(lo && at(v) < at(lo)) && !(hi && at(v) > at(hi));
+}
+
+/**
+ * What a field's text is to it: "value" (it stands for the value), "refused" (text the field does not take — half a
+ * date, a day its month lacks, a date outside minDate and maxDate or the plausible years) or "other" (a whole date
+ * other than the value: a value the page set while the person typed).
+ */
+function readText(text: string, value: string | null, withTime: boolean | undefined, minDate?: string | Date, maxDate?: string | Date) {
+  const typed = typedValue(text, withTime);
+  if (typed !== undefined && shown(typed, withTime) === shown(value, withTime)) return "value";
+  if (typed === undefined || (typed !== null && !inBounds(typed, withTime, minDate, maxDate))) return "refused";
+  return "other";
+}
+
+/**
+ * Whether the input says a whole date in the field's format, other than the value, that the field refuses (a day its
+ * month lacks, a date outside the bounds): the input warns while it stays. Half a date, still being typed, says nothing,
+ * and nor does the value itself, a date outside the bounds the page gave it.
+ */
+const warns = (text: string, value: string | null, withTime: boolean | undefined, minDate?: string | Date, maxDate?: string | Date) =>
+  !!wholeText(enDigits(text).trim(), withTime) && readText(text, value, withTime, minDate, maxDate) === "refused";
 
 /**
  * The text in the picker's input while the person types: the picker reports its own input as `input`, but with `render`
@@ -180,14 +215,18 @@ function tabStops(calendar: Element) {
  * was typed the field showed «۰۰», and «9» typed after it was no number to it, so 09 could not be typed; ArrowUp on «۰۰»
  * did nothing and on «۲۲» set 00. A digit typed comes in from the right, as in a clock's field («۰۰» and 9 → 09, «۰۱» and
  * 5 → 15; one that makes no hour or minute starts it again: «۱۵» and 3 → 03), Persian or Latin; what deleting or typing
- * over the whole field leaves is taken as it is; ArrowUp and ArrowDown step it as its arrow buttons do. Before a day is
+ * over the whole field leaves is taken as it is; ArrowUp and ArrowDown step it as its arrow buttons do. A step stays
+ * within the day, as a clock's fields go round (23 and up is 00, 00 and down is 59 of the same hour): the plugin
+ * carried it over to the date (۲۳:۴۵ and up was the next day's ۰۰:۴۵), so its buttons step here too. Before a day is
  * picked the time is the calendar's own, which the day picked next takes: the input stays empty until then.
  */
 function TimeFields(props: any) {
   const { state, handleChange, minDate, maxDate } = props;
   // the date the fields show and set, as the plugin's: the chosen one, else the calendar's own
   const at = () => (state.multiple || state.range ? state.focused : state.selectedDate) || state.date;
-  const set = (name: "hour" | "minute", n: number) => {
+  const set = (name: "hour" | "minute", value: number) => {
+    const size = name === "hour" ? 24 : 60;
+    const n = ((value % size) + size) % size;
     const date = at();
     const next = new DateObject(date).set(name, n);
     if ((minDate && next < minDate) || (maxDate && next > maxDate)) return;
@@ -226,6 +265,16 @@ function TimeFields(props: any) {
         e.preventDefault();
         set(name, at()[name] + (e.key === "ArrowUp" ? 1 : -1));
       }}
+      onClickCapture={(e) => {
+        // the plugin's arrow buttons above and below the hour and the minute
+        const button = (e.target as HTMLElement).closest?.(".rmdp-arrow-container");
+        const own = button?.parentElement?.querySelector("input");
+        const name = own ? field(own) : null;
+        if (!button || !name) return;
+        e.stopPropagation();
+        e.preventDefault();
+        set(name, at()[name] + (button.classList.contains("rmdp-up") ? 1 : -1));
+      }}
     >
       <TimePicker {...props} />
     </div>
@@ -246,6 +295,35 @@ function CalendarName({ id }: { id: string }) {
   return <span ref={mark} hidden />;
 }
 
+/** A modifier's own keydown, which comes before the key it modifies (Shift before Shift+Tab). */
+const MODIFIERS = ["Shift", "Control", "Alt", "AltGraph", "Meta", "OS", "CapsLock"];
+
+/** What JalaliDateInput takes. */
+export type JalaliDateInputProps = {
+  value?: string | null;
+  onChange?: (v: string | null) => void;
+  /**
+   * The value once the person is done with the field — its calendar closes (a day picked, Escape, a click elsewhere) or
+   * focus leaves it, or Enter — if it differs from the value they began with: for a page that acts on the date at once (a
+   * save, a query), where onChange would act on each whole date typed on the way («۱۴۰۵/۱۱/۲» before «۱۴۰۵/۱۱/۲۸»).
+   * Given without onChange, the field keeps the date being chosen itself and shows the page's value until then; a commit
+   * the page refuses (false, or a promise of false) shows the page's value again. Given with onChange, the page keeps
+   * the value as onChange gives it (the input shows the value).
+   */
+  onCommit?: (v: string | null) => unknown;
+  withTime?: boolean;
+  disabled?: boolean;
+  placeholder?: string;
+  /** earliest and latest days the calendar offers (ISO or a Date), e.g. a validity end no earlier than today */
+  minDate?: string | Date;
+  maxDate?: string | Date;
+  /** the input's id (a Form.Item gives its field's, which its label points at) */
+  id?: string;
+  /** an error or a warning outside a Form.Item (inside one the item's validation status is taken) */
+  status?: InputProps["status"];
+  ref?: Ref<InputRef>;
+} & AriaAttributes;
+
 /**
  * Jalali date (and optional time) input. The value is ISO: "yyyy-mm-dd" for dates, a UTC instant for date-times —
  * the same as the server stores; only the display is Jalali (the 33-year arithmetic) in Tehran time. Focusing an empty
@@ -264,10 +342,17 @@ function CalendarName({ id }: { id: string }) {
  * (React's events reach them through the portal). Focus that leaves the field (Tab, another field) closes the calendar,
  * as AntD's pickers close; a press on the calendar keeps focus where it was (as on AntD's), so Escape still reaches the
  * field and not the dialog around it. Whenever the calendar closes, or focus leaves the field, while the input says
- * something other than the value — half a date, a day the month does not have, a day outside minDate and maxDate (the
- * picker takes none of these), a value the page set while the person typed — the input shows the value again: the picker
- * itself would show the date that text rolls over to, or keep the text. Enter after such text closes the calendar too,
- * and does not submit the form around it, which would send the value and not the text.
+ * something other than the value, the input shows a value again: the picker itself would show the date that text rolls
+ * over to, or keep the text.
+ *
+ * Text the field does not take — half a date, a day its month lacks (Esfand 1405 has 29: «۱۴۰۵/۱۲/۳۰»), a day outside
+ * minDate and maxDate (the picker takes none of these) — is not the person's date. Once they are done with the field the
+ * value they began with comes back, in the input and for the page, and nothing is committed — as focus leaves, before
+ * the click that took it acts (a submit button's, which sends its form at the click): the whole dates the picker
+ * took on the way («۱۴۰۵/۱۲/۳» before «۱۴۰۵/۱۲/۳۰»), which onChange gave the page for a form's checks while typing, are
+ * not kept. While such a whole date stays in the input, the input shows a warning's ring (half a date, still being typed,
+ * none). Enter after such text submits nothing — the form around it would send the value and not the text — and brings
+ * the value back; the next Enter is the form's. A value the page set while the person typed is the one shown and kept.
  *
  * The picker is given a new date only for a value from outside: not on every render, nor for a value it sent coming back
  * (a page that saves it and reads it back), either of which it would write over the text being typed.
@@ -279,28 +364,32 @@ function CalendarName({ id }: { id: string }) {
  * to the input (Shift+Tab to the header); Escape there, or Enter in the time, closes the calendar and gives focus back to
  * the input. Typing the date and time into the input is the other way.
  */
-export function JalaliDateInput({ value, onChange, onCommit, withTime, disabled, placeholder, minDate, maxDate, id, status, ref, ...aria }: {
-  value?: string | null;
-  onChange?: (v: string | null) => void;
-  /**
-   * The value once the person is done with the field — its calendar closes (a day picked, Escape, a click elsewhere) or
-   * focus leaves it, or Enter — if it differs from the value they began with: for a page that saves the date at once,
-   * where onChange would save each whole date typed on the way («۱۴۰۵/۱۱/۲» before «۱۴۰۵/۱۱/۲۸»). Such a page keeps the
-   * value as onChange gives it (the input shows the value), and saves on this.
-   */
-  onCommit?: (v: string | null) => void;
-  withTime?: boolean;
-  disabled?: boolean;
-  placeholder?: string;
-  /** earliest and latest days the calendar offers (ISO or a Date), e.g. a validity end no earlier than today */
-  minDate?: string | Date;
-  maxDate?: string | Date;
-  /** the input's id (a Form.Item gives its field's, which its label points at) */
-  id?: string;
-  /** an error or a warning outside a Form.Item (inside one the item's validation status is taken) */
-  status?: InputProps["status"];
-  ref?: Ref<InputRef>;
-} & AriaAttributes) {
+export function JalaliDateInput(props: JalaliDateInputProps) {
+  return props.onCommit && !props.onChange ? <DraftedField {...props} onCommit={props.onCommit} /> : <DateField {...props} />;
+}
+
+/**
+ * The field of a page that acts on the date only once it is chosen (onCommit without onChange): the date being chosen is
+ * the field's own, each whole date typed on the way included. A value from the page (read back, cleared, set by another
+ * control) replaces it; a commit the page refuses brings the page's value back.
+ */
+function DraftedField({ value, onCommit, ...props }: JalaliDateInputProps & { onCommit: (v: string | null) => unknown }) {
+  const page = value ?? null;
+  const [draft, setDraft] = useState(page);
+  const [seen, setSeen] = useState(page);
+  if (page !== seen) {
+    setSeen(page);
+    setDraft(page);
+  }
+  const latest = useRef(page);
+  latest.current = page;
+  return (
+    <DateField {...props} value={draft} onChange={setDraft}
+      onCommit={async (v) => { if ((await onCommit(v)) === false) setDraft(latest.current); }} />
+  );
+}
+
+function DateField({ value, onChange, onCommit, withTime, disabled, placeholder, minDate, maxDate, id, status, ref, ...aria }: JalaliDateInputProps) {
   const { token } = theme.useToken();
   const box = useRef<HTMLDivElement>(null);
   const picker = useRef<any>(null);
@@ -316,7 +405,9 @@ export function JalaliDateInput({ value, onChange, onCommit, withTime, disabled,
   const quiet = useRef(false);
   // a day picked in a date-time calendar, which the picker closes on every day picked
   const picked = useRef(false);
-  // the value when the person began with the field, for onCommit
+  // the picker is closing its calendar: it blurs the input after onClose, which is not the person leaving the field
+  const closing = useRef(false);
+  // the value when the person began with the field, for onCommit and for text the field does not take
   const began = useRef<string | null | undefined>(undefined);
   // a new picker shows the value's text: the picker has no other way to be told its text
   const [generation, setGeneration] = useState(0);
@@ -352,19 +443,28 @@ export function JalaliDateInput({ value, onChange, onCommit, withTime, disabled,
 
   const input = () => box.current?.querySelector("input") ?? null;
   const calendar = () => document.getElementById(calendarId) ?? document.querySelector<HTMLElement>(`.rmdp-wrapper.${calendarId}`);
-  /** Whether the input's text stands for the value: what it says is what a form sends. */
-  const showsValue = () => {
-    const typed = typedValue(input()?.value ?? "", withTime);
-    return typed !== undefined && shown(typed, withTime) === shown(current.current, withTime);
-  };
+  /** What the input's text is: the value (what a form sends), text the field refuses, or a date the page set meanwhile. */
+  const text = () => readText(input()?.value ?? "", current.current, withTime, minDate, maxDate);
   const commit = () => {
     const v = holds.current.value;
     if (began.current !== undefined && shown(v, withTime) !== shown(began.current, withTime)) onCommit?.(v);
     began.current = within.current ? v : undefined;
   };
+  /**
+   * Text the field refuses, once the person is done with it: the value they began with again, in the input and for the
+   * page, and nothing committed — not the whole date the picker took on the way to that text.
+   */
+  const restore = () => {
+    const back = began.current === undefined ? current.current : began.current;
+    if (shown(back, withTime) !== shown(current.current, withTime)) onChange?.(back);
+    setGeneration((g) => g + 1);
+    began.current = within.current ? back : undefined;
+  };
   /** The calendar closed, or focus left the field: the input shows the value again if it says something else. */
   const settle = () => {
-    if (!showsValue()) setGeneration((g) => g + 1);
+    const now = text();
+    if (now === "refused") return restore();
+    if (now === "other") setGeneration((g) => g + 1);
     commit();
   };
   const closeByKey = () => {
@@ -377,6 +477,26 @@ export function JalaliDateInput({ value, onChange, onCommit, withTime, disabled,
     quiet.current = true;
     input()?.focus();
     quiet.current = false;
+  };
+  /**
+   * Focus to the calendar's days once they can take it: the picker draws an opened calendar over a few renders, and the
+   * popper keeps it hidden until it has placed it — a while on a busy page, in a nested drawer — where focus() does
+   * nothing. Tried each frame until a day has focus, for a second at most, while the calendar is open and focus is
+   * still the input's.
+   */
+  const enterDays = () => {
+    const field = input();
+    const until = performance.now() + 1000;
+    const attempt = () => {
+      if (!open.current || document.activeElement !== field) return;
+      const cal = calendar();
+      if (cal) {
+        focusGrid(cal);
+        if (cal.contains(document.activeElement)) return;
+      }
+      if (performance.now() < until) requestAnimationFrame(attempt);
+    };
+    attempt();
   };
 
   // after a close made with the keyboard, and the new picker after one: focus back to the input
@@ -395,7 +515,12 @@ export function JalaliDateInput({ value, onChange, onCommit, withTime, disabled,
         const target = e.target as HTMLElement;
         if (!cal?.contains(target)) return;
         const day = target.classList.contains("rmdp-day");
-        if (e.key === "Escape" || (e.key === "Enter" && target.tagName === "INPUT")) {
+        if (day && MODIFIERS.includes(e.key)) {
+          // a modifier's own keydown on a day (Shift before Shift+Tab; Alt+Shift, the keyboard's language): the picker's
+          // keys send focus from the day to the header's first arrow on every key but Space and the arrows, and the Tab
+          // that follows went from there back to the input
+          e.stopPropagation();
+        } else if (e.key === "Escape" || (e.key === "Enter" && target.tagName === "INPUT")) {
           // Escape anywhere in the calendar, Enter in the hour or the minute: it closes, focus back to the input (the
           // picker's own keys would send Escape from a day to its header)
           e.preventDefault();
@@ -428,9 +553,10 @@ export function JalaliDateInput({ value, onChange, onCommit, withTime, disabled,
           e.stopPropagation();
           closeByKey();
         } else if (e.key === "Enter") {
-          if (showsValue()) commit();
+          if (text() === "value") commit();
           else {
-            // a form would send the value, not the text: nothing is sent, and the input shows the value
+            // a form would send the value, not the text: nothing is sent, and the input shows the value — the one the
+            // person began with after text the field refuses, which the next Enter sends
             e.preventDefault();
             if (open.current) closeByKey();
             else {
@@ -439,18 +565,10 @@ export function JalaliDateInput({ value, onChange, onCommit, withTime, disabled,
             }
           }
         } else if (e.key === "ArrowDown") {
-          // into the calendar's days (Alt+ArrowDown too), opening it first if it is closed: it is drawn, and can take
-          // focus, once the picker has placed it, which the picker's own keys wait for as long
+          // into the calendar's days (Alt+ArrowDown too), opening it first if it is closed
           e.preventDefault();
-          const cal = open.current && calendar();
-          if (cal) focusGrid(cal);
-          else {
-            opener.current();
-            setTimeout(() => {
-              const opened = open.current && calendar();
-              if (opened) focusGrid(opened);
-            }, 10);
-          }
+          if (!open.current) opener.current();
+          enterDays();
         }
       }}
       onMouseDown={(e) => {
@@ -466,12 +584,20 @@ export function JalaliDateInput({ value, onChange, onCommit, withTime, disabled,
       onBlur={(e) => {
         within.current = false;
         const to = e.relatedTarget;
+        const ours = (n: Node | null) => !!n && (!!box.current?.contains(n) || !!calendar()?.contains(n));
+        if (!ours(to) && !closing.current && document.hasFocus() && (e.target as Node).isConnected) {
+          // the person left the field for another element, or pressed somewhere else on the page: done with it now,
+          // before that press's click — a submit button sends its form at the click, and the value the field puts back
+          // after text it refuses would come too late (not when the page itself lost focus, nor in the picker's own close)
+          if (open.current) picker.current?.closeCalendar?.();
+          else settle();
+          return;
+        }
+        // focus moving between the input and the calendar comes back to the field (React's focus events come through
+        // the portal); a page that lost focus, or the picker's close, is done with once that has had its turn
         setTimeout(() => {
           if (within.current) return;
-          // the calendar closed (Escape) and focus left afterwards: the input shows the value
           if (!open.current) settle();
-          // focus moved to another element: the calendar closes, as AntD's pickers do (a click on no element is the
-          // picker's own outside click)
           else if (to) picker.current?.closeCalendar?.();
         });
       }}
@@ -494,16 +620,18 @@ export function JalaliDateInput({ value, onChange, onCommit, withTime, disabled,
         format={withTime ? DATE_TIME : DATE}
         plugins={withTime ? [<TimeFields key="t" position="bottom" hideSeconds />] : []}
         // the picker's text (Persian digits as it shows them), its opening and its parsing of what is typed
-        render={(text: string, openCalendar: () => void, typing: (e: ChangeEvent) => void) => {
+        render={(shownText: string, openCalendar: () => void, typing: (e: ChangeEvent) => void) => {
           opener.current = openCalendar;
+          // a whole date the field refuses, typed into it: the input says so while it stays
+          const warn = warns(shownText, value ?? null, withTime, minDate, maxDate);
           return (
-            <Input ref={ref} id={id} value={text} onChange={typing} disabled={disabled} placeholder={placeholder} status={status}
-              autoComplete="off" role="combobox" aria-haspopup="dialog" aria-expanded={expanded}
+            <Input ref={ref} id={id} value={shownText} onChange={typing} disabled={disabled} placeholder={placeholder}
+              status={warn ? "warning" : status} autoComplete="off" role="combobox" aria-haspopup="dialog" aria-expanded={expanded}
               aria-controls={expanded ? calendarId : undefined}
               onFocus={() => { if (!quiet.current) openCalendar(); }}
               // a click on the input opens a calendar Escape closed, focus having stayed in the input
               onClick={() => { if (!open.current) openCalendar(); }}
-              {...aria} />
+              {...aria} aria-invalid={warn || aria["aria-invalid"]} />
           );
         }}
         containerStyle={{ width: "100%" }}
@@ -516,6 +644,8 @@ export function JalaliDateInput({ value, onChange, onCommit, withTime, disabled,
           setLayer(layerAbove(box.current, token.zIndexPopupBase));
         }}
         onClose={() => {
+          closing.current = true;
+          queueMicrotask(() => { closing.current = false; });
           if (picked.current) {
             // a day picked in a date-time calendar: it stays open for the time
             picked.current = false;

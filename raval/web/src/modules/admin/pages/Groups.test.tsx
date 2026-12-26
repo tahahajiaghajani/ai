@@ -1,6 +1,7 @@
 // A group's members (گروه‌ها ← اعضا): a member's expiry is saved once it is chosen — the calendar closed or focus gone —
 // not each whole date typed on the way (each was saved, and the list read back after it wrote that date over the text
-// still being typed); a save the server refuses leaves the saved date in the field.
+// still being typed); a save the server refuses leaves the saved date in the field, and text the field refuses (a day
+// its month lacks) saves nothing — not the whole date typed on the way to it.
 // Run: npx vitest run src/modules/admin/pages/Groups.test.tsx
 import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -63,6 +64,38 @@ describe("a group's members", () => {
     await waitFor(() => saves.length > 1, "the second save");
     expect(saves).toEqual(["2027-02-17", "2027-02-24"]);
     await waitFor(() => expiry().value === faDigits("1405/11/28"), "the saved date back in the field");
+    await page.unmount();
+  });
+
+  it("saves nothing for text the field refuses, nor the date typed on the way to it, and shows the saved date", async () => {
+    const saves: Array<string | null> = [];
+    fakeApi({
+      "GET /admin/groups/g1/members": () => ({
+        items: [{ userId: "u2", displayName: "سارا احمدی", username: "s.ahmadi", orgUnitName: "حسابداری", direct: true, source: "local", expiresAt: "2026-12-03T00:00:00Z", expired: false }],
+        total: 1,
+      }),
+      "PUT /admin/groups/g1/members/u2": (body) => { saves.push(body.expiresAt); return {}; },
+    });
+    const page = await renderRoutes([{ path: "/", element: <GroupMembers group={group} /> }], "/");
+    const expiry = () => page.div.querySelector<HTMLInputElement>("input[placeholder='تغییر انقضا']")!;
+    const search = () => page.div.querySelector<HTMLInputElement>(".ant-input-search input")!;
+    await waitFor(() => !!expiry(), "the member's row");
+
+    await act(async () => { expiry().focus(); });
+    await type(expiry(), "1405/12/30");                            // Esfand 1405 has 29 days; «۱۴۰۵/۱۲/۳» on the way is whole
+    await act(async () => { search().focus(); });                  // Tab
+    await pause(300);
+    expect(saves).toEqual([]);
+    expect(expiry().value).toBe(faDigits("1405/09/12"));
+
+    await act(async () => { expiry().focus(); });
+    await type(expiry(), "1405/07/31");                            // Mehr has 30; «۱۴۰۵/۰۷/۳» on the way
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    await act(async () => { expiry().dispatchEvent(enter); });
+    expect(enter.defaultPrevented).toBe(true);
+    await pause(300);
+    expect(saves).toEqual([]);
+    expect(expiry().value).toBe(faDigits("1405/09/12"));
     await page.unmount();
   });
 });
