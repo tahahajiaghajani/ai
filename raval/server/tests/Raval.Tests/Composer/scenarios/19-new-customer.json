@@ -1,0 +1,124 @@
+{
+  "name": "19-new-customer",
+  "title": "ثبت مشتری جدید (همان فیلدهای فهرست اطلاعات مشتری)",
+  "description": "کارمند شعبه اطلاعات مشتری جدید را با نام، نام خانوادگی، کد ملی، تاریخ تولد، شماره همراه و نشانی ثبت می‌کند. رئیس شعبه اطلاعات را تأیید می‌کند و پس از تأیید، اطلاعات در فهرست اطلاعات مشتری ثبت می‌شود.",
+  "answers": {
+    "structure": {
+      "name": "ثبت مشتری جدید",
+      "summary": "تأیید رئیس شعبه و ثبت مشتری در فهرست اطلاعات مشتری",
+      "steps": [
+        {
+          "id": "s1",
+          "name": "تأیید اطلاعات مشتری",
+          "kind": "approval",
+          "actor": {
+            "text": "رئیس شعبه",
+            "kind": "role",
+            "name": "رئیس شعبه"
+          }
+        },
+        {
+          "id": "s2",
+          "name": "ثبت در فهرست اطلاعات مشتری",
+          "kind": "operation",
+          "operation": {
+            "type": "record",
+            "name": "اطلاعات مشتری"
+          }
+        }
+      ]
+    },
+    "forms": {
+      "forms": [
+        {
+          "ref": "case",
+          "title": "ثبت مشتری جدید",
+          "role": "case",
+          "sections": [
+            {
+              "title": "اطلاعات مشتری",
+              "fields": [
+                {
+                  "label": "نام",
+                  "type": "text",
+                  "required": true,
+                  "step": "start",
+                  "existing": "نام"
+                },
+                {
+                  "label": "نام خانوادگی",
+                  "type": "text",
+                  "required": true,
+                  "step": "start",
+                  "existing": "نام خانوادگی"
+                },
+                {
+                  "label": "کد ملی",
+                  "type": "nationalCode",
+                  "required": true,
+                  "step": "start",
+                  "existing": "کد ملی"
+                },
+                {
+                  "label": "تاریخ تولد",
+                  "type": "date",
+                  "required": true,
+                  "step": "start",
+                  "existing": "تاریخ تولد"
+                },
+                {
+                  "label": "شماره همراه",
+                  "type": "mobile",
+                  "required": true,
+                  "step": "start",
+                  "existing": "شماره همراه"
+                },
+                {
+                  "label": "نشانی",
+                  "type": "textarea",
+                  "required": true,
+                  "step": "start",
+                  "existing": "نشانی"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "review": {
+      "issues": []
+    }
+  },
+  "replies": {},
+  "expect": {
+    "steps": [
+      {
+        "id": "s1",
+        "kind": "approval",
+        "rule": "initiatorRole",
+        "role": "رئیس شعبه"
+      },
+      {
+        "id": "s2",
+        "kind": "operation"
+      }
+    ],
+    "fields": [
+      "نام",
+      "نام خانوادگی",
+      "کد ملی",
+      "تاریخ تولد",
+      "شماره همراه",
+      "نشانی"
+    ],
+    "reused": [
+      "نام",
+      "نام خانوادگی",
+      "کد ملی",
+      "تاریخ تولد",
+      "شماره همراه",
+      "نشانی"
+    ]
+  }
+}

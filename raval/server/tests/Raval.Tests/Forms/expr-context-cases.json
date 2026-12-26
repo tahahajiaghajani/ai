@@ -1,0 +1,152 @@
+{
+  "about": "Form expressions with the context ($me, $myUnit, $myRoles, $today: Core/Expressions/ExprContext.cs), its helpers (currentUser, currentUnit, hasRole, today, age), the Persian names of helpers and the helpers that take any number of arguments (sum(a, b) as sum([a, b])). Read by the server (tests/Raval.Tests/Forms/ExprContextTests.cs: ExprRunner and FormValidator) and the browser (web/src/lib/expr.context.test.ts: lib/expr.ts and components/forms/FormRenderer.tsx): every case must give the same answer in both. A case runs with the file's context, or with no person (\"person\": false: $me and $myUnit null, $myRoles empty, the same $today). Dates: 2026-12-06 is 1405/09/15.",
+  "context": {
+    "$me": { "type": "user", "id": "0190a5b2-7c00-7000-8000-000000000001", "name": "مریم احمدی", "username": "maryam", "title": "کارشناس اعتبارات" },
+    "$myUnit": { "type": "org_unit", "id": "0190a5b2-7c00-7000-8000-000000000002", "name": "شعبهٔ مرکزی", "code": "1001" },
+    "$myRoles": ["branchManager", "teller"],
+    "$today": "2026-12-06"
+  },
+  "aliases": {
+    "امروز": "today", "اکنون": "now", "الان": "now",
+    "من": "currentUser", "واحد_من": "currentUnit", "نقش_دارد": "hasRole", "سن": "age",
+    "جمع": "sum", "میانگین": "avg", "کمینه": "min", "بیشینه": "max", "تعداد": "count", "گرد": "round",
+    "خالی": "isEmpty", "شامل": "contains", "اگر": "iif",
+    "شمسی": "jalali", "افزودن_روز": "addDays", "فاصله_روز": "diffDays"
+  },
+  "cases": [
+    { "name": "currentUser() is the person", "expr": "currentUser().name", "expected": "مریم احمدی" },
+    { "name": "$me is the person", "expr": "$me.username + ' / ' + $me.title", "expected": "maryam / کارشناس اعتبارات" },
+    { "name": "من() is currentUser()", "expr": "من().id", "expected": "0190a5b2-7c00-7000-8000-000000000001" },
+    { "name": "currentUnit() is the person's unit", "expr": "currentUnit().code", "expected": "1001" },
+    { "name": "واحد_من() is currentUnit()", "expr": "واحد_من().name", "expected": "شعبهٔ مرکزی" },
+    { "name": "a zero-width non-joiner reads as _", "expr": "واحد‌من().code", "expected": "1001" },
+    { "name": "$myUnit is the unit", "expr": "$myUnit.id == currentUnit().id", "expected": true },
+    { "name": "hasRole of a role held", "expr": "hasRole('teller')", "expected": true },
+    { "name": "hasRole of a role not held", "expr": "hasRole('auditor')", "expected": false },
+    { "name": "hasRole of any of several", "expr": "hasRole('auditor', 'branchManager')", "expected": true },
+    { "name": "hasRole of a list", "expr": "hasRole(['auditor', 'teller'])", "expected": true },
+    { "name": "hasRole of nothing", "expr": "hasRole()", "expected": false },
+    { "name": "hasRole of an empty code", "expr": "hasRole('')", "expected": false },
+    { "name": "نقش_دارد() is hasRole()", "expr": "نقش_دارد('teller') && !نقش_دارد('auditor')", "expected": true },
+    { "name": "$myRoles lists the codes", "expr": "len($myRoles) + ':' + contains($myRoles, 'teller')", "expected": "2:true" },
+    { "name": "today() is the context's day", "expr": "today()", "expected": "2026-12-06" },
+    { "name": "امروز() is today()", "expr": "امروز()", "expected": "2026-12-06" },
+    { "name": "$today is the day", "expr": "diffDays($today, '2026-12-01')", "expected": 5 },
+    { "name": "the day in Jalali", "expr": "jalali(امروز())", "expected": "1405/09/15" },
+    { "name": "addDays from today", "expr": "addDays(today(), 3)", "expected": "2026-12-09" },
+    { "name": "age on the birthday", "expr": "age('1990-12-06')", "expected": 36 },
+    { "name": "age the day before the birthday", "expr": "age('1990-12-07')", "expected": 35 },
+    { "name": "age the day after the birthday", "expr": "age('1990-12-05')", "expected": 36 },
+    { "name": "age of a Jalali date", "expr": "age('1369/09/16')", "expected": 35 },
+    { "name": "سن() with Persian digits", "expr": "سن('۱۳۶۹/۰۹/۱۵')", "expected": 36 },
+    { "name": "age of a time", "expr": "age('1995-06-15T08:00:00Z')", "expected": 31 },
+    { "name": "age counts Jalali years", "expr": "age('1990-01-01')", "expected": 36 },
+    { "name": "age at a date", "expr": "age('1369/09/15', '1400/09/14')", "expected": 30 },
+    { "name": "age at a Gregorian date", "expr": "age('1369/09/15', '2021-12-06')", "expected": 31 },
+    { "name": "age of 30 Esfand in a year without it", "expr": "age('1399/12/30', '1400/12/29')", "expected": 0 },
+    { "name": "age of 30 Esfand after Nowruz", "expr": "age('2021-03-20', '2022-03-21')", "expected": 1 },
+    { "name": "age of no date", "expr": "age('')", "expected": null },
+    { "name": "age of text that is no date", "expr": "age('فردا')", "expected": null },
+    { "name": "age of nothing", "expr": "age()", "expected": null },
+    { "name": "age of an empty field", "expr": "age(birth)", "vars": { "birth": null }, "expected": null },
+    { "name": "a field named age beside age()", "expr": "age(birth) == age", "vars": { "birth": "1990-12-06", "age": 36 }, "expected": true },
+    { "name": "a field named age alone", "expr": "age + 1", "vars": { "age": 36 }, "expected": 37 },
+    { "name": "a field named currentUser beside currentUser()", "expr": "currentUser().name + ' / ' + currentUser", "vars": { "currentUser": "x" }, "expected": "مریم احمدی / x" },
+    { "name": "a field named hasRole beside hasRole()", "expr": "hasRole('teller') && hasRole == 'y'", "vars": { "hasRole": "y" }, "expected": true },
+    { "name": "a member named like a helper", "expr": "o.age + o.hasRole", "vars": { "o": { "age": 2, "hasRole": 3 } }, "expected": 5 },
+    { "name": "جمع() is sum()", "expr": "جمع(1, 2, 3)", "expected": 6 },
+    { "name": "sum() and avg() of several arguments", "expr": "sum(1, '2', 3) + avg(2, 4)", "expected": 9 },
+    { "name": "max() and min() of several arguments", "expr": "max(1, 5, 3) - min(4, 2)", "expected": 3 },
+    { "name": "a helper of no arguments", "expr": "sum() + count() + max()", "expected": 0 },
+    { "name": "count() of several arguments leaves blanks out", "expr": "count('a', '', ' ', null, [], 0)", "expected": 2 },
+    { "name": "coalesce() of several arguments skips blanks", "expr": "coalesce(null, '', ' ', [], 'x', 'y')", "expected": "x" },
+    { "name": "coalesce() of nothing", "expr": "coalesce()", "expected": null },
+    { "name": "میانگین() is avg()", "expr": "میانگین([2, 4])", "expected": 3 },
+    { "name": "Arabic yeh in a Persian name", "expr": "ميانگين([2, 4])", "expected": 3 },
+    { "name": "کمینه() and بیشینه()", "expr": "کمینه(3, 1) + بیشینه(3, 1)", "expected": 4 },
+    { "name": "Arabic kaf and yeh in a Persian name", "expr": "كمينه(3, 1)", "expected": 1 },
+    { "name": "تعداد() is count()", "expr": "تعداد(['a', '', null])", "expected": 1 },
+    { "name": "گرد() is round()", "expr": "گرد(2.5)", "expected": 3 },
+    { "name": "خالی() is isEmpty()", "expr": "خالی('') && !خالی('x')", "expected": true },
+    { "name": "شامل() is contains()", "expr": "شامل('سلام دنیا', 'دنیا')", "expected": true },
+    { "name": "اگر() is iif()", "expr": "اگر(نقش_دارد('teller'), 'باجه', 'دیگر')", "expected": "باجه" },
+    { "name": "شمسی() is jalali()", "expr": "شمسی('2026-12-06')", "expected": "1405/09/15" },
+    { "name": "افزودن_روز() is addDays()", "expr": "افزودن_روز('2026-12-06', 3)", "expected": "2026-12-09" },
+    { "name": "فاصله_روز() is diffDays()", "expr": "فاصله_روز('2026-12-09', '2026-12-06')", "expected": 3 },
+    { "name": "اکنون() and الان() are now()", "expr": "len(اکنون()) > 10 && len(الان()) > 10", "expected": true },
+    { "name": "an unknown Persian name", "expr": "فلان(1)", "error": true },
+    { "name": "no person: currentUser() is null", "person": false, "expr": "currentUser()", "expected": null },
+    { "name": "no person: $me is null", "person": false, "expr": "$me == null && $myUnit == null", "expected": true },
+    { "name": "no person: a member of currentUnit()", "person": false, "expr": "currentUnit().name", "expected": null },
+    { "name": "no person: no roles", "person": false, "expr": "hasRole('teller') || len($myRoles) > 0", "expected": false },
+    { "name": "no person: today() is still the day", "person": false, "expr": "today()", "expected": "2026-12-06" },
+    { "name": "no person: age() still counts", "person": false, "expr": "age('1990-12-06')", "expected": 36 }
+  ],
+  "forms": [
+    {
+      "name": "defaults for the person who creates the record",
+      "schema": {
+        "components": [
+          { "type": "user", "key": "applicant", "label": "متقاضی", "defaultExpr": "currentUser()", "readOnlyIf": "true" },
+          { "type": "text", "key": "applicantName", "label": "نام متقاضی", "defaultExpr": "من().name" },
+          { "type": "orgUnit", "key": "branch", "label": "شعبه", "defaultExpr": "واحد_من()" },
+          { "type": "section", "key": "dates", "label": "تاریخ‌ها", "components": [
+            { "type": "date", "key": "requestDate", "label": "تاریخ درخواست", "defaultExpr": "امروز()" },
+            { "type": "date", "key": "dueDate", "label": "سررسید", "defaultExpr": "addDays(requestDate, 7)" }
+          ] },
+          { "type": "select", "key": "priority", "label": "اولویت", "options": [{ "value": "normal", "label": "عادی" }, { "value": "high", "label": "فوری" }],
+            "defaultExpr": "hasRole('branchManager') ? 'high' : 'normal'" },
+          { "type": "number", "key": "copies", "label": "تعداد نسخه", "default": 1, "defaultExpr": "currentUser()" },
+          { "type": "text", "key": "note", "label": "یادداشت", "default": "ثابت", "defaultExpr": "coalesce()" },
+          { "type": "calc", "key": "fee", "label": "کارمزد", "calc": "1", "defaultExpr": "5" },
+          { "type": "select", "key": "bogus", "label": "نامعتبر", "options": [{ "value": "a", "label": "الف" }], "defaultExpr": "'z'" },
+          { "type": "users", "key": "watchers", "label": "ناظران", "defaultExpr": "[currentUser(), currentUnit(), null]" },
+          { "type": "user", "key": "notAUnit", "label": "نه واحد", "defaultExpr": "currentUnit()" },
+          { "type": "orgUnit", "key": "notAPerson", "label": "نه شخص", "defaultExpr": "$me" }
+        ]
+      },
+      "defaults": {
+        "applicant": { "type": "user", "id": "0190a5b2-7c00-7000-8000-000000000001", "name": "مریم احمدی" },
+        "applicantName": "مریم احمدی",
+        "branch": { "type": "org_unit", "id": "0190a5b2-7c00-7000-8000-000000000002", "name": "شعبهٔ مرکزی" },
+        "requestDate": "2026-12-06",
+        "dueDate": "2026-12-13",
+        "priority": "high",
+        "copies": 1,
+        "note": "ثابت",
+        "watchers": [{ "type": "user", "id": "0190a5b2-7c00-7000-8000-000000000001", "name": "مریم احمدی" }]
+      },
+      "defaultsWithoutPerson": {
+        "requestDate": "2026-12-06",
+        "dueDate": "2026-12-13",
+        "priority": "normal",
+        "copies": 1,
+        "note": "ثابت"
+      }
+    },
+    {
+      "name": "conditions and rules read the person",
+      "schema": {
+        "components": [
+          { "type": "date", "key": "birth", "label": "تاریخ تولد" },
+          { "type": "number", "key": "age", "label": "سن", "validation": { "expr": "age == age(birth)", "exprMessage": "سن با تاریخ تولد نمی‌خواند." } },
+          { "type": "text", "key": "approval", "label": "تأیید", "requiredIf": "hasRole('branchManager')" },
+          { "type": "section", "key": "branchPart", "label": "شعبه", "visibleIf": "currentUnit().code == '1001'", "components": [
+            { "type": "text", "key": "unitNote", "label": "یادداشت شعبه", "required": true }
+          ] },
+          { "type": "text", "key": "ownNote", "label": "یادداشت من", "readOnlyIf": "!نقش_دارد('teller')", "validation": { "minLength": 5 } }
+        ]
+      },
+      "data": { "birth": "1990-12-07", "age": 36, "ownNote": "abc" },
+      "errors": {
+        "age": "سن با تاریخ تولد نمی‌خواند.",
+        "approval": "«تأیید» لازم است.",
+        "unitNote": "«یادداشت شعبه» لازم است.",
+        "ownNote": "دست‌کم ۵ نویسه لازم است."
+      },
+      "errorsWithoutPerson": {
+        "age": "سن با تاریخ تولد نمی‌خواند."
+      }
+    }
+  ]
+}

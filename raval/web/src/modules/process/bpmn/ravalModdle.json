@@ -1,0 +1,14 @@
+{
+  "name": "Raval",
+  "uri": "http://raval.ir/bpmn",
+  "prefix": "raval",
+  "xml": { "tagAlias": "lowerCase" },
+  "associations": [],
+  "types": [
+    {
+      "name": "Config",
+      "superClass": ["Element"],
+      "properties": [{ "name": "value", "isBody": true, "type": "String" }]
+    }
+  ]
+}
