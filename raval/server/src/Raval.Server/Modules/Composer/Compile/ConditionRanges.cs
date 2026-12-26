@@ -59,6 +59,41 @@ internal static class ConditionRanges
         return ConditionRelation.Unknown;
     }
 
+    /// <summary>Numbers no condition says anything of, from one value to another as the conditions write them; no value on a side is no end there, and
+    /// the same on both only that value itself («بیشتر از ۵۰ میلیون» and «کمتر از ۵۰ میلیون» say nothing of 50 million).</summary>
+    public sealed record Gap(string? From, string? To)
+    {
+        public bool Point => From is not null && From == To;
+    }
+
+    /// <summary>What conditions over one number leave out between them; null when they are not all over one number.</summary>
+    public static List<Gap>? Gaps(IReadOnlyList<PlanCondition> of)
+    {
+        if (of.Count == 0 || Field(of[0]) is not { } field || of.Any(c => Field(c) is not { } f || !PlanParser.SameLabel(f, field))) return null;
+        var toman = of.Select(Tomans).FirstOrDefault(t => t is not null) ?? false;
+        var unit = of.Select(Time).FirstOrDefault(u => u is not null);
+        var spans = new List<(Span Of, string? Low, string? High)>();
+        foreach (var c in of)
+        {
+            if (Range(c, Tomans(c) ?? toman, unit) is not { Empty: false } span) return null;
+            var parts = c.All.Count > 0 ? c.All : [c];
+            spans.Add((span, parts.FirstOrDefault(x => x.Op is ConditionOps.Gt or ConditionOps.Gte or ConditionOps.Eq)?.Value, parts.FirstOrDefault(x => x.Op is ConditionOps.Lt or ConditionOps.Lte or ConditionOps.Eq)?.Value));
+        }
+        var gaps = new List<Gap>();
+        var (reached, included, said) = (decimal.MinValue, true, (string?)null);
+        foreach (var (span, low, high) in spans.OrderBy(x => x.Of.Low).ThenByDescending(x => x.Of.LowIn))
+        {
+            // (nothing is less than nothing: «از صفر تا ۵۰»)
+            var first = reached == decimal.MinValue && span.Low <= 0;
+            if (!first && span.Low > reached) gaps.Add(new Gap(said, low));
+            else if (!first && span.Low == reached && !span.LowIn && !included) gaps.Add(new Gap(said, said));
+            if (span.High > reached) (reached, included, said) = (span.High, span.HighIn, high);
+            else if (span.High == reached) included |= span.HighIn;
+        }
+        if (reached < decimal.MaxValue) gaps.Add(new Gap(said, null));
+        return gaps;
+    }
+
     /// <summary>The one piece of information a condition is about, a range («بیش از … تا …») included.</summary>
     public static string? Field(PlanCondition c) => c.Field ?? (c.All.Count > 0 && c.All.Select(x => x.Field).Distinct().ToList() is [{ } one] ? one : null);
 

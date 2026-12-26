@@ -120,6 +120,8 @@ internal sealed class FieldInfo
     public List<string> Aliases { get; } = [];
     /// <summary>An existing form's field shown or required only under a condition: a record may lack it.</summary>
     public bool Conditional { get; set; }
+    /// <summary>Nobody enters it: a formula works it out (<see cref="PlanField.Formula"/>).</summary>
+    public bool Worked { get; set; }
     /// <summary>The initiator enters it on the start form.</summary>
     public bool AtStart { get; set; }
     /// <summary>The steps that enter or edit it.</summary>

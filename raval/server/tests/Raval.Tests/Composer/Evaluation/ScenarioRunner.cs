@@ -192,7 +192,7 @@ public static class ScenarioRunner
 
     /// <summary>The scenario's reply to a question, its bank names made ids; for a question it has none for, the first
     /// option when the question is a form's (keep the existing form) — else nothing.</summary>
-    private static string? Reply(BankIds bank, Scenario s, ComposerQuestion q)
+    internal static string? Reply(BankIds bank, Scenario s, ComposerQuestion q)
     {
         if (!s.Replies.TryGetValue(q.Id, out var v))
         {

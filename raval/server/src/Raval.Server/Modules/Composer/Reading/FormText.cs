@@ -36,7 +36,8 @@ internal static partial class FormText
 
     public static FormOutline Read(string description)
     {
-        var text = new ProcessText(InParentheses().Replace(description, "$1: $2"));
+        (description, var worked) = WorkedOut.Take(description);
+        var text = new ProcessText(FieldRule.Beside(InParentheses().Replace(description, "$1: $2")));
         var sections = new List<Section> { new(null) };
         string? title = null;
         var unread = new List<string>();
@@ -105,11 +106,13 @@ internal static partial class FormText
                     var labels = LabelReader.List(text, part);
                     Add(labels);
                     // a word of the list that is in no label: something was said that is not in the form
-                    var left = part.Where(i => !(text.Tokens[i].InParens || labels.Any(l => i >= l.From && i <= l.To) || Beside.Contains(text.Word(i)) || Leads.Contains(text.Word(i)) || Asking.Contains(text.Word(i)) || Must.Contains(text.Word(i)) || May.Contains(text.Word(i)))).ToList();
+                    // («میزان رضایت از ۱ تا ۵»: from where to where)
+                    var held = labels.Any(l => l.Min is not null || l.Max is not null);
+                    var left = part.Where(i => !(text.Tokens[i].InParens || held && (text.Tokens[i].Number || text.Word(i) is "از" or "تا" or "بین" or "و" or "حداقل" or "حداکثر") || labels.Any(l => i >= l.From && i <= l.To) || Beside.Contains(text.Word(i)) || Leads.Contains(text.Word(i)) || Asking.Contains(text.Word(i)) || Must.Contains(text.Word(i)) || May.Contains(text.Word(i)))).ToList();
                     if (left.Count > 0) unread.Add(labels.Count == 0 ? text.Raw(part) : text.Raw(left));
                 }
         }
-        var said = Found();
+        WorkedOut.Apply(worked, [.. sections.Select(s => s.Labels)], [], (s, _, _, _) => unread.Add(s.Text));
         return new FormOutline(title is { Length: > 0 } ? title : "فرم جدید",
             [.. sections.Where(s => s.Labels.Count > 0).Select(s => new OutlineSection(s.Title, [.. s.Labels.Select(Field)]))], [.. unread.Distinct()]);
     }
@@ -133,7 +136,7 @@ internal static partial class FormText
     private static OutlineField Field(SaidLabel l)
     {
         var f = ReadingForms.Field(l, "start");
-        return new OutlineField(f.Label, f.Type, f.Required, f.Options, f.Help, f.Lookup);
+        return new OutlineField(f.Label, f.Type, f.Required, f.Options, f.Help, f.Lookup, null, f.Min, f.Max, f.MinLength, f.MaxLength, f.Default, f.Formula, f.Check);
     }
 
     private static void Replace(List<Section> sections, SaidLabel old, SaidLabel now)
@@ -189,17 +192,39 @@ internal static partial class FormText
     private static SaidLabel? Known(ProcessText text, List<int> at, IReadOnlyList<SaidLabel> labels) =>
         at.Count == 0 ? null : labels.FirstOrDefault(l => PlanParser.SameLabel(l.Label, text.Raw(at)));
 
-    /// <summary>«توضیحات اختیاری است»، «همهٔ فیلدها الزامی‌اند»، «شماره همراه اجباری است و شعبه تحویل اختیاری»: what must be filled.</summary>
+    /// <summary>«توضیحات اختیاری است»، «همهٔ فیلدها الزامی‌اند»، «مدت نباید بیشتر از ۶۰ ماه باشد»، «شماره همراه اجباری است و شعبه تحویل اختیاری»: what is said of
+    /// what was listed (<see cref="FieldRule.Said"/>).</summary>
     private static bool Rule(ProcessText text, List<int> at, List<Section> sections)
     {
+        var labels = sections.SelectMany(s => s.Labels).ToList();
+        SaidLabel? Listed(IReadOnlyList<int> words)
+        {
+            var said = words.Select(text.Word).Where(w => !Lexicon.Filler.Contains(w) || words.Count == 1).ToList();
+            if (said.Count == 0) return null;
+            string[] Of(SaidLabel l) => ComposerText.Words(l.Label).Select(Lexicon.Read).Where((w, _) => !Lexicon.Filler.Contains(w)).ToArray();
+            return labels.FirstOrDefault(l => Of(l) is var its && its.Length == said.Count && its.Zip(said).All(x => ProcessText.SameWord(x.First, x.Second)))
+                ?? (labels.Where(l => said.All(w => Of(l).Any(x => ProcessText.SameWord(x, w)))).ToList() is [var only] ? only : null);
+        }
+        if (FieldRule.Said(text, at, w => Listed(w) is not null) is { } rule)
+        {
+            // («همه … به جز شرح»: that one may be left empty)
+            var but = rule.All ? at.FindIndex(i => text.Word(i) is "جز" or "غیر" or "بجز" or "مگر") : -1;
+            var except = but > 0 && Listed(at.Skip(but + 1).TakeWhile(i => !Must.Contains(text.Word(i)) && !May.Contains(text.Word(i))).Where(i => text.Word(i) != "از").ToList()) is { } one ? one : null;
+            var of = rule.All ? labels.Where(l => l != except && (rule.Rule.Must != true || !l.Optional) && (!rule.Rest || !l.Must && !l.Optional)).ToList()
+                : rule.Names.Count > 0 ? [.. rule.Names.Select(Listed).OfType<SaidLabel>()] : labels.LastOrDefault(l => rule.Rule.Kind != "multiselect" || l.Options.Count > 0) is { } last ? [last] : [];
+            var than = rule.Rule.Against is { } held && Listed(held.Than) is { } other ? $"{held.Op} [{other.Label}]" : null;
+            foreach (var l in of) Replace(sections, l, rule.Rule.On(l) is var now && than is not null && !than.EndsWith($"[{l.Label}]", StringComparison.Ordinal) ? now with { Check = than } : now);
+            if (except is not null) Replace(sections, except, except with { Optional = rule.Rule.Must == true });
+            return of.Count > 0;
+        }
         // each word that says it, and whether it says «may»: «لازم نیست» and «اجباری نیست» do
         var says = at.Where(i => May.Contains(text.Word(i)) || Must.Contains(text.Word(i))).Select(i => (At: i, May: May.Contains(text.Word(i)) || text.Word(i + 1) is "نیست" or "نیستند" or "نباشد")).ToList();
         if (says.Count == 0) return false;
-        var named = sections.SelectMany(s => s.Labels).Select(l => (Label: l, At: text.Find(l.Label).Where(p => at.Contains(p.From) && at.Contains(p.To)).Select(p => p.To).DefaultIfEmpty(-1).First())).Where(x => x.At >= 0).ToList();
+        var named = labels.Select(l => (Label: l, At: text.Find(l.Label).Where(p => at.Contains(p.From) && at.Contains(p.To)).Select(p => p.To).DefaultIfEmpty(-1).First())).Where(x => x.At >= 0).ToList();
         if (named.Count == 0 && !at.Any(i => All.Contains(text.Word(i)))) return false;
         bool Of(int place) => says.Where(x => x.At > place).Select(x => (bool?)x.May).FirstOrDefault() ?? says[^1].May;
         // («فقط عکس اختیاری است و بقیه اجباری»: the others stay as they are)
-        foreach (var (l, place) in named.Count > 0 ? named : [.. sections.SelectMany(s => s.Labels).Select(l => (l, -1))]) Replace(sections, l, l with { Optional = Of(place) });
+        foreach (var (l, place) in named.Count > 0 ? named : [.. labels.Select(l => (l, -1))]) Replace(sections, l, l with { Optional = Of(place) });
         return true;
     }
 

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using Raval.Core.Ai;
 using Raval.Modules.Composer.Reading;
@@ -21,9 +22,12 @@ public class FormTextTests
     private static string Told(FormOutline o)
     {
         var fields = string.Concat(o.Sections.Select(s => "\n     " + (s.Title is null ? "" : $"[{s.Title}] ") + string.Join("، ", s.Fields.Select(f =>
-            f.Label + ":" + f.Type + (f.Required ? "*" : "") + (f.Options is { Count: > 0 } ? "{" + string.Join("/", f.Options) + "}" : "") + (f.List is { } l ? "→" + l : "") + (f.Help is { } h ? $"({h})" : "")))));
+            f.Label + ":" + f.Type + (f.Required ? "*" : "") + (f.Options is { Count: > 0 } ? "{" + string.Join("/", f.Options) + "}" : "") + (f.List is { } l ? "→" + l : "") + (f.Help is { } h ? $"({h})" : "") + Settings(f)))));
         return (!o.Fields.Any() ? "TITLE ONLY " : o.Whole ? "whole " : $"PART({string.Join(" | ", o.Unread)}) ") + $"«{o.Title}»" + fields;
     }
+
+    /// <summary>From where to where, how long, what stands there at first, how it is worked out, and what it is held to.</summary>
+    private static string Settings(OutlineField f) => string.Create(CultureInfo.InvariantCulture, $"{(f.Min is null && f.Max is null ? "" : $"<{f.Min}..{f.Max}>")}{(f.MinLength is null && f.MaxLength is null ? "" : $"#{f.MinLength}..{f.MaxLength}")}{(f.Default is { } first ? ":=" + first : "")}{(f.Formula is { } made ? " = " + made : "")}{(f.Check is { } held ? " " + held : "")}");
 
     [Fact]
     public void Every_description_of_a_form_is_read_as_it_says()

@@ -196,4 +196,48 @@ public class PlanParserTests
         var made = PlanParser.FindField(plan, field)!;
         Assert.Equal((type, "start", true), (made.Type, made.Step, made.Required));
     }
+
+    /// <summary>A model that writes the forms anew leaves out what the text says of a field beside its name: that is put back, over the labels the model used.</summary>
+    [Fact]
+    public void What_the_text_says_of_a_field_outlives_a_models_forms()
+    {
+        static PlanForm Form(params PlanField[] fields) => new() { Ref = "case", Title = "فرم", Role = FormRoles.Case, Sections = [new PlanSection { Fields = [.. fields] }] };
+        var told = Form(
+            new PlanField { Label = "تعداد", Type = "number", Min = 1 }, new PlanField { Label = "قیمت واحد", Type = "currency" }, new PlanField { Label = "مبلغ کل", Type = "currency", Formula = "[تعداد] * [قیمت واحد]" },
+            new PlanField { Label = "دلیل", Type = "textarea", MinLength = 50 }, new PlanField { Label = "فوریت", Type = "select", Options = ["عادی", "فوری"], Default = "عادی" },
+            new PlanField { Label = "تاریخ پایان", Type = "date", Check = ">= [تاریخ شروع]" }, new PlanField { Label = "مالیات", Type = "currency", Formula = "[نرخ] * [قیمت واحد]" });
+        var now = Form(
+            new PlanField { Label = "تعداد", Type = "number", Max = 10 }, new PlanField { Label = "قیمت  واحد", Type = "currency" }, new PlanField { Label = "مبلغ کل", Type = "currency", Required = true },
+            new PlanField { Label = "دلیل", Type = "textarea" }, new PlanField { Label = "فوریت", Type = "select", Options = ["عادی", "فوری"] }, new PlanField { Label = "تاریخ شروع", Type = "date" },
+            new PlanField { Label = "تاریخ پایان", Type = "date" }, new PlanField { Label = "مالیات", Type = "currency", Required = true });
+        PlanParser.KeepSettings([told], [now]);
+        var f = now.Sections[0].Fields.ToDictionary(x => x.Label);
+        // (a limit the model gave stands as it gave it)
+        Assert.Equal((null, 10m), (f["تعداد"].Min, f["تعداد"].Max));
+        Assert.Equal(("[تعداد] * [قیمت  واحد]", false), (f["مبلغ کل"].Formula, f["مبلغ کل"].Required));
+        Assert.Equal(50, f["دلیل"].MinLength);
+        Assert.Equal("عادی", f["فوریت"].Default);
+        Assert.Equal(">= [تاریخ شروع]", f["تاریخ پایان"].Check);
+        // «نرخ» is in no form of the model's: whoever is asked enters it
+        Assert.Equal((null, true), (f["مالیات"].Formula, f["مالیات"].Required));
+    }
+
+    /// <summary>The settings of a field pass through the plan's own JSON, which a model reads and answers with.</summary>
+    [Fact]
+    public void The_settings_of_a_field_are_read_from_a_models_answer()
+    {
+        var plan = new ComposerPlan();
+        var forms = PlanParser.Forms(JsonNode.Parse("""
+            {"forms":[{"ref":"case","title":"فرم","role":"case","sections":[{"fields":[
+              {"label":"کد","type":"text","minLength":6,"maxLength":6},{"label":"نسخه","type":"number","default":"۱"},{"label":"تعداد","type":"number"},
+              {"label":"جمع","type":"number","formula":"[نسخه] * [تعداد]"},{"label":"تعداد تأییدشده","type":"number","check":"<= [تعداد]"}]}]}]}
+            """), plan);
+        plan.Forms = forms;
+        foreach (var read in new[] { forms, PlanParser.Forms(PlanParser.FormsJson(plan), plan) })
+        {
+            var f = read[0].Sections[0].Fields.ToDictionary(x => x.Label);
+            Assert.Equal((6, 6), (f["کد"].MinLength, f["کد"].MaxLength));
+            Assert.Equal(("۱", "[نسخه] * [تعداد]", "<= [تعداد]"), (f["نسخه"].Default, f["جمع"].Formula, f["تعداد تأییدشده"].Check));
+        }
+    }
 }

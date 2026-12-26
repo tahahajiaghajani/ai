@@ -89,7 +89,9 @@ internal sealed partial class WaysText : IWayWords
 
     private static string? Written(string text, IReadOnlyList<(string Kind, string Name)> names, List<string> notes, WaysText? of, Way[] ways)
     {
-        var now = text;
+        var now = of is null ? new WaysText(text, names, notes, of).Whose() ?? text : text;
+        if (of is null) now = new WaysText(now, names, notes, of).Formed() ?? now;
+        now = new WaysText(now, names, notes, of).Listed() ?? now;
         for (var pass = 0; pass < MaxPasses; pass++)
         {
             var one = new WaysText(now, names, notes, of);
@@ -143,6 +145,8 @@ internal sealed partial class WaysText : IWayWords
     private (int From, int To, string Text)? Fit(Way way, int at, int end)
     {
         var opened = After(at);
+        // («مرحله دوم: مسئول تدارکات …»)
+        if (_text.StageAt(at) is { } stage && at + stage.Length < end && _text.Tokens[at + stage.Length].Colon) opened = Math.Max(opened, at + stage.Length);
         for (var i = at; i < end; i++)
         {
             // (a sentence that begins with «و سپس …»، «در ادامه …» begins again after it)
@@ -175,6 +179,8 @@ internal sealed partial class WaysText : IWayWords
     {
         if (Opens(i)) return true;
         if (_text.Tokens[i - 1].Number && _text.Tokens[i].Before.AsSpan().IndexOfAny(".)-–:") >= 0 && Opens(i - 1)) return true;
+        // («مرحله دوم: مسئول تدارکات …»: after what its stage is called)
+        if (_text.Tokens[i].Colon) for (var n = 1; n <= 4 && i - n >= 0; n++) if (_text.StageAt(i - n) is { } stage && stage.Length == n && Opens(i - n)) return true;
         if (leads == MaxLeads) return false;
         for (var n = 1; n <= 5 && i - n >= 0 && _text.SentenceOf(i - n) == _text.SentenceOf(i); n++)
             if (_text.Starts(i - n, Lexicon.Leads, i) == n && Begins(i - n, leads + 1)) return true;
@@ -256,6 +262,8 @@ internal sealed partial class WaysText : IWayWords
 
     public IEnumerable<int> ThingsAt(int i, int limit)
     {
+        // («پیشنهاد تکراری رد می‌شود … پیشنهاد جدید را …»: one of them by what is wrong with it, or not)
+        if (i + 2 < limit && (Lexicon.Things.Contains(Word(i)) || Word(i) is "کالا" or "کالای" or "مدرک" or "فاکتور" or "دستگاه" or "رزومه" or "طرح" or "مقاله" or "اثر") && (Lexicon.Flaws.Contains(Word(i + 1)) || Lexicon.Soundness.Contains(Word(i + 1)))) yield return i + 1;
         // «خریدهای»، «درخواست‌های خرید»، «مبالغ»
         for (var to = i + 1; to <= Math.Min(limit, i + 4); to++)
             if (Word(to - 1) is "های" or "ها" or "هایی" or "کارکنان" or "کارمندان" or "مشتریان" or "متقاضیان" or "همکاران" or "افراد" or "کسانی" || Word(to - 1).Length > 4 && Word(to - 1).EndsWith("های", StringComparison.Ordinal) || Lexicon.Singular(Word(to - 1)) != Word(to - 1)) { yield return to; yield break; }
@@ -404,8 +412,19 @@ internal sealed partial class WaysText : IWayWords
 
         public bool First => text._text.SentenceOf(from) == text._text.SentenceOf(0);
 
+        /// <summary>The first of the text who does something is this one («منشی مدیرعامل … . در صورت رد، منشی …»).</summary>
+        public bool Began(string name) => Word(name) is { Length: > 0 } head && text._text.Clauses.Where(c => c.At.Count > 0 && c.At[^1] < from).Select(c => text._who.Performers(c)).FirstOrDefault(w => w.Count > 0) is [var first, ..] && ProcessText.SameWord(text.Word(first.From), head)
+            && (SameWho(name, first) || Words(name).Count() == 1);
+
+        /// <summary>One word that the first thing done opens with («بازاریاب شماره مشتری … را ثبت می‌کند»): whoever began, though no list knows them.</summary>
+        public bool Opened(string name) => Words(name).Count() == 1 && Enumerable.Range(0, from).FirstOrDefault(i => text.Word(i) == Word(name), -1) is >= 0 and var i && (i == 0 || text._text.Tokens[i].Colon || text._text.SentenceOf(i) != text._text.SentenceOf(i - 1)) && (text._text.Tokens[i].Colon || !text._text.Clauses.Any(c => c.HasVerb && c.At.Count > 2 && c.At[^1] < i)) && !Lexicon.Data.Contains(Word(name)) && !Lexicon.Things.Contains(Word(name)) && !Lexicon.Filler.Contains(Word(name));
+        /// <summary>Whoever was last said to do something before this, in the text's own words.</summary>
+        public string Last => text._text.Clauses.Where(c => c.At.Count > 0 && c.At[^1] < from).Reverse().Select(c => text._who.Performers(c)).FirstOrDefault(w => w.Count > 0) is [.., var w] && w.Actor.Kind != ActorKinds.SameAs ? text._text.Raw(w.From, w.To) : "";
+
         public SaidActor? Who(string name) => Part(name, out var s) ? text.Named(s.From, s.To) : null;
         public bool SameWho(string a, SaidActor b) => Who(a)?.Actor is { } x && Alike(x, b.Actor);
+        /// <summary>Whoever a part names does something in what is said next («بخشنامه برای همه رؤسای شعب ارسال شود. هر رئیس شعبه …»).</summary>
+        public bool DoesNext(string name) => Who(name) is { } x && text._text.Clauses.Where(c => c.At.Count > 0 && c.At[0] >= to).Take(2).Any(c => text._who.Performers(c).Any(w => Alike(x.Actor, w.Actor)));
         public bool SameWho(string a, string b) => Who(a)?.Actor is { } x && Who(b)?.Actor is { } y && Alike(x, y);
         /// <summary>Somebody named in a part of it.</summary>
         public SaidActor? Named(string name) => Part(name, out var s) ? text._who.All(new Clause { At = [.. Enumerable.Range(s.From, s.To - s.From)] }, labelled: true).FirstOrDefault(a => a.Actor.Kind != ActorKinds.Initiator) : null;
@@ -474,6 +493,8 @@ internal sealed partial class WaysText : IWayWords
         public string Before0(params string[] words) => Enumerable.Range(from, to - from).FirstOrDefault(i => words.Contains(text.Word(i)), -1) is > 0 and var at && at > from ? text._text.Raw(from, at - 1) : "";
         public string Last0 => text._text.Raw(to - 1, to - 1);
         public string Second0 => text._text.Raw(from + 1, from + 1);
+        /// <summary>The word right after its first part («حکم | صادر»).</summary>
+        public string Word1 => of.Values.Where(p => p.To > p.From).Select(p => p.To).DefaultIfEmpty(from).Min() is var next && next < to ? text._text.Raw(next, next) : "";
         public string After0(string name) => Part(name, out var s) && s.To < to ? text._text.Raw(s.To, s.To) : "";
 
         /// <summary>The first word of the match, as it is written.</summary>
@@ -827,7 +848,8 @@ internal sealed partial class WaysText : IWayWords
 
         // ------------------------------------------------------------- conditions
         // «اگر نوع خرید خدمات باشد و مبلغ بیشتر از … باشد»
-        On("^ <if> {x} <is> و/یا {y} <is>", m => m.Named("y") is null && !m.Holds("x", "اگر", "باشد", "بود", "یا", "و") && !m.Holds("y", "اگر", "باشد", "بود") && m.Words("y").Any(w => w is "از" or "بالای" or "زیر" or "حداقل" or "حداکثر" or "تا") ? $"اگر {m["x"]} {(m.Holds("x", "یا") ? "یا" : "و")} {m["y"]} باشد" : null),
+        On("^ <if> {x} <is> و {y} باشد/باشند/باشه/باشن/است/هست/بود/بودند/شد/شود/بشود/بشه/شه", m => TwoOf(m) ? $"اگر {m["x"]} و {m["y"]} باشد" : null),
+        On("^ <if> {x} <is> یا {y} باشد/باشند/باشه/باشن/است/هست/بود/بودند/شد/شود/بشود/بشه/شه", m => TwoOf(m) ? $"اگر {m["x"]} یا {m["y"]} باشد" : null),
         On("^ {main} <if> {cond} <is> ،? <else> {rest$}", m => m.Holds("main", "اگر", "و", "که") || m.Named("main") is null ? null : $"اگر {m["cond"]} باشد، {m["main"]}، در غیر این صورت {m["rest"]}"),
         On("^ {main} مگر این_که/اینکه/ان_که/انکه/وقتی? {cond} <is> که در این/ان صورت {rest$}", m => $"اگر {m["cond"]} باشد، {m["rest"]}، در غیر این صورت {m["main"]}"),
         On("^ {main} مگر این_که/اینکه/ان_که/انکه/وقتی? {cond} <is> که {who2} {rest$}", m => m.Holds("cond", "مرخصی", "ماموریت", "غایب", "نبود", "مسافرت") && m.Named("main") is { } away ? Substitute(m, away, "who2", $"{m["main"]}.") : $"اگر {m["cond"]} باشد، {m["who2"]} {m["rest"]}، در غیر این صورت {m["main"]}"),
@@ -984,6 +1006,7 @@ internal sealed partial class WaysText : IWayWords
         On("^ {app} {x}? پیامک/ایمیل/پیام/اعلان می? گیرد/میگیرد/دریافت_می_کند/دریافت_میکند/گیره/میگیره {w1} و {w2$}", m => m.Holds("w1", "بعد", "پس", "قبل", "پیش", "هنگام") && m.Holds("w2", "بعد", "پس", "قبل", "پیش", "هنگام") ? $"{m["w1"]} به {m["app"]} {m.Channel} زده می‌شود. {m["w2"]} به {m["app"]} {m.Channel} زده می‌شود." : null),
         On("{x} با/از_طریق پیامک و ایمیل {rest$}", m => $"{m["x"]} با پیامک {m["rest"]}. {m["x"]} با ایمیل {m["rest"]}"),
         On("{x} با/از_طریق ایمیل و پیامک {rest$}", m => $"{m["x"]} با ایمیل {m["rest"]}. {m["x"]} با پیامک {m["rest"]}"),
+        .. Openings(),
         .. Everyday(),
     ];
 

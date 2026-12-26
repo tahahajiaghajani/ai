@@ -19,7 +19,7 @@ internal sealed partial class CompileRun
     /// <summary>What a rejection does at each approval (end | initiator | previous | continue).</summary>
     private readonly Dictionary<StepInfo, string> _onReject = [];
     /// <summary>previous: the step a rejection goes back to.</summary>
-    private readonly Dictionary<StepInfo, StepInfo> _backTo = [];
+    private readonly Dictionary<StepInfo, List<StepInfo>> _backTo = [];
     /// <summary>Blocks a rejection goes back to: a parallel split must not get a second incoming flow (it would be a join).</summary>
     private readonly HashSet<StepInfo> _loopTargets = [];
     private SimpleModel? _model;
@@ -45,7 +45,7 @@ internal sealed partial class CompileRun
                 wanted = "end";
             }
             _onReject[s] = wanted;
-            if (wanted == "previous" && (Named(s) ?? PreviousOf(s)) is { } target) { _backTo[s] = target; _loopTargets.Add(target); }
+            if (wanted == "previous" && BackTo(s) is { Count: > 0 } targets) { _backTo[s] = targets; _loopTargets.UnionWith(targets); }
         }
 
         AddNode("StartEvent_1", "start", "ثبت درخواست", Shows(new JsonObject(), _case, _startStates, closed: false), null);
@@ -241,8 +241,8 @@ internal sealed partial class CompileRun
         var reject = new Exit(gate.Id, "رد", Default: true);
         switch (onReject)
         {
-            case "previous" when _backTo.TryGetValue(s, out var target) && _entry.TryGetValue(target, out var back):
-                Connect([reject], back);
+            case "previous" when _backTo.TryGetValue(s, out var targets) && targets.All(_entry.ContainsKey):
+                GoBack(s, reject, targets, inParallel);
                 break;
             case "previous" or "initiator":
                 if (onReject == "previous")
@@ -254,6 +254,21 @@ internal sealed partial class CompileRun
                 break;
         }
         return [approve];
+    }
+
+    /// <summary>A rejection goes back to the step before that this case came to: a step only some cases need is no place to go back to in the others —
+    /// it would be passed by and whoever refused would have the same request again. Where there is none, whoever began corrects it.</summary>
+    private void GoBack(StepInfo s, Exit reject, List<StepInfo> targets, bool inParallel)
+    {
+        var maybe = targets.TakeWhile(t => Needed(t) is not null).ToList();
+        var sure = targets.Skip(maybe.Count).FirstOrDefault();
+        if (maybe.Count == 0) { Connect([reject], _entry[sure!]); return; }
+        var gate = AddNode(Fresh($"Gateway_{s.Id}_back"), "exclusiveGateway", "برگشت به کدام مرحله؟", null, s);
+        Connect([reject], gate.Id);
+        foreach (var t in maybe) _flows.Add(new SimpleFlow { From = gate.Id, To = _entry[t], Name = t.Name, Condition = Needed(t) });
+        if (sure is not null) _flows.Add(new SimpleFlow { From = gate.Id, To = _entry[sure], Name = sure.Name, Default = true });
+        else Rework(s, new Exit(gate.Id, "آغازکننده", Default: true), inParallel);
+        Info($"رد «{s.Name}» به «{targets[0].Name}» برمی‌گردد؛ در پرونده‌ای که آن مرحله لازم نبوده، به {(targets.Count > 1 ? $"«{targets[1].Name}»" : "آغازکننده")}.", s.Id);
     }
 
     /// <summary>The initiator corrects the request (the start form's fields) and sends it again — to the approval's entry,
@@ -291,6 +306,40 @@ internal sealed partial class CompileRun
         return null;
     }
 
+    /// <summary>The steps a rejection may go back to, the nearest first (<see cref="Named"/>, <see cref="PreviousOf"/>): each one only some cases come to is followed
+    /// by the one before it, up to the first every case comes to.</summary>
+    private List<StepInfo> BackTo(StepInfo s)
+    {
+        var to = new List<StepInfo>();
+        for (var x = Named(s) ?? PreviousOf(s); x is not null; x = PreviousOf(x))
+        {
+            to.Add(x);
+            if (!Sometimes(x)) break;
+        }
+        return to;
+    }
+
+    /// <summary>Not every case that comes this far has somebody do this step (or one of the steps of a block).</summary>
+    private static bool Sometimes(StepInfo x) =>
+        x.Plan.OnlyIf is not null || x.Kind == StepKinds.Decision && !(x.BranchConditions.Any(b => b.Default) && x.Branches.All(b => b.Any(y => y.Person || y.IsBlock)));
+
+    /// <summary>When a case needs a step, as an expression; null when every case does.</summary>
+    private static string? Needed(StepInfo x)
+    {
+        var when = new List<string>();
+        if (x.Plan.OnlyIf is not null) when.Add(x.OnlyIfExpr ?? "false");
+        if (x.Kind == StepKinds.Decision && Sometimes(x))
+        {
+            // the ways somebody does something on; the default way is taken when no other is
+            var ways = Enumerable.Range(0, x.Branches.Count).Where(i => x.Branches[i].Any(y => y.Person || y.IsBlock)).ToList();
+            var others = x.BranchConditions.Where(b => !b.Default).Select(b => Paren(b.Expr ?? "false")).ToList();
+            var taken = ways.Where(i => !x.BranchConditions[i].Default).Select(i => Paren(x.BranchConditions[i].Expr ?? "false")).ToList();
+            if (ways.Any(i => x.BranchConditions[i].Default)) taken.Add(others.Count == 0 ? "true" : $"!({string.Join(" || ", others)})");
+            when.Add(taken.Count == 0 ? "false" : string.Join(" || ", taken));
+        }
+        return when.Count == 0 ? null : when.Count == 1 ? when[0] : string.Join(" && ", when.Select(Paren));
+    }
+
     /// <summary>
     /// Where «back to the previous step» goes: the nearest earlier step of the same path that a person does (or a block),
     /// else — on a decision's branch — the one before the decision. Never out of a parallel branch: the other branches
@@ -306,9 +355,9 @@ internal sealed partial class CompileRun
 
     // ------------------------------------------------------------------------------------------ blocks
     /// <summary>
-    /// An exclusive split with each branch's condition (the «otherwise» branch is the default; without one the last
-    /// branch is, as the person reads the branches in order — or, with a single branch, the path past the block), the
-    /// branches, and an exclusive merge.
+    /// An exclusive split with each branch's condition, the branches, and an exclusive merge. The «otherwise» branch is the
+    /// default; without one it is the last branch where one of the conditions always holds (<see cref="Rest"/>), else the path past
+    /// the block: what the person said happens in some cases happens in no other.
     /// </summary>
     private List<Exit> DecisionBlock(StepInfo s, List<Exit> incoming, bool inParallel, bool entered)
     {
@@ -323,14 +372,7 @@ internal sealed partial class CompileRun
         foreach (var extra in defaults.Skip(1))
             Error("bad_condition", $"تصمیم «{s.Name}» بیش از یک مسیر «در غیر این صورت» دارد («{BranchName(s, extra)}»).", s.Id);
         var defaultIndex = defaults.Count > 0 ? defaults[0] : -1;
-        if (defaultIndex < 0 && s.Branches.Count > 1)
-        {
-            defaultIndex = s.Branches.Count - 1;
-            // the last branch is taken whenever no other holds, its own condition or not: the preview says so too
-            var (text, expr, _, failed) = s.BranchConditions[defaultIndex];
-            s.BranchConditions[defaultIndex] = (text is { Length: > 0 } t ? $"{t} (یا هیچ شرط دیگری برقرار نباشد)" : text, expr, true, failed);
-            Warning($"«{s.Name}» مسیر «در غیر این صورت» ندارد؛ هرگاه هیچ شرط دیگری برقرار نباشد مسیر «{BranchName(s, defaultIndex)}» می‌رود، شرط خودش برقرار باشد یا نه.", s.Id);
-        }
+        if (defaultIndex < 0 && s.Branches.Count > 1) defaultIndex = Rest(s);
         if (s.Branches.Count == 1 && defaultIndex == 0)
             Warning($"تصمیم «{s.Name}» فقط مسیر «در غیر این صورت» دارد و همیشه همان می‌رود.", s.Id);
         var exits = new List<Exit>();
@@ -352,6 +394,58 @@ internal sealed partial class CompileRun
         var merge = AddNode(Fresh($"Gateway_{s.Id}_merge"), "exclusiveGateway", null, null, s);
         Connect(exits, merge.Id);
         return [new Exit(merge.Id)];
+    }
+
+    /// <summary>
+    /// The way a decision without «در غیر این صورت» goes when none of its conditions holds: its last branch where one of them always does — every
+    /// choice of a field, yes and no, approved and refused, a whole range of numbers —, else past the block (-1). What the conditions leave
+    /// out is told: the person may have forgotten it.
+    /// </summary>
+    private int Rest(StepInfo s)
+    {
+        var last = s.Branches.Count - 1;
+        var when = s.Plan.Branches.Select(b => b?.When).OfType<PlanCondition>().ToList();
+        if (when.Count < s.Branches.Count || s.BranchConditions.Any(b => b.Failed)) return -1;
+        var gaps = when.Any(w => w.Any.Count > 0) ? null : ConditionRanges.Gaps(when);
+        if (gaps is null ? !Every(when) : gaps.Any(g => !g.Point))
+        {
+            if (gaps?.Where(g => g.From is not null && g.To is not null).ToList() is { Count: > 0 } holes)
+                Warning($"شرح نمی‌گوید اگر «{ConditionRanges.Field(when[0])}» {string.Join(" یا ", holes.Select(g => g.Point ? $"درست «{g.From}»" : $"بین «{g.From}» و «{g.To}»"))} باشد چه شود؛ آن‌گاه هیچ‌یک از مسیرهای «{s.Name}» انجام نمی‌شود. اگر باید کاری انجام شود، بگویید.", s.Id);
+            else Info($"هرگاه هیچ‌کدام از شرط‌های «{s.Name}» برقرار نباشد، هیچ‌یک از مسیرهایش انجام نمی‌شود و روال ادامه می‌یابد.", s.Id);
+            return -1;
+        }
+        var (text, expr, _, failed) = s.BranchConditions[last];
+        s.BranchConditions[last] = (text, expr, true, failed);
+        if (gaps is { Count: > 0 })
+            Warning($"شرح نمی‌گوید اگر «{ConditionRanges.Field(when[0])}» درست {string.Join(" یا ", gaps.Select(g => $"«{g.From}»"))} باشد چه شود؛ آن‌گاه مسیر «{BranchName(s, last)}» می‌رود.", s.Id);
+        return last;
+    }
+
+    /// <summary>Whether one of these conditions, none of them over a number, always holds.</summary>
+    private bool Every(List<PlanCondition> when)
+    {
+        if (when.Any(c => c.All.Count + c.Any.Count > 0)) return false;
+        // «تأیید شد … رد شد …»: every outcome of the step
+        if (when.All(c => !string.IsNullOrWhiteSpace(c.Step)))
+        {
+            if (when.Select(c => c.Step).Distinct().Count() > 1 || when.Any(c => Op(c.Op) is not (null or ConditionOps.Eq)) || StepById(when[0].Step) is not { } step) return false;
+            var all = (step.Outcomes ?? EngineDefaults(step.Kind == StepKinds.Approval)).OfType<JsonObject>().Select(o => J.Str(o, "key")).OfType<string>().ToHashSet(StringComparer.Ordinal);
+            all.ExceptWith(when.Select(c => OutcomeOf(step, PersianText.Clean(c.Outcome) is { Length: > 0 } o ? o : c.Value)?.Key).OfType<string>());
+            return all.Count == 0;
+        }
+        if (ComposerText.Norm(when[0].Field) is not { Length: > 0 } label || when.Any(c => ComposerText.Norm(c.Field) != label)
+            || _forms.SelectMany(f => f.Fields).FirstOrDefault(f => f.Aliases.Any(a => ComposerText.Norm(a) == label)) is not { } field) return false;
+        if (FieldTypes.Boolean.Contains(field.Type)) return when.Any(c => Op(c.Op) == ConditionOps.IsTrue) && when.Any(c => Op(c.Op) == ConditionOps.IsFalse);
+        if (field.Type is not ("select" or "radio") || field.Options.Count == 0) return false;
+        var left = field.Options.Select(o => o.Value).ToHashSet(StringComparer.Ordinal);
+        foreach (var c in when)
+        {
+            var named = (PersianText.Clean(c.Value) is { Length: > 0 } v ? c.Values.Append(v) : c.Values).Select(x => Chosen(field, x)).OfType<string>().ToHashSet(StringComparer.Ordinal);
+            if (Op(c.Op) is null or ConditionOps.Eq or ConditionOps.In) left.ExceptWith(named);
+            else if (Op(c.Op) == ConditionOps.Neq) left.IntersectWith(named);
+            else return false;
+        }
+        return left.Count == 0;
     }
 
     /// <summary>

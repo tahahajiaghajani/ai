@@ -421,6 +421,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
             if (revised.Wait is { } w) return Waiting(w);
             if (revised.Json is not null && PlanParser.Forms(revised.Json, plan) is { Count: > 0 } forms)
             {
+                if (await Read(run, ct) is { } told) PlanParser.KeepSettings(told.Plan.Forms, forms);
                 UseForms(run, forms);
                 return Continue(ComposerStages.Compile);
             }
@@ -461,6 +462,8 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
             PlanParser.MergeForms(draft.Forms, forms);
             s.Part++;
         }
+        // («مبلغ کل = تعداد × قیمت واحد»، «حداکثر ۱۲»: what the text says of a field, whoever wrote the form)
+        if (s.FormsByModel && await Read(run, ct) is { } said) PlanParser.KeepSettings(said.Plan.Forms, draft.Forms);
         // a model's forms are left as they are (the compiler reports what is missing and the repair round asks for it);
         // forms made from sentences alone get what the steps and conditions need at once
         UseForms(run, draft.Forms, fillGaps: !s.FormsByModel);
@@ -697,6 +700,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
         {
             var forms = PlanParser.Forms(json, plan);
             if (forms.Count == 0) return false;
+            PlanParser.KeepSettings(plan.Forms, forms);
             plan.Forms = forms;
             PlanParser.EnsureForms(plan, fillGaps: false);
             s.FormsJson = PlanParser.FormsJson(plan);

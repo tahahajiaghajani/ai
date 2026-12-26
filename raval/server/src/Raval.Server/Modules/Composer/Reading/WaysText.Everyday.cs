@@ -408,7 +408,8 @@ internal sealed partial class WaysText
         // ------------------------------------------------------------- how much, said first
         On("^ حداقل/دست_کم {num} را? {who} هم/نیز? باید? {rest$}", m => First(m, "num", "حداقل ")),
         On("^ حداقل/دست_کم {dur} را? {who} هم/نیز? باید? {rest$}", m => First(m, "dur", "حداقل ")),
-        On("^ {ok} {who} هم/نیز? فقط/تنها/صرفا وقتی/زمانی/هنگامی/در_صورتی لازم/ضروری/الزامی است/هست که {cond$}", m => m.Approves("who") ? null : $"اگر {Bare(m["cond"])}، {m["who"]} تأیید می‌کند."),
+        On("^ {ok} {who} هم/نیز? فقط/تنها/صرفا? وقتی/زمانی/هنگامی/در_صورتی لازم/ضروری/الزامی است/هست که {cond$}", m => m.Approves("who") ? null : $"اگر {Bare(m["cond"])}، {m["who"]} تأیید می‌کند."),
+        On("^ امضا/امضای {who} هم/نیز? فقط/تنها/صرفا? وقتی/زمانی/هنگامی/در_صورتی لازم/ضروری/الزامی است/هست که {cond$}", m => m.Approves("who") ? null : $"اگر {Bare(m["cond"])}، {m["who"]} تأیید می‌کند."),
 
         // ------------------------------------------------------------- not needed: «برای مبلغ کمتر از ۵۰ میلیون تومان تأیید مدیر مالی لازم نیست»
         On("^ برای {cond} {ok} {who} لازم/ضروری/الزامی/نیاز نیست $", m => m.Holds("cond", "کمتر", "زیر", "پایینتر", "بیشتر", "بیش", "بالای", "بالاتر", "تا") ? $"{m["cond"]} نیازی به تأیید {m["who"]} ندارند." : null),
@@ -586,7 +587,7 @@ internal sealed partial class WaysText
     private static string? Flawed(string adj, Said m)
     {
         var words = m.Words(adj).ToList();
-        if (words.Count == 0 || words.Count > 3 || !(Lexicon.Flaws.Contains(words[0]) || words is ["بی", "ربط" or "اساس" or "پایه" or "ارزش"] or ["غیر", "مرتبط" or "مجاز" or "معتبر"] or ["فاقد", ..] or ["خارج", "از", ..])) return null;
+        if (words.Count == 0 || words.Count > 3 || words.Any(w => w is "به" or "برای" or "را" or "توسط" or "و") || !(Lexicon.Flaws.Contains(words[0]) || words is ["بی", "ربط" or "اساس" or "پایه" or "ارزش"] or ["غیر", "مرتبط" or "مجاز" or "معتبر"] or ["فاقد", ..] or ["خارج", "از", ..])) return null;
         return Single(m.Words("things").First()) + " " + m[adj];
     }
 

@@ -107,6 +107,7 @@ public static class ActorKinds
     /// <summary>The manager of a named unit, of a kind of unit above the initiator, or of the initiator's unit.</summary>
     public const string UnitManager = "unitManager";
     public const string Initiator = "initiator";
+    /// <summary>The manager of whoever started, or of the person <see cref="PlanActor.Of"/> chooses.</summary>
     public const string InitiatorManager = "initiatorManager";
     /// <summary><see cref="PlanActor.Levels"/> levels above the initiator.</summary>
     public const string ManagerChain = "managerChain";
@@ -136,6 +137,10 @@ public sealed class PlanActor
     public string? Unit { get; set; }
     /// <summary>managerChain: levels (1–5); skill: the minimum level (1–5).</summary>
     public int? Levels { get; set; }
+    /// <summary>initiatorManager: the field of the case that chooses whose manager it is («نام کارمند», where somebody else starts the
+    /// case for them: «کارشناس منابع انسانی … برای کارمند ثبت می‌کند. مدیر مستقیم کارمند …»); null is whoever started. unitManager, role: the field
+    /// that chooses the unit, when the words do not name it («مدیر واحد» of somebody whose unit is entered, «رئیس همان شعبه»).</summary>
+    public string? Of { get; set; }
     /// <summary>claim (the candidates claim it; default) | roundRobin | leastLoaded.</summary>
     public string? Pick { get; set; }
     /// <summary>sameAs: the earlier step's id.</summary>
@@ -254,6 +259,16 @@ public sealed class PlanField
     public bool Sensitive { get; set; }
     public decimal? Min { get; set; }
     public decimal? Max { get; set; }
+    /// <summary>The fewest and the most letters or digits of a text («۱۰ رقمی»).</summary>
+    public int? MinLength { get; set; }
+    public int? MaxLength { get; set; }
+    /// <summary>What stands there at first, as the person says it: an option's label, a number, «بله», «امروز».</summary>
+    public string? Default { get; set; }
+    /// <summary>A number nobody enters: how it is worked out from other information of the form, their labels in brackets («[تعداد] * [قیمت واحد]»,
+    /// «([امتیاز فنی] + [امتیاز مالی]) / 2», the days from one date to another «[تاریخ پایان] - [تاریخ شروع] + 1»).</summary>
+    public string? Formula { get; set; }
+    /// <summary>How it must stand to another of the form: «&gt;= [تاریخ شروع]»، «&lt;= [تعداد درخواستی]».</summary>
+    public string? Check { get; set; }
 }
 
 /// <summary>The person's answer to a <see cref="ComposerQuestion"/>.</summary>

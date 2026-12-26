@@ -332,6 +332,12 @@ internal sealed class LadderText
             if (i + 1 < rungs.Count)
             {
                 var next = Enumerable.Range(past, Math.Max(0, gapTo - past)).FirstOrDefault(Breaks, gapTo);
+                // («امتیاز بالای ۷۰ به کمیته می‌رود و کمیته تصویب می‌کند. بقیه …»: the same one, and what they do; none of it is of the rest)
+                if (here.FirstOrDefault(a => a.From >= next) is { } again && again.Actor.Kind == r.Who[^1].Actor.Kind && again.Actor.Name == r.Who[^1].Actor.Name && _text.SentenceOf(again.From) != _text.SentenceOf(rungs[i + 1].From))
+                {
+                    (r.End, rungs[i + 1].Start) = (gapTo, gapTo);
+                    continue;
+                }
                 // («… تأیید کند و …»: the comma before a verb ends nothing)
                 if (here.FirstOrDefault(a => a.From >= past) is { } theirs && next > theirs.From) return false;
                 r.End = next;

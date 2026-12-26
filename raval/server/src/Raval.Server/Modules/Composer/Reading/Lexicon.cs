@@ -47,7 +47,7 @@ internal static class Lexicon
         if (w.EndsWith("یه", StringComparison.Ordinal) && Jobs.Contains(w[..^2])) return (w[..^1], null);
         foreach (var ending in new[] { "شون", "شان", "اش", "ش", "شو" })
             if (w.Length > ending.Length + 1 && w.EndsWith(ending, StringComparison.Ordinal) && w[..^ending.Length] is var stem
-                && !Known(w) && (Known(stem) || Return.Contains(stem) || (stem.Length > 2 && stem[0] == 'ب' && Finite.Contains(stem)) || stem is "فرصت" or "طول" or "تمام" or "پول" or "نظر" or "کار" or "عوض" or "ساختمان" or "همراه" or "موبایل" or "تلفن" or "تماس" or "کارت" or "حساب" or "شغل" or "تولد" or "منزل" or "همسر" or "فرزند" or "شیفت" or "گوشی" or "شناسنامه" or "کارنامه" || stem is "مستقیم" or "بالادستی" or "واحد" or "منتشر" or "نویسنده" or "درست" or "رویداد" or "مهلت" or "پیشنهاد")) return (stem, ending);
+                && !Known(w) && (Known(stem) || Callings.Contains(stem) || stem is "ضامن" or "جایگزین" || Return.Contains(stem) || (stem.Length > 2 && stem[0] == 'ب' && Finite.Contains(stem)) || stem is "فرصت" or "طول" or "تمام" or "پول" or "نظر" or "کار" or "عوض" or "ساختمان" or "همراه" or "موبایل" or "تلفن" or "تماس" or "کارت" or "حساب" or "شغل" or "تولد" or "منزل" or "همسر" or "فرزند" or "شیفت" or "گوشی" or "شناسنامه" or "کارنامه" || stem is "مستقیم" or "بالادستی" or "واحد" or "منتشر" or "نویسنده" or "درست" or "رویداد" or "مهلت" or "پیشنهاد")) return (stem, ending);
         return (w, null);
     }
 
@@ -138,7 +138,7 @@ internal static class Lexicon
 
     /// <summary>Work named by a word that is information too («تغییر را برآورد می‌کند»): a step's name may hold it, nothing else
     /// turns on it.</summary>
-    public static readonly HashSet<string> WorkToo = Set("برآورد پیش‌بینی راه‌اندازی تحلیل چاپ باطل ابطال شارژ رزرو سفارش تعمیر حمل تخلیه اسکن تمدید تعویض پخش توزیع نظافت امحا معدوم بسته‌بندی ترخیص پلمب ترجمه جابجایی جابه‌جایی جمع‌آوری کالیبره طراحی مونتاژ تشکیل حل رفع برطرف");
+    public static readonly HashSet<string> WorkToo = Set("برآورد پیش‌بینی راه‌اندازی تحلیل چاپ باطل ابطال شارژ رزرو سفارش تعمیر حمل تخلیه اسکن تمدید تعویض پخش توزیع نظافت امحا معدوم بسته‌بندی ترخیص پلمب برچسب پلاک تفکیک ترجمه جابجایی جابه‌جایی جمع‌آوری کالیبره طراحی مونتاژ تشکیل حل رفع برطرف");
 
     /// <summary>What a thing is, and what it is when it is not («سالم» ↔ «معیوب»): each word with those that deny it.</summary>
     private static readonly Dictionary<string, HashSet<string>> Denied = new[]
@@ -165,6 +165,14 @@ internal static class Lexicon
 
     public static bool SameWork(string a, string b) => Pairs.Contains((a, b)) || Pairs.Contains((b, a));
 
+    /// <summary>A state as a noun and as what something is («امکان تعمیر» ↔ «تعمیر ممکن است»، «رضایت» ↔ «راضی»).</summary>
+    private static readonly HashSet<(string, string)> States = [.. new[]
+    {
+        ("امکان", "ممکن"), ("رضایت", "راضی"), ("موافقت", "موافق"), ("لزوم", "لازم"), ("ضرورت", "ضروری"), ("کفایت", "کافی"), ("صحت", "صحیح"), ("سلامت", "سالم"), ("اعتبار", "معتبر"), ("تمایل", "مایل"), ("نقص", "ناقص"), ("تکرار", "تکراری"),
+    }.Select(p => (ComposerText.Norm(p.Item1), ComposerText.Norm(p.Item2)))];
+
+    public static bool SameState(string a, string b) => States.Contains((a, b)) || States.Contains((b, a));
+
     /// <summary>Verbs that enter information: «… را ثبت می‌کند».</summary>
     public static readonly HashSet<string> Enter = Set("ثبت وارد درج مشخص تعیین اعلام ارائه ارایه بارگذاری پیوست ضمیمه پر تکمیل ذکر اظهار یادداشت مینویسد بنویسد نویسد بنویسه مینویسه بنویسن مینویسن نویسند بنویسند");
 
@@ -185,7 +193,7 @@ internal static class Lexicon
     public static readonly string[][] Leads = [.. Often, .. Days, .. Phrases("و سپس", "و بعد", "و", "سپس", "بعد", "بعدش", "انگاه", "ان گاه", "هم چنین", "و همچنین", "و نیز", "نیز", "همچنین", "ولی", "اما", "لیکن", "ضمنا",
         "در نهایت", "و در نهایت", "نهایتا", "سرانجام", "در پایان", "و در پایان", "در انتها", "در اخر", "در ادامه", "پس از ان", "بعد از ان", "پس از این", "بعد از این",
         "روز جلسه", "روز مصاحبه", "روز بازدید", "روز مراسم", "در روز جلسه", "در روز مصاحبه", "در پایان دوره", "در پایان جلسه", "در پایان کار", "در پایان پروژه", "در پایان ماموریت", "در پایان مراسم", "در پایان بازدید", "در پایان کلاس", "در انتهای دوره", "در انتهای کار", "در انتهای جلسه", "در طول دوره", "در طول ماموریت", "در شروع کار", "در اغاز کار", "در ابتدای کار", "در شروع دوره", "در ابتدای دوره",
-        "در این مرحله", "در مرحله بعد", "در مرحله بعدی", "مرحله بعد", "در گام بعد", "هم زمان", "همزمان", "به طور هم زمان", "به طور همزمان", "به صورت هم زمان", "به صورت همزمان",
+        "در این فرایند", "در این روال", "در این روند", "در این گردش کار", "در این پروسه", "در این مرحله", "در مرحله بعد", "در مرحله بعدی", "مرحله بعد", "در گام بعد", "هم زمان", "همزمان", "به طور هم زمان", "به طور همزمان", "به صورت هم زمان", "به صورت همزمان",
         "به موازات", "به طور موازی", "به صورت موازی", "ابتدا", "نخست", "اول", "در ابتدا", "حالا", "حال", "اکنون", "هم اکنون", "الان", "در حال حاضر", "بلافاصله", "بلافاصله پس از ان", "که", "تا", "یا", "هم", "لازم است", "باید", "بعد هم",
         "یکی این که", "یکی اینکه", "یکی هم این که", "یکی هم اینکه", "دیگری این که", "دیگری اینکه", "دوم این که", "دوم اینکه", "اول این که", "اول اینکه", "در کنار ان", "دوم", "سوم", "و دوم", "و سوم", "بعد از همه", "همچنین در پایان", "بعد از این همه", "از ان به بعد", "از این به بعد", "از اینجا به بعد", "از این جا به بعد", "از ان پس", "از این پس",
         "متعاقبا", "البته", "در خاتمه", "اخر سر", "اخر کار", "در اخر کار", "شایان ذکر است", "لازم به ذکر است", "گفتنی است", "علاوه بر ان", "علاوه بر او", "به علاوه", "علاوه بر این", "علاوه بر این دو", "اخر ماه", "اخر هر ماه", "پایان ماه", "پایان هر ماه", "در پایان ماه", "در پایان هر ماه", "اول ماه", "اول هر ماه", "ابتدای ماه", "ابتدای هر ماه", "هر ماه", "اخر هفته", "پایان هفته", "اخر سال", "پایان سال", "در پایان سال", "همان روز", "فردای ان روز", "روز بعد", "همان لحظه", "در همان روز", "علاوه بر این دو نفر", "علاوه بر ان دو", "علاوه بر ان دو نفر", "علاوه بر انها", "علاوه بر ان ها", "علاوه بر اینها", "علاوه بر این ها", "علاوه بر ایشان", "افزون بر این", "افزون بر ان", "دوباره", "مجددا", "در هر سه حالت", "در هر دو حالت", "در هر حال", "در هر صورت", "در هر دو صورت", "از این پس", "ازین پس", "از این به بعد", "از این ببعد", "زین پس", "از امروز", "از فردا", "یعنی", "به ترتیب", "دست اخر", "و به ترتیب", "برای همین", "به همین دلیل", "از این رو", "بنابراین", "لذا", "در نتیجه", "به این منظور", "بدین منظور", "در همان حال", "در همین حال", "همان اول", "همان ابتدا", "همان موقع", "در همان زمان", "و در همان حال", "از این جا", "ازاین پس", "اخرش", "اخرش هم", "اخر", "اخر هم", "بعد از او", "بعد از ایشان", "و بعد از او", "خوب", "سلام", "اها", "خب", "خلاصه", "راستی", "راستش", "یادم رفت", "ضمن اینکه", "ضمن این که", "در ضمن", "ان وقت", "انوقت", "در ان صورت", "در این صورت", "از ان جا", "از انجا", "ان وقت است که", "در قدم بعد", "در قدم بعدی", "قدم بعد", "قدم بعدی", "در گام بعدی")];
@@ -258,6 +266,17 @@ internal static class Lexicon
 
     public static readonly HashSet<string> Heads = Set("مدیر رییس سرپرست مسوول");
 
+    /// <summary>Whoever is above somebody («مدیر او»، «سرپرست کارمند»).</summary>
+    public static readonly HashSet<string> Manages = Set("مدیر مدیران رییس سرپرست مافوق مدیرش");
+
+    /// <summary>Somebody of the organisation a case may be about while another starts it («کارشناس منابع انسانی … برای کارمند …»).</summary>
+    public static readonly HashSet<string> Employees = Set("کارمند همکار پرسنل نیرو کارگر کاراموز فرد شخص نفر طرف");
+
+    public static bool Employee(string w) => Employees.Contains(Singular(w)) || w.EndsWith('ی') && Employees.Contains(w[..^1]);
+
+    /// <summary>One of them, or somebody by what happened to them or what they get («حادثه‌دیده»، «تحویل‌گیرنده»، «ارزیابی‌شونده»).</summary>
+    public static bool Somebody(string[] words) => words.Length > 0 && Employee(words[^1]) || words is [.., var first, var second] && Twofold(first, second) > 0;
+
     /// <summary>First names that are hardly anything else in a text about work.</summary>
     public static readonly HashSet<string> FirstNames = Set("""
         محمد علی حسین حسن رضا احمد مهدی محسن مجید حمید سعید امیر مسعود محمود داود داوود یوسف یونس ابراهیم اسماعیل عباس اصغر اکبر جواد کاظم قاسم مصطفی مرتضی مجتبی هادی حامد فرهاد فریدون کیومرث کوروش داریوش اردشیر بهرام بهزاد بهنام بهروز بابک آرش سیاوش سهراب رستم منوچهر هوشنگ جمشید خسرو پرویز ایرج تورج نادر ناصر منصور شهرام شاهین کامران کاوه کیوان فرشید فرزاد فرامرز مهران مهرداد شهریار پدرام پویا سینا نیما میلاد مرتضا غلامرضا محمدرضا علیرضا حمیدرضا امیرحسین محمدحسین محمدعلی محمدمهدی عبدالله
@@ -318,7 +337,7 @@ internal static class Lexicon
     public static readonly HashSet<string> Chiefs = Set("مدیرعامل مدیرکل ذیحساب شهردار فرماندار بخشدار سردفتر سردبیر");
 
     /// <summary>Callings of two words: how many words a calling that begins with these is of; 0 for none.</summary>
-    public static int Twofold(string first, string second) => (first, second) is ("قایم", "مقام") or ("اتش", "نشان") or ("دست", "یار") ? 2 : 0;
+    public static int Twofold(string first, string second) => (first, second) is ("قایم", "مقام") or ("اتش", "نشان") or ("دست", "یار") or ("تحویل", "گیرنده") or ("حادثه" or "اسیب" or "خسارت", "دیده") or ("ارزیابی" or "مصاحبه", "شونده") ? 2 : 0;
 
     /// <summary>Whoever works for somebody: whose they are is a part of what they are called («منشی مدیرعامل»، «جانشین مدیر شعبه»).</summary>
     public static readonly HashSet<string> Seconds = Set("منشی دستیار جانشین مشاور راننده");
@@ -354,7 +373,7 @@ internal static class Lexicon
     public static readonly HashSet<string> Grouped = Set("خونی سنی شغلی کالا کالایی کالاها حساب حسابها مشتری مشتریان هدف اصلی فرعی درآمدی دارایی تحصیلی محصول محصولات");
 
     /// <summary>Which unit it is, by what the case says of it («رئیس شعبهٔ مقصد»: of the branch chosen in «شعبهٔ مقصد»).</summary>
-    public static readonly HashSet<string> WhichUnit = Set("مقصد مبدا جدید فعلی قبلی درخواستی انتخابی منتخب پذیرنده تحویل‌گیرنده");
+    public static readonly HashSet<string> WhichUnit = Set("مقصد مبدا جدید فعلی قبلی درخواستی انتخابی منتخب موردنظر پذیرنده تحویل‌گیرنده");
 
     // ------------------------------------------------------------------ what
 
@@ -394,7 +413,7 @@ internal static class Lexicon
     public static readonly HashSet<string> Aspects = Set("اصالت کیفیت صحت کفایت درستی سلامت تطابق سازگاری اصل موجودی مانده ارتباط انطباق تناسب ضرورت لزوم");
 
     /// <summary>What is wrong with a thing, said as its quality («پیشنهادهای تکراری»), and what the others are called.</summary>
-    public static readonly HashSet<string> Flaws = Set("تکراری ناقص نامعتبر نامرتبط بیربط غیرمرتبط غیرمجاز نادرست غلط اشتباه مخدوش جعلی نامناسب مبهم ناخوانا منقضی مشکوک");
+    public static readonly HashSet<string> Flaws = Set("معیوب تکراری ناقص نامعتبر نامرتبط بیربط غیرمرتبط غیرمجاز نادرست غلط اشتباه مخدوش جعلی نامناسب مبهم ناخوانا منقضی مشکوک");
     public static readonly HashSet<string> Soundness = ["جدید", "تازه", "نو", "غیرتکراری", "غیر تکراری", "کامل", "معتبر", "درست", "صحیح", "مرتبط", "مجاز", "سالم", "مناسب", "واجد شرایط", "دیگر", "تاییدشده", "پذیرفته شده"];
     /// <summary>What is said of a thing where nothing is wrong with it («همه چیز درست بود»).</summary>
     public static readonly HashSet<string> Fine = Set("درست صحیح کامل خوب معتبر بلامانع اوکی مطابق مناسب سالم صحت درستی تکمیل بینقص");
@@ -424,7 +443,7 @@ internal static class Lexicon
     public static bool IsData(IReadOnlyList<string> words) => words.Count > 0 && (Data.Contains(words[0]) || Data.Contains(Singular(words[0])) || Data.Any(d => words[0] == d + "ها" || words[0] == d + "های") || words.Count > 1 && Paired(words[0], words[1]));
 
     /// <summary>Information named by two words, the first of which names none («پیش‌نویس»، «راه‌حل»، «حق بیمه»، «گروه شغلی»، «سال ساخت»).</summary>
-    public static bool Paired(string first, string second) => (first, second) is ("پیش", "نویس") or ("راه", "حل") or ("شیفت", "کاری")
+    public static bool Paired(string first, string second) => (first, second) is ("پیش", "نویس" or "پرداخت" or "فاکتور" or "قسط" or "دریافت") or ("گردش", "حساب" or "مالی") or ("راه", "حل") or ("شیفت", "کاری") or ("جمع", "کل") or ("سرجمع", "کل") or ("جمع", "مبلغ" or "مبالغ" or "هزینه" or "هزینهها" or "هزینه‌ها" or "روزها" or "ساعات" or "امتیازات" or "امتیازها" or "نمرات") or ("مجموع", not ("" or "این"))
         || first == "حق" && second is "بیمه" or "ماموریت" or "عضویت" or "الزحمه" or "حضور" or "السعی" or "تالیف" or "مشاوره" or "داوری" or "مسکن" or "اولاد" or "کارشناسی" or "شارژ" or "الوکاله" or "ثبت"
         || first == "گروه" && Grouped.Contains(second) || first == "سال" && second is "ساخت" or "تولید" or "تولد" or "تاسیس" or "مالی" or "خرید" or "نصب";
 
@@ -453,6 +472,8 @@ internal static class Lexicon
         "صدور" => second is "انقضا" or "انقضای" or "اعتبار" or "سررسید",
         "تولد" => second is "وفات" or "فوت",
         "پدر" => second == "مادر",
+        "قوت" => second == "ضعف",
+        "مثبت" => second == "منفی",
         "خرید" => second == "فروش",
         "واریز" => second == "برداشت",
         "اولیه" => second == "نهایی",
@@ -500,7 +521,7 @@ internal static class Lexicon
     [
         ("actor", Phrases("مسوول", "مسوول انجام", "مسوول مرحله", "مسوول این مرحله", "انجام دهنده", "مجری", "اقدام کننده", "تایید کننده", "تاییدکننده", "توسط", "نقش", "سمت", "شخص مسوول", "مسوولیت")),
         ("due", Phrases("مهلت", "مهلت انجام", "مهلت پاسخ", "زمان", "زمان انجام", "حداکثر زمان", "موعد", "sla", "مدت انجام")),
-        ("fields", Phrases("فرم جداگانه", "فرم مرحله", "این اطلاعات", "به شرح زیر", "فرم", "فیلدها", "فیلد", "فیلد ها", "فیلدهای فرم", "اطلاعات", "اطلاعات فرم", "اطلاعات لازم", "ورودی", "ورودی ها", "موارد", "اقلام", "اقلام اطلاعاتی", "فیلدهای لازم", "شامل", "اطلاعات ورودی")),
+        ("fields", Phrases("فرم جداگانه", "فرم مرحله", "این اطلاعات", "به شرح زیر", "فرم", "فیلدها", "فیلد", "فیلد ها", "فیلدهای فرم", "فیلدهای مرحله", "فیلدهای این مرحله", "اطلاعات", "اطلاعات فرم", "اطلاعات لازم", "ورودی", "ورودی ها", "موارد", "اقلام", "اقلام اطلاعاتی", "فیلدهای لازم", "شامل", "اطلاعات ورودی")),
         ("reject", Phrases("در صورت رد", "رد", "در صورت عدم تایید", "اگر رد شد", "عدم تایید", "در صورت رد شدن", "نتیجه رد")),
         ("when", Phrases("شرط", "شرط انجام", "شرط ورود", "شرط اجرا")),
         ("notify", Phrases("اطلاع رسانی", "اعلان", "پیامک", "ایمیل")),

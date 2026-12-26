@@ -11,6 +11,8 @@ export interface ComposerQuestion {
 }
 export interface ComposedField {
   key: string; label: string; type: string; typeLabel: string; required: boolean; sensitive: boolean; options: string[]; step?: string | null;
+  /** What is set on it, in words: limits, a first value, a formula, what it is held to (missing in drafts of an older server). */
+  settings?: string[];
   reusedFromForm?: string | null; reusedFromKey?: string | null;
 }
 export interface ComposedForm {

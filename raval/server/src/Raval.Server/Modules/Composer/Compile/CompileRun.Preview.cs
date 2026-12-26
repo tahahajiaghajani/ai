@@ -79,7 +79,7 @@ internal sealed partial class CompileRun
             .. form.Fields.Select(f => new ComposedField
             {
                 Key = f.Key, Label = f.Label, Type = f.Type, TypeLabel = TypeLabel(f.Type), Required = f.Required, Sensitive = f.Sensitive,
-                Options = [.. f.Options.Select(o => o.Label)], Step = f.EnteredAt, ReusedFromForm = f.ReusedFromForm, ReusedFromKey = f.ReusedFromKey,
+                Options = [.. f.Options.Select(o => o.Label)], Settings = InWords(f), Step = f.EnteredAt, ReusedFromForm = f.ReusedFromForm, ReusedFromKey = f.ReusedFromKey,
             }),
         ],
     };

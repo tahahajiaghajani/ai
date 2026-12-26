@@ -115,6 +115,8 @@ internal sealed partial class CompileRun
         foreach (var form in _forms.Where(f => f.IsNew)) BuildNew(form);
 
         AttachFields();
+        Formulas();
+        Checks();
         AssignFormKeys();
         foreach (var form in _forms.Where(f => f.IsNew)) FinishSchema(form);
     }
@@ -190,6 +192,14 @@ internal sealed partial class CompileRun
         var qid = "form:" + form.Ref;
         var reuse = "reuse:" + existing.Key;
         var labels = missing.Select(m => PersianText.Clean(m.Label)).ToList();
+        // what a condition compares, or whose manager a step is for, cannot be left out: the process would not run without it
+        var needed = labels.Where(l => Decides(l)).ToList();
+        if (needed.Count > 0)
+        {
+            Info($"فرم «{existing.Title}» {CompileText.Quoted(needed)} را ندارد و شرط‌ها یا انجام‌دهندگان به آن وابسته‌اند؛ فرم تازه‌ای از روی آن ساخته می‌شود.", form.Ref);
+            form.CopyOf = existing;
+            return;
+        }
         var answer = Ask(new ComposerQuestion
         {
             Id = qid, Kind = "form", About = form.Ref,
@@ -208,6 +218,15 @@ internal sealed partial class CompileRun
             Info($"فرم «{existing.Title}» بدون {CompileText.Quoted(labels)} به کار می‌رود.", form.Ref);
         }
         else form.CopyOf = existing;
+    }
+
+    /// <summary>Whether a condition of the plan compares this information, or who does a step is found by it.</summary>
+    private bool Decides(string label)
+    {
+        var n = ComposerText.Norm(label);
+        var steps = Pipeline.PlanParser.Flatten(plan.Steps).ToList();
+        return Reading.TextEvidence.Conditions(steps).Any(c => ComposerText.Norm(c.Field) == n)
+            || steps.SelectMany(x => new[] { x.Actor, x.Notice?.To, x.Escalation?.To }).OfType<PlanActor>().SelectMany(a => (a.Or ?? []).Append(a)).Any(a => a.Of is not null && ComposerText.Norm(a.Of) == n);
     }
 
     /// <summary>The one published form (not a list) the plan's case form looks like: a title that holds the other's words
@@ -337,7 +356,8 @@ internal sealed partial class CompileRun
             Info($"«{label}» در شرط‌ها {(needed == "checkbox" ? "بله/خیر" : "عدد")} سنجیده می‌شود؛ نوع آن {(needed == "checkbox" ? "گزینهٔ بله/خیر" : "عدد")} شد.", form.Ref);
             type = needed;
         }
-        if (Canonical(label, pf.Existing, EffectiveType(label, type)) is { } known && Portable(known.Definition, known.Type) is { } def)
+        // (a formula is made of this form's own information)
+        if (string.IsNullOrWhiteSpace(pf.Formula) && Canonical(label, pf.Existing, EffectiveType(label, type)) is { } known && Portable(known.Definition, known.Type) is { } def)
         {
             // as sensitive as any form that has it, or as its name says («کد ملی»): a copy never loosens the mark
             if (known.Sensitive || FormAi.Suggest(label).Sensitive)
@@ -345,6 +365,7 @@ internal sealed partial class CompileRun
                 def["sensitive"] = true;
                 if (def["mask"] is null) def["mask"] = "last4";
             }
+            Settings(def, pf, label, form);
             var f = NewField(form, pf, Keyed(def, UniqueKey(known.Key), label, help), label);
             f.ReusedFromForm = known.Forms.FirstOrDefault() ?? "";
             f.ReusedFromKey = known.Key;
@@ -354,7 +375,7 @@ internal sealed partial class CompileRun
         if (help.Length == 0 && type is "number" or "integer" && !(ComposerText.Words(label) is ["تعداد" or "میزان" or "مدت", var of, ..] && TimeMeasure.Of(of) is not null) && TimeUnit(label, null, []) is { } unit) help = "به " + unit;
         var built = FormAi.Field(label, type, pf.Key, false, options, help.Length > 0 ? help : null, _keys);
         DistinctOptionValues(built);
-        Range(built, pf, label, form);
+        Settings(built, pf, label, form);
         return NewField(form, pf, built, label);
     }
 
@@ -545,6 +566,52 @@ internal sealed partial class CompileRun
             for (var i = 2; !seen.Add(candidate); i++) candidate = v + i;
             o["value"] = candidate;
         }
+    }
+
+    /// <summary>What the plan says of a field beside its name: from where to where a number may be, how long a text, what stands there at first.</summary>
+    private void Settings(JsonObject def, PlanField pf, string label, FormInfo form)
+    {
+        Range(def, pf, label, form);
+        Length(def, pf, label, form);
+        First(def, pf, label, form);
+    }
+
+    /// <summary>The fewest and the most letters, for texts; what has a check of its own («کد ملی») keeps to that.</summary>
+    private void Length(JsonObject def, PlanField pf, string label, FormInfo form)
+    {
+        if (pf.MinLength is null && pf.MaxLength is null || J.Str(def, "type") is not { } type || DigitTypes.Contains(type) || type == "email") return;
+        if (type is not ("text" or "textarea" or "richtext") || pf.MinLength > pf.MaxLength)
+        {
+            Warning($"طول «{label}» نادیده گرفته شد: {(pf.MinLength > pf.MaxLength ? "کمترین آن از بیشترین آن بیشتر است" : "فقط برای متن است")}.", form.Ref);
+            return;
+        }
+        var validation = def["validation"] as JsonObject ?? new JsonObject();
+        if (pf.MinLength is { } least and > 0) validation["minLength"] = least;
+        if (pf.MaxLength is { } most) validation["maxLength"] = most;
+        def["validation"] = validation;
+    }
+
+    /// <summary>What stands in a field at first: a choice by its label, a number, yes or no, the day, whoever fills the form, or the words themselves.</summary>
+    private void First(JsonObject def, PlanField pf, string label, FormInfo form)
+    {
+        if (PersianText.Clean(pf.Default) is not { Length: > 0 } given) return;
+        var said = ComposerText.Norm(given);
+        var type = J.Str(def, "type") ?? "text";
+        JsonNode? value = null;
+        if (FieldTypes.Choice.Contains(type))
+        {
+            var chosen = OptionsOf(def["options"]).Where(o => ComposerText.Norm(o.Label) == said || o.Value == given).Select(o => o.Value).ToList();
+            value = chosen.Count == 0 ? null : FieldTypes.Arrays.Contains(type) ? new JsonArray([.. chosen.Select(v => (JsonNode?)v)]) : chosen[0];
+        }
+        else if (FieldTypes.Numeric.Contains(type)) value = PersianAmount.TryParse(given, out var n) ? JsonValue.Create(type == "currency" && n.Toman ? n.Value * 10 : n.Value) : null;
+        else if (FieldTypes.Boolean.Contains(type)) value = IsWord(given, YesWords) || said is "فعال" or "روشن" ? true : IsWord(given, NoWords) || said is "غیرفعال" or "خاموش" ? false : null;
+        else if (type is "date" or "datetime" && said is "امروز" or "تاریخ امروز" or "روز جاری" or "تاریخ روز" or "همان روز" or "الان" or "اکنون") { def["defaultExpr"] = type == "date" ? "today()" : "now()"; return; }
+        else if (type == "date") value = Day(given);
+        else if (type == "user" && said is "خودش" or "خود کاربر" or "کاربر جاری" or "خود متقاضی" or "متقاضی" or "ثبتکننده" or "ثبت کننده") { def["defaultExpr"] = "currentUser()"; return; }
+        else if (type == "orgUnit" && said is "واحد خودش" or "واحد متقاضی" or "واحد کاربر" or "واحد خود کاربر" or "واحد جاری") { def["defaultExpr"] = "currentUnit()"; return; }
+        else if (type is "text" or "textarea" or "phone" or "email") value = given;
+        if (value is null) Warning($"مقدار پیش‌فرض «{given}» برای «{label}» گذاشته نشد؛ {(FieldTypes.Choice.Contains(type) ? "از گزینه‌هایش نیست" : $"برای {TypeLabel(type)} خوانا نیست")}.", form.Ref);
+        else def["default"] = value;
     }
 
     /// <summary>The plan's lower and upper bounds, for numbers only.</summary>
@@ -807,12 +874,12 @@ internal sealed partial class CompileRun
     private void ComputeStates()
     {
         foreach (var f in _case.Fields)
-            _startStates.Add((f, f.EnteredBy is null ? (f.Required ? "required" : "editable") : "hidden"));
+            _startStates.Add((f, f.EnteredBy is null ? (f.Worked ? "readonly" : f.Required ? "required" : "editable") : "hidden"));
         foreach (var s in _all.Where(x => x.Person))
             foreach (var f in (s.StepForm ?? _case).Fields)
             {
                 string state;
-                if (f.FilledBy.Contains(s)) state = f.Required ? "required" : "editable";
+                if (f.FilledBy.Contains(s)) state = f.Worked ? "readonly" : f.Required ? "required" : "editable";
                 else if (s.Hides.Contains(f)) state = "hidden";
                 else if (f.EnteredBy is null || f.FilledBy.Any(x => Precedes(x, s))) state = "readonly";
                 else state = "hidden";

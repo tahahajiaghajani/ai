@@ -47,6 +47,7 @@ internal static partial class ConditionReader
         var negative = words.Any(Lexicon.Negative.Contains) || words.Contains("عدم");
         // «مگر این‌که …»، «به‌جز آن‌هایی که …»: the other way round
         SaidCondition Known(PlanCondition x) => new(c.Negated ? Not(x) ?? x : x);
+        SaidCondition Turned(SaidCondition x) => c.Negated && Not(x.Condition) is { } other ? x with { Condition = other } : x;
         var numbers = Comparisons(text, c, labels, said);
         if (numbers.Count > 0)
         {
@@ -55,6 +56,8 @@ internal static partial class ConditionReader
             if (Choice(text, c, labels, said, negative) is { } kind && numbers.All(n => !ComposerText.Norm(kind.Field).Equals(ComposerText.Norm(n.Field), StringComparison.Ordinal))) parts.Insert(0, kind);
             else if (YesNo(text, c, labels, said, negative) is { } also && c.At.Any(i => text.Word(i) is "و" or "یا")) parts.Add(also);
             else if (Written(text, c, labels, said, numbers) is { } written) parts.Add(written);
+            // («بدون حقوق باشد یا مدت آن بیشتر از ده روز باشد»: the words of one side are none of the other's)
+            if (Halves(text, c, labels, said) is { } two) return Turned(two);
             if (parts.Count == 1) return Known(parts[0]);
             var either = c.At.Any(i => text.Word(i) == "یا" && i > 0 && !text.Tokens[i].InParens && !(i + 1 < text.Tokens.Count && text.Word(i + 1) is "بیشتر" or "بالاتر" or "کمتر" or "نه" or "خیر"));
             return Known(either ? new PlanCondition { Text = said, Any = parts } : new PlanCondition { Text = said, All = parts });
@@ -67,6 +70,7 @@ internal static partial class ConditionReader
             if (ComposerText.Words(fact1).Length == 3) fact1 += " شد";
             return new SaidCondition(new PlanCondition { Text = said, Field = fact1, Op = negative ^ c.Negated ? ConditionOps.IsFalse : ConditionOps.IsTrue }, Fact: fact1, Negative: negative);
         }
+        if (Halves(text, c, labels, said) is { } halves) return Turned(halves);
         if (Choice(text, c, labels, said, negative) is { } choice) return Known(choice);
         if (YesNo(text, c, labels, said, negative) is { } yes) return Known(yes);
         if (reading.Outsider(c)) { }
@@ -75,6 +79,53 @@ internal static partial class ConditionReader
         negative ^= c.Negated;
         var fact = Wanted(text, c) ?? Fact(text, c);
         return new SaidCondition(new PlanCondition { Text = said, Field = fact, Op = negative ? ConditionOps.IsFalse : ConditionOps.IsTrue }, Fact: fact, Negative: negative);
+    }
+
+    /// <summary>
+    /// «اگر نوع مرخصی بدون حقوق یا مدت آن بیشتر از ده روز باشد»، «اگر مبلغ بیشتر از ده میلیون و مشتری جدید باشد»: two things joined in one condition, each read by its
+    /// own words; null where one side says nothing by itself («رتبه A یا B باشد»، «بین ۵ و ۱۰»).
+    /// </summary>
+    private static SaidCondition? Halves(ProcessText text, Clause c, IReadOnlyList<SaidLabel> labels, string said)
+    {
+        // the verb at the end is of both sides
+        var verb = c.At.AsEnumerable().Reverse().TakeWhile(i => Lexicon.Finite.Contains(text.Word(i)) || Lexicon.Negative.Contains(text.Word(i)) || Lexicon.Continuous.Contains(text.Word(i))).Reverse().ToList();
+        for (var k = 1; k + 1 < c.At.Count - verb.Count; k++)
+        {
+            var w = text.Word(c.At[k]);
+            if (w is not ("یا" or "و") || text.Tokens[c.At[k]].InParens) continue;
+            var (left, right) = (c.At.Take(k).ToList(), c.At.Skip(k + 1).ToList());
+            if (!left.Any(i => verb.Contains(i)) && !Lexicon.Finite.Contains(text.Word(left[^1]))) left.AddRange(verb);
+            var (a, b) = (Alone(left), Alone(right));
+            if (a is null || b is null || a.Fact is not null && b.Fact is not null || Fields(a.Condition).Intersect(Fields(b.Condition)).Any()) continue;
+            var parts = new List<PlanCondition> { a.Condition, b.Condition };
+            // («خریدهای فوری و خریدهای بالای ۱۰ میلیون را …»: these and those, each of them)
+            string? Things(List<int> at, int j) => text.Word(at[j]) is var things && j + 1 < at.Count && text.Word(at[j + 1]) is "ها" or "های" or "هایی" ? things : new[] { "های", "ها" }.FirstOrDefault(e => things.Length > e.Length + 1 && things.EndsWith(e, StringComparison.Ordinal)) is { } end ? things[..^end.Length] : null;
+            var each = !c.IsCondition && Things(right, 0) is { } those && Enumerable.Range(0, left.Count).Any(j => Things(left, j) == those);
+            return new SaidCondition(w == "یا" || each ? new PlanCondition { Text = said, Any = parts } : new PlanCondition { Text = said, All = parts }, Fact: a.Fact ?? b.Fact, Negative: (a.Fact is null ? b : a).Negative);
+        }
+        return null;
+
+        static IEnumerable<string> Fields(PlanCondition x) => x.All.Concat(x.Any).SelectMany(Fields).Append(ComposerText.Norm(x.Field)).Where(f => f.Length > 0);
+
+        SaidCondition? Alone(List<int> at)
+        {
+            var half = c.With(at);
+            var negative = at.Any(i => Lexicon.Negative.Contains(text.Word(i)) || text.Word(i) == "عدم");
+            var numbers = Comparisons(text, half, labels, said);
+            if (numbers.Count > 0) return numbers.All(n => n.Field is { Length: > 0 }) ? new(numbers.Count == 1 ? numbers[0] : new PlanCondition { Text = said, All = numbers }) : null;
+            if ((Choice(text, half, labels, said, negative) ?? YesNo(text, half, labels, said, negative)) is { } known) return new(known);
+            // (something is said of something: «مشتری جدید»، «موضوع محرمانه»)
+            var telling = at.Where(i => !Noise.Contains(text.Word(i)) && !Lexicon.Finite.Contains(text.Word(i)) && !Lexicon.Negative.Contains(text.Word(i))).ToList();
+            if (telling.Count is < 2 or > 5 || telling.Any(i => text.Tokens[i].Number)) return null;
+            var last = text.Word(telling[^1]);
+            var marked = Lexicon.Marked.Contains(last) || Lexicon.Flaws.Contains(last) || Lexicon.Fine.Contains(last) || Lexicon.Soundness.Contains(last);
+            // («موضوع قرارداد خارجی»: what an information is to say)
+            if (!marked && labels.LastOrDefault(l => l.Options.Count == 0 && !l.YesNo && text.Find(l.Label).Any(p => p.From == telling[0] && p.To >= telling[0] && telling.IndexOf(p.To) is >= 0 and var end && end < telling.Count - 1)) is { } of)
+                return new(new PlanCondition { Text = said, Field = of.Label, Op = negative ? ConditionOps.Neq : ConditionOps.Eq, Value = text.Raw(telling.Skip(telling.IndexOf(text.Find(of.Label).First(p => p.From == telling[0]).To) + 1).ToList()) });
+            if (!marked && !Lexicon.State(last) && !(last.Length > 4 && last.EndsWith('ی'))) return null;
+            var fact = Fact(text, half);
+            return new(new PlanCondition { Text = said, Field = fact, Op = negative ? ConditionOps.IsFalse : ConditionOps.IsTrue }, Fact: fact, Negative: negative);
+        }
     }
 
     // ------------------------------------------------------------------ numbers
@@ -245,6 +296,8 @@ internal static partial class ConditionReader
         if (!money) return null;
         // «تا پنجاه میلیون تومان را مدیر مالی …» without a word about which amount: the last one entered
         var amounts = labels.Where(l => LabelTypes.Of(l.Label) == "currency").ToList();
+        // («مبلغ سپرده = مبلغ ضمانت‌نامه × درصد سپرده»: a share of what is asked for, not that itself)
+        if (amounts.Where(l => l.Formula is null || WorkedOut.Total(l.Label)).ToList() is { Count: > 0 } asked0) amounts = asked0;
         // («مبلغ وام» rather than «مانده بدهی»: the amount that is asked for)
         if (amounts.Count > 1 && amounts.Where(l => ComposerText.Words(l.Label)[0] == "مبلغ").ToList() is [var asked] && before.All(i => Noise.Contains(text.Word(i)) || Lexicon.Finite.Contains(text.Word(i)))) return asked.Label;
         return amounts.Count == 1 || before.All(i => Noise.Contains(text.Word(i)) || Lexicon.Finite.Contains(text.Word(i))) ? amounts.LastOrDefault()?.Label : null;
@@ -352,12 +405,14 @@ internal static partial class ConditionReader
                 if (telling.Count == 0 || option.Any(w => w is "نشد" or "رد") != no && option.Any(w => w is "شد" or "نشد")) continue;
                 // «رد شد» alone is an approval's «no»; with the label's own words it is that label's choice
                 if (telling.All(w => Lexicon.Approve.Contains(w) || Lexicon.Refusal.Contains(w)) && !ComposerText.Words(l.Label).Select(Lexicon.Read).Any(w => !Lexicon.Filler.Contains(w) && !Lexicon.Data.Contains(w) && words.Any(x => ProcessText.SameWord(x, w)))) continue;
+                // («تمدید» and «عدم تمدید» are two choices, each by all its words)
+                if (option.Contains("عدم") != words.Contains("عدم") && l.Options.Any(x => ComposerText.Words(x).Select(Lexicon.Read).Contains("عدم"))) continue;
                 // the label's own words around it count too («نتیجهٔ احراز اصالت: احراز شد»)
                 var share = (double)telling.Count(w => words.Any(x => ProcessText.SameWord(x, w))) / telling.Count;
-                if (share < 0.6 || (telling.Count == 1 && option.Count == 1)) continue;
+                if (share < 0.6 || telling.Count == 1 && option.Count == 1 && !l.Options.Any(x => ComposerText.Words(x).Select(Lexicon.Read).Contains("عدم"))) continue;
                 if (best is null || share > best.Value.Share) best = (l, o, share);
             }
-        return best is { } b ? new PlanCondition { Text = said, Field = b.Label.Label, Op = c.At.Any(i => text.Word(i) == "عدم") ? ConditionOps.Neq : ConditionOps.Eq, Value = b.Option } : null;
+        return best is { } b ? new PlanCondition { Text = said, Field = b.Label.Label, Op = c.At.Any(i => text.Word(i) == "عدم") && !ComposerText.Words(b.Option).Select(Lexicon.Read).Contains("عدم") ? ConditionOps.Neq : ConditionOps.Eq, Value = b.Option } : null;
     }
 
     private static PlanCondition? YesNo(ProcessText text, Clause c, IReadOnlyList<SaidLabel> labels, string said, bool negative)
@@ -387,7 +442,7 @@ internal static partial class ConditionReader
         {
             var its = ComposerText.Words(l.Label).Select(Lexicon.Read).ToList();
             var own = c.At.Select(text.Word).Where(w => w.Length > 2 && !Noise.Contains(w) && !Lexicon.Filler.Contains(w) && !Lexicon.Finite.Contains(w) && !Lexicon.Continuous.Contains(w) && !Lexicon.Done.Contains(w) && !Lexicon.Negative.Contains(w)).ToList();
-            return own.Any(w => !its.Any(x => ProcessText.SameWord(x, w) || w[0] == 'ن' && w[1..] == x)) && its.Where(w => w.Length > 2 && !Noise.Contains(w) && !Lexicon.Filler.Contains(w) && !Lexicon.Finite.Contains(w) && !Lexicon.Done.Contains(w)).Any(x => !own.Any(w => ProcessText.SameWord(x, w)));
+            return own.Any(w => !its.Any(x => Alike(x, w) || w[0] == 'ن' && w[1..] == x)) && its.Where(w => w.Length > 2 && !Noise.Contains(w) && !Lexicon.Filler.Contains(w) && !Lexicon.Finite.Contains(w) && !Lexicon.Done.Contains(w)).Any(x => !own.Any(w => Alike(x, w)));
         }
         var best = asked.Select((l, i) => (l, i, s: Share(text, l.Label, c))).Where(x => x.s >= 0.6 && (x.s >= 0.99 || !Another(x.l))).OrderByDescending(x => x.s).ThenByDescending(x => x.i).FirstOrDefault();
         // «نرسیده» for «رسیده است»: the question's own word, said no to
@@ -411,8 +466,11 @@ internal static partial class ConditionReader
     private static double Share(ProcessText text, string label, Clause c)
     {
         var telling = ComposerText.Words(label).Select(Lexicon.Read).Where(w => !Lexicon.Filler.Contains(w) && !Lexicon.Finite.Contains(w) && !Lexicon.Done.Contains(w) && w is not ("انجام" or "کار")).Distinct().ToList();
-        return telling.Count == 0 ? 0 : (double)telling.Count(w => c.At.Any(i => ProcessText.SameWord(text.Word(i), w))) / telling.Count;
+        return telling.Count == 0 ? 0 : (double)telling.Count(w => c.At.Any(i => Alike(text.Word(i), w))) / telling.Count;
     }
+
+    /// <summary>One word, or one state as a noun and as a quality («در صورت امکان تعمیر» asks what «تعمیر ممکن است» answered).</summary>
+    private static bool Alike(string a, string b) => ProcessText.SameWord(a, b) || Lexicon.SameState(a, b);
 
     private static IEnumerable<List<int>> Runs(List<int> at)
     {
@@ -440,7 +498,7 @@ internal static partial class ConditionReader
     /// <summary>What the condition says, as a yes/no someone enters: «اگر چک تسویه نشده بود» → «چک تسویه شده».</summary>
     private static string Fact(ProcessText text, Clause c)
     {
-        var at = c.At.SkipWhile(i => text.Word(i) is "اگر" or "چنانچه" or "ولی" or "اما" or "و" or "فقط" or "تنها" or "که" or "صورتی" or "صورت" or "هرگاه" or "مگر" or "اینکه" or "این" or "هنوز" or "وقتی" || (text.Word(i) == "در" && text.Word(i + 1) is "صورت" or "صورتی")).ToList();
+        var at = c.At.SkipWhile(i => text.Word(i) is "اگر" or "چنانچه" or "ولی" or "اما" or "و" or "یا" or "فقط" or "تنها" or "که" or "صورتی" or "صورت" or "هرگاه" or "مگر" or "اینکه" or "این" or "هنوز" or "وقتی" || (text.Word(i) == "در" && text.Word(i + 1) is "صورت" or "صورتی")).ToList();
         var last = text.Word(at.Count > 0 ? at[^1] : -1);
         // «وام هنوز تسویه نشده بود» asks «وام تسویه شده است»
         while (at.Count > 2 && at.FindIndex(1, i => text.Word(i) is "هنوز" or "همچنان") is > 0 and var still && still < at.Count - 1) at = [.. at.Take(still), .. at.Skip(still + 1)];

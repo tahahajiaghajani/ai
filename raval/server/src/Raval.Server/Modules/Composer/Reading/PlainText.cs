@@ -40,6 +40,9 @@ internal static partial class PlainText
     [GeneratedRegex(@"(?:می[\s\u200c]?(?:ره|رسه|رود|رسد|دن|دهند|دیم|دهیم)\s+)دست\s+(?<n>[^،,.؛\n]{3,50}?)\s*(?:\s+که|[،,])\s+(?:(?:اون|آن|او|ایشون|ایشان)\s+(?:هم\s+)?)?(?=\p{L})")] private static partial Regex InHandsOf();
     [GeneratedRegex(@"(?<!\p{L})دست\s+(?<n>(?:\p{L}+\s+){0,3}\p{L}+ی)ه\s+که\s+")] private static partial Regex IsInHandsOf();
 
+    /// <summary>«رئیس شعبه مورد نظر»: the branch asked for.</summary>
+    [GeneratedRegex(@"(?<h>(?<!\p{L})(?:رئیس|رییس|مدیر|معاون|سرپرست|مسئول)\s+(?:شعبه|شعبهٔ|واحد|اداره|بخش))\s+مورد\s+نظر(?!\p{L})")] private static partial Regex Wanted();
+
     [GeneratedRegex(@"(?<q>[^.!؟?\n]*[؟?])|(?<s>[^.!؟?\n]+[.!]?)|\n")] private static partial Regex Said();
     [GeneratedRegex(@"^(?:نه|خیر|نخیر)(?!\p{L})\s*[،,؛]?\s*(?<r>.*)$", RegexOptions.Singleline)] private static partial Regex No();
     [GeneratedRegex(@"^(?:بله|بلی|آره|اره)(?!\p{L})\s*[،,؛]?\s*(?<r>.*)$", RegexOptions.Singleline)] private static partial Regex Yes();
@@ -53,6 +56,41 @@ internal static partial class PlainText
 
     /// <summary>«و و و و …»: a word that is only repeated says no more than once, and the rules go over what opens a sentence word by word.</summary>
     [GeneratedRegex(@"(?<!\p{L})(?<w>(?!(?:هزار|میلیون|میلیارد)(?!\p{L}))\p{L}+)(?:[\s\u200c]+\k<w>(?!\p{L})){3,}")] private static partial Regex OnlyRepeated();
+
+    /// <summary>«مرحله اول مدیر مستقیم تأیید کند. در مرحله دوم، …»: where a stage opens in running text.</summary>
+    [GeneratedRegex(@"(?<=^|[.\n؛;،,:!]\s{0,3}|(?<!\p{L})(?:کند|کنند|بکند|کنه|کنن|دهد|دهند|بدهد|بدهند|بده|بدن|شود|شوند|بشود|بشه|گردد|است|باشد|باشه|نویسد|بنویسد|بزند|زند|میکنه|میشه|میده)\s{1,2}(?=و\s))(?<lead>(?:و\s+|سپس\s+|بعد\s+|بعدش\s+|حالا\s+)?(?:(?:در|برای|طی|توی)\s+)?)(?<w>مرحله[\u200c\s]?ی|مرحله[ٔ]?|گام|فاز|قدم)\s+(?<n>اول|نخست|دوم|سوم|چهارم|پنجم|ششم|هفتم|هشتم|نهم|دهم|[0-9۰-۹]{1,2}|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده)(?:\s+هم)?(?<mark>\s*[:،,–—-]\s*|\s+(?=[\p{L}(])(?!که(?!\p{L})|و(?!\p{L})|یا(?!\p{L})|تا(?!\p{L})))")] private static partial Regex Stage();
+
+    private static readonly string[][] Counted = [["اول", "نخست", "یک"], ["دوم", "دو"], ["سوم", "سه"], ["چهارم", "چهار"], ["پنجم", "پنج"], ["ششم", "شش"], ["هفتم", "هفت"], ["هشتم", "هشت"], ["نهم", "نه"], ["دهم", "ده"]];
+
+    /// <summary>Stages counted from the first in running text, a line for each («مرحله اول: …»); one that is not of such a count stays in its sentence.</summary>
+    private static string Staged(string text)
+    {
+        var at = new List<Match>();
+        foreach (Match m in Stage().Matches(text))
+        {
+            var said = PersianText.ToLatinDigits(m.Groups["n"].Value);
+            var n = int.TryParse(said, out var number) ? number : Array.FindIndex(Counted, c => c.Contains(said)) + 1;
+            if (n == at.Count + 1) at.Add(m);
+        }
+        if (at.Count < 2) return text;
+        var made = new StringBuilder();
+        var from = 0;
+        foreach (var m in at)
+        {
+            var before = text[from..m.Index].TrimEnd(' ', '\u200c', '،', ',', '؛', ';');
+            made.Append(before);
+            if (made.Length > 0 && made[^1] != '\n') made.Append('\n');
+            made.Append("مرحله ").Append(m.Groups["n"].Value).Append(text[m.Index + m.Length] == '(' ? " " : ": ");
+            from = m.Index + m.Length;
+        }
+        // «مرحله ۱ (کارمند): فیلدهای مرحله: گیرنده گواهی، …»: what the stage has, a line of its own
+        return OfStage().Replace(made.Append(text[from..]).ToString(), "\n${k}: ");
+    }
+
+    [GeneratedRegex(@"(?<=[:.،]|\p{L})[ \t]+(?<k>فیلدها|مهلت|مسئول|شرط|در صورت رد)(?:ی)?(?:\s*(?:\u200c)?های)?(?:\s+(?:این\s+)?مرحله)?\s*:\s*")] private static partial Regex OfStage();
+
+    /// <summary>«سازوکار پیشنهادات کارکنان به این صورت است که هر کارمند …»: what it is, then how it goes.</summary>
+    [GeneratedRegex(@"^\s*(?<t>[^.:\n؛،]{3,90}?)\s+(?:(?:به|بدین)\s+(?:این\s+|اون\s+)?(?:صورت|شکل|ترتیب|نحو|شرح|گونه)|این[\s\u200c]?(?:طور|گونه|جور)(?:ی)?)\s+(?:(?:است|هست|باشد|باشه|می[\s\u200c]?باشد)(?:\s+که|\s*[:،])|که)\s+(?=\p{L})")] private static partial Regex SaidThus();
 
     /// <summary>A list numbered from one inside a line, a line for each.</summary>
     private static string Listed(string text)
@@ -95,8 +133,14 @@ internal static partial class PlainText
                 case >= '\uFB50' and <= '\uFDFB' or >= '\uFE70' and <= '\uFEFC': sb.Append(Letters(ch.ToString().Normalize(NormalizationForm.FormKC))); break;
                 default: sb.Append(ch); break;
             }
-        return Joined().Replace(sb.ToString(), "${m}\u200c");
+        return Too().Replace(Joined().Replace(sb.ToString(), "${m}\u200c"), "${w}ش هم");
     }
+
+    /// <summary>«بعدشم»، «آخرشم»، «خودشم» of speech: «بعدش هم».</summary>
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<w>بعد|آخر|اخر|اول|خود)شم(?![\p{L}\u200c])")] private static partial Regex Too();
+
+    /// <summary>«سازوکار …»، «نحوهٔ …»: how it goes, no part of its name.</summary>
+    [GeneratedRegex(@"^(?:سازوکار|ساز\s*و\s*کار|روند|نحوه[ٔ]?|نحوه[\u200c\s]?ی|شیوه[ٔ]?|روش|ترتیب|مراحل)\s+(?:انجام\s+|کار\s+)?")] private static partial Regex OfHow();
 
     [GeneratedRegex(@"^\s*(?:(?:برای|جهت|به[\s\u200c]منظور)\s+(?=\p{L}))?(?:(?:فرایند|فرآیند|پروسه|روال|گردش[\s\u200c]*کار)\s+(?!های))?")] private static partial Regex Flow();
 
@@ -108,6 +152,11 @@ internal static partial class PlainText
     /// </summary>
     public static string? Titled(string text, IReadOnlyList<(string Kind, string Name)> names)
     {
+        if (SaidThus().Match(text) is { Success: true } thus && ComposerText.Words(thus.Groups["t"].Value).Select(Lexicon.Read).ToList() is { Count: >= 1 and <= 9 } what && !what.Any(w => Lexicon.Finite.Contains(w) && !Lexicon.NounVerbs.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || w is "را" or "اگر"))
+        {
+            var called = Flow().Replace(OfHow().Replace(thus.Groups["t"].Value.Trim(), "", 1), "", 1).Trim();
+            return $"نام فرایند: {(called.Length < 3 ? thus.Groups["t"].Value.Trim() : called)}\n{text[(thus.Index + thus.Length)..]}";
+        }
         var colon = text.IndexOf(':', StringComparison.Ordinal);
         if (colon is < 5 or > 90 || colon + 1 >= text.Length || text.AsSpan(0, colon).Trim().IndexOfAny("\n.؛;،,؟?!()«»") >= 0) return null;
         var line = text.IndexOf('\n', colon) is >= 0 and var ends ? ends : text.Length;
@@ -135,18 +184,23 @@ internal static partial class PlainText
         if (after > first && after < read.Tokens.Count && read.Word(after - 1) is "پایان" or "ابتدای" or "اخر" or "شروع" or "اغاز") after = Enumerable.Range(after, Math.Min(6, read.Tokens.Count - after)).FirstOrDefault(i => i > after && read.Tokens[i].Comma, after);
         // («هر کاربر …»)
         if (after + 1 < read.Tokens.Count && read.Word(after) is "هر" or "یک") after++;
-        if (after >= read.Tokens.Count || read.Starts(after, Lexicon.Applicants) == 0 && !(read.Joined(after + 1) && Lexicon.Makes.Contains(read.Word(after + 1))) && who.NameAt(new Clause { At = [.. Enumerable.Range(after, Math.Min(read.Tokens.Count, after + 12) - after)] }, 0) is null) return null;
+        if (after >= read.Tokens.Count || read.Starts(after, Lexicon.Applicants) == 0 && !(read.Joined(after + 1) && Lexicon.Makes.Contains(read.Word(after + 1)))
+            // («درخواست ضمانت‌نامه: شرکت نام ذی‌نفع، …»)
+            && !(read.Word(after) == "شرکت" && Lexicon.Data.Contains(read.Word(after + 1)) && !read.Tokens[after + 1].Comma) && who.NameAt(new Clause { At = [.. Enumerable.Range(after, Math.Min(read.Tokens.Count, after + 12) - after)] }, 0) is null) return null;
         var name = Flow().Replace(title, "", 1).Trim();
         return $"نام فرایند: {(name.Length < 3 ? title : name)}\n{text[(colon + 1)..].TrimStart()}";
     }
 
     /// <summary>«(بله یا خیر)» and «تحویل به موقع» written the way the labels are read.</summary>
-    public static string YesNo(string text) => OnTime().Replace(YesOrNo().Replace(text, "(بله/خیر)"), "به\u200c${w}");
+    public static string YesNo(string text) => AskedAfter().Replace(OnTime().Replace(YesOrNo().Replace(text, "(بله/خیر)"), "به\u200c${w}"), " (بله/خیر) ${ra}");
+
+    /// <summary>«رضایت مشتری را (بله/خیر) ثبت می‌کند»: the bracket is of what stands before «را».</summary>
+    [GeneratedRegex(@"\s+(?<ra>را|رو)\s+\(بله/خیر\)(?=\s)")] private static partial Regex AskedAfter();
 
     /// <summary>The plain text, and whether something was understood that is to be looked at; null when nothing was to be made plain.</summary>
     public static (string Text, bool Guessed)? Rewrite(string text)
     {
-        var plain = Listed(OnlyRepeated().Replace(text, "${w}"));
+        var plain = FieldRule.Beside(Staged(Listed(OnlyRepeated().Replace(text, "${w}"))));
         var guessed = false;
         var back = Withdraw(Longer().Replace(plain, m => m.Groups["b"].Value + m.Groups["mid"].Value));
         if (back != plain) { plain = back; guessed = true; }
@@ -175,6 +229,7 @@ internal static partial class PlainText
             var ways = m.Groups["o"].Value.Split(['،', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).SelectMany(p => p.Split(" یا ", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)).ToList();
             return ways.Count is < 2 or > 9 || ways.Any(w => ComposerText.Words(w) is not { Length: >= 1 and <= 4 } said || said.Any(x => Lexicon.Finite.Contains(x) || Lexicon.Continuous.Contains(x) || x is "را" or "که" or "به" or "از")) ? m.Value : $"{m.Groups["l"].Value} ({string.Join("، ", ways)})";
         });
+        plain = Wanted().Replace(plain, "${h} موردنظر");
         plain = SaidNo().Replace(plain, "رد کرد");
         plain = AsTheyThink().Replace(plain, "");
         plain = Is().Replace(plain, "${u} باشد");

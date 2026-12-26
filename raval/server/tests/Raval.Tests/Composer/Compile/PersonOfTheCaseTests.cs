@@ -115,4 +115,71 @@ public class PersonOfTheCaseTests
         var to = Model(c).Nodes["Activity_s1"].Config["sla"]?["escalations"]?[0]?["to"] ?? Model(c).Nodes["Activity_s1"].Config["escalations"]?[0]?["to"];
         Assert.Equal(("unitManager", "variable", FieldOf(c, "واحد مربوطه").Key), (to!["rule"]!.GetValue<string>(), to["unitFrom"]!.GetValue<string>(), to["unitVariable"]!.GetValue<string>()));
     }
+
+    // ================================================================== the manager of whoever is chosen
+
+    /// <summary>«کارشناس منابع انسانی … برای کارمند … . مدیر مستقیم کارمند …», as the rules read it.</summary>
+    private static PlanActor Above(string of = "کارمند") => new() { Text = "مدیر مستقیم", Kind = ActorKinds.InitiatorManager, Of = of };
+
+    private static void IsAbove(JsonNode? rule, string key) => Assert.Equal(("personManager", key, true, key),
+        (rule!["rule"]!.GetValue<string>(), rule["variable"]!.GetValue<string>(), rule["skipSubject"]!.GetValue<bool>(), rule["subjectVariable"]!.GetValue<string>()));
+
+    [Fact]
+    public async Task The_manager_of_whoever_is_chosen_does_the_step_and_never_they_themselves()
+    {
+        var c = await Compile(Plan("انتقال", [Approval("s1", "تأیید مدیر مستقیم", Above()), Told("n", Above())], Employee(), Score));
+        Assert.DoesNotContain(c.Issues, i => i.Severity == ComposerIssue.Error);
+        Assert.Empty(c.Questions);
+        var key = FieldOf(c, "کارمند").Key;
+        IsAbove(Model(c).Nodes["Activity_s1"].Config["assignment"], key);
+        Assert.Contains("«کارمند»", Step(c, "s1").Actor);
+        // the message connector finds no managers itself: it reaches whoever did the step as that manager
+        Assert.Contains("Activity_s1", Model(c).Nodes["Activity_n"].Config["connector"]!["to"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task What_is_late_is_told_to_the_manager_of_whoever_is_chosen()
+    {
+        var late = Task("s1", "پاسخ", Role("کارمند"));
+        late.Due = "P3D";
+        late.Escalation = new PlanEscalation { Action = "notify", To = Above() };
+        var c = await Compile(Plan("رسیدگی", [late], Employee(), Score));
+        Clean(c);
+        IsAbove(Model(c).Nodes["Activity_s1"].Config["sla"]?["escalations"]?[0]?["to"] ?? Model(c).Nodes["Activity_s1"].Config["escalations"]?[0]?["to"], FieldOf(c, "کارمند").Key);
+    }
+
+    [Fact]
+    public async Task Where_nobody_is_chosen_before_the_step_it_is_the_manager_of_whoever_started_and_that_is_told()
+    {
+        var secret = Employee();
+        secret.Sensitive = true;
+        // a text, one chosen later, one kept secret, none
+        foreach (var field in new[] { Field("کارمند", "text", true, "start"), Employee("s2"), secret, Field("همکار", "user", true, "start") })
+        {
+            var c = await Compile(Plan("انتقال", [Approval("s1", "تأیید مدیر مستقیم", Above()), Task("s2", "ثبت", Person("احمدی"), field.Step == "s2" ? [field.Label] : [])], field, Score));
+            Assert.Equal("initiatorManager", Model(c).Nodes["Activity_s1"].Config["assignment"]!["rule"]!.GetValue<string>());
+            Assert.Contains(c.Issues, i => i.Severity == ComposerIssue.Warning && i.Ref == "s1" && i.Message.Contains("«کارمند»", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public async Task An_answer_about_who_it_is_comes_before_whose_manager_the_text_says()
+    {
+        var c = await Compile(Plan("انتقال", [Approval("s1", "تأیید مدیر مستقیم", Above())], Employee(), Score), answers: [Answer("actor:s1", "user:" + Ahmadi)]);
+        Assert.Equal("user", Model(c).Nodes["Activity_s1"].Config["assignment"]!["rule"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task The_manager_of_the_unit_the_form_gives_somebody_new()
+    {
+        // «مشخصات همکار جدید … نام، واحد و سمت. مدیر واحد …»: they have no account yet, their unit is entered
+        var head = new PlanActor { Text = "مدیر واحد", Kind = ActorKinds.UnitManager, Of = "واحد" };
+        var c = await Compile(Plan("استخدام", [Task("s1", "خوشامد", head)], Score, Field("واحد", "orgUnit", true, "start")));
+        Clean(c);
+        var rule = Model(c).Nodes["Activity_s1"].Config["assignment"]!;
+        Assert.Equal(("unitManager", "variable", FieldOf(c, "واحد").Key), (rule["rule"]!.GetValue<string>(), rule["unitFrom"]!.GetValue<string>(), rule["unitVariable"]!.GetValue<string>()));
+        // «مدیر واحد» alone is of the unit of whoever started, whatever the form holds
+        var own = await Compile(Plan("خرید", [Task("s1", "بررسی", new PlanActor { Text = "مدیر واحد", Kind = ActorKinds.UnitManager })], Score, Field("واحد", "orgUnit", true, "start")));
+        Assert.NotEqual("variable", Model(own).Nodes["Activity_s1"].Config["assignment"]?["unitFrom"]?.GetValue<string>());
+    }
 }

@@ -96,19 +96,40 @@ internal static class ReadingForms
         var words = ComposerText.Words(l.Label);
         // «رسانه‌های هدف (سایت، خبرگزاری، …)»: more than one of them
         var many = l.Options.Count >= 2 && (words.Length > 1 && words[1] is "ها" or "های" || words.Length > 0 && (words[0].EndsWith("های", StringComparison.Ordinal) || words[0].EndsWith("ها", StringComparison.Ordinal)));
-        var type = l.Person ? "user" : l.YesNo ? "checkbox" : l.List is not null ? "lookup" : l.Paper ? (Several(words) ? "files" : "file") : LabelTypes.Settle(l.Label, many ? "multiselect" : null, l.Options.Count);
+        var type = l.Person ? "user" : l.YesNo ? l.Kind is "switch" ? "switch" : "checkbox" : l.List is not null ? "lookup" : l.Kind is { } said && Told(said, l) is { } entered ? entered
+            : l.Paper ? (Several(words) ? "files" : "file") : LabelTypes.Settle(l.Label, many ? "multiselect" : null, l.Options.Count);
         // «میزان اضافه‌کار (به ساعت)»، «سهم از درآمد به درصد»، «مدت قرارداد به ماه»: what it is counted in
-        var unit = type is "checkbox" or "lookup" or "select" or "multiselect" ? null : l.Unit;
+        var unit = type is "checkbox" or "switch" or "lookup" or "select" or "radio" or "multiselect" ? null : l.Unit;
         if (unit is not null) type = ComposerText.Norm(unit) switch { "درصد" => "percent", "ریال" or "تومان" => "currency", _ => "number" };
         // («کیفیت (۱ تا ۵)»: a number, whatever it is called)
         if (l.Min is not null || l.Max is not null) type = type is "currency" or "percent" or "number" or "decimal" or "rating" ? type : "number";
+        // («کد پرسنلی (۶ رقمی)»: its digits are counted, not its amount)
+        var letters = l.Least is not null || l.Most is not null;
+        if (letters && LabelTypes.Counted(type)) type = "text";
         return new PlanField
         {
             Label = l.Label, Type = type, Min = l.Min, Max = l.Max, Options = [.. l.Options], Lookup = l.List, Step = step, Help = unit is null or "عدد" || type is "percent" or "currency" ? null : "به " + unit,
+            MinLength = LabelTypes.Sure(type) ? null : l.Least, MaxLength = LabelTypes.Sure(type) ? null : l.Most, Default = l.Given, Formula = l.Formula, Check = l.Check,
             // a yes/no left empty says «no»; papers are asked for when the text names them, not when it only leaves room for them; and nobody
-            // must have a remark
-            Required = !l.Optional && type is not ("checkbox" or "switch") && !(type is "file" or "files" && words.Any(w => w is "پیوست" or "ضمیمه" or "مستندات"))
-                && words is not (["توضیحات"] or ["توضیح"] or ["ملاحظات"] or ["یادداشت"] or [_, "تکمیلی"] or ["سایر", "توضیحات"]),
+            // must have a remark — unless the text says so
+            Required = l.Formula is null && type is not ("checkbox" or "switch") && (l.Must || !l.Optional && !(type is "file" or "files" && words.Any(w => w is "پیوست" or "ضمیمه" or "مستندات"))
+                && words is not (["توضیحات"] or ["توضیح"] or ["ملاحظات"] or ["یادداشت"] or [_, "تکمیلی"] or ["سایر", "توضیحات"])),
+        };
+    }
+
+    /// <summary>The type the text gives a field, held to what its name leaves no doubt of: «برآورد قیمت (عدد)» is money, «کد ملی (عدد)» a national code,
+    /// «توضیحات (متن)» a long text; null when it says none that can be («کشویی» without its choices).</summary>
+    private static string? Told(string kind, SaidLabel l)
+    {
+        var own = LabelTypes.Settle(l.Label, null, l.Options.Count >= 2 ? l.Options.Count : 0);
+        return kind switch
+        {
+            "select" or "radio" or "multiselect" => l.Options.Count >= 2 ? kind : null,
+            "number" => LabelTypes.Counted(own) || LabelTypes.Sure(own) && own is not ("date" or "datetime") ? own : "number",
+            "text" => own is "textarea" || LabelTypes.Sure(own) && own is not ("date" or "datetime") ? own : "text",
+            "date" => own == "datetime" ? own : "date",
+            "file" => own is "files" or "image" ? own : "file",
+            _ => kind,
         };
     }
 

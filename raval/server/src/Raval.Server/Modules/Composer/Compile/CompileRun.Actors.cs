@@ -60,7 +60,7 @@ internal sealed partial class CompileRun
             AskWho(s);
             return;
         }
-        if ((await InUnitOfField(s, actor!) ?? OfField(s, actor!)) is { } placed)
+        if ((await InUnitOfField(s, actor!) ?? OfField(s, actor!) ?? ManagerOfField(s, actor!)) is { } placed)
         {
             (s.Assignment, s.ActorDisplay, s.ActorResolved) = (placed.Rule, placed.Display, true);
             return;
@@ -124,9 +124,9 @@ internal sealed partial class CompileRun
 
     /// <summary>Asks the directory about one of several, telling nothing of it yet.</summary>
     private Task<ActorResolution> Find(PlanActor one, string questionStep, StepInfo s, string? answer = null) =>
-        directory.Resolve(who, one, new ResolveContext { StepId = questionStep, Answer = answer, Earlier = [.. s.Before.Select(b => b.Ref())], Catalog = catalog }, ct);
+        ManagerOfField(s, one, questionStep) is { } manager ? Task.FromResult(new ActorResolution { Rule = manager.Rule, Display = manager.Display }) : directory.Resolve(who, one, new ResolveContext { StepId = questionStep, Answer = answer, Earlier = [.. s.Before.Select(b => b.Ref())], Catalog = catalog }, ct);
 
-    private static PlanActor Alone(PlanActor a) => new() { Text = a.Text, Kind = a.Kind, Name = a.Name, Unit = a.Unit, Levels = a.Levels, Pick = a.Pick, Step = a.Step, After = a.After };
+    private static PlanActor Alone(PlanActor a) => new() { Text = a.Text, Kind = a.Kind, Name = a.Name, Unit = a.Unit, Levels = a.Levels, Of = a.Of, Pick = a.Pick, Step = a.Step, After = a.After };
 
     /// <summary>Whoever a rule names, as an answer to «who does it».</summary>
     private QuestionOption? OptionOf(ActorResolution of)
@@ -183,8 +183,9 @@ internal sealed partial class CompileRun
         var kind = (actor.Kind ?? "").Trim();
         var manager = string.Equals(kind, ActorKinds.UnitManager, StringComparison.OrdinalIgnoreCase);
         if (!manager && !string.Equals(kind, ActorKinds.Role, StringComparison.OrdinalIgnoreCase)) return null;
-        var words = Concerned(!string.IsNullOrWhiteSpace(actor.Unit) ? actor.Unit : manager ? actor.Name : null);
-        if (words.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length < 2) return null;
+        var words = Concerned(!string.IsNullOrWhiteSpace(actor.Unit) ? actor.Unit : manager ? actor.Name ?? actor.Of : actor.Of);
+        // («واحد» alone names no field, unless the plan says that it does)
+        if (words.Length == 0 || actor.Of is null && !words.Contains(' ')) return null;
         var fields = _forms.SelectMany(f => f.Fields).Where(f => f.Type == "orgUnit" && !f.Sensitive
             && (f.EnteredBy is null || s.Before.Contains(f.EnteredBy)) && (Concerned(f.Label) == words || f.Aliases.Any(a => Concerned(a) == words))).ToList();
         if (fields is not [var field]) return null;
@@ -204,7 +205,7 @@ internal sealed partial class CompileRun
     private static string Concerned(string? words)
     {
         var said = ComposerText.Norm(words);
-        foreach (var end in new[] { " مربوط", " ذیربط", " ذی ربط", " مذکور", " منتخب", " انتخابی", " انتخاب شده", " مورد نظر" })
+        foreach (var end in new[] { " مربوط", " ذیربط", " ذی ربط", " مذکور", " منتخب", " انتخابی", " انتخاب شده", " مورد نظر", " موردنظر" })
             if (said.EndsWith(end, StringComparison.Ordinal)) return said[..^end.Length] + " مربوطه";
         return said;
     }
@@ -229,6 +230,21 @@ internal sealed partial class CompileRun
 
         // («نام جانشین» picks «جانشین»)
         static string Person(string? words) => ComposerText.Norm(words) is var w && new[] { "نام و نام خانوادگی ", "نام خانوادگی ", "نام " }.FirstOrDefault(x => w.StartsWith(x, StringComparison.Ordinal)) is { } called ? w[called.Length..] : w;
+    }
+
+    /// <summary>
+    /// «مدیر مستقیم کارمند» of a case somebody else starts for them: the manager of whoever the case's field chooses (<see cref="PlanActor.Of"/>), never
+    /// that person themselves nor whoever started. Null when whoever started is meant — or, told, when no field before the step chooses them.
+    /// </summary>
+    private (JsonObject Rule, string Display)? ManagerOfField(StepInfo s, PlanActor actor, string? question = null)
+    {
+        if (_answers.ContainsKey("actor:" + (question ?? s.Id)) || actor.Of is not { Length: > 0 } of || !string.Equals((actor.Kind ?? "").Trim(), ActorKinds.InitiatorManager, StringComparison.OrdinalIgnoreCase)) return null;
+        var name = ComposerText.Norm(of);
+        if (_forms.SelectMany(f => f.Fields).Where(f => f.Type == "user" && !f.Sensitive && (f.EnteredBy is null || s.Before.Contains(f.EnteredBy))
+                && (ComposerText.Norm(f.Label) == name || f.Aliases.Any(a => ComposerText.Norm(a) == name))).ToList() is [var field])
+            return (new JsonObject { ["rule"] = "personManager", ["variable"] = field.Key, ["skipSubject"] = true, ["subjectVariable"] = field.Key }, $"مدیر مستقیم شخصی که در «{field.Label}» انتخاب شده");
+        Warning($"«{s.Name}» با مدیر مستقیم «{PersianText.Clean(of)}» است، ولی هیچ فرمی پیش از آن این شخص را انتخاب نمی‌کند؛ مدیر مستقیم آغازکننده گذاشته شد.", s.Id);
+        return null;
     }
 
     /// <summary>A sameAs rule must name a person step done before this one on every path: the engine takes whoever did it.</summary>
@@ -332,7 +348,7 @@ internal sealed partial class CompileRun
             }
             if (names.Count > 0) { s.ActorDisplay = string.Join(" و ", names); s.ActorResolved = !asked; s.ActorReported = asked; return; }
         }
-        if (OfField(s, actor) is { } chosen)
+        if ((OfField(s, actor) ?? ManagerOfField(s, actor)) is { } chosen)
         {
             (s.NotifyTo, s.ActorDisplay, s.ActorResolved) = (Recipients(chosen.Rule, s), chosen.Display, true);
             return;
@@ -498,7 +514,7 @@ internal sealed partial class CompileRun
                 continue;
             }
             // «اگر پاسخ نداد به مدیر آن واحد هشدار داده شود»: of the unit the case names
-            if (!IsSystemActor(e.To) && e.To!.Or is not { Count: > 0 } && (await InUnitOfField(s, e.To, s.Id + ".escalation") ?? OfField(s, e.To, s.Id + ".escalation")) is { } ofCase) level["to"] = ofCase.Rule;
+            if (!IsSystemActor(e.To) && e.To!.Or is not { Count: > 0 } && (await InUnitOfField(s, e.To, s.Id + ".escalation") ?? OfField(s, e.To, s.Id + ".escalation") ?? ManagerOfField(s, e.To, s.Id + ".escalation")) is { } ofCase) level["to"] = ofCase.Rule;
             else if (!IsSystemActor(e.To))
             {
                 var resolution = e.To!.Or is { Count: > 0 } ? await OneOf(e.To, s.Id + ".escalation", s, $"شرح می‌گوید اگر «{s.Name}» دیر شد به «{{0}}» سپرده شود. ", "کار را بگیرد") : await Resolve(e.To, s.Id + ".escalation", s);

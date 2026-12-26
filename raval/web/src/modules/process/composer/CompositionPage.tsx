@@ -297,7 +297,13 @@ function FormCards({ forms }: { forms: ComposedForm[] }) {
           <Table
             size="small" rowKey="key" dataSource={f.fields} pagination={false}
             columns={[
-              { title: "عنوان", dataIndex: "label" },
+              {
+                title: "عنوان", dataIndex: "label",
+                render: (_, x) => {
+                  const said = [...(x.options.length > 0 ? [`گزینه‌ها: ${x.options.join("، ")}`] : []), ...(x.settings ?? [])];
+                  return <>{x.label}{said.length > 0 && <div className="muted" style={{ fontSize: 12 }}>{said.join(" · ")}</div>}</>;
+                },
+              },
               { title: "نوع", dataIndex: "typeLabel", width: 130 },
               { title: "لازم", width: 70, render: (_, x) => (x.required ? "بله" : "") },
               { title: "حساس", width: 70, render: (_, x) => (x.sensitive ? <Tag color="red">حساس</Tag> : "") },

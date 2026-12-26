@@ -493,15 +493,21 @@ internal sealed partial class CompileRun
     /// <summary>An option's value by its label (or value); a label no option has is an error (unknown_option).</summary>
     private string? OptionValue(FieldInfo f, string text, string what, string reference)
     {
-        var n = ComposerText.Norm(text);
-        foreach (var (value, label) in f.Options)
-            if (ComposerText.Norm(label) == n || value == text) return value;
-        var words = f.Options.Where(o => ComposerText.ContainsWords(o.Label, text) || ComposerText.ContainsWords(text, o.Label)).ToList();
-        if (words.Count == 1) return words[0].Value;
+        if (Chosen(f, text) is { } value) return value;
         Error("unknown_option", f.Options.Count == 0
             ? $"{what}: «{f.Label}» گزینه‌ای ندارد که «{text}» یکی از آن‌ها باشد."
             : $"{what}: «{text}» از گزینه‌های «{f.Label}» نیست (گزینه‌ها: {CompileText.Quoted(f.Options.Select(o => o.Label))}).", reference);
         return null;
+    }
+
+    /// <summary>The value of the option a text means: its label or value, else the only one whose words it shares.</summary>
+    private static string? Chosen(FieldInfo f, string text)
+    {
+        var n = ComposerText.Norm(text);
+        foreach (var (value, label) in f.Options)
+            if (ComposerText.Norm(label) == n || value == text) return value;
+        var words = f.Options.Where(o => ComposerText.ContainsWords(o.Label, text) || ComposerText.ContainsWords(text, o.Label)).ToList();
+        return words.Count == 1 ? words[0].Value : null;
     }
 
     /// <summary>A day as date fields hold it (yyyy-MM-dd, Tehran's): from a Jalali date or an ISO date or time.</summary>

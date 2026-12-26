@@ -130,9 +130,14 @@ Commit runs in the person's own request.
 `ComposerReader.Read` turns the description and the later instructions into a `ReadPlan`. It has no AI and asks nobody.
 
 1. **The text is put in order**, each step leaving a text it does not concern as it is:
+   - `WorkedOut`: what is said to be worked out («مبلغ کل از ضرب تعداد در قیمت واحد به دست می‌آید»، «مبلغ کل (تعداد × قیمت واحد)»، «مالیات ۹ درصد مبلغ
+     است»، «تعداد روز خودکار حساب شود») is taken out of the text first — it is nobody's work — and becomes a formula over the labels when all of them
+     are read.
    - `PlainText`: letters written the same way; a title over the text becomes the process's name; what a writer takes back («نه ببخشید»), asks
-     themselves («چه کسی تأیید می‌کند؟ رئیس شعبه.») or explains («یعنی …»); a list numbered inside one line gets its lines; choices said in words
-     («ارز گواهی که یکی از یورو، دلار یا پوند است») stand in brackets.
+     themselves («چه کسی تأیید می‌کند؟ رئیس شعبه.») or explains («یعنی …»); a list numbered inside one line gets its lines, and so do stages counted
+     in one paragraph («در مرحله اول … در مرحله دوم …»); choices said in words («ارز گواهی که یکی از یورو، دلار یا پوند است») and what is said of
+     information after its name («توضیحات که اختیاری است»، «فوریت با گزینه‌های عادی و فوری»، «درصد پیشرفت را از ۰ تا ۱۰۰ ثبت می‌کند») stand in brackets
+     beside it.
    - `WriterText`: what a writer says of themselves («من رئیس شعبه هستم»، «خودم تأیید می‌کنم»، «مدیرم») is said of whoever they are — the role the text
      gives them, whoever starts when they do the first thing, else «من»: a person the directory knows by whose description it is, their name in no
      plan and no prompt. Texts in speech are `SpokenText`'s.
@@ -154,7 +159,24 @@ Commit runs in the person's own request.
    - How things are before anything is wanted («مشتری می‌خواهد کارتش عوض شود. متصدی …»، «گاهی پیش می‌آید که …») is in no step.
    - A person chosen in the start form or by a step («رئیس شعبه کارشناس مسئول را تعیین می‌کند») gets a field that picks a person (type `user`), and does the
      step meant for them; «رئیس شعبه مقصد» is of the unit the case names (§3.3).
-   - A limit in brackets («مبلغ (حداکثر ۵۰۰ میلیون ریال)»، «امتیاز (۱ تا ۵)») is the field's `Min`/`Max`, money in rials; a list there is its choices.
+   - What is said of information beside its name is its **settings** (`FieldRule`): how it is entered, whether it must be, from where to where (money in
+     rials), how long a text, its choices or its list, what it is counted in, what stands there at first — in brackets («تعداد (عدد، حداقل ۱)»)، after the
+     name, or in a sentence of its own that is no work of anybody («همهٔ فیلدها به جز توضیحات اجباری‌اند»، «مدت نباید بیشتر از ۱۲ باشد»). It may be held to other
+     information («تعداد تحویل‌شده نباید از تعداد درخواستی بیشتر باشد»، «تاریخ پایان نباید قبل از تاریخ شروع باشد»: `PlanField.Check`). «… را ثبت می‌کند، حداکثر تا
+     ۲ روز» is a deadline.
+   - What is **worked out** (`WorkedOut.Apply`) is read by nobody's hand: said to be, a total named beside its parts («هزینه بلیت، هزینه هتل و جمع کل»), or one
+     only a condition names («اگر مجموع امتیاز بالای ۷۰ باشد»). It stands where the last of its parts is entered (`PlanField.Formula`); a total whoever comes
+     later enters is theirs. Without a name for its parts it is guessed from its own («تعداد روز» of two dates, «مبلغ کل» of how many and the price of one,
+     a total or an average of what shares its words); what cannot be is told and entered. An amount somebody speaks of without a name is not such a share.
+     Days only a condition compares («اگر بیشتر از ده روز بود») are counted from the first and the last day where both are entered, and nobody is asked for
+     them (`WorkedOut.OfDates`).
+   - Two things joined in one condition are read each by its own words («اگر نوع مرخصی بدون حقوق باشد یا مدت آن بیشتر از ده روز باشد»: `ConditionReader.Halves`);
+     what one of them says that nobody enters («… یا موضوع محرمانه باشد») is asked.
+   - What whoever starts chooses («کارمند محصول را انتخاب می‌کند») is information of the form, unless it is written down by its name beside it.
+   - «هر کدام که بررسی کرد نتیجه را می‌نویسد» after two ways of a decision: it is written down in both.
+   - A form that is told by itself («فرم شروع این فیلدها را داشته باشد: …») is what whoever starts enters, or the step before it, or the stage it names.
+   - A case about another employee: «مدیر مستقیم کارمند» is the manager of whoever is chosen in the case, not of whoever started it (`PlanActor.Of`, §3.3);
+     «رئیس همان شعبه» heads the unit chosen there.
    - What something is decided by («با توجه به سابقه»، «طبق ضوابط»، «بر اساس امتیاز») is no information to enter.
    - Whoever completes or corrects something they entered («مشتری مدارک را کامل می‌کند») has it on that step's form again.
    - Words that only press («حتماً»، «شخصاً») are no words of the plan: they stand between what is done and who does it.
@@ -172,6 +194,11 @@ Commit runs in the person's own request.
    - A decision goes one way only. Conditions that can hold together («بیشتر از ۱۰ روز … هم»، «بیشتر از ۲۰ روز … هم») are steps
      with conditions of their own; `ConditionRanges` tells which. A model's decision asks the narrower limit first.
    - A refusal or a deadline said after a choice is of whichever case it was.
+   - A condition that refuses («اگر امتیاز کمتر از ۶ بود رد شود») is asked right after what it compares is entered, before others are asked to approve;
+     the person is told (`Sooner`).
+   - What only a condition after a decision asks («اگر رفع نشد …») is asked at the end of every way of it; asked in a step only some cases come to, it
+     holds only in those. A way that only sends the case to whoever does the step after the decision anyway has nothing of its own.
+   - «هر رئیس شعبه باید … اعلام کند» is one task that any of them does; that the text wants it of each is told.
    - A form the text names is the organisation's own form when the person may see it.
    - Somebody neither the directory nor the word lists know, who must do the work of a person («پزشک بانک باید … را تأیید کند»), is a step of their own
      and asked about — never the one before. Work nobody is named for is asked about too; whoever approves is not taken for whoever then does the work.
@@ -225,7 +252,16 @@ in another.
   - Otherwise it is built as `FormAi` builds fields: `FormAi.Suggest` for type and sensitivity, `FormAi.KeyFrom` for the
     key, keys unique within the composition, never `ExprRunner.Reserved`.
   - Options keep their order. An option's value is `FormAi`'s.
-  - `Min`/`Max` of the plan's field are the field's validation limits; an amount in tomans is kept in rials.
+  - The settings of the plan's field (they are the person's words, so also on a field taken from the organisation's): `Min`/`Max` and
+    `MinLength`/`MaxLength` are its validation limits (an amount in tomans is kept in rials; what has a check of its own, like «کد ملی», keeps to that);
+    `Default` is its `default` — an option by its label, a number, «بله» — or its `defaultExpr` («امروز» → `today()`, «خودش» → `currentUser()`).
+  - `Formula` («[تعداد] * [قیمت واحد]», labels in brackets with `+ - * /`; from one date to another «[تاریخ پایان] - [تاریخ شروع] + 1» counts days)
+    becomes the field's `calc`, read-only wherever it is shown: nobody enters it, it is known where the last of its parts is entered (§3.2) and
+    conditions read it like any number. A percentage counts as a hundredth, nothing is divided by nothing, a quotient is rounded, and what is worked out
+    from a sensitive number is sensitive. A formula that names what the form does not have, or itself, is a warning, and the field is entered.
+  - `Check` («<= [تعداد درخواستی]») becomes `validation.expr` with its Persian message. Of two dates that begin and end one thing («تاریخ شروع مرخصی»،
+    «تاریخ پایان مرخصی») the end may not be before the beginning, said or not.
+  - A model that writes the forms anew keeps the settings the text says (`PlanParser.KeepSettings`), over the labels it used.
 - **Lookups.** A `lookup` field is made only when the plan names a list (`Lookup`) that matches exactly one published
   list in the snapshot. Otherwise the field is a `select` with the plan's options, and the preview gets an info note.
 - **Required.** `required: true` at the form level only for fields the initiator enters at the start. Fields entered
@@ -241,7 +277,7 @@ in another.
 For each user task and for the start event:
 - the fields it enters (`Fills`, and fields whose `Step` is this step) are `editable`, or `required` when the field is
   required;
-- fields entered earlier are `readonly`;
+- fields entered earlier are `readonly`, and so is what a formula works out, from the step that enters the last of its parts on;
 - fields entered later are `hidden`;
 - `Hides` → `hidden`.
 
@@ -259,6 +295,8 @@ and, when it cannot decide, a question `actor:<stepId>`.
 | role «رئیس شعبه» | the role's holders sit in **several units** → `{rule: "initiatorRole", roleId, roleName}` (the nearest holder above the initiator); `Unit` names a kind → `{rule: "roleInUnit", unitFrom: "initiator", unitKind, roleId}`; `Unit` names a unit → `{rule: "roleInUnit", unitFrom: "fixed", unitId, unitName, roleId}`; holders in **one unit** only → `{rule: "candidates", principals: [{type: "role", id, unitId}]}`; no holder → the initiatorRole rule and a warning «کسی این سمت را ندارد» |
 | unit «واحد حقوقی» | `{rule: "candidates", principals: [{type: "org_unit", id, name}]}` |
 | unitManager | named unit → `{rule: "unitManager", unitFrom: "fixed", unitId, unitName}`; a kind → `{rule: "unitManager", unitFrom: "initiator", unitKind}`; else the initiator's unit |
+| initiatorManager with `Of` («مدیر مستقیم کارمند» of a case about somebody else) | `{rule: "personManager", variable: <field key>, skipSubject: true, subjectVariable: <field key>}`: the manager of whoever was chosen in the case, never that person |
+| role or unitManager with `Of` («رئیس همان شعبه») | as a unit that is the label of a unit field (below) |
 | initiator / initiatorManager / managerChain(levels 1–5) / previousManager | `initiator` / `initiatorManager` / `managerChain` + levels / `previousAssigneeManager` |
 | one of several (`or`: «رئیس شعبه یا معاون شعبه») | people, groups, units and roles of one unit → one `candidates` rule of all of them: whoever takes the task first. Rules the engine cannot join (`initiatorRole`, somebody's manager), or one of them nobody was found for → the first that was found, a warning, and the question `actor:<stepId>`. A notice goes to each of them |
 | the writer («من») | `{rule: "user"}` of the person whose composition it is, also when they may not see the directory |
@@ -295,7 +333,7 @@ and the layout is automatic.
 | approval | `userTask` with `approval: true`, then gateway «نتیجه؟»: `tasks.<node>.outcome == "approve"` goes on; reject follows `OnReject` |
 | notify | `serviceTask` with the engine's notification connector (`EngineRun.Services.cs`, `type: "notification"`); recipients the connector cannot express → the closest supported + a warning |
 | wait | timer intermediate event (ISO duration) |
-| decision | exclusive split with each branch's compiled condition (the `Otherwise` branch, or the last, is `default`), the branches, an exclusive merge |
+| decision | exclusive split with each branch's compiled condition, the branches, an exclusive merge. The `Otherwise` branch is `default`. Without one, the last is only when the conditions leave no case out (`ConditionRanges.Gaps`); else a case none of them holds for goes past the decision, and the person is told which («بین ۵۰ و ۱۰۰ میلیون») |
 | parallel | parallel split, the branches, parallel join |
 | operation | `record` → `serviceTask` `formRecord` into the named form (by key, fields mapped by key); `decision` → `businessRuleTask` with the named decision table's key; `inquiry` → a user task «انجام دستی: …» assigned to the step's actor + a warning (connections need a URL and a mapping the designer sets) |
 | end | an end event on its branch |
@@ -306,7 +344,7 @@ What a rejection does (`OnReject`):
 |---|---|
 | `end` (default) | an end event «رد شد» |
 | `initiator` | a rework task «اصلاح درخواست» for the initiator, with outcomes resubmit/withdraw, as `BpmnWriter.ApprovalChain` does |
-| `previous` | back to the previous step, or to the earlier step the plan names (`RejectTo`: «اگر مدیر مالی رد کرد به رئیس شعبه برگردد») when every path passes it and it is in no other parallel branch |
+| `previous` | back to the previous step, or to the earlier step the plan names (`RejectTo`: «اگر مدیر مالی رد کرد به رئیس شعبه برگردد») when every path passes it and it is in no other parallel branch. A step this case had no need of (`OnlyIf`, a way of a decision) is passed by: a gateway «برگشت به کدام مرحله؟» finds the one before it that the case came to, else whoever began corrects it |
 | `continue` | on to the next step |
 
 `OnlyIf` adds a gateway «نیاز به این مرحله؟». Yes goes to the step; the default skips it. `Outcomes` become the task's
@@ -386,6 +424,8 @@ Conditions are one level deep (`all`/`any` hold plain conditions).
         "options": ["…"], "help": "…", "step": "start|s2", "existing": "<known field label>", "lookup": "<list title>",
         "min": 0, "max": 0 } ] } ] } ] }
 ```
+A field may also carry `minLength`, `maxLength`, `default`, `formula` and `check` (§3.1): they are read when they are there, and shown to a model that
+revises or repairs the forms.
 
 ### 4.3 review
 ```json
@@ -545,12 +585,24 @@ alone): two thirds of the steps right (between 59 and 70 of a hundred), 14 texts
 wrong without one: a name cut short, a condition that reached too far or not far enough, work given to whoever was named before. This is why the preview shows the
 person's own words beside every step (§3.6): the draft saves the work of making the forms and the diagram, and it is to be looked at.
 
+Six later rounds (62 texts) are of people who dictate a whole process at once — stages counted in one paragraph, forms with what is said of each field, who does
+what and by when, totals —, which is how the composer is meant to be used: 58, 71, 75, 56, 70 and 70 of a hundred steps were right before their rules were made. In the
+last two of them fourteen of twenty texts had a mistake; in nine of those the reading itself said what it was not sure of, in five it did not (a condition of two parts
+of which one was lost, an end that was not seen, a way of a decision without its condition).
+
+**Played in the engine.** A plan that is right may still be made into a process that does something else. `MadeProcess` composes a description without a model, commits
+and publishes it, and plays cases of it in the engine itself: the start page and every task page filled as they ask, each step done by somebody the engine gave it
+to. `MadeProcess.Compare` runs a case for each way the plan can go (`PlanRun`: both sides of every condition and the values between them, each approval refused
+once) and asks the directory itself, not the compiler's rule, who may do each step. `MadeProcessTests` plays every process of the scenarios and processes of the
+grammars; `RAVAL_COMPOSER_PLAYED` says how many of each.
+
 **Rules.** `readings/rules.txt` holds a small case for every wording a rule was made for (`ReadingRuleTests`): the text, `>>` later instructions, and the
 plan in lines (`PlanLines`): `task role … {fields} if [condition] due P1D reject previous`, `label (شخص)` for a field that picks a person,
-`label <min..max>` for limits, `= doubted` and `= noted` where the reading says so.
+`label <min..max>` for limits, `label = [a] * [b]` for what is worked out, `label <= [other]` for what it is held to, `= doubted` and `= noted` where the reading says so.
 
 **Fields.** `readings/fields.txt` holds a sentence and the fields its step gets with their kinds (`FieldReadingTests`): from the words of the label, from
-what is said beside it (choices, limits, a unit), and from the verb.
+what is said beside it (choices, limits, a unit, lengths, a first value, a formula), and from the verb. `readings/forms.txt` holds descriptions of one form as the
+form agent reads them (`FormTextTests`).
 
 **Ordinary wordings.** `readings/wordings.txt` lists some 900 ways of saying each thing (approves, enters, if, over an amount, within, late, refused,
 told, …). `WordingReadingTests` puts each into short descriptions, by several people, with and without a lead, first and between other steps, and
@@ -576,7 +628,7 @@ compiler as the composer — so a field, a list, a form or a process is used or 
 An API token may ask (these endpoints change nothing) but finds nobody by name: its scope is not the directory's.
 
 **The form agent.** `FormText` reads the description by rules: its title, the information it lists (after «شامل», «با فیلدهای» or a colon, or a line
-each), choices, lists («از فهرست …»), headings («بخش …:») and what is optional. When that is everything the text says, no model is asked. Otherwise the
+each), choices, lists («از فهرست …»), headings («بخش …:»), the settings of each field and what is worked out (§2.1). When that is everything the text says, no model is asked. Otherwise the
 model answers an outline (its prompt has the names of known fields, forms and lists), and `Complete` puts everything the person listed into it, in
 their words; what the model added is told. Then `IPlanCompiler.Form` makes the fields as §3.1 makes them. The answer:
 `{ title, schema, source: "ai" | "rules", warnings, reused: [label], similar: [{ id, key, title, shared }] }`. The new-form window shows a form like it

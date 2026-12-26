@@ -10,6 +10,11 @@ internal static class LabelTypes
     /// <summary>Types so specific that the label decides, whatever else was proposed.</summary>
     private static readonly HashSet<string> Certain = ["nationalCode", "legalId", "sheba", "card", "mobile", "postalCode", "email", "date", "datetime"];
 
+    /// <summary>A type only a label can give, whatever is said of how it is entered («کد ملی (عدد، ۱۰ رقمی)»).</summary>
+    public static bool Sure(string type) => Certain.Contains(type);
+
+    public static bool Counted(string type) => type is "number" or "currency" or "percent" or "rating" or "slider";
+
     /// <summary>The type the label asks for, or null when it says none.</summary>
     public static string? Of(string label)
     {
@@ -17,11 +22,17 @@ internal static class LabelTypes
         if (words.Length == 0) return null;
         if (words[0] is "تعداد") return "number";
         if (words[0] is "امتیاز" or "نمره") return "number";
+        // («جمع کل»، «مجموع هزینه‌ها»; «جمع روزها»، «مجموع امتیاز»)
+        if (words[0] is "جمع" or "مجموع") return words.Any(w => w is "روز" or "روزها" or "ساعت" or "ساعات" or "امتیاز" or "امتیازات" or "نمره" or "نمرات" or "تعداد" or "نفر" or "نفرات") ? "number" : "currency";
         if (words[0] is "ساعت" or "ساعات" && words.Length > 1 && words[1] is "اضافه" or "اضافهکار" or "اضافهکاری" or "کارکرد" or "تدریس" or "کار" or "مرخصی") return "number";
         if (words[0] is "مدت" or "معدل" or "میانگین") return "number";
+        // («نسبت وام به درآمد»; «نسبت با متوفی» is none)
+        if (words[0] == "نسبت" && words.Length > 3 && words.Contains("به")) return "number";
         // («میزان خسارت»: an amount of money; «میزان رضایت» is none)
         if (words[0] is "میزان" or "مقدار" && words.Length > 1 && words[1] is "خسارت" or "بدهی" or "هزینه" or "وام" or "درامد" or "سود" or "جریمه" or "حقوق" or "تسهیلات" or "کسری" or "مازاد" or "پاداش" or "کارمزد") return "currency";
-        if (words[0] == "موجودی" && words.Length > 1) return words.Skip(1).Any(w => w is "نقد" or "نقدی" or "صندوق" or "حساب" or "ریالی" or "خزانه") ? "currency" : words.Skip(1).Any(w => w is "انبار" or "کالا" or "قطعه") ? "number" : null;
+        // («پیش‌پرداخت»، «پیش‌قسط»: money)
+        if (words.Length > 1 && words[0] == "پیش" && words[1] is "پرداخت" or "قسط" or "دریافت") return "currency";
+        if (words[0] == "موجودی" && words.Length > 1) return words.Skip(1).Any(w => w is "نقد" or "نقدی" or "صندوق" or "حساب" or "ریالی" or "خزانه") ? "currency" : words.Skip(1).Any(w => w is "اول" or "پایان" or "ابتدای" or "انتهای" or "دوره" or "روز" or "ماه" or "سال" or "فعلی" or "قبلی") ? "number" : words.Skip(1).Any(w => w is "انبار" or "کالا" or "قطعه") ? "number" : null;
         // («نسخهٔ نرم‌افزار»: which one, no paper)
         if (words[0] == "نسخه" && words.Any(w => w is "نرم" or "افزار" or "نرمافزار" or "سامانه" or "سیستم" or "برنامه" or "اپلیکیشن")) return "text";
         if (words[0] == "سند" && words.Length > 1) return "file";
@@ -40,7 +51,7 @@ internal static class LabelTypes
         if (words[0] == "تصویر" && words.Any(w => w.EndsWith("ها", StringComparison.Ordinal) || w == "ها")) return "files";
         // «فهرست حقوق» is a list, «رسید قیمت» a paper: only what the label starts with is its kind
         var suggested = FormAi.Suggest(label).Type;
-        if (suggested is "currency" && words[0] is "فهرست" or "نوع" or "وضعیت" or "علت" or "دلیل" or "نتیجه" or "عنوان" or "شماره" or "نام") return null;
+        if (suggested is "currency" && words[0] is "فهرست" or "لیست" or "نوع" or "وضعیت" or "علت" or "دلیل" or "نتیجه" or "عنوان" or "شماره" or "نام") return null;
         // («فیش حقوقی»، «شناسنامه»: papers, by their own names)
         return suggested ?? (Lexicon.Paper(words[0], words.Length > 1 ? words[1] : "") ? "file" : null);
     }

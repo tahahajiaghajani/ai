@@ -142,7 +142,8 @@ internal sealed class ChoiceText
     {
         var from = c.Rest;
         while (from < end && W(from) is "،" or "هم" or "نیز") from++;
-        if (from >= end) return null;
+        // («خریدهای خدمت و خریدهای فوری را …»: two cases of one work, each by other information)
+        if (from >= end || W(from) is "و" or "یا") return null;
         var words = Enumerable.Range(from, end - from).Select(W).ToList();
         // «رتبه D رد می‌شود»، «… پذیرفته نمی‌شود»
         if (words[0] is "رد" && words.Count <= 3 || words.Count <= 4 && words.Any(w => w is "پذیرفته" or "قبول" or "مجاز") && words.Any(w => w is "نمی" or "نمیشود" or "نیست" or "نشود" or "نمیشه")) return "پرونده بسته می‌شود";

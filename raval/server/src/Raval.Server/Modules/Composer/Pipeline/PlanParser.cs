@@ -745,8 +745,8 @@ public static partial class PlanParser
         plan.CaseDue ??= part.CaseDue;
     }
 
-    /// <summary>What the agents' JSON has no place for, kept in a plan a model revised: others who may do a step instead, and the named step a
-    /// refusal goes back to — of the steps it left as they were.</summary>
+    /// <summary>What the agents' JSON has no place for, kept in a plan a model revised: others who may do a step instead, whose manager does it,
+    /// and the named step a refusal goes back to — of the steps it left as they were.</summary>
     public static void Keep(IEnumerable<PlanStep> before, IReadOnlyList<PlanStep> now)
     {
         var steps = Flatten(now).GroupBy(s => s.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
@@ -754,8 +754,46 @@ public static partial class PlanParser
         {
             if (!steps.TryGetValue(was.Id, out var step) || step.Kind != was.Kind) continue;
             foreach (var (old, one) in new[] { (was.Actor, step.Actor), (was.Notice?.To, step.Notice?.To), (was.Escalation?.To, step.Escalation?.To) })
+            {
+                if (old?.Of is { } whose && one is { Of: null } && one.Kind == old.Kind) one.Of = whose;
                 if (old?.Or is { Count: > 0 } or && one is { Or: null } && one.Kind == old.Kind && ComposerText.Norm(one.Name ?? one.Text) == ComposerText.Norm(old.Name ?? old.Text)) one.Or = or;
+            }
             if (was.RejectTo is { } back && step is { OnReject: "previous", RejectTo: null } && steps.ContainsKey(back)) step.RejectTo = back;
+        }
+    }
+
+    [GeneratedRegex(@"\[([^\[\]]{1,200})\]")] private static partial Regex InBrackets();
+
+    /// <summary>What is said of a piece of information beside its name — from where to where, how long, what stands there at first, how it is worked out, what it
+    /// is held to — kept where a model wrote its forms anew and left it out.</summary>
+    public static void KeepSettings(IEnumerable<PlanForm> before, IEnumerable<PlanForm> now)
+    {
+        var told = before.SelectMany(f => f.Sections).SelectMany(s => s.Fields).ToList();
+        var here = now.SelectMany(f => f.Sections).SelectMany(s => s.Fields).ToList();
+        // (over the labels these forms have; what names another is not kept)
+        string? Over(string? said)
+        {
+            if (said is null) return null;
+            var whole = true;
+            var over = InBrackets().Replace(said, m =>
+            {
+                if (here.Find(x => SameLabel(x.Label, m.Groups[1].Value)) is { } x) return $"[{x.Label}]";
+                whole = false;
+                return m.Value;
+            });
+            return whole ? over : null;
+        }
+        foreach (var f in here)
+        {
+            if (told.Find(x => SameLabel(x.Label, f.Label)) is not { } was || ReferenceEquals(was, f)) continue;
+            // (limits go together: one of them alone may be past the other)
+            if (f.Min is null && f.Max is null) (f.Min, f.Max) = (was.Min, was.Max);
+            if (f.MinLength is null && f.MaxLength is null) (f.MinLength, f.MaxLength) = (was.MinLength, was.MaxLength);
+            f.Default ??= was.Default;
+            f.Check ??= Over(was.Check);
+            if (f.Formula is not null || Over(was.Formula) is not { } formula) continue;
+            f.Formula = formula;
+            f.Required = false;
         }
     }
 
@@ -855,10 +893,17 @@ public static partial class PlanParser
             Lookup = Short(Str(o["lookup"]) ?? Str(o["list"]), NameLength),
             Min = Num(o["min"]),
             Max = Num(o["max"]),
+            MinLength = Letters(o["minLength"]),
+            MaxLength = Letters(o["maxLength"]),
+            Default = Short(Str(o["default"]), LabelLength),
+            Formula = Short(Str(o["formula"]) ?? Str(o["calc"]), TextLength),
+            Check = Short(Str(o["check"]), TextLength),
         };
         if (field.Type == "lookup" && field.Lookup is null) field.Type = field.Options.Count > 0 ? "select" : "text";
         return field;
     }
+
+    private static int? Letters(JsonNode? of) => Num(of) is >= 0 and <= 100_000 and var n ? (int)n : null;
 
     private static readonly Dictionary<string, string> TypeSynonyms = new(StringComparer.OrdinalIgnoreCase)
     {

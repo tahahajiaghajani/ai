@@ -58,6 +58,8 @@ public sealed class ComposedField
     public bool Required { get; set; }
     public bool Sensitive { get; set; }
     public List<string> Options { get; set; } = [];
+    /// <summary>What is set on it, in words: from where to where, how long, what stands there at first, how it is worked out, what it is held to.</summary>
+    public List<string> Settings { get; set; } = [];
     /// <summary>Who enters it: "start" or a step's id.</summary>
     public string? Step { get; set; }
     /// <summary>Taken from an existing form's field (key, type, options, validators): that form's title …</summary>

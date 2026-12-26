@@ -27,7 +27,8 @@ const preview = (extra: Partial<Composition> = {}): Composition => ({
       ref: "case", title: "فرم درخواست وام", role: "case", status: "new", key: "loan-request-form",
       fields: [
         { key: "nationalCode", label: "کد ملی", type: "nationalCode", typeLabel: "کد ملی", required: true, sensitive: true, options: [], step: "start", reusedFromForm: "اطلاعات مشتری", reusedFromKey: "nationalCode" },
-        { key: "amount", label: "مبلغ وام", type: "currency", typeLabel: "مبلغ", required: true, sensitive: false, options: [], step: "start" },
+        { key: "amount", label: "مبلغ وام", type: "currency", typeLabel: "مبلغ", required: true, sensitive: false, options: [], settings: ["حداکثر ۲٬۰۰۰٬۰۰۰٬۰۰۰ ریال"], step: "start" },
+        { key: "kind", label: "نوع وام", type: "select", typeLabel: "فهرست", required: true, sensitive: false, options: ["قرض‌الحسنه", "ضروری"], settings: ["در آغاز: ضروری"], step: "start" },
       ],
     },
     { ref: "f2", title: "درخواست مرخصی", role: "case", status: "existing", key: "leave-request", fields: [] },
@@ -170,6 +171,10 @@ describe("a composition", () => {
     expect(page.div.querySelector('[data-form="case"]')!.textContent).toContain("تازه");
     expect(page.div.querySelector('[data-form="f2"]')!.textContent).toContain("موجود");
     expect(page.div.textContent).toContain("از فرم اطلاعات مشتری");
+    // what is set on a field stands under its name: its limits, its choices, what is there at first
+    const row = (label: string) => [...page.div.querySelectorAll("tr")].find((r) => r.textContent?.startsWith(label))!.textContent;
+    expect(row("مبلغ وام")).toContain("حداکثر ۲٬۰۰۰٬۰۰۰٬۰۰۰ ریال");
+    expect(row("نوع وام")).toContain("گزینه‌ها: قرض‌الحسنه، ضروری · در آغاز: ضروری");
     expect(page.div.textContent).toContain("حساس");
     // review: the warnings, the similar process
     await click(tab(page.div, "بررسی"));

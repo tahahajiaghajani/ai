@@ -19,7 +19,7 @@ internal static class PlanLines
         return lines;
     }
 
-    private static string More(SaidLabel l) => (l.Person ? " (شخص)" : "") + (l.Min is null && l.Max is null ? "" : string.Create(System.Globalization.CultureInfo.InvariantCulture, $" <{l.Min}..{l.Max}>"));
+    private static string More(SaidLabel l) => (l.Person ? " (شخص)" : "") + (l.Min is null && l.Max is null ? "" : string.Create(System.Globalization.CultureInfo.InvariantCulture, $" <{l.Min}..{l.Max}>")) + (l.Formula is { } f ? " = " + f : "") + (l.Check is { } held ? " " + held : "");
 
     private static IEnumerable<string> Of(IEnumerable<PlanStep> steps, Dictionary<string, string> people, string indent = "")
     {
@@ -51,12 +51,12 @@ internal static class PlanLines
     private static string Who(PlanActor? a) => a is null ? "?" : a.Kind switch
     {
         ActorKinds.Initiator => "initiator",
-        ActorKinds.InitiatorManager => "their manager",
+        ActorKinds.InitiatorManager => a.Of is { } of ? $"manager of «{of}»" : "their manager",
         ActorKinds.ManagerChain => $"their manager {a.Levels} up",
-        ActorKinds.UnitManager => "manager of " + (a.Unit ?? a.Name ?? "their unit"),
+        ActorKinds.UnitManager => "manager of " + (a.Unit ?? a.Name ?? (a.Of is { } chosen ? $"«{chosen}»" : "their unit")),
         ActorKinds.SameAs => "as " + a.Step,
         ActorKinds.Skill => $"skill {a.Name} {a.Levels}",
-        _ => a.Kind + " " + (a.Name ?? a.Text) + (a.Unit is { } u ? " in " + u : ""),
+        _ => a.Kind + " " + (a.Name ?? a.Text) + (a.Unit is { } u ? " in " + u : a.Of is { } field ? $" in «{field}»" : ""),
     } + (a.Pick is { } p ? " " + p : "") + string.Concat((a.Or ?? []).Select(x => "|" + Who(x)));
 
     private static string Condition(PlanCondition c)

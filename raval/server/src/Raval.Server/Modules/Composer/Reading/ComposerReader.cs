@@ -104,9 +104,9 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
         }
         KnownForms.InSteps(plan, catalog, read.Steps.GroupBy(s => s.Step.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => Said(reading, g.First().Passage), StringComparer.Ordinal));
         added.RemoveAll(a => PlanParser.FindField(plan, a.Label) is null);
-        // what a condition compares and nobody is said to enter is entered at the start
+        // what a condition compares and nobody is said to enter is entered at the start — but the days between two dates are counted from them
         foreach (var f in TextEvidence.Conditions(PlanParser.Flatten(plan.Steps)).Select(c => c.Field).OfType<string>().Distinct().ToList())
-            if (PlanParser.FindField(plan, f) is null) read.Notes.Add($"شرح نمی‌گوید چه کسی «{f}» را وارد می‌کند؛ در فرم آغاز پرسیده می‌شود.");
+            if (PlanParser.FindField(plan, f) is null && !Counted(plan, reading, read.Notes, f)) read.Notes.Add($"شرح نمی‌گوید چه کسی «{f}» را وارد می‌کند؛ در فرم آغاز پرسیده می‌شود.");
         var evidence = new TextEvidence(reading);
         var unread = Quoted(read.Unread.Where(c => c.Part == 0).GroupBy(c => c.Sentence).Select(g => reading.Text.Raw([.. g.SelectMany(c => c.At).Order()]))
             .Concat(evidence.Missing(plan, start).Select(g => g.Words)));
@@ -126,6 +126,21 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
             UnreadInstructions = [.. reading.Changes.Where(c => c.Kind == SaidChange.Unread).Select(c => c.Said).Distinct()],
             Done = [.. reading.Changes.Select(c => Told(c, read)).OfType<string>().Distinct()],
         };
+    }
+
+    /// <summary>«اگر بیشتر از ده روز شد» where the first and the last day are entered: a field that counts them, beside the last (<see cref="WorkedOut.OfDates"/>).</summary>
+    private static bool Counted(ComposerPlan plan, ProcessReading reading, List<string> notes, string label)
+    {
+        if (WorkedOut.OfDates(label, [.. reading.Passages.SelectMany(p => p.Labels)]) is not { } days || PlanParser.FindField(plan, days.First) is null) return false;
+        foreach (var section in plan.Forms.SelectMany(f => f.Sections))
+        {
+            var at = section.Fields.FindIndex(f => PlanParser.SameLabel(f.Label, days.Last));
+            if (at < 0) continue;
+            section.Fields.Insert(at + 1, new PlanField { Label = label, Type = "number", Step = section.Fields[at].Step, Formula = days.Formula, Help = "به روز" });
+            notes.Add($"«{label}» در شرح مقایسه می‌شود و کسی آن را وارد نمی‌کند؛ از «{days.First}» تا «{days.Last}» خودکار شمرده می‌شود.");
+            return true;
+        }
+        return false;
     }
 
     /// <summary>What the text says about a passage, in its own words.</summary>

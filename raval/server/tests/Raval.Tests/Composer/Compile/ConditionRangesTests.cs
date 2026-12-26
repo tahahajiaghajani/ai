@@ -58,4 +58,21 @@ public class ConditionRangesTests
         Assert.Equal(["کم", "خیلی زیاد", "زیاد"], ways.Select(b => b.Name));
         Assert.Equal(["تأیید مدیر مالی", "ثبت سند"], ways[2].Steps.Select(s => s.Name));
     }
+
+    [Theory]
+    [InlineData("مبلغ gt ۵۰ میلیون تومان | مبلغ lte ۵۰۰ میلیون ریال", "")]
+    [InlineData("مبلغ gt ۵۰ میلیون تومان | مبلغ lt ۵۰ میلیون تومان", "۵۰ میلیون تومان")]
+    [InlineData("مبلغ gt ۱۰۰ میلیون تومان | مبلغ lte ۵۰ میلیون تومان", "۵۰ میلیون تومان..۱۰۰ میلیون تومان")]
+    // («۵۰ تا ۱۰۰» and more: under 50 nothing is asked)
+    [InlineData("مبلغ gte ۵۰ میلیون تومان و مبلغ lte ۱۰۰ میلیون تومان | مبلغ gt ۱۰۰ میلیون تومان", "..۵۰ میلیون تومان")]
+    [InlineData("مبلغ gte ۰ و مبلغ lte ۵۰ میلیون | مبلغ gt ۵۰ میلیون و مبلغ lte ۲۰۰ میلیون", "۲۰۰ میلیون..")]
+    [InlineData("مبلغ lt ۱۰ | مبلغ gt ۲۰ | مبلغ gte ۱۰ و مبلغ lt ۲۰", "۲۰")]
+    [InlineData("مدت gt یک سال | مدت lte ۱۲ ماه", "")]
+    [InlineData("نوع eq ملکی | نوع eq سفته", null)]
+    [InlineData("مبلغ gt ۵۰ | مدت lte ۵۰", null)]
+    public void What_conditions_over_a_number_say_nothing_of(string conditions, string? left)
+    {
+        var gaps = ConditionRanges.Gaps([.. conditions.Split(" | ").Select(When)]);
+        Assert.Equal(left, gaps is null ? null : string.Join("، ", gaps.Select(g => g.Point ? g.From : $"{g.From}..{g.To}")));
+    }
 }

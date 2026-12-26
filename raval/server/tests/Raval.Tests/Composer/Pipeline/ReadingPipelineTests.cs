@@ -387,6 +387,29 @@ public class ReadingPipelineTests(ComposerTestApp app) : IClassFixture<ComposerT
         await reader.Hold(who, read.Plan, text, [$"اگر مبلغ وام بیش از {amount} بود مدیر مالی هم تأیید کند."]);
     }
 
+    /// <summary>«اگر بیشتر از ده روز بود» where the first and the last day are entered: how many they are is counted, and nobody is asked for it.</summary>
+    [Theory]
+    [InlineData("تاریخ شروع، تاریخ پایان و علت", "اگر بیشتر از ده روز بود", "تعداد روز", "[تاریخ پایان] - [تاریخ شروع] + 1")]
+    [InlineData("مقصد، تاریخ رفت و تاریخ برگشت", "اگر مدت آن بیشتر از یک هفته باشد", "مدت", "[تاریخ برگشت] - [تاریخ رفت] + 1")]
+    [InlineData("تاریخ شروع و علت", "اگر بیشتر از ده روز بود", "تعداد روز", null)]
+    [InlineData("تاریخ تولد، تاریخ استخدام و علت", "اگر بیشتر از ده روز بود", "تعداد روز", null)]
+    public async Task Days_between_two_dates_are_counted_where_a_condition_compares_them(string entered, string when, string label, string? formula)
+    {
+        var reader = new ComposerReader(new Two(), NullLogger<ComposerReader>.Instance);
+        var read = await reader.Read(ComposerTestApp.Ctx(Guid.NewGuid(), "someone"), $"کارمند درخواست را با {entered} ثبت می‌کند. رئیس شعبه تأیید می‌کند. {when} مدیر مالی هم تأیید می‌کند.", [], null, null, new CatalogSnapshot());
+        Assert.NotNull(read);
+        Assert.Equal(label, read.Plan.Steps[1].OnlyIf!.Field);
+        var field = PlanParser.FindField(read.Plan, label);
+        Assert.Equal(formula, field?.Formula);
+        Assert.Equal(formula is not null, read.Notes.Any(n => n.Contains($"«{label}» در شرح مقایسه می‌شود", StringComparison.Ordinal)));
+        Assert.Equal(formula is null, read.Notes.Any(n => n.Contains($"شرح نمی‌گوید چه کسی «{label}» را وارد می‌کند", StringComparison.Ordinal)));
+        if (formula is null) return;
+        // (right after the date that ends them)
+        var fields = read.Plan.Forms[0].Sections[0].Fields;
+        Assert.Equal(formula.Split(" - ")[0].Trim('[', ']'), fields[fields.IndexOf(field!) - 1].Label);
+        Assert.False(field!.Required);
+    }
+
     [Fact]
     public async Task A_text_the_rules_stumble_over_is_one_they_do_not_read()
     {

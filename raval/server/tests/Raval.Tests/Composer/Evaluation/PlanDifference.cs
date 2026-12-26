@@ -132,7 +132,9 @@ internal static class PlanDifference
     internal static (string Kind, string Name) Key(PlanActor? a)
     {
         if (a is null) return ("", "");
-        if (a.Kind is ActorKinds.Initiator or ActorKinds.InitiatorManager or ActorKinds.ManagerChain or ActorKinds.PreviousManager or ActorKinds.SameAs or ActorKinds.System) return (a.Kind, "");
+        // (the manager of whoever is chosen in the case is not the manager of whoever started it)
+        if (a.Kind is ActorKinds.InitiatorManager) return (a.Kind, Norm(a.Of));
+        if (a.Kind is ActorKinds.Initiator or ActorKinds.ManagerChain or ActorKinds.PreviousManager or ActorKinds.SameAs or ActorKinds.System) return (a.Kind, "");
         var name = Norm(a.Kind == ActorKinds.UnitManager ? a.Unit ?? a.Name : a.Name);
         if (a.Kind == ActorKinds.UnitManager)
         {
@@ -142,7 +144,7 @@ internal static class PlanDifference
         return (a.Kind, name.StartsWith("گروه ", StringComparison.Ordinal) ? name["گروه ".Length..] : name);
     }
 
-    private static string Who(PlanActor? a) => a is null ? "nobody" : $"{a.Kind}:{a.Name ?? a.Text}";
+    private static string Who(PlanActor? a) => a is null ? "nobody" : $"{a.Kind}:{a.Name ?? a.Text}{(a.Of is { } of ? $" of «{of}»" : "")}";
 
     private static string Norm(string? s) => string.Join(' ', ComposerText.Words(s).Select(w => w switch { "اسم" => "نام", _ => w }));
 

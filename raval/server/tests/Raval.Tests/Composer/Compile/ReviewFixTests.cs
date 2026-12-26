@@ -105,22 +105,41 @@ public class ReviewFixTests
         Assert.Contains("200000000", Expr(c, "s2"));
     }
 
-    [Fact]
-    public async Task Without_an_otherwise_branch_the_last_is_the_default_and_the_preview_says_so()
+    // ------------------------------------------------------------------ a decision without «در غیر این صورت»
+
+    private static PlanStep Two(PlanCondition one, PlanCondition other) => new()
     {
-        var d = new PlanStep
-        {
-            Id = "d", Name = "مبلغ؟", Kind = StepKinds.Decision,
-            Branches =
-            [
-                new PlanBranch { Name = "کوچک", When = When("مبلغ", "lte", "۵۰۰ میلیون ریال"), Steps = [Task("a", "تأیید کارشناس", Person("احمدی"))] },
-                new PlanBranch { Name = "بزرگ", When = When("مبلغ", "gt", "۱ میلیارد ریال"), Steps = [Task("b", "تأیید رئیس", Person("احمدی"))] },
-            ],
-        };
-        var c = await Compile(Plan("وام", [d], Field("مبلغ", "currency", true, "start")));
-        Assert.Contains(c.Issues, i => i.Severity == ComposerIssue.Warning && i.Ref == "d" && i.Message.Contains("در غیر این صورت"));
-        Assert.DoesNotContain("1000000000", Expr(c, "b"));
-        Assert.Contains("هیچ شرط دیگری", c.Steps.Single(s => s.Id == "b").Condition);
+        Id = "d", Name = "کدام؟", Kind = StepKinds.Decision,
+        Branches = [new PlanBranch { When = one, Steps = [Task("a", "کار یکم", Person("احمدی"))] }, new PlanBranch { When = other, Steps = [Task("b", "کار دوم", Person("احمدی"))] }],
+    };
+
+    /// <summary>Whether the second way is taken when neither condition holds: its flow is the split's default.</summary>
+    private static bool Falls(Composition c)
+    {
+        var m = Model(c);
+        return m.Flows[m.Node(Step(c, "d").NodeId).DefaultFlow!].Target == Step(c, "b").NodeId;
+    }
+
+    [Theory]
+    // every choice, yes and no, a whole range: the last way is the rest
+    [InlineData("نوع", "eq", "خرید", "eq", "خدمات", 2, true, null)]
+    [InlineData("مبلغ", "lte", "۵۰۰ میلیون ریال", "gt", "۵۰۰ میلیون ریال", 2, true, null)]
+    // a third choice is neither: nothing of it is done
+    [InlineData("نوع", "eq", "خرید", "eq", "خدمات", 3, false, null)]
+    // the amount itself, forgotten between «کمتر از» and «بیشتر از»: somebody does it, and the preview says who
+    [InlineData("مبلغ", "lt", "۵۰۰ میلیون ریال", "gt", "۵۰۰ میلیون ریال", 2, true, "درست «۵۰۰ میلیون ریال»")]
+    // a hole in the middle is told
+    [InlineData("مبلغ", "lte", "۵۰۰ میلیون ریال", "gt", "۱ میلیارد ریال", 2, false, "بین «۵۰۰ میلیون ریال» و «۱ میلیارد ریال»")]
+    // «زیر ۱۰ میلیون …، ۱۰ تا ۵۰ میلیون …»: more than that is nobody's
+    [InlineData("مبلغ", "lt", "۱۰ میلیون ریال", "eq", "۱۰ میلیون ریال", 2, false, null)]
+    public async Task What_no_condition_of_a_decision_holds_for_goes_past_it(string field, string op, string value, string op2, string value2, int choices, bool last, string? told)
+    {
+        var fields = new[] { Field("مبلغ", "currency", true, "start"), Field("نوع", "select", true, "start", [.. new[] { "خرید", "خدمات", "اجاره" }.Take(choices)]) };
+        var c = await Compile(Plan("وام", [Two(When(field, op, value), When(field, op2, value2)), Task("z", "بایگانی", Person("احمدی"))], fields));
+        Assert.Equal(last, Falls(c));
+        Assert.Equal(told is not null, c.Issues.Any(i => i.Ref == "d" && i.Severity == ComposerIssue.Warning));
+        if (told is not null) Assert.Contains(c.Issues, i => i.Ref == "d" && i.Message.Contains(told));
+        if (!last) Assert.Contains(c.Issues, i => i.Ref == "d" && i.Message.Contains("انجام نمی‌شود"));
     }
 
     [Fact]
