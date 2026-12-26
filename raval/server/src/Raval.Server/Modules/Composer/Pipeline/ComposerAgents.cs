@@ -33,6 +33,11 @@ public sealed class ComposerAgents(IAiGateway ai)
     /// <summary>A part smaller than this is not worth a call: the prompt does not fit, the stage builds without the model.</summary>
     private const int MinPartTokens = 200;
 
+    /// <summary>What a proposal of a name and a few fields may take.</summary>
+    public const int MissingAnswerTokens = 400;
+    /// <summary>The form agent asked only for what the text leaves open (<see cref="Missing"/>).</summary>
+    public const string MissingAgent = "missing";
+
     /// <summary>What every prompt must fit: the brownout context (<see cref="AiSettings.BrownoutContextTokens"/>), at most
     /// 3000 tokens so that a small slot still has room for the answer.</summary>
     public static int Budget(AiSettings s) => Math.Clamp(s.BrownoutContextTokens, 1000, 3000);
@@ -45,16 +50,18 @@ public sealed class ComposerAgents(IAiGateway ai)
         {
             ComposerStages.Review => new AiCaller(ownerId, "process.compose.review", AiPriority.Interactive),
             _ when repair => new AiCaller(ownerId, "process.compose.repair", AiPriority.Interactive),
-            ComposerStages.Forms => new AiCaller(ownerId, "process.compose.forms", AiPriority.Interactive),
+            ComposerStages.Forms or MissingAgent => new AiCaller(ownerId, "process.compose.forms", AiPriority.Interactive),
             _ => new AiCaller(ownerId, "process.compose.structure", AiPriority.Interactive),
         };
         var schema = agent switch
         {
             ComposerStages.Review => ReviewSchema,
             ComposerStages.Forms => FormsSchema,
+            MissingAgent => MissingSchema,
             _ => StructureSchema,
         };
-        return ai.ChatJson(messages, schema, caller, agent == ComposerStages.Review ? ReviewAnswerTokens : PlanAnswerTokens, ct: ct);
+        var tokens = agent switch { ComposerStages.Review => ReviewAnswerTokens, MissingAgent => MissingAnswerTokens, _ => PlanAnswerTokens };
+        return ai.ChatJson(messages, schema, caller, tokens, ct: ct);
     }
 
     // ================================================================== prompts
@@ -86,6 +93,13 @@ public sealed class ComposerAgents(IAiGateway ai)
         - severity «low» برای پیشنهاد است (مهلت، نام بهتر، اطلاع‌رسانی).
         - about یکی از step، actor، form، field، condition، general؛ message فارسی و کوتاه؛ fix کاری که باید کرد.
         - اگر ایرادی نیست، issues خالی باشد؛ حداکثر ۸ ایراد بنویس.
+        """;
+
+    public static readonly string MissingPrompt = $"""
+        تو طراح فرایندهای بانکی هستی. فرایندی از روی شرح کاربر ساخته شده و فقط چند چیز کم دارد؛ همان‌ها را به صورت JSON بنویس.
+        - name: نام کوتاه فرایند (دو تا شش کلمه) با واژه‌های خود شرح، بدون نام اشخاص.
+        - fields: اطلاعاتی که آغازکننده باید در فرم شروع وارد کند، حداکثر ۶ مورد و فقط آنچه این کار بدون آن پیش نمی‌رود؛ هر کدام label فارسی کوتاه، type یکی از این‌ها: {string.Join("، ", PlanParser.FieldTypes.Where(t => t != "lookup"))}، و برای انتخابی‌ها options.
+        - چیزی را که مراحل وارد می‌کنند تکرار نکن. اگر چیزی خواسته نشده، ننویس.
         """;
 
     private const string HintsTitle = "نام‌های موجود در سامانه (فقط اگر به شرح مربوط است به کار ببر):";
@@ -159,6 +173,15 @@ public sealed class ComposerAgents(IAiGateway ai)
             ],
             ["شرح فرایند:\n" + description.Trim()], hints, budget);
 
+    /// <summary>What the text leaves open in a plan the rules read: a name, and what whoever starts enters. Null when it does not
+    /// fit, or nothing is open.</summary>
+    public static List<ChatMessage>? Missing(string description, string steps, bool name, bool fields, string? hints, int budget)
+    {
+        if (!name && !fields) return null;
+        var asked = name && fields ? "name و fields را بنویس." : name ? "فقط name را بنویس." : "فقط fields را بنویس.";
+        return Fit(MissingPrompt, ["شرح فرایند:\n" + description.Trim(), "مراحل فرایند:\n" + steps, asked], [], fields ? hints : null, budget);
+    }
+
     // ================================================================== repair
 
     /// <summary>
@@ -183,20 +206,21 @@ public sealed class ComposerAgents(IAiGateway ai)
 
     /// <summary>
     /// The composition in compact Persian for the critic: each step with its kind, who does it, what it enters, its deadline
-    /// and condition, then the forms with their fields' labels and types. A step the directory gave to a person reads with
-    /// the description's own words for that person: no other name of the directory reaches the model.
+    /// and condition, then the forms with their fields' labels and types. A step the directory gave to a person, and whoever
+    /// a notice is for, read with the description's own words: no other name of the directory reaches the model.
     /// </summary>
     public static string Summary(Composition c, ComposerPlan plan)
     {
         var words = PlanParser.Flatten(plan.Steps).GroupBy(s => s.Id, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.First().Actor?.Text, StringComparer.Ordinal);
+            .ToDictionary(g => g.Key, g => g.First() is { Kind: StepKinds.Notify } n ? Receiver(n.Notice?.To) : PlanParser.Said(g.First().Actor), StringComparer.Ordinal);
         var sb = new StringBuilder();
         sb.Append("نام: ").AppendLine(c.Name);
         sb.AppendLine("مراحل:");
         foreach (var s in c.Steps)
         {
             var parts = new List<string>();
-            var who = NamesPerson(s.Assignment) ? words.GetValueOrDefault(s.Id) : s.Actor;
+            // (a composed notice has no rule that would tell a person from a role)
+            var who = s.Kind == StepKinds.Notify || NamesPerson(s.Assignment) ? words.GetValueOrDefault(s.Id) : s.Actor;
             if (!string.IsNullOrWhiteSpace(who)) parts.Add("انجام‌دهنده: " + who);
             var enters = s.Required.Concat(s.Editable).Distinct().ToList();
             if (enters.Count > 0) parts.Add("وارد می‌کند: " + string.Join("، ", enters));
@@ -216,6 +240,9 @@ public sealed class ComposerAgents(IAiGateway ai)
         }
         return sb.ToString().TrimEnd();
     }
+
+    /// <summary>Whom a notice is for, in the plan's words: one with nobody named goes to whoever started.</summary>
+    private static string? Receiver(PlanActor? to) => to is null || to.Kind is ActorKinds.Initiator or ActorKinds.System ? "آغازکنندهٔ درخواست" : PlanParser.Said(to);
 
     /// <summary>An assignment rule that names people of the directory (a user rule, or candidates that are users).</summary>
     private static bool NamesPerson(JsonObject? assignment) =>
@@ -420,6 +447,11 @@ public sealed class ComposerAgents(IAiGateway ai)
     public static readonly JsonObject StructureSchema = BuildStructureSchema();
     public static readonly JsonObject FormsSchema = BuildFormsSchema();
     public static readonly JsonObject ReviewSchema = BuildReviewSchema();
+    public static readonly JsonObject MissingSchema = Obj(new JsonObject
+    {
+        ["name"] = Str(),
+        ["fields"] = Arr(Obj(new JsonObject { ["label"] = Str(), ["type"] = OneOf(PlanParser.FieldTypes.Where(t => t != "lookup")), ["options"] = Arr(Str()) }, "label", "type")),
+    });
 
     private static JsonObject BuildStructureSchema()
     {

@@ -1,8 +1,11 @@
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Raval.Core.Auth;
 using Raval.Modules.Composer;
 using Raval.Modules.Composer.Catalog;
 using Raval.Modules.Composer.Model;
+using Raval.Modules.Composer.Reading;
 
 namespace Raval.Tests.Composer.Knowledge;
 
@@ -77,7 +80,7 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         var s = await app.Knowledge((c, _) => c.Load(who, B.Workspace));
         Assert.False(s.CanViewDirectory);
         Assert.DoesNotContain(s.Forms, f => f.WorkspaceId == B.Workspace);
-        Assert.Empty(s.Fields.Where(f => f.Label == "کد ملی"));
+        Assert.DoesNotContain(s.Fields, f => f.Label == "کد ملی");
         Assert.DoesNotContain(s.Processes, p => p.Key == "qarz-loan");
         Assert.Empty(s.Decisions);
 
@@ -93,6 +96,22 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         var hints = await app.Knowledge((_, d) => d.Hints(who, "کمیته اعتباری و اداره حقوقی و رئیس شعبه", 20));
         Assert.DoesNotContain(hints, h => h.Kind is "group" or "unit");
         Assert.Contains(hints, h => h.Kind == "role" && h.Name == "رئیس شعبه");
+    }
+
+    [Fact]
+    public async Task The_writer_of_a_description_is_known_without_a_name_in_the_plan()
+    {
+        // «بعد من تأیید می‌کنم»: also for someone who may not see the directory
+        var other = await app.Workspace();
+        var name = ComposerTestAppNames.Name("writer");
+        var user = await app.CreateUser(name);
+        await app.Grant(other, user, Raval.Core.Access.BuiltinLevels.Design.Id);
+        await app.DenyDirectory(user);
+        var who = Pipeline.ComposerTestApp.Ctx(user, name);
+        var r = await Resolve(who, new PlanActor { Text = "من", Kind = ActorKinds.Person, Name = "من" });
+        Assert.True(r.Resolved);
+        Assert.Equal("user", (string?)r.Rule!["rule"]);
+        Assert.Equal(user.ToString(), (string?)r.Rule["principals"]![0]!["id"]);
     }
 
     [Fact]
@@ -290,6 +309,26 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         Assert.Equal("initiatorRole", S((await Resolve(blind, new PlanActor { Text = "مدیر مالی حسین موسوی", Kind = ActorKinds.Role, Name = "مدیر مالی" })).Rule, "rule"));
     }
 
+    /// <summary>«مدیر منابع انسانی خانم رضایی» is found by what the directory shows of people (their title): who holds a role is the
+    /// organisation chart's to show, so a name that only holds it is not confirmed.</summary>
+    [Fact]
+    public async Task A_surname_after_a_role_is_found_by_the_title_and_never_tells_who_holds_the_role()
+    {
+        var (_, who) = await app.BankDesigner();
+        var titled = await Resolve(who, new PlanActor { Text = "مدیر منابع انسانی خانم رضایی", Kind = ActorKinds.Role, Name = "مدیر منابع انسانی خانم رضایی" });
+        Assert.Equal(("user", B.People["مریم رضایی"].ToString()), (S(titled.Rule, "rule"), S(titled.Rule!["principals"]![0] as JsonObject, "id")));
+
+        // she holds the role, but her title does not say so: the role, whoever holds it
+        await app.Db.Exec("update iam.users set title = 'کارشناس' where id = @id", new { id = B.People["مریم رضایی"] });
+        try
+        {
+            var held = await Resolve(who, new PlanActor { Text = "مدیر منابع انسانی خانم رضایی", Kind = ActorKinds.Role, Name = "مدیر منابع انسانی خانم رضایی" });
+            Assert.NotEqual("user", S(held.Rule, "rule"));
+            Assert.DoesNotContain("مریم", held.Display ?? "");
+        }
+        finally { await app.Db.Exec("update iam.users set title = 'مدیر منابع انسانی' where id = @id", new { id = B.People["مریم رضایی"] }); }
+    }
+
     [Fact]
     public async Task A_person_nobody_has_is_a_question_and_a_role_named_as_a_person_is_found_as_the_role()
     {
@@ -374,6 +413,51 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
     }
 
     // ================================================================== hints
+
+    /// <summary>What a description is read by: the names it says, of people only those it says in full, and none of units, groups or people
+    /// for someone who may not see the directory.</summary>
+    [Fact]
+    public async Task Names_to_read_by_are_those_the_text_says()
+    {
+        const string text = "بعد خانم سارا کریمی از اداره حقوقی تأیید می‌کند و کمیته اعتباری تصمیم می‌گیرد؛ آقای محمدی و رئیس شعبه هم باخبر شوند.";
+        var (_, who) = await app.BankDesigner();
+        var names = await app.Knowledge((_, d) => d.Names(who, text));
+        Assert.Equal(["سارا کریمی"], names.Where(n => n.Kind == "person").Select(n => n.Name));
+        Assert.Contains(names, n => n is { Kind: "unit", Name: "اداره حقوقی" });
+        Assert.DoesNotContain(names, n => n is { Kind: "unit", Name: "شعبه ونک" });
+        Assert.Contains(names, n => n is { Kind: "group", Name: "کمیته اعتباری" });
+        Assert.Contains(names, n => n is { Kind: "role", Name: "رئیس شعبه" });
+
+        var (_, outsider) = await app.BankDesigner(directory: false);
+        Assert.All(await app.Knowledge((_, d) => d.Names(outsider, text)), n => Assert.Contains(n.Kind, new[] { "role", "skill" }));
+    }
+
+    /// <summary>«کارمند درخواست مرخصی را ثبت می‌کند»: the organisation has that form, for whoever may see it.</summary>
+    [Fact]
+    public async Task A_form_the_text_names_is_the_organisations_own()
+    {
+        const string text = "کارمند درخواست مرخصی را ثبت می‌کند. مدیر مستقیم او تأیید می‌کند.";
+        var (_, who) = await app.BankDesigner();
+        async Task<ReadPlan> Read(CatalogSnapshot catalog, params string[] later) =>
+            (await app.WithScope(sp => new ComposerReader(sp.GetRequiredService<IComposerDirectory>(), NullLogger<ComposerReader>.Instance).Read(who, text, later, null, null, catalog)))!;
+
+        var seen = await Snapshot(who);
+        var read = await Read(seen);
+        var form = Assert.Single(read.Plan.Forms);
+        Assert.Equal("leave-request", form.Existing);
+        Assert.Equal(["نوع مرخصی", "از تاریخ", "تا تاریخ", "تعداد روز", "توضیحات"], form.Sections[0].Fields.Select(f => f.Label));
+        Assert.False(read.NoStartFields);
+        // one more thing asked for later is added to it (the compiler asks: that form without it, or a new one like it)
+        var more = Assert.Single((await Read(seen, "شماره تماس را هم از کارمند بپرس")).Plan.Forms);
+        Assert.Equal("leave-request", more.Existing);
+        Assert.Equal(["نوع مرخصی", "از تاریخ", "تا تاریخ", "تعداد روز", "توضیحات", "شماره تماس"], more.Sections.SelectMany(s => s.Fields).Select(f => f.Label));
+
+        // without that form in what the person may see, the text says nothing of what is entered
+        seen.Forms.RemoveAll(f => f.Key == "leave-request");
+        var blind = await Read(seen);
+        Assert.All(blind.Plan.Forms, f => Assert.Null(f.Existing));
+        Assert.True(blind.NoStartFields);
+    }
 
     [Fact]
     public async Task Hints_name_what_the_text_mentions_first_and_fit_their_budget()

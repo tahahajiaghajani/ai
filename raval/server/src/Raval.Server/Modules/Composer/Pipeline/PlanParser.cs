@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Raval.Core.Persian;
 using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Composer.Compile;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Forms.Services;
 
@@ -82,6 +83,7 @@ public static partial class PlanParser
         }
         Remap(result.Steps, ctx.Ids);
         LoneBranches(result);
+        Reachable(result.Steps);
         StartStep(result);
         Outcomes(result.Steps);
         if (ctx.Flattened) result.Notes.Add("شاخه‌های تودرتوی پاسخ هوش مصنوعی در یک سطح چیده شدند؛ شرط مراحل آن‌ها را بازبینی کنید.");
@@ -127,6 +129,25 @@ public static partial class PlanParser
             i += d.Branches[0].Steps.Count - 1;
             result.Notes.Add($"تصمیم «{d.Name}» یک مسیر داشت؛ مرحله‌های آن با همان شرط در مسیر اصلی آمدند.");
         }
+    }
+
+    /// <summary>
+    /// A decision goes the first way that holds, so a way behind one that lets through all it would («بیشتر از ۵۰» before «بیشتر از ۲۰۰»)
+    /// is never gone: the narrower is asked first. The same condition twice is one way.
+    /// </summary>
+    private static void Reachable(List<PlanStep> steps)
+    {
+        foreach (var branches in steps.Where(s => s.Kind == StepKinds.Decision).Select(s => s.Branches))
+            for (var j = 1; j < branches.Count; j++)
+            {
+                var way = branches[j];
+                if (way.When is not { } when || way.Otherwise) continue;
+                var i = branches.FindIndex(0, j, b => !b.Otherwise && b.When is { } before && ConditionRanges.Of(when, before) is ConditionRelation.Narrower or ConditionRelation.Same);
+                if (i < 0) continue;
+                branches.RemoveAt(j);
+                if (ConditionRanges.Of(when, branches[i].When!) == ConditionRelation.Same) { branches[i].Steps.AddRange(way.Steps); j--; }
+                else branches.Insert(i, way);
+            }
     }
 
     /// <summary>
@@ -713,6 +734,7 @@ public static partial class PlanParser
                 if (s.Actor is { } a) a.Step = To(a.Step);
                 if (s.Notice?.To is { } r) r.Step = To(r.Step);
                 if (s.Escalation?.To is { } e) e.Step = To(e.Step);
+                s.RejectTo = To(s.RejectTo);
                 Condition(s.OnlyIf);
                 foreach (var b in s.Branches) Condition(b.When);
             }
@@ -722,6 +744,23 @@ public static partial class PlanParser
         plan.Summary ??= part.Summary;
         plan.CaseDue ??= part.CaseDue;
     }
+
+    /// <summary>What the agents' JSON has no place for, kept in a plan a model revised: others who may do a step instead, and the named step a
+    /// refusal goes back to — of the steps it left as they were.</summary>
+    public static void Keep(IEnumerable<PlanStep> before, IReadOnlyList<PlanStep> now)
+    {
+        var steps = Flatten(now).GroupBy(s => s.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+        foreach (var was in Flatten(before))
+        {
+            if (!steps.TryGetValue(was.Id, out var step) || step.Kind != was.Kind) continue;
+            foreach (var (old, one) in new[] { (was.Actor, step.Actor), (was.Notice?.To, step.Notice?.To), (was.Escalation?.To, step.Escalation?.To) })
+                if (old?.Or is { Count: > 0 } or && one is { Or: null } && one.Kind == old.Kind && ComposerText.Norm(one.Name ?? one.Text) == ComposerText.Norm(old.Name ?? old.Text)) one.Or = or;
+            if (was.RejectTo is { } back && step is { OnReject: "previous", RejectTo: null } && steps.ContainsKey(back)) step.RejectTo = back;
+        }
+    }
+
+    /// <summary>The words for who does a step, whoever else may included («رئیس شعبه یا معاون شعبه»).</summary>
+    public static string? Said(PlanActor? who) => who?.Or is { Count: > 0 } or ? string.Join(" یا ", or.Prepend(who).Select(a => a.Text)) : who?.Text;
 
     /// <summary>Every step of the plan, branch steps after the step that holds them.</summary>
     public static IEnumerable<PlanStep> Flatten(IEnumerable<PlanStep> steps)
@@ -924,9 +963,17 @@ public static partial class PlanParser
         foreach (var c in steps.SelectMany(s => s.Branches.Select(b => b.When).Append(s.OnlyIf)).OfType<PlanCondition>()
                      .SelectMany(c => c.All.Concat(c.Any).Append(c)))
             if (c.Field is { } label && HasPersian(label) && FindField(plan, label) is null)
-                Add(caseForm, "اطلاعات درخواست", new PlanField { Label = label, Type = FieldType(null, label), Required = true, Step = "start" });
+                Add(caseForm, "اطلاعات درخواست", new PlanField { Label = label, Type = ComparedType(c, label), Required = true, Step = "start" });
         if (!caseForm.Sections.Any(x => x.Fields.Count > 0) && caseForm.Existing is null)
             Add(caseForm, "اطلاعات درخواست", new PlanField { Label = "شرح درخواست", Type = "textarea", Required = true, Step = "start" });
+    }
+
+    /// <summary>The type of a field only a condition names: its label's, but what is compared by size is a number («میانگین نمره کمتر از ۳»), or money.</summary>
+    private static string ComparedType(PlanCondition c, string label)
+    {
+        var type = FieldType(null, label);
+        if (type != "text" || c.Op is not (ConditionOps.Gt or ConditionOps.Gte or ConditionOps.Lt or ConditionOps.Lte) || !PersianAmount.TryParse(c.Value ?? "", out _)) return type;
+        return ComposerText.Words(c.Value).Any(w => w is "تومان" or "تومن" or "ریال" or "میلیون" or "میلیارد") ? "currency" : "number";
     }
 
     /// <summary>The forms of a later part of a long description into the plan's: the case form into the case form, a step
@@ -949,7 +996,8 @@ public static partial class PlanParser
         }
     }
 
-    private static string CaseTitle(ComposerPlan plan) => string.IsNullOrWhiteSpace(plan.Name) ? "فرم درخواست" : "فرم " + plan.Name.Trim();
+    /// <summary>The case form's title, after the process.</summary>
+    public static string CaseTitle(ComposerPlan plan) => string.IsNullOrWhiteSpace(plan.Name) ? "فرم درخواست" : "فرم " + plan.Name.Trim();
 
     /// <summary>The fields of <paramref name="from"/> that <paramref name="into"/> lacks, each into its section of the same
     /// title (a new section otherwise).</summary>
@@ -999,6 +1047,7 @@ public static partial class PlanParser
         {
             var node = (JsonObject)ComposerJson.ToNode(s)!;
             node.Remove("form");
+            Private(node);
             foreach (var b in node["branches"] as JsonArray ?? [])
                 foreach (var bs in (b?["steps"] as JsonArray ?? []).OfType<JsonObject>()) { bs.Remove("form"); bs.Remove("branches"); }
             steps.Add(Prune(node));
@@ -1007,9 +1056,30 @@ public static partial class PlanParser
         return o;
     }
 
+    /// <summary>Takes out what only the directory reads: the words after an actor (<see cref="PlanActor.After"/>).</summary>
+    private static void Private(JsonNode? node)
+    {
+        if (node is JsonArray list) foreach (var x in list) Private(x);
+        if (node is not JsonObject o) return;
+        foreach (var key in new[] { "actor", "to" })
+            if (o[key] is JsonObject who)
+                foreach (var one in (who["or"] as JsonArray ?? []).OfType<JsonObject>().Append(who)) one.Remove("after");
+        foreach (var (_, value) in o.ToList()) Private(value);
+    }
+
     /// <summary>The plan's forms as the form agent writes them (§4.2).</summary>
     public static JsonObject FormsJson(ComposerPlan plan) =>
-        new() { ["forms"] = Prune(ComposerJson.ToNode(plan.Forms) ?? new JsonArray()) };
+        new() { ["forms"] = Prune(ComposerJson.ToNode(plan.Forms.Select(Told)) ?? new JsonArray()) };
+
+    /// <summary>A form as a model may read it: what a sensitive field may hold is not told, nor that it is one.</summary>
+    private static PlanForm Told(PlanForm f) => f.Sections.All(s => s.Fields.All(x => !x.Sensitive)) ? f : new PlanForm
+    {
+        Ref = f.Ref, Title = f.Title, Role = f.Role, Step = f.Step, Existing = f.Existing,
+        Sections = [.. f.Sections.Select(s => new PlanSection { Title = s.Title, Fields = [.. s.Fields.Select(x => !x.Sensitive ? x : new PlanField
+        {
+            Label = x.Label, Type = x.Type, Required = x.Required, Help = x.Help, Step = x.Step, Existing = x.Existing, Lookup = x.Lookup,
+        })] })],
+    };
 
     /// <summary>Drops what says nothing (null, "", false, [], {}) so a plan sent back to a model costs few tokens.</summary>
     private static JsonNode? Prune(JsonNode? node)
@@ -1039,6 +1109,55 @@ public static partial class PlanParser
             JsonValue v when v.GetValueKind() == JsonValueKind.False => true,
             _ => false,
         };
+    }
+
+    // ================================================================== what the text leaves open
+
+    /// <summary>Most fields the model may propose for the start form.</summary>
+    public const int MaxProposed = 6;
+
+    /// <summary>A name the model proposes for the process: short, and in the text's own words; null otherwise.</summary>
+    public static string? ProposedName(JsonNode? json, string description)
+    {
+        if (json is not JsonObject o || Short(Str(o["name"]), 80)?.Trim(' ', '.', '،', '«', '»') is not { Length: > 2 } name) return null;
+        var words = ComposerText.Words(name).Where(w => w is not ("فرایند" or "روال" or "فرم" or "و" or "به" or "از" or "برای" or "در" or "کار")).ToList();
+        var said = ComposerText.Words(description).ToHashSet(StringComparer.Ordinal);
+        return words.Count is >= 1 and <= 7 && words.Count(w => said.Contains(w) || said.Any(x => x.Length > 3 && w.Length > 3 && (x.StartsWith(w, StringComparison.Ordinal) || w.StartsWith(x, StringComparison.Ordinal)))) * 2 >= words.Count ? name : null;
+    }
+
+    /// <summary>Fields the model proposes for the start form: a few, each new, with a type its label allows and choices where it
+    /// is a choice.</summary>
+    public static List<PlanField> ProposedFields(JsonNode? json, ComposerPlan plan)
+    {
+        var found = new List<PlanField>();
+        foreach (var o in ((json as JsonObject)?["fields"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            if (found.Count >= MaxProposed) break;
+            if (Field(o, []) is not { } f || ComposerText.Words(f.Label).Length is 0 or > 6 || FindField(plan, f.Label) is not null || found.Any(x => SameLabel(x.Label, f.Label))) continue;
+            f.Type = Reading.LabelTypes.Settle(f.Label, f.Type, f.Options.Count);
+            if (f.Type is not ("select" or "radio" or "multiselect" or "checkboxes")) f.Options.Clear();
+            found.Add(new PlanField { Label = f.Label, Type = f.Type, Options = f.Options, Step = "start" });
+        }
+        return found;
+    }
+
+    /// <summary>The one field of a start nobody said anything of.</summary>
+    public const string Subject = "شرح درخواست";
+
+    /// <summary>What whoever starts enters when the text does not say: the proposed fields, none of them required, and
+    /// «شرح درخواست», which is. Returned as they stand on the form.</summary>
+    public static List<PlanField> StartFields(ComposerPlan plan, List<PlanField> proposed)
+    {
+        var added = new List<PlanField>();
+        var form = plan.Forms.FirstOrDefault(f => f.Role == FormRoles.Case);
+        if (form is null) plan.Forms.Insert(0, form = new PlanForm { Ref = "case", Title = CaseTitle(plan) });
+        var section = form.Sections.FirstOrDefault(s => s.Title == Reading.ReadingForms.StartSection);
+        if (section is null) form.Sections.Insert(0, section = new PlanSection { Title = Reading.ReadingForms.StartSection });
+        foreach (var f in proposed.Append(new PlanField { Label = Subject, Type = "textarea", Required = true, Step = "start" }))
+            if (FindField(plan, f.Label) is not { } there) { section.Fields.Add(f); added.Add(f); }
+            else if (f.Label == Subject) added.Add(there);
+        // (as they stand on the form)
+        return [.. form.Sections.SelectMany(s => s.Fields).Where(added.Contains)];
     }
 
     // ================================================================== review

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Raval.Core.Ai;
 using Raval.Core.Auth;
 using Raval.Modules.Composer.Model;
 
@@ -28,6 +29,13 @@ public interface IComposerDirectory
     /// <summary>Names of the directory (roles, groups, units, skills — never people) that the text mentions or comes
     /// close to, for the agents' prompts: «رئیس شعبه» (سمت) …, at most <paramref name="max"/>.</summary>
     Task<IReadOnlyList<DirectoryHint>> Hints(UserContext who, string text, int max, CancellationToken ct = default);
+
+    /// <summary>The names the rules read a description by (<c>Reading.ComposerReader</c>), each of kind role, group, unit, skill or
+    /// person: roles and skills, the groups and units a word of the text names, and people the text names in full — groups,
+    /// units and people only for someone who may browse the directory. They stay in the server: people's names of the
+    /// directory never reach a model. A directory without them reads the text by its own words alone.</summary>
+    Task<IReadOnlyList<DirectoryHint>> Names(UserContext who, string text, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<DirectoryHint>>([]);
 }
 
 /// <summary>Compiles a plan into forms and BPMN, deterministically (no AI): actors resolved, fields canonicalised against the
@@ -36,6 +44,10 @@ public interface IPlanCompiler
 {
     Task<Composition> Compile(UserContext who, ComposerPlan plan, CatalogSnapshot catalog, IReadOnlyList<ComposerAnswer> answers,
         CompileOptions options, CancellationToken ct = default);
+
+    /// <summary>The one form of a plan without steps, for the form agent (§9): its fields made as a composition's are, the
+    /// organisation's forms like it named.</summary>
+    DraftedForm Form(UserContext who, ComposerPlan plan, CatalogSnapshot catalog);
 }
 
 public sealed class CompileOptions
@@ -47,6 +59,8 @@ public sealed class CompileOptions
     /// <summary>Keys commit found taken in the database (forms and processes): never proposed.</summary>
     public IReadOnlySet<string> TakenFormKeys { get; init; } = new HashSet<string>();
     public IReadOnlySet<string> TakenProcessKeys { get; init; } = new HashSet<string>();
+    /// <summary>The process alone (the process agent, §9): forms that do not exist yet are not referred to.</summary>
+    public bool ProcessOnly { get; init; }
 }
 
 /// <summary>Where a step is in the plan, for sameAs and for questions about it.</summary>
@@ -72,6 +86,8 @@ public sealed class ActorResolution
     public bool Resolved => Rule is not null;
     public ComposerQuestion? Question { get; init; }
     public IReadOnlyList<ComposerIssue> Issues { get; init; } = [];
+    /// <summary>The person's answer named nobody they may see, in Persian: the words of the plan were resolved instead.</summary>
+    public string? Unanswered { get; init; }
 }
 
 /// <summary>A directory name worth telling the agents about.</summary>

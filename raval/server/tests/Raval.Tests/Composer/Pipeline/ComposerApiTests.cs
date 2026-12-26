@@ -483,6 +483,7 @@ public class ComposerApiTests(ComposerTestApp app) : IClassFixture<ComposerTestA
         Assert.NotNull(model);
         // the start and every step show the case form the commit published
         var formKey = await app.Db.Scalar<string>("select key from forms.forms where id = @f", new { f = Guid.Parse(r.Body!["formIds"]![0]!.GetValue<string>()) });
+        Assert.NotNull(formKey);
         Assert.Contains(formKey, draft);
         Assert.Equal(4, model!.Nodes.Count);
     }

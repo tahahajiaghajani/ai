@@ -13,6 +13,7 @@ using Raval.Modules.Ai;
 using Raval.Modules.Bpm.Engine;
 using Raval.Modules.Composer.Catalog;
 using Raval.Modules.Composer.Model;
+using Raval.Modules.Composer.Reading;
 using Raval.Modules.Composer.Store;
 using Raval.Modules.Workspaces;
 
@@ -33,12 +34,14 @@ public sealed class ComposeJob(ComposerPipeline pipeline) : IJobHandler
 /// The composer's stage machine (docs/spec/COMPOSER.md §2). Each run of the job does one stage as the composition's owner
 /// — every catalog, directory and compiler read is trimmed as that person, whose rights are asked again at every run —
 /// saves the state and goes on (<see cref="JobOutcome.Continue"/>) or ends: a restart or a time limit loses one stage at
-/// most. The model is never required: no model or the setting off builds from the description's sentences
-/// (<see cref="HeuristicPlanner"/>), a busy queue waits and retries, an unusable answer falls back for that stage only,
-/// and every write names the job so that a composition cancelled or restarted meanwhile is never written over.
+/// most. The description is read by rules first (<see cref="IComposerReader"/>, §2.1): what they read whole needs no model;
+/// where they miss something the model is asked, its plan held to the person's words, and the better of the two is taken.
+/// The model is never required: no model or the setting off builds from what the rules read, else from the description's
+/// sentences (<see cref="HeuristicPlanner"/>), a busy queue waits and retries, an unusable answer falls back for that stage
+/// only, and every write names the job so that a composition cancelled or restarted meanwhile is never written over.
 /// </summary>
 public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents agents, IComposerCatalog catalog, IComposerDirectory directory,
-    IPlanCompiler compiler, IAiGateway ai, SettingsService settings, AccessService access, LiveEvents live, ILogger<ComposerPipeline> log)
+    IComposerReader reader, IPlanCompiler compiler, IAiGateway ai, SettingsService settings, AccessService access, LiveEvents live, ILogger<ComposerPipeline> log)
 {
     public const string BusyLine = "صف هوش مصنوعی پر است؛ کمی بعد ادامه می‌دهد";
     public const string PersonGone = "حساب سازندهٔ این پیش‌نویس دیگر فعال نیست.";
@@ -50,6 +53,17 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
     public const string ReviewTooLong = "بازبینی نهایی انجام نشد: شرح و فرایند برای یک پرسش از هوش مصنوعی بلند بودند.";
     public const string ReviewFailed = "بازبینی نهایی هوش مصنوعی انجام نشد.";
     public const string StepsTooLong = "فهرست مراحل برای یک پرسش از هوش مصنوعی بلند بود؛ فرم‌ها از جمله‌های شرح ساخته شدند.";
+
+    public const string NoStartNote = "شرح نمی‌گوید در آغاز چه اطلاعاتی وارد می‌شود؛ «شرح درخواست» گذاشته شد. اگر فیلدهای دیگری لازم است، آن‌ها را بگویید.";
+
+    private static string Suggested(IEnumerable<string> labels) =>
+        $"شرح نمی‌گوید در آغاز چه اطلاعاتی وارد می‌شود؛ این فیلدها پیشنهاد هوش مصنوعی‌اند: {string.Join("، ", labels)}. هر کدام را نمی‌خواهید بگویید تا برداشته شود.";
+    private static string NotInPlan(IEnumerable<string> sentences) =>
+        $"این بخش از شرح در فرایند نیامده است؛ اگر کاری در آن هست، جداگانه و کوتاه بگویید: {string.Join("، ", sentences.Select(x => "«" + x + "»"))}";
+    private static string Uncertain(IReadOnlyCollection<string> words) =>
+        $"این بخش‌های شرح را با اطمینان نخواندم؛ طرح را در این‌جا بررسی کنید: {string.Join("، ", words.Take(4).Select(w => $"«{PlanParser.Short(w, 120)}»"))}";
+    private static string NotFollowed(string instruction) => $"این خواسته اعمال نشد: «{instruction}». آن را کوتاه‌تر یا با نام مرحله بنویسید.";
+    private static string LeftOut(IEnumerable<string> what) => $"هوش مصنوعی این‌ها را هم نوشته بود که در شرح نیست و کنار گذاشته شد: {string.Join("، ", what)}";
 
     /// <summary>The issue code of the critic's notes in the preview.</summary>
     public const string ReviewCode = "review";
@@ -183,37 +197,48 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
     private static string Text(Turn run) =>
         run.State.Instructions.Count == 0 ? run.Row.Description : run.Row.Description + "\n" + string.Join("\n", run.State.Instructions);
 
-    // ================================================================== structure (the process agent)
+    // ================================================================== structure (the rules, then the process agent)
+
+    private async Task<ReadPlan?> Read(Turn run, CancellationToken ct) =>
+        await reader.Read(run.Who, run.Row.Description, run.State.Instructions, run.Row.Name, run.State.StepIds, await catalog.Load(run.Who, run.Row.WorkspaceId, ct), run.State.Proposed?.Fields, ct);
 
     private async Task<Outcome> Structure(Turn run, CancellationToken ct)
     {
         var s = run.State;
-        if (!await AiUsable(run, ct)) return await HeuristicStructure(run, HeuristicPlanner.Note, ct);
+        // a plan the model made is changed by the model; everything else is read by rules first
+        var revising = s.Parts.Count == 0 && s.Plan is not null && s.Instructions.Count > 0 && !s.FromText;
+        var read = s.Parts.Count > 0 ? null : await Read(run, ct);
+        if (read is not null && !revising && (read.Sure || s.Weighed && read.UnreadInstructions.Count == 0)) return UseReading(run, read);
+        if (!await AiUsable(run, ct)) return await WithoutModel(run, read, HeuristicPlanner.Note, ct);
         await Refresh(run, ct);
         var budget = await Budget(ct);
 
-        // a new instruction: the earlier answer revised, so the steps that stay keep their ids (and their answers)
-        if (s.Parts.Count == 0 && s.Plan is not null && s.Instructions.Count > 0 && s.StructureJson is { } earlier
-            && ComposerAgents.StructureRevision(earlier, run.Row.Description, s.Instructions, s.StructureHints, budget) is { } revision)
+        // a new instruction: the earlier answer revised, so the steps that stay keep their ids (and their answers); of a plan
+        // the rules read, only what they could not follow is asked
+        var (earlier, asked) = revising ? (s.StructureJson, s.Instructions)
+            : read is { UnreadInstructions.Count: > 0 } ? (PlanParser.StructureJson(read.Plan), read.UnreadInstructions) : (null, []);
+        if (earlier is not null && ComposerAgents.StructureRevision(earlier, run.Row.Description, asked, s.StructureHints, budget) is { } revision)
         {
             var revised = await Ask(run, ComposerStages.Structure, false, revision, ct);
             if (revised.Wait is { } w) return Waiting(w);
             if (revised.Json is not null && PlanParser.Structure(revised.Json) is { Steps.Count: > 0 } parsed)
             {
-                UseStructure(run, parsed.Steps, parsed);
-                return Continue(ComposerStages.Forms);
+                if ((revising ? s.Plan?.Steps : read?.Plan.Steps) is { } before) PlanParser.Keep(before, parsed.Steps);
+                s.PartsByModel = true;
+                return await Weigh(run, parsed.Steps, parsed, ct);
             }
-            return await HeuristicStructure(run, Why(revised, ComposerStages.Structure), ct);
+            return await WithoutModel(run, read, Why(revised, ComposerStages.Structure), ct);
         }
 
         // the description, whole or in parts that each fit one call
         if (s.Parts.Count == 0)
         {
             var room = ComposerAgents.StructurePartTokens(s.Instructions, budget);
-            if (!ComposerAgents.Roomy(room)) return await HeuristicStructure(run, HeuristicPlanner.Note, ct);
+            if (!ComposerAgents.Roomy(room)) return await WithoutModel(run, read, HeuristicPlanner.Note, ct);
             s.Parts = ComposerAgents.Parts(run.Row.Description, room);
             s.Part = 0;
             s.Draft = new ComposerPlan();
+            (s.PartsByModel, s.PartNotes) = (false, []);
         }
         var draft = s.Draft ??= new ComposerPlan();
         var called = false;
@@ -233,19 +258,101 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
                 if (answer.Json is not null) result = PlanParser.Structure(answer.Json);
                 // a whole description that gave no step is no answer; a part may only describe the case's information
                 if (result is { Steps.Count: 0 } && part is null) result = null;
-                if (result is not null) run.AiUsed = true;
+                if (result is not null) s.PartsByModel = true;
                 else s.Note(Why(answer, ComposerStages.Structure));
             }
             else if (!s.NoAi) s.Note(HeuristicPlanner.Note);
             // this part from its sentences when the model gave nothing usable for it
             result ??= FromSentences(text, last ? s.Instructions : [], await catalog.Load(run.Who, run.Row.WorkspaceId, ct), run.Row.Name);
             PlanParser.AppendSteps(draft, result);
-            foreach (var note in result.Notes) s.Note(note);
+            // (told only if this plan is kept)
+            s.PartNotes.AddRange(result.Notes);
             s.Part++;
         }
-        if (draft.Steps.Count == 0) return await HeuristicStructure(run, BadOutput(ComposerStages.Structure), ct);
-        UseStructure(run, draft.Steps, new PlanParser.StructureResult { Name = draft.Name, Summary = draft.Summary, CaseDue = draft.CaseDue });
+        if (draft.Steps.Count == 0) return await WithoutModel(run, await Read(run, ct), BadOutput(ComposerStages.Structure), ct);
+        var whole = new PlanParser.StructureResult { Name = draft.Name, Summary = draft.Summary, CaseDue = draft.CaseDue };
+        whole.Notes.AddRange(s.PartNotes);
+        return await Weigh(run, draft.Steps, whole, ct);
+    }
+
+    /// <summary>
+    /// The model's plan held to the person's words — what they do not say is taken out — and weighed against what the rules
+    /// read: the one that fits the text better is the plan, the rules' when they fit alike — a model that answered with less than the
+    /// rules read does not make a plan worse. Where the person asked for something the rules could not follow, the model's stands if it
+    /// changed something and fits no worse: what it was asked for is what it was asked for.
+    /// </summary>
+    private async Task<Outcome> Weigh(Turn run, List<PlanStep> steps, PlanParser.StructureResult from, CancellationToken ct)
+    {
+        var s = run.State;
+        var (ids, byModel) = (s.StepIds, s.PartsByModel);
+        UseStructure(run, steps, from);
+        var held = await reader.Hold(run.Who, s.Plan!, run.Row.Description, s.Instructions, ct);
+        // (the reading's own step ids: the answers belong to them)
+        s.StepIds = ids;
+        if (await Read(run, ct) is { } read && (read.Fit > held.Fit || read.Fit == held.Fit && !(byModel && read.UnreadInstructions.Count > 0 && Changed(read.Plan, s.Plan!))))
+        {
+            s.Weighed = true;
+            return UseReading(run, read);
+        }
+        s.StepIds = [];
+        foreach (var note in from.Notes) s.Note(note);
+        run.AiUsed |= byModel;
+        if (held.Dropped.Count > 0) s.Note(LeftOut(held.Dropped.Take(8)));
+        if (held.Missing.Count > 0) s.Note(NotInPlan(held.Missing));
+        s.StructureJson = PlanParser.StructureJson(s.Plan!);
         return Continue(ComposerStages.Forms);
+    }
+
+    /// <summary>A model's plan is another than the one the rules read: another step, somebody else, another condition or deadline — and not
+    /// another plan altogether, which answers no small wish.</summary>
+    private static bool Changed(ComposerPlan read, ComposerPlan model)
+    {
+        static string When(PlanCondition? c) => c is null ? "" : string.Join(',', ComposerText.Norm(c.Field), c.Op, ComposerText.Norm(c.Value), c.Step, c.Outcome, c.All.Count, c.Any.Count);
+        static string Line(PlanStep s) => string.Join('|', s.Kind, ComposerText.Norm(PlanParser.Said(s.Kind == StepKinds.Notify ? s.Notice?.To : s.Actor)), s.Due, s.Wait, s.OnReject ?? (s.Kind == StepKinds.Approval ? "end" : null), When(s.OnlyIf),
+            string.Join(',', s.Fills.Select(ComposerText.Norm).Order(StringComparer.Ordinal)));
+        var (one, other) = (PlanParser.Flatten(read.Steps).Select(Line).ToList(), PlanParser.Flatten(model.Steps).Select(Line).ToList());
+        if (one.SequenceEqual(other)) return false;
+        var kept = one.Count(other.Contains);
+        return kept * 2 >= one.Count;
+    }
+
+    /// <summary>What the rules read as the plan, with its forms: no agent is asked to make them again, and nothing is left for the
+    /// critic — what of the text is not in it is told instead.</summary>
+    private static Outcome UseReading(Turn run, ReadPlan read)
+    {
+        var s = run.State;
+        s.Plan = read.Plan;
+        s.FromText = true;
+        s.NoStartFields = read.NoStartFields;
+        s.StepIds = read.StepIds;
+        s.Quotes = read.Quotes;
+        s.StructureJson = PlanParser.StructureJson(read.Plan);
+        s.FormsJson = PlanParser.FormsJson(read.Plan);
+        s.Parts = [];
+        s.Part = 0;
+        s.Draft = null;
+        s.Reviewed = true;
+        if (string.IsNullOrWhiteSpace(read.Plan.Name) && s.Proposed?.Name is { } name)
+        {
+            read.Plan.Name = name;
+            if (read.Plan.Forms.FirstOrDefault(f => f.Role == FormRoles.Case) is { Existing: null } main) main.Title = PlanParser.CaseTitle(read.Plan);
+        }
+        // (what was proposed is still no word of theirs)
+        if (s.Proposed is { ByModel: true } && read.Proposed.Where(l => l != PlanParser.Subject).ToList() is { Count: > 0 } proposed) s.Note(Suggested(proposed.Select(l => "«" + l + "»")));
+        foreach (var done in read.Done) s.Note(done);
+        foreach (var note in read.Notes) s.Note(note);
+        if (read.Unread.Count > 0) s.Note(NotInPlan(read.Unread));
+        if (read.Doubts.Where(d => !read.Unread.Contains(d)).ToList() is { Count: > 0 } doubts) s.Note(Uncertain(doubts));
+        foreach (var said in read.UnreadInstructions) s.Note(NotFollowed(said));
+        return Continue(ComposerStages.Forms);
+    }
+
+    /// <summary>No model, or nothing usable from it: what the rules read, else the description's sentences.</summary>
+    private async Task<Outcome> WithoutModel(Turn run, ReadPlan? read, string note, CancellationToken ct)
+    {
+        if (read is null) return await HeuristicStructure(run, note, ct);
+        run.State.Note(note);
+        return UseReading(run, read);
     }
 
     /// <summary>A part of the description read as the no-AI path reads a description.</summary>
@@ -270,8 +377,9 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
             CaseDue = from.CaseDue ?? s.Plan?.CaseDue,
             Steps = steps,
         };
-        foreach (var note in from.Notes) s.Note(note);
         s.Plan = plan;
+        s.FromText = false;
+        s.StepIds = [];
         s.StructureJson = PlanParser.StructureJson(plan);
         s.Parts = [];
         s.Part = 0;
@@ -284,6 +392,8 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
         var snapshot = await catalog.Load(run.Who, run.Row.WorkspaceId, ct);
         var plan = HeuristicPlanner.Plan(run.Row.Description, s.Instructions, snapshot, run.Row.Name);
         s.Plan = plan;
+        s.FromText = false;
+        s.StepIds = [];
         s.StructureJson = PlanParser.StructureJson(plan);
         s.Parts = [];
         s.Part = 0;
@@ -298,6 +408,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
     {
         var s = run.State;
         if (s.Plan is not { } plan) return Continue(ComposerStages.Structure);
+        if (s.FromText) return await Suggest(run, plan, ct);
         if (!await AiUsable(run, ct)) return HeuristicForms(run, HeuristicPlanner.Note);
         await Refresh(run, ct);
         var budget = await Budget(ct);
@@ -356,6 +467,53 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
         return Continue(ComposerStages.Compile);
     }
 
+    /// <summary>
+    /// The forms of a plan the rules read came with it. What the text leaves open — a name for the process, what whoever starts
+    /// enters — the model may propose in one small call, told to the person as a proposal; without it the start form asks for
+    /// «شرح درخواست» and the process has a plain name.
+    /// </summary>
+    private async Task<Outcome> Suggest(Turn run, ComposerPlan plan, CancellationToken ct)
+    {
+        var s = run.State;
+        var nameless = string.IsNullOrWhiteSpace(plan.Name);
+        List<PlanField> fields = [];
+        string? name = null;
+        // (what was proposed once and taken away is not proposed again)
+        var bare = s.NoStartFields && s.Proposed is null;
+        if ((nameless && s.Proposed is null || bare) && await AiUsable(run, ct))
+        {
+            await Refresh(run, ct);
+            var asked = ComposerAgents.Missing(run.Row.Description, ComposerAgents.StepList(plan), nameless, bare, s.FormHints, await Budget(ct));
+            if (asked is not null)
+            {
+                var answer = await Ask(run, ComposerAgents.MissingAgent, false, asked, ct);
+                if (answer.Wait is { } w) return Waiting(w);
+                if (answer.Json is not null)
+                {
+                    name = nameless ? PlanParser.ProposedName(answer.Json, run.Row.Description) : null;
+                    if (bare) fields = PlanParser.ProposedFields(answer.Json, plan);
+                    run.AiUsed |= name is not null || fields.Count > 0;
+                }
+            }
+        }
+        if (nameless)
+        {
+            plan.Name = name ?? "فرایند پیشنهادی";
+            if (plan.Forms.FirstOrDefault(f => f.Role == FormRoles.Case) is { } main) main.Title = PlanParser.CaseTitle(plan);
+        }
+        if (s.NoStartFields)
+        {
+            var added = PlanParser.StartFields(plan, fields);
+            if (s.Proposed is null) s.Proposed = new ProposedStart { Name = name, Fields = added, ByModel = fields.Count > 0 };
+            s.Note(fields.Count > 0 ? Suggested(fields.Select(f => "«" + f.Label + "»")) : NoStartNote);
+        }
+        else if (name is not null) s.Proposed ??= new ProposedStart { Name = name };
+        s.NoStartFields = false;
+        s.StructureJson = PlanParser.StructureJson(plan);
+        s.FormsJson = PlanParser.FormsJson(plan);
+        return Continue(ComposerStages.Compile);
+    }
+
     private static void UseForms(Turn run, List<PlanForm> forms, bool fillGaps = false)
     {
         var s = run.State;
@@ -395,10 +553,38 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
     private async Task<Composition> CompileNow(Turn run, CancellationToken ct)
     {
         var snapshot = await catalog.Load(run.Who, run.Row.WorkspaceId, ct);
-        var composition = await compiler.Compile(run.Who, run.State.Plan!, snapshot, run.Row.ReadAnswers(),
+        var composition = await compiler.Compile(run.Who, run.State.Plan!, snapshot, Standing(run.Row.ReadAnswers(), run.State.Plan!),
             new CompileOptions { ProcessName = string.IsNullOrWhiteSpace(run.Row.Name) ? null : run.Row.Name.Trim() }, ct);
         composition.Issues.AddRange(run.State.ReviewNotes);
+        Quote(composition, run.State, run.Row.Description);
         return composition;
+    }
+
+    /// <summary>Each step of the preview with the person's own words it comes from.</summary>
+    public static void Quote(Composition composition, ComposerState state, string description)
+    {
+        var quotes = state is { FromText: true, Quotes.Count: > 0 } || state.Plan is null ? state.Quotes : SaidIn.Of(state.Plan, description, state.Instructions);
+        foreach (var step in composition.Steps) step.Said = quotes.GetValueOrDefault(step.Id);
+    }
+
+    /// <summary>The answers that still belong to the plan: one about who does a step was about the words of then («دبیرخانه») —
+    /// when an instruction gave the step to somebody else, it says nothing.</summary>
+    public static List<ComposerAnswer> Standing(List<ComposerAnswer> answers, ComposerPlan plan)
+    {
+        var steps = PlanParser.Flatten(plan.Steps).GroupBy(s => s.Id, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        return [.. answers.Where(a => a.About is null || Asked(a.QuestionId, steps) is not { } now || ComposerText.Norm(now) == ComposerText.Norm(a.About))];
+    }
+
+    /// <summary>The words for whom a question asks about: «actor:s3» a step's performer (or whom it tells), «actor:s3.escalation»
+    /// whom a late step is told to; null for other questions.</summary>
+    public static string? Asked(string questionId, IReadOnlyDictionary<string, PlanStep> steps)
+    {
+        if (!questionId.StartsWith("actor:", StringComparison.Ordinal)) return null;
+        var id = questionId["actor:".Length..];
+        const string escalation = ".escalation";
+        var late = id.EndsWith(escalation, StringComparison.Ordinal);
+        if (!steps.TryGetValue(late ? id[..^escalation.Length] : id, out var step)) return null;
+        return PlanParser.Said(late ? step.Escalation?.To : step.Kind == StepKinds.Notify ? step.Notice?.To : step.Actor) ?? "";
     }
 
     /// <summary>
@@ -415,7 +601,8 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
         if (errors.Count > 0)
         {
             var tasks = RepairTasks(errors);
-            if (tasks.Count > 0 && s.RepairRounds < ComposerStages.MaxRepairRounds && await AiUsable(run, ct))
+            // (a plan the rules read is no agent's answer: what is wrong with it is told, not guessed at)
+            if (tasks.Count > 0 && !s.FromText && s.RepairRounds < ComposerStages.MaxRepairRounds && await AiUsable(run, ct))
             {
                 s.RepairRounds++;
                 s.Repairs = tasks;
@@ -518,6 +705,7 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
         var parsed = PlanParser.Structure(json);
         if (parsed.Steps.Count == 0) return false;
         PlanParser.Currency(parsed.Steps, description);
+        PlanParser.Keep(plan.Steps, parsed.Steps);
         plan.Steps = parsed.Steps;
         if (parsed.Name is { } name) plan.Name = name;
         plan.Summary = parsed.Summary ?? plan.Summary;

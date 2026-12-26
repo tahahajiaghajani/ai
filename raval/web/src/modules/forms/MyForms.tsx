@@ -13,6 +13,7 @@ import { WithCode } from "@/components/forms/Bidi";
 import { formatJalali, relativeTime } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { can, conditionFields, useFormFields, type FormSummary } from "./api";
+import { GeneratedNotes, type GeneratedForm } from "./generated";
 
 interface Mine {
   forms: FormSummary[];
@@ -189,10 +190,13 @@ function FormPermissions({ form, onClose }: { form: FormSummary; onClose: () => 
 const slug = (s: string) =>
   s.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
 
-/** New form: blank, or generated from a Persian description (AI when available, rules otherwise). */
-function NewFormModal({ open, onClose, workspaceId, onCreated }: { open: boolean; onClose: () => void; workspaceId: string; onCreated: (id: string) => void }) {
+/** New form: blank, or generated from a Persian description with the organisation's own fields. When it already has a form
+ * like the one described, that form is shown first: a second one is made only when the person says so. */
+export function NewFormModal({ open, onClose, workspaceId, onCreated }: { open: boolean; onClose: () => void; workspaceId: string; onCreated: (id: string) => void }) {
   const [form] = Form.useForm();
   const [saving, setSaving] = useState(false);
+  /** Generated and waiting for the person's word, as there is a form like it (of the description it was made from). */
+  const [pending, setPending] = useState<{ of: string; gen: GeneratedForm } | null>(null);
   const start: "blank" | "ai" = Form.useWatch("start", form) ?? "blank";
   const submit = async (v: any) => {
     setSaving(true);
@@ -200,13 +204,19 @@ function NewFormModal({ open, onClose, workspaceId, onCreated }: { open: boolean
       let schema: any = undefined;
       let title = v.title;
       if (v.start === "ai") {
-        const gen = await api.post<{ schema: any; title: string; source: string; warnings: string[] }>("/forms/ai/generate", { workspaceId, description: v.description });
+        const confirmed = pending?.of === v.description ? pending!.gen : null;
+        const gen = confirmed ?? (await api.post<GeneratedForm>("/forms/ai/generate", { workspaceId, description: v.description }));
+        if (!confirmed && (gen.similar ?? []).length > 0) {
+          setPending({ of: v.description, gen });
+          return;
+        }
         schema = gen.schema;
         title = title || gen.title;
-        if (gen.source !== "ai") message.info("هوش مصنوعی در دسترس نبود؛ فیلدها با قواعد ساده از توصیف ساخته شدند.");
+        if (gen.warnings.length > 0) message.warning(gen.warnings[0]);
       }
       const r = await api.post<{ id: string }>("/forms", { workspaceId, key: v.key, title, description: v.start === "ai" ? undefined : v.description, kind: v.kind, schema });
       form.resetFields();
+      setPending(null);
       onCreated(r.id);
     } catch (e) {
       message.error(errorMessage(e));
@@ -215,9 +225,12 @@ function NewFormModal({ open, onClose, workspaceId, onCreated }: { open: boolean
     }
   };
   return (
-    <Modal title="فرم یا فهرست جدید" open={open} onCancel={onClose} onOk={() => form.submit()} okText="ساخت" confirmLoading={saving} destroyOnHidden>
+    <Modal title="فرم یا فهرست جدید" open={open} onCancel={() => { setPending(null); onClose(); }} onOk={() => form.submit()} okText={pending ? "با این حال ساخته شود" : "ساخت"} confirmLoading={saving} destroyOnHidden>
       <Form form={form} layout="vertical" onFinish={submit} initialValues={{ kind: "form", start: "blank" }}
-        onValuesChange={(ch) => { if (ch.title !== undefined && !form.isFieldTouched("key")) form.setFieldValue("key", slug(ch.title) || undefined); }}>
+        onValuesChange={(ch) => {
+          if (ch.title !== undefined && !form.isFieldTouched("key")) form.setFieldValue("key", slug(ch.title) || undefined);
+          if (ch.description !== undefined || ch.start !== undefined) setPending(null);
+        }}>
         <Form.Item name="kind" label="نوع">
           <Radio.Group options={[{ value: "form", label: "فرم (ثبت درخواست)" }, { value: "list", label: "فهرست (جدول داده)" }]} />
         </Form.Item>
@@ -234,6 +247,7 @@ function NewFormModal({ open, onClose, workspaceId, onCreated }: { open: boolean
           <Input.TextArea rows={start === "ai" ? 5 : 2}
             placeholder={start === "ai" ? "مثلاً: فرم درخواست وام شامل نام، کد ملی، شماره همراه، مبلغ وام، مدت بازپرداخت و توضیحات" : undefined} />
         </Form.Item>
+        {pending && <GeneratedNotes form={pending.gen} />}
       </Form>
     </Modal>
   );

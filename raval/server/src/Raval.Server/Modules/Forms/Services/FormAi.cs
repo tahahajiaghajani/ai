@@ -21,15 +21,16 @@ public sealed record ExtractInput(Guid? BlobId, string? Text);
 /// <summary>
 /// AI helpers of the form designer and the fill page, each with a non-AI path:
 /// <list type="bullet">
-/// <item>generate a form from a Persian description — the model answers a JSON schema-constrained outline that is
-/// validated and normalised here (keys, types, options, validators suggested from field names); without a model the
-/// description is split into fields by rules;</item>
+/// <item>generate a form from a Persian description — read by rules first: a description that lists its fields needs no model;
+/// for the rest the model answers a JSON schema-constrained outline, completed by what the description lists. The fields are
+/// made with what the organisation already has (<see cref="IFormDrafts"/>: a field it knows is that field, a list it has is
+/// pointed to, a form like it is named), its keys, types, options and validators suggested from the names otherwise;</item>
 /// <item>fill a form from a document — rules find Iranian identifiers, e-mails and dates; the model (when available)
 /// reads the text for the other fields. Fields marked sensitive are never described to the model, and identifiers of
 /// sensitive types are removed from the text it gets.</item>
 /// </list>
 /// </summary>
-public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, AuditService audit, BlobStore blobs, FormStore forms)
+public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, AuditService audit, BlobStore blobs, FormStore forms, IFormDrafts drafts)
 {
     // ================================================================== generate
 
@@ -61,6 +62,7 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
                         "type": { "type": "string", "enum": [{{string.Join(",", GenTypes.Select(t => "\"" + t + "\""))}}] },
                         "required": { "type": "boolean" },
                         "options": { "type": "array", "items": { "type": "string" } },
+                        "list": { "type": "string" },
                         "help": { "type": "string" }
                       },
                       "required": ["label", "type"]
@@ -82,7 +84,11 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
           ایمیل email، تاریخ date، مبلغ‌ها currency و توضیحات طولانی textarea را به کار ببر.
         - برای فیلدهای چندگزینه‌ای (select، radio، multiselect، checkboxes) گزینه‌ها را فارسی در options بنویس.
         - فیلدهای مرتبط را در بخش‌ها (sections) با عنوان مناسب گروه کن؛ فیلدهای ضروری را required بگذار.
+        - همهٔ اطلاعاتی را که کاربر نام برده بیاور، هر کدام یک بار و با همان نام.
+        - اگر فیلدی در «نام‌های موجود در سامانه» همان است، برچسب آن را عیناً بنویس؛ اگر مقدار از فهرستی موجود انتخاب می‌شود، عنوان آن فهرست را در list بنویس.
         """;
+
+    private const string HintsTitle = "نام‌های موجود در سامانه (فقط اگر به توصیف مربوط است به کار ببر):";
 
     public async Task<JsonObject> Generate(UserContext who, GenerateInput input, CancellationToken ct = default)
     {
@@ -94,80 +100,80 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
         if (description.Length > 4000) throw ApiException.Validation(new Dictionary<string, string[]> { ["description"] = ["توصیف حداکثر ۴۰۰۰ نویسه است."] });
 
         var warnings = new List<string>();
-        JsonNode? outline = null;
+        var draft = await drafts.Open(who, ws.Id, description, ct);
+        // «فرم … شامل نام، کد ملی و مبلغ»: everything is said, a model could only guess at more
+        var outline = draft.Said is { Whole: true } said ? said : null;
         var source = "rules";
-        if (ai.IsAvailable(AiCapability.Chat))
+        if (outline is null && ai.IsAvailable(AiCapability.Chat))
         {
             try
             {
-                outline = await ai.ChatJson([ChatMessage.System(GenPrompt), ChatMessage.User(description)], GenSchema(),
+                var json = await ai.ChatJson([ChatMessage.System(GenPrompt), ChatMessage.User(draft.Hints.Length == 0 ? description : $"{description}\n\n{HintsTitle}\n{draft.Hints}")], GenSchema(),
                     new AiCaller(who.Id, "forms.generate", AiPriority.Interactive), maxTokens: 3000, ct: ct);
-                source = "ai";
+                if (json is JsonObject o && Outline(o) is { } proposed)
+                {
+                    (outline, var added) = draft.Complete(proposed);
+                    source = "ai";
+                    if (added.Count > 0 && draft.Said.Fields.Any()) warnings.Add($"این فیلدها پیشنهاد هوش مصنوعی‌اند و در توصیف نیستند: {string.Join("، ", added.Select(x => $"«{x}»"))}.");
+                }
+                else warnings.Add("پاسخ مدل فیلد قابل استفاده‌ای نداشت؛ فرم با قواعد از توصیف ساخته شد.");
             }
-            catch (AiUnavailableException) { warnings.Add("هوش مصنوعی در دسترس نبود؛ فرم با قواعد ساده از توصیف ساخته شد."); }
-            catch (AiBusyException) { warnings.Add("صف هوش مصنوعی پر بود؛ فرم با قواعد ساده از توصیف ساخته شد."); }
-            catch (ApiException e) when (e.Code == "ai_bad_output") { warnings.Add("پاسخ مدل قابل استفاده نبود؛ فرم با قواعد ساده ساخته شد."); }
+            catch (AiUnavailableException) { warnings.Add("هوش مصنوعی در دسترس نبود؛ فرم با قواعد از توصیف ساخته شد."); }
+            catch (AiBusyException) { warnings.Add("صف هوش مصنوعی پر بود؛ فرم با قواعد از توصیف ساخته شد."); }
+            catch (ApiException e) when (e.Code == "ai_bad_output") { warnings.Add("پاسخ مدل قابل استفاده نبود؛ فرم با قواعد از توصیف ساخته شد."); }
         }
-        else warnings.Add("هوش مصنوعی راه‌اندازی نشده است؛ فرم با قواعد ساده از توصیف ساخته شد.");
-
-        (string Title, JsonObject Schema) result;
-        if (outline is JsonObject o && FromOutline(o) is { } built && CountFields(built.Schema) > 0) result = built;
-        else
+        else if (outline is null) warnings.Add("هوش مصنوعی راه‌اندازی نشده است؛ فرم با قواعد از توصیف ساخته شد.");
+        if (outline is null)
         {
-            if (source == "ai")
+            outline = draft.Said;
+            if (outline.Unread.Count > 0) warnings.Add($"این بخش از توصیف در فرم نیامده است: {string.Join("، ", outline.Unread.Take(4).Select(x => $"«{x}»"))}.");
+            if (!outline.Fields.Any())
             {
-                warnings.Add("پاسخ مدل فیلد قابل استفاده‌ای نداشت؛ فرم با قواعد ساده از توصیف ساخته شد.");
-                source = "rules";
+                warnings.Add("توصیف نمی‌گوید چه اطلاعاتی گرفته شود؛ «شرح درخواست» گذاشته شد. فیلدها را پس از «شامل» نام ببرید، یا خودتان بیفزایید.");
+                outline = outline with { Sections = [new OutlineSection(null, [new OutlineField("شرح درخواست", "textarea", true)])] };
             }
-            result = FromRules(description);
         }
-        var (title, schema) = result;
-        var issues = FormLinter.Lint(schema);
-        warnings.AddRange(issues.Select(i => i.Message));
-        await audit.Write(who, "forms.ai_generate", "workspace", ws.Id.ToString(), new { source, fields = CountFields(schema), length = description.Length }, ws.Id, ct: ct);
+        var form = draft.Make(outline);
+        warnings.AddRange(FormLinter.Lint(form.Schema).Select(i => i.Message));
+        warnings.AddRange(form.Notes);
+        await audit.Write(who, "forms.ai_generate", "workspace", ws.Id.ToString(), new { source, fields = CountFields(form.Schema), reused = form.Reused.Count, length = description.Length }, ws.Id, ct: ct);
         return new JsonObject
         {
-            ["title"] = title,
-            ["schema"] = schema,
+            ["title"] = form.Title,
+            ["schema"] = form.Schema,
             ["source"] = source,
-            ["warnings"] = new JsonArray(warnings.Distinct().Select(w => (JsonNode?)w).ToArray()),
+            ["warnings"] = new JsonArray([.. warnings.Distinct().Select(w => (JsonNode?)w)]),
+            // the organisation's own fields that were used, and its forms like this one
+            ["reused"] = new JsonArray([.. form.Reused.Select(l => (JsonNode?)l)]),
+            ["similar"] = new JsonArray([.. form.Similar.Select(f => (JsonNode?)new JsonObject { ["id"] = f.Id.ToString(), ["key"] = f.Key, ["title"] = f.Title, ["shared"] = f.Shared })]),
         };
     }
 
     private static int CountFields(JsonObject schema) => ParsedSchema.Parse((JsonObject)schema.DeepClone()).Entries.Count;
 
-    /// <summary>The model's outline → a schema (sections, keys, types, options), every value checked.</summary>
-    public static (string Title, JsonObject Schema)? FromOutline(JsonObject outline)
+    /// <summary>The model's outline with every value checked; null when it has no field.</summary>
+    public static FormOutline? Outline(JsonObject outline)
     {
-        var keys = new HashSet<string>(StringComparer.Ordinal);
-        var sections = new JsonArray();
-        var n = 0;
+        var sections = new List<OutlineSection>();
+        var labels = new HashSet<string>(StringComparer.Ordinal);
         foreach (var s in (outline["sections"] as JsonArray ?? []).OfType<JsonObject>())
         {
-            var comps = new JsonArray();
+            var fields = new List<OutlineField>();
             foreach (var f in (s["fields"] as JsonArray ?? []).OfType<JsonObject>())
             {
                 var label = PersianText.Clean(J.Str(f, "label"));
-                if (label.Length == 0) continue;
-                var type = J.Str(f, "type") is { } t && GenTypes.Contains(t) ? t : "text";
+                // (the same information twice is one field)
+                if (label.Length == 0 || labels.Count >= MaxFields || !labels.Add(PersianText.Normalize(label))) continue;
                 var options = (f["options"] as JsonArray ?? []).Select(J.Text).Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => PersianText.Clean(x)).Distinct().ToList();
-                comps.Add(Field(label, type, J.Str(f, "key"), J.Bool(f, "required"), options, J.Str(f, "help"), keys));
-                if (++n >= 80) break;
+                fields.Add(new OutlineField(label, J.Str(f, "type") is { } t && GenTypes.Contains(t) ? t : "text", J.Bool(f, "required"), options,
+                    PersianText.Clean(J.Str(f, "help")) is { Length: > 0 } help ? help : null, PersianText.Clean(J.Str(f, "list")) is { Length: > 0 } list ? list : null, J.Str(f, "key")));
             }
-            if (comps.Count == 0) continue;
-            sections.Add(new JsonObject
-            {
-                ["type"] = "section",
-                ["key"] = UniqueKey("section" + (sections.Count + 1), keys),
-                ["label"] = PersianText.Clean(J.Str(s, "title")) is { Length: > 0 } st ? st : "اطلاعات",
-                ["components"] = comps,
-            });
+            if (fields.Count > 0) sections.Add(new OutlineSection(PersianText.Clean(J.Str(s, "title")) is { Length: > 0 } st ? st : null, fields));
         }
-        if (sections.Count == 0) return null;
-        var components = sections.Count == 1 && sections[0] is JsonObject only ? (JsonArray)only["components"]!.DeepClone() : sections;
-        var title = PersianText.Clean(J.Str(outline, "title"));
-        return (title.Length == 0 ? "فرم جدید" : title, new JsonObject { ["components"] = components });
+        return sections.Count == 0 ? null : new FormOutline(PersianText.Clean(J.Str(outline, "title")) is { Length: > 0 } title ? title : "فرم جدید", sections, []);
     }
+
+    private const int MaxFields = 80;
 
     [GeneratedRegex(@"^\s*(?:[-*•·]|\d+[.)\-]|[۰-۹]+[.)\-])\s*")] private static partial Regex Bullet();
     [GeneratedRegex(@"\s*(?:شامل|با فیلدهای|با موارد|دارای|که باید|با اطلاعات)\s*[:：]?\s*", RegexOptions.None)] private static partial Regex Includes();
@@ -211,7 +217,7 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
         var f = new JsonObject { ["type"] = type, ["key"] = UniqueKey(k, keys), ["label"] = label };
         if (required) f["required"] = true;
         if (!string.IsNullOrWhiteSpace(help)) f["help"] = PersianText.Clean(help);
-        if (sensitive) { f["sensitive"] = true; f["mask"] = "last4"; }
+        if (sensitive) { f["sensitive"] = true; f["mask"] = type is "image" or "file" or "files" ? "all" : "last4"; }
         if (type is "select" or "radio" or "multiselect" or "checkboxes")
             f["options"] = new JsonArray(options.Select((o, i) => (JsonNode?)new JsonObject { ["value"] = OptionValue(o, i), ["label"] = o }).ToArray());
         if (type == "currency") f["showWords"] = true;
@@ -228,31 +234,79 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
     /// <summary>Validators and types suggested by a field's Persian name («کد ملی» → nationalCode, sensitive).</summary>
     public static (string? Type, bool Sensitive, List<string>? Options) Suggest(string label)
     {
-        var s = " " + PersianText.Normalize(label).Replace("‌", " ") + " ";
+        var s = " " + PersianText.Normalize(label).Replace("\u200c", " ") + " ";
+        var (type, options) = Typed(s);
+        return (type, HoldsIdentifier(s), options);
+    }
+
+    /// <summary>Words that open one («شبا» → «شبای …»), and whole words.</summary>
+    private static string[] Opening(params string[] words) => [.. words.Select(w => " " + PersianText.Normalize(w).Replace("\u200c", " "))];
+    private static string[] Whole(params string[] words) => [.. Opening(words).Select(w => w + " ")];
+
+    private static readonly string[] NationalCode = Opening("کد ملی", "شماره ملی", "کدملی"), Sheba = Opening("شبا"),
+        BankCard = Opening("کارت بانکی", "کارت عابربانک", "عابر بانک"), CardNumber = Whole("شماره کارت"),
+        // a staff card, a guest's card or a parking card has a number of its own
+        OtherCards = Opening("پرسنلی", "کارت ملی", "ورود", "تردد", "مهمان", "پارکینگ", "عضویت", "شناسایی", "گارانتی", "سوخت", "خودرو"),
+        // about one, not one: a day, a count, a reason, a kind
+        About = Whole("تاریخ", "تعداد", "علت", "دلیل", "زمان", "ساعت", "وضعیت", "نوع", "نام بانک", "بانک");
+
+    private static bool SaysCard(string s) => BankCard.Any(s.Contains) || CardNumber.Any(s.Contains) && !OtherCards.Any(s.Contains);
+
+    /// <summary>
+    /// The value holds a person's national code, an IBAN or a bank card, whatever type it has and whatever else it holds («نام و کد ملی
+    /// ضامن»، «تصویر کارت بانکی»): such a field is sensitive. «تاریخ انقضای کارت بانکی» is about one, unless it is named beside
+    /// something («تاریخ تولد و کد ملی»).
+    /// </summary>
+    private static bool HoldsIdentifier(string s)
+    {
+        if (!NationalCode.Any(s.Contains) && !Sheba.Any(s.Contains) && !SaysCard(s)) return false;
+        if (!About.Any(w => s.StartsWith(w, StringComparison.Ordinal))) return true;
+        var beside = s.IndexOf(" و ", StringComparison.Ordinal);
+        return beside >= 0 && NationalCode.Concat(Sheba).Concat(BankCard).Concat(CardNumber).Any(s[(beside + 2)..].Contains);
+    }
+
+    /// <param name="s">The label normalised, with a space on both sides.</param>
+    private static (string? Type, List<string>? Options) Typed(string s)
+    {
         // short patterns («سن») match whole words only; longer ones also as a word prefix («توضیح» → «توضیحات»)
         bool Has(params string[] words) => words.Select(PersianText.Normalize).Any(w => w.Length <= 2 ? s.Contains(" " + w + " ") : s.Contains(" " + w));
-        if (Has("کد ملی", "شماره ملی", "کدملی")) return ("nationalCode", true, null);
-        if (Has("شناسه ملی", "شناسهٔ ملی")) return ("legalId", false, null);
-        if (Has("شبا")) return ("sheba", true, null);
-        if (Has("شماره کارت", "کارت بانکی", "شمارهٔ کارت")) return ("card", true, null);
-        if (Has("موبایل", "تلفن همراه", "شماره همراه", "همراه")) return ("mobile", false, null);
-        if (Has("کد پستی", "کدپستی")) return ("postalCode", false, null);
-        if (Has("ایمیل", "پست الکترونیک", "رایانامه")) return ("email", false, null);
-        if (Has("تلفن", "تماس")) return ("phone", false, null);
-        if (Has("تاریخ و ساعت", "زمان دقیق")) return ("datetime", false, null);
-        if (Has("تاریخ")) return ("date", false, null);
-        if (Has("ساعت")) return ("time", false, null);
-        if (Has("مبلغ", "ریال", "تومان", "قیمت", "حقوق", "درآمد", "اقساط", "قسط", "هزینه", "بها")) return ("currency", false, null);
-        if (Has("درصد", "نرخ")) return ("percent", false, null);
-        if (Has("تعداد", "سن", "مدت", "تعداد ماه")) return ("number", false, null);
-        if (Has("امضا")) return ("signature", false, null);
-        if (Has("تصویر", "عکس")) return ("image", false, null);
-        if (Has("پیوست", "فایل", "مدرک", "اسکن")) return ("file", false, null);
-        if (Has("توضیح", "شرح", "نشانی", "آدرس", "دلیل", "علت", "یادداشت")) return ("textarea", false, null);
-        if (Has("جنسیت")) return (null, false, ["مرد", "زن"]);
-        if (Has("وضعیت تاهل", "وضعیت تأهل")) return (null, false, ["مجرد", "متأهل"]);
-        if (Has("واحد سازمانی", "شعبه")) return ("orgUnit", false, null);
-        return (null, false, null);
+        bool First(params string[] words) => words.Select(w => PersianText.Normalize(w).Replace("\u200c", " ")).Any(w => s.StartsWith(" " + w + " ", StringComparison.Ordinal));
+        bool Word(params string[] words) => words.Select(PersianText.Normalize).Any(w => s.Contains(" " + w + " ", StringComparison.Ordinal));
+        // the first word says what it is, whatever it is about: «تعداد همراهان» is a count, «تاریخ تماس» a day, «علت تغییر شماره همراه» a text
+        if (First("تعداد")) return ("number", null);
+        if (First("تاریخ") && !Has("تاریخ و ساعت")) return ("date", null);
+        if (First("علت", "دلیل", "شرح", "توضیح", "توضیحات", "نظر", "پاسخ", "ملاحظات", "گزارش", "متن", "یادداشت", "جمع‌بندی")) return ("textarea", null);
+        if (First("تصویر", "عکس")) return ("image", null);
+        if (First("نام", "عنوان", "نوع") && !First("نام شعبه", "نام واحد سازمانی")) return (null, null);
+        if (First("آخرین روز", "اولین روز") || First("روز") && s.Trim().Contains(' ') && !Has("هفته", "کاری")) return ("date", null);
+        if (First("زمان") && s.Trim().Contains(' ') && !Has("مورد نیاز", "لازم", "تقریبی", "انجام")) return ("datetime", null);
+        if (First("کیلومتر", "متراژ", "مساحت", "وزن", "سال", "ظرفیت") || First("مقدار", "میزان") && !Word("درست", "صحیح", "نادرست", "جدید", "قبلی", "فعلی", "رضایت", "تحصیلات", "اهمیت")) return ("number", null);
+        if (First("نامه", "پیش‌نویس", "پیشنویس", "پیش‌فاکتور", "فاکتور", "رسید", "صورت‌جلسه", "صورتجلسه", "نسخه", "معرفی‌نامه", "گواهی")) return ("file", null);
+        if (NationalCode.Any(s.Contains)) return ("nationalCode", null);
+        if (Has("شناسه ملی", "شناسهٔ ملی")) return ("legalId", null);
+        if (Sheba.Any(s.Contains)) return ("sheba", null);
+        if (SaysCard(s)) return ("card", null);
+        if (Has("موبایل", "تلفن همراه", "شماره همراه") || s.Contains(" همراه ", StringComparison.Ordinal)) return ("mobile", null);
+        if (Has("کد پستی", "کدپستی")) return ("postalCode", null);
+        if (Has("ایمیل", "پست الکترونیک", "رایانامه")) return ("email", null);
+        if (Has("تلفن", "شماره تماس") || s == " تماس ") return ("phone", null);
+        if (Has("تاریخ و ساعت", "زمان دقیق")) return ("datetime", null);
+        if (Has("تاریخ")) return ("date", null);
+        // «ساعت شروع»; «میزان ساعت اضافه‌کار» is how many
+        if (Has("ساعت")) return (First("میزان", "مجموع", "مدت", "جمع") ? "number" : "time", null);
+        if (Has("نرخ ارز") || First("ارزش", "اجاره", "شهریه", "سرمایه", "خسارت", "سپرده", "صرفه‌جویی", "کرایه", "پاداش", "جریمه", "ودیعه", "کارمزد", "حق بیمه", "حق‌الزحمه", "دستمزد", "مساعده", "بدهی", "مانده", "بودجه", "اعتبار باقی‌مانده", "میانگین فروش", "موجودی حساب", "موجودی خزانه", "موجودی صندوق"))
+            return ("currency", null);
+        if (Has("مبلغ", "ریال", "تومان", "قیمت", "درآمد", "اقساط", "قسط", "هزینه", "بها") || Word("حقوق")) return ("currency", null);
+        if (Has("درصد", "نرخ")) return ("percent", null);
+        if (Has("تعداد", "سن", "مدت", "تعداد ماه")) return ("number", null);
+        if (Has("امضا")) return ("signature", null);
+        if (Has("تصویر", "عکس")) return ("image", null);
+        if (Has("پیوست", "فایل", "مدرک") || Word("اسکن")) return ("file", null);
+        if (Has("توضیح", "شرح", "نشانی", "آدرس", "دلیل", "علت", "یادداشت")) return ("textarea", null);
+        if (Has("جنسیت")) return (null, ["مرد", "زن"]);
+        if (Has("وضعیت تاهل", "وضعیت تأهل")) return (null, ["مجرد", "متأهل"]);
+        if (Has("واحد سازمانی") || First("شعبه", "نام شعبه")) return ("orgUnit", null);
+        return (null, null);
     }
 
     private static readonly Dictionary<string, string> KnownKeys = new()

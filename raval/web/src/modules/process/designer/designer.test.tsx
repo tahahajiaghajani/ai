@@ -43,6 +43,30 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
+describe("a draft from a description", () => {
+  it("is asked for the process's workspace and says what it leaves to the person, beside the diagram", async () => {
+    const calls = fakeApi({
+      "GET /processes/p1": () => process(START_END),
+      "GET /processes/reference": () => reference,
+      "POST /processes/ai/generate": () => ({
+        xml: CHAIN, issues: [], ai: false, name: "درخواست مرخصی", variables: [{ key: "days", label: "تعداد روز", type: "number" }],
+        notes: ["منظور از «آقای محمدی» کدام شخص است؟ در مشخصات مرحله تعیین کنید."],
+        similar: [{ id: "p1", key: "leave", name: "درخواست مرخصی" }, { id: "p7", key: "leave-hourly", name: "مرخصی ساعتی" }],
+      }),
+    });
+    const page = await renderRoutes(routes, "/processes/p1/design?ai=1");
+    await waitFor(() => document.querySelector("textarea") !== null, "the description");
+    await act(async () => typeInto(document.querySelector("textarea")!, "کارمند درخواست می‌دهد و آقای محمدی تأیید می‌کند."));
+    await click(button(document.body, "ساخت پیش‌نویس"));
+    await waitFor(() => canvas.loaded.includes(CHAIN), "the draft in the canvas");
+    expect(calls.find((c) => c.path === "/processes/ai/generate")!.body).toEqual({ description: "کارمند درخواست می‌دهد و آقای محمدی تأیید می‌کند.", workspaceId: "w1" });
+    expect(page.div.textContent).toContain("منظور از «آقای محمدی» کدام شخص است؟");
+    // another process like it is one click away; this one itself is not named
+    expect(page.div.querySelector('a[href="/processes/p7"]')!.textContent).toBe("مرخصی ساعتی");
+    expect(page.div.querySelector('a[href="/processes/p1"]')).toBeNull();
+  });
+});
+
 describe("lint markers", () => {
   it("an element with an error is marked as an error even when it also has warnings", () => {
     const issues: LintIssue[] = [

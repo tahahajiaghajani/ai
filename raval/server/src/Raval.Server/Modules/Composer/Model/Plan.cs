@@ -67,6 +67,9 @@ public sealed class PlanStep
     /// <summary>approval: what a rejection does — end (default) | initiator (back to the initiator to correct, then this
     /// step again) | previous (back to the step before) | continue (on to the next step).</summary>
     public string? OnReject { get; set; }
+    /// <summary>approval, <see cref="OnReject"/> previous: the id of the earlier step it goes back to, when it is not the one right
+    /// before («اگر مدیر مالی رد کرد، به رئیس شعبه برگردد»).</summary>
+    public string? RejectTo { get; set; }
     /// <summary>The step happens only when this holds (else it is skipped).</summary>
     public PlanCondition? OnlyIf { get; set; }
     /// <summary>Outcomes besides approve/reject the step offers (Persian labels; the compiler makes the keys).</summary>
@@ -137,6 +140,11 @@ public sealed class PlanActor
     public string? Pick { get; set; }
     /// <summary>sameAs: the earlier step's id.</summary>
     public string? Step { get; set; }
+    /// <summary>Others who may do it instead («رئیس شعبه <em>یا</em> معاون شعبه»): whoever of them takes it first.</summary>
+    public List<PlanActor>? Or { get; set; }
+    /// <summary>What the description says right after these words, when it may be a name («مدیر مالی | حسین موسوی»): only the
+    /// directory reads it, to recognise a person it holds; it never reaches a model.</summary>
+    public string? After { get; set; }
 }
 
 public sealed class PlanEscalation
@@ -239,6 +247,11 @@ public sealed class PlanField
     public string? Existing { get; set; }
     /// <summary>lookup: the title of the list (a form of kind list) it points to.</summary>
     public string? Lookup { get; set; }
+    /// <summary>A Latin key proposed for a new field (the form agent's); without one it is made from the label.</summary>
+    public string? Key { get; set; }
+    /// <summary>Taken from a form of the organisation that marks it sensitive: the mark stays whatever becomes of that form, and its
+    /// options are nowhere in the plan. Never a model's to say.</summary>
+    public bool Sensitive { get; set; }
     public decimal? Min { get; set; }
     public decimal? Max { get; set; }
 }
@@ -249,4 +262,7 @@ public sealed class ComposerAnswer
     public string QuestionId { get; set; } = "";
     /// <summary>An option's value, or the person's own text when the question allows it.</summary>
     public string Value { get; set; } = "";
+    /// <summary>The words the question was about when it was answered (who does the step): when an instruction changes them, the
+    /// answer no longer stands.</summary>
+    public string? About { get; set; }
 }

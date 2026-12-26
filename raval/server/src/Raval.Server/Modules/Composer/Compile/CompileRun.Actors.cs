@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Raval.Core.Persian;
 using Raval.Modules.Bpm.Calendar;
 using Raval.Modules.Composer.Model;
+using Raval.Modules.Composer.Pipeline;
 
 namespace Raval.Modules.Composer.Compile;
 
@@ -54,7 +55,17 @@ internal sealed partial class CompileRun
             s.ActorReported = true;
             return;
         }
-        var resolution = await Resolve(actor!, s.Id, s);
+        if (Nameless(actor!) && !_answers.ContainsKey("actor:" + s.Id))
+        {
+            AskWho(s);
+            return;
+        }
+        if ((await InUnitOfField(s, actor!) ?? OfField(s, actor!)) is { } placed)
+        {
+            (s.Assignment, s.ActorDisplay, s.ActorResolved) = (placed.Rule, placed.Display, true);
+            return;
+        }
+        var resolution = actor!.Or is { Count: > 0 } ? await OneOf(actor, s.Id, s, $"شرح می‌گوید «{s.Name}» با «{{0}}» است. ", "انجام بدهد") : await Resolve(actor, s.Id, s);
         s.Assignment = resolution.Rule?.DeepClone() as JsonObject;
         s.ActorDisplay = resolution.Display is { Length: > 0 } d ? d : PersianText.Clean(actor!.Text);
         s.ActorResolved = resolution.Resolved;
@@ -66,6 +77,158 @@ internal sealed partial class CompileRun
             return;
         }
         if (Rule(s.Assignment) == "sameAs") CheckSameAs(s);
+    }
+
+    /// <summary>
+    /// «رئیس شعبه یا معاون شعبه»: whoever of them takes the task first — people, groups, units and roles of one unit go in one rule. Rules the
+    /// engine cannot join (a role near the initiator, somebody's manager) leave the first of them, and the person is asked which; so is
+    /// one of them nobody was found for. Their answer decides alone; one that names nobody leaves the question standing, saying so.
+    /// </summary>
+    /// <param name="questionStep">What the question is about: the step, or its escalation.</param>
+    /// <param name="said">What the text says of them, for the question ({0}: their names).</param>
+    private async Task<ActorResolution> OneOf(PlanActor actor, string questionStep, StepInfo s, string said, string does)
+    {
+        var note = "";
+        if (_answers.TryGetValue("actor:" + questionStep, out var answer) && answer.Length > 0)
+        {
+            var answered = await Find(Alone(actor), questionStep, s, answer);
+            if (answered is { Resolved: true, Unanswered: null })
+            {
+                foreach (var issue in answered.Issues) Add(issue with { Ref = issue.Ref ?? s.Id });
+                return answered;
+            }
+            note = answered.Unanswered is { } unknown ? unknown + " " : "";
+        }
+        var all = new List<(PlanActor Said, ActorResolution Found)>();
+        foreach (var one in actor.Or!.Prepend(Alone(actor))) all.Add((one, await Find(one, questionStep, s)));
+        foreach (var issue in all.SelectMany(x => x.Found.Issues)) Add(issue with { Ref = issue.Ref ?? s.Id });
+        string Called((PlanActor Said, ActorResolution Found) x) => x.Found is { Resolved: true, Display.Length: > 0 } ? x.Found.Display! : PersianText.Clean(x.Said.Text);
+        var names = string.Join(" یا ", all.Select(Called));
+        var found = all.Where(x => x.Found.Resolved).ToList();
+        if (found.Count == all.Count && found.All(x => Rule(x.Found.Rule) is "user" or "candidates" && x.Found.Rule!["includeSubUnits"] is null))
+        {
+            var principals = new JsonArray([.. found.SelectMany(x => x.Found.Rule!["principals"]!.AsArray()).DistinctBy(p => p!.ToJsonString()).Select(p => p!.DeepClone())]);
+            return new ActorResolution { Rule = new JsonObject { ["rule"] = "candidates", ["principals"] = principals }, Display = names };
+        }
+        var missing = all.Where(x => !x.Found.Resolved).Select(x => $"«{PersianText.Clean(x.Said.Text)}»").ToList();
+        Ask(new ComposerQuestion
+        {
+            Id = "actor:" + questionStep, Kind = "actor", About = s.Id, AllowText = true, Required = found.Count == 0,
+            Text = note + string.Format(System.Globalization.CultureInfo.InvariantCulture, said, names) + (missing.Count > 0 ? $"{string.Join(" و ", missing)} پیدا نشد؛ چه کسی {does}؟" : $"این‌ها در یک مرحله با هم گذاشته نمی‌شوند؛ کدام {does}؟"),
+            Options = [.. all.SelectMany(x => x.Found.Resolved ? OptionOf(x.Found) is { } o ? [o] : [] : x.Found.Question?.Options ?? []).DistinctBy(o => o.Value).Take(8)],
+        });
+        if (found.Count == 0) return new ActorResolution { Display = names, Question = new ComposerQuestion { Id = "actor:" + questionStep, Required = true } };
+        Warning($"«{s.Name}» فعلاً به «{Called(found[0])}» سپرده شد؛ شرح {string.Join(" و ", all.Where(x => x != found[0]).Select(x => $"«{Called(x)}»"))} را هم گفته است.", s.Id);
+        return new ActorResolution { Rule = found[0].Found.Rule, Display = Called(found[0]) };
+    }
+
+    /// <summary>Asks the directory about one of several, telling nothing of it yet.</summary>
+    private Task<ActorResolution> Find(PlanActor one, string questionStep, StepInfo s, string? answer = null) =>
+        directory.Resolve(who, one, new ResolveContext { StepId = questionStep, Answer = answer, Earlier = [.. s.Before.Select(b => b.Ref())], Catalog = catalog }, ct);
+
+    private static PlanActor Alone(PlanActor a) => new() { Text = a.Text, Kind = a.Kind, Name = a.Name, Unit = a.Unit, Levels = a.Levels, Pick = a.Pick, Step = a.Step, After = a.After };
+
+    /// <summary>Whoever a rule names, as an answer to «who does it».</summary>
+    private QuestionOption? OptionOf(ActorResolution of)
+    {
+        string? Text(string key) => of.Rule?[key] is JsonValue v && v.TryGetValue<string>(out var x) && x.Length > 0 ? x : null;
+        var value = Rule(of.Rule) switch
+        {
+            "initiatorRole" or "roleInUnit" => "role:" + Text("roleId"),
+            "initiator" => "initiator",
+            "initiatorManager" => "initiatorManager",
+            "previousAssigneeManager" => "previousManager",
+            "managerChain" => "managerChain:" + of.Rule!["levels"],
+            "unitManager" => Text("unitId") is { } unit ? "unitManager:" + unit : "unitManager",
+            "sameAs" => _all.FirstOrDefault(x => x.NodeId == Text("nodeId")) is { } step ? "step:" + step.Id : null,
+            _ when of.Rule?["principals"] is JsonArray { Count: 1 } one && one[0] is JsonObject p && p["type"]?.GetValue<string>() is { } type => (type == "org_unit" ? "unit" : type) + ":" + p["id"],
+            _ => null,
+        };
+        return value is null ? null : new QuestionOption(value, of.Display ?? value);
+    }
+
+    /// <summary>The plan has no words for who does it (the description names nobody).</summary>
+    private static bool Nameless(PlanActor a) =>
+        string.IsNullOrWhiteSpace(a.Text) && string.IsNullOrWhiteSpace(a.Name) && string.IsNullOrWhiteSpace(a.Unit) && string.IsNullOrWhiteSpace(a.Step)
+        && ((a.Kind ?? "").Trim() is var k && !new[] { ActorKinds.Initiator, ActorKinds.InitiatorManager, ActorKinds.PreviousManager, ActorKinds.ManagerChain, ActorKinds.UnitManager }.Contains(k, StringComparer.OrdinalIgnoreCase));
+
+    /// <summary>Most people of earlier steps offered for a step nobody was named for.</summary>
+    private const int MaxEarlier = 4;
+
+    /// <summary>«قرارداد امضا می‌شود»: nobody was named. Whoever did a step before it, whoever started or their manager may be picked,
+    /// or somebody named in the person's own words.</summary>
+    private void AskWho(StepInfo s)
+    {
+        s.ActorDisplay = "";
+        s.ActorReported = true;
+        var earlier = s.Before.Where(b => b is { Person: true, ActorResolved: true } && Unconditional(b) && Rule(b.Assignment) is not ("sameAs" or "initiator" or "initiatorManager"))
+            .DistinctBy(b => b.ActorDisplay).TakeLast(MaxEarlier).Reverse()
+            .Select(b => new QuestionOption("step:" + b.Id, b.ActorDisplay ?? b.Name, $"انجام‌دهندهٔ «{b.Name}»"));
+        Ask(new ComposerQuestion
+        {
+            Id = "actor:" + s.Id, Kind = "actor", About = s.Id, AllowText = true, Required = true,
+            Text = $"چه کسی «{s.Name}» را انجام می‌دهد؟ شرح کسی را برای آن نام نبرده است.",
+            Options = [.. earlier, new QuestionOption("initiator", InitiatorText), new QuestionOption("initiatorManager", "مدیر مستقیم آغازکننده")],
+        });
+    }
+
+    /// <summary>
+    /// «مدیر واحد مبدأ»، «کارشناس حقوقی واحد مقصد»: the unit is one the case names in a field («واحد مبدأ», entered before this step), not one of
+    /// the organisation by that name: the engine reads it from the case. Null when the words name no such field.
+    /// </summary>
+    /// <param name="question">What the person may have answered about instead: the step, or its escalation.</param>
+    private async Task<(JsonObject Rule, string Display)?> InUnitOfField(StepInfo s, PlanActor actor, string? question = null)
+    {
+        if (_answers.ContainsKey("actor:" + (question ?? s.Id))) return null;
+        var kind = (actor.Kind ?? "").Trim();
+        var manager = string.Equals(kind, ActorKinds.UnitManager, StringComparison.OrdinalIgnoreCase);
+        if (!manager && !string.Equals(kind, ActorKinds.Role, StringComparison.OrdinalIgnoreCase)) return null;
+        var words = Concerned(!string.IsNullOrWhiteSpace(actor.Unit) ? actor.Unit : manager ? actor.Name : null);
+        if (words.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length < 2) return null;
+        var fields = _forms.SelectMany(f => f.Fields).Where(f => f.Type == "orgUnit" && !f.Sensitive
+            && (f.EnteredBy is null || s.Before.Contains(f.EnteredBy)) && (Concerned(f.Label) == words || f.Aliases.Any(a => Concerned(a) == words))).ToList();
+        if (fields is not [var field]) return null;
+        if (manager)
+            return (new JsonObject { ["rule"] = "unitManager", ["unitFrom"] = "variable", ["unitVariable"] = field.Key }, $"مدیر «{field.Label}» (واحدی که در فرم انتخاب شده)");
+        // the role alone, then in that unit
+        var role = await directory.Resolve(who, new PlanActor { Text = actor.Name ?? actor.Text, Kind = ActorKinds.Role, Name = actor.Name ?? actor.Text },
+            new ResolveContext { StepId = s.Id, Earlier = [.. s.Before.Select(b => b.Ref())], Catalog = catalog }, ct);
+        var id = role.Rule?["roleId"] ?? (role.Rule?["principals"] is JsonArray { Count: 1 } one && one[0] is JsonObject p && p["type"]?.GetValue<string>() == "role" ? p["id"] : null);
+        if (id is null) return null;
+        var name = role.Rule?["roleName"]?.GetValue<string>() ?? (role.Rule?["principals"]?[0]?["name"]?.GetValue<string>()) ?? PersianText.Clean(actor.Name);
+        return (new JsonObject { ["rule"] = "roleInUnit", ["unitFrom"] = "variable", ["unitVariable"] = field.Key, ["roleId"] = id.DeepClone(), ["roleName"] = name },
+            $"سمت {name} در «{field.Label}» (واحدی که در فرم انتخاب شده)");
+    }
+
+    /// <summary>«واحد مربوط»، «واحد مذکور»، «واحد منتخب»: the unit the case is about, said one way.</summary>
+    private static string Concerned(string? words)
+    {
+        var said = ComposerText.Norm(words);
+        foreach (var end in new[] { " مربوط", " ذیربط", " ذی ربط", " مذکور", " منتخب", " انتخابی", " انتخاب شده", " مورد نظر" })
+            if (said.EndsWith(end, StringComparison.Ordinal)) return said[..^end.Length] + " مربوطه";
+        return said;
+    }
+
+    /// <summary>«کارمند» who is chosen in the case (a person field «کارمند», entered before this step), «واحد مربوطه» (a field of a unit): the engine reads them from
+    /// the case, a unit as its people. Null when no such field has that name.</summary>
+    private (JsonObject Rule, string Display)? OfField(StepInfo s, PlanActor actor, string? question = null)
+    {
+        if (_answers.ContainsKey("actor:" + (question ?? s.Id)) || !string.IsNullOrWhiteSpace(actor.Unit)) return null;
+        if (string.Equals((actor.Kind ?? "").Trim(), ActorKinds.Unit, StringComparison.OrdinalIgnoreCase))
+        {
+            var unit = Concerned(actor.Name ?? actor.Text);
+            return unit.Contains(' ') && _forms.SelectMany(f => f.Fields).Where(f => f.Type == "orgUnit" && !f.Sensitive && (f.EnteredBy is null || s.Before.Contains(f.EnteredBy))
+                    && (Concerned(f.Label) == unit || f.Aliases.Any(a => Concerned(a) == unit))).ToList() is [var chosen]
+                ? (new JsonObject { ["rule"] = "variable", ["variable"] = chosen.Key }, $"کارکنان واحدی که در «{chosen.Label}» انتخاب شده") : null;
+        }
+        if (!string.Equals((actor.Kind ?? "").Trim(), ActorKinds.Role, StringComparison.OrdinalIgnoreCase)) return null;
+        var name = Person(actor.Name ?? actor.Text);
+        return name.Length > 0 && _forms.SelectMany(f => f.Fields).Where(f => f.Type == "user" && !f.Sensitive && (f.EnteredBy is null || s.Before.Contains(f.EnteredBy))
+                && (Person(f.Label) == name || f.Aliases.Any(a => Person(a) == name))).ToList() is [var field]
+            ? (new JsonObject { ["rule"] = "variable", ["variable"] = field.Key }, $"شخصی که در «{field.Label}» انتخاب شده") : null;
+
+        // («نام جانشین» picks «جانشین»)
+        static string Person(string? words) => ComposerText.Norm(words) is var w && new[] { "نام و نام خانوادگی ", "نام خانوادگی ", "نام " }.FirstOrDefault(x => w.StartsWith(x, StringComparison.Ordinal)) is { } called ? w[called.Length..] : w;
     }
 
     /// <summary>A sameAs rule must name a person step done before this one on every path: the engine takes whoever did it.</summary>
@@ -142,6 +305,38 @@ internal sealed partial class CompileRun
             s.ActorResolved = true;
             return;
         }
+        // «به رئیس شعبه یا معاون شعبه خبر داده شود»: to each of them
+        if (actor.Or is { Count: > 0 } others)
+        {
+            var reached = new JsonArray();
+            var people = new List<string>();
+            var names = new List<string>();
+            var asked = false;
+            foreach (var one in others.Prepend(Alone(actor)))
+            {
+                // (an answer is about the one nobody was found for: the others stay)
+                var r = await Each(one, s.Id, s, asked);
+                if (r.Rule is not { } its) { asked = true; continue; }
+                s.ActorDisplay = r.Display is { Length: > 0 } called ? called : PersianText.Clean(one.Text);
+                var to = Recipients(its, s);
+                if (to is JsonArray some) { foreach (var x in some) if (!reached.Any(y => JsonNode.DeepEquals(x, y))) reached.Add(x?.DeepClone()); }
+                else people.Add(to.GetValue<string>());
+                names.Add(s.ActorDisplay);
+            }
+            // (people only the case knows go in one expression; beside names of the organisation the engine takes no such one)
+            if (reached.Count == 0 && people.Count > 0) s.NotifyTo = people.Count == 1 ? people[0] : "[" + string.Join(", ", people.Select(p => "(" + p + ")")) + "]";
+            else if (reached.Count > 0)
+            {
+                s.NotifyTo = reached;
+                if (people.Count > 0) Warning($"«{s.Name}» در یک پیام به همهٔ این‌ها نمی‌رسد ({string.Join("، ", names)})؛ برای کسی که پیش‌تر کاری در پرونده کرده است مرحلهٔ اطلاع‌رسانی جدا بگذارید.", s.Id);
+            }
+            if (names.Count > 0) { s.ActorDisplay = string.Join(" و ", names); s.ActorResolved = !asked; s.ActorReported = asked; return; }
+        }
+        if (OfField(s, actor) is { } chosen)
+        {
+            (s.NotifyTo, s.ActorDisplay, s.ActorResolved) = (Recipients(chosen.Rule, s), chosen.Display, true);
+            return;
+        }
         var resolution = await Resolve(actor, s.Id, s);
         s.ActorDisplay = resolution.Display is { Length: > 0 } d ? d : PersianText.Clean(actor.Text);
         if (resolution.Rule is not { } rule)
@@ -155,6 +350,17 @@ internal sealed partial class CompileRun
         }
         s.ActorResolved = true;
         s.NotifyTo = Recipients(rule, s);
+    }
+
+    /// <summary>One of several who are told: by its own words; when nobody is found for them, by the person's answer, else it is asked about
+    /// (once for all of them: one question, one answer).</summary>
+    private async Task<ActorResolution> Each(PlanActor one, string questionStep, StepInfo s, bool asked)
+    {
+        var r = await Find(one, questionStep, s);
+        if (!r.Resolved && !asked) return await Resolve(one, questionStep, s);
+        foreach (var issue in r.Issues) Add(issue with { Ref = issue.Ref ?? s.Id });
+        if (!r.Resolved) Warning($"«{PersianText.Clean(one.Text)}» برای «{s.Name}» پیدا نشد و خبری به او نمی‌رسد.", s.Id);
+        return r;
     }
 
     private JsonNode Recipients(JsonObject rule, StepInfo s)
@@ -188,7 +394,8 @@ internal sealed partial class CompileRun
                 return Performer(nodeId);
             case "expression" when Text("expression") is { } expression:
                 return JsonValue.Create(expression);
-            case "variable" when Text("variable") is { } variable:
+            // (a unit chosen in the case is no person a notice could be sent to)
+            case "variable" when Text("variable") is { } variable && !_forms.SelectMany(f => f.Fields).Any(f => f.Key == variable && f.Type == "orgUnit"):
                 return JsonValue.Create(variable);
         }
         // the closest the connector can say: whoever did an earlier step that had this same rule
@@ -273,9 +480,28 @@ internal sealed partial class CompileRun
                 continue;
             }
             level["action"] = action;
-            if (!IsSystemActor(e.To))
+            // «به مدیر مالی و معاون شعبه خبر داده شود»: a level for each of them; handed over, whoever of them takes it
+            if (action == "notify" && e.To is { Or.Count: > 0 })
             {
-                var resolution = await Resolve(e.To!, s.Id + ".escalation", s);
+                var levels = new JsonArray();
+                var asked = false;
+                foreach (var one in e.To.Or.Prepend(Alone(e.To)))
+                {
+                    var r = await Each(one, s.Id + ".escalation", s, asked);
+                    if (r.Rule is not { } its) { asked = true; continue; }
+                    var next = level.DeepClone().AsObject();
+                    next["to"] = its.DeepClone();
+                    levels.Add(next);
+                }
+                if (levels.Count == 0) Warning($"«{PlanParser.Said(e.To)}» برای پیگیری «{s.Name}» پیدا نشد؛ به مدیر انجام‌دهنده می‌رسد.", s.Id);
+                s.Escalations = levels.Count > 0 ? levels : [level];
+                continue;
+            }
+            // «اگر پاسخ نداد به مدیر آن واحد هشدار داده شود»: of the unit the case names
+            if (!IsSystemActor(e.To) && e.To!.Or is not { Count: > 0 } && (await InUnitOfField(s, e.To, s.Id + ".escalation") ?? OfField(s, e.To, s.Id + ".escalation")) is { } ofCase) level["to"] = ofCase.Rule;
+            else if (!IsSystemActor(e.To))
+            {
+                var resolution = e.To!.Or is { Count: > 0 } ? await OneOf(e.To, s.Id + ".escalation", s, $"شرح می‌گوید اگر «{s.Name}» دیر شد به «{{0}}» سپرده شود. ", "کار را بگیرد") : await Resolve(e.To, s.Id + ".escalation", s);
                 if (resolution.Rule is { } to && Rule(to) == "sameAs" && s.Before.All(b => !b.Person || b.NodeId != (to["nodeId"] is JsonValue nv && nv.TryGetValue<string>(out var nid) ? nid : null)))
                     Warning($"پیگیری «{s.Name}» به انجام‌دهندهٔ مرحله‌ای سپرده شده که پیش از آن انجام نمی‌شود؛ به مدیر انجام‌دهنده می‌رسد.", s.Id);
                 else if (resolution.Rule is { } to2) level["to"] = to2.DeepClone();

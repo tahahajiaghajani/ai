@@ -2,6 +2,7 @@ using Raval.App;
 using Raval.Core.Auth;
 using Raval.Core.Jobs;
 using Raval.Core.Modules;
+using Raval.Modules.Composer.Reading;
 using Raval.Modules.Composer.Store;
 
 namespace Raval.Modules.Composer.Pipeline;
@@ -14,6 +15,7 @@ public static class ComposerPipelineServices
     {
         services.AddScoped<ComposerStore>();
         services.AddScoped<ComposerAgents>();
+        services.AddScoped<IComposerReader, ComposerReader>();
         services.AddScoped<ComposerPipeline>();
         services.AddScoped<ComposerService>();
         services.AddScoped<ComposerCommit>();

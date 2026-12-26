@@ -101,6 +101,8 @@ public sealed class ComposedStep
     public string? Condition { get; set; }
     /// <summary>The compiled expression of that condition.</summary>
     public string? Expression { get; set; }
+    /// <summary>The person's own words the step comes from, as they wrote them, for whoever checks the draft; null when none say it.</summary>
+    public string? Said { get; set; }
 }
 
 /// <summary>Something the preview tells the person. Errors block commit.</summary>

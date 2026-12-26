@@ -22,6 +22,7 @@ using Raval.Modules.Bpm.Model;
 using Raval.Modules.Composer;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Composer.Pipeline;
+using Raval.Modules.Composer.Reading;
 using Raval.Tests.Bpm;
 using Raval.Tests.Infrastructure;
 
@@ -80,6 +81,9 @@ public class ComposerTestApp : IAsyncLifetime
                 s.RemoveAll<IPlanCompiler>();
                 s.AddSingleton<IPlanCompiler>(Compiler);
             }
+            s.RemoveAll<IComposerReader>();
+            s.AddScoped<ComposerReader>();
+            s.AddScoped<IComposerReader>(sp => new SwitchedReader(sp.GetRequiredService<ComposerReader>(), this));
             s.AddSingleton<RecordingHubLifetimeManager>();
             s.AddSingleton<Microsoft.AspNetCore.SignalR.HubLifetimeManager<Raval.Core.Realtime.LiveHub>>(sp => sp.GetRequiredService<RecordingHubLifetimeManager>());
         }, b => b.WebHost.UseTestServer());
@@ -91,6 +95,10 @@ public class ComposerTestApp : IAsyncLifetime
         await settings.Set(q, null);
         await Seed();
     }
+
+    /// <summary>Off: every description is one the rules cannot read, so the agents make the plan (a test of them). A model's plan is
+    /// held to the text either way.</summary>
+    public bool Rules { get; set; } = true;
 
     /// <summary>The real catalog, directory and compiler instead of the fakes (the evaluation and the knowledge tests).</summary>
     protected virtual bool Real => false;
@@ -112,6 +120,7 @@ public class ComposerTestApp : IAsyncLifetime
     /// <summary>The fakes as a test starts: a model that answers every agent well, a catalog, a compiler without issues.</summary>
     public void Reset()
     {
+        Rules = true;
         Ai.Reset();
         Catalog.Reset();
         Directory.Reset();
@@ -492,6 +501,17 @@ public static class Answers
     };
 }
 
+/// <summary>The server's own reader, whose reading a test of the agents switches off (<see cref="ComposerTestApp.Rules"/>).</summary>
+public sealed class SwitchedReader(ComposerReader inner, ComposerTestApp app) : IComposerReader
+{
+    public Task<ReadPlan?> Read(UserContext who, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids,
+        CatalogSnapshot catalog, IReadOnlyList<PlanField>? proposed = null, CancellationToken ct = default) =>
+        app.Rules ? inner.Read(who, description, instructions, name, ids, catalog, proposed, ct) : Task.FromResult<ReadPlan?>(null);
+
+    public Task<HeldPlan> Hold(UserContext who, ComposerPlan plan, string description, IReadOnlyList<string> instructions, CancellationToken ct = default) =>
+        inner.Hold(who, plan, description, instructions, ct);
+}
+
 public sealed class FakeCatalog : IComposerCatalog
 {
     private int _loads;
@@ -524,8 +544,17 @@ public sealed class FakeDirectory : IComposerDirectory
 {
     private int _hints;
     public int HintCalls => _hints;
+    /// <summary>The names the rules read a description by: roles, groups, units, skills and people (kind, name).</summary>
+    public List<(string Kind, string Name)> Named { get; } = [];
 
-    public void Reset() => _hints = 0;
+    public void Reset()
+    {
+        _hints = 0;
+        Named.Clear();
+    }
+
+    public Task<IReadOnlyList<DirectoryHint>> Names(UserContext who, string text, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<DirectoryHint>>([.. Named.Select(n => new DirectoryHint(n.Kind, n.Name))]);
 
     public Task<ActorResolution> Resolve(UserContext who, PlanActor actor, ResolveContext context, CancellationToken ct = default) =>
         Task.FromResult(new ActorResolution { Display = actor.Text, Rule = new JsonObject { ["rule"] = "initiator" } });
@@ -570,6 +599,8 @@ public sealed class FakeCompiler : IPlanCompiler
         ForcedProcessKey = null;
         lock (_calls) _calls.Clear();
     }
+
+    public DraftedForm Form(UserContext who, ComposerPlan plan, CatalogSnapshot catalog) => throw new NotSupportedException();
 
     public Task<Composition> Compile(UserContext who, ComposerPlan plan, CatalogSnapshot catalog, IReadOnlyList<ComposerAnswer> answers,
         CompileOptions options, CancellationToken ct = default)

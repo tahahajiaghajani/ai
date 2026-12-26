@@ -53,6 +53,7 @@ export function DesignerPage() {
   const [selected, setSelected] = useState<any>(null);
   const [dirty, setDirty] = useState(false);
   const [issues, setIssues] = useState<LintIssue[] | null>(null);
+  const [drafted, setDrafted] = useState<ProcessDraft | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [matrix, setMatrix] = useState<{ open: boolean; key?: string }>({ open: false });
   const [publishOpen, setPublishOpen] = useState(false);
@@ -210,6 +211,7 @@ export function DesignerPage() {
         <BpmnModelerView ref={canvas} xml={xml} onSelect={setSelected} onChange={() => { edits.current++; setDirty(true); }} onError={(m) => message.error(m)} />
         <div className="raval-props">
           {modeler && <PropertiesPanel modeler={modeler} element={selected} workspaceId={p?.workspaceId} onOpenMatrix={(key) => setMatrix({ open: true, key })} />}
+          {drafted && (drafted.notes.length > 0 || drafted.similar.length > 0) && <DraftNotes draft={drafted} self={p.id} onClose={() => setDrafted(null)} />}
           {issues && (
             <>
               <Typography.Title level={5} style={{ marginTop: 16 }}>نتیجهٔ بررسی</Typography.Title>
@@ -225,22 +227,52 @@ export function DesignerPage() {
         </Typography.Paragraph>
         <Input.TextArea rows={3} placeholder="شرح تغییرات این نسخه" value={note} onChange={(e) => setNote(e.target.value)} />
       </Modal>
-      <AiDraftModal open={aiOpen} onClose={() => setAiOpen(false)} onDraft={(x, list) => { setXml(x); setDirty(true); setIssues(list); setAiOpen(false); }} />
+      <AiDraftModal open={aiOpen} workspaceId={p.workspaceId} onClose={() => setAiOpen(false)}
+        onDraft={(d) => { setXml(d.xml); setDirty(true); setIssues(d.issues); setDrafted(d); setAiOpen(false); }} />
       {perm && <PermissionsPanel securableId={p.securableId} open onClose={() => setPerm(false)} title={`دسترسی‌های «${p.name}»`} rowFields={INSTANCE_ROW_FIELDS} />}
     </div>
   );
 }
 
+/** The process agent's draft (`POST /api/processes/ai/generate`, docs/spec/COMPOSER.md §9). */
+export interface ProcessDraft {
+  xml: string;
+  issues: LintIssue[];
+  /** A model's answer is in it (else the rules read the whole description). */
+  ai: boolean;
+  /** What was decided or left open: whom the directory does not settle, the information no form holds yet … */
+  notes: string[];
+  name: string;
+  variables: { key: string; label: string; type: string }[];
+  similar: { id: string; key: string; name: string }[];
+}
+
+/** What the draft leaves to the person, beside the diagram until they close it. */
+function DraftNotes({ draft, self, onClose }: { draft: ProcessDraft; self: string; onClose: () => void }) {
+  const similar = draft.similar.filter((x) => x.id !== self);
+  return (
+    <Alert type="info" showIcon closable={{ onClose }} style={{ marginTop: 16 }} title="پیش‌نویس از شرح شما"
+      description={
+        <>
+          <ul style={{ margin: 0, paddingInlineStart: 18 }}>{draft.notes.map((n) => <li key={n}>{n}</li>)}</ul>
+          {similar.length > 0 && (
+            <div style={{ marginTop: 6 }}>
+              فرایندهای مشابه: {similar.map((x, i) => <span key={x.id}>{i > 0 && "، "}<a href={`/processes/${x.id}`} target="_blank" rel="noreferrer">{x.name}</a></span>)}
+            </div>
+          )}
+        </>
+      } />
+  );
+}
+
 /** «ساخت پیش‌نویس از شرح فارسی»: the result opens in the designer and is never published automatically. */
-export function AiDraftModal({ open, onClose, onDraft }: { open: boolean; onClose: () => void; onDraft: (xml: string, issues: LintIssue[]) => void }) {
+export function AiDraftModal({ open, workspaceId, onClose, onDraft }: { open: boolean; workspaceId?: string; onClose: () => void; onDraft: (draft: ProcessDraft) => void }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const generate = async () => {
     setBusy(true);
     try {
-      const r = await api.post<{ xml: string; issues: LintIssue[]; ai: boolean; note?: string }>("/processes/ai/generate", { description: text });
-      if (r.note) message.info(r.note);
-      onDraft(r.xml, r.issues);
+      onDraft(await api.post<ProcessDraft>("/processes/ai/generate", { description: text, workspaceId }));
       setText("");
     } catch (e) {
       message.error(errorMessage(e));

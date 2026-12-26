@@ -53,11 +53,11 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
 
     public async Task<ActorResolution> Resolve(UserContext who, PlanActor actor, ResolveContext context, CancellationToken ct = default)
     {
-        var run = new Run(this, db, who, actor, context, ct);
+        var run = new Run(db, who, actor, context, ct);
         return await run.Go();
     }
 
-    private sealed class Run(ComposerDirectory dir, Db db, UserContext who, PlanActor actor, ResolveContext context, CancellationToken ct)
+    private sealed class Run(Db db, UserContext me, PlanActor actor, ResolveContext context, CancellationToken ct)
     {
         private CatalogSnapshot Catalog => context.Catalog;
         private bool Directory => Catalog.CanViewDirectory;
@@ -85,7 +85,7 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
         {
             var issues = _issues.Concat(r.Issues).ToList();
             if (r.Question is { } q && _answerNote is { } note) q.Text = note + " " + q.Text;
-            return new ActorResolution { Rule = r.Rule, Display = r.Display, Question = r.Question, Issues = issues };
+            return new ActorResolution { Rule = r.Rule, Display = r.Display, Question = r.Question, Issues = issues, Unanswered = _answerNote };
         }
 
         // ---------------------------------------------------------------- answers
@@ -216,6 +216,8 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
         private async Task<ActorResolution> PersonByName(string name, string? unit)
         {
             var n = ComposerText.Name(name);
+            // «بعد من تأیید می‌کنم»: whoever writes the description, whom they may always name
+            if (ComposerText.Norm(name) == Reading.WriterText.Writer && await User(me.Id) is { } writer) return Person(writer);
             if (!Directory) return NoDirectory("شخص");
             if (n.Length == 0) return Ask($"«{Words}» کیست؟", [], allowText: true);
             var people = await Users(n);
@@ -395,16 +397,38 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
 
         private async Task<ActorResolution> RoleByName(string name, string? unit)
         {
-            // «مدیر مالی حسین موسوی»: a person named in full in the words is that person
-            if (Directory && await NamedInFull(Words) is { } named) return Person(named);
+            // «مدیر مالی حسین موسوی»: a person named in full in the words, or right after them, is that person
+            if (Directory && await NamedInFull(Words + " " + PersianText.Clean(actor.After)) is { } named) return Person(named);
             var n = ComposerText.Name(name);
             var (roles, rest) = FindRole(n);
+            // «مدیر منابع انسانی خانم رضایی»: the one called so whose title is that
+            if (roles.Count == 1 && Directory && await Titled(roles[0], rest + " " + actor.After) is { } titled) return Person(titled);
             if (roles.Count == 1) return await RoleRule(roles[0], !string.IsNullOrWhiteSpace(unit) ? unit : rest);
             if (roles.Count > 1)
                 return Ask($"منظور از «{Words}» کدام سمت است؟", roles.Take(MaxOptions).Select(RoleOption).ToList(), allowText: true);
             if (await Other(n, unit, skip: ActorKinds.Role) is { } other) return other;
             return Ask($"سمتی به نام «{Words}» پیدا نشد؛ منظور کدام سمت است؟",
                 Nearest(Catalog.Roles, r => r.Name, n).Select(RoleOption).ToList(), allowText: true);
+        }
+
+        /// <summary>
+        /// The one active person whose family name the words hold and whose own title is the role's name; null for none or several. By what
+        /// the directory shows everyone who may browse it: who <em>holds</em> a role is the organisation chart's (ManageOrgChart,
+        /// ManageUsers), and finding a name here would confirm it to anybody.
+        /// </summary>
+        private async Task<UserRow?> Titled(CatalogRole role, string words)
+        {
+            var said = ComposerText.Norm(words);
+            if (said.Length == 0) return null;
+            var named = await db.Query<UserRow>("""
+                select u.id, u.display_name, u.title, ou.name as unit_name
+                from iam.users u left join iam.org_units ou on ou.id = u.org_unit_id and ou.deleted_at is null
+                where u.deleted_at is null and u.status = 'active' and position(' ' in btrim(u.display_name)) > 0 and btrim(coalesce(u.title, '')) <> ''
+                  and (' ' || @said || ' ') like '% ' || core.fa_normalize(substring(btrim(u.display_name) from position(' ' in btrim(u.display_name)) + 1)) || ' %'
+                order by u.display_name, u.id limit 200
+                """, new { said }, ct);
+            return named.Where(u => ComposerText.Words(u.DisplayName) is { Length: > 1 } name && ComposerText.ContainsWords(said, string.Join(' ', name[1..]))
+                && (ComposerText.ContainsWords(u.Title, role.Name) || ComposerText.ContainsWords(role.Name, u.Title))).ToList() is [var one] ? one : null;
         }
 
         /// <summary>
@@ -671,6 +695,44 @@ public sealed class ComposerDirectory(Db db, AccessService access) : IComposerDi
         return [.. found.OrderByDescending(f => f.Score).ThenBy(f => f.Hint.Name, StringComparer.Ordinal)
             .DistinctBy(f => (f.Hint.Kind, f.Hint.Name)).Take(max).Select(f => f.Hint)];
     }
+
+    /// <summary>Most people named in full in one description.</summary>
+    private const int MaxNamed = 50;
+
+    public async Task<IReadOnlyList<DirectoryHint>> Names(UserContext who, string text, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return [];
+        var directory = who.IsSystem || who.User is not null && (await access.Global(who, ct)).Has(Perm.ViewDirectory);
+        var found = new List<DirectoryHint>();
+        foreach (var name in await db.Query<string>("select name from iam.roles order by name, id limit 2000", ct: ct)) found.Add(new DirectoryHint("role", name));
+        foreach (var name in await db.Query<string>("select name from iam.skills where deleted_at is null order by name, id limit 2000", ct: ct)) found.Add(new DirectoryHint("skill", name));
+        if (!directory) return found;
+        // a group or a unit is worth reading by when the text holds a word that tells it from the others («ونک», not «شعبه»)
+        var words = ComposerText.Words(text).ToHashSet(StringComparer.Ordinal);
+        bool Said(string name) => ComposerText.Words(name) is { Length: > 0 } parts
+            && (parts.All(p => Common.Contains(p)) ? parts.All(words.Contains) : parts.Any(p => p.Length > 1 && !Common.Contains(p) && (words.Contains(p) || words.Any(w => w.Length > 3 && p.Length > 3 && (w.StartsWith(p, StringComparison.Ordinal) || Near1(w, p))))));
+        foreach (var name in await db.Query<string>("select name from iam.groups where deleted_at is null order by name, id limit 2000", ct: ct))
+            if (Said(name)) found.Add(new DirectoryHint("group", name));
+        foreach (var name in await db.Query<string>("select name from iam.org_units where deleted_at is null order by name, id limit 5000", ct: ct))
+            if (Said(name)) found.Add(new DirectoryHint("unit", name));
+        // (a shared name is one name: the directory asks which of them is meant)
+        var t = ComposerText.Norm(text);
+        found.AddRange((await db.Query<string>("""
+            select distinct btrim(u.display_name) from iam.users u
+            where u.deleted_at is null and u.status = 'active' and position(' ' in btrim(u.display_name)) > 0
+              and (' ' || @t || ' ') like '% ' || core.fa_normalize(btrim(u.display_name)) || ' %'
+            order by 1 limit @max
+            """, new { t, max = MaxNamed }, ct)).Where(n => ComposerText.ContainsWords(t, n)).Select(n => new DirectoryHint("person", n)));
+        return found;
+    }
+
+    /// <summary>Words units and groups have in common.</summary>
+    private static readonly HashSet<string> Common = [.. new[] { "اداره", "واحد", "بخش", "دایره", "گروه", "تیم", "شعبه", "شعب", "مدیریت", "امور", "معاونت", "دفتر", "کمیته", "کمیسیون",
+        "ستاد", "مرکز", "مرکزی", "بانک", "و", "کارشناسان", "منطقه", "استان", "سرپرستی", "کل", "میز" }.Select(ComposerText.Norm)];
+
+    /// <summary>One letter more, less or other: a word misspelt.</summary>
+    private static bool Near1(string a, string b) =>
+        a.Length > 4 && b.Length > 4 && a[0] == b[0] && Math.Abs(a.Length - b.Length) <= 1 && ComposerText.Similarity(a, b) >= 0.6;
 
     /// <summary>How strongly a text mentions a name: 1 when it holds the name's words (also without a leading «گروه/واحد»),
     /// else the best similarity of the name to a run of as many words of the text, when near; 0 when not mentioned.</summary>

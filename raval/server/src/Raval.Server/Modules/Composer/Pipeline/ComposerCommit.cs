@@ -196,7 +196,7 @@ public sealed partial class ComposerCommit(Db db, ComposerStore store, ComposerS
     private async Task<(Composition Composition, List<string> Notes)> Compile(UserContext who, CompositionRow row, ComposerState state,
         CatalogSnapshot snapshot, string? processName, string? processKey, bool existing, CancellationToken ct)
     {
-        var answers = row.ReadAnswers();
+        var answers = ComposerPipeline.Standing(row.ReadAnswers(), state.Plan!);
         var takenForms = new HashSet<string>(StringComparer.Ordinal);
         var takenProcesses = new HashSet<string>(StringComparer.Ordinal);
         Dictionary<string, string>? firstKeys = null;
@@ -206,6 +206,7 @@ public sealed partial class ComposerCommit(Db db, ComposerStore store, ComposerS
             {
                 ProcessName = processName, ProcessKey = processKey, TakenFormKeys = takenForms, TakenProcessKeys = takenProcesses,
             }, ct);
+            ComposerPipeline.Quote(composition, state, row.Description);
             var newForms = composition.Forms.Where(f => f.Status != "existing").ToList();
             firstKeys ??= newForms.GroupBy(f => f.Ref).ToDictionary(g => g.Key, g => g.First().Key);
             var formKeys = newForms.Select(f => f.Key).Distinct().ToArray();
@@ -311,22 +312,23 @@ public sealed partial class ComposerCommit(Db db, ComposerStore store, ComposerS
             catch (Exception e)
             {
                 log.LogWarning(e, "composer: the form {Form} of a failed commit is removed without the person's rights", formId);
-                if (await Force("update forms.forms set deleted_at = now(), status = 'archived', updated_at = now() where id = @id and deleted_at is null", formId))
-                    forced.Add(new { form = formId });
+                if (await Forced(() => forms.Withdraw(formId, CancellationToken.None), formId)) forced.Add(new { form = formId });
             }
         }
         if (forced.Count > 0) await Audited(who, "composer.undone", compositionId, new { compositionId, removed = forced }, workspaceId);
     }
 
     /// <summary>A compensating write of the undo, outside the person's rights; false when it changed nothing or failed (logged).</summary>
-    private async Task<bool> Force(string sql, Guid id, object? args = null)
+    private Task<bool> Force(string sql, Guid id, object? args = null) => Forced(async () =>
     {
-        try
-        {
-            var p = new Dapper.DynamicParameters(args);
-            p.Add("id", id);
-            return await db.Exec(sql, p, CancellationToken.None) > 0;
-        }
+        var p = new Dapper.DynamicParameters(args);
+        p.Add("id", id);
+        return await db.Exec(sql, p, CancellationToken.None) > 0;
+    }, id);
+
+    private async Task<bool> Forced(Func<Task<bool>> write, Guid id)
+    {
+        try { return await write(); }
         catch (Exception e)
         {
             log.LogError(e, "composer: the undo of a failed commit could not change {Id}", id);

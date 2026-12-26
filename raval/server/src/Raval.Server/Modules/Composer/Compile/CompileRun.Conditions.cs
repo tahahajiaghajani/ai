@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using Raval.Core.Persian;
 using Raval.Modules.Composer.Model;
+using Raval.Modules.Composer.Pipeline;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Services;
 
@@ -458,6 +459,12 @@ internal sealed partial class CompileRun
             return null;
         }
         var v = amount.Value;
+        // «بیشتر از یک سال» of a number counted in months
+        if (f.Type is not ("currency" or "percent") && TimeMeasure.Of(text) is { } said && TimeUnit(f.Label, f.Plan?.Help, f.Aliases) is { } unit && unit != said)
+        {
+            v = Math.Round(v * TimeMeasure.Factor(said, unit), 4);
+            Info($"«{text}» برای «{f.Label}» به {unit} سنجیده می‌شود: {CompileText.Number(v)} {unit}.", reference);
+        }
         if (amount.Toman)
         {
             if (f.Type == "currency")
@@ -468,6 +475,19 @@ internal sealed partial class CompileRun
             else Warning($"«{f.Label}» مبلغ ریالی نیست؛ «تومان» در «{text}» نادیده گرفته شد.", reference);
         }
         return PersianAmount.Literal(v);
+    }
+
+    /// <summary>
+    /// What a number of the case counts time in: what its label or its help says («تعداد روز», «به ماه»), else the smallest unit its conditions
+    /// name («یک سال» and «شش ماه»: months); null when nothing names one. A number has no unit of its own: the form tells it to whoever enters it.
+    /// </summary>
+    private string? TimeUnit(string label, string? help, IEnumerable<string> aliases)
+    {
+        if (ComposerText.Words(help) is [.., "به", var by] && TimeMeasure.Of(by) is { } told) return told;
+        if (ComposerText.Words(label) is ["تعداد" or "میزان" or "مدت", var of, ..] && TimeMeasure.Of(of) is { } counted) return counted;
+        var names = aliases.Append(label).Select(ComposerText.Norm).ToHashSet(StringComparer.Ordinal);
+        return TimeMeasure.Smallest(Reading.TextEvidence.Conditions(PlanParser.Flatten(plan.Steps)).Where(c => names.Contains(ComposerText.Norm(c.Field)))
+            .SelectMany(c => c.Values.Append(c.Value ?? "")).Select(TimeMeasure.Of).OfType<string>().Distinct());
     }
 
     /// <summary>An option's value by its label (or value); a label no option has is an error (unknown_option).</summary>

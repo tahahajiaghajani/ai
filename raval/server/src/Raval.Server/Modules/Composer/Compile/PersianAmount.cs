@@ -46,19 +46,41 @@ internal static class PersianAmount
     private static Dictionary<string, decimal> Words(Dictionary<string, decimal> words) =>
         words.ToDictionary(kv => PersianText.Normalize(kv.Key), kv => kv.Value, StringComparer.Ordinal);
 
+    /// <summary>The largest number read: ten times it (tomans in rials) and its scales stay far within a decimal. Past it the text is no
+    /// amount (an account's digits, a slip of the finger).</summary>
+    private const decimal Most = 1_000_000_000_000_000_000_000m;
+
     public static bool TryParse(string? text, out Result result)
     {
         result = default;
         if (string.IsNullOrWhiteSpace(text)) return false;
+        try { return Parse(text, out result) && Math.Abs(result.Value) <= Most; }
+        catch (OverflowException) { result = default; return false; }
+    }
+
+    private static bool Parse(string text, out Result result)
+    {
+        result = default;
         var tokens = Tokens(PersianText.ToLatinDigits(text.Replace('\u200C', ' ')));
         if (tokens is null) return false;
         decimal total = 0, current = 0, lastScale = 0, justScale = 0;
-        bool any = false, toman = false, negative = false;
+        bool any = false, toman = false, negative = false, joined = false;
+        // what may still be added before the next scale: less than a hundred after hundreds, less than ten after tens («پانصد و هفتصد» and
+        // «۵۰۰ و ۷۰۰» are two numbers)
+        var room = decimal.MaxValue;
+        bool Add(decimal v)
+        {
+            if (Math.Abs(v) >= room) return false;
+            current += v;
+            room = Units.Values.Contains(v) || v == 100 ? v >= 100 ? 100 : v >= 20 ? 10 : 0 : 0;
+            return true;
+        }
         foreach (var (token, number) in tokens)
         {
-            if (number is { } n) { current += n; any = true; justScale = 0; continue; }
+            if (number is { } n) { if (current != 0 || !Add(n)) return false; room = 0; any = true; justScale = 0; continue; }
             var w = PersianText.Normalize(token);
-            if (w == "و" || Ignored.Contains(w)) continue;
+            if (w == "و") { joined = true; continue; }
+            if (Ignored.Contains(w)) continue;
             if (Toman.Contains(w)) { toman = true; continue; }
             if (w == "منفی" && !any) { negative = true; continue; }
             if (w == "نیم")
@@ -73,14 +95,18 @@ internal static class PersianAmount
             if (w == "صد")
             {
                 // «سه صد» written apart is three hundred; «صد» alone a hundred
-                current = current is > 0 and < 10 ? current * 100 : current + 100;
+                if (current is > 0 and < 10) { current *= 100; room = 100; }
+                else if (!Add(100)) return false;
                 any = true;
                 continue;
             }
-            if (Units.TryGetValue(w, out var u)) { current += u; any = true; justScale = 0; continue; }
+            if (Units.TryGetValue(w, out var u)) { if (!Add(u)) return false; any = true; justScale = 0; continue; }
             if (Scales.TryGetValue(w, out var s))
             {
+                // («یک میلیون و هزار», «هزار میلیارد»; «میلیارد میلیارد» is a slip, not a number)
+                if (current == 0 && justScale >= s && !joined) return false;
                 if (current == 0) current = 1;
+                joined = false;
                 // a larger scale after a smaller one multiplies what came before («هزار میلیارد»), a smaller one adds
                 // («۲ میلیارد و ۵۰۰ میلیون»)
                 if (total > 0 && s > lastScale) total = (total + current) * s;
@@ -88,6 +114,7 @@ internal static class PersianAmount
                 lastScale = Math.Max(lastScale, s);
                 justScale = s;
                 current = 0;
+                room = decimal.MaxValue;
                 any = true;
                 continue;
             }

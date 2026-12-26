@@ -18,6 +18,8 @@ internal sealed partial class CompileRun
     private readonly Dictionary<StepInfo, string> _entry = [];
     /// <summary>What a rejection does at each approval (end | initiator | previous | continue).</summary>
     private readonly Dictionary<StepInfo, string> _onReject = [];
+    /// <summary>previous: the step a rejection goes back to.</summary>
+    private readonly Dictionary<StepInfo, StepInfo> _backTo = [];
     /// <summary>Blocks a rejection goes back to: a parallel split must not get a second incoming flow (it would be a join).</summary>
     private readonly HashSet<StepInfo> _loopTargets = [];
     private SimpleModel? _model;
@@ -43,14 +45,10 @@ internal sealed partial class CompileRun
                 wanted = "end";
             }
             _onReject[s] = wanted;
-            if (wanted == "previous" && PreviousOf(s) is { } target) _loopTargets.Add(target);
+            if (wanted == "previous" && (Named(s) ?? PreviousOf(s)) is { } target) { _backTo[s] = target; _loopTargets.Add(target); }
         }
 
-        AddNode("StartEvent_1", "start", "ثبت درخواست", new JsonObject
-        {
-            ["form"] = new JsonObject { ["key"] = _case.Key },
-            ["fieldStates"] = StatesJson(_startStates),
-        }, null);
+        AddNode("StartEvent_1", "start", "ثبت درخواست", Shows(new JsonObject(), _case, _startStates, closed: false), null);
         var exits = Sequence(_top, [new Exit("StartEvent_1")], inParallel: false);
         if (exits.Count > 0)
         {
@@ -175,17 +173,24 @@ internal sealed partial class CompileRun
         return Duration(s.Plan.Wait, $"زمان انتظار «{s.Name}»", s.Id)?.ToString() ?? "P1D";
     }
 
+    /// <summary>The form a node shows and what may be entered in it there. Of a form that is only described
+    /// (<see cref="CompileOptions.ProcessOnly"/>) nothing is said: it does not exist.</summary>
+    /// <param name="closed">What the step does not enter is read-only for its performer (fields of later versions of the form too).</param>
+    private JsonObject Shows(JsonObject node, FormInfo form, List<(FieldInfo Field, string State)> states, bool closed = true)
+    {
+        if (options.ProcessOnly && form.IsNew) return node;
+        node["form"] = form.Role == FormRoles.Step ? new JsonObject { ["key"] = form.Key, ["mode"] = "task" } : new JsonObject { ["key"] = form.Key };
+        node["fieldStates"] = StatesJson(states);
+        if (closed) node["defaultFieldState"] = "readonly";
+        return node;
+    }
+
     private JsonObject TaskConfig(StepInfo s)
     {
         var c = new JsonObject();
         if (s.Assignment is { } a) c["assignment"] = a.DeepClone();
         if (s.Kind == StepKinds.Approval) c["approval"] = true;
-        c["form"] = s.StepForm is { } own
-            ? new JsonObject { ["key"] = own.Key, ["mode"] = "task" }
-            : new JsonObject { ["key"] = _case.Key };
-        c["fieldStates"] = StatesJson(s.States);
-        // what the step does not enter is read-only for its performer (fields of later versions of the form too)
-        c["defaultFieldState"] = "readonly";
+        Shows(c, s.StepForm ?? _case, s.States);
         if (s.Due is { } due) c["due"] = new JsonObject { ["duration"] = due.ToString(), ["businessTime"] = true };
         if (s.Outcomes is { } outcomes) c["outcomes"] = outcomes.DeepClone();
         if (s.Reminders is { } reminders) c["reminders"] = reminders.DeepClone();
@@ -236,7 +241,7 @@ internal sealed partial class CompileRun
         var reject = new Exit(gate.Id, "رد", Default: true);
         switch (onReject)
         {
-            case "previous" when PreviousOf(s) is { } target && _entry.TryGetValue(target, out var back):
+            case "previous" when _backTo.TryGetValue(s, out var target) && _entry.TryGetValue(target, out var back):
                 Connect([reject], back);
                 break;
             case "previous" or "initiator":
@@ -255,16 +260,11 @@ internal sealed partial class CompileRun
     /// so its condition is decided again on the corrected data — or withdraws it (as <c>BpmnWriter.ApprovalChain</c>).</summary>
     private void Rework(StepInfo s, Exit reject, bool inParallel)
     {
-        var rework = AddNode(Fresh($"Activity_{s.Id}_rework"), "userTask", "اصلاح درخواست", new JsonObject
-        {
-            ["assignment"] = new JsonObject { ["rule"] = "initiator" },
-            ["form"] = new JsonObject { ["key"] = _case.Key },
-            ["fieldStates"] = StatesJson(_startStates),
-            ["defaultFieldState"] = "readonly",
-            ["outcomes"] = new JsonArray(
-                new JsonObject { ["key"] = "resubmit", ["label"] = "ارسال دوباره", ["type"] = "positive" },
-                new JsonObject { ["key"] = "withdraw", ["label"] = "انصراف", ["type"] = "negative" }),
-        }, s);
+        var again = Shows(new JsonObject { ["assignment"] = new JsonObject { ["rule"] = "initiator" } }, _case, _startStates);
+        again["outcomes"] = new JsonArray(
+            new JsonObject { ["key"] = "resubmit", ["label"] = "ارسال دوباره", ["type"] = "positive" },
+            new JsonObject { ["key"] = "withdraw", ["label"] = "انصراف", ["type"] = "negative" });
+        var rework = AddNode(Fresh($"Activity_{s.Id}_rework"), "userTask", "اصلاح درخواست", again, s);
         s.ReworkNodeId = rework.Id;
         Connect([reject], rework.Id);
         var gate = AddNode(Fresh($"Gateway_{s.Id}_rework"), "exclusiveGateway", "ارسال دوباره؟", null, s);
@@ -278,6 +278,17 @@ internal sealed partial class CompileRun
     {
         if (inParallel) return _rejectedAll ??= AddNode(Fresh("EndEvent_RejectedAll"), "terminateEnd", "رد شد", null, null).Id;
         return _rejected ??= AddNode(Fresh("EndEvent_Rejected"), "end", "رد شد", null, null).Id;
+    }
+
+    /// <summary>The earlier step the plan names for a rejection (<see cref="PlanStep.RejectTo"/>), when every path here goes past it and
+    /// none out of a parallel branch.</summary>
+    private StepInfo? Named(StepInfo s)
+    {
+        if (string.IsNullOrWhiteSpace(s.Plan.RejectTo)) return null;
+        var named = StepById(s.Plan.RejectTo);
+        if (named is { Person: true } && s.Before.Contains(named) && s.Ancestors().TakeWhile(a => a != named.Parent).All(a => a.Kind == StepKinds.Decision)) return named;
+        Info($"رد «{s.Name}» نمی‌تواند به «{named?.Name ?? s.Plan.RejectTo}» برگردد؛ به مرحلهٔ پیش از آن برمی‌گردد.", s.Id);
+        return null;
     }
 
     /// <summary>
