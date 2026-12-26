@@ -95,8 +95,8 @@ public class HealthProbeTests(TestApp app) : IClassFixture<TestApp>
         await using var db = new Db(new NpgsqlConnectionStringBuilder(app.Database.ConnectionString) { MaxPoolSize = 2, Timeout = 15 }.ConnectionString);
         var settings = new SettingsService(db, new ServiceCollection().BuildServiceProvider());
         await settings.Update<MonitoringSettings>(s => s.QueueStuckMinutes = 30, null);
-        var readiness = new ReadinessProbe(new DatabaseProbe(db, NullLogger<DatabaseProbe>.Instance), db, app.Options, settings,
-            app.Services.GetRequiredService<IHostApplicationLifetime>());
+        await using var probe = new DatabaseProbe(db, NullLogger<DatabaseProbe>.Instance);
+        var readiness = new ReadinessProbe(probe, db, app.Options, settings, app.Services.GetRequiredService<IHostApplicationLifetime>());
 
         await using (var first = await db.OpenAsync())
         await using (var second = await db.OpenAsync())
@@ -113,5 +113,102 @@ public class HealthProbeTests(TestApp app) : IClassFixture<TestApp>
                 Assert.Equal(HealthRules.Ok, checks.Single(c => c.Key == "queue").Status);
             }
         }
+    }
+}
+
+/// <summary>
+/// The probe's own connection, kept from one check to the next (<see cref="DatabaseProbe"/>). On a database without a
+/// server beside it, so that the backend named «raval-probe» there is the probe's of the test.
+/// </summary>
+public class DatabaseProbeTests(TestDb db) : IClassFixture<TestDb>
+{
+    /// <summary>The backends of the probes connected to the test database.</summary>
+    private async Task<List<int>> ProbeBackends()
+    {
+        await using var c = new NpgsqlConnection(TestDb.ServerConnection);
+        await c.OpenAsync();
+        return (await c.QueryAsync<int>("select pid from pg_stat_activity where datname = @name and application_name = 'raval-probe'",
+            new { name = db.Name })).ToList();
+    }
+
+    /// <summary>Waits until no probe is connected to the test database (a backend leaves a moment after its client).</summary>
+    private async Task NoProbes()
+    {
+        var until = DateTime.UtcNow.AddSeconds(15);
+        while ((await ProbeBackends()).Count > 0)
+        {
+            Assert.True(DateTime.UtcNow < until, "the backend of a probe that is gone did not end");
+            await Task.Delay(100);
+        }
+    }
+
+    /// <summary>The probe's next check after <paramref name="after"/> (a result is reused for 5 seconds).</summary>
+    private static async Task<DbProbeResult> NextCheck(DatabaseProbe probe, DbProbeResult after)
+    {
+        var until = DateTime.UtcNow.AddSeconds(30);
+        while (true)
+        {
+            var r = await probe.Check();
+            if (r.CheckedAt > after.CheckedAt) return r;
+            Assert.True(DateTime.UtcNow < until, "the probe did not check the database again");
+            await Task.Delay(100);
+        }
+    }
+
+    /// <summary>
+    /// A sign-in storm at the start of the day grows the pool, and on Windows each new backend is a process of its own: a
+    /// new connection may wait seconds behind theirs while the database answers the connections it has at once. The probe
+    /// asks on the connection it kept, so the database is up for it — a new connection of the probe's own would run out of
+    /// its 3 seconds, and /api/health would answer 503 «database down» for a server that is busy.
+    /// </summary>
+    [DbFact]
+    public async Task TheDatabaseIsUpWhileNewConnectionsWaitLongerThanTheProbe()
+    {
+        await NoProbes();
+        await using var slow = new SlowConnects(db.ConnectionString);
+        await using var pool = new Db(slow.ConnectionString);
+        await using var probe = new DatabaseProbe(pool, NullLogger<DatabaseProbe>.Instance);
+        var first = await probe.Check();
+        Assert.True(first.Up, first.Error);
+
+        slow.Delay = TimeSpan.FromSeconds(10);
+        var next = await NextCheck(probe, first);
+        Assert.True(next.Up, $"the database was called down while only new connections were slow: {next.Error}");
+        Assert.Single(await ProbeBackends());
+    }
+
+    /// <summary>A kept connection that no longer works (its backend ended, as a restart of the database ends them all) is
+    /// replaced within the probe's time: the database is down only when a new connection does not answer either.</summary>
+    [DbFact]
+    public async Task AKeptConnectionWhoseBackendEndedIsReplacedBeforeTheDatabaseIsCalledDown()
+    {
+        await NoProbes();
+        await using var probe = new DatabaseProbe(db.Db, NullLogger<DatabaseProbe>.Instance);
+        var first = await probe.Check();
+        Assert.True(first.Up, first.Error);
+        var before = Assert.Single(await ProbeBackends());
+        await using (var c = new NpgsqlConnection(TestDb.ServerConnection))
+        {
+            await c.OpenAsync();
+            Assert.True(await c.ExecuteScalarAsync<bool>("select pg_terminate_backend(@before)", new { before }));
+        }
+
+        var next = await NextCheck(probe, first);
+        Assert.True(next.Up, $"the database was called down when only the probe's kept connection was gone: {next.Error}");
+        var after = Assert.Single(await ProbeBackends());
+        Assert.NotEqual(before, after);
+    }
+
+    /// <summary>The kept connection ends with the probe: the server's services dispose it as the server stops.</summary>
+    [DbFact]
+    public async Task TheKeptConnectionEndsWithTheProbe()
+    {
+        await NoProbes();
+        var probe = new DatabaseProbe(db.Db, NullLogger<DatabaseProbe>.Instance);
+        var first = await probe.Check();
+        Assert.True(first.Up, first.Error);
+        Assert.Single(await ProbeBackends());
+        await probe.DisposeAsync();
+        await NoProbes();
     }
 }

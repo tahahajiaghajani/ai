@@ -93,12 +93,17 @@ public sealed record DbProbeResult(bool Up, double LatencyMs, string? Error, Dat
 
 /// <summary>
 /// Is PostgreSQL up? A connection of its own (outside the pool, so a pool busy with people's requests is not taken for
-/// a database that is down, and the probe takes no connection from them) runs <c>select 1</c> within 3 seconds. A
-/// result is reused for 5 seconds (1 second while the database is down, so its return is seen at once); a probe asked
-/// meanwhile joins the one running, and once there is an earlier result it waits for a new one only 50 ms: a probe
-/// answers at once even when the machine is busy, at worst with the result of a few seconds ago.
+/// a database that is down, and the probe takes no connection from them) runs <c>select 1</c> within 3 seconds. The
+/// connection is kept from one check to the next: a database busy starting backends for a burst of new connections — a
+/// sign-in storm at the start of the day grows the pool, and on Windows each backend is a process of its own — still
+/// answers the probe at once, where a new connection of the probe's would wait behind theirs and the database would be
+/// called down for being busy; nor does every check start a backend. A kept connection that no longer works (the
+/// database restarted, its backend was ended) is replaced by a new one within the same time before the database is
+/// called down. A result is reused for 5 seconds (1 second while the database is down, so its return is seen at once); a
+/// probe asked meanwhile joins the one running, and once there is an earlier result it waits for a new one only 50 ms: a
+/// probe answers at once even when the machine is busy, at worst with the result of a few seconds ago.
 /// </summary>
-public sealed class DatabaseProbe
+public sealed class DatabaseProbe : IAsyncDisposable
 {
     private static readonly TimeSpan Fresh = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan FreshWhileDown = TimeSpan.FromSeconds(1);
@@ -108,6 +113,10 @@ public sealed class DatabaseProbe
     private readonly Lock _sync = new();
     private DbProbeResult? _last;
     private Task<DbProbeResult>? _running;
+    /// <summary>The connection kept from the last check that worked: taken by the one check running (<see cref="Ask"/>),
+    /// given back when it answered.</summary>
+    private NpgsqlConnection? _kept;
+    private bool _disposed;
 
     public DatabaseProbe(Db db, ILogger<DatabaseProbe> log)
     {
@@ -147,10 +156,7 @@ public sealed class DatabaseProbe
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
-            await using var c = new NpgsqlConnection(_connectionString);
-            await c.OpenAsync(timeout.Token);
-            await using var cmd = new NpgsqlCommand("select 1", c);
-            await cmd.ExecuteScalarAsync(timeout.Token);
+            await Ask(timeout.Token);
             result = new DbProbeResult(true, Math.Round(sw.Elapsed.TotalMilliseconds, 1), null, DateTime.UtcNow);
         }
         catch (Exception e)
@@ -170,5 +176,70 @@ public sealed class DatabaseProbe
             _running = null;
         }
         return result;
+    }
+
+    /// <summary><c>select 1</c> on the kept connection, or on a new one when none is kept or the kept one no longer
+    /// answers (within what is left of the time); the connection that answered is kept for the next check.</summary>
+    private async Task Ask(CancellationToken ct)
+    {
+        NpgsqlConnection? kept;
+        lock (_sync) (kept, _kept) = (_kept, null);
+        if (kept is not null)
+        {
+            try
+            {
+                await Select1(kept, ct);
+                await Keep(kept);
+                return;
+            }
+            catch
+            {
+                // its backend was ended or the database restarted (or it ran out of time: then so does the new one)
+                await kept.DisposeAsync();
+            }
+        }
+        var c = new NpgsqlConnection(_connectionString);
+        try
+        {
+            await c.OpenAsync(ct);
+            await Select1(c, ct);
+        }
+        catch
+        {
+            await c.DisposeAsync();
+            throw;
+        }
+        await Keep(c);
+    }
+
+    private static async Task Select1(NpgsqlConnection c, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand("select 1", c);
+        await cmd.ExecuteScalarAsync(ct);
+    }
+
+    private async ValueTask Keep(NpgsqlConnection c)
+    {
+        lock (_sync)
+        {
+            if (!_disposed)
+            {
+                _kept = c;
+                return;
+            }
+        }
+        await c.DisposeAsync();
+    }
+
+    /// <summary>The kept connection is closed with the server (the probe is a singleton of its services).</summary>
+    public async ValueTask DisposeAsync()
+    {
+        NpgsqlConnection? kept;
+        lock (_sync)
+        {
+            _disposed = true;
+            (kept, _kept) = (_kept, null);
+        }
+        if (kept is not null) await kept.DisposeAsync();
     }
 }
