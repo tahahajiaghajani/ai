@@ -1,6 +1,6 @@
 /* The app's look beyond AntD's tokens (theme.ts; docs/spec/DEMO.md §5), in one file loaded with the theme: primary
-   buttons, the side menu and the header of the shell (AppShell), the page header (PageHeader) and the sign-in pages
-   (auth.tsx). Logical properties only: the app is right-to-left. */
+   buttons, the side menu and the header of the shell (AppShell), the page header (PageHeader), the Jalali calendar
+   (JalaliDateInput) and the sign-in pages (auth.tsx). Logical properties only: the app is right-to-left. */
 
 ::selection { background: rgba(66, 99, 235, 0.18); }
 
@@ -54,6 +54,41 @@
 .raval-page-heading { flex: 1; min-width: 200px; }
 .raval-page-header .raval-page-title.ant-typography { margin: 0; font-size: 20px; font-weight: 600; line-height: 1.5; }
 .raval-page-actions { margin-inline-start: auto; }
+
+/* ---- the Jalali calendar of JalaliDateInput (react-multi-date-picker; its input is AntD's): the picker's own blue, cyan
+   and grey become the theme's primary and text colours, its font the app's, its box an AntD popup's (borderRadiusLG,
+   boxShadowSecondary). Under .raval-calendar: the picker adds its stylesheet to the page after this one. It is drawn
+   at the end of the body, outside the app's layout: it takes AntD's text style itself (fontSize, lineHeight, colorText)
+   and the layout's border-box sizing, which its arrows and time fields were drawn with inside it. */
+.raval-calendar, .raval-calendar * { box-sizing: border-box; }
+.rmdp-wrapper.raval-calendar {
+  border-radius: 14px;
+  box-shadow: 0 6px 16px 0 rgba(0, 0, 0, 0.08), 0 3px 6px -4px rgba(0, 0, 0, 0.12), 0 9px 28px 8px rgba(0, 0, 0, 0.05);
+  font-size: 14px;
+  line-height: 1.5714285714285714;
+  color: var(--ant-color-text, rgba(0,0,0,0.88));
+}
+.rmdp-ep-arrow.raval-calendar::after { box-shadow: 0 0 6px rgba(0, 0, 0, 0.12); }
+.raval-calendar .rmdp-day, .raval-calendar .rmdp-header-values { color: var(--ant-color-text, rgba(0,0,0,0.88)); }
+.raval-calendar .rmdp-day.rmdp-deactive, .raval-calendar .rmdp-day.rmdp-disabled { color: var(--ant-color-text-disabled, rgba(0,0,0,0.25)); }
+.raval-calendar .rmdp-week-day { color: var(--ant-color-primary, #4263eb); }
+.raval-calendar .rmdp-calendar :focus { outline-color: var(--ant-color-primary, #4263eb); }
+.raval-calendar .rmdp-arrow { border-color: var(--ant-color-primary, #4263eb); }
+.raval-calendar .rmdp-arrow-container:not(.disabled):hover { background-color: var(--ant-color-primary, #4263eb); box-shadow: none; }
+.rmdp-wrapper.raval-calendar .rmdp-arrow-container.disabled .rmdp-arrow { border-color: var(--ant-color-text-disabled, rgba(0,0,0,0.25)); }
+/* today a ring, as AntD's date picker marks it; the hovered day the primary's tint; the chosen day the primary */
+.raval-calendar .rmdp-day.rmdp-today span { background-color: transparent; color: inherit; box-shadow: inset 0 0 0 1px var(--ant-color-primary, #4263eb); }
+@media (hover: hover) {
+  .raval-calendar .rmdp-day:not(.rmdp-disabled, .rmdp-day-hidden) span:hover { background-color: var(--ant-color-primary-bg, #f0f5ff); color: var(--ant-color-primary, #4263eb); }
+}
+.raval-calendar .rmdp-day.rmdp-selected span:not(.highlight) {
+  background-color: var(--ant-color-primary, #4263eb); color: var(--ant-color-text-light-solid, #fff); box-shadow: none;
+}
+/* the time beside the calendar: the app's font in its fields, AntD's hairline between them */
+.raval-calendar .rmdp-time-picker div input { font-family: inherit; color: inherit; }
+.raval-calendar .rmdp-border-top, .raval-calendar .rmdp-border-bottom, .raval-calendar .rmdp-border-left, .raval-calendar .rmdp-border-right {
+  border-color: var(--ant-color-border-secondary, #f0f0f0);
+}
 
 /* ---- the sign-in pages: a gradient brand panel and the form in a card (what goes under the card, too) */
 /* minmax(0, …): the form's column narrows with the window (its card's width is a most, not a least) */

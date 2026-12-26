@@ -1,6 +1,7 @@
 // Jalali date (and date-time) input of form fields: the shared components/JalaliDateInput (value "yyyy-mm-dd" for
 // dates, a UTC instant for date-times; only the display is Jalali). It no longer keeps its own copy of the picker:
 // focusing must not fill in today and typing must commit only whole dates, in form fields as everywhere else.
+import type { ComponentProps } from "react";
 import * as DatePickerModule from "react-multi-date-picker";
 import { JalaliDateInput } from "@/components/JalaliDateInput";
 
@@ -21,12 +22,7 @@ if (cjsExports && typeof cjsExports === "object" && realPicker && typeof realPic
   }
 }
 
-export function JalaliInput(props: {
-  value?: string | null;
-  onChange?: (v: string | null) => void;
-  withTime?: boolean;
-  disabled?: boolean;
-  placeholder?: string;
-}) {
+/** The shared input with all it takes (inside a Form.Item also the item's id, ref and status). */
+export function JalaliInput(props: ComponentProps<typeof JalaliDateInput>) {
   return <JalaliDateInput {...props} />;
 }
