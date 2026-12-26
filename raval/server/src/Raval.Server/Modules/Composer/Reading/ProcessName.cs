@@ -14,7 +14,7 @@ internal static partial class ProcessName
     private const string Flow = @"(?:فرم(?:ی)?|ورک[\s\u200c]?فلو(?:[\s\u200c]?ی)?|فرایندی?|فرآیندی?|گردش[\s\u200c]*کاری?|روال(?:ی)?|پروسه|سیستم(?:ی)?)";
     private const string Want = @"(?:می[\s\u200c]?خوا\p{L}+|لازم\s+دار\p{L}+|نیاز\s+دار\p{L}+|بساز\p{L}*|درست\s+کن\p{L}*|طراحی\s+کن\p{L}*|ایجاد\s+کن\p{L}*|تعریف\s+کن\p{L}*)";
     private const string Greeting = @"^\s*(?:سلام[\s،,.!]*)?(?:لطفا[\p{M}]*\s+)?(?:من\s+)?";
-    private const string Few = @"[^.،,؛;:()\n«»]{2,60}?";
+    private const string Few = @"[^\s.،,؛;:()«»][^.،,؛;:()\n«»]{1,59}?";
 
     /// <summary>«ورکفلوی خرید تجهیزات می‌خواهم»، «یه فرم ضمانت‌نامه می‌خوام»، «فرم تسویه حساب را می‌خواهم: …».</summary>
     [GeneratedRegex(Greeting + @"(?:(?:یک|یه)\s+)?" + Flow + @"\s+(?:(?:ساده|کامل|جدید|خوب|کوچک)\s+)?(?:(?:برای|جهت)\s+)?(?<n>" + Few + @")\s+(?:(?:را|رو)\s+)?" + Want)] private static partial Regex Asked();
@@ -27,7 +27,7 @@ internal static partial class ProcessName
     /// <summary>«وقتی کسی از پرسنل خرابی سیستم دارد فرم پر کند».</summary>
     [GeneratedRegex(@"وقتی\s+(?:کسی|یکی)\s+از\s+(?:پرسنل|همکاران|کارکنان|کارمندان|کاربران|مشتریان)(?:مان|مون)?\s+(?<n>" + Few + @")\s+(?:دارد|داره|داشت|داشته\s+باشد|داشته\s+باشه|دید|ببیند|خواست|می[\s\u200c]?خواهد|می[\s\u200c]?خواد)(?!\p{L})")] private static partial Regex Whoever();
     /// <summary>«مساعده: کارمند مبلغ را …»، «گزارش حادثه در شعبه: هر کس حادثه را دید …»: what stands before the first colon, on the line of what is done.</summary>
-    [GeneratedRegex(@"^\s*(?<n>[^.،,؛;:()\n«»]{4,60})\s*:\s*\S")] private static partial Regex Before();
+    [GeneratedRegex(@"^\s*(?<n>[^\s.،,؛;:()«»][^.،,؛;:()\n«»]{3,59})\s*:\s*\S")] private static partial Regex Before();
 
     /// <summary>«فرایند خرید این مراحل را دارد»، «برای استخدام این مراحل لازم است»، «مراحل درخواست وام: …».</summary>
     [GeneratedRegex(Greeting + @"(?:(?:" + Flow + @"|روند|برای|جهت)\s+(?<n>" + Few + @")\s+(?:این|دارای|شامل|به\s+(?:این|ترتیب|شرح))\s|(?:مراحل|روند|مسیر|گردش[\s\u200c]*کار)\s+(?<n>" + Few + @")\s*:)")] private static partial Regex Staged();

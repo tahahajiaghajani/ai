@@ -236,7 +236,7 @@ internal sealed partial record FieldRule
 
     [GeneratedRegex(@"(\s*،\s*(?:و\s+)?|\s+و\s+)")] private static partial Regex Items();
     /// <summary>«امتیاز سرعت، امتیاز برخورد و امتیاز کیفیت را هر کدام از ۱ تا ۵ می‌دهد»: each of them.</summary>
-    [GeneratedRegex(@"(?<l>(?:[^\s.؛:()\n]+[ \u200c]+){1,40}?[^\s.؛:()\n]+)\s+(?:را|رو)\s+(?:هر[\s\u200c]?(?:کدام|یک|کدوم)|همگی|همه)\s+(?<r>(?:از|بین)\s+[0-9۰-۹]+\s+(?:تا|و)\s+[0-9۰-۹]+)\s+(?<v>(?:می[\s\u200c]?|ب)(?:دهد|دهند|ده|دن)(?!\p{L}))?")] private static partial Regex EachRanged();
+    [GeneratedRegex(@"(?<![^\s.؛:()])(?<l>(?:[^\s.؛:()\n]+[ ]+){1,40}?[^\s.؛:()\n]+)\s+(?:را|رو)\s+(?:هر[\s\u200c]?(?:کدام|یک|کدوم)|همگی|همه)\s+(?<r>(?:از|بین)\s+[0-9۰-۹]+\s+(?:تا|و)\s+[0-9۰-۹]+)\s+(?<v>(?:می[\s\u200c]?|ب)(?:دهد|دهند|ده|دن)(?!\p{L}))?")] private static partial Regex EachRanged();
     /// <summary>«نمره عملکرد را از ۲۰ وارد می‌کند»: out of so many.</summary>
     [GeneratedRegex(@"(?<=(?:نمره|نمرهٔ|نمره‌ی|امتیاز)(?:\s+(?!را(?!\p{L}))[\p{L}\u200c]+){0,3})\s+(?:را|رو)\s+از\s+(?<n>[0-9۰-۹]+)\s+(?=(?:ثبت|وارد|مشخص|تعیین|اعلام|می[\s\u200c]?(?:نویس|ده)|بنویس|بده))")] private static partial Regex OutOf();
     /// <summary>«درصد سپرده را تعیین می‌کند (حداقل ۱۰ درصد)»: the brackets after the verb are of what was entered (a length of time there is by when).</summary>

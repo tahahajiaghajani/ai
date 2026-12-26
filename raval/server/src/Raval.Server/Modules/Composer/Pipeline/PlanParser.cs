@@ -1269,7 +1269,7 @@ public static partial class PlanParser
 
     // ================================================================== durations
 
-    [GeneratedRegex(@"(?<n>\d+(?:[.,]\d+)?|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|بیست|سی)\s*(?<u>روز|ساعت|هفته|ماه|دقیقه|سال|days?|hours?|weeks?|months?|minutes?|years?)",
+    [GeneratedRegex(@"(?<n>(?<!\d)\d+(?:[.,]\d+)?|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|بیست|سی)\s*(?<u>روز|ساعت|هفته|ماه|دقیقه|سال|days?|hours?|weeks?|months?|minutes?|years?)",
         RegexOptions.IgnoreCase)]
     private static partial Regex DurationWords();
 

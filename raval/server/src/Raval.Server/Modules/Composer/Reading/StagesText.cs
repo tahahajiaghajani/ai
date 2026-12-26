@@ -98,7 +98,10 @@ internal static partial class StagesText
         }
     }
 
-    [GeneratedRegex(@"(?<=^|\n|:[ \t]*)[ \t]*(?<c>[\p{L}\u200c ]{3,60}(?:\s*(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*[\p{L}\u200c ]{3,60}){2,12})[ \t]*(?=[.؛\n]|$)")] private static partial Regex Chain();
+    /// <summary>Somebody's name between two arrows: words, taken whole.</summary>
+    private const string Hands = @"(?>[\p{L}\u200c]+(?:[ ]+[\p{L}\u200c]+){0,8})";
+
+    [GeneratedRegex(@"(?<=^|\n|:[ \t]*)[ \t]*(?<c>" + Hands + @"(?:\s*(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*" + Hands + @"){2,12})[ \t]*(?=[.؛\n]|$)")] private static partial Regex Chain();
     [GeneratedRegex(@"\s*(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*")] private static partial Regex Forward();
 
     /// <summary>«مرحله ۱: … . مرحله ۲: …» in one paragraph: each on its line.</summary>
@@ -157,7 +160,7 @@ internal static partial class StagesText
     [GeneratedRegex(@"(?<=^|[.\n]\s*)(?<s>\p{L}[^.\n؟?!]{10,600})(?:\.|(?=\n)|$)")] private static partial Regex Sentence();
     [GeneratedRegex(@"\s+(?:انجام\s+(?:می[\s\u200c]?شود|می[\s\u200c]?گیرد|شود)|صورت\s+(?:می[\s\u200c]?گیرد|گیرد)|است|می[\s\u200c]?باشد)\s*$")] private static partial Regex IsDone();
     /// <summary>What parts the works of a sentence besides its commas.</summary>
-    [GeneratedRegex(@"\s*(?:،|,|؛)?\s+و?\s*(?:سپس|بعد\s+از\s+آن|پس\s+از\s+آن|در\s+نهایت|نهایتاً|در\s+پایان|بعد)\s+")] private static partial Regex Order();
+    [GeneratedRegex(@"(?<!\s)(?:\s*[،,؛])?\s+(?:و\s*)?(?:سپس|بعد\s+از\s+آن|پس\s+از\s+آن|در\s+نهایت|نهایتاً|در\s+پایان|بعد)\s+")] private static partial Regex Order();
 
     /// <summary>A line of works joined by arrows, after its title or none.</summary>
     [GeneratedRegex(@"^(?:(?<i>[^:\n→]{2,80}):[ \t]*)?(?<f>[^\n:→]{3,160}(?:→[^\n:→]{2,160}){2,20})$", RegexOptions.Multiline)] private static partial Regex Flow();
