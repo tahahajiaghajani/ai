@@ -119,7 +119,9 @@ What reaches the model:
 **Answers.** `POST …/{id}/answers` takes answers to questions and optionally a free-text instruction («مرحلهٔ حقوقی را
 هم اضافه کن»):
 - answers alone restart at **compile**, with no AI;
-- an instruction is appended to `state.instructions` and restarts at **structure**.
+- an instruction is appended to `state.instructions` and restarts at **structure**. Every reading reads each instruction with the
+  description (which `WaysText.Later` reads once for all of them), so a composition keeps at most 20 (`MaxInstructions`) of at most 8000
+  characters in all (`MaxInstructionsLength`); past them the person is asked to write the description again with the changes (422).
 
 **Running as the person.** The job builds the owner's `UserContext`, as bulk operations do for the person who started
 them. Every catalog and directory read is trimmed as that person: if they lose a right mid-way, the next stage sees it.

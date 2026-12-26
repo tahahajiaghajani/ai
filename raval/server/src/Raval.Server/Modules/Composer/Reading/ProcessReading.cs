@@ -149,7 +149,7 @@ internal sealed partial class ProcessReading
         Told = told is not null || plain is { Guessed: true };
         said = told ?? said;
         if (NotesText.Rewrite(said, known) is { } notes) said = LadderText.Rewrite(notes, known) ?? notes;
-        Text = new ProcessText(said, instructions is { Count: > 0 } ? [.. instructions.Select(x => WaysText.Later(x, said, known, Remarks)).Select(x => LadderText.Rewrite(x, known) ?? x)] : instructions);
+        Text = new ProcessText(said, instructions is { Count: > 0 } ? [.. WaysText.Later(instructions, said, known, Remarks).Select(x => LadderText.Rewrite(x, known) ?? x)] : instructions);
         _who = new ActorReader(Text, known);
         HowThingsAre();
         foreach (var stage in Text.Clauses.Where(c => c.Part == 0).GroupBy(c => c.Stage)) ReadStage([.. stage]);
