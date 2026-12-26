@@ -78,8 +78,11 @@ public sealed class ProcessDrafts(IComposerCatalog catalog, IComposerDirectory d
         DraftTurn turn, CancellationToken ct)
     {
         if (!request.UseAi || !ai.IsAvailable(AiCapability.Chat)) return (null, NoModel);
+        // (a description too long for one question is known before the hints are looked for: they are cut to the room left)
+        var budget = ComposerAgents.Budget(await settings.Get<AiSettings>(ct));
+        if (ComposerAgents.Structure(text, [], null, null, budget) is null) return (null, TooLong);
         var hints = CatalogHints.ForStructure(snapshot, await directory.Hints(who, text, 30, ct), text, ComposerAgents.HintChars);
-        if (ComposerAgents.Structure(text, [], null, hints, ComposerAgents.Budget(await settings.Get<AiSettings>(ct))) is not { } messages) return (null, TooLong);
+        if (ComposerAgents.Structure(text, [], null, hints, budget) is not { } messages) return (null, TooLong);
         PlanParser.StructureResult answer;
         try
         {

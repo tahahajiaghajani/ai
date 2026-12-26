@@ -56,7 +56,9 @@ Each run of the job does **one stage**, saves the state and returns `Continue`, 
 or a time limit loses at most one stage. The stages:
 
 1. **gather** (code). Load the person's `CatalogSnapshot` (`IComposerCatalog.Load`) and directory hints
-   (`IComposerDirectory.Hints`). Store only what later stages need: the hints text and the snapshot's version stamp.
+   (`IComposerDirectory.Hints`: the roles, skills, unit kinds, groups and units the text names or comes near, up to five thousand units and two
+   thousand groups; the text is read once for all of them, a name costing one pass over its trigrams at most). Store only what later stages need:
+   the hints text and the snapshot's version stamp.
    The snapshot itself is loaded fresh by every stage that needs it, because it is cheap.
 2. **structure** (rules; LLM, the process agent, when they are not sure). The description and the later instructions are read
    by rules (§2.1). A reading that is **sure** is the plan: no model is asked, there is no repair by a model and no critic,
@@ -607,7 +609,8 @@ their words; what the model added is told. Then `IPlanCompiler.Form` makes the f
 before a second one is made, and every warning before the form is made when there is more than one (one is told as it is made).
 
 **The process agent.** The description is read as §2.1 reads it; a model is asked once, only when the rules are not sure, its plan held to the text and
-taken only when it fits better. The plan is compiled with `CompileOptions.ProcessOnly`: people, groups, roles and units are found as §3.3 says, a form
+taken only when it fits better; a description too long for one question is drafted by the rules, saying so, and known to be before the directory's hints
+are looked for. The plan is compiled with `CompileOptions.ProcessOnly`: people, groups, roles and units are found as §3.3 says, a form
 of the organisation the text names is shown by the steps, and a form that does not exist yet is not referred to. The answer:
 `{ xml, issues, ai, name, notes: [text], variables: [{ key, label, type }], similar: [{ id, key, name }] }`; the notes say what is left to the designer —
 who could not be settled, the information no form holds yet, processes like this one — and stay beside the diagram until closed.

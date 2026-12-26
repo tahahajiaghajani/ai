@@ -195,6 +195,20 @@ public class AgentDraftTests(BankTestApp app) : IClassFixture<BankTestApp>
         Assert.Contains("userTask", draft["xml"]!.GetValue<string>());
     }
 
+    /// <summary>A description too long for one question to the model is drafted by the rules, saying so, and is known to be before the
+    /// directory is searched for the names it mentions (what the question would have held).</summary>
+    [DbFact]
+    public async Task A_description_too_long_for_a_question_is_drafted_by_the_rules_without_a_model()
+    {
+        app.Reset();
+        var d = await app.Designer(B.Workspace);
+        const string sentence = "گزارش بازدید شعب که رسید، رئیس شعبه پای کار می‌آید و بعدش اگر حال و روزش خوب بود می‌رود زیر دست مدیر مالی که آخر خط است. ";
+        var draft = await Process(d.Client, string.Concat(Enumerable.Repeat(sentence, 7000 / sentence.Length)), B.Workspace);
+        Assert.Empty(app.Ai.Calls);
+        Assert.Contains(Texts(draft["notes"]), n => n == Raval.Modules.Composer.Drafts.ProcessDrafts.TooLong);
+        Assert.Contains("userTask", draft["xml"]!.GetValue<string>());
+    }
+
     /// <summary>A description of more steps than a plan holds is drafted to as many as a model's plan may have, and says that the rest is
     /// not in it: every step costs the compiler lookups in the directory, and a sentence said over and over made hundreds of them.</summary>
     [DbFact]

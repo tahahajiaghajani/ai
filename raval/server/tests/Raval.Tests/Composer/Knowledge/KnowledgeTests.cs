@@ -557,6 +557,33 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         Assert.Contains("فیلد: مبلغ وام (currency)", forms);
         Assert.DoesNotContain("نوع مرخصی", forms.Split('\n').FirstOrDefault() ?? "");
     }
+
+    /// <summary>
+    /// The hints of the longest description in an organisation of five thousand units and two thousand groups (as many as are read), each
+    /// name near a run of its words: each name read the whole text again, and the trigrams of every run of its words, so three thousand
+    /// units took eighteen seconds before a model was asked. The text is read once.
+    /// </summary>
+    [Fact]
+    public async Task Hints_of_a_long_text_among_thousands_of_units_and_groups_take_a_moment()
+    {
+        var (_, who) = await app.BankDesigner();
+        const string sentence = "متقاضی درخواست را در شعبه ونک ثبت می‌کند، رئیس شعبه تأیید می‌کند، اگر مبلغ بیش از ۵۰۰ میلیون ریال بود کمیته اعتباری تصمیم می‌گیرد و اداره امور شعب منطقه سه تهران باخبر می‌شود. ";
+        var text = string.Concat(Enumerable.Repeat(sentence, 8000 / sentence.Length + 1))[..8000];
+        var db = app.Services.GetRequiredService<Raval.Core.Data.Db>();
+        await using var c = await db.Source.OpenConnectionAsync();
+        await using var tx = await c.BeginTransactionAsync();
+        await c.ExecuteAsync("""
+            insert into iam.org_units (id, name, kind) select gen_random_uuid(), 'اداره امور شعب منطقه ' || g, 'department' from generate_series(1, 5000) g;
+            insert into iam.groups (id, name) select gen_random_uuid(), 'کمیته اعتباری منطقه ' || g from generate_series(1, 2000) g;
+            """, transaction: tx);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var hints = await db.Within(tx, () => app.Knowledge((_, d) => d.Hints(who, text, 30)));
+        clock.Stop();
+        await tx.RollbackAsync();
+        Assert.Contains(hints, h => h.Kind == "group" && h.Name == "کمیته اعتباری");
+        Assert.Contains(hints, h => h.Kind == "unit" && h.Name.StartsWith("اداره امور شعب منطقه ", StringComparison.Ordinal));
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), $"the hints took {clock.Elapsed}");
+    }
 }
 
 /// <summary>Names unique per test run.</summary>
