@@ -1,4 +1,6 @@
+using Dapper;
 using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 using Raval.Core.Data;
 using Raval.Core.Hosting;
 using Raval.Core.Settings;
@@ -286,6 +288,63 @@ public class BackupRoomTests(TestApp app) : IClassFixture<TestApp>
         {
             backups.VolumeOf = HealthRules.Volume;
             await settings.Set(new BackupSettings(), null);
+        }
+    }
+
+    /// <summary>
+    /// The room a backup and a full export take is read from the tables' sizes, which take a lock of each table
+    /// (pg_table_size) as the dump does: while a VACUUM FULL, an ALTER TABLE or a LOCK TABLE holds one, the check waits as
+    /// the dump would. Before, it ran under the jobs' lock timeout (30 s by default, a second here) and failed the backup
+    /// (55P03) the dump itself would have made once the lock was let go.
+    /// </summary>
+    [DbFact]
+    public async Task The_check_of_the_room_waits_for_a_locked_table_as_the_dump_does()
+    {
+        app.Options.Db.PgBinDir = TestDb.PgBin;
+        var ct = CancellationToken.None;
+        var db = app.Database.Db;
+        var settings = app.Services.GetRequiredService<SettingsService>();
+        var refresher = app.Services.GetRequiredService<DbLimitsRefresher>();
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var exports = app.Services.GetRequiredService<ExportService>();
+        await db.Exec("create table if not exists public.bkr_locked (id int)");
+        try
+        {
+            await settings.Set(new DatabaseSettings { BackgroundLockSeconds = 1 }, null);
+            await refresher.Refresh();
+            backups.VolumeOf = _ => (100L << 30, 200L << 30);
+            foreach (var run in new Func<Task<System.Text.Json.Nodes.JsonObject>>[] { () => backups.Run("manual", null, null, ct), () => exports.Run(null, null, ct) })
+            {
+                await using var holder = new NpgsqlConnection(app.Database.ConnectionString);
+                await holder.OpenAsync();
+                await using var tx = await holder.BeginTransactionAsync();
+                await holder.ExecuteAsync("lock table public.bkr_locked in access exclusive mode", transaction: tx);
+                // run as the job queue runs it
+                var made = Task.Run(async () =>
+                {
+                    using var path = DbLimits.For(DbPath.Job);
+                    return await run();
+                });
+                // the lock is let go once the run waited for it three times the jobs' lock timeout
+                var until = DateTime.UtcNow.AddMinutes(2);
+                while (!made.IsCompleted && await db.Scalar<long>("""
+                    select count(*) from pg_locks where relation = to_regclass('public.bkr_locked') and not granted
+                      and database = (select oid from pg_database where datname = current_database())
+                    """) == 0 && DateTime.UtcNow < until)
+                    await Task.Delay(50);
+                await Task.WhenAny(made, Task.Delay(3000));
+                Assert.False(made.IsCompleted, made.IsFaulted ? made.Exception!.InnerException!.Message : "the run did not wait for the lock");
+                await tx.RollbackAsync();
+                var file = (await made)["file"]!.GetValue<string>();
+                Assert.True(File.Exists(Path.Combine(backups.Folder(), file)));
+            }
+        }
+        finally
+        {
+            backups.VolumeOf = HealthRules.Volume;
+            await settings.Set(new DatabaseSettings(), null);
+            await refresher.Refresh();
+            await db.Exec("drop table if exists public.bkr_locked");
         }
     }
 

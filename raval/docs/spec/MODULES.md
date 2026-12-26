@@ -1028,8 +1028,9 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
   stored secrets need, never the key; a backup that would leave under 2 GB free on its folder's disk — the dump taken as
   large as the newest one written, scaled by how much the tables' data has grown since (`core.dump_sizes`, migration
   0510: every backup, export, `raval backup` and `raval export` records its dump beside the tables' data as it began;
-  before any, a third of the tables' data and the tables of embeddings whole: `BackupService.DumpEstimate`) and the files
-  the mirror lacks — writes nothing and fails with the reason, told as
+  before any, a third of the tables' data and the tables of embeddings whole: `BackupService.DumpEstimate`, whose sizes
+  lock each table as the dump does and so are read without the jobs' lock timeout, waiting as the dump would for a table a
+  VACUUM FULL or an ALTER TABLE holds) and the files the mirror lacks — writes nothing and fails with the reason, told as
   `backup.failed`, naming a folder an earlier version kept in the settings as no longer used; so does a full export —
   the dump twice, in the package and beside it while it is written, and every attachment the database names — told to
   whoever asked for it; the room before a run being an estimate, the run also watches the disk while it writes

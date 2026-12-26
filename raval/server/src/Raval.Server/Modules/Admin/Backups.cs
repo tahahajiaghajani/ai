@@ -89,10 +89,16 @@ public sealed partial class BackupService(Db db, RavalOptions options, SettingsS
         RoomWatch? watch = null;
         try
         {
-            await EnsureRoom(folder, ct);
+            TableData tables;
+            // the room and the tables' sizes read a lock of each table (pg_table_size), as the dump does: without the job's
+            // lock timeout they wait as the dump would for a VACUUM FULL or an ALTER TABLE, not fail the backup it would make
+            using (DbLimits.For(DbPath.Maintenance))
+            {
+                await EnsureRoom(folder, ct);
+                // the tables' data as the dump begins, which the next one's room is scaled by (DumpEstimate)
+                tables = await db.Use(c => Tables(c, ct), ct);
+            }
             watch = Watch(folder, "پشتیبان و رونوشت پیوست‌ها", ct);
-            // the tables' data as the dump begins, which the next one's room is scaled by (DumpEstimate)
-            var tables = await db.Use(c => Tables(c, ct), ct);
             await Dump(partial, watch.Token);
             watch.Check();
             File.Move(partial, path, overwrite: true);

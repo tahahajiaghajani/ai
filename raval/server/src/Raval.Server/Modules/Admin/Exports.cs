@@ -77,10 +77,15 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
         RoomWatch? watch = null;
         try
         {
-            await backups.EnsureExportRoom(folder, ct);
+            BackupService.TableData tables;
+            // read without the job's lock timeout, as the dump waits for a table another transaction locks (BackupService.Run)
+            using (DbLimits.For(DbPath.Maintenance))
+            {
+                await backups.EnsureExportRoom(folder, ct);
+                // the tables' data as the dump begins, which the next one's room is scaled by (BackupService.DumpEstimate)
+                tables = await db.Use(c => BackupService.Tables(c, ct), ct);
+            }
             watch = backups.Watch(folder, "خروجی کامل", ct);
-            // the tables' data as the dump begins, which the next one's room is scaled by (BackupService.DumpEstimate)
-            var tables = await db.Use(c => BackupService.Tables(c, ct), ct);
             manifest = await BackupPackage.Write(options, options.Db.Database, options.BlobsDir, path, Kind, watch.Token);
             written = true;
             watch.Check();
