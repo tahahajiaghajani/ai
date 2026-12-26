@@ -144,7 +144,10 @@ internal static partial class DemoTimes
 
             await MoveJsonTimes(c, tx, windows, ct);
             renumbered = await Renumber(c, tx, moved, ctx.Service<FormStore>(), ct);
-            await Check(c, tx, end, ct);
+            // the build's moment as the engine sees it — a test pins the engine's clock, and the sample history lies before
+            // that moment, not before the database's — while the stretches' windows end at the database's clock
+            var built = ctx.Service<ProcessClock>().UtcNow;
+            await Check(c, tx, built > end ? built : end, ct);
         }, ct);
         ctx.Renumbered(renumbered);
         ctx.Service<ReportCache>().Clear();
@@ -200,7 +203,8 @@ internal static partial class DemoTimes
     // ------------------------------------------------------------------------------------------ what a presenter sees
     /// <summary>Throws when the times are off: a step done after its deadline, before the one before it or before its case
     /// began; a case started before the previous case of its process; a list's records or a record's history out of order;
-    /// an open step's goal or deadline within <see cref="Ahead"/> of the build.</summary>
+    /// an open step's goal or deadline within <see cref="Ahead"/> of the build (<paramref name="end"/>: the later of the
+    /// database's clock and the engine's).</summary>
     private static async Task Check(NpgsqlConnection c, NpgsqlTransaction tx, DateTime end, CancellationToken ct)
     {
         var problems = new List<string>();
