@@ -77,15 +77,17 @@ public static class Seeder
     public static async Task<int> AddFixedHolidays(NpgsqlTransaction tx, int year, CancellationToken ct)
     {
         var added = 0;
-        foreach (var (m, d, title) in FixedHolidays)
-        {
-            if (d > Jalali.DaysInMonth(year, m)) continue;
-            var day = Jalali.ToTehran(Jalali.ToUtc(year, m, d)).Date;
+        foreach (var (day, title) in FixedHolidaysOf(year))
             added += await tx.Connection!.ExecuteAsync(tx.Cmd("insert into core.holidays (day, title, kind) values (@day, @title, 'official') on conflict (day) do nothing",
-                new { day = DateOnly.FromDateTime(day), title }, ct));
-        }
+                new { day, title }, ct));
         return added;
     }
+
+    /// <summary>The fixed solar holidays of Jalali <paramref name="year"/>, each a day of Tehran (what
+    /// <see cref="AddFixedHolidays"/> adds).</summary>
+    public static IEnumerable<(DateOnly Day, string Title)> FixedHolidaysOf(int year) =>
+        FixedHolidays.Where(h => h.D <= Jalali.DaysInMonth(year, h.M))
+            .Select(h => (DateOnly.FromDateTime(Jalali.ToTehran(Jalali.ToUtc(year, h.M, h.D)).Date), h.Title));
 
     private static readonly (int M, int D, string Title)[] FixedHolidays =
     [
