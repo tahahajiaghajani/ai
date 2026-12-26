@@ -1,0 +1,68 @@
+// A group's members (گروه‌ها ← اعضا): a member's expiry is saved once it is chosen — the calendar closed or focus gone —
+// not each whole date typed on the way (each was saved, and the list read back after it wrote that date over the text
+// still being typed); a save the server refuses leaves the saved date in the field.
+// Run: npx vitest run src/modules/admin/pages/Groups.test.tsx
+import { act } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { faDigits } from "@/lib/persian";
+import { fakeApi, problem, renderRoutes, waitFor } from "@/modules/process/testing";
+import { GroupMembers } from "./Groups";
+
+const group = { id: "g1", name: "تأییدکنندگان", kind: "local" };
+
+/** Types into the input as keystrokes do, one character at a time. */
+async function type(input: HTMLInputElement, text: string) {
+  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  for (let i = 1; i <= text.length; i++)
+    await act(async () => { set.call(input, text.slice(0, i)); input.dispatchEvent(new Event("input", { bubbles: true })); });
+}
+const pause = (ms: number) => act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+
+describe("a group's members", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+  });
+
+  it("saves a member's expiry once it is chosen, not each date typed on the way, and keeps the saved one if refused", async () => {
+    let expiresAt: string | null = "2026-12-03T00:00:00Z";
+    let refuse = false;
+    const saves: Array<string | null> = [];
+    fakeApi({
+      "GET /admin/groups/g1/members": () => ({
+        items: [{ userId: "u2", displayName: "سارا احمدی", username: "s.ahmadi", orgUnitName: "حسابداری", direct: true, source: "local", expiresAt, expired: false }],
+        total: 1,
+      }),
+      "PUT /admin/groups/g1/members/u2": (body) => {
+        saves.push(body.expiresAt);
+        if (refuse) return problem(400, "invalid", "تاریخ پذیرفته نیست.");
+        expiresAt = body.expiresAt ? `${body.expiresAt}T00:00:00Z` : null;
+        return {};
+      },
+    });
+    const page = await renderRoutes([{ path: "/", element: <GroupMembers group={group} /> }], "/");
+    const expiry = () => page.div.querySelector<HTMLInputElement>("input[placeholder='تغییر انقضا']")!;
+    const search = () => page.div.querySelector<HTMLInputElement>(".ant-input-search input")!;
+    await waitFor(() => !!expiry(), "the member's row");
+    expect(expiry().value).toBe(faDigits("1405/09/12"));
+
+    await act(async () => { expiry().focus(); });
+    await type(expiry(), "1405/11/28");                            // «۱۴۰۵/۱۱/۲» on the way is a whole date
+    await pause(900);
+    expect(saves).toEqual([]);
+    expect(expiry().value).toBe(faDigits("1405/11/28"));
+    await act(async () => { search().focus(); });                  // Tab: done
+    await waitFor(() => saves.length > 0, "the save");
+    expect(saves).toEqual(["2027-02-17"]);
+    await waitFor(() => !!page.div.textContent?.includes(faDigits("1405/11/28")) && expiry().value === faDigits("1405/11/28"), "the list read back");
+
+    refuse = true;
+    await act(async () => { expiry().focus(); });
+    await type(expiry(), "1405/12/05");
+    await act(async () => { search().focus(); });
+    await waitFor(() => saves.length > 1, "the second save");
+    expect(saves).toEqual(["2027-02-17", "2027-02-24"]);
+    await waitFor(() => expiry().value === faDigits("1405/11/28"), "the saved date back in the field");
+    await page.unmount();
+  });
+});

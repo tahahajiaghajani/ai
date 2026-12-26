@@ -72,7 +72,7 @@
 .raval-calendar .rmdp-day, .raval-calendar .rmdp-header-values { color: var(--ant-color-text, rgba(0,0,0,0.88)); }
 .raval-calendar .rmdp-day.rmdp-deactive, .raval-calendar .rmdp-day.rmdp-disabled { color: var(--ant-color-text-disabled, rgba(0,0,0,0.25)); }
 .raval-calendar .rmdp-week-day { color: var(--ant-color-primary, #4263eb); }
-.raval-calendar .rmdp-calendar :focus { outline-color: var(--ant-color-primary, #4263eb); }
+.raval-calendar .rmdp-calendar :focus, .raval-calendar .rmdp-time-picker :focus { outline-color: var(--ant-color-primary, #4263eb); }
 .raval-calendar .rmdp-arrow { border-color: var(--ant-color-primary, #4263eb); }
 .raval-calendar .rmdp-arrow-container:not(.disabled):hover { background-color: var(--ant-color-primary, #4263eb); box-shadow: none; }
 .rmdp-wrapper.raval-calendar .rmdp-arrow-container.disabled .rmdp-arrow { border-color: var(--ant-color-text-disabled, rgba(0,0,0,0.25)); }
