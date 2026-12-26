@@ -7,17 +7,18 @@ using Raval.Tests.Infrastructure;
 namespace Raval.Tests.Admin;
 
 /// <summary>
-/// The room a backup or a full export needs when no earlier one says how large the database's dump is — backups switched
-/// off (a bank that backs PostgreSQL up with its own tools), none succeeded yet, their rows gone with a restore. Its own
-/// database (a class of its own): the test decides which backups are good.
+/// The room a backup or a full export needs: the dump is taken as the newest one written, scaled by how much the tables
+/// have grown since, or — before any — as a part of the tables' data; and while the run writes, the disk is watched, so a
+/// dump larger than its estimate never takes the disk under 2 GB. Its own database (a class of its own): the test decides
+/// which dumps were measured.
 /// </summary>
 public class BackupRoomTests(TestApp app) : IClassFixture<TestApp>
 {
     /// <summary>
-    /// Before, the dump counted as nothing then, and the first «خروجی کامل» was let through with room for the attachments
-    /// alone: the package and the dump beside it filled the disk. The dump is now taken as the data of the database's tables
-    /// (without their indexes) — more than a compressed dump of it — so an export or a backup that only the attachments fit
-    /// is refused, and one with room is made, no larger than counted.
+    /// Before, the dump counted as nothing when no backup said how large it was, and the first «خروجی کامل» was let through
+    /// with room for the attachments alone: the package and the dump beside it filled the disk. The dump is counted from the
+    /// tables' data then, so an export or a backup that only the attachments fit is refused; one with room is made, and the
+    /// dump it wrote is what the next one counts.
     /// </summary>
     [DbFact]
     public async Task A_first_export_or_backup_counts_the_database_when_no_earlier_one_says_how_large_it_is()
@@ -30,11 +31,13 @@ public class BackupRoomTests(TestApp app) : IClassFixture<TestApp>
         var exports = app.Services.GetRequiredService<ExportService>();
         var folder = backups.Folder();
         Directory.CreateDirectory(folder);
-        await db.Exec("update core.backups set status = 'deleted' where status = 'ok'");
+        await db.Exec("update core.backups set status = 'deleted' where status = 'ok'; delete from core.dump_sizes");
         var blobs = await db.Scalar<long>("""
             select coalesce(sum(size), 0)::bigint from (select max(size) as size from core.blobs where storage_path is not null group by storage_path) x
             """);
-        var estimate = await db.Use(c => BackupService.DumpEstimate(c, exports: true, ct), ct);
+        var estimate = await db.Use(c => BackupService.DumpEstimate(c, ct), ct);
+        // a third of the tables' data (the live worker's own rows may add a page meanwhile)
+        Close(BackupService.FirstDump(await db.Use(c => BackupService.Tables(c, ct), ct)), estimate);
         Assert.True(estimate > 0, $"the database counted as {estimate} bytes");
         try
         {
@@ -47,16 +50,241 @@ public class BackupRoomTests(TestApp app) : IClassFixture<TestApp>
             Assert.Contains("کافی نیست", backup.Message);
             Assert.Equal(before, Directory.GetFiles(folder).Order().ToArray());
 
-            // with room, the export is made, no larger than counted
+            // with room, the export is made, and its dump is what the next one counts
             var needed = await db.Use(c => BackupService.ExportNeeds(c, ct), ct);
             Assert.True(needed >= 2 * estimate + blobs, $"{needed} < 2 × {estimate} + {blobs}"); // the refusals wrote rows since
-            backups.VolumeOf = _ => (BackupService.MinFreeLeft + needed, 100L << 30);
+            backups.VolumeOf = _ => (BackupService.MinFreeLeft + needed + (1L << 30), 100L << 30);
             var made = await exports.Run(null, null, ct);
-            Assert.True(made["size"]!.GetValue<long>() <= needed, $"{made["size"]} > {needed}");
+            var dump = BackupPackage.Inspect(Path.Combine(folder, made["file"]!.GetValue<string>())).Dump.Bytes;
+            Assert.Equal(dump, await db.Scalar<long>("select dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 1"));
+            Assert.True(await db.Use(c => BackupService.DumpEstimate(c, ct), ct) >= dump);
         }
         finally
         {
             backups.VolumeOf = HealthRules.Volume;
+        }
+    }
+
+    /// <summary>
+    /// A bank whose nightly backups ran in its first week and were then switched off (it backs PostgreSQL up with its own
+    /// tools): before, the dump of that week counted for good — the retention always keeps the newest dump — and an export
+    /// two years later was let through with room for a dump the size it had then, and filled the disk. The dump is now
+    /// scaled by how much the tables have grown since it was measured.
+    /// </summary>
+    [DbFact]
+    public async Task A_dump_measured_when_the_database_was_smaller_counts_as_large_as_the_database_has_grown()
+    {
+        app.Options.Db.PgBinDir = TestDb.PgBin;
+        var ct = CancellationToken.None;
+        var db = app.Database.Db;
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var exports = app.Services.GetRequiredService<ExportService>();
+        var folder = backups.Folder();
+        Directory.CreateDirectory(folder);
+        var tables = (await db.Use(c => BackupService.Tables(c, ct), ct)).Total;
+        // 400 days ago: a good backup of 1 MB, when the tables held a tenth of what they hold now
+        await db.Exec("""
+            update core.backups set status = 'deleted' where status = 'ok';
+            delete from core.dump_sizes;
+            insert into core.backups (id, kind, status, file_name, started_at, finished_at, size_bytes)
+            values (@old, 'scheduled', 'ok', 'raval-14040101-020000.dump', now() - interval '400 days', now() - interval '400 days', 1048576);
+            insert into core.dump_sizes (id, measured_at, source, dump_bytes, table_bytes)
+            values (@measure, now() - interval '400 days', 'scheduled', 1048576, @then);
+            """, new { old = Uuid7.New(), measure = Uuid7.New(), then = tables / 10 });
+        var estimate = await db.Use(c => BackupService.DumpEstimate(c, ct), ct);
+        Assert.True(estimate >= 10L * 1048576 * 99 / 100, $"the dump of 1 MB measured at a tenth of the tables counts as {estimate} bytes");
+        Close(BackupService.Scaled(1048576, tables / 10, (await db.Use(c => BackupService.Tables(c, ct), ct)).Total), estimate);
+        try
+        {
+            // room for the dump of then twice, the attachments and the 2 GB left: refused, nothing written
+            var blobs = await db.Scalar<long>("""
+                select coalesce(sum(size), 0)::bigint from (select max(size) as size from core.blobs where storage_path is not null group by storage_path) x
+                """);
+            backups.VolumeOf = _ => (BackupService.MinFreeLeft + 2 * 1048576 + blobs + (1 << 20), 100L << 30);
+            var before = Directory.GetFiles(folder).Order().ToArray();
+            var refused = await Assert.ThrowsAsync<BackupFailedException>(() => exports.Run(null, null, ct));
+            Assert.Contains("کافی نیست", refused.Message);
+            Assert.Equal(before, Directory.GetFiles(folder).Order().ToArray());
+        }
+        finally
+        {
+            backups.VolumeOf = HealthRules.Volume;
+            await db.Exec("delete from core.dump_sizes");
+        }
+    }
+
+    /// <summary>
+    /// Before any dump was measured, the database counted as its tables' data, four to five times what pg_dump writes of a
+    /// bank's records and audit rows: a first export or backup that fitted with room to spare was refused, the page saying it
+    /// needed several times the room. It now counts as a third of the tables' data (embeddings whole), close to the dump.
+    /// </summary>
+    [DbFact]
+    public async Task A_first_dump_is_counted_close_to_what_pg_dump_writes_of_a_banks_records()
+    {
+        app.Options.Db.PgBinDir = TestDb.PgBin;
+        var ct = CancellationToken.None;
+        var db = app.Database.Db;
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var schema = $"zz_room_{Guid.NewGuid():N}"[..20];
+        // records shaped like a bank's forms (Persian names, national codes, IBANs, amounts, Jalali dates, a description and
+        // their search text) and audit rows with their hash chain
+        await db.Exec($"""
+            update core.backups set status = 'deleted' where status = 'ok';
+            delete from core.dump_sizes;
+            create schema {schema};
+            select setseed(0.42);
+            create table {schema}.records (id uuid primary key, form_id uuid not null, number text, data jsonb not null, search tsvector,
+              created_at timestamptz not null, created_by uuid);
+            insert into {schema}.records
+            select gen_random_uuid(), '0190a0b0-0000-7000-8000-000000000001', '1405-' || lpad(i::text, 6, '0'),
+              jsonb_build_object(
+                'name', w.first[1 + (random() * 19)::int] || ' ' || w.last[1 + (random() * 19)::int],
+                'nationalCode', lpad((random() * 9999999999)::bigint::text, 10, '0'),
+                'iban', 'IR' || lpad((random() * 999999999999)::bigint::text, 12, '0') || lpad((random() * 999999999999)::bigint::text, 12, '0'),
+                'amount', (random() * 5000000000)::bigint,
+                'date', '1405/' || lpad((1 + (random() * 11)::int)::text, 2, '0') || '/' || lpad((1 + (random() * 28)::int)::text, 2, '0'),
+                'branch', w.branch[1 + (random() * 7)::int],
+                'description', (select string_agg(w.word[1 + (random() * 39 + 0 * k)::int], ' ') from generate_series(1, 6 + (random() * 14)::int) k where k > 0 * i)
+                               || ' ' || (random() * 100000)::int),
+              null, now() - make_interval(mins => i), ('00000000-0000-7000-8000-' || lpad((i % 50)::text, 12, '0'))::uuid
+            from generate_series(1, 20000) i, (select
+              array['علی','محمد','زهرا','فاطمه','حسین','مریم','رضا','سارا','مهدی','نرگس','امیر','لیلا','حمید','سمیه','جواد','پریسا','سعید','الهام','مجید','شیما'] as first,
+              array['احمدی','محمدی','حسینی','رضایی','کریمی','موسوی','جعفری','صادقی','نوری','طاهری','قاسمی','رحیمی','کاظمی','عباسی','یوسفی','اکبری','سلطانی','نجفی','باقری','شریفی'] as last,
+              array['شعبهٔ مرکزی','شعبهٔ ونک','شعبهٔ تجریش','شعبهٔ انقلاب','شعبهٔ آزادی','شعبهٔ پونک','شعبهٔ نارمک','شعبهٔ صادقیه'] as branch,
+              array['درخواست','تسهیلات','خرید','کالا','مشتری','ضمانت','سفته','چک','بررسی','کارشناس','اعتبار','ارجاع','مدارک','تکمیل','پرونده',
+                    'قرارداد','اقساط','سررسید','وثیقه','ملکی','حقوق','گواهی','کسر','بازپرداخت','مبلغ','ریال','تأیید','رد','کمیته','شعبه',
+                    'مدیر','معاون','ثبت','سامانه','استعلام','ثنا','سپام','بانک','حساب','جاری'] as word) w;
+            update {schema}.records set search = to_tsvector('simple', data::text);
+            create table {schema}.audit (id bigint primary key, at timestamptz not null, actor uuid, action text not null, object_type text,
+              object_id text, details jsonb, ip inet, hash text, prev_hash text);
+            insert into {schema}.audit
+            select i, now() - make_interval(secs => i), ('00000000-0000-7000-8000-' || lpad((i % 50)::text, 12, '0'))::uuid,
+              (array['record.created','record.updated','task.completed','file.downloaded','auth.signed_in'])[1 + i % 5], 'record',
+              gen_random_uuid()::text,
+              jsonb_build_object('form', 'درخواست تسهیلات', 'changes', jsonb_build_object('amount', jsonb_build_object(
+                'from', (random() * 5000000000)::bigint, 'to', (random() * 5000000000)::bigint))),
+              ('10.' || (random() * 255)::int || '.' || (random() * 255)::int || '.' || (random() * 255)::int)::inet,
+              encode(sha256(('row' || i)::bytea), 'hex'), encode(sha256(('row' || (i - 1))::bytea), 'hex')
+            from generate_series(1, 60000) i;
+            analyze {schema}.records;
+            analyze {schema}.audit;
+            """);
+        try
+        {
+            var tables = await db.Use(c => BackupService.Tables(c, ct), ct);
+            var estimate = await db.Use(c => BackupService.DumpEstimate(c, ct), ct);
+            Close(BackupService.FirstDump(tables), estimate);
+            backups.VolumeOf = _ => (BackupService.MinFreeLeft + (100L << 30), 200L << 30);
+            var made = await backups.Run("manual", null, null, ct);
+            var dump = made["size"]!.GetValue<long>();
+            var said = $"tables {tables.Total:N0} bytes, counted {estimate:N0}, the dump {dump:N0}";
+            // the tables' data alone was four to five times the dump; the estimate is close to it
+            Assert.True(tables.Total > 3 * dump, said);
+            Assert.True(estimate <= 2.5 * dump && estimate >= dump / 2, said);
+            // and the dump written is what the next one counts
+            Assert.Equal(dump, await db.Scalar<long>("select dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 1"));
+            Close(tables.Total, await db.Scalar<long>("select table_bytes from core.dump_sizes order by measured_at desc, id desc limit 1"));
+        }
+        finally
+        {
+            backups.VolumeOf = HealthRules.Volume;
+            await db.Exec($"drop schema if exists {schema} cascade; delete from core.dump_sizes");
+        }
+    }
+
+    /// <summary>
+    /// The room before a run is an estimate, and a dump can outgrow it (embeddings that hardly compress, a database whose
+    /// shape changed, another program writing to the disk meanwhile): the run watches its disk while it writes, and one
+    /// that would take it under 2 GB is stopped, fails saying so, and leaves nothing behind — a backup and a full export
+    /// alike. Here the newest measure says the dump is a kilobyte, and the disk has 64 KB above the floor.
+    /// </summary>
+    [DbFact]
+    public async Task A_run_that_outgrows_its_estimate_is_stopped_before_the_disk_falls_under_2_GB_and_leaves_nothing()
+    {
+        app.Options.Db.PgBinDir = TestDb.PgBin;
+        var ct = CancellationToken.None;
+        var db = app.Database.Db;
+        var backups = app.Services.GetRequiredService<BackupService>();
+        var exports = app.Services.GetRequiredService<ExportService>();
+        var folder = backups.Folder();
+        Directory.CreateDirectory(folder);
+        var tables = (await db.Use(c => BackupService.Tables(c, ct), ct)).Total;
+        await db.Exec("""
+            delete from core.dump_sizes;
+            insert into core.dump_sizes (id, source, dump_bytes, table_bytes) values (@measure, 'manual', 1024, @tables);
+            """, new { measure = Uuid7.New(), tables });
+        var before = Directory.GetFiles(folder).Order().ToArray();
+        // the disk: 64 KB above the floor, less what the runs wrote into the folder
+        long Written() => Directory.GetFiles(folder).Except(before).Sum(f =>
+        {
+            try { return new FileInfo(f).Length; }
+            catch (IOException) { return 0; }
+        });
+        backups.VolumeOf = _ => (BackupService.MinFreeLeft + (64 << 10) - Written(), 100L << 30);
+        try
+        {
+            var backup = await Assert.ThrowsAsync<BackupFailedException>(() => backups.Run("manual", null, null, ct));
+            var export = await Assert.ThrowsAsync<BackupFailedException>(() => exports.Run(null, null, ct));
+            foreach (var (refusal, what) in new[] { (backup, "پشتیبان"), (export, "خروجی کامل") })
+                foreach (var said in new[] { folder, what, "به کمتر از ۲ گیگابایت رسید", "متوقف کرد", "paths.backups" })
+                    Assert.Contains(said, refusal.Message);
+            Assert.Equal(before, Directory.GetFiles(folder).Order().ToArray());
+            var rows = await db.Query<(string Kind, string Status, string? Error)>(
+                "select kind, status, error from core.backups order by started_at desc, id desc limit 2");
+            Assert.All(rows, r => Assert.Equal("failed", r.Status));
+            Assert.All(rows, r => Assert.Contains("متوقف کرد", r.Error));
+            // nothing measured by a run that did not finish
+            Assert.Equal(1024, await db.Scalar<long>("select dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 1"));
+        }
+        finally
+        {
+            backups.VolumeOf = HealthRules.Volume;
+            await db.Exec("delete from core.dump_sizes");
+        }
+    }
+
+    /// <summary>Two reads of the tables' sizes a moment apart: the live worker's own rows may have added a page between them.</summary>
+    private static void Close(long expected, long actual) =>
+        Assert.True(Math.Abs(expected - actual) <= Math.Max(256 << 10, expected / 20), $"{actual} is not close to {expected}");
+}
+
+/// <summary>The watch of a run's disk (<see cref="RoomWatch"/>) on its own: no database, no files.</summary>
+public class RoomWatchTests
+{
+    /// <summary>
+    /// A write in progress is stopped within its round once the disk's room falls under the floor, the watch says why, and
+    /// a check at a write's end throws its message; the rounds come more often as the room above the floor shrinks.
+    /// </summary>
+    [Fact]
+    public async Task A_write_is_stopped_within_its_round_once_the_room_falls_under_the_floor()
+    {
+        var calls = 0;
+        using var watch = new RoomWatch("folder", _ => Interlocked.Increment(ref calls) < 3
+            ? (BackupService.MinFreeLeft + (10 << 20), 100L << 30)
+            : (BackupService.MinFreeLeft - 1, 100L << 30), "فضا تمام شد", CancellationToken.None);
+        var watch1 = System.Diagnostics.Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Task.Delay(TimeSpan.FromSeconds(30), watch.Token));
+        Assert.True(watch1.Elapsed < TimeSpan.FromSeconds(10), watch1.Elapsed.ToString());
+        Assert.True(watch.RanOut);
+        Assert.Equal("فضا تمام شد", Assert.Throws<InvalidOperationException>(watch.Check).Message);
+
+        Assert.Equal(TimeSpan.FromMilliseconds(200), RoomWatch.Interval(10 << 20));
+        Assert.Equal(TimeSpan.FromMilliseconds(1024), RoomWatch.Interval(1L << 30));
+        Assert.Equal(TimeSpan.FromSeconds(5), RoomWatch.Interval(100L << 30));
+    }
+
+    /// <summary>A disk whose room cannot be read is not watched, as the check before the run does not check it.</summary>
+    [Fact]
+    public async Task A_disk_whose_room_cannot_be_read_is_not_watched()
+    {
+        using var unreadable = new RoomWatch("folder", _ => throw new IOException("no such device"), "x", CancellationToken.None);
+        using var unknown = new RoomWatch("folder", _ => null, "x", CancellationToken.None);
+        await Task.Delay(500);
+        foreach (var watch in new[] { unreadable, unknown })
+        {
+            watch.Check();
+            Assert.False(watch.RanOut);
+            Assert.False(watch.Token.IsCancellationRequested);
         }
     }
 }

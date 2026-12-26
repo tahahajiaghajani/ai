@@ -1025,11 +1025,16 @@ tests `tests/Raval.Tests/Admin/`. Migrations `05xx`.
 - Operations: nightly backup job (`pg_dump -Fc` via the bundled `pg_dump` path from `raval.json` db.pgBinDir +
   blobs mirror, retention from `BackupSettings`; its manifest and `core.backups.key_id` name the master key the dump's
   stored secrets need, never the key; a backup that would leave under 2 GB free on its folder's disk — the dump taken as
-  large as the last one (before there is one, as the data of the database's tables without their indexes:
-  `BackupService.DumpEstimate`) and the files the mirror lacks — writes nothing and fails with the reason, told as
+  large as the newest one written, scaled by how much the tables' data has grown since (`core.dump_sizes`, migration
+  0510: every backup, export, `raval backup` and `raval export` records its dump beside the tables' data as it began;
+  before any, a third of the tables' data and the tables of embeddings whole: `BackupService.DumpEstimate`) and the files
+  the mirror lacks — writes nothing and fails with the reason, told as
   `backup.failed`, naming a folder an earlier version kept in the settings as no longer used; so does a full export —
   the dump twice, in the package and beside it while it is written, and every attachment the database names — told to
-  whoever asked for it; the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
+  whoever asked for it; the room before a run being an estimate, the run also watches the disk while it writes
+  (`RoomWatch`: rounds as often as a gigabyte a second could take the room left, and a check at each write's end) and
+  is stopped — pg_dump killed, the copy ended — failing with the reason and taking away what it wrote, before the room
+  falls under 2 GB (`raval export` too, unless `--force`); the disk is the volume the folder is on (`Volumes`: a mounted folder, a junction, a link or a
   share is measured as itself, never as its path's root; on Linux named by its mount, whose name the system lists with
   a space, a tab, a new line or a backslash escaped — read back), for the health page, the metrics and the alerts too; a run that
   fails takes away what it wrote — its dump and manifest, a mirror file's partial copy, an export's package —; once a

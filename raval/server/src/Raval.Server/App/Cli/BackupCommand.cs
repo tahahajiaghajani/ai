@@ -49,6 +49,41 @@ internal static class Backups
         log.Info($"database dump: {file} ({ModelFiles.FormatSize(new FileInfo(file).Length)})");
     }
 
+    /// <summary>The data of the database's tables now (<see cref="BackupService.Tables"/>), or null when the database cannot be
+    /// asked: what the dump about to be written is recorded against (<see cref="Measured"/>).</summary>
+    public static async Task<long?> Tables(RavalOptions o, InstallLog log)
+    {
+        try
+        {
+            await using var c = new NpgsqlConnection(PgServer.ConnectionString(o.Db.Host, o.Db.Port, o.Db.Database, o.Db.Username, o.Db.Password ?? ""));
+            await c.OpenAsync();
+            return (await BackupService.Tables(c, CancellationToken.None)).Total;
+        }
+        catch (Exception e) when (e is NpgsqlException or InvalidOperationException)
+        {
+            log.Warn($"the size of the database's tables was not read: {e.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>Records a dump written (<see cref="BackupService.MeasuredSql"/>), so that the next backup or export — the
+    /// nightly one and the Operations page's too — counts its room from it: one run with --force corrects an estimate that
+    /// refused it. Nothing when the tables were not read; a failure only warns (the dump is written).</summary>
+    public static async Task Measured(RavalOptions o, string source, long dump, long? tables, InstallLog log)
+    {
+        if (tables is not { } t) return;
+        try
+        {
+            await using var c = new NpgsqlConnection(PgServer.ConnectionString(o.Db.Host, o.Db.Port, o.Db.Database, o.Db.Username, o.Db.Password ?? ""));
+            await c.OpenAsync();
+            await c.ExecuteAsync(BackupService.MeasuredSql, new { measure = Uuid7.New(), source, dump, tables = t });
+        }
+        catch (Exception e) when (e is NpgsqlException or InvalidOperationException)
+        {
+            log.Warn($"the size of the dump was not recorded: {e.Message}");
+        }
+    }
+
     /// <summary>Copies a folder tree; with <paramref name="onlyMissing"/> files already present (same name and size) are skipped.</summary>
     public static (int Files, long Bytes) CopyTree(string from, string to, bool onlyMissing)
     {
@@ -270,7 +305,8 @@ internal static class BackupCommand
           without its secrets, keys\ and manifest.json. The folder holds all the data: keep it as safe as the server. It
           holds no master key: to restore on other hardware keep the key's escrow (raval key export) apart from it. It
           writes nothing when it would leave under 2 GB free on the disk of <out> (the dump and the attachment files it
-          copies), unless --force.
+          copies), unless --force. The size of its dump is recorded for the next backup's or export's estimate (the
+          nightly one's too): one run with --force corrects an estimate that refused it.
         """;
 
     public static async Task<int> Run(string[] args)
@@ -299,7 +335,9 @@ internal static class BackupCommand
             }
             log.Step($"backup into {folder}");
             var dump = Path.Combine(folder, Backups.DumpFile);
+            var tables = await Backups.Tables(o, log);
             Backups.Dump(o, Cli.Option(args, "--pg-bin"), dump, log);
+            await Backups.Measured(o, "raval backup", new FileInfo(dump).Length, tables, log);
             (int Files, long Bytes) blobs = (0, 0);
             if (!Cli.Flag(args, "--no-blobs"))
             {
@@ -335,7 +373,7 @@ internal static class BackupCommand
         {
             await using var c = new NpgsqlConnection(PgServer.ConnectionString(o.Db.Host, o.Db.Port, o.Db.Database, o.Db.Username, o.Db.Password ?? ""));
             await c.OpenAsync();
-            dump = await BackupService.DumpEstimate(c, exports: false, CancellationToken.None);
+            dump = await BackupService.DumpEstimate(c, CancellationToken.None);
         }
         catch (Exception e) when (e is NpgsqlException or InvalidOperationException)
         {

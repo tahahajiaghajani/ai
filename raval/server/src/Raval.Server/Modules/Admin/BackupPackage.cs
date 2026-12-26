@@ -460,7 +460,14 @@ internal static class PgTools
             try { await process.WaitForExitAsync(ct); }
             catch (OperationCanceledException)
             {
-                try { process.Kill(entireProcessTree: true); } catch { }
+                // gone before the caller takes its files away: Windows keeps a dying program's files open, and refuses
+                // to delete them meanwhile
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit(TimeSpan.FromSeconds(10));
+                }
+                catch { }
                 throw;
             }
             var err = (await stderr).Trim();

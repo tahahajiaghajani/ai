@@ -72,21 +72,33 @@ public sealed partial class ExportService(Db db, RavalOptions options, SettingsS
         var written = false;
         long size;
         PackageManifest manifest;
+        // the room left on the folder's disk, watched while the package and the dump beside it are written
+        using var watch = backups.Watch(folder, "خروجی کامل", ct);
         try
         {
             await backups.EnsureExportRoom(folder, ct);
-            manifest = await BackupPackage.Write(options, options.Db.Database, options.BlobsDir, path, Kind, ct);
+            // the tables' data as the dump begins, which the next one's room is scaled by (BackupService.DumpEstimate)
+            var tables = await db.Use(c => BackupService.Tables(c, ct), ct);
+            manifest = await BackupPackage.Write(options, options.Db.Database, options.BlobsDir, path, Kind, watch.Token);
             written = true;
+            watch.Check();
+            watch.Dispose();
             size = new FileInfo(path).Length;
             await db.Exec("""
                 update core.backups set status = 'ok', finished_at = now(), size_bytes = @size, blobs_copied = @count, blobs_bytes = @bytes, duration_ms = @ms
-                where id = @id
-                """, new { id, size, count = manifest.Blobs.Count, bytes = manifest.Blobs.Bytes, ms = (int)sw.ElapsedMilliseconds }, ct);
+                where id = @id;
+                """ + BackupService.MeasuredSql, new
+            {
+                id, size, count = manifest.Blobs.Count, bytes = manifest.Blobs.Bytes, ms = (int)sw.ElapsedMilliseconds,
+                measure = Uuid7.New(), source = Kind, dump = manifest.Dump.Bytes, tables = tables.Total,
+            }, ct);
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             if (written) Discard(path);
-            var error = e.Message.Length > 2000 ? e.Message[^2000..] : e.Message;
+            // stopped because the disk filled up meanwhile (RoomWatch): said as such, whatever the cancellation said
+            var reason = watch.RanOut ? watch.Message : e.Message;
+            var error = reason.Length > 2000 ? reason[^2000..] : reason;
             await db.Exec("update core.backups set status = 'failed', finished_at = now(), error = @error, duration_ms = @ms where id = @id",
                 new { id, error, ms = (int)sw.ElapsedMilliseconds }, CancellationToken.None);
             await audit.Log(UserContext.System(), "backup.export_failed", "backup", id.ToString(), new { error, by }, ct: CancellationToken.None);
