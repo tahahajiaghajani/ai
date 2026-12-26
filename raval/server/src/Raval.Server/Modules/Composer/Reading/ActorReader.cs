@@ -1284,7 +1284,7 @@ internal sealed class ActorReader
         var b = k - 1;
         // («برای ترفیع کارکنان، | مدیر واحد …»: past a comma they are others)
         while (b >= 0 && !(b == k - 1 && T(at[k]).Comma && Word(b) is "کارکنان" or "همکاران" or "کارشناسان" or "پرسنل") && (Word(b) is "یک" or "دو" or "سه" or "یکی" or "اعضای" or "اعضا" or "عضو" or "عضوی" or "کارکنان" or "همکاران" or "کارشناسان" or "خود" or "شخص" or "گروه" or "تیم" or "هر" or "همه" or "ان" or "نفر" or "فرد"
-                          or "کم" or "کارترین" or "کمکارترین" or "خلوتترین" or "ترین" or "خلوت" or "اولین" or "نفری" or "بچه" or "پرسنل" || (Word(b) == "های" && Word(b - 1) == "بچه") || (Word(b) == "از" && Word(b - 1) is "یکی" or "نفر" or "هریک") || Lexicon.Manner.Contains(Word(b))) && !(b < k - 1 && OnlyLeads(c, 0, b))) b--;
+                          or "کم" or "کارترین" or "کمکارترین" or "خلوتترین" or "ترین" or "خلوت" or "اولین" or "نفری" or "بچه" or "پرسنل" or "فقط" or "تنها" || (Word(b) == "های" && Word(b - 1) == "بچه") || (Word(b) == "از" && Word(b - 1) is "یکی" or "نفر" or "هریک") || Lexicon.Manner.Contains(Word(b))) && !(b < k - 1 && OnlyLeads(c, 0, b))) b--;
         // «پس از آن یکی از اعضای میز خدمت …»: all before them only opens
         if (b >= 0 && b < k - 1 && OnlyLeads(c, 0, b)) return SaidActor.Subject;
         if (b < 0) return SaidActor.Subject;

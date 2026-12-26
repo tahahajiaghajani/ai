@@ -138,7 +138,7 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
         {
             var at = section.Fields.FindIndex(f => PlanParser.SameLabel(f.Label, days.Last));
             if (at < 0) continue;
-            section.Fields.Insert(at + 1, new PlanField { Label = label, Type = "number", Step = section.Fields[at].Step, Formula = days.Formula, Help = "به روز" });
+            section.Fields.Insert(at + 1, new PlanField { Label = label, Type = "number", Step = section.Fields[at].Step, Formula = days.Formula, Help = ComposerText.Words(label).Contains("روز") ? null : "خودکار حساب می‌شود، به روز" });
             notes.Add($"«{label}» در شرح مقایسه می‌شود و کسی آن را وارد نمی‌کند؛ از «{days.First}» تا «{days.Last}» خودکار شمرده می‌شود.");
             return true;
         }

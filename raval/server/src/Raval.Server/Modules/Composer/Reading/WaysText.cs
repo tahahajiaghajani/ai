@@ -343,6 +343,8 @@ internal sealed partial class WaysText : IWayWords
         public bool Agreed => Enumerable.Range(0, from).Any(i => text.Word(i) is "موافق" or "موافقت");
         /// <summary>Somebody approved somewhere before this.</summary>
         public bool ApprovedBefore => Enumerable.Range(0, from).Any(i => Lexicon.Approve.Contains(text.Word(i)));
+        /// <summary>A vote was spoken of before.</summary>
+        public bool VotedBefore => Enumerable.Range(0, from).Any(i => text.Word(i) is "رای" or "رایگیری" or "نظر");
         /// <summary>A title and a unit one after the other, each whole in the directory («مدیر مالی اداره مالی»): two of them; null when it is one name.</summary>
         public (string One, string Two)? Split(string name)
         {

@@ -62,9 +62,16 @@ internal sealed class ChoiceText
         var all = found.SelectMany(f => f.Cases).ToList();
         var made = new StringBuilder();
         var done = 0;
-        string? verb = null;
+        string? verb = null, doer = null;
         foreach (var (from, to, cases) in found)
         {
+            // («بالا را مسئول تدارکات ظرف یک روز، متوسط را ظرف سه روز و پایین را ظرف یک هفته انجام می‌دهد»: the verb is said once, at the end)
+            if (cases.Count > 1 && !Acts(cases[0].Rest, cases[1].From) && Enumerable.Range(cases[^1].Rest, to - cases[^1].Rest).LastOrDefault(i => (Lexicon.Finite.Contains(W(i)) || Lexicon.JoinedVerb(W(i))) && !_text.Tokens[i].InParens, -1) is > 0 and var ends)
+            {
+                var noun = ends - 1;
+                while (noun > cases[^1].Rest && Lexicon.Continuous.Contains(W(noun))) noun--;
+                verb = noun > cases[^1].Rest && (Lexicon.Approve.Contains(W(noun)) || Lexicon.Work.Contains(W(noun)) || W(noun) is "انجام" or "رسیدگی") ? _text.Raw(noun, ends) : null;
+            }
             var said = new StringBuilder();
             var fits = !Enumerable.Range(from + 1, to - from - 1).Any(i => _text.Tokens[i].Before.AsSpan().IndexOfAny("→←=>") >= 0);
             foreach (var (c, n) in cases.Select((c, n) => (c, n)))
@@ -72,7 +79,7 @@ internal sealed class ChoiceText
                 var end = n + 1 < cases.Count ? cases[n + 1].From : to;
                 while (end > c.Rest && W(end - 1) is "و" or "ولی" or "اما") end--;
                 var others = all.Any(x => x != c && x.Label == c.Label && !x.Options.Any(c.Options.Contains));
-                var rest = Rest(c, end, ref verb);
+                var rest = Rest(c, end, ref verb, ref doer);
                 if (rest is null || !c.Named && !others || c.Options.Count == Of(c.Label)) { fits = false; break; }
                 if (said.Length > 0) said.Append(' ');
                 said.Append($"اگر {c.Label} {string.Join(" یا ", c.Options)} باشد، {rest}.");
@@ -89,6 +96,11 @@ internal sealed class ChoiceText
     }
 
     private int Of(string label) => _choices.Count(c => c.Label == label);
+
+    private bool Acts(int from, int to) => Enumerable.Range(from, Math.Max(0, to - from)).Any(i => (Lexicon.Finite.Contains(W(i)) || Lexicon.JoinedVerb(W(i))) && !_text.Tokens[i].InParens);
+
+    /// <summary>These words say within how long.</summary>
+    private bool Within(int from, int to) => _text.Durations.Any(d => d.From >= from && d.To < to);
 
     /// <summary>Past what only opens a sentence.</summary>
     private int Past(int i, int to)
@@ -138,7 +150,7 @@ internal sealed class ChoiceText
     }
 
     /// <summary>What is done in a case, as a clause of its own: with its verb, or the one said for the case before; null when it says nothing to do.</summary>
-    private string? Rest(Case c, int end, ref string? verb)
+    private string? Rest(Case c, int end, ref string? verb, ref string? doer)
     {
         var from = c.Rest;
         while (from < end && W(from) is "،" or "هم" or "نیز") from++;
@@ -155,7 +167,18 @@ internal sealed class ChoiceText
             var noun = acts - 1;
             while (noun > from && Lexicon.Continuous.Contains(W(noun))) noun--;
             verb = noun > from && (Lexicon.Approve.Contains(W(noun)) || Lexicon.Work.Contains(W(noun))) ? _text.Raw(noun, acts) : null;
-            return _text.Raw(from, end - 1).Trim(' ', '،', '.');
+            var own = _who.NameAt(new Clause { At = [.. Enumerable.Range(from, end - from)] }, 0);
+            var by = own is null && doer is not null && Within(from, end) ? doer + " " : "";
+            if (own is not null) doer = _text.Raw(own.From, own.To);
+            return by + _text.Raw(from, end - 1).Trim(' ', '،', '.');
+        }
+        // («… | مسئول تدارکات ظرف یک روز، … | ظرف سه روز»: by whom, then only within how long)
+        if (verb is not null && Within(from, end))
+        {
+            if (_who.NameAt(new Clause { At = [.. Enumerable.Range(from, end - from)] }, 0) is { } does) doer = _text.Raw(does.From, does.To);
+            else if (doer is not null) return $"{doer} {_text.Raw(from, end - 1).Trim(' ', '،', '.')} {verb}";
+            else return null;
+            return $"{_text.Raw(from, end - 1).Trim(' ', '،', '.')} {verb}";
         }
         // «… و برای سپرده و ضامن رئیس شعبه»
         return verb is not null && _who.NameAt(new Clause { At = [.. Enumerable.Range(from, end - from)] }, 0) is { } who && who.To == end - 1 ? _text.Raw(from, end - 1).Trim(' ', '،', '.') + " " + verb : null;

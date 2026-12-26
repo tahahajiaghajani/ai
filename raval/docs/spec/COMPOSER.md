@@ -601,6 +601,10 @@ what and by when, totals —, which is how the composer is meant to be used: 58,
 last two of them fourteen of twenty texts had a mistake; in nine of those the reading itself said what it was not sure of, in five it did not (a condition of two parts
 of which one was lost, an end that was not seen, a way of a decision without its condition).
 
+Then twenty-seven short texts, each one decision told in a way made to be hard — what is there and what is not, a fault that sends the case back and the case without one,
+both at once, a vote and how many it takes, a deadline of each priority, whom an approval is not needed of —, were read only to find what is sure and wrong: eleven were right
+at first. All of them are cases of `rules.txt` now.
+
 **Played in the engine.** A plan that is right may still be made into a process that does something else. `MadeProcess` composes a description without a model, commits
 and publishes it, and plays cases of it in the engine itself: the start page and every task page filled as they ask, each step done by somebody the engine gave it
 to. `MadeProcess.Compare` runs a case for each way the plan can go (`PlanRun`: both sides of every condition and the values between them, each approval refused

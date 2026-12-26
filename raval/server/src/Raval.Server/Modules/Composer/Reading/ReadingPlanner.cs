@@ -228,15 +228,23 @@ internal sealed partial class ReadingPlanner
         foreach (var b in steps.SelectMany(s => s.Branches)) Over(b.Steps);
     }
 
+    /// <summary>A step of which the text only says that the case goes to somebody.</summary>
+    private bool Sent(ReadStep s) => s.Passage.Clauses.Count > 0 && s.Passage.Clauses.All(c => c.HasVerb && (_reading.VerbNoun(c) is { } noun && Lexicon.Route.Contains(noun) || c.At.Any(i => _reading.Text.Word(i) is "رود" or "برود" or "میرود" or "بره" or "میره" or "ره")));
+
     /// <summary>«اگر فوری بود مستقیم به مدیر پشتیبانی برود وگرنه اول کارشناس بازدید کند، بعد مدیر پشتیبانی تصمیم بگیرد»: sent straight to whoever does the step after the
     /// decision anyway, a way has nothing of its own.</summary>
     private void Straight()
     {
+        // «… مستقیم به مدیر مالی می‌رود. در غیر این صورت اول مدیر مستقیم و بعد مدیر مالی تأیید می‌کند»: what they are sent for is what they do in the other way
+        foreach (var d in PlanParser.Flatten(Plan.Steps).Where(s => s.Kind == StepKinds.Decision).ToList())
+            foreach (var b in d.Branches)
+                if (b.Steps is [{ Kind: StepKinds.Task, Fills.Count: 0, Actor: { } sent } only] && _steps.Find(s => s.Step == only) is { } routed && Sent(routed)
+                    && d.Branches.Where(x => x != b).Select(x => x.Steps.LastOrDefault()).OfType<PlanStep>().FirstOrDefault(s => s is { Kind: StepKinds.Approval, Actor: { } same } && Alike(sent, same) && sent.Unit == same.Unit) is { } does)
+                    (only.Kind, only.Name, only.OnReject) = (does.Kind, does.Name, does.OnReject);
         for (var k = 0; k + 1 < Plan.Steps.Count; k++)
             if (Plan.Steps[k] is { Kind: StepKinds.Decision } d && Plan.Steps[k + 1] is { Kind: StepKinds.Task or StepKinds.Approval, OnlyIf: null, Actor: { } next })
                 foreach (var b in d.Branches)
-                    if (b.Steps.LastOrDefault() is { Kind: StepKinds.Task, Fills.Count: 0, Due: null, Actor: { } sent } last && Alike(sent, next) && sent.Unit == next.Unit && _steps.Find(s => s.Step == last) is { } read
-                        && read.Passage.Clauses.Count > 0 && read.Passage.Clauses.All(c => c.HasVerb && (_reading.VerbNoun(c) is { } noun && Lexicon.Route.Contains(noun) || c.At.Any(i => _reading.Text.Word(i) is "رود" or "برود" or "میرود" or "بره" or "میره" or "ره"))))
+                    if (b.Steps.LastOrDefault() is { Kind: StepKinds.Task, Fills.Count: 0, Due: null, Actor: { } sent } last && Alike(sent, next) && sent.Unit == next.Unit && _steps.Find(s => s.Step == last) is { } read && Sent(read))
                     {
                         b.Steps.Remove(last);
                         _steps.Remove(read);
@@ -644,7 +652,9 @@ internal sealed partial class ReadingPlanner
     /// <summary>A step that only gives an answer or an opinion («پاسخ می‌دهد»، «نظرش را اعلام می‌کند»).</summary>
     private static bool Answers(ReadStep s) => s.Step.Actor is { Kind: not ActorKinds.Initiator } && s.Step.Fills.Count > 0 && s.Step.Fills.All(f => ComposerText.Norm(f) is "پاسخ" or "جواب" or "نظر" or "نظر خود");
 
-    private bool Reviews(ReadStep s) => s.Passage.Clauses.Count > 0 && s.Passage.Clauses.Any(c => c.HasVerb && _reading.VerbNoun(c) is { } noun && Lexicon.Review.Contains(noun));
+    private bool Reviews(ReadStep s) => s.Passage.Clauses.Count > 0 && s.Passage.Clauses.Any(c => c.HasVerb && (_reading.VerbNoun(c) is { } noun && Lexicon.Review.Contains(noun)
+        // («مدیر مستقیم درخواست را می‌بیند؛ اگر تأیید کرد …»)
+        || _reading.Text.Word(c.At[^1]) is "بیند" or "میبیند" or "ببیند" or "بینه" or "میبینه" or "ببینه" or "بینند" or "میبینند" or "ببینند" or "خواند" or "میخواند" or "بخواند"));
 
     private PlanStep? LastApproval() => Placed().LastOrDefault(s => s.Step.Kind == StepKinds.Approval && s.Step.Id.Length > 0)?.Step;
 

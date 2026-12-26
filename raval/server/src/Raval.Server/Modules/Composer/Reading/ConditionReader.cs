@@ -354,6 +354,8 @@ internal static partial class ConditionReader
             // «وثیقه بیشتر» holds «بیشتر»: the longest choice only
             // («انسداد و رفع انسداد»: both, each in words of its own)
             hits = hits.Where(o => !hits.Any(other => other != o && ComposerText.ContainsWords(other, o)) || text.Find(o).Any(p => c.At.Contains(p.From) && !named.Any(n => p.From >= n.From && p.To <= n.To) && !hits.Where(other => other != o && ComposerText.ContainsWords(other, o)).SelectMany(other => text.Find(other)).Any(x => p.From >= x.From && p.To <= x.To))).ToList();
+            // («اگر کالا موجود بود» where «کالا» is a kind too: it is said how the thing is, not which)
+            if (!named.Any()) hits = hits.Where(o => !text.Find(o).Where(p => c.At.Contains(p.From)).All(p => c.At.Contains(p.To + 1) && (text.Word(p.To + 1) is "موجود" or "ناموجود" || Lexicon.State(text.Word(p.To + 1))) && !l.Options.Any(x => x != o && ComposerText.Words(x).Select(Lexicon.Read).Contains(text.Word(p.To + 1))))).ToList();
             // («در کلاس مبتدی، بین ۵۰ تا ۸۰ در متوسط و بالای ۸۰ در پیشرفته»: every one of them is no condition)
             if (hits.Count == 0 || hits.Count > 2 && hits.Count == l.Options.Count && !named.Any()) continue;
             var score = text.Covers(l.Label, c.At) + i * 0.001;
@@ -412,6 +414,10 @@ internal static partial class ConditionReader
                 if (share < 0.6 || telling.Count == 1 && option.Count == 1 && !l.Options.Any(x => ComposerText.Words(x).Select(Lexicon.Read).Contains("عدم"))) continue;
                 if (best is null || share > best.Value.Share) best = (l, o, share);
             }
+        // («اگر ارجاع شد» after «تصمیم (قبول، رد، ارجاع به کارشناس حقوقی)»: the one choice that begins so)
+        if (best is null && c.At.Select(text.Word).Where(w => w.Length > 2 && !Noise.Contains(w) && !Lexicon.Finite.Contains(w) && !Lexicon.Continuous.Contains(w)).ToList() is { Count: 1 or 2 } own && !own.Any(w => Lexicon.Approve.Contains(w) || Lexicon.Refusal.Contains(w))
+            && labels.Where(l => l.Options.Count >= 2).SelectMany(l => l.Options.Select(o => (Label: l, Option: o, Words: ComposerText.Words(o).Select(Lexicon.Read).ToList()))).Where(x => x.Words.Count > own.Count && x.Words.Take(own.Count).Zip(own).All(p => ProcessText.SameWord(p.First, p.Second))).ToList() is [var begins])
+            best = (begins.Label, begins.Option, 1);
         return best is { } b ? new PlanCondition { Text = said, Field = b.Label.Label, Op = c.At.Any(i => text.Word(i) == "عدم") && !ComposerText.Words(b.Option).Select(Lexicon.Read).Contains("عدم") ? ConditionOps.Neq : ConditionOps.Eq, Value = b.Option } : null;
     }
 

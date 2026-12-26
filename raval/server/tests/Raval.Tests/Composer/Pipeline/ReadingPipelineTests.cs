@@ -408,6 +408,8 @@ public class ReadingPipelineTests(ComposerTestApp app) : IClassFixture<ComposerT
         var fields = read.Plan.Forms[0].Sections[0].Fields;
         Assert.Equal(formula.Split(" - ")[0].Trim('[', ']'), fields[fields.IndexOf(field!) - 1].Label);
         Assert.False(field!.Required);
+        // (the unit it is compared in is said where its name does not say it)
+        Assert.Equal(label.Contains("روز") ? null : "خودکار حساب می‌شود، به روز", field.Help);
     }
 
     [Fact]

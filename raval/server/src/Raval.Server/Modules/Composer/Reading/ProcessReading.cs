@@ -2144,7 +2144,9 @@ internal sealed partial class ProcessReading
             // «… مشخص می‌کند که قابل تعمیر است یا نه. اگر قابل تعمیر بود | تعمیر می‌کند و هزینه تعمیر را ثبت می‌کند»: whoever found it
             if (c.HasVerb && (c.Under is not null || c.Otherwise) && !Impersonal(c) && !words.Any(Lexicon.Negative.Contains) && (SaysWork(c) || Lexicon.Enter.Contains(VerbNoun(c) ?? "") || approve) && Passages.LastOrDefault(p => p.Person && p.Who.Count > 0 && p.Clauses.Count > 0) is { } finder && (c.Sentence - finder.Clauses[^1].Sentence is 0 or 1 && Passages.LastOrDefault() == finder
                     // «… که بودجه هست یا نه. اگر نبود رد می‌شود. اگر بود | آگهی منتشر می‌کند»
-                    || c.Sentence - finder.Clauses[^1].Sentence is 1 or 2 && finder.Labels.Any(l => l.YesNo) && Passages.SkipWhile(p => p != finder).Skip(1).All(p => p.Act is Act.End or Act.Reject or Act.Notify && p.Conditional)))
+                    || c.Sentence - finder.Clauses[^1].Sentence is 1 or 2 && finder.Labels.Any(l => l.YesNo) && Passages.SkipWhile(p => p != finder).Skip(1).All(p => p.Act is Act.End or Act.Reject or Act.Notify && p.Conditional)
+                    // «اگر موجود بود تحویل می‌دهد و تمام می‌شود. اگر موجود نبود | خرید می‌کند»: the other way of one decision, by the same person
+                    || c.Sentence - finder.Clauses[^1].Sentence == 1 && finder.When is not null && c.Under is not null && Passages.SkipWhile(p => p != finder).Skip(1).ToList() is { Count: > 0 } ended && ended.All(p => p.Act == Act.End && p.When == finder.When)))
             {
                 var goes = New(approve ? Act.Approve : Act.Work, c);
                 goes.Who.Add(new SaidActor(new PlanActor { Text = finder.Who[^1].Actor.Text, Kind = finder.Who[^1].Actor.Kind == ActorKinds.Initiator ? ActorKinds.Initiator : ActorKinds.SameAs }, finder.Who[^1].From, finder.Who[^1].To, SaidActor.Subject));

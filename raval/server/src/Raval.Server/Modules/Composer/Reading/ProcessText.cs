@@ -854,11 +854,17 @@ internal sealed class ProcessText
         // «… و رسید تحویل را»: such a verb with a word right after it is a noun
         if (w == "رسید" && i > 0 && (Word(i - 1) is "و" or "تصویر" or "شماره" || !Enumerable.Range(Math.Max(0, i - 5), Math.Min(5, i)).Any(j => _sentence[j] == _sentence[i] && Word(j) is "به" or "از" or "که" or "وقتی" or "تا")
             && Enumerable.Range(i + 1, Math.Max(0, Math.Min(end, i + 6) - i - 1)).Any(j => Word(j) == "را")) && i + 1 < end && Tokens[i + 1].Before.Length == 0 && Word(i + 1) is not ("و" or "که" or "تا" or "یا")) return false;
+        // «اگر کالا سالم بود رسید صادر می‌شود»: a receipt that is issued, after the verb of the condition
+        if (Receipt(i, end)) return false;
         // «قرار شد به ستاد فرستاده شود»: what was decided follows
         if (i > 0 && Word(i - 1) == "قرار" && i + 2 < end && !Tokens[i + 1].Comma) return false;
         // «داده شده است»: the last of a run of verbs ends it; «ایراد داشت برگردد …» are two
-        return i + 1 >= end || !(Lexicon.Finite.Contains(Tokens[i + 1].Word) && Tokens[i + 1].Before.Length == 0) || (w is not ("شده" or "کرده") && Word(i + 1) is "تمومه" or "تمامه" or "برگردد" or "برگردند" or "بازگردد" or "برگرده" or "برمیگرده" or "برمیگردد");
+        return i + 1 >= end || !(Lexicon.Finite.Contains(Tokens[i + 1].Word) && Tokens[i + 1].Before.Length == 0) || Receipt(i + 1, end) || (w is not ("شده" or "کرده") && Word(i + 1) is "تمومه" or "تمامه" or "برگردد" or "برگردند" or "بازگردد" or "برگرده" or "برمیگرده" or "برمیگردد");
     }
+
+    /// <summary>«رسید» right after a verb and before what is done with it is a receipt («اگر کالا سالم بود رسید صادر می‌شود»), not a verb.</summary>
+    private bool Receipt(int i, int end) => Word(i) == "رسید" && i > 0 && i + 2 < end && Tokens[i].Before.Length == 0 && Tokens[i + 1].Before.Length == 0
+        && (Lexicon.Finite.Contains(Word(i - 1)) || Lexicon.JoinedVerb(Word(i - 1))) && Word(i + 1) is "صادر" or "ثبت" or "تحویل" or "انبار" or "چاپ" or "موقت" or "نهایی" or "بارگذاری" or "تایید" or "امضا";
 
     /// <summary>The words before this one, back to a comma or the start of the sentence, open with «اگر».</summary>
     private bool Wondered(int i)

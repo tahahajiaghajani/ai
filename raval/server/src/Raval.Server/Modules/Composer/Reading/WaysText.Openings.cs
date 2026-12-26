@@ -72,6 +72,32 @@ internal sealed partial class WaysText
         On("از کی تا کی", m => m.Sentence("نوشته", "می", "ثبت", "وارد", "مینویسه", "مینویسد", "نویسه", "نویسد", "بنویسه", "بنویسد", "زنه", "میزنه", "فرم") ? m.Before == "و" ? "تاریخ شروع و تاریخ پایان" : "تاریخ شروع، تاریخ پایان" : null),
         // «شکایت‌های با اهمیت زیاد به رئیس شعبه می‌رود و بقیه را معاون شعبه بررسی می‌کند»: by what was entered of them
         On("^ برای? {things} با/دارای {x} {opt} ،? {rest$}", m => m.Words("x").Count() <= 3 && m.Label("opt") is { Length: > 0 } of && m.Words("x").All(w => ComposerText.Words(of).Select(Lexicon.Read).Any(l => ProcessText.SameWord(l, w))) ? $"اگر {of} {m.Option("opt")} باشد، {TheOthers().Replace(m["rest"], ". در غیر این صورت ")}" : null),
+        // «اگر ایرادی داشت به کارمند برمی‌گردد. اگر نداشت مدیر مالی امضا می‌کند»: a fault sends it back, so what comes next is of the others
+        On("^ <if> {c} داشت/داشته_باشد/داشته_باشه/دارد/داره/بود/باشد/باشه/دید/پیدا_کرد ،? {a$} . <if> {c2}? نداشت/نداشته_باشد/نداشته_باشه/ندارد/نداره/نبود/نباشد/نباشه/ندید/پیدا_نکرد ،? {b$}", m => BackElseOn(m) ? $"{Until(m, "a")}. {m["b"]}" : null),
+        On("^ <if> {c} داشت/داشته_باشد/داشته_باشه/دارد/داره/بود/باشد/باشه/دید/پیدا_کرد ،? {a} ، و? <if> {c2}? نداشت/نداشته_باشد/نداشته_باشه/ندارد/نداره/نبود/نباشد/نباشه/ندید/پیدا_نکرد ،? {b$}", m => BackElseOn(m) ? $"{Until(m, "a")}. {m["b"]}" : null),
+        On("^ <if> {c} داشت/داشته_باشد/داشته_باشه/دارد/داره/بود/باشد/باشه/دید/پیدا_کرد ،? {a} و <if> {c2}? نداشت/نداشته_باشد/نداشته_باشه/ندارد/نداره/نبود/نباشد/نباشه/ندید/پیدا_نکرد ،? {b$}", m => BackElseOn(m) ? $"{Until(m, "a")}. {m["b"]}" : null),
+        // «هم مسئول تدارکات استعلام می‌گیرد و هم کارشناس حقوقی قرارداد را آماده می‌کند»: at the same time
+        On("^ {lead} ، هم {who} {a} و هم {who2} {b$}", m => m.Word("lead") is "بعد" or "پس" or "با" or "در" or "وقتی" && m.Words("lead").Count() <= 6 && Done(m, "a") && Done(m, "b") ? $"{m["lead"]}، {m["who"]} {m["a"]} و هم‌زمان {m["who2"]} {m["b"]}" : null),
+        On("^ هم {who} {a} و هم {who2} {b$}", m => Done(m, "a") && Done(m, "b") ? $"{m["who"]} {m["a"]} و هم‌زمان {m["who2"]} {m["b"]}" : null),
+        // «سه نفر رأی می‌دهند. اگر حداقل دو نفر موافق بودند …»: how many of them it takes is a rule of the vote
+        On("^ <if> {x} موافق/موافقت بودند/باشند/بود/باشد/بودن/باشن/کردند/کنند/داشتند ،? {rest$}", m => m.Words("x").Count() <= 6 && m.Holds("x", "نفر", "نفرشان", "عضو", "اعضا", "رای", "اکثریت", "بیشتر", "بیشترشان", "نصف", "نیمی") && !m.Holds("x", "هر", "همه") && (m.ApprovedBefore || m.VotedBefore) ? Voted(m) : null),
+        // «اگر کارمند مدیر واحد باشد تأیید مدیر مستقیم لازم نیست و مستقیم به مدیر مالی می‌رود. در غیر این صورت …»: what is not needed is said by the other way
+        On("^ <if> {cond} <is> ،? {ok} {who} لازم/ضروری/الزامی/نیاز نیست/ندارد و {rest$} . <else> {other$}", m => m.Words("cond").Count() <= 9 && m.Holds("other", m.Words("who").First()) ? $"اگر {m["cond"]} باشد {Bare(m["rest"])}. در غیر این صورت {m["other"]}" : null),
+        On("^ <if> {cond} <is> ،? نیازی/نیاز به {ok} {who} نیست/ندارد و {rest$} . <else> {other$}", m => m.Words("cond").Count() <= 9 && m.Holds("other", m.Words("who").First()) ? $"اگر {m["cond"]} باشد {Bare(m["rest"])}. در غیر این صورت {m["other"]}" : null),
+        // «در صورت نبود بودجه، … . در صورت وجود بودجه، …»
+        On("^ در_صورت نبود/نبودن/عدم_وجود/فقدان {x} ، {rest$}", m => There(m) ? $"اگر {m["x"]} موجود نبود، {m["rest"]}" : null),
+        On("^ در_صورت وجود/بودن {x} ، {rest$}", m => There(m) ? $"اگر {m["x"]} موجود بود، {m["rest"]}" : null),
+        // «درخواست را بررسی و در صورت موافقت امضا می‌کند»
+        On("{who} {x} را? بررسی/کنترل/مطالعه و در_صورت موافقت/تایید/صحت/صلاحدید {y}? امضا/تایید/تصویب <do>", m => m.Words("x").Count() <= 6 && m.Words("y").Count() <= 3 && !m.Holds("x", "و", "که", "اگر") ? $"{m["who"]} {m["x"]} را بررسی و تأیید می‌کند" : null),
+        // «آن را برای کارمند پس می‌فرستد»
+        On("را? برای/به {app} پس می? فرستد/میفرستد/بفرستد/فرسته/میفرسته/بفرسته/دهد/میدهد/بدهد/ده/میده/بده", m => $"را به {m["app"]} برمی‌گرداند"),
+        // «سالم بودن آن را ثبت می‌کند»: whether it is so
+        On("{s} بودن/نبودن ان/انها/ان_ها را ثبت/وارد/مشخص/اعلام/تعیین <do>", m => m.Words("s").Count() == 1 && (Lexicon.State(m.Word("s")) || m.Word("s") is "موجود") ? $"مشخص می‌کند که {m["s"]} است یا نه" : null),
+        // «اگر تا سه روز انجام نشد به مدیر مالی اطلاع داده شود و اگر تا پنج روز انجام نشد به مدیر امور شعب»: a step has one thing to do past its deadline
+        On("و <if> تا/ظرف/طی {dur} {x}? انجام/پاسخ/تایید/اقدام/جواب {y}? نشد/نکرد/نداد/نشود/نکند/ندهد/نشده_بود ،? به {who2} {z$}?", m => m.Words("x").Count() <= 3 && m.Words("y").Count() <= 2 && m.Words("z").Count() <= 6 ? Second(m) : null),
+        // «مدیر مالی اگر موافق بود تأیید می‌کند و اگر نبود … برمی‌گرداند»: that is what approving is
+        On("^ {who} <if> موافق/راضی <is> ،? {ok} <do> و <if> نبود/نباشد/نباشه/نبودند/نباشند {rest$}", m => m.Approves("who") ? null : $"{m["who"]} تأیید می‌کند و اگر رد کرد {m["rest"]}"),
+        On("^ {who} <if> موافق/راضی <is> ،? {ok} <do>", m => m.Approves("who") ? null : $"{m["who"]} تأیید می‌کند"),
         // «اگر هم مبلغ بیشتر از ۱۰ میلیون باشد هم فوری باشد»
         On("^ <if> هم {x} <is> ،? و? هم {y} <is>", m => m.Words("x").Count() <= 9 && m.Words("y").Count() <= 9 && !m.Holds("x", "یا", "اگر") && !m.Holds("y", "یا", "اگر") ? $"اگر {m["x"]} و {m["y"]} باشد" : null),
         // «خریدهای خدمت و خریدهای فوری را مدیر مالی هم تأیید می‌کند»: these and those — «خریدهای خدمت و فوری» are both at once
@@ -101,6 +127,32 @@ internal sealed partial class WaysText
         // «عملکرد او را با نمره ۱ تا ۱۰ ارزیابی می‌کند»
         On("{who} {x} را با? نمره/امتیاز از? {num} تا {num2} ارزیابی/بررسی/داوری/سنجش <do>", m => m.Words("x").Count() <= 6 ? $"{m["who"]} {m["x"]} را ارزیابی می‌کند و نمره ({m["num"]} تا {m["num2"]}) را ثبت می‌کند" : null),
     ];
+
+    /// <summary>A fault that sends the case back or ends it, then the case without one.</summary>
+    private static bool BackElseOn(Said m) => m.Words("c").ToList() is { Count: <= 5 } c && c.Any(Lexicon.Findings.Contains) && (!m.Has("c2") || m.Words("c2").ToList() is { Count: <= 4 } other && other.Any(Lexicon.Findings.Contains))
+        && m.Words("a").ToList() is { Count: <= 16 } a && !a.Contains("اگر") && a.Any(w => Lexicon.Return.Contains(w) || Lexicon.Refusal.Contains(w) || w.Contains("گردان", StringComparison.Ordinal) || w is "برمی" or "پس" or "بسته") && !m.Holds("b", "اگر", "وگرنه");
+
+    /// <summary>What is said from the beginning of the match up to the end of one of its parts.</summary>
+    private static string Until(Said m, string part) => m.Whole[..(m.Whole.IndexOf(m[part], StringComparison.Ordinal) + m[part].Length)].TrimEnd(' ', '.', '،');
+
+    /// <summary>A part that says what somebody does, with its verb.</summary>
+    private static bool Done(Said m, string part) => m.Words(part).ToList() is { Count: > 1 and <= 16 } w && (Lexicon.Finite.Contains(w[^1]) || Lexicon.JoinedVerb(w[^1])) && !w.Contains("هم");
+
+    /// <summary>What a vote asks for: approved when it is reached; how many it takes is set in the designer.</summary>
+    private static string Voted(Said m)
+    {
+        m.Note($"شرح می‌گوید «{m["x"]} موافق»؛ در این طرح تأیید همان یک نفر یا گروه کافی است. برای این‌که چند نفر رأی بدهند و با چند رأی تأیید شود، در طراح فرایند «رأی‌گیری» آن مرحله را تنظیم کنید.");
+        return $"در صورت تأیید، {m["rest"]}";
+    }
+
+    /// <summary>Something is there or not («بودجه»، «ظرفیت»): no fault that is found.</summary>
+    private static bool There(Said m) => m.Words("x").Count() is >= 1 and <= 4 && !m.Words("x").Any(w => Lexicon.Findings.Contains(w) || Lexicon.Flaws.Contains(w) || Lexicon.Refusal.Contains(w) || w is "که" or "را" or "مشکل" or "تایید" or "و" or "یا") && m.Named("x") is null or { Guess: true };
+
+    private static string Second(Said m)
+    {
+        m.Note($"شرح می‌گوید اگر تا {m["dur"]} انجام نشد به «{m["who2"]}» هم خبر داده شود. در این طرح هر مرحله یک اقدام پس از مهلت دارد؛ اقدام دوم را در طراح فرایند به مهلت همان مرحله اضافه کنید.");
+        return "";
+    }
 
     /// <summary>Cases told by a choice of one information and a choice of another.</summary>
     private static string? OfTwo(Said m, string joined) => m.Label("opt") is { Length: > 0 } one && m.Label("opt2") is { Length: > 0 } other && one != other && !m.Holds("rest", "بقیه", "برای", "مابقی", "سایر")
