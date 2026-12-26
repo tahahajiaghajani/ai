@@ -577,7 +577,8 @@ An API token may ask (these endpoints change nothing) but finds nobody, no group
 role: its scope is not the directory's (`ComposerCatalog.ViewsDirectory`, the one rule of the snapshot and of the directory's names and hints).
 
 **The form agent.** `FormText` reads the description by rules: its title, the information it lists (after «شامل», «با فیلدهای» or a colon, or a line
-each), choices, lists («از فهرست …»), headings («بخش …:») and what is optional. When that is everything the text says, no model is asked. Otherwise the
+each), choices, lists («از فهرست …»), headings («بخش …:») and what is optional; a text it stumbles over is read as §2.1 says, as a form without
+fields. When that is everything the text says, no model is asked. Otherwise the
 model answers an outline (its prompt has the names of known fields, forms and lists), and `Complete` puts everything the person listed into it, in
 their words; what the model added is told. Then `IPlanCompiler.Form` makes the fields as §3.1 makes them. The answer:
 `{ title, schema, source: "ai" | "rules", warnings, reused: [label], similar: [{ id, key, title, shared }] }`. The new-form window shows a form like it

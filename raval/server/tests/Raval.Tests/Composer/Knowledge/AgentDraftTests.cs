@@ -106,6 +106,30 @@ public class AgentDraftTests(BankTestApp app) : IClassFixture<BankTestApp>
         finally { app.Ai.Available = true; }
     }
 
+    /// <summary>A big form listed in parentheses with more said after them is still a form: the rules gave up on it after a second and the
+    /// agent answered 500.</summary>
+    [DbFact]
+    public async Task A_long_list_in_parentheses_with_more_after_it_is_a_form_not_an_error()
+    {
+        app.Reset();
+        app.Ai.Available = false;
+        try
+        {
+            var d = await app.Designer(B.Workspace);
+            string[] fields =
+            [
+                "نام", "نام خانوادگی", "نام پدر", "کد ملی", "شماره شناسنامه", "تاریخ تولد", "محل تولد", "جنسیت", "وضعیت تأهل", "شغل", "تحصیلات", "شماره همراه",
+                "تلفن ثابت", "نشانی", "کد پستی", "ایمیل", "نوع حساب", "مبلغ افتتاح", "شعبه", "معرف", "نام وکیل", "امضا", "تصویر کارت ملی", "توضیحات",
+            ];
+            var (status, form) = await d.Client.Call(HttpMethod.Post, "/api/forms/ai/generate",
+                new { workspaceId = B.Workspace, description = $"فرم افتتاح حساب ({string.Join("، ", fields)}) که مشتری در شعبه پر می‌کند." });
+            Assert.True(status == 200, $"{status}: {form?.ToJsonString()}");
+            Assert.Equal("rules", form!["source"]!.GetValue<string>());
+            Assert.NotEmpty(form["schema"]!["components"]!.AsArray());
+        }
+        finally { app.Ai.Available = true; }
+    }
+
     // ================================================================== the process agent
 
     [DbFact]
