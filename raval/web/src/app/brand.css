@@ -57,10 +57,16 @@
 
 /* ---- the Jalali calendar of JalaliDateInput (react-multi-date-picker; its input is AntD's): the picker's own blue, cyan
    and grey become the theme's primary and text colours, its font the app's, its box an AntD popup's (borderRadiusLG,
-   boxShadowSecondary). Under .raval-calendar: the picker adds its stylesheet to the page after this one. */
+   boxShadowSecondary). Under .raval-calendar: the picker adds its stylesheet to the page after this one. It is drawn
+   at the end of the body, outside the app's layout: it takes AntD's text style itself (fontSize, lineHeight, colorText)
+   and the layout's border-box sizing, which its arrows and time fields were drawn with inside it. */
+.raval-calendar, .raval-calendar * { box-sizing: border-box; }
 .rmdp-wrapper.raval-calendar {
   border-radius: 14px;
   box-shadow: 0 6px 16px 0 rgba(0, 0, 0, 0.08), 0 3px 6px -4px rgba(0, 0, 0, 0.12), 0 9px 28px 8px rgba(0, 0, 0, 0.05);
+  font-size: 14px;
+  line-height: 1.5714285714285714;
+  color: var(--ant-color-text, rgba(0,0,0,0.88));
 }
 .rmdp-ep-arrow.raval-calendar::after { box-shadow: 0 0 6px rgba(0, 0, 0, 0.12); }
 .raval-calendar .rmdp-day, .raval-calendar .rmdp-header-values { color: var(--ant-color-text, rgba(0,0,0,0.88)); }
