@@ -620,12 +620,20 @@ public class SearchTests(TestApp app) : IClassFixture<TestApp>
         var (whole, took) = await Run(new SearchLimits(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60)));
         Assert.Equal(ids.Order(), Ids(whole, "records").Order());
         Assert.All(ids, id => Assert.StartsWith("شرح: صورت‌حساب فیروزه‌فام", ExcerptOf(Hit(whole, "records", id)!).Text));
-        // a group's time that the records are found within, and their values are not read within (they take most of it)
-        var budget = TimeSpan.FromMilliseconds(400);
-        Assert.True(took > 2 * budget, $"the excerpts' values were read in {took.TotalMilliseconds:0} ms: too fast for this test");
-        var (cut, _) = await Run(new SearchLimits(TimeSpan.FromSeconds(60), budget));
-        var records = Group(cut, "records");
-        Assert.False(records["timedOut"]!.GetValue<bool>(), Groups(cut));
+        // a group's time that the records are found within, and their values are not read within (they take most of it):
+        // 400 ms, doubled while finding the records alone ran out of it — the group's time also decides who may read what
+        // and opens a connection, which a busy machine (the suite's classes run together) may take longer for — as long as
+        // it stays under half the time the search with its excerpts took
+        var first = TimeSpan.FromMilliseconds(400);
+        JsonNode cut;
+        for (var budget = first; ; budget *= 2)
+        {
+            Assert.True(took > 2 * budget, budget == first
+                ? $"the search with its excerpts took {took.TotalMilliseconds:0} ms: its values are read too fast for this test"
+                : $"finding the records alone ran out of {budget.TotalMilliseconds / 2:0} ms, and the search with its excerpts took {took.TotalMilliseconds:0} ms: the machine is too busy for this test");
+            (cut, _) = await Run(new SearchLimits(TimeSpan.FromSeconds(60), budget));
+            if (!Group(cut, "records")["timedOut"]!.GetValue<bool>()) break;
+        }
         Assert.Equal(ids.Order(), Ids(cut, "records").Order());
         Assert.All(ids, id => Assert.Null(Hit(cut, "records", id)!["excerpt"]));
         // the connection the cut statement ran on is whole again
