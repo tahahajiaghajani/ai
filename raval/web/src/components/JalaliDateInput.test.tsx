@@ -1,15 +1,19 @@
 // JalaliDateInput: focusing an empty input leaves it empty, typing commits only whole dates (never the overflowing
 // «1405/09/101405/09/12» → 2304), clearing clears, and Escape closes the calendar without reaching the drawer around it.
 // Its calendar is the 33-year arithmetic (lib/jalali, the server's and SQL's), its times Tehran's clock in any time zone.
-import { act, useState } from "react";
+// Its input is AntD's: the theme's look and states, and inside a Form.Item the item's id, ref and error status.
+import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import { ConfigProvider, Form, Modal, type FormInstance } from "antd";
 import { afterEach, describe, expect, it } from "vitest";
 import * as DateObjectModule from "react-date-object";
 import * as GregorianModule from "react-date-object/calendars/gregorian";
 import * as PersianFaModule from "react-date-object/locales/persian_fa";
+import { appConfig } from "@/app/theme";
 import { tehranDay, toGregorian, toJalaali } from "@/lib/jalali";
 import { faDigits } from "@/lib/persian";
 import { addDays } from "@/modules/forms/views/dates";
+import { setupDom, waitFor } from "@/modules/process/testing";
 import { JALALI_CALENDAR, JalaliDateInput, pickedValue, valueObject } from "./JalaliDateInput";
 
 const unwrap = (m: any): any => (m && typeof m === "object" && "default" in m && m.default !== m ? unwrap(m.default) : m);
@@ -162,5 +166,149 @@ describe("JalaliDateInput", () => {
     } finally {
       window.removeEventListener("keydown", spy);
     }
+  });
+});
+
+describe("JalaliDateInput's input is AntD's", () => {
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    for (const c of cleanups.splice(0)) await c();
+    document.body.innerHTML = "";
+  });
+
+  /** Renders inside the app's ConfigProvider (its theme, right to left). */
+  async function render(node: ReactNode) {
+    setupDom();
+    const div = document.createElement("div");
+    document.body.appendChild(div);
+    const root = createRoot(div);
+    await act(async () => root.render(<ConfigProvider {...appConfig}>{node}</ConfigProvider>));
+    cleanups.push(async () => { await act(async () => root.unmount()); div.remove(); });
+    return div;
+  }
+
+  const type = async (input: HTMLInputElement, text: string) => {
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    for (let i = 1; i <= text.length; i++)
+      await act(async () => { set.call(input, text.slice(0, i)); input.dispatchEvent(new Event("input", { bubbles: true })); });
+  };
+  const escape = (el: HTMLElement) => act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  const calendar = () => document.querySelector(".rmdp-wrapper");
+
+  it("draws AntD's input with the theme's look, right to left, and its placeholder; the calendar is the brand's", async () => {
+    const div = await render(<JalaliDateInput value={null} placeholder="تاریخ شروع" />);
+    const input = div.querySelector("input")!;
+    // AntD's own Input: its variant's and direction's classes, and its style on the page — not the picker's input with
+    // AntD's class name, which AntD gives no style (its rules are scoped to its components and injected as they render)
+    expect([...input.classList]).toEqual(expect.arrayContaining(["ant-input", "ant-input-outlined", "ant-input-rtl"]));
+    expect(input.classList.contains("rmdp-input")).toBe(false);
+    const css = [...document.querySelectorAll("style")].map((s) => s.textContent ?? "").join("\n");
+    expect(css).toContain(".ant-input-outlined");
+    expect(input.placeholder).toBe("تاریخ شروع");
+    expect(input.getAttribute("autocomplete")).toBe("off");
+    await act(async () => { input.focus(); });
+    expect(calendar()?.classList.contains("raval-calendar")).toBe(true);    // brand.css's colours
+    expect(input.value).toBe("");                                          // focusing fills in nothing
+  });
+
+  it("commits nothing for half a date typed into it, the whole date once typed, and null once emptied", async () => {
+    const calls: Array<string | null> = [];
+    function Host({ withTime }: { withTime?: boolean }) {
+      const [v, setV] = useState<string | null>(null);
+      return <JalaliDateInput value={v} withTime={withTime} onChange={(x) => { calls.push(x); setV(x); }} />;
+    }
+    const div = await render(<><Host /><Host withTime /></>);
+    const [date, dateTime] = [...div.querySelectorAll("input")];
+    await act(async () => { date.focus(); });
+    await type(date, "1405/09");
+    expect(calls).toEqual([]);
+    await type(date, "1405/09/12");
+    expect(calls).toEqual(["2026-11-22", "2026-12-03"]);             // «۱۴۰۵/۰۹/۱» on the way is a whole date too
+    // the text AntD's input shows: the picker's, in Persian digits
+    expect(date.value).toBe(faDigits("1405/09/12"));
+    // the text selected and deleted
+    calls.length = 0;
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => { set.call(date, ""); date.dispatchEvent(new Event("input", { bubbles: true })); });
+    expect(calls).toEqual([null]);
+    await act(async () => { date.blur(); });
+
+    calls.length = 0;
+    await act(async () => { dateTime.focus(); });
+    await type(dateTime, "1405/09/12 14:3");
+    expect(calls).toEqual([]);                                        // a date without its whole time is no value yet
+    await type(dateTime, "1405/09/12 14:30");
+    expect(calls).toEqual(["2026-12-03T11:00:00.000Z"]);              // Tehran's 14:30
+  });
+
+  it("closes only the calendar on Escape inside a dialog, and the dialog on the next one", async () => {
+    let cancelled = 0;
+    await render(
+      <Modal open title="مهلت" onCancel={() => { cancelled++; }}>
+        <JalaliDateInput value="2026-12-03" />
+      </Modal>,
+    );
+    const input = document.querySelector<HTMLInputElement>(".ant-modal input")!;
+    expect(input.value).toBe(faDigits("1405/09/12"));
+    await act(async () => { input.focus(); });
+    expect(calendar()).not.toBeNull();
+    await escape(input);
+    expect(calendar()).toBeNull();                 // the calendar closed
+    expect(cancelled).toBe(0);                     // the dialog did not
+    await escape(input);
+    expect(cancelled).toBe(1);                     // with the calendar closed, Escape is the dialog's again
+  });
+
+  it("is AntD's disabled input when disabled, with no calendar, its value in Persian digits on Tehran's clock", async () => {
+    const div = await render(
+      <>
+        <JalaliDateInput value="2026-12-03" disabled />
+        <JalaliDateInput value="2026-12-03T11:00:00.000Z" withTime disabled />
+      </>,
+    );
+    const [date, dateTime] = [...div.querySelectorAll("input")];
+    expect(date.disabled).toBe(true);
+    expect(date.classList.contains("ant-input-disabled")).toBe(true);
+    expect(date.value).toBe(faDigits("1405/09/12"));
+    expect(dateTime.value).toBe(faDigits("1405/09/12 14:30"));
+    await act(async () => { date.focus(); date.click(); });
+    expect(calendar()).toBeNull();
+  });
+
+  it("takes a Form.Item's id, ref and error status, as AntD's inputs do", async () => {
+    let form: FormInstance | undefined;
+    function Host() {
+      const [f] = Form.useForm();
+      form = f;
+      return (
+        <Form form={f} layout="vertical">
+          <Form.Item name="dueAt" label="مهلت" rules={[{ required: true, message: "مهلت را تعیین کنید" }]}>
+            <JalaliDateInput />
+          </Form.Item>
+        </Form>
+      );
+    }
+    const div = await render(<Host />);
+    const input = div.querySelector("input")!;
+    const label = div.querySelector("label")!;
+    // the label points at the input (a click on it focuses the input) and the form reaches it through its ref
+    expect(input.id).toBe("dueAt");
+    expect(label.htmlFor).toBe("dueAt");
+    expect(label.control).toBe(input);
+    expect(form!.getFieldInstance("dueAt")?.input).toBe(input);
+    expect(input.getAttribute("aria-required")).toBe("true");
+    expect(input.classList.contains("ant-input-status-error")).toBe(false);
+
+    // a required date left empty: the red ring of an error, as on every other input of the form
+    await act(async () => { await form!.validateFields().catch(() => undefined); });
+    await waitFor(() => input.classList.contains("ant-input-status-error"), "the error status");
+    await waitFor(() => div.textContent!.includes("مهلت را تعیین کنید"), "the error's message");
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+
+    await act(async () => { input.focus(); });
+    await type(input, "1405/09/12");
+    await act(async () => { await form!.validateFields().catch(() => undefined); });
+    expect(form!.getFieldValue("dueAt")).toBe("2026-12-03");
+    await waitFor(() => !input.classList.contains("ant-input-status-error"), "the error gone");
   });
 });

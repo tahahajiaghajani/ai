@@ -1,4 +1,5 @@
-import { useRef } from "react";
+import { useRef, type AriaAttributes, type ChangeEvent, type Ref } from "react";
+import { Input, type InputProps, type InputRef } from "antd";
 import * as PickerModule from "react-multi-date-picker";
 import * as TimePickerModule from "react-multi-date-picker/plugins/time_picker";
 import * as DateObjectModule from "react-date-object";
@@ -106,12 +107,24 @@ export function pickedValue(d: any, withTime: boolean | undefined, typed?: strin
 }
 
 /**
+ * The text in the picker's input while the person types: the picker reports its own input as `input`, but with `render`
+ * the element around what render drew.
+ */
+const typedText = (el?: HTMLElement | null) => (el instanceof HTMLInputElement ? el : el?.querySelector("input"))?.value;
+
+/**
  * Jalali date (and optional time) input. The value is ISO: "yyyy-mm-dd" for dates, a UTC instant for date-times —
  * the same as the server stores; only the display is Jalali (the 33-year arithmetic) in Tehran time. Focusing an empty
  * input leaves it empty (the picker would otherwise fill in today), typing commits only whole dates, and Escape closes
  * the calendar without closing the drawer or dialog around it.
+ *
+ * The input is AntD's Input, drawn through the picker's `render` (the picker's own input with AntD's class name has none
+ * of AntD's style: AntD scopes it to its components and injects it only when one renders): the theme's border, radius,
+ * font, height, hover and focus, the disabled look and the placeholder's colour, as every other input of a form. Inside a
+ * Form.Item it takes the item's id (its label's target), ref (the form focuses it), aria attributes and status (an error's
+ * red ring), as AntD's inputs do. The calendar's look is brand.css's.
  */
-export function JalaliDateInput({ value, onChange, withTime, disabled, placeholder, minDate, maxDate }: {
+export function JalaliDateInput({ value, onChange, withTime, disabled, placeholder, minDate, maxDate, id, status, ref, ...aria }: {
   value?: string | null;
   onChange?: (v: string | null) => void;
   withTime?: boolean;
@@ -120,7 +133,12 @@ export function JalaliDateInput({ value, onChange, withTime, disabled, placehold
   /** earliest and latest days the calendar offers (ISO or a Date), e.g. a validity end no earlier than today */
   minDate?: string | Date;
   maxDate?: string | Date;
-}) {
+  /** the input's id (a Form.Item gives its field's, which its label points at) */
+  id?: string;
+  /** an error or a warning outside a Form.Item (inside one the item's validation status is taken) */
+  status?: InputProps["status"];
+  ref?: Ref<InputRef>;
+} & AriaAttributes) {
   const picker = useRef<any>(null);
   const open = useRef(false);
   const current = value ? valueObject(value, withTime) : null;
@@ -138,13 +156,18 @@ export function JalaliDateInput({ value, onChange, withTime, disabled, placehold
         calendar={JALALI_CALENDAR as any}
         locale={persian_fa}
         calendarPosition="bottom-right"
+        // the calendar and its arrow: brand.css gives them the theme's colours
+        className="raval-calendar"
         value={current}
+        // the picker opens no calendar while disabled; the input says so itself
         disabled={disabled}
-        placeholder={placeholder}
         format={withTime ? "YYYY/MM/DD HH:mm" : "YYYY/MM/DD"}
         plugins={withTime ? [<TimePicker key="t" position="bottom" hideSeconds />] : []}
-        inputClass="ant-input"
-        style={{ width: "100%", height: 32 }}
+        // the picker's text (Persian digits as it shows them), its opening on focus and its parsing of what is typed
+        render={(text: string, openCalendar: () => void, typing: (e: ChangeEvent) => void) => (
+          <Input ref={ref} id={id} value={text} onFocus={openCalendar} onChange={typing} disabled={disabled} placeholder={placeholder}
+            status={status} autoComplete="off" {...aria} />
+        )}
         containerStyle={{ width: "100%" }}
         minDate={minDate ? valueObject(minDate, withTime) ?? undefined : undefined}
         maxDate={maxDate ? valueObject(maxDate, withTime) ?? undefined : undefined}
@@ -152,7 +175,7 @@ export function JalaliDateInput({ value, onChange, withTime, disabled, placehold
         onOpen={() => { open.current = true; }}
         onClose={() => { open.current = false; }}
         onChange={(d: any, options?: { isTyping?: boolean; input?: HTMLElement }) => {
-          const typed = options?.isTyping ? (options.input as HTMLInputElement | undefined)?.value ?? "" : undefined;
+          const typed = options?.isTyping ? typedText(options.input) ?? "" : undefined;
           const next = pickedValue(d, withTime, typed);
           if (next !== undefined && next !== (value ?? null)) onChange?.(next);
         }}
