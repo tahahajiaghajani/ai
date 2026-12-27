@@ -245,7 +245,8 @@ internal sealed partial class ProcessReading
     {
         if (Passages.FirstOrDefault(p => p.Act == Act.Start) is not { Due: { } due } starts) return;
         starts.Due = null;
-        bool Its(SaidDuration d) => starts.Clauses.Any(c => c.At.Contains(d.From));
+        // («… را ثبت می‌کند، حداکثر تا ۳ روز»)
+        bool Its(SaidDuration d) => starts.Clauses.Any(c => c.At.Contains(d.From) || c.Sentence == Text.SentenceOf(d.From) && !Text.ClauseAt(d.From).HasVerb);
         var said = Text.Durations.Where(d => ProcessText.SameTime(d.Iso, due) && Text.PartOf(d.From) == 0).OrderBy(d => Its(d) ? 0 : 1).FirstOrDefault();
         // («تأیید با اوست و مهلتش دو روز است»: said of something else, and nobody knows of what)
         if (said is not null && !Its(said) && Text.ClauseAt(said.From) is var of && !Words(of.At).Any(w => Lexicon.Enter.Contains(w) || w is "درخواست" or "تقاضا" or "ارسال" or "تحویل" or "ارایه")) { Unplaced.Add(Text.Raw(of.At)); return; }
@@ -1301,6 +1302,8 @@ internal sealed partial class ProcessReading
             var files = p.Labels.Where(l => Of(l) is ["فایل", _, ..]).Select(l => Of(l)[1..]).ToList();
             if (files.Count > 0) p.Labels.RemoveAll(l => l.Options.Count == 0 && !l.YesNo && Of(l) is var w && files.Any(f => f.SequenceEqual(w) || w is ["متن" or "پیشنویس" or "نسخه", ..] && f.SequenceEqual(w[1..]) || w is ["پیش", "نویس", ..] && f.SequenceEqual(w[2..])));
         }
+        // «تأیید: مدیر خرید»: whoever does it is no information they enter
+        foreach (var p in Passages.Where(p => p.Person)) p.Labels.RemoveAll(l => l is { Options.Count: 0, YesNo: false, Person: false, Paper: false, List: null, Columns: null } && p.Who.Any(w => l.From >= w.From && l.To <= w.To));
         // «حسابداری سند را ثبت می‌کند و شماره سند را وارد می‌کند»: the paper is what the work is on, its number is what is entered
         foreach (var p in Passages)
             p.Labels.RemoveAll(l => l is { Options.Count: 0, YesNo: false, Person: false, Paper: false, Columns: null } && ComposerText.Words(l.Label) is [var paper] && paper is "سند" or "فاکتور" or "نامه" or "قرارداد" or "حواله" or "رسید" or "چک" or "حکم"

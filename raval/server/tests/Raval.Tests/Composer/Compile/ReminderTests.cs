@@ -302,5 +302,23 @@ public class ReminderTests
     {
         var c = await Compile(Plan("خرید", [new PlanStep { Id = "w", Name = "انتظار", Kind = StepKinds.Wait, Wait = "PT48H" }, Step(null)], Field("شرح")));
         Assert.Equal("PT48H", Model(c).Node("Event_w").Event!.Timer!.Value);
+        Assert.False(Model(c).Node("Event_w").Event!.Timer!.BusinessTime);
+    }
+
+    /// <summary>«۱۰ روز کاری صبر می‌کنیم»: the timer counts the organisation's working days, and says so; hours past a day are days of work, as a deadline's are.</summary>
+    [Theory]
+    [InlineData("P10D", "P10D", "۱۰ روز کاری")]
+    [InlineData("PT48H", "P2D", "۲ روز کاری")]
+    public async Task What_a_case_waits_for_in_working_time_counts_by_the_calendar(string said, string timer, string text)
+    {
+        var c = await Compile(Plan("خرید", [new PlanStep { Id = "w", Name = "انتظار", Kind = StepKinds.Wait, Wait = said, WaitWorking = true }, Step(null)], Field("شرح")));
+        Clean(c);
+        var made = Model(c).Node("Event_w").Event!.Timer!;
+        Assert.Equal((timer, true), (made.Value, made.BusinessTime));
+        Assert.Equal(text, Kit.Step(c, "w").Due);
+        // (a day the case knows is that day, however it was said)
+        var day = await Compile(Plan("خرید", [new PlanStep { Id = "w", Name = "انتظار", Kind = StepKinds.Wait, Wait = "[تاریخ سفر]", WaitWorking = true }, Step(null)], Field("تاریخ سفر", "date", true)));
+        Clean(day);
+        Assert.False(Model(day).Node("Event_w").Event!.Timer!.BusinessTime);
     }
 }

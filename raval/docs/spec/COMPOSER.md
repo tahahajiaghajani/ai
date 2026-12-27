@@ -143,12 +143,13 @@ Commit runs in the person's own request.
      چرا» (of every refusal), «یک ماه یا کمتره دیگه شلوغش نکن», «بیشتر از یک ماه که شد …».
    - `AskedText`: **information told as a question or a clause** («بنویسد مشکل چه بود و دستگاه چه ساعتی راه افتاد»، «می‌گوید چند نفرند و شهر محل خدمتش کجاست»، «معلوم می‌کند بینشان رایانه هست یا نه»، «… کم آورده یا
      زیاد»، «کاری که دارند») is the name of what is written down («مشکل، ساعت راه افتادن دستگاه»، «تعداد نفرات»، «وجود رایانه (بله/خیر)»، «وضعیت (کم، زیاد)»، «شرح کار»). What somebody may not have («نام تحویلدار (اگر
-     بداند)»، «عکس را هم اگر داشت بگذارد») may be left empty. What the first form holds, told at the end («فرم اول این‌ها را لازم دارد: …»), is of the first form.
+     بداند)»، «عکس را هم اگر داشت بگذارد») may be left empty. What the first form holds, told at the end («فرم اول این‌ها را لازم دارد: …»), is of the first form. What one case alone asks
+     for is said of the information itself («گواهی پزشک فقط برای مرخصی استعلاجی»، «شماره گذرنامه (در صورت خارجی بودن)») and becomes its `When`.
    - `IfText`: **conditions and times said without their word**, as people type and speak: «ناقص باشه برمی‌گردونه، کامل باشه می‌ره برای مدیر مالی»، «قبول شد، به نگهبانی پیام برود، رد شد، فقط به رئیس واحد»، «هر کدام مخالفت
      کرد …»، «هر جا رد شد …»، «نامه‌ای که ایراد داشته باشد …»، «تیم توسعه که ساخت، …». What is wanted of a process is told in the present, so a verb of the past, or «باشد», in the middle of a sentence with what is done
      after it is a condition. What looks like one and is none says that something is done either way: «نتیجه هر چه بود …»، «چه تأیید شود چه رد …»، «…، حتی اگر رئیس شعبه مخالفت کرده باشد» are «در هر صورت …», after which a
      refusal goes on. **Whoever goes on where something is so and refuses where it is not decides there** («مسئول رفاه واحد خالی داشت شماره‌اش را می‌زند، نداشت ردش می‌کند»): that is their approval, with what they write in it, and no
-     question to whoever asked, who cannot know it; a note says so.
+     question to whoever asked, who cannot know it; a note says so. «مرخصی‌هایی که بیش از ده روز است نیاز به تأیید معاون هم دارد» is a condition too: only those, and besides whoever approved before.
    - `CasesText`: **what is wrong, told case by case with who sees to each** («اگر شبکه قطع باشد واحد ارتباطات رسیدگی می‌کند. اگر قطعه خراب شده باشد پیمانکار تعمیر می‌کند. اگر پول تمام شده باشد …»). Alone each would be a
      question of its own; together they are one choice, «نوع خرابی (قطع بودن شبکه، خراب شدن قطعه، تمام شدن پول)», made by whoever looked at it right before, or where the case begins. So with two kinds of one thing («اگر
      درخواست فوری بود …، اگر عادی بود …»). Only states nobody enters, told in one breath or of something that is wrong: «اگر سفر خارجی باشد …. اگر ویزا لازم باشد …» may both be so, and each is asked where every case
@@ -183,6 +184,8 @@ Commit runs in the person's own request.
      day stands among what somebody enters. Every pass of the reading knows how long somebody has, so such a time is written over as a length nobody says («۸۷۰۱ روز»), read as any other, and stands in
      the plan as the day it is (`PlanMoment`: «[تاریخ سفر] - P3D»، «[امروز]»: the day the step is given); every word the person sees has what they wrote. A sentence that only says how early
      something is asked for («مرخصی باید حداقل سه روز قبل از تاریخ شروع درخواست شود»، «… ۴۸ ساعت قبل از …») is no step but a rule of that day on the form (`PlanField.Check`: `>= [امروز] + P3D`).
+     The day may be called by what it is the day of, said whole («تا شروع مرخصی» of «تاریخ شروع مرخصی»، «تا پایان مأموریت»), and may be entered earlier in the same sentence. «مهلتش تا دو روز قبل از
+     تاریخ شروع است» is the deadline of the step it is said of.
    - `WhoseText`: **whose each step is**, told apart from what is done there: «مسئول تأیید، مدیر مالی است»، «تأیید را به مدیر مالی بسپار و خرید را به کارپردازان»، «مرحله دوم به عهدهٔ … است
      که …»، «برای مرحله تأیید … را بگذار»، «کاری برای … ساخته شود تا …»، «به کارتابل … برود و او …»; the blocks and lines of a stage («انجام‌دهنده: …»، «عملیات: …»، «ثبت درخواست، مسئول: کارمند،
      فرم: …»، «مرحله «ثبت سفارش»: نقش فروشنده، …»)، arrows («تأیید → مدیر مالی»)، notes of somebody and what they do and enter («کارشناس امنیت: ارزیابی ریسک (کم، متوسط، زیاد)، نظر»)، stages
@@ -271,6 +274,7 @@ Commit runs in the person's own request.
    - **Messages while a step waits** (`ProcessReading.Reminders`) are no steps: before its deadline («یک روز قبل از پایان مهلت»)، so long after it was given («بعد از ۲ روز»)، again and again («تا وقتی
      تأیید نکرده هر روز»). Of several things that come of one step's being late the last is its escalation, and what somebody is only told besides is a reminder; a second one that takes the step away
      or ends the case is a doubt. «هر مرحله» and «همهٔ مراحل» say it of every step with a deadline, «هر کدام» of those whose deadlines were told right before, a name («فقط در مورد اداره حقوقی») of theirs.
+     «یک روز بعد از پایان مهلت» and «اگر دو روز دیگر هم تأیید نکرد» count from the end of the deadline; «واحد مربوط»، «کارشناس مربوطه» is whoever has the step, unless the case names such a unit.
    - «مدیرش»، «مدیر مستقیم او»، «مافوقش» told of a step that is late are the manager of **whoever has the step**; «مدیر مستقیم» with nothing beside it stays the requester's, as everywhere.
    - The first thing whoever starts does («قرارداد را ثبت می‌کند»، «شکایت می‌کند»، «کالا را سفارش می‌دهد») is the start itself, and what it is done on is asked on its form.
    - «معاون شعب» looks after the branches and «معاون شعبه» after one: a letter apart and somebody else. A title's first word alone («دبیر») is the one the text named in full before.
@@ -521,7 +525,7 @@ and the layout is automatic.
 | task | `userTask`; config `assignment`, `form`, `fieldStates`, `defaultFieldState`, `due` |
 | approval | `userTask` with `approval: true`, then gateway «نتیجه؟»: `tasks.<node>.outcome == "approve"` goes on; reject follows `OnReject` |
 | notify | `serviceTask` with the engine's notification connector (`EngineRun.Services.cs`, `type: "notification"`); recipients the connector cannot express → the closest supported + a warning |
-| wait | timer intermediate event: an ISO duration by the clock, or the day itself where it is one the case knows (an expression over the field; «اگر تا تاریخ بازگشت برنگشت» waits till that day is over) |
+| wait | timer intermediate event: an ISO duration by the clock (by the organisation's working time where the text counts in it, «۱۰ روز کاری صبر می‌کنیم»: `WaitWorking` → `businessTime`), or the day itself where it is one the case knows (an expression over the field; «اگر تا تاریخ بازگشت برنگشت» waits till that day is over) |
 | decision | exclusive split with each branch's compiled condition, the branches, an exclusive merge. The `Otherwise` branch is `default`. Without one, the last is only when the conditions leave no case out (`ConditionRanges.Gaps`); else a case none of them holds for goes past the decision, and the person is told which («بین ۵۰ و ۱۰۰ میلیون»، a kind nobody is named for: «ساختمانی») |
 | parallel | parallel split, the branches, parallel join |
 | operation | `record` → `serviceTask` `formRecord` into the named form (by key, fields mapped by key); `decision` → `businessRuleTask` with the named decision table's key; `inquiry` → a user task «انجام دستی: …» assigned to the step's actor + a warning (connections need a URL and a mapping the designer sets) |
@@ -630,7 +634,7 @@ The reading may also say `"or": [ACTOR]` in an actor (others who may do it inste
 are not asked for them, and a plan a model revises keeps them for the steps it leaves as they were (`PlanParser.Keep`).
 
 A `due`, a `wait`, an escalation's `after` and `caseDue` may be a day the case knows instead of a length of time: «[تاریخ سفر]»، «[تاریخ سفر] - P3D»، «[امروز]» (`PlanParser.When` takes «[تاریخ سفر] – ۳ روز»
-too). An escalation's `action` may also be `end` or `continue`. The reading's `reminders` (`{at, every, to, manager}`, `at` since the step was given or «[مهلت] - P1D») are not asked of the agents, who
+too). `waitWorking` beside a `wait` is the reading's, taken from the text whoever wrote the plan. An escalation's `action` may also be `end` or `continue`. The reading's `reminders` (`{at, every, to, manager}`, `at` since the step was given or «[مهلت] - P1D») are not asked of the agents, who
 see them only in words, and `Keep` keeps them.
 
 Conditions are one level deep (`all`/`any` hold plain conditions). A `value` in brackets («[سقف مجاز]») names other information of the case.
