@@ -70,18 +70,25 @@ internal static partial class StartText
     /// <summary>«تا ۱۰ میلیون تومان، تأیید با رئیس شعبه»، «خرید بر اساس مبلغ دو دسته دارد:»، «اگر … مدیر مالی تأیید می‌کند وگرنه رئیس شعبه»: who decides what, and nothing that is done.</summary>
     private static bool OnlyDecides(IEnumerable<string> before)
     {
-        var decides = false;
+        // («تأیید بر اساس نوع مرخصی: / استحقاقی: مدیر مستقیم»: what they do is said in the heading alone)
+        var (decides, somebody) = (false, false);
         foreach (var said in before)
         {
             var judged = Judged(said);
             if (judged.Contains(false)) return false;
-            decides |= Theirs(said);
+            decides |= judged.Count > 0 || Approves(said);
+            somebody |= Names(said);
         }
-        return decides;
+        return decides && somebody;
     }
 
+    private static bool Approves(string said) => ComposerText.Words(said).Any(Lexicon.Approve.Contains);
+
+    /// <summary>Somebody of the organisation is spoken of, and it is no wish («می‌خواهیم … سریع رسیدگی شود»).</summary>
+    private static bool Names(string said) => ComposerText.Words(said).Select(Lexicon.Read).ToList() is var w && !w.Any(Lexicon.Wants.Contains) && w.Any(x => Lexicon.TitleHeads.Contains(x) || Lexicon.Doer(x) || Lexicon.Jobs.Contains(x) && !Lexicon.Applicants.Any(a => a is [var one] && one == x));
+
     /// <summary>Somebody of the organisation does something here, or it is theirs to approve («تأیید با رئیس شعبه»): not «چه کسی تصمیم بگیرد به مبلغ بستگی دارد»، «وقتی مشتری می‌گوید …، کار از دست چند نفر رد می‌شود».</summary>
-    private static bool Theirs(string said) => ComposerText.Words(said).Select(Lexicon.Read).ToList() is var w && !w.Any(Lexicon.Wants.Contains) && w.Any(x => Lexicon.TitleHeads.Contains(x) || Lexicon.Doer(x) || Lexicon.Jobs.Contains(x) && !Lexicon.Applicants.Any(a => a is [var one] && one == x)) && (Judged(said).Count > 0 || w.Any(Lexicon.Approve.Contains));
+    private static bool Theirs(string said) => Names(said) && (Judged(said).Count > 0 || Approves(said));
 
     /// <summary>Somebody began it before: they ask for it or write something down, and nobody had looked at it by then.</summary>
     private static bool Begun(IReadOnlyList<Match> before, bool called = false)
@@ -190,7 +197,7 @@ internal static partial class StartText
             // (put first, it needs no «البته اول از همه»)
             if (told is null) (told, then) = Parts(s.Value[Opening().Match(s.Value).Length..]);
             // (before the first sentence, not before the title; of a list without verbs, before the heading over it: «تأیید بر اساس مبلغ:»)
-            var theirs = before.FindIndex(x => Theirs(x.Value));
+            var theirs = before.FindIndex(x => Theirs(x.Value) || Approves(x.Value));
             while (theirs > 0 && before[theirs - 1].Value.TrimEnd().EndsWith(':')) theirs--;
             if ((before.FirstOrDefault(Says) ?? before.ElementAtOrDefault(theirs)) is not { } to) return text;
             var at = to.Index + to.Value.Length - to.Value.TrimStart().Length;
