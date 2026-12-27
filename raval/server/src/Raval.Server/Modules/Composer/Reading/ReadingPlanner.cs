@@ -1,6 +1,7 @@
 using System.Text.RegularExpressions;
 using Raval.Core.Persian;
 using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Composer.Compile;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Composer.Pipeline;
 
@@ -31,6 +32,8 @@ internal sealed partial class ReadingPlanner
     /// condition on something nobody was said to find out, words that changed nothing in the plan. Such a plan is shown, and a
     /// model is asked too where there is one.</summary>
     public List<string> Doubts { get; } = [];
+    /// <summary>Clauses that change nothing because the plan has what they say already.</summary>
+    public HashSet<int> Settled { get; } = [];
     private void Doubt(string? about) { if (about is { Length: > 0 } && !Doubts.Contains(about)) Doubts.Add(about); }
 
     private readonly List<Passage> _skipped = [];
@@ -1619,10 +1622,18 @@ internal sealed partial class ReadingPlanner
                 : steps.Select((s, i) => (s, i, score: _reading.Text.Covers(s.Step.Name + " " + s.Step.Actor?.Name, clause.At.SkipWhile(i => _reading.Text.Word(i) is not ("نیازی" or "نیاز"))))).Where(x => x.score > 0)
                     .OrderByDescending(x => x.score).ThenByDescending(x => x.i).Select(x => x.s).FirstOrDefault()
                   ?? steps.LastOrDefault(s => s.Step.Kind == StepKinds.Approval);
-            if (target is null) continue;
+            // (nobody of that name approves anything before it)
+            if (target is null) { Doubt(_reading.Text.Raw(clause.At)); continue; }
             var about = new Clause { At = [.. clause.At.TakeWhile(i => _reading.Text.Word(i) is not ("نیازی" or "نیاز"))] };
             var said = p.When is { } when ? ConditionReader.Read(_reading, when, _labels) : ConditionReader.Read(_reading, about, _labels);
-            if (said is { OnOutcome: false, Fact: null } && PlanParser.Opposite(said.Condition) is { } needed) target.Step.OnlyIf ??= needed;
+            if (said is not { OnOutcome: false, Fact: null } || PlanParser.Opposite(said.Condition) is not { } needed) continue;
+            // («… نیازی به تأیید ندارد», after «مدیر مستقیم تأیید می‌کند. اگر … بیشتر از ۵ روز باشد مدیر منابع انسانی هم …»: no approval at all; one that is asked for more than that anyway stays as it is)
+            foreach (var free in p.Who.Count == 0 && target.Step.Kind == StepKinds.Approval ? steps.Where(s => s.Step.Kind == StepKinds.Approval) : [target])
+                // (in a way of a decision that such a case never goes)
+                if (free != target && PlanParser.Flatten(Plan.Steps).SelectMany(s => s.Branches).FirstOrDefault(b => b.Steps.Contains(free.Step))?.When is { } way && ConditionRanges.Of(way, said.Condition) == ConditionRelation.Apart) continue;
+                else if (free.Step.OnlyIf is not { } has) free.Step.OnlyIf = needed;
+                else if (ConditionRanges.Of(has, said.Condition) is var lies && lies is not (ConditionRelation.Apart or ConditionRelation.Unknown)) free.Step.OnlyIf = new PlanCondition { All = [has, needed] };
+                else if (lies == ConditionRelation.Apart) Settled.Add(clause.Index);
         }
     }
 

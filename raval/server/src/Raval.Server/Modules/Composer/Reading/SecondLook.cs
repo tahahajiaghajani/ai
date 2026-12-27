@@ -25,7 +25,7 @@ internal static class SecondLook
         var conditions = TextEvidence.Conditions(steps).ToList();
         string Said(Clause c) => text.Raw(c.At);
         // a clause of the description that says something of the work
-        var clauses = text.Clauses.Where(c => c is { Part: 0, Headed: false } && c.At.Count > 0 && !reading.SaysNothing(c)).ToList();
+        var clauses = text.Clauses.Where(c => c is { Part: 0, Headed: false } && c.At.Count > 0 && !reading.SaysNothing(c) && !read.Settled.Contains(c.Index)).ToList();
 
         // ------------------------------------------------------------- steps that make no sense together
         // whoever asks approves nothing, unless the text says so
