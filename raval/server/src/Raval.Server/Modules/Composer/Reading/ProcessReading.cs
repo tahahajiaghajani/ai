@@ -326,6 +326,15 @@ internal sealed partial class ProcessReading
                 or ["هر", "واحد" or "اداره" or "بخش" or "گروه" or "تیم"])) continue;
             var ways = new List<Passage>();
             for (var k = i - 1; k >= 0 && Passages[k] is { Person: true, Conditional: true, Labels.Count: 0, Who: [{ Actor.Kind: ActorKinds.Unit or ActorKinds.Group or ActorKinds.Role }] } way && (ways.LastOrDefault() ?? p).Clauses[0].Sentence - way.Clauses[^1].Sentence <= 2; k--) ways.Add(way);
+            // «… اداره اعتبارات بررسی می‌کند. … اداره حقوقی بررسی می‌کند. هر واحد باید ظرف یک روز پاسخ بدهد»: by when each of them does it
+            if (ways.Count > 1 && p is { Due: not null, Clauses: [{ } answers] } && ways.All(w => w.Clauses.Any(x => x.HasVerb && !x.At.Any(j => Lexicon.Route.Contains(W(j)) || Lexicon.Sends.Contains(W(j)))))
+                && (VerbNoun(answers) is not { } gives || gives is "انجام" or "اقدام" or "رسیدگی" || Answering.Contains(gives) || ways.All(w => SameVerb(w, p))) && p.Labels.All(l => Answering.Contains(ComposerText.Norm(l.Label))))
+            {
+                foreach (var way in ways) way.Due ??= p.Due;
+                Left(answers);
+                Passages.RemoveAt(i);
+                continue;
+            }
             // (sent there and nothing else said of what they do)
             if (ways.Count < 2 || ways.Any(w => !w.Clauses.Any(x => x.At.Any(j => Lexicon.Route.Contains(W(j)) || Lexicon.Sends.Contains(W(j)) || W(j) is "رود" or "میرود" or "برود" or "بره" or "میره")) && w.Clauses.Any(x => x.HasVerb))) continue;
             // («مدیر اداری ارجاع می‌دهد. … مدیرعامل می‌بیند و ارجاع می‌دهد. بعد واحد مربوط اقدام می‌کند»: whom they send it to, none of them)
@@ -1799,7 +1808,96 @@ internal sealed partial class ProcessReading
         if (c.At.Any(i => Text.StageAt(i) is not null) && !SaysWork(c.With([.. c.At.Where(i => W(i) is not ("انجام" or "اقدام"))]))) return true;
         if (words.Any(w => w is "وقت" or "مهلت" or "فرصت" or "زمان") && words[^1] is "دارد" or "دارند" or "است" or "باشد" or "داره" or "دارن" or "داشته") return true;
         if (words[^1] is "برد" or "ببرد" or "میبرد" or "میبره" or "ببره" or "کشد" or "بکشد" or "میکشد" or "میکشه" or "بکشه" or "نکشد" or "نکشه" or "نبرد" or "نبره" && words.Any(w => w is "طول" or "زمان" or "وقت")) return true;
+        // «همه باید ظرف سه روز پاسخ بدهند»، «هر دو باید ظرف دو روز نظر بدهند»: of those who were told of
+        if (who.Count == 0 && OfThem(c) is not null && (VerbNoun(c) is not { } does || does is "انجام" or "اقدام" or "رسیدگی" || Answering.Contains(does))) return true;
         return who.Count == 0 && words[^1] is "باشد" or "است" or "شود" or "گردد" or "بکشد" or "انجامد" or "گیرد" or "بشه" or "بشود" && VerbNoun(c) is null or "انجام" or "صورت" or "طول" or "مدت" or "تمام";
+    }
+
+    /// <summary>How many of those told of before a sentence is about, when it begins with them («هر دو باید …»: 2; «همه باید …»: 0, all of them); null for anything else («همه مدارک باید …»).</summary>
+    private int? OfThem(Clause c)
+    {
+        var at = c.At.SkipWhile(i => Text.Starts(i, Lexicon.Leads) > 0).ToList();
+        if (at.Count < 3) return null;
+        var (many, past) = W(at[0]) is "همه" or "همگی" or "تمامشان" ? (0, 1) : W(at[0]) == "هردو" ? (2, 1) : W(at[0]) == "هر" && W(at[1]) is "دو" or "سه" ? (W(at[1]) == "دو" ? 2 : 3, 2) : (-1, 0);
+        while (many >= 0 && past < at.Count && W(at[past]) is "ی" or "شان" or "انها" or "اینها" or "هم" or "نیز") past++;
+        return many >= 0 && past < at.Count && (W(at[past]) is "باید" or "بایستی" or "میبایست" or "بایست" or "ظرف" or "حداکثر" or "تا" or "طی" or "موظفند" or "مکلفند" || Text.Durations.Any(d => d.From == at[past])) ? many : null;
+    }
+
+    /// <summary>What whoever looks at something or approves it gives: no other work of theirs («مدیر مستقیم باید ظرف دو روز نظرش را اعلام کند»).</summary>
+    private static readonly HashSet<string> Answering = Lexicon.Set("پاسخ پاسخش پاسخشان جواب جوابش جوابشان نظر نظرش نظرشان اظهارنظر اعلام");
+    /// <summary>Words of such a sentence that say nothing of which work it is.</summary>
+    private static readonly HashSet<string> AnyOfTheirs = Lexicon.Set("پرونده موضوع وظیفه وظایف کارش کارشان خودش همچنین البته ضمنا اقدام توسط سوی جانب طرف");
+
+    /// <summary>Whose step each length of time of such a sentence is, by its first word.</summary>
+    private readonly Dictionary<int, List<(Passage Of, PlanActor Who)>> _dueOf = [];
+
+    /// <summary>
+    /// «تأیید مدیر مستقیم باید ظرف دو روز انجام شود»، «مدیر مستقیم باید تا سه روز قبل از تاریخ شروع تأیید کند», told after that step: by when it is, and no second one. Where the same
+    /// person did the same work twice it is the later one's, and doubted. What comes next in the telling («کارشناس قیمت می‌گیرد. مدیر مستقیم باید ظرف دو روز تأیید کند. مدیر مالی …»), is done
+    /// again («دوباره»), is other work, or says more than the time is a step.
+    /// </summary>
+    private bool DueLater(Clause c, List<string> words, List<SaidActor> who)
+    {
+        if (who.Count == 0 || c is not { Part: 0, IsCondition: false, IsTime: false, Under: null, Otherwise: false, Inline: false }) return false;
+        var times = Text.Durations.Where(d => c.At.Contains(d.From)).ToList();
+        if (times.Count == 0 || times.Any(d => d.Kind != SaidDuration.Deadline || d.Scope != SaidDuration.Step)) return false;
+        if (words.Any(w => w is "سپس" or "بعد" or "پس" or "انگاه" or "دوباره" or "مجددا" or "مجدد" or "باز" or "بازهم" or "نهایت" or "نهایتا" or "سرانجام" or "ابتدا")) return false;
+        var before = Text.Clauses.ElementAtOrDefault(c.Index - 1) is { } b && b.Sentence == c.Sentence ? b : null;
+        var follows = before is not null && _deadlines.Any(x => x.Clause.Index == before.Index);
+        // («… تأیید کند و نظرش را بنویسد»)
+        if (Text.Clauses.ElementAtOrDefault(c.Index + 1) is { HasVerb: true, IsCondition: false, IsTime: false } more && more.Sentence == c.Sentence && _who.Performers(more).Count == 0) return false;
+        // «تأیید مدیر مستقیم باید … انجام شود»، «… و پرداخت مدیر مالی ظرف سه روز»: the work named, not told
+        var noun = VerbNoun(c);
+        var named = c.HasVerb ? noun is "صورت" || noun is "انجام" or "تمام" or "کامل" && Impersonal(c) : follows;
+        if (!named && !(c.HasVerb && (before is null || follows) && words.Any(w => w is "باید" or "بایستی" or "میبایست" or "بایست" or "موظف" or "مکلف"))) return false;
+        var found = new List<(int At, List<(Passage Of, PlanActor Who)> Of)>();
+        var twice = false;
+        for (var k = 0; k < times.Count; k++)
+        {
+            // («بررسی کارشناس باید ظرف دو روز و تأیید رئیس شعبه ظرف یک روز انجام شود»: each with the words before it)
+            var at = c.At.Where(i => (k == 0 || i > times[k - 1].To) && (k == times.Count - 1 || i < times[k].From) && !(i >= times[k].From && i <= times[k].To)).ToList();
+            var whose = who.Where(w => at.Contains(w.From)).ToList();
+            if (whose.Count == 0) return false;
+            var said = Telling(at.Where(i => !whose.Any(w => i >= w.From && i <= w.To))).Where(w => !HowLong.Contains(w) && !AnyOfTheirs.Contains(w) && w != "کامل").ToList();
+            // («کالا را بخرد»: a verb of its own)
+            var does = !named && (noun is null || !said.Any(w => Same(w, noun)) && noun != "انجام" && !Answering.Contains(noun)) ? Verb(W(c.At[^1])) : null;
+            var its = new List<(Passage Of, PlanActor Who)>();
+            foreach (var w in whose)
+            {
+                var did = Passages.Where(p => p is { Person: true, Clauses.Count: > 0 } && p.Clauses[^1].Index < c.Index && p.Who.Any(x => SameWho(x.Actor, w.Actor))
+                    && said.All(x => p.Words.Any(i => Same(W(i), x)) || Answering.Contains(x) && (p.Act == Act.Approve || p.Words.Any(i => Lexicon.Review.Contains(W(i)))))
+                    && (does is null || p.Clauses.Any(x => x.HasVerb && Verb(W(x.At[^1])) == does))).ToList();
+                if (did.Count == 0) return false;
+                // (told in the order things are done, it is the next of them)
+                if (!named && Passages.SkipWhile(p => p != did[^1]).Skip(1).Any(p => p.Person) && LastTold() > c.Index) return false;
+                // (whichever way the case goes)
+                if (did.Count > 1 && !did.All(p => p.Conditional)) { twice = true; did = [did[^1]]; }
+                its.AddRange(did.Select(p => (p, w.Actor)));
+            }
+            found.Add((times[k].From, its));
+        }
+        foreach (var (at, of) in found) _dueOf[at] = of;
+        if (twice) Unplaced.Add(Text.Raw(c.At));
+        return true;
+
+        static string Verb(string w) => Lexicon.JoinedVerb(w) ? w[2..] : w.Length > 3 && w[0] == 'ب' && !w.StartsWith("بر", StringComparison.Ordinal) && !w.StartsWith("باز", StringComparison.Ordinal) ? w[1..] : w;
+    }
+
+    private int? _lastTold;
+
+    /// <summary>The last clause of the description that tells what somebody does: not one that says by when somebody it told of before is to do it.</summary>
+    private int LastTold()
+    {
+        if (_lastTold is { } known) return known;
+        var (last, seen) = (-1, new List<PlanActor>());
+        foreach (var c in Text.Clauses.Where(c => c is { Part: 0, HasVerb: true, IsCondition: false, IsTime: false }))
+        {
+            if (_who.Performers(c) is not { Count: > 0 } who) continue;
+            var others = who.Where(w => !seen.Any(a => SameWho(a, w.Actor))).Select(w => w.Actor).ToList();
+            if (others.Count > 0 || !Text.Durations.Any(d => d.Kind == SaidDuration.Deadline && c.At.Contains(d.From))) last = c.Index;
+            seen.AddRange(others);
+        }
+        return (_lastTold = last).Value;
     }
 
     /// <summary>The passage whose questions are being read.</summary>
@@ -2196,6 +2294,7 @@ internal sealed partial class ProcessReading
             return;
         }
         if ((last is not null || c.At.Any(i => Text.StageAt(i) is not null)) && OnlyDeadline(c, who)) { _deadlines.Add((c, who)); Left(c); return; }
+        if (asides.Count == 0 && DueLater(c, words, who)) { _deadlines.Add((c, who)); Left(c); return; }
 
         // «وگرنه این مرحله انجام نمی‌شود»: said already
         if (who.Count == 0 && (words.Any(Lexicon.Negative.Contains) || (words.Count > 2 && words[^2] == "نمی")) && words.Contains("انجام") && words.Contains("این")) { Left(c); return; }
@@ -3171,16 +3270,31 @@ internal sealed partial class ProcessReading
             // («نظر مدیریت دربارهٔ این توصیه تا پانزده روز دیگر اعلام شود»: words that were left out)
             if (d.Scope == SaidDuration.Step && _left.Contains(clause.Index) && !_deadlines.Any(x => x.Clause.Index == clause.Index) && !Passages.Any(p => p.Clauses.Any(c => c.Index == clause.Index))) continue;
             var before = Passages.Where(p => p.Person && p.Clauses.Any(c => c.Index < clause.Index)).ToList();
-            if (d.Scope == SaidDuration.Each)
+            // («همه باید ظرف سه روز پاسخ بدهند»)
+            var all = _deadlines.Any(x => x.Clause.Index == clause.Index && x.Who.Count == 0 && OfThem(x.Clause) == 0);
+            if (d.Scope == SaidDuration.Each || all)
             {
-                // «هر کدام ۸ ساعت وقت دارند» right after work done together: of that work
                 var said = Words(clause.At);
-                if ((said.Contains("کدام") || said.IndexOf("این") is > 0 and var these && said[these - 1] == "از") && before.LastOrDefault() is { Together: true } last)
+                // «هر کدام باید ظرف سه روز پاسخ بدهند» right after the ways of a decision: of those, whichever the case takes, and of whoever did the same before; not of whoever took the case down
+                if (!said.Any(w => w is "مرحله" or "مراحل" or "گام" or "گامها" or "کار") && WaysBefore(before, clause) is { Count: > 1 } ways)
+                {
+                    var alike = before.Where(p => !ways.Contains(p) && ways.Any(w => w.Act == p.Act && (p.Act == Act.Approve || SameVerb(p, w)))).ToList();
+                    foreach (var p in ways.Concat(alike)) p.Due ??= d.Iso;
+                    if (before.Skip(1).Any(p => !ways.Contains(p) && !alike.Contains(p) && p.Due is null)) Remarks.Add($"شرح می‌گوید «{Pipeline.PlanParser.Short(Text.Raw(clause.At), 80)}»؛ این مهلت برای همان کارهایی گذاشته شد که شرح درست پیش از آن می‌گوید، نه برای مرحله‌های قبلی. اگر مهلت همهٔ مرحله‌هاست، بگویید.");
+                    continue;
+                }
+                // «هر کدام ۸ ساعت وقت دارند» right after work done together: of that work
+                if ((all || said.Contains("کدام") || said.IndexOf("این") is > 0 and var these && said[these - 1] == "از") && before.LastOrDefault() is { Together: true } last)
                     foreach (var p in before.Where(p => p.Together && p.Clauses[0].Sentence >= last.Clauses[0].Sentence - 1)) p.Due ??= d.Iso;
                 // «هر کدام از این سه نفر …»، «این دو نفر هر کدام …»: of the last so many
                 else if (said.FindIndex(w => w is "این" or "ان") is >= 0 and var few && few + 1 < said.Count && said[few + 1] is "دو" or "سه" or "چهار" && before.Count > 0)
                     foreach (var p in before.TakeLast(said[few + 1] == "دو" ? 2 : said[few + 1] == "سه" ? 3 : 4)) p.Due ??= d.Iso;
                 else EachDue ??= d.Iso;
+                continue;
+            }
+            if (_dueOf.TryGetValue(d.From, out var told))
+            {
+                foreach (var (of, who) in told) if (of.Who.Count > 1) of.Dues.Add((who, d.Iso)); else of.Due ??= d.Iso;
                 continue;
             }
             var owner = Passages.FirstOrDefault(p => p.Clauses.Any(c => c.Index == clause.Index && c.At.Contains(d.From)) && (p.Person || p.Act == Act.Start));
@@ -3241,6 +3355,13 @@ internal sealed partial class ProcessReading
             owner.Due ??= d.Iso;
         }
         foreach (var (of, due) in rest) foreach (var p in of) p.Due ??= due;
+    }
+
+    /// <summary>The ways of the decision told right before a clause: work under one condition and then another, the last of it no further back than the sentence before.</summary>
+    private static List<Passage> WaysBefore(List<Passage> before, Clause c)
+    {
+        var ways = before.AsEnumerable().Reverse().TakeWhile(p => p.Conditional).Reverse().ToList();
+        return ways.Count > 1 && ways.Any(p => p.When != ways[0].When || p.Otherwise != ways[0].Otherwise) && c.Sentence - ways[^1].Clauses[^1].Sentence is 0 or 1 ? ways : [];
     }
 
     /// <summary>The cases of one choice a passage closes («تا ۵۰ میلیون … رئیس شعبه، … در غیر این صورت کمیته اعتباری»).</summary>

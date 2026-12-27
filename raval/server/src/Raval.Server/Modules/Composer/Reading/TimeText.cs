@@ -10,7 +10,9 @@ namespace Raval.Modules.Composer.Reading;
 /// </summary>
 internal static partial class TimeText
 {
-    private const string N = @"(?:[0-9۰-۹]+|یک|یه|دو|سه|چهار|پنج|شش|شیش|هفت|هشت|نه|ده|پانزده|بیست|سی|چهل|شصت|نود)";
+    private const string Word = @"(?:یک|یه|دو|سه|چهار|پنج|شش|شیش|هفت|هشت|نه|ده|یازده|دوازده|سیزده|چهارده|پانزده|پونزده|شانزده|شونزده|هفده|هجده|هیجده|نوزده|بیست|سی|چهل|پنجاه|شصت|هفتاد|هشتاد|نود|صد|یکصد|دویست|سیصد)";
+    /// <summary>How many: «۷۰»، «هفتاد»، «صد و بیست و پنج».</summary>
+    private const string N = @"(?:[0-9۰-۹]+|" + Word + @"(?:(?>\s+)و(?>\s+)" + Word + "){0,2})";
     private const string U = @"(?:روز|ساعت|هفته|ماه|سال|دقیقه)(?:\s+(?:کاری|اداری))?";
     /// <summary>No letter, digit or half-space stands before.</summary>
     private const string Begin = @"(?<![\p{L}\u200c0-9۰-۹])";
@@ -18,7 +20,20 @@ internal static partial class TimeText
     private const string Tell = @"(?:یادآوری|یاداوری|هشدار|تذکر|اطلاع|خبر|پیام|پیامک|ایمیل|اعلان|اخطار)";
 
     /// <summary>«روز قبل از شروع دوره»، «شب قبل از سفر»: a day before it.</summary>
-    [GeneratedRegex(Begin + @"(?<!(?:" + N + @"|چند|هر|همان|آن|اون|این|همین|از|تا|چندین)\s)(?:(?:صبح|عصر|شب|ظهر)\s+)?(?:روز|شب)\s+(?<k>قبل|پیش|بعد|پس)\s+از\s+(?!آن|این|اون)")] private static partial Regex ADay();
+    [GeneratedRegex(Begin + @"(?:(?:صبح|عصر|شب|ظهر)\s+)?(?:روز|شب)\s+(?<k>قبل|پیش|بعد|پس)\s+از\s+(?!آن|این|اون)")] private static partial Regex ADay();
+    /// <summary>What says which day it is, or how many, right before «روز قبل از».</summary>
+    private static readonly HashSet<string> Which = Lexicon.Set("چند چندین هر همان آن اون این همین از تا");
+
+    /// <summary>«هفتاد | روز قبل از»، «همان | روز بعد از»: so many days, or that day, and not one day.</summary>
+    private static bool Counted(string text, int at)
+    {
+        var to = at;
+        while (to > 0 && char.IsWhiteSpace(text[to - 1])) to--;
+        var from = to;
+        while (from > 0 && (char.IsLetterOrDigit(text[from - 1]) || text[from - 1] == '\u200c')) from--;
+        var before = Lexicon.Read(ComposerText.Norm(text[from..to]));
+        return before.Length > 0 && (Which.Contains(before) || PersianAmount.TryParse(before, out _));
+    }
     /// <summary>«فردای جلسه».</summary>
     [GeneratedRegex(Begin + @"(?:صبح\s+)?فردای\s+(?!آن|این|اون|همان)(?=\p{L})")] private static partial Regex NextDay();
     /// <summary>«یک روز بعد از جلسه» where «تاریخ جلسه» is entered.</summary>
@@ -61,7 +76,7 @@ internal static partial class TimeText
 
     [GeneratedRegex(@"(?<=[\p{L}\u200c])\s{1,3}(?:در\s{1,3})?(?:همان|همون)\s{1,3}روز\s{1,3}(?!(?:به|برای|از|تا|که|و|یا|است|بعد|قبل|تعطیل)" + Stop + @")(?=\p{L})")] private static partial Regex SameDay();
     /// <summary>«در روز مراسم»، «همان روز تعطیل», where something is done: no day that is written down there, and none that is counted from.</summary>
-    [GeneratedRegex(Begin + @"(?<!(?:از|تا|هر|به|برای|قبل|بعد|پس|و|یا|چند|" + N + @")\s|[،,:(]\s?)(?<h>(?:(?:در|سر)\s+)?(?:(?:همان|همون)\s+)?)روز\s+(?<x>\p{L}[\p{L}\u200c]*)(?<y>\s+\p{L}[\p{L}\u200c]*)?(?=\s+\p{L})")] private static partial Regex OnTheDay();
+    [GeneratedRegex(Begin + @"(?<!(?:از|تا|هر|به|برای|قبل|بعد|پس|و|یا|چند|[0-9۰-۹]|" + Word + @")\s|[،,:(]\s?)(?<h>(?:(?:در|سر)\s+)?(?:(?:همان|همون)\s+)?)روز\s+(?<x>\p{L}[\p{L}\u200c]*)(?<y>\s+\p{L}[\p{L}\u200c]*)?(?=\s+\p{L})")] private static partial Regex OnTheDay();
     private static readonly HashSet<string> Events = Lexicon.Set("تعطیل مراسم جلسه مصاحبه آزمون رویداد بازدید مسابقه سفر دوره حراج مزایده مناقصه افتتاح تحویل برگزاری اجرا امتحان همایش نمایشگاه اعزام مأموریت کلاس کارگاه قرعه‌کشی انتخابات تعطیلی حادثه");
     private static readonly HashSet<string> Written = Lexicon.Set("را رو و یا است هم نیز بعد قبل پیش پس به هستند باشد شود می که رسید برسد برسه گذشت بود نبود فرا");
 
@@ -126,6 +141,8 @@ internal static partial class TimeText
         text = Several().Replace(text, m =>
         {
             var units = m.Groups["u"].Captures.Select(c => (c.Index, c.Value)).ToList();
+            // («بیست و پنج روز قبل از …»: one number)
+            if (units.Count == 1 && m.Groups["n"].Captures is [{ } tens, { } ones] && char.IsLetter(ones.Value[0]) && PersianAmount.TryParse($"{tens.Value} و {ones.Value}", out _)) return m.Value;
             var last = units[^1].Value;
             var times = m.Groups["n"].Captures.Select((n, i) => (n.Value, Unit: units.FirstOrDefault(u => u.Index > n.Index && (i + 1 == m.Groups["n"].Captures.Count || u.Index < m.Groups["n"].Captures[i + 1].Index)).Value ?? last)).ToList();
             var after = m.Groups["k"].Value[0] is 'ب' || m.Groups["k"].Value.StartsWith("پس", StringComparison.Ordinal);
@@ -141,9 +158,9 @@ internal static partial class TimeText
         text = Arrives().Replace(text, m => Entered(text, m.Groups["x"].Value) is { } day ? $"در {day} " : m.Value);
         text = Then().Replace(text, m => $"{m.Groups["a"].Value}{m.Groups["v"].Value.Trim()} و {m.Groups["d"].Value} {m.Groups["b"].Value}{m.Groups["v"].Value.Trim()}");
         text = Twice().Replace(text, m => $"{m.Groups["if"].Value}{m.Groups["c"].Value} {m.Groups["a"].Value}{m.Groups["v"].Value.Trim()}. {m.Groups["if"].Value}{m.Groups["c2"].Value} {m.Groups["b"].Value}{m.Groups["v"].Value.Trim()}");
-        text = ADay().Replace(text, m => $"یک روز {m.Groups["k"].Value} از ");
+        text = ADay().Replace(text, m => Counted(text, m.Index) ? m.Value : $"یک روز {m.Groups["k"].Value} از ");
         text = NextDay().Replace(text, "یک روز بعد از ");
-        text = DayAfter().Replace(text, m => m.Groups["x"].Value is not "تاریخ" && Entered(text, m.Groups["x"].Value) is { } day ? m.Groups["h"].Value + day : m.Value);
+        text = DayAfter().Replace(text, m => m.Groups["x"].Value is not "تاریخ" && Entered(text, m.Groups["x"].Value) is { } day && !Did(text, m.Groups["x"].Value, m.Index) ? m.Groups["h"].Value + day : m.Value);
         text = Once().Replace(text, m => "هر " + (m.Groups["w"].Success ? m.Groups["w"].Value : m.Groups["d"].Value));
         text = TheRest().Replace(Within().Replace(text, "ظرف "), "ظرف ");
         return OnThatDay(text, notes);
@@ -158,6 +175,35 @@ internal static partial class TimeText
         of = of.StartsWith("تاریخ ", StringComparison.Ordinal) ? of[6..].Trim() : of.Trim();
         return Regex.IsMatch(text, @"تاریخ\s+" + Regex.Escape(of) + @"(?![\p{L}\u200c])") ? "تاریخ " + of : null;
     }
+
+    /// <summary>«انباردار کالا را تحویل می‌گیرد. یک روز بعد از تحویل …»: said before of what somebody does. It is the day after that is done, whatever day was entered for it.</summary>
+    private static bool Did(string text, string work, int before)
+    {
+        if (!Moments.Vague.Contains(Lexicon.Read(ComposerText.Norm(work)))) return false;
+        for (var at = text.IndexOf(work, StringComparison.Ordinal); at >= 0 && at < before; at = text.IndexOf(work, at + work.Length, StringComparison.Ordinal))
+        {
+            if (at > 0 && (char.IsLetter(text[at - 1]) || text[at - 1] == '\u200c')) continue;
+            // («تاریخ تحویل»، «محل تحویل»: a name of something else)
+            if (NameOf().Match(text, Math.Max(0, at - 12), Math.Min(12, at)).Success) continue;
+            var rest = text[(at + work.Length)..Math.Min(before, at + work.Length + 60)];
+            if (rest.IndexOfAny(['.', '؛', ';', '\n', '؟', '!', '،']) is >= 0 and var stop) rest = rest[..stop];
+            var after = 0;
+            foreach (Match next in Letters().Matches(rest))
+            {
+                if (++after > 6) break;
+                var w = Lexicon.Read(ComposerText.Norm(next.Value));
+                // («تحویل کالا توسط انباردار انجام می‌شود»)
+                if (w is "توسط" or "انجام" or "صورت") return true;
+                // («تحویل می‌گیرد»، «تحویل انبار می‌دهد»)
+                if (Lexicon.Finite.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || Lexicon.Done.Contains(w)) { if (after <= 2) return true; break; }
+            }
+        }
+        return false;
+    }
+
+    /// <summary>What a word names something with, right before it («تاریخ | تحویل»).</summary>
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?:تاریخ|زمان|موعد|مهلت|روز|ساعت|محل|نشانی|آدرس|شماره|نوع)\s{1,3}$")] private static partial Regex NameOf();
+    [GeneratedRegex(@"\p{L}+")] private static partial Regex Letters();
 
     /// <summary>A quick look: does it speak of any length of time or day at all?</summary>
     [GeneratedRegex(@"روز|ساعت|هفته|ماه|سال|فردا|سررسید|دقیقه|ظهر|صبح|عصر|غروب|برج|تاریخ|موعد")] private static partial Regex Any();

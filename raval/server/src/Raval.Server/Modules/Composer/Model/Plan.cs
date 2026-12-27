@@ -113,6 +113,25 @@ public sealed partial record PlanMoment(string Label, string? Shift = null, bool
             ? m.Groups["d"].Success ? new PlanMoment(m.Groups["l"].Value, m.Groups["d"].Value.ToUpperInvariant(), m.Groups["s"].Value != "+") : new PlanMoment(m.Groups["l"].Value) : null;
 
     public override string ToString() => Shift is null ? $"[{Label}]" : $"[{Label}] {(Before ? '-' : '+')} {Shift}";
+
+    /// <summary>
+    /// The same moment counted from a deadline that is a time of the same day of the case: where the deadline is «[تاریخ جلسه] - P1D», «[تاریخ جلسه] - P2D» is «[مهلت] - P1D», and
+    /// «[تاریخ جلسه]» a day after it. Null where a shift is no length of time.
+    /// </summary>
+    public PlanMoment? FromDeadline(PlanMoment due) => Moved(Deadline, due, back: true);
+
+    /// <summary>The other way: «[مهلت] - P1D» of a step that is due by «[تاریخ جلسه] - P1D» is «[تاریخ جلسه] - P2D».</summary>
+    public PlanMoment? OfDay(PlanMoment due) => Moved(due.Label, due, back: false);
+
+    private PlanMoment? Moved(string label, PlanMoment by, bool back)
+    {
+        if (by.Shift is null) return this with { Label = label };
+        if (Shift is null) return new(label, by.Shift, back != by.Before);
+        if (!Bpm.Calendar.IsoDuration.TryParse(Shift, out var a) || !Bpm.Calendar.IsoDuration.TryParse(by.Shift, out var b)) return null;
+        var gap = a.Approximate * (Before ? -1 : 1) + b.Approximate * (by.Before == back ? 1 : -1);
+        var whole = gap.Duration();
+        return gap == TimeSpan.Zero ? new(label) : new(label, whole.TotalDays == Math.Floor(whole.TotalDays) ? $"P{whole.TotalDays:0}D" : $"PT{Math.Ceiling(whole.TotalHours):0}H", gap < TimeSpan.Zero);
+    }
 }
 
 public sealed class PlanBranch

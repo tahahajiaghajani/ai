@@ -108,6 +108,8 @@ internal static class SecondLook
             bool Counted(SaidDuration d)
             {
                 if (times.Any(t => ProcessText.SameTime(t, d.Iso)) || Day(d.Iso) is { } day && times.Any(t => Day(t) is { } its && PlanParser.SameLabel(its.Label, day.Label) && its.Shift == day.Shift)) return true;
+                // («تا سه روز قبل از تاریخ شروع …. اگر تا تاریخ شروع تأیید نکرد …»: so long past the deadline, or before it)
+                if (Day(d.Iso) is { } then && steps.Any(s => Day(s.Due) is { } due && PlanParser.SameLabel(due.Label, then.Label) && then.FromDeadline(due) is { } from && (s.Reminders.Any(r => PlanMoment.Of(r.At) == from) || !from.Before && s.Escalation is { } late && late.After == (from.Shift ?? "")))) return true;
                 // («ارزیابی شش‌ماهه»، «یک روز تعطیل»: what something is called)
                 if (d.Kind == SaidDuration.Value && (text.Word(d.To) is "روزه" or "ماهه" or "ساله" or "ساعته" or "هفتهای" || text.Word(d.To + 1) == "تعطیل")) return true;
                 // («اگر مدت تأخیر بیشتر از ۱۰ روز بود»: compared; «مدت (۳ ماه، ۶ ماه)»: chosen from; «حداکثر ۳۰ روز»: how much may be entered)

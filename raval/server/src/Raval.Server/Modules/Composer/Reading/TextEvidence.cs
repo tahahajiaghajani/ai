@@ -29,7 +29,7 @@ internal sealed class TextEvidence(ProcessReading reading)
         var actors = steps.SelectMany(s => s.Everybody()).SelectMany(Each).ToList();
         foreach (var (actor, clause) in reading.People())
             if (!Each(actor).All(x => actors.Any(a => Covers(a, x))) && gaps.All(g => g.Words != actor.Text)) gaps.Add(new Gap(Gap.Actor, _text.Raw(clause.At)));
-        var times = Times(plan, steps).Concat(steps.SelectMany(s => s.Reminders).Select(r => r.Every).OfType<string>()).ToList();
+        var times = Times(plan, steps).SelectMany(t => t).Concat(steps.SelectMany(s => s.Reminders).Select(r => r.Every).OfType<string>()).ToList();
         foreach (var d in reading.Times())
             if (!times.Any(t => SameTime(t, d.Iso))) gaps.Add(new Gap(Gap.Duration, _text.Raw(_text.ClauseAt(d.From).At)));
         var compared = Conditions(steps).Select(c => PersianAmount.TryParse(c.Value, out var v) ? (decimal?)v.Value : null).OfType<decimal>().ToHashSet();
@@ -51,7 +51,7 @@ internal sealed class TextEvidence(ProcessReading reading)
     {
         var gaps = new List<Gap>();
         var steps = PlanParser.Flatten(plan.Steps).ToList();
-        foreach (var t in Times(plan, steps).Distinct(StringComparer.OrdinalIgnoreCase)) if (!SaysTime(t)) gaps.Add(new Gap(Gap.Duration, t));
+        foreach (var t in Times(plan, steps).DistinctBy(t => t[0], StringComparer.OrdinalIgnoreCase)) if (!t.Any(SaysTime)) gaps.Add(new Gap(Gap.Duration, t[0]));
         foreach (var c in Conditions(steps)) if (!SaysAmount(c)) gaps.Add(new Gap(Gap.Amount, c.Value!));
         foreach (var s in steps)
         {
@@ -99,8 +99,21 @@ internal sealed class TextEvidence(ProcessReading reading)
 
     // ================================================================== a plan's facts
 
-    private static IEnumerable<string> Times(ComposerPlan plan, List<PlanStep> steps) =>
-        steps.SelectMany(s => new[] { s.Due, s.Wait, s.Escalation?.After }.Concat(s.Reminders.Select(r => PlanMoment.Of(r.At) is { Label: PlanMoment.Deadline } m ? m.Shift : r.At))).Append(plan.CaseDue).OfType<string>().Where(t => t.Length > 0);
+    /// <summary>The times a plan holds, each in the ways the text may say it: what is so long before or after a deadline that is a day of the case may be told by that day
+    /// («دو روز قبل از تاریخ جلسه یادآوری شود» of a step that is due a day before it).</summary>
+    private static IEnumerable<string[]> Times(ComposerPlan plan, List<PlanStep> steps)
+    {
+        foreach (var t in steps.SelectMany(s => new[] { s.Due, s.Wait }).Append(plan.CaseDue)) if (!string.IsNullOrEmpty(t)) yield return [t];
+        foreach (var s in steps)
+        {
+            var due = PlanMoment.Of(s.Due);
+            string[] Ways(string shift, PlanMoment at) => due is not null && at.OfDay(due) is { } day ? [shift, day.ToString()] : [shift];
+            if (s.Escalation?.After is { Length: > 0 } after) yield return PlanMoment.Of(after) is null ? Ways(after, new PlanMoment(PlanMoment.Deadline, after)) : [after];
+            foreach (var r in s.Reminders)
+                if (PlanMoment.Of(r.At) is not { Label: PlanMoment.Deadline } m) { if (r.At.Length > 0) yield return [r.At]; }
+                else if (m.Shift is { } shift) yield return Ways(shift, m);
+        }
+    }
 
     public static IEnumerable<PlanCondition> Conditions(IEnumerable<PlanStep> steps) =>
         steps.SelectMany(s => s.Branches.Select(b => b.When).Append(s.OnlyIf)).OfType<PlanCondition>().SelectMany(c => c.All.Concat(c.Any).Append(c));
