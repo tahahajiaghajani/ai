@@ -76,7 +76,7 @@ public sealed class SlaJob(ProcessEngine engine) : IJobHandler
 {
     public string Kind => "bpm.sla";
     public string Lane => Lanes.Engine;
-    public Task<JobOutcome> Handle(JobContext job, CancellationToken ct) => engine.SlaJob(job.Payload, ct);
+    public Task<JobOutcome> Handle(JobContext job, CancellationToken ct) => engine.SlaJob(job.Payload, ct, job.Id);
 }
 
 /// <summary>Timer start events of published processes.</summary>
