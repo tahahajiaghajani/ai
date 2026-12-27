@@ -46,7 +46,7 @@ internal static partial class TalkText
 
     /// <summary>What is only said to whoever listens.</summary>
     [GeneratedRegex(@"(?:\s{0,3}[،,]?\s{0,3})(?<![\p{L}\u200c])(?:دیگ(?:ه|ر)" + S + @")?(?:شلوغش" + S + @"نکن(?:ید|ین)?|سخت(?:ش)?" + S + @"نگیر(?:ید|ین)?|معطلش" + S + @"نکن(?:ید|ین)?|پیچیده[\s\u200c]?(?:اش|ش)?" + S + @"نکن(?:ید|ین)?|طولش" + S + @"ند(?:ه|ید|ین|هید)|خودت" + S + @"(?:می[\s\u200c]?دونی|درستش" + S + @"کن))" + End, RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Asides();
-    [GeneratedRegex(@"(?<=(?:^|[.؛\n])\s{0,3})(?:آهان|آها|اهان|راستی|اوه|عه|خب|اینم" + S + @"بگم|یادم" + S + @"رفت(?:" + S + @"بگ(?:م|ویم))?|" + S + @"|[،,]){2,8}(?=\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Forgot();
+    [GeneratedRegex(@"(?<=(?:^|[.؛\n])\s{0,3})(?:آهان|آها|اهان|راستی|اوه|عه|خب|اینم" + S + @"بگم|یادم" + S + @"رفت(?:" + S + @"بگ(?:م|ویم))?|(?>" + S + @")|[،,]){2,8}(?=\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Forgot();
 
     /// <summary>The text told in order; the same text where it is.</summary>
     /// <param name="notes">What is said of a refusal and is always so.</param>

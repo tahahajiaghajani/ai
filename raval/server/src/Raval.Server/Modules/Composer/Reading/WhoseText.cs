@@ -320,8 +320,8 @@ internal static partial class WhoseText
         return string.Join('\n', lines);
     }
 
-    [GeneratedRegex(@"^(?<b>\s*(?:[-–•▪●*]\s*)?)(?:انجام[\s\u200c]?دهنده|اقدام[\s\u200c]?کننده|مجری|متولی|مسئول\s+(?:انجام|اجرا|مرحله)|assignee)\s*[:：]\s*(?<r>\S.*)$", RegexOptions.IgnoreCase | RegexOptions.Multiline, ReadingTime.PatternMs)] private static partial Regex Hands();
-    [GeneratedRegex(@"^\s*(?:[-–•▪●*]\s*)?(?:عملیات|اقدام|کار|وظیفه|شرح\s+وظیفه|نوع\s+کار)\s*[:：]\s*(?<r>\S.*)$", RegexOptions.Multiline, ReadingTime.PatternMs)] private static partial Regex Does();
+    [GeneratedRegex(@"^(?<b>[^\S\n]*(?:[-–•▪●*]\s*)?)(?:انجام[\s\u200c]?دهنده|اقدام[\s\u200c]?کننده|مجری|متولی|مسئول\s+(?:انجام|اجرا|مرحله)|assignee)\s*[:：]\s*(?<r>\S.*)$", RegexOptions.IgnoreCase | RegexOptions.Multiline, ReadingTime.PatternMs)] private static partial Regex Hands();
+    [GeneratedRegex(@"^[^\S\n]*(?:[-–•▪●*]\s*)?(?:عملیات|اقدام|کار|وظیفه|شرح\s+وظیفه|نوع\s+کار)\s*[:：]\s*(?<r>\S.*)$", RegexOptions.Multiline, ReadingTime.PatternMs)] private static partial Regex Does();
     [GeneratedRegex(@"^\s*(?<m>(?:" + StageWord + @"[\s\u200c]*(?:ی[\s\u200c])?" + Nth + @"|\(?[0-9۰-۹]{1,2}\s*[.)\-–])\s*[:：\-–.)]?)\s*(?<t>.*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Opening();
 
     /// <summary>
