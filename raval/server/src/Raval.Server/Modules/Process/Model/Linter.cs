@@ -78,6 +78,8 @@ public static class Linter
 
         // ---------------------------------------------------------------- shape
         if (n.Type == NodeTypes.StartEvent && n.Incoming.Count > 0) Err("start_incoming", $"رویداد شروع «{name}» نباید ورودی داشته باشد.");
+        // a boundary event happens on its activity: a path that leads to it would pass it by as if it had happened
+        if (n.Type == NodeTypes.BoundaryEvent && n.Incoming.Count > 0) Err("boundary_incoming", $"رویداد مرزی «{name}» نباید ورودی داشته باشد؛ روی فعالیتی که به آن چسبیده رخ می‌دهد.");
         if (n.Type == NodeTypes.EndEvent && n.Outgoing.Count > 0) Err("end_outgoing", $"رویداد پایان «{name}» نباید خروجی داشته باشد.");
         if (n.Type != NodeTypes.EndEvent && n.Outgoing.Count == 0)
         {

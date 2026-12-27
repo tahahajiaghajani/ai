@@ -98,7 +98,8 @@ public static class BpmnWriter
         if (starts.Count == 0)
         {
             var start = new SimpleNode { Id = UniqueId("StartEvent", "start", used), Type = "start", Name = "شروع" };
-            var first = m.Nodes.FirstOrDefault(n => n.Type != "boundaryTimer" && m.Flows.All(f => f.To != n.Id)) ?? m.Nodes.FirstOrDefault();
+            // the first node nothing leads to, else the first at all — never an event on an activity, which nothing leads to
+            var first = m.Nodes.FirstOrDefault(n => n.Type != "boundaryTimer" && m.Flows.All(f => f.To != n.Id)) ?? m.Nodes.FirstOrDefault(n => n.Type != "boundaryTimer");
             m.Nodes.Insert(0, start);
             if (first is not null) m.Flows.Add(new SimpleFlow { From = start.Id, To = first.Id });
         }

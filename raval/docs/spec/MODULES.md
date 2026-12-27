@@ -266,7 +266,9 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   person's votes only the first counts (the minutes mark the others `counted: false`). A **simple designer** too:
   a linear approval chain (steps + approvers + conditions) that generates BPMN with auto layout.
   **Lint** before publish: dead ends, missing default flow, user task without assignment, service task without
-  error path, timer-less long waits, unknown forms/decisions, maker-checker conflicts.
+  error path, timer-less long waits, unknown forms/decisions, maker-checker conflicts, a flow into a boundary event
+  (`boundary_incoming`: the event happens on its activity, and a path into it would go on past the activity as if it
+  had; the designer draws none, and `BpmnWriter.Normalize` never leads a start it makes, nor any flow, into one).
 - **Engine:** BPMN 2.0 executable subset — start (none, timer, message), end (none, terminate, error, message),
   user/manual/service/script/send/receive/business-rule tasks, exclusive/parallel/inclusive/event-based
   gateways, intermediate catch/throw (timer, message, signal), boundary events (timer interrupting and
