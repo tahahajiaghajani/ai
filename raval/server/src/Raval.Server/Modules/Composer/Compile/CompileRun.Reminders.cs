@@ -13,6 +13,8 @@ internal sealed partial class CompileRun
     private const int MaxReminders = 6;
     /// <summary>«هر روز»: until the step is done — as many times as the engine lets one be said.</summary>
     private const int Again = 100;
+    /// <summary>The longest a message is counted by, in days: ten years, as the engine takes a deadline given in days.</summary>
+    private const int MostDays = 3650;
 
     /// <summary>When a message goes, as a level of the engine («goal» is the time the deadline is said to come near), and in words.</summary>
     private sealed record MessageTime(string On, IsoDuration? After, string Text);
@@ -29,7 +31,7 @@ internal sealed partial class CompileRun
                 ct.ThrowIfCancellationRequested();
                 var r = s.Plan.Reminders[i];
                 IsoDuration? every = null;
-                if (!string.IsNullOrWhiteSpace(r.Every) && (every = Duration(r.Every, $"فاصلهٔ یادآوری «{s.Name}»", s.Id)) is null) continue;
+                if (!string.IsNullOrWhiteSpace(r.Every) && (every = Length(r.Every, $"فاصلهٔ یادآوری «{s.Name}»", s)) is null) continue;
                 if (WhenOf(r, s, every) is not { } when) continue;
                 var again = every is { } e ? new JsonObject { ["repeat"] = e.ToString(), ["times"] = Again } : [];
                 var holder = !r.Manager && IsSystemActor(r.To);
@@ -62,6 +64,15 @@ internal sealed partial class CompileRun
             }
     }
 
+    /// <summary>How long before or after something a message goes; what is longer than <see cref="MostDays"/> is told as what is no length of time.</summary>
+    private IsoDuration? Length(string text, string what, StepInfo s)
+    {
+        var by = Duration(text, what, s.Id);
+        if (by is not { } length || length.Approximate.TotalDays <= MostDays) return by;
+        Error("bad_duration", $"{what} «{text}» درست نیست؛ از ده سال بیشتر است.", s.Id);
+        return null;
+    }
+
     private MessageTime? WhenOf(PlanReminder r, StepInfo s, IsoDuration? every)
     {
         var again = every is { } e ? $"هر {(CompileText.Duration(e, true) is var said && said.StartsWith("۱ ", StringComparison.Ordinal) && !said.Contains(" و ", StringComparison.Ordinal) ? said[2..] : said)}" : "";
@@ -73,7 +84,7 @@ internal sealed partial class CompileRun
                 if (every is null) Warning($"گفته نشده یادآوری «{s.Name}» کی فرستاده شود؛ گذاشته نشد.", s.Id);
                 return every is null ? null : new("start", every, again);
             }
-            return Duration(r.At, $"زمان یادآوری «{s.Name}»", s.Id) is { } after ? new("start", after, Then($"{CompileText.Duration(after, true)} پس از رسیدن کار")) : null;
+            return Length(r.At, $"زمان یادآوری «{s.Name}»", s) is { } after ? new("start", after, Then($"{CompileText.Duration(after, true)} پس از رسیدن کار")) : null;
         }
         if (ComposerText.Norm(m.Label) != PlanMoment.Deadline)
         {
@@ -86,7 +97,7 @@ internal sealed partial class CompileRun
             return null;
         }
         if (m.Shift is null) return new("deadline", null, Then("در پایان مهلت"));
-        if (Duration(m.Shift, $"زمان یادآوری «{s.Name}»", s.Id) is not { } by) return null;
+        if (Length(m.Shift, $"زمان یادآوری «{s.Name}»", s) is not { } by) return null;
         var words = $"{CompileText.Duration(by, true)} {(m.Before ? "پیش" : "پس")} از پایان مهلت";
         if (!m.Before) return new("pastDeadline", by, Then(words));
         if (s.Due is { } whole && by.Approximate >= whole.Approximate) Warning($"مهلت «{s.Name}» {CompileText.Duration(whole, true)} است؛ یادآوری {words} همان ابتدای کار فرستاده می‌شود.", s.Id);

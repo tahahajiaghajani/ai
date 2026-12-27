@@ -35,6 +35,35 @@ public class ReminderTests
         Assert.Equal(["۱ روز کاری پیش از پایان مهلت به انجام‌دهنده یادآوری می‌شود"], late);
     }
 
+    /// <summary>A length of time no calendar holds (a model's plan, a slip of the finger) is told as what is no length of time, wherever it stands; so is a reminder of more than ten years.</summary>
+    [Theory]
+    [InlineData("P99999999999D")]
+    [InlineData("P20000000D")]
+    [InlineData("P3000000Y")]
+    public async Task A_length_beyond_any_date_is_refused(string length)
+    {
+        PlanStep With(Action<PlanStep> set) { var s = Step("P5D"); set(s); return s; }
+        foreach (var (step, field) in new (PlanStep, string)[]
+                 {
+                     (With(s => s.Due = length), "شرح"), (With(s => s.Due = $"[تاریخ سفر] - {length}"), "تاریخ سفر"), (With(s => s.Escalation = new PlanEscalation { After = length, Action = "notify" }), "شرح"),
+                     (With(s => s.Reminders = [At($"[مهلت] - {length}")]), "شرح"), (With(s => s.Reminders = [At(length)]), "شرح"), (With(s => s.Reminders = [At("", every: length)]), "شرح"),
+                     (new PlanStep { Id = "s1", Name = "انتظار", Kind = StepKinds.Wait, Wait = length }, "شرح"), (new PlanStep { Id = "s1", Name = "انتظار", Kind = StepKinds.Wait, Wait = $"[تاریخ سفر] + {length}" }, "تاریخ سفر"),
+                 })
+        {
+            // (as a model writes it, and as a plan is edited)
+            Raval.Modules.Composer.Pipeline.PlanParser.When(step.Due ?? step.Wait);
+            var c = await Compile(Plan("خرید", [step], field == "شرح" ? Field("شرح") : Field(field, "date", true, "start")));
+            Assert.Contains(c.Issues, i => i is { Severity: ComposerIssue.Error, Code: "bad_duration" });
+        }
+    }
+
+    [Fact]
+    public async Task A_reminder_of_more_than_ten_years_is_refused()
+    {
+        Assert.Contains((await Compile(Plan("خرید", [Step("P5D", At("[مهلت] - P5000D"))], Field("شرح")))).Issues, i => i.Code == "bad_duration" && i.Message.Contains("از ده سال بیشتر"));
+        Assert.DoesNotContain((await Compile(Plan("خرید", [Step("P5000D", At("[مهلت] - P3650D"))], Field("شرح")))).Issues, i => i.Code == "bad_duration");
+    }
+
     [Fact]
     public async Task Before_the_deadline_somebody_else_is_told()
     {
