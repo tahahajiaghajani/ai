@@ -224,13 +224,32 @@ internal sealed partial class CompileRun
             return;
         }
         var (mapped, missing) = MapOnto(existing, form);
-        if (missing.Count == 0)
-        {
-            Reuse(form, existing, mapped);
-            return;
-        }
         var qid = "form:" + form.Ref;
         var reuse = "reuse:" + existing.Key;
+        // «گواهی پزشک» only for sick leave, of a form that asks it of everybody: a form in use is not changed for it
+        var only = mapped.Where(m => !string.IsNullOrWhiteSpace(m.Plan.When) && !OwnCondition(m.Field)).ToList();
+        if (only.Where(m => m.Field.Required).Select(m => m.Field.Label).ToList() is { Count: > 0 } always)
+        {
+            Info($"فرم «{existing.Title}» {CompileText.Quoted(always)} را از همه لازم دارد و شرح آن را فقط در یک حالت می‌خواهد؛ فرم تازه‌ای از روی آن ساخته می‌شود.", form.Ref);
+            form.CopyOf = existing;
+            return;
+        }
+        if (missing.Count == 0)
+        {
+            if (only.Count > 0 && Ask(new ComposerQuestion
+                {
+                    Id = qid, Kind = "form", About = form.Ref, Required = false,
+                    Text = $"فرم «{existing.Title}» {CompileText.Quoted(only.Select(m => m.Field.Label))} را از همه می‌پرسد و شرح آن را فقط در یک حالت می‌خواهد. همان فرم به کار رود یا فرم تازه‌ای از روی آن با این شرط ساخته شود؟",
+                    Options =
+                    [
+                        new QuestionOption(reuse, $"همان «{existing.Title}»", "فرم موجود دست نمی‌خورد؛ این اطلاعات همیشه پرسیده می‌شود و اختیاری است. اکنون چنین است."),
+                        new QuestionOption("new", "فرم تازه با این شرط", $"فیلدهای «{existing.Title}» کپی می‌شوند و این اطلاعات فقط در همان حالت پرسیده می‌شود."),
+                    ],
+                    Answer = Answer(qid, [reuse, "new"]),
+                }) == "new") form.CopyOf = existing;
+            else Reuse(form, existing, mapped);
+            return;
+        }
         var labels = missing.Select(m => PersianText.Clean(m.Label)).ToList();
         // what a condition compares, or whose manager a step is for, cannot be left out: the process would not run without it
         var needed = labels.Where(l => Decides(l)).ToList();
@@ -292,11 +311,13 @@ internal sealed partial class CompileRun
         {
             var names = new[] { pf.Existing, pf.Label }.Select(PersianText.Clean).Where(n => n.Length > 0).Distinct().ToList();
             if (names.Count == 0) continue; // a field without a name is reported when the form is built
-            var hit = free.FirstOrDefault(cf => names.Any(n => ComposerText.Norm(n) == ComposerText.Norm(cf.Label) || string.Equals(n, cf.Key, StringComparison.Ordinal)));
+            // («مبلغ» in dollars is not the form's «مبلغ» in rials)
+            var fits = free.Where(cf => cf.Type != "currency" || !FormAi.InOtherMoney(names[^1], pf.Help)).ToList();
+            var hit = fits.FirstOrDefault(cf => names.Any(n => ComposerText.Norm(n) == ComposerText.Norm(cf.Label) || string.Equals(n, cf.Key, StringComparison.Ordinal)));
             if (hit is null)
             {
                 var family = Family(EffectiveType(names[^1], pf.Type));
-                hit = free.Where(cf => Family(cf.Type) == family)
+                hit = fits.Where(cf => Family(cf.Type) == family)
                     .Select(cf => (cf, score: names.Max(n => ComposerText.Similarity(n, cf.Label))))
                     .Where(x => x.score >= 0.75)
                     .OrderByDescending(x => x.score)
@@ -313,6 +334,12 @@ internal sealed partial class CompileRun
         return (mapped, missing);
     }
 
+    /// <summary>The form says itself when the field is shown or required.</summary>
+    private static bool OwnCondition(CatalogField f) => f.Conditional || f.Definition["visibleIf"] is not null || f.Definition["requiredIf"] is not null;
+
+    /// <summary>It is shown to nobody else than those it is asked of: required of them, it is missed by nobody else.</summary>
+    private static bool HidesItself(CatalogField f) => f.Definition["visibleIf"] is not null || f.Conditional && f.Definition["requiredIf"] is null;
+
     private void Reuse(FormInfo form, CatalogForm existing, List<(PlanField Plan, CatalogField Field)> mapped)
     {
         form.Existing = existing;
@@ -323,9 +350,11 @@ internal sealed partial class CompileRun
             var pf = mapped.FirstOrDefault(m => m.Field == cf).Plan;
             var f = new FieldInfo
             {
-                Form = form, Plan = pf, Key = cf.Key, Label = cf.Label, Type = cf.Type, Required = cf.Required || pf?.Required == true,
+                Form = form, Plan = pf, Key = cf.Key, Label = cf.Label, Type = cf.Type,
+                // (what is asked only in one case is required of nobody else: this form cannot tell them apart, unless it does so itself)
+                Required = cf.Required || pf?.Required == true && (string.IsNullOrWhiteSpace(pf.When) || HidesItself(cf)),
                 Sensitive = cf.Sensitive, Options = OptionsOf(cf.Definition["options"]), ReusedFromForm = existing.Title, ReusedFromKey = cf.Key,
-                Conditional = cf.Conditional || cf.Definition["visibleIf"] is not null || cf.Definition["requiredIf"] is not null,
+                Conditional = OwnCondition(cf),
             };
             Alias(f, cf.Label, pf?.Label, pf?.Existing);
             form.Fields.Add(f);
@@ -344,6 +373,8 @@ internal sealed partial class CompileRun
             {
                 var pf = mapped.FirstOrDefault(m => m.Field == cf).Plan;
                 if (pf is not null) rest.RemoveAll(x => x.Field == pf);
+                // (what the plan has of that name and is not it stands in its place)
+                else if (rest.Any(x => ComposerText.Norm(x.Field.Label) == ComposerText.Norm(cf.Label))) continue;
                 if (Portable(cf.Definition, cf.Type) is not { } def)
                 {
                     Warning($"«{cf.Label}» از فرم «{source.Title}» ({TypeLabel(cf.Type)}) کپی نشد: بیرون از فرم خودش معنا ندارد.", form.Ref);
@@ -398,7 +429,7 @@ internal sealed partial class CompileRun
             type = needed;
         }
         // (a formula is made of this form's own information)
-        if (string.IsNullOrWhiteSpace(pf.Formula) && Canonical(label, pf.Existing, EffectiveType(label, type)) is { } known && Portable(known.Definition, known.Type) is { } def)
+        if (string.IsNullOrWhiteSpace(pf.Formula) && Canonical(label, pf.Existing, EffectiveType(label, type), FormAi.InOtherMoney(label, help)) is { } known && Portable(known.Definition, known.Type) is { } def)
         {
             // as sensitive as any form that has it, or as its name says («کد ملی»): a copy never loosens the mark
             if (known.Sensitive || FormAi.Suggest(label).Sensitive)
@@ -436,7 +467,7 @@ internal sealed partial class CompileRun
             var options = (c.Options ?? []).Select(PersianText.Clean).Where(o => o.Length > 0).Distinct().ToList();
             var hint = PersianText.Clean(c.Help);
             JsonObject def;
-            if (string.IsNullOrWhiteSpace(c.Formula) && catalog.Fields.FirstOrDefault(k => ComposerText.Norm(k.Label) == ComposerText.Norm(name) && k.Type is not "lookup") is { } known && Portable(known.Definition, known.Type) is { } own)
+            if (string.IsNullOrWhiteSpace(c.Formula) && catalog.Fields.FirstOrDefault(k => ComposerText.Norm(k.Label) == ComposerText.Norm(name) && k.Type is not "lookup" && (k.Type != "currency" || !FormAi.InOtherMoney(name, hint))) is { } known && Portable(known.Definition, known.Type) is { } own)
             {
                 if (known.Sensitive || FormAi.Suggest(name).Sensitive) { own["sensitive"] = true; own["mask"] ??= "last4"; }
                 var key = known.Key;
@@ -558,13 +589,15 @@ internal sealed partial class CompileRun
     /// first; then a near match of the same kind of value — the label written a little differently, or, for values as
     /// specific as a national code, the known label within it («کد ملی متقاضی»). A near match is used once.
     /// </summary>
-    private KnownField? Canonical(string label, string? existingLabel, string type)
+    /// <param name="otherMoney">It is an amount in another money: never a field of money, which is in rials.</param>
+    private KnownField? Canonical(string label, string? existingLabel, string type, bool otherMoney)
     {
         var names = new[] { existingLabel, label }.Select(PersianText.Clean).Where(n => n.Length > 0).Distinct().ToList();
+        var fields = otherMoney ? catalog.Fields.Where(k => k.Type != "currency").ToList() : catalog.Fields;
         foreach (var n in names)
         {
             var norm = ComposerText.Norm(n);
-            if (catalog.Fields.FirstOrDefault(k => ComposerText.Norm(k.Label) == norm || ComposerText.Norm(k.NormalizedLabel) == norm) is { } exact) return exact;
+            if (fields.FirstOrDefault(k => ComposerText.Norm(k.Label) == norm || ComposerText.Norm(k.NormalizedLabel) == norm) is { } exact) return exact;
         }
         var family = Family(type);
         double Score(string n, string known)
@@ -575,7 +608,7 @@ internal sealed partial class CompileRun
             if (known.Contains(' ') && ComposerText.Norm(known) is var head && head.Contains(' ') && ComposerText.Norm(n).StartsWith(head + " ", StringComparison.Ordinal)) return Math.Max(sim, 0.6);
             return SpecificFamilies.Contains(family) && (ComposerText.ContainsWords(n, known) || ComposerText.ContainsWords(known, n)) ? Math.Max(sim, 0.5) : 0;
         }
-        var best = catalog.Fields
+        var best = fields
             .Where(k => !_nearUsed.Contains(k) && Family(k.Type) == family)
             .Select(k => (k, score: names.Max(n => Score(n, k.Label))))
             .Where(x => x.score > 0)

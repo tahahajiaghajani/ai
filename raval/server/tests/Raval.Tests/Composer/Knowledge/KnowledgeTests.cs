@@ -491,24 +491,86 @@ public class KnowledgeTests(BankTestApp app) : IClassFixture<BankTestApp>
         Assert.Null(S(head.Rule, "unitKind"));
     }
 
-    /// <summary>«مدیر بخش»، «رئیس اداره» in a bank with no job of that name: the head of the unit whoever starts works in — and it is told.</summary>
+    /// <summary>«مدیر بخش»، «سرپرست قسمت» in a bank with no job of that name: the head of the unit whoever starts works in — and it is told, with the units that have no head.</summary>
     [Theory]
-    [InlineData("مدیر بخش", null)]
-    [InlineData("سرپرست قسمت", null)]
-    [InlineData("مدیر اداره", "اداره")]
-    public async Task A_head_no_job_is_named_after_is_that_of_the_requesters_own_unit(string said, string? kind)
+    [InlineData("مدیر بخش")]
+    [InlineData("سرپرست قسمت")]
+    [InlineData("رئیس واحد")]
+    public async Task A_head_no_job_is_named_after_is_that_of_the_requesters_own_unit(string said)
     {
         var (_, who) = await app.BankDesigner();
         var r = await Resolve(who, new PlanActor { Text = said, Kind = ActorKinds.Role, Name = said });
         Assert.True(r.Resolved);
         Assert.Equal("unitManager", S(r.Rule, "rule"));
         Assert.Equal("initiator", S(r.Rule, "unitFrom"));
-        Assert.Equal(kind, S(r.Rule, "unitKind"));
+        Assert.Null(S(r.Rule, "unitKind"));
         Assert.Contains(r.Issues, i => i.Severity == ComposerIssue.Info && i.Message.Contains($"«{said}» تعریف نشده است"));
+        // eight of the bank's units with people in them have no head: four of them by name (the finance office has one)
+        var told = Assert.Single(r.Issues, i => i.Severity == ComposerIssue.Warning);
+        Assert.StartsWith("برای «اداره اعتبارات»، ", told.Message);
+        Assert.Contains("» و ۴ واحد دیگر مدیری در نمودار سازمانی تعریف نشده است؛", told.Message);
+        Assert.DoesNotContain("اداره مالی", told.Message);
         // (of a kind of unit this bank has none of: asked, as any other name)
         var unknown = await Resolve(who, new PlanActor { Text = "مدیر کارخانه", Kind = ActorKinds.Role, Name = "مدیر کارخانه" });
         Assert.False(unknown.Resolved);
         Assert.NotNull(unknown.Question);
+    }
+
+    /// <summary>
+    /// «رئیس اداره» in a bank whose branches are in no «اداره»: the head of the requester's office is nobody for them, so whom it means is asked, with that head and the head of
+    /// whatever unit they work in among the answers; the units left without anybody are named.
+    /// </summary>
+    [Theory]
+    [InlineData("رئیس اداره", "اداره", "شعبه ونک", "اداره مالی")]
+    [InlineData("مدیر اداره", "اداره", "شعبه بازار", "اداره حقوقی")]
+    [InlineData("سرپرست شعبه", "branch", "اداره حقوقی", "شعبه ونک")]
+    public async Task A_head_of_a_kind_of_unit_some_work_in_none_of_is_asked(string said, string kind, string without, string with)
+    {
+        var (_, who) = await app.BankDesigner();
+        var actor = new PlanActor { Text = said, Kind = ActorKinds.Role, Name = said };
+        var r = await Resolve(who, actor);
+        Assert.False(r.Resolved);
+        Assert.True(r.Question!.Required);
+        Assert.Contains($"«{said}» پیدا نشد", r.Question.Text);
+        if (kind == "اداره") Assert.Contains($"«{without}»", r.Question.Text);
+        Assert.DoesNotContain($"«{with}»", r.Question.Text);
+        Assert.Equal(["unitManager", "unitManager:" + kind], r.Question.Options.Select(o => o.Value).TakeLast(2));
+
+        // their own unit's, whatever it is; or that kind's all the same, and who is left out is told
+        var own = await Resolve(who, actor, "unitManager");
+        Assert.Equal("""{"rule":"unitManager","unitFrom":"initiator"}""", own.Rule!.ToJsonString());
+        var ofKind = await Resolve(who, actor, "unitManager:" + kind);
+        Assert.Equal(("unitManager", "initiator", kind), (S(ofKind.Rule, "rule"), S(ofKind.Rule, "unitFrom"), S(ofKind.Rule, "unitKind")));
+        Assert.Contains(ofKind.Issues, i => i.Severity == ComposerIssue.Warning && i.Message.Contains("در هیچ «") && i.Message.Contains("در این مرحله می‌ماند"));
+
+        // whoever may not see the directory is asked too, and learns no unit's name
+        var (_, outsider) = await app.BankDesigner(directory: false);
+        var asked = await Resolve(outsider, actor);
+        Assert.False(asked.Resolved);
+        Assert.DoesNotContain("شعبه ونک", asked.Question!.Text + string.Join(' ', asked.Question.Options.Select(o => o.Detail)));
+        Assert.DoesNotContain((await Resolve(outsider, actor, "unitManager:" + kind)).Issues, i => i.Severity == ComposerIssue.Warning);
+    }
+
+    /// <summary>Where everybody works under an «اداره» with a head, «رئیس اداره» is taken for it, and only that is told.</summary>
+    [Fact]
+    public async Task A_head_of_a_kind_of_unit_everybody_works_in_is_taken()
+    {
+        var (_, who) = await app.BankDesigner();
+        var snapshot = await Snapshot(who);
+        var db = app.Services.GetRequiredService<Raval.Core.Data.Db>();
+        await using var c = await db.Source.OpenConnectionAsync();
+        await using var tx = await c.BeginTransactionAsync();
+        await c.ExecuteAsync("update iam.org_units set kind = 'اداره' where parent_id is null; update iam.org_units set manager_id = @head where kind = 'اداره' and manager_id is null", new { head = B.People["حسین موسوی"] }, tx);
+        async Task<ActorResolution> Found() => await db.Within(tx, () => app.Knowledge((_, d) => d.Resolve(who, new PlanActor { Text = "رئیس اداره", Kind = ActorKinds.Role, Name = "رئیس اداره" }, new ResolveContext { StepId = "s1", Catalog = snapshot })));
+        var all = await Found();
+        // (one office loses its head: it is named, and nothing is asked)
+        await c.ExecuteAsync("update iam.org_units set manager_id = null where id = @id", new { id = B.Units["اداره حقوقی"] }, tx);
+        var one = await Found();
+        await tx.RollbackAsync();
+        Assert.Equal("اداره", S(all.Rule, "unitKind"));
+        Assert.Equal(ComposerIssue.Info, Assert.Single(all.Issues).Severity);
+        Assert.Equal("اداره", S(one.Rule, "unitKind"));
+        Assert.Equal("برای «اداره حقوقی» مدیری در نمودار سازمانی تعریف نشده است؛ درخواست کارکنان آن در این مرحله می‌ماند.", Assert.Single(one.Issues, i => i.Severity == ComposerIssue.Warning).Message);
     }
 
     [Fact]
