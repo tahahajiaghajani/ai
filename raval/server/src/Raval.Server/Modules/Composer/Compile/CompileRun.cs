@@ -62,6 +62,7 @@ internal sealed partial class CompileRun(UserContext who, ComposerPlan plan, Cat
         await ResolveEscalations();
         Timeouts();
         await Reminders();
+        NotTheirOwn();
         CompileConditions();
         ComputeStates();
         var model = BuildModel(name);

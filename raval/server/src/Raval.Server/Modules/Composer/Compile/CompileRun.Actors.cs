@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Raval.Core.Persian;
 using Raval.Modules.Bpm.Calendar;
+using Raval.Modules.Composer.Catalog;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Composer.Pipeline;
 
@@ -94,14 +95,14 @@ internal sealed partial class CompileRun
             var answered = await Find(Alone(actor), questionStep, s, answer);
             if (answered is { Resolved: true, Unanswered: null })
             {
-                foreach (var issue in answered.Issues) Add(issue with { Ref = issue.Ref ?? s.Id });
+                Tell(answered.Issues, s);
                 return answered;
             }
             note = answered.Unanswered is { } unknown ? unknown + " " : "";
         }
         var all = new List<(PlanActor Said, ActorResolution Found)>();
         foreach (var one in Alternatives(actor, s)) all.Add((one, await Find(one, questionStep, s)));
-        foreach (var issue in all.SelectMany(x => x.Found.Issues)) Add(issue with { Ref = issue.Ref ?? s.Id });
+        Tell(all.SelectMany(x => x.Found.Issues), s);
         string Called((PlanActor Said, ActorResolution Found) x) => x.Found is { Resolved: true, Display.Length: > 0 } ? x.Found.Display! : PersianText.Clean(x.Said.Text);
         var names = string.Join(" یا ", all.Select(Called));
         var found = all.Where(x => x.Found.Resolved).ToList();
@@ -120,6 +121,14 @@ internal sealed partial class CompileRun
         if (found.Count == 0) return new ActorResolution { Display = names, Question = new ComposerQuestion { Id = "actor:" + questionStep, Required = true } };
         Warning($"«{s.Name}» فعلاً به «{Called(found[0])}» سپرده شد؛ شرح {string.Join(" و ", all.Where(x => x != found[0]).Select(x => $"«{Called(x)}»"))} را هم گفته است.", s.Id);
         return new ActorResolution { Rule = found[0].Found.Rule, Display = Called(found[0]) };
+    }
+
+    /// <summary>What the directory says beside whom it found, about the step unless it says otherwise. Units without a head (<see cref="ComposerDirectory.NoHead"/>) stop whoever a head's step
+    /// is asked for, not a notice, which finds somebody else; and they are told once, however many steps are their heads'.</summary>
+    private void Tell(IEnumerable<ComposerIssue> issues, StepInfo s)
+    {
+        foreach (var issue in issues)
+            if (issue.Code != ComposerDirectory.NoHead || s.Person && !_issues.Any(i => i.Code == issue.Code && i.Message == issue.Message)) Add(issue with { Ref = issue.Ref ?? s.Id });
     }
 
     /// <summary>Asks the directory about one of several, telling nothing of it yet.</summary>
@@ -157,7 +166,7 @@ internal sealed partial class CompileRun
             "initiatorManager" => "initiatorManager",
             "previousAssigneeManager" => "previousManager",
             "managerChain" => "managerChain:" + of.Rule!["levels"],
-            "unitManager" => Text("unitId") is { } unit ? "unitManager:" + unit : "unitManager",
+            "unitManager" => (Text("unitId") ?? Text("unitKind")) is { } unit ? "unitManager:" + unit : "unitManager",
             "sameAs" => _all.FirstOrDefault(x => x.NodeId == Text("nodeId")) is { } step ? "step:" + step.Id : null,
             _ when of.Rule?["principals"] is JsonArray { Count: 1 } one && one[0] is JsonObject p && p["type"]?.GetValue<string>() is { } type => (type == "org_unit" ? "unit" : type) + ":" + p["id"],
             _ => null,
@@ -319,8 +328,24 @@ internal sealed partial class CompileRun
             Ask(q);
             if (said is not null) _askedFor.TryAdd(said, q.Id);
         }
-        foreach (var issue in resolution.Issues) Add(issue with { Ref = issue.Ref ?? s.Id });
+        Tell(resolution.Issues, s);
         return resolution;
+    }
+
+    /// <summary>
+    /// «مدیر بخش درخواست را بررسی می‌کند» where whoever asks is that head: the work is the head's above them (the engine's <c>skipSubject</c>), as the four-eyes rule makes it of an
+    /// approval. Not where they are to hear of its being late: the engine tells those a step is about nothing of it.
+    /// </summary>
+    private void NotTheirOwn()
+    {
+        foreach (var s in _all.Where(x => x.Person && x.Kind != StepKinds.Approval && Rule(x.Assignment) == "unitManager" && x.Assignment!["unitFrom"]?.GetValue<string>() == "initiator"))
+        {
+            var told = (s.Escalations ?? []).Select(e => e?["to"]).OfType<JsonObject>().ToList();
+            if (told.Any(to => Rule(to) == "initiator")) continue;
+            // (a reminder to whoever has the step finds them by the same rule)
+            foreach (var same in told.Where(to => JsonNode.DeepEquals(to, s.Assignment)).ToList()) same["skipSubject"] = true;
+            s.Assignment!["skipSubject"] = true;
+        }
     }
 
     // ------------------------------------------------------------------------------------------ notifications
@@ -405,7 +430,7 @@ internal sealed partial class CompileRun
     {
         var r = await Find(one, questionStep, s);
         if (!r.Resolved && !asked) return await Resolve(one, questionStep, s);
-        foreach (var issue in r.Issues) Add(issue with { Ref = issue.Ref ?? s.Id });
+        Tell(r.Issues, s);
         if (!r.Resolved) Warning($"«{PersianText.Clean(one.Text)}» برای «{s.Name}» پیدا نشد و خبری به او نمی‌رسد.", s.Id);
         return r;
     }

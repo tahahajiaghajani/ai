@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Raval.Modules.Composer;
 using Raval.Modules.Composer.Model;
 using Raval.Modules.Forms.Model;
 using Raval.Modules.Forms.Validation;
@@ -121,6 +122,66 @@ public class AskedOnlyTests
         var c = await Compile(Plan("خرید", [Task("a", "بررسی", Person("احمدی"))], Leave(), new PlanField { Label = "نتیجه", Type = "select", Required = true, Step = "a", Options = ["مناسب", "نامناسب"] }, Only("دلیل", "text", "[نتیجه] = نامناسب")));
         Assert.Contains(c.Issues, i => i.Severity == ComposerIssue.Warning && i.Message.Contains("«نتیجه» هنوز وارد نشده است"));
         Assert.Empty(Refused(c, ("نوع مرخصی", Choice(c, "نوع مرخصی", "استعلاجی")), ("نتیجه", Choice(c, "نتیجه", "نامناسب"))));
+    }
+
+    /// <summary>The organisation's leave form, with a doctor's note as this definition has it.</summary>
+    private static CatalogForm LeaveForm(bool required = false, JsonObject? note = null) => CatalogForm("leave-request", "درخواست مرخصی", "form",
+        CatalogField("leaveType", "نوع مرخصی", "select", true, new JsonObject { ["options"] = new JsonArray(new JsonObject { ["value"] = "o1", ["label"] = "استحقاقی" }, new JsonObject { ["value"] = "o2", ["label"] = "استعلاجی" }) }),
+        CatalogField("cert", "گواهی پزشک", "file", required, note));
+
+    private static ComposerPlan OnThatForm()
+    {
+        var plan = Plan("مرخصی", [Approval("a", "تأیید", Person("احمدی"))], Leave("استحقاقی", "استعلاجی"), Only("گواهی پزشک", "file", "[نوع مرخصی] = استعلاجی"));
+        plan.Forms[0].Existing = "leave-request";
+        return plan;
+    }
+
+    /// <summary>A form of the organisation reused as it is cannot take the condition: the field is not required of everybody, the person is told, and may have a form that asks it so.</summary>
+    [Fact]
+    public async Task On_a_reused_form_a_field_of_one_case_is_not_required_of_everybody()
+    {
+        var c = await Compile(OnThatForm(), Catalog(forms: [LeaveForm()]));
+        Clean(c);
+        Assert.Equal("existing", Assert.Single(c.Forms).Status);
+        Assert.Equal("editable", States(c, Model(c), "StartEvent_1")["گواهی پزشک"]);
+        Assert.Equal("required", States(c, Model(c), "StartEvent_1")["نوع مرخصی"]);
+        Assert.Contains(c.Issues, i => i.Severity == ComposerIssue.Warning && i.Message.Contains("«گواهی پزشک» همیشه پرسیده می‌شود و اختیاری است") && i.Message.Contains("«نوع مرخصی» استعلاجی باشد"));
+        var asked = Assert.Single(c.Questions);
+        Assert.Equal(("form:case", false), (asked.Id, asked.Required));
+
+        // a new form like it asks it only then
+        var copy = await Compile(OnThatForm(), Catalog(forms: [LeaveForm()]), answers: [Answer("form:case", "new")]);
+        Clean(copy);
+        Assert.Equal("new", Assert.Single(copy.Forms).Status);
+        Assert.DoesNotContain(copy.Issues, i => i.Message.Contains("همیشه پرسیده می‌شود"));
+        Assert.Empty(Refused(copy, ("نوع مرخصی", Choice(copy, "نوع مرخصی", "استحقاقی"))));
+        Assert.Equal(["گواهی پزشک"], Refused(copy, ("نوع مرخصی", Choice(copy, "نوع مرخصی", "استعلاجی"))));
+    }
+
+    /// <summary>A form that refuses everybody without it is not for a request that asks it in one case only: a new one is made like it.</summary>
+    [Fact]
+    public async Task A_form_that_requires_it_of_everybody_is_copied()
+    {
+        var c = await Compile(OnThatForm(), Catalog(forms: [LeaveForm(required: true)]));
+        Clean(c);
+        Assert.Equal("new", Assert.Single(c.Forms).Status);
+        Assert.Contains(c.Issues, i => i.Severity == ComposerIssue.Info && i.Message.Contains("«گواهی پزشک» را از همه لازم دارد"));
+        Assert.Empty(Refused(c, ("نوع مرخصی", Choice(c, "نوع مرخصی", "استحقاقی"))));
+        Assert.Equal(["گواهی پزشک"], Refused(c, ("نوع مرخصی", Choice(c, "نوع مرخصی", "استعلاجی"))));
+    }
+
+    /// <summary>A form with a condition of its own keeps to it: shown only then, the field is required then; required only then by the form itself, it is of nobody else.</summary>
+    [Theory]
+    [InlineData("visibleIf", "required")]
+    [InlineData("requiredIf", "editable")]
+    public async Task A_form_with_a_condition_of_its_own_keeps_to_it(string rule, string state)
+    {
+        var c = await Compile(OnThatForm(), Catalog(forms: [LeaveForm(note: new JsonObject { [rule] = "leaveType == \"o2\"" })]));
+        Clean(c);
+        Assert.Equal("existing", Assert.Single(c.Forms).Status);
+        Assert.Empty(c.Questions);
+        Assert.Equal(state, States(c, Model(c), "StartEvent_1")["گواهی پزشک"]);
+        Assert.Contains(c.Issues, i => i.Severity == ComposerIssue.Info && i.Message.Contains("«گواهی پزشک»") && i.Message.Contains("شرط خودش را دارد"));
     }
 
     /// <summary>A condition of the process over it does not take it for granted: a case that never asked it has none.</summary>

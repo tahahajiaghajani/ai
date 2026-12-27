@@ -98,6 +98,37 @@ public class MadeProcessTests(BankTestApp app, ITestOutputHelper output) : IClas
         Assert.Equal(["دیگری", "کارمند نمونه", "دیگری", "سارا کریمی"], await Run(500_000_000, refusals: 1));
     }
 
+    /// <summary>«رئیس اداره» where the branches are in no «اداره»: who is meant is asked, and a request of a branch gets an answer from whoever is chosen — one of the jobs, or the head of
+    /// the branch itself.</summary>
+    [DbTheory]
+    [InlineData("کارمند درخواست مساعده را با مبلغ و علت ثبت می‌کند. مدیر اداره تأیید می‌کند. اداره مالی مبلغ را واریز می‌کند.", null)]
+    [InlineData("درخواست مأموریت: کارمند مقصد، نوع مأموریت (داخلی، خارجی) و تاریخ رفت را ثبت می‌کند. اگر مأموریت خارجی بود شماره پاسپورت را هم وارد می‌کند. رئیس اداره تأیید می‌کند. مدیر منابع انسانی حکم را صادر می‌کند.", "unitManager")]
+    public async Task A_head_of_an_office_is_asked_where_whoever_starts_has_none_above_them(string description, string? answer)
+    {
+        var starter = await Staff();
+        var asked = new List<ComposerQuestion>();
+        var p = await MadeProcess.Of(app, description, q => { asked.Add(q); return answer ?? q.Options.FirstOrDefault()?.Value; });
+        Assert.Contains("«شعبه ونک»", Assert.Single(asked).Text);
+        var id = await p.Start(starter);
+        var done = await p.Play(id);
+        Assert.Equal("completed", await p.Status(id));
+        if (answer is not null) Assert.Equal(await app.Db.Scalar<Guid>("select manager_id from iam.org_units where id = @id", new { id = app.Bank.Units["شعبه ونک"] }), done[0].By);
+    }
+
+    /// <summary>«مدیر بخش درخواست را بررسی می‌کند» of a request of that head: the head above reviews it, as an approval goes to them by the four-eyes rule.</summary>
+    [DbFact]
+    public async Task The_head_of_the_unit_does_not_review_their_own_request()
+    {
+        var starter = await Staff();
+        var p = await MadeProcess.Of(app, "کارمند درخواست خرید را با شرح کالا ثبت می‌کند. مدیر بخش درخواست را بررسی می‌کند و نظر خود را می‌نویسد. مسئول تدارکات خرید را انجام می‌دهد.");
+        async Task<Guid> Head(string unit) => await app.Db.Scalar<Guid>("select manager_id from iam.org_units where id = @id", new { id = app.Bank.Units[unit] });
+        var head = app.Bank.People["حسین موسوی"];
+        Assert.Equal(await Head("ستاد مرکزی"), Assert.Single(await p.Open(await p.Start(head))).AssigneeId);
+        Assert.Equal(head, Assert.Single(await p.Open(await p.Start(app.Bank.People["رضا محمدی"]))).AssigneeId);
+        // (whoever works in a branch: its own head)
+        Assert.Equal(await Head("شعبه ونک"), Assert.Single(await p.Open(await p.Start(starter))).AssigneeId);
+    }
+
     /// <summary>«مبلغ کل = تعداد × قیمت واحد»، «مجموع امتیاز»: nobody enters them, the form works them out where the last of their parts is entered, and the
     /// conditions of the process read them.</summary>
     [DbFact]
@@ -419,5 +450,49 @@ public class MadeProcessTests(BankTestApp app, ITestOutputHelper output) : IClas
         }
         output.WriteLine($"{grammar} {seed}: {count} processes, {cases} cases, {people} steps whose people were looked up, {wrong.Count} wrong");
         Assert.True(wrong.Count == 0, string.Join("\n\n", wrong.Take(12)));
+    }
+}
+
+/// <summary>Processes made in a bank whose units mostly have no head (<see cref="MadeProcessTests"/> gives each of them one), and whose forms are changed.</summary>
+public class MadeInTheBankAsItIsTests(BankTestApp app) : IClassFixture<BankTestApp>
+{
+    /// <summary>«اگر مرخصی استعلاجی بود گواهی پزشک را هم پیوست می‌کند» on the organisation's own form, which asks everybody and requires nobody: an annual leave needs no doctor's note.</summary>
+    [DbFact]
+    public async Task A_reused_form_does_not_ask_a_sick_note_of_an_annual_leave()
+    {
+        var admin = await app.AdminCtx();
+        await app.WithScope(async sp =>
+        {
+            var forms = sp.GetRequiredService<FormStore>();
+            var form = await forms.Require(app.Bank.Forms["leave-request"]);
+            var schema = (JsonObject)form.DraftSchema.DeepClone();
+            ((JsonArray)schema["components"]!).Add(new JsonObject { ["key"] = "cert", ["label"] = "گواهی پزشک", ["type"] = "file" });
+            await forms.Update(admin, form.Id, new FormUpdate(null, null, null, null, null, schema, null));
+            await forms.Publish(admin, form.Id, "گواهی");
+            return 0;
+        });
+        var p = await MadeProcess.Of(app, "کارمند درخواست مرخصی را با نوع مرخصی، از تاریخ و تا تاریخ ثبت می‌کند. اگر مرخصی استعلاجی بود گواهی پزشک را هم پیوست می‌کند. مدیر مستقیم تأیید می‌کند.");
+        Assert.Contains(p.Made.Issues, i => i.Severity == ComposerIssue.Warning && i.Message.Contains("«گواهی پزشک»"));
+        MadeProcess.Entry annual = f => f.Label == "نوع مرخصی" ? (true, (JsonNode?)f.Options!.First(o => o.Label == "استحقاقی").Value) : f.Label == "گواهی پزشک" ? (true, null) : (false, null);
+        var id = await p.Start(app.Bank.People["رضا محمدی"], annual);
+        await p.Play(id, told: annual);
+        Assert.Equal("completed", await p.Status(id));
+    }
+
+    [DbFact]
+    public async Task A_head_of_the_requesters_unit_that_is_nobody_is_told_in_the_draft()
+    {
+        var p = await MadeProcess.Of(app, "کارمند درخواست خرید را با شرح کالا ثبت می‌کند. مدیر بخش تأیید می‌کند. مسئول تدارکات خرید را انجام می‌دهد. مدیر بخش رسید را بررسی می‌کند.");
+        // (once, though two steps are the head's)
+        var told = Assert.Single(p.Made.Issues, i => i.Severity == ComposerIssue.Warning && i.Message.Contains("مدیری"));
+        Assert.Contains("«اداره اعتبارات»", told.Message);
+        Assert.Contains("واحد دیگر", told.Message);
+        // a request of somebody of such a unit does stop, and one of a unit with a head does not
+        var stopped = await p.Start(app.Bank.People["علی محمدی"]);
+        await Assert.ThrowsAnyAsync<Exception>(() => p.Play(stopped));
+        Assert.Empty(await p.Open(stopped));
+        var id = await p.Start(app.Bank.People["رضا محمدی"]);
+        await p.Play(id);
+        Assert.Equal("completed", await p.Status(id));
     }
 }

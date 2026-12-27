@@ -48,6 +48,24 @@ public class ToldOnceTests
         Assert.Contains(Ahmadi.ToString(), Who("ثبت در پرونده"));
     }
 
+    /// <summary>The units without a head are told at the first step that is a head's, not at each of them — and not for a notice, which finds somebody else.</summary>
+    [Fact]
+    public async Task Units_without_a_head_are_told_once()
+    {
+        PlanActor Head(string said) => new() { Text = said, Kind = ActorKinds.UnitManager, Name = said };
+        ActorResolution Found() => new()
+        {
+            Rule = new JsonObject { ["rule"] = "unitManager", ["unitFrom"] = "initiator" }, Display = "مدیر واحد آغازکننده",
+            Issues = [new ComposerIssue(ComposerIssue.Warning, "برای «شعبه ونک» مدیری تعریف نشده است.", null, Raval.Modules.Composer.Catalog.ComposerDirectory.NoHead)],
+        };
+        var directory = Directory();
+        (directory.Fixed["مدیر واحد"], directory.Fixed["مدیر بخش"]) = (Found(), Found());
+        var told = new PlanStep { Id = "n", Name = "اطلاع", Kind = StepKinds.Notify, Notice = new PlanNotice { To = Head("مدیر واحد") } };
+        async Task<List<string?>> At(params PlanStep[] steps) => [.. (await Compile(Plan("خرید", steps, Field("شرح", "textarea", true, "start")), directory: directory)).Issues.Where(i => i.Message.Contains("مدیری تعریف نشده")).Select(i => i.Ref)];
+        Assert.Equal(["b"], await At(told, Task("b", "بررسی", Head("مدیر واحد")), Approval("c", "تأیید", Head("مدیر بخش"))));
+        Assert.Empty(await At(Task("a", "بررسی", Person("احمدی")), told));
+    }
+
     [Fact]
     public async Task Two_names_are_two_questions()
     {

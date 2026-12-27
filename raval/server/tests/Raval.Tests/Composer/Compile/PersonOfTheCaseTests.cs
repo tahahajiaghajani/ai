@@ -182,4 +182,39 @@ public class PersonOfTheCaseTests
         var own = await Compile(Plan("خرید", [Task("s1", "بررسی", new PlanActor { Text = "مدیر واحد", Kind = ActorKinds.UnitManager })], Score, Field("واحد", "orgUnit", true, "start")));
         Assert.NotEqual("variable", Model(own).Nodes["Activity_s1"].Config["assignment"]?["unitFrom"]?.GetValue<string>());
     }
+
+    private static PlanActor Head => new() { Text = "مدیر واحد", Kind = ActorKinds.UnitManager, Name = "مدیر واحد" };
+    private static FakeDirectory Heads(string? kind = null)
+    {
+        var rule = new JsonObject { ["rule"] = "unitManager", ["unitFrom"] = "initiator" };
+        if (kind is not null) rule["unitKind"] = kind;
+        return Directory().Name("مدیر واحد", rule, "مدیر واحد آغازکننده");
+    }
+
+    /// <summary>«مدیر واحد درخواست را بررسی می‌کند» of the head's own request: the engine gives it to the head above. An approval it gives to another by itself (the four-eyes rule).</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("اداره")]
+    public async Task The_work_of_the_requesters_head_is_not_their_own_to_do(string? kind)
+    {
+        var c = await Compile(Plan("خرید", [Task("s1", "بررسی درخواست", Head), Approval("s2", "تأیید مدیر واحد", Head), Told("n", Head)], Score), directory: Heads(kind));
+        Clean(c);
+        JsonObject Rule(string step) => Model(c).Nodes["Activity_" + step].Config["assignment"]!.AsObject();
+        Assert.True(Rule("s1")["skipSubject"]!.GetValue<bool>());
+        Assert.Equal(kind, Rule("s1")["unitKind"]?.GetValue<string>());
+        Assert.False(Rule("s2").ContainsKey("skipSubject"));
+        // (a notice to them is still a notice to whoever did that step)
+        Assert.Contains(c.Issues, i => i.Ref == "n" && i.Message.Contains("به انجام‌دهندهٔ «تأیید مدیر واحد» فرستاده می‌شود"));
+    }
+
+    /// <summary>«اگر دیر شد به درخواست‌دهنده خبر داده شود»: the engine tells those a step is about nothing of it, so the step is not about them.</summary>
+    [Fact]
+    public async Task Whoever_asked_still_hears_that_the_work_of_their_head_is_late()
+    {
+        PlanStep Late(PlanActor to) => new() { Id = "s1", Name = "بررسی درخواست", Kind = StepKinds.Task, Actor = Head, Due = "P2D", Escalation = new PlanEscalation { After = "", Action = "notify", To = to } };
+        var told = await Compile(Plan("خرید", [Late(Initiator())], Score), directory: Heads());
+        Assert.Null(Model(told).Nodes["Activity_s1"].Config["assignment"]!["skipSubject"]);
+        var other = await Compile(Plan("خرید", [Late(Person("احمدی"))], Score), directory: Heads());
+        Assert.True(Model(other).Nodes["Activity_s1"].Config["assignment"]!["skipSubject"]!.GetValue<bool>());
+    }
 }

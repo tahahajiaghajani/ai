@@ -214,6 +214,7 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
     {
         var (suggested, sensitive, defaultOptions) = Suggest(label);
         if (suggested is not null && type is "text" or "number") type = suggested;
+        if (type == "currency" && InOtherMoney(label, help)) type = "number";
         if (type is "select" or "radio" or "multiselect" or "checkboxes" && options.Count == 0) options = defaultOptions ?? ["گزینهٔ ۱", "گزینهٔ ۲"];
         if (type is "text" && defaultOptions is not null) { type = "radio"; options = defaultOptions; }
         var k = key is { } kk && FormLinter.KeyRe().IsMatch(kk) && !ExprRunner.Reserved.Contains(kk) ? kk : KeyFrom(label);
@@ -252,6 +253,22 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
         OtherCards = Opening("پرسنلی", "کارت ملی", "ورود", "تردد", "مهمان", "پارکینگ", "عضویت", "شناسایی", "گارانتی", "سوخت", "خودرو"),
         // about one, not one: a day, a count, a reason, a kind
         About = Whole("تاریخ", "تعداد", "علت", "دلیل", "زمان", "ساعت", "وضعیت", "نوع", "نام بانک", "بانک");
+
+    private static readonly string[] OtherMoney = Whole("ارزی", "دلار", "دلاری", "یورو", "یورویی", "درهم", "یوان", "پوند", "لیر", "روبل", "ین", "فرانک"), Rials = Whole("ریال", "ریالی", "تومان", "تومانی");
+
+    /// <summary>
+    /// «مبلغ ارزی»، «قیمت به دلار»، and «مبلغ حواله» whose help says «به یورو»: an amount in the money of another country. A field of money is in rials, beside its box and in words, so
+    /// such an amount is a number that says of what. («معادل ریالی مبلغ ارزی» is in rials.)
+    /// </summary>
+    public static bool InOtherMoney(string label, string? help)
+    {
+        static string Plain(string? text) => " " + new string([.. PersianText.Normalize(text ?? "").Select(ch => char.IsLetterOrDigit(ch) ? ch : ' ')]).Trim() + " ";
+        var s = Plain(label);
+        if (OtherMoney.Any(s.Contains)) return !Rials.Any(s.Contains);
+        // (of a longer help only what it begins with: «به نرخ روز دلار حساب می‌شود» is said of rials)
+        var h = Plain(help);
+        return OtherMoney.Any(m => h.StartsWith(m, StringComparison.Ordinal) || h.StartsWith(" به" + m, StringComparison.Ordinal));
+    }
 
     private static bool SaysCard(string s) => BankCard.Any(s.Contains) || CardNumber.Any(s.Contains) && !OtherCards.Any(s.Contains);
 
@@ -299,6 +316,8 @@ public sealed partial class FormAi(IAiGateway ai, Db db, AccessService access, A
         if (Has("ساعت")) return (First("میزان", "مجموع", "مدت", "جمع") ? "number" : "time", null);
         if (Has("نرخ ارز") || First("ارزش", "اجاره", "شهریه", "سرمایه", "خسارت", "سپرده", "صرفه‌جویی", "کرایه", "پاداش", "جریمه", "ودیعه", "کارمزد", "حق بیمه", "حق‌الزحمه", "دستمزد", "مساعده", "بدهی", "مانده", "بودجه", "اعتبار باقی‌مانده", "میانگین فروش", "موجودی حساب", "موجودی خزانه", "موجودی صندوق"))
             return ("currency", null);
+        // («نرخ تبدیل ارز»: how many of one money for one of another, no percentage)
+        if (Has("نرخ تبدیل", "نرخ برابری", "نرخ تسعیر")) return ("number", null);
         if (Has("مبلغ", "ریال", "تومان", "قیمت", "درآمد", "اقساط", "قسط", "هزینه", "بها") || Word("حقوق")) return ("currency", null);
         if (Has("درصد", "نرخ")) return ("percent", null);
         if (Has("تعداد", "سن", "مدت", "تعداد ماه")) return ("number", null);

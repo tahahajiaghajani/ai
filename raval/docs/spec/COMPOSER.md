@@ -407,6 +407,7 @@ in another.
   - `When` («[نوع مرخصی] = استعلاجی»، «[مبلغ] > ۵۰ میلیون تومان»; several values with «یا», several comparisons with «و») becomes the field's `visibleIf`: it is shown, and
     required if it is, only then. It compares as the conditions of §3.5 do, over what the same form holds and is known when the field is entered; one that is not (no such field,
     no such choice, entered later) is a warning that says so, and the field is always shown and may be left empty. A field may be compared with another («[مبلغ نهایی] > [مبلغ]»).
+    A form that is reused cannot take it (below).
   - `Formula` («[تعداد] * [قیمت واحد]», labels in brackets with `+ - * /`; from one date to another «[تاریخ پایان] - [تاریخ شروع] + 1» counts days,
     from one time of the day to another «[ساعت پایان] - [ساعت شروع]» hours, over midnight too)
     becomes the field's `calc`, read-only wherever it is shown: nobody enters it, it is known where the last of its parts is entered (§3.2) and
@@ -420,7 +421,10 @@ in another.
     form's formulas name all of a column together, «[اقلام › مبلغ ردیف]», which is their sum (`sumOf`). A required table has a row at least, its columns of money are added up
     under it (not the price of one), and it is as sensitive as any of its columns. No condition compares a table: its total is a number of the form.
   - A model that writes the forms anew keeps the settings the text says (`PlanParser.KeepSettings`), over the labels it used, and the text's tables: what it wrote as a line is a
-    table again, one it left out is put back, and the columns it asked for one by one beside it go.
+    table again, one it left out is put back, and the columns it asked for one by one beside it go. A `When` of its own hides the field from everybody else, so it stands only where
+    the text said none and a sentence that names the field says that case («اگر …»، «برای …» with the same choice or amount); otherwise the text's own is taken, or none, with a note.
+  - A field of money is in rials, beside its box and in words. An amount in another money («مبلغ ارزی»، «قیمت به دلار»، a help that says «به یورو») is a number that says of what, also
+    where a model calls it `currency`, and is never taken for the organisation's «مبلغ» in rials: neither its known field nor that of a form to reuse.
 - **Lookups.** A `lookup` field is made only when the plan names a list (`Lookup`) that matches exactly one published
   list in the snapshot. Otherwise the field is a `select` with the plan's options, and the preview gets an info note.
 - **Required.** `required: true` at the form level only for fields the initiator enters at the start. Fields entered
@@ -430,6 +434,9 @@ in another.
   plan fields are missing from it, a required question `form:<ref>` offers:
   - `reuse:<key>`: use it without them, and those fields' steps lose them;
   - `new`: a new form, which copies the existing form's fields and adds the missing ones.
+
+  A field asked only in one case (`When`) that the form asks of everybody is optional there, with a warning, and the same question, not required, offers a new form with that condition; where
+  the form requires it of everybody, the new form is made. A form with a condition of its own for the field keeps to it, and that is told.
 - **Lint.** Every new form's schema passes `FormLinter.Lint` without errors. Lint warnings become warnings.
 
 ### 3.2 Field states per step
@@ -453,7 +460,7 @@ and, when it cannot decide, a question `actor:<stepId>`.
 | group | `{rule: "candidates", principals: [{type: "group", id, name}]}` (`pick` roundRobin/leastLoaded → that rule over the group) |
 | role «رئیس شعبه» | the role's holders sit in **several units** → `{rule: "initiatorRole", roleId, roleName}` (the nearest holder above the initiator); `Unit` names a kind → `{rule: "roleInUnit", unitFrom: "initiator", unitKind, roleId}`; `Unit` names a unit → `{rule: "roleInUnit", unitFrom: "fixed", unitId, unitName, roleId}`; holders in **one unit** only → `{rule: "candidates", principals: [{type: "role", id, unitId}]}`; no holder → the initiatorRole rule and a warning «کسی این سمت را ندارد» |
 | unit «واحد حقوقی» | `{rule: "candidates", principals: [{type: "org_unit", id, name}]}` |
-| unitManager | named unit → `{rule: "unitManager", unitFrom: "fixed", unitId, unitName}`; a kind → `{rule: "unitManager", unitFrom: "initiator", unitKind}`; else the initiator's unit |
+| unitManager | named unit → `{rule: "unitManager", unitFrom: "fixed", unitId, unitName}`; a kind → `{rule: "unitManager", unitFrom: "initiator", unitKind}`; else the initiator's unit. Of the last two, units with people whose head is nobody are named in a warning (below) |
 | initiatorManager with `Of` («مدیر مستقیم کارمند» of a case about somebody else) | `{rule: "personManager", variable: <field key>, skipSubject: true, subjectVariable: <field key>}`: the manager of whoever was chosen in the case, never that person |
 | role or unitManager with `Of` («رئیس همان شعبه») | as a unit that is the label of a unit field (below) |
 | initiator / initiatorManager / managerChain(levels 1–5) / previousManager | `initiator` / `initiatorManager` / `managerChain` + levels / `previousAssigneeManager` |
@@ -485,14 +492,22 @@ people on as the installer configures it, and reads fewer whole), the nearest tw
 the organisation has: no lookup is a pattern that every person must be read for — a word of two letters (the «به» of «به‌روزی») gives the
 trigram index nothing to look up, and is a part of many names.
 
-An answer `user:<id>`, `group:<id>`, `role:<id>`, `unit:<id>` or `initiator` (and the like) to `actor:<stepId>` wins.
+An answer `user:<id>`, `group:<id>`, `role:<id>`, `unit:<id>`, `unitManager[:<unit id or kind>]` or `initiator` (and the like) to `actor:<stepId>` wins.
 Its id is checked to exist and to be visible.
 
 A name the directory does not settle is asked about **once**: «واحد آموزش» of three steps is one question (`actor:<the first of them>`), and its answer is for
 every step that names the same («همان …»، somebody's manager and what depends on the step are not such names).
 
-«مدیر بخش»، «رئیس اداره»، «سرپرست واحد» where no job of the organisation is called so is whoever heads the requester's own unit (of that kind, where the word names one), and a note
-says that it was taken so.
+«مدیر بخش»، «سرپرست واحد» where no job of the organisation is called so is whoever heads the requester's own unit, and a note says that it was taken so. «رئیس اداره»، whose word names a kind
+of unit, is the head of the nearest unit of that kind only where everybody works in one; where some do not (a branch is in no «اداره») it is asked, with the head of their own unit and the
+head of that kind among the options, and says who is left out. Without the directory it is always asked.
+
+The head of the requester's own unit may be nobody: the units with people in them that have no head (or none of that kind at or above them) are named in one warning (`no_head`), a few by name
+and the rest by their number, at the first step that is theirs — their people's requests stop there. The units are gone through once for each such head of a compile (its own unit's, or a kind's), however many steps name it, and only for whoever may
+browse the directory.
+
+A task (not an approval, which the four-eyes rule already gives to somebody else) of the head of the requester's own unit gets `skipSubject: true`: when whoever asks is that head, it is the
+head's above them. The engine then takes the step to be about whoever asks and tells them nothing of its being late, so where the text says they are told, it is left out.
 
 `Display` is Persian, for example «سمت رئیس شعبه (نزدیک‌ترین واحد بالای متقاضی)», «گروه کارشناسان حقوقی»,
 «احمد احمدی (کارشناس اعتبارات)».
@@ -535,6 +550,7 @@ Deadlines, reminders and escalation:
 - escalation → the engine's escalations (see `sla.tsx` and the SLA job): `notify` and `reassign` with whom (nobody named: the manager of whoever is late). `end` and `continue` are the diagram's: a
   boundary timer «پایان مهلت» on the step, to an end «مهلت گذشت» or on past the step. It comes when the deadline does, also one that is as many days as were entered. An approval that goes on so is a yes
   («تأیید شده تلقی شود»): where a condition of the plan asks how it came out, the timer passes a script task first that writes what a given approval leaves in `tasks`;
+- a length of time of more than a million days (`IsoDuration.MaxDays`) is no duration but a slip (`bad_duration`), and so is a reminder's of more than ten years;
 - `Reminders` → what the engine has for each (`CompileRun.Reminders`): so long before the deadline to whoever has the step is its own warning (`warnBefore`); anything else to them, once or again and
   again until it is done (a hundred times at most), is `reminders`; to somebody else, an escalation level that only tells (where it names nobody, the manager of whoever has the step: a level without `to` and
   with `queueManager`, so that of a step nobody has taken yet it is the manager its people share, and the requester's only where they share none, as `Late` says). One that would come before the step is

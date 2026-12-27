@@ -277,6 +277,32 @@ public class ReadingPipelineTests(ComposerTestApp app) : IClassFixture<ComposerT
         Assert.Equal("P3D", Assert.Single(Plan.Steps).Due);
     }
 
+    /// <summary>A case a model writes for a field («when»: asked only then) hides it from everybody else: it stands where a sentence of the text says it beside the field, and is left out and
+    /// told where none does — here the rules read nothing of the text, so that all of it is the model's.</summary>
+    [DbFact]
+    public async Task A_case_a_model_writes_for_a_field_is_held_to_the_text()
+    {
+        Start();
+        app.Rules = false;
+        app.Ai.Responder = (r, c) => Answers.IsStructure(r) ? """{"name":"درخواست مرخصی","steps":[{"id":"s1","name":"تأیید مدیر مستقیم","kind":"approval","actor":{"text":"مدیر مستقیم","kind":"initiatorManager"}}]}"""
+            : Answers.IsForms(r) ? """
+              {"forms":[{"ref":"case","title":"فرم مرخصی","role":"case","sections":[{"fields":[
+                {"label":"نوع مرخصی","type":"select","required":true,"step":"start","options":["استحقاقی","استعلاجی"]},
+                {"label":"شماره حساب","type":"text","required":true,"step":"start","when":"[نوع مرخصی] = استحقاقی"},
+                {"label":"گواهی پزشک","type":"file","required":true,"step":"start","when":"[نوع مرخصی] = استعلاجی"}]}]}]}
+              """ : Answers.Default(r, c);
+        var d = await app.Designer();
+        var id = await d.Client.Compose(d.Workspace, "کارمند نوع مرخصی (استحقاقی، استعلاجی) و شماره حساب را وارد می‌کند. اگر مرخصی استعلاجی بود گواهی پزشک را هم پیوست می‌کند. مدیر مستقیم تأیید می‌کند.");
+        await app.Drive(id);
+        Assert.Equal(("ready", "done"), await app.Row(id));
+        var fields = Plan.Forms.SelectMany(f => f.Sections).SelectMany(x => x.Fields).ToDictionary(f => f.Label);
+        Assert.Equal((null, true), (fields["شماره حساب"].When, fields["شماره حساب"].Required));
+        Assert.Equal("[نوع مرخصی] = استعلاجی", fields["گواهی پزشک"].When);
+        var notes = (await d.Client.Read(id)).Notes();
+        Assert.Contains(notes, n => n.Contains("شرط پرسیدن «شماره حساب»", StringComparison.Ordinal));
+        Assert.DoesNotContain(notes, n => n.Contains("شرط پرسیدن «گواهی پزشک»", StringComparison.Ordinal));
+    }
+
     [DbFact]
     public async Task What_the_person_did_not_say_is_taken_out_of_a_models_plan()
     {

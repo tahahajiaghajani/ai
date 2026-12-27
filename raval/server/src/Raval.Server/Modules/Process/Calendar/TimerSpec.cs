@@ -13,6 +13,9 @@ public readonly partial record struct IsoDuration(int Years, int Months, int Wee
     /// <summary>Calendar approximation (months = 30 days) for comparisons and percentages.</summary>
     public TimeSpan Approximate => TimeSpan.FromDays(Years * 365 + Months * 30 + Weeks * 7 + Days) + TimeSpan.FromHours(Hours) + TimeSpan.FromMinutes(Minutes) + TimeSpan.FromSeconds(Seconds);
 
+    /// <summary>The longest, in days: more than two thousand years is a slip of the finger, and not much further no date is left to count to.</summary>
+    public const int MaxDays = 1_000_000;
+
     public static bool TryParse(string? text, out IsoDuration d)
     {
         d = default;
@@ -20,9 +23,10 @@ public readonly partial record struct IsoDuration(int Years, int Months, int Wee
         var s = PersianText.ToLatinDigits(text.Trim()).ToUpperInvariant();
         var m = Pattern().Match(s);
         if (!m.Success || s == "P" || s.EndsWith('T')) return false;
-        int I(string g) => m.Groups[g].Success ? int.Parse(m.Groups[g].Value, CultureInfo.InvariantCulture) : 0;
-        var sec = m.Groups["s"].Success ? double.Parse(m.Groups["s"].Value.Replace(',', '.'), CultureInfo.InvariantCulture) : 0;
-        d = new IsoDuration(I("y"), I("mo"), I("w"), I("d"), I("h"), I("mi"), sec);
+        double N(string g) => m.Groups[g].Success ? double.Parse(m.Groups[g].Value.Replace(',', '.'), CultureInfo.InvariantCulture) : 0;
+        // (as Approximate counts, before anything is cut to a whole number: «P99999999999D» is no duration)
+        if (N("y") * 365 + N("mo") * 30 + N("w") * 7 + N("d") + N("h") / 24 + N("mi") / 1440 + N("s") / 86400 is not <= MaxDays) return false;
+        d = new IsoDuration((int)N("y"), (int)N("mo"), (int)N("w"), (int)N("d"), (int)N("h"), (int)N("mi"), N("s"));
         return !d.IsZero || s.Contains('0');
     }
 
