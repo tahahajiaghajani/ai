@@ -136,8 +136,12 @@ internal static partial class PlainText
         var now = LeftOver().Replace(UpToDate().Replace(Compound().Replace(Too().Replace(Joined().Replace(sb.ToString(), "${m}\u200c"), "${w}ش هم"), "${a}\u200c${b}"), "به\u200cروز"), "مانده");
         now = TakesUp().Replace(now, m => "بردار" + (m.Groups["e"].Success ? m.Groups["e"].Value : m.Groups["s"].Value == "ه" ? "د" : "ند"));
         now = IsTheirs().Replace(Otherwise().Replace(now, "وگرنه"), "او است");
+        now = Behind().Replace(now, " ${o} ${r} ");
         return TheirUnit().Replace(now, m => $"{m.Groups["h"].Value} {(m.Groups["u"].Success ? m.Groups["u"].Value : m.Groups["s"].Value[..^1] + "ه")} خودش");
     }
+
+    /// <summary>«نتیجه را (وارد، ناوارد) مشخص می‌کند»: what its brackets say belongs to the name before «را».</summary>
+    [GeneratedRegex(@"(?<=[\p{L}\u200c])[ \t]{1,3}(?<r>را|رو)[ \t]{1,3}(?<o>\([^()\n]{2,200}\))[ \t]{1,3}(?=(?:مشخص|تعیین|انتخاب|ثبت|وارد|اعلام|درج|تکمیل|ذکر|می[ \u200c]?نویس|بنویس|می[ \u200c]?کن))")] private static partial Regex Behind();
 
     /// <summary>«مدیر واحدش»، «رئیس اداره‌اش»، «مدیر بخششان»: the head of their own unit, as «مدیر واحد خودش».</summary>
     [GeneratedRegex(@"(?<![\p{L}\u200c])(?<h>مدیر|رئیس|رییس|سرپرست|معاون|مسئول|مسوول)[ \u00A0]+(?:(?<u>واحد|بخش|اداره|شعبه|دایره|قسمت|دفتر)(?:[\s\u200c]?(?:اش|شان|شون)|ش)|(?<s>ادارش|شعبش))(?![\p{L}\u200c])")] private static partial Regex TheirUnit();

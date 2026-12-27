@@ -224,7 +224,8 @@ The names of the directory are made ready once for the whole reading (`Directory
      several kinds of mark or under somebody's name are read as they stand. A list on one line begins after its title («فرایند پرداخت خسارت: ۱- …») and **ends with the last stage's own sentence**: what is
      said after it is said of the whole, never of that stage. Semicolons part it as commas do. What is said of somebody after the list is of the stage that is theirs: what whoever asks enters is entered
      with the request («… ← پرداخت (اداره مالی). کارمند مبلغ و علت را وارد می‌کند.»), «مدیر مستقیم ظرف دو روز تأیید می‌کند» is how long that approval may take; what comes «در پایان» stays last.
-     Three stages or more told one after another without a verb («کارمند درخواست را ثبت می‌کند؛ تأیید مدیر مستقیم؛ استعلام قیمت؛ خرید.») are a list too. Where a text
+     Three stages or more told one after another without a verb («کارمند درخواست را ثبت می‌کند؛ تأیید مدیر مستقیم؛ استعلام قیمت؛ خرید.») are a list too, and so is a sentence that only says what
+     the whole consists of («فرایند خرید شامل ثبت درخواست توسط کارمند، تأیید مدیر مستقیم و … است»). One thing alone in brackets after a work is what is written there («پرداخت: اداره مالی (شماره سند)»). Where a text
      gives only the hands a case goes through («کارمند → مدیر مستقیم → کارگزینی»), whoever heads others approves, the rest see to it, and a note says that this was assumed.
      So with the hands told in one breath («متصدی باجه شروع می‌کند، بعد کارشناس اعتبارات و بعد رئیس شعبه»).
    - `PlainText`: letters written the same way; a title over the text becomes the process's name; what a writer takes back («نه ببخشید»), asks
@@ -291,7 +292,11 @@ The names of the directory are made ready once for the whole reading (`Directory
      or ends the case is a doubt. «هر مرحله» and «همهٔ مراحل» say it of every step with a deadline, «هر کدام» of those whose deadlines were told right before, a name («فقط در مورد اداره حقوقی») of theirs.
      «یک روز بعد از پایان مهلت» and «اگر دو روز دیگر هم تأیید نکرد» count from the end of the deadline; «واحد مربوط»، «کارشناس مربوطه» is whoever has the step, unless the case names such a unit.
    - «مدیرش»، «مدیر مستقیم او»، «مافوقش» told of a step that is late are the manager of **whoever has the step**; «مدیر مستقیم» with nothing beside it stays the requester's, as everywhere.
-   - The first thing whoever starts does («قرارداد را ثبت می‌کند»، «شکایت می‌کند»، «کالا را سفارش می‌دهد») is the start itself, and what it is done on is asked on its form.
+   - The first thing whoever starts does («قرارداد را ثبت می‌کند»، «شکایت می‌کند»، «کالا را سفارش می‌دهد») is the start itself, and what it is done on is asked on its form. So is what they enter in the
+     sentence right after it («کارمند درخواست را ثبت می‌کند. کارمند مبلغ را وارد می‌کند.»).
+   - **One more approval in some cases, told last of all** («… ۳- پرداخت توسط اداره مالی. اگر مبلغ بیشتر از ۵۰ میلیون تومان بود مدیر امور شعب هم تأیید می‌کند»), stands with the approvals before it and not after the
+     money has gone (`OneMore`); a note says so. What says when itself («بعد از پرداخت»، «سپس») stays where it is told.
+   - An exemption («خرید زیر ۱۰۰ میلیون تومان نیاز به تأیید مدیر مالی ندارد») frees the approval it names, told before it or after.
    - «معاون شعب» looks after the branches and «معاون شعبه» after one: a letter apart and somebody else. A title's first word alone («دبیر») is the one the text named in full before.
    - People among what is entered are people («نام همکار جایگزین را مشخص می‌کند» picks one, who then does what is said of «همکار جایگزین»). «تیک بزند که انجام شد» is a yes/no of that work, «امتیاز
      از ۱۰۰» a mark of 0 to 100, «شیفت (صبح، عصر، شب)» a choice, «فایلش را بارگذاری می‌کند» the file of what was just drawn up.
@@ -447,7 +452,8 @@ in another.
   - A field of money is in rials, beside its box and in words. An amount in another money («مبلغ ارزی»، «قیمت به دلار»، a help that says «به یورو») is a number that says of what, also
     where a model calls it `currency`, and is never taken for the organisation's «مبلغ» in rials: neither its known field nor that of a form to reuse.
 - **Lookups.** A `lookup` field is made only when the plan names a list (`Lookup`) that matches exactly one published
-  list in the snapshot. Otherwise the field is a `select` with the plan's options, and the preview gets an info note.
+  list in the snapshot. Otherwise the field is a `select` with the plan's options, and the preview gets an info note. A field the text gives the choices of, or goes by («وام ضروری … وام مسکن …»), is never
+  taken from the organisation's fields of type `lookup`: a condition knows of such a field only whether it was filled in.
 - **Required.** `required: true` at the form level only for fields the initiator enters at the start. Fields entered
   later are required through that step's field state `required`.
 - **Reusing an existing form.** A form whose `Existing` names a published form the person may browse is reused
@@ -867,6 +873,10 @@ should look at step by step. Silent losses found on the way were worse than what
 («گواهی و تعهدنامه را ثبت می‌کند» left none), and a limit in euros held against an amount in rials.
 
 The examples of the kinds in §2.1 were then tried as they stand there: three of the first sixteen were read wrong, one of them without a word, and are cases of `rules.txt` now.
+
+**Two reviews of the code** wrote 107 more, short and ordinary most of them, that the rules read wrong or in part: what is said after a list, kinds told one to a line, a deadline told steps later, a start told
+last, an exemption after a ladder. Three were right before the rules were changed for them. Of sixteen everyday descriptions typed after that, seven were wrong or in doubt at first (one thing alone in brackets, a
+wait said after its verb, an exemption told before everything). All of them are cases now, and `MadeProcessTests` plays the ones that decide who gets the work.
 
 So the number to expect of a new text has stayed at about two thirds to three quarters of its steps for the rules alone; what the rounds change is what happens with the rest: it is
 doubted, asked or told, and less of it is sure and wrong.

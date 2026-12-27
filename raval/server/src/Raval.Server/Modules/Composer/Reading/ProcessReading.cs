@@ -390,7 +390,11 @@ internal sealed partial class ProcessReading
         for (var i = 2; i < Passages.Count; i++)
         {
             if (Passages[i] is not { Act: Act.Approve, When: { } only, Otherwise: false, Asides.Count: 0, Who.Count: > 0, Clauses: [{ Part: 0, HasVerb: true } said, ..] } more || !said.At.Any(k => W(k) is "هم" or "نیز")
-                || Text.Starts(Math.Min(said.At[0], only.At[0]), Lexicon.Leads) > 0 || Refused(only) || Approved(only)) continue;
+                || Refused(only) || Approved(only)) continue;
+            // («بعد از آن اگر تعداد روز بیشتر از ۳۰ بود …»)
+            var opens = Math.Min(said.At[0], only.At[0]);
+            while (opens > 0 && Text.SentenceOf(opens - 1) == Text.SentenceOf(opens)) opens--;
+            if (Text.Starts(opens, Lexicon.Leads) > 0) continue;
             var given = Passages.FindLastIndex(i - 1, q => q.Act == Act.Approve && !q.Conditional);
             if (given < 0 || given == i - 1) continue;
             var done = Passages.GetRange(given + 1, i - given - 1);
@@ -1355,6 +1359,11 @@ internal sealed partial class ProcessReading
             var files = p.Labels.Where(l => Of(l) is ["فایل", _, ..]).Select(l => Of(l)[1..]).ToList();
             if (files.Count > 0) p.Labels.RemoveAll(l => l.Options.Count == 0 && !l.YesNo && Of(l) is var w && files.Any(f => f.SequenceEqual(w) || w is ["متن" or "پیشنویس" or "نسخه", ..] && f.SequenceEqual(w[1..]) || w is ["پیش", "نویس", ..] && f.SequenceEqual(w[2..])));
         }
+        // «کارشناس خرید سه استعلام قیمت می‌گیرد و پیوست می‌کند»، «برآورد هزینه را بارگذاری می‌کند»: papers, and no amount of money
+        foreach (var p in Passages)
+            for (var k = 0; k < p.Labels.Count; k++)
+                if (p.Labels[k] is { Paper: false, Options.Count: 0, YesNo: false, Formula: null, List: null, Columns: null, From: >= 0 } l && LabelTypes.Of(l.Label) == "currency" && ComposerText.Words(l.Label) is [not ("مبلغ" or "قیمت" or "هزینه"), ..]
+                    && p.Clauses.FindIndex(c => c.At.Contains(l.From)) is >= 0 and var its && p.Clauses.Skip(its).Take(2).Any(c => c.HasVerb && VerbNoun(c) is "پیوست" or "ضمیمه" or "بارگذاری" && (c.At.Contains(l.From) || !c.At.Any(i => W(i) is "را" or "رو")))) p.Labels[k] = l with { Paper = true };
         // «تأیید: مدیر خرید»: whoever does it is no information they enter
         foreach (var p in Passages.Where(p => p.Person)) p.Labels.RemoveAll(l => l is { Options.Count: 0, YesNo: false, Person: false, Paper: false, List: null, Columns: null } && p.Who.Any(w => l.From >= w.From && l.To <= w.To));
         // «حسابداری سند را ثبت می‌کند و شماره سند را وارد می‌کند»: the paper is what the work is on, its number is what is entered
@@ -3339,7 +3348,8 @@ internal sealed partial class ProcessReading
             {
                 var said = Words(clause.At);
                 // «هر کدام باید ظرف سه روز پاسخ بدهند» right after the ways of a decision: of those, whichever the case takes, and of whoever did the same before; not of whoever took the case down
-                if (!said.Any(w => w is "مرحله" or "مراحل" or "گام" or "گامها" or "کار") && WaysBefore(before, clause) is { Count: > 1 } ways)
+                // («هر کس دو روز وقت دارد»: whoever does anything)
+                if (!said.Any(w => w is "مرحله" or "مراحل" or "گام" or "گامها" or "کار" or "کس" or "هرکس") && WaysBefore(before, clause) is { Count: > 1 } ways)
                 {
                     var alike = before.Where(p => !ways.Contains(p) && ways.Any(w => w.Act == p.Act && (p.Act == Act.Approve || SameVerb(p, w)))).ToList();
                     foreach (var p in ways.Concat(alike)) p.Due ??= d.Iso;

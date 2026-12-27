@@ -1021,7 +1021,8 @@ internal sealed class ActorReader
         if (j >= at.Count || T(at[j]).Opens) return false;
         for (var opens = j + 1; opens < at.Count && opens <= j + 5; opens++)
             // («امین | اموال فهرست وسایل (…) را …»: the list begins with its own word)
-            if (T(at[opens]).Opens) return (ListHead(W(at[j])) || !Enumerable.Range(j + 1, opens - j - 1).Any(i => ListHead(W(at[i])))) && LabelReader.Tabled(_text, at, j, opens);
+            // («متصدی اعتبارات | مشخصات (نام مشتری، مبلغ) را …»: so do the particulars of something, which are no table)
+            if (T(at[opens]).Opens) return (ListHead(W(at[j])) || !Enumerable.Range(j + 1, opens - j - 1).Any(i => ListHead(W(at[i])) || W(at[i]) is "مشخصات" or "اطلاعات" or "جزییات")) && LabelReader.Tabled(_text, at, j, opens);
             else if (T(at[opens]).Comma || W(at[opens]) is "و" or "را" or "رو" or "به" or "از") return false;
         return false;
     }

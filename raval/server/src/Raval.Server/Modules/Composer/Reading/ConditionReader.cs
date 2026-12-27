@@ -366,7 +366,8 @@ internal static partial class ConditionReader
         if (!money && after.Any(i => text.Word(i) == "درصد") && before.All(i => Noise.Contains(text.Word(i)) || Lexicon.Finite.Contains(text.Word(i)) || text.Word(i) == "درصد") && labels.Where(l => Fits(l) && (LabelTypes.Of(l.Label) == "percent" || l.Unit == "درصد")).ToList() is [var share]) return share.Label;
         if (!money) return null;
         // «تا پنجاه میلیون تومان را مدیر مالی …» without a word about which amount: the last one entered
-        var amounts = labels.Where(l => LabelTypes.Amount(l.Label)).ToList();
+        // («سه استعلام قیمت پیوست می‌کند. اگر مبلغ …»: a paper is no amount)
+        var amounts = labels.Where(l => !l.Paper && LabelTypes.Amount(l.Label)).ToList();
         // («مبلغ سپرده = مبلغ ضمانت‌نامه × درصد سپرده»: a share of what is asked for, not that itself)
         if (amounts.Where(l => l.Formula is null || WorkedOut.Total(l.Label)).ToList() is { Count: > 0 } asked0) amounts = asked0;
         // («مبلغ وام» rather than «مانده بدهی»: the amount that is asked for)
@@ -407,9 +408,10 @@ internal static partial class ConditionReader
     /// <summary>The words before a comparison, as a label («اگر برآورد قیمت» → «برآورد قیمت»).</summary>
     private static string? Phrase(ProcessText text, List<int> at)
     {
-        var kept = at.SkipWhile(i => Noise.Contains(text.Word(i))).ToList();
+        // («مدیر مالی: تأیید برای مبالغ بیشتر از ۵۰ میلیون تومان»: who it is and that they approve are no name of the amount)
+        var kept = at.Skip(Math.Max(0, at.FindLastIndex(i => text.Tokens[i].Colon))).SkipWhile(i => Noise.Contains(text.Word(i))).ToList();
         while (kept.Count > 0 && Noise.Contains(text.Word(kept[^1]))) kept.RemoveAt(kept.Count - 1);
-        return kept.Count is 0 or > 6 ? null : text.Raw(kept);
+        return kept.Count is 0 or > 6 || kept.All(i => Lexicon.Approve.Contains(text.Word(i)) || Lexicon.Review.Contains(text.Word(i))) ? null : text.Raw(kept);
     }
 
     // ------------------------------------------------------------------ choices and yes/no
