@@ -10,27 +10,27 @@ namespace Raval.Modules.Composer.Reading;
 /// </summary>
 internal static partial class NotesText
 {
-    [GeneratedRegex(@"\s*(?:→|⟶|⇒|➔|➜|-+>|=+>|»»)\s*")] private static partial Regex Arrow();
-    [GeneratedRegex(@"^\s*(?:[-–•*▪●◦·](?!-*>)|\(?[0-9۰-۹]{1,2}[.)\-–]?(?=\s))\s*")] private static partial Regex Bullet();
-    [GeneratedRegex(@"\s+[-–—]\s+|\s*[:：]\s*|\s*؛\s*")] private static partial Regex Parts();
-    [GeneratedRegex(@"\((?<i>[^()]*)\)")] private static partial Regex Parens();
-    [GeneratedRegex(@"^\s*#{1,5}\s+")] private static partial Regex Heading();
+    [GeneratedRegex(@"\s*(?:→|⟶|⇒|➔|➜|-+>|=+>|»»)\s*", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Arrow();
+    [GeneratedRegex(@"^\s*(?:[-–•*▪●◦·](?!-*>)|\(?[0-9۰-۹]{1,2}[.)\-–]?(?=\s))\s*", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Bullet();
+    [GeneratedRegex(@"\s+[-–—]\s+|\s*[:：]\s*|\s*؛\s*", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Parts();
+    [GeneratedRegex(@"\((?<i>[^()]*)\)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Parens();
+    [GeneratedRegex(@"^\s*#{1,5}\s+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Heading();
     /// <summary>«3.1) …», «۲-۱. …»: a part of a stage.</summary>
-    [GeneratedRegex(@"^\s*\(?(?<a>[0-9۰-۹]{1,2})\s*[.\-–]\s*(?<b>[0-9۰-۹]{1,2})\s*[.)\-–]?\s+(?=\p{L})")] private static partial Regex PartNumber();
-    [GeneratedRegex(@"\[(?<i>[^\[\]\n]*)\]")] private static partial Regex Brackets();
+    [GeneratedRegex(@"^\s*\(?(?<a>[0-9۰-۹]{1,2})\s*[.\-–]\s*(?<b>[0-9۰-۹]{1,2})\s*[.)\-–]?\s+(?=\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex PartNumber();
+    [GeneratedRegex(@"\[(?<i>[^\[\]\n]*)\]", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Brackets();
     /// <summary>«گرفتن قیمت (مسئول تدارکات): …»، «گرفتن قیمت (مسئول تدارکات)».</summary>
-    [GeneratedRegex(@"^(?<w>[^:：()؛.]{2,50}?)\s*\((?<a>[^()]{2,45})\)\s*(?:[:：،,؛.]\s*(?<r>.*))?$")] private static partial Regex WorkOf();
+    [GeneratedRegex(@"^(?<w>[^:：()؛.]{2,50}?)\s*\((?<a>[^()]{2,45})\)\s*(?:[:：،,؛.]\s*(?<r>.*))?$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex WorkOf();
     /// <summary>«بازگشایی: بازرس. …»: the work, then who.</summary>
-    [GeneratedRegex(@"^(?<w>[^:：()؛.،]{2,45}?)\s*[:：]\s*(?<a>[^:：()؛.،,]{2,60})(?:[.،,؛]\s*(?<r>.*))?$")] private static partial Regex WorkThen();
+    [GeneratedRegex(@"^(?<w>[^:：()؛.،]{2,45}?)\s*[:：]\s*(?<a>[^:：()؛.،,]{2,60})(?:[.،,؛]\s*(?<r>.*))?$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex WorkThen();
     /// <summary>«خروجی: …»، «ثبت شود: …»، «ورودی: …»: what is entered.</summary>
-    [GeneratedRegex(@"^\s*(?:خروجی|خروجی‌ها|ورودی|ورودی‌ها|ثبت شود|ثبت شوند|ثبت می‌شود|فرم(?:\s+\p{L}+)?|فیلدها|فیلد|اطلاعات(?:\s+لازم)?|داده‌ها|چه ثبت شود)\s*[:：]\s*(?<r>.+)$")] private static partial Regex Entered();
+    [GeneratedRegex(@"^\s*(?:خروجی|خروجی‌ها|ورودی|ورودی‌ها|ثبت شود|ثبت شوند|ثبت می‌شود|فرم(?:\s+\p{L}+)?|فیلدها|فیلد|اطلاعات(?:\s+لازم)?|داده‌ها|چه ثبت شود)\s*[:：]\s*(?<r>.+)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Entered();
     /// <summary>«رد کرد = برگردد دست …».</summary>
-    [GeneratedRegex(@"^(?<a>[^=<>]{2,40}?)\s+=\s+(?<b>[^=<>]{3,}?)$")] private static partial Regex Then();
+    [GeneratedRegex(@"^(?<a>[^=<>]{2,40}?)\s+=\s+(?<b>[^=<>]{3,}?)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Then();
     /// <summary>«مهلت هر دو حالت: ۴ ساعت کاری»: of the last so many.</summary>
-    [GeneratedRegex(@"^\s*مهلت\s+(?:هر\s+)?(?<n>دو|سه|هردو)\s*(?:حالت|مورد|کار|مرحله|تا)?\s*[:：]?\s*(?<d>.+)$")] private static partial Regex DueOfThose();
+    [GeneratedRegex(@"^\s*مهلت\s+(?:هر\s+)?(?<n>دو|سه|هردو)\s*(?:حالت|مورد|کار|مرحله|تا)?\s*[:：]?\s*(?<d>.+)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex DueOfThose();
 
     /// <summary>«فرم تحویل کارت: …»، «برگهٔ ۲ - شناسایی: …»: a line for each form, said in sentences.</summary>
-    [GeneratedRegex(@"^\s*(?:[-–•*▪●◦·]\s*|\(?[0-9۰-۹]{1,2}[.)\-–]\s*)?(?:فرم|برگه|برگهٔ|برگه‌ی|کاربرگ)\s+(?!جداگانه|مجزا|مرحله|مرحلهٔ|درخواست\s*[:：]\s*$)(?<t>[^:：.،()\n]{3,45})[:：]\s*(?<r>\S.{12,})$")] private static partial Regex FormLine();
+    [GeneratedRegex(@"^\s*(?:[-–•*▪●◦·]\s*|\(?[0-9۰-۹]{1,2}[.)\-–]\s*)?(?:فرم|برگه|برگهٔ|برگه‌ی|کاربرگ)\s+(?!جداگانه|مجزا|مرحله|مرحلهٔ|درخواست\s*[:：]\s*$)(?<t>[^:：.،()\n]{3,45})[:：]\s*(?<r>\S.{12,})$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex FormLine();
 
     private static readonly Dictionary<string, HashSet<string>> Columns = new()
     {
@@ -76,24 +76,24 @@ internal static partial class NotesText
 
     private static bool Over(string s) => ComposerText.Norm(s) is "تمام" or "پایان" or "تمام شد" or "تمومه" or "تموم" or "پایان کار" or "پایان فرایند" or "خاتمه";
 
-    [GeneratedRegex(@"^(?<a>.{3,60}?)\s*[؟?]\s*(?<b>\S.+)$")] private static partial Regex Asked();
+    [GeneratedRegex(@"^(?<a>.{3,60}?)\s*[؟?]\s*(?<b>\S.+)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Asked();
     /// <summary>«فایل پیدا شد؟ بله/خیر»، «… سالم است یا نه (بله/خیر)»: a yes/no.</summary>
-    [GeneratedRegex(@"\s*[؟?]\s*\(?\s*(?:بله|بلی|آره)\s*(?:/|یا|،|-)\s*(?:خیر|نه)(?!\p{L})\s*\)?|(?<=یا\s+(?:نه|خیر))\s*\(\s*(?:بله|بلی)\s*(?:/|یا|،|-)\s*(?:خیر|نه)\s*\)")] private static partial Regex YesNo();
+    [GeneratedRegex(@"\s*[؟?]\s*\(?\s*(?:بله|بلی|آره)\s*(?:/|یا|،|-)\s*(?:خیر|نه)(?!\p{L})\s*\)?|(?<=یا\s+(?:نه|خیر))\s*\(\s*(?:بله|بلی)\s*(?:/|یا|،|-)\s*(?:خیر|نه)\s*\)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex YesNo();
     /// <summary>«پیدا نشد: به کاربر خبر بده + پایان»: only then.</summary>
-    [GeneratedRegex(@"^(?<a>[^:：|+،؛()]{3,40}?)\s*[:：]\s*(?<b>\S.*)$")] private static partial Regex OnlyThen();
+    [GeneratedRegex(@"^(?<a>[^:：|+،؛()]{3,40}?)\s*[:：]\s*(?<b>\S.*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex OnlyThen();
 
     /// <summary>The text in stages, or null when it is not written as notes.</summary>
     public static string? Rewrite(string text, IReadOnlyList<(string Kind, string Name)> names)
     {
         // «فصل [تابستانی - زمستانی]»: choices
-        var plain = Brackets().Replace(YesNo().Replace(text.Replace("\r", ""), m => m.Value.TrimStart()[0] is '؟' or '?' ? " یا نه " : ""), m => "(" + Regex.Replace(m.Groups["i"].Value, @"\s+[-–/|]\s+", "، ") + ")");
+        var plain = Brackets().Replace(YesNo().Replace(text.Replace("\r", ""), m => m.Value.TrimStart()[0] is '؟' or '?' ? " یا نه " : ""), m => "(" + Patterns.Replace(m.Groups["i"].Value, @"\s+[-–/|]\s+", "، ") + ")");
         List<string> written = [.. plain.Split('\n').Select(l => l.TrimEnd())];
         var lines = Pointed(written);
         var pointed = !ReferenceEquals(lines, written);
         var reader = new Reader(names, plain);
         var rows = lines.Count(l => l.Contains('|') && l.Split('|').Length >= 3);
         var flows = lines.Count(l => Arrow().IsMatch(l));
-        var dashed = lines.Count(l => Bullet().IsMatch(l) && Regex.IsMatch(Bullet().Replace(l, "", 1), @"\s[-–]\s"));
+        var dashed = lines.Count(l => Bullet().IsMatch(l) && Patterns.IsMatch(Bullet().Replace(l, "", 1), @"\s[-–]\s"));
         var headed = lines.Count(l => Heading().IsMatch(l));
         var forms = lines.Count(l => FormLine().IsMatch(l));
         if (forms >= 2) lines = [.. lines.SelectMany((l, k) => FormLine().Match(l) is { Success: true } m ? new[] { $"مرحله {lines.Take(k + 1).Count(x => FormLine().IsMatch(x))}: {m.Groups["t"].Value.Trim()}", m.Groups["r"].Value.Trim() } : [l])];
@@ -110,11 +110,11 @@ internal static partial class NotesText
         return reader.Write(lines);
     }
 
-    [GeneratedRegex(@"^\s*\(?[0-9۰-۹]{1,2}\s*[.)\-–]")] private static partial Regex Numbered();
+    [GeneratedRegex(@"^\s*\(?[0-9۰-۹]{1,2}\s*[.)\-–]", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Numbered();
     /// <summary>«مسئول: …» names the line, nobody.</summary>
     private static readonly HashSet<string> Roles = Lexicon.Set("مسوول مجری متولی عامل اقدامکننده انجامدهنده اقدام کننده شروع");
-    [GeneratedRegex(@"^\s*(?:\(?[0-9۰-۹]{1,2}\s*[.)\-–]\s*)?(?<a>[^:：|]{2,40})[:：]\s*(?<r>\S.*)$")] private static partial Regex Whose();
-    [GeneratedRegex(@"(?<w>(?:مرحله|مرحلهٔ|مرحله‌ی|مرحلهی|گام|بند|ردیف)\s+)(?<n>[0-9۰-۹]{1,2})(?![0-9۰-۹])")] private static partial Regex StageNumber();
+    [GeneratedRegex(@"^\s*(?:\(?[0-9۰-۹]{1,2}\s*[.)\-–]\s*)?(?<a>[^:：|]{2,40})[:：]\s*(?<r>\S.*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Whose();
+    [GeneratedRegex(@"(?<w>(?:مرحله|مرحلهٔ|مرحله‌ی|مرحلهی|گام|بند|ردیف)\s+)(?<n>[0-9۰-۹]{1,2})(?![0-9۰-۹])", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex StageNumber();
 
     /// <summary>«1) مدیر مستقیمش => تأیید ؛ رد => برمی‌گرده …»: an arrow in every numbered line says what is done there, not what comes next.</summary>
     private static List<string> Pointed(List<string> lines)
@@ -139,7 +139,7 @@ internal static partial class NotesText
         private int _stage;
 
         /// <summary>The choices the text gives in parentheses, each with its label («نوع قفل (الکترونیکی، مکانیکی)»).</summary>
-        private readonly List<(string Label, string Option)> _options = [.. Regex.Matches(whole, @"(?<p>[،,:：→/+]\s*)?(?<l>[\p{L}\u200c ]{2,40})\((?<o>[^()\n]{3,120})\)")
+        private readonly List<(string Label, string Option)> _options = [.. Patterns.Matches(whole, @"(?<p>[،,:：→/+]\s*)?(?<l>[\p{L}\u200c ]{2,40})\((?<o>[^()\n]{3,120})\)")
             .SelectMany(m => m.Groups["o"].Value.Split(['،', ',', '/'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is { Length: >= 2 } o && (Lexicon.IsData([.. ComposerText.Words(m.Groups["l"].Value).Select(Lexicon.Read)]) || m.Groups["p"].Success && ComposerText.Words(m.Groups["l"].Value).Length <= 3 && o.All(x => ComposerText.Words(x).Length <= 3))
                 ? o.Select(x => (m.Groups["l"].Value.Trim(), x)) : [])];
 
@@ -173,7 +173,7 @@ internal static partial class NotesText
                 if (_list is { } list) { if (bullet) { list.Items.Add(body.TrimEnd('.', '،', '؛')); continue; } EndList(); }
                 if (_section is { } section) { Into(section, body, i + 1 < lines.Count && Bullet().IsMatch(lines[i + 1])); continue; }
                 // «→ کارشناس IT: …»: a line of a flow
-                if (Regex.Match(body, @"^(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*") is { Success: true, Length: > 0 } lead) { body = body[lead.Length..]; bullet = true; }
+                if (Patterns.Match(body, @"^(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*") is { Success: true, Length: > 0 } lead) { body = body[lead.Length..]; bullet = true; }
                 // «3) این دو تا با هم جلو برود:» over «3.1) …»
                 if (!part.Success && i + 1 < lines.Count && PartNumber().IsMatch(lines[i + 1])) { _made.Add(new Item { Work = body.TrimEnd(':', ' '), Raw = (++_stage).ToString(System.Globalization.CultureInfo.InvariantCulture) }); _n++; continue; }
                 // «مهلت هر دو حالت: ۴ ساعت کاری»
@@ -189,14 +189,14 @@ internal static partial class NotesText
                     continue;
                 }
                 // «ثبت درخواست (هر همکاری که مهمان داره): نام بازدیدکننده + شرکت + تاریخ بازدید» over the lines of a flow
-                if (!bullet && !_made.OfType<Item>().Any() && !Arrow().IsMatch(body) && Whose().Match(body) is { Success: true } asked0 && Regex.Replace(asked0.Groups["a"].Value, @"\([^()]*\)", "").Trim() is var form0 && ComposerText.Words(form0) is { Length: >= 1 and <= 5 } names0
+                if (!bullet && !_made.OfType<Item>().Any() && !Arrow().IsMatch(body) && Whose().Match(body) is { Success: true } asked0 && Patterns.Replace(asked0.Groups["a"].Value, @"\([^()]*\)", "").Trim() is var form0 && ComposerText.Words(form0) is { Length: >= 1 and <= 5 } names0
                     && names0.Any(w => w is "درخواست" or "فرم" or "تقاضا") && !Said(form0) && IsFields(asked0.Groups["r"].Value) && lines.Skip(i + 1).FirstOrDefault(l => l.Trim().Length > 0) is { } flow && Arrow().IsMatch(flow))
                 {
                     Emit(new Item { Work = form0, Actor = "متقاضی", Fields = [asked0.Groups["r"].Value.Trim(' ', '.')], Raw = body });
                     continue;
                 }
                 // «تایید مدیر اداره IT / اگه reject شد => برگرده به درخواست‌دهنده»: the work, and then a sentence
-                if (Regex.Match(body, @"\s/\s*(?=(?:اگر|اگه|در صورت)\s)") is { Success: true, Index: > 3 } slash && Arrow().IsMatch(body[slash.Index..]) && !Arrow().IsMatch(body[..slash.Index]))
+                if (Patterns.Match(body, @"\s/\s*(?=(?:اگر|اگه|در صورت)\s)") is { Success: true, Index: > 3 } slash && Arrow().IsMatch(body[slash.Index..]) && !Arrow().IsMatch(body[..slash.Index]))
                 {
                     Emit(Parse(body[..slash.Index].Trim()));
                     var (if1, then1) = Arrow().Split(body[(slash.Index + slash.Length)..], 2) is [var x1, var x2] ? (x1.Trim(), x2.Trim()) : (body[(slash.Index + slash.Length)..].Trim(), "");
@@ -207,7 +207,7 @@ internal static partial class NotesText
                 if (OnlyThen().Match(body) is { Success: true } then0 && !Arrow().IsMatch(body) && !IsActor(then0.Groups["a"].Value.Trim()) && ComposerText.Words(then0.Groups["a"].Value) is { Length: >= 2 and <= 6 } said0
                     && Lexicon.Read(said0[^1]) is "شد" or "نشد" or "بود" or "نبود" or "داشت" or "نداشت" or "کرد" or "نکرد" && (Said(then0.Groups["b"].Value) || Over(then0.Groups["b"].Value)))
                 {
-                    Line($"اگر {then0.Groups["a"].Value.Trim()}، {Regex.Replace(then0.Groups["b"].Value.TrimEnd('.', ' '), @"\s*\+\s*", " و ")}.");
+                    Line($"اگر {then0.Groups["a"].Value.Trim()}، {Patterns.Replace(then0.Groups["b"].Value.TrimEnd('.', ' '), @"\s*\+\s*", " و ")}.");
                     continue;
                 }
                 // «بالای 60 ساعت؟ مدیر دو سطح بالاتر هم تأیید کنه»
@@ -274,7 +274,7 @@ internal static partial class NotesText
             var left = new List<string>();
             foreach (var p in pieces)
             {
-                var who = Regex.Replace(p, @"^(?:با|توسط|مسئول[:：]?)\s+", "");
+                var who = Patterns.Replace(p, @"^(?:با|توسط|مسئول[:：]?)\s+", "");
                 if (section.Actor is null && IsActor(who)) section.Actor = who;
                 else if (section.Due is null && DueOf(p) is { } d) section.Due = d;
                 else left.Add(p);
@@ -329,7 +329,7 @@ internal static partial class NotesText
 
         private Item? WorkLine(string body)
         {
-            var said = Regex.Replace(body, @"^\s*(?:بعد از آن|پس از آن|سپس|بعد|و بعد)[،,]?\s+(?=[^:：]{2,40}[:：])", "");
+            var said = Patterns.Replace(body, @"^\s*(?:بعد از آن|پس از آن|سپس|بعد|و بعد)[،,]?\s+(?=[^:：]{2,40}[:：])", "");
             var match = WorkOf().Match(said);
             if (!match.Success || !IsActor(Who(match.Groups["a"].Value))) match = WorkThen().Match(said);
             if (!match.Success) return null;
@@ -340,7 +340,7 @@ internal static partial class NotesText
             // «قفل الکترونیکی: میز خدمت …» after «نوع قفل (الکترونیکی، مکانیکی)»: when that is the choice
             foreach (var (label, option) in _options)
                 if (ComposerText.Norm(work) is var w && ComposerText.Norm(option) is { Length: > 0 } o && (w == o || w.EndsWith(" " + o, StringComparison.Ordinal) && ComposerText.Words(w[..^(o.Length + 1)]).All(x => ComposerText.ContainsWords(label, x)))) { item.When = label + " " + option + " باشد"; break; }
-            foreach (var sentence in Regex.Split(match.Groups["r"].Value, @"(?<![0-9۰-۹])[.؛](?=\s|$)|(?<=\p{L})[.؛](?=\s|$)").Select(s => s.Trim(' ', '،', ',')).Where(s => s.Length > 0)) More(item, sentence);
+            foreach (var sentence in Patterns.Split(match.Groups["r"].Value, @"(?<![0-9۰-۹])[.؛](?=\s|$)|(?<=\p{L})[.؛](?=\s|$)").Select(s => s.Trim(' ', '،', ',')).Where(s => s.Length > 0)) More(item, sentence);
             return item;
 
             static string Who(string a) => a.Trim(' ', '.', '،');
@@ -354,7 +354,7 @@ internal static partial class NotesText
             // «صورت‌جلسه در فرم جداگانه توسط خود بازرس: تاریخ بازگشایی، …»
             if (sentence.IndexOf(':') is > 3 and < 70 and var colon && ComposerText.ContainsWords(sentence[..colon], "جداگانه") && IsFields(sentence[(colon + 1)..].Trim()))
             {
-                item.OwnForm = Regex.Match(sentence[..colon], @"^(?<n>.+?)\s+(?:در|به|با)\s").Groups["n"].Value is { Length: > 2 } own ? own : "فرم " + item.Work;
+                item.OwnForm = Patterns.Match(sentence[..colon], @"^(?<n>.+?)\s+(?:در|به|با)\s").Groups["n"].Value is { Length: > 2 } own ? own : "فرم " + item.Work;
                 item.Fields.Add(sentence[(colon + 1)..].Trim());
                 return;
             }
@@ -382,9 +382,9 @@ internal static partial class NotesText
         /// <summary>«فقط وقتی نقص دارد»، «فقط تعمیر اساسی»، «اگر سیار بود»: when alone, without what then happens.</summary>
         private static string? Only(string text)
         {
-            var match = Regex.Match(text.Trim(), @"^(?:فقط|تنها)?\s*(?:وقتی(?:\s+که)?|اگر|اگه|در صورتی که|برای|در صورت|شرط\s*[:：])\s+(?<c>.+)$|^(?:فقط|تنها)\s+(?<c>.+)$");
+            var match = Patterns.Match(text.Trim(), @"^(?:فقط|تنها)?\s*(?:وقتی(?:\s+که)?|اگر|اگه|در صورتی که|برای|در صورت|شرط\s*[:：])\s+(?<c>.+)$|^(?:فقط|تنها)\s+(?<c>.+)$");
             if (!match.Success || text.Contains('،')) return null;
-            var c = Regex.Replace(match.Groups["c"].Value.Trim(' ', '.'), @"\s*=\s*", " ");
+            var c = Patterns.Replace(match.Groups["c"].Value.Trim(' ', '.'), @"\s*=\s*", " ");
             if (ComposerText.Words(c) is not { Length: > 0 and <= 9 }) return null;
             var clauses = new ProcessText("اگر " + c).Clauses;
             if (clauses.Count > 1) return null;
@@ -394,7 +394,7 @@ internal static partial class NotesText
         /// <summary>«مهلت: ۲ روز کاری»، «max 3 روز کاری»، «ظرف 5 روز کاری»: a length of time alone.</summary>
         private static string? DueOf(string text)
         {
-            var t0 = Regex.Replace(text.Trim(' ', '.'), @"^(?:مهلت|SLA|deadline|max|موعد|زمان)\s*[:：=]?\s*", "", RegexOptions.IgnoreCase);
+            var t0 = Patterns.Replace(text.Trim(' ', '.'), @"^(?:مهلت|SLA|deadline|max|موعد|زمان)\s*[:：=]?\s*", "", RegexOptions.IgnoreCase);
             return t0.Length > 0 && IsDuration(t0) ? t0 : null;
         }
 
@@ -444,7 +444,7 @@ internal static partial class NotesText
             if ((Choice(a) ?? Condition(a)) is { } when)
             {
                 // («محیط عملیاتی → … (برای تست لازم نیست)»: said twice)
-                b = Regex.Replace(b, @"\s*\((?:برای|در|واسه)\s+[^()]{1,30}\s+(?:لازم|نیاز|نیازی)\s+(?:نیست|ندارد|نداره)\)", "");
+                b = Patterns.Replace(b, @"\s*\((?:برای|در|واسه)\s+[^()]{1,30}\s+(?:لازم|نیاز|نیازی)\s+(?:نیست|ندارد|نداره)\)", "");
                 // «100 میلیون تومان و بالاتر => مزایده:» over its own bullets
                 if (opens) { _block = when; _blockIndent = indent; return; }
                 var then = Parse(b);
@@ -485,11 +485,11 @@ internal static partial class NotesText
             var words = ComposerText.Words(text).Select(Lexicon.Read).ToList();
             if (words.Count is 0 or > 10) return null;
             // («تجهیزات همراه = بله»: it is so)
-            if (words[0] is "اگر" or "وقتی" or "چنانچه") return Regex.Replace(Regex.Replace(text, @"^\s*(?:اگر|اگه|وقتی|چنانچه)\s*", ""), @"^(?<a>[^=<>]{2,40}?)\s*=\s*(?<b>[^=<>،]{2,30})$", "${a} ${b} باشد");
+            if (words[0] is "اگر" or "وقتی" or "چنانچه") return Patterns.Replace(Patterns.Replace(text, @"^\s*(?:اگر|اگه|وقتی|چنانچه)\s*", ""), @"^(?<a>[^=<>]{2,40}?)\s*=\s*(?<b>[^=<>،]{2,30})$", "${a} ${b} باشد");
             // «مهلت رد شد»: it passed
             if (words[0] == "مهلت" && words.Any(w => w is "رد" or "گذشت" or "تمام")) return "مهلت گذشت";
             if (words[^1] is "کرد" or "شد" or "نشد" or "نکرد" or "بود" or "نبود" or "باشد" or "داشت" or "نداشت" or "نخوند" or "شده" or "نشده" or "نداد" or "داد" or "نپذیرفت" or "پذیرفت" or "دارد" or "ندارد") return text;
-            var compared = Regex.IsMatch(text, @"[<>≥≤]\s*[0-9۰-۹]") || words.Any(w => w is "زیر" or "بالای" or "بیشتر" or "کمتر" or "بالاتر" or "کمتراز" or "بیش") && words.Any(w => char.IsAsciiDigit(w[0]) || w is "میلیون" or "میلیارد");
+            var compared = Patterns.IsMatch(text, @"[<>≥≤]\s*[0-9۰-۹]") || words.Any(w => w is "زیر" or "بالای" or "بیشتر" or "کمتر" or "بالاتر" or "کمتراز" or "بیش") && words.Any(w => char.IsAsciiDigit(w[0]) || w is "میلیون" or "میلیارد");
             // «شدت بحرانی»: a label and one of its choices
             var chosen = words.Count is 2 or 3 && Lexicon.Data.Contains(words[0]) && !words.Any(w => Lexicon.Work.Contains(w));
             return compared || chosen ? text + " باشد" : null;
@@ -533,7 +533,7 @@ internal static partial class NotesText
                 if (IsActor(segment)) { item.Actor ??= segment; continue; }
                 if (IsDuration(segment)) { item.Due ??= segment; continue; }
                 // «فقط اگه نوع داده = «با مشخصات مشتری»: مدیر اداره حقوقی هم تأیید کنه»، «رد = برمی‌گرده مرحلهٔ ۳»
-                if (k == 0 && segments.Count > 1 && Regex.IsMatch(segment, @"^\s*(?:فقط|تنها|اگر|اگه|وقتی)\s") && Only(segment) is { } only0) { item.When ??= only0; continue; }
+                if (k == 0 && segments.Count > 1 && Patterns.IsMatch(segment, @"^\s*(?:فقط|تنها|اگر|اگه|وقتی)\s") && Only(segment) is { } only0) { item.When ??= only0; continue; }
                 if (k > 0 && Then().Match(segment) is { Success: true } equal && (Condition(equal.Groups["a"].Value) ?? Outcome(equal.Groups["a"].Value)) is { } if0) { item.Said.Add($"اگر {if0}، {equal.Groups["b"].Value}"); continue; }
                 if (Said(segment) && k > 0) { item.Said.Add(segment); continue; }
                 if (Works(item, segment) is { } does) { if (does.Length > 0) work.Add(does); continue; }
@@ -553,7 +553,7 @@ internal static partial class NotesText
                 if (words.Count == 0) continue;
                 if (Lexicon.Enter.Contains(words[0]) && Lexicon.IsData([.. words.Skip(1)]) && !(words.IndexOf("در") > 1 && words.IndexOf("و") > 0) && (k > 0 || item.Fields.Count == 0 && words.Count > 1)) { item.Fields.Add(piece[(piece.IndexOf(' ') + 1)..].Trim()); if (item.Work.Length == 0) item.Work = piece; continue; }
                 // «ارسال رول‌ها و ثبت شماره مرسوله»
-                var and = Regex.Match(piece, @"\s+و\s+(?:ثبت|درج|وارد کردن|اعلام)\s+(?<l>.+)$");
+                var and = Patterns.Match(piece, @"\s+و\s+(?:ثبت|درج|وارد کردن|اعلام)\s+(?<l>.+)$");
                 if (and.Success && Lexicon.IsData([.. ComposerText.Words(and.Groups["l"].Value).Select(Lexicon.Read)])) { item.Fields.Add(and.Groups["l"].Value.Trim()); item.Work = piece[..and.Index].Trim(); continue; }
                 if (k > 0 && Lexicon.IsData(words) && !Said(piece)) { item.Fields.Add(piece); continue; }
                 item.Work = item.Work.Length == 0 ? piece : item.Work + " و " + piece;
@@ -566,9 +566,9 @@ internal static partial class NotesText
         /// <summary>«اعتبارسنجی، ثبت رتبه (الف، ب، ج)، مهلت ۲ روز»: some work, what is entered and by when, in one list; the work, or null when it is no such list.</summary>
         private static string? Works(Item item, string segment)
         {
-            var pieces = Regex.Split(segment, @"\s*[،,]\s*(?![^()]*\))").Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
+            var pieces = Patterns.Split(segment, @"\s*[،,]\s*(?![^()]*\))").Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
             if (pieces.Count < 2 || Said(segment)) return null;
-            string[] Read(string s) => [.. ComposerText.Words(Regex.Replace(s, @"\([^()]*\)", "")).Select(Lexicon.Read)];
+            string[] Read(string s) => [.. ComposerText.Words(Patterns.Replace(s, @"\([^()]*\)", "")).Select(Lexicon.Read)];
             bool Enters(string s) => Read(s) is { Length: > 1 } w && Lexicon.Enter.Contains(w[0]) && Lexicon.IsData(w[1..]);
             if (!pieces.Any(Enters)) return null;
             var work = new List<string>();
@@ -578,7 +578,7 @@ internal static partial class NotesText
                 else if (Lexicon.IsData(Read(p))) item.Fields.Add(p);
                 else work.Add(p);
             // (the information one enters names the work when nothing else does)
-            return work.Count > 0 ? string.Join(" و ", work) : "ثبت " + PersianText.Clean(Regex.Replace(item.Fields[0], @"\([^()]*\)", ""));
+            return work.Count > 0 ? string.Join(" و ", work) : "ثبت " + PersianText.Clean(Patterns.Replace(item.Fields[0], @"\([^()]*\)", ""));
         }
 
         private void Emit(Item item)

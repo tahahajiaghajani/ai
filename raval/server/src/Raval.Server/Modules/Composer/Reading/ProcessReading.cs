@@ -155,89 +155,147 @@ internal sealed partial class ProcessReading
     {
         var known = names.ToList();
         var bands = new Bands();
-        (description, var worked) = WorkedOut.Take(KindsText.Rewrite(bands.Take(StartText.Rewrite(TimeText.Rewrite(Bands.Between(CasesText.Rewrite(IfText.Rewrite(AskedText.Rewrite(TodayText.Rewrite(TalkText.Rewrite(MemoText.Rewrite(PlainText.Letters(description)), Remarks), known, Remarks), description, Remarks), known, Remarks), known)), Remarks))), Remarks, bands.Kinds));
-        instructions = instructions?.Select(x => { var (rest, more) = WorkedOut.Take(TimeText.Rewrite(Bands.Between(IfText.Rewrite(PlainText.Letters(x), known, Remarks)), Remarks)); worked.AddRange(more); return rest; }).ToList();
+        var whole = PlainText.Fold(description);
+        // (each step in turn; one that runs out of time is not taken and the text stays as it was: ReadingTime)
+        var text = Step("Letters", description, PlainText.Letters);
+        text = Step("Memo", text, MemoText.Rewrite);
+        text = Step("Talk", text, t => TalkText.Rewrite(t, Remarks));
+        text = Step("Today", text, t => TodayText.Rewrite(t, known, Remarks));
+        text = Step("Asked", text, t => AskedText.Rewrite(t, whole, Remarks));
+        text = Step("If", text, t => IfText.Rewrite(t, known, Remarks));
+        text = Step("Cases", text, t => CasesText.Rewrite(t, known));
+        text = Step("Between", text, Bands.Between);
+        text = Step("Time", text, t => TimeText.Rewrite(t, Remarks));
+        text = Step("Start", text, StartText.Rewrite);
+        text = Step("Bands", text, bands.Take);
+        text = Step("Kinds", text, t => KindsText.Rewrite(t, Remarks, bands.Kinds));
+        List<WorkedOut.Said> worked = [];
+        description = Step("Worked", text, t => { (var rest, worked) = WorkedOut.Take(t); return rest; });
+        instructions = instructions?.Select(x => Step("Instructions", x, i => { var (rest, more) = WorkedOut.Take(TimeText.Rewrite(Bands.Between(IfText.Rewrite(PlainText.Letters(i), known, Remarks)), Remarks)); worked.AddRange(more); return rest; })).ToList();
         // («تا تاریخ بازگشت»: read as a length of time, and the day itself in the plan)
         var entered0 = description;
-        description = Moments.Take(description);
-        instructions = instructions?.Select(x => Moments.Take(x, of: entered0)).ToList();
-        description = WhoseText.Rewrite(description, known) ?? description;
-        description = WhoseText.Marks(FormsText.Rewrite(description, known, Remarks, out var each) ?? description);
+        description = Step("Moments", description, t => Moments.Take(t));
+        instructions = instructions?.Select(x => Step("Moments", x, i => Moments.Take(i, of: entered0))).ToList();
+        description = Step("Whose", description, t => WhoseText.Rewrite(t, known));
+        var each = false;
+        description = Step("Forms", description, t => WhoseText.Marks(FormsText.Rewrite(t, known, Remarks, out each) ?? t));
         EachForm = each;
-        if (StagesText.Rewrite(description, known, Remarks) is { } stages) (description, Stages) = (stages, true);
-        description = PlainText.Titled(description, known) ?? description;
-        description = PlainText.OneUnit(PlainText.YesNo(description));
-        var plain = PlainText.Rewrite(description);
+        if (Try("Stages", () => StagesText.Rewrite(description, known, Remarks)) is { } stages) (description, Stages) = (stages, true);
+        description = Step("Titled", description, t => PlainText.Titled(t, known));
+        description = Step("YesNo", description, t => PlainText.OneUnit(PlainText.YesNo(t)));
+        (string Text, bool Guessed)? plain = null;
+        Step("Plain", () => plain = PlainText.Rewrite(description));
         var said = plain?.Text ?? description;
         string? me = null;
         // (a wish in speech is written out with whoever makes it: SpokenText)
-        if (SpokenText.Rewrite(said, known) is null) said = WriterText.Rewrite(said, known, ref me) ?? said;
-        instructions = instructions?.Select(x => me is null ? x : WriterText.Rewrite(x, known, ref me) ?? x).ToList();
+        said = Step("Writer", said, t => SpokenText.Rewrite(t, known) is null ? WriterText.Rewrite(t, known, ref me) : null);
+        instructions = instructions?.Select(x => me is null ? x : Step("Writer", x, i => WriterText.Rewrite(i, known, ref me))).ToList();
         // (what becomes of each kind first: «درخواست ضروری را … بررسی می‌کند و درخواست عادی را …» is of two of them, before any other way of saying takes the first)
-        said = bands.Restore(ChoiceText.Rewrite(said, known, bands.Kinds) ?? said);
-        said = WaysText.Rewrite(said, known, Remarks) ?? said;
-        said = bands.Restore(ChoiceText.Rewrite(said, known, bands.Kinds) ?? said);
-        said = LadderText.Rewrite(said, known) ?? said;
-        var told = SpokenText.Rewrite(said, known);
+        said = Step("Choice", said, t => bands.Restore(ChoiceText.Rewrite(t, known, bands.Kinds) ?? t));
+        said = Step("Ways", said, t => WaysText.Rewrite(t, known, Remarks));
+        said = Step("Choice", said, t => bands.Restore(ChoiceText.Rewrite(t, known, bands.Kinds) ?? t));
+        said = Step("Ladder", said, t => LadderText.Rewrite(t, known));
+        var told = Try("Spoken", () => SpokenText.Rewrite(said, known));
         Told = told is not null || plain is { Guessed: true };
         said = told ?? said;
-        if (NotesText.Rewrite(said, known) is { } notes) said = LadderText.Rewrite(notes, known) ?? notes;
-        Text = new ProcessText(said, instructions is { Count: > 0 } ? [.. WaysText.Later(instructions, said, known, Remarks).Select(x => LadderText.Rewrite(x, known) ?? x)] : instructions);
+        said = Step("Notes", said, t => NotesText.Rewrite(t, known) is { } notes ? LadderText.Rewrite(notes, known) ?? notes : null);
+        var later = instructions is { Count: > 0 } ? Try("Later", () => (IReadOnlyList<string>)[.. WaysText.Later(instructions, said, known, Remarks).Select(x => LadderText.Rewrite(x, known) ?? x)]) ?? instructions : instructions;
+        Text = new ProcessText(said, later);
         _who = new ActorReader(Text, known);
-        HowThingsAre();
-        Occasion();
-        Rules();
-        foreach (var stage in Text.Clauses.Where(c => c.Part == 0).GroupBy(c => c.Stage)) ReadStage([.. stage]);
+        Step(nameof(HowThingsAre), HowThingsAre);
+        Step(nameof(Occasion), Occasion);
+        Step(nameof(Rules), Rules);
+        Step(nameof(ReadStage), () => { foreach (var stage in Text.Clauses.Where(c => c.Part == 0).GroupBy(c => c.Stage)) ReadStage([.. stage]); });
         foreach (var p in Passages.Where(p => p is { Together: false, Who.Count: > 1 } && p.Clauses.Any(c => c.Together))) p.Together = true;
-        Pairs();
-        SeenToo();
-        Both();
-        Reasons();
-        Refusals();
-        GoesOn();
-        Handed();
-        MadeThen();
-        Unless();
-        Wanted();
-        Deadlines();
-        InFull();
-        Whichever();
-        OfOneWay();
-        Concerned();
-        First();
-        ByRules();
-        FromUnit();
-        ByChoice();
-        ByUnit();
-        Higher();
-        SomebodyElse();
-        Repeated();
-        InTime();
-        Minded();
-        Complete();
-        Mends();
-        Once();
-        Order();
-        AtOnce();
-        Routed();
-        SentTo();
-        EachWrites();
-        AlsoWrites();
-        ToTheirUnit();
-        ChosenByUse();
-        if (proposed is { Count: > 0 }) Propose(proposed);
-        Instruct();
-        Refusals(later: true);
-        if (instructions is { Count: > 0 }) ChosenByUse();
-        AskedOnly();
-        AfterRefusal();
-        JustOver();
-        EachOfThem();
-        Worked(worked);
-        HeldToTotals();
-        OtherCards();
-        StartDue();
+        Step(nameof(Pairs), Pairs);
+        Step(nameof(SeenToo), SeenToo);
+        Step(nameof(Both), Both);
+        Step(nameof(Reasons), Reasons);
+        Step(nameof(Refusals), () => Refusals());
+        Step(nameof(GoesOn), GoesOn);
+        Step(nameof(Handed), Handed);
+        Step(nameof(MadeThen), MadeThen);
+        Step(nameof(Unless), Unless);
+        Step(nameof(Wanted), Wanted);
+        Step(nameof(Deadlines), Deadlines);
+        Step(nameof(InFull), InFull);
+        Step(nameof(Whichever), Whichever);
+        Step(nameof(OfOneWay), OfOneWay);
+        Step(nameof(Concerned), Concerned);
+        Step(nameof(First), First);
+        Step(nameof(ByRules), ByRules);
+        Step(nameof(FromUnit), FromUnit);
+        Step(nameof(ByChoice), ByChoice);
+        Step(nameof(ByUnit), ByUnit);
+        Step(nameof(Higher), Higher);
+        Step(nameof(SomebodyElse), SomebodyElse);
+        Step(nameof(Repeated), Repeated);
+        Step(nameof(InTime), InTime);
+        Step(nameof(Minded), Minded);
+        Step(nameof(Complete), Complete);
+        Step(nameof(Mends), Mends);
+        Step(nameof(Once), Once);
+        Step(nameof(Order), () => Order());
+        Step(nameof(AtOnce), AtOnce);
+        Step(nameof(Routed), Routed);
+        Step(nameof(SentTo), SentTo);
+        Step(nameof(EachWrites), EachWrites);
+        Step(nameof(AlsoWrites), AlsoWrites);
+        Step(nameof(ToTheirUnit), ToTheirUnit);
+        Step(nameof(ChosenByUse), ChosenByUse);
+        if (proposed is { Count: > 0 }) Step(nameof(Propose), () => Propose(proposed));
+        Step(nameof(Instruct), Instruct);
+        Step(nameof(Refusals), () => Refusals(later: true));
+        if (instructions is { Count: > 0 }) Step(nameof(ChosenByUse), ChosenByUse);
+        Step(nameof(AskedOnly), AskedOnly);
+        Step(nameof(AfterRefusal), AfterRefusal);
+        Step(nameof(JustOver), JustOver);
+        Step(nameof(EachOfThem), EachOfThem);
+        Step(nameof(Worked), () => Worked(worked));
+        Step(nameof(HeldToTotals), HeldToTotals);
+        Step(nameof(OtherCards), OtherCards);
+        Step(nameof(StartDue), StartDue);
         for (var i = 0; i < Passages.Count; i++) Passages[i].Index = i;
+    }
+
+    /// <summary>The steps of the reading that ran out of time (<see cref="ReadingTime"/>): what each would have read of the text is not read.</summary>
+    public List<string> Lost { get; } = [];
+
+    /// <summary>A step that rewrites the text: what it gives, or the text as it was when it gives nothing or runs out of time.</summary>
+    private string Step(string name, string text, Func<string, string?> step) => Try(name, () => step(text)) ?? text;
+
+    /// <summary>A step of the reading: what it gives, or nothing when it runs out of time.</summary>
+    private T? Try<T>(string name, Func<T?> step) where T : class
+    {
+        try
+        {
+            ReadingTime.Entering(name);
+            return step();
+        }
+        catch (Exception e) when (ReadingTime.Out(e))
+        {
+            Lose(name);
+            return null;
+        }
+    }
+
+    private void Step(string name, Action step)
+    {
+        try
+        {
+            ReadingTime.Entering(name);
+            step();
+        }
+        catch (Exception e) when (ReadingTime.Out(e))
+        {
+            Lose(name);
+        }
+    }
+
+    private void Lose(string name)
+    {
+        if (!Lost.Contains(name)) Lost.Add(name);
+        ReadingTime.Lose(name);
     }
 
     /// <summary>«کارمند گزارش مأموریت را حداکثر تا ۵ روز ثبت می‌کند»: no case is there yet to be late; the person is told.</summary>

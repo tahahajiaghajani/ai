@@ -35,7 +35,7 @@ public sealed partial class ComposerCommit(Db db, ComposerStore store, ComposerS
     /// <summary>Rounds of compiling with the keys found taken: a compiler that keeps proposing taken keys is refused after these.</summary>
     private const int KeyRounds = 3;
 
-    [GeneratedRegex("^[a-z][a-z0-9_-]{1,60}$")]
+    [GeneratedRegex("^[a-z][a-z0-9_-]{1,60}$", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex KeyPattern();
 
     public async Task<CommitResult> Commit(UserContext who, Guid id, CommitRequest input, CancellationToken ct)

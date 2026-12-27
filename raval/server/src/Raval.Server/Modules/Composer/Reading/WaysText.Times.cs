@@ -125,7 +125,7 @@ internal sealed partial class WaysText
     {
         if (!m.Holds("x", "درخواستش", "درخواست", "وضعیت", "پرونده", "پروندهاش", "مرحله", "عقب", "کجاست")) return null;
         m.Note("آغازکننده وضعیت پرونده‌اش را — این‌که اکنون در کدام مرحله است و مهلت آن گذشته یا نه — در صفحهٔ «درخواست‌های من» می‌بیند؛ برای آن مرحله‌ای لازم نیست.");
-        return m.Has("x") && m["x"] is var x && Regex.Match(x, @"\s+و\s+(?=(?:هم\s+)?به\s)") is { Success: true } and0 ? x[(and0.Index + and0.Length)..] : "";
+        return m.Has("x") && m["x"] is var x && Patterns.Match(x, @"\s+و\s+(?=(?:هم\s+)?به\s)") is { Success: true } and0 ? x[(and0.Index + and0.Length)..] : "";
     }
 
     /// <summary>
@@ -159,14 +159,14 @@ internal sealed partial class WaysText
             // whoever was last said to do something, and all that was said of it since
             var (doer, work, started) = Doing(n);
             var outside = _text.Starts(said, Lexicon.Applicants) > 0 || Lexicon.Outside.Contains(Word(said)) || Lexicon.Supplier(Word(said) + " " + Word(said + 1));
-            var theirs = outside ? null : _who.All(c, labelled: true).FirstOrDefault(a => a.From >= said && a.Part is not SaidActor.Toward);
+            var theirs = outside ? null : NamedIn(c).FirstOrDefault(a => a.From >= said && a.Part is not SaidActor.Toward);
             // (somebody else of the organisation: a step of theirs told before, or told of here first)
             if (theirs is not null && Word(theirs.From - 1) != "از" && (doer is null || !Said.Alike(theirs.Actor, doer.Actor)))
             {
                 if (Given(c, theirs, words, time, n) is { } first) return first;
                 // («راننده خودرو را تحویل می‌گیرد. مسئول نقلیه تأیید می‌کند. اگر راننده تا فردا خودرو را پس نداد …»: something else than what they were given to do)
                 var deed = Word(Deed(words));
-                if (AnyWork.Contains(deed) || _text.Clauses.Any(x => x != c && x is { IsCondition: false, IsTime: false } && x.At.Count > 0 && (x.At[0] > c.At[^1] || x.At.Any(i => OneWorkOf(deed, Word(i))) && !Takes(x)) && Doers(x).Any(a => Said.Alike(a.Actor, theirs.Actor)))) continue;
+                if (AnyWork.Contains(deed) || _text.Clauses.Any(x => x != c && x is { IsCondition: false, IsTime: false } && x.At.Count > 0 && (x.At[0] > c.At[^1] || x.At.Any(i => OneWorkOf(deed, Word(i))) && !Takes(x)) && DoersOf(x).Any(a => Said.Alike(a.Actor, theirs.Actor)))) continue;
                 outside = true;
             }
             if (!started && doer is not null && Own(words, doer, work, outside)) continue;
@@ -177,7 +177,7 @@ internal sealed partial class WaysText
             var kept = before.TrimEnd(' ', '،', ',', '؛');
             var line = _text.Tokens[start].Line && start > 0 ? before[kept.Length..] : kept.Length == 0 ? "" : kept[^1] is '.' or '\n' or ':' or '؟' or '!' ? " " : ". ";
             // «اگر تا دو هفته کتاب برنگشت به کارمند پیامک برود. کتابدار برگشت کتاب را ثبت می‌کند»: what is awaited is what the next one does, who is late then
-            if (Tells(c.At[^1] + 1, end) && end < Count && _text.Clauses.FirstOrDefault(x => x.At.Count > 1 && x.At[0] >= end) is { IsCondition: false, IsTime: false, HasVerb: true, Part: 0 } next && next.At[0] - end < 3 && !_text.Tokens[next.At[0]].Line && Doers(next).Count > 0
+            if (Tells(c.At[^1] + 1, end) && end < Count && _text.Clauses.FirstOrDefault(x => x.At.Count > 1 && x.At[0] >= end) is { IsCondition: false, IsTime: false, HasVerb: true, Part: 0 } next && next.At[0] - end < 3 && !_text.Tokens[next.At[0]].Line && DoersOf(next).Count > 0
                 && Deed(words) is var awaited && next.At.Any(i => OneWorkOf(Word(awaited), Word(i))))
             {
                 var stop = _text.Tokens[SentenceEnd(end) - 1].End;
@@ -191,11 +191,11 @@ internal sealed partial class WaysText
         return null;
     }
 
-    [GeneratedRegex(@"(?<![\p{L}\u200c])در\s+صورت\s+عدم\s+(?<w>[\p{L}\u200c]+)(?<x>(?:\s+(?!تا\s|ظرف\s|طی\s|در\s|پس\s|بعد\s|حداکثر\s)[\p{L}\u200c]+){0,5}?)\s+(?<t>(?:(?:تا|ظرف|طی|در\s+مدت|در\s+عرض|پس\s+از|بعد\s+از|حداکثر\s+تا|حداکثر)\s+)(?:گذشت\s+)?(?:[0-9۰-۹]+|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|پانزده|بیست|سی|چهل|شصت)(?:\s+و\s+\p{L}+)?\s+(?:روز|ساعت|هفته|ماه|دقیقه)(?:\s+(?:کاری|اداری))?)\s*[،,]?\s+(?=\S)")] private static partial Regex Lacking();
+    [GeneratedRegex(@"(?<![\p{L}\u200c])در\s+صورت\s+عدم\s+(?<w>[\p{L}\u200c]+)(?<x>(?:\s+(?!تا\s|ظرف\s|طی\s|در\s|پس\s|بعد\s|حداکثر\s)[\p{L}\u200c]+){0,5}?)\s+(?<t>(?:(?:تا|ظرف|طی|در\s+مدت|در\s+عرض|پس\s+از|بعد\s+از|حداکثر\s+تا|حداکثر)\s+)(?:گذشت\s+)?(?:[0-9۰-۹]+|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|پانزده|بیست|سی|چهل|شصت)(?:\s+و\s+\p{L}+)?\s+(?:روز|ساعت|هفته|ماه|دقیقه)(?:\s+(?:کاری|اداری))?)\s*[،,]?\s+(?=\S)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Lacking();
 
     /// <summary>«… تأیید می‌کند (اگر تا ۲ روز جواب نداد خودکار تأیید شود)»: what stands in brackets after a verb, with a time, is a sentence of its own.</summary>
-    [GeneratedRegex(@"(?<=[\p{L}\u200c](?:کند|کنند|دهد|دهند|شود|شوند|کنه|کنن|ده|شه|گیرد|نویسد))\s*\(\s*(?<c>[^()\n]{8,120})\)\s*[.،]?")] private static partial Regex Aside();
-    [GeneratedRegex(@"(?<=[\p{L}\u200c](?:کند|کنند|دهد|دهند|شود|شوند|کنه|کنن|ده|شه|گیرد|نویسد))\s*\(\s*(?<c>(?:اگر|اگه|چنانچه|در\s+صورتی\s+که|در\s+صورت|وگرنه)\s[^()\n]{8,200}?(?:کند|کنند|دهد|دهند|شود|شوند|کنه|کنن|ده|شه|بشه|رود|گردد|برود|بره))\s*\)\s*[.،]?")] private static partial Regex Bracketed();
+    [GeneratedRegex(@"(?<=[\p{L}\u200c](?:کند|کنند|دهد|دهند|شود|شوند|کنه|کنن|ده|شه|گیرد|نویسد))\s*\(\s*(?<c>[^()\n]{8,120})\)\s*[.،]?", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Aside();
+    [GeneratedRegex(@"(?<=[\p{L}\u200c](?:کند|کنند|دهد|دهند|شود|شوند|کنه|کنن|ده|شه|گیرد|نویسد))\s*\(\s*(?<c>(?:اگر|اگه|چنانچه|در\s+صورتی\s+که|در\s+صورت|وگرنه)\s[^()\n]{8,200}?(?:کند|کنند|دهد|دهند|شود|شوند|کنه|کنن|ده|شه|بشه|رود|گردد|برود|بره))\s*\)\s*[.،]?", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Bracketed();
 
     /// <summary>«مدیر مستقیم یک روز، مدیر واحد دو روز و مدیرعامل سه روز برای تأیید وقت دارند»، «مهلت تأیید برای مدیر مستقیم یک روز و برای مدیر واحد دو روز است»: each their own.</summary>
     private string? EachTime()
@@ -263,7 +263,7 @@ internal sealed partial class WaysText
     /// <summary>«اگر رئیس شعبه ظرف دو روز تأیید نکرد، درخواست رد می‌شود», and nobody said before that he does: that is his step, with its deadline.</summary>
     private string? Given(Clause c, SaidActor who, List<int> words, SaidDuration time, int at)
     {
-        if (_text.Clauses.Where((x, k) => k != at && x.At.Count > 0).Any(x => _who.All(x, labelled: true).Any(a => Said.Alike(a.Actor, who.Actor)))) return null;
+        if (_text.Clauses.Where((x, k) => k != at && x.At.Count > 0).Any(x => NamedIn(x).Any(a => Said.Alike(a.Actor, who.Actor)))) return null;
         var deed = Deed(words);
         var verb = Word(words[^1]) switch
         {
@@ -320,10 +320,10 @@ internal sealed partial class WaysText
             var x = _text.Clauses[k];
             if (x.IsCondition || x.IsTime || x.Part != 0) continue;
             // (whoever does it is no part of what they do: «کارشناس وصول»)
-            var named = _who.All(x, labelled: true);
+            var named = NamedIn(x);
             work.AddRange(x.At.Where(i => !named.Any(a => i >= a.From && i <= a.To)));
-            if (Doers(x) is not { Count: > 0 } who) continue;
-            var started = !_text.Clauses.Take(k).Any(y => y is { IsCondition: false, IsTime: false, Part: 0 } && Doers(y).Count > 0);
+            if (DoersOf(x) is not { Count: > 0 } who) continue;
+            var started = !_text.Clauses.Take(k).Any(y => y is { IsCondition: false, IsTime: false, Part: 0 } && DoersOf(y).Count > 0);
             return (who[^1], work, started && (who[^1].Actor.Kind == ActorKinds.Initiator || x.At.Any(i => Lexicon.Enter.Contains(Word(i)))));
         }
         return (null, work, true);

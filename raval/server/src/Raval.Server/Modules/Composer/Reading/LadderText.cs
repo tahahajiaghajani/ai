@@ -408,7 +408,7 @@ internal sealed partial class LadderText
         return last ? at >= to ? to : 0 : at >= to || Breaks(at) ? at : 0;
     }
 
-    [GeneratedRegex(@"^امضا\s+(?:(?:می|ب)[\s\u200c]?)?کن(?:د|ند|ه|ن)$")] private static partial Regex Signs();
+    [GeneratedRegex(@"^امضا\s+(?:(?:می|ب)[\s\u200c]?)?کن(?:د|ند|ه|ن)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Signs();
 
     /// <summary>What a rung says besides its range and who: the work, what is measured, whether it comes on top.</summary>
     private bool Words(Rung r)

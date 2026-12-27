@@ -669,7 +669,7 @@ public static partial class PlanParser
         }
     }
 
-    [GeneratedRegex("^[a-z][a-z0-9_]{0,23}$")] private static partial Regex IdPattern();
+    [GeneratedRegex("^[a-z][a-z0-9_]{0,23}$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex IdPattern();
 
     /// <summary>The model's id as a step id (lower-case Latin, digits, _), or null when it cannot be one.</summary>
     public static string? CleanId(string? raw)
@@ -763,7 +763,7 @@ public static partial class PlanParser
         }
     }
 
-    [GeneratedRegex(@"\[([^\[\]]{1,200})\]")] private static partial Regex InBrackets();
+    [GeneratedRegex(@"\[([^\[\]]{1,200})\]", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex InBrackets();
 
     /// <summary>What is said of a piece of information beside its name — from where to where, how long, what stands there at first, how it is worked out, what it
     /// is held to — kept where a model wrote its forms anew and left it out.</summary>
@@ -1273,7 +1273,7 @@ public static partial class PlanParser
     // ================================================================== durations
 
     [GeneratedRegex(@"(?<n>(?<!\d)\d+(?:[.,]\d+)?|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|بیست|سی)\s*(?<u>روز|ساعت|هفته|ماه|دقیقه|سال|days?|hours?|weeks?|months?|minutes?|years?)",
-        RegexOptions.IgnoreCase)]
+        RegexOptions.IgnoreCase, ReadingTime.PatternMs)]
     private static partial Regex DurationWords();
 
     /// <summary>
@@ -1287,7 +1287,7 @@ public static partial class PlanParser
             ? new PlanMoment(m.Groups["l"].Value.Trim(), length, m.Groups["s"].Value != "+").ToString() : Duration(text);
     }
 
-    [GeneratedRegex(@"^\s*\[(?<l>[^\[\]]{1,200})\]\s*(?<s>[+\-−–])\s*(?<d>[^\[\]]{1,60})$")]
+    [GeneratedRegex(@"^\s*\[(?<l>[^\[\]]{1,200})\]\s*(?<s>[+\-−–])\s*(?<d>[^\[\]]{1,60})$", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex Shifted();
 
     /// <summary>
@@ -1324,7 +1324,7 @@ public static partial class PlanParser
         return iso;
     }
 
-    [GeneratedRegex(@"^(?<n>\d+)(?<u>[DWYH])$")] private static partial Regex ShortIso();
+    [GeneratedRegex(@"^(?<n>\d+)(?<u>[DWYH])$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex ShortIso();
 
     private static double? Number(string s) => s switch
     {

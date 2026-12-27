@@ -12,7 +12,7 @@ namespace Raval.Modules.Composer.Compile;
 internal sealed partial class CompileRun
 {
     /// <summary>One piece of a formula: a label in brackets, a number, or what is done with them.</summary>
-    [GeneratedRegex(@"\G\s*(?:\[(?<l>[^\[\]]{1,200})\]|(?<n>[0-9]{1,15}(?:\.[0-9]{1,6})?)|(?<o>[-+*/()]))")] private static partial Regex FormulaPart();
+    [GeneratedRegex(@"\G\s*(?:\[(?<l>[^\[\]]{1,200})\]|(?<n>[0-9]{1,15}(?:\.[0-9]{1,6})?)|(?<o>[-+*/()]))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex FormulaPart();
 
     private void Formulas()
     {
@@ -123,7 +123,7 @@ internal sealed partial class CompileRun
         return sum;
     }
 
-    [GeneratedRegex(@"^\s*(?<o>[<>]=?)\s*\[(?<l>[^\[\]]{1,200})\]\s*(?:(?<s>[+\-−–])\s*(?<d>[Pp][0-9A-Za-z۰-۹]{1,20})\s*)?$")] private static partial Regex CheckParts();
+    [GeneratedRegex(@"^\s*(?<o>[<>]=?)\s*\[(?<l>[^\[\]]{1,200})\]\s*(?:(?<s>[+\-−–])\s*(?<d>[Pp][0-9A-Za-z۰-۹]{1,20})\s*)?$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex CheckParts();
 
     /// <summary>
     /// What a value is held to of the other information of its form (<see cref="PlanField.Check"/>): «تعداد تحویل‌شده» no more than «تعداد درخواستی». And of two
@@ -185,7 +185,7 @@ internal sealed partial class CompileRun
         ? (int)by.Approximate.TotalDays * (m.Groups["s"].Value == "+" ? 1 : -1) : null;
 
     /// <summary>One comparison of what a field is asked under («[نوع مرخصی] = استعلاجی یا زایمان»).</summary>
-    [GeneratedRegex(@"\G\s*(?:و\s+)?\[(?<l>[^\[\]]{1,200})\]\s*(?<o><=|>=|!=|=|<|>)\s*(?<v>\[[^\[\]]{1,200}\]|[^\[\]]{1,200}?)\s*(?=\s+و\s+\[|$)")] private static partial Regex WhenPart();
+    [GeneratedRegex(@"\G\s*(?:و\s+)?\[(?<l>[^\[\]]{1,200})\]\s*(?<o><=|>=|!=|=|<|>)\s*(?<v>\[[^\[\]]{1,200}\]|[^\[\]]{1,200}?)\s*(?=\s+و\s+\[|$)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex WhenPart();
 
     /// <summary>
     /// What is asked only in one case (<see cref="PlanField.When"/>: «گواهی پزشک» only for «[نوع مرخصی] = استعلاجی»), as the form's own condition: shown then, and required then if it

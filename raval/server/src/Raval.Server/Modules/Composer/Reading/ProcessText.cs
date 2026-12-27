@@ -140,10 +140,10 @@ internal sealed class ProcessText
     private static string Expand(string text)
     {
         foreach (var (pattern, word) in Latin)
-            if (text.AsSpan().ContainsAnyInRange('A', 'z')) text = System.Text.RegularExpressions.Regex.Replace(text, pattern, word, System.Text.RegularExpressions.RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
+            if (text.AsSpan().ContainsAnyInRange('A', 'z')) text = Patterns.Replace(text, pattern, word, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         // «هزینه تمدید > 50 میلیون تومان»
         if (text.AsSpan().IndexOfAny("<>≥≤") >= 0)
-            foreach (var (pattern, word) in Symbols) text = System.Text.RegularExpressions.Regex.Replace(text, pattern, word, System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromSeconds(1));
+            foreach (var (pattern, word) in Symbols) text = Patterns.Replace(text, pattern, word);
         return text;
     }
 

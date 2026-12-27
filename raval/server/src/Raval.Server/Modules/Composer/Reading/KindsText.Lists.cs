@@ -11,9 +11,9 @@ internal static partial class KindsText
 {
     private readonly record struct Bit(string Text, int From, int To);
 
-    [GeneratedRegex(@"[\p{L}\p{M}\u200c]+|[0-9۰-۹]+|[^\s]")] private static partial Regex Bits();
+    [GeneratedRegex(@"[\p{L}\p{M}\u200c]+|[0-9۰-۹]+|[^\s]", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Bits();
     /// <summary>«بقیه را …»: what is done with all that nothing was told of.</summary>
-    [GeneratedRegex(@"(?:^|[.؛;\n،,]\s{0,3}|(?<![\p{L}\u200c])و\s+)(?:(?:برای|در)\s+)?(?:بقیه|سایر|مابقی|باقی)" + End)] private static partial Regex Rest();
+    [GeneratedRegex(@"(?:^|[.؛;\n،,]\s{0,3}|(?<![\p{L}\u200c])و\s+)(?:(?:برای|در)\s+)?(?:بقیه|سایر|مابقی|باقی)" + End, RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Rest();
     /// <summary>Words that are in no kind.</summary>
     private static readonly HashSet<string> Between = Lexicon.Set("را رو که تا به برای با اگر اگه توسط باید چون زیرا هم نیز می در بین هر");
     private static readonly HashSet<string> Copulas = Lexicon.Set("است هست هستند هستن اند باشد باشه باشند");
@@ -29,7 +29,7 @@ internal static partial class KindsText
             var (before, after) = (text[..s.Index], text[(s.Index + s.Length)..].TrimStart('.', '؛', ';', ' '));
             foreach (var (from, to, kinds, thing) in ListsIn(said, after))
                 // («مشتری گواهی انحصار وراثت و تعهدنامه را می‌آورد»: papers somebody brings are no kinds of them)
-                if (Regex.IsMatch(said[Math.Min(to, said.Length)..], @"^\s{0,3}(?:را|رو)" + End) && kinds.All(k => ComposerText.Words(k).Select(Lexicon.Read).ToArray() is { Length: > 0 } w && Lexicon.Handed(w[0], w.Length > 1 ? w[1] : ""))) continue; else
+                if (Patterns.IsMatch(said[Math.Min(to, said.Length)..], @"^\s{0,3}(?:را|رو)" + End) && kinds.All(k => ComposerText.Words(k).Select(Lexicon.Read).ToArray() is { Length: > 0 } w && Lexicon.Handed(w[0], w.Length > 1 ? w[1] : ""))) continue; else
                 // (a sentence that stays tells them once)
                 if (!kinds.Any(k => known.Contains(ComposerText.Norm(k))) && !text.Contains("(" + string.Join("، ", Told(kinds)), StringComparison.Ordinal) && Instead(before, said, after, from, to, kinds, thing) is { } told) return told;
         }
@@ -85,7 +85,7 @@ internal static partial class KindsText
                 else if (n == items.Count - 1) b = Math.Min(b, a + Math.Max(1, items.SkipLast(1).Select((x, k) => k == 0 ? bits.Skip(x.From).Take(x.To - x.From).Count() : x.To - x.From).Skip(items.Count > 2 ? 1 : 0).Append(kinds[0].Split(' ').Length).Min()));
                 if (n == 0) began = a;
                 if (n == items.Count - 1) over = b;
-                kinds.Add(Regex.Replace(Raw(a, b), @"[\s\u200c]اند$", ""));
+                kinds.Add(Patterns.Replace(Raw(a, b), @"[\s\u200c]اند$", ""));
             }
             // («صدور کارت نقدی، کارت خرید و بن‌کارت»: from the word the others begin with)
             if (kinds[0].Split(' ') is { Length: > 1 } head0 && kinds.Skip(1).Select(k => k.Split(' ')[0]).FirstOrDefault(w => Array.IndexOf(head0, w) > 0) is { } shared) { var over0 = Array.IndexOf(head0, shared); kinds[0] = string.Join(' ', head0.Skip(over0)); began += over0; }
@@ -115,7 +115,7 @@ internal static partial class KindsText
 
     /// <summary>The word most often said before these kinds later: «درخواست روزانه را …»، «قرارداد خرید را …».</summary>
     internal static string? Before(string later, List<string> kinds) => kinds
-        .SelectMany(k => Regex.Matches(later, Begin + @"(?<t>" + Word + @")\s+" + string.Join(@"[\s\u200c]+", k.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(Regex.Escape)) + End).Select(m => Singular(m.Groups["t"].Value)))
+        .SelectMany(k => Patterns.Matches(later, Begin + @"(?<t>" + Word + @")\s+" + string.Join(@"[\s\u200c]+", k.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(Regex.Escape)) + End).Select(m => Singular(m.Groups["t"].Value)))
         .Where(t => ComposerText.Norm(t) is var n && !NoThing(n) && !Between.Contains(n) && n is not ("و" or "یا" or "اگر" or "در" or "برای" or "از") && !Verb(n))
         .GroupBy(ComposerText.Norm).OrderByDescending(g => g.Count()).FirstOrDefault()?.First();
 
@@ -147,9 +147,9 @@ internal static partial class KindsText
         return Beside(before, after, label, thing!, Told(kinds));
     }
 
-    [GeneratedRegex(Begin + @"(?<o>" + Word + @")\s+(?:را|رو)\s+(?:(?:در|به|توی)\s+)?(?:یکی\s+از\s+)?(?:(?:این\s+)?" + Count + @"\s+)?(?:دسته|گروه|طبقه|رده|سطح|نوع)(?:[\u200c\s]?های)?\s*[:،]?\s*$")] private static partial Regex Into();
-    [GeneratedRegex(@"^\s*(?:(?:قرار|جای)\s+می[\s\u200c]?(?:دهد|ده|دهند)|می[\s\u200c]?گذار(?:د|ند)|(?:تقسیم|دسته[\s\u200c]?بندی|طبقه[\s\u200c]?بندی|تفکیک|جدا)\s+می[\s\u200c]?(?:کند|کنه|کنند))")] private static partial Regex Puts();
-    [GeneratedRegex(Begin + @"(?<v>(?:مشخص|تعیین|اعلام|انتخاب|معلوم)\s+می[\s\u200c]?(?:کند|کنه|کنند))\s+(?:که\s+)?(?:(?:این|آن|ان)\s+)?(?<x>" + Word + @")?\s*$")] private static partial Regex SaysWhich();
-    [GeneratedRegex(Begin + @"(?<x>" + Named + @"(?:\s+(?!(?:را|رو)" + End + ")" + Word + @"){0,2})\s+(?:را|رو)\s+(?:(?:از\s+(?:بین|میان|فهرست|لیست)|یکی\s+از|بین)\s*(?:گزینه[\s\u200c]?های|موارد)?\s*:?\s*(?<v>)|(?<v>(?:مشخص|تعیین|انتخاب|معلوم|وارد|ثبت|اعلام)\s+می[\s\u200c]?(?:کند|کنه|کنند))\s*:\s*)$")] private static partial Regex FromList();
-    [GeneratedRegex(@"(?:می[\s\u200c]?(?!توان|شو|شه|شن|باش|گرد)\p{L}{2,}|" + Begin + @"(?:کند|کنند|دهد|دهند|کنه|بکند|بدهد|بدهند))" + End)] private static partial Regex DoesSomething();
+    [GeneratedRegex(Begin + @"(?<o>" + Word + @")\s+(?:را|رو)\s+(?:(?:در|به|توی)\s+)?(?:یکی\s+از\s+)?(?:(?:این\s+)?" + Count + @"\s+)?(?:دسته|گروه|طبقه|رده|سطح|نوع)(?:[\u200c\s]?های)?\s*[:،]?\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Into();
+    [GeneratedRegex(@"^\s*(?:(?:قرار|جای)\s+می[\s\u200c]?(?:دهد|ده|دهند)|می[\s\u200c]?گذار(?:د|ند)|(?:تقسیم|دسته[\s\u200c]?بندی|طبقه[\s\u200c]?بندی|تفکیک|جدا)\s+می[\s\u200c]?(?:کند|کنه|کنند))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Puts();
+    [GeneratedRegex(Begin + @"(?<v>(?:مشخص|تعیین|اعلام|انتخاب|معلوم)\s+می[\s\u200c]?(?:کند|کنه|کنند))\s+(?:که\s+)?(?:(?:این|آن|ان)\s+)?(?<x>" + Word + @")?\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex SaysWhich();
+    [GeneratedRegex(Begin + @"(?<x>" + Named + @"(?:\s+(?!(?:را|رو)" + End + ")" + Word + @"){0,2})\s+(?:را|رو)\s+(?:(?:از\s+(?:بین|میان|فهرست|لیست)|یکی\s+از|بین)\s*(?:گزینه[\s\u200c]?های|موارد)?\s*:?\s*(?<v>)|(?<v>(?:مشخص|تعیین|انتخاب|معلوم|وارد|ثبت|اعلام)\s+می[\s\u200c]?(?:کند|کنه|کنند))\s*:\s*)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex FromList();
+    [GeneratedRegex(@"(?:می[\s\u200c]?(?!توان|شو|شه|شن|باش|گرد)\p{L}{2,}|" + Begin + @"(?:کند|کنند|دهد|دهند|کنه|بکند|بدهد|بدهند))" + End, RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex DoesSomething();
 }

@@ -19,21 +19,24 @@ internal sealed partial class Bands
     private const string Of = @"(?:مبلغ|بودجه|ارزش|قیمت|هزینه|رقم|سقف|اعتبار|مدت|تعداد|متراژ|سابقه)";
 
     private const string Are = @"(?:است|هست|هستند)(?![\p{L}\u200c])";
+    /// <summary>Blanks of any kind, given back only before a line break: what may end a sentence in them is only a line break (R7-COST-1).</summary>
+    private const string Blanks = @"(?>[^\S\n]*)(?:\n(?>[^\S\n]*))*";
 
     /// <summary>«کوچک (زیر ۵۰۰ میلیون)».</summary>
-    [GeneratedRegex(Begin + @"(?<n>" + Word + @")(?<s>\s*)\(\s*(?<r>" + Range + @")\s*\)")] private static partial Regex Named();
+    [GeneratedRegex(Begin + @"(?<n>" + Word + @")(?<s>\s*)\(\s*(?<r>" + Range + @")\s*\)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Named();
     /// <summary>«تسهیلات تا ۲۰۰ میلیون تومان خرد، بین ۲۰۰ تا ۵۰۰ میلیون متوسط و بالاتر از آن کلان است»، «تا ۲۰۰ میلیون خرد است و بالاتر از آن کلان».</summary>
-    [GeneratedRegex(@"(?:^|(?<=[.؛\n]))\s*(?:(?<x>(?!" + Compares + End + ")" + Word + @"(?:\s+(?!" + Compares + End + ")" + Word + @")?)\s+)?(?:(?:و|،)?\s*(?<r>" + Compares + @"(?:(?:\s+" + Amount + @"){1,10}?|\s+(?:آن|ان|این)))\s+(?:را\s+)?(?<n>(?!(?:تا|از|و|میلیون|میلیارد|هزار|تومان|تومن|ریال|درصد|روز|ماه|سال|نفر)" + End + ")" + Word + @")(?:\s+" + Are + @")?\s*(?:[،,]\s*)?(?:و\s+)?){2,5}(?:" + Are + @"|حساب\s+می[\s\u200c]?(?:شود|شوند|کنیم)|محسوب\s+می[\s\u200c]?(?:شود|شوند)|می[\s\u200c]?(?:دانیم|گوییم|نامیم)|در\s+نظر\s+می[\s\u200c]?گیریم)?\s*(?=[.؛\n]|$)")] private static partial Regex Said();
-    [GeneratedRegex(@"[^.؟!\n؛;]+")] private static partial Regex Sentence();
-    [GeneratedRegex(Begin + @"(?:بر[\s\u200c]?اساس|از\s+نظر|از\s+لحاظ|به\s+لحاظ|بر[\s\u200c]?حسب|با\s+توجه\s+به)\s+(?<y>" + Of + @"(?:\s+(?!(?:به|دسته|طبقه|تقسیم|سه|دو|چهار|چند|می)" + End + ")" + Word + @")?)")] private static partial Regex By();
-    [GeneratedRegex(Begin + @"(?<y>" + Of + @")(?:\s+(?!(?:و|را|رو|یا|است|باشد|زیر|تا|بالای|بیش|بین|کمتر)" + End + ")" + Word + @")?(?=\s*(?:[،,.]|$)|\s+(?:و|را|رو|ثبت|وارد)" + End + ")")] private static partial Regex Entered();
-    [GeneratedRegex(@"[0-9۰-۹]")] private static partial Regex Digit();
-    [GeneratedRegex(@"\s(?:" + Are + @"|(?:حساب|محسوب|نظر)\s|می[\s\u200c]?(?:دانیم|گوییم|نامیم))")] private static partial Regex IsSo();
+    // (one start for a run of blanks and line breaks, the first it may start at, and its blanks taken once: R7-COST-1)
+    [GeneratedRegex(@"(?:^|(?<=[.؛\n]))(?<!(?:^|[.؛\n])\s*?\n)(?>\s*)(?:(?<x>(?!" + Compares + End + ")" + Word + @"(?:\s+(?!" + Compares + End + ")" + Word + @")?)\s+)?(?:(?:(?:و|،)\s*)?(?<r>" + Compares + @"(?:(?:\s+" + Amount + @"){1,10}?|\s+(?:آن|ان|این)))\s+(?:را\s+)?(?<n>(?!(?:تا|از|و|میلیون|میلیارد|هزار|تومان|تومن|ریال|درصد|روز|ماه|سال|نفر)" + End + ")" + Word + @")(?:\s+" + Are + @")?" + Blanks + @"(?:[،,]" + Blanks + @")?(?:و" + Blanks + @"(?<=\s))?){2,5}(?:" + Are + @"|حساب\s+می[\s\u200c]?(?:شود|شوند|کنیم)|محسوب\s+می[\s\u200c]?(?:شود|شوند)|می[\s\u200c]?(?:دانیم|گوییم|نامیم)|در\s+نظر\s+می[\s\u200c]?گیریم)?\s*(?=[.؛\n]|$)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Said();
+    [GeneratedRegex(@"[^.؟!\n؛;]+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Sentence();
+    [GeneratedRegex(Begin + @"(?:بر[\s\u200c]?اساس|از\s+نظر|از\s+لحاظ|به\s+لحاظ|بر[\s\u200c]?حسب|با\s+توجه\s+به)\s+(?<y>" + Of + @"(?:\s+(?!(?:به|دسته|طبقه|تقسیم|سه|دو|چهار|چند|می)" + End + ")" + Word + @")?)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex By();
+    [GeneratedRegex(Begin + @"(?<y>" + Of + @")(?:\s+(?!(?:و|را|رو|یا|است|باشد|زیر|تا|بالای|بیش|بین|کمتر)" + End + ")" + Word + @")?(?=\s*(?:[،,.]|$)|\s+(?:و|را|رو|ثبت|وارد)" + End + ")", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Entered();
+    [GeneratedRegex(@"[0-9۰-۹]", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Digit();
+    [GeneratedRegex(@"\s(?:" + Are + @"|(?:حساب|محسوب|نظر)\s|می[\s\u200c]?(?:دانیم|گوییم|نامیم))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex IsSo();
 
     /// <summary>«بین ۵۰۰ میلیون و ۲ میلیارد»: two amounts, not one.</summary>
-    [GeneratedRegex(@"(?<=" + Begin + @"بین\s+[0-9۰-۹][^،,.؛()\n]{0,24}?(?:هزار|میلیون|میلیارد|تومان|تومن|ریال|درصد|روز|ماه|سال|نفر))\s+و\s+(?=[0-9۰-۹])")] private static partial Regex Two();
+    [GeneratedRegex(@"(?<=" + Begin + @"بین\s+[0-9۰-۹][^،,.؛()\n]{0,24}?(?:هزار|میلیون|میلیارد|تومان|تومن|ریال|درصد|روز|ماه|سال|نفر))\s+و\s+(?=[0-9۰-۹])", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Two();
     /// <summary>«اگر مبلغ ۲۰۰ تا ۵۰۰ میلیون تومان باشد»، «برای مبالغ ۲۰۰ تا ۵۰۰ میلیون»: from the one to the other, not up to the second alone.</summary>
-    [GeneratedRegex(@"(?=" + Number + @"(?:\s(?:هزار|میلیون|میلیارد))?(?:\s(?:تومان|تومن|ریال))?\s(?:تا|الی)\s" + Number + @"(?:\s(?:هزار|میلیون|میلیارد|تومان|تومن|ریال|درصد)" + End + @"|\s(?:باشد|بود|باشه|است)" + End + @"))(?<!" + Begin + @"(?:بین|از|تا|و|یا|ظرف|طی|حدود)\s)(?<=" + Begin + @"(?:(?:اگر|اگه|چنانچه|در\sصورتی[\s\u200c]?که)\s(?:[^.؛،\n()]{1,50}\s)?|(?:مبالغ|مبلغ|ارزش|قیمت|بودجه|هزینه|رقم|امتیاز|نمره|سقف|وام|تسهیلات|خرید|تراکنش|حواله|چک|فاکتور)(?:[\s\u200c]?های?)?(?:\s(?!(?:بین|از|تا|و|یا|با)" + End + ")" + Word + @"){0,2}\s))")] private static partial Regex From();
+    [GeneratedRegex(@"(?=" + Number + @"(?:\s(?:هزار|میلیون|میلیارد))?(?:\s(?:تومان|تومن|ریال))?\s(?:تا|الی)\s" + Number + @"(?:\s(?:هزار|میلیون|میلیارد|تومان|تومن|ریال|درصد)" + End + @"|\s(?:باشد|بود|باشه|است)" + End + @"))(?<!" + Begin + @"(?:بین|از|تا|و|یا|ظرف|طی|حدود)\s)(?<=" + Begin + @"(?:(?:اگر|اگه|چنانچه|در\sصورتی[\s\u200c]?که)\s(?:[^.؛،\n()]{1,50}\s)?|(?:مبالغ|مبلغ|ارزش|قیمت|بودجه|هزینه|رقم|امتیاز|نمره|سقف|وام|تسهیلات|خرید|تراکنش|حواله|چک|فاکتور)(?:[\s\u200c]?های?)?(?:\s(?!(?:بین|از|تا|و|یا|با)" + End + ")" + Word + @"){0,2}\s))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex From();
     private const string Number = @"(?:(?<![0-9۰-۹.,/٫])[0-9۰-۹]{1,16}(?:[.,/٫][0-9۰-۹]{1,9}){0,6}|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|بیست|سی|چهل|پنجاه|شصت|هفتاد|هشتاد|نود|صد|یکصد|دویست|سیصد|چهارصد|پانصد|ششصد|هفتصد|هشتصد|نهصد)";
     public static string Between(string text) => From().Replace(Two().Replace(text, " تا "), "بین ");
 
@@ -49,7 +52,7 @@ internal sealed partial class Bands
         var said = Said().Match(text);
         var named = Named().Matches(text).Where(m => Digit().IsMatch(m.Groups["r"].Value) && ComposerText.Norm(m.Groups["n"].Value) is { Length: > 1 } n && !Lexicon.Data.Contains(n) && !Lexicon.Finite.Contains(n) && !Lexicon.Jobs.Contains(n)
             // («امتیاز فنی (۰ تا ۵۰) و امتیاز اقتصادی (۰ تا ۵۰)»: what each may be)
-            && !(Regex.Match(text[..m.Index], Begin + @"(?<b>" + Word + @")\s+$") is { Success: true } of && Lexicon.Data.Contains(ComposerText.Norm(of.Groups["b"].Value)))).ToList();
+            && !(Patterns.Match(text[..m.Index], Begin + @"(?<b>" + Word + @")\s+$") is { Success: true } of && Lexicon.Data.Contains(ComposerText.Norm(of.Groups["b"].Value)))).ToList();
         if (named.DistinctBy(m => ComposerText.Norm(m.Groups["r"].Value)).Count() < named.DistinctBy(m => ComposerText.Norm(m.Groups["n"].Value)).Count()) named = [];
         // (said to be so, and no list of who does what: «تا ۲۰۰ میلیون خزانه، بالاتر از آن مدیرعامل»)
         if (said.Success && IsSo().IsMatch(said.Value) && !said.Groups["n"].Captures.Any(n => KindsText.Somebody(n.Value) || Lexicon.Finite.Contains(ComposerText.Norm(n.Value)) || Lexicon.Data.Contains(ComposerText.Norm(n.Value))))
@@ -66,7 +69,7 @@ internal sealed partial class Bands
             if (_of.Count < 2) { _of.Clear(); return text; }
             // («تا ۲۰۰ میلیون خرد است …»، «مبلغ تا ۲۰۰ میلیون خرد است …»: of what is told of them later, «خرید خرد را …»)
             var x = said.Groups["x"].Value;
-            var amount = Regex.IsMatch(x, "^" + Of + End);
+            var amount = Patterns.IsMatch(x, "^" + Of + End);
             Settle(text, said.Value, x.Length == 0 || amount ? KindsText.Before(text[..said.Index] + text[(said.Index + said.Length)..], [.. _of.Select(o => o.Kind)]) ?? "درخواست" : x);
             if (amount) _by = x;
             return (text[..said.Index].TrimEnd() + " " + text[(said.Index + said.Length)..].TrimStart('.', '؛', ' ', '\n')).Trim();
@@ -76,12 +79,12 @@ internal sealed partial class Bands
         if (_of.Count < 2) { _of.Clear(); return text; }
         var sentence = Sentence().Matches(text).First(s => named[0].Index >= s.Index && named[0].Index < s.Index + s.Length);
         // (what they are of: «تسهیلات خرد (…)»، «پروژه‌ها را بر اساس بودجه …»)
-        var before = Regex.Match(text[..named[0].Index], Begin + @"(?<x>" + Word + @")\s+$").Groups["x"].Value;
-        Settle(text, sentence.Value, before.Length > 0 ? before : Regex.Match(sentence.Value, @"^\s*(?:این\s+)?(?<x>" + Word + ")").Groups["x"].Value);
+        var before = Patterns.Match(text[..named[0].Index], Begin + @"(?<x>" + Word + @")\s+$").Groups["x"].Value;
+        Settle(text, sentence.Value, before.Length > 0 ? before : Patterns.Match(sentence.Value, @"^\s*(?:این\s+)?(?<x>" + Word + ")").Groups["x"].Value);
         var plain = Named().Replace(text, m => _of.Any(o => o.Kind == m.Groups["n"].Value) ? m.Groups["n"].Value : m.Value);
         // (a sentence that only tells how they are parted: «… دسته‌بندی می‌کنیم: کوچک، متوسط و بزرگ»)
         var only = Sentence().Matches(plain).First(s => sentence.Index >= s.Index && sentence.Index < s.Index + Math.Max(1, s.Length));
-        return Regex.IsMatch(only.Value, @"(?:دسته[\s\u200c]?بندی|طبقه[\s\u200c]?بندی|تقسیم|تفکیک|جدا)\s+(?:می[\s\u200c]?)?(?:کنیم|شود|شوند|کنند)|(?:داریم|هستند|است)\s*:|:\s*" + string.Join(@"\s*[،,]?\s*(?:و\s+)?", _of.Select(o => Regex.Escape(o.Kind))) + @"\s*$")
+        return Patterns.IsMatch(only.Value, @"(?:دسته[\s\u200c]?بندی|طبقه[\s\u200c]?بندی|تقسیم|تفکیک|جدا)\s+(?:می[\s\u200c]?)?(?:کنیم|شود|شوند|کنند)|(?:داریم|هستند|است)\s*:|:\s*" + string.Join(@"\s*[،,]?\s*(?:و\s+)?", _of.Select(o => Regex.Escape(o.Kind))) + @"\s*$")
             ? (plain[..only.Index].TrimEnd() + " " + plain[(only.Index + only.Length)..].TrimStart('.', '؛', ' ', '\n')).Trim() : plain;
     }
 
@@ -90,12 +93,12 @@ internal sealed partial class Bands
     {
         if (_of.Count == 0) return text;
         var one = string.Join("|", _of.Select(o => Regex.Escape(o.Kind)));
-        return Between(Regex.Replace(text, Regex.Escape(_label) + $@"\s+(?<o>(?:{one})(?:\s+یا\s+(?:{one}))*)\s+باشد", m => string.Join(" یا ", Regex.Split(m.Groups["o"].Value, @"\s+یا\s+").Select(o => $"{_by} {_of.First(x => x.Kind == o).Range} باشد"))));
+        return Between(Patterns.Replace(text, Regex.Escape(_label) + $@"\s+(?<o>(?:{one})(?:\s+یا\s+(?:{one}))*)\s+باشد", m => string.Join(" یا ", Patterns.Split(m.Groups["o"].Value, @"\s+یا\s+").Select(o => $"{_by} {_of.First(x => x.Kind == o).Range} باشد"))));
     }
 
-    [GeneratedRegex(@"[0-9۰-۹](?:(?!\s(?:تا|الی|و)\s)[^،,()])*$")] private static partial Regex Last();
-    [GeneratedRegex("تومان|تومن|ریال")] private static partial Regex Currency();
-    [GeneratedRegex(@"(?:هزار|میلیون|میلیارد)$")] private static partial Regex Scaled();
+    [GeneratedRegex(@"[0-9۰-۹](?:(?!\s(?:تا|الی|و)\s)[^،,()])*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Last();
+    [GeneratedRegex("تومان|تومن|ریال", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Currency();
+    [GeneratedRegex(@"(?:هزار|میلیون|میلیارد)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Scaled();
 
     private void Add(string kind, string range)
     {
@@ -106,7 +109,7 @@ internal sealed partial class Bands
     {
         // («تا ۲۰۰ میلیون تومان خرد، بین ۲۰۰ تا ۵۰۰ میلیون متوسط»: one currency)
         if (_of.Select(o => Currency().Match(o.Range)).FirstOrDefault(m => m.Success) is { } money) for (var k = 0; k < _of.Count; k++) if (Scaled().IsMatch(_of[k].Range)) _of[k] = (_of[k].Kind, _of[k].Range + " " + money.Value);
-        _label = "نوع " + Regex.Replace(thing.Trim(), @"[\u200c\s]?ها(?:ی)?$", "");
+        _label = "نوع " + Patterns.Replace(thing.Trim(), @"[\u200c\s]?ها(?:ی)?$", "");
         _by = By().Match(sentence) is { Success: true } by ? by.Groups["y"].Value.Trim() : Entered().Matches(text).FirstOrDefault() is { } entered ? entered.Groups["y"].Value : "مبلغ";
     }
 }

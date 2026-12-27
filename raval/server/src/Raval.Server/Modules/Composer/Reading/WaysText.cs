@@ -752,7 +752,7 @@ internal sealed partial class WaysText : IWayWords
         if (!m.Has(name)) return "";
         var words = m.Words(name).ToList();
         if (words[0] is "چون" or "زیرا" || !(Asks(words) || words.Any(w => w is "روز" or "ساعت" or "هفته" or "ماه" or "وقت" or "مهلت" or "تومان" or "ریال" or "پیامک" or "ایمیل" or "خبر"))) return "";
-        return " و " + System.Text.RegularExpressions.Regex.Replace(m[name], @"^\s*[،,؛]?\s*(?:و\s+)?", "");
+        return " و " + Patterns.Replace(m[name], @"^\s*[،,؛]?\s*(?:و\s+)?", "");
     }
 
     // ------------------------------------------------------------------ plain forms that take more than a line
@@ -765,9 +765,9 @@ internal sealed partial class WaysText : IWayWords
     private static string Theirs(string s) => TheirEnding().Replace(s, "");
 
     /// <summary>«رضا محمدی اداره مالی»: somebody, and of what office.</summary>
-    [GeneratedRegex(@"^(?:آقای|خانم|جناب)?\s*(?<n>\p{L}[\p{L}\u200c]*(?:\s+(?!از\s|اداره|واحد|شعبه|مدیریت|بخش)\p{L}[\p{L}\u200c]*){0,2})\s*(?:از\s+)?(?<u>(?:اداره|واحد|شعبه|مدیریت|بخش)\s.+)?$")] private static partial Regex OfOffice();
-    [GeneratedRegex(@"^\s*(?:آقای|خانم|جناب)\s+")] private static partial Regex Untitled();
-    [GeneratedRegex(@"(?<=\p{L})[\u200c]?(?:اش|شان|شون)(?=\s)|(?<=\p{L}{3})(?:شان|شون)(?=\s)")] private static partial Regex TheirEnding();
+    [GeneratedRegex(@"^(?:آقای|خانم|جناب)?\s*(?<n>\p{L}[\p{L}\u200c]*(?:\s+(?!از\s|اداره|واحد|شعبه|مدیریت|بخش)\p{L}[\p{L}\u200c]*){0,2})\s*(?:از\s+)?(?<u>(?:اداره|واحد|شعبه|مدیریت|بخش)\s.+)?$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex OfOffice();
+    [GeneratedRegex(@"^\s*(?:آقای|خانم|جناب)\s+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Untitled();
+    [GeneratedRegex(@"(?<=\p{L})[\u200c]?(?:اش|شان|شون)(?=\s)|(?<=\p{L}{3})(?:شان|شون)(?=\s)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex TheirEnding();
 
     /// <summary>What a work is on, as its object («مدارک» → «مدارک را»).</summary>
     private static string Object(string on) => on.Length == 0 || ComposerText.Norm(on) is "نهایی" ? "" : ComposerText.Words(on)[^1] == "را" ? on : on + " را";
@@ -779,7 +779,7 @@ internal sealed partial class WaysText : IWayWords
         var first = m.Approves("who") ? "" : $"{m["who"]} تأیید می‌کند.";
         // (what waits is said by itself too, or nothing in particular waits: «کار جلو نمی‌رود»)
         if (m.Named("rest") is not { } waits || m.Acts(waits)) return first;
-        var rest = System.Text.RegularExpressions.Regex.Replace(m["rest"].Replace("نباید ", "", StringComparison.Ordinal), @"(?<!\p{L})نمی(?=[\s\u200c])", "می");
+        var rest = Patterns.Replace(m["rest"].Replace("نباید ", "", StringComparison.Ordinal), @"(?<!\p{L})نمی(?=[\s\u200c])", "می");
         return $"{first} سپس {Done(rest)}".Trim();
     }
 
@@ -1164,7 +1164,7 @@ internal sealed partial class WaysText : IWayWords
         // «خوب شده، فقط چند تا اصلاح: …»
         On("^ {x}? ،? فقط/ولی/اما? چند/یک/دو/سه تا/مورد/نکته? اصلاح/تغییر/نکته/ایراد/مورد دارد/داره/هست/لازم_است/کوچک? ، {rest$}", m => m.Words("x").Count() <= 4 && m.Named("x") is null && !m.Words("x").Any(w => Lexicon.Work.Contains(w)) ? m["rest"] : null),
         // «کسی که نوع همکاری‌اش تدریس است لازم نیست پیش کارشناس حقوقی برود»
-        On("^ کسی/کسانی/هرکس/هر_کس/ان_هایی/انهایی/کارمندی/همکاری که {cond} <is> لازم/نیازی/نیاز نیست که? پیش/نزد/به/سراغ/برای? {who} برود/بروند/بره/برن/ارجاع_شود/فرستاده_شود/برسد {y$}?", m => m.Words("cond").Count() <= 7 ? $"کار {m["who"]} فقط وقتی لازم است که {Theirs(m["cond"])} نباشد{(m.Has("y") ? ". " + System.Text.RegularExpressions.Regex.Replace(m["y"], @"^\s*[،,؛]?\s*(?:و\s+)?", "") : "")}" : null),
+        On("^ کسی/کسانی/هرکس/هر_کس/ان_هایی/انهایی/کارمندی/همکاری که {cond} <is> لازم/نیازی/نیاز نیست که? پیش/نزد/به/سراغ/برای? {who} برود/بروند/بره/برن/ارجاع_شود/فرستاده_شود/برسد {y$}?", m => m.Words("cond").Count() <= 7 ? $"کار {m["who"]} فقط وقتی لازم است که {Theirs(m["cond"])} نباشد{(m.Has("y") ? ". " + Patterns.Replace(m["y"], @"^\s*[،,؛]?\s*(?:و\s+)?", "") : "")}" : null),
         // «تأیید مدیر امور شعب فقط برای ساختمان‌هایی باشد که سال ساختشان قبل از ۱۳۷۰ است، بقیه مستقیم بروند برای نصب»
         On("^ {ok} {who} فقط/تنها برای/مال/مخصوص {x} باشد/باشه/است/لازم_است/لازم_باشد که {cond} <is> ،? و? <rest> {y$}", m => m.Words("x").Count() <= 4 && m.Words("cond").Count() <= 9 && !m.Words("y").Any(w => Lexicon.Approve.Contains(w)) ? $"{m["ok"]} {m["who"]} فقط وقتی لازم است که {Theirs(m["cond"])} باشد" : null),
         On("^ {ok} {who} فقط/تنها برای/مال/مخصوص {x} باشد/باشه/است/لازم_است/لازم_باشد که {cond} <is> $", m => m.Words("x").Count() <= 4 && m.Words("cond").Count() <= 9 ? $"{m["ok"]} {m["who"]} فقط وقتی لازم است که {Theirs(m["cond"])} باشد" : null),

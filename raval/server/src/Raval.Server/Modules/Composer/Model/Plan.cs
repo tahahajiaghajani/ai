@@ -104,7 +104,7 @@ public sealed partial record PlanMoment(string Label, string? Shift = null, bool
     /// <summary>In a <see cref="PlanReminder"/>: the deadline of its step.</summary>
     public const string Deadline = "مهلت";
 
-    [System.Text.RegularExpressions.GeneratedRegex(@"^\s*\[\s*(?<l>[^\[\]]{1,200}?)\s*\]\s*(?:(?<s>[+\-−–])\s*(?<d>[Pp][0-9A-Za-z۰-۹.]{1,30})\s*)?$")]
+    [System.Text.RegularExpressions.GeneratedRegex(@"^\s*\[\s*(?<l>[^\[\]]{1,200}?)\s*\]\s*(?:(?<s>[+\-−–])\s*(?<d>[Pp][0-9A-Za-z۰-۹.]{1,30})\s*)?$", System.Text.RegularExpressions.RegexOptions.None, ReadingTime.PatternMs)]
     private static partial System.Text.RegularExpressions.Regex Written();
 
     /// <summary>The moment a deadline or a wait says; null for a length of time (or anything else).</summary>

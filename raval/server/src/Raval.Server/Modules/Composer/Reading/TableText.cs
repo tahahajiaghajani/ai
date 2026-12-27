@@ -16,41 +16,41 @@ internal static partial class TableText
     private const string Holds = @"(?:که\s+)?(?:شامل|حاوی|مشتمل\s+بر|متشکل\s+از|دارای\s+ستون[\s\u200c]?های|با\s+ستون[\s\u200c]?های)(?:\s+(?:ستون[\s\u200c]?های|فیلدهای|موارد))?\s*:?";
 
     /// <summary>«جدولی شامل …»، «جدول هزینه‌ها با ستون‌های …»، «اقلام درخواستی شامل …»، «فهرست کالاها شامل …».</summary>
-    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<n>(?:(?:یک|یه)\s+)?جدول(?:ی)?(?:\s+" + Word + @"){0,4}|(?:فهرست|لیست|ریز)\s+" + Word + @"(?:\s+" + Word + @"){0,2}|اقلام(?:\s+" + Word + @"){0,3})\s+" + Holds + @"\s*(?<x>" + Items + @")(?=\s+(?:را|رو)(?!\p{L})|\s*(?:[.؛;\n]|$)|\s+(?:است|باشد|باشه|دارد|داشته|می[\s\u200c]?باشد)(?!\p{L}))")]
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<n>(?:(?:یک|یه)\s+)?جدول(?:ی)?(?:\s+" + Word + @"){0,4}|(?:فهرست|لیست|ریز)\s+" + Word + @"(?:\s+" + Word + @"){0,2}|اقلام(?:\s+" + Word + @"){0,3})\s+" + Holds + @"\s*(?<x>" + Items + @")(?=\s+(?:را|رو)(?!\p{L})|\s*(?:[.؛;\n]|$)|\s+(?:است|باشد|باشه|دارد|داشته|می[\s\u200c]?باشد)(?!\p{L}))", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex Holding();
 
     /// <summary>«در یک جدول نام کالا، تعداد و قیمت را وارد می‌کند».</summary>
-    [GeneratedRegex(@"(?<!\p{L})(?:در|داخل|توی|به[\s\u200c]صورت)\s+(?<n>(?:(?:یک|یه)\s+)?جدول(?:ی)?(?:\s+" + Word + @"){0,2}?)\s*،?\s+(?<x>" + Items + @")\s+(?:را|رو)\s+(?=" + Enters + ")")]
+    [GeneratedRegex(@"(?<!\p{L})(?:در|داخل|توی|به[\s\u200c]صورت)\s+(?<n>(?:(?:یک|یه)\s+)?جدول(?:ی)?(?:\s+" + Word + @"){0,2}?)\s*،?\s+(?<x>" + Items + @")\s+(?:را|رو)\s+(?=" + Enters + ")", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex Within();
 
     /// <summary>«برای هر قلم نام، تعداد و قیمت را وارد می‌کند».</summary>
-    [GeneratedRegex(@"(?<!\p{L})(?:برای\s+)?(?:هر|تک[\s\u200c]?تک)\s+(?<of>قلم|کالا|ردیف|قطعه|هزینه|ضامن|عضو|نفر|دستگاه|فرزند|فاکتور|محصول|جنس|دارایی|شاهد|شریک|سهامدار|شرکت[\s\u200c]?کننده)(?:\s+(?:درخواستی|خریداری[\s\u200c]?شده|موردنیاز|مورد\s+نیاز))?\s*،?\s+(?<x>" + Items + @")\s+(?:را|رو)\s+(?=(?:هم\s+|نیز\s+)?" + Enters + ")")]
+    [GeneratedRegex(@"(?<!\p{L})(?:برای\s+)?(?:هر|تک[\s\u200c]?تک)\s+(?<of>قلم|کالا|ردیف|قطعه|هزینه|ضامن|عضو|نفر|دستگاه|فرزند|فاکتور|محصول|جنس|دارایی|شاهد|شریک|سهامدار|شرکت[\s\u200c]?کننده)(?:\s+(?:درخواستی|خریداری[\s\u200c]?شده|موردنیاز|مورد\s+نیاز))?\s*،?\s+(?<x>" + Items + @")\s+(?:را|رو)\s+(?=(?:هم\s+|نیز\s+)?" + Enters + ")", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex Each();
 
     /// <summary>«فهرست کالاها را با نام، تعداد و قیمت هر کدام ثبت می‌کند».</summary>
-    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<n>(?:فهرست|لیست|ریز)\s+" + Word + @"(?:\s+" + Word + @"){0,2}|اقلام(?:\s+" + Word + @"){0,2}|جدول\s+" + Word + @"(?:\s+" + Word + @"){0,2})\s+(?:را|رو)\s+(?:همراه\s+)?(?:با|به\s+همراه|شامل)\s+(?<x>" + Items + @")\s+(?<each>(?:هر[\s\u200c]?(?:کدام|یک|کدوم|قلم|ردیف|کالا))\s+)?(?=" + Enters + ")")]
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<n>(?:فهرست|لیست|ریز)\s+" + Word + @"(?:\s+" + Word + @"){0,2}|اقلام(?:\s+" + Word + @"){0,2}|جدول\s+" + Word + @"(?:\s+" + Word + @"){0,2})\s+(?:را|رو)\s+(?:همراه\s+)?(?:با|به\s+همراه|شامل)\s+(?<x>" + Items + @")\s+(?<each>(?:هر[\s\u200c]?(?:کدام|یک|کدوم|قلم|ردیف|کالا))\s+)?(?=" + Enters + ")", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex Told();
 
     /// <summary>«هزینه‌ها را در یک جدول با ستون‌های تاریخ، شرح و مبلغ وارد می‌کند».</summary>
-    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<n>" + Word + @"(?:\s+" + Word + @"){0,2})\s+(?:را|رو)\s+(?:در|داخل|توی|به[\s\u200c]صورت)\s+(?:(?:یک|یه)\s+)?جدول(?:ی)?\s+(?:" + Holds + @"|با)\s*(?<x>" + Items + @")\s+(?=" + Enters + ")")]
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<n>" + Word + @"(?:\s+" + Word + @"){0,2})\s+(?:را|رو)\s+(?:در|داخل|توی|به[\s\u200c]صورت)\s+(?:(?:یک|یه)\s+)?جدول(?:ی)?\s+(?:" + Holds + @"|با)\s*(?<x>" + Items + @")\s+(?=" + Enters + ")", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex Into();
 
     private const string Of = @"(?:قلم|کالا|ردیف|سطر|قطعه|هزینه|ضامن|عضو|نفر|دستگاه|فرزند|فاکتور|محصول|جنس|وسیله|مورد|دارایی|شاهد|شریک|سهامدار|کارمند|همکار)";
     private const string EachOf = @"(?:برای\s+|از\s+)?(?:(?:هر|تک[\s\u200c]?تک)\s+" + Of + @"|هر[\s\u200c]?کدام|هر[\s\u200c]?کدوم|هر[\s\u200c]?یک)";
     /// <summary>«فهرست وسایل را وارد می‌کند، برای هر قلم شماره اموال، نام و سال خرید»، «… ثبت می‌کند؛ برای هر قلم نام و تعداد نوشته می‌شود»: what each of the list just told of holds.</summary>
-    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<n>(?:فهرست|لیست|ریز)\s+" + Word + @"(?:\s+" + Word + @"){0,2}?|اقلام(?:\s+" + Word + @"){0,2}?)\s+(?<v>(?:را|رو)\s+(?:هم\s+)?(?:" + Enters + @"|می[\s\u200c]?فرست|بفرست|ارسال|ارائه)\p{L}*(?:\s+(?:می[\s\u200c]?)?(?:کن|نمای|ده)\p{L}+)?)\s*[،؛:]\s*(?:و\s+)?" + EachOf + @"\s*:?\s+(?<x>" + Items + @")(?:\s+(?:(?:را|رو)\s+)?(?:هم\s+)?(?:نوشته|ثبت|وارد|ذکر|درج|مشخص)\s+(?:(?:می[\s\u200c]?)?(?:شود|شه|گردد|کند|کنند|کنه))|\s+(?:را|رو)\s+(?:هم\s+)?(?:می[\s\u200c]?|ب)?نویس(?:د|ند|ه))?(?=\s*(?:[.؛\n]|$))")]
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?<n>(?:فهرست|لیست|ریز)\s+" + Word + @"(?:\s+" + Word + @"){0,2}?|اقلام(?:\s+" + Word + @"){0,2}?)\s+(?<v>(?:را|رو)\s+(?:هم\s+)?(?:" + Enters + @"|می[\s\u200c]?فرست|بفرست|ارسال|ارائه)\p{L}*(?:\s+(?:می[\s\u200c]?)?(?:کن|نمای|ده)\p{L}+)?)\s*[،؛:]\s*(?:و\s+)?" + EachOf + @"\s*:?\s+(?<x>" + Items + @")(?:\s+(?:(?:را|رو)\s+)?(?:هم\s+)?(?:نوشته|ثبت|وارد|ذکر|درج|مشخص)\s+(?:(?:می[\s\u200c]?)?(?:شود|شه|گردد|کند|کنند|کنه))|\s+(?:را|رو)\s+(?:هم\s+)?(?:می[\s\u200c]?|ب)?نویس(?:د|ند|ه))?(?=\s*(?:[.؛\n]|$))", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex Then();
     /// <summary>«فهرست وسایل (برای هر قلم شماره اموال، نام، سال خرید)».</summary>
-    [GeneratedRegex(@"(?<=\p{L}\s*)\(\s*" + EachOf + @"\s*:?\s+(?<x>[^()\n]{4,160})\)")] private static partial Regex Inside();
+    [GeneratedRegex(@"(?<=\p{L}\s*)\(\s*" + EachOf + @"\s*:?\s+(?<x>[^()\n]{4,160})\)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Inside();
     /// <summary>«جلوی هر قلم ارزش کارشناسی می‌نویسد»، «قیمت هر قلم را ثبت می‌کند»: of each of what was listed before.</summary>
-    [GeneratedRegex(@"(?<!\p{L})(?:جلوی|جلو|مقابل|روبه[\s\u200c]?روی|کنار|برای)\s+(?:هر|تک[\s\u200c]?تک)\s+(?<of>" + Of + @")\s+(?<x>" + Word + @"(?:\s+" + Word + @"){0,3}?(?:\s+و\s+" + Word + @"(?:\s+" + Word + @"){0,2}?)?)\s+(?:(?:را|رو)\s+)?(?:هم\s+)?(?=" + Enters + ")")]
+    [GeneratedRegex(@"(?<!\p{L})(?:جلوی|جلو|مقابل|روبه[\s\u200c]?روی|کنار|برای)\s+(?:هر|تک[\s\u200c]?تک)\s+(?<of>" + Of + @")\s+(?<x>" + Word + @"(?:\s+" + Word + @"){0,3}?(?:\s+و\s+" + Word + @"(?:\s+" + Word + @"){0,2}?)?)\s+(?:(?:را|رو)\s+)?(?:هم\s+)?(?=" + Enters + ")", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex Before();
-    [GeneratedRegex(@"(?<!\p{L})(?<x>(?:ساعت|تاریخ|قیمت|مبلغ|ارزش|تعداد|وضعیت|نتیجه|نمره|امتیاز|هزینه|شماره|کد|سریال|نظر)(?:\s+" + Word + @"){0,3}?(?:\s+و\s+" + Word + @"(?:\s+" + Word + @"){0,2}?)?)\s+(?:هر|تک[\s\u200c]?تک)\s+(?<of>" + Of + @")\s+(?:را|رو)\s+(?:هم\s+)?(?=" + Enters + ")")]
+    [GeneratedRegex(@"(?<!\p{L})(?<x>(?:ساعت|تاریخ|قیمت|مبلغ|ارزش|تعداد|وضعیت|نتیجه|نمره|امتیاز|هزینه|شماره|کد|سریال|نظر)(?:\s+" + Word + @"){0,3}?(?:\s+و\s+" + Word + @"(?:\s+" + Word + @"){0,2}?)?)\s+(?:هر|تک[\s\u200c]?تک)\s+(?<of>" + Of + @")\s+(?:را|رو)\s+(?:هم\s+)?(?=" + Enters + ")", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex OfEach();
 
     /// <summary>What parts them: a comma or «و», outside brackets («وضعیت (سالم، معیوب)» is one).</summary>
-    [GeneratedRegex(@"\s*(?:،\s*(?:و\s+)?|\sو\s+)(?![^()]*\))")] private static partial Regex Between();
-    [GeneratedRegex(@"\s*\([^()]*\)")] private static partial Regex Beside();
+    [GeneratedRegex(@"\s*(?:،\s*(?:و\s+)?|\sو\s+)(?![^()]*\))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Between();
+    [GeneratedRegex(@"\s*\([^()]*\)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Beside();
 
     /// <summary>What several of each are called.</summary>
     private static readonly Dictionary<string, string> Several = new()
@@ -81,7 +81,7 @@ internal static partial class TableText
     {
         var before = text[..m.Index];
         var many = Several.GetValueOrDefault(m.Groups["of"].Value, "شرکت‌کنندگان");
-        return Regex.IsMatch(before, @"(?<!\p{L})(?:فهرست|لیست|ریز|جدول|اقلام)(?!\p{L})") || before.Contains(many + " (", StringComparison.Ordinal) ? many : null;
+        return Patterns.IsMatch(before, @"(?<!\p{L})(?:فهرست|لیست|ریز|جدول|اقلام)(?!\p{L})") || before.Contains(many + " (", StringComparison.Ordinal) ? many : null;
     }
 
     /// <summary>«جدول ارزش کارشناسی اقلام (شرح، ارزش کارشناسی) را »: a table of its own, by whoever writes it later.</summary>
@@ -99,7 +99,7 @@ internal static partial class TableText
         var head = "";
         foreach (var item in items)
         {
-            if (Regex.Match(item, @"^((?:ساعت|تاریخ|زمان)(?:\s+واقعی)?)\s+\p{L}") is { Success: true } h) head = h.Groups[1].Value;
+            if (Patterns.Match(item, @"^((?:ساعت|تاریخ|زمان)(?:\s+واقعی)?)\s+\p{L}") is { Success: true } h) head = h.Groups[1].Value;
             else if (head.Length > 0 && item is "رفتن" or "رفت" or "خروج" or "پایان" or "برگشت" or "بازگشت" or "اتمام" or "انتها") { yield return $"{head} {item}"; continue; }
             yield return item;
         }

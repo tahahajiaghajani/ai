@@ -12,15 +12,15 @@ internal static partial class IfText
     private const string Yes1 = @"(?:تأیید|تایید|قبول|موافقت|موافق|تصویب|پذیرفته)";
     private const string No1 = @"(?:مخالفت|مخالف|رد|نپذیر\p{L}*|" + Yes1 + @"\s{1,3}ن\p{L}{1,8})";
 
-    [GeneratedRegex(Begin + @"(?<r>نتیجه|جواب|پاسخ|تصمیم)\s{1,3}هر[\s\u200c]?(?:چه|چی)(?:\s{1,3}که)?\s{1,3}(?:بود|باشد|باشه|شد|بشه|شود|هست)" + End + @"\s{0,3}[،,]?\s{0,3}")] private static partial Regex Whatever();
-    [GeneratedRegex(Begin + @"(?:(?<r>نتیجه|درخواست|پرونده)\s{1,3})?(?:خواه|چه)\s{1,3}" + Yes1 + Did + @"\s{0,3}(?:[،,]\s{0,3})?(?:و\s{1,3})?(?:خواه|چه)\s{1,3}(?:" + No1 + @"|نه|ن(?:شود|شد|شه|باشد|کند|کرد))" + End + Did + @"\s{0,3}[،,]?\s{0,3}")] private static partial Regex OneOrOther();
+    [GeneratedRegex(Begin + @"(?<r>نتیجه|جواب|پاسخ|تصمیم)\s{1,3}هر[\s\u200c]?(?:چه|چی)(?:\s{1,3}که)?\s{1,3}(?:بود|باشد|باشه|شد|بشه|شود|هست)" + End + @"\s{0,3}[،,]?\s{0,3}", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Whatever();
+    [GeneratedRegex(Begin + @"(?:(?<r>نتیجه|درخواست|پرونده)\s{1,3})?(?:خواه|چه)\s{1,3}" + Yes1 + Did + @"\s{0,3}(?:[،,]\s{0,3})?(?:و\s{1,3})?(?:خواه|چه)\s{1,3}(?:" + No1 + @"|نه|ن(?:شود|شد|شه|باشد|کند|کرد))" + End + Did + @"\s{0,3}[،,]?\s{0,3}", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex OneOrOther();
     [GeneratedRegex(@"\s{0,3}[،,]?\s{0,3}(?:و\s{1,3})?(?<![\p{L}\u200c])حتی\s{1,3}(?:(?:اگر|اگه|وقتی|(?:زمانی|در\s{1,3}صورتی)[\s\u200c]{0,2}که)\s{1,3}[^.؛\n،,]{0,80}?(?<![\p{L}\u200c])" + No1 + @"|در\s{1,3}صورت\s{1,3}(?:رد|مخالفت|عدم\s{1,3}" + Yes1 + "))" + End + Did
-        + @"(?:\s{0,3}[،,]?\s{0,3}که\s{1,3}در\s{1,3}(?:آن|ان|این)\s{1,3}(?:صورت|حالت)\s{1,3}(?<y>[^.؛\n]{3,90}))?(?=\s{0,3}(?:[.؛\n]|$))")] private static partial Regex Even();
+        + @"(?:\s{0,3}[،,]?\s{0,3}که\s{1,3}در\s{1,3}(?:آن|ان|این)\s{1,3}(?:صورت|حالت)\s{1,3}(?<y>[^.؛\n]{3,90}))?(?=\s{0,3}(?:[.؛\n]|$))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Even();
     /// <summary>«نتیجه در هر صورت به متقاضی پیامک می‌شود»: said first, as it is read.</summary>
-    [GeneratedRegex(Begin + @"(?<r>(?:نتیجه|جواب|پاسخ|تصمیم)(?:\s{1,3}(?:درخواست|نهایی|کار|بررسی))?)\s{1,3}(?<w>در\s{1,3}هر\s{1,3}(?:صورت|حال|دو\s{1,3}صورت|دو\s{1,3}حالت|سه\s{1,3}حالت))\s{1,3}")] private static partial Regex InTheMiddle();
-    [GeneratedRegex(@"(?:علت|دلیل)(?:ش|\s|$)")] private static partial Regex ItsReason();
+    [GeneratedRegex(Begin + @"(?<r>(?:نتیجه|جواب|پاسخ|تصمیم)(?:\s{1,3}(?:درخواست|نهایی|کار|بررسی))?)\s{1,3}(?<w>در\s{1,3}هر\s{1,3}(?:صورت|حال|دو\s{1,3}صورت|دو\s{1,3}حالت|سه\s{1,3}حالت))\s{1,3}", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex InTheMiddle();
+    [GeneratedRegex(@"(?:علت|دلیل)(?:ش|\s|$)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex ItsReason();
     /// <summary>Where whatever is told of it begins: after what somebody else does before it in the same sentence.</summary>
-    [GeneratedRegex(@"(?:می[\s\u200c]?(?:کند|کنند|کنه|دهد|دهند|ده|شود|شوند|شه|نویسد|زند)|کند|شود)\s{0,3}(?:[،,]\s{0,3}(?:و\s{1,3})?|\s{1,3}?و\s{1,3})(?:بعد\s{1,3}|سپس\s{1,3})?")] private static partial Regex AfterDeed();
+    [GeneratedRegex(@"(?:می[\s\u200c]?(?:کند|کنند|کنه|دهد|دهند|ده|شود|شوند|شه|نویسد|زند)|کند|شود)\s{0,3}(?:[،,]\s{0,3}(?:و\s{1,3})?|\s{1,3}?و\s{1,3})(?:بعد\s{1,3}|سپس\s{1,3})?", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex AfterDeed();
 
     /// <summary>The text with «در هر صورت» for what only says that it is done either way.</summary>
     internal static string AnyWay(string text, List<string>? notes)
@@ -46,8 +46,8 @@ internal static partial class IfText
     private const string Someone = @"[\p{L}\u200c]+(?:\s[\p{L}\u200c]+){0,4}?";
     private const string Not = @"(?:اگ(?:ر|ه)\s{1,3})?(?:نداشت|نبود|نباشد|نباشه|نشد|نداره|ندارد|نداشته\s{1,3}باش(?:د|ه))\s{0,3}[،,]?";
     /// <summary>«مسئول رفاه اگر واحد خالی داشت، شماره‌اش را می‌زند، اگر نداشت، ردش می‌کند»; also with «اگر» before who it is.</summary>
-    [GeneratedRegex(@"(?<=(?:^|[.؛\n،,])\s{0,3}(?:(?:و|بعد|سپس)\s{1,3})?)(?:(?<w>" + Someone + @")\s{1,3}(?:هم\s{1,3})?اگ(?:ر|ه)|اگ(?:ر|ه)\s{1,3}(?<w>" + Someone + @"))\s{1,3}(?<c>[^.؛\n،,]{2,60}?\s(?:داشت|داشته\s{1,3}باش(?:د|ه)|بود|باشد|باشه|شد))\s{0,3}[،,]?\s{1,3}(?<a>[^.؛\n]{3,120}?)\s{0,3}[،,]?\s{0,3}(?:و\s{1,3})?(?:" + Not + @"|وگرنه|والا|در\s{1,3}غیر\s{1,3}این[\s\u200c]?صورت)\s{0,3}[،,]?\s{0,3}(?:(?:درخواست|تقاضا|آن|اون)(?:ش)?\s{1,3}(?:را|رو)\s{1,3})?رد(?:ش)?\s{1,3}(?:می[\s\u200c]?(?:کند|کنه|شود|شه)|کند|شود)(?=\s{0,3}(?:[.؛\n]|$))")] private static partial Regex HasOrRefuses();
-    [GeneratedRegex(@"(?<h>شماره|نام|کد|آدرس|نشانی|مبلغ|تاریخ|محل)(?:\u200c?(?:ش|اش))(?=\s)")] private static partial Regex Its();
+    [GeneratedRegex(@"(?<=(?:^|[.؛\n،,])\s{0,3}(?:(?:و|بعد|سپس)\s{1,3})?)(?:(?<w>" + Someone + @")\s{1,3}(?:هم\s{1,3})?اگ(?:ر|ه)|اگ(?:ر|ه)\s{1,3}(?<w>" + Someone + @"))\s{1,3}(?<c>[^.؛\n،,]{2,60}?\s(?:داشت|داشته\s{1,3}باش(?:د|ه)|بود|باشد|باشه|شد))\s{0,3}[،,]?\s{1,3}(?<a>[^.؛\n]{3,120}?)\s{0,3}[،,]?\s{0,3}(?:و\s{1,3})?(?:" + Not + @"|وگرنه|والا|در\s{1,3}غیر\s{1,3}این[\s\u200c]?صورت)\s{0,3}[،,]?\s{0,3}(?:(?:درخواست|تقاضا|آن|اون)(?:ش)?\s{1,3}(?:را|رو)\s{1,3})?رد(?:ش)?\s{1,3}(?:می[\s\u200c]?(?:کند|کنه|شود|شه)|کند|شود)(?=\s{0,3}(?:[.؛\n]|$))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex HasOrRefuses();
+    [GeneratedRegex(@"(?<h>شماره|نام|کد|آدرس|نشانی|مبلغ|تاریخ|محل)(?:\u200c?(?:ش|اش))(?=\s)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Its();
 
     /// <summary>Whoever goes on where something is so and refuses where it is not decides there: that is their approval, and what they write besides is entered in it.</summary>
     private static string Decides(string text, IReadOnlyList<(string Kind, string Name)> names, List<string>? notes)

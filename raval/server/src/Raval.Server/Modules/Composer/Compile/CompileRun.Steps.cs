@@ -10,7 +10,7 @@ namespace Raval.Modules.Composer.Compile;
 // task done by hand).
 internal sealed partial class CompileRun
 {
-    [GeneratedRegex("^[a-z][a-z0-9_-]{1,60}$")]
+    [GeneratedRegex("^[a-z][a-z0-9_-]{1,60}$", RegexOptions.None, ReadingTime.PatternMs)]
     private static partial Regex KeyPattern();
 
     /// <summary>

@@ -23,16 +23,16 @@ internal static partial class SpokenText
     /// <summary>Places called by a name («کدوم شرکت» → نام شرکت).</summary>
     private static readonly HashSet<string> Called = Lexicon.Set("شرکت رستوران مدرسه فروشگاه هتل موسسه بانک دوره کتاب سازمان مشتری همکار");
 
-    [GeneratedRegex(@"^\s*من\s[^.\n]{2,60}?\sهستم\s*\.")] private static partial Regex IAm();
-    [GeneratedRegex(@"(?<!\p{L})(?:مدیرمون|مدیرم|مدیرمان|رئیسم|رییسم|رئیسمون|رییسمون|رئیسمان|سرپرستم|سرپرستمون)(?!\p{L})")] private static partial Regex MyManager();
-    [GeneratedRegex(@"(?<!\p{L})(?:به|برای|واسه)\s+(?:خود\s+)?من(?!\p{L})|(?<!\p{L})(?:به|برای|واسه)\s+خودم(?!\p{L})|(?<!\p{L})بهم(?=\s+(?:خبر|پیام|بگن|بگه|اطلاع|زنگ|پیامک|ایمیل))|(?<!\p{L})برام(?!\p{L})")] private static partial Regex ToMe();
-    [GeneratedRegex(@"(?<!\p{L})(?:خودم|من)(?!\p{L})")] private static partial Regex Me();
-    [GeneratedRegex(@"(?<!\p{L})(?:همون|همان)[\s\u200c]*(?:بچه[\s\u200c]*)?ها(?!\p{L})")] private static partial Regex ThoseSame();
-    [GeneratedRegex(@"(?<!\p{L})(?:گفت|بگه|بگوید|گفتن)\s+نه(?!\p{L})(?:\s+که\s+هیچی)?")] private static partial Regex SaidNo();
-    [GeneratedRegex(@"(?<!\p{L})تحویلم(?!\p{L})")] private static partial Regex HandedToMe();
-    [GeneratedRegex(@"(?<!\p{L})(?<w>\p{L}{2,})ه\s+یا\s+نه(?!\p{L})")] private static partial Regex OrNot();
+    [GeneratedRegex(@"^\s*من\s[^.\n]{2,60}?\sهستم\s*\.", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex IAm();
+    [GeneratedRegex(@"(?<!\p{L})(?:مدیرمون|مدیرم|مدیرمان|رئیسم|رییسم|رئیسمون|رییسمون|رئیسمان|سرپرستم|سرپرستمون)(?!\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex MyManager();
+    [GeneratedRegex(@"(?<!\p{L})(?:به|برای|واسه)\s+(?:خود\s+)?من(?!\p{L})|(?<!\p{L})(?:به|برای|واسه)\s+خودم(?!\p{L})|(?<!\p{L})بهم(?=\s+(?:خبر|پیام|بگن|بگه|اطلاع|زنگ|پیامک|ایمیل))|(?<!\p{L})برام(?!\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex ToMe();
+    [GeneratedRegex(@"(?<!\p{L})(?:خودم|من)(?!\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Me();
+    [GeneratedRegex(@"(?<!\p{L})(?:همون|همان)[\s\u200c]*(?:بچه[\s\u200c]*)?ها(?!\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex ThoseSame();
+    [GeneratedRegex(@"(?<!\p{L})(?:گفت|بگه|بگوید|گفتن)\s+نه(?!\p{L})(?:\s+که\s+هیچی)?", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex SaidNo();
+    [GeneratedRegex(@"(?<!\p{L})تحویلم(?!\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex HandedToMe();
+    [GeneratedRegex(@"(?<!\p{L})(?<w>\p{L}{2,})ه\s+یا\s+نه(?!\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex OrNot();
     /// <summary>One sentence run into the next: a verb, then «اگه …» or «بعد …» without a mark.</summary>
-    [GeneratedRegex(@"(?<=(?:\p{L}*(?:کنه|کنن|کنم|بدن|بده|بشه|شد|بود|بدونه|بنویسه|بنویسن|بیاد|بشن|میشه|نبود|بکنم|تمومه|بزنه))\s)(?=(?:اگه|اگر|بعد|بعدش|بعدم|سپس)\s)")] private static partial Regex RunOn();
+    [GeneratedRegex(@"(?<=(?:\p{L}*(?:کنه|کنن|کنم|بدن|بده|بشه|شد|بود|بدونه|بنویسه|بنویسن|بیاد|بشن|میشه|نبود|بکنم|تمومه|بزنه))\s)(?=(?:اگه|اگر|بعد|بعدش|بعدم|سپس)\s)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex RunOn();
 
     /// <summary>The wish as a description, or null when nobody tells it about themselves.</summary>
     /// <param name="names">Names of the directory: where somebody else's part begins.</param>
@@ -77,13 +77,13 @@ internal static partial class SpokenText
         ["میومد"] = "میاد", ["میکرد"] = "میکنه", ["میگفت"] = "میگه", ["میکردن"] = "میکنن", ["میداد"] = "میده", ["میدادن"] = "میدن", ["میشد"] = "میشه", ["میرفت"] = "میره", ["مینوشت"] = "مینویسه", ["میذاشت"] = "میذاره", ["میزد"] = "میزنه", ["میفرستاد"] = "میفرسته",
     };
 
-    [GeneratedRegex(@"(?<!\p{L})می\u200c?(?:ومد|کردن|کرد|گفت|دادن|داد|شد|رفت|نوشت|ذاشت|زد|فرستاد)(?!\p{L})")] private static partial Regex Wished();
+    [GeneratedRegex(@"(?<!\p{L})می\u200c?(?:ومد|کردن|کرد|گفت|دادن|داد|شد|رفت|نوشت|ذاشت|زد|فرستاد)(?!\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Wished();
     /// <summary>«که اگه گم شد دستمون به یه جایی بند باشه»: what for.</summary>
-    [GeneratedRegex(@"\s(?:که|تا)\s+(?:اگه|اگر)\s[^.،!؟?\n]{3,70}?(?:باشه|باشد|نشه|نشود|باشیم|بشه)(?!\p{L})")] private static partial Regex WhatFor();
+    [GeneratedRegex(@"\s(?:که|تا)\s+(?:اگه|اگر)\s[^.،!؟?\n]{3,70}?(?:باشه|باشد|نشه|نشود|باشیم|بشه)(?!\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex WhatFor();
     /// <summary>«بعد جلسه هم که پسش دادم خودم ثبت کنم»: when.</summary>
-    [GeneratedRegex(@"\s(?:هم\s+)?که\s+[^.،!؟?\n]{2,24}?(?:دادم|گرفتم|کردم|رفتم|اومدم|آوردم)\s+(?=متقاضی(?!\p{L}))")] private static partial Regex WhenIDid();
+    [GeneratedRegex(@"\s(?:هم\s+)?که\s+[^.،!؟?\n]{2,24}?(?:دادم|گرفتم|کردم|رفتم|اومدم|آوردم)\s+(?=متقاضی(?!\p{L}))", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex WhenIDid();
     /// <summary>«اگه از ده نفر بیشتر بودن …»: they were.</summary>
-    [GeneratedRegex(@"(?<=(?:اگه|اگر)\s[^.،!؟?\n]{2,40}\s)بودن(?!\p{L})")] private static partial Regex TheyWere();
+    [GeneratedRegex(@"(?<=(?:اگه|اگر)\s[^.،!؟?\n]{2,40}\s)بودن(?!\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex TheyWere();
 
     /// <summary>The verb of the first thing whoever tells it would write down.</summary>
     private static int? Wish(ProcessText read)
@@ -231,7 +231,7 @@ internal static partial class SpokenText
     }
 
     /// <summary>Words that end so themselves («سفارش»، «آموزش»، «فروش»، «بخش»).</summary>
-    [GeneratedRegex(@"(?:ارش|یرش|رزش|وزش|روش|ایش|اهش|وهش|ردش|انش|نجش|وشش|کشش|ترش|خش|قش|فش)$")] private static partial Regex OfItself();
+    [GeneratedRegex(@"(?:ارش|یرش|رزش|وزش|روش|ایش|اهش|وهش|ردش|انش|نجش|وشش|کشش|ترش|خش|قش|فش)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex OfItself();
 
     private static string Worth(string noun) => ComposerText.Norm(noun) switch { "خرج" or "خرجش" => "هزینه", "پول" or "پولش" => "مبلغ", _ => noun };
 

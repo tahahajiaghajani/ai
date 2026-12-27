@@ -363,6 +363,13 @@ Commit runs in the person's own request.
 `Sure` is a reading without the first three. A text the rules stumble over is one they do not read: the kind of the
 exception is logged, never the text.
 
+**What a reading costs** is bounded by the length of the text, whatever it is made of. Before any rule reads it, what carries no meaning is
+folded (`PlainText.Fold`: three or more blanks, half-spaces or invisible marks in a row are one, more than two line breaks are two) — in
+the reading's copy only: the person's own words beside each step are taken from the text as they wrote it. Every pattern has a limit of
+time per match (`ReadingTime.PatternMs`) and a reading one of its own (`ReadingTime.Whole`); a step past either is not taken, the reading
+goes on without it, and the person is told that a part of the text was not read and how to write it (`ReadingTime.Note`; the reading is
+then not `Sure`, so a model reads it too where there is one). The steps left are logged, never the text; nothing is thrown at the person.
+
 **Holding a model to the text** (`ComposerReader.Hold`, `TextEvidence`): from a model's plan everything the text does not say is taken
 out — a deadline, an amount, a notice, a person nobody named — and the plan is scored by the share of the text it holds.
 
@@ -852,9 +859,13 @@ step is theirs, by their whole name and no word more. Before it was made several
 `A_text_made_to_be_slow_is_not` reads the longest text the API takes, made of the words the rules look at most (a second or two; «مبلغ و مبلغ و …» took a minute until a sentence had an end and
 the name of a unit a length), and
 `HeuristicPlannerTests` gives the heuristic planner the same length of spaces after «اگر» (its amount condition reads a field of up to twelve words
-between runs of space, so a run is read once). `No_pattern_tries_a_long_run_every_way` puts every regular expression of the composer on runs of spaces, digits and letters and on
+between runs of space, so a run is read once). `No_pattern_tries_a_long_run_every_way` puts every regular expression of the composer on runs of spaces, line breaks, digits and letters and on
 its own words over and over: a group that may begin with the spaces that another before it may end with tries every way of sharing them, so it begins with `[^\s…]`, or the
-pattern looks behind for the beginning of the run.
+pattern looks behind for the beginning of the run. `No_pattern_grows_faster_than_its_text` reads every pattern on half the longest text and on the
+longest, of line breaks, blank lines and blanks with list marks and connectives, as the reading folds them (and the patterns of round 7's
+findings as written): none takes much more than twice as long on twice the text. `ReadingCostTests` reads texts made to be slow — empty lines,
+blanks after «توش», «و», «مرحله اول:», «آغازگر», «ضمنا», a hundred and more late conditions — in about the time of an ordinary text of the
+same length, and a step past its time as a note to the person.
 
 **Live run** (never a gate). `LiveScenarioTests` scores a real model on the scenarios through the pipeline and writes a report: `RAVAL_LIVE_AI` (an
 OpenAI-compatible address), `RAVAL_LIVE_MODEL`, `RAVAL_LIVE_SCENARIOS`, `RAVAL_LIVE_REPORT`, `RAVAL_LIVE_TIMEOUT` (seconds), `RAVAL_LIVE_FOLDER` (other

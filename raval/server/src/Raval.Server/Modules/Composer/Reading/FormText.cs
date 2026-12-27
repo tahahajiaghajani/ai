@@ -34,11 +34,11 @@ internal static partial class FormText
 
     /// <summary>«فرم اعلام مفقودی کارت (شماره پرسنلی، تاریخ مفقودی، محل مفقودی)»: the list in parentheses. An item holds no «،», so the commas
     /// split the list one way only: a long list that is not closed, or is followed by more, is not tried in every split of them.</summary>
-    [GeneratedRegex(@"^\s*([^\s()،:.][^()،:\n.]{3,79}?)\s*\(([^()،]*(?:،[^()،]*){2,})\)\s*\.?\s*$", RegexOptions.None, 1000)] private static partial Regex InParentheses();
+    [GeneratedRegex(@"^\s*([^\s()،:.][^()،:\n.]{3,79}?)\s*\(([^()،]*(?:،[^()،]*){2,})\)\s*\.?\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex InParentheses();
 
     public static FormOutline Read(string description)
     {
-        (description, var worked) = WorkedOut.Take(description);
+        (description, var worked) = WorkedOut.Take(PlainText.Fold(description));
         var text = new ProcessText(FieldRule.Beside(TableText.Rewrite(InParentheses().Replace(description, "$1: $2"))));
         var sections = new List<Section> { new(null) };
         string? title = null;

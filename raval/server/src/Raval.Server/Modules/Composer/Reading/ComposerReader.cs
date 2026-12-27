@@ -29,8 +29,11 @@ public sealed class ReadPlan
     public Dictionary<string, string> StepIds { get; init; } = [];
     /// <summary>How well the plan fits the text (<see cref="TextEvidence.Score"/>).</summary>
     public double Fit { get; init; }
+    /// <summary>The steps of the reading that ran out of time (<see cref="ReadingTime"/>): what they would have read is not read, and the
+    /// person is told so (<see cref="ReadingTime.Note"/>, the first of <see cref="Notes"/>).</summary>
+    public List<string> Lost { get; init; } = [];
     /// <summary>Everything the text says is in the plan, and nothing in it is a guess: no model could add to it.</summary>
-    public bool Sure => Unread.Count == 0 && UnreadInstructions.Count == 0 && Doubts.Count == 0;
+    public bool Sure => Unread.Count == 0 && UnreadInstructions.Count == 0 && Doubts.Count == 0 && Lost.Count == 0;
 }
 
 /// <summary>What <see cref="IComposerReader.Hold"/> took out of a model's plan, and how well the rest fits the text.</summary>
@@ -63,7 +66,13 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
 
     public async Task<ReadPlan?> Read(UserContext who, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids, CatalogSnapshot catalog, IReadOnlyList<PlanField>? proposed = null, CancellationToken ct = default)
     {
-        try { return Read(await Names(who, description, instructions, ct), description, instructions, name, ids, catalog, proposed ?? []); }
+        try
+        {
+            var read = Read(await Names(who, description, instructions, ct), description, instructions, name, ids, catalog, proposed ?? []);
+            // (the steps, never the words: they are the person's own)
+            if (read is { Lost.Count: > 0 }) log.LogWarning("A description took the rules past their time; not read: {Steps}", string.Join(", ", read.Lost));
+            return read;
+        }
         catch (Exception e) when (Stumbled(e)) { return null; }
     }
 
@@ -73,7 +82,13 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
     /// person's own). The form agent's reading (<see cref="Drafts.FormDrafts"/>) goes by it too.</summary>
     internal static bool Stumbled(Exception e, ILogger log)
     {
-        if (e is not (ArgumentException or InvalidOperationException or IndexOutOfRangeException or NullReferenceException or KeyNotFoundException or ArithmeticException or System.Text.RegularExpressions.RegexMatchTimeoutException))
+        if (ReadingTime.Out(e))
+        {
+            // (a pattern or the whole reading past its time, outside the steps that are left then: the model, or the sentences, read it)
+            log.LogWarning("A description took the rules past their time: {Kind} at {Where}", e.GetType().Name, e.StackTrace?.Split('\n').FirstOrDefault(l => l.Contains(nameof(Raval), StringComparison.Ordinal))?.Trim());
+            return true;
+        }
+        if (e is not (ArgumentException or InvalidOperationException or IndexOutOfRangeException or NullReferenceException or KeyNotFoundException or ArithmeticException))
             return false;
         log.LogError("The rules failed on a description: {Kind} at {Where}", e.GetType().Name, e.StackTrace?.Split('\n').FirstOrDefault(l => l.Contains(nameof(Raval), StringComparison.Ordinal))?.Trim());
         return true;
@@ -81,6 +96,8 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
 
     private static ReadPlan? Read(IReadOnlyList<DirectoryHint> names, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids, CatalogSnapshot catalog, IReadOnlyList<PlanField> proposed)
     {
+        // (a reading has a limit of time of its own: past it, the steps left are not taken and the person is told)
+        using var time = ReadingTime.Start();
         var reading = Reading(names, description, instructions, proposed);
         if (ReadingPlanner.Make(reading, ids) is not { } read) return null;
         var plan = read.Plan;
@@ -125,7 +142,7 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
         return new ReadPlan
         {
             Quotes = SaidIn.Of(plan, description, instructions, words),
-            Plan = plan, Notes = [.. read.Notes.Distinct()], Unread = unread, Doubts = [.. read.Doubts], StepIds = read.Ids, Fit = evidence.Score(plan, start), NoStartFields = start.Count == 0 && !known, Proposed = [.. standing.Select(f => f.Label)],
+            Plan = plan, Notes = [.. reading.Lost.Count > 0 ? [ReadingTime.Note] : Array.Empty<string>(), .. read.Notes.Distinct()], Lost = [.. reading.Lost], Unread = unread, Doubts = [.. read.Doubts], StepIds = read.Ids, Fit = evidence.Score(plan, start), NoStartFields = start.Count == 0 && !known, Proposed = [.. standing.Select(f => f.Label)],
             UnreadInstructions = [.. reading.Changes.Where(c => c.Kind == SaidChange.Unread).Select(c => c.Said).Distinct()],
             Done = [.. reading.Changes.Select(c => Told(c, read)).OfType<string>().Distinct()],
         };
