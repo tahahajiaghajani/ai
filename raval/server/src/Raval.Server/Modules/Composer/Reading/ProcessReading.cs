@@ -245,7 +245,10 @@ internal sealed partial class ProcessReading
     {
         if (Passages.FirstOrDefault(p => p.Act == Act.Start) is not { Due: { } due } starts) return;
         starts.Due = null;
-        var said = Text.Durations.FirstOrDefault(d => ProcessText.SameTime(d.Iso, due) && Text.PartOf(d.From) == 0);
+        bool Its(SaidDuration d) => starts.Clauses.Any(c => c.At.Contains(d.From));
+        var said = Text.Durations.Where(d => ProcessText.SameTime(d.Iso, due) && Text.PartOf(d.From) == 0).OrderBy(d => Its(d) ? 0 : 1).FirstOrDefault();
+        // («تأیید با اوست و مهلتش دو روز است»: said of something else, and nobody knows of what)
+        if (said is not null && !Its(said) && Text.ClauseAt(said.From) is var of && !Words(of.At).Any(w => Lexicon.Enter.Contains(w) || w is "درخواست" or "تقاضا" or "ارسال" or "تحویل" or "ارایه")) { Unplaced.Add(Text.Raw(of.At)); return; }
         Remarks.Add($"شرح می‌گوید «{Pipeline.PlanParser.Short(Text.Raw(said is null ? starts.Clauses[0].At : Text.ClauseAt(said.From).At), 100)}»؛ پرونده با همین ثبت شروع می‌شود، پس برای آن مهلتی گذاشته نشد. اگر دیر ثبت شدنش مهم است، تاریخ آن را هم در فرم بخواهید.");
     }
 
@@ -3271,6 +3274,8 @@ internal sealed partial class ProcessReading
             var clause = Text.ClauseAt(d.From);
             // («نظر مدیریت دربارهٔ این توصیه تا پانزده روز دیگر اعلام شود»: words that were left out)
             if (d.Scope == SaidDuration.Step && _left.Contains(clause.Index) && !_deadlines.Any(x => x.Clause.Index == clause.Index) && !Passages.Any(p => p.Clauses.Any(c => c.Index == clause.Index))) continue;
+            // («تا پایان مهلت ارسال پیشنهاد صبر می‌کنیم»: how long the wait is, and nobody's deadline)
+            if (Passages.Any(p => p.Act == Act.Wait && p.Pause is { } pause && ProcessText.SameTime(pause, d.Iso) && p.Clauses.Any(c => c.At.Contains(d.From)))) continue;
             var before = Passages.Where(p => p.Person && p.Clauses.Any(c => c.Index < clause.Index)).ToList();
             // («همه باید ظرف سه روز پاسخ بدهند»)
             var all = _deadlines.Any(x => x.Clause.Index == clause.Index && x.Who.Count == 0 && OfThem(x.Clause) == 0);

@@ -80,6 +80,9 @@ public sealed class PlanStep
     public PlanNotice? Notice { get; set; }
     /// <summary>wait: ISO 8601 duration, or the day it waits for (<see cref="PlanMoment"/>).</summary>
     public string? Wait { get; set; }
+    /// <summary>wait: a length of time that is counted in working time («۱۰ روز کاری»), not by the clock.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool WaitWorking { get; set; }
     /// <summary>operation: what to do.</summary>
     public PlanOperation? Operation { get; set; }
     /// <summary>decision/parallel: the branches (their steps hold no branches of their own).</summary>

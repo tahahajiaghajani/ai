@@ -133,7 +133,7 @@ internal sealed partial class CompileRun
             else
             {
                 step.ActorResolved = true;
-                if (s.Kind == StepKinds.Wait) step.Due = s.DueText ?? (IsoDurationOf(s.Plan.Wait) is { } wait ? CompileText.Duration(wait, false) : null);
+                if (s.Kind == StepKinds.Wait) step.Due = s.DueText ?? (IsoDurationOf(s.Plan.Wait) is { } wait ? CompileText.Duration(wait, s.Plan.WaitWorking) : null);
                 if (s.Kind == StepKinds.Operation && s.OperationTitle is { } title) step.Actor = $"سامانه («{title}»)";
             }
             list.Add(step);

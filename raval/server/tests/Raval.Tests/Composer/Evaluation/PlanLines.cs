@@ -49,7 +49,7 @@ internal static class PlanLines
         else if (s.Actor is { Kind: not ActorKinds.System }) parts.Add(Who(s.Actor));
         if (s.Fills.Count > 0) parts.Add("{" + string.Join("، ", s.Fills.Select(f => f + people.GetValueOrDefault(f, ""))) + "}");
         if (s.Due is { } due) parts.Add("due " + due);
-        if (s.Wait is { } wait) parts.Add(wait);
+        if (s.Wait is { } wait) parts.Add(wait + (s.WaitWorking ? " working" : ""));
         if (s.OnlyIf is { } on) parts.Add("if " + Condition(on));
         if (s.OnReject is { } back) parts.Add("reject " + (s.RejectTo is { } where ? "to " + where : back));
         if (s.Escalation is { } late) parts.Add($"late {late.After} {late.Action}{(late.To is { } to ? " " + Who(to) : "")}");

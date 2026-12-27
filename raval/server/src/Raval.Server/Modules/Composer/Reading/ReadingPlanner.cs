@@ -917,7 +917,7 @@ internal sealed partial class ReadingPlanner
                 return [new PlanStep { Id = NextId(), Kind = StepKinds.Notify, Name = NoticeName(p), Notice = new PlanNotice { To = to, Channel = p.Channel ?? "inbox", Message = Message(p) } }];
             }
             case Act.Wait:
-                return [new PlanStep { Id = NextId(), Kind = StepKinds.Wait, Name = "انتظار " + (p.Pause is null ? "" : DurationWords(p.Pause)), Wait = p.Pause }];
+                return [new PlanStep { Id = NextId(), Kind = StepKinds.Wait, Name = "انتظار " + (p.Pause is null ? "" : DurationWords(p.Pause) + (_reading.InWorkingTime(p) ? " کاری" : "")), Wait = p.Pause, WaitWorking = _reading.InWorkingTime(p) }];
             case Act.End:
                 return [new PlanStep { Id = NextId(), Kind = StepKinds.End, Name = "پایان" }];
             case Act.System:

@@ -321,6 +321,7 @@ public static partial class PlanParser
             OnlyIf = Condition(o["onlyIf"] ?? o["condition"], nested: false),
             Outcomes = Labels(o["outcomes"], MaxOutcomes).Where(x => OutcomeKey(x) is null).ToList(),
             Wait = When(Str(o["wait"]) ?? Str(o["duration"])),
+            WaitWorking = Bool(o["waitWorking"]),
         };
         var notice = o["notice"] as JsonObject;
         if (notice is not null || kind == StepKinds.Notify)

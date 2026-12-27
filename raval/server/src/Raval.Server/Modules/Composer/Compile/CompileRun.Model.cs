@@ -134,7 +134,7 @@ internal sealed partial class CompileRun
                 return [];
             case StepKinds.Wait:
             {
-                var timer = AddNode(s.NodeId, "timer", s.Name, null, s);
+                var timer = AddNode(s.NodeId, "timer", s.Name, s.Plan.WaitWorking && PlanMoment.Of(s.Plan.Wait) is null ? new JsonObject { ["businessTime"] = true } : null, s);
                 timer.Value = WaitFor(s);
                 Enter(s, timer.Id, incoming, entered);
                 return [new Exit(timer.Id)];
@@ -172,7 +172,7 @@ internal sealed partial class CompileRun
             Error("bad_duration", $"برای «{s.Name}» گفته نشده چه مدت منتظر می‌ماند.", s.Id);
             return "P1D";
         }
-        return Duration(s.Plan.Wait, $"زمان انتظار «{s.Name}»", s.Id, working: false)?.ToString() ?? "P1D";
+        return Duration(s.Plan.Wait, $"زمان انتظار «{s.Name}»", s.Id, working: s.Plan.WaitWorking)?.ToString() ?? "P1D";
     }
 
     /// <summary>The form a node shows and what may be entered in it there. Of a form that is only described

@@ -46,7 +46,7 @@ internal sealed partial class Moments
     /// <summary>Verbs a day may be called by («تاریخ رفت»، «ساعت برگشت»).</summary>
     private static readonly HashSet<string> Goings = Lexicon.Set("رفت برگشت بازگشت آمد پرداخت خرید فروش گذشت");
 
-    [GeneratedRegex(@"(?<![\p{L}\u200c])(?:(?:تا|در|سر|همان|همون|مهلت|از)[\s\u200c:]+(?:(?:پایان|آخر|انتهای|روز|خود|همان|همون|همین|آن|اون|این)\s+){0,2}(?:تاریخ|سررسید|موعد|زمان|روز|موقع)|(?:قبل|پیش|بعد|پس|زودتر)\s+از\s|مانده\s+(?:به|تا)\s|تا\s+(?:پایان|آخر|انتهای)\s+(?:همان|همون|همین|ساعت|وقت|روز|امروز)|(?:همان|همون|همین)\s+روز|(?<![\p{L}\u200c])امروز(?![\p{L}\u200c]))")]
+    [GeneratedRegex(@"(?<![\p{L}\u200c])(?:(?:تا|در|سر|همان|همون|مهلت|از)[\s\u200c:]+(?:(?:پایان|آخر|انتهای|روز|خود|همان|همون|همین|آن|اون|این)\s+){0,2}(?:تاریخ|سررسید|موعد|زمان|روز|موقع)|(?:قبل|پیش|بعد|پس|زودتر)\s+از\s|مانده\s+(?:به|تا)\s|تا\s+(?:پایان|آخر|انتهای)\s+(?:همان|همون|همین|ساعت|وقت|روز|امروز)|تا\s+(?:پایان|شروع|آغاز|اتمام|انقضای|برگزاری)\s+\p{L}|(?:همان|همون|همین)\s+روز|(?<![\p{L}\u200c])امروز(?![\p{L}\u200c]))")]
     private static partial Regex Any();
 
     /// <summary>The text with its days written as lengths of time; the same text where it speaks of none.</summary>
@@ -77,7 +77,8 @@ internal sealed partial class Moments
                 continue;
             }
             // (a day that is written down later, or in the same breath, is not known yet: «یک ماه قبل از انقضا نام ساختمان و تاریخ انقضا را ثبت می‌کند»)
-            if (At(t, i, of is null ? [.. days.Where(d => d.At < i && t.SentenceOf(d.At) < t.SentenceOf(i))] : days) is { } found)
+            // («با تاریخ سررسید ثبت می‌کند و خزانه‌دار تا تاریخ سررسید پرداخت می‌کند»: somebody wrote it down before, in the same sentence)
+            if (At(t, i, of is null ? [.. days.Where(d => d.At < i && (t.SentenceOf(d.At) < t.SentenceOf(i) || Written(t, d.At, i)))] : days) is { } found)
             {
                 var number = Number(text);
                 var one = new One(PersianText.ToPersianDigits(number), $"P{number}D", found.Moment, t.Raw(found.Then, found.To), t.Raw(found.From, found.To), found.Until);
@@ -95,6 +96,14 @@ internal sealed partial class Moments
             done = t.Tokens[to].End;
         }
         return sb.Append(t.Source.AsSpan(done)).ToString();
+    }
+
+    /// <summary>Somebody enters something between two words of one sentence: the verb of it stands there.</summary>
+    private static bool Written(ProcessText t, int from, int to)
+    {
+        for (var k = from + 1; k < to; k++)
+            if (Lexicon.Enter.Contains(t.Word(k)) && Enumerable.Range(k + 1, 2).Any(j => j < to && (Lexicon.Finite.Contains(t.Word(j)) || Lexicon.JoinedVerb(t.Word(j))) && (t.Tokens[Math.Min(j + 1, t.Tokens.Count - 1)].Comma || t.Word(j + 1) is "و" or "سپس" or "بعد")) ) return true;
+        return false;
     }
 
     private string Number(string text)
@@ -149,6 +158,8 @@ internal sealed partial class Moments
         foreach (var d in days) if (Same(d.Words, i)) return (d, i + d.Words.Length - 1);
         // («موعد تحویل» of «تاریخ تحویل»، «زمان جلسه» of «تاریخ و ساعت جلسه»)
         if (head > 0 && t.Word(i) != "روز" && t.Word(i) != "سررسید") foreach (var d in days.Where(d => d.Rest.Length > 0 && d.Words.Length > 1 || d.Words is ["سررسید"])) if (Same(d.Rest, i + head)) return (d, i + head + d.Rest.Length - 1);
+        // («تا شروع مرخصی» of «تاریخ شروع مرخصی»، «تا پایان مأموریت»: what it is the day of, said whole)
+        if (plain) foreach (var d in days.Where(d => d.Rest.Length > 1 && d.Words.Length > d.Rest.Length)) if (Same(d.Rest, i)) return (d, i + d.Rest.Length - 1);
         if (plain && t.Word(i) != "سررسید") return null;
         foreach (var d in days.Where(d => d.Words.Length > 1)) if (Same(d.Rest, i) && !(plain && d.Rest.Length == 1 && Vague.Contains(d.Rest[0]))) return (d, i + d.Rest.Length - 1);
         return null;
@@ -308,7 +319,9 @@ internal sealed partial class Moments
         // «مهلت خرید همان تاریخ تحویل است»، «مهلت: تاریخ سررسید»
         if (w == "مهلت")
             for (var k = i + 1; In(k) && k - i < 9; k++)
-                if (Heads.Contains(t.Word(k)) && t.Word(k) is not "روز" and not "مهلت" && Match(t, k, days, plain: true) is { } day && (!In(day.To + 1) || t.Word(day.To + 1) is "است" or "هست" or "باشد" or "باشه" or "میباشد" or "می"))
+                // («مهلتش تا دو روز قبل از تاریخ شروع است»: so long before it)
+                if (t.Durations.FirstOrDefault(d => d.From == k) is { } so && t.Word(so.To + 1) is "قبل" or "پیش" or "بعد" or "پس" or "زودتر" or "مانده") return null;
+                else if (Heads.Contains(t.Word(k)) && t.Word(k) is not "روز" and not "مهلت" && Match(t, k, days, plain: true) is { } day && (!In(day.To + 1) || t.Word(day.To + 1) is "است" or "هست" or "باشد" or "باشه" or "میباشد" or "می"))
                     return new Found(In(k - 1) && t.Word(k - 1) is "همان" or "تا" ? k - 1 : k, k, day.To, new PlanMoment(day.Day.Label), false, Bare: true);
         return null;
     }

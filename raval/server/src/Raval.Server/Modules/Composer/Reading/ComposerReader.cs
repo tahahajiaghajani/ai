@@ -180,6 +180,8 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
     {
         var evidence = new TextEvidence(reading);
         var dropped = Drop(plan, evidence);
+        // («۱۰ روز کاری صبر می‌کنیم»: what a wait is counted in is the text's to say)
+        foreach (var s in PlanParser.Flatten(plan.Steps).Where(s => s is { Kind: StepKinds.Wait, Wait: not null })) s.WaitWorking = reading.InWorkingTime(s.Wait!);
         // (its forms come later: what the start form will hold is neither missed nor counted against it)
         var start = plan.Forms.Count > 0 ? plan.Forms.SelectMany(f => f.Sections).SelectMany(s => s.Fields).Where(f => f.Step is null or "start").Select(f => f.Label).ToList()
             : reading.Passages.FirstOrDefault(p => p.Act == Act.Start)?.Labels.Select(l => l.Label).ToList() ?? [];
