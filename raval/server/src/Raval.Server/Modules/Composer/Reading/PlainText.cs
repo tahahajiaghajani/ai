@@ -183,7 +183,7 @@ internal static partial class PlainText
         var words = ComposerText.Words(title).Select(Lexicon.Read).ToList();
         if (words.Count is < 2 or > 9 || words.Any(w => Lexicon.Finite.Contains(w) && !Lexicon.NounVerbs.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || w is "که" or "اگر" or "را" or "باید" or "مرحله" or "گام" or "مراحل")) return null;
         static bool Is(IReadOnlyList<string> w, string[][] phrases) => phrases.Any(p => p.SequenceEqual(w));
-        if (Is(words, Lexicon.Heading) || Is(words, Lexicon.Aside) || Lexicon.Keys.Any(k => Is(words, k.Words)) || words[0] is "نام" or "عنوان" or "موضوع") return null;
+        if (Is(words, Lexicon.Heading) || Is(words, Lexicon.Aside) || ProcessName.Notice(words) || Lexicon.Keys.Any(k => Is(words, k.Words)) || words[0] is "نام" or "عنوان" or "موضوع") return null;
         var read = new ProcessText(text);
         // («HR» is written out in it: the mark stands elsewhere)
         (text, colon) = (read.Source, read.Source.IndexOf(':', StringComparison.Ordinal));
@@ -271,7 +271,7 @@ internal static partial class PlainText
     /// <summary>The plain text, and whether something was understood that is to be looked at; null when nothing was to be made plain.</summary>
     public static (string Text, bool Guessed)? Rewrite(string text)
     {
-        var plain = FieldRule.Beside(Staged(Listed(TableText.Rewrite(OnlyRepeated().Replace(text, "${w}")))));
+        var plain = FieldRule.Beside(Staged(Listed(TableText.Rewrite(OnlyRepeated().Replace(AllNeeded().Replace(text, ""), "${w}")))));
         var guessed = false;
         var back = Withdraw(Longer().Replace(plain, m => m.Groups["b"].Value + m.Groups["mid"].Value));
         if (back != plain) { plain = back; guessed = true; }
@@ -308,6 +308,9 @@ internal static partial class PlainText
         plain = IsInHandsOf().Replace(plain, "${n} ");
         return plain == text ? null : (plain, guessed);
     }
+
+    /// <summary>«توجه: همه فیلدها اجباری است.»: as every piece of information is that is not said to be optional.</summary>
+    [GeneratedRegex(@"(?<=^|[.؛!\n])(?>\s*)(?:(?:توجه|تذکر|نکته(?:\s{1,3}مهم)?)\s{0,3}:\s{0,3})?(?:(?:تکمیل|پر\s{1,3}کردن|وارد\s{1,3}کردن)\s{1,3})?(?:همه(?:ٔ|[\s\u200c]?ی)?|تمامی?|کلیه(?:ٔ|[\s\u200c]?ی)?)\s{1,3}(?:فیلد[\s\u200c]?ها(?:ی\s{1,3}فرم)?|اطلاعات(?:\s{1,3}فرم)?|موارد)\s{1,3}(?:اجباری|الزامی|ضروری)\s{0,3}\u200c?(?:است|هست|هستند|اند|می[\s\u200c]?باش(?:د|ند))\s{0,3}(?:[.؛!]|(?=\n)|$)")] private static partial Regex AllNeeded();
 
     private static bool Verb(string word) => ComposerText.Words(word) is { Length: > 0 } w && (Lexicon.Finite.Contains(w[^1]) || Lexicon.JoinedVerb(string.Concat(w)));
 
