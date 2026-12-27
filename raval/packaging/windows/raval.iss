@@ -92,6 +92,9 @@ OutputDir={#OutputDir}
 OutputBaseFilename={#SetupPrefix}-{#AppVersion}
 LicenseFile={#DistDir}\core\licenses\THIRD-PARTY-NOTICES.txt
 WizardStyle=modern
+; the mark of Setup and its uninstaller (raval.exe carries the same file: Raval.Server.csproj ApplicationIcon), made
+; from branding\mark.svg by branding\icons.py; read from this script's folder (SourceDir)
+SetupIconFile=raval.ico
 ShowLanguageDialog=auto
 LanguageDetectionMethod=uilanguage
 ; the services are stopped by PrepareToInstall (raval service stop), not by the Restart Manager

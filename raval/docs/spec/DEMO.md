@@ -767,8 +767,14 @@ Components:
 Pages:
 
 - **PageHeader:** a 20px/600 title, an optional soft icon badge, and actions aligned at the end.
-- **Sign-in page:** a split layout, with a gradient brand panel («روال» and one line) and the form card; the quick
-  sign-in of §3 goes under the card.
+- **Sign-in page:** a split layout, with a gradient brand panel (the Persian lockup — the mark and «روال» — and one
+  line) and the form card; the quick sign-in of §3 goes under the card.
+- **The brand's mark** (`raval/branding`, its README.md: colours, clear space, smallest sizes): the calligraphic «و» of
+  the logotype, white on the brand's gradient tile. The app draws it from the masters' outlines (`app/Brand.tsx`:
+  `BrandMark` beside the name at the head of the side menu, `BrandLockup` on the sign-in panel; hidden from screen
+  readers, which read the name beside it); the favicon (`favicon.svg`, and `favicon.ico` of 16, 32 and 48 px), raval.exe
+  and the installer carry it too (`packaging/windows/raval.ico`, made by `branding/icons.py`). An organisation's own
+  logo stays where it is: the head of its PDF files.
 
 Keep AntD components; change no page logic. The page tests must still pass.
 

@@ -1,6 +1,10 @@
-// The app's look (docs/spec/DEMO.md §5) where it is more than tokens: the sign-in page's brand panel beside its card (and
-// the card still signs in), the page header's badge of the menu section, and the AntD classes brand.css styles (primary
-// buttons for the gradient, borderless cards). Run: npx vitest run src/app/brand
+// The app's look (docs/spec/DEMO.md §5) where it is more than tokens: the brand's mark and lockup drawn from the masters
+// (raval/branding), the sign-in page's brand panel beside its card (and the card still signs in), the page header's badge
+// of the menu section, and the AntD classes brand.css styles (primary buttons for the gradient, borderless cards).
+// Run: npx vitest run src/app/brand
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { Button, Card, ConfigProvider } from "antd";
@@ -9,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { PageHeader, SectionIcon } from "@/components/PageHeader";
 import { button, click, fakeApi, problem, renderRoutes, setupDom, typeInto, waitFor } from "@/modules/process/testing";
 import { AuthProvider, type Meta } from "./auth";
+import { BrandMark, MARK_GLYPH, WORDMARK_FA } from "./Brand";
 import { appConfig } from "./theme";
 
 afterEach(() => {
@@ -34,8 +39,37 @@ async function render(node: React.ReactNode) {
   return { div, unmount: () => act(async () => root.unmount()) };
 }
 
+describe("the brand's mark", () => {
+  const raval = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+  const read = (...path: string[]) => readFileSync(join(raval, ...path));
+
+  it("is the masters' drawing: the app's «و» and logotype, the tab's icon, the favicon of browsers without SVG", () => {
+    expect(read("branding", "mark.svg").toString()).toContain(`<path fill="#fff" d="${MARK_GLYPH}"/>`);
+    expect(read("branding", "lockup-fa.svg").toString()).toContain(` d="${WORDMARK_FA}"/>`);
+    expect(read("web", "public", "favicon.svg").equals(read("branding", "mark.svg"))).toBe(true);
+    const html = read("web", "index.html").toString();
+    expect(html).toContain(`<link rel="icon" type="image/svg+xml" href="/favicon.svg" />`);
+    expect(html).toContain(`<link rel="icon" href="/favicon.ico" sizes="32x32" />`);
+    // an icon (ICONDIR: reserved 0, type 1) of 16, 32 and 48 px, made by branding/icons.py
+    const ico = read("web", "public", "favicon.ico");
+    expect([ico.readUInt16LE(0), ico.readUInt16LE(2)]).toEqual([0, 1]);
+    expect(Array.from({ length: ico.readUInt16LE(4) }, (_, i) => ico[6 + 16 * i] || 256)).toEqual([16, 32, 48]);
+  });
+
+  it("is a drawing beside the name it marks: hidden from screen readers, no letter of its own", async () => {
+    const page = await render(<div className="raval-brand"><BrandMark /><span>روال</span></div>);
+    const mark = page.div.querySelector<HTMLElement>(".raval-logo")!;
+    expect(mark.getAttribute("aria-hidden")).toBe("true");
+    expect(mark.querySelector("svg")!.getAttribute("viewBox")).toBe("0 0 64 64");
+    expect(mark.querySelector("path")!.getAttribute("fill")).toBe("currentColor");
+    expect(mark.textContent).toBe("");
+    expect(mark.nextElementSibling!.textContent).toBe("روال");
+    await page.unmount();
+  });
+});
+
 describe("the sign-in page", () => {
-  it("shows the brand panel — the name and its one line — beside the card, and the card signs in", async () => {
+  it("shows the brand panel — the Persian lockup and the app's one line — beside the card, and the card signs in", async () => {
     let signedIn = false;
     const calls = fakeApi({
       "GET /meta": () => meta,
@@ -49,6 +83,14 @@ describe("the sign-in page", () => {
 
     const brand = page.div.querySelector(".raval-signin-brand")!;
     expect(brand.querySelector("h1")!.textContent).toBe("روال");
+    // the heading shows the lockup — the mark and the logotype, drawn and hidden from screen readers — and they read the
+    // name beside it
+    const lockup = brand.querySelector<HTMLElement>("h1 > .raval-lockup")!;
+    expect(lockup.getAttribute("aria-hidden")).toBe("true");
+    expect(lockup.querySelector(".raval-logo path")!.getAttribute("d")).toBe(MARK_GLYPH);
+    expect(lockup.querySelector(".raval-wordmark path")!.getAttribute("d")).toBe(WORDMARK_FA);
+    expect(lockup.textContent).toBe("");
+    expect(brand.querySelector("h1 > .sr-only")!.textContent).toBe("روال");
     expect(brand.textContent).toContain("فرایندساز، فرم‌ساز و دستیار هوشمند سازمانی");
     const card = page.div.querySelector<HTMLElement>(".raval-signin-card")!;
     expect(card.textContent).toContain("ورود به روال");

@@ -10,6 +10,7 @@ import { useLiveEvent } from "./live";
 import { GlobalSearch } from "./GlobalSearch";
 import { DemoBanner } from "./demo/DemoBanner";
 import { DemoSwitcher } from "./demo/DemoSwitcher";
+import { BrandMark } from "./Brand";
 import { formatJalali } from "@/lib/jalali";
 import { faNum } from "@/lib/persian";
 import { SectionIcon } from "@/components/PageHeader";
@@ -75,8 +76,8 @@ export function AppShell() {
   };
   const brand = (named: boolean) => (
     <div className="raval-brand" onClick={() => go("/")}>
-      <span className="raval-logo" aria-hidden>{me.app.name.slice(0, 1)}</span>
-      {named && <span>{me.app.name}</span>}
+      <BrandMark />
+      {named ? <span>{me.app.name}</span> : <span className="sr-only">{me.app.name}</span>}
     </div>
   );
   const menu = <Menu theme="dark" mode="inline" items={items} selectedKeys={selected} onClick={(e) => go(e.key)} style={{ borderInlineEnd: 0 }} />;

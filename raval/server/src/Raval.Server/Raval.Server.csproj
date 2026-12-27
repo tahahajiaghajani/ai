@@ -17,6 +17,9 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591;CA1416</NoWarn>
     <UserSecretsId>raval-dev</UserSecretsId>
+    <!-- the mark of raval.exe in Explorer, the taskbar and «Programs and Features» (the installer's is the same file:
+         packaging/windows/raval.iss SetupIconFile); made from branding/mark.svg by branding/icons.py -->
+    <ApplicationIcon>$(MSBuildThisFileDirectory)../../../packaging/windows/raval.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>
