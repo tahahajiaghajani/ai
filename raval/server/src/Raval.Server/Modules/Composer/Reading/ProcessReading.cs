@@ -137,6 +137,8 @@ internal sealed partial class ProcessReading
     public bool Stages { get; }
     /// <summary>What the plain ways (<see cref="WaysText"/>) could not hold, for the person.</summary>
     public List<string> Remarks { get; } = [];
+    /// <summary>Sentences the rewrites left as they stand because they may be meant in more than one way (<see cref="Bands"/>): the reading is not sure.</summary>
+    public List<string> Unsure { get; } = [];
     /// <summary>A deadline said for every step.</summary>
     public string? EachDue { get; private set; }
     /// <summary>A deadline said for the whole case.</summary>
@@ -155,7 +157,8 @@ internal sealed partial class ProcessReading
     {
         var known = names.ToList();
         var bands = new Bands();
-        (description, var worked) = WorkedOut.Take(KindsText.Rewrite(bands.Take(StartText.Rewrite(TimeText.Rewrite(Bands.Between(CasesText.Rewrite(IfText.Rewrite(AskedText.Rewrite(TodayText.Rewrite(TalkText.Rewrite(MemoText.Rewrite(PlainText.Letters(description)), Remarks), known, Remarks), description, Remarks), known, Remarks), known)), Remarks))), Remarks, bands.Kinds));
+        (description, var worked) = WorkedOut.Take(KindsText.Rewrite(StartText.Rewrite(TimeText.Rewrite(bands.Take(Bands.Between(CasesText.Rewrite(IfText.Rewrite(AskedText.Rewrite(TodayText.Rewrite(TalkText.Rewrite(MemoText.Rewrite(PlainText.Letters(description)), Remarks), known, Remarks), description, Remarks), known, Remarks), known))), Remarks)), Remarks, bands.Kinds, bands.Held));
+        Unsure.AddRange(bands.Unsure);
         instructions = instructions?.Select(x => { var (rest, more) = WorkedOut.Take(TimeText.Rewrite(Bands.Between(IfText.Rewrite(PlainText.Letters(x), known, Remarks)), Remarks)); worked.AddRange(more); return rest; }).ToList();
         // («تا تاریخ بازگشت»: read as a length of time, and the day itself in the plan)
         var entered0 = description;

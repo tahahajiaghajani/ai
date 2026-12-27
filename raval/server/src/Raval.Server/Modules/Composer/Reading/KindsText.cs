@@ -89,11 +89,12 @@ internal static partial class KindsText
     /// <summary>The text with its kinds beside what they are of; the same text where it tells of none.</summary>
     /// <param name="notes">What a kind said of itself that is in no choice.</param>
     /// <param name="amounts">Kinds that are only amounts (<see cref="Bands"/>): nobody chooses them.</param>
-    public static string Rewrite(string text, List<string>? notes = null, IReadOnlyList<(string Label, string Option)>? amounts = null)
+    /// <param name="held">Words said to be an amount in a way that was not read: nobody chooses these either.</param>
+    public static string Rewrite(string text, List<string>? notes = null, IReadOnlyList<(string Label, string Option)>? amounts = null, IReadOnlyList<string>? held = null)
     {
-        var known = amounts?.Select(a => ComposerText.Norm(a.Option)).ToHashSet(StringComparer.Ordinal) ?? [];
+        var known = (amounts?.Select(a => a.Option) ?? []).Concat(held ?? []).Select(ComposerText.Norm).ToHashSet(StringComparer.Ordinal);
         text = Whose(OneByOne(text));
-        if (Any().IsMatch(text)) text = Listed(text, notes);
+        if (Any().IsMatch(text)) text = Listed(text, notes, known);
         for (var pass = 0; pass < 3; pass++)
         {
             var next = ByUse(text, known);
@@ -134,7 +135,7 @@ internal static partial class KindsText
     private const string Gives = @"(?:می[\s\u200c]?(?:ده(?:د|ند)?|سپار(?:د|ند|ه)|فرست(?:د|ند|ه))|ارجاع\s+(?:می[\s\u200c]?)?(?:ده(?:د|ند)?|کن(?:د|ه)|شود|شه))";
 
     /// <summary>The kinds a sentence lists.</summary>
-    private static string Listed(string text, List<string>? notes)
+    private static string Listed(string text, List<string>? notes, HashSet<string> known)
     {
         // «مشخص می‌کند داخل شهر است یا خارج شهر»
         // «می‌گوید فوری است یا نه. خرابی فوری را … خرابی غیرفوری …»: two kinds of it
@@ -159,7 +160,7 @@ internal static partial class KindsText
             : $"{m.Groups["o"].Value} را {(m.Groups["w"].Success ? m.Groups["w"].Value : "بررسی")} می‌کند و {label} ({string.Join("، ", Told(of))}) را مشخص می‌کند");
         for (var pass = 0; pass < 4; pass++)
         {
-            var next = OneOf(text, notes);
+            var next = OneOf(text, notes, known);
             if (next == text) break;
             text = next;
         }
@@ -187,7 +188,7 @@ internal static partial class KindsText
 
     private static string? SpokenOf(string here) => Spoken().Matches(here).Select(x => x.Groups["t"].Value).LastOrDefault(t => ComposerText.Norm(t) is var n && !NoThing(n) && !Lexicon.Jobs.Contains(n) && !Lexicon.TitleHeads.Contains(n) && !Lexicon.Work.Contains(n) && !Lexicon.Enter.Contains(n) && !Lexicon.Approve.Contains(n) && !Lexicon.Applicants.Any(a => a is [var one] && one == n));
 
-    private static string OneOf(string text, List<string>? notes)
+    private static string OneOf(string text, List<string>? notes, HashSet<string> known)
     {
         foreach (Match s in Sentence().Matches(text))
         {
@@ -226,6 +227,8 @@ internal static partial class KindsText
                 // («قراردادها خرید، خدمات یا اجاره‌اند»: said to be the kinds; after a colon alone they may be information)
                 var listed = way == Titled() || way == Several();
                 if (of.Count < 2 || of.Any(o => (listed ? Information(o) : Written(o)) && !(m.Groups["k"].Success && ComposerText.Words(o)[0] == ComposerText.Norm(m.Groups["k"].Value)))) continue;
+                // («خرید دو نوع است: جزئی و عمده. تا ۵۰ میلیون تومان جزئی است و …»: the amount says which it is; whoever begins says so only where that is asked)
+                if (known.Count > 0 && of.All(o => known.Contains(ComposerText.Norm(Bare(o, thing)))) && Field(before + "\u0001" + after, label, thing, m.Groups["k"].Value) is null) return $"{before.TrimEnd()} {after}".Trim();
                 if (Detail().IsMatch(s.Value) && KindWord().IsMatch(s.Value)) notes?.Add($"شرح می‌گوید «{s.Value.Trim()}»؛ {string.Join("، ", Detail().Matches(s.Value).Select(d => $"«{d.Groups["d"].Value}»"))} در فرم نیامده است. اگر فرم نباید بیش از آن بپذیرد، حد مجاز را در تنظیمات فیلد بگذارید.");
                 if (Beside(before, after, label, thing, of, m.Groups["k"].Value, itself: way == IsOne() || way == CanBe() || way == Either()) is not { } placed) return text;
                 var told = $"{label} ({string.Join("، ", of)})";
@@ -325,7 +328,7 @@ internal static partial class KindsText
     [GeneratedRegex(Begin + @"(?:مشخص|تعیین|انتخاب|معلوم|ذکر|اظهار)\s+(?:می[\s\u200c]?)?(?:کند|کنند|کنه|کنن|بکند|شود)")] private static partial Regex Chooses();
 
     /// <summary>The name stands in a sentence where something is written down.</summary>
-    private static bool Entered(string text, int at)
+    internal static bool Entered(string text, int at)
     {
         var from = text.LastIndexOfAny(['.', '\n', '؛', '\u0001'], Math.Max(0, at - 1)) + 1;
         var to = text.IndexOfAny(['.', '\n', '؛'], at);

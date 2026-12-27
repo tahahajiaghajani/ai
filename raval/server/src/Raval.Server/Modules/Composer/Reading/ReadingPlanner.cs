@@ -74,6 +74,7 @@ internal sealed partial class ReadingPlanner
         Renumber();
         Notes.AddRange(reading.Remarks);
         if (reading.Told) Doubt(reading.Text.Raw(0, Math.Min(reading.Text.Tokens.Count, 12) - 1));
+        foreach (var said in reading.Unsure) Doubt(said);
         foreach (var c in reading.Silent().Where(c => !_sayers.Contains(c.Index))) Doubt(reading.Text.Raw(c.At));
         foreach (var words in SecondLook.Doubts(reading, this)) Doubt(words);
         foreach (var told in reading.Untold)
