@@ -41,7 +41,7 @@ internal sealed partial class Moments
     /// <summary>Words that end such a name.</summary>
     private static readonly HashSet<string> Ends = Lexicon.Set("و را رو به در که از تا با برای باید نباید بایستی یا هم نیز است هست باشد باشه دارد دارند شامل طبق بر بعد قبل پس پیش مانده توسط لازم اجباری الزامی اختیاری ثبت وارد درج");
     /// <summary>What a day may be named by, that is also said of any work or time: «تا پایان کار» is not «تاریخ پایان».</summary>
-    private static readonly HashSet<string> Vague = Lexicon.Set("پایان شروع اغاز انجام ثبت درخواست تحویل خرید تایید صدور ارسال پرداخت بررسی انتها ابتدا امروز فردا دریافت مراجعه پاسخ تکمیل تهیه");
+    internal static readonly HashSet<string> Vague = Lexicon.Set("پایان شروع اغاز انجام ثبت درخواست تحویل خرید تایید صدور ارسال پرداخت بررسی انتها ابتدا امروز فردا دریافت مراجعه پاسخ تکمیل تهیه");
 
     /// <summary>Verbs a day may be called by («تاریخ رفت»، «ساعت برگشت»).</summary>
     private static readonly HashSet<string> Goings = Lexicon.Set("رفت برگشت بازگشت آمد پرداخت خرید فروش گذشت");

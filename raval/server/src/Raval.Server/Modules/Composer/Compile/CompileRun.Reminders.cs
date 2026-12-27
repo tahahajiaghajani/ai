@@ -118,6 +118,8 @@ internal sealed partial class CompileRun
             }
             return Duration(r.At, $"زمان یادآوری «{s.Name}»", s.Id) is { } after ? new("start", after, Then($"{CompileText.Duration(after, true)} پس از رسیدن کار")) : null;
         }
+        // («[مهلت پاسخ] - P2D» of a step that is due by «مهلت پاسخ»: two days before its deadline)
+        if (ComposerText.Norm(m.Label) != PlanMoment.Deadline && s.DueBy is not null && PlanMoment.Of(s.Plan.Due) is { } own && (PlanParser.SameLabel(own.Label, m.Label) || FieldNamed(m.Label, out _) is { } day && day == FieldNamed(own.Label, out _)) && m.FromDeadline(own) is { } its) m = its;
         if (ComposerText.Norm(m.Label) != PlanMoment.Deadline)
         {
             Warning($"یادآوری «{s.Name}» به «{m.Label}» بسته شده؛ یادآوری از رسیدن کار یا از پایان مهلت آن شمرده می‌شود و این یکی گذاشته نشد.", s.Id);
