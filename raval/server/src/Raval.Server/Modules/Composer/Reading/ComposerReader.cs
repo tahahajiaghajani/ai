@@ -34,22 +34,33 @@ public sealed class ReadPlan
     public List<string> Lost { get; init; } = [];
     /// <summary>Everything the text says is in the plan, and nothing in it is a guess: no model could add to it.</summary>
     public bool Sure => Unread.Count == 0 && UnreadInstructions.Count == 0 && Doubts.Count == 0 && Lost.Count == 0;
+    /// <summary>The reading ran out of time (<see cref="ReadingTime"/>) before it gave a plan: <see cref="Plan"/> is empty, and the model or the
+    /// sentences make it, with <see cref="ReadingTime.Note"/> for the person — as with no reading at all, the person is told why.</summary>
+    public bool OutOfTime { get; init; }
+
+    internal static ReadPlan Late(IEnumerable<string> lost) => new() { Plan = new ComposerPlan(), OutOfTime = true, Lost = [.. lost], Notes = [ReadingTime.Note] };
 }
 
 /// <summary>What <see cref="IComposerReader.Hold"/> took out of a model's plan, and how well the rest fits the text.</summary>
-public sealed record HeldPlan(List<string> Dropped, List<string> Missing, double Fit);
+public sealed record HeldPlan(List<string> Dropped, List<string> Missing, double Fit)
+{
+    /// <summary>The reading of the text ran out of time (<see cref="ReadingTime"/>): nothing a reading cut short did not see is taken out of the
+    /// plan, and the person is told that a part of the text was not read (<see cref="ReadingTime.Note"/>).</summary>
+    public bool OutOfTime { get; init; }
+}
 
 /// <summary>Reads a description (and the later instructions) into a plan by rules, and holds a model's plan to the text.</summary>
 public interface IComposerReader
 {
     /// <summary>The plan the text gives, or null when it cannot be read well enough: the model (or, without one, the
-    /// sentences) then makes it. <paramref name="ids"/>: the step ids of the earlier reading. <paramref name="catalog"/>: what the
-    /// person may see of the organisation's forms: one the text names is proposed as it is. <paramref name="proposed"/>: the fields proposed for
-    /// the start of a description that names none.</summary>
+    /// sentences) then makes it — and so too when the reading ran out of time before it gave a plan, which comes back as one of nothing
+    /// (<see cref="ReadPlan.OutOfTime"/>) so that the person is told. <paramref name="ids"/>: the step ids of the earlier reading.
+    /// <paramref name="catalog"/>: what the person may see of the organisation's forms: one the text names is proposed as it is.
+    /// <paramref name="proposed"/>: the fields proposed for the start of a description that names none.</summary>
     Task<ReadPlan?> Read(UserContext who, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids, CatalogSnapshot catalog, IReadOnlyList<PlanField>? proposed = null, CancellationToken ct = default);
 
     /// <summary>Takes out of a model's plan what the text does not say (a deadline, an amount, a notification, a person nobody
-    /// named), and says what the plan still lacks.</summary>
+    /// named), and says what the plan still lacks; within the time of a reading (<see cref="HeldPlan.OutOfTime"/>).</summary>
     Task<HeldPlan> Hold(UserContext who, ComposerPlan plan, string description, IReadOnlyList<string> instructions, CancellationToken ct = default);
 }
 
@@ -73,7 +84,8 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
             if (read is { Lost.Count: > 0 }) log.LogWarning("A description took the rules past their time; not read: {Steps}", string.Join(", ", read.Lost));
             return read;
         }
-        catch (Exception e) when (Stumbled(e)) { return null; }
+        // (past its time outside the steps it leaves, it gives no plan; the person is told so on whatever is made instead)
+        catch (Exception e) when (Stumbled(e)) { return ReadingTime.Out(e) ? ReadPlan.Late([nameof(Read)]) : null; }
     }
 
     private bool Stumbled(Exception e) => Stumbled(e, log);
@@ -99,7 +111,8 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
         // (a reading has a limit of time of its own: past it, the steps left are not taken and the person is told)
         using var time = ReadingTime.Start();
         var reading = Reading(names, description, instructions, proposed);
-        if (ReadingPlanner.Make(reading, ids) is not { } read) return null;
+        // (a reading cut short that gives no plan may be one that would have given it: the person is told)
+        if (Planned(reading, ids) is not { } read) return reading.Lost.Count > 0 ? ReadPlan.Late(reading.Lost) : null;
         var plan = read.Plan;
         plan.Name = ProcessName.Settle(plan.Name, name, description, reading);
         plan.Summary = Summary(plan);
@@ -180,6 +193,17 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
     /// <summary>What the text says about a passage, in its own words.</summary>
     private static string Said(ProcessReading reading, Passage p) => reading.Moments.Words(string.Join(' ', p.Clauses.Where(c => c.At.Count > 0).Select(c => reading.AsWritten(c) ?? reading.Text.Raw(c.At))));
 
+    /// <summary>The plan of a reading; none past the reading's limit, which then names the planning with the steps it did not take.</summary>
+    private static ReadingPlanner? Planned(ProcessReading reading, IReadOnlyDictionary<string, string>? ids)
+    {
+        try { return ReadingPlanner.Make(reading, ids); }
+        catch (Exception e) when (ReadingTime.Out(e))
+        {
+            reading.Lost.Add(nameof(ReadingPlanner));
+            return null;
+        }
+    }
+
     /// <summary>The steps in one line, as the preview's summary.</summary>
     private static string? Summary(ComposerPlan plan)
     {
@@ -189,27 +213,37 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
 
     public async Task<HeldPlan> Hold(UserContext who, ComposerPlan plan, string description, IReadOnlyList<string> instructions, CancellationToken ct = default)
     {
-        try { return Hold(Reading(await Names(who, description, instructions, ct), description, instructions), plan); }
-        catch (Exception e) when (Stumbled(e)) { return new HeldPlan([], [], 0); }
+        try { return Hold(await Names(who, description, instructions, ct), description, instructions, plan); }
+        catch (Exception e) when (Stumbled(e)) { return new HeldPlan([], [], 0) { OutOfTime = ReadingTime.Out(e) }; }
     }
 
-    private static HeldPlan Hold(ProcessReading reading, ComposerPlan plan)
+    private static HeldPlan Hold(IReadOnlyList<DirectoryHint> names, string description, IReadOnlyList<string> instructions, ComposerPlan plan)
     {
+        // (the reading that holds a plan has the limit of a reading, and its evidence with it: ReadingTime)
+        using var time = ReadingTime.Start();
+        var reading = Reading(names, description, instructions);
         var evidence = new TextEvidence(reading);
-        var dropped = Drop(plan, evidence);
+        // (what a reading cut short did not see is not taken out: it may be what it would have read; past the limit while the plan is held,
+        // what was taken out before it is still told)
+        var dropped = new List<string>();
+        if (reading.Lost.Count == 0)
+        {
+            try { Drop(plan, evidence, dropped); }
+            catch (Exception e) when (ReadingTime.Out(e)) { reading.Lost.Add(nameof(Drop)); }
+            dropped.Reverse();
+        }
         // («۱۰ روز کاری صبر می‌کنیم»: what a wait is counted in is the text's to say)
         foreach (var s in PlanParser.Flatten(plan.Steps).Where(s => s is { Kind: StepKinds.Wait, Wait: not null })) s.WaitWorking = reading.InWorkingTime(s.Wait!);
         // (its forms come later: what the start form will hold is neither missed nor counted against it)
         var start = plan.Forms.Count > 0 ? plan.Forms.SelectMany(f => f.Sections).SelectMany(s => s.Fields).Where(f => f.Step is null or "start").Select(f => f.Label).ToList()
             : reading.Passages.FirstOrDefault(p => p.Act == Act.Start)?.Labels.Select(l => l.Label).ToList() ?? [];
         var missing = evidence.Missing(plan, start);
-        return new HeldPlan(dropped, Quoted(missing.Select(m => m.Words)), evidence.Score(plan, start));
+        return new HeldPlan(dropped, Quoted(missing.Select(m => m.Words)), evidence.Score(plan, start)) { OutOfTime = reading.Lost.Count > 0 };
     }
 
-    /// <summary>What the text does not say, out of the plan: each named for the note.</summary>
-    private static List<string> Drop(ComposerPlan plan, TextEvidence evidence)
+    /// <summary>What the text does not say, out of the plan: each named for the note (last first: the caller turns them round).</summary>
+    private static void Drop(ComposerPlan plan, TextEvidence evidence, List<string> dropped)
     {
-        var dropped = new List<string>();
         void Say(string what) { if (!dropped.Contains(what)) dropped.Add(what); }
         if (plan.CaseDue is { } due && !evidence.SaysTime(due)) { plan.CaseDue = null; Say("مهلت پرونده"); }
         PlanCondition? Held(PlanCondition? c, string of)
@@ -237,8 +271,6 @@ public sealed class ComposerReader(IComposerDirectory directory, ILogger<Compose
             }
         }
         Walk(plan.Steps);
-        dropped.Reverse();
-        return dropped;
     }
 
     private static List<string> Quoted(IEnumerable<string> sentences) => [.. sentences.Select(s => PlanParser.Short(s, 160)).OfType<string>().Distinct().Take(MaxQuoted)];

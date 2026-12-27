@@ -35,14 +35,20 @@ public sealed class ProcessDrafts(IComposerCatalog catalog, IComposerDirectory d
         var snapshot = await catalog.Load(who, request.WorkspaceId ?? Guid.Empty, ct);
         var notes = new List<string>();
         var read = await reader.Read(who, text, [], name, null, snapshot, ct: ct);
+        // (a reading that ran out of time gave no plan: whatever makes the draft, the person is told a part of the text was not read)
+        if (read is { OutOfTime: true })
+        {
+            notes.Add(ReadingTime.Note);
+            read = null;
+        }
         var usedAi = false;
         ComposerPlan? plan = null;
         if (read is not { Sure: true })
         {
-            var (made, note) = await FromModel(who, request, text, name, snapshot, read, turn, ct);
+            var (made, said) = await FromModel(who, request, text, name, snapshot, read, turn, ct);
             plan = made;
             usedAi = made is not null;
-            if (note is not null) notes.Add(note);
+            notes.AddRange(said);
         }
         if (plan is null && read is not null)
         {
@@ -74,15 +80,15 @@ public sealed class ProcessDrafts(IComposerCatalog catalog, IComposerDirectory d
     }
 
     /// <summary>The model's plan when it fits the person's words better than what the rules read, else why there is none.</summary>
-    private async Task<(ComposerPlan? Plan, string? Note)> FromModel(UserContext who, ProcessDraftRequest request, string text, string? name, CatalogSnapshot snapshot, ReadPlan? read,
+    private async Task<(ComposerPlan? Plan, List<string> Notes)> FromModel(UserContext who, ProcessDraftRequest request, string text, string? name, CatalogSnapshot snapshot, ReadPlan? read,
         DraftTurn turn, CancellationToken ct)
     {
-        if (!request.UseAi || !ai.IsAvailable(AiCapability.Chat)) return (null, NoModel);
+        if (!request.UseAi || !ai.IsAvailable(AiCapability.Chat)) return (null, [NoModel]);
         // (a description too long for one question is known before the hints are looked for: they are cut to the room left)
         var budget = ComposerAgents.Budget(await settings.Get<AiSettings>(ct));
-        if (ComposerAgents.Structure(text, [], null, null, budget) is null) return (null, TooLong);
+        if (ComposerAgents.Structure(text, [], null, null, budget) is null) return (null, [TooLong]);
         var hints = CatalogHints.ForStructure(snapshot, await directory.Hints(who, text, 30, ct), text, ComposerAgents.HintChars);
-        if (ComposerAgents.Structure(text, [], null, hints, budget) is not { } messages) return (null, TooLong);
+        if (ComposerAgents.Structure(text, [], null, hints, budget) is not { } messages) return (null, [TooLong]);
         PlanParser.StructureResult answer;
         try
         {
@@ -91,12 +97,16 @@ public sealed class ProcessDrafts(IComposerCatalog catalog, IComposerDirectory d
         catch (Exception e) when (e is AiUnavailableException or AiBusyException or ApiException { Code: "ai_bad_output" })
         {
             log.LogInformation("a process draft fell back to the rules: {Kind}", e.GetType().Name);
-            return (null, ModelFailed);
+            return (null, [ModelFailed]);
         }
-        if (answer.Steps.Count == 0) return (null, ModelFailed);
+        if (answer.Steps.Count == 0) return (null, [ModelFailed]);
         PlanParser.Currency(answer.Steps, text);
         var plan = new ComposerPlan { Name = name ?? answer.Name ?? "", Summary = answer.Summary, CaseDue = answer.CaseDue, Steps = answer.Steps };
         var held = await reader.Hold(who, plan, text, [], ct);
-        return read is not null && read.Fit >= held.Fit ? (null, null) : (plan, held.Dropped.Count == 0 ? null : $"هوش مصنوعی این‌ها را هم نوشته بود که در شرح نیست و کنار گذاشته شد: {string.Join("، ", held.Dropped.Take(8))}");
+        if (read is not null && read.Fit >= held.Fit) return (null, []);
+        // (held to a reading cut short: nothing it did not see was taken out, and the person is told)
+        List<string> notes = held.OutOfTime ? [ReadingTime.Note] : [];
+        if (held.Dropped.Count > 0) notes.Add($"هوش مصنوعی این‌ها را هم نوشته بود که در شرح نیست و کنار گذاشته شد: {string.Join("، ", held.Dropped.Take(8))}");
+        return (plan, notes);
     }
 }

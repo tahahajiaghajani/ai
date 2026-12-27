@@ -273,6 +273,8 @@ internal sealed partial class ProcessReading
         Step(nameof(ChosenByUse), ChosenByUse);
         if (proposed is { Count: > 0 }) Step(nameof(Propose), () => Propose(proposed));
         Step(nameof(Instruct), Instruct);
+        // (what of the later instructions a reading past its limit did not come to is named as not followed: ReadingTime)
+        if (Lost.Contains(nameof(Instruct))) Unreached();
         Step(nameof(Refusals), () => Refusals(later: true));
         if (instructions is { Count: > 0 }) Step(nameof(ChosenByUse), ChosenByUse);
         Step(nameof(AskedOnly), AskedOnly);
@@ -325,6 +327,14 @@ internal sealed partial class ProcessReading
     {
         if (!Lost.Contains(name)) Lost.Add(name);
         ReadingTime.Lose(name);
+    }
+
+    /// <summary>The reading is within its limit; past it, the step named is not taken any further (what it has not read yet is not read).</summary>
+    private bool Timely(string name)
+    {
+        if (!ReadingTime.Over) return true;
+        Lose(name);
+        return false;
     }
 
     /// <summary>«کارمند گزارش مأموریت را حداکثر تا ۵ روز ثبت می‌کند»: no case is there yet to be late; the person is told.</summary>
@@ -2050,12 +2060,13 @@ internal sealed partial class ProcessReading
     // ------------------------------------------------------------------ the facts of the text, for TextEvidence
 
     /// <summary>Everyone of the organisation (or a manager) the text gives something to do or tells something, each once with a
-    /// clause that names them; not those a later instruction took off, nor those of clauses left out.</summary>
+    /// clause that names them; not those a later instruction took off, nor those of clauses left out. Past the reading's limit
+    /// (<see cref="ReadingTime"/>) it stops at the clause it is at, as a step does: what the rest of the text names is not read.</summary>
     public IEnumerable<(PlanActor Actor, Clause Clause)> People()
     {
         // whoever starts the case is no step's
         var starts = Passages.FirstOrDefault(p => p.Act == Act.Start)?.Clauses.Select(c => c.Index).ToHashSet() ?? [];
-        return Text.Clauses.Where(c => !_left.Contains(c.Index) && !starts.Contains(c.Index) && !(c.Under is { } u && Refused(u) && Back(c.At) is not null)
+        return Text.Clauses.TakeWhile(_ => Timely(nameof(People))).Where(c => !_left.Contains(c.Index) && !starts.Contains(c.Index) && !(c.Under is { } u && Refused(u) && Back(c.At) is not null)
                                        && !(c.Part > 0 && Changes.Any(x => x.Part == c.Part && x.Kind is SaidChange.Removed or SaidChange.Who or SaidChange.Nothing)))
             .SelectMany(c => _who.Performers(c).Concat(Words(c.At).Any(w => Lexicon.Inform.Contains(w) || Lexicon.Remind.Contains(w)) ? _who.All(c).Where(a => a.Part == SaidActor.Toward) : []).Select(a => (a.Actor, c)))
             .Where(x => x.Actor.Kind is not (ActorKinds.Initiator or ActorKinds.SameAs or ActorKinds.System) && !_replaced.Any(r => SameWho(r, x.Actor)))

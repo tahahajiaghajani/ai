@@ -183,12 +183,13 @@ public class ReadingCostTests(ITestOutputHelper output)
             Assert.Contains("Letters", reading.Lost);
             var reader = new ComposerReader(new TwoNames(), NullLogger<ComposerReader>.Instance);
             var read = await reader.Read(ComposerTestApp.Ctx(Guid.NewGuid(), "someone"), text, [], null, null, new CatalogSnapshot());
-            if (read is not null)
-            {
-                Assert.NotEmpty(read.Lost);
-                Assert.Equal(ReadingTime.Note, read.Notes[0]);
-                Assert.False(read.Sure);
-            }
+            // (past its limit outside any step too — as the plan is made — the reading says so, and gives no plan: V-COST-3)
+            Assert.NotNull(read);
+            Assert.True(read.OutOfTime);
+            Assert.Empty(read.Plan.Steps);
+            Assert.NotEmpty(read.Lost);
+            Assert.Equal(ReadingTime.Note, read.Notes[0]);
+            Assert.False(read.Sure);
         }
         // (and the next reading has its own time again)
         Assert.Empty(new ProcessReading(text, [], ReadingEvaluationTests.Names).Lost);
@@ -196,8 +197,9 @@ public class ReadingCostTests(ITestOutputHelper output)
 
     // ================================================================== later instructions (V-COST-1)
 
-    /// <summary>The instructions of the finding: runs of words that only join, each ending in a sentence that says something.</summary>
-    private static readonly string[] Joins = ["و ", "و یا ", "«و» ", "و سپس ", "هم ", "یا ", "که "];
+    /// <summary>The instructions of the finding: runs of words that only join, each ending in a sentence that says something — and of two
+    /// words again and again in turn (VV-COST-1).</summary>
+    private static readonly string[] Joins = ["و ", "و یا ", "«و» ", "و سپس ", "هم ", "یا ", "که ", "و تا ", "تا و ", "و بعد ", "و ولی ", "و اما ", "و لذا ", "و یعنی ", "و ضمنا "];
 
     private const string Short = "کارمند درخواست را ثبت می‌کند. مدیر تأیید می‌کند.";
 
@@ -278,8 +280,9 @@ public class ReadingCostTests(ITestOutputHelper output)
                 output.WriteLine($"{step}: {watch.Elapsed.TotalMilliseconds:0} ms, not read: {string.Join(", ", reading.Lost)}");
                 Assert.Contains(step, reading.Lost);
                 Assert.Contains("Instruct", reading.Lost);
-                // (no instruction was taken)
-                Assert.Empty(reading.Changes);
+                // (no instruction was taken: each is named as one not followed, VV-COST-3)
+                Assert.All(reading.Changes, c => Assert.Equal(SaidChange.Unread, c.Kind));
+                Assert.Equal(Enumerable.Range(1, instructions.Count), reading.Changes.Select(c => c.Part).Distinct());
                 Assert.True(watch.Elapsed < limit + TimeSpan.FromSeconds(2), $"{watch.Elapsed.TotalMilliseconds:0} ms");
             }
             using (var time = ReadingTime.Start(limit))
@@ -288,16 +291,104 @@ public class ReadingCostTests(ITestOutputHelper output)
                 var reader = new ComposerReader(new TwoNames(), NullLogger<ComposerReader>.Instance);
                 var read = await reader.Read(ComposerTestApp.Ctx(Guid.NewGuid(), "someone"), Short, instructions, null, null, new CatalogSnapshot());
                 // (what is made of the reading past its limit may stop at its first pattern: then the rules give no draft, and the model or
-                // the sentences make it — never an error)
-                if (read is not null)
-                {
-                    Assert.Contains(step, read.Lost);
-                    Assert.Equal(ReadingTime.Note, read.Notes[0]);
-                    Assert.False(read.Sure);
-                }
+                // the sentences make it, told so — never an error)
+                Assert.NotNull(read);
+                Assert.Contains(step, read.Lost);
+                Assert.Equal(ReadingTime.Note, read.Notes[0]);
+                Assert.False(read.Sure);
             }
         }
         finally { ReadingTime.Slow = null; }
+    }
+
+    /// <summary>Later instructions the reading of which is cut in the middle (VV-COST-3): those it read stay read, and every one it did not
+    /// come to is named as not followed, never left out without a word.</summary>
+    private static readonly List<string> Wishes = ["مهلت تأیید مدیر سه روز باشد.", "مدیر مالی هم بعد از مدیر تأیید کند.", "رئیس شعبه به جای مدیر تأیید کند.", "مهلت کل پرونده یک هفته باشد."];
+
+    /// <summary>The reading's limit passes after the first sentence of the later instructions: the first is followed, and the rest — each
+    /// of which the reading follows in time — are named as not followed.</summary>
+    [Fact]
+    public void Instructions_a_reading_past_its_limit_did_not_come_to_are_named_as_not_followed()
+    {
+        var whole = new ProcessReading(Short, Wishes, ReadingEvaluationTests.Names);
+        Assert.Empty(whole.Lost);
+        Assert.DoesNotContain(whole.Changes, c => c.Kind == SaidChange.Unread);
+        Assert.Equal(Enumerable.Range(1, Wishes.Count), whole.Changes.Select(c => c.Part).Distinct().Order());
+        try
+        {
+            using var time = ReadingTime.Start(TimeSpan.FromSeconds(3));
+            // (Instruct is entered, then each of its sentences: as its second sentence is entered, the limit passes)
+            var entered = 0;
+            ReadingTime.Slow = s =>
+            {
+                if (s == "Instruct" && ++entered == 3) Thread.Sleep(TimeSpan.FromMilliseconds(Math.Max(0, time.Until - Environment.TickCount64) + 20));
+                return false;
+            };
+            var reading = new ProcessReading(Short, Wishes, ReadingEvaluationTests.Names);
+            Assert.Contains("Instruct", reading.Lost);
+            Assert.Equal(whole.Changes.Where(c => c.Part == 1).Select(c => (c.Kind, c.Said, c.Detail)), reading.Changes.Where(c => c.Part == 1).Select(c => (c.Kind, c.Said, c.Detail)));
+            Assert.Equal(Enumerable.Range(2, Wishes.Count - 1), reading.Changes.Where(c => c.Kind == SaidChange.Unread).Select(c => c.Part));
+        }
+        finally { ReadingTime.Slow = null; }
+    }
+
+    /// <summary>A pattern of the later instructions past its time as they are entered leaves them all, and the rest of the reading goes on:
+    /// its plan is the description's, every instruction is named as not followed — what the composer then asks a model for, and tells
+    /// the person — and the plan is not one the rules are sure of.</summary>
+    [Fact]
+    public async Task A_plan_whose_instructions_ran_out_of_time_names_them_as_not_followed()
+    {
+        var reader = new ComposerReader(new TwoNames(), NullLogger<ComposerReader>.Instance);
+        var who = ComposerTestApp.Ctx(Guid.NewGuid(), "someone");
+        var whole = await reader.Read(who, Short, Wishes, null, null, new CatalogSnapshot());
+        Assert.NotNull(whole);
+        Assert.Empty(whole.UnreadInstructions);
+        ReadingTime.Slow = s => s == "Instruct";
+        try
+        {
+            var read = await reader.Read(who, Short, Wishes, null, null, new CatalogSnapshot());
+            Assert.NotNull(read);
+            Assert.False(read.OutOfTime);
+            Assert.Equal(["Instruct"], read.Lost);
+            Assert.Equal(ReadingTime.Note, read.Notes[0]);
+            Assert.Equal(Wishes.Count, read.UnreadInstructions.Count);
+            Assert.Empty(read.Done);
+            Assert.False(read.Sure);
+        }
+        finally { ReadingTime.Slow = null; }
+    }
+
+    /// <summary>A text the reading of which runs past its limit — the longest description of two words again and again in turn (read whole,
+    /// it takes about twice an ordinary text of its length), and as many such instructions as the composer takes — is read, and a model's
+    /// plan held to it, each within the limit and a little more: the evidence of the text stops at the limit too (VV-COST-2), and so does
+    /// the holding (V-COST-2), which then takes nothing out of the plan; the person is told, and nothing is thrown.</summary>
+    [Fact]
+    public async Task A_text_read_past_its_limit_is_read_and_held_in_its_time_and_says_so()
+    {
+        var text = Run("کارمند درخواست را ثبت می‌کند. ", "و تا ", "مدیر تأیید می‌کند.");
+        var instructions = Joined("و تا ", ComposerService.MaxInstructions, 400);
+        var limit = TimeSpan.FromSeconds(2);
+        var reader = new ComposerReader(new TwoNames(), NullLogger<ComposerReader>.Instance);
+        var who = ComposerTestApp.Ctx(Guid.NewGuid(), "someone");
+        var watch = Stopwatch.StartNew();
+        ReadPlan? read;
+        using (ReadingTime.Start(limit)) read = await reader.Read(who, text, instructions, null, null, new CatalogSnapshot());
+        var reading = watch.Elapsed;
+        var plan = new ComposerPlan { Steps = [new PlanStep { Id = "s1", Kind = StepKinds.Approval, Name = "تأیید مدیر", Due = "P3D", Actor = new PlanActor { Kind = ActorKinds.InitiatorManager, Text = "مدیر" } }] };
+        watch.Restart();
+        HeldPlan held;
+        using (ReadingTime.Start(limit)) held = await reader.Hold(who, plan, text, instructions);
+        var holding = watch.Elapsed;
+        output.WriteLine($"read in {reading.TotalMilliseconds:0} ms (not read: {string.Join(", ", read?.Lost ?? [])}), held in {holding.TotalMilliseconds:0} ms{(held.OutOfTime ? ", out of time" : "")}");
+        Assert.True(reading < limit + TimeSpan.FromSeconds(2), $"read in {reading.TotalMilliseconds:0} ms");
+        Assert.True(holding < limit + TimeSpan.FromSeconds(2), $"held in {holding.TotalMilliseconds:0} ms");
+        Assert.NotNull(read);
+        Assert.Equal(ReadingTime.Note, read.Notes[0]);
+        Assert.False(read.Sure);
+        Assert.True(held.OutOfTime);
+        // (a reading cut short takes nothing out of the plan it holds)
+        Assert.Empty(held.Dropped);
+        Assert.Equal("P3D", plan.Steps[0].Due);
     }
 
     private sealed class TwoNames : IComposerDirectory

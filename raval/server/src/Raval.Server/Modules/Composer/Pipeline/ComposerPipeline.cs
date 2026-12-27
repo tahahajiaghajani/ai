@@ -214,8 +214,15 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
 
     // ================================================================== structure (the rules, then the process agent)
 
-    private async Task<ReadPlan?> Read(Turn run, CancellationToken ct) =>
-        await reader.Read(run.Who, run.Row.Description, run.State.Instructions, run.Row.Name, run.State.StepIds, await catalog.Load(run.Who, run.Row.WorkspaceId, ct), run.State.Proposed?.Fields, ct);
+    /// <summary>What the rules read. A reading that ran out of time before it gave a plan is none, and whatever is made instead tells the person
+    /// that a part of the text was not read (<see cref="ReadingTime.Note"/>).</summary>
+    private async Task<ReadPlan?> Read(Turn run, CancellationToken ct)
+    {
+        var read = await reader.Read(run.Who, run.Row.Description, run.State.Instructions, run.Row.Name, run.State.StepIds, await catalog.Load(run.Who, run.Row.WorkspaceId, ct), run.State.Proposed?.Fields, ct);
+        if (read is not { OutOfTime: true }) return read;
+        run.State.Note(ReadingTime.Note);
+        return null;
+    }
 
     private async Task<Outcome> Structure(Turn run, CancellationToken ct)
     {
@@ -310,6 +317,8 @@ public sealed class ComposerPipeline(Db db, ComposerStore store, ComposerAgents 
             return UseReading(run, read);
         }
         s.StepIds = [];
+        // (what the text says was held to a reading cut short: nothing it did not see was taken out)
+        if (held.OutOfTime) s.Note(ReadingTime.Note);
         foreach (var note in from.Notes) s.Note(note);
         run.AiUsed |= byModel;
         if (held.Dropped.Count > 0) s.Note(LeftOut(held.Dropped.Take(8)));

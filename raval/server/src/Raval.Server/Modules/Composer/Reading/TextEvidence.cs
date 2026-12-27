@@ -20,6 +20,12 @@ internal sealed class TextEvidence(ProcessReading reading)
 {
     private readonly ProcessText _text = reading.Text;
 
+    /// <summary>Everyone the text names to do or be told something (<see cref="ProcessReading.People"/>): gathered once, as it is the text's
+    /// and no plan's, and each of them costs a reading of who a clause names. Past the reading's limit the gathering stops where it is, and
+    /// the reading is one cut short (<see cref="ProcessReading.Lost"/>).</summary>
+    private List<(PlanActor Actor, Clause Clause)> People => _people ??= [.. reading.People()];
+    private List<(PlanActor Actor, Clause Clause)>? _people;
+
     // ================================================================== what the plan lacks
 
     public List<Gap> Missing(ComposerPlan plan, IEnumerable<string> startLabels)
@@ -29,7 +35,7 @@ internal sealed class TextEvidence(ProcessReading reading)
         var actors = steps.SelectMany(s => s.Everybody()).SelectMany(Each).ToList();
         // («اگر دیر شد به مدیرش اطلاع داده شود»: the engine finds the manager of whoever is late, and the plan names nobody there)
         var theirs = steps.Any(s => s.Escalation is { Action: "notify" or "reassign", To: null } || s.Reminders.Any(r => r.Manager));
-        foreach (var (actor, clause) in reading.People())
+        foreach (var (actor, clause) in People)
             if (!(theirs && reading.OfWhoeverIsLate(clause)) && !Each(actor).All(x => actors.Any(a => Covers(a, x))) && gaps.All(g => g.Words != actor.Text)) gaps.Add(new Gap(Gap.Actor, _text.Raw(clause.At)));
         var times = Times(plan, steps).SelectMany(t => t).Concat(steps.SelectMany(s => s.Reminders).Select(r => r.Every).OfType<string>()).ToList();
         foreach (var d in reading.Times())
@@ -94,7 +100,7 @@ internal sealed class TextEvidence(ProcessReading reading)
     /// <summary>What is covered, less what is invented (each invention costs as much as two things said and left out).</summary>
     public double Score(ComposerPlan plan, IEnumerable<string> startLabels)
     {
-        var said = reading.People().Count() + reading.Times().Count() + reading.ComparedAmounts().Count() + reading.Entered().Count();
+        var said = People.Count + reading.Times().Count() + reading.ComparedAmounts().Count() + reading.Entered().Count();
         var missing = Missing(plan, startLabels).Count;
         return said - missing - 2 * Invented(plan).Count;
     }

@@ -102,6 +102,10 @@ public class ComposerTestApp : IAsyncLifetime
     /// held to the text either way.</summary>
     public bool Rules { get; set; } = true;
 
+    /// <summary>The limit of each reading of the rules and of each plan they hold, instead of theirs (<c>ReadingTime</c>): one already past
+    /// is a reading that runs out of time. The fake directory answers at once, so the reading runs inside it.</summary>
+    public TimeSpan? ReadingLimit { get; set; }
+
     /// <summary>The real catalog, directory and compiler instead of the fakes (the evaluation and the knowledge tests).</summary>
     protected virtual bool Real => false;
 
@@ -117,6 +121,7 @@ public class ComposerTestApp : IAsyncLifetime
     public void Reset()
     {
         Rules = true;
+        ReadingLimit = null;
         Ai.Reset();
         Catalog.Reset();
         Directory.Reset();
@@ -505,11 +510,18 @@ public static class Answers
 public sealed class SwitchedReader(ComposerReader inner, ComposerTestApp app) : IComposerReader
 {
     public Task<ReadPlan?> Read(UserContext who, string description, IReadOnlyList<string> instructions, string? name, IReadOnlyDictionary<string, string>? ids,
-        CatalogSnapshot catalog, IReadOnlyList<PlanField>? proposed = null, CancellationToken ct = default) =>
-        app.Rules ? inner.Read(who, description, instructions, name, ids, catalog, proposed, ct) : Task.FromResult<ReadPlan?>(null);
+        CatalogSnapshot catalog, IReadOnlyList<PlanField>? proposed = null, CancellationToken ct = default)
+    {
+        if (!app.Rules) return Task.FromResult<ReadPlan?>(null);
+        using (Limit()) return inner.Read(who, description, instructions, name, ids, catalog, proposed, ct);
+    }
 
-    public Task<HeldPlan> Hold(UserContext who, ComposerPlan plan, string description, IReadOnlyList<string> instructions, CancellationToken ct = default) =>
-        inner.Hold(who, plan, description, instructions, ct);
+    public Task<HeldPlan> Hold(UserContext who, ComposerPlan plan, string description, IReadOnlyList<string> instructions, CancellationToken ct = default)
+    {
+        using (Limit()) return inner.Hold(who, plan, description, instructions, ct);
+    }
+
+    private IDisposable? Limit() => app.ReadingLimit is { } limit ? ReadingTime.Start(limit) : null;
 }
 
 public sealed class FakeCatalog : IComposerCatalog
