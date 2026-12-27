@@ -342,15 +342,18 @@ export type JalaliDateInputProps = {
    * The value once the person is done with the field — its calendar closes (a day picked, Escape, a click elsewhere) or
    * focus leaves it, or Enter — if it differs from the value they began with: for a page that acts on the date at once (a
    * save, a query), where onChange would act on each whole date typed on the way («۱۴۰۵/۱۱/۲» before «۱۴۰۵/۱۱/۲۸»).
-   * One commit is on its way at a time: while the page's answer is a promise not settled yet (a save), a date chosen
-   * meanwhile waits for it, and of the dates chosen meanwhile only the newest is sent once it has come — not the date on
-   * its way, chosen again (its answer is that date's), nor one the page holds by then; neither a refusal nor a promise
-   * that fails (its error left to surface) keeps the newest from being sent, and a field that goes away meanwhile still
-   * has it sent. The page takes the dates in the order they were chosen, the last one last. An answer that is not a
-   * promise (a filter, which takes the date at once) holds nothing. Each date goes to the onCommit the page gave as it
-   * was chosen, however late it is sent: to the record it was chosen for, not to one the page shows in the field by
-   * then. A field stands for one record: a page that shows another record in its place gives it that record's key, so
-   * that the dates chosen for the one before, and the answers to them, stay with the field of the one before.
+   * One commit is on its way at a time — of the record, whichever field the person chose it in, when the page gives the
+   * field its `record` (see there); else of the field: while the page's answer is a promise not settled yet (a save), a
+   * date chosen meanwhile waits for it, and of the dates chosen meanwhile only the newest is sent once it has come — not
+   * the date on its way, chosen again (its answer is that date's), nor one the page holds by then; neither a refusal nor
+   * a promise that fails (its error left to surface) keeps the newest from being sent, and a field that goes away
+   * meanwhile still has it sent. The page takes the dates in the order they were chosen, the last one last. An answer
+   * that is not a promise (a filter, which takes the date at once) holds nothing. Each date goes to the onCommit the page
+   * gave as it was chosen, however late it is sent: to the record it was chosen for, not to one the page shows in the
+   * field by then — with a `record`, a date waiting goes to the newest onCommit the page gave for that record, whose
+   * state is the newest (one an earlier save changed). A field stands for one record: a page that shows another record
+   * in its place gives it that record's key (a `record` does that too), so that the dates chosen for the one before, and
+   * the answers to them, stay with the field of the one before.
    * Given without onChange, the field keeps the date being chosen itself and shows the page's value until then; a commit
    * the page refuses (false, or a promise of false) shows the page's value again, at once, whether the person has left
    * the field or is still in it, as long as the field still says the date refused. What they have typed since (while the
@@ -370,6 +373,20 @@ export type JalaliDateInputProps = {
    * text the field refuses then gives back the newest date the page did not refuse (not a date refused before it).
    */
   onCommit?: (v: string | null) => unknown;
+  /**
+   * What a page whose onCommit saves the date saves it to — one date of one record: a group member's expiry,
+   * «<group>/<member>» (two dates of a record are two keys) — for its saves to go one at a time, in the order the dates
+   * were chosen, whichever field the person chose them in. A page shows a record in a new field when it shows it again (a
+   * tab or a drawer opened again, a list searched or paged), and the field before, gone, still has its date sent once the
+   * save before it is answered (see onCommit): a date chosen in the new field meanwhile waits for that answer as one
+   * chosen in the field before would, in place of the date waiting from there, so the record ends with the newest date
+   * chosen for it. A field shown for a record while a save of it is on its way shows the newest date chosen for it, the
+   * one the record is to end with (with onChange, the value the page gives it), and is told of the answers as the field
+   * it was chosen in would be. Another record in the field's place is another field: nothing of the one before carries
+   * over. Nothing is kept for a record once nothing of it is on its way or waits. Without it the dates of one field go
+   * one at a time, and a field shown again begins anew.
+   */
+  record?: string;
   withTime?: boolean;
   disabled?: boolean;
   placeholder?: string;
@@ -426,7 +443,8 @@ export type JalaliDateInputProps = {
  * date, or half of one, typed meanwhile) leaves what they typed to them: it is not written over, and a date is committed
  * as any other; so does the page's value read back late, with onCommit alone, when it is the date committed before. The
  * person then begins again with the newest date the page did not refuse. Commits whose answers are promises go one at a
- * time, the newest date chosen meanwhile once the answer has come (see onCommit).
+ * time, the newest date chosen meanwhile once the answer has come (see onCommit): a record's, given its `record`, in
+ * whatever field the person chose them.
  *
  * A page's Ctrl+S (app/shortcuts) has the field settle as on being left, focus kept in its input: the calendar closes, as
  * Escape closes it, or the input shows the value again (the one the person began with after text the field refuses), and
@@ -441,18 +459,124 @@ export type JalaliDateInputProps = {
  * the input. Typing the date and time into the input is the other way.
  */
 export function JalaliDateInput(props: JalaliDateInputProps) {
-  return props.onCommit && !props.onChange ? <DraftedField {...props} onCommit={props.onCommit} /> : <DateField {...props} />;
+  // another record is another field (see `record`)
+  return props.onCommit && !props.onChange
+    ? <DraftedField key={props.record} {...props} onCommit={props.onCommit} />
+    : <DateField key={props.record} {...props} />;
 }
 
 /**
- * What DraftedField gives its DateField: the page's value, and its count of the dates committed. DateField decides when
- * a date is sent (one at a time), sends it to the page's onCommit and decides what an answer does to the field.
+ * The dates chosen to commit so far, in every field: the <n>th chosen anywhere is commit <n>, sent or not (one waiting may
+ * be replaced). By them a field that keeps the date being chosen itself (DraftedField) tells whether the person has
+ * chosen another date since a commit — in any field of its record.
+ */
+let chosen = 0;
+
+/**
+ * A date the person chose, to send: <n>, its number among the dates chosen (`chosen`); <to>, the page's onCommit as it
+ * was chosen — the record it was chosen for, however late it is sent.
+ */
+type Commit = { v: string | null; n: number; to?: (v: string | null) => unknown };
+
+/** A field as the dates committed in it, or in another field of its record, are sent and answered. */
+type Listener = {
+  /** a date sent to the page */
+  sent(c: Commit): void;
+  /** the page's answer to a date sent */
+  answered(c: Commit, answer: unknown): void;
+};
+
+/**
+ * Where the dates chosen in a field go, one on its way at a time: the field's own, or — given a `record` — the record's,
+ * which every field that shows it shares.
+ */
+type Queue = {
+  /** the date on its way: the page's answer a promise not settled yet */
+  sending: Commit | null;
+  /** the newest date chosen meanwhile, sent once that answer has come */
+  waiting: Commit | null;
+  /** the newest date the page holds that it has not refused: its value from outside, or a date it took */
+  base: string | null;
+  /** the page's newest onCommit for a record: the one a date waiting goes to */
+  page?: (v: string | null) => unknown;
+  /** the fields told of the dates sent and of the page's answers */
+  fields(): Iterable<Listener>;
+  /** whether two values are one date, as the field shows them */
+  same(a: string | null | undefined, b: string | null | undefined): boolean;
+  /** nothing on its way and nothing waiting any more */
+  idle(): void;
+};
+
+/** The queues of the records with a date on its way or waiting: none is kept once nothing of its record is. */
+const queues = new Map<string, Queue>();
+/** The fields that show each record now. */
+const showing = new Map<string, Set<Listener>>();
+
+/** What is kept of records (for tests): those with a date on its way or waiting, and those a field shows now. */
+export const recordsKept = () => ({ saving: [...queues.keys()], shown: [...showing.keys()] });
+
+/** A record's queue, while a date of it is on its way or waits: the fields that show the record are told of each. */
+function recordQueue(record: string, base: string | null, withTime: boolean | undefined) {
+  const q: Queue = {
+    sending: null,
+    waiting: null,
+    base,
+    fields: () => showing.get(record) ?? [],
+    same: (a, b) => shown(a, withTime) === shown(b, withTime),
+    idle: () => {
+      if (!q.sending && !q.waiting && queues.get(record) === q) queues.delete(record);
+    },
+  };
+  queues.set(record, q);
+  return q;
+}
+
+/** A date the person chose: sent, or — while the one before is on its way — waiting, in place of a date waiting before it. */
+function enqueue(q: Queue, c: Commit) {
+  if (q.sending) q.waiting = c;
+  else send(q, c);
+}
+
+/**
+ * A date sent to the page: to its onCommit as it was chosen, a record's waiting date to the page's newest for the record.
+ * An answer that is a promise (a save) holds the dates chosen after it until it settles; one that is not (a filter, which
+ * takes the date at once) holds nothing. Its answer is read, then the date waiting is sent.
+ */
+function send(q: Queue, c: Commit) {
+  for (const f of [...q.fields()]) f.sent(c);
+  const answer = (q.page ?? c.to)?.(c.v);
+  const later = pending(answer);
+  q.sending = later ? c : null;
+  const done = () => {
+    q.sending = null;
+    const next = q.waiting;
+    q.waiting = null;
+    // the date waiting, unless it is the one just answered (chosen again meanwhile: its answer is that one's) or the
+    // page holds it by now (the date before the one answered, chosen again, the one answered refused)
+    if (next && !q.same(next.v, c.v) && !q.same(next.v, q.base)) send(q, next);
+    else q.idle();
+  };
+  Promise.resolve(answer).then(
+    (a) => {
+      if (a !== false) q.base = c.v;
+      for (const f of [...q.fields()]) f.answered(c, a);
+      if (later) done();
+    },
+    (e) => {
+      if (later) done();
+      throw e;
+    },
+  );
+  if (!later) q.idle();
+}
+
+/**
+ * What DraftedField gives its DateField: the page's value, and what becomes of the dates committed. DateField decides
+ * when a date is sent (one at a time), sends it to the page's onCommit and decides what an answer does to the field.
  */
 type Ledger = {
   /** the page's value */
   current: string | null;
-  /** the dates chosen to commit so far: the <n>th is the date chosen <n>th, sent or not (one waiting may be replaced) */
-  made: number;
   /** the <n>th date chosen, being sent to the page */
   sent(v: string | null, n: number): void;
   /** the <n>th date chosen, refused by the page */
@@ -471,16 +595,25 @@ type Ledger = {
  * the person has chosen another date since choosing it, is the late answer of that commit (and of those before it); any
  * other value is the page's own. A date committed is remembered until it is read back, refused, or a later one is read
  * back: a page that took a commit without reading it back, and then set that same date itself, would be read as answering
- * it late — no page does (each reads back what it saves, or acts on the date at once).
+ * it late — no page does (each reads back what it saves, or acts on the date at once). A field shown for a record while a
+ * date of it is on its way (chosen in a field gone since) begins with the newest date chosen for the record, the one it
+ * is to end with, and remembers the date on its way: the page's value becoming that date is its late answer too.
  */
 function DraftedField({ value, onCommit, ...props }: JalaliDateInputProps & { onCommit: (v: string | null) => unknown }) {
   const page = value ?? null;
+  // as the field is shown, of its record: the date on its way and the newest date chosen (the one waiting, else that one)
+  const [joined] = useState(() => {
+    const q = props.record ? queues.get(props.record) : undefined;
+    return { sending: q?.sending ?? null, newest: q?.waiting ?? q?.sending ?? null };
+  });
   // the date being chosen; <after>, for a date the person chose (none for the page's value): the dates chosen to commit
   // before it
-  const [draft, setDraft] = useState<{ value: string | null; after?: number }>({ value: page });
+  const [draft, setDraft] = useState<{ value: string | null; after?: number }>(() =>
+    joined.newest ? { value: joined.newest.v, after: chosen } : { value: page });
   const [seen, setSeen] = useState(page);
   // the dates committed (the <n>th chosen) neither read back nor refused yet, oldest first
-  const [sent, setSent] = useState<Array<{ value: string | null; n: number }>>([]);
+  const [sent, setSent] = useState<Array<{ value: string | null; n: number }>>(() =>
+    joined.sending ? [{ value: joined.sending.v, n: joined.sending.n }] : []);
   if (page !== seen) {
     setSeen(page);
     // a date committed, read back: that commit is answered, and so are those before it
@@ -494,7 +627,6 @@ function DraftedField({ value, onCommit, ...props }: JalaliDateInputProps & { on
   const [ledger] = useState(() => {
     const l: Ledger = {
       current: page,
-      made: 0,
       sent: (v, n) => setSent((s) => [...s, { value: v, n }]),
       refused: (n) => setSent((s) => s.filter((c) => c.n !== n)),
       back: (v) => setDraft((d) => (d.value === v ? { value: l.current } : d)),
@@ -503,7 +635,7 @@ function DraftedField({ value, onCommit, ...props }: JalaliDateInputProps & { on
   });
   ledger.current = page;
   return (
-    <DateField {...props} value={draft.value} onChange={(v) => setDraft({ value: v, after: ledger.made })} onCommit={onCommit} page={ledger} />
+    <DateField {...props} value={draft.value} onChange={(v) => setDraft({ value: v, after: chosen })} onCommit={onCommit} page={ledger} />
   );
 }
 
@@ -512,16 +644,10 @@ const pending = (answer: unknown): answer is PromiseLike<unknown> =>
   !!answer && (typeof answer === "object" || typeof answer === "function") && typeof (answer as PromiseLike<unknown>).then === "function";
 
 /**
- * A date the person chose, to send: <n>, with a <page>, the number of dates chosen before it and it; <to>, the page's
- * onCommit as it was chosen — the record it was chosen for, however late it is sent.
+ * The field itself. <page>, where the field keeps the date being chosen itself (DraftedField), remembers the dates
+ * committed and holds the page's own value: what a commit the page refuses leaves the person to begin with again.
  */
-type Commit = { v: string | null; n: number; to?: (v: string | null) => unknown };
-
-/**
- * The field itself. <page>, where the field keeps the date being chosen itself (DraftedField), counts the dates committed
- * and holds the page's own value: what a commit the page refuses leaves the person to begin with again.
- */
-function DateField({ value, onChange, onCommit, page, withTime, disabled, placeholder, minDate, maxDate, id, status, ref, ...aria }:
+function DateField({ value, onChange, onCommit, record, page, withTime, disabled, placeholder, minDate, maxDate, id, status, ref, ...aria }:
   JalaliDateInputProps & { page?: Ledger }) {
   const { token } = theme.useToken();
   const box = useRef<HTMLDivElement>(null);
@@ -551,15 +677,33 @@ function DateField({ value, onChange, onCommit, page, withTime, disabled, placeh
   // field: the new picker opens it again — the field as it was, an Enter the page refuses as one it takes
   const reopen = useRef(false);
   // the newest date the page holds that it has not refused: its value from outside, or a date it took — what a person
-  // whose commit is refused late, having chosen another since, begins with again
-  const base = useRef<string | null>(value ?? null);
-  // a commit on its way (the page's answer a promise not settled yet), and the newest date chosen meanwhile, which is
-  // sent once that answer has come
-  const sending = useRef(false);
-  const waiting = useRef<Commit | null>(null);
+  // whose commit is refused late, having chosen another since, begins with again (shown for a record while a date of it
+  // is on its way, the record's)
+  const [base] = useState(() => {
+    const q = record ? queues.get(record) : undefined;
+    return { current: q ? q.base : value ?? null };
+  });
   // the page's onCommit as it last rendered it: the one a date chosen now goes to, whenever it is sent
   const latestCommit = useRef(onCommit);
   latestCommit.current = onCommit;
+  // the field as the dates committed in it (or in another field of its record) are sent and answered: what this render
+  // does then
+  const told = useRef<Listener>(null!);
+  const [listener] = useState<Listener>(() => ({ sent: (c) => told.current.sent(c), answered: (c, a) => told.current.answered(c, a) }));
+  // without a record, the field's own dates go one at a time
+  const [own] = useState<Queue>(() => ({
+    sending: null,
+    waiting: null,
+    get base() {
+      return base.current;
+    },
+    set base(v) {
+      base.current = v;
+    },
+    fields: () => [listener],
+    same: (a, b) => shown(a, withTime) === shown(b, withTime),
+    idle: () => undefined,
+  }));
   // a new picker shows the value's text: the picker has no other way to be told its text
   const [generation, setGeneration] = useState(0);
   const [layer, setLayer] = useState(token.zIndexPopupBase + 50);
@@ -598,7 +742,11 @@ function DateField({ value, onChange, onCommit, page, withTime, disabled, placeh
     holds.current = { key, value: value ?? null };
     // a value the page set is not one the person chose
     if (began.current !== undefined) began.current = value ?? null;
-    if (outside) base.current = value ?? null;
+    if (outside) {
+      base.current = value ?? null;
+      const q = record ? queues.get(record) : undefined;
+      if (q) q.base = value ?? null;
+    }
   } else given.current.key = key;
 
   const input = () => box.current?.querySelector("input") ?? null;
@@ -608,44 +756,16 @@ function DateField({ value, onChange, onCommit, page, withTime, disabled, placeh
   const same = (a: string | null | undefined, b: string | null | undefined) => shown(a, withTime) === shown(b, withTime);
   /**
    * The person is done with the date: it is sent, if it is not the one they began with — or waits for the one on its way
-   * — to the page's onCommit as it is now.
+   * — to the page's onCommit as it is now. A record's date goes after the record's dates on their way, whichever field
+   * they were chosen in; the field's own, without a record.
    */
   const commit = () => {
     const [v, from] = [holds.current.value, began.current];
     began.current = within.current ? v : undefined;
     committed.current = within.current;
     if (from === undefined || same(v, from)) return;
-    const c: Commit = { v, n: page ? ++page.made : 0, to: latestCommit.current };
-    if (sending.current) waiting.current = c;
-    else send(c);
-  };
-  /**
-   * A date sent to the page. An answer that is a promise (a save) holds the dates chosen after it until it settles; one
-   * that is not (a filter, which takes the date at once) holds nothing. Its answer is read, then the date waiting is sent.
-   */
-  const send = ({ v, n, to }: Commit) => {
-    page?.sent(v, n);
-    const answer = to?.(v);
-    const later = pending(answer);
-    sending.current = later;
-    const done = () => {
-      sending.current = false;
-      const next = waiting.current;
-      waiting.current = null;
-      // the date waiting, unless it is the one just answered (chosen again meanwhile: its answer is that one's) or the
-      // page holds it by now (the date before the one answered, chosen again, the one answered refused)
-      if (next && !same(next.v, v) && !same(next.v, base.current)) send(next);
-    };
-    Promise.resolve(answer).then(
-      (a) => {
-        answered(v, n, a);
-        if (later) done();
-      },
-      (e) => {
-        if (later) done();
-        throw e;
-      },
-    );
+    const c: Commit = { v, n: ++chosen, to: latestCommit.current };
+    enqueue(record ? queues.get(record) ?? recordQueue(record, base.current, withTime) : own, c);
   };
   /**
    * The page's answer to a date sent. One it takes (anything but false) is the newest date it holds (a page reads back
@@ -672,6 +792,7 @@ function DateField({ value, onChange, onCommit, page, withTime, disabled, placeh
       if ((left || mine) && readText(input()?.value ?? "", v, withTime, minDate, maxDate) === "value") page.back(v);
     } else if (mine && !same(holds.current.value, v)) began.current = base.current;
   };
+  told.current = { sent: (c) => page?.sent(c.v, c.n), answered: (c, a) => answered(c.v, c.n, a) };
   /**
    * Text the field refuses, once the person is done with it: the value they began with again, in the input and for the
    * page, and nothing committed — not the whole date the picker took on the way to that text. The picker holds it as it
@@ -733,6 +854,22 @@ function DateField({ value, onChange, onCommit, page, withTime, disabled, placeh
     if (!refocus.current) return;
     refocus.current = false;
     if (document.activeElement !== input()) focusInput();
+  });
+
+  // A record's field is told of the record's dates sent and answered while it shows the record, whichever field they were
+  // chosen in; and a date of it waiting goes to the page's newest onCommit for it, whose state is the newest.
+  useLayoutEffect(() => {
+    if (!record) return;
+    const fields = showing.get(record) ?? new Set<Listener>();
+    showing.set(record, fields.add(listener));
+    return () => {
+      fields.delete(listener);
+      if (!fields.size && showing.get(record) === fields) showing.delete(record);
+    };
+  }, [record, listener]);
+  useLayoutEffect(() => {
+    const q = record ? queues.get(record) : undefined;
+    if (q) q.page = onCommit;
   });
 
   // A page's shortcut (Ctrl+S, app/shortcuts) asks the field the person is in to settle as on being left, focus kept in

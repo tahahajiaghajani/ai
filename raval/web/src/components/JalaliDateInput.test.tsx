@@ -15,7 +15,7 @@
 // after such text, or after half a date, is the date chosen (given once); digits typed on an Arabic keyboard are read.
 // A date the page refuses once the person is done with it is shown at once, in the same keystroke too, the calendar as
 // it was; today is Tehran's day; a page's Ctrl+S has the field settle in place, focus kept.
-import { act, useState, type ReactNode } from "react";
+import { act, StrictMode, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { ConfigProvider, Drawer, Form, Input, Modal, Table, theme as antdTheme, type FormInstance } from "antd";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -28,7 +28,7 @@ import { tehranDay, toGregorian, toJalaali } from "@/lib/jalali";
 import { faDigits } from "@/lib/persian";
 import { addDays } from "@/modules/forms/views/dates";
 import { setupDom, waitFor } from "@/modules/process/testing";
-import { JALALI_CALENDAR, JalaliDateInput, pickedValue, valueObject } from "./JalaliDateInput";
+import { JALALI_CALENDAR, JalaliDateInput, pickedValue, recordsKept, valueObject } from "./JalaliDateInput";
 
 const unwrap = (m: any): any => (m && typeof m === "object" && "default" in m && m.default !== m ? unwrap(m.default) : m);
 const DateObject = unwrap(DateObjectModule);
@@ -2506,5 +2506,403 @@ describe("JalaliDateInput, one commit on its way at a time", () => {
     const f = await halfThenAnswered(true);
     await f.enter("1405/10/25");
     expect(f.commits).toEqual([A, B]);
+  });
+});
+
+// ---- round 8: a record's dates, one on its way at a time, in whatever field they are chosen
+// V11-1. A page shows a record in a new field as it shows it again (a tab or a drawer opened again, a list searched or
+// paged). The date waiting in the field gone was sent once the commit before it was answered, after a newer date chosen
+// in the new field meanwhile (which went at once), and the record kept the older date. V11-2. With nothing waiting, a
+// date chosen in the new field went at once, beside the commit on its way: the record kept whichever the server applied
+// last. Given the record's key, its dates go one at a time in the order they were chosen, whatever field they are chosen
+// in; a field shown for the record meanwhile shows the newest date chosen for it and is told of the answers.
+describe("JalaliDateInput, a record's commits one at a time in whatever field they are chosen", () => {
+  const saved = "2026-12-03";                                        // ۱۴۰۵/۰۹/۱۲
+  const A = "2026-12-11";                                            // ۱۴۰۵/۰۹/۲۰, a day picked with the keyboard
+  const B = "2027-01-15";                                            // ۱۴۰۵/۱۰/۲۵
+  const C = "2027-01-25";                                            // ۱۴۰۵/۱۱/۰۵
+  let serial = 0;
+  type Mode = "onCommit alone" | "onChange too";
+  /**
+   * A page that shows one record's date, in a new field each time it shows it again (`again`: as a tab or a drawer
+   * opened again does), given the record's key (`keyed` false: not). Its commits are held until the test answers them
+   * (true: taken — read back, with onCommit alone, unless `readBack` is false — false: refused, an error: the save
+   * failed); `sync`: a filter's, which takes each date at once. `next` has the page render a new onCommit (its state
+   * changed): `rounds` says which one each date went to; `set` sets the page's value itself (another control's). A —
+   * half a date, then a day picked with the keyboard — is committed in the first field.
+   */
+  async function open(mode: Mode, { keyed = true, sync = false, strict = false, readBack = true } = {}) {
+    const record = keyed ? `g1/u${++serial}` : undefined;
+    const commits: Array<string | null> = [];
+    const rounds: number[] = [];
+    const answers: Array<(ok: boolean | Error) => void> = [];
+    const controls = { again: () => {}, hide: () => {}, next: () => {}, set: (_: string | null) => {} };
+    function Host() {
+      const [v, setV] = useState<string | null>(saved);
+      const [shown, setShown] = useState(1);
+      const [here, setHere] = useState(true);
+      const [round, setRound] = useState(1);
+      controls.again = () => { setShown((n) => n + 1); setHere(true); };
+      controls.hide = () => setHere(false);
+      controls.next = () => setRound((r) => r + 1);
+      controls.set = setV;
+      const onCommit = (x: string | null) => {
+        commits.push(x);
+        rounds.push(round);
+        if (sync) return void setV(x);
+        return new Promise<boolean>((done, fail) => answers.push((ok) => {
+          if (ok instanceof Error) return fail(ok);
+          if (ok && readBack && mode === "onCommit alone") setV(x);
+          done(ok);
+        }));
+      };
+      return (
+        <>
+          {here && (mode === "onCommit alone"
+            ? <JalaliDateInput key={shown} record={record} value={v} onCommit={onCommit} />
+            : <JalaliDateInput key={shown} record={record} value={v} onChange={setV} onCommit={onCommit} />)}
+          <span id="page">{v}</span>
+          <Input id="next" />
+        </>
+      );
+    }
+    const div = await render(strict ? <StrictMode><Host /></StrictMode> : <Host />);
+    const input = () => div.querySelector<HTMLInputElement>("input:not(#next)")!;
+    const page = () => div.querySelector("#page")!.textContent || null;
+    const tab = async () => { await act(async () => { div.querySelector<HTMLInputElement>("#next")!.focus(); }); await settle(); };
+    /** The <i>th commit answered, once it has been sent. */
+    const answer = async (i: number, ok: boolean | Error) => {
+      await waitFor(() => answers.length > i, `commit ${i + 1} sent`);
+      await act(async () => { answers[i](ok); });
+      await settle();
+    };
+    /** A date typed in the field (all of its text replaced) and Enter. */
+    const enter = async (text: string) => {
+      await act(async () => { input().focus(); });
+      await type(input(), text);
+      await press(input(), "Enter");
+      await settle();
+    };
+    /** The person leaves the field, and the page shows the record again: a new field. */
+    const again = async () => {
+      await tab();
+      await act(async () => { controls.again(); });
+      await settle();
+    };
+    await act(async () => { input().focus(); });
+    await type(input(), "1405/1");
+    await press(input(), "ArrowDown");
+    await act(async () => { dayOf(20).focus(); });
+    await press(dayOf(20), "Enter");
+    await settle();
+    expect(commits).toEqual([A]);
+    return {
+      record, input, page, commits, rounds, answer, enter, tab, again,
+      hide: () => act(async () => { controls.hide(); }),
+      next: () => act(async () => { controls.next(); }),
+      set: async (x: string | null) => { await act(async () => { controls.set(x); }); await settle(); },
+    };
+  }
+
+  for (const first of ["taken", "refused"] as const)
+    it(`onCommit alone: A on its way, B waiting, the field shown again shows B; C chosen there takes B's place, sent once A is ${first}`, async () => {
+      const f = await open("onCommit alone");
+      await f.enter("1405/10/25");                                       // B, waiting for A's answer
+      expect(f.commits).toEqual([A]);
+      await f.again();                                                   // the record in a new field
+      expect.soft(f.input().value, "B, the date the record is to end with").toBe(faDigits("1405/10/25"));
+      await f.enter("1405/11/05");                                       // C
+      expect.soft(f.commits, "C waits for A's answer").toEqual([A]);
+      await f.answer(0, first === "taken");
+      expect(f.commits, "C in B's place once A is answered: B never sent").toEqual([A, C]);
+      expect(f.input().value).toBe(faDigits("1405/11/05"));
+      await f.answer(1, true);
+      expect(f.page()).toBe(C);
+      expect(f.input().value).toBe(faDigits("1405/11/05"));
+      await f.tab();                                                     // leaving sends nothing more
+      expect(f.commits).toEqual([A, C]);
+      expect(recordsKept().saving, "nothing kept once the record's dates are answered").toEqual([]);
+      await f.hide();
+      expect(recordsKept(), "nor once no field shows it").toEqual({ saving: [], shown: [] });
+    });
+
+  for (const mode of ["onCommit alone", "onChange too"] as const)
+    for (const first of ["taken", "refused"] as const)
+      it(`${mode}: nothing waiting, A on its way, the field shown again: C chosen there waits for A's answer (${first}), and the record ends with C`, async () => {
+        const f = await open(mode);
+        await f.again();
+        expect.soft(f.input().value, "A, on its way").toBe(faDigits("1405/09/20"));
+        await f.enter("1405/11/05");                                     // C
+        expect(f.commits, "C waits for A's answer").toEqual([A]);
+        await f.answer(0, first === "taken");
+        expect(f.commits).toEqual([A, C]);
+        await f.answer(1, true);
+        expect(f.page()).toBe(C);
+        expect(f.input().value).toBe(faDigits("1405/11/05"));
+        await f.tab();
+        expect(f.commits).toEqual([A, C]);
+        expect(recordsKept().saving).toEqual([]);
+      });
+
+  it("onCommit alone in StrictMode (as the app renders): B waiting, the field shown again, C chosen there: C sent once A is answered, in B's place", async () => {
+    const f = await open("onCommit alone", { strict: true });
+    await f.enter("1405/10/25");
+    await f.again();
+    expect.soft(f.input().value).toBe(faDigits("1405/10/25"));
+    await f.enter("1405/11/05");
+    expect.soft(f.commits).toEqual([A]);
+    await f.answer(0, true);
+    expect(f.commits).toEqual([A, C]);
+    await f.answer(1, true);
+    expect(f.page()).toBe(C);
+    expect(f.input().value).toBe(faDigits("1405/11/05"));
+    await f.hide();
+    expect(recordsKept()).toEqual({ saving: [], shown: [] });
+  });
+
+  it("onCommit alone: the field shown again while A is on its way is told of A's refusal: the page's date at once", async () => {
+    const f = await open("onCommit alone");
+    await f.again();
+    expect.soft(f.input().value, "A, on its way").toBe(faDigits("1405/09/20"));
+    await f.answer(0, false);
+    expect(f.input().value).toBe(faDigits("1405/09/12"));
+    expect(f.page()).toBe(saved);
+    await f.enter("1405/09/20");                                         // A chosen again once refused: sent again
+    expect(f.commits).toEqual([A, A]);
+    await f.answer(1, true);
+    expect(f.input().value).toBe(faDigits("1405/09/20"));
+    expect(recordsKept().saving).toEqual([]);
+  });
+
+  it("onCommit alone: the field shown again keeps showing B, waiting, as A is read back; then what the page holds once B is answered", async () => {
+    for (const second of ["taken", "refused"] as const) {
+      const f = await open("onCommit alone");
+      await f.enter("1405/10/25");                                       // B, waiting for A's answer
+      await f.again();
+      await f.answer(0, true);                                           // A taken and read back: B sent
+      expect(f.page()).toBe(A);
+      expect(f.commits).toEqual([A, B]);
+      expect(f.input().value, "B, being saved, not A").toBe(faDigits("1405/10/25"));
+      await f.answer(1, second === "taken");
+      expect(f.page()).toBe(second === "taken" ? B : A);
+      expect(f.input().value).toBe(faDigits(second === "taken" ? "1405/10/25" : "1405/09/20"));
+      expect(recordsKept().saving).toEqual([]);
+    }
+  });
+
+  // as round 7's V10-2, in the field shown again: the record's A, taken, is what it holds
+  it("onCommit alone: a page that answers before it reads back: A taken, the field shown again, B refused over half a date: refused text gives back A", async () => {
+    const f = await open("onCommit alone", { readBack: false });
+    await f.enter("1405/10/25");                                         // B, waiting for A's answer
+    await f.answer(0, true);                                             // A taken, the page's value still the saved date
+    expect(f.commits).toEqual([A, B]);
+    await f.again();
+    expect(f.input().value, "B, on its way").toBe(faDigits("1405/10/25"));
+    await act(async () => { f.input().focus(); });
+    await type(f.input(), "1405/11");                                    // half of the next date
+    await pause(800);
+    await f.answer(1, false);                                            // B refused
+    expect(f.input().value).toBe(faDigits("1405/11"));
+    await type(f.input(), "1405/12/30");                                 // Esfand 1405 has 29 days
+    await f.tab();
+    expect(f.input().value, "A, which the record holds, not the page's date from before it").toBe(faDigits("1405/09/20"));
+    expect(f.commits).toEqual([A, B]);
+    expect(recordsKept().saving).toEqual([]);
+  });
+
+  it("onCommit alone: a date the page sets while A is on its way is what the record holds: the saved date chosen after it is sent once A is refused", async () => {
+    const f = await open("onCommit alone");
+    await f.set("2027-03-01");                                           // ۱۴۰۵/۱۲/۱۰, another control's
+    expect(f.input().value).toBe(faDigits("1405/12/10"));
+    await f.enter("1405/09/12");                                         // the saved date, waiting for A's answer
+    expect(f.commits).toEqual([A]);
+    await f.answer(0, false);
+    expect(f.commits, "the record holds ۱۴۰۵/۱۲/۱۰ by then: the date chosen is sent").toEqual([A, saved]);
+    await f.answer(1, true);
+    expect(f.page()).toBe(saved);
+    expect(f.input().value).toBe(faDigits("1405/09/12"));
+    expect(recordsKept().saving).toEqual([]);
+  });
+
+  it("onCommit alone: a date typed in the field shown again stays as A is read back late; Enter sends it", async () => {
+    const f = await open("onCommit alone");
+    await f.again();
+    await act(async () => { f.input().focus(); });
+    await type(f.input(), "1405/10/25");                                 // B, typed, not committed
+    await pause(800);                                                    // the picker's pause over
+    await f.answer(0, true);                                             // A taken and read back
+    expect(f.page()).toBe(A);
+    expect(f.input().value, "the date typed, not A written over it").toBe(faDigits("1405/10/25"));
+    await press(f.input(), "Enter");
+    await settle();
+    expect(f.commits).toEqual([A, B]);
+    await f.answer(1, true);
+    expect(f.page()).toBe(B);
+    expect(f.input().value).toBe(faDigits("1405/10/25"));
+    expect(recordsKept().saving).toEqual([]);
+  });
+
+  it("onCommit alone: a date waiting is sent once the commit before fails, the field shown again showing it; the failure is not swallowed", async () => {
+    const f = await open("onCommit alone");
+    await f.enter("1405/10/25");                                         // B, waiting for A's answer
+    await f.again();
+    expect.soft(f.input().value).toBe(faDigits("1405/10/25"));
+    const failure = new Error("network");
+    const surfaced: unknown[] = [];
+    const seen = (e: unknown) => { surfaced.push(e); };
+    process.on("unhandledRejection", seen);
+    try {
+      await f.answer(0, failure);
+      await waitFor(() => surfaced.length > 0, "the failure surfaced");
+    } finally {
+      process.off("unhandledRejection", seen);
+    }
+    expect(surfaced).toEqual([failure]);
+    expect(f.commits, "B sent once A's save failed").toEqual([A, B]);
+    await f.answer(1, true);
+    expect(f.page()).toBe(B);
+    expect(f.input().value).toBe(faDigits("1405/10/25"));
+    expect(recordsKept().saving).toEqual([]);
+  });
+
+  // Round 7 sent a date waiting to the onCommit of the render it was chosen in, whose state may be old by then (the
+  // record's own is the same however late). The record's newest onCommit has the newest state.
+  it("onCommit alone: a date waiting goes to the page's newest onCommit for the record, from a field gone too", async () => {
+    const f = await open("onCommit alone");
+    await f.next();                                                      // the page's state changes: round 2
+    await f.enter("1405/10/25");                                         // B, chosen in round 2, waiting
+    await f.again();
+    await f.next();                                                      // round 3
+    await f.answer(0, true);
+    expect(f.commits).toEqual([A, B]);
+    expect(f.rounds, "B to the newest onCommit").toEqual([1, 3]);
+    await f.answer(1, true);
+    expect(f.page()).toBe(B);
+    expect(recordsKept().saving).toEqual([]);
+  });
+
+  it("onCommit alone: another record in the field's place is another field: its date goes at once; the first record's waiting date still goes to it", async () => {
+    const other = "2027-03-01";                                          // ۱۴۰۵/۱۲/۱۰, the second record's
+    const group = `g2/u${++serial}`;
+    const sent: Array<[string, string | null]> = [];
+    const answers: Array<(ok: boolean) => void> = [];
+    let values: Record<string, string | null> = {};
+    let show = (_: string) => {};
+    function Host() {
+      const [record, setRecord] = useState("r1");
+      const [all, setAll] = useState<Record<string, string | null>>({ r1: saved, r2: other });
+      values = all;
+      show = setRecord;
+      const onCommit = (x: string | null) => {
+        sent.push([record, x]);
+        return new Promise<boolean>((done) => answers.push((ok) => { if (ok) setAll((v) => ({ ...v, [record]: x })); done(ok); }));
+      };
+      return (
+        <>
+          <JalaliDateInput record={`${group}/${record}`} value={all[record]} onCommit={onCommit} />
+          <Input id="next" />
+        </>
+      );
+    }
+    const div = await render(<Host />);
+    const input = () => div.querySelector<HTMLInputElement>("input:not(#next)")!;
+    const enter = async (text: string) => {
+      await act(async () => { input().focus(); });
+      await type(input(), text);
+      await press(input(), "Enter");
+      await settle();
+    };
+    await enter("1405/09/20");                                           // A
+    await enter("1405/10/25");                                           // B, waiting for A's answer
+    expect(sent).toEqual([["r1", A]]);
+    await act(async () => { div.querySelector<HTMLInputElement>("#next")!.focus(); });
+    await settle();
+    await act(async () => { show("r2"); });                              // the second record in the field's place
+    await settle();
+    expect(input().value).toBe(faDigits("1405/12/10"));
+    await enter("1405/11/05");                                           // C, the second record's
+    expect(sent, "the second record's date at once").toEqual([["r1", A], ["r2", C]]);
+    await act(async () => { answers[1](true); });                        // answered before the first record's
+    await settle();
+    await act(async () => { answers[0](true); });
+    await settle();
+    expect(sent, "B to the record it was chosen for").toEqual([["r1", A], ["r2", C], ["r1", B]]);
+    await act(async () => { answers[2](true); });
+    await settle();
+    expect(values).toEqual({ r1: B, r2: C });
+    expect(input().value).toBe(faDigits("1405/11/05"));
+    expect(recordsKept().saving).toEqual([]);
+  });
+
+  it("onCommit alone: another record in the field's place is another field: its value is not read as the late answer of a date chosen for the one before", async () => {
+    const other = "2027-03-01";                                          // ۱۴۰۵/۱۲/۱۰, the second record's
+    const group = `g3/u${++serial}`;
+    const sent: Array<[string, string | null]> = [];
+    const answers: Array<(ok: boolean) => void> = [];
+    let show = (_: string) => {};
+    let set = (_: string, __: string | null) => {};
+    function Host() {
+      const [record, setRecord] = useState("r1");
+      const [all, setAll] = useState<Record<string, string | null>>({ r1: saved, r2: other });
+      show = setRecord;
+      set = (r, x) => setAll((v) => ({ ...v, [r]: x }));
+      const onCommit = (x: string | null) => {
+        sent.push([record, x]);
+        return new Promise<boolean>((done) => answers.push(done));
+      };
+      return (
+        <>
+          <JalaliDateInput record={`${group}/${record}`} value={all[record]} onCommit={onCommit} />
+          <Input id="next" />
+        </>
+      );
+    }
+    const div = await render(<Host />);
+    const input = () => div.querySelector<HTMLInputElement>("input:not(#next)")!;
+    await act(async () => { input().focus(); });
+    await type(input(), "1405/09/20");
+    await press(input(), "Enter");                                       // A, the first record's, on its way
+    await settle();
+    await act(async () => { div.querySelector<HTMLInputElement>("#next")!.focus(); });
+    await settle();
+    await act(async () => { show("r2"); });                              // the second record in the field's place
+    await settle();
+    await act(async () => { input().focus(); });
+    await type(input(), "1405/10/25");                                   // B being chosen for it
+    await pause(800);
+    expect(input().value).toBe(faDigits("1405/10/25"));
+    await act(async () => { set("r2", A); });                            // the page's value for it becomes A's date
+    await settle();
+    expect(input().value, "the page's own value, shown over the date being chosen").toBe(faDigits("1405/09/20"));
+    expect(sent).toEqual([["r1", A]]);
+    await act(async () => { answers[0](true); });
+    await settle();
+    expect(input().value).toBe(faDigits("1405/09/20"));
+    expect(recordsKept().saving).toEqual([]);
+  });
+
+  it("onCommit alone without a record: a field shown again begins anew, each field's dates one at a time (round 7)", async () => {
+    const f = await open("onCommit alone", { keyed: false });
+    await f.enter("1405/10/25");                                         // B, waiting in the first field
+    await f.again();
+    expect(f.input().value, "the page's date").toBe(faDigits("1405/09/12"));
+    await f.enter("1405/11/05");                                         // C, the new field's own: sent at once
+    expect(f.commits).toEqual([A, C]);
+    await f.answer(0, true);
+    expect(f.commits, "B still sent once A is answered").toEqual([A, C, B]);
+    await f.answer(1, true);
+    await f.answer(2, true);
+    expect(f.page()).toBe(B);
+  });
+
+  it("a filter's onCommit given a record still has each date at once, in the field shown again too, and keeps nothing", async () => {
+    const f = await open("onCommit alone", { sync: true });
+    await f.enter("1405/10/25");
+    await f.again();
+    expect(f.input().value).toBe(faDigits("1405/10/25"));
+    await f.enter("1405/11/05");
+    expect(f.commits).toEqual([A, B, C]);
+    expect(f.page()).toBe(C);
+    expect(recordsKept().saving).toEqual([]);
   });
 });
