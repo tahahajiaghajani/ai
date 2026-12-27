@@ -348,4 +348,113 @@ describe("a group's members", () => {
       await f.page.unmount();
     });
   });
+
+  // One save on its way at a time: a date chosen while the save before is on its way was saved at once too, and the
+  // server could apply the two in the other order — keeping the first while the field showed the second. It now waits
+  // for the answer, and of the dates chosen meanwhile only the newest is saved. Half a date typed while a save is on its
+  // way stays as that save is refused (the saved date was written over it once the picker's pause was over).
+  describe("one save on its way at a time", () => {
+    async function open() {
+      let expiresAt: string | null = "2026-12-03T00:00:00Z";
+      const saves: Array<string | null> = [];
+      const answers: Array<(ok: boolean) => void> = [];
+      fakeApi({
+        "GET /admin/groups/g1/members": () => ({
+          items: [{ userId: "u2", displayName: "سارا احمدی", username: "s.ahmadi", orgUnitName: "حسابداری", direct: true, source: "local", expiresAt, expired: false }],
+          total: 1,
+        }),
+        // the server applies a save as it answers it, in the order the test answers them
+        "PUT /admin/groups/g1/members/u2": async (body) => {
+          saves.push(body.expiresAt);
+          if (!(await new Promise<boolean>((r) => answers.push(r)))) return problem(409, "conflict", "عضویت در این فاصله تغییر کرده است.");
+          expiresAt = body.expiresAt ? `${body.expiresAt}T00:00:00Z` : null;
+          return {};
+        },
+      });
+      const page = await renderRoutes([{ path: "/", element: <GroupMembers group={group} /> }], "/");
+      const expiry = () => page.div.querySelector<HTMLInputElement>("input[placeholder='تغییر انقضا']")!;
+      const search = () => page.div.querySelector<HTMLInputElement>(".ant-input-search input")!;
+      const key = async (el: Element, k: string) => act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })); });
+      const day = (n: number) => [...document.querySelectorAll<HTMLElement>(".rmdp-wrapper [data-active='true'] .rmdp-day:not(.rmdp-day-hidden)")]
+        .find((d) => d.textContent === faDigits(n))!;
+      const refusals = vi.spyOn(message, "error");
+      const answer = async (i: number, ok: boolean) => {
+        await waitFor(() => answers.length > i, `save ${i + 1} on its way`);
+        const before = refusals.mock.calls.length;
+        await act(async () => { answers[i](ok); });
+        if (!ok) await waitFor(() => refusals.mock.calls.length > before, "the refusal shown");
+        await pause(50);
+      };
+      const server = () => expiresAt?.slice(0, 10) ?? null;
+      const listed = (jalali: string) => waitFor(() => !!page.div.querySelector("tbody")?.textContent?.includes(faDigits(jalali)), `${jalali} listed`);
+      await waitFor(() => !!expiry(), "the member's row");
+      // ۱۴۰۵/۰۹/۲۰, a day picked with the keyboard after half a date: its save on its way, the person still in the field
+      await act(async () => { expiry().focus(); });
+      await type(expiry(), "1405/1");
+      await key(expiry(), "ArrowDown");
+      await act(async () => { day(20).focus(); });
+      await key(day(20), "Enter");
+      await waitFor(() => saves.length > 0, "the save");
+      expect(saves).toEqual(["2026-12-11"]);
+      expect(document.activeElement).toBe(expiry());
+      return { page, expiry, search, key, saves, answer, server, listed };
+    }
+
+    for (const first of ["taken", "refused"] as const)
+      it(`saves a date chosen while the save before is on its way once that save is ${first}, only the newest`, async () => {
+        const f = await open();
+        await type(f.expiry(), "1405/10/25");
+        await f.key(f.expiry(), "Enter");
+        await type(f.expiry(), "1405/11/05");
+        await f.key(f.expiry(), "Enter");
+        await pause(300);
+        expect(f.saves, "nothing more while the first save is on its way").toEqual(["2026-12-11"]);
+        await f.answer(0, first === "taken");
+        await waitFor(() => f.saves.length > 1, "the next save");
+        expect(f.saves).toEqual(["2026-12-11", "2027-01-25"]);
+        expect(f.server()).toBe(first === "taken" ? "2026-12-11" : "2026-12-03");
+        expect(f.expiry().value).toBe(faDigits("1405/11/05"));
+        await f.answer(1, true);
+        await f.listed("1405/11/05");
+        expect(f.server()).toBe("2027-01-25");                       // the server and the field agree
+        expect(f.expiry().value).toBe(faDigits("1405/11/05"));
+        await act(async () => { f.search().focus(); });              // leaving saves nothing more
+        await pause(200);
+        expect(f.saves).toEqual(["2026-12-11", "2027-01-25"]);
+        await f.page.unmount();
+      });
+
+    it("keeps half a date typed while the save before is on its way as that save is refused; Enter saves the date completed", async () => {
+      const f = await open();
+      await type(f.expiry(), "1405/1");
+      await pause(800);                                              // the picker's pause over
+      await f.answer(0, false);
+      expect(f.expiry().value, "half a date, not the saved date written over it").toBe(faDigits("1405/1"));
+      await pause(900);
+      expect(f.expiry().value).toBe(faDigits("1405/1"));
+      expect(document.activeElement).toBe(f.expiry());
+      await type(f.expiry(), "1405/10/25");
+      await f.key(f.expiry(), "Enter");
+      await waitFor(() => f.saves.length > 1, "the second save");
+      expect(f.saves).toEqual(["2026-12-11", "2027-01-15"]);
+      await f.answer(1, true);
+      await f.listed("1405/10/25");
+      expect(f.expiry().value).toBe(faDigits("1405/10/25"));
+      await f.page.unmount();
+    });
+
+    it("keeps half a date typed while the save before is on its way as that save is refused; text the field refuses then gives back the saved date", async () => {
+      const f = await open();
+      await type(f.expiry(), "1405/1");
+      await pause(800);
+      await f.answer(0, false);
+      expect(f.expiry().value).toBe(faDigits("1405/1"));
+      await type(f.expiry(), "1405/12/30");                          // Esfand 1405 has 29 days
+      await act(async () => { f.search().focus(); });
+      await pause(300);
+      expect(f.expiry().value).toBe(faDigits("1405/09/12"));
+      expect(f.saves).toEqual(["2026-12-11"]);
+      await f.page.unmount();
+    });
+  });
 });
