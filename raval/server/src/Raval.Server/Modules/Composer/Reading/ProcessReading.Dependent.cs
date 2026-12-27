@@ -13,7 +13,11 @@ internal sealed partial class ProcessReading
     /// <summary>Information said to be asked under a condition, until all that it may speak of is read.</summary>
     private readonly List<(Passage In, string Label, Clause Only)> _only = [];
 
-    private static readonly HashSet<string> Demands = Lexicon.Set("الزامی اجباری لازم ضروری نیاز");
+    private static readonly HashSet<string> Demands = Lexicon.Set("الزامی اجباری لازم ضروری نیاز الزامیه اجباریه لازمه ضروریه نیازه");
+    /// <summary>What is done to give a thing («معرفی ضامن هم لازم است»، «ارائه سند ملکی الزامی است»): the thing itself is what is asked.</summary>
+    private static readonly HashSet<string> Giving = Lexicon.Set("معرفی ارائه ارایه آوردن داشتن وجود پیوست ضمیمه تحویل بارگذاری ثبت درج اخذ");
+    /// <summary>People and securities somebody has to have («ضامن»، «وثیقه»): what is asked of whoever starts, no work of theirs.</summary>
+    private static readonly HashSet<string> Backing = Lexicon.Set("ضامن ضامنین معرف شاهد کفیل وثیقه ضمانت تضمین");
     private static readonly string[][] OnlyFor = Lexicon.Phrases("برای", "در صورت", "درصورت", "اگر", "در صورتی که", "در صورتیکه", "ویژه", "مخصوص", "در مورد", "وقتی", "وقتی که");
 
     /// <summary>A comparison as a field's condition is written («[نوع مرخصی] = استعلاجی»); null for what is no comparison of information.</summary>
@@ -45,10 +49,11 @@ internal sealed partial class ProcessReading
     /// <summary>«… تصویر گزارش پلیس هم الزامی باشد»: what is asked then, by whoever enters what the condition is of. False: it says something else.</summary>
     private bool Demanded(Clause c, List<string> words)
     {
-        if (c.Part > 0 || c.At.Count < 3) return false;
+        if (c.Part > 0 || c.At.Count < 2) return false;
         var to = words.Count;
-        while (to > 0 && (Lexicon.Finite.Contains(words[to - 1]) || Lexicon.Continuous.Contains(words[to - 1]) || Lexicon.JoinedVerb(words[to - 1]))) to--;
-        if (to < 2 || to == words.Count && c.HasVerb || !Demands.Contains(words[to - 1]) || words.Any(Lexicon.Negative.Contains) || words.Any(w => w.StartsWith("نمی", StringComparison.Ordinal) || w.StartsWith("نیست", StringComparison.Ordinal))) return false;
+        // («… ضامن هم لازمه»: the verb is in the word)
+        while (to > 0 && !Demands.Contains(words[to - 1]) && (Lexicon.Finite.Contains(words[to - 1]) || Lexicon.Continuous.Contains(words[to - 1]) || Lexicon.JoinedVerb(words[to - 1]))) to--;
+        if (to < 2 || to == words.Count && c.HasVerb && !words[to - 1].EndsWith('ه') || !Demands.Contains(words[to - 1]) || words.Any(Lexicon.Negative.Contains) || words.Any(w => w.StartsWith("نمی", StringComparison.Ordinal) || w.StartsWith("نیست", StringComparison.Ordinal))) return false;
         to--;
         if (to > 0 && words[to - 1] is "مورد") to--;
         while (to > 0 && words[to - 1] is "هم" or "نیز") to--;
@@ -70,9 +75,10 @@ internal sealed partial class ProcessReading
         }
         if (only is null || c.Otherwise || Compared(only, all) is not { } of) return false;
         var thing = c.At.Skip(from).Take(to - from).ToList();
+        while (thing.Count > 1 && Giving.Contains(W(thing[0])) && !Text.Tokens[thing[1]].Comma && W(thing[1]) is not ("و" or "به")) thing.RemoveAt(0);
         if (thing.Count is 0 or > 24 || thing.Any(i => Lexicon.Approve.Contains(W(i)) || Lexicon.Review.Contains(W(i)) || Lexicon.Jobs.Contains(W(i)) && W(i) != "کارت" && !(thing.Contains(i - 1) && Lexicon.Paper(W(i - 1), W(i))))) return false;
         var labels = LabelReader.List(Text, thing);
-        if (labels.Count == 0 || !labels.All(l => ComposerText.Words(l.Label) is { Length: > 0 and <= 6 } w && (Lexicon.IsData([.. w.Select(Lexicon.Read)]) || Lexicon.Handed(w[0], w.Length > 1 ? w[1] : "") || LabelTypes.Of(l.Label) is not null))) return false;
+        if (labels.Count == 0 || !labels.All(l => ComposerText.Words(l.Label) is { Length: > 0 and <= 6 } w && (Lexicon.IsData([.. w.Select(Lexicon.Read)]) || Lexicon.Handed(w[0], w.Length > 1 ? w[1] : "") || Backing.Contains(Lexicon.Read(w[0])) || LabelTypes.Of(l.Label) is not null))) return false;
         var asks = Passages.First(p => p.Labels.Any(l => Pipeline.PlanParser.SameLabel(l.Label, of.Field)));
         foreach (var l in labels)
         {
@@ -87,9 +93,23 @@ internal sealed partial class ProcessReading
     /// <summary>«خرید» of «[نوع درخواست] = خرید»; null for another comparison.</summary>
     private static string? Value((string Field, string When) said) => said.When.StartsWith($"[{said.Field}] = ", StringComparison.Ordinal) && said.When[(said.Field.Length + 5)..] is { Length: > 0 } value && !value.Contains('[') ? value : null;
 
+    /// <summary>«… برای مرخصی استعلاجی» beside «نوع مرخصی»: one of the kinds of what another field of the form tells the kind of.</summary>
+    private bool OfKind(Passage p, SaidLabel but, int at) => at < but.To && p.Labels.Any(x => x != but && ComposerText.Words(x.Label) is [var head, .. { Length: > 0 } thing] && Lexicon.Read(head) is "نوع" or "علت" or "گروه" or "دسته"
+        && at + thing.Length <= but.To && thing.Select((w, i) => ProcessText.SameWord(Lexicon.Read(w), W(at + i))).All(same => same));
+
     /// <summary>Those that were said to be asked in one case, once everything they may be compared with is read.</summary>
     private void AskedOnly()
     {
+        // «نوع مرخصی، تاریخ شروع، گواهی پزشک برای مرخصی استعلاجی»: said in one breath with it
+        foreach (var p in Passages)
+            for (var k = 0; k < p.Labels.Count; k++)
+            {
+                if (p.Labels[k] is not { When: null, Options.Count: 0, Columns: null } l || l.From < 0 || l.To - l.From < 3 || l.To >= Text.Tokens.Count) continue;
+                var cut = Enumerable.Range(l.From + 1, l.To - l.From - 2).FirstOrDefault(i => W(i) == "برای" && !Text.Tokens[i].Opens && OfKind(p, l, i + 1), -1);
+                if (cut < 0 || LabelReader.List(Text, [.. Enumerable.Range(l.From, cut - l.From)]) is not [var its]) continue;
+                p.Labels[k] = its;
+                _only.Add((p, its.Label, new Clause { Index = -1, At = [.. Enumerable.Range(cut, l.To - cut + 1)] }));
+            }
         // «… و گواهی پزشک (فقط برای مرخصی استعلاجی)»: said beside it
         foreach (var p in Passages)
             foreach (var l in p.Labels.Where(l => l is { When: null, Options.Count: 0, Columns: null } && l.From >= 0 && l.To + 1 < Text.Tokens.Count && Text.Tokens[l.To + 1].Opens).ToList())

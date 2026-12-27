@@ -135,6 +135,7 @@ internal static partial class PlainText
             }
         var now = LeftOver().Replace(UpToDate().Replace(Compound().Replace(Too().Replace(Joined().Replace(sb.ToString(), "${m}\u200c"), "${w}ش هم"), "${a}\u200c${b}"), "به\u200cروز"), "مانده");
         now = TakesUp().Replace(now, m => "بردار" + (m.Groups["e"].Success ? m.Groups["e"].Value : m.Groups["s"].Value == "ه" ? "د" : "ند"));
+        now = IsTheirs().Replace(Otherwise().Replace(now, "وگرنه"), "او است");
         return TheirUnit().Replace(now, m => $"{m.Groups["h"].Value} {(m.Groups["u"].Success ? m.Groups["u"].Value : m.Groups["s"].Value[..^1] + "ه")} خودش");
     }
 
@@ -152,6 +153,12 @@ internal static partial class PlainText
 
     /// <summary>«سیستم را به روز می‌کند»: brought up to date.</summary>
     [GeneratedRegex(@"(?<!\p{L})به\s+روز(?=\s*(?:\u200c?رسانی|می[\s\u200c]|کن(?:د|ند|یم)|شود|بشود|بشه|نمای|شد))")] private static partial Regex UpToDate();
+
+    /// <summary>«… تأیید می‌کند و گرنه رئیس شعبه»، «و الا …» written apart: the one word that opens the other way.</summary>
+    [GeneratedRegex(@"(?<![\p{L}\u200c])و[ \t\u200c]{1,3}(?:گر[ \t\u200c]{0,2}نه|[اإ]لّ?ا)(?![\p{L}\u200c])")] private static partial Regex Otherwise();
+
+    /// <summary>«تأیید با مدیر مستقیم اوست و …»: «او است», the verb that ends what is said there.</summary>
+    [GeneratedRegex(@"(?<![\p{L}\u200c])اوست(?![\p{L}\u200c])")] private static partial Regex IsTheirs();
 
     /// <summary>«بعدشم»، «آخرشم»، «خودشم» of speech: «بعدش هم».</summary>
     [GeneratedRegex(@"(?<![\p{L}\u200c])(?<w>بعد|آخر|اخر|اول|خود)شم(?![\p{L}\u200c])")] private static partial Regex Too();

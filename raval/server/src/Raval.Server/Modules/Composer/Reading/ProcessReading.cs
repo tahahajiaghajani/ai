@@ -2257,6 +2257,8 @@ internal sealed partial class ProcessReading
             Passages.Add(unknown);
             return;
         }
+        // («اگر … بیشتر از ۱۰۰ میلیون تومان بود، دو ضامن لازم است»: whom whoever starts has to bring does nothing here)
+        if (who.Count > 0 && who.All(w => Backing.Contains(W(w.From))) && Demanded(c, words)) return;
         if (who.Count == 0)
         {
             // «اگر حرفی هست | توی توضیحات می‌نویسد»: room for a remark

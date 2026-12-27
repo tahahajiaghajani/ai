@@ -254,6 +254,8 @@ internal sealed class ProcessText
         if (a.Length == b.Length && a.Length > 6 && a[..^2] == b[..^2] && a[^2..] is "ها" or "ان" && b[^2..] is "ها" or "ان") return true;
         var (longer, shorter) = a.Length >= b.Length ? (a, b) : (b, a);
         if (shorter.Length < 3 || !longer.StartsWith(shorter, StringComparison.Ordinal)) return false;
+        // («مالیات» is no «مالی»، «عملیات» no «عملی»: the plural is of nouns, never of what ends with «ی»)
+        if (shorter[^1] == 'ی' && longer.Length == shorter.Length + 2 && longer.EndsWith("ات", StringComparison.Ordinal)) return false;
         return longer[shorter.Length..] is "ها" or "های" or "هایی" or "ی" or "یی" or "ش" or "اش" or "شان" or "ان" or "ات" or "ه";
     }
 

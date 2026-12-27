@@ -51,6 +51,12 @@ internal static partial class AskedText
 
     /// <summary>«نام تحویلدار (اگر بداند)»، «شماره بخشنامه قبلی (اگر قرار است لغو شود)»: whether there is one, or it is known.</summary>
     [GeneratedRegex(@"\s*\(\s*(?:اگر|اگه|چنانچه|در\s+صورتی[\s\u200c]?که|در\s+صورت)\s+(?:(?:او|مشتری|متقاضی)\s+)?(?:بداند|می[\s\u200c]?داند|می[\s\u200c]?دانست|بدونه|می[\s\u200c]?دونه|داشت|دارد|داره|داشته\s+باش(?:د|ه)|بود|باشد|باشه|لازم\s+(?:بود|باشد|باشه|شد)|وجود\s+(?:داشت|دارد|داشته\s+باش(?:د|ه))|وجود|موجود\s+(?:بود|باشد)|قرار\s+است[^()\n0-9۰-۹]{0,40}|نیاز(?:\s+(?:بود|باشد|شد))?)\s*\)")] private static partial Regex IfKnown();
+    /// <summary>«نوع مرخصی، تاریخ شروع، گواهی پزشک فقط برای مرخصی استعلاجی»: the one case it is asked in, said right after it.</summary>
+    [GeneratedRegex(@"(?<=[،,(:]\s?|\sو\s)(?<f>[^\s،,؛;.()\n:][^،,؛;.()\n:]{1,50}?)\s{1,3}(?<c>(?:فقط|تنها|صرفاً?)\s{1,3}(?:برای|در\s{1,3}صورت|در\s{1,3}مورد|وقتی|اگر|ویژه|مخصوص)\s{1,3}[^\s،,؛;.()\n:][^،,؛;.()\n:]{1,60}?)(?=\s{0,3}[،,)]|\s{1,3}(?:را|رو)\s|\s{1,3}و\s[^،,؛;.()\n:]{2,60}?\s(?:را|رو)\s)")] private static partial Regex OneCase();
+    /// <summary>«… شماره گذرنامه (در صورت خارجی بودن) …»، «(فقط اگر خارجی باشد)».</summary>
+    [GeneratedRegex(@"(?<=[،,(:]\s?|\sو\s)(?<f>[^\s،,؛;.()\n:][^،,؛;.()\n:]{1,50}?)\s{0,3}\(\s{0,3}(?:(?:فقط|تنها|صرفاً?)\s{1,3})?(?:در\s{1,3}صورتی\s{1,3}که|در\s{1,3}صورت|اگر|اگه|وقتی|چنانچه)\s{1,3}(?!(?:نیاز|لزوم|وجود|تمایل|امکان|داشتن|نداشتن|موجود|رد|تأیید|تایید|ثبت|تغییر)(?!\p{L}))(?<x>[^\s()\n؛.،,][^()\n؛.،,]{1,50}?)(?:\s{1,3}(?:بودن|باشد|باشه|بود|است|هست))?\s{0,3}\)(?=\s{0,3}[،,)]|\s{1,3}(?:و|را|رو)\s)")] private static partial Regex InCase();
+    /// <summary>A name of information, by its first word or by the paper it is.</summary>
+    private static bool Told1(string said) => ComposerText.Words(said).Select(Lexicon.Read).ToArray() is { Length: > 0 and <= 6 } f && (Lexicon.IsData(f) || Lexicon.Handed(f[0], f.Length > 1 ? f[1] : "") || LabelTypes.Of(said) is not null);
     /// <summary>«شماره حساب اگر در نامه آمده باشد» in a list.</summary>
     [GeneratedRegex(@"(?<=[،,]\s*|\sو\s|\sبا\s)(?<f>[^\s،,()؛.\n][^،,()؛.\n]{1,38}?)\s+(?:اگر|اگه)\s+(?<c>[^،,()؛.\n]{0,46}?\s?(?:بداند|بدونه|داشت|داشته\s+باش(?:د|ه)|آمده\s+باش(?:د|ه)|امده\s+باشد|ذکر\s+شده\s+باش(?:د|ه)|موجود\s+(?:بود|باشد)|وجود\s+داشت(?:ه\s+باشد)?))(?=\s*[،,]|\s+و\s|\s+(?:را|رو)\s)")] private static partial Regex IfThere();
     /// <summary>«عکس صفحه را هم اگر داشت بگذارد».</summary>
@@ -103,6 +109,8 @@ internal static partial class AskedText
     /// <param name="whole">The description with what <see cref="TodayText"/> took from it: what a finding is of may be told there.</param>
     public static string Rewrite(string text, string? whole = null, List<string>? notes = null)
     {
+        // («مدیرعامل فقط برای مبالغ بالای … تأیید می‌کند»: whose work is no information)
+        text = OneCase().Replace(text, m => Told1(m.Groups["f"].Value) && !ComposerText.Words(m.Groups["c"].Value).Select(Lexicon.Read).Any(w => Lexicon.Finite.Contains(w) || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || Lexicon.Approve.Contains(w)) ? $"{m.Groups["f"].Value} ({m.Groups["c"].Value})" : m.Value);
         text = Secret().Replace(text, m =>
         {
             notes?.Add($"شرح می‌گوید «{m.Groups["s"].Value.Trim()}»؛ این در طرح جایی ندارد. در تنظیمات فرایند ببینید چه کسانی پرونده را می‌بینند.");
@@ -138,6 +146,8 @@ internal static partial class AskedText
         text = IfKnown().Replace(text, " (اختیاری)");
         text = IfThere().Replace(text, m => ComposerText.Words(m.Groups["f"].Value).Select(Lexicon.Read).ToArray() is [var first, ..] f && Lexicon.Data.Contains(first) && !f.Any(w => Lexicon.Finite.Contains(w) || Lexicon.JoinedVerb(w)) ? $"{m.Groups["f"].Value} (اختیاری)" : m.Value);
         text = IfHas().Replace(text, "${f} (اختیاری) ${ra} ${h}${v}");
+        // («شماره گذرنامه (در صورت خارجی بودن)»، «(فقط اگر خارجی باشد)»: the case it is asked in, with no verb between what is written down)
+        text = InCase().Replace(text, m => Told1(m.Groups["f"].Value) ? $"{m.Groups["f"].Value} (فقط برای {m.Groups["x"].Value})" : m.Value);
         // «فرم اول این‌ها را لازم دارد: …»، «در تقاضا شماره پرونده و سال سند نوشته شود»: of the form it begins with, wherever that is told
         if (!Second().IsMatch(text)) text = FirstForm().Replace(text, "فرم شروع این فیلدها را داشته باشد: ");
         text = InRequest().Replace(text, m => m.Index == 0 || !text[..m.Index].Contains('.') ? m.Value : $"فرم شروع این فیلدها را داشته باشد: {m.Groups["f"].Value}");

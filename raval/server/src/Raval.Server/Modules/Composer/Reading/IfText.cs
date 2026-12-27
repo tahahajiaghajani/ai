@@ -45,6 +45,36 @@ internal static partial class IfText
     /// <summary>«… کافی است مگر دسته‌چک ۵۰ برگی باشد که سرپرستی هم باید امضا کند».</summary>
     [GeneratedRegex(@"\s*[،,]?\s+مگر\s+(?:(?:این|آن)[\s\u200c]?که\s+|در\s+صورتی[\s\u200c]?که\s+)?(?<c>[^.؛\n،,]{3,80}?\s(?:باشد|باشه|باشند|بود|شد|کرد|داشت))\s*[،,]?\s*(?:که\s+(?:در\s+آن\s+صورت\s+)?|در\s+آن\s+صورت\s+)(?<r>[^.؛\n]{4,200})")] private static partial Regex Unless();
 
+    /// <summary>«مرخصی‌هایی که در ایام نوروز گرفته می‌شود نیاز به تأیید معاون شعبه هم دارد»، «برای خریدهایی که از خارج انجام می‌شود، …»: only some of them, and what is done with those.</summary>
+    [GeneratedRegex(@"(?<=(?:^|[.؛;\n])\s{0,3}(?:(?:و|اما|ولی|البته|همچنین|ضمناً?)\s{1,3})?)(?:(?:برای|در\s{1,3}مورد|درباره)\s{1,3})?(?<n>\p{L}{2,30}?)(?:[\u200c ]?ها(?:یی|ئی)|(?<p>ا)نی)\s{1,3}که\s{1,3}(?<c>[^\s.؛;\n،,][^.؛;\n]{2,100}?)\s{1,3}(?<v>(?:(?:گرفته|انجام|ثبت|داده|ارسال|صادر|خریداری|برگزار)\s{1,3}(?:می[\s\u200c]?|ب)?(?:شو(?:د|ند)|شن?ه?))|هست(?:ند)?|است|باش(?:د|ند|ه)|(?<h>ن?)دار(?:د|ند|ه|ن)|(?<d>\p{L}{2,12}ه)[\u200c ]?(?:اند|است))(?![\p{L}\u200c])\s{0,3}[،,]?\s{0,3}(?:(?:را|رو)\s{1,3})?(?<r>[^\s.؛;\n،,][^.؛;\n]{3,200})")] private static partial Regex Those();
+    /// <summary>«نیاز به تأیید معاون شعبه هم دارد»، «به تأیید مدیر مالی هم نیاز دارد»، «باید به تأیید مدیر مالی هم برسد»: who has to approve too.</summary>
+    [GeneratedRegex(@"^(?:نیاز(?:ی|مند)?\s{1,3}(?:به\s{1,3})?(?:تأیید|تایید|موافقت|امضای|تصویب)\s{1,3}(?<w>[^،,]{2,50}?)(?<t>\s{1,3}(?:هم|نیز))?\s{1,3}(?:دار(?:د|ند|ه|ن)|است|هستند)|(?:باید\s{1,3})?به\s{1,3}(?:تأیید|تایید|موافقت|امضای|تصویب)\s{1,3}(?<w>[^،,]{2,50}?)(?<t>\s{1,3}(?:هم|نیز))?\s{1,3}(?:نیاز\s{1,3}دار(?:د|ند|ه|ن)|(?:می[\s\u200c]?|ب)رس(?:د|ند|ه|ن)))\s*$")] private static partial Regex NeedsWho();
+    /// <summary>«نیازمند پیگیری ویژه هستند و رئیس شعبه …»: why, and then what is done.</summary>
+    [GeneratedRegex(@"^نیاز(?:مند)?\s{1,3}(?:به\s{1,3})?[^،,]{2,50}?\s{1,3}(?:دار(?:د|ند|ه|ن)|است|هستند)\s{1,3}و\s{1,3}(?=\p{L})")] private static partial Regex NeedsWhat();
+    [GeneratedRegex(@"^(?:در|از|به|برای|خارج|داخل|بیرون|خلاف|بدون|پیش|قبل|بعد|با)\s")] private static partial Regex Placed();
+
+    /// <summary>
+    /// A condition told as which of them («مرخصی‌هایی که … گرفته می‌شود نیاز به تأیید معاون شعبه هم دارد»): «اگر مرخصی … باشد، معاون شعبه هم تأیید می‌کند». An amount or a number compared is read as a band where bands are
+    /// read; what was refused or approved is an outcome; people who only do something themselves («کارکنانی که می‌خواهند …») are no condition.
+    /// </summary>
+    private static string OnlyThose(string text) => Those().Replace(text, m =>
+    {
+        var (thing, of, does) = (m.Groups["n"].Value, m.Groups["c"].Value.Trim(), m.Groups["r"].Value.Trim());
+        var words = ComposerText.Words(of).Select(Lexicon.Read).ToList();
+        if (words.Any(w => w is "بیش" or "بیشتر" or "کمتر" or "بالای" or "بالا" or "زیر" or "حداقل" or "حداکثر" or "سقف" or "بین" or "که" or "می" or "نمی" || Lexicon.Approve.Contains(w) || Lexicon.Refusal.Contains(w))) return m.Value;
+        if (thing is "کارکن" or "پرسنل") thing = "کارمند";
+        if (NeedsWho().Match(does) is { Success: true } needs) does = $"{needs.Groups["w"].Value.Trim()}{(needs.Groups["t"].Success ? " هم" : "")} تأیید می‌کند";
+        else if (NeedsWhat().Match(does) is { Success: true } why) does = does[why.Length..];
+        // («کارمندانی که حادثه داشته‌اند پرونده را …»: they do it — of people, only where somebody else is said to act)
+        else if (m.Groups["p"].Success || !Too().IsMatch(does)) return m.Value;
+        // (whoever begins it is told of first: «کارکنانی که قصد سفر دارند درخواست … را ثبت می‌کنند»)
+        if (m.Groups["p"].Success && m.Index == 0) return m.Value;
+        var been = m.Groups["d"].Success ? m.Groups["d"].Value + " باشد" : m.Groups["h"].Success ? (m.Groups["h"].Value.Length > 0 ? "نداشته باشد" : "داشته باشد") : "باشد";
+        // («که با ارز انجام می‌شود»: is with it; «که قسطی خریداری می‌شود» keeps its verb)
+        if (been == "باشد" && m.Groups["v"].Value.Contains("شو", StringComparison.Ordinal) && !Placed().IsMatch(of)) return m.Value;
+        return $"اگر {thing} {of} {been}، {does}";
+    });
+
     [GeneratedRegex(@"(?<![\p{L}\u200c])(?:هم|نیز)(?![\p{L}\u200c])")] private static partial Regex Too();
 
     [GeneratedRegex(@"(?<=^|[.؛\n]\s{0,3})(?:فقط\s+|تنها\s+|همان\s+)?(?:موافقت|تأیید|تایید|امضای|نظر|تصویب)\s+(?<w>[\p{L}\u200c]+(?:\s[\p{L}\u200c]+){0,4}?)\s+(?:کافی\s?(?:است|ه|هست)|بس\s+است|کفایت\s+می[\s\u200c]?کند)\s*(?:[.؛]\s*|$)")] private static partial Regex Enough();
@@ -56,7 +86,7 @@ internal static partial class IfText
     /// <param name="notes">What is said of a refusal that is in no step.</param>
     public static string Rewrite(string text, IReadOnlyList<(string Kind, string Name)> names, List<string>? notes = null)
     {
-        text = AnyWay(text, notes);
+        text = OnlyThose(AnyWay(text, notes));
         // (only of somebody who does it too: «… تأیید می‌کند مگر مبلغ بیشتر باشد که کمیته تأیید می‌کند» is one or the other, and read as such)
         text = Unless().Replace(text, m => Too().IsMatch(m.Groups["r"].Value) ? $". اگر {m.Groups["c"].Value}، {m.Groups["r"].Value}" : m.Value);
         // «موافقت رئیس شعبه کافی است»: told before it, or told by it

@@ -117,8 +117,8 @@ internal sealed partial class WaysText
         return $"{m["who"]} {m["v"].TrimEnd('.')}. سپس {m["who2"]} {m["v"]}";
     }
 
-    /// <summary>Somebody of the organisation who is asked («از واحد حقوقی استعلام می‌شود»): what they answer is written down. «از بانک مرکزی …» is asked outside.</summary>
-    private static string? Asked0(Said m) => m.Words("who").Any(w => w is "مرکزی" or "احوال" or "سازمان" or "شرکت" or "پلیس" or "دادگستری" or "بیمه") || !(Lexicon.TitleHeads.Contains(m.Word("who")) || Lexicon.Jobs.Contains(m.Word("who")) || Lexicon.Calling(m.Word("who"))) ? null
+    /// <summary>Somebody of the organisation who is asked («از واحد حقوقی استعلام می‌شود»): what they answer is written down. «از بانک مرکزی …»، «از اداره گذرنامه …» is asked outside.</summary>
+    private static string? Asked0(Said m) => m.Words("who").Any(w => w is "مرکزی" or "احوال" or "سازمان" or "شرکت" or "پلیس" or "دادگستری" or "بیمه") || !(Lexicon.TitleHeads.Contains(m.Word("who")) || Lexicon.Jobs.Contains(m.Word("who")) || Lexicon.Calling(m.Word("who"))) || !m.InHouse("who") ? null
         : $"{m["who"]} پاسخ استعلام را ثبت می‌کند";
 
     /// <summary>A mark for each of several things («به کیفیت کار، نظم و همکاری خود»); null where it is one thing, or people.</summary>
