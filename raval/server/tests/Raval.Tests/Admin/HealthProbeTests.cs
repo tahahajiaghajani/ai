@@ -221,8 +221,10 @@ public class HealthProbeTests(TestApp app) : IClassFixture<TestApp>
             }
             static string Status(IReadOnlyList<ProbeCheck> checks, string key) => checks.Single(x => x.Key == key).Status;
 
-            var first = await readiness.Check(CancellationToken.None);
-            Assert.Equal(HealthRules.Ok, Status(first, "database"));
+            // (the first connection of an account just made may take a loaded machine longer than the probe's 3 seconds — Windows
+            // starts a process for each, and CI runs the other tests beside it —: the database is down for the probe until it answers)
+            var first = await Until(x => Status(x, "database") == HealthRules.Ok);
+            Assert.True(Status(first, "database") == HealthRules.Ok, first.Single(x => x.Key == "database").Message);
             Assert.Equal(HealthRules.Warning, Status(first, "queue"));
             Assert.True(ReadinessProbe.Ready(first));
             var second = await Until(x => !ReferenceEquals(x, first));
