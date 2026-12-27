@@ -20,33 +20,13 @@ public static class SmallPool
         var db = new Db(new NpgsqlConnectionStringBuilder(connectionString) { MaxPoolSize = size, Timeout = timeoutSeconds }.ConnectionString);
         try
         {
-            await Warm(db, size, TimeSpan.FromMinutes(1));
+            await PatientConnects.Warm(db, size, TimeSpan.FromMinutes(1));
             return db;
         }
         catch
         {
             await db.DisposeAsync();
             throw;
-        }
-    }
-
-    /// <summary>Opens <paramref name="size"/> connections of <paramref name="db"/> together (one at a time would reuse the
-    /// first), each tried again while a try times out until <paramref name="within"/> has passed, then hands them back.</summary>
-    private static async Task Warm(Db db, int size, TimeSpan within)
-    {
-        var until = DateTime.UtcNow + within;
-        var open = new List<NpgsqlConnection>();
-        try
-        {
-            while (open.Count < size)
-            {
-                try { open.Add(await db.OpenAsync()); }
-                catch (NpgsqlException e) when (e.InnerException is TimeoutException && DateTime.UtcNow < until) { }
-            }
-        }
-        finally
-        {
-            foreach (var c in open) await c.DisposeAsync();
         }
     }
 }

@@ -345,8 +345,8 @@ public sealed partial class EngineRun
         Leave(inst, t);
     }
 
-    /// <summary>A timer of this instance is due.</summary>
-    public async Task FireTimer(InstanceState inst, Guid tokenId, string nodeId, string kind, string? cycle)
+    /// <summary>A timer of this instance is due; <paramref name="at"/>: the moment it stands for (when its job was due).</summary>
+    public async Task FireTimer(InstanceState inst, Guid tokenId, string nodeId, string kind, string? cycle, DateTime? at = null)
     {
         if (!inst.Tokens.TryGetValue(tokenId, out var t) || !t.Live) return;
         var node = inst.Model.Node(nodeId);
@@ -362,7 +362,7 @@ public sealed partial class EngineRun
                 break;
             case "boundary":
                 if (!node.CancelActivity && cycle is not null) await CreateTimer(inst, t, node, "boundary", cycle);
-                await TriggerBoundary(inst, t, node, null);
+                await TriggerBoundary(inst, t, node, null, node.CancelActivity ? new Closing(at ?? Now, node.DisplayName) : null);
                 break;
         }
     }
@@ -382,7 +382,7 @@ public sealed partial class EngineRun
             return;
         }
         // a step that failed while being entered starts again from nothing: tasks it may have left open are withdrawn first
-        if (phase != "leave") await CancelTasksOf(t, "تکرار مرحله پس از رفع خطا");
+        if (phase != "leave") await CancelTasksOf(inst, t, "تکرار مرحله پس از رفع خطا");
         t.Status = "active";
         t.WaitKind = null;
         t.Dirty = true;

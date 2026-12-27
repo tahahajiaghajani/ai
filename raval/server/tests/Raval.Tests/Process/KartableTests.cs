@@ -603,6 +603,172 @@ public class KartableTests(ProcessTestApp app) : IClassFixture<ProcessTestApp>
         finally { app.Clock.Reset(); }
     }
 
+    /// <summary>
+    /// «queueManager» is decided over the whole queue: the manager more than half of its active people share, however many
+    /// they are and in whatever order they are named — not the manager of most of the first twenty; with no such manager,
+    /// the initiator's. «11b 14a»: eleven people under b, then fourteen under a; «-»: people who have left since the step
+    /// was queued.
+    /// </summary>
+    [Raval.Tests.Core.DbTheory]
+    [InlineData("11b 14a", "a")]
+    [InlineData("14a 11b", "a")]
+    [InlineData("10b 11a", "a")]
+    [InlineData("9b 11a 2b", "initiator's")]
+    [InlineData("3b 4a-", "b")]
+    public async Task AnEscalationReachesTheManagerMoreThanHalfOfTheWholeQueueShare(string queue, string reached)
+    {
+        var (a, b, starters) = (await app.CreateUser(Uniq("qw_a")), await app.CreateUser(Uniq("qw_b")), await app.CreateUser(Uniq("qw_iboss")));
+        var init = await app.CreateUser(Uniq("qw_i"), managerId: starters);
+        var (members, gone) = (new List<Guid>(), new List<Guid>());
+        foreach (var part in queue.Split(' '))
+        {
+            var left = part.EndsWith('-');
+            var (count, manager) = (int.Parse(part.TrimEnd('-')[..^1]), part.TrimEnd('-')[^1] == 'a' ? a : b);
+            for (var i = 0; i < count; i++)
+            {
+                members.Add(await app.CreateUser(Uniq("qw_u"), managerId: manager));
+                if (left) gone.Add(members[^1]);
+            }
+        }
+        app.Clock.Frozen = new DateTime(2026, 11, 2, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s1", new { assignment = B.ToUsers([.. members]), due = new { duration = "PT2H", businessTime = false },
+                    escalations = new[] { new { on = "deadline", action = "reassign", queueManager = true } } })}}
+                {{B.End()}}{{B.Flows("start", "s1", "end")}}
+                """));
+            var t = await app.OneTask((await app.Start(p, init)).InstanceId);
+            Assert.Null(t.AssigneeId);
+            await app.Database.Db.Exec("update iam.users set status = 'disabled' where id = any(@gone)", new { gone = gone.ToArray() });
+            await app.RunJobs(TimeSpan.FromHours(3));
+            Assert.Equal(reached switch { "a" => a, "b" => b, _ => starters }, (await app.OneTask(t.InstanceId)).AssigneeId);
+        }
+        finally
+        {
+            app.Clock.Reset();
+            await app.Database.Db.Exec("update iam.users set status = 'active' where id = any(@gone)", new { gone = gone.ToArray() });
+        }
+    }
+
+    /// <summary>
+    /// A queue of listed people and a group: everyone in it counts, whichever part of the queue they are in and in whatever
+    /// order the database reads a group's people — eleven listed under b and a group of fourteen under a reach a, as do
+    /// fourteen listed under a and a group of eleven under b, and a group alone of both, its people made in either order.
+    /// </summary>
+    [DbFact]
+    public async Task AnEscalationReachesTheManagerMostOfTheQueueShareWhicheverPartOfItTheyAreIn()
+    {
+        var (a, b) = (await app.CreateUser(Uniq("qo_a")), await app.CreateUser(Uniq("qo_b")));
+        var init = await app.CreateUser(Uniq("qo_i"), managerId: await app.CreateUser(Uniq("qo_iboss")));
+        app.Clock.Frozen = new DateTime(2026, 11, 2, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            async Task<List<Guid>> People(Guid manager, int count)
+            {
+                var people = new List<Guid>();
+                for (var i = 0; i < count; i++) people.Add(await app.CreateUser(Uniq("qo_u"), managerId: manager));
+                return people;
+            }
+            async Task<Guid?> Reached(List<Guid> listed, params List<Guid>[] groups)
+            {
+                var principals = listed.Select(u => new { type = "user", id = u }).ToList();
+                foreach (var members in groups) principals.Add(new { type = "group", id = await app.CreateGroup(Uniq("qo_g"), [.. members]) });
+                var p = await app.Deploy(B.Doc($$"""
+                    {{B.Start()}}{{B.User("s1", new { assignment = new { rule = "candidates", principals }, due = new { duration = "PT2H", businessTime = false },
+                        escalations = new[] { new { on = "deadline", action = "reassign", queueManager = true } } })}}
+                    {{B.End()}}{{B.Flows("start", "s1", "end")}}
+                    """));
+                var t = await app.OneTask((await app.Start(p, init)).InstanceId);
+                await app.RunJobs(TimeSpan.FromHours(3));
+                return (await app.OneTask(t.InstanceId)).AssigneeId;
+            }
+            Assert.Equal(a, await Reached(await People(b, 11), await People(a, 14)));
+            Assert.Equal(a, await Reached(await People(a, 14), await People(b, 11)));
+            var bFirst = (await People(b, 11)).Concat(await People(a, 14)).ToList();
+            Assert.Equal(a, await Reached([], bFirst));
+            var aFirst = (await People(a, 14)).Concat(await People(b, 11)).ToList();
+            Assert.Equal(a, await Reached([], aFirst));
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    /// <summary>
+    /// An approval waiting in the queue of people the initiator manages: the queue's manager is the initiator, whom
+    /// maker-checker keeps from it — the level goes on to the manager above them, who may take it, and says so, instead of
+    /// only telling the initiator; a level that notifies tells that manager. With nobody above the initiator, they are only
+    /// told, and their out-of-office deputy is not handed the step in their place.
+    /// </summary>
+    [DbFact]
+    public async Task AnEscalationOfAnApprovalQueuedUnderTheInitiatorReachesSomeoneWhoMayTakeIt()
+    {
+        var top = await app.CreateUser(Uniq("mc_top"));
+        var init = await app.CreateUser(Uniq("mc_i"), managerId: top);
+        var alone = await app.CreateUser(Uniq("mc_alone"));
+        app.Clock.Frozen = new DateTime(2026, 11, 2, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            async Task<(Guid Task, Guid? Assignee, List<Guid> Told, string? Note)> Late(Guid starter, string action)
+            {
+                var g = await app.CreateGroup(Uniq("mc_g"), await app.CreateUser(Uniq("mc_u"), managerId: starter), await app.CreateUser(Uniq("mc_u"), managerId: starter),
+                    await app.CreateUser(Uniq("mc_u"), managerId: starter));
+                var p = await app.Deploy(B.Doc($$"""
+                    {{B.Start()}}{{B.User("s1", new { assignment = B.ToGroup(g), approval = true, due = new { duration = "PT2H", businessTime = false },
+                        escalations = new[] { new { on = "deadline", action, queueManager = true } } })}}
+                    {{B.End()}}{{B.Flows("start", "s1", "end")}}
+                    """));
+                var t = await app.OneTask((await app.Start(p, starter)).InstanceId);
+                await app.RunJobs(TimeSpan.FromHours(3));
+                return (t.Id, (await app.OneTask(t.InstanceId)).AssigneeId,
+                    [.. await app.Database.Db.Query<Guid>("select user_id from core.notifications where kind = 'task.escalated' and link = @l", new { l = $"/tasks/{t.Id}" })],
+                    await app.Database.Db.Scalar<string?>("select note from bpm.task_actions where task_id = @id and action = 'escalate'", new { id = t.Id }));
+            }
+            var handed = await Late(init, "reassign");
+            Assert.Equal(top, handed.Assignee);
+            Assert.Equal([top], handed.Told);
+            Assert.Contains("چهار چشم", handed.Note);
+            Assert.Contains("مدیر بالاتر", handed.Note);
+            var told = await Late(init, "notify");
+            Assert.Null(told.Assignee);
+            Assert.Equal([top], told.Told);
+            // nobody above the initiator: they are only told — not their deputy, who would act for them on the step
+            await app.Delegate(alone, await app.CreateUser(Uniq("mc_dep")));
+            var only = await Late(alone, "reassign");
+            Assert.Null(only.Assignee);
+            Assert.Equal([alone], only.Told);
+            Assert.Contains("فقط اعلان شد", only.Note);
+        }
+        finally { app.Clock.Reset(); }
+    }
+
+    /// <summary>
+    /// The same for a level without «queueManager»: an approval held by someone the initiator manages escalates to the
+    /// holder's manager — the initiator, whom maker-checker keeps from it — and goes on to the manager above them.
+    /// </summary>
+    [DbFact]
+    public async Task AnApprovalsEscalationPassesOverTheInitiatorForTheManagerAboveThem()
+    {
+        var top = await app.CreateUser(Uniq("mh_top"));
+        var init = await app.CreateUser(Uniq("mh_i"), managerId: top);
+        var holder = await app.CreateUser(Uniq("mh_h"), managerId: init);
+        app.Clock.Frozen = new DateTime(2026, 11, 2, 6, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            var p = await app.Deploy(B.Doc($$"""
+                {{B.Start()}}{{B.User("s1", new { assignment = B.ToUser(holder), approval = true, due = new { duration = "PT2H", businessTime = false },
+                    escalations = new[] { new { on = "deadline", action = "reassign" } } })}}
+                {{B.End()}}{{B.Flows("start", "s1", "end")}}
+                """));
+            var t = await app.OneTask((await app.Start(p, init)).InstanceId);
+            Assert.Equal(holder, t.AssigneeId);
+            await app.RunJobs(TimeSpan.FromHours(3));
+            Assert.Equal(top, (await app.OneTask(t.InstanceId)).AssigneeId);
+            Assert.Equal([top], await app.Database.Db.Query<Guid>("select user_id from core.notifications where kind = 'task.escalated' and link = @l", new { l = $"/tasks/{t.Id}" }));
+            Assert.Contains("چهار چشم", await app.Database.Db.Scalar<string>("select note from bpm.task_actions where task_id = @id and action = 'escalate'", new { id = t.Id }));
+        }
+        finally { app.Clock.Reset(); }
+    }
+
     [DbFact]
     public async Task AnEscalationToARoleReachesEveryHolderAndHandsTheTaskToTheirQueue()
     {

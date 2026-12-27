@@ -20,7 +20,8 @@ public class PublicSchemaTests
 {
     private static readonly NpgsqlConnectionStringBuilder Su = new(TestDb.ServerConnection);
 
-    /// <summary>A role that is no superuser, its database (owned by it, as setup makes it), dropped at the end.</summary>
+    /// <summary>A role that is no superuser, its database (owned by it, as setup makes it), dropped at the end. The tests'
+    /// own connections wait for a busy machine (<see cref="PatientConnects"/>): what they check is the catalog.</summary>
     private sealed class AppDatabase : IAsyncDisposable
     {
         public string Name { get; } = "raval_t_public_" + Guid.NewGuid().ToString("N")[..10];
@@ -41,9 +42,7 @@ public class PublicSchemaTests
             var b = new NpgsqlConnectionStringBuilder(TestDb.ServerConnection) { Database = database ?? Name, Pooling = false };
             if (asApp) { b.Username = Role; b.Password = Password; }
             if (pinned) b.SearchPath = "pg_catalog";
-            var c = new NpgsqlConnection(b.ConnectionString);
-            await c.OpenAsync();
-            return c;
+            return await PatientConnects.Open(b.ConnectionString);
         }
 
         public RavalOptions Options() => new()
@@ -84,6 +83,7 @@ public class PublicSchemaTests
         var b = new NpgsqlConnectionStringBuilder(TestDb.ServerConnection) { Database = a.Name, Username = a.Role, Password = a.Password, MaxPoolSize = 5 };
         await using (var db = new Db(b.ConnectionString))
         {
+            await PatientConnects.Warm(db, 1); // the pool's first connection, before the migrations run on it
             var applied = await Migrator.MigrateAsync(db.Source);
             Assert.Equal(Migrator.Embedded().Count, applied.Count);
             await Seeder.Run(db, NullLogger.Instance);

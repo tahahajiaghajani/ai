@@ -60,20 +60,14 @@ public sealed class AutomationTestApp : IAsyncLifetime
             s.AddSingleton<IAiGateway>(Ai);
             s.AddHttpClient(AutomationModule.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => new WebhookHandler(Webhooks));
         }, b => b.WebHost.UseTestServer());
-        await App.StartAsync();
+        await App.StartPatiently();
         var settings = Services.GetRequiredService<SettingsService>();
         var q = await settings.Get<QueueSettings>();
         q.PausedLanes = ["engine"];
         await settings.Set(q, null);
     }
 
-    public async Task DisposeAsync()
-    {
-        await App.StopAsync();
-        await App.DisposeAsync();
-        await Database.DisposeAsync();
-        try { Directory.Delete(Options.DataDir, true); } catch { }
-    }
+    public Task DisposeAsync() => FixtureServer.End(App, Database, Options);
 
     // ------------------------------------------------------------------------------------------ people
     public async Task<Guid> CreateUser(string username, bool admin = false, Guid? orgUnitId = null, Guid? managerId = null, string? displayName = null)

@@ -266,11 +266,14 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   person's votes only the first counts (the minutes mark the others `counted: false`). A **simple designer** too:
   a linear approval chain (steps + approvers + conditions) that generates BPMN with auto layout.
   **Lint** before publish: dead ends, missing default flow, user task without assignment, service task without
-  error path, timer-less long waits, unknown forms/decisions, maker-checker conflicts.
+  error path, timer-less long waits, unknown forms/decisions, maker-checker conflicts, a flow into a boundary event
+  (`boundary_incoming`: the event happens on its activity, and a path into it would go on past the activity as if it
+  had; the designer draws none, and `BpmnWriter.Normalize` never leads a start it makes, nor any flow, into one).
 - **Engine:** BPMN 2.0 executable subset — start (none, timer, message), end (none, terminate, error, message),
   user/manual/service/script/send/receive/business-rule tasks, exclusive/parallel/inclusive/event-based
   gateways, intermediate catch/throw (timer, message, signal), boundary events (timer interrupting and
-  non-interrupting for SLA/escalation, error, message), embedded sub-process, call activity, multi-instance.
+  non-interrupting for SLA/escalation — an interrupting one lets what its steps' deadlines planned up to its moment
+  happen first, see Business calendar & SLA —, error, message), embedded sub-process, call activity, multi-instance.
   Tokens in `bpm.tokens`, one instance row lock per step (`select … for update`), synchronous continuation
   until wait states inside the request's transaction; async continuations/timers/retries through jobs
   (lane `engine`); incidents for failed service tasks with retry from the UI; every node logged in
@@ -357,7 +360,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   the SLA, add comment/attachments, delegate.
   Delegation (`iam.delegations`) honoured in candidate resolution; audit "done by X on behalf of Y".
   **Maker-checker:** the initiator (and anyone who did an earlier step marked exclusive) cannot complete an
-  approval step when `SecuritySettings.MakerChecker` is on.
+  approval step when `SecuritySettings.MakerChecker` is on; an escalation level's default target that is one of them
+  goes on to the manager above them (Business calendar & SLA).
 - **Banking acts:** **initial («پاراف») and signature («امضا»)** of the task's holder, recorded in the task's
   actions with the person, the time, the step and the seal of the case data they read (the saved form data as
   they may read it, without their unsent draft, and the case's files): an HMAC-SHA-256 under a key derived from the
@@ -427,7 +431,8 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   holder's out-of-office deputy, nor through a queue it is sent to — and nobody acts on it for them; a forward, a
   delegation of the task or a reassignment to them is refused (`step_subject`), an escalation is neither handed to
   them nor told to them and follows no delegation to, through or from them: the default level (the manager of the
-  holder, or of the initiator while the step waits in a queue) passes that person over for the manager above them,
+  holder, or while the step waits in a queue of the initiator or, with `queueManager`, of the queue) passes that
+  person over for the manager above them,
   climbing while it is still one of them (as `skipSubject` does), and the case history says so («این مرحله دربارهٔ «…»
   است؛ تشدید به مدیر بالاتر از او رسید.»); with nobody above them it reaches nobody, says why, and the case gets an
   `assignment` incident at the step (one while it is unresolved; a retry marks it resolved, and it is over once the step
@@ -485,15 +490,40 @@ Migrations `02xx`. Uses `IFormRecords` for task forms (mock it in tests until me
   in all, 1–100) | start (`after` from the task's start; a row without `on` is start when it has `after`, else
   deadline), action notify | reassign, to = an assignment rule (empty = the holder's manager, honouring their
   delegation; of a task still in its queue the initiator's, or with `queueManager: true` the manager more than half
-  of its people share)}; a role, group or unit target notifies every holder and reassign hands the task to that queue
-  (only the first round reassigns). Whom a level only notifies becomes a participant of the case (role `escalation`),
+  of the queue's active people share — the whole queue: its candidate users and every member of its groups, units and
+  roles, without the people maker-checker keeps from it or the step is about, each person's manager found as
+  `AssignmentResolver.ManagerOf` finds it (their active direct manager, else the active head of their unit or of the
+  nearest unit above it who is someone else), in one statement whatever the queue's size or the order its people are
+  read in —, and the initiator's when no manager has more than half)}; a role, group or unit target notifies every
+  holder and reassign hands the task to that queue (only the first round reassigns). The default target passes over a
+  manager the step is about (see the step's subject above) or whom maker-checker keeps from an approval step (the
+  initiator, whoever did an earlier exclusive step) for the manager above them, climbing while it is still one of them,
+  and the history says so («طبق اصل چهار چشم «…» نمی‌تواند این مرحله را انجام دهد؛ تشدید به مدیر بالاتر از او
+  رسید.»): an approval waiting in the queue of people the initiator manages reaches the initiator's manager. With
+  nobody above who may take it, the first of them maker-checker keeps from the step is only told, never their deputy
+  in their place (a reassign notifies them, «… فقط اعلان شد.»), and no delegation is followed to a deputy it keeps from
+  the step; a level whose own rule names such a person only notifies them too. Whom a level only
+  notifies becomes a participant of the case (role `escalation`),
   so the notice's link opens the task (read-only) and its case. Passing the goal and the deadline is recorded once each as task action
   `sla_goal`/`sla_deadline` (task id null for the case's own) with audits `process.task_goal_passed`,
-  `process.task_deadline_passed`, `process.instance_goal_passed`, `process.instance_deadline_passed`; each level
-  as action `escalate` {level, label, on, round, action, targetName, reached} with audit `process.task_escalated`,
-  shown with its label in the case's history; `escalation_level` keeps the highest level reached. «در انتظار
-  اطلاعات» parks the task's jobs and the answer moves the goal, the deadline, the reminders and the levels by the
-  paused time; a suspended case's jobs are parked too and what came due fires when it is resumed.
+  `process.task_deadline_passed`, `process.instance_goal_passed`, `process.instance_deadline_passed`; each reminder
+  once as action `remind` {index, left}; each level once a round as action `escalate` {level, label, on, round,
+  action, targetName, reached} with audit `process.task_escalated`, shown with its label in the case's history;
+  `escalation_level` keeps the highest level reached. «در انتظار اطلاعات» parks the task's jobs and the answer moves the
+  goal, the deadline, the reminders and the levels by the paused time; a suspended case's jobs are parked too and what
+  came due fires when it is resumed. An interrupting **boundary timer** that closes a step (on its activity, a
+  sub-process around it or the activity that called its case — as «if nobody answers by the deadline, the request is
+  rejected» is made) first lets what the step's SLA planned up to the timer's moment happen
+  (`ProcessEngine.SlaBeforeClose`): the goal, the deadline, reminders and levels due at or before that moment, in the
+  order they were due, each once, whichever of the timer's job and the step's own a worker takes first or whether they
+  run at once — the one that comes second finds it done, or the step closed. A reassign level due before the timer
+  hands the step over before it closes; one due at the timer's very moment only notifies its target, as a later round
+  does (a step being closed is handed to nobody: «این مرحله در همین لحظه با «…» بسته شد؛ به «…» سپرده نشد و فقط
+  اعلان شد.»). What is due after the timer's moment never happens: the step is gone and its jobs stay cancelled — a
+  level past the deadline of a step whose timer closes it at the deadline can never fire, and a job of it a worker took
+  anyway does nothing. A moment is when a job was due (`run_at`: a job run late is still of its moment; what came due
+  while the case was suspended is due at the resume), so a level «at the deadline» takes effect before a timer «at the
+  deadline» closes the step only when both moments are computed alike (the same duration or date, the same working time).
 - **Numbering:** case numbers with Jalali year (`core.counters`). The case's record takes its case's number when the
   case creates it (its start form, or the first save of its case form at a step), so one number names both wherever
   the record is listed, shown, searched or printed; a case being started whose number a record of the form already has

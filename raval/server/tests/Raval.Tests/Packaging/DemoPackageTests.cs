@@ -37,19 +37,19 @@ public class DemoPackageTests
         var database = new NpgsqlConnectionStringBuilder(Server) { Database = dbName, Pooling = false }.ConnectionString;
         async Task<T> Scalar<T>(string sql, object? args = null)
         {
-            await using var c = new NpgsqlConnection(database);
+            await using var c = await PatientConnects.Open(database);
             return (await c.ExecuteScalarAsync<T>(sql, args))!;
         }
         async Task Exec(string sql, object? args = null)
         {
-            await using var c = new NpgsqlConnection(database);
+            await using var c = await PatientConnects.Open(database);
             await c.ExecuteAsync(sql, args);
         }
         // the temporary databases of this installation's runs: those made for its account, which nothing else on the server
         // uses, and the one its package names — what other runs on the server have going at the moment is theirs
         async Task<List<string>> DemoDatabases(string? reported = null)
         {
-            await using var c = new NpgsqlConnection(Server);
+            await using var c = await PatientConnects.Open(Server);
             return [.. await c.QueryAsync<string>("""
                 select d.datname from pg_database d join pg_roles r on r.oid = d.datdba
                 where d.datname like 'raval\_demo\_%' and r.rolname = @role or d.datname = @reported
@@ -97,11 +97,8 @@ public class DemoPackageTests
             Assert.False(outcome["unreadableSecrets"]!.GetValue<bool>());
             NpgsqlConnection.ClearAllPools();
             // nor does it hold any stored secret: restored under another master key, it asks for none again
-            await using (var c = new NpgsqlConnection(database))
-            {
-                await c.OpenAsync();
+            await using (var c = await PatientConnects.Open(database))
                 Assert.Equal(0, (await Backups.ProbeSecrets(c, SecretProtector.NewKey()))!.Value.Samples);
-            }
             Assert.Equal(0, await Scalar<long>("select count(*) from core.settings where key = 'live_marker'"));
             Assert.True(await Scalar<bool>("select (value ->> 'enabled')::boolean from core.settings where key = 'demo'"));
             Assert.Equal(0, await Scalar<long>("select count(*) from core.audit_log where at < @started", new { started }));
@@ -122,7 +119,7 @@ public class DemoPackageTests
             options.Server.HttpPort = 0;
             options.Server.HttpsPort = 0;
             var app = ServerHost.Build([], options, null, b => b.WebHost.UseTestServer());
-            await app.StartAsync();
+            await app.StartPatiently();
             try
             {
                 Assert.Equal(file, app.Services.GetRequiredService<ImportService>().FindDemo()?.File);
@@ -148,8 +145,7 @@ public class DemoPackageTests
         finally
         {
             NpgsqlConnection.ClearAllPools();
-            await using var c = new NpgsqlConnection(Server);
-            await c.OpenAsync();
+            await using var c = await PatientConnects.Open(Server);
             // a temporary database a failed run left is this installation's account's: dropped before the account is
             foreach (var name in (await c.QueryAsync<string>("select datname from pg_database where datname = @dbName or starts_with(datname, @p)",
                          new { dbName, p = dbName + "__" })).Concat(await DemoDatabases()))

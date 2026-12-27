@@ -12,10 +12,18 @@ using Raval.Tests.Infrastructure;
 
 namespace Raval.Tests.Core;
 
-/// <summary>Works until its run is stopped, and says when it was.</summary>
+/// <summary>Works until its run is stopped, and says when a run began and when one was stopped. A run begins once the
+/// worker holds it as the job's run (<see cref="JobWorker"/> records it before it calls the handler): only from then on
+/// do this server's abort notices and heartbeats reach it — the database says «running» a moment before, as soon as the
+/// claim commits, which on a busy machine is long before.</summary>
 public sealed class AbortableJob : IJobHandler
 {
+    private static readonly ConcurrentDictionary<Guid, int> Runs = new();
+    private static readonly ConcurrentDictionary<(Guid, int), TaskCompletionSource> StartedRuns = new();
     private static readonly ConcurrentDictionary<Guid, TaskCompletionSource> StoppedRuns = new();
+    /// <summary>The job's <paramref name="run"/>th run began (the first unless said).</summary>
+    public static TaskCompletionSource Started(Guid id, int run = 1) =>
+        StartedRuns.GetOrAdd((id, run), _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
     public static TaskCompletionSource Stopped(Guid id) => StoppedRuns.GetOrAdd(id, _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
 
     public string Kind => "test.abortable";
@@ -23,6 +31,7 @@ public sealed class AbortableJob : IJobHandler
 
     public async Task<JobOutcome> Handle(JobContext job, CancellationToken ct)
     {
+        Started(job.Id, Runs.AddOrUpdate(job.Id, 1, (_, n) => n + 1)).TrySetResult();
         try { await Task.Delay(Timeout.Infinite, ct); }
         catch (OperationCanceledException)
         {
@@ -116,6 +125,7 @@ public class DeadLetterTests(TestApp app) : IClassFixture<TestApp>
         var admin = await app.Login("cancel_admin");
         var id = await Queue.Enqueue(Lanes.Engine, "test.abortable", new { }, new EnqueueOptions(MaxAttempts: 3));
         Assert.Equal("running", (await Until(id, j => j.Status == "running", 10)).Status);
+        await AbortableJob.Started(id).Task.WaitAsync(TimeSpan.FromSeconds(10)); // the worker holds the run: the cancel's notice reaches it
 
         (await admin.PostAsync($"/api/admin/queue/jobs/{id}/cancel", null)).EnsureSuccessStatusCode();
         await AbortableJob.Stopped(id).Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -135,6 +145,7 @@ public class DeadLetterTests(TestApp app) : IClassFixture<TestApp>
         Registry.Add("test.abortable", Lanes.Engine, typeof(AbortableJob));
         var id = await Queue.Enqueue(Lanes.Engine, "test.abortable", new { });
         Assert.Equal("running", (await Until(id, j => j.Status == "running", 10)).Status);
+        await AbortableJob.Started(id).Task.WaitAsync(TimeSpan.FromSeconds(10)); // the worker holds the run: the notice reaches it
 
         // the request reached another server: only the database and its notice tell this one
         Assert.Equal(1, await Queue.Cancel(id));
@@ -167,6 +178,7 @@ public class DeadLetterTests(TestApp app) : IClassFixture<TestApp>
         var worker = app.Services.GetRequiredService<JobWorker>();
         var id = await Queue.Enqueue(Lanes.Engine, "test.abortable", new { });
         Assert.Equal("running", (await Until(id, j => j.Status == "running", 10)).Status);
+        await AbortableJob.Started(id).Task.WaitAsync(TimeSpan.FromSeconds(10)); // the worker holds the run
         Assert.True(await worker.Renew(id));
 
         // the reaper took the job back while this server could not reach the database, and another server runs it now
@@ -218,6 +230,7 @@ public class DeadLetterTests(TestApp app) : IClassFixture<TestApp>
         var worker = app.Services.GetRequiredService<JobWorker>();
         var id = await Queue.Enqueue(Lanes.Engine, "test.abortable", new { });
         Assert.Equal("running", (await Until(id, j => j.Status == "running", 10)).Status);
+        await AbortableJob.Started(id).Task.WaitAsync(TimeSpan.FromSeconds(10)); // the worker holds the run: the notice reaches it
         var started = (await Queue.Get(id))!.RunStartedAt;
         // cancelled and run again on another server's page; this server's run of the cancel is stopped by the notice
         Assert.Equal(1, await Queue.Cancel(id));
@@ -225,6 +238,7 @@ public class DeadLetterTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal(1, await Queue.Retry(id));
         var again = await Until(id, j => j.Status == "running" && j.RunStartedAt != started, 10);
         Assert.Equal("running", again.Status);
+        await AbortableJob.Started(id, 2).Task.WaitAsync(TimeSpan.FromSeconds(10)); // the worker holds the new run
 
         // the cancel's notice, late (a listener reconnecting): the job is the new run's, which goes on
         Assert.True(worker.Abort(id));

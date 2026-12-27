@@ -306,8 +306,10 @@ public sealed partial class EngineRun
         return business ? cal.AddWorking(Now, left) : Now + left;
     }
 
-    private async Task CancelTasksOf(TokenRow t, string reason)
+    private async Task CancelTasksOf(InstanceState inst, TokenRow t, string reason, Closing? closing = null)
     {
+        // a boundary timer closes the steps: what their deadlines planned up to its moment happens first
+        if (closing is { } c) await _e.SlaBeforeClose(this, inst, t, c, Ct);
         var rows = (await C.QueryAsync<TaskRow>(Tx.Cmd($$"""
             update bpm.tasks set status = 'cancelled', completed_at = @now, updated_at = now(),
               return_info = coalesce(return_info, '{}'::jsonb) || jsonb_build_object('cancelReason', @reason::text)

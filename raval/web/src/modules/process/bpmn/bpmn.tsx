@@ -1,7 +1,9 @@
 // bpmn-js wrappers: a modeler for the designer and a viewer for case pages. The raval moddle extension keeps
 // each element's settings as JSON in <raval:config> (read by the server's BpmnParser). The bpmn.io watermark
 // stays visible as its licence requires. Both open a diagram at a size its labels can be read (readableViewbox) and
-// carry zoom buttons; a drag moves the canvas, Ctrl with the wheel zooms.
+// carry zoom buttons; a drag moves the canvas, Ctrl with the wheel zooms. Both draw with the diagrams' look (look.ts,
+// renderer.ts, diagram.css): each kind of element in its colours over a dotted grid, a case's diagram in the quiet
+// status tone under its highlights.
 import { forwardRef, useEffect, useImperativeHandle, useRef, type CSSProperties, type RefObject } from "react";
 import { Button, Tooltip } from "antd";
 import { CompressOutlined, ZoomInOutlined, ZoomOutOutlined } from "@ant-design/icons";
@@ -10,7 +12,10 @@ import NavigatedViewer from "bpmn-js/lib/NavigatedViewer";
 import "bpmn-js/dist/assets/diagram-js.css";
 import "bpmn-js/dist/assets/bpmn-js.css";
 import "bpmn-js/dist/assets/bpmn-font/css/bpmn.css";
+import "./diagram.css";
 import { faNum } from "@/lib/persian";
+import { lookVars, TEXT, type Tone } from "./look";
+import { lookModule } from "./renderer";
 import ravalModdle from "./ravalModdle.json";
 
 export type BpmnElement = any;
@@ -164,6 +169,34 @@ function showDiagram(instance: any, min = READABLE_ZOOM) {
   canvas.viewbox(readableViewbox(inner, outer, paletteRoom(canvas.getContainer?.()), flowStart(instance), min));
 }
 
+/** What a modeler or viewer is made with besides its container: the raval moddle extension and the look in a tone. */
+export function diagramOptions(tone: Tone) {
+  return { moddleExtensions: { raval: ravalModdle }, additionalModules: [lookModule], textRenderer: TEXT, ravalLook: { tone } };
+}
+
+/** Grid spacing in diagram units (twice bpmn-js's snapping), and the closest its dots come on the screen. */
+const GRID = 20;
+const GRID_MIN_PX = 12;
+
+/**
+ * The dotted grid (diagram.css) under the diagram moves and scales with it: each change of the view box sets the dots'
+ * spacing and offset on the canvas's element — a background, not a drawing, so a large diagram costs nothing more. The
+ * spacing doubles while the dots would be closer than GRID_MIN_PX.
+ */
+export function followGrid(instance: any, canvas: HTMLElement | null) {
+  const bus = instance?.get?.("eventBus", false);
+  if (!bus || !canvas) return;
+  bus.on("canvas.viewbox.changed", ({ viewbox }: { viewbox: ViewBox & { scale: number } }) => {
+    if (!(viewbox?.scale > 0)) return;
+    let size = GRID * viewbox.scale;
+    while (size < GRID_MIN_PX) size *= 2;
+    const offset = (units: number) => ((((-units * viewbox.scale - size / 2) % size) + size) % size).toFixed(2);
+    canvas.style.setProperty("--bpmn-grid-size", `${size.toFixed(2)}px`);
+    canvas.style.setProperty("--bpmn-grid-x", `${offset(viewbox.x)}px`);
+    canvas.style.setProperty("--bpmn-grid-y", `${offset(viewbox.y)}px`);
+  });
+}
+
 /** Zoom in, zoom out and the whole diagram, at the canvas's top right (the palette is at its left, bpmn.io's mark at its
  *  bottom right). */
 function ZoomButtons({ instance }: { instance: () => any }) {
@@ -182,20 +215,21 @@ function ZoomButtons({ instance }: { instance: () => any }) {
     { title: "نمایش کل نمودار", icon: <CompressOutlined />, onClick: run((i) => showDiagram(i, 0)) },
   ];
   return (
-    <div className="raval-zoom" style={{ position: "absolute", top: 8, right: 8, zIndex: 10, display: "flex", flexDirection: "column", gap: 4 }}>
+    <div className="raval-zoom">
       {buttons.map((b) => (
         <Tooltip key={b.title} title={b.title} placement="left">
-          <Button size="small" icon={b.icon} aria-label={b.title} onClick={b.onClick} />
+          <Button type="text" icon={b.icon} aria-label={b.title} onClick={b.onClick} />
         </Tooltip>
       ))}
     </div>
   );
 }
 
-/** The frame of a diagram: bpmn-js draws into its own element, the zoom buttons float over it. */
+/** The frame of a diagram: bpmn-js draws into its own element, the zoom buttons float over it; the look's colours are
+ *  CSS variables on it (diagram.css). */
 function Frame({ canvas, instance, style }: { canvas: RefObject<HTMLDivElement | null>; instance: () => any; style?: CSSProperties }) {
   return (
-    <div className="bpmn-host" style={{ position: "relative", ...style }}>
+    <div className="bpmn-host" style={{ position: "relative", ...(lookVars() as CSSProperties), ...style }}>
       <div ref={canvas} className="bpmn-canvas" style={{ position: "absolute", inset: 0 }} />
       <ZoomButtons instance={instance} />
     </div>
@@ -211,8 +245,9 @@ export const BpmnModelerView = forwardRef<ModelerHandle, { xml: string; onSelect
     callbacks.current = { onSelect, onChange, onError };
 
     useEffect(() => {
-      const m = new BpmnModeler({ container: host.current!, moddleExtensions: { raval: ravalModdle } });
+      const m = new BpmnModeler({ container: host.current!, ...diagramOptions("kinds") });
       modeler.current = m;
+      followGrid(m, host.current);
       m.on("selection.changed", (e: any) => callbacks.current.onSelect?.(e.newSelection?.[0] ?? null));
       m.on("commandStack.changed", () => callbacks.current.onChange?.());
       return () => m.destroy();
@@ -254,23 +289,32 @@ export const BpmnModelerView = forwardRef<ModelerHandle, { xml: string; onSelect
   },
 );
 
-/** Read-only diagram of a case with highlighted steps (done, active, incident), opened as the designer opens it. */
-export function BpmnViewerView({ xml, done = [], active = [], incident = [], onClick, height = 460 }: {
+/**
+ * Read-only diagram, opened as the designer opens it: a version or a preview in the colours of its kinds, a case's
+ * diagram (done, active or incident given) in the quiet status tone, so that its highlighted steps are what stands out.
+ */
+export function BpmnViewerView({ xml, done: doneIds, active: activeIds, incident: incidentIds, onClick, height = 460, tone }: {
   xml: string;
   done?: string[];
   active?: string[];
   incident?: string[];
   onClick?: (id: string) => void;
   height?: number;
+  tone?: Tone;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const viewer = useRef<any>(null);
   const click = useRef(onClick);
   click.current = onClick;
+  const look = useRef<Tone>(tone ?? (doneIds || activeIds || incidentIds ? "status" : "kinds"));
+  const done = doneIds ?? [];
+  const active = activeIds ?? [];
+  const incident = incidentIds ?? [];
 
   useEffect(() => {
-    const v = new NavigatedViewer({ container: host.current!, moddleExtensions: { raval: ravalModdle } });
+    const v = new NavigatedViewer({ container: host.current!, ...diagramOptions(look.current) });
     viewer.current = v;
+    followGrid(v, host.current);
     v.on("element.click", (e: any) => click.current?.(e.element.id));
     return () => v.destroy();
   }, []);

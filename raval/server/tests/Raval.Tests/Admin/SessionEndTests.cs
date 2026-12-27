@@ -1,5 +1,4 @@
 using Dapper;
-using Npgsql;
 using Raval.Core.Auth;
 using Raval.Core.Http;
 using Raval.Core.Settings;
@@ -118,8 +117,7 @@ public class SessionEndTests(AdminApp app) : IClassFixture<AdminApp>
     public async Task ASignInThatADisableOvertookGetsNoSession()
     {
         var id = await app.User("se_race");
-        await using var c = new NpgsqlConnection(app.Database.ConnectionString);
-        await c.OpenAsync();
+        await using var c = await PatientConnects.Open(app.Database.ConnectionString);
         await using var tx = await c.BeginTransactionAsync();
         await c.ExecuteAsync("update iam.users set status = 'disabled' where id = @id", new { id }, tx);
 

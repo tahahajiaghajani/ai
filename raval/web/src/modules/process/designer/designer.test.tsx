@@ -164,6 +164,11 @@ describe("process designer and the simple designer's draft", () => {
     // what was saved is what is on the canvas: no «ذخیره نشده» once the save is back
     await waitFor(() => !page.div.querySelector(".ant-btn-loading"), "the save to finish");
     expect(page.div.textContent).not.toContain("ذخیره نشده");
+    // and the person is still in the field, though the save commits what it holds by leaving it: what they type goes on in it
+    expect(document.activeElement).toBe(field);
+    await act(async () => { typeInto(field, "پایان کار تازه"); });
+    expect(field.value).toBe("پایان کار تازه");
+    expect(document.activeElement).toBe(field);
     await page.unmount();
   }, 30_000);
 

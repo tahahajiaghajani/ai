@@ -51,9 +51,8 @@ public class DevSetupTests
             Assert.Contains("[STEP] ==> seed data", File.ReadAllText(Path.Combine(dataDir, "logs", "setup.log")));
             Assert.DoesNotContain(config.Db.Password, File.ReadAllText(Path.Combine(dataDir, "logs", "setup.log")));
 
-            await using (var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString))
+            await using (var c = await PatientConnects.Open(new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString))
             {
-                await c.OpenAsync();
                 Assert.True(await c.ExecuteScalarAsync<long>("select count(*) from core.migrations") >= 4);
                 Assert.Equal(role, await c.ExecuteScalarAsync<string>("select pg_get_userbyid(datdba) from pg_database where datname = current_database()"));
                 var extensions = (await c.QueryAsync<string>("select extname from pg_extension")).ToList();
@@ -66,7 +65,7 @@ public class DevSetupTests
 
             // hosts on this machine the settings name (a relay, a model server) that raval.json does not open: told by the
             // upgrade with the entries that would open them, never written into raval.json
-            await using (var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString))
+            await using (var c = await PatientConnects.Open(new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString))
                 await c.ExecuteAsync("""
                     insert into core.settings (key, value) values ('notifications', '{"emailEnabled": true, "smtpHost": "127.0.0.1", "smtpPort": 25}')
                     on conflict (key) do update set value = excluded.value;
@@ -87,7 +86,7 @@ public class DevSetupTests
             Assert.Equal(config.Server.HttpPort, again.Server.HttpPort);
             Assert.Equal(config.Security.SetupToken, again.Security.SetupToken);
             Assert.Equal(JsonNode.Parse(before)!.ToJsonString(), JsonNode.Parse(File.ReadAllText(config.ConfigFile))!.ToJsonString());
-            await using (var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString))
+            await using (var c = await PatientConnects.Open(new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString))
                 await PublicIsTheSuperusers(c, role);
 
             // status: the database answers, the server is not running here
@@ -102,7 +101,7 @@ public class DevSetupTests
                 var database = new NpgsqlConnectionStringBuilder(Server) { Database = dbName }.ConnectionString;
                 async Task<long> Count(string sql)
                 {
-                    await using var c = new NpgsqlConnection(database);
+                    await using var c = await PatientConnects.Open(database);
                     return await c.ExecuteScalarAsync<long>(sql);
                 }
                 // an attachment as the store keeps it (named by its content), and a file of the store's folder that is none
@@ -114,7 +113,7 @@ public class DevSetupTests
                 Directory.CreateDirectory(Path.Combine(dataDir, "blobs", "ab"));
                 File.WriteAllText(Path.Combine(dataDir, "blobs", "ab", "abc"), "not an attachment");
                 // a secret stored in the database, encrypted with this installation's master key (as a mail password is)
-                await using (var c = new NpgsqlConnection(database))
+                await using (var c = await PatientConnects.Open(database))
                     await c.ExecuteAsync("insert into core.settings (key, value) values ('test_secret', jsonb_build_object('password', @secret::text))",
                         new { secret = new SecretProtector(config).Protect("smtp-s3cret") });
                 Assert.Equal(0, await Cli.Run("backup", ["--data-dir", dataDir, .. pgBin]));
@@ -149,14 +148,14 @@ public class DevSetupTests
                 Assert.Equal(1, await Cli.Run("key", ["verify", escrowFile, "--passphrase-file", wrongPassphraseFile, "--data-dir", dataDir]));
 
                 // the same server: its own key, no key file needed
-                await using (var c = new NpgsqlConnection(database))
+                await using (var c = await PatientConnects.Open(database))
                     await c.ExecuteAsync("insert into core.settings (key, value) values ('after_backup', '{}'::jsonb)");
                 File.Delete(Path.Combine(dataDir, blob));
                 File.Delete(Path.Combine(dataDir, "blobs", "ab", "abc"));
                 Assert.Equal(0, await Cli.Run("restore", [backup, "--yes", "--data-dir", dataDir, .. pgBin]));
                 NpgsqlConnection.ClearAllPools();
                 Assert.Equal(0, await Count("select count(*) from core.settings where key = 'after_backup'"));
-                await using (var c = new NpgsqlConnection(database))
+                await using (var c = await PatientConnects.Open(database))
                 {
                     Assert.Equal(role, await c.ExecuteScalarAsync<string>("select tableowner from pg_tables where schemaname = 'core' and tablename = 'jobs'"));
                     // restored as the application's account into a database of its own, public as setup leaves it, the
@@ -177,7 +176,7 @@ public class DevSetupTests
                 Assert.Equal(0, await Cli.Run("setup", newArgs));
                 var fresh = RavalConfig.Load(newDataDir);
                 Assert.NotEqual(config.Security.MasterKey, fresh.Security.MasterKey);
-                await using (var c = new NpgsqlConnection(database))
+                await using (var c = await PatientConnects.Open(database))
                     await c.ExecuteAsync("insert into core.settings (key, value) values ('before_restore', '{}'::jsonb)");
                 Assert.Equal(2, await Cli.Run("restore", [backup, "--yes", "--data-dir", newDataDir, .. pgBin]));
                 Assert.Equal(1, await Count("select count(*) from core.settings where key = 'before_restore'")); // refused before anything was replaced
@@ -196,7 +195,7 @@ public class DevSetupTests
                 Assert.Equal(config.Security.MasterKey, adopted.Security.MasterKey);
                 Assert.True(File.Exists(Path.Combine(newDataDir, "raval.json.before-restore")));
                 Assert.Equal(su.Password, ConfigMerge.Reveal(adopted, adopted.Db.AdminPassword)); // re-encrypted with the adopted key
-                await using (var c = new NpgsqlConnection(database))
+                await using (var c = await PatientConnects.Open(database))
                     Assert.Equal("smtp-s3cret", new SecretProtector(adopted).Unprotect(
                         (await c.ExecuteScalarAsync<string>("select value->>'password' from core.settings where key = 'test_secret'"))!));
                 Assert.Equal(0, await Count("select count(*) from core.settings where key = 'before_restore'"));
@@ -207,8 +206,7 @@ public class DevSetupTests
         finally
         {
             NpgsqlConnection.ClearAllPools();
-            await using var c = new NpgsqlConnection(Server);
-            await c.OpenAsync();
+            await using var c = await PatientConnects.Open(Server);
             // the restores keep the database they replaced beside it (<db>__before_restore_<time>)
             foreach (var name in await c.QueryAsync<string>("select datname from pg_database where datname = @n or starts_with(datname, @p)", new { n = dbName, p = dbName + "__" }))
                 await c.ExecuteAsync($"drop database if exists \"{name}\" with (force)");
@@ -233,9 +231,12 @@ public class DevSetupTests
             """));
     }
 
-    /// <summary>pg_dump refuses servers of a newer major version: the backup part needs a client at least as new.</summary>
+    /// <summary>pg_dump refuses servers of a newer major version: the backup part needs a client at least as new. A pg_dump
+    /// that does not run or say its version does not fit; the server's version is asked patiently, and a server that does
+    /// not answer fails the test rather than leaving its backup part out.</summary>
     private static async Task<bool> PgDumpFitsServer()
     {
+        int client;
         try
         {
             var pgDump = TestDb.PgBin is { } bin ? PgServer.Exe(bin, "pg_dump") : "pg_dump";
@@ -243,12 +244,11 @@ public class DevSetupTests
             using var p = Process.Start(psi)!;
             var output = await p.StandardOutput.ReadToEndAsync();
             await p.WaitForExitAsync();
-            var client = int.Parse(System.Text.RegularExpressions.Regex.Match(output, @"\) (\d+)").Groups[1].Value);
-            await using var c = new NpgsqlConnection(Server);
-            await c.OpenAsync();
-            var server = await c.ExecuteScalarAsync<int>("select current_setting('server_version_num')::int / 10000");
-            return client >= server;
+            client = int.Parse(System.Text.RegularExpressions.Regex.Match(output, @"\) (\d+)").Groups[1].Value);
         }
         catch { return false; }
+        await using var c = await PatientConnects.Open(Server);
+        var server = await c.ExecuteScalarAsync<int>("select current_setting('server_version_num')::int / 10000");
+        return client >= server;
     }
 }

@@ -47,7 +47,7 @@ public sealed class ProxiedApp : IAsyncLifetime
             s.RemoveAll<IAiGateway>();
             s.AddSingleton<IAiGateway>(new FakeAiGateway());
         }, b => b.WebHost.UseTestServer());
-        await App.StartAsync();
+        await App.StartPatiently();
         // a branch's staff: one hash for all of them keeps the setup fast
         var hash = PasswordHasher.Hash(Password);
         await using var c = await Database.Db.OpenAsync();
@@ -61,13 +61,7 @@ public sealed class ProxiedApp : IAsyncLifetime
         Services.GetRequiredService<AccessService>().InvalidatePrincipals();
     }
 
-    public async Task DisposeAsync()
-    {
-        await App.StopAsync();
-        await App.DisposeAsync();
-        await Database.DisposeAsync();
-        try { Directory.Delete(Options.DataDir, true); } catch { }
-    }
+    public Task DisposeAsync() => FixtureServer.End(App, Database, Options);
 
     /// <summary>A client whose TCP peer is <paramref name="peer"/> (a person's machine, a NAT router or the reverse proxy).</summary>
     public HttpClient From(string peer, string? forwardedFor = null)

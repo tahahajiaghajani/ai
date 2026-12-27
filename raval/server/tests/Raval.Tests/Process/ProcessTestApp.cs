@@ -73,7 +73,7 @@ public sealed class ProcessTestApp : IAsyncLifetime
             s.AddSingleton<RecordingHubLifetimeManager>();
             s.AddSingleton<Microsoft.AspNetCore.SignalR.HubLifetimeManager<Raval.Core.Realtime.LiveHub>>(sp => sp.GetRequiredService<RecordingHubLifetimeManager>());
         }, b => b.WebHost.UseTestServer());
-        await App.StartAsync();
+        await App.StartPatiently();
         // only this fixture runs engine jobs (deterministic timers)
         var settings = Services.GetRequiredService<SettingsService>();
         var q = await settings.Get<QueueSettings>();
@@ -81,13 +81,7 @@ public sealed class ProcessTestApp : IAsyncLifetime
         await settings.Set(q, null);
     }
 
-    public async Task DisposeAsync()
-    {
-        await App.StopAsync();
-        await App.DisposeAsync();
-        await Database.DisposeAsync();
-        try { Directory.Delete(Options.DataDir, true); } catch { }
-    }
+    public Task DisposeAsync() => FixtureServer.End(App, Database, Options);
 
     // ------------------------------------------------------------------------------------------ people
     public async Task<Guid> CreateUser(string username, bool admin = false, Guid? orgUnitId = null, Guid? managerId = null, string? displayName = null)
@@ -333,6 +327,37 @@ public sealed class ProcessTestApp : IAsyncLifetime
         }
         return n;
     }
+
+    /// <summary>
+    /// Runs one job by its handler as a worker does, whatever is due before it: <paramref name="claim"/> takes it (running)
+    /// first — without, it runs as already taken —, <paramref name="finish"/> marks it done after — without, it stays
+    /// running, as a job does between its transaction's commit and its worker marking it done.
+    /// </summary>
+    public async Task RunJob(Guid id, bool claim = true, bool finish = true)
+    {
+        if (claim) await Claim(id);
+        var job = await Database.Db.One<Claimed>("select id, lane, kind, payload, attempts, max_attempts, owner_id from core.jobs where id = @id", new { id })
+            ?? throw new InvalidOperationException($"no job {id}");
+        var registry = Services.GetRequiredService<JobRegistry>();
+        if (!registry.TryGet(job.Kind, out var h)) throw new InvalidOperationException("no handler " + job.Kind);
+        await using (var scope = Services.CreateAsyncScope())
+        {
+            var outcome = await ((IJobHandler)scope.ServiceProvider.GetRequiredService(h.Type)).Handle(new JobContext
+            {
+                Id = job.Id, Kind = job.Kind, Lane = job.Lane, Payload = job.Payload ?? [], Attempt = job.Attempts, MaxAttempts = job.MaxAttempts,
+                OwnerId = job.OwnerId, Services = scope.ServiceProvider,
+            }, default);
+            if (outcome.Kind != JobOutcomeKind.Done) throw new InvalidOperationException($"job {job.Kind}: {outcome.Kind} {outcome.Error}");
+        }
+        if (finish)
+            await Database.Db.Exec("update core.jobs set status = 'done', finished_at = now(), locked_by = null, locked_until = null where id = @id and status = 'running'", new { id });
+    }
+
+    /// <summary>Takes a queued job as a worker does (running), without running it.</summary>
+    public Task Claim(Guid id) => Database.Db.Exec("""
+        update core.jobs set status = 'running', attempts = attempts + 1, started_at = coalesce(started_at, now()), locked_by = 'test', locked_until = now() + interval '5 minutes'
+        where id = @id and status = 'queued'
+        """, new { id });
 
     public Task<long> QueuedEngineJobs(string kind) =>
         Database.Db.Scalar<long>("select count(*) from core.jobs where lane = 'engine' and kind = @kind and status = 'queued'", new { kind });
