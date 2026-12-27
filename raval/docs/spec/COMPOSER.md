@@ -331,7 +331,8 @@ The names of the directory are made ready once for the whole reading (`Directory
 4. **The plan** (`ReadingPlanner`, `ReadingForms`, `KnownForms`): steps, decisions and parallel work, names, forms and fields.
    - The process's name is what the text calls it: a title, how the person asks for it («ورکفلوی خرید تجهیزات می‌خواهم که …»، «ارزیابی تأمین‌کنندگان را می‌خواهیم مکانیزه
      کنیم»), or what stands before its list («مراحل درخواست وام: …»), without the words for a list or a flow (`ProcessName`).
-   - A text of works nobody is named for gives its steps when it is a list of stages, or each is a clear sentence; whoever does them is asked, one question for each.
+   - A text of works nobody is named for gives its steps when it is a list of stages, or each is a clear sentence; whoever does them is asked, one question for each stage of a list (in prose, for works
+     told one after another once).
    - Whoever tells a need first («مدیر واحد نیاز به نیرو را اعلام می‌کند») starts the process.
    - A decision goes one way only. Conditions that can hold together («بیشتر از ۱۰ روز … هم»، «بیشتر از ۲۰ روز … هم») are steps
      with conditions of their own; `ConditionRanges` tells which. A model's decision asks the narrower limit first. Two amounts that only meet («تا ۲۰۰ میلیون» and «بین ۲۰۰ تا ۵۰۰ میلیون») are two ways of

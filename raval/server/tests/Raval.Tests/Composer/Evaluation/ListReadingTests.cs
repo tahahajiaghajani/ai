@@ -147,6 +147,15 @@ public class ListReadingTests
         Assert.All(read.Doubts, d => Assert.Contains(ComposerText.Norm(d), ComposerText.Norm(text), StringComparison.Ordinal));
     }
 
+    /// <summary>Each stage nobody is named for is asked by itself (docs/spec/COMPOSER.md §2.1, 4): whoever took the down payment is not taken for whoever pays the loan.</summary>
+    [Fact]
+    public void Each_stage_nobody_is_named_for_is_asked_by_itself()
+    {
+        var steps = PlanParser.Flatten(Of("۱- ثبت درخواست وام توسط متقاضی\n۲- تأیید رئیس شعبه\n۳- اخذ پیش‌پرداخت\n۴- پرداخت وام\n۵- بایگانی پرونده").Read.Plan.Steps).ToList();
+        Assert.Equal(4, steps.Count);
+        Assert.DoesNotContain(steps, s => s.Actor?.Kind == ActorKinds.SameAs);
+    }
+
     /// <summary>The second person gives every mark the first gives, however long their title is, and the steps are called after all of the marks.</summary>
     [Theory]
     [InlineData("مدیر منابع انسانی", "نظم، کیفیت کار و همکاری", "امتیاز کیفیت کار")]

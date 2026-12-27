@@ -939,8 +939,8 @@ internal sealed partial class ReadingPlanner
         var made = new List<PlanStep>();
         if (p.Who.Count == 0)
         {
-            // nobody is named: the same as the one before nobody was named for either, else to be asked
-            var unknown = _steps.LastOrDefault(s => s.Step.Kind is StepKinds.Task or StepKinds.Approval) is { Passage.Who.Count: 0 } before && (before.Step.Kind == StepKinds.Approval) == (p.Act == Act.Approve) && (before.Passage.When == p.When && before.Passage.Otherwise == p.Otherwise || before.Passage is { When: null, Otherwise: false }) ? before.Step : null;
+            // nobody is named: the same as the one before nobody was named for either, else to be asked — so is each stage of a list
+            var unknown = p.Clauses.Any(c => _reading.AsWritten(c) is not null) ? null : _steps.LastOrDefault(s => s.Step.Kind is StepKinds.Task or StepKinds.Approval) is { Passage.Who.Count: 0 } before && (before.Step.Kind == StepKinds.Approval) == (p.Act == Act.Approve) && (before.Passage.When == p.When && before.Passage.Otherwise == p.Otherwise || before.Passage is { When: null, Otherwise: false }) ? before.Step : null;
             while (unknown is { Actor.Step: { } of } && _steps.FirstOrDefault(s => s.Step.Id == of)?.Step is { } first) unknown = first;
             var step = new PlanStep
             {
