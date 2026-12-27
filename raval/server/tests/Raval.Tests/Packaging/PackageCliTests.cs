@@ -33,12 +33,12 @@ public class PackageCliTests
         var database = new NpgsqlConnectionStringBuilder(Server) { Database = dbName, Pooling = false }.ConnectionString;
         async Task<T> Scalar<T>(string sql, object? args = null)
         {
-            await using var c = new NpgsqlConnection(database);
+            await using var c = await PatientConnects.Open(database);
             return (await c.ExecuteScalarAsync<T>(sql, args))!;
         }
         async Task Exec(string sql, object? args = null)
         {
-            await using var c = new NpgsqlConnection(database);
+            await using var c = await PatientConnects.Open(database);
             await c.ExecuteAsync(sql, args);
         }
         try
@@ -93,8 +93,8 @@ public class PackageCliTests
             var before = await Scalar<string>("select datname from pg_database where starts_with(datname, @p)", new { p = dbName + "__before_restore_" });
             Assert.Equal(role, await Scalar<string>("select pg_get_userbyid(datdba) from pg_database where datname = @before", new { before }));
             Assert.Equal(1, await Scalar<long>("select count(*) from core.audit_log where action = 'system.restored' and actor_id = @person", new { person }));
-            await using (var c = new NpgsqlConnection(PgServer.ConnectionString(su.Host!, su.Port, dbName, role, appPassword, 15)))
-                await c.OpenAsync(); // the account's password is the one raval.json holds
+            // the account's password is the one raval.json holds (a wrong one fails at once; only a slow connect is tried again)
+            await using (await PatientConnects.Open(PgServer.ConnectionString(su.Host!, su.Port, dbName, role, appPassword, 15))) { }
 
             // a package whose restore would give the application's account a password of its own (a check that runs while
             // its rows are copied) is refused, and the password is put back
@@ -118,8 +118,7 @@ public class PackageCliTests
                 var refused = await Stage(options, hostile, person, keyId);
                 Assert.False(refused["ok"]!.GetValue<bool>(), refused.ToJsonString());
                 Assert.True(refused["error"]!.GetValue<string>().Contains("حساب برنامه"), refused["error"]!.GetValue<string>());
-                await using (var c = new NpgsqlConnection(PgServer.ConnectionString(su.Host!, su.Port, dbName, role, appPassword, 15)))
-                    await c.OpenAsync();
+                await using (await PatientConnects.Open(PgServer.ConnectionString(su.Host!, su.Port, dbName, role, appPassword, 15))) { }
                 Assert.Equal(1, await Scalar<long>("select count(*) from core.t_taken"));
                 Assert.Equal(0, await Scalar<long>("select count(*) from pg_database where datname = @d", new { d = dbName + "__restore" }));
                 Assert.Equal(role, await Scalar<string>("select pg_get_userbyid(datdba) from pg_database where datname = current_database()"));
@@ -203,8 +202,7 @@ public class PackageCliTests
         finally
         {
             NpgsqlConnection.ClearAllPools();
-            await using var c = new NpgsqlConnection(Server);
-            await c.OpenAsync();
+            await using var c = await PatientConnects.Open(Server);
             foreach (var name in await c.QueryAsync<string>("select datname from pg_database where datname = @dbName or starts_with(datname, @p)", new { dbName, p = dbName + "__" }))
                 await c.ExecuteAsync($"drop database if exists \"{name}\" with (force)");
             await c.ExecuteAsync($"drop role if exists {role}");
@@ -241,7 +239,7 @@ public class PackageCliTests
             ]));
             var outDir = Path.Combine(dataDir, "out");
             var package = Path.Combine(outDir, "whole.ravbak");
-            await using (var c = new NpgsqlConnection(database))
+            await using (var c = await PatientConnects.Open(database))
                 await c.ExecuteAsync("""
                     insert into core.dump_sizes (id, source, dump_bytes, table_bytes) values (gen_random_uuid(), 'scheduled', @free, @tables)
                     """, new { free = Raval.Core.Hosting.Volumes.Measure(dataDir).Free, tables = (await BackupService.Tables(c, CancellationToken.None)).Total });
@@ -256,7 +254,7 @@ public class PackageCliTests
             Assert.Equal(0, await Cli.Run("backup", ["--out", outDir, "--label", "room", "--force", "--data-dir", dataDir, .. pgBin]));
             var dump = Path.Combine(Assert.Single(Directory.GetDirectories(outDir, "raval-backup-room-*")), "raval.dump");
             Assert.True(File.Exists(dump));
-            await using (var c = new NpgsqlConnection(database))
+            await using (var c = await PatientConnects.Open(database))
             {
                 var measured = (await c.QueryAsync<(string Source, long Dump)>(
                     "select source, dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 2")).ToList();
@@ -269,8 +267,7 @@ public class PackageCliTests
         finally
         {
             NpgsqlConnection.ClearAllPools();
-            await using var c = new NpgsqlConnection(Server);
-            await c.OpenAsync();
+            await using var c = await PatientConnects.Open(Server);
             await c.ExecuteAsync($"drop database if exists \"{dbName}\" with (force)");
             await c.ExecuteAsync($"drop role if exists {role}");
             try { Directory.Delete(dataDir, true); } catch { }
@@ -319,7 +316,7 @@ public class PackageCliTests
             Assert.Equal(0, await Cli.Run("backup", ["--out", Path.Combine(dataDir, "measure"), "--no-blobs", "--data-dir", dataDir, .. pgBin]));
             async Task<long> Measured()
             {
-                await using var c = new NpgsqlConnection(database);
+                await using var c = await PatientConnects.Open(database);
                 return await c.ExecuteScalarAsync<long>("select dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 1");
             }
             var dump = await Measured();
@@ -363,8 +360,7 @@ public class PackageCliTests
         {
             Backups.VolumeOf = real;
             NpgsqlConnection.ClearAllPools();
-            await using var c = new NpgsqlConnection(Server);
-            await c.OpenAsync();
+            await using var c = await PatientConnects.Open(Server);
             await c.ExecuteAsync($"drop database if exists \"{dbName}\" with (force)");
             await c.ExecuteAsync($"drop role if exists {role}");
             try { Directory.Delete(dataDir, true); } catch { }
@@ -469,8 +465,7 @@ public class PackageCliTests
         {
             Backups.VolumeOf = real;
             NpgsqlConnection.ClearAllPools();
-            await using var c = new NpgsqlConnection(Server);
-            await c.OpenAsync();
+            await using var c = await PatientConnects.Open(Server);
             await c.ExecuteAsync($"drop database if exists \"{dbName}\" with (force)");
             await c.ExecuteAsync($"drop role if exists {role}");
             try { Directory.Delete(dataDir, true); } catch { }
@@ -547,11 +542,11 @@ public class PackageCliTests
             // an upgrade: the newest migration not applied yet (each is idempotent)
             async Task<string> Upgrade()
             {
-                await using (var c = new NpgsqlConnection(database))
+                await using (var c = await PatientConnects.Open(database))
                     await c.ExecuteAsync("delete from core.migrations where name = (select max(name) from core.migrations)");
                 var logged = File.Exists(setupLog) ? File.ReadAllText(setupLog).Length : 0;
                 Assert.Equal(0, await Cli.Run("setup", ["--dev", "--data-dir", dataDir]));
-                await using (var c = new NpgsqlConnection(database))
+                await using (var c = await PatientConnects.Open(database))
                     Assert.Equal(Raval.Core.Data.Migrator.Embedded().Count(), await c.ExecuteScalarAsync<long>("select count(*) from core.migrations"));
                 return File.ReadAllText(setupLog)[logged..];
             }
@@ -575,7 +570,7 @@ public class PackageCliTests
 
             // nothing measured, and rows that pg_dump compresses far below the third of their pages the guess takes: a disk the
             // dump fits and the guess does not — before, refused; written now, its disk watched
-            await using (var c = new NpgsqlConnection(database))
+            await using (var c = await PatientConnects.Open(database))
             {
                 await c.ExecuteAsync("create table core.zz_safety_rows as select repeat('x', 1000) as t from generate_series(1, 60000)");
                 var guess = await BackupService.NextDump(c, CancellationToken.None);
@@ -587,7 +582,7 @@ public class PackageCliTests
             Assert.DoesNotContain("no safety backup", guessed);
             var first = Assert.Single(Safety());
             Assert.Contains("no dump of this database was measured yet", guessed);
-            await using (var c = new NpgsqlConnection(database))
+            await using (var c = await PatientConnects.Open(database))
                 Assert.Equal(("pre-upgrade", new FileInfo(Path.Combine(first, "raval.dump")).Length), await c.QuerySingleAsync<(string, long)>(
                     "select source, dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 1"));
             Directory.Delete(first, true);
@@ -600,7 +595,7 @@ public class PackageCliTests
             Assert.Empty(Safety());
 
             // a dump larger than its estimate on a disk 64 KB above the floor: stopped while it is written, its folder taken away
-            await using (var c = new NpgsqlConnection(database))
+            await using (var c = await PatientConnects.Open(database))
                 await c.ExecuteAsync("insert into core.dump_sizes (id, source, dump_bytes, table_bytes) values (gen_random_uuid(), 'manual', 1024, @tables)",
                     new { tables = (await BackupService.Tables(c, CancellationToken.None)).Total });
             Interlocked.Exchange(ref start, BackupService.MinFreeLeft + (64 << 10));
@@ -612,7 +607,7 @@ public class PackageCliTests
             Interlocked.Exchange(ref start, 100L << 30);
             await Upgrade();
             var dump = Path.Combine(Assert.Single(Safety()), "raval.dump");
-            await using (var c = new NpgsqlConnection(database))
+            await using (var c = await PatientConnects.Open(database))
                 Assert.Equal(("pre-upgrade", new FileInfo(dump).Length), await c.QuerySingleAsync<(string, long)>(
                     "select source, dump_bytes from core.dump_sizes order by measured_at desc, id desc limit 1"));
         }
@@ -620,8 +615,7 @@ public class PackageCliTests
         {
             Backups.VolumeOf = real;
             NpgsqlConnection.ClearAllPools();
-            await using var c = new NpgsqlConnection(Server);
-            await c.OpenAsync();
+            await using var c = await PatientConnects.Open(Server);
             await c.ExecuteAsync($"drop database if exists \"{dbName}\" with (force)");
             await c.ExecuteAsync($"drop role if exists {role}");
             try { Directory.Delete(dataDir, true); } catch { }
@@ -641,9 +635,12 @@ public class PackageCliTests
         return (await StagedRestore.ApplyPending(options))!;
     }
 
-    /// <summary>pg_dump refuses servers of a newer major version.</summary>
+    /// <summary>pg_dump refuses servers of a newer major version. A pg_dump that does not run or say its version does not
+    /// fit; the server's version is asked as setup asks the server (<see cref="PatientConnects"/>), and a server that does
+    /// not answer fails the test rather than passing it untested.</summary>
     internal static async Task<bool> PgDumpFitsServer()
     {
+        int client;
         try
         {
             var pgDump = TestDb.PgBin is { } bin ? PgServer.Exe(bin, "pg_dump") : "pg_dump";
@@ -651,11 +648,10 @@ public class PackageCliTests
             using var p = Process.Start(psi)!;
             var output = await p.StandardOutput.ReadToEndAsync();
             await p.WaitForExitAsync();
-            var client = int.Parse(System.Text.RegularExpressions.Regex.Match(output, @"\) (\d+)").Groups[1].Value);
-            await using var c = new NpgsqlConnection(Server);
-            await c.OpenAsync();
-            return client >= await c.ExecuteScalarAsync<int>("select current_setting('server_version_num')::int / 10000");
+            client = int.Parse(System.Text.RegularExpressions.Regex.Match(output, @"\) (\d+)").Groups[1].Value);
         }
         catch { return false; }
+        await using var c = await PatientConnects.Open(Server);
+        return client >= await c.ExecuteScalarAsync<int>("select current_setting('server_version_num')::int / 10000");
     }
 }

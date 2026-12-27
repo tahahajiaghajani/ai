@@ -1,6 +1,5 @@
 using System.Text.RegularExpressions;
 using Dapper;
-using Npgsql;
 using Raval.Core.Data;
 using Raval.Tests.Infrastructure;
 
@@ -77,8 +76,7 @@ public class Uuid7Tests
     {
         var ids = Enumerable.Range(0, 5000).Select(_ => Uuid7.New()).ToArray();
         var shuffled = ids.OrderBy(_ => Random.Shared.Next()).ToArray();
-        await using var c = new NpgsqlConnection(TestDb.ServerConnection);
-        await c.OpenAsync();
+        await using var c = await PatientConnects.Open(TestDb.ServerConnection);
         var sorted = (await c.QueryAsync<Guid>("select id from unnest(@shuffled) as x(id) order by id", new { shuffled })).ToArray();
         Assert.Equal(ids, sorted);
     }

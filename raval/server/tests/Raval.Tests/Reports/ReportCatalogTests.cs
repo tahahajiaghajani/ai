@@ -38,7 +38,7 @@ public sealed class ReportCatalogTests(TestApp app) : IClassFixture<TestApp>
             s.RemoveAll<IAiGateway>();
             s.AddSingleton<IAiGateway>(new FakeAiGateway());
         }, b => b.WebHost.UseTestServer());
-        await other.StartAsync();
+        await other.StartPatiently();
         try { await use(other); }
         finally
         {

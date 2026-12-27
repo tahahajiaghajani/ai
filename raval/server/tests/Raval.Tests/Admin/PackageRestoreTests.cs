@@ -44,6 +44,9 @@ public sealed class RecordedRestart(IHostApplicationLifetime lifetime, IServiceP
 /// what a restore from a file does: its start applies the restore waiting (<see cref="StagedRestore"/>). Its accounts
 /// are an installation's (<c>raval setup</c>): the application's own role owns the database and is no superuser, and the
 /// test server's superuser is raval.json's <c>db.adminUsername</c>; the server's start migrates and seeds as the role.
+/// The connections the tests open themselves — to make and drop the role and the databases, to look into the database as
+/// the superuser — and each start's first connections wait for a busy machine (<see cref="PatientConnects"/>): what the
+/// tests check is the server's restore, and the server keeps its own time to connect.
 /// </summary>
 public sealed class PackageServer : IAsyncDisposable
 {
@@ -79,9 +82,8 @@ public sealed class PackageServer : IAsyncDisposable
         try
         {
             // as setup makes them: the role, its database, the extensions only a superuser may create
-            await using (var c = new NpgsqlConnection(TestDb.ServerConnection))
+            await using (var c = await PatientConnects.Open(TestDb.ServerConnection))
             {
-                await c.OpenAsync();
                 await c.ExecuteAsync($"create role \"{s.Role}\" login password '{s.Options.Db.Password}'");
                 await c.ExecuteAsync($"create database \"{s.Name}\" owner \"{s.Role}\" encoding 'UTF8' template template0");
             }
@@ -89,7 +91,7 @@ public sealed class PackageServer : IAsyncDisposable
                 foreach (var ext in new[] { "vector", "pg_trgm", "citext", "pgcrypto" })
                     await c.ExecuteAsync($"create extension if not exists {ext}");
             s.App = s.Build();
-            await s.App.StartAsync();
+            await s.App.StartPatiently();
             return s;
         }
         catch
@@ -115,7 +117,7 @@ public sealed class PackageServer : IAsyncDisposable
         await App.StopAsync();
         await App.DisposeAsync();
         App = Build();
-        await App.StartAsync();
+        await App.StartPatiently();
     }
 
     /// <summary>Stops the server, runs <paramref name="meanwhile"/> (a command of the installation that needs the service
@@ -127,7 +129,7 @@ public sealed class PackageServer : IAsyncDisposable
         NpgsqlConnection.ClearAllPools();
         await meanwhile();
         App = Build();
-        await App.StartAsync();
+        await App.StartPatiently();
     }
 
     public RecordedRestart Restarts => (RecordedRestart)App.Services.GetRequiredService<ServerRestart>();
@@ -135,13 +137,8 @@ public sealed class PackageServer : IAsyncDisposable
 
     /// <summary>A connection of its own (no pool) as the test server's superuser: the database behind the name changes
     /// with a restore.</summary>
-    public async Task<NpgsqlConnection> Open(string? database = null)
-    {
-        var cs = new NpgsqlConnectionStringBuilder(TestDb.ServerConnection) { Database = database ?? Name, Pooling = false };
-        var c = new NpgsqlConnection(cs.ConnectionString);
-        await c.OpenAsync();
-        return c;
-    }
+    public Task<NpgsqlConnection> Open(string? database = null) =>
+        PatientConnects.Open(new NpgsqlConnectionStringBuilder(TestDb.ServerConnection) { Database = database ?? Name, Pooling = false }.ConnectionString);
 
     public async Task<T> Scalar<T>(string sql, object? args = null)
     {
@@ -212,24 +209,30 @@ public sealed class PackageServer : IAsyncDisposable
         throw new TimeoutException("audit rows were not sealed: " + Get<AuditSealer>().Blocked);
     }
 
+    /// <summary>Stops the server, then drops its databases and its role and deletes its data folder, whatever failed before.</summary>
     public async ValueTask DisposeAsync()
     {
-        if (App is not null)
-            try
-            {
-                await App.StopAsync();
-                await App.DisposeAsync();
-            }
-            catch (ObjectDisposedException) { }
-        NpgsqlConnection.ClearAllPools();
-        await using (var c = new NpgsqlConnection(TestDb.ServerConnection))
+        try
         {
-            await c.OpenAsync();
-            foreach (var name in await c.QueryAsync<string>("select datname from pg_database where datname = @n or starts_with(datname, @p)", new { n = Name, p = Name + "__" }))
-                await c.ExecuteAsync($"drop database if exists \"{name}\" with (force)");
-            await c.ExecuteAsync($"drop role if exists \"{Role}\"");
+            if (App is not null)
+                try
+                {
+                    await App.StopAsync();
+                    await App.DisposeAsync();
+                }
+                catch (ObjectDisposedException) { }
         }
-        try { Directory.Delete(Options.DataDir, true); } catch { }
+        finally
+        {
+            NpgsqlConnection.ClearAllPools();
+            await using (var c = await PatientConnects.Open(TestDb.ServerConnection))
+            {
+                foreach (var name in await c.QueryAsync<string>("select datname from pg_database where datname = @n or starts_with(datname, @p)", new { n = Name, p = Name + "__" }))
+                    await c.ExecuteAsync($"drop database if exists \"{name}\" with (force)");
+                await c.ExecuteAsync($"drop role if exists \"{Role}\"");
+            }
+            try { Directory.Delete(Options.DataDir, true); } catch { }
+        }
     }
 
     private sealed class Jar(CookieContainer jar) : DelegatingHandler
@@ -942,29 +945,24 @@ public class PackageRestoreTests
         var name = "raval_t_" + Guid.NewGuid().ToString("N")[..12];
         var role = name + "_app";
         var password = "app-" + Guid.NewGuid().ToString("N");
-        await using (var c = new NpgsqlConnection(TestDb.ServerConnection))
+        await using (var c = await PatientConnects.Open(TestDb.ServerConnection))
         {
-            await c.OpenAsync();
             await c.ExecuteAsync($"create role \"{role}\" login password '{password}'");
             await c.ExecuteAsync($"create database \"{name}\" owner \"{role}\" encoding 'UTF8' template template0");
         }
         try
         {
             // as a restore makes it: the extensions by the superuser, the rest by the application's account
-            await using (var c = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(TestDb.ServerConnection) { Database = name, Pooling = false }.ConnectionString))
-            {
-                await c.OpenAsync();
+            await using (var c = await PatientConnects.Open(new NpgsqlConnectionStringBuilder(TestDb.ServerConnection) { Database = name, Pooling = false }.ConnectionString))
                 foreach (var ext in new[] { "vector", "pg_trgm", "citext", "pgcrypto" })
                     await c.ExecuteAsync($"create extension if not exists {ext}");
-            }
             var schemas = new HashSet<string>(StringComparer.Ordinal) { "core" };
             var extensions = new[] { "citext", "pg_trgm", "pgcrypto", "vector" };
             // the account's own connection, its search path as it comes ("$user", public)
-            await using var app = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(TestDb.ServerConnection)
+            await using var app = await PatientConnects.Open(new NpgsqlConnectionStringBuilder(TestDb.ServerConnection)
             {
                 Database = name, Username = role, Password = password, Pooling = false,
             }.ConnectionString);
-            await app.OpenAsync();
             await app.ExecuteAsync("create schema core; create table core.t (a integer, b integer); create table core.t_calls (n integer)");
             Assert.Empty(await RestoreToc.CatalogProblems(app, schemas, extensions, CancellationToken.None));
 
@@ -1001,8 +999,7 @@ public class PackageRestoreTests
         }
         finally
         {
-            await using var c = new NpgsqlConnection(TestDb.ServerConnection);
-            await c.OpenAsync();
+            await using var c = await PatientConnects.Open(TestDb.ServerConnection);
             await c.ExecuteAsync($"drop database if exists \"{name}\" with (force)");
             await c.ExecuteAsync($"drop role if exists \"{role}\"");
         }
@@ -1128,8 +1125,7 @@ public class PackageRestoreTests
     public async Task The_powers_a_restore_refuses_are_found_through_memberships()
     {
         var p = "raval_t_pw_" + Guid.NewGuid().ToString("N")[..8];
-        await using var c = new NpgsqlConnection(TestDb.ServerConnection);
-        await c.OpenAsync();
+        await using var c = await PatientConnects.Open(TestDb.ServerConnection);
         try
         {
             await c.ExecuteAsync($"""

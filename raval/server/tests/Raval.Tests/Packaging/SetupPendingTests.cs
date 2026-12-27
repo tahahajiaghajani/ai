@@ -2,6 +2,7 @@ using Dapper;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Raval.App;
 using Raval.App.Install;
@@ -32,7 +33,7 @@ public class SetupPendingTests
         var database = new NpgsqlConnectionStringBuilder(Server) { Database = dbName, Pooling = false }.ConnectionString;
         async Task<long> Applied(string name)
         {
-            await using var c = new NpgsqlConnection(database);
+            await using var c = await PatientConnects.Open(database);
             return await c.ExecuteScalarAsync<long>("select count(*) from core.migrations where name = @name", new { name });
         }
         WebApplication Host()
@@ -58,7 +59,7 @@ public class SetupPendingTests
 
             // an upgrade (the newest migration not applied yet) whose setup fails before it migrates
             string newest;
-            await using (var c = new NpgsqlConnection(database))
+            await using (var c = await PatientConnects.Open(database))
             {
                 newest = await c.ExecuteScalarAsync<string>("select max(name) from core.migrations") ?? "";
                 await c.ExecuteAsync("delete from core.migrations where name = @newest", new { newest });
@@ -69,6 +70,9 @@ public class SetupPendingTests
             var app = Host();
             try
             {
+                // the pool's first connections, made before the start (they migrate nothing): what refuses the start is
+                // the mark, never a slow first connect
+                await PatientConnects.Warm(app.Services.GetRequiredService<Db>(), 2);
                 var refused = await Assert.ThrowsAnyAsync<Exception>(() => app.StartAsync());
                 Assert.Contains("`raval setup` has not finished the upgrade of this installation", refused.Message);
             }
@@ -89,7 +93,7 @@ public class SetupPendingTests
             app = Host();
             try
             {
-                await app.StartAsync();
+                await app.StartPatiently();
                 await app.StopAsync();
             }
             finally { await app.DisposeAsync(); }
@@ -102,8 +106,7 @@ public class SetupPendingTests
         finally
         {
             NpgsqlConnection.ClearAllPools();
-            await using var c = new NpgsqlConnection(Server);
-            await c.OpenAsync();
+            await using var c = await PatientConnects.Open(Server);
             await c.ExecuteAsync($"drop database if exists \"{dbName}\" with (force)");
             await c.ExecuteAsync($"drop role if exists {role}");
             try { Directory.Delete(dataDir, true); } catch { }

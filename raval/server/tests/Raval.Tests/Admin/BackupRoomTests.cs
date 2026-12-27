@@ -1,6 +1,5 @@
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
-using Npgsql;
 using Raval.Core.Data;
 using Raval.Core.Hosting;
 using Raval.Core.Settings;
@@ -447,8 +446,7 @@ public class BackupRoomTests(TestApp app) : IClassFixture<TestApp>
             backups.VolumeOf = _ => (100L << 30, 200L << 30);
             foreach (var run in new Func<Task<System.Text.Json.Nodes.JsonObject>>[] { () => backups.Run("manual", null, null, ct), () => exports.Run(null, null, ct) })
             {
-                await using var holder = new NpgsqlConnection(app.Database.ConnectionString);
-                await holder.OpenAsync();
+                await using var holder = await PatientConnects.Open(app.Database.ConnectionString);
                 await using var tx = await holder.BeginTransactionAsync();
                 await holder.ExecuteAsync("lock table public.bkr_locked in access exclusive mode", transaction: tx);
                 // run as the job queue runs it
