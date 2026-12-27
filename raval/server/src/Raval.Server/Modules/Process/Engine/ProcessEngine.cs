@@ -978,7 +978,7 @@ public sealed partial class ProcessEngine(
                 var other => other,
             };
             at = await run.C.ExecuteScalarAsync<DateTime?>(run.Tx.Cmd("""
-                select run_at from core.jobs where dedupe_key = @key and status in ('queued', 'running') order by run_at limit 1
+                select run_at from core.jobs where dedupe_key = @key and status in ('queued', 'running') order by run_at, id limit 1
                 """, new { key = $"bpm:sla:{taskId}:{key}" }, ct));
         }
         return at ?? run.Now;
