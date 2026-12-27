@@ -535,7 +535,7 @@ internal sealed partial class CompileRun
                 continue;
             }
             level["action"] = action;
-            s.Late.Add($"{when}، به {(IsSystemActor(e.To) ? "مدیر انجام‌دهنده" : $"«{PlanParser.Said(e.To)}»")} {(action == "reassign" ? "سپرده" : "خبر داده")} می‌شود");
+            s.Late.Add($"{when}، به {(IsSystemActor(e.To) ? TheirManager(s) : $"«{PlanParser.Said(e.To)}»")} {(action == "reassign" ? "سپرده" : "خبر داده")} می‌شود");
             // «به مدیر مالی و معاون شعبه خبر داده شود»: a level for each of them; handed over, whoever of them takes it
             s.Escalations = [];
             foreach (var to in IsSystemActor(e.To) ? [null] : await Reached(e.To!, s.Id + ".escalation", s, over: action == "reassign"))

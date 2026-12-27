@@ -363,6 +363,9 @@ Commit runs in the person's own request.
 `Sure` is a reading without the first three. A text the rules stumble over is one they do not read: the kind of the
 exception is logged, never the text.
 
+Where nothing is read for the start, its form asks for «شرح درخواست» and a note says why. That the text does not say what is entered is said only where it does not: what whoever starts enters
+at a later step of theirs is named with that step, and so is a start that names something («… با …») no field was read from.
+
 **Holding a model to the text** (`ComposerReader.Hold`, `TextEvidence`): from a model's plan everything the text does not say is taken
 out — a deadline, an amount, a notice, a person nobody named — and the plan is scored by the share of the text it holds.
 
@@ -504,7 +507,7 @@ and the layout is automatic.
 | approval | `userTask` with `approval: true`, then gateway «نتیجه؟»: `tasks.<node>.outcome == "approve"` goes on; reject follows `OnReject` |
 | notify | `serviceTask` with the engine's notification connector (`EngineRun.Services.cs`, `type: "notification"`); recipients the connector cannot express → the closest supported + a warning |
 | wait | timer intermediate event: an ISO duration by the clock, or the day itself where it is one the case knows (an expression over the field; «اگر تا تاریخ بازگشت برنگشت» waits till that day is over) |
-| decision | exclusive split with each branch's compiled condition, the branches, an exclusive merge. The `Otherwise` branch is `default`. Without one, the last is only when the conditions leave no case out (`ConditionRanges.Gaps`); else a case none of them holds for goes past the decision, and the person is told which («بین ۵۰ و ۱۰۰ میلیون») |
+| decision | exclusive split with each branch's compiled condition, the branches, an exclusive merge. The `Otherwise` branch is `default`. Without one, the last is only when the conditions leave no case out (`ConditionRanges.Gaps`); else a case none of them holds for goes past the decision, and the person is told which («بین ۵۰ و ۱۰۰ میلیون»، a kind nobody is named for: «ساختمانی») |
 | parallel | parallel split, the branches, parallel join |
 | operation | `record` → `serviceTask` `formRecord` into the named form (by key, fields mapped by key); `decision` → `businessRuleTask` with the named decision table's key; `inquiry` → a user task «انجام دستی: …» assigned to the step's actor + a warning (connections need a URL and a mapping the designer sets) |
 | end | an end event on its branch |
@@ -527,13 +530,16 @@ What a rejection does (`OnReject`):
 Deadlines, reminders and escalation:
 - `Due` → `due: {duration, businessTime: true}`; twenty-four hours or more are working days («۴۸ ساعت» is two of them, not six days of eight hours), and a note says so. A day the case knows
   (`PlanMoment`) → `due: {expression}` over its field: the end of that day, `[امروز]` the end of the day the step is given. Where the field may be left empty there is no deadline while it is (and a wait
-  is over at once); a field that is no date, or that nobody enters before the step, gives none, and a warning says so (`CompileRun.Moments`);
+  is over at once); a field that is no date, or that nobody enters before the step, gives none, and a warning says so (`CompileRun.Moments`). «تاریخ و ساعت حرکت» of a form that asks «تاریخ حرکت» and
+  «ساعت حرکت» apart is that hour of that day (the whole day where no hour was entered); more than ten years before or after a day is `bad_duration`;
 - escalation → the engine's escalations (see `sla.tsx` and the SLA job): `notify` and `reassign` with whom (nobody named: the manager of whoever is late). `end` and `continue` are the diagram's: a
-  boundary timer «پایان مهلت» on the step, to an end «مهلت گذشت» or on past the step;
+  boundary timer «پایان مهلت» on the step, to an end «مهلت گذشت» or on past the step. It comes when the deadline does, also one that is as many days as were entered. An approval that goes on so is a yes
+  («تأیید شده تلقی شود»): where a condition of the plan asks how it came out, the timer passes a script task first that writes what a given approval leaves in `tasks`;
 - `Reminders` → what the engine has for each (`CompileRun.Reminders`): so long before the deadline to whoever has the step is its own warning (`warnBefore`); anything else to them, once or again and
   again until it is done (a hundred times at most), is `reminders`; to somebody else, an escalation level that only tells (where it names nobody, the manager of whoever has the step: a level without `to` and
-  with `queueManager`, so that of a step nobody has taken yet it is the manager its people share, not the requester's). One that would come before the step is given comes as it is given, with a
-  warning, and a second one before the same deadline is counted from the step's beginning;
+  with `queueManager`, so that of a step nobody has taken yet it is the manager its people share, and the requester's only where they share none, as `Late` says). One that would come before the step is
+  given comes as it is given, with a warning, and a second one before the same deadline is counted from the step's beginning. One that would come after its step is closed by itself (`end`, `continue`)
+  could never go, for the task is taken back by then: it is left out, with a warning;
 - `CaseDue` → the process config's `due`, a day of the start form too.
 
 `ComposedStep.Late` holds what comes of a step's deadline in words («۱ روز پیش از پایان مهلت: یادآوری به انجام‌دهنده»), for the page and the review.
@@ -555,6 +561,10 @@ Node ids are `Activity_<stepId>`, `Gateway_…` and so on. Approval outcome cond
 A value in brackets is another field («مبلغ درخواستی بیشتر از سقف مجاز»: `"value": "[سقف مجاز]"`; a model may name it without them). Only things of one kind are compared — money with money, a date
 with a date, a number with a number —, by `> >= < <= == !=`; the two are both known where the condition is asked, or the expression says what holds when one is not.
 
+What is asked about must be known by then. A field that neither the start nor any step before enters («بیش از ۱۰ میلیون با مدیر مالی …» told before who writes the amount down) would send every
+case one way without a word, so the required question `entered:<label>` asks who enters it before — whoever starts (`start`) or a step before it (`step:<stepId>`) — and they do; whoever enters it later
+may still change it. What a formula works out, or a step's own form holds, cannot be asked for sooner by itself: a warning says so.
+
 `All` and `Any` give `&&` and `||`. Every expression passes `ExpressionEngine.SyntaxError`.
 
 Each of these becomes an error with a repairable code, never a dropped condition:
@@ -569,7 +579,8 @@ The XML runs through `Linter.Run` with a reference checker. That checker:
 - answers form fields for the composition's own forms from their schemas;
 - answers everything else from the workspace's references (`ProcessDefinitions.ReferencesIn`).
 
-Linter errors become `error` issues (code `lint:<code>`), and warnings stay warnings. Steps nobody gave a deadline for (`no_due`) are one note that names them, not a warning each.
+Linter errors become `error` issues (code `lint:<code>`), and warnings stay warnings. Steps nobody gave a deadline for (`no_due`) are one note that names them, not a warning each; the correction a
+refusal sends back to whoever asked is none of them. What is only a note is told once, however many steps it is about.
 
 The `Composition` is the preview: name, summary, suggested key, the XML, steps, forms, issues, questions, similar
 processes and reuse counts. It holds everything commit needs.

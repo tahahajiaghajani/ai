@@ -47,8 +47,12 @@ internal sealed class StepInfo
     public string? DueBy { get; set; }
     /// <summary>That day (or what a wait waits for) in words.</summary>
     public string? DueText { get; set; }
+    /// <summary>The deadline that is as many days as were entered, as an expression that gives a length of time; null for a day.</summary>
+    public string? DueIn { get; set; }
     /// <summary>When the task is taken back and the case ends or goes on by itself: a timer's value.</summary>
     public string? Timeout { get; set; }
+    /// <summary>That time since the step began; null where it is the day its deadline is.</summary>
+    public IsoDuration? ClosedAfter { get; set; }
     /// <summary>The deadline is said to come near so long before it (the engine tells whoever has the task then); null: when most of the time is gone.</summary>
     public IsoDuration? WarnBefore { get; set; }
     /// <summary>What happens while the step waits and when it is late, in words (<see cref="ComposedStep.Late"/>).</summary>

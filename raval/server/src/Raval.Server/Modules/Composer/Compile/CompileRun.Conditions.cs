@@ -276,6 +276,7 @@ internal sealed partial class CompileRun
         var shown = op == ConditionOps.In ? string.Join("، ", values) : value;
         var text = PersianText.Clean(c.Text) is { Length: > 0 } t ? t : Describe(f.Label, op, shown);
         var k = f.Key;
+        if (at is not null) Known(f, at);
         var sure = at is null || Guaranteed(f, at);
         // (an empty number or day of a form is no less than another)
         string Present(string cmp) => at is null ? FieldTypes.Numeric.Contains(f.Type) ? $"!isEmpty({k}) && {cmp}" : cmp : sure ? cmp : $"typeof {k} !== \"undefined\" && {k} != null && {cmp}";
@@ -294,6 +295,7 @@ internal sealed partial class CompileRun
         if ((c.Against ?? (FieldTypes.Numeric.Contains(f.Type) && value.Length > 0 && !value.Any(char.IsDigit) && !PersianAmount.TryParse(value, out _) ? _forms.SelectMany(x => x.Fields).FirstOrDefault(x => x != f && x.Aliases.Any(a => ComposerText.Norm(a) == ComposerText.Norm(value)))?.Label : null)) is { Length: > 0 } other)
         {
             if (ConditionField(other, what, reference) is not { } g) return new(text, null);
+            if (at is not null) Known(g, at);
             if (op is not (ConditionOps.Gt or ConditionOps.Gte or ConditionOps.Lt or ConditionOps.Lte or ConditionOps.Eq or ConditionOps.Neq) || g == f) return Bad($"«{f.Label}» با «{g.Label}» به این شکل سنجیده نمی‌شود؛ با «بیشتر، کمتر، برابر یا نابرابر» بسنجید.");
             // (rials with rials, days with days, a number with a number)
             if (!(f.Type == "date" && g.Type == "date" || FieldTypes.Numeric.Contains(f.Type) && FieldTypes.Numeric.Contains(g.Type) && (f.Type == "currency") == (g.Type == "currency")))
@@ -461,6 +463,39 @@ internal sealed partial class CompileRun
         if (words.Count == 0 && near.Count == 1) return near[0];
         several = words.Count > 1 ? words : near;
         return null;
+    }
+
+    /// <summary>What a condition asks about too soon, and who may enter it before.</summary>
+    private const string EnteredQuestion = "entered:", AtTheStart = "start", AtStep = "step:";
+
+    /// <summary>
+    /// «تا ۱۰ میلیون با رئیس شعبه، بیش از آن با مدیر مالی. کارمند شرح و مبلغ را ثبت می‌کند»: a condition over what is only entered after it finds nothing there, and every case would go one and
+    /// the same way without a word. Who enters it before is asked (<see cref="EnteredSooner"/>); where that is no field of the case's form that somebody fills, it is told.
+    /// </summary>
+    private void Known(FieldInfo f, StepInfo at)
+    {
+        if (f.AtStart || f.FilledBy.Count == 0 || f.FilledBy.Any(x => Precedes(x, at))) return;
+        var said = $"{(at.Kind == StepKinds.Decision ? "تصمیم " : "")}«{at.Name}» به «{f.Label}» بسته است، ولی «{f.Label}» تا آن‌جا معلوم نیست: پس از آن در {CompileText.Quoted(f.FilledBy.OrderBy(x => x.Order).Select(x => x.Name).Distinct())} {(f.Worked ? "حساب" : "وارد")} می‌شود.";
+        if (f.Form != _case || f.Worked)
+        {
+            Warning($"{said} اگر چنین بماند همهٔ پرونده‌ها یک راه می‌روند؛ جای آن مرحله یا این شرط را عوض کنید.", at.Id);
+            return;
+        }
+        var before = at.Before.Where(b => b is { Person: true, StepForm: null } && Unconditional(b)).TakeLast(MaxEarlier).Reverse();
+        Ask(new ComposerQuestion
+        {
+            Id = EnteredQuestion + f.Label, Kind = "field", About = at.Id, Text = $"{said} پیش از آن چه کسی آن را وارد کند؟",
+            Options = [new QuestionOption(AtTheStart, InitiatorText, "در فرم آغاز پرسیده می‌شود."), .. before.Select(b => new QuestionOption(AtStep + b.Id, $"انجام‌دهندهٔ «{b.Name}»", b.ActorDisplay))],
+        });
+    }
+
+    /// <summary>Whoever the person chose to enter what a condition asks about too soon enters it (<see cref="Known"/>); who enters it later may still change it.</summary>
+    private void EnteredSooner()
+    {
+        foreach (var f in _case.Fields)
+            if (Answer(EnteredQuestion + f.Label, _all.Where(s => s is { Person: true, StepForm: null }).Select(s => AtStep + s.Id).Append(AtTheStart)) is { } by)
+                if (by == AtTheStart) f.AtStart = true;
+                else Filler(f, StepById(by[AtStep.Length..])!);
     }
 
     /// <summary>The field has a value wherever the condition is decided: the start form or a step done before on every

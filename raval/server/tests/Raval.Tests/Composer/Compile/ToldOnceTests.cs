@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Raval.Modules.Composer;
 using Raval.Modules.Composer.Model;
 using static Raval.Tests.Composer.Compiler.Kit;
 
@@ -91,6 +92,49 @@ public class ToldOnceTests
         Assert.StartsWith("برای «خرید» مهلت گفته نشده است", told.Message);
         some.Steps[1].Due = "P1D";
         Assert.DoesNotContain((await Compile(some)).Issues, i => i.Code == "lint:no_due");
+    }
+
+    /// <summary>A request sent back to whoever asked has no deadline of its own; the approval that sent it back has one, and is not said to have none.</summary>
+    [Fact]
+    public async Task A_step_with_a_deadline_is_not_said_to_have_none()
+    {
+        static PlanStep Approve() { var s = Approval("a", "تأیید مدیر", Person("احمدی"), "initiator"); s.Due = "P2D"; return s; }
+        var pay = Task("b", "پرداخت", Person("احمدی"));
+        var both = await Compile(Plan("وام", [Approve(), pay], Field("مبلغ وام", "currency", true, "start")));
+        Assert.StartsWith("برای «پرداخت» مهلت گفته نشده است", Issue(both, "lint:no_due").Message);
+        pay.Due = "P1D";
+        foreach (var steps in new PlanStep[][] { [Approve()], [Approve(), pay] })
+        {
+            var c = await Compile(Plan("وام", steps, Field("مبلغ وام", "currency", true, "start")));
+            Clean(c);
+            Assert.Contains(c.Steps, s => s.Name == "اصلاح درخواست");
+            Assert.DoesNotContain(c.Issues, i => i.Code == "lint:no_due");
+        }
+    }
+
+    [Fact]
+    public async Task Two_steps_of_one_name_without_deadlines_are_still_one_note()
+    {
+        PlanStep[] Steps() => [Approval("a", "تأیید مدیر بخش", Person("احمدی")), Approval("b", "تأیید مدیر بخش", Person("احمدی")), Task("c", "تعمیر", Person("احمدی"))];
+        Assert.StartsWith("برای هیچ مرحله‌ای مهلت گفته نشده است", Issue(await Compile(Plan("تعمیر", Steps())), "lint:no_due").Message);
+        // (one of the two has one: the other still has none)
+        var some = Steps();
+        some[0].Due = "P1D";
+        Assert.StartsWith("برای «تأیید مدیر بخش»، «تعمیر» مهلت گفته نشده است", Issue(await Compile(Plan("تعمیر", some)), "lint:no_due").Message);
+    }
+
+    /// <summary>What the directory notes of a name («… تعریف نشده است؛ … گرفته شد») is told once, however many steps name it.</summary>
+    [Fact]
+    public async Task A_note_about_a_name_is_told_once()
+    {
+        var directory = Directory();
+        directory.Fixed["مدیر بخش"] = new ActorResolution
+        {
+            Rule = new JsonObject { ["rule"] = "unitManager", ["unitFrom"] = "initiator" }, Display = "مدیر واحد آغازکننده",
+            Issues = [new ComposerIssue(ComposerIssue.Info, "سمتی به نام «مدیر بخش» تعریف نشده است؛ «مدیر واحد آغازکننده» گرفته شد.")],
+        };
+        var c = await Compile(Plan("تعمیر", [Approval("a", "تأیید", Role("مدیر بخش")), Approval("b", "تأیید هزینه", Role("مدیر بخش"))], Field("شرح", "textarea", true, "start")), directory: directory);
+        Assert.Single(c.Issues, i => i.Message.Contains("تعریف نشده است"));
     }
 
     [Fact]
