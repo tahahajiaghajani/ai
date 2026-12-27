@@ -553,7 +553,8 @@ Deadlines, reminders and escalation:
   «ساعت حرکت» apart is that hour of that day (the whole day where no hour was entered); more than ten years before or after a day is `bad_duration`;
 - escalation → the engine's escalations (see `sla.tsx` and the SLA job): `notify` and `reassign` with whom (nobody named: the manager of whoever is late). `end` and `continue` are the diagram's: a
   boundary timer «پایان مهلت» on the step, to an end «مهلت گذشت» or on past the step. It comes when the deadline does, also one that is as many days as were entered. An approval that goes on so is a yes
-  («تأیید شده تلقی شود»): where a condition of the plan asks how it came out, the timer passes a script task first that writes what a given approval leaves in `tasks`;
+  («تأیید شده تلقی شود»): where a condition of the plan asks how it came out, the timer passes a script task first that writes what a given approval leaves in `tasks`. So does one that ends so
+  («خودکار رد شود») where the plan says what a refusal leads to (`OnReject` `continue`): silence is a no and goes that way;
 - a length of time of more than a million days (`IsoDuration.MaxDays`) is no duration but a slip (`bad_duration`), and so is a reminder's of more than ten years;
 - `Reminders` → what the engine has for each (`CompileRun.Reminders`): so long before the deadline to whoever has the step is its own warning (`warnBefore`); anything else to them, once or again and
   again until it is done (a hundred times at most), is `reminders`; to somebody else, an escalation level that only tells (where it names nobody, the manager of whoever has the step: a level without `to` and

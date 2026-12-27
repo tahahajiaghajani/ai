@@ -148,7 +148,8 @@ internal sealed partial class Moments
 
     /// <summary>The day the words from here on name, and its last word.</summary>
     /// <param name="plain">It must be called by its name («تاریخ تحویل»); else what it is the day of will do («سفر» for «تاریخ سفر»).</param>
-    private static (Day Day, int To)? Match(ProcessText t, int i, List<Day> days, bool plain)
+    /// <param name="until">By then: what it is the day of will do where it is said whole. («بعد از رفع مسدودی» is after that work, whatever day was written down.)</param>
+    private static (Day Day, int To)? Match(ProcessText t, int i, List<Day> days, bool plain, bool until = false)
     {
         if (i >= t.Tokens.Count) return null;
         var end = i;
@@ -158,8 +159,8 @@ internal sealed partial class Moments
         foreach (var d in days) if (Same(d.Words, i)) return (d, i + d.Words.Length - 1);
         // («موعد تحویل» of «تاریخ تحویل»، «زمان جلسه» of «تاریخ و ساعت جلسه»)
         if (head > 0 && t.Word(i) != "روز" && t.Word(i) != "سررسید") foreach (var d in days.Where(d => d.Rest.Length > 0 && d.Words.Length > 1 || d.Words is ["سررسید"])) if (Same(d.Rest, i + head)) return (d, i + head + d.Rest.Length - 1);
-        // («تا شروع مرخصی» of «تاریخ شروع مرخصی»، «تا پایان مأموریت»: what it is the day of, said whole)
-        if (plain) foreach (var d in days.Where(d => d.Rest.Length > 1 && d.Words.Length > d.Rest.Length)) if (Same(d.Rest, i)) return (d, i + d.Rest.Length - 1);
+        // («تا شروع مرخصی» of «تاریخ شروع مرخصی»، «تا پایان مأموریت»)
+        if (until) foreach (var d in days.Where(d => d.Rest.Length > 1 && d.Words.Length > d.Rest.Length)) if (Same(d.Rest, i)) return (d, i + d.Rest.Length - 1);
         if (plain && t.Word(i) != "سررسید") return null;
         foreach (var d in days.Where(d => d.Words.Length > 1)) if (Same(d.Rest, i) && !(plain && d.Rest.Length == 1 && Vague.Contains(d.Rest[0]))) return (d, i + d.Rest.Length - 1);
         return null;
@@ -288,8 +289,8 @@ internal sealed partial class Moments
                 return new Found(i, k, k + 1, new PlanMoment(last0.Label), true);
             // «تا پایان وقت اداری همان روز»، «تا آخر امروز»: the day it begins
             if (Today(t, k) is { } last) return new Found(i, k, last, new PlanMoment(PlanMoment.Today), true);
-            while (In(k) && k - i <= 3 && (t.Word(k) is "پایان" or "اخر" or "انتهای" or "خود" or "همان" or "قبل" || t.Word(k) == "روز" && Heads.Contains(t.Word(k + 1))) && Match(t, k, days, plain: true) is null) k++;
-            return Match(t, k, days, plain: true) is { } day && !(In(day.To + 1) && t.Word(day.To + 1) is "را" or "رو") ? new Found(i, k, day.To, new PlanMoment(day.Day.Label), true) : null;
+            while (In(k) && k - i <= 3 && (t.Word(k) is "پایان" or "اخر" or "انتهای" or "خود" or "همان" or "قبل" || t.Word(k) == "روز" && Heads.Contains(t.Word(k + 1))) && Match(t, k, days, plain: true, until: true) is null) k++;
+            return Match(t, k, days, plain: true, until: true) is { } day && !(In(day.To + 1) && t.Word(day.To + 1) is "را" or "رو") ? new Found(i, k, day.To, new PlanMoment(day.Day.Label), true) : null;
         }
         // «باید همان روز بررسی کند. اگر همان روز بررسی نشد …»: the day it is given, unless another day was named there
         if (w is "همان" or "همین" && In(i + 1) && t.Word(i + 1) == "روز" && !Heads.Contains(t.Word(i + 2)) && t.Word(i + 2) is not ("به" or "قبل" or "بعد") && !(In(i - 1) && t.Word(i - 1) is "در" or "تا" or "از" or "به" or "پایان" or "اخر" or "وقت" or "برای")

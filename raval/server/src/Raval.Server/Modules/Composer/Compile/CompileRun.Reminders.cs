@@ -13,8 +13,6 @@ internal sealed partial class CompileRun
     private const int MaxReminders = 6;
     /// <summary>«هر روز»: until the step is done — as many times as the engine lets one be said.</summary>
     private const int Again = 100;
-    /// <summary>The longest a message is counted by, in days: ten years, as the engine takes a deadline given in days.</summary>
-    private const int MostDays = 3650;
 
     /// <summary>When a message goes, as a level of the engine («goal» is the time the deadline is said to come near), and in words.</summary>
     private sealed record MessageTime(string On, IsoDuration? After, string Text);

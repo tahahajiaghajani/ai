@@ -295,7 +295,7 @@ internal sealed partial class CompileRun
     }
 
     /// <summary>The step happens whenever the path reaches it: no condition of its own nor of a block it sits in.</summary>
-    private static bool Unconditional(StepInfo s) => s.Plan.OnlyIf is null && ByItself(s) != "continue" && s.Ancestors().All(a => a.Plan.OnlyIf is null);
+    private bool Unconditional(StepInfo s) => s.Plan.OnlyIf is null && ByItself(s) != "continue" && Deemed(s) is null && s.Ancestors().All(a => a.Plan.OnlyIf is null);
 
     private static string? Rule(JsonObject? assignment) =>
         assignment?["rule"] is JsonValue v && v.TryGetValue<string>(out var r) ? r : null;

@@ -15,7 +15,7 @@ internal sealed partial class CompileRun
     /// <param name="Length">Of a deadline that is so many days: the same as a length of time, which is what a timer takes.</param>
     private sealed record WorkedDay(string Expr, string Text, string? Length = null);
 
-    /// <summary>Most days a moment may lie before or after a day of the case (what the engine takes as a number of days): more is no time anybody means, and no date.</summary>
+    /// <summary>Most days a moment may lie before or after a day of the case, and a message may be counted by (what the engine takes as a number of days): more is no time anybody means, and no date.</summary>
     private const int MostDays = 3650;
 
     /// <summary>
@@ -126,7 +126,7 @@ internal sealed partial class CompileRun
                 Warning($"گفته شده «{s.Name}» اگر دیر شد {(ByItself(s) == "end" ? "پرونده بسته شود" : "بدون آن ادامه یابد")}، اما مهلتی ندارد؛ گذاشته نشد.", s.Id);
                 continue;
             }
-            s.Late.Add($"اگر {(s.DueBy is null && s.Due is null ? $"تا {CompileText.Duration(after!.Value, true)}" : "در مهلت")} انجام نشد، {(ByItself(s) == "end" ? "پرونده خودکار پایان می‌یابد" : $"{(Deemed(s) ? "تأییدشده به شمار می‌آید و " : "")}خودکار به مرحلهٔ بعد می‌رود")}");
+            s.Late.Add($"اگر {(s.DueBy is null && s.Due is null ? $"تا {CompileText.Duration(after!.Value, true)}" : "در مهلت")} انجام نشد، {(Deemed(s), ByItself(s)) switch { ("reject", _) => "ردشده به شمار می‌آید و همان راهِ رد را می‌رود", (_, "end") => "پرونده خودکار پایان می‌یابد", ("approve", _) => "تأییدشده به شمار می‌آید و خودکار به مرحلهٔ بعد می‌رود", _ => "خودکار به مرحلهٔ بعد می‌رود" }}");
         }
         static bool Conditional(string expr) => expr.StartsWith("(typeof ", StringComparison.Ordinal);
     }
@@ -135,15 +135,16 @@ internal sealed partial class CompileRun
     private static string? ByItself(StepInfo s) => (s.Plan.Escalation?.Action ?? "").Trim().ToLowerInvariant() switch { "end" => "end", "continue" => "continue", _ => null };
 
     /// <summary>
-    /// «تأیید شده تلقی شود» where the text also says what a yes or a no leads to («در صورت تأیید …»، «اگر رد شد …»): nobody has answered, and the steps that ask for the answer are to find
-    /// the yes that silence is taken for.
+    /// «تأیید شده تلقی شود»، «خودکار رد شود» where the text also says what a yes or a no leads to («در صورت تأیید …»، «اگر رد شد …»): nobody has answered, and the steps that ask for the
+    /// answer are to find the one silence is taken for («approve»، «reject»). Null where nothing asks, and where a refusal is no way on: then the case ends, or goes on without them.
     /// </summary>
-    private bool Deemed(StepInfo s) => s.Kind == StepKinds.Approval && ByItself(s) == "continue"
-        && Reading.TextEvidence.Conditions(PlanParser.Flatten(plan.Steps)).Any(c => !string.IsNullOrWhiteSpace(c.Step) && StepById(c.Step) == s);
+    private string? Deemed(StepInfo s) => s.Kind != StepKinds.Approval
+        || !Reading.TextEvidence.Conditions(PlanParser.Flatten(plan.Steps)).Any(c => !string.IsNullOrWhiteSpace(c.Step) && StepById(c.Step) == s) ? null
+        : ByItself(s) == "continue" ? "approve" : ByItself(s) == "end" && (s.Plan.OnReject ?? "").Trim().ToLowerInvariant() == "continue" ? "reject" : null;
 
-    /// <summary>What the engine keeps of an approval somebody gave, of one nobody answered in time: read by the conditions as any other.</summary>
-    private static string TakenAsApproved(string taskId) =>
-        $"return {{ outcome: \"approve\", tasks: Object.assign({{}}, vars.tasks, {{ {taskId}: {{ outcome: \"approve\", by: null, onBehalfOf: null, at: now(), comment: null, timedOut: true }} }}) }};";
+    /// <summary>What the engine keeps of an answer somebody gave, of one nobody gave in time: read by the conditions as any other.</summary>
+    private static string TakenAs(string answer, string taskId) =>
+        $"return {{ outcome: \"{answer}\", tasks: Object.assign({{}}, vars.tasks, {{ {taskId}: {{ outcome: \"{answer}\", by: null, onBehalfOf: null, at: now(), comment: null, timedOut: true }} }}) }};";
 
     private string? _late;
 
@@ -153,14 +154,15 @@ internal sealed partial class CompileRun
         if (s.Timeout is not { } value) return;
         var timer = AddNode(Fresh($"Event_{s.Id}_late"), "boundaryTimer", "پایان مهلت", new System.Text.Json.Nodes.JsonObject { ["businessTime"] = true }, s);
         (timer.AttachedTo, timer.Value) = (taskId, value);
-        if (ByItself(s) == "continue")
+        var answer = Deemed(s);
+        if (answer is not null || ByItself(s) == "continue")
         {
             var last = timer.Id;
-            if (Deemed(s))
+            if (answer is not null)
             {
-                var yes = AddNode(Fresh($"Activity_{s.Id}_late"), "scriptTask", "بی‌پاسخ: تأییدشده", null, s);
-                yes.Value = TakenAsApproved(taskId);
-                Flow(timer.Id, last = yes.Id);
+                var taken = AddNode(Fresh($"Activity_{s.Id}_late"), "scriptTask", answer == "approve" ? "بی‌پاسخ: تأییدشده" : "بی‌پاسخ: ردشده", null, s);
+                taken.Value = TakenAs(answer, taskId);
+                Flow(timer.Id, last = taken.Id);
             }
             exits.Add(new Exit(last));
             return;

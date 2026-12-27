@@ -427,6 +427,33 @@ public class MomentTests
         Assert.False(Holds(Step(c, "s2").Expression!, new { }));
     }
 
+    /// <summary>
+    /// «اگر تا ۵ روز تأیید نکرد خودکار رد شود. در صورت رد، به کارمند پیامک برود»: silence is a no, and goes the way of one instead of ending the case unsaid. Where the text says nothing of
+    /// what a no leads to, or a refusal goes back to whoever asked, the case ends.
+    /// </summary>
+    [Fact]
+    public async Task An_approval_refused_by_silence_goes_the_way_of_a_refusal()
+    {
+        var c = await Compile(Plan("خرید", [Late(Due(Approval("s1", "تأیید", Person("احمدی"), "continue"), "P5D"), "end"), On(Work("s2", "خرید"), "approve"), On(Work("s3", "خبر"), "reject")], Field("شرح")));
+        Clean(c);
+        Assert.Equal(["اگر در مهلت انجام نشد، ردشده به شمار می‌آید و همان راهِ رد را می‌رود"], Step(c, "s1").Late);
+        var m = Model(c);
+        var taken = m.Node(Assert.Single(Out(m, TimerOf(m, "Activity_s1").Id)).Target);
+        Assert.Equal(NodeTypes.ScriptTask, taken.Type);
+        Assert.Equal(Assert.Single(Out(m, "Activity_s1")).Target, Assert.Single(Out(m, taken.Id)).Target);
+        var vars = Expressions.RunScript(taken.Script!, []);
+        Assert.False(Holds(Step(c, "s2").Expression!, vars));
+        Assert.True(Holds(Step(c, "s3").Expression!, vars));
+
+        foreach (var onReject in new[] { "end", "initiator" })
+        {
+            var ends = await Compile(Plan("خرید", [Late(Due(Approval("s1", "تأیید", Person("احمدی"), onReject), "P5D"), "end"), Work("s2", "خرید")], Field("شرح")));
+            Clean(ends);
+            Assert.Equal(["اگر در مهلت انجام نشد، پرونده خودکار پایان می‌یابد"], Step(ends, "s1").Late);
+            Assert.Equal(NodeTypes.EndEvent, Model(ends).Node(Assert.Single(Out(Model(ends), TimerOf(Model(ends), "Activity_s1").Id)).Target).Type);
+        }
+    }
+
     [Fact]
     public async Task What_a_step_enters_may_be_missing_where_the_case_went_on_without_it()
     {
