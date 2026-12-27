@@ -14,20 +14,20 @@ internal static partial class StagesText
 {
     private const string Ordinal = @"(?:[0-9۰-۹]{1,2}|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|اول|دوم|سوم|چهارم|پنجم|ششم|هفتم|هشتم|نهم|دهم|یازدهم|دوازدهم|آخر|نهایی|پایانی)";
 
-    [GeneratedRegex(@"\s*(?:←|⟵|⇐|⬅\uFE0F?|<-+)\s*")] private static partial Regex Backward();
+    [GeneratedRegex(@"\s*(?:←|⟵|⇐|⬅\uFE0F?|<-+)\s*", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Backward();
 
-    [GeneratedRegex($@"(?<=^|\n|[.؛;!:]\s*)(?<l>(?:مرحله|مرحلهٔ|گام|قدم)[ \u200c]*(?:ی[ \u200c])?{Ordinal})\s*[:：\-–]\s*")] private static partial Regex Labelled();
+    [GeneratedRegex($@"(?<=^|\n|[.؛;!:]\s*)(?<l>(?:مرحله|مرحلهٔ|گام|قدم)[ \u200c]*(?:ی[ \u200c])?{Ordinal})\s*[:：\-–]\s*", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Labelled();
 
     /// <summary>What opens a list of stages said in one line.</summary>
-    [GeneratedRegex(@"^(?<i>[^:\n]{0,90}?(?:مراحل|مرحله|ترتیب|گردش[\s\u200c]*کار|روند|روال|فرایند|فرآیند|چرخه|مسیر|جریان[\s\u200c]*کار)[^:\n]{0,60}):[ \t]*(?<l>[^\n]{12,1500})$", RegexOptions.Multiline)] private static partial Regex Opens();
+    [GeneratedRegex(@"^(?<i>[^:\n]{0,90}?(?:مراحل|مرحله|ترتیب|گردش[\s\u200c]*کار|روند|روال|فرایند|فرآیند|چرخه|مسیر|جریان[\s\u200c]*کار)[^:\n]{0,60}):[ \t]*(?<l>[^\n]{12,1500})$", RegexOptions.Multiline, ReadingTime.PatternMs)] private static partial Regex Opens();
 
     /// <summary>A line of a list, with its mark.</summary>
-    [GeneratedRegex(@"^(?<m>[ \t]*(?:[-–—•▪●*]|\(?[0-9۰-۹]{1,2}[ \t]*[.)\-–:]|(?:مرحله|مرحلهٔ|گام|قدم)[ \u200c]+\S+?[ \t]*[:：\-–])[ \t]*)(?<t>\S[^\n]*?)[ \t]*[.؛;]?[ \t]*$", RegexOptions.Multiline)] private static partial Regex Item();
+    [GeneratedRegex(@"^(?<m>[ \t]*(?:[-–—•▪●*]|\(?[0-9۰-۹]{1,2}[ \t]*[.)\-–:]|(?:مرحله|مرحلهٔ|گام|قدم)[ \u200c]+\S+?[ \t]*[:：\-–])[ \t]*)(?<t>\S[^\n]*?)[ \t]*[.؛;]?[ \t]*$", RegexOptions.Multiline, ReadingTime.PatternMs)] private static partial Regex Item();
 
     /// <summary>The part of an item that is no work: how long, brackets, a condition.</summary>
-    [GeneratedRegex(@"\s*(?<r>\(.*|(?:ظرف|حداکثر|طی|تا سقف)\s.*|(?:در\s+صورتی?[\s\u200c]*که|در\s+صورت|اگر|چنانچه)\s.*)$", RegexOptions.Singleline)] private static partial Regex Rest();
+    [GeneratedRegex(@"\s*(?<r>\(.*|(?:ظرف|حداکثر|طی|تا سقف)\s.*|(?:در\s+صورتی?[\s\u200c]*که|در\s+صورت|اگر|چنانچه)\s.*)$", RegexOptions.Singleline, ReadingTime.PatternMs)] private static partial Regex Rest();
 
-    [GeneratedRegex(@"^(?:در\s+صورتی?[\s\u200c]*که|در\s+صورت|اگر|چنانچه)\s")] private static partial Regex If();
+    [GeneratedRegex(@"^(?:در\s+صورتی?[\s\u200c]*که|در\s+صورت|اگر|چنانچه)\s", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex If();
 
     /// <summary>What is said of a work done to something: «صدور کارت» → «کارت صادر می‌شود»; the noun itself where it says so («بررسی می‌شود»).</summary>
     private static readonly Dictionary<string, string> Becomes = new[]
@@ -79,7 +79,7 @@ internal static partial class StagesText
         var silent = new List<string>();
         for (var i = 0; i < hands.Count; i++)
         {
-            if (hands.IndexOf(hands[i]) == i && Regex.Matches(after, $@"(?<=^\s*|[.\n]\s*){Regex.Escape(hands[i])}\s+[^.\n]+(?:\.|\n|$)") is { Count: > 0 } of)
+            if (hands.IndexOf(hands[i]) == i && Patterns.Matches(after, $@"(?<=^\s*|[.\n]\s*){Regex.Escape(hands[i])}\s+[^.\n]+(?:\.|\n|$)") is { Count: > 0 } of)
             {
                 told.Add(string.Join(' ', of.Select(m => m.Value.Trim())));
                 foreach (var m in of.Reverse()) after = after.Remove(m.Index, m.Length);
@@ -108,7 +108,7 @@ internal static partial class StagesText
         return $"{hands[0]} درخواست را ثبت می‌کند. {string.Join(". ", hands.Skip(1).Select((x, i) => Hand(x, i + 1, names)))}{(m.Groups["e"].Value.Length > 0 ? m.Groups["e"].Value : ".")}";
     });
 
-    [GeneratedRegex(@"(?<=^|[.\n؛]\s*)(?<a>[^\s.،,؛:()«»][^.،,؛:()«»\n]{1,50}?)\s+(?:(?:کار|درخواست|فرایند|پرونده|آن)\s+را\s+)?(?:شروع|آغاز|ثبت)\s+می[\s\u200c]?(?:کنن?د|کنه)(?:\s*(?:[،,]|\sو)\s*(?:بعد(?:\s+از\s+آن)?|سپس|بعدش|پس\s+از\s+آن|و\s+بعد|و\s+سپس|در\s+(?:آخر|نهایت|پایان)|آخر)\s+(?<b>[^\s.،,؛:()«»](?:(?!\sو\s(?:بعد|سپس|در\s))[^.،,؛:()«»\n]){1,50})){2,8}\s*(?<e>[.\n]|$)")] private static partial Regex InTurn();
+    [GeneratedRegex(@"(?<=^|[.\n؛]\s*)(?<a>[^\s.،,؛:()«»][^.،,؛:()«»\n]{1,50}?)\s+(?:(?:کار|درخواست|فرایند|پرونده|آن)\s+را\s+)?(?:شروع|آغاز|ثبت)\s+می[\s\u200c]?(?:کنن?د|کنه)(?:\s*(?:[،,]|\sو)\s*(?:بعد(?:\s+از\s+آن)?|سپس|بعدش|پس\s+از\s+آن|و\s+بعد|و\s+سپس|در\s+(?:آخر|نهایت|پایان)|آخر)\s+(?<b>[^\s.،,؛:()«»](?:(?!\sو\s(?:بعد|سپس|در\s))[^.،,؛:()«»\n]){1,50})){2,8}\s*(?<e>[.\n]|$)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex InTurn();
 
     private static bool Over(string who) => ComposerText.Words(who).Select(Lexicon.Read).FirstOrDefault() is "مدیر" or "رییس" or "معاون" or "سرپرست" or "مدیرعامل" or "کمیته" or "کمیسیون" or "هیات" or "شورا" or "شورای" or "مدیران";
 
@@ -121,8 +121,8 @@ internal static partial class StagesText
     /// <summary>Somebody's name between two arrows: words, taken whole.</summary>
     private const string Hands = @"(?>[\p{L}\u200c]+(?:[ ]+[\p{L}\u200c]+){0,8})";
 
-    [GeneratedRegex(@"(?=[\p{L}\u200c])(?<=^[ \t]*|\n[ \t]*|:[ \t]*)(?<c>" + Hands + @"(?:\s*(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*" + Hands + @"){2,12})[ \t]*(?=[.؛\n]|$)")] private static partial Regex Chain();
-    [GeneratedRegex(@"\s*(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*")] private static partial Regex Forward();
+    [GeneratedRegex(@"(?=[\p{L}\u200c])(?<=^[ \t]*|\n[ \t]*|:[ \t]*)(?<c>" + Hands + @"(?:\s*(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*" + Hands + @"){2,12})[ \t]*(?=[.؛\n]|$)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Chain();
+    [GeneratedRegex(@"\s*(?:→|⟶|⇒|➔|➜|-+>|=+>)\s*", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Forward();
 
     /// <summary>«مرحله ۱: … . مرحله ۲: …» in one paragraph: each on its line.</summary>
     private static string Lines(string text)
@@ -147,7 +147,7 @@ internal static partial class StagesText
         return now.ToString();
     }
 
-    [GeneratedRegex(@"(?<=^|[\s.،؛])\(?(?<n>[0-9۰-۹]{1,2})\s*[)\-–.]\s*(?=\p{L})")] private static partial Regex Numbered();
+    [GeneratedRegex(@"(?<=^|[\s.،؛])\(?(?<n>[0-9۰-۹]{1,2})\s*[)\-–.]\s*(?=\p{L})", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Numbered();
 
     /// <summary>«مراحل به این صورت است: ثبت درخواست توسط کارمند، تأیید مدیر مستقیم، بررسی منابع انسانی»: each on its line, where every one of them is a work.</summary>
     private static string OneLine(string text, IReadOnlyList<(string Kind, string Name)> names)
@@ -177,13 +177,13 @@ internal static partial class StagesText
         });
     }
 
-    [GeneratedRegex(@"(?<=^|[.\n]\s*)(?<s>\p{L}[^.\n؟?!]{10,600})(?:\.|(?=\n)|$)")] private static partial Regex Sentence();
-    [GeneratedRegex(@"\s+(?:انجام\s+(?:می[\s\u200c]?شود|می[\s\u200c]?گیرد|شود)|صورت\s+(?:می[\s\u200c]?گیرد|گیرد)|است|می[\s\u200c]?باشد)\s*$")] private static partial Regex IsDone();
+    [GeneratedRegex(@"(?<=^|[.\n]\s*)(?<s>\p{L}[^.\n؟?!]{10,600})(?:\.|(?=\n)|$)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Sentence();
+    [GeneratedRegex(@"\s+(?:انجام\s+(?:می[\s\u200c]?شود|می[\s\u200c]?گیرد|شود)|صورت\s+(?:می[\s\u200c]?گیرد|گیرد)|است|می[\s\u200c]?باشد)\s*$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex IsDone();
     /// <summary>What parts the works of a sentence besides its commas.</summary>
-    [GeneratedRegex(@"(?<!\s)(?:\s*[،,؛])?\s+(?:و\s*)?(?:سپس|بعد\s+از\s+آن|پس\s+از\s+آن|در\s+نهایت|نهایتاً|در\s+پایان|بعد)\s+")] private static partial Regex Order();
+    [GeneratedRegex(@"(?<!\s)(?:\s*[،,؛])?\s+(?:و\s*)?(?:سپس|بعد\s+از\s+آن|پس\s+از\s+آن|در\s+نهایت|نهایتاً|در\s+پایان|بعد)\s+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Order();
 
     /// <summary>A line of works joined by arrows, after its title or none.</summary>
-    [GeneratedRegex(@"^(?:(?<i>[^:\n→]{2,80}):[ \t]*)?(?<f>[^\n:→]{3,160}(?:→[^\n:→]{2,160}){2,20})$", RegexOptions.Multiline)] private static partial Regex Flow();
+    [GeneratedRegex(@"^(?:(?<i>[^:\n→]{2,80}):[ \t]*)?(?<f>[^\n:→]{3,160}(?:→[^\n:→]{2,160}){2,20})$", RegexOptions.Multiline, ReadingTime.PatternMs)] private static partial Regex Flow();
 
     /// <summary>The parts of a list between its commas, none of them inside brackets.</summary>
     internal static List<string> Split(string list)
@@ -204,8 +204,8 @@ internal static partial class StagesText
         return [.. parts.Select(p => Then().Replace(p.Trim(), "", 1).Trim()).Where(p => p.Length > 0)];
     }
 
-    [GeneratedRegex(@"\s+و\s+")] private static partial Regex And();
-    [GeneratedRegex(@"^(?:و\s+)?(?:سپس|بعد(?:\s+از\s+آن)?|پس\s+از\s+آن|در\s+نهایت|نهایتاً|در\s+پایان|ابتدا|اول)?\s+(?=\p{L})|^و\s+")] private static partial Regex Then();
+    [GeneratedRegex(@"\s+و\s+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex And();
+    [GeneratedRegex(@"^(?:و\s+)?(?:سپس|بعد(?:\s+از\s+آن)?|پس\s+از\s+آن|در\s+نهایت|نهایتاً|در\s+پایان|ابتدا|اول)?\s+(?=\p{L})|^و\s+", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Then();
 
     /// <summary>The work an item begins with («ثبت»، «تأیید نهایی»): its noun, and where what it is done to begins; null for anything else, a sentence too.</summary>
     internal static (string Noun, int Words)? Work(string item)
@@ -234,7 +234,7 @@ internal static partial class StagesText
         });
     }
 
-    [GeneratedRegex(@"(?<=^|[\n.؛;])(?<b>(?:[ \t]*(?:[-–—•▪●*]|\(?[0-9۰-۹]{1,2}[ \t]*[.)\-–]))?[ \t]*)(?<w>\p{L}[\p{L}\u200c ]{2,40}?)[ \t]*[:：][ \t]*(?<p>\p{L}[\p{L}\u200c ٔ]{2,60}?)[ \t]*(?<r>\([^()\n]{2,120}\))?[ \t]*(?=[.؛;\n]|$)")] private static partial Regex Whose();
+    [GeneratedRegex(@"(?<=^|[\n.؛;])(?<b>(?:[ \t]*(?:[-–—•▪●*]|\(?[0-9۰-۹]{1,2}[ \t]*[.)\-–]))?[ \t]*)(?<w>\p{L}[\p{L}\u200c ]{2,40}?)[ \t]*[:：][ \t]*(?<p>\p{L}[\p{L}\u200c ٔ]{2,60}?)[ \t]*(?<r>\([^()\n]{2,120}\))?[ \t]*(?=[.؛;\n]|$)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Whose();
 
     /// <summary>The words are somebody's name, whole.</summary>
     internal static bool Whole(string words, IReadOnlyList<(string Kind, string Name)> names) => Named(words, names) is not null;
@@ -330,18 +330,18 @@ internal static partial class StagesText
         return If().IsMatch(done) && done.LastIndexOf('،') is > 0 and var comma ? $"{done[..(comma + 1)]} {who}{done[(comma + 1)..]}" : $"{who} {done}";
     }
 
-    [GeneratedRegex(@"^(?<i>[^()«»:]{3,100}?)\s+(?:با|به\s+همراه|از\s+طریق)\s+(?:یک\s+)?فرم(?:ی)?\s+(?:«(?<n>[^«»\n]{2,60})»\s*)?(?:که\s+)?(?:شامل|دارای|حاوی|با\s+فیلد(?:های)?|با)\s*:?\s+(?<f>\S[^\n]{2,400})$")] private static partial Regex WithForm();
-    [GeneratedRegex(@"^(?<w>.+?)\s+توسط\s+(?<p>.+)$")] private static partial Regex By();
-    [GeneratedRegex(@"^(?:نظرسنجی|نظرخواهی|رضایت[\s\u200c]*سنجی|نظر[\s\u200c]سنجی)\s+از\s+(?<p>[^()]{2,60})$")] private static partial Regex Polls();
+    [GeneratedRegex(@"^(?<i>[^()«»:]{3,100}?)\s+(?:با|به\s+همراه|از\s+طریق)\s+(?:یک\s+)?فرم(?:ی)?\s+(?:«(?<n>[^«»\n]{2,60})»\s*)?(?:که\s+)?(?:شامل|دارای|حاوی|با\s+فیلد(?:های)?|با)\s*:?\s+(?<f>\S[^\n]{2,400})$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex WithForm();
+    [GeneratedRegex(@"^(?<w>.+?)\s+توسط\s+(?<p>.+)$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex By();
+    [GeneratedRegex(@"^(?:نظرسنجی|نظرخواهی|رضایت[\s\u200c]*سنجی|نظر[\s\u200c]سنجی)\s+از\s+(?<p>[^()]{2,60})$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Polls();
 
     /// <summary>What stands after «توسط» is a title, also one no list has («اپراتور تماس»).</summary>
     internal static bool Titled(string who) => ComposerText.Words(who).Select(Lexicon.Read).ToArray() is { Length: >= 1 and <= 5 } words && (Lexicon.Jobs.Contains(words[0]) || Lexicon.Professions.Contains(words[0]) || Lexicon.Doer(words[0]))
         && !words.Any(w => w is "و" or "یا" or "در" or "به" or "از" or "با" or "را" or "که" or "برای" || Lexicon.Continuous.Contains(w) || Lexicon.JoinedVerb(w) || Lexicon.Finite.Contains(w) && !Lexicon.NounVerbs.Contains(w));
-    [GeneratedRegex(@"^\((?<p>[\p{L}\u200c ]{2,60})\)")] private static partial Regex Hand0();
-    [GeneratedRegex(@"^(?<w>[^()]{3,80}?)\s*(?<b>\([^()]{3,300}\))\s*توسط\s+(?<p>[^()]{2,60})$")] private static partial Regex Between();
-    [GeneratedRegex(@"^(?<w>[^()]{2,60}?)\s+در\s+(?<p>[^()]{3,40})$")] private static partial Regex At();
+    [GeneratedRegex(@"^\((?<p>[\p{L}\u200c ]{2,60})\)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Hand0();
+    [GeneratedRegex(@"^(?<w>[^()]{3,80}?)\s*(?<b>\([^()]{3,300}\))\s*توسط\s+(?<p>[^()]{2,60})$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Between();
+    [GeneratedRegex(@"^(?<w>[^()]{2,60}?)\s+در\s+(?<p>[^()]{3,40})$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex At();
 
-    [GeneratedRegex(@"^(?:ارسال|ارجاع|فرستادن)\s+(?:[^()]{2,30}\s+)?(?:به|برای)\s+(?<p>[^()]{2,60})$")] private static partial Regex Sends();
+    [GeneratedRegex(@"^(?:ارسال|ارجاع|فرستادن)\s+(?:[^()]{2,30}\s+)?(?:به|برای)\s+(?<p>[^()]{2,60})$", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Sends();
 
     /// <summary>A line of a list that is no sentence, no heading and no question: a few words.</summary>
     private static bool Stage(string item)
@@ -351,7 +351,7 @@ internal static partial class StagesText
             && words[0] is not ("اگر" or "در" or "برای" or "با" or "از" or "به" or "مهلت" or "نام" or "شماره" or "تاریخ" or "مبلغ" or "کد" or "پایان" or "شروع" or "فرم") && !Lexicon.Data.Contains(words[0]);
     }
 
-    [GeneratedRegex(@"^(?:ثبت|تکمیل|ارائه|ارسال)\s+(?:فرم\s+)?(?:درخواست|تقاضا|فرم|موضوع|شکایت|گزارش|پیشنهاد|اطلاعات)")] private static partial Regex Asks();
+    [GeneratedRegex(@"^(?:ثبت|تکمیل|ارائه|ارسال)\s+(?:فرم\s+)?(?:درخواست|تقاضا|فرم|موضوع|شکایت|گزارش|پیشنهاد|اطلاعات)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Asks();
 
     /// <summary>Somebody is named in an item as who does it or whom it goes to.</summary>
     private static bool Somebody(string item, IReadOnlyList<(string Kind, string Name)> names)
@@ -381,7 +381,7 @@ internal static partial class StagesText
         return rest.Length == 0 ? body : If().IsMatch(rest) ? $"{rest}، {body}" : rest.StartsWith('(') ? $"{body} {rest}" : $"{rest} {body}";
     }
 
-    [GeneratedRegex(@"[0-9۰-۹]+\s*(?:روز|ساعت|هفته|دقیقه|ماه)|حداکثر|ظرف|مهلت")] private static partial Regex Duration();
+    [GeneratedRegex(@"[0-9۰-۹]+\s*(?:روز|ساعت|هفته|دقیقه|ماه)|حداکثر|ظرف|مهلت", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Duration();
 
     /// <summary>«بررسی مدارک و ثبت نتیجه»: two works; «بررسی و تأیید مدارک» is one done to the same.</summary>
     private static List<string> Works(string said)

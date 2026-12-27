@@ -125,7 +125,7 @@ internal sealed partial class WaysText
     {
         if (!m.Holds("x", "درخواستش", "درخواست", "وضعیت", "پرونده", "پروندهاش", "مرحله", "عقب", "کجاست")) return null;
         m.Note("آغازکننده وضعیت پرونده‌اش را — این‌که اکنون در کدام مرحله است و مهلت آن گذشته یا نه — در صفحهٔ «درخواست‌های من» می‌بیند؛ برای آن مرحله‌ای لازم نیست.");
-        return m.Has("x") && m["x"] is var x && Regex.Match(x, @"\s+و\s+(?=(?:هم\s+)?به\s)") is { Success: true } and0 ? x[(and0.Index + and0.Length)..] : "";
+        return m.Has("x") && m["x"] is var x && Patterns.Match(x, @"\s+و\s+(?=(?:هم\s+)?به\s)") is { Success: true } and0 ? x[(and0.Index + and0.Length)..] : "";
     }
 
     /// <summary>
@@ -191,11 +191,11 @@ internal sealed partial class WaysText
         return null;
     }
 
-    [GeneratedRegex(@"(?<![\p{L}\u200c])در\s+صورت\s+عدم\s+(?<w>[\p{L}\u200c]+)(?<x>(?:\s+(?!تا\s|ظرف\s|طی\s|در\s|پس\s|بعد\s|حداکثر\s)[\p{L}\u200c]+){0,5}?)\s+(?<t>(?:(?:تا|ظرف|طی|در\s+مدت|در\s+عرض|پس\s+از|بعد\s+از|حداکثر\s+تا|حداکثر)\s+)(?:گذشت\s+)?(?:[0-9۰-۹]+|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|پانزده|بیست|سی|چهل|شصت)(?:\s+و\s+\p{L}+)?\s+(?:روز|ساعت|هفته|ماه|دقیقه)(?:\s+(?:کاری|اداری))?)\s*[،,]?\s+(?=\S)")] private static partial Regex Lacking();
+    [GeneratedRegex(@"(?<![\p{L}\u200c])در\s+صورت\s+عدم\s+(?<w>[\p{L}\u200c]+)(?<x>(?:\s+(?!تا\s|ظرف\s|طی\s|در\s|پس\s|بعد\s|حداکثر\s)[\p{L}\u200c]+){0,5}?)\s+(?<t>(?:(?:تا|ظرف|طی|در\s+مدت|در\s+عرض|پس\s+از|بعد\s+از|حداکثر\s+تا|حداکثر)\s+)(?:گذشت\s+)?(?:[0-9۰-۹]+|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|پانزده|بیست|سی|چهل|شصت)(?:\s+و\s+\p{L}+)?\s+(?:روز|ساعت|هفته|ماه|دقیقه)(?:\s+(?:کاری|اداری))?)\s*[،,]?\s+(?=\S)", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Lacking();
 
     /// <summary>«… تأیید می‌کند (اگر تا ۲ روز جواب نداد خودکار تأیید شود)»: what stands in brackets after a verb, with a time, is a sentence of its own.</summary>
-    [GeneratedRegex(@"(?<=[\p{L}\u200c](?:کند|کنند|دهد|دهند|شود|شوند|کنه|کنن|ده|شه|گیرد|نویسد))\s*\(\s*(?<c>[^()\n]{8,120})\)\s*[.،]?")] private static partial Regex Aside();
-    [GeneratedRegex(@"(?<=[\p{L}\u200c](?:کند|کنند|دهد|دهند|شود|شوند|کنه|کنن|ده|شه|گیرد|نویسد))\s*\(\s*(?<c>(?:اگر|اگه|چنانچه|در\s+صورتی\s+که|در\s+صورت|وگرنه)\s[^()\n]{8,200}?(?:کند|کنند|دهد|دهند|شود|شوند|کنه|کنن|ده|شه|بشه|رود|گردد|برود|بره))\s*\)\s*[.،]?")] private static partial Regex Bracketed();
+    [GeneratedRegex(@"(?<=[\p{L}\u200c](?:کند|کنند|دهد|دهند|شود|شوند|کنه|کنن|ده|شه|گیرد|نویسد))\s*\(\s*(?<c>[^()\n]{8,120})\)\s*[.،]?", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Aside();
+    [GeneratedRegex(@"(?<=[\p{L}\u200c](?:کند|کنند|دهد|دهند|شود|شوند|کنه|کنن|ده|شه|گیرد|نویسد))\s*\(\s*(?<c>(?:اگر|اگه|چنانچه|در\s+صورتی\s+که|در\s+صورت|وگرنه)\s[^()\n]{8,200}?(?:کند|کنند|دهد|دهند|شود|شوند|کنه|کنن|ده|شه|بشه|رود|گردد|برود|بره))\s*\)\s*[.،]?", RegexOptions.None, ReadingTime.PatternMs)] private static partial Regex Bracketed();
 
     /// <summary>«مدیر مستقیم یک روز، مدیر واحد دو روز و مدیرعامل سه روز برای تأیید وقت دارند»، «مهلت تأیید برای مدیر مستقیم یک روز و برای مدیر واحد دو روز است»: each their own.</summary>
     private string? EachTime()
