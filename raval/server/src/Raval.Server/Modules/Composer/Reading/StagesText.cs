@@ -322,7 +322,7 @@ internal static partial class StagesText
         // («گردش کار مرخصی: ثبت درخواست (کارمند) → تأیید (مدیر مستقیم) → …»)
         text = Flow().Replace(text, m => Forward().Split(m.Groups["f"].Value).Select(x => x.Trim()).Where(x => x.Length > 0).ToList() is { Count: >= 3 } flow && flow.All(x => Work(x) is not null && x.IndexOf(':') < 0)
             ? (m.Groups["i"].Success ? m.Groups["i"].Value + ":\n" : "") + string.Join('\n', flow.Select((x, i) => $"{i + 1}- {x}")) : m.Value);
-        return Opens().Replace(text, m =>
+        text = Opens().Replace(text, m =>
         {
             var line = m.Groups["l"].Value.Trim();
             if (Listing(line) is not { } all) return m.Value;
@@ -332,6 +332,29 @@ internal static partial class StagesText
             if (line[Math.Min(line.Length, all.End + 1)..].Trim() is { Length: > 0 } after) numbered.Append('\n').Append(after);
             return numbered.ToString();
         });
+        return Verbless(text);
+    }
+
+    /// <summary>
+    /// «کارمند درخواست را ثبت می‌کند؛ تأیید مدیر مستقیم؛ استعلام قیمت؛ خرید.»: three stages or more told one after another without a verb, in the line of a sentence before them or alone, are a list too.
+    /// </summary>
+    private static string Verbless(string text)
+    {
+        if (text.AsSpan().IndexOfAny('.', '؛') < 0) return text;
+        var said = Sentences(text);
+        for (var i = said.Count - 1; i >= 0; i--)
+        {
+            if (Work(Clean(said[i].Said)) is null || said[i].Said.Contains(':')) continue;
+            var (last, first) = (i, i);
+            while (first > 0 && text.IndexOf('\n', said[first - 1].At, said[first].At - said[first - 1].At) < 0 && !said[first - 1].Said.Contains(':') && Work(Clean(said[first - 1].Said)) is not null) first--;
+            i = first;
+            // («خرید تجهیزات. ثبت درخواست توسط کارمند. …»: its title)
+            if (last > first && !Asks().IsMatch(said[first].Said) && Asks().IsMatch(said[first + 1].Said)) first++;
+            if (last - first < 2) continue;
+            var (before, after) = (text[..said[first].At].TrimEnd(' ', '\t'), text[(said[last].At + said[last].Said.Length)..].TrimStart(' ', '\t'));
+            text = $"{before}{(before.Length == 0 || before[^1] == '\n' ? "" : "\n")}{string.Join('\n', said[first..(last + 1)].Select((x, n) => $"{n + 1}- {Clean(x.Said)}"))}{(after.Length == 0 || after[0] == '\n' ? "" : "\n")}{after}";
+        }
+        return text;
     }
 
     /// <summary>

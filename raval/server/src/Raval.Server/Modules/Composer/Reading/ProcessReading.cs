@@ -1133,6 +1133,8 @@ internal sealed partial class ProcessReading
             if (approvals.Count == 0) continue;
             var near = Passages.Take(first).LastOrDefault(p => p.Act is not (Act.Reject or Act.Escalate or Act.Exempt));
             var named = Named(no);
+            // («کارشناس سوابق را بررسی می‌کند» beside approvals is work of its own and refuses nothing, unless this is said right after it or names whoever does it)
+            if (approvals.Any(p => p.Act == Act.Approve)) approvals.RemoveAll(p => p.Act != Act.Approve && p != near && !p.Who.Any(x => named.Any(n => SameWho(n, x.Actor))));
             var ways = Ways(approvals);
             if (ways.LastOrDefault(w => w.Any(p => p.Who.Any(x => named.Any(n => SameWho(n, x.Actor))))) is { } theirs) ways = [theirs];
             else if (ways.Count > 1)
@@ -1148,8 +1150,7 @@ internal sealed partial class ProcessReading
                 for (var k = all.FindIndex(w => w == only || w.SequenceEqual(only)); k > 0; k--)
                 {
                     var (from, to) = (Passages.IndexOf(all[k - 1][^1]), Passages.IndexOf(all[k][0]));
-                    // («کارشناس سوابق را بررسی می‌کند» between two approvals is other work: it refuses nothing)
-                    if (from < 0 || to < from || Passages.Skip(from + 1).Take(to - from - 1).Any(p => p.Act is not Act.Exempt) || all[k - 1].Any(p => p.Together) || only[^1].Act == Act.Approve && all[k - 1].All(p => p.Act != Act.Approve)) break;
+                    if (from < 0 || to < from || Passages.Skip(from + 1).Take(to - from - 1).Any(p => p.Act is not Act.Exempt) || all[k - 1].Any(p => p.Together)) break;
                     ways.Insert(0, all[k - 1]);
                 }
             }

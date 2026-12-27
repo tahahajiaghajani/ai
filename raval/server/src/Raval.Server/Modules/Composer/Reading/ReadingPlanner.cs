@@ -1084,10 +1084,10 @@ internal sealed partial class ReadingPlanner
             var comma = title.IndexOf('،');
             return PlanParser.Short(comma > 0 && ComposerText.Words(title)[0] is "پس" or "بعد" ? title[(comma + 1)..] : title, 60)!;
         }
-        // («اخذ ۲۰ درصد پیش‌پرداخت»، «پاسخ به مشتری» of a list: called so, not by the sentence it was written out in)
-        if (!several && p.Clauses.Select(_reading.AsWritten).FirstOrDefault(x => x is not null) is { } listed) return PlanParser.Short(listed, 80)!;
         var text = _reading.Text;
         var by = Called(who) is { Length: > 0 } called ? " " + called : "";
+        // («اخذ ۲۰ درصد پیش‌پرداخت»، «پاسخ به مشتری» of a list: called so, not by the sentence it was written out in)
+        if (!several && p.Clauses.Select(_reading.AsWritten).FirstOrDefault(x => x is not null) is { } listed) return Named(listed, by);
         // «تطبیق امضای نامه با کارشناس حقوقی است»: the work is what is with them
         // (but «وام با امور مالی تسویه می‌شود» has a work of its own)
         if (!several && p.Who is [{ Part: SaidActor.With } with] && p.Clauses.FirstOrDefault(c => c.At.Contains(with.From)) is { } theirs && (!theirs.HasVerb || text.Word(theirs.At[^1]) is not ("شود" or "میشود" or "شوند" or "گردد" or "بشود" or "میشه" or "بشه")))
